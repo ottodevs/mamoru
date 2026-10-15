@@ -19,7 +19,7 @@ const SNAP: Snapshot = {
   block: 52644273n,
   readAt: '2026-10-15T10:00:00.000Z',
   pools: {},
-  safes: [{ accountKey: '5a7e0021-0000-4000-8000-000000000021', safe: '0x5a7E000000000000000000000000000000000021', active: true, armed: false, deployed: true, eth: 1n, tokens: { USDC: 189962n }, positions: [], idleUsdc: 189962n, lpUsdc: 0n, feesUsdc: 0n, totalUsdc: 189962n }],
+  safes: [{ accountKey: '5a7e0021-0000-4000-8000-000000000021', safe: '0x5a7E000000000000000000000000000000000021', active: true, armed: false, deployed: true, eth: 1n, tokens: { USDC: 189962n }, positions: [], idleUsdc: 189962n, lpUsdc: 0n, feesUsdc: 0n, owedUsdc: 0n, totalUsdc: 189962n }],
   calls: 3,
 }
 
