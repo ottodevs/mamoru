@@ -99,8 +99,11 @@ describe('a bridge on its way (Rowan, 3 Nov)', () => {
     expect(text).toContain('2.07 USDC moving from Base to Monad')
   })
 
-  test('arrived or failed: no moving line', () => {
-    expect(totalScopeNote(rowanFunding('arriving', NOW), true) ?? '').not.toContain('moving')
+  test('minted before the Monad read catches up: still the moving line, until it shows in Idle', () => {
+    expect(totalScopeNote(rowanFunding('arriving', NOW), true)).toContain('2.07 USDC moving from Base to Monad')
+  })
+
+  test('failed, or arrived and read: no moving line', () => {
     expect(totalScopeNote(withFailedTransfer(rowanFunding('before', NOW), NOW), true) ?? '').not.toContain('moving')
     expect(totalScopeNote(rowanFunding('minted', NOW), true)).toBeNull()
   })
