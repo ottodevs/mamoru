@@ -2,7 +2,7 @@ import { overCap, PRODUCTION_BANNER, type AppConfig, type BridgeOutView, type Et
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
 import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-account.ts'
 import { poolsResponse } from './pools.ts'
-import { rowanFunding, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
+import { rowanFunding, rowanToday, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
 
 // Dev (VITE_FIXTURES=1) and tests only. Never imported by the production build.
 export const fixtureConfig: AppConfig = {
@@ -190,13 +190,13 @@ const chainView = (): FundingView => {
   return { ...listed, active: false, overCap: null, source: 'chain', chainRead: operatorChainIdle ? { positions: 'unknown', listedAt: null } : { positions: 'listed', listedAt: new Date(Date.now() - 40 * 60_000).toISOString() } }
 }
 let fundingReads = 0
-// ?braismoney=before|flight|arriving|minted|monadonly|mixed|stuck (dev only, otto/mamoru#269): Rowan's account around the 2.075638 USDC that crossed Base to
+// ?braismoney=before|flight|arriving|minted|monadonly|mixed|today|stuck (dev only, otto/mamoru#269): Rowan's account around the 2.075638 USDC that crossed Base to
 // Monad. Add &stale, &unread or &old for a chain read late, never read, or an operator without the money map. `stuck`
 // (#245) is the crossing past its deadline; &reason=<code> picks the stuck reason (default mint_budget).
 const rowan = typeof location !== 'undefined' && liveGate ? new URLSearchParams(location.search).get('braismoney') : null
 const rowanView = (): FundingView | null => {
   if (!rowan) return null
-  const f = rowan === 'monadonly' ? withMonadOnlyPositions() : rowan === 'mixed' ? withMonadPosition(rowanFunding('minted'), '2000000') : rowan === 'stuck' ? withStuckTransfer(new URLSearchParams(location.search).get('reason') ?? 'mint_budget') : rowanFunding((['before', 'flight', 'minted', 'arriving'].includes(rowan) ? rowan : 'flight') as RowanMoment)
+  const f = rowan === 'monadonly' ? withMonadOnlyPositions() : rowan === 'stuck' ? withStuckTransfer(new URLSearchParams(location.search).get('reason') ?? 'mint_budget') : rowan === 'mixed' ? withMonadPosition(rowanFunding('minted'), '2000000') : rowan === 'today' ? rowanToday() : rowanFunding((['before', 'flight', 'minted', 'arriving'].includes(rowan) ? rowan : 'flight') as RowanMoment)
   return param('old') ? withoutMoney(f) : param('unread') ? withUnreadMonad(f) : param('stale') ? withStaleMonad(f) : f
 }
 const upgradeApproval = (): Partial<FundingView> => ({ active: true, approval: { validUntil: Math.floor(Date.now() / 1000) + 300 * 86_400, renewDue: false, expired: false, policyId: 'conservador-live-v5', upgrade: true, upgradePolicy: 'conservador-live-v6' } })
@@ -499,7 +499,7 @@ export const fixtureClient: ApiClient = {
           ...fixtureTx([
             `Lets Mamoru move what your Safe on Ethereum holds (${Number(liveState.ethereumEth) / 1e18} ETH) to your own Safe on Base, the same address, with no further signature`,
             'Mamoru may only turn ETH into USDC there (Uniswap, under the same price limits as on Base) and send the USDC to your Safe on Base. It can send it nowhere else',
-            'At most 125 USDC of value a day, and nothing leaves until the contract has checked on chain that your Safe on Base is ready',
+            "At most 125 USDC of value a day, and nothing leaves until Mamoru's guardian has checked your Safe on Base",
             'Mamoru pays the Ethereum gas to set this up; the moves after it are paid from the ETH in this Safe',
           ]),
           chainId: 1,
