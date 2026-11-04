@@ -21,7 +21,7 @@ const CODES: BridgeStuckReason[] = ['no_attestation', 'burn_unmatched', 'mint_pe
 
 describe('one sentence, whatever the reason (Rowan, 4 Nov)', () => {
   test('the copy is Rowan\'s sentence, with no amount', () => {
-    expect(moneyCopy.stuck).toBe('Taking longer than usual, Mamoru is trying. Your money is safe.')
+    expect(moneyCopy.stuck).toBe('Taking longer than usual. Mamoru keeps trying. Your money is safe.')
     expect(moneyCopy.stuck).not.toMatch(/\d/)
   })
 
