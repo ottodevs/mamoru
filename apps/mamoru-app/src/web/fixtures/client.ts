@@ -3,6 +3,7 @@ import { ApiRequestError, type ApiClient } from '../api/client.ts'
 import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-account.ts'
 import { poolsResponse } from './pools.ts'
 import { rowanAfterMove } from './rowan-after.ts'
+import { rowanFlight, type FlightStage } from './transfer.ts'
 import { rowanFunding, rowanToday, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
 
 // Dev (VITE_FIXTURES=1) and tests only. Never imported by the production build.
@@ -200,6 +201,9 @@ const rowanView = (): FundingView | null => {
   // otto/mamoru#265: ?braismoney=after is his account after the move (1 Nov 11:43); &why=<code> or &nowhy for the Monad reason.
   const why = new URLSearchParams(location.search).get('why')
   if (rowan === 'after') return rowanAfterMove(Date.now(), param('nowhy') ? null : { code: why ?? 'EHG_SIM_UNAVAILABLE', since: new Date(Date.now() - 3 * 60_000).toISOString() })
+  // otto/mamoru#264: &stage=sending|burned|attested|minting|minted|late picks where the crossing is (real txs and Safe).
+  const stage = new URLSearchParams(location.search).get('stage')
+  if (rowan === 'flight' && stage) return rowanFlight(stage as FlightStage)
   const f = rowan === 'monadonly' ? withMonadOnlyPositions() : rowan === 'stuck' ? withStuckTransfer(new URLSearchParams(location.search).get('reason') ?? 'mint_budget') : rowan === 'mixed' ? withMonadPosition(rowanFunding('minted'), '2000000') : rowan === 'today' ? rowanToday() : rowanFunding((['before', 'flight', 'minted', 'arriving'].includes(rowan) ? rowan : 'flight') as RowanMoment)
   return param('old') ? withoutMoney(f) : param('unread') ? withUnreadMonad(f) : param('stale') ? withStaleMonad(f) : f
 }
