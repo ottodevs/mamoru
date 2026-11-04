@@ -4,6 +4,7 @@ import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-acco
 import { poolsResponse } from './pools.ts'
 import { rowanAfterMove } from './rowan-after.ts'
 import { rowanFlight, type FlightStage } from './transfer.ts'
+import { rowanUpgrade, type UpgradeMoment } from './journey.ts'
 import { rowanFunding, rowanToday, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
 
 // Dev (VITE_FIXTURES=1) and tests only. Never imported by the production build.
@@ -207,6 +208,10 @@ const rowanView = (): FundingView | null => {
   const f = rowan === 'monadonly' ? withMonadOnlyPositions() : rowan === 'stuck' ? withStuckTransfer(new URLSearchParams(location.search).get('reason') ?? 'mint_budget') : rowan === 'mixed' ? withMonadPosition(rowanFunding('minted'), '2000000') : rowan === 'today' ? rowanToday() : rowanFunding((['before', 'flight', 'minted', 'arriving'].includes(rowan) ? rowan : 'flight') as RowanMoment)
   return param('old') ? withoutMoney(f) : param('unread') ? withUnreadMonad(f) : param('stale') ? withStaleMonad(f) : f
 }
+// ?upgrade=signing|rebalancing|bridging|waiting|done (dev only, otto/mamoru#263): Rowan's move to v6 on 1 Nov at that moment.
+const upgradeMoment = typeof location !== 'undefined' && liveGate ? new URLSearchParams(location.search).get('upgrade') : null
+const upgradeStartedAt = Date.now()
+const upgradeView = () => (upgradeMoment ? rowanUpgrade(upgradeMoment as UpgradeMoment, upgradeStartedAt) : null)
 const upgradeApproval = (): Partial<FundingView> => ({ active: true, approval: { validUntil: Math.floor(Date.now() / 1000) + 300 * 86_400, renewDue: false, expired: false, policyId: 'conservador-live-v5', upgrade: true, upgradePolicy: 'conservador-live-v6' } })
 const dueApproval = (): Partial<FundingView> => ({ active: true, approval: { validUntil: Math.floor(Date.now() / 86_400_000) * 86_400 + 10 * 86_400, renewDue: true, expired: false } })
 // ?history (dev only, otto/mamoru#235): a running account with events in each state, and one more landing 4 s in.
@@ -377,7 +382,7 @@ export const fixtureClient: ApiClient = {
       ? new Promise((_, reject) => setTimeout(() => reject(new ApiRequestError(503, { error: 'The operator is not reachable. Nothing was sent. Try again.', code: 'OPERATOR_UNAVAILABLE' })), 150))
       : operatorChain || operatorChainIdle
         ? delay(chainView())
-        : delay(isMonad(k) ? monadState.funding : (rowanView() ?? liveState.funding)),
+        : delay(isMonad(k) ? monadState.funding : (upgradeView()?.funding ?? rowanView() ?? liveState.funding)),
   // ?wrongchain (dev only): 150 USDC was sent on Ethereum to the Base address.
   otherChains: () =>
     delay({
@@ -401,7 +406,7 @@ export const fixtureClient: ApiClient = {
       earnedDaily: Array.from({ length: 14 }, (_, i) => ({ day: new Date(Date.now() - (14 - i) * 86_400_000).toISOString().slice(0, 10), earnedUsd: String(Math.round(2800 * i + (i > 6 && i < 9 ? -1200 : 0) + 300 * Math.sin(i))) })),
       lastBalance: { totalUsd: '24873120', readAt: new Date(Date.now() - (operatorDown ? 3 * 60 : 1) * 60_000).toISOString() },
     }),
-  ops: (k) => delay({ ops: isMonad(k) ? monadState.ops : liveState.ops }),
+  ops: (k) => delay({ ops: isMonad(k) ? monadState.ops : (upgradeView()?.ops ?? liveState.ops) }),
   activatePrepare: (k) =>
     delay(
       fixtureTx(
