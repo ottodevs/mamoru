@@ -16,14 +16,14 @@ Do the live accounts' Monad remote Safes carry a session grant that allows a CCT
 
 | Account (8) | Policy (remote spec) | Remote Safe (Monad) | Spec cap (USDC) | permissionIds | enabled on chain | Bridge-out on Monad |
 |---|---|---|---|---|---|---|
-| 5a7e001e | live-wmon-usdc-monad-v6 | 0x5a7E000000000000000000000000000000000035 | 500 | 1 | yes | no |
-| 5a7e0021 | live-wmon-usdc-monad-v6 | 0x5A7e000000000000000000000000000000000034 | 500 | 1 | yes | no |
-| 5a7e0026 | live-wmon-usdc-monad-v6 | 0x5a7e000000000000000000000000000000000036 | 500 | 1 | yes | no |
-| 5a7e002d | live-wmon-usdc-monad-v6 | 0x5a7e000000000000000000000000000000000037 | 500 | 1 | yes | no |
-| 5a7e0031 | live-wmon-usdc-monad-v6 | 0x5a7E000000000000000000000000000000000033 | 500 | 1 | yes | no |
-| 5a7e0033 | live-wmon-usdc-monad-v6 | 0x5a7E00000000000000000000000000000000003A | 500 | 1 | yes | no |
-| 5a7e003b | live-wmon-usdc-monad-v6 | 0x5A7e000000000000000000000000000000000042 | 500 | 1 | yes | no |
-| 5a7e003f | live-wmon-usdc-monad-v6 | 0x5A7e000000000000000000000000000000000048 | 500 | 1 | yes | no |
+| 5a7e001e | live-wmon-usdc-monad-v6 | 0x5a7E…0035 | 500 | 1 | yes | no |
+| 5a7e0021 | live-wmon-usdc-monad-v6 | 0x5A7e…0034 | 500 | 1 | yes | no |
+| 5a7e0026 | live-wmon-usdc-monad-v6 | 0x5A7E…0036 | 500 | 1 | yes | no |
+| 5a7e002d | live-wmon-usdc-monad-v6 | 0x5a7e…0037 | 500 | 1 | yes | no |
+| 5a7e0031 | live-wmon-usdc-monad-v6 | 0x5A7E…0033 | 500 | 1 | yes | no |
+| 5a7e0033 | live-wmon-usdc-monad-v6 | 0x5a7E…003A | 500 | 1 | yes | no |
+| 5a7e003b | live-wmon-usdc-monad-v6 | 0x5A7e…0042 | 500 | 1 | yes | no |
+| 5a7e003f | live-wmon-usdc-monad-v6 | 0x5A7E…0048 | 500 | 1 | yes | no |
 
 All eight Base accounts run `conservador-live-v7`. Their remote specs are signed with `validUntil` in 2027 (1825064387 to 1825521757, unix s), so none has expired.
 
