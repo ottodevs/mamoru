@@ -41,7 +41,7 @@ export type ValueSeriesView = {
   netDeposited: NetDeposited
 }
 
-type Close = { total: number; block: number }
+type Close = { total: number; fees: number; block: number }
 type Bridge = { direction: string; amount_usdc: number; state: string; burn_block: number | null; minted_block: number | null }
 
 const usd = (baseUnits: number) => Math.round(baseUnits / 10_000) / 100
@@ -76,13 +76,22 @@ export function bridgeMoves(bridges: readonly Bridge[], base: Close | undefined,
 }
 
 export async function loadValueSeries(db: Db, userId: string, now: Date): Promise<ValueSeriesView> {
+  return (await loadValueSeriesDetail(db, userId, now)).view
+}
+
+/**
+ * The series plus, per day, the uncollected fees inside each day's total (account_daily.fees_close_usdc, carried the
+ * same way, raw USDC): vs-idle.ts takes them out of a total, since pending fees are shown apart, not as earned.
+ */
+export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): Promise<{ view: ValueSeriesView; pending: Map<string, number> }> {
+  const pending = new Map<string, number>()
   const sleeves = await sleevesOfUser(db, userId)
   const perChain: { chainId: number; byDay: Map<string, Close>; readAt: string | null }[] = []
   for (const s of sleeves) {
     const rows = (await db
-      .prepare('SELECT day, total_close_usdc, block_close FROM account_daily WHERE chain_id = ? AND account_key = ? ORDER BY day')
+      .prepare('SELECT day, total_close_usdc, fees_close_usdc, block_close FROM account_daily WHERE chain_id = ? AND account_key = ? ORDER BY day')
       .bind(s.chain_id, s.account_key)
-      .all<{ day: string; total_close_usdc: number; block_close: number }>()).results
+      .all<{ day: string; total_close_usdc: number; fees_close_usdc: number; block_close: number }>()).results
     if (!rows.length) continue
     const last = await db
       .prepare('SELECT read_at FROM account_snapshot_latest WHERE chain_id = ? AND account_key = ?')
@@ -90,11 +99,11 @@ export async function loadValueSeries(db: Db, userId: string, now: Date): Promis
       .first<{ read_at: string }>()
     perChain.push({
       chainId: s.chain_id,
-      byDay: new Map(rows.map((r) => [r.day, { total: r.total_close_usdc, block: r.block_close }])),
+      byDay: new Map(rows.map((r) => [r.day, { total: r.total_close_usdc, fees: r.fees_close_usdc ?? 0, block: r.block_close }])),
       readAt: last?.read_at ?? null,
     })
   }
-  if (!perChain.length) return { asOf: null, points: [], chains: [], netDeposited: { usd: 0, status: 'none' } }
+  if (!perChain.length) return { view: { asOf: null, points: [], chains: [], netDeposited: { usd: 0, status: 'none' } }, pending }
 
   const baseKey = sleeves.find((s) => s.chain_id === BASE)?.account_key
   let bridges: Bridge[] = []
@@ -124,12 +133,16 @@ export async function loadValueSeries(db: Db, userId: string, now: Date): Promis
     const moves = bridgeMoves(bridges, closes.get(BASE)?.close, closes.get(MONAD)?.close)
     let total = 0
     let partial = moves.unplaced
+    let fees = 0
     for (const [chainId, { close, carried }] of closes) {
       const placed = Math.max(0, close.total - (moves.out.get(chainId) ?? 0))
       placedOn.set(chainId, placed)
       if (carried && placed >= EMPTY) partial = true
       total += placed
+      // Pending fees are inside the close; a chain whose money already counts elsewhere (#460) keeps at most what it still places.
+      fees += Math.min(close.fees, placed)
     }
+    pending.set(day, fees)
     return { day, usd: usd(total), ...(partial ? { partial: true as const } : {}) }
   })
 
@@ -141,7 +154,7 @@ export async function loadValueSeries(db: Db, userId: string, now: Date): Promis
   const known = reads.filter((r): r is string => r !== null).sort()
   const stale = reads.some((r) => r === null || now.getTime() - Date.parse(r) > VALUE_STALE_MS)
   if (stale && points.length) points[points.length - 1] = { ...points[points.length - 1]!, partial: true }
-  return { asOf: known[0] ?? null, points, chains: perChain.map((c) => c.chainId), netDeposited }
+  return { view: { asOf: known[0] ?? null, points, chains: perChain.map((c) => c.chainId), netDeposited }, pending }
 }
 
 type Flow = { kind: 'in' | 'out' | 'gap'; t_s: number; usd: number; chain_id: number }
