@@ -30,7 +30,7 @@ import { readSnapshot, SnapshotLoop, snapshotIntervalMs, withBridges, withSaving
 import { MULTICALL3, multicall3Of } from '@mamoru/rpc'
 import { StateStore, loadOrCreateKey, stampVaultFeeFrom } from './state.ts'
 import { EntryStore, withHoldValue } from './yield-entries.ts'
-import { coverSource, transfersTo, withCover } from './flow-cover.ts'
+import { coverSource, transfersTo, usdcBalanceAt, withCover } from './flow-cover.ts'
 import { withReceipts, type BlockTimeReader, type ReceiptReader, type ReceiptSource, type SafeBlockReader } from './yield-receipts.ts'
 import { EngineSettingsSource, type SettingsOverride } from './engine-settings.ts'
 import { PeerExposure, parsePeerOperators } from './exposure.ts'
@@ -867,7 +867,7 @@ export async function bootOperator(o: BootOptions) {
     // spec 013 plan §3.5: the CCTP journals ride on the Base snapshot, so the Worker counts USDC in flight once.
     // otto/mamoru#413: each account's savings figure rides on the same snapshot, from the operator's books at its block.
     // otto/mamoru#438: and what the operator vouches of each account's flows (flow-cover.ts), on the same transport and budget.
-    const cover = coverSource(store, operator, transfersTo(snapshotClient), async (blockNumber) => (await snapshotClient.getBlock({ blockNumber })).timestamp, registry, () => budget.over())
+    const cover = coverSource(store, operator, transfersTo(snapshotClient), async (blockNumber) => (await snapshotClient.getBlock({ blockNumber })).timestamp, usdcBalanceAt(snapshotClient), registry, () => budget.over())
     const withJournals = async () => withCover(withBridges(withSavings(await ledger(), (key, read, block) => operator.savingsFigure(key, read, block)), () => bridgeMonad?.burns() ?? [], () => returnHome?.returns() ?? []), cover)
     snapshot = new SnapshotLoop(withJournals, snapshotIntervalMs(process.env.MAMORU_SNAPSHOT_MS), () => budget.over())
   }
@@ -903,7 +903,7 @@ export async function bootOperator(o: BootOptions) {
       safeBlock: async () => (await snapshotClient.getBlock({ blockTag: 'safe' })).number,
     }
     const readMonad = () => readSnapshot(snapshotClient, multicall3Monad, chainId, registry, operator.snapshotTargets())
-    const cover = coverSource(store, operator, transfersTo(snapshotClient), async (blockNumber) => (await snapshotClient.getBlock({ blockNumber })).timestamp, registry, () => budget.over())
+    const cover = coverSource(store, operator, transfersTo(snapshotClient), async (blockNumber) => (await snapshotClient.getBlock({ blockNumber })).timestamp, usdcBalanceAt(snapshotClient), registry, () => budget.over())
     monadSnapshot = new SnapshotLoop(
       async () => withCover(await withReceipts(await readMonad(), receipts.source, receipts.readReceipt, receipts.blockTime, receipts.safeBlock, tried, registry), cover),
       MONAD_SNAPSHOT_MS,
