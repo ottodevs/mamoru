@@ -5,8 +5,9 @@
 // nothing (the account did not exist). The last point is also `partial` when a chain's latest read is older than
 // VALUE_STALE_MS. Each point also carries `deposited`, the owner's net deposited USDC at the end of that UTC day
 // (otto/mamoru#380: the flows of `account_flows`, in minus out, on every chain, as the baseline of "vs idle USDC"). It is
-// the difference `usd - deposited` the Portfolio charts. The flows are the RECORDED ones only (the operator keeps one
-// day of first backfill): `netDeposited.status` is always `partial` (or `none` with no flow); see applyFlows.
+// the difference `usd - deposited` the Portfolio charts. `netDeposited.status` is `complete` only when the operator vouches
+// that the recorded flows are the whole story on every chain with value (otto/mamoru#438, flow-cover.ts coverComplete);
+// otherwise `partial` (or `none` with no flow), and a reader shows n/a for anything that needs the baseline.
 // Intraday points from `account_worked_samples` are left out on purpose: those samples omit idle money
 // whenever positions exist, so a sum of them would understate the value. Pure D1 reads.
 //
@@ -22,6 +23,7 @@
 // cent is empty: a missing day of it is not partial, and its old read does not hold `asOf` back or make the series stale.
 import type { Db } from '../env.ts'
 import { sleevesOfUser } from './store.ts'
+import { bridgesOf, coverComplete, coversOf, type ChainValue } from '../flow-cover.ts'
 
 export const VALUE_STALE_MS = 30 * 60 * 1000
 /** Raw USDC under one cent: an empty chain (a left sleeve's dust). */
@@ -31,7 +33,7 @@ const MONAD = 143
 
 export type ValuePoint = { day: string; usd: number; partial?: true; /** Net deposited USDC at the end of this UTC day; absent when no flow is known. */ deposited?: number }
 /** otto/mamoru#380: `usd` is the net deposited now (USDC sent minus withdrawn). `since`: the day of the first flow known. */
-export type NetDeposited = { usd: number; status: 'partial' | 'none'; since?: string }
+export type NetDeposited = { usd: number; status: 'complete' | 'partial' | 'none'; since?: string }
 export type ValueSeriesView = {
   /** Oldest latest read among the chains that have one (ISO), null before the first read. */
   asOf: string | null
@@ -87,21 +89,23 @@ export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): 
   const pending = new Map<string, number>()
   const sleeves = await sleevesOfUser(db, userId)
   const perChain: { chainId: number; byDay: Map<string, Close>; readAt: string | null }[] = []
+  const valued: ChainValue[] = []
   for (const s of sleeves) {
     const rows = (await db
-      .prepare('SELECT day, total_close_usdc, fees_close_usdc, block_close FROM account_daily WHERE chain_id = ? AND account_key = ? ORDER BY day')
+      .prepare('SELECT day, total_close_usdc, fees_close_usdc, block_open, block_close FROM account_daily WHERE chain_id = ? AND account_key = ? ORDER BY day')
       .bind(s.chain_id, s.account_key)
-      .all<{ day: string; total_close_usdc: number; fees_close_usdc: number; block_close: number }>()).results
+      .all<{ day: string; total_close_usdc: number; fees_close_usdc: number; block_open: number; block_close: number }>()).results
     if (!rows.length) continue
     const last = await db
-      .prepare('SELECT read_at FROM account_snapshot_latest WHERE chain_id = ? AND account_key = ?')
+      .prepare('SELECT read_at, block FROM account_snapshot_latest WHERE chain_id = ? AND account_key = ?')
       .bind(s.chain_id, s.account_key)
-      .first<{ read_at: string }>()
+      .first<{ read_at: string; block: number }>()
     perChain.push({
       chainId: s.chain_id,
       byDay: new Map(rows.map((r) => [r.day, { total: r.total_close_usdc, fees: r.fees_close_usdc ?? 0, block: r.block_close }])),
       readAt: last?.read_at ?? null,
     })
+    valued.push({ chainId: s.chain_id, firstDay: rows[0]!.day, firstBlock: rows[0]!.block_open, firstClose: rows[0]!.total_close_usdc, latestBlock: last?.block ?? null })
   }
   if (!perChain.length) return { view: { asOf: null, points: [], chains: [], netDeposited: { usd: 0, status: 'none' } }, pending }
 
@@ -146,7 +150,10 @@ export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): 
     return { day, usd: usd(total), ...(partial ? { partial: true as const } : {}) }
   })
 
-  const netDeposited = applyFlows(points, await flowsOf(db, sleeves))
+  const flows = await flowsOf(db, sleeves)
+  const netDeposited = applyFlows(points, flows)
+  // otto/mamoru#438: complete only on the operator's word for every chain with value (flow-cover.ts).
+  if (netDeposited.status === 'partial' && coverComplete(valued, flows, await coversOf(db, sleeves), await bridgesOf(db, sleeves)).complete) netDeposited.status = 'complete'
 
   // An empty sleeve (left, or never refilled) is not read any more and says nothing about freshness. Base always counts.
   const live = perChain.filter((c) => c.chainId === BASE || (placedOn.get(c.chainId) ?? 0) >= EMPTY)
@@ -178,11 +185,10 @@ const signedOf = (f: Flow) => (f.kind === 'in' ? f.usd : f.kind === 'out' ? -f.u
 
 /**
  * Sets `deposited` on every point (cumulative in - out up to the end of its UTC day, signed: more out than in is a
- * negative baseline, the gains taken out). The net deposited is the RECORDED flows only and is always `partial`: the
- * operator keeps deposits for one day on a first look and 200 rows, so older money may be missing. What would make it
- * complete (per-chain coverage, gaps, a first-day check) is otto/mamoru#438; until then a reader labels it as recorded and
- * shows n/a for anything that needs a complete baseline (a withdrawal recorded without the principal it returned would
- * otherwise read as a gain).
+ * negative baseline, the gains taken out). Returned as `partial`: the recorded flows alone may miss older money (one day
+ * of first backfill, 200 rows), and a withdrawal recorded without the principal it returned would read as a gain. The
+ * caller raises it to `complete` only on the operator's cover (otto/mamoru#438). `gap` rows are not read for that: the
+ * cover's `open` is the operator's current word, and an old gap row could never be taken back.
  */
 function applyFlows(points: ValuePoint[], flows: Flow[]): NetDeposited {
   const money = flows.filter((f) => f.kind === 'in' || f.kind === 'out')
