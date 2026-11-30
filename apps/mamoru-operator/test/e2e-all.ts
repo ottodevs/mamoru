@@ -31,7 +31,10 @@ const available = readdirSync(import.meta.dir).filter((f) => /^e2e-.+\.ts$/.test
 const missing = wanted.filter((n) => !available.includes(`e2e-${n}.ts`))
 if (missing.length > 0) throw new Error(`no such e2e script: ${missing.join(', ')}`)
 const scripts = available.filter((f) => wanted.length === 0 || wanted.includes(f.slice(4, -3))).sort()
-const jobs = Math.max(1, Number(process.env.E2E_JOBS ?? (set ? 2 : 1)))
+const jobsRaw = process.env.E2E_JOBS ?? (set ? '2' : '1')
+if (!/^[1-9]\d*$/.test(jobsRaw.trim())) throw new Error(`E2E_JOBS must be a positive integer, got ${JSON.stringify(jobsRaw)}`)
+const jobs = Number(jobsRaw.trim())
+if (scripts.length === 0) throw new Error('no e2e script selected')
 
 // e2e-v4 and e2e-v5 deploy MamoruActionPolicy from its forge artifact (gitignored, so a fresh worktree has none and they
 // failed in 1 s, 4 Nov). Built here first: incremental, a fraction of a second when nothing changed, ~4 min from cold.
@@ -126,7 +129,12 @@ for (const r of rows) {
   const q = QUARANTINE[r.name] ? `  (quarantined: ${QUARANTINE[r.name]})` : ''
   console.log(`${r.name.padEnd(w)}  ${r.result.padEnd(7)}  ${String(r.secs).padStart(4)}  ${r.log}${q}`)
 }
+// Every selected script must have a row: a run that skipped some is not a pass, whatever the others did.
 const bad = rows.filter((r) => r.result !== 'PASS')
+if (rows.length !== scripts.length) {
+  console.error(`only ${rows.length} of ${scripts.length} selected scripts ran`)
+  process.exit(1)
+}
 // The last line is what a pull request pastes and the e2e rule reads (scripts/release/lib/e2e-rule.ts).
 console.log(`\n${set ? `${set} ` : ''}${rows.length - bad.length}/${rows.length} passed`)
 process.exit(bad.length === 0 ? 0 : 1)
