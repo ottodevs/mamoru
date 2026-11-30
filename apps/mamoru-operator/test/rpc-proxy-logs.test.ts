@@ -281,7 +281,7 @@ describe('a log range needs an independent witness', () => {
     expect(w.logsCalls(DRPC).length).toBe(1)
   })
 
-  test('nothing about a provider is remembered between requests: it is checked again on every range', async () => {
+  test('nothing about a log provider is remembered between requests: it is checked again on every range', async () => {
     const w = world(LOGS)
     const proxy = startRpcProxy(ALCHEMY, { fetch: w.fetch, fallbacks: FALLBACKS, logRanges: {} })
     const ask = async (to: number) =>
@@ -296,15 +296,16 @@ describe('a log range needs an independent witness', () => {
       proxy.stop()
     }
     expect(w.blockCalls(PUBLICNODE)).toEqual([1149, 1149, 1100])
-    // The witness is asked again for the same block on the next request.
-    expect(w.blockCalls(ALCHEMY)).toEqual([1149, 1149, 1100])
+    // otto/mamoru#461: the witness's answer for a block is used again within WITNESS_TTL_MS, as the upstream's own block
+    // answers are (`recent`); the provider whose logs are checked is asked after every range.
+    expect(w.blockCalls(ALCHEMY)).toEqual([1149, 1100])
     expect(w.logsCalls(DRPC).length).toBe(2)
     expect(w.providers[PUBLICNODE]!.calls.some((c) => c.method === 'eth_blockNumber')).toBe(false)
   })
 
-  test('ranges of one request that end at the same block share one witness answer; the next request asks again', async () => {
+  test('ranges of one request that end at the same block share one witness answer; the next request past the witness time asks again', async () => {
     const w = world(LOGS)
-    const proxy = startRpcProxy(ALCHEMY, { fetch: w.fetch, fallbacks: FALLBACKS, logRanges: {} })
+    const proxy = startRpcProxy(ALCHEMY, { fetch: w.fetch, fallbacks: FALLBACKS, logRanges: {}, witnessTtlMs: 1 })
     const range = (id: number, from: number) => ({ jsonrpc: '2.0', id, method: 'eth_getLogs', params: [{ fromBlock: hex(from), toBlock: hex(1149) }] })
     try {
       // A first range fills the memo of this request; the other two end at the same block.
@@ -314,6 +315,7 @@ describe('a log range needs an independent witness', () => {
       expect(w.blockCalls(PUBLICNODE)).toEqual([1149, 1149, 1149])
       expect(w.blockCalls(ALCHEMY).length).toBeLessThanOrEqual(3)
       const before = w.blockCalls(ALCHEMY).length
+      await Bun.sleep(5)
       await fetch(proxy.url, { method: 'POST', body: JSON.stringify(range(4, 1000)) })
       expect(w.blockCalls(ALCHEMY).length).toBe(before + 1)
     } finally {
@@ -576,6 +578,51 @@ describe('recent trusted block hashes as witnesses', () => {
     expect(r.result).toEqual(inOrder(1000, 1149))
     expect(w.logsCalls(PUBLICNODE).length).toBeGreaterThan(0)
     expect(w.logsCalls(DRPC).length + w.logsCalls(BASE_ORG).length).toBeGreaterThan(0)
+  })
+
+  test('otto/mamoru#461: two ranges of two requests ending at one block: its witness is asked once', async () => {
+    const w = world(LOGS)
+    const s = session(w)
+    try {
+      // Ten blocks each: the upstream serves both ranges, another operator witnesses their last block.
+      expect((await s.logs(1000, 1009)).result).toEqual(inOrder(1000, 1009))
+      expect((await s.logs(1005, 1009)).result).toEqual(inOrder(1005, 1009))
+    } finally {
+      s.stop()
+    }
+    expect(w.logsCalls(ALCHEMY)).toEqual([{ method: 'eth_getLogs', from: 1000, to: 1009 }, { method: 'eth_getLogs', from: 1005, to: 1009 }])
+    // The upstream's own block is read after each range; the witness once.
+    expect(w.blockCalls(ALCHEMY)).toEqual([1009, 1009])
+    expect(w.blockCalls(PUBLICNODE)).toEqual([1009])
+  })
+
+  test('otto/mamoru#461: a witness answer older than the time limit is not used again', async () => {
+    const w = world(LOGS)
+    const s = session(w, 1)
+    try {
+      await s.logs(1000, 1009)
+      await Bun.sleep(5)
+      await s.logs(1005, 1009)
+    } finally {
+      s.stop()
+    }
+    expect(w.blockCalls(PUBLICNODE)).toEqual([1009, 1009])
+  })
+
+  test('otto/mamoru#461: a witness answer is no witness of logs its own operator served', async () => {
+    const w = world(LOGS)
+    const s = session(w)
+    try {
+      // Ten blocks from the upstream (witnessed by publicnode), then publicnode's own range ending at the same block.
+      await s.logs(1000, 1009)
+      w.providers[ALCHEMY]!.down = true
+      expect((await s.logs(900, 1009)).result).toEqual(inOrder(900, 1009))
+    } finally {
+      s.stop()
+    }
+    // publicnode served the second range: its earlier answer for 1009 does not witness it; another operator is asked.
+    expect(w.logsCalls(PUBLICNODE)).toEqual([{ method: 'eth_getLogs', from: 900, to: 1009 }])
+    expect(w.blockCalls(DRPC).length + w.blockCalls(BASE_ORG).length).toBeGreaterThan(0)
   })
 
   test('the upstream reorged after its block was remembered and the log provider is still on the old fork: the proxy accepts within the time limit', async () => {
