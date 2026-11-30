@@ -5,8 +5,17 @@
 // Scope: accounts with env 'prod' or 'beta' that are not test accounts. An owner is a user: their Base account and
 // their sleeves on other chains are one owner ("account" in A1's S7–S9 means the owner's accounts added up).
 // Owners behind a figure are those contributing a non-zero amount to it.
+//
+// otto/mamoru#464: a Safe whose money went home. After Leave Monad the operator stops reading the sleeve, so its last
+// read (from before the burn) stays in account_snapshot_latest. The rule is the Portfolio value chart's (#460,
+// `bridgeMoves`): with the sleeve's latest read and its Base account's latest read, a minted home transfer the sleeve
+// read still holds and the Base read already holds is taken out of the sleeve. A sleeve left with under a cent is gone
+// home from the day of that mint: its read is neither stale nor live and is in no total (Base holds the money), and
+// from that day on it needs no daily row. Its earned history stays counted. The same transfers are taken out of each
+// day's closes, so the day of the mint does not count the money on both chains.
 import type { Db } from '../env.ts'
 import { loadEarned } from '../earned.ts'
+import { bridgeMoves, EMPTY } from '../accounts/value-series.ts'
 import { aprRun } from './privacy.ts'
 import type { GuardAprDay, GuardDepositsDay, GuardEarnedDay, GuardFigure, GuardInput, GuardSlice, GuardSplit } from './privacy.ts'
 
@@ -23,8 +32,8 @@ const FUNDED = 1 * USD
 type Account = { account_key: string; user_id: string; chain_id: number; created_day: string }
 type Latest = { account_key: string; chain_id: number; total_usdc: number; idle_usdc: number; lp_usdc: number; fees_usdc: number; owed_usdc: number; read_at: string; block: number; positions_json: string; tokens_json: string | null }
 type Position = { pool?: string; token0?: string; token1?: string; valueUsdc?: string; value0Usdc?: string; value1Usdc?: string; feesUsdc?: string; owedUsdc?: string }
-type Bridge = { id: string; direction: string; account_key: string; amount_usdc: number; state: string; burn_block: number | null; minted_block: number | null }
-type Daily = { day: string; account_key: string; chain_id: number; total_close_usdc: number; idle_close_usdc: number; lp_close_usdc: number; fees_open_usdc: number; fees_close_usdc: number; collected_usdc: number | null }
+type Bridge = { id: string; direction: string; account_key: string; amount_usdc: number; state: string; burn_block: number | null; minted_block: number | null; minted_at?: string | null }
+type Daily = { day: string; account_key: string; chain_id: number; block_close: number; total_close_usdc: number; idle_close_usdc: number; lp_close_usdc: number; fees_open_usdc: number; fees_close_usdc: number; collected_usdc: number | null }
 
 /** A read older than this makes the snapshot figures incomplete (A1: stale reads hide the figure). */
 const STALE_READ_MS = 60 * 60 * 1000
@@ -82,6 +91,37 @@ export function inFlightNow(bridges: readonly Bridge[], latestOf: (chainId: numb
     if (amount) moves.push({ baseKey: b.account_key, chainId: dstChain, amount })
   }
   return { moves, unplaced }
+}
+
+/**
+ * Sleeves whose money went home (#464), as `MONAD:<sleeve key>` -> the day of the last mint that emptied them, with
+ * the ids of those transfers. Same rule as the value chart (`bridgeMoves`): the minted home transfers the sleeve's
+ * latest read still holds and its Base account's latest read already holds are taken out of the sleeve; under a cent
+ * left (EMPTY) is gone. A transfer minted before the sleeve's read (burned at or before its block) is in that read's
+ * past and takes nothing out, so the sleeve stays live. A mint without its time is not placed by day: not gone.
+ */
+export function goneHomeSleeves(
+  rows: readonly Latest[],
+  bridges: readonly Bridge[],
+  baseKeyOf: (chainId: number, sleeveKey: string) => string | undefined,
+  latestOf: (chainId: number, accountKey: string) => Latest | undefined,
+): { since: Map<string, string>; bridgeIds: Set<string> } {
+  const since = new Map<string, string>()
+  const bridgeIds = new Set<string>()
+  for (const r of rows) {
+    if (r.chain_id !== MONAD) continue
+    const baseKey = baseKeyOf(r.chain_id, r.account_key)
+    const base = baseKey ? latestOf(BASE, baseKey) : undefined
+    if (!baseKey || !base) continue
+    const own = bridges.filter((b) => b.account_key === baseKey)
+    const taken = bridgeMoves(own, { total: base.total_usdc, block: base.block }, { total: r.total_usdc, block: r.block }).out.get(MONAD) ?? 0
+    if (taken <= 0 || r.total_usdc - taken >= EMPTY) continue
+    const held = own.filter((b) => b.direction === 'home' && b.state === 'minted' && b.burn_block !== null && b.minted_block !== null && r.block < b.burn_block && base.block >= b.minted_block)
+    if (!held.length || held.some((b) => !b.minted_at)) continue
+    since.set(`${MONAD}:${r.account_key}`, held.map((b) => b.minted_at!.slice(0, 10)).sort().at(-1)!)
+    for (const b of held) bridgeIds.add(b.id)
+  }
+  return { since, bridgeIds }
 }
 
 /** One account row's value split by token, place and chain (raw USDC). Null when the row lacks the A1-D2 detail. */
@@ -164,6 +204,8 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   const chainsWithAccounts = new Set(accounts.map((a) => a.chain_id))
   const sleeveByUser = new Map(accounts.filter((a) => a.chain_id === MONAD).map((a) => [a.user_id, a.account_key]))
   const baseUserOf = new Map(accounts.filter((a) => a.chain_id === BASE).map((a) => [a.account_key, a.user_id]))
+  const baseKeyByUser = new Map(accounts.filter((a) => a.chain_id === BASE).map((a) => [a.user_id, a.account_key]))
+  const baseKeyOf = (chainId: number, key: string) => baseKeyByUser.get(userOfKey(chainId, key) ?? '')
 
   // ---- Snapshots from the latest reads ----
   const latestRows = (await db
@@ -174,17 +216,20 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   // never read (created, never activated: no Safe it tracks) has no row and holds nothing it manages.
   const chainsRead = new Set(latestRows.map((r) => r.chain_id))
   const everyAccountRead = [...chainsWithAccounts].every((c) => chainsRead.has(c))
-  const freshRows = latestRows.every((r) => nowMs - Date.parse(r.read_at) <= STALE_READ_MS)
   let bridges: Bridge[] = []
   let bridgesKnown = true
   try {
-    bridges = (await db.prepare("SELECT id, direction, account_key, amount_usdc, state, burn_block, minted_block FROM yield_ledger_bridges WHERE state IN ('sending', 'requested', 'burned', 'minted')").all<Bridge>()).results.filter((b) => baseUserOf.has(b.account_key))
+    bridges = (await db.prepare("SELECT id, direction, account_key, amount_usdc, state, burn_block, minted_block, minted_at FROM yield_ledger_bridges WHERE state IN ('sending', 'requested', 'burned', 'minted')").all<Bridge>()).results.filter((b) => baseUserOf.has(b.account_key))
   } catch {
     bridgesKnown = false
   }
-  const flight = inFlightNow(bridges, (c, k) => latest.get(`${c}:${k}`), (k) => sleeveByUser.get(baseUserOf.get(k) ?? ''))
-  const snapshotComplete = latestRows.length > 0 && everyAccountRead && freshRows && bridgesKnown && !flight.unplaced
-  const dataAsOf = minIso(latestRows.map((r) => r.read_at))
+  // A sleeve gone home is out of the snapshot (#464); the transfers that emptied it are not in flight either.
+  const goneHome = goneHomeSleeves(latestRows, bridges, baseKeyOf, (c, k) => latest.get(`${c}:${k}`))
+  const liveRows = latestRows.filter((r) => !goneHome.since.has(`${r.chain_id}:${r.account_key}`))
+  const freshRows = liveRows.every((r) => nowMs - Date.parse(r.read_at) <= STALE_READ_MS)
+  const flight = inFlightNow(bridges.filter((b) => !goneHome.bridgeIds.has(b.id)), (c, k) => latest.get(`${c}:${k}`), (k) => sleeveByUser.get(baseUserOf.get(k) ?? ''))
+  const snapshotComplete = liveRows.length > 0 && everyAccountRead && freshRows && bridgesKnown && !flight.unplaced
+  const dataAsOf = minIso(liveRows.map((r) => r.read_at))
 
   // Contributions per owner; an owner backs a figure only with at least FUNDED in it (no dust owners, review P1).
   const s1 = new Contrib()
@@ -195,7 +240,7 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   const byChain = new Map<string, Contrib>()
   const into = (m: Map<string, Contrib>, k: string) => m.get(k) ?? m.set(k, new Contrib()).get(k)!
   let splitComplete = snapshotComplete
-  for (const r of latestRows) {
+  for (const r of liveRows) {
     const user = userOfKey(r.chain_id, r.account_key)!
     const working = r.total_usdc - r.idle_usdc - r.fees_usdc - r.owed_usdc
     s1.add(user, r.total_usdc)
@@ -247,11 +292,13 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
       dayComplete = false
       continue
     }
-    earnedAt.push(e.asOf)
     const t = Number(e.totalUsd)
-    let d = Number(e.last24hUsd)
     total += t
     totalOwners.add(a.user_id, t)
+    // A sleeve gone home earned what it earned; its last 24 h are those before its old read, and it sets no time.
+    if (goneHome.since.has(`${a.chain_id}:${a.account_key}`)) continue
+    earnedAt.push(e.asOf)
+    let d = Number(e.last24hUsd)
     if (e.status !== 'complete') totalComplete = false
     // earned.ts names the accrued change over the window as not counted until it reads fee samples; with them here
     // (spec 013 B5, account_worked_samples.fees_usd) the window is complete.
@@ -280,7 +327,7 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
 
   // ---- Days (T1, T2, T3, S6) from account_daily ----
   const daily = (await db
-    .prepare("SELECT d.day, d.account_key, d.chain_id, d.total_close_usdc, d.idle_close_usdc, d.lp_close_usdc, d.fees_open_usdc, d.fees_close_usdc, d.collected_usdc FROM account_daily d WHERE d.env IN ('prod', 'beta') ORDER BY d.day")
+    .prepare("SELECT d.day, d.account_key, d.chain_id, d.block_close, d.total_close_usdc, d.idle_close_usdc, d.lp_close_usdc, d.fees_open_usdc, d.fees_close_usdc, d.collected_usdc FROM account_daily d WHERE d.env IN ('prod', 'beta') ORDER BY d.day")
     .all<Daily>()).results.filter((r) => userOfKey(r.chain_id, r.account_key) !== undefined)
   // Receipts that exist but are not priced yet make their day incomplete (a NULL collected with no receipt is 0).
   const unpriced = new Set<string>()
@@ -315,6 +362,22 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   const chainsKnownOn = (day: string, chains: readonly number[]) => chains.every((c) => (createdByChain.get(c) ?? '9999') > day || (firstByChain.get(c) ?? '9999') <= day)
   const allKnownFrom = firstByChain.size ? [...firstByChain.values()].sort()[0]! : null
   const today = now.toISOString().slice(0, 10)
+  // Each day's closes with the transfers both closes hold taken out of the source once (the value chart's rule): the
+  // day of a mint home does not count the money on Monad and on Base.
+  const closeOf = new Map(daily.map((r) => [`${r.day}:${r.chain_id}:${r.account_key}`, r]))
+  const bridgesOf = new Map<string, Bridge[]>()
+  for (const b of bridges) bridgesOf.set(b.account_key, [...(bridgesOf.get(b.account_key) ?? []), b])
+  const takenOut = (r: Daily): number => {
+    const user = userOfKey(r.chain_id, r.account_key)!
+    const baseKey = baseKeyByUser.get(user)
+    const sleeveKey = sleeveByUser.get(user)
+    if (!baseKey || !sleeveKey || (r.chain_id !== BASE && r.chain_id !== MONAD)) return 0
+    const base = closeOf.get(`${r.day}:${BASE}:${baseKey}`)
+    const sleeve = closeOf.get(`${r.day}:${MONAD}:${sleeveKey}`)
+    if (!base || !sleeve) return 0
+    const out = bridgeMoves(bridgesOf.get(baseKey) ?? [], { total: base.total_close_usdc, block: base.block_close }, { total: sleeve.total_close_usdc, block: sleeve.block_close }).out
+    return out.get(r.chain_id) ?? 0
+  }
   type DayAcc = { earned: Contrib; collected: Contrib; capital: Contrib; deposits: Contrib; rows: Set<string>; complete: boolean }
   const newDay = (): DayAcc => ({ earned: new Contrib(), collected: new Contrib(), capital: new Contrib(), deposits: new Contrib(), rows: new Set(), complete: true })
   const perChainDays = (chain: number | null) => {
@@ -345,7 +408,7 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
       acc.earned.add(user, r.fees_close_usdc - r.fees_open_usdc + collected + vy)
       acc.collected.add(user, collected)
       acc.capital.add(user, (prev + working) / 2)
-      acc.deposits.add(user, r.total_close_usdc)
+      acc.deposits.add(user, Math.max(0, r.total_close_usdc - takenOut(r)))
     }
     return days
   }
@@ -360,7 +423,9 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   const rowsComplete = (day: string, d: DayAcc, chains: readonly number[]) =>
     [...span.entries()].every(([k, x]) => {
       if (!chains.includes(Number(k.split(':')[0]))) return true
-      const live = (latest.get(k)?.total_usdc ?? 0) > FUNDED
+      // Gone home (#464): not live from the day of the mint on, so the days after its last row need none.
+      const goneSince = goneHome.since.get(k)
+      const live = (latest.get(k)?.total_usdc ?? 0) > FUNDED && !(goneSince !== undefined && day >= goneSince)
       return day < x.first || (day > x.last && !live) || d.rows.has(k)
     })
   const dayList = (days: Map<string, DayAcc>, from: string | null, chains: readonly number[]) => {

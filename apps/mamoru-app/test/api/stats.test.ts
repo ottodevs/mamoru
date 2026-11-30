@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import type { StatsView } from '@mamoru/domain'
 import { memoryD1 } from './d1.ts'
 import { harness } from './helpers.ts'
-import { inFlightNow, rowExposure, statsInput } from '../../src/api/stats/queries.ts'
+import { goneHomeSleeves, inFlightNow, rowExposure, statsInput } from '../../src/api/stats/queries.ts'
 import { guardStats } from '../../src/api/stats/privacy.ts'
 import { refreshStatsView, STORED_TTL_S } from '../../src/api/stats/routes.ts'
 
@@ -33,10 +33,10 @@ function latest(db: Db, chain: number, key: string, o: { idle: number; lp: numbe
      VALUES (${chain}, '${key}-${chain}', '${key}', 'prod', ${o.block ?? 100}, '${o.readAt ?? READ}', 1, ${o.idle}, ${o.lp}, ${fees}, 0, ${o.idle + o.lp + fees + o.vault}, '${JSON.stringify(positions)}', '${o.readAt ?? READ}', ${tokens})`,
   )
 }
-function daily(db: Db, day: string, chain: number, key: string, o: { total: number; idle: number; lp: number; feesOpen?: number; feesClose?: number; collected?: number | null }) {
+function daily(db: Db, day: string, chain: number, key: string, o: { total: number; idle: number; lp: number; feesOpen?: number; feesClose?: number; collected?: number | null; block?: number }) {
   db.raw.exec(
     `INSERT INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc, collected_usdc)
-     VALUES ('${day}', ${chain}, '${key}-${chain}', '${key}', 'prod', 1, 1, ${o.total}, ${o.total}, ${o.idle}, ${o.lp}, ${o.feesOpen ?? 0}, ${o.feesClose ?? 0}, ${o.collected ?? 'NULL'})`,
+     VALUES ('${day}', ${chain}, '${key}-${chain}', '${key}', 'prod', 1, ${o.block ?? 1}, ${o.total}, ${o.total}, ${o.idle}, ${o.lp}, ${o.feesOpen ?? 0}, ${o.feesClose ?? 0}, ${o.collected ?? 'NULL'})`,
   )
 }
 
@@ -336,5 +336,78 @@ describe('GET /api/stats reads the view the cron stored', () => {
     }) as typeof db.prepare
     const v = (await (await h.request('/api/stats')).json()) as StatsView
     expect(v.snapshots.totalDeposits).toBeUndefined()
+  })
+})
+
+describe('otto/mamoru#464: a sleeve whose money went home', () => {
+  const OLD = '2026-11-03T10:00:00.000Z'
+  function bridge(db: Db, id: string, key: string, amount: number, burn: number, minted: number, mintedAt: string) {
+    db.raw.exec(
+      `INSERT INTO yield_ledger_bridges (id, direction, account_key, env, amount_usdc, state, burn_block, burn_at, minted_block, minted_at, updated_at)
+       VALUES ('${id}', 'home', '${key}', 'prod', ${amount}, 'minted', ${burn}, '${mintedAt}', ${minted}, '${mintedAt}', '${mintedAt}')`,
+    )
+  }
+  /** platform(5) plus u4's sleeve, last read on 3 Nov (block 500, $80), and days 1–5 Nov; the sleeve's rows end on 3 Nov. */
+  function left(home: 'after-read' | 'before-read' | 'none') {
+    const db = platform(5)
+    account(db, 'mon-4', 'u4', 143, addr(4))
+    latest(db, 143, 'mon-4', { idle: 80 * USDC, lp: 0, vault: 0, readAt: OLD, block: 500 })
+    for (const day of ['2026-11-01', '2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05']) {
+      for (let i = 1; i <= 5; i++) daily(db, day, 8453, `key-${i}`, { total: 300 * USDC, idle: 100 * USDC, lp: 200 * USDC, feesClose: 0.05 * USDC, block: day < '2026-11-03' ? 85 : 95 })
+      for (let i = 1; i <= 3; i++) daily(db, day, 143, `mon-${i}`, { total: 50 * USDC, idle: 50 * USDC, lp: 0, block: 1000 })
+      if (day <= '2026-11-03') daily(db, day, 143, 'mon-4', { total: 80 * USDC, idle: 80 * USDC, lp: 0, block: 500 })
+    }
+    // Burned on Monad after the sleeve's read (600 > 500) and minted on Base by the Base reads (90 <= 95, 100).
+    if (home === 'after-read') bridge(db, 'home-1', 'key-4', 80 * USDC, 600, 90, '2026-11-03T10:20:00.000Z')
+    // Burned before the sleeve's read: that read is after the transfer and still holds $80 of its own.
+    if (home === 'before-read') bridge(db, 'home-1', 'key-4', 80 * USDC, 400, 90, '2026-11-03T09:00:00.000Z')
+    return db
+  }
+
+  test('its stale read neither withholds the snapshot nor counts in any total', async () => {
+    const v = guardStats(await statsInput(left('after-read'), NOW))
+    expect(v.snapshots.totalDeposits?.value).toBe(3150) // Base holds the $80 now; the sleeve's old read is not added
+    expect(v.snapshots.idleCapital?.value).toBe(650)
+    expect(v.snapshots.largestAccount?.value).toBe(650)
+    expect(v.distributions.byChain).toEqual([{ key: 'Base', usd: 3000, pct: 95.2 }, { key: 'Monad', usd: 150, pct: 4.8 }])
+    expect(v.distributions.byToken).toBeDefined()
+    expect(v.dataAsOf).toBe(READ)
+  })
+
+  test('the days from the mint on are complete, and the day of the mint counts the money once', async () => {
+    const input = await statsInput(left('after-read'), NOW)
+    expect(input.totalDeposits.map((d) => [d.day, d.usd, d.complete])).toEqual([
+      ['2026-11-01', 1730, true],
+      ['2026-11-02', 1730, true],
+      ['2026-11-03', 1650, true], // Base's close already holds the mint, the sleeve's close is from before the burn
+      ['2026-11-04', 1650, true],
+      ['2026-11-05', 1650, true],
+    ])
+    expect(guardStats(input).series.totalDeposits?.at(-1)).toEqual({ day: '2026-11-05', usd: 1650 })
+  })
+
+  test('no home transfer: the funded stale sleeve still withholds the snapshot and leaves the days after its rows incomplete', async () => {
+    const input = await statsInput(left('none'), NOW)
+    expect(guardStats(input).snapshots.totalDeposits).toBeUndefined()
+    expect(input.totalDeposits.filter((d) => !d.complete).map((d) => d.day)).toEqual(['2026-11-04', '2026-11-05'])
+  })
+
+  test('a transfer minted before the sleeve\'s last read does not make it gone', async () => {
+    const input = await statsInput(left('before-read'), NOW)
+    expect(guardStats(input).snapshots.totalDeposits).toBeUndefined()
+    expect(input.totalDeposits.filter((d) => !d.complete).map((d) => d.day)).toEqual(['2026-11-04', '2026-11-05'])
+  })
+
+  test('goneHomeSleeves: only a sleeve emptied (under a cent left) by mints the Base read holds', () => {
+    const row = (total: number, block: number) => ({ account_key: 's', chain_id: 143, total_usdc: total, idle_usdc: total, lp_usdc: 0, fees_usdc: 0, owed_usdc: 0, read_at: OLD, block, positions_json: '[]', tokens_json: null })
+    const base = { ...row(0, 100), account_key: 'b', chain_id: 8453 }
+    const t = (amount: number, burn: number, minted: number, mintedAt: string | null = '2026-11-03T10:20:00.000Z') => ({ id: `x${burn}`, direction: 'home', account_key: 'b', amount_usdc: amount, state: 'minted', burn_block: burn, minted_block: minted, minted_at: mintedAt })
+    const gone = (r: ReturnType<typeof row>, bs: ReturnType<typeof t>[]) => goneHomeSleeves([r], bs, () => 'b', (c) => (c === 8453 ? base : r)).since
+    expect(gone(row(80 * USDC, 500), [t(80 * USDC, 600, 90)])).toEqual(new Map([['143:s', '2026-11-03']]))
+    expect(gone(row(80 * USDC + 5_000, 500), [t(80 * USDC, 600, 90)]).size).toBe(1) // half a cent of dust left
+    expect(gone(row(80 * USDC, 500), [t(50 * USDC, 600, 90)]).size).toBe(0) // $30 still there
+    expect(gone(row(80 * USDC, 500), [t(80 * USDC, 400, 90)]).size).toBe(0) // burned before the read
+    expect(gone(row(80 * USDC, 500), [t(80 * USDC, 600, 150)]).size).toBe(0) // Base has not read the mint yet
+    expect(gone(row(80 * USDC, 500), [t(80 * USDC, 600, 90, null)]).size).toBe(0) // a mint not placed in time
   })
 })
