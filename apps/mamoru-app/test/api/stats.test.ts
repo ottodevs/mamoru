@@ -202,13 +202,15 @@ describe('days: T1, T2, T3 and S6 from account_daily', () => {
     expect(apr.filter((p) => p.apr7d !== undefined).map((p) => p.day)).toEqual(['2026-11-11'])
   })
 
-  test('more than three incomplete trailing days: the data is stale and the series are withheld', async () => {
+  test('more than three incomplete trailing days: the charts end at the last known day; the 7-day figure for now is withheld', async () => {
     const db = history(12, { vaultFrom: 8 })
     const input = await statsInput(db, LATER)
     const v = guardStats(input)
-    expect(v.series.totalDeposits).toBeUndefined()
-    expect(v.series.apr).toBeUndefined()
+    expect(v.series.totalDeposits?.at(-1)?.day).toBe('2026-11-07')
+    expect(v.series.earnedPerDay?.at(-1)?.day).toBe('2026-11-07')
+    expect(v.series.apr?.all.at(-1)?.day).toBe('2026-11-07')
     expect(input.snapshots.apr7d?.complete).toBe(false)
+    expect(v.snapshots.apr7d).toBeUndefined()
   })
 })
 
@@ -253,6 +255,40 @@ describe('review fixes', () => {
     expect(guardStats(await statsInput(db, NOW)).snapshots.totalDeposits?.value).toBe(3150)
     latest(db, 8453, 'key-9', { idle: 0, lp: 0, vault: 0, readAt: '2026-11-06T12:00:00.000Z' })
     expect(guardStats(await statsInput(db, NOW)).snapshots.totalDeposits).toBeUndefined()
+  })
+
+  test('a Monad sleeve nobody reads after its money went home does not withhold any figure or series (30 Nov outage)', async () => {
+    const db = platform(5)
+    // mon-1's owner went home: the minted return is on Base; the sleeve's last read (with money) is two days old.
+    db.raw.exec(`UPDATE account_snapshot_latest SET read_at = '2026-11-04T12:00:00.000Z' WHERE account_key = 'mon-1'`)
+    db.raw.exec(`INSERT INTO yield_ledger_bridges (id, direction, account_key, amount_usdc, state, burn_block, minted_block, env, updated_at) VALUES ('h1', 'home', 'key-1', ${50 * USDC}, 'minted', 900, 120, 'prod', '${READ}')`)
+    // mon-2 holds nothing and is not read any more either.
+    db.raw.exec(`UPDATE account_snapshot_latest SET read_at = '2026-11-04T12:00:00.000Z', idle_usdc = 0, total_usdc = 0 WHERE account_key = 'mon-2'`)
+    for (const day of ['2026-11-03', '2026-11-04', '2026-11-05']) {
+      for (let i = 1; i <= 5; i++) daily(db, day, 8453, `key-${i}`, { total: 300 * USDC, idle: 100 * USDC, lp: 200 * USDC, feesClose: 0.05 * USDC })
+      for (let i = 1; i <= 3; i++) if (day === '2026-11-03' || i === 3) daily(db, day, 143, `mon-${i}`, { total: 50 * USDC, idle: 50 * USDC, lp: 0 })
+    }
+    const v = guardStats(await statsInput(db, NOW))
+    expect(v.snapshots.totalDeposits?.value).toBe(3050) // 5 × 600 on Base + mon-3's 50; mon-1's last read is not counted
+    expect(v.distributions.byToken).toBeDefined()
+    expect(v.series.totalDeposits?.at(-1)?.day).toBe('2026-11-05')
+  })
+
+  test('a minted return smaller than the sleeve\'s last read does not close it', async () => {
+    const db = platform(5)
+    db.raw.exec(`UPDATE account_snapshot_latest SET read_at = '2026-11-04T12:00:00.000Z' WHERE account_key = 'mon-1'`)
+    db.raw.exec(`INSERT INTO yield_ledger_bridges (id, direction, account_key, amount_usdc, state, burn_block, minted_block, env, updated_at) VALUES ('h1', 'home', 'key-1', ${20 * USDC}, 'minted', 900, 120, 'prod', '${READ}')`)
+    expect(guardStats(await statsInput(db, NOW)).snapshots.totalDeposits).toBeUndefined()
+  })
+
+  test('a stale Monad sleeve still holding money with no return home keeps the snapshot withheld, not the series', async () => {
+    const db = platform(5)
+    db.raw.exec(`UPDATE account_snapshot_latest SET read_at = '2026-11-04T12:00:00.000Z' WHERE account_key = 'mon-1'`)
+    for (let i = 1; i <= 5; i++) daily(db, '2026-11-03', 8453, `key-${i}`, { total: 300 * USDC, idle: 100 * USDC, lp: 200 * USDC, feesClose: 0.05 * USDC })
+    for (let i = 1; i <= 3; i++) daily(db, '2026-11-03', 143, `mon-${i}`, { total: 50 * USDC, idle: 50 * USDC, lp: 0 })
+    const v = guardStats(await statsInput(db, NOW))
+    expect(v.snapshots.totalDeposits).toBeUndefined()
+    expect(v.series.totalDeposits?.at(-1)?.day).toBe('2026-11-03')
   })
 
   test('a gap in an account\'s daily rows leaves that day incomplete', async () => {

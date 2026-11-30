@@ -90,12 +90,19 @@ export function validRun<T>(points: readonly T[], ok: (p: T) => boolean, incompl
 
 const aprOk = (p: GuardAprDay) => p.complete && finite(p.earned) && finite(p.capital) && p.capital > 0 && enoughOwners(p.owners.size)
 
-/** The APR days that may be published: the one rule for the series and the 7-day snapshot. */
+/** The APR days behind the 7-day snapshot figure: a figure for now, so at most MAX_TRAILING_GAP days may be missing. */
 export const aprRun = (days: readonly GuardAprDay[]): GuardAprDay[] => validRun(days, aprOk, (p) => !p.complete)
+
+/**
+ * The points a chart publishes (Ot, 30 Nov): every closed day that is known, up to the last one. Missing recent days
+ * end the chart early (each point carries its day); they never blank the history, and one series failing never takes
+ * the others with it.
+ */
+export const seriesRun = <T>(points: readonly T[], ok: (p: T) => boolean, incomplete: (p: T) => boolean): T[] => validRun(points, ok, incomplete, Number.POSITIVE_INFINITY)
 
 /** Daily APR (percent) and, once 7 valid days exist, the 7-day figure from 7-day sums (capital-weighted, no compounding). */
 export function guardApr(days: readonly GuardAprDay[] | undefined): StatsAprPoint[] | undefined {
-  const run = aprRun(days ?? [])
+  const run = seriesRun(days ?? [], aprOk, (p) => !p.complete)
   if (!run.length) return undefined
   return run.map((p, i) => {
     const point: StatsAprPoint = { day: p.day, apr: round((p.earned / p.capital) * 365 * 100, 'pct') }
@@ -123,12 +130,12 @@ export function guardStats(input: GuardInput): StatsView {
   const all = guardApr(input.apr.all)
   const base = guardApr(input.apr.base)
   const monad = guardApr(input.apr.monad)
-  const earnedPerDay = validRun(input.earnedPerDay, (p) => p.complete && finite(p.usd) && finite(p.collectedUsd) && enoughOwners(p.owners.size), (p) => !p.complete).map((p) => ({
+  const earnedPerDay = seriesRun(input.earnedPerDay, (p) => p.complete && finite(p.usd) && finite(p.collectedUsd) && enoughOwners(p.owners.size), (p) => !p.complete).map((p) => ({
     day: p.day,
     usd: round(p.usd, 'cents'),
     ...(enoughOwners(p.collectors.size) || p.collectedUsd === 0 ? { collectedUsd: round(p.collectedUsd, 'cents') } : {}),
   }))
-  const totalDeposits = validRun(input.totalDeposits, (p) => p.complete && finite(p.usd) && enoughOwners(p.owners.size), (p) => !p.complete).map((p) => ({ day: p.day, usd: round(p.usd, 'dollars') }))
+  const totalDeposits = seriesRun(input.totalDeposits, (p) => p.complete && finite(p.usd) && enoughOwners(p.owners.size), (p) => !p.complete).map((p) => ({ day: p.day, usd: round(p.usd, 'dollars') }))
   const series: StatsView['series'] = {}
   if (all) series.apr = { all, ...(base ? { base } : {}), ...(monad ? { monad } : {}) }
   if (earnedPerDay.length) series.earnedPerDay = earnedPerDay
