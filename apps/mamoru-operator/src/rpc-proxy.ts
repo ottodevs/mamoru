@@ -840,6 +840,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
    * upstream first, then the other fallbacks. A witness that fails or does not have the block yet is skipped;
    * the first one that has it decides. Null when none has it.
    */
+  /** otto/mamoru#461: block hashes a witness answered (blockHash below) in the last WITNESS_TTL_MS, by block number. */
+  const witnessed = new Map<string, { url: string; hash: string; at: number }>()
   async function witnessHash(p: LogProvider, n: bigint, seen: Witnessed, deadline?: number): Promise<string | null> {
     const known = seen.get(String(n))
     if (known && !sameOperator(known.url, p.url)) return known.hash
@@ -851,10 +853,21 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     }
     // Independence is by operator, not by URL: another key or another spelling of the same provider is no witness.
     // Witnesses out of quota are passed over, unless every one is (#418, as for the providers of the range).
+    // otto/mamoru#461: what a witness answered for this block moments ago, for a range of another request (an
+    // observation reads its history and its deposits up to the same block, one request each): the same as asking it
+    // again, within the TTL that the trusted answers above are used in.
+    const vouched = witnessed.get(String(n))
+    if (vouched && Date.now() - vouched.at < witnessTtl && Date.now() >= vouched.at && !sameOperator(vouched.url, p.url)) {
+      seen.set(String(n), { url: vouched.url, hash: vouched.hash })
+      return vouched.hash
+    }
     for (const w of live(logProviders.filter((x) => !sameOperator(x.url, p.url)), (x) => x.url)) {
       const hash = await blockHash(w.url, n, deadline).catch(() => null)
       if (!hash) continue
       seen.set(String(n), { url: w.url, hash })
+      const at = Date.now()
+      for (const [k, v] of witnessed) if (at - v.at >= witnessTtl) witnessed.delete(k)
+      witnessed.set(String(n), { url: w.url, hash, at })
       return hash
     }
     return null

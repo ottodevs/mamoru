@@ -86,9 +86,10 @@ describe('observe through the proxy: logs and state from one chain view', () => 
     expect(obs).toEqual(ref.obs)
     expect(cursor).toEqual(ref.cursor)
     expect(state.count('eth_getLogs')).toBe(0)
-    expect(logs.count('eth_getLogs')).toBe(3)
+    // otto/mamoru#461: the history from the cursor to the head is one range, then the deposits.
+    expect(logs.count('eth_getLogs')).toBe(2)
     // After each range the log provider is asked for the block that ends it.
-    expect(blockReads(logs)).toEqual([900n, 1000n, 1000n])
+    expect(blockReads(logs)).toEqual([1000n, 1000n])
     expect(third.count()).toBe(0)
   })
 
@@ -106,7 +107,7 @@ describe('observe through the proxy: logs and state from one chain view', () => 
     // No block read beyond what the engine asks for: the blocks it just read from the upstream witness the end of each log range.
     // The account code is read here at the safe block, which settles that it is deployed.
     expect(state.byMethod()).toEqual({ eth_chainId: 1, eth_blockNumber: 1, eth_getBlockByNumber: 5, eth_getCode: 1, eth_call: 2 })
-    expect(logs.byMethod()).toEqual({ eth_getLogs: 3, eth_getBlockByNumber: 3 })
+    expect(logs.byMethod()).toEqual({ eth_getLogs: 2, eth_getBlockByNumber: 2 })
     expect(third.count()).toBe(0)
     // From the next review on the code is not asked again.
     state.requests.length = 0
@@ -144,8 +145,9 @@ describe('observe through the proxy: logs and state from one chain view', () => 
     expect(cursor).toEqual(ref.cursor)
     expect(cursor.hash).toBe(state.hashOf(900n))
     expect(cursor.events.some((e) => e.blockNumber === 860n)).toBe(false)
-    expect(logs.count('eth_getLogs')).toBe(3)
-    expect(third.count('eth_getLogs')).toBe(3)
+    // otto/mamoru#461: the history from the cursor to the head is one range, then the deposits.
+    expect(logs.count('eth_getLogs')).toBe(2)
+    expect(third.count('eth_getLogs')).toBe(2)
   })
 
   test('the upstream would agree with itself but no other provider answers: the observation fails and the cursor does not move', async () => {

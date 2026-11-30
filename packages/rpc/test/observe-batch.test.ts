@@ -63,7 +63,7 @@ function aggregates(c: FakeChain): { target: Address; callData: Hex }[][] {
 }
 
 describe('observe through Multicall3', () => {
-  test('one review of an account with 3 positions: 12 requests, 2 of them eth_call, and no account code once it is settled', async () => {
+  test('one review of an account with 3 positions: 11 requests, 2 of them eth_call, and no account code once it is settled', async () => {
     const c = chain()
     const cursor = historyCursor()
     // First review: the cursor reads the history from the activation block.
@@ -73,10 +73,10 @@ describe('observe through Multicall3', () => {
     c.requests.length = 0
     const obs = await observe(c.client, input({ historyCursor: cursor, depositsAfter: 900n }))
     expect(obs.positions.map((p) => p.tokenId)).toEqual([11n, 12n, 13n])
-    // Logs: the history up to the new safe block, the history above it, the deposits.
+    // Logs: the history from the cursor to the head, in one read split at the new safe block (otto/mamoru#461), the deposits.
     // The account code is read here at the safe block, which settles that it is deployed: the next review does not ask.
-    expect(c.byMethod()).toEqual({ eth_chainId: 1, eth_getBlockByNumber: 5, eth_getCode: 1, eth_call: 2, eth_getLogs: 3 })
-    expect(c.count()).toBe(12)
+    expect(c.byMethod()).toEqual({ eth_chainId: 1, eth_getBlockByNumber: 5, eth_getCode: 1, eth_call: 2, eth_getLogs: 2 })
+    expect(c.count()).toBe(11)
     c.requests.length = 0
     await observe(c.client, input({ historyCursor: cursor, depositsAfter: 900n }))
     expect(c.count('eth_getCode')).toBe(0)

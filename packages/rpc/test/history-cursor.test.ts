@@ -64,8 +64,8 @@ describe('readPositionHistoryFrom', () => {
     expect(cursor.through).toBe(145n)
     ranges.length = 0
     const second = await readPositionHistoryFrom(client, cursor, [1n, 2n], 100n, 200n, 195n)
-    // Second call: the stable part from 146, the unsafe tail from 196; nothing below the cursor again.
-    expect(ranges).toEqual([[146n, 195n], [196n, 200n]])
+    // Second call: one read from 146 to the head, split at the safe block (otto/mamoru#461); nothing below the cursor again.
+    expect(ranges).toEqual([[146n, 200n]])
     expect(cursor.through).toBe(195n)
     expect(cursor.events.every((e) => e.blockNumber <= 195n)).toBe(true)
     expect(second.map(key)).toEqual((await readPositionHistory(client, [1n, 2n], 100n, 200n)).map(key))
@@ -114,14 +114,16 @@ describe('readPositionHistoryFrom', () => {
     ;(client as any).request = async (q: any) => (order.push('logs'), request(q))
     const cursor = historyCursor()
     await readFrom(client, cursor, [1n], 100n, 150n, 145n, '0xa91').then(({ next }) => Object.assign(cursor, next))
-    // Stable range, then its last block, then the tail.
-    expect(order).toEqual(['logs', 'block 145', 'logs'])
+    // One read to the head (otto/mamoru#461), then the hash of the safe block it is split at.
+    expect(order).toEqual(['logs', 'block 145'])
     // A log provider on another view of block 190 (the hash the caller holds is not the one read after the logs).
     forks.add(190n)
-    const { next } = await readFrom(client, cursor, [1n], 100n, 200n, 190n, '0xabe')
+    const { events, next } = await readFrom(client, cursor, [1n], 100n, 200n, 190n, '0xabe')
     expect(next.through).toBe(145n)
     expect(next.hash).toBe('0xa91')
     expect(next.events.some((e) => e.blockNumber > 145n)).toBe(false)
+    // otto/mamoru#461: the cursor stays, and the one read is the tail: nothing of the range is missing.
+    expect(events.map(key)).toEqual((await readPositionHistory(client, [1n], 100n, 200n)).map(key))
   })
 
   test('a backfill whose cursor block changed during the read is thrown away', async () => {
@@ -351,10 +353,19 @@ describe('readPositionHistoryFrom catching up in slices (catchUpBlocks)', () => 
     expect(cursor.events).toEqual([])
   })
 
+  test('otto/mamoru#461: a tokenId the cursor holds and the caller no longer asks for is read, but never returned', async () => {
+    const { client } = fakeClient(LOGS)
+    const cursor = historyCursor()
+    await readPositionHistoryFrom(client, cursor, [1n, 2n], 100n, 120n, 110n)
+    const events = await readPositionHistoryFrom(client, cursor, [1n], 100n, 200n, 150n)
+    expect(events.map(key)).toEqual((await readPositionHistory(client, [1n], 100n, 200n)).map(key))
+    expect(cursor.events.map(key)).toEqual((await readPositionHistory(client, [1n, 2n], 100n, 150n)).map(key))
+  })
+
   test('without catchUpBlocks a cold cursor is one read, as before', async () => {
     const { client, ranges } = fakeClient(LOGS)
     await readPositionHistoryFrom(client, historyCursor(), [1n, 2n], 100n, 200n, 195n)
-    expect(ranges[0]).toEqual([100n, 195n])
+    expect(ranges).toEqual([[100n, 200n]])
   })
 })
 

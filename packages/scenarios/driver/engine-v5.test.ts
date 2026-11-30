@@ -179,6 +179,25 @@ describe('observation: admitted positions (otto/mamoru#171)', () => {
     })
   })
 
+  test('otto/mamoru#461: the positions are read in one request, with the marks each read alone gives', async () => {
+    await withEngine(V5, async (e, chain, state) => {
+      state.admitted.add(7n)
+      state.admitted.add(9n)
+      const out = await withAdmission(e, obs([pos(7n, POOL), pos(8n, POOL), pos(9n, POOL), pos(10n, null)]))
+      expect(out.positions.map((p) => p.admitted)).toEqual([true, false, true, undefined])
+      expect(chain.byMethod()).toEqual({ eth_call: 1 })
+    })
+  })
+
+  test('otto/mamoru#461: a read the batch could not answer fails the observation as before', async () => {
+    await withEngine(V5, async (e, chain) => {
+      chain.failRead(POLICY_V2, 'admittedPool(address,uint256)')
+      const err = await withAdmission(e, obs([pos(7n, POOL), pos(8n, POOL)])).catch((x) => x)
+      expect(err).toBeInstanceOf(ReasonError)
+      expect(err.code).toBe('OBS_RPC_UNAVAILABLE')
+    })
+  })
+
   test('v4 (no increase action): unchanged, and no read', async () => {
     await withEngine(V4, async (e, chain) => {
       const o = obs([pos(7n, POOL)])

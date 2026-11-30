@@ -812,22 +812,28 @@ export async function readPositionHistoryFrom(
     next.through = to
     next.hash = r.hash
   }
+  // otto/mamoru#461: the cursor's move and the tail are one log read, [through + 1, toBlock], split at `stable`: the same
+  // logs as a read ending at `stable` and one after it, in one request (and one witness of its last block) instead of
+  // two. The cursor still moves only to a block whose hash is the same before the read and after it; when it is not,
+  // the cursor stays and the whole read is the tail, as before. The tail ends at `toBlock`, whose hash the caller checks
+  // after this read (observe: the final block check). It starts after the cursor, never below it: a safe head that
+  // moved back cannot read a block twice.
+  let tail: ChainPositionEvent[]
   if (stable > next.through) {
-    // The cursor only moves to a block whose hash is the same before the read and after it.
     const before = await hashAt(stable)
-    const events = await historyEndingAt(client, [...next.ids].map(BigInt), next.through + 1n, stable, before, registry)
-    if (events) {
-      next.events.push(...events)
+    const read = await readPositionHistory(client, [...next.ids].map(BigInt), next.through + 1n, toBlock, registry)
+    if ((await client.getBlock({ blockNumber: stable })).hash === before) {
+      next.events.push(...read.filter((e) => e.blockNumber <= stable))
       next.through = stable
       next.hash = before
-    }
+      tail = read.filter((e) => e.blockNumber > stable)
+    } else tail = read
+  } else {
+    const tailFrom = next.through + 1n
+    tail = tailFrom <= toBlock ? await readPositionHistory(client, tokenIds, tailFrom, toBlock, registry) : []
   }
-  // The tail starts after the cursor, never below it: a safe head that moved back cannot read a block twice.
-  // It ends at `toBlock`, whose hash the caller checks after this read (observe: the final block check).
-  const tailFrom = next.through + 1n
-  const tail = tailFrom <= toBlock ? await readPositionHistory(client, tokenIds, tailFrom, toBlock, registry) : []
   const wanted = new Set(tokenIds.map(String))
-  return { events: [...next.events.filter((e) => wanted.has(String(e.tokenId)) && e.blockNumber <= toBlock), ...tail].sort(byChainOrder), next }
+  return { events: [...next.events.filter((e) => wanted.has(String(e.tokenId)) && e.blockNumber <= toBlock), ...tail.filter((e) => wanted.has(String(e.tokenId)))].sort(byChainOrder), next }
 }
 
 /**

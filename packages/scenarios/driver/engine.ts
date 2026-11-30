@@ -982,12 +982,30 @@ export class Engine {
     const asked = obs.positions.filter((p) => p.pool !== null && pools.includes(p.pool))
     let at: Address[]
     try {
-      at = await Promise.all(asked.map((p) => this.client.readContract({ address: ap.address, abi: mamoruActionPolicyV2Abi, functionName: 'admittedPool', args: [this.cfg.account, p.tokenId], blockNumber: obs.block.number })))
+      at = await this.admittedPools(ap.address, asked.map((p) => p.tokenId), obs.block.number)
     } catch (e) {
       throw new ReasonError('OBS_RPC_UNAVAILABLE', `MamoruActionPolicy.admittedPool at ${obs.block.number}: ${(e as Error).message.split('\n')[0]}`)
     }
     const admitted = new Map(asked.map((p, i) => [p.tokenId, isAddressEqual(at[i]!, entry(p.pool!, this.registry).address)]))
     return { ...obs, positions: obs.positions.map((p) => (admitted.has(p.tokenId) ? { ...p, admitted: admitted.get(p.tokenId)! } : p)) }
+  }
+
+  /**
+   * otto/mamoru#461: `admittedPool` of each position at `blockNumber`, in one Multicall3 request instead of one each. A
+   * read the batch did not answer is asked on its own (its error is the answer, as before), and a batch the provider
+   * refuses as a whole falls back to the reads one by one.
+   */
+  private async admittedPools(policy: Address, tokenIds: bigint[], blockNumber: bigint): Promise<Address[]> {
+    const one = (tokenId: bigint) => this.client.readContract({ address: policy, abi: mamoruActionPolicyV2Abi, functionName: 'admittedPool', args: [this.cfg.account, tokenId], blockNumber })
+    if (tokenIds.length < 2 || this.multicall3 === null) return Promise.all(tokenIds.map(one))
+    const batch = new Batch(this.client, this.multicall3, blockNumber)
+    const reads = tokenIds.map((tokenId) => batch.add(contractRead(this.client, { address: policy, abi: mamoruActionPolicyV2Abi, functionName: 'admittedPool', args: [this.cfg.account, tokenId], blockNumber })))
+    try {
+      await batch.run()
+    } catch {
+      return Promise.all(tokenIds.map(one))
+    }
+    return Promise.all(reads.map((r) => r.need() as Promise<Address>))
   }
 
   /**
