@@ -95,7 +95,7 @@ bad="$(git -C "$tmp" log --format='%h %G?' origin/main..HEAD | awk '$2 != "G"')"
 [ -z "$bad" ] || { echo "unsigned or badly signed commits:"; echo "$bad"; exit 1; } >&2
 [ -n "$(git -C "$tmp" log --format=%h origin/main..HEAD)" ] || { echo "PR #$pr has nothing to merge" >&2; exit 1; }
 
-# A change to operator auth, policy ids, finality or a public route carries the e2e:all table (#366): three reviewed
+# A change to operator auth, policy ids, finality or a public route carries the e2e smoke table (#366, #477): three reviewed
 # changes broke e2e nobody ran (docs/process/releasing.md).
 # Plumbing-stable format whatever the local git config (noprefix, color, external diff): the rule parses it.
 git -C "$tmp" -c core.quotePath=false diff --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ origin/main HEAD >"$tmp.diff"

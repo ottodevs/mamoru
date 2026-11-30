@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'bun:test'
 import { $ } from 'bun'
-import { allPassed, e2eReasons, e2eTable, waiverFor } from './e2e-rule.ts'
+import { readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { POLICY, QUARANTINE, SMOKE } from '../../../apps/mamoru-operator/test/e2e-sets.ts'
+import { allPassed, covers, e2eReasons, e2eTable, requiredSet, waiverFor } from './e2e-rule.ts'
 
 const diff = (file: string, ...lines: string[]) =>
   [`diff --git a/${file} b/${file}`, 'index 1..2 100644', `--- a/${file}`, `+++ b/${file}`, '@@ -1,2 +1,2 @@', ...lines].join('\n')
@@ -63,13 +66,45 @@ describe('e2eReasons', () => {
 })
 
 describe('e2eTable and allPassed', () => {
-  it('reads the summary line e2e:all prints last, alone on its line; only all-green passes', () => {
-    expect(e2eTable('## Tested\n```\nfork  PASS  41\n\n15/15 passed\n```')).toEqual({ passed: 15, total: 15 })
+  it('reads the summary line the runner prints last, alone on its line; only all-green passes', () => {
+    expect(e2eTable('## Tested\n```\nfork  PASS  41\n\n15/15 passed\n```')).toEqual({ set: 'all', passed: 15, total: 15 })
+    expect(e2eTable('smoke 6/6 passed')).toEqual({ set: 'smoke', passed: 6, total: 6 })
+    expect(e2eTable('smoke+policy 7/7 passed')).toEqual({ set: 'smoke+policy', passed: 7, total: 7 })
     expect(allPassed(e2eTable('15/15 passed'))).toBe(true)
     expect(allPassed(e2eTable('7/15 passed'))).toBe(false)
     expect(allPassed(e2eTable('0/0 passed'))).toBe(false)
     expect(e2eTable('ran e2e, 15/15 passed yesterday')).toBeUndefined()
     expect(allPassed(e2eTable(''))).toBe(false)
+  })
+})
+
+describe('requiredSet and covers (otto/mamoru#477)', () => {
+  it('policy ids or the registry need the policy move; other reasons the smoke set', () => {
+    expect(requiredSet(diff('apps/mamoru-operator/src/server.ts', '+x'))).toBe('smoke')
+    expect(requiredSet(diff('apps/mamoru-operator/src/operator.ts', "+  blockTag: 'safe'"))).toBe('smoke')
+    expect(requiredSet(diff('packages/policy/src/policies.ts', '+x'))).toBe('smoke+policy')
+    expect(requiredSet(diff('packages/registry/base.json', '+x'))).toBe('smoke+policy')
+    expect(requiredSet(diff('apps/mamoru-operator/src/operator.ts', '+const POLICY_ID = 1'))).toBe('smoke+policy')
+    expect(requiredSet(diff('packages/policy/src/policies.test.ts', '+x'))).toBe('smoke')
+    expect(requiredSet(diff('apps/mamoru-app/src/web/lib/mix.ts', '+  const id = acc.policyId'))).toBe('smoke')
+  })
+  it('a green table covers the set it ran and any smaller one, only with every script of its set', () => {
+    const n = SMOKE.length
+    const p = SMOKE.length + POLICY.length
+    expect(covers(e2eTable(`smoke ${n}/${n} passed`), 'smoke')).toBe(true)
+    expect(covers(e2eTable(`smoke ${n}/${n} passed`), 'smoke+policy')).toBe(false)
+    expect(covers(e2eTable(`smoke+policy ${p}/${p} passed`), 'smoke+policy')).toBe(true)
+    expect(covers(e2eTable(`smoke+policy ${p}/${p} passed`), 'smoke')).toBe(true)
+    expect(covers(e2eTable('16/16 passed'), 'smoke+policy')).toBe(true)
+    expect(covers(e2eTable('smoke 1/1 passed'), 'smoke')).toBe(false)
+    expect(covers(e2eTable(`smoke ${n - 1}/${n} passed`), 'smoke')).toBe(false)
+    expect(covers(undefined, 'smoke')).toBe(false)
+  })
+  it('the sets name scripts that exist, and nothing quarantined gates a merge', () => {
+    const dir = join(import.meta.dir, '../../../apps/mamoru-operator/test')
+    const files = new Set(readdirSync(dir))
+    for (const name of [...SMOKE, ...POLICY, ...Object.keys(QUARANTINE)]) expect(files.has(`e2e-${name}.ts`)).toBe(true)
+    for (const name of [...SMOKE, ...POLICY]) expect(QUARANTINE[name]).toBeUndefined()
   })
 })
 

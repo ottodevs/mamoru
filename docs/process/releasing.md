@@ -157,12 +157,16 @@ and each broke e2e nobody ran. Two things keep that from happening again:
   `bun run e2e:all` on origin/main at 03:30 with the operator's keyed RPCs. It posts to #mamoru-ops when the
   set of failing scripts changes and when main is green again; `mamoru-e2e-stale.timer` posts once a day
   while no green run exists for 48 h. Runs are in `~/.local/state/mamoru-ops-report/e2e-nightly.jsonl`.
-- **Merge rule.** A pull request that changes operator auth, policy ids, finality or a public route runs
-  `cd apps/mamoru-operator && bun run e2e:all` on its branch and pastes the table, down to the
-  `N/M passed` line, in its body, with every script passing. `scripts/merge-pr.sh` refuses it otherwise
-  (`scripts/release/lib/e2e-rule.ts` says which files and lines count). `MAMORU_E2E_WAIVED="<pr>: <why>"`
-  merges that one pull request anyway and posts the reason on it first; a script that already fails on main
-  is a reason, a slow run is not.
+- **Merge rule (smoke set since 30 Nov, otto/mamoru#477).** A pull request that changes operator auth, policy ids,
+  finality or a public route runs `cd apps/mamoru-operator && bun run e2e:smoke` on its branch (`--policy` added
+  when it touches policy ids or the registry) and pastes the table, down to the `smoke N/M passed` line, in its
+  body, with every script passing. `scripts/merge-pr.sh` refuses it otherwise (`scripts/release/lib/e2e-rule.ts`
+  says which files and lines count and which set). The smoke set (`apps/mamoru-operator/test/e2e-sets.ts`) is the
+  scripts green on main night after night: about 10 minutes, two at a time on their own forks, instead of the 2 h of
+  the full suite that one PR at a time held. Scripts failing on main for an outside reason are quarantined there,
+  each with its ticket: they keep running in the nightly and leave quarantine after three green nights.
+  `MAMORU_E2E_WAIVED="<pr>: <why>"` merges that one pull request anyway and posts the reason on it first; a smoke
+  script that already fails on main is a reason, a slow run is not.
 
 ## Repository settings
 
