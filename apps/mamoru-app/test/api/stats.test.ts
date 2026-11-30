@@ -5,6 +5,7 @@ import { harness } from './helpers.ts'
 import { goneHomeSleeves, inFlightNow, rowExposure, statsInput } from '../../src/api/stats/queries.ts'
 import { guardStats } from '../../src/api/stats/privacy.ts'
 import { refreshStatsView, STORED_TTL_S } from '../../src/api/stats/routes.ts'
+import { writeLeft } from '../../src/api/yield-ledger.ts'
 
 // Spec 013 amendment A1, task A1-D3: GET /api/stats v2 from D1 fixtures.
 
@@ -409,5 +410,48 @@ describe('otto/mamoru#464: a sleeve whose money went home', () => {
     expect(gone(row(80 * USDC, 500), [t(80 * USDC, 400, 90)]).size).toBe(0) // burned before the read
     expect(gone(row(80 * USDC, 500), [t(80 * USDC, 600, 150)]).size).toBe(0) // Base has not read the mint yet
     expect(gone(row(80 * USDC, 500), [t(80 * USDC, 600, 90, null)]).size).toBe(0) // a mint not placed in time
+  })
+})
+
+describe('otto/mamoru#464: a sleeve that left Monad with nothing', () => {
+  const OLD = '2026-11-03T10:00:00.000Z'
+  /** platform(5) plus u4's sleeve, last read on 3 Nov with `usd` in it; days 1–5 Nov, the sleeve's rows end on 3 Nov. */
+  function leftEmpty(usd: number) {
+    const db = platform(5)
+    account(db, 'mon-4', 'u4', 143, addr(4))
+    latest(db, 143, 'mon-4', { idle: usd * USDC, lp: 0, vault: 0, readAt: OLD, block: 500 })
+    for (const day of ['2026-11-01', '2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05']) {
+      for (let i = 1; i <= 5; i++) daily(db, day, 8453, `key-${i}`, { total: 300 * USDC, idle: 100 * USDC, lp: 200 * USDC, feesClose: 0.05 * USDC })
+      for (let i = 1; i <= 3; i++) daily(db, day, 143, `mon-${i}`, { total: 50 * USDC, idle: 50 * USDC, lp: 0 })
+      if (day <= '2026-11-03') daily(db, day, 143, 'mon-4', { total: usd * USDC, idle: usd * USDC, lp: 0 })
+    }
+    return db
+  }
+  // The operator's snapshot names the Safe left (its Stop), and the pull marks its row.
+  const markLeft = (db: Db, at: string) => writeLeft(db, { chainId: 143, block: '1', readAt: READ, pools: {}, safes: [], calls: 1, lastError: null, left: [{ safe: 'mon-4-143', at }] })
+
+  test('marked left after a $0 read: the snapshot is complete and the days after it are too', async () => {
+    const db = leftEmpty(0)
+    expect(await markLeft(db, '2026-11-03T11:18:00.000Z')).toBe(1)
+    const input = await statsInput(db, NOW)
+    const v = guardStats(input)
+    expect(v.snapshots.totalDeposits?.value).toBe(3150)
+    expect(v.dataAsOf).toBe(READ)
+    expect(input.totalDeposits.every((d) => d.complete)).toBe(true)
+  })
+
+  test('no mark: the same stale $0 sleeve still withholds the snapshot', async () => {
+    expect(guardStats(await statsInput(leftEmpty(0), NOW)).snapshots.totalDeposits).toBeUndefined()
+  })
+
+  test('a mark from before the last read, or a read that still held money, does not make it gone', async () => {
+    const before = leftEmpty(0)
+    await markLeft(before, '2026-11-03T09:00:00.000Z')
+    expect(guardStats(await statsInput(before, NOW)).snapshots.totalDeposits).toBeUndefined()
+    const funded = leftEmpty(80)
+    await markLeft(funded, '2026-11-03T11:18:00.000Z')
+    const input = await statsInput(funded, NOW)
+    expect(guardStats(input).snapshots.totalDeposits).toBeUndefined()
+    expect(input.totalDeposits.filter((d) => !d.complete).map((d) => d.day)).toEqual(['2026-11-04', '2026-11-05'])
   })
 })

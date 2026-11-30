@@ -12,7 +12,9 @@
 // read still holds and the Base read already holds is taken out of the sleeve. A sleeve left with under a cent is gone
 // home from the day of that mint: its read is neither stale nor live and is in no total (Base holds the money), and
 // from that day on it needs no daily row. Its earned history stays counted. The same transfers are taken out of each
-// day's closes, so the day of the mint does not count the money on both chains.
+// day's closes, so the day of the mint does not count the money on both chains. A sleeve the operator reports left
+// (`left_at`: the owner's Stop on a chain its engine settings exit) after its last read, which held under a cent, left
+// with nothing: gone from the day of that Stop the same way. A stale $0 read without that mark still withholds.
 import type { Db } from '../env.ts'
 import { loadEarned } from '../earned.ts'
 import { bridgeMoves, EMPTY } from '../accounts/value-series.ts'
@@ -30,7 +32,7 @@ export const STABLES = new Set(['USDC', 'USDT', 'USDbC', 'DAI', 'USDT0', 'AUSD']
 const FUNDED = 1 * USD
 
 type Account = { account_key: string; user_id: string; chain_id: number; created_day: string }
-type Latest = { account_key: string; chain_id: number; total_usdc: number; idle_usdc: number; lp_usdc: number; fees_usdc: number; owed_usdc: number; read_at: string; block: number; positions_json: string; tokens_json: string | null }
+type Latest = { account_key: string; chain_id: number; total_usdc: number; idle_usdc: number; lp_usdc: number; fees_usdc: number; owed_usdc: number; read_at: string; block: number; positions_json: string; tokens_json: string | null; left_at?: string | null }
 type Position = { pool?: string; token0?: string; token1?: string; valueUsdc?: string; value0Usdc?: string; value1Usdc?: string; feesUsdc?: string; owedUsdc?: string }
 type Bridge = { id: string; direction: string; account_key: string; amount_usdc: number; state: string; burn_block: number | null; minted_block: number | null; minted_at?: string | null }
 type Daily = { day: string; account_key: string; chain_id: number; block_close: number; total_close_usdc: number; idle_close_usdc: number; lp_close_usdc: number; fees_open_usdc: number; fees_close_usdc: number; collected_usdc: number | null }
@@ -97,7 +99,8 @@ export function inFlightNow(bridges: readonly Bridge[], latestOf: (chainId: numb
  * Sleeves whose money went home (#464), as `MONAD:<sleeve key>` -> the day of the last mint that emptied them, with
  * the ids of those transfers. Same rule as the value chart (`bridgeMoves`): the minted home transfers the sleeve's
  * latest read still holds and its Base account's latest read already holds are taken out of the sleeve; under a cent
- * left (EMPTY) is gone. A transfer minted before the sleeve's read (burned at or before its block) is in that read's
+ * left (EMPTY) is gone. A sleeve the operator reports left (`left_at`) after a read of under a cent is gone from that
+ * day, with no transfer. A transfer minted before the sleeve's read (burned at or before its block) is in that read's
  * past and takes nothing out, so the sleeve stays live. A mint without its time is not placed by day: not gone.
  */
 export function goneHomeSleeves(
@@ -110,6 +113,11 @@ export function goneHomeSleeves(
   const bridgeIds = new Set<string>()
   for (const r of rows) {
     if (r.chain_id !== MONAD) continue
+    // Left with nothing: the operator's Stop came after this read, and the read held under a cent.
+    if (r.left_at && Date.parse(r.left_at) >= Date.parse(r.read_at) && r.total_usdc < EMPTY) {
+      since.set(`${MONAD}:${r.account_key}`, r.left_at.slice(0, 10))
+      continue
+    }
     const baseKey = baseKeyOf(r.chain_id, r.account_key)
     const base = baseKey ? latestOf(BASE, baseKey) : undefined
     if (!baseKey || !base) continue
@@ -208,9 +216,16 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   const baseKeyOf = (chainId: number, key: string) => baseKeyByUser.get(userOfKey(chainId, key) ?? '')
 
   // ---- Snapshots from the latest reads ----
-  const latestRows = (await db
-    .prepare("SELECT account_key, chain_id, total_usdc, idle_usdc, lp_usdc, fees_usdc, owed_usdc, read_at, block, positions_json, tokens_json FROM account_snapshot_latest WHERE env IN ('prod', 'beta')")
-    .all<Latest>()).results.filter((r) => userOfKey(r.chain_id, r.account_key) !== undefined)
+  const latestSql = (left: boolean) => `SELECT account_key, chain_id, total_usdc, idle_usdc, lp_usdc, fees_usdc, owed_usdc, read_at, block, positions_json, tokens_json${left ? ', left_at' : ''} FROM account_snapshot_latest WHERE env IN ('prod', 'beta')`
+  let latestAll: Latest[]
+  try {
+    latestAll = (await db.prepare(latestSql(true)).all<Latest>()).results
+  } catch (e) {
+    // Before the left_at migration: no Safe is known left.
+    if (!/no such column|has no column/i.test(e instanceof Error ? e.message : String(e))) throw e
+    latestAll = (await db.prepare(latestSql(false)).all<Latest>()).results
+  }
+  const latestRows = latestAll.filter((r) => userOfKey(r.chain_id, r.account_key) !== undefined)
   const latest = new Map(latestRows.map((r) => [`${r.chain_id}:${r.account_key}`, r]))
   // Complete only if every chain with accounts has reads and every read is at most 1 h old. An account the operator
   // never read (created, never activated: no Safe it tracks) has no row and holds nothing it manages.

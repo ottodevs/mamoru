@@ -118,6 +118,21 @@ export type Snapshot = {
   calls: number
   /** spec 013 STATS-E8: CCTP transfers between the account's Safes still in the journals (Base snapshot only). */
   bridges?: BridgeWire[]
+  /** otto/mamoru#464: Safes not read any more because their owner left this chain (Operator.leftTargets). */
+  left?: LeftWire[]
+}
+
+/** otto/mamoru#464: a Safe whose owner left this chain: its Stop (sessions revoked) at `at`, in `block`. */
+export type LeftWire = { safe: string; at: string; block?: string }
+
+/** otto/mamoru#464: the left Safes ride on the snapshot; a failure to list them leaves the snapshot as read. */
+export function withLeft<S extends Snapshot>(snapshot: S, left: () => readonly LeftWire[]): S {
+  try {
+    return { ...snapshot, left: [...left()] }
+  } catch (e) {
+    console.error('snapshot: left Safes not listed', e instanceof Error ? e.message : String(e))
+    return snapshot
+  }
 }
 
 /**
