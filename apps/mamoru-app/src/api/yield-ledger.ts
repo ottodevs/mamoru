@@ -92,6 +92,8 @@ export type SnapshotWire = {
   receipts?: { safe: string; days: DayReceiptWire[]; events?: IncomeEventWire[]; vault?: AccountVaultWire}[]
   /** Spec 013 plan §3.5: CCTP transfers between an account's Safes (Base operator only). Absent: journals not read. */
   bridges?: BridgeWire[]
+  /** otto/mamoru#464: Safes not read any more because their owner left this chain, with that Stop's time. Absent: an older operator. */
+  left?: { safe: string; at: string; block?: string }[]
 }
 
 /** Spec 013 B8: one CCTP transfer from the operator's journals. */
@@ -487,6 +489,7 @@ export async function pullWorkedSamples(db: Db, chainId: number, operatorUrl: st
   const snapshot = await fetchSnapshot(operatorUrl, operatorSecret, fetcher)
   if (!snapshot || snapshot.chainId !== chainId) return null
   await writeAccountSnapshot(db, snapshot, now)
+  await writeLeftSafely(db, snapshot)
   const samples = await writeWorkedSamples(db, snapshot, now)
   await writeReceipts(db, snapshot, now)
   await writeIncomeSafely(db, snapshot, now)
@@ -503,6 +506,32 @@ async function writeStatsFactsSafely(db: Db, snapshot: SnapshotWire, now: Date):
     await writeBridges(db, snapshot, now)
   } catch (e) {
     console.error('yield-ledger: stats facts not written', e instanceof Error ? e.message : String(e))
+  }
+}
+
+/**
+ * otto/mamoru#464: marks the latest row of each Safe the operator reports left (`left_at`, the Stop's time). Only an
+ * existing row is marked: a Safe never read has nothing to mark. A failure (the column not migrated yet) is logged and
+ * leaves the rest of the pull written.
+ */
+/** Returns how many left Safes were sent to D1 (rows that exist and changed are the ones updated). */
+export async function writeLeft(db: Db, snapshot: SnapshotWire): Promise<number> {
+  let written = 0
+  for (const l of snapshot.left ?? []) {
+    if (typeof l.safe !== 'string' || typeof l.at !== 'string' || !Number.isFinite(Date.parse(l.at))) continue
+    await db
+      .prepare('UPDATE account_snapshot_latest SET left_at = ? WHERE chain_id = ? AND address = ? AND (left_at IS NULL OR left_at <> ?)')
+      .bind(l.at, snapshot.chainId, l.safe.toLowerCase(), l.at)
+      .run()
+    written++
+  }
+  return written
+}
+async function writeLeftSafely(db: Db, snapshot: SnapshotWire): Promise<void> {
+  try {
+    await writeLeft(db, snapshot)
+  } catch (e) {
+    console.error('yield-ledger: left Safes not written', e instanceof Error ? e.message : String(e))
   }
 }
 

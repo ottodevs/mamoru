@@ -4,7 +4,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { BASE_CHAIN_ID, chainOf, isChainId, overCap, ReasonError, type AccountContext, type AccountSavings, type Address, type MonadSellInput, type RemoteSpec, type ReturnHomeInput, type ReturnHomeStatus, type StopInput, type WhatsNew, type FundingView, type MoneyChain, type MoneyInFlight, type MoneyMap, type OpView, type OwnerSignature, type OwnerTxToSign, type PriceDivergenceLeg, type PriceDivergenceWarning, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
 import { address, baseRegistry, tokenMessengerV2Abi, entry, entryPointV07Abi, isDeployed, erc20Abi, mamoruActionPolicyV2Abi, monadRegistry, moduleRegistryAbi, nonfungiblePositionManagerAbi, registryFor, safeAbi, safe7579Abi, smartSessionAbi, type Registry, type RegistryName } from '@mamoru/registry'
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
-import type { SnapshotTarget } from './snapshot.ts'
+import type { LeftWire, SnapshotTarget } from './snapshot.ts'
 import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, restoreHistoryCursor, senderNotEoa, type HistoryCursor, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
 import { MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import {
@@ -1297,6 +1297,24 @@ export class Operator {
     return Object.values(this.store.state.accounts)
       .filter((a) => a.active || !!a.armed)
       .map((a) => ({ accountKey: a.accountKey, safe: a.ctx.address, active: !!a.active, armed: !!a.armed, ...(this.hasVaults(a) ? { vaults: true } : {}) }))
+  }
+
+  /**
+   * otto/mamoru#464: the Safes this operator stopped reading because the owner left the chain: the account's engine
+   * settings exit this chain (`chainExit`), its sessions are revoked by a confirmed Stop, and nothing runs or is armed on
+   * it. `at`/`block`: that Stop's. The snapshot carries them so Stats knows the last read is final, not stale.
+   */
+  leftTargets(): LeftWire[] {
+    const out: LeftWire[] = []
+    for (const a of Object.values(this.store.state.accounts)) {
+      if (a.active || a.armed || a.grants.length || !a.revoked.length) continue
+      const s = this.cfg.settings?.forAccount(a.accountKey)?.settings
+      if (!(s?.chainExit ?? []).some((e) => e.chainId === this.cfg.chainId)) continue
+      const stop = a.ops.filter((o) => o.kind === 'exit' && o.state === 'confirmed' && (o as StoredOp).revokes?.length).sort((x, y) => Date.parse(y.updatedAt) - Date.parse(x.updatedAt))[0]
+      if (!stop) continue
+      out.push({ safe: a.ctx.address, at: stop.updatedAt, ...(stop.block !== undefined ? { block: String(stop.block) } : {}) })
+    }
+    return out
   }
 
   /**

@@ -26,7 +26,7 @@ import { L1Bundler, paymasterFromEnv } from './paymaster.ts'
 import { QuotaBook } from './quota.ts'
 import { L1_PUBLIC_FALLBACKS, MONAD_PUBLIC_FALLBACKS, proveChain, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
 import { startServer } from './server.ts'
-import { readSnapshot, SnapshotLoop, snapshotIntervalMs, withBridges, withSavings, type Snapshot } from './snapshot.ts'
+import { readSnapshot, SnapshotLoop, snapshotIntervalMs, withBridges, withLeft, withSavings, type Snapshot } from './snapshot.ts'
 import { MULTICALL3, multicall3Of } from '@mamoru/rpc'
 import { StateStore, loadOrCreateKey, stampVaultFeeFrom } from './state.ts'
 import { EntryStore, withHoldValue } from './yield-entries.ts'
@@ -901,7 +901,8 @@ export async function bootOperator(o: BootOptions) {
     }
     const readMonad = () => readSnapshot(snapshotClient, multicall3Monad, chainId, registry, operator.snapshotTargets())
     monadSnapshot = new SnapshotLoop(
-      async () => withReceipts(await readMonad(), receipts.source, receipts.readReceipt, receipts.blockTime, receipts.safeBlock, tried, registry),
+      // otto/mamoru#464: and the Safes left on Monad, so Stats reads their last read as final.
+      async () => withLeft(await withReceipts(await readMonad(), receipts.source, receipts.readReceipt, receipts.blockTime, receipts.safeBlock, tried, registry), () => operator.leftTargets()),
       MONAD_SNAPSHOT_MS,
       () => budget.over(),
     )
