@@ -166,15 +166,9 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   const baseUserOf = new Map(accounts.filter((a) => a.chain_id === BASE).map((a) => [a.account_key, a.user_id]))
 
   // ---- Snapshots from the latest reads ----
-  const latestRows = (await db
+  const readRows = (await db
     .prepare("SELECT account_key, chain_id, total_usdc, idle_usdc, lp_usdc, fees_usdc, owed_usdc, read_at, block, positions_json, tokens_json FROM account_snapshot_latest WHERE env IN ('prod', 'beta')")
     .all<Latest>()).results.filter((r) => userOfKey(r.chain_id, r.account_key) !== undefined)
-  const latest = new Map(latestRows.map((r) => [`${r.chain_id}:${r.account_key}`, r]))
-  // Complete only if every chain with accounts has reads and every read is at most 1 h old. An account the operator
-  // never read (created, never activated: no Safe it tracks) has no row and holds nothing it manages.
-  const chainsRead = new Set(latestRows.map((r) => r.chain_id))
-  const everyAccountRead = [...chainsWithAccounts].every((c) => chainsRead.has(c))
-  const freshRows = latestRows.every((r) => nowMs - Date.parse(r.read_at) <= STALE_READ_MS)
   let bridges: Bridge[] = []
   let bridgesKnown = true
   try {
@@ -182,9 +176,32 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   } catch {
     bridgesKnown = false
   }
+  // A closed Monad sleeve (Monad takes no new money since 24 Nov): the operator stops reading it once its owner's
+  // money went home (a minted return) or it holds nothing. Its last read is not money it holds now: the return is
+  // counted on Base. Without this, one sleeve nobody reads any more hid every figure and, after three days, every series.
+  // Only when the minted returns cover the whole last read (to $1): a partial return keeps the sleeve, and its staleness.
+  const homeMinted = new Map<string, number>()
+  for (const b of bridges) {
+    if (b.direction !== 'home' || b.state !== 'minted') continue
+    const sleeve = sleeveByUser.get(baseUserOf.get(b.account_key) ?? '')
+    if (sleeve) homeMinted.set(sleeve, (homeMinted.get(sleeve) ?? 0) + b.amount_usdc)
+  }
+  const closedSleeve = (r: Latest) => r.chain_id === MONAD && nowMs - Date.parse(r.read_at) > STALE_READ_MS && r.total_usdc - (homeMinted.get(r.account_key) ?? 0) <= FUNDED
+  const latestRows = readRows.filter((r) => !closedSleeve(r))
+  const latest = new Map(latestRows.map((r) => [`${r.chain_id}:${r.account_key}`, r]))
+  // Complete only if every chain with accounts has reads and every read is at most 1 h old. An account the operator
+  // never read (created, never activated: no Safe it tracks) has no row and holds nothing it manages.
+  const chainsRead = new Set(readRows.map((r) => r.chain_id))
+  const everyAccountRead = [...chainsWithAccounts].every((c) => chainsRead.has(c))
+  const freshRows = latestRows.every((r) => nowMs - Date.parse(r.read_at) <= STALE_READ_MS)
   const flight = inFlightNow(bridges, (c, k) => latest.get(`${c}:${k}`), (k) => sleeveByUser.get(baseUserOf.get(k) ?? ''))
   const snapshotComplete = latestRows.length > 0 && everyAccountRead && freshRows && bridgesKnown && !flight.unplaced
   const dataAsOf = minIso(latestRows.map((r) => r.read_at))
+  if (!snapshotComplete) {
+    // Name what withholds the figures, so the next outage is found in the logs, not by a user.
+    const staleKeys = latestRows.filter((r) => nowMs - Date.parse(r.read_at) > STALE_READ_MS).map((r) => `${r.chain_id}:${r.account_key.slice(0, 8)}`)
+    console.error('stats: snapshot figures withheld', JSON.stringify({ rows: latestRows.length, everyAccountRead, staleKeys, bridgesKnown, unplaced: flight.unplaced }))
+  }
 
   // Contributions per owner; an owner backs a figure only with at least FUNDED in it (no dust owners, review P1).
   const s1 = new Contrib()
