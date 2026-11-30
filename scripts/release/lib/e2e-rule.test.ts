@@ -88,14 +88,16 @@ describe('requiredSet and covers (otto/mamoru#477)', () => {
     expect(requiredSet(diff('packages/policy/src/policies.test.ts', '+x'))).toBe('smoke')
     expect(requiredSet(diff('apps/mamoru-app/src/web/lib/mix.ts', '+  const id = acc.policyId'))).toBe('smoke')
   })
-  it('a green table covers the set it ran and any smaller one, only with every script of its set', () => {
+  it('a green smoke table covers the set it ran and any smaller one, only with every script of its set', () => {
     const n = SMOKE.length
     const p = SMOKE.length + POLICY.length
     expect(covers(e2eTable(`smoke ${n}/${n} passed`), 'smoke')).toBe(true)
     expect(covers(e2eTable(`smoke ${n}/${n} passed`), 'smoke+policy')).toBe(false)
     expect(covers(e2eTable(`smoke+policy ${p}/${p} passed`), 'smoke+policy')).toBe(true)
     expect(covers(e2eTable(`smoke+policy ${p}/${p} passed`), 'smoke')).toBe(true)
-    expect(covers(e2eTable('16/16 passed'), 'smoke+policy')).toBe(true)
+    // e2e:all with named scripts prints an unprefixed line for any subset: it never satisfies the rule.
+    expect(covers(e2eTable('1/1 passed'), 'smoke+policy')).toBe(false)
+    expect(covers(e2eTable('16/16 passed'), 'smoke')).toBe(false)
     expect(covers(e2eTable('smoke 1/1 passed'), 'smoke')).toBe(false)
     expect(covers(e2eTable(`smoke ${n - 1}/${n} passed`), 'smoke')).toBe(false)
     expect(covers(undefined, 'smoke')).toBe(false)

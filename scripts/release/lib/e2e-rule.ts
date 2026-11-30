@@ -72,10 +72,11 @@ export function e2eTable(body: string): Table | undefined {
 }
 export const allPassed = (t: { passed: number; total: number } | undefined): boolean => !!t && t.total > 0 && t.passed === t.total
 
-/** The table is all green and its set covers the one the diff needs, with every script of that set in it. */
+/** The table is all green and its set covers the one the diff needs, with every script of that set in it. A table
+ * without a set prefix does not count: `e2e:all <names>` prints one for any subset it was given. */
 export function covers(t: Table | undefined, need: SetName): boolean {
   if (!t || !allPassed(t)) return false
-  if (t.set === 'all') return true
+  if (t.set === 'all') return false
   if (need === 'smoke+policy' && t.set !== 'smoke+policy') return false
   return t.total === scriptsOf(t.set).length
 }

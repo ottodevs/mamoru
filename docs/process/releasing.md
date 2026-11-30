@@ -160,7 +160,7 @@ and each broke e2e nobody ran. Two things keep that from happening again:
 - **Merge rule (smoke set since 30 Nov, otto/mamoru#477).** A pull request that changes operator auth, policy ids,
   finality or a public route runs `cd apps/mamoru-operator && bun run e2e:smoke` on its branch (`--policy` added
   when it touches policy ids or the registry) and pastes the table, down to the `smoke N/M passed` line, in its
-  body, with every script passing. `scripts/merge-pr.sh` refuses it otherwise (`scripts/release/lib/e2e-rule.ts`
+  body, with every script passing (a plain `N/M passed` from `e2e:all` does not count). `scripts/merge-pr.sh` refuses it otherwise (`scripts/release/lib/e2e-rule.ts`
   says which files and lines count and which set). The smoke set (`apps/mamoru-operator/test/e2e-sets.ts`) is the
   scripts green on main night after night: about 10 minutes, two at a time on their own forks, instead of the 2 h of
   the full suite that one PR at a time held. Scripts failing on main for an outside reason are quarantined there,
