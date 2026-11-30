@@ -20,8 +20,8 @@ import type { Db } from '../env.ts'
 import { sleevesOfUser } from './store.ts'
 
 export const VALUE_STALE_MS = 30 * 60 * 1000
-/** Raw USDC under one cent: an empty chain (a left sleeve's dust). */
-const EMPTY = 10_000
+/** Raw USDC under one cent: an empty chain (a left sleeve's dust). Stats reads "gone home" with the same bound. */
+export const EMPTY = 10_000
 const BASE = 8453
 const MONAD = 143
 
@@ -34,8 +34,8 @@ export type ValueSeriesView = {
   chains: number[]
 }
 
-type Close = { total: number; block: number }
-type Bridge = { direction: string; amount_usdc: number; state: string; burn_block: number | null; minted_block: number | null }
+export type Close = { total: number; block: number }
+export type BridgeMove = { direction: string; amount_usdc: number; state: string; burn_block: number | null; minted_block: number | null }
 
 const usd = (baseUnits: number) => Math.round(baseUnits / 10_000) / 100
 
@@ -43,7 +43,7 @@ const usd = (baseUnits: number) => Math.round(baseUnits / 10_000) / 100
  * What the bridges change in one day's closes: the amount each source chain still holds although its destination
  * already does (taken out of the source), and whether a transfer may be in neither read (the point is then partial).
  */
-export function bridgeMoves(bridges: readonly Bridge[], base: Close | undefined, monad: Close | undefined): { out: Map<number, number>; unplaced: boolean } {
+export function bridgeMoves(bridges: readonly BridgeMove[], base: Close | undefined, monad: Close | undefined): { out: Map<number, number>; unplaced: boolean } {
   const out = new Map<number, number>()
   let unplaced = false
   if (!base || !monad) return { out, unplaced }
@@ -90,13 +90,13 @@ export async function loadValueSeries(db: Db, userId: string, now: Date): Promis
   if (!perChain.length) return { asOf: null, points: [], chains: [] }
 
   const baseKey = sleeves.find((s) => s.chain_id === BASE)?.account_key
-  let bridges: Bridge[] = []
+  let bridges: BridgeMove[] = []
   if (baseKey && perChain.some((c) => c.chainId === MONAD)) {
     try {
       bridges = (await db
         .prepare("SELECT direction, amount_usdc, state, burn_block, minted_block FROM yield_ledger_bridges WHERE account_key = ? AND state IN ('sending', 'requested', 'burned', 'minted')")
         .bind(baseKey)
-        .all<Bridge>()).results
+        .all<BridgeMove>()).results
     } catch {
       bridges = [] // table not migrated yet: closes as they are
     }
