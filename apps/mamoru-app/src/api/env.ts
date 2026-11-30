@@ -21,6 +21,8 @@ export type Env = {
   CHAIN_ID?: string
   CORE_DRY_RUN?: string
   SESSION_SECRET?: string
+  // otto/mamoru#465: shared key of the self-hosted front (edge-front.ts). A secret; unset, the edge hosts refuse everything.
+  EDGE_FRONT_KEY?: string
   // Live funds (sprint amendment 2026-09-26 21:40): LIVE_FUNDS is a var; OPERATOR_URL and OPERATOR_SECRET are secrets.
   LIVE_FUNDS?: string
   OPERATOR_URL?: string
