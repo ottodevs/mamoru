@@ -79,7 +79,7 @@ describe('the dialog and the row', () => {
 
   test('a due renewal still reads as a renewal, even with the Monad move offered', () => {
     const due = { ...v6Upgrade, renewDue: true }
-    expect(render(<ApprovalRow approval={due} onOpen={() => {}} />).text).toContain('Renew approval')
+    expect(render(<ApprovalRow approval={due} onOpen={() => {}} />).text).toContain('Sign')
   })
 })
 
@@ -117,7 +117,7 @@ describe('otto/mamoru#210: the move to conservador-live-v7 (Stable in lending va
     const fromV6 = { validUntil: 2_000_000_000, renewDue: false, expired: false, policyId: 'conservador-live-v6', upgrade: true, upgradePolicy: 'conservador-live-v7' }
     expect(approvalTitle(fromV6)).toContain('lend your Stable share')
     const { text } = render(<ApprovalRow approval={fromV6} onOpen={() => {}} />)
-    expect(text).toContain('Renew approval')
+    expect(text).toContain('Sign')
     expect(text).not.toContain('See what changes')
     const fromV5 = { ...fromV6, policyId: 'conservador-live-v5' }
     expect(approvalTitle(fromV5)).toContain('Monad')

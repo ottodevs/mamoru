@@ -110,7 +110,7 @@ describe('Start as the one approval (#311)', () => {
     const { html } = await home(client(undefined))
     expect(html).toContain('data-testid="start"')
     expect(html).not.toContain('data-approval="one"')
-    expect(html).toMatch(/<button[^>]*class="act"[^>]*disabled=""[^>]*>Preparing/)
+    expect(html).toMatch(/<button[^>]*class="sign-btn"[^>]*disabled=""[^>]*>Preparing/)
   })
 
   test('an operator without Ethereum (404) offers nothing: the plain Start, ready; any other failure keeps Start waiting', async () => {
@@ -123,9 +123,9 @@ describe('Start as the one approval (#311)', () => {
     }
     const none = await home(failed(404))
     expect(none.html).not.toContain('data-approval="one"')
-    expect(none.html).not.toMatch(/<button[^>]*class="act"[^>]*disabled=""/)
+    expect(none.html).not.toMatch(/<button[^>]*class="sign-btn"[^>]*disabled=""/)
     const down = await home(failed(503))
-    expect(down.html).toMatch(/<button[^>]*class="act"[^>]*disabled=""[^>]*>Preparing/)
+    expect(down.html).toMatch(/<button[^>]*class="sign-btn"[^>]*disabled=""[^>]*>Preparing/)
   })
 
   test('not offered: the plain Start, unchanged', async () => {

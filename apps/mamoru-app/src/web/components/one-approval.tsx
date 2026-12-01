@@ -7,6 +7,7 @@ import { nextPart, oneApprovalCopy, type ApprovalPart, type OneApproval, type Pr
 import { errorText } from '../lib/owner-flow.ts'
 import { signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
+import { SignBanner, signBannerCopy, type BannerPos } from './sign-banner.tsx'
 
 export const ethereumCopy = {
   /** The notice body when the account can hand its Ethereum funds to Mamoru with one approval (#311). */
@@ -60,7 +61,7 @@ const label = (busy: string | null, part: ApprovalPart | null, fallback: string)
  * part and the Ethereum part, then one passkey prompt for each, each on its own tap. `flow` lives in the page, not
  * here: once Base is approved the account is starting and Start's row goes away, but this screen stays until Ethereum.
  */
-export function OneApprovalStart({ flow, title, startLabel }: { flow: OneApproval; title: string; startLabel: string }) {
+export function OneApprovalStart({ flow, title, startLabel, pos = null }: { flow: OneApproval; title: string; startLabel: string; /** otto/mamoru#470: its place among the signatures waiting. */ pos?: BannerPos | null }) {
   const cur = nextPart(flow.parts)
   if (flow.finished) {
     const both = flow.parts?.some((p) => p.part === 'ethereum' && p.signed)
@@ -71,41 +72,38 @@ export function OneApprovalStart({ flow, title, startLabel }: { flow: OneApprova
     )
   }
   const two = (flow.parts?.length ?? 0) > 1
+  // otto/mamoru#470: the NEEDS YOUR SIGNATURE band; SIGN prepares, then signs each part in turn (one passkey prompt per tap).
+  const busy = flow.busy ? label(flow.busy, cur?.part ?? null, startLabel) : null
   return (
-    <section className="card grid gap-3" data-testid="start" data-approval="one">
-      <span className="flex flex-wrap items-center justify-between gap-3">
-        <span className="max-w-[40rem]">
-          <span className="title">{title}</span>
-          {two ? <span className="sub">{oneApprovalCopy.lead}</span> : null}
-        </span>
-        {flow.parts ? null : (
-          <button type="button" className="act" onClick={() => void flow.prepare()} disabled={flow.busy !== null}>
-            {label(flow.busy, null, startLabel)}
-          </button>
-        )}
-      </span>
-      {flow.parts ? (
+    <SignBanner
+      testid="start"
+      approval="one"
+      sentence={title}
+      sub={two ? oneApprovalCopy.lead : signBannerCopy.oneTap}
+      onSign={() => void (flow.parts ? flow.approve() : flow.prepare())}
+      busy={busy}
+      disabled={!!flow.parts && !cur}
+      pos={pos}
+      btnTestid={flow.parts ? 'approve-part' : undefined}
+      btnPart={cur?.part}
+    >
+      {flow.parts || flow.error ? (
         <span className="grid gap-3">
-          {flow.parts.map((p) => (
+          {flow.parts?.map((p) => (
             <PartBlock key={p.part} p={p} current={p === cur} />
           ))}
           {flow.note ? <span className="sub block" role="status">{flow.note}</span> : null}
           {flow.error ? <span className="err block">{flow.error}</span> : null}
-          <span className={flow.parts[0]?.signed ? 'flex flex-wrap items-center justify-between gap-2' : 'flex justify-end'}>
-            {flow.parts[0]?.signed ? (
+          {flow.parts?.[0]?.signed ? (
+            <span className="flex">
               <button type="button" className="chipbtn" onClick={() => flow.skipRest()} disabled={flow.busy !== null}>
                 Later
               </button>
-            ) : null}
-            <button type="button" className="cta" onClick={() => void flow.approve()} disabled={flow.busy !== null || !cur} data-testid="approve-part" data-part={cur?.part}>
-              {label(flow.busy, cur?.part ?? null, ethereumCopy.approve)}
-            </button>
-          </span>
+            </span>
+          ) : null}
         </span>
-      ) : flow.error ? (
-        <span className="err block">{flow.error}</span>
       ) : null}
-    </section>
+    </SignBanner>
   )
 }
 
