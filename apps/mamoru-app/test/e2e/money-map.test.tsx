@@ -68,9 +68,11 @@ describe('Working lists the largest position first; no money map card', () => {
     expect(s.working + s.idle).toBe(moneyTotal(f))
     const rows = rowsOf(render(<Working f={w} s={s} onStop={null} />).html)
     expect(rows.length).toBe(3)
-    expect(rows[0]).toContain('Gauntlet USDC Prime')
-    expect(rows[1]).toContain('WETH/USDC')
-    expect(rows[2]).toContain('WMON/USDC')
+    // otto/mamoru#469 (v23): plain descriptions, never the vault's product name.
+    expect(rows[0]).toContain('USDC lending')
+    expect(rows[0]).not.toContain('Gauntlet USDC Prime')
+    expect(rows[1]).toContain('WETH / USDC pool')
+    expect(rows[2]).toContain('WMON / USDC pool')
   })
 
   test('a stale chain keeps its last value in the total, and the balance says nothing about it (Ot, 5 Nov)', () => {
@@ -110,7 +112,7 @@ describe('a bridge on its way (Brais, 3 Nov)', () => {
   test('Working says how many positions, never how many are in range', () => {
     const { f: w, s } = wholeMoney(braisToday(NOW))
     const text = render(<Working f={w} s={s} onStop={null} />).text
-    expect(text).toContain('3 positions')
+    expect(text).not.toContain('3 positions')
     expect(text).not.toMatch(/in range/i)
   })
 })
@@ -134,7 +136,7 @@ describe('Working: shares are against the whole money', () => {
     const f: FundingView = { ...braisFunding('flight', NOW), approval: { validUntil: 2_000_000_000, renewDue: false, expired: false, policyId: 'conservador-live-v6' } }
     const { text } = render(<Working f={f} s={split(f, null)} onStop={null} />)
     // 10.60 / 13.78 = 77 %; against the Base balance alone it would read 91 %.
-    expect(text).toContain('Share 77% target 50%')
+    expect(text).toContain('Share 76.9%')
     expect(text).not.toContain('Share 91%')
   })
 })
@@ -168,7 +170,7 @@ describe('Working + Idle + in flight = Total balance', () => {
     const idle = render(<Idle f={w} s={s} />).text
     expect(idle).toContain('3.18 USDC')
     expect(idle).toContain('Base 1.10 · Monad 2.07')
-    expect(render(<Working f={w} s={s} onStop={null} />).text).toContain('Uniswap v3 · Base')
+    expect(render(<Working f={w} s={s} onStop={null} />).text).toContain('Uniswap · Base')
   })
 
   test('a position on Monad is listed under Working and tagged Monad', () => {
@@ -180,8 +182,8 @@ describe('Working + Idle + in flight = Total balance', () => {
     const { f: w, s } = wholeMoney(f)
     expect(s.working).toBe(12_600_000n)
     const text = render(<Working f={w} s={s} onStop={null} />).text
-    expect(text).toContain('Uniswap v3 · Monad')
-    expect(text).toContain('Uniswap v3 · Base')
+    expect(text).toContain('Uniswap · Monad')
+    expect(text).toContain('Uniswap · Base')
   })
 
   test('an old operator keeps its own view', () => {
@@ -206,7 +208,7 @@ describe('operator version skew and odd rows', () => {
     const working = render(<Working f={w} s={s} onStop={null} />)
     expect(working.text).toContain('chain 42161')
     // Only Base's position links to a pool; the unknown chain's gets none (never Basescan for it).
-    expect(working.html.match(/<a class="seg"/g)?.length).toBe(1)
+    expect(working.html.match(/<a class="wc-link"/g)?.length).toBe(1)
     expect(render(<Idle f={w} s={s} />).text).toContain('Base 1.10 · chain 42161 0.07')
   })
 
@@ -233,7 +235,7 @@ describe('only one place per amount; positions only on Monad', () => {
     expect(s.working).toBe(10_600_000n)
     expect(s.working + s.idle + counted(f)).toBe(BRAIS_TOTAL)
     const { text, html } = render(<Working f={w} s={s} onStop={() => {}} />)
-    expect(text).toContain('Uniswap v3 · Monad')
+    expect(text).toContain('Uniswap · Monad')
     expect(text).toContain('Stop allocation')
     expect(html).toContain('https://monadscan.com/address/')
   })
@@ -245,7 +247,7 @@ describe('only one place per amount; positions only on Monad', () => {
     const { f: w, s } = wholeMoney(f)
     expect(w.positions.length).toBe(2)
     expect(w.positions[0]!.tokenId).toBe(w.positions[1]!.tokenId)
-    expect(render(<Working f={w} s={s} onStop={null} />).text).toContain('2 positions')
+    expect(render(<Working f={w} s={s} onStop={null} />).html.match(/data-testid="position"/g)?.length).toBe(2)
   })
 })
 
@@ -301,7 +303,7 @@ describe('review round 2', () => {
   test('P1-3: money present means the separate Monad read is never used (Working ignores it, the share is the map\'s)', () => {
     const f: FundingView = { ...braisFunding('flight', NOW), approval: v6 }
     const { f: w, s } = wholeMoney(f)
-    expect(render(<Working f={w} s={s} otherChainsUsdc={999_000_000n} onStop={null} />).text).toContain('Share 77% target 50%')
+    expect(render(<Working f={w} s={s} otherChainsUsdc={999_000_000n} onStop={null} />).text).toContain('Share 76.9%')
   })
 
   test('P1-4: Start is funded by Base money only; Monad or in-flight money does not count', () => {

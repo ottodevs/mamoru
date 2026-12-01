@@ -4,7 +4,7 @@ import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-acco
 import { poolsResponse } from './pools.ts'
 import { braisAfterMove } from './brais-after.ts'
 import { braisFlight, type FlightStage } from './transfer.ts'
-import { braisFunding, braisToday, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type BraisMoment } from './money.ts'
+import { braisFunding, braisToday, dashboardV23, V23_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type BraisMoment } from './money.ts'
 import { fixtureStats } from './stats.ts'
 
 // Dev (VITE_FIXTURES=1) and tests only. Never imported by the production build.
@@ -205,7 +205,7 @@ const braisView = (): FundingView | null => {
   // otto/mamoru#264: &stage=sending|burned|attested|minting|minted|late picks where the crossing is (real txs and Safe).
   const stage = new URLSearchParams(location.search).get('stage')
   if (brais === 'flight' && stage) return braisFlight(stage as FlightStage)
-  const f = brais === 'monadonly' ? withMonadOnlyPositions() : brais === 'stuck' ? withStuckTransfer(new URLSearchParams(location.search).get('reason') ?? 'mint_budget') : brais === 'mixed' ? withMonadPosition(braisFunding('minted'), '2000000') : brais === 'today' ? braisToday() : braisFunding((['before', 'flight', 'minted', 'arriving'].includes(brais) ? brais : 'flight') as BraisMoment)
+  const f = brais === 'monadonly' ? withMonadOnlyPositions() : brais === 'stuck' ? withStuckTransfer(new URLSearchParams(location.search).get('reason') ?? 'mint_budget') : brais === 'mixed' ? withMonadPosition(braisFunding('minted'), '2000000') : brais === 'today' ? braisToday() : brais === 'v23' ? dashboardV23() : braisFunding((['before', 'flight', 'minted', 'arriving'].includes(brais) ? brais : 'flight') as BraisMoment)
   return param('old') ? withoutMoney(f) : param('unread') ? withUnreadMonad(f) : param('stale') ? withStaleMonad(f) : f
 }
 const upgradeApproval = (): Partial<FundingView> => ({ active: true, approval: { validUntil: Math.floor(Date.now() / 1000) + 300 * 86_400, renewDue: false, expired: false, policyId: 'conservador-live-v5', upgrade: true, upgradePolicy: 'conservador-live-v6' } })
@@ -435,8 +435,8 @@ export const fixtureClient: ApiClient = {
       since: series[0]!.day,
       breakdown: { feesUsd: 0.5, priceMoveUsd: 0.25, costsUsd: -0.1, mamoruFeeUsd: -0.05, netUsd: 0.6 },
       pendingUsd: 0,
-      savingsUsd: 0,
-      pools: [],
+      savingsUsd: brais === 'v23' ? V23_SAVINGS_USD : 0,
+      pools: brais === 'v23' ? V23_POOLS : [],
       apr: { pct: 33.9, reason: null },
       status: 'complete' as const,
       notCounted: [],

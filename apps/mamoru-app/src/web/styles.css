@@ -1468,103 +1468,253 @@
   line-height: 1.2;
   letter-spacing: -0.005em;
 }
+/* ---------- Working capital v2 (otto/mamoru#469, prototype v23) ---------- */
+/* The panels of v23: serif title, the sum beside it, the toggle in words on the right. */
+.panel-v2 {
+  margin-top: 2.5rem;
+  padding-top: 1.25rem;
+  border-top-color: #c9c1af;
+}
+.panel-v2 > .panel-head {
+  align-items: baseline;
+}
+.panel-v2 .panel-head-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.4rem 1.4rem;
+}
+.panel-v2 .dash-title {
+  font-size: 2.125rem;
+  line-height: 1.15;
+  font-weight: 400;
+}
+.panel-v2 .panel-sum {
+  font-size: 2.125rem;
+  line-height: 1.15;
+}
+.panel-v2 .wc-sum {
+  color: var(--color-emerald);
+}
+.panel-unit-v2 {
+  letter-spacing: 0;
+}
+.panel-toggle {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--color-stone);
+  white-space: nowrap;
+}
+.panel-head:hover .panel-toggle {
+  color: var(--color-ink);
+}
+
+/* The engine's status line: the dot breathes as it always did, a soft halo around it. */
+.panel .wc-status {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  margin: 0.1rem 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--color-muted);
+}
+.wc-status > .progress-dot {
+  flex: none;
+  width: 0.625rem;
+  height: 0.625rem;
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-emerald) 15%, transparent);
+}
+.wc-notes {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.875rem;
+}
+.wc-note {
+  display: flex;
+  align-items: center;
+  gap: 0.875rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid #c9c1af;
+  background: color-mix(in srgb, var(--color-rice) 70%, transparent);
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+}
+.wc-note > :last-child {
+  flex: 1;
+  min-width: 0;
+}
+/* A note that was a card above the panels keeps its words and its action, not a second frame. */
+.wc-note > .card,
+.wc-note > section {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+.wc-note .mm-transfer > summary {
+  padding: 0;
+}
+.wc-note .mm-note {
+  margin: 0;
+}
+.wc-note-k {
+  flex: none;
+  padding: 0.2rem 0.5rem;
+  border: 1px solid #d8b77a;
+  background: #f5e8cc;
+  color: #8a5a14;
+  font-size: 0.6875rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+/* The table: fixed columns (34/21/15/15/15 %), air between them, big serif figures. */
 .wc-row {
   display: grid;
-  grid-template-columns: 4.4rem minmax(0, 1fr) minmax(9rem, auto) 8.5rem 7.5rem 7.5rem;
-  column-gap: 1.25rem;
-  align-items: start;
-  padding: 1.15rem 0;
+  grid-template-columns: minmax(0, 34fr) minmax(0, 21fr) minmax(0, 15fr) minmax(0, 15fr) minmax(0, 15fr);
+  column-gap: 1.75rem;
+  align-items: center;
+  padding: 1.625rem 0;
   border-top: 1px solid var(--color-wash);
 }
 .wc-cols {
-  margin-top: 1.25rem;
-  padding: 0 0 0.7rem;
+  margin-top: 1.625rem;
+  padding: 0 0 0.625rem;
   border-top: 0;
-  border-bottom: 1px solid var(--color-wash);
+  border-bottom: 1px solid #c9c1af;
   font-family: var(--font-mono);
-  font-size: 0.72rem;
-  letter-spacing: 0.18em;
+  font-size: 0.75rem;
+  letter-spacing: 0.16em;
   text-transform: uppercase;
   color: var(--color-stone);
-}
-.wc-cols .wc-name {
-  grid-column: 1 / 3;
 }
 .wc-cols + ul > .wc-row:first-child {
   border-top: 0;
 }
-.wc-marks {
+.wc-cols > span {
+  font-size: inherit;
+  text-align: right;
+  white-space: nowrap;
+}
+.wc-cols > .wc-pos {
+  text-align: left;
+}
+.wc-pos {
   display: flex;
   align-items: center;
-  padding-top: 0.2rem;
+  gap: 1rem;
+  min-width: 0;
 }
-/* otto/mamoru#350 (Brais, 3 Nov): larger marks, the second one tucked under the first. */
+.wc-marks {
+  display: flex;
+  flex: none;
+  align-items: center;
+  width: 3.625rem;
+}
 .wc-mark-next {
-  margin-left: -0.8rem;
+  margin-left: -0.75rem;
+}
+.wc-marks > span > span {
+  border-radius: 999px;
+  box-shadow: 0 0 0 2px var(--color-paper);
 }
 .wc-name {
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
   min-width: 0;
 }
-.wc-pair {
-  font-size: 1.2rem;
-}
-.wc-venue {
+.wc-kicker {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0.25rem;
   font-family: var(--font-mono);
-  font-size: 0.78rem;
-  letter-spacing: 0.04em;
+  font-size: 0.6875rem;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
   color: var(--color-stone);
 }
-.wc-venue a {
+.wc-info {
+  display: none;
+}
+.wc-info-body {
+  text-transform: none;
+  letter-spacing: 0.04em;
+}
+.wc-desc {
+  font-size: 1.5rem;
+  line-height: 1.25;
+}
+.wc-venue {
+  margin-top: 0.375rem;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  color: var(--color-stone);
+}
+.wc-link {
+  color: var(--color-stone);
   text-decoration: none;
+  border-bottom: 1px dotted var(--color-stone);
 }
-.wc-venue a:hover {
+a.wc-link:hover {
   color: var(--color-emerald);
+  border-bottom-color: var(--color-emerald);
 }
-.wc-amount,
-.wc-share {
+.wc-amount {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 0.3rem;
-  text-align: right;
-}
-.wc-share {
-  align-items: stretch;
-}
-.wc-share > .wc-num {
+  gap: 0.375rem;
   text-align: right;
 }
 .wc-num {
-  font-size: 1.15rem;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.wc-big {
+  font-size: 2.375rem;
+  line-height: 1.1;
+}
+.wc-share,
+.wc-rate {
+  font-size: 1.875rem;
+  text-align: right;
+}
+.wc-earned {
+  color: var(--color-emerald);
 }
 .wc-legs {
   font-family: var(--font-mono);
-  font-size: 0.75rem;
-  letter-spacing: 0.04em;
+  font-size: 0.875rem;
   color: var(--color-stone);
   white-space: nowrap;
 }
-.wc-target {
-  display: block;
+/* otto/mamoru#469: savings, where the pools show their second token: a green pill under the vault's amount. */
+.wc-savings {
+  display: inline-block;
+  padding: 0.125rem 0.625rem;
+  border: 1px solid color-mix(in srgb, var(--color-emerald) 30%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-emerald) 12%, transparent);
   font-family: var(--font-mono);
-  font-size: 0.68rem;
-  letter-spacing: 0.04em;
-  color: color-mix(in srgb, var(--color-ink) 62%, var(--color-paper));
+  font-size: 0.875rem;
+  font-weight: 700;
+  color: var(--color-emerald);
+  white-space: nowrap;
 }
-.wc-rate {
-  text-align: right;
+.wc-savings i {
+  font-style: normal;
+  font-weight: 400;
 }
-.wc-cols .wc-amount,
-.wc-cols .wc-share,
-.wc-cols .wc-rate {
-  display: block;
-  text-align: right;
-}
-.wc-rates-m {
+.wc-apr-m {
   display: none;
 }
 .wc-paused {
@@ -1586,124 +1736,123 @@
   color: var(--color-stone);
 }
 
-/* Narrower desktops: no token marks, slimmer numeric columns, token amounts may wrap. */
+/* Narrower desktops: the same columns, smaller figures. */
 @media (max-width: 1100px) {
   .wc-row {
-    grid-template-columns: minmax(0, 1fr) minmax(7.5rem, auto) 6.5rem 6rem 6rem;
     column-gap: 1rem;
   }
-  .wc-marks {
-    display: none;
+  .wc-big {
+    font-size: 2rem;
   }
-  .wc-cols .wc-name {
-    grid-column: 1;
+  .wc-share,
+  .wc-rate {
+    font-size: 1.5rem;
   }
-  .wc-cols {
-    letter-spacing: 0.1em;
+  .wc-desc {
+    font-size: 1.25rem;
   }
   .wc-legs {
     white-space: normal;
   }
 }
 
-/* The table goes compact before its columns run out of room (otto/mamoru#193 review). #226: a card per position
-   that never cuts a line: marks on the left, the pair and its venue wrap inside their column, the value and share
-   hold the right edge, token amounts and rates share the last row and wrap when they must. */
-@media (max-width: 900px) {
+/* Mobile (v23): bucket with its (i) and the coin marks on the left; amount (36 px), savings and APR on the right. */
+@media (max-width: 760px) {
+  .panel-v2 {
+    margin-top: 1.75rem;
+  }
+  .panel-v2 .panel-head-main {
+    gap: 0.3rem 0.75rem;
+  }
+  .panel-v2 .dash-title,
+  .panel-v2 .panel-sum {
+    font-size: 1.625rem;
+  }
+  .panel-v2 .wc-sum .panel-unit-v2 {
+    display: none;
+  }
+  .panel-toggle {
+    font-size: 0.6875rem;
+  }
+  /* v23 mobile: Working capital's head is the title and its sum on one line; the head itself still folds it. */
+  .wc-panel .panel-toggle {
+    display: none;
+  }
+  .panel .wc-status {
+    align-items: flex-start;
+    font-size: 0.8125rem;
+  }
+  .wc-status > .progress-dot {
+    margin-top: 0.25rem;
+  }
+  .wc-note {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    font-size: 0.8125rem;
+  }
   .wc-cols {
     display: none;
   }
-  .wc-cols + ul {
-    margin-top: 0.75rem;
+  .wc-cols + ul > .wc-row:first-child {
+    border-top: 0;
+  }
+  .wc-list {
+    margin-top: 0.5rem;
   }
   .wc-row {
-    grid-template-columns: 2.9rem minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     column-gap: 0.75rem;
-    row-gap: 0.3rem;
+    align-items: start;
     padding: 1rem 0;
   }
-  .wc-cols + ul > .wc-row:first-child {
-    border-top: 1px solid var(--color-wash);
+  .wc-pos {
+    flex-direction: column-reverse;
+    align-items: flex-start;
+    gap: 0.5rem;
   }
   .wc-marks {
-    display: flex;
-    grid-column: 1;
-    grid-row: 1 / span 2;
-    padding-top: 0.15rem;
+    width: auto;
   }
-  /* The mark's box carries its desktop size inline; it shrinks with the glyph so the overlap holds. */
   .wc-marks > span > span,
-  .wc-marks img,
   .wc-marks svg {
-    width: 28px !important;
-    height: 28px !important;
+    width: 36px !important;
+    height: 36px !important;
   }
   .wc-mark-next {
-    margin-left: -0.6rem;
+    margin-left: -0.75rem;
   }
-  .wc-rate {
+  .wc-kicker {
+    margin: 0;
+    font-size: 0.625rem;
+  }
+  .wc-info {
+    display: inline-flex;
+  }
+  .wc-desc,
+  .wc-venue,
+  .wc-legs,
+  .wc-share,
+  .wc-rate,
+  .wc-why {
     display: none;
   }
-  .wc-name {
-    grid-column: 2;
-    grid-row: 1 / span 2;
+  .wc-big {
+    font-size: 2.25rem;
   }
-  .wc-pair {
-    font-size: 1.05rem;
-    line-height: 1.3;
+  .wc-savings {
+    font-size: 0.8125rem;
   }
-  .wc-venue {
-    font-size: 0.7rem;
-    line-height: 1.5;
+  .wc-savings-unit {
+    display: none;
   }
-  /* A long venue (a vault's name) wraps inside its column instead of running under the share. */
-  .wc-venue .seg {
-    white-space: normal;
-  }
-  /* The value and its legs are placed on their own, so the legs sit under the name. */
-  .wc-amount {
-    display: contents;
-  }
-  .wc-amount > .wc-num {
-    grid-column: 3;
-    grid-row: 1;
-    text-align: right;
-    font-size: 1.1rem;
-    white-space: nowrap;
-  }
-  .wc-legs {
-    grid-column: 2;
-    grid-row: 3;
-    font-size: 0.7rem;
-    white-space: normal;
-    text-align: left;
-  }
-  .wc-share {
-    grid-column: 3;
-    grid-row: 2;
-    flex-direction: row;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 0.45rem;
-  }
-  .wc-share > .wc-num {
-    font-family: var(--font-mono);
-    font-size: 0.78rem;
-    letter-spacing: 0.04em;
-  }
-  .wc-rates-m {
+  .wc-apr-m {
     display: block;
-    grid-column: 3;
-    grid-row: 3;
-    align-self: end;
     font-family: var(--font-mono);
-    font-size: 0.72rem;
-    letter-spacing: 0.04em;
-    text-align: right;
+    font-size: 0.8125rem;
+    color: var(--color-emerald);
   }
-  .wc-paused,
-  .wc-why {
-    grid-column: 2 / -1;
+  .wc-apr-m b {
+    font-weight: 700;
   }
   .wc-paused {
     justify-self: stretch;

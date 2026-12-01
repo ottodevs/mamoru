@@ -290,12 +290,11 @@ describe('positions without valueUsdc', () => {
     expect(currentRate(rows, apy)).toMatchObject({ pct: null, gap: 'no-value', covered: 0, of: 1 })
     expect(monthlyRate(rows, apy)).toMatchObject({ pct: null, gap: 'no-value' })
   })
-  test('the compact line carries labels for screen readers, not aria-hidden', () => {
+  test('the compact (mobile) APR carries its label for screen readers, not aria-hidden', () => {
     const { html } = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} />)
-    const compact = html.match(/<span class="wc-rates-m"[^>]*>.*?<\/span><\/span><\/span>/)?.[0] ?? ''
-    expect(html).not.toMatch(/class="wc-rates-m"[^>]*aria-hidden/)
-    expect(compact).toContain('<span class="sr-only">APR 30d </span>')
-    expect(compact).toContain('<span class="sr-only">, Earned </span>')
+    const compact = html.match(/<span class="wc-apr-m[^"]*"[^>]*>.*?<\/span>/)?.[0] ?? ''
+    expect(html).not.toMatch(/class="wc-apr-m[^"]*"[^>]*aria-hidden/)
+    expect(compact).toContain('<span class="sr-only">APR · 30d </span>')
   })
 })
 
@@ -304,14 +303,14 @@ describe('working capital: APR 30d and Earned', () => {
   const view = (pools: { pool: string; earnedUsd: number; aprPct: number | null }[]) => pools
   test('the columns, with no Current rate or Monthly rate', () => {
     const { text } = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} pools={view([])} />)
-    expect(text).toContain('Position Amount Share APR 30d Earned')
+    expect(text).toContain('Position Amount Share APR · 30d Earned')
     expect(text).not.toContain('Current rate')
     expect(text).not.toContain('Monthly rate')
   })
   test('a pool with earnings shows its APR and earned; none measured says n/a and why; not loaded shows n/a only', () => {
     const got = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} pools={view([{ pool: 'pool:USDC/USDT/100', earnedUsd: 1.23, aprPct: 4.5 }])} />)
-    expect(got.html).toMatch(/data-testid="position-apr"[^>]*><span class="sr-only">APR 30d <\/span>4\.5%/)
-    expect(got.html).toContain('1.23')
+    expect(got.html).toMatch(/data-testid="position-apr"[^>]*><span class="sr-only">APR · 30d <\/span>4\.5%/)
+    expect(got.html).toContain('+1.23')
     const none = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} pools={view([])} />)
     expect(none.text).toContain('Not measured yet on this network.')
     expect(none.text).toContain('n/a')
@@ -324,6 +323,8 @@ describe('working capital: APR 30d and Earned', () => {
     const { html } = render(<Working f={f} s={split(f, null)} apy={apy} onStop={null} pools={[]} savingsUsd={2.5} />)
     expect(html).toContain('data-testid="position-savings"')
     expect(html).toContain('+2.50')
+    // otto/mamoru#469 (v23): a pill under the amount, where pools show their second token.
+    expect(html).toMatch(/class="wc-savings"[^>]*>\+2\.50<span class="wc-savings-unit"> USDC<\/span> <i>savings<\/i>/)
     const none = render(<Working f={f} s={split(f, null)} apy={apy} onStop={null} pools={[]} savingsUsd={0} />)
     expect(none.html).not.toContain('position-savings')
   })
