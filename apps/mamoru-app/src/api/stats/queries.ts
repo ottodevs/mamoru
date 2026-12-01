@@ -12,6 +12,9 @@ import { aprRun } from './privacy.ts'
 import type { GuardAprDay, GuardDepositsDay, GuardEarnedDay, GuardFigure, GuardInput, GuardSlice, GuardSplit } from './privacy.ts'
 
 const USD = 1_000_000
+/** otto/mamoru#481: deposited reads one value series per funded owner; past this many owners it is withheld (logged). */
+export const DEPOSITED_MAX_OWNERS = 500
+const DEPOSITED_BATCH = 8
 const DAY_S = 86_400
 const BASE = 8453
 const MONAD = 143
@@ -243,15 +246,24 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   // Published only when every one of them is vouched by the operator (otto/mamoru#438): one owner whose flows are not
   // complete withholds it (the first one stops the reads), never a sum that mixes in a baseline that can be wrong.
   const deposited = new Contrib()
-  let depositedComplete = snapshotComplete && fundedOwners.size > 0
-  for (const u of depositedComplete ? fundedOwners : []) {
-    const nd = (await loadValueSeries(db, u, now)).netDeposited
-    // A negative net deposited (withdrew more than sent in) would let a group sum hide one owner's figure: withheld.
-    if (nd.status !== 'complete' || nd.usd < 0) {
-      depositedComplete = false
-      break
+  let depositedComplete = snapshotComplete && fundedOwners.size > 0 && fundedOwners.size <= DEPOSITED_MAX_OWNERS
+  if (fundedOwners.size > DEPOSITED_MAX_OWNERS) console.error('stats: deposited withheld', JSON.stringify({ owners: fundedOwners.size, max: DEPOSITED_MAX_OWNERS }))
+  try {
+    const owners = depositedComplete ? [...fundedOwners] : []
+    // A few owners at a time, stopping at the first batch with one not vouched: bounded work for the cron.
+    for (let i = 0; i < owners.length && depositedComplete; i += DEPOSITED_BATCH) {
+      const batch = owners.slice(i, i + DEPOSITED_BATCH)
+      const nds = await Promise.all(batch.map(async (u) => [u, (await loadValueSeries(db, u, now)).netDeposited] as const))
+      for (const [u, nd] of nds) {
+        // A negative net deposited (withdrew more than sent in) would let a group sum hide one owner's figure: withheld.
+        if (nd.status !== 'complete' || nd.usd < 0) depositedComplete = false
+        else deposited.add(u, Math.round(nd.usd * USD))
+      }
     }
-    deposited.add(u, Math.round(nd.usd * USD))
+  } catch (e) {
+    // Deposited is one figure: a read that fails withholds it, never the rest of the view.
+    console.error('stats: deposited withheld', e instanceof Error ? e.message : String(e))
+    depositedComplete = false
   }
   const stable = new Contrib()
   for (const [t, c] of byToken) if (STABLES.has(t)) for (const [u, v] of c.byUser) stable.add(u, v)
