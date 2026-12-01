@@ -79,10 +79,10 @@ for unit in "${units[@]}"; do
   # Live files only: no .bak copies, no logs, no *.tmp (a write in progress, renamed into place by the operator).
   # otto/mamoru#480: the operator keeps writing while this reads, and a copy of a live directory is not one moment of
   # it (tar exited 1 about one push in 50; worse, a journal and the key file it needs can come from two moments). A
-  # copy counts only when nothing in the directory changed while it was taken: the file list with mtime and size is
-  # the same before and after. Otherwise it is taken again; after 5 tries the push aborts and the last good bundle
+  # copy counts only when nothing in the directory changed while it was taken: the file list with inode, mtime and
+  # size is the same before and after (a file renamed into place has a new inode, even within one clock tick). Otherwise it is taken again; after 5 tries the push aborts and the last good bundle
   # stays the newest.
-  listing() { (cd "$state_dir" && find . -type f ! -name '*.bak*' ! -name '*.log' ! -name '*.tmp' -printf '%p %T@ %s\n' | LC_ALL=C sort); }
+  listing() { (cd "$state_dir" && find . -type f ! -name '*.bak*' ! -name '*.log' ! -name '*.tmp' -printf '%p %i %T@ %s\n' | LC_ALL=C sort); }
   stable=0
   for try in 1 2 3 4 5; do
     rm -rf "$dest/state" && mkdir -p "$dest/state"
