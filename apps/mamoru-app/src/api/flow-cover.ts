@@ -55,6 +55,8 @@ const TOLERANCE_REL = 1_000
 const LP_DRIFT = 100
 /** Raw USDC under one cent: an empty chain (value-series.ts EMPTY). Leading rows under it are not the first valued day. */
 export const EMPTY_USDC = 10_000
+/** Seconds before a chain's latest read within which a flow may still be in a later block (block time vs the operator's clock). */
+const READ_SKEW_S = 60
 
 /**
  * The first row with value (close of at least one cent) of a chain's daily rows in day order: rows before it hold
@@ -112,8 +114,10 @@ export function coverComplete(chains: readonly ChainValue[], flows: readonly Cov
     if (row.through_block === null || c.latestBlock === null || row.through_block < c.latestBlock) return { complete: false, why: `cover-behind:${c.chainId}` }
     if (row.through_block > c.latestBlock) {
       if (c.placedNow >= EMPTY_USDC) return { complete: false, why: `cover-unread:${c.chainId}` }
-      const after = (t: number) => c.latestT === null || t > c.latestT
-      if (flows.some((f) => f.chain_id === c.chainId && (f.kind === 'in' || f.kind === 'out') && after(f.t_s)) || mints.some((m) => after(m.t))) return { complete: false, why: `flows-after-read:${c.chainId}` }
+      // A flow is dated by its block's time, the read by the operator's clock: one within READ_SKEW_S of the read may be
+      // in a later block, so it counts as after. A mint carries its block, compared exactly.
+      const after = (t: number) => c.latestT === null || t >= c.latestT - READ_SKEW_S
+      if (flows.some((f) => f.chain_id === c.chainId && (f.kind === 'in' || f.kind === 'out') && after(f.t_s)) || mints.some((m) => m.block > c.latestBlock! || after(m.t))) return { complete: false, why: `flows-after-read:${c.chainId}` }
     }
     if (mints.length && !bridges) return { complete: false, why: `bridges-unknown:${c.chainId}` }
     const used = new Set<CoverBridge>()
