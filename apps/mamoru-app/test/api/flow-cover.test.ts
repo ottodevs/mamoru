@@ -185,6 +185,10 @@ describe('net deposited complete: replayed beta accounts (otto/mamoru#438 follow
     expect(await status(db)).toBe('partial')
     db.raw.exec(`DELETE FROM account_flows WHERE flow_id = 'in:0xlate:0'`)
     expect(await status(db)).toBe('complete')
+    // One dated in the read's own second, or just before it (block time against the operator's clock), may be after it.
+    flow(db, 143, 'monad-u1', 'in:0xtie:0', 'in', '2026-11-06T08:59:30.000Z', 5)
+    expect(await status(db)).toBe('partial')
+    db.raw.exec(`DELETE FROM account_flows WHERE flow_id = 'in:0xtie:0'`)
     // A mint after the read, likewise.
     await cover(db, 143, S2, { from: 6000, through: 12_000, open: [], mints: [mintMonad, { ...mintMonad, block: 9500, t: Date.parse('2026-11-06T12:00:00.000Z') / 1000 }] })
     expect(await status(db)).toBe('partial')
