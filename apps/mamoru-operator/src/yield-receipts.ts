@@ -15,6 +15,13 @@
 // - USD: priced at the first snapshot read after the facts were taken (minutes after the op for a new one, today's
 //   price for a backfilled one), then frozen on the row. A fee whose pool no snapshot prices stays unpriced, and
 //   that day's collectedUsdc is left out rather than written short.
+// - slippage (otto/mamoru#441): an engine swap (enter_swap) whose userOp succeeded: the tokenOut its quote expected
+//   (the stored row's amountOut, from the quote the swap was built with) against what the Safe received in the
+//   userOp's own logs. The difference (quoted - executed, signed: a swap that paid more than quoted lowers it) is
+//   priced in USDC when the facts are taken, at the swap's own quoted rate (every registry pool pairs USDC, so one
+//   side of the swap is USDC): nothing waits for a snapshot, so it is never "not priced yet". Facts read before this
+//   existed carry no swap and count 0; they are not read again (a re-read of the whole history for it is not worth
+//   the RPC, and the quote of those rows is all there is anyway).
 
 import { isAddressEqual, parseAbi, parseEventLogs, type Address, type Hex, type Log } from 'viem'
 import { isChainId, chainOf } from '@mamoru/domain'
@@ -87,6 +94,43 @@ export type OpFacts = {
    * into savings. Absent: 0, or facts read before it existed (those ops are older than the savings books).
    */
   usdcNet?: string
+  /** otto/mamoru#441: an engine swap's realized slippage. Absent: no swap, a reverted one, or facts read before it existed (0). */
+  swap?: SwapFact
+}
+
+/**
+ * otto/mamoru#441: `quoted` the tokenOut the swap's quote expected, `executed` what the Safe received (raw units of
+ * `token`), `usdc` (quoted - executed) in raw USDC, signed.
+ */
+export type SwapFact = { token: string; quoted: string; executed: string; usdc: string }
+
+/** What a stored enter_swap row says of the quote it was built with (operator.ts syncEngineOps). */
+export type SwapQuote = { tokenIn: string; tokenOut: string; quotedOut: string; quotedIn?: string }
+
+/** The quote of a stored engine swap, when the row has it (rows stored before #219 have no amountOut). */
+export function swapQuoteOf(op: StoredOp): SwapQuote | undefined {
+  if (!op.opId.startsWith('eng-') || op.step !== 'enter_swap' || !op.tokenIn || !op.tokenOut || !op.amountOut) return undefined
+  return { tokenIn: op.tokenIn, tokenOut: op.tokenOut, quotedOut: op.amountOut, ...(op.quotedIn ? { quotedIn: op.quotedIn } : {}) }
+}
+
+/**
+ * otto/mamoru#441: the swap's slippage from the logs of its own userOp. Only what reached the Safe counts as executed
+ * (Transfers of tokenOut to it): anything the userOp pays out of the Safe (a token paymaster's charge) is not the swap's.
+ * Priced at the quote's own rate: USDC out is USDC; USDC in prices the tokenOut shortfall at quotedIn / quotedOut.
+ * A swap with no USDC side (no registry pool has one) or a quote without its input size records nothing.
+ */
+function swapFromLogs(logs: Log[], safe: Address, q: SwapQuote, registry: Registry): SwapFact | undefined {
+  const token = registry.entries.find((x) => x.name === q.tokenOut)?.address
+  const quoted = BigInt(q.quotedOut)
+  if (!token || quoted <= 0n) return undefined
+  let executed = 0n
+  for (const e of parseEventLogs({ abi: erc20TransferAbi, logs: logs.filter((l) => isAddressEqual(l.address, token)) })) if (isAddressEqual(e.args.to, safe)) executed += e.args.value
+  const diff = quoted - executed
+  let usdc: bigint
+  if (q.tokenOut === 'USDC') usdc = diff
+  else if (q.tokenIn === 'USDC' && q.quotedIn !== undefined) usdc = (diff * BigInt(q.quotedIn)) / quoted
+  else return undefined
+  return { token: q.tokenOut, quoted: quoted.toString(), executed: executed.toString(), usdc: usdc.toString() }
 }
 
 /**
@@ -105,12 +149,13 @@ export type OpFacts = {
  */
 const paidBySafe = (paymaster: Address | undefined) => !paymaster || /^0x0{40}$/i.test(paymaster)
 
-export function factsFromLogs(logs: Log[], safe: Address, blockTime: bigint, userOpHash?: Hex, registry: Registry = baseRegistry): OpFacts {
+export function factsFromLogs(logs: Log[], safe: Address, blockTime: bigint, userOpHash?: Hex, registry: Registry = baseRegistry, quote?: SwapQuote): OpFacts {
   // otto/mamoru#358: the chain's own contracts; Monad's position manager is another address than Base's.
   const entryPoint = address('EntryPointV07', registry)
   const npm = address('NonfungiblePositionManager', registry)
   const opEvents = parseEventLogs({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', logs: logs.filter((l) => isAddressEqual(l.address, entryPoint)) })
   let gas = 0n
+  let swap: SwapFact | undefined
   if (userOpHash) {
     const i = opEvents.findIndex((e) => e.args.userOpHash.toLowerCase() === userOpHash.toLowerCase() && isAddressEqual(e.args.sender, safe))
     const own = opEvents[i]
@@ -118,6 +163,8 @@ export function factsFromLogs(logs: Log[], safe: Address, blockTime: bigint, use
     gas = paidBySafe(own.args.paymaster) ? own.args.actualGasCost : 0n
     const from = i > 0 ? opEvents[i - 1]!.logIndex : -1
     logs = logs.filter((l) => l.logIndex !== null && l.logIndex > from && l.logIndex < own.logIndex)
+    // otto/mamoru#441: only a swap that ran: a reverted userOp moved nothing (its gas is counted above).
+    if (quote && own.args.success) swap = swapFromLogs(logs, safe, quote, registry)
   } else {
     for (const e of opEvents) if (isAddressEqual(e.args.sender, safe) && paidBySafe(e.args.paymaster)) gas += e.args.actualGasCost
   }
@@ -168,7 +215,7 @@ export function factsFromLogs(logs: Log[], safe: Address, blockTime: bigint, use
       if (isAddressEqual(e.args.from, safe)) usdcNet -= e.args.value
     }
   }
-  return { at: new Date(Number(blockTime) * 1000).toISOString(), gasWei: gas.toString(), fees, v: FACTS_VERSION, ...(vaultFlows.length ? { vaultFlows } : {}), ...(usdcNet !== 0n ? { usdcNet: usdcNet.toString() } : {}) }
+  return { at: new Date(Number(blockTime) * 1000).toISOString(), gasWei: gas.toString(), fees, v: FACTS_VERSION, ...(vaultFlows.length ? { vaultFlows } : {}), ...(usdcNet !== 0n ? { usdcNet: usdcNet.toString() } : {}), ...(swap ? { swap } : {}) }
 }
 
 /**
@@ -300,6 +347,8 @@ export type DayReceiptWire = {
   gasWei: string
   /** otto/mamoru#380: the day's gas in raw USDC; absent while an op of the day is not priced yet. */
   gasUsdc?: string
+  /** otto/mamoru#441: the day's realized swap slippage in raw USDC, signed (SwapFact). Absent: no swap with the figure that day (0). */
+  slippageUsdc?: string
   /** Absent when a fee of the day is not priced yet: the reader leaves the column as it was. */
   collectedUsdc?: string
   positions: PositionReceiptWire[]
@@ -429,18 +478,38 @@ function dayGas(ops: readonly StoredOp[]): Map<string, Gas> {
 }
 
 /**
+ * otto/mamoru#441: realized swap slippage per UTC day, each userOp once (copies of one op's transaction: a retry stored
+ * apart reads the same userOp). Swap facts exist only on an engine op read with its userOp hash.
+ */
+function daySlippage(ops: readonly StoredOp[]): Map<string, bigint> {
+  const seen = new Set<string>()
+  const days = new Map<string, bigint>()
+  for (const op of ops) {
+    const f = op.facts
+    if (!f?.swap || !op.userOpHash) continue
+    const id = op.userOpHash.toLowerCase()
+    if (seen.has(id)) continue
+    seen.add(id)
+    const day = f.at.slice(0, 10)
+    days.set(day, (days.get(day) ?? 0n) + BigInt(f.swap.usdc))
+  }
+  return days
+}
+
+/**
  * Per-day totals of one account's ops, oldest day first, the whole history: the Worker writes only the days whose
  * digest changed, so a day recovered late (a receipt read after an outage) is still delivered. Days with no op
  * that reached the chain are absent.
  */
 export function dayReceipts(ops: readonly StoredOp[]): DayReceiptWire[] {
-  const days = new Map<string, { gas: Gas; usdc: bigint; priced: boolean; positions: Map<string, { c0: bigint; c1: bigint; usdc: bigint; priced: boolean }> }>()
+  const days = new Map<string, { gas: Gas; slippage: bigint | null; usdc: bigint; priced: boolean; positions: Map<string, { c0: bigint; c1: bigint; usdc: bigint; priced: boolean }> }>()
   const day = (d: string) => {
-    const x = days.get(d) ?? { gas: { wei: 0n, usdc: 0n } as Gas, usdc: 0n, priced: true, positions: new Map() }
+    const x = days.get(d) ?? { gas: { wei: 0n, usdc: 0n } as Gas, slippage: null, usdc: 0n, priced: true, positions: new Map() }
     days.set(d, x)
     return x
   }
   for (const [d, gas] of dayGas(ops)) day(d).gas = gas
+  for (const [d, usdc] of daySlippage(ops)) day(d).slippage = usdc
   const { fees, pending } = distinctFees(ops)
   for (const d of pending) day(d).priced = false
   for (const { facts, fee } of fees) {
@@ -463,6 +532,7 @@ export function dayReceipts(ops: readonly StoredOp[]): DayReceiptWire[] {
       day,
       gasWei: d.gas.wei.toString(),
       ...(d.gas.usdc !== null ? { gasUsdc: d.gas.usdc.toString() } : {}),
+      ...(d.slippage !== null ? { slippageUsdc: d.slippage.toString() } : {}),
       ...(d.priced ? { collectedUsdc: d.usdc.toString() } : {}),
       positions: [...d.positions.entries()].map(([tokenId, p]) => ({ tokenId, collected0: p.c0.toString(), collected1: p.c1.toString(), ...(p.priced ? { collectedUsdc: p.usdc.toString() } : {}) })),
     }))
@@ -572,7 +642,7 @@ export async function withReceipts(snapshot: Snapshot, source: ReceiptSource, re
       if (r.blockNumber > safe!) continue
       const t = times.get(r.blockNumber) ?? (await blockTime(r.blockNumber))
       times.set(r.blockNumber, t)
-      const read: OpFacts = { txHash, ...factsFromLogs(r.logs, a.safe, t, op.opId.startsWith('eng-') ? op.userOpHash : undefined, registry), block: r.blockNumber.toString() }
+      const read: OpFacts = { txHash, ...factsFromLogs(r.logs, a.safe, t, op.opId.startsWith('eng-') ? op.userOpHash : undefined, registry, swapQuoteOf(op)), block: r.blockNumber.toString() }
       // A layout upgrade keeps the old fee scope too: it was decided when the facts were first taken (#371).
       const upgrade = op.facts?.txHash?.toLowerCase() === txHash.toLowerCase()
       const feeable = upgrade ? op.facts!.feeable === true : !!(op.feeScoped && source.feeScope?.(a.accountKey))

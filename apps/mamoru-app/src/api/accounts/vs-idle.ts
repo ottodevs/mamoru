@@ -20,9 +20,13 @@
 // - price move: the residual that makes the rows exact (what the volatile side of the pools did to the value).
 // - costs: the gas the user's Safe paid (a userOp with no paymaster; relayer-sponsored owner transactions are not a user
 //   cost and are not counted), in USDC as the operator priced it per op (receipts `gasUsdc`, summed over the owner's
-//   chains). Slippage is not in the op facts (no realized vs quoted figure), so it is not counted: costs are gas only.
-//   A day with gas not priced yet makes 'costs' partial (named in `notCounted`), never a zero. Costs are inside the
-//   value already; the price move row is the residual, so it gives the costs back (value change = price move - costs).
+//   chains), plus the realized slippage of the engine's swaps (otto/mamoru#441: receipts `slippageUsdc`, the quoted
+//   output less what the receipt paid, priced by the operator when it read the receipt; signed, so a swap that paid
+//   more than quoted lowers it). A day with gas not priced yet makes 'costs' partial (named in `notCounted`), never a
+//   zero. Slippage is never "not priced yet" (it is priced as it is read); a day or an op read before it existed has
+//   none (NULL) and counts 0, without making costs partial: those swaps' slippage stays in the price move, as before.
+//   Costs are inside the value already; the price move row is the residual, so it gives the costs back (value change =
+//   price move - costs).
 // - net deposited is the baseline; when it is not complete (value before the first known flow, or no flow) the rows and
 //   the series are null/empty, never a figure against a wrong baseline. `series` is net by day, ending on `net`.
 // - otto/mamoru#468: each series point also carries the rows up to that day's end (yield, costs, fee; price move is the
@@ -128,11 +132,11 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
 
   const sleeves = await sleevesOfUser(db, userId)
   let realized = 0n
-  let gasUsdc = 0n
+  let costUsdc = 0n
   let gasKnown = true
   let earnedKnown = true
   const income: IncomeRow[] = []
-  const gasByDay: { day: string; usdc: bigint }[] = []
+  const costByDay: { day: string; usdc: bigint }[] = []
   const last24 = new Map<number, bigint>()
   for (const s of sleeves) {
     const earned = await loadEarned(db, s.chain_id, s.account_key)
@@ -155,8 +159,13 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
       if (g.gas_paid_usdc === null) {
         if (BigInt(g.gas_paid_wei) > 0n) gasKnown = false
       } else {
-        gasUsdc += BigInt(g.gas_paid_usdc)
-        gasByDay.push({ day: g.day, usdc: BigInt(g.gas_paid_usdc) })
+        costUsdc += BigInt(g.gas_paid_usdc)
+        costByDay.push({ day: g.day, usdc: BigInt(g.gas_paid_usdc) })
+      }
+      // otto/mamoru#441: NULL is "no swap with the figure", 0, whatever the gas of the day.
+      if (g.slippage_usdc !== null) {
+        costUsdc += BigInt(g.slippage_usdc)
+        costByDay.push({ day: g.day, usdc: BigInt(g.slippage_usdc) })
       }
     }
   }
@@ -179,13 +188,13 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
   const pendingAt = (day: string) => toCents(BigInt(pending.get(day) ?? 0))
   const fee = feeAt(last.day)
   const fees = toCents(realized) + pendingAt(last.day)
-  const costs = toCents(gasUsdc)
+  const costs = toCents(costUsdc)
   const valueAt = (day: string, total: number) => usd(cents(total) - feeAt(day))
   const valueUsd = valueAt(last.day, last.usd)
   out.values = view.points.map((p) => ({ day: p.day, usd: valueAt(p.day, p.usd) }))
   if (!complete) return { ...out, valueUsd, breakdown: { feesUsd: usd(fees), priceMoveUsd: null, costsUsd: usd(-costs), mamoruFeeUsd: usd(-fee), netUsd: null } }
   // Rows up to a day's end: the realized total less the income booked after that day (up to the read, as realized is
-  // cut) plus that day's uncollected fees, the gas of the days up to it, the fee on the income up to it.
+  // cut) plus that day's uncollected fees, the costs (gas and slippage) of the days up to it, the fee on the income up to it.
   const readCut = Number.isFinite(readS) ? readS : Number.MAX_SAFE_INTEGER
   const yieldAt = (day: string) => {
     const end = dayEnd(day)
@@ -193,7 +202,7 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
     for (const r of income) if (r.t_s >= end && r.t_s <= readCut) later += BigInt(Math.round(r.usd))
     return toCents(realized - later) + pendingAt(day)
   }
-  const costsAt = (day: string) => toCents(gasByDay.reduce((n, g) => (g.day <= day ? n + g.usdc : n), 0n))
+  const costsAt = (day: string) => toCents(costByDay.reduce((n, g) => (g.day <= day ? n + g.usdc : n), 0n))
   const series: SeriesPoint[] = view.points.filter((p) => p.deposited !== undefined).map((p) => ({ day: p.day, netUsd: usd(netAt(p.day, p.usd, p.deposited!)), yieldUsd: usd(yieldAt(p.day)), costsUsd: usd(-costsAt(p.day)) || 0, feeUsd: usd(-feeAt(p.day)) || 0 }))
   // The last point is today's running read: the figure shown now is that point, and the rows add up to it.
   const net = netAt(last.day, last.usd, last.deposited ?? view.netDeposited.usd)
@@ -264,12 +273,22 @@ async function netApr24h(db: Db, sleeves: { chain_id: number; account_key: strin
   return { pct: Math.round((net / capitalSeconds) * YEAR_S * 1000) / 10, reason: null }
 }
 
-/** Gas of the days up to the value's last day: a later op is not in the balance shown. */
-async function gasRows(db: Db, chainId: number, accountKey: string, throughDay: string): Promise<{ day: string; gas_paid_wei: string; gas_paid_usdc: number | null }[]> {
+type CostRow = { day: string; gas_paid_wei: string; gas_paid_usdc: number | null; slippage_usdc: number | null }
+const missing = (e: unknown) => /no such (table|column)|has no column named/i.test(e instanceof Error ? e.message : String(e))
+
+/** Gas and slippage of the days up to the value's last day: a later op is not in the balance shown. */
+async function gasRows(db: Db, chainId: number, accountKey: string, throughDay: string): Promise<CostRow[]> {
+  const read = (cols: string) => db.prepare(`SELECT day, gas_paid_wei, ${cols} FROM yield_ledger_account_receipts WHERE chain_id = ? AND account_key = ? AND day <= ?`).bind(chainId, accountKey, throughDay).all<CostRow>()
   try {
-    return (await db.prepare('SELECT day, gas_paid_wei, gas_paid_usdc FROM yield_ledger_account_receipts WHERE chain_id = ? AND account_key = ? AND day <= ?').bind(chainId, accountKey, throughDay).all<{ day: string; gas_paid_wei: string; gas_paid_usdc: number | null }>()).results
+    return (await read('gas_paid_usdc, slippage_usdc')).results
   } catch (e) {
-    if (!/no such (table|column)|has no column named/i.test(e instanceof Error ? e.message : String(e))) throw e
-    return [{ day: throughDay, gas_paid_wei: '1', gas_paid_usdc: null }] // not migrated: gas is unknown, not zero
+    if (!missing(e)) throw e
+  }
+  try {
+    // otto/mamoru#441 not migrated yet: no slippage figure exists, which counts 0 (as for a day before it).
+    return (await read('gas_paid_usdc, NULL AS slippage_usdc')).results
+  } catch (e) {
+    if (!missing(e)) throw e
+    return [{ day: throughDay, gas_paid_wei: '1', gas_paid_usdc: null, slippage_usdc: null }] // not migrated: gas is unknown, not zero
   }
 }

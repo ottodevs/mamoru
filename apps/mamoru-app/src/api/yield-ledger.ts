@@ -3,7 +3,7 @@
 // uses and upserts account_snapshot_latest, account_daily (#136) and the position-level yield tables (#129).
 // Behind the `yield_ledger` ops flag (D1, set from /ops; apps/mamoru-app/src/worker.ts `scheduled`, off by default).
 import { metricsSignature } from '@mamoru/operator-auth'
-import type { Db } from './env.ts'
+import type { Db, DbValue } from './env.ts'
 import { writeIncome, type AccountVaultWire, type IncomeEventWire } from './income-ledger.ts'
 import { writeSavings } from './savings-ledger.ts'
 import type { AccountSavings } from '@mamoru/domain'
@@ -77,6 +77,8 @@ export type DayReceiptWire = {
   gasWei: string
   /** otto/mamoru#380: the day's gas in raw USDC; absent while an op of the day is not priced yet. */
   gasUsdc?: string
+  /** otto/mamoru#441: the day's realized swap slippage in raw USDC, signed; absent: no swap with the figure (0). */
+  slippageUsdc?: string
   collectedUsdc?: string
   positions: { tokenId: string; collected0: string; collected1: string; collectedUsdc?: string }[]
 }
@@ -427,37 +429,39 @@ export async function writeReceipts(db: Db, snapshot: SnapshotWire, now: Date): 
           .run()
       }
       // Last: if a write above failed, the digest is not stored and the day is written again next pull.
-      // gas_paid_usdc (otto/mamoru#380) is written when its migration is applied; before it the row is written without it,
-      // so the receipts and the collected figures keep syncing if the Worker ships first.
+      // gas_paid_usdc (otto/mamoru#380) and slippage_usdc (otto/mamoru#441) are written when their migrations are applied;
+      // before them the row is written without them, so the receipts and the collected figures keep syncing if the
+      // Worker ships first. A day written short gets a digest no wire day has, so it is written again once they exist.
       const base = [d.day, snapshot.chainId, address, account.accountKey, account.env, d.gasWei] as const
-      try {
-        await db
+      const gasUsdc = d.gasUsdc === undefined ? null : Number(d.gasUsdc)
+      const slippage = d.slippageUsdc === undefined ? null : Number(d.slippageUsdc)
+      const upsert = (cols: string[], sets: string[], values: DbValue[]) =>
+        db
           .prepare(
-            `INSERT INTO yield_ledger_account_receipts (day, chain_id, address, account_key, env, gas_paid_wei, gas_paid_usdc, collected_usdc, digest, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO yield_ledger_account_receipts (day, chain_id, address, account_key, env, gas_paid_wei, ${cols.map((c) => `${c}, `).join('')}collected_usdc, digest, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ${cols.map(() => '?, ').join('')}?, ?, ?)
              ON CONFLICT(day, chain_id, address) DO UPDATE SET
                account_key = excluded.account_key, env = excluded.env, gas_paid_wei = excluded.gas_paid_wei,
-               -- the day's gas is whole or unknown (NULL): a later unpriced op makes it unknown again, never the stale sum
-               gas_paid_usdc = excluded.gas_paid_usdc,
-               collected_usdc = COALESCE(excluded.collected_usdc, yield_ledger_account_receipts.collected_usdc),
+               ${sets.map((x) => `${x}, `).join('')}collected_usdc = COALESCE(excluded.collected_usdc, yield_ledger_account_receipts.collected_usdc),
                digest = excluded.digest, updated_at = excluded.updated_at`,
           )
-          .bind(...base, d.gasUsdc === undefined ? null : Number(d.gasUsdc), collected, digest, now.toISOString())
+          .bind(...base, ...values)
           .run()
-      } catch (e) {
-        if (!/no such column|has no column named/i.test(e instanceof Error ? e.message : String(e))) throw e
-        await db
-          .prepare(
-            `INSERT INTO yield_ledger_account_receipts (day, chain_id, address, account_key, env, gas_paid_wei, collected_usdc, digest, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(day, chain_id, address) DO UPDATE SET
-               account_key = excluded.account_key, env = excluded.env, gas_paid_wei = excluded.gas_paid_wei,
-               collected_usdc = COALESCE(excluded.collected_usdc, yield_ledger_account_receipts.collected_usdc),
-               digest = excluded.digest, updated_at = excluded.updated_at`,
-          )
-          // A digest no wire day has: once the column exists the day is written again, with its gas in USDC.
-          .bind(...base, collected, `nogas:${digest}`, now.toISOString())
-          .run()
+      const missingColumn = (e: unknown) => /no such column|has no column named/i.test(e instanceof Error ? e.message : String(e))
+      // The day's gas and slippage are whole or as served: a later unpriced op makes the gas unknown again (NULL), never the stale sum.
+      const attempts: [string[], string[], DbValue[], string][] = [
+        [['gas_paid_usdc', 'slippage_usdc'], ['gas_paid_usdc = excluded.gas_paid_usdc', 'slippage_usdc = excluded.slippage_usdc'], [gasUsdc, slippage], digest],
+        [['gas_paid_usdc'], ['gas_paid_usdc = excluded.gas_paid_usdc'], [gasUsdc], slippage === null ? digest : `noslip:${digest}`],
+        [[], [], [], `nogas:${digest}`],
+      ]
+      for (let i = 0; ; i++) {
+        const [cols, sets, values, stored] = attempts[i]!
+        try {
+          await upsert(cols, sets, [...values, collected, stored, now.toISOString()])
+          break
+        } catch (e) {
+          if (!missingColumn(e) || i === attempts.length - 1) throw e
+        }
       }
     }
   }

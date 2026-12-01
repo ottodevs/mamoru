@@ -9382,6 +9382,7 @@ export class Operator {
         updatedAt: now(),
         ...opIntentView(o.intent),
         ...opStepView(o),
+        ...(o.kind === 'enter_swap' && o.quote ? { quotedIn: o.quote.amountIn.toString() } : {}),
         ...((o.state === 'confirmed' || o.lateIncluded) && o.permissionId && o.calls ? { permissionId: o.permissionId, calls: o.calls } : {}),
         ...(o.lateIncluded ? { lateIncluded: true } : {}),
         ...(o.intent.kind === 'rerange' ? { rerange: true as const } : {}),

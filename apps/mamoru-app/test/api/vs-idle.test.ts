@@ -34,6 +34,9 @@ const flow = (db: Db, id: string, kind: 'in' | 'out', at: string, usdc: number) 
   db.raw.exec(`INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (8453, 'base-u1', '${id}', '${kind}', ${t(at)}, ${usdc * U}, '${at}')`)
 const gasDay = (db: Db, day: string, wei: string, usdc: number | null) =>
   db.raw.exec(`INSERT INTO yield_ledger_account_receipts (day, chain_id, address, account_key, env, gas_paid_wei, gas_paid_usdc, collected_usdc, digest, updated_at) VALUES ('${day}', 8453, 'base-u1', 'base-u1', 'prod', '${wei}', ${usdc === null ? 'NULL' : Math.round(usdc * U)}, NULL, 'd${day}', 'x')`)
+// otto/mamoru#441: a receipts day with its realized swap slippage (signed raw USDC; null: no swap with the figure).
+const costDay = (db: Db, day: string, wei: string, gas: number | null, slippage: number | null) =>
+  db.raw.exec(`INSERT INTO yield_ledger_account_receipts (day, chain_id, address, account_key, env, gas_paid_wei, gas_paid_usdc, slippage_usdc, collected_usdc, digest, updated_at) VALUES ('${day}', 8453, 'base-u1', 'base-u1', 'prod', '${wei}', ${gas === null ? 'NULL' : Math.round(gas * U)}, ${slippage === null ? 'NULL' : Math.round(slippage * U)}, NULL, 'd${day}', 'x')`)
 const income = (db: Db, id: string, at: string, usdc: number) =>
   db.raw.exec(`INSERT INTO yield_ledger_income (event_id, chain_id, account_key, env, source, t_s, from_s, usd, updated_at) VALUES ('${id}', 8453, 'base-u1', 'prod', 'harvest', ${t(at)}, NULL, ${usdc * U}, 'x')`)
 
@@ -117,6 +120,42 @@ describe('loadVsIdle', () => {
     expect(part.notCounted).toEqual(['costs'])
     expect(part.breakdown!.costsUsd).toBe(-0.5)
     expect(part.status).toBe('partial')
+  })
+
+  test('otto/mamoru#441: costs are gas plus realized slippage; rows and every period still add up to the cent; no figure is 0, not partial', async () => {
+    const db = funded()
+    costDay(db, '2026-11-04', '1000', 0.01, null) // read before slippage existed: 0, and not partial
+    costDay(db, '2026-11-05', '5000', 0.3, 1.234567)
+    costDay(db, '2026-11-06', '7000', 0.2, -0.004) // a swap that paid more than quoted lowers the costs
+    const v = await loadVsIdle(db, 'u1', NOW, true)
+    // costs = 0.01 + 0.30 + 1.234567 + 0.20 - 0.004 = 1.740567 -> 1.74
+    expect(v.breakdown).toEqual({ feesUsd: 9, priceMoveUsd: 2.74, costsUsd: -1.74, mamoruFeeUsd: -0.2, netUsd: 9.8 })
+    expect(v.notCounted).toEqual([])
+    expect(v.status).toBe('complete')
+    const b = v.breakdown!
+    const c = (n: number) => Math.round(n * 100)
+    expect(c(b.feesUsd) + c(b.priceMoveUsd!) + c(b.costsUsd) + c(b.mamoruFeeUsd)).toBe(c(b.netUsd!))
+    expect(v.series.map((p) => p.costsUsd)).toEqual([-0.01, -1.54, -1.74])
+    const last = v.series.at(-1)!
+    expect(last.costsUsd).toBe(b.costsUsd)
+    for (const a of v.series.slice(0, -1)) {
+      const price = c(last.netUsd) - c(a.netUsd) - (c(last.yieldUsd) - c(a.yieldUsd)) - (c(last.costsUsd) - c(a.costsUsd)) - (c(last.feeUsd) - c(a.feeUsd))
+      expect(c(last.yieldUsd) - c(a.yieldUsd) + price + (c(last.costsUsd) - c(a.costsUsd)) + (c(last.feeUsd) - c(a.feeUsd))).toBe(c(last.netUsd) - c(a.netUsd))
+    }
+    // Unpriced gas still makes costs partial; the slippage of that day is counted all the same.
+    costDay(db, '2026-11-03', '9000', null, 0.5)
+    const part = await loadVsIdle(db, 'u1', NOW, true)
+    expect(part.notCounted).toEqual(['costs'])
+    expect(part.breakdown!.costsUsd).toBe(-2.24)
+  })
+
+  test('otto/mamoru#441: a Worker ahead of the slippage migration reads the gas alone, complete', async () => {
+    const db = funded()
+    gasDay(db, '2026-11-05', '5000', 0.3)
+    db.raw.exec('ALTER TABLE yield_ledger_account_receipts DROP COLUMN slippage_usdc')
+    const v = await loadVsIdle(db, 'u1', NOW, true)
+    expect(v.breakdown!.costsUsd).toBe(-0.3)
+    expect(v.notCounted).toEqual([])
   })
 
   test('income newer than the balance read is not in the fee yet; a stale or carried value is named', async () => {
