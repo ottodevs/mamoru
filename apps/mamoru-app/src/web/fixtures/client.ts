@@ -226,7 +226,9 @@ const rowanView = (): FundingView | null => {
   const stage = new URLSearchParams(location.search).get('stage')
   if (rowan === 'flight' && stage) return rowanFlight(stage as FlightStage)
   const f = rowan === 'monadonly' ? withMonadOnlyPositions() : rowan === 'stuck' ? withStuckTransfer(new URLSearchParams(location.search).get('reason') ?? 'mint_budget') : rowan === 'mixed' ? withMonadPosition(rowanFunding('minted'), '2000000') : rowan === 'today' ? rowanToday() : rowan === 'v23' ? dashboardV23() : rowanFunding((['before', 'flight', 'minted', 'arriving'].includes(rowan) ? rowan : 'flight') as RowanMoment)
-  return param('old') ? withoutMoney(f) : param('unread') ? withUnreadMonad(f) : param('stale') ? withStaleMonad(f) : f
+  const g = param('old') ? withoutMoney(f) : param('unread') ? withUnreadMonad(f) : param('stale') ? withStaleMonad(f) : f
+  // otto/mamoru#470: &renewdue on any of these accounts shows the signature band above it.
+  return renewdue ? { ...g, approval: { ...(g.approval ?? { policyId: 'conservador-live-v7' }), ...dueApproval().approval! } } : g
 }
 const upgradeApproval = (): Partial<FundingView> => ({ active: true, approval: { validUntil: Math.floor(Date.now() / 1000) + 300 * 86_400, renewDue: false, expired: false, policyId: 'conservador-live-v5', upgrade: true, upgradePolicy: 'conservador-live-v6' } })
 const dueApproval = (): Partial<FundingView> => ({ active: true, approval: { validUntil: Math.floor(Date.now() / 86_400_000) * 86_400 + 10 * 86_400, renewDue: true, expired: false } })
