@@ -502,8 +502,19 @@ export type OpView = {
   tokenId?: string
   tickLower?: number
   tickUpper?: number
-  /** enter_swap: the amount of tokenOut the quote expected (base units). */
+  /**
+   * enter_swap: the amount of tokenOut the quote expected (base units). vault_redeem (otto/mamoru#472): the USDC (base
+   * units) the redeemed shares were worth at the observation; `amountIn` is the shares.
+   */
   amountOut?: string
+  /**
+   * otto/mamoru#413, engine ops of an account that keeps savings: `savingsIn` on a harvest or a harvest sale (its USDC
+   * is savings), `savings` on the vault deposit that puts pending savings in the Stable vault.
+   */
+  savingsIn?: true
+  savings?: true
+  /** transfer (otto/mamoru#472): what the withdrawal took out of the Stable vaults first, per vault (USDC base units). */
+  vaultOut?: { vault: string; amountUsdc: string }[]
   /** What the receipt says this op paid in gas and collected in fees; `usdc` values once a snapshot priced them. */
   facts?: { at: string; gasWei: string; gasUsdc?: string; fees: { tokenId: string; pool: string; fee0: string; fee1: string; usdc?: string }[] }
 }

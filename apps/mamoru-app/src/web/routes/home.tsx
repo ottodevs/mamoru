@@ -16,8 +16,8 @@ import { downloadJson, kitFilename } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Split } from '../lib/money.ts'
-import { activationLive, everStarted, historyOps, needsRetry, opLine, opTone, TERMINAL } from '../lib/ops.ts'
-import { historyEntries, moveLine, moveState } from '../lib/moves.ts'
+import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
+import { BUCKET_LABEL, historyRows } from '../lib/history.ts'
 import { detailHead, MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
 import { parseUsdc, useOwnerAction } from '../lib/owner-flow.ts'
 import { bridgeStuck, chainLabel, pairLabel, poolAddress, poolTokens, positionAmounts, progressLine, vaultAddress } from '../lib/positions.ts'
@@ -168,8 +168,6 @@ export const homeCopy = {
   belowBody: (usdc: bigint, missing: bigint) => `This account holds ${usd(usdc)} USDC, so it has not started. Add at least ${usd(ceilCents(missing))} USDC more.`,
   overCapAct: (o: OverCap) => `Withdraw ${usd(ceilCents(BigInt(o.excessUsdc)))} USDC`,
 }
-
-const KIND: Record<OpView['kind'], string> = { activate: 'Start', enter: 'Position', reduce: 'Position', transfer: 'Withdraw', exit: 'Stop', renew: 'Approval', 'migrate-v4': 'Approval', deposit: 'Deposit' }
 
 function plural(n: number, one: string, many: string) {
   return `${n} ${n === 1 ? one : many}`
@@ -684,12 +682,12 @@ export function Idle({ f, s, home = s }: { f: FundingView; s: Split; /** The acc
 }
 
 export function History({ ops, onRetry, loaded = true }: { ops: OpView[]; onRetry?: (kind: OpView['kind']) => void; loaded?: boolean }) {
-  // otto/mamoru#219: a range move is one entry, and any entry opens its detail (reason, cost, range, transactions).
-  const entries = historyEntries(historyOps(ops))
   const chain = useChain()
+  // otto/mamoru#219: a range move is one entry, and any entry opens its detail (reason, cost, range, transactions).
+  // otto/mamoru#472: each row says its bucket, what happened and a detail line; internal steps are hidden.
+  const rows = historyRows(ops, { chainName: chain.name })
   const [openId, setOpenId] = useState<string | null>(null)
-  const idOf = (e: (typeof entries)[number]) => (e.type === 'op' ? e.op.opId : e.move.id)
-  const opened = openId ? entries.find((e) => idOf(e) === openId) : undefined
+  const opened = openId ? rows.find((r) => r.id === openId)?.entry : undefined
   const head = opened ? detailHead(opened) : null
   // #235: an event that lands while the page is open glows once; what the first completed read returned does not.
   // The baseline waits for that read (`loaded`), so an account's past events never arrive as new ones.
@@ -698,14 +696,14 @@ export function History({ ops, onRetry, loaded = true }: { ops: OpView[]; onRetr
   const glowUntil = useRef(new Map<string, number>())
   const now = Date.now()
   if (seen.current === null) {
-    if (loaded) seen.current = new Set(entries.map(idOf))
-  } else for (const e of entries) if (!seen.current.has(idOf(e)) && !glowUntil.current.has(idOf(e))) glowUntil.current.set(idOf(e), now + 2000)
+    if (loaded) seen.current = new Set(rows.map((r) => r.id))
+  } else for (const r of rows) if (!seen.current.has(r.id) && !glowUntil.current.has(r.id)) glowUntil.current.set(r.id, now + 2000)
   const fresh = new Set([...glowUntil.current].filter(([, until]) => until > now).map(([id]) => id))
   useEffect(() => {
-    if (seen.current) for (const e of entries) seen.current.add(idOf(e))
+    if (seen.current) for (const r of rows) seen.current.add(r.id)
   })
   // Nothing to list yet: the same head, with nothing to open.
-  if (!entries.length)
+  if (!rows.length)
     return (
       <section className="panel panel-static" data-testid="history">
         <div className="panel-head">
@@ -720,52 +718,52 @@ export function History({ ops, onRetry, loaded = true }: { ops: OpView[]; onRetr
     <>
     <Fold
       testId="history"
-      defaultOpen={entries.length > 0 && entries.length <= 4}
+      defaultOpen={rows.length > 0 && rows.length <= 4}
       head={
         <>
           <span className="dash-title heavy">{homeCopy.history}</span>
-          <span className="panel-meta">{plural(entries.length, 'event', 'events')}</span>
+          <span className="panel-meta">{plural(rows.length, 'event', 'events')}</span>
         </>
       }
     >
       <ol className="m-0 mt-[0.7rem] grid list-none gap-[0.3rem] p-0">
-        {entries.map((e, i) => {
-          const id = idOf(e)
-          const at = e.type === 'op' ? e.op.updatedAt : e.move.updatedAt
-          const tone = e.type === 'op' ? opTone(e.op) : moveState(e.move) === 'done' ? 'done' : 'pending'
-          const op = e.type === 'op' ? e.op : null
+        {rows.map((r, i) => {
+          const e = r.entry
+          const op = e.type === 'op' && e.op.opId === r.id ? e.op : null
           return (
             <li
-              key={id}
+              key={r.id}
               data-testid={e.type === 'op' ? 'op' : 'move'}
-              data-tone={tone}
+              data-tone={r.tone}
+              data-bucket={r.bucket}
               style={{ ['--i' as string]: Math.min(i, 8) }}
-              className={`op-row grid grid-cols-1 items-baseline gap-1 border-t border-wash pt-[0.35rem] min-[761px]:grid-cols-[9rem_5.5rem_minmax(0,1fr)_auto] min-[761px]:gap-[0.6rem]${fresh.has(id) ? ' is-new' : ''}`}
+              className={`op-row grid grid-cols-1 items-baseline gap-1 border-t border-wash pt-[0.35rem] min-[761px]:grid-cols-[9rem_5.5rem_minmax(0,1fr)_auto] min-[761px]:gap-[0.6rem]${fresh.has(r.id) ? ' is-new' : ''}`}
             >
-              <time dateTime={at}>{localTime(at)}</time>
+              <time dateTime={r.at}>{localTime(r.at)}</time>
               <span className="op-kind font-mono text-[0.78rem] uppercase tracking-[0.04em] text-emerald">
                 <span className="op-dot" aria-hidden="true" />
-                {e.type === 'op' ? KIND[e.op.kind] : 'Range'}
+                {BUCKET_LABEL[r.bucket]}
               </span>
-              <button type="button" className={`row-open ${tone === 'done' ? '' : 'text-stone'}`} onClick={() => setOpenId(id)} aria-haspopup="dialog">
-                {e.type === 'op' ? opLine(e.op) : moveLine(e.move)}
+              <button type="button" className={`row-open ${r.tone === 'done' ? '' : 'text-stone'}`} onClick={() => setOpenId(r.id)} aria-haspopup="dialog">
+                {r.text}
                 <span className="row-open-more" aria-hidden="true">
                   {e.type === 'move' ? ` · ${e.move.ops.length} step${e.move.ops.length === 1 ? '' : 's'}` : ''} ›
                 </span>
+                {r.detail ? <span className="block text-[0.8rem] text-stone" data-testid="op-detail">{r.detail}</span> : null}
               </button>
               {op && needsRetry(op) && onRetry ? (
                 <button type="button" className="chipbtn min-[761px]:justify-self-end" onClick={() => onRetry(op.kind)}>
                   {homeCopy.retry}
                 </button>
-              ) : op?.txHash ? (
+              ) : r.txHash ? (
                 <a
                   className="op-tx font-mono text-[0.8rem] text-emerald min-[761px]:justify-self-end"
-                  href={explorerTx(chain, op.txHash)}
+                  href={explorerTx(chain, r.txHash as `0x${string}`)}
                   target="_blank"
                   rel="noreferrer"
                   title={`View on ${chain.explorer.name}`}
                 >
-                  {shortHex(op.txHash)}
+                  {shortHex(r.txHash)}
                   <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
                     <path d="M9 2h5v5M14 2 7 9M12 10v4H2V4h4" />
                   </svg>

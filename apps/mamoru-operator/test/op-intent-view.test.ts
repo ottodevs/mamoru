@@ -17,6 +17,13 @@ describe('opIntentView', () => {
     expect(opIntentView(intent)).toEqual({ pool: 'pool:WMON/USDC/3000', amountIn: '1500000000', bridge: { chainId: 143, amountUsdc: '1500000000', state: 'sending' } })
   })
 
+  test('vault ops (#472): a deposit carries the USDC it puts in; a redeem the shares and the USDC they are worth', () => {
+    const deposit: Proposal = { kind: 'vault_deposit', grant: 'vault-supply:vault:gtUSDCp', bucket: 'stables', pool: 'vault:gtUSDCp', vault: 'vault:gtUSDCp', assets: 40_000_000n }
+    const redeem: Proposal = { kind: 'vault_redeem', grant: 'vault-supply:vault:gtUSDCp', bucket: 'stables', pool: 'vault:gtUSDCp', vault: 'vault:gtUSDCp', shares: 99_000_000_000_000_000_000n, assets: 100_000_000n }
+    expect(opIntentView(deposit)).toEqual({ pool: 'vault:gtUSDCp', tokenIn: 'USDC', tokenOut: 'vault:gtUSDCp', amountIn: '40000000' })
+    expect(opIntentView(redeem)).toEqual({ pool: 'vault:gtUSDCp', tokenIn: 'vault:gtUSDCp', tokenOut: 'USDC', amountIn: '99000000000000000000', amountOut: '100000000' })
+  })
+
   test('enter_mint: pool and the range it opens (#219)', () => {
     const intent: Proposal = { kind: 'enter_mint', grant: 'enter-mint', pool: 'pool:USDC/cbBTC/500', tickLower: -100, tickUpper: 100, amount0Desired: 1n, amount1Desired: 1n }
     expect(opIntentView(intent)).toEqual({ pool: 'pool:USDC/cbBTC/500', tickLower: -100, tickUpper: 100 })
