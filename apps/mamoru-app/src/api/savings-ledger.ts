@@ -39,3 +39,27 @@ export async function writeSavings(db: Db, snapshot: SnapshotWire, now: Date): P
   }
   return written
 }
+
+/** A day's savings row older than this is not shown: the vault row it sits under is a live read. */
+export const SAVINGS_MAX_AGE_MS = 2 * 86_400_000
+
+/**
+ * otto/mamoru#481: the savings inside the owner's vaults, USDC (2 decimals), summed over the sleeves: the vault part of
+ * each sleeve's latest `counted` row (pending savings are idle USDC, not in the vault, so they are not under the vault
+ * row). 0 with no row, a `partial` one or one over SAVINGS_MAX_AGE_MS old: never a figure the books do not vouch for.
+ */
+export async function loadVaultSavingsUsd(db: Db, sleeves: readonly { chain_id: number; account_key: string }[], now: Date): Promise<number> {
+  let raw = 0n
+  for (const s of sleeves) {
+    let row: { status: string; vaults_json: string; read_at: string } | null
+    try {
+      row = await db.prepare('SELECT status, vaults_json, read_at FROM account_savings_daily WHERE chain_id = ? AND account_key = ? ORDER BY day DESC LIMIT 1').bind(s.chain_id, s.account_key).first()
+    } catch (e) {
+      if (/no such table/i.test(e instanceof Error ? e.message : String(e))) return 0
+      throw e
+    }
+    if (!row || row.status !== 'counted' || !(now.getTime() - Date.parse(row.read_at) <= SAVINGS_MAX_AGE_MS)) continue
+    for (const v of JSON.parse(row.vaults_json) as { usdc?: unknown }[]) if (isAmount(v.usdc)) raw += BigInt(v.usdc)
+  }
+  return Number((raw + 5_000n) / 10_000n) / 100
+}

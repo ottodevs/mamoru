@@ -156,6 +156,19 @@ describe('loadVsIdle', () => {
     expect(none.breakdown!.netUsd).toBeNull()
   })
 
+  test('savings (#481): the vault part of the latest counted, recent savings row; pending, partial or old rows are not shown', async () => {
+    const row = (day: string, status: string, readAt: string) =>
+      `INSERT OR REPLACE INTO account_savings_daily (day, chain_id, account_key, env, usdc, basis_usdc, pending_usdc, status, vaults_json, block, read_at, updated_at) VALUES ('${day}', 8453, 'base-u1', 'prod', 7590618, 7587354, 1420411, '${status}', '[{"vault":"vault:gtUSDCp","shares":"5","usdc":"6170207","basisUsdc":"6166943"}]', 1, '${readAt}', 'x')`
+    const db = funded()
+    expect((await loadVsIdle(db, 'u1', NOW)).savingsUsd).toBe(0)
+    db.raw.exec(row('2026-11-06', 'counted', '2026-11-06T17:50:00.000Z'))
+    expect((await loadVsIdle(db, 'u1', NOW)).savingsUsd).toBe(6.17)
+    db.raw.exec(row('2026-11-06', 'partial', '2026-11-06T17:50:00.000Z'))
+    expect((await loadVsIdle(db, 'u1', NOW)).savingsUsd).toBe(0)
+    db.raw.exec(row('2026-11-06', 'counted', '2026-11-03T17:50:00.000Z'))
+    expect((await loadVsIdle(db, 'u1', NOW)).savingsUsd).toBe(0)
+  })
+
   test('nothing read yet', async () => {
     const v = await loadVsIdle(seed(), 'u1', NOW)
     expect(v).toMatchObject({ asOf: null, totalUsd: null, breakdown: null, series: [], values: [], pendingUsd: 0, since: null })
