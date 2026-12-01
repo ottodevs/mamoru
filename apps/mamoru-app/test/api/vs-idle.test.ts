@@ -237,6 +237,14 @@ describe('APR · last 24 h (otto/mamoru#468)', () => {
     income(db, '0xh9:0', '2026-11-06T10:00:00.000Z', 0.1) // 0.09 net on 1000 USDC for a day: 3.3 %
     expect((await loadVsIdle(db, 'u1', NOW)).apr24h).toEqual({ pct: 3.3, reason: null })
   })
+  test('a sleeve whose income cannot be read: not measured, never the other sleeves over all the capital', async () => {
+    const db = funded()
+    sample(db, '2026-11-05T17:50:00.000Z')
+    income(db, '0xh9:0', '2026-11-06T10:00:00.000Z', 0.1)
+    db.raw.exec(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at) VALUES ('monad-u1', 'u1', 143, '0x00000000000000000000000000000000000000b1', '[]', 'c2', '0x1', '0x2', '1', 'v1', '2026-10-01T00:00:00.000Z')`)
+    db.raw.exec(`INSERT INTO account_snapshot_latest (chain_id, address, account_key, env, block, read_at, deployed, idle_usdc, lp_usdc, fees_usdc, owed_usdc, total_usdc, positions_json, updated_at) VALUES (143, 'monad-u1', 'monad-u1', 'prod', 1, 'not-a-date', 1, 0, 0, 0, 0, 0, '[]', 'x')`)
+    expect((await loadVsIdle(db, 'u1', NOW)).apr24h).toEqual({ pct: null, reason: 'not-measured' })
+  })
   test('nothing worked in the day: not measured', async () => {
     expect((await loadVsIdle(funded(), 'u1', NOW)).apr24h).toEqual({ pct: null, reason: 'not-measured' })
   })
