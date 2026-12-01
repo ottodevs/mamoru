@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { guardApr, guardSplit, aprRun, guardStats, validRun, validSuffix, type GuardAprDay, type GuardInput } from '../../src/api/stats/privacy.ts'
+import { guardApr, guardSplit, aprRun, guardStats, validRun, validSuffix, withoutStale, type GuardAprDay, type GuardInput } from '../../src/api/stats/privacy.ts'
 
 // Spec 013 STATS-R9 with amendment A1: k >= 3 allow-if; withheld = absent; slices below k merged into "Other".
 
@@ -19,6 +19,20 @@ describe('figures', () => {
       totalDeposits: { value: 4363, dataAsOf: AS_OF }, earned24h: { value: 0.98, dataAsOf: AS_OF }, apr7d: { value: 27.6, dataAsOf: AS_OF }, totalAccounts: { value: 65, dataAsOf: AS_OF },
     })
     expect(JSON.stringify(v)).not.toMatch(/not counted|NOT_COUNTED|owners/i)
+  })
+  test('the 30-day APR follows the same rule as the 7-day one', () => {
+    const v = guardStats({ ...empty(), snapshots: { apr30d: fig(24.64, 12) } })
+    expect(v.snapshots.apr30d).toEqual({ value: 24.6, dataAsOf: AS_OF })
+    expect(guardStats({ ...empty(), snapshots: { apr30d: fig(24.64, 2) } }).snapshots.apr30d).toBeUndefined()
+    expect(guardStats({ ...empty(), snapshots: { apr30d: fig(Number.NaN, 12, false) } }).snapshots.apr30d).toBeUndefined()
+  })
+  test('"since" goes out only with Total earned, and leaves with it when that goes stale', () => {
+    expect(guardStats({ ...empty(), since: '2026-10-26', snapshots: { totalEarned: fig(213.14, 9) } }).since).toBe('2026-10-26')
+    expect(guardStats({ ...empty(), since: '2026-10-26', snapshots: { totalEarned: fig(213.14, 2) } }).since).toBeUndefined()
+    expect(guardStats({ ...empty(), since: 'not a day', snapshots: { totalEarned: fig(213.14, 9) } }).since).toBeUndefined()
+    const v = guardStats({ ...empty(), since: '2026-10-26', snapshots: { totalEarned: fig(213.14, 9) } })
+    expect(withoutStale(v, NOW).since).toBe('2026-10-26')
+    expect(withoutStale(v, new Date(NOW.getTime() + 2 * 3_600_000)).since).toBeUndefined()
   })
 })
 

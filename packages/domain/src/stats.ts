@@ -14,6 +14,8 @@ export type StatsAprPoint = { day: string; apr: number; apr7d?: number }
 export type StatsView = {
   /** The oldest chain read behind the published figures (ISO). */
   dataAsOf: string | null
+  /** The first UTC day (YYYY-MM-DD) the daily figures count from; sent only with `snapshots.totalEarned`. */
+  since?: string
   snapshots: {
     /** S1: idle + positions + vaults + uncollected fees + USDC in flight, every chain. */
     totalDeposits?: StatsFigure
@@ -26,6 +28,8 @@ export type StatsView = {
     totalEarned?: StatsFigure
     /** S6: capital-weighted APR over the last 7 days, percent. */
     apr7d?: StatsFigure
+    /** S6b: the same rate over the last 30 days (the Portfolio's window), percent. */
+    apr30d?: StatsFigure
     /** S7: accounts created. */
     totalAccounts?: StatsFigure
     /** S8: S1 / accounts holding more than $1. */

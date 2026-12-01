@@ -1,16 +1,19 @@
-// app.mamoru.lol/stats (spec 013 amendment A1, design approved by Ot and Rowan on 6 Nov): every Mamoru account added
-// up, public, no session. Where the money is, what it earns, whether the return holds, then the accounts. A block whose
-// figures the API did not send (incomplete, stale or backed by fewer than 3 accounts) is not drawn.
-import type { StatsAprPoint, StatsSlice, StatsView } from '@mamoru/domain'
+// app.mamoru.lol/stats (spec 013 amendment A1; v4 layout approved by Ot and Rowan on 30 Nov, otto/mamoru#474): every
+// Mamoru account added up, public, no session. Total value and where it sits, what it earns, whether the return holds,
+// then the accounts. A block whose figures the API did not send (incomplete, stale or backed by fewer than 3 accounts)
+// is not drawn.
+import type { StatsSlice, StatsView } from '@mamoru/domain'
 import { Link } from '@tanstack/react-router'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useSession, useStats } from '../api/queries.ts'
-import { AreaChart, dayLabel, DayChart, Donut } from '../components/charts.tsx'
+import { AreaChart, CATS, dayLabel, DayChart } from '../components/charts.tsx'
 import { MainTabs, TabBar } from '../components/nav.tsx'
 import { Brand, InfoPopover } from '../components/ui.tsx'
 import '../stats.css'
 
 const usd = (v: number) => (Math.abs(v) >= 100 ? `$${Math.round(v).toLocaleString('en-US')}` : `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
+/** Earned figures keep their cents (mockup v4: $680.12). */
+const usdCents = (v: number) => `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 const axisUsd = (v: number) => (v >= 1000 ? `$${(v / 1000).toFixed(v % 1000 ? 1 : 0)}K` : v >= 1 || v === 0 ? `$${Math.round(v)}` : `$${v.toFixed(2)}`)
 const pct = (v: number, d = 1) => `${v.toFixed(d)}%`
 
@@ -45,7 +48,9 @@ function Num({ value, fmt }: { value: number; fmt: (v: number) => string }) {
 export const statsCopy = {
   title: 'Stats',
   sub: 'Every Mamoru account, added up.',
-  deposits: 'Total deposits',
+  value: 'Total value',
+  earned: 'earned',
+  since: 'since',
   depositsTip: 'Value held in every Mamoru account, on every chain: positions, vaults, uncollected fees and money not placed yet.',
   working: 'Money working',
   workingTip: 'Share of all deposits placed in liquidity pools and lending vaults right now. The rest is idle: new deposits in progress, or waiting for pool depth or limits.',
@@ -53,16 +58,14 @@ export const statsCopy = {
   earned24hTip: 'Fees and vault yield earned in the last 24 hours, every token valued in US dollars.',
   totalEarned: 'Total earned',
   totalEarnedTip: 'All fees and vault yield earned since launch, every token valued in US dollars.',
-  apr7d: '7-day APR',
-  apr7dTip: 'What the money working earned over the last 7 days, as a yearly rate, weighted by capital, before compounding.',
+  apr30d: 'APR · 30-day avg',
+  apr30dTip: 'What the money working earned over the last 30 days, as a yearly rate, weighted by capital, before compounding.',
   depositsChartTip: "Value held in every account at each day's close, UTC.",
   perDay: 'Earned per day',
   perDayTip: 'Fees and vault yield earned each UTC day, in US dollars.',
   byAsset: 'By asset',
-  byAssetTip: 'Exposure to each token: every pool position split into its two tokens at today’s amounts; vaults hold USDC.',
   byChain: 'By chain',
-  byChainTip: 'Value held on each chain.',
-  apr: 'APR over time',
+  apr: 'APR over time · total',
   aprTip: 'Each dot is one day: what a dollar working earned that day, as a yearly rate. The line is the 7-day average, which shows whether a rate holds.',
   accounts: 'Total accounts',
   accountsTip: 'Accounts created in Mamoru.',
@@ -86,65 +89,75 @@ function Lab({ children, tip }: { children: ReactNode; tip: string }) {
   )
 }
 
-const PLACES = ['Stable vaults', 'Liquidity pools', 'Idle'] as const
-const PLACE_COLOUR: Record<(typeof PLACES)[number], string> = { 'Stable vaults': '#2f5d50', 'Liquidity pools': '#7a9a8c', Idle: '#bdb39f' }
+type Split = 'asset' | 'chain'
 
-/** The API's places (stable vaults, stable and volatile pairs, idle) in the three the approved design shows. */
-export function placesOf(slices: StatsSlice[]): { name: (typeof PLACES)[number]; usd: number; pct: number }[] {
-  const sum = new Map<(typeof PLACES)[number], number>()
-  for (const s of slices) {
-    const k = s.key === 'Stable vaults' || s.key === 'Idle' ? s.key : 'Liquidity pools'
-    sum.set(k, (sum.get(k) ?? 0) + s.usd)
-  }
-  const total = [...sum.values()].reduce((a, v) => a + v, 0) || 1
-  return PLACES.filter((k) => sum.has(k)).map((k) => ({ name: k, usd: sum.get(k)!, pct: (sum.get(k)! / total) * 100 }))
+/** Mockup v4 colours: assets in the chart order, chains emerald then blue; "Other" is always stone. */
+const ORDER: Record<Split, readonly string[]> = { asset: [CATS[0]!, CATS[1]!, CATS[2]!], chain: [CATS[0]!, CATS[2]!, CATS[1]!] }
+const colourOf = (mode: Split, key: string, i: number) => (key === 'Other' ? CATS[3]! : ORDER[mode][i % ORDER[mode].length]!)
+
+/** The hero bar (otto/mamoru#455): the split by asset (default) or by chain, as one bar and its keys. */
+function SplitBar({ byToken, byChain }: { byToken?: StatsSlice[]; byChain?: StatsSlice[] }) {
+  const [want, setWant] = useState<Split>('asset')
+  const options: { v: Split; label: string }[] = []
+  if (byToken?.length) options.push({ v: 'asset', label: statsCopy.byAsset })
+  if (byChain?.length) options.push({ v: 'chain', label: statsCopy.byChain })
+  if (!options.length) return null
+  // A refresh can drop the chosen split: fall back to the one that is there, never a blank bar.
+  const mode: Split = options.some((o) => o.v === want) ? want : options[0]!.v
+  const rows = (mode === 'asset' ? byToken : byChain)!
+  return (
+    <section className="sx-split" aria-label={mode === 'asset' ? statsCopy.byAsset : statsCopy.byChain}>
+      <Toggle label="Split" value={mode} options={options} onChange={setWant} />
+      <div className="sx-alloc" role="img" aria-label={rows.map((p) => `${p.key} ${usd(p.usd)}, ${pct(p.pct, 0)}`).join('; ')} data-testid="stats-split">
+        {rows.map((p, i) => (
+          <span key={p.key} style={{ flex: p.usd, background: colourOf(mode, p.key, i), animationDelay: `${i * 60}ms` }} title={`${p.key}: ${usd(p.usd)}`} />
+        ))}
+      </div>
+      <ul className="sx-alloc-keys">
+        {rows.map((p, i) => (
+          <li key={p.key}>
+            <span className="n">
+              <span className="sw" style={{ background: colourOf(mode, p.key, i) }} />
+              {p.key}
+            </span>
+            <span className="v">
+              {usd(p.usd)}
+              <small>{pct(p.pct, 0)}</small>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  )
 }
 
 function Hero({ v }: { v: StatsView }) {
   const dep = v.snapshots.totalDeposits
   const work = v.snapshots.moneyWorking
-  const places = v.distributions.byPlace ? placesOf(v.distributions.byPlace) : null
+  const earned = v.snapshots.totalEarned
   if (!dep) return null
   return (
     <section className="sx-hero" aria-labelledby="sx-dep">
-      <div className="sx-hero-top">
-        <div>
-          <div id="sx-dep">
-            <Lab tip={statsCopy.depositsTip}>{statsCopy.deposits}</Lab>
-          </div>
-          <div className="sx-big" data-testid="stats-deposits">
-            <Num value={dep.value} fmt={usd} />
-          </div>
+      <div>
+        <div id="sx-dep">
+          <Lab tip={statsCopy.depositsTip}>{statsCopy.value}</Lab>
         </div>
-        {work && dep.value > 0 ? (
-          <div className="sx-working">
-            <Lab tip={statsCopy.workingTip}>{statsCopy.working}</Lab>
-            <div className="sx-wv" data-testid="stats-working">
-              <Num value={(work.value / dep.value) * 100} fmt={(v) => `${Math.round(v)}%`} />
-            </div>
-          </div>
+        <div className="sx-big" data-testid="stats-deposits">
+          <Num value={dep.value} fmt={usd} />
+        </div>
+        {earned && v.since ? (
+          <p className="sx-dep2" data-testid="stats-since">
+            {statsCopy.earned} <b>{usd(earned.value)}</b> {statsCopy.since} {dayLabel(v.since)}
+          </p>
         ) : null}
       </div>
-      {places ? (
-        <>
-          <div className="sx-alloc" role="img" aria-label={places.map((p) => `${p.name} ${usd(p.usd)}, ${pct(p.pct, 0)}`).join('; ')}>
-            {places.map((p, i) => (
-              <span key={p.name} style={{ flex: p.usd, background: PLACE_COLOUR[p.name], animationDelay: `${i * 60}ms` }} title={`${p.name}: ${usd(p.usd)}`} />
-            ))}
+      {work && dep.value > 0 ? (
+        <div className="sx-working">
+          <Lab tip={statsCopy.workingTip}>{statsCopy.working}</Lab>
+          <div className="sx-wv" data-testid="stats-working">
+            <Num value={(work.value / dep.value) * 100} fmt={(v) => `${Math.round(v)}%`} />
           </div>
-          <ul className="sx-alloc-keys">
-            {places.map((p) => (
-              <li key={p.name}>
-                <span className="sw" style={{ background: PLACE_COLOUR[p.name] }} />
-                <span className="n">{p.name}</span>
-                <span className="v">
-                  {usd(p.usd)}
-                  <small>{pct(p.pct, 0)}</small>
-                </span>
-              </li>
-            ))}
-          </ul>
-        </>
+        </div>
       ) : null}
     </section>
   )
@@ -182,6 +195,7 @@ function Block({ id, title, tip, side, children }: { id: string; title: string; 
   )
 }
 
+/** Text tabs with the chosen one underlined (APR over time's period). */
 function Seg<T extends string | number>({ label, value, options, onChange }: { label: string; value: T; options: { v: T; label: string }[]; onChange: (v: T) => void }) {
   return (
     <div className="sx-seg" role="group" aria-label={label}>
@@ -194,18 +208,23 @@ function Seg<T extends string | number>({ label, value, options, onChange }: { l
   )
 }
 
-type Chain = 'all' | 'base' | 'monad'
+/** A boxed two-way switch, the chosen side filled (the hero bar's By asset / By chain). */
+function Toggle<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: { v: T; label: string }[]; onChange: (v: T) => void }) {
+  return (
+    <div className="sx-tg" role="group" aria-label={label}>
+      {options.map((o) => (
+        <button key={o.v} type="button" aria-pressed={o.v === value} onClick={() => onChange(o.v)}>
+          {o.label}
+        </button>
+      ))}
+    </div>
+  )
+}
 
+/** APR over time (otto/mamoru#435): the total only, with a period selector. */
 function AprBlock({ apr, asOf }: { apr: NonNullable<StatsView['series']['apr']>; asOf: string | null }) {
-  const [chain, setChain] = useState<Chain>('all')
   const [range, setRange] = useState<number>(0)
-  const chains: { v: Chain; label: string }[] = [{ v: 'all', label: 'All' }]
-  if (apr.base?.length) chains.push({ v: 'base', label: 'Base' })
-  if (apr.monad?.length) chains.push({ v: 'monad', label: 'Monad' })
-  // A refresh can drop the chosen chain's series: fall back to the total, never a blank chart.
-  const shown: Chain = chains.some((c) => c.v === chain) ? chain : 'all'
-  const all = (shown === 'all' ? apr.all : (apr[shown] ?? apr.all)) as StatsAprPoint[]
-  const rows = range ? all.slice(-range) : all
+  const rows = range ? apr.all.slice(-range) : apr.all
   if (!apr.all.length) return null
   const today = asOf?.slice(0, 10)
   return (
@@ -215,19 +234,16 @@ function AprBlock({ apr, asOf }: { apr: NonNullable<StatsView['series']['apr']>;
         title={statsCopy.apr}
         tip={statsCopy.aprTip}
         side={
-          <div className="sx-ctl">
-            {chains.length > 1 ? <Seg label="Chain" value={shown} options={chains} onChange={setChain} /> : null}
-            <Seg
-              label="Range"
-              value={range}
-              options={[
-                { v: 7, label: '1W' },
-                { v: 30, label: '1M' },
-                { v: 0, label: 'All' },
-              ]}
-              onChange={setRange}
-            />
-          </div>
+          <Seg
+            label="Period"
+            value={range}
+            options={[
+              { v: 7, label: '1W' },
+              { v: 30, label: '1M' },
+              { v: 0, label: 'ALL' },
+            ]}
+            onChange={setRange}
+          />
         }
       >
         <DayChart
@@ -266,25 +282,25 @@ export function StatsBody({ v }: { v: StatsView }) {
   const s = v.snapshots
   const d = v.distributions
   const series = v.series
-  const chainCount = d.byChain?.length ?? 0
   const tvl = series.totalDeposits
   const perDay = series.earnedPerDay
   return (
     <>
       <Hero v={v} />
+      <SplitBar byToken={d.byToken} byChain={d.byChain} />
       <Figures
         label="Earnings"
         items={[
-          { id: 'earned24h', name: statsCopy.earned24h, tip: statsCopy.earned24hTip, value: s.earned24h ? <Num value={s.earned24h.value} fmt={usd} /> : null },
-          { id: 'total-earned', name: statsCopy.totalEarned, tip: statsCopy.totalEarnedTip, value: s.totalEarned ? <Num value={s.totalEarned.value} fmt={usd} /> : null },
-          { id: 'apr7d', name: statsCopy.apr7d, tip: statsCopy.apr7dTip, value: s.apr7d ? <Num value={s.apr7d.value} fmt={(v) => pct(v)} /> : null },
+          { id: 'earned24h', name: statsCopy.earned24h, tip: statsCopy.earned24hTip, value: s.earned24h ? <Num value={s.earned24h.value} fmt={usdCents} /> : null },
+          { id: 'total-earned', name: statsCopy.totalEarned, tip: statsCopy.totalEarnedTip, value: s.totalEarned ? <Num value={s.totalEarned.value} fmt={usdCents} /> : null },
+          { id: 'apr30d', name: statsCopy.apr30d, tip: statsCopy.apr30dTip, value: s.apr30d ? <Num value={s.apr30d.value} fmt={(v) => pct(v)} /> : null },
         ]}
       />
       {tvl?.length || perDay?.length ? (
         <section className="sx-two">
           {tvl && tvl.length > 1 ? (
-            <Block id="sx-tvl" title={statsCopy.deposits} tip={statsCopy.depositsChartTip}>
-              <AreaChart rows={tvl.map((r) => ({ day: r.day, v: r.usd }))} h={220} axes label="Total deposits at each day's close, USD" fmtAxis={axisUsd} fmtTip={usd} />
+            <Block id="sx-tvl" title={statsCopy.value} tip={statsCopy.depositsChartTip}>
+              <AreaChart rows={tvl.map((r) => ({ day: r.day, v: r.usd }))} h={220} axes label="Total value at each day's close, USD" fmtAxis={axisUsd} fmtTip={usd} />
             </Block>
           ) : null}
           {perDay?.length ? (
@@ -302,24 +318,6 @@ export function StatsBody({ v }: { v: StatsView }) {
                   </>
                 )}
               />
-            </Block>
-          ) : null}
-        </section>
-      ) : null}
-      {d.byToken?.length || d.byChain?.length ? (
-        <section className="sx-two sx-holds">
-          {d.byToken?.length ? (
-            <Block id="sx-tok" title={statsCopy.byAsset} tip={statsCopy.byAssetTip}>
-              <Donut
-                rows={d.byToken.map((x) => ({ name: x.key, usd: x.usd, pct: x.pct }))}
-                centre={s.inStablecoins ? { value: pct(s.inStablecoins.value, 0), label: 'in stablecoins' } : { value: String(d.byToken.length), label: 'assets' }}
-                fmtUsd={usd}
-              />
-            </Block>
-          ) : null}
-          {d.byChain?.length ? (
-            <Block id="sx-ch" title={statsCopy.byChain} tip={statsCopy.byChainTip}>
-              <Donut rows={d.byChain.map((x) => ({ name: x.key, usd: x.usd, pct: x.pct }))} centre={{ value: s.totalDeposits ? usd(s.totalDeposits.value) : String(chainCount), label: `on ${chainCount} chain${chainCount === 1 ? '' : 's'}` }} fmtUsd={usd} />
             </Block>
           ) : null}
         </section>
@@ -348,18 +346,16 @@ function StatsSkeleton() {
   return (
     <div className="sx-skel" aria-busy="true" aria-label="Loading stats" data-testid="stats-skeleton">
       <section className="sx-hero">
-        <div className="sx-hero-top">
-          <div>
-            <span className="sk sk-lab" />
-            <span className="sk sk-big" />
-          </div>
-          <div className="sx-working">
-            <span className="sk sk-lab" />
-            <span className="sk sk-wv" />
-          </div>
+        <div>
+          <span className="sk sk-lab" />
+          <span className="sk sk-big" />
         </div>
-        <span className="sk sk-bar" />
+        <div className="sx-working">
+          <span className="sk sk-lab" />
+          <span className="sk sk-wv" />
+        </div>
       </section>
+      <span className="sk sk-bar" />
       <section className="sx-figs">
         {[0, 1, 2].map((i) => (
           <div className="sx-fig" key={i}>

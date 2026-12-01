@@ -202,6 +202,29 @@ describe('days: T1, T2, T3 and S6 from account_daily', () => {
     expect(apr.filter((p) => p.apr7d !== undefined).map((p) => p.day)).toEqual(['2026-11-11'])
   })
 
+  test('S6b: the 30-day APR needs 30 valid days; "since" is the first day of the history', async () => {
+    const days = (n: number) => {
+      const db = platform(5)
+      for (let d = 0; d < n; d++) {
+        const day = new Date(Date.parse('2026-10-14T00:00:00.000Z') + d * 86_400_000).toISOString().slice(0, 10)
+        for (let i = 1; i <= 5; i++) daily(db, day, 8453, `key-${i}`, { total: 300 * USDC, idle: 100 * USDC, lp: 200 * USDC, feesOpen: 0, feesClose: 0.05 * USDC })
+        for (let i = 1; i <= 3; i++) daily(db, day, 143, `mon-${i}`, { total: 50 * USDC, idle: 50 * USDC, lp: 0 })
+      }
+      return db
+    }
+    // 14 Oct .. 13 Nov: 31 closed days before LATER (14 Nov).
+    const input = await statsInput(days(31), LATER)
+    expect(input.snapshots.apr30d?.complete).toBe(true)
+    // 5 × 0.05 earned a day on 5 × ~200 working: ~9.1 % a year (the reads are older than LATER, so the guard is not run here).
+    expect(input.snapshots.apr30d?.value).toBeCloseTo(9.1, 0)
+    expect(input.snapshots.apr30d?.owners.size).toBe(5)
+    expect(input.since).toBe('2026-10-14')
+    // 29 closed days: withheld, the 7-day figure still shows.
+    const short = await statsInput(days(29), new Date('2026-11-12T10:00:00.000Z'))
+    expect(short.snapshots.apr30d?.complete).toBe(false)
+    expect(short.snapshots.apr7d?.complete).toBe(true)
+  })
+
   test('more than three incomplete trailing days: the charts end at the last known day; the 7-day figure for now is withheld', async () => {
     const db = history(12, { vaultFrom: 8 })
     const input = await statsInput(db, LATER)
@@ -211,6 +234,7 @@ describe('days: T1, T2, T3 and S6 from account_daily', () => {
     expect(v.series.apr?.all.at(-1)?.day).toBe('2026-11-07')
     expect(input.snapshots.apr7d?.complete).toBe(false)
     expect(v.snapshots.apr7d).toBeUndefined()
+    expect(v.snapshots.apr30d).toBeUndefined()
   })
 })
 

@@ -403,6 +403,11 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   const s6Complete = last7.length === 7
   const s6 = s6Complete ? (last7.reduce((a, d) => a + d.earned, 0) / last7.reduce((a, d) => a + d.capital, 0)) * 365 * 100 : Number.NaN
   const s6Owners = new Set(last7.flatMap((d) => [...d.owners]))
+  // S6b: the same rate over 30 days (the Portfolio's window); withheld until 30 contiguous valid days exist.
+  const last30 = aprRun(aprAll).slice(-30)
+  const s6bComplete = last30.length === 30
+  const s6b = s6bComplete ? (last30.reduce((a, d) => a + d.earned, 0) / last30.reduce((a, d) => a + d.capital, 0)) * 365 * 100 : Number.NaN
+  const s6bOwners = new Set(last30.flatMap((d) => [...d.owners]))
 
   return {
     now,
@@ -413,6 +418,7 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
       earned24h: fig(last24 / USD, dayOwners.owners(EARNED_FLOOR), dayComplete, earnedAsOf),
       totalEarned: fig(total / USD, totalOwners.owners(EARNED_FLOOR), totalComplete, earnedAsOf),
       apr7d: fig(s6, s6Owners, s6Complete),
+      apr30d: fig(s6b, s6bOwners, s6bComplete),
       // A count from the accounts table, read now: its time is the request's.
       totalAccounts: fig(totalAccounts.size, totalAccounts, true, now.toISOString()),
       averageAccount: fig(funded.length ? s1.total / USD / funded.length : Number.NaN, fundedOwners, snapshotComplete),
@@ -430,6 +436,7 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
       ...(chainsWithAccounts.has(MONAD) ? { monad: aprDays(MONAD) } : {}),
     },
     earnedPerDay: allDays.map((d): GuardEarnedDay => ({ day: d.day, usd: d.earned.total / USD, collectedUsd: d.collected.total / USD, owners: d.earned.owners(EARNED_FLOOR), collectors: d.collected.owners(EARNED_FLOOR), complete: d.complete })),
+    since: allKnownFrom,
     totalDeposits: allDays.map((d): GuardDepositsDay => ({ day: d.day, usd: d.deposits.total / USD, owners: d.deposits.owners(FUNDED), complete: d.complete })),
   }
 }
