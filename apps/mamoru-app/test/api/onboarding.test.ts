@@ -319,6 +319,13 @@ describe('registration proof', () => {
     nothingWritten(h)
   })
 
+  test('a Worker that reaches D1 before the passkey_verified_at migration still registers, with env and is_test', async () => {
+    const h = harness()
+    h.db.raw.exec('ALTER TABLE accounts DROP COLUMN passkey_verified_at')
+    const { owner } = await onboard(h, PASSKEY_A)
+    expect(h.db.raw.query('SELECT env, is_test FROM accounts WHERE account_key = ?').get(owner.accountKey)).toEqual({ env: 'prod', is_test: 0 })
+  })
+
   test('a registration with a proof of possession records when the passkey signed', async () => {
     const h = harness()
     const { owner } = await onboard(h, PASSKEY_A)

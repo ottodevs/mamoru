@@ -216,6 +216,14 @@ describe('POST /api/auth/signin', () => {
 
   // otto/mamoru#462: an account registered before the proof of possession has no passkey_verified_at. A sign-in is that
   // proof; a refused one is not.
+  test('sign-in does not depend on the passkey_verified_at column (before its migration)', async () => {
+    const h = harness()
+    const a = await authenticator()
+    await onboard(h, a)
+    h.db.raw.exec('ALTER TABLE accounts DROP COLUMN passkey_verified_at')
+    expect((await attempt(h, a)).status).toBe(200)
+  })
+
   test('a sign-in records that the passkey signed; a refused one does not', async () => {
     let now = new Date('2026-09-26T18:00:00Z')
     const h = harness(() => now)

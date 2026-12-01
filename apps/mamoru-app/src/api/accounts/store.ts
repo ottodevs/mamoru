@@ -61,7 +61,12 @@ export async function advanceSignCount(db: Db, accountKey: string, count: number
 
 /** otto/mamoru#462: the passkey of every account with this credential id just signed a server challenge (sign-in). */
 export async function markPasskeyVerified(db: Db, credentialId: string, at: string): Promise<void> {
-  await db.prepare('UPDATE accounts SET passkey_verified_at = ? WHERE passkey_credential_id = ?').bind(at, credentialId).run()
+  try {
+    await db.prepare('UPDATE accounts SET passkey_verified_at = ? WHERE passkey_credential_id = ?').bind(at, credentialId).run()
+  } catch (e) {
+    // A record, never a gate: sign-in goes on (for instance before the migration is applied).
+    console.warn(`passkey_verified_at not recorded: ${e instanceof Error ? e.message : String(e)}`)
+  }
 }
 
 /** The account only if it belongs to this user; a foreign key reads as absent. */
@@ -76,6 +81,9 @@ export function ownedAccount(db: Db, userId: string, accountKey: string): Promis
  * must not 500 (or, worse, misread the schema error as a credential race and tear down the session the
  * caller just built).
  */
+/** SQLite's words for an INSERT naming a column the table does not have yet (D1 is SQLite). */
+const MISSING_COLUMN = /no such column|has no column named/i
+
 export async function insertAccount(db: Db, row: AccountRow): Promise<boolean> {
   try {
     await db
@@ -92,7 +100,31 @@ export async function insertAccount(db: Db, row: AccountRow): Promise<boolean> {
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
     if (/UNIQUE constraint failed/i.test(message)) return false
-    if (/no such column/i.test(message)) return insertAccountLegacy(db, row)
+    // otto/mamoru#462: a Worker that reached D1 before the passkey_verified_at migration still stores env and is_test.
+    if (MISSING_COLUMN.test(message)) return insertAccountWithoutVerifiedAt(db, row)
+    throw e
+  }
+}
+
+/** The 15-column INSERT this function ran before XXXX_passkey_verified_at.sql; falls back to the 13-column one before 0007. */
+async function insertAccountWithoutVerifiedAt(db: Db, row: AccountRow): Promise<boolean> {
+  try {
+    await db
+    .prepare(
+      `INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y,
+        salt_nonce, preset, policy_version, recovery_ack_at, created_at, env, is_test) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      row.account_key, row.user_id, row.chain_id, row.address, row.owners_json, row.passkey_credential_id, row.passkey_x, row.passkey_y,
+      row.salt_nonce, row.preset, row.policy_version, row.recovery_ack_at, row.created_at, row.env, row.is_test,
+    )
+    .run()
+    console.warn('accounts.passkey_verified_at is missing: apply the migration (otto/mamoru#462)')
+    return true
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e)
+    if (/UNIQUE constraint failed/i.test(message)) return false
+    if (MISSING_COLUMN.test(message)) return insertAccountLegacy(db, row)
     throw e
   }
 }
