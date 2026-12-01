@@ -3548,6 +3548,24 @@ describe('a deposit shows at once in funding and in the history', () => {
     expect(n.logs).toBe(2)
   })
 
+  // otto/mamoru#456: a look reads its whole pass in one eth_getLogs (the proxy splits it per provider), not pages of 2,000.
+  test('a look 9,000 blocks behind is one eth_getLogs and finds the deposit on its first blocks and the arriving one at the head', async () => {
+    const w = await stored(5_000_000n)
+    const n = looks(w.op)
+    land(w, WALLET, 25_000_000n, 1_200n, 9_800n)
+    land(w, WALLET, 7_000_000n, 9_790n, 9_800n)
+    at(30_000)
+    expect((await w.op.funding(ctx)).usdc).toBe('37000000')
+    expect(n.logs).toBe(1)
+    expect(deposits(w).map((d) => [d.block, d.state])).toEqual(
+      expect.arrayContaining([
+        [1_200, 'confirmed'],
+        [9_790, 'submitted'],
+      ]),
+    )
+    expect(w.state.accounts[ctx.accountKey]!.depositsSeen?.block).toBe('9500')
+  })
+
   // Review of #229 (Gemini P1 2): the cursor reaches the state file as it moves, not only when a deposit lands.
   test('the cursor is written every DEPOSITS_SAVE_BLOCKS of progress', async () => {
     const w = await stored(5_000_000n)

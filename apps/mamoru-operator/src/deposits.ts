@@ -36,6 +36,14 @@ export const DEPOSIT_CONFIRM_SECONDS = 600
 
 /** Blocks per eth_getLogs page (the provider's 2,000-block range, as OWNER_LOG_PAGE_BLOCKS). */
 export const DEPOSIT_PAGE_BLOCKS = 2_000n
+/**
+ * otto/mamoru#456: blocks one eth_getLogs of a deposit look or of the cover's through check spans (QuickNode's
+ * 10,000-block range). The RPC proxy splits a range into each provider's own limit and checks it against a witness
+ * once per request, so on Base a look of 2,000-block pages paid one log read and two block reads per page: two pages for
+ * Home's look (head minus 3,000 blocks of confirmation), five for the review loop's half-hourly one. One request per
+ * look reads the same blocks and finds the same transfers.
+ */
+export const DEPOSIT_LOOK_BLOCKS = 5n * DEPOSIT_PAGE_BLOCKS
 /** How far back a Safe with no cursor yet is read (a day): older deposits are not listed. In blocks at 2 s, the default. */
 export const DEPOSIT_BACKFILL_BLOCKS = 43_200n
 /** otto/mamoru#445: the same day in seconds, which the operator turns into blocks of its chain. */

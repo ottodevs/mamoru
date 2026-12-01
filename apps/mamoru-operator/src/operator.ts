@@ -58,7 +58,7 @@ import type { RpcBudget } from './budget.ts'
 import { MAX_INVENTORY, POSITION_DUST_USDC, amountsForLiquidity, idleTokens, inUsdc, livePool, nativePricePool, positionUsdc, positionView, priceOf, readSafe, usdcPools, writeRefusal, type PoolPosition, type SafeRead } from './chain.ts'
 import { FundingCache, fundingCacheKey, isAccountKey } from './funding-cache.ts'
 import { coverAfterLook, mergeMints, mintsOf, type CoverAccount, type MintRow } from './flow-cover.ts'
-import { balanceMoves, DEPOSIT_BACKFILL_SECONDS, DEPOSIT_CONFIRM_SECONDS, DEPOSIT_PAGE_BLOCKS, depositId, depositOpView, depositRange, depositsOf, mergeDeposits, readTransfersIn, type DepositRow } from './deposits.ts'
+import { balanceMoves, DEPOSIT_BACKFILL_SECONDS, DEPOSIT_CONFIRM_SECONDS, DEPOSIT_LOOK_BLOCKS, DEPOSIT_PAGE_BLOCKS, depositId, depositOpView, depositRange, depositsOf, mergeDeposits, readTransfersIn, type DepositRow } from './deposits.ts'
 import { exposureOf, joinReads, totalOf, type ChainExposure, type Covered, type ExposureWire, type PeerExposure, type PeerRead } from './exposure.ts'
 import { closeCalls, planReduce, planVaultExit, routeOf, swapBackCalls, vaultExitCalls, type SwapBack, type VaultExit } from './unwind.ts'
 import { accepts, divergenceLeg, divergenceWarning, judgeSwap, staleAcceptance, type AcceptedSwap } from './divergence.ts'
@@ -166,7 +166,8 @@ const DEPOSIT_IDLE_SCAN_MS = 30 * 60_000
 const DEPOSIT_SCAN_WAIT_MS = 1_000
 const DEPOSIT_CURRENT_MS = DEPOSIT_SCAN_MS + 5_000
 const DEPOSIT_HEAD_CACHE_MS = 10_000
-const DEPOSIT_PAGES_PER_PASS = 5
+/** Pages of DEPOSIT_PAGE_BLOCKS one look reads at most: DEPOSIT_LOOK_BLOCKS, one eth_getLogs (otto/mamoru#456). */
+const DEPOSIT_PAGES_PER_PASS = Number(DEPOSIT_LOOK_BLOCKS / DEPOSIT_PAGE_BLOCKS)
 /**
  * otto/mamoru#340: one account's deposit looks. `cursor`: the last block read for final rows (never past head minus
  * DEPOSIT_CONFIRM_SECONDS), `saved` what the state file holds of it; `arriving`: deposits above it at the last look;
@@ -2841,8 +2842,9 @@ export class Operator {
       let arriving: DepositRow[] | null = range ? null : []
       const above: DepositRow[] = []
       if (range) {
-        for (let from = range.from; from <= range.to; from += DEPOSIT_PAGE_BLOCKS) {
-          const to = from + DEPOSIT_PAGE_BLOCKS - 1n < range.to ? from + DEPOSIT_PAGE_BLOCKS - 1n : range.to
+        // otto/mamoru#456: the pass in one request (DEPOSIT_LOOK_BLOCKS), the proxy splitting it into each provider's range.
+        for (let from = range.from; from <= range.to; from += DEPOSIT_LOOK_BLOCKS) {
+          const to = from + DEPOSIT_LOOK_BLOCKS - 1n < range.to ? from + DEPOSIT_LOOK_BLOCKS - 1n : range.to
           const logs = await readTransfersIn(this.client, usdc, safe, from, to)
           const rows = depositsOf(logs, safe, this.cfg.registry, foundAt, ownTx)
           found.push(...rows.filter((d) => BigInt(d.block) <= line))

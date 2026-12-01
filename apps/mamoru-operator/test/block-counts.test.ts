@@ -16,6 +16,7 @@ const ALLOWED: Record<string, string> = {
   OWNER_LOG_PAGE_BLOCKS: 'RPC page size',
   LOG_CHUNK_BLOCKS: 'RPC page size',
   DEPOSIT_PAGE_BLOCKS: 'RPC page size',
+  DEPOSIT_LOOK_BLOCKS: 'RPC request size (the proxy splits it into each provider range)',
   BACKFILL_MIN_PAGE_BLOCKS: 'RPC page size',
   BACKFILL_SPOT_BLOCKS: 'a count of blocks compared between two sources, not a duration',
   MONAD_HISTORY_STEP_BLOCKS: 'RPC page size (Monad only)',
