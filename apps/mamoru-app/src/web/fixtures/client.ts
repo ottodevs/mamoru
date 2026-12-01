@@ -661,7 +661,7 @@ export const fixtureClient: ApiClient = {
 // Funding is the operator's last snapshot; approval, engine state and history are not in D1, so none are shown.
 const replayKey = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('replay') : null
 if (replayKey) {
-  type Replay = { session: SessionView; funding: Record<string, FundingView>; yieldLedger: Record<string, unknown>; valueSeries: unknown; vsIdle: unknown }
+  type Replay = { apy: unknown; pools: unknown; session: SessionView; funding: Record<string, FundingView>; yieldLedger: Record<string, unknown>; valueSeries: unknown; vsIdle: unknown }
   const data: Promise<Replay> = fetch(`/__replay/${encodeURIComponent(replayKey)}.json`).then((r) => {
     if (!r.ok) throw new Error(`no replay for ${replayKey}: run bun scripts/replay.ts ${replayKey}`)
     return r.json() as Promise<Replay>
@@ -674,6 +674,8 @@ if (replayKey) {
     yieldLedger: (k: string) => data.then((d) => d.yieldLedger[k] ?? Promise.reject(notFound())),
     valueSeries: () => data.then((d) => d.valueSeries),
     vsIdle: () => data.then((d) => d.vsIdle),
+    apy: () => data.then((d) => d.apy ?? Promise.reject(notFound())),
+    pools: () => data.then((d) => d.pools ?? Promise.reject(notFound())),
     ops: () => delay({ ops: [] }),
   } as Partial<ApiClient>)
 }

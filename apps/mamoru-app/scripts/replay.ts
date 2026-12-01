@@ -10,7 +10,8 @@
 //
 // Funding and history come from the operator, which this script cannot ask. Funding is rebuilt from the operator's last
 // snapshot in D1 (account_snapshot_latest: idle, LP positions, owed; the rest of `total_usdc` is the vault); approval,
-// engine state and history are not known here, so they are left out (no signature band, no events).
+// engine state and history are not known here, so they are left out (no signature band, no events). The public APY and
+// pools come from beta's public endpoints.
 import { Database } from 'bun:sqlite'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -166,8 +167,19 @@ async function main() {
       .map(({ s, f, snap }) => ({ chainId: s.chain_id, safe: s.address, explorerUrl: '', read: { block: f.block, at: snap.read_at, stale: false }, idle: f.idle ?? [], positions: f.positions.map((p) => ({ ...p, chainId: s.chain_id })), gas: { symbol: s.chain_id === 143 ? 'MON' : 'ETH', amount: '0' }, totalUsdc: String(snap.total_usdc) }))
     home.money = { totalUsdc: String(chains.reduce((n, c) => n + Number(c.totalUsdc), 0)), complete: true, chains, inFlight: [] } as unknown as FundingView['money']
   }
+  // The public rates the Portfolio also reads (no session): live from beta, so the plan rates are today's, not the fixture's.
+  const pub = async (path: string) => {
+    try {
+      const r = await fetch(`https://beta.mamoru.lol${path}`)
+      return r.ok ? await r.json() : null
+    } catch {
+      return null
+    }
+  }
   const payload = {
     replay: prefix,
+    apy: await pub('/api/apy'),
+    pools: await pub('/api/pools'),
     pulledAt: now.toISOString(),
     session,
     funding,
