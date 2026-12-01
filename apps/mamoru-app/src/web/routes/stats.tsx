@@ -248,7 +248,8 @@ function AprBlock({ apr, asOf }: { apr: NonNullable<StatsView['series']['apr']>;
       >
         <DayChart
           rows={rows}
-          h={280}
+          h={240}
+          ends="labels"
           label="APR by day and its 7-day average"
           fmtAxis={(v) => `${Math.round(v)}%`}
           series={[
@@ -300,7 +301,7 @@ export function StatsBody({ v }: { v: StatsView }) {
         <section className="sx-two">
           {tvl && tvl.length > 1 ? (
             <Block id="sx-tvl" title={statsCopy.value} tip={statsCopy.depositsChartTip}>
-              <AreaChart rows={tvl.map((r) => ({ day: r.day, v: r.usd }))} h={220} axes label="Total value at each day's close, USD" fmtAxis={axisUsd} fmtTip={usd} />
+              <AreaChart rows={tvl.map((r) => ({ day: r.day, v: r.usd }))} h={220} axes ends label="Total value at each day's close, USD" fmtAxis={axisUsd} fmtTip={usd} />
             </Block>
           ) : null}
           {perDay?.length ? (
@@ -308,6 +309,7 @@ export function StatsBody({ v }: { v: StatsView }) {
               <DayChart
                 rows={perDay}
                 h={220}
+                ends="bare"
                 label="Earned per day, USD"
                 fmtAxis={axisUsd}
                 series={[{ key: 'usd', kind: 'bars' }]}

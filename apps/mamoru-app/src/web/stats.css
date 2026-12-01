@@ -53,6 +53,9 @@
 .cx-legend .p { font-family: var(--font-mono); font-size: .78rem; color: var(--color-muted); text-align: right; }
 .cx-legend .v { font-size: 1rem; text-align: right; min-width: 4.2rem; }
 
+.cx-ends { display: flex; justify-content: space-between; margin-top: .375rem; font-family: var(--font-mono); font-size: .6875rem; letter-spacing: .08em; text-transform: uppercase; color: var(--color-stone); }
+.cx-plot svg text.cx-gl { font-size: 10px; fill: var(--color-stone); }
+
 /* Stats page (v4, otto/mamoru#474: mockups stats-v4 at 1280 and 390 px) */
 .page.sx { width: min(75rem, calc(100% - 5rem)); }
 .sx { font-feature-settings: "tnum" 1, "lnum" 1; }
@@ -103,7 +106,7 @@
 .sx-apr + .sx-figs { margin-top: 3rem; }
 .sx-key { margin: .625rem 0 0; font-family: var(--font-mono); font-size: .75rem; color: var(--color-stone); display: flex; align-items: center; gap: .625rem; }
 .sx-key .k-line { width: 22px; height: 2px; background: var(--color-emerald); border-radius: 1px; }
-.sx-key .k-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--color-stone); margin-left: .875rem; }
+.sx-key .k-dot { width: 7px; height: 7px; border-radius: 50%; background: color-mix(in srgb, var(--color-emerald) 45%, transparent); margin-left: .875rem; }
 .sx-tip-sub { font-size: .75rem; opacity: .7; }
 .sx-src { margin-top: 1.75rem; font-family: var(--font-mono); font-size: .75rem; color: var(--color-stone); line-height: 1.7; }
 .sx-body { animation: cx-fade .35s ease both; }
