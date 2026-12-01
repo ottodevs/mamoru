@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { BudgetBook, type BudgetSnapshot } from './rpc-budget.ts'
+import { BudgetBook, type BudgetLeft, type BudgetSnapshot } from './rpc-budget.ts'
 
 // ---- Alchemy compute-unit estimate -----------------------------------------------------------
 
@@ -476,6 +476,11 @@ export class RpcMetrics {
   /** otto/mamoru#418: each provider's use in its current quota cycle against its monthly budget, with a forecast. */
   budgetSnapshot(now: number = Date.now()): BudgetSnapshot {
     return this.budget.snapshot(now)
+  }
+
+  /** otto/mamoru#420: what is left of `domain`'s budget in its cycle, for the proxy's read spread; null without a budget. */
+  budgetLeft(domain: string, now: number = Date.now()): BudgetLeft | null {
+    return this.budget.left(domain, now)
   }
 
   cuEstimateTotal(): number {

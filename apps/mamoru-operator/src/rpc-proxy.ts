@@ -6,6 +6,7 @@ const TRACE_TAGS = new Set(['latest', 'pending', 'safe', 'finalized', 'earliest'
 import { classifyRpcError, componentOf, redactSecrets, safeMetrics, type Component, type LogRangeOutcome, type RpcMetrics } from './metrics.ts'
 import { HyperSyncError, hypersyncFromEnv, hypersyncLogs, sameLogs, type HyperSyncConfig } from './hypersync.ts'
 import { domainOfLabel, nextReset, QuotaBook, quotaExhausted, resetDaysFromEnv, resetFromAnswer } from './quota.ts'
+import { budgetWeights, type BudgetLeft } from './rpc-budget.ts'
 
 type Req = { jsonrpc: '2.0'; id: unknown; method: string; params?: any[] }
 
@@ -363,6 +364,11 @@ export type RpcProxyOptions = {
   quotaResetDays?: Record<string, number>
   /** otto/mamoru#420: read weights by label or domain; default MAMORU_RPC_WEIGHTS (else 1 each). */
   weights?: Record<string, number>
+  /**
+   * otto/mamoru#420: what is left of each provider's monthly budget, by domain, to weigh the read spread with. Default:
+   * the budgets `metrics` counts (MAMORU_RPC_MONTHLY_BUDGET); null, or no metrics: the configured weights alone.
+   */
+  budget?: ((domain: string, now: number) => BudgetLeft | null) | null
   /** Tests: the draw for the weighted spread, in [0, 1). */
   random?: () => number
   /** This proxy's name in /metrics (`chain`, `monad`, `l1`). */
@@ -585,6 +591,17 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     return weightTable[label] ?? weightTable[domainOfLabel(label)] ?? 1
   }
   const random = opts.random ?? Math.random
+  const budgetOf =
+    opts.budget !== undefined ? opts.budget : metrics && typeof metrics.budgetLeft === 'function' ? (domain: string, now: number) => metrics.budgetLeft(domain, now) : null
+  /** otto/mamoru#420: each provider's standing in its budget; none when unknown, and a counter that throws never stops a read. */
+  const standingOf = (url: string, now: number): BudgetLeft | null => {
+    if (!budgetOf) return null
+    try {
+      return budgetOf(domainOfLabel(labelOf(url)), now)
+    } catch {
+      return null
+    }
+  }
   /**
    * otto/mamoru#420: the highest block each provider has shown it has (its eth_blockNumber, a block it returned). A read
    * pinned to block N starts only at a provider that has shown N: the head the proxy served came from one provider, and a
@@ -636,11 +653,17 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   /**
    * otto/mamoru#420: the order a read tries the trusted providers in. A read pinned to a head the proxy served starts at
    * the provider that served it, while that one is not cooling. Otherwise the first is drawn by weight among those not
-   * cooling (burst limit, failure) that, for a read pinned to a block, have shown that block; the rest follow in the
-   * configured order, those of weight 0 last. No provider eligible: the configured order, as before.
+   * cooling (burst limit, failure) that, for a read pinned to a block, have shown that block, each weighed by what is
+   * left of its budget until its reset (`budgetWeights`); the rest follow in the configured order, those of weight 0
+   * last. No provider eligible: the configured order, as before.
    */
-  function spread(base: string[], at: bigint | null): string[] {
-    const w = base.map((u) => (quota.cooling(u) || (at !== null && (tips.get(u) ?? -1n) < at) ? 0 : weightOf(u)))
+  function spread(base: string[], at: bigint | null, method: string): string[] {
+    const now = Date.now()
+    const w = budgetWeights(
+      base.map((u) => ({ domain: domainOfLabel(labelOf(u)), weight: quota.cooling(u) || (at !== null && (tips.get(u) ?? -1n) < at) ? 0 : weightOf(u), standing: standingOf(u, now) })),
+      method,
+      now,
+    )
     const sticky = at === null ? undefined : headSource.get(String(at))
     const s = sticky === undefined ? -1 : base.indexOf(sticky)
     // Still has the block (not put back under it by a "header not found" since) and not cooling.
@@ -689,7 +712,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     // keep the exact configured order (#420); only a read pinned to a block, and the head itself, are spread.
     const at = pinnedAt(body ?? {})
     const spreads = start === 0 && !isSend && ((at !== null && isRead(body.method)) || body?.method === 'eth_blockNumber')
-    let list = spreads ? spread(base, at) : [...base.slice(start % base.length), ...base.slice(0, start % base.length)]
+    let list = spreads ? spread(base, at, body.method) : [...base.slice(start % base.length), ...base.slice(0, start % base.length)]
     // In the spread, a spent provider let through to be asked again (its daily recheck, its reset) goes first, or it may
     // never be drawn. Elsewhere it waits its turn in the configured order.
     if (spreads && list.some((u) => quota.down(u))) list = [...list.filter((u) => quota.down(u)), ...list.filter((u) => !quota.down(u))]
