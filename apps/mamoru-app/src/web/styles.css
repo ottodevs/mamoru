@@ -1863,6 +1863,16 @@ a.wc-link:hover {
 }
 
 /* ---------- Idle capital and History v2 (otto/mamoru#471, prototype v23) ---------- */
+/* v23: the panels' heads carry no wash on hover or press; the toggle's words darken instead. */
+.panel-v2 .panel-head:hover,
+.panel-v2 .panel-head:active {
+  background: none;
+  transform: none;
+}
+.panel-v2 .panel-head:hover ~ .panel-toggle-btn {
+  color: var(--color-ink);
+}
+
 .panel-head-row {
   display: flex;
   align-items: center;
