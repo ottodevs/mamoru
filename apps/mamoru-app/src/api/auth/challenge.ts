@@ -6,8 +6,11 @@ import { constantTimeEqual, plain } from './webauthn.ts'
 
 export const CHALLENGE_TTL_SECONDS = 5 * 60
 const LABEL = 'mamoru:signin:challenge:v1'
-/** What the challenge is for. It is part of the MAC, so a sign-in challenge cannot be used to register and the reverse. */
-export type ChallengePurpose = 'signin' | 'register'
+/**
+ * What the challenge is for. It is part of the MAC, so a challenge for one purpose cannot be used for another.
+ * 'possess' (otto/mamoru#462): the assertion the new passkey signs at onboarding, after create(), to show it can sign.
+ */
+export type ChallengePurpose = 'signin' | 'register' | 'possess'
 const enc = new TextEncoder()
 
 function b64url(bytes: Uint8Array): string {

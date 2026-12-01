@@ -6,7 +6,7 @@ import { baseRegistry, address } from '@mamoru/registry'
 import { accountSetup, counterfactualAddress, type RecoveryKit } from '@mamoru/account/recovery'
 import { counterfactualAccount, passkeySigner, saltNonceOf } from '../../src/api/onboarding/account.ts'
 import { isP256Point } from '../../src/api/onboarding/passkey.ts'
-import { harness, register, registrationProof, PASSKEY_A, PASSKEY_B, sessionCookie, type RegistrationShape } from './helpers.ts'
+import { harness, possessionProof, register, registrationProof, PASSKEY_A, PASSKEY_B, sessionCookie, type RegistrationShape } from './helpers.ts'
 import { ONBOARDING_PER_IP } from '../../src/api/auth/rate-limit.ts'
 import { coseKeyMap } from '../../src/api/auth/registration.ts'
 
@@ -107,9 +107,11 @@ describe('owner', () => {
     const challenge = (await challengeRes.json()) as SignInChallenge
     expect(challenge.rpId).toBe('beta.mamoru.lol')
     const proof = registrationProof(PASSKEY_A, challenge, { rpId: 'beta.mamoru.lol', origin: BETA })
+    const possChallengeRes = await h.app.request(`${BETA}/api/onboarding/possession-challenge`, { method: 'POST', headers: { 'content-type': 'application/json', origin: BETA }, body: '{}' }, h.env)
+    const possession = await possessionProof(PASSKEY_A, (await possChallengeRes.json()) as SignInChallenge, { rpId: 'beta.mamoru.lol', origin: BETA })
     const ownerRes = await h.app.request(
       `${BETA}/api/onboarding/owner`,
-      { method: 'POST', headers: { 'content-type': 'application/json', origin: BETA }, body: JSON.stringify({ passkey: PASSKEY_A, proof }) },
+      { method: 'POST', headers: { 'content-type': 'application/json', origin: BETA }, body: JSON.stringify({ passkey: PASSKEY_A, proof, possession }) },
       h.env,
     )
     expect(ownerRes.status).toBe(201)
@@ -195,6 +197,8 @@ describe('owner', () => {
 // whose credential id and public key are the ones being stored. One credential id, one account.
 describe('registration proof', () => {
   const challengeOf = async (h: ReturnType<typeof harness>, path = '/api/onboarding/challenge') => (await (await h.post(path, {})).json()) as SignInChallenge
+  /** A valid possession assertion by `passkey`, so each refusal below is for the reason the test names. */
+  const poss = async (h: ReturnType<typeof harness>, passkey = PASSKEY_A) => possessionProof(passkey, await challengeOf(h, '/api/onboarding/possession-challenge'))
   const REFUSED = { error: 'This passkey could not be registered. If you already have an account, sign in with it.', code: 'ONB_PASSKEY_REFUSED' }
   const nothingWritten = (h: ReturnType<typeof harness>) => {
     expect(h.db.raw.query('SELECT count(*) AS n FROM users').get()).toEqual({ n: 0 })
@@ -214,7 +218,7 @@ describe('registration proof', () => {
     expect(h.db.raw.query('SELECT count(*) AS n FROM auth_challenge_used').get()).toEqual({ n: 0 })
     // A sign-in challenge does not register, and a registration challenge does not sign in.
     const signin = await challengeOf(h, '/api/auth/challenge')
-    await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_A, proof: registrationProof(PASSKEY_A, signin) }))
+    await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_A, proof: registrationProof(PASSKEY_A, signin), possession: await poss(h) }))
     const res = await h.post('/api/auth/signin', { token: c.token, credentialId: PASSKEY_A.credentialId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' })
     expect(res.status).toBe(401)
     nothingWritten(h)
@@ -258,11 +262,11 @@ describe('registration proof', () => {
     const c = await challengeOf(h)
     const proof = registrationProof(PASSKEY_A, c)
     // Sent with another passkey: refused, and the challenge is spent.
-    await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_B, proof }))
-    await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_A, proof }))
+    await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_B, proof, possession: await poss(h, PASSKEY_B) }))
+    await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_A, proof, possession: await poss(h) }))
     nothingWritten(h)
     const [ch, exp, tag] = c.token.split('.') as [string, string, string]
-    await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_A, proof: { ...registrationProof(PASSKEY_A, await challengeOf(h)), token: `${ch}.${Number(exp) + 1}.${tag}` } }))
+    await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_A, proof: { ...registrationProof(PASSKEY_A, await challengeOf(h)), token: `${ch}.${Number(exp) + 1}.${tag}` }, possession: await poss(h) }))
   })
 
   test('an expired challenge is refused', async () => {
@@ -270,7 +274,55 @@ describe('registration proof', () => {
     const h = harness(() => now)
     const proof = registrationProof(PASSKEY_A, await challengeOf(h))
     now = new Date(now.getTime() + 5 * 60_000)
-    await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_A, proof }))
+    await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_A, proof, possession: await poss(h) }))
+  })
+
+  // otto/mamoru#462: create() alone does not show the authenticator kept the key. The new passkey must sign a
+  // 'possess' challenge with user verification, verified against the key being registered, or nothing is written.
+  test('registration without a proof of possession creates nothing (a passkey dropped right after create)', async () => {
+    const h = harness()
+    await expectRefused(await register(h, PASSKEY_A, { possession: null }))
+    for (const possession of [null, 'x', {}, { token: 'a.b.c' }]) await expectRefused(await register(h, PASSKEY_A, { body: (b) => ({ ...b, possession }) }))
+    nothingWritten(h)
+  })
+
+  test('each part of the proof of possession is checked', async () => {
+    const h = harness()
+    const other = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign'])).privateKey
+    const shapes = [
+      { key: other }, // signed by a key that is not the one in create()
+      { type: 'webauthn.create' },
+      { challenge: 'A'.repeat(43) },
+      { origin: 'https://beta.mamoru.lol' },
+      { rpId: 'beta.mamoru.lol' },
+      { flags: 0x01 }, // user not verified
+      { flags: 0x04 }, // user not present
+    ]
+    for (const [i, possession] of shapes.entries()) await expectRefused(await register(h, PASSKEY_A, { possession, ip: `198.51.100.${i}` }))
+    nothingWritten(h)
+  })
+
+  test('the possession challenge has its own purpose and is single use', async () => {
+    const h = harness()
+    // A registration or sign-in challenge does not stand in for a possession challenge.
+    for (const path of ['/api/onboarding/challenge', '/api/auth/challenge']) {
+      const possession = await possessionProof(PASSKEY_A, await challengeOf(h, path))
+      await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_A, proof: registrationProof(PASSKEY_A, await challengeOf(h)), possession }))
+    }
+    // Nor does a possession challenge register (create() over it).
+    await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_A, proof: registrationProof(PASSKEY_A, await challengeOf(h, '/api/onboarding/possession-challenge')), possession: await poss(h) }))
+    nothingWritten(h)
+    // A possession assertion is spent with its attempt, even a refused one: sent again with a good registration, refused.
+    const possession = await poss(h)
+    await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_A, proof: registrationProof(PASSKEY_A, await challengeOf(h), { flags: 0x41 }), possession }))
+    await expectRefused(await h.post('/api/onboarding/owner', { passkey: PASSKEY_A, proof: registrationProof(PASSKEY_A, await challengeOf(h)), possession }))
+    nothingWritten(h)
+  })
+
+  test('a registration with a proof of possession records when the passkey signed', async () => {
+    const h = harness()
+    const { owner } = await onboard(h, PASSKEY_A)
+    expect(h.db.raw.query('SELECT passkey_verified_at FROM accounts WHERE account_key = ?').get(owner.accountKey)).toEqual({ passkey_verified_at: '2026-09-26T18:00:00.000Z' })
   })
 
   test('a credential id that already owns an account is refused with the same answer as any bad proof', async () => {
@@ -283,7 +335,7 @@ describe('registration proof', () => {
     // No user row is left behind by a refused registration.
     expect(h.db.raw.query('SELECT count(*) AS n FROM users').get()).toEqual({ n: 1 })
     // The database itself refuses a second row, whatever the code above it does.
-    expect(() => h.db.raw.exec(`INSERT INTO accounts SELECT '${crypto.randomUUID()}', user_id, chain_id, '0x00000000000000000000000000000000000000bb', owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, recovery_ack_at, created_at, 0, env, is_test, remote_json FROM accounts`)).toThrow(/UNIQUE/)
+    expect(() => h.db.raw.exec(`INSERT INTO accounts SELECT '${crypto.randomUUID()}', user_id, chain_id, '0x00000000000000000000000000000000000000bb', owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, recovery_ack_at, created_at, 0, env, is_test, remote_json, passkey_verified_at FROM accounts`)).toThrow(/UNIQUE/)
   })
 
   test('the session that owns the account is answered again without a new proof', async () => {

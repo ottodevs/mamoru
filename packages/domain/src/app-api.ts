@@ -48,7 +48,12 @@ export type PasskeyOwner = { credentialId: string; x: Hex0x; y: Hex0x }
 // proof: what create() returned for that challenge (base64url). The API checks the challenge, the origin, the RP ID,
 // and that the credential id and public key inside authenticatorData are the ones in `passkey`.
 export type RegistrationProof = { token: string; clientDataJSON: string; authenticatorData: string }
-export type OwnerRequest = { passkey: PasskeyOwner; proof: RegistrationProof; backupOwner?: Hex0x }
+// otto/mamoru#462: create() alone does not show the authenticator kept the private key. After it, the SPA asks
+// POST /api/onboarding/possession-challenge -> SignInChallenge and has the new passkey sign it with navigator.credentials.get
+// (allowCredentials: that credential only, user verification required). The API registers the account only when that
+// assertion verifies against the public key in `passkey`. Fields as navigator.credentials.get returns them (base64url).
+export type PossessionProof = { token: string; authenticatorData: string; clientDataJSON: string; signature: string }
+export type OwnerRequest = { passkey: PasskeyOwner; proof: RegistrationProof; possession: PossessionProof; backupOwner?: Hex0x }
 export type OwnerResponse = {
   accountKey: string
   chainId: number

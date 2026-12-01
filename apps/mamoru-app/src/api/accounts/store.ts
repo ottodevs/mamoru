@@ -21,6 +21,11 @@ export type AccountRow = {
   env: 'prod' | 'beta'
   /** 1 for Ot's test account and any coordinator smoke-test account; 0 for a real signup (same migration). */
   is_test: number
+  /**
+   * otto/mamoru#462: when the passkey last proved it can sign (registration with a possession assertion, or a sign-in).
+   * Null on an account registered from create() alone that has not signed in since.
+   */
+  passkey_verified_at?: string | null
   /** otto/mamoru#251: the RemoteSpec (JSON) of an account that is the remote Safe of a Base account; null on Base and on every account before the migration. */
   remote_json?: string | null
 }
@@ -54,6 +59,11 @@ export async function advanceSignCount(db: Db, accountKey: string, count: number
   return row !== null
 }
 
+/** otto/mamoru#462: the passkey of every account with this credential id just signed a server challenge (sign-in). */
+export async function markPasskeyVerified(db: Db, credentialId: string, at: string): Promise<void> {
+  await db.prepare('UPDATE accounts SET passkey_verified_at = ? WHERE passkey_credential_id = ?').bind(at, credentialId).run()
+}
+
 /** The account only if it belongs to this user; a foreign key reads as absent. */
 export function ownedAccount(db: Db, userId: string, accountKey: string): Promise<AccountRow | null> {
   return db.prepare('SELECT * FROM accounts WHERE account_key = ? AND user_id = ?').bind(accountKey, userId).first<AccountRow>()
@@ -71,11 +81,11 @@ export async function insertAccount(db: Db, row: AccountRow): Promise<boolean> {
     await db
     .prepare(
       `INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y,
-        salt_nonce, preset, policy_version, recovery_ack_at, created_at, env, is_test) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        salt_nonce, preset, policy_version, recovery_ack_at, created_at, env, is_test, passkey_verified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       row.account_key, row.user_id, row.chain_id, row.address, row.owners_json, row.passkey_credential_id, row.passkey_x, row.passkey_y,
-      row.salt_nonce, row.preset, row.policy_version, row.recovery_ack_at, row.created_at, row.env, row.is_test,
+      row.salt_nonce, row.preset, row.policy_version, row.recovery_ack_at, row.created_at, row.env, row.is_test, row.passkey_verified_at ?? null,
     )
     .run()
     return true

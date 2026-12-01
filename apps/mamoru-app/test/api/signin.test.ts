@@ -3,7 +3,7 @@ import type { OwnerResponse, PasskeyOwner, SessionView, SignInChallenge, SignInR
 import { CHALLENGE_TTL_SECONDS, issueChallenge, openChallenge, spendChallenge } from '../../src/api/auth/challenge.ts'
 import { SIGNIN_LIMITS, allow, count, countNothing, credentialKey, ipKey } from '../../src/api/auth/rate-limit.ts'
 import { checkClaims, constantTimeEqual, signCountOf, verifyP256 } from '../../src/api/auth/webauthn.ts'
-import { harness, register, registrationProof, ORIGIN, SECRET, sessionCookie } from './helpers.ts'
+import { harness, holdKey, possessionProof, register, registrationProof, ORIGIN, SECRET, sessionCookie } from './helpers.ts'
 
 // Real P-256 keys made here with WebCrypto: a software authenticator that answers like navigator.credentials.get.
 
@@ -33,7 +33,9 @@ async function authenticator(credentialId = b64url(crypto.getRandomValues(new Ui
   const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
   const jwk = await crypto.subtle.exportKey('jwk', pair.publicKey)
   const coord = (v: string) => hex(Buffer.from(v, 'base64url'))
-  return { owner: { credentialId, x: coord(jwk.x!), y: coord(jwk.y!) }, key: pair.privateKey }
+  const owner = { credentialId, x: coord(jwk.x!), y: coord(jwk.y!) }
+  holdKey(owner, pair.privateKey)
+  return { owner, key: pair.privateKey }
 }
 
 type Shape = { rpId?: string; origin?: string; type?: string; flags?: number; challenge?: string; extra?: Record<string, unknown>; highS?: boolean; credentialId?: string; signCount?: number }
@@ -212,6 +214,22 @@ describe('POST /api/auth/signin', () => {
     expect((await h.request(`/api/onboarding/kit?accountKey=${first.owner.accountKey}`, { cookie })).status).toBe(200)
   })
 
+  // otto/mamoru#462: an account registered before the proof of possession has no passkey_verified_at. A sign-in is that
+  // proof; a refused one is not.
+  test('a sign-in records that the passkey signed; a refused one does not', async () => {
+    let now = new Date('2026-09-26T18:00:00Z')
+    const h = harness(() => now)
+    const a = await authenticator()
+    const { owner } = await onboard(h, a)
+    const verifiedAt = () => h.db.raw.query('SELECT passkey_verified_at AS at FROM accounts WHERE account_key = ?').get(owner.accountKey)
+    h.db.raw.query('UPDATE accounts SET passkey_verified_at = NULL').run()
+    now = new Date('2026-09-27T09:00:00Z')
+    await expectRefused(await attempt(h, a, { flags: 0x01 }))
+    expect(verifiedAt()).toEqual({ at: null })
+    expect((await attempt(h, a)).status).toBe(200)
+    expect(verifiedAt()).toEqual({ at: '2026-09-27T09:00:00.000Z' })
+  })
+
   test('grants a session and nothing else: no key, no signature, no account data in the answer', async () => {
     const h = harness()
     const a = await authenticator()
@@ -324,7 +342,12 @@ describe('POST /api/auth/signin', () => {
     // A beta-scoped passkey with its own account does sign in on beta.
     const b = await authenticator()
     const regChallenge = (await (await beta('/api/onboarding/challenge', {})).json()) as SignInChallenge
-    const made = await beta('/api/onboarding/owner', { passkey: b.owner, proof: registrationProof(b.owner, regChallenge, { rpId: 'beta.mamoru.lol', origin: BETA }) })
+    const possChallenge = (await (await beta('/api/onboarding/possession-challenge', {})).json()) as SignInChallenge
+    const made = await beta('/api/onboarding/owner', {
+      passkey: b.owner,
+      proof: registrationProof(b.owner, regChallenge, { rpId: 'beta.mamoru.lol', origin: BETA }),
+      possession: await possessionProof(b.owner, possChallenge, { rpId: 'beta.mamoru.lol', origin: BETA }),
+    })
     expect(made.status).toBe(201)
     const fresh = (await (await beta('/api/auth/challenge', {})).json()) as SignInChallenge
     const ok = await beta('/api/auth/signin', await assertion(b, fresh, { rpId: 'beta.mamoru.lol', origin: BETA }))

@@ -18,6 +18,8 @@ export const signatureCopy = {
     authorizing: 'Authorizing Mamoru…',
     retry: 'Authorize Mamoru',
     created: 'Your account is created. One more approval lets Mamoru put your USDC to work.',
+    // otto/mamoru#462: the new passkey did not sign right after it was made, so no account and no deposit address exist.
+    notSaved: 'Your passkey was not saved, so no account was created. Create it again.',
     details: 'What you sign',
     // The first signature, as it was worded before v4: it stays in the disclosure so its meaning does not change (#41).
     signs: 'This signature creates your Mamoru account on Base. Only you can take money out of it.',

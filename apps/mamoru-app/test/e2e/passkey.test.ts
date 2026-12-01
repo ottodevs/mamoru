@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { SignInChallenge } from '@mamoru/domain'
-import { authDataFromAttestationObject, base64url, createOwnerPasskey, p256FromSpki, PasskeyError } from '../../src/web/lib/passkey.ts'
+import { authDataFromAttestationObject, base64url, createOwnerPasskey, p256FromSpki, PasskeyError, PasskeyNotSavedError, proveOwnerPasskey } from '../../src/web/lib/passkey.ts'
 
 function b64urlToHex(s: string): string {
   const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/'))
@@ -90,6 +90,67 @@ describe('owner passkey public key', () => {
       g.PublicKeyCredential = before.pkc
       if (before.credentials) Object.defineProperty(navigator, 'credentials', before.credentials)
       else delete (navigator as unknown as Record<string, unknown>).credentials
+    }
+  })
+})
+
+// otto/mamoru#462: after create(), the new passkey alone signs the possession challenge; if it cannot, it was not saved.
+describe('proof of possession', () => {
+  const challenge: SignInChallenge = { challenge: base64url(new Uint8Array(32).fill(7)), token: 'possess-token', rpId: 'app.mamoru.lol', expiresAt: '2026-10-01T10:05:00Z' }
+  const bytes = (...b: number[]) => new Uint8Array(b).buffer
+  async function withBrowser(get: (o: CredentialRequestOptions) => Promise<unknown>, run: (signals: unknown[]) => Promise<void>) {
+    const g = globalThis as Record<string, unknown>
+    const before = { pkc: g.PublicKeyCredential, location: Object.getOwnPropertyDescriptor(globalThis, 'location'), credentials: Object.getOwnPropertyDescriptor(navigator, 'credentials') }
+    const signals: unknown[] = []
+    g.PublicKeyCredential = class {
+      static async signalUnknownCredential(o: unknown) {
+        signals.push(o)
+      }
+    }
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { hostname: 'app.mamoru.lol' } })
+    Object.defineProperty(navigator, 'credentials', { configurable: true, value: { get } })
+    try {
+      await run(signals)
+    } finally {
+      g.PublicKeyCredential = before.pkc
+      if (before.location) Object.defineProperty(globalThis, 'location', before.location)
+      else delete (globalThis as Record<string, unknown>).location
+      if (before.credentials) Object.defineProperty(navigator, 'credentials', before.credentials)
+      else delete (navigator as unknown as Record<string, unknown>).credentials
+    }
+  }
+
+  test('asks the new credential only, with user verification, and returns its assertion', async () => {
+    const asked: CredentialRequestOptions[] = []
+    const response = { authenticatorData: bytes(1), clientDataJSON: bytes(2), signature: bytes(3) }
+    await withBrowser(
+      async (o) => (asked.push(o), { rawId: bytes(251, 255, 0), response }),
+      async (signals) => {
+        expect(await proveOwnerPasskey(challenge, '-_8A', 'not saved')).toEqual({ token: 'possess-token', authenticatorData: 'AQ', clientDataJSON: 'Ag', signature: 'Aw' })
+        const pk = asked[0]!.publicKey!
+        expect(Array.from(pk.challenge as Uint8Array)).toEqual(Array(32).fill(7))
+        expect(pk.allowCredentials?.map((c) => Array.from(c.id as Uint8Array))).toEqual([[251, 255, 0]])
+        expect(pk.userVerification).toBe('required')
+        expect(signals).toEqual([])
+      },
+    )
+  })
+
+  test('a passkey that does not answer (dropped, cancelled, another credential) is discarded and reported as not saved', async () => {
+    const answers = [
+      async () => {
+        throw new DOMException('no credential', 'NotAllowedError')
+      },
+      async () => null,
+      async () => ({ rawId: bytes(1, 2, 3), response: { authenticatorData: bytes(1), clientDataJSON: bytes(2), signature: bytes(3) } }),
+    ]
+    for (const get of answers) {
+      await withBrowser(get, async (signals) => {
+        const e = await proveOwnerPasskey(challenge, '-_8A', 'Your passkey was not saved.').catch((x: unknown) => x)
+        expect(e).toBeInstanceOf(PasskeyNotSavedError)
+        expect((e as Error).message).toBe('Your passkey was not saved.')
+        expect(signals).toEqual([{ rpId: 'app.mamoru.lol', credentialId: '-_8A' }])
+      })
     }
   })
 })

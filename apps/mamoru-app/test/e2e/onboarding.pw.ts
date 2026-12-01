@@ -38,3 +38,44 @@ test('a new owner goes through the cards, creates the account and reaches the ap
   await expect(page.getByRole('button', { name: 'Approve with passkey' })).toBeEnabled()
   await shot(page, '2-approve')
 })
+
+// otto/mamoru#462: an authenticator that answers create() and does not keep the key (a password manager whose "save"
+// prompt was dismissed). The proof assertion fails, the API is never asked to register, no deposit address is shown,
+// and creating the passkey again works.
+test('a passkey dropped right after create() never gets an account or a deposit address', async ({ page, context }) => {
+  const cdp = await context.newCDPSession(page)
+  await cdp.send('WebAuthn.enable', { enableUI: false })
+  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
+    options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true },
+  })
+  await page.exposeFunction('__dropCredentials', () => cdp.send('WebAuthn.clearCredentials', { authenticatorId }))
+  await page.addInitScript(() => {
+    const w = window as unknown as { __keep?: boolean; __dropCredentials: () => Promise<void> }
+    const create = navigator.credentials.create.bind(navigator.credentials)
+    navigator.credentials.create = async (o) => {
+      const made = await create(o)
+      if (!w.__keep) await w.__dropCredentials()
+      return made
+    }
+  })
+  const owners: number[] = []
+  page.on('response', (r) => {
+    if (r.url().endsWith('/api/onboarding/owner')) owners.push(r.status())
+  })
+
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Skip' }).click()
+  await page.getByRole('button', { name: 'Create with passkey' }).click()
+  await expect(page.getByText('Your passkey was not saved, so no account was created. Create it again.')).toBeVisible()
+  await shot(page, '3-not-saved')
+  expect(owners).toEqual([])
+  expect((await page.request.get('/api/session')).status()).toBe(401)
+  await expect(page.getByText(/0x[0-9a-fA-F]{6}/)).toHaveCount(0)
+
+  // Created again, and kept this time: the account is registered.
+  await page.evaluate(() => {
+    ;(window as unknown as { __keep: boolean }).__keep = true
+  })
+  await page.getByRole('button', { name: 'Create with passkey' }).click()
+  await expect.poll(() => owners).toEqual([201])
+})

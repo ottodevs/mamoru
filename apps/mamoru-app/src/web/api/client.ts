@@ -76,6 +76,8 @@ export type ApiClient = {
   apy(): Promise<ApyView>
   /** The challenge the new passkey is created over; createOwner sends back what the browser returned for it. */
   registrationChallenge(): Promise<SignInChallenge>
+  /** otto/mamoru#462: the challenge the new passkey signs after create(); createOwner sends that assertion as `possession`. */
+  possessionChallenge(): Promise<SignInChallenge>
   createOwner(body: OwnerRequest): Promise<OwnerResponse>
   /** Returning owner: a one-time challenge, then the passkey assertion over it. signIn sets the session cookie. */
   signInChallenge(): Promise<SignInChallenge>
@@ -187,6 +189,7 @@ export const httpClient: ApiClient = {
   pools: () => request<PoolsResponse>('/api/pools'),
   apy: () => request<ApyView>('/api/apy'),
   registrationChallenge: () => post<SignInChallenge>('/api/onboarding/challenge'),
+  possessionChallenge: () => post<SignInChallenge>('/api/onboarding/possession-challenge'),
   createOwner: (body) => request<OwnerResponse>('/api/onboarding/owner', { method: 'POST', body: JSON.stringify(body) }),
   signInChallenge: () => post<SignInChallenge>('/api/auth/challenge'),
   signIn: (body) => post<SessionView>('/api/auth/signin', body),

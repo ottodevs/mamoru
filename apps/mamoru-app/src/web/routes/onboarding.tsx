@@ -3,9 +3,9 @@ import { useNavigate } from '@tanstack/react-router'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { downloadJson, kitFilename } from '../lib/download.ts'
-import { queryKeys, useRegistrationChallenge } from '../api/queries.ts'
+import { queryKeys, usePossessionChallenge, useRegistrationChallenge } from '../api/queries.ts'
 import { errorText, useOwnerAction } from '../lib/owner-flow.ts'
-import { createOwnerPasskey } from '../lib/passkey.ts'
+import { createOwnerPasskey, proveOwnerPasskey } from '../lib/passkey.ts'
 import { rememberCredential } from '../lib/passkey-sign.ts'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
 import { challengeUsable, signInCopy } from '../lib/signin.ts'
@@ -113,14 +113,20 @@ export function Onboarding({ onSignIn }: { onSignIn: () => void }) {
   const owner = useMutation({
     mutationFn: async () => {
       // Fetched ahead while the screen is up; a stale one is replaced first. One challenge is one attempt.
-      const challenge = challengeUsable(ready.data) ? ready.data : await api.registrationChallenge()
+      const [challenge, possess] = await Promise.all([
+        challengeUsable(ready.data) ? ready.data : api.registrationChallenge(),
+        challengeUsable(readyProof.data) ? readyProof.data : api.possessionChallenge(),
+      ])
       try {
         const made = await createOwnerPasskey(challenge)
-        const created = await api.createOwner(made)
+        // otto/mamoru#462: the new passkey signs once before the account (and its deposit address) exists.
+        const possession = await proveOwnerPasskey(possess, made.passkey.credentialId, signatureCopy.create.notSaved)
+        const created = await api.createOwner({ ...made, possession })
         rememberCredential(created.accountKey, made.passkey.credentialId)
         return created
       } catch (e) {
         void ready.refetch()
+        void readyProof.refetch()
         throw e
       }
     },
@@ -128,6 +134,7 @@ export function Onboarding({ onSignIn }: { onSignIn: () => void }) {
     onError: () => setGo(false),
   })
   const ready = useRegistrationChallenge(!owner.data)
+  const readyProof = usePossessionChallenge(!owner.data)
   const created = owner.data
   const act = useOwnerAction(created?.accountKey, 'activate')
   const { prepare, approve, prepared, busy, error, result } = act
