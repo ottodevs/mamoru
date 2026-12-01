@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import type { Address, Hex } from 'viem'
 import { baseRegistry } from '@mamoru/registry'
+import { secondsToBlocks } from '@mamoru/domain'
 import type { AccountState, StoredOp } from '../src/state.ts'
 import { DEPOSITS_KEPT, type DepositRow } from '../src/deposits.ts'
-import { BACKFILL_MARGIN_BLOCKS, backfillTick, verifyCovers, coverAfterLook, coverWire, mergeMints, mintsOf, planBackfill, sweepThrough, withCover, type CoverSource, type FlowBackfillJob } from '../src/flow-cover.ts'
+import { BACKFILL_MARGIN_BLOCKS, BACKFILL_MARGIN_SECONDS, BACKFILL_MAX_PAGES, backfillTick, verifyCovers, coverAfterLook, coverWire, mergeMints, mintsOf, planBackfill, sweepThrough, withCover, type CoverSource, type FlowBackfillJob } from '../src/flow-cover.ts'
 import type { Snapshot } from '../src/snapshot.ts'
 import type { AccountReceiptsWire } from '../src/yield-receipts.ts'
 
@@ -115,6 +116,17 @@ describe('log backfill', () => {
     expect(state.job).toBeUndefined()
     expect(a.flowCover).toEqual({ safe: SAFE, fromBlock: '0' })
     expect(b.flowCover).toEqual({ safe: SAFE2, fromBlock: '0' })
+  })
+
+  test('backfillTick reaches 30 days of its own chain back (Base: 200 ms blocks, #445), not 30 days of 2 s blocks', async () => {
+    const a = acct('a', SAFE, { depositsSeen: { safe: SAFE, block: '20000000' } })
+    const { src, state } = source([a], [])
+    await backfillTick(src, 0)
+    const margin = secondsToBlocks(baseRegistry.chainId, BACKFILL_MARGIN_SECONDS)
+    expect(margin).toBe(12_960_000n)
+    // 30 days of Base blocks are more than one job's page cap: the job starts at the cap (12,000,001), not at 18,704,000.
+    expect(state.job).toMatchObject({ from: (20_000_000n - BACKFILL_MAX_PAGES * 2_000n + 1n).toString(), to: '20000000' })
+    expect(planBackfill([{ acc: a, usdc: USDC }], margin)).toEqual(state.job)
   })
 
   test('a failed page is read again; over the RPC budget nothing is read; a hole opened after the job keeps its account waiting', async () => {

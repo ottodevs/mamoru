@@ -21,6 +21,7 @@ const ALLOWED: Record<string, string> = {
   OWNER_LOG_SEARCH_BLOCKS: 'search budget in blocks; later ops settle by Safe nonce',
   LOG_WINDOW_BLOCKS: 'search budget in blocks',
   DEPOSIT_BACKFILL_BLOCKS: 'the default for a caller without a chain; the operator passes a day of its own blocks',
+  BACKFILL_MARGIN_BLOCKS: 'the default for a caller without a chain; backfillTick passes 30 days of its own blocks',
   INVENTORY_SLACK_BLOCKS: 'search budget in blocks',
   MONAD_HISTORY_LAG_BLOCKS: 'search budget in blocks (Monad only)',
   MONAD_CATCH_UP_BLOCKS: 'search budget in blocks (Monad only)',
