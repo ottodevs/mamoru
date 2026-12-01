@@ -1,4 +1,4 @@
-import type { BridgeStuckReason, FundingView, Hex0x, MoneyChain, MoneyInFlight } from '@mamoru/domain'
+import type { BridgeStuckReason, FundingView, Hex0x, MoneyChain, MoneyInFlight, OpView } from '@mamoru/domain'
 import { FIXTURE_ADDRESS } from './empty-account.ts'
 
 // otto/mamoru#269: Rowan's account around the 2.075638 USDC that crossed Base to Monad by CCTP. In all three moments the
@@ -230,3 +230,25 @@ export const V23_POOLS = [
   { pool: 'pool:WMON/USDC/3000', earnedUsd: 9.58, aprPct: 32.0 },
 ]
 export const V23_SAVINGS_USD = 6.38
+
+/**
+ * otto/mamoru#471: the history of the v23 account, one event per bucket as in the prototype: savings swept from WETH/USDC
+ * fees, the harvest, a range move, a vault deposit, a withdrawal the vault paid (and its fee), a move to Monad and a deposit.
+ */
+export function v23Ops(now: number = Date.now()): OpView[] {
+  const TX = (n: number) => `0x${n.toString(16).padStart(64, '0')}` as Hex0x
+  const t = (h: number) => new Date(now - h * 3_600_000).toISOString()
+  const POOL = 'pool:WETH/USDC/3000'
+  const VAULT = 'vault:gtUSDCp'
+  const owner = `0x7a${'0'.repeat(36)}3f` as Hex0x
+  return [
+    { opId: 'eng-9-1-op-20-vault_deposit', kind: 'enter', state: 'confirmed', step: 'vault_deposit', savings: true, pool: VAULT, amountIn: '580000', txHash: TX(20), block: 120, updatedAt: t(2) },
+    { opId: 'eng-9-1-op-19-harvest', kind: 'reduce', state: 'confirmed', step: 'harvest', pool: POOL, savingsIn: true, txHash: TX(19), block: 119, updatedAt: t(2.01), facts: { at: t(2.01), gasWei: '1', fees: [{ tokenId: '6436365', pool: POOL, fee0: '89000000000000', fee1: '310000', usdc: '580000' }] } },
+    { opId: 'eng-9-1-op-17-rerange', kind: 'reduce', state: 'confirmed', step: 'rerange', why: 'out', pool: POOL, tokenId: '6436000', txHash: TX(17), block: 117, updatedAt: t(12.5) },
+    { opId: 'eng-9-1-op-18-enter_mint', kind: 'enter', state: 'confirmed', step: 'enter_mint', pool: POOL, tokenId: '6436365', txHash: TX(18), block: 118, updatedAt: t(12.5) },
+    { opId: 'eng-9-1-op-16-vault_deposit', kind: 'enter', state: 'confirmed', step: 'vault_deposit', pool: VAULT, tokenIn: 'USDC', tokenOut: VAULT, amountIn: '40000000', txHash: TX(16), block: 116, updatedAt: t(17) },
+    { opId: 'own-9-transfer', kind: 'transfer', state: 'confirmed', amountUsdc: '100000000', feeUsdc: '880000', to: owner, vaultOut: [{ vault: VAULT, amountUsdc: '100000000' }], txHash: TX(15), block: 115, updatedAt: t(42) },
+    { opId: 'eng-9-1-op-14-bridge_out', kind: 'enter', state: 'confirmed', step: 'bridge_out', pool: 'pool:WMON/USDC/3000', amountIn: '30000000', txHash: TX(14), block: 114, updatedAt: t(70), bridge: { chainId: 143, amountUsdc: '30000000', state: 'minted', burnedAt: t(70.3), mintedAt: t(70) } },
+    { opId: `dep-${TX(13)}-1`, kind: 'deposit', state: 'confirmed', amountUsdc: '120000000', from: owner, txHash: TX(13), block: 113, updatedAt: t(410) },
+  ]
+}

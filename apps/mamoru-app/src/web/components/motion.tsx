@@ -105,6 +105,7 @@ export function Fold({
   testId,
   labelledBy,
   toggle,
+  actions,
 }: {
   head: ReactNode
   status?: ReactNode
@@ -115,6 +116,8 @@ export function Fold({
   labelledBy?: string
   /** otto/mamoru#469 (v23): the toggle in words ("SHOW +" / "HIDE −") instead of the chevron. */
   toggle?: { show: string; hide: string }
+  /** otto/mamoru#471: controls shown beside the toggle while open (History's DOWNLOAD), outside the head's button. */
+  actions?: ReactNode
 }) {
   const [open, setOpen] = useState(defaultOpen)
   // The default follows the data (History opens once its few events arrive) until the owner taps the head.
@@ -123,15 +126,29 @@ export function Fold({
     if (!touched.current) setOpen(defaultOpen)
   }, [defaultOpen])
   const id = useId()
+  const flip = () => {
+    touched.current = true
+    setOpen((o) => !o)
+  }
   return (
     <section className={`panel${open ? ' is-open' : ''} ${className}`.trim()} data-testid={testId} data-open={open ? 'true' : 'false'} aria-labelledby={labelledBy}>
-      <button type="button" className="panel-head" aria-expanded={open} aria-controls={id} onClick={() => {
-          touched.current = true
-          setOpen((o) => !o)
-        }}>
-        <span className="panel-head-main">{head}</span>
-        {toggle ? <span className="panel-toggle" aria-hidden="true">{open ? toggle.hide : toggle.show}</span> : <Chevron open={open} />}
-      </button>
+      {actions ? (
+        <div className="panel-head-row">
+          <button type="button" className="panel-head" aria-expanded={open} aria-controls={id} onClick={flip}>
+            <span className="panel-head-main">{head}</span>
+          </button>
+          {open ? <span className="panel-actions">{actions}</span> : null}
+          {/* The head is the button for keyboards and screen readers; the words beside it fold it too for a pointer. */}
+          <button type="button" className="panel-toggle panel-toggle-btn" tabIndex={-1} aria-hidden="true" onClick={flip}>
+            {open ? toggle?.hide : toggle?.show}
+          </button>
+        </div>
+      ) : (
+        <button type="button" className="panel-head" aria-expanded={open} aria-controls={id} onClick={flip}>
+          <span className="panel-head-main">{head}</span>
+          {toggle ? <span className="panel-toggle" aria-hidden="true">{open ? toggle.hide : toggle.show}</span> : <Chevron open={open} />}
+        </button>
+      )}
       {status}
       <div id={id} className="panel-body" inert={!open}>
         <div className="panel-inner">{children}</div>

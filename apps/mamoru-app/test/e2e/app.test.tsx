@@ -91,7 +91,8 @@ describe('routes', () => {
     expect(text).toContain('Working capital')
     // otto/mamoru#469 (v23): no position count in the head.
     expect(text).not.toContain('1 position')
-    expect(text).toContain('Idle capital 10.00 USDC waiting to be placed')
+    // otto/mamoru#471 (v23): the head says the sum; the reason is on the network's row inside.
+    expect(text).toContain('Idle capital 10.00 USDC Show + Base · 10.00 USDC waiting to be placed')
     expect(text).toContain('Stop allocation')
     // Rates not loaded: n/a with the reason, never a figure.
     expect(text).toContain('APR · 30d')
@@ -778,8 +779,8 @@ describe('funds by token and what Mamoru is doing', () => {
   test('Home says the money is being placed and lists each idle token when there is more than one', async () => {
     const { text, html } = await renderRoute('/', fixtureSession, midEntry)
     expect(text).toContain('Total value 5.00 USDC')
-    expect(text).toContain('Idle capital 5.00 USDC being placed')
-    expect(html).toContain('data-testid="idle-tokens"')
+    expect(text).toContain('Idle capital 5.00 USDC Show + Base · 3.74 USDC · 1.25 USDT (1.25 USDC) being placed')
+    expect(html).toContain('data-testid="idle-token"')
     expect(text).toContain('3.74 USDC')
     expect(text).toContain('1.25 USDT')
     expect(text).toContain('Putting 3.74 USDC to work. This takes a few seconds.')
@@ -868,13 +869,13 @@ describe('funds by token and what Mamoru is doing', () => {
     expect(s.total).toBe(2_502_459n)
     expect(holdings(placed)!.map((h) => h.token)).toEqual(['USDT', 'USDC'])
     const { text, html } = await renderRoute('/', fixtureSession, placed)
-    expect(html).not.toContain('data-testid="idle-tokens"')
-    expect(text).toContain('Idle capital 0.00 USDC nothing idle')
+    expect(html).not.toContain('data-testid="idle-token"')
+    expect(text).toContain('Idle capital 0.00 USDC Show + Base · 0.00 USDC nothing idle')
   })
 
   test('an account with nothing in progress keeps the plain label', async () => {
     const { text } = await renderRoute('/', fixtureSession, { ...midEntry, engine: { placing: false, nextReviewAt: null } })
-    expect(text).toContain('Idle capital 5.00 USDC waiting to be placed')
+    expect(text).toContain('Base · 3.74 USDC · 1.25 USDT (1.25 USDC) waiting to be placed')
   })
 })
 

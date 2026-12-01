@@ -355,8 +355,8 @@ describe('idle breakdown without the operator list', () => {
       ['cbBTC', '5000', '5000000'],
     ])
     const { text, html } = render(<Idle f={old} s={s} />)
-    expect(html).toContain('data-testid="idle-tokens"')
-    expect(text).toContain('0.00005 cbBTC 5.00 USDC')
+    expect(html).toContain('data-testid="idle-token"')
+    expect(text).toContain('Base · 2.00 USDC · 0.00005 cbBTC (5.00 USDC)')
   })
   test('cbBTC with no price stays listed, its value n/a and named on the line', () => {
     const s = split(old, null)
@@ -367,7 +367,7 @@ describe('idle breakdown without the operator list', () => {
     const { text } = render(<Idle f={old} s={s} />)
     expect(text).toContain('cbBTC not priced yet, not counted in the total')
     expect(text).not.toContain('nothing idle')
-    expect(text).toContain('0.00005 cbBTC n/a USDC')
+    expect(text).toContain('0.00005 cbBTC (n/a USDC)')
   })
   test('only unpriced cbBTC idle: listed, never "nothing idle"', () => {
     const only = { ...old, usdc: '0' }
@@ -391,8 +391,8 @@ describe('idle breakdown without the operator list', () => {
   test('a single non-USDC idle token is named on the line', () => {
     const only = { ...old, usdc: '0' }
     const { text, html } = render(<Idle f={only} s={split(only, 100_000_000_000n)} />)
-    expect(html).not.toContain('data-testid="idle-tokens"')
-    expect(text).toContain('Idle capital 5.00 USDC 0.00005 cbBTC')
+    expect(html).toContain('data-testid="idle-token"')
+    expect(text).toContain('Idle capital 5.00 USDC Show + Base · 0.00 USDC · 0.00005 cbBTC (5.00 USDC)')
   })
 })
 
