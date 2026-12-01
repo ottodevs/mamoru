@@ -246,7 +246,8 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   let depositedComplete = snapshotComplete && fundedOwners.size > 0
   for (const u of depositedComplete ? fundedOwners : []) {
     const nd = (await loadValueSeries(db, u, now)).netDeposited
-    if (nd.status !== 'complete') {
+    // A negative net deposited (withdrew more than sent in) would let a group sum hide one owner's figure: withheld.
+    if (nd.status !== 'complete' || nd.usd < 0) {
       depositedComplete = false
       break
     }
@@ -427,7 +428,8 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
     now,
     snapshots: {
       totalDeposits: fig(s1.total / USD, s1.owners(FUNDED), snapshotComplete),
-      netDeposited: fig(depositedComplete ? deposited.total / USD : Number.NaN, fundedOwners, depositedComplete),
+      // The owners behind it are those whose own net deposited reaches the floor, as for every other snapshot figure.
+      netDeposited: fig(depositedComplete ? deposited.total / USD : Number.NaN, deposited.owners(FUNDED), depositedComplete),
       moneyWorking: fig(s2.total / USD, s2.owners(FUNDED), snapshotComplete),
       idleCapital: fig(s3.total / USD, s3.owners(FUNDED), snapshotComplete),
       earned24h: fig(last24 / USD, dayOwners.owners(EARNED_FLOOR), dayComplete, earnedAsOf),

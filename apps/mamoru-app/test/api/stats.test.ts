@@ -96,6 +96,30 @@ describe('GET /api/stats v2', () => {
     expect(guardStats(await statsInput(db, NOW)).snapshots.netDeposited).toBeUndefined()
   })
 
+  test('deposited (#481): k >= 3 counts the owners whose own net deposited reaches the floor; a negative one withholds it', async () => {
+    const setup = (amounts: number[], out: number[] = []) => {
+      const db = memoryD1()
+      amounts.forEach((usd, k) => {
+        const i = k + 1
+        user(db, `u${i}`)
+        account(db, `key-${i}`, `u${i}`, 8453, addr(i))
+        latest(db, 8453, `key-${i}`, { idle: 610 * USDC, lp: 0, vault: 0 })
+        daily(db, '2026-11-05', 8453, `key-${i}`, { total: usd * USDC, idle: 0, lp: 0 })
+        if (out[k]) daily(db, '2026-11-06', 8453, `key-${i}`, { total: 10 * USDC, idle: 0, lp: 0 })
+        const at = Date.parse('2026-11-05T01:00:00.000Z') / 1000
+        db.raw.exec(`INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (8453, 'key-${i}', 'in:${i}', 'in', ${at}, ${usd * USDC}, 'x')`)
+        if (out[k]) db.raw.exec(`INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (8453, 'key-${i}', 'out:${i}', 'out', ${at + 86_400}, ${out[k]! * USDC}, 'x')`)
+        db.raw.exec(`INSERT INTO account_flow_cover (chain_id, account_key, from_block, through_block, open_json, mints_json, updated_at) VALUES (8453, 'key-${i}', 1, 100, '[]', '[]', 'x')`)
+      })
+      return db
+    }
+    // Three funded owners, one whose own net deposited is a cent: only two stand behind the sum, so it is withheld.
+    expect(guardStats(await statsInput(setup([600, 600, 0.01]), NOW)).snapshots.netDeposited).toBeUndefined()
+    expect(guardStats(await statsInput(setup([600, 600, 600]), NOW)).snapshots.netDeposited?.value).toBe(1800)
+    // One owner took out more than they sent in (gains withdrawn): withheld, never a sum that hides it.
+    expect(guardStats(await statsInput(setup([600, 600, 600, 100], [0, 0, 0, 150]), NOW)).snapshots.netDeposited).toBeUndefined()
+  })
+
   test('S02: no account key, address, user id or owner count in the body', async () => {
     const h = harness(() => NOW, { statsCache: () => null })
     h.env.DB = platform(5)
