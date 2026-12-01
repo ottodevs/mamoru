@@ -212,7 +212,8 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
   const complete = !!v && v.netDeposited.status === 'complete'
   const apr30 = v ? (v.apr.pct ?? (v.apr.reason === 'first-30-days' ? mamoruAprPct : null)) : null
   const apr24 = v?.apr24h?.pct ?? null
-  const values = v ? valueRows(v, period) : null
+  // Only while the baseline is not vouched: with a complete one the chart is the net over deposited, or nothing.
+  const values = v && !complete ? valueRows(v, period) : null
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false)
