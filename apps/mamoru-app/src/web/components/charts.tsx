@@ -91,20 +91,35 @@ function Tip({ at, w, children }: { at: { x: number; y: number } | null; w: numb
   )
 }
 
+/** Straight segments between the points (no smoothing). */
+const polyline = (pts: [number, number][]) => pts.map(([px, py], i) => `${i ? 'L' : 'M'}${px.toFixed(1)},${py.toFixed(1)}`).join(' ')
+
+/** Stats v4 axis: the first and last day only, under the plot. */
+function Ends({ rows }: { rows: { day: string }[] }) {
+  if (!rows.length) return null
+  return (
+    <div className="cx-ends" aria-hidden="true">
+      <span>{dayLabel(rows[0]!.day)}</span>
+      <span>{dayLabel(rows[rows.length - 1]!.day)}</span>
+    </div>
+  )
+}
+
 export type AreaRow = { day: string; v: number }
 
 /**
  * Area chart: smooth line, soft gradient fill, end-point marker, draw-in, hover or tap tooltip with value and day.
- * `axes: false` is the Portfolio's schematic form: no grid, no axis labels.
+ * `axes: false` is the Portfolio's schematic form: no grid, no axis labels. `ends` (Stats v4, opt-in): grid lines
+ * without labels, the first and last day under the plot, and straight segments between the days.
  */
-export function AreaChart({ rows, h, axes, label, fmtAxis, fmtTip, when = (r) => dayLabel(r.day) }: { rows: AreaRow[]; h: number; axes: boolean; label: string; fmtAxis?: (v: number) => string; fmtTip: (v: number) => string; when?: (r: AreaRow) => string }) {
+export function AreaChart({ rows, h, axes, ends = false, label, fmtAxis, fmtTip, when = (r) => dayLabel(r.day) }: { rows: AreaRow[]; h: number; axes: boolean; ends?: boolean; label: string; fmtAxis?: (v: number) => string; fmtTip: (v: number) => string; when?: (r: AreaRow) => string }) {
   const [box, W] = useWidth<HTMLDivElement>()
   const gid = useId().replace(/:/g, '')
   const [hover, setHover] = useState<number | null>(null)
-  const L = axes ? 46 : 6
-  const R = 10
+  const L = ends ? 0 : axes ? 46 : 6
+  const R = ends ? 0 : 10
   const T = axes ? 12 : 14
-  const B = axes ? 24 : 10
+  const B = ends ? 1 : axes ? 24 : 10
   const vals = rows.map((r) => r.v)
   const sc = scale(Math.max(0, ...vals))
   const lo = axes ? 0 : Math.min(...vals) * 0.92
@@ -112,7 +127,7 @@ export function AreaChart({ rows, h, axes, label, fmtAxis, fmtTip, when = (r) =>
   const x = (i: number) => L + ((W - L - R) * i) / Math.max(1, rows.length - 1)
   const y = (v: number) => T + (h - T - B) * (1 - (v - lo) / (hi - lo || 1))
   const pts = rows.map((r, i) => [x(i), y(r.v)] as [number, number])
-  const line = monotone(pts)
+  const line = ends ? polyline(pts) : monotone(pts)
   const lineRef = useDrawIn(`${W}:${line}`)
   const end = pts[pts.length - 1]
   const every = Math.max(1, Math.ceil(rows.length / (W < 500 ? 4 : 6)))
@@ -144,13 +159,15 @@ export function AreaChart({ rows, h, axes, label, fmtAxis, fmtTip, when = (r) =>
             ? sc.ticks.map((t) => (
                 <g key={t}>
                   <line x1={L} x2={W - R} y1={y(t)} y2={y(t)} className={t === 0 ? 'base' : 'grid'} />
-                  <text x={L - 8} y={y(t) + 3.5} textAnchor="end">
-                    {fmtAxis ? fmtAxis(t) : t}
-                  </text>
+                  {ends ? null : (
+                    <text x={L - 8} y={y(t) + 3.5} textAnchor="end">
+                      {fmtAxis ? fmtAxis(t) : t}
+                    </text>
+                  )}
                 </g>
               ))
             : null}
-          {axes
+          {axes && !ends
             ? rows.map((r, i) =>
                 (rows.length - 1 - i) % every ? null : (
                   <text key={r.day} x={x(i)} y={h - 6} textAnchor="middle">
@@ -161,8 +178,12 @@ export function AreaChart({ rows, h, axes, label, fmtAxis, fmtTip, when = (r) =>
             : null}
           <path d={`${line} L${end![0]},${y(lo)} L${pts[0]![0]},${y(lo)} Z`} fill={`url(#${gid})`} className="cx-fill" />
           <path ref={lineRef} d={line} fill="none" stroke={EMERALD} strokeWidth={axes ? 2 : 2.25} strokeLinecap="round" strokeLinejoin="round" className="cx-draw" />
-          <circle cx={end![0]} cy={end![1]} r={7} fill={EMERALD} opacity={0.14} className="cx-pulse" />
-          <circle cx={end![0]} cy={end![1]} r={3.6} fill="#f8f5ef" stroke={EMERALD} strokeWidth={2} className="cx-end" />
+          {ends ? null : (
+            <>
+              <circle cx={end![0]} cy={end![1]} r={7} fill={EMERALD} opacity={0.14} className="cx-pulse" />
+              <circle cx={end![0]} cy={end![1]} r={3.6} fill="#f8f5ef" stroke={EMERALD} strokeWidth={2} className="cx-end" />
+            </>
+          )}
           {hp ? (
             <>
               <line x1={hp[0]} x2={hp[0]} y1={T} y2={h - B} className="hair" />
@@ -171,6 +192,7 @@ export function AreaChart({ rows, h, axes, label, fmtAxis, fmtTip, when = (r) =>
           ) : null}
         </svg>
       ) : null}
+      {ends ? <Ends rows={rows} /> : null}
       <Tip at={hp ? { x: hp[0], y: hp[1] } : null} w={W}>
         {hover !== null && rows[hover] ? (
           <>
@@ -185,14 +207,21 @@ export function AreaChart({ rows, h, axes, label, fmtAxis, fmtTip, when = (r) =>
 
 export type DaySeries = { key: string; kind: 'line' | 'dots' | 'bars' }
 
-/** Day chart on a band axis: bars (earned per day) or dots + a line (APR and its 7-day average). */
-export function DayChart<Row extends { day: string }>({ rows, h, series, label, fmtAxis, tip }: { rows: Row[]; h: number; series: DaySeries[]; label: string; fmtAxis: (v: number) => string; tip: (r: Row) => ReactNode }) {
+/**
+ * Day chart on a band axis: bars (earned per day) or dots + a line (APR and its 7-day average). `ends` (Stats v4,
+ * opt-in): no axis column, grid labels small above their line (or none with `ends === 'bare'`), the first and last day
+ * under the plot, bars and dots in a lighter emerald.
+ */
+export function DayChart<Row extends { day: string }>({ rows, h, series, label, fmtAxis, tip, ends }: { rows: Row[]; h: number; series: DaySeries[]; label: string; fmtAxis: (v: number) => string; tip: (r: Row) => ReactNode; ends?: 'labels' | 'bare' }) {
   const [box, W] = useWidth<HTMLDivElement>()
   const [hover, setHover] = useState<number | null>(null)
-  const L = 44
-  const R = 8
+  const L = ends ? 0 : 44
+  const R = ends ? 0 : 8
   const T = 10
-  const B = 24
+  const B = ends ? 1 : 24
+  const soft = ends ? 0.75 : 1
+  const dotFill = ends ? EMERALD : '#8a8578'
+  const dotOpacity = ends ? 0.45 : 1
   const get = (r: Row, k: string) => (r as unknown as Record<string, number | undefined>)[k]
   const vals = rows.flatMap((r) => series.map((s) => get(r, s.key))).filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
   const sc = scale(Math.max(0, ...vals))
@@ -224,13 +253,19 @@ export function DayChart<Row extends { day: string }>({ rows, h, series, label, 
           {sc.ticks.map((t) => (
             <g key={t}>
               <line x1={L} x2={W - R} y1={y(t)} y2={y(t)} className={t === 0 ? 'base' : 'grid'} />
-              <text x={L - 8} y={y(t) + 3.5} textAnchor="end">
-                {fmtAxis(t)}
-              </text>
+              {!ends ? (
+                <text x={L - 8} y={y(t) + 3.5} textAnchor="end">
+                  {fmtAxis(t)}
+                </text>
+              ) : ends === 'labels' && t > 0 ? (
+                <text x={0} y={y(t) - 4} className="cx-gl">
+                  {fmtAxis(t)}
+                </text>
+              ) : null}
             </g>
           ))}
           {rows.map((r, i) =>
-            (n - 1 - i) % every ? null : (
+            ends || (n - 1 - i) % every ? null : (
               <text key={r.day} x={x(i)} y={h - 6} textAnchor="middle">
                 {dayLabel(r.day)}
               </text>
@@ -242,12 +277,12 @@ export function DayChart<Row extends { day: string }>({ rows, h, series, label, 
                   const v = get(r, s.key)
                   if (typeof v !== 'number' || v <= 0) return null
                   const bh = Math.max(1, y(0) - y(v))
-                  return <path key={`${s.key}${r.day}`} d={`M${x(i) - bw / 2},${y(0)} v${-(bh - 2)} q0,-2 2,-2 h${bw - 4} q2,0 2,2 v${bh - 2} z`} fill={EMERALD} />
+                  return <path key={`${s.key}${r.day}`} d={`M${x(i) - bw / 2},${y(0)} v${-(bh - 2)} q0,-2 2,-2 h${bw - 4} q2,0 2,2 v${bh - 2} z`} fill={EMERALD} fillOpacity={soft} />
                 })
               : s.kind === 'dots'
                 ? rows.map((r, i) => {
                     const v = get(r, s.key)
-                    return typeof v === 'number' ? <circle key={`${s.key}${r.day}`} cx={x(i)} cy={y(v)} r={3} fill="#8a8578" /> : null
+                    return typeof v === 'number' ? <circle key={`${s.key}${r.day}`} cx={x(i)} cy={y(v)} r={3} fill={dotFill} fillOpacity={dotOpacity} /> : null
                   })
                 : null,
           )}
@@ -258,6 +293,7 @@ export function DayChart<Row extends { day: string }>({ rows, h, series, label, 
           ))}
         </svg>
       ) : null}
+      {ends ? <Ends rows={rows} /> : null}
       <Tip at={hover === null ? null : { x: x(hover), y: 6 }} w={W}>
         {hover !== null && rows[hover] ? tip(rows[hover]!) : null}
       </Tip>
