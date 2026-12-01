@@ -23,7 +23,7 @@
 // cent is empty: a missing day of it is not partial, and its old read does not hold `asOf` back or make the series stale.
 import type { Db } from '../env.ts'
 import { sleevesOfUser } from './store.ts'
-import { bridgesOf, coverComplete, coversOf, type ChainValue } from '../flow-cover.ts'
+import { bridgesOf, coverComplete, coversOf, firstValued, type ChainValue } from '../flow-cover.ts'
 
 export const VALUE_STALE_MS = 30 * 60 * 1000
 /** Raw USDC under one cent: an empty chain (a left sleeve's dust). */
@@ -92,9 +92,9 @@ export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): 
   const valued: ChainValue[] = []
   for (const s of sleeves) {
     const rows = (await db
-      .prepare('SELECT day, total_close_usdc, fees_close_usdc, block_open, block_close FROM account_daily WHERE chain_id = ? AND account_key = ? ORDER BY day')
+      .prepare('SELECT day, total_close_usdc, fees_close_usdc, lp_close_usdc, block_open, block_close FROM account_daily WHERE chain_id = ? AND account_key = ? ORDER BY day')
       .bind(s.chain_id, s.account_key)
-      .all<{ day: string; total_close_usdc: number; fees_close_usdc: number; block_open: number; block_close: number }>()).results
+      .all<{ day: string; total_close_usdc: number; fees_close_usdc: number; lp_close_usdc: number; block_open: number; block_close: number }>()).results
     if (!rows.length) continue
     const last = await db
       .prepare('SELECT read_at, block FROM account_snapshot_latest WHERE chain_id = ? AND account_key = ?')
@@ -105,7 +105,21 @@ export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): 
       byDay: new Map(rows.map((r) => [r.day, { total: r.total_close_usdc, fees: r.fees_close_usdc ?? 0, block: r.block_close }])),
       readAt: last?.read_at ?? null,
     })
-    valued.push({ chainId: s.chain_id, firstDay: rows[0]!.day, firstBlock: rows[0]!.block_open, firstClose: rows[0]!.total_close_usdc, latestBlock: last?.block ?? null })
+    // otto/mamoru#438: the cover is held to the first row with value; a sleeve's rows from before it was funded hold nothing.
+    const first = firstValued(rows)!
+    const readT = last ? Date.parse(last.read_at) / 1000 : NaN
+    valued.push({
+      chainId: s.chain_id,
+      firstDay: first.day,
+      firstBlock: first.block_open,
+      firstCloseBlock: first.block_close,
+      firstClose: first.total_close_usdc,
+      firstLp: first.lp_close_usdc ?? 0,
+      firstFees: first.fees_close_usdc ?? 0,
+      latestBlock: last?.block ?? null,
+      latestT: Number.isFinite(readT) ? Math.floor(readT) : null,
+      placedNow: 0, // set from the last point below
+    })
   }
   if (!perChain.length) return { view: { asOf: null, points: [], chains: [], netDeposited: { usd: 0, status: 'none' } }, pending }
 
@@ -153,6 +167,7 @@ export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): 
   const flows = await flowsOf(db, sleeves)
   const netDeposited = applyFlows(points, flows)
   // otto/mamoru#438: complete only on the operator's word for every chain with value (flow-cover.ts).
+  for (const v of valued) v.placedNow = placedOn.get(v.chainId) ?? 0
   if (netDeposited.status === 'partial' && coverComplete(valued, flows, await coversOf(db, sleeves), await bridgesOf(db, sleeves)).complete) netDeposited.status = 'complete'
 
   // An empty sleeve (left, or never refilled) is not read any more and says nothing about freshness. Base always counts.

@@ -26,7 +26,7 @@
 import { decodeEventLog, encodeEventTopics, parseAbiItem, type Address, type Hex } from 'viem'
 import type { Registry } from '@mamoru/registry'
 import { secondsToBlocks } from '@mamoru/domain'
-import { DEPOSIT_MIN_USDC, DEPOSIT_PAGE_BLOCKS, DEPOSITS_KEPT, depositsOf, mergeDeposits, type DepositRow } from './deposits.ts'
+import { DEPOSIT_CONFIRM_SECONDS, DEPOSIT_MIN_USDC, DEPOSIT_PAGE_BLOCKS, DEPOSITS_KEPT, depositsOf, mergeDeposits, type DepositRow } from './deposits.ts'
 import { accountFlows } from './flows.ts'
 import type { Snapshot } from './snapshot.ts'
 import type { AccountState, StoredOp } from './state.ts'
@@ -70,8 +70,13 @@ export const BACKFILL_MIN_PAGE_BLOCKS = 250n
 export const BACKFILL_HYPERSYNC_PAGES = 4
 /** The last blocks of each HyperSync read the RPC reads again: they must hold the same Transfers, or the read is not used. */
 export const BACKFILL_SPOT_BLOCKS = 10n
-/** Pages the `through` check may read per tick; an account whose cursor is further behind is not vouched this tick. */
-export const SWEEP_MAX_PAGES = 4n
+/**
+ * Pages the `through` check may read per tick; an account whose cursor is further behind is not vouched this tick. An
+ * active account's cursor trails the head by up to its idle look (30 min, operator.ts DEPOSIT_IDLE_SCAN_MS) plus the
+ * confirmation depth (10 min): 12,000 blocks on Base at 200 ms, past the 8,000 that 4 pages reached, so its cover went
+ * unvouched on about every other pull (otto/mamoru#438). 8 pages (16,000 blocks: 53 min on Base, 1.8 h on Monad) reach it.
+ */
+export const SWEEP_MAX_PAGES = 8n
 
 type TransferLog = { args?: { from?: Address; to?: Address; value?: bigint }; transactionHash?: Hex | null; logIndex?: number | null; blockNumber?: bigint | null; blockTimestamp?: bigint | number | null }
 
@@ -423,6 +428,51 @@ export async function verifyCovers(src: CoverSource, now = Date.now()): Promise<
 }
 
 /**
+ * Moves the deposit cursor of each idle account (neither active nor armed: no engine runs its deposit look, as for a
+ * sleeve that was left) up to `block` less the deposit look's confirmation depth, reading the incoming USDC Transfers
+ * of (cursor, line] as the backfill reads them (HyperSync up to finalized, then RPC pages) and keeping the deposits and
+ * mints found. Without it such a cursor stays where the last look left it and sweepThrough never vouches the account
+ * through a later block (otto/mamoru#438: Monad sleeves left on 23-26 Nov). Only while no backfill job runs, so a tick
+ * never reads more RPC pages than the backfill alone; a cursor a deposit look moved meanwhile is left as the look set it.
+ * Never throws; what was read stays read (the cursor is where the reads reached).
+ */
+export async function catchUpIdle(src: CoverSource, block: bigint, pages = BACKFILL_PAGES_PER_TICK): Promise<void> {
+  if (src.overBudget() || src.job()) return
+  const line = block - secondsToBlocks(src.registry.chainId, DEPOSIT_CONFIRM_SECONDS)
+  const due: { a: CoverAccount; seen: NonNullable<AccountState['depositsSeen']> }[] = []
+  for (const a of src.accounts()) {
+    const { acc } = a
+    const cursor = cursorOf(acc)
+    if (acc.active || acc.armed || cursor === undefined || cursor >= line || !acc.flowCover?.verified || acc.flowCover.backfill || acc.flowCover.safe !== acc.ctx.address.toLowerCase()) continue
+    due.push({ a, seen: acc.depositsSeen! })
+  }
+  if (!due.length) return
+  const start = due.reduce((m, d) => (BigInt(d.seen.block) < m ? BigInt(d.seen.block) : m), line) + 1n
+  // The backfill's readers over a job of its own, never stored: the cursors are where it resumes.
+  const job: FlowBackfillJob = { from: start.toString(), to: line.toString(), next: start.toString(), accounts: [] }
+  const byUsdc = new Map<string, CoverAccount[]>()
+  for (const { a } of due) byUsdc.set(a.usdc.toLowerCase(), [...(byUsdc.get(a.usdc.toLowerCase()) ?? []), a])
+  const foundAt = new Date().toISOString()
+  try {
+    const wide = await wideTick(src, job, byUsdc, foundAt)
+    if (wide !== 'more') await rpcPages(src, job, byUsdc, foundAt, pages)
+  } catch (e) {
+    console.error('[flow-cover] idle catch-up failed', e instanceof Error ? e.message : String(e))
+  }
+  const reached = BigInt(job.next) - 1n
+  let moved = 0
+  for (const { a, seen } of due) {
+    if (a.acc.depositsSeen !== seen || reached <= BigInt(seen.block)) continue
+    a.acc.depositsSeen = { safe: seen.safe, block: reached.toString() }
+    moved++
+  }
+  if (moved) {
+    src.save()
+    console.log(`[flow-cover] idle catch-up: ${moved} Safe${moved === 1 ? '' : 's'} read through block ${reached}`)
+  }
+}
+
+/**
  * The block each covered account is vouched through: the snapshot's block when (cursor, block] holds no deposit or mint
  * (one topic-OR read for every such Safe, at most SWEEP_MAX_PAGES pages). An account with an arrival there, or whose
  * cursor is further behind, is not vouched this tick (the next look records the arrival once it is final).
@@ -475,6 +525,7 @@ export async function withCover<S extends Snapshot & { receipts?: AccountReceipt
   // Over the RPC budget nothing is read: no cover is vouched through this snapshot (partial until the budget is back).
   if (!src.overBudget()) {
     try {
+      await catchUpIdle(src, snapshot.block)
       await verifyCovers(src)
       through = await sweepThrough(src, snapshot.block)
     } catch (e) {

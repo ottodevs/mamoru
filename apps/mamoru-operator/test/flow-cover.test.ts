@@ -4,7 +4,7 @@ import { baseRegistry } from '@mamoru/registry'
 import { secondsToBlocks } from '@mamoru/domain'
 import type { AccountState, StoredOp } from '../src/state.ts'
 import { DEPOSITS_KEPT, type DepositRow } from '../src/deposits.ts'
-import { BACKFILL_HYPERSYNC_PAGES, BACKFILL_MARGIN_BLOCKS, BACKFILL_MARGIN_SECONDS, BACKFILL_MAX_PAGES, BACKFILL_MIN_PAGE_BLOCKS, backfillTick, hypersyncTransfers, transferOf, VERIFY_PER_TICK, verifyCovers, coverAfterLook, coverWire, mergeMints, mintsOf, planBackfill, sweepThrough, withCover, type CoverSource, type FlowBackfillJob } from '../src/flow-cover.ts'
+import { BACKFILL_HYPERSYNC_PAGES, BACKFILL_MARGIN_BLOCKS, BACKFILL_MARGIN_SECONDS, BACKFILL_MAX_PAGES, BACKFILL_MIN_PAGE_BLOCKS, backfillTick, catchUpIdle, hypersyncTransfers, transferOf, VERIFY_PER_TICK, verifyCovers, coverAfterLook, coverWire, mergeMints, mintsOf, planBackfill, sweepThrough, withCover, type CoverSource, type FlowBackfillJob } from '../src/flow-cover.ts'
 import type { Snapshot } from '../src/snapshot.ts'
 import { MinuteLimiter } from '../src/hypersync.ts'
 import { encodeAbiParameters, encodeEventTopics, parseAbiItem } from 'viem'
@@ -324,13 +324,16 @@ describe('hypersyncTransfers', () => {
 
 describe('through', () => {
   test('the snapshot block when (cursor, block] holds no deposit or mint; not with an arrival there, nor a cursor too far behind', async () => {
-    const quiet = acct('q', SAFE, { depositsSeen: { safe: SAFE, block: '9900' }, flowCover: { safe: SAFE, fromBlock: '1', verified: true } })
-    const busy = acct('b', SAFE2, { depositsSeen: { safe: SAFE2, block: '9950' }, flowCover: { safe: SAFE2, fromBlock: '1', verified: true } })
+    const quiet = acct('q', SAFE, { depositsSeen: { safe: SAFE, block: '99900' }, flowCover: { safe: SAFE, fromBlock: '1', verified: true } })
+    const busy = acct('b', SAFE2, { depositsSeen: { safe: SAFE2, block: '99950' }, flowCover: { safe: SAFE2, fromBlock: '1', verified: true } })
     const far = acct('f', '0x00000000000000000000000000000000000000b3' as Address, { depositsSeen: { safe: '0x00000000000000000000000000000000000000b3', block: '1' }, flowCover: { safe: '0x00000000000000000000000000000000000000b3', fromBlock: '1', verified: true } })
-    const { src, calls } = source([quiet, busy, far], [log(WALLET, SAFE, 5_000_000n, 9_800n), log(WALLET, SAFE2, 5_000_000n, 9_990n)])
-    const t = await sweepThrough(src, 10_000n)
-    expect([...t]).toEqual([['q', 10_000n]])
-    expect(calls.map((c) => [c.safes.length, c.from, c.to])).toEqual([[2, 9_901n, 10_000n]])
+    const { src, calls } = source([quiet, busy, far], [log(WALLET, SAFE, 5_000_000n, 99_800n), log(WALLET, SAFE2, 5_000_000n, 99_990n)])
+    const t = await sweepThrough(src, 100_000n)
+    expect([...t]).toEqual([['q', 100_000n]])
+    expect(calls.map((c) => [c.safes.length, c.from, c.to])).toEqual([[2, 99_901n, 100_000n]])
+    // An active account's cursor 12,000 blocks behind (Base: its 30-minute look plus 10 minutes of confirmation) is reached.
+    const lagging = acct('l', SAFE, { active: true, depositsSeen: { safe: SAFE, block: '88000' }, flowCover: { safe: SAFE, fromBlock: '1', verified: true } })
+    expect([...(await sweepThrough(source([lagging], []).src, 100_000n))]).toEqual([['l', 100_000n]])
   })
 
   test('withCover puts the cover on the receipts entry, adding one for an account with none, with the flows as the state holds them now', async () => {
@@ -344,6 +347,62 @@ describe('through', () => {
       { safe: SAFE, days: [], flows: [{ id: 'in:0xd900:0', t: Date.parse('2026-11-10T10:00:00.000Z') / 1000, kind: 'in', usdc: '1000000' }], cover: { from: 5, through: 1000, open: [], mints: [] } },
       { safe: SAFE2, days: [], cover: { from: 6, through: 1000, open: [], mints: [] } },
     ])
+  })
+})
+
+describe('idle catch-up (left sleeves)', () => {
+  const S3 = '0x00000000000000000000000000000000000000b3' as Address
+  const S4 = '0x00000000000000000000000000000000000000b4' as Address
+  const covered = (safe: Address, cursor: string, o: Partial<AccountState> = {}) => acct(safe.slice(-2), safe, { depositsSeen: { safe, block: cursor }, flowCover: { safe, fromBlock: '1', verified: true }, ...o })
+
+  test('an idle Safe is read on to the confirmation line in RPC pages, its rows kept, then vouched through the snapshot block; active, armed and unproven ones are not read', async () => {
+    const left = covered(SAFE, '10000')
+    const live = covered(SAFE2, '10000', { active: true })
+    const armed = covered(S3, '10000', { armed: {} as AccountState['armed'] })
+    const unproven = acct('u', S4, { depositsSeen: { safe: S4, block: '10000' }, flowCover: { safe: S4, fromBlock: '1' } })
+    const { src, calls } = source([left, live, armed, unproven], [log(WALLET, SAFE, 5_000_000n, 20_000n), log(ZERO, SAFE, 7_000_000n, 30_000n), log(WALLET, SAFE, 9_000_000n, 48_000n)])
+    // Base: 3,000 blocks of confirmation (600 s at 200 ms), so the line is 47,000; 10 pages of 2,000 blocks a tick.
+    await catchUpIdle(src, 50_000n)
+    expect(calls.every((c) => c.safes.length === 1 && c.safes[0] === SAFE)).toBe(true)
+    expect(left.depositsSeen).toEqual({ safe: SAFE, block: '30000' })
+    expect(left.deposits?.map((d) => d.block)).toEqual(['20000'])
+    expect(left.flowMints?.map((m) => m.block)).toEqual(['30000'])
+    await catchUpIdle(src, 50_000n)
+    expect(left.depositsSeen).toEqual({ safe: SAFE, block: '47000' })
+    expect(left.deposits).toHaveLength(1) // 48,000 is above the line: the sweep sees it
+    for (const a of [live, armed, unproven]) expect(a.depositsSeen?.block).toBe('10000')
+    // The deposit above the line keeps it from being vouched; without it, the snapshot block is.
+    expect([...(await sweepThrough(src, 50_000n))]).toEqual([])
+    const quiet = covered(SAFE, '10000')
+    const q = source([quiet], [log(WALLET, SAFE, 5_000_000n, 20_000n)])
+    await catchUpIdle(q.src, 50_000n)
+    await catchUpIdle(q.src, 50_000n)
+    expect([...(await sweepThrough(q.src, 50_000n))]).toEqual([['b1', 50_000n]])
+  })
+
+  test('from HyperSync in one tick up to finalized; nothing while a backfill job runs or over the budget; a cursor a look moved meanwhile is kept', async () => {
+    const left = covered(SAFE, '1000000')
+    const w = wideSource([left], [log(WALLET, SAFE, 5_000_000n, 2_000_000n)], { finalized: 60_000_000n })
+    w.state.job = { from: '0', to: '1', next: '0', accounts: [] }
+    await catchUpIdle(w.src, 64_000_000n)
+    expect(left.depositsSeen?.block).toBe('1000000')
+    w.state.job = undefined
+    await catchUpIdle(source([left], [], { over: true }).src, 64_000_000n)
+    expect(left.depositsSeen?.block).toBe('1000000')
+    await catchUpIdle(w.src, 64_000_000n)
+    expect(w.wide[0]).toMatchObject({ from: 1_000_001n, to: 60_000_000n })
+    expect(left.deposits?.map((d) => d.block)).toEqual(['2000000'])
+    // Finalized reached; the RPC pages read on toward the line (63,997,000) from there.
+    expect(BigInt(left.depositsSeen!.block)).toBeGreaterThan(60_000_000n)
+    const raced = covered(SAFE2, '5000')
+    const r = source([raced], [])
+    const read = r.src.readLogs
+    r.src.readLogs = async (...args) => {
+      raced.depositsSeen = { safe: SAFE2, block: '7000' } // a deposit look moved it
+      return read(...args)
+    }
+    await catchUpIdle(r.src, 50_000n)
+    expect(raced.depositsSeen).toEqual({ safe: SAFE2, block: '7000' })
   })
 })
 
