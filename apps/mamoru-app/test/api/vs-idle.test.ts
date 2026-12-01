@@ -142,6 +142,9 @@ describe('loadVsIdle', () => {
     expect(v.netDeposited.status).toBe('partial')
     expect(v.breakdown).toEqual({ feesUsd: 5, priceMoveUsd: null, costsUsd: -0, mamoruFeeUsd: -0.2, netUsd: null })
     expect(v.series).toEqual([])
+    // otto/mamoru#481: Total value by day needs no baseline; its last point is the Total value shown.
+    expect(v.values.length).toBeGreaterThan(0)
+    expect(v.values.at(-1)!.usd).toBe(v.valueUsd!)
     expect(v.notCounted).toEqual(['flows'])
     expect(v.status).toBe('partial')
     expect(v.totalUsd).toBe(1010)
@@ -155,7 +158,7 @@ describe('loadVsIdle', () => {
 
   test('nothing read yet', async () => {
     const v = await loadVsIdle(seed(), 'u1', NOW)
-    expect(v).toMatchObject({ asOf: null, totalUsd: null, breakdown: null, series: [], pendingUsd: 0, since: null })
+    expect(v).toMatchObject({ asOf: null, totalUsd: null, breakdown: null, series: [], values: [], pendingUsd: 0, since: null })
   })
 })
 

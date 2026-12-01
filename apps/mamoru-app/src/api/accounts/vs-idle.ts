@@ -89,6 +89,12 @@ export type VsIdleView = {
    * `yieldUsd`, `costsUsd` (≤ 0) and `feeUsd` (≤ 0) are the rows up to that day; the price move is the residual.
    */
   series: SeriesPoint[]
+  /**
+   * otto/mamoru#481: Total value by day as the Portfolio shows it (net of that day's uncollected fees and of the Mamoru fee
+   * owed up to it), so its last point is `valueUsd`. It needs no baseline: the chart the top row draws while net
+   * deposited is not vouched yet. Gross closes (value-series) when the fee is unknown, as Total value then is.
+   */
+  values: { day: string; usd: number }[]
 }
 export type SeriesPoint = { day: string; netUsd: number; yieldUsd: number; costsUsd: number; feeUsd: number }
 
@@ -109,7 +115,7 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
   const { view, pending } = await loadValueSeriesDetail(db, userId, now)
   const complete = baselineComplete ?? isComplete(view.netDeposited)
   const last = view.points.at(-1)
-  const empty: VsIdleView = { asOf: view.asOf, totalUsd: last?.usd ?? null, netDeposited: view.netDeposited, since: view.points[0]?.day ?? null, breakdown: null, pendingUsd: last ? usd(toCents(BigInt(pending.get(last.day) ?? 0))) : 0, savingsUsd: SAVINGS_USD_UNTIL_TAGGED, pools: [], apr: { pct: null, reason: 'not-measured' }, apr24h: { pct: null, reason: 'not-measured' }, valueUsd: null, status: 'partial', notCounted: [], series: [] }
+  const empty: VsIdleView = { asOf: view.asOf, totalUsd: last?.usd ?? null, netDeposited: view.netDeposited, since: view.points[0]?.day ?? null, breakdown: null, pendingUsd: last ? usd(toCents(BigInt(pending.get(last.day) ?? 0))) : 0, savingsUsd: SAVINGS_USD_UNTIL_TAGGED, pools: [], apr: { pct: null, reason: 'not-measured' }, apr24h: { pct: null, reason: 'not-measured' }, valueUsd: null, status: 'partial', notCounted: [], series: [], values: [] }
   if (!last) return empty
   const notCounted = new Set<NotCounted>()
   // The value itself is stale or carries a chain forward (value-series `partial`): the figure is an estimate.
@@ -157,7 +163,7 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
   // A sleeve whose income cannot be read would leave its capital in the denominator with none of its income: not measured.
   empty.apr24h = earnedKnown ? await netApr24h(db, sleeves, last24) : { pct: null, reason: 'not-measured' }
   const status = (): 'complete' | 'partial' => (notCounted.size ? 'partial' : 'complete')
-  const out = { ...empty, notCounted: [...notCounted].sort(), status: status() }
+  const out = { ...empty, notCounted: [...notCounted].sort(), status: status(), values: view.points.map((p) => ({ day: p.day, usd: p.usd })) }
   if (!earnedKnown) return out
 
   const dayEnd = (day: string) => Date.parse(`${day}T00:00:00.000Z`) / 1000 + 86_400
@@ -168,7 +174,9 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
   const fee = feeAt(last.day)
   const fees = toCents(realized)
   const costs = toCents(gasUsdc)
-  const valueUsd = usd(cents(last.usd) - toCents(BigInt(pending.get(last.day) ?? 0)) - fee)
+  const valueAt = (day: string, total: number) => usd(cents(total) - toCents(BigInt(pending.get(day) ?? 0)) - feeAt(day))
+  const valueUsd = valueAt(last.day, last.usd)
+  out.values = view.points.map((p) => ({ day: p.day, usd: valueAt(p.day, p.usd) }))
   if (!complete) return { ...out, valueUsd, breakdown: { feesUsd: usd(fees), priceMoveUsd: null, costsUsd: usd(-costs), mamoruFeeUsd: usd(-fee), netUsd: null } }
   // Rows up to a day's end: the realized total less the income booked after that day (up to the read, as realized is
   // cut), the gas of the days up to it, the fee on the income up to it.
