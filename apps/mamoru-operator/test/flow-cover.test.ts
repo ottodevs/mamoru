@@ -422,9 +422,13 @@ describe('incremental sweep, over the budget too (#438 follow-up)', () => {
     expect([...(await sweepThrough(src, 100_000n))]).toEqual([['a', 100_000n]])
     expect(calls.map((c) => [c.from, c.to])).toEqual([[88_001n, 90_000n], [90_001n, 92_000n], [92_001n, 94_000n], [94_001n, 96_000n], [96_001n, 98_000n], [98_001n, 100_000n]])
     calls.length = 0
-    // Five minutes later on Base (1,500 blocks): one page, from 300 blocks (one minute) under the last head.
+    // Five minutes later on Base (1,500 blocks): from 3,000 blocks (the 10-minute finality depth) under the last head.
     expect([...(await sweepThrough(src, 101_500n))]).toEqual([['a', 101_500n]])
-    expect(calls.map((c) => [c.from, c.to])).toEqual([[99_701n, 101_500n]])
+    expect(calls.map((c) => [c.from, c.to])).toEqual([[97_001n, 99_000n], [99_001n, 101_000n], [101_001n, 101_500n]])
+    // A deposit a reorg put inside that depth is read.
+    logs.push(log(WALLET, SAFE, 5_000_000n, 99_500n))
+    expect([...(await sweepThrough(src, 101_600n))]).toEqual([])
+    logs.length = 0
     // A deposit in the new part: not vouched, and the next sweep reads from the cursor again.
     logs.push(log(WALLET, SAFE, 5_000_000n, 102_000n))
     expect([...(await sweepThrough(src, 103_000n))]).toEqual([])
@@ -459,7 +463,7 @@ describe('incremental sweep, over the budget too (#438 follow-up)', () => {
     calls.length = 0
     out = await withCover(snap(101_500n), src)
     expect(out.receipts.find((r) => r.safe === SAFE)?.cover?.through).toBe(101_500)
-    expect(calls.map((c) => [c.from, c.to])).toEqual([[99_701n, 101_500n]])
+    expect(calls.map((c) => [c.from, c.to])).toEqual([[97_001n, 99_000n], [99_001n, 101_000n], [101_001n, 101_500n]])
     // A tick far later than the pages allow: not vouched (partial), never a read past them.
     calls.length = 0
     out = await withCover(snap(101_500n + SWEEP_OVER_BUDGET_PAGES * 2_000n + 1_000n), src)
