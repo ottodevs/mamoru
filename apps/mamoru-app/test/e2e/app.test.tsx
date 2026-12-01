@@ -130,7 +130,7 @@ describe('routes', () => {
   test('funds present but not running: one Start button', async () => {
     const { text } = await renderRoute('/', fixtureSession, { ...fixtureFunding, active: false })
     expect(text).toContain('Mamoru is not running on this money yet.')
-    expect(text).toContain('Start')
+    expect(text).toContain('Needs your signature')
   })
   // otto/mamoru#135 review: a deposit never invalidates the operator's funding-poll cache (only an owner op
   // does), so a cached total of 0 can be stale. The Withdraw button must not disable off it — only "funding
@@ -461,9 +461,11 @@ describe('renewing the approval', () => {
     const validUntil = now + 12 * 86_400
     const { text, html } = await renderRoute('/', fixtureSession, running({ validUntil, renewDue: true, expired: false }))
     expect(html).toContain('data-testid="renew"')
+    // otto/mamoru#470: the band sits above everything: before the actions and Total value.
+    expect(html.indexOf('data-testid="renew"')).toBeLessThan(html.indexOf('>Add capital<'))
     expect(text).toContain(`Mamoru's approval ends on ${approvalDay(validUntil)}. Renew it so your money keeps working.`)
-    expect(text).toContain('One tap with your passkey. Nothing is moved.')
-    expect(text).toContain('Renew approval')
+    expect(text).toContain('One tap with your passkey. Nothing moves.')
+    expect(text).toContain('Sign')
   })
 
   test('once it has ended the account says what that means for the money', async () => {
@@ -533,11 +535,11 @@ describe('renewing the approval', () => {
     const { text, html } = await renderRoute('/', fixtureSession, running({ validUntil: now + 200 * 86_400, renewDue: false, expired: false, missing: 4 }))
     expect(html).toContain('data-testid="renew"')
     expect(text).toContain('Mamoru is missing part of its approval: in some pools it cannot re-range or collect fees until you add it.')
-    expect(text).toContain('One tap with your passkey. Nothing is moved.')
+    expect(text).toContain('One tap with your passkey. Nothing moves.')
     expect(text).not.toContain('Renew approval')
     // When the renewal is due as well, the renewal is what is asked first.
     const both = await renderRoute('/', fixtureSession, running({ validUntil: now + 12 * 86_400, renewDue: true, expired: false, missing: 4 }))
-    expect(both.text).toContain('Renew approval')
+    expect(both.text).toContain('Sign')
   })
 
   test('the row comes back for the next approval once one lands: a renewal changes the end date, an extension what is missing', () => {
@@ -551,11 +553,11 @@ describe('renewing the approval', () => {
     const year = { validUntil: now + 300 * 86_400, renewDue: false, expired: false }
     const soon = await renderRoute('/', fixtureSession, running({ ...year, usage: { action: 'collect', pool: 'pool:USDC/cbBTC/500', usedBps: 8_000, spent: false } }))
     expect(soon.text).toContain('Mamoru has used most of what this approval allows for collecting fees in USDC / cbBTC. Renew it now so that does not stop.')
-    expect(soon.text).toContain('Renew approval')
-    expect(soon.text).toContain('One tap with your passkey. Nothing is moved.')
+    expect(soon.text).toContain('Sign')
+    expect(soon.text).toContain('One tap with your passkey. Nothing moves.')
     const spent = await renderRoute('/', fixtureSession, running({ ...year, missing: 4, usage: { action: 'rerange', pool: 'pool:WETH/USDC/3000', usedBps: 10_000, spent: true } }))
     expect(spent.text).toContain('Mamoru has used all that this approval allows for re-ranging in USDC / WETH, so it has stopped doing that. Renew it to start again.')
-    expect(spent.text).toContain('Renew approval')
+    expect(spent.text).toContain('Sign')
     // Spent outranks a renewal that is merely due; an approval that ended outranks both.
     expect(approvalTitle({ ...year, renewDue: true, usage: { action: 'enter', pool: null, usedBps: 10_000, spent: true } })).toBe('Mamoru has used all that this approval allows for adding money in its pools, so it has stopped doing that. Renew it to start again.')
     expect(approvalTitle({ ...year, expired: true, usage: { action: 'enter', pool: null, usedBps: 10_000, spent: true } })).toContain('approval has ended')
@@ -567,7 +569,7 @@ describe('renewing the approval', () => {
     const year = { validUntil: now + 300 * 86_400, renewDue: false, expired: false }
     const up = await renderRoute('/', fixtureSession, running({ ...year, upgrade: true }))
     expect(up.text).toContain('it would trade only near the market price, and only the positions it opened')
-    expect(up.text).toContain('Renew approval')
+    expect(up.text).toContain('Sign')
     expect(approvalTitle({ ...year, renewDue: true, upgrade: true })).toContain('approval ends on')
     // otto/mamoru#212: a raised cap is offered as a renewal, with both figures.
     const raised = { ...year, capRaise: { capUsdc: '5000000000', signedUsdc: '1000000000' } }

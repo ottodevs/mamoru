@@ -22,6 +22,7 @@ import { detailHead, MoveDetail, OpDetail, Sheet } from '../components/activity-
 import { parseUsdc, useOwnerAction } from '../lib/owner-flow.ts'
 import { bridgeStuck, chainLabel, pairLabel, poolAddress, poolTokens, positionAmounts, progressLine, vaultAddress } from '../lib/positions.ts'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
+import { SignBanner, signBannerCopy, type BannerPos } from '../components/sign-banner.tsx'
 import { DAY_S, idleReason, monthlyRate, MONTH_S, positionRates, sourceName, unratedLabels, workedRate, type AccountRate, type PositionRate } from '../lib/rates.ts'
 import { acceptancePayload, detectLocale, transferConfirmDisabled, waitLabel, withdrawAnywayLabel, type Locale } from '../lib/price-divergence.ts'
 import { localTime } from '../lib/time.ts'
@@ -156,7 +157,7 @@ export const homeCopy = {
   confirm: 'Confirm with passkey',
   renewSoon: (day: string) => `Mamoru's approval ends on ${day}. Renew it so your money keeps working.`,
   renewEnded: 'Mamoru\'s approval has ended. Your money is where it was, but Mamoru cannot manage it until you renew.',
-  renewNote: 'One tap with your passkey. Nothing is moved.',
+  renewNote: signBannerCopy.nothingMoves,
   renew: 'Renew approval',
   renewAskTitle: "Renew Mamoru's approval",
   extendTitle: 'Mamoru is missing part of its approval: in some pools it cannot re-range or collect fees until you add it.',
@@ -517,8 +518,8 @@ function holdsApply(p: { chainId?: number }, homeChain: number): boolean {
  * venue's link; amount (token split for pools, savings for the vault), share, the owner's APR 30d and Earned. Mobile keeps
  * the bucket with an (i), the marks, the amount, the savings and the APR.
  *
- * Notices that need the owner's signature are never passed here: they are the "Needs your signature" banner's
- * (otto/mamoru#470). TODO(#470): until that banner lands they stay above the panels, where Home renders them today.
+ * Notices that need the owner's signature are never passed here: they are the "Needs your signature" band above
+ * everything (otto/mamoru#470, SignBanner).
  */
 export function Working({ f, s, apy, price = null, onStop, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, transfers = [], notes = [] }: { f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStop: (() => void) | null; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
   const n = f.positions.length
@@ -1195,9 +1196,10 @@ export function OverCapRow({ over, onWithdraw }: { over: OverCap; onWithdraw: ()
   )
 }
 
-/** The day an approval ends, as the owner's device writes dates. */
+/** The day an approval ends, as the v20 band writes it: "6 Dec"; the year only when it is not this one. */
 export function approvalDay(validUntil: number): string {
-  return new Date(validUntil * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' })
+  const d = new Date(validUntil * 1000)
+  return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', ...(d.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}) })
 }
 
 /**
@@ -1265,19 +1267,30 @@ export function approvalTitle(approval: NonNullable<FundingView['approval']>): s
  * one tap adds them. The renewal, when due, goes first. The row only says so; the approval itself is reviewed and
  * signed in the approval dialog, the same one Home opens on its own when a renewal is due (#176).
  */
-export function ApprovalRow({ approval, onOpen }: { approval: NonNullable<FundingView['approval']>; onOpen: () => void }) {
+export function ApprovalRow({ approval, onOpen, pos = null }: { approval: NonNullable<FundingView['approval']>; onOpen: () => void; /** otto/mamoru#470: its place among the signatures waiting. */ pos?: BannerPos | null }) {
   const monad = approval.upgrade === true && isMultichainTarget(approval.upgradePolicy) && !isVaultMove(approval) && !approval.renewDue && !approval.expired && !approval.usage && !approval.paused
-  return (
-    <section className="card flex flex-wrap items-center justify-between gap-3" data-testid="renew" role="status">
-      <span className="max-w-[40rem]">
-        <span className="title">{approvalTitle(approval)}</span>
-        <span className="sub">{monad ? homeCopy.upgradeMonadNote : homeCopy.renewNote}</span>
-      </span>
-      <button type="button" className="act" onClick={onOpen}>
-        {monad ? homeCopy.upgradeMonad : approval.renewDue || approval.usage || approval.upgrade || approval.expired || (approval.capRaise && !(approval.missing ?? 0)) ? homeCopy.renew : homeCopy.extend}
-      </button>
-    </section>
-  )
+  // otto/mamoru#470: the NEEDS YOUR SIGNATURE band; SIGN opens today's dialog for the case (the Monad one shows what changes).
+  return <SignBanner testid="renew" sentence={approvalTitle(approval)} sub={monad ? homeCopy.upgradeMonadNote : homeCopy.renewNote} onSign={onOpen} pos={pos} />
+}
+
+/**
+ * otto/mamoru#470: the signatures waiting, most urgent first: an approval that has stopped Mamoru (guardian pause, ended,
+ * a grant spent), Start, the rest of Start's one approval (Ethereum), an approval running out (due, a grant near its
+ * end), Leave Monad, then an approval that changes the mix (Monad, vault, new limits, a cap raise, missing grants).
+ */
+export type SignCase = 'approval' | 'start' | 'one' | 'leave'
+export function signCases(c: { approval: NonNullable<FundingView['approval']> | null; start: boolean; one: boolean; leave: boolean }): SignCase[] {
+  const a = c.approval
+  const stopped = !!a && (!!a.paused || !!a.expired || !!a.usage?.spent)
+  const soon = !!a && !stopped && (!!a.renewDue || !!a.usage)
+  const out: SignCase[] = []
+  if (stopped) out.push('approval')
+  if (c.start) out.push('start')
+  if (c.one) out.push('one')
+  if (soon) out.push('approval')
+  if (c.leave) out.push('leave')
+  if (a && !stopped && !soon) out.push('approval')
+  return out
 }
 
 /** The dialog's title and one sentence under it, in the same order of precedence as the row's title. */
@@ -1433,7 +1446,7 @@ export function ActivateScope({ summary }: { summary: string[] }) {
   )
 }
 
-function StartRow({ accountKey, funded, one }: { accountKey: string; funded: boolean; one: OneApproval }) {
+function StartRow({ accountKey, funded, one, pos = null }: { accountKey: string; funded: boolean; one: OneApproval; pos?: BannerPos | null }) {
   // otto/mamoru#311: when the operator offers the Ethereum part, Start is the one approval for Base and Ethereum (with
   // nothing there, its prepare answers SIBLING_NOTHING and the approval is Base alone). Reviews of #243 (GPT-6 P1, r1-r2):
   // - Start waits until the offer is known: an answer, or a 404 (an operator without Ethereum offers nothing). Any other
@@ -1444,32 +1457,38 @@ function StartRow({ accountKey, funded, one }: { accountKey: string; funded: boo
   const known = sibling.data !== undefined || (sibling.error instanceof ApiRequestError && sibling.error.status === 404)
   const [tapped, setTapped] = useState<'one' | 'plain' | null>(null)
   const mode = tapped ?? (one.parts || one.busy ? 'one' : !known ? null : sibling.data?.offered ? 'one' : 'plain')
-  if (mode === 'one') return <OneApprovalStart flow={one} title={funded ? homeCopy.notRunning : homeCopy.armFirst} startLabel={funded ? homeCopy.start : 'Approve'} />
-  return <PlainStartRow accountKey={accountKey} funded={funded} waiting={mode === null} onTap={() => setTapped('plain')} />
+  if (mode === 'one') return <OneApprovalStart flow={one} title={funded ? homeCopy.notRunning : homeCopy.armFirst} startLabel={funded ? homeCopy.start : 'Approve'} pos={pos} />
+  return <PlainStartRow accountKey={accountKey} funded={funded} waiting={mode === null} onTap={() => setTapped('plain')} pos={pos} />
 }
 
-function PlainStartRow({ accountKey, funded, waiting = false, onTap }: { accountKey: string; funded: boolean; waiting?: boolean; onTap?: () => void }) {
+function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos = null }: { accountKey: string; funded: boolean; waiting?: boolean; onTap?: () => void; pos?: BannerPos | null }) {
   const flow = useOwnerAction(accountKey, 'activate')
   const tap = () => {
     onTap?.()
     void (flow.prepared ? flow.approve() : flow.prepare())
   }
   if (flow.result) return null
+  // otto/mamoru#470: the NEEDS YOUR SIGNATURE band. SIGN prepares and shows what the signature does, the next SIGN asks the passkey.
   return (
-    <section className="card flex flex-wrap items-center justify-between gap-3" data-testid="start">
-      <span>
-        <span className="title">{funded ? homeCopy.notRunning : homeCopy.armFirst}</span>
-        {flow.prepared ? (
-          <span className="mt-1 block text-[0.95rem]" data-testid="sign-scope">
-            <ActivateScope summary={flow.prepared.tx.summary} />
-          </span>
-        ) : null}
-        {flow.error ? <span className="err mt-1 block">{flow.error}</span> : null}
-      </span>
-      <button type="button" className="act" onClick={tap} disabled={flow.busy !== null || waiting}>
-        {flow.busy === 'signing' ? 'Waiting for passkey' : flow.busy === 'preparing' || waiting ? 'Preparing' : flow.prepared ? homeCopy.confirm : funded ? homeCopy.start : 'Approve'}
-      </button>
-    </section>
+    <SignBanner
+      testid="start"
+      sentence={funded ? homeCopy.notRunning : homeCopy.armFirst}
+      sub={signBannerCopy.oneTap}
+      onSign={tap}
+      busy={flow.busy === 'signing' ? 'Waiting for passkey' : flow.busy === 'preparing' || waiting ? 'Preparing' : null}
+      pos={pos}
+    >
+      {flow.prepared || flow.error ? (
+        <>
+          {flow.prepared ? (
+            <span className="block" data-testid="sign-scope">
+              <ActivateScope summary={flow.prepared.tx.summary} />
+            </span>
+          ) : null}
+          {flow.error ? <span className="err mt-1 block">{flow.error}</span> : null}
+        </>
+      ) : null}
+    </SignBanner>
   )
 }
 
@@ -1648,8 +1667,8 @@ export function HomeView({ accountKey }: { accountKey: string }) {
   })
 
   // otto/mamoru#469 (spec section 5): engine notes that need no signature sit inside Working capital, under its status line.
-  // Signature notices (Start, renewals, Leave Monad, money on another network) are not among them: they belong to the
-  // "Needs your signature" banner (otto/mamoru#470) and stay where Home renders them until it lands.
+  // Signature notices (Start, renewals, Leave Monad) are not among them: they are the "Needs your signature" band above
+  // everything (otto/mamoru#470).
   const workingShown = !!f && !noPositions
   const transfers = (f?.money?.inFlight ?? []).filter((t) => t.stage !== 'failed')
   const readingNotes =
@@ -1682,6 +1701,21 @@ export function HomeView({ accountKey }: { accountKey: string }) {
       </button>
     </section>
   ) : null
+  // otto/mamoru#470: one signature at a time in the band above everything, the most urgent first.
+  const approvalAsk = !!f && !over && !below && f.active && !!f.approval && approvalOpen && (f.approval.renewDue || (f.approval.missing ?? 0) > 0 || !!f.approval.usage || !!f.approval.upgrade || !!f.approval.capRaise) && !renewing && !leaveRenews
+  const leaveAsk = !!f && !!monadSleeve && !!baseAddress && !!leave
+  const cases = f ? signCases({ approval: approvalAsk ? f.approval! : null, start: canStart, one: !canStart && oneOpen, leave: leaveAsk }) : []
+  const signFirst = cases[0] ?? null
+  const signPos = { i: 1, n: cases.length }
+  const signBanner = !f ? null : signFirst === 'approval' ? (
+    <ApprovalRow key={approvalRowKey(f.approval!)} approval={f.approval!} onOpen={openApproval} pos={signPos} />
+  ) : signFirst === 'start' ? (
+    <StartRow accountKey={accountKey} funded={hasMoney(f)} one={one} pos={signPos} />
+  ) : signFirst === 'one' ? (
+    <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} pos={signPos} />
+  ) : signFirst === 'leave' ? (
+    <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve!.accountKey} home={baseAddress!} view={leave} pos={signPos} />
+  ) : null
 
   return (
     <main className="page home enter has-tab-bar">
@@ -1694,6 +1728,7 @@ export function HomeView({ accountKey }: { accountKey: string }) {
         </div>
         <LiveSync chain={fromChain} updatedAt={funding.dataUpdatedAt} intervalMs={fundingInterval(funding.data, inFlight, FUNDING_IDLE_MS)} fetching={funding.isFetching} down={liveDown} note={manual.note} onRefresh={() => void manual.run()} />
       </header>
+      {signBanner}
       <Balance
         s={s}
         vsIdle={vsIdle.isError || past ? null : (vsIdle.data ?? null)}
@@ -1718,18 +1753,10 @@ export function HomeView({ accountKey }: { accountKey: string }) {
         )
       ) : (
         <>
-          {/* otto/mamoru#469: the limit and the minimum are notes inside Working capital (capNotes). otto/mamoru#135: Start
-              stays offered beside them; its prepare reads the chain and refuses an account still over the cap or below the
-              minimum, with the real reason (the poll can be 15-60 s behind a deposit or a withdrawal). */}
-          {canStart ? (
-            <StartRow accountKey={accountKey} funded={hasMoney(f)} one={one} />
-          ) : !over && !below && f.active && f.approval && approvalOpen && (f.approval.renewDue || (f.approval.missing ?? 0) > 0 || f.approval.usage || f.approval.upgrade || f.approval.capRaise) && !renewing && !leaveRenews ? (
-            <ApprovalRow key={approvalRowKey(f.approval)} approval={f.approval} onOpen={openApproval} />
-          ) : null}
-          {monadSleeve && baseAddress ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} /> : null}
-          {/* otto/mamoru#311: Base is approved and the account is starting, so Start's row is gone; the one approval stays
-              on screen for its Ethereum part, and says when it is done. */}
-          {!canStart && (oneOpen || one.finished) ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
+          {/* The open Leave Monad screen stays mounted while another signature holds the band. */}
+          {monadSleeve && baseAddress && signFirst !== 'leave' ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} pos={null} /> : null}
+          {/* otto/mamoru#311: the one approval says when it is done; that needs no signature, so it stays a card here. */}
+          {!canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
           {/* otto/mamoru#263: the move to the mix with Monad, step by step, while it runs and for a day after. */}
           {noPositions ? capNotes : <Working f={whole!.f} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} notes={[...(readingNotes ? [readingNotes] : []), ...(capNotes ? [capNotes] : [])]} onStop={!fromChain && (f.active || whole!.f.positions.length > 0) ? () => setDialog('stop') : null} onStart={canRestart ? start : null} />}
           <Idle f={whole!.f} s={whole!.s} home={s as Split} />

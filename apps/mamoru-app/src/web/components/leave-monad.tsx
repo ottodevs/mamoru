@@ -2,6 +2,7 @@ import type { WhatsNew } from '@mamoru/domain'
 import { useRef, useState } from 'react'
 import { leaveMonadCopy, leaveSteps, useLeaveMonad, type LeaveStep } from '../lib/leave-monad.ts'
 import { Modal } from './ui.tsx'
+import { SignBanner, type BannerPos } from './sign-banner.tsx'
 
 /**
  * otto/mamoru#428 (spec 014, copy C1-C3): the Home card that offers to bring the Monad funds to Base, and the one
@@ -9,7 +10,7 @@ import { Modal } from './ui.tsx'
  * step, Monad first. Nothing here is decided by the app: the steps and their lines are the operator's, and the Worker
  * checks each transaction against the chain before it can be signed.
  */
-export function LeaveMonadCard({ baseKey, monadKey, home, view }: { baseKey: string; monadKey: string; home: string; view: WhatsNew | null }) {
+export function LeaveMonadCard({ baseKey, monadKey, home, view, pos = null }: { baseKey: string; monadKey: string; home: string; view: WhatsNew | null; /** otto/mamoru#470: where it stands among the signatures waiting; null: another one is shown, only the open screen stays. */ pos?: BannerPos | null }) {
   const [open, setOpen] = useState(false)
   // Once the last step is on chain the operator stops offering the view: the open screen keeps the last one, every
   // step done, so it can say so instead of vanishing under the owner.
@@ -18,22 +19,14 @@ export function LeaveMonadCard({ baseKey, monadKey, home, view }: { baseKey: str
   const shown = view ?? (open ? last.current : null)
   const steps = (leaveSteps(shown) ?? []).map((s) => (view ? s : { ...s, done: true }))
   if (!shown || !steps.length) return null
-  return <LeaveMonadFlow baseKey={baseKey} monadKey={monadKey} home={home} view={shown} steps={steps} open={open} setOpen={setOpen} />
+  return <LeaveMonadFlow baseKey={baseKey} monadKey={monadKey} home={home} view={shown} steps={steps} open={open} setOpen={setOpen} pos={view ? pos : null} />
 }
 
-export function LeaveMonadFlow({ baseKey, monadKey, home, view, steps, open, setOpen }: { baseKey: string; monadKey: string; home: string; view: WhatsNew; steps: LeaveStep[]; open: boolean; setOpen: (v: boolean) => void }) {
+export function LeaveMonadFlow({ baseKey, monadKey, home, view, steps, open, setOpen, pos = { i: 1, n: 1 } }: { baseKey: string; monadKey: string; home: string; view: WhatsNew; steps: LeaveStep[]; open: boolean; setOpen: (v: boolean) => void; pos?: BannerPos | null }) {
   const flow = useLeaveMonad(baseKey, monadKey, home, steps, open)
   return (
     <>
-      <section className="card flex flex-wrap items-center justify-between gap-3" data-testid="leave-monad" role="status">
-        <span className="max-w-[40rem]">
-          <span className="title">{leaveMonadCopy.cardTitle}</span>
-          <span className="sub">{leaveMonadCopy.cardBody}</span>
-        </span>
-        <button type="button" className="act" onClick={() => setOpen(true)}>
-          {leaveMonadCopy.review}
-        </button>
-      </section>
+      {pos ? <SignBanner testid="leave-monad" sentence={leaveMonadCopy.cardTitle} sub={leaveMonadCopy.cardBody} onSign={() => setOpen(true)} pos={pos} /> : null}
       <Modal open={open} onClose={() => setOpen(false)} title={leaveMonadCopy.title}>
         <div className="grid gap-3" data-testid="leave-monad-screen">
           <ol className="m-0 grid gap-1 pl-5 text-[0.95rem]">

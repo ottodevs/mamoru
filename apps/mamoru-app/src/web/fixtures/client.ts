@@ -170,7 +170,27 @@ const monadState = {
     { opId: 'eng-m1-enter_mint', kind: 'enter', state: 'confirmed', pool: 'pool:WMON/USDC/3000', txHash: `0x${'5'.repeat(64)}`, updatedAt: new Date(Date.now() - 48 * 60_000).toISOString() },
   ] as OpView[],
 }
-const sleeveState = { sleeves: monadOn ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453), sleeveOf(MONAD_FIXTURE_KEY, 143)] : monadUpgrade ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453)] : null }
+// ?signtwo (dev only, otto/mamoru#470): two signatures waiting: the renewal (due in 10 days) and Leave Monad (its Base
+// step done), so the band says "1 of 2" with the renewal first.
+const signTwo = param('signtwo')
+const signTwoApproval = (): Partial<FundingView> => ({
+  active: true,
+  approval: {
+    ...dueApproval().approval!,
+    policyId: 'conservador-live-v8',
+    whatsNew: {
+      policy: 'base-v8',
+      points: ['Your USDC on Monad comes back to your Safe on Base, through Circle (about 15-20 minutes, no fee)', 'Mamoru stops working on Monad: no more money goes there'],
+      signatures: 2,
+      currentStep: 0,
+      steps: [
+        { chain: 'monad', kind: 'return-home', summary: ["Revoke the engine's session grants on your Safe on Monad: Mamoru stops working there", 'Send your USDC from your Safe on Monad to your Safe on Base'] },
+        { chain: 'base', kind: 'renew', summary: ['Mamoru stops sending money to Monad'], done: true },
+      ],
+    },
+  },
+})
+const sleeveState = { sleeves: monadOn || signTwo ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453), sleeveOf(MONAD_FIXTURE_KEY, 143)] : monadUpgrade ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453)] : null }
 const sessionNow = (): SessionView => (sleeveState.sleeves ? { ...fixtureSession, sleeves: sleeveState.sleeves } : fixtureSession)
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
@@ -254,7 +274,7 @@ const movedRange = (): OpView[] => {
   ] as OpView[]
 }
 const liveState = {
-  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (dashboardV7 ? placedV7() : placedThree()) : {}) } as FundingView,
+  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(signTwo ? signTwoApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (dashboardV7 ? placedV7() : placedThree()) : {}) } as FundingView,
   ops: (overcap
     ? [{ opId: 'own-1-activate', kind: 'activate', state: 'failed', code: 'DEPOSIT_OVER_CAP', amountUsdc: OVER_CAP_USDC, capUsdc: fixtureFunding.capUsdc, updatedAt: new Date().toISOString() }]
     : brais === 'v23'

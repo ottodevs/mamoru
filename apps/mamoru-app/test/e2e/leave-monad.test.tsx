@@ -74,7 +74,7 @@ describe('C1: the Home card', () => {
     expect(count(html, 'data-testid="leave-monad"')).toBe(1)
     expect(text).toContain('Bring your Monad funds to Base')
     expect(text).toContain('Mamoru has moved your Monad position to USDC. Approve to bring it to your Safe on Base and put it to work in USDC/cbBTC.')
-    expect(html).toMatch(/<button[^>]*class="act"[^>]*>Review<\/button>/)
+    expect(html).toMatch(/<button[^>]*class="sign-btn"[^>]*>Sign<\/button>/)
   })
 
   test('while its Base step is still to sign, the plain renewal row is not shown beside it: one screen for the move', async () => {
@@ -82,11 +82,12 @@ describe('C1: the Home card', () => {
     expect(html).not.toContain('data-testid="renew"')
   })
 
-  test('the Base step already done and the renewal due later: the renewal row is back, with the card for Monad', async () => {
+  test('the Base step already done and the renewal due later: the renewal comes first in the signature band, Monad second (otto/mamoru#470)', async () => {
     const done: WhatsNew = { ...two, currentStep: 0, steps: [two.steps[0]!, { ...two.steps[1]!, done: true }] }
-    const { html } = await home(running(done, { policyId: 'conservador-live-v8', upgrade: false, upgradePolicy: undefined, renewDue: true }))
-    expect(html).toContain('data-testid="leave-monad"')
+    const { html, text } = await home(running(done, { policyId: 'conservador-live-v8', upgrade: false, upgradePolicy: undefined, renewDue: true }))
     expect(html).toContain('data-testid="renew"')
+    expect(html).not.toContain('data-testid="leave-monad"')
+    expect(text).toContain('Needs your signature 1 of 2')
   })
 
   test('nothing new in the app without the offer: no view, the one-authorization view, a Base-only offer, or no Safe on Monad', async () => {
