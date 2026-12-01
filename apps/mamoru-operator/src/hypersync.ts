@@ -30,6 +30,9 @@ const MAX_NUM_LOGS = 20_000
 /** A refusal for rate without a time to wait: the rest of the free plan's minute. */
 const RATE_PAUSE_MS = 60_000
 
+const BLOCK_FIELDS = ['number', 'timestamp'] as const
+/** A whole number HyperSync gave as a number or a hex string; null otherwise. */
+const whole = (v: unknown): bigint | null => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : typeof v === 'string' && /^0x[0-9a-fA-F]+$/.test(v) ? BigInt(v) : null)
 const LOG_FIELDS = ['block_number', 'block_hash', 'transaction_hash', 'transaction_index', 'log_index', 'address', 'data', 'topic0', 'topic1', 'topic2', 'topic3', 'removed'] as const
 
 /**
@@ -194,6 +197,8 @@ export type HyperSyncRead = {
   /** The last block read in full (inclusive): `to`, or less when HyperSync's archive ends before it. Below `from`: none. */
   covered: bigint
   requests: number
+  /** With `blockTimes`: the time (unix seconds) of each block HyperSync answered for these logs. */
+  times?: Map<string, bigint>
 }
 
 /**
@@ -201,14 +206,16 @@ export type HyperSyncRead = {
  * exclusive: `to + 1` is sent). Pages follow `next_block`; reading stops where HyperSync's archive ends, and `covered`
  * says where that was. Throws a HyperSyncError on a refusal, a timeout, an answer it cannot read, a spent budget or
  * more than `maxPages` pages; a refusal for rate pauses the limiter. `onRequest` hears every request sent, `deadline`
- * bounds every request's wait.
+ * bounds every request's wait. `partial`: at `maxPages` pages, or with the minute's budget spent after a first page,
+ * the read stops instead of throwing, and `covered` says how far it got (a caller that goes on from there, as the
+ * flow-cover backfill does across ticks).
  */
 export async function hypersyncLogs(
   cfg: HyperSyncConfig,
   filter: Filter,
   from: bigint,
   to: bigint,
-  o: { deadline?: number; onRequest?: (page: number) => void; now?: () => number } = {},
+  o: { deadline?: number; onRequest?: (page: number) => void; now?: () => number; partial?: boolean; blockTimes?: boolean } = {},
 ): Promise<HyperSyncRead> {
   const selection = selectionOf(filter)
   if (!selection) throw new HyperSyncError('unsupported', 'this filter has no exact HyperSync selection')
@@ -217,12 +224,20 @@ export async function hypersyncLogs(
   const maxPages = cfg.maxPages ?? HYPERSYNC_MAX_PAGES
   const end = to + 1n
   const logs: RpcLog[] = []
+  const times = new Map<string, bigint>()
   let next = from
   let page = 0
   let lastArchive: bigint | null = null
   while (next < end) {
-    if (page >= maxPages) throw new HyperSyncError('answer', `HyperSync needs more than ${maxPages} pages for this range`)
-    if (!cfg.limiter.take(now())) throw new HyperSyncError('rate', 'HyperSync budget of this minute is spent')
+    if (page >= maxPages) {
+      if (o.partial) break
+      throw new HyperSyncError('answer', `HyperSync needs more than ${maxPages} pages for this range`)
+    }
+    if (!cfg.limiter.take(now())) {
+      // A partial read keeps what its earlier pages covered; the caller goes on from there later.
+      if (o.partial && page > 0) break
+      throw new HyperSyncError('rate', 'HyperSync budget of this minute is spent')
+    }
     const left = o.deadline === undefined ? Number.POSITIVE_INFINITY : o.deadline - now()
     const timeout = Math.min(cfg.requestMs ?? HYPERSYNC_REQUEST_MS, left)
     if (!(timeout > 0)) throw new HyperSyncError('timeout', 'no time left for HyperSync in this request')
@@ -230,7 +245,7 @@ export async function hypersyncLogs(
       from_block: Number(next),
       to_block: Number(end),
       logs: [selection],
-      field_selection: { log: LOG_FIELDS },
+      field_selection: o.blockTimes ? { log: LOG_FIELDS, block: BLOCK_FIELDS } : { log: LOG_FIELDS },
       max_num_logs: MAX_NUM_LOGS,
     }
     o.onRequest?.(page)
@@ -259,6 +274,13 @@ export async function hypersyncLogs(
       throw new HyperSyncError('answer', 'HyperSync answered no JSON')
     }
     for (const c of chunksOf(j)) {
+      // Block times are a help, never required: a block HyperSync did not date is dated by the caller.
+      if (o.blockTimes && Array.isArray(c.blocks))
+        for (const b of c.blocks) {
+          const n = whole(b?.number)
+          const t = whole(b?.timestamp)
+          if (n !== null && t !== null && t > 0n) times.set(n.toString(), t)
+        }
       // A chunk without logs leaves the table out; one with something else than a list there is no answer.
       if (c.logs === undefined || c.logs === null) continue
       if (!Array.isArray(c.logs)) throw new HyperSyncError('answer', 'HyperSync answered logs that are not a list')
@@ -289,7 +311,7 @@ export async function hypersyncLogs(
     const [x, y] = [BigInt(a.blockNumber), BigInt(b.blockNumber)]
     return x === y ? Number(BigInt(a.logIndex) - BigInt(b.logIndex)) : x < y ? -1 : 1
   })
-  return { logs: kept, covered, requests: page }
+  return { logs: kept, covered, requests: page, ...(o.blockTimes ? { times } : {}) }
 }
 
 /** The chunks of a HyperSync answer: a list of objects (or one object), anything else is no answer. */

@@ -4,8 +4,10 @@ import { baseRegistry } from '@mamoru/registry'
 import { secondsToBlocks } from '@mamoru/domain'
 import type { AccountState, StoredOp } from '../src/state.ts'
 import { DEPOSITS_KEPT, type DepositRow } from '../src/deposits.ts'
-import { BACKFILL_MARGIN_BLOCKS, BACKFILL_MARGIN_SECONDS, BACKFILL_MAX_PAGES, backfillTick, verifyCovers, coverAfterLook, coverWire, mergeMints, mintsOf, planBackfill, sweepThrough, withCover, type CoverSource, type FlowBackfillJob } from '../src/flow-cover.ts'
+import { BACKFILL_HYPERSYNC_PAGES, BACKFILL_MARGIN_BLOCKS, BACKFILL_MARGIN_SECONDS, BACKFILL_MAX_PAGES, BACKFILL_MIN_PAGE_BLOCKS, backfillTick, hypersyncTransfers, transferOf, VERIFY_PER_TICK, verifyCovers, coverAfterLook, coverWire, mergeMints, mintsOf, planBackfill, sweepThrough, withCover, type CoverSource, type FlowBackfillJob } from '../src/flow-cover.ts'
 import type { Snapshot } from '../src/snapshot.ts'
+import { MinuteLimiter } from '../src/hypersync.ts'
+import { encodeAbiParameters, encodeEventTopics, parseAbiItem } from 'viem'
 import type { AccountReceiptsWire } from '../src/yield-receipts.ts'
 
 // otto/mamoru#438: what the operator vouches of an account's flows.
@@ -106,7 +108,8 @@ describe('log backfill', () => {
     const b = acct('b', SAFE2, { depositsSeen: { safe: SAFE2, block: '4000' }, flowCover: { safe: SAFE2, fromBlock: '4500', backfill: true } })
     const { src, calls, state } = source([a, b], [log(WALLET, SAFE, 3_000_000n, 100n), log(ZERO, SAFE2, 4_000_000n, 3_000n), log(WALLET, SAFE2, 1_000n, 3_001n)])
     await backfillTick(src, 2)
-    expect(state.job).toEqual({ from: '0', to: '5000', next: '4000', accounts: [{ accountKey: 'a', safe: SAFE }, { accountKey: 'b', safe: SAFE2 }] })
+    // The second page could be twice as long, but the tick reads 2 pages' worth of blocks at most.
+    expect(state.job).toEqual({ from: '0', to: '5000', next: '4000', accounts: [{ accountKey: 'a', safe: SAFE }, { accountKey: 'b', safe: SAFE2 }], page: '4000' })
     expect(calls.map((c) => [c.safes.length, c.from, c.to])).toEqual([[2, 0n, 1999n], [2, 2000n, 3999n]])
     expect(a.deposits?.map((d) => d.block)).toEqual(['100'])
     expect(b.flowMints?.map((m) => m.block)).toEqual(['3000'])
@@ -143,6 +146,179 @@ describe('log backfill', () => {
     await backfillTick(src)
     expect(state.job).toBeUndefined()
     expect(a.flowCover).toEqual({ safe: SAFE, fromBlock: '50000', backfill: true })
+  })
+})
+
+/**
+ * The source above with HyperSync: each request reaches `reach` blocks (or the archive's end), `pages` per read as the
+ * backfill asks. `wideLogs` is what HyperSync serves (defaults to the chain's logs); `wideFail` makes it throw.
+ */
+function wideSource(accounts: AccountState[], logs: ReturnType<typeof log>[], o: { reach?: bigint; finalized?: bigint; wideLogs?: ReturnType<typeof log>[]; wideFail?: boolean; fail?: boolean } = {}) {
+  const base = source(accounts, logs, { fail: o.fail })
+  const wide: { from: bigint; to: bigint; pages: number; covered: bigint }[] = []
+  const timed: bigint[] = []
+  base.src.blockTime = async (b) => (timed.push(b), 1_762_000_000n + b)
+  base.src.finalized = async () => o.finalized ?? 1_000_000_000n
+  base.src.readWide = async (_u, safes, from, to, pages) => {
+    if (o.wideFail) throw new Error('HyperSync refused for rate')
+    const reach = from + (o.reach ?? 1_000_000_000n) * BigInt(pages) - 1n
+    const covered = reach < to ? reach : to
+    wide.push({ from, to, pages, covered })
+    const set = new Set(safes.map((s) => s.toLowerCase()))
+    // No block time on a HyperSync log: the row is dated by blockTime.
+    const served = (o.wideLogs ?? logs).filter((l) => set.has(l.args.to.toLowerCase()) && l.blockNumber >= from && l.blockNumber <= covered).map(({ blockTimestamp: _t, ...l }) => l)
+    return { logs: served, covered }
+  }
+  return { ...base, wide, timed }
+}
+
+describe('log backfill from HyperSync (#438 follow-up)', () => {
+  test('a 30-day job (8M blocks) is read in one tick: one HyperSync read, one 10-block RPC spot check, rows dated by block time', async () => {
+    const a = acct('a', SAFE, { depositsSeen: { safe: SAFE, block: '64662264' } })
+    const b = acct('b', SAFE2, { depositsSeen: { safe: SAFE2, block: '64000000' } })
+    const logs = [log(WALLET, SAFE, 3_000_000n, 57_000_000n), log(ZERO, SAFE2, 4_000_000n, 60_000_000n), log(WALLET, SAFE2, 2_000_000n, 64_000_000n)]
+    const { src, calls, state, wide, timed } = wideSource([a, b], logs)
+    await backfillTick(src)
+    expect(wide).toEqual([{ from: 56_662_265n, to: 64_662_264n, pages: BACKFILL_HYPERSYNC_PAGES, covered: 64_662_264n }])
+    // The RPC read only the last 10 blocks of HyperSync's part, to compare.
+    expect(calls.map((c) => [c.from, c.to])).toEqual([[64_662_255n, 64_662_264n]])
+    expect(state.job).toBeUndefined()
+    expect(a.deposits?.map((d) => [d.block, d.at])).toEqual([['57000000', new Date((1_762_000_000 + 57_000_000) * 1000).toISOString()]])
+    expect(b.flowMints?.map((m) => m.block)).toEqual(['60000000'])
+    expect(b.deposits?.map((d) => d.block)).toEqual(['64000000'])
+    expect(timed.sort()).toEqual([57_000_000n, 60_000_000n, 64_000_000n])
+    expect(a.flowCover).toEqual({ safe: SAFE, fromBlock: '56662265' })
+    expect(b.flowCover).toEqual({ safe: SAFE2, fromBlock: '56662265' })
+    // A second tick reads nothing again: no duplicate rows.
+    await backfillTick(src)
+    expect(a.deposits).toHaveLength(1)
+  })
+
+  test('the live job state resumes from its next (no page field): nothing before it is read again', async () => {
+    const a = acct('a', SAFE, { depositsSeen: { safe: SAFE, block: '64662264' } })
+    const { src, state, wide, calls } = wideSource([a], [log(WALLET, SAFE, 3_000_000n, 56_700_000n), log(WALLET, SAFE, 5_000_000n, 58_000_000n)])
+    // As on the Base operator at c72202a: 80,000 blocks read in RPC pages, the deposit at 56,700,000 kept already.
+    a.deposits = [{ txHash: `0x${(56_700_000n).toString(16).padStart(4, '0')}` as Hex, logIndex: 0, block: '56700000', amountUsdc: '3000000', from: WALLET as Hex, at: new Date((1_762_000_000 + 56_700_000) * 1000).toISOString() }]
+    state.job = { from: '56662265', to: '64662264', next: '56742265', accounts: [{ accountKey: 'a', safe: SAFE }] }
+    await backfillTick(src)
+    expect(wide.map((w) => w.from)).toEqual([56_742_265n])
+    expect(calls.every((c) => c.from >= 56_742_265n)).toBe(true)
+    expect(a.deposits?.map((d) => d.block)).toEqual(['56700000', '58000000'])
+    expect(state.job).toBeUndefined()
+    expect(a.flowCover).toEqual({ safe: SAFE, fromBlock: '56662265' })
+  })
+
+  test('HyperSync reaching only part of the range: the job moves to where it got, the RPC reads none of it, the next tick goes on', async () => {
+    const a = acct('a', SAFE, { depositsSeen: { safe: SAFE, block: '8000000' } })
+    const { src, state, wide, calls } = wideSource([a], [log(WALLET, SAFE, 3_000_000n, 2_500_000n)], { reach: 500_000n })
+    await backfillTick(src, 10)
+    const from = BigInt(state.job!.from)
+    expect(wide).toEqual([{ from, to: 8_000_000n, pages: BACKFILL_HYPERSYNC_PAGES, covered: from + 2_000_000n - 1n }])
+    expect(state.job?.next).toBe((from + 2_000_000n).toString())
+    expect(calls).toHaveLength(1) // the spot check only
+    // 8M blocks at 2M a tick: three more ticks.
+    await backfillTick(src, 10)
+    await backfillTick(src, 10)
+    expect(state.job).toBeDefined()
+    await backfillTick(src, 10)
+    expect(state.job).toBeUndefined()
+    expect(calls).toHaveLength(4)
+    expect(a.deposits?.map((d) => d.block)).toEqual(['2500000'])
+  })
+
+  test('above the finalized block the RPC pages read the rest in the same tick', async () => {
+    const a = acct('a', SAFE, { depositsSeen: { safe: SAFE, block: '1000000' } })
+    const { src, state, wide, calls } = wideSource([a], [log(WALLET, SAFE, 3_000_000n, 999_500n)], { finalized: 998_000n })
+    await backfillTick(src)
+    expect(wide[0]?.covered).toBe(998_000n)
+    expect(calls.map((c) => [c.from, c.to])).toEqual([[997_991n, 998_000n], [998_001n, 1_000_000n]])
+    expect(state.job).toBeUndefined()
+    expect(a.deposits?.map((d) => d.block)).toEqual(['999500'])
+  })
+
+  test('HyperSync failing, or differing from the RPC on its last blocks, sends the tick to the RPC pages', async () => {
+    const a = acct('a', SAFE, { depositsSeen: { safe: SAFE, block: '1000000' } })
+    const down = wideSource([a], [], { wideFail: true })
+    await backfillTick(down.src, 2)
+    expect(down.calls.map((c) => [c.from, c.to])).toEqual([[0n, 1_999n], [2_000n, 3_999n]])
+    // HyperSync misses a transfer the RPC has in the spot blocks: none of its read is used.
+    const b = acct('b', SAFE2, { depositsSeen: { safe: SAFE2, block: '1000000' } })
+    const lying = wideSource([b], [log(WALLET, SAFE2, 3_000_000n, 1_000_000n)], { wideLogs: [] })
+    await backfillTick(lying.src, 2)
+    expect(lying.state.job?.next).toBe('4000')
+    expect(lying.calls.map((c) => [c.from, c.to])).toEqual([[999_991n, 1_000_000n], [0n, 1_999n], [2_000n, 3_999n]])
+  })
+
+  test('rows HyperSync did not date are dated by RPC block reads only within the budget: over it, nothing is kept and the job stays', async () => {
+    const a = acct('a', SAFE, { depositsSeen: { safe: SAFE, block: '1000000' } })
+    const logs = [log(WALLET, SAFE, 3_000_000n, 100_000n), log(WALLET, SAFE, 3_000_000n, 200_000n)]
+    const w = wideSource([a], logs)
+    let reads = 0
+    w.src.blockTime = async (b) => (reads++, 1_762_000_000n + b)
+    w.src.overBudget = () => reads >= 1
+    await backfillTick(w.src)
+    expect(reads).toBe(1)
+    expect(a.deposits).toBeUndefined()
+    expect(w.state.job?.next).toBe(w.state.job?.from)
+    // Rows HyperSync dated cost no block read at all.
+    const b = acct('b', SAFE2, { depositsSeen: { safe: SAFE2, block: '1000000' } })
+    const dated = wideSource([b], [log(WALLET, SAFE2, 3_000_000n, 100_000n)])
+    dated.src.readWide = async (_u, _s, from, to) => ({ logs: [log(WALLET, SAFE2, 3_000_000n, 100_000n)], covered: to })
+    await backfillTick(dated.src)
+    expect(dated.timed).toEqual([])
+    expect(b.deposits?.map((d) => d.at)).toEqual([new Date((1_762_000_000 + 100_000) * 1000).toISOString()])
+  })
+
+  test('RPC pages adapt: a failed page halves the next one (kept on the job), answered pages grow back, never past the tick\'s blocks', async () => {
+    const a = acct('a', SAFE, { depositsSeen: { safe: SAFE, block: '1000000' } })
+    const failing = source([a], [], { fail: true })
+    await backfillTick(failing.src, 10)
+    expect(failing.state.job?.page).toBe('1000')
+    await backfillTick(failing.src, 10)
+    await backfillTick(failing.src, 10)
+    await backfillTick(failing.src, 10)
+    expect(failing.state.job?.page).toBe(BACKFILL_MIN_PAGE_BLOCKS.toString())
+    const ok = source([a], [])
+    ok.state.job = failing.state.job
+    await backfillTick(ok.src, 10)
+    expect(ok.calls.map((c) => c.to - c.from + 1n)).toEqual([250n, 500n, 1_000n, 2_000n, 4_000n, 8_000n, 4_250n])
+    expect(ok.state.job?.next).toBe('20000')
+    expect(ok.state.job?.page).toBe('20000')
+    ok.calls.length = 0
+    await backfillTick(ok.src, 10)
+    expect(ok.calls.map((c) => c.to - c.from + 1n)).toEqual([20_000n])
+  })
+})
+
+describe('hypersyncTransfers', () => {
+  const TRANSFER = parseAbiItem('event Transfer(address indexed from, address indexed to, uint256 value)')
+  const hs = (block: number, to: string, value: bigint, address: string = USDC) => {
+    const [t0, t1, t2] = encodeEventTopics({ abi: [TRANSFER], eventName: 'Transfer', args: { from: WALLET, to: to as Address } }) as string[]
+    return { address, data: encodeAbiParameters([{ type: 'uint256' }], [value]), block_number: block, block_hash: `0x${'b'.repeat(64)}`, transaction_hash: `0x${block.toString(16).padStart(64, '0')}`, transaction_index: 0, log_index: 3, topic0: t0, topic1: t1, topic2: t2, topic3: null }
+  }
+  test('asks USDC Transfers to the Safes (topic-OR), decodes them as the RPC reader does, and stops at its page cap', async () => {
+    const bodies: any[] = []
+    const fetch = async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body))
+      bodies.push(body)
+      const next = Math.min(body.to_block, body.from_block + 1_000_000)
+      const rows = [hs(1_500_000, SAFE, 7_000_000n), hs(2_500_000, SAFE2, 1n), hs(2_600_000, SAFE, 9n, '0x00000000000000000000000000000000000000ee')].filter((l) => l.block_number >= body.from_block && l.block_number < next)
+      // HyperSync dates the blocks of its logs (one as a hex string): no RPC block read for those rows.
+      const blocks = rows.map((l) => ({ number: l.block_number, timestamp: l.block_number === 1_500_000 ? '0x6900000a' : 1_762_000_000 + l.block_number }))
+      return Response.json({ data: [{ logs: rows, blocks }], archive_height: 100_000_000, next_block: next })
+    }
+    const pages: number[] = []
+    const read = hypersyncTransfers({ url: 'https://8453.hypersync.xyz', token: 'test-token-not-real', limiter: new MinuteLimiter(100), fetch }, (p) => pages.push(p))
+    const r = await read(USDC, [SAFE, SAFE2], 1_000_000n, 9_000_000n, 2)
+    expect(r.covered).toBe(2_999_999n)
+    expect(pages).toEqual([0, 1])
+    expect(bodies[0].logs[0].address).toEqual([USDC])
+    expect(bodies[0].logs[0].topics[1]).toEqual([])
+    expect(bodies[0].logs[0].topics[2]).toEqual([SAFE, SAFE2].map((s) => `0x${s.slice(2).padStart(64, '0')}`))
+    // The log of another contract is left out.
+    expect(r.logs.map((l) => [l.blockNumber, l.args?.to?.toLowerCase(), l.args?.value, l.logIndex, l.blockTimestamp])).toEqual([[1_500_000n, SAFE, 7_000_000n, 3, 0x6900000an], [2_500_000n, SAFE2, 1n, 3, 1_762_000_000n + 2_500_000n]])
+    expect(bodies[0].field_selection.block).toEqual(['number', 'timestamp'])
+    expect(transferOf({ address: USDC, topics: [`0x${'dd'.repeat(32)}`], data: '0x', blockNumber: '0x1', blockHash: '0x', transactionHash: '0x', transactionIndex: '0x0', logIndex: '0x0', removed: false })).toBeNull()
   })
 })
 
@@ -208,10 +384,10 @@ describe('verifyCovers: code and read limits', () => {
   })
 
   test('at most VERIFY_PER_TICK starts per tick, none over the budget', async () => {
-    const many = Array.from({ length: 7 }, (_, i) => acct(`k${i}`, `0x00000000000000000000000000000000000000${(0xc0 + i).toString(16)}` as Address, { flowCover: { safe: `0x00000000000000000000000000000000000000${(0xc0 + i).toString(16)}`, fromBlock: '500' } }))
+    const many = Array.from({ length: VERIFY_PER_TICK + 2 }, (_, i) => acct(`k${i}`, `0x0000000000000000000000000000000000000${(0x100 + i).toString(16)}` as Address, { flowCover: { safe: `0x0000000000000000000000000000000000000${(0x100 + i).toString(16)}`, fromBlock: '500' } }))
     await verifyCovers(source(many, [], { over: true }).src)
     expect(many.filter((a) => a.flowCover?.verified).length).toBe(0)
     await verifyCovers(source(many, []).src)
-    expect(many.filter((a) => a.flowCover?.verified).length).toBe(5)
+    expect(many.filter((a) => a.flowCover?.verified).length).toBe(VERIFY_PER_TICK)
   })
 })

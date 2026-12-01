@@ -16,6 +16,8 @@ const ALLOWED: Record<string, string> = {
   OWNER_LOG_PAGE_BLOCKS: 'RPC page size',
   LOG_CHUNK_BLOCKS: 'RPC page size',
   DEPOSIT_PAGE_BLOCKS: 'RPC page size',
+  BACKFILL_MIN_PAGE_BLOCKS: 'RPC page size',
+  BACKFILL_SPOT_BLOCKS: 'a count of blocks compared between two sources, not a duration',
   MONAD_HISTORY_STEP_BLOCKS: 'RPC page size (Monad only)',
   // How far back a search reads: RPC budget per look, sized per chain where it matters (#419 cuts RPC volume).
   OWNER_LOG_SEARCH_BLOCKS: 'search budget in blocks; later ops settle by Safe nonce',
