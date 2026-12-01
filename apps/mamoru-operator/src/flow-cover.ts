@@ -26,7 +26,7 @@
 import { decodeEventLog, encodeEventTopics, parseAbiItem, type Address, type Hex } from 'viem'
 import type { Registry } from '@mamoru/registry'
 import { secondsToBlocks } from '@mamoru/domain'
-import { DEPOSIT_CONFIRM_SECONDS, DEPOSIT_MIN_USDC, DEPOSIT_PAGE_BLOCKS, DEPOSITS_KEPT, depositsOf, mergeDeposits, type DepositRow } from './deposits.ts'
+import { DEPOSIT_CONFIRM_SECONDS, DEPOSIT_LOOK_BLOCKS, DEPOSIT_MIN_USDC, DEPOSIT_PAGE_BLOCKS, DEPOSITS_KEPT, depositsOf, mergeDeposits, type DepositRow } from './deposits.ts'
 import { accountFlows } from './flows.ts'
 import type { Snapshot } from './snapshot.ts'
 import type { AccountState, StoredOp } from './state.ts'
@@ -492,8 +492,9 @@ export async function sweepThrough(src: CoverSource, block: bigint): Promise<Map
     const start = group.reduce((m, d) => (d.cursor < m ? d.cursor : m), block) + 1n
     const logs: TransferLog[] = []
     try {
-      for (let from = start; from <= block; from += DEPOSIT_PAGE_BLOCKS) {
-        const to = from + DEPOSIT_PAGE_BLOCKS - 1n < block ? from + DEPOSIT_PAGE_BLOCKS - 1n : block
+      // otto/mamoru#456: requests of DEPOSIT_LOOK_BLOCKS (two at most), not SWEEP_MAX_PAGES pages: the same blocks.
+      for (let from = start; from <= block; from += DEPOSIT_LOOK_BLOCKS) {
+        const to = from + DEPOSIT_LOOK_BLOCKS - 1n < block ? from + DEPOSIT_LOOK_BLOCKS - 1n : block
         logs.push(...(await src.readLogs(group[0]!.a.usdc, group.map((d) => d.a.acc.ctx.address as Address), from, to)))
       }
     } catch (e) {

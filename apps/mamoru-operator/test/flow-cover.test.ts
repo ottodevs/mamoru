@@ -333,7 +333,13 @@ describe('through', () => {
     expect(calls.map((c) => [c.safes.length, c.from, c.to])).toEqual([[2, 99_901n, 100_000n]])
     // An active account's cursor 12,000 blocks behind (Base: its 30-minute look plus 10 minutes of confirmation) is reached.
     const lagging = acct('l', SAFE, { active: true, depositsSeen: { safe: SAFE, block: '88000' }, flowCover: { safe: SAFE, fromBlock: '1', verified: true } })
-    expect([...(await sweepThrough(source([lagging], []).src, 100_000n))]).toEqual([['l', 100_000n]])
+    const lag = source([lagging], [log(WALLET, SAFE, 5_000_000n, 88_000n)])
+    expect([...(await sweepThrough(lag.src, 100_000n))]).toEqual([['l', 100_000n]])
+    // otto/mamoru#456: in two requests of 10,000 blocks, not six pages of 2,000.
+    expect(lag.calls.map((c) => [c.from, c.to])).toEqual([[88_001n, 98_000n], [98_001n, 100_000n]])
+    // An arrival on the second request's blocks still keeps the account from being vouched.
+    const late = acct('l', SAFE, { active: true, depositsSeen: { safe: SAFE, block: '88000' }, flowCover: { safe: SAFE, fromBlock: '1', verified: true } })
+    expect([...(await sweepThrough(source([late], [log(WALLET, SAFE, 5_000_000n, 99_000n)]).src, 100_000n))]).toEqual([])
   })
 
   test('withCover puts the cover on the receipts entry, adding one for an account with none, with the flows as the state holds them now', async () => {
