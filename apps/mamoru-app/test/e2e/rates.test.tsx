@@ -487,6 +487,11 @@ describe('vs idle USDC with the value', () => {
     expect(part.html).toContain('value-chart')
     expect(part.text).toContain('17 NOV 19 NOV')
   })
+  test('a complete baseline never falls back to the Total value chart', () => {
+    const values = [{ day: '2026-11-18', usd: 983.4 }, { day: '2026-11-19', usd: 985.31 }]
+    const one = render(<Balance s={s} vsIdle={vsIdle({ series: series.slice(-1), values })} {...noop} />)
+    expect(one.html).not.toContain('value-chart')
+  })
   test('valueRows: the period is the last n days plus the day before; one point is no chart', () => {
     const values = Array.from({ length: 40 }, (_, i) => ({ day: `d${i}`, usd: i }))
     expect(valueRows({ values }, 'ALL')!.length).toBe(40)
