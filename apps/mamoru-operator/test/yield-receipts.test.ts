@@ -5,7 +5,7 @@ import { livePool } from '../src/chain.ts'
 import type { StoredOp } from '../src/state.ts'
 import type { Snapshot } from '../src/snapshot.ts'
 import { yieldFee } from '../src/yield-fee.ts'
-import { dayReceipts, factsFromLogs, FACTS_PER_TICK, FACTS_VERSION, incomeEvents, keepPrices, needsFacts, priceFees, vaultWire, withReceipts, type OpFacts } from '../src/yield-receipts.ts'
+import { dayReceipts, factsFromLogs, FACTS_PER_TICK, FACTS_VERSION, incomeEvents, keepPrices, needsFacts, priceFees, swapQuoteOf, vaultWire, withReceipts, type OpFacts } from '../src/yield-receipts.ts'
 
 const SAFE = '0x1111111111111111111111111111111111111111' as Address
 const OTHER = '0x2222222222222222222222222222222222222222' as Address
@@ -490,5 +490,77 @@ describe('#305 peer-gate fixes: history stays as it was, ids are unique, a lost 
     const flows = [{ vault: 'vault:gtUSDCp', kind: 'deposit' as const, assets: '100', shares: '90', logIndex: 3 }]
     const sending = { opId: 'eng-5', kind: 'enter', state: 'submitted', updatedAt: 'x' } as StoredOp
     expect(vaultWire([op('eng-1', v2('0xaa', [], flows)), sending])?.explained).toBeNull()
+  })
+})
+
+describe('realized slippage (otto/mamoru#441)', () => {
+  const erc20 = parseAbi(['event Transfer(address indexed from, address indexed to, uint256 value)'])
+  const transfer = (token: string, from: Address, to: Address, value: bigint): Log =>
+    log(address(token, baseRegistry), encodeEventTopics({ abi: erc20, eventName: 'Transfer', args: { from, to } }) as Hex[], encodeAbiParameters([{ type: 'uint256' }], [value]))
+  const reverted = (sender: Address, gas: bigint, hash: Hex) =>
+    log(EP, encodeEventTopics({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', args: { userOpHash: hash, sender, paymaster: '0x0000000000000000000000000000000000000000' } }) as Hex[], encodeAbiParameters([{ type: 'uint256' }, { type: 'bool' }, { type: 'uint256' }, { type: 'uint256' }], [0n, false, gas, 100_000n]))
+  const h = `0x${'0a'.repeat(32)}` as Hex
+  const sell = { tokenIn: 'cbBTC', tokenOut: 'USDC', quotedOut: '1000000' }
+  const buy = { tokenIn: 'USDC', tokenOut: 'cbBTC', quotedOut: '2000', quotedIn: '2000000' }
+
+  test('USDC out: the quoted output less what reached the Safe, in raw USDC', () => {
+    const f = factsFromLogs([transfer('cbBTC', SAFE, OTHER, 1_000n), transfer('USDC', OTHER, SAFE, 990_000n), userOp(SAFE, 5n, h)], SAFE, T, h, baseRegistry, sell)
+    expect(f.swap).toEqual({ token: 'USDC', quoted: '1000000', executed: '990000', usdc: '10000' })
+  })
+
+  test('USDC in: the tokenOut shortfall priced at the quote\'s own rate; a better fill is a negative cost', () => {
+    // 2000 sats quoted for 2 USDC: 1000 raw USDC per sat; 1990 received -> 10 sats short -> 0.01 USDC
+    expect(factsFromLogs([transfer('USDC', SAFE, OTHER, 2_000_000n), transfer('cbBTC', OTHER, SAFE, 1_990n), userOp(SAFE, 5n, h)], SAFE, T, h, baseRegistry, buy).swap).toMatchObject({ executed: '1990', usdc: '10000' })
+    expect(factsFromLogs([transfer('cbBTC', OTHER, SAFE, 2_003n), userOp(SAFE, 5n, h)], SAFE, T, h, baseRegistry, buy).swap).toMatchObject({ executed: '2003', usdc: '-3000' })
+  })
+
+  test('only what the Safe received counts, only in its own userOp; a reverted swap, no quote, no USDC side or no input size record nothing', () => {
+    const other = `0x${'0b'.repeat(32)}` as Hex
+    // A charge out of the Safe in USDC (a token paymaster) is not the swap's; another userOp's transfer is not either.
+    const logs = [transfer('USDC', OTHER, SAFE, 777n), userOp(SAFE, 1n, other), transfer('USDC', OTHER, SAFE, 1_000_000n), transfer('USDC', SAFE, OTHER, 50_000n), userOp(SAFE, 5n, h)]
+    expect(factsFromLogs(logs, SAFE, T, h, baseRegistry, sell).swap).toMatchObject({ executed: '1000000', usdc: '0' })
+    const failed = factsFromLogs([reverted(SAFE, 5n, h)], SAFE, T, h, baseRegistry, sell)
+    expect(failed.swap).toBeUndefined()
+    expect(failed.gasWei).toBe('5') // a reverted userOp still paid
+    expect(factsFromLogs([transfer('USDC', OTHER, SAFE, 1n), userOp(SAFE, 5n, h)], SAFE, T, h).swap).toBeUndefined()
+    expect(factsFromLogs([userOp(SAFE, 5n, h)], SAFE, T, h, baseRegistry, { tokenIn: 'WETH', tokenOut: 'cbBTC', quotedOut: '10' }).swap).toBeUndefined()
+    expect(factsFromLogs([userOp(SAFE, 5n, h)], SAFE, T, h, baseRegistry, { ...buy, quotedIn: undefined }).swap).toBeUndefined()
+    // A whole-transaction read (no userOp hash) cannot tell the swap's logs apart: nothing.
+    expect(factsFromLogs([transfer('USDC', OTHER, SAFE, 1n), userOp(SAFE, 5n, h)], SAFE, T, undefined, baseRegistry, sell).swap).toBeUndefined()
+  })
+
+  test('the quote comes from a stored engine swap row only', () => {
+    const row = { opId: 'eng-1-1-a-enter_swap', kind: 'enter', step: 'enter_swap', state: 'confirmed', updatedAt: 'x', tokenIn: 'USDC', tokenOut: 'cbBTC', amountIn: '4000000', amountOut: '2000', quotedIn: '2000000' } as StoredOp
+    expect(swapQuoteOf(row)).toEqual(buy)
+    expect(swapQuoteOf({ ...row, amountOut: undefined })).toBeUndefined() // stored before the quote was kept (#219)
+    expect(swapQuoteOf({ ...row, step: 'vault_redeem' })).toBeUndefined() // its amountOut is a preview, not a swap quote
+    expect(swapQuoteOf({ ...row, opId: 'own-1' })).toBeUndefined()
+  })
+
+  test('dayReceipts: the day sums each swap once; days with none carry no figure; gas is unchanged', () => {
+    const at = '2026-11-15T10:00:00.000Z'
+    const swapOp = (id: string, uo: string, usdc?: string, day = at): StoredOp =>
+      ({ opId: id, kind: 'enter', state: 'confirmed', updatedAt: day, txHash: `0x${uo}`, userOpHash: `0x${uo}`, facts: { txHash: `0x${uo}`, at: day, gasWei: '0', fees: [], v: FACTS_VERSION, ...(usdc === undefined ? {} : { swap: { token: 'USDC', quoted: '1', executed: '1', usdc } }) } }) as StoredOp
+    const days = dayReceipts([swapOp('eng-a', 'a1', '10000'), swapOp('eng-a-retry', 'a1', '10000'), swapOp('eng-b', 'b1', '-2500'), swapOp('eng-c', 'c1'), swapOp('eng-d', 'd1', undefined, '2026-11-16T10:00:00.000Z')])
+    expect(days).toEqual([
+      { day: '2026-11-15', gasWei: '0', gasUsdc: '0', slippageUsdc: '7500', collectedUsdc: '0', positions: [] },
+      { day: '2026-11-16', gasWei: '0', gasUsdc: '0', collectedUsdc: '0', positions: [] },
+    ])
+  })
+
+  test('withReceipts reads an engine swap\'s slippage from its receipt and serves it on the day; facts read before it are not read again', async () => {
+    const swapRow = { opId: 'eng-1-1-a-enter_swap', kind: 'enter', step: 'enter_swap', state: 'confirmed', updatedAt: 'x', txHash: '0x01', userOpHash: h, tokenIn: 'cbBTC', tokenOut: 'USDC', amountIn: '1000', amountOut: '1000000' } as StoredOp
+    const older = { ...op('eng-0', { txHash: '0x02', at: '2026-10-22T07:00:00.000Z', gasWei: '0', fees: [], v: FACTS_VERSION }, '0x02'), step: 'enter_swap', userOpHash: `0x${'0c'.repeat(32)}`, tokenIn: 'cbBTC', tokenOut: 'USDC', amountOut: '5' } as StoredOp
+    expect(needsFacts(older)).toBe(false)
+    const out = await withReceipts(
+      { chainId: 8453, block: 10n, readAt: '2026-10-22T08:00:00.000Z', pools: {}, safes: [], calls: 1 },
+      { accounts: () => [{ accountKey: 'acct-1-full-key', safe: SAFE, ops: [older, swapRow] }], save: () => {} },
+      async () => ({ logs: [transfer('USDC', OTHER, SAFE, 996_000n), userOp(SAFE, 0n, h)], blockNumber: 9n }),
+      async () => T,
+      async () => 100n,
+    )
+    expect(swapRow.facts?.swap).toEqual({ token: 'USDC', quoted: '1000000', executed: '996000', usdc: '4000' })
+    expect(older.facts?.swap).toBeUndefined()
+    expect(out.receipts[0]!.days).toEqual([{ day: '2026-10-22', gasWei: '0', gasUsdc: '0', slippageUsdc: '4000', collectedUsdc: '0', positions: [] }])
   })
 })

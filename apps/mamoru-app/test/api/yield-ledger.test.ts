@@ -280,6 +280,23 @@ describe('writeReceipts (otto/mamoru#129): the operator\'s per-day gas and colle
     expect((db.raw.query('SELECT digest FROM yield_ledger_account_receipts WHERE day = ?').get(day) as { digest: string }).digest.startsWith('nogas:')).toBe(true) // rewritten once the column exists
   })
 
+  test('slippage in USDC (#441): written next to the gas, NULL when the day has none; an unmigrated column keeps the gas syncing', async () => {
+    const row = () => db.raw.query('SELECT gas_paid_usdc, slippage_usdc, digest FROM yield_ledger_account_receipts WHERE day = ?').get(day) as { gas_paid_usdc: number | null; slippage_usdc: number | null; digest: string }
+    await writeReceipts(db, withReceipts([{ day, gasWei: '100', gasUsdc: '300', slippageUsdc: '-25', positions: [] }]), now)
+    expect(row()).toMatchObject({ gas_paid_usdc: 300, slippage_usdc: -25 })
+    await writeReceipts(db, withReceipts([{ day, gasWei: '100', gasUsdc: '300', slippageUsdc: '1200', positions: [] }]), now)
+    expect(row()).toMatchObject({ gas_paid_usdc: 300, slippage_usdc: 1200 })
+    await writeReceipts(db, withReceipts([{ day, gasWei: '100', gasUsdc: '300', positions: [] }]), now)
+    expect(row()).toMatchObject({ gas_paid_usdc: 300, slippage_usdc: null })
+    db.raw.exec('ALTER TABLE yield_ledger_account_receipts DROP COLUMN slippage_usdc')
+    const old = () => db.raw.query('SELECT gas_paid_usdc, digest FROM yield_ledger_account_receipts WHERE day = ?').get(day) as { gas_paid_usdc: number | null; digest: string }
+    await writeReceipts(db, withReceipts([{ day, gasWei: '200', gasUsdc: '400', slippageUsdc: '7', positions: [] }]), now)
+    expect(old().gas_paid_usdc).toBe(400)
+    expect(old().digest.startsWith('noslip:')).toBe(true) // rewritten once the column exists
+    await writeReceipts(db, withReceipts([{ day, gasWei: '300', gasUsdc: '500', positions: [] }]), now)
+    expect(old().digest.startsWith('noslip:')).toBe(false) // nothing missing: the day is whole
+  })
+
   test('a day not priced yet keeps the stored USD figure but still takes the gas and raw amounts', async () => {
     await writeAccountSnapshot(db, snapshot(), now)
     await writeYieldLedger(db, snapshot(), now)

@@ -66,6 +66,11 @@ export type StoredOp = OpView & {
   /** When (ms) a copy of its transaction was first, and last, handed to a provider (an armed Start: maybe days after sentAt). */
   broadcastAt?: number
   lastBroadcastAt?: number
+  /**
+   * otto/mamoru#441, enter_swap: the input size its quote was taken for (OpView.amountOut is that quote's output). It can
+   * be under `amountIn` (a V4 swap sized down to fill within its price limit). yield-receipts prices the slippage with it.
+   */
+  quotedIn?: string
   /** otto/mamoru#129: an engine op's userOp hash, so its facts count that userOp only (yield-receipts.ts). */
   userOpHash?: Hex
   /** otto/mamoru#129: an op's gas and collected fees, read once from its receipt (yield-receipts.ts). */
