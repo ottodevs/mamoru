@@ -76,26 +76,27 @@ for unit in "${units[@]}"; do
 
   dest="$work/bundle/$unit"
   mkdir -p "$dest/state"
-  # Live files only: no .bak copies, no logs, no *.tmp (a write in progress; the operator renames it into place). The
-  # operator keeps writing while this reads, and GNU tar then exits 1 ("some files differ"), which aborted about one push
-  # in 50 (otto/mamoru#480). Exit 1 covers two cases: a file that changed while read (accepted: JSON is re-parsed below)
-  # and a file removed before it was read (not accepted: the copy would miss it and become the newest backup). 2 and up
-  # is a real failure.
-  rc=0
-  tar -C "$state_dir" --exclude='*.bak*' --exclude='*.log' --exclude='*.tmp' --warning=no-file-changed \
-    -cf - . 2>"$work/tar-$unit.err" | tar -C "$dest/state" -xf - || rc=$?
-  [ "$rc" -le 1 ] || { echo "$unit: reading the state failed (tar exit $rc); bundle aborted" >&2; cat "$work/tar-$unit.err" >&2; exit 1; }
-  if [ -s "$work/tar-$unit.err" ]; then
-    echo "$unit: a state file went away while it was read; bundle aborted, the last good one stays newest" >&2
-    cat "$work/tar-$unit.err" >&2; exit 1
-  fi
-  # A file created while tar read the directory (a new key file renamed into place) is not in the copy: every state file
-  # the directory holds now must be, so it is copied here. Renames replace files atomically, so the path is readable.
-  while IFS= read -r -d '' rel; do
-    [ -f "$dest/state/$rel" ] && continue
-    mkdir -p "$(dirname "$dest/state/$rel")"
-    cp -p "$state_dir/$rel" "$dest/state/$rel" || { echo "$unit: ${rel#./} appeared during the read and could not be copied; bundle aborted" >&2; exit 1; }
-  done < <(cd "$state_dir" && find . -type f ! -name '*.bak*' ! -name '*.log' ! -name '*.tmp' -print0)
+  # Live files only: no .bak copies, no logs, no *.tmp (a write in progress, renamed into place by the operator).
+  # otto/mamoru#480: the operator keeps writing while this reads, and a copy of a live directory is not one moment of
+  # it (tar exited 1 about one push in 50; worse, a journal and the key file it needs can come from two moments). A
+  # copy counts only when nothing in the directory changed while it was taken: the file list with mtime and size is
+  # the same before and after. Otherwise it is taken again; after 5 tries the push aborts and the last good bundle
+  # stays the newest.
+  listing() { (cd "$state_dir" && find . -type f ! -name '*.bak*' ! -name '*.log' ! -name '*.tmp' -printf '%p %T@ %s\n' | LC_ALL=C sort); }
+  stable=0
+  for try in 1 2 3 4 5; do
+    rm -rf "$dest/state" && mkdir -p "$dest/state"
+    before="$(listing)"
+    rc=0
+    tar -C "$state_dir" --exclude='*.bak*' --exclude='*.log' --exclude='*.tmp' -cf - . 2>"$work/tar-$unit.err" | tar -C "$dest/state" -xf - || rc=$?
+    after="$(listing)"
+    if [ "$rc" -ge 2 ]; then echo "$unit: reading the state failed (tar exit $rc); bundle aborted" >&2; cat "$work/tar-$unit.err" >&2; exit 1; fi
+    # Exit 1 with an unchanged list is only the directory's own mtime (a *.tmp came and went): the copy is still one moment.
+    if [ "$before" = "$after" ]; then stable=1; break; fi
+    sleep 1
+  done
+  [ "$stable" = 0 ] || [ "$try" = 1 ] || echo "$unit: state copied on try $try"
+  [ "$stable" = 1 ] || { echo "$unit: the state kept changing over 5 copies; bundle aborted, the last good one stays newest" >&2; exit 1; }
   # What the operator cannot start without: never a bundle without it.
   for f in accounts.json relayer.key; do
     [ -s "$dest/state/$f" ] || { echo "$unit: $f missing from the copy; bundle aborted" >&2; exit 1; }
