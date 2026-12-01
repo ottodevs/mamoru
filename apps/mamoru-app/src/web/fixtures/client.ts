@@ -656,6 +656,28 @@ export const fixtureClient: ApiClient = {
 
 }
 
+// ?replay=<prefix> (dev only, otto/mamoru#481): one real account as its owner sees it, from the payloads
+// scripts/replay.ts built by running the API loaders over that account's D1 rows (served by the Vite dev server only).
+// Funding is the operator's last snapshot; approval, engine state and history are not in D1, so none are shown.
+const replayKey = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('replay') : null
+if (replayKey) {
+  type Replay = { session: SessionView; funding: Record<string, FundingView>; yieldLedger: Record<string, unknown>; valueSeries: unknown; vsIdle: unknown }
+  const data: Promise<Replay> = fetch(`/__replay/${encodeURIComponent(replayKey)}.json`).then((r) => {
+    if (!r.ok) throw new Error(`no replay for ${replayKey}: run bun scripts/replay.ts ${replayKey}`)
+    return r.json() as Promise<Replay>
+  })
+  const notFound = () => new ApiRequestError(404, { error: 'Not found', code: 'ACCOUNT_NOT_FOUND' })
+  Object.assign(fixtureClient, {
+    config: () => delay({ ...fixtureConfig, fundsGate: 'live', dryRun: false }),
+    session: () => data.then((d) => d.session),
+    funding: (k: string) => data.then((d) => d.funding[k] ?? Promise.reject(notFound())),
+    yieldLedger: (k: string) => data.then((d) => d.yieldLedger[k] ?? Promise.reject(notFound())),
+    valueSeries: () => data.then((d) => d.valueSeries),
+    vsIdle: () => data.then((d) => d.vsIdle),
+    ops: () => delay({ ops: [] }),
+  } as Partial<ApiClient>)
+}
+
 /** otto/mamoru#481: the v23 account before the operator vouches for its flows: the net and its series are not known. */
 export function vsIdlePartial() {
   const v = vsIdleFixture()
