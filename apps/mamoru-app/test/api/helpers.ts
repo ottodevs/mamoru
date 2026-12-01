@@ -1,5 +1,6 @@
-import { createHash } from 'node:crypto'
-import type { PasskeyOwner, RegistrationProof, SignInChallenge } from '@mamoru/domain'
+import { createHash, createPrivateKey, sign, type KeyObject } from 'node:crypto'
+import type { PasskeyOwner, PossessionProof, RegistrationProof, SignInChallenge } from '@mamoru/domain'
+import { PASSKEY_SCALARS, passkeyPublicKey } from '../../../../packages/scenarios/webauthn/index.ts'
 import { createApp, type AppOptions } from '../../src/api/app.ts'
 import type { Env } from '../../src/api/env.ts'
 import { memoryD1 } from './d1.ts'
@@ -79,9 +80,64 @@ export function registrationProof(passkey: PasskeyOwner, challenge: SignInChalle
 
 type Harness = ReturnType<typeof harness>
 
-/** Onboarding as the SPA does it: a registration challenge, then the passkey with the proof for it. */
-export async function register(h: Harness, passkey: PasskeyOwner, opts: { cookie?: string; shape?: RegistrationShape; ip?: string } = {}): Promise<Response> {
+/** Private keys of the test passkeys by credential id, so the helpers can answer navigator.credentials.get for them. */
+const SIGNERS = new Map<string, KeyObject | CryptoKey>()
+
+/** Lets `register` sign the proof-of-possession assertion for this passkey (otto/mamoru#462). */
+export function holdKey(passkey: PasskeyOwner, key: KeyObject | CryptoKey): void {
+  SIGNERS.set(passkey.credentialId, key)
+}
+
+function scalarKey(scalar: `0x${string}`): KeyObject {
+  const { x, y } = passkeyPublicKey(scalar)
+  const b64 = (v: bigint) => Buffer.from(v.toString(16).padStart(64, '0'), 'hex').toString('base64url')
+  return createPrivateKey({ key: { kty: 'EC', crv: 'P-256', d: Buffer.from(scalar.slice(2), 'hex').toString('base64url'), x: b64(x), y: b64(y) }, format: 'jwk' })
+}
+holdKey(PASSKEY_A, scalarKey(PASSKEY_SCALARS.a1))
+holdKey(PASSKEY_B, scalarKey(PASSKEY_SCALARS.a2))
+
+export type PossessionShape = { rpId?: string; origin?: string; type?: string; flags?: number; challenge?: string; key?: KeyObject | CryptoKey }
+
+/** What navigator.credentials.get() returns when the new passkey signs `challenge`: UP and UV set, counter 0. DER signature. */
+export async function possessionProof(passkey: PasskeyOwner, challenge: SignInChallenge, shape: PossessionShape = {}): Promise<PossessionProof> {
+  const key = shape.key ?? SIGNERS.get(passkey.credentialId)
+  if (!key) throw new Error(`no test key for ${passkey.credentialId}`)
+  const authenticatorData = Buffer.concat([createHash('sha256').update(shape.rpId ?? 'app.mamoru.lol').digest(), Buffer.from([shape.flags ?? 0x05, 0, 0, 0, 0])])
+  const clientDataJSON = Buffer.from(JSON.stringify({ type: shape.type ?? 'webauthn.get', challenge: shape.challenge ?? challenge.challenge, origin: shape.origin ?? ORIGIN, crossOrigin: false }))
+  const signed = Buffer.concat([authenticatorData, createHash('sha256').update(clientDataJSON).digest()])
+  let signature: Buffer
+  if (key instanceof CryptoKey) {
+    const raw = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, signed))
+    signature = rawToDer(raw)
+  } else signature = sign('sha256', signed, key)
+  return { token: challenge.token, authenticatorData: authenticatorData.toString('base64url'), clientDataJSON: clientDataJSON.toString('base64url'), signature: signature.toString('base64url') }
+}
+
+function rawToDer(raw: Uint8Array): Buffer {
+  const int = (b: Buffer) => {
+    while (b.length > 1 && b[0] === 0 && !(b[1]! & 0x80)) b = b.subarray(1)
+    if (b[0]! & 0x80) b = Buffer.concat([Buffer.from([0]), b])
+    return Buffer.concat([Buffer.from([0x02, b.length]), b])
+  }
+  const body = Buffer.concat([int(Buffer.from(raw.subarray(0, 32))), int(Buffer.from(raw.subarray(32)))])
+  return Buffer.concat([Buffer.from([0x30, body.length]), body])
+}
+
+/**
+ * Onboarding as the SPA does it: a registration challenge and a possession challenge, the passkey with the proof of
+ * the first, and the new passkey's assertion over the second. `possession: null` sends none (an old client, or a
+ * passkey that was dropped right after create()).
+ */
+export async function register(
+  h: Harness,
+  passkey: PasskeyOwner,
+  opts: { cookie?: string; shape?: RegistrationShape; ip?: string; possession?: PossessionShape | null; body?: (b: Record<string, unknown>) => Record<string, unknown> } = {},
+): Promise<Response> {
   const challenge = (await (await h.post('/api/onboarding/challenge', {})).json()) as SignInChallenge
+  const possess = (await (await h.post('/api/onboarding/possession-challenge', {})).json()) as SignInChallenge
   const headers: Record<string, string> = { 'content-type': 'application/json', origin: ORIGIN, ...(opts.ip ? { 'cf-connecting-ip': opts.ip } : {}) }
-  return h.request('/api/onboarding/owner', { method: 'POST', body: JSON.stringify({ passkey, proof: registrationProof(passkey, challenge, opts.shape) }), headers, cookie: opts.cookie })
+  let body: Record<string, unknown> = { passkey, proof: registrationProof(passkey, challenge, opts.shape) }
+  if (opts.possession !== null) body.possession = SIGNERS.has(passkey.credentialId) || opts.possession?.key ? await possessionProof(passkey, possess, opts.possession ?? {}) : undefined
+  if (opts.body) body = opts.body(body)
+  return h.request('/api/onboarding/owner', { method: 'POST', body: JSON.stringify(body), headers, cookie: opts.cookie })
 }

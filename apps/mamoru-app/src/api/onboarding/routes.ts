@@ -13,7 +13,7 @@ import { ACCOUNT_KEY, counterfactualAccount, passkeySigner } from './account.ts'
 import { parsePasskey } from './passkey.ts'
 import { issueChallenge, openChallenge, spendChallenge } from '../auth/challenge.ts'
 import { ONBOARDING_PER_IP, allow, ipKey } from '../auth/rate-limit.ts'
-import { checkRegistration } from '../auth/registration.ts'
+import { checkPossession, checkRegistration } from '../auth/registration.ts'
 import { decodeB64url } from '../auth/webauthn.ts'
 
 async function jsonBody(c: Context): Promise<Record<string, unknown> | null> {
@@ -41,9 +41,18 @@ onboarding.post('/challenge', async (c) => {
   return c.json(body)
 })
 
+// otto/mamoru#462: the challenge the new passkey signs with navigator.credentials.get() right after create(), to show the
+// authenticator kept the private key. Same shape and lifetime as the registration challenge, its own purpose. Stores nothing.
+onboarding.post('/possession-challenge', async (c) => {
+  const rpId = new URL(c.req.url).hostname
+  const body: SignInChallenge = { ...(await issueChallenge(c.var.settings.sessionSecret, rpId, c.var.now(), 'possess')), rpId }
+  return c.json(body)
+})
+
 // FR-ONB-003/005: the passkey becomes the owner of a counterfactual Safe on Base. Nothing is signed or sent.
-// The request carries the registration data the browser produced for a challenge from this server (see auth/registration.ts);
-// a credential id owns at most one account per chain, so sign-in finds exactly one row.
+// The request carries the registration data the browser produced for a challenge from this server (see auth/registration.ts)
+// and, otto/mamoru#462, an assertion by the new passkey over a 'possess' challenge: no account (and no deposit address)
+// exists for a passkey that has not signed once. A credential id owns at most one account per chain, so sign-in finds exactly one row.
 onboarding.post('/owner', async (c) => {
   const body = await jsonBody(c)
   if (!body) return apiError(c, 400, 'Send a JSON body with the passkey.')
@@ -82,11 +91,25 @@ onboarding.post('/owner', async (c) => {
   const clientDataJSON = decodeB64url(proof?.clientDataJSON, 4096)
   const authenticatorData = decodeB64url(proof?.authenticatorData, 4096)
   if (!proof || !clientDataJSON || !authenticatorData) return notRegistered(c, 'no proof')
+  const possession = typeof body.possession === 'object' && body.possession !== null ? (body.possession as Record<string, unknown>) : null
+  const signed = {
+    authenticatorData: decodeB64url(possession?.authenticatorData, 2048),
+    clientDataJSON: decodeB64url(possession?.clientDataJSON, 4096),
+    signature: decodeB64url(possession?.signature, 256),
+  }
+  if (!possession || !signed.authenticatorData || !signed.clientDataJSON || !signed.signature) return notRegistered(c, 'no possession proof')
   const opened = await openChallenge(secret, url.hostname, proof.token, now, 'register')
   if (!opened) return notRegistered(c, 'challenge token')
+  const openedPossess = await openChallenge(secret, url.hostname, possession.token, now, 'possess')
+  if (!openedPossess) return notRegistered(c, 'possession challenge token')
+  // Both spent before anything is verified: one pair of challenges is one attempt.
   if (!(await spendChallenge(db, opened.challenge, opened.exp, now))) return notRegistered(c, 'challenge replayed')
-  const refusal = await checkRegistration({ clientDataJSON, authenticatorData }, { challenge: opened.challenge, origin: url.origin, rpId: url.hostname }, passkey)
+  if (!(await spendChallenge(db, openedPossess.challenge, openedPossess.exp, now))) return notRegistered(c, 'possession challenge replayed')
+  const site = { origin: url.origin, rpId: url.hostname }
+  const refusal = await checkRegistration({ clientDataJSON, authenticatorData }, { ...site, challenge: opened.challenge }, passkey)
   if (refusal) return notRegistered(c, refusal)
+  const possessed = await checkPossession({ authenticatorData: signed.authenticatorData, clientDataJSON: signed.clientDataJSON, signature: signed.signature }, { ...site, challenge: openedPossess.challenge }, passkey)
+  if (possessed) return notRegistered(c, possessed)
   // One credential id, one account. Checked before a user row or a cookie exists; the unique index settles a race.
   if (await accountByCredential(db, c.var.settings.chainId, passkey.credentialId)) return notRegistered(c, 'credential id already registered')
 
@@ -109,6 +132,7 @@ onboarding.post('/owner', async (c) => {
     created_at: now.toISOString(),
     env,
     is_test: 0,
+    passkey_verified_at: now.toISOString(),
   }
   if (!(await insertAccount(db, row))) {
     // Lost a race for the same credential id: take back the user row and the cookie this request just made.

@@ -3,7 +3,7 @@ import { deleteCookie } from 'hono/cookie'
 import type { SessionView, SignInChallenge } from '@mamoru/domain'
 import type { AppEnv } from '../context.ts'
 import { apiError } from '../errors.ts'
-import { accountByCredential, advanceSignCount, type AccountRow } from '../accounts/store.ts'
+import { accountByCredential, advanceSignCount, markPasskeyVerified, type AccountRow } from '../accounts/store.ts'
 import { issueChallenge, openChallenge, spendChallenge } from './challenge.ts'
 import { SIGNIN_LIMITS, allow, count, countNothing, credentialKey, ipKey } from './rate-limit.ts'
 import { assertionShape } from '@mamoru/account/live'
@@ -103,6 +103,8 @@ signIn.post('/signin', async (c) => {
     return refused(c, `${why ?? 'credential'} ${JSON.stringify(assertionShape({ authenticatorData, clientDataJSON, signature }))}`)
   }
 
+  // otto/mamoru#462: this passkey just signed, so it exists. Every sleeve it owns (Base and any remote) is marked.
+  await markPasskeyVerified(db, account.passkey_credential_id, now.toISOString())
   const session = await c.var.auth.bind(c, account.user_id)
   c.set('accountKey', account.account_key)
   const view: SessionView = { ...session, accountKey: account.account_key }

@@ -1,5 +1,5 @@
 import type { PasskeyOwner } from '@mamoru/domain'
-import { checkClaims, constantTimeEqual } from './webauthn.ts'
+import { checkClaims, constantTimeEqual, verifyP256, type Assertion } from './webauthn.ts'
 
 // Onboarding proof: what navigator.credentials.create() returned, checked before an account row exists.
 // With attestation "none" nothing here is signed by the new key, so this is not a cryptographic proof of possession.
@@ -12,6 +12,7 @@ const FLAG_AT = 0x40
 const ATTESTED_HEADER = 32 + 1 + 4 + 16 + 2
 
 export type RegistrationRefusal = 'claims' | 'no_credential_data' | 'credential_id' | 'public_key'
+export type PossessionRefusal = 'possession_claims' | 'possession_signature'
 
 type CborValue = number | Uint8Array
 
@@ -80,4 +81,22 @@ export async function checkRegistration(
   if (!(x instanceof Uint8Array) || !(y instanceof Uint8Array) || x.length !== 32 || y.length !== 32) return 'public_key'
   if (hex32(x) !== passkey.x.toLowerCase() || hex32(y) !== passkey.y.toLowerCase()) return 'public_key'
   return null
+}
+
+/**
+ * otto/mamoru#462: proof of possession. checkRegistration shows what create() returned was made here and now, not that
+ * the authenticator kept the private key (a password manager can answer create() and then drop the credential when its
+ * "save" prompt is dismissed). This is a navigator.credentials.get() assertion over a separate 'possess' challenge, user
+ * verified, signed by the key being registered. Null when it verifies; the account is registered only then.
+ */
+export async function checkPossession(
+  assertion: Assertion,
+  expected: { challenge: string; origin: string; rpId: string },
+  passkey: PasskeyOwner,
+): Promise<PossessionRefusal | null> {
+  const claims = await checkClaims(assertion, { ...expected, type: 'webauthn.get' })
+  // Verified whatever the claims say, so a refused claim costs what a good one costs (as at sign-in).
+  const verified = await verifyP256({ x: passkey.x, y: passkey.y }, claims.signed, assertion.signature)
+  if (claims.reason) return 'possession_claims'
+  return verified ? null : 'possession_signature'
 }

@@ -8,6 +8,7 @@ export const queryKeys = {
   session: ['session'] as const,
   signInChallenge: ['signin-challenge'] as const,
   registrationChallenge: ['registration-challenge'] as const,
+  possessionChallenge: ['possession-challenge'] as const,
   dashboard: (accountKey: string) => ['dashboard', accountKey] as const,
   pools: ['pools'] as const,
   apy: ['apy'] as const,
@@ -45,6 +46,12 @@ export function useSignInChallenge(enabled: boolean) {
 export function useRegistrationChallenge(enabled: boolean) {
   const api = useApi()
   return useQuery({ queryKey: queryKeys.registrationChallenge, queryFn: () => api.registrationChallenge(), enabled, staleTime: 0, gcTime: 0, refetchInterval: 4 * 60_000 })
+}
+
+/** otto/mamoru#462: the challenge the new passkey signs right after create(), kept ready the same way so no request sits between the two prompts. */
+export function usePossessionChallenge(enabled: boolean) {
+  const api = useApi()
+  return useQuery({ queryKey: queryKeys.possessionChallenge, queryFn: () => api.possessionChallenge(), enabled, staleTime: 0, gcTime: 0, refetchInterval: 4 * 60_000 })
 }
 
 export function useDashboard(accountKey: string | undefined) {

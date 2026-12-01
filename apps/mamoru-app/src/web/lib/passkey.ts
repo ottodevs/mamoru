@@ -1,4 +1,4 @@
-import type { Hex0x, OwnerRequest, PasskeyOwner, SignInChallenge } from '@mamoru/domain'
+import type { Hex0x, OwnerRequest, PasskeyOwner, PossessionProof, SignInChallenge } from '@mamoru/domain'
 
 const ES256 = -7
 
@@ -117,4 +117,41 @@ export async function createOwnerPasskey(challenge: SignInChallenge): Promise<Pi
     passkey: { credentialId: base64url(credential.rawId), x, y } satisfies PasskeyOwner,
     proof: { token: challenge.token, clientDataJSON: base64url(response.clientDataJSON), authenticatorData: base64url(authenticatorData) },
   }
+}
+
+/** The proof assertion failed: the new passkey did not sign, so it is treated as never saved. */
+export class PasskeyNotSavedError extends PasskeyError {}
+
+/**
+ * otto/mamoru#462: proof of possession. Right after create(), the new passkey (and only it) signs a server challenge
+ * with user verification. An authenticator that answered create() but did not keep the key (a password manager whose
+ * "save" prompt was dismissed) fails here, before any account or deposit address exists. On failure or cancel the
+ * credential is discarded: the browser is told this site does not know it, where it supports that, and the caller
+ * starts over with create().
+ */
+export async function proveOwnerPasskey(challenge: SignInChallenge, credentialId: string, notSaved: string): Promise<PossessionProof> {
+  try {
+    const assertion = (await navigator.credentials.get({
+      publicKey: {
+        challenge: fromBase64url(challenge.challenge) as BufferSource,
+        allowCredentials: [{ type: 'public-key', id: fromBase64url(credentialId) as BufferSource }],
+        userVerification: 'required',
+        rpId: location.hostname,
+        timeout: 120_000,
+      },
+    })) as PublicKeyCredential | null
+    if (!assertion || base64url(assertion.rawId) !== credentialId) throw new Error('no assertion from the new passkey')
+    const r = assertion.response as AuthenticatorAssertionResponse
+    return { token: challenge.token, authenticatorData: base64url(r.authenticatorData), clientDataJSON: base64url(r.clientDataJSON), signature: base64url(r.signature) }
+  } catch {
+    discardCredential(credentialId)
+    throw new PasskeyNotSavedError(notSaved)
+  }
+}
+
+/** WebAuthn signalUnknownCredential, where the browser has it: a manager that did keep the passkey can drop it. Best effort. */
+function discardCredential(credentialId: string): void {
+  const signal = (PublicKeyCredential as unknown as { signalUnknownCredential?: (o: { rpId: string; credentialId: string }) => Promise<void> }).signalUnknownCredential
+  if (typeof signal !== 'function') return
+  void signal.call(PublicKeyCredential, { rpId: location.hostname, credentialId }).catch(() => undefined)
 }
