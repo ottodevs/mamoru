@@ -457,6 +457,14 @@ describe('renewing the approval', () => {
     expect(text).not.toContain('Renew approval')
   })
 
+  test('otto/mamoru#470: a guardian pause or an ended approval alone (nothing else flagged) still takes the band', async () => {
+    for (const flag of [{ paused: true }, { expired: true }]) {
+      const { html, text } = await renderRoute('/', fixtureSession, running({ validUntil: now + 300 * 86_400, renewDue: false, expired: false, ...flag }))
+      expect(html).toContain('data-testid="renew"')
+      expect(text).toContain('Needs your signature')
+    }
+  })
+
   test('in the renewal window the account says the day it ends and offers one tap', async () => {
     const validUntil = now + 12 * 86_400
     const { text, html } = await renderRoute('/', fixtureSession, running({ validUntil, renewDue: true, expired: false }))
