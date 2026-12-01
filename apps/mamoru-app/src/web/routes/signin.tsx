@@ -77,6 +77,8 @@ export function SignIn({ onDone, onCreate }: { onDone: () => void; onCreate: () 
       const challenge = challengeUsable(ready.data) ? ready.data : await api.signInChallenge()
       const session = await signInWithPasskey(api, challenge, only)
       qc.setQueryData(queryKeys.session, session)
+      // otto/mamoru#473: the sign-in answer is minimal; the full session view says whether the kit is saved.
+      void qc.invalidateQueries({ queryKey: queryKeys.session })
       onDone()
     } catch (e) {
       setProblem(signInProblem(e))

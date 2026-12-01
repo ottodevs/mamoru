@@ -7,8 +7,9 @@ import { Link } from '@tanstack/react-router'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useSession, useStats } from '../api/queries.ts'
 import { AreaChart, CATS, dayLabel, DayChart } from '../components/charts.tsx'
-import { MainTabs, TabBar } from '../components/nav.tsx'
-import { Brand, InfoPopover } from '../components/ui.tsx'
+import { TopNav } from '../components/nav.tsx'
+import { SiteFooter } from '../components/site-footer.tsx'
+import { InfoPopover } from '../components/ui.tsx'
 import '../stats.css'
 
 const usd = (v: number) => (Math.abs(v) >= 100 ? `$${Math.round(v).toLocaleString('en-US')}` : `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
@@ -382,17 +383,17 @@ export function StatsPage() {
   const stats = useStats()
   const session = useSession()
   return (
-    <main className="page sx has-tab-bar">
+    <main className="page sx">
       <title>Mamoru · Stats</title>
-      <header className="sx-top">
-        <Brand />
-        <MainTabs />
-        {session.isSuccess && !session.data?.accountKey ? (
-          <Link to="/" search={{ signin: true }} className="sx-signin">
-            {statsCopy.signIn}
-          </Link>
-        ) : null}
-      </header>
+      <TopNav
+        live={
+          session.isSuccess && !session.data?.accountKey ? (
+            <Link to="/" search={{ signin: true }} className="sx-signin">
+              {statsCopy.signIn}
+            </Link>
+          ) : null
+        }
+      />
       <section className="sx-head">
         <h1>{statsCopy.title}</h1>
         <p>{statsCopy.sub}</p>
@@ -411,7 +412,7 @@ export function StatsPage() {
       ) : (
         <StatsSkeleton />
       )}
-      <TabBar />
+      <SiteFooter />
     </main>
   )
 }

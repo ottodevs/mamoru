@@ -7,9 +7,10 @@ import { AssetPicker } from '../components/asset-picker.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
 import { TokenMark } from '../components/token-mark.tsx'
-import { Brand, InfoPopover, Modal } from '../components/ui.tsx'
+import { InfoPopover, Modal } from '../components/ui.tsx'
 import { AreaChart, dayLabel } from '../components/charts.tsx'
-import { MainTabs, TabBar } from '../components/nav.tsx'
+import { TopNav } from '../components/nav.tsx'
+import { KitBand, SiteFooter } from '../components/site-footer.tsx'
 import type { VsIdleView } from '../api/client.ts'
 import { TopActions, TopRow } from '../components/top-row.tsx'
 import { downloadJson, downloadText, kitFilename } from '../lib/download.ts'
@@ -32,9 +33,7 @@ import { DepositDetails, hasMoney } from './add-money.tsx'
 import { WrongNetwork } from '../components/other-chain-notice.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
 import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
-import { FeedbackDialog, feedbackCopy } from '../components/feedback-dialog.tsx'
-import { HowItWorks, howCopy } from '../components/how-it-works.tsx'
-import { Chevron, Fold, LiveSync, PullToRefresh, TweenPct, TweenUsd } from '../components/motion.tsx'
+import { Fold, LiveSync, PullToRefresh, TweenPct, TweenUsd } from '../components/motion.tsx'
 import { useThrottledRefresh } from '../lib/refresh-throttle.ts'
 import { isMultichainTarget, monadCopy, MonadConsentDialog, splitRows } from '../components/monad-consent.tsx'
 import { LeaveMonadCard } from '../components/leave-monad.tsx'
@@ -45,6 +44,7 @@ import { moneyCopy, StuckNote, totalScopeNote, unreadChains } from '../component
 import { TransferRow } from '../components/transfer-row.tsx'
 
 export const homeCopy = {
+  kitFailed: 'Could not save the recovery kit. Try again.',
   total: 'Total value',
   totalTip: 'Everything your account holds on Base and Monad: positions, vault, uncollected fees and money not placed yet.',
   // otto/mamoru#208: the live read failed (the operator unreachable, incident #205); the last snapshot stands in.
@@ -1513,8 +1513,6 @@ export function HomeView({ accountKey }: { accountKey: string }) {
   // With the operator's money map Monad is read once, there; the sleeve's own read is for an operator without it.
   const monadFunding = useFunding(monadSleeve?.accountKey, !!monadSleeve && funding.data !== undefined && !funding.data.money, 60_000)
   const [dialog, setDialog] = useState<null | 'add' | 'withdraw' | 'stop' | 'start'>(null)
-  const [feedbackOpen, setFeedbackOpen] = useState(false)
-  const [howOpen, setHowOpen] = useState(false)
   const [renewAsked, setRenewAsked] = useState(false)
   // Amount the withdraw form opens with; a new value remounts the dialog.
   const [withdrawSeed, setWithdrawSeed] = useState('')
@@ -1662,9 +1660,14 @@ export function HomeView({ accountKey }: { accountKey: string }) {
       // address will do, so it stays available while the live read is down.
       if (!cached) return
       downloadJson(kitFilename(cached.address), await api.recoveryKit(accountKey))
-      await api.ackRecovery(accountKey).catch(() => undefined)
+      // otto/mamoru#473: the band goes only once the server has the kit as saved; a failed ack keeps it, with the error.
+      await api.ackRecovery(accountKey)
     },
+    // otto/mamoru#473: the band goes once the server has the kit as saved.
+    onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.session }),
   })
+  // otto/mamoru#473: the kit band stays until the kit of this account is saved (recovery-ack, kept by the server).
+  const kitBand = sessionData?.recoverySaved === false && !kit.isSuccess
 
   // otto/mamoru#469 (spec section 5): engine notes that need no signature sit inside Working capital, under its status line.
   // Signature notices (Start, renewals, Leave Monad) are not among them: they are the "Needs your signature" band above
@@ -1718,16 +1721,12 @@ export function HomeView({ accountKey }: { accountKey: string }) {
   const leaveCard = f && monadSleeve && baseAddress ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} pos={signFirst === 'leave' ? signPos : null} /> : null
 
   return (
-    <main className="page home enter has-tab-bar">
+    <>
+      {kitBand ? <KitBand onSave={() => kit.mutate()} busy={kit.isPending} disabled={!cached} error={kit.isError ? homeCopy.kitFailed : null} /> : null}
+    <main className="page home enter">
       <title>Mamoru</title>
       <PullToRefresh onRefresh={() => manual.run({ note: false })} />
-      <header className="mb-7 flex items-center justify-between gap-3">
-        <div className="nav-left">
-          <Brand site="https://mamoru.lol" />
-          <MainTabs />
-        </div>
-        <LiveSync chain={fromChain} updatedAt={funding.dataUpdatedAt} intervalMs={fundingInterval(funding.data, inFlight, FUNDING_IDLE_MS)} fetching={funding.isFetching} down={liveDown} note={manual.note} onRefresh={() => void manual.run()} />
-      </header>
+      <TopNav live={<LiveSync chain={fromChain} updatedAt={funding.dataUpdatedAt} intervalMs={fundingInterval(funding.data, inFlight, FUNDING_IDLE_MS)} fetching={funding.isFetching} down={liveDown} note={manual.note} onRefresh={() => void manual.run()} />} />
       {signBanner}
       {startRow}
       {leaveCard}
@@ -1763,31 +1762,7 @@ export function HomeView({ accountKey }: { accountKey: string }) {
           <History ops={opList} onRetry={retry} loaded={ops.isSuccess} />
         </>
       )}
-      <footer className="foot">
-        <nav className="foot-links" aria-label="Account and help">
-          <button type="button" className="foot-link" onClick={() => kit.mutate()} disabled={!cached || kit.isPending}>
-            {kit.isSuccess ? 'Recovery kit saved' : 'Save recovery kit'}
-            <Chevron dir="right" />
-          </button>
-          <button type="button" className="foot-link" onClick={() => setFeedbackOpen(true)}>
-            {feedbackCopy.trigger}
-            <Chevron dir="right" />
-          </button>
-          <button type="button" className="foot-link" onClick={() => setHowOpen(true)}>
-            {howCopy.trigger}
-            <Chevron dir="right" />
-          </button>
-        </nav>
-        {/* otto/mamoru#198: the seal signs the page, the only red besides Stop. #226: centred under the links, not squeezed beside them. */}
-        <div className="foot-sign">
-          <span className="seal" aria-hidden="true">
-            <img src="/seal-mamoru.png" width={36} height={36} alt="" />
-            <span className="seal-word">MAMORU</span>
-          </span>
-        </div>
-      </footer>
-      <HowItWorks open={howOpen} onClose={() => setHowOpen(false)} />
-      <FeedbackDialog accountKey={accountKey} open={feedbackOpen} onClose={() => setFeedbackOpen(false)} />
+      <SiteFooter />
 
       {f && s ? (
         <>
@@ -1809,14 +1784,14 @@ export function HomeView({ accountKey }: { accountKey: string }) {
             // otto/mamoru#142 review: a renewal that moves to the mix with Monad always goes through its consent and the
             // Monad step, due, expired or paused alike: never a one-tap renewal to it, never one the Worker must refuse.
             f.approval.upgrade && isMultichainTarget(f.approval.upgradePolicy) && !isVaultMove(f.approval) ? (
-              <MonadUpgradeDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && dialog === null && !feedbackOpen} onClose={closeRenewAsk} />
+              <MonadUpgradeDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && dialog === null} onClose={closeRenewAsk} />
             ) : (
-              <RenewDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && dialog === null && !feedbackOpen} onClose={closeRenewAsk} />
+              <RenewDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && dialog === null} onClose={closeRenewAsk} />
             )
           ) : null}
         </>
       ) : null}
-      <TabBar />
     </main>
+    </>
   )
 }

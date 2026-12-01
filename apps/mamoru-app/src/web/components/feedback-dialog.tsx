@@ -2,18 +2,17 @@ import type { FeedbackRequest } from '@mamoru/domain'
 import { useMutation } from '@tanstack/react-query'
 import { useState, type FormEvent } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
-import { Modal } from './ui.tsx'
 
-// In-app feedback (otto/mamoru#72): one button, two paths. 'support' is read and answered in Mattermost, one
-// thread per request. 'bug' and 'idea' are read weekly, in a batch. No third-party widget: the app sells privacy.
+// In-app feedback (otto/mamoru#72). 'support' is read and answered in Mattermost, one thread per request. 'bug' and
+// 'idea' are read weekly, in a batch. No third-party widget: the app sells privacy. otto/mamoru#473: Help and Feedback
+// are two footer links with a page each; Help opens the support form, Feedback the choice of bug or idea.
 
 type Path = FeedbackRequest['kind']
+export type FeedbackStart = 'help' | 'feedback'
 
 export const feedbackCopy = {
-  trigger: 'Help & feedback',
-  title: 'Help & feedback',
-  needHelp: 'I need help',
-  haveFeedbackLead: 'I have feedback',
+  help: 'Help',
+  feedback: 'Feedback',
   bug: "Something's not working",
   idea: 'I have an idea',
   back: 'Back',
@@ -104,66 +103,57 @@ export function FeedbackForm({
   )
 }
 
-export function FeedbackDialog({ accountKey, open, onClose }: { accountKey: string | undefined; open: boolean; onClose: () => void }) {
+/** The Help or Feedback page body. `onLeave` takes the owner back where they came from. */
+export function FeedbackFlow({ accountKey, start, onLeave }: { accountKey: string | undefined; start: FeedbackStart; onLeave: () => void }) {
   const api = useApi()
-  const [path, setPath] = useState<Path | null>(null)
+  const [picked, setPicked] = useState<Path | null>(null)
+  const path: Path | null = start === 'help' ? 'support' : picked
   const send = useMutation({ mutationFn: (body: FeedbackRequest) => api.feedback(body) })
-
-  const close = () => {
-    setPath(null)
-    send.reset()
-    onClose()
-  }
   const error = send.error ? (send.error instanceof ApiRequestError && send.error.status === 429 ? feedbackCopy.rateLimited : feedbackCopy.genericError) : null
 
-  return (
-    <Modal open={open} onClose={close} title={feedbackCopy.title}>
-      {send.isSuccess && path ? (
-        <div className="grid gap-4" data-testid="feedback-done">
-          <p className="m-0 text-[1.05rem]">{feedbackCopy.doneBody(path)}</p>
-          <div className="flex justify-end">
-            <button type="button" className="cta" onClick={close}>
-              {feedbackCopy.done}
-            </button>
-          </div>
-        </div>
-      ) : path === null ? (
-        <div className="grid gap-[0.6rem]" data-testid="feedback-pick">
-          <button type="button" className="act" onClick={() => setPath('support')}>
-            {feedbackCopy.needHelp}
-          </button>
-          <p className="m-0 mt-2 text-[0.85rem] text-stone">{feedbackCopy.haveFeedbackLead}</p>
-          <div className="flex flex-wrap gap-2">
-            <button type="button" className="act" onClick={() => setPath('bug')}>
-              {feedbackCopy.bug}
-            </button>
-            <button type="button" className="act" onClick={() => setPath('idea')}>
-              {feedbackCopy.idea}
-            </button>
-          </div>
-        </div>
-      ) : (
-        <FeedbackForm
-          path={path}
-          accountKey={accountKey}
-          busy={send.isPending}
-          error={error}
-          onBack={() => {
-            send.reset()
-            setPath(null)
-          }}
-          onSend={(fields) =>
-            send.mutate({
-              kind: path,
-              body: fields.body,
-              route: currentRoute(),
-              attachAccount: fields.attachAccount,
-              ...(fields.contact ? { contact: fields.contact } : {}),
-              ...(fields.leaveEmpty ? { leaveEmpty: fields.leaveEmpty } : {}),
-            })
-          }
-        />
-      )}
-    </Modal>
+  return send.isSuccess && path ? (
+    <div className="grid gap-4" data-testid="feedback-done">
+      <p className="m-0 text-[1.05rem]">{feedbackCopy.doneBody(path)}</p>
+      <div>
+        <button type="button" className="cta" onClick={onLeave}>
+          {feedbackCopy.done}
+        </button>
+      </div>
+    </div>
+  ) : path === null ? (
+    <div className="flex flex-wrap gap-2" data-testid="feedback-pick">
+      <button type="button" className="act" onClick={() => setPicked('bug')}>
+        {feedbackCopy.bug}
+      </button>
+      <button type="button" className="act" onClick={() => setPicked('idea')}>
+        {feedbackCopy.idea}
+      </button>
+    </div>
+  ) : (
+    <FeedbackForm
+      key={path}
+      path={path}
+      accountKey={accountKey}
+      busy={send.isPending}
+      error={error}
+      onBack={
+        start === 'help'
+          ? onLeave
+          : () => {
+              send.reset()
+              setPicked(null)
+            }
+      }
+      onSend={(fields) =>
+        send.mutate({
+          kind: path,
+          body: fields.body,
+          route: currentRoute(),
+          attachAccount: fields.attachAccount,
+          ...(fields.contact ? { contact: fields.contact } : {}),
+          ...(fields.leaveEmpty ? { leaveEmpty: fields.leaveEmpty } : {}),
+        })
+      }
+    />
   )
 }

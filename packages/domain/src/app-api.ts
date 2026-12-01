@@ -23,6 +23,8 @@ export type SessionView = {
    * on (the `monad_sleeves` ops flag, app and beta hosts); absent, the SPA behaves exactly as with Base alone.
    */
   sleeves?: SleeveView[]
+  /** otto/mamoru#473: the recovery kit of the Base account was saved (recovery-ack). False shows the band at the top of Portfolio. */
+  recoverySaved?: boolean
 }
 
 /** One sleeve: the account of an owner on one chain. The address is never shown without its chain. */
@@ -33,6 +35,7 @@ export type SleeveView = { accountKey: string; chainId: number; chain: string; a
 // Returning owner: sign in with the passkey that owns the account. Grants what the device session grants, nothing more.
 // POST /api/auth/challenge -> SignInChallenge (single use, 5 minutes, bound to this host)
 export type SignInChallenge = { challenge: string; token: string; rpId: string; expiresAt: string }
+// POST /api/auth/signout -> 200 { ok: true }: clears this device's session cookie (otto/mamoru#473).
 // POST /api/auth/signin  body: SignInRequest -> 200 SessionView + session cookie | 401 AUTH_SIGNIN_FAILED | 429 AUTH_RATE_LIMITED
 // Every field is base64url, as navigator.credentials.get returns them; token is SignInChallenge.token.
 export type SignInRequest = { token: string; credentialId: string; authenticatorData: string; clientDataJSON: string; signature: string }
