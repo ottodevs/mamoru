@@ -69,13 +69,33 @@ describe('loadVsIdle', () => {
     const b = v.breakdown!
     expect(Math.round((b.feesUsd + b.priceMoveUsd! + b.mamoruFeeUsd + b.costsUsd) * 100)).toBe(Math.round(b.netUsd! * 100))
     // 11-05: 1006 - 2 pending - 1000 deposited - 0.20 (the fee on the income up to that day's end)
+    // otto/mamoru#468: each day carries its rows: yield by income booked up to its end, the fee on it, the gas up to it.
     expect(v.series).toEqual([
-      { day: '2026-11-04', netUsd: 0 },
-      { day: '2026-11-05', netUsd: 3.8 },
-      { day: '2026-11-06', netUsd: 5.8 },
+      { day: '2026-11-04', netUsd: 0, yieldUsd: 3, costsUsd: 0, feeUsd: 0 },
+      { day: '2026-11-05', netUsd: 3.8, yieldUsd: 5, costsUsd: 0, feeUsd: -0.2 },
+      { day: '2026-11-06', netUsd: 5.8, yieldUsd: 5, costsUsd: 0, feeUsd: -0.2 },
     ])
+    // Total value net of the uncollected fees and of the fee owed: deposited + net.
+    expect(v.valueUsd).toBe(1005.8)
     expect(v.notCounted).toEqual([])
     expect(v.status).toBe('complete')
+  })
+
+  test('otto/mamoru#468: a period is the difference of two points; its rows add up to its net, the last point is the breakdown', async () => {
+    const db = funded()
+    gasDay(db, '2026-11-05', '5000', 0.3)
+    gasDay(db, '2026-11-06', '7000', 0.2)
+    const v = await loadVsIdle(db, 'u1', NOW, true)
+    const c = (n: number) => Math.round(n * 100)
+    const last = v.series.at(-1)!
+    expect(last).toEqual({ day: '2026-11-06', netUsd: v.breakdown!.netUsd!, yieldUsd: v.breakdown!.feesUsd, costsUsd: v.breakdown!.costsUsd || 0, feeUsd: v.breakdown!.mamoruFeeUsd || 0 })
+    expect(v.series[1]).toMatchObject({ costsUsd: -0.3, feeUsd: -0.2, yieldUsd: 5 })
+    for (const a of [v.series[0]!, v.series[1]!]) {
+      const b = last
+      const price = c(b.netUsd) - c(a.netUsd) - (c(b.yieldUsd) - c(a.yieldUsd)) - (c(b.costsUsd) - c(a.costsUsd)) - (c(b.feeUsd) - c(a.feeUsd))
+      expect(c(b.yieldUsd) - c(a.yieldUsd) + price + (c(b.costsUsd) - c(a.costsUsd)) + (c(b.feeUsd) - c(a.feeUsd))).toBe(c(b.netUsd) - c(a.netUsd))
+    }
+    expect(Math.round(v.valueUsd! * 100)).toBe(c(v.netDeposited.usd) + c(v.breakdown!.netUsd!))
   })
 
   test('costs are the gas paid in USDC; the price move gives them back; unpriced gas makes costs partial, not zero', async () => {
@@ -201,6 +221,24 @@ describe('APR · 30-day avg', () => {
     income(none, '0xh:0', '2026-10-20T10:10:00.000Z', 2.5)
     none.raw.exec(`INSERT INTO yield_ledger_income (event_id, chain_id, account_key, env, source, t_s, from_s, usd, updated_at) VALUES ('0xm:0', 143, 'monad-u1', 'prod', 'harvest', ${t('2026-10-21T10:10:00.000Z')}, NULL, ${5 * U}, 'x')`)
     expect((await loadVsIdle(none, 'u1', NOW)).apr).toEqual({ pct: 3, reason: null })
+  })
+})
+
+describe('APR · last 24 h (otto/mamoru#468)', () => {
+  const END = '2026-11-06T17:50:00.000Z'
+  const sample = (db: Db, fromIso: string) => {
+    const rows: string[] = []
+    for (let x = t(fromIso); x <= t(END); x += 1200) rows.push(`(8453, 'base-u1', '${new Date(x * 1000).toISOString()}', ${x}, 'pool:WETH/USDC/3000', ${1000 * U}, 1)`)
+    db.raw.exec(`INSERT INTO account_worked_samples (chain_id, account_key, read_at, t_s, pool, value_usd, in_range) VALUES ${rows.join(',')}`)
+  }
+  test('realized income of the last day, net of the fee, over the capital that worked in it, annualised', async () => {
+    const db = funded()
+    sample(db, '2026-11-05T17:50:00.000Z')
+    income(db, '0xh9:0', '2026-11-06T10:00:00.000Z', 0.1) // 0.09 net on 1000 USDC for a day: 3.3 %
+    expect((await loadVsIdle(db, 'u1', NOW)).apr24h).toEqual({ pct: 3.3, reason: null })
+  })
+  test('nothing worked in the day: not measured', async () => {
+    expect((await loadVsIdle(funded(), 'u1', NOW)).apr24h).toEqual({ pct: null, reason: 'not-measured' })
   })
 })
 

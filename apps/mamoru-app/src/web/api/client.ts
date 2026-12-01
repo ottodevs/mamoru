@@ -45,9 +45,14 @@ export type VsIdleView = {
   savingsUsd: number
   /** APR · 30-day avg, the owner's real net APR; null for the first 30 days (show the Mamoru average) or while nothing worked. */
   apr: { pct: number | null; reason: 'first-30-days' | 'not-measured' | null }
+  /** otto/mamoru#468: APR · last 24 h, the same definition over the last day; null while nothing worked in it. */
+  apr24h?: { pct: number | null; reason: 'first-30-days' | 'not-measured' | null }
+  /** otto/mamoru#468: Total value net of uncollected fees and of the Mamoru fee owed; deposited + net with a complete baseline. */
+  valueUsd?: number | null
   status: 'complete' | 'partial'
   notCounted: ('flows' | 'fees' | 'vault-yield' | 'history' | 'costs' | 'value')[]
-  series: { day: string; netUsd: number }[]
+  /** Net by day and the rows up to each day (yield +, costs and fee ≤ 0; price move is the residual), for 1W / 1M / ALL. */
+  series: { day: string; netUsd: number; yieldUsd?: number; costsUsd?: number; feeUsd?: number }[]
 }
 
 /** `GET /api/accounts/:key/value-series` (src/api/accounts/value-series.ts). */

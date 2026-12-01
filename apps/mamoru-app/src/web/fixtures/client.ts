@@ -423,28 +423,15 @@ export const fixtureClient: ApiClient = {
     })
     return delay({ asOf: new Date().toISOString(), points, chains: [8453], netDeposited: { usd: 2500, status: 'complete' as const, since: points[0]!.day } })
   },
-  // otto/mamoru#380: the shape of the vs-idle read. The numbers add up with the funding fixture's Total value (20.00):
-  // net = total value - pending fees - net deposited - Mamoru fee owed = 20.00 - 0 - 19.35 - 0.05 = 0.60, and the rows
-  // add up to it: fees 0.50 + price move 0.25 - costs 0.10 - fee 0.05.
-  vsIdle: () => {
-    const start = Date.UTC(2026, 9, 21)
-    const shape = [0, 0.02, 0.03, 0.07, 0.09, 0.1, 0.14, 0.2, 0.26, 0.31, 0.33, 0.35, 0.36, 0.37, 0.37, 0.39, 0.43, 0.46, 0.5, 0.53, 0.54, 0.55, 0.57, 0.6]
-    const series = shape.map((n, i) => ({ day: new Date(start + i * 864e5).toISOString().slice(0, 10), netUsd: n }))
-    return delay({
-      asOf: new Date().toISOString(),
-      totalUsd: 20,
-      netDeposited: { usd: 19.35, status: 'complete' as const, since: series[0]!.day },
-      since: series[0]!.day,
-      breakdown: { feesUsd: 0.5, priceMoveUsd: 0.25, costsUsd: -0.1, mamoruFeeUsd: -0.05, netUsd: 0.6 },
-      pendingUsd: 0,
+  // otto/mamoru#468: the vs-idle read as prototype v23: 43 days to today, Total value 1,039.16 = deposited 1,020.00 +
+  // 19.16, and the rows of every day (yield, network, fee; price move the residual) so 1W / 1M / ALL add up.
+  // ?vsidle=down: the same account below its baseline (red pill, red zone). ?braismoney=v23: Working capital's pools and savings.
+  vsIdle: () =>
+    delay({
+      ...vsIdleFixture(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'down'),
       savingsUsd: brais === 'v23' ? V23_SAVINGS_USD : 0,
       pools: brais === 'v23' ? V23_POOLS : [],
-      apr: { pct: 33.9, reason: null },
-      status: 'complete' as const,
-      notCounted: [],
-      series,
-    })
-  },
+    }),
   yieldLedger: () =>
     delay({
       asOf: new Date().toISOString(),
@@ -635,4 +622,37 @@ export const fixtureClient: ApiClient = {
   monadSell: () => delay(fixtureOp('reduce', () => {})),
   feedback: () => delay({ id: `fixture_fb_${liveState.n++}`, received: true as const }),
 
+}
+
+/** otto/mamoru#468: see `vsIdle` above. Every figure is in cents, so the rows add up exactly. */
+export function vsIdleFixture(down = false) {
+  const n = 43
+  const today = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate())
+  const r2 = (x: number) => Math.round(x * 100) / 100
+  const end = down ? -6.4 : 19.16
+  const series = Array.from({ length: n }, (_, i) => {
+    const t = i / (n - 1)
+    const wave = 5.2 * Math.sin(t * 7.5) * (1 - t) - 2.4 * Math.sin(t * 15) * t * (1 - t) * 2 + (((i * 7919) % 13) - 6) * 0.14 + 0.5 * Math.sin(i * 1.7)
+    const net = i === n - 1 ? end : r2(end * t + (down ? -wave : wave))
+    const feeFrom = 18
+    return { day: new Date(today - (n - 1 - i) * 864e5).toISOString().slice(0, 10), netUsd: net, yieldUsd: r2(31.6 * t), costsUsd: r2(-0.84 * t), feeUsd: i < feeFrom ? 0 : r2((-3.16 * (i - feeFrom)) / (n - 1 - feeFrom)) }
+  })
+  const last = series[n - 1]!
+  const deposited = 1020
+  return {
+    asOf: new Date().toISOString(),
+    totalUsd: r2(deposited + end + 3.16),
+    valueUsd: r2(deposited + end),
+    netDeposited: { usd: deposited, status: 'complete' as const, since: series[0]!.day },
+    since: series[0]!.day,
+    breakdown: { feesUsd: last.yieldUsd, priceMoveUsd: r2(end - last.yieldUsd - last.costsUsd - last.feeUsd), costsUsd: last.costsUsd, mamoruFeeUsd: last.feeUsd, netUsd: end },
+    pendingUsd: 0,
+    savingsUsd: 0,
+    pools: [],
+    apr: { pct: 14.8, reason: null },
+    apr24h: { pct: 17.2, reason: null },
+    status: 'complete' as const,
+    notCounted: [],
+    series,
+  }
 }
