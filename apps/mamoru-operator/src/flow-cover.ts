@@ -21,6 +21,7 @@
 // its range, each of its accounts is covered from the job's start.
 import { parseAbiItem, type Address, type Hex } from 'viem'
 import type { Registry } from '@mamoru/registry'
+import { secondsToBlocks } from '@mamoru/domain'
 import { DEPOSIT_MIN_USDC, DEPOSIT_PAGE_BLOCKS, DEPOSITS_KEPT, depositsOf, mergeDeposits, type DepositRow } from './deposits.ts'
 import { accountFlows } from './flows.ts'
 import type { Snapshot } from './snapshot.ts'
@@ -41,7 +42,9 @@ export type FlowCoverWire = { from: number; through?: number; open: string[]; mi
 
 /** Mint rows kept per account. At the cap the cover says `mints-cap`: one more could not be listed. */
 export const MINTS_KEPT = 200
-/** How far before an account's first known block the backfill starts: 30 days of Base blocks (2 s). */
+/** How far before an account's first known block the backfill starts: 30 days, turned into blocks of the source's chain (#445). */
+export const BACKFILL_MARGIN_SECONDS = 30 * 86_400
+/** The same 30 days in blocks at 2 s, the default for a caller without a chain; backfillTick passes its chain's own. */
 export const BACKFILL_MARGIN_BLOCKS = 1_296_000n
 /** At most this many pages for one job; a longer history starts at to - BACKFILL_MAX_PAGES pages. */
 export const BACKFILL_MAX_PAGES = 4_000n
@@ -145,11 +148,11 @@ const cursorOf = (acc: AccountState): bigint | undefined => (acc.depositsSeen &&
 /**
  * A new backfill job, or undefined when no account needs one. Needs one: an account whose look has a cursor but no cover
  * (its look began before the cover existed), whose look skipped a hole or found a balance before its start (`backfill`),
- * or whose cover starts after an op of the account. Its range starts BACKFILL_MARGIN_BLOCKS before the earliest block
+ * or whose cover starts after an op of the account. Its range starts `margin` blocks (30 days) before the earliest block
  * known of any of them (an op, the activation, the cursor, the cover's start) and ends at the latest cursor (or the
  * block before the cover). A start that is still not proven after the job is read back again (verifyCovers).
  */
-export function planBackfill(accounts: readonly CoverAccount[]): FlowBackfillJob | undefined {
+export function planBackfill(accounts: readonly CoverAccount[], margin = BACKFILL_MARGIN_BLOCKS): FlowBackfillJob | undefined {
   let from: bigint | undefined
   let to = 0n
   const need: { accountKey: string; safe: string }[] = []
@@ -165,7 +168,7 @@ export function planBackfill(accounts: readonly CoverAccount[]): FlowBackfillJob
     // look came late) cannot be proven, so it is read back.
     if (c && !c.backfill && (op === undefined || BigInt(c.fromBlock) <= op)) continue
     const end = c ? BigInt(c.fromBlock) - 1n : cursor
-    const start = first > BACKFILL_MARGIN_BLOCKS ? first - BACKFILL_MARGIN_BLOCKS : 0n
+    const start = first > margin ? first - margin : 0n
     from = from === undefined || start < from ? start : from
     if (end > to) to = end
     need.push({ accountKey: acc.accountKey, safe })
@@ -195,7 +198,7 @@ export async function backfillTick(src: CoverSource, pages = BACKFILL_PAGES_PER_
   const accounts = src.accounts()
   let job = src.job()
   if (!job) {
-    job = planBackfill(accounts)
+    job = planBackfill(accounts, secondsToBlocks(src.registry.chainId, BACKFILL_MARGIN_SECONDS))
     if (!job) return
     src.setJob(job)
     src.save()
