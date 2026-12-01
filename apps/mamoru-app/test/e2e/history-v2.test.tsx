@@ -84,6 +84,7 @@ describe('History (v23)', () => {
     // A cell a spreadsheet would run as a formula is quoted out; a negative amount stays a number.
     expect(historyCsv([{ ...rows[0]!, detail: '=HYPERLINK("x")' }], () => '')).toContain(`"'=HYPERLINK(""x"")"`)
     expect(csv).toContain(',-100.00,')
+    expect(historyCsv([{ ...rows[0]!, detail: '-1+1' }], () => '')).toContain(",'-1+1,")
     expect(historyCsv([{ ...rows[0]!, detail: 'a\rb' }], () => '')).toContain('"a\rb"')
   })
 })

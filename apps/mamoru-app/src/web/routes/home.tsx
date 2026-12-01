@@ -754,7 +754,7 @@ export function historyUsdc(r: HistoryRow): string {
 /** otto/mamoru#471: the account's operations as CSV (the open History's ↓ DOWNLOAD), every row whatever the filter. */
 export function historyCsv(rows: readonly HistoryRow[], explorer: (tx: string) => string): string {
   // A text cell that a spreadsheet would read as a formula starts with a quote; a negative amount stays a number.
-  const safe = (v: string) => (/^[=+@\t\r]/.test(v) || /^-(?![\d.])/.test(v) ? `'${v}` : v)
+  const safe = (v: string) => (/^[=+\-@\t\r]/.test(v) && !/^-\d+(\.\d+)?$/.test(v) ? `'${v}` : v)
   const cell = (raw: string) => {
     const v = safe(raw)
     return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v
