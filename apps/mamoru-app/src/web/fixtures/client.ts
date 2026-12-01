@@ -226,7 +226,9 @@ const braisView = (): FundingView | null => {
   const stage = new URLSearchParams(location.search).get('stage')
   if (brais === 'flight' && stage) return braisFlight(stage as FlightStage)
   const f = brais === 'monadonly' ? withMonadOnlyPositions() : brais === 'stuck' ? withStuckTransfer(new URLSearchParams(location.search).get('reason') ?? 'mint_budget') : brais === 'mixed' ? withMonadPosition(braisFunding('minted'), '2000000') : brais === 'today' ? braisToday() : brais === 'v23' ? dashboardV23() : braisFunding((['before', 'flight', 'minted', 'arriving'].includes(brais) ? brais : 'flight') as BraisMoment)
-  return param('old') ? withoutMoney(f) : param('unread') ? withUnreadMonad(f) : param('stale') ? withStaleMonad(f) : f
+  const g = param('old') ? withoutMoney(f) : param('unread') ? withUnreadMonad(f) : param('stale') ? withStaleMonad(f) : f
+  // otto/mamoru#470: &renewdue on any of these accounts shows the signature band above it.
+  return renewdue ? { ...g, approval: { ...(g.approval ?? { policyId: 'conservador-live-v7' }), ...dueApproval().approval! } } : g
 }
 const upgradeApproval = (): Partial<FundingView> => ({ active: true, approval: { validUntil: Math.floor(Date.now() / 1000) + 300 * 86_400, renewDue: false, expired: false, policyId: 'conservador-live-v5', upgrade: true, upgradePolicy: 'conservador-live-v6' } })
 const dueApproval = (): Partial<FundingView> => ({ active: true, approval: { validUntil: Math.floor(Date.now() / 86_400_000) * 86_400 + 10 * 86_400, renewDue: true, expired: false } })
