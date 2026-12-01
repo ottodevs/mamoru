@@ -89,6 +89,13 @@ for unit in "${units[@]}"; do
     echo "$unit: a state file went away while it was read; bundle aborted, the last good one stays newest" >&2
     cat "$work/tar-$unit.err" >&2; exit 1
   fi
+  # A file created while tar read the directory (a new key file renamed into place) is not in the copy: every state file
+  # the directory holds now must be, so it is copied here. Renames replace files atomically, so the path is readable.
+  while IFS= read -r -d '' rel; do
+    [ -f "$dest/state/$rel" ] && continue
+    mkdir -p "$(dirname "$dest/state/$rel")"
+    cp -p "$state_dir/$rel" "$dest/state/$rel" || { echo "$unit: ${rel#./} appeared during the read and could not be copied; bundle aborted" >&2; exit 1; }
+  done < <(cd "$state_dir" && find . -type f ! -name '*.bak*' ! -name '*.log' ! -name '*.tmp' -print0)
   # What the operator cannot start without: never a bundle without it.
   for f in accounts.json relayer.key; do
     [ -s "$dest/state/$f" ] || { echo "$unit: $f missing from the copy; bundle aborted" >&2; exit 1; }
