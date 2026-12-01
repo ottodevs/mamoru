@@ -6,12 +6,16 @@ import { join } from 'node:path'
 import type { Plugin } from 'vite'
 
 // otto/mamoru#481 (dev only, fixtures mode): GET /__replay/<prefix>.json serves what scripts/replay.ts wrote to .replay/
-// (gitignored), for ?replay=<prefix>. Never in a build: the plugin is `apply: 'serve'` and only with VITE_FIXTURES=1.
+// (gitignored), for ?replay=<prefix>. Never in a build: the plugin is `apply: 'serve'` and only with VITE_FIXTURES=1, and it
+// answers loopback clients only.
 const replay = (): Plugin => ({
   name: 'mamoru-replay',
   apply: 'serve',
   configureServer(server) {
     server.middlewares.use('/__replay/', (req, res) => {
+      // One owner's real figures: answered to this machine only, never to the LAN (a `--host` dev server).
+      const from = req.socket.remoteAddress ?? ''
+      if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(from)) return void ((res.statusCode = 404), res.end())
       const name = (req.url ?? '').replace(/^\//, '').split('?')[0] ?? ''
       if (!/^[0-9a-f][0-9a-f-]{7,}\.json$/.test(name)) return void ((res.statusCode = 404), res.end())
       try {
