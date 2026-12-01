@@ -115,8 +115,9 @@ describe('routes', () => {
     const one: FundingView = { ...funded, positions: [{ tokenId: '1', pool: 'pool:USDC/cbBTC/500', liquidity: '1', inRange: true, amountUsdc: '5000000', amountCbbtc: '0', valueUsdc: '5000000' }] }
     const { text, html } = await renderRoute('/', fixtureSession, one, { apy })
     // otto/mamoru#380: the headline is vs idle USDC and one rate, APR · 30-day avg; Current rate and Monthly rate are gone.
-    expect(text).toContain('vs idle USDC')
-    expect(text).toContain('APR · 30-day avg')
+    expect(text).toContain('vs. idle USDC')
+    expect(text).toContain('APR · 30-DAY AVG')
+    expect(text).toContain('APR · LAST 24H')
     expect(text).not.toContain('Total earned')
     // otto/mamoru#380: the existing logo goes to the website; no second mark.
     expect(html).toMatch(/<a href="https:\/\/mamoru\.lol" class="brand"/)
@@ -888,23 +889,23 @@ describe('live balance down', () => {
     expect(text).toContain('Last reading 5 min ago')
     expect(text).toContain('Mamoru cannot read your account right now.')
     expect(html).toMatch(/data-testid="withdraw-button"[^>]*disabled/)
-    expect(html).toContain('sum past')
+    expect(html).toContain('tr-tv past')
     // Review round 2: nothing below reads the cached funding as current — no cards with actions, no rates from it.
     expect(text).not.toContain('Working capital')
-    expect(text).toContain('vs idle USDC n/a')
+    expect(text).toContain('vs. idle USDC n/a')
   })
   test('never loaded in this tab: the D1 snapshot is the past reading', async () => {
     const { text } = await renderRoute('/', fixtureSession, undefined, { fundingDown: true, lastBalance })
     expect(text).toContain('6.00')
     expect(text).toContain('Last reading 3 h ago')
-    expect(text).toContain('vs idle USDC n/a')
+    expect(text).toContain('vs. idle USDC n/a')
   })
   test('never loaded, a retry in flight: still the past reading and the notice, never 0.00 with Add on', async () => {
     const { text, html } = await renderRoute('/', fixtureSession, undefined, { fundingDown: 'retrying', lastBalance })
     expect(text).toContain('Last reading 3 h ago')
     expect(text).toContain('Mamoru cannot read your account right now.')
     expect(text).not.toContain('0.00 USDC')
-    expect(html).toMatch(/<button type="button" class="act" disabled/)
+    expect(html).toMatch(/<button type="button" class="tr-btn dark" disabled/)
   })
   test('loaded, then down: Save recovery kit stays available (it does not need the operator)', async () => {
     const { html } = await renderRoute('/', fixtureSession, funded, { fundingDown: true, lastBalance })
@@ -915,13 +916,13 @@ describe('live balance down', () => {
     const { text, html } = await renderRoute('/', fixtureSession, undefined, { fundingDown: true })
     expect(text).toContain('Could not load your balance. Your money stays in your account on-chain.')
     // Review round 4: Add is off too, past reading or not; its dialog needs the live read.
-    expect(html).toMatch(/<button type="button" class="act" disabled/)
+    expect(html).toMatch(/<button type="button" class="tr-btn dark" disabled/)
   })
   test('the poll succeeds again: live, no past marking, no notice', async () => {
     const { text, html } = await renderRoute('/', fixtureSession, funded, { lastBalance })
     expect(text).not.toContain('Last reading')
     expect(text).not.toContain('cannot read your account')
-    expect(html).not.toContain('sum past')
+    expect(html).not.toContain('tr-tv past')
     expect(text).toContain('Working capital')
     expect(text).not.toContain('no live read')
   })

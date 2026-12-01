@@ -60,11 +60,11 @@ describe('Home on a balance read from chain', () => {
     expect(text).toContain('Engine unreachable: balance read from chain, actions paused.')
     expect(text).toContain('positions Mamoru recorded 40 min ago')
     // live, not a "past" reading
-    expect(html).not.toContain('sum past')
+    expect(html).not.toContain('tr-tv past')
     expect(text).not.toContain('Last reading')
     expect(text).not.toContain('Mamoru cannot read your account right now.')
     // Add and Withdraw off
-    expect(html).toMatch(/<button type="button" class="act" disabled/)
+    expect(html).toMatch(/<button type="button" class="tr-btn dark" disabled/)
     expect(html).toMatch(/data-testid="withdraw-button"[^>]*disabled/)
     // no Stop, no Start, no restart, nothing claiming the engine is stopped
     expect(text).not.toContain('Stop allocation')

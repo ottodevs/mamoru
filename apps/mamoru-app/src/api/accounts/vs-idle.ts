@@ -21,6 +21,11 @@
 //   value already; the price move row is the residual, so it gives the costs back (value change = price move - costs).
 // - net deposited is the baseline; when it is not complete (value before the first known flow, or no flow) the rows and
 //   the series are null/empty, never a figure against a wrong baseline. `series` is net by day, ending on `net`.
+// - otto/mamoru#468: each series point also carries the rows up to that day's end (yield, costs, fee; price move is the
+//   residual), so a period (1W, 1M) is the difference of two points and its rows add up to its net exactly. The last
+//   point's rows are `breakdown`'s. `valueUsd` is Total value as the Portfolio shows it: net of the uncollected fees and
+//   of the Mamoru fee owed, so with a complete baseline it is `deposited + net`. `apr24h` is APR · last 24 h, the same
+//   definition as the 30-day one over the last day of income (realized only) and of worked capital.
 import type { Db } from '../env.ts'
 import { loadEarned } from '../earned.ts'
 import { sleevesOfUser } from './store.ts'
@@ -73,11 +78,19 @@ export type VsIdleView = {
   savingsUsd: number
   /** APR · 30-day avg, net of the fee (see the header). */
   apr: AprView
+  /** APR · last 24 h, net of the fee: realized income of the last day over the capital that worked in it (otto/mamoru#468). */
+  apr24h: AprView
+  /** Total value net of uncollected fees and of the Mamoru fee owed (otto/mamoru#468). Null while either is unknown. */
+  valueUsd: number | null
   status: 'complete' | 'partial'
   notCounted: NotCounted[]
-  /** Net at the end of each UTC day; its last point is `breakdown.netUsd`. Empty while the baseline is not complete. */
-  series: { day: string; netUsd: number }[]
+  /**
+   * Net at the end of each UTC day; its last point is `breakdown.netUsd`. Empty while the baseline is not complete.
+   * `yieldUsd`, `costsUsd` (≤ 0) and `feeUsd` (≤ 0) are the rows up to that day; the price move is the residual.
+   */
+  series: SeriesPoint[]
 }
+export type SeriesPoint = { day: string; netUsd: number; yieldUsd: number; costsUsd: number; feeUsd: number }
 
 const cents = (usd: number) => Math.round(usd * 100)
 const toCents = (raw: bigint) => Number((raw + (raw < 0n ? -5_000n : 5_000n)) / 10_000n)
@@ -96,7 +109,7 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
   const { view, pending } = await loadValueSeriesDetail(db, userId, now)
   const complete = baselineComplete ?? isComplete(view.netDeposited)
   const last = view.points.at(-1)
-  const empty: VsIdleView = { asOf: view.asOf, totalUsd: last?.usd ?? null, netDeposited: view.netDeposited, since: view.points[0]?.day ?? null, breakdown: null, pendingUsd: last ? usd(toCents(BigInt(pending.get(last.day) ?? 0))) : 0, savingsUsd: SAVINGS_USD_UNTIL_TAGGED, pools: [], apr: { pct: null, reason: 'not-measured' }, status: 'partial', notCounted: [], series: [] }
+  const empty: VsIdleView = { asOf: view.asOf, totalUsd: last?.usd ?? null, netDeposited: view.netDeposited, since: view.points[0]?.day ?? null, breakdown: null, pendingUsd: last ? usd(toCents(BigInt(pending.get(last.day) ?? 0))) : 0, savingsUsd: SAVINGS_USD_UNTIL_TAGGED, pools: [], apr: { pct: null, reason: 'not-measured' }, apr24h: { pct: null, reason: 'not-measured' }, valueUsd: null, status: 'partial', notCounted: [], series: [] }
   if (!last) return empty
   const notCounted = new Set<NotCounted>()
   // The value itself is stale or carries a chain forward (value-series `partial`): the figure is an estimate.
@@ -109,6 +122,8 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
   let gasKnown = true
   let earnedKnown = true
   const income: IncomeRow[] = []
+  const gasByDay: { day: string; usdc: bigint }[] = []
+  const last24 = new Map<number, bigint>()
   for (const s of sleeves) {
     const earned = await loadEarned(db, s.chain_id, s.account_key)
     const snap = await db.prepare('SELECT fees_usdc FROM account_snapshot_latest WHERE chain_id = ? AND account_key = ?').bind(s.chain_id, s.account_key).first<{ fees_usdc: number }>()
@@ -122,19 +137,24 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
       continue
     }
     realized += BigInt(Math.round(Number(earned.totalUsd))) - BigInt(Math.round(snap.fees_usdc))
+    last24.set(s.chain_id, (last24.get(s.chain_id) ?? 0n) + BigInt(earned.last24hUsd))
     for (const n of earned.notCounted) if (n !== 'accrued-24h') notCounted.add(n) // that one belongs to the 24 h figure only
     income.push(...(await incomeRows(db, s.chain_id, s.account_key)))
     const gas = await gasRows(db, s.chain_id, s.account_key, last.day)
     for (const g of gas) {
       if (g.gas_paid_usdc === null) {
         if (BigInt(g.gas_paid_wei) > 0n) gasKnown = false
-      } else gasUsdc += BigInt(g.gas_paid_usdc)
+      } else {
+        gasUsdc += BigInt(g.gas_paid_usdc)
+        gasByDay.push({ day: g.day, usdc: BigInt(g.gas_paid_usdc) })
+      }
     }
   }
   if (!earnedKnown) notCounted.add('fees')
   if (!gasKnown) notCounted.add('costs')
   empty.pools = await loadPoolEarnings(db, sleeves)
   empty.apr = await netApr30d(db, sleeves, income, view.points[0]?.day ?? null)
+  empty.apr24h = await netApr24h(db, sleeves, last24)
   const status = (): 'complete' | 'partial' => (notCounted.size ? 'partial' : 'complete')
   const out = { ...empty, notCounted: [...notCounted].sort(), status: status() }
   if (!earnedKnown) return out
@@ -147,12 +167,25 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
   const fee = feeAt(last.day)
   const fees = toCents(realized)
   const costs = toCents(gasUsdc)
-  if (!complete) return { ...out, breakdown: { feesUsd: usd(fees), priceMoveUsd: null, costsUsd: usd(-costs), mamoruFeeUsd: usd(-fee), netUsd: null } }
-  const series = view.points.filter((p) => p.deposited !== undefined).map((p) => ({ day: p.day, netUsd: usd(netAt(p.day, p.usd, p.deposited!)) }))
+  const valueUsd = usd(cents(last.usd) - toCents(BigInt(pending.get(last.day) ?? 0)) - fee)
+  if (!complete) return { ...out, valueUsd, breakdown: { feesUsd: usd(fees), priceMoveUsd: null, costsUsd: usd(-costs), mamoruFeeUsd: usd(-fee), netUsd: null } }
+  // Rows up to a day's end: the realized total less the income booked after that day (up to the read, as realized is
+  // cut), the gas of the days up to it, the fee on the income up to it.
+  const readCut = Number.isFinite(readS) ? readS : Number.MAX_SAFE_INTEGER
+  const yieldAt = (day: string) => {
+    const end = dayEnd(day)
+    let later = 0n
+    for (const r of income) if (r.t_s >= end && r.t_s <= readCut) later += BigInt(Math.round(r.usd))
+    return toCents(realized - later)
+  }
+  const costsAt = (day: string) => toCents(gasByDay.reduce((n, g) => (g.day <= day ? n + g.usdc : n), 0n))
+  const series: SeriesPoint[] = view.points.filter((p) => p.deposited !== undefined).map((p) => ({ day: p.day, netUsd: usd(netAt(p.day, p.usd, p.deposited!)), yieldUsd: usd(yieldAt(p.day)), costsUsd: usd(-costsAt(p.day)) || 0, feeUsd: usd(-feeAt(p.day)) || 0 }))
   // The last point is today's running read: the figure shown now is that point, and the rows add up to it.
   const net = netAt(last.day, last.usd, last.deposited ?? view.netDeposited.usd)
   const breakdown = { feesUsd: usd(fees), priceMoveUsd: usd(net - fees + fee + costs), costsUsd: usd(-costs), mamoruFeeUsd: usd(-fee), netUsd: usd(net) }
-  return { ...out, breakdown, series }
+  const end = series.at(-1)
+  if (end && end.day === last.day) Object.assign(end, { netUsd: breakdown.netUsd, yieldUsd: breakdown.feesUsd, costsUsd: breakdown.costsUsd || 0, feeUsd: breakdown.mamoruFeeUsd || 0 })
+  return { ...out, valueUsd, breakdown, series }
 }
 
 async function incomeRows(db: Db, chainId: number, accountKey: string): Promise<IncomeRow[]> {
@@ -197,12 +230,31 @@ async function netApr30d(db: Db, sleeves: { chain_id: number; account_key: strin
   return { pct: Math.round((earned / capitalSeconds) * YEAR_S * 1000) / 10, reason: null }
 }
 
+/**
+ * otto/mamoru#468: APR · last 24 h, as the 30-day one over the last day: the realized income of the last 24 h (earned.ts,
+ * per chain), net of the fee, over the capital that worked in the day window (worked.ts), annualised. Only the chains whose
+ * samples are in that capital count their income. Approximate by the same decision as earned.ts's 24 h figure.
+ */
+async function netApr24h(db: Db, sleeves: { chain_id: number; account_key: string }[], last24: ReadonlyMap<number, bigint>): Promise<AprView> {
+  const base = sleeves.find((s) => s.chain_id === 8453) ?? sleeves[0]
+  const worked = base ? await loadWorked(db, base.chain_id, base.account_key) : null
+  if (!worked) return { pct: null, reason: 'not-measured' }
+  const capitalSeconds = worked.day.reduce((n, p) => n + p.usdSeconds, 0) / 1e6
+  if (!(capitalSeconds > 0)) return { pct: null, reason: 'not-measured' }
+  const counted = new Set([base!.chain_id, ...(worked.chains?.day ?? [])])
+  let raw = 0n
+  for (const [chainId, v] of last24) if (counted.has(chainId)) raw += v
+  const asOf = Date.parse(worked.asOf) / 1000
+  const net = (Number(raw) / 1e6) * (asOf - DAY_S >= MAMORU_FEE_FROM ? 1 - Number(MAMORU_FEE_BPS) / 10_000 : 1)
+  return { pct: Math.round((net / capitalSeconds) * YEAR_S * 1000) / 10, reason: null }
+}
+
 /** Gas of the days up to the value's last day: a later op is not in the balance shown. */
-async function gasRows(db: Db, chainId: number, accountKey: string, throughDay: string): Promise<{ gas_paid_wei: string; gas_paid_usdc: number | null }[]> {
+async function gasRows(db: Db, chainId: number, accountKey: string, throughDay: string): Promise<{ day: string; gas_paid_wei: string; gas_paid_usdc: number | null }[]> {
   try {
-    return (await db.prepare('SELECT gas_paid_wei, gas_paid_usdc FROM yield_ledger_account_receipts WHERE chain_id = ? AND account_key = ? AND day <= ?').bind(chainId, accountKey, throughDay).all<{ gas_paid_wei: string; gas_paid_usdc: number | null }>()).results
+    return (await db.prepare('SELECT day, gas_paid_wei, gas_paid_usdc FROM yield_ledger_account_receipts WHERE chain_id = ? AND account_key = ? AND day <= ?').bind(chainId, accountKey, throughDay).all<{ day: string; gas_paid_wei: string; gas_paid_usdc: number | null }>()).results
   } catch (e) {
     if (!/no such (table|column)|has no column named/i.test(e instanceof Error ? e.message : String(e))) throw e
-    return [{ gas_paid_wei: '1', gas_paid_usdc: null }] // not migrated: gas is unknown, not zero
+    return [{ day: throughDay, gas_paid_wei: '1', gas_paid_usdc: null }] // not migrated: gas is unknown, not zero
   }
 }

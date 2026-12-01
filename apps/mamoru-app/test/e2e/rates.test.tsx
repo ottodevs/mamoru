@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { ApyView, FundingView } from '@mamoru/domain'
-import { fixtureFunding } from '../../src/web/fixtures/client.ts'
+import { fixtureFunding, vsIdleFixture } from '../../src/web/fixtures/client.ts'
+import { BreakdownCard, PERIODS, periodView, signed, type Period, type PeriodView } from '../../src/web/components/top-row.tsx'
 import { split } from '../../src/web/lib/money.ts'
 import { bucketOf, currentRate, DAY_S, idleReason, monthlyRate, MONTH_S, positionRates, sourceName, unratedLabels, valueOf, workedRate } from '../../src/web/lib/rates.ts'
 import { agoText, Balance, Idle, Indicators, Working } from '../../src/web/routes/home.tsx'
@@ -443,53 +444,91 @@ const vsIdle = (over: Partial<VsIdleView> = {}): VsIdleView => ({
 describe('vs idle USDC with the value', () => {
   const s = split(fixtureFunding, null)
   const noop = { onAdd: () => {}, onWithdraw: () => {} }
-  test('the net in USDC, the day it starts, the APR and the deposited line under the total', () => {
-    const { text } = render(<Balance s={s} vsIdle={vsIdle()} {...noop} />)
-    expect(text).toContain('vs idle USDC +10.55 USDC since 21 Oct')
-    expect(text).toContain('APR · 30-day avg')
-    expect(text).toContain('33.9%')
-    expect(text).toContain('deposited 974.76')
+  // Rows of each day, in cents, that add up: net = yield + price + network + fee.
+  const series = [
+    { day: '2026-11-17', netUsd: 1, yieldUsd: 2, costsUsd: -0.1, feeUsd: 0 },
+    { day: '2026-11-18', netUsd: 4.5, yieldUsd: 5, costsUsd: -0.3, feeUsd: -0.2 },
+    { day: '2026-11-19', netUsd: 10.55, yieldUsd: 6.62, costsUsd: -0.62, feeUsd: -0.55 },
+  ]
+  test('Total value, the deposited line, the pill with its since, and the two APRs', () => {
+    const { text } = render(<Balance s={s} vsIdle={vsIdle({ series, since: '2026-11-17', valueUsd: 985.31, apr24h: { pct: 17.2, reason: null } })} {...noop} />)
+    expect(text).toContain('Total value 985.31 USDC deposited 974.76')
+    expect(text).toContain('vs. idle USDC +10.55 USDC since 17 Nov')
+    expect(text).toContain('33.9% APR · 30-DAY AVG')
+    expect(text).toContain('17.2% APR · LAST 24H')
+    expect(text).not.toContain('after')
     expect(text).not.toContain('Total earned')
   })
-  test('the breakdown adds up: fees, price move, costs, Mamoru fee, net; negative rows stone, a negative net red', () => {
-    const { text, html } = render(<Balance s={s} vsIdle={vsIdle({ breakdown: { feesUsd: 6.62, priceMoveUsd: -9.8, costsUsd: -0.62, mamoruFeeUsd: -0.55, netUsd: -4.35 } })} {...noop} />)
-    expect(text).toContain('Fees earned +6.62')
-    expect(text).toContain('Price move −9.80')
-    expect(text).toContain('Costs −0.62')
-    expect(text).toContain('Mamoru fee 10 % −0.55')
-    expect(text).toContain('Net −4.35')
-    expect(html).toContain('pv-num neg')
-    expect(html).toMatch(/data-testid="bd-net"[^>]*><td>Net<\/td><td class="v alert">/)
-    expect(text).not.toContain('explain')
+  test('actions: ADD CAPITAL and WITHDRAW; REPORT stays hidden until the report ships', () => {
+    const { html, text } = render(<Balance s={s} vsIdle={vsIdle({ series })} {...noop} />)
+    expect(text).toContain('Add capital Withdraw Total value')
+    expect(text).not.toContain('Report')
+    expect(html).not.toContain('report-button')
   })
-  test('a baseline that is not complete: vs idle, price move, Net and the chart are n/a; fees, costs, the fee and APR show', () => {
-    const series = [{ day: '2026-11-18', netUsd: 0 }, { day: '2026-11-19', netUsd: 1 }]
-    const part = render(<Balance s={s} vsIdle={vsIdle({ netDeposited: { usd: 974.76, status: 'partial', since: '2026-10-21' }, breakdown: { feesUsd: 6.62, priceMoveUsd: null, costsUsd: -0.62, mamoruFeeUsd: -0.55, netUsd: null }, series })} {...noop} />)
-    expect(part.text).toContain('vs idle USDC n/a')
-    expect(part.text).toContain('Fees earned +6.62')
-    expect(part.text).toContain('Price move n/a')
-    expect(part.text).toContain('Costs −0.62')
-    expect(part.text).toContain('Mamoru fee 10 % −0.55')
-    expect(part.text).toContain('Net n/a')
+  test('a loss: red pill, ▼ and a real minus', () => {
+    const down = series.map((p, i) => (i === 2 ? { ...p, netUsd: -4.35 } : p))
+    const { text, html } = render(<Balance s={s} vsIdle={vsIdle({ series: down, breakdown: { feesUsd: 6.62, priceMoveUsd: -9.8, costsUsd: -0.62, mamoruFeeUsd: -0.55, netUsd: -4.35 } })} {...noop} />)
+    expect(text).toContain('−4.35 USDC')
+    expect(html).toContain('tr-pill down')
+  })
+  test('a baseline that is not complete: the pill, since and chart are n/a; no deposited line', () => {
+    const part = render(<Balance s={s} vsIdle={vsIdle({ netDeposited: { usd: 974.76, status: 'partial', since: '2026-10-21' }, breakdown: { feesUsd: 6.62, priceMoveUsd: null, costsUsd: -0.62, mamoruFeeUsd: -0.55, netUsd: null }, series: [] })} {...noop} />)
+    expect(part.text).toContain('vs. idle USDC n/a')
     expect(part.text).toContain('33.9%')
     expect(part.text).not.toContain('deposited')
-    expect(part.text).not.toContain('Net over time')
+    expect(part.text).not.toContain('since')
+    expect(part.html).not.toContain('net-chart')
   })
-  test('no figure at all (loading, failed): n/a, no breakdown, no deposited line', () => {
+  test('no figure at all (loading, failed): n/a, no deposited line, the live total', () => {
     const none = render(<Balance s={s} vsIdle={vsIdle({ breakdown: null, netDeposited: { usd: 0, status: 'none' } })} {...noop} />)
-    expect(none.text).toContain('vs idle USDC n/a')
-    expect(none.text).not.toContain('Breakdown')
+    expect(none.text).toContain('vs. idle USDC n/a')
     expect(none.text).not.toContain('deposited')
     const unloaded = render(<Balance s={s} {...noop} />)
-    expect(unloaded.text).toContain('vs idle USDC n/a')
+    expect(unloaded.text).toContain('vs. idle USDC n/a')
+    expect(unloaded.text).toContain('20.00 USDC')
   })
-  test('APR: the account\'s own once it has 30 days, the Mamoru average before, n/a when nothing is known', () => {
+  test("APR: the account's own once it has 30 days, the Mamoru average before, n/a when nothing is known; 24 h n/a without a figure", () => {
     expect(render(<Balance s={s} vsIdle={vsIdle({ apr: { pct: null, reason: 'first-30-days' } })} mamoruAprPct={5.9} {...noop} />).text).toContain('5.9%')
     expect(render(<Balance s={s} vsIdle={vsIdle({ apr: { pct: null, reason: 'not-measured' } })} mamoruAprPct={5.9} {...noop} />).text).not.toContain('5.9%')
+    expect(render(<Balance s={s} vsIdle={vsIdle()} {...noop} />).text).toContain('n/a APR · LAST 24H')
   })
-  test('the section is named by "Total value" alone, not the (i) text', () => {
+  test('the section is named by "Total value" alone', () => {
     const { html } = render(<Balance s={s} vsIdle={vsIdle()} {...noop} />)
-    expect(html).toContain('<span id="total-title">Total value</span>')
+    expect(html).toContain('id="total-title">Total value</p>')
+  })
+})
+
+// otto/mamoru#468: 1W / 1M / ALL: the breakdown rows add up exactly to the pill, and the pill is the chart's end.
+describe('periodView', () => {
+  const f = vsIdleFixture()
+  const end = (p: PeriodView) => p.chart[p.chart.length - 1]!.net
+  test.each(PERIODS.map((p) => [p]))('%s: rows add up to the pill and the chart end, to the cent', (period) => {
+    const p = periodView(f, period as Period)!
+    expect(p.yield + p.price + p.network + p.fee).toBe(p.net)
+    expect(end(p)).toBe(p.net)
+    const { text } = render(<BreakdownCard p={p} deposited={1020} />)
+    expect(text).toContain(`vs. idle USDC ${signed(p.net / 100)}`)
+    expect(text).toContain(`Costs ${signed((p.network + p.fee) / 100)}`)
+  })
+  test('ALL is the whole breakdown: the API rows, from the first day', () => {
+    const p = periodView(f, 'ALL')!
+    expect(p).toMatchObject({ since: f.since, yield: 3160, network: -84, fee: -316, net: 1916, price: -844 })
+    const { text } = render(<BreakdownCard p={p} deposited={1020} />)
+    expect(text).toContain('Yield +31.60 Price movement −8.44 Costs −4.00 network 0.84 · Mamoru fee 3.16 vs. idle USDC +19.16')
+    expect(text).toContain('Compared with keeping 1,020.00 USDC idle.')
+    expect(text).toContain(`Breakdown · since ${new Date(`${f.since}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' })}`)
+  })
+  test('1W starts at the point before the last 7 days; its chart starts at 0', () => {
+    const p = periodView(f, '1W')!
+    expect(p.chart).toHaveLength(8)
+    expect(p.chart[0]!.net).toBe(0)
+    expect(p.since).toBe(f.series[f.series.length - 8]!.day)
+  })
+  test('an account younger than the period shows all of it; no series is null', () => {
+    const young = { since: '2026-11-18', series: f.series.slice(-3) }
+    expect(periodView(young, '1M')!.since).toBe('2026-11-18')
+    expect(periodView(young, '1M')!.net).toBe(periodView(young, 'ALL')!.net)
+    expect(periodView({ since: null, series: [] }, 'ALL')).toBeNull()
   })
 })
 
@@ -510,10 +549,10 @@ describe('past reading when the live balance cannot be read', () => {
     const { text, html } = render(<Balance s={null} past={past} onAdd={() => {}} onWithdraw={() => {}} />)
     expect(text).toContain('6.00 USDC')
     expect(text).toContain('Last reading 3 h ago')
-    expect(html).toContain('sum past')
+    expect(html).toContain('tr-tv past')
     expect(html).toMatch(/data-testid="withdraw-button"[^>]*disabled/)
     // The add dialog needs the live read, so Add is off too while only a past reading shows.
-    expect(html).toMatch(/<button type="button" class="act" disabled/)
+    expect(html).toMatch(/<button type="button" class="tr-btn dark" disabled/)
   })
   test('the rates say there is no live read instead of loading forever', () => {
     const { text } = render(<Indicators f={undefined} apy={undefined} price={null} noRead />)
@@ -524,7 +563,7 @@ describe('past reading when the live balance cannot be read', () => {
     const s = split(fixtureFunding, null)
     const { text, html } = render(<Balance s={s} onAdd={() => {}} onWithdraw={() => {}} />)
     expect(text).not.toContain('Last reading')
-    expect(html).not.toContain('sum past')
+    expect(html).not.toContain('tr-tv past')
   })
 })
 

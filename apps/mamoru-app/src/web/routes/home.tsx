@@ -11,7 +11,7 @@ import { Brand, InfoPopover, Modal } from '../components/ui.tsx'
 import { AreaChart, dayLabel } from '../components/charts.tsx'
 import { MainTabs, TabBar } from '../components/nav.tsx'
 import type { VsIdleView } from '../api/client.ts'
-import { VsIdleBody, VsIdleHead, vsIdleDeposited } from '../components/vs-idle.tsx'
+import { TopActions, TopRow } from '../components/top-row.tsx'
 import { downloadJson, downloadText, kitFilename } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
@@ -233,57 +233,40 @@ export function Balance({
   transfers?: MoneyInFlight[]
 }) {
   const shownPast = past
+  // otto/mamoru#468: Total value net of the uncollected fees and the Mamoru fee owed (deposited + vs. idle USDC), from
+  // the vs-idle read; the live balance stands in until that read has it.
+  const value = !shownPast && vsIdle?.valueUsd != null ? vsIdle.valueUsd : null
+  const shownTotal = shownPast ? usd(shownPast.totalUsd) : value !== null ? <TweenUsd raw={String(Math.round(value * 100) * 10_000)} countUp /> : s ? <TweenUsd raw={total ?? s.total} countUp /> : '0.00'
+  const under = (
+    <>
+      {shownPast ? (
+        <p className="past-reading" data-testid="past-reading">
+          {homeCopy.pastReading(agoText(shownPast.readAt))}
+        </p>
+      ) : null}
+      {transfers.length ? (
+        <div className="mm-transfers" role="status" aria-live="polite">
+          {transfers.map((t) => (
+            <TransferRow key={t.id} flight={t} />
+          ))}
+        </div>
+      ) : null}
+      {scopeNote ? (
+        <p className="past-reading" data-testid="total-scope" role="status">
+          {scopeNote}
+        </p>
+      ) : null}
+      {chain ? (
+        <p className="past-reading" data-testid="chain-reading">
+          {chain.positions === 'listed' ? homeCopy.chainReading : homeCopy.chainIdleOnly}
+        </p>
+      ) : null}
+    </>
+  )
   return (
-    <section className="balance pf" aria-labelledby="total-title">
-      <div className="balance-acts pf-acts">
-        {/* otto/mamoru#208: the add dialog needs the live read (address, cap); off while only a past one shows. */}
-        <button type="button" className="act" onClick={onAdd} disabled={down || !!shownPast || !!chain}>
-          {homeCopy.add}
-        </button>
-        {/* otto/mamoru#135: never disabled on the poll's balance, which can be 15-60 s behind a deposit. The
-            operator's prepare reads the chain and refuses with a reason the dialog shows. */}
-        <button type="button" className="act quiet" data-testid="withdraw-button" onClick={onWithdraw} disabled={!s || down || !!shownPast || !!chain}>
-          {homeCopy.withdraw}
-        </button>
-      </div>
-      <div className="pv">
-        <div className="pv-hero">
-        <div className="pv-total">
-          <p className="pv-lbl text-[0.86rem]! font-bold tracking-[0.14em]! text-ink!">
-            <span id="total-title">{homeCopy.total}</span> <InfoPopover label={`About "${homeCopy.total}"`}>{homeCopy.totalTip}</InfoPopover>
-          </p>
-          <p className={`sum${shownPast ? ' past' : ''}`} data-testid="total">
-            {shownPast ? usd(shownPast.totalUsd) : s ? <TweenUsd raw={total ?? s.total} countUp /> : '0.00'}
-            <span className="unit">USDC</span>
-          </p>
-          {vsIdle && vsIdle.netDeposited.status === 'complete' ? <p className="pv-cap" data-testid="deposited">deposited {vsIdleDeposited(vsIdle)}</p> : null}
-          {shownPast ? (
-            <p className="past-reading" data-testid="past-reading">
-              {homeCopy.pastReading(agoText(shownPast.readAt))}
-            </p>
-          ) : null}
-          {transfers.length ? (
-            <div className="mm-transfers" role="status" aria-live="polite">
-              {transfers.map((t) => (
-                <TransferRow key={t.id} flight={t} />
-              ))}
-            </div>
-          ) : null}
-          {scopeNote ? (
-            <p className="past-reading" data-testid="total-scope" role="status">
-              {scopeNote}
-            </p>
-          ) : null}
-          {chain ? (
-            <p className="past-reading" data-testid="chain-reading">
-              {chain.positions === 'listed' ? homeCopy.chainReading : homeCopy.chainIdleOnly}
-            </p>
-          ) : null}
-        </div>
-        <VsIdleHead v={vsIdle} mamoruAprPct={mamoruAprPct} />
-        </div>
-        {vsIdle?.breakdown ? <VsIdleBody v={vsIdle} /> : null}
-      </div>
+    <section className="tr" aria-labelledby="total-title">
+      <TopActions onAdd={onAdd} onWithdraw={onWithdraw} addOff={down || !!shownPast || !!chain} withdrawOff={!s || down || !!shownPast || !!chain} />
+      <TopRow v={vsIdle} total={shownTotal} totalPast={!!shownPast} under={under} mamoruAprPct={mamoruAprPct} />
     </section>
   )
 }
