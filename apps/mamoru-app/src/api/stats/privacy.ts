@@ -28,7 +28,7 @@ export type GuardDepositsDay = { day: string; usd: number; owners: ReadonlySet<s
 export type SnapshotKey = keyof StatsView['snapshots']
 export const ROUNDING: Record<SnapshotKey, Rounding> = {
   totalDeposits: 'dollars', moneyWorking: 'dollars', idleCapital: 'dollars', earned24h: 'cents', totalEarned: 'cents',
-  apr7d: 'pct', totalAccounts: 'count', averageAccount: 'dollars', largestAccount: 'dollars', inStablecoins: 'pct',
+  apr7d: 'pct', apr30d: 'pct', totalAccounts: 'count', averageAccount: 'dollars', largestAccount: 'dollars', inStablecoins: 'pct',
 }
 
 export type GuardInput = {
@@ -38,6 +38,8 @@ export type GuardInput = {
   apr: { all: GuardAprDay[]; base?: GuardAprDay[]; monad?: GuardAprDay[] }
   earnedPerDay: GuardEarnedDay[]
   totalDeposits: GuardDepositsDay[]
+  /** The first day of the daily history (the earned figures count from it). */
+  since?: string | null
 }
 
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
@@ -141,8 +143,9 @@ export function guardStats(input: GuardInput): StatsView {
   if (earnedPerDay.length) series.earnedPerDay = earnedPerDay
   if (totalDeposits.length) series.totalDeposits = totalDeposits
   // The view's time is its oldest chain read; the accounts count is read at request time and does not set it.
+  const since = snapshots.totalEarned && input.since && /^\d{4}-\d{2}-\d{2}$/.test(input.since) ? input.since : undefined
   const times = Object.entries(snapshots).filter(([k]) => k !== 'totalAccounts').map(([, f]) => f.dataAsOf).sort()
-  return { dataAsOf: times[0] ?? null, snapshots, distributions, series }
+  return { dataAsOf: times[0] ?? null, ...(since ? { since } : {}), snapshots, distributions, series }
 }
 
 /**
@@ -152,5 +155,6 @@ export function guardStats(input: GuardInput): StatsView {
 export function withoutStale(view: StatsView, now: Date): StatsView {
   const ok = (at: string | null) => at !== null && now.getTime() - Date.parse(at) <= STALE_MS
   const snapshots = Object.fromEntries(Object.entries(view.snapshots).filter(([k, f]) => k === 'totalAccounts' || ok(f.dataAsOf))) as StatsView['snapshots']
-  return { ...view, snapshots, distributions: ok(view.dataAsOf) ? view.distributions : {} }
+  const { since, ...rest } = view
+  return { ...rest, ...(since && snapshots.totalEarned ? { since } : {}), snapshots, distributions: ok(view.dataAsOf) ? view.distributions : {} }
 }
