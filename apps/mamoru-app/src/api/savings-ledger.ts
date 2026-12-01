@@ -45,8 +45,9 @@ export const SAVINGS_MAX_AGE_MS = 2 * 86_400_000
 
 /**
  * otto/mamoru#481: the savings inside the owner's vaults, USDC (2 decimals), summed over the sleeves: the vault part of
- * each sleeve's latest `counted` row (pending savings are idle USDC, not in the vault, so they are not under the vault
- * row). 0 with no row, a `partial` one or one over SAVINGS_MAX_AGE_MS old: never a figure the books do not vouch for.
+ * each sleeve's latest row, when that row is `counted` (pending savings are idle USDC, not in the vault, so they are not
+ * under the vault row). 0 with no row, or when the latest one is `partial` or over SAVINGS_MAX_AGE_MS old: an older
+ * counted row is not used then, since the books' current word is that they cannot vouch for the figure.
  */
 export async function loadVaultSavingsUsd(db: Db, sleeves: readonly { chain_id: number; account_key: string }[], now: Date): Promise<number> {
   let raw = 0n
