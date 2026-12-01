@@ -138,10 +138,11 @@ export function Fold({
             <span className="panel-head-main">{head}</span>
           </button>
           {open ? <span className="panel-actions">{actions}</span> : null}
-          {/* The head is the button for keyboards and screen readers; the words beside it fold it too for a pointer. */}
-          <button type="button" className="panel-toggle panel-toggle-btn" tabIndex={-1} aria-hidden="true" onClick={flip}>
+          {/* The head is the button for keyboards and screen readers; the words beside it fold it too for a pointer, and
+              are not a second control (review r1 of #471). */}
+          <span className="panel-toggle panel-toggle-btn" aria-hidden="true" onClick={flip}>
             {open ? toggle?.hide : toggle?.show}
-          </button>
+          </span>
         </div>
       ) : (
         <button type="button" className="panel-head" aria-expanded={open} aria-controls={id} onClick={flip}>
