@@ -673,11 +673,10 @@ export function engineLine(f: FundingView): string | null {
  */
 type IdleChainRow = { chainId: number | null; name: string; usdc: bigint; tokens: Split['idleTokens']; reason: string }
 
-function idleRows(f: FundingView, s: Split, home: Split, homeName: string): IdleChainRow[] {
+function idleRows(f: FundingView, s: Split, home: Split, homeChain: number, homeName: string): IdleChainRow[] {
   const homeReason = idleReason(f, home)
   // Without the operator's money map there is only the account's own chain.
   if (!f.money?.chains.length) return [{ chainId: null, name: homeName, usdc: s.idleTokens.find((t) => t.token === 'USDC')?.amount ?? 0n, tokens: s.idleTokens, reason: homeReason }]
-  const homeChain = f.money.chains[0]!.chainId
   return f.money.chains.map((c) => {
     const tokens = c.idle
       .map((t) => ({ token: t.token, amount: BigInt(t.amount), decimals: t.decimals, valueUsdc: BigInt(t.valueUsdc ?? '0'), unpriced: t.valueUsdc === undefined || undefined }))
@@ -685,14 +684,16 @@ function idleRows(f: FundingView, s: Split, home: Split, homeName: string): Idle
     const value = tokens.reduce((a, t) => a + t.valueUsdc, 0n)
     // Why money is idle is said of the account's own chain, whose engine this view reads. Elsewhere only what the amount
     // itself says: nothing there, or a remainder under the smallest entry; never the home engine's state.
-    const reason = c.chainId === homeChain ? homeReason : value < DUST_USDC && tokens.length === 0 ? 'nothing idle' : value < MIN_ENTRY_USDC && !tokens.some((t) => t.unpriced) ? 'left over, under the 0.10 USDC minimum' : ''
+    // The home row says its engine's reason only when it holds something itself (review r1 of #471).
+    const empty = value < DUST_USDC && tokens.length === 0
+    const reason = empty ? 'nothing idle' : c.chainId === homeChain ? homeReason : value < MIN_ENTRY_USDC && !tokens.some((t) => t.unpriced) ? 'left over, under the 0.10 USDC minimum' : ''
     return { chainId: c.chainId, name: chainLabel(c.chainId), usdc: tokens.find((t) => t.token === 'USDC')?.amount ?? 0n, tokens, reason }
   })
 }
 
 export function Idle({ f, s, home = s }: { f: FundingView; s: Split; /** The account's own (Base) balance: why money is idle is said of it, never of money on another chain. */ home?: Split }) {
   const chain = useChain()
-  const rows = idleRows(f, s, home, chain.name)
+  const rows = idleRows(f, s, home, chain.chainId, chain.name)
   const unpriced = s.idleTokens.filter((t) => t.unpriced).map((t) => t.token)
   return (
     <Fold
@@ -756,7 +757,7 @@ export function historyCsv(rows: readonly HistoryRow[], explorer: (tx: string) =
   const safe = (v: string) => (/^[=+@\t\r]/.test(v) || /^-(?![\d.])/.test(v) ? `'${v}` : v)
   const cell = (raw: string) => {
     const v = safe(raw)
-    return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v
+    return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v
   }
   const lines = [['when', 'bucket', 'what happened', 'detail', 'usdc', 'tx'].join(',')]
   for (const r of rows) lines.push([r.at, BUCKET_LABEL[r.bucket], r.text, r.detail ?? '', r.usdc ? `${r.usdc.sign === '-' ? '-' : ''}${usd(r.usdc.amount).replace(/,/g, '')}` : '', r.txHash ? explorer(r.txHash) : ''].map(cell).join(','))
@@ -894,6 +895,7 @@ export function History({ ops, onRetry, loaded = true }: { ops: OpView[]; onRetr
                   {historyWhen(r.at)}
                 </time>
                 <span className="hist-bucket">
+                  <span className="sr-only">{homeCopy.colBucket} </span>
                   <span className={`hist-tag hist-tag-${r.bucket}`}>{BUCKET_LABEL[r.bucket]}</span>
                 </span>
                 <button type="button" className={`row-open hist-what${r.tone === 'done' ? '' : ' text-stone'}`} onClick={() => setOpenId(r.id)} aria-haspopup="dialog">

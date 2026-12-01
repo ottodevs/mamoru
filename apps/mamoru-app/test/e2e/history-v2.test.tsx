@@ -19,6 +19,19 @@ describe('Idle capital (v23)', () => {
     expect(text).toContain('Monad · 0.00 USDC nothing idle')
     expect(html.match(/data-testid="idle-row"/g)?.length).toBe(2)
   })
+  test("the home engine's reason goes to the home network's row, whatever the order, and only when it holds money", () => {
+    const g = dashboardV23(NOW)
+    g.money!.chains.reverse()
+    const { f, s } = wholeMoney(g)
+    expect(render(<Idle f={f} s={s} />).text).toContain('Monad · 0.00 USDC nothing idle Base · 2.40 USDC waiting to be placed')
+    const h = dashboardV23(NOW)
+    h.money!.chains.find((c) => c.chainId === 8453)!.idle = []
+    h.money!.chains.find((c) => c.chainId === 143)!.idle = [{ token: 'USDC', amount: '2070000', decimals: 6, valueUsdc: '2070000' }]
+    const w = wholeMoney(h)
+    const text = render(<Idle f={w.f} s={w.s} />).text
+    expect(text).toContain('Base · 0.00 USDC nothing idle')
+    expect(text).not.toContain('waiting to be placed')
+  })
 })
 
 describe('History (v23)', () => {
@@ -29,7 +42,7 @@ describe('History (v23)', () => {
     expect(text).not.toContain('Savings history')
     expect(html).toContain('data-open="false"')
     expect(html).not.toContain('data-testid="history-download"')
-    expect(html).toContain('>Show +</button>')
+    expect(html).toContain('>Show +</span>')
   })
   test('the chips, the titled columns, one row per event with bucket, sentence, detail, USDC and a link icon', () => {
     const { text, html } = render(<History ops={ops.slice(0, 4)} />)
@@ -41,7 +54,8 @@ describe('History (v23)', () => {
     expect(html.match(/data-testid="op-tx"/g)?.length).toBe(3)
     expect(html).toContain('data-testid="history-download"')
     expect(text).toContain('Download')
-    expect(html).toContain('>Hide −</button>')
+    expect(html).toContain('>Hide −</span>')
+    expect(html).not.toMatch(/<button[^>]*aria-hidden/)
   })
   test('eight at a time, then SHOW MORE', () => {
     const many = [...ops, ...ops.map((o) => ({ ...o, opId: `${o.opId}-b` }))]
@@ -70,5 +84,6 @@ describe('History (v23)', () => {
     // A cell a spreadsheet would run as a formula is quoted out; a negative amount stays a number.
     expect(historyCsv([{ ...rows[0]!, detail: '=HYPERLINK("x")' }], () => '')).toContain(`"'=HYPERLINK(""x"")"`)
     expect(csv).toContain(',-100.00,')
+    expect(historyCsv([{ ...rows[0]!, detail: 'a\rb' }], () => '')).toContain('"a\rb"')
   })
 })
