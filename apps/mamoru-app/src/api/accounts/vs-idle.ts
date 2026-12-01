@@ -154,7 +154,8 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
   if (!gasKnown) notCounted.add('costs')
   empty.pools = await loadPoolEarnings(db, sleeves)
   empty.apr = await netApr30d(db, sleeves, income, view.points[0]?.day ?? null)
-  empty.apr24h = await netApr24h(db, sleeves, last24)
+  // A sleeve whose income cannot be read would leave its capital in the denominator with none of its income: not measured.
+  empty.apr24h = earnedKnown ? await netApr24h(db, sleeves, last24) : { pct: null, reason: 'not-measured' }
   const status = (): 'complete' | 'partial' => (notCounted.size ? 'partial' : 'complete')
   const out = { ...empty, notCounted: [...notCounted].sort(), status: status() }
   if (!earnedKnown) return out
