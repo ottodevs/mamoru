@@ -84,6 +84,16 @@ for unit in "${units[@]}"; do
   tar -C "$state_dir" --exclude='*.bak*' --exclude='*.log' --exclude='*.tmp' \
     --warning=no-file-changed --warning=no-file-removed -cf - . | tar -C "$dest/state" -xf - || rc=$?
   [ "$rc" -le 1 ] || { echo "$unit: reading the state failed (tar exit $rc); bundle aborted" >&2; exit 1; }
+  # Exit 1 also covers a file that vanished before tar read it. The copy must hold every state file the dir holds now:
+  # one missing is copied again (the operator replaces files by rename, so the path is there again); one that still
+  # cannot be copied while it exists aborts the bundle, so an incomplete copy never becomes the newest backup.
+  while IFS= read -r -d '' rel; do
+    [ -f "$dest/state/$rel" ] && continue
+    mkdir -p "$(dirname "$dest/state/$rel")"
+    cp -p "$state_dir/$rel" "$dest/state/$rel" 2>/dev/null && continue
+    [ -e "$state_dir/$rel" ] || continue
+    echo "$unit: ${rel} could not be copied; bundle aborted" >&2; exit 1
+  done < <(cd "$state_dir" && find . -type f ! -name '*.bak*' ! -name '*.log' ! -name '*.tmp' -print0)
   [ -n "$(ls -A "$dest/state")" ] || { echo "$unit: empty state; bundle aborted" >&2; exit 1; }
   while IFS= read -r -d '' f; do
     if ! jq -e . "$f" >/dev/null 2>&1; then
