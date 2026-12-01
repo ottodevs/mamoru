@@ -60,6 +60,35 @@ export type BudgetSnapshot = {
   forecastExhaustedAt: string | null
 }[]
 
+/** otto/mamoru#420: a provider's budget standing, in its own unit. */
+export type BudgetLeft = { left: number; budget: number; resetAt: number }
+
+/** otto/mamoru#420: under this much time to its reset, a budget's rate is taken over this much (no division by ~0). */
+const MIN_RESET_WINDOW_MS = 60 * 60_000
+
+/**
+ * otto/mamoru#420: the share of reads each candidate provider starts, from what is left of its budget. A provider's rate
+ * is the requests of `method` its budget still pays for, spread over the time to its reset, divided among the candidates
+ * on the same plan (one domain, one budget), times its configured weight. Reads drawn this way spend every budget down
+ * to its reset together, instead of the first provider in the list running dry. A provider without a budget takes the
+ * mean rate of those with one (the configured weight alone when none has one); a spent budget weighs 0. Pure.
+ */
+export function budgetWeights(cands: readonly { domain: string; weight: number; standing: BudgetLeft | null }[], method: string, now: number): number[] {
+  const sharing = new Map<string, number>()
+  for (const c of cands) if (c.weight > 0) sharing.set(c.domain, (sharing.get(c.domain) ?? 0) + 1)
+  const rates = cands.map((c) => {
+    if (!(c.weight > 0) || !c.standing) return null
+    const requests = c.standing.left / Math.max(unitsFor(c.domain, method), 1)
+    return requests / Math.max(c.standing.resetAt - now, MIN_RESET_WINDOW_MS) / (sharing.get(c.domain) ?? 1)
+  })
+  const known = rates.filter((r): r is number => r !== null)
+  if (!known.length) return cands.map((c) => (c.weight > 0 ? c.weight : 0))
+  // Every budget spent: a provider without one takes the reads alone, at its configured weight.
+  const live = known.filter((r) => r > 0)
+  const mean = live.length ? live.reduce((a, b) => a + b, 0) / live.length : 1
+  return cands.map((c, i) => (c.weight > 0 ? c.weight * (rates[i] ?? mean) : 0))
+}
+
 const MAX_DOMAINS = 32
 const MIN_RATE_WINDOW_MS = 60 * 60_000
 
@@ -133,6 +162,18 @@ export class BudgetBook {
       })
     }
     return out
+  }
+
+  /**
+   * otto/mamoru#420: what is left of `domain`'s budget in its current cycle and when the cycle resets; null without a
+   * budget. Counted by this process only: a key another process also uses has less left than this says.
+   */
+  left(domain: string, now: number = Date.now()): BudgetLeft | null {
+    const budget = this.budgets[domain]
+    if (!budget) return null
+    const kept = this.periods.get(domain)
+    const used = kept && kept.start === cycleStart(domain, now, this.resetDays) ? kept.units : 0
+    return { left: Math.max(0, budget - used), budget, resetAt: nextReset(domain, now, this.resetDays) }
   }
 
   /** This cycle's period of `domain`, started afresh at a reset. Null past MAX_DOMAINS new domains (the rest are not counted). */
