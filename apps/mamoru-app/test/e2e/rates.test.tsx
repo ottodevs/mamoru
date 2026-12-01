@@ -308,6 +308,12 @@ describe('working capital: APR 30d and Earned', () => {
     expect(text).not.toContain('Current rate')
     expect(text).not.toContain('Monthly rate')
   })
+  test("first 30 days (#481): a pool that earned but has no APR of its own yet shows the pool's 30-day rate; later, n/a", () => {
+    const young = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} firstDays pools={view([{ pool: 'pool:USDC/USDT/100', earnedUsd: 1.23, aprPct: null }])} />)
+    expect(young.html).toMatch(/data-testid="position-apr"[^>]*><span class="sr-only">APR · 30d <\/span>4\.5%/)
+    const old = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} pools={view([{ pool: 'pool:USDC/USDT/100', earnedUsd: 1.23, aprPct: null }])} />)
+    expect(old.html).toMatch(/data-testid="position-apr"[^>]*><span class="sr-only">APR · 30d <\/span>n\/a/)
+  })
   test('a pool with earnings shows its APR and earned; none measured says n/a and why; not loaded shows n/a only', () => {
     const got = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} pools={view([{ pool: 'pool:USDC/USDT/100', earnedUsd: 1.23, aprPct: 4.5 }])} />)
     expect(got.html).toMatch(/data-testid="position-apr"[^>]*><span class="sr-only">APR · 30d <\/span>4\.5%/)

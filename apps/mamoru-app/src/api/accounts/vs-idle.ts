@@ -28,6 +28,7 @@
 //   definition as the 30-day one over the last day of income (realized only) and of worked capital.
 import type { Db } from '../env.ts'
 import { loadEarned } from '../earned.ts'
+import { loadVaultSavingsUsd } from '../savings-ledger.ts'
 import { sleevesOfUser } from './store.ts'
 import { loadWorked } from './worked.ts'
 import { COVERAGE_MIN, coverage, sampledIntervals, sampledShare, type Interval } from './sampled.ts'
@@ -53,12 +54,11 @@ export function mamoruFeeUsdc(income: readonly IncomeRow[], until: number): bigi
 export type NotCounted = 'flows' | 'fees' | 'vault-yield' | 'history' | 'costs' | 'value'
 /** `pct` null: `first-30-days` (the account is younger than the window) or `not-measured` (no worked capital or no read yet). */
 /**
- * otto/mamoru#413 seam: harvested yield kept in the Stable vault as a separate savings layer. It is already inside total
- * value and inside `feesUsd` (it is earned), so no row changes; `savingsUsd` is only what the Working capital Stable row
- * shows next to the bucket amount. The ledger tagging is another session's: until it exists this is 0. Savings never
- * count toward a share or mix.
+ * otto/mamoru#413: harvested yield kept in the Stable vault as a separate savings layer. It is already inside total value
+ * and inside `feesUsd` (it is earned), so no row changes; `savingsUsd` is only what the Working capital Stable row shows
+ * next to the bucket amount: the vault part of the operator's savings books (account_savings_daily, otto/mamoru#481,
+ * savings-ledger.ts loadVaultSavingsUsd). Savings never count toward a share or mix.
  */
-export const SAVINGS_USD_UNTIL_TAGGED = 0
 
 export type AprView = { pct: number | null; reason: 'first-30-days' | 'not-measured' | null }
 export type VsIdleView = {
@@ -74,7 +74,7 @@ export type VsIdleView = {
   pendingUsd: number
   /** Per pool or vault: what it earned the owner (net) and its APR 30d, for the Working capital table. */
   pools: PoolEarning[]
-  /** Savings layer inside the figures above (otto/mamoru#413 seam, 0 until the ledger tags it). */
+  /** Savings inside the owner's vaults, from the operator's savings books (0 without a vouched, recent row). */
   savingsUsd: number
   /** APR · 30-day avg, net of the fee (see the header). */
   apr: AprView
@@ -115,7 +115,7 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
   const { view, pending } = await loadValueSeriesDetail(db, userId, now)
   const complete = baselineComplete ?? isComplete(view.netDeposited)
   const last = view.points.at(-1)
-  const empty: VsIdleView = { asOf: view.asOf, totalUsd: last?.usd ?? null, netDeposited: view.netDeposited, since: view.points[0]?.day ?? null, breakdown: null, pendingUsd: last ? usd(toCents(BigInt(pending.get(last.day) ?? 0))) : 0, savingsUsd: SAVINGS_USD_UNTIL_TAGGED, pools: [], apr: { pct: null, reason: 'not-measured' }, apr24h: { pct: null, reason: 'not-measured' }, valueUsd: null, status: 'partial', notCounted: [], series: [], values: [] }
+  const empty: VsIdleView = { asOf: view.asOf, totalUsd: last?.usd ?? null, netDeposited: view.netDeposited, since: view.points[0]?.day ?? null, breakdown: null, pendingUsd: last ? usd(toCents(BigInt(pending.get(last.day) ?? 0))) : 0, savingsUsd: 0, pools: [], apr: { pct: null, reason: 'not-measured' }, apr24h: { pct: null, reason: 'not-measured' }, valueUsd: null, status: 'partial', notCounted: [], series: [], values: [] }
   if (!last) return empty
   const notCounted = new Set<NotCounted>()
   // The value itself is stale or carries a chain forward (value-series `partial`): the figure is an estimate.
@@ -159,6 +159,7 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
   if (!earnedKnown) notCounted.add('fees')
   if (!gasKnown) notCounted.add('costs')
   empty.pools = await loadPoolEarnings(db, sleeves)
+  empty.savingsUsd = await loadVaultSavingsUsd(db, sleeves, now)
   empty.apr = await netApr30d(db, sleeves, income, view.points[0]?.day ?? null)
   // A sleeve whose income cannot be read would leave its capital in the denominator with none of its income: not measured.
   empty.apr24h = earnedKnown ? await netApr24h(db, sleeves, last24) : { pct: null, reason: 'not-measured' }

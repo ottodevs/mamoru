@@ -387,7 +387,7 @@ export function positionDescription(p: FundingView['positions'][number]): string
 /** A percentage with one decimal ("49.8%"), n/a without a figure. */
 const pct1 = (v: number | null | undefined) => (v === null || v === undefined ? homeCopy.na : `${v.toFixed(1)}%`)
 
-function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = false, savingsUsd = 0 }: { p: FundingView['positions'][number] & { chainId?: number }; r: PositionRate; i: number; readFromChain?: boolean; hold?: string; /** The pool's earnings; null: none measured; undefined: not shown on this row. */ earn?: VsIdleView['pools'][number] | null; loaded?: boolean; savingsUsd?: number }) {
+function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = false, savingsUsd = 0, planAprPct = null }: { p: FundingView['positions'][number] & { chainId?: number }; r: PositionRate; i: number; readFromChain?: boolean; hold?: string; /** The pool's earnings; null: none measured; undefined: not shown on this row. */ earn?: VsIdleView['pools'][number] | null; loaded?: boolean; savingsUsd?: number; /** otto/mamoru#481: the pool's own 30-day rate, shown in the account's first 30 days when its own APR is not measured yet. */ planAprPct?: number | null }) {
   // Pools show their token split under the amount, USDC first (v23: "182.40 USDC · 0.0571 WETH"); a vault shows its savings there.
   const legs = p.vault ? [] : positionAmounts(p).filter((l) => l.amount !== '0').sort((a, b) => (a.token === 'USDC' ? -1 : b.token === 'USDC' ? 1 : 0))
   // otto/mamoru#210: USDC supplied to a lending vault: one token, the vault as venue, always earning.
@@ -404,7 +404,7 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
   // otto/mamoru#216: against a target, the share is of the whole account (the target's own base); otherwise of working capital.
   // otto/mamoru#469: the vault's value holds its savings, so the share counts them; the target itself is not shown (v23).
   const share = r.targetPct !== null && r.accountPct !== null ? r.accountPct : r.sharePct
-  const apr = earn === undefined && loaded ? null : (earn?.aprPct ?? null)
+  const apr = earn === undefined && loaded ? null : (earn?.aprPct ?? planAprPct ?? null)
   const marks = (size: number) => (
     <span className="wc-marks" aria-hidden="true">
       {tokens.map((t, k) => (
@@ -521,7 +521,7 @@ function holdsApply(p: { chainId?: number }, homeChain: number): boolean {
  * Notices that need the owner's signature are never passed here: they are the "Needs your signature" band above
  * everything (otto/mamoru#470, SignBanner).
  */
-export function Working({ f, s, apy, price = null, onStop, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, transfers = [], notes = [] }: { f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStop: (() => void) | null; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
+export function Working({ f, s, apy, price = null, onStop, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [] }: { f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStop: (() => void) | null; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
   const n = f.positions.length
   const homeChain = useChain().chainId
   // otto/mamoru#216: targets are shares of the whole account, sleeves on other chains included; while their value is
@@ -595,7 +595,9 @@ export function Working({ f, s, apy, price = null, onStop, onStart = null, other
               // One figure per pool or vault: a second position of the same one (a re-range in flight) shows none.
               const first = order.findIndex((j) => (f.positions[j]!.vault ? f.positions[j]!.vault!.name : f.positions[j]!.pool) === key) === i
               const savings = rows[k]!.bucket === 'Stable' && p.vault && savingsUsd > 0 && first ? savingsUsd : 0
-              return <PositionRow key={`${p.chainId ?? ''}:${p.tokenId}`} p={p} r={rows[k]!} i={i} earn={pools === null ? undefined : first ? (pools.find((x) => x.pool === key) ?? null) : undefined} loaded={pools !== null} savingsUsd={savings} readFromChain={f.source === 'chain'} hold={holdsApply(p, homeChain) ? f.engine?.rangeHolds?.find((h) => h.tokenId === p.tokenId)?.code : undefined} />
+              const earn = pools === null ? undefined : first ? (pools.find((x) => x.pool === key) ?? null) : undefined
+              const planAprPct = firstDays && earn && earn.aprPct === null ? (apy?.byPool?.find((b) => b.pool === key)?.monthlyPct ?? null) : null
+              return <PositionRow key={`${p.chainId ?? ''}:${p.tokenId}`} p={p} r={rows[k]!} i={i} earn={earn} loaded={pools !== null} savingsUsd={savings} planAprPct={planAprPct} readFromChain={f.source === 'chain'} hold={holdsApply(p, homeChain) ? f.engine?.rangeHolds?.find((h) => h.tokenId === p.tokenId)?.code : undefined} />
             })}
           </ul>
         </>
@@ -1757,7 +1759,7 @@ export function HomeView({ accountKey }: { accountKey: string }) {
           {/* otto/mamoru#311: the one approval says when it is done; that needs no signature, so it stays a card here. */}
           {!canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
           {/* otto/mamoru#263: the move to the mix with Monad, step by step, while it runs and for a day after. */}
-          {noPositions ? capNotes : <Working f={whole!.f} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} notes={[...(readingNotes ? [readingNotes] : []), ...(capNotes ? [capNotes] : [])]} onStop={!fromChain && (f.active || whole!.f.positions.length > 0) ? () => setDialog('stop') : null} onStart={canRestart ? start : null} />}
+          {noPositions ? capNotes : <Working f={whole!.f} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} notes={[...(readingNotes ? [readingNotes] : []), ...(capNotes ? [capNotes] : [])]} onStop={!fromChain && (f.active || whole!.f.positions.length > 0) ? () => setDialog('stop') : null} onStart={canRestart ? start : null} />}
           <Idle f={whole!.f} s={whole!.s} home={s as Split} />
           <History ops={opList} onRetry={retry} loaded={ops.isSuccess} />
         </>
