@@ -366,3 +366,32 @@ describe('recovery kit', () => {
     expect((await h.request(`/api/onboarding/kit?accountKey=${a.owner.accountKey}`)).status).toBe(401)
   })
 })
+
+// otto/mamoru#473: Log out clears this device's session cookie; the session view says whether the kit was saved.
+describe('signout and recoverySaved', () => {
+  test('signout answers with an expired __Host- session cookie; another origin is refused', async () => {
+    const h = harness()
+    const { cookie } = await onboard(h, PASSKEY_A)
+    const out = await h.post('/api/auth/signout', {}, { cookie })
+    expect(out.status).toBe(200)
+    expect(await out.json()).toEqual({ ok: true })
+    const set = out.headers.get('set-cookie') ?? ''
+    expect(set).toMatch(/^__Host-mamoru_session=;/)
+    expect(set).toContain('Max-Age=0')
+    expect(set).toContain('Path=/')
+    expect(set).toContain('Secure')
+    expect((await h.post('/api/auth/signout', {}, { cookie, origin: 'https://evil.example' })).status).toBe(403)
+    // Without a session it answers the same.
+    expect((await h.post('/api/auth/signout', {})).status).toBe(200)
+  })
+
+  test('the session view reports recoverySaved false until the kit is acknowledged', async () => {
+    const h = harness()
+    const { cookie, owner } = await onboard(h, PASSKEY_A)
+    const before = (await (await h.request('/api/session', { cookie })).json()) as SessionView
+    expect(before.recoverySaved).toBe(false)
+    expect((await h.post('/api/onboarding/recovery-ack', { accountKey: owner.accountKey }, { cookie })).status).toBe(200)
+    const after = (await (await h.request('/api/session', { cookie })).json()) as SessionView
+    expect(after.recoverySaved).toBe(true)
+  })
+})

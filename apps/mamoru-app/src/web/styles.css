@@ -2341,12 +2341,8 @@ a.wc-link:hover {
   height: 1.6rem;
   transform: rotate(-90deg);
 }
-.panel-head:hover .chev,
-.foot-link:hover .chev {
+.panel-head:hover .chev {
   border-color: var(--color-ink);
-}
-.foot-link:hover .chev-right {
-  transform: rotate(-90deg) translateY(2px);
 }
 
 .wc-unit {
@@ -2542,36 +2538,30 @@ a.wc-link:hover {
   }
 }
 
-/* Footer (#226): three tappable rows, three columns on wide screens; the seal signs off centred under them. */
+/* Footer (#226, #473): three plain links in a row, centred, serif emerald underlined; the seal and "Mamoru" under them. */
 .foot {
   margin-top: auto;
-  padding-top: 1.25rem;
+  padding-top: 4.5rem;
+  text-align: center;
 }
 .foot-links {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0 1.5rem;
-  border-top: 1px solid var(--color-wash);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.25rem 2.75rem;
 }
 .foot-link {
-  all: unset;
-  box-sizing: border-box;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  min-height: 3.25rem;
-  padding: 0.85rem 0;
-  border-bottom: 1px solid var(--color-wash);
-  font-size: 0.95rem;
-  color: var(--color-ink);
-  cursor: pointer;
+  font-family: var(--font-serif);
+  font-size: 1.25rem;
+  color: var(--color-emerald);
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 0.3em;
   -webkit-tap-highlight-color: transparent;
   transition: color 200ms ease-out;
 }
-.foot-link:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
+.foot-link:hover {
+  color: var(--color-ink);
 }
 .foot-link:focus-visible {
   outline: 2px solid var(--color-emerald);
@@ -2585,18 +2575,77 @@ a.wc-link:hover {
 .seal {
   display: inline-flex;
   align-items: center;
-  gap: 0.8rem;
+  gap: 0.75rem;
 }
 .seal-word {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  letter-spacing: 0.4em;
-  color: var(--color-muted);
+  font-family: var(--font-serif);
+  font-size: 1.375rem;
+  color: var(--color-ink);
+}
+
+/* Recovery kit band (#473): full width at the very top of Portfolio, washed green, until the kit is saved. */
+.kit-band {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem 1.75rem;
+  padding: 0.875rem 1.25rem;
+  background: color-mix(in srgb, var(--color-emerald) 12%, var(--color-rice));
+  border-bottom: 1px solid color-mix(in srgb, var(--color-emerald) 25%, var(--color-rice));
+  font-family: var(--font-serif);
+  font-size: 1.125rem;
+}
+.kit-band-save {
+  all: unset;
+  color: var(--color-emerald);
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 0.3em;
+  cursor: pointer;
+}
+.kit-band-save:hover {
+  color: var(--color-ink);
+}
+.kit-band-save:focus-visible {
+  outline: 2px solid var(--color-emerald);
+  outline-offset: 2px;
+}
+.kit-band-save:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
+.kit-band-err {
+  flex-basis: 100%;
+  text-align: center;
+  font-size: 0.9rem;
+  color: var(--color-alert);
+}
+
+/* Footer pages (#473): How Mamoru works, Help, Feedback. */
+.info-title {
+  margin: 0 0 1.5rem;
+  font-size: 2rem;
+  font-weight: 400;
+}
+.info-body {
+  max-width: 40rem;
+}
+
+@media (max-width: 640px) {
+  .foot-links {
+    gap: 0.25rem 1.375rem;
+  }
+  .foot-link {
+    font-size: 1rem;
+  }
+  .kit-band {
+    justify-content: space-between;
+    gap: 0.35rem 0.875rem;
+    font-size: 0.95rem;
+  }
 }
 @media (max-width: 760px) {
-  .foot-links {
-    grid-template-columns: 1fr;
-  }
   .panel-sum {
     font-size: 1.3rem;
   }

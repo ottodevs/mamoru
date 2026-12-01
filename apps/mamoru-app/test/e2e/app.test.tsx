@@ -180,7 +180,7 @@ describe('deposit cap', () => {
     expect(html).toContain('data-testid="start"')
     expect(text).toContain('Start refused: 26.92 USDC is over the 25 USDC cap')
     expect(text).not.toContain('Approve again')
-    expect(text.split('Save recovery kit')[0]).not.toContain('!')
+    expect(text.split('How Mamoru works Help Feedback')[0]).not.toContain('!')
   })
   // otto/mamoru#469 (spec section 5): the limit is an engine note inside Working capital, never a card above the panels.
   test('the over-cap notice sits inside Working capital, under its status line', async () => {
@@ -918,7 +918,8 @@ describe('live balance down', () => {
     expect(html).toMatch(/<button type="button" class="tr-btn dark" disabled/)
   })
   test('loaded, then down: Save recovery kit stays available (it does not need the operator)', async () => {
-    const { html } = await renderRoute('/', fixtureSession, funded, { fundingDown: true, lastBalance })
+    // otto/mamoru#473: the kit is the band at the top, shown while it is not saved.
+    const { html } = await renderRoute('/', { ...fixtureSession, recoverySaved: false }, funded, { fundingDown: true, lastBalance })
     expect(html).not.toMatch(/disabled[^>]*>Save recovery kit/)
     expect(html).toContain('Save recovery kit')
   })

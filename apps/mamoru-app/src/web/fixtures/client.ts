@@ -191,7 +191,8 @@ const signTwoApproval = (): Partial<FundingView> => ({
   },
 })
 const sleeveState = { sleeves: monadOn || signTwo ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453), sleeveOf(MONAD_FIXTURE_KEY, 143)] : monadUpgrade ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453)] : null }
-const sessionNow = (): SessionView => (sleeveState.sleeves ? { ...fixtureSession, sleeves: sleeveState.sleeves } : fixtureSession)
+// otto/mamoru#473: the kit band shows until the kit is saved; ?kitsaved (dev only) starts with it saved.
+const sessionNow = (): SessionView => ({ ...fixtureSession, recoverySaved: liveState.kitSaved, ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
 const renewdue = param('renewdue')
@@ -295,6 +296,7 @@ const liveState = {
   // ?sibling (dev only, #311): Mamoru can take over what is on Ethereum with one approval (with ?wrongchaineth for the ETH).
   sibling: { state: 'none', offered: param('sibling') } as EthereumSiblingView,
   owner: !fresh,
+  kitSaved: param('kitsaved'),
   transferUsdc: 0n,
 }
 
@@ -418,7 +420,14 @@ export const fixtureClient: ApiClient = {
     return delay(fixtureSession)
   },
   recoveryKit: () => delay({ chainId: 8453, address: FIXTURE_ADDRESS, fixture: true }),
-  ackRecovery: () => delay({ ok: true as const }),
+  ackRecovery: () => {
+    liveState.kitSaved = true
+    return delay({ ok: true as const })
+  },
+  signOut: () => {
+    liveState.owner = false
+    return delay({ ok: true as const })
+  },
   funding: (k) =>
     operatorDown || (operatorLate && fundingReads++ > 0)
       ? new Promise((_, reject) => setTimeout(() => reject(new ApiRequestError(503, { error: 'The operator is not reachable. Nothing was sent. Try again.', code: 'OPERATOR_UNAVAILABLE' })), 150))

@@ -1,5 +1,6 @@
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect, type RouterHistory } from '@tanstack/react-router'
 import { AddMoneyPage } from './routes/add-money.tsx'
+import { HelpPage, HowItWorksPage, SendFeedbackPage } from './routes/footer-pages.tsx'
 import { IndexPage } from './routes/index.tsx'
 import { NotFound, RootLayout } from './routes/root.tsx'
 import { StatsPage } from './routes/stats.tsx'
@@ -15,6 +16,10 @@ export function buildRouter(history?: RouterHistory) {
     createRoute({ getParentRoute: () => rootRoute, path: '/', component: IndexPage, validateSearch: (s: Record<string, unknown>): { signin?: true } => (s.signin ? { signin: true } : {}) }),
     createRoute({ getParentRoute: () => rootRoute, path: '/add', component: AddMoneyPage }),
     createRoute({ getParentRoute: () => rootRoute, path: '/stats', component: StatsPage }),
+    // otto/mamoru#473: the footer's links, a page each.
+    createRoute({ getParentRoute: () => rootRoute, path: '/how-it-works', component: HowItWorksPage }),
+    createRoute({ getParentRoute: () => rootRoute, path: '/help', component: HelpPage }),
+    createRoute({ getParentRoute: () => rootRoute, path: '/feedback', component: SendFeedbackPage }),
     createRoute({ getParentRoute: () => rootRoute, path: '/lab', component: lazyRouteComponent(() => import('./lab/page.tsx'), 'LabPage') }),
     createRoute({ getParentRoute: () => rootRoute, path: '/onboarding', beforeLoad: home }),
     createRoute({ getParentRoute: () => rootRoute, path: '/dashboard', beforeLoad: home }),

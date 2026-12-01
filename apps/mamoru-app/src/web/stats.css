@@ -1,22 +1,29 @@
 /* Spec 013 (amendment A1): navigation, Stats page, the Portfolio's Total value block and shared charts.
-   Ported from the approved mockups (PR #302); app tokens only, every selector scoped (sx-, pf-, cx-, main-tabs,
-   tab-bar) so nothing else in the app changes. */
+   Ported from the approved mockups (PR #302); app tokens only, every selector scoped (sx-, pf-, cx-, top-nav,
+   main-tabs) so nothing else in the app changes. */
 
-/* Navigation: tabs beside the brand (desktop), a bar fixed at the bottom (<= 640 px). */
-.main-tabs { display: flex; gap: 1.75rem; }
-.main-tabs a { font-family: var(--font-mono); font-size: .78rem; letter-spacing: .08em; text-transform: uppercase; text-decoration: none; color: var(--color-muted); padding: .45rem 0; border-bottom: 1.5px solid transparent; }
+/* Navigation (#473, v23 / stats v4): one bar at the top on every width: mark, PORTFOLIO, STATS, and LOG OUT at the right. */
+.top-nav { display: flex; align-items: center; gap: 3.5rem; margin-bottom: 1.75rem; }
+.top-nav .brand { gap: 1rem; font-size: 1.875rem; letter-spacing: 0; }
+.top-nav .brand img { width: 48px; height: 48px; }
+.main-tabs { display: flex; gap: 3.5rem; }
+.main-tabs a { font-family: var(--font-mono); font-size: .8125rem; letter-spacing: .14em; text-transform: uppercase; text-decoration: none; color: var(--color-stone); padding: .5rem 0 .55rem; border-bottom: 2px solid transparent; }
 .main-tabs a[aria-current="page"] { color: var(--color-ink); border-bottom-color: var(--color-emerald); }
 .main-tabs a:hover { color: var(--color-ink); }
-.tab-bar { display: none; }
-.nav-left { display: flex; align-items: center; gap: 2.5rem; }
+.top-nav-end { margin-left: auto; display: flex; align-items: center; gap: 1.375rem; }
+.log-out { all: unset; display: inline-flex; align-items: center; gap: .5rem; font-family: var(--font-mono); font-size: .8125rem; letter-spacing: .14em; text-transform: uppercase; color: var(--color-ink); cursor: pointer; min-height: 2.75rem; -webkit-tap-highlight-color: transparent; }
+.log-out:hover { color: var(--color-emerald); }
+.log-out:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
+.log-out:disabled { opacity: .5; cursor: progress; }
 @media (max-width: 640px) {
-  .main-tabs { display: none; }
-  .tab-bar { display: grid; grid-template-columns: 1fr 1fr; position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; background: var(--color-rice); border-top: 1px solid var(--color-ink); padding-bottom: env(safe-area-inset-bottom); }
-  .tab-bar a { display: flex; flex-direction: column; align-items: center; gap: .25rem; padding: .6rem 0 .7rem; text-decoration: none; font-family: var(--font-mono); font-size: .68rem; letter-spacing: .1em; text-transform: uppercase; color: var(--color-muted); }
-  .tab-bar a svg { width: 20px; height: 20px; }
-  .tab-bar a[aria-current="page"] { color: var(--color-ink); }
-  .tab-bar a[aria-current="page"] svg { color: var(--color-emerald); }
-  .has-tab-bar { padding-bottom: 5.5rem !important; }
+  .top-nav { gap: 1.5rem; margin-bottom: 1.25rem; }
+  .top-nav .brand span { display: none; }
+  .top-nav .brand img { width: 40px; height: 40px; }
+  .main-tabs { gap: 1.5rem; }
+  .main-tabs a { font-size: .8125rem; }
+  .log-out { font-size: .6875rem; gap: .375rem; }
+  /* The sync pill shows on small screens only when the read is down. */
+  .top-nav .live:not(.is-down) { display: none; }
 }
 
 /* Charts */
@@ -59,8 +66,7 @@
 /* Stats page (v4, otto/mamoru#474: mockups stats-v4 at 1280 and 390 px) */
 .page.sx { width: min(75rem, calc(100% - 5rem)); }
 .sx { font-feature-settings: "tnum" 1, "lnum" 1; }
-.sx-top { display: flex; align-items: center; gap: 2.5rem; margin-bottom: .5rem; }
-.sx-signin { margin-left: auto; font-family: var(--font-mono); font-size: .75rem; letter-spacing: .06em; text-transform: uppercase; text-decoration: underline; text-underline-offset: 3px; color: var(--color-muted); }
+.sx-signin { font-family: var(--font-mono); font-size: .75rem; letter-spacing: .06em; text-transform: uppercase; text-decoration: underline; text-underline-offset: 3px; color: var(--color-muted); }
 .sx-head { padding: 2.5rem 0 0; }
 .sx-head h1 { font-weight: 400; font-size: 2.75rem; line-height: 1.05; margin: 0 0 .25rem; letter-spacing: -.01em; }
 .sx-head p { margin: 0; color: var(--color-muted); font-family: var(--font-mono); font-size: .875rem; }
@@ -144,9 +150,7 @@
 }
 
 @media (max-width: 640px) {
-  .nav-left { gap: 1rem; }
   .page.sx { width: calc(100% - 2.5rem); }
-  .sx-top { gap: 1rem; }
   .sx-head { padding-top: 1.75rem; }
   .sx-head h1 { font-size: 2.125rem; }
   .sx-hero { flex-direction: column; align-items: flex-start; gap: 1.25rem; margin-top: 1.75rem; }

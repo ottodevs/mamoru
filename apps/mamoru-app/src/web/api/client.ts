@@ -78,6 +78,8 @@ export type ApiClient = {
   /** Returning owner: a one-time challenge, then the passkey assertion over it. signIn sets the session cookie. */
   signInChallenge(): Promise<SignInChallenge>
   signIn(body: SignInRequest): Promise<SessionView>
+  /** otto/mamoru#473: Log out. The server clears this device's session cookie. */
+  signOut(): Promise<{ ok: true }>
   recoveryKit(accountKey: string): Promise<unknown>
   ackRecovery(accountKey: string): Promise<{ ok: true }>
   // Live happy path (fundsGate 'live'). Owner actions are prepared by the API and signed by the passkey here.
@@ -186,6 +188,7 @@ export const httpClient: ApiClient = {
   createOwner: (body) => request<OwnerResponse>('/api/onboarding/owner', { method: 'POST', body: JSON.stringify(body) }),
   signInChallenge: () => post<SignInChallenge>('/api/auth/challenge'),
   signIn: (body) => post<SessionView>('/api/auth/signin', body),
+  signOut: () => post<{ ok: true }>('/api/auth/signout'),
   recoveryKit: (accountKey) => request<unknown>(`/api/onboarding/kit?accountKey=${encodeURIComponent(accountKey)}`),
   ackRecovery: (accountKey) =>
     request<{ ok: true }>('/api/onboarding/recovery-ack', { method: 'POST', body: JSON.stringify({ accountKey }) }),

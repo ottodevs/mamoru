@@ -1,5 +1,4 @@
 import { signatureCopy } from '../lib/signature.ts'
-import { Modal } from './ui.tsx'
 
 export const howCopy = {
   trigger: 'How Mamoru works',
@@ -18,10 +17,11 @@ export const howCopy = {
   ],
 }
 
-/** #226: the explanation lives in the app; the repository and the networks are one tap further, never the first stop. */
-export function HowItWorks({ open, onClose }: { open: boolean; onClose: () => void }) {
+/** #226: the explanation lives in the app; the repository and the networks are one tap further, never the first stop.
+ * otto/mamoru#473: its own page, from the footer link. */
+export function HowItWorks() {
   return (
-    <Modal open={open} onClose={onClose} title={howCopy.title}>
+    <>
       <ol className="how-steps">
         {howCopy.steps.map((s, i) => (
           <li key={s.title} style={{ ['--i' as string]: i }}>
@@ -49,6 +49,6 @@ export function HowItWorks({ open, onClose }: { open: boolean; onClose: () => vo
           </li>
         ))}
       </ul>
-    </Modal>
+    </>
   )
 }

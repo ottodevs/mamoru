@@ -1,4 +1,5 @@
 import { Hono, type Context } from 'hono'
+import { deleteCookie } from 'hono/cookie'
 import type { SessionView, SignInChallenge } from '@mamoru/domain'
 import type { AppEnv } from '../context.ts'
 import { apiError } from '../errors.ts'
@@ -6,6 +7,7 @@ import { accountByCredential, advanceSignCount, type AccountRow } from '../accou
 import { issueChallenge, openChallenge, spendChallenge } from './challenge.ts'
 import { SIGNIN_LIMITS, allow, count, countNothing, credentialKey, ipKey } from './rate-limit.ts'
 import { assertionShape } from '@mamoru/account/live'
+import { SESSION_COOKIE } from './device-session.ts'
 import { DECOY_KEY, checkClaims, decodeB64url, signCountOf, verifyP256 } from './webauthn.ts'
 
 // Returning owner (otto/mamoru#6): a device without a session proves it holds the passkey that owns an account, and
@@ -105,4 +107,13 @@ signIn.post('/signin', async (c) => {
   c.set('accountKey', account.account_key)
   const view: SessionView = { ...session, accountKey: account.account_key }
   return c.json(view)
+})
+
+// otto/mamoru#473: Log out. The session cookie is HttpOnly, so only the server can take it off this device. The cookie is
+// signed and stateless: logging out ends the session on this device; it does not revoke a copy taken elsewhere, which
+// still lapses at its 30-day expiry. Answers the same with or without a session, and the origin check (sameOrigin)
+// keeps another site from logging the owner out.
+signIn.post('/signout', (c) => {
+  deleteCookie(c, SESSION_COOKIE, { prefix: 'host', path: '/', secure: true })
+  return c.json({ ok: true as const })
 })

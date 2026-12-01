@@ -70,7 +70,7 @@ describe('the monad_sleeves gate', () => {
     const h = harness()
     const { cookie, base } = await owner(h)
     const session = (await (await at(h, BETA, '/api/session', cookie)).json()) as SessionView
-    expect(session).toEqual({ userId: session.userId, accountKey: base.accountKey })
+    expect(session).toEqual({ userId: session.userId, accountKey: base.accountKey, recoverySaved: false })
     expect((await at(h, BETA, '/api/sleeves', cookie, { method: 'POST', body: JSON.stringify({ chainId: 143 }) })).status).toBe(404)
   })
 
@@ -80,7 +80,7 @@ describe('the monad_sleeves gate', () => {
     const { cookie, base } = await owner(h)
     seedSleeve(h, base)
     const session = (await (await at(h, PREVIEW, '/api/session', cookie)).json()) as SessionView
-    expect(session).toEqual({ userId: session.userId, accountKey: base.accountKey })
+    expect(session).toEqual({ userId: session.userId, accountKey: base.accountKey, recoverySaved: false })
   })
 
   test('flag off on prod: the session is what it was', async () => {
@@ -88,7 +88,7 @@ describe('the monad_sleeves gate', () => {
     const { cookie, base } = await owner(h)
     seedSleeve(h, base)
     const session = (await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView
-    expect(session).toEqual({ userId: session.userId, accountKey: base.accountKey })
+    expect(session).toEqual({ userId: session.userId, accountKey: base.accountKey, recoverySaved: false })
   })
 })
 

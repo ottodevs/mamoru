@@ -3,41 +3,39 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { FeedbackDialog, feedbackCopy, FeedbackForm } from '../../src/web/components/feedback-dialog.tsx'
+import { FeedbackFlow, feedbackCopy, FeedbackForm, type FeedbackStart } from '../../src/web/components/feedback-dialog.tsx'
 import { fixtureClient, fixtureConfig, fixtureFunding, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY } from '../../src/web/fixtures/empty-account.ts'
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
 import { buildRouter } from '../../src/web/router.tsx'
 import { render } from './render.ts'
 
-/** FeedbackDialog uses react-query and the ApiContext; both need a provider even for a static render. */
-function dialog(open: boolean) {
+/** FeedbackFlow uses react-query and the ApiContext; both need a provider even for a static render. */
+function flow(start: FeedbackStart) {
   const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
   return render(
     <ApiContext.Provider value={fixtureClient}>
       <QueryClientProvider client={qc}>
-        <FeedbackDialog accountKey={FIXTURE_ACCOUNT_KEY} open={open} onClose={() => {}} />
+        <FeedbackFlow accountKey={FIXTURE_ACCOUNT_KEY} start={start} onLeave={() => {}} />
       </QueryClientProvider>
     </ApiContext.Provider>,
   )
 }
 
-describe('feedback dialog copy (#72)', () => {
-  test('closed: the dialog paints no content', () => {
-    const { html, text } = dialog(false)
-    expect(text).toBe('')
+describe('feedback pages (#72, #473)', () => {
+  test('Help opens the support form at once: no choice to make first', () => {
+    const { text, html } = flow('help')
+    expect(html).toContain('data-testid="feedback-form"')
     expect(html).not.toContain('data-testid="feedback-pick"')
+    expect(text).toContain(feedbackCopy.bodyLabel('support'))
   })
 
-  test('open, no path chosen yet: one button for help, two for feedback, no form field', () => {
-    const { text, html } = dialog(true)
-    expect(text).toContain(feedbackCopy.title)
-    expect(text).toContain(feedbackCopy.needHelp)
-    expect(text).toContain(feedbackCopy.haveFeedbackLead)
-    expect(text).toContain(feedbackCopy.bug)
-    expect(text).toContain(feedbackCopy.idea)
+  test('Feedback opens on the choice of bug or idea, no form field yet', () => {
+    const { text, html } = flow('feedback')
     expect(html).toContain('data-testid="feedback-pick"')
     expect(html).not.toContain('data-testid="feedback-form"')
+    expect(text).toContain(feedbackCopy.bug)
+    expect(text).toContain(feedbackCopy.idea)
   })
 
   test('the support form asks what help is needed; the bug form asks what went wrong; both carry the honeypot, contact and attach checkbox', () => {
@@ -65,27 +63,27 @@ describe('feedback dialog copy (#72)', () => {
     )
   })
 
-  test('Home, mounted: the trigger sits in the footer next to Save recovery kit', async () => {
-    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
-    qc.setQueryData(queryKeys.config, fixtureConfig)
-    qc.setQueryData(queryKeys.session, fixtureSession)
-    qc.setQueryData(queryKeys.pools, poolsResponse)
-    qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), fixtureFunding)
-    qc.setQueryData(queryKeys.ops(FIXTURE_ACCOUNT_KEY), { ops: [] })
-    qc.setQueryData(queryKeys.otherChains(FIXTURE_ACCOUNT_KEY), undefined)
-    const router = buildRouter(createMemoryHistory({ initialEntries: ['/'] }))
-    await router.load()
-    const { text } = render(
-      <ApiContext.Provider value={fixtureClient}>
-        <QueryClientProvider client={qc}>
-          <RouterProvider router={router} />
-        </QueryClientProvider>
-      </ApiContext.Provider>,
-    )
-    expect(text).toContain('Save recovery kit')
-    expect(text).toContain(feedbackCopy.trigger)
-    expect(text.indexOf('Save recovery kit')).toBeLessThan(text.indexOf(feedbackCopy.trigger))
-  })
+  for (const [path, title] of [
+    ['/help', feedbackCopy.help],
+    ['/feedback', feedbackCopy.feedback],
+  ] as const)
+    test(`${path} is a page of its own with the top bar and the footer`, async () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+      qc.setQueryData(queryKeys.config, fixtureConfig)
+      qc.setQueryData(queryKeys.session, fixtureSession)
+      const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
+      await router.load()
+      const { text, html } = render(
+        <ApiContext.Provider value={fixtureClient}>
+          <QueryClientProvider client={qc}>
+            <RouterProvider router={router} />
+          </QueryClientProvider>
+        </ApiContext.Provider>,
+      )
+      expect(html).toContain(`<h1 class="info-title">${title}</h1>`)
+      expect(html).toContain('data-testid="log-out"')
+      expect(text).toContain('How Mamoru works Help Feedback')
+    })
 })
 
 describe('fixture client (#72)', () => {
