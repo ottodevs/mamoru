@@ -4,7 +4,7 @@ import { baseRegistry } from '@mamoru/registry'
 import { secondsToBlocks } from '@mamoru/domain'
 import type { AccountState, StoredOp } from '../src/state.ts'
 import { DEPOSITS_KEPT, type DepositRow } from '../src/deposits.ts'
-import { BACKFILL_HYPERSYNC_PAGES, BACKFILL_MARGIN_BLOCKS, BACKFILL_MARGIN_SECONDS, BACKFILL_MAX_PAGES, BACKFILL_MIN_PAGE_BLOCKS, backfillTick, catchUpIdle, hypersyncTransfers, transferOf, VERIFY_PER_TICK, verifyCovers, coverAfterLook, coverWire, mergeMints, mintsOf, planBackfill, sweepThrough, withCover, type CoverSource, type FlowBackfillJob } from '../src/flow-cover.ts'
+import { BACKFILL_HYPERSYNC_PAGES, BACKFILL_MARGIN_BLOCKS, BACKFILL_MARGIN_SECONDS, BACKFILL_MAX_PAGES, BACKFILL_MIN_PAGE_BLOCKS, backfillTick, catchUpIdle, hypersyncTransfers, transferOf, VERIFY_PER_TICK, verifyCovers, coverAfterLook, coverWire, mergeMints, mintsOf, planBackfill, SWEEP_OVER_BUDGET_PAGES, sweepThrough, withCover, type CoverSource, type FlowBackfillJob } from '../src/flow-cover.ts'
 import type { Snapshot } from '../src/snapshot.ts'
 import { MinuteLimiter } from '../src/hypersync.ts'
 import { encodeAbiParameters, encodeEventTopics, parseAbiItem } from 'viem'
@@ -409,6 +409,62 @@ describe('idle catch-up (left sleeves)', () => {
     }
     await catchUpIdle(r.src, 50_000n)
     expect(raced.depositsSeen).toEqual({ safe: SAFE2, block: '7000' })
+  })
+})
+
+describe('incremental sweep, over the budget too (#438 follow-up)', () => {
+  const vouched = (key: string, safe: Address, cursor: string) => acct(key, safe, { active: true, depositsSeen: { safe, block: cursor }, flowCover: { safe, fromBlock: '1', verified: true } })
+
+  test('a range found clean is not read again but for its last minute; an arrival in the new part un-vouches; a cursor moved back reads it all', async () => {
+    const a = vouched('a', SAFE, '88000')
+    const logs: ReturnType<typeof log>[] = []
+    const { src, calls } = source([a], logs)
+    expect([...(await sweepThrough(src, 100_000n))]).toEqual([['a', 100_000n]])
+    expect(calls.map((c) => [c.from, c.to])).toEqual([[88_001n, 90_000n], [90_001n, 92_000n], [92_001n, 94_000n], [94_001n, 96_000n], [96_001n, 98_000n], [98_001n, 100_000n]])
+    calls.length = 0
+    // Five minutes later on Base (1,500 blocks): one page, from 300 blocks (one minute) under the last head.
+    expect([...(await sweepThrough(src, 101_500n))]).toEqual([['a', 101_500n]])
+    expect(calls.map((c) => [c.from, c.to])).toEqual([[99_701n, 101_500n]])
+    // A deposit in the new part: not vouched, and the next sweep reads from the cursor again.
+    logs.push(log(WALLET, SAFE, 5_000_000n, 102_000n))
+    expect([...(await sweepThrough(src, 103_000n))]).toEqual([])
+    logs.length = 0
+    calls.length = 0
+    await sweepThrough(src, 103_100n)
+    expect(calls[0]?.from).toBe(88_001n)
+    // A cursor moved back (a look restarted from an older one) does not reuse the clean range.
+    a.depositsSeen = { safe: SAFE, block: '87500' }
+    calls.length = 0
+    await sweepThrough(src, 103_200n)
+    expect(calls[0]?.from).toBe(87_501n)
+  })
+
+  test('over the RPC budget withCover runs only the incremental sweep (no catch-up, no start check): vouched once a clean range is known, not before', async () => {
+    const a = vouched('a', SAFE, '88000')
+    const fresh = acct('f', SAFE2, { flowCover: { safe: SAFE2, fromBlock: '500' } }) // a start to check: not read over budget
+    const over = { on: false }
+    const { src, calls } = source([a, fresh], [])
+    src.overBudget = () => over.on
+    const snap = (block: bigint) => ({ chainId: 8453, block, readAt: '', pools: {}, safes: [], calls: 0, receipts: [] }) as unknown as Snapshot & { receipts: AccountReceiptsWire[] }
+    over.on = true
+    // No clean range known yet (after a restart): 12,000 blocks is past the over-budget pages, so nothing is read.
+    let out = await withCover(snap(100_000n), src)
+    expect(out.receipts.find((r) => r.safe === SAFE)?.cover?.through).toBeUndefined()
+    expect(calls).toEqual([])
+    expect(fresh.flowCover?.verified).toBeUndefined()
+    over.on = false
+    out = await withCover(snap(100_000n), src)
+    expect(out.receipts.find((r) => r.safe === SAFE)?.cover?.through).toBe(100_000)
+    over.on = true
+    calls.length = 0
+    out = await withCover(snap(101_500n), src)
+    expect(out.receipts.find((r) => r.safe === SAFE)?.cover?.through).toBe(101_500)
+    expect(calls.map((c) => [c.from, c.to])).toEqual([[99_701n, 101_500n]])
+    // A tick far later than the pages allow: not vouched (partial), never a read past them.
+    calls.length = 0
+    out = await withCover(snap(101_500n + SWEEP_OVER_BUDGET_PAGES * 2_000n + 1_000n), src)
+    expect(out.receipts.find((r) => r.safe === SAFE)?.cover?.through).toBeUndefined()
+    expect(calls).toEqual([])
   })
 })
 

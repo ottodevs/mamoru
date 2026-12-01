@@ -473,23 +473,45 @@ export async function catchUpIdle(src: CoverSource, block: bigint, pages = BACKF
 }
 
 /**
- * The block each covered account is vouched through: the snapshot's block when (cursor, block] holds no deposit or mint
- * (one topic-OR read for every such Safe, at most SWEEP_MAX_PAGES pages). An account with an arrival there, or whose
- * cursor is further behind, is not vouched this tick (the next look records the arrival once it is final).
+ * Blocks under the last vouched head the next sweep reads again (1 minute of chain time): a reorg of the unsafe head can
+ * only rewrite blocks this close to it, so what lay deeper and was found clean stays clean.
  */
-export async function sweepThrough(src: CoverSource, block: bigint): Promise<Map<string, bigint>> {
+export const SWEEP_REREAD_SECONDS = 60
+/** Over the keyed RPC budget the sweep still runs, at most this many pages per tick: an incremental tick reads one (Base: 5 min is 1,500 blocks plus 300 read again); two leave room for a late tick. */
+export const SWEEP_OVER_BUDGET_PAGES = 2n
+/** Per account, the last range the sweep found clean: (cursor, block] of `safe` held no deposit or mint. Process memory. */
+const swept = new WeakMap<AccountState, { safe: string; cursor: bigint; block: bigint }>()
+
+/**
+ * The block each covered account is vouched through: the snapshot's block when (cursor, block] holds no deposit or mint
+ * (one topic-OR read for every such Safe, at most `maxPages` pages). Incremental (otto/mamoru#438): a range an earlier
+ * sweep found clean for the same Safe and a cursor at or past that sweep's is not read again, except its last
+ * SWEEP_REREAD_SECONDS; so a tick reads about one page, and the sweep can go on over the RPC budget (withCover). An
+ * account with an arrival there, or whose unread range is longer than `maxPages` pages, is not vouched this tick (the
+ * next look records the arrival once it is final).
+ */
+export async function sweepThrough(src: CoverSource, block: bigint, maxPages = SWEEP_MAX_PAGES): Promise<Map<string, bigint>> {
   const out = new Map<string, bigint>()
-  const due: { a: CoverAccount; cursor: bigint }[] = []
+  const reread = secondsToBlocks(src.registry.chainId, SWEEP_REREAD_SECONDS)
+  const due: { a: CoverAccount; cursor: bigint; from: bigint }[] = []
   for (const a of src.accounts()) {
     const cursor = cursorOf(a.acc)
     if (cursor === undefined || !a.acc.flowCover?.verified || a.acc.flowCover.backfill) continue
-    if (cursor >= block) out.set(a.acc.accountKey, block)
-    else if (block - cursor <= SWEEP_MAX_PAGES * DEPOSIT_PAGE_BLOCKS) due.push({ a, cursor })
+    if (cursor >= block) {
+      out.set(a.acc.accountKey, block)
+      continue
+    }
+    const safe = a.acc.ctx.address.toLowerCase()
+    const prior = swept.get(a.acc)
+    // A clean (c0, b0] with c0 <= cursor holds (cursor, b0 - reread] clean too; a cursor moved back reads it all again.
+    const known = prior && prior.safe === safe && prior.cursor <= cursor && prior.block - reread > cursor ? prior.block - reread : cursor
+    const from = known < block ? known : block
+    if (block - from <= maxPages * DEPOSIT_PAGE_BLOCKS) due.push({ a, cursor, from })
   }
   const byUsdc = new Map<string, typeof due>()
   for (const d of due) byUsdc.set(d.a.usdc.toLowerCase(), [...(byUsdc.get(d.a.usdc.toLowerCase()) ?? []), d])
   for (const [, group] of byUsdc) {
-    const start = group.reduce((m, d) => (d.cursor < m ? d.cursor : m), block) + 1n
+    const start = group.reduce((m, d) => (d.from < m ? d.from : m), block) + 1n
     const logs: TransferLog[] = []
     try {
       // otto/mamoru#456: requests of DEPOSIT_LOOK_BLOCKS (two at most), not SWEEP_MAX_PAGES pages: the same blocks.
@@ -501,11 +523,14 @@ export async function sweepThrough(src: CoverSource, block: bigint): Promise<Map
       console.error('[flow-cover] through check failed', e instanceof Error ? e.message : String(e))
       continue
     }
-    for (const { a, cursor } of group) {
+    for (const { a, cursor, from } of group) {
       const safe = a.acc.ctx.address as Address
-      const after = logs.filter((l) => l.args?.to?.toLowerCase() === safe.toLowerCase() && l.blockNumber != null && l.blockNumber > cursor)
+      const after = logs.filter((l) => l.args?.to?.toLowerCase() === safe.toLowerCase() && l.blockNumber != null && l.blockNumber > from)
       const ownTx = ownTxOf(a.acc)
-      if (!depositsOf(after, safe, src.registry, '', ownTx).length && !mintsOf(after, safe, '', ownTx).length) out.set(a.acc.accountKey, block)
+      if (!depositsOf(after, safe, src.registry, '', ownTx).length && !mintsOf(after, safe, '', ownTx).length) {
+        out.set(a.acc.accountKey, block)
+        swept.set(a.acc, { safe: safe.toLowerCase(), cursor, block })
+      } else swept.delete(a.acc)
     }
   }
   return out
@@ -523,15 +548,18 @@ export async function withCover<S extends Snapshot & { receipts?: AccountReceipt
     console.error('[flow-cover] backfill tick failed', e instanceof Error ? e.message : String(e))
   }
   let through = new Map<string, bigint>()
-  // Over the RPC budget nothing is read: no cover is vouched through this snapshot (partial until the budget is back).
-  if (!src.overBudget()) {
-    try {
+  try {
+    if (!src.overBudget()) {
       await catchUpIdle(src, snapshot.block)
       await verifyCovers(src)
       through = await sweepThrough(src, snapshot.block)
-    } catch (e) {
-      console.error('[flow-cover] through check failed', e instanceof Error ? e.message : String(e))
+    } else {
+      // Over the keyed RPC budget (most hours from about :20 to :00 on Base) only the incremental sweep runs, one page:
+      // without it every cover went out with no `through` and the Portfolio read n/a until the hour turned (#438).
+      through = await sweepThrough(src, snapshot.block, SWEEP_OVER_BUDGET_PAGES)
     }
+  } catch (e) {
+    console.error('[flow-cover] through check failed', e instanceof Error ? e.message : String(e))
   }
   const receipts = [...(snapshot.receipts ?? [])]
   for (const { acc } of src.accounts()) {
