@@ -752,7 +752,12 @@ export function historyUsdc(r: HistoryRow): string {
 
 /** otto/mamoru#471: the account's operations as CSV (the open History's ↓ DOWNLOAD), every row whatever the filter. */
 export function historyCsv(rows: readonly HistoryRow[], explorer: (tx: string) => string): string {
-  const cell = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v)
+  // A text cell that a spreadsheet would read as a formula starts with a quote; a negative amount stays a number.
+  const safe = (v: string) => (/^[=+@\t\r]/.test(v) || /^-(?![\d.])/.test(v) ? `'${v}` : v)
+  const cell = (raw: string) => {
+    const v = safe(raw)
+    return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v
+  }
   const lines = [['when', 'bucket', 'what happened', 'detail', 'usdc', 'tx'].join(',')]
   for (const r of rows) lines.push([r.at, BUCKET_LABEL[r.bucket], r.text, r.detail ?? '', r.usdc ? `${r.usdc.sign === '-' ? '-' : ''}${usd(r.usdc.amount).replace(/,/g, '')}` : '', r.txHash ? explorer(r.txHash) : ''].map(cell).join(','))
   return `${lines.join('\n')}\n`
