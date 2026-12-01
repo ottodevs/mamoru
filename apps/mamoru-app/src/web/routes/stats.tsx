@@ -51,6 +51,8 @@ export const statsCopy = {
   sub: 'Every Mamoru account, added up.',
   value: 'Total value',
   earned: 'earned',
+  deposited: 'deposited',
+  na: 'n/a',
   since: 'since',
   depositsTip: 'Value held in every Mamoru account, on every chain: positions, vaults, uncollected fees and money not placed yet.',
   working: 'Money working',
@@ -136,6 +138,7 @@ function Hero({ v }: { v: StatsView }) {
   const dep = v.snapshots.totalDeposits
   const work = v.snapshots.moneyWorking
   const earned = v.snapshots.totalEarned
+  const dep2 = v.snapshots.netDeposited
   if (!dep) return null
   return (
     <section className="sx-hero" aria-labelledby="sx-dep">
@@ -146,11 +149,17 @@ function Hero({ v }: { v: StatsView }) {
         <div className="sx-big" data-testid="stats-deposits">
           <Num value={dep.value} fmt={usd} />
         </div>
-        {earned && v.since ? (
-          <p className="sx-dep2" data-testid="stats-since">
-            {statsCopy.earned} <b>{usd(earned.value)}</b> {statsCopy.since} {dayLabel(v.since)}
-          </p>
-        ) : null}
+        {/* otto/mamoru#481 (v4 mockup): deposited, then earned since the first day. Deposited is published only when every
+            owner's flows are vouched; until then it alone says n/a. */}
+        <p className="sx-dep2" data-testid="stats-since">
+          {statsCopy.deposited} <b data-testid="stats-deposited">{dep2 ? usd(dep2.value) : statsCopy.na}</b>
+          {earned && v.since ? (
+            <>
+              {' · '}
+              {statsCopy.earned} <b>{usd(earned.value)}</b> {statsCopy.since} {dayLabel(v.since)}
+            </>
+          ) : null}
+        </p>
       </div>
       {work && dep.value > 0 ? (
         <div className="sx-working">

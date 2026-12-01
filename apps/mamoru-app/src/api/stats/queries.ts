@@ -7,6 +7,7 @@
 // Owners behind a figure are those contributing a non-zero amount to it.
 import type { Db } from '../env.ts'
 import { loadEarned } from '../earned.ts'
+import { loadValueSeries } from '../accounts/value-series.ts'
 import { aprRun } from './privacy.ts'
 import type { GuardAprDay, GuardDepositsDay, GuardEarnedDay, GuardFigure, GuardInput, GuardSlice, GuardSplit } from './privacy.ts'
 
@@ -238,6 +239,19 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   }
   const funded = [...s1.byUser.entries()].filter(([, v]) => v > FUNDED)
   const fundedOwners = new Set(funded.map(([u]) => u))
+  // otto/mamoru#481: deposited, every funded owner's net deposited (value-series, the Portfolio's own baseline) summed.
+  // Published only when every one of them is vouched by the operator (otto/mamoru#438): one owner whose flows are not
+  // complete withholds it (the first one stops the reads), never a sum that mixes in a baseline that can be wrong.
+  const deposited = new Contrib()
+  let depositedComplete = snapshotComplete && fundedOwners.size > 0
+  for (const u of depositedComplete ? fundedOwners : []) {
+    const nd = (await loadValueSeries(db, u, now)).netDeposited
+    if (nd.status !== 'complete') {
+      depositedComplete = false
+      break
+    }
+    deposited.add(u, Math.round(nd.usd * USD))
+  }
   const stable = new Contrib()
   for (const [t, c] of byToken) if (STABLES.has(t)) for (const [u, v] of c.byUser) stable.add(u, v)
   const fig = (value: number, owners: ReadonlySet<string>, complete: boolean, at: string | null = dataAsOf): GuardFigure => ({ value, owners, complete, dataAsOf: at })
@@ -413,6 +427,7 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
     now,
     snapshots: {
       totalDeposits: fig(s1.total / USD, s1.owners(FUNDED), snapshotComplete),
+      netDeposited: fig(depositedComplete ? deposited.total / USD : Number.NaN, fundedOwners, depositedComplete),
       moneyWorking: fig(s2.total / USD, s2.owners(FUNDED), snapshotComplete),
       idleCapital: fig(s3.total / USD, s3.owners(FUNDED), snapshotComplete),
       earned24h: fig(last24 / USD, dayOwners.owners(EARNED_FLOOR), dayComplete, earnedAsOf),

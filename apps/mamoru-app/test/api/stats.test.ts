@@ -77,6 +77,25 @@ describe('GET /api/stats v2', () => {
     expect(v.dataAsOf).toBe(READ)
   })
 
+  test('deposited (#481): every owner\'s net deposited summed once each is vouched; one not vouched withholds it', async () => {
+    const db = memoryD1()
+    for (let i = 1; i <= 3; i++) {
+      user(db, `u${i}`)
+      account(db, `key-${i}`, `u${i}`, 8453, addr(i))
+      latest(db, 8453, `key-${i}`, { idle: 610 * USDC, lp: 0, vault: 0 })
+      daily(db, '2026-11-05', 8453, `key-${i}`, { total: 600 * USDC, idle: 600 * USDC, lp: 0 })
+      db.raw.exec(`INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (8453, 'key-${i}', 'in:${i}', 'in', ${Date.parse('2026-11-05T01:00:00.000Z') / 1000}, ${600 * USDC}, 'x')`)
+    }
+    // No cover yet (the operator's backfill has not run): withheld, the rest is published.
+    expect(guardStats(await statsInput(db, NOW)).snapshots.netDeposited).toBeUndefined()
+    for (let i = 1; i <= 3; i++) db.raw.exec(`INSERT INTO account_flow_cover (chain_id, account_key, from_block, through_block, open_json, mints_json, updated_at) VALUES (8453, 'key-${i}', 1, 100, '[]', '[]', 'x')`)
+    const v = guardStats(await statsInput(db, NOW))
+    expect(v.snapshots.netDeposited?.value).toBe(1800)
+    expect(v.snapshots.totalDeposits?.value).toBe(1830)
+    db.raw.exec(`UPDATE account_flow_cover SET open_json = '["0xabc"]' WHERE account_key = 'key-2'`)
+    expect(guardStats(await statsInput(db, NOW)).snapshots.netDeposited).toBeUndefined()
+  })
+
   test('S02: no account key, address, user id or owner count in the body', async () => {
     const h = harness(() => NOW, { statsCache: () => null })
     h.env.DB = platform(5)

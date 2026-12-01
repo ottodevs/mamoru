@@ -6,6 +6,12 @@ import { render } from './render.ts'
 
 // Stats v4 (otto/mamoru#474, with #435 and #455): the approved order, and nothing the API did not send.
 describe('Stats page', () => {
+  test('deposited (#481): the figure once every flow is vouched, n/a until then; earned stays beside it', () => {
+    const none = render(<StatsBody v={fixtureStats} />).text
+    expect(none).toContain('Total value $9,824 deposited n/a · earned $213 since 26 Oct')
+    const v: StatsView = { ...fixtureStats, snapshots: { ...fixtureStats.snapshots, netDeposited: { value: 9600, dataAsOf: fixtureStats.dataAsOf! } } }
+    expect(render(<StatsBody v={v} />).text).toContain('deposited $9,600 · earned $213 since 26 Oct')
+  })
   test('the approved order: total value, the split bar, earnings, charts, APR, accounts', () => {
     const { text } = render(<StatsBody v={fixtureStats} />)
     const at = (s: string) => text.indexOf(s)

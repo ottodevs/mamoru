@@ -27,7 +27,7 @@ export type GuardDepositsDay = { day: string; usd: number; owners: ReadonlySet<s
 
 export type SnapshotKey = keyof StatsView['snapshots']
 export const ROUNDING: Record<SnapshotKey, Rounding> = {
-  totalDeposits: 'dollars', moneyWorking: 'dollars', idleCapital: 'dollars', earned24h: 'cents', totalEarned: 'cents',
+  totalDeposits: 'dollars', netDeposited: 'dollars', moneyWorking: 'dollars', idleCapital: 'dollars', earned24h: 'cents', totalEarned: 'cents',
   apr7d: 'pct', apr30d: 'pct', totalAccounts: 'count', averageAccount: 'dollars', largestAccount: 'dollars', inStablecoins: 'pct',
 }
 
