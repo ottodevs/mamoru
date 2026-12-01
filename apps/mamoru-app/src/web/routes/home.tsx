@@ -1446,7 +1446,7 @@ export function ActivateScope({ summary }: { summary: string[] }) {
   )
 }
 
-function StartRow({ accountKey, funded, one, pos = null }: { accountKey: string; funded: boolean; one: OneApproval; pos?: BannerPos | null }) {
+function StartRow({ accountKey, funded, one, pos }: { accountKey: string; funded: boolean; one: OneApproval; /** Null: another signature holds the band; the row keeps its state, hidden. */ pos: BannerPos | null }) {
   // otto/mamoru#311: when the operator offers the Ethereum part, Start is the one approval for Base and Ethereum (with
   // nothing there, its prepare answers SIBLING_NOTHING and the approval is Base alone). Reviews of #243 (GPT-6 P1, r1-r2):
   // - Start waits until the offer is known: an answer, or a 404 (an operator without Ethereum offers nothing). Any other
@@ -1457,17 +1457,17 @@ function StartRow({ accountKey, funded, one, pos = null }: { accountKey: string;
   const known = sibling.data !== undefined || (sibling.error instanceof ApiRequestError && sibling.error.status === 404)
   const [tapped, setTapped] = useState<'one' | 'plain' | null>(null)
   const mode = tapped ?? (one.parts || one.busy ? 'one' : !known ? null : sibling.data?.offered ? 'one' : 'plain')
-  if (mode === 'one') return <OneApprovalStart flow={one} title={funded ? homeCopy.notRunning : homeCopy.armFirst} startLabel={funded ? homeCopy.start : 'Approve'} pos={pos} />
+  if (mode === 'one') return pos ? <OneApprovalStart flow={one} title={funded ? homeCopy.notRunning : homeCopy.armFirst} startLabel={funded ? homeCopy.start : 'Approve'} pos={pos} /> : null
   return <PlainStartRow accountKey={accountKey} funded={funded} waiting={mode === null} onTap={() => setTapped('plain')} pos={pos} />
 }
 
-function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos = null }: { accountKey: string; funded: boolean; waiting?: boolean; onTap?: () => void; pos?: BannerPos | null }) {
+function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos }: { accountKey: string; funded: boolean; waiting?: boolean; onTap?: () => void; pos: BannerPos | null }) {
   const flow = useOwnerAction(accountKey, 'activate')
   const tap = () => {
     onTap?.()
     void (flow.prepared ? flow.approve() : flow.prepare())
   }
-  if (flow.result) return null
+  if (flow.result || !pos) return null
   // otto/mamoru#470: the NEEDS YOUR SIGNATURE band. SIGN prepares and shows what the signature does, the next SIGN asks the passkey.
   return (
     <SignBanner
@@ -1702,20 +1702,20 @@ export function HomeView({ accountKey }: { accountKey: string }) {
     </section>
   ) : null
   // otto/mamoru#470: one signature at a time in the band above everything, the most urgent first.
-  const approvalAsk = !!f && !over && !below && f.active && !!f.approval && approvalOpen && (f.approval.renewDue || (f.approval.missing ?? 0) > 0 || !!f.approval.usage || !!f.approval.upgrade || !!f.approval.capRaise) && !renewing && !leaveRenews
+  const approvalAsk = !!f && !over && !below && f.active && !!f.approval && approvalOpen && (f.approval.renewDue || !!f.approval.paused || !!f.approval.expired || (f.approval.missing ?? 0) > 0 || !!f.approval.usage || !!f.approval.upgrade || !!f.approval.capRaise) && !renewing && !leaveRenews
   const leaveAsk = !!f && !!monadSleeve && !!baseAddress && !!leave
   const cases = f ? signCases({ approval: approvalAsk ? f.approval! : null, start: canStart, one: !canStart && oneOpen, leave: leaveAsk }) : []
   const signFirst = cases[0] ?? null
   const signPos = { i: 1, n: cases.length }
   const signBanner = !f ? null : signFirst === 'approval' ? (
     <ApprovalRow key={approvalRowKey(f.approval!)} approval={f.approval!} onOpen={openApproval} pos={signPos} />
-  ) : signFirst === 'start' ? (
-    <StartRow accountKey={accountKey} funded={hasMoney(f)} one={one} pos={signPos} />
   ) : signFirst === 'one' ? (
     <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} pos={signPos} />
-  ) : signFirst === 'leave' ? (
-    <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve!.accountKey} home={baseAddress!} view={leave} pos={signPos} />
   ) : null
+  // Start stays mounted while another case holds the band, hidden, so a prepared Start is not lost when one comes first.
+  const startRow = f && canStart ? <StartRow accountKey={accountKey} funded={hasMoney(f)} one={one} pos={signFirst === 'start' ? signPos : null} /> : null
+  // One instance whatever holds the band, so its open screen survives the last step (it then says it is done).
+  const leaveCard = f && monadSleeve && baseAddress ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} pos={signFirst === 'leave' ? signPos : null} /> : null
 
   return (
     <main className="page home enter has-tab-bar">
@@ -1729,6 +1729,8 @@ export function HomeView({ accountKey }: { accountKey: string }) {
         <LiveSync chain={fromChain} updatedAt={funding.dataUpdatedAt} intervalMs={fundingInterval(funding.data, inFlight, FUNDING_IDLE_MS)} fetching={funding.isFetching} down={liveDown} note={manual.note} onRefresh={() => void manual.run()} />
       </header>
       {signBanner}
+      {startRow}
+      {leaveCard}
       <Balance
         s={s}
         vsIdle={vsIdle.isError || past ? null : (vsIdle.data ?? null)}
@@ -1753,8 +1755,6 @@ export function HomeView({ accountKey }: { accountKey: string }) {
         )
       ) : (
         <>
-          {/* The open Leave Monad screen stays mounted while another signature holds the band. */}
-          {monadSleeve && baseAddress && signFirst !== 'leave' ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} pos={null} /> : null}
           {/* otto/mamoru#311: the one approval says when it is done; that needs no signature, so it stays a card here. */}
           {!canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
           {/* otto/mamoru#263: the move to the mix with Monad, step by step, while it runs and for a day after. */}
@@ -1805,7 +1805,7 @@ export function HomeView({ accountKey }: { accountKey: string }) {
           <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} />
           <StopDialog accountKey={accountKey} s={s} open={dialog === 'stop'} onClose={() => setDialog(null)} />
           <StartDialog accountKey={accountKey} s={s} open={dialog === 'start'} onClose={() => setDialog(null)} />
-          {f.approval && f.active && !renewing && !leaveRenews && approvalOpen && (renewAsk || f.approval.renewDue || (f.approval.missing ?? 0) > 0 || f.approval.usage || f.approval.upgrade || f.approval.capRaise) ? (
+          {f.approval && f.active && !renewing && !leaveRenews && approvalOpen && (renewAsk || f.approval.renewDue || f.approval.paused || f.approval.expired || (f.approval.missing ?? 0) > 0 || f.approval.usage || f.approval.upgrade || f.approval.capRaise) ? (
             // otto/mamoru#142 review: a renewal that moves to the mix with Monad always goes through its consent and the
             // Monad step, due, expired or paused alike: never a one-tap renewal to it, never one the Worker must refuse.
             f.approval.upgrade && isMultichainTarget(f.approval.upgradePolicy) && !isVaultMove(f.approval) ? (
