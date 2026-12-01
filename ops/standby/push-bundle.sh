@@ -76,8 +76,14 @@ for unit in "${units[@]}"; do
 
   dest="$work/bundle/$unit"
   mkdir -p "$dest/state"
-  # Live files only: no .bak copies, no logs. A JSON file caught mid-write is read again once.
-  tar -C "$state_dir" --exclude='*.bak*' --exclude='*.log' -cf - . | tar -C "$dest/state" -xf -
+  # Live files only: no .bak copies, no logs, no *.tmp (a write in progress; the operator renames it into place). The
+  # operator keeps writing while this reads: GNU tar then warns "file changed as we read it" and exits 1, which aborted
+  # one push in ~50 (#standby-push). Exit 1 is that and only that ("some files differ"); 2 and up is a real failure. A
+  # JSON file caught mid-write is read again once below.
+  rc=0
+  tar -C "$state_dir" --exclude='*.bak*' --exclude='*.log' --exclude='*.tmp' \
+    --warning=no-file-changed --warning=no-file-removed -cf - . | tar -C "$dest/state" -xf - || rc=$?
+  [ "$rc" -le 1 ] || { echo "$unit: reading the state failed (tar exit $rc); bundle aborted" >&2; exit 1; }
   [ -n "$(ls -A "$dest/state")" ] || { echo "$unit: empty state; bundle aborted" >&2; exit 1; }
   while IFS= read -r -d '' f; do
     if ! jq -e . "$f" >/dev/null 2>&1; then
