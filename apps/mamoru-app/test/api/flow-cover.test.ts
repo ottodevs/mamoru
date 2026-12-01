@@ -23,16 +23,16 @@ function seed() {
   return db
 }
 type Db = ReturnType<typeof seed>
-function daily(db: Db, day: string, chain: number, key: string, total: number, blockOpen: number) {
+function daily(db: Db, day: string, chain: number, key: string, total: number, blockOpen: number, o: { lp?: number; fees?: number } = {}) {
   db.raw.exec(
     `INSERT INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc)
-     VALUES ('${day}', ${chain}, '${key}', '${key}', 'prod', ${blockOpen}, ${blockOpen + 10}, ${total}, ${total}, 0, ${total}, 0, 0)`,
+     VALUES ('${day}', ${chain}, '${key}', '${key}', 'prod', ${blockOpen}, ${blockOpen + 10}, ${total}, ${total}, 0, ${o.lp ?? total}, 0, ${o.fees ?? 0})`,
   )
 }
-function latest(db: Db, chain: number, key: string, block: number) {
+function latest(db: Db, chain: number, key: string, block: number, readAt = '2026-11-06T17:55:00.000Z') {
   db.raw.exec(
     `INSERT INTO account_snapshot_latest (chain_id, address, account_key, env, block, read_at, deployed, idle_usdc, lp_usdc, fees_usdc, owed_usdc, total_usdc, positions_json, updated_at)
-     VALUES (${chain}, '${key}', '${key}', 'prod', ${block}, '2026-11-06T17:55:00.000Z', 1, 0, 0, 0, 0, 0, '[]', '2026-11-06T17:55:00.000Z')`,
+     VALUES (${chain}, '${key}', '${key}', 'prod', ${block}, '${readAt}', 1, 0, 0, 0, 0, 0, '[]', '${readAt}')`,
   )
 }
 function flow(db: Db, chain: number, key: string, id: string, kind: 'in' | 'out' | 'gap', at: string, usdc: number) {
@@ -129,6 +129,101 @@ describe('net deposited complete (otto/mamoru#438)', () => {
     await cover(db, 8453, S1, { from: 50, through: 500, open: [], mints: [] })
     flow(db, 143, 'monad-u1', 'in:0xm:0', 'in', '2026-11-05T09:00:00.000Z', 10)
     expect(await status(db)).toBe('partial')
+  })
+})
+
+describe('net deposited complete: replayed beta accounts (otto/mamoru#438 follow-up)', () => {
+  const bridge = (db: Db, id: string, direction: 'out' | 'home', usdc: number, burnBlock: number, burnAt: string | null, mintedBlock: number) =>
+    db.raw.exec(
+      `INSERT INTO yield_ledger_bridges (id, direction, account_key, env, amount_usdc, state, burn_block, burn_at, minted_block, minted_at, updated_at)
+       VALUES ('${id}', '${direction}', 'base-u1', 'prod', ${usdc * USDC}, 'minted', ${burnBlock}, ${burnAt === null ? 'NULL' : `'${burnAt}'`}, ${mintedBlock}, NULL, '2026-11-05T12:00:00.000Z')`,
+    )
+
+  test('leading rows under a cent are not the first valued day: a sleeve with empty rows from before its cover is complete, a real value there is not', async () => {
+    const db = seed()
+    base(db)
+    await cover(db, 8453, S1, { from: 50, through: 500, open: [], mints: [] })
+    // The Monad rows start on the 1st at 0 (block 6000), before the cover (6500); funded on the 4th by a deposit.
+    daily(db, '2026-11-01', 143, 'monad-u1', 0, 6000)
+    daily(db, '2026-11-02', 143, 'monad-u1', 9_999, 6200) // dust: still not valued
+    daily(db, '2026-11-04', 143, 'monad-u1', 200 * USDC, 6600)
+    latest(db, 143, 'monad-u1', 9000)
+    flow(db, 143, 'monad-u1', 'in:0xm:0', 'in', '2026-11-04T09:00:00.000Z', 200)
+    await cover(db, 143, S2, { from: 6500, through: 9000, open: [], mints: [] })
+    expect(await status(db)).toBe('complete')
+    // A cent on the 2nd is value: the cover must start before it.
+    db.raw.exec(`UPDATE account_daily SET total_close_usdc = 10000 WHERE chain_id = 143 AND day = '2026-11-02'`)
+    expect(await status(db)).toBe('partial')
+    db.raw.exec(`UPDATE account_daily SET total_close_usdc = 9999 WHERE chain_id = 143 AND day = '2026-11-02'`)
+    // The first valued day is checked: 200 there with nothing recorded by its end is partial.
+    db.raw.exec(`DELETE FROM account_flows WHERE chain_id = 143`)
+    expect(await status(db)).toBe('partial')
+  })
+
+  test('a left sleeve: vouched past its last read, complete while it places nothing now and nothing flowed after that read', async () => {
+    const db = seed()
+    base(db)
+    // 400 bridged to Monad on the 5th, sent home on the 6th at 10:00 (burn at Monad 9100, after its last read at 9000).
+    daily(db, '2026-11-05', 143, 'monad-u1', 400 * USDC, 7100, { lp: 0 })
+    daily(db, '2026-11-06', 143, 'monad-u1', 400 * USDC, 8000, { lp: 0 })
+    latest(db, 143, 'monad-u1', 9000, '2026-11-06T09:00:00.000Z')
+    bridge(db, 'b1', 'out', 400, 350, '2026-11-05T11:00:00.000Z', 7000)
+    bridge(db, 'b2', 'home', 400, 9100, null, 605) // minted on Base at 605, before Base's close on the 6th (610)
+    db.raw.exec(`UPDATE account_daily SET total_close_usdc = ${1100 * USDC} WHERE chain_id = 8453 AND day = '2026-11-05'`)
+    daily(db, '2026-11-06', 8453, 'base-u1', 1500 * USDC, 600)
+    db.raw.exec(`UPDATE account_snapshot_latest SET block = 700 WHERE chain_id = 8453`)
+    const baseMint = { block: 605, t: Date.parse('2026-11-06T10:30:00.000Z') / 1000, usdc: String(400 * USDC) }
+    await cover(db, 8453, S1, { from: 50, through: 700, open: [], mints: [baseMint] })
+    const mintMonad = { block: 7000, t: Date.parse('2026-11-05T12:00:00.000Z') / 1000, usdc: String(400 * USDC) }
+    // The Monad operator vouches the left Safe through its current block (12000), past the last read (9000).
+    await cover(db, 143, S2, { from: 6000, through: 12_000, open: [], mints: [mintMonad] })
+    const v = await loadValueSeries(db, 'u1', NOW)
+    expect(v.points.at(-1)?.usd).toBe(1500) // Monad's carried 400 is out: it counts on Base
+    expect(v.netDeposited.status).toBe('complete')
+    // A deposit to the left Safe after its last read: the carried read does not hold it.
+    flow(db, 143, 'monad-u1', 'in:0xlate:0', 'in', '2026-11-06T12:00:00.000Z', 5)
+    expect(await status(db)).toBe('partial')
+    db.raw.exec(`DELETE FROM account_flows WHERE flow_id = 'in:0xlate:0'`)
+    expect(await status(db)).toBe('complete')
+    // A mint after the read, likewise.
+    await cover(db, 143, S2, { from: 6000, through: 12_000, open: [], mints: [mintMonad, { ...mintMonad, block: 9500, t: Date.parse('2026-11-06T12:00:00.000Z') / 1000 }] })
+    expect(await status(db)).toBe('partial')
+    // A Safe still placing value is never vouched past its read: it must be read again.
+    db.raw.exec(`DELETE FROM yield_ledger_bridges WHERE id = 'b2'`)
+    db.raw.exec(`UPDATE account_daily SET total_close_usdc = ${1100 * USDC} WHERE chain_id = 8453 AND day = '2026-11-06'`)
+    await cover(db, 8453, S1, { from: 50, through: 700, open: [], mints: [] })
+    await cover(db, 143, S2, { from: 6000, through: 12_000, open: [], mints: [mintMonad] })
+    expect(await status(db)).toBe('partial')
+    await cover(db, 143, S2, { from: 6000, through: 9000, open: [], mints: [mintMonad] })
+    expect(await status(db)).toBe('complete') // read at the block it is vouched through
+  })
+
+  test('first day: the positions move with price (1 % of their principal) and earn their fees; a missed deposit beyond that, or the smallest one on a day without positions, is partial', async () => {
+    const first = (close: number, o: { lp?: number; fees?: number }) => {
+      const db = seed()
+      daily(db, '2026-11-04', 8453, 'base-u1', close, 100, o)
+      latest(db, 8453, 'base-u1', 500)
+      flow(db, 8453, 'base-u1', 'in:0xa:0', 'in', '2026-11-04T09:00:00.000Z', 2547.45)
+      return db
+    }
+    const check = async (db: Db) => {
+      await cover(db, 8453, S1, { from: 50, through: 500, open: [], mints: [] })
+      return status(db)
+    }
+    // 3e4d1d49's Base first day: 2,551.86 at the close for 2,547.45 in, 1,051.41 in positions, 0.30 of fees.
+    expect(await check(first(2_551_860_935, { lp: 1_051_408_510, fees: 300_929 }))).toBe('complete')
+    // The same day with 20 USDC more than price and fees explain: a deposit not recorded.
+    expect(await check(first(2_571_860_935, { lp: 1_051_408_510, fees: 300_929 }))).toBe('partial')
+    // Without positions only rounding and yield are allowed: 1 USDC missed (the smallest deposit that deploys) is caught.
+    const small = (close: number) => {
+      const db = seed()
+      daily(db, '2026-11-04', 8453, 'base-u1', close, 100, { lp: 0 })
+      latest(db, 8453, 'base-u1', 500)
+      flow(db, 8453, 'base-u1', 'in:0xa:0', 'in', '2026-11-04T09:00:00.000Z', 100)
+      return db
+    }
+    expect(await check(small(100_400_000))).toBe('complete')
+    expect(await check(small(101_000_000))).toBe('partial')
   })
 })
 

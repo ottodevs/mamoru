@@ -39,17 +39,43 @@ export async function writeCover(db: Db, snapshot: { chainId: number; receipts?:
 export const BASE_CHAIN = 8453
 export const MONAD_CHAIN = 143
 const DAY_S = 86_400
-/** First-day tolerance (a second line of defence only): the day's yield and rounding. */
-const TOLERANCE_ABS = 1_000_000
+/**
+ * First-day tolerance (a second line of defence only). The day's first read is taken before the first deposit (its open
+ * is 0 on every account seen), so the close is the only anchor and it carries what the money did between the deposits
+ * and the end of the day. What can move it without a flow, each part bounded on its own:
+ * - rounding and the yield of money outside positions (idle, the USDC vault): max(0.5 USDC, 0.1 %);
+ * - the positions' accrued fees, which the day's row measures (fees_close_usdc), counted whole;
+ * - the price of the positions' non-USDC side: 1 % of their principal at the close (lp_close_usdc), about a 2 % move
+ *   of the other token in a half-USDC position (otto/mamoru#438: 3e4d1d49's first day moved 0.4 % of its principal).
+ * Money outside positions keeps the 0.5 USDC floor, so a missed deposit of the smallest amount the app deploys for
+ * (1 USDC) on a first day without positions is caught.
+ */
+const TOLERANCE_ABS = 500_000
 const TOLERANCE_REL = 1_000
+const LP_DRIFT = 100
+/** Raw USDC under one cent: an empty chain (value-series.ts EMPTY). Leading rows under it are not the first valued day. */
+export const EMPTY_USDC = 10_000
+
+/**
+ * The first row with value (close of at least one cent) of a chain's daily rows in day order: rows before it hold
+ * nothing (a sleeve's rows from before it was funded), so neither the cover's start nor the first-day check is held to
+ * them. All under a cent: the first row, as before.
+ */
+export function firstValued<T extends { total_close_usdc: number }>(rows: readonly T[]): T | undefined {
+  return rows.find((r) => r.total_close_usdc >= EMPTY_USDC) ?? rows[0]
+}
 /** A CCTP mint is the amount burned less the transfer's fee: at most this share of it (1 %). */
 const MINT_FEE_MAX = 100
 
-/** One chain with value: its first UTC day in account_daily (block of the day's first read, close) and its latest read block. */
-export type ChainValue = { chainId: number; firstDay: string; firstBlock: number; firstClose: number; latestBlock: number | null }
+/**
+ * One chain with value: its first valued UTC day in account_daily (firstValued: blocks of the day's first and last read, close,
+ * the positions' principal and accrued fees in that close), its latest read (block, unix seconds) and what it places on
+ * the series' last day (after the transfers between the owner's Safes, value-series.ts bridgeMoves; raw USDC).
+ */
+export type ChainValue = { chainId: number; firstDay: string; firstBlock: number; firstCloseBlock: number; firstClose: number; firstLp: number; firstFees: number; latestBlock: number | null; latestT: number | null; placedNow: number }
 export type CoverRow = { chain_id: number; from_block: number; through_block: number | null; open_json: string; mints_json: string }
 export type CoverFlow = { kind: 'in' | 'out' | 'gap'; t_s: number; usd: number; chain_id: number }
-export type CoverBridge = { direction: 'out' | 'home'; amount_usdc: number; state: string; burn_at: string | null; minted_block: number | null }
+export type CoverBridge = { direction: 'out' | 'home'; amount_usdc: number; state: string; burn_at: string | null; burn_block: number | null; minted_block: number | null }
 
 /** The chain a bridge leaves from and the one it mints on: 'out' Base to Monad, 'home' Monad to Base. */
 const legs = (b: CoverBridge) => (b.direction === 'out' ? { src: BASE_CHAIN, dst: MONAD_CHAIN } : { src: MONAD_CHAIN, dst: BASE_CHAIN })
@@ -59,11 +85,14 @@ const legs = (b: CoverBridge) => (b.direction === 'out' ? { src: BASE_CHAIN, dst
  * only when the Safe held nothing before `from_block` (USDC balance at from - 1 under 0.01, no op older) and every
  * incoming USDC transfer since is a recorded flow or a listed mint. Each chain needs:
  * 1. a cover row with nothing open, from a block at or before the chain's first read (in that chain's own blocks);
- * 2. through the chain's latest read (a pull that failed to write flows, or a cover no longer sent, falls behind);
+ * 2. through the chain's latest read (a pull that failed to write flows, or a cover no longer sent, falls behind).
+ *    A cover vouched past the latest read (the operator reads the flows of a Safe it no longer snapshots, a sleeve that
+ *    was left) stands only for a chain that places nothing now and has no flow or mint after that read: the value
+ *    series carries that read forward, so it must hold everything the flows hold;
  * 3. every mint matched, one to one, by a transfer between the owner's own Safes minted on that chain in that block for
  *    that amount less at most 1 % (a CCTP mint from elsewhere is money the flows do not hold);
- * 4. as a second line of defence, the first day's close not above what reached the chain by the end of that day
- *    (in - out + mints - bridges out burned by then) by more than max(1 USDC, 0.1 %).
+ * 4. as a second line of defence, the first valued day's close not above what reached the chain by the end of that day
+ *    (in - out + mints - bridges out burned by then) by more than the first-day tolerance (TOLERANCE_ABS above).
  * And no chain may hold flows or mints without value rows (its money would sit in the baseline and not in the value).
  * `bridges` null: the bridges table cannot be read; complete only with no mint to match and no bridge to count.
  */
@@ -81,6 +110,11 @@ export function coverComplete(chains: readonly ChainValue[], flows: readonly Cov
     if (open.length) return { complete: false, why: `open:${c.chainId}:${open[0]}` }
     if (row.from_block > c.firstBlock) return { complete: false, why: `cover-late:${c.chainId}` }
     if (row.through_block === null || c.latestBlock === null || row.through_block < c.latestBlock) return { complete: false, why: `cover-behind:${c.chainId}` }
+    if (row.through_block > c.latestBlock) {
+      if (c.placedNow >= EMPTY_USDC) return { complete: false, why: `cover-unread:${c.chainId}` }
+      const after = (t: number) => c.latestT === null || t > c.latestT
+      if (flows.some((f) => f.chain_id === c.chainId && (f.kind === 'in' || f.kind === 'out') && after(f.t_s)) || mints.some((m) => after(m.t))) return { complete: false, why: `flows-after-read:${c.chainId}` }
+    }
     if (mints.length && !bridges) return { complete: false, why: `bridges-unknown:${c.chainId}` }
     const used = new Set<CoverBridge>()
     for (const m of mints) {
@@ -95,11 +129,14 @@ export function coverComplete(chains: readonly ChainValue[], flows: readonly Cov
     for (const m of mints) if (m.t <= end) explained += Number(m.usdc)
     for (const b of bridges ?? []) {
       if (legs(b).src !== c.chainId || (b.state !== 'burned' && b.state !== 'minted')) continue
-      // A burn with no time is taken as before the day ends: the stricter reading.
-      const t = b.burn_at === null ? -Infinity : Date.parse(b.burn_at) / 1000
-      if (!(t > end)) explained -= b.amount_usdc
+      // The burn's block against the day's last read, on the source chain itself: a burn after that read is still in the
+      // close (a send home records no burn time). Without a block, its time against the day's end; with neither, taken
+      // as before the close: the stricter reading.
+      const after = b.burn_block !== null ? b.burn_block > c.firstCloseBlock : b.burn_at !== null && Date.parse(b.burn_at) / 1000 > end
+      if (!after) explained -= b.amount_usdc
     }
-    if (c.firstClose > explained + Math.max(TOLERANCE_ABS, Math.abs(explained) / TOLERANCE_REL)) return { complete: false, why: `first-day-unexplained:${c.chainId}` }
+    const tolerance = Math.max(TOLERANCE_ABS, Math.abs(explained) / TOLERANCE_REL) + Math.max(0, c.firstFees) + Math.max(0, c.firstLp) / LP_DRIFT
+    if (c.firstClose > explained + tolerance) return { complete: false, why: `first-day-unexplained:${c.chainId}` }
   }
   return { complete: true }
 }
@@ -133,7 +170,7 @@ export async function bridgesOf(db: Db, sleeves: readonly { chain_id: number; ac
   const base = sleeves.find((s) => s.chain_id === BASE_CHAIN)
   if (!base) return []
   try {
-    return (await db.prepare('SELECT direction, amount_usdc, state, burn_at, minted_block FROM yield_ledger_bridges WHERE account_key = ?').bind(base.account_key).all<CoverBridge>()).results
+    return (await db.prepare('SELECT direction, amount_usdc, state, burn_at, burn_block, minted_block FROM yield_ledger_bridges WHERE account_key = ?').bind(base.account_key).all<CoverBridge>()).results
   } catch (e) {
     if (!missing(e)) throw e
     return null
