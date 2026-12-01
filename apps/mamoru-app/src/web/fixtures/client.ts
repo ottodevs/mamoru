@@ -218,6 +218,28 @@ const historyOps = (): OpView[] => [
   { opId: 'h-enter', kind: 'enter', state: 'confirmed', pool: 'pool:USDC/cbBTC/500', txHash: `0x${'2'.repeat(64)}`, updatedAt: ago(170) },
   { opId: 'h-transfer', kind: 'transfer', state: 'submitted', updatedAt: ago(1) },
 ] as OpView[]
+// ?history=v2 (dev only, otto/mamoru#472): the dashboard v2 mockup's history: vault in and out, savings, a bridge, a
+// withdrawal the vault paid, plus the internal swaps and trims the panel must hide.
+const historyV2 = historyOn && new URLSearchParams(location.search).get('history') === 'v2'
+const vaultHistory = (): OpView[] => {
+  const tx = (n: number) => `0x${n.toString(16).padStart(4, '0').repeat(16)}`
+  const me = `0x7a${'0'.repeat(36)}3f`
+  const POOL = 'pool:WETH/USDC/3000'
+  const VAULT = 'vault:gtUSDCp'
+  return [
+    { opId: `dep-${tx(1)}-1`, kind: 'deposit', state: 'confirmed', amountUsdc: '120000000', from: me, txHash: tx(1), block: 100, updatedAt: '2026-11-12T08:30:00.000Z' },
+    { opId: 'own-1-activate', kind: 'activate', state: 'confirmed', txHash: tx(2), block: 101, updatedAt: '2026-11-12T08:34:00.000Z' },
+    { opId: 'eng-1-1-a-enter_swap', kind: 'enter', step: 'enter_swap', state: 'confirmed', pool: 'pool:WMON/USDC/3000', tokenIn: 'USDC', tokenOut: 'WMON', amountIn: '1000000', txHash: tx(3), block: 110, updatedAt: '2026-11-26T10:40:00.000Z' },
+    { opId: 'eng-1-1-b-bridge_out', kind: 'enter', step: 'bridge_out', state: 'confirmed', pool: 'pool:WMON/USDC/3000', amountIn: '30000000', txHash: tx(4), block: 111, updatedAt: '2026-11-26T11:02:00.000Z', bridge: { chainId: 143, amountUsdc: '30000000', state: 'minted', burnedAt: '2026-11-26T10:44:00.000Z', mintedAt: '2026-11-26T11:02:00.000Z' } },
+    { opId: 'own-2-transfer', kind: 'transfer', state: 'confirmed', amountUsdc: '100000000', feeUsdc: '880000', to: me, vaultOut: [{ vault: VAULT, amountUsdc: '100000000' }], txHash: tx(5), block: 120, updatedAt: '2026-11-27T16:20:00.000Z' },
+    { opId: 'eng-1-1-c-reduce', kind: 'reduce', step: 'reduce', state: 'confirmed', pool: POOL, txHash: tx(6), block: 125, updatedAt: '2026-11-28T09:00:00.000Z' },
+    { opId: 'eng-1-1-d-vault_deposit', kind: 'enter', step: 'vault_deposit', state: 'confirmed', pool: VAULT, tokenIn: 'USDC', tokenOut: VAULT, amountIn: '40000000', txHash: tx(7), block: 130, updatedAt: '2026-11-28T18:05:00.000Z' },
+    { opId: 'eng-1-1-e-rerange', kind: 'reduce', step: 'rerange', why: 'out', state: 'confirmed', pool: POOL, tokenId: '11', txHash: tx(8), block: 140, updatedAt: '2026-11-28T22:38:00.000Z' },
+    { opId: 'eng-1-1-f-enter_mint', kind: 'enter', step: 'enter_mint', state: 'confirmed', pool: POOL, tokenId: '12', txHash: tx(9), block: 141, updatedAt: '2026-11-28T22:40:00.000Z' },
+    { opId: 'eng-1-1-g-harvest', kind: 'reduce', step: 'harvest', state: 'confirmed', pool: POOL, savingsIn: true, txHash: tx(10), block: 150, updatedAt: '2026-11-29T09:11:00.000Z', facts: { at: '2026-11-29T09:11:00.000Z', gasWei: '9000000000000', gasUsdc: '21000', fees: [{ tokenId: '12', pool: POOL, fee0: '89000000000000', fee1: '310000', usdc: '580000' }] } },
+    { opId: 'eng-1-1-h-vault_deposit', kind: 'enter', step: 'vault_deposit', savings: true, state: 'confirmed', pool: VAULT, tokenIn: 'USDC', tokenOut: VAULT, amountIn: '580000', txHash: tx(11), block: 151, updatedAt: '2026-11-29T09:12:00.000Z' },
+  ] as OpView[]
+}
 // ?moves (dev only, otto/mamoru#219): the 26-oct USDC/USDT range move of 5a7e0021 (close, swap, open) plus a harvest.
 const movesOn = param('moves')
 const movedRange = (): OpView[] => {
@@ -236,7 +258,7 @@ const liveState = {
   ops: (overcap
     ? [{ opId: 'own-1-activate', kind: 'activate', state: 'failed', code: 'DEPOSIT_OVER_CAP', amountUsdc: OVER_CAP_USDC, capUsdc: fixtureFunding.capUsdc, updatedAt: new Date().toISOString() }]
     : historyOn
-      ? historyOps()
+      ? historyV2 ? vaultHistory() : historyOps()
     : movesOn
       ? movedRange()
       : []) as OpView[],
@@ -252,7 +274,7 @@ const liveState = {
   transferUsdc: 0n,
 }
 
-if (historyOn)
+if (historyOn && !historyV2)
   setTimeout(() => {
     liveState.ops.push({ opId: 'h-enter-2', kind: 'enter', state: 'confirmed', pool: 'pool:USDC/USDT/100', txHash: `0x${'3'.repeat(64)}`, updatedAt: new Date().toISOString() } as OpView)
   }, 4000)

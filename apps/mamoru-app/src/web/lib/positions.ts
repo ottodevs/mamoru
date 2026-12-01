@@ -5,7 +5,7 @@ import monad from '@mamoru/registry/monad.json'
 
 type Position = FundingView['positions'][number]
 type Progress = NonNullable<FundingView['progress']>
-type Entry = { name: string; kind: string; address: string; decimals?: number; token0?: string; token1?: string }
+type Entry = { name: string; kind: string; address: string; decimals?: number; token0?: string; token1?: string; label?: string }
 
 const ENTRIES = registry.entries as Entry[]
 // otto/mamoru#67: pools of every chain a sleeve runs on, Base first. Pool names and addresses do not repeat across
@@ -49,6 +49,26 @@ export function poolName(pool: string | undefined, chainId?: number): string | n
 /** otto/mamoru#210: a vault's contract address for the explorer, by its registry name; null when unknown. */
 export function vaultAddress(vault: string): string | null {
   return ENTRIES.find((e) => e.kind === 'vault' && e.name === vault)?.address ?? null
+}
+
+/** otto/mamoru#472: a `vault:*` name (the Stable bucket's lending vault), never a pool. */
+export const isVault = (pool: string | undefined): pool is string => !!pool && pool.startsWith('vault:')
+
+/** otto/mamoru#472: "Morpho", "Aave": the vault's protocol, the first part of its registry label; null when unknown. */
+export function vaultProtocol(vault: string | undefined): string | null {
+  const label = vault ? ENTRIES.find((e) => e.kind === 'vault' && e.name === vault)?.label : undefined
+  return label?.split(' · ')[0] ?? null
+}
+
+/** otto/mamoru#472: "Morpho vault", "Aave vault"; "Stable vault" when the registry does not know it. */
+export function vaultName(vault: string | undefined): string {
+  return `${vaultProtocol(vault) ?? 'Stable'} vault`
+}
+
+/** otto/mamoru#472: the chain a pool is on, by its registry name; null when no pinned registry lists it. */
+export function poolChainId(pool: string | undefined): number | null {
+  for (const [chainId, pools] of POOLS_BY_CHAIN) if (poolEntry(pool, chainId)) return chainId
+  return null
 }
 
 /** The pool's contract address for the explorer of its chain, whether the view carries the name or the address. */
@@ -103,8 +123,11 @@ export function progressLine(p: Progress | null | undefined): string | null {
     case 'swapping':
       return p.pool ? `Swapping USDC to ${other}` : 'Swapping'
     case 'opening':
+      // otto/mamoru#472: a vault deposit runs as 'opening' with the vault as its pool: never a pool's pair.
+      if (isVault(p.pool)) return `Depositing USDC into ${vaultName(p.pool)}`
       return p.pool ? `Opening ${pairLabel(p.pool).replace(/ /g, '')} position` : 'Opening a position'
     case 'rebalancing':
+      if (isVault(p.pool)) return `Taking USDC out of ${vaultName(p.pool)}`
       return 'Rebalancing'
     case 'reranging':
       return 'Adjusting range'

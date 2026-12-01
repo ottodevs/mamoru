@@ -1,13 +1,14 @@
 import type { OpView } from '@mamoru/domain'
 import { formatAmount, shortHex } from './format.ts'
 import { usd, usdPlain } from './money.ts'
-import { bridgeLine, pairLabel } from './positions.ts'
+import { stepOf } from './moves.ts'
+import { bridgeLine, chainLabel, pairLabel, poolChainId, vaultName } from './positions.ts'
 
 const owner = (op: OpView) => op.opId.startsWith('own-')
 /** "USDC/cbBTC": the pool's pair, no spaces, matching the style history lines used before pools were tagged. */
 const pair = (pool: string) => pairLabel(pool).replace(/ /g, '')
-/** Engine op kind from its id (eng-…-enter_swap), or null for an owner op. */
-const engineKind = (op: OpView) => (owner(op) ? null : (op.step ?? /(enter_swap|enter_mint|increase_liquidity|harvest|close_position|convert|rerange|reduce)$/.exec(op.opId)?.[1] ?? null))
+/** Engine op kind: the row's `step`, or the opId suffix (eng-…-enter_swap) on older rows; null for an owner op. */
+const engineKind = (op: OpView) => (owner(op) ? null : stepOf(op))
 
 /** Failures that only mean another op took over (a newer approval, a stop): nothing for the user to do. */
 const INTERNAL_FAILURES = new Set(['ARMED_SUPERSEDED', 'STOPPED', 'ALREADY_ACTIVE'])
@@ -72,6 +73,18 @@ export function opLine(op: OpView): string {
       return done ? `Closed ${pair(op.pool)} position` : `Closing ${pair(op.pool)} position`
     case 'enter':
       if (op.bridge) return bridgeLine(op.bridge)
+      // otto/mamoru#472: a bridge-out row without its progress (older operator) is still a move between networks.
+      if (engineKind(op) === 'bridge_out') {
+        const chain = poolChainId(op.pool)
+        const what = `${op.amountIn ? `${usd(op.amountIn)} USDC` : 'USDC'} to ${chain ? chainLabel(chain) : 'another network'}`
+        return done ? `Moved ${what}` : `Moving ${what}`
+      }
+      // otto/mamoru#472 (regression of #393): the Stable vault and savings, never a pool's "Opened … position".
+      if (engineKind(op) === 'vault_deposit') {
+        const what = op.amountIn ? `${usd(op.amountIn)} USDC` : 'USDC'
+        if (op.savings) return done ? `Sent ${what} to savings` : `Sending ${what} to savings`
+        return done ? `Deposited ${what} into ${vaultName(op.pool)}` : `Depositing ${what} into ${vaultName(op.pool)}`
+      }
       if (engineKind(op) === 'enter_swap') {
         if (!op.tokenIn || !op.tokenOut) return done ? 'Swapped' : 'Swapping'
         const from = op.amountIn ? formatAmount(op.amountIn, op.tokenIn) : op.tokenIn
@@ -85,6 +98,16 @@ export function opLine(op: OpView): string {
       if (!op.pool) return done ? 'Opened a position' : 'Opening a position'
       return done ? `Opened ${pair(op.pool)} position` : `Opening ${pair(op.pool)} position`
     case 'reduce': {
+      // otto/mamoru#472: `amountIn` is shares; `amountOut` the USDC they were worth (absent on older rows).
+      if (engineKind(op) === 'vault_redeem') {
+        const what = op.amountOut ? `${usd(op.amountOut)} USDC` : 'USDC'
+        return done ? `Took ${what} out of ${vaultName(op.pool)}` : `Taking ${what} out of ${vaultName(op.pool)}`
+      }
+      // otto/mamoru#472: a convert on its own swaps tokens back to USDC; it never read as a rebalance.
+      if (engineKind(op) === 'convert') {
+        const of = op.pool ? ` ${pair(op.pool)}` : ''
+        return done ? `Converted${of} tokens to USDC` : `Converting${of} tokens to USDC`
+      }
       if (engineKind(op) === 'harvest') {
         const where = op.pool ? ` from ${pair(op.pool)}` : ''
         if (op.convert) return done ? `Collected fees${where}, converted ${op.convert} to USDC` : `Collecting fees${where}, converting ${op.convert} to USDC`

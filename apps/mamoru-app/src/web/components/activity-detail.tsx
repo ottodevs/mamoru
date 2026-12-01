@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, type ReactNode } from 'react'
 import { shortHex } from '../lib/format.ts'
 import { feesOf, gasLabel, gasOf, moveLine, moveReason, moveState, rangeLabel, small, stepLine, type Move } from '../lib/moves.ts'
 import { opLine } from '../lib/ops.ts'
-import { pairLabel } from '../lib/positions.ts'
+import { isVault, pairLabel, vaultName } from '../lib/positions.ts'
 import { localTime } from '../lib/time.ts'
 import { useChain } from '../lib/chain.tsx'
 import { BasescanLink } from './ui.tsx'
@@ -149,7 +149,8 @@ export function OpDetail({ op }: { op: OpView }) {
       <dl className="drawer-facts">
         <Fact label="When" value={localTime(op.updatedAt)} />
         <Fact label="Status" value={STATE[op.state]} />
-        {op.pool ? <Fact label="Pool" value={pairLabel(op.pool)} /> : null}
+        {/* otto/mamoru#472: a vault is not a pool; its name, never the default pair. */}
+        {isVault(op.pool) ? <Fact label="Vault" value={vaultName(op.pool)} /> : op.pool ? <Fact label="Pool" value={pairLabel(op.pool)} /> : null}
         {range ? <Fact label="Range" value={range} /> : null}
         {gas ? <Fact label="Network fees" value={gasLabel(gas, native)} /> : null}
         {fees !== null && fees > 0n ? <Fact label="Fees collected" value={`${small(fees)} USDC`} /> : null}

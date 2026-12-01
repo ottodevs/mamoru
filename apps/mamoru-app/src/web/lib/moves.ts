@@ -8,7 +8,7 @@ import { pairLabel, poolTokens } from './positions.ts'
 
 export type Step = NonNullable<OpView['step']>
 
-const STEPS: readonly Step[] = ['enter_swap', 'enter_mint', 'increase_liquidity', 'harvest', 'convert', 'rerange', 'reduce', 'close_position']
+const STEPS: readonly Step[] = ['enter_swap', 'enter_mint', 'increase_liquidity', 'harvest', 'convert', 'rerange', 'reduce', 'close_position', 'bridge_out', 'vault_deposit', 'vault_redeem']
 
 /** The engine's op kind: the row's own `step`, or the opId suffix on rows stored before it existed. Null for owner ops. */
 export function stepOf(op: OpView): Step | null {

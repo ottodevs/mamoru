@@ -949,7 +949,7 @@ type Prepared = {
   extend?: boolean
   base?: Hex[]
   /** transfer: what the history line shows. */
-  meta?: { amountUsdc: string; asset?: string; to: Hex; feeUsdc?: string; feeVaultUsdc?: string; savingsOut?: SavingsOut }
+  meta?: { amountUsdc: string; asset?: string; to: Hex; feeUsdc?: string; feeVaultUsdc?: string; savingsOut?: SavingsOut; vaultOut?: { vault: string; amountUsdc: string }[] }
   /**
    * transfer (otto/mamoru#155): the price divergence warning this prepare returned, and each diverging swap with the
    * minimum its calldata carries. Submit runs only with this quoteId accepted and no live quote under a minimum.
@@ -1036,7 +1036,7 @@ function engineKind(k: OpRecord['kind']): OpView['kind'] {
  * `pool`, so this always has something to show the SPA, going from "the USDC/cbBTC pool" (hardcoded) to the
  * pool each history row actually acted on. otto/mamoru#131.
  */
-export function opIntentView(intent: Proposal): Pick<OpView, 'pool' | 'tokenIn' | 'tokenOut' | 'amountIn' | 'convert' | 'bridge' | 'tokenId' | 'tickLower' | 'tickUpper' | 'why'> {
+export function opIntentView(intent: Proposal): Pick<OpView, 'pool' | 'tokenIn' | 'tokenOut' | 'amountIn' | 'amountOut' | 'convert' | 'bridge' | 'tokenId' | 'tickLower' | 'tickUpper' | 'why'> {
   // otto/mamoru#215: savings on their way to the sleeve on another chain; the bridge journal updates its state (ops()).
   if (intent.kind === 'bridge_out') return { pool: intent.pool, amountIn: intent.amount.toString(), bridge: { chainId: intent.chainId, amountUsdc: intent.amount.toString(), state: 'sending' } }
   if (intent.kind === 'enter_swap') return { pool: intent.pool, tokenIn: intent.tokenIn, tokenOut: intent.tokenOut, amountIn: intent.amountIn.toString() }
@@ -1047,7 +1047,8 @@ export function opIntentView(intent: Proposal): Pick<OpView, 'pool' | 'tokenIn' 
   if (intent.kind === 'harvest') return { pool: intent.pool, tokenId: intent.tokenId.toString(), ...(intent.convert ? { convert: intent.convert.token } : {}) }
   // otto/mamoru#210: `pool` is the vault's registry name; the amount is USDC for a deposit and shares for a redeem.
   if (intent.kind === 'vault_deposit') return { pool: intent.pool, tokenIn: 'USDC', tokenOut: intent.vault, amountIn: intent.assets.toString() }
-  if (intent.kind === 'vault_redeem') return { pool: intent.pool, tokenIn: intent.vault, tokenOut: 'USDC', amountIn: intent.shares.toString() }
+  // otto/mamoru#472: and the USDC those shares are worth, so the history names what came out in USDC.
+  if (intent.kind === 'vault_redeem') return { pool: intent.pool, tokenIn: intent.vault, tokenOut: 'USDC', amountIn: intent.shares.toString(), amountOut: intent.assets.toString() }
   return { pool: intent.pool, tokenId: intent.tokenId.toString() }
 }
 
@@ -4555,7 +4556,7 @@ export class Operator {
     // otto/mamoru#155: a swap under its pool's TWAP is never refused. The plan (and the minimums the owner signs) stay
     // what they are without it; prepare adds the warning, and submit runs only with it accepted.
     const div = await this.divergenceOf(acc, r, slip, swaps, out ? { ...out, amountIn: pay } : undefined)
-    const ownerTx = await this.hold(acc, live, 'transfer', calls, summary, { meta: { amountUsdc: pay.toString(), ...(asset === 'USDC' ? {} : { asset }), to, ...(fee > 0n ? { feeUsdc: fee.toString(), ...(owed && owed.owedVaultUsdc > 0n ? { feeVaultUsdc: (owed.owedVaultUsdc < fee ? owed.owedVaultUsdc : fee).toString() } : {}) } : {}), ...(savingsOut ? { savingsOut } : {}) }, ...(div ? { divergence: div.warning, accepted: div.accepted } : {}) })
+    const ownerTx = await this.hold(acc, live, 'transfer', calls, summary, { meta: { amountUsdc: pay.toString(), ...(asset === 'USDC' ? {} : { asset }), to, ...(fee > 0n ? { feeUsdc: fee.toString(), ...(owed && owed.owedVaultUsdc > 0n ? { feeVaultUsdc: (owed.owedVaultUsdc < fee ? owed.owedVaultUsdc : fee).toString() } : {}) } : {}), ...(savingsOut ? { savingsOut } : {}), ...(vaultExits.length ? { vaultOut: vaultExits.map((x) => ({ vault: x.vault, amountUsdc: x.assets.toString() })) } : {}) }, ...(div ? { divergence: div.warning, accepted: div.accepted } : {}) })
     return {
       ...(div ? { divergence: div.warning } : {}),
       ...(fee > 0n ? { fee: { feeUsdc: fee.toString(), requestedUsdc: amount.toString(), sentUsdc: pay.toString() } } : {}),

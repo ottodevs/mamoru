@@ -406,6 +406,9 @@ describe('idle and working split', () => {
   test('the reason follows the engine', () => {
     const placing = { ...placed, engine: { placing: true, nextReviewAt: null } }
     expect(idleReason(placing, split(placing, null))).toBe('being placed')
+    // otto/mamoru#472: a vault deposit in flight names the vault, never a pool.
+    const lending = { ...placed, progress: { step: 'opening' as const, pool: 'vault:gtUSDCp', since: '2026-12-01T10:00:00.000Z' } }
+    expect(idleReason(lending, split(lending, null))).toBe('going into the Morpho vault')
     const stopped = { ...placed, active: false }
     expect(idleReason(stopped, split(stopped, null))).toBe('Mamoru is stopped')
     const dust = { ...placed, usdc: '300', idle: [{ token: 'USDC', amount: '300', decimals: 6, valueUsdc: '300' }] }

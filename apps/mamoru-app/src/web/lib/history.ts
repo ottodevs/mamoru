@@ -1,0 +1,156 @@
+import type { OpView } from '@mamoru/domain'
+import { formatAmount } from './format.ts'
+import { usd } from './money.ts'
+import { feesOf, historyEntries, moveLine, moveState, stepOf, type Entry, type Step } from './moves.ts'
+import { historyOps, opLine, opTone } from './ops.ts'
+import { chainLabel, pairLabel, poolTokens, vaultName, vaultProtocol } from './positions.ts'
+import { bucketOf } from './rates.ts'
+
+// otto/mamoru#472 (spec "Dashboard v2" §6): every history entry as `[bucket] verb + amount + pair/destination`, a detail
+// line, the USDC it moved and its transaction. The panel only lays these out; what each row says is decided here.
+
+export type HistoryBucket = 'pools' | 'stable' | 'savings' | 'networks' | 'account'
+
+/** The bucket chips, in the panel's order. */
+export const HISTORY_BUCKETS: readonly HistoryBucket[] = ['pools', 'stable', 'savings', 'networks', 'account']
+export const BUCKET_LABEL: Record<HistoryBucket, string> = { pools: 'Pools', stable: 'Stable', savings: 'Savings', networks: 'Networks', account: 'Account' }
+
+export type HistoryRow = {
+  /** Stable across polls: the op's id, the move's id, or `<opId>:vault:<vault>` for what a withdrawal took out of a vault. */
+  id: string
+  at: string
+  bucket: HistoryBucket
+  /** Verb + amount + pair or destination: "Deposited 40.00 USDC into Morpho vault". */
+  text: string
+  /** The line under it: why, from where, or how long; null when there is nothing to add. */
+  detail: string | null
+  /** The USDC the row moved, base units: '+' into the account (or its savings), '-' out of it, '' within it. Null: none known. */
+  usdc: { amount: string; sign: '+' | '-' | '' } | null
+  /** The transaction to open on the chain's explorer; null while there is none. */
+  txHash: string | null
+  tone: 'done' | 'pending' | 'retry'
+  /** The entry the row came from: its detail sheet, and the owner op a retry approves again. */
+  entry: Entry
+}
+
+/** Engine steps the owner never sees as rows: the swaps that adjust token amounts, standalone converts and trims. */
+const INTERNAL = new Set<Step>(['enter_swap', 'convert', 'reduce'])
+
+const owner = (op: OpView) => op.opId.startsWith('own-')
+const pairOf = (pool: string) => pairLabel(pool).replace(/ /g, '')
+
+function bucketOfOp(op: OpView): HistoryBucket {
+  if (owner(op) || op.kind === 'deposit') return 'account'
+  const step = stepOf(op)
+  if (op.bridge || step === 'bridge_out') return 'networks'
+  if (step === 'vault_deposit') return op.savings ? 'savings' : 'stable'
+  if (step === 'vault_redeem') return 'stable'
+  return 'pools'
+}
+
+/** a is before b on chain: by block when both have one, else by time. */
+function before(a: OpView, b: OpView): boolean {
+  if (a.block !== undefined && b.block !== undefined) return a.block < b.block
+  return a.updatedAt < b.updatedAt
+}
+
+/** "from USDC/WETH fees": the pools whose harvests this savings deposit swept (since the one before it). */
+function savedFrom(dep: OpView, all: readonly OpView[]): string {
+  const deposits = all.filter((o) => o.savings && o.state === 'confirmed' && o !== dep && before(o, dep))
+  const prev = deposits.reduce<OpView | null>((p, o) => (!p || before(p, o) ? o : p), null)
+  const pools = [...new Set(all.filter((o) => o.savingsIn && o.state === 'confirmed' && o.pool && before(o, dep) && (!prev || before(prev, o))).map((o) => pairOf(o.pool!)))]
+  return pools.length === 1 || pools.length === 2 ? `from ${pools.join(' and ')} fees` : 'from pool fees'
+}
+
+/** What a harvest collected per token ("0.31 USDC + 0.000089 WETH"), when its receipt was read. */
+function collected(op: OpView): string | null {
+  const fees = op.facts?.fees
+  if (!fees?.length) return null
+  const by = new Map<string, bigint>()
+  for (const f of fees) {
+    const [t0, t1] = poolTokens(f.pool)
+    by.set(t0, (by.get(t0) ?? 0n) + BigInt(f.fee0))
+    by.set(t1, (by.get(t1) ?? 0n) + BigInt(f.fee1))
+  }
+  // USDC first, as in every pair the app names.
+  const parts = [...by].filter(([, v]) => v > 0n).sort(([a], [b]) => Number(b === 'USDC') - Number(a === 'USDC')).map(([t, v]) => formatAmount(v.toString(), t))
+  return parts.length ? parts.join(' + ') : null
+}
+
+function bridgeDetail(op: OpView, from: string): string | null {
+  const b = op.bridge
+  if (!b) return null
+  if (b.state === 'failed') return `the transfer did not go through, so your USDC stayed on ${from}`
+  if (b.state === 'sending') return `leaving ${from}`
+  if (b.state === 'burned') return b.stuckAt ? `left ${from} · taking longer than it should` : `left ${from} · arrives in about 20 minutes`
+  const mins = b.burnedAt && b.mintedAt ? Math.max(1, Math.round((Date.parse(b.mintedAt) - Date.parse(b.burnedAt)) / 60_000)) : null
+  const parts = [mins !== null && Number.isFinite(mins) ? `arrived in ${mins} min` : 'arrived', op.pool ? `${bucketOf(op.pool, undefined, undefined, b.chainId)} bucket` : null]
+  return parts.filter(Boolean).join(' · ')
+}
+
+function moveDetail(why: OpView['why']): string | null {
+  if (why === 'out') return 'price left the range'
+  if (why === 'edge') return 'price came close to the edge of the range'
+  if (why === 'widen') return 'prices got more volatile'
+  return null
+}
+
+function opRow(op: OpView, all: readonly OpView[], chainName: string): HistoryRow {
+  const step = stepOf(op)
+  const bucket = bucketOfOp(op)
+  const row = { id: op.opId, at: op.updatedAt, bucket, txHash: op.txHash ?? null, tone: opTone(op), entry: { type: 'op', op } as Entry }
+  const amount = (raw: string | undefined, sign: '+' | '-' | '') => (raw ? { amount: raw, sign } : null)
+  if (op.kind === 'transfer') {
+    // The fee goes on the line under it; the line says what was sent and where.
+    const fee = op.feeUsdc && BigInt(op.feeUsdc) > 0n ? `Mamoru fee ${usd(op.feeUsdc)} USDC` : null
+    return { ...row, text: opLine({ ...op, feeUsdc: undefined }), detail: op.state === 'failed' ? null : fee, usdc: op.state === 'failed' ? null : amount(op.amountUsdc && (!op.asset || op.asset === 'USDC') ? op.amountUsdc : undefined, '-') }
+  }
+  if (op.kind === 'deposit') return { ...row, text: opLine(op), detail: chainName, usdc: amount(op.amountUsdc, '+') }
+  if (bucket === 'networks') {
+    // The arrival time goes on the line under it, not in brackets after the destination.
+    const b = op.bridge
+    const text = b ? `${b.state === 'minted' ? 'Moved' : b.state === 'failed' ? 'Did not move' : 'Moving'} ${usd(b.amountUsdc)} USDC to ${chainLabel(b.chainId)}` : opLine(op)
+    return { ...row, text, detail: bridgeDetail(op, chainName), usdc: amount(b?.amountUsdc ?? op.amountIn, '') }
+  }
+  if (step === 'vault_deposit') {
+    const proto = vaultProtocol(op.pool)
+    const detail = op.savings ? `${savedFrom(op, all)} · into ${vaultName(op.pool)}` : `USDC lending · ${proto ? `${proto} · ` : ''}Base`
+    return { ...row, text: opLine(op), detail, usdc: amount(op.amountIn, op.savings ? '+' : '') }
+  }
+  if (step === 'vault_redeem') return { ...row, text: opLine(op), detail: 'back to your mix', usdc: amount(op.amountOut, '') }
+  if (step === 'harvest') {
+    const fees = feesOf(op)
+    return { ...row, text: opLine(op), detail: collected(op), usdc: fees !== null && fees > 0n ? { amount: fees.toString(), sign: '+' } : null }
+  }
+  return { ...row, text: opLine(op), detail: null, usdc: null }
+}
+
+/**
+ * The history, newest first: what historyOps shows, range moves folded into one row (historyEntries), the engine's
+ * internal steps hidden, and a withdrawal the Stable vault paid followed by its own Stable row.
+ * `chainName`: the chain these ops are on (one sleeve's GET /ops).
+ */
+export function historyRows(ops: readonly OpView[], opts: { chainName?: string; now?: number } = {}): HistoryRow[] {
+  const chainName = opts.chainName ?? 'Base'
+  const rows: HistoryRow[] = []
+  for (const e of historyEntries(historyOps([...ops]), opts.now)) {
+    if (e.type === 'move') {
+      const m = e.move
+      const last = [...m.ops].reverse().find((o) => o.txHash)
+      const s = moveState(m)
+      rows.push({ id: m.id, at: m.updatedAt, bucket: 'pools', text: moveLine(m), detail: moveDetail(m.why), usdc: null, txHash: last?.txHash ?? null, tone: s === 'done' ? 'done' : 'pending', entry: e })
+      continue
+    }
+    const op = e.op
+    const step = stepOf(op)
+    if (!owner(op) && step && INTERNAL.has(step)) continue
+    rows.push(opRow(op, ops, chainName))
+    if (op.kind === 'transfer' && op.state !== 'failed')
+      for (const v of op.vaultOut ?? []) {
+        const what = `${usd(v.amountUsdc)} USDC out of ${vaultName(v.vault)}`
+        rows.push({ id: `${op.opId}:vault:${v.vault}`, at: op.updatedAt, bucket: 'stable', text: op.state === 'confirmed' ? `Took ${what}` : `Taking ${what}`, detail: 'to pay your withdrawal', usdc: { amount: v.amountUsdc, sign: '' }, txHash: op.txHash ?? null, tone: opTone(op), entry: e })
+      }
+  }
+  return rows
+}
+

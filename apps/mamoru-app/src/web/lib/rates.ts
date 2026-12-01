@@ -3,7 +3,7 @@ import { POLICIES, type BucketId } from '@mamoru/policy'
 import { registries } from '@mamoru/registry'
 import { cbbtcToUsdc, DUST_USDC, MIN_ENTRY_USDC, type Split } from './money.ts'
 import { isMultichainTarget, poolTargets } from './policies.ts'
-import { poolName, poolTokens } from './positions.ts'
+import { isVault, poolName, poolTokens, vaultName } from './positions.ts'
 
 // otto/mamoru#193: the dashboard's rates, per position and for the account, from data the app already has:
 // each position's USDC value (funding view) and each plan pool's own rates (apyView.byPool). Nothing here
@@ -279,6 +279,8 @@ export function idleReason(f: FundingView, s: Split): string {
   if (!f.active) return f.positions.length > 0 ? 'Mamoru is stopped' : 'Mamoru is not running yet'
   // otto/mamoru#194: under the smallest entry, what is outside is swap and mint rounding, not money on its way.
   if (s.idle < MIN_ENTRY_USDC && !s.idleTokens.some((t) => t.unpriced)) return 'left over, under the 0.10 USDC minimum'
+  // otto/mamoru#472: a vault deposit in flight is where the idle USDC is going.
+  if (f.progress?.step === 'opening' && isVault(f.progress.pool)) return `going into the ${vaultName(f.progress.pool)}`
   if (f.engine?.placing || f.progress) return 'being placed'
   return 'waiting to be placed'
 }
