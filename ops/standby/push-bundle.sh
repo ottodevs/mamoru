@@ -77,23 +77,22 @@ for unit in "${units[@]}"; do
   dest="$work/bundle/$unit"
   mkdir -p "$dest/state"
   # Live files only: no .bak copies, no logs, no *.tmp (a write in progress; the operator renames it into place). The
-  # operator keeps writing while this reads: GNU tar then warns "file changed as we read it" and exits 1, which aborted
-  # one push in ~50 (#standby-push). Exit 1 is that and only that ("some files differ"); 2 and up is a real failure. A
-  # JSON file caught mid-write is read again once below.
+  # operator keeps writing while this reads, and GNU tar then exits 1 ("some files differ"), which aborted about one push
+  # in 50 (otto/mamoru#480). Exit 1 covers two cases: a file that changed while read (accepted: JSON is re-parsed below)
+  # and a file removed before it was read (not accepted: the copy would miss it and become the newest backup). 2 and up
+  # is a real failure.
   rc=0
-  tar -C "$state_dir" --exclude='*.bak*' --exclude='*.log' --exclude='*.tmp' \
-    --warning=no-file-changed --warning=no-file-removed -cf - . | tar -C "$dest/state" -xf - || rc=$?
-  [ "$rc" -le 1 ] || { echo "$unit: reading the state failed (tar exit $rc); bundle aborted" >&2; exit 1; }
-  # Exit 1 also covers a file that vanished before tar read it. The copy must hold every state file the dir holds now:
-  # one missing is copied again (the operator replaces files by rename, so the path is there again); one that still
-  # cannot be copied while it exists aborts the bundle, so an incomplete copy never becomes the newest backup.
-  while IFS= read -r -d '' rel; do
-    [ -f "$dest/state/$rel" ] && continue
-    mkdir -p "$(dirname "$dest/state/$rel")"
-    cp -p "$state_dir/$rel" "$dest/state/$rel" 2>/dev/null && continue
-    [ -e "$state_dir/$rel" ] || continue
-    echo "$unit: ${rel} could not be copied; bundle aborted" >&2; exit 1
-  done < <(cd "$state_dir" && find . -type f ! -name '*.bak*' ! -name '*.log' ! -name '*.tmp' -print0)
+  tar -C "$state_dir" --exclude='*.bak*' --exclude='*.log' --exclude='*.tmp' --warning=no-file-changed \
+    -cf - . 2>"$work/tar-$unit.err" | tar -C "$dest/state" -xf - || rc=$?
+  [ "$rc" -le 1 ] || { echo "$unit: reading the state failed (tar exit $rc); bundle aborted" >&2; cat "$work/tar-$unit.err" >&2; exit 1; }
+  if [ -s "$work/tar-$unit.err" ]; then
+    echo "$unit: a state file went away while it was read; bundle aborted, the last good one stays newest" >&2
+    cat "$work/tar-$unit.err" >&2; exit 1
+  fi
+  # What the operator cannot start without: never a bundle without it.
+  for f in accounts.json relayer.key; do
+    [ -s "$dest/state/$f" ] || { echo "$unit: $f missing from the copy; bundle aborted" >&2; exit 1; }
+  done
   [ -n "$(ls -A "$dest/state")" ] || { echo "$unit: empty state; bundle aborted" >&2; exit 1; }
   while IFS= read -r -d '' f; do
     if ! jq -e . "$f" >/dev/null 2>&1; then
