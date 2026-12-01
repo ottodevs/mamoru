@@ -44,11 +44,12 @@ describe('positions of every pool', () => {
   test('Working renders the progress line and both legs of each pool', () => {
     const { text } = render(<Working f={multi} s={split(multi, null)} onStop={null} />)
     expect(text).toContain('Swapping USDC to cbBTC')
-    expect(text).toContain('Stable · USDC/USDT')
-    expect(text).toContain('Growth · WETH/USDC')
+    expect(text).toContain('Stable USDC / USDT pool')
+    expect(text).toContain('Growth WETH / USDC pool')
     expect(text).toContain('2.00 USDC · 1.00 USDT')
-    expect(text).toContain('0.00025 WETH · 1.00 USDC')
-    expect(text).toContain('3.00 USDC')
+    // otto/mamoru#469 (v23): USDC first.
+    expect(text).toContain('1.00 USDC · 0.00025 WETH')
+    expect(text).toContain('Amount 3.00')
     expect(text).toContain('Temporarily out of range. Mamoru will put it back to work soon.')
     expect(render(<Working f={{ ...multi, progress: null }} s={split(multi, null)} onStop={null} />).text).not.toContain('Swapping')
   })

@@ -104,6 +104,7 @@ export function Fold({
   className = '',
   testId,
   labelledBy,
+  toggle,
 }: {
   head: ReactNode
   status?: ReactNode
@@ -112,6 +113,8 @@ export function Fold({
   className?: string
   testId?: string
   labelledBy?: string
+  /** otto/mamoru#469 (v23): the toggle in words ("SHOW +" / "HIDE −") instead of the chevron. */
+  toggle?: { show: string; hide: string }
 }) {
   const [open, setOpen] = useState(defaultOpen)
   // The default follows the data (History opens once its few events arrive) until the owner taps the head.
@@ -127,7 +130,7 @@ export function Fold({
           setOpen((o) => !o)
         }}>
         <span className="panel-head-main">{head}</span>
-        <Chevron open={open} />
+        {toggle ? <span className="panel-toggle" aria-hidden="true">{open ? toggle.hide : toggle.show}</span> : <Chevron open={open} />}
       </button>
       {status}
       <div id={id} className="panel-body" inert={!open}>

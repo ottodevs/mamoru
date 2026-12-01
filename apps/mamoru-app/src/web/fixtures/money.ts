@@ -178,3 +178,55 @@ export function rowanToday(now: number = Date.now()): FundingView {
     money: { totalUsdc: total.toString(), complete: true, chains: [base, monad], inFlight: [] },
   }
 }
+
+/**
+ * otto/mamoru#469: the account of prototype v23 (30 Nov): Stable 510.20 lent to Morpho on Base, Balanced 355.28 in
+ * WETH/USDC on Base, Growth 164.90 in WMON/USDC on Monad, 2.40 USDC idle on Base and 30.00 USDC on its way to Monad.
+ * Dev (?braismoney=v23) and tests.
+ */
+export function dashboardV23(now: number = Date.now()): FundingView {
+  const vault = {
+    tokenId: 'vault:gtUSDCp', pool: 'vault:gtUSDCp', liquidity: '480000000000000000000', inRange: true, amountUsdc: '510200000', amountCbbtc: '0', valueUsdc: '510200000',
+    amounts: [{ token: 'USDC', amount: '510200000', decimals: 6, valueUsdc: '510200000' }],
+    vault: { name: 'vault:gtUSDCp', label: 'Morpho · Gauntlet USDC Prime', shares: '480000000000000000000', withdrawableUsdc: '510200000' },
+  } satisfies FundingView['positions'][number]
+  const weth = {
+    tokenId: '6436365', pool: 'pool:WETH/USDC/3000', liquidity: '1', inRange: true, amountUsdc: '182400000', amountCbbtc: '0', valueUsdc: '355280000',
+    range: { lower: -199000, upper: -197000, tick: -198000 },
+    amounts: [
+      { token: 'WETH', amount: '57100000000000000', decimals: 18, valueUsdc: '172880000' },
+      { token: 'USDC', amount: '182400000', decimals: 6, valueUsdc: '182400000' },
+    ],
+  } satisfies FundingView['positions'][number]
+  const wmon = {
+    tokenId: '49233', chainId: 143, pool: 'pool:WMON/USDC/3000', liquidity: '1', inRange: true, amountUsdc: '96100000', amountCbbtc: '0', valueUsdc: '164900000',
+    range: { lower: -280000, upper: -270000, tick: -278000 },
+    amounts: [
+      { token: 'WMON', amount: '1529000000000000000000', decimals: 18, valueUsdc: '68800000' },
+      { token: 'USDC', amount: '96100000', decimals: 6, valueUsdc: '96100000' },
+    ],
+  } satisfies MoneyChain['positions'][number]
+  const baseIdle = 2_400_000n
+  const moving = 30_000_000n
+  const base: MoneyChain = { ...baseChain(now, baseIdle), positions: [{ ...vault, chainId: 8453 }, { ...weth, chainId: 8453 }], totalUsdc: (baseIdle + 510_200_000n + 355_280_000n).toString() }
+  const monad: MoneyChain = { ...monadChain(now, { block: 41_900_000, at: at(now, 0), stale: false }, 0n), positions: [wmon], totalUsdc: '164900000' }
+  const flight: MoneyInFlight = { ...crossing(now), id: 'cctp-v23', amountUsdc: moving.toString(), eta: { from: at(now, 18), to: at(now, 22), late: false } }
+  const total = BigInt(base.totalUsdc) + BigInt(monad.totalUsdc) + moving
+  return {
+    address: FIXTURE_ADDRESS, deployed: true, block: 36_000_000, eth: '0', cbbtc: '0', gasReserveWei: '300000000000000', active: true, capUsdc: '5000000000',
+    engine: { placing: false, nextReviewAt: at(now, 40) },
+    approval: { validUntil: 2_000_000_000, renewDue: false, expired: false, policyId: 'conservador-live-v7' },
+    usdc: baseIdle.toString(),
+    idle: idleOf(baseIdle),
+    positions: [vault, weth],
+    money: { totalUsdc: total.toString(), complete: true, chains: [base, monad], inFlight: [flight] },
+  }
+}
+
+/** otto/mamoru#469: the per-pool earnings and savings of the v23 account, as GET .../vs-idle returns them. */
+export const V23_POOLS = [
+  { pool: 'vault:gtUSDCp', earnedUsd: 4.12, aprPct: 5.6 },
+  { pool: 'pool:WETH/USDC/3000', earnedUsd: 17.9, aprPct: 21.4 },
+  { pool: 'pool:WMON/USDC/3000', earnedUsd: 9.58, aprPct: 32.0 },
+]
+export const V23_SAVINGS_USD = 6.38

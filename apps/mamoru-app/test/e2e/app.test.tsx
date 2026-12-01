@@ -89,12 +89,13 @@ describe('routes', () => {
     const { text } = await renderRoute('/', fixtureSession, funded)
     expect(text).toContain('Total value')
     expect(text).toContain('Working capital')
-    expect(text).toContain('1 position')
+    // otto/mamoru#469 (v23): no position count in the head.
+    expect(text).not.toContain('1 position')
     expect(text).toContain('Idle capital 10.00 USDC waiting to be placed')
     expect(text).toContain('Stop allocation')
     // Rates not loaded: n/a with the reason, never a figure.
-    expect(text).toContain('APR 30d')
-    expect(text).toContain('APR 30d n/a')
+    expect(text).toContain('APR · 30d')
+    expect(text).toContain('APR · 30d n/a')
     expect(text).not.toContain('UTC')
   })
   // otto/mamoru#198: the two rates under the balance, figure over "APY · what", sources behind (i); earned so
@@ -120,9 +121,9 @@ describe('routes', () => {
     expect(html).toMatch(/<a href="https:\/\/mamoru\.lol" class="brand"/)
     expect(html).not.toContain('site-mark')
     expect(text).not.toContain('Saves automatically')
-    expect(text).toContain('Balanced · USDC/cbBTC')
+    expect(text).toContain('Balanced USDC / cbBTC pool')
     expect(html).not.toContain('aria-label="Sources and method"')
-    expect(html).toMatch(/<section class="panel is-open"[^>]*data-testid="working"/)
+    expect(html).toMatch(/<section class="panel is-open panel-v2 wc-panel"[^>]*data-testid="working"/)
   })
   test('funds present but not running: one Start button', async () => {
     const { text } = await renderRoute('/', fixtureSession, { ...fixtureFunding, active: false })
@@ -178,6 +179,14 @@ describe('deposit cap', () => {
     expect(text).toContain('Start refused: 26.92 USDC is over the 25 USDC cap')
     expect(text).not.toContain('Approve again')
     expect(text.split('Save recovery kit')[0]).not.toContain('!')
+  })
+  // otto/mamoru#469 (spec section 5): the limit is an engine note inside Working capital, never a card above the panels.
+  test('the over-cap notice sits inside Working capital, under its status line', async () => {
+    const { html } = await renderRoute('/', fixtureSession, overFunding, { ops: [refused] })
+    const working = html.slice(html.indexOf('data-testid="working"'))
+    expect(working).toContain('data-testid="over-cap"')
+    expect(html.slice(0, html.indexOf('data-testid="working"'))).not.toContain('data-testid="over-cap"')
+    expect(working.indexOf('data-testid="over-cap"')).toBeLessThan(working.indexOf('data-testid="idle"'))
   })
   test('an operator that does not report overCap yet: the SPA derives it from the balance and the cap', async () => {
     const { overCap: _, ...old } = overFunding

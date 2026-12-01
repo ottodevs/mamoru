@@ -70,7 +70,7 @@ describe('Monad sleeve on Home', () => {
         </ChainProvider>,
       ),
     )
-    expect(text).toContain('WMON/USDC')
+    expect(text).toContain('WMON / USDC pool')
     expect(text).toContain('682.14 WMON')
     expect(text).toContain('Opened USDC/WMON position')
     expect(html).toContain(`https://monadscan.com/address/${address('pool:WMON/USDC/3000', monadRegistry)}`)
@@ -80,9 +80,9 @@ describe('Monad sleeve on Home', () => {
 
   test('each position names its chain beside the venue (otto/mamoru#201: no switch, the chain is a position detail)', () => {
     const monad = render(wrap(<ChainProvider chainId={143}><Working f={monadFunding} s={split(monadFunding, null)} onStop={null} /></ChainProvider>)).text
-    expect(monad).toContain('Uniswap v3 · Monad')
+    expect(monad).toContain('Uniswap · Monad')
     const base = render(wrap(<Working f={monadFunding} s={split(monadFunding, null)} onStop={null} />)).text
-    expect(base).toContain('Uniswap v3 · Base')
+    expect(base).toContain('Uniswap · Base')
   })
 })
 
