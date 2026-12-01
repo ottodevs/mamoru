@@ -47,7 +47,7 @@ export type VsIdleView = {
   apr: { pct: number | null; reason: 'first-30-days' | 'not-measured' | null }
   /** otto/mamoru#468: APR · last 24 h, the same definition over the last day; null while nothing worked in it. */
   apr24h?: { pct: number | null; reason: 'first-30-days' | 'not-measured' | null }
-  /** otto/mamoru#468: Total value net of uncollected fees and of the Mamoru fee owed; deposited + net with a complete baseline. */
+  /** otto/mamoru#481: Total value with the uncollected fees, less the Mamoru fee owed; deposited + net with a complete baseline. */
   valueUsd?: number | null
   status: 'complete' | 'partial'
   notCounted: ('flows' | 'fees' | 'vault-yield' | 'history' | 'costs' | 'value')[]

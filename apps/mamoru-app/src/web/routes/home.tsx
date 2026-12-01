@@ -234,7 +234,7 @@ export function Balance({
   transfers?: MoneyInFlight[]
 }) {
   const shownPast = past
-  // otto/mamoru#468: Total value net of the uncollected fees and the Mamoru fee owed (deposited + vs. idle USDC), from
+  // otto/mamoru#481: Total value with the uncollected fees, less the Mamoru fee owed (deposited + vs. idle USDC), from
   // the vs-idle read; the live balance stands in until that read has it.
   const value = !shownPast && vsIdle?.valueUsd != null ? vsIdle.valueUsd : null
   const shownTotal = shownPast ? usd(shownPast.totalUsd) : value !== null ? <TweenUsd raw={String(Math.round(value * 100) * 10_000)} countUp /> : s ? <TweenUsd raw={total ?? s.total} countUp /> : '0.00'
