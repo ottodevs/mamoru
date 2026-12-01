@@ -67,5 +67,8 @@ describe('History (v23)', () => {
     expect(lines.length).toBe(rows.length + 1)
     expect(csv).toContain('Account,Withdrew 100.00 USDC to 0x7a00…003f,Mamoru fee 0.88 USDC,-100.00,https://basescan.org/tx/0x')
     expect(historyCsv([{ ...rows[0]!, detail: 'a, "b"' }], () => '')).toContain('"a, ""b"""')
+    // A cell a spreadsheet would run as a formula is quoted out; a negative amount stays a number.
+    expect(historyCsv([{ ...rows[0]!, detail: '=HYPERLINK("x")' }], () => '')).toContain(`"'=HYPERLINK(""x"")"`)
+    expect(csv).toContain(',-100.00,')
   })
 })
