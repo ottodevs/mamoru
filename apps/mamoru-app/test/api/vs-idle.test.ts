@@ -59,24 +59,28 @@ describe('mamoruFeeUsdc', () => {
 })
 
 describe('loadVsIdle', () => {
-  test('rows add up exactly to net; pending is apart; the series ends on net', async () => {
+  test('rows add up exactly to net; uncollected fees are in Total value and in yield (#481); the series ends on net', async () => {
     const v = await loadVsIdle(funded(), 'u1', NOW, true)
     expect(v.totalUsd).toBe(1010)
     expect(v.pendingUsd).toBe(4)
     expect(v.netDeposited).toEqual({ usd: 1000, status: 'partial', since: '2026-11-04' }) // the arithmetic is run with a complete baseline
-    // net = 1010 - 4 pending - 1000 deposited - 0.20 fee = 5.80; fees earned = 5.00 realized (3 + 2)
-    expect(v.breakdown).toEqual({ feesUsd: 5, priceMoveUsd: 1, costsUsd: -0, mamoruFeeUsd: -0.2, netUsd: 5.8 })
+    // otto/mamoru#481: net = 1010 (4 of it uncollected fees) - 1000 deposited - 0.20 fee = 9.80; yield = 5.00 realized
+    // (3 + 2) + 4.00 uncollected; the fee is on realized income only.
+    expect(v.breakdown).toEqual({ feesUsd: 9, priceMoveUsd: 1, costsUsd: -0, mamoruFeeUsd: -0.2, netUsd: 9.8 })
     const b = v.breakdown!
     expect(Math.round((b.feesUsd + b.priceMoveUsd! + b.mamoruFeeUsd + b.costsUsd) * 100)).toBe(Math.round(b.netUsd! * 100))
-    // 11-05: 1006 - 2 pending - 1000 deposited - 0.20 (the fee on the income up to that day's end)
+    // 11-05: 1006 - 1000 deposited - 0.20 (the fee on the income up to that day's end); yield 5 realized + 2 uncollected
     // otto/mamoru#468: each day carries its rows: yield by income booked up to its end, the fee on it, the gas up to it.
     expect(v.series).toEqual([
       { day: '2026-11-04', netUsd: 0, yieldUsd: 3, costsUsd: 0, feeUsd: 0 },
-      { day: '2026-11-05', netUsd: 3.8, yieldUsd: 5, costsUsd: 0, feeUsd: -0.2 },
-      { day: '2026-11-06', netUsd: 5.8, yieldUsd: 5, costsUsd: 0, feeUsd: -0.2 },
+      { day: '2026-11-05', netUsd: 5.8, yieldUsd: 7, costsUsd: 0, feeUsd: -0.2 },
+      { day: '2026-11-06', netUsd: 9.8, yieldUsd: 9, costsUsd: 0, feeUsd: -0.2 },
     ])
-    // Total value net of the uncollected fees and of the fee owed: deposited + net.
-    expect(v.valueUsd).toBe(1005.8)
+    // Total value: what a withdrawal pays out now, uncollected fees in, less the fee owed: deposited + net.
+    expect(v.valueUsd).toBe(1009.8)
+    // It differs from the value read (positions with their uncollected fees, plus idle) only by the fee owed.
+    expect(Math.round(v.valueUsd! * 100)).toBe(Math.round(v.totalUsd! * 100) + Math.round(v.breakdown!.mamoruFeeUsd * 100))
+    expect(v.values.at(-1)!.usd).toBe(v.valueUsd!)
     expect(v.notCounted).toEqual([])
     expect(v.status).toBe('complete')
   })
@@ -89,7 +93,7 @@ describe('loadVsIdle', () => {
     const c = (n: number) => Math.round(n * 100)
     const last = v.series.at(-1)!
     expect(last).toEqual({ day: '2026-11-06', netUsd: v.breakdown!.netUsd!, yieldUsd: v.breakdown!.feesUsd, costsUsd: v.breakdown!.costsUsd || 0, feeUsd: v.breakdown!.mamoruFeeUsd || 0 })
-    expect(v.series[1]).toMatchObject({ costsUsd: -0.3, feeUsd: -0.2, yieldUsd: 5 })
+    expect(v.series[1]).toMatchObject({ costsUsd: -0.3, feeUsd: -0.2, yieldUsd: 7 })
     for (const a of [v.series[0]!, v.series[1]!]) {
       const b = last
       const price = c(b.netUsd) - c(a.netUsd) - (c(b.yieldUsd) - c(a.yieldUsd)) - (c(b.costsUsd) - c(a.costsUsd)) - (c(b.feeUsd) - c(a.feeUsd))
@@ -103,8 +107,8 @@ describe('loadVsIdle', () => {
     gasDay(db, '2026-11-05', '5000', 0.3)
     gasDay(db, '2026-11-06', '7000', 0.2)
     const v = await loadVsIdle(db, 'u1', NOW, true)
-    // net 5.80 = fees 5.00 + price move 1.50 - costs 0.50 - fee 0.20
-    expect(v.breakdown).toEqual({ feesUsd: 5, priceMoveUsd: 1.5, costsUsd: -0.5, mamoruFeeUsd: -0.2, netUsd: 5.8 })
+    // net 9.80 = yield 9.00 + price move 1.50 - costs 0.50 - fee 0.20
+    expect(v.breakdown).toEqual({ feesUsd: 9, priceMoveUsd: 1.5, costsUsd: -0.5, mamoruFeeUsd: -0.2, netUsd: 9.8 })
     expect(v.notCounted).toEqual([])
     gasDay(db, '2026-11-07', '4000', 9) // after the last value day: not in the balance shown
     expect((await loadVsIdle(db, 'u1', NOW, true)).breakdown!.costsUsd).toBe(-0.5)
@@ -119,7 +123,7 @@ describe('loadVsIdle', () => {
     const db = funded()
     income(db, '0xh3:0', '2026-11-06T17:55:00.000Z', 100) // after the 17:50 read
     const v = await loadVsIdle(db, 'u1', NOW, true)
-    expect(v.breakdown!.netUsd).toBe(5.8)
+    expect(v.breakdown!.netUsd).toBe(9.8)
     expect(v.breakdown!.mamoruFeeUsd).toBe(-0.2)
     expect(v.notCounted).toEqual([])
     const stale = await loadVsIdle(db, 'u1', new Date('2026-11-08T18:00:00.000Z'), true)
@@ -140,7 +144,7 @@ describe('loadVsIdle', () => {
   test('the baseline is recorded flows only (never complete yet): net, price move and series are n/a, fees, costs and the fee still show', async () => {
     const v = await loadVsIdle(funded(), 'u1', NOW)
     expect(v.netDeposited.status).toBe('partial')
-    expect(v.breakdown).toEqual({ feesUsd: 5, priceMoveUsd: null, costsUsd: -0, mamoruFeeUsd: -0.2, netUsd: null })
+    expect(v.breakdown).toEqual({ feesUsd: 9, priceMoveUsd: null, costsUsd: -0, mamoruFeeUsd: -0.2, netUsd: null })
     expect(v.series).toEqual([])
     // otto/mamoru#481: Total value by day needs no baseline; its last point is the Total value shown.
     expect(v.values.length).toBeGreaterThan(0)
@@ -270,7 +274,7 @@ describe('a sleeve with value but no snapshot', () => {
   test('makes fees and costs partial (n/a), never silently 0', async () => {
     const db = funded()
     db.raw.exec(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at) VALUES ('monad-u1', 'u1', 143, '0x00000000000000000000000000000000000000b1', '[]', 'c2', '0x1', '0x2', '1', 'v1', '2026-10-01T00:00:00.000Z')`)
-    expect((await loadVsIdle(db, 'u1', NOW, true)).breakdown!.feesUsd).toBe(5) // a sleeve that never had value is not a gap
+    expect((await loadVsIdle(db, 'u1', NOW, true)).breakdown!.feesUsd).toBe(9) // a sleeve that never had value is not a gap (5 realized + 4 uncollected)
     db.raw.exec(`INSERT INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc) VALUES ('2026-11-06', 143, 'monad-u1', 'monad-u1', 'prod', 1, 1, ${10 * U}, ${10 * U}, 0, ${10 * U}, 0, 0)`)
     const v = await loadVsIdle(db, 'u1', NOW, true)
     expect(v.breakdown).toBeNull()

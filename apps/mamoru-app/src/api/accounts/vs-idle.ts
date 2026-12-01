@@ -1,12 +1,16 @@
 // otto/mamoru#380: the Portfolio's "vs idle USDC": what the owner has now against leaving the net deposited USDC
 // untouched, and where the difference comes from. Pure D1 reads (value-series, income ledger, flows); never the operator.
 //
-//   net = total value - pending fees - net deposited - Mamoru fee
-//   net = fees earned + price move - costs - Mamoru fee            (rows add up to net by construction)
+//   Total value = total value read - Mamoru fee owed                (what a withdrawal now would pay out, otto/mamoru#481)
+//   net = Total value - net deposited
+//   net = yield + price move - costs - Mamoru fee                   (rows add up to net by construction)
 //
-// - total value: every chain of the owner, bucket + rewards + pending (value-series.ts).
-// - fees earned: REALIZED yield only (Ot, 22 Nov): collected fees plus vault share growth, the income ledger's total
-//   without the uncollected fees it adds (earned.ts). Pending fees are `pendingUsd`, apart, neither earned nor charged.
+// - total value read: every chain of the owner, bucket + rewards + uncollected fees (value-series.ts). A withdrawal
+//   collects the positions' uncollected fees, so the owner receives them: they are in Total value (coordinator, 1 Dec,
+//   on the spec's "what you'd receive withdrawing now, net of the Mamoru fee owed").
+// - yield: collected fees plus vault share growth (earned.ts, without the uncollected fees it adds), plus the uncollected
+//   fees of that day's close: they are in Total value, so the row that explains them is yield, not the price move.
+//   `pendingUsd` still says how much of it is uncollected. The Mamoru fee is on realized income only (below).
 // - Mamoru fee: MAMORU_FEE_BPS of the income realized from MAMORU_FEE_FROM on, never earlier. This is the one place the
 //   figure is made. A fee already paid left the Safe in a withdrawal, which the flows count as out (flows.ts), so the
 //   whole fee owed is subtracted here once. The operator-side fee rule (otto/mamoru#433) replaces `mamoruFeeUsdc` here, nothing else reads it.
@@ -23,8 +27,8 @@
 //   the series are null/empty, never a figure against a wrong baseline. `series` is net by day, ending on `net`.
 // - otto/mamoru#468: each series point also carries the rows up to that day's end (yield, costs, fee; price move is the
 //   residual), so a period (1W, 1M) is the difference of two points and its rows add up to its net exactly. The last
-//   point's rows are `breakdown`'s. `valueUsd` is Total value as the Portfolio shows it: net of the uncollected fees and
-//   of the Mamoru fee owed, so with a complete baseline it is `deposited + net`. `apr24h` is APR · last 24 h, the same
+//   point's rows are `breakdown`'s. `valueUsd` is Total value as the Portfolio shows it: the value read (uncollected
+//   fees in) less the Mamoru fee owed, so with a complete baseline it is `deposited + net`. `apr24h` is APR · last 24 h, the same
 //   definition as the 30-day one over the last day of income (realized only) and of worked capital.
 import type { Db } from '../env.ts'
 import { loadEarned } from '../earned.ts'
@@ -68,7 +72,7 @@ export type VsIdleView = {
   netDeposited: NetDeposited
   /** The first day with a value. */
   since: string | null
-  /** Rows in USDC (2 decimals), signed: fees earned +, price move ±, costs -, Mamoru fee -. Price move and net are null while the baseline is not complete. */
+  /** Rows in USDC (2 decimals), signed: yield (collected, vault growth and uncollected fees) +, price move ±, costs -, Mamoru fee -. Price move and net are null while the baseline is not complete. */
   breakdown: { feesUsd: number; priceMoveUsd: number | null; costsUsd: number; mamoruFeeUsd: number; netUsd: number | null } | null
   /** Uncollected fees inside the total value, shown apart from `breakdown`. */
   pendingUsd: number
@@ -80,7 +84,7 @@ export type VsIdleView = {
   apr: AprView
   /** APR · last 24 h, net of the fee: realized income of the last day over the capital that worked in it (otto/mamoru#468). */
   apr24h: AprView
-  /** Total value net of uncollected fees and of the Mamoru fee owed (otto/mamoru#468). Null while either is unknown. */
+  /** Total value: the value read, uncollected fees in, less the Mamoru fee owed (otto/mamoru#481). Null while the fee is unknown. */
   valueUsd: number | null
   status: 'complete' | 'partial'
   notCounted: NotCounted[]
@@ -90,7 +94,7 @@ export type VsIdleView = {
    */
   series: SeriesPoint[]
   /**
-   * otto/mamoru#481: Total value by day as the Portfolio shows it (net of that day's uncollected fees and of the Mamoru fee
+   * otto/mamoru#481: Total value by day as the Portfolio shows it (uncollected fees in, less the Mamoru fee
    * owed up to it), so its last point is `valueUsd`. It needs no baseline: the chart the top row draws while net
    * deposited is not vouched yet. Gross closes (value-series) when the fee is unknown, as Total value then is.
    */
@@ -171,22 +175,23 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
   // Income newer than the balance read is not in the value yet: the fee is cut at that read, as earned.ts cuts the income.
   const readS = view.asOf ? Math.floor(Date.parse(view.asOf) / 1000) : Number.MAX_SAFE_INTEGER
   const feeAt = (day: string) => toCents(mamoruFeeUsdc(income, Math.min(dayEnd(day), Number.isFinite(readS) ? readS + 1 : dayEnd(day))))
-  const netAt = (day: string, total: number, deposited: number) => cents(total) - toCents(BigInt(pending.get(day) ?? 0)) - cents(deposited) - feeAt(day)
+  const netAt = (day: string, total: number, deposited: number) => cents(total) - cents(deposited) - feeAt(day)
+  const pendingAt = (day: string) => toCents(BigInt(pending.get(day) ?? 0))
   const fee = feeAt(last.day)
-  const fees = toCents(realized)
+  const fees = toCents(realized) + pendingAt(last.day)
   const costs = toCents(gasUsdc)
-  const valueAt = (day: string, total: number) => usd(cents(total) - toCents(BigInt(pending.get(day) ?? 0)) - feeAt(day))
+  const valueAt = (day: string, total: number) => usd(cents(total) - feeAt(day))
   const valueUsd = valueAt(last.day, last.usd)
   out.values = view.points.map((p) => ({ day: p.day, usd: valueAt(p.day, p.usd) }))
   if (!complete) return { ...out, valueUsd, breakdown: { feesUsd: usd(fees), priceMoveUsd: null, costsUsd: usd(-costs), mamoruFeeUsd: usd(-fee), netUsd: null } }
   // Rows up to a day's end: the realized total less the income booked after that day (up to the read, as realized is
-  // cut), the gas of the days up to it, the fee on the income up to it.
+  // cut) plus that day's uncollected fees, the gas of the days up to it, the fee on the income up to it.
   const readCut = Number.isFinite(readS) ? readS : Number.MAX_SAFE_INTEGER
   const yieldAt = (day: string) => {
     const end = dayEnd(day)
     let later = 0n
     for (const r of income) if (r.t_s >= end && r.t_s <= readCut) later += BigInt(Math.round(r.usd))
-    return toCents(realized - later)
+    return toCents(realized - later) + pendingAt(day)
   }
   const costsAt = (day: string) => toCents(gasByDay.reduce((n, g) => (g.day <= day ? n + g.usdc : n), 0n))
   const series: SeriesPoint[] = view.points.filter((p) => p.deposited !== undefined).map((p) => ({ day: p.day, netUsd: usd(netAt(p.day, p.usd, p.deposited!)), yieldUsd: usd(yieldAt(p.day)), costsUsd: usd(-costsAt(p.day)) || 0, feeUsd: usd(-feeAt(p.day)) || 0 }))
