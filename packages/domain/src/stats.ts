@@ -19,6 +19,8 @@ export type StatsView = {
   snapshots: {
     /** S1: idle + positions + vaults + uncollected fees + USDC in flight, every chain. */
     totalDeposits?: StatsFigure
+    /** otto/mamoru#481: the owners' net deposited (USDC in minus out), only when every owner's flows are vouched. */
+    netDeposited?: StatsFigure
     /** S2: positions + vaults. */
     moneyWorking?: StatsFigure
     /** S3: Safe balances not placed. */
