@@ -457,9 +457,10 @@ export const fixtureClient: ApiClient = {
   // otto/mamoru#468: the vs-idle read as prototype v23: 43 days to today, Total value 1,039.16 = deposited 1,020.00 +
   // 19.16, and the rows of every day (yield, network, fee; price move the residual) so 1W / 1M / ALL add up.
   // ?vsidle=down: the same account below its baseline (red pill, red zone). ?braismoney=v23: Working capital's pools and savings.
+  // ?vsidle=partial (otto/mamoru#481): net deposited not vouched yet: no net series, the chart is Total value by day.
   vsIdle: () =>
     delay({
-      ...vsIdleFixture(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'down'),
+      ...(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'partial' ? vsIdlePartial() : vsIdleFixture(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'down')),
       savingsUsd: brais === 'v23' ? V23_SAVINGS_USD : 0,
       pools: brais === 'v23' ? V23_POOLS : [],
     }),
@@ -653,6 +654,20 @@ export const fixtureClient: ApiClient = {
   monadSell: () => delay(fixtureOp('reduce', () => {})),
   feedback: () => delay({ id: `fixture_fb_${liveState.n++}`, received: true as const }),
 
+}
+
+/** otto/mamoru#481: the v23 account before the operator vouches for its flows: the net and its series are not known. */
+export function vsIdlePartial() {
+  const v = vsIdleFixture()
+  return {
+    ...v,
+    netDeposited: { ...v.netDeposited, status: 'partial' as const },
+    breakdown: { ...v.breakdown, priceMoveUsd: null, netUsd: null },
+    status: 'partial' as const,
+    notCounted: ['flows' as const],
+    values: v.series.map((p) => ({ day: p.day, usd: Math.round((v.netDeposited.usd + p.netUsd) * 100) / 100 })),
+    series: [],
+  }
 }
 
 /** otto/mamoru#468: see `vsIdle` above. Every figure is in cents, so the rows add up exactly. */

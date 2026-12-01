@@ -53,6 +53,8 @@ export type VsIdleView = {
   notCounted: ('flows' | 'fees' | 'vault-yield' | 'history' | 'costs' | 'value')[]
   /** Net by day and the rows up to each day (yield +, costs and fee ≤ 0; price move is the residual), for 1W / 1M / ALL. */
   series: { day: string; netUsd: number; yieldUsd?: number; costsUsd?: number; feeUsd?: number }[]
+  /** otto/mamoru#481: Total value by day as shown (its last point is `valueUsd`); drawn while the baseline is not vouched. */
+  values?: { day: string; usd: number }[]
 }
 
 /** `GET /api/accounts/:key/value-series` (src/api/accounts/value-series.ts). */

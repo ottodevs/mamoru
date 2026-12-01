@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { ApyView, FundingView } from '@mamoru/domain'
 import { fixtureFunding, vsIdleFixture } from '../../src/web/fixtures/client.ts'
-import { BreakdownCard, PERIODS, periodView, signed, type Period, type PeriodView } from '../../src/web/components/top-row.tsx'
+import { BreakdownCard, PERIODS, periodView, valueRows, signed, type Period, type PeriodView } from '../../src/web/components/top-row.tsx'
 import { split } from '../../src/web/lib/money.ts'
 import { bucketOf, currentRate, DAY_S, idleReason, monthlyRate, MONTH_S, positionRates, sourceName, unratedLabels, valueOf, workedRate } from '../../src/web/lib/rates.ts'
 import { agoText, Balance, Idle, Indicators, Working } from '../../src/web/routes/home.tsx'
@@ -471,19 +471,36 @@ describe('vs idle USDC with the value', () => {
     expect(text).toContain('−4.35 USDC')
     expect(html).toContain('tr-pill down')
   })
-  test('a baseline that is not complete: the pill, since and chart are n/a; no deposited line', () => {
-    const part = render(<Balance s={s} vsIdle={vsIdle({ netDeposited: { usd: 974.76, status: 'partial', since: '2026-10-21' }, breakdown: { feesUsd: 6.62, priceMoveUsd: null, costsUsd: -0.62, mamoruFeeUsd: -0.55, netUsd: null }, series: [] })} {...noop} />)
+  test('a baseline that is not complete (#481): only the net is n/a; deposited says n/a; the chart is Total value by day', () => {
+    const values = [
+      { day: '2026-11-17', usd: 980.1 },
+      { day: '2026-11-18', usd: 983.4 },
+      { day: '2026-11-19', usd: 985.31 },
+    ]
+    const part = render(<Balance s={s} vsIdle={vsIdle({ netDeposited: { usd: 974.76, status: 'partial', since: '2026-10-21' }, breakdown: { feesUsd: 6.62, priceMoveUsd: null, costsUsd: -0.62, mamoruFeeUsd: -0.55, netUsd: null }, series: [], valueUsd: 985.31, values })} {...noop} />)
+    expect(part.text).toContain('Total value 985.31 USDC deposited n/a')
+    expect(part.text).not.toContain('974.76')
     expect(part.text).toContain('vs. idle USDC n/a')
     expect(part.text).toContain('33.9%')
-    expect(part.text).not.toContain('deposited')
     expect(part.text).not.toContain('since')
     expect(part.html).not.toContain('net-chart')
+    expect(part.html).toContain('value-chart')
+    expect(part.text).toContain('17 NOV 19 NOV')
   })
-  test('no figure at all (loading, failed): n/a, no deposited line, the live total', () => {
+  test('valueRows: the period is the last n days plus the day before; one point is no chart', () => {
+    const values = Array.from({ length: 40 }, (_, i) => ({ day: `d${i}`, usd: i }))
+    expect(valueRows({ values }, 'ALL')!.length).toBe(40)
+    expect(valueRows({ values }, '1W')!.map((r) => r.day)).toEqual(['d32', 'd33', 'd34', 'd35', 'd36', 'd37', 'd38', 'd39'])
+    expect(valueRows({ values }, '1M')!.length).toBe(31)
+    expect(valueRows({ values: values.slice(0, 1) }, 'ALL')).toBeNull()
+    expect(valueRows({}, 'ALL')).toBeNull()
+  })
+  test('no figure at all (no flow known; loading, failed): n/a, deposited n/a only once read, the live total', () => {
     const none = render(<Balance s={s} vsIdle={vsIdle({ breakdown: null, netDeposited: { usd: 0, status: 'none' } })} {...noop} />)
     expect(none.text).toContain('vs. idle USDC n/a')
-    expect(none.text).not.toContain('deposited')
+    expect(none.text).toContain('deposited n/a')
     const unloaded = render(<Balance s={s} {...noop} />)
+    expect(unloaded.text).not.toContain('deposited')
     expect(unloaded.text).toContain('vs. idle USDC n/a')
     expect(unloaded.text).toContain('20.00 USDC')
   })

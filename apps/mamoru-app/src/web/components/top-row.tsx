@@ -83,6 +83,17 @@ export function periodView(v: Pick<VsIdleView, 'series' | 'since'>, period: Peri
   }
 }
 
+/**
+ * otto/mamoru#481: Total value by day for the period, from `values` (its last point is the Total value shown). The top
+ * row draws it while net deposited is not vouched (no net series): the value is known, only the baseline is not.
+ */
+export function valueRows(v: Pick<VsIdleView, 'values'>, period: Period): { day: string; usd: number }[] | null {
+  const s = v.values ?? []
+  const n = period === 'ALL' ? Infinity : PERIOD_DAYS[period]
+  const rows = s.length <= n ? s : s.slice(-(n + 1))
+  return rows.length > 1 ? rows : null
+}
+
 /** ADD CAPITAL · WITHDRAW, with ↓ REPORT before them once the report ships. */
 export function TopActions({ onAdd, onWithdraw, addOff, withdrawOff, onReport }: { onAdd: () => void; onWithdraw: () => void; addOff: boolean; withdrawOff: boolean; onReport?: () => void }) {
   return (
@@ -201,6 +212,7 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
   const complete = !!v && v.netDeposited.status === 'complete'
   const apr30 = v ? (v.apr.pct ?? (v.apr.reason === 'first-30-days' ? mamoruAprPct : null)) : null
   const apr24 = v?.apr24h?.pct ?? null
+  const values = v ? valueRows(v, period) : null
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false)
@@ -223,9 +235,10 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
             {total}
             <span className="u">USDC</span>
           </p>
-          {complete ? (
+          {/* otto/mamoru#481: until the operator vouches for every flow, the net deposited is the one figure not known. */}
+          {v ? (
             <p className="tr-dep" data-testid="deposited">
-              {topRowCopy.deposited} <b>{num(v!.netDeposited.usd)}</b>
+              {topRowCopy.deposited} <b>{complete ? num(v.netDeposited.usd) : topRowCopy.na}</b>
             </p>
           ) : null}
           {under}
@@ -259,21 +272,22 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
             </button>
           ))}
         </div>
-        {p && p.chart.length > 1 && complete ? <NetChart rows={p.chart} deposited={v!.netDeposited.usd} /> : <div className="tr-chart empty" aria-hidden="true" />}
+        {p && p.chart.length > 1 && complete ? (
+          <NetChart rows={p.chart} deposited={v!.netDeposited.usd} />
+        ) : values ? (
+          <ValueChart rows={values} />
+        ) : (
+          <div className="tr-chart empty" aria-hidden="true" />
+        )}
       </div>
     </div>
   )
 }
 
-/**
- * The period's net by day over the dashed `deposited` baseline at 0: daily points, straight lines, the area green above
- * and red below, the end a hollow dot with no figure. The `deposited` label sits under the baseline, or above it when
- * there is no room there; never on the axis.
- */
-export function NetChart({ rows, deposited }: { rows: { day: string; net: number }[]; deposited: number }) {
+/** The chart box's size, followed as it resizes. */
+function useBox() {
   const ref = useRef<HTMLDivElement>(null)
   const [box, setBox] = useState({ w: 0, h: 0 })
-  const gid = useId().replace(/:/g, '')
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
@@ -283,7 +297,60 @@ export function NetChart({ rows, deposited }: { rows: { day: string; net: number
     ro.observe(el)
     return () => ro.disconnect()
   }, [])
-  const { w, h: H } = box
+  return { ref, ...box }
+}
+
+/**
+ * otto/mamoru#481: Total value by day while the baseline is not vouched: the same line, area and hollow end dot as the
+ * net chart, scaled to the period's own range, with no `deposited` line (that figure is the unknown one).
+ */
+export function ValueChart({ rows }: { rows: { day: string; usd: number }[] }) {
+  const { ref, w, h: H } = useBox()
+  const gid = useId().replace(/:/g, '')
+  const vals = rows.map((r) => r.usd)
+  const hi = Math.max(...vals)
+  const lo = Math.min(...vals)
+  const pad = Math.max((hi - lo) * 0.08, hi * 0.002, 0.01)
+  const top = hi + pad
+  const bot = Math.max(0, lo - pad)
+  const x = (i: number) => (w * i) / Math.max(1, rows.length - 1)
+  const y = (n: number) => H * (1 - (n - bot) / (top - bot || 1))
+  const pts = rows.map((r, i) => [x(i), y(r.usd)] as const)
+  const line = 'M' + pts.map(([a, b]) => `${a.toFixed(1)},${b.toFixed(1)}`).join(' L')
+  const end = pts[pts.length - 1]!
+  return (
+    <>
+      <div className="tr-chart" ref={ref} data-testid="value-chart">
+        {w > 0 && H > 0 ? (
+          <svg viewBox={`0 0 ${w} ${H}`} role="img" aria-label={`${topRowCopy.total} by day`}>
+            <defs>
+              <linearGradient id={`v${gid}`} x1="0" y1="0" x2="0" y2={H} gradientUnits="userSpaceOnUse">
+                <stop offset="0" stopColor={EMERALD} stopOpacity=".22" />
+                <stop offset="1" stopColor={EMERALD} stopOpacity=".02" />
+              </linearGradient>
+            </defs>
+            <path d={`${line} L${end[0]},${H} L${pts[0]![0]},${H} Z`} fill={`url(#v${gid})`} />
+            <path d={line} fill="none" stroke={EMERALD} strokeWidth="2.5" strokeLinejoin="round" />
+          </svg>
+        ) : null}
+        {w > 0 && H > 0 ? <span className="tr-dot" data-testid="value-end" style={{ top: end[1] - 6, borderColor: EMERALD }} /> : null}
+      </div>
+      <div className="tr-ax">
+        <span>{dayLabel(rows[0]!.day).toUpperCase()}</span>
+        <span>{dayLabel(rows[rows.length - 1]!.day).toUpperCase()}</span>
+      </div>
+    </>
+  )
+}
+
+/**
+ * The period's net by day over the dashed `deposited` baseline at 0: daily points, straight lines, the area green above
+ * and red below, the end a hollow dot with no figure. The `deposited` label sits under the baseline, or above it when
+ * there is no room there; never on the axis.
+ */
+export function NetChart({ rows, deposited }: { rows: { day: string; net: number }[]; deposited: number }) {
+  const { ref, w, h: H } = useBox()
+  const gid = useId().replace(/:/g, '')
   const vals = rows.map((r) => r.net)
   const span = Math.max(...vals, 0) - Math.min(...vals, 0)
   const pad = Math.max(span * 0.05, 1)

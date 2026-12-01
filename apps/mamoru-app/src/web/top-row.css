@@ -14,7 +14,8 @@
 .tr-btn:disabled { opacity: .45; cursor: not-allowed; }
 .tr-btn:focus-visible, .tr-pill:focus-visible, .tr-tabs button:focus-visible, .tr-x:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
 
-.tr-main { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 64px; margin-top: 40px; align-items: stretch; }
+/* otto/mamoru#481: two equal columns, as the v23 desktop mockup (chart from x≈690): with 5fr/7fr a 1,000+ total ran under a chart that starts high. */
+.tr-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 64px; margin-top: 40px; align-items: stretch; }
 .tr-left { display: flex; flex-direction: column; justify-content: space-between; gap: 36px; min-height: 494px; font-family: var(--font-mono); }
 .tr-lbl { margin: 0; display: flex; align-items: center; gap: 12px; font-family: var(--font-mono); font-size: 14px; font-weight: 700; letter-spacing: .16em; text-transform: uppercase; color: var(--color-ink); }
 .tr-tv { margin: 18px 0 0; font-family: var(--font-serif); font-size: 120px; line-height: 1; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--color-ink); }
