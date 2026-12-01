@@ -11,7 +11,7 @@ import { monadV6Deployed } from '@mamoru/account/remote'
 import { RemotePeer } from './remote-peer.ts'
 import { rpcBudget } from './budget.ts'
 import { startLiveBundler } from './bundler.ts'
-import { RpcMetrics, logErr, type Component } from './metrics.ts'
+import { RpcMetrics, logErr, safeMetrics, type Component } from './metrics.ts'
 import { scoped, scopedHttp } from './rpc-scope.ts'
 import { livePool, writeRefusal } from './chain.ts'
 import { writeRegistry } from './chain-writes.ts'
@@ -24,13 +24,14 @@ import { CCTP_DOMAIN_MONAD, MESSAGE_TRANSMITTER_V2 } from './cctp.ts'
 import { BridgeOut, ETHEREUM_CHAIN_ID, L1_BUNDLER_TIMEOUT_MS, L1_HANDLE_OPS_GAS, L1_USDC } from './bridge-out.ts'
 import { L1Bundler, paymasterFromEnv } from './paymaster.ts'
 import { QuotaBook } from './quota.ts'
-import { L1_PUBLIC_FALLBACKS, MONAD_PUBLIC_FALLBACKS, proveChain, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
+import { HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, MONAD_PUBLIC_FALLBACKS, proveChain, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
+import { hypersyncFromEnv } from './hypersync.ts'
 import { startServer } from './server.ts'
 import { readSnapshot, SnapshotLoop, snapshotIntervalMs, withBridges, withSavings, type Snapshot } from './snapshot.ts'
 import { MULTICALL3, multicall3Of } from '@mamoru/rpc'
 import { StateStore, loadOrCreateKey, stampVaultFeeFrom } from './state.ts'
 import { EntryStore, withHoldValue } from './yield-entries.ts'
-import { codeAt, coverSource, transfersTo, usdcBalanceAt, withCover } from './flow-cover.ts'
+import { codeAt, coverSource, hypersyncTransfers, transfersTo, usdcBalanceAt, withCover, type CoverSource } from './flow-cover.ts'
 import { withReceipts, type BlockTimeReader, type ReceiptReader, type ReceiptSource, type SafeBlockReader } from './yield-receipts.ts'
 import { EngineSettingsSource, type SettingsOverride } from './engine-settings.ts'
 import { PeerExposure, parsePeerOperators } from './exposure.ts'
@@ -619,6 +620,20 @@ export async function bootOperator(o: BootOptions) {
   // chain. On Base an archive range fell through to it after the upstream (QuickNode since 2 Nov) failed: 8,172 chunks
   // and about 617k Alchemy CU in one hour on 11 Nov, against a 40k budget, and still no answer.
   const proxy = startRpcProxy(o.rpcUrl, { metrics: rpcMetrics, quota, readCache: true, chainId: chain.chainId, proven: chain.proven, keyedLogMaxRequests: 4n })
+  // The flow-cover backfill reads its finalized history from HyperSync as the proxy reads wide log ranges: same token,
+  // same per-process minute budget, never against a loopback upstream (a fork).
+  const backfillHyper = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(new URL(o.rpcUrl).hostname) ? null : hypersyncFromEnv(chain.chainId)
+  const wideReader = (snapshotClient: { getBlock(args: { blockTag: 'finalized' }): Promise<{ number: bigint | null }> }): Pick<CoverSource, 'readWide' | 'finalized'> | undefined =>
+    backfillHyper
+      ? {
+          readWide: hypersyncTransfers(backfillHyper, (page) => safeMetrics(() => rpcMetrics.recordRequest(HYPERSYNC_LABEL, 'eth_getLogs', page > 0, Date.now(), 'snapshot'))),
+          finalized: async () => {
+            const n = (await snapshotClient.getBlock({ blockTag: 'finalized' })).number
+            if (n === null) throw new Error('no finalized block')
+            return n
+          },
+        }
+      : undefined
   // One path per component, for the counters only: the proxy serves them all the same way.
   const via = (component: string) => `${proxy.url}c/${component}`
   o = { ...o, rpcUrl: via('engine') }
@@ -867,7 +882,7 @@ export async function bootOperator(o: BootOptions) {
     // spec 013 plan §3.5: the CCTP journals ride on the Base snapshot, so the Worker counts USDC in flight once.
     // otto/mamoru#413: each account's savings figure rides on the same snapshot, from the operator's books at its block.
     // otto/mamoru#438: and what the operator vouches of each account's flows (flow-cover.ts), on the same transport and budget.
-    const cover = coverSource(store, operator, transfersTo(snapshotClient), async (blockNumber) => (await snapshotClient.getBlock({ blockNumber })).timestamp, usdcBalanceAt(snapshotClient), codeAt(snapshotClient), registry, () => budget.over())
+    const cover = coverSource(store, operator, transfersTo(snapshotClient), async (blockNumber) => (await snapshotClient.getBlock({ blockNumber })).timestamp, usdcBalanceAt(snapshotClient), codeAt(snapshotClient), registry, () => budget.over(), wideReader(snapshotClient))
     const withJournals = async () => withCover(withBridges(withSavings(await ledger(), (key, read, block) => operator.savingsFigure(key, read, block)), () => bridgeMonad?.burns() ?? [], () => returnHome?.returns() ?? []), cover)
     snapshot = new SnapshotLoop(withJournals, snapshotIntervalMs(process.env.MAMORU_SNAPSHOT_MS), () => budget.over())
   }
@@ -903,7 +918,7 @@ export async function bootOperator(o: BootOptions) {
       safeBlock: async () => (await snapshotClient.getBlock({ blockTag: 'safe' })).number,
     }
     const readMonad = () => readSnapshot(snapshotClient, multicall3Monad, chainId, registry, operator.snapshotTargets())
-    const cover = coverSource(store, operator, transfersTo(snapshotClient), async (blockNumber) => (await snapshotClient.getBlock({ blockNumber })).timestamp, usdcBalanceAt(snapshotClient), codeAt(snapshotClient), registry, () => budget.over())
+    const cover = coverSource(store, operator, transfersTo(snapshotClient), async (blockNumber) => (await snapshotClient.getBlock({ blockNumber })).timestamp, usdcBalanceAt(snapshotClient), codeAt(snapshotClient), registry, () => budget.over(), wideReader(snapshotClient))
     monadSnapshot = new SnapshotLoop(
       async () => withCover(await withReceipts(await readMonad(), receipts.source, receipts.readReceipt, receipts.blockTime, receipts.safeBlock, tried, registry), cover),
       MONAD_SNAPSHOT_MS,

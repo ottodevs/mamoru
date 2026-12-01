@@ -109,6 +109,22 @@ describe('HyperSync client', () => {
     await expect(hypersyncLogs({ ...cfg(w.fetch), maxPages: 2 }, { address: ADDR }, 0n, 99n)).rejects.toBeInstanceOf(HyperSyncError)
   })
 
+  test('partial: at the page cap the read stops and says how far it got, keeping only the logs of what it covered', async () => {
+    const w = hyperWorld([{ block: 5, index: 0 }, { block: 15, index: 0 }, { block: 25, index: 0 }], { page: 10 })
+    const r = await hypersyncLogs({ ...cfg(w.fetch), maxPages: 2 }, { address: ADDR }, 0n, 99n, { partial: true })
+    expect(r.covered).toBe(19n)
+    expect(r.requests).toBe(2)
+    expect(r.logs.map((l) => Number(BigInt(l.blockNumber)))).toEqual([5, 15])
+  })
+
+  test('partial: a minute budget spent after the first page keeps that page; spent before it, nothing is read', async () => {
+    const w = hyperWorld([{ block: 5, index: 0 }, { block: 15, index: 0 }], { page: 10 })
+    const limiter = new MinuteLimiter(1)
+    const r = await hypersyncLogs({ ...cfg(w.fetch, limiter), maxPages: 4 }, { address: ADDR }, 0n, 99n, { partial: true })
+    expect([r.covered, r.requests, r.logs.length]).toEqual([9n, 1, 1])
+    await expect(hypersyncLogs({ ...cfg(w.fetch, limiter), maxPages: 4 }, { address: ADDR }, 10n, 99n, { partial: true })).rejects.toBeInstanceOf(HyperSyncError)
+  })
+
   test('429 pauses HyperSync for the time it gives, then the limiter refuses without sending', async () => {
     let t = 1_000_000
     const limiter = new MinuteLimiter(100)

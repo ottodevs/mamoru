@@ -17,9 +17,13 @@
 //   one with a transfer between the owner's own Safes; one that matches none is money it cannot place.
 //
 // The log backfill: one job per operator (chain), the incoming USDC Transfers to every Safe that needs it in one
-// topic-OR filter, BACKFILL_PAGES_PER_TICK pages per snapshot tick and none over the RPC budget. When the job has read
-// its range, each of its accounts is covered from the job's start.
-import { parseAbiItem, type Address, type Hex } from 'viem'
+// topic-OR filter, none read over the RPC budget. Its finalized part is read from HyperSync first (a few requests cover
+// millions of blocks, BACKFILL_HYPERSYNC_PAGES per snapshot tick), the last BACKFILL_SPOT_BLOCKS of each read compared
+// with the RPC providers as the proxy does (#459). What HyperSync cannot serve (no token, refused, over its minute's
+// budget, past finalized) is read from the RPC in pages: BACKFILL_PAGES_PER_TICK x DEPOSIT_PAGE_BLOCKS blocks per tick
+// at most, in pages that grow while they are answered and shrink when one fails. When the job has read its range, each
+// of its accounts is covered from the job's start.
+import { decodeEventLog, encodeEventTopics, parseAbiItem, type Address, type Hex } from 'viem'
 import type { Registry } from '@mamoru/registry'
 import { secondsToBlocks } from '@mamoru/domain'
 import { DEPOSIT_MIN_USDC, DEPOSIT_PAGE_BLOCKS, DEPOSITS_KEPT, depositsOf, mergeDeposits, type DepositRow } from './deposits.ts'
@@ -27,6 +31,7 @@ import { accountFlows } from './flows.ts'
 import type { Snapshot } from './snapshot.ts'
 import type { AccountState, StoredOp } from './state.ts'
 import type { AccountReceiptsWire } from './yield-receipts.ts'
+import { hypersyncLogs, type HyperSyncConfig, type RpcLog } from './hypersync.ts'
 
 const TRANSFER = parseAbiItem('event Transfer(address indexed from, address indexed to, uint256 value)')
 const ZERO = '0x0000000000000000000000000000000000000000'
@@ -36,8 +41,11 @@ const BALANCE_OF = [parseAbiItem('function balanceOf(address) view returns (uint
 export type MintRow = { txHash: Hex; logIndex: number; block: string; amountUsdc: string; at: string }
 /** Where the account's flows are vouched from. `backfill`: the look started again after a hole; the job must read it. */
 export type FlowCover = { safe: string; fromBlock: string; backfill?: true; /** The Safe held only dust at fromBlock - 1 and no op is older (verifyCovers). */ verified?: true }
-/** The log backfill in progress: [from, to] for these Safes, read up to `next` - 1. */
-export type FlowBackfillJob = { from: string; to: string; next: string; accounts: { accountKey: string; safe: string }[] }
+/**
+ * The log backfill in progress: [from, to] for these Safes, read up to `next` - 1. `page`: the RPC page size the next
+ * RPC page starts at (absent, as on a job planned before it existed: DEPOSIT_PAGE_BLOCKS).
+ */
+export type FlowBackfillJob = { from: string; to: string; next: string; accounts: { accountKey: string; safe: string }[]; page?: string }
 export type FlowCoverWire = { from: number; through?: number; open: string[]; mints: { block: number; t: number; usdc: string }[] }
 
 /** Mint rows kept per account. At the cap the cover says `mints-cap`: one more could not be listed. */
@@ -48,8 +56,20 @@ export const BACKFILL_MARGIN_SECONDS = 30 * 86_400
 export const BACKFILL_MARGIN_BLOCKS = 1_296_000n
 /** At most this many pages for one job; a longer history starts at to - BACKFILL_MAX_PAGES pages. */
 export const BACKFILL_MAX_PAGES = 4_000n
-/** Pages of the backfill read per snapshot tick (5 min): about 120 eth_getLogs an hour while a job runs. */
+/**
+ * Pages of DEPOSIT_PAGE_BLOCKS the RPC fallback may read per snapshot tick (5 min): that many blocks a tick at most,
+ * whatever size its pages have grown or shrunk to, so the fallback never costs more RPC than a fixed page did.
+ */
 export const BACKFILL_PAGES_PER_TICK = 10
+/** The smallest RPC page: a page that fails is read again at half its size, down to this. */
+export const BACKFILL_MIN_PAGE_BLOCKS = 250n
+/**
+ * HyperSync requests the backfill may send per tick. The process's minute budget (MAMORU_HYPERSYNC_RPM, default 6) is
+ * shared with the RPC proxy's log ranges; a budget spent sends the tick to the RPC fallback.
+ */
+export const BACKFILL_HYPERSYNC_PAGES = 4
+/** The last blocks of each HyperSync read the RPC reads again: they must hold the same Transfers, or the read is not used. */
+export const BACKFILL_SPOT_BLOCKS = 10n
 /** Pages the `through` check may read per tick; an account whose cursor is further behind is not vouched this tick. */
 export const SWEEP_MAX_PAGES = 4n
 
@@ -125,6 +145,13 @@ export type CoverSource = {
   registry: Registry
   /** Incoming USDC Transfer logs to any of `safes` in [from, to] (one topic-OR request). */
   readLogs(usdc: Address, safes: Address[], from: bigint, to: bigint): Promise<TransferLog[]>
+  /**
+   * The same Transfers from HyperSync, from `from` up to `to` or as far as `pages` requests reach: `covered` is the last
+   * block read in full (below `from`: none). Throws when HyperSync gave nothing usable. Absent: no HyperSync for this chain.
+   */
+  readWide?(usdc: Address, safes: Address[], from: bigint, to: bigint, pages: number): Promise<{ logs: TransferLog[]; covered: bigint }>
+  /** The chain's finalized block: HyperSync reads nothing above it. Needed with readWide. */
+  finalized?(): Promise<bigint>
   /** A block's time (unix seconds), for a row whose log the node served without one. */
   blockTime(block: bigint): Promise<bigint>
   /** The Safe's USDC balance at the end of `block` (an archive read). */
@@ -192,7 +219,11 @@ export function finishBackfill(job: FlowBackfillJob, accounts: readonly CoverAcc
   }
 }
 
-/** Runs up to `pages` pages of the backfill (planning one when none runs). Never throws: a failed page is read again next tick. */
+/**
+ * Runs one tick of the backfill (planning one when none runs): the finalized part from HyperSync when the source has
+ * it, then RPC pages for what is left, at most `pages` x DEPOSIT_PAGE_BLOCKS blocks. Never throws: a failed read is
+ * read again next tick. A job planned before readWide existed (no `page`) goes on from its `next`.
+ */
 export async function backfillTick(src: CoverSource, pages = BACKFILL_PAGES_PER_TICK): Promise<void> {
   if (src.overBudget()) return
   const accounts = src.accounts()
@@ -208,32 +239,124 @@ export async function backfillTick(src: CoverSource, pages = BACKFILL_PAGES_PER_
   const byUsdc = new Map<string, CoverAccount[]>()
   for (const a of inJob) byUsdc.set(a.usdc.toLowerCase(), [...(byUsdc.get(a.usdc.toLowerCase()) ?? []), a])
   const foundAt = new Date().toISOString()
-  try {
-    for (let i = 0; i < pages && BigInt(job.next) <= BigInt(job.to); i++) {
-      const from = BigInt(job.next)
-      const to = from + DEPOSIT_PAGE_BLOCKS - 1n < BigInt(job.to) ? from + DEPOSIT_PAGE_BLOCKS - 1n : BigInt(job.to)
-      for (const [, group] of byUsdc) {
-        const logs = await src.readLogs(group[0]!.usdc, group.map((a) => a.acc.ctx.address as Address), from, to)
-        // Rows are dated before any is kept: a row dated when it was found would be a months-old deposit dated today.
-        const rows = group.map(({ acc }) => ({ acc, ...rowsOf(acc, logs, src.registry, foundAt) }))
-        const times = new Map<string, string>()
-        for (const r of rows) for (const x of [...r.deposits, ...r.mints]) if (x.at === foundAt && !times.has(x.block)) times.set(x.block, new Date(Number(await src.blockTime(BigInt(x.block))) * 1000).toISOString())
-        for (const r of rows) {
-          for (const x of [...r.deposits, ...r.mints]) if (x.at === foundAt) x.at = times.get(x.block)!
-          keep(r.acc, r.deposits, r.mints)
-        }
-      }
-      job.next = (to + 1n).toString()
-    }
-  } catch (e) {
-    console.error('[flow-cover] backfill page failed', e instanceof Error ? e.message : String(e))
-  }
+  const wide = await wideTick(src, job, byUsdc, foundAt)
+  // HyperSync answered and has more of the finalized range to read: it goes on next tick, the RPC reads none of it.
+  if (wide !== 'more') await rpcPages(src, job, byUsdc, foundAt, pages)
   if (BigInt(job.next) > BigInt(job.to)) {
     finishBackfill(job, accounts)
     src.setJob(undefined)
     console.log(`[flow-cover] backfill done, blocks ${job.from}..${job.to}`)
   }
   src.save()
+}
+
+/**
+ * The finalized part of the job from HyperSync, for every USDC group (in practice one): the job moves to the least
+ * block every group read in full. Each read's last BACKFILL_SPOT_BLOCKS are read again from the RPC and must hold the
+ * same Transfers. 'more': read, and more finalized blocks are left for HyperSync; 'done': nothing finalized is left for
+ * it; 'none': no HyperSync, or it gave nothing usable (the RPC pages read this tick, as before HyperSync).
+ */
+async function wideTick(src: CoverSource, job: FlowBackfillJob, byUsdc: Map<string, CoverAccount[]>, foundAt: string): Promise<'more' | 'done' | 'none'> {
+  if (!src.readWide || !src.finalized || !byUsdc.size) return 'none'
+  const from = BigInt(job.next)
+  try {
+    const finalized = await src.finalized()
+    const end = finalized < BigInt(job.to) ? finalized : BigInt(job.to)
+    if (from > end) return 'done'
+    let covered = end
+    const reads: { group: CoverAccount[]; logs: TransferLog[] }[] = []
+    for (const [, group] of byUsdc) {
+      const usdc = group[0]!.usdc
+      const safes = group.map((a) => a.acc.ctx.address as Address)
+      const r = await src.readWide(usdc, safes, from, end, BACKFILL_HYPERSYNC_PAGES)
+      if (r.covered < from) return 'none'
+      const spotFrom = r.covered - BACKFILL_SPOT_BLOCKS + 1n > from ? r.covered - BACKFILL_SPOT_BLOCKS + 1n : from
+      const spot = await src.readLogs(usdc, safes, spotFrom, r.covered)
+      const inSpot = (l: TransferLog) => l.blockNumber != null && l.blockNumber >= spotFrom && l.blockNumber <= r.covered
+      if (!sameTransfers(r.logs.filter(inSpot), spot.filter(inSpot))) {
+        console.warn(`[flow-cover] HyperSync and the RPC differ on blocks ${spotFrom}..${r.covered}; the backfill reads this tick from the RPC`)
+        return 'none'
+      }
+      if (r.covered < covered) covered = r.covered
+      reads.push({ group, logs: r.logs })
+    }
+    // Rows past `covered` (another group read further) are kept too: they are read again next tick, and merged once.
+    for (const { group, logs } of reads) await record(src, group, logs, foundAt)
+    job.next = (covered + 1n).toString()
+    console.log(`[flow-cover] backfill read blocks ${from}..${covered} from HyperSync`)
+    return covered < end ? 'more' : 'done'
+  } catch (e) {
+    console.error('[flow-cover] backfill HyperSync read failed; RPC pages this tick', e instanceof Error ? e.message : String(e))
+    return 'none'
+  }
+}
+
+/** Whether two lists hold the same Transfers (by tx, log index, block, recipient and value), order aside. */
+function sameTransfers(a: readonly TransferLog[], b: readonly TransferLog[]): boolean {
+  const key = (l: TransferLog) => [l.transactionHash?.toLowerCase(), l.logIndex, l.blockNumber, l.args?.from?.toLowerCase(), l.args?.to?.toLowerCase(), l.args?.value].map(String).join('|')
+  if (a.length !== b.length) return false
+  const x = a.map(key).sort()
+  const y = b.map(key).sort()
+  return x.every((k, i) => k === y[i])
+}
+
+/**
+ * RPC pages from job.next, at most `pages` x DEPOSIT_PAGE_BLOCKS blocks this tick. A page answered lets the next one
+ * be twice as long (up to the tick's blocks); a failed one ends the tick and halves the page (down to
+ * BACKFILL_MIN_PAGE_BLOCKS), so a range a provider refuses as too wide is read in smaller pieces.
+ */
+async function rpcPages(src: CoverSource, job: FlowBackfillJob, byUsdc: Map<string, CoverAccount[]>, foundAt: string, pages: number): Promise<void> {
+  const budget = BigInt(Math.max(0, pages)) * DEPOSIT_PAGE_BLOCKS
+  if (budget === 0n || BigInt(job.next) > BigInt(job.to)) return
+  let page = pageOf(job, budget)
+  let read = 0n
+  try {
+    while (read < budget && BigInt(job.next) <= BigInt(job.to) && !src.overBudget()) {
+      const from = BigInt(job.next)
+      const size = page < budget - read ? page : budget - read
+      const to = from + size - 1n < BigInt(job.to) ? from + size - 1n : BigInt(job.to)
+      try {
+        for (const [, group] of byUsdc) await record(src, group, await src.readLogs(group[0]!.usdc, group.map((a) => a.acc.ctx.address as Address), from, to), foundAt)
+      } catch (e) {
+        page = page / 2n > BACKFILL_MIN_PAGE_BLOCKS ? page / 2n : BACKFILL_MIN_PAGE_BLOCKS
+        throw e
+      }
+      read += to - from + 1n
+      job.next = (to + 1n).toString()
+      page = page * 2n < budget ? page * 2n : budget
+    }
+  } catch (e) {
+    console.error('[flow-cover] backfill page failed', e instanceof Error ? e.message : String(e))
+  }
+  job.page = page.toString()
+}
+
+/** The job's RPC page size: its `page` within [BACKFILL_MIN_PAGE_BLOCKS, max], else DEPOSIT_PAGE_BLOCKS (at most max). */
+function pageOf(job: FlowBackfillJob, max: bigint): bigint {
+  const p = job.page !== undefined && /^\d+$/.test(job.page) ? BigInt(job.page) : DEPOSIT_PAGE_BLOCKS
+  const low = BACKFILL_MIN_PAGE_BLOCKS < max ? BACKFILL_MIN_PAGE_BLOCKS : max
+  return p < low ? low : p > max ? max : p
+}
+
+/**
+ * Keeps the deposits and mints of `logs` for each account of `group`, every row dated by its block's time. A row whose
+ * log came without one costs an RPC block read; over the RPC budget the read stops and nothing of the group is kept
+ * (the range is read again, so a wide read can never spend past the budget).
+ */
+async function record(src: CoverSource, group: readonly CoverAccount[], logs: readonly TransferLog[], foundAt: string): Promise<void> {
+  // Rows are dated before any is kept: a row dated when it was found would be a months-old deposit dated today.
+  const rows = group.map(({ acc }) => ({ acc, ...rowsOf(acc, logs, src.registry, foundAt) }))
+  const times = new Map<string, string>()
+  for (const r of rows)
+    for (const x of [...r.deposits, ...r.mints])
+      if (x.at === foundAt && !times.has(x.block)) {
+        if (src.overBudget()) throw new Error('over the RPC budget while dating rows')
+        times.set(x.block, new Date(Number(await src.blockTime(BigInt(x.block))) * 1000).toISOString())
+      }
+  for (const r of rows) {
+    for (const x of [...r.deposits, ...r.mints]) if (x.at === foundAt) x.at = times.get(x.block)!
+    keep(r.acc, r.deposits, r.mints)
+  }
 }
 
 /** The deposits and mints of `logs` for `acc`'s Safe. */
@@ -253,8 +376,11 @@ function keep(acc: AccountState, deposits: DepositRow[], mints: MintRow[]): void
   if (mints.length) acc.flowMints = mergeMints(acc.flowMints ?? [], mints)
 }
 
-/** At most this many starts verified per snapshot tick (two archive reads each); a failed one waits VERIFY_RETRY_MS. */
-export const VERIFY_PER_TICK = 5
+/**
+ * At most this many starts verified per snapshot tick (two archive reads each); a failed one waits VERIFY_RETRY_MS.
+ * Once a job is read in a tick or two, this is what paces the covers: 48 Safes take 3 ticks (the same reads in all).
+ */
+export const VERIFY_PER_TICK = 16
 export const VERIFY_RETRY_MS = 3_600_000
 const verifyFailedAt = new WeakMap<AccountState, number>()
 
@@ -375,7 +501,7 @@ export function transfersTo(client: { getLogs(args: unknown): Promise<unknown> }
   return async (usdc, safes, from, to) => (await client.getLogs({ address: usdc, event: TRANSFER, args: { to: safes }, fromBlock: from, toBlock: to })) as TransferLog[]
 }
 
-/** The CoverSource of an operator: its state file, its accounts and one log reader. */
+/** The CoverSource of an operator: its state file, its accounts and one log reader (and HyperSync, when it has it). */
 export function coverSource(
   store: { state: { flowBackfill?: FlowBackfillJob }; save(): void },
   operator: { coverAccounts(): CoverAccount[] },
@@ -385,11 +511,13 @@ export function coverSource(
   deployedAt: CoverSource['deployedAt'],
   registry: Registry,
   overBudget: () => boolean,
+  wide?: Pick<CoverSource, 'readWide' | 'finalized'>,
 ): CoverSource {
   return {
     accounts: () => operator.coverAccounts(),
     registry,
     readLogs,
+    ...(wide?.readWide && wide.finalized ? { readWide: wide.readWide, finalized: wide.finalized } : {}),
     blockTime,
     balanceAt,
     deployedAt,
@@ -412,5 +540,37 @@ export function codeAt(client: { getCode(args: { address: Address; blockNumber: 
   return async (safe, block) => {
     const code = await client.getCode({ address: safe, blockNumber: block })
     return !!code && code !== '0x'
+  }
+}
+
+const TRANSFER_TOPIC = encodeEventTopics({ abi: [TRANSFER], eventName: 'Transfer' })[0] as Hex
+const padded = (a: Address) => `0x${a.slice(2).toLowerCase().padStart(64, '0')}`
+
+/** A HyperSync log as the Transfer the RPC reader decodes (no block time: hypersyncTransfers adds HyperSync's); null when it is not one. */
+export function transferOf(l: RpcLog): TransferLog | null {
+  try {
+    const d = decodeEventLog({ abi: [TRANSFER], topics: l.topics as [Hex, ...Hex[]], data: l.data as Hex })
+    return { args: d.args as TransferLog['args'], transactionHash: l.transactionHash as Hex, logIndex: Number(BigInt(l.logIndex)), blockNumber: BigInt(l.blockNumber) }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The backfill's HyperSync reader (#459's reader, its process-wide minute budget): incoming USDC Transfers to `safes`,
+ * up to `pages` requests, stopping where they reach. Each request is counted on /metrics as the proxy counts its own.
+ */
+export function hypersyncTransfers(cfg: HyperSyncConfig, onRequest?: (page: number) => void): NonNullable<CoverSource['readWide']> {
+  return async (usdc, safes, from, to, pages) => {
+    const filter = { address: usdc, topics: [TRANSFER_TOPIC, null, safes.map(padded)] }
+    const r = await hypersyncLogs({ ...cfg, maxPages: pages }, filter, from, to, { partial: true, onRequest, blockTimes: true })
+    const logs = r.logs.flatMap((l) => {
+      const t = transferOf(l)
+      if (!t || l.address.toLowerCase() !== usdc.toLowerCase()) return []
+      // Dated by HyperSync's block, so a long read costs no RPC block read per row.
+      const at = r.times?.get(BigInt(l.blockNumber).toString())
+      return [at !== undefined ? { ...t, blockTimestamp: at } : t]
+    })
+    return { logs, covered: r.covered }
   }
 }
