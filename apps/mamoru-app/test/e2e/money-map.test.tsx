@@ -169,7 +169,9 @@ describe('Working + Idle + in flight = Total balance', () => {
     const { f: w, s } = wholeMoney(f)
     const idle = render(<Idle f={w} s={s} />).text
     expect(idle).toContain('3.18 USDC')
-    expect(idle).toContain('Base 1.10 · Monad 2.07')
+    // otto/mamoru#471: one row per network; the Base engine's reason is never said of Monad's money.
+    expect(idle).toContain('Base · 1.10 USDC waiting to be placed Monad · 2.07 USDC')
+    expect(idle).not.toContain('Monad · 2.07 USDC waiting')
     expect(render(<Working f={w} s={s} onStop={null} />).text).toContain('Uniswap · Base')
   })
 
@@ -209,7 +211,7 @@ describe('operator version skew and odd rows', () => {
     expect(working.text).toContain('chain 42161')
     // Only Base's position links to a pool; the unknown chain's gets none (never Basescan for it).
     expect(working.html.match(/<a class="wc-link"/g)?.length).toBe(1)
-    expect(render(<Idle f={w} s={s} />).text).toContain('Base 1.10 · chain 42161 0.07')
+    expect(render(<Idle f={w} s={s} />).text).toContain('Base · 1.10 USDC waiting to be placed chain 42161 · 0.07 USDC left over, under the 0.10 USDC minimum')
   })
 
   test('minted but not yet read on Monad, or a failed transfer: counted once, never twice', () => {
@@ -224,7 +226,7 @@ describe('only one place per amount; positions only on Monad', () => {
     const { f: w, s } = wholeMoney(f)
     const idle = render(<Idle f={w} s={s} />).text
     const working = render(<Working f={w} s={s} onStop={null} />).text
-    expect(idle.match(/Monad 2\.07/g)?.length).toBe(1)
+    expect(idle.match(/Monad · 2\.07/g)?.length).toBe(1)
     expect(working).not.toContain('2.07')
   })
 

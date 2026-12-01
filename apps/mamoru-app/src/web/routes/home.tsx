@@ -12,12 +12,12 @@ import { AreaChart, dayLabel } from '../components/charts.tsx'
 import { MainTabs, TabBar } from '../components/nav.tsx'
 import type { VsIdleView } from '../api/client.ts'
 import { VsIdleBody, VsIdleHead, vsIdleDeposited } from '../components/vs-idle.tsx'
-import { downloadJson, kitFilename } from '../lib/download.ts'
+import { downloadJson, downloadText, kitFilename } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Split } from '../lib/money.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
-import { BUCKET_LABEL, historyRows } from '../lib/history.ts'
+import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
 import { parseUsdc, useOwnerAction } from '../lib/owner-flow.ts'
 import { bridgeStuck, chainLabel, pairLabel, poolAddress, poolTokens, positionAmounts, progressLine, vaultAddress } from '../lib/positions.ts'
@@ -140,7 +140,16 @@ export const homeCopy = {
   whyDepth: 'they are not deep enough for more right now',
   whyFall: 'their markets are falling fast',
   whyBoth: 'some are not deep enough for more right now, some are falling fast',
-  history: 'Savings history',
+  // otto/mamoru#471 (v23): History by bucket, its columns, chips and download.
+  history: 'History',
+  historyAll: 'All',
+  historyFilter: 'Show events of',
+  colWhen: 'When',
+  colBucket: 'Bucket',
+  colWhat: 'What happened',
+  colTx: 'Tx',
+  download: 'Download',
+  showMore: 'Show more ↓',
   notRunning: 'Mamoru is not running on this money yet.',
   armFirst: 'Approve once. Mamoru starts when your money lands.',
   stopBody: 'Mamoru closes every position and swaps back to USDC. Your USDC stays in your account.',
@@ -659,76 +668,127 @@ export function engineLine(f: FundingView): string | null {
 }
 
 /**
- * otto/mamoru#193: Idle capital on one line, with why it is idle. Everything outside a position is here (USDC
- * and any other token left over), so this replaces the separate token list. It opens per token only when more
- * than one token is idle.
+ * otto/mamoru#471 (prototype v23): Idle capital folds like before. Closed, the head says the sum; open, one row per network
+ * with what is idle there and why. Everything outside a position is counted (USDC and any other token left over).
  */
-/** otto/mamoru#269: "Base 1.10 · Monad 2.07" when idle money sits on more than one chain. */
-function idleByChain(f: FundingView): string | null {
-  const parts = (f.money?.chains ?? []).map((c) => ({ c, v: c.idle.reduce((a, t) => a + BigInt(t.valueUsdc), 0n) })).filter((x) => x.v > 0n)
-  return parts.length > 1 ? parts.map((x) => `${chainLabel(x.c.chainId)} ${usd(x.v)}`).join(' · ') : null
+type IdleChainRow = { chainId: number | null; name: string; usdc: bigint; tokens: Split['idleTokens']; reason: string }
+
+function idleRows(f: FundingView, s: Split, home: Split, homeName: string): IdleChainRow[] {
+  const homeReason = idleReason(f, home)
+  // Without the operator's money map there is only the account's own chain.
+  if (!f.money?.chains.length) return [{ chainId: null, name: homeName, usdc: s.idleTokens.find((t) => t.token === 'USDC')?.amount ?? 0n, tokens: s.idleTokens, reason: homeReason }]
+  const homeChain = f.money.chains[0]!.chainId
+  return f.money.chains.map((c) => {
+    const tokens = c.idle
+      .map((t) => ({ token: t.token, amount: BigInt(t.amount), decimals: t.decimals, valueUsdc: BigInt(t.valueUsdc ?? '0'), unpriced: t.valueUsdc === undefined || undefined }))
+      .filter((t) => t.valueUsdc >= DUST_USDC || t.unpriced)
+    const value = tokens.reduce((a, t) => a + t.valueUsdc, 0n)
+    // Why money is idle is said of the account's own chain, whose engine this view reads. Elsewhere only what the amount
+    // itself says: nothing there, or a remainder under the smallest entry; never the home engine's state.
+    const reason = c.chainId === homeChain ? homeReason : value < DUST_USDC && tokens.length === 0 ? 'nothing idle' : value < MIN_ENTRY_USDC && !tokens.some((t) => t.unpriced) ? 'left over, under the 0.10 USDC minimum' : ''
+    return { chainId: c.chainId, name: chainLabel(c.chainId), usdc: tokens.find((t) => t.token === 'USDC')?.amount ?? 0n, tokens, reason }
+  })
 }
 
 export function Idle({ f, s, home = s }: { f: FundingView; s: Split; /** The account's own (Base) balance: why money is idle is said of it, never of money on another chain. */ home?: Split }) {
-  const reason = f.money && home.idle < DUST_USDC && s.idle >= DUST_USDC ? null : idleReason(f, home)
-  // One idle token that is not USDC (cbBTC left over, say) is named on the line itself, since nothing opens.
-  const only = s.idleTokens.length === 1 && s.idleTokens[0]!.token !== 'USDC' ? s.idleTokens[0]! : null
+  const chain = useChain()
+  const rows = idleRows(f, s, home, chain.name)
   const unpriced = s.idleTokens.filter((t) => t.unpriced).map((t) => t.token)
-  const head = (
-    <>
-      <span className="dash-title heavy" id="idle-title">
-        {homeCopy.idle}
-      </span>
-      <span className="panel-sum">
-        <TweenUsd raw={s.idle} /> <span className="panel-unit">USDC</span>
-      </span>
-      <span className="panel-meta" data-testid="idle-reason">
-        {only ? (
-          <>
-            <span className="seg" data-testid="idle-only">
-              {tokenAmount(String(only.amount), only.token, only.decimals)} {only.token}
-            </span>
-            {' · '}
-          </>
-        ) : null}
-        {[reason, idleByChain(f)].filter(Boolean).join(' · ')}
-        {unpriced.length ? ` · ${homeCopy.unpricedIdle(unpriced.join(', '))}` : ''}
-      </span>
-    </>
-  )
-  // #226: the same head as every panel; it opens only when there is more than one token to list.
-  if (s.idleTokens.length <= 1) {
-    return (
-      <section className="panel panel-static" aria-labelledby="idle-title" data-testid="idle">
-        <div className="panel-head">
-          <span className="panel-head-main">{head}</span>
-        </div>
-      </section>
-    )
-  }
   return (
-    <Fold testId="idle" head={head} labelledBy="idle-title">
-      <ul className="idle-list" data-testid="idle-tokens">
-        {s.idleTokens.map((t, i) => (
-          <li key={t.token} style={{ ['--i' as string]: i }}>
-            <TokenMark symbol={t.token} size={22} />
+    <Fold
+      testId="idle"
+      labelledBy="idle-title"
+      className="panel-v2 idle-panel"
+      toggle={{ show: homeCopy.showPanel, hide: homeCopy.hidePanel }}
+      head={
+        <>
+          <span className="dash-title" id="idle-title">
+            {homeCopy.idle}
+          </span>
+          <span className="panel-sum idle-sum" data-testid="idle-sum">
+            <TweenUsd raw={s.idle} /> <span className="panel-unit-v2">USDC</span>
+          </span>
+        </>
+      }
+    >
+      <ul className="idle-rows" data-testid="idle-rows">
+        {rows.map((r, i) => (
+          <li key={r.chainId ?? 'home'} style={{ ['--i' as string]: i }} data-testid="idle-row">
             <span>
-              {tokenAmount(String(t.amount), t.token, t.decimals)} {t.token}
+              {r.name} · {usd(r.usdc)} USDC
+              {r.tokens
+                .filter((t) => t.token !== 'USDC')
+                .map((t) => (
+                  <span key={t.token} data-testid="idle-token">
+                    {' · '}
+                    {tokenAmount(String(t.amount), t.token, t.decimals)} {t.token}
+                    {t.unpriced ? ` (${homeCopy.na} USDC)` : ` (${usd(t.valueUsdc)} USDC)`}
+                  </span>
+                ))}
             </span>
-            {t.token === 'USDC' ? null : <span className="text-stone">{t.unpriced ? `${homeCopy.na} USDC` : `${usd(t.valueUsdc)} USDC`}</span>}
+            {r.reason ? <small data-testid="idle-reason">{r.reason}</small> : null}
           </li>
         ))}
       </ul>
+      {unpriced.length ? <p className="idle-note">{homeCopy.unpricedIdle(unpriced.join(', '))}</p> : null}
     </Fold>
   )
 }
 
+/** "29 Nov 09:12" (prototype v23): day, short month and the 24-hour time, in the owner's time zone. */
+const WHEN = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false })
+export function historyWhen(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const p = Object.fromEntries(WHEN.formatToParts(d).map((x) => [x.type, x.value]))
+  return `${p.day} ${p.month} ${p.hour}:${p.minute}`
+}
+
+/** The USDC a row moved as the table writes it: "+0.58", "−100.00", "40.00"; empty when none. */
+export function historyUsdc(r: HistoryRow): string {
+  if (!r.usdc) return ''
+  return `${r.usdc.sign === '-' ? '−' : r.usdc.sign}${usd(r.usdc.amount)}`
+}
+
+/** otto/mamoru#471: the account's operations as CSV (the open History's ↓ DOWNLOAD), every row whatever the filter. */
+export function historyCsv(rows: readonly HistoryRow[], explorer: (tx: string) => string): string {
+  const cell = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v)
+  const lines = [['when', 'bucket', 'what happened', 'detail', 'usdc', 'tx'].join(',')]
+  for (const r of rows) lines.push([r.at, BUCKET_LABEL[r.bucket], r.text, r.detail ?? '', r.usdc ? `${r.usdc.sign === '-' ? '-' : ''}${usd(r.usdc.amount).replace(/,/g, '')}` : '', r.txHash ? explorer(r.txHash) : ''].map(cell).join(','))
+  return `${lines.join('\n')}\n`
+}
+
+const HISTORY_PAGE = 8
+
+function LinkMark() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
+      <path d="M3 7l4-4M3.5 3H7v3.5" />
+    </svg>
+  )
+}
+
+function DownloadMark() {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+      <path d="M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 13.5h11" />
+    </svg>
+  )
+}
+
+/**
+ * otto/mamoru#471 (prototype v23): History by bucket. Closed: "History · N events". Open: the bucket chips, then the table
+ * WHEN · BUCKET · WHAT HAPPENED · USDC · TX (on a phone: tag, date and link, then the sentence and its detail), 8 at a
+ * time, and ↓ DOWNLOAD of the account's operations. What each row says is lib/history.ts's (otto/mamoru#472).
+ */
 export function History({ ops, onRetry, loaded = true }: { ops: OpView[]; onRetry?: (kind: OpView['kind']) => void; loaded?: boolean }) {
   const chain = useChain()
   // otto/mamoru#219: a range move is one entry, and any entry opens its detail (reason, cost, range, transactions).
   // otto/mamoru#472: each row says its bucket, what happened and a detail line; internal steps are hidden.
   const rows = historyRows(ops, { chainName: chain.name })
   const [openId, setOpenId] = useState<string | null>(null)
+  const [filter, setFilter] = useState<HistoryBucket | 'all'>('all')
+  const [shown, setShown] = useState(HISTORY_PAGE)
   const opened = openId ? rows.find((r) => r.id === openId)?.entry : undefined
   const head = opened ? detailHead(opened) : null
   // #235: an event that lands while the page is open glows once; what the first completed read returned does not.
@@ -744,84 +804,123 @@ export function History({ ops, onRetry, loaded = true }: { ops: OpView[]; onRetr
   useEffect(() => {
     if (seen.current) for (const r of rows) seen.current.add(r.id)
   })
+  const title = (
+    <>
+      <span className="dash-title">{homeCopy.history}</span>
+      <span className="panel-meta history-count">{plural(rows.length, 'event', 'events')}</span>
+    </>
+  )
   // Nothing to list yet: the same head, with nothing to open.
   if (!rows.length)
     return (
-      <section className="panel panel-static" data-testid="history">
+      <section className="panel panel-static panel-v2" data-testid="history">
         <div className="panel-head">
-          <span className="panel-head-main">
-            <span className="dash-title heavy">{homeCopy.history}</span>
-            <span className="panel-meta">{plural(0, 'event', 'events')}</span>
-          </span>
+          <span className="panel-head-main">{title}</span>
         </div>
       </section>
     )
+  const listed = filter === 'all' ? rows : rows.filter((r) => r.bucket === filter)
+  const page = listed.slice(0, shown)
+  const download = () => downloadText(`mamoru-history-${new Date().toISOString().slice(0, 10)}.csv`, historyCsv(rows, (tx) => explorerTx(chain, tx)), 'text/csv')
+  const tx = (r: HistoryRow, op: OpView | null) =>
+    op && needsRetry(op) && onRetry ? (
+      <button type="button" className="chipbtn" onClick={() => onRetry(op.kind)}>
+        {homeCopy.retry}
+      </button>
+    ) : r.txHash ? (
+      <a className="hist-lk" data-testid="op-tx" href={explorerTx(chain, r.txHash)} target="_blank" rel="noreferrer" title={`View on ${chain.explorer.name}`}>
+        <LinkMark />
+        <span className="sr-only">View on {chain.explorer.name}</span>
+      </a>
+    ) : null
   return (
     <>
-    <Fold
-      testId="history"
-      defaultOpen={rows.length > 0 && rows.length <= 4}
-      head={
-        <>
-          <span className="dash-title heavy">{homeCopy.history}</span>
-          <span className="panel-meta">{plural(rows.length, 'event', 'events')}</span>
-        </>
-      }
-    >
-      <ol className="m-0 mt-[0.7rem] grid list-none gap-[0.3rem] p-0">
-        {rows.map((r, i) => {
-          const e = r.entry
-          const op = e.type === 'op' && e.op.opId === r.id ? e.op : null
-          return (
-            <li
-              key={r.id}
-              data-testid={e.type === 'op' ? 'op' : 'move'}
-              data-tone={r.tone}
-              data-bucket={r.bucket}
-              style={{ ['--i' as string]: Math.min(i, 8) }}
-              className={`op-row grid grid-cols-1 items-baseline gap-1 border-t border-wash pt-[0.35rem] min-[761px]:grid-cols-[9rem_5.5rem_minmax(0,1fr)_auto] min-[761px]:gap-[0.6rem]${fresh.has(r.id) ? ' is-new' : ''}`}
+      <Fold
+        testId="history"
+        className="panel-v2 history-panel"
+        defaultOpen={rows.length > 0 && rows.length <= 4}
+        toggle={{ show: homeCopy.showPanel, hide: homeCopy.hidePanel }}
+        actions={
+          <button type="button" className="hist-dl" onClick={download} data-testid="history-download">
+            <DownloadMark />
+            {homeCopy.download}
+          </button>
+        }
+        head={title}
+      >
+        <div className="hist-chips" role="group" aria-label={homeCopy.historyFilter}>
+          {(['all', ...HISTORY_BUCKETS] as const).map((b) => (
+            <button
+              key={b}
+              type="button"
+              className={filter === b ? 'on' : undefined}
+              aria-pressed={filter === b}
+              onClick={() => {
+                setFilter(b)
+                setShown(HISTORY_PAGE)
+              }}
             >
-              <time dateTime={r.at}>{localTime(r.at)}</time>
-              <span className="op-kind font-mono text-[0.78rem] uppercase tracking-[0.04em] text-emerald">
-                <span className="op-dot" aria-hidden="true" />
-                {BUCKET_LABEL[r.bucket]}
-              </span>
-              <button type="button" className={`row-open ${r.tone === 'done' ? '' : 'text-stone'}`} onClick={() => setOpenId(r.id)} aria-haspopup="dialog">
-                {r.text}
-                <span className="row-open-more" aria-hidden="true">
-                  {e.type === 'move' ? ` · ${e.move.ops.length} step${e.move.ops.length === 1 ? '' : 's'}` : ''} ›
+              {b === 'all' ? homeCopy.historyAll : BUCKET_LABEL[b]}
+            </button>
+          ))}
+        </div>
+        <div className="hist-cols" aria-hidden="true">
+          <span>{homeCopy.colWhen}</span>
+          <span>{homeCopy.colBucket}</span>
+          <span>{homeCopy.colWhat}</span>
+          <span className="r">USDC</span>
+          <span className="r">{homeCopy.colTx}</span>
+        </div>
+        <ol className="hist-list">
+          {page.map((r, i) => {
+            const e = r.entry
+            const op = e.type === 'op' && e.op.opId === r.id ? e.op : null
+            const amount = historyUsdc(r)
+            return (
+              <li
+                key={r.id}
+                data-testid={e.type === 'op' ? 'op' : 'move'}
+                data-tone={r.tone}
+                data-bucket={r.bucket}
+                style={{ ['--i' as string]: Math.min(i, 8) }}
+                className={`op-row hist-row${fresh.has(r.id) ? ' is-new' : ''}`}
+              >
+                <time className="hist-when" dateTime={r.at}>
+                  {historyWhen(r.at)}
+                </time>
+                <span className="hist-bucket">
+                  <span className={`hist-tag hist-tag-${r.bucket}`}>{BUCKET_LABEL[r.bucket]}</span>
                 </span>
-                {r.detail ? <span className="block text-[0.8rem] text-stone" data-testid="op-detail">{r.detail}</span> : null}
-              </button>
-              {op && needsRetry(op) && onRetry ? (
-                <button type="button" className="chipbtn min-[761px]:justify-self-end" onClick={() => onRetry(op.kind)}>
-                  {homeCopy.retry}
+                <button type="button" className={`row-open hist-what${r.tone === 'done' ? '' : ' text-stone'}`} onClick={() => setOpenId(r.id)} aria-haspopup="dialog">
+                  {r.text}
+                  {r.detail ? (
+                    <span className="hist-detail" data-testid="op-detail">
+                      {r.detail}
+                    </span>
+                  ) : null}
                 </button>
-              ) : r.txHash ? (
-                <a
-                  className="op-tx font-mono text-[0.8rem] text-emerald min-[761px]:justify-self-end"
-                  href={explorerTx(chain, r.txHash as `0x${string}`)}
-                  target="_blank"
-                  rel="noreferrer"
-                  title={`View on ${chain.explorer.name}`}
-                >
-                  {shortHex(r.txHash)}
-                  <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
-                    <path d="M9 2h5v5M14 2 7 9M12 10v4H2V4h4" />
-                  </svg>
-                  <span className="sr-only"> on {chain.explorer.name}</span>
-                </a>
-              ) : (
-                <span />
-              )}
-            </li>
-          )
-        })}
-      </ol>
-    </Fold>
-    <Sheet open={!!opened} onClose={() => setOpenId(null)} kicker={head?.kicker ?? ''} title={head?.title ?? ''}>
-      {opened ? opened.type === 'move' ? <MoveDetail move={opened.move} /> : <OpDetail op={opened.op} /> : null}
-    </Sheet>
+                <span className={`hist-usdc${r.usdc?.sign === '+' ? ' pos' : r.usdc?.sign === '-' ? ' neg' : ''}`}>
+                  {amount ? (
+                    <>
+                      <span className="sr-only">USDC </span>
+                      {amount}
+                    </>
+                  ) : null}
+                </span>
+                <span className="hist-tx">{tx(r, op)}</span>
+              </li>
+            )
+          })}
+        </ol>
+        {listed.length > shown ? (
+          <button type="button" className="hist-more" onClick={() => setShown((n) => n + HISTORY_PAGE)}>
+            {homeCopy.showMore}
+          </button>
+        ) : null}
+      </Fold>
+      <Sheet open={!!opened} onClose={() => setOpenId(null)} kicker={head?.kicker ?? ''} title={head?.title ?? ''}>
+        {opened ? opened.type === 'move' ? <MoveDetail move={opened.move} /> : <OpDetail op={opened.op} /> : null}
+      </Sheet>
     </>
   )
 }

@@ -1,5 +1,10 @@
 export function downloadJson(filename: string, data: unknown): void {
-  const blob = new Blob([`${JSON.stringify(data, null, 2)}\n`], { type: 'application/json' })
+  downloadText(filename, `${JSON.stringify(data, null, 2)}\n`, 'application/json')
+}
+
+/** otto/mamoru#471: any text file (History's CSV). */
+export function downloadText(filename: string, text: string, type: string): void {
+  const blob = new Blob([text], { type })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
