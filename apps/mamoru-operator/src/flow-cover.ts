@@ -473,12 +473,16 @@ export async function catchUpIdle(src: CoverSource, block: bigint, pages = BACKF
 }
 
 /**
- * Blocks under the last vouched head the next sweep reads again (1 minute of chain time): a reorg of the unsafe head can
- * only rewrite blocks this close to it, so what lay deeper and was found clean stays clean.
+ * Chain time under the last vouched head the next sweep reads again: the deposit look's own finality depth
+ * (DEPOSIT_CONFIRM_SECONDS, 10 min), the depth the cursor itself never passes. Only what lay deeper than that, and was
+ * found clean, is not read again; a reorg reaching deeper would already break the deposit look's cursor.
  */
-export const SWEEP_REREAD_SECONDS = 60
-/** Over the keyed RPC budget the sweep still runs, at most this many pages per tick: an incremental tick reads one (Base: 5 min is 1,500 blocks plus 300 read again); two leave room for a late tick. */
-export const SWEEP_OVER_BUDGET_PAGES = 2n
+export const SWEEP_REREAD_SECONDS = DEPOSIT_CONFIRM_SECONDS
+/**
+ * Over the keyed RPC budget the sweep still runs, at most this many pages per tick: an incremental Base tick reads
+ * 3,000 blocks again plus 1,500 new (5 min), 3 pages; 4 leave room for a late tick.
+ */
+export const SWEEP_OVER_BUDGET_PAGES = 4n
 /** Per account, the last range the sweep found clean: (cursor, block] of `safe` held no deposit or mint. Process memory. */
 const swept = new WeakMap<AccountState, { safe: string; cursor: bigint; block: bigint }>()
 
@@ -486,7 +490,7 @@ const swept = new WeakMap<AccountState, { safe: string; cursor: bigint; block: b
  * The block each covered account is vouched through: the snapshot's block when (cursor, block] holds no deposit or mint
  * (one topic-OR read for every such Safe, at most `maxPages` pages). Incremental (otto/mamoru#438): a range an earlier
  * sweep found clean for the same Safe and a cursor at or past that sweep's is not read again, except its last
- * SWEEP_REREAD_SECONDS; so a tick reads about one page, and the sweep can go on over the RPC budget (withCover). An
+ * SWEEP_REREAD_SECONDS; so a tick reads about three pages on Base instead of up to eight, and the sweep can go on over the RPC budget (withCover). An
  * account with an arrival there, or whose unread range is longer than `maxPages` pages, is not vouched this tick (the
  * next look records the arrival once it is final).
  */
@@ -554,7 +558,7 @@ export async function withCover<S extends Snapshot & { receipts?: AccountReceipt
       await verifyCovers(src)
       through = await sweepThrough(src, snapshot.block)
     } else {
-      // Over the keyed RPC budget (most hours from about :20 to :00 on Base) only the incremental sweep runs, one page:
+      // Over the keyed RPC budget (most hours from about :20 to :00 on Base) only the incremental sweep runs (a few pages):
       // without it every cover went out with no `through` and the Portfolio read n/a until the hour turned (#438).
       through = await sweepThrough(src, snapshot.block, SWEEP_OVER_BUDGET_PAGES)
     }
