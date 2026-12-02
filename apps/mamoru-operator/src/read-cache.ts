@@ -263,6 +263,11 @@ export class ReadCache {
     return r
   }
 
+  /** otto/mamoru#499: the finalized block a trusted provider last reported, or null. */
+  finalBlock(): bigint | null {
+    return this.final
+  }
+
   snapshot(): ReadCacheStats {
     return { ...this.stats, kept: this.kept.size, finalized: this.final === null ? null : this.final.toString() }
   }

@@ -71,7 +71,7 @@ afterEach(() => {
 })
 
 describe('one engine review through the proxy (otto/mamoru#461)', () => {
-  test('three positions: 2 log reads and 6 block reads in all (8 before the block clock, #499), and the same observation and decision as read directly', async () => {
+  test('three positions: 2 log reads and 8 block reads in all, and the same observation and decision as read directly', async () => {
     const [up, wit, direct] = [view(), view(), view()]
     const served: Record<string, { url: string; stop: () => void }> = { [UPSTREAM]: up.serve(), [WITNESS]: wit.serve() }
     const proxy = startRpcProxy(UPSTREAM, { fallbacks: [WITNESS], logRanges: {}, readCache: true, chainId: 8453, hypersync: null, fetch: (url, init) => fetch(served[url]!.url, init) })
@@ -95,13 +95,9 @@ describe('one engine review through the proxy (otto/mamoru#461)', () => {
     // reads and 3 log reads on the upstream and 3 block reads on the witness: the history read up to the safe block
     // and the one above it were two ranges, each with its own provider check and witness, and the deposits range
     // ending at the same block as the second asked its witness again.
-    // otto/mamoru#499: 7 block reads before the block clock. The safe block read by number after the history read is the
-    // one this review read by tag moments before, and the cursor's block (the previous review's safe block, read 1-3 s ago
-    // here) is under the safe block and within SAFE_HEADER_TTL_MS: both are answered by the clock. Live, reviews of one
-    // engine are 15 min apart, so only the first of the two is saved, one block read per review. The head, its final
-    // check and each log range's own check always reach the provider.
-    expect(up.byMethod()).toEqual({ eth_blockNumber: 1, eth_getBlockByNumber: 5, eth_call: 2, eth_getLogs: 2 })
-    expect(up.requests.filter((r) => r.method === 'eth_getBlockByNumber').map((r) => r.params[0])).toEqual(['safe', '0x640', '0x640', '0x640', '0x640'])
+    // otto/mamoru#499: the block clock answers none of the engine's block reads above the finalized block: its cursor,
+    // slice and final hash checks reach the provider as before.
+    expect(up.byMethod()).toEqual({ eth_blockNumber: 1, eth_getBlockByNumber: 7, eth_call: 2, eth_getLogs: 2 })
     expect(wit.byMethod()).toEqual({ eth_getBlockByNumber: 1 })
     // The position history: one range from the cursor to the head; the deposits: the same range.
     expect(up.requests.filter((r) => r.method === 'eth_getLogs').map((r) => [BigInt(r.params[0].fromBlock), BigInt(r.params[0].toBlock)])).toEqual([
