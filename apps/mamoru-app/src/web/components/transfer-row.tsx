@@ -3,6 +3,7 @@ import type { MoneyInFlight } from '@mamoru/domain'
 import { knownChain, sleeveChain, txLink } from '../lib/chain.tsx'
 import { shortHex } from '../lib/format.ts'
 import { usd } from '../lib/money.ts'
+import { useMask } from '../lib/mask.ts'
 import { chainLabel } from '../lib/positions.ts'
 import { clockOrDate } from '../lib/time.ts'
 import { transferCopy, transferLate, transferNow, transferOfFlight, type Transfer } from '../lib/transfer.ts'
@@ -93,10 +94,12 @@ export function TransferSteps({ t, now = Date.now() }: { t: Transfer; now?: numb
 export function TransferRow({ flight, now: fixedNow }: { flight: MoneyInFlight; now?: number }) {
   // Review r1 of #264: the row turns late by the clock even when no new reading re-renders Home.
   const ticking = useNow(60_000)
+  // otto/mamoru#486 (12): the amount on its way follows the masked total.
+  const mask = useMask()
   const now = fixedNow ?? ticking
   const t = transferOfFlight(flight, now)
   if (t.step < 0) return null
-  const line = (t.step === 3 ? transferCopy.arrivedLine : moneyCopy.moving)(usd(t.amountUsdc), chainLabel(t.from), chainLabel(t.to))
+  const line = (t.step === 3 ? transferCopy.arrivedLine : moneyCopy.moving)(mask(usd(t.amountUsdc)), chainLabel(t.from), chainLabel(t.to))
   return (
     <details className="mm-diy mm-transfer" data-testid="transfer" data-step={t.step}>
       <summary>
