@@ -480,7 +480,7 @@ export async function catchUpIdle(src: CoverSource, block: bigint, pages = BACKF
 export const SWEEP_REREAD_SECONDS = DEPOSIT_CONFIRM_SECONDS
 /**
  * Over the keyed RPC budget the sweep still runs, at most this many pages per tick: an incremental Base tick reads
- * 3,000 blocks again plus 1,500 new (5 min), 3 pages; 4 leave room for a late tick.
+ * 3,000 blocks again plus 1,500 new (5 min), one request of DEPOSIT_LOOK_BLOCKS; 4 pages of span leave room for a late tick.
  */
 export const SWEEP_OVER_BUDGET_PAGES = 4n
 /** Per account, the last range the sweep found clean: (cursor, block] of `safe` held no deposit or mint. Process memory. */
@@ -490,7 +490,7 @@ const swept = new WeakMap<AccountState, { safe: string; cursor: bigint; block: b
  * The block each covered account is vouched through: the snapshot's block when (cursor, block] holds no deposit or mint
  * (one topic-OR read for every such Safe, at most `maxPages` pages). Incremental (otto/mamoru#438): a range an earlier
  * sweep found clean for the same Safe and a cursor at or past that sweep's is not read again, except its last
- * SWEEP_REREAD_SECONDS; so a tick reads about three pages on Base instead of up to eight, and the sweep can go on over the RPC budget (withCover). An
+ * SWEEP_REREAD_SECONDS; so a tick reads one request of about 4,500 blocks on Base instead of up to 16,000 blocks, and the sweep can go on over the RPC budget (withCover). An
  * account with an arrival there, or whose unread range is longer than `maxPages` pages, is not vouched this tick (the
  * next look records the arrival once it is final).
  */
