@@ -1,10 +1,14 @@
 // otto/mamoru#468: the Portfolio's top row as prototype v23 (Brais and Ot, 30 Nov): actions, Total value with its
 // `deposited` line, the vs. idle USDC pill that opens the breakdown card, the two APRs, and the chart by period.
 // Figures come from GET .../vs-idle (api/accounts/vs-idle.ts). The selected period (1W / 1M / ALL, ALL by default)
-// drives the pill, `since`, the breakdown and the chart together, from the same two series points, so the rows add up
-// to the pill and the pill is the chart's end, to the cent. A figure that is not known says n/a.
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+// drives the pill, `since` and the breakdown together, from the same two series points, so the rows add up to the pill
+// to the cent. A figure that is not known says n/a.
+// otto/mamoru#486 (mockup v32): v23 proportions a step smaller, buttons with a key edge (v28), the breakdown without a
+// Costs row (Network and Mamoru fee rows), tap the total to mask the money, and the chart is Total value by day against
+// the net deposited by day (a step on each deposit or withdrawal), not the period's net.
+import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import type { VsIdleView } from '../api/client.ts'
+import { setAmountsHidden, useAmountsHidden, useMask } from '../lib/mask.ts'
 import { InfoPopover } from './ui.tsx'
 import { TweenPct, TweenUsd } from './motion.tsx'
 import { dayLabel, EMERALD } from './charts.tsx'
@@ -24,10 +28,12 @@ export const topRowCopy = {
   breakdown: 'Breakdown',
   yield: 'Yield',
   price: 'Price movement',
-  costs: 'Costs',
-  costsSub: (network: string, fee: string) => `network ${network} · Mamoru fee ${fee}`,
+  network: 'Network',
+  fee: 'Mamoru fee',
   foot: (deposited: string) => `Compared with keeping ${deposited} USDC idle.`,
   close: 'Close',
+  hide: 'Tap to hide',
+  show: 'Tap to show',
   na: 'n/a',
 }
 
@@ -39,12 +45,13 @@ export const PERIODS: readonly Period[] = ['1W', '1M', 'ALL']
 const PERIOD_DAYS: Record<Exclude<Period, 'ALL'>, number> = { '1W': 7, '1M': 30 }
 
 const ALERT = '#9b2c2c'
+const STONE = '#8a8578'
 const num = (n: number) => n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const c = (usd: number | undefined) => Math.round((usd ?? 0) * 100)
 /** A signed figure as the mock writes it: +19.16 and −8.44 (a real minus sign). */
 export const signed = (n: number) => `${n < 0 ? '−' : '+'}${num(Math.abs(n))}`
 
-/** One period's figures, in cents: the rows add up to `net` by construction, and `chart` ends on `net`. */
+/** One period's figures, in cents: the rows add up to `net` by construction. */
 export type PeriodView = {
   since: string
   yield: number
@@ -52,7 +59,6 @@ export type PeriodView = {
   network: number
   fee: number
   net: number
-  chart: { day: string; net: number }[]
 }
 
 /**
@@ -70,6 +76,7 @@ export function periodView(v: Pick<VsIdleView, 'series' | 'since'>, period: Peri
   const end = s[s.length - 1]!
   const net = c(end.netUsd) - c(base.netUsd)
   const yld = c(end.yieldUsd) - c(base.yieldUsd)
+  // Network is the costs row of the API: the gas the Safe paid plus the engine's realized slippage (vs-idle.ts).
   const network = c(end.costsUsd) - c(base.costsUsd)
   const fee = c(end.feeUsd) - c(base.feeUsd)
   return {
@@ -79,48 +86,86 @@ export function periodView(v: Pick<VsIdleView, 'series' | 'since'>, period: Peri
     network,
     fee,
     net,
-    chart: rows.map((p) => ({ day: p.day, net: c(p.netUsd) - c(base.netUsd) })),
   }
 }
 
-/**
- * otto/mamoru#481: Total value by day for the period, from `values` (its last point is the Total value shown). The top
- * row draws it while net deposited is not vouched (no net series): the value is known, only the baseline is not.
- */
-export function valueRows(v: Pick<VsIdleView, 'values'>, period: Period): { day: string; usd: number }[] | null {
-  const s = v.values ?? []
+/** The last n days plus the day before (all of it for ALL); one point is no chart. */
+function lastDays<T>(s: T[], period: Period): T[] | null {
   const n = period === 'ALL' ? Infinity : PERIOD_DAYS[period]
   const rows = s.length <= n ? s : s.slice(-(n + 1))
   return rows.length > 1 ? rows : null
 }
 
-/** ADD CAPITAL · WITHDRAW, with ↓ REPORT before them once the report ships. */
+/** otto/mamoru#481: Total value by day for the period, from `values` (its last point is the Total value shown). */
+export function valueRows(v: Pick<VsIdleView, 'values'>, period: Period): { day: string; usd: number }[] | null {
+  return lastDays(v.values ?? [], period)
+}
+
+/** One day of the chart: Total value, and the net deposited that day when the baseline is vouched. */
+export type ChartRow = { day: string; usd: number; dep?: number }
+
+/**
+ * otto/mamoru#486: the chart's days. The line is Total value by day (`values`, ending on the figure shown). With a
+ * complete baseline each day also carries its net deposited, value − net vs. idle of that day (`series`, the same
+ * close), so it steps on each deposit or withdrawal day; days the series does not reach are left out. While net
+ * deposited is not complete (Ot, 2 Dec): the value line alone.
+ */
+export function chartRows(v: Pick<VsIdleView, 'values' | 'series' | 'netDeposited'>, period: Period): ChartRow[] | null {
+  const values = v.values ?? []
+  if (v.netDeposited.status !== 'complete' || !v.series.length) return lastDays<ChartRow>(values, period)
+  const net = new Map(v.series.map((p) => [p.day, p.netUsd]))
+  const rows: ChartRow[] = []
+  for (const p of values) {
+    const n = net.get(p.day)
+    if (n !== undefined) rows.push({ day: p.day, usd: p.usd, dep: (c(p.usd) - c(n)) / 100 })
+  }
+  return lastDays(rows, period)
+}
+
+const Icon = ({ d, size = 16 }: { d: string; size?: number }) => (
+  <svg className="ic" width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+    <path d={d} />
+  </svg>
+)
+const DOWN = 'M8 2v9M4.5 7.5 8 11l3.5-3.5M2.5 14h11'
+const UP = 'M8 11V2M4.5 5.5 8 2l3.5 3.5M2.5 14h11'
+
+/** REPORT · ADD CAPITAL · WITHDRAW in one row (REPORT once the report ships); buttons as mockup v28. */
 export function TopActions({ onAdd, onWithdraw, addOff, withdrawOff, onReport }: { onAdd: () => void; onWithdraw: () => void; addOff: boolean; withdrawOff: boolean; onReport?: () => void }) {
   return (
     <div className="tr-acts">
       {REPORT_READY && onReport ? (
-        <button type="button" className="tr-btn ghost" onClick={onReport} data-testid="report-button">
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
-            <path d="M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 13.5h11" />
-          </svg>
-          <span className="lbl2">{topRowCopy.report}</span>
+        <button type="button" className="tr-rep" onClick={onReport} data-testid="report-button">
+          <Icon d="M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 13.5h11" size={14} />
+          <span>{topRowCopy.report}</span>
         </button>
       ) : null}
       {/* otto/mamoru#208: the add dialog needs the live read (address, cap); off while only a past one shows. */}
       <button type="button" className="tr-btn dark" onClick={onAdd} disabled={addOff}>
+        <Icon d={DOWN} />
         {topRowCopy.add}
       </button>
       {/* otto/mamoru#135: never disabled on the poll's balance; the operator's prepare reads the chain and says why. */}
       <button type="button" className="tr-btn" data-testid="withdraw-button" onClick={onWithdraw} disabled={withdrawOff}>
+        <Icon d={UP} />
         {topRowCopy.withdraw}
       </button>
     </div>
   )
 }
 
-/** The breakdown card (v17 layout, literal): Yield · Price movement · Costs (network · Mamoru fee) · vs. idle USDC. */
+/**
+ * The breakdown card (v32): Yield · Price movement · Network · Mamoru fee, one size, then vs. idle USDC. Network and
+ * Mamoru fee: label in ink, figure in red. The rows add up to the total.
+ */
 export function BreakdownCard({ p, deposited, onClose }: { p: PeriodView; deposited: number; onClose?: () => void }) {
-  const cost = p.network + p.fee
+  const mask = useMask()
+  const row = (id: string, label: string, cents: number, cls: string) => (
+    <tr data-testid={id}>
+      <td>{label}</td>
+      <td className={`v ${cls}`}>{mask(signed(cents / 100))}</td>
+    </tr>
+  )
   return (
     <div className="tr-card" role="dialog" aria-label={`${topRowCopy.breakdown} · ${topRowCopy.since} ${dayLabel(p.since)}`} data-testid="breakdown">
       <div className="tr-ph">
@@ -135,29 +180,17 @@ export function BreakdownCard({ p, deposited, onClose }: { p: PeriodView; deposi
       </div>
       <table>
         <tbody>
-          <tr data-testid="bd-yield">
-            <td>{topRowCopy.yield}</td>
-            <td className={`v ${p.yield < 0 ? 'n' : 'p'}`}>{signed(p.yield / 100)}</td>
-          </tr>
-          <tr data-testid="bd-price">
-            <td>{topRowCopy.price}</td>
-            <td className={`v ${p.price < 0 ? 'n' : 'p'}`}>{signed(p.price / 100)}</td>
-          </tr>
-          <tr data-testid="bd-costs">
-            <td>{topRowCopy.costs}</td>
-            <td className={`v ${cost > 0 ? 'p' : 'n'}`}>{signed(cost / 100)}</td>
-          </tr>
-          <tr className="sub" data-testid="bd-costs-sub">
-            <td>{topRowCopy.costsSub(num(Math.abs(p.network) / 100), num(Math.abs(p.fee) / 100))}</td>
-            <td />
-          </tr>
+          {row('bd-yield', topRowCopy.yield, p.yield, p.yield < 0 ? 'n' : 'p')}
+          {row('bd-price', topRowCopy.price, p.price, p.price < 0 ? 'n' : 'p')}
+          {row('bd-network', topRowCopy.network, p.network, 'a')}
+          {row('bd-fee', topRowCopy.fee, p.fee, 'a')}
           <tr className="t" data-testid="bd-net">
             <td>{topRowCopy.vsIdle}</td>
-            <td className={`v ${p.net < 0 ? 'a' : 'e'}`}>{signed(p.net / 100)}</td>
+            <td className={`v ${p.net < 0 ? 'a' : 'e'}`}>{mask(signed(p.net / 100))}</td>
           </tr>
         </tbody>
       </table>
-      <div className="tr-foot">{topRowCopy.foot(num(deposited))}</div>
+      <div className="tr-foot">{topRowCopy.foot(mask(num(deposited)))}</div>
     </div>
   )
 }
@@ -169,8 +202,8 @@ function Pill({ p, open, onToggle, cardId }: { p: PeriodView | null; open: boole
   return (
     <button type="button" className={`tr-pill ${down ? 'down' : 'up'}`} aria-expanded={open} aria-controls={cardId} onClick={onToggle} data-testid="vs-idle-toggle">
       <span className="tri" aria-hidden="true">
-        <svg width="18" height="15" viewBox="0 0 18 15">
-          <path d={down ? 'M9 15l9-15H0z' : 'M9 0l9 15H0z'} fill="currentColor" />
+        <svg viewBox="0 0 18 13">
+          <path d={down ? 'M9 13l9-13H0z' : 'M9 0l9 13H0z'} fill="currentColor" />
         </svg>
       </span>
       <span data-testid="vs-idle-net">
@@ -178,8 +211,8 @@ function Pill({ p, open, onToggle, cardId }: { p: PeriodView | null; open: boole
       </span>
       <span className="u">USDC</span>
       <span className="chev" aria-hidden="true">
-        <svg width="16" height="10" viewBox="0 0 16 10">
-          <path d={open ? 'M2 8l6-6 6 6' : 'M2 2l6 6 6-6'} fill="none" stroke="currentColor" strokeWidth="2" />
+        <svg viewBox="0 0 12 12">
+          <path d={open ? 'M3 7.5 6 4.5 9 7.5' : 'M3 4.5 6 7.5 9 4.5'} fill="none" stroke="currentColor" strokeWidth="1.6" />
         </svg>
       </span>
     </button>
@@ -199,6 +232,18 @@ function Apr({ pct, what, info, testid }: { pct: number | null; what: string; in
   )
 }
 
+const EYE = 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z'
+function Eye({ off }: { off: boolean }) {
+  return (
+    <span className="eye" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+        <path d={EYE} />
+        {off ? <path d="M4 4l16 16" /> : <circle cx="12" cy="12" r="3" />}
+      </svg>
+    </span>
+  )
+}
+
 /**
  * Total value, vs. idle USDC with its breakdown, the two APRs, and the chart; `total` is what Total value shows (the
  * caller picks the figure), `under` what goes under the deposited line (past reading, transfers, scope notes).
@@ -206,14 +251,15 @@ function Apr({ pct, what, info, testid }: { pct: number | null; what: string; in
 export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v: VsIdleView | null | undefined; total: ReactNode; totalPast?: boolean; under?: ReactNode; mamoruAprPct: number | null }) {
   const [period, setPeriod] = useState<Period>('ALL')
   const [open, setOpen] = useState(false)
+  const hidden = useAmountsHidden()
+  const mask = useMask()
   const cardId = useId()
   const wrap = useRef<HTMLDivElement>(null)
   const p = v && v.breakdown?.netUsd != null ? periodView(v, period) : null
   const complete = !!v && v.netDeposited.status === 'complete'
   const apr30 = v ? (v.apr.pct ?? (v.apr.reason === 'first-30-days' ? mamoruAprPct : null)) : null
   const apr24 = v?.apr24h?.pct ?? null
-  // Only while the baseline is not vouched: with a complete one the chart is the net over deposited, or nothing.
-  const values = v && !complete ? valueRows(v, period) : null
+  const rows = v ? chartRows(v, period) : null
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false)
@@ -232,20 +278,22 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
           <p className="tr-lbl" id="total-title">
             {topRowCopy.total}
           </p>
-          <p className={`tr-tv${totalPast ? ' past' : ''}`} data-testid="total">
-            {total}
+          {/* otto/mamoru#486 (12): tap the total to mask every money figure; again to show them. */}
+          <button type="button" className={`tr-tv${totalPast ? ' past' : ''}`} data-testid="total" aria-pressed={hidden} title={hidden ? topRowCopy.show : topRowCopy.hide} onClick={() => setAmountsHidden(!hidden)}>
+            <span className="n">{typeof total === 'string' ? mask(total) : total}</span>
             <span className="u">USDC</span>
-          </p>
+            <Eye off={hidden} />
+          </button>
           {/* otto/mamoru#481: until the operator vouches for every flow, the net deposited is the one figure not known. */}
           {v ? (
             <p className="tr-dep" data-testid="deposited">
-              {topRowCopy.deposited} <b>{complete ? num(v.netDeposited.usd) : topRowCopy.na}</b>
+              {topRowCopy.deposited} <b>{complete ? mask(num(v.netDeposited.usd)) : topRowCopy.na}</b>
             </p>
           ) : null}
           {under}
         </div>
         <div className="tr-blk" data-testid="vs-idle">
-          <p className="tr-lbl">{topRowCopy.vsIdle}</p>
+          <p className="tr-lbl sm">{topRowCopy.vsIdle}</p>
           <div className="tr-pw" ref={wrap}>
             <Pill p={p} open={open} onToggle={() => setOpen((o) => !o)} cardId={cardId} />
             {open && p ? (
@@ -273,13 +321,16 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
             </button>
           ))}
         </div>
-        {p && p.chart.length > 1 && complete ? (
-          <NetChart rows={p.chart} deposited={v!.netDeposited.usd} />
-        ) : values ? (
-          <ValueChart rows={values} />
-        ) : (
-          <div className="tr-chart empty" aria-hidden="true" />
-        )}
+        <div className="tr-plate">
+          {rows ? (
+            <ValueChart rows={rows} period={period} />
+          ) : (
+            <>
+              <div className="tr-chart empty" aria-hidden="true" />
+              <div className="tr-ax" aria-hidden="true" />
+            </>
+          )}
+        </div>
       </div>
     </div>
   )
@@ -301,109 +352,146 @@ function useBox() {
   return { ref, ...box }
 }
 
-/**
- * otto/mamoru#481: Total value by day while the baseline is not vouched: the same line, area and hollow end dot as the
- * net chart, scaled to the period's own range, with no `deposited` line (that figure is the unknown one).
- */
-export function ValueChart({ rows }: { rows: { day: string; usd: number }[] }) {
-  const { ref, w, h: H } = useBox()
-  const gid = useId().replace(/:/g, '')
-  const vals = rows.map((r) => r.usd)
-  const hi = Math.max(...vals)
-  const lo = Math.min(...vals)
-  const pad = Math.max((hi - lo) * 0.08, hi * 0.002, 0.01)
-  const top = hi + pad
-  const bot = Math.max(0, lo - pad)
-  const x = (i: number) => (w * i) / Math.max(1, rows.length - 1)
-  const y = (n: number) => H * (1 - (n - bot) / (top - bot || 1))
-  const pts = rows.map((r, i) => [x(i), y(r.usd)] as const)
-  const line = 'M' + pts.map(([a, b]) => `${a.toFixed(1)},${b.toFixed(1)}`).join(' L')
-  const end = pts[pts.length - 1]!
-  return (
-    <>
-      <div className="tr-chart" ref={ref} data-testid="value-chart">
-        {w > 0 && H > 0 ? (
-          <svg viewBox={`0 0 ${w} ${H}`} role="img" aria-label={`${topRowCopy.total} by day`}>
-            <defs>
-              <linearGradient id={`v${gid}`} x1="0" y1="0" x2="0" y2={H} gradientUnits="userSpaceOnUse">
-                <stop offset="0" stopColor={EMERALD} stopOpacity=".22" />
-                <stop offset="1" stopColor={EMERALD} stopOpacity=".02" />
-              </linearGradient>
-            </defs>
-            <path d={`${line} L${end[0]},${H} L${pts[0]![0]},${H} Z`} fill={`url(#v${gid})`} />
-            <path d={line} fill="none" stroke={EMERALD} strokeWidth="2.5" strokeLinejoin="round" />
-          </svg>
-        ) : null}
-        {w > 0 && H > 0 ? <span className="tr-dot" data-testid="value-end" style={{ top: end[1] - 6, borderColor: EMERALD }} /> : null}
-      </div>
-      <div className="tr-ax">
-        <span>{dayLabel(rows[0]!.day).toUpperCase()}</span>
-        <span>{dayLabel(rows[rows.length - 1]!.day).toUpperCase()}</span>
-      </div>
-    </>
-  )
+/** Four dates under the chart, first and last at the ends (fewer when there are fewer days). */
+export function axisDays(n: number): number[] {
+  const last = n - 1
+  return [...new Set([0, Math.round(last / 3), Math.round((2 * last) / 3), last])]
 }
 
 /**
- * The period's net by day over the dashed `deposited` baseline at 0: daily points, straight lines, the area green above
- * and red below, the end a hollow dot with no figure. The `deposited` label sits under the baseline, or above it when
- * there is no room there; never on the axis.
+ * otto/mamoru#486: the period's scale. 1W is the week's own range (the deposited line may fall outside it); 1M and ALL
+ * take the deposited line in. Padded so the line never touches the edges; never below 0.
  */
-export function NetChart({ rows, deposited }: { rows: { day: string; net: number }[]; deposited: number }) {
+export function chartScale(rows: ChartRow[], period: Period): { lo: number; hi: number } {
+  const vals = rows.map((r) => r.usd)
+  if (period !== '1W') for (const r of rows) if (r.dep !== undefined) vals.push(r.dep)
+  const hi = Math.max(...vals)
+  const lo = Math.min(...vals)
+  const pad = Math.max((hi - lo) * 0.12, Math.abs(hi) * 0.002, 0.01)
+  return { lo: Math.max(0, lo - pad), hi: hi + pad }
+}
+
+/**
+ * otto/mamoru#486: Total value by day (the line; its end is the figure shown), over the net deposited by day (dashed,
+ * a step on each deposit or withdrawal day): green above it, red below, area and line. `deposited X` sits above the
+ * dashed line on the right; when the week's range leaves it out, no line, a mark `↑ deposited X` inside the edge.
+ * Hover or touch: a crosshair and that day's total. Rows without `dep` (net deposited not vouched): the line alone.
+ */
+export function ValueChart({ rows, period }: { rows: ChartRow[]; period: Period }) {
   const { ref, w, h: H } = useBox()
+  const mask = useMask()
   const gid = useId().replace(/:/g, '')
-  const vals = rows.map((r) => r.net)
-  const span = Math.max(...vals, 0) - Math.min(...vals, 0)
-  const pad = Math.max(span * 0.05, 1)
-  const top = Math.max(...vals, 0) + pad
-  const bot = Math.min(...vals, 0) - pad
-  const x = (i: number) => (w * i) / Math.max(1, rows.length - 1)
-  const y = (n: number) => H * (1 - (n - bot) / (top - bot))
-  const pts = rows.map((r, i) => [x(i), y(r.net)] as const)
+  const [hover, setAt] = useState<number | null>(null)
+  // The pointer's day from the chart before (a period switch from the keyboard keeps it): never past this one's end.
+  const at = hover !== null && hover < rows.length ? hover : null
+  const withDep = rows.every((r) => r.dep !== undefined)
+  const { lo, hi } = chartScale(rows, period)
+  const n = rows.length - 1
+  const x = (i: number) => (w * i) / Math.max(1, n)
+  const y = (v: number) => H * (1 - (v - lo) / (hi - lo || 1))
+  const clampY = (v: number) => Math.max(0, Math.min(H, y(v)))
+  const pts = rows.map((r, i) => [x(i), y(r.usd)] as const)
   const line = 'M' + pts.map(([a, b]) => `${a.toFixed(1)},${b.toFixed(1)}`).join(' L')
-  const y0 = y(0)
-  const end = pts[pts.length - 1]!
-  const downEnd = rows[rows.length - 1]!.net < 0
-  // The label is ~16 px tall: under the baseline when there are 30 px to the axis, otherwise above it.
-  const labelAbove = H - y0 < 30
-  return (
-    <>
-      <div className="tr-chart" ref={ref} data-testid="net-chart">
-        {w > 0 && H > 0 ? (
-          <svg viewBox={`0 0 ${w} ${H}`} role="img" aria-label={`${topRowCopy.vsIdle} by day`}>
-            <defs>
-              <linearGradient id={`u${gid}`} x1="0" y1="0" x2="0" y2={y0} gradientUnits="userSpaceOnUse">
-                <stop offset="0" stopColor={EMERALD} stopOpacity=".22" />
-                <stop offset="1" stopColor={EMERALD} stopOpacity=".02" />
-              </linearGradient>
-              <linearGradient id={`d${gid}`} x1="0" y1={y0} x2="0" y2={H} gradientUnits="userSpaceOnUse">
-                <stop offset="0" stopColor={ALERT} stopOpacity=".03" />
-                <stop offset="1" stopColor={ALERT} stopOpacity=".22" />
-              </linearGradient>
+  const end = pts[n]!
+  const last = rows[n]!
+  // The deposited step: flat until the day it changed, then straight up or down on that day.
+  const step = (yy: (v: number) => number) => {
+    const out: [number, number][] = []
+    rows.forEach((r, i) => {
+      if (i > 0) out.push([x(i), yy(rows[i - 1]!.dep!)])
+      out.push([x(i), yy(r.dep!)])
+    })
+    return out
+  }
+  const path = (p: [number, number][]) => p.map(([a, b], i) => `${i ? 'L' : 'M'}${a.toFixed(1)},${b.toFixed(1)}`).join(' ')
+  const up = (r: ChartRow) => (r.dep === undefined ? true : r.usd >= r.dep)
+  const depY = withDep ? y(last.dep!) : 0
+  const out = withDep ? (depY < 0 ? 'up' : depY > H ? 'down' : null) : null
+  const yb = withDep ? clampY(last.dep!) : H
+  const color = withDep ? (up(last) ? EMERALD : ALERT) : EMERALD
+  const pick = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const r = e.currentTarget.getBoundingClientRect()
+    setAt(Math.max(0, Math.min(n, Math.round(((e.clientX - r.left) / Math.max(1, r.width)) * n))))
+  }
+  const ax = axisDays(rows.length)
+  let svg: ReactNode = null
+  if (w > 0 && H > 0) {
+    // Green or red follows that day's net (value − deposited): the fill and the colour switch on the deposited of each
+    // day joined day to day, so a deposit day never paints the line red for the half day before the step.
+    const dep: [number, number][] = withDep ? rows.map((r, i) => [x(i), clampY(r.dep!)]) : []
+    const valueArea = withDep ? `${line} ${path(dep.slice().reverse()).replace(/^M/, 'L')} Z` : `${line} L${end[0]},${H} L0,${H} Z`
+    const above = withDep ? `M0,-20 L${w},-20 ${path(dep.slice().reverse()).replace(/^M/, 'L')} Z` : ''
+    const below = withDep ? `M0,${H + 20} L${w},${H + 20} ${path(dep.slice().reverse()).replace(/^M/, 'L')} Z` : ''
+    const hv = at !== null ? pts[at]! : null
+    svg = (
+      <svg viewBox={`0 0 ${w} ${H}`} role="img" aria-label={`${topRowCopy.total} by day`}>
+        <defs>
+          <linearGradient id={`u${gid}`} x1="0" y1="0" x2="0" y2={withDep ? Math.max(1, yb) : H} gradientUnits="userSpaceOnUse">
+            <stop offset="0" stopColor={EMERALD} stopOpacity=".22" />
+            <stop offset="1" stopColor={EMERALD} stopOpacity=".02" />
+          </linearGradient>
+          <linearGradient id={`d${gid}`} x1="0" y1={Math.min(H - 1, yb)} x2="0" y2={H} gradientUnits="userSpaceOnUse">
+            <stop offset="0" stopColor={ALERT} stopOpacity=".03" />
+            <stop offset="1" stopColor={ALERT} stopOpacity=".2" />
+          </linearGradient>
+          {withDep ? (
+            <>
               <clipPath id={`cu${gid}`}>
-                <rect x="0" y="0" width={w} height={Math.max(0, y0)} />
+                <path d={above} />
               </clipPath>
               <clipPath id={`cd${gid}`}>
-                <rect x="0" y={y0} width={w} height={Math.max(0, H - y0)} />
+                <path d={below} />
               </clipPath>
-            </defs>
-            <path d={`${line} L${end[0]},${y0} L${pts[0]![0]},${y0} Z`} fill={`url(#u${gid})`} clipPath={`url(#cu${gid})`} />
-            <path d={`${line} L${end[0]},${y0} L${pts[0]![0]},${y0} Z`} fill={`url(#d${gid})`} clipPath={`url(#cd${gid})`} />
-            <path d={line} fill="none" stroke={EMERALD} strokeWidth="2.5" strokeLinejoin="round" clipPath={`url(#cu${gid})`} />
-            <path d={line} fill="none" stroke={ALERT} strokeWidth="2.5" strokeLinejoin="round" clipPath={`url(#cd${gid})`} />
-            <line x1="0" x2={w} y1={y0} y2={y0} stroke="#8a8578" strokeDasharray="5 6" />
-          </svg>
+              <clipPath id={`cb${gid}`}>
+                <rect x="0" y="0" width={w} height={H} />
+              </clipPath>
+            </>
+          ) : null}
+        </defs>
+        {withDep ? (
+          <>
+            <path d={valueArea} fill={`url(#u${gid})`} clipPath={`url(#cu${gid})`} />
+            <path d={valueArea} fill={`url(#d${gid})`} clipPath={`url(#cd${gid})`} />
+            <path d={line} fill="none" stroke={EMERALD} strokeWidth="2.2" strokeLinejoin="round" clipPath={`url(#cu${gid})`} />
+            <path d={line} fill="none" stroke={ALERT} strokeWidth="2.2" strokeLinejoin="round" clipPath={`url(#cd${gid})`} />
+            {out ? null : <path d={path(step(y))} fill="none" stroke={STONE} strokeDasharray="5 6" clipPath={`url(#cb${gid})`} data-testid="deposited-line" />}
+          </>
+        ) : (
+          <>
+            <path d={valueArea} fill={`url(#u${gid})`} />
+            <path d={line} fill="none" stroke={EMERALD} strokeWidth="2.2" strokeLinejoin="round" />
+          </>
+        )}
+        {hv ? (
+          <>
+            <line x1={hv[0]} x2={hv[0]} y1="0" y2={H} stroke="#0f0f0e" strokeWidth="1" />
+            <circle cx={hv[0]} cy={hv[1]} r="4.5" fill="#f4f0e6" stroke={up(rows[at!]!) ? EMERALD : ALERT} strokeWidth="2" />
+          </>
         ) : null}
-        {w > 0 && H > 0 ? <span className="tr-dot" data-testid="net-end" style={{ top: end[1] - 6, borderColor: downEnd ? ALERT : EMERALD }} /> : null}
-        {H > 0 ? (
-          <span className="tr-base" data-testid="chart-deposited" style={{ top: labelAbove ? y0 - 22 : y0 + 8 }}>
-            {topRowCopy.deposited} {num(deposited)}
+        <circle cx={end[0]} cy={end[1]} r="5" fill="#f4f0e6" stroke={color} strokeWidth="2" data-testid="value-end" />
+      </svg>
+    )
+  }
+  return (
+    <>
+      <div className="tr-chart" ref={ref} data-testid={withDep ? 'net-chart' : 'value-chart'} onPointerDown={pick} onPointerMove={pick} onPointerLeave={() => setAt(null)} onPointerCancel={() => setAt(null)}>
+        {svg}
+        {withDep && H > 0 && at === null ? (
+          <span className="tr-base" data-testid="chart-deposited" style={{ top: out === 'up' ? 4 : out === 'down' ? H - 20 : depY - 19 }}>
+            {out === 'up' ? '↑ ' : out === 'down' ? '↓ ' : ''}
+            {topRowCopy.deposited} {mask(num(last.dep!))}
+          </span>
+        ) : null}
+        {at !== null && w > 0 ? (
+          <span className="tr-tip" data-testid="chart-tip" style={{ left: Math.max(70, Math.min(w - 70, pts[at]![0])) }}>
+            {dayLabel(rows[at]!.day)} · <b>{mask(num(rows[at]!.usd))}</b> USDC
           </span>
         ) : null}
       </div>
       <div className="tr-ax">
-        <span>{dayLabel(rows[0]!.day).toUpperCase()}</span>
-        <span>{dayLabel(rows[rows.length - 1]!.day).toUpperCase()}</span>
+        {ax.map((i) => (
+          <span key={i}>{dayLabel(rows[i]!.day).toUpperCase()}</span>
+        ))}
       </div>
     </>
   )

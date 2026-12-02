@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import type { ApyView, FundingView } from '@mamoru/domain'
 import { fixtureFunding, vsIdleFixture } from '../../src/web/fixtures/client.ts'
-import { BreakdownCard, PERIODS, periodView, valueRows, signed, type Period, type PeriodView } from '../../src/web/components/top-row.tsx'
+import { axisDays, BreakdownCard, chartRows, chartScale, PERIODS, periodView, valueRows, signed, type Period, type PeriodView } from '../../src/web/components/top-row.tsx'
+import { maskDigits, setAmountsHidden } from '../../src/web/lib/mask.ts'
 import { split } from '../../src/web/lib/money.ts'
 import { bucketOf, currentRate, DAY_S, idleReason, monthlyRate, MONTH_S, positionRates, sourceName, unratedLabels, valueOf, workedRate } from '../../src/web/lib/rates.ts'
 import { agoText, Balance, IdleNote, Indicators, Working } from '../../src/web/routes/home.tsx'
@@ -485,7 +486,7 @@ describe('vs idle USDC with the value', () => {
     expect(part.text).not.toContain('since')
     expect(part.html).not.toContain('net-chart')
     expect(part.html).toContain('value-chart')
-    expect(part.text).toContain('17 NOV 19 NOV')
+    expect(part.text).toContain('17 NOV 18 NOV 19 NOV')
   })
   test('a complete baseline never falls back to the Total value chart', () => {
     const values = [{ day: '2026-11-18', usd: 983.4 }, { day: '2026-11-19', usd: 985.31 }]
@@ -523,27 +524,26 @@ describe('vs idle USDC with the value', () => {
 // otto/mamoru#468: 1W / 1M / ALL: the breakdown rows add up exactly to the pill, and the pill is the chart's end.
 describe('periodView', () => {
   const f = vsIdleFixture()
-  const end = (p: PeriodView) => p.chart[p.chart.length - 1]!.net
-  test.each(PERIODS.map((p) => [p]))('%s: rows add up to the pill and the chart end, to the cent', (period) => {
+  test.each(PERIODS.map((p) => [p]))('%s: rows add up to the pill, to the cent; Network and Mamoru fee are rows of their own', (period) => {
     const p = periodView(f, period as Period)!
     expect(p.yield + p.price + p.network + p.fee).toBe(p.net)
-    expect(end(p)).toBe(p.net)
-    const { text } = render(<BreakdownCard p={p} deposited={1020} />)
+    const { text, html } = render(<BreakdownCard p={p} deposited={1020} />)
     expect(text).toContain(`vs. idle USDC ${signed(p.net / 100)}`)
-    expect(text).toContain(`Costs ${signed((p.network + p.fee) / 100)}`)
+    expect(text).toContain(`Network ${signed(p.network / 100)} Mamoru fee ${signed(p.fee / 100)}`)
+    expect(text).not.toContain('Costs')
+    expect(html).toMatch(/data-testid="bd-network"><td>Network<\/td><td class="v a">/)
+    expect(html).toMatch(/data-testid="bd-fee"><td>Mamoru fee<\/td><td class="v a">/)
   })
   test('ALL is the whole breakdown: the API rows, from the first day', () => {
     const p = periodView(f, 'ALL')!
     expect(p).toMatchObject({ since: f.since, yield: 3160, network: -84, fee: -316, net: 1916, price: -844 })
     const { text } = render(<BreakdownCard p={p} deposited={1020} />)
-    expect(text).toContain('Yield +31.60 Price movement −8.44 Costs −4.00 network 0.84 · Mamoru fee 3.16 vs. idle USDC +19.16')
+    expect(text).toContain('Yield +31.60 Price movement −8.44 Network −0.84 Mamoru fee −3.16 vs. idle USDC +19.16')
     expect(text).toContain('Compared with keeping 1,020.00 USDC idle.')
     expect(text).toContain(`Breakdown · since ${new Date(`${f.since}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' })}`)
   })
-  test('1W starts at the point before the last 7 days; its chart starts at 0', () => {
+  test('1W starts at the point before the last 7 days', () => {
     const p = periodView(f, '1W')!
-    expect(p.chart).toHaveLength(8)
-    expect(p.chart[0]!.net).toBe(0)
     expect(p.since).toBe(f.series[f.series.length - 8]!.day)
   })
   test('an account younger than the period shows all of it; no series is null', () => {
@@ -551,6 +551,81 @@ describe('periodView', () => {
     expect(periodView(young, '1M')!.since).toBe('2026-11-18')
     expect(periodView(young, '1M')!.net).toBe(periodView(young, 'ALL')!.net)
     expect(periodView({ since: null, series: [] }, 'ALL')).toBeNull()
+  })
+})
+
+// otto/mamoru#486: the chart is Total value by day against net deposited by day, a step on each flow.
+describe('Total value vs. deposited chart', () => {
+  const f = vsIdleFixture()
+  test('the line ends on the Total value shown; deposited is value − net that day and steps on each flow', () => {
+    const rows = chartRows(f, 'ALL')!
+    expect(rows).toHaveLength(f.series.length)
+    expect(rows.at(-1)!.usd).toBe(f.valueUsd)
+    expect(rows.at(-1)!.dep).toBe(f.netDeposited.usd)
+    expect([...new Set(rows.map((r) => r.dep))]).toEqual([920, 1070, 1020])
+    for (const [i, r] of rows.entries()) expect(Math.round((r.usd - r.dep!) * 100)).toBe(Math.round(f.series[i]!.netUsd * 100))
+  })
+  test('1W is the last 7 days plus the day before; 1M the last 30 plus one', () => {
+    expect(chartRows(f, '1W')!.map((r) => r.day)).toEqual(f.series.slice(-8).map((p) => p.day))
+    expect(chartRows(f, '1M')!).toHaveLength(31)
+  })
+  test('net deposited partial (Ot, 2 Dec): the value line alone, no deposited', () => {
+    const rows = chartRows({ ...f, netDeposited: { ...f.netDeposited, status: 'partial' }, series: [] }, 'ALL')!
+    expect(rows).toHaveLength(f.values.length)
+    expect(rows.every((r) => r.dep === undefined)).toBe(true)
+  })
+  test('days the series does not reach are left out; one day is no chart', () => {
+    const rows = chartRows({ ...f, series: f.series.slice(-5) }, 'ALL')!
+    expect(rows.map((r) => r.day)).toEqual(f.series.slice(-5).map((p) => p.day))
+    expect(chartRows({ ...f, series: f.series.slice(-1) }, 'ALL')).toBeNull()
+  })
+  test('scale: 1W is the week of values alone; 1M and ALL take deposited in', () => {
+    const week = chartRows(f, '1W')!
+    const w = chartScale(week, '1W')
+    expect(w.lo).toBeGreaterThan(1020)
+    const all = chartScale(chartRows(f, 'ALL')!, 'ALL')
+    expect(all.lo).toBeLessThan(920)
+    expect(all.hi).toBeGreaterThan(1070)
+  })
+  test('four dates on the axis, fewer with fewer days', () => {
+    expect(axisDays(8)).toEqual([0, 2, 5, 7])
+    expect(axisDays(43)).toEqual([0, 14, 28, 42])
+    expect(axisDays(2)).toEqual([0, 1])
+  })
+  test('the chart renders its card and four dates, the deposited chart when complete', () => {
+    const s = split(fixtureFunding, null)
+    const { html, text } = render(<Balance s={s} vsIdle={f} onAdd={() => {}} onWithdraw={() => {}} />)
+    expect(html).toContain('tr-plate')
+    expect(html).toContain('net-chart')
+    const ax = axisDays(f.series.length).map((i) => new Date(`${f.series[i]!.day}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' }).toUpperCase())
+    expect(text).toContain(ax.join(' '))
+  })
+})
+
+// otto/mamoru#486 (12): tap the total to mask the money figures.
+describe('masked amounts', () => {
+  test('digits become the mock glyphs; signs, separators and the point stay', () => {
+    expect(maskDigits('1,000.00')).toBe('%,?$#."!')
+    expect(maskDigits('−21.58')).toMatch(/^−[^0-9]{2}\.[^0-9]{2}$/)
+  })
+  test('hidden: Total value, deposited, the pill and the breakdown are masked; APRs and labels are not', () => {
+    const s = split(fixtureFunding, null)
+    const f = vsIdleFixture()
+    setAmountsHidden(true)
+    try {
+      const { text, html } = render(<Balance s={s} vsIdle={f} onAdd={() => {}} onWithdraw={() => {}} />)
+      expect(text).not.toContain(signed(f.valueUsd).slice(1))
+      expect(text).not.toContain('1,020.00')
+      expect(text).toContain('14.8%')
+      expect(html).toContain('aria-pressed="true"')
+      const p = periodView(f, 'ALL')!
+      const card = render(<BreakdownCard p={p} deposited={1020} />).text
+      expect(card).not.toMatch(/[0-9]{2}\.[0-9]{2}/)
+      expect(card).toContain('Network')
+    } finally {
+      setAmountsHidden(false)
+    }
+    expect(render(<Balance s={s} vsIdle={f} onAdd={() => {}} onWithdraw={() => {}} />).text).toContain('deposited 1,020.00')
   })
 })
 

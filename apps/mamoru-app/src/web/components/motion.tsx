@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { usd } from '../lib/money.ts'
+import { useMask } from '../lib/mask.ts'
 
 /** Server render has no layout pass: the plain effect there, the layout one in the browser (no flash of the end value). */
 const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
@@ -56,15 +57,16 @@ function useDirection(value: number): { dir: 'up' | 'down' | null; n: number } {
 /**
  * A USDC amount in base units, gliding between readings, with a short glow on each change: green when it grew,
  * ink when it fell. The text is always a valid `usd()` string, so a screen reader never hears a half-way figure
- * as anything but a number.
+ * as anything but a number. Masked (otto/mamoru#486) while the owner has hidden the amounts.
  */
 export function TweenUsd({ raw, prefix = '', countUp = false, className }: { raw: bigint | string; prefix?: string; countUp?: boolean; className?: string }) {
   const target = Number(raw)
+  const mask = useMask()
   const v = useTween(target, { countUp })
   const { dir, n } = useDirection(target)
   return (
     <span key={n} className={`num-tick${dir ? ` num-${dir}` : ''}${className ? ` ${className}` : ''}`}>
-      {prefix + usd(BigInt(Math.round(v)))}
+      {mask(prefix + usd(BigInt(Math.round(v))))}
     </span>
   )
 }
