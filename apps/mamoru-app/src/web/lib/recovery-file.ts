@@ -64,7 +64,7 @@ const MAX_SCRYPT_WORK = 2 ** 18 * 8 // N * r * p: Geth's standard (2^18, 8, 1) a
 const SCRYPT_MAXMEM = MAX_SCRYPT_MEM + 128 * MAX_SCRYPT_R * MAX_SCRYPT_P + 1024
 const MAX_PBKDF2_C = 2 ** 21
 
-export type RecoveryFileErrorCode = 'weak-password' | 'not-a-keystore' | 'unsupported' | 'too-costly' | 'wrong-password' | 'address-mismatch'
+export type RecoveryFileErrorCode = 'weak-password' | 'password-not-portable' | 'not-a-keystore' | 'unsupported' | 'too-costly' | 'wrong-password' | 'address-mismatch'
 
 export class RecoveryFileError extends Error {
   constructor(
@@ -80,7 +80,11 @@ export interface Progress {
   onProgress?: (fraction: number) => void
 }
 
-/** Encrypt a 32-byte private key. Does not wipe `privateKey`: the caller owns it. `salt`, `iv`, `id` only for tests. */
+/**
+ * Encrypt a 32-byte private key, deriving from the password's bytes as typed. Does not wipe `privateKey`: the caller owns it.
+ * `salt`, `iv`, `id` only for tests. New recovery files go through createRecoveryFile, which also refuses passwords whose
+ * NFKC form differs (so Geth and ethers both open the file).
+ */
 export async function encryptKeystore(
   privateKey: Uint8Array,
   password: string,
@@ -221,6 +225,12 @@ export interface RecoveryFile {
 export async function createRecoveryFile(password: string, opts: Progress & { n?: number } = {}): Promise<RecoveryFile> {
   if (password.length < MIN_PASSWORD_LENGTH) {
     throw new RecoveryFileError('weak-password', `Use at least ${MIN_PASSWORD_LENGTH} characters.`)
+  }
+  // Geth derives from the bytes as typed and ethers from the NFKC form. A password equal to its own NFKC form gives the same
+  // key in both, so the file opens in any standard wallet; one that is not (e.g. "①", ligatures, full-width letters) would
+  // open in one and not the other, so it is refused here rather than discovered on the day the file is needed.
+  if (password.normalize('NFKC') !== password) {
+    throw new RecoveryFileError('password-not-portable', 'This password has characters other wallets read differently. Use plain letters, digits and symbols.')
   }
   const key = secp256k1.utils.randomPrivateKey()
   try {
