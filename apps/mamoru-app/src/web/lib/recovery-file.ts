@@ -1,0 +1,363 @@
+// otto/mamoru#492: the recovery file. A key generated in this browser, saved as a standard Web3 Secret Storage v3 keystore
+// (scrypt + AES-128-CTR + Keccak MAC, the format Geth, MetaMask and ethers open), and counted as a method only after the
+// owner proves they can open it: the password is typed again, the file is decrypted and signs a challenge.
+//
+// The private key exists only here, as bytes, for as long as a call needs it, and is overwritten with zeros before the call
+// returns. It is never a hex string (strings cannot be wiped), never written to storage, never sent anywhere. What leaves this
+// module is the encrypted file, the address and a signature. WebCrypto keeps its own copy of the AES key inside the engine;
+// that copy is out of reach and is released with the CryptoKey.
+//
+// Primitives: scrypt and Keccak from @noble/hashes and secp256k1 from @noble/curves, the same audited packages and versions
+// viem already ships with (no new code in the bundle); AES-CTR and PBKDF2 from WebCrypto.
+import { secp256k1 } from '@noble/curves/secp256k1'
+import { scryptAsync } from '@noble/hashes/scrypt'
+import { keccak_256 } from '@noble/hashes/sha3'
+import { getAddress, hashMessage, recoverMessageAddress, type Address, type Hex } from 'viem'
+
+/** Web3 Secret Storage v3, as written by this module (scrypt) or read from another wallet (scrypt or pbkdf2). */
+export interface KeystoreV3 {
+  version: 3
+  id: string
+  address?: string
+  crypto: {
+    cipher: 'aes-128-ctr'
+    cipherparams: { iv: string }
+    ciphertext: string
+    kdf: 'scrypt' | 'pbkdf2'
+    kdfparams: ScryptParams | Pbkdf2Params
+    mac: string
+  }
+}
+export interface ScryptParams {
+  dklen: 32
+  n: number
+  r: number
+  p: number
+  salt: string
+}
+export interface Pbkdf2Params {
+  dklen: 32
+  c: number
+  prf: 'hmac-sha256'
+  salt: string
+}
+
+/**
+ * Cost of a new file. N = 2^17, r = 8, p = 1 is ethers' default for keystores: 128 MiB of memory and, measured with this
+ * pure-JS scrypt, about 1.2 s on a desktop CPU and a few seconds on a phone (numbers in the pull request). Geth's "standard"
+ * N = 2^18 doubles both and is too slow on low-end phones; below 2^16 the password carries too much of the weight.
+ */
+export const NEW_FILE_SCRYPT = { n: 2 ** 17, r: 8, p: 1 } as const
+export const MIN_PASSWORD_LENGTH = 12
+
+// Ceilings for files read from outside: enough for Geth's standard parameters (N = 2^18, r = 8) and the spec's vectors, low
+// enough that a crafted file cannot ask the tab for gigabytes or minutes.
+const MAX_SCRYPT_MEM = 128 * 2 ** 18 * 8
+const MAX_SCRYPT_P = 16
+const MAX_PBKDF2_C = 2 ** 21
+
+export type RecoveryFileErrorCode = 'weak-password' | 'not-a-keystore' | 'unsupported' | 'too-costly' | 'wrong-password' | 'address-mismatch'
+
+export class RecoveryFileError extends Error {
+  constructor(
+    readonly code: RecoveryFileErrorCode,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'RecoveryFileError'
+  }
+}
+
+export interface Progress {
+  onProgress?: (fraction: number) => void
+}
+
+/** Encrypt a 32-byte private key. Does not wipe `privateKey`: the caller owns it. `salt`, `iv`, `id` only for tests. */
+export async function encryptKeystore(
+  privateKey: Uint8Array,
+  password: string,
+  opts: Progress & { n?: number; r?: number; p?: number; salt?: Uint8Array; iv?: Uint8Array; id?: string } = {},
+): Promise<KeystoreV3> {
+  if (privateKey.length !== 32) throw new RecoveryFileError('unsupported', 'A private key is 32 bytes.')
+  const n = opts.n ?? NEW_FILE_SCRYPT.n
+  const r = opts.r ?? NEW_FILE_SCRYPT.r
+  const p = opts.p ?? NEW_FILE_SCRYPT.p
+  const salt = opts.salt ?? crypto.getRandomValues(new Uint8Array(32))
+  const iv = opts.iv ?? crypto.getRandomValues(new Uint8Array(16))
+  const dk = await scrypt(password, salt, n, r, p, opts.onProgress)
+  try {
+    const ciphertext = await aesCtr(dk.subarray(0, 16), iv, privateKey)
+    return {
+      version: 3,
+      id: opts.id ?? crypto.randomUUID(),
+      address: addressOf(privateKey).slice(2).toLowerCase(),
+      crypto: {
+        cipher: 'aes-128-ctr',
+        cipherparams: { iv: bare(iv) },
+        ciphertext: bare(ciphertext),
+        kdf: 'scrypt',
+        kdfparams: { dklen: 32, n, r, p, salt: bare(salt) },
+        mac: bare(mac(dk, ciphertext)),
+      },
+    }
+  } finally {
+    dk.fill(0)
+  }
+}
+
+/** Parse a file's text (or an already-parsed object) into a keystore, or say why it is not one. Checks shape, not password. */
+export function parseKeystore(input: unknown): KeystoreV3 {
+  let v: unknown = input
+  if (typeof input === 'string') {
+    try {
+      v = JSON.parse(input)
+    } catch {
+      throw new RecoveryFileError('not-a-keystore', 'This file is not JSON.')
+    }
+  }
+  const bad = (why: string): never => {
+    throw new RecoveryFileError('not-a-keystore', `Not a keystore file: ${why}.`)
+  }
+  if (!isObj(v)) bad('not an object')
+  const o = v as Record<string, unknown>
+  if (o.version !== 3) throw new RecoveryFileError('unsupported', 'Only keystore version 3 is supported.')
+  const c = (o.crypto ?? o.Crypto) as unknown
+  if (!isObj(c)) bad('no crypto section')
+  const cr = c as Record<string, unknown>
+  if (cr.cipher !== 'aes-128-ctr') throw new RecoveryFileError('unsupported', 'Only the aes-128-ctr cipher is supported.')
+  const iv = isObj(cr.cipherparams) ? (cr.cipherparams as Record<string, unknown>).iv : undefined
+  if (!isHex(iv, 16)) bad('iv')
+  if (!isHex(cr.ciphertext, 32)) bad('ciphertext')
+  if (!isHex(cr.mac, 32)) bad('mac')
+  if (!isObj(cr.kdfparams)) bad('kdfparams')
+  const kp = cr.kdfparams as Record<string, unknown>
+  if (kp.dklen !== 32) throw new RecoveryFileError('unsupported', 'Only a 32-byte derived key is supported.')
+  if (!isHex(kp.salt) || (kp.salt as string).length < 32) bad('salt')
+  let kdfparams: ScryptParams | Pbkdf2Params
+  if (cr.kdf === 'scrypt') {
+    if (!isPosInt(kp.n) || !isPosInt(kp.r) || !isPosInt(kp.p)) bad('scrypt parameters')
+    const [n, r, p] = [kp.n as number, kp.r as number, kp.p as number]
+    if (n < 2 || (n & (n - 1)) !== 0) bad('scrypt N is not a power of two')
+    if (128 * n * r > MAX_SCRYPT_MEM || p > MAX_SCRYPT_P) {
+      throw new RecoveryFileError('too-costly', 'This file asks for more memory or time than a browser tab should spend.')
+    }
+    kdfparams = { dklen: 32, n, r, p, salt: (kp.salt as string).toLowerCase() }
+  } else if (cr.kdf === 'pbkdf2') {
+    if (kp.prf !== 'hmac-sha256') throw new RecoveryFileError('unsupported', 'Only pbkdf2 with hmac-sha256 is supported.')
+    if (!isPosInt(kp.c)) bad('pbkdf2 iterations')
+    if ((kp.c as number) > MAX_PBKDF2_C) throw new RecoveryFileError('too-costly', 'This file asks for more time than a browser tab should spend.')
+    kdfparams = { dklen: 32, c: kp.c as number, prf: 'hmac-sha256', salt: (kp.salt as string).toLowerCase() }
+  } else {
+    throw new RecoveryFileError('unsupported', 'Only scrypt and pbkdf2 keystores are supported.')
+  }
+  const address = o.address
+  if (address !== undefined && !/^(0x)?[0-9a-fA-F]{40}$/.test(String(address))) bad('address')
+  return {
+    version: 3,
+    id: typeof o.id === 'string' ? o.id : '',
+    ...(address !== undefined ? { address: String(address) } : {}),
+    crypto: {
+      cipher: 'aes-128-ctr',
+      cipherparams: { iv: (iv as string).toLowerCase() },
+      ciphertext: (cr.ciphertext as string).toLowerCase(),
+      kdf: cr.kdf,
+      kdfparams,
+      mac: (cr.mac as string).toLowerCase(),
+    },
+  }
+}
+
+/**
+ * Decrypt and hand the private key to `use`, then wipe it, whatever `use` does. The only way to reach the key: there is no
+ * function that returns it. A wrong password fails on the MAC, before anything is decrypted.
+ */
+export async function withDecryptedKey<T>(file: unknown, password: string, use: (privateKey: Uint8Array) => T | Promise<T>, opts: Progress = {}): Promise<T> {
+  const ks = parseKeystore(file)
+  const kp = ks.crypto.kdfparams
+  const salt = fromHex(kp.salt)
+  const dk = 'n' in kp ? await scrypt(password, salt, kp.n, kp.r, kp.p, opts.onProgress) : await pbkdf2(password, salt, kp.c)
+  let key: Uint8Array | undefined
+  try {
+    const ciphertext = fromHex(ks.crypto.ciphertext)
+    if (!constantTimeEqual(mac(dk, ciphertext), fromHex(ks.crypto.mac))) {
+      throw new RecoveryFileError('wrong-password', 'The password does not open this file, or the file was changed.')
+    }
+    key = await aesCtr(dk.subarray(0, 16), fromHex(ks.crypto.cipherparams.iv), ciphertext)
+    if (ks.address !== undefined && addressOf(key).toLowerCase() !== `0x${ks.address.replace(/^0x/i, '').toLowerCase()}`) {
+      throw new RecoveryFileError('address-mismatch', 'The file opens, but its key is not the address it names.')
+    }
+    return await use(key)
+  } finally {
+    dk.fill(0)
+    key?.fill(0)
+  }
+}
+
+export interface RecoveryFile {
+  address: Address
+  keystore: KeystoreV3
+  filename: string
+}
+
+/** Generate a fresh key in this browser and return only its encrypted file and address. The key is wiped before returning. */
+export async function createRecoveryFile(password: string, opts: Progress & { n?: number } = {}): Promise<RecoveryFile> {
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    throw new RecoveryFileError('weak-password', `Use at least ${MIN_PASSWORD_LENGTH} characters.`)
+  }
+  const key = secp256k1.utils.randomPrivateKey()
+  try {
+    const keystore = await encryptKeystore(key, password, opts)
+    const address = addressOf(key)
+    return { address, keystore, filename: recoveryFilename(address) }
+  } finally {
+    key.fill(0)
+  }
+}
+
+export function recoveryFilename(address: string): string {
+  return `mamoru-recovery-file-${address.toLowerCase()}.json`
+}
+
+/** The text a recovery file signs to prove possession. `nonce` comes from whoever checks the proof (the server, in #493). */
+export function recoveryChallenge(address: string, nonce: string, issuedAt: string): string {
+  return `Mamoru recovery file\nAddress: ${getAddress(address)}\nNonce: ${nonce}\nIssued at: ${issuedAt}`
+}
+
+export interface PossessionProof {
+  address: Address
+  message: string
+  signature: Hex
+}
+
+/**
+ * Proof of possession: open the file with the password typed again, check it is the expected address, sign `message`
+ * (EIP-191 personal_sign, so any wallet can check it), wipe the key. Returns what the next step needs and nothing secret.
+ */
+export async function proveRecoveryFile(file: unknown, password: string, expected: Address, message: string, opts: Progress = {}): Promise<PossessionProof> {
+  return withDecryptedKey(
+    file,
+    password,
+    (key) => {
+      const address = addressOf(key)
+      if (address !== getAddress(expected)) throw new RecoveryFileError('address-mismatch', 'This is a different recovery file.')
+      const sig = secp256k1.sign(fromHex(hashMessage(message)), key)
+      const signature = `0x${sig.r.toString(16).padStart(64, '0')}${sig.s.toString(16).padStart(64, '0')}${(27 + sig.recovery).toString(16)}` as Hex
+      return { address, message, signature }
+    },
+    opts,
+  )
+}
+
+/** Check a proof without any key: the signature recovers to the address. */
+export async function verifyPossessionProof(proof: PossessionProof): Promise<boolean> {
+  try {
+    return (await recoverMessageAddress({ message: proof.message, signature: proof.signature })) === getAddress(proof.address)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Hand the file to the system share sheet (mail it to oneself, save it to a cloud drive or a USB stick) where the browser
+ * can share files; otherwise download it. Returns which one happened; a cancelled share sheet returns 'cancelled'.
+ */
+export async function saveRecoveryFile(file: RecoveryFile): Promise<'shared' | 'downloaded' | 'cancelled'> {
+  const text = `${JSON.stringify(file.keystore)}\n`
+  const blob = new File([text], file.filename, { type: 'application/json' })
+  const nav = globalThis.navigator as Navigator | undefined
+  if (nav?.canShare?.({ files: [blob] })) {
+    try {
+      await nav.share({ files: [blob] })
+      return 'shared'
+    } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') return 'cancelled'
+      // NotAllowedError (no user gesture) and the like: fall through to a download.
+    }
+  }
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = file.filename
+  document.body.append(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+  return 'downloaded'
+}
+
+// --- internals ---------------------------------------------------------------------------------------------------------
+
+function addressOf(privateKey: Uint8Array): Address {
+  const pub = secp256k1.getPublicKey(privateKey, false)
+  const hash = keccak_256(pub.subarray(1))
+  return getAddress(toHex(hash.subarray(12)))
+}
+
+async function scrypt(password: string, salt: Uint8Array, N: number, r: number, p: number, onProgress?: (f: number) => void): Promise<Uint8Array> {
+  const pw = new TextEncoder().encode(password.normalize('NFKC'))
+  try {
+    return await scryptAsync(pw, salt, { N, r, p, dkLen: 32, maxmem: MAX_SCRYPT_MEM + 128 * r * p + 1024, ...(onProgress ? { onProgress } : {}) })
+  } finally {
+    pw.fill(0)
+  }
+}
+
+async function pbkdf2(password: string, salt: Uint8Array, iterations: number): Promise<Uint8Array> {
+  const pw = new TextEncoder().encode(password.normalize('NFKC'))
+  try {
+    const base = await crypto.subtle.importKey('raw', buf(pw), 'PBKDF2', false, ['deriveBits'])
+    return new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: buf(salt), iterations }, base, 256))
+  } finally {
+    pw.fill(0)
+  }
+}
+
+async function aesCtr(key16: Uint8Array, iv: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey('raw', buf(key16), { name: 'AES-CTR' }, false, ['encrypt'])
+  return new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-CTR', counter: buf(iv), length: 128 }, key, buf(data)))
+}
+
+function mac(dk: Uint8Array, ciphertext: Uint8Array): Uint8Array {
+  const body = new Uint8Array(16 + ciphertext.length)
+  body.set(dk.subarray(16, 32))
+  body.set(ciphertext, 16)
+  try {
+    return keccak_256(body)
+  } finally {
+    body.fill(0)
+  }
+}
+
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false
+  let d = 0
+  for (let i = 0; i < a.length; i++) d |= a[i]! ^ b[i]!
+  return d === 0
+}
+
+function isObj(v: unknown): boolean {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+function isPosInt(v: unknown): boolean {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v > 0
+}
+function isHex(v: unknown, bytes?: number): boolean {
+  return typeof v === 'string' && /^(0x)?([0-9a-fA-F]{2})+$/.test(v) && (bytes === undefined || v.replace(/^0x/i, '').length === bytes * 2)
+}
+function toHex(b: Uint8Array): Hex {
+  return `0x${Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')}`
+}
+function fromHex(h: string): Uint8Array {
+  const s = h.replace(/^0x/i, '')
+  const out = new Uint8Array(s.length / 2)
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16)
+  return out
+}
+/** Keystore files write hex without the 0x prefix. */
+function bare(b: Uint8Array): string {
+  return toHex(b).slice(2)
+}
+/** WebCrypto's types want an ArrayBuffer-backed view; ours always are. A cast, not a copy: a copy would be one more buffer to wipe. */
+function buf(b: Uint8Array): Uint8Array<ArrayBuffer> {
+  return b as Uint8Array<ArrayBuffer>
+}
