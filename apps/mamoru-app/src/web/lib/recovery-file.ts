@@ -2,9 +2,11 @@
 // (scrypt + AES-128-CTR + Keccak MAC, the format Geth, MetaMask and ethers open), and counted as a method only after the
 // owner proves they can open it: the password is typed again, the file is decrypted and signs a challenge.
 //
-// The private key exists only here, as bytes, for as long as a call needs it, and is overwritten with zeros before the call
-// returns. It is never a hex string (strings cannot be wiped), never written to storage, never sent anywhere. What leaves this
-// module is the encrypted file, the address and a signature. WebCrypto keeps its own copy of the AES key inside the engine;
+// The private key is never written to storage, never sent anywhere and never returned: what leaves this module is the
+// encrypted file, the address and a signature. The buffers this module owns (key, derived key, MAC body, encoded password)
+// are overwritten with zeros before each call returns. That is best effort, not a guarantee: JavaScript cannot wipe memory it
+// does not own. The secp256k1 library copies the key internally (as a bigint, a hex string and the RFC 6979 seed) and those
+// copies live until the garbage collector reclaims them; WebCrypto keeps its own copy of the AES key inside the engine;
 // that copy is out of reach and is released with the CryptoKey.
 //
 // Primitives: scrypt and Keccak from @noble/hashes and secp256k1 from @noble/curves, the same audited packages and versions
@@ -52,8 +54,14 @@ export const MIN_PASSWORD_LENGTH = 12
 
 // Ceilings for files read from outside: enough for Geth's standard parameters (N = 2^18, r = 8) and the spec's vectors, low
 // enough that a crafted file cannot ask the tab for gigabytes or minutes.
-const MAX_SCRYPT_MEM = 128 * 2 ** 18 * 8
+// Every factor is capped on its own (a product check alone lets n = 2, r = 2^20 through, and the library allocates p * r
+// blocks up front), then memory and total work are capped together.
+const MAX_SCRYPT_N = 2 ** 18
+const MAX_SCRYPT_R = 16
 const MAX_SCRYPT_P = 16
+const MAX_SCRYPT_MEM = 128 * 2 ** 18 * 8 // 256 MiB: the V array, 128 * N * r
+const MAX_SCRYPT_WORK = 2 ** 18 * 8 // N * r * p: Geth's standard (2^18, 8, 1) and the spec vector (2^18, 1, 8)
+const SCRYPT_MAXMEM = MAX_SCRYPT_MEM + 128 * MAX_SCRYPT_R * MAX_SCRYPT_P + 1024
 const MAX_PBKDF2_C = 2 ** 21
 
 export type RecoveryFileErrorCode = 'weak-password' | 'not-a-keystore' | 'unsupported' | 'too-costly' | 'wrong-password' | 'address-mismatch'
@@ -138,7 +146,7 @@ export function parseKeystore(input: unknown): KeystoreV3 {
     if (!isPosInt(kp.n) || !isPosInt(kp.r) || !isPosInt(kp.p)) bad('scrypt parameters')
     const [n, r, p] = [kp.n as number, kp.r as number, kp.p as number]
     if (n < 2 || (n & (n - 1)) !== 0) bad('scrypt N is not a power of two')
-    if (128 * n * r > MAX_SCRYPT_MEM || p > MAX_SCRYPT_P) {
+    if (n > MAX_SCRYPT_N || r > MAX_SCRYPT_R || p > MAX_SCRYPT_P || 128 * n * r > MAX_SCRYPT_MEM || n * r * p > MAX_SCRYPT_WORK) {
       throw new RecoveryFileError('too-costly', 'This file asks for more memory or time than a browser tab should spend.')
     }
     kdfparams = { dklen: 32, n, r, p, salt: (kp.salt as string).toLowerCase() }
@@ -175,12 +183,22 @@ export async function withDecryptedKey<T>(file: unknown, password: string, use: 
   const ks = parseKeystore(file)
   const kp = ks.crypto.kdfparams
   const salt = fromHex(kp.salt)
-  const dk = 'n' in kp ? await scrypt(password, salt, kp.n, kp.r, kp.p, opts.onProgress) : await pbkdf2(password, salt, kp.c)
+  const ciphertext = fromHex(ks.crypto.ciphertext)
+  const derive = (pw: string) => ('n' in kp ? scrypt(pw, salt, kp.n, kp.r, kp.p, opts.onProgress) : pbkdf2(pw, salt, kp.c))
+  // Geth derives from the password's bytes as typed; ethers normalizes to NFKC first. Try the bytes as typed, and the NFKC form
+  // only when it differs (non-ASCII passwords), so a file from either opens.
+  let dk = await derive(password)
   let key: Uint8Array | undefined
   try {
-    const ciphertext = fromHex(ks.crypto.ciphertext)
     if (!constantTimeEqual(mac(dk, ciphertext), fromHex(ks.crypto.mac))) {
-      throw new RecoveryFileError('wrong-password', 'The password does not open this file, or the file was changed.')
+      const nfkc = password.normalize('NFKC')
+      if (nfkc !== password) {
+        dk.fill(0)
+        dk = await derive(nfkc)
+      }
+      if (nfkc === password || !constantTimeEqual(mac(dk, ciphertext), fromHex(ks.crypto.mac))) {
+        throw new RecoveryFileError('wrong-password', 'The password does not open this file, or the file was changed.')
+      }
     }
     key = await aesCtr(dk.subarray(0, 16), fromHex(ks.crypto.cipherparams.iv), ciphertext)
     if (ks.address !== undefined && addressOf(key).toLowerCase() !== `0x${ks.address.replace(/^0x/i, '').toLowerCase()}`) {
@@ -294,16 +312,17 @@ function addressOf(privateKey: Uint8Array): Address {
 }
 
 async function scrypt(password: string, salt: Uint8Array, N: number, r: number, p: number, onProgress?: (f: number) => void): Promise<Uint8Array> {
-  const pw = new TextEncoder().encode(password.normalize('NFKC'))
+  // The password's UTF-8 bytes as typed, as Geth does (see withDecryptedKey for files written by ethers).
+  const pw = new TextEncoder().encode(password)
   try {
-    return await scryptAsync(pw, salt, { N, r, p, dkLen: 32, maxmem: MAX_SCRYPT_MEM + 128 * r * p + 1024, ...(onProgress ? { onProgress } : {}) })
+    return await scryptAsync(pw, salt, { N, r, p, dkLen: 32, maxmem: SCRYPT_MAXMEM, ...(onProgress ? { onProgress } : {}) })
   } finally {
     pw.fill(0)
   }
 }
 
 async function pbkdf2(password: string, salt: Uint8Array, iterations: number): Promise<Uint8Array> {
-  const pw = new TextEncoder().encode(password.normalize('NFKC'))
+  const pw = new TextEncoder().encode(password)
   try {
     const base = await crypto.subtle.importKey('raw', buf(pw), 'PBKDF2', false, ['deriveBits'])
     return new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: buf(salt), iterations }, base, 256))

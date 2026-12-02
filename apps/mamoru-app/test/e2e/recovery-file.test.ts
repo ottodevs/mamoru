@@ -151,9 +151,27 @@ describe('wrong password and corrupted files', () => {
     expect(big({ n: 2 ** 19, r: 8 })).toBe('too-costly')
     expect(big({ n: 2 ** 18, r: 16 })).toBe('too-costly')
     expect(big({ p: 64 })).toBe('too-costly')
+    // Each factor alone: a tiny N with a huge r or p would still make the library allocate gigabytes up front.
+    expect(big({ n: 2, r: 2 ** 20, p: 16 })).toBe('too-costly')
+    expect(big({ n: 2, r: 17, p: 1 })).toBe('too-costly')
+    expect(big({ n: 2 ** 18, r: 8, p: 2 })).toBe('too-costly')
     expect(big({ n: 1000 })).toBe('not-a-keystore')
     const pb = { ...PBKDF2_VECTOR, crypto: { ...PBKDF2_VECTOR.crypto, kdfparams: { ...PBKDF2_VECTOR.crypto.kdfparams, c: 2 ** 30 } } }
     expect(() => parseKeystore(pb)).toThrow(RecoveryFileError)
+  })
+})
+
+describe('non-ASCII passwords', () => {
+  const key = unhex(SECRET)
+  test('new files use the bytes as typed (Geth), so the NFKC look-alike does not open them', async () => {
+    const ks = await encryptKeystore(key, 'recovery-①-password', FAST)
+    expect(await withDecryptedKey(ks, 'recovery-①-password', hex)).toBe(SECRET)
+    expect(await code(withDecryptedKey(ks, 'recovery-1-password', hex))).toBe('wrong-password')
+  })
+  test('a file written from the NFKC form (ethers) still opens with the password as typed', async () => {
+    const ks = await encryptKeystore(key, 'recovery-①-password'.normalize('NFKC'), FAST)
+    expect(await withDecryptedKey(ks, 'recovery-①-password', hex)).toBe(SECRET)
+    expect(await code(withDecryptedKey(ks, 'recovery-②-password', hex))).toBe('wrong-password')
   })
 })
 
