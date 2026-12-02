@@ -5,7 +5,8 @@
 // "not counted" state. Distributions merge slices below k into "Other"; while "Other" is itself below k, the smallest
 // shown slice joins it (so a hidden slice can never be read as the total minus the rest); if no slice is left to join,
 // the whole split is withheld.
-// Series keep their longest run of valid days ending at the last one. Accepted on purpose (owners' decisions): the
+// APR series keep their longest run of valid days ending at the last one; the Total value and Earned per day series
+// keep every valid day (otto/mamoru#474). Accepted on purpose (owners' decisions): the
 // largest account's value (S9) and the accounts count (S7) are exact, and two readings can be subtracted (plan §3.7).
 import type { StatsAprPoint, StatsFigure, StatsSlice, StatsView } from '@mamoru/domain'
 
@@ -102,6 +103,14 @@ export const aprRun = (days: readonly GuardAprDay[]): GuardAprDay[] => validRun(
  */
 export const seriesRun = <T>(points: readonly T[], ok: (p: T) => boolean, incomplete: (p: T) => boolean): T[] => validRun(points, ok, incomplete, Number.POSITIVE_INFINITY)
 
+/**
+ * The days a TOTAL VALUE or EARNED PER DAY chart publishes (otto/mamoru#474): every closed day that is valid on its own.
+ * A day that is not (no daily rows, a figure not known, fewer than 3 owners) is left out, and the page shows it as a
+ * gap: one missing day (25 Oct 2026, a day the daily close was not written) no longer blanks every day before it.
+ * These charts have no window that spans days, so they need no contiguity; the APR series keep theirs (7-day average).
+ */
+export const seriesDays = <T>(points: readonly T[], ok: (p: T) => boolean): T[] => points.filter(ok)
+
 /** Daily APR (percent) and, once 7 valid days exist, the 7-day figure from 7-day sums (capital-weighted, no compounding). */
 export function guardApr(days: readonly GuardAprDay[] | undefined): StatsAprPoint[] | undefined {
   const run = seriesRun(days ?? [], aprOk, (p) => !p.complete)
@@ -132,12 +141,12 @@ export function guardStats(input: GuardInput): StatsView {
   const all = guardApr(input.apr.all)
   const base = guardApr(input.apr.base)
   const monad = guardApr(input.apr.monad)
-  const earnedPerDay = seriesRun(input.earnedPerDay, (p) => p.complete && finite(p.usd) && finite(p.collectedUsd) && enoughOwners(p.owners.size), (p) => !p.complete).map((p) => ({
+  const earnedPerDay = seriesDays(input.earnedPerDay, (p) => p.complete && finite(p.usd) && finite(p.collectedUsd) && enoughOwners(p.owners.size)).map((p) => ({
     day: p.day,
     usd: round(p.usd, 'cents'),
     ...(enoughOwners(p.collectors.size) || p.collectedUsd === 0 ? { collectedUsd: round(p.collectedUsd, 'cents') } : {}),
   }))
-  const totalDeposits = seriesRun(input.totalDeposits, (p) => p.complete && finite(p.usd) && enoughOwners(p.owners.size), (p) => !p.complete).map((p) => ({ day: p.day, usd: round(p.usd, 'dollars') }))
+  const totalDeposits = seriesDays(input.totalDeposits, (p) => p.complete && finite(p.usd) && enoughOwners(p.owners.size)).map((p) => ({ day: p.day, usd: round(p.usd, 'dollars') }))
   const series: StatsView['series'] = {}
   if (all) series.apr = { all, ...(base ? { base } : {}), ...(monad ? { monad } : {}) }
   if (earnedPerDay.length) series.earnedPerDay = earnedPerDay

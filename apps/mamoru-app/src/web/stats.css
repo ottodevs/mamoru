@@ -76,8 +76,6 @@
 .sx-lab .info-panel, .sx-bh .info-panel { text-transform: none; letter-spacing: 0; font-weight: 400; }
 .sx-hero { display: flex; justify-content: space-between; align-items: flex-end; gap: 2rem; margin-top: 2.5rem; padding-bottom: 2rem; border-bottom: 1px solid var(--color-wash); }
 .sx-big { font-size: 6.5rem; line-height: 1; margin-top: .875rem; letter-spacing: -.02em; }
-.sx-dep2 { margin: .625rem 0 0; font-family: var(--font-mono); font-size: .8125rem; color: var(--color-stone); }
-.sx-dep2 b { font-weight: 400; color: var(--color-ink); }
 .sx-working { text-align: right; }
 .sx-working .sx-lab { justify-content: flex-end; }
 .sx-wv { margin-top: .75rem; font-size: 4rem; line-height: 1; }

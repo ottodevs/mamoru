@@ -237,10 +237,10 @@ describe('days: T1, T2, T3 and S6 from account_daily', () => {
     expect(v.series.apr?.all.at(-1)?.apr7d).toBeDefined()
   })
 
-  test('a day with no rows inside the history keeps the days after it, contiguous, and the 7-day APR is not taken across it', async () => {
+  test('a day with no rows inside the history is left out alone (#474: the days before it stay), and the 7-day APR is not taken across it', async () => {
     const db = history(11, { gap: 4 })
     const v = guardStats(await statsInput(db, LATER))
-    expect(v.series.totalDeposits?.map((p) => p.day)).toEqual(['2026-11-05', '2026-11-06', '2026-11-07', '2026-11-08', '2026-11-09', '2026-11-10', '2026-11-11'])
+    expect(v.series.totalDeposits?.map((p) => p.day)).toEqual(['2026-11-01', '2026-11-02', '2026-11-03', '2026-11-05', '2026-11-06', '2026-11-07', '2026-11-08', '2026-11-09', '2026-11-10', '2026-11-11'])
     const apr = v.series.apr?.all ?? []
     expect(apr.filter((p) => p.apr7d !== undefined).map((p) => p.day)).toEqual(['2026-11-11'])
   })
@@ -364,7 +364,7 @@ describe('review fixes', () => {
       for (let i = 1; i <= 5; i++) if (!(i === 2 && day === '2026-11-04')) daily(db, day, 8453, `key-${i}`, { total: 300 * USDC, idle: 100 * USDC, lp: 200 * USDC, feesClose: 0.05 * USDC })
       for (let i = 1; i <= 3; i++) daily(db, day, 143, `mon-${i}`, { total: 50 * USDC, idle: 50 * USDC, lp: 0 })
     }
-    expect(guardStats(await statsInput(db, NOW)).series.totalDeposits?.map((p) => p.day)).toEqual(['2026-11-05'])
+    expect(guardStats(await statsInput(db, NOW)).series.totalDeposits?.map((p) => p.day)).toEqual(['2026-11-03', '2026-11-05'])
   })
 
   test('earned figures are raw USDC from earned.ts: $1.50 of income and $0.30 accrued per account', async () => {

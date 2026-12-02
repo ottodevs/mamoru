@@ -124,7 +124,11 @@ export function AreaChart({ rows, h, axes, ends = false, label, fmtAxis, fmtTip,
   const sc = scale(Math.max(0, ...vals))
   const lo = axes ? 0 : Math.min(...vals) * 0.92
   const hi = axes ? sc.top : Math.max(...vals) * 1.04
-  const x = (i: number) => L + ((W - L - R) * i) / Math.max(1, rows.length - 1)
+  // `ends` (Stats v4) places each point on its calendar day, so a day the series does not publish keeps its width
+  // (otto/mamoru#474); otherwise the points are evenly spaced.
+  const slot = ends && rows.length ? rows.map((r) => Math.round((Date.parse(`${r.day}T00:00:00Z`) - Date.parse(`${rows[0]!.day}T00:00:00Z`)) / 86_400_000)) : rows.map((_, i) => i)
+  const span = Math.max(1, slot[slot.length - 1] ?? 0)
+  const x = (i: number) => L + ((W - L - R) * slot[i]!) / span
   const y = (v: number) => T + (h - T - B) * (1 - (v - lo) / (hi - lo || 1))
   const pts = rows.map((r, i) => [x(i), y(r.v)] as [number, number])
   const line = ends ? polyline(pts) : monotone(pts)
@@ -134,7 +138,10 @@ export function AreaChart({ rows, h, axes, ends = false, label, fmtAxis, fmtTip,
   const pick = (clientX: number, svg: SVGSVGElement) => {
     const r = svg.getBoundingClientRect()
     const cx = (clientX - r.left) * (W / r.width)
-    setHover(Math.max(0, Math.min(rows.length - 1, Math.round(((cx - L) / (W - L - R)) * (rows.length - 1)))))
+    // The point nearest the pointer (with `ends` the points are not evenly spaced).
+    let best = 0
+    for (let i = 1; i < rows.length; i++) if (Math.abs(x(i) - cx) < Math.abs(x(best) - cx)) best = i
+    setHover(best)
   }
   const hp = hover === null ? null : pts[hover]
   return (
@@ -288,9 +295,12 @@ export function DayChart<Row extends { day: string }>({ rows, h, series, label, 
           )}
           {lineSeries ? <path ref={lineRef} d={d} fill="none" stroke={EMERALD} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" className="cx-draw" /> : null}
           {hover !== null ? <line x1={x(hover)} x2={x(hover)} y1={T} y2={h - B} className="hair" /> : null}
-          {rows.map((r, i) => (
+          {/* A day with no value (a gap the page fills in) has no tooltip. */}
+          {rows.map((r, i) =>
+            series.every((s) => typeof get(r, s.key) !== 'number') ? null : (
             <rect key={`hit${r.day}`} x={L + band * i} y={T} width={band} height={h - T - B} fill="transparent" onPointerEnter={() => setHover(i)} onPointerDown={() => setHover(i)} />
-          ))}
+            ),
+          )}
         </svg>
       ) : null}
       {ends ? <Ends rows={rows} /> : null}

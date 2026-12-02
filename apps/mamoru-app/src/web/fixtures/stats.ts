@@ -1,12 +1,13 @@
 // Fixture Stats (dev and screenshots only): the public GET /api/stats of 1 Dec 2026 09:07Z, in the StatsView shape, with
 // the fields added by otto/mamoru#474 (apr30d: earned over the last 30 days on their mean total value, as a yearly
-// rate; since: the first day of the series). Never served by the API.
+// rate; since: the first day of the series). The Total value and Earned per day series start on 18 Oct with no 25 Oct
+// (beta's own days: 25 Oct has no daily close; otto/mamoru#474). Never served by the API.
 import type { StatsView } from '@mamoru/domain'
 
 const AT = '2026-12-01T09:07:26.351Z'
 export const fixtureStats: StatsView = {
   dataAsOf: AT,
-  since: '2026-10-26',
+  since: '2026-10-18',
   snapshots: {
     totalDeposits: { value: 9824, dataAsOf: AT },
     moneyWorking: { value: 9360, dataAsOf: AT },
@@ -116,6 +117,13 @@ export const fixtureStats: StatsView = {
       ],
     },
     earnedPerDay: [
+      { day: '2026-10-18', usd: 0.01, collectedUsd: 0 },
+      { day: '2026-10-19', usd: 0.02, collectedUsd: 0 },
+      { day: '2026-10-20', usd: 0.03, collectedUsd: 0 },
+      { day: '2026-10-21', usd: 0.03, collectedUsd: 0 },
+      { day: '2026-10-22', usd: 0.02, collectedUsd: 0 },
+      { day: '2026-10-23', usd: 0.02, collectedUsd: 0 },
+      { day: '2026-10-24', usd: 0, collectedUsd: 0 },
       { day: '2026-10-26', usd: 0.02, collectedUsd: 0.06 },
       { day: '2026-10-27', usd: 0.02, collectedUsd: 0 },
       { day: '2026-10-28', usd: 0.02, collectedUsd: 0 },
@@ -154,6 +162,13 @@ export const fixtureStats: StatsView = {
       { day: '2026-11-30', usd: 10.45, collectedUsd: 10.68 },
     ],
     totalDeposits: [
+      { day: '2026-10-18', usd: 65 },
+      { day: '2026-10-19', usd: 65 },
+      { day: '2026-10-20', usd: 70 },
+      { day: '2026-10-21', usd: 71 },
+      { day: '2026-10-22', usd: 70 },
+      { day: '2026-10-23', usd: 70 },
+      { day: '2026-10-24', usd: 70 },
       { day: '2026-10-26', usd: 70 },
       { day: '2026-10-27', usd: 70 },
       { day: '2026-10-28', usd: 70 },
