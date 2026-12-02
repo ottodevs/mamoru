@@ -107,6 +107,17 @@ export function depositArrived(before: Pick<FundingView, 'address' | 'usdc'> | u
 }
 
 /**
+ * otto/mamoru#486: the engine started, moved on or ended a step between two funding reads (its in-flight op or its
+ * pool changed, or it began or stopped working through an entry). The history is not polled while no op is in flight,
+ * which is the case between two steps, so Home asks it again then, for the plan in Working capital.
+ */
+export function engineStepMoved(before: Pick<FundingView, 'progress' | 'engine'> | undefined, after: Pick<FundingView, 'progress' | 'engine'> | undefined): boolean {
+  if (!before || !after) return false
+  const key = (f: Pick<FundingView, 'progress' | 'engine'>) => `${f.progress?.step ?? ''}|${f.progress?.pool ?? ''}|${f.progress?.since ?? ''}|${f.engine?.placing === true}`
+  return key(before) !== key(after)
+}
+
+/**
  * What the Safe holds now. FUNDING_IDLE_MS by default; 4 s while `inFlight` (an owner op the caller is watching, or an
  * entry it already knows is starting), 10 s while the engine reports progress on its own. The add-money screen
  * passes a 4 s `intervalMs` outright and `fresh` too (otto/mamoru#135): it is open only to watch a deposit

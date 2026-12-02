@@ -252,3 +252,18 @@ export function v23Ops(now: number = Date.now()): OpView[] {
     { opId: `dep-${TX(13)}-1`, kind: 'deposit', state: 'confirmed', amountUsdc: '120000000', from: owner, txHash: TX(13), block: 113, updatedAt: t(410) },
   ]
 }
+
+/**
+ * otto/mamoru#486 (8.2, mockup v32): a range move of the v23 account's WETH / USDC pool, on top of v23Ops. 'running':
+ * the old range is closed and the swap is on its way (step 2 of 3); 'done': swapped and back in 3,410 – 3,780.
+ */
+export function v23PlanOps(stage: 'running' | 'done', now: number = Date.now()): OpView[] {
+  const TX = (n: number) => `0x${n.toString(16).padStart(64, '0')}` as Hex0x
+  const t = (min: number) => new Date(now - min * 60_000).toISOString()
+  const POOL = 'pool:WETH/USDC/3000'
+  const close: OpView = { opId: 'eng-9-1-op-21-rerange', kind: 'reduce', state: 'confirmed', step: 'rerange', why: 'out', pool: POOL, tokenId: '6436365', tickLower: -195800, tickUpper: -194900, txHash: TX(21), block: 121, updatedAt: t(3) }
+  const swap: OpView = { opId: 'eng-9-1-op-22-enter_swap', kind: 'enter', state: 'submitted', step: 'enter_swap', pool: POOL, tokenIn: 'USDC', tokenOut: 'WETH', amountIn: '41200000', amountOut: '11500000000000000', updatedAt: t(1) }
+  if (stage === 'running') return [swap, close]
+  const mint: OpView = { opId: 'eng-9-1-op-23-enter_mint', kind: 'enter', state: 'confirmed', step: 'enter_mint', pool: POOL, tokenId: '6436400', tickLower: -194975, tickUpper: -193945, txHash: TX(23), block: 123, updatedAt: t(0.5) }
+  return [mint, { ...swap, state: 'confirmed', txHash: TX(22), block: 122 }, close]
+}
