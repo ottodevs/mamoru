@@ -3,6 +3,7 @@ import { Sheet } from './activity-detail.tsx'
 import type { VsIdleView } from '../api/client.ts'
 import { explorerAddress, type SleeveChain } from '../lib/chain.tsx'
 import { rangeLabel, tickPriceLabel } from '../lib/moves.ts'
+import { useMask } from '../lib/mask.ts'
 import '../working-history.css'
 
 // otto/mamoru#486 (mockup v32): a tap on a Working capital row opens what Mamoru knows of that pool or vault. Only
@@ -96,6 +97,9 @@ export function positionFacts(info: PositionInfo, apy: ApyView | undefined, pool
 
 export function PositionSheet({ info, apy, pools, onClose }: { info: PositionInfo | null; apy?: ApyView; pools?: PoolsResponse; onClose: () => void }) {
   const facts = info ? positionFacts(info, apy, pools) : []
+  // otto/mamoru#486 (12): the owner's own money in the sheet (earned, savings) follows the masked total.
+  const mask = useMask()
+  const own = new Set<string>([positionSheetCopy.earned, positionSheetCopy.savings])
   return (
     <Sheet open={!!info} onClose={onClose} kicker={info?.bucket ?? ''} title={info?.desc ?? ''}>
       {info ? (
@@ -105,7 +109,7 @@ export function PositionSheet({ info, apy, pools, onClose }: { info: PositionInf
             {facts.map(([k, v]) => (
               <div key={k} className="drawer-fact">
                 <dt>{k}</dt>
-                <dd>{v}</dd>
+                <dd>{own.has(k) ? mask(v) : v}</dd>
               </div>
             ))}
           </dl>

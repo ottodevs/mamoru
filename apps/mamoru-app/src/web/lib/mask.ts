@@ -59,3 +59,17 @@ export function useMask(): (s: string) => string {
   const h = useAmountsHidden()
   return h ? maskDigits : (s) => s
 }
+
+/**
+ * Inside a sentence, only the amounts: a number with a decimal part ("41.20 USDC", "0.0115 WETH", "1,000.00").
+ * Step counts, times, dates and percentages ("21.4%") stay readable.
+ */
+export function maskAmounts(text: string): string {
+  return text.replace(/\d[\d,]*\.\d+(?![\d%])/g, maskDigits)
+}
+
+/** A sentence as the page should show it now: its amounts masked while the owner has hidden them. */
+export function useMaskText(): (s: string) => string {
+  const h = useAmountsHidden()
+  return h ? maskAmounts : (s) => s
+}

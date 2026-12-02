@@ -22,6 +22,7 @@ import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
 import { ActionPlan, PlanSteps } from '../components/action-plan.tsx'
+import { useMask, useMaskText } from '../lib/mask.ts'
 import { activePlan, type Plan } from '../lib/plan.ts'
 import { parseUsdc, useOwnerAction } from '../lib/owner-flow.ts'
 import { bridgeStuck, chainLabel, pairLabel, poolAddress, poolTokens, positionAmounts, progressLine, vaultAddress } from '../lib/positions.ts'
@@ -425,6 +426,8 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
   const chainName = known ? chain.name : chainLabel(p.chainId!)
   const tokens = p.vault ? ['USDC'] : poolTokens(p.pool, p.amounts)
   const desc = positionDescription(p)
+  // otto/mamoru#486 (12): every money figure of the row follows the masked total.
+  const mask = useMask()
   // otto/mamoru#216: against a target, the share is of the whole account (the target's own base); otherwise of working capital.
   // otto/mamoru#469: the vault's value holds its savings, so the share counts them; the target itself is not shown (v23).
   const share = r.targetPct !== null && r.accountPct !== null ? r.accountPct : r.sharePct
@@ -442,7 +445,7 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
   )
   const savings = savingsUsd > 0 ? (
     <span className="wc-savings" data-testid="position-savings">
-      +{savingsUsd.toFixed(2)}
+      {mask(`+${savingsUsd.toFixed(2)}`)}
       <span className="wc-savings-unit"> USDC</span> <i>savings</i>
     </span>
   ) : null
@@ -476,7 +479,7 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
               <Fragment key={l.token}>
                 {k ? ' · ' : ''}
                 <span className="seg">
-                  {tokenAmount(l.amount, l.token, l.decimals)} {l.token}
+                  {mask(tokenAmount(l.amount, l.token, l.decimals))} {l.token}
                 </span>
               </Fragment>
             ))}
@@ -500,7 +503,7 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
       </span>
       <span className={`wc-rate wc-num${earn ? ' wc-earned' : ' text-stone'}`} data-testid="position-earned">
         <span className="sr-only">{homeCopy.colEarned} </span>
-        {earn === undefined && loaded ? '' : earn ? `${earn.earnedUsd >= 0 ? '+' : ''}${earn.earnedUsd.toFixed(2)}` : homeCopy.na}
+        {earn === undefined && loaded ? '' : earn ? mask(`${earn.earnedUsd >= 0 ? '+' : ''}${earn.earnedUsd.toFixed(2)}`) : homeCopy.na}
       </span>
       <span className="wc-chev" aria-hidden="true">
         ›
@@ -545,7 +548,10 @@ export function Working({ f, s, apy, price = null, onStop, onStart = null, other
   const accountTotal = f.money ? (f.money.complete && unreadChains(f.money).length === 0 ? BigInt(f.money.totalUsdc) : null) : s.priced && otherChainsUsdc !== null ? s.total + otherChainsUsdc : null
   const rows = positionRates(f, apy, price, accountTotal)
   // An operation in flight says what it is; between operations the engine says whether more is coming and when it looks next.
-  const line = plan?.line ?? progressLine(f.progress) ?? engineLine(f)
+  const maskText = useMaskText()
+  const shownLine = plan?.line ?? progressLine(f.progress) ?? engineLine(f)
+  // otto/mamoru#486 (12): the engine's sentence names amounts ("Putting 41.20 USDC to work"); masked with the total.
+  const line = shownLine === null ? null : maskText(shownLine)
   const bridge = f.progress?.bridge
   const order = bySize(rows)
   // otto/mamoru#486: the APR column's window, and the row whose sheet is open.
@@ -703,12 +709,13 @@ export function engineLine(f: FundingView): string | null {
  * it is not a gas reserve: the Monad Safe keeps 2 MON apart for gas. Nothing under dust is named.
  */
 export function IdleNote({ s, monad = false }: { s: Split; monad?: boolean }) {
+  const mask = useMask()
   const unpriced = s.idleTokens.filter((t) => t.unpriced).map((t) => t.token)
   // An unpriced token is named even when nothing priced is idle: it is money, just not counted yet.
   if (s.idle < DUST_USDC && !unpriced.length) return null
   return (
     <p className="wc-idle" data-testid="idle-note">
-      <b>{homeCopy.idleNote(usd(s.idle))}</b>
+      <b>{homeCopy.idleNote(mask(usd(s.idle)))}</b>
       {homeCopy.idleWaits}
       {monad ? homeCopy.idleMonad : null}
       {unpriced.length ? ` ${homeCopy.unpricedIdle(unpriced.join(', '))}.` : null}
@@ -777,6 +784,8 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
   // otto/mamoru#219: a range move is one entry, and any entry opens its detail (reason, cost, range, transactions).
   // otto/mamoru#472: each row says its bucket, what happened and a detail line; internal steps are hidden.
   const rows = historyRows(ops, { chainName: chain.name, live })
+  // otto/mamoru#486 (12): the amounts in each row (sentence, detail line, USDC column) follow the masked total.
+  const maskText = useMaskText()
   const [openId, setOpenId] = useState<string | null>(null)
   // otto/mamoru#486 (8.2): a finished move's row opens its steps in place.
   const [stepsOf, setStepsOf] = useState<string | null>(null)
@@ -885,10 +894,10 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
                     <span className={`hist-tag hist-tag-m hist-tag-${r.bucket}`} aria-hidden="true">
                       {BUCKET_LABEL[r.bucket]}
                     </span>
-                    {r.text}
+                    {maskText(r.text)}
                     {r.detail ? (
                       <span className={`hist-detail${r.steps ? ' hist-steps-x' : ''}`} data-testid="op-detail">
-                        {r.detail}
+                        {maskText(r.detail)}
                         {r.steps ? ' ›' : null}
                       </span>
                     ) : null}
@@ -900,7 +909,7 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
                   {amount ? (
                     <>
                       <span className="sr-only">USDC </span>
-                      {amount}
+                      {maskText(amount)}
                     </>
                   ) : null}
                 </span>
