@@ -223,6 +223,12 @@ describe('support sign-in link', () => {
     expect((await challengeFor(h, link, '198.51.100.5')).status).toBe(200)
   })
 
+  test('before the migration every link reads as expired', async () => {
+    const h = harness(() => NOW)
+    h.db.raw.exec('DROP TABLE support_signin_links')
+    await expectInvalid(await challengeFor(h, b64url(crypto.getRandomValues(new Uint8Array(32)))))
+  })
+
   test('refuses another site (origin check) before anything else', async () => {
     const h = harness(() => NOW)
     const res = await h.app.request(`${ORIGIN}/api/auth/support/challenge`, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json', origin: 'https://evil.example' } }, h.env)
