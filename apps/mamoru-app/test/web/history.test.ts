@@ -19,7 +19,7 @@ describe('the Stable vault (regression of #393)', () => {
 
   test('a deposit is a Stable row that names the vault, never a pool', () => {
     const [r] = rows([deposit])
-    expect(r).toMatchObject({ bucket: 'stable', text: 'Deposited 40.00 USDC into Morpho vault', detail: 'USDC lending · Morpho · Base', usdc: { amount: '40000000', sign: '' }, txHash: TX(1) })
+    expect(r).toMatchObject({ bucket: 'stable', text: 'Deposited 40.00 USDC into Morpho vault', detail: 'USDC vault · Morpho · Base', usdc: { amount: '40000000', sign: '' }, txHash: TX(1) })
     expect(opLine({ ...deposit, state: 'submitted' })).toBe('Depositing 40.00 USDC into Morpho vault')
   })
 
@@ -88,14 +88,13 @@ describe('between networks', () => {
 })
 
 describe('the account and what stays hidden', () => {
-  test('a withdrawal the vault paid: the Account row, the fee under it, and the vault row after it', () => {
+  test('a withdrawal the vault paid: one Account row, the fee and what the vault paid under it (otto/mamoru#486)', () => {
     const w = op({ opId: 'own-7-transfer', kind: 'transfer', amountUsdc: '100000000', feeUsdc: '880000', to: `0x${'7a'.repeat(20)}`, vaultOut: [{ vault: VAULT, amountUsdc: '100000000' }], txHash: TX(7), block: 50 })
     const r = rows([w])
     expect(r.map((x) => [x.bucket, x.text, x.detail])).toEqual([
-      ['account', 'Withdrew 100.00 USDC to 0x7a7a…7a7a', 'Mamoru fee 0.88 USDC'],
-      ['stable', 'Took 100.00 USDC out of Morpho vault', 'to pay your withdrawal'],
+      ['account', 'Withdrew 100.00 USDC to 0x7a7a…7a7a', 'Mamoru fee 0.88 USDC · took 100.00 USDC out of Morpho vault'],
     ])
-    expect(r.map((x) => x.txHash)).toEqual([TX(7), TX(7)])
+    expect(r.map((x) => x.txHash)).toEqual([TX(7)])
     expect(r[0]!.usdc).toEqual({ amount: '100000000', sign: '-' })
     expect(rows([{ ...w, state: 'failed', code: 'OWNER_TX_FAILED' }]).map((x) => x.bucket)).toEqual(['account'])
   })

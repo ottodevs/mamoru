@@ -229,6 +229,22 @@ export function rangeLabel(pool: string | undefined, tickLower: number | undefin
   return `${price(lo, digits)} – ${price(hi, digits)} ${unit}`
 }
 
+/**
+ * otto/mamoru#486: the pool's price at a tick, oriented and rounded as rangeLabel writes the range ("3,596", "0.4700"),
+ * with the same unit. Null when the registry lacks the decimals.
+ */
+export function tickPriceLabel(pool: string | undefined, tick: number | undefined): { price: string; unit: string } | null {
+  if (tick === undefined) return null
+  const [t0, t1] = poolTokens(pool)
+  const d0 = decimalsOf(t0)
+  const d1 = decimalsOf(t1)
+  if (d0 === undefined || d1 === undefined) return null
+  const p = Math.pow(1.0001, tick) * Math.pow(10, d0 - d1)
+  const v = t0 === 'USDC' ? 1 / p : p
+  const digits = v >= 1000 || !(v > 0) ? 0 : Math.max(0, 3 - Math.floor(Math.log10(v)))
+  return { price: price(v, digits), unit: t0 === 'USDC' ? `USDC per ${t1}` : `${t1} per ${t0}` }
+}
+
 function price(n: number, digits: number): string {
   if (!Number.isFinite(n) || n <= 0) return '—'
   return n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })

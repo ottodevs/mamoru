@@ -1,10 +1,13 @@
 import { describe, expect, test } from 'bun:test'
-import { dashboardV23, V23_POOLS, V23_SAVINGS_USD } from '../../src/web/fixtures/money.ts'
+import { dashboardV23, v23PlanOps, V23_POOLS, V23_SAVINGS_USD } from '../../src/web/fixtures/money.ts'
+import { activePlan } from '../../src/web/lib/plan.ts'
 import { wholeMoney } from '../../src/web/lib/money.ts'
-import { positionDescription, Working } from '../../src/web/routes/home.tsx'
+import { PositionSheet, positionFacts, venueLine } from '../../src/web/components/position-sheet.tsx'
+import { IdleNote, positionDescription, rowApr, Working } from '../../src/web/routes/home.tsx'
+import type { ApyView, PoolsResponse } from '@mamoru/domain'
 import { render } from './render.ts'
 
-// otto/mamoru#469: Working capital v2, prototype v23 (30 Nov), on the prototype's own account.
+// otto/mamoru#469: Working capital v2, prototype v23 (30 Nov), on the prototype's own account; #486: mockup v32.
 
 const NOW = Date.parse('2026-11-29T13:50:00.000Z')
 const v23 = () => {
@@ -15,21 +18,26 @@ const v23 = () => {
 const rowsOf = (html: string) => html.split('data-testid="position"').slice(1)
 
 describe('Working capital v2 (v23)', () => {
-  test('columns POSITION · AMOUNT · SHARE · APR · 30D · EARNED; no Current rate, Monthly rate, Your mix or position count', () => {
+  test('columns POSITION · AMOUNT · SHARE · APR 30D/24H switch · EARNED; no Current rate, Monthly rate, Your mix or position count', () => {
     const { w, s } = v23()
-    const { text } = render(<Working f={w} s={s} onStop={null} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} />)
-    expect(text).toContain('Position Amount Share APR · 30d Earned')
+    const { text, html } = render(<Working f={w} s={s} onStop={null} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} />)
+    expect(text).toContain('Position Amount · APR · 30D 24H Share APR · 30D 24H Earned')
+    expect(html).toContain('aria-pressed="true">APR · 30D</button>')
+    expect(html).toContain('aria-pressed="false">24H</button>')
     for (const gone of ['Current rate', 'Monthly rate', 'Your mix', 'positions', 'target ']) expect(text).not.toContain(gone)
   })
-  test('each row: bucket, plain description and the venue link; largest first; the vault never by its product name', () => {
+  test('each row: bucket, plain description and the venue line, a chevron, opens its sheet; largest first; "USDC vault"', () => {
     const { w, s } = v23()
     const { html } = render(<Working f={w} s={s} onStop={null} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} />)
     const rows = rowsOf(html).map((r) => r.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '))
-    expect(rows[0]).toContain('Stable USDC lending Morpho · Base ↗')
-    expect(rows[1]).toContain('Balanced WETH / USDC pool Uniswap · Base ↗')
-    expect(rows[2]).toContain('Growth WMON / USDC pool Uniswap · Monad ↗')
+    expect(rows[0]).toContain('About USDC vault Stable USDC vault Morpho · Base')
+    expect(rows[1]).toContain('Balanced WETH / USDC pool Uniswap v3 · 0.30% · Base')
+    expect(rows[2]).toContain('Growth WMON / USDC pool Uniswap v3 · 0.30% · Monad')
+    for (const r of rows) expect(r).toContain('›')
+    expect(html.match(/data-testid="position-open"/g)?.length).toBe(3)
     expect(html).not.toContain('Gauntlet USDC Prime')
-    expect(positionDescription(w.positions[0]!)).toBe('USDC lending')
+    expect(html).not.toContain('class="wc-link"')
+    expect(positionDescription(w.positions[0]!)).toBe('USDC vault')
   })
   test('amount, token split USDC first, savings as a pill in the vault row, own APR and Earned', () => {
     const { w, s } = v23()
@@ -61,10 +69,83 @@ describe('Working capital v2 (v23)', () => {
     const { text } = render(<Working f={w} s={s} onStop={null} pools={V23_POOLS.slice(0, 2)} />)
     expect(text).toContain('Not measured yet on this network.')
   })
-  test('the toggle reads HIDE − / SHOW +, not a chevron', () => {
+  test('the toggle reads HIDE − / SHOW +', () => {
     const { w, s } = v23()
     const { html } = render(<Working f={w} s={s} onStop={null} />)
     expect(html).toContain('<span class="panel-toggle" aria-hidden="true">Hide −</span>')
-    expect(html).not.toContain('class="chev')
+  })
+  test('the APR column: 30D is the owner\'s own (or the pool\'s in the first 30 days), 24H the pool\'s last day', () => {
+    const earn = { pool: 'p', earnedUsd: 1, aprPct: 21.4 }
+    expect(rowApr('30d', earn, 40, 24, true)).toBe(21.4)
+    expect(rowApr('30d', { ...earn, aprPct: null }, 40, 24, true)).toBe(40)
+    expect(rowApr('30d', undefined, 40, 24, true)).toBeNull()
+    expect(rowApr('24h', earn, 40, 24, true)).toBe(24)
+    expect(rowApr('24h', undefined, null, null, true)).toBeNull()
+  })
+  test('the plan (8.2) sits under the status line, before the notes and the rows', () => {
+    const { f, w, s } = v23()
+    const plan = activePlan(v23PlanOps('running', NOW), undefined, NOW)
+    const { html } = render(<Working f={w} s={s} onStop={null} transfers={f.money!.inFlight} plan={plan} />)
+    const at = html.indexOf('data-testid="action-plan"')
+    expect(at).toBeGreaterThan(html.indexOf('data-testid="progress"'))
+    expect(at).toBeLessThan(html.indexOf('data-testid="wc-note"'))
+  })
+})
+
+describe('Idle note (otto/mamoru#486)', () => {
+  test('under the rows: the idle sum and, on an account with Monad, the 2 MON gas reserve; no Idle capital section', () => {
+    const { w, s } = v23()
+    const { text, html } = render(<Working f={w} s={s} onStop={null} monad />)
+    expect(text).toContain('Idle 2.40 USDC waits for the next move. Not a gas reserve: on Monad your account keeps 2 MON apart for gas, and Mamoru refills it.')
+    expect(html.indexOf('data-testid="idle-note"')).toBeGreaterThan(html.lastIndexOf('data-testid="position"'))
+    expect(text).not.toContain('Idle capital')
+    expect(render(<IdleNote s={s} />).text).toBe('Idle 2.40 USDC waits for the next move.')
+    expect(render(<IdleNote s={{ ...s, idle: 0n, idleTokens: [] }} monad />).html).toBe('')
+  })
+})
+
+describe('the pool sheet (otto/mamoru#486)', () => {
+  const NOW_ISO = new Date(NOW).toISOString()
+  const apy: ApyView = { pool: 'plan', currentPct: 20, currentWindow: '24h', currentSource: 's', monthlyPct: 22, monthlySource: 's', asOf: NOW_ISO, byPool: [
+    { pool: 'pool:WETH/USDC/3000', weight: 1000, currentPct: 24, monthlyPct: 21.4 },
+    { pool: 'vault:gtUSDCp', weight: 0, currentPct: 5.1, monthlyPct: 5.6 },
+  ] }
+  const tvl = (name: string, value: string) => ({ pool: { name }, balances: { value: { value } } }) as unknown as PoolsResponse['pools'][number]
+  const pools = { chainId: 8453, pools: [tvl('pool:WETH/USDC/3000', '38900000000000')], syncedAt: NOW_ISO } as PoolsResponse
+  const base = { bucket: 'Balanced', chain: { chainId: 8453, name: 'Base', explorer: { host: 'basescan.org', name: 'Basescan' }, usdc: '0x', native: 'ETH' }, chainName: 'Base', known: true, address: '0x1', sharePct: 33.4, savingsUsd: 0 }
+  test('a pool: venue and fee, chain, range and price now, pool APR 30d / 24h, TVL, earned', () => {
+    const { w } = v23()
+    const p = w.positions.find((x) => x.pool === 'pool:WETH/USDC/3000')!
+    const facts = positionFacts({ ...base, p, desc: 'WETH / USDC pool', earn: { pool: p.pool, earnedUsd: 17.9, aprPct: 21.4 } }, apy, pools)
+    expect(facts.map((f) => f[0])).toEqual(['Venue', 'Chain', 'Range', 'Price now', 'Pool APR · 30d', 'Pool APR · 24h', 'Pool TVL', 'Earned for you'])
+    expect(Object.fromEntries(facts)).toMatchObject({ Venue: 'Uniswap v3 · fee 0.30%', Chain: 'Base', 'Price now': '2,520 · in range', 'Pool APR · 30d': '21.4%', 'Pool APR · 24h': '24.0%', 'Pool TVL': '38.9M', 'Earned for you': '+17.90 USDC' })
+    expect(venueLine(p, 'Base')).toBe('Uniswap v3 · 0.30% · Base')
+  })
+  test('what is not read is left out, never 0: no ticks, no TVL row, a 1 h source, a pool on another chain', () => {
+    const { w } = v23()
+    const p = { ...w.positions.find((x) => x.pool === 'pool:WETH/USDC/3000')!, range: undefined, chainId: 143 }
+    const facts = Object.fromEntries(positionFacts({ ...base, p, desc: 'x', earn: null }, { ...apy, currentWindow: '1h' }, pools))
+    expect(Object.keys(facts)).toEqual(['Venue', 'Chain', 'Pool APR · 30d'])
+  })
+  test('a vault: its label as venue, APY 30d / 24h, share, earned and savings inside; no size (not read)', () => {
+    const { w } = v23()
+    const p = w.positions.find((x) => x.vault)!
+    const facts = positionFacts({ ...base, bucket: 'Stable', p, desc: 'USDC vault', sharePct: 51.1, earn: { pool: p.pool, earnedUsd: 4.12, aprPct: 5.6 }, savingsUsd: 6.38 }, apy, pools)
+    expect(facts).toEqual([
+      ['Venue', 'Morpho · Gauntlet USDC Prime'],
+      ['Chain', 'Base'],
+      ['Vault APY · 30d', '5.6%'],
+      ['Vault APY · 24h', '5.1%'],
+      ['Your share of the account', '51%'],
+      ['Earned for you', '+4.12 USDC'],
+      ['Savings inside', '6.38 USDC'],
+    ])
+  })
+  test('the sheet links the explorer only on a chain this app knows', () => {
+    const { w } = v23()
+    const p = w.positions.find((x) => x.pool === 'pool:WETH/USDC/3000')!
+    const info = { ...base, p, desc: 'WETH / USDC pool', earn: null }
+    expect(render(<PositionSheet info={info} onClose={() => {}} />).html).toContain('href="https://basescan.org/address/0x1"')
+    expect(render(<PositionSheet info={{ ...info, known: false }} onClose={() => {}} />).html).not.toContain('href=')
   })
 })

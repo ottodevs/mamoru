@@ -39,7 +39,7 @@ const monadFunding: FundingView = {
     },
   ],
 }
-const ops: OpView[] = [{ opId: 'eng-m1-enter_mint', kind: 'enter', state: 'confirmed', pool: 'pool:WMON/USDC/3000', txHash: `0x${'5'.repeat(64)}`, updatedAt: '2026-10-23T06:00:00.000Z' }]
+const ops: OpView[] = [{ opId: 'eng-m1-enter_mint', kind: 'enter', state: 'confirmed', pool: 'pool:WMON/USDC/3000', txHash: `0x${'5'.repeat(64)}`, updatedAt: new Date(Date.now() - 3_600_000).toISOString() }] // inside History's last 7 days (otto/mamoru#486)
 
 function client(session: SessionView) {
   const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
@@ -73,16 +73,14 @@ describe('Monad sleeve on Home', () => {
     expect(text).toContain('WMON / USDC pool')
     expect(text).toContain('682.14 WMON')
     expect(text).toContain('Opened USDC/WMON position')
-    expect(html).toContain(`https://monadscan.com/address/${address('pool:WMON/USDC/3000', monadRegistry)}`)
-    expect(html).toContain(`https://monadscan.com/tx/0x${'5'.repeat(64)}`)
     expect(html).not.toContain('basescan.org')
   })
 
   test('each position names its chain beside the venue (otto/mamoru#201: no switch, the chain is a position detail)', () => {
     const monad = render(wrap(<ChainProvider chainId={143}><Working f={monadFunding} s={split(monadFunding, null)} onStop={null} /></ChainProvider>)).text
-    expect(monad).toContain('Uniswap · Monad')
+    expect(monad).toContain('Uniswap v3 · 0.30% · Monad')
     const base = render(wrap(<Working f={monadFunding} s={split(monadFunding, null)} onStop={null} />)).text
-    expect(base).toContain('Uniswap · Base')
+    expect(base).toContain('Uniswap v3 · 0.30% · Base')
   })
 })
 

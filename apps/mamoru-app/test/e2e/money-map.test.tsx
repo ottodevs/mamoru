@@ -6,7 +6,7 @@ import { moneyTotal, split, wholeMoney } from '../../src/web/lib/money.ts'
 import { clockTime } from '../../src/web/lib/time.ts'
 import { hasMoney } from '../../src/web/routes/add-money.tsx'
 import { poolAddress } from '../../src/web/lib/positions.ts'
-import { Balance, Idle, rangeHoldCopy, Working } from '../../src/web/routes/home.tsx'
+import { Balance, IdleNote, rangeHoldCopy, Working } from '../../src/web/routes/home.tsx'
 import { render } from './render.ts'
 
 // otto/mamoru#269: Home shows the whole money. Rowan's 2.075638 USDC crossed Base to Monad by CCTP; Home showed 11.70
@@ -69,7 +69,7 @@ describe('Working lists the largest position first; no money map card', () => {
     const rows = rowsOf(render(<Working f={w} s={s} onStop={null} />).html)
     expect(rows.length).toBe(3)
     // otto/mamoru#469 (v23): plain descriptions, never the vault's product name.
-    expect(rows[0]).toContain('USDC lending')
+    expect(rows[0]).toContain('USDC vault')
     expect(rows[0]).not.toContain('Gauntlet USDC Prime')
     expect(rows[1]).toContain('WETH / USDC pool')
     expect(rows[2]).toContain('WMON / USDC pool')
@@ -164,15 +164,13 @@ describe('Working + Idle + in flight = Total balance', () => {
     })
   }
 
-  test('minted: Idle is 3.18 with Base 1.10 and Monad 2.07; the position is tagged Base', () => {
+  test('minted: Idle is 3.18 (Base 1.10 and Monad 2.07) in one note; the position is tagged Base', () => {
     const f = rowanFunding('minted', NOW)
     const { f: w, s } = wholeMoney(f)
-    const idle = render(<Idle f={w} s={s} />).text
-    expect(idle).toContain('3.18 USDC')
-    // otto/mamoru#471: one row per network; the Base engine's reason is never said of Monad's money.
-    expect(idle).toContain('Base · 1.10 USDC waiting to be placed Monad · 2.07 USDC')
-    expect(idle).not.toContain('Monad · 2.07 USDC waiting')
-    expect(render(<Working f={w} s={s} onStop={null} />).text).toContain('Uniswap · Base')
+    // otto/mamoru#486: idle money is one note under Working capital, every chain together.
+    const idle = render(<IdleNote s={s} monad />).text
+    expect(idle).toContain('Idle 3.18 USDC waits for the next move.')
+    expect(render(<Working f={w} s={s} onStop={null} />).text).toContain('Uniswap v3 · 0.01% · Base')
   })
 
   test('a position on Monad is listed under Working and tagged Monad', () => {
@@ -184,8 +182,8 @@ describe('Working + Idle + in flight = Total balance', () => {
     const { f: w, s } = wholeMoney(f)
     expect(s.working).toBe(12_600_000n)
     const text = render(<Working f={w} s={s} onStop={null} />).text
-    expect(text).toContain('Uniswap · Monad')
-    expect(text).toContain('Uniswap · Base')
+    expect(text).toContain('Uniswap v3 · 0.30% · Monad')
+    expect(text).toContain('· Base')
   })
 
   test('an old operator keeps its own view', () => {
@@ -209,9 +207,9 @@ describe('operator version skew and odd rows', () => {
     expect(s.working + s.idle).toBe(ROWAN_TOTAL)
     const working = render(<Working f={w} s={s} onStop={null} />)
     expect(working.text).toContain('chain 42161')
-    // Only Base's position links to a pool; the unknown chain's gets none (never Basescan for it).
-    expect(working.html.match(/<a class="wc-link"/g)?.length).toBe(1)
-    expect(render(<Idle f={w} s={s} />).text).toContain('Base · 1.10 USDC waiting to be placed chain 42161 · 0.07 USDC left over, under the 0.10 USDC minimum')
+    // otto/mamoru#486: the rows carry no explorer link (the sheet does, and only for a known chain: position-sheet test).
+    expect(working.html).not.toContain('basescan.org')
+    expect(render(<IdleNote s={s} />).text).toContain('Idle 1.18 USDC waits for the next move.')
   })
 
   test('minted but not yet read on Monad, or a failed transfer: counted once, never twice', () => {
@@ -221,13 +219,13 @@ describe('operator version skew and odd rows', () => {
 })
 
 describe('only one place per amount; positions only on Monad', () => {
-  test('Monad idle shows once in the Idle breakdown, not in Working', () => {
+  test('Monad idle is counted once, in the idle note, not in a position row', () => {
     const f = rowanFunding('minted', NOW)
     const { f: w, s } = wholeMoney(f)
-    const idle = render(<Idle f={w} s={s} />).text
-    const working = render(<Working f={w} s={s} onStop={null} />).text
-    expect(idle.match(/Monad · 2\.07/g)?.length).toBe(1)
-    expect(working).not.toContain('2.07')
+    const working = render(<Working f={w} s={s} onStop={null} />)
+    expect(working.text).toContain('Idle 3.18 USDC')
+    const rows = working.html.split('data-testid="position"').slice(1).join('')
+    expect(rows).not.toContain('2.07')
   })
 
   test('the only position is on Monad: Working lists it, Stop is offered, the invariant holds', () => {
@@ -237,9 +235,10 @@ describe('only one place per amount; positions only on Monad', () => {
     expect(s.working).toBe(10_600_000n)
     expect(s.working + s.idle + counted(f)).toBe(ROWAN_TOTAL)
     const { text, html } = render(<Working f={w} s={s} onStop={() => {}} />)
-    expect(text).toContain('Uniswap · Monad')
+    expect(text).toContain('Uniswap v3 · 0.30% · Monad')
     expect(text).toContain('Stop allocation')
-    expect(html).toContain('https://monadscan.com/address/')
+    // otto/mamoru#486: the explorer link is in the row's sheet; the row names Monad and never Basescan.
+    expect(html).not.toContain('basescan.org')
   })
 
   test('two positions with the same tokenId on two chains both render', () => {
@@ -330,10 +329,11 @@ describe('review round 2', () => {
     base.totalUsdc = '0'
     const g: FundingView = { ...f, usdc: '0', idle: [] }
     const { f: w, s } = wholeMoney(g)
-    const text = render(<Idle f={w} s={s} home={split(g, null)} />).text
+    const text = render(<IdleNote s={s} monad />).text
     expect(text).not.toContain('waiting to be placed')
     expect(text).not.toContain('being placed')
-    expect(text).toContain('2.07 USDC')
+    expect(text).toContain('Idle 2.07 USDC')
+    expect(text).toContain('on Monad your account keeps 2 MON apart for gas')
   })
 })
 

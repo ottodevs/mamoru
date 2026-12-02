@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { rowanAfterMove, ROWAN_BASE_SAFE, ROWAN_MONAD_SAFE_REAL } from '../../src/web/fixtures/rowan-after.ts'
 import { rowanToday } from '../../src/web/fixtures/money.ts'
-import { moneyTotal, split, wholeMoney } from '../../src/web/lib/money.ts'
-import { Idle, Working } from '../../src/web/routes/home.tsx'
+import { moneyTotal, wholeMoney } from '../../src/web/lib/money.ts'
+import { IdleNote, Working } from '../../src/web/routes/home.tsx'
 import { render } from './render.ts'
 
 // Ot, 5 Nov: Working capital and Idle capital on an account with Base and Monad look as they did before otto/mamoru#265:
@@ -11,7 +11,7 @@ import { render } from './render.ts'
 const NOW = Date.parse('2026-11-01T11:43:00.000Z')
 const views = (f: ReturnType<typeof rowanAfterMove>) => {
   const { f: w, s } = wholeMoney(f)
-  return { working: render(<Working f={w} s={s} onStop={null} />), idle: render(<Idle f={w} s={s} home={split(f, null)} />) }
+  return { working: render(<Working f={w} s={s} onStop={null} />), idle: render(<IdleNote s={s} monad />) }
 }
 
 describe('Rowan after the move', () => {
@@ -24,7 +24,7 @@ describe('Rowan after the move', () => {
     expect(working.text).not.toContain('Your mix')
   })
 
-  test('Idle: one line, no row per chain, no Safe, no explorer link, no reason sentence', () => {
+  test('Idle (otto/mamoru#486): one note, no row per chain, no Safe, no explorer link, no reason sentence', () => {
     const { idle } = views(rowanAfterMove(NOW))
     expect(idle.html).not.toContain('data-testid="idle-chain"')
     expect(idle.html).not.toContain('data-testid="safe-ref"')

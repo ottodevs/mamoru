@@ -1,4 +1,4 @@
-import type { ApyView, FundingView, WorkedView, Hex0x, MoneyInFlight, OpView, OverCap, PriceDivergenceWarning, WithdrawAsset } from '@mamoru/domain'
+import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFlight, OpView, OverCap, PriceDivergenceWarning, WithdrawAsset } from '@mamoru/domain'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
@@ -7,6 +7,7 @@ import { AssetPicker } from '../components/asset-picker.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
 import { TokenMark } from '../components/token-mark.tsx'
+import { PositionSheet, venueLine, type PositionInfo } from '../components/position-sheet.tsx'
 import { InfoPopover, Modal } from '../components/ui.tsx'
 import { AreaChart, dayLabel } from '../components/charts.tsx'
 import { TopNav } from '../components/nav.tsx'
@@ -108,11 +109,22 @@ export const homeCopy = {
   colAmount: 'Amount',
   colShare: 'Share',
   colApr: 'APR · 30d',
+  // otto/mamoru#486 (v32): the APR column's head is a switch between the 30-day average and the last 24 h.
+  aprSwitch: 'APR',
+  apr30: '30D',
+  apr24: '24H',
+  aprCol: (w: '30d' | '24h') => (w === '30d' ? 'APR · 30d' : 'APR · 24h'),
+  aprSwitchLabel: 'APR window',
+  aboutPosition: (desc: string) => `About ${desc}`,
+  // otto/mamoru#486 (v32): idle money is no longer a section, a note under Working capital.
+  idleNote: (amount: string) => `Idle ${amount} USDC`,
+  idleWaits: ' waits for the next move.',
+  idleMonad: ' Not a gas reserve: on Monad your account keeps 2 MON apart for gas, and Mamoru refills it.',
   colEarned: 'Earned',
   notMeasured: 'Not measured yet on this network.',
   target: (pct: number) => (pct === 0 ? 'target 0%, closing' : `target ${pct}%`),
-  // otto/mamoru#210: a row of USDC supplied to a lending vault.
-  lending: 'USDC lending',
+  // otto/mamoru#210: a row of USDC supplied to a lending vault; "USDC vault" since otto/mamoru#486 (v32).
+  lending: 'USDC vault',
   // otto/mamoru#297: next to the range gauge; the dust, cost and cooldown holds below keep their own, truer lines.
   paused: 'Temporarily out of range. Mamoru will put it back to work soon.',
   // otto/mamoru#238: no promise about what the engine will do while it cannot be reached.
@@ -153,6 +165,9 @@ export const homeCopy = {
   colTx: 'Tx',
   download: 'Download',
   showMore: 'Show more ↓',
+  // otto/mamoru#486 (v32): History lists the last 7 days, then SEE MORE.
+  lastWeek: 'Last 7 days',
+  seeMore: 'See more',
   notRunning: 'Mamoru is not running on this money yet.',
   armFirst: 'Approve once. Mamoru starts when your money lands.',
   stopBody: 'Mamoru closes every position and swaps back to USDC. Your USDC stays in your account.',
@@ -376,12 +391,7 @@ function bySize(rows: PositionRate[]): number[] {
     })
 }
 
-/** otto/mamoru#469 (v23): the venue's short name for the row's link: "Morpho" for a vault, "Uniswap" for a pool. */
-function venueName(p: FundingView['positions'][number]): string {
-  return p.vault ? (p.vault.label.split(' · ')[0] ?? p.vault.label) : 'Uniswap'
-}
-
-/** otto/mamoru#469 (v23): the plain description of a row, never the vault's product name: "USDC lending", "WETH / USDC pool". */
+/** otto/mamoru#469 (v23): the plain description of a row, never the vault's product name: "USDC vault" (#486), "WETH / USDC pool". */
 export function positionDescription(p: FundingView['positions'][number]): string {
   return p.vault ? homeCopy.lending : `${poolTokens(p.pool, p.amounts).join(' / ')} pool`
 }
@@ -389,7 +399,20 @@ export function positionDescription(p: FundingView['positions'][number]): string
 /** A percentage with one decimal ("49.8%"), n/a without a figure. */
 const pct1 = (v: number | null | undefined) => (v === null || v === undefined ? homeCopy.na : `${v.toFixed(1)}%`)
 
-function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = false, savingsUsd = 0, planAprPct = null }: { p: FundingView['positions'][number] & { chainId?: number }; r: PositionRate; i: number; readFromChain?: boolean; hold?: string; /** The pool's earnings; null: none measured; undefined: not shown on this row. */ earn?: VsIdleView['pools'][number] | null; loaded?: boolean; savingsUsd?: number; /** otto/mamoru#481: the pool's own 30-day rate, shown in the account's first 30 days when its own APR is not measured yet. */ planAprPct?: number | null }) {
+/** otto/mamoru#486: the window of the APR column, switched from its head (30-day avg / last 24 h). */
+export type AprWindow = '30d' | '24h'
+
+/**
+ * otto/mamoru#486: the APR a row shows. 30D is the owner's own net APR of that pool (otto/mamoru#380), or the pool's
+ * 30-day rate in the account's first 30 days (#481). 24H is the pool's own last-day rate (/api/apy): the owner's
+ * per-pool 24 h figure is not read (collect events carry no pool), so the column says the pool's.
+ */
+export function rowApr(window: AprWindow, earn: VsIdleView['pools'][number] | null | undefined, planAprPct: number | null, pool24hPct: number | null, loaded: boolean): number | null {
+  if (window === '24h') return pool24hPct
+  return earn === undefined && loaded ? null : (earn?.aprPct ?? planAprPct ?? null)
+}
+
+function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = false, savingsUsd = 0, planAprPct = null, pool24hPct = null, aprWindow = '30d', onOpen }: { p: FundingView['positions'][number] & { chainId?: number }; r: PositionRate; i: number; readFromChain?: boolean; hold?: string; /** The pool's earnings; null: none measured; undefined: not shown on this row. */ earn?: VsIdleView['pools'][number] | null; loaded?: boolean; savingsUsd?: number; /** otto/mamoru#481: the pool's own 30-day rate, shown in the account's first 30 days when its own APR is not measured yet. */ planAprPct?: number | null; /** otto/mamoru#486: the pool's own last-day rate, for the 24H switch. */ pool24hPct?: number | null; aprWindow?: AprWindow; /** otto/mamoru#486: opens the pool's sheet. */ onOpen?: (info: PositionInfo) => void }) {
   // Pools show their token split under the amount, USDC first (v23: "182.40 USDC · 0.0571 WETH"); a vault shows its savings there.
   const legs = p.vault ? [] : positionAmounts(p).filter((l) => l.amount !== '0').sort((a, b) => (a.token === 'USDC' ? -1 : b.token === 'USDC' ? 1 : 0))
   // otto/mamoru#210: USDC supplied to a lending vault: one token, the vault as venue, always earning.
@@ -400,13 +423,14 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
   const chain = p.chainId === undefined ? sleeve : sleeveChain(p.chainId)
   const known = p.chainId === undefined || knownChain(p.chainId)
   const chainName = known ? chain.name : chainLabel(p.chainId!)
-  const venue = venueName(p)
   const tokens = p.vault ? ['USDC'] : poolTokens(p.pool, p.amounts)
   const desc = positionDescription(p)
   // otto/mamoru#216: against a target, the share is of the whole account (the target's own base); otherwise of working capital.
   // otto/mamoru#469: the vault's value holds its savings, so the share counts them; the target itself is not shown (v23).
   const share = r.targetPct !== null && r.accountPct !== null ? r.accountPct : r.sharePct
-  const apr = earn === undefined && loaded ? null : (earn?.aprPct ?? planAprPct ?? null)
+  const apr = rowApr(aprWindow, earn, planAprPct, pool24hPct, loaded)
+  // 30D waits for the owner's figures (vs-idle); 24H is the pool's and needs no wait.
+  const aprBlank = aprWindow === '30d' && earn === undefined && loaded
   const marks = (size: number) => (
     <span className="wc-marks" aria-hidden="true">
       {tokens.map((t, k) => (
@@ -416,44 +440,29 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
       ))}
     </span>
   )
-  const link = (
-    <>
-      {addr && known ? (
-        <a className="wc-link" href={explorerAddress(chain, addr)} target="_blank" rel="noreferrer">
-          {venue} · <span data-testid="position-chain">{chainName}</span>
-        </a>
-      ) : (
-        <span className="wc-link">
-          {venue} · <span data-testid="position-chain">{chainName}</span>
-        </span>
-      )}{' '}
-      <span aria-hidden="true">↗</span>
-    </>
-  )
   const savings = savingsUsd > 0 ? (
     <span className="wc-savings" data-testid="position-savings">
       +{savingsUsd.toFixed(2)}
       <span className="wc-savings-unit"> USDC</span> <i>savings</i>
     </span>
   ) : null
+  const open = () => onOpen?.({ p, bucket: r.bucket, desc, chain, chainName, known, address: addr, sharePct: share, earn, savingsUsd })
   return (
-    <li data-testid="position" className="wc-row" style={{ ['--i' as string]: i }}>
+    <li data-testid="position" className={`wc-row${onOpen ? ' wc-row-open' : ''}`} style={{ ['--i' as string]: i }}>
+      {/* otto/mamoru#486: the whole row opens the pool's sheet; the button carries it for keyboard and screen readers. */}
+      {onOpen ? (
+        <button type="button" className="wc-open" onClick={open} aria-haspopup="dialog" data-testid="position-open">
+          <span className="sr-only">{homeCopy.aboutPosition(desc)}</span>
+        </button>
+      ) : null}
       <span className="wc-pos">
         {marks(34)}
         <span className="wc-name">
-          <span className="wc-kicker">
-            {r.bucket}
-            {/* Mobile (v23): the detail lives behind the (i); the line and its link are desktop only. */}
-            <span className="wc-info">
-              <InfoPopover label={`About ${r.bucket}`}>
-                <span className="wc-info-body">
-                  {r.bucket} · {desc} · {link}
-                </span>
-              </InfoPopover>
-            </span>
-          </span>
+          <span className="wc-kicker">{r.bucket}</span>
           <span className="wc-desc">{desc}</span>
-          <span className="wc-venue">{link}</span>
+          <span className="wc-venue">
+            {venueLine(p, chainName)}
+          </span>
         </span>
       </span>
       <span className="wc-amount">
@@ -476,7 +485,7 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
         {savings}
         {/* Mobile (v23): the row's own APR under the amount. */}
         <span className={`wc-apr-m${apr === null ? ' text-stone' : ''}`} data-testid="position-apr-compact">
-          <span className="sr-only">{homeCopy.colApr} </span>
+          <span className="sr-only">{homeCopy.aprCol(aprWindow)} </span>
           <b>{pct1(apr)}</b> <span aria-hidden="true">APR</span>
         </span>
       </span>
@@ -486,12 +495,15 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
       </span>
       {/* otto/mamoru#380: APR 30d and Earned are the owner's own, net of the fee; no measure says n/a and why. */}
       <span className={`wc-rate wc-num${apr === null ? ' text-stone' : ''}`} data-testid="position-apr">
-        <span className="sr-only">{homeCopy.colApr} </span>
-        {earn === undefined && loaded ? '' : pct1(apr)}
+        <span className="sr-only">{homeCopy.aprCol(aprWindow)} </span>
+        {aprBlank ? '' : pct1(apr)}
       </span>
       <span className={`wc-rate wc-num${earn ? ' wc-earned' : ' text-stone'}`} data-testid="position-earned">
         <span className="sr-only">{homeCopy.colEarned} </span>
         {earn === undefined && loaded ? '' : earn ? `${earn.earnedUsd >= 0 ? '+' : ''}${earn.earnedUsd.toFixed(2)}` : homeCopy.na}
+      </span>
+      <span className="wc-chev" aria-hidden="true">
+        ›
       </span>
       {loaded && earn === null ? (
         <span className="wc-why" data-testid="position-not-measured">
@@ -523,7 +535,7 @@ function holdsApply(p: { chainId?: number }, homeChain: number): boolean {
  * Notices that need the owner's signature are never passed here: they are the "Needs your signature" band above
  * everything (otto/mamoru#470, SignBanner).
  */
-export function Working({ f, s, apy, price = null, onStop, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null }: { /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStop: (() => void) | null; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
+export function Working({ f, s, apy, price = null, onStop, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null, poolReads, monad = false }: { /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; /** otto/mamoru#486: the public pool reads (/api/pools), for a pool's TVL in its sheet. */ poolReads?: PoolsResponse; /** The account has a Monad sleeve: the idle note says where its gas reserve is. */ monad?: boolean; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStop: (() => void) | null; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
   const n = f.positions.length
   const homeChain = useChain().chainId
   // otto/mamoru#216: targets are shares of the whole account, sleeves on other chains included; while their value is
@@ -536,6 +548,19 @@ export function Working({ f, s, apy, price = null, onStop, onStart = null, other
   const line = plan?.line ?? progressLine(f.progress) ?? engineLine(f)
   const bridge = f.progress?.bridge
   const order = bySize(rows)
+  // otto/mamoru#486: the APR column's window, and the row whose sheet is open.
+  const [aprWindow, setAprWindow] = useState<AprWindow>('30d')
+  const [sheet, setSheet] = useState<PositionInfo | null>(null)
+  const pool24 = (pool: string) => (apy?.currentWindow === '24h' ? (apy.byPool?.find((b) => b.pool === pool)?.currentPct ?? null) : null)
+  const aprSwitch = (
+    <span className="wc-sw" role="group" aria-label={homeCopy.aprSwitchLabel} data-testid="apr-switch">
+      {(['30d', '24h'] as const).map((w) => (
+        <button key={w} type="button" className={aprWindow === w ? 'on' : undefined} aria-pressed={aprWindow === w} onClick={() => setAprWindow(w)}>
+          {w === '30d' ? `${homeCopy.aprSwitch} · ${homeCopy.apr30}` : homeCopy.apr24}
+        </button>
+      ))}
+    </span>
+  )
   const allNotes: ReactNode[] = [
     ...transfers.map((t) => (
       <div key={`t:${t.id}`} className="wc-note" data-testid="wc-note">
@@ -583,12 +608,26 @@ export function Working({ f, s, apy, price = null, onStop, onStart = null, other
         <p className="m-0 pt-3 text-[0.95rem] text-stone">{homeCopy.nothingPlaced}</p>
       ) : (
         <>
-          <div className="wc-row wc-cols" aria-hidden="true">
-            <span className="wc-pos">{homeCopy.colPosition}</span>
-            <span className="wc-amount">{homeCopy.colAmount}</span>
-            <span className="wc-share">{homeCopy.colShare}</span>
-            <span className="wc-rate">{homeCopy.colApr}</span>
-            <span className="wc-rate">{homeCopy.colEarned}</span>
+          <div className="wc-row wc-cols">
+            <span className="wc-pos" aria-hidden="true">
+              {homeCopy.colPosition}
+            </span>
+            <span className="wc-amount">
+              <span aria-hidden="true">{homeCopy.colAmount}</span>
+              {/* Mobile (v32): the switch sits beside AMOUNT, the only other head. */}
+              <span className="wc-sw-m">
+                <span aria-hidden="true"> · </span>
+                {aprSwitch}
+              </span>
+            </span>
+            <span className="wc-share" aria-hidden="true">
+              {homeCopy.colShare}
+            </span>
+            <span className="wc-rate wc-sw-d">{aprSwitch}</span>
+            <span className="wc-rate" aria-hidden="true">
+              {homeCopy.colEarned}
+            </span>
+            <span className="wc-chev" aria-hidden="true" />
           </div>
           <ul className="wc-list m-0 list-none p-0">
             {/* Ot, 5 Nov: one list, largest first; each row names its own chain, no header per chain. */}
@@ -600,11 +639,12 @@ export function Working({ f, s, apy, price = null, onStop, onStart = null, other
               const savings = rows[k]!.bucket === 'Stable' && p.vault && savingsUsd > 0 && first ? savingsUsd : 0
               const earn = pools === null ? undefined : first ? (pools.find((x) => x.pool === key) ?? null) : undefined
               const planAprPct = firstDays && earn && earn.aprPct === null ? (apy?.byPool?.find((b) => b.pool === key)?.monthlyPct ?? null) : null
-              return <PositionRow key={`${p.chainId ?? ''}:${p.tokenId}`} p={p} r={rows[k]!} i={i} earn={earn} loaded={pools !== null} savingsUsd={savings} planAprPct={planAprPct} readFromChain={f.source === 'chain'} hold={holdsApply(p, homeChain) ? f.engine?.rangeHolds?.find((h) => h.tokenId === p.tokenId)?.code : undefined} />
+              return <PositionRow key={`${p.chainId ?? ''}:${p.tokenId}`} p={p} r={rows[k]!} i={i} earn={earn} loaded={pools !== null} savingsUsd={savings} planAprPct={planAprPct} pool24hPct={pool24(key)} aprWindow={aprWindow} onOpen={setSheet} readFromChain={f.source === 'chain'} hold={holdsApply(p, homeChain) ? f.engine?.rangeHolds?.find((h) => h.tokenId === p.tokenId)?.code : undefined} />
             })}
           </ul>
         </>
       )}
+      <IdleNote s={s} monad={monad} />
       {onStop || onStart ? (
         <div className="flex justify-end pt-4">
           <button type="button" className={onStop ? 'act stop' : 'act'} onClick={() => (onStop ?? onStart)!()}>
@@ -612,6 +652,7 @@ export function Working({ f, s, apy, price = null, onStop, onStart = null, other
           </button>
         </div>
       ) : null}
+      <PositionSheet info={sheet} apy={apy} pools={poolReads} onClose={() => setSheet(null)} />
     </Fold>
   )
 }
@@ -657,71 +698,21 @@ export function engineLine(f: FundingView): string | null {
 }
 
 /**
- * otto/mamoru#471 (prototype v23): Idle capital folds like before. Closed, the head says the sum; open, one row per network
- * with what is idle there and why. Everything outside a position is counted (USDC and any other token left over).
+ * otto/mamoru#486 (mockup v32): idle money is no longer a section. A note under Working capital says how much waits for
+ * the next move (everything outside a position, every chain, valued in USDC) and, on an account that runs on Monad, that
+ * it is not a gas reserve: the Monad Safe keeps 2 MON apart for gas. Nothing under dust is named.
  */
-type IdleChainRow = { chainId: number | null; name: string; usdc: bigint; tokens: Split['idleTokens']; reason: string }
-
-function idleRows(f: FundingView, s: Split, home: Split, homeChain: number, homeName: string): IdleChainRow[] {
-  const homeReason = idleReason(f, home)
-  // Without the operator's money map there is only the account's own chain.
-  if (!f.money?.chains.length) return [{ chainId: null, name: homeName, usdc: s.idleTokens.find((t) => t.token === 'USDC')?.amount ?? 0n, tokens: s.idleTokens, reason: homeReason }]
-  return f.money.chains.map((c) => {
-    const tokens = c.idle
-      .map((t) => ({ token: t.token, amount: BigInt(t.amount), decimals: t.decimals, valueUsdc: BigInt(t.valueUsdc ?? '0'), unpriced: t.valueUsdc === undefined || undefined }))
-      .filter((t) => t.valueUsdc >= DUST_USDC || t.unpriced)
-    const value = tokens.reduce((a, t) => a + t.valueUsdc, 0n)
-    // Why money is idle is said of the account's own chain, whose engine this view reads. Elsewhere only what the amount
-    // itself says: nothing there, or a remainder under the smallest entry; never the home engine's state.
-    // The home row says its engine's reason only when it holds something itself (review r1 of #471).
-    const empty = value < DUST_USDC && tokens.length === 0
-    const reason = empty ? 'nothing idle' : c.chainId === homeChain ? homeReason : value < MIN_ENTRY_USDC && !tokens.some((t) => t.unpriced) ? 'left over, under the 0.10 USDC minimum' : ''
-    return { chainId: c.chainId, name: chainLabel(c.chainId), usdc: tokens.find((t) => t.token === 'USDC')?.amount ?? 0n, tokens, reason }
-  })
-}
-
-export function Idle({ f, s, home = s }: { f: FundingView; s: Split; /** The account's own (Base) balance: why money is idle is said of it, never of money on another chain. */ home?: Split }) {
-  const chain = useChain()
-  const rows = idleRows(f, s, home, chain.chainId, chain.name)
+export function IdleNote({ s, monad = false }: { s: Split; monad?: boolean }) {
   const unpriced = s.idleTokens.filter((t) => t.unpriced).map((t) => t.token)
+  // An unpriced token is named even when nothing priced is idle: it is money, just not counted yet.
+  if (s.idle < DUST_USDC && !unpriced.length) return null
   return (
-    <Fold
-      testId="idle"
-      labelledBy="idle-title"
-      className="panel-v2 idle-panel"
-      toggle={{ show: homeCopy.showPanel, hide: homeCopy.hidePanel }}
-      head={
-        <>
-          <span className="dash-title" id="idle-title">
-            {homeCopy.idle}
-          </span>
-          <span className="panel-sum idle-sum" data-testid="idle-sum">
-            <TweenUsd raw={s.idle} /> <span className="panel-unit-v2">USDC</span>
-          </span>
-        </>
-      }
-    >
-      <ul className="idle-rows" data-testid="idle-rows">
-        {rows.map((r, i) => (
-          <li key={r.chainId ?? 'home'} style={{ ['--i' as string]: i }} data-testid="idle-row">
-            <span>
-              {r.name} · {usd(r.usdc)} USDC
-              {r.tokens
-                .filter((t) => t.token !== 'USDC')
-                .map((t) => (
-                  <span key={t.token} data-testid="idle-token">
-                    {' · '}
-                    {tokenAmount(String(t.amount), t.token, t.decimals)} {t.token}
-                    {t.unpriced ? ` (${homeCopy.na} USDC)` : ` (${usd(t.valueUsdc)} USDC)`}
-                  </span>
-                ))}
-            </span>
-            {r.reason ? <small data-testid="idle-reason">{r.reason}</small> : null}
-          </li>
-        ))}
-      </ul>
-      {unpriced.length ? <p className="idle-note">{homeCopy.unpricedIdle(unpriced.join(', '))}</p> : null}
-    </Fold>
+    <p className="wc-idle" data-testid="idle-note">
+      <b>{homeCopy.idleNote(usd(s.idle))}</b>
+      {homeCopy.idleWaits}
+      {monad ? homeCopy.idleMonad : null}
+      {unpriced.length ? ` ${homeCopy.unpricedIdle(unpriced.join(', '))}.` : null}
+    </p>
   )
 }
 
@@ -754,13 +745,17 @@ export function historyCsv(rows: readonly HistoryRow[], explorer: (tx: string) =
 }
 
 const HISTORY_PAGE = 8
+/** otto/mamoru#486 (v32): History opens on the last 7 days; SEE MORE adds older rows, HISTORY_PAGE at a time. */
+const HISTORY_WINDOW_MS = 7 * 86_400_000
 
-function LinkMark() {
-  return (
-    <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
-      <path d="M3 7l4-4M3.5 3H7v3.5" />
-    </svg>
-  )
+/**
+ * The rows History lists, in their order: every row of the last 7 days and every row still waiting or needing the owner
+ * (a retry is never hidden behind SEE MORE), then the `older` next ones.
+ */
+export function historyPage<T extends { at: string; tone?: HistoryRow['tone'] }>(rows: readonly T[], older: number, now: number = Date.now()): { page: T[]; more: boolean } {
+  let extra = 0
+  const page = rows.filter((r) => !(Date.parse(r.at) < now - HISTORY_WINDOW_MS) || (r.tone !== undefined && r.tone !== 'done') || extra++ < older)
+  return { page, more: rows.length > page.length }
 }
 
 function DownloadMark() {
@@ -772,9 +767,10 @@ function DownloadMark() {
 }
 
 /**
- * otto/mamoru#471 (prototype v23): History by bucket. Closed: "History · N events". Open: the bucket chips, then the table
- * WHEN · BUCKET · WHAT HAPPENED · USDC · TX (on a phone: tag, date and link, then the sentence and its detail), 8 at a
- * time, and ↓ DOWNLOAD of the account's operations. What each row says is lib/history.ts's (otto/mamoru#472).
+ * otto/mamoru#471 (prototype v23), #486 (mockup v32): History by bucket, open: "History · LAST 7 DAYS", the bucket chips,
+ * then the table WHEN · BUCKET · WHAT HAPPENED · USDC (no TX column: a row opens its detail, which links the transaction),
+ * the last 7 days then SEE MORE, and ↓ DOWNLOAD of the account's operations. One line per operation; what each row says
+ * is lib/history.ts's (otto/mamoru#472).
  */
 export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpView[]; onRetry?: (kind: OpView['kind']) => void; loaded?: boolean; /** otto/mamoru#486: the move shown as a plan in Working capital, left out here until done. */ live?: string | null }) {
   const chain = useChain()
@@ -785,7 +781,7 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
   // otto/mamoru#486 (8.2): a finished move's row opens its steps in place.
   const [stepsOf, setStepsOf] = useState<string | null>(null)
   const [filter, setFilter] = useState<HistoryBucket | 'all'>('all')
-  const [shown, setShown] = useState(HISTORY_PAGE)
+  const [older, setOlder] = useState(0)
   const opened = openId ? rows.find((r) => r.id === openId)?.entry : undefined
   const head = opened ? detailHead(opened) : null
   // #235: an event that lands while the page is open glows once; what the first completed read returned does not.
@@ -804,7 +800,7 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
   const title = (
     <>
       <span className="dash-title">{homeCopy.history}</span>
-      <span className="panel-meta history-count">{plural(rows.length, 'event', 'events')}</span>
+      <span className="panel-meta history-count">{homeCopy.lastWeek}</span>
     </>
   )
   // Nothing to list yet: the same head, with nothing to open.
@@ -817,25 +813,21 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
       </section>
     )
   const listed = filter === 'all' ? rows : rows.filter((r) => r.bucket === filter)
-  const page = listed.slice(0, shown)
+  const { page, more } = historyPage(listed, older, now)
   const download = () => downloadText(`mamoru-history-${new Date().toISOString().slice(0, 10)}.csv`, historyCsv(rows, (tx) => explorerTx(chain, tx)), 'text/csv')
-  const tx = (r: HistoryRow, op: OpView | null) =>
+  // A row that needs the owner again keeps its retry, under the sentence now that the TX column is gone.
+  const retryOf = (op: OpView | null) =>
     op && needsRetry(op) && onRetry ? (
-      <button type="button" className="chipbtn" onClick={() => onRetry(op.kind)}>
+      <button type="button" className="chipbtn hist-retry" onClick={() => onRetry(op.kind)}>
         {homeCopy.retry}
       </button>
-    ) : r.txHash ? (
-      <a className="hist-lk" data-testid="op-tx" href={explorerTx(chain, r.txHash)} target="_blank" rel="noreferrer" title={`View on ${chain.explorer.name}`}>
-        <LinkMark />
-        <span className="sr-only">View on {chain.explorer.name}</span>
-      </a>
     ) : null
   return (
     <>
       <Fold
         testId="history"
         className="panel-v2 history-panel"
-        defaultOpen={rows.length > 0 && rows.length <= 4}
+        defaultOpen
         toggle={{ show: homeCopy.showPanel, hide: homeCopy.hidePanel }}
         actions={
           <button type="button" className="hist-dl" onClick={download} data-testid="history-download">
@@ -854,7 +846,7 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
               aria-pressed={filter === b}
               onClick={() => {
                 setFilter(b)
-                setShown(HISTORY_PAGE)
+                setOlder(0)
               }}
             >
               {b === 'all' ? homeCopy.historyAll : BUCKET_LABEL[b]}
@@ -866,7 +858,6 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
           <span>{homeCopy.colBucket}</span>
           <span>{homeCopy.colWhat}</span>
           <span className="r">USDC</span>
-          <span className="r">{homeCopy.colTx}</span>
         </div>
         <ol className="hist-list">
           {page.map((r, i) => {
@@ -889,16 +880,22 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
                   <span className="sr-only">{homeCopy.colBucket} </span>
                   <span className={`hist-tag hist-tag-${r.bucket}`}>{BUCKET_LABEL[r.bucket]}</span>
                 </span>
-                <button type="button" className={`row-open hist-what${r.tone === 'done' ? '' : ' text-stone'}`} onClick={() => (r.steps ? setStepsOf(stepsOf === r.id ? null : r.id) : setOpenId(r.id))} aria-haspopup={r.steps ? undefined : 'dialog'} aria-expanded={r.steps ? stepsOf === r.id : undefined}>
-                  {r.text}
-                  {r.detail ? (
-                    <span className={`hist-detail${r.steps ? ' hist-steps-x' : ''}`} data-testid="op-detail">
-                      {r.detail}
-                      {r.steps ? ' ›' : null}
+                <span className="hist-whatc">
+                  <button type="button" className={`row-open hist-what${r.tone === 'done' ? '' : ' text-stone'}`} onClick={() => (r.steps ? setStepsOf(stepsOf === r.id ? null : r.id) : setOpenId(r.id))} aria-haspopup={r.steps ? undefined : 'dialog'} aria-expanded={r.steps ? stepsOf === r.id : undefined}>
+                    <span className={`hist-tag hist-tag-m hist-tag-${r.bucket}`} aria-hidden="true">
+                      {BUCKET_LABEL[r.bucket]}
                     </span>
-                  ) : null}
-                  {r.steps && stepsOf === r.id ? <PlanSteps steps={r.steps} /> : null}
-                </button>
+                    {r.text}
+                    {r.detail ? (
+                      <span className={`hist-detail${r.steps ? ' hist-steps-x' : ''}`} data-testid="op-detail">
+                        {r.detail}
+                        {r.steps ? ' ›' : null}
+                      </span>
+                    ) : null}
+                    {r.steps && stepsOf === r.id ? <PlanSteps steps={r.steps} /> : null}
+                  </button>
+                  {retryOf(op)}
+                </span>
                 <span className={`hist-usdc${r.usdc?.sign === '+' ? ' pos' : r.usdc?.sign === '-' ? ' neg' : ''}`}>
                   {amount ? (
                     <>
@@ -907,14 +904,13 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
                     </>
                   ) : null}
                 </span>
-                <span className="hist-tx">{tx(r, op)}</span>
               </li>
             )
           })}
         </ol>
-        {listed.length > shown ? (
-          <button type="button" className="hist-more" onClick={() => setShown((n) => n + HISTORY_PAGE)}>
-            {homeCopy.showMore}
+        {more ? (
+          <button type="button" className="hist-more" onClick={() => setOlder((n) => n + HISTORY_PAGE)} data-testid="history-more">
+            {homeCopy.seeMore}
           </button>
         ) : null}
       </Fold>
@@ -1570,6 +1566,8 @@ export function HomeView({ accountKey }: { accountKey: string }) {
   // otto/mamoru#269: what Home calls the balance is the whole money; `s` stays the Base balance the actions work on.
   const total = f ? moneyTotal(f, price) : null
   const whole = f ? wholeMoney(f, price) : null
+  // otto/mamoru#486: the idle note names the Monad gas reserve only for an account that runs there.
+  const hasMonad = !!monadSleeve || !!f?.money?.chains.some((c) => c.chainId === 143)
   // The past reading: this tab's last good read, or, with none, the last snapshot in D1. Its total is the one shown
   // while the read was live (review round 4): re-pricing it with a newer pool price would move a "last reading".
   const lastLiveTotal = useRef<bigint | null>(null)
@@ -1770,8 +1768,12 @@ export function HomeView({ accountKey }: { accountKey: string }) {
           {/* otto/mamoru#311: the one approval says when it is done; that needs no signature, so it stays a card here. */}
           {!canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
           {/* otto/mamoru#263: the move to the mix with Monad, step by step, while it runs and for a day after. */}
-          {noPositions ? capNotes : <Working plan={plan} f={whole!.f} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} notes={[...(readingNotes ? [readingNotes] : []), ...(capNotes ? [capNotes] : [])]} onStop={!fromChain && (f.active || whole!.f.positions.length > 0) ? () => setDialog('stop') : null} onStart={canRestart ? start : null} />}
-          <Idle f={whole!.f} s={whole!.s} home={s as Split} />
+          {noPositions ? (
+            <>
+              {capNotes}
+              <IdleNote s={whole!.s} monad={hasMonad} />
+            </>
+          ) : <Working plan={plan} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} notes={[...(readingNotes ? [readingNotes] : []), ...(capNotes ? [capNotes] : [])]} onStop={!fromChain && (f.active || whole!.f.positions.length > 0) ? () => setDialog('stop') : null} onStart={canRestart ? start : null} />}
           <History ops={opList} onRetry={retry} loaded={ops.isSuccess} live={noPositions ? null : (plan?.id ?? null)} />
         </>
       )}

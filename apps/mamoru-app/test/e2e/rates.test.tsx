@@ -4,7 +4,7 @@ import { fixtureFunding, vsIdleFixture } from '../../src/web/fixtures/client.ts'
 import { BreakdownCard, PERIODS, periodView, valueRows, signed, type Period, type PeriodView } from '../../src/web/components/top-row.tsx'
 import { split } from '../../src/web/lib/money.ts'
 import { bucketOf, currentRate, DAY_S, idleReason, monthlyRate, MONTH_S, positionRates, sourceName, unratedLabels, valueOf, workedRate } from '../../src/web/lib/rates.ts'
-import { agoText, Balance, Idle, Indicators, Working } from '../../src/web/routes/home.tsx'
+import { agoText, Balance, IdleNote, Indicators, Working } from '../../src/web/routes/home.tsx'
 import { registries } from '@mamoru/registry'
 import { render } from './render.ts'
 import type { VsIdleView } from '../../src/web/api/client.ts'
@@ -304,7 +304,7 @@ describe('working capital: APR 30d and Earned', () => {
   const view = (pools: { pool: string; earnedUsd: number; aprPct: number | null }[]) => pools
   test('the columns, with no Current rate or Monthly rate', () => {
     const { text } = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} pools={view([])} />)
-    expect(text).toContain('Position Amount Share APR · 30d Earned')
+    expect(text).toContain('Position Amount · APR · 30D 24H Share APR · 30D 24H Earned')
     expect(text).not.toContain('Current rate')
     expect(text).not.toContain('Monthly rate')
   })
@@ -361,9 +361,8 @@ describe('idle breakdown without the operator list', () => {
       ['USDC', '2000000', '2000000'],
       ['cbBTC', '5000', '5000000'],
     ])
-    const { text, html } = render(<Idle f={old} s={s} />)
-    expect(html).toContain('data-testid="idle-token"')
-    expect(text).toContain('Base · 2.00 USDC · 0.00005 cbBTC (5.00 USDC)')
+    // otto/mamoru#486: one note, the cbBTC counted in its USDC value.
+    expect(render(<IdleNote s={s} />).text).toContain('Idle 7.00 USDC waits for the next move.')
   })
   test('cbBTC with no price stays listed, its value n/a and named on the line', () => {
     const s = split(old, null)
@@ -371,19 +370,16 @@ describe('idle breakdown without the operator list', () => {
       ['USDC', false],
       ['cbBTC', true],
     ])
-    const { text } = render(<Idle f={old} s={s} />)
-    expect(text).toContain('cbBTC not priced yet, not counted in the total')
-    expect(text).not.toContain('nothing idle')
-    expect(text).toContain('0.00005 cbBTC (n/a USDC)')
+    const { text } = render(<IdleNote s={s} />)
+    expect(text).toContain('Idle 2.00 USDC waits for the next move. cbBTC not priced yet, not counted in the total.')
   })
   test('only unpriced cbBTC idle: listed, never "nothing idle"', () => {
     const only = { ...old, usdc: '0' }
     const s = split(only, null)
     expect(s.idle).toBe(0n)
     expect(idleReason(only, s)).toBe('waiting to be placed')
-    const { text } = render(<Idle f={only} s={s} />)
-    expect(text).toContain('0.00005 cbBTC')
-    expect(text).not.toContain('nothing idle')
+    const { text } = render(<IdleNote s={s} />)
+    expect(text).toContain('cbBTC not priced yet')
   })
   test('compact rows keep the token line in the markup', () => {
     const { html } = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} />)
@@ -397,9 +393,7 @@ describe('idle breakdown without the operator list', () => {
   })
   test('a single non-USDC idle token is named on the line', () => {
     const only = { ...old, usdc: '0' }
-    const { text, html } = render(<Idle f={only} s={split(only, 100_000_000_000n)} />)
-    expect(html).toContain('data-testid="idle-token"')
-    expect(text).toContain('Idle capital 5.00 USDC Show + Base · 0.00 USDC · 0.00005 cbBTC (5.00 USDC)')
+    expect(render(<IdleNote s={split(only, 100_000_000_000n)} />).text).toContain('Idle 5.00 USDC waits for the next move.')
   })
 })
 
