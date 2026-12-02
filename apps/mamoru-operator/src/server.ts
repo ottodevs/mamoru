@@ -118,6 +118,8 @@ async function buildMetricsPayload(op: Operator, rpcMetrics: RpcMetrics, gitSha:
       logRanges: rpc.logRanges,
       // The same requests by component (engine reviews, armed watcher, operator, relayer) and method.
       byComponent: rpc.byComponent,
+      // otto/mamoru#499: requests answered without any provider (block clock, read cache), by component and method.
+      saved: rpc.saved,
       // otto/mamoru#418: providers passed over because their quota is spent, until their reset, with when they are asked again.
       quota: quota?.snapshot() ?? [],
       // otto/mamoru#418, #420: every provider of each proxy by host-free label: ok, burst_limited, failing (a few seconds out

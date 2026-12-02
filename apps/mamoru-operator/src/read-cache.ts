@@ -5,7 +5,7 @@
 // Both layers serve only reads pinned to an explicit block number that was already at or below the chain's finalized
 // block (as a trusted provider last reported it) when the request was sent:
 // - In flight: an identical such read that arrives while the first is still out shares its answer.
-// - Kept: its good answer is served again for FINAL_KEEP_MS.
+// - Kept: its good answer is served again for FINAL_KEEP_MS (a block header by number: for as long as it stays, #499).
 // Reorg safety: a finalized block is never replaced unless the chain's finality itself fails (an L1 finality violation for
 // Base, a BFT safety failure for Monad), so a read pinned there has one right answer, the one any honest provider gives.
 // The check is made when the request is sent, never when its answer lands: an answer computed on a fork that lost before
@@ -23,6 +23,15 @@
 // settled (by Safe nonce, an eth_call), every latest read reaches a provider, so no decision or settlement read can
 // see state from before it, and a nonce that a reorg undoes is read again as before. A receipt found drops them too.
 // Nonces, gas prices, estimates, simulations and `pending` reads are never kept.
+
+/**
+ * otto/mamoru#499: a block header by number (no transactions) under the finalized block is kept for as long as it stays in
+ * the cache, not FINAL_KEEP_MS: its hash is the chain's for good, and the engine's cursors and the deposit and history
+ * slices read the same old blocks again on every review.
+ */
+export function forever(msg: Req): boolean {
+  return msg.method === 'eth_getBlockByNumber' && msg.params?.[1] !== true
+}
 
 /** Methods whose answer depends only on their params (no sends, no filters, no logs). */
 const READS = new Set([
@@ -186,7 +195,7 @@ export class ReadCache {
     if (k === null) return undefined
     const v = this.kept.get(k)
     if (v === undefined) return undefined
-    if (Date.now() - v.at >= this.keepMs) {
+    if (!forever(msg) && Date.now() - v.at >= this.keepMs) {
       this.kept.delete(k)
       return undefined
     }

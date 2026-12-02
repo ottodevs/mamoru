@@ -7,6 +7,7 @@ import { classifyRpcError, componentOf, redactSecrets, safeMetrics, type Compone
 import { HyperSyncError, hypersyncFromEnv, hypersyncLogs, sameLogs, type HyperSyncConfig } from './hypersync.ts'
 import { domainOfLabel, nextReset, QuotaBook, quotaExhausted, resetDaysFromEnv, resetFromAnswer } from './quota.ts'
 import { budgetWeights, type BudgetLeft } from './rpc-budget.ts'
+import { BlockClock, CLOCK_MS, CLOCK_TOLERANT, SAFE_HEADER_TTL_MS, TAG_CLOCK_MS, clockTag, type ClockStats } from './block-clock.ts'
 
 type Req = { jsonrpc: '2.0'; id: unknown; method: string; params?: any[] }
 
@@ -377,6 +378,12 @@ export type RpcProxyOptions = {
   readCache?: boolean
   /** otto/mamoru#419: with readCache, how long one tip read serves every head the proxy needs; default HEAD_TTL_MS. */
   headTtlMs?: number
+  /** otto/mamoru#499: with readCache, how long one head read serves the display loops (block-clock.ts); default MAMORU_BLOCK_CLOCK_MS or CLOCK_MS. */
+  blockClockMs?: number
+  /** otto/mamoru#499: with readCache, how long one safe/finalized read serves the display loops; default MAMORU_TAG_CLOCK_MS or TAG_CLOCK_MS. */
+  tagClockMs?: number
+  /** otto/mamoru#499: with readCache, how long a block at or below the safe block is served again; default MAMORU_SAFE_HEADER_TTL_MS or SAFE_HEADER_TTL_MS. */
+  safeHeaderTtlMs?: number
   /**
    * otto/mamoru#459: HyperSync for eth_getLogs ranges, the providers above being the fallback. Default: ENVIO_API_TOKEN
    * and `chainId` (Base, Monad), read now; null turns it off. Never for a loopback upstream (a fork is not mainnet).
@@ -492,7 +499,7 @@ export class OutageWatch {
   }
 }
 
-export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { url: string; stop: () => void; cacheStats: () => ReadCacheStats | null } {
+export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { url: string; stop: () => void; cacheStats: () => (ReadCacheStats & { clock?: ClockStats }) | null } {
   const providerTimeoutMs = opts.providerTimeoutMs ?? 30_000
   const rawSend = opts.fetch ?? fetch
   // otto/mamoru#285: with `chainId`, every provider proves its chain before its first use. Another chain shuts it
@@ -569,6 +576,21 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   }
   /** The component that made the request being served: the path the proxy was called on (`/c/<component>`), for the counters only. */
   const caller = new AsyncLocalStorage<Component>()
+  /**
+   * otto/mamoru#499: the provider requests one incoming request made (post() and HyperSync pages): one answered with none
+   * is counted as saved for its component and method (/metrics `rpc.saved`). A request that shares another's read in
+   * flight made none of its own.
+   */
+  const tally = new AsyncLocalStorage<{ asked: number }>()
+  const asked = () => {
+    const t = tally.getStore()
+    if (t) t.asked++
+  }
+  /** otto/mamoru#499: whether the request being served comes from a display loop, which may read the longer block clock. */
+  const tolerant = (): boolean => {
+    const c = caller.getStore()
+    return c !== undefined && CLOCK_TOLERANT.has(c)
+  }
   let id = 0
   const local = isLoopback(upstream)
   // Chunk getLogs for Alchemy (free tier: 10 blocks) or when MAMORU_LOG_RANGE is set; otherwise the range goes as is.
@@ -629,6 +651,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   // The upstream keeps its setting (Alchemy or MAMORU_LOG_RANGE: chunks of maxLogRange); every other provider has its own range.
   const logProviders = providers.map((url, i) => ({ url, logRange: i === 0 && chunkLogs ? maxLogRange : logRangeOf(url, logRanges) }))
   async function post(url: string, body: unknown, timeoutMs = providerTimeoutMs): Promise<{ status: number; json: any; retryAfter: string | null }> {
+    asked()
     const res = await send(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) })
     let json: any = null
     try {
@@ -761,9 +784,12 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   }
   const toNum = async (tag: unknown): Promise<bigint> => {
     if (typeof tag === 'string' && tag.startsWith('0x')) return BigInt(tag)
-    if (tag === undefined || tag === 'latest' || tag === 'pending') return head()
-    const b = await one('eth_getBlockByNumber', [tag, false])
-    return BigInt(b.number)
+    if (tag === undefined || tag === 'latest' || tag === 'pending') return head(tolerant())
+    // otto/mamoru#499: a range up to the safe or finalized block takes it from the clock, as a block read by that tag does.
+    const msg = { jsonrpc: '2.0' as const, id: ++id, method: 'eth_getBlockByNumber', params: [tag, false] }
+    const r = clock && clockTag(msg) ? await clock.tag(msg, tolerant(), () => raw(msg)) : await raw(msg)
+    if (r.error) throw Object.assign(new Error((r.error as any).message), { rpc: r.error })
+    return BigInt((r.result as any).number)
   }
   type LogProvider = (typeof logProviders)[number]
   const hex = (n: bigint) => `0x${n.toString(16)}`
@@ -982,6 +1008,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       read = await hypersyncLogs(hyper!, filter, from, hyperTo, {
         deadline: Math.min(deadline, Date.now() + Math.floor((deadline - Date.now()) / 3)),
         onRequest: (page) => {
+          asked()
           if (metrics) safeMetrics(() => metrics.recordRequest(HYPERSYNC_LABEL, 'eth_getLogs', page > 0, Date.now(), component))
         },
       })
@@ -1066,10 +1093,14 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   const headTtl = opts.readCache === true ? (opts.headTtlMs ?? HEAD_TTL_MS) : 0
   let tipRead: { p: Promise<bigint>; at: number } | null = null
   let headShared = 0
-  function head(): Promise<bigint> {
+  /** otto/mamoru#499: how long one tip read serves the display loops (`tolerant`); every other loop gets headTtl. */
+  const clockMs = opts.blockClockMs ?? wholeFromEnv('MAMORU_BLOCK_CLOCK_MS', CLOCK_MS)
+  function head(tolerantCaller = false): Promise<bigint> {
     const now = Date.now()
-    if (tipRead && now - tipRead.at < headTtl && now >= tipRead.at) {
+    const ttl = tolerantCaller && headTtl > 0 ? Math.max(headTtl, clockMs) : headTtl
+    if (tipRead && now - tipRead.at < ttl && now >= tipRead.at) {
       headShared++
+      if (now - tipRead.at >= headTtl) clock?.noteHeadShared()
       return tipRead.p
     }
     const p = readHead()
@@ -1097,6 +1128,17 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     return n
   }
   const cache = opts.readCache !== true ? null : new ReadCache(() => one('eth_getBlockByNumber', ['finalized', false]))
+  // otto/mamoru#499: the block clock (block-clock.ts), with the read cache only. A finalized block it reads tells the cache.
+  const clock = !cache
+    ? null
+    : new BlockClock(headTtl, opts.tagClockMs ?? wholeFromEnv('MAMORU_TAG_CLOCK_MS', TAG_CLOCK_MS), opts.safeHeaderTtlMs ?? wholeFromEnv('MAMORU_SAFE_HEADER_TTL_MS', SAFE_HEADER_TTL_MS), (b) => cache.noteFinal(b))
+  /** otto/mamoru#499: without a configured chain id, the first chain id a trusted provider answered (it never changes). */
+  let chainIdSeen: string | null = null
+  /**
+   * otto/mamoru#499: the `latest` block of each recent head, as read: a display loop asking for the latest block within
+   * the clock window gets the one already read for that head. Never served to another loop.
+   */
+  const headBlocks = new Map<string, { p: Promise<unknown>; at: number }>()
   // otto/mamoru#419: MAMORU_RPC_TRACE_SAMPLE=N logs one request in N with its component, method, block tag and, for a
   // call, its target and selector: enough to name the code that makes it, never a URL, a key or calldata past 4 bytes.
   const traceEvery = Number(process.env.MAMORU_RPC_TRACE_SAMPLE ?? 0)
@@ -1115,15 +1157,40 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     console.log(`[rpc-trace] ${caller.getStore() ?? 'unlabelled'} ${method} ${tag}${call ? ` ${to} ${sel}` : ''}`)
   }
   async function handle(msg: Req, seen: Witnessed): Promise<unknown> {
+    const t = { asked: 0 }
+    const r = await tally.run(t, () => serve(msg, seen))
+    // otto/mamoru#499: answered without asking any provider: what the clock and the caches saved, by loop and method.
+    if (metrics && t.asked === 0 && !(r as any)?.error && msg.method !== 'eth_sendRawTransaction' && typeof metrics.recordSaved === 'function') {
+      const component = caller.getStore() ?? 'unlabelled'
+      safeMetrics(() => metrics.recordSaved(component, msg.method))
+    }
+    return r
+  }
+  async function serve(msg: Req, seen: Witnessed): Promise<unknown> {
     trace(msg)
     // otto/mamoru#419: every provider this proxy uses proved `chainId` before its first request (see onChain): the
     // answer is known, and asking for it again (observe() does on every review) proves nothing more.
     // A send drops every kept latest answer before it goes out and quiets the layer until it is settled (read-cache.ts).
     if (cache && msg.method === 'eth_sendRawTransaction') cache.changed(LATEST_QUIET_MS)
     if (msg.method === 'eth_chainId' && opts.chainId !== undefined && cache) return { jsonrpc: '2.0', id: msg.id, result: `0x${opts.chainId.toString(16)}` }
+    if (msg.method === 'eth_chainId' && cache && chainIdSeen !== null) return { jsonrpc: '2.0', id: msg.id, result: chainIdSeen }
+    // otto/mamoru#499: the block clock. The code of a deployed account, a block at or below the safe block, and the safe
+    // and finalized blocks themselves (block-clock.ts).
+    if (clock) {
+      const known = clock.codeHit(msg) ?? clock.blockHit(msg)
+      if (known !== undefined) return { ...known, id: msg.id }
+      if (clockTag(msg)) return { ...(await clock.tag(msg, tolerant(), () => handleInner(msg, seen) as Promise<any>)), id: msg.id }
+    }
     const kept = cache?.hit(msg)
     if (kept !== undefined) return { ...(kept as object), id: msg.id }
+    // Decided when sent: a block or a code read pinned at or below the safe block as it is known now.
+    const sentAt = Date.now()
+    const blockAt = clock?.underSafe(msg) ?? null
+    const codeAt = clock?.codeUnderSafe(msg) ?? null
     const r = cache ? { ...((await cache.run(msg, () => handleInner(msg, seen))) as object), id: msg.id } : await handleInner(msg, seen)
+    if (blockAt !== null) clock!.noteBlock(msg, blockAt, r as any, sentAt)
+    if (codeAt !== null) clock!.noteCode(msg, codeAt, r as any)
+    if (msg.method === 'eth_chainId' && cache && chainIdAnswer((r as any)?.result) !== null) chainIdSeen ??= (r as any).result
     // Answered: dropped again, quiet from now. A transaction found mined changes state too: nothing from before is served.
     if (cache && msg.method === 'eth_sendRawTransaction') cache.changed(LATEST_QUIET_MS)
     else if (cache && msg.method === 'eth_getTransactionReceipt' && (r as any)?.result) cache.changed()
@@ -1140,9 +1207,32 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   }
   async function handleInner(msg: Req, seen: Witnessed): Promise<unknown> {
     try {
-      if (msg.method === 'eth_blockNumber') return { jsonrpc: '2.0', id: msg.id, result: `0x${(await head()).toString(16)}` }
+      if (msg.method === 'eth_blockNumber') return { jsonrpc: '2.0', id: msg.id, result: `0x${(await head(tolerant())).toString(16)}` }
       if (msg.method === 'eth_getBlockByNumber' && (msg.params?.[0] === 'latest' || msg.params?.[0] === 'pending')) {
-        return { jsonrpc: '2.0', id: msg.id, result: await one('eth_getBlockByNumber', [`0x${(await head()).toString(16)}`, msg.params?.[1] ?? false]) }
+        const tol = tolerant()
+        const n = await head(tol)
+        const full = msg.params?.[1] ?? false
+        // otto/mamoru#499: a display loop takes the latest block already read for this head within the clock window.
+        const k = `${n}:${full === true}`
+        const e = headBlocks.get(k)
+        const now = Date.now()
+        if (tol && clock && e && now - e.at < clockMs && now >= e.at) return { jsonrpc: '2.0', id: msg.id, result: await e.p }
+        const p = one('eth_getBlockByNumber', [`0x${n.toString(16)}`, full])
+        if (clock) {
+          const mine = { p, at: now }
+          headBlocks.set(k, mine)
+          while (headBlocks.size > 8) headBlocks.delete(headBlocks.keys().next().value as string)
+          // A node without the block yet answers null: never served again, nor a failure.
+          p.then(
+            (b) => {
+              if (b == null && headBlocks.get(k) === mine) headBlocks.delete(k)
+            },
+            () => {
+              if (headBlocks.get(k) === mine) headBlocks.delete(k)
+            },
+          )
+        }
+        return { jsonrpc: '2.0', id: msg.id, result: await p }
       }
       if (msg.method === 'eth_getLogs') return { jsonrpc: '2.0', id: msg.id, result: await getLogs(msg, seen) }
       let r = await raw({ ...msg })
@@ -1171,5 +1261,5 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       return Response.json(await caller.run(componentOf(new URL(req.url).pathname), answer))
     },
   })
-  return { url: `http://127.0.0.1:${server.port}/`, stop: () => server.stop(true), cacheStats: (): ReadCacheStats | null => (cache ? { ...cache.snapshot(), headShared } : null) }
+  return { url: `http://127.0.0.1:${server.port}/`, stop: () => server.stop(true), cacheStats: () => (cache ? { ...cache.snapshot(), headShared, ...(clock ? { clock: clock.snapshot() } : {}) } : null) }
 }
