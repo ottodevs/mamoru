@@ -4,6 +4,7 @@ import { HelpPage, HowItWorksPage, SendFeedbackPage } from './routes/footer-page
 import { IndexPage } from './routes/index.tsx'
 import { NotFound, RootLayout } from './routes/root.tsx'
 import { StatsPage } from './routes/stats.tsx'
+import { SupportSignInPage } from './routes/support-signin.tsx'
 
 // Client-only routes. "/" is onboarding or Home (the Portfolio); "/stats" is the public Stats (spec 013); "/add" waits for the first deposit; "/lab" replays recorded fork runs.
 export function buildRouter(history?: RouterHistory) {
@@ -20,6 +21,8 @@ export function buildRouter(history?: RouterHistory) {
     createRoute({ getParentRoute: () => rootRoute, path: '/how-it-works', component: HowItWorksPage }),
     createRoute({ getParentRoute: () => rootRoute, path: '/help', component: HelpPage }),
     createRoute({ getParentRoute: () => rootRoute, path: '/feedback', component: SendFeedbackPage }),
+    // otto/mamoru#488: one-time support link, /support-signin#<token>.
+    createRoute({ getParentRoute: () => rootRoute, path: '/support-signin', component: SupportSignInPage }),
     createRoute({ getParentRoute: () => rootRoute, path: '/lab', component: lazyRouteComponent(() => import('./lab/page.tsx'), 'LabPage') }),
     // otto/mamoru#492: the recovery-file bench, fixtures mode only (statically false in a build, so the chunk is never emitted).
     ...(import.meta.env.VITE_FIXTURES === '1'

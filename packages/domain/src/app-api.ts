@@ -39,6 +39,12 @@ export type SignInChallenge = { challenge: string; token: string; rpId: string; 
 // POST /api/auth/signin  body: SignInRequest -> 200 SessionView + session cookie | 401 AUTH_SIGNIN_FAILED | 429 AUTH_RATE_LIMITED
 // Every field is base64url, as navigator.credentials.get returns them; token is SignInChallenge.token.
 export type SignInRequest = { token: string; credentialId: string; authenticatorData: string; clientDataJSON: string; signature: string }
+// otto/mamoru#488: support sign-in link. /ops issues a one-time link for one account; `link` is the token after '#'.
+// POST /api/auth/support/challenge  body: { link } -> SupportSignInChallenge | 404 AUTH_LINK_INVALID | 429 AUTH_RATE_LIMITED
+// credentialId: the one credential the browser is asked for (allowCredentials); transports: the stored ones, if any.
+export type SupportSignInChallenge = SignInChallenge & { credentialId: string; transports?: string[] }
+// POST /api/auth/support/signin  body: SupportSignInRequest -> 200 SessionView + session cookie | 401 AUTH_SIGNIN_FAILED | 429 AUTH_RATE_LIMITED
+export type SupportSignInRequest = SignInRequest & { link: string }
 
 // Passkey owner as produced by navigator.credentials.create (P-256).
 export type PasskeyOwner = { credentialId: string; x: Hex0x; y: Hex0x }
