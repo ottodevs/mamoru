@@ -12,15 +12,16 @@
 // a little longer, never treat as settled what is not.
 //
 // A block at or below the safe block (as a trusted provider last reported it, decided when the request is sent) is
-// served again for SAFE_HEADER_TTL_MS: changing it takes a reorg of the chain the safe block was derived from (an L1
-// reorg that drops the batch, on Base). Blocks above it, the head among them, always reach a provider: the engine's
-// final hash check of its observation block is never answered from here. Under the finalized block the read cache keeps
-// a block for good (read-cache.ts).
+// served again for SAFE_HEADER_TTL_MS, to the display loops only: a safe block can still be replaced by an L1 reorg, so
+// every hash check a decision loop makes (the engine's cursor and slice brackets, its final check) reaches a provider
+// above the finalized block. Under the finalized block the read cache keeps a header for good (read-cache.ts), for
+// every loop.
 //
 // Code: a contract's code does not change once deployed (no SELFDESTRUCT outside its creation transaction since
-// Cancun). Code read at a block at or below the safe block is that account's code at every later block; it is served
-// for `latest` and for any block at or above that one. An empty answer is never kept (a Safe not yet deployed is asked
-// again every time), nor an EIP-7702 delegation (0xef0100...), which its owner can change.
+// Cancun). Code read at a block at or below the finalized block is that account's code at every later block for good;
+// it is served for `latest` and for any block at or above that one, to every loop. Code seen only at a safe block is
+// never kept (its deployment could still be reorged out). An empty answer is never kept (a Safe not yet deployed is
+// asked again every time), nor an EIP-7702 delegation (0xef0100...), which its owner can change.
 
 import type { Component } from './metrics.ts'
 
@@ -31,7 +32,7 @@ export const CLOCK_TOLERANT: ReadonlySet<Component> = new Set<Component>(['snaps
 export const CLOCK_MS = 4_000
 /** How long one read of the safe or finalized tag serves the tolerant loops. */
 export const TAG_CLOCK_MS = 60_000
-/** How long a block at or below the safe block is served again, to every loop. */
+/** How long a block at or below the safe block is served again, to the display loops. */
 export const SAFE_HEADER_TTL_MS = 30_000
 /** Accounts whose code is kept at most. */
 export const CODE_MAX = 4_096
@@ -173,14 +174,14 @@ export class BlockClock {
     return c.r
   }
 
-  /** Where an eth_getCode was pinned at or below the safe block when sent: its block, else null (then nothing is kept). */
-  codeUnderSafe(msg: Req): bigint | null {
-    if (msg.method !== 'eth_getCode' || this.safe === null) return null
+  /** Where an eth_getCode was pinned at or below `finalized` when sent: its block, else null (then nothing is kept). */
+  codeUnderFinal(msg: Req, finalized: bigint | null): bigint | null {
+    if (msg.method !== 'eth_getCode' || finalized === null) return null
     const n = hexNum(msg.params?.[1])
-    return n !== null && n <= this.safe ? n : null
+    return n !== null && n <= finalized ? n : null
   }
 
-  /** Keeps an account's code read at `n` (at or below the safe block when sent): non-empty, not a 7702 delegation. */
+  /** Keeps an account's code read at `n` (at or below the finalized block when sent): non-empty, not a 7702 delegation. */
   noteCode(msg: Req, n: bigint, r: Envelope): void {
     if (!good(r) || typeof r.result !== 'string') return
     const code = r.result.toLowerCase()

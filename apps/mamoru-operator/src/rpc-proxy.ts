@@ -1177,7 +1177,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     // otto/mamoru#499: the block clock. The code of a deployed account, a block at or below the safe block, and the safe
     // and finalized blocks themselves (block-clock.ts).
     if (clock) {
-      const known = clock.codeHit(msg) ?? clock.blockHit(msg)
+      // Safe headers to the display loops only: a decision loop's hash checks reach a provider above finalized.
+      const known = clock.codeHit(msg) ?? (tolerant() ? clock.blockHit(msg) : undefined)
       if (known !== undefined) return { ...known, id: msg.id }
       if (clockTag(msg)) return { ...(await clock.tag(msg, tolerant(), () => handleInner(msg, seen) as Promise<any>)), id: msg.id }
     }
@@ -1186,7 +1187,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     // Decided when sent: a block or a code read pinned at or below the safe block as it is known now.
     const sentAt = Date.now()
     const blockAt = clock?.underSafe(msg) ?? null
-    const codeAt = clock?.codeUnderSafe(msg) ?? null
+    const codeAt = clock?.codeUnderFinal(msg, cache!.finalBlock()) ?? null
     const r = cache ? { ...((await cache.run(msg, () => handleInner(msg, seen))) as object), id: msg.id } : await handleInner(msg, seen)
     if (blockAt !== null) clock!.noteBlock(msg, blockAt, r as any, sentAt)
     if (codeAt !== null) clock!.noteCode(msg, codeAt, r as any)

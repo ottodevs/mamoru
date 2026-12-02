@@ -1,6 +1,7 @@
 // otto/mamoru#499: the proxy's block clock. Display loops share the head and the safe/finalized blocks over a longer
 // window, every other loop (the engine before an operation, the review, senders) keeps the one-second head share; blocks
-// at or below the safe block and the code of deployed accounts are answered without a provider; finalized headers are
+// at or below the safe block (display loops only) and the code of accounts deployed under the finalized block are
+// answered without a provider; finalized headers are
 // kept for good; and every answer that asked no provider is counted as saved, by loop and method.
 import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -106,23 +107,27 @@ describe('the safe and finalized blocks', () => {
     expect(p.count('eth_getBlockByNumber', 'safe')).toBe(3)
   })
 
-  test('a block at or below the safe block is answered from the clock for its TTL; above it, always the provider', async () => {
+  test('a block at or below the safe block is answered from the clock for its TTL to display loops only; above it, always the provider', async () => {
     const c = chain()
     const { provider: p, send } = proxyOver(c, { headTtlMs: 50, safeHeaderTtlMs: 150 })
     await send('engine', 'eth_getBlockByNumber', ['safe', false])
-    // The safe block by number, moments later: the answer to the tag.
-    expect((await send('engine', 'eth_getBlockByNumber', [hex(900n), false])).result.hash).toBe(`0x${(900n).toString(16).padStart(64, '0')}`)
+    // The safe block by number, moments later, for a display loop: the answer to the tag.
+    expect((await send('snapshot', 'eth_getBlockByNumber', [hex(900n), false])).result.hash).toBe(`0x${(900n).toString(16).padStart(64, '0')}`)
     expect(p.count('eth_getBlockByNumber', hex(900n))).toBe(0)
-    // Another block under it: asked once, then kept for the TTL.
-    await send('engine', 'eth_getBlockByNumber', [hex(850n), false])
-    await send('review', 'eth_getBlockByNumber', [hex(850n), false])
+    // A decision loop's hash check of a safe block always reaches a provider: an L1 reorg can still replace it.
+    await send('engine', 'eth_getBlockByNumber', [hex(900n), false])
+    await send('review', 'eth_getBlockByNumber', [hex(900n), false])
+    expect(p.count('eth_getBlockByNumber', hex(900n))).toBe(2)
+    // Another block under it: asked once, then kept for the TTL for display loops.
+    await send('deposits', 'eth_getBlockByNumber', [hex(850n), false])
+    await send('snapshot', 'eth_getBlockByNumber', [hex(850n), false])
     expect(p.count('eth_getBlockByNumber', hex(850n))).toBe(1)
-    // A block above the safe block (the engine's final check of its observation block) always reaches the provider.
-    await send('engine', 'eth_getBlockByNumber', [hex(990n), false])
-    await send('engine', 'eth_getBlockByNumber', [hex(990n), false])
+    // Above the safe block: always the provider, whoever asks.
+    await send('snapshot', 'eth_getBlockByNumber', [hex(990n), false])
+    await send('snapshot', 'eth_getBlockByNumber', [hex(990n), false])
     expect(p.count('eth_getBlockByNumber', hex(990n))).toBe(2)
     await Bun.sleep(200)
-    await send('engine', 'eth_getBlockByNumber', [hex(850n), false])
+    await send('snapshot', 'eth_getBlockByNumber', [hex(850n), false])
     expect(p.count('eth_getBlockByNumber', hex(850n))).toBe(2)
   })
 
@@ -156,23 +161,24 @@ describe('finalized headers are kept for good (read cache)', () => {
 describe('code of deployed accounts', () => {
   const SAFE = '0x00000000000000000000000000000000000000aa'
   const NEW = '0x00000000000000000000000000000000000000bb'
-  test('code read at or below the safe block is served for latest and any later block; below it, and empty code, ask', async () => {
+  test('code read at or below the finalized block is served for latest and any later block; at a safe block, below it, and empty code, ask', async () => {
     const c = chain()
     const { provider: p, send } = proxyOver(c)
     await send('http', 'eth_getBlockByNumber', ['safe', false])
-    // Read above the safe block: answered, not kept (the sighting could be on a fork).
-    await send('http', 'eth_getCode', [SAFE, hex(950n)])
-    await send('http', 'eth_getCode', [SAFE, hex(950n)])
+    await send('http', 'eth_getBlockByNumber', ['finalized', false])
+    // Read at the safe block, above finalized: answered, not kept (an L1 reorg could still drop the deployment).
+    await send('http', 'eth_getCode', [SAFE, hex(900n)])
+    await send('http', 'eth_getCode', [SAFE, hex(900n)])
     expect(p.count('eth_getCode')).toBe(2)
-    // At the safe block: kept from 900 on.
-    expect((await send('review', 'eth_getCode', [SAFE, hex(900n)])).result).toBe(SAFE_CODE)
-    for (const at of ['latest', hex(900n), hex(990n)]) expect((await send('engine', 'eth_getCode', [SAFE, at])).result).toBe(SAFE_CODE)
+    // At the finalized block: kept from 700 on.
+    expect((await send('review', 'eth_getCode', [SAFE, hex(700n)])).result).toBe(SAFE_CODE)
+    for (const at of ['latest', hex(700n), hex(990n)]) expect((await send('engine', 'eth_getCode', [SAFE, at])).result).toBe(SAFE_CODE)
     expect(p.count('eth_getCode')).toBe(3)
     // Before the block it was seen at: asked.
-    await send('engine', 'eth_getCode', [SAFE, hex(800n)])
+    await send('engine', 'eth_getCode', [SAFE, hex(600n)])
     expect(p.count('eth_getCode')).toBe(4)
     // Not deployed: asked every time.
-    await send('http', 'eth_getCode', [NEW, hex(900n)])
+    await send('http', 'eth_getCode', [NEW, hex(700n)])
     await send('http', 'eth_getCode', [NEW, 'latest'])
     expect(p.count('eth_getCode', NEW)).toBe(2)
   })
