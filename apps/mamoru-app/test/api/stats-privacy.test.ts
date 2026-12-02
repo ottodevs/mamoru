@@ -71,6 +71,16 @@ describe('series', () => {
     expect(guardApr(days)).toBeUndefined()
     expect(aprRun(days)).toEqual([])
   })
+  test('#474: Total value and Earned per day keep every valid day; a day not known in the middle no longer blanks the days before it', () => {
+    const dep = (day: string, owners: number, complete = true) => ({ day, usd: 70, owners: new Set(Array.from({ length: owners }, (_, i) => `o${i}`)), complete })
+    const earn = (day: string, owners: number, complete = true) => ({ ...dep(day, owners, complete), collectedUsd: 0, collectors: new Set<string>() })
+    const days = ['2026-10-18', '2026-10-24', '2026-10-25', '2026-10-26', '2026-10-27']
+    const v = guardStats({ ...empty(), totalDeposits: [dep(days[0]!, 3), dep(days[1]!, 4), dep(days[2]!, 0, false), dep(days[3]!, 2), dep(days[4]!, 4)], earnedPerDay: [earn(days[0]!, 5), earn(days[1]!, 3), earn(days[2]!, 0, false), earn(days[3]!, 6), earn(days[4]!, 6, false)] })
+    // 25 Oct is not known; 26 Oct has 2 owners behind its total value (k >= 3 still withholds it); 27 Oct's earned is not known.
+    expect(v.series.totalDeposits?.map((p) => p.day)).toEqual(['2026-10-18', '2026-10-24', '2026-10-27'])
+    expect(v.series.earnedPerDay?.map((p) => p.day)).toEqual(['2026-10-18', '2026-10-24', '2026-10-26'])
+  })
+
   test('validRun drops up to 3 invalid trailing points, then keeps the run; a hole inside cuts the run; a longer tail is stale', () => {
     const ok = (x: number) => x > 0
     expect(validRun([1, 1, 0, 1, 1, 0], ok)).toEqual([1, 1])

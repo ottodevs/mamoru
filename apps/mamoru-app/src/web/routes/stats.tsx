@@ -50,10 +50,6 @@ export const statsCopy = {
   title: 'Stats',
   sub: 'Every Mamoru account, added up.',
   value: 'Total value',
-  earned: 'earned',
-  deposited: 'deposited',
-  na: 'n/a',
-  since: 'since',
   depositsTip: 'Value held in every Mamoru account, on every chain: positions, vaults, uncollected fees and money not placed yet.',
   working: 'Money working',
   workingTip: 'Share of all deposits placed in liquidity pools and lending vaults right now. The rest is idle: new deposits in progress, or waiting for pool depth or limits.',
@@ -137,8 +133,6 @@ function SplitBar({ byToken, byChain }: { byToken?: StatsSlice[]; byChain?: Stat
 function Hero({ v }: { v: StatsView }) {
   const dep = v.snapshots.totalDeposits
   const work = v.snapshots.moneyWorking
-  const earned = v.snapshots.totalEarned
-  const dep2 = v.snapshots.netDeposited
   if (!dep) return null
   return (
     <section className="sx-hero" aria-labelledby="sx-dep">
@@ -149,17 +143,6 @@ function Hero({ v }: { v: StatsView }) {
         <div className="sx-big" data-testid="stats-deposits">
           <Num value={dep.value} fmt={usd} />
         </div>
-        {/* otto/mamoru#481 (v4 mockup): deposited, then earned since the first day. Deposited is published only when every
-            owner's flows are vouched; until then it alone says n/a. */}
-        <p className="sx-dep2" data-testid="stats-since">
-          {statsCopy.deposited} <b data-testid="stats-deposited">{dep2 ? usd(dep2.value) : statsCopy.na}</b>
-          {earned && v.since ? (
-            <>
-              {' · '}
-              {statsCopy.earned} <b>{usd(earned.value)}</b> {statsCopy.since} {dayLabel(v.since)}
-            </>
-          ) : null}
-        </p>
       </div>
       {work && dep.value > 0 ? (
         <div className="sx-working">
@@ -289,12 +272,26 @@ function AprBlock({ apr, asOf }: { apr: NonNullable<StatsView['series']['apr']>;
   )
 }
 
+/**
+ * otto/mamoru#474: a day the API does not publish (not known, or fewer than 3 owners) stays in the chart as an empty
+ * day, so the bars keep their dates; the Total value line places its points by day itself.
+ */
+export function withGaps<R extends { day: string }>(rows: readonly R[]): (R | { day: string })[] {
+  const out: (R | { day: string })[] = []
+  for (const r of rows) {
+    const prev = out[out.length - 1]
+    if (prev) for (let t = Date.parse(`${prev.day}T00:00:00Z`) + 86_400_000; t < Date.parse(`${r.day}T00:00:00Z`); t += 86_400_000) out.push({ day: new Date(t).toISOString().slice(0, 10) })
+    out.push(r)
+  }
+  return out
+}
+
 export function StatsBody({ v }: { v: StatsView }) {
   const s = v.snapshots
   const d = v.distributions
   const series = v.series
   const tvl = series.totalDeposits
-  const perDay = series.earnedPerDay
+  const perDay = series.earnedPerDay ? withGaps(series.earnedPerDay) : undefined
   return (
     <>
       <Hero v={v} />
@@ -325,7 +322,7 @@ export function StatsBody({ v }: { v: StatsView }) {
                 series={[{ key: 'usd', kind: 'bars' }]}
                 tip={(r) => (
                   <>
-                    <b>{usd(r.usd)}</b>
+                    {'usd' in r ? <b>{usd(r.usd)}</b> : null}
                     {dayLabel(r.day)}
                   </>
                 )}

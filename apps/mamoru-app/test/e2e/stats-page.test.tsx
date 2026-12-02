@@ -1,23 +1,29 @@
 import { describe, expect, test } from 'bun:test'
 import type { StatsView } from '@mamoru/domain'
 import { fixtureStats } from '../../src/web/fixtures/stats.ts'
-import { StatsBody } from '../../src/web/routes/stats.tsx'
+import { StatsBody, withGaps } from '../../src/web/routes/stats.tsx'
 import { render } from './render.ts'
 
 // Stats v4 (otto/mamoru#474, with #435 and #455): the approved order, and nothing the API did not send.
 describe('Stats page', () => {
-  test('deposited (#481): the figure once every flow is vouched, n/a until then; earned stays beside it', () => {
-    const none = render(<StatsBody v={fixtureStats} />).text
-    expect(none).toContain('Total value $9,824 deposited n/a · earned $213 since 26 Oct')
+  test('#474 (point 14): under Total value, neither deposited nor earned since a day', () => {
     const v: StatsView = { ...fixtureStats, snapshots: { ...fixtureStats.snapshots, netDeposited: { value: 9600, dataAsOf: fixtureStats.dataAsOf! } } }
-    expect(render(<StatsBody v={v} />).text).toContain('deposited $9,600 · earned $213 since 26 Oct')
+    for (const view of [fixtureStats, v]) {
+      const { text } = render(<StatsBody v={view} />)
+      expect(text).toContain('Total value $9,824 Money working 95%')
+      for (const s of ['deposited', 'since', '$9,600', 'n/a']) expect(text).not.toContain(s)
+    }
+  })
+  test('#474: Earned per day keeps the dates of the days it has, a day the API left out stays an empty day', () => {
+    expect(withGaps([{ day: '2026-10-24', usd: 1 }, { day: '2026-10-26', usd: 2 }, { day: '2026-10-27', usd: 3 }])).toEqual([{ day: '2026-10-24', usd: 1 }, { day: '2026-10-25' }, { day: '2026-10-26', usd: 2 }, { day: '2026-10-27', usd: 3 }])
+    expect(withGaps([{ day: '2026-10-31', usd: 1 }, { day: '2026-11-02', usd: 2 }]).map((r) => r.day)).toEqual(['2026-10-31', '2026-11-01', '2026-11-02'])
+    expect(withGaps([])).toEqual([])
   })
   test('the approved order: total value, the split bar, earnings, charts, APR, accounts', () => {
     const { text } = render(<StatsBody v={fixtureStats} />)
     const at = (s: string) => text.indexOf(s)
     for (const s of [
       'Total value $9,824',
-      'earned $213 since 26 Oct',
       'Money working 95%',
       'By asset By chain',
       'USDC $7,723 79%',
