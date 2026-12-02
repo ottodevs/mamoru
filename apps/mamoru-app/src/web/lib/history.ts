@@ -17,7 +17,7 @@ export const HISTORY_BUCKETS: readonly HistoryBucket[] = ['pools', 'stable', 'sa
 export const BUCKET_LABEL: Record<HistoryBucket, string> = { pools: 'Pools', stable: 'Stable', savings: 'Savings', networks: 'Networks', account: 'Account' }
 
 export type HistoryRow = {
-  /** Stable across polls: the op's id, the move's id, or `<opId>:vault:<vault>` for what a withdrawal took out of a vault. */
+  /** Stable across polls: the op's id or the move's id. */
   id: string
   at: string
   bucket: HistoryBucket
@@ -106,7 +106,10 @@ function opRow(op: OpView, all: readonly OpView[], chainName: string): HistoryRo
   if (op.kind === 'transfer') {
     // The fee goes on the line under it; the line says what was sent and where.
     const fee = op.feeUsdc && BigInt(op.feeUsdc) > 0n ? `Mamoru fee ${usd(op.feeUsdc)} USDC` : null
-    return { ...row, text: opLine({ ...op, feeUsdc: undefined }), detail: op.state === 'failed' ? null : fee, usdc: op.state === 'failed' ? null : amount(op.amountUsdc && (!op.asset || op.asset === 'USDC') ? op.amountUsdc : undefined, '-') }
+    // otto/mamoru#486: one line per operation; what the vault paid toward it goes on the line under it.
+    const vault = (op.vaultOut ?? []).map((v) => `${op.state === 'confirmed' ? 'took' : 'taking'} ${usd(v.amountUsdc)} USDC out of ${vaultName(v.vault)}`)
+    const detail = [fee, ...vault].filter(Boolean).join(' · ') || null
+    return { ...row, text: opLine({ ...op, feeUsdc: undefined }), detail: op.state === 'failed' ? null : detail, usdc: op.state === 'failed' ? null : amount(op.amountUsdc && (!op.asset || op.asset === 'USDC') ? op.amountUsdc : undefined, '-') }
   }
   if (op.kind === 'deposit') return { ...row, text: opLine(op), detail: chainName, usdc: amount(op.amountUsdc, '+') }
   if (bucket === 'networks') {
@@ -117,7 +120,7 @@ function opRow(op: OpView, all: readonly OpView[], chainName: string): HistoryRo
   }
   if (step === 'vault_deposit') {
     const proto = vaultProtocol(op.pool)
-    const detail = op.savings ? `${savedFrom(op, all)} · into ${vaultName(op.pool)}` : `USDC lending · ${proto ? `${proto} · ` : ''}Base`
+    const detail = op.savings ? `${savedFrom(op, all)} · into ${vaultName(op.pool)}` : `USDC vault · ${proto ? `${proto} · ` : ''}Base`
     return { ...row, text: opLine(op), detail, usdc: amount(op.amountIn, op.savings ? '+' : '') }
   }
   if (step === 'vault_redeem') return { ...row, text: opLine(op), detail: 'back to your mix', usdc: amount(op.amountOut, '') }
@@ -130,7 +133,7 @@ function opRow(op: OpView, all: readonly OpView[], chainName: string): HistoryRo
 
 /**
  * The history, newest first: what historyOps shows, range moves folded into one row (historyEntries), the engine's
- * internal steps hidden, and a withdrawal the Stable vault paid followed by its own Stable row.
+ * internal steps hidden; one row per operation (otto/mamoru#486: what a vault paid toward a withdrawal is on its line).
  * `chainName`: the chain these ops are on (one sleeve's GET /ops).
  */
 export function historyRows(ops: readonly OpView[], opts: { chainName?: string; now?: number; /** otto/mamoru#486: the move Working capital shows as a plan while it runs. */ live?: string | null } = {}): HistoryRow[] {
@@ -156,11 +159,6 @@ export function historyRows(ops: readonly OpView[], opts: { chainName?: string; 
     const step = stepOf(op)
     if (!owner(op) && step && INTERNAL.has(step)) continue
     rows.push(opRow(op, ops, chainName))
-    if (op.kind === 'transfer' && op.state !== 'failed')
-      for (const v of op.vaultOut ?? []) {
-        const what = `${usd(v.amountUsdc)} USDC out of ${vaultName(v.vault)}`
-        rows.push({ id: `${op.opId}:vault:${v.vault}`, at: op.updatedAt, bucket: 'stable', text: op.state === 'confirmed' ? `Took ${what}` : `Taking ${what}`, detail: 'to pay your withdrawal', usdc: { amount: v.amountUsdc, sign: '' }, txHash: op.txHash ?? null, tone: opTone(op), entry: e })
-      }
   }
   return rows
 }

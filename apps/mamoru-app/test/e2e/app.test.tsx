@@ -91,8 +91,9 @@ describe('routes', () => {
     expect(text).toContain('Working capital')
     // otto/mamoru#469 (v23): no position count in the head.
     expect(text).not.toContain('1 position')
-    // otto/mamoru#471 (v23): the head says the sum; the reason is on the network's row inside.
-    expect(text).toContain('Idle capital 10.00 USDC Show + Base · 10.00 USDC waiting to be placed')
+    // otto/mamoru#486 (v32): idle money is a note under Working capital, no section.
+    expect(text).toContain('Idle 10.00 USDC waits for the next move.')
+    expect(text).not.toContain('Idle capital')
     expect(text).toContain('Stop allocation')
     // Rates not loaded: n/a with the reason, never a figure.
     expect(text).toContain('APR · 30d')
@@ -188,7 +189,7 @@ describe('deposit cap', () => {
     const working = html.slice(html.indexOf('data-testid="working"'))
     expect(working).toContain('data-testid="over-cap"')
     expect(html.slice(0, html.indexOf('data-testid="working"'))).not.toContain('data-testid="over-cap"')
-    expect(working.indexOf('data-testid="over-cap"')).toBeLessThan(working.indexOf('data-testid="idle"'))
+    expect(working.indexOf('data-testid="over-cap"')).toBeLessThan(working.indexOf('data-testid="idle-note"'))
   })
   test('an operator that does not report overCap yet: the SPA derives it from the balance and the cap', async () => {
     const { overCap: _, ...old } = overFunding
@@ -414,8 +415,10 @@ describe('helpers', () => {
     expect(opLine(op({ opId: 'own-4-exit', kind: 'exit' }))).toBe('Allocation stopped')
     expect(opLine(op({ opId: 'eng-1-1-op-1-enter_swap' }))).toBe('Swapped')
     expect(opLine(op({ opId: 'eng-1-1-op-1-enter_swap', tokenIn: 'USDC', tokenOut: 'cbBTC', amountIn: '10000000' }))).toBe('Swapped 10 USDC to cbBTC')
-    const { html } = render(<History ops={[op({ txHash: `0x${'b'.repeat(64)}` })]} />)
-    expect(html).toContain(`https://basescan.org/tx/0x${'b'.repeat(64)}`)
+    // otto/mamoru#486: no TX column; the row opens its detail, which links the transaction.
+    const { html } = render(<History ops={[op({ txHash: `0x${'b'.repeat(64)}`, updatedAt: new Date().toISOString() })]} />)
+    expect(html).toContain('class="op-row hist-row')
+    expect(html).not.toContain('data-testid="op-tx"')
     expect(opLine(op({ opId: 'own-3-transfer', kind: 'transfer', amountUsdc: '1500000', to: `0x${'c'.repeat(40)}` }))).toBe('Withdrew 1.50 USDC to 0xcccc…cccc')
   })
   test('history hides internal attempts and superseded failures', () => {
@@ -787,13 +790,13 @@ describe('funds by token and what Mamoru is doing', () => {
     expect(usd(split({ ...midEntry, idle: undefined }, null).total)).toBe('3.74')
   })
 
-  test('Home says the money is being placed and lists each idle token when there is more than one', async () => {
+  test('Home says the money is being placed; the idle note counts every token in USDC (otto/mamoru#486: no per-token list)', async () => {
     const { text, html } = await renderRoute('/', fixtureSession, midEntry)
     expect(text).toContain('Total value 5.00 USDC')
-    expect(text).toContain('Idle capital 5.00 USDC Show + Base · 3.74 USDC · 1.25 USDT (1.25 USDC) being placed')
-    expect(html).toContain('data-testid="idle-token"')
-    expect(text).toContain('3.74 USDC')
-    expect(text).toContain('1.25 USDT')
+    // otto/mamoru#486: one idle note, every token counted in its USDC value; the status line says it is being placed.
+    expect(text).toContain('Putting 3.74 USDC to work.')
+    expect(text).toContain('Idle 5.00 USDC waits for the next move.')
+    expect(html).not.toContain('data-testid="idle-token"')
     expect(text).toContain('Putting 3.74 USDC to work. This takes a few seconds.')
   })
 
@@ -881,12 +884,15 @@ describe('funds by token and what Mamoru is doing', () => {
     expect(holdings(placed)!.map((h) => h.token)).toEqual(['USDT', 'USDC'])
     const { text, html } = await renderRoute('/', fixtureSession, placed)
     expect(html).not.toContain('data-testid="idle-token"')
-    expect(text).toContain('Idle capital 0.00 USDC Show + Base · 0.00 USDC nothing idle')
+    // Under dust: no idle note at all.
+    expect(html).not.toContain('data-testid="idle-note"')
+    expect(text).not.toContain('Idle 0.00')
   })
 
   test('an account with nothing in progress keeps the plain label', async () => {
     const { text } = await renderRoute('/', fixtureSession, { ...midEntry, engine: { placing: false, nextReviewAt: null } })
-    expect(text).toContain('Base · 3.74 USDC · 1.25 USDT (1.25 USDC) waiting to be placed')
+    expect(text).toContain('Idle 5.00 USDC waits for the next move.')
+    expect(text).not.toContain('Putting')
   })
 })
 
