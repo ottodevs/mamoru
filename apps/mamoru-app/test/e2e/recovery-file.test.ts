@@ -168,6 +168,13 @@ describe('non-ASCII passwords', () => {
     expect(await withDecryptedKey(ks, 'recovery-①-password', hex)).toBe(SECRET)
     expect(await code(withDecryptedKey(ks, 'recovery-1-password', hex))).toBe('wrong-password')
   })
+  test('a new recovery file refuses a password other wallets would read differently, accepts one they read the same', async () => {
+    expect(await code(createRecoveryFile('recovery-①-password', FAST))).toBe('password-not-portable')
+    expect(await code(createRecoveryFile('ﬁle-password-long', FAST))).toBe('password-not-portable') // ligature
+    const ok = await createRecoveryFile('contraseña-segura-ü', FAST) // precomposed accents are NFKC-stable
+    const msg = recoveryChallenge(ok.address, 'n', 't')
+    expect((await proveRecoveryFile(ok.keystore, 'contraseña-segura-ü', ok.address, msg)).address).toBe(ok.address)
+  })
   test('a file written from the NFKC form (ethers) still opens with the password as typed', async () => {
     const ks = await encryptKeystore(key, 'recovery-①-password'.normalize('NFKC'), FAST)
     expect(await withDecryptedKey(ks, 'recovery-①-password', hex)).toBe(SECRET)
