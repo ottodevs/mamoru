@@ -70,7 +70,7 @@ describe('History (v23)', () => {
     expect(historyUsdc(by('Withdrew'))).toBe('−100.00')
     expect(historyUsdc(by('Added'))).toBe('+120.00')
     expect(historyUsdc(by('Deposited'))).toBe('40.00')
-    expect(historyUsdc(by('Moved your'))).toBe('')
+    expect(historyUsdc(by('Moved WETH / USDC'))).toBe('')
     expect(historyWhen('2026-11-29T09:12:00')).toBe('29 Nov 09:12')
   })
   test('↓ DOWNLOAD: every operation as CSV, whatever the filter, with its explorer link', () => {
@@ -86,5 +86,29 @@ describe('History (v23)', () => {
     expect(csv).toContain(',-100.00,')
     expect(historyCsv([{ ...rows[0]!, detail: '-1+1' }], () => '')).toContain(",'-1+1,")
     expect(historyCsv([{ ...rows[0]!, detail: 'a\rb' }], () => '')).toContain('"a\rb"')
+  })
+})
+
+// otto/mamoru#486 (8.2, mockup v32): a running move is a plan inside Working capital; done, one History row with its steps.
+describe('Action plan (8.2)', () => {
+  test('Working capital: the status line, IN PROGRESS, step 2 of 3, the move, the bar and its three steps', async () => {
+    const { dashboardV23, v23PlanOps } = await import('../../src/web/fixtures/money.ts')
+    const { activePlan } = await import('../../src/web/lib/plan.ts')
+    const { Working } = await import('../../src/web/routes/home.tsx')
+    const plan = activePlan(v23PlanOps('running', NOW), undefined, NOW)
+    const { f, s } = wholeMoney(dashboardV23(NOW))
+    const { text, html } = render(<Working f={f} s={s} onStop={null} plan={plan} />)
+    expect(text).toContain('Mamoru is moving your WETH / USDC pool to a new range. IN PROGRESS step 2 of 3 Moving the WETH / USDC pool to a new range')
+    expect(text).toContain('1 of 3 · Take the position out of the old range 2 of 3 · Swap 41.20 USDC for 0.0115 WETH 3 of 3 · Put it back in a new range')
+    expect(html).toContain('aria-valuenow="1"')
+    expect(html).toContain('aria-current="step"')
+    expect(render(<Working f={f} s={s} onStop={null} />).html).not.toContain('data-testid="action-plan"')
+  })
+  test('History: the live move is not a row; the finished one is one row, "3 steps ›"', async () => {
+    const { v23PlanOps } = await import('../../src/web/fixtures/money.ts')
+    const running = [...v23PlanOps('running', NOW), ...v23Ops(NOW)]
+    expect(render(<History ops={running} live="eng-9-1-op-21-rerange" />).text).not.toContain('Moving your')
+    const { text } = render(<History ops={[...v23PlanOps('done', NOW), ...v23Ops(NOW)]} />)
+    expect(text).toContain('Moved WETH / USDC to a new range 3 steps ›')
   })
 })

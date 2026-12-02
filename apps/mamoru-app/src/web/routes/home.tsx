@@ -2,7 +2,7 @@ import type { ApyView, FundingView, WorkedView, Hex0x, MoneyInFlight, OpView, Ov
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
-import { depositArrived, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, usePools, useSession, useVsIdle, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
+import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, usePools, useSession, useVsIdle, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
 import { AssetPicker } from '../components/asset-picker.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
@@ -20,6 +20,8 @@ import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENT
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
+import { ActionPlan, PlanSteps } from '../components/action-plan.tsx'
+import { activePlan, type Plan } from '../lib/plan.ts'
 import { parseUsdc, useOwnerAction } from '../lib/owner-flow.ts'
 import { bridgeStuck, chainLabel, pairLabel, poolAddress, poolTokens, positionAmounts, progressLine, vaultAddress } from '../lib/positions.ts'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
@@ -521,7 +523,7 @@ function holdsApply(p: { chainId?: number }, homeChain: number): boolean {
  * Notices that need the owner's signature are never passed here: they are the "Needs your signature" band above
  * everything (otto/mamoru#470, SignBanner).
  */
-export function Working({ f, s, apy, price = null, onStop, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [] }: { f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStop: (() => void) | null; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
+export function Working({ f, s, apy, price = null, onStop, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null }: { /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStop: (() => void) | null; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
   const n = f.positions.length
   const homeChain = useChain().chainId
   // otto/mamoru#216: targets are shares of the whole account, sleeves on other chains included; while their value is
@@ -531,7 +533,7 @@ export function Working({ f, s, apy, price = null, onStop, onStart = null, other
   const accountTotal = f.money ? (f.money.complete && unreadChains(f.money).length === 0 ? BigInt(f.money.totalUsdc) : null) : s.priced && otherChainsUsdc !== null ? s.total + otherChainsUsdc : null
   const rows = positionRates(f, apy, price, accountTotal)
   // An operation in flight says what it is; between operations the engine says whether more is coming and when it looks next.
-  const line = progressLine(f.progress) ?? engineLine(f)
+  const line = plan?.line ?? progressLine(f.progress) ?? engineLine(f)
   const bridge = f.progress?.bridge
   const order = bySize(rows)
   const allNotes: ReactNode[] = [
@@ -575,6 +577,7 @@ export function Working({ f, s, apy, price = null, onStop, onStart = null, other
           {line}
         </p>
       ) : null}
+      {plan ? <ActionPlan plan={plan} /> : null}
       {allNotes.length ? <div className="wc-notes">{allNotes}</div> : null}
       {n === 0 ? (
         <p className="m-0 pt-3 text-[0.95rem] text-stone">{homeCopy.nothingPlaced}</p>
@@ -773,12 +776,14 @@ function DownloadMark() {
  * WHEN · BUCKET · WHAT HAPPENED · USDC · TX (on a phone: tag, date and link, then the sentence and its detail), 8 at a
  * time, and ↓ DOWNLOAD of the account's operations. What each row says is lib/history.ts's (otto/mamoru#472).
  */
-export function History({ ops, onRetry, loaded = true }: { ops: OpView[]; onRetry?: (kind: OpView['kind']) => void; loaded?: boolean }) {
+export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpView[]; onRetry?: (kind: OpView['kind']) => void; loaded?: boolean; /** otto/mamoru#486: the move shown as a plan in Working capital, left out here until done. */ live?: string | null }) {
   const chain = useChain()
   // otto/mamoru#219: a range move is one entry, and any entry opens its detail (reason, cost, range, transactions).
   // otto/mamoru#472: each row says its bucket, what happened and a detail line; internal steps are hidden.
-  const rows = historyRows(ops, { chainName: chain.name })
+  const rows = historyRows(ops, { chainName: chain.name, live })
   const [openId, setOpenId] = useState<string | null>(null)
+  // otto/mamoru#486 (8.2): a finished move's row opens its steps in place.
+  const [stepsOf, setStepsOf] = useState<string | null>(null)
   const [filter, setFilter] = useState<HistoryBucket | 'all'>('all')
   const [shown, setShown] = useState(HISTORY_PAGE)
   const opened = openId ? rows.find((r) => r.id === openId)?.entry : undefined
@@ -884,13 +889,15 @@ export function History({ ops, onRetry, loaded = true }: { ops: OpView[]; onRetr
                   <span className="sr-only">{homeCopy.colBucket} </span>
                   <span className={`hist-tag hist-tag-${r.bucket}`}>{BUCKET_LABEL[r.bucket]}</span>
                 </span>
-                <button type="button" className={`row-open hist-what${r.tone === 'done' ? '' : ' text-stone'}`} onClick={() => setOpenId(r.id)} aria-haspopup="dialog">
+                <button type="button" className={`row-open hist-what${r.tone === 'done' ? '' : ' text-stone'}`} onClick={() => (r.steps ? setStepsOf(stepsOf === r.id ? null : r.id) : setOpenId(r.id))} aria-haspopup={r.steps ? undefined : 'dialog'} aria-expanded={r.steps ? stepsOf === r.id : undefined}>
                   {r.text}
                   {r.detail ? (
-                    <span className="hist-detail" data-testid="op-detail">
+                    <span className={`hist-detail${r.steps ? ' hist-steps-x' : ''}`} data-testid="op-detail">
                       {r.detail}
+                      {r.steps ? ' ›' : null}
                     </span>
                   ) : null}
+                  {r.steps && stepsOf === r.id ? <PlanSteps steps={r.steps} /> : null}
                 </button>
                 <span className={`hist-usdc${r.usdc?.sign === '+' ? ' pos' : r.usdc?.sign === '-' ? ' neg' : ''}`}>
                   {amount ? (
@@ -1547,10 +1554,14 @@ export function HomeView({ accountKey }: { accountKey: string }) {
   // the row before it answers with the new balance, so the one read after this shows it).
   const lastFunding = useRef(funding.data)
   useEffect(() => {
-    if (depositArrived(lastFunding.current, funding.data)) void qc.invalidateQueries({ queryKey: queryKeys.ops(accountKey) })
+    // otto/mamoru#486: and when the engine starts, moves on or ends a step, for the plan in Working capital (the history
+    // is not polled between two steps, when no op is in flight).
+    if (depositArrived(lastFunding.current, funding.data) || engineStepMoved(lastFunding.current, funding.data)) void qc.invalidateQueries({ queryKey: queryKeys.ops(accountKey) })
     if (funding.data) lastFunding.current = funding.data
   }, [funding.data, qc, accountKey])
   const signedOut = funding.error instanceof ApiRequestError && funding.error.status === 401
+  // otto/mamoru#486 (8.2): the move the engine is working through, as a plan inside Working capital.
+  const plan = activePlan(opList, funding.data)
   useEffect(() => {
     if (signedOut) void qc.invalidateQueries({ queryKey: queryKeys.session })
   }, [signedOut, qc])
@@ -1759,9 +1770,9 @@ export function HomeView({ accountKey }: { accountKey: string }) {
           {/* otto/mamoru#311: the one approval says when it is done; that needs no signature, so it stays a card here. */}
           {!canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
           {/* otto/mamoru#263: the move to the mix with Monad, step by step, while it runs and for a day after. */}
-          {noPositions ? capNotes : <Working f={whole!.f} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} notes={[...(readingNotes ? [readingNotes] : []), ...(capNotes ? [capNotes] : [])]} onStop={!fromChain && (f.active || whole!.f.positions.length > 0) ? () => setDialog('stop') : null} onStart={canRestart ? start : null} />}
+          {noPositions ? capNotes : <Working plan={plan} f={whole!.f} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} notes={[...(readingNotes ? [readingNotes] : []), ...(capNotes ? [capNotes] : [])]} onStop={!fromChain && (f.active || whole!.f.positions.length > 0) ? () => setDialog('stop') : null} onStart={canRestart ? start : null} />}
           <Idle f={whole!.f} s={whole!.s} home={s as Split} />
-          <History ops={opList} onRetry={retry} loaded={ops.isSuccess} />
+          <History ops={opList} onRetry={retry} loaded={ops.isSuccess} live={noPositions ? null : (plan?.id ?? null)} />
         </>
       )}
       <SiteFooter />

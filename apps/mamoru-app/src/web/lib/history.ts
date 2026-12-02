@@ -3,6 +3,7 @@ import { formatAmount } from './format.ts'
 import { usd } from './money.ts'
 import { feesOf, historyEntries, moveLine, moveState, stepOf, type Entry, type Step } from './moves.ts'
 import { historyOps, opLine, opTone } from './ops.ts'
+import { moveSteps, pair, stepLabels } from './plan.ts'
 import { chainLabel, pairLabel, poolTokens, vaultName, vaultProtocol } from './positions.ts'
 import { bucketOf } from './rates.ts'
 
@@ -31,6 +32,8 @@ export type HistoryRow = {
   tone: 'done' | 'pending' | 'retry'
   /** The entry the row came from: its detail sheet, and the owner op a retry approves again. */
   entry: Entry
+  /** otto/mamoru#486 (8.2): a finished range move's steps, "1 of 3 · …", listed under its one row. */
+  steps?: string[]
 }
 
 /** Engine steps the owner never sees as rows: the swaps that adjust token amounts, standalone converts and trims. */
@@ -130,15 +133,23 @@ function opRow(op: OpView, all: readonly OpView[], chainName: string): HistoryRo
  * internal steps hidden, and a withdrawal the Stable vault paid followed by its own Stable row.
  * `chainName`: the chain these ops are on (one sleeve's GET /ops).
  */
-export function historyRows(ops: readonly OpView[], opts: { chainName?: string; now?: number } = {}): HistoryRow[] {
+export function historyRows(ops: readonly OpView[], opts: { chainName?: string; now?: number; /** otto/mamoru#486: the move Working capital shows as a plan while it runs. */ live?: string | null } = {}): HistoryRow[] {
   const chainName = opts.chainName ?? 'Base'
   const rows: HistoryRow[] = []
   for (const e of historyEntries(historyOps([...ops]), opts.now)) {
     if (e.type === 'move') {
       const m = e.move
+      if (m.id === opts.live) continue
       const last = [...m.ops].reverse().find((o) => o.txHash)
       const s = moveState(m)
-      rows.push({ id: m.id, at: m.updatedAt, bucket: 'pools', text: moveLine(m), detail: moveDetail(m.why), usdc: null, txHash: last?.txHash ?? null, tone: s === 'done' ? 'done' : 'pending', entry: e })
+      // otto/mamoru#486 (8.2, mockup v32): a finished move is one row, "Moved X / Y to a new range", with its steps.
+      if (s === 'done') {
+        const steps = stepLabels(moveSteps(m))
+        const text = m.why === 'merge' ? moveLine(m) : `Moved ${pair(m.pool)} to a new range`
+        rows.push({ id: m.id, at: m.updatedAt, bucket: 'pools', text, detail: `${steps.length} steps`, usdc: null, txHash: last?.txHash ?? null, tone: 'done', entry: e, steps })
+        continue
+      }
+      rows.push({ id: m.id, at: m.updatedAt, bucket: 'pools', text: moveLine(m), detail: moveDetail(m.why), usdc: null, txHash: last?.txHash ?? null, tone: 'pending', entry: e })
       continue
     }
     const op = e.op
