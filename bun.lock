@@ -18,6 +18,8 @@
         "@mamoru/operator-auth": "workspace:*",
         "@mamoru/policy": "workspace:*",
         "@mamoru/registry": "workspace:*",
+        "@noble/curves": "1.9.1",
+        "@noble/hashes": "1.8.0",
         "@tanstack/react-query": "5.101.2",
         "@tanstack/react-router": "1.170.39",
         "hono": "4.13.9",
