@@ -692,7 +692,7 @@ export function vsIdlePartial() {
     breakdown: { ...v.breakdown, priceMoveUsd: null, netUsd: null },
     status: 'partial' as const,
     notCounted: ['flows' as const],
-    values: v.series.map((p) => ({ day: p.day, usd: Math.round((v.netDeposited.usd + p.netUsd) * 100) / 100 })),
+    values: v.values,
     series: [],
   }
 }
@@ -712,6 +712,9 @@ export function vsIdleFixture(down = false) {
   })
   const last = series[n - 1]!
   const deposited = 1020
+  // otto/mamoru#486: net deposited by day, a step on each flow: 920 in, 150 more on day 20, 50 out on day 33.
+  const depAt = (i: number) => (i < 20 ? 920 : i < 33 ? 1070 : deposited)
+  const values = series.map((p, i) => ({ day: p.day, usd: r2(depAt(i) + p.netUsd) }))
   return {
     asOf: new Date().toISOString(),
     totalUsd: r2(deposited + end + 3.16),
@@ -727,5 +730,6 @@ export function vsIdleFixture(down = false) {
     status: 'complete' as const,
     notCounted: [],
     series,
+    values,
   }
 }
