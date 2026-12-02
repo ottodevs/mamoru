@@ -71,14 +71,26 @@ describe('series', () => {
     expect(guardApr(days)).toBeUndefined()
     expect(aprRun(days)).toEqual([])
   })
-  test('#474: Total value and Earned per day keep every valid day; a day not known in the middle no longer blanks the days before it', () => {
+  test('#474: an incomplete day is a gap and keeps the days before it; a day the owner guard withholds still ends the series', () => {
     const dep = (day: string, owners: number, complete = true) => ({ day, usd: 70, owners: new Set(Array.from({ length: owners }, (_, i) => `o${i}`)), complete })
     const earn = (day: string, owners: number, complete = true) => ({ ...dep(day, owners, complete), collectedUsd: 0, collectors: new Set<string>() })
-    const days = ['2026-10-18', '2026-10-24', '2026-10-25', '2026-10-26', '2026-10-27']
-    const v = guardStats({ ...empty(), totalDeposits: [dep(days[0]!, 3), dep(days[1]!, 4), dep(days[2]!, 0, false), dep(days[3]!, 2), dep(days[4]!, 4)], earnedPerDay: [earn(days[0]!, 5), earn(days[1]!, 3), earn(days[2]!, 0, false), earn(days[3]!, 6), earn(days[4]!, 6, false)] })
-    // 25 Oct is not known; 26 Oct has 2 owners behind its total value (k >= 3 still withholds it); 27 Oct's earned is not known.
-    expect(v.series.totalDeposits?.map((p) => p.day)).toEqual(['2026-10-18', '2026-10-24', '2026-10-27'])
+    // 25 Oct has no daily close (incomplete): a gap, 18 and 24 Oct stay.
+    const v = guardStats({ ...empty(), totalDeposits: [dep('2026-10-18', 3), dep('2026-10-24', 4), dep('2026-10-25', 0, false), dep('2026-10-26', 4)], earnedPerDay: [earn('2026-10-18', 5), earn('2026-10-24', 3), earn('2026-10-25', 0, false), earn('2026-10-26', 6), earn('2026-10-27', 6, false)] })
+    expect(v.series.totalDeposits?.map((p) => p.day)).toEqual(['2026-10-18', '2026-10-24', '2026-10-26'])
     expect(v.series.earnedPerDay?.map((p) => p.day)).toEqual(['2026-10-18', '2026-10-24', '2026-10-26'])
+  })
+
+  test('#474: a day withheld for fewer than 3 owners cannot be derived by differencing Total earned and the published days', () => {
+    const earn = (day: string, usd: number, owners: number, complete = true) => ({ day, usd, owners: new Set(Array.from({ length: owners }, (_, i) => `o${i}`)), complete, collectedUsd: 0, collectors: new Set<string>() })
+    // 21 Oct: complete but 2 owners. Publishing 20 and 22 Oct around it would give 21 Oct = total - published days.
+    const days = [earn('2026-10-20', 5, 5), earn('2026-10-21', 7, 2), earn('2026-10-22', 3, 5), earn('2026-10-23', 0, 0, false), earn('2026-10-24', 4, 5)]
+    const v = guardStats({ ...empty(), snapshots: { totalEarned: fig(19, 5) }, earnedPerDay: days })
+    const published = v.series.earnedPerDay ?? []
+    expect(published.map((p) => p.day)).toEqual(['2026-10-22', '2026-10-24'])
+    // What differencing yields is 20 and 21 Oct together (5 owners), never 21 Oct alone.
+    const rest = 19 - published.reduce((a, p) => a + p.usd, 0)
+    expect(rest).toBe(5 + 7)
+    expect(published.some((p) => p.day < '2026-10-21')).toBe(false)
   })
 
   test('validRun drops up to 3 invalid trailing points, then keeps the run; a hole inside cuts the run; a longer tail is stale', () => {

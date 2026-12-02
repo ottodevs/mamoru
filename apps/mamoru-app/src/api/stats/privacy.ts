@@ -6,7 +6,7 @@
 // shown slice joins it (so a hidden slice can never be read as the total minus the rest); if no slice is left to join,
 // the whole split is withheld.
 // APR series keep their longest run of valid days ending at the last one; the Total value and Earned per day series
-// keep every valid day (otto/mamoru#474). Accepted on purpose (owners' decisions): the
+// skip incomplete days as gaps but still end at a day the owner guard withholds (otto/mamoru#474). Accepted on purpose (owners' decisions): the
 // largest account's value (S9) and the accounts count (S7) are exact, and two readings can be subtracted (plan §3.7).
 import type { StatsAprPoint, StatsFigure, StatsSlice, StatsView } from '@mamoru/domain'
 
@@ -104,12 +104,22 @@ export const aprRun = (days: readonly GuardAprDay[]): GuardAprDay[] => validRun(
 export const seriesRun = <T>(points: readonly T[], ok: (p: T) => boolean, incomplete: (p: T) => boolean): T[] => validRun(points, ok, incomplete, Number.POSITIVE_INFINITY)
 
 /**
- * The days a TOTAL VALUE or EARNED PER DAY chart publishes (otto/mamoru#474): every closed day that is valid on its own.
- * A day that is not (no daily rows, a figure not known, fewer than 3 owners) is left out, and the page shows it as a
- * gap: one missing day (25 Oct 2026, a day the daily close was not written) no longer blanks every day before it.
+ * The days a TOTAL VALUE or EARNED PER DAY chart publishes (otto/mamoru#474): from the last day back, every valid day;
+ * a day that is not complete (no daily close, a figure not known: 25 Oct 2026) is skipped as a gap and no longer blanks
+ * the days before it. A complete day withheld by the owner guard (or not finite) still ends the series there, as
+ * before: published days on both sides of it would let Total earned minus the published days give that one day.
  * These charts have no window that spans days, so they need no contiguity; the APR series keep theirs (7-day average).
  */
-export const seriesDays = <T>(points: readonly T[], ok: (p: T) => boolean): T[] => points.filter(ok)
+export function seriesDays<T>(points: readonly T[], ok: (p: T) => boolean, incomplete: (p: T) => boolean): T[] {
+  const out: T[] = []
+  for (let i = points.length - 1; i >= 0; i--) {
+    const p = points[i]!
+    if (incomplete(p)) continue
+    if (!ok(p)) break
+    out.push(p)
+  }
+  return out.reverse()
+}
 
 /** Daily APR (percent) and, once 7 valid days exist, the 7-day figure from 7-day sums (capital-weighted, no compounding). */
 export function guardApr(days: readonly GuardAprDay[] | undefined): StatsAprPoint[] | undefined {
@@ -141,12 +151,12 @@ export function guardStats(input: GuardInput): StatsView {
   const all = guardApr(input.apr.all)
   const base = guardApr(input.apr.base)
   const monad = guardApr(input.apr.monad)
-  const earnedPerDay = seriesDays(input.earnedPerDay, (p) => p.complete && finite(p.usd) && finite(p.collectedUsd) && enoughOwners(p.owners.size)).map((p) => ({
+  const earnedPerDay = seriesDays(input.earnedPerDay, (p) => p.complete && finite(p.usd) && finite(p.collectedUsd) && enoughOwners(p.owners.size), (p) => !p.complete).map((p) => ({
     day: p.day,
     usd: round(p.usd, 'cents'),
     ...(enoughOwners(p.collectors.size) || p.collectedUsd === 0 ? { collectedUsd: round(p.collectedUsd, 'cents') } : {}),
   }))
-  const totalDeposits = seriesDays(input.totalDeposits, (p) => p.complete && finite(p.usd) && enoughOwners(p.owners.size)).map((p) => ({ day: p.day, usd: round(p.usd, 'dollars') }))
+  const totalDeposits = seriesDays(input.totalDeposits, (p) => p.complete && finite(p.usd) && enoughOwners(p.owners.size), (p) => !p.complete).map((p) => ({ day: p.day, usd: round(p.usd, 'dollars') }))
   const series: StatsView['series'] = {}
   if (all) series.apr = { all, ...(base ? { base } : {}), ...(monad ? { monad } : {}) }
   if (earnedPerDay.length) series.earnedPerDay = earnedPerDay
