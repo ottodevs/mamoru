@@ -3,28 +3,25 @@ import { deleteCookie } from 'hono/cookie'
 import type { SessionView, SignInChallenge } from '@mamoru/domain'
 import type { AppEnv } from '../context.ts'
 import { apiError } from '../errors.ts'
-import { accountByCredential, advanceSignCount, markPasskeyVerified, type AccountRow } from '../accounts/store.ts'
+import { accountByCredential, markPasskeyVerified } from '../accounts/store.ts'
 import { issueChallenge, openChallenge, spendChallenge } from './challenge.ts'
 import { SIGNIN_LIMITS, allow, count, countNothing, credentialKey, ipKey } from './rate-limit.ts'
 import { assertionShape } from '@mamoru/account/live'
 import { SESSION_COOKIE } from './device-session.ts'
-import { DECOY_KEY, checkClaims, decodeB64url, signCountOf, verifyP256 } from './webauthn.ts'
+import { assertionOf, readBody, verifyOwner } from './owner-assertion.ts'
 
 // Returning owner (otto/mamoru#6): a device without a session proves it holds the passkey that owns an account, and
 // gets the same device session onboarding gives. No new authority: owner transactions still need a passkey signature each.
 
-const MAX_BODY_BYTES = 8 * 1024
-const CREDENTIAL_ID = /^[A-Za-z0-9_-]{16,1023}$/
-
 /** One answer for every refusal: the caller never learns which check failed, or whether the credential exists. */
-const refused = (c: Context, why: string) => {
+export const refused = (c: Context, why: string) => {
   console.log(`signin refused: ${why}`)
   return apiError(c, 401, 'Sign-in failed.', 'AUTH_SIGNIN_FAILED')
 }
-const slowDown = (c: Context) => apiError(c, 429, 'Too many sign-in attempts. Wait a few minutes and try again.', 'AUTH_RATE_LIMITED')
+export const slowDown = (c: Context) => apiError(c, 429, 'Too many sign-in attempts. Wait a few minutes and try again.', 'AUTH_RATE_LIMITED')
 
 /** The site this request was served on. app.mamoru.lol and beta.mamoru.lol are different RP IDs and stay separate identities. */
-function site(c: Context): { origin: string; rpId: string } {
+export function site(c: Context): { origin: string; rpId: string } {
   const url = new URL(c.req.url)
   return { origin: url.origin, rpId: url.hostname }
 }
@@ -48,48 +45,20 @@ signIn.post('/signin', async (c) => {
   const ip = c.req.header('cf-connecting-ip') ?? 'unknown'
   if (!(await allow(db, await ipKey(secret, ip), SIGNIN_LIMITS.perIp, now))) return slowDown(c)
 
-  if (Number(c.req.header('content-length') ?? '0') > MAX_BODY_BYTES) return refused(c, 'body')
-  const text = await c.req.text()
-  if (text.length > MAX_BODY_BYTES) return refused(c, 'body')
-  let body: Record<string, unknown>
-  try {
-    const parsed: unknown = JSON.parse(text)
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return refused(c, 'body')
-    body = parsed as Record<string, unknown>
-  } catch {
-    return refused(c, 'body')
-  }
-  const credentialId = body.credentialId
-  const authenticatorData = decodeB64url(body.authenticatorData, 2048)
-  const clientDataJSON = decodeB64url(body.clientDataJSON, 4096)
-  const signature = decodeB64url(body.signature, 256)
-  if (typeof credentialId !== 'string' || !CREDENTIAL_ID.test(credentialId) || !authenticatorData || !clientDataJSON || !signature) return refused(c, 'body')
+  const body = await readBody(c)
+  const a = body ? assertionOf(body) : null
+  if (!body || !a) return refused(c, 'body')
+  const { credentialId, authenticatorData, clientDataJSON, signature } = a
 
   const opened = await openChallenge(secret, rpId, body.token, now)
   if (!opened) return refused(c, 'challenge token')
   // Spent before anything is verified: one challenge is one attempt, and a captured assertion cannot be sent again.
   if (!(await spendChallenge(db, opened.challenge, opened.exp, now))) return refused(c, 'challenge replayed')
 
-  // From here on every request does the same work whatever is wrong with it: the claims are evaluated, the account
-  // row is read, one P-256 verification runs (against the decoy key when no account has this credential), and the
-  // outcome is decided at the end. A caller cannot tell an unknown credential from a wrong key or a refused flag by
-  // the status, the body, or what the request cost.
-  const claims = await checkClaims({ authenticatorData, clientDataJSON, signature }, { challenge: opened.challenge, origin, rpId })
+  // From here on every request does the same work whatever is wrong with it (owner-assertion.ts): the account row is
+  // read and verifyOwner runs, and the outcome is decided at the end.
   const row = await accountByCredential(db, c.var.settings.chainId, credentialId)
-  const verified = await verifyP256(row ? { x: row.passkey_x, y: row.passkey_y } : DECOY_KEY, claims.signed, signature)
-  const account: AccountRow | null = row && verified ? row : null
-
-  let why: string | null = claims.reason ?? (account ? null : row ? 'signature' : 'credential')
-  if (!why && account) {
-    // Signature counter (WebAuthn 7.2 step 22). Synced passkeys always report 0 and are accepted. Once a counter was
-    // seen, it must increase: one that does not is a second copy of the authenticator, and that assertion is refused.
-    const seen = signCountOf(authenticatorData)
-    const stored = account.passkey_sign_count ?? 0
-    if ((seen !== 0 || stored !== 0) && !(seen > stored && (await advanceSignCount(db, account.account_key, seen)))) {
-      console.warn(`signin: signature counter did not increase for account ${account.account_key} (stored ${stored}, got ${seen})`)
-      why = 'sign count'
-    }
-  }
+  const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row)
   if (why || !account) {
     // Failures are counted per credential only here (complete assertion, valid challenge) and only for credentials that
     // exist; the count is for the log and never refuses anyone. An unknown credential runs the same statements on no row.

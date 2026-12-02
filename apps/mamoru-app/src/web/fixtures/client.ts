@@ -422,6 +422,12 @@ export const fixtureClient: ApiClient = {
     liveState.owner = true
     return delay(fixtureSession)
   },
+  supportChallenge: () =>
+    delay({ challenge: 'Zml4dHVyZS1jaGFsbGVuZ2UtMzItYnl0ZXMtbG9uZy0wMDQ', token: 'fixture', rpId: 'localhost', credentialId: 'Zml4dHVyZS1jcmVkZW50aWFs', expiresAt: new Date(Date.now() + 300_000).toISOString() }),
+  supportSignIn: () => {
+    liveState.owner = true
+    return delay(fixtureSession)
+  },
   recoveryKit: () => delay({ chainId: 8453, address: FIXTURE_ADDRESS, fixture: true }),
   ackRecovery: () => {
     liveState.kitSaved = true

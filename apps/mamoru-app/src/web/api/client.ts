@@ -23,6 +23,8 @@ import type {
   SessionView,
   SignInChallenge,
   SignInRequest,
+  SupportSignInChallenge,
+  SupportSignInRequest,
   SleeveView,
   StatsView,
   TransferPlan,
@@ -82,6 +84,9 @@ export type ApiClient = {
   /** Returning owner: a one-time challenge, then the passkey assertion over it. signIn sets the session cookie. */
   signInChallenge(): Promise<SignInChallenge>
   signIn(body: SignInRequest): Promise<SessionView>
+  /** otto/mamoru#488: a support link's challenge (asks for its account's credential only), then the assertion over it. */
+  supportChallenge(link: string): Promise<SupportSignInChallenge>
+  supportSignIn(body: SupportSignInRequest): Promise<SessionView>
   /** otto/mamoru#473: Log out. The server clears this device's session cookie. */
   signOut(): Promise<{ ok: true }>
   recoveryKit(accountKey: string): Promise<unknown>
@@ -193,6 +198,8 @@ export const httpClient: ApiClient = {
   createOwner: (body) => request<OwnerResponse>('/api/onboarding/owner', { method: 'POST', body: JSON.stringify(body) }),
   signInChallenge: () => post<SignInChallenge>('/api/auth/challenge'),
   signIn: (body) => post<SessionView>('/api/auth/signin', body),
+  supportChallenge: (link) => post<SupportSignInChallenge>('/api/auth/support/challenge', { link }),
+  supportSignIn: (body) => post<SessionView>('/api/auth/support/signin', body),
   signOut: () => post<{ ok: true }>('/api/auth/signout'),
   recoveryKit: (accountKey) => request<unknown>(`/api/onboarding/kit?accountKey=${encodeURIComponent(accountKey)}`),
   ackRecovery: (accountKey) =>

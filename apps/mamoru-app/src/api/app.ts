@@ -5,6 +5,7 @@ import { ConfigError, liveFunds, readSettings } from './env.ts'
 import { apiError } from './errors.ts'
 import { DeviceSessionAuth } from './auth/device-session.ts'
 import { signIn } from './auth/routes.ts'
+import { supportSignIn } from './auth/support-link.ts'
 import { sameOrigin } from './middleware/origin.ts'
 import { accountReadLimit } from './middleware/read-limit.ts'
 import { onboarding } from './onboarding/routes.ts'
@@ -94,6 +95,8 @@ export function createApp(options: AppOptions = {}) {
   })
 
   app.route('/api/auth', signIn)
+  // otto/mamoru#488: one-time support link that asks for the account's stored credential id.
+  app.route('/api/auth/support', supportSignIn)
   app.route('/api/onboarding', onboarding)
   // otto/mamoru#238: the chain read the funding route answers with when the operator cannot (same fetch as other-chains).
   const chainFetch: ChainFetch = options.chainFetch ?? ((input, init) => fetch(input, init))
