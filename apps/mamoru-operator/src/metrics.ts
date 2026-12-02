@@ -320,12 +320,30 @@ export function componentOf(pathname: string): Component {
   return m && (COMPONENTS as readonly string[]).includes(m[1]!) ? (m[1] as Component) : 'unlabelled'
 }
 
+/** Hourly buckets persisted as `{ hourStart, data }` entries; malformed ones are dropped. */
+function loadRing(entries: unknown[], into: Map<number, Buckets>): void {
+  for (const e of entries) {
+    const hourStart = (e as { hourStart?: unknown } | null)?.hourStart
+    const data = (e as { data?: unknown } | null)?.data
+    if (typeof hourStart !== 'number' || !Number.isFinite(hourStart) || !data || typeof data !== 'object' || Array.isArray(data)) continue
+    const b = new Buckets()
+    b.load(data as RpcSnapshot)
+    into.set(hourStart, b)
+  }
+}
+
 export class RpcMetrics {
   private cumulative = new Buckets()
   private ring = new Map<number, Buckets>()
   /** The same traffic by component and method (the provider key of these buckets is the component). */
   private byComponent = new Buckets()
   private byComponentRing = new Map<number, Buckets>()
+  /**
+   * otto/mamoru#499: requests the proxy answered without asking any provider (block clock, read cache, a read shared in
+   * flight), by component and method: what the caches save, beside what reached a provider (`byComponent`).
+   */
+  private saved = new Buckets()
+  private savedRing = new Map<number, Buckets>()
   private lastPersistAt = 0
   private readonly file: string
   /** Log ranges per provider since this process started (in memory only, like the engine health). */
@@ -348,16 +366,10 @@ export class RpcMetrics {
       this.budget.load((raw as { budget?: unknown }).budget)
       const comp = (raw as { components?: { cumulative?: unknown; ring?: unknown } }).components
       if (comp?.cumulative && typeof comp.cumulative === 'object' && !Array.isArray(comp.cumulative)) this.byComponent.load(comp.cumulative as RpcSnapshot)
-      if (Array.isArray(comp?.ring)) {
-        for (const e of comp.ring) {
-          const hourStart = (e as { hourStart?: unknown } | null)?.hourStart
-          const data = (e as { data?: unknown } | null)?.data
-          if (typeof hourStart !== 'number' || !Number.isFinite(hourStart) || !data || typeof data !== 'object' || Array.isArray(data)) continue
-          const b = new Buckets()
-          b.load(data as RpcSnapshot)
-          this.byComponentRing.set(hourStart, b)
-        }
-      }
+      if (Array.isArray(comp?.ring)) loadRing(comp.ring, this.byComponentRing)
+      const saved = (raw as { saved?: { cumulative?: unknown; ring?: unknown } }).saved
+      if (saved?.cumulative && typeof saved.cumulative === 'object' && !Array.isArray(saved.cumulative)) this.saved.load(saved.cumulative as RpcSnapshot)
+      if (Array.isArray(saved?.ring)) loadRing(saved.ring, this.savedRing)
       if (Array.isArray(raw.ring)) {
         for (const e of raw.ring) {
           if (!e || typeof e !== 'object') continue
@@ -386,6 +398,7 @@ export class RpcMetrics {
     const cutoff = now - RING_HOURS * HOUR_MS
     for (const h of this.ring.keys()) if (h < cutoff) this.ring.delete(h)
     for (const h of this.byComponentRing.keys()) if (h < cutoff) this.byComponentRing.delete(h)
+    for (const h of this.savedRing.keys()) if (h < cutoff) this.savedRing.delete(h)
   }
 
   private hourBuckets(now: number): Buckets {
@@ -419,6 +432,22 @@ export class RpcMetrics {
     }
     // An alert line crossed is saved before it is written: a restart must not page again for it.
     if (!this.budget.record(provider, method, now, () => this.persist(now))) this.maybePersist(now)
+  }
+
+  /** otto/mamoru#499: one request of `component` answered without any provider request (cuEstimate: the Alchemy CU it would have cost). */
+  recordSaved(component: Component, method: string, now: number = Date.now()): void {
+    const hourStart = Math.floor(now / HOUR_MS) * HOUR_MS
+    let hour = this.savedRing.get(hourStart)
+    if (!hour) {
+      this.savedRing.set(hourStart, (hour = new Buckets()))
+      this.pruneRing(now)
+    }
+    for (const b of [this.saved, hour]) {
+      const c = b.get(component, method)
+      c.requests++
+      c.cuEstimate += cuFor(method)
+    }
+    this.maybePersist(now)
   }
 
   recordError(provider: string, method: string, cls: ErrorClass, now: number = Date.now()): void {
@@ -456,7 +485,11 @@ export class RpcMetrics {
         cumulative: this.byComponent.toJSON(),
         ring: [...this.byComponentRing.entries()].sort(([a], [b]) => a - b).map(([hourStart, b]) => ({ hourStart, data: b.toJSON() })),
       }
-      writeFileSync(tmp, JSON.stringify({ cumulative: this.cumulative.toJSON(), ring, components, budget: this.budget.toJSON() }, null, 1), { mode: 0o600 })
+      const saved = {
+        cumulative: this.saved.toJSON(),
+        ring: [...this.savedRing.entries()].sort(([a], [b]) => a - b).map(([hourStart, b]) => ({ hourStart, data: b.toJSON() })),
+      }
+      writeFileSync(tmp, JSON.stringify({ cumulative: this.cumulative.toJSON(), ring, components, saved, budget: this.budget.toJSON() }, null, 1), { mode: 0o600 })
       renameSync(tmp, this.file)
     } catch (e) {
       console.error(`[metrics] failed to persist ${this.file}: ${redactedLine(e)}`)
@@ -491,7 +524,7 @@ export class RpcMetrics {
   }
 
   /** `last48h` oldest first, ISO hour-start timestamps; only hours with recorded activity are present (sparse, not zero-filled). */
-  snapshot(now: number = Date.now()): { cumulative: RpcSnapshot; cuEstimateTotal: number; last48h: { hourStart: string; data: RpcSnapshot }[]; logRanges: Record<string, LogRangeCounters>; byComponent: { cumulative: ComponentSnapshot; last48h: { hourStart: string; data: ComponentSnapshot }[] } } {
+  snapshot(now: number = Date.now()): { cumulative: RpcSnapshot; cuEstimateTotal: number; last48h: { hourStart: string; data: RpcSnapshot }[]; logRanges: Record<string, LogRangeCounters>; byComponent: { cumulative: ComponentSnapshot; last48h: { hourStart: string; data: ComponentSnapshot }[] }; saved: { cumulative: ComponentSnapshot; last48h: { hourStart: string; data: ComponentSnapshot }[] } } {
     this.pruneRing(now)
     return {
       cumulative: this.cumulative.toJSON(),
@@ -501,6 +534,10 @@ export class RpcMetrics {
       byComponent: {
         cumulative: componentView(this.byComponent),
         last48h: [...this.byComponentRing.entries()].sort(([a], [b]) => a - b).map(([hourStart, b]) => ({ hourStart: new Date(hourStart).toISOString(), data: componentView(b) })),
+      },
+      saved: {
+        cumulative: componentView(this.saved),
+        last48h: [...this.savedRing.entries()].sort(([a], [b]) => a - b).map(([hourStart, b]) => ({ hourStart: new Date(hourStart).toISOString(), data: componentView(b) })),
       },
     }
   }
