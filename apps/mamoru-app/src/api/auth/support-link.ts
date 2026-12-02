@@ -56,7 +56,14 @@ async function hashOf(token: unknown): Promise<string | null> {
  * account on this chain that was created on this host. Null otherwise, with the reason for the log.
  */
 async function liveLink(c: Context<AppEnv>, db: Db, hash: string, now: Date): Promise<{ link: LinkRow; account: AccountRow } | { why: string }> {
-  const link = await db.prepare('SELECT * FROM support_signin_links WHERE token_hash = ?').bind(hash).first<LinkRow>()
+  let link: LinkRow | null
+  try {
+    link = await db.prepare('SELECT * FROM support_signin_links WHERE token_hash = ?').bind(hash).first<LinkRow>()
+  } catch (e) {
+    // Before the migration: no link exists, so every link reads as expired.
+    if (/no such table/i.test(e instanceof Error ? e.message : String(e))) return { why: 'link table missing' }
+    throw e
+  }
   if (!link) return { why: 'link unknown' }
   if (link.used_at !== null) return { why: 'link used' }
   if (link.expires_at <= unix(now) || link.expires_at - link.created_at > LINK_MAX_TTL_SECONDS || link.created_at > unix(now)) return { why: 'link expired' }
