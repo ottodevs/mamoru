@@ -315,10 +315,12 @@ describe('the tail on HyperSync', () => {
     await tail.tick()
     expect(tail.stats().errors.budget).toBe(1)
     expect(tail.answer(toSafe, 1_001n, 1_003n)).toBe('not_running')
-    // A later tick with nothing new still does not put it back in service while the rollback is pending.
+    // The next tick resumes the rollback first (one request); until it ends nothing is answered.
     now += 61_000
     advance(61_000)
     await tail.tick()
+    expect(tail.stats().cursor).toBe('1003')
+    expect(tail.stats().state).toBe('running')
     now += 61_000
     advance(61_000)
     await tail.tick()
@@ -344,6 +346,54 @@ describe('the tail on HyperSync', () => {
     await tail.tick()
     expect(tail.answer(toSafe, 100_100n, 109_501n)).toBe('filter')
     expect((tail.answer(toSafe, 109_501n, 109_501n) as RpcLog[]).length).toBe(0)
+  })
+
+  test('a rollback whose one-answer header query is unusable asks the probes one by one', async () => {
+    const c = chain(1_000n)
+    let pageHeaders = false
+    const hs = hyperSync(c, {})
+    const t = hyperSyncTailTransport({
+      url: HS,
+      token: TOKEN,
+      limiter: new MinuteLimiter(60),
+      fetch: async (u, i) => {
+        const q = u.endsWith('/query') ? JSON.parse(String(i.body)) : null
+        // A headers-only query over more than one block answers a page of one block.
+        if (pageHeaders && q && !q.logs && q.to_block - q.from_block > 1) return hyperSync(c, { page: 1n }).fetch(u, i)
+        return hs.fetch(u, i)
+      },
+    })
+    const { tail } = tailOver(c, t)
+    await tail.tick()
+    for (let h = 1_001n; h <= 1_006n; h++) {
+      c.head = h
+      await tail.tick()
+    }
+    pageHeaders = true
+    c.reorg(1_005n, 'b')
+    c.head = 1_008n
+    await tail.tick()
+    expect(tail.stats().state).toBe('running')
+    await tail.tick()
+    expect(tail.stats().cursor).toBe('1008')
+  })
+
+  test('a backfill cut short before the cursor every time is given up after a few reads', async () => {
+    const c = chain(1_000n)
+    const { t } = transportOver(c)
+    const { tail } = tailOver(c, t)
+    await tail.tick()
+    c.head = 1_020n
+    await tail.tick()
+    c.transfer(1_002n)
+    tail.learn(toSafe, 1_001n)
+    c.head = 1_021n
+    await tail.tick()
+    ;(tail as any).o.transport = hyperSyncTailTransport({ url: HS, token: TOKEN, limiter: new MinuteLimiter(60), fetch: hyperSync(c, { page: 4n }).fetch })
+    for (let i = 0; i < 6; i++) await tail.tick()
+    // Given up: covered only from the block the tail first read it at, never the backfilled blocks.
+    expect(tail.answer(toSafe, 1_001n, 1_021n)).toBe('filter')
+    expect(tail.answer(toSafe, 1_022n, 1_022n)).not.toBe('filter')
   })
 
   test('a header outside the read comes in the same answer while the span is small', async () => {
@@ -555,6 +605,8 @@ describe('configuration', () => {
     const both = chainTailFromEnv(8453, null, {}, { MAMORU_CHAIN_TAIL: 'shadow', ENVIO_HYPERRPC_TOKEN: 'y', ENVIO_API_TOKEN: 'x', MAMORU_HYPERSYNC_RPM: '2' })
     expect(both?.transport.label).toBe('hyperrpc')
     expect(both?.periodMs).toBe(20_000)
+    // ...and its budget checked as HyperSync's: with the proxy's default share it does not start.
+    expect(chainTailFromEnv(8453, null, {}, { MAMORU_CHAIN_TAIL: 'shadow', ENVIO_HYPERRPC_TOKEN: 'y', ENVIO_API_TOKEN: 'x' })).toBeNull()
     expect(chainTailFromEnv(1, null, {}, { MAMORU_CHAIN_TAIL: 'shadow', ENVIO_API_TOKEN: 'x' })).toBeNull()
   })
 
