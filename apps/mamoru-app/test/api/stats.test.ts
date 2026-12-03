@@ -3,8 +3,8 @@ import type { StatsView } from '@mamoru/domain'
 import { memoryD1 } from './d1.ts'
 import { harness } from './helpers.ts'
 import { inFlightNow, rowExposure, statsInput } from '../../src/api/stats/queries.ts'
-import { guardStats } from '../../src/api/stats/privacy.ts'
-import { refreshStatsView, STORED_TTL_S } from '../../src/api/stats/routes.ts'
+import { guardStats, withheldReport, withheldWhy } from '../../src/api/stats/privacy.ts'
+import { refreshStatsView, STATS_VIEW_SHAPE, STORED_TTL_S } from '../../src/api/stats/routes.ts'
 
 // Spec 013 amendment A1, task A1-D3: GET /api/stats v2 from D1 fixtures.
 
@@ -431,7 +431,7 @@ describe('GET /api/stats reads the view the cron stored', () => {
         const stmt = prepare(sql)
         return { ...stmt, bind: stmt.bind.bind(stmt), first: async () => {
           const row = await stmt.first()
-          db.raw.exec(`INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, '{"dataAsOf":null,"snapshots":{},"distributions":{},"series":{}}', ${NOW.getTime() + 1000}) ON CONFLICT (id) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms`)
+          db.raw.exec(`INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, '{"dataAsOf":null,"snapshots":{},"distributions":{},"series":{},"shape":"${STATS_VIEW_SHAPE}"}', ${NOW.getTime() + 1000}) ON CONFLICT (id) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms`)
           return row
         } }
       }
@@ -439,5 +439,58 @@ describe('GET /api/stats reads the view the cron stored', () => {
     }) as typeof db.prepare
     const v = (await (await h.request('/api/stats')).json()) as StatsView
     expect(v.snapshots.totalDeposits).toBeUndefined()
+  })
+})
+
+// otto/mamoru#518: the APR card came and went on beta. Beta and production share D1, so both crons wrote the one stored
+// view; production's build (before 646e90e) had no apr30d, and beta served whichever view was written last.
+describe('GET /api/stats: a view another build stored (#518)', () => {
+  test('reproduced: a view without apr30d stored by an older build is not served; the request builds its own', async () => {
+    const h = harness(() => NOW, { statsCache: () => null })
+    const db = platform(5)
+    h.env.DB = db
+    // What the older build's cron stored a minute ago: no shape, no apr30d, its own total.
+    const older = { dataAsOf: READ, snapshots: { totalDeposits: { value: 1, dataAsOf: READ } }, distributions: {}, series: {} }
+    db.raw.exec(`INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, '${JSON.stringify(older)}', ${NOW.getTime() - 60_000})`)
+    const v = (await (await h.request('/api/stats')).json()) as StatsView & { shape?: string }
+    expect(v.snapshots.totalDeposits?.value).toBe(3150)
+    // The shape is how the row says which build wrote it; it never reaches the public view.
+    expect(v.shape).toBeUndefined()
+    const row = db.raw.query('SELECT view_json FROM stats_view WHERE id = 1').get() as { view_json: string }
+    expect(JSON.parse(row.view_json).shape).toBe(STATS_VIEW_SHAPE)
+  })
+  test('a view of this build\'s shape is served as stored', async () => {
+    const h = harness(() => NOW, { statsCache: () => null })
+    const db = platform(5)
+    h.env.DB = db
+    await refreshStatsView(db, new Date(NOW.getTime() - 60_000))
+    latest(db, 8453, 'key-99', { idle: 1000 * USDC, lp: 0, vault: 0 })
+    const v = (await (await h.request('/api/stats')).json()) as StatsView & { shape?: string }
+    expect(v.snapshots.totalDeposits?.value).toBe(3150)
+    expect(v.shape).toBeUndefined()
+  })
+  test('which guard withheld each figure: the APR run of valid days, too few owners, a stale read', () => {
+    const owners = (n: number) => new Set(Array.from({ length: n }, (_, i) => `u${i}`))
+    const fresh = { value: 10, owners: owners(5), complete: true, dataAsOf: READ }
+    const report = withheldReport({
+      now: NOW,
+      snapshots: {
+        totalDeposits: fresh,
+        apr30d: { ...fresh, complete: false, value: Number.NaN, note: 'run 27 of 30 days' },
+        apr7d: { ...fresh, owners: owners(2) },
+        earned24h: { ...fresh, dataAsOf: '2026-11-06T17:30:00.000Z' },
+      },
+      distributions: {},
+      apr: { all: [] },
+      earnedPerDay: [],
+      totalDeposits: [],
+    })
+    expect(report.totalDeposits).toBeUndefined()
+    expect(report.apr30d).toBe('incomplete (run 27 of 30 days)')
+    expect(report.apr7d).toBe('owners (2)')
+    expect(report.earned24h).toBe('stale')
+    expect(report.largestAccount).toBe('missing')
+    expect(withheldWhy({ ...fresh, value: -1 }, NOW)).toBe('negative')
+    expect(withheldWhy(fresh, NOW)).toBeNull()
   })
 })

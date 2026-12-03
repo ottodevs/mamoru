@@ -2928,3 +2928,9 @@ a.wc-link:hover {
     animation: none;
   }
 }
+
+/* otto/mamoru#517 (7, mock v26): money figures in tabular figures; masked, the same width under a bar, so switching
+   between shown and hidden never moves the page. */
+.fig { font-variant-numeric: tabular-nums; }
+.fig-m { background: linear-gradient(rgba(15, 15, 14, .16), rgba(15, 15, 14, .16)) center / 100% .55em no-repeat; border-radius: 3px; }
+.fig-m, .fig-m * { color: transparent !important; }

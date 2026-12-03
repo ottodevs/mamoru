@@ -800,7 +800,7 @@ describe('funds by token and what Mamoru is doing', () => {
 
   test('Home says the money is being placed; the idle note counts every token in USDC (otto/mamoru#486: no per-token list)', async () => {
     const { text, html } = await renderHome(fixtureSession, midEntry)
-    expect(text).toContain('Total value 5.00 USDC')
+    expect(text).toContain('Total value Hide 5.00 USDC')
     // otto/mamoru#486: one idle note, every token counted in its USDC value; the status line says it is being placed.
     expect(text).toContain('Putting 3.74 USDC to work.')
     expect(text).toContain('Idle 5.00 USDC waits for the next move.')

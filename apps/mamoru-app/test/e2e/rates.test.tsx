@@ -305,7 +305,7 @@ describe('working capital: APR 30d and Earned', () => {
   const view = (pools: { pool: string; earnedUsd: number; aprPct: number | null }[]) => pools
   test('the columns, with no Current rate or Monthly rate', () => {
     const { text } = render(<Working f={placed} s={split(placed, null)} apy={apy} pools={view([])} />)
-    expect(text).toContain('Position Amount · APR · 30D 24H Share APR · 30D 24H Earned')
+    expect(text).toContain('Position Amount · 30D · 24H Share 30D · 24H Earned')
     expect(text).not.toContain('Current rate')
     expect(text).not.toContain('Monthly rate')
   })
@@ -332,7 +332,7 @@ describe('working capital: APR 30d and Earned', () => {
     expect(html).toContain('data-testid="position-savings"')
     expect(html).toContain('+2.50')
     // otto/mamoru#469 (v23): a pill under the amount, where pools show their second token.
-    expect(html).toMatch(/class="wc-savings"[^>]*>\+2\.50<span class="wc-savings-unit"> USDC<\/span> <i>savings<\/i>/)
+    expect(html).toMatch(/class="wc-savings"[^>]*><span class="fig">\+2\.50<\/span><span class="wc-savings-unit"> USDC<\/span> <i>savings<\/i>/)
     const none = render(<Working f={f} s={split(f, null)} apy={apy} pools={[]} savingsUsd={0} />)
     expect(none.html).not.toContain('position-savings')
   })
@@ -453,7 +453,7 @@ describe('vs idle USDC with the value', () => {
   ]
   test('Total value, the deposited line, the pill with its since, and the two APRs', () => {
     const { text } = render(<Balance s={s} vsIdle={vsIdle({ series, since: '2026-11-17', valueUsd: 985.31, apr24h: { pct: 17.2, reason: null } })} {...noop} />)
-    expect(text).toContain('Total value 985.31 USDC deposited 974.76')
+    expect(text).toContain('Total value Hide 985.31 USDC deposited 974.76')
     expect(text).toContain('vs. idle USDC +10.55 USDC since 17 Nov')
     expect(text).toContain('33.9% APR · 30-DAY AVG')
     expect(text).toContain('17.2% APR · LAST 24H')
@@ -479,7 +479,7 @@ describe('vs idle USDC with the value', () => {
       { day: '2026-11-19', usd: 985.31 },
     ]
     const part = render(<Balance s={s} vsIdle={vsIdle({ netDeposited: { usd: 974.76, status: 'partial', since: '2026-10-21' }, breakdown: { feesUsd: 6.62, priceMoveUsd: null, costsUsd: -0.62, mamoruFeeUsd: -0.55, netUsd: null }, series: [], valueUsd: 985.31, values })} {...noop} />)
-    expect(part.text).toContain('Total value 985.31 USDC deposited n/a')
+    expect(part.text).toContain('Total value Hide 985.31 USDC deposited n/a')
     expect(part.text).not.toContain('974.76')
     expect(part.text).toContain('vs. idle USDC n/a')
     expect(part.text).toContain('33.9%')
@@ -517,7 +517,7 @@ describe('vs idle USDC with the value', () => {
   })
   test('the section is named by "Total value" alone', () => {
     const { html } = render(<Balance s={s} vsIdle={vsIdle()} {...noop} />)
-    expect(html).toContain('id="total-title">Total value</p>')
+    expect(html).toContain('id="total-title">Total value</span>')
   })
 })
 

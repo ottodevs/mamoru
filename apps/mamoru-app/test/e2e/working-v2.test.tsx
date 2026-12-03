@@ -21,8 +21,9 @@ describe('Working capital v2 (v23)', () => {
   test('columns POSITION · AMOUNT · SHARE · APR 30D/24H switch · EARNED; no Current rate, Monthly rate, Your mix or position count', () => {
     const { w, s } = v23()
     const { text, html } = render(<Working f={w} s={s} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} />)
-    expect(text).toContain('Position Amount · APR · 30D 24H Share APR · 30D 24H Earned')
-    expect(html).toContain('aria-pressed="true">APR · 30D</button>')
+    // otto/mamoru#517 (1): the head says 30D · 24H, no "APR".
+    expect(text).toContain('Position Amount · 30D · 24H Share 30D · 24H Earned')
+    expect(html).toContain('aria-pressed="true">30D</button>')
     expect(html).toContain('aria-pressed="false">24H</button>')
     for (const gone of ['Current rate', 'Monthly rate', 'Your mix', 'positions', 'target ']) expect(text).not.toContain(gone)
   })

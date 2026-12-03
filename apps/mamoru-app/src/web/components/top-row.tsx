@@ -10,7 +10,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent 
 import type { VsIdleView } from '../api/client.ts'
 import { setAmountsHidden, useAmountsHidden, useMask } from '../lib/mask.ts'
 import { InfoPopover } from './ui.tsx'
-import { TweenPct, TweenUsd } from './motion.tsx'
+import { Fig, TweenPct, TweenUsd } from './motion.tsx'
 import { dayLabel, EMERALD } from './charts.tsx'
 import '../top-row.css'
 
@@ -32,8 +32,10 @@ export const topRowCopy = {
   fee: 'Mamoru fee',
   foot: (deposited: string) => `Compared with keeping ${deposited} USDC idle.`,
   close: 'Close',
-  hide: 'Tap to hide',
-  show: 'Tap to show',
+  // otto/mamoru#517 (7, mock v26): the privacy toggle next to TOTAL VALUE, one fixed width for both words.
+  hide: 'Hide',
+  show: 'Show',
+  hideLabel: 'Hide amounts',
   na: 'n/a',
 }
 
@@ -210,9 +212,10 @@ function Pill({ p, open, onToggle, cardId }: { p: PeriodView | null; open: boole
         <TweenUsd raw={String(Math.abs(p.net) * 10_000)} prefix={down ? '−' : '+'} countUp />
       </span>
       <span className="u">USDC</span>
-      <span className="chev" aria-hidden="true">
-        <svg viewBox="0 0 12 12">
-          <path d={open ? 'M3 7.5 6 4.5 9 7.5' : 'M3 4.5 6 7.5 9 4.5'} fill="none" stroke="currentColor" strokeWidth="1.6" />
+      {/* otto/mamoru#517 (2, mock v26): a round button with an ink ring at rest, a thick arrow; half a turn when open. */}
+      <span className={`chev${open ? ' is-open' : ''}`} aria-hidden="true" data-testid="vs-idle-chev">
+        <svg viewBox="0 0 20 13">
+          <path d="M3 3.5 10 10l7-6.5" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       </span>
     </button>
@@ -233,14 +236,18 @@ function Apr({ pct, what, info, testid }: { pct: number | null; what: string; in
 }
 
 const EYE = 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z'
-function Eye({ off }: { off: boolean }) {
+/** otto/mamoru#517 (7, mock v26): HIDE / SHOW beside TOTAL VALUE, one fixed width, so switching moves nothing. */
+function PrivacyToggle({ hidden }: { hidden: boolean }) {
   return (
-    <span className="eye" aria-hidden="true">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+    <button type="button" className="tr-eye" aria-pressed={hidden} aria-label={topRowCopy.hideLabel} onClick={() => setAmountsHidden(!hidden)} data-testid="mask-toggle">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
         <path d={EYE} />
-        {off ? <path d="M4 4l16 16" /> : <circle cx="12" cy="12" r="3" />}
+        {hidden ? <path d="M4 4l16 16" /> : <circle cx="12" cy="12" r="3" />}
       </svg>
-    </span>
+      <span className="t" aria-hidden="true">
+        {hidden ? topRowCopy.show : topRowCopy.hide}
+      </span>
+    </button>
   )
 }
 
@@ -252,7 +259,6 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
   const [period, setPeriod] = useState<Period>('ALL')
   const [open, setOpen] = useState(false)
   const hidden = useAmountsHidden()
-  const mask = useMask()
   const cardId = useId()
   const wrap = useRef<HTMLDivElement>(null)
   const p = v && v.breakdown?.netUsd != null ? periodView(v, period) : null
@@ -275,19 +281,19 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
     <div className="tr-main">
       <div className="tr-left">
         <div>
-          <p className="tr-lbl" id="total-title">
-            {topRowCopy.total}
-          </p>
-          {/* otto/mamoru#486 (12): tap the total to mask every money figure; again to show them. */}
-          <button type="button" className={`tr-tv${totalPast ? ' past' : ''}`} data-testid="total" aria-pressed={hidden} title={hidden ? topRowCopy.show : topRowCopy.hide} onClick={() => setAmountsHidden(!hidden)}>
-            <span className="n">{typeof total === 'string' ? mask(total) : total}</span>
+          <div className="tr-lbl">
+            <span id="total-title">{topRowCopy.total}</span>
+            {/* otto/mamoru#486 (12), #517 (7): the toggle masks every money figure on the page; again to show them. */}
+            <PrivacyToggle hidden={hidden} />
+          </div>
+          <p className={`tr-tv${totalPast ? ' past' : ''}`} data-testid="total">
+            <span className="n">{typeof total === 'string' ? <Fig text={total} /> : total}</span>
             <span className="u">USDC</span>
-            <Eye off={hidden} />
-          </button>
+          </p>
           {/* otto/mamoru#481: until the operator vouches for every flow, the net deposited is the one figure not known. */}
           {v ? (
             <p className="tr-dep" data-testid="deposited">
-              {topRowCopy.deposited} <b>{complete ? mask(num(v.netDeposited.usd)) : topRowCopy.na}</b>
+              {topRowCopy.deposited} <b>{complete ? <Fig text={num(v.netDeposited.usd)} /> : topRowCopy.na}</b>
             </p>
           ) : null}
           {under}

@@ -11,7 +11,7 @@ import { PositionSheet, venueLine, type PositionInfo } from '../components/posit
 import { InfoPopover, Modal } from '../components/ui.tsx'
 import { AreaChart, dayLabel } from '../components/charts.tsx'
 import { TopNav } from '../components/nav.tsx'
-import { EngineLine, historyDot, readHistorySeen, TabHead, tabCopy, writeHistorySeen, type Tab } from '../components/tabs.tsx'
+import { EngineLine, historyDot, readHistorySeen, TabHead, tabCopy, TabSkeleton, writeHistorySeen, type Tab } from '../components/tabs.tsx'
 import { StatsContent } from './stats.tsx'
 import { KitBand, SiteFooter } from '../components/site-footer.tsx'
 import type { VsIdleView } from '../api/client.ts'
@@ -23,7 +23,7 @@ import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENT
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
-import { ActionPlan, PlanSteps } from '../components/action-plan.tsx'
+import { ActionPlan } from '../components/action-plan.tsx'
 import { useMask, useMaskText } from '../lib/mask.ts'
 import { activePlan, type Plan } from '../lib/plan.ts'
 import { parseUsdc, useOwnerAction } from '../lib/owner-flow.ts'
@@ -39,7 +39,7 @@ import { DepositDetails, hasMoney } from './add-money.tsx'
 import { WrongNetwork } from '../components/other-chain-notice.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
 import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
-import { LiveSync, PullToRefresh, TweenPct, TweenUsd } from '../components/motion.tsx'
+import { Fig, LiveSync, PullToRefresh, TweenPct, TweenUsd } from '../components/motion.tsx'
 import { useThrottledRefresh } from '../lib/refresh-throttle.ts'
 import { isMultichainTarget, monadCopy, MonadConsentDialog, splitRows } from '../components/monad-consent.tsx'
 import { LeaveMonadCard } from '../components/leave-monad.tsx'
@@ -112,11 +112,13 @@ export const homeCopy = {
   colShare: 'Share',
   colApr: 'APR · 30d',
   // otto/mamoru#486 (v32): the APR column's head is a switch between the 30-day average and the last 24 h.
-  aprSwitch: 'APR',
+  // otto/mamoru#517 (1, Brais 3 Dec): the head says only 30D · 24H, no "APR" (it is understood).
   apr30: '30D',
   apr24: '24H',
   aprCol: (w: '30d' | '24h') => (w === '30d' ? 'APR · 30d' : 'APR · 24h'),
   aprSwitchLabel: 'APR window',
+  // otto/mamoru#517 (Brais 3 Dec, mock v26b): next to Working capital, only the figure and its share of the total.
+  workingShare: (pct: string) => `${pct} of your total value`,
   aboutPosition: (desc: string) => `About ${desc}`,
   // otto/mamoru#486 (v32): idle money is no longer a section, a note under Working capital.
   idleNote: (amount: string) => `Idle ${amount} USDC`,
@@ -430,7 +432,6 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
   const tokens = p.vault ? ['USDC'] : poolTokens(p.pool, p.amounts)
   const desc = positionDescription(p)
   // otto/mamoru#486 (12): every money figure of the row follows the masked total.
-  const mask = useMask()
   // otto/mamoru#216: against a target, the share is of the whole account (the target's own base); otherwise of working capital.
   // otto/mamoru#469: the vault's value holds its savings, so the share counts them; the target itself is not shown (v23).
   const share = r.targetPct !== null && r.accountPct !== null ? r.accountPct : r.sharePct
@@ -448,7 +449,7 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
   )
   const savings = savingsUsd > 0 ? (
     <span className="wc-savings" data-testid="position-savings">
-      {mask(`+${savingsUsd.toFixed(2)}`)}
+      <Fig text={`+${savingsUsd.toFixed(2)}`} />
       <span className="wc-savings-unit"> USDC</span> <i>savings</i>
     </span>
   ) : null
@@ -482,7 +483,7 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
               <Fragment key={l.token}>
                 {k ? ' · ' : ''}
                 <span className="seg">
-                  {mask(tokenAmount(l.amount, l.token, l.decimals))} {l.token}
+                  <Fig text={tokenAmount(l.amount, l.token, l.decimals)} /> {l.token}
                 </span>
               </Fragment>
             ))}
@@ -506,7 +507,7 @@ function PositionRow({ p, r, i, readFromChain = false, hold, earn, loaded = fals
       </span>
       <span className={`wc-rate wc-num${earn ? ' wc-earned' : ' text-stone'}`} data-testid="position-earned">
         <span className="sr-only">{homeCopy.colEarned} </span>
-        {earn === undefined && loaded ? '' : earn ? mask(`${earn.earnedUsd >= 0 ? '+' : ''}${earn.earnedUsd.toFixed(2)}`) : homeCopy.na}
+        {earn === undefined && loaded ? '' : earn ? <Fig text={`${earn.earnedUsd >= 0 ? '+' : ''}${earn.earnedUsd.toFixed(2)}`} /> : homeCopy.na}
       </span>
       <span className="wc-chev" aria-hidden="true">
         ›
@@ -550,6 +551,9 @@ export function Working({ stuckInFrame = false, f, s, apy, price = null, onStart
   // No share is set against a total that is not the whole money: a chain never read, or a transfer not confirmed (#216).
   const accountTotal = f.money ? (f.money.complete && unreadChains(f.money).length === 0 ? BigInt(f.money.totalUsdc) : null) : s.priced && otherChainsUsdc !== null ? s.total + otherChainsUsdc : null
   const rows = positionRates(f, apy, price, accountTotal)
+  // otto/mamoru#517: the share of the total value that is working, one decimal, beside the figure; none without a total.
+  const totalForShare = accountTotal ?? (s.priced ? s.total : null)
+  const workingPct = totalForShare !== null && totalForShare > 0n && s.working > 0n ? Math.min(100, (Number(s.working) / Number(totalForShare)) * 100) : null
   // An operation in flight says what it is; between operations the engine says whether more is coming and when it looks next.
   const maskText = useMaskText()
   const shownLine = plan?.line ?? progressLine(f.progress) ?? engineLine(f)
@@ -564,9 +568,12 @@ export function Working({ stuckInFrame = false, f, s, apy, price = null, onStart
   const aprSwitch = (
     <span className="wc-sw" role="group" aria-label={homeCopy.aprSwitchLabel} data-testid="apr-switch">
       {(['30d', '24h'] as const).map((w) => (
-        <button key={w} type="button" className={aprWindow === w ? 'on' : undefined} aria-pressed={aprWindow === w} onClick={() => setAprWindow(w)}>
-          {w === '30d' ? `${homeCopy.aprSwitch} · ${homeCopy.apr30}` : homeCopy.apr24}
-        </button>
+        <Fragment key={w}>
+          {w === '24h' ? <span aria-hidden="true"> · </span> : null}
+          <button type="button" className={aprWindow === w ? 'on' : undefined} aria-pressed={aprWindow === w} onClick={() => setAprWindow(w)}>
+            {w === '30d' ? homeCopy.apr30 : homeCopy.apr24}
+          </button>
+        </Fragment>
       ))}
     </span>
   )
@@ -599,6 +606,12 @@ export function Working({ stuckInFrame = false, f, s, apy, price = null, onStart
           <span className="panel-sum wc-sum">
             <TweenUsd raw={s.working} /> <span className="panel-unit-v2">USDC</span>
           </span>
+          {workingPct !== null ? (
+            <span className="wc-sum-pct" data-testid="working-share">
+              <span aria-hidden="true">{pct1(workingPct)}</span>
+              <span className="sr-only">{homeCopy.workingShare(pct1(workingPct))}</span>
+            </span>
+          ) : null}
         </span>
       </div>
       <div className="panel-body">
@@ -782,7 +795,7 @@ function DownloadMark() {
  * transaction), 10 rows then SHOW OLDER ↓ and "Showing N of M". One line per operation; what each row says is
  * lib/history.ts's (otto/mamoru#472).
  */
-export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpView[]; onRetry?: (kind: OpView['kind']) => void; loaded?: boolean; /** otto/mamoru#486: the move shown as a plan in Working capital, left out here until done. */ live?: string | null }) {
+export function History({ ops, onRetry, loaded = true, pending = false, live = null }: { ops: OpView[]; onRetry?: (kind: OpView['kind']) => void; loaded?: boolean; /** otto/mamoru#517 (6): the first read is on its way: the tabs' one loading look. */ pending?: boolean; /** otto/mamoru#486: the move shown as a plan in Working capital, left out here until done. */ live?: string | null }) {
   const chain = useChain()
   // otto/mamoru#219: a range move is one entry, and any entry opens its detail (reason, cost, range, transactions).
   // otto/mamoru#472: each row says its bucket, what happened and a detail line; internal steps are hidden.
@@ -790,8 +803,6 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
   // otto/mamoru#486 (12): the amounts in each row (sentence, detail line, USDC column) follow the masked total.
   const maskText = useMaskText()
   const [openId, setOpenId] = useState<string | null>(null)
-  // otto/mamoru#486 (8.2): a finished move's row opens its steps in place.
-  const [stepsOf, setStepsOf] = useState<string | null>(null)
   const [filter, setFilter] = useState<HistoryBucket | 'all'>('all')
   const [shown, setShown] = useState(HISTORY_PAGE)
   const opened = openId ? rows.find((r) => r.id === openId)?.entry : undefined
@@ -834,6 +845,8 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
       </button>
     </div>
   )
+  // otto/mamoru#517 (6): the first read on its way: the same skeleton as every other tab.
+  if (!rows.length && pending) return <TabSkeleton />
   // Nothing to list yet: the filters and download, with nothing under them.
   if (!rows.length)
     return (
@@ -884,18 +897,17 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
                   <span className={`hist-tag hist-tag-${r.bucket}`}>{BUCKET_LABEL[r.bucket]}</span>
                 </span>
                 <span className="hist-whatc">
-                  <button type="button" className={`row-open hist-what${r.tone === 'done' ? '' : ' text-stone'}`} onClick={() => (r.steps ? setStepsOf(stepsOf === r.id ? null : r.id) : setOpenId(r.id))} aria-haspopup={r.steps ? undefined : 'dialog'} aria-expanded={r.steps ? stepsOf === r.id : undefined}>
+                  {/* otto/mamoru#517 (5): a move of several steps says only how many; its steps are in the sheet it opens. */}
+                  <button type="button" className={`row-open hist-what${r.tone === 'done' ? '' : ' text-stone'}`} onClick={() => setOpenId(r.id)} aria-haspopup="dialog">
                     <span className={`hist-tag hist-tag-m hist-tag-${r.bucket}`} aria-hidden="true">
                       {BUCKET_LABEL[r.bucket]}
                     </span>
                     {maskText(r.text)}
                     {r.detail ? (
                       <span className={`hist-detail${r.steps ? ' hist-steps-x' : ''}`} data-testid="op-detail">
-                        {maskText(r.detail)}
-                        {r.steps ? ' ›' : null}
+                        {r.steps ? <span className="hist-sev">{r.detail}</span> : maskText(r.detail)}
                       </span>
                     ) : null}
-                    {r.steps && stepsOf === r.id ? <PlanSteps steps={r.steps} /> : null}
                   </button>
                   {retryOf(op)}
                 </span>
@@ -1779,7 +1791,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   const engineShown = plan?.line ?? (f ? (progressLine(f.progress) ?? engineLine(f)) : null)
   // No live read and no past one: said in the frame. Waiting for the first read: a placeholder in the tab.
   const noReading = !f && liveDown && !past ? <p className="err card">{homeCopy.noReading}</p> : null
-  const skeleton = !f && !liveDown ? <div className="card h-40 animate-pulse" aria-hidden="true" /> : null
+  // otto/mamoru#517 (6): the tabs' one loading look, the same on Portfolio, Positions, History and Stats.
+  const skeleton = !f && !liveDown ? <TabSkeleton /> : null
   // otto/mamoru#510 (gate of PR 475): every notice about the owner's funds, a signature or an action waiting for them is
   // in the frame, on all four tabs, never inside one tab: the other network, the reading and the cap, money between
   // networks (stuck or not), a token not counted yet, a stopped account, an operation to approve again.
@@ -1872,6 +1885,9 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
       {frame}
       {head}
       {tab === 'portfolio' ? (
+        skeleton && !past ? (
+          skeleton
+        ) : (
         <>
           <Balance
             actions={false}
@@ -1887,11 +1903,11 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
             scopeNote={past && !cached ? moneyCopy.pastScope : totalScopeNote(f, !!monadSleeve, false)}
             transfers={[]}
           />
-          {skeleton}
           {/* No positions: what is idle, under the total (with positions it is under the table, on Positions). */}
           {f && noPositions ? <IdleNote s={whole!.s} monad={hasMonad} /> : null}
           {engineShown ? <EngineLine line={maskText(engineShown)} /> : null}
         </>
+        )
       ) : tab === 'positions' ? (
         !f ? (
           // No live read: the frame says why; waiting for the first read, a placeholder.
@@ -1909,7 +1925,7 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
       {/* History stays mounted on every tab, hidden but on the other three, so its filter, its pages and what arrived
           while it was away (#235's glow) survive a tab switch. */}
       <div className="tab-history" hidden={tab !== 'history'} data-testid="tab-history">
-        <History ops={opList} onRetry={retry} loaded={ops.isSuccess} live={noPositions ? null : (plan?.id ?? null)} />
+        <History ops={opList} onRetry={retry} loaded={ops.isSuccess} pending={ops.isPending} live={noPositions ? null : (plan?.id ?? null)} />
       </div>
       <SiteFooter />
 
