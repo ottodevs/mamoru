@@ -282,3 +282,25 @@ describe('review of PR 479, round 2: the Monad sleeve without a money map', () =
     }
   })
 })
+
+describe('review of PR 479, round 3', () => {
+  const shown = (html: string) => html.slice(0, html.indexOf('data-testid="tab-history"'))
+  test('Monad on its way, with cbBTC or with another token: the dashboard', async () => {
+    const moving = { ...zero, progress: { step: 'withdrawing' as const, since: '2026-12-03T00:00:00.000Z' } }
+    const btc = { ...zero, cbbtc: '1000' }
+    const other = { ...zero, idle: [{ token: 'WMON', amount: '5000000000000000000', decimals: 18, valueUsdc: '2000000' }] }
+    for (const f of [moving, btc, other]) {
+      const { html } = await renderTab('/', onMonad, zero, [], { monad: { f } })
+      expect(shown(html)).not.toContain('data-testid="deposit-first"')
+    }
+  })
+  test('history loading: no loading look for an account with money on Monad, one not read there yet, or a live read down', async () => {
+    const funded = await renderTab('/', onMonad, zero, [], { ops: 'pending', monad: { f: { ...zero, usdc: '5000000' } } })
+    expect(shown(funded.html)).not.toContain('data-testid="tab-skeleton"')
+    expect(shown(funded.html)).toContain('Total value')
+    const unread = await renderTab('/', onMonad, zero, [], { ops: 'pending' })
+    expect(shown(unread.html)).not.toContain('data-testid="tab-skeleton"')
+    const elsewhere = await renderTab('/', on, zero, [], { ops: 'pending', other: 'found' })
+    expect(shown(elsewhere.html)).not.toContain('data-testid="tab-skeleton"')
+  })
+})
