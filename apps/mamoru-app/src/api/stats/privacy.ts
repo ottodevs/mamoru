@@ -8,7 +8,7 @@
 // APR series keep their longest run of valid days ending at the last one; the Total value and Earned per day series
 // skip incomplete days as gaps but still end at a day the owner guard withholds (otto/mamoru#474). Accepted on purpose (owners' decisions): the
 // largest account's value (S9) and the accounts count (S7) are exact, and two readings can be subtracted (plan §3.7).
-import type { StatsAprPoint, StatsFigure, StatsSlice, StatsView } from '@mamoru/domain'
+import type { StatsAprPoint, StatsFigure, StatsSlice, StatsSnapshots, StatsView } from '@mamoru/domain'
 
 export const MIN_OWNERS = 3
 export const STALE_MS = 60 * 60 * 1000
@@ -203,4 +203,37 @@ export function withoutStale(view: StatsView, now: Date): StatsView {
   const snapshots = Object.fromEntries(Object.entries(view.snapshots).filter(([k, f]) => k === 'totalAccounts' || ok(f.dataAsOf))) as StatsView['snapshots']
   const { since, ...rest } = view
   return { ...rest, ...(since && snapshots.totalEarned ? { since } : {}), snapshots, distributions: ok(view.dataAsOf) ? view.distributions : {} }
+}
+
+const published = (f: unknown): f is StatsFigure =>
+  typeof f === 'object' && f !== null && finite((f as StatsFigure).value) && (f as StatsFigure).value >= 0 && typeof (f as StatsFigure).dataAsOf === 'string' && Number.isFinite(Date.parse((f as StatsFigure).dataAsOf))
+
+/**
+ * otto/mamoru#518 (prototype v26e): the last value published for each snapshot figure, newest per figure, across the
+ * given sets (a view's snapshots, the `last` a stored view carries). Only values that left the guard reach these sets.
+ */
+export function lastPublished(...sets: (StatsSnapshots | undefined | null)[]): StatsSnapshots {
+  const out: StatsSnapshots = {}
+  for (const set of sets) {
+    if (!set || typeof set !== 'object') continue
+    for (const key of Object.keys(ROUNDING) as SnapshotKey[]) {
+      const f: unknown = set[key]
+      const had = out[key]
+      if (published(f) && (!had || Date.parse(f.dataAsOf) > Date.parse(had.dataAsOf))) out[key] = { value: f.value, dataAsOf: f.dataAsOf }
+    }
+  }
+  return out
+}
+
+/**
+ * The view as served at `now` (withoutStale), and otto/mamoru#518 (prototype v26e): for each snapshot figure it does not
+ * carry now, the last value published for it under `last`, so the card keeps it, dated, instead of going blank.
+ */
+export function servedView(view: StatsView, now: Date): StatsView {
+  const { last: kept, ...rest } = view
+  const out = withoutStale(rest, now)
+  const known = lastPublished(kept, view.snapshots)
+  const last: StatsSnapshots = {}
+  for (const key of Object.keys(known) as SnapshotKey[]) if (!out.snapshots[key]) last[key] = known[key]
+  return Object.keys(last).length ? { ...out, last } : out
 }

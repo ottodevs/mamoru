@@ -1,11 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { usd } from '../lib/money.ts'
-import { useAmountsHidden } from '../lib/mask.ts'
+import { AMOUNT, maskDigits, useAmountsHidden } from '../lib/mask.ts'
 
 /** Server render has no layout pass: the plain effect there, the layout one in the browser (no flash of the end value). */
 const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
 
-function reducedMotion(): boolean {
+export function reducedMotion(): boolean {
   return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
@@ -74,19 +74,44 @@ export function TweenUsd({ raw, prefix = '', countUp = false, className }: { raw
 export const figCopy = { hidden: 'amount hidden' }
 
 /**
- * otto/mamoru#517 (7): one money figure, in tabular figures. Masked (otto/mamoru#486), it keeps the exact width of the
- * number it hides: every digit becomes a 0 of the same width, painted over by a bar, so switching never moves the page.
- * The real digits never reach the page while masked; a screen reader hears that the amount is hidden.
+ * otto/mamoru#517 (7, prototype v26e): one money figure, in tabular figures. Masked (otto/mamoru#486), it keeps the
+ * exact width of the number it hides: every digit becomes a 0 of the same width, left transparent in place, and the
+ * mock's symbols (`*"$%)?!`, separators kept) are laid over it, spread across that width, so switching never moves the
+ * page. The real digits never reach the page while masked; a screen reader hears that the amount is hidden.
  */
 export function Fig({ text }: { text: string }) {
   const hidden = useAmountsHidden()
   if (!hidden) return <span className="fig">{text}</span>
   return (
     <span className="fig fig-m" data-testid="fig-masked">
-      <span aria-hidden="true">{text.replace(/\d/g, '0')}</span>
+      <span className="fig-z" aria-hidden="true">
+        {text.replace(/\d/g, '0')}
+      </span>
+      <span className="fig-s" aria-hidden="true">
+        {Array.from(maskDigits(text), (c, i) => (
+          <span key={i}>{c}</span>
+        ))}
+      </span>
       <span className="sr-only">{figCopy.hidden}</span>
     </span>
   )
+}
+
+/**
+ * otto/mamoru#517 (prototype v26e): a sentence whose amounts (lib/mask.ts `AMOUNT`) are figures, so masked they keep their
+ * width too.
+ */
+export function MaskText({ text }: { text: string }) {
+  const parts: ReactNode[] = []
+  let last = 0
+  for (const m of text.matchAll(AMOUNT)) {
+    if (m.index > last) parts.push(text.slice(last, m.index))
+    parts.push(<Fig key={m.index} text={m[0]} />)
+    last = m.index + m[0].length
+  }
+  if (!parts.length) return <>{text}</>
+  if (last < text.length) parts.push(text.slice(last))
+  return <>{parts}</>
 }
 
 /** A percentage with one decimal, gliding like TweenUsd. */

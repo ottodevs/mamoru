@@ -3,8 +3,8 @@
 import { useSyncExternalStore } from 'react'
 
 const KEY = 'mamoru.amounts-hidden'
-/** The mock's glyphs (v32): each digit becomes one of these by its position, so the figure keeps its shape. */
-const GLYPHS = '*"$%)?!#'
+/** The mock's glyphs (v32, prototype v26e): the digits become these in turn, so the figure keeps its shape. */
+const GLYPHS = '*"$%)?!'
 
 function read(): boolean {
   try {
@@ -42,10 +42,8 @@ const subscribe = (f: () => void) => {
 /** Digits become glyphs; signs, separators, the decimal point and units stay. */
 export function maskDigits(s: string): string {
   let out = ''
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!
-    out += ch >= '0' && ch <= '9' ? GLYPHS[(i * 5 + 3) % GLYPHS.length] : ch
-  }
+  let d = 0
+  for (const ch of s) out += ch >= '0' && ch <= '9' ? GLYPHS[d++ % GLYPHS.length] : ch
   return out
 }
 
@@ -64,8 +62,9 @@ export function useMask(): (s: string) => string {
  * Inside a sentence, only the amounts: a number with a decimal part ("41.20 USDC", "0.0115 WETH", "1,000.00").
  * Step counts, times, dates and percentages ("21.4%") stay readable.
  */
+export const AMOUNT = /\d[\d,]*\.\d+(?![\d%])/g
 export function maskAmounts(text: string): string {
-  return text.replace(/\d[\d,]*\.\d+(?![\d%])/g, maskDigits)
+  return text.replace(AMOUNT, maskDigits)
 }
 
 /** A sentence as the page should show it now: its amounts masked while the owner has hidden them. */

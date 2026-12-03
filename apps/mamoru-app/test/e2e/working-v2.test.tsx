@@ -80,7 +80,7 @@ describe('Working capital v2 (v23)', () => {
   test('otto/mamoru#510: idle under the table in two lines, the fact then the gas-reserve explanation', () => {
     const { w, s } = v23()
     const { html } = render(<Working f={w} s={s} monad />)
-    expect(html).toMatch(/<p class="wc-idle-l1">Idle 2\.40 USDC waits for the next move\.<\/p><p class="wc-idle-l2">Not a gas reserve: on Monad your account keeps 2 MON apart for gas, and Mamoru refills it\.<\/p>/)
+    expect(html).toMatch(/<p class="wc-idle-l1">Idle <span class="fig">2\.40<\/span> USDC waits for the next move\.<\/p><p class="wc-idle-l2">Not a gas reserve: on Monad your account keeps 2 MON apart for gas, and Mamoru refills it\.<\/p>/)
     expect(render(<Working f={w} s={s} />).html).not.toContain('wc-idle-l2')
   })
   test('the APR column: 30D is the owner\'s own (or the pool\'s in the first 30 days), 24H the pool\'s last day', () => {

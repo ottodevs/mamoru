@@ -1,16 +1,16 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { StatsView } from '@mamoru/domain'
 import { dashboardV23, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD } from '../../src/web/fixtures/money.ts'
-import { fixtureStats } from '../../src/web/fixtures/stats.ts'
+import { fixtureStats, staleFixtureStats } from '../../src/web/fixtures/stats.ts'
 import { wholeMoney } from '../../src/web/lib/money.ts'
 import { setAmountsHidden } from '../../src/web/lib/mask.ts'
 import { historyEntries, type Move } from '../../src/web/lib/moves.ts'
-import { Fig } from '../../src/web/components/motion.tsx'
+import { Fig, MaskText } from '../../src/web/components/motion.tsx'
 import { MoveDetail } from '../../src/web/components/activity-detail.tsx'
 import { TabSkeleton } from '../../src/web/components/tabs.tsx'
 import { TopRow } from '../../src/web/components/top-row.tsx'
 import { History, Working } from '../../src/web/routes/home.tsx'
-import { StatsBody } from '../../src/web/routes/stats.tsx'
+import { asOfLabel, StatsBody } from '../../src/web/routes/stats.tsx'
 import { render } from './render.ts'
 
 // otto/mamoru#517 (Brais, 3 Dec, on beta; mocks v26, v26b, v26c) and #518.
@@ -63,10 +63,21 @@ describe('Privacy toggle and masked figures (#517, 7)', () => {
       expect(render(<Fig text={t} />).text).toBe(t)
       setAmountsHidden(true)
       const { html, text } = render(<Fig text={t} />)
-      expect(html).toContain(`<span aria-hidden="true">${t.replace(/\d/g, '0')}</span>`)
+      expect(html).toContain(`<span class="fig-z" aria-hidden="true">${t.replace(/\d/g, '0')}</span>`)
       expect(text).not.toContain(t)
       expect(html).toContain('class="fig fig-m"')
     }
+  })
+  test('v26e: the mock symbols lie over the figure, one per character, separators kept', () => {
+    setAmountsHidden(true)
+    const { html } = render(<Fig text="1,039.16" />)
+    const over = html.match(/<span class="fig-s" aria-hidden="true">(.*?)<\/span><span class="sr-only">/)![1]!
+    expect(over.replace(/<\/?span>/g, '').replace(/&quot;/g, '"')).toBe('*,"$%.)?')
+    expect(over.match(/<span>/g)?.length).toBe('1,039.16'.length)
+    // A sentence keeps its words; only its amounts become figures.
+    const line = render(<MaskText text="Moved 30.00 USDC to Monad, 2 of 3" />)
+    expect(line.text).toBe('Moved 00.00 * " . $ % amount hidden USDC to Monad, 2 of 3')
+    expect(line.html.match(/class="fig fig-m"/g)?.length).toBe(1)
   })
   test('the toggle is one button beside TOTAL VALUE, HIDE then SHOW; the total itself is not a button', () => {
     const shown = render(<TopRow v={null} total="1,039.16" mamoruAprPct={null} />).html
@@ -99,5 +110,21 @@ describe('/stats APR card (#518)', () => {
     expect(b.html).toContain('data-testid="stats-apr30d"')
     // Same three cards in the row either way.
     expect(a.html.match(/class="sx-figs n3"/g)?.length).toBe(b.html.match(/class="sx-figs n3"/g)?.length)
+  })
+  test('v26e: every card shows its time; withheld, the last published value stays with its date and the amber note', () => {
+    const now = Date.parse('2026-12-03T14:40:00.000Z')
+    expect(asOfLabel('2026-12-03T14:31:10.000Z', now)).toBe('Today, 14:31 UTC')
+    expect(asOfLabel('2026-12-02T12:38:00.000Z', now)).toBe('2 Dec, 12:38 UTC')
+    const v = staleFixtureStats(now)
+    expect(v.snapshots.apr30d).toBeUndefined()
+    const { html, text } = render(<StatsBody v={v} />)
+    expect(text).toContain('APR · 30-day avg 44.6%')
+    expect(text).not.toContain('n/a')
+    expect(html).toMatch(/data-testid="stats-apr30d" data-stale="true"/)
+    expect(text).toContain('Not updated since 2 Dec, 12:40 UTC. This is the last value Mamoru could confirm; it updates by itself when fresh data arrives.')
+    expect(html).toContain('data-testid="stats-apr30d-asof">2 Dec, 12:40 UTC')
+    // A figure published now: its time, no note.
+    expect(html).toMatch(/data-testid="stats-earned24h">[^]*?data-testid="stats-earned24h-asof">\S+, \d{2}:\d{2} UTC/)
+    expect(html).not.toMatch(/data-testid="stats-earned24h" data-stale/)
   })
 })

@@ -2929,8 +2929,10 @@ a.wc-link:hover {
   }
 }
 
-/* otto/mamoru#517 (7, mock v26): money figures in tabular figures; masked, the same width under a bar, so switching
-   between shown and hidden never moves the page. */
+/* otto/mamoru#517 (7, prototype v26e): money figures in tabular figures; masked, the figure (as zeros) stays in place,
+   transparent, and the symbols lie over it spread to its exact width, so switching between shown and hidden never moves
+   the page. */
 .fig { font-variant-numeric: tabular-nums; }
-.fig-m { background: linear-gradient(rgba(15, 15, 14, .16), rgba(15, 15, 14, .16)) center / 100% .55em no-repeat; border-radius: 3px; }
-.fig-m, .fig-m * { color: transparent !important; }
+.fig-m { position: relative; display: inline-block; }
+.fig-m > .fig-z { color: transparent; -webkit-text-fill-color: transparent; }
+.fig-m > .fig-s { position: absolute; inset: 0; display: flex; align-items: center; justify-content: space-between; font-family: var(--font-mono); font-size: .78em; line-height: 1; white-space: nowrap; pointer-events: none; }

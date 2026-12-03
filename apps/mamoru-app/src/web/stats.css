@@ -226,3 +226,18 @@
 }
 
 .sx-val.sx-na { color: var(--color-stone); }
+
+/* otto/mamoru#518 (prototype v26e): each card's time under its value; a withheld figure keeps its last value with an
+   amber ⓘ that says since when (hover, focus or tap). */
+.sx-asof { margin-top: .5rem; font-family: var(--font-mono); font-size: 12px; letter-spacing: .02em; color: var(--color-stone); }
+.sx-stale { position: relative; display: inline-flex; vertical-align: super; margin-left: 12px; }
+.sx-stale-i { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid #b07a1e; color: #8a5a14; background: #f5e8cc; font-family: var(--font-serif); font-size: 12px; line-height: 1; cursor: pointer; }
+.sx-stale-i:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
+.sx-stale-tip { display: none; position: absolute; left: 50%; bottom: calc(100% + 10px); transform: translateX(-50%); width: 260px; background: var(--color-ink); color: #f4f0e6; font-family: var(--font-mono); font-size: 12px; line-height: 1.45; padding: 10px 12px; z-index: 20; text-align: left; letter-spacing: 0; white-space: normal; }
+.sx-stale:hover .sx-stale-tip, .sx-stale:focus-within .sx-stale-tip, .sx-stale.is-open .sx-stale-tip { display: block; }
+@media (max-width: 640px) {
+  /* The card is the page's width: the note spans the value's line instead of centring on the mark. */
+  .sx-val { position: relative; }
+  .sx-stale { position: static; }
+  .sx-stale-tip { left: 0; transform: none; width: auto; max-width: 100%; right: 0; }
+}

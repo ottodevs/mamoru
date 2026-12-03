@@ -11,7 +11,7 @@ import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import { apiError } from '../errors.ts'
 import { sha256 } from '../auth/webauthn.ts'
-import { guardStats, ROUNDING, withheldReport, withoutStale } from './privacy.ts'
+import { guardStats, lastPublished, ROUNDING, servedView, withheldReport } from './privacy.ts'
 import { statsInput } from './queries.ts'
 
 export type StatsCache = { match(key: string): Promise<Response | undefined>; put(key: string, res: Response): Promise<void> }
@@ -47,12 +47,27 @@ const shapeTag = (shape: string): string => {
   for (let i = 0; i < shape.length; i++) h = ((h * 33) ^ shape.charCodeAt(i)) >>> 0
   return h.toString(36)
 }
-export const STATS_CACHE_KEY = `https://stats.internal/v1?shape=${shapeTag(STATS_VIEW_SHAPE)}`
+// otto/mamoru#518 (v26e): `last=1`, a copy that carries the last published values; one cached by a build before it does not.
+export const STATS_CACHE_KEY = `https://stats.internal/v1?shape=${shapeTag(STATS_VIEW_SHAPE)}&last=1`
 
+/**
+ * otto/mamoru#518 (prototype v26e): the row also keeps the last value published for each snapshot figure (`last`), carried
+ * from the row it replaces (its published figures and its own `last`, whichever build wrote it), so a figure withheld
+ * now is shown at its last value with its time. No new table: it rides in the one row's JSON, and a build that does
+ * not know it ignores it. Never served as stored: `servedView` keeps only the figures withheld now.
+ */
 export async function storeStatsView(db: Db, view: StatsView, builtMs: number): Promise<void> {
+  let before: Partial<StatsView> | null = null
+  try {
+    const row = await db.prepare('SELECT view_json FROM stats_view WHERE id = 1').first<{ view_json: string }>()
+    before = row ? (JSON.parse(row.view_json) as Partial<StatsView>) : null
+  } catch {
+    before = null
+  }
+  const last = lastPublished(before?.last, before?.snapshots, view.last, view.snapshots)
   await db
     .prepare('INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms WHERE excluded.built_ms > stats_view.built_ms')
-    .bind(JSON.stringify({ ...view, shape: STATS_VIEW_SHAPE }), builtMs)
+    .bind(JSON.stringify({ ...view, last, shape: STATS_VIEW_SHAPE }), builtMs)
     .run()
 }
 
@@ -104,7 +119,7 @@ export function statsRoutes(cache: () => StatsCache | null = workersCache) {
     const age = cached ? (nowMs - Number(cached.headers.get('x-stats-built') ?? 0)) / 1000 : Infinity
     if (cached && age < STATS_TTL_S) {
       c.header('cache-control', CACHE_CONTROL)
-      return c.json(withoutStale((await cached.json()) as StatsView, c.var.now()))
+      return c.json(servedView((await cached.json()) as StatsView, c.var.now()))
     }
     // Kept at the edge for a day (the route decides freshness from x-stats-built), so a D1 outage can still serve it.
     const put = (view: StatsView, builtMs: number) =>
@@ -113,7 +128,7 @@ export function statsRoutes(cache: () => StatsCache | null = workersCache) {
     if (stored && (nowMs - stored.builtMs) / 1000 < STORED_TTL_S) {
       await put(stored.view, stored.builtMs)
       c.header('cache-control', CACHE_CONTROL)
-      return c.json(withoutStale(stored.view, c.var.now()))
+      return c.json(servedView(stored.view, c.var.now()))
     }
     let view: StatsView
     try {
@@ -125,21 +140,22 @@ export function statsRoutes(cache: () => StatsCache | null = workersCache) {
       const cachedMs = cached ? nowMs - age * 1000 : -Infinity
       if (stored && stored.builtMs >= cachedMs && fresh(stored.builtMs)) {
         c.header('cache-control', 'no-store')
-        return c.json(withoutStale(stored.view, c.var.now()))
+        return c.json(servedView(stored.view, c.var.now()))
       }
       if (cached && fresh(cachedMs)) {
         c.header('cache-control', 'no-store')
-        return c.json(withoutStale((await cached.json()) as StatsView, c.var.now()))
+        return c.json(servedView((await cached.json()) as StatsView, c.var.now()))
       }
       return apiError(c, 503, 'Stats are not available right now. Try again in a minute.', 'STATS_UNAVAILABLE')
     }
     await storeStatsView(c.env.DB, view, nowMs).catch(() => {})
-    // The cron may have stored a newer view while this one was built: the newer one is served and cached.
+    // The cron may have stored a newer view while this one was built: the newer one is served and cached. The row this
+    // request stored (same time) is read back too: it carries the last published values (otto/mamoru#518).
     const after = await storedStatsView(c.env.DB)
-    const newest = after && after.builtMs > nowMs ? after : { view, builtMs: nowMs }
+    const newest = after && after.builtMs >= nowMs ? after : { view, builtMs: nowMs }
     await put(newest.view, newest.builtMs)
     c.header('cache-control', CACHE_CONTROL)
-    return c.json(withoutStale(newest.view, c.var.now()))
+    return c.json(servedView(newest.view, c.var.now()))
   })
   return stats
 }
