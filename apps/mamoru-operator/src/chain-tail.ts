@@ -41,6 +41,8 @@ export const TAIL_PERIOD_MS: Readonly<Record<number, number>> = { 8453: 12_000, 
 export const TAIL_WINDOW_BLOCKS: Readonly<Record<number, bigint>> = { 8453: 7_200n, 143: 36_000n }
 /** How often a kept block at or below the safe block is checked against a keyed provider. */
 export const WITNESS_MS = 60_000
+/** In `on` mode, nothing is answered when the last successful witness is older than this. */
+export const WITNESS_STALE_MS = 3 * WITNESS_MS
 /** A selection not asked for this long is no longer read. */
 export const SELECTION_TTL_MS = 2 * 60 * 60_000
 /** Selections read at most (the oldest asked goes first). */
@@ -407,7 +409,8 @@ export type TailOptions = {
  */
 type Learned = { sel: Selection; since: bigint | null; askFrom: bigint; lastAsked: number; readFrom: bigint | null; fillFrom: bigint | null; filledTo: bigint | null }
 const unread = { since: null, readFrom: null, fillFrom: null, filledTo: null }
-type Kept = { hash: string; logs: RpcLog[] }
+/** A kept block: its hash, the logs kept of it, and whether its hash came from a header read with the parent chain (`anchor`), not only from a log. */
+type Kept = { hash: string; logs: RpcLog[]; anchor: boolean }
 
 export class ChainTail {
   readonly mode: Exclude<TailMode, 'off'>
@@ -422,6 +425,8 @@ export class ChainTail {
   private readonly learned = new Map<string, Learned>()
   private readonly witnessed = new Set<bigint>()
   private witnessedOnce = false
+  private witnessOkAt = 0
+  private safeSeen: bigint | null = null
   private head: bigint | null = null
   private inflight: Promise<void> | null = null
   private lastTickAt = 0
@@ -582,7 +587,7 @@ export class ChainTail {
       if (h && h.hash === saved.hash) {
         this.cursor = { n, hash: h.hash }
         this.start = n + 1n
-        this.blocks.set(n, { hash: h.hash, logs: [] })
+        this.blocks.set(n, { hash: h.hash, logs: [], anchor: true })
         for (const s of saved.selections) {
           const sel = { address: s.address, topics: s.topics }
           this.learned.set(keyOf(sel), { sel, askFrom: n + 1n, lastAsked: Math.min(s.lastAsked, now), since: n + 1n, readFrom: n + 1n, fillFrom: null, filledTo: null })
@@ -597,7 +602,7 @@ export class ChainTail {
     this.cursor = { n: head.number, hash: head.hash }
     this.start = head.number + 1n
     this.head = head.number
-    this.blocks.set(head.number, { hash: head.hash, logs: [] })
+    this.blocks.set(head.number, { hash: head.hash, logs: [], anchor: true })
     for (const l of this.learned.values()) Object.assign(l, unread)
     if (saved && this.st.restarts === 0) for (const s of saved.selections) this.learn({ address: s.address, topics: s.topics }, head.number + 1n)
     this.progressed()
@@ -621,7 +626,13 @@ export class ChainTail {
     if (to > c.n) to = c.n
     if (to - from + 1n > MAX_READ_BLOCKS) to = from + MAX_READ_BLOCKS - 1n
     if (to < from) return
-    const r = await this.readSplit(filtersOf(pending.map((l) => l.sel)), from, to, [])
+    // The cursor's header in the same read: the view the backfill read must still hold the block the tail is on, so every
+    // block it read is an ancestor of the chain the tail holds. Otherwise the next advance finds the reorg first.
+    const r = await this.readSplit(filtersOf(pending.map((l) => l.sel)), from, to, [], null, [c.n])
+    if (r.headers.get(c.n)?.hash !== c.hash) {
+      this.st.inconsistent++
+      return
+    }
     for (const l of r.logs) {
       const k = this.blocks.get(BigInt(l.blockNumber))
       if (k && k.hash !== l.blockHash) {
@@ -653,13 +664,13 @@ export class ChainTail {
   }
 
   /** Reads `filters` over [from, to] in one batch; past the source's log limit, over the first half (then the rest next tick). */
-  private async readSplit(filters: readonly Selection[], from: bigint, to: bigint, headers: readonly bigint[], known: bigint | null = null): Promise<{ logs: RpcLog[]; headers: Map<bigint, Header>; to: bigint }> {
+  private async readSplit(filters: readonly Selection[], from: bigint, to: bigint, headers: readonly bigint[], known: bigint | null = null, fixed: readonly bigint[] = []): Promise<{ logs: RpcLog[]; headers: Map<bigint, Header>; to: bigint }> {
     let end = to
     for (;;) {
       try {
         this.st.reads++
         // With headers asked (an advance), the block a read ends at too, unless its header is `known` (the head).
-        const need = [...new Set([...headers.filter((n) => n <= end), ...(headers.length && end !== known ? [end] : [])])]
+        const need = [...new Set([...headers.filter((n) => n <= end), ...(headers.length && end !== known ? [end] : []), ...fixed])]
         const r = await this.o.transport.read(filters, from, end, need)
         return { ...r, to: end }
       } catch (e) {
@@ -712,12 +723,16 @@ export class ChainTail {
 
   /** Keeps the logs some selection asks for, and the headers read, by block. */
   private keep(logs: readonly RpcLog[], headers: Map<bigint, Header>, sels: readonly Selection[]): void {
-    for (const [n, h] of headers) if (!this.blocks.has(n)) this.blocks.set(n, { hash: h.hash, logs: [] })
+    for (const [n, h] of headers) {
+      const k = this.blocks.get(n)
+      if (!k) this.blocks.set(n, { hash: h.hash, logs: [], anchor: true })
+      else if (k.hash === h.hash) k.anchor = true
+    }
     for (const l of logs) {
       if (!sels.some((s) => matches(s, l))) continue
       const n = BigInt(l.blockNumber)
       let k = this.blocks.get(n)
-      if (!k) this.blocks.set(n, (k = { hash: l.blockHash, logs: [] }))
+      if (!k) this.blocks.set(n, (k = { hash: l.blockHash, logs: [], anchor: false }))
       if (k.logs.some((x) => x.logIndex === l.logIndex)) continue
       k.logs.push(l)
       this.logsKept++
@@ -745,7 +760,8 @@ export class ChainTail {
   private async rollback(): Promise<void> {
     this.st.reorgs++
     const c = this.cursor!
-    const kept = [...this.blocks.keys()].filter((n) => n < c.n).sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
+    // Only blocks whose hash a header gave with the parent chain: a hash learnt from a log alone (a backfill) is no ancestor.
+    const kept = [...this.blocks.entries()].filter(([n, k]) => n < c.n && k.anchor).map(([n]) => n).sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
     for (const [i, m] of kept.slice(0, ROLLBACK_PROBES).entries()) {
       const h = await this.o.transport.header(m)
       if (h && h.hash === this.blocks.get(m)!.hash) {
@@ -784,6 +800,7 @@ export class ChainTail {
     if (this.witnessedOnce && now - this.lastWitnessAt < (this.o.witnessMs ?? WITNESS_MS)) return
     this.lastWitnessAt = now
     const safe = await this.o.keyed.safe().catch(() => null)
+    if (safe !== null && (this.safeSeen === null || safe > this.safeSeen)) this.safeSeen = safe
     const under = safe === null ? [] : [...this.blocks.keys()].filter((n) => n <= safe && !this.witnessed.has(n)).sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
     // The newest kept block under safe, and up to two that hold logs.
     const pick = [...new Set([...under.slice(0, 1), ...under.filter((n) => this.blocks.get(n)!.logs.length > 0).slice(0, 2)])]
@@ -806,6 +823,7 @@ export class ChainTail {
       }
       this.witnessed.add(n)
       this.witnessedOnce = true
+      this.witnessOkAt = now
       this.st.witness.ok++
       this.st.witness.lastAt = now
     }
@@ -819,6 +837,11 @@ export class ChainTail {
     if (this.timer) clearInterval(this.timer)
     this.timer = null
     console.error(`[alert] chain tail ${this.name} stopped: ${reason}; log reads are back on the RPC providers`)
+  }
+
+  /** The highest safe block a keyed provider reported to the witness, or null. */
+  keyedSafe(): bigint | null {
+    return this.safeSeen
   }
 
   /** Whether the tail is stopped for good. */
@@ -843,11 +866,15 @@ export class ChainTail {
   }
 
   private uncovered(sel: Selection, from: bigint, to: bigint): Uncovered | null {
-    if (this.state === 'stopped' || !this.cursor || this.start === null) return 'not_running'
+    // Only while the source answers and the tail moves: a tail that stopped advancing (403, 429, errors) answers nothing.
+    const now = this.now()
+    const period = this.o.periodMs ?? TAIL_PERIOD_MS[this.o.chainId] ?? 8_000
+    if (this.state !== 'running' || !this.cursor || this.start === null || now - this.progressAt > Math.max(3 * period, 60_000)) return 'not_running'
     if (to > this.cursor.n) return 'ahead'
     if (from < this.start) return 'before'
     if (!this.active().some((l) => l.since !== null && l.since <= from && covers(l.sel, sel))) return 'filter'
-    if (this.mode === 'on' && !this.witnessedOnce) return 'unwitnessed'
+    // In `on` mode, a keyed provider witnessed a kept block recently (the last WITNESS_STALE_MS).
+    if (this.mode === 'on' && (!this.witnessedOnce || now - this.witnessOkAt > WITNESS_STALE_MS)) return 'unwitnessed'
     return null
   }
 
@@ -928,38 +955,66 @@ export class ChainTail {
   }
 }
 
-/** A log's identity for the receipt check: its transaction, block, position and every field it carries. */
-const receiptKey = (l: RpcLog) => [l.transactionHash, l.blockHash, l.logIndex, l.address, l.topics.join(','), l.data].join('|')
+/** A log's identity for the receipt check: its transaction, block, positions and every field it carries, its time aside. */
+const receiptKey = (l: RpcLog) => [l.transactionHash, l.blockHash, l.blockNumber, l.transactionIndex, l.logIndex, l.address, l.topics.join(','), l.data].join('|')
+
+export type ReceiptCheck = { result: 'ok' | 'mismatch' | 'missing'; logs: RpcLog[] }
 
 /**
- * Whether every log a tail answer holds is in its transaction's receipt on a keyed provider, in the same block, with the
- * same position, address, topics and data. One receipt per transaction with a log not checked yet; `checked` holds each
- * log already found in its receipt (by every field, so another log of the same transaction is checked on its own).
- * `missing`: a receipt the keyed provider does not have yet (then the providers answer the request).
+ * Whether every log a tail answer holds is in its transaction's receipt on a keyed provider: same block (number and
+ * hash), same transaction index, same position, address, topics and data. A block time the log carries must be the one
+ * the receipt gives; a receipt that gives none leaves it unchecked, and the log is answered without it (the caller
+ * dates it as it would a provider's log without one). One receipt per transaction with a log not checked yet; `checked`
+ * holds each log already found (every field and its checked time, so another log of the same transaction is checked on
+ * its own), and only where `cacheable` (at or below the safe block). `missing`: a receipt the keyed provider does not have yet (then the providers answer the request).
  */
-export async function receiptsAgree(logs: readonly RpcLog[], receiptOf: (tx: string) => Promise<any>, checked: Set<string>): Promise<'ok' | 'mismatch' | 'missing'> {
-  const byTx = new Map<string, RpcLog[]>()
-  for (const l of logs) {
-    if (checked.has(receiptKey(l))) continue
-    byTx.set(l.transactionHash, [...(byTx.get(l.transactionHash) ?? []), l])
+export async function receiptsAgree(logs: readonly RpcLog[], receiptOf: (tx: string) => Promise<any>, checked: Set<string>, cacheable: (l: RpcLog) => boolean = () => true): Promise<ReceiptCheck> {
+  const out: RpcLog[] = []
+  const strip = (l: RpcLog): RpcLog => {
+    const { blockTimestamp: _, ...rest } = l
+    return rest
   }
-  for (const [tx, ls] of byTx) {
+  const todo = new Map<string, RpcLog[]>()
+  for (const l of logs) {
+    const k = receiptKey(l)
+    if (cacheable(l) && l.blockTimestamp !== undefined && checked.has(`${k}|${l.blockTimestamp}`)) out.push(l)
+    else if (cacheable(l) && checked.has(`${k}|`)) out.push(strip(l))
+    else todo.set(l.transactionHash, [...(todo.get(l.transactionHash) ?? []), l])
+  }
+  for (const [tx, ls] of todo) {
     const r = await receiptOf(tx)
-    if (!r || typeof r !== 'object') return 'missing'
-    if (!Array.isArray(r.logs)) return 'mismatch'
-    const theirs = new Set<string>()
+    if (!r || typeof r !== 'object') return { result: 'missing', logs: [] }
+    if (!Array.isArray(r.logs)) return { result: 'mismatch', logs: [] }
+    // Each receipt log by its identity, with the block time the receipt gives (null: none).
+    const theirs = new Map<string, string | null>()
     for (const x of r.logs) {
       try {
-        theirs.add(receiptKey(logOf({ ...x, transactionHash: x.transactionHash ?? tx, blockHash: x.blockHash ?? r.blockHash, blockNumber: x.blockNumber ?? r.blockNumber, transactionIndex: x.transactionIndex ?? r.transactionIndex, removed: false })))
+        const y = logOf({
+          ...x,
+          transactionHash: x.transactionHash ?? r.transactionHash ?? tx,
+          blockHash: x.blockHash ?? r.blockHash,
+          blockNumber: x.blockNumber ?? r.blockNumber,
+          transactionIndex: x.transactionIndex ?? r.transactionIndex,
+          blockTimestamp: x.blockTimestamp ?? r.blockTimestamp,
+          removed: false,
+        })
+        theirs.set(receiptKey(y), y.blockTimestamp ?? null)
       } catch {}
     }
-    for (const l of ls) if (String(r.blockHash ?? '').toLowerCase() !== l.blockHash || !theirs.has(receiptKey(l))) return 'mismatch'
     for (const l of ls) {
-      checked.add(receiptKey(l))
+      const k = receiptKey(l)
+      if (!theirs.has(k)) return { result: 'mismatch', logs: [] }
+      const t = theirs.get(k)!
+      if (l.blockTimestamp !== undefined && t !== null && t !== l.blockTimestamp) return { result: 'mismatch', logs: [] }
+      const kept = l.blockTimestamp !== undefined && t !== null ? l : strip(l)
+      out.push(kept)
+      // Only a log at or below the safe block is kept as checked: above it, a reorg can still orphan it.
+      if (!cacheable(l)) continue
+      checked.add(`${k}|${kept.blockTimestamp ?? ''}`)
       if (checked.size > 4_096) checked.delete(checked.values().next().value as string)
     }
   }
-  return 'ok'
+  return { result: 'ok', logs: out.sort(byChainOrder) }
 }
 
 // ---- configuration -------------------------------------------------------------------------------------------

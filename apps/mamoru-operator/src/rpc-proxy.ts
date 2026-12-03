@@ -1000,13 +1000,21 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   async function fromTail(sel: Selection, filter: any, from: bigint, to: bigint, seen: Witnessed, deadline: number): Promise<unknown[] | null> {
     const t = tail!
     if (t.answer(sel, from, to, false) === 'ahead' && t.near(to)) await t.catchUp(opts.tailCatchUpMs ?? TAIL_CATCH_UP_MS)
-    const got = t.answer(sel, from, to)
+    let got = t.answer(sel, from, to)
     if (typeof got === 'string') return null
     if (got.length) {
-      const r = await receiptsAgree(got, (tx) => one('eth_getTransactionReceipt', [tx]), tailChecked).catch(() => 'missing' as const)
-      t.noteReceipts(r)
-      if (r === 'mismatch') console.warn(`[tail] ${proxyName}: a log of blocks ${from} to ${to} is not in its receipt on the keyed providers; read from them`)
-      if (r !== 'ok') return null
+      // Within a third of what is left of the request: the providers keep the rest when a receipt is slow.
+      const until = Math.min(deadline, Date.now() + Math.floor((deadline - Date.now()) / 3))
+      const receiptOf = (tx: string) => (Date.now() >= until ? Promise.reject(new Error('no time left')) : withDeadline(one('eth_getTransactionReceipt', [tx]), until))
+      const fromClock = clock?.safeBlock() ?? null
+      const fromWitness = t.keyedSafe()
+      const safe = fromClock === null ? fromWitness : fromWitness === null || fromClock > fromWitness ? fromClock : fromWitness
+      const r = await receiptsAgree(got, receiptOf, tailChecked, (l) => safe !== null && BigInt(l.blockNumber) <= safe).catch(() => ({ result: 'missing' as const, logs: [] }))
+      t.noteReceipts(r.result)
+      if (r.result === 'mismatch') console.warn(`[tail] ${proxyName}: a log of blocks ${from} to ${to} is not in its receipt on the keyed providers; read from them`)
+      if (r.result !== 'ok') return null
+      // As checked: a block time the receipt could not confirm is left out.
+      got = r.logs
     }
     if (tailSpot > 0 && random() < tailSpot) {
       const theirs = await providerLogs(filter, from, to, seen, deadline)

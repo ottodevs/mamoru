@@ -227,6 +227,51 @@ describe('the tail near the head', () => {
     expect(Array.isArray(got) && got.map((l) => [l.blockNumber, l.blockHash])).toEqual([[hex(1_005n), c.hash(1_005n)]])
   })
 
+  test('a reorg under a backfill: the backfill read is dropped (its view lost the cursor), rollback steps back over header-read blocks only, and nothing of either selection is missed', async () => {
+    const c = chain(1_000n)
+    const { tail } = tailOver(c)
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    for (const h of [1_004n, 1_010n]) {
+      c.head = h
+      await tail.tick()
+    }
+    const toOther: Selection = { address: [USDC], topics: [[TRANSFER], [], [pad(OTHER)]] }
+    tail.learn(toOther, 1_001n)
+    c.head = 1_011n
+    await tail.tick()
+    // Blocks from 1_005 are replaced; the new branch has a transfer to the Safe at 1_006 and one to OTHER at 1_008.
+    c.reorg(1_005n, 'b')
+    c.transfer(1_006n)
+    c.transfer(1_008n, OTHER)
+    c.head = 1_012n
+    await tail.tick()
+    expect(tail.stats().inconsistent).toBe(1)
+    expect(tail.stats().reorgs).toBe(1)
+    expect(tail.stats().cursor).toBe('1004')
+    for (let i = 0; i < 4; i++) await tail.tick()
+    expect(tail.stats().cursor).toBe('1012')
+    const s1 = tail.answer(toSafe, 1_001n, 1_012n)
+    const s2 = tail.answer(toOther, 1_001n, 1_012n)
+    expect(Array.isArray(s1) && s1.map((l) => [Number(l.blockNumber), l.blockHash])).toEqual([[1006, c.hash(1_006n)]])
+    expect(Array.isArray(s2) && s2.map((l) => Number(l.blockNumber))).toEqual([1008])
+  })
+
+  test('a tail that stops advancing (the source failing) answers nothing, even over ranges it holds', async () => {
+    const c = chain(1_000n)
+    let down = false
+    const src = source(c, { fail: () => (down ? new TailError('http', 'down', 502) : null) })
+    const { tail } = tailOver(c, { src })
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    c.head = 1_003n
+    await tail.tick()
+    expect(Array.isArray(tail.answer(toSafe, 1_001n, 1_003n))).toBe(true)
+    down = true
+    await tail.tick()
+    expect(tail.answer(toSafe, 1_001n, 1_003n)).toBe('not_running')
+  })
+
   test('the head itself replaced at the same height is a reorg too', async () => {
     const c = chain(1_000n)
     const { tail } = tailOver(c)
@@ -280,6 +325,32 @@ describe('the keyed witness', () => {
     await tail.tick()
     expect(tail.stats().witness.ok).toBeGreaterThan(0)
     expect(Array.isArray(tail.answer(toSafe, 1_001n, 1_010n))).toBe(true)
+  })
+
+  test('in on mode a witness older than three minutes (keyed providers not answering) stops the answers until one succeeds', async () => {
+    const c = chain(1_000n)
+    let keyedDown = false
+    const { tail, advance } = tailOver(c, { mode: 'on', safeLag: 2n, keyedHash: (n) => (keyedDown ? null : c.hash(n)) })
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    for (let h = 1_005n; h <= 1_008n; h++) {
+      c.head = h
+      advance(60_000)
+      await tail.tick()
+    }
+    expect(Array.isArray(tail.answer(toSafe, 1_001n, 1_008n))).toBe(true)
+    keyedDown = true
+    for (let h = 1_009n; h <= 1_013n; h++) {
+      c.head = h
+      advance(60_000)
+      await tail.tick()
+    }
+    expect(tail.answer(toSafe, 1_001n, 1_013n)).toBe('unwitnessed')
+    keyedDown = false
+    c.head = 1_014n
+    advance(60_000)
+    await tail.tick()
+    expect(Array.isArray(tail.answer(toSafe, 1_001n, 1_014n))).toBe(true)
   })
 
   test('a kept block with another hash on the keyed providers stops the tail for good', async () => {
@@ -396,20 +467,38 @@ describe('restart from the saved cursor', () => {
 })
 
 describe('receipts', () => {
-  test('every log must be in its receipt on a keyed provider, in the same block', async () => {
+  test('every log must be in its receipt on a keyed provider, in the same block and position, with the same fields', async () => {
     const c = chain(1_000n)
     const l = c.log(c.transfer(1_000n))
-    const receipt = { blockHash: l.blockHash, logs: [l] }
+    const receipt = { blockHash: l.blockHash, blockNumber: l.blockNumber, transactionIndex: l.transactionIndex, logs: [l] }
+    const ok = (r: { result: string }) => r.result
     const checked = new Set<string>()
-    expect(await receiptsAgree([l], async () => receipt, checked)).toBe('ok')
+    expect(ok(await receiptsAgree([l], async () => receipt, checked))).toBe('ok')
     expect(checked.size).toBe(1)
-    expect(await receiptsAgree([l], async () => null, new Set())).toBe('missing')
-    expect(await receiptsAgree([l], async () => ({ ...receipt, blockHash: word('b', 1_000n) }), new Set())).toBe('mismatch')
-    expect(await receiptsAgree([l], async () => ({ ...receipt, logs: [{ ...l, data: '0x02' }] }), new Set())).toBe('mismatch')
+    expect(ok(await receiptsAgree([l], async () => null, new Set()))).toBe('missing')
+    expect(ok(await receiptsAgree([l], async () => ({ ...receipt, blockHash: word('b', 1_000n), logs: [{ ...l, blockHash: word('b', 1_000n) }] }), new Set()))).toBe('mismatch')
+    expect(ok(await receiptsAgree([l], async () => ({ ...receipt, logs: [{ ...l, data: '0x02' }] }), new Set()))).toBe('mismatch')
+    // Placed in another block, or at another transaction index, than the receipt says.
+    expect(ok(await receiptsAgree([{ ...l, blockNumber: hex(999n) }], async () => receipt, new Set()))).toBe('mismatch')
+    expect(ok(await receiptsAgree([{ ...l, transactionIndex: '0x7' }], async () => receipt, new Set()))).toBe('mismatch')
     // A log the receipt does not hold, in a transaction already checked for another log, is checked on its own.
     const forged = { ...l, logIndex: '0x5', topics: [TRANSFER, pad(OTHER), pad(SAFE)] }
-    expect(await receiptsAgree([l, forged], async () => receipt, checked)).toBe('mismatch')
-    expect(await receiptsAgree([l], async () => null, checked)).toBe('ok')
+    expect(ok(await receiptsAgree([l, forged], async () => receipt, checked))).toBe('mismatch')
+    expect(ok(await receiptsAgree([l], async () => null, checked))).toBe('ok')
+  })
+
+  test('a block time must be the receipt\'s; one the receipt does not give is left out of the answer', async () => {
+    const c = chain(1_000n)
+    const l = { ...c.log(c.transfer(1_000n)), blockTimestamp: '0x6900' }
+    const receipt = { blockHash: l.blockHash, blockNumber: l.blockNumber, transactionIndex: l.transactionIndex, logs: [{ ...l }] }
+    const timed = await receiptsAgree([l], async () => receipt, new Set())
+    expect(timed.result).toBe('ok')
+    expect(timed.logs[0]!.blockTimestamp).toBe('0x6900')
+    expect((await receiptsAgree([{ ...l, blockTimestamp: '0x7000' }], async () => receipt, new Set())).result).toBe('mismatch')
+    const { blockTimestamp: _, ...untimed } = l
+    const bare = await receiptsAgree([l], async () => ({ ...receipt, logs: [untimed] }), new Set())
+    expect(bare.result).toBe('ok')
+    expect(bare.logs[0]!.blockTimestamp).toBeUndefined()
   })
 })
 
