@@ -5,4 +5,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=%h/.local/state/mamoru-release-tick/checkout/ops/systemd/release-tick.sh
-TimeoutStartSec=45min
+Environment=PATH=%h/.local/bin:/etc/profiles/per-user/%u/bin:/run/current-system/sw/bin
+# Long enough for queue, beta build and deploy, production deploy and the 10-minute watch; a run killed mid-watch
+# leaves the watch marker, which stops the train until a person looks.
+TimeoutStartSec=90min

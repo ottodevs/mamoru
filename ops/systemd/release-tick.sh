@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 # One tick of the merge queue and the release train (otto/mamoru#514, #515), from a dedicated clone that only this
-# timer uses: never the live checkout of a session. Each step claims the coordinator lease only when it is free.
+# timer uses, pinned to a reviewed commit: never the live checkout of a session. Each step claims the coordinator lease only when it is free.
 set -euo pipefail
 STATE="${MAMORU_TICK_STATE:-$HOME/.local/state/mamoru-release-tick}"
 WT="$STATE/checkout"
 mkdir -p "$STATE"
-# The checkout below moves to origin/main while this runs, and bash reads a script as it goes: run from a copy.
+# bash reads a script as it goes, and a person may move the checkout while this runs: run from a copy.
 if [ -z "${MAMORU_TICK_COPY:-}" ]; then
   cp "$0" "$STATE/run.sh"
   MAMORU_TICK_COPY=1 exec bash "$STATE/run.sh"
 fi
 exec 9>"$STATE/tick.lock"
 flock -n 9 || { echo "a tick is already running"; exit 0; }
-if [ ! -d "$WT/.git" ]; then git clone -q git@github.com:ottodevs/mamoru.git "$WT"; fi
+# The release tooling is pinned: the checkout stays on the commit the coordinator chose (README, "Release tick"), so a
+# change to scripts/release reaches the tick only when a person moves it, never by a merge to main ten minutes earlier.
+[ -d "$WT/.git" ] || { echo "no checkout at $WT: see ops/systemd/README.md" >&2; exit 1; }
 git -C "$WT" fetch -q origin main beta
-git -C "$WT" checkout -q --detach origin/main
+pinned=$(git -C "$WT" rev-parse HEAD)
+behind=$(git -C "$WT" rev-list --count "$pinned..origin/main" -- scripts/release scripts/merge-pr.sh ops/systemd package.json)
+[ "$behind" = 0 ] || echo "note: $behind commits on main change the release tooling after the pinned ${pinned:0:7}"
 cd "$WT"
 bun install --frozen-lockfile >/dev/null
 rc=0

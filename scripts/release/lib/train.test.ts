@@ -12,17 +12,29 @@ const rec = (env: 'prod' | 'beta', s: string, at: string, over: Partial<ReleaseR
 const none = (n: number, labels: string[] = []) => ({ number: n, labels, body: '## What\n\nx\n\n## Deploy notes\n\nNone\n' })
 const notes = (n: number, text: string) => ({ number: n, labels: [], body: `## Deploy notes\n\n${text}\n` })
 
-const base = (over: Partial<TrainInput> = {}): TrainInput => ({
-  now,
-  main: M,
-  beta: B,
-  records: [rec('prod', P, hoursAgo(30)), rec('beta', P, hoursAgo(40)), rec('beta', B, hoursAgo(7))],
-  ship: { files: ['apps/mamoru-app/src/api/stats/queries.ts'], prs: [none(1)] },
-  next: { files: [], prs: [] },
-  gos: [],
-  mainCiGreen: true,
-  ...over,
-})
+// Unless a test says otherwise, Cloudflare runs what the log says: the good production release and the last beta deploy.
+const liveOf = (records: readonly ReleaseRecord[]) => {
+  const sha = prodSha(records)
+  const newest = (xs: ReleaseRecord[]) => xs.sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0]
+  return {
+    prod: newest(records.filter((r) => r.env === 'prod' && r.sha === sha && r.smokeOk && !r.rolledBack))?.versionId ?? null,
+    beta: newest(records.filter((r) => r.env === 'beta'))?.versionId ?? null,
+  }
+}
+const base = (over: Partial<TrainInput> = {}): TrainInput => {
+  const input = {
+    now,
+    main: M,
+    beta: B,
+    records: [rec('prod', P, hoursAgo(30)), rec('beta', P, hoursAgo(40)), rec('beta', B, hoursAgo(7))],
+    ship: { files: ['apps/mamoru-app/src/api/stats/queries.ts'], prs: [none(1)], unmapped: [] },
+    next: { files: [], prs: [], unmapped: [] },
+    gos: [],
+    mainCiGreen: true,
+    ...over,
+  }
+  return { ...input, live: over.live ?? liveOf(input.records) }
+}
 
 describe('prodSha', () => {
   it('is the newest good production record, skipping failed and rolled-back ones', () => {
@@ -36,28 +48,27 @@ describe('prodSha', () => {
 
 describe('promotion by policy', () => {
   it('a T1 batch goes after 2 h of soak', () => {
-    const a = decide(base({ ship: { files: ['docs/x.md'], prs: [none(1)] }, records: [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(2.5))] }))
+    const a = decide(base({ ship: { files: ['docs/x.md'], prs: [none(1)], unmapped: [] }, records: [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(2.5))] }))
     expect(a).toMatchObject({ kind: 'promote', sha: B, minSoakHours: 2 })
     expect(a.reason).toContain('policy: T1')
   })
   it('a T3 batch waits 6 h', () => {
-    const t3 = { files: ['apps/mamoru-operator/src/operator.ts', 'apps/mamoru-app/src/api/accounts/operator.ts'], prs: [none(1)] }
+    const t3 = { files: ['apps/mamoru-operator/src/operator.ts', 'apps/mamoru-app/src/api/accounts/operator.ts'], prs: [none(1)], unmapped: [] }
     expect(decide(base({ ship: t3, records: [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(3))] }))).toMatchObject({ kind: 'wait' })
     expect(decide(base({ ship: t3 }))).toMatchObject({ kind: 'promote', minSoakHours: 6 })
   })
   it('contracts, Worker config and a needs-go label need a GO; a D1 migration (shared with beta) and deploy notes do not', () => {
-    expect(needsGo({ files: ['migrations/d1/0042_x.sql'], prs: [notes(2, 'D1 migration 0042 before the Worker.')] })).toEqual([])
-    expect(needsGo({ files: ['apps/mamoru-app/wrangler.jsonc'], prs: [none(1)] })[0]).toContain('Worker config')
-    expect(needsGo({ files: ['contracts/src/V.sol'], prs: [none(1)] })[0]).toContain('contract')
-    expect(needsGo({ files: ['x'], prs: [{ ...none(4), labels: ['needs-go'] }] })[0]).toContain('#4 is labelled needs-go')
-    expect(needsGo({ files: ['x'], prs: [notes(5, 'Operator redeploy, Base and Monad, before the app.')] })).toEqual([])
-    expect(needsGo({ files: ['x'], prs: [] })[0]).toContain('no pull request')
-    const a = decide(base({ ship: { files: ['apps/mamoru-app/wrangler.jsonc'], prs: [none(1)] } }))
+    expect(needsGo({ files: ['migrations/d1/0042_x.sql'], prs: [notes(2, 'D1 migration 0042 before the Worker.')], unmapped: [] })).toEqual([])
+    expect(needsGo({ files: ['apps/mamoru-app/wrangler.jsonc'], prs: [none(1)], unmapped: [] })[0]).toContain('Worker config')
+    expect(needsGo({ files: ['contracts/src/V.sol'], prs: [none(1)], unmapped: [] })[0]).toContain('contract')
+    expect(needsGo({ files: ['x'], prs: [{ ...none(4), labels: ['needs-go'] }], unmapped: [] })[0]).toContain('#4 is labelled needs-go')
+    expect(needsGo({ files: ['x'], prs: [notes(5, 'Operator redeploy, Base and Monad, before the app.')], unmapped: [] })).toEqual([])
+    const a = decide(base({ ship: { files: ['apps/mamoru-app/wrangler.jsonc'], prs: [none(1)], unmapped: [] } }))
     expect(a.kind).toBe('coordinator')
     expect(a.reason).toContain(`train go ${B}`)
   })
   it('with a GO it promotes, at the soak the GO names; under 2 h it is a hotfix', () => {
-    const ship = { files: ['apps/mamoru-app/wrangler.jsonc'], prs: [none(1)] }
+    const ship = { files: ['apps/mamoru-app/wrangler.jsonc'], prs: [none(1)], unmapped: [] }
     const records = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(1))]
     const a = decide(base({ ship, records, gos: [{ sha: B, at: hoursAgo(0.5), note: 'Ot GO in chat 12:00', soakHours: 0.5 }] }))
     expect(a).toMatchObject({ kind: 'promote', minSoakHours: 0.5 })
@@ -74,7 +85,7 @@ describe('promotion by policy', () => {
   })
   it('a closed queue stops it, hotfix included', () => {
     expect(decide(base({ closed: { reason: 'incident' } }))).toMatchObject({ kind: 'wait', reason: 'queue closed: incident' })
-    expect(decide(base({ closed: { reason: 'incident' }, ship: { files: ['docs/x.md'], prs: [none(1, ['hotfix'])] } }))).toMatchObject({ kind: 'wait' })
+    expect(decide(base({ closed: { reason: 'incident' }, ship: { files: ['docs/x.md'], prs: [none(1, ['hotfix'])], unmapped: [] } }))).toMatchObject({ kind: 'wait' })
   })
   it('no good production release on record: a coordinator', () => {
     expect(decide(base({ records: [rec('beta', B, hoursAgo(9))] })).kind).toBe('coordinator')
@@ -83,30 +94,30 @@ describe('promotion by policy', () => {
 
 describe('cutting beta', () => {
   const settled = [rec('prod', B, hoursAgo(1)), rec('beta', B, hoursAgo(9))]
-  const app = { files: ['apps/mamoru-app/src/web/routes/home.tsx', 'docs/x.md'], prs: [none(7)] }
+  const app = { files: ['apps/mamoru-app/src/web/routes/home.tsx', 'docs/x.md'], prs: [none(7)], unmapped: [] }
   it('when production runs beta and main has app changes with deploy notes None and CI green', () => {
     expect(decide(base({ records: settled, next: app }))).toMatchObject({ kind: 'cut', sha: M })
   })
   it('waits for CI, and does nothing without app changes or without commits', () => {
     expect(decide(base({ records: settled, next: app, mainCiGreen: false }))).toMatchObject({ kind: 'wait' })
-    expect(decide(base({ records: settled, next: { files: ['docs/x.md', 'apps/mamoru-operator/src/a.ts', 'apps/mamoru-app/test/a.test.ts'], prs: [none(7)] } }))).toMatchObject({ kind: 'wait' })
+    expect(decide(base({ records: settled, next: { files: ['docs/x.md', 'apps/mamoru-operator/src/a.ts', 'apps/mamoru-app/test/a.test.ts'], prs: [none(7)], unmapped: [] } }))).toMatchObject({ kind: 'wait' })
     expect(decide(base({ records: settled, main: B }))).toMatchObject({ kind: 'wait' })
   })
   it('deploy notes that are not None are steps before beta: a coordinator cuts it', () => {
-    const a = decide(base({ records: settled, next: { files: app.files, prs: [none(7), notes(8, 'Operator redeploy first.')] } }))
+    const a = decide(base({ records: settled, next: { files: app.files, prs: [none(7), notes(8, 'Operator redeploy first.')], unmapped: [] } }))
     expect(a).toMatchObject({ kind: 'coordinator' })
     expect(a.reason).toContain('#8')
   })
   it('a hotfix on main is cut at once, over a release still soaking', () => {
     const soaking = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(1))]
     expect(decide(base({ records: soaking, next: app })).kind).toBe('wait')
-    const a = decide(base({ records: soaking, next: { files: app.files, prs: [none(9, ['hotfix'])] } }))
+    const a = decide(base({ records: soaking, next: { files: app.files, prs: [none(9, ['hotfix'])], unmapped: [] } }))
     expect(a).toMatchObject({ kind: 'cut', sha: M })
     expect(a.reason).toContain('hotfix')
   })
   it('a hotfix on main without app changes does not hold back the release on beta', () => {
     const soaked = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(7))]
-    expect(decide(base({ records: soaked, next: { files: ['docs/x.md'], prs: [none(9, ['hotfix'])] } })).kind).toBe('promote')
+    expect(decide(base({ records: soaked, next: { files: ['docs/x.md'], prs: [none(9, ['hotfix'])], unmapped: [] } })).kind).toBe('promote')
   })
   it('app changes: the app, packages, migrations and dependencies, not tests', () => {
     expect(appChanges(['apps/mamoru-app/src/a.ts', 'packages/domain/src/b.ts', 'migrations/d1/1.sql', 'bun.lock', 'packages/domain/test/c.test.ts', 'apps/mamoru-operator/src/x.ts', 'docs/y.md'])).toEqual([
@@ -133,5 +144,39 @@ describe('notesAskNothing', () => {
     expect(notesAskNothing(b('None. Order: after #467.'))).toBe(false)
     expect(notesAskNothing(b('Nonetheless redeploy'))).toBe(false)
     expect(notesAskNothing('no section')).toBe(false)
+  })
+})
+
+describe('what the train refuses to guess', () => {
+  it('a production deploy not watched to the end stops it', () => {
+    expect(decide(base({ pendingWatch: { sha: B, at: hoursAgo(1) } }))).toMatchObject({ kind: 'coordinator' })
+  })
+  it('Cloudflare running another version than the log says (a release or rollback elsewhere)', () => {
+    expect(decide(base({ live: { prod: 'v-other', beta: 'v-b' } })).reason).toContain('outside this log')
+    expect(decide(base({ live: { prod: 'v-a', beta: 'v-other' } })).reason).toContain('deploy beta again')
+  })
+  it('a commit with no pull request: no promotion without a GO, no cut', () => {
+    const d = 'd'.repeat(40)
+    expect(decide(base({ ship: { files: ['apps/mamoru-app/src/a.ts'], prs: [none(1)], unmapped: [d] } })).kind).toBe('coordinator')
+    const settled = [rec('prod', B, hoursAgo(1)), rec('beta', B, hoursAgo(9))]
+    expect(decide(base({ records: settled, next: { files: ['apps/mamoru-app/src/a.ts'], prs: [none(7)], unmapped: [d] } })).kind).toBe('coordinator')
+  })
+  it('a D1 migration in the next beta goes to a coordinator, whatever the notes say', () => {
+    const settled = [rec('prod', B, hoursAgo(1)), rec('beta', B, hoursAgo(9))]
+    const a = decide(base({ records: settled, next: { files: ['migrations/d1/0042_x.sql', 'apps/mamoru-app/src/a.ts'], prs: [notes(7, 'None: no migration.')], unmapped: [] } }))
+    expect(a).toMatchObject({ kind: 'coordinator' })
+    expect(a.reason).toContain('D1 is shared')
+  })
+  it('the promotion carries how long beta has really soaked, for the error window', () => {
+    const a = decide(base())
+    expect(a.kind === 'promote' && a.soakedHours).toBeCloseTo(7, 1)
+  })
+})
+
+describe('notesAskNothing is an allowlist', () => {
+  const b = (t: string) => `## Deploy notes\n\n${t}\n`
+  it('refuses steps the template does not name', () => {
+    for (const t of ['None. Run bun run backfill on prod after deploy.', 'None. Deploy contracts first.', 'None; apply 0042_x.sql by hand.', 'None. Rotate the KV key.', 'None: no migration. Soak on beta: yes, then run the backfill.'])
+      expect(notesAskNothing(b(t))).toBe(false)
   })
 })

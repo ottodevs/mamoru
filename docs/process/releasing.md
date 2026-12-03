@@ -83,23 +83,32 @@ under a per-run name, and every action is written on #83.
 - **Promote** what beta runs when:
   - it has soaked without interruption (the release log, as below): **2 h** when every file since production is T1,
     **6 h** otherwise. No person tries it on beta any more, so the soak is longer;
-  - the beta smoke test passes right before, and the beta Worker's errors during the soak are no worse than the 24 h
-    before (Cloudflare analytics: at most 3 errors, or at most twice the earlier error ratio and under 1%);
+  - the beta smoke test passes right before, and the beta Worker's failed invocations during the soak are no worse
+    than the 24 h before (Cloudflare analytics: requests seen, and at most 3 errors or a ratio within
+    max(1%, 2× the earlier one); 500s the app returns itself are the smoke test's to catch);
   - it never failed in production;
+  - Cloudflare runs the versions the release log says, on beta and on production (a release or rollback made
+    elsewhere stops the train until a coordinator looks);
+  - every commit since production belongs to a pull request merged into main;
   - nothing in it needs a GO (below).
   It runs `deploy:prod <sha> --auto-rollback`: a failed smoke test rolls the Worker back at once. Then it watches for
-  10 minutes (three smoke tests, then the production Worker's errors since the deploy); a failure rolls back to the
-  previous version, writes that in the release log, and closes the queue. Last it tags and publishes the release.
+  10 minutes (three smoke tests, then the production Worker's errors since the deploy; an unreadable answer is a
+  failure). On a failure it writes first in the release log that the release is not good, then rolls back and checks
+  the live version, then closes the queue and says so on #83. A run that stops between the deploy and the end of the
+  watch leaves a marker (`~/.local/state/mamoru-app/train-watch.json`) that stops the train until a coordinator has
+  checked production and removed it. Last it tags and publishes the release.
 - **GO needed** (`bun run train go <sha> --note "<what Otto said, where>" [--soak-hours=H]`, only when he said it):
   a change under `contracts/`, the Worker config (`apps/mamoru-app/wrangler.*`), or a pull request labelled
   `needs-go` (its author knows of a step someone does in production itself). A GO under 2 h of soak is a hotfix and
   carries its note into the release log. D1 is shared by beta and production, so a migration is already live when its
-  beta is cut and needs no GO of its own.
+  beta is cut (by a coordinator) and needs no GO of its own. A GO is recorded on the release machine; anyone with a
+  shell there can write one, so `train go` is run only on Otto's word, quoted in the note.
 - **Cut beta** at main's tip when production runs what beta runs, main has app changes (the app, packages,
-  migrations, dependencies; not tests or docs), CI finished green on that sha, and every pull request in it has deploy
-  notes that ask for nothing (`None`, or `None: no migration, no secret, no operator restart.`). Any other deploy
-  notes are steps before beta: the train asks for a coordinator on #83 and the coordinator cuts that beta by hand, as
-  below. A `hotfix` on main is cut at once, even over a release still soaking.
+  dependencies; not tests or docs), CI finished green on that sha, every commit belongs to a pull request merged into
+  main, there is no D1 migration in it (D1 is shared, so a coordinator applies it), and every pull request has deploy
+  notes that ask for nothing: `None`, or `None` followed only by the template's clauses (`no migration, no secret, no
+  operator restart. App only.`) and a `Soak on beta: …` sentence that names no step. Anything else is a step before
+  beta: the train asks for a coordinator on #83 and the coordinator cuts that beta by hand, as below. A `hotfix` on main is cut at once, even over a release still soaking.
 - **Stops** while the queue is closed (`bun run queue close`), and whenever the release log of the machine has no good
   production release to start from.
 

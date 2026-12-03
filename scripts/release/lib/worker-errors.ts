@@ -14,7 +14,7 @@ export async function workerCounts(input: {
   fetch?: typeof fetch
 }): Promise<Counts> {
   const query = `query($a: String!, $s: String!, $from: Time!, $to: Time!) { viewer { accounts(filter: { accountTag: $a }) {
-    workersInvocationsAdaptive(limit: 100, filter: { scriptName: $s, datetime_geq: $from, datetime_leq: $to }) { sum { requests errors } } } } }`
+    workersInvocationsAdaptive(limit: 10000, filter: { scriptName: $s, datetime_geq: $from, datetime_leq: $to }) { sum { requests errors } } } } }`
   const variables = { a: input.accountId, s: input.script, from: input.since.toISOString(), to: input.until.toISOString() }
   const res = await (input.fetch ?? fetch)(ENDPOINT, {
     method: 'POST',
@@ -28,7 +28,11 @@ export async function workerCounts(input: {
   if (!res.ok || !body || (body.errors && body.errors.length > 0)) throw new Error(`Cloudflare analytics: ${res.status} ${body?.errors?.map((e) => e.message).join('; ') ?? 'unreadable answer'}`)
   const account = body.data?.viewer?.accounts?.[0]
   if (!account) throw new Error('Cloudflare analytics: the account is not visible to this token')
-  return (account.workersInvocationsAdaptive ?? []).reduce<Counts>(
+  const rows = account.workersInvocationsAdaptive
+  if (!rows) throw new Error('Cloudflare analytics: no workersInvocationsAdaptive in the answer')
+  // At the limit the answer may be cut: a partial sum must not pass for the whole window.
+  if (rows.length >= 10000) throw new Error('Cloudflare analytics: the answer hit its row limit')
+  return rows.reduce<Counts>(
     (t, row) => ({ requests: t.requests + (row.sum?.requests ?? 0), errors: t.errors + (row.sum?.errors ?? 0) }),
     { requests: 0, errors: 0 },
   )
@@ -40,14 +44,17 @@ export const ERROR_FLOOR = 3
 export const RATIO_FLOOR = 0.01
 
 /**
- * Is a window (the soak, or the minutes after a deploy) no worse than the baseline before it? Healthy when it has at
- * most ERROR_FLOOR errors, or its error ratio is at most twice the baseline's, and never above RATIO_FLOOR unless the
- * baseline itself was.
+ * Is a window (the soak, or the minutes after a deploy) no worse than the baseline before it? Healthy when it saw
+ * requests and has at most ERROR_FLOOR errors, or an error ratio at most max(RATIO_FLOOR, 2 × the baseline's).
+ * `errors` counts failed invocations (uncaught exceptions, limits), not 500s the app returns itself: those are the
+ * smoke test's job.
  */
 export function errorsHealthy(window: Counts, baseline: Counts): { ok: true; detail: string } | { ok: false; detail: string } {
   const ratio = (c: Counts) => (c.requests === 0 ? 0 : c.errors / c.requests)
   const pct = (r: number) => `${(r * 100).toFixed(2)}%`
   const detail = `${window.errors} errors in ${window.requests} requests (${pct(ratio(window))}); before: ${baseline.errors} in ${baseline.requests} (${pct(ratio(baseline))})`
+  // No requests at all is no evidence: analytics lag, a wrong script name, or nobody reached it.
+  if (window.requests === 0) return { ok: false, detail: `${detail}: no requests in the window` }
   if (window.errors <= ERROR_FLOOR) return { ok: true, detail }
   const limit = Math.max(RATIO_FLOOR, 2 * ratio(baseline))
   return ratio(window) <= limit ? { ok: true, detail } : { ok: false, detail: `${detail}: above ${pct(limit)}` }

@@ -12,8 +12,8 @@
 //   GO       contracts, Worker config (bindings, vars, routes), or a pull request labelled `needs-go` (its author knows
 //            of a step a person does in production: a secret on prod, a manual check): a person says when. D1 is shared
 //            by beta and production, so a migration is already live when its beta is cut.
-//   cut      when production runs what beta runs and main has app changes. Deploy notes that ask for anything are steps
-//            to do before beta (an operator redeploy, a migration): the coordinator cuts that beta. A hotfix on main cuts
+//   cut      when production runs what beta runs and main has app changes, no D1 migration (D1 is shared: a person applies
+//            it), and every commit belongs to a pull request. Deploy notes that ask for anything are steps to do before beta (an operator redeploy, a migration): the coordinator cuts that beta. A hotfix on main cuts
 //            at once, even over a release still soaking.
 //
 // A sha that failed in production (smoke test or watch, then rolled back) is never promoted again by the train.
@@ -26,6 +26,9 @@ import { tierOfAll, type Tier } from './risk-tier.ts'
 export const SOAK_HOURS: Record<Tier, number> = { 1: 2, 3: 6 }
 
 export type BatchPr = { number: number; labels: string[]; body: string }
+/** The commits of a range, with the pull requests merged into main that each one belongs to. `unmapped` lists the
+ * commits that belong to none: nothing about them (deploy notes, labels) can be read, so a person looks. */
+export type Batch = { files: string[]; prs: BatchPr[]; unmapped: string[] }
 export type GoRecord = { sha: string; at: string; note: string; soakHours?: number }
 
 export type TrainInput = {
@@ -34,10 +37,14 @@ export type TrainInput = {
   beta: string
   records: readonly ReleaseRecord[]
   closed?: Closed
-  /** What production would get: files and pull requests between the production sha and beta. */
-  ship: { files: string[]; prs: BatchPr[] }
-  /** What the next beta would get: files and pull requests between beta and main. */
-  next: { files: string[]; prs: BatchPr[] }
+  /** What production would get: the commits between the production sha and beta. */
+  ship: Batch
+  /** What the next beta would get: the commits between beta and main. */
+  next: Batch
+  /** The version ids Cloudflare says are live now. The train acts only when they are the ones the release log says. */
+  live: { prod: string | null; beta: string | null }
+  /** A production deploy the train started and did not see through its watch (a marker left by an interrupted run). */
+  pendingWatch?: { sha: string; at: string }
   gos: readonly GoRecord[]
   /** CI finished green on main's sha (GitHub refuses the push to beta otherwise). */
   mainCiGreen: boolean
@@ -46,7 +53,7 @@ export type TrainInput = {
 export type Action =
   | { kind: 'wait'; reason: string }
   | { kind: 'coordinator'; reason: string }
-  | { kind: 'promote'; sha: string; minSoakHours: number; hotfix?: string; reason: string }
+  | { kind: 'promote'; sha: string; minSoakHours: number; soakedHours: number; hotfix?: string; reason: string }
   | { kind: 'cut'; sha: string; reason: string }
 
 const short = (s: string) => s.slice(0, 7)
@@ -64,8 +71,9 @@ export function prodSha(records: readonly ReleaseRecord[]): string | undefined {
   return undefined
 }
 
-/** Files a release reaches users through: the app, the packages it bundles, D1, dependencies. */
-export const APP_PATHS = /^(apps\/mamoru-app\/|packages\/|migrations\/|package\.json$|bun\.lock$)/
+/** Files a release reaches users through: the app, the packages it bundles, D1, the lockfile (the root package.json
+ * holds scripts; a dependency change shows in bun.lock). */
+export const APP_PATHS = /^(apps\/mamoru-app\/|packages\/|migrations\/|bun\.lock$)/
 const TEST_ONLY = /(\.test\.tsx?$|\/test\/|\/__fixtures__\/|\/fixtures\/)/
 
 export function appChanges(files: readonly string[]): string[] {
@@ -79,38 +87,61 @@ const MANUAL_FILES: [RegExp, string][] = [
 export const NEEDS_GO_LABEL = 'needs-go'
 const notesOf = (body: string) => /^##\s+Deploy notes\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/m.exec(body)?.[1]?.replace(/<!--[\s\S]*?-->/g, '').trim()
 
+/** Clauses the deploy notes may have after "None" and still ask for nothing: the template's own words. */
+const NOTHING_CLAUSES: RegExp[] = [
+  /^no (new )?(d1 )?migrations?$/,
+  /^no (new )?secrets?( or variables?)?$/,
+  /^no (new )?(env|variables?)$/,
+  /^no operator (restart|redeploy)$/,
+  /^app only$/,
+]
+/** Words that make a sentence about trying the change on beta into a step someone has to do. */
+const STEP_WORDS = /\b(prod|production|run|apply|deploy|redeploy|restart|migrat\w*|secrets?|variables?|env|operator|backfill|rotate|contracts?|wrangler|kv|d1|order)\b/i
+
 /**
- * The deploy notes ask for nothing: exactly "None", or "None" followed by the things that are not needed, in the words
- * the template uses ("None: no migration, no secret, no operator restart. App only. Soak on beta: yes."). Anything that
- * still names an operator, a migration, a secret, a variable, a restart, a redeploy or wrangler after those is a step.
+ * The deploy notes ask for nothing: exactly "None", or "None" followed only by the template's clauses ("no migration,
+ * no secret, no operator restart. App only.") and a sentence on what to try on beta ("Soak on beta: yes, open a pool
+ * row.") that names no step. An allowlist: anything else is a step, and a person cuts that beta.
  */
 export function notesAskNothing(body: string): boolean {
   if (deployNotesNone(body)) return true
   const notes = notesOf(body)
-  if (!notes || !/^none\b\s*[:.,;-]/i.test(notes)) return false
-  const rest = notes
-    .replace(/^none\b/i, '')
-    .replace(/\bno (new )?(d1 )?(migrations?|secrets?( or variables?)?|variables?|env|operator (restart|redeploy)|restart|redeploy)\b/gi, '')
-    .replace(/\bapp only\b/gi, '')
-  return !/operator|migrat|secret|variable|\benv\b|restart|redeploy|wrangler|order/i.test(rest)
+  if (!notes) return false
+  const m = /^none\b\s*[:.,;-]?\s*([^]*)$/i.exec(notes)
+  if (!m) return false
+  const [before, ...soak] = m[1]!.split(/\bsoak on beta\b/i)
+  if (soak.length > 1) return false
+  const clauses = before!.toLowerCase().split(/[.,;:\n]+/).map((c) => c.replace(/^(and|but)\s+/, '').trim()).filter(Boolean)
+  if (!clauses.every((c) => NOTHING_CLAUSES.some((re) => re.test(c)))) return false
+  return soak.length === 0 || !STEP_WORDS.test(soak[0]!)
 }
 
 /** Why a batch needs Otto's GO before production; empty when the policy decides. */
-export function needsGo(batch: TrainInput['ship']): string[] {
+export function needsGo(batch: Batch): string[] {
   const out: string[] = []
   for (const [re, what] of MANUAL_FILES) {
     const hit = batch.files.find((f) => re.test(f))
     if (hit) out.push(`${what}: ${hit}`)
   }
   for (const pr of batch.prs) if (pr.labels.some((l) => l.toLowerCase() === NEEDS_GO_LABEL)) out.push(`#${pr.number} is labelled ${NEEDS_GO_LABEL}`)
-  if (batch.files.length > 0 && batch.prs.length === 0) out.push('no pull request found for the commits in this release')
+  if (batch.unmapped.length > 0) out.push(`commits with no pull request merged into main: ${batch.unmapped.map(short).join(' ')}`)
   return out
 }
 
 export function decide(input: TrainInput): Action {
   const { beta, main, records } = input
+  if (input.pendingWatch)
+    return { kind: 'coordinator', reason: `the production deploy of ${short(input.pendingWatch.sha)} at ${input.pendingWatch.at.slice(0, 16)} was not watched to the end (the run stopped): check production, roll back if needed, then remove the marker.` }
   const prod = prodSha(records)
   if (!prod) return { kind: 'coordinator', reason: 'the release log of this machine has no good production release: run the next one by hand (docs/process/releasing.md).' }
+  // The log is one machine's memory: a release or rollback by hand elsewhere is not in it. Cloudflare says what runs.
+  const newest = (env: 'prod' | 'beta', sha: string) => records.filter((r) => r.env === env && r.sha === sha && r.smokeOk && !r.rolledBack).sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0]
+  const prodRec = newest('prod', prod)
+  if (!prodRec || input.live.prod !== prodRec.versionId)
+    return { kind: 'coordinator', reason: `production runs version ${input.live.prod ?? 'none'}, the release log says ${prodRec?.versionId ?? '?'} (${short(prod)}): a release or rollback happened outside this log.` }
+  const betaRec = records.filter((r) => r.env === 'beta').sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0]
+  if (!betaRec || betaRec.sha !== beta || input.live.beta !== betaRec.versionId)
+    return { kind: 'coordinator', reason: `beta runs version ${input.live.beta ?? 'none'}, the release log's last beta deploy is ${betaRec ? `${betaRec.versionId} (${short(betaRec.sha)})` : 'none'}, origin/beta is ${short(beta)}: deploy beta again with \`bun run deploy:beta\`.` }
 
   const failedInProd = (sha: string) => records.some((r) => r.env === 'prod' && r.sha === sha && (!r.smokeOk || r.rolledBack))
   // A hotfix on main with app changes goes ahead of a release still soaking; without app changes there is nothing to cut.
@@ -130,7 +161,7 @@ export function decide(input: TrainInput): Action {
     // No hours means no soak at all (no record of beta running it, or its smoke test failed): a person looks.
     if (!soak.ok) return { kind: soak.hours === undefined ? 'coordinator' : 'wait', reason: soak.reason }
     const why = go ? `GO ${go.at.slice(0, 16)}: ${go.note}` : `policy: T${tier}, ${minSoakHours} h soak`
-    return { kind: 'promote', sha: beta, minSoakHours, reason: why, ...(minSoakHours < SOAK_HOURS[1] ? { hotfix: `GO: ${go?.note ?? ''}` } : {}) }
+    return { kind: 'promote', sha: beta, minSoakHours, soakedHours: soak.hours!, reason: why, ...(minSoakHours < SOAK_HOURS[1] ? { hotfix: `GO: ${go?.note ?? ''}` } : {}) }
   }
 
   // 2. Production runs beta (or a hotfix on main goes ahead): cut the next beta from main.
@@ -139,7 +170,10 @@ export function decide(input: TrainInput): Action {
   if (app.length === 0) return { kind: 'wait', reason: `main is ahead of beta with no app change (${input.next.files.length} files): nothing to release.` }
   const shut = closedReason(input.closed)
   if (shut) return { kind: 'wait', reason: shut }
-  if (input.next.prs.length === 0) return { kind: 'coordinator', reason: `no pull request found for the commits between beta and ${short(main)}: cut this beta by hand.` }
+  if (input.next.unmapped.length > 0) return { kind: 'coordinator', reason: `commits with no pull request merged into main between beta and ${short(main)}: ${input.next.unmapped.map(short).join(' ')}. Cut this beta by hand.` }
+  // D1 is shared: cutting beta migrates production's data. A person does that, whatever the notes say.
+  const migration = input.next.files.find((f) => f.startsWith('migrations/'))
+  if (migration) return { kind: 'coordinator', reason: `${migration} is in the next beta: D1 is shared with production, so a coordinator applies it and cuts beta at ${short(main)} by hand.` }
   const notes = input.next.prs.filter((p) => !notesAskNothing(p.body)).map((p) => `#${p.number}`)
   if (notes.length > 0) return { kind: 'coordinator', reason: `deploy notes to do before beta, in their order: ${notes.join(' ')}. Then cut beta at ${short(main)} by hand.` }
   if (!input.mainCiGreen) return { kind: 'wait', reason: `CI has not finished green on ${short(main)}.` }

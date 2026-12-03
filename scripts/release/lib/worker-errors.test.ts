@@ -2,6 +2,9 @@ import { describe, expect, it } from 'bun:test'
 import { errorsHealthy, tokenFromWranglerOutput, workerCounts } from './worker-errors.ts'
 
 describe('errorsHealthy', () => {
+  it('no requests is not healthy', () => {
+    expect(errorsHealthy({ requests: 0, errors: 0 }, { requests: 1000, errors: 0 }).ok).toBe(false)
+  })
   it('a few errors are noise whatever the baseline', () => {
     expect(errorsHealthy({ requests: 100, errors: 3 }, { requests: 1000, errors: 0 }).ok).toBe(true)
   })
@@ -31,5 +34,6 @@ describe('workerCounts', () => {
     await expect(workerCounts({ ...q, fetch: answer({ data: null, errors: [{ message: 'not authorized' }] }) })).rejects.toThrow('not authorized')
     await expect(workerCounts({ ...q, fetch: answer({ data: { viewer: { accounts: [] } }, errors: null }) })).rejects.toThrow('not visible')
     await expect(workerCounts({ ...q, fetch: answer({}, 500) })).rejects.toThrow('500')
+    await expect(workerCounts({ ...q, fetch: answer({ data: { viewer: { accounts: [{}] } }, errors: null }) })).rejects.toThrow('no workersInvocationsAdaptive')
   })
 })
