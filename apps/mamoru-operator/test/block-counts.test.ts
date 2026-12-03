@@ -116,3 +116,17 @@ describe('the lane-1 search length on a real Operator (#461)', () => {
     expect(LANE1_SCAN_FALLBACK_BLOCKS).toBe(1_000n)
   })
 })
+
+describe('the restart floor margin is a minute of the chain (otto/mamoru#530)', () => {
+  const blocks = async (cfg: Record<string, unknown>) => {
+    const { Operator, RESTART_FLOOR_MARGIN_SECONDS } = await import('../src/operator.ts')
+    const o = new Operator(cfg as never, {} as never, {} as never, { state: { accounts: {} }, save: () => {} } as never)
+    return (o as unknown as { toBlocks(s: number): bigint }).toBlocks(RESTART_FLOOR_MARGIN_SECONDS)
+  }
+  test('60 s: Base 300 blocks (was 30, 6 s at 200 ms), Monad 200', async () => {
+    const { RESTART_FLOOR_MARGIN_SECONDS } = await import('../src/operator.ts')
+    expect(RESTART_FLOOR_MARGIN_SECONDS).toBe(60)
+    expect(await blocks({ chainId: 8453, registry: { chainId: 8453 } })).toBe(300n)
+    expect(await blocks({ chainId: 143, registry: { chainId: 143 } })).toBe(200n)
+  })
+})
