@@ -172,7 +172,7 @@ and each broke e2e nobody ran. Two things keep that from happening again:
 
 In November the p90 wait between the last APTO and the merge was 20 h: a reviewed pull request waited for a session
 holding the lease. `bun run automerge` lists the open pull requests and why each one waits; with `--apply` it claims
-the lease as `timer-automerge` only when it is free, merges the eligible ones through `scripts/merge-pr.sh` (rebase,
+the lease under a per-run name (`timer-automerge-…`) only when it is free, merges the eligible ones through `scripts/merge-pr.sh` (rebase,
 overlap check, signatures, e2e rule, CI) and releases it.
 
 Eligible: base `main`, not a draft, no `WIP` title, no `hold` label, the latest `bun run review:pr` verdict posted by
