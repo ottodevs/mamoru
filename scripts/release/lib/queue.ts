@@ -9,7 +9,7 @@
 // main under a fix that is waiting.
 //
 // The queue can be closed (a repository variable, the same on every machine, like bors `treeclosed` or Prow Tide's
-// blocker label): nothing merges on its own and the release train stops until it is opened again.
+// blocker label): nothing merges on its own until it is opened again.
 
 export const PRIORITIES = ['hotfix', 'p0', 'p1', 'p2', 'p3'] as const
 export type Priority = (typeof PRIORITIES)[number]
@@ -35,12 +35,20 @@ export function order<T extends Queued>(entries: readonly T[]): T[] {
 export const TREE_CLOSED_VAR = 'MAMORU_TREE_CLOSED'
 export type Closed = { reason: string }
 
-/** The variables of the repository as `gh variable list --json name,value` gives them: closed when the variable is there
- * with any value. A blank value still closes it: someone set it. */
-export function closedFromVariables(vars: readonly { name: string; value: string }[]): Closed | undefined {
-  const v = vars.find((x) => x.name === TREE_CLOSED_VAR)
-  if (!v) return undefined
-  return { reason: v.value.trim() || '(no reason given)' }
+/**
+ * The queue's state from two GitHub answers: the variables endpoint of the repository (proves the token can read them;
+ * a missing repository or permission also answers 404, which must not read as "open") and the lookup of the variable.
+ * Only a 404 on the lookup, after the endpoint answered, is open. Anything else throws.
+ */
+export function closedFromApi(endpoint: { ok: boolean; stderr: string }, lookup: { ok: boolean; stdout: string; stderr: string }): Closed | undefined {
+  if (!endpoint.ok) throw new Error(`cannot read the repository variables: ${endpoint.stderr.trim()}`)
+  if (!lookup.ok) {
+    if (/\(HTTP 404\)/.test(lookup.stderr)) return undefined
+    throw new Error(`cannot read ${TREE_CLOSED_VAR}: ${lookup.stderr.trim()}`)
+  }
+  const v = JSON.parse(lookup.stdout) as { name?: string; value?: string }
+  if (v.name !== TREE_CLOSED_VAR) throw new Error(`unexpected answer for ${TREE_CLOSED_VAR}`)
+  return { reason: (v.value ?? '').trim() || '(no reason given)' }
 }
 
 export function closedReason(closed: Closed | undefined): string | undefined {

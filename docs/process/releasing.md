@@ -192,9 +192,9 @@ merge order:
 - **Coordinator:** everything else. The listing names the next one (`next for a coordinator: #N`); the coordinator
   merges in queue order unless the deploy notes order it otherwise.
 - **Closing the queue** (an incident, a release that must go alone): `bun run queue close --reason "<why>"`; nothing
-  merges on its own and the release train stops. `bun run queue open` reopens it. It is the repository variable
-  `MAMORU_TREE_CLOSED`, so every machine reads the same state, each change is written on #83, and a failed read of the
-  variables stops the run instead of reading as open.
+  merges on its own. `bun run queue open` reopens it. It is the repository variable
+  `MAMORU_TREE_CLOSED`, so every machine reads the same state, each change is written on #83, and only a 404 for the variable,
+  after the variables endpoint answered, reads as open: any other failure stops the run.
 
 Of the 120 pull requests merged before 3 Dec, 2 were T1; 57 asked for an operator redeploy. Widening the tiers is a
 decision recorded on #83 in `scripts/release/lib/risk-tier.ts`.

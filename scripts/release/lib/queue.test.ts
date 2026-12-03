@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { capLeft, closedFromVariables, closedReason, order, priorityOf, takeable } from './queue.ts'
+import { capLeft, closedFromApi, closedReason, order, priorityOf, takeable } from './queue.ts'
 
 describe('priorityOf', () => {
   it('p2 without a priority label; the highest wins; case-insensitive', () => {
@@ -31,11 +31,19 @@ describe('order', () => {
 })
 
 describe('closed queue', () => {
-  it('open without the variable; closed with it, whatever its value', () => {
-    expect(closedFromVariables([])).toBeUndefined()
-    expect(closedFromVariables([{ name: 'OTHER', value: 'x' }])).toBeUndefined()
-    expect(closedFromVariables([{ name: 'MAMORU_TREE_CLOSED', value: ' withdrawals answer 500\n' }])).toEqual({ reason: 'withdrawals answer 500' })
-    expect(closedFromVariables([{ name: 'MAMORU_TREE_CLOSED', value: '' }])).toEqual({ reason: '(no reason given)' })
+  const ok = { ok: true, stderr: '' }
+  const found = (value: string) => ({ ok: true, stdout: JSON.stringify({ name: 'MAMORU_TREE_CLOSED', value }), stderr: '' })
+  const missing = { ok: false, stdout: '{"message":"Not Found","status":"404"}', stderr: 'gh: Not Found (HTTP 404)\n' }
+  it('open only on a 404 for the variable after the variables endpoint answered', () => {
+    expect(closedFromApi(ok, missing)).toBeUndefined()
+    expect(() => closedFromApi({ ok: false, stderr: 'gh: Not Found (HTTP 404)' }, missing)).toThrow('cannot read the repository variables')
+    expect(() => closedFromApi(ok, { ok: false, stdout: '', stderr: 'gh: Forbidden (HTTP 403)' })).toThrow('cannot read MAMORU_TREE_CLOSED')
+    expect(() => closedFromApi(ok, { ok: false, stdout: '', stderr: 'error connecting to api.github.com' })).toThrow()
+  })
+  it('closed with the variable, whatever its value', () => {
+    expect(closedFromApi(ok, found(' withdrawals answer 500\n'))).toEqual({ reason: 'withdrawals answer 500' })
+    expect(closedFromApi(ok, found(''))).toEqual({ reason: '(no reason given)' })
+    expect(() => closedFromApi(ok, { ok: true, stdout: '{"name":"OTHER"}', stderr: '' })).toThrow('unexpected')
   })
   it('closed means closed: no label lets anything through', () => {
     expect(closedReason({ reason: 'incident' })).toBe('queue closed: incident')
