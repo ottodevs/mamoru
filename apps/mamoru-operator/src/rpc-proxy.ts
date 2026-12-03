@@ -302,6 +302,12 @@ export const HYPERSYNC_LABEL = 'hypersync'
  * again; this one is not retried by the client, and the engine reads the range again on a later review.
  */
 export const HISTORY_QUEUED_CODE = -32002
+/**
+ * otto/mamoru#486 r3: a history-lane range that ends above the finalized block: a caller's error, not retried (-32602,
+ * invalid params). The engine sends only ranges at or below the finalized block on the lane.
+ */
+export const HISTORY_ABOVE_FINALIZED_CODE = -32602
+export const HISTORY_ABOVE_FINALIZED = 'history_above_finalized'
 export const HISTORY_QUEUED = 'history_queued'
 /** How long a queued history range waits before it is asked again (the data's hint; the engine retries on its own review). */
 export const HISTORY_RETRY_MS = 60_000
@@ -1183,6 +1189,16 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   /** otto/mamoru#486: keyed pages one history request may ask, completion and spot pages included. */
   const HISTORY_KEYED_PAGES_PER_REQUEST = 4
   /**
+   * otto/mamoru#486 r3: the keyed page of the history lane: the smallest finite log range of the trusted providers
+   * (10,000 blocks when none has one), and its spot check, `hyperSpotBlocks` clamped to one such page.
+   */
+  const historyPageBlocks = (() => {
+    const finite = logProviders.filter((x) => trusted.includes(x.url) && Number.isFinite(x.logRange)).map((x) => x.logRange)
+    return finite.length ? Math.max(1, Math.min(...finite)) : 10_000
+  })()
+  const historySpotBlocks = Math.min(hyperSpotBlocks, historyPageBlocks)
+  if (historySpotBlocks < hyperSpotBlocks) console.warn(`[rpc] ${proxyName}: the history lane's spot check is clamped to ${historySpotBlocks} blocks (one keyed page)`)
+  /**
    * otto/mamoru#461 step 1, #486: a history-lane range with more than `historyKeyedMax` blocks at or below the finalized
    * block, read across requests until it is whole: HyperSync pages as far as this request's share of its budget goes,
    * and the next request goes on from there (the engine asks the same range again on its next review). A range that
@@ -1194,16 +1210,26 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
    * throttled). Steps of one range run one at a time. Null for a narrower range.
    */
   async function historyRange(filter: any, from: bigint, to: bigint, seen: Witnessed, deadline: number): Promise<unknown[] | null> {
-    const pageBlocks = Number.isFinite(logProviders[0]!.logRange) ? logProviders[0]!.logRange : 10_000
+    const pageBlocks = historyPageBlocks
     const keyedMax = opts.historyKeyedMaxBlocks ?? wholeFromEnv('MAMORU_HISTORY_KEYED_MAX_BLOCKS', 2 * pageBlocks)
-    const finalized = await finalizedBlock(deadline)
-    const end = finalized === null || finalized > to ? to : finalized
-    const sel = selectionOf(filter)
-    if (finalized === null || end < from || end - from + 1n <= BigInt(keyedMax) || !sel) {
-      // Finalized unknown: nothing can be said final; a wide range waits (never paged at once through the keyed providers).
-      if (finalized === null && to - from + 1n > BigInt(keyedMax)) throw queued(from, to, from - 1n, 'the finalized block is not known')
+    let finalized = await finalizedBlock(deadline)
+    // otto/mamoru#486 r3: the lane serves only ranges at or below the finalized block (the engine sends the rest through
+    // the plain path). Past the one this proxy knows, it is read again once before the request is refused for good.
+    if (finalized !== null && to > finalized) {
+      finalizedRead = null
+      finalized = await finalizedBlock(deadline)
+    }
+    if (finalized === null) {
+      if (to - from + 1n > BigInt(keyedMax)) throw queued(from, to, from - 1n, 'the finalized block is not known')
       return null
     }
+    if (to > finalized) {
+      const message = `eth_getLogs: the history lane serves only ranges at or below the finalized block ${finalized}; this one ends at ${to}`
+      throw Object.assign(new Error(message), { rpc: { code: HISTORY_ABOVE_FINALIZED_CODE, message, data: { reason: HISTORY_ABOVE_FINALIZED, finalized: `0x${finalized.toString(16)}` } } })
+    }
+    const end = to
+    const sel = selectionOf(filter)
+    if (end - from + 1n <= BigInt(keyedMax) || !sel) return null
     const key = `${JSON.stringify(sel)}|${from}`
     // The same request already in flight: its answer (or its refusal) is this one's.
     const same = `${key}|${to}`
@@ -1283,28 +1309,26 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       pr.stalls++
       if (pr.stalls >= stuckAttempts || now - pr.movedAt >= stuckMs) pr.stuck = true
       if (pr.stuck) {
-        const pages = Math.min(requestLeft, hourLeft())
-        if (pages > 0) {
-          const last = pr.next + BigInt(pages * pageBlocks) - 1n < end ? pr.next + BigInt(pages * pageBlocks) - 1n : end
-          const used = pagesOf(pr.next, last)
-          if (reserve(used)) {
-            try {
-              const got = await providerLogs(filter, pr.next, last, seen, deadline)
-              console.log(`[rpc] ${proxyName}: history range from ${from}: no progress for ${pr.stalls} requests; blocks ${pr.next} to ${last} read from the keyed providers (${used} pages, ${hourLeft()} left this hour)`)
-              append(got)
-              pr.next = last + 1n
-            } catch (e) {
-              console.log(`[rpc] ${proxyName}: history range from ${from}: keyed pages ${pr.next} to ${last} failed: ${providerWords((e as any)?.rpc?.message ?? (e as Error).message).slice(0, 120)}`)
-            }
+        // One page at a time, each reserved before it is asked and kept (`next`) once read: the next request goes on from there.
+        const start = pr.next
+        while (pr.next <= end && reserve(1)) {
+          const last = pr.next + BigInt(pageBlocks) - 1n < end ? pr.next + BigInt(pageBlocks) - 1n : end
+          try {
+            append(await providerLogs(filter, pr.next, last, seen, deadline))
+            pr.next = last + 1n
+          } catch (e) {
+            console.log(`[rpc] ${proxyName}: history range from ${from}: keyed page ${pr.next} to ${last} failed: ${providerWords((e as any)?.rpc?.message ?? (e as Error).message).slice(0, 120)}`)
+            break
           }
         }
+        if (pr.next > start) console.log(`[rpc] ${proxyName}: history range from ${from}: no progress for ${pr.stalls} requests; blocks ${start} to ${pr.next - 1n} read from the keyed providers (${pagesOf(start, pr.next - 1n)} pages, ${hourLeft()} left this hour)`)
       }
     }
     if (pr.next <= end) throw queued(from, to, pr.next - 1n, 'until HyperSync, or the throttled keyed providers, have read it')
-    // Whole up to the finalized block: the providers read the blocks above it and the last ones of it, to compare. Its
-    // pages are keyed pages like any other: without room for them now, the range waits whole for a later request.
-    const spotFrom = end + 1n - BigInt(hyperSpotBlocks) > from ? end + 1n - BigInt(hyperSpotBlocks) : from
-    if (!reserve(pagesOf(spotFrom, to))) throw queued(from, to, end, 'read; its check waits for keyed pages this hour')
+    // Whole: the providers read its last `historySpotBlocks` (at most one page, so it always fits a request) to compare.
+    // Without a keyed page left this hour, the range waits whole for the hour's next page.
+    const spotFrom = end + 1n - BigInt(historySpotBlocks) > from ? end + 1n - BigInt(historySpotBlocks) : from
+    if (!reserve(pagesOf(spotFrom, to))) throw queued(from, to, end, 'read; its check waits for a keyed page this hour')
     const tail = spotFrom <= to ? await providerLogs(filter, spotFrom, to, seen, deadline) : []
     const inOverlap = (l: any) => BigInt(l.blockNumber) >= spotFrom && BigInt(l.blockNumber) <= end
     const mine = pr.logs.filter((l: any) => BigInt(l.blockNumber) >= from && BigInt(l.blockNumber) <= end)
