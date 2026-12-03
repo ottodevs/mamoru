@@ -1,4 +1,4 @@
-import type { Address, Hex } from '@mamoru/domain'
+import type { Address, Hex, PasskeyFlagsView } from '@mamoru/domain'
 import type { Db } from '../env.ts'
 
 export type AccountRow = {
@@ -26,6 +26,10 @@ export type AccountRow = {
    * Null on an account registered from create() alone that has not signed in since.
    */
   passkey_verified_at?: string | null
+  /** otto/mamoru#489: BE and BS flags (1/0) and the transports (JSON array), null until seen. */
+  passkey_backup_eligible?: number | null
+  passkey_backed_up?: number | null
+  passkey_transports?: string | null
   /** otto/mamoru#251: the RemoteSpec (JSON) of an account that is the remote Safe of a Base account; null on Base and on every account before the migration. */
   remote_json?: string | null
 }
@@ -67,6 +71,50 @@ export async function markPasskeyVerified(db: Db, credentialId: string, at: stri
     // A record, never a gate: sign-in goes on (for instance before the migration is applied).
     console.warn(`passkey_verified_at not recorded: ${e instanceof Error ? e.message : String(e)}`)
   }
+}
+
+/** The transports WebAuthn names; anything else a client sends is dropped. */
+const TRANSPORTS = ['usb', 'nfc', 'ble', 'internal', 'hybrid', 'smart-card'] as const
+
+/** A transports list from a request body, reduced to the known names (no repeats); empty when it is not a list. */
+export function cleanTransports(v: unknown): string[] {
+  if (!Array.isArray(v)) return []
+  return TRANSPORTS.filter((t) => v.includes(t))
+}
+
+/**
+ * otto/mamoru#489: stores BE and BS from an authenticatorData that was just verified, and the transports when given
+ * (registration only: an assertion does not carry them). A record, never a gate: sign-in goes on without the columns.
+ */
+export async function recordPasskeyFlags(db: Db, credentialId: string, flags: { backupEligible: boolean; backedUp: boolean } | null, transports?: string[]): Promise<void> {
+  if (!flags) return
+  try {
+    if (transports) {
+      await db
+        .prepare('UPDATE accounts SET passkey_backup_eligible = ?, passkey_backed_up = ?, passkey_transports = ? WHERE passkey_credential_id = ?')
+        .bind(flags.backupEligible ? 1 : 0, flags.backedUp ? 1 : 0, JSON.stringify(transports), credentialId)
+        .run()
+    } else {
+      await db
+        .prepare('UPDATE accounts SET passkey_backup_eligible = ?, passkey_backed_up = ? WHERE passkey_credential_id = ?')
+        .bind(flags.backupEligible ? 1 : 0, flags.backedUp ? 1 : 0, credentialId)
+        .run()
+    }
+  } catch (e) {
+    console.warn(`passkey flags not recorded: ${e instanceof Error ? e.message : String(e)}`)
+  }
+}
+
+/** Read-only view of what the row knows about the passkey's copies; undefined while the flags have not been seen. */
+export function passkeyFlagsView(row: AccountRow): PasskeyFlagsView | undefined {
+  if (row.passkey_backup_eligible == null || row.passkey_backed_up == null) return undefined
+  let transports: string[] = []
+  try {
+    transports = cleanTransports(row.passkey_transports ? JSON.parse(row.passkey_transports) : [])
+  } catch {
+    // unreadable: none
+  }
+  return { backupEligible: row.passkey_backup_eligible === 1, backedUp: row.passkey_backed_up === 1, transports }
 }
 
 /** The account only if it belongs to this user; a foreign key reads as absent. */

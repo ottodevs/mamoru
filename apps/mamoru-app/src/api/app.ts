@@ -1,5 +1,5 @@
 import { Hono } from 'hono'
-import { PRODUCTION_BANNER, LIVE_BANNER, type AppConfig, type SessionView } from '@mamoru/domain'
+import { PRODUCTION_BANNER, LIVE_BANNER, type AppConfig, type Hex0x, type SessionView } from '@mamoru/domain'
 import type { AppEnv } from './context.ts'
 import { ConfigError, liveFunds, readSettings } from './env.ts'
 import { apiError } from './errors.ts'
@@ -9,7 +9,7 @@ import { supportSignIn } from './auth/support-link.ts'
 import { sameOrigin } from './middleware/origin.ts'
 import { accountReadLimit } from './middleware/read-limit.ts'
 import { onboarding } from './onboarding/routes.ts'
-import { accountOfUser } from './accounts/store.ts'
+import { accountOfUser, passkeyFlagsView } from './accounts/store.ts'
 import { recordActivity } from './accounts/activity.ts'
 import { accounts } from './accounts/routes.ts'
 import { pools } from './pools/routes.ts'
@@ -92,7 +92,7 @@ export function createApp(options: AppOptions = {}) {
     if (!session) return apiError(c, 401, 'No session yet. It starts with onboarding.', 'AUTH_REQUIRED')
     const account = await accountOfUser(c.env.DB, session.userId)
     if (account) c.set('accountKey', account.account_key)
-    const view: SessionView = { ...session, ...(account ? { accountKey: account.account_key, recoverySaved: account.recovery_ack_at !== null, ...(await sessionSleeves(c, c.env.DB, session.userId)) } : {}) }
+    const view: SessionView = { ...session, ...(account ? { accountKey: account.account_key, recoverySaved: account.recovery_ack_at !== null, address: account.address as Hex0x, ...(passkeyFlagsView(account) ? { passkey: passkeyFlagsView(account) } : {}), ...(await sessionSleeves(c, c.env.DB, session.userId)) } : {}) }
     return c.json(view)
   })
 

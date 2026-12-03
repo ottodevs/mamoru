@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import type { OwnerResponse, PasskeyOwner, SessionView, SignInChallenge, SignInRequest } from '@mamoru/domain'
 import { CHALLENGE_TTL_SECONDS, issueChallenge, openChallenge, spendChallenge } from '../../src/api/auth/challenge.ts'
 import { SIGNIN_LIMITS, allow, count, countNothing, credentialKey, ipKey } from '../../src/api/auth/rate-limit.ts'
-import { checkClaims, constantTimeEqual, signCountOf, verifyP256 } from '../../src/api/auth/webauthn.ts'
+import { backupFlagsOf, checkClaims, constantTimeEqual, signCountOf, verifyP256 } from '../../src/api/auth/webauthn.ts'
 import { harness, holdKey, possessionProof, register, registrationProof, ORIGIN, SECRET, sessionCookie } from './helpers.ts'
 
 // Real P-256 keys made here with WebCrypto: a software authenticator that answers like navigator.credentials.get.
@@ -188,6 +188,19 @@ describe('assertion verification', () => {
     expect((await checkClaims({ authenticatorData: new Uint8Array(36), clientDataJSON: Buffer.from(short.clientDataJSON, 'base64url'), signature: new Uint8Array(8) }, { challenge: c.challenge, origin: ORIGIN, rpId: RP_ID })).reason).toBe('auth_data')
     expect(signCountOf(Buffer.from((await assertion(a, c, { signCount: 0x01020304 })).authenticatorData, 'base64url'))).toBe(0x01020304)
   })
+
+  // otto/mamoru#489: BE is bit 3 (0x08), BS is bit 4 (0x10) of the flags byte.
+  test('backupFlagsOf reads BE (bit 3) and BS (bit 4) of authenticatorData, and nothing from data too short', () => {
+    const data = (flags: number) => Uint8Array.from([...new Array(32).fill(0), flags, 0, 0, 0, 0])
+    expect(backupFlagsOf(data(0x05))).toEqual({ backupEligible: false, backedUp: false })
+    expect(backupFlagsOf(data(0x0d))).toEqual({ backupEligible: true, backedUp: false })
+    expect(backupFlagsOf(data(0x1d))).toEqual({ backupEligible: true, backedUp: true })
+    // BS without BE is refused by checkClaims; the parser still reports the bits as they are.
+    expect(backupFlagsOf(data(0x10))).toEqual({ backupEligible: false, backedUp: true })
+    // Other bits (UP, UV, AT 0x40, ED 0x80) do not leak into the two flags.
+    expect(backupFlagsOf(data(0xc5))).toEqual({ backupEligible: false, backedUp: false })
+    expect(backupFlagsOf(new Uint8Array(36))).toBeNull()
+  })
 })
 
 describe('POST /api/auth/signin', () => {
@@ -243,7 +256,7 @@ describe('POST /api/auth/signin', () => {
     const a = await authenticator()
     await onboard(h, a)
     const view = (await (await attempt(h, a)).json()) as Record<string, unknown>
-    expect(Object.keys(view).sort()).toEqual(['accountKey', 'userId'])
+    expect(Object.keys(view).sort()).toEqual(['accountKey', 'address', 'passkey', 'userId'])
   })
 
   test('browsers return high-s signatures half the time: both are accepted', async () => {
@@ -388,7 +401,67 @@ describe('POST /api/auth/signin', () => {
       .run(a.owner.credentialId, a.owner.x, a.owner.y)
     const res = await attempt(h, a)
     expect(res.status).toBe(200)
-    expect((await res.json()) as SessionView).toEqual({ userId: '5b0c7a52-7f0e-4d1a-9c3e-2f6a1b9d8e70', accountKey: '5a7e0024-0000-4000-8000-000000000001' })
+    // 0x05: user present and verified, not backup eligible: this sign-in is the first time the flags are seen.
+    expect((await res.json()) as SessionView).toEqual({
+      userId: '5b0c7a52-7f0e-4d1a-9c3e-2f6a1b9d8e70',
+      accountKey: '5a7e0024-0000-4000-8000-000000000001',
+      address: '0x00000000000000000000000000000000000000aa',
+      passkey: { backupEligible: false, backedUp: false, transports: [] },
+    })
+  })
+
+  // otto/mamoru#489: BE and BS are stored at registration and refreshed at every sign-in; transports only come at registration.
+  describe('passkey flags', () => {
+    const flagsOf = (h: H, key: string) => h.db.raw.query('SELECT passkey_backup_eligible AS be, passkey_backed_up AS bs, passkey_transports AS t FROM accounts WHERE account_key = ?').get(key)
+
+    test('registration stores the flags of the possession assertion and the transports create() reported', async () => {
+      const h = harness()
+      const a = await authenticator()
+      const res = await register(h, a.owner, { possession: { flags: 0x1d }, body: (b) => ({ ...b, transports: ['internal', 'hybrid', 'bogus', 'internal'] }) })
+      expect(res.status).toBe(201)
+      const { accountKey } = (await res.json()) as OwnerResponse
+      expect(flagsOf(h, accountKey)).toEqual({ be: 1, bs: 1, t: '["internal","hybrid"]' })
+    })
+
+    test('a sign-in refreshes BS, fills rows that predate the columns, and leaves the transports alone', async () => {
+      const h = harness()
+      const a = await authenticator()
+      const { owner } = await onboard(h, a)
+      h.db.raw.query('UPDATE accounts SET passkey_backup_eligible = NULL, passkey_backed_up = NULL, passkey_transports = ?').run('["usb"]')
+      const first = (await (await attempt(h, a, { flags: 0x0d })).json()) as SessionView
+      expect(first.passkey).toEqual({ backupEligible: true, backedUp: false, transports: ['usb'] })
+      expect(flagsOf(h, owner.accountKey)).toEqual({ be: 1, bs: 0, t: '["usb"]' })
+      const second = (await (await attempt(h, a, { flags: 0x1d })).json()) as SessionView
+      expect(second.passkey).toEqual({ backupEligible: true, backedUp: true, transports: ['usb'] })
+    })
+
+    test('a refused sign-in records nothing', async () => {
+      const h = harness()
+      const a = await authenticator()
+      const { owner } = await onboard(h, a)
+      h.db.raw.query('UPDATE accounts SET passkey_backup_eligible = NULL, passkey_backed_up = NULL').run()
+      await expectRefused(await attempt(h, a, { flags: 0x0d, challenge: 'wrong' }))
+      expect(flagsOf(h, owner.accountKey)).toEqual({ be: null, bs: null, t: null })
+    })
+
+    test('sign-in does not depend on the flag columns (before their migration)', async () => {
+      const h = harness()
+      const a = await authenticator()
+      await onboard(h, a)
+      for (const c of ['passkey_backup_eligible', 'passkey_backed_up', 'passkey_transports']) h.db.raw.exec(`ALTER TABLE accounts DROP COLUMN ${c}`)
+      expect((await attempt(h, a)).status).toBe(200)
+    })
+
+    test('the session reports the flags read-only, and leaves them out while unseen', async () => {
+      const h = harness()
+      const a = await authenticator()
+      const { cookie } = await onboard(h, a)
+      const seen = (await (await h.request('/api/session', { cookie })).json()) as SessionView
+      expect(seen.passkey).toEqual({ backupEligible: false, backedUp: false, transports: [] })
+      h.db.raw.query('UPDATE accounts SET passkey_backup_eligible = NULL, passkey_backed_up = NULL').run()
+      const unseen = (await (await h.request('/api/session', { cookie })).json()) as SessionView
+      expect(unseen.passkey).toBeUndefined()
+    })
   })
 
   test('signing in from a device that holds another session switches it to the proven account', async () => {

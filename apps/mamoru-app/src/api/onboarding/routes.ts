@@ -6,7 +6,7 @@ import type { AppEnv } from '../context.ts'
 import { accountNotFound, apiError } from '../errors.ts'
 import { deleteCookie } from 'hono/cookie'
 import { SESSION_COOKIE } from '../auth/device-session.ts'
-import { acknowledgeRecovery, accountByCredential, accountOfUser, insertAccount, ownersOf, type AccountRow } from '../accounts/store.ts'
+import { acknowledgeRecovery, accountByCredential, accountOfUser, cleanTransports, insertAccount, ownersOf, recordPasskeyFlags, type AccountRow } from '../accounts/store.ts'
 import { ownedSleeve } from '../sleeves.ts'
 import { envOfHostname } from '../accounts/env-of-host.ts'
 import { ACCOUNT_KEY, counterfactualAccount, passkeySigner } from './account.ts'
@@ -14,7 +14,7 @@ import { parsePasskey } from './passkey.ts'
 import { issueChallenge, openChallenge, spendChallenge } from '../auth/challenge.ts'
 import { ONBOARDING_PER_IP, allow, ipKey } from '../auth/rate-limit.ts'
 import { checkPossession, checkRegistration } from '../auth/registration.ts'
-import { decodeB64url } from '../auth/webauthn.ts'
+import { backupFlagsOf, decodeB64url } from '../auth/webauthn.ts'
 
 async function jsonBody(c: Context): Promise<Record<string, unknown> | null> {
   if (!c.req.header('content-type')?.toLowerCase().startsWith('application/json')) return null
@@ -142,6 +142,8 @@ onboarding.post('/owner', async (c) => {
     }
     return notRegistered(c, 'credential id already registered (race)')
   }
+  // otto/mamoru#489: BE/BS of the possession assertion (the current state of the authenticator) and the transports create() reported.
+  await recordPasskeyFlags(db, passkey.credentialId, backupFlagsOf(signed.authenticatorData), Array.isArray(body.transports) ? cleanTransports(body.transports) : undefined)
   c.set('accountKey', row.account_key)
   return c.json(ownerResponse(row), 201)
 })

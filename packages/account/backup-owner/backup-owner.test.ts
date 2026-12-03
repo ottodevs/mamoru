@@ -11,6 +11,7 @@ import {
   methodsOf,
   ownerReport,
   ownerReportJson,
+  passkeyRisk,
   planBackupOwner,
   readSafe,
   runBackupPlan,
@@ -344,5 +345,29 @@ describe('deploymentOwnerTxs (#494)', () => {
     expect(deploymentOwnerTxs({ ...targets[1]!, deployOwners: 'current' }, [BACKUP, SIGNER])).toEqual([])
     expect(deploymentOwnerTxs(targets[2]!, [SIGNER])).toEqual([])
     expect(() => deploymentOwnerTxs(targets[2]!, [SIGNER, BACKUP])).toThrow()
+  })
+})
+
+// otto/mamoru#489: a device-bound passkey is a risk signal; it never changes whether the account meets the rule.
+describe('passkeyRisk', () => {
+  test('device-bound when the authenticator is not backup eligible, synced when it is, unknown until seen', () => {
+    expect(passkeyRisk({ backupEligible: false, backedUp: false })).toBe('device-bound')
+    expect(passkeyRisk({ backupEligible: true, backedUp: false })).toBe('synced')
+    expect(passkeyRisk({ backupEligible: true, backedUp: true })).toBe('synced')
+    expect(passkeyRisk(null)).toBe('unknown')
+    expect(passkeyRisk(undefined)).toBe('unknown')
+  })
+
+  test('ownerReport carries it and the account-level verdict does not move', () => {
+    const safe = '0x00000000000000000000000000000000000000aa' as const
+    const target = [{ chainId: 8453, safe, role: 'home' as const }]
+    const none = [{ kind: 'none' as const }]
+    expect(ownerReport(target, none as never).passkeyRisk).toBe('unknown')
+    const bound = ownerReport(target, none as never, undefined, undefined, { backupEligible: false, backedUp: false })
+    const synced = ownerReport(target, none as never, undefined, undefined, { backupEligible: true, backedUp: true })
+    expect(bound.passkeyRisk).toBe('device-bound')
+    expect(synced.passkeyRisk).toBe('synced')
+    expect(bound.meetsInvariant).toBe(synced.meetsInvariant)
+    expect(ownerReportJson(bound).passkeyRisk).toBe('device-bound')
   })
 })
