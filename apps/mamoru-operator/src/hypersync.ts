@@ -118,10 +118,12 @@ export type RpcLog = {
   transactionIndex: string
   logIndex: string
   removed: boolean
+  /** otto/mamoru#500: the block's time, when the source gives it with the log (HyperRPC, newer nodes). */
+  blockTimestamp?: string
 }
 
 type Filter = { address?: unknown; topics?: unknown }
-type Selection = { address: string[]; topics: string[][] }
+export type Selection = { address: string[]; topics: string[][] }
 
 const HEX = /^0x[0-9a-fA-F]*$/
 
