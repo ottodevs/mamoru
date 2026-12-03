@@ -150,7 +150,7 @@ The sha must be a commit of `origin/main` signed by an allowed key, as for `oper
 it moves nothing live. It checks the sha out in its own detached worktree (`~/.local/share/mamoru-operator-shadow/<sha>`),
 copies the live unit's state dir into `~/.local/state/mamoru-operator-shadow/<unit>-<sha12>/` (only reading the live one,
 only a copy no write changed while it was taken, and never `relayer.key`), and starts the build as the transient unit
-`mamoru-operator-shadow-<unit>-<sha7>` with `MAMORU_OPERATOR_SHADOW=1`, on port 8797 (Base) or 8798 (Monad), loopback
+`mamoru-operator-shadow-<unit>-<sha7>` with `MAMORU_OPERATOR_SHADOW=1`, on port 18797 (Base) or 18798 (Monad), checked free before it starts, loopback
 only, with `RuntimeMaxSec` so systemd stops it even if the runner dies. The process gets `MAMORU_LIVE=0` and an empty
 `MAMORU_CHAIN_WRITES`; the live unit's values travel as `MAMORU_SHADOW_LIVE` and `MAMORU_SHADOW_CHAIN_WRITES`, which only a
 shadow build reads, and the live relayer's address (from its `/health`, never its key) as
