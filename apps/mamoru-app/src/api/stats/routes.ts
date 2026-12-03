@@ -57,18 +57,44 @@ export const STATS_CACHE_KEY = `https://stats.internal/v1?shape=${shapeTag(STATS
  * not know it ignores it. Never served as stored: `servedView` keeps only the figures withheld now.
  */
 export async function storeStatsView(db: Db, view: StatsView, builtMs: number): Promise<void> {
-  let before: Partial<StatsView> | null = null
-  try {
-    const row = await db.prepare('SELECT view_json FROM stats_view WHERE id = 1').first<{ view_json: string }>()
-    before = row ? (JSON.parse(row.view_json) as Partial<StatsView>) : null
-  } catch {
-    before = null
+  // Compare-and-set on the row it read (review r1): two builds that read the same row cannot both write, so a value one
+  // of them published is never dropped by the other's `last`. The loser reads the row again and merges; a row newer
+  // than this build wins as before.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let before: Partial<StatsView> | null = null
+    let beforeMs = -1
+    try {
+      const row = await db.prepare('SELECT view_json, built_ms FROM stats_view WHERE id = 1').first<{ view_json: string; built_ms: number }>()
+      if (row) {
+        beforeMs = row.built_ms
+        if (beforeMs >= builtMs) return
+        try {
+          before = JSON.parse(row.view_json) as Partial<StatsView>
+        } catch {
+          before = null
+        }
+      }
+    } catch {
+      beforeMs = Number.NaN
+    }
+    const last = lastPublished(before?.last, before?.snapshots, view.last, view.snapshots)
+    const json = JSON.stringify({ ...view, last, shape: STATS_VIEW_SHAPE })
+    if (Number.isNaN(beforeMs)) {
+      // The row could not be read: write as before, newest first.
+      await db
+        .prepare('INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms WHERE excluded.built_ms > stats_view.built_ms')
+        .bind(json, builtMs)
+        .run()
+      return
+    }
+    await db
+      .prepare('INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms WHERE excluded.built_ms > stats_view.built_ms AND stats_view.built_ms = ?')
+      .bind(json, builtMs, beforeMs)
+      .run()
+    const now = await db.prepare('SELECT built_ms FROM stats_view WHERE id = 1').first<{ built_ms: number }>()
+    if (!now || now.built_ms >= builtMs) return
   }
-  const last = lastPublished(before?.last, before?.snapshots, view.last, view.snapshots)
-  await db
-    .prepare('INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms WHERE excluded.built_ms > stats_view.built_ms')
-    .bind(JSON.stringify({ ...view, last, shape: STATS_VIEW_SHAPE }), builtMs)
-    .run()
+  console.log('stats: view not stored, the row kept changing')
 }
 
 async function storedStatsView(db: Db): Promise<{ view: StatsView; builtMs: number } | null> {

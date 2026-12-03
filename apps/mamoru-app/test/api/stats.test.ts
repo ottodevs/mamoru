@@ -4,7 +4,7 @@ import { memoryD1 } from './d1.ts'
 import { harness } from './helpers.ts'
 import { inFlightNow, rowExposure, statsInput } from '../../src/api/stats/queries.ts'
 import { guardStats, lastPublished, servedView, withheldReport, withheldWhy } from '../../src/api/stats/privacy.ts'
-import { refreshStatsView, STATS_VIEW_SHAPE, STORED_TTL_S } from '../../src/api/stats/routes.ts'
+import { refreshStatsView, STATS_VIEW_SHAPE, storeStatsView, STORED_TTL_S } from '../../src/api/stats/routes.ts'
 
 // Spec 013 amendment A1, task A1-D3: GET /api/stats v2 from D1 fixtures.
 
@@ -538,5 +538,35 @@ describe('GET /api/stats: the last published value of a withheld figure (#518, v
       { apr30d: { value: 19, dataAsOf: '2026-10-01T00:00:00.000Z' }, largestAccount: { value: 5, dataAsOf: 'not a date' } },
     )
     expect(last).toEqual({ apr30d: { value: 21, dataAsOf: READ } })
+  })
+})
+
+describe('storing the view: two builds that read the same row (#518, review r1)', () => {
+  test('a value one build published is not dropped by an older-read build that writes after it', async () => {
+    const db = platform(5)
+    const OLDER = NOW.getTime() - 86_400_000
+    db.raw.exec(`INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, '{"dataAsOf":null,"snapshots":{},"distributions":{},"series":{}}', ${OLDER})`)
+    const A: StatsView = { dataAsOf: READ, snapshots: { apr30d: { value: 30.1, dataAsOf: READ } }, distributions: {}, series: {} }
+    const B: StatsView = { dataAsOf: READ, snapshots: {}, distributions: {}, series: {} }
+    // B reads the old row, then A lands before B writes.
+    const prepare = db.prepare.bind(db)
+    let hooked = false
+    db.prepare = ((sql: string) => {
+      const stmt = prepare(sql)
+      if (!hooked && sql.startsWith('SELECT view_json, built_ms')) {
+        hooked = true
+        return { ...stmt, bind: stmt.bind.bind(stmt), first: async () => {
+          const row = await stmt.first()
+          db.prepare = prepare
+          await storeStatsView(db, A, NOW.getTime() - 1000)
+          return row
+        } }
+      }
+      return stmt
+    }) as typeof db.prepare
+    await storeStatsView(db, B, NOW.getTime())
+    const row = db.raw.query('SELECT view_json, built_ms FROM stats_view WHERE id = 1').get() as { view_json: string; built_ms: number }
+    expect(row.built_ms).toBe(NOW.getTime())
+    expect((JSON.parse(row.view_json) as StatsView).last?.apr30d).toEqual({ value: 30.1, dataAsOf: READ })
   })
 })
