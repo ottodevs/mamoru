@@ -4,6 +4,13 @@ import { envFileValue } from './operator.ts'
 /** The live units a shadow may follow, and the port its shadow listens on (never a live one: shadow.ts LIVE_PORTS). */
 export const SHADOW_PORTS: Readonly<Record<string, number>> = { 'mamoru-operator': 8797, 'mamoru-operator-monad': 8798 }
 export const DEFAULT_MINUTES = 45
+/**
+ * The default run per unit. Monad reviews every 5 min: 45 min gives each engine about 8 pairs once the shadow's first
+ * reviews have spread out, so with the 5 live Monad engines of 3 Dec 2026 about 40 pairs, and under 30 with three engines
+ * or a few reviews left out after live ops. 90 min (about 17 per engine) keeps 30 within reach. Base (20 s reviews) has
+ * far more than enough in 45.
+ */
+export const DEFAULT_MINUTES_BY_UNIT: Readonly<Record<string, number>> = { 'mamoru-operator': DEFAULT_MINUTES, 'mamoru-operator-monad': 90 }
 /** Past the run itself, how long the transient unit may live before systemd stops it (boot, and a runner that died). */
 export const RUNTIME_SLACK_SEC = 300
 
@@ -14,7 +21,7 @@ export interface ShadowArgs {
   dryRun: boolean
 }
 
-/** `<40-char sha> [--unit mamoru-operator|mamoru-operator-monad] [--minutes 45] [--dry-run]`, or why not. */
+/** `<40-char sha> [--unit mamoru-operator|mamoru-operator-monad] [--minutes N] [--dry-run]`, or why not. Default N: DEFAULT_MINUTES_BY_UNIT. */
 export function parseShadowArgs(argv: readonly string[]): ShadowArgs | string {
   const value = (flag: string): string | undefined | null => {
     const i = argv.indexOf(flag)
@@ -31,7 +38,7 @@ export function parseShadowArgs(argv: readonly string[]): ShadowArgs | string {
   if (unit !== undefined && !(unit in SHADOW_PORTS)) return `--unit ${unit}: a shadow follows mamoru-operator or mamoru-operator-monad only`
   const m = value('--minutes')
   if (m === null || (m !== undefined && !/^[1-9][0-9]*$/.test(m))) return '--minutes needs a whole number of minutes'
-  const minutes = m === undefined ? DEFAULT_MINUTES : Number(m)
+  const minutes = m === undefined ? DEFAULT_MINUTES_BY_UNIT[unit ?? 'mamoru-operator']! : Number(m)
   if (minutes < 5 || minutes > 240) return '--minutes is 5 to 240'
   const known = new Set(['--unit', '--minutes', '--dry-run', sha, ...(unit ? [unit] : []), ...(m ? [m] : [])])
   const stray = argv.find((a) => !known.has(a))

@@ -1,102 +1,129 @@
 import { describe, expect, test } from 'bun:test'
-import { AGREE_MIN_MATCHED, compareShadow, parseDecisionLog, shadowErrorsIn, type DecisionRecord } from './shadow-compare.ts'
+import { AFTER_LIVE_OP_MS, AGREE_MIN_PAIRS, compareShadow, parseDecisionLog, shadowErrorsIn, type DecisionRecord } from './shadow-compare.ts'
 
 const T0 = Date.parse('2026-12-03T10:00:00.000Z')
 const at = (s: number) => new Date(T0 + s * 1000).toISOString()
 
 function rec(block: number, s: number, over: Partial<DecisionRecord> = {}): DecisionRecord {
-  return { at: at(s), chainId: 8453, account: 'acc-1', block: String(block), kind: 'hold', reason: 'DECIDE_NO_CAPITAL', code: 'DECIDE_HOLD', premiseHash: '0x1', proposal: null, held: null, ...over }
+  return { at: at(s), chainId: 8453, account: 'acc-1', block: String(block), kind: 'hold', reason: 'DECIDE_NO_CAPITAL', code: 'DECIDE_HOLD', premiseHash: '0x1', proposal: null, held: null, inputHash: `0xin${block}`, reviewMs: 20_000, ...over }
 }
 
-/** `n` holds at blocks 100.., each side reviewing at the same blocks. */
-const holds = (n: number, s0 = 0) => Array.from({ length: n }, (_, i) => rec(100 + i, s0 + i * 20))
-const window = { from: T0 - 60_000, to: T0 + 3_600_000 }
+/** `n` holds every 20 s (Base), from second `s0`, at blocks 100 + 10 i. */
+const holds = (n: number, s0 = 0, over: Partial<DecisionRecord> = {}) => Array.from({ length: n }, (_, i) => rec(100 + i * 10, s0 + i * 20, over))
+/** The same reviews a few seconds later, a few blocks on: what a shadow on its own clock writes. */
+const offset = (rs: DecisionRecord[], s = 7) => rs.map((r) => ({ ...r, at: new Date(Date.parse(r.at) + s * 1000).toISOString(), block: String(Number(r.block) + 3), inputHash: `${r.inputHash}-later` }))
+const window = { from: T0 - 60_000, to: T0 + 4 * 3_600_000 }
 const enter = { kind: 'enter', reason: 'DECIDE_ENTER', code: 'DECIDE_ENTER', proposal: 'enter_swap|pool:USDC/cbBTC/500' }
 
-describe('compareShadow', () => {
-  test('agree: enough matched reviews, all the same, no proposal on one side only', () => {
-    const v = compareShadow(holds(AGREE_MIN_MATCHED), holds(AGREE_MIN_MATCHED), window)
-    expect(v.verdict).toBe('agree')
-    expect(v.matchedReviews).toBe(AGREE_MIN_MATCHED)
-    expect(v.sameDecisionPct).toBe(100)
-  })
-
-  test('insufficient under the minimum of matched reviews, even when all agree', () => {
-    const v = compareShadow(holds(AGREE_MIN_MATCHED - 1), holds(AGREE_MIN_MATCHED - 1), window)
-    expect(v.verdict).toBe('insufficient')
-    expect(v.why).toContain('29 matched')
-  })
-
-  test('reviews pair on the exact account, chain and block only', () => {
-    const live = holds(40)
-    const shadow = holds(40).map((r) => ({ ...r, block: String(Number(r.block) + 1000) }))
-    expect(compareShadow(live, shadow, window).matchedReviews).toBe(0)
-    const otherChain = holds(40).map((r) => ({ ...r, chainId: 143 }))
-    expect(compareShadow(live, otherChain, window).matchedReviews).toBe(0)
-  })
-
-  test('diverge under 99% the same, with the differing reviews listed', () => {
-    const live = holds(100)
-    const shadow = holds(100).map((r, i) => (i < 2 ? { ...r, reason: 'DECIDE_WAIT' } : r))
-    const v = compareShadow(live, shadow, window)
-    expect(v.sameDecision).toBe(98)
-    expect(v.verdict).toBe('diverge')
-    expect(v.differing[0]).toEqual({ account: 'acc-1', chainId: 8453, block: '100', live: { kind: 'hold', reason: 'DECIDE_NO_CAPITAL', proposal: null }, shadow: { kind: 'hold', reason: 'DECIDE_WAIT', proposal: null } })
-    // One in a hundred is within the bound.
-    expect(compareShadow(live, holds(100).map((r, i) => (i === 0 ? { ...r, reason: 'DECIDE_WAIT' } : r)), window).verdict).toBe('agree')
-  })
-
-  test('a proposal matches the same key on the other side within 90 s, at any block', () => {
-    const live = [...holds(40), rec(500, 1000, enter)]
-    const shadow = [...holds(40), rec(517, 1000 + 85, enter), rec(530, 1000 + 120, enter)]
-    const v = compareShadow(live, shadow, window)
-    // The shadow's second proposal is 120 s from the live one: on the shadow side only.
-    expect(v.proposalOnlyLive).toEqual([])
-    expect(v.proposalOnlyShadow.map((p) => p.block)).toEqual(['530'])
-    expect(v.verdict).toBe('diverge')
-  })
-
-  test('a proposal only live (the shadow never proposed it) diverges', () => {
-    const v = compareShadow([...holds(40), rec(500, 1000, enter)], holds(40), window)
-    expect(v.proposalOnlyLive).toHaveLength(1)
-    expect(v.verdict).toBe('diverge')
-  })
-
-  test('another key, account or chain is not a match', () => {
-    const live = [...holds(40), rec(500, 1000, enter)]
-    for (const s of [{ ...enter, proposal: 'enter_swap|pool:WETH/USDC/3000' }, enter]) {
-      const other = s === enter ? rec(500, 1000, { ...enter, account: 'acc-2' }) : rec(500, 1000, s)
-      expect(compareShadow(live, [...holds(40), other], window).proposalOnlyLive).toHaveLength(1)
-    }
-  })
-
-  test('a held proposal opens no op: it is compared as a review, not as a proposal', () => {
-    const v = compareShadow([...holds(40), rec(500, 1000, { ...enter, held: 'REVIEW_DEDUPED' })], holds(40), window)
-    expect(v.proposalOnlyLive).toEqual([])
+describe('pairing on the nearest review of the same account', () => {
+  test('agree: reviews a few seconds and blocks apart pair, all the same', () => {
+    const v = compareShadow(holds(AGREE_MIN_PAIRS), offset(holds(AGREE_MIN_PAIRS)), window)
+    expect(v.pairs).toBe(AGREE_MIN_PAIRS)
+    expect(v.sameBlock.pairs).toBe(0)
     expect(v.verdict).toBe('agree')
   })
 
-  test('only the window counts; the shadow errors are reported as given', () => {
-    const late = holds(40, 7200)
-    const v = compareShadow(late, late, { ...window, shadowErrors: 3 })
-    expect(v.liveReviews).toBe(0)
+  test('insufficient under the minimum of pairs', () => {
+    const v = compareShadow(holds(AGREE_MIN_PAIRS - 1), offset(holds(AGREE_MIN_PAIRS - 1)), window)
     expect(v.verdict).toBe('insufficient')
-    expect(v.shadowErrors).toBe(3)
+    expect(v.why).toContain('29 pair(s)')
   })
 
-  test('a block reviewed twice on one side counts once', () => {
-    const live = holds(40)
-    const v = compareShadow([...live, ...live], live, window)
-    expect(v.matchedReviews).toBe(40)
+  test('±30 s on Base; one review period when it is longer (Monad, 5 min)', () => {
+    // Base reviews 2 min apart, the shadow 45 s after each: none within 30 s.
+    const sparse = (s0: number) => holds(40).map((r, i) => ({ ...r, at: at(s0 + i * 120) }))
+    expect(compareShadow(sparse(0), sparse(45), window).pairs).toBe(0)
+    const monad = (s0: number) => holds(40, s0, { chainId: 143, reviewMs: 300_000 }).map((r, i) => ({ ...r, at: at(s0 + i * 300) }))
+    const v = compareShadow(monad(0), monad(170), window)
+    expect(v.pairs).toBe(40)
+    expect(v.verdict).toBe('agree')
+  })
+
+  test('another account or chain never pairs', () => {
+    expect(compareShadow(holds(40), offset(holds(40, 0, { account: 'acc-2' })), window).pairs).toBe(0)
+    expect(compareShadow(holds(40), offset(holds(40, 0, { chainId: 143 })), window).pairs).toBe(0)
+  })
+
+  test('diverge under 97% the same, each differing pair listed with both lines', () => {
+    const shadow = offset(holds(100)).map((r, i) => (i < 4 ? { ...r, reason: 'DECIDE_WAIT' } : r))
+    const v = compareShadow(holds(100), shadow, window)
+    expect(v.sameDecision).toBe(96)
+    expect(v.verdict).toBe('diverge')
+    expect(v.differing[0]).toMatchObject({ account: 'acc-1', chainId: 8453, live: { block: '100', reason: 'DECIDE_NO_CAPITAL' }, shadow: { block: '103', reason: 'DECIDE_WAIT' } })
+    // Three in a hundred is within the bound.
+    expect(compareShadow(holds(100), offset(holds(100)).map((r, i) => (i < 3 ? { ...r, reason: 'DECIDE_WAIT' } : r)), window).verdict).toBe('agree')
   })
 })
 
+describe('same input, different decision', () => {
+  test('one is enough to diverge, even under the minimum of pairs', () => {
+    const live = holds(5)
+    const shadow = [...offset(holds(4)), { ...live[4]!, reason: 'DECIDE_WAIT' }]
+    const v = compareShadow(live, shadow, window)
+    expect(v.sameInputDifferentDecision).toBe(1)
+    expect(v.sameInputDiffs[0]).toMatchObject({ live: { inputHash: '0xin140', reason: 'DECIDE_NO_CAPITAL' }, shadow: { reason: 'DECIDE_WAIT' } })
+    expect(v.verdict).toBe('diverge')
+  })
+
+  test('the same input deciding the same is no divergence; the exact block is reported apart', () => {
+    const v = compareShadow(holds(40), holds(40), window)
+    expect(v.sameInputDifferentDecision).toBe(0)
+    expect(v.sameBlock).toEqual({ pairs: 40, same: 40 })
+    expect(v.verdict).toBe('agree')
+  })
+})
+
+describe('reviews after a live op', () => {
+  test('left out on both sides for AFTER_LIVE_OP_MS and counted apart; the shadow proposal seconds after still matches', () => {
+    // A live entry at 200 s; afterwards the shadow, which sees no op in flight, keeps proposing it for a while.
+    const live = [...holds(60)].map((r) => (r.at === at(200) ? { ...r, ...enter } : r))
+    const shadow = offset(holds(60)).map((r) => (Date.parse(r.at) >= T0 + 207_000 && Date.parse(r.at) <= T0 + 400_000 ? { ...r, ...enter } : r))
+    const v = compareShadow(live, shadow, window)
+    const gone = Math.floor(AFTER_LIVE_OP_MS / 20_000)
+    expect(v.excludedAfterLiveOp).toEqual({ live: gone, shadow: gone })
+    expect(v.pairs).toBe(60 - gone)
+    expect(v.proposalOnlyLive).toEqual([])
+    expect(v.proposalOnlyShadow).toEqual([])
+    expect(v.verdict).toBe('agree')
+  })
+
+  test('a held live proposal opened no op: nothing is left out', () => {
+    const live = holds(40).map((r, i) => (i === 3 ? { ...r, ...enter, held: 'REVIEW_DEDUPED' } : r))
+    const v = compareShadow(live, offset(holds(40)), window)
+    expect(v.excludedAfterLiveOp).toEqual({ live: 0, shadow: 0 })
+  })
+})
+
+describe('proposals', () => {
+  test('a proposal only live, or only shadow, diverges', () => {
+    const base = holds(40, 0)
+    const v1 = compareShadow([...base, rec(5000, 5000, enter)], offset(base), window)
+    expect(v1.proposalOnlyLive).toHaveLength(1)
+    expect(v1.verdict).toBe('diverge')
+    const v2 = compareShadow(base, [...offset(base), rec(5000, 5000, enter)], window)
+    expect(v2.proposalOnlyShadow).toHaveLength(1)
+    expect(v2.verdict).toBe('diverge')
+  })
+})
+
+test('only the window counts; the shadow errors are reported as given', () => {
+  const late = holds(40, 20_000)
+  const v = compareShadow(late, late, { ...window, shadowErrors: 3 })
+  expect(v.liveReviews).toBe(0)
+  expect(v.verdict).toBe('insufficient')
+  expect(v.shadowErrors).toBe(3)
+})
+
 describe('parseDecisionLog', () => {
-  test('reads the records, counts what is not one', () => {
-    const text = [JSON.stringify(rec(1, 0)), 'not json', JSON.stringify({ at: 'x' }), '', JSON.stringify(rec(2, 20, enter))].join('\n')
+  test('reads the records, counts what is not one; a line from before inputHash is still a record', () => {
+    const old = { ...rec(3, 40) } as Partial<DecisionRecord>
+    delete old.inputHash
+    delete old.reviewMs
+    const text = [JSON.stringify(rec(1, 0)), 'not json', JSON.stringify({ at: 'x' }), '', JSON.stringify(rec(2, 20, enter)), JSON.stringify(old)].join('\n')
     const { records, bad } = parseDecisionLog(text)
-    expect(records.map((r) => r.block)).toEqual(['1', '2'])
+    expect(records.map((r) => r.block)).toEqual(['1', '2', '3'])
     expect(records[1]!.proposal).toBe(enter.proposal)
+    expect(records[2]!.inputHash).toBeUndefined()
     expect(bad).toBe(2)
   })
 })
