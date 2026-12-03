@@ -61,6 +61,14 @@ export class MinuteLimiter {
     return now < this.pausedUntil
   }
 
+  /** otto/mamoru#500: ms until `take` grants one again (0 when it would now). */
+  waitMs(now: number = Date.now()): number {
+    if (now < this.pausedUntil) return this.pausedUntil - now
+    const live = this.sent.filter((t) => now - t < 60_000 && t <= now)
+    if (live.length < this.rpm) return 0
+    return Math.max(1, 60_000 - (now - Math.min(...live)))
+  }
+
   /** otto/mamoru#500: requests `take` would still grant this minute (0 while paused). */
   room(now: number = Date.now()): number {
     if (now < this.pausedUntil) return 0
