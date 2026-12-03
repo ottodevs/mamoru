@@ -63,6 +63,8 @@ export const STALE_ALERT_MS = 5 * 60_000
 export const ACCESS_RETRY_MS = 10 * 60_000
 /** After a 429 without a time to wait. */
 export const RATE_PAUSE_MS = 60_000
+/** Backfill reads in a row that a page cuts short of the cursor's header before the backfill is given up. */
+export const SHORT_BACKFILLS = 3
 /** A tick that started less than this ago is not started again to catch up for a request. */
 const CATCH_UP_GAP_MS = 1_000
 const PERSIST_MS = 30_000
@@ -506,8 +508,9 @@ export function hyperSyncTailTransport(o: HyperSyncTailOptions): TailTransport {
     const a = await query('eth_getBlockByNumber', { from_block: Number(from), to_block: Number(to + 1n), field_selection: blockFields })
     const end = lastOf(a, to)
     consistent(a, from, end)
-    // A short answer that is not the archive's end is a page: the source has those blocks, so it is no answer.
-    if (end < to && (a.archive === null || a.archive > end)) throw new TailError('answer', `HyperSync answered headers ${from} to ${end} of ${to}`)
+    // A short answer before the archive's end is a page: the source has those blocks, so it is no answer. Without an
+    // archive height the blocks past the answer are taken as not there yet (left out, as above the archive).
+    if (end < to && a.archive !== null && a.archive > end) throw new TailError('answer', `HyperSync answered headers ${from} to ${end} of ${to}`)
     const out = new Map<bigint, Header>()
     for (let n = from; n <= end; n++) out.set(n, header(a.blocks.get(n)!))
     return out
@@ -749,6 +752,8 @@ export class ChainTail {
   private accessLogged = false
   private timer: ReturnType<typeof setInterval> | null = null
   private mismatchLogged = 0
+  /** Backfill reads in a row cut short before the cursor's header (given up at SHORT_BACKFILLS). */
+  private shortBackfills = 0
   /** A rollback started and not finished (a failure inside it leaves the tail out of service until a tick reads again). */
   private rolling = false
   private readonly st = {
@@ -956,10 +961,11 @@ export class ChainTail {
     // The cursor's header not in the same answer: no view ties these logs to the chain the tail holds, and nothing of
     // the read counts. A read cut short (a page) is asked again; a whole one without it (the span too wide for one
     // answer) gives the backfill up: those selections are covered from the block the tail first read them at.
-    if (!r.headers.has(c.n) && r.to < to) {
+    if (!r.headers.has(c.n) && r.to < to && ++this.shortBackfills < SHORT_BACKFILLS) {
       this.st.inconsistent++
       return
     }
+    this.shortBackfills = 0
     if (!r.headers.has(c.n)) {
       for (const l of pending) {
         l.since = l.readFrom
@@ -1121,7 +1127,14 @@ export class ChainTail {
     // A source that gives a range of headers in one view is asked once for all the probes.
     const t = this.o.transport
     const lo = probes.length ? probes[probes.length - 1]! : null
-    const range = lo !== null && t.headers && (t.span === undefined || probes[0]! - lo < t.span) ? await t.headers(lo, probes[0]!) : null
+    let range: Map<bigint, Header> | null = null
+    if (lo !== null && t.headers && (t.span === undefined || probes[0]! - lo < t.span)) {
+      // An answer that cannot be used (a page) is no reason to stay out: the probes are then asked one by one.
+      range = await t.headers(lo, probes[0]!).catch((e) => {
+        if (e instanceof TailError && (e.kind === 'answer' || e.kind === 'limit')) return null
+        throw e
+      })
+    }
     for (const [i, m] of probes.entries()) {
       const h = range ? (range.get(m) ?? null) : await t.header(m)
       if (h && h.hash === this.blocks.get(m)!.hash) {
