@@ -1742,7 +1742,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
 
   // otto/mamoru#521, behind the /ops flag deposit_first_empty: an account with nothing in it opens on the deposit. Money
   // seen at its address on another network, or on its way from there, is money: the read WrongNetwork shows (same query).
-  const depositFirstOn = sessionData?.depositFirst === true
+  // Base sleeve only: the card, its copy and the reads below are about Base and the chains it watches.
+  const depositFirstOn = sessionData?.depositFirst === true && chain.chainId === BASE_SLEEVE.chainId
   const otherKey = depositFirstOn && chain.chainId === BASE_SLEEVE.chainId ? accountKey : undefined
   const otherChains = useOtherChains(otherKey)
   const bridgeOut = useBridgeOut(otherKey)
@@ -1759,16 +1760,23 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   // Without the money map, the Monad sleeve counts only from a read that answered last time, from the operator, with
   // every vault valued: a zero kept beside a failed poll is not a zero. Positions there are money whatever their value.
   const m = monadFunding.data
-  const monadForEmpty = !monadSleeve ? 0n : m === undefined || monadFunding.isError || m.source === 'chain' || m.exposure?.vaultUnavailable ? null : m.positions.length > 0 ? DUST_USDC : moneyTotal(m, price)
+  // The same test as Base: anything there or on its way (an engine step, a position, cbBTC, any token) counts as money.
+  const monadForEmpty = !monadSleeve ? 0n : m === undefined || monadFunding.isError || monadFunding.isPlaceholderData ? null : emptyAccount({ f: m, live: true, price, otherChainsUsdc: 0n, ops: [], elsewhere: false }) === null ? DUST_USDC : 0n
   const empty = depositFirstOn ? emptyAccount({ f, live: !liveDown && !past, price, otherChainsUsdc: monadForEmpty, ops: ops.isSuccess ? opList : null, elsewhere }) : null
   // Zero on the poll but the history not read yet: the loading look, never a flash of 0.00 before the deposit card.
   // Only the first load of the history, and only for an account with nothing anywhere (every chain, positions); a failed
   // history read keeps the dashboard.
-  const emptyPending = depositFirstOn && !!f && ops.isPending && wholeMoney(f, price).f.positions.length === 0 && moneyTotal(f, price) < DUST_USDC
+  const emptyInputs = { f, live: !liveDown && !past, price, otherChainsUsdc: monadForEmpty, elsewhere }
+  // Every other check of `empty` already passes and only the history is missing: the first load, never a failure.
+  const emptyPending = depositFirstOn && ops.isPending && emptyAccount({ ...emptyInputs, ops: [] }) !== null
   // The example account, only on request and only while the account is empty: this tab's state, never stored, never
   // sent; money arriving ends it. Its notice sits in the frame on every tab (#510) with the deposit and the way out.
   const [exampleAsked, setExampleAsked] = useState(false)
   const example = exampleAsked && !!empty
+  // The ask ends with the empty state: money arriving closes the example for good, never to reopen it on its own later.
+  useEffect(() => {
+    if (exampleAsked && !empty && !emptyPending) setExampleAsked(false)
+  }, [exampleAsked, empty, emptyPending])
   const exampleStats = useStats(example)
 
   // otto/mamoru#469 (spec section 5): engine notes that need no signature sit inside Working capital, under its status line.
@@ -2032,7 +2040,7 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
       ) : null}
       {/* History stays mounted on every tab, hidden but on the other three, so its filter, its pages and what arrived
           while it was away (#235's glow) survive a tab switch. */}
-      {tab === 'history' && (example || empty === 'never') ? <EmptyPointer line={example ? exampleCopy.history : depositFirstCopy.historyNever} testid="history-empty" /> : null}
+      {tab === 'history' && (example || empty === 'never') ? <EmptyPointer line={example ? exampleCopy.history : depositFirstCopy.historyNever} testid="history-empty" onAdd={example ? () => setExampleAsked(false) : undefined} /> : null}
       <div className="tab-history" hidden={tab !== 'history' || example || empty === 'never'} data-testid="tab-history">
         <History ops={opList} onRetry={retry} loaded={ops.isSuccess} pending={ops.isPending} live={noPositions ? null : (plan?.id ?? null)} />
       </div>

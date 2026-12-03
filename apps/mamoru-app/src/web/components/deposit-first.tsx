@@ -72,11 +72,11 @@ export function DepositFirst({ kind, address, capUsdc, minUsdc, active, onConfir
 }
 
 /** Positions and History when the account is empty: one line, and the way back to the deposit on Portfolio. */
-export function EmptyPointer({ line, testid }: { line: string; testid: string }) {
+export function EmptyPointer({ line, testid, onAdd }: { line: string; testid: string; /** Runs before the way back to Portfolio (the example closes there). */ onAdd?: () => void }) {
   return (
     <section className="df-pointer" data-testid={testid}>
       <p>{line}</p>
-      <Link to="/" className="tr-btn dark" data-testid={`${testid}-add`}>
+      <Link to="/" className="tr-btn dark" data-testid={`${testid}-add`} onClick={onAdd}>
         {depositFirstCopy.toDeposit}
       </Link>
     </section>
