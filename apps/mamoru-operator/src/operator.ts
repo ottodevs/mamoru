@@ -79,6 +79,7 @@ import type { AccountState, ArmedActivation, RemoteSafeRecord, StateStore, Store
 import { poolDepthFor, type PoolDepthCache } from './pool-depth.ts'
 import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats.ts'
 import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
+import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody } from './backup-owner.ts'
 
 /** Known/active/armed account counts plus the operator's engine health for GET /metrics. */
 export type AccountsSummary = { known: number; active: number; armed: number }
@@ -1259,6 +1260,15 @@ export class Operator {
   private readonly v3: UniswapV3
   /** otto/mamoru#212: USDC on its way to an account's Safe from Ethereum (bridge-out), counted in its exposure. Set at boot. */
   bridgeInFlight: ((accountKey: string) => bigint) | null = null
+  /**
+   * otto/mamoru#507: the account has a V4 sibling on Ethereum set up or on its way (BridgeOut's journal). Set at boot. Its
+   * owners would have to change in the same order as the home's, which this operator does not relay yet: no backup then.
+   */
+  siblingStarted: ((accountKey: string) => boolean) | null = null
+  /** otto/mamoru#507: the backup owner relay on this chain, made on first use. */
+  private backupRelay: BackupOwnerRelay | null = null
+  /** otto/mamoru#507: accounts already alerted for an owner set that changed under a V4 remote registration (once per boot). */
+  private readonly ownersChangedAlerted = new Set<string>()
   /** otto/mamoru#212: the peer operators' read each running engine reviews with (taken right before the review). */
   private readonly enginePeers = new Map<string, PeerRead>()
 
@@ -1697,6 +1707,96 @@ export class Operator {
   siblingInScope(ctx: AccountContext): boolean {
     const acc = this.store.state.accounts[ctx.accountKey]
     return !!acc && this.oneAuthOnly(acc)
+  }
+
+  /**
+   * otto/mamoru#507: the home Safe's owners as the chain has them now, or null when they cannot be read (or it has no code).
+   * `ctx.owners` (D1 owners_json) are the owners the Safe was created with: they derive its address and never change. The
+   * owners it has now are only ever read here.
+   */
+  async homeOwnersOnChain(ctx: Pick<AccountContext, 'address'>): Promise<Address[] | null> {
+    try {
+      const owners = (await this.client.readContract({ address: ctx.address as Address, abi: safeAbi, functionName: 'getOwners' })) as Address[]
+      return owners.length ? owners.map((o) => getAddress(o)) : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * otto/mamoru#507: true when the home's owners on chain are not, in order, the ones it was created with; null when that
+   * cannot be read. Everything derived from the owners (a V4 remote, a V4 sibling's owners hash) is only built while this
+   * is false: after a backup owner is added it is true, and those paths stay closed until re-registration is supported.
+   */
+  async ownersChanged(ctx: Pick<AccountContext, 'address' | 'owners'>): Promise<boolean | null> {
+    const now = await this.homeOwnersOnChain(ctx)
+    if (!now) return null
+    const created = (ctx.owners as Address[]).map((o) => getAddress(o))
+    return now.length !== created.length || now.some((o, i) => o !== created[i])
+  }
+
+  /**
+   * otto/mamoru#507: why this account cannot get a backup owner through Mamoru yet, or null. Explicit and fail closed:
+   * - a V4 account with a remote Safe (known here or registered on chain): V4 binds the remote to the home's owners
+   *   hash, and moving to a re-registered remote with the funds of the old one is not proven yet;
+   * - a design-C Safe on another chain: its owners would have to change in the same order, not relayed yet;
+   * - a V4 sibling on Ethereum set up or on its way: the same, and it bridges home only while the hashes match.
+   */
+  private async backupGate(acc: AccountState): Promise<{ code: string; message: string } | null> {
+    if (acc.remote) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with a Safe on another network' }
+    if (this.onV4(acc) && acc.oneAuth?.remote) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with a Safe on another network' }
+    if (this.siblingStarted?.(acc.accountKey)) return { code: 'BACKUP_NOT_OFFERED_SIBLING', message: 'a backup cannot be added yet to an account with its Safe on Ethereum set up' }
+    const d = this.cfg.oneAuth
+    if (this.onV4(acc) && d) {
+      for (const domain of [V4_DOMAIN_BY_CHAIN[BRIDGE_MONAD_CHAIN_ID]!]) {
+        const reg = await readV4Remote(this.client, d.policy, acc.ctx.address as Address, domain)
+        if (!reg) throw new HttpError(503, 'BACKUP_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
+        if (BigInt(reg.remote) !== 0n) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with a Safe on another network' }
+      }
+    }
+    return null
+  }
+
+  private backupOwnerRelay(): BackupOwnerRelay {
+    this.backupRelay ??= new BackupOwnerRelay({
+      chainId: this.cfg.chainId,
+      registry: this.cfg.registry,
+      client: this.client,
+      relayer: () => this.relayer.address,
+      send: (tx) => this.relayer.send(tx),
+    })
+    return this.backupRelay
+  }
+
+  private backupRefusal(e: unknown): never {
+    if (e instanceof BackupOwnerRefusal) throw new HttpError(e.status, e.code, e.message)
+    throw e
+  }
+
+  /**
+   * otto/mamoru#507: POST backup-owner/prepare. The Worker checked the backup's proof against a nonce it issued and
+   * consumed; here the Safe is read and the one transaction a backup needs is built and held. Home Safes only for now
+   * (a remote or sibling is refused by the gate above, before any of its owners could differ from the home's).
+   */
+  async prepareBackupOwner(ctx: AccountContext, body: BackupPrepareBody): Promise<BackupOwnerToSign> {
+    this.assertLive()
+    const { acc, live } = this.account(ctx, { readOnly: true })
+    if (ctx.remote) throw new HttpError(409, 'BACKUP_NOT_OFFERED_REMOTE', 'add the backup from your account on Base')
+    const gate = await this.backupGate(acc)
+    if (gate) throw new HttpError(409, gate.code, gate.message)
+    return this.backupOwnerRelay().prepare({ accountKey: ctx.accountKey, safe: live.safe, role: 'home', webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
+  }
+
+  /** otto/mamoru#507: POST backup-owner. The passkey's signature over the held add; the gate is asked again before the send. */
+  async submitBackupOwner(ctx: AccountContext, body: OwnerSignature): Promise<BackupOwnerDone> {
+    this.assertLive()
+    const { acc, live } = this.account(ctx, { readOnly: true })
+    if (ctx.remote) throw new HttpError(409, 'BACKUP_NOT_OFFERED_REMOTE', 'add the backup from your account on Base')
+    const gate = await this.backupGate(acc)
+    if (gate) throw new HttpError(409, gate.code, gate.message)
+    const done = await this.backupOwnerRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, role: 'home', webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
+    console.log(`[backup-owner] ${ctx.accountKey.slice(0, 8)} ${live.safe} owners now ${done.owners.length}${done.txHash ? ` tx ${done.txHash}` : ''}`)
+    return done
   }
 
   siblingCapUsd(ctx: AccountContext): bigint | null {
@@ -8122,6 +8222,19 @@ export class Operator {
     const reregister = async (why: string) => {
       if (!peer || Date.now() - (this.registeredAt.get(acc.accountKey) ?? 0) < REREGISTER_MS) return
       this.registeredAt.set(acc.accountKey, Date.now())
+      // otto/mamoru#507: V4 derives the remote from the home's owners on chain, this operator from the ones the account
+      // was created with (D1). Read before every (re-)registration: when they differ (a backup owner was added, or the
+      // owner changed them), nothing is registered: the remote this operator would provision and bridge to is not the one
+      // V4 would register, and moving to a new remote with the old one's funds is not supported yet. Funds stay on Base;
+      // an unreadable answer waits for the next pass.
+      const changed = await this.ownersChanged(acc.ctx)
+      if (changed !== false) {
+        if (changed && !this.ownersChangedAlerted.has(acc.accountKey)) {
+          this.ownersChangedAlerted.add(acc.accountKey)
+          logErr(`[alert] ${acc.accountKey} V4 registerRemote(${domain}) held: the home's owners on chain are not the ones it was created with; re-registration with a new owner set is not supported yet`, undefined)
+        }
+        return
+      }
       console.log(`[v4] ${acc.accountKey} registerRemote(${domain}): ${why}`)
       await this.registerRemoteV4(acc, domain, BigInt(now0.remote) === 0n ? await peer.key(acc.ctx) : now0.sessionKey)
     }

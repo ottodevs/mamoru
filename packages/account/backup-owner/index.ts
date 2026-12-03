@@ -292,6 +292,27 @@ export function addOwnerTx(safe: Address, backup: Address, nonce: bigint): SafeT
   return { to: safe, value: 0n, data: encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [backup, 1n] }), operation: 0, nonce }
 }
 
+/**
+ * #507: true only for the Safe transaction `addOwnerWithThreshold(backup, 1)` from `safe` to itself: a plain call, no
+ * value, no refund, exactly that calldata and nothing after it. The relay (Worker and operator) sends nothing else on the
+ * owner's behalf for a backup, so every other owner change, module, guard or transfer is refused by construction.
+ */
+export function isAddOwnerOnly(tx: SafeTx, safe: Address, backup: Address): boolean {
+  if (!isAddressEqual(tx.to, safe) || tx.value !== 0n || tx.operation !== 0 || tx.refund !== undefined) return false
+  const want = encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [getAddress(backup), 1n] })
+  return tx.data.toLowerCase() === want.toLowerCase()
+}
+
+/** The owner set an add gives: Safe's OwnerManager puts a new owner first. */
+export function ownersAfterAdd(owners: readonly Address[], backup: Address): Address[] {
+  return [getAddress(backup), ...owners.map((o) => getAddress(o))]
+}
+
+/** Same owners in the same order (Safe `getOwners` order). */
+export function sameOwners(a: readonly Address[], b: readonly Address[]): boolean {
+  return same(a, b)
+}
+
 export function safeTxHashOf(safe: Address, chainId: number, tx: SafeTx): Hex {
   return hashTypedData(safeTxTypedData(safe, chainId, tx))
 }

@@ -1,0 +1,230 @@
+import { describe, expect, test } from 'bun:test'
+import { encodeFunctionData, getAddress, type Hex } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
+import type { Address } from '@mamoru/domain'
+import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
+import { multiSendCallOnly } from '@mamoru/account/safe'
+import { address, baseRegistry, safeAbi } from '@mamoru/registry'
+import { BACKUP_CHALLENGE_TTL_MS, preparedMismatch } from '../../src/api/accounts/backup-owner.ts'
+import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
+
+// otto/mamoru#507: the Worker side of the backup owner relay. A challenge is single use, bound to one account and one
+// backup, and short-lived; the proof is checked before the operator is asked; what the operator prepares is rebuilt and
+// passed on only when it is addOwnerWithThreshold(backup, 1) on the account's own Safe and nothing else.
+
+const OPERATOR_SECRET = 'operator-secret-for-tests-only-0123456789'
+const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
+const backupKey = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
+const strangerKey = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d')
+
+type Built = (safe: Address, backup: Address) => unknown
+/** What an honest operator answers: the add at nonce 0 on a Safe owned by the passkey alone. */
+const honest: Built = (safe, backup) => {
+  const tx = addOwnerTx(safe, backup, 0n)
+  return { prepareId: 'p1', safe, chainId: 8453, safeTxHash: safeTxHashOf(safe, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '0' }, backup, owners: [SIGNER], expectedOwners: [backup, SIGNER], expiresAt: 'x' }
+}
+
+function world(built: Built = honest, at = { t: Date.parse('2026-12-03T10:00:00Z') }) {
+  const seen: { path: string; body: Record<string, unknown> }[] = []
+  let submitAnswer: (safe: Address) => { status: number; body: unknown } = (safe) => ({ status: 200, body: { state: 'done', chainId: 8453, safe, backup: backupKey.address, owners: [backupKey.address, SIGNER], txHash: `0x${'ab'.repeat(32)}` } })
+  const operatorFetch = async (url: string, init?: RequestInit) => {
+    const path = url.slice(url.indexOf('/api/accounts/'))
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    seen.push({ path, body })
+    const ctx = JSON.parse(Buffer.from(String((init?.headers as Record<string, string>)['x-mamoru-account']), 'base64url').toString()) as { address: Address }
+    if (path.endsWith('/backup-owner/prepare')) return Response.json(built(ctx.address, getAddress(String(body.backup))))
+    const a = submitAnswer(ctx.address)
+    return Response.json(a.body, { status: a.status })
+  }
+  const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
+  return {
+    h,
+    seen,
+    at,
+    onSubmit(f: typeof submitAnswer) {
+      submitAnswer = f
+    },
+    async owner(passkey = PASSKEY_A) {
+      const res = await register(h, passkey)
+      const cookie = sessionCookie(res)
+      const acc = (await res.json()) as { accountKey: string; address: Address }
+      const post = (path: string, body: unknown, key = acc.accountKey) =>
+        h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(key)}/backup-owner${path}`, { method: 'POST', body: JSON.stringify(body), headers: { cookie, origin: ORIGIN, 'content-type': 'application/json' } }, h.env)
+      return { ...acc, cookie, post }
+    },
+  }
+}
+
+type Challenge = { nonce: string; issuedAt: string; message: string; backup: Address }
+async function challenge(o: { post: (p: string, b: unknown) => Promise<Response> | Response }, backup: Address = backupKey.address, kind = 'wallet'): Promise<Challenge> {
+  const res = await o.post('/challenge', { address: backup, kind })
+  expect(res.status).toBe(200)
+  return (await res.json()) as Challenge
+}
+async function proofBody(c: Challenge, key = backupKey, kind = 'wallet') {
+  return { nonce: c.nonce, proof: { kind, address: c.backup, message: c.message, signature: await key.signMessage({ message: c.message }) } }
+}
+
+describe('backup owner relay, Worker side (#507)', () => {
+  test('challenge names the account and the backup; the proof is checked, spent, and passed with the backup to the operator', async () => {
+    const w = world()
+    const o = await w.owner()
+    const c = await challenge(o)
+    expect(c.message).toContain(`Account: ${getAddress(o.address)}`)
+    expect(c.message).toContain(`Backup: ${backupKey.address}`)
+    expect(c.nonce).toHaveLength(43)
+    const res = await o.post('/prepare', await proofBody(c))
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { tx: { data: Hex } }).tx.data).toBe(encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [backupKey.address, 1n] }))
+    expect(w.seen).toHaveLength(1)
+    expect(w.seen[0]!.body).toMatchObject({ backup: backupKey.address, nonce: c.nonce, issuedAt: c.issuedAt, proof: { kind: 'wallet', address: backupKey.address } })
+    const row = w.h.db.raw.query('SELECT backup, backup_kind, owners_json FROM account_owner_sets WHERE account_key = ?').get(o.accountKey)
+    expect(row).toEqual({ backup: backupKey.address, backup_kind: 'wallet', owners_json: null })
+  })
+
+  test('a replayed nonce is refused and never reaches the operator', async () => {
+    const w = world()
+    const o = await w.owner()
+    const body = await proofBody(await challenge(o))
+    expect((await o.post('/prepare', body)).status).toBe(200)
+    const again = await o.post('/prepare', body)
+    expect(again.status).toBe(404)
+    expect(((await again.json()) as { code: string }).code).toBe('BACKUP_CHALLENGE_NOT_FOUND')
+    expect(w.seen).toHaveLength(1)
+  })
+
+  test('an expired nonce is refused (and spent)', async () => {
+    const w = world()
+    const o = await w.owner()
+    const body = await proofBody(await challenge(o))
+    w.at.t += BACKUP_CHALLENGE_TTL_MS + 1
+    const res = await o.post('/prepare', body)
+    expect(res.status).toBe(410)
+    expect(((await res.json()) as { code: string }).code).toBe('BACKUP_CHALLENGE_EXPIRED')
+    expect((await o.post('/prepare', body)).status).toBe(404)
+    expect(w.seen).toHaveLength(0)
+  })
+
+  test("another account's nonce is not found on this account, and stays usable on its own", async () => {
+    const w = world()
+    const a = await w.owner(PASSKEY_A)
+    const b = await w.owner(PASSKEY_B)
+    const body = await proofBody(await challenge(a))
+    const res = await b.post('/prepare', body)
+    expect(res.status).toBe(404)
+    expect(w.seen).toHaveLength(0)
+    expect((await a.post('/prepare', body)).status).toBe(200)
+  })
+
+  test("another user's account: the same 404 as an unknown key", async () => {
+    const w = world()
+    const a = await w.owner(PASSKEY_A)
+    const b = await w.owner(PASSKEY_B)
+    expect((await b.post('/challenge', { address: backupKey.address, kind: 'wallet' }, a.accountKey)).status).toBe(404)
+  })
+
+  test('a proof signed by another key, or for another backup, is refused after spending the nonce', async () => {
+    const w = world()
+    const o = await w.owner()
+    const c = await challenge(o)
+    const res = await o.post('/prepare', await proofBody(c, strangerKey))
+    expect(res.status).toBe(400)
+    expect(((await res.json()) as { code: string }).code).toBe('BACKUP_PROOF_REFUSED')
+    expect((await o.post('/prepare', await proofBody(c))).status).toBe(404)
+    const c2 = await challenge(o)
+    const swapped = await proofBody(c2, strangerKey)
+    swapped.proof.address = strangerKey.address
+    expect((await o.post('/prepare', swapped)).status).toBe(400)
+    expect(w.seen).toHaveLength(0)
+  })
+
+  test('refused as a backup: the passkey signer, the account itself, the zero address, not an address', async () => {
+    const w = world()
+    const o = await w.owner()
+    for (const a of [SIGNER, o.address, '0x0000000000000000000000000000000000000000', 'nope']) expect((await o.post('/challenge', { address: a, kind: 'wallet' })).status).toBe(400)
+    expect((await o.post('/challenge', { address: backupKey.address, kind: 'email' })).status).toBe(400)
+  })
+
+  test('at most a few open challenges per account', async () => {
+    const w = world()
+    const o = await w.owner()
+    for (let i = 0; i < 5; i++) await challenge(o)
+    const res = await o.post('/challenge', { address: backupKey.address, kind: 'wallet' })
+    expect(res.status).toBe(429)
+  })
+
+  test('an operator answer with any other call is not passed on: extra calls, another threshold, another Safe, another hash, another order', async () => {
+    const bad: Built[] = [
+      // the add wrapped in a MultiSend next to a transfer
+      (safe, backup) => {
+        const h = honest(safe, backup) as { tx: Record<string, unknown> }
+        const ms = multiSendCallOnly([{ to: safe, value: 0n, data: addOwnerTx(safe, backup, 0n).data }, { to: backup, value: 1n, data: '0x' }])
+        return { ...h, tx: { ...h.tx, to: ms.to, data: ms.data, operation: 1 } }
+      },
+      // threshold 2
+      (safe, backup) => {
+        const h = honest(safe, backup) as { tx: Record<string, unknown> }
+        return { ...h, tx: { ...h.tx, data: encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [backup, 2n] }) } }
+      },
+      // calldata with bytes after the add
+      (safe, backup) => {
+        const h = honest(safe, backup) as { tx: { data: Hex } & Record<string, unknown> }
+        return { ...h, tx: { ...h.tx, data: `${h.tx.data}00` } }
+      },
+      // a value
+      (safe, backup) => {
+        const h = honest(safe, backup) as { tx: Record<string, unknown> }
+        return { ...h, tx: { ...h.tx, value: '1' } }
+      },
+      // another Safe
+      (_safe, backup) => honest(getAddress(`0x${'44'.repeat(20)}`), backup),
+      // another backup (the stranger's)
+      (safe) => honest(safe, strangerKey.address),
+      // a hash that is not the tx's
+      (safe, backup) => ({ ...(honest(safe, backup) as object), safeTxHash: `0x${'00'.repeat(32)}` }),
+      // an owner set that is not [backup, ...owners]
+      (safe, backup) => ({ ...(honest(safe, backup) as object), expectedOwners: [SIGNER, backup] }),
+    ]
+    for (const built of bad) {
+      const w = world(built)
+      const o = await w.owner()
+      const res = await o.post('/prepare', await proofBody(await challenge(o)))
+      expect(res.status).toBe(502)
+      expect(((await res.json()) as { code: string }).code).toBe('BUILD_MISMATCH')
+    }
+  })
+
+  test('preparedMismatch accepts exactly the honest answer', () => {
+    const safe = getAddress(`0x${'5a'.repeat(20)}`) as Address
+    expect(preparedMismatch({ address: safe, chain_id: 8453 }, backupKey.address, honest(safe, backupKey.address))).toBeNull()
+    expect(preparedMismatch({ address: safe, chain_id: 143 }, backupKey.address, honest(safe, backupKey.address))).toBe('another chain')
+  })
+
+  test('a confirmed add records the owner set, in order; a refused one records nothing', async () => {
+    const w = world()
+    const o = await w.owner()
+    expect((await o.post('/prepare', await proofBody(await challenge(o)))).status).toBe(200)
+    w.onSubmit(() => ({ status: 400, body: { error: 'x', code: 'BAD_SIGNATURE' } }))
+    expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(400)
+    expect(w.h.db.raw.query('SELECT owners_json FROM account_owner_sets WHERE account_key = ?').get(o.accountKey)).toEqual({ owners_json: null })
+    w.onSubmit((safe) => ({ status: 200, body: { state: 'done', chainId: 8453, safe, backup: backupKey.address, owners: [backupKey.address, SIGNER], txHash: `0x${'ab'.repeat(32)}` } }))
+    expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(200)
+    const row = w.h.db.raw.query('SELECT owners_json, home_tx FROM account_owner_sets WHERE account_key = ?').get(o.accountKey) as { owners_json: string; home_tx: string }
+    expect(JSON.parse(row.owners_json)).toEqual([backupKey.address, SIGNER])
+    expect(row.home_tx).toBe(`0x${'ab'.repeat(32)}`)
+  })
+
+  test('a row that is not a Base home (a Monad sleeve) is not offered', async () => {
+    const w = world()
+    const o = await w.owner()
+    const key = `${o.accountKey}@143`
+    w.h.db.raw
+      .query(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test, remote_json)
+        SELECT ?, user_id, 143, ?, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test, '{"chainId":143}' FROM accounts WHERE account_key = ?`)
+      .run(key, `0x${'77'.repeat(20)}`, o.accountKey)
+    const res = await o.post('/challenge', { address: backupKey.address, kind: 'wallet' }, key)
+    // a Monad sleeve whose chain is not ready reads as unknown (404); a ready one is refused as not offered (409)
+    expect([404, 409]).toContain(res.status)
+    expect(w.seen).toHaveLength(0)
+  })
+})

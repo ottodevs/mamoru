@@ -1,0 +1,207 @@
+import { describe, expect, test } from 'bun:test'
+import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, getAddress, pad, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
+import type { Address, OwnerSignature } from '@mamoru/domain'
+import { address, baseRegistry, safeAbi } from '@mamoru/registry'
+import { backupOwnerChallenge, isAddOwnerOnly } from '@mamoru/account/backup-owner'
+import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
+import { BACKUP_PREPARE_TTL_MS, BackupOwnerRefusal, BackupOwnerRelay, EXECUTION_SUCCESS_TOPIC, executed, type BackupAccount } from '../src/backup-owner.ts'
+
+// otto/mamoru#507: the operator side of the backup owner relay, on a Safe answered by a fake node. The passkey is the
+// software authenticator, so the signature path is the one a browser assertion takes (browserOwnerSignature +
+// verifyOwnerSignature). The Base fork run of the same class, behind the Worker's routes, is test/backup-owner-fork.test.ts
+// in apps/mamoru-app.
+
+const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
+const SAFE = getAddress(`0x${'5a'.repeat(20)}`) as Address
+const RELAYER = getAddress(`0x${'ee'.repeat(20)}`) as Address
+const passkey = new SoftwarePasskey(PASSKEY_SCALARS.a1)
+const other = new SoftwarePasskey(PASSKEY_SCALARS.a2)
+const backupKey = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
+const strangerKey = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d')
+const T0 = Date.parse('2026-12-03T10:00:00Z')
+
+function der(r: bigint, s: bigint): Uint8Array {
+  const int = (v: bigint) => {
+    let b = Buffer.from(v.toString(16).padStart(64, '0'), 'hex')
+    while (b.length > 1 && b[0] === 0 && !(b[1]! & 0x80)) b = b.subarray(1)
+    if (b[0]! & 0x80) b = Buffer.concat([Buffer.from([0]), b])
+    return Buffer.concat([Buffer.from([0x02, b.length]), b])
+  }
+  const body = Buffer.concat([int(r), int(s)])
+  return Buffer.concat([Buffer.from([0x30, body.length]), body])
+}
+const b64url = (b: Uint8Array | string) => Buffer.from(b).toString('base64url')
+function assertion(key: SoftwarePasskey, safeTxHash: Hex, prepareId: string): OwnerSignature {
+  const a = key.assert(safeTxHash)
+  return { prepareId, authenticatorData: b64url(Buffer.from(a.authenticatorData.slice(2), 'hex')), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(der(a.r, a.s)) }
+}
+
+/** A Safe on a fake node: owners, threshold, nonce; `send` runs an add the way Safe does (new owner first, nonce + 1). */
+function world(o: { owners?: Address[]; threshold?: bigint; code?: boolean; simulate?: boolean; sendFails?: 'before' | 'after' } = {}) {
+  const safe = { owners: o.owners ?? [SIGNER], threshold: o.threshold ?? 1n, nonce: 3n, code: o.code ?? true }
+  let now = T0
+  const sent: Hex[] = []
+  const client = {
+    getCode: async () => (safe.code ? '0x6080' : '0x'),
+    readContract: async ({ functionName }: { functionName: string }) => {
+      switch (functionName) {
+        case 'getOwners':
+          return safe.owners
+        case 'getThreshold':
+          return safe.threshold
+        case 'nonce':
+          return safe.nonce
+        case 'getModulesPaginated':
+          return [[], '0x0000000000000000000000000000000000000001']
+        case 'getStorageAt':
+          return pad('0x00', { size: 32 })
+        default:
+          throw new Error(functionName)
+      }
+    },
+    call: async () => ({ data: encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: o.simulate ?? true }) }),
+  } as unknown as PublicClient
+  const add = (data: Hex) => {
+    // The relay sends execTransaction(to=SAFE, data=addOwnerWithThreshold(backup,1), ...): read the backup out of it.
+    const exec = decodeFunctionData({ abi: safeAbi, data })
+    const inner = decodeFunctionData({ abi: safeAbi, data: exec.args![2] as Hex })
+    safe.owners = [getAddress(inner.args![0] as Address), ...safe.owners]
+    safe.nonce += 1n
+  }
+  const relay = new BackupOwnerRelay({
+    chainId: 8453,
+    registry: baseRegistry,
+    client,
+    relayer: () => RELAYER,
+    now: () => now,
+    send: async (tx) => {
+      sent.push(tx.data)
+      if (o.sendFails === 'before') throw new Error('provider refused')
+      add(tx.data)
+      if (o.sendFails === 'after') throw new Error('receipt timed out')
+      return { hash: `0x${'ab'.repeat(32)}`, receipt: { status: 'success', logs: [] } as unknown as TransactionReceipt }
+    },
+  })
+  return { safe, relay, sent, tick: (ms: number) => (now += ms) }
+}
+
+const account: BackupAccount = { accountKey: 'acct-1', safe: SAFE, role: 'home', webauthn: { x: passkey.x, y: passkey.y } }
+
+async function proofFor(key = backupKey, o: { account?: Address; nonce?: string; issuedAt?: string } = {}) {
+  const nonce = o.nonce ?? 'nonce-0000000001'
+  const issuedAt = o.issuedAt ?? new Date(T0).toISOString()
+  const message = backupOwnerChallenge({ account: o.account ?? SAFE, backup: key.address, nonce, issuedAt })
+  return { backup: key.address, nonce, issuedAt, proof: { kind: 'wallet', address: key.address, message, signature: await key.signMessage({ message }) } }
+}
+
+async function refusal(p: Promise<unknown>): Promise<string> {
+  try {
+    await p
+  } catch (e) {
+    if (e instanceof BackupOwnerRefusal) return e.code
+    throw e
+  }
+  throw new Error('not refused')
+}
+
+describe('backup owner relay, operator side (#507)', () => {
+  test('prepares only addOwnerWithThreshold(backup, 1) on the Safe itself, sends it with the passkey signature, owners [backup, signer]', async () => {
+    const w = world()
+    const p = await w.relay.prepare(account, await proofFor())
+    expect(p.tx).toEqual({ to: SAFE, value: '0', data: encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [backupKey.address, 1n] }), operation: 0, nonce: '3' })
+    expect(isAddOwnerOnly({ ...p.tx, value: 0n, nonce: 3n }, SAFE, backupKey.address)).toBe(true)
+    expect(p.expectedOwners).toEqual([backupKey.address, SIGNER])
+    const done = await w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId))
+    expect(done).toMatchObject({ state: 'done', owners: [backupKey.address, SIGNER], backup: backupKey.address })
+    expect(w.sent).toHaveLength(1)
+    // execTransaction's selector, to the Safe
+    expect(w.sent[0]!.slice(0, 10)).toBe(encodeFunctionData({ abi: safeAbi, functionName: 'execTransaction', args: [SAFE, 0n, '0x', 0, 0n, 0n, 0n, SAFE, SAFE, '0x'] }).slice(0, 10))
+  })
+
+  test('a prepare id is single use: replayed after a send, refused; nothing more is sent', async () => {
+    const w = world()
+    const p = await w.relay.prepare(account, await proofFor())
+    const sig = assertion(passkey, p.safeTxHash, p.prepareId)
+    await w.relay.submit(account, sig)
+    expect(await refusal(w.relay.submit(account, sig))).toBe('PREPARE_NOT_FOUND')
+    expect(w.sent).toHaveLength(1)
+  })
+
+  test('expired prepare refused, and spent by the refusal', async () => {
+    const w = world()
+    const p = await w.relay.prepare(account, await proofFor())
+    w.tick(BACKUP_PREPARE_TTL_MS + 1)
+    const sig = assertion(passkey, p.safeTxHash, p.prepareId)
+    expect(await refusal(w.relay.submit(account, sig))).toBe('PREPARE_EXPIRED')
+    expect(await refusal(w.relay.submit(account, sig))).toBe('PREPARE_NOT_FOUND')
+    expect(w.sent).toHaveLength(0)
+  })
+
+  test("another account's prepare is not found; another passkey's signature is refused before any send", async () => {
+    const w = world()
+    const p = await w.relay.prepare(account, await proofFor())
+    expect(await refusal(w.relay.submit({ ...account, accountKey: 'acct-2' }, assertion(passkey, p.safeTxHash, p.prepareId)))).toBe('PREPARE_NOT_FOUND')
+    const q = await w.relay.prepare(account, await proofFor())
+    expect(await refusal(w.relay.submit(account, assertion(other, q.safeTxHash, q.prepareId)))).toBe('BAD_SIGNATURE')
+    expect(w.sent).toHaveLength(0)
+  })
+
+  test('the proof is checked again: missing, for another account, from another key, too old', async () => {
+    const w = world()
+    expect(await refusal(w.relay.prepare(account, { backup: backupKey.address }))).toBe('BACKUP_PROOF_MISSING')
+    expect(await refusal(w.relay.prepare(account, await proofFor(backupKey, { account: getAddress(`0x${'66'.repeat(20)}`) })))).toBe('BACKUP_PROOF_WRONG_MESSAGE')
+    const forged = await proofFor(strangerKey)
+    expect(await refusal(w.relay.prepare(account, { ...forged, backup: backupKey.address }))).toBe('BACKUP_PROOF_MISMATCH')
+    const wrongSigner = await proofFor()
+    const { message } = wrongSigner.proof
+    expect(await refusal(w.relay.prepare(account, { ...wrongSigner, proof: { ...wrongSigner.proof, signature: await strangerKey.signMessage({ message }) } }))).toBe('BACKUP_PROOF_BAD_SIGNATURE')
+    expect(await refusal(w.relay.prepare(account, await proofFor(backupKey, { issuedAt: new Date(T0 - 11 * 60_000).toISOString() })))).toBe('BACKUP_PROOF_EXPIRED')
+  })
+
+  test('refused: the passkey signer, the Safe itself, already an owner, threshold not 1, no passkey owner, not deployed', async () => {
+    expect(await refusal(world().relay.prepare(account, { ...(await proofFor()), backup: SIGNER }))).toBe('BACKUP_NOT_ALLOWED')
+    expect(await refusal(world().relay.prepare(account, { ...(await proofFor()), backup: SAFE }))).toBe('BACKUP_NOT_ALLOWED')
+    expect(await refusal(world({ owners: [backupKey.address, SIGNER] }).relay.prepare(account, await proofFor()))).toBe('BACKUP_PRESENT')
+    expect(await refusal(world({ owners: [strangerKey.address, SIGNER], threshold: 2n }).relay.prepare(account, await proofFor()))).toBe('BACKUP_BLOCKED')
+    expect(await refusal(world({ owners: [strangerKey.address] }).relay.prepare(account, await proofFor()))).toBe('BACKUP_BLOCKED')
+    expect(await refusal(world({ code: false }).relay.prepare(account, await proofFor()))).toBe('BACKUP_SAFE_NOT_DEPLOYED')
+  })
+
+  test('a Safe other than the home needs the owner set the home ended with, in the same order', async () => {
+    const remote: BackupAccount = { ...account, role: 'remote' }
+    expect(await refusal(world().relay.prepare(remote, await proofFor()))).toBe('BACKUP_HOME_FIRST')
+    expect(await refusal(world().relay.prepare(remote, { ...(await proofFor()), intendedOwners: [SIGNER, backupKey.address] }))).toBe('BACKUP_ORDER_MISMATCH')
+    const ok = await world().relay.prepare(remote, { ...(await proofFor()), intendedOwners: [backupKey.address, SIGNER] })
+    expect(ok.expectedOwners).toEqual([backupKey.address, SIGNER])
+  })
+
+  test('a Safe that moved since the prepare is not sent to; a simulation that fails sends nothing', async () => {
+    const w = world()
+    const p = await w.relay.prepare(account, await proofFor())
+    w.safe.nonce += 1n
+    expect(await refusal(w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId)))).toBe('BACKUP_STALE')
+    const s = world({ simulate: false })
+    const q = await s.relay.prepare(account, await proofFor())
+    expect(await refusal(s.relay.submit(account, assertion(passkey, q.safeTxHash, q.prepareId)))).toBe('BACKUP_SIMULATION_FAILED')
+    expect([...w.sent, ...s.sent]).toHaveLength(0)
+  })
+
+  test('a send that errored: done when the chain shows the owner, failed when it does not', async () => {
+    const landed = world({ sendFails: 'after' })
+    const p = await landed.relay.prepare(account, await proofFor())
+    expect(await landed.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId))).toMatchObject({ state: 'done', owners: [backupKey.address, SIGNER] })
+    const lost = world({ sendFails: 'before' })
+    const q = await lost.relay.prepare(account, await proofFor())
+    expect(await refusal(lost.relay.submit(account, assertion(passkey, q.safeTxHash, q.prepareId)))).toBe('BACKUP_SEND_FAILED')
+  })
+
+  test('executed() wants the Safe and the exact hash in ExecutionSuccess', () => {
+    const hash = `0x${'12'.repeat(32)}` as Hex
+    const log = (addr: Address, h: Hex) => ({ address: addr, topics: [EXECUTION_SUCCESS_TOPIC], data: `${h}${'0'.repeat(64)}` })
+    expect(executed({ status: 'success', logs: [log(SAFE, hash)] } as never, SAFE, hash)).toBe(true)
+    expect(executed({ status: 'success', logs: [log(RELAYER, hash)] } as never, SAFE, hash)).toBe(false)
+    expect(executed({ status: 'success', logs: [log(SAFE, `0x${'34'.repeat(32)}`)] } as never, SAFE, hash)).toBe(false)
+    expect(executed({ status: 'reverted', logs: [log(SAFE, hash)] } as never, SAFE, hash)).toBe(false)
+  })
+})

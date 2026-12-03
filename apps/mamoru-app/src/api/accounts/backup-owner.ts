@@ -1,0 +1,227 @@
+import { Hono, type Context } from 'hono'
+import { getAddress, isAddress, isAddressEqual, zeroAddress, type Hex } from 'viem'
+import type { Address } from '@mamoru/domain'
+import { backupOwnerChallenge, BackupOwnerError, isAddOwnerOnly, ownersAfterAdd, safeTxHashOf, sameOwners, SENTINEL, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
+import { address, baseRegistry } from '@mamoru/registry'
+import type { AppEnv } from '../context.ts'
+import { liveFunds, operatorUrlFor } from '../env.ts'
+import { accountNotFound, apiError } from '../errors.ts'
+import { SLEEVE_KEY } from '../onboarding/account.ts'
+import { BASE, ownedSleeve } from '../sleeves.ts'
+import type { AccountRow } from './store.ts'
+import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
+
+// otto/mamoru#507: a backup owner on the account's Safe (#493), relayed.
+//
+// 1. challenge: the owner names the backup (a recovery file's address or their own wallet); the Worker issues a nonce,
+//    single use, bound to this account and this backup, for BACKUP_CHALLENGE_TTL_MS.
+// 2. prepare: the backup's signature over that exact text. The nonce is spent first (whatever the outcome), then the proof
+//    is checked; only then is the operator asked to build the add, with the proof (it checks it again). Its answer is
+//    rebuilt here: the transaction must be `addOwnerWithThreshold(backup, 1)` from the account's Safe to itself, nothing
+//    else, with the hash the passkey will sign.
+// 3. submit: the passkey's assertion, passed to the operator, which sends exactly what it prepared. A confirmed add
+//    records the account's owner set, in order (account_owner_sets), for the Safes of the account not deployed yet.
+//
+// Base home accounts only: the operator refuses an account with a Safe on another network or a sibling on Ethereum
+// (its gate), since their owners would have to change in the same order and that is not relayed yet.
+
+/** How long an issued challenge can be answered. The operator accepts a proof as old as this, no older. */
+export const BACKUP_CHALLENGE_TTL_MS = 10 * 60_000
+/** Unspent challenges one account may hold at once. */
+export const BACKUP_OPEN_CHALLENGES = 5
+
+type ChallengeRow = { nonce: string; account_key: string; backup: string; kind: 'recovery-file' | 'wallet'; issued_at: string; expires_at: number; used_at: number | null }
+
+const KINDS = ['recovery-file', 'wallet'] as const
+
+function randomNonce(): string {
+  const b = new Uint8Array(32)
+  crypto.getRandomValues(b)
+  let bin = ''
+  for (const x of b) bin += String.fromCharCode(x)
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+/** A backup the account may take: a plain address, not reserved, not the account itself, not the passkey signer. */
+function backupAddress(raw: unknown, safe: Address): Address | null {
+  if (typeof raw !== 'string' || !isAddress(raw, { strict: false })) return null
+  const b = getAddress(raw)
+  if ([zeroAddress, SENTINEL, safe, address('SafeWebAuthnSharedSigner', baseRegistry)].some((x) => isAddressEqual(x as Address, b))) return null
+  return b
+}
+
+/** What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. */
+export function preparedMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, backup: Address, body: unknown): string | null {
+  if (typeof body !== 'object' || body === null) return 'no body'
+  const b = body as { safe?: unknown; chainId?: unknown; safeTxHash?: unknown; backup?: unknown; owners?: unknown; expectedOwners?: unknown; tx?: { to?: unknown; value?: unknown; data?: unknown; operation?: unknown; nonce?: unknown } }
+  if (typeof b.safe !== 'string' || !isAddress(b.safe, { strict: false }) || !isAddressEqual(b.safe, row.address)) return 'another Safe'
+  if (b.chainId !== row.chain_id) return 'another chain'
+  if (typeof b.backup !== 'string' || !isAddress(b.backup, { strict: false }) || !isAddressEqual(b.backup, backup)) return 'another backup'
+  const t = b.tx
+  if (!t || typeof t.to !== 'string' || !isAddress(t.to, { strict: false }) || t.value !== '0' || t.operation !== 0 || typeof t.data !== 'string' || typeof t.nonce !== 'string' || !/^[0-9]{1,30}$/.test(t.nonce)) return 'malformed tx'
+  const tx = { to: getAddress(t.to), value: 0n, data: t.data as Hex, operation: 0 as const, nonce: BigInt(t.nonce) }
+  if (!isAddOwnerOnly(tx, row.address, backup)) return 'not the add alone'
+  if (typeof b.safeTxHash !== 'string' || safeTxHashOf(row.address, row.chain_id, tx).toLowerCase() !== b.safeTxHash.toLowerCase()) return 'safeTxHash'
+  const list = (v: unknown) => (Array.isArray(v) && v.every((o) => typeof o === 'string' && isAddress(o, { strict: false })) ? (v as string[]).map((o) => getAddress(o)) : null)
+  const owners = list(b.owners)
+  const expected = list(b.expectedOwners)
+  if (!owners || !expected || !sameOwners(expected, ownersAfterAdd(owners, backup))) return 'owner set'
+  return null
+}
+
+export function backupOwnerRoutes(operatorFetch: OperatorFetch) {
+  const routes = new Hono<AppEnv>()
+
+  /** The signed-in owner's Base home row for the path's key, or a response that says why not. */
+  const homeRow = async (c: Context<AppEnv>): Promise<AccountRow | Response> => {
+    const session = await c.var.auth.current(c)
+    if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
+    const accountKey = c.req.param('accountKey') ?? ''
+    if (!SLEEVE_KEY.test(accountKey)) return accountNotFound(c)
+    const row = await ownedSleeve(c, session.userId, accountKey)
+    if (!row) return accountNotFound(c)
+    c.set('accountKey', row.account_key)
+    if (row.chain_id !== BASE || row.remote_json) return apiError(c, 409, 'Add the backup from your account on Base.', 'BACKUP_NOT_OFFERED')
+    return row
+  }
+
+  const readJson = async (c: Context<AppEnv>): Promise<Record<string, unknown> | Response> => {
+    const declared = Number(c.req.header('content-length') ?? '0')
+    if (declared > MAX_BODY_BYTES) return apiError(c, 413, 'Request body too large.', 'BODY_TOO_LARGE')
+    const text = await c.req.text()
+    if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) return apiError(c, 413, 'Request body too large.', 'BODY_TOO_LARGE')
+    try {
+      const v = JSON.parse(text || '{}') as unknown
+      return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    } catch {
+      return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    }
+  }
+
+  /** A signed POST of `/api/accounts/<key>/<what>` at the operator of the row's chain. */
+  const operatorPost = async (c: Context<AppEnv>, row: AccountRow, what: string, body: string): Promise<{ status: number; text: string; type: string } | Response> => {
+    const env = c.env
+    const operatorUrl = operatorUrlFor(env, row.chain_id)
+    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+    const path = `/api/accounts/${row.account_key}/${what}`
+    const header = base64url(JSON.stringify(accountContext(row)))
+    const ts = Math.floor(Date.now() / 1000).toString()
+    const sig = await operatorSignature(env.OPERATOR_SECRET, 'POST', path, header, body, ts)
+    try {
+      const res = await operatorFetch(operatorUrl + path, {
+        method: 'POST',
+        headers: { 'x-mamoru-account': header, 'x-mamoru-sig': sig, 'x-mamoru-ts': ts, accept: 'application/json', 'content-type': 'application/json' },
+        body,
+        signal: AbortSignal.timeout(OPERATOR_TIMEOUT_MS),
+      })
+      return { status: res.status, text: await res.text(), type: res.headers.get('content-type') ?? 'application/json' }
+    } catch (e) {
+      console.error('operator unreachable', e instanceof Error ? e.message : String(e))
+      return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+    }
+  }
+
+  const pass = (r: { status: number; text: string; type: string }) => new Response(r.text, { status: r.status, headers: { 'content-type': r.type, 'cache-control': 'no-store' } })
+
+  routes.post('/:accountKey/backup-owner/challenge', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const backup = backupAddress(body.address, row.address)
+    const kind = KINDS.find((k) => k === body.kind)
+    if (!backup || !kind) return apiError(c, 400, 'That address cannot be a backup of this account.', 'BAD_REQUEST')
+    const now = c.var.now().getTime()
+    const db = c.env.DB
+    await db.prepare('DELETE FROM backup_owner_challenges WHERE account_key = ? AND expires_at < ?').bind(row.account_key, now - BACKUP_CHALLENGE_TTL_MS).run()
+    const open = await db.prepare('SELECT COUNT(*) AS n FROM backup_owner_challenges WHERE account_key = ? AND used_at IS NULL AND expires_at >= ?').bind(row.account_key, now).first<{ n: number }>()
+    if ((open?.n ?? 0) >= BACKUP_OPEN_CHALLENGES) return apiError(c, 429, 'Too many backups waiting to be signed. Wait a few minutes.', 'BACKUP_RATE_LIMITED')
+    const nonce = randomNonce()
+    const issuedAt = new Date(now).toISOString()
+    const expiresAt = now + BACKUP_CHALLENGE_TTL_MS
+    await db.prepare('INSERT INTO backup_owner_challenges (nonce, account_key, backup, kind, issued_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)').bind(nonce, row.account_key, backup, kind, issuedAt, expiresAt).run()
+    return c.json({ nonce, issuedAt, expiresAt: new Date(expiresAt).toISOString(), backup, message: backupOwnerChallenge({ account: row.address, backup, nonce, issuedAt }) }, 200, { 'cache-control': 'no-store' })
+  })
+
+  routes.post('/:accountKey/backup-owner/prepare', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const nonce = typeof body.nonce === 'string' ? body.nonce : ''
+    const proof = body.proof as BackupProof | undefined
+    if (!nonce || !proof || typeof proof !== 'object') return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    const now = c.var.now().getTime()
+    const db = c.env.DB
+    // Spent before anything else is looked at: one answer per nonce, right or wrong. Bound to this account: another
+    // account's nonce is not found (and stays unspent for its own account).
+    const ch = await db
+      .prepare('UPDATE backup_owner_challenges SET used_at = ? WHERE nonce = ? AND account_key = ? AND used_at IS NULL RETURNING *')
+      .bind(now, nonce, row.account_key)
+      .first<ChallengeRow>()
+    if (!ch) return apiError(c, 404, 'That request is not known or was already used. Start again.', 'BACKUP_CHALLENGE_NOT_FOUND')
+    if (ch.expires_at < now) return apiError(c, 410, 'That request expired. Start again.', 'BACKUP_CHALLENGE_EXPIRED')
+    const backup = getAddress(ch.backup)
+    if (typeof proof.address !== 'string' || !isAddress(proof.address, { strict: false }) || !isAddressEqual(proof.address, backup) || proof.kind !== ch.kind) {
+      return apiError(c, 400, 'The signature is not from the backup you named.', 'BACKUP_PROOF_REFUSED')
+    }
+    try {
+      await verifyBackupProof(proof, { account: row.address, nonce: ch.nonce, issuedAt: ch.issued_at, now, maxAgeMs: BACKUP_CHALLENGE_TTL_MS })
+    } catch (e) {
+      const why = e instanceof BackupOwnerError ? e.message : 'The signature does not check out.'
+      return apiError(c, 400, why, 'BACKUP_PROOF_REFUSED')
+    }
+    const at = new Date(now).toISOString()
+    await db
+      .prepare(
+        `INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(account_key) DO UPDATE SET backup = excluded.backup, backup_kind = excluded.backup_kind, verified_at = excluded.verified_at, updated_at = excluded.updated_at`,
+      )
+      .bind(row.account_key, backup, ch.kind, at, at)
+      .run()
+    const forwarded = JSON.stringify({ backup, proof: { kind: proof.kind, address: backup, message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at })
+    const r = await operatorPost(c, row, 'backup-owner/prepare', forwarded)
+    if (r instanceof Response) return r
+    if (r.status === 200) {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(r.text)
+      } catch {
+        parsed = null
+      }
+      const why = preparedMismatch(row, backup, parsed)
+      if (why) {
+        console.error(`backup-owner prepare refused for ${row.account_key}: ${why}`)
+        return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
+      }
+    }
+    return pass(r)
+  })
+
+  routes.post('/:accountKey/backup-owner', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const r = await operatorPost(c, row, 'backup-owner', JSON.stringify(body))
+    if (r instanceof Response) return r
+    if (r.status === 200) {
+      try {
+        const done = JSON.parse(r.text) as { state?: unknown; safe?: unknown; backup?: unknown; owners?: unknown; txHash?: unknown }
+        const owners = Array.isArray(done.owners) && done.owners.every((o) => typeof o === 'string' && isAddress(o, { strict: false })) ? (done.owners as string[]).map((o) => getAddress(o)) : null
+        if (done.state === 'done' && typeof done.safe === 'string' && isAddressEqual(done.safe as Address, row.address) && typeof done.backup === 'string' && owners?.some((o) => isAddressEqual(o, done.backup as Address))) {
+          const at = c.var.now().toISOString()
+          await c.env.DB.prepare('UPDATE account_owner_sets SET owners_json = ?, home_tx = COALESCE(?, home_tx), updated_at = ? WHERE account_key = ? AND backup = ?')
+            .bind(JSON.stringify(owners), typeof done.txHash === 'string' ? done.txHash : null, at, row.account_key, getAddress(done.backup))
+            .run()
+        }
+      } catch (e) {
+        // A record, not a gate: the add is on chain either way, and the chain is what every reader trusts.
+        console.error(`backup-owner owner set not recorded for ${row.account_key}: ${e instanceof Error ? e.message : String(e)}`)
+      }
+    }
+    return pass(r)
+  })
+
+  return routes
+}

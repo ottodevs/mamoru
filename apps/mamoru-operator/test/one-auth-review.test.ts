@@ -249,12 +249,39 @@ describe('review of #202, round 2', () => {
     const acc = onV4(w)
     const registered: string[] = []
     ;(w.op as unknown as { registerRemoteV4: (a: AccountState, d: number, k: Address) => Promise<void> }).registerRemoteV4 = async (_a, _d, k) => void registered.push(k)
-    stub(w, (fn) => (fn === 'configOf' ? { set: true, capUsd: 170_000_000n } : fn === 'remoteOf' ? { remote: `0x${'7'.repeat(40)}`, capUsd: 170_000_000n, ownersHash: `0x${'00'.repeat(32)}`, sessionKey: privateKeyToAccount(KEY).address } : fn === 'isReady' ? false : undefined))
+    stub(w, (fn) => (fn === 'configOf' ? { set: true, capUsd: 170_000_000n } : fn === 'remoteOf' ? { remote: `0x${'7'.repeat(40)}`, capUsd: 170_000_000n, ownersHash: `0x${'00'.repeat(32)}`, sessionKey: privateKeyToAccount(KEY).address } : fn === 'isReady' ? false : fn === 'getOwners' ? ctx.owners : undefined))
     await priv(w.op).tickOneAuth()
     expect(registered).toEqual([privateKeyToAccount(KEY).address])
     await priv(w.op).tickOneAuth() // rate-limited
     expect(registered.length).toBe(1)
     void acc
+  })
+
+  test("#507: the home's owners on chain are not the ones it was created with (a backup owner): nothing is registered, alerted once; unreadable owners wait", async () => {
+    for (const [owners, alerted] of [[[`0x${'b'.repeat(40)}`, ...ctx.owners], true], [null, false]] as const) {
+      const peer = { key: async () => privateKeyToAccount(KEY).address, provision: async () => ({ state: 'pending' as const, code: 'X' }) }
+      const w = world(0n, { ...scoped, remotePeers: { 143: peer }, remoteRegistry: () => pinned(monadRegistry) })
+      onV4(w)
+      const registered: string[] = []
+      ;(w.op as unknown as { registerRemoteV4: (a: AccountState, d: number, k: Address) => Promise<void> }).registerRemoteV4 = async (_a, _d, k) => void registered.push(k)
+      stub(w, (fn) => {
+        if (fn === 'getOwners') {
+          if (!owners) throw new Error('HTTP 429')
+          return owners
+        }
+        return fn === 'configOf' ? { set: true, capUsd: 170_000_000n } : fn === 'remoteOf' ? { remote: '0x0000000000000000000000000000000000000000', capUsd: 0n, ownersHash: `0x${'00'.repeat(32)}`, sessionKey: '0x0000000000000000000000000000000000000000' } : fn === 'isReady' ? false : undefined
+      })
+      const logged: string[] = []
+      const orig = console.error
+      console.error = (...a: unknown[]) => void logged.push(a.map(String).join(' '))
+      try {
+        await priv(w.op).tickOneAuth()
+      } finally {
+        console.error = orig
+      }
+      expect(registered).toEqual([])
+      expect(logged.some((l) => l.includes('registerRemote(') && l.includes('held'))).toBe(alerted)
+    }
   })
 
   test('Argon 3: on Monad a submit is checked against a step-1 prepare of this account before anything else', async () => {
