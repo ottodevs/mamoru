@@ -18,14 +18,15 @@ const rpcLog = (block: number) => ({ address: ADDR, topics: [TOPIC], data: '0x',
 const LOGS = [1_000, 3_000, 8_500, 9_400]
 
 /** Providers with 1,000-block log pages (two pages: 2,000 blocks), finalized at 9,000, head 10,000; HyperSync refusing for rate or answering. */
-function world(o: { hyperUp?: boolean; page?: number; maxPages?: number } = {}) {
+function world(o: { hyperUp?: boolean; page?: number; maxPages?: number; stuckTopic?: string; delayMs?: number } = {}) {
   const pages: { url: string; from: number; to: number }[] = []
   const hsBodies: any[] = []
   const fetch = async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body))
     if (url.startsWith(HS)) {
       hsBodies.push(body)
-      if (!o.hyperUp) return new Response('', { status: 429 })
+      if (o.delayMs) await new Promise((r) => setTimeout(r, o.delayMs))
+      if (!o.hyperUp || (o.stuckTopic && body.logs[0].topics[0]?.includes(o.stuckTopic))) return new Response('', { status: 429 })
       const rows = LOGS.filter((b) => b >= body.from_block && b < body.to_block).map((b) => ({ ...rpcLog(b), block_number: b, block_hash: blockHash(b), transaction_hash: rpcLog(b).transactionHash, transaction_index: 0, log_index: 0, topic0: TOPIC }))
       const next = Math.min(body.to_block, body.from_block + (o.page ?? 1_000_000))
       const rows2 = rows.filter((l) => l.block_number < next)
@@ -59,8 +60,8 @@ function proxyOf(w: ReturnType<typeof world>, o: { hypersync?: HyperSyncConfig |
   })
 }
 
-async function getLogs(url: string, from: number, to: number) {
-  const res = await fetch(url, { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getLogs', params: [{ address: ADDR, topics: [TOPIC], fromBlock: hex(from), toBlock: hex(to) }] }) })
+async function getLogs(url: string, from: number, to: number, topic = TOPIC) {
+  const res = await fetch(url, { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getLogs', params: [{ address: ADDR, topics: [topic], fromBlock: hex(from), toBlock: hex(to) }] }) })
   return (await res.json()) as { result?: unknown[]; error?: { code: number; message: string; data?: { reason?: string; retryAfterMs?: number } } }
 }
 
@@ -198,6 +199,76 @@ describe('the history lane (otto/mamoru#461 step 1)', () => {
       proxy2.stop()
     }
   })
+
+  // otto/mamoru#486 review r2 #1: steps of one range run one at a time, and each log is counted once.
+  test('two concurrent requests on one range: each log exactly once, the range read once', async () => {
+    const w = world({ hyperUp: true, page: 4_500, maxPages: 1, delayMs: 30 })
+    const proxy = proxyOf(w)
+    try {
+      const url = historyLaneUrl(`${proxy.url}c/engine`)
+      // Two requests of the same range from 0 (other ends: not one shared request), at once.
+      const [a, b] = await Promise.all([getLogs(url, 0, 8_999), getLogs(url, 0, 8_998)])
+      expect(historyQueued(a.error)).toBe(true)
+      expect((b.result ?? []).map((l: any) => Number(l.blockNumber))).toEqual([1_000, 3_000, 8_500])
+      // The second step went on from where the first stopped: never the same page twice.
+      expect(w.hsBodies.map((x) => x.from_block)).toEqual([0, 4_500])
+      // The same request twice at once: one step, one answer for both.
+      const [c, d] = await Promise.all([getLogs(url, 0, 8_999), getLogs(url, 0, 8_999)])
+      expect(c).toEqual(d)
+      const blocks = (x: typeof c) => (x.result ?? []).map((l: any) => Number(l.blockNumber))
+      if (c.result) expect(blocks(c)).toEqual([1_000, 3_000, 8_500])
+    } finally {
+      proxy.stop()
+    }
+  })
+
+  // otto/mamoru#486 review r2 #2: completion and spot pages are keyed pages too, within both limits.
+  test('the hour cap holds exactly, completion and spot pages included', async () => {
+    for (const [cap, done] of [
+      [5, false],
+      [8, false],
+      [9, true],
+    ] as const) {
+      const w = world()
+      const proxy = proxyOf(w, { stuckAttempts: 1, pagesPerHour: cap })
+      try {
+        const url = historyLaneUrl(`${proxy.url}c/engine`)
+        let r = await getLogs(url, 1_000, 8_999)
+        for (let i = 0; i < 6 && r.error; i++) r = await getLogs(url, 1_000, 8_999)
+        // 8 pages for the range and 1 for its check: never more than the cap, never more than 4 in one request.
+        expect(w.pages.length).toBe(Math.min(cap, 9))
+        expect(r.result !== undefined).toBe(done)
+        if (done) expect((r.result ?? []).map((l: any) => Number(l.blockNumber))).toEqual([1_000, 3_000, 8_500])
+      } finally {
+        proxy.stop()
+      }
+    }
+  })
+
+  // otto/mamoru#486 review r2 #3: no range in progress is evicted for room; stall counts last.
+  test('70 ranges asked in turn all complete with HyperSync up, and a stuck one among them still escapes', async () => {
+    const STUCK = `0x${'ee'.repeat(32)}`
+    const w = world({ hyperUp: true, page: 4_500, maxPages: 1, stuckTopic: STUCK })
+    const proxy = proxyOf(w, { stuckAttempts: 3, pagesPerHour: 1_000 })
+    try {
+      const url = historyLaneUrl(`${proxy.url}c/engine`)
+      const ranges = Array.from({ length: 70 }, (_, i) => ({ from: 1_000 + i, topic: TOPIC }))
+      ranges.push({ from: 1_000, topic: STUCK })
+      const done = new Map<number, number[]>()
+      for (let round = 0; round < 8 && done.size < ranges.length; round++) {
+        for (const [i, x] of ranges.entries()) {
+          if (done.has(i)) continue
+          const r = await getLogs(url, x.from, 8_999, x.topic)
+          if (r.result) done.set(i, r.result.map((l: any) => Number(l.blockNumber)))
+          else expect(historyQueued(r.error)).toBe(true)
+        }
+      }
+      expect(done.size).toBe(ranges.length)
+      for (const [i, blocks] of done) expect(blocks).toEqual([1_000, 3_000, 8_500].filter((b) => b >= ranges[i]!.from))
+    } finally {
+      proxy.stop()
+    }
+  }, 30_000)
 
   test('historyLaneUrl keeps the component path', () => {
     expect(historyLaneUrl('http://127.0.0.1:4000/c/engine')).toBe('http://127.0.0.1:4000/c/engine?lane=history')
