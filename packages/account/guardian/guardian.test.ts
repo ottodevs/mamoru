@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { decodeFunctionData, encodeAbiParameters, encodePacked, getAddress, keccak256, recoverTypedDataAddress, stringToHex, toHex, zeroAddress } from 'viem'
+import { decodeFunctionData, encodeAbiParameters, encodeFunctionData, parseAbi, encodePacked, getAddress, keccak256, recoverTypedDataAddress, stringToHex, toHex, zeroAddress } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, monadRegistry, multiSendCallOnlyAbi, safeAbi } from '@mamoru/registry'
@@ -13,7 +13,9 @@ import {
   guardianMethods,
   guardianSetupCalls,
   guardianSetupTx,
-  handoverTxs,
+  handoverTx,
+  isHandoverOnly,
+  finalizeWithHandoverCall,
   checkPasskey,
   RECOVERY_MODULE,
   isCancelRecoveryOnly,
@@ -32,6 +34,7 @@ const MODULE = '0x088f6cfD8BB1dDb1BB069CCb3fc1A98927D233f2' as Address
 // The P-256 generator: a point on the curve.
 const P256_GX = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296n
 const P256_GY = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5n
+const P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 const SAFE = '0x1111111111111111111111111111111111111111' as Address
 const FILE_KEY = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d'
@@ -210,20 +213,38 @@ describe('the owner after recovery', () => {
     expect(() => deriveRecoveryOwner('0x01', SAFE)).toThrow('32 bytes')
   })
 
-  test('hand-over in two steps: the recovery owner adds the new passkey, the new passkey removes it', () => {
+  test('hand-over: one Safe tx, MultiSend delegatecall: configure, add the shared signer, remove the recovery owner', () => {
     const owner = deriveRecoveryOwner(FILE_KEY, SAFE)
     const pk = webAuthnSigner(P256_GX, P256_GY)
-    const { add, remove } = handoverTxs(SAFE, owner.address, pk, 9n)
-    expect(add).toMatchObject({ to: address('MultiSend_141', baseRegistry), operation: 1, value: 0n, nonce: 9n })
-    const packed = (decodeFunctionData({ abi: multiSendCallOnlyAbi, data: add.data }).args[0] as string).toLowerCase()
-    // operation byte of each entry: 1 (delegatecall configure on the shared signer), then 0 (call addOwnerWithThreshold on the Safe).
+    const tx = handoverTx(SAFE, owner.address, pk, 9n)
+    expect(tx).toMatchObject({ to: address('MultiSend_141', baseRegistry), operation: 1, value: 0n, nonce: 9n })
+    const packed = (decodeFunctionData({ abi: multiSendCallOnlyAbi, data: tx.data }).args[0] as string).toLowerCase()
     expect(packed.slice(2, 44)).toBe(`01${SIGNER.slice(2).toLowerCase()}`)
-    expect(packed).toContain(`00${SAFE.slice(2).toLowerCase()}`)
     expect(packed).toContain(toHex(P256_GY, { size: 32 }).slice(2))
-    expect(remove).toMatchObject({ to: SAFE, operation: 0, value: 0n, nonce: 10n })
-    expect(decodeFunctionData({ abi: safeAbi, data: remove.data })).toMatchObject({ functionName: 'removeOwner', args: [SIGNER, owner.address, 1n] })
-    expect(() => handoverTxs(SAFE, SIGNER, pk, 0n)).toThrow('cannot be the recovery owner')
-    expect(() => handoverTxs(SAFE, zeroAddress, pk, 0n)).toThrow('cannot be the recovery owner')
+    const add = encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [SIGNER, 1n] }).slice(2)
+    const remove = encodeFunctionData({ abi: safeAbi, functionName: 'removeOwner', args: [SIGNER, owner.address, 1n] }).slice(2).toLowerCase()
+    expect(packed.indexOf(add)).toBeGreaterThan(0)
+    expect(packed.indexOf(remove)).toBeGreaterThan(packed.indexOf(add))
+    expect(packed.split(`00${SAFE.slice(2).toLowerCase()}`).length - 1).toBe(2)
+    expect(isHandoverOnly(tx, SAFE, owner.address, pk)).toBe(true)
+    expect(isHandoverOnly({ ...tx, value: 1n }, SAFE, owner.address, pk)).toBe(false)
+    expect(isHandoverOnly({ ...tx, operation: 0 }, SAFE, owner.address, pk)).toBe(false)
+    expect(isHandoverOnly(tx, SAFE, owner.address, webAuthnSigner(P256_GX, P256_P - P256_GY))).toBe(false)
+    expect(() => handoverTx(SAFE, SIGNER, pk, 0n)).toThrow('cannot be the recovery owner')
+    expect(() => handoverTx(SAFE, zeroAddress, pk, 0n)).toThrow('cannot be the recovery owner')
+  })
+
+  test('finalize and hand-over in one relayer transaction: Multicall3.aggregate3, neither may fail', () => {
+    const owner = deriveRecoveryOwner(FILE_KEY, SAFE)
+    const tx = handoverTx(SAFE, owner.address, webAuthnSigner(P256_GX, P256_GY), 0n)
+    const c = finalizeWithHandoverCall(SAFE, tx, '0xabcd')
+    expect(c.to).toBe(address('Multicall3', baseRegistry))
+    const { args } = decodeFunctionData({ abi: parseAbi(['struct Call3 { address target; bool allowFailure; bytes callData; }', 'function aggregate3(Call3[] calls) payable returns ((bool,bytes)[])']), data: c.data })
+    const calls = args[0] as readonly { target: string; allowFailure: boolean; callData: string }[]
+    expect(calls.map((x) => [x.target, x.allowFailure])).toEqual([[MODULE, false], [SAFE, false]])
+    expect(calls[0]!.callData).toBe(finalizeRecoveryCall(SAFE).data)
+    expect(decodeFunctionData({ abi: safeAbi, data: calls[1]!.callData as `0x${string}` }).functionName).toBe('execTransaction')
+    expect(() => finalizeWithHandoverCall(SAFE, { ...tx, refund: { safeTxGas: 1n, baseGas: 0n, gasPrice: 1n, refundReceiver: SAFE } }, '0x')).toThrow('no refund')
   })
 
   test('the new passkey must be a P-256 point with a verifier', () => {

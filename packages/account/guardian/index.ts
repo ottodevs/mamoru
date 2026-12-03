@@ -16,8 +16,9 @@
 //   operation CALL, removes every owner but the first, swaps the first for `newOwners[0]`, adds the rest and sets the
 //   threshold. A CALL cannot `configure` SafeWebAuthnSharedSigner (that is a delegatecall into the Safe's storage), so the
 //   new owner cannot be a passkey on the shared signer directly. Here it is an EOA derived from the recovery file's key
-//   (`deriveRecoveryOwner`), which right after adds the new passkey on the shared signer; the new passkey then removes
-//   it (`handoverTxs`). The guardian stays a guardian through all of it.
+//   (`deriveRecoveryOwner`), which signs, with the request, one hand-over Safe transaction (`handoverTx`) that
+//   configures the new passkey on the shared signer, adds it and removes itself. The relayer sends finalize and that
+//   hand-over in one transaction (`finalizeWithHandoverCall`). The guardian stays a guardian through all of it.
 //
 // Recovery is per chain: each deployed Safe has its own guardians, nonce and request, so each needs its own signature,
 // its own wait and its own finalize. Pure builders and reads; nothing here signs with a passkey or sends anything.
@@ -25,7 +26,7 @@ import { concat, encodeFunctionData, encodePacked, getAddress, hashTypedData, is
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address, Hex } from '@mamoru/domain'
 import { address, baseRegistry, multiSendCallOnlyAbi, safeAbi, type Registry } from '@mamoru/registry'
-import { configureSharedSigner, multiSendCallOnly, OPERATION_CALL, OPERATION_DELEGATECALL, type MultiSendCall, type SafeTx, type WebAuthnSigner } from '../safe/index.ts'
+import { configureSharedSigner, execTransactionData, multiSendCallOnly, OPERATION_CALL, OPERATION_DELEGATECALL, type MultiSendCall, type SafeTx, type WebAuthnSigner } from '../safe/index.ts'
 import { readSafe, safeTxHashOf, SENTINEL, type OwnerClient, type SafeRead, type SafeTarget } from '../backup-owner/index.ts'
 
 /** The module's recovery period, read from its runtime code on Base and Monad (PUSH32 0x093a80). */
@@ -325,7 +326,7 @@ const RECOVERY_OWNER_TAG = 'mamoru-recovery-owner-v1'
  * The EOA a recovery makes the owner, derived from the recovery file's private key and the account:
  * `keccak256(tag ‖ fileKey ‖ account)`. No signature is involved, so no other site can get it signed out of the file,
  * and no signing library changes it. The same file gives the same owner on every chain and every try; each account its
- * own. It is never the guardian (the module forbids that) and is used once, to hand over to a new passkey (`handoverTxs`).
+ * own. It is never the guardian (the module forbids that) and is used once, to sign the hand-over to a new passkey (`handoverTx`).
  */
 export function deriveRecoveryOwner(fileKey: Hex, account: Address): LocalAccount {
   if (size(fileKey) !== 32) throw new Error('the recovery file key must be 32 bytes')
@@ -352,28 +353,65 @@ export function checkPasskey(p: WebAuthnSigner): void {
 }
 
 /**
- * After `finalizeRecovery` with `newOwners = [recoveryOwner]`, two Safe transactions put the new passkey in its place,
- * and the recovery owner leaves only once the passkey has signed:
- * - `add` (the recovery owner signs, nonce `nonce`): MultiSend 1.4.1 (it allows the delegatecall `configure` needs)
- *   configures SafeWebAuthnSharedSigner with the new passkey for this Safe, then `addOwnerWithThreshold(sharedSigner, 1)`.
- *   Owners `[sharedSigner, recoveryOwner]`.
- * - `remove` (the new passkey signs, nonce `nonce + 1`): `removeOwner(sharedSigner, recoveryOwner, 1)`. Owners
- *   `[sharedSigner]`, the guardian still set: one signer and one recovery. If the passkey cannot sign, the recovery owner
- *   is still there to try another one.
- * Module transactions do not move the Safe nonce, so both can be signed when the request is made, and sent right after
- * finalize: the recovery file is then not needed after the request.
+ * After `finalizeRecovery` with `newOwners = [recoveryOwner]`: ONE Safe transaction, signed by the recovery owner when
+ * the request is made, that puts the new passkey in its place. MultiSend 1.4.1 (MultiSendCallOnly refuses the
+ * delegatecall `configure` needs), delegatecalled by the Safe:
+ *   1. delegatecall SafeWebAuthnSharedSigner.configure(new passkey) (the Safe's own storage),
+ *   2. call Safe.addOwnerWithThreshold(sharedSigner, 1)      -> owners [sharedSigner, recoveryOwner],
+ *   3. call Safe.removeOwner(sharedSigner, recoveryOwner, 1) -> owners [sharedSigner].
+ * Module transactions do not move the Safe nonce, so `nonce` is the Safe nonce when the request is made. Sent together
+ * with finalize in one transaction (`finalizeWithHandoverCall`), no block ever has the recovery owner as an owner.
  */
-export function handoverTxs(safe: Address, recoveryOwner: Address, passkey: WebAuthnSigner, nonce: bigint, registry: Registry = baseRegistry): { add: SafeTx; remove: SafeTx } {
+export function handoverTx(safe: Address, recoveryOwner: Address, passkey: WebAuthnSigner, nonce: bigint, registry: Registry = baseRegistry): SafeTx {
   checkPasskey(passkey)
   const signer = address('SafeWebAuthnSharedSigner', registry)
   const owner = getAddress(recoveryOwner)
-  if ([...RESERVED, getAddress(safe), signer, recoveryModule(registry)].some((b) => isAddressEqual(b, owner))) throw new GuardianError('BAD_OWNERS', 'This address cannot be the recovery owner.')
+  const self = getAddress(safe)
+  if ([...RESERVED, self, signer, recoveryModule(registry)].some((b) => isAddressEqual(b, owner))) throw new GuardianError('BAD_OWNERS', 'This address cannot be the recovery owner.')
   const cfg = configureSharedSigner(passkey.x, passkey.y, passkey.verifiers, registry)
-  const addOwner = { to: getAddress(safe), data: encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [signer, 1n] }), operation: OPERATION_CALL }
-  const packed = concat([cfg, addOwner].map((c) => encodePacked(['uint8', 'address', 'uint256', 'uint256', 'bytes'], [c.operation, c.to, 0n, BigInt(size(c.data)), c.data])))
+  const entries = [
+    cfg,
+    { to: self, data: encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [signer, 1n] }), operation: OPERATION_CALL },
+    { to: self, data: encodeFunctionData({ abi: safeAbi, functionName: 'removeOwner', args: [signer, owner, 1n] }), operation: OPERATION_CALL },
+  ]
+  const packed = concat(entries.map((c) => encodePacked(['uint8', 'address', 'uint256', 'uint256', 'bytes'], [c.operation, c.to, 0n, BigInt(size(c.data)), c.data])))
+  return { to: address('MultiSend_141', registry), value: 0n, data: encodeFunctionData({ abi: multiSendCallOnlyAbi, functionName: 'multiSend', args: [packed] }), operation: OPERATION_DELEGATECALL, nonce }
+}
+
+/** True only for exactly `handoverTx(safe, recoveryOwner, passkey, tx.nonce)`: no value, no refund. The relay's allowlist. */
+export function isHandoverOnly(tx: SafeTx, safe: Address, recoveryOwner: Address, passkey: WebAuthnSigner, registry: Registry = baseRegistry): boolean {
+  let want: SafeTx
+  try {
+    want = handoverTx(safe, recoveryOwner, passkey, tx.nonce, registry)
+  } catch {
+    return false
+  }
+  return isAddressEqual(tx.to, want.to) && tx.value === 0n && tx.operation === want.operation && tx.refund === undefined && tx.data.toLowerCase() === want.data.toLowerCase()
+}
+
+const multicall3Abi = parseAbi(['struct Call3 { address target; bool allowFailure; bytes callData; }', 'struct Result { bool success; bytes returnData; }', 'function aggregate3(Call3[] calls) payable returns (Result[] returnData)'])
+
+/**
+ * The relayer's one transaction after the wait: Multicall3.aggregate3 with `finalizeRecovery(safe)` then
+ * `safe.execTransaction(handover, recoveryOwnerSignature)`, neither allowed to fail. Both land in the same transaction
+ * or neither does, so the recovery owner is never the Safe's only owner in any block. The hand-over has no refund
+ * (safeTxGas = gasPrice = 0), so a failing inner call reverts execTransaction (GS013) and with it the finalize.
+ */
+export function finalizeWithHandoverCall(safe: Address, handover: SafeTx, recoveryOwnerSignature: Hex, registry: Registry = baseRegistry): { to: Address; data: Hex } {
+  if (handover.refund !== undefined || handover.value !== 0n) throw new GuardianError('BAD_OWNERS', 'The hand-over must carry no value and no refund.')
+  const fin = finalizeRecoveryCall(safe, registry)
   return {
-    add: { to: address('MultiSend_141', registry), value: 0n, data: encodeFunctionData({ abi: multiSendCallOnlyAbi, functionName: 'multiSend', args: [packed] }), operation: OPERATION_DELEGATECALL, nonce },
-    remove: { to: getAddress(safe), value: 0n, data: encodeFunctionData({ abi: safeAbi, functionName: 'removeOwner', args: [signer, owner, 1n] }), operation: OPERATION_CALL, nonce: nonce + 1n },
+    to: address('Multicall3', registry),
+    data: encodeFunctionData({
+      abi: multicall3Abi,
+      functionName: 'aggregate3',
+      args: [
+        [
+          { target: fin.to, allowFailure: false, callData: fin.data },
+          { target: getAddress(safe), allowFailure: false, callData: execTransactionData(handover, recoveryOwnerSignature) },
+        ],
+      ],
+    }),
   }
 }
 
