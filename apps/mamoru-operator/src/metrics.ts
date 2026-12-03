@@ -604,7 +604,17 @@ export type EngineHealthSnapshot = {
 export const SLOT_BUSY_ALERT_MS = 30 * 60_000
 
 /** otto/mamoru#277: a relayer's native balance as /metrics shows it; `lowBelowWei` is two provisionings (operator), two mints (bridge to Monad) or two moves (bridge-out on Ethereum, #440). */
-export type RelayerBalance = { role: 'operator' | 'bridge_monad' | 'bridge_out'; chainId: number; address: string; wei: string; at: string; lowBelowWei: string; low: boolean }
+export type RelayerBalance = {
+  role: 'operator' | 'bridge_monad' | 'bridge_out'
+  chainId: number
+  address: string
+  wei: string
+  at: string
+  lowBelowWei: string
+  low: boolean
+  /** otto/mamoru#532: low, but no work needs this relayer now, so its page is held until some does. */
+  held?: true
+}
 
 /** otto/mamoru#277: a relayer is read at most this often, whatever the tick that asks. */
 export const RELAYER_READ_MS = 10 * 60_000
@@ -616,12 +626,13 @@ export class RelayerWatch {
 
   /**
    * Records a read. Pages ops once when the balance goes below `lowBelow` (`unit`: what the threshold counts), logs one
-   * plain line when it is back, and pages again only after that recovery.
+   * plain line when it is back, and pages again only after that recovery. `needed` false (otto/mamoru#532): no work
+   * would spend this relayer's balance now, so a low one is recorded (`held`) and paged only once some work needs it.
    */
-  observe(role: RelayerBalance['role'], chainId: number, address: string, wei: bigint, lowBelow: bigint, unit: 'provisionings' | 'mints' | 'moves', at: string): void {
+  observe(role: RelayerBalance['role'], chainId: number, address: string, wei: bigint, lowBelow: bigint, unit: 'provisionings' | 'mints' | 'moves', at: string, needed = true): void {
     const low = wei < lowBelow
-    this.entry = { role, chainId, address, wei: wei.toString(), at, lowBelowWei: lowBelow.toString(), low }
-    if (low && !this.paged) {
+    this.entry = { role, chainId, address, wei: wei.toString(), at, lowBelowWei: lowBelow.toString(), low, ...(low && !needed ? { held: true as const } : {}) }
+    if (low && needed && !this.paged) {
       this.paged = true
       // The address is public and is what ops funds: in the tag, which is not redacted.
       logErr(`[alert] relayer ${role} ${address} on chain ${chainId} has ${wei} wei, below ${lowBelow} (two ${unit}): fund it`, undefined)
