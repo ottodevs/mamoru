@@ -176,11 +176,13 @@ the lease as `timer-automerge` only when it is free, merges the eligible ones th
 overlap check, signatures, e2e rule, CI) and releases it.
 
 Eligible: base `main`, not a draft, no `WIP` title, no `hold` label, the latest `bun run review:pr` verdict posted by
-the repository owner is APTO on the current head, the deploy notes say exactly `None`, and no file it changes needs a
-coordinator: D1 migrations, the operator, contracts, the funds, signing and policy packages, the app UI (consent of
-Ot and Rowan), release tooling, CI, `AGENTS.md`, manifests and Worker configuration. The list lives in
-`scripts/release/lib/automerge.ts`; widening it is a decision recorded on #83. A `hold` label keeps any pull request
-out. Releases to beta and production are unchanged.
+the repository owner is APTO on the current head (full sha), the deploy notes say exactly `None`, and every file it
+changes, a rename by both names, is on an allowlist: `docs/`, `specs/`, `evidence/`, Markdown outside `inputs/` and
+`AGENTS.md`, operator unit tests (`apps/mamoru-operator/test/*.test.ts`) and `packages/backtest`. An allowlist because
+code that reaches funds runs through more packages than a list of exclusions keeps up with. It covered 7 of the last 120
+merged pull requests; widening it (the app API, the UI once Ot and Rowan decide how consent works with flags) is a
+decision recorded on #83 in `scripts/release/lib/automerge.ts`. Each pull request is read again right before its
+merge, so a `hold` label or a push since the listing stops it. Releases to beta and production are unchanged.
 
 ## Repository settings
 
