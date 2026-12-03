@@ -67,7 +67,20 @@ export type RegistrationProof = { token: string; clientDataJSON: string; authent
 // assertion verifies against the public key in `passkey`. Fields as navigator.credentials.get returns them (base64url).
 export type PossessionProof = { token: string; authenticatorData: string; clientDataJSON: string; signature: string }
 // transports: PublicKeyCredential response getTransports() at create(), stored for /ops (otto/mamoru#489).
-export type OwnerRequest = { passkey: PasskeyOwner; proof: RegistrationProof; possession: PossessionProof; backupOwner?: Hex0x; transports?: string[] }
+// secondMethod (otto/mamoru#495): the client will prove a second method before the account exists. The answer is then
+// 202 OwnerPending (no address); with MAMORU_REQUIRE_SECOND_METHOD=1 a request without it is 400 ONB_SECOND_METHOD_REQUIRED.
+export type OwnerRequest = { passkey: PasskeyOwner; proof: RegistrationProof; possession: PossessionProof; backupOwner?: Hex0x; transports?: string[]; secondMethod?: true }
+export type OwnerPending = { pending: true; expiresAt: string }
+
+// otto/mamoru#495: the second method of a new account, after a 202 OwnerPending (session required).
+// GET  /api/onboarding/second-method -> OwnerPending | 404
+// POST /api/onboarding/second-method/challenge  body: { address, kind } -> SecondMethodChallenge: `message` is the exact
+//   text the backup signs (personal_sign); it names the Safe the account will have, whose owners are [passkey, backup].
+// POST /api/onboarding/second-method  body: SecondMethodRequest -> 201 OwnerResponse (owners [passkey signer, backup])
+//   | 400 ONB_SECOND_METHOD_REFUSED | 404 | 410 ONB_SECOND_METHOD_EXPIRED
+export type SecondMethodKind = 'recovery-file' | 'wallet'
+export type SecondMethodChallenge = { token: string; account: Hex0x; nonce: string; issuedAt: string; expiresAt: string; message: string }
+export type SecondMethodRequest = { token: string; proof: { kind: SecondMethodKind; address: Hex0x; message: string; signature: Hex0x } }
 export type OwnerResponse = {
   accountKey: string
   chainId: number

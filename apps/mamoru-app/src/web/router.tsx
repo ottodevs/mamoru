@@ -30,6 +30,8 @@ export function buildRouter(history?: RouterHistory) {
           createRoute({ getParentRoute: () => rootRoute, path: '/dev/recovery-file', component: lazyRouteComponent(() => import('./lab/recovery-file-dev.tsx'), 'RecoveryFileDevPage') }),
           // otto/mamoru#493: the backup-owner bench, same rule.
           createRoute({ getParentRoute: () => rootRoute, path: '/dev/backup-owner', component: lazyRouteComponent(() => import('./lab/backup-owner-dev.tsx'), 'BackupOwnerDevPage') }),
+          // otto/mamoru#495: the second-method onboarding step, same rule.
+          createRoute({ getParentRoute: () => rootRoute, path: '/dev/second-method', component: lazyRouteComponent(() => import('./lab/second-method-dev.tsx'), 'SecondMethodDevPage') }),
         ]
       : []),
     createRoute({ getParentRoute: () => rootRoute, path: '/onboarding', beforeLoad: home }),
