@@ -135,6 +135,23 @@ describe('history at or below the finalized block in wide reads (otto/mamoru#461
     expect(events.map(key)).toEqual(LOGS.filter((l) => l.block > 5_000_000n).map((l) => `${l.eventName === 'Collect' ? 'collect' : 'decrease'}:${l.tokenId}@${l.block}.${l.logIndex}`))
   })
 
+  // otto/mamoru#486 r3: the history lane (finalClient) is only ever asked for ranges at or below the finalized block.
+  test('the finalized client gets only ranges at or below finalized; everything above goes through the plain client', async () => {
+    const [c, lane] = [chain({ logs: LOGS, finalized: FINALIZED }), chain({ logs: LOGS, finalized: FINALIZED })]
+    const cursor: HistoryCursor = { fromBlock: ORIGIN, through: 5_000_000n, hash: c.hashOf(5_000_000n), ids: new Set(['1', '2']), events: [], backfill: null }
+    const safe = FINALIZED + 100_000n
+    const { events } = await readPositionHistoryFrom(c.client, cursor, [1n, 2n], ORIGIN, safe + 5_000n, safe, c.hashOf(safe), baseRegistry, STEP, undefined, 0n, lane.client)
+    expect(lane.ranges).toEqual([[5_000_001n, FINALIZED]])
+    expect(c.ranges.every(([a]) => a > FINALIZED)).toBe(true)
+    expect(events.length).toBe(4)
+    // A backfill bounded at 5M blocks a read: every lane read ends at or below finalized.
+    const [d, lane2] = [chain({ logs: LOGS, finalized: FINALIZED }), chain({ logs: LOGS, finalized: FINALIZED })]
+    await readPositionHistoryFrom(d.client, held(d), [1n, 2n], ORIGIN, HEAD, SAFE, d.hashOf(SAFE), baseRegistry, STEP, undefined, 5_000_000n, lane2.client)
+    expect(lane2.ranges.length).toBe(3)
+    expect(lane2.ranges.every(([, b]) => b <= FINALIZED)).toBe(true)
+    expect(d.ranges.every(([, b]) => b > FINALIZED)).toBe(true)
+  })
+
   test('a range within one slice never reads the finalized block', async () => {
     const c = chain({ logs: LOGS, finalized: FINALIZED })
     const cursor: HistoryCursor = { fromBlock: ORIGIN, through: SAFE - 1_000n, hash: c.hashOf(SAFE - 1_000n), ids: new Set(['1', '2']), events: [], backfill: null }

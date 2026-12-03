@@ -105,9 +105,10 @@ export type ObserveInput = {
   /** otto/mamoru#461: the history cursor's lean reads (`HistoryLean`); absent: as before. */
   historyLean?: HistoryLean
   /**
-   * otto/mamoru#461 (step 1): the client the position history is read with (its log reads and their block checks). The
-   * operator points it at its proxy's history lane, where a wide finalized range HyperSync cannot serve now is refused
-   * as queued (HISTORY_QUEUED) instead of paged through the keyed providers. Absent: `client`, as before.
+   * otto/mamoru#461 (step 1): the client the history cursor reads its ranges at or below the finalized block with (the
+   * operator's proxy history lane, which serves only those: a wide one HyperSync cannot serve now is queued, never paged
+   * at once through the keyed providers). Every other history read (above finalized, or the finalized block not known)
+   * goes through `client`, as before. Absent: `client` for all of them.
    */
   historyClient?: PublicClient
   /**
@@ -351,7 +352,6 @@ export async function observe(client: PublicClient, input: ObserveInput): Promis
       // `details` is the JSON-RPC error message (why the proxy rejected the range); viem's first line is generic.
       throw e instanceof ReasonError ? e : new ReasonError('OBS_RPC_UNAVAILABLE', `logs: ${(e as { details?: string }).details ?? e.message.split('\n')[0]}`)
     })
-  const hc = input.historyClient ?? client
   const pending = new Set((input.historyPending ?? []).map(String))
   const readIds = pending.size ? input.allowedTokenIds.filter((id) => !pending.has(String(id))) : input.allowedTokenIds
   // otto/mamoru#486: a deferrable history read that cannot be served now leaves every position on the conservative bound.
@@ -363,9 +363,9 @@ export async function observe(client: PublicClient, input: ObserveInput): Promis
       return null
     })
   const cursorRead = input.historyCursor
-    ? await deferrable(readPositionHistoryFrom(hc, input.historyCursor, readIds, input.historyFromBlock, blockNumber, safe.number, safe.hash, reg, input.catchUpBlocks, input.historyLean, input.historyFinalizedStep))
+    ? await deferrable(readPositionHistoryFrom(client, input.historyCursor, readIds, input.historyFromBlock, blockNumber, safe.number, safe.hash, reg, input.catchUpBlocks, input.historyLean, input.historyFinalizedStep, input.historyClient))
     : null
-  const history = cursorRead ? cursorRead.events : input.historyCursor ? [] : ((await deferrable(readPositionHistory(hc, readIds, input.historyFromBlock, blockNumber, reg))) ?? [])
+  const history = cursorRead ? cursorRead.events : input.historyCursor ? [] : ((await deferrable(readPositionHistory(client, readIds, input.historyFromBlock, blockNumber, reg))) ?? [])
   const owed = applyPrincipal(new Map(), history)
   const read = await readPositions(client, multicall3, acct, tokenIds, blockNumber, input, owed, pools)
   // The conservative bound: principal owed is at most what is collectable, so taking all of it as principal never counts
@@ -913,6 +913,8 @@ export async function readPositionHistoryFrom(
   lean?: HistoryLean,
   /** otto/mamoru#461 (step 1): the widest read at or below the finalized block (0: no limit); absent: `catchUpBlocks` slices there too. */
   finalStep?: bigint,
+  /** otto/mamoru#486 r3: the client of the slices that end at or below the finalized block (ObserveInput.historyClient); absent: `client`. */
+  finalClient?: PublicClient,
 ): Promise<{ events: ChainPositionEvent[]; next: HistoryCursor }> {
   const next: HistoryCursor = { ...cursor, ids: new Set(cursor.ids), events: [...cursor.events], backfill: cursor.backfill ?? null }
   const step = catchUpBlocks !== undefined && catchUpBlocks > 0n ? catchUpBlocks : undefined
@@ -926,22 +928,24 @@ export async function readPositionHistoryFrom(
   }
   // The last block of the next slice after `through`, never past `limit`: a finalized range in one read of up to
   // `finalStep` blocks when that is wider than a slice, a `catchUpBlocks` slice otherwise.
-  const sliceEnd = async (through: bigint, limit: bigint): Promise<bigint> => {
+  // `lane`: the slice ends at or below the finalized block, so it is read with `finalClient` (never one above it).
+  const sliceEnd = async (through: bigint, limit: bigint): Promise<{ to: bigint; lane: boolean }> => {
     const plain = through + step! < limit ? through + step! : limit
-    if (finalStep === undefined || limit - through <= step!) return plain
+    if (finalStep === undefined || limit - through <= step!) return { to: plain, lane: false }
     const f = await finalizedNow()
-    if (f === null) return plain
+    if (f === null) return { to: plain, lane: false }
     const cap = f < limit ? f : limit
     const wide = finalStep > 0n && through + finalStep < cap ? through + finalStep : cap
-    return wide > plain ? wide : plain
+    const to = wide > plain ? wide : plain
+    return { to, lane: to <= f }
   }
   // A slice [from, to] read whole: the hash of `to` is the same before the read and after it, and the block before
   // `from` still has the hash it was kept with (`prev`), so the slice joins the ones before it on one chain. Otherwise
   // the observation fails and nothing read in this call is kept (gate of #339: no events of a reorged-out branch kept
   // under a hash of the new one).
-  const slice = async (ids: readonly bigint[], from: bigint, to: bigint, prev: Hex | null): Promise<{ events: ChainPositionEvent[]; hash: Hex }> => {
+  const slice = async (ids: readonly bigint[], from: bigint, to: bigint, prev: Hex | null, lane = false): Promise<{ events: ChainPositionEvent[]; hash: Hex }> => {
     const before = (await client.getBlock({ blockNumber: to })).hash
-    const events = await historyEndingAt(client, ids, from, to, before, registry)
+    const events = await historyEndingAt(lane && finalClient ? finalClient : client, ids, from, to, before, registry, client)
     if (!events) throw new ReasonError('OBS_BLOCK_INCONSISTENT', `block ${to} changed hash during the history read`)
     if (prev !== null && (await client.getBlock({ blockNumber: from - 1n })).hash !== prev) throw new ReasonError('OBS_BLOCK_INCONSISTENT', `block ${from - 1n} changed hash during the history read`)
     return { events, hash: before }
@@ -1005,8 +1009,8 @@ export async function readPositionHistoryFrom(
     while (b.through < next.through) {
       next.backfill = b
       pause('backfill', b.through, next.through)
-      const to = await sliceEnd(b.through, next.through)
-      const r = await sliced(() => slice(fresh, b.through + 1n, to, b.hash))
+      const { to, lane } = await sliceEnd(b.through, next.through)
+      const r = await sliced(() => slice(fresh, b.through + 1n, to, b.hash, lane))
       // Its last slice ends at the cursor's block, which must still be the one the cursor holds.
       if (to === next.through && r.hash !== next.hash) throw new ReasonError('OBS_BLOCK_INCONSISTENT', `block ${to} changed hash during the history read`)
       b = { ids: b.ids, through: to, hash: r.hash, events: [...b.events, ...r.events] }
@@ -1026,8 +1030,8 @@ export async function readPositionHistoryFrom(
   const stable = safeBlock < toBlock ? safeBlock : toBlock
   while (step !== undefined && stable - next.through > step) {
     pause('cursor', next.through, stable)
-    const to = await sliceEnd(next.through, stable)
-    const r = await sliced(() => slice([...next.ids].map(BigInt), next.through + 1n, to, next.hash))
+    const { to, lane } = await sliceEnd(next.through, stable)
+    const r = await sliced(() => slice([...next.ids].map(BigInt), next.through + 1n, to, next.hash, lane))
     next.events.push(...r.events)
     next.through = to
     next.hash = r.hash
@@ -1091,9 +1095,9 @@ async function followIdle(client: PublicClient, next: HistoryCursor, fromBlock: 
  * reads from one provider is accepted only when an independent provider witnesses the hash of its last block,
  * so the logs and this block read cannot both come from one provider that is behind or on another fork.
  */
-async function historyEndingAt(client: PublicClient, tokenIds: readonly bigint[], fromBlock: bigint, toBlock: bigint, expected: Hex, registry: Registry = baseRegistry): Promise<ChainPositionEvent[] | null> {
+async function historyEndingAt(client: PublicClient, tokenIds: readonly bigint[], fromBlock: bigint, toBlock: bigint, expected: Hex, registry: Registry = baseRegistry, blocks: PublicClient = client): Promise<ChainPositionEvent[] | null> {
   const events = await readPositionHistory(client, tokenIds, fromBlock, toBlock, registry)
-  const after = (await client.getBlock({ blockNumber: toBlock })).hash
+  const after = (await blocks.getBlock({ blockNumber: toBlock })).hash
   return after === expected ? events : null
 }
 

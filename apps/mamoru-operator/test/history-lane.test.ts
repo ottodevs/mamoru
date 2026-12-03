@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import { createPublicClient, http } from 'viem'
 import { MinuteLimiter, type HyperSyncConfig } from '../src/hypersync.ts'
-import { HISTORY_QUEUED, HISTORY_QUEUED_CODE, historyLaneUrl, historyQueued, startRpcProxy } from '../src/rpc-proxy.ts'
+import { HISTORY_ABOVE_FINALIZED, HISTORY_ABOVE_FINALIZED_CODE, HISTORY_QUEUED, HISTORY_QUEUED_CODE, historyLaneUrl, historyQueued, startRpcProxy } from '../src/rpc-proxy.ts'
 
 const TOKEN = 'test-token-not-real'
 const HS = 'https://8453.hypersync.xyz'
@@ -18,7 +18,7 @@ const rpcLog = (block: number) => ({ address: ADDR, topics: [TOPIC], data: '0x',
 const LOGS = [1_000, 3_000, 8_500, 9_400]
 
 /** Providers with 1,000-block log pages (two pages: 2,000 blocks), finalized at 9,000, head 10,000; HyperSync refusing for rate or answering. */
-function world(o: { hyperUp?: boolean; page?: number; maxPages?: number; stuckTopic?: string; delayMs?: number } = {}) {
+function world(o: { hyperUp?: boolean; page?: number; maxPages?: number; stuckTopic?: string; delayMs?: number; finalized?: number } = {}) {
   const pages: { url: string; from: number; to: number }[] = []
   const hsBodies: any[] = []
   const fetch = async (url: string, init: RequestInit) => {
@@ -30,12 +30,12 @@ function world(o: { hyperUp?: boolean; page?: number; maxPages?: number; stuckTo
       const rows = LOGS.filter((b) => b >= body.from_block && b < body.to_block).map((b) => ({ ...rpcLog(b), block_number: b, block_hash: blockHash(b), transaction_hash: rpcLog(b).transactionHash, transaction_index: 0, log_index: 0, topic0: TOPIC }))
       const next = Math.min(body.to_block, body.from_block + (o.page ?? 1_000_000))
       const rows2 = rows.filter((l) => l.block_number < next)
-      return Response.json({ data: [{ logs: rows2 }], archive_height: 9_500, next_block: next })
+      return Response.json({ data: [{ logs: rows2 }], archive_height: o.finalized ?? 9_500, next_block: next })
     }
     const answer = (result: unknown) => Response.json({ jsonrpc: '2.0', id: body.id, result })
     if (body.method === 'eth_chainId') return answer('0x2105')
-    if (body.method === 'eth_blockNumber') return answer(hex(10_000))
-    if (body.method === 'eth_getBlockByNumber' && body.params[0] === 'finalized') return answer({ number: hex(9_000), hash: blockHash(9_000) })
+    if (body.method === 'eth_blockNumber') return answer(hex((o.finalized ?? 9_000) + 1_000))
+    if (body.method === 'eth_getBlockByNumber' && body.params[0] === 'finalized') return answer({ number: hex(o.finalized ?? 9_000), hash: blockHash(o.finalized ?? 9_000) })
     if (body.method === 'eth_getBlockByNumber') return answer({ number: body.params[0], hash: blockHash(Number(body.params[0])) })
     const [from, to] = [Number(body.params[0].fromBlock), Number(body.params[0].toBlock)]
     pages.push({ url, from, to })
@@ -100,10 +100,10 @@ describe('the history lane (otto/mamoru#461 step 1)', () => {
     const w = world()
     const proxy = proxyOf(w)
     try {
-      // 2,000 blocks at or below finalized, 1,000 above it.
-      const r = await getLogs(historyLaneUrl(`${proxy.url}c/engine`), 7_001, 10_000)
-      expect((r.result ?? []).map((l: any) => Number(l.blockNumber))).toEqual([8_500, 9_400])
-      expect(w.pages.length).toBe(3)
+      // 2,000 blocks, all at or below finalized.
+      const r = await getLogs(historyLaneUrl(`${proxy.url}c/engine`), 7_001, 9_000)
+      expect((r.result ?? []).map((l: any) => Number(l.blockNumber))).toEqual([8_500])
+      expect(w.pages.length).toBe(2)
     } finally {
       proxy.stop()
     }
@@ -265,6 +265,59 @@ describe('the history lane (otto/mamoru#461 step 1)', () => {
       }
       expect(done.size).toBe(ranges.length)
       for (const [i, blocks] of done) expect(blocks).toEqual([1_000, 3_000, 8_500].filter((b) => b >= ranges[i]!.from))
+    } finally {
+      proxy.stop()
+    }
+  }, 30_000)
+
+  // otto/mamoru#486 r3: the lane serves only ranges at or below the finalized block.
+  test('a lane range past the finalized block (finalized 9,000, to 13,000) is refused for good, no provider asked', async () => {
+    const w = world()
+    const proxy = proxyOf(w)
+    try {
+      const r = await getLogs(historyLaneUrl(`${proxy.url}c/engine`), 1_000, 13_000)
+      expect(r.error?.code).toBe(HISTORY_ABOVE_FINALIZED_CODE)
+      expect(r.error?.data?.reason).toBe(HISTORY_ABOVE_FINALIZED)
+      expect(historyQueued(r.error)).toBe(false)
+      expect(w.pages).toEqual([])
+      expect(w.hsBodies).toEqual([])
+      // The same range off the lane is served as before.
+      const plain = await getLogs(`${proxy.url}c/engine`, 8_000, 13_000)
+      expect((plain.result ?? []).map((l: any) => Number(l.blockNumber))).toEqual([8_500, 9_400])
+    } finally {
+      proxy.stop()
+    }
+  })
+
+  test('a finalized range whose escape needs 10 keyed pages completes across 3 requests within the budgets', async () => {
+    const w = world({ finalized: 20_000 })
+    const proxy = proxyOf(w, { stuckAttempts: 1, pagesPerHour: 20 })
+    try {
+      const url = historyLaneUrl(`${proxy.url}c/engine`)
+      const answers = [await getLogs(url, 1_000, 10_999), await getLogs(url, 1_000, 10_999), await getLogs(url, 1_000, 10_999)]
+      expect(answers.slice(0, 2).every((a) => historyQueued(a.error))).toBe(true)
+      expect((answers[2]!.result ?? []).map((l: any) => Number(l.blockNumber))).toEqual([1_000, 3_000, 8_500, 9_400])
+      // 4 + 4 + (2 and the one-page check): 11 keyed pages, never more than 4 in one request.
+      expect(w.pages.length).toBe(11)
+      expect(w.pages.slice(8).map((x) => [x.from, x.to])).toEqual([
+        [9_000, 9_999],
+        [10_000, 10_999],
+        [10_990, 10_999],
+      ])
+    } finally {
+      proxy.stop()
+    }
+  })
+
+  test('64 slots never deadlock: 70 stuck ranges each finish within a bounded number of requests', async () => {
+    const w = world()
+    const proxy = proxyOf(w, { stuckAttempts: 1, pagesPerHour: 100_000 })
+    try {
+      const url = historyLaneUrl(`${proxy.url}c/engine`)
+      const done = new Set<number>()
+      for (let round = 0; round < 4 && done.size < 70; round++)
+        for (let i = 0; i < 70; i++) if (!done.has(i) && (await getLogs(url, 1_000 + i, 6_999)).result) done.add(i)
+      expect(done.size).toBe(70)
     } finally {
       proxy.stop()
     }
