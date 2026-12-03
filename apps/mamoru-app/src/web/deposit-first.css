@@ -28,3 +28,26 @@
   .df-foot .tr-btn, .df-pointer .tr-btn { flex: 1 1 100%; }
   .df-pointer { padding: 16px; }
 }
+
+/* The example account (only on request): the top row's type, made-up amount, real rates and shares from Stats. */
+.ex-note { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; }
+.ex-note-t { flex: 1 1 22rem; min-width: 0; font-size: .875rem; line-height: 1.45; color: var(--color-ink); }
+.ex-note-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.ex-note-acts .tr-btn { flex: 0 0 auto; height: 40px; padding: 0 18px; }
+.ex { margin-bottom: 40px; }
+.ex-places { margin: 18px 0 0; padding: 0; list-style: none; border-top: 1px solid var(--color-wash); font-family: var(--font-mono); }
+.ex-places li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 18px; align-items: baseline; padding: 14px 0; border-bottom: 1px solid var(--color-wash); font-size: 14px; color: var(--color-ink); }
+.ex-k { font-family: var(--font-serif); font-size: 17px; }
+.ex-pct { color: var(--color-stone); }
+.ex-amt { min-width: 9.5rem; text-align: right; font-variant-numeric: tabular-nums; }
+.ex-sub { margin: 10px 0 0; font-size: .95rem; color: var(--color-ink); }
+.ex-src { margin: 18px 0 0; font-family: var(--font-mono); font-size: 11.5px; letter-spacing: .04em; color: var(--color-stone); }
+.ex-na { margin: 18px 0 0; font-family: var(--font-mono); color: var(--color-muted); }
+
+@media (max-width: 760px) {
+  .ex-note-acts { width: 100%; }
+  .ex-note-acts .tr-btn { flex: 1 1 auto; }
+  .ex-places li { grid-template-columns: minmax(0, 1fr) auto; }
+  .ex-amt { grid-column: 1 / -1; min-width: 0; text-align: left; }
+  .ex .tr-main > div + div { margin-top: 28px; }
+}

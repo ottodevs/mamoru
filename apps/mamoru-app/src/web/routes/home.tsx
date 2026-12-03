@@ -2,7 +2,7 @@ import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFli
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
-import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useBridgeOut, usePools, useSession, useVsIdle, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
+import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useBridgeOut, usePools, useSession, useStats, useVsIdle, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
 import { AssetPicker } from '../components/asset-picker.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
@@ -39,6 +39,7 @@ import { DepositDetails, hasMoney } from './add-money.tsx'
 import { fundsElsewhere, WrongNetwork } from '../components/other-chain-notice.tsx'
 import { DepositFirst, depositFirstCopy, EmptyPointer } from '../components/deposit-first.tsx'
 import { emptyAccount } from '../lib/empty-account.ts'
+import { ExampleAccount, exampleCopy, ExampleNotice } from '../components/example-account.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
 import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
 import { Fig, LiveSync, MaskText, PullToRefresh, reducedMotion, TweenPct, TweenUsd } from '../components/motion.tsx'
@@ -1750,6 +1751,11 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   const empty = depositFirstOn ? emptyAccount({ f, live: !liveDown && !past, price, otherChainsUsdc, ops: ops.isSuccess ? opList : null, elsewhere }) : null
   // Zero on the poll but the history not read yet: the loading look, never a flash of 0.00 before the deposit card.
   const emptyPending = depositFirstOn && !!f && !hasMoney(f) && !ops.isSuccess
+  // The example account, only on request and only while the account is empty: this tab's state, never stored, never
+  // sent; money arriving ends it. Its notice sits in the frame on every tab (#510) with the deposit and the way out.
+  const [exampleAsked, setExampleAsked] = useState(false)
+  const example = exampleAsked && !!empty
+  const exampleStats = useStats(example)
 
   // otto/mamoru#469 (spec section 5): engine notes that need no signature sit inside Working capital, under its status line.
   // Signature notices (Start, renewals, Leave Monad) are not among them: they are the "Needs your signature" band above
@@ -1822,7 +1828,7 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   const dots = { positions: moving, history: tab !== 'history' && historyDot(latestAt, seenAt) }
   const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain }
   // otto/mamoru#521: on the deposit-first Portfolio the card is the action; the header keeps its title only.
-  const head = <TabHead tab={tab} actions={tab === 'portfolio' && empty ? null : { onAdd: addMoney, onWithdraw: () => withdraw(), ...actionsOff }} />
+  const head = <TabHead tab={tab} actions={example || (tab === 'portfolio' && empty) ? null : { onAdd: addMoney, onWithdraw: () => withdraw(), ...actionsOff }} />
   const engineShown = plan?.line ?? (f ? (progressLine(f.progress) ?? engineLine(f)) : null)
   // No live read and no past one: said in the frame. Waiting for the first read: a placeholder in the tab.
   const noReading = !f && liveDown && !past ? <p className="err card">{homeCopy.noReading}</p> : null
@@ -1853,6 +1859,22 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
     </div>
   )
   const frameNotes: ReactNode[] = [
+    ...(example
+      ? [
+          note(
+            'example',
+            <ExampleNotice
+              addOff={actionsOff.addOff}
+              onAdd={() => {
+                setExampleAsked(false)
+                addMoney()
+              }}
+              onExit={() => setExampleAsked(false)}
+            />,
+            'example-note',
+          ),
+        ]
+      : []),
     ...(noReading ? [note('no-reading', noReading)] : []),
     ...(readingNotes ? [note('reading', readingNotes)] : []),
     ...(capNotes ? [note('cap', capNotes)] : []),
@@ -1922,6 +1944,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
       {tab === 'portfolio' ? (
         skeleton && !past ? (
           skeleton
+        ) : example ? (
+          <ExampleAccount stats={exampleStats.data} view="portfolio" />
         ) : empty && f ? (
           <DepositFirst
             kind={empty}
@@ -1930,6 +1954,10 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
             minUsdc={f.deployMinUsdc ? BigInt(f.deployMinUsdc) : null}
             active={f.active}
             onConfirmed={() => void qc.invalidateQueries({ queryKey: queryKeys.funding(accountKey) })}
+            onExample={() => {
+              setExampleAsked(true)
+              window.scrollTo({ top: 0 })
+            }}
           />
         ) : emptyPending ? (
           <TabSkeleton />
@@ -1958,6 +1986,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
         !f ? (
           // No live read: the frame says why; waiting for the first read, a placeholder.
           skeleton
+        ) : example ? (
+          <ExampleAccount stats={exampleStats.data} view="positions" />
         ) : empty ? (
           <EmptyPointer line={empty === 'never' ? depositFirstCopy.positionsNever : depositFirstCopy.positionsWithdrawn} testid="positions-empty" />
         ) : noPositions ? (
@@ -1972,8 +2002,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
       ) : null}
       {/* History stays mounted on every tab, hidden but on the other three, so its filter, its pages and what arrived
           while it was away (#235's glow) survive a tab switch. */}
-      {tab === 'history' && empty === 'never' ? <EmptyPointer line={depositFirstCopy.historyNever} testid="history-empty" /> : null}
-      <div className="tab-history" hidden={tab !== 'history' || empty === 'never'} data-testid="tab-history">
+      {tab === 'history' && (example || empty === 'never') ? <EmptyPointer line={example ? exampleCopy.history : depositFirstCopy.historyNever} testid="history-empty" /> : null}
+      <div className="tab-history" hidden={tab !== 'history' || example || empty === 'never'} data-testid="tab-history">
         <History ops={opList} onRetry={retry} loaded={ops.isSuccess} pending={ops.isPending} live={noPositions ? null : (plan?.id ?? null)} />
       </div>
       <SiteFooter />
