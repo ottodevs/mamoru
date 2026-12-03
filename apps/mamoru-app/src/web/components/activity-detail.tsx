@@ -6,6 +6,7 @@ import { opLine } from '../lib/ops.ts'
 import { isVault, pairLabel, vaultName } from '../lib/positions.ts'
 import { localTime } from '../lib/time.ts'
 import { useChain } from '../lib/chain.tsx'
+import { useMaskText } from '../lib/mask.ts'
 import { BasescanLink } from './ui.tsx'
 
 /**
@@ -59,12 +60,14 @@ export function Sheet({ open, onClose, kicker, title, children }: { open: boolea
   )
 }
 
-function Fact({ label, value, note }: { label: string; value: string; note?: string }) {
+/** `money`: the value is an amount of the owner's money, so it follows the masked total (otto/mamoru#486). */
+function Fact({ label, value, note, money = false }: { label: string; value: string; note?: string; money?: boolean }) {
+  const maskText = useMaskText()
   return (
     <div className="drawer-fact">
       <dt>{label}</dt>
       <dd>
-        {value}
+        {money ? maskText(value) : value}
         {note ? <span className="block font-serif text-[0.8rem] text-muted">{note}</span> : null}
       </dd>
     </div>
@@ -85,6 +88,7 @@ const STATE: Record<OpView['state'], string> = { proposed: 'Prepared', submitted
 
 /** A range move: why, what it cost, what the closed range earned, old → new range, and each transaction. */
 export function MoveDetail({ move }: { move: Move }) {
+  const maskText = useMaskText()
   const native = useChain().native
   const gas = gasOf(move.ops)
   const fees = feesOf(move.close)
@@ -96,8 +100,8 @@ export function MoveDetail({ move }: { move: Move }) {
       <p className="m-0 text-[1rem] leading-[1.55]">{moveReason(move.why)}</p>
       <dl className="drawer-facts">
         <Fact label="Status" value={state === 'done' ? 'Done' : state === 'stalled' ? 'Not reopened yet' : 'In progress'} note={state === 'stalled' ? 'The tokens are back in this account. Mamoru places them again on a later review.' : undefined} />
-        {gas ? <Fact label="Network fees" value={gasLabel(gas, native)} note={`${gas.count} transaction${gas.count === 1 ? '' : 's'}, paid from this account`} /> : <Fact label="Network fees" value="Not read yet" />}
-        {fees !== null ? <Fact label="Earned by the closed range" value={`${small(fees)} USDC`} note="Fees collected when it closed" /> : null}
+        {gas ? <Fact money label="Network fees" value={gasLabel(gas, native)} note={`${gas.count} transaction${gas.count === 1 ? '' : 's'}, paid from this account`} /> : <Fact label="Network fees" value="Not read yet" />}
+        {fees !== null ? <Fact money label="Earned by the closed range" value={`${small(fees)} USDC`} note="Fees collected when it closed" /> : null}
         {from ? <Fact label="Previous range" value={from} /> : null}
         {to ? <Fact label="New range" value={to} /> : null}
       </dl>
@@ -112,11 +116,11 @@ export function MoveDetail({ move }: { move: Move }) {
                   {i + 1}
                 </span>
                 <div className="grid gap-[0.15rem]">
-                  <span className={op.state === 'confirmed' ? undefined : 'text-stone'}>{stepLine(op, move.why)}</span>
+                  <span className={op.state === 'confirmed' ? undefined : 'text-stone'}>{maskText(stepLine(op, move.why))}</span>
                   <span className="text-[0.8rem] text-muted">
                     <time dateTime={op.updatedAt}>{localTime(op.updatedAt)}</time>
                     {op.state === 'confirmed' ? '' : ` · ${STATE[op.state]}`}
-                    {g ? ` · gas ${gasLabel(g, native)}` : ''}
+                    {g ? ` · gas ${maskText(gasLabel(g, native))}` : ''}
                   </span>
                 </div>
                 <TxLink op={op} />
@@ -152,8 +156,8 @@ export function OpDetail({ op }: { op: OpView }) {
         {/* otto/mamoru#472: a vault is not a pool; its name, never the default pair. */}
         {isVault(op.pool) ? <Fact label="Vault" value={vaultName(op.pool)} /> : op.pool ? <Fact label="Pool" value={pairLabel(op.pool)} /> : null}
         {range ? <Fact label="Range" value={range} /> : null}
-        {gas ? <Fact label="Network fees" value={gasLabel(gas, native)} /> : null}
-        {fees !== null && fees > 0n ? <Fact label="Fees collected" value={`${small(fees)} USDC`} /> : null}
+        {gas ? <Fact money label="Network fees" value={gasLabel(gas, native)} /> : null}
+        {fees !== null && fees > 0n ? <Fact money label="Fees collected" value={`${small(fees)} USDC`} /> : null}
       </dl>
       <div className="flex items-center justify-between gap-3 border-t border-wash pt-3">
         <span className="text-[0.85rem] text-muted">Transaction</span>
