@@ -17,7 +17,7 @@ ticket ─► branch + worktree ─► pull request ─► CI + independent revi
 | Review | CI green and an `APTO` verdict from a model that did not write the code | Reviewer | Verdict as a pull request comment |
 | `main` | Reviewed and merged. **Not yet released** | Coordinator | "Rebase and merge" |
 | `beta` | The sha of `main` now running on https://beta.mamoru.lol | Coordinator | `git push origin <sha>:beta`, then `bun run deploy:beta` |
-| Production | The sha that soaked on beta, on https://app.mamoru.lol | The release train with Otto's GO for that sha, or a coordinator with it | `bun run train --apply` / `bun run deploy:prod <sha>` |
+| Production | Thursday's frozen sha, on https://app.mamoru.lol | The release train in Friday's window; a coordinator only when the train asks | `bun run train --apply` / `bun run deploy:prod <sha>` |
 
 ## Branches
 
@@ -75,14 +75,27 @@ For a release by hand, a sha is ready for production when all of this is true an
 
 ## The release train (since 3 Dec 2026, otto/mamoru#515)
 
-Production needs Otto's GO for every release (his decision, 3 Dec 2026 evening). `bun run train` cuts beta and decides,
-from the written rules below, when what beta runs is **ready**; it then says once on #83 "ready for production … needs
-Otto's GO" and deploys nothing. With his GO recorded for that sha (`bun run train go <sha> --note "<what Otto said,
-where>"`), the next run promotes it as below. One release at a time, and `--apply` does it. `mamoru-release-tick.timer` (`ops/systemd/`) runs `bun run queue --apply`
-and then `bun run train --apply` every 10 minutes on the release machine; each claims the lease only when it is free,
-under a per-run name, and every action is written on #83.
+The week (Otto's decision, 3 Dec 2026, after that day's rollback; noema `2026-12-03-ciclo-de-release-semanal`):
 
-- **Ready**, and with a GO for that sha **promote**, what beta runs when:
+| Day | What happens |
+|---|---|
+| Monday | Sprint planning. Work starts. |
+| Monday–Thursday | Merges to `main` go to beta continuously. Otto, Brais and agents try beta and object to a piece that fails or regresses: `bun run train object <pr> --note "<what fails, where, who saw it>"`. |
+| Thursday | **Freeze.** Objected or unapproved pieces are reverted on `main`, beta is cut, and the coordinator freezes what beta runs: `bun run train freeze <sha> --note "<who, what was reverted>"`, holding the lease (`bun run coord claim`) from the reverts to the freeze so the train does not cut newer merges in between. That sha is Friday's candidate; beta holds it, so what merges later waits for next week unless a new freeze takes it. UI needs Otto's and Brais's OK on beta before the freeze. |
+| Friday | **Production**, automatic: the train ships the candidate between 10:00 and 17:00 (Europe/Madrid) by the rules below, with no GO per version. |
+
+Nothing else reaches production. No freeze, no release that week (`bun run train freeze --cancel --note "…"` drops a
+candidate). A GO for one change never ships the whole beta: a change that cannot wait for Friday is a hotfix (a bug
+that hurts users), on its own branch from what production runs, by hand (below).
+
+`bun run train` decides from these written rules and `--apply` does it. `mamoru-release-tick.timer` (`ops/systemd/`) runs `bun run queue --apply`
+and then `bun run train --apply` every 10 minutes on the release machine; each claims the lease only when it is free,
+under a per-run name, and every action is written on #83. Freezes, objections and GOs are recorded on the release
+machine (`~/.local/state/mamoru-app/{freeze,objections,go}.jsonl`) and each one is noted on #83.
+
+- **Promote** the candidate, inside Friday's window, when:
+  - beta runs the frozen sha, and no pull request in it has an open objection (withdraw one after its revert:
+    `bun run train object <pr> --withdraw --note "reverted in #…"`);
   - it has soaked without interruption (the release log, as below): **2 h** when every file since production is T1,
     **6 h** otherwise. No person tries it on beta any more, so the soak is longer;
   - the beta smoke test passes right before, and the beta Worker's failed invocations during the soak are no worse
@@ -99,18 +112,18 @@ under a per-run name, and every action is written on #83.
   the live version, then closes the queue and says so on #83. A run that stops between the deploy and the end of the
   watch leaves a marker (`~/.local/state/mamoru-app/train-watch.json`) that stops the train until a coordinator has
   checked production and removed it. Last it tags and publishes the release.
-- **GO needed** (`bun run train go <sha> --note "<what Otto said, where>" [--soak-hours=H]`, only when he said it):
+- **GO needed** (`bun run train go <sha> --note "<what Otto said, where>" [--soak-hours=H]`, only when he said it), for a step no rule decides; it never moves the release out of the window:
   a change under `contracts/`, the Worker config (`apps/mamoru-app/wrangler.*`), or a pull request labelled
-  `needs-go` (its author knows of a step someone does in production itself). A GO under 2 h of soak is a hotfix and
-  carries its note into the release log. D1 is shared by beta and production, so a migration is already live when its
+  `needs-go` (its author knows of a step someone does in production itself). A GO may ask a longer soak, never a
+  shorter one. D1 is shared by beta and production, so a migration is already live when its
   beta is cut (by a coordinator) and needs no GO of its own. A GO is recorded on the release machine; anyone with a
   shell there can write one, so `train go` is run only on Otto's word, quoted in the note.
-- **Cut beta** at main's tip when production runs what beta runs, main has app changes (the app, packages,
+- **Cut beta** at main's tip when no candidate is waiting, main has app changes (the app, packages,
   dependencies; not tests or docs), CI finished green on that sha, every commit belongs to a pull request merged into
   main, there is no D1 migration in it (D1 is shared, so a coordinator applies it), and every pull request has deploy
   notes that ask for nothing: `None`, or `None` followed only by the template's clauses (`no migration, no secret, no
   operator restart. App only.`) and, last, `Soak on beta: yes` or `no`. Anything else, what to try on beta included, is
-  read by a person: the train asks for a coordinator on #83 and the coordinator cuts that beta by hand, as below. A `hotfix` on main is cut at once, even over a release still soaking.
+  read by a person: the train asks for a coordinator on #83 and the coordinator cuts that beta by hand, as below.
 - **Stops** while the queue is closed (`bun run queue close`), and whenever the release log of the machine has no good
   production release to start from.
 
@@ -191,8 +204,11 @@ today a verdict informs the coordinator and nothing else.
 
 When the train asks for a coordinator, or in an incident.
 
-Needs Otto's GO for that sha, always (record it with `bun run train go`); the train's
+Only the frozen candidate, inside the week's rules, or a hotfix (a bug that hurts users, Otto told). The train's
 rules above hold for a release by hand too. Write it in the tracking thread.
+
+A hotfix goes on its own branch from what production runs, never as all of beta. `deploy:prod` only ships the tip of
+beta on `main` today, so until it can ship a hotfix branch a coordinator does it with Otto, step by step in the thread.
 
 1. `bun run deploy:prod <sha>`. The script holds the rules, and refuses if any is not met:
    - the sha is written in full, all 40 characters; a branch, a tag, `HEAD` or a short sha is refused,

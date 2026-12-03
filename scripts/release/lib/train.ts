@@ -2,29 +2,65 @@
 // reads (refs, the release log, the GO log, the pull requests in each batch, the queue state, the clock). Pure, so every
 // rule is tested without git, GitHub or wrangler.
 //
-// One release at a time, in order: beta runs a sha of main, it soaks, and when it is ready the train says so on #83;
-// production gets it only with Otto's GO for that sha (`train go`, Otto, 3 Dec 2026 evening: no production release
-// without his GO). The rules below decide readiness; needsGo names what he must look at in particular:
+// The weekly cycle (Otto, 3 Dec 2026, noema decision `2026-12-03-ciclo-de-release-semanal`):
+//   Monday–Thursday  merges to main are cut to beta continuously; people and agents try beta and object to a piece
+//                    (`train object <pr>`) when it fails or regresses.
+//   Thursday         freeze (`train freeze <sha>`, the sha beta runs): objected pieces are reverted on main first, and
+//                    the frozen sha is Friday's candidate. Beta holds it: nothing is cut until it ships or the freeze
+//                    is cancelled, so what merges after the freeze waits for next week unless a new freeze takes it.
+//   Friday           the train promotes the candidate inside PROD_WINDOW by the rules below, with no GO per version.
+// Nothing else reaches production: no candidate, no release. A hotfix (a bug that hurts users) is done by hand on its
+// own branch from what production runs (docs/process/releasing.md); a GO for one change never ships the whole beta.
+// The rules:
 //
 //   soak     T1 batch 2 h (the default since 22-oct-2026), T3 batch 6 h: without a person trying the change on beta
-//            the soak is longer. A GO may set another soak; under 2 h it is a hotfix and says why.
+//            the soak is longer. A GO may ask a longer soak, never a shorter one.
+//   objected a piece of the batch with an open objection stops it: revert it on main, cut beta, freeze again, withdraw.
 //   health   decided by the script, not here: beta smoke test passing now, and Worker errors on beta during the soak no
 //            worse than before it (lib/worker-errors.ts).
 //   GO       contracts, Worker config (bindings, vars, routes), or a pull request labelled `needs-go` (its author knows
 //            of a step a person does in production: a secret on prod, a manual check): a person says when. D1 is shared
 //            by beta and production, so a migration is already live when its beta is cut.
-//   cut      when production runs what beta runs and main has app changes, no D1 migration (D1 is shared: a person applies
-//            it), and every commit belongs to a pull request. Deploy notes that ask for anything are steps to do before beta (an operator redeploy, a migration): the coordinator cuts that beta. A hotfix on main cuts
-//            at once, even over a release still soaking.
+//   cut      when no candidate is waiting and main has app changes, no D1 migration (D1 is shared: a person applies it),
+//            and every commit belongs to a pull request. Deploy notes that ask for anything are steps to do before beta
+//            (an operator redeploy, a migration): the coordinator cuts that beta.
 //
 // A sha that failed in production (smoke test or watch, then rolled back) is never promoted again by the train.
 import { deployNotesNone } from './automerge.ts'
 import { soakVerdict } from './gate.ts'
-import { closedReason, priorityOf, type Closed } from './queue.ts'
+import { closedReason, type Closed } from './queue.ts'
 import type { ReleaseRecord } from './release-log.ts'
 import { tierOfAll, type Tier } from './risk-tier.ts'
 
 export const SOAK_HOURS: Record<Tier, number> = { 1: 2, 3: 6 }
+
+/** When the train may start a production deploy: Friday, 10:00 to 17:00 in Madrid, so the watch and anything after it
+ * happen while people are at work. `weekday` is 0 = Sunday … 6 = Saturday; hours are [from, to). */
+export type Window = { tz: string; weekday: number; fromHour: number; toHour: number }
+export const PROD_WINDOW: Window = { tz: 'Europe/Madrid', weekday: 5, fromHour: 10, toHour: 17 }
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+
+export function inWindow(now: Date, w: Window): boolean {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: w.tz, weekday: 'short', hour: '2-digit', hourCycle: 'h23' }).formatToParts(now)
+  const day = DAYS.indexOf(parts.find((p) => p.type === 'weekday')!.value)
+  const hour = Number(parts.find((p) => p.type === 'hour')!.value)
+  return day === w.weekday && hour >= w.fromHour && hour < w.toHour
+}
+export const windowText = (w: Window) => `${DAYS[w.weekday]} ${String(w.fromHour).padStart(2, '0')}:00–${String(w.toHour).padStart(2, '0')}:00 ${w.tz}`
+
+/** Thursday's freeze: `sha` is the Friday candidate (what beta ran when it was recorded). A record with `cancel` drops the
+ * pending candidate. The newest record wins. */
+export type FreezeRecord = { sha: string; at: string; note: string; cancel?: boolean }
+/** A piece of beta someone saw fail or regress. The newest record per pull request wins; `withdrawn` clears it (after its
+ * revert, or when it was a false alarm, said in the note). */
+export type Objection = { pr: number; at: string; note: string; withdrawn?: boolean }
+
+export function openObjections(objections: readonly Objection[]): Map<number, Objection> {
+  const last = new Map<number, Objection>()
+  for (const o of [...objections].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))) last.set(o.pr, o)
+  for (const [pr, o] of last) if (o.withdrawn) last.delete(pr)
+  return last
+}
 
 export type BatchPr = { number: number; labels: string[]; body: string }
 /** The commits of a range, with the pull requests merged into main that each one belongs to. `unmapped` lists the
@@ -47,16 +83,26 @@ export type TrainInput = {
   /** A production deploy the train started and did not see through its watch (a marker left by an interrupted run). */
   pendingWatch?: { sha: string; at: string }
   gos: readonly GoRecord[]
+  freezes: readonly FreezeRecord[]
+  objections: readonly Objection[]
+  /** PROD_WINDOW unless a test says otherwise. */
+  window?: Window
   /** CI finished green on main's sha (GitHub refuses the push to beta otherwise). */
   mainCiGreen: boolean
+}
+
+/** The candidate waiting for Friday: the newest freeze, unless it was cancelled or production already ran it. */
+export function candidate(freezes: readonly FreezeRecord[], records: readonly ReleaseRecord[]): FreezeRecord | undefined {
+  const f = [...freezes].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).at(-1)
+  if (!f || f.cancel) return undefined
+  // Production runs it: shipped. Rolled back after shipping, it is a candidate again, and decide() stops on it.
+  return f.sha === prodSha(records) ? undefined : f
 }
 
 export type Action =
   | { kind: 'wait'; reason: string }
   | { kind: 'coordinator'; reason: string }
-  | { kind: 'promote'; sha: string; minSoakHours: number; soakedHours: number; hotfix?: string; reason: string }
-  /** Soaked and healthy by the rules, waiting for Otto's GO for this sha. The train says so once and deploys nothing. */
-  | { kind: 'ready'; sha: string; soakedHours: number; reason: string }
+  | { kind: 'promote'; sha: string; minSoakHours: number; soakedHours: number; reason: string }
   | { kind: 'cut'; sha: string; reason: string }
 
 const short = (s: string) => s.slice(0, 7)
@@ -146,28 +192,34 @@ export function decide(input: TrainInput): Action {
     return { kind: 'coordinator', reason: `beta runs version ${input.live.beta ?? 'none'}, the release log's last beta deploy is ${betaRec ? `${betaRec.versionId} (${short(betaRec.sha)})` : 'none'}, origin/beta is ${short(beta)}: deploy beta again with \`bun run deploy:beta\`.` }
 
   const failedInProd = (sha: string) => records.some((r) => r.env === 'prod' && r.sha === sha && (!r.smokeOk || r.rolledBack))
-  // A hotfix on main with app changes goes ahead of a release still soaking; without app changes there is nothing to cut.
-  const hotfixNext = input.next.prs.some((p) => priorityOf(p.labels) === 'hotfix') && appChanges(input.next.files).length > 0
+  const window = input.window ?? PROD_WINDOW
+  const frozen = candidate(input.freezes, records)
 
-  // 1. Something on beta that production does not run yet: promote it when it is ready, unless a hotfix is waiting on main.
-  if (beta !== prod && !(hotfixNext && main !== beta)) {
+  // 1. A frozen candidate: beta holds it, and the train promotes it inside the window when nothing stops it. Every check
+  // but the window runs before Friday, so a problem reaches a coordinator on Thursday, not at the window.
+  if (frozen) {
     const shut = closedReason(input.closed)
     if (shut) return { kind: 'wait', reason: shut }
-    if (failedInProd(beta)) return { kind: 'coordinator', reason: `${short(beta)} failed in production and was rolled back: fix forward with a new pull request.` }
+    if (beta !== frozen.sha)
+      return { kind: 'coordinator', reason: `the candidate frozen at ${frozen.at.slice(0, 16)} is ${short(frozen.sha)} but beta runs ${short(beta)}: freeze what beta runs (\`bun run train freeze ${beta} --note "…"\`) or cancel the freeze.` }
+    if (failedInProd(beta)) return { kind: 'coordinator', reason: `${short(beta)} failed in production and was rolled back: fix forward, then freeze again.` }
+    const open = openObjections(input.objections)
+    const objected = input.ship.prs.filter((p) => open.has(p.number)).map((p) => `#${p.number} (${open.get(p.number)!.note})`)
+    if (objected.length > 0)
+      return { kind: 'coordinator', reason: `objected in the candidate ${short(beta)}: ${objected.join('; ')}. Revert each on main, cut beta, freeze again, then \`bun run train object <pr> --withdraw --note "reverted in #…"\`.` }
     const go = [...input.gos].reverse().find((g) => g.sha === beta)
     const manual = needsGo(input.ship)
     if (manual.length > 0 && !go) return { kind: 'coordinator', reason: `GO needed for ${short(beta)} (\`bun run train go ${beta} --note "…"\`): ${manual.join('; ')}` }
     const tier = tierOfAll(input.ship.files)
-    const minSoakHours = go?.soakHours ?? SOAK_HOURS[tier]
+    const minSoakHours = Math.max(SOAK_HOURS[tier], go?.soakHours ?? 0)
     const soak = soakVerdict(records, beta, input.now, { minHours: minSoakHours })
     // No hours means no soak at all (no record of beta running it, or its smoke test failed): a person looks.
     if (!soak.ok) return { kind: soak.hours === undefined ? 'coordinator' : 'wait', reason: soak.reason }
-    if (!go) return { kind: 'ready', sha: beta, soakedHours: soak.hours!, reason: `ready for production: T${tier}, soaked ${soak.hours!.toFixed(1)} h (asked ${minSoakHours} h); needs Otto's GO: \`bun run train go ${beta} --note "…"\`` }
-    const why = `GO ${go.at.slice(0, 16)}: ${go.note}`
-    return { kind: 'promote', sha: beta, minSoakHours, soakedHours: soak.hours!, reason: why, ...(minSoakHours < SOAK_HOURS[1] ? { hotfix: `GO: ${go?.note ?? ''}` } : {}) }
+    if (!inWindow(input.now, window)) return { kind: 'wait', reason: `candidate ${short(beta)} (frozen ${frozen.at.slice(0, 16)}) is ready; it ships in the window, ${windowText(window)}.` }
+    return { kind: 'promote', sha: beta, minSoakHours, soakedHours: soak.hours!, reason: `weekly release: T${tier}, frozen ${frozen.at.slice(0, 16)} (${frozen.note})${go ? `, GO ${go.at.slice(0, 16)}: ${go.note}` : ''}` }
   }
 
-  // 2. Production runs beta (or a hotfix on main goes ahead): cut the next beta from main.
+  // 2. No candidate waiting: beta follows main.
   if (main === beta) return { kind: 'wait', reason: 'nothing on main after beta.' }
   const app = appChanges(input.next.files)
   if (app.length === 0) return { kind: 'wait', reason: `main is ahead of beta with no app change (${input.next.files.length} files): nothing to release.` }
@@ -180,5 +232,5 @@ export function decide(input: TrainInput): Action {
   const notes = input.next.prs.filter((p) => !notesAskNothing(p.body)).map((p) => `#${p.number}`)
   if (notes.length > 0) return { kind: 'coordinator', reason: `deploy notes to do before beta, in their order: ${notes.join(' ')}. Then cut beta at ${short(main)} by hand.` }
   if (!input.mainCiGreen) return { kind: 'wait', reason: `CI has not finished green on ${short(main)}.` }
-  return { kind: 'cut', sha: main, reason: hotfixNext && beta !== prod ? `hotfix on main goes ahead of ${short(beta)}` : `${app.length} app files after ${short(beta)}` }
+  return { kind: 'cut', sha: main, reason: `${app.length} app files after ${short(beta)}` }
 }

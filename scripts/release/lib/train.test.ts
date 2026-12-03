@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'bun:test'
 import type { ReleaseRecord } from './release-log.ts'
-import { appChanges, decide, needsGo, notesAskNothing, prodSha, type TrainInput } from './train.ts'
+import { appChanges, candidate, decide, inWindow, needsGo, notesAskNothing, openObjections, PROD_WINDOW, prodSha, type TrainInput } from './train.ts'
 
 const sha = (c: string) => c.repeat(40)
 const P = sha('a') // production
 const B = sha('b') // beta
 const M = sha('c') // main
-const now = new Date('2026-12-03T12:00:00Z')
+const now = new Date('2026-12-03T12:00:00Z') // a Thursday
 const hoursAgo = (h: number) => new Date(now.getTime() - h * 3_600_000).toISOString()
 const rec = (env: 'prod' | 'beta', s: string, at: string, over: Partial<ReleaseRecord> = {}): ReleaseRecord => ({ env, sha: s, versionId: `v-${s[0]}`, previousVersionId: 'v-0', smokeOk: true, at, ...over })
 const none = (n: number, labels: string[] = []) => ({ number: n, labels, body: '## What\n\nx\n\n## Deploy notes\n\nNone\n' })
@@ -30,6 +30,11 @@ const base = (over: Partial<TrainInput> = {}): TrainInput => {
     ship: { files: ['apps/mamoru-app/src/api/stats/queries.ts'], prs: [none(1)], unmapped: [] },
     next: { files: [], prs: [], unmapped: [] },
     gos: [],
+    // Beta's sha frozen an hour ago, and a window open all of this Thursday: the promotion rules are tested apart from
+    // the calendar, which has its own tests.
+    freezes: [{ sha: B, at: hoursAgo(1), note: 'Thursday freeze' }],
+    objections: [],
+    window: { tz: 'UTC', weekday: 4, fromHour: 0, toHour: 24 },
     mainCiGreen: true,
     ...over,
   }
@@ -46,26 +51,51 @@ describe('prodSha', () => {
   })
 })
 
-describe('promotion by policy', () => {
-  it('a T1 batch is ready after 2 h of soak and goes only with a GO for its sha', () => {
+describe('promotion of the frozen candidate', () => {
+  it('a T1 batch goes after 2 h of soak, with no GO', () => {
     const ship = { files: ['docs/x.md'], prs: [none(1)], unmapped: [] }
-    const records = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(2.5))]
-    const r = decide(base({ ship, records }))
-    expect(r).toMatchObject({ kind: 'ready', sha: B })
-    expect(r.reason).toContain(`train go ${B}`)
-    const a = decide(base({ ship, records, gos: [{ sha: B, at: hoursAgo(0.1), note: 'Ot GO in chat 19:00' }] }))
+    const a = decide(base({ ship, records: [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(2.5))] }))
     expect(a).toMatchObject({ kind: 'promote', sha: B, minSoakHours: 2 })
-    expect(a.reason).toContain('Ot GO')
-    expect(decide(base({ ship, records, gos: [{ sha: M, at: hoursAgo(0.1), note: 'GO for another sha' }] })).kind).toBe('ready')
-  })
-  it('without any GO nothing is ever promoted', () => {
-    expect(decide(base()).kind).toBe('ready')
+    expect(a.reason).toContain('weekly release: T1')
   })
   it('a T3 batch waits 6 h', () => {
     const t3 = { files: ['apps/mamoru-operator/src/operator.ts', 'apps/mamoru-app/src/api/accounts/operator.ts'], prs: [none(1)], unmapped: [] }
     expect(decide(base({ ship: t3, records: [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(3))] }))).toMatchObject({ kind: 'wait' })
-    expect(decide(base({ ship: t3 }))).toMatchObject({ kind: 'ready' })
-    expect(decide(base({ ship: t3, gos: [{ sha: B, at: hoursAgo(0.1), note: 'Ot GO in chat' }] }))).toMatchObject({ kind: 'promote', minSoakHours: 6 })
+    expect(decide(base({ ship: t3 }))).toMatchObject({ kind: 'promote', minSoakHours: 6 })
+  })
+  it('without a freeze nothing is promoted: beta follows main', () => {
+    expect(decide(base({ freezes: [] })).kind).toBe('wait')
+    const app = { files: ['apps/mamoru-app/src/a.ts'], prs: [none(7)], unmapped: [] }
+    expect(decide(base({ freezes: [], next: app }))).toMatchObject({ kind: 'cut', sha: M })
+    expect(decide(base({ freezes: [{ sha: B, at: hoursAgo(2), note: 'x' }, { sha: '', at: hoursAgo(1), note: 'pulled', cancel: true }], next: app })).kind).toBe('cut')
+  })
+  it('outside the window the candidate waits; a GO does not move it', () => {
+    const shut = { tz: 'UTC', weekday: 5, fromHour: 10, toHour: 17 }
+    const a = decide(base({ window: shut }))
+    expect(a.kind).toBe('wait')
+    expect(a.reason).toContain('ships in the window')
+    expect(decide(base({ window: shut, gos: [{ sha: B, at: hoursAgo(0.1), note: 'Ot GO in chat' }] })).kind).toBe('wait')
+  })
+  it('the candidate holds beta: main is not cut over it, and beta moved under it goes to a coordinator', () => {
+    const app = { files: ['apps/mamoru-app/src/a.ts'], prs: [none(7)], unmapped: [] }
+    expect(decide(base({ window: { tz: 'UTC', weekday: 5, fromHour: 10, toHour: 17 }, next: app })).kind).toBe('wait')
+    const moved = decide(base({ freezes: [{ sha: M, at: hoursAgo(1), note: 'x' }] }))
+    expect(moved.kind).toBe('coordinator')
+    expect(moved.reason).toContain('freeze what beta runs')
+  })
+  it('once production runs the candidate, beta follows main again', () => {
+    const shipped = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(9)), rec('prod', B, hoursAgo(0.5))]
+    expect(candidate([{ sha: B, at: hoursAgo(1), note: 'x' }], shipped)).toBeUndefined()
+    expect(decide(base({ records: shipped, next: { files: ['apps/mamoru-app/src/a.ts'], prs: [none(7)], unmapped: [] } }))).toMatchObject({ kind: 'cut', sha: M })
+  })
+  it('an open objection on a piece of the batch stops it until withdrawn', () => {
+    const ship = { files: ['apps/mamoru-app/src/a.ts'], prs: [none(1), none(2)], unmapped: [] }
+    const objected = [{ pr: 2, at: hoursAgo(0.5), note: 'balance wrong on /home, Brais' }]
+    const a = decide(base({ ship, objections: objected }))
+    expect(a.kind).toBe('coordinator')
+    expect(a.reason).toContain('#2 (balance wrong')
+    expect(decide(base({ ship, objections: [...objected, { pr: 2, at: hoursAgo(0.2), note: 'reverted in #9', withdrawn: true }] })).kind).toBe('promote')
+    expect(decide(base({ ship, objections: [{ pr: 99, at: hoursAgo(0.5), note: 'not in this batch' }] })).kind).toBe('promote')
   })
   it('contracts, Worker config and a needs-go label need a GO; a D1 migration (shared with beta) and deploy notes do not', () => {
     expect(needsGo({ files: ['migrations/d1/0042_x.sql'], prs: [notes(2, 'D1 migration 0042 before the Worker.')], unmapped: [] })).toEqual([])
@@ -77,13 +107,12 @@ describe('promotion by policy', () => {
     expect(a.kind).toBe('coordinator')
     expect(a.reason).toContain(`train go ${B}`)
   })
-  it('with a GO it promotes, at the soak the GO names; under 2 h it is a hotfix', () => {
+  it('a GO may ask a longer soak, never a shorter one', () => {
     const ship = { files: ['apps/mamoru-app/wrangler.jsonc'], prs: [none(1)], unmapped: [] }
     const records = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(1))]
-    const a = decide(base({ ship, records, gos: [{ sha: B, at: hoursAgo(0.5), note: 'Ot GO in chat 12:00', soakHours: 0.5 }] }))
-    expect(a).toMatchObject({ kind: 'promote', minSoakHours: 0.5 })
-    expect('hotfix' in a && a.hotfix).toContain('Ot GO')
-    expect(decide(base({ ship, records, gos: [{ sha: M, at: hoursAgo(0.5), note: 'GO for another sha', soakHours: 0.5 }] })).kind).toBe('coordinator')
+    expect(decide(base({ ship, records, gos: [{ sha: B, at: hoursAgo(0.5), note: 'Ot GO in chat 12:00', soakHours: 0.5 }] })).kind).toBe('wait')
+    expect(decide(base({ ship, gos: [{ sha: B, at: hoursAgo(0.5), note: 'Ot GO in chat 12:00', soakHours: 12 }] })).kind).toBe('wait')
+    expect(decide(base({ ship, gos: [{ sha: B, at: hoursAgo(0.5), note: 'Ot GO in chat 12:00' }] }))).toMatchObject({ kind: 'promote', minSoakHours: 6 })
   })
   it('no soak at all (no record, or failed smoke on beta) goes to a coordinator, not a silent wait', () => {
     expect(decide(base({ records: [rec('prod', P, hoursAgo(30))] })).kind).toBe('coordinator')
@@ -93,12 +122,28 @@ describe('promotion by policy', () => {
     const records = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(9)), rec('prod', B, hoursAgo(3), { rolledBack: true })]
     expect(decide(base({ records }))).toMatchObject({ kind: 'coordinator' })
   })
-  it('a closed queue stops it, hotfix included', () => {
+  it('a closed queue stops it', () => {
     expect(decide(base({ closed: { reason: 'incident' } }))).toMatchObject({ kind: 'wait', reason: 'queue closed: incident' })
-    expect(decide(base({ closed: { reason: 'incident' }, ship: { files: ['docs/x.md'], prs: [none(1, ['hotfix'])], unmapped: [] } }))).toMatchObject({ kind: 'wait' })
   })
   it('no good production release on record: a coordinator', () => {
     expect(decide(base({ records: [rec('beta', B, hoursAgo(9))] })).kind).toBe('coordinator')
+  })
+})
+
+describe('the calendar', () => {
+  it('Friday 10:00–17:00 in Madrid, summer and winter time', () => {
+    expect(inWindow(new Date('2026-12-04T09:30:00Z'), PROD_WINDOW)).toBe(true) // 10:30 CET
+    expect(inWindow(new Date('2026-12-04T08:59:00Z'), PROD_WINDOW)).toBe(false) // 09:59 CET
+    expect(inWindow(new Date('2026-12-04T16:00:00Z'), PROD_WINDOW)).toBe(false) // 17:00 CET
+    expect(inWindow(new Date('2026-12-03T12:00:00Z'), PROD_WINDOW)).toBe(false) // Thursday
+    expect(inWindow(new Date('2026-07-03T08:30:00Z'), PROD_WINDOW)).toBe(true) // 10:30 CEST
+    expect(inWindow(new Date('2026-07-03T15:30:00Z'), PROD_WINDOW)).toBe(false) // 17:30 CEST
+  })
+  it('the newest freeze wins; the newest record per pull request decides its objection', () => {
+    const recs = [rec('prod', P, hoursAgo(30))]
+    expect(candidate([{ sha: B, at: hoursAgo(3), note: 'a' }, { sha: M, at: hoursAgo(1), note: 'b' }], recs)?.sha).toBe(M)
+    const open = openObjections([{ pr: 1, at: hoursAgo(1), note: 'x', withdrawn: true }, { pr: 1, at: hoursAgo(3), note: 'y' }, { pr: 2, at: hoursAgo(2), note: 'z' }])
+    expect([...open.keys()]).toEqual([2])
   })
 })
 
@@ -117,17 +162,6 @@ describe('cutting beta', () => {
     const a = decide(base({ records: settled, next: { files: app.files, prs: [none(7), notes(8, 'Operator redeploy first.')], unmapped: [] } }))
     expect(a).toMatchObject({ kind: 'coordinator' })
     expect(a.reason).toContain('#8')
-  })
-  it('a hotfix on main is cut at once, over a release still soaking', () => {
-    const soaking = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(1))]
-    expect(decide(base({ records: soaking, next: app })).kind).toBe('wait')
-    const a = decide(base({ records: soaking, next: { files: app.files, prs: [none(9, ['hotfix'])], unmapped: [] } }))
-    expect(a).toMatchObject({ kind: 'cut', sha: M })
-    expect(a.reason).toContain('hotfix')
-  })
-  it('a hotfix on main without app changes does not hold back the release on beta', () => {
-    const soaked = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(7))]
-    expect(decide(base({ records: soaked, next: { files: ['docs/x.md'], prs: [none(9, ['hotfix'])], unmapped: [] } })).kind).toBe('ready')
   })
   it('app changes: the app, packages, migrations and dependencies, not tests', () => {
     expect(appChanges(['apps/mamoru-app/src/a.ts', 'packages/domain/src/b.ts', 'migrations/d1/1.sql', 'bun.lock', 'packages/domain/test/c.test.ts', 'apps/mamoru-operator/src/x.ts', 'docs/y.md'])).toEqual([
@@ -178,7 +212,7 @@ describe('what the train refuses to guess', () => {
     expect(a.reason).toContain('D1 is shared')
   })
   it('the promotion carries how long beta has really soaked, for the error window', () => {
-    const a = decide(base({ gos: [{ sha: B, at: hoursAgo(0.1), note: 'Ot GO in chat' }] }))
+    const a = decide(base())
     expect(a.kind === 'promote' && a.soakedHours).toBeCloseTo(7, 1)
   })
 })
