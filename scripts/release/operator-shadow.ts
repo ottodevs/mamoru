@@ -76,6 +76,16 @@ const activeShadows = new Set(
     .map((l) => l.trim().split(/\s+/)[0]?.replace(/\.service$/, '') ?? '')
     .filter(Boolean),
 )
+// Shadow state (key copies) left by a run that died, even one killed before its unit existed: deleted before any
+// refusal below, so a retry that refuses still removes them (#482 review r2). Only dirs whose unit no longer runs.
+if (existsSync(shadowRoot)) {
+  for (const d of staleShadowDirs(readdirSync(shadowRoot), activeShadows)) {
+    const p = join(shadowRoot, d)
+    if (!shadowStateDirOk(p, shadowRoot)) continue
+    rmSync(p, { recursive: true, force: true })
+    console.log(`removed ${p} (left by a run whose shadow no longer runs)`)
+  }
+}
 const running = [...activeShadows].find((u) => u.startsWith(`mamoru-operator-shadow-${args.unit}-`) && !u.startsWith(`mamoru-operator-shadow-${args.unit}-monad`))
 if (running) refuse(`a shadow of ${args.unit} already runs: ${running}`)
 if (existsSync(names.worktree)) refuse(`${names.worktree} exists (a run that did not clean up?): git worktree unlock ${names.worktree} && git worktree remove ${names.worktree}`)
@@ -196,15 +206,6 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const)
     cleanUp()
     process.exit(130)
   })
-// Shadow state left by a run that died (its unit no longer runs): deleted before anything else.
-if (existsSync(shadowRoot)) {
-  for (const d of staleShadowDirs(readdirSync(shadowRoot), activeShadows)) {
-    const p = join(shadowRoot, d)
-    if (!shadowStateDirOk(p, shadowRoot)) continue
-    rmSync(p, { recursive: true, force: true })
-    console.log(`removed ${p} (left by a run whose shadow no longer runs)`)
-  }
-}
 try {
   await $`git -C ${root} worktree add --detach --lock --reason ${`operator:shadow ${args.unit} ${args.sha.slice(0, 7)}`} ${names.worktree} ${args.sha}`.quiet()
   await $`bun install --frozen-lockfile`.cwd(names.worktree).quiet()
