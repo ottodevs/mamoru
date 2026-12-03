@@ -1749,8 +1749,10 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   const route = bridgeOut.data?.route ?? null
   // Fail closed: a read not answered yet or failed is not "nothing there". The move from Ethereum answers 404 where the
   // operator has no Ethereum route at all, which is the one failure that means none.
-  const otherUnknown = otherChains.data === undefined
-  const bridgeUnknown = bridgeOut.data === undefined && !(bridgeOut.error instanceof ApiRequestError && bridgeOut.error.status === 404)
+  // The last poll failing counts even with an older answer kept beside it (TanStack keeps `data` next to the error).
+  const otherUnknown = otherChains.data === undefined || otherChains.isError
+  const bridgeNone = bridgeOut.error instanceof ApiRequestError && bridgeOut.error.status === 404
+  const bridgeUnknown = !bridgeNone && (bridgeOut.data === undefined || bridgeOut.isError)
   const elsewhere = !!otherKey && (otherUnknown || bridgeUnknown || fundsElsewhere(otherChains.data).length > 0 || (route !== null && ['sending', 'deposited', 'unconfirmed', 'expired'].includes(route.state)))
   const empty = depositFirstOn ? emptyAccount({ f, live: !liveDown && !past, price, otherChainsUsdc, ops: ops.isSuccess ? opList : null, elsewhere }) : null
   // Zero on the poll but the history not read yet: the loading look, never a flash of 0.00 before the deposit card.
