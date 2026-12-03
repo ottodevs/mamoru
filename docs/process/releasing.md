@@ -114,6 +114,12 @@ under a per-run name, and every action is written on #83.
 
 `bun run train` without `--apply` prints the state and what it would do. The sections below are the same steps by hand.
 
+## Delivery metrics (since 3 Dec 2026, otto/mamoru#522)
+
+`bun run metrics [--days=14] [--json]` measures each stage of every pull request merged in the window: opened → first verdict, first verdict → last APTO, last APTO → merge, merge → beta, merge → production, merge → the operator running it, and opened → live. It prints p50, p90 and max per stage with the three slowest pull requests, then lists what is merged but not live yet and what it waits for. The sources are GitHub (pull requests and their verdict comments), the release log and the operator deploy log on the release host.
+
+A stage is measured only when its record exists. A review that is not posted as a verdict comment is a review the metrics cannot see; `bun run verdict` posts one in the format they read. Whether a change needs production or an operator redeploy comes from the files it touches and the workspace packages each deployable depends on.
+
 ## Releasing to production by hand
 
 When the train asks for a coordinator, or in an incident.
