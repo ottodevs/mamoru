@@ -141,16 +141,19 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
     const record = (t: Awaited<ReturnType<typeof world>>, owners: string[] | null) =>
       t.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, owners_json, updated_at) VALUES (?, ?, 'wallet', 'x', ?, 'x')").run(t.base().account_key, B1, owners ? JSON.stringify(owners) : null)
     const status = async (t: Awaited<ReturnType<typeof world>>) => (await t.call('/ethereum-sibling/prepare', { method: 'POST', body: '{}' })).status
-    // recorded [B1, signer]: adding B1 passes; adding another, or nothing at all where the set says B1, is refused
-    for (const [adds, want] of [[[B1], 200], [[B2], 502], [[B1, B2], 502]] as const) {
+    // recorded [B1, signer]: adding B1 passes; adding another, more, or nothing where the set says B1, is refused
+    for (const [adds, want] of [[[B1], 200], [[B2], 502], [[B1, B2], 502], [[], 502]] as const) {
       const t = await world(withAdds([...adds]))
       record(t, [B1, ...(JSON.parse(t.base().owners_json) as string[])])
       expect(await status(t)).toBe(want)
     }
     // two backups recorded [B2, B1, signer]: added B1 then B2
-    const two = await world(withAdds([B1, B2]))
-    record(two, [B2, B1, ...(JSON.parse(two.base().owners_json) as string[])])
-    expect(await status(two)).toBe(200)
+    // two backups recorded [B2, B1, signer]: B1 then B2 passes; a subset, or the wrong order, is refused (review r1)
+    for (const [adds, want] of [[[B1, B2], 200], [[B2], 502], [[B1], 502], [[B2, B1], 502], [[], 502]] as const) {
+      const two = await world(withAdds([...adds]))
+      record(two, [B2, B1, ...(JSON.parse(two.base().owners_json) as string[])])
+      expect(await status(two)).toBe(want)
+    }
     // no owner set recorded (or not confirmed yet): no owner added
     for (const owners of ['none', null] as const) {
       const t = await world(withAdds([B1]))

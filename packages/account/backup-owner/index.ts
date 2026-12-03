@@ -319,18 +319,6 @@ export function ownerAddsFor(target: readonly Address[], current: readonly Addre
   return target.slice(0, extra).map((o) => getAddress(o) as Address).reverse()
 }
 
-/**
- * otto/mamoru#508: whether `adds` (call order) only brings some Safe to `target`: the adds are `target`'s leading owners,
- * last-first, and what is left of `target` after them ends with `created` (the owners every Safe of the account starts
- * with). What a checker that does not read the Safe itself can hold an Ethereum sibling's owner adds to.
- */
-export function addsReach(target: readonly Address[], created: readonly Address[], adds: readonly Address[]): boolean {
-  const lead = [...adds].reverse()
-  if (lead.length > target.length || !same(target.slice(0, lead.length), lead)) return false
-  const rest = target.slice(lead.length)
-  return rest.length >= created.length && same(rest.slice(rest.length - created.length), created)
-}
-
 /** Same owners in the same order (Safe `getOwners` order). */
 export function sameOwners(a: readonly Address[], b: readonly Address[]): boolean {
   return same(a, b)

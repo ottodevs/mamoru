@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono'
 import type { AccountContext, Address, MigrateV4Input, MonadSellInput, RemoteSpec, ReturnHomeInput, StopInput } from '@mamoru/domain'
 import { buildMigrateV4 } from '@mamoru/account/one-auth'
-import { addsReach } from '@mamoru/account/backup-owner'
+import { ownerAddsFor } from '@mamoru/account/backup-owner'
 import { buildMonadSell, buildReturnHome, monadSellDeadlineMismatch, monadSellLines, monadSellPrice, RETURN_HOME_WMON_DUST, returnHomeLines, summaryMismatch } from '@mamoru/account/return-home'
 import { buildStop, parseRefundPolicy, quoteFloorMismatch, refundMismatch, stopQuotes, stopSummaryMismatch, uncoveredSessions } from '@mamoru/account/stop'
 import { registryFor, type Registry } from '@mamoru/registry'
@@ -166,8 +166,8 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const sleeve = BigInt(input.home) !== 0n && !sibling && row.chain_id === BASE
       ? await c.env.DB.prepare('SELECT * FROM accounts WHERE user_id = ? AND chain_id = ?').bind(row.user_id, input.chainId).first<AccountRow>()
       : null
-    // otto/mamoru#508: a sibling adds only owners of the account's recorded owner set (a backup confirmed on its Safe on Base),
-    // in the order that leaves it with that set; with no set recorded, it adds none. Nothing else adds owners.
+    // otto/mamoru#508: a sibling adds exactly the owners that leave it with the account's recorded owner set (a backup
+    // confirmed on its Safe on Base), in that order; with no set recorded, it adds none. Nothing else adds owners.
     let ownerSet: Address[] | null = null
     if (sibling || input.addOwners?.length) {
       try {
@@ -184,8 +184,12 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       if (sibling) {
         // The account's own address on Ethereum, its home that same account on Base.
         if (input.chainId !== 1 || input.step !== 1 || input.safe.toLowerCase() !== me || input.home.toLowerCase() !== me || row.chain_id !== BASE) return 'sibling'
+        // Exactly the adds that bring a sibling holding the created owners to the whole recorded set (review r1: a subset
+        // would leave the sibling with other owners than the home). A sibling holding anything else is not offered.
         const created = ownersOf(row)
-        if (!addsReach(ownerSet ?? created, created, input.addOwners ?? [])) return 'owners'
+        const want = ownerAddsFor(ownerSet ?? created, created)
+        const got = input.addOwners ?? []
+        if (!want || want.length !== got.length || want.some((o, i) => o.toLowerCase() !== got[i]!.toLowerCase())) return 'owners'
       } else if (home && row.chain_id === BASE) {
         // Step 1 through the Base account: its own Safe on the other chain (the one its keys give, from its D1 row), whose
         // home is this account.
