@@ -120,6 +120,47 @@ under a per-run name, and every action is written on #83.
 
 A stage is measured only when its record exists. A review that is not posted as a verdict comment is a review the metrics cannot see; `bun run verdict` posts one in the format they read. Whether a change needs production or an operator redeploy comes from the files it touches and the workspace packages each deployable depends on.
 
+## Operator shadow runs (phase 1, otto/mamoru#523)
+
+Most merged pull requests need an operator redeploy, and only a coordinator may do one. A shadow run measures, before
+that, whether a build of `main` decides what the running operator decides:
+
+```sh
+bun run operator:shadow <40-char sha> [--unit mamoru-operator|mamoru-operator-monad] [--minutes 45] [--dry-run]
+```
+
+The sha must be a commit of `origin/main` signed by an allowed key, as for `operator:deploy`. The run takes no lease:
+it moves nothing live. It checks the sha out in its own detached worktree (`~/.local/share/mamoru-operator-shadow/<sha>`),
+copies the live unit's state dir into `~/.local/state/mamoru-operator-shadow/<unit>-<sha12>/` (only reading the live one,
+and only a copy no write changed while it was taken), and starts the build as the transient unit
+`mamoru-operator-shadow-<unit>-<sha7>` with `MAMORU_OPERATOR_SHADOW=1`, on port 8797 (Base) or 8798 (Monad), loopback
+only, with `RuntimeMaxSec` so systemd stops it even if the runner dies. One shadow per unit at a time. `--dry-run`
+prints the plan and stops.
+
+What a shadow does: it reads the chain, the engine settings and the peer operators, and its engines observe and decide
+on every review as the live ones do. What it never does: send or sign a transaction or a userOp (every relayer, the
+Ethereum bundler client and every RPC proxy refuse each on their own, and boot exits if a relayer lacks the refusal),
+fire or settle an owner op or an armed approval, run the bridge, return-home, reserve refill, remote provisioning or
+snapshot loops, answer a POST route, write the env file, or page anyone (`[alert]` becomes `[shadow-alert]`). It refuses
+to boot on a live state dir, a symlink into one, or port 8787/8788. The live operator only reads and writes what it
+always did, plus its decision log.
+
+Every operator, live or shadow, appends one JSON line per review that reached a decision to `decisions.log` in its
+state dir (`decisions.1.log` past 20 MB). The runner compares both logs over the window the shadow ran and writes the
+verdict to `~/.local/state/mamoru-operator/shadow/<unit>-<sha>.json` and one line on #83:
+
+- **agree**: at least 30 reviews made by both at the same account, chain and block, at least 99 % of them with the
+  same kind, reason and proposal, and every proposal that would have opened an op matched by one of the same kind and
+  pool on the other side within 90 s.
+- **diverge**: enough matched reviews, but under 99 % the same, or a proposal on one side only. `differing` and
+  `proposalOnlyLive` / `proposalOnlyShadow` in the verdict say where to look.
+- **insufficient**: under 30 matched reviews. The live operator must run a build with the decision log (from #523 on)
+  for any review to match.
+
+`shadowErrors` (engine reviews that threw or failed to observe) is reported, not weighed. The shadow's worktree and its
+state copy (which holds key copies) are removed at the end. Phase 2, a redeploy decided by the verdict, is not built:
+today a verdict informs the coordinator and nothing else.
+
 ## Releasing to production by hand
 
 When the train asks for a coordinator, or in an incident.
