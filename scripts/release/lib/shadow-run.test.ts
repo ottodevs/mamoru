@@ -25,13 +25,13 @@ test('shadowNames: its own unit, port, worktree and state, never a live one', ()
   const n = shadowNames({ sha: SHA, unit: 'mamoru-operator-monad', minutes: 45 }, '/h')
   expect(n).toEqual({
     unitName: 'mamoru-operator-shadow-mamoru-operator-monad-aaaaaaa',
-    port: 8798,
+    port: 18798,
     worktree: `/h/.local/share/mamoru-operator-shadow/${SHA}`,
     stateDir: '/h/.local/state/mamoru-operator-shadow/mamoru-operator-monad-aaaaaaaaaaaa',
     verdictFile: `/h/.local/state/mamoru-operator/shadow/mamoru-operator-monad-${SHA}.json`,
     runtimeMaxSec: 45 * 60 + 300,
   })
-  expect(shadowNames({ sha: SHA, unit: 'mamoru-operator', minutes: 5 }, '/h').port).toBe(8797)
+  expect(shadowNames({ sha: SHA, unit: 'mamoru-operator', minutes: 5 }, '/h').port).toBe(18797)
 })
 
 test('liveStateDirOf: the unit, then its env file, then the default', () => {
@@ -48,10 +48,10 @@ test('stateCopyable: no backups, logs (the live decision log among them), files 
 test('shadowEnv: the live unit environment, then the shadow overrides it cannot undo; write switches off, the live ones passed apart', () => {
   const e = shadowEnv(
     { MAMORU_LIVE: '1', MAMORU_CHAIN_WRITES: '143', PORT: '8787', MAMORU_OPERATOR_STATE_DIR: '/live', MAMORU_OPERATOR_SHADOW: '0' },
-    { envFile: '/e', liveStateDir: '/live', stateDir: '/shadow', port: 8797, home: '/h', path: '/bin', liveSwitches: { live: '1', chainWrites: '143' }, relayer: '0xabc' },
+    { envFile: '/e', liveStateDir: '/live', stateDir: '/shadow', port: 18797, home: '/h', path: '/bin', liveSwitches: { live: '1', chainWrites: '143' }, relayer: '0xabc' },
   )
   expect(e).toEqual({
-    PORT: '8797',
+    PORT: '18797',
     MAMORU_OPERATOR_STATE_DIR: '/shadow',
     MAMORU_OPERATOR_SHADOW: '1',
     MAMORU_OPERATOR_ENV: '/e',

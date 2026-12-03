@@ -2,7 +2,9 @@
 import { envFileValue } from './operator.ts'
 
 /** The live units a shadow may follow, and the port its shadow listens on (never a live one: shadow.ts LIVE_PORTS). */
-export const SHADOW_PORTS: Readonly<Record<string, number>> = { 'mamoru-operator': 8797, 'mamoru-operator-monad': 8798 }
+// 8797 and 8798 were taken by long-running services on the release machine (mamoru-d1-ro, mamoru-lol hook); the runner
+// also checks the port is free before it starts anything.
+export const SHADOW_PORTS: Readonly<Record<string, number>> = { 'mamoru-operator': 18797, 'mamoru-operator-monad': 18798 }
 export const DEFAULT_MINUTES = 45
 /**
  * The default run per unit. Monad reviews every 5 min: 45 min gives each engine about 8 pairs once the shadow's first

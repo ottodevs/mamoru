@@ -65,6 +65,12 @@ const hasShadowTs = Bun.spawnSync(['git', '-C', root, 'cat-file', '-e', `${args.
 const bootAt = Bun.spawnSync(['git', '-C', root, 'show', `${args.sha}:apps/mamoru-operator/src/boot.ts`], { stdout: 'pipe', stderr: 'ignore' })
 if (!shadowSupported(hasShadowTs, bootAt.exitCode === 0 ? bootAt.stdout.toString() : null)) refuse(`${args.sha.slice(0, 7)} has no shadow mode this runner can trust (shadow.ts and boot.ts SHADOW_BOOT_MARKER v2)`)
 const shadowRoot = `${HOME}/.local/state/mamoru-operator-shadow`
+// A port someone else listens on would fail the boot 180 s later, or worse answer /metrics for us: refuse at once.
+try {
+  Bun.listen({ hostname: '127.0.0.1', port: names.port, socket: { data() {} } }).stop(true)
+} catch {
+  refuse(`port ${names.port} on 127.0.0.1 is in use (ss -ltnp | grep :${names.port}): free it or change SHADOW_PORTS`)
+}
 if (!shadowStateDirOk(names.stateDir, shadowRoot)) refuse(`${names.stateDir} is not a shadow state dir under ${shadowRoot}`)
 const rmBin = Bun.which('rm') ?? refuse('no rm on PATH for the unit to delete its state dir')
 if (!/^\/[A-Za-z0-9/._-]+$/.test(rmBin)) refuse(`rm at ${rmBin}: not a plain absolute path`)
