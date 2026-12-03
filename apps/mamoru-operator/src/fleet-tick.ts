@@ -19,7 +19,7 @@
 import { formatBlock, type PublicClient, type RpcBlock } from 'viem'
 import { ReasonError, secondsToBlocks } from '@mamoru/domain'
 import type { Observation } from '@mamoru/decide'
-import { cloneDepositsCursor, cloneHistoryCursor, createDeployedChecker, observationDiff, observeFleet, stableJson, type ObservationAnchor, type ObserveInput } from '@mamoru/rpc'
+import { FLEET_OBSERVE_TIMEOUT_MS, cloneDepositsCursor, cloneHistoryCursor, createDeployedChecker, observationDiff, observeFleet, stableJson, type ObservationAnchor, type ObserveInput } from '@mamoru/rpc'
 import { FLEET_ANCHOR_METHOD } from './rpc-proxy.ts'
 
 export type FleetTickMode = 'off' | 'shadow' | 'on'
@@ -92,6 +92,8 @@ export type FleetTickConfig = {
   requestCount?: () => number
   now?: () => number
   log?: (line: string) => void
+  /** The whole fleet observation is given up after this long; default FLEET_OBSERVE_TIMEOUT_MS. */
+  observeTimeoutMs?: number
   setTimer?: (fn: () => void, ms: number) => unknown
   clearTimer?: (t: unknown) => void
 }
@@ -302,12 +304,18 @@ export class FleetTick {
       this.gathering = null
       const joined = [...g.joined]
       if (joined.length === 0) return
-      const fleet = await this.observe({ chainId: this.cfg.chainId, block: a, safe }, joined.map(([key, j]) => ({ key, input: j.input })))
+      // Gate r1: the fleet reads and moves copies of the engines' cursors; an engine's own are set from them only when it is
+      // served. A tick given up (or still reading after its timeout) can never touch what the engine then reads on its own.
+      const copies = new Map(joined.map(([key, j]) => [key, { ...j.input, ...(j.input.historyCursor ? { historyCursor: cloneHistoryCursor(j.input.historyCursor) } : {}), ...(j.input.depositsCursor ? { depositsCursor: cloneDepositsCursor(j.input.depositsCursor) } : {}) }]))
+      const fleet = await this.observe({ chainId: this.cfg.chainId, block: a, safe }, [...copies].map(([key, input]) => ({ key, input })))
       for (const [key, j] of joined) {
         const r = fleet?.get(key)
         if (!r) j.resolve(null)
         else if (r.ok) {
           this.stats.served++
+          const c = copies.get(key)!
+          if (j.input.historyCursor && c.historyCursor) Object.assign(j.input.historyCursor, c.historyCursor)
+          if (j.input.depositsCursor && c.depositsCursor) Object.assign(j.input.depositsCursor, c.depositsCursor)
           j.resolve(r.observation)
         }
         // The account's own reason (a log range not served, a stale view): its review reports it, as after its own observe.
@@ -358,7 +366,7 @@ export class FleetTick {
   private async observe(anchor: ObservationAnchor, accounts: { key: string; input: ObserveInput }[]) {
     if (accounts.length === 0) return null
     try {
-      const fleet = await observeFleet(this.cfg.client, anchor, accounts, { deployed: this.deployed })
+      const fleet = await observeFleet(this.cfg.client, anchor, accounts, { deployed: this.deployed, timeoutMs: this.cfg.observeTimeoutMs ?? FLEET_OBSERVE_TIMEOUT_MS })
       let ok = 0
       for (const r of fleet.results.values()) if (r.ok) ok++
       this.stats.observations += ok
