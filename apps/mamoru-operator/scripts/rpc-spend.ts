@@ -15,6 +15,11 @@ type Hour = { hourStart: number; data: Record<string, Record<string, Counters>> 
 type Usage = { ring: Hour[]; components?: { ring?: Hour[] }; budget?: Record<string, { start: number; units: number }> }
 
 const KEYED = new Set(['quiknode.pro', 'alchemy.com'])
+/** A provider label without the proxy's `#1`/`#2` suffix for several providers on one domain (rpc-proxy labelOf). */
+const domainOf = (label: string) => label.replace(/#\d+$/, '')
+const isKeyed = (label: string) => KEYED.has(domainOf(label))
+/** Every label of `domain` in one hour, suffixed or not, summed. */
+const ofDomain = (data: Hour['data'], domain: string) => Object.entries(data).filter(([p]) => domainOf(p) === domain).reduce((s, [, m]) => s + sum(m), 0)
 const QN_CREDITS_PER_REQUEST = 20
 const STATE: Record<string, string> = { base: 'mamoru-operator', monad: 'mamoru-operator-monad' }
 
@@ -43,18 +48,17 @@ for (const [name, dir] of Object.entries(STATE)) {
   console.log(`== ${name}`)
   console.log('hour     keyed     QN   ALC    pub hsync  QNcred  top keyed methods | top loops')
   for (const h of u.ring.slice(-hours)) {
-    const qn = sum(h.data['quiknode.pro'])
-    const al = sum(h.data['alchemy.com'])
+    const qn = ofDomain(h.data, 'quiknode.pro')
+    const al = ofDomain(h.data, 'alchemy.com')
     const hs = sum(h.data.hypersync)
-    const pub = Object.entries(h.data).filter(([p]) => !KEYED.has(p) && p !== 'hypersync').reduce((s, [, m]) => s + sum(m), 0)
+    const pub = Object.entries(h.data).filter(([p]) => !isKeyed(p) && p !== 'hypersync').reduce((s, [, m]) => s + sum(m), 0)
     const methods: Record<string, number> = {}
-    for (const p of KEYED) for (const [m, c] of Object.entries(h.data[p] ?? {})) methods[m] = (methods[m] ?? 0) + c.requests
+    for (const [p, ms] of Object.entries(h.data)) if (isKeyed(p)) for (const [m, c] of Object.entries(ms)) methods[m] = (methods[m] ?? 0) + c.requests
     const loops: Record<string, number> = {}
     for (const [k, m] of Object.entries(comps.get(h.hourStart) ?? {})) loops[k] = sum(m)
     const cols = [qn + al, qn, al, pub, hs, qn * QN_CREDITS_PER_REQUEST].map((n, i) => String(n).padStart([6, 6, 5, 6, 5, 7][i]!))
     console.log(`${hourLabel(h.hourStart)} ${cols.join(' ')}  ${top(methods, 4)} | ${top(loops, 5)}`)
   }
-  const qnBudget = u.budget?.['quiknode.pro']
-  if (qnBudget) console.log(`QuickNode units since ${hourLabel(qnBudget.start)}: ${qnBudget.units.toLocaleString('en')}`)
+  for (const [label, b] of Object.entries(u.budget ?? {})) if (domainOf(label) === 'quiknode.pro') console.log(`QuickNode (${label}) units since ${hourLabel(b.start)}: ${b.units.toLocaleString('en')}`)
   console.log()
 }
