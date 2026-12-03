@@ -107,8 +107,8 @@ under a per-run name, and every action is written on #83.
   dependencies; not tests or docs), CI finished green on that sha, every commit belongs to a pull request merged into
   main, there is no D1 migration in it (D1 is shared, so a coordinator applies it), and every pull request has deploy
   notes that ask for nothing: `None`, or `None` followed only by the template's clauses (`no migration, no secret, no
-  operator restart. App only.`) and a `Soak on beta: …` sentence that names no step. Anything else is a step before
-  beta: the train asks for a coordinator on #83 and the coordinator cuts that beta by hand, as below. A `hotfix` on main is cut at once, even over a release still soaking.
+  operator restart. App only.`) and, last, `Soak on beta: yes` or `no`. Anything else, what to try on beta included, is
+  read by a person: the train asks for a coordinator on #83 and the coordinator cuts that beta by hand, as below. A `hotfix` on main is cut at once, even over a release still soaking.
 - **Stops** while the queue is closed (`bun run queue close`), and whenever the release log of the machine has no good
   production release to start from.
 

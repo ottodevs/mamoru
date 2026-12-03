@@ -134,8 +134,8 @@ describe('notesAskNothing', () => {
   it('None, and None with the things not needed', () => {
     expect(notesAskNothing(b('None'))).toBe(true)
     expect(notesAskNothing(b('None: no migration, no secret, no operator restart.'))).toBe(true)
-    expect(notesAskNothing(b('None: no migration, no secret, no operator restart. App only. Soak on beta: yes. Try LOG OUT, then sign in again.'))).toBe(true)
-    expect(notesAskNothing(b('None. Soak on beta: yes, open a pool row and a vault row.'))).toBe(true)
+    expect(notesAskNothing(b('None: no migration, no secret, no operator restart. App only. Soak on beta: yes.'))).toBe(true)
+    expect(notesAskNothing(b('None. Soak on beta: no'))).toBe(true)
   })
   it('anything that still asks for a step', () => {
     expect(notesAskNothing(b('Operator redeploy, Base and Monad.'))).toBe(false)
@@ -176,7 +176,12 @@ describe('what the train refuses to guess', () => {
 describe('notesAskNothing is an allowlist', () => {
   const b = (t: string) => `## Deploy notes\n\n${t}\n`
   it('refuses steps the template does not name', () => {
-    for (const t of ['None. Run bun run backfill on prod after deploy.', 'None. Deploy contracts first.', 'None; apply 0042_x.sql by hand.', 'None. Rotate the KV key.', 'None: no migration. Soak on beta: yes, then run the backfill.'])
+    for (const t of [
+      'None. Soak on beta: yes.\n\nAfter the deploy, pause deposits in the admin panel until the indexer catches up.',
+      'None: no migration. Soak on beta: yes, then set FEE_BPS=30 in the dashboard.',
+      'None. Soak on beta: top up the relayer wallet first.',
+      'None. Soak on beta: yes. Try LOG OUT, then sign in again.',
+      'None. Run bun run backfill on prod after deploy.', 'None. Deploy contracts first.', 'None; apply 0042_x.sql by hand.', 'None. Rotate the KV key.', 'None: no migration. Soak on beta: yes, then run the backfill.'])
       expect(notesAskNothing(b(t))).toBe(false)
   })
 })

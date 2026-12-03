@@ -95,13 +95,11 @@ const NOTHING_CLAUSES: RegExp[] = [
   /^no operator (restart|redeploy)$/,
   /^app only$/,
 ]
-/** Words that make a sentence about trying the change on beta into a step someone has to do. */
-const STEP_WORDS = /\b(prod|production|run|apply|deploy|redeploy|restart|migrat\w*|secrets?|variables?|env|operator|backfill|rotate|contracts?|wrangler|kv|d1|order)\b/i
 
 /**
  * The deploy notes ask for nothing: exactly "None", or "None" followed only by the template's clauses ("no migration,
- * no secret, no operator restart. App only.") and a sentence on what to try on beta ("Soak on beta: yes, open a pool
- * row.") that names no step. An allowlist: anything else is a step, and a person cuts that beta.
+ * no secret, no operator restart. App only.") and at the end "Soak on beta: yes" or "no". An allowlist: anything else
+ * (what to try on beta included) is read by a person, who cuts that beta.
  */
 export function notesAskNothing(body: string): boolean {
   if (deployNotesNone(body)) return true
@@ -113,7 +111,8 @@ export function notesAskNothing(body: string): boolean {
   if (soak.length > 1) return false
   const clauses = before!.toLowerCase().split(/[.,;:\n]+/).map((c) => c.replace(/^(and|but)\s+/, '').trim()).filter(Boolean)
   if (!clauses.every((c) => NOTHING_CLAUSES.some((re) => re.test(c)))) return false
-  return soak.length === 0 || !STEP_WORDS.test(soak[0]!)
+  // The soak sentence in its fixed form only: free text after it (what to try, or a step dressed as one) goes to a person.
+  return soak.length === 0 || /^\s*:?\s*(yes|no)\.?\s*$/i.test(soak[0]!)
 }
 
 /** Why a batch needs Otto's GO before production; empty when the policy decides. */
