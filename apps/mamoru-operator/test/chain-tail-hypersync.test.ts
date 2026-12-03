@@ -389,8 +389,13 @@ describe('the tail on HyperSync', () => {
     tail.learn(toSafe, 1_001n)
     c.head = 1_021n
     await tail.tick()
-    ;(tail as any).o.transport = hyperSyncTailTransport({ url: HS, token: TOKEN, limiter: new MinuteLimiter(60), fetch: hyperSync(c, { page: 4n }).fetch })
+    const paged = hyperSync(c, { page: 4n })
+    ;(tail as any).o.transport = hyperSyncTailTransport({ url: HS, token: TOKEN, limiter: new MinuteLimiter(60), fetch: paged.fetch })
+    const before = tail.stats().inconsistent
     for (let i = 0; i < 6; i++) await tail.tick()
+    // Two reads retried, the third gives up; no backfill read after it.
+    expect(tail.stats().inconsistent - before).toBe(3)
+    expect(paged.queries.filter((q) => q.from_block === 1_001).length).toBe(3)
     // Given up: covered only from the block the tail first read it at, never the backfilled blocks.
     expect(tail.answer(toSafe, 1_001n, 1_021n)).toBe('filter')
     expect(tail.answer(toSafe, 1_022n, 1_022n)).not.toBe('filter')
