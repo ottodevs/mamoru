@@ -232,6 +232,8 @@ describe('a reverted activation stays unresolved while its Safe nonce is unspent
     // The spending block cannot be read: the op stays open, pass after pass.
     w.knobs.blockLogsDown = true
     old.scannedTo = '0'
+    // otto/mamoru#528: every block above the finalized one is paged as before.
+    w.knobs.finalized = 0n
     w.knobs.rangeScans.length = 0
     await quiet(() => w.op.reconcileOwner(acc))
     expect(w.knobs.rangeScans).toHaveLength(20)
@@ -241,6 +243,68 @@ describe('a reverted activation stays unresolved while its Safe nonce is unspent
     expect(w.knobs.rangeScans).toHaveLength(40)
     expect(w.knobs.rangeScans[20]).toEqual({ from: 40_001n, to: 42_000n })
     expect(old).toMatchObject({ state: 'failed', code: 'OWNER_TX_ERROR' })
+  })
+
+  test('otto/mamoru#528: everything up to the finalized block is one range read, then pages above it; the checkpoint resumes', async () => {
+    const { w, acc, old } = await revertedStart()
+    w.chain.nonce = 1n
+    w.knobs.nonceAt = (b) => (b >= 199_990n ? 1n : 0n)
+    w.knobs.blockHead = 200_000n
+    w.knobs.finalized = 195_000n
+    w.knobs.rangeLogsLag = true
+    w.knobs.blockLogsDown = true
+    old.scannedTo = '0'
+    w.knobs.rangeScans.length = 0
+    await quiet(() => w.op.reconcileOwner(acc))
+    // 1 request for blocks 1..195,000 (98 pages before), then 3 pages of 2,000 up to the head.
+    expect(w.knobs.rangeScans).toEqual([
+      { from: 1n, to: 195_000n },
+      { from: 195_001n, to: 197_000n },
+      { from: 197_001n, to: 199_000n },
+      { from: 199_001n, to: 200_000n },
+    ])
+    expect(old.scannedTo).toBe('200000')
+    w.knobs.blockHead = 201_000n
+    w.knobs.finalized = 196_000n
+    w.knobs.rangeScans.length = 0
+    await quiet(() => w.op.reconcileOwner(acc))
+    expect(w.knobs.rangeScans).toEqual([{ from: 200_001n, to: 201_000n }])
+    expect(old).toMatchObject({ state: 'failed', code: 'OWNER_TX_ERROR' })
+  })
+
+  test('otto/mamoru#528: a hit above the finalized block still waits until it is deep and canonical', async () => {
+    const { w, acc, old } = await revertedStart()
+    w.chain.nonce = 1n
+    w.knobs.safeLogs = [execLog(old.safeTxHash!, 'relay', 150n)]
+    w.knobs.finalized = 120n
+    w.knobs.rangeFiltered = true
+    w.knobs.rangeScans.length = 0
+    // Five blocks past it: not deep enough; the spending block is not readable either.
+    w.knobs.blockHead = 155n
+    w.knobs.blockLogsDown = true
+    w.knobs.nonceAt = (b) => (b >= 150n ? 1n : 0n)
+    await quiet(() => w.op.reconcileOwner(acc))
+    expect(old).toMatchObject({ state: 'failed', code: 'OWNER_TX_ERROR' })
+    // Found by the page above the finalized block, after the one read up to it.
+    expect(w.knobs.rangeScans.at(-1)!.from).toBe(121n)
+    expect(w.knobs.rangeScans.at(-2)!.to).toBe(120n)
+    w.knobs.blockHead = 170n
+    await quiet(() => w.op.reconcileOwner(acc))
+    expect(old).toMatchObject({ state: 'confirmed', code: 'EXEC_OK', block: 150 })
+  })
+
+  test('otto/mamoru#528: a finalized block that cannot be read sends no range request at all', async () => {
+    const { w, acc, old } = await revertedStart()
+    w.chain.nonce = 1n
+    w.knobs.nonceAt = (b) => (b >= 199_990n ? 1n : 0n)
+    w.knobs.blockHead = 200_000n
+    w.knobs.finalizedDown = true
+    w.knobs.blockLogsDown = true
+    old.scannedTo = '0'
+    w.knobs.rangeScans.length = 0
+    await quiet(() => w.op.reconcileOwner(acc))
+    expect(w.knobs.rangeScans).toHaveLength(0)
+    expect(old).toMatchObject({ state: 'failed', code: 'OWNER_TX_ERROR', scannedTo: '0' })
   })
 
   describe('one consistent, final view (reorgs)', () => {

@@ -95,6 +95,11 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
     forks: new Map<Hex, bigint>(),
     parents: new Map<bigint, Hex>(),
     rangeScans: [] as { from: bigint; to: bigint }[],
+    /** otto/mamoru#528: the finalized block `getBlock({ blockTag: 'finalized' })` answers (null: the head), or a throw. */
+    finalized: null as bigint | null,
+    finalizedDown: false,
+    /** otto/mamoru#528: a range search answers only the logs inside its range (default: every log, whatever the range). */
+    rangeFiltered: false,
     /**
      * otto/mamoru#155: every pool's slot0 tick and 30-minute TWAP tick (null: observe reverts), what QuoterV2 answers
      * (default: the input after the pool fee, the fair price at tick 0), the Safe's idle balance of non-USDC tokens by
@@ -142,7 +147,12 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
     getBlockNumber: async (a: { cacheTime?: number } = {}) => (a.cacheTime !== 0 && knobs.cachedHead !== null ? knobs.cachedHead : knobs.blockHead > 101n ? knobs.blockHead : 101n), // at least the block its receipts land in (101): #60 never reads grants below it
     // A block has a hash of its own; `blockHashes` is what a read of that height by number answers instead (another
     // node, behind or on another view, than the one that gave the head).
-    getBlock: async (a: { blockNumber?: bigint } = {}) => {
+    getBlock: async (a: { blockNumber?: bigint; blockTag?: string } = {}) => {
+      if (a.blockTag === 'finalized') {
+        if (knobs.finalizedDown) throw new Error('HTTP request failed. Status: 503')
+        const f = knobs.finalized ?? knobs.blockHead
+        return { number: f, hash: hashOf(f), parentHash: hashOf(f - 1n), timestamp: knobs.blockTime }
+      }
       const n = a.blockNumber ?? knobs.blockHead
       return { number: n, hash: (a.blockNumber !== undefined ? knobs.blockHashes.get(n) : undefined) ?? hashOf(n), parentHash: knobs.parents.get(n) ?? hashOf(n - 1n), timestamp: knobs.blockTime }
     },
@@ -165,7 +175,8 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
       }
       const r = a as { fromBlock?: bigint; toBlock?: bigint }
       knobs.rangeScans.push({ from: r.fromBlock ?? 0n, to: r.toBlock ?? 0n })
-      return knobs.rangeLogsLag ? [] : knobs.safeLogs.map((l) => ({ blockHash: hashOf(l.blockNumber), ...l }))
+      const inRange = (l: { blockNumber: bigint }) => !knobs.rangeFiltered || (l.blockNumber >= (r.fromBlock ?? 0n) && l.blockNumber <= (r.toBlock ?? 0n))
+      return knobs.rangeLogsLag ? [] : knobs.safeLogs.filter(inRange).map((l) => ({ blockHash: hashOf(l.blockNumber), ...l }))
     },
     getCode: async () => (chain.deployed ? '0x01' : undefined),
     getBalance: async ({ address: at }: { address: string }) => (at.toLowerCase() === RELAYER.toLowerCase() ? knobs.relayerWei : at.toLowerCase() === SAFE.toLowerCase() ? chain.safeEth : 0n),
