@@ -1,0 +1,99 @@
+// otto/mamoru#523: the pure rules of a shadow run (operator-shadow.ts), kept apart from the shell work so they can be tested.
+import { envFileValue } from './operator.ts'
+
+/** The live units a shadow may follow, and the port its shadow listens on (never a live one: shadow.ts LIVE_PORTS). */
+export const SHADOW_PORTS: Readonly<Record<string, number>> = { 'mamoru-operator': 8797, 'mamoru-operator-monad': 8798 }
+export const DEFAULT_MINUTES = 45
+/** Past the run itself, how long the transient unit may live before systemd stops it (boot, and a runner that died). */
+export const RUNTIME_SLACK_SEC = 300
+
+export interface ShadowArgs {
+  sha: string
+  unit: string
+  minutes: number
+  dryRun: boolean
+}
+
+/** `<40-char sha> [--unit mamoru-operator|mamoru-operator-monad] [--minutes 45] [--dry-run]`, or why not. */
+export function parseShadowArgs(argv: readonly string[]): ShadowArgs | string {
+  const value = (flag: string): string | undefined | null => {
+    const i = argv.indexOf(flag)
+    if (i < 0) return undefined
+    const v = argv[i + 1]
+    return v && !v.startsWith('-') ? v : null
+  }
+  const shas = argv.filter((a) => /^[0-9a-f]{7,40}$/i.test(a))
+  if (shas.length !== 1) return 'name exactly one commit'
+  const sha = shas[0]!
+  if (!/^[0-9a-f]{40}$/.test(sha)) return 'the sha is written in full, all 40 characters, lowercase'
+  const unit = value('--unit')
+  if (unit === null) return '--unit needs a unit name (mamoru-operator or mamoru-operator-monad)'
+  if (unit !== undefined && !(unit in SHADOW_PORTS)) return `--unit ${unit}: a shadow follows mamoru-operator or mamoru-operator-monad only`
+  const m = value('--minutes')
+  if (m === null || (m !== undefined && !/^[1-9][0-9]*$/.test(m))) return '--minutes needs a whole number of minutes'
+  const minutes = m === undefined ? DEFAULT_MINUTES : Number(m)
+  if (minutes < 5 || minutes > 240) return '--minutes is 5 to 240'
+  const known = new Set(['--unit', '--minutes', '--dry-run', sha, ...(unit ? [unit] : []), ...(m ? [m] : [])])
+  const stray = argv.find((a) => !known.has(a))
+  if (stray !== undefined) return `unknown argument ${stray}`
+  return { sha, unit: unit ?? 'mamoru-operator', minutes, dryRun: argv.includes('--dry-run') }
+}
+
+export interface ShadowNames {
+  /** The transient systemd unit the shadow runs as. */
+  unitName: string
+  port: number
+  /** Its own detached worktree of the sha. */
+  worktree: string
+  /** Its own state dir, seeded from a copy of the live one. */
+  stateDir: string
+  /** Where the verdict is kept. */
+  verdictFile: string
+  runtimeMaxSec: number
+}
+
+export function shadowNames(a: Pick<ShadowArgs, 'sha' | 'unit' | 'minutes'>, home: string): ShadowNames {
+  return {
+    unitName: `mamoru-operator-shadow-${a.unit}-${a.sha.slice(0, 7)}`,
+    port: SHADOW_PORTS[a.unit]!,
+    worktree: `${home}/.local/share/mamoru-operator-shadow/${a.sha}`,
+    stateDir: `${home}/.local/state/mamoru-operator-shadow/${a.unit}-${a.sha.slice(0, 12)}`,
+    verdictFile: `${home}/.local/state/mamoru-operator/shadow/${a.unit}-${a.sha}.json`,
+    runtimeMaxSec: a.minutes * 60 + RUNTIME_SLACK_SEC,
+  }
+}
+
+/** The live unit's state dir as its main.ts resolves it: the unit's Environment=, then its env file, then the default. */
+export function liveStateDirOf(unitEnv: Record<string, string>, envFileText: string, home: string): string {
+  const d = unitEnv.MAMORU_OPERATOR_STATE_DIR ?? envFileValue(envFileText, 'MAMORU_OPERATOR_STATE_DIR') ?? `${home}/.local/state/mamoru-operator`
+  return d.replace(/^~(?=\/)/, home)
+}
+
+/**
+ * Files of the live state a shadow is seeded with, by path relative to the state dir: everything but backups, logs (the
+ * live decision log among them: a shadow's log must hold its own lines only), files being written (`*.tmp`) and the
+ * shadow verdicts kept under the Base state dir.
+ */
+export function stateCopyable(rel: string): boolean {
+  const name = rel.split('/').at(-1) ?? ''
+  if (rel === 'shadow' || rel.startsWith('shadow/')) return false
+  return !name.includes('.bak') && !name.endsWith('.log') && !name.endsWith('.tmp')
+}
+
+/**
+ * The shadow's environment, on top of what systemd gives every unit: the live unit's own Environment= entries (never a
+ * secret: those stay in the env file, which the shadow reads and never writes), then what makes it a shadow. The
+ * overrides come last, so nothing of the live unit's can undo them.
+ */
+export function shadowEnv(unitEnv: Record<string, string>, o: { envFile: string; liveStateDir: string; stateDir: string; port: number; home: string; path: string }): Record<string, string> {
+  return {
+    ...unitEnv,
+    HOME: o.home,
+    PATH: o.path,
+    MAMORU_OPERATOR_ENV: o.envFile,
+    MAMORU_OPERATOR_SHADOW: '1',
+    MAMORU_OPERATOR_STATE_DIR: o.stateDir,
+    MAMORU_OPERATOR_LIVE_STATE_DIR: o.liveStateDir,
+    PORT: String(o.port),
+  }
+}
