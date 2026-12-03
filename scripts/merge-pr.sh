@@ -64,6 +64,11 @@ flock -n 9 || { echo "another merge is running (lock $lock): wait for it, then r
 
 git -C "$root" fetch -q origin main "$head"
 old_head="$(git -C "$root" rev-parse "origin/$head")"
+# automerge (#506) passes the head its APTO was given on: a push after that check is not what was reviewed.
+if [ -n "${MAMORU_EXPECT_HEAD:-}" ] && [ "$old_head" != "$MAMORU_EXPECT_HEAD" ]; then
+  echo "refusing: PR #$pr head is $old_head, not the reviewed $MAMORU_EXPECT_HEAD" >&2
+  exit 1
+fi
 
 # A PR reviewed on an older main must not be rebased here onto a main that changed the same files since: the result
 # is code nobody reviewed (two reviewed PRs can still break each other). Rebase the branch yourself, get that rebase
