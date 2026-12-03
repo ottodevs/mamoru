@@ -188,9 +188,10 @@ function lastStats(): StatsView | undefined {
 }
 
 /** Spec 013: the public Stats. The API caches it for minutes; a slow poll is enough. */
-export function useStats() {
+export function useStats(enabled = true) {
   const api = useApi()
-  const q = useQuery({ queryKey: queryKeys.stats, queryFn: () => api.stats(), retry: 1, refetchInterval: 5 * 60_000, placeholderData: lastStats })
+  // otto/mamoru#521: `enabled` false until the example account is asked for, so Home does not read Stats for nothing.
+  const q = useQuery({ queryKey: queryKeys.stats, queryFn: () => api.stats(), enabled, retry: 1, refetchInterval: 5 * 60_000, placeholderData: lastStats })
   useEffect(() => {
     if (!q.data || q.isPlaceholderData) return
     try {

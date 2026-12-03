@@ -9,6 +9,8 @@ import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/emp
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
 import { emptyAccount, type EmptyInputs } from '../../src/web/lib/empty-account.ts'
 import { buildRouter } from '../../src/web/router.tsx'
+import { fixtureStats } from '../../src/web/fixtures/stats.ts'
+import { ExampleAccount, ExampleNotice } from '../../src/web/components/example-account.tsx'
 import { render } from './render.ts'
 
 // otto/mamoru#521: a signed-in account with nothing in it opens on the deposit, behind the /ops flag deposit_first_empty.
@@ -141,5 +143,34 @@ describe('the deposit-first screens', () => {
     const { html, text } = await renderTab('/', on, funding, [deposit, armed, withdrawal])
     expect(text).toContain('Needs your signature')
     expect(html.indexOf('Needs your signature')).toBeLessThan(html.indexOf('data-testid="deposit-first"'))
+  })
+})
+
+describe('the example account (only on request)', () => {
+  test('not shown by default: the deposit card only offers it', async () => {
+    const { html } = await renderTab('/', on, zero)
+    expect(html).toContain('data-testid="view-example"')
+    expect(html).not.toContain('data-testid="example-account"')
+    expect(html).not.toContain('data-testid="example-notice"')
+  })
+  test('made-up amount, real rates and shares from Stats, the amount scaled by each share', () => {
+    const { text } = render(<ExampleAccount stats={fixtureStats} view="portfolio" />)
+    expect(text).toContain('10,000.00 USDC')
+    expect(text).toContain(`${fixtureStats.snapshots.apr30d!.value.toFixed(1)}%`)
+    const first = fixtureStats.distributions.byPlace![0]!
+    expect(text).toContain(`${first.key} ${first.pct.toFixed(1)}% ${((10_000 * first.pct) / 100).toLocaleString('en-US', { minimumFractionDigits: 2 })} USDC`)
+    expect(text).toContain('The amount is made up.')
+  })
+  test('Stats not loaded: n/a, never a figure', () => {
+    const { text } = render(<ExampleAccount stats={undefined} view="portfolio" />)
+    expect(text).toContain('APR · 30-DAY AVG')
+    expect(text).not.toMatch(/\d+\.\d%/)
+    expect(text).toContain('n/a')
+  })
+  test('the notice: what it is, the deposit and the way out', () => {
+    const { html, text } = render(<ExampleNotice onAdd={() => {}} onExit={() => {}} />)
+    expect(text).toContain('This is an example account')
+    expect(html).toContain('data-testid="example-add"')
+    expect(html).toContain('data-testid="example-exit"')
   })
 })
