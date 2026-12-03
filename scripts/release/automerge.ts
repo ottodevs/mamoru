@@ -10,6 +10,7 @@ const owner = 'ottodevs'
 const as = 'timer-automerge'
 const root = join(import.meta.dir, '../..')
 const apply = process.argv.includes('--apply')
+const recheckAt = process.argv.indexOf('--recheck')
 
 function gh(args: string[]): string {
   const r = Bun.spawnSync(['gh', ...args], { stdout: 'pipe', stderr: 'pipe' })
@@ -41,6 +42,15 @@ function files(r: Raw): string[] {
 }
 
 const full = (r: Raw): Pr => ({ ...r, labels: r.labels.map((l) => l.name), files: files(r), comments: comments(r.number) })
+// --recheck <pr> <reviewed sha>: merge-pr.sh calls it right before pushing main. merge-pr.sh has rebased and pushed
+// the branch by then, so the head is judged as the sha that was reviewed; everything else is read fresh.
+if (recheckAt >= 0) {
+  const [n, reviewed] = [process.argv[recheckAt + 1], process.argv[recheckAt + 2]]
+  if (!n || !/^\d+$/.test(n) || !reviewed || !/^[0-9a-f]{40}$/.test(reviewed)) throw new Error('usage: automerge.ts --recheck <pr> <reviewed-sha>')
+  const why = blockers({ ...full(JSON.parse(gh(['pr', 'view', n, '-R', repo, '--json', fields])) as Raw), headRefOid: reviewed }, owner)
+  for (const w of why) console.error(`#${n}: ${w}`)
+  process.exit(why.length === 0 ? 0 : 1)
+}
 const prs: Pr[] = raw.sort((a, b) => a.number - b.number).map(full)
 // Read one pull request again right before its merge: a hold label, a push or a NO-GO since the listing counts.
 const fresh = (n: number): Pr => full(JSON.parse(gh(['pr', 'view', String(n), '-R', repo, '--json', fields])) as Raw)
@@ -75,7 +85,7 @@ try {
       continue
     }
     // merge-pr.sh refuses when the branch moved after this check (MAMORU_EXPECT_HEAD).
-    if (run(['scripts/merge-pr.sh', String(p.number)], { MAMORU_COORD_AS: as, MAMORU_EXPECT_HEAD: now.headRefOid }) !== 0) {
+    if (run(['scripts/merge-pr.sh', String(p.number)], { MAMORU_COORD_AS: as, MAMORU_EXPECT_HEAD: now.headRefOid, MAMORU_PREPUSH_CHECK: '1' }) !== 0) {
       failed++
       continue
     }
