@@ -569,4 +569,19 @@ describe('storing the view: two builds that read the same row (#518, review r1)'
     expect(row.built_ms).toBe(NOW.getTime())
     expect((JSON.parse(row.view_json) as StatsView).last?.apr30d).toEqual({ value: 30.1, dataAsOf: READ })
   })
+  test('the row cannot be read: it is not replaced blind (review r2)', async () => {
+    const db = platform(5)
+    const A: StatsView = { dataAsOf: READ, snapshots: { apr30d: { value: 30.1, dataAsOf: READ } }, distributions: {}, series: {} }
+    await storeStatsView(db, A, NOW.getTime() - 1000)
+    const prepare = db.prepare.bind(db)
+    db.prepare = ((sql: string) => {
+      if (sql.startsWith('SELECT view_json, built_ms')) throw new Error('D1 down')
+      return prepare(sql)
+    }) as typeof db.prepare
+    await storeStatsView(db, { ...A, snapshots: {} }, NOW.getTime())
+    db.prepare = prepare
+    const row = db.raw.query('SELECT view_json, built_ms FROM stats_view WHERE id = 1').get() as { view_json: string; built_ms: number }
+    expect(row.built_ms).toBe(NOW.getTime() - 1000)
+    expect((JSON.parse(row.view_json) as StatsView).snapshots.apr30d?.value).toBe(30.1)
+  })
 })
