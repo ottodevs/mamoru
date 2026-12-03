@@ -7016,9 +7016,11 @@ export class Operator {
       logs.push(...(page as typeof logs).filter((l) => l.topics[0] === EXECUTION_SUCCESS && l.transactionHash && l.topics[1]?.toLowerCase() === own))
     }
     // otto/mamoru#528: what an earlier pass proved empty at or below a finalized block (same Safe tx hash, a search
-    // that started no later than this one) is not read again.
+    // that started no later than this one) is not read again. The checkpoint only ever extends contiguously: the read
+    // starts right past it, even when that is before this search's own start (a gap left by the block estimate's
+    // drift is read, never skipped), so every block of [from, to] was read.
     const cp = op.ownerLogScan?.safeTxHash.toLowerCase() === own && BigInt(op.ownerLogScan.from) <= fromBlock ? op.ownerLogScan : undefined
-    let start = cp && BigInt(cp.to) + 1n > fromBlock ? BigInt(cp.to) + 1n : fromBlock
+    let start = cp ? BigInt(cp.to) + 1n : fromBlock
     if (start <= last) {
       // At or below the finalized block, one request (the proxy reads finalized history from HyperSync and spot-checks
       // it): no reorg reaches it, so an empty answer is kept as the checkpoint. If it cannot be read, nothing is paged

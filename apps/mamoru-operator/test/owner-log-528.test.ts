@@ -98,6 +98,44 @@ describe('otto/mamoru#528: owner tx search over finalized history', () => {
     expect(again.stop().ownerLogScan!.from).toBe(FROM.toString())
   })
 
+  test('estimate drift past the checkpoint: the gap is read in the same single read, an execution in it is found', async () => {
+    // An earlier search proved [FROM - 3,000, FROM - 2,001] empty; this one starts at FROM: 2,000 blocks never read between.
+    const w = setup()
+    w.stop().ownerLogScan = { safeTxHash: SAFE_TX, from: (FROM - 3_000n).toString(), to: (FROM - 2_001n).toString() }
+    w.chain.landed = FROM - 1_000n
+    expect(await w.find()).toMatchObject({ hash: TX, block: Number(FROM - 1_000n) })
+    expect(w.chain.ranges).toEqual([[FROM - 2_000n, HEAD - 4_500n]])
+    // Nothing there: the checkpoint extends contiguously, every block of it read.
+    const e = setup()
+    e.stop().ownerLogScan = { safeTxHash: SAFE_TX, from: (FROM - 3_000n).toString(), to: (FROM - 2_001n).toString() }
+    await e.find()
+    expect(e.chain.ranges[0]).toEqual([FROM - 2_000n, HEAD - 4_500n])
+    expect(e.stop().ownerLogScan).toEqual({ safeTxHash: SAFE_TX, from: (FROM - 3_000n).toString(), to: (HEAD - 4_500n).toString() })
+    // After a restart, the same: the read starts right past the checkpoint.
+    const r = setup(JSON.stringify(e.acc.ops))
+    r.chain.finalized = HEAD - 4_000n
+    await r.find()
+    expect(r.chain.ranges[0]).toEqual([HEAD - 4_500n + 1n, HEAD - 4_000n])
+    expect(r.stop().ownerLogScan!.from).toBe((FROM - 3_000n).toString())
+  })
+
+  test('the checkpoint is always fully read: across drifting passes its ranges are contiguous from its start', async () => {
+    const w = setup()
+    const reads: [bigint, bigint][] = []
+    for (const fin of [HEAD - 9_000n, HEAD - 7_000n, HEAD - 4_500n]) {
+      w.chain.finalized = fin
+      w.chain.ranges.length = 0
+      await w.find()
+      reads.push(w.chain.ranges[0]!)
+    }
+    let next = BigInt(w.stop().ownerLogScan!.from)
+    for (const [f, t] of reads) {
+      expect(f).toBe(next)
+      next = t + 1n
+    }
+    expect(BigInt(w.stop().ownerLogScan!.to)).toBe(next - 1n)
+  })
+
   test('a checkpoint of another Safe tx hash, or of a search that started later, is not used', async () => {
     for (const cp of [{ safeTxHash: `0x${'b2'.repeat(32)}`, from: FROM.toString(), to: (HEAD - 10_000n).toString() }, { safeTxHash: SAFE_TX, from: (FROM + 1n).toString(), to: (HEAD - 10_000n).toString() }]) {
       const w = setup()
