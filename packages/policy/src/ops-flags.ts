@@ -114,6 +114,16 @@ export const OPS_FLAGS = {
     label: 'Yield fee (10 % at withdrawal)',
     description: 'Withdrawals of accounts in scope pay Mamoru 10 % of the yield collected since 5 Nov 2026, to the relayer, shown in the approval (otto/mamoru#371). Scopable to accounts.',
   },
+  /**
+   * otto/mamoru#495, default off: a new account must prove a second method (recovery file or own wallet) before it is
+   * created, with owners [passkey signer, backup], so no deposit address is ever answered for a one-owner Safe. Scopable
+   * by environment, not by account (there is no account yet): scope `beta` turns it on for beta.mamoru.lol alone, `prod`
+   * for app.mamoru.lol, `*` for both. Existing accounts are not affected. Keep it off until the onboarding screen ships.
+   */
+  second_method_required: {
+    label: 'Second method required at sign-up',
+    description: 'New accounts must add a recovery file or their own wallet before they get a deposit address; the Safe is created with both owners (otto/mamoru#495). Scope by environment: beta, prod or * (both). Turn on only once the onboarding screen is live.',
+  },
 } as const
 
 export type OpsFlagName = keyof typeof OPS_FLAGS

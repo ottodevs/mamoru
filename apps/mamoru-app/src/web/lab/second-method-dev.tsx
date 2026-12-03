@@ -111,7 +111,7 @@ export function SecondMethodDevPage() {
 
       <section className="mt-6" aria-label="Flag">
         <label className="block">
-          <input type="checkbox" checked={required} onChange={(e) => setRequired(e.target.checked)} disabled={registered} /> MAMORU_REQUIRE_SECOND_METHOD=1
+          <input type="checkbox" checked={required} onChange={(e) => setRequired(e.target.checked)} disabled={registered} /> Flag second_method_required on for this env
         </label>
       </section>
 
