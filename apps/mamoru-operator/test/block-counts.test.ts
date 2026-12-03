@@ -10,8 +10,11 @@ const ROOT = join(import.meta.dir, '../../..')
 const SOURCES = ['apps/mamoru-operator/src', 'apps/mamoru-engine/src', 'packages/decide/src', 'packages/policy/src']
 /** A constant whose name has BLOCK(S), CONFIRMATIONS or LAG as a word (not REVOKE_FLAG) and a number for a value. */
 const BLOCK_CONST = /\bconst ((?:[A-Z0-9]+_)*(?:BLOCK|BLOCKS|CONFIRMATIONS|LAG)(?:_[A-Z0-9]+)*)\s*(?::[^=]+)?=\s*[0-9][0-9_ *]*n?\b/g
-/** otto/mamoru#461: the same name with a per-chain table of numbers for a value (TAIL_WINDOW_BLOCKS, LANE1_SCAN_BLOCKS slipped past the one above). */
-const BLOCK_TABLE = /\bconst ((?:[A-Z0-9]+_)*(?:BLOCK|BLOCKS|CONFIRMATIONS|LAG)(?:_[A-Z0-9]+)*)\s*(?::[^=]+)?=\s*\{\s*[0-9][0-9_]*\s*:\s*[0-9][0-9_]*n?\b/g
+/**
+ * otto/mamoru#461: the same name with a per-chain table of numbers for a value (TAIL_WINDOW_BLOCKS, LANE1_SCAN_BLOCKS
+ * slipped past the one above), keyed by a chain id or a computed key (`{ [BASE_CHAIN_ID]: 400n }`).
+ */
+const BLOCK_TABLE = /\bconst ((?:[A-Z0-9]+_)*(?:BLOCK|BLOCKS|CONFIRMATIONS|LAG)(?:_[A-Z0-9]+)*)\s*(?::[^=]+)?=\s*\{\s*(?:[0-9][0-9_]*|\[[A-Za-z0-9_.]+\])\s*:\s*[0-9][0-9_]*n?\b/g
 
 const ALLOWED: Record<string, string> = {
   // eth_getLogs ranges: a provider limit in blocks, not a duration.
@@ -29,12 +32,10 @@ const ALLOWED: Record<string, string> = {
   LOG_WINDOW_BLOCKS: 'search budget in blocks',
   DEPOSIT_BACKFILL_BLOCKS: 'the default for a caller without a chain; the operator passes a day of its own blocks',
   BACKFILL_MARGIN_BLOCKS: 'the default for a caller without a chain; backfillTick passes 30 days of its own blocks',
-  INVENTORY_SLACK_BLOCKS: 'search budget in blocks',
   MONAD_HISTORY_LAG_BLOCKS: 'search budget in blocks (Monad only)',
   MONAD_CATCH_UP_BLOCKS: 'search budget in blocks (Monad only)',
   BASE_CATCH_UP_BLOCKS: 'search budget in blocks (Base only)',
-  // Reorg depth: a fixed depth on every chain, the same rule whatever tags a node serves (deposits.ts).
-  DEPOSIT_CONFIRM_BLOCKS: 'the default for a caller without a chain; the operator uses DEPOSIT_CONFIRM_SECONDS',
+  LANE1_SCAN_FALLBACK_BLOCKS: 'a chain without a block time: no duration to convert (#461)',
   // Ethereum sibling scan: chain 1, not an engine chain.
   SIBLING_SCAN_LAG: 'Ethereum only',
   // Stats sync on the engine: block windows of the pool history, labelled per chain.
@@ -75,6 +76,15 @@ describe('a block-time override (#445)', () => {
   })
 })
 
+describe('the per-chain table scan (#461)', () => {
+  test('catches numeric and computed chain keys, and not a table of something else', () => {
+    const hits = (t: string) => [...t.matchAll(BLOCK_TABLE)].map((m) => m[1])
+    expect(hits('const LANE1_SCAN_BLOCKS: Readonly<Record<number, bigint>> = { 8453: 400n, 143: 2_000n }')).toEqual(['LANE1_SCAN_BLOCKS'])
+    expect(hits('export const TAIL_WINDOW_BLOCKS = { [BASE_CHAIN_ID]: 7_200n, [MONAD.chainId]: 36_000n }')).toEqual(['TAIL_WINDOW_BLOCKS'])
+    expect(hits('const LANE1_LOG_CHUNK = { 8453: 1_000n }')).toEqual([])
+  })
+})
+
 describe('waits that guard an outcome keep their time at 200 ms Base blocks (#461)', () => {
   test('a lane-1 op is searched for twice its A1 window, in blocks of the chain', async () => {
     const { LANE1_SCAN_SECONDS } = await import('../src/operator.ts')
@@ -84,5 +94,23 @@ describe('waits that guard an outcome keep their time at 200 ms Base blocks (#46
     // Was 400 Base blocks: 800 s at 2 s, 80 s at 200 ms, under the 300 s window.
     expect(secondsToBlocks(8453, LANE1_SCAN_SECONDS)).toBe(3_000n)
     expect(secondsToBlocks(143, LANE1_SCAN_SECONDS)).toBe(2_000n)
+  })
+})
+
+describe('the lane-1 search length on a real Operator (#461)', () => {
+  const op = async (cfg: Record<string, unknown>) => {
+    const { Operator } = await import('../src/operator.ts')
+    const o = new Operator(cfg as never, {} as never, {} as never, { state: { accounts: {} }, save: () => {} } as never)
+    return (o as unknown as { lane1ScanBlocks(): bigint }).lane1ScanBlocks()
+  }
+  test('600 s of the chain: Base 3,000, Monad 2,000; the block-time override wins; a chain without a descriptor keeps 1,000', async () => {
+    const { LANE1_SCAN_FALLBACK_BLOCKS } = await import('../src/operator.ts')
+    expect(await op({ chainId: 8453, registry: { chainId: 8453 } })).toBe(3_000n)
+    expect(await op({ chainId: 143, registry: { chainId: 143 } })).toBe(2_000n)
+    expect(await op({ chainId: 8453 })).toBe(3_000n) // no registry: Base
+    expect(await op({ chainId: 8453, registry: { chainId: 8453 }, blockTimeMs: 2_000 })).toBe(300n)
+    expect(await op({ chainId: 31_337, registry: { chainId: 31_337 }, blockTimeMs: 1_000 })).toBe(600n)
+    expect(await op({ chainId: 31_337, registry: { chainId: 31_337 } })).toBe(LANE1_SCAN_FALLBACK_BLOCKS)
+    expect(LANE1_SCAN_FALLBACK_BLOCKS).toBe(1_000n)
   })
 })
