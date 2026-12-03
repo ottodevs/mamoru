@@ -1161,31 +1161,41 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   }
   /**
    * otto/mamoru#461 step 1, #486: a history-lane range read across requests, by selection and first block. `next`: the
-   * first block not read yet; `logs`: what was read below it (finalized blocks: they never change). `stalls`: requests in
-   * a row HyperSync read nothing of it; `movedAt`: when HyperSync last moved it. `stuck`: read on from the keyed
-   * providers (throttled) until HyperSync moves it again. `hyperOff`: HyperSync disagreed with the providers on it.
+   * first block not read yet; `logs`: what was read below it (finalized blocks: they never change), each log once
+   * (`logKeys`). `stalls`: requests in a row HyperSync read nothing of it; `movedAt`: when HyperSync last moved it.
+   * `stuck`: read on from the keyed providers (throttled) until HyperSync moves it again. `hyperOff`: HyperSync disagreed
+   * with the providers on it.
    */
-  type HistoryProgress = { next: bigint; logs: unknown[]; stalls: number; movedAt: number; touchedAt: number; hyperOff: boolean; stuck: boolean }
+  type HistoryProgress = { next: bigint; logs: unknown[]; logKeys: Set<string>; stalls: number; movedAt: number; touchedAt: number; hyperOff: boolean; stuck: boolean }
   const historyProgress = new Map<string, HistoryProgress>()
-  /** otto/mamoru#486: when each keyed page of a stuck history range was asked (the last hour's, for the throttle). */
+  /** otto/mamoru#486 review r2: one step at a time per range (`historyChains`); an identical request in flight is shared. */
+  const historyChains = new Map<string, Promise<unknown>>()
+  const historyInFlight = new Map<string, Promise<unknown[] | null>>()
+  /** otto/mamoru#486: when each keyed page of the history lane was asked (the last hour's, for the throttle). */
   const keyedPagesAt: number[] = []
-  const HISTORY_PROGRESS_MAX = 64
+  /**
+   * otto/mamoru#486 review r2: at most this many ranges are read at once; a new one waits (queued) for a slot. A range in
+   * progress is never evicted for room, so its progress and its stall count last until it ends (or goes unasked for
+   * HISTORY_PROGRESS_TTL_MS: nobody wants it any more).
+   */
+  const HISTORY_ACTIVE_MAX = 64
   const HISTORY_PROGRESS_TTL_MS = 6 * 3_600_000
+  /** otto/mamoru#486: keyed pages one history request may ask, completion and spot pages included. */
+  const HISTORY_KEYED_PAGES_PER_REQUEST = 4
   /**
    * otto/mamoru#461 step 1, #486: a history-lane range with more than `historyKeyedMax` blocks at or below the finalized
    * block, read across requests until it is whole: HyperSync pages as far as this request's share of its budget goes,
    * and the next request goes on from there (the engine asks the same range again on its next review). A range that
-   * made no progress for `historyStuckAttempts` requests or `historyStuckMs` is read on from the keyed providers, a few
-   * pages a request within `historyKeyedPagesPerHour` for the proxy, so it always ends. Until it is whole: HISTORY_QUEUED.
-   * Whole: the blocks above finalized and the last `hyperSpotBlocks` of it from the providers, compared as hyperRange
-   * does (a difference drops what was read and reads it again from the providers, throttled). Null for a narrower range.
+   * made no progress for `historyStuckAttempts` requests or `historyStuckMs` is read on from the keyed providers. Every
+   * keyed page of the lane (those, and the completion and spot pages) is reserved before it is asked, within
+   * HISTORY_KEYED_PAGES_PER_REQUEST and `historyKeyedPagesPerHour` for the proxy; a step that would pass either waits.
+   * Until it is whole: HISTORY_QUEUED. Whole: the blocks above finalized and the last `hyperSpotBlocks` of it from the
+   * providers, compared as hyperRange does (a difference drops what was read and reads it again from the providers,
+   * throttled). Steps of one range run one at a time. Null for a narrower range.
    */
   async function historyRange(filter: any, from: bigint, to: bigint, seen: Witnessed, deadline: number): Promise<unknown[] | null> {
     const pageBlocks = Number.isFinite(logProviders[0]!.logRange) ? logProviders[0]!.logRange : 10_000
     const keyedMax = opts.historyKeyedMaxBlocks ?? wholeFromEnv('MAMORU_HISTORY_KEYED_MAX_BLOCKS', 2 * pageBlocks)
-    const stuckAttempts = opts.historyStuckAttempts ?? wholeFromEnv('MAMORU_HISTORY_STUCK_ATTEMPTS', 5)
-    const stuckMs = opts.historyStuckMs ?? wholeFromEnv('MAMORU_HISTORY_STUCK_MS', 15 * 60_000)
-    const perHour = opts.historyKeyedPagesPerHour ?? wholeFromEnv('MAMORU_HISTORY_KEYED_PAGES_PER_HOUR', 20)
     const finalized = await finalizedBlock(deadline)
     const end = finalized === null || finalized > to ? to : finalized
     const sel = selectionOf(filter)
@@ -1194,21 +1204,65 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       if (finalized === null && to - from + 1n > BigInt(keyedMax)) throw queued(from, to, from - 1n, 'the finalized block is not known')
       return null
     }
+    const key = `${JSON.stringify(sel)}|${from}`
+    // The same request already in flight: its answer (or its refusal) is this one's.
+    const same = `${key}|${to}`
+    const shared = historyInFlight.get(same)
+    if (shared) return shared
+    const step = () => historyStep(filter, key, from, to, end, pageBlocks, seen, deadline)
+    const run = (historyChains.get(key) ?? Promise.resolve()).then(step, step)
+    historyInFlight.set(same, run)
+    historyChains.set(key, run)
+    const clear = () => {
+      if (historyInFlight.get(same) === run) historyInFlight.delete(same)
+      if (historyChains.get(key) === run) historyChains.delete(key)
+    }
+    run.then(clear, clear)
+    return run
+  }
+  async function historyStep(filter: any, key: string, from: bigint, to: bigint, end: bigint, pageBlocks: number, seen: Witnessed, deadline: number): Promise<unknown[]> {
+    const stuckAttempts = opts.historyStuckAttempts ?? wholeFromEnv('MAMORU_HISTORY_STUCK_ATTEMPTS', 5)
+    const stuckMs = opts.historyStuckMs ?? wholeFromEnv('MAMORU_HISTORY_STUCK_MS', 15 * 60_000)
+    const perHour = opts.historyKeyedPagesPerHour ?? wholeFromEnv('MAMORU_HISTORY_KEYED_PAGES_PER_HOUR', 20)
     const now = Date.now()
     for (const [k, v] of historyProgress) if (now - v.touchedAt >= HISTORY_PROGRESS_TTL_MS) historyProgress.delete(k)
-    const key = `${JSON.stringify(sel)}|${from}`
     let p = historyProgress.get(key)
     if (!p) {
-      while (historyProgress.size >= HISTORY_PROGRESS_MAX) historyProgress.delete(historyProgress.keys().next().value as string)
-      p = { next: from, logs: [], stalls: 0, movedAt: now, touchedAt: now, hyperOff: false, stuck: false }
+      if (historyProgress.size >= HISTORY_ACTIVE_MAX) throw queued(from, to, from - 1n, `until one of the ${HISTORY_ACTIVE_MAX} history ranges being read ends`)
+      p = { next: from, logs: [], logKeys: new Set(), stalls: 0, movedAt: now, touchedAt: now, hyperOff: false, stuck: false }
       historyProgress.set(key, p)
     }
-    p.touchedAt = now
-    const was = p.next
+    const pr = p
+    pr.touchedAt = now
+    // Each log once, at or above where the range stands: a page read twice never counts an event twice.
+    const append = (logs: unknown[]) => {
+      for (const l of logs as any[]) {
+        const k = `${BigInt(l.blockNumber)}:${BigInt(l.logIndex)}`
+        if (pr.logKeys.has(k)) continue
+        pr.logKeys.add(k)
+        pr.logs.push(l)
+      }
+    }
+    // Keyed pages: reserved before they are asked, within this request's share and the proxy's hour.
+    let requestLeft = HISTORY_KEYED_PAGES_PER_REQUEST
+    const pagesOf = (a: bigint, b: bigint) => (b < a ? 0 : Number((b - a) / BigInt(pageBlocks)) + 1)
+    const hourLeft = () => {
+      const t = Date.now()
+      while (keyedPagesAt.length && t - keyedPagesAt[0]! >= 3_600_000) keyedPagesAt.shift()
+      return Math.max(0, perHour - keyedPagesAt.length)
+    }
+    const reserve = (pages: number): boolean => {
+      if (pages > requestLeft || pages > hourLeft()) return false
+      requestLeft -= pages
+      const t = Date.now()
+      for (let i = 0; i < pages; i++) keyedPagesAt.push(t)
+      return true
+    }
+    const was = pr.next
     const component = caller.getStore()
-    if (!p.hyperOff && p.next <= end) {
+    if (!pr.hyperOff && pr.next <= end) {
       try {
-        const read = await hypersyncLogs(hyper!, filter, p.next, end, {
+        const read = await hypersyncLogs(hyper!, filter, pr.next, end, {
           partial: true,
           deadline: Math.min(deadline, Date.now() + Math.floor((deadline - Date.now()) / 3)),
           onRequest: (page) => {
@@ -1216,50 +1270,61 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
             if (metrics) safeMetrics(() => metrics.recordRequest(HYPERSYNC_LABEL, 'eth_getLogs', page > 0, Date.now(), component))
           },
         })
-        if (read.covered >= p.next) {
-          p.logs.push(...read.logs)
-          p.next = read.covered + 1n
+        if (read.covered >= pr.next) {
+          append(read.logs)
+          pr.next = read.covered + 1n
         }
       } catch (e) {
         if (metrics && !(e instanceof HyperSyncError && e.kind === 'rate' && e.status === undefined)) safeMetrics(() => metrics.recordFallback(HYPERSYNC_LABEL, 'eth_getLogs'))
       }
     }
-    if (p.next > was) Object.assign(p, { stalls: 0, movedAt: now, stuck: false })
-    else if (p.next <= end) {
-      p.stalls++
-      if (p.stalls >= stuckAttempts || now - p.movedAt >= stuckMs) p.stuck = true
-      if (p.stuck) {
-        while (keyedPagesAt.length && now - keyedPagesAt[0]! >= 3_600_000) keyedPagesAt.shift()
-        const pages = Math.min(4, perHour - keyedPagesAt.length)
+    if (pr.next > was) Object.assign(pr, { stalls: 0, movedAt: now, stuck: false })
+    else if (pr.next <= end) {
+      pr.stalls++
+      if (pr.stalls >= stuckAttempts || now - pr.movedAt >= stuckMs) pr.stuck = true
+      if (pr.stuck) {
+        const pages = Math.min(requestLeft, hourLeft())
         if (pages > 0) {
-          const last = p.next + BigInt(pages * pageBlocks) - 1n < end ? p.next + BigInt(pages * pageBlocks) - 1n : end
-          const used = Number((last - p.next) / BigInt(pageBlocks)) + 1
-          for (let i = 0; i < used; i++) keyedPagesAt.push(now)
-          try {
-            const got = await providerLogs(filter, p.next, last, seen, deadline)
-            console.log(`[rpc] ${proxyName}: history range from ${from}: no progress for ${p.stalls} requests; blocks ${p.next} to ${last} read from the keyed providers (${used} pages, ${Math.max(0, perHour - keyedPagesAt.length)} left this hour)`)
-            p.logs.push(...got)
-            p.next = last + 1n
-          } catch (e) {
-            console.log(`[rpc] ${proxyName}: history range from ${from}: keyed pages ${p.next} to ${last} failed: ${providerWords((e as any)?.rpc?.message ?? (e as Error).message).slice(0, 120)}`)
+          const last = pr.next + BigInt(pages * pageBlocks) - 1n < end ? pr.next + BigInt(pages * pageBlocks) - 1n : end
+          const used = pagesOf(pr.next, last)
+          if (reserve(used)) {
+            try {
+              const got = await providerLogs(filter, pr.next, last, seen, deadline)
+              console.log(`[rpc] ${proxyName}: history range from ${from}: no progress for ${pr.stalls} requests; blocks ${pr.next} to ${last} read from the keyed providers (${used} pages, ${hourLeft()} left this hour)`)
+              append(got)
+              pr.next = last + 1n
+            } catch (e) {
+              console.log(`[rpc] ${proxyName}: history range from ${from}: keyed pages ${pr.next} to ${last} failed: ${providerWords((e as any)?.rpc?.message ?? (e as Error).message).slice(0, 120)}`)
+            }
           }
         }
       }
     }
-    if (p.next <= end) throw queued(from, to, p.next - 1n, 'until HyperSync, or the throttled keyed providers, have read it')
-    // Whole up to the finalized block: the providers read the blocks above it and the last ones of it, to compare.
-    historyProgress.delete(key)
+    if (pr.next <= end) throw queued(from, to, pr.next - 1n, 'until HyperSync, or the throttled keyed providers, have read it')
+    // Whole up to the finalized block: the providers read the blocks above it and the last ones of it, to compare. Its
+    // pages are keyed pages like any other: without room for them now, the range waits whole for a later request.
     const spotFrom = end + 1n - BigInt(hyperSpotBlocks) > from ? end + 1n - BigInt(hyperSpotBlocks) : from
-    const tail = await providerLogs(filter, spotFrom, to, seen, deadline)
+    if (!reserve(pagesOf(spotFrom, to))) throw queued(from, to, end, 'read; its check waits for keyed pages this hour')
+    const tail = spotFrom <= to ? await providerLogs(filter, spotFrom, to, seen, deadline) : []
     const inOverlap = (l: any) => BigInt(l.blockNumber) >= spotFrom && BigInt(l.blockNumber) <= end
-    const mine = p.logs.filter((l: any) => BigInt(l.blockNumber) >= from && BigInt(l.blockNumber) <= end)
+    const mine = pr.logs.filter((l: any) => BigInt(l.blockNumber) >= from && BigInt(l.blockNumber) <= end)
     if (!sameLogs(mine.filter(inOverlap) as RpcLog[], tail.filter(inOverlap) as RpcLog[])) {
       console.warn(`[rpc] eth_getLogs history: logs of blocks ${spotFrom} to ${end} differ from the RPC providers'; read again from them`)
       if (metrics) safeMetrics(() => (metrics.recordLogRange(HYPERSYNC_LABEL, 'hash_mismatch'), metrics.recordFallback(HYPERSYNC_LABEL, 'eth_getLogs')))
-      historyProgress.set(key, { next: from, logs: [], stalls: stuckAttempts, movedAt: 0, touchedAt: now, hyperOff: true, stuck: true })
+      historyProgress.set(key, { next: from, logs: [], logKeys: new Set(), stalls: stuckAttempts, movedAt: 0, touchedAt: now, hyperOff: true, stuck: true })
       throw queued(from, to, from - 1n, 'read again from the providers after a difference with HyperSync')
     }
-    return [...mine.filter((l: any) => BigInt(l.blockNumber) < spotFrom), ...tail]
+    historyProgress.delete(key)
+    // Each log once, in chain order (defence in depth: the tail's overlap with what was read is the same logs).
+    const out: unknown[] = []
+    const keys = new Set<string>()
+    for (const l of [...mine.filter((l: any) => BigInt(l.blockNumber) < spotFrom), ...tail] as any[]) {
+      const k = `${BigInt(l.blockNumber)}:${BigInt(l.logIndex)}`
+      if (keys.has(k)) continue
+      keys.add(k)
+      out.push(l)
+    }
+    return out.sort(byBlockAndIndex)
   }
   /** otto/mamoru#461 step 1: the HISTORY_QUEUED refusal of a history range, read up to `covered`. */
   function queued(from: bigint, to: bigint, covered: bigint, why: string): Error {
