@@ -34,7 +34,8 @@ import {
   finalizeRecoveryCall,
   guardianMethods,
   guardianSetupCalls,
-  handoverTxs,
+  handoverTx,
+  finalizeWithHandoverCall,
   RECOVERY_MODULE,
   RECOVERY_MODULE_CODEHASH,
   planGuardian,
@@ -226,31 +227,27 @@ for (const chain of CHAINS) {
         // not move under module transactions), so the file is not needed after it.
         const second = await request()
         const pk2 = webAuthnSigner(newPasskey.x, newPasskey.y, reg)
-        const hand = handoverTxs(safe, recoveryOwner.address, pk2, await nonceOf(safe), reg)
-        const addSig = await signSafeTx(recoveryOwner, safe, chainId, hand.add)
-        const removeSig = signSafeTxWithPasskey(newPasskey, safe, chainId, hand.remove)
+        const hand = handoverTx(safe, recoveryOwner.address, pk2, await nonceOf(safe), reg)
+        const handSig = await signSafeTx(recoveryOwner, safe, chainId, hand)
+        const atomic = finalizeWithHandoverCall(safe, hand, handSig, reg)
         await warp(RECOVERY_PERIOD_SECONDS - 60n)
         await finalizeReverts(safe)
+        // Before the wait ends the combined call reverts as a whole.
+        await expect(pc.call({ account: relayer, to: atomic.to, data: atomic.data })).rejects.toThrow()
         await holds(safe)
         while ((await now()) < second.at + RECOVERY_PERIOD_SECONDS) await warp(30n)
-        const fin = finalizeRecoveryCall(safe, reg)
-        expect((await send(fin.to, fin.data)).status).toBe('success')
-        g = safeOf(await read(safe))
-        expect(g.owners).toEqual([recoveryOwner.address])
-        expect(g.request).toBeNull()
-        expect(g.guardians).toEqual([file.address])
-        // Between finalize and the hand-over the file is the only method (its owner and the guardian are one secret): the
-        // add is sent right after finalize to close that window.
-        expect(guardianMethods(g, [recoveryOwner.address]).ok).toBe(false)
-
-        // The recovery owner adds the new passkey; the new passkey, proven, removes the recovery owner.
-        await exec(safe, hand.add, addSig)
-        g = safeOf(await read(safe))
-        expect(g.owners).toEqual([SIGNER, recoveryOwner.address])
-        expect(guardianMethods(g, [recoveryOwner.address]).ok).toBe(true)
-        await exec(safe, hand.remove, removeSig)
+        // A hand-over that cannot run (wrong signature) takes the finalize down with it: never the recovery owner alone.
+        const bad = finalizeWithHandoverCall(safe, hand, await signSafeTx(file, safe, chainId, hand), reg)
+        await expect(pc.call({ account: relayer, to: bad.to, data: bad.data })).rejects.toThrow()
+        // One relayer transaction: finalize, then the hand-over the recovery owner signed with the request.
+        const rc = await send(atomic.to, atomic.data)
+        expect(rc.status).toBe('success')
+        // At the end of the finalize block the recovery owner is not an owner: it never was the only one in any block.
+        const ownersAt = (await pc.readContract({ address: safe, abi: safeAbi, functionName: 'getOwners', blockNumber: rc.blockNumber })) as Address[]
+        expect(ownersAt).toEqual([SIGNER])
         g = safeOf(await read(safe))
         expect(g.owners).toEqual([SIGNER])
+        expect(g.request).toBeNull()
         expect(g.guardians).toEqual([file.address])
         expect(guardianMethods(g, [recoveryOwner.address])).toEqual({ signing: 1, recovery: 1, ok: true })
 
