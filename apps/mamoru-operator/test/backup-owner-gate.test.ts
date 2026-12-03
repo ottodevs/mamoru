@@ -102,16 +102,26 @@ describe('backup owner gate (#507)', () => {
     expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_NOT_OFFERED_REMOTE')
   })
 
-  test.skipIf(!oneAuthV4Deployment(baseRegistry))('refused: a V4 account whose remote is registered on chain; unreadable is a retryable 503', async () => {
-    expect(await code(world({ v4: true, remoteOnChain: REMOTE }).op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_NOT_OFFERED_REMOTE')
-    expect(await code(world({ v4: true, remoteOnChain: null }).op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_READ_UNAVAILABLE')
-    expect(await code(world({ v4: true }).op.prepareBackupOwner(ctx, await body()))).toBe('OK')
+  test('refused: a V4 account, remote registered or not yet (its policy has a Monad bucket: V4 registers a remote from the owners on chain)', async () => {
+    for (const remoteOnChain of [REMOTE, zeroAddress, null]) expect(await code(world({ v4: true, remoteOnChain }).op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_NOT_OFFERED_REMOTE')
   })
 
-  test('refused: a sibling on Ethereum set up or tried', async () => {
+  test('refused: a sibling on Ethereum set up, tried, or waiting to be signed', async () => {
     const { op } = world()
     op.siblingStarted = () => true
     expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_NOT_OFFERED_SIBLING')
+  })
+
+  test('one owner-set change at a time: a submit while the lock is held (a registration, a sibling setup) is refused, then goes through', async () => {
+    const { op } = world()
+    const p = await op.prepareBackupOwner(ctx, await body())
+    const release = op.ownerSetLock(ctx.accountKey)!
+    expect(op.ownerSetLock(ctx.accountKey)).toBeNull()
+    expect(await code(op.submitBackupOwner(ctx, { prepareId: p.prepareId, authenticatorData: '', clientDataJSON: '', signature: '' }))).toBe('BACKUP_BUSY')
+    release()
+    // the prepare is still held (the busy refusal did not spend it): a bad signature is what stops it now
+    expect(await code(op.submitBackupOwner(ctx, { prepareId: p.prepareId, authenticatorData: '', clientDataJSON: '', signature: '' }))).toBe('BAD_SIGNATURE')
+    expect(op.ownerSetLock(ctx.accountKey)).not.toBeNull()
   })
 
   test('refused: a remote Safe asking for itself', async () => {

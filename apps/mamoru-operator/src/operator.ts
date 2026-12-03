@@ -1269,6 +1269,12 @@ export class Operator {
   private backupRelay: BackupOwnerRelay | null = null
   /** otto/mamoru#507: accounts already alerted for an owner set that changed under a V4 remote registration (once per boot). */
   private readonly ownersChangedAlerted = new Set<string>()
+  /**
+   * otto/mamoru#507: accounts whose owner set is being changed or bound right now (a backup add on its way, a V4 remote
+   * registration, an Ethereum sibling setup). Each of those takes it for its whole check-then-send, so none of them can
+   * pass its check on owners the other is about to change.
+   */
+  private readonly ownerSetHeld = new Set<string>()
   /** otto/mamoru#212: the peer operators' read each running engine reviews with (taken right before the review). */
   private readonly enginePeers = new Map<string, PeerRead>()
 
@@ -1742,10 +1748,21 @@ export class Operator {
    * - a design-C Safe on another chain: its owners would have to change in the same order, not relayed yet;
    * - a V4 sibling on Ethereum set up or on its way: the same, and it bridges home only while the hashes match.
    */
+  /** otto/mamoru#507: takes the account's owner-set lock, or null when something else holds it. Release with the returned function. */
+  ownerSetLock(accountKey: string): (() => void) | null {
+    if (this.ownerSetHeld.has(accountKey)) return null
+    this.ownerSetHeld.add(accountKey)
+    return () => void this.ownerSetHeld.delete(accountKey)
+  }
+
   private async backupGate(acc: AccountState): Promise<{ code: string; message: string } | null> {
     if (acc.remote) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with a Safe on another network' }
     if (this.onV4(acc) && acc.oneAuth?.remote) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with a Safe on another network' }
     if (this.siblingStarted?.(acc.accountKey)) return { code: 'BACKUP_NOT_OFFERED_SIBLING', message: 'a backup cannot be added yet to an account with its Safe on Ethereum set up' }
+    // An account whose policy has a bucket on another network gets a Safe there (V4 registers it from the home's owners,
+    // design C provisions it with the original ones): not before that path follows a changed owner set.
+    const buckets = this.onV4(acc) ? this.v4PolicyOf(acc).remoteBuckets : this.enginePolicyOf(acc).remoteBuckets
+    if (buckets?.length) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with savings on another network' }
     const d = this.cfg.oneAuth
     if (this.onV4(acc) && d) {
       for (const domain of [V4_DOMAIN_BY_CHAIN[BRIDGE_MONAD_CHAIN_ID]!]) {
@@ -1792,11 +1809,18 @@ export class Operator {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
     if (ctx.remote) throw new HttpError(409, 'BACKUP_NOT_OFFERED_REMOTE', 'add the backup from your account on Base')
-    const gate = await this.backupGate(acc)
-    if (gate) throw new HttpError(409, gate.code, gate.message)
-    const done = await this.backupOwnerRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, role: 'home', webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
-    console.log(`[backup-owner] ${ctx.accountKey.slice(0, 8)} ${live.safe} owners now ${done.owners.length}${done.txHash ? ` tx ${done.txHash}` : ''}`)
-    return done
+    // Held from the gate to the confirmed add: a remote registration or a sibling setup cannot start in between.
+    const release = this.ownerSetLock(ctx.accountKey)
+    if (!release) throw new HttpError(409, 'BACKUP_BUSY', 'your account is being updated, try again in a minute')
+    try {
+      const gate = await this.backupGate(acc)
+      if (gate) throw new HttpError(409, gate.code, gate.message)
+      const done = await this.backupOwnerRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, role: 'home', webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
+      console.log(`[backup-owner] ${ctx.accountKey.slice(0, 8)} ${live.safe} owners now ${done.owners.length}${done.txHash ? ` tx ${done.txHash}` : ''}`)
+      return done
+    } finally {
+      release()
+    }
   }
 
   siblingCapUsd(ctx: AccountContext): bigint | null {
@@ -8227,16 +8251,23 @@ export class Operator {
       // owner changed them), nothing is registered: the remote this operator would provision and bridge to is not the one
       // V4 would register, and moving to a new remote with the old one's funds is not supported yet. Funds stay on Base;
       // an unreadable answer waits for the next pass.
-      const changed = await this.ownersChanged(acc.ctx)
-      if (changed !== false) {
-        if (changed && !this.ownersChangedAlerted.has(acc.accountKey)) {
-          this.ownersChangedAlerted.add(acc.accountKey)
-          logErr(`[alert] ${acc.accountKey} V4 registerRemote(${domain}) held: the home's owners on chain are not the ones it was created with; re-registration with a new owner set is not supported yet`, undefined)
+      // Under the owner-set lock, so a backup add cannot land between this read and the registration.
+      const release = this.ownerSetLock(acc.accountKey)
+      if (!release) return
+      try {
+        const changed = await this.ownersChanged(acc.ctx)
+        if (changed !== false) {
+          if (changed && !this.ownersChangedAlerted.has(acc.accountKey)) {
+            this.ownersChangedAlerted.add(acc.accountKey)
+            logErr(`[alert] ${acc.accountKey} V4 registerRemote(${domain}) held: the home's owners on chain are not the ones it was created with; re-registration with a new owner set is not supported yet`, undefined)
+          }
+          return
         }
-        return
+        console.log(`[v4] ${acc.accountKey} registerRemote(${domain}): ${why}`)
+        await this.registerRemoteV4(acc, domain, BigInt(now0.remote) === 0n ? await peer.key(acc.ctx) : now0.sessionKey)
+      } finally {
+        release()
       }
-      console.log(`[v4] ${acc.accountKey} registerRemote(${domain}): ${why}`)
-      await this.registerRemoteV4(acc, domain, BigInt(now0.remote) === 0n ? await peer.key(acc.ctx) : now0.sessionKey)
     }
     if (BigInt(now0.remote) === 0n) return reregister('no remote yet')
     // The remote V4 registered, at the C V4 gave it: the account's keys must give that very address.
