@@ -923,7 +923,7 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
           </button>
         ) : null}
       </Fold>
-      <Sheet open={!!opened} onClose={() => setOpenId(null)} kicker={head?.kicker ?? ''} title={head?.title ?? ''}>
+      <Sheet open={!!opened} onClose={() => setOpenId(null)} kicker={head?.kicker ?? ''} title={maskText(head?.title ?? '')}>
         {opened ? opened.type === 'move' ? <MoveDetail move={opened.move} /> : <OpDetail op={opened.op} /> : null}
       </Sheet>
     </>

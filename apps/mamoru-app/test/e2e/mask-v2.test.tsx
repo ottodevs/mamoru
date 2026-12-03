@@ -4,6 +4,9 @@ import { activePlan } from '../../src/web/lib/plan.ts'
 import { wholeMoney } from '../../src/web/lib/money.ts'
 import { maskAmounts, setAmountsHidden } from '../../src/web/lib/mask.ts'
 import { PositionSheet } from '../../src/web/components/position-sheet.tsx'
+import type { OpView } from '@mamoru/domain'
+import { MoveDetail, OpDetail, Sheet } from '../../src/web/components/activity-detail.tsx'
+import { historyEntries, type Move } from '../../src/web/lib/moves.ts'
 import { History, IdleNote, Working } from '../../src/web/routes/home.tsx'
 import { render } from './render.ts'
 
@@ -50,3 +53,36 @@ describe('masked amounts below the top row', () => {
     expect(text).not.toContain('6.38')
   })
 })
+
+describe('History detail dialogs (#486)', () => {
+  // A range is a price, not the owner's money: it stays readable.
+  const noRange = (t: string) => t.replace(/\d\.\d{4} – \d\.\d{4}/g, '')
+  const POOL = 'pool:USDC/USDT/100'
+  const eng = (id: string, step: OpView['step'], at: string, patch: Partial<OpView> = {}): OpView => ({ opId: `eng-1-1-${id}-${step}`, kind: step === 'rerange' ? 'reduce' : 'enter', state: 'confirmed', updatedAt: at, pool: POOL, ...patch })
+  const close = eng('a', 'rerange', '2026-10-26T14:01:00.000Z', { why: 'out', tickLower: 0, tickUpper: 40, facts: { at: 'x', gasWei: '20', gasUsdc: '30000', fees: [{ tokenId: '1', pool: POOL, fee0: '1', fee1: '1', usdc: '12000' }] } })
+  const swap = eng('b', 'enter_swap', '2026-10-26T14:17:00.000Z', { tokenIn: 'USDT', tokenOut: 'USDC', amountIn: '5756781', amountOut: '5750000', facts: { at: 'x', gasWei: '10', gasUsdc: '8000', fees: [] } })
+  const mint = eng('c', 'enter_mint', '2026-10-26T14:18:00.000Z', { tickLower: 11, tickUpper: 52, tokenId: '2', facts: { at: 'x', gasWei: '30', gasUsdc: '12000', fees: [] } })
+  const move = (historyEntries([mint, swap, close])[0] as { type: 'move'; move: Move }).move
+  const deposit: OpView = { opId: 'eng-1-1-d-enter_mint', kind: 'enter', state: 'confirmed', updatedAt: '2026-10-26T14:18:00.000Z', pool: POOL, tickLower: 11, tickUpper: 52, facts: { at: 'x', gasWei: '30', gasUsdc: '12000', fees: [{ tokenId: '2', pool: POOL, fee0: '1', fee1: '1', usdc: '2500000' }] } }
+
+  test('a range move: fees, earned and each step read, then are masked; counts, times and the range stay', () => {
+    const shown = render(<MoveDetail move={move} />).text
+    expect(shown).toMatch(money)
+    expect(shown).toContain('5.75')
+    setAmountsHidden(true)
+    const { text } = render(<MoveDetail move={move} />)
+    expect(noRange(text)).not.toMatch(money)
+    expect(text).toContain('0.9960 – 1.0000')
+    expect(text).toContain('Network fees')
+    expect(text).toContain('3 transactions')
+    expect(text).toContain('USDC')
+  })
+  test('any other entry: fees collected and network fees', () => {
+    expect(render(<OpDetail op={deposit} />).text).toContain('2.50 USDC')
+    setAmountsHidden(true)
+    const { text } = render(<OpDetail op={deposit} />)
+    expect(noRange(text)).not.toMatch(money)
+    expect(text).toContain('Fees collected')
+  })
+})
+
