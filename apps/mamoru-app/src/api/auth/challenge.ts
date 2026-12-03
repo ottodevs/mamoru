@@ -11,8 +11,10 @@ const LABEL = 'mamoru:signin:challenge:v1'
  * 'possess' (otto/mamoru#462): the assertion the new passkey signs at onboarding, after create(), to show it can sign.
  * 'support' (otto/mamoru#488): a sign-in through a support link; its host argument also carries the link's hash, so
  * the challenge is good for that one link only.
+ * 'backup' (otto/mamoru#495): the nonce a new account's second method (recovery file or own wallet) signs before the
+ * account exists.
  */
-export type ChallengePurpose = 'signin' | 'register' | 'possess' | 'support'
+export type ChallengePurpose = 'signin' | 'register' | 'possess' | 'support' | 'backup'
 const enc = new TextEncoder()
 
 function b64url(bytes: Uint8Array): string {

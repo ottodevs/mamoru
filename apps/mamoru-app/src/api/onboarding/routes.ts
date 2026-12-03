@@ -15,6 +15,8 @@ import { issueChallenge, openChallenge, spendChallenge } from '../auth/challenge
 import { ONBOARDING_PER_IP, allow, ipKey } from '../auth/rate-limit.ts'
 import { checkPossession, checkRegistration } from '../auth/registration.ts'
 import { backupFlagsOf, decodeB64url } from '../auth/webauthn.ts'
+import { requireSecondMethod } from '../env.ts'
+import { PENDING_TTL_MS, insertPending, pendingByCredential, pendingOfUser, pendingView, secondMethod } from './second-method.ts'
 
 async function jsonBody(c: Context): Promise<Record<string, unknown> | null> {
   if (!c.req.header('content-type')?.toLowerCase().startsWith('application/json')) return null
@@ -60,6 +62,8 @@ onboarding.post('/owner', async (c) => {
   if (!passkey) return apiError(c, 400, 'The passkey is not a valid P-256 public key with a credential id.')
   // FR-ONB-004: a backup owner needs a signature over an API challenge, which this contract does not carry yet.
   if (body.backupOwner !== undefined) return apiError(c, 400, 'A backup owner needs a signed challenge first.', 'ONB_BACKUP_UNPROVEN')
+  // otto/mamoru#495: the client proves a second method next (second-method.ts); no account and no address until then.
+  const wantsSecond = body.secondMethod === true
 
   const db = c.env.DB
   const now = c.var.now()
@@ -71,6 +75,16 @@ onboarding.post('/owner', async (c) => {
     c.set('accountKey', existing.account_key)
     if (existing.passkey_credential_id === passkey.credentialId) return c.json(ownerResponse(existing))
     return apiError(c, 409, 'This session already has an account with another passkey.', 'INTENT_REJECTED_STATE')
+  }
+  const waiting = current ? await pendingOfUser(db, current.userId) : null
+  if (waiting) {
+    if (waiting.passkey_credential_id === passkey.credentialId) return c.json(pendingView(waiting), 202)
+    return apiError(c, 409, 'This session already has an account with another passkey.', 'INTENT_REJECTED_STATE')
+  }
+  // otto/mamoru#495: with the flag on, an account with the passkey as its only owner is never created, so no address is
+  // answered for one. Refused before any challenge is spent: the same passkey can still go the second-method way.
+  if (!wantsSecond && requireSecondMethod(c.env)) {
+    return apiError(c, 400, 'Add a second way to sign (a recovery file or your own wallet) before your account is created.', 'ONB_SECOND_METHOD_REQUIRED')
   }
 
   // Fail-closed (otto/mamoru#130): a host that is neither app.mamoru.lol nor beta.mamoru.lol is refused
@@ -112,9 +126,34 @@ onboarding.post('/owner', async (c) => {
   if (possessed) return notRegistered(c, possessed)
   // One credential id, one account. Checked before a user row or a cookie exists; the unique index settles a race.
   if (await accountByCredential(db, c.var.settings.chainId, passkey.credentialId)) return notRegistered(c, 'credential id already registered')
+  if (await pendingByCredential(db, passkey.credentialId)) return notRegistered(c, 'credential id already waiting for a second method')
 
   const session = await c.var.auth.ensure(c)
   const accountKey = crypto.randomUUID()
+  if (wantsSecond) {
+    const flags = backupFlagsOf(signed.authenticatorData)
+    const pending = {
+      user_id: session.userId,
+      account_key: accountKey,
+      passkey_credential_id: passkey.credentialId,
+      passkey_x: passkey.x,
+      passkey_y: passkey.y,
+      env,
+      passkey_backup_eligible: flags ? (flags.backupEligible ? 1 : 0) : null,
+      passkey_backed_up: flags ? (flags.backedUp ? 1 : 0) : null,
+      passkey_transports: Array.isArray(body.transports) ? JSON.stringify(cleanTransports(body.transports)) : null,
+      verified_at: now.toISOString(),
+      expires_at: new Date(now.getTime() + PENDING_TTL_MS).toISOString(),
+    }
+    if (!(await insertPending(db, pending))) {
+      if (!current) {
+        await db.prepare('DELETE FROM users WHERE user_id = ?').bind(session.userId).run()
+        deleteCookie(c, SESSION_COOKIE, { prefix: 'host', path: '/', secure: true })
+      }
+      return notRegistered(c, 'credential id already waiting (race)')
+    }
+    return c.json(pendingView(pending), 202)
+  }
   const account = counterfactualAccount(accountKey, passkey)
   const row: AccountRow = {
     account_key: accountKey,
@@ -147,6 +186,8 @@ onboarding.post('/owner', async (c) => {
   c.set('accountKey', row.account_key)
   return c.json(ownerResponse(row), 201)
 })
+
+onboarding.route('/second-method', secondMethod)
 
 onboarding.post('/recovery-ack', async (c) => {
   const session = await c.var.auth.current(c)
