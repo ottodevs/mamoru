@@ -124,6 +124,15 @@ export const OPS_FLAGS = {
     label: 'Second method required at sign-up',
     description: 'New accounts must add a recovery file or their own wallet before they get a deposit address; the Safe is created with both owners (otto/mamoru#495). Scope by environment: beta, prod or * (both). Turn on only once the onboarding screen is live.',
   },
+  /**
+   * otto/mamoru#461, default off: on Base, the engine of an account in scope reads its position history from each
+   * position's mint block instead of the account's activation, and keeps the history cursor near the safe block while
+   * it has no position to read. Same events and decisions; far fewer log and block reads when positions change.
+   */
+  engine_history_lean: {
+    label: 'Engine: lean position-history reads (Base)',
+    description: 'For Base accounts in scope, the engine reads a new position\'s history from its mint block and keeps its history cursor current while idle; same decisions, fewer RPC reads (otto/mamoru#461). Scopable to accounts.',
+  },
 } as const
 
 export type OpsFlagName = keyof typeof OPS_FLAGS

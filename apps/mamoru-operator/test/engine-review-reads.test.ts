@@ -42,12 +42,27 @@ function view(): FakeChain {
   return c
 }
 
-const engine = (rpcUrl: string) => {
+const engine = (rpcUrl: string, opts: { ids?: bigint[]; lean?: boolean; mintedAt?: Record<string, string>; catchUpBlocks?: bigint } = {}) => {
   const e = new Engine(
-    { mode: 'live', chainId: 8453, signingChainIds: [8453], rpcUrl, bundlerUrl: 'http://127.0.0.1:9/', policy, account: ACCOUNT, sessionKey, nonceLane: 0, depositsAfter: 800n, historyFromBlock: 800n, sessions: sessions(), catchUpBlocks: 40_000n },
+    {
+      mode: 'live',
+      chainId: 8453,
+      signingChainIds: [8453],
+      rpcUrl,
+      bundlerUrl: 'http://127.0.0.1:9/',
+      policy,
+      account: ACCOUNT,
+      sessionKey,
+      nonceLane: 0,
+      depositsAfter: 800n,
+      historyFromBlock: 800n,
+      sessions: sessions(),
+      catchUpBlocks: opts.catchUpBlocks ?? 40_000n,
+      ...(opts.lean ? { historyLean: () => true, mintedAt: opts.mintedAt ?? {} } : {}),
+    },
     { waitBlock: async () => {} },
   )
-  for (const id of [11n, 12n, 13n]) e.allowedTokenIds.push(id)
+  for (const id of opts.ids ?? [11n, 12n, 13n]) e.allowedTokenIds.push(id)
   return e
 }
 
@@ -109,4 +124,41 @@ describe('one engine review through the proxy (otto/mamoru#461)', () => {
     expect(cursor.through).toBe(1500n)
     expect(cursor.events.map((e) => e.blockNumber)).toEqual([850n, 1250n])
   })
+
+  // otto/mamoru#461: the lean history reads (an /ops flag) change what is read, never what the engine sees or decides.
+  test('lean history reads: the same observation and decision at every review, with fewer log blocks read', async () => {
+    const [up, wit, direct] = [view(), view(), view()]
+    const served: Record<string, { url: string; stop: () => void }> = { [UPSTREAM]: up.serve(), [WITNESS]: wit.serve() }
+    const proxy = startRpcProxy(UPSTREAM, { fallbacks: [WITNESS], logRanges: {}, readCache: true, chainId: 8453, hypersync: null, fetch: (url, init) => fetch(served[url]!.url, init) })
+    const own = direct.serve()
+    stops.push(proxy.stop, own.stop, ...Object.values(served).map((x) => x.stop))
+    // Positions 11 and 12 were minted by this engine (their blocks recorded), 13 was not: it is read from the origin.
+    const leaned = engine(`${proxy.url}c/engine`, { ids: [], lean: true, mintedAt: { '11': '840', '12': '1240' }, catchUpBlocks: 100n })
+    const reference = engine(own.url, { ids: [], catchUpBlocks: 100n })
+    let logBlocks = 0n
+    // No position to read, then 11, then 11 and 12, then none (closed), then all three.
+    for (const [head, ids] of [
+      [1000n, []],
+      [1300n, [11n]],
+      [1600n, [11n, 12n]],
+      [2200n, []],
+      [2600n, [11n, 12n, 13n]],
+      [2700n, [11n, 12n, 13n]],
+    ] as [bigint, bigint[]][]) {
+      move([up, wit, direct], head)
+      for (const e of [leaned, reference]) e.allowedTokenIds.splice(0, e.allowedTokenIds.length, ...ids)
+      up.requests.length = 0
+      await Bun.sleep(1_100)
+      const [a, b] = [await leaned.review(), await reference.review()]
+      if (a.kind !== 'decided' || b.kind !== 'decided') throw new Error(`review ${head}: ${a.kind} / ${b.kind}`)
+      expect(plain({ ...a.observation, sessions: undefined })).toEqual(plain({ ...b.observation, sessions: undefined }))
+      expect(plain(a.record.decision)).toEqual(plain(b.record.decision))
+      logBlocks += up.requests.filter((r) => r.method === 'eth_getLogs').reduce((n, r) => n + BigInt(r.params[0].toBlock) - BigInt(r.params[0].fromBlock) + 1n, 0n)
+    }
+    // Every review read the history the reference read in full; the reference read its own straight from the chain.
+    expect(logBlocks).toBeGreaterThan(0n)
+    const history = (direct.requests ?? []).filter((r) => r.method === 'eth_getLogs')
+    const directBlocks = history.reduce((n, r) => n + BigInt(r.params[0].toBlock) - BigInt(r.params[0].fromBlock) + 1n, 0n)
+    expect(logBlocks).toBeLessThan(directBlocks)
+  }, 30_000)
 })

@@ -11,7 +11,9 @@ import {
   multicall3Of,
   depositsCursor,
   historyCursor,
+  historyFloor,
   type HistoryCursor,
+  type HistoryLean,
   storeHistoryCursor,
   type StoredHistoryCursor,
   isSafeAndCanonical,
@@ -388,6 +390,12 @@ export type BridgeSigning = {
 }
 /** Bounded waits for the bundler receipt and for `safe`, in blocks the lab lets pass. */
 const MAX_WAIT_BLOCKS = 32
+/**
+ * otto/mamoru#461: how far behind the safe block the position history may trail while there is no tokenId to read before
+ * one slice of what it holds is read (HistoryLean.idleBlocks). 9,000 blocks: 5 h on Base, and the read is one request
+ * of the upstream's 10,000-block log range.
+ */
+export const HISTORY_IDLE_BLOCKS = 9_000n
 /** Live: after a bundler rejection that left the nonce unmoved, the same premise or kind+pool is not proposed again for this long. */
 export const UNINCLUDABLE_BACKOFF_SECONDS = 600n
 /**
@@ -470,6 +478,13 @@ export type EngineConfig = {
    * ranges, about 216k blocks a day). Absent: one read, as before.
    */
   catchUpBlocks?: bigint
+  /**
+   * otto/mamoru#461: lean position-history reads (ObserveInput.historyLean), asked at every read (an /ops flag); absent
+   * or false: as before. Same events either way: a tokenId has no history before its mint block.
+   */
+  historyLean?: () => boolean
+  /** otto/mamoru#461: blocks the positions of `historyLean` were minted in, by tokenId (the operator's record of this engine's mints). */
+  mintedAt?: Readonly<Record<string, string>>
   /** Session uses already confirmed on chain before this engine started (restart): replayed into the ledger so caps and usage limits count them. */
   priorIncluded?: { permissionId: Hex; calls: Execution[] }[]
   /**
@@ -818,6 +833,14 @@ export class Engine {
   readonly historyFromBlock: bigint
   /** Position history read so far: each review scans only the blocks after it (otto/mamoru#389: kept across restarts). */
   private readonly historyCursor: HistoryCursor
+  /** otto/mamoru#461: the block each position was minted in, when known (`EngineConfig.mintedAt` and this engine's own mints). */
+  private readonly mintedAt = new Map<string, bigint>()
+
+  /** otto/mamoru#461: the history reads' HistoryLean when `historyLean` is on; undefined otherwise. */
+  private historyLean(): HistoryLean | undefined {
+    if (!this.cfg.historyLean?.()) return undefined
+    return { mintedAt: this.mintedAt, idleBlocks: HISTORY_IDLE_BLOCKS }
+  }
   /** otto/mamoru#389: the position history read so far, as the operator saves it. */
   storedHistory(): StoredHistoryCursor {
     return storeHistoryCursor(this.historyCursor)
@@ -879,6 +902,13 @@ export class Engine {
     private readonly hooks: EngineHooks,
   ) {
     this.historyCursor = cfg.historyCursor ?? historyCursor()
+    for (const [id, block] of Object.entries(cfg.mintedAt ?? {})) {
+      try {
+        this.mintedAt.set(BigInt(id).toString(), BigInt(block))
+      } catch {
+        // a malformed entry is no floor: that tokenId is read from the origin
+      }
+    }
     this.client = rpcClient(cfg.rpcUrl)
     this.registry = cfg.registry ?? baseRegistry
     this.v3 = uniswapV3(this.registry)
@@ -1032,6 +1062,7 @@ export class Engine {
       historyFromBlock: this.historyFromBlock,
       historyCursor: this.historyCursor,
       ...(this.cfg.catchUpBlocks !== undefined ? { catchUpBlocks: this.cfg.catchUpBlocks, depositsCursor: this.depositsCursor } : {}),
+      ...(this.historyLean() ? { historyLean: this.historyLean() } : {}),
       poolCache: this.cfg.poolCache,
       intents: this.cfg.intents?.() ?? { paused: false, exitRequested: false },
       slot: live ? { opId: live.opId, state: live.state } : null,
@@ -1652,6 +1683,8 @@ export class Engine {
       )
       if (!minted) throw new Error(`${op.opId}: confirmed mint without a position transfer to the account`)
       op.mintedTokenId = minted.args.tokenId
+      // otto/mamoru#461: the block of the transaction that minted it (its Transfer is among this userOp's logs).
+      if (op.included) this.mintedAt.set(minted.args.tokenId.toString(), op.included.blockNumber)
       if (!this.allowedTokenIds.includes(minted.args.tokenId)) this.allowedTokenIds.push(minted.args.tokenId)
       this.hooks.onMinted?.(minted.args.tokenId, op.included?.blockNumber)
       // Spec 007 (#151) T4: a tokenId minted under a pool MamoruActionPolicy covers went through the policy's own
@@ -2469,7 +2502,8 @@ export class Engine {
     // How far behind a harvest still reads the rest itself (#367: apart from the slice size; default a step).
     const lag = this.cfg.historyLagBlocks ?? step
     if (!read || (step !== undefined && !full && end - read.through > lag!)) {
-      if (step === undefined || full) return principalOwedBefore(this.client, [tokenId], this.historyFromBlock, at, this.registry)
+      // otto/mamoru#461: from the position's mint block when known and lean (nothing of it is before).
+      if (step === undefined || full) return principalOwedBefore(this.client, [tokenId], this.historyLean() ? historyFloor([tokenId], this.historyFromBlock, this.mintedAt) : this.historyFromBlock, at, this.registry)
       throw new ReasonError('OBS_RPC_UNAVAILABLE', `position ${tokenId}: its history is read to block ${read?.through ?? this.historyFromBlock - 1n} of ${end}, one slice per review`)
     }
     // Only what the read answers for (up to `through`), then the tail after it: no event is counted twice. The fold

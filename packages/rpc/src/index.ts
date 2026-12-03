@@ -101,6 +101,8 @@ export type ObserveInput = {
   catchUpBlocks?: bigint
   /** Deposits already read after `depositsAfter`, under `catchUpBlocks`. */
   depositsCursor?: DepositsCursor
+  /** otto/mamoru#461: the history cursor's lean reads (`HistoryLean`); absent: as before. */
+  historyLean?: HistoryLean
   intents: Observation['intents']
   slot: Observation['slot']
   twapWindowSeconds: number
@@ -324,7 +326,7 @@ export async function observe(client: PublicClient, input: ObserveInput): Promis
       throw e instanceof ReasonError ? e : new ReasonError('OBS_RPC_UNAVAILABLE', `logs: ${(e as { details?: string }).details ?? e.message.split('\n')[0]}`)
     })
   const cursorRead = input.historyCursor
-    ? await logs(readPositionHistoryFrom(client, input.historyCursor, input.allowedTokenIds, input.historyFromBlock, blockNumber, safe.number, safe.hash, reg, input.catchUpBlocks))
+    ? await logs(readPositionHistoryFrom(client, input.historyCursor, input.allowedTokenIds, input.historyFromBlock, blockNumber, safe.number, safe.hash, reg, input.catchUpBlocks, input.historyLean))
     : null
   const history = cursorRead ? cursorRead.events : await logs(readPositionHistory(client, input.allowedTokenIds, input.historyFromBlock, blockNumber, reg))
   const owed = applyPrincipal(new Map(), history)
@@ -705,6 +707,35 @@ export function restoreHistoryCursor(s: unknown): HistoryCursor | null {
 
 const byChainOrder = (a: ChainPositionEvent, b: ChainPositionEvent) => (a.blockNumber === b.blockNumber ? a.logIndex - b.logIndex : a.blockNumber < b.blockNumber ? -1 : 1)
 
+/**
+ * otto/mamoru#461: what lets the history cursor read less for the same events.
+ *
+ * `mintedAt`: tokenId to the block its position was minted in (the engine's own confirmed mints). The position manager
+ * never reuses a tokenId and emits a DecreaseLiquidity or a Collect only for a token that exists, so nothing of a
+ * tokenId's history is before its mint block: a tokenId new to the cursor is read from there, not from the account's
+ * activation (live 3 Dec on Base: 8 to 14 million blocks, in 40,000-block slices of four 10,000-block requests each,
+ * plus their block checks, for every position the engine minted).
+ *
+ * `idleBlocks`: with no tokenId to read, the cursor still follows. Holding none, it moves to the safe block without a
+ * read. Holding some (read before a restart, or positions closed since), it reads one `catchUpBlocks` slice of them
+ * whenever it is `idleBlocks` behind the safe block, best effort (a failed slice is read again later and never fails
+ * the observation). Before, it stayed where it was, weeks behind, and the next harvest of one of its positions, or the
+ * next tokenId new to it, read all of that in the review that needed it.
+ */
+export type HistoryLean = { mintedAt: ReadonlyMap<string, bigint>; idleBlocks: bigint }
+
+/** otto/mamoru#461: the first block any of `ids` can have history in: the latest of `fromBlock` and their mint blocks; `fromBlock` for an id whose mint block is not known. */
+export function historyFloor(ids: readonly (bigint | string)[], fromBlock: bigint, mintedAt?: ReadonlyMap<string, bigint>): bigint {
+  if (!mintedAt || ids.length === 0) return fromBlock
+  let floor: bigint | null = null
+  for (const id of ids) {
+    const m = mintedAt.get(String(id))
+    const at = m !== undefined && m > fromBlock ? m : fromBlock
+    if (floor === null || at < floor) floor = at
+  }
+  return floor ?? fromBlock
+}
+
 function resetCursor(cursor: HistoryCursor, fromBlock: bigint): void {
   Object.assign(cursor, { fromBlock, through: fromBlock - 1n, hash: null, ids: new Set<string>(), events: [], backfill: null })
 }
@@ -733,6 +764,8 @@ export async function readPositionHistoryFrom(
   registry: Registry = baseRegistry,
   /** The widest range one log read asks for (ObserveInput.catchUpBlocks); absent: each range in one read. */
   catchUpBlocks?: bigint,
+  /** otto/mamoru#461: lean reads (HistoryLean); absent: as before. */
+  lean?: HistoryLean,
 ): Promise<{ events: ChainPositionEvent[]; next: HistoryCursor }> {
   const next: HistoryCursor = { ...cursor, ids: new Set(cursor.ids), events: [...cursor.events], backfill: cursor.backfill ?? null }
   const step = catchUpBlocks !== undefined && catchUpBlocks > 0n ? catchUpBlocks : undefined
@@ -766,8 +799,18 @@ export async function readPositionHistoryFrom(
       throw e
     }
   }
-  if (tokenIds.length === 0 || fromBlock > toBlock) return { events: [], next }
+  if (fromBlock > toBlock) return { events: [], next }
+  if (tokenIds.length === 0) {
+    if (lean) await followIdle(client, next, fromBlock, toBlock, safeBlock, safeHash, registry, step, lean.idleBlocks)
+    return { events: [], next }
+  }
   if (next.fromBlock !== fromBlock) resetCursor(next, fromBlock)
+  // otto/mamoru#461: a cursor that holds no tokenId yet starts at the earliest mint block of the ones asked for: none of
+  // them has history before it. Its block hash is not known there, as at the origin itself.
+  if (lean && next.ids.size === 0) {
+    const floor = historyFloor(tokenIds, fromBlock, lean.mintedAt)
+    if (next.through < floor - 1n) Object.assign(next, { through: floor - 1n, hash: null, events: [], backfill: null })
+  }
   // A head behind the cursor (lagging node or rollback): its blocks cannot be checked here, so read in full and keep the cursor.
   if (next.through > toBlock) return { events: await readPositionHistory(client, tokenIds, fromBlock, toBlock, registry), next: cursor }
   // The caller's read of the safe block answers for that height without another request.
@@ -775,13 +818,19 @@ export async function readPositionHistoryFrom(
   if (next.hash && (await hashAt(next.through)) !== next.hash) resetCursor(next, fromBlock)
   // A tokenId the cursor has not seen: backfill its history up to the cursor once.
   const fresh = tokenIds.filter((id) => !next.ids.has(String(id)))
-  if (fresh.length > 0 && step !== undefined && next.through >= fromBlock && next.hash && next.through - fromBlock >= step) {
+  // otto/mamoru#461: the fresh tokenIds' history starts at the earliest of their mint blocks (HistoryLean), never before
+  // `fromBlock`. Without `lean`, `fromBlock` itself.
+  const freshFrom = lean ? historyFloor(fresh, fromBlock, lean.mintedAt) : fromBlock
+  if (fresh.length > 0 && lean && next.through >= fromBlock && next.hash && freshFrom > next.through) {
+    // Every fresh tokenId was minted after the cursor's block: none of them has history up to it.
+    for (const id of fresh) next.ids.add(String(id))
+  } else if (fresh.length > 0 && step !== undefined && next.through >= fromBlock && next.hash && next.through - freshFrom >= step) {
     // Sliced backfill, kept across calls while the fresh tokenIds stay the same.
     const key = fresh.map(String).sort().join(',')
     const kept = next.backfill && [...next.backfill.ids].sort().join(',') === key && next.backfill.through <= next.through ? next.backfill : null
     // A backfill kept from an earlier call whose last block changed hash starts over.
     const held = kept && (kept.hash === null || (await client.getBlock({ blockNumber: kept.through })).hash === kept.hash)
-    let b = held ? kept : { ids: new Set(fresh.map(String)), through: fromBlock - 1n, hash: null as Hex | null, events: [] as ChainPositionEvent[] }
+    let b = held ? kept : { ids: new Set(fresh.map(String)), through: freshFrom - 1n, hash: null as Hex | null, events: [] as ChainPositionEvent[] }
     while (b.through < next.through) {
       next.backfill = b
       pause('backfill', b.through, next.through)
@@ -796,7 +845,7 @@ export async function readPositionHistoryFrom(
     next.backfill = null
   } else if (fresh.length > 0) {
     if (next.through >= fromBlock && next.hash) {
-      const backfill = await historyEndingAt(client, fresh, fromBlock, next.through, next.hash, registry)
+      const backfill = await historyEndingAt(client, fresh, freshFrom, next.through, next.hash, registry)
       if (backfill) next.events.push(...backfill)
       // The cursor block changed while its history was being read: start over, for every tokenId.
       else resetCursor(next, fromBlock)
@@ -834,6 +883,34 @@ export async function readPositionHistoryFrom(
   }
   const wanted = new Set(tokenIds.map(String))
   return { events: [...next.events.filter((e) => wanted.has(String(e.tokenId)) && e.blockNumber <= toBlock), ...tail.filter((e) => wanted.has(String(e.tokenId)))].sort(byChainOrder), next }
+}
+
+/**
+ * otto/mamoru#461: the cursor with no tokenId to read (HistoryLean.idleBlocks). Holding none, it moves to the safe block
+ * without a read (its hash is the caller's). Holding some, one slice of them, ending at a block whose hash held across
+ * the read and joined to the cursor's block, when it is `idleBlocks` behind; any failure leaves it where it was.
+ */
+async function followIdle(client: PublicClient, next: HistoryCursor, fromBlock: bigint, toBlock: bigint, safeBlock: bigint, safeHash: Hex | undefined, registry: Registry, step: bigint | undefined, idleBlocks: bigint): Promise<void> {
+  const stable = safeBlock < toBlock ? safeBlock : toBlock
+  if (next.fromBlock !== fromBlock) resetCursor(next, fromBlock)
+  if (stable <= next.through) return
+  if (next.ids.size === 0) {
+    if (stable === safeBlock && safeHash) Object.assign(next, { through: stable, hash: safeHash, events: [], backfill: null })
+    return
+  }
+  if (!next.hash || next.through < fromBlock || stable - next.through < idleBlocks) return
+  const to = step !== undefined && next.through + step < stable ? next.through + step : stable
+  try {
+    if ((await client.getBlock({ blockNumber: next.through })).hash !== next.hash) return
+    const before = to === safeBlock && safeHash ? safeHash : (await client.getBlock({ blockNumber: to })).hash
+    const events = await historyEndingAt(client, [...next.ids].map(BigInt), next.through + 1n, to, before, registry)
+    if (!events || (await client.getBlock({ blockNumber: next.through })).hash !== next.hash) return
+    next.events.push(...events)
+    next.through = to
+    next.hash = before
+  } catch {
+    // read again when it is next idle
+  }
 }
 
 /**

@@ -2450,7 +2450,7 @@ export class Operator {
    * field counts: null = everyone (and the boolean agrees); a list = only those accounts (key or Safe address);
    * malformed reached us as [] = nobody; missing (an older Worker) = nobody.
    */
-  private inScope(acc: AccountState, flag: 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'stables_lp_exit' | 'yield_fee'): boolean {
+  private inScope(acc: AccountState, flag: 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean'): boolean {
     const scope = this.cfg.opsScopedFlags?.()[flag]
     if (scope === null) return this.cfg.opsFlags?.()[flag] === true
     return Array.isArray(scope) && (scope.includes(acc.accountKey.toLowerCase()) || scope.includes(String(acc.ctx.address).toLowerCase()))
@@ -9272,6 +9272,9 @@ export class Operator {
         ...this.savedHistory(acc),
         // otto/mamoru#358: Monad's providers serve 100-block log ranges; one read of a position's whole history timed out.
         ...(this.cfg.chainId === BRIDGE_MONAD_CHAIN_ID ? { historyStepBlocks: MONAD_HISTORY_STEP_BLOCKS, historyLagBlocks: MONAD_HISTORY_LAG_BLOCKS, historyReadMs: MONAD_HISTORY_READ_MS, catchUpBlocks: MONAD_CATCH_UP_BLOCKS } : this.offBase() ? {} : { catchUpBlocks: BASE_CATCH_UP_BLOCKS }),
+        // otto/mamoru#461: on Base, lean position-history reads for the accounts in the `engine_history_lean` scope (read at
+        // every review), from the mint blocks recorded for this account's positions (onMinted). Same events either way.
+        ...(this.offBase() ? {} : { historyLean: () => this.inScope(acc, 'engine_history_lean'), mintedAt: acc.admittedAt ?? {} }),
         sessions,
         priorIncluded,
         carried: acc.carried ?? [],
