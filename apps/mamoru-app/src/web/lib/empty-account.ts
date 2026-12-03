@@ -21,7 +21,7 @@ export type EmptyInputs = {
   live: boolean
   /** cbBTC price, for the totals. */
   price: bigint | null
-  /** The Monad sleeve's value when it is read apart from the money map (ignored with one); null = not known: not read yet, its last read failed, or it was a chain-only read. */
+  /** The Monad sleeve: 0n when there is none or it is known empty (the map's fresh Monad chain, or its own last good read), more when it holds or moves money, null when not known. */
   otherChainsUsdc: bigint | null
   /** The account's history; null while it loads. */
   ops: readonly OpView[] | null
@@ -30,7 +30,7 @@ export type EmptyInputs = {
 }
 
 /** An op the owner or the engine still has on its way. An owner prepare never signed is not one (as Home's poll). */
-function onItsWay(o: OpView): boolean {
+export function opOnItsWay(o: OpView): boolean {
   return !TERMINAL.has(o.state) && !(o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash)
 }
 
@@ -46,10 +46,10 @@ export function emptyAccount(i: EmptyInputs): EmptyAccount {
   // A vault (or the peer chain) that could not be valued is left out of the total: a balance not known, never a zero.
   if (f.exposure?.vaultUnavailable || f.exposure?.peerUnavailable) return null
   if (f.money && (!f.money.complete || f.money.chains.some((c) => c.read.stale || c.read.at === null))) return null
-  // With the money map the other chains are in its total; without it, the Monad sleeve's read is asked for apart.
-  if (!f.money && (i.otherChainsUsdc === null || i.otherChainsUsdc > 0n)) return null
+  // The Monad sleeve, as the caller read it (0n when there is none, or when the map's fresh Monad chain covers it).
+  if (i.otherChainsUsdc === null || i.otherChainsUsdc > 0n) return null
   // In flight, whatever the balances say.
-  if ((f.money?.inFlight ?? []).length > 0 || f.progress || f.engine?.placing || i.ops.some(onItsWay)) return null
+  if ((f.money?.inFlight ?? []).length > 0 || f.progress || f.engine?.placing || i.ops.some(opOnItsWay)) return null
   const whole = wholeMoney(f, i.price)
   if (whole.f.positions.length > 0 || whole.s.idleTokens.length > 0) return null
   if (moneyTotal(f, i.price) >= DUST_USDC || BigInt(f.cbbtc) > 0n) return null

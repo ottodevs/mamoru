@@ -60,8 +60,8 @@ describe('emptyAccount: which zero it is', () => {
     expect(emptyAccount(base({ otherChainsUsdc: null }))).toBeNull()
     expect(emptyAccount(base({ otherChainsUsdc: 2_000_000n }))).toBeNull()
     expect(emptyAccount(base({ f: { ...zero, money: map({ complete: false }) } }))).toBeNull()
-    // With the money map the Monad sleeve is in its total; its own read is not waited for.
-    expect(emptyAccount(base({ f: { ...zero, money: map() }, otherChainsUsdc: null }))).toBe('never')
+    // The caller decides what Monad is; not known is not known, with a money map or without.
+    expect(emptyAccount(base({ f: { ...zero, money: map() }, otherChainsUsdc: null }))).toBeNull()
   })
   test('a chain kept at its last value after a failed read (stale) or never read: not known, not empty', () => {
     const stale = map()
@@ -83,15 +83,16 @@ describe('emptyAccount: which zero it is', () => {
   })
 })
 
-async function renderTab(path: string, session: SessionView, funding: FundingView, ops: OpView[] = [], reads: { other?: boolean | 'found' | 'not_observed'; bridge?: boolean; ops?: 'pending' | 'error'; monad?: { f: FundingView; failed?: boolean } } = {}) {
+async function renderTab(path: string, session: SessionView, funding: FundingView, ops: OpView[] = [], reads: { other?: boolean | 'found' | 'not_observed'; bridge?: boolean; ops?: 'pending' | 'error'; monad?: { f?: FundingView; failed?: boolean; ops?: OpView[] | 'none' }; route?: string } = {}) {
   const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
   qc.setQueryData(queryKeys.config, fixtureConfig)
   qc.setQueryData(queryKeys.session, session)
   qc.setQueryData(queryKeys.pools, poolsResponse)
   qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), funding, { updatedAt: Date.now() - 5_000 })
   if (reads.monad) {
-    qc.setQueryData(queryKeys.funding(MONAD_KEY), reads.monad.f, { updatedAt: Date.now() - 5_000 })
-    if (reads.monad.failed) {
+    if (reads.monad.ops !== 'none') qc.setQueryData(queryKeys.ops(MONAD_KEY), { ops: reads.monad.ops ?? [] })
+    if (reads.monad.f) qc.setQueryData(queryKeys.funding(MONAD_KEY), reads.monad.f, { updatedAt: Date.now() - 5_000 })
+    if (reads.monad.f && reads.monad.failed) {
       qc.setQueryDefaults(queryKeys.funding(MONAD_KEY), { retryOnMount: false, enabled: false })
       const q = qc.getQueryCache().find({ queryKey: queryKeys.funding(MONAD_KEY) })!
       q.setState({ status: 'error', error: new Error('down'), errorUpdatedAt: Date.now(), fetchStatus: 'idle' })
@@ -106,7 +107,7 @@ async function renderTab(path: string, session: SessionView, funding: FundingVie
   qc.setQueryData(queryKeys.ethereumSibling(FIXTURE_ACCOUNT_KEY), { state: 'none', offered: false })
   const found = [{ chainId: 1, name: 'Ethereum', status: 'observed' as const, block: 21_000_000, usdc: '150000000', eth: '0', observedAt: '2026-12-03T00:00:00.000Z' }]
   if (reads.other !== false) qc.setQueryData(queryKeys.otherChains(FIXTURE_ACCOUNT_KEY), { address: FIXTURE_ADDRESS, accountChainId: 8453, chains: reads.other === 'found' ? found : reads.other === 'not_observed' ? [{ chainId: 1, name: 'Ethereum', status: 'not_observed' as const, observedAt: '2026-12-03T00:00:00.000Z' }] : [] })
-  if (reads.bridge !== false) qc.setQueryData(queryKeys.bridgeOut(FIXTURE_ACCOUNT_KEY), { route: null, enabled: true })
+  if (reads.bridge !== false) qc.setQueryData(queryKeys.bridgeOut(FIXTURE_ACCOUNT_KEY), { route: reads.route ? { state: reads.route, amountUsdc: '1000000', outputUsdc: '1000000', at: '2026-12-03T00:00:00.000Z' } : null, enabled: true })
   const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
   await router.load()
   return render(
@@ -302,5 +303,34 @@ describe('review of PR 479, round 3', () => {
     expect(shown(unread.html)).not.toContain('data-testid="tab-skeleton"')
     const elsewhere = await renderTab('/', on, zero, [], { ops: 'pending', other: 'found' })
     expect(shown(elsewhere.html)).not.toContain('data-testid="tab-skeleton"')
+  })
+})
+
+describe('peer gate of PR 479', () => {
+  const shown = (html: string) => html.slice(0, html.indexOf('data-testid="tab-history"'))
+  const monadChain = (over: Partial<MoneyMap['chains'][number]> = {}): MoneyMap['chains'][number] => ({ chainId: 143, safe: FIXTURE_ADDRESS, explorerUrl: 'https://monadscan.com', read: { block: 1, at: '2026-12-03T00:00:00.000Z', stale: false }, idle: [], positions: [], gas: { symbol: 'MON', amount: '0' }, totalUsdc: '0', ...over })
+  test('a money map with a fresh Monad chain at zero: the card; without a Monad chain, or a stale one: the dashboard', async () => {
+    const withMonad = map()
+    withMonad.chains.push(monadChain())
+    expect(shown((await renderTab('/', onMonad, { ...zero, money: withMonad }, [], { monad: {} })).html)).toContain('data-testid="deposit-first"')
+    expect(shown((await renderTab('/', onMonad, { ...zero, money: map() }, [], { monad: {} })).html)).not.toContain('data-testid="deposit-first"')
+    const stale = map()
+    stale.chains.push(monadChain({ read: { block: 1, at: '2026-12-03T00:00:00.000Z', stale: true } }))
+    expect(shown((await renderTab('/', onMonad, { ...zero, money: stale }, [], { monad: {} })).html)).not.toContain('data-testid="deposit-first"')
+  })
+  test('an operation of the Monad sleeve on its way, or its history not read: the dashboard', async () => {
+    const leaving: OpView = { opId: 'own-1-exit', kind: 'exit', state: 'submitted', txHash: tx(7), updatedAt: '2026-12-03T00:00:00.000Z' }
+    expect(shown((await renderTab('/', onMonad, zero, [], { monad: { f: zero, ops: [leaving] } })).html)).not.toContain('data-testid="deposit-first"')
+    expect(shown((await renderTab('/', onMonad, zero, [], { monad: { f: zero, ops: 'none' } })).html)).not.toContain('data-testid="deposit-first"')
+  })
+  test('a move from Ethereum in any state but filled, failed or refunded: the dashboard', async () => {
+    for (const route of ['sending', 'submitted', 'some_future_state']) expect(shown((await renderTab('/', on, zero, [], { route })).html)).not.toContain('data-testid="deposit-first"')
+    for (const route of ['filled', 'failed', 'refunded']) expect(shown((await renderTab('/', on, zero, [], { route })).html)).toContain('data-testid="deposit-first"')
+  })
+  test('never funded with rows (an armed approval, a failed transfer): History shows them, no pointer', async () => {
+    const failed: OpView = { opId: 'own-2-transfer', kind: 'transfer', state: 'failed', updatedAt: '2026-12-02T00:00:00.000Z' }
+    const { html } = await renderTab('/history', on, zero, [armed, failed])
+    expect(html).not.toContain('data-testid="history-empty"')
+    expect(html).toMatch(/data-testid="tab-history"(?! hidden)/)
   })
 })

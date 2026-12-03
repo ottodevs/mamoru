@@ -38,7 +38,7 @@ import { JPYT_CAPTION, receiveLine, withdrawOptions } from '../lib/withdraw-asse
 import { DepositDetails, hasMoney } from './add-money.tsx'
 import { fundsElsewhere, WrongNetwork } from '../components/other-chain-notice.tsx'
 import { DepositFirst, depositFirstCopy, EmptyPointer } from '../components/deposit-first.tsx'
-import { emptyAccount } from '../lib/empty-account.ts'
+import { emptyAccount, opOnItsWay } from '../lib/empty-account.ts'
 import { ExampleAccount, exampleCopy, ExampleNotice } from '../components/example-account.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
 import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
@@ -1756,12 +1756,34 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   const bridgeUnknown = !bridgeNone && (bridgeOut.data === undefined || bridgeOut.isError)
   // Every watched chain must have been observed: a 'not_observed' one (read failed or skipped) is a balance not known.
   const notObserved = (otherChains.data?.chains ?? []).some((c) => c.chainId !== otherChains.data?.accountChainId && c.status !== 'observed')
-  const elsewhere = !!otherKey && (otherUnknown || bridgeUnknown || notObserved || fundsElsewhere(otherChains.data).length > 0 || (route !== null && ['sending', 'deposited', 'unconfirmed', 'expired'].includes(route.state)))
+  // A move from Ethereum is in flight unless it ended (filled on Base, failed with nothing sent, refunded to Ethereum,
+  // where the read above sees it): any other state, today's or a future one, fails closed.
+  const elsewhere = !!otherKey && (otherUnknown || bridgeUnknown || notObserved || fundsElsewhere(otherChains.data).length > 0 || (route !== null && !['filled', 'failed', 'refunded'].includes(route.state)))
   // Without the money map, the Monad sleeve counts only from a read that answered last time, from the operator, with
   // every vault valued: a zero kept beside a failed poll is not a zero. Positions there are money whatever their value.
   const m = monadFunding.data
+  // The Monad sleeve's own operations (a leave, a burn to Base): one on its way is money moving. Read only for the flag.
+  const monadOps = useOps(depositFirstOn && monadSleeve ? monadSleeve.accountKey : undefined, true)
+  const monadOpsKnown = !monadSleeve || (monadOps.isSuccess && !monadOps.isError)
+  // With the money map, Monad counts as read only when the map has a fresh Monad chain; else its own read decides.
+  const mapHasMonad = !!f?.money?.chains.some((c) => c.chainId === 143 && !c.read.stale && c.read.at !== null)
   // The same test as Base: anything there or on its way (an engine step, a position, cbBTC, any token) counts as money.
-  const monadForEmpty = !monadSleeve ? 0n : m === undefined || monadFunding.isError || monadFunding.isPlaceholderData ? null : emptyAccount({ f: m, live: true, price, otherChainsUsdc: 0n, ops: [], elsewhere: false }) === null ? DUST_USDC : 0n
+  // Monad for the empty test: null = not known, DUST_USDC = money there or moving, 0n = a known zero. The map's Monad chain
+  // when it has a fresh one (its money is then in the map's own total), else the sleeve's own last good read.
+  const monadMoving = (monadOps.data?.ops ?? []).some(opOnItsWay)
+  const monadForEmpty = !monadSleeve
+    ? 0n
+    : !monadOpsKnown
+      ? null
+      : monadMoving
+        ? DUST_USDC
+        : f?.money && mapHasMonad
+          ? 0n
+          : m === undefined || monadFunding.isError || monadFunding.isPlaceholderData
+            ? null
+            : emptyAccount({ f: m, live: true, price, otherChainsUsdc: 0n, ops: [], elsewhere: false }) === null
+              ? DUST_USDC
+              : 0n
   const empty = depositFirstOn ? emptyAccount({ f, live: !liveDown && !past, price, otherChainsUsdc: monadForEmpty, ops: ops.isSuccess ? opList : null, elsewhere }) : null
   // Zero on the poll but the history not read yet: the loading look, never a flash of 0.00 before the deposit card.
   // Only the first load of the history, and only for an account with nothing anywhere (every chain, positions); a failed
@@ -1771,6 +1793,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   const emptyPending = depositFirstOn && ops.isPending && emptyAccount({ ...emptyInputs, ops: [] }) !== null
   // The example account, only on request and only while the account is empty: this tab's state, never stored, never
   // sent; money arriving ends it. Its notice sits in the frame on every tab (#510) with the deposit and the way out.
+  // History's own pointer only when there is truly nothing in it: rows of any kind are never hidden.
+  const historyNone = empty === 'never' && ops.isSuccess && opList.length === 0
   const [exampleAsked, setExampleAsked] = useState(false)
   const example = exampleAsked && !!empty
   // The ask ends with the empty state: money arriving closes the example for good, never to reopen it on its own later.
@@ -2040,8 +2064,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
       ) : null}
       {/* History stays mounted on every tab, hidden but on the other three, so its filter, its pages and what arrived
           while it was away (#235's glow) survive a tab switch. */}
-      {tab === 'history' && (example || empty === 'never') ? <EmptyPointer line={example ? exampleCopy.history : depositFirstCopy.historyNever} testid="history-empty" onAdd={example ? () => setExampleAsked(false) : undefined} /> : null}
-      <div className="tab-history" hidden={tab !== 'history' || example || empty === 'never'} data-testid="tab-history">
+      {tab === 'history' && (example || historyNone) ? <EmptyPointer line={example ? exampleCopy.history : depositFirstCopy.historyNever} testid="history-empty" onAdd={example ? () => setExampleAsked(false) : undefined} /> : null}
+      <div className="tab-history" hidden={tab !== 'history' || example || historyNone} data-testid="tab-history">
         <History ops={opList} onRetry={retry} loaded={ops.isSuccess} pending={ops.isPending} live={noPositions ? null : (plan?.id ?? null)} />
       </div>
       <SiteFooter />
