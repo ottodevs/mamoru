@@ -1,15 +1,14 @@
 // The merge queue (lib/queue.ts, otto/mamoru#514) and the merges that need no coordinator (lib/automerge.ts, #506).
 // Usage: bun run queue                          the queue in merge order, and why each pull request waits
 //        bun run queue --apply                  claims the lease as timer-automerge-<run> only when it is free, merges the
-//                                               T1/T2 pull requests at the front of the queue with merge-pr.sh, releases it
-//        bun run queue close <p> --reason "…"   nothing below priority <p> (hotfix|p0|p1|p2|p3|none) merges on its own
+//                                               T1 pull requests from the front of the queue with merge-pr.sh, releases it
+//        bun run queue close --reason "…"       nothing merges on its own and the release train stops
 //        bun run queue open                     opens it again
-// Reorder with labels on GitHub: hotfix > p0 > p1 > p2 (none) > p3.
+// Reorder with labels on GitHub: hotfix > p0 > p1 > p2 (none) > p3. Labels order; they never let anything through.
 import { join } from 'node:path'
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { readFileSync } from 'node:fs'
 import { blockers, diffPaths, latestVerdict, type Pr } from './lib/automerge.ts'
-import { capLeft, DAILY_CAP, order, parseClosed, priorityOf, PRIORITIES, TREE_CLOSED_VAR } from './lib/queue.ts'
+import { capLeft, closedFromVariables, DAILY_CAP, order, priorityOf, takeable, TREE_CLOSED_VAR } from './lib/queue.ts'
 import { tierOfAll } from './lib/risk-tier.ts'
 
 const repo = 'ottodevs/mamoru'
@@ -43,23 +42,16 @@ const sub = process.argv[2]
 if (sub === 'close' || sub === 'open') {
   const i = process.argv.indexOf('--reason')
   const reason = i >= 0 ? (process.argv[i + 1] ?? '').trim() : ''
-  const allow = (process.argv[3] ?? '').toLowerCase()
-  if (sub === 'close' && (![...PRIORITIES, 'none'].includes(allow) || reason.length < 10))
-    throw new Error('usage: queue close <hotfix|p0|p1|p2|p3|none> --reason "<why, in words>"')
-  if (sub === 'close') gh(['variable', 'set', TREE_CLOSED_VAR, '-R', repo, '--body', `${allow}: ${reason}`])
+  if (sub === 'close' && reason.length < 10) throw new Error('usage: queue close --reason "<why, in words>"')
+  if (sub === 'close') gh(['variable', 'set', TREE_CLOSED_VAR, '-R', repo, '--body', reason])
   else gh(['variable', 'delete', TREE_CLOSED_VAR, '-R', repo])
-  const note = sub === 'close' ? `queue closed below ${allow}: ${reason}` : 'queue open'
+  const note = sub === 'close' ? `queue closed: ${reason}` : 'queue open'
   Bun.spawnSync(['tk', 'comment', 'forgejo:otto/mamoru#83', `${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC [queue] ${note}`])
   console.log(note)
   process.exit(0)
 }
-// A missing variable is an open queue; a gh failure is not read as "open".
-function readClosed() {
-  const r = Bun.spawnSync(['gh', 'variable', 'get', TREE_CLOSED_VAR, '-R', repo], { stdout: 'pipe', stderr: 'pipe' })
-  if (r.exitCode === 0) return parseClosed(r.stdout.toString())
-  if (/not found/i.test(r.stderr.toString())) return undefined
-  throw new Error(`gh variable get ${TREE_CLOSED_VAR} failed: ${r.stderr.toString().trim()}`)
-}
+// The list of variables, not a lookup of one: a failed read (no access, network) throws instead of reading as "open".
+const readClosed = () => closedFromVariables(JSON.parse(gh(['variable', 'list', '-R', repo, '--json', 'name,value'])) as { name: string; value: string }[])
 const closed = readClosed()
 
 const raw = JSON.parse(gh(['pr', 'list', '-R', repo, '--state', 'open', '--base', 'main', '--limit', '100', '--json', fields])) as Raw[]
@@ -106,9 +98,9 @@ const apto = (p: Pr) => {
 }
 const queue = order(prs.filter((p) => apto(p)).map((p) => ({ ...p, aptoAt: apto(p)!.at })))
 const unreviewed = prs.filter((p) => !apto(p)).sort((a, b) => a.number - b.number)
-const eligible = queue.filter((p) => blockers(p, owner, closed).length === 0)
+const eligible = takeable(queue, (p) => blockers(p, owner, closed).length === 0)
 
-if (closed) console.log(`QUEUE CLOSED${closed.allow === 'none' ? '' : ` below ${closed.allow}`}: ${closed.reason}\n`)
+if (closed) console.log(`QUEUE CLOSED: ${closed.reason}\n`)
 const nextForCoordinator = queue.find((p) => blockers(p, owner, closed).length > 0)
 queue.forEach((p, i) => {
   const why = blockers(p, owner, closed)
@@ -120,15 +112,10 @@ console.log(`\nwaiting for an APTO on their head: ${unreviewed.map((p) => `#${p.
 console.log(`${eligible.length} of ${queue.length} queued pull requests can merge without a coordinator${apply ? '' : ' (dry run)'}`)
 if (!apply || eligible.length === 0) process.exit(0)
 
-// The daily cap counts this machine's automatic merges (the queue runs on one machine, like releases).
-const logPath = process.env.MAMORU_AUTOMERGE_LOG ?? `${homedir()}/.local/state/mamoru-app/automerge.jsonl`
-const done = (() => {
-  try {
-    return readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map((l) => (JSON.parse(l) as { at: string }).at)
-  } catch {
-    return []
-  }
-})()
+// The daily cap counts the automatic merges on GitHub (label \`automerged\`), so every machine and session shares it.
+const AUTOMERGED = 'automerged'
+const since = new Date(Date.now() - 24 * 3_600_000).toISOString().slice(0, 19)
+const done = (JSON.parse(gh(['pr', 'list', '-R', repo, '--state', 'merged', '--label', AUTOMERGED, '--search', `merged:>=${since}Z`, '--limit', '100', '--json', 'mergedAt'])) as { mergedAt: string }[]).map((p) => p.mergedAt)
 const left = capLeft(done, new Date())
 if (left === 0) {
   console.log(`daily cap reached (${DAILY_CAP} automatic merges in 24 h); nothing merged.`)
@@ -162,8 +149,8 @@ try {
       failed++
       continue
     }
-    mkdirSync(join(logPath, '..'), { recursive: true })
-    appendFileSync(logPath, `${JSON.stringify({ pr: p.number, sha: now.headRefOid, at: new Date().toISOString() })}\n`)
+    gh(['label', 'create', AUTOMERGED, '-R', repo, '--force', '--color', 'BFD4F2', '--description', 'Merged by the merge queue without a coordinator'])
+    gh(['pr', 'edit', String(p.number), '-R', repo, '--add-label', AUTOMERGED])
     gh(['pr', 'comment', String(p.number), '-R', repo, '--body', `Merged by the merge queue (\`bun run queue\`): APTO on its head, deploy notes "None", every file T${tierOfAll(now.files)} or lower (otto/mamoru#514).`])
   }
 } finally {
