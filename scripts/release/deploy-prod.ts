@@ -12,7 +12,7 @@ import { OP_LOCK, refuseLeftoverWork, requireLease, underFlock } from './lib/lea
 import { $ } from 'bun'
 import { fetchRefs, isAncestor, revParse } from './lib/git.ts'
 import { runCheck } from './lib/check.ts'
-import { nextTag, parseProdArgs, prodTarget, soakVerdict } from './lib/gate.ts'
+import { nextTag, parseProdArgs, prodTarget, REFUSED_BEFORE_DEPLOY, soakVerdict } from './lib/gate.ts'
 import { withSnapshot } from './lib/snapshot.ts'
 import { currentVersionId, deploy, describeFailure, rollback as rollbackTo, rollbackCommand } from './lib/wrangler.ts'
 import { smokeTest, printSmoke } from './lib/smoke.ts'
@@ -27,9 +27,10 @@ refuseLeftoverWork()
 requireLease(process.env.MAMORU_COORD_AS)
 console.log('== deploy:prod ==')
 
+// Exit REFUSED_BEFORE_DEPLOY (lib/gate.ts): refused before `wrangler deploy` started, production untouched.
 const refuse = (reason: string): never => {
   console.error(`refusing: ${reason}`)
-  process.exit(1)
+  process.exit(REFUSED_BEFORE_DEPLOY)
 }
 
 // The sha is taken as written: a full 40-character commit id, never resolved from a name by git.
@@ -58,19 +59,22 @@ if (main! !== sha) console.log(`note: origin/main is ahead at ${main!.slice(0, 7
 let output: string
 let versionId: string | null
 let before: string | null
+let deployStarted = false
 try {
   ;({ output, versionId, before } = await withSnapshot(root, sha, async (dir) => {
     const appDir = `${dir}/apps/mamoru-app`
     await runCheck(dir)
     // Read inside the snapshot: fails closed (throws, aborts before deploying) on any read error.
     const before = await currentVersionId(appDir, '')
+    deployStarted = true
     const result = await deploy(appDir, '')
     return { ...result, before }
   }))
 } catch (err) {
   console.error('deploy:prod failed before or during `wrangler deploy`. Check `bunx wrangler deployments list --env ""` to see whether a new version went live.')
   console.error(describeFailure(err))
-  process.exit(1)
+  // Before `wrangler deploy` (the check, a read): nothing went live. During it: unknown, so it counts as touched.
+  process.exit(deployStarted ? 1 : REFUSED_BEFORE_DEPLOY)
 }
 
 console.log(output)

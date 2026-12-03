@@ -4,4 +4,4 @@ Description=Say on #83 that a Mamoru release tick failed (otto/mamoru#524)
 [Service]
 Type=oneshot
 Environment=PATH=%h/.local/bin:/etc/profiles/per-user/%u/bin:/run/current-system/sw/bin
-ExecStart=/bin/sh -c 'tk comment forgejo:otto/mamoru#83 "$(date -u "+%%Y-%%m-%%d %%H:%%M") UTC [tick] the release tick failed: journalctl --user -u mamoru-release-tick -n 80. The queue and the train do nothing until it runs clean again."'
+ExecStart=/bin/sh -c 'tk comment forgejo:otto/mamoru#83 "$$(date -u "+%%Y-%%m-%%d %%H:%%M") UTC [tick] the release tick failed: journalctl --user -u mamoru-release-tick -n 80. The queue and the train do nothing until it runs clean again."'
