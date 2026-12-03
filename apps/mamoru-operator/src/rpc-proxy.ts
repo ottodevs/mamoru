@@ -295,6 +295,32 @@ export function labelProviders(providers: string[]): Map<string, string> {
 /** otto/mamoru#459: HyperSync's label in /metrics (rpc counters, log ranges), beside the providers' host labels. */
 export const HYPERSYNC_LABEL = 'hypersync'
 
+/**
+ * otto/mamoru#461 (step 1): the JSON-RPC error a history-lane range gets when HyperSync cannot serve it now and the
+ * keyed providers would need more than `historyKeyedMaxBlocks` for it. -32002 (EIP-1474 "resource unavailable"), not
+ * -32005: viem retries -32005 at once (three times within a second), which would only spend HyperSync's minute budget
+ * again; this one is not retried by the client, and the engine reads the range again on a later review.
+ */
+export const HISTORY_QUEUED_CODE = -32002
+export const HISTORY_QUEUED = 'history_queued'
+/** How long a queued history range waits before it is asked again (the data's hint; the engine retries on its own review). */
+export const HISTORY_RETRY_MS = 60_000
+/** The query parameter of the history lane (`?lane=history`). */
+export const HISTORY_LANE = 'history'
+
+/** otto/mamoru#461 (step 1): a proxy URL (with its component path) on the history lane. */
+export function historyLaneUrl(url: string): string {
+  const u = new URL(url)
+  u.searchParams.set('lane', HISTORY_LANE)
+  return u.toString()
+}
+
+/** otto/mamoru#461 (step 1): whether a JSON-RPC error is the proxy's queued answer for a history range. */
+export function historyQueued(err: unknown): boolean {
+  const e = err as { code?: unknown; data?: { reason?: unknown } } | null
+  return !!e && e.code === HISTORY_QUEUED_CODE && e.data?.reason === HISTORY_QUEUED
+}
+
 /** otto/mamoru#459: how long one read of the chain's finalized block serves the log ranges of a proxy. */
 const FINALIZED_TTL_MS = 30_000
 /** otto/mamoru#459: what a range waits for the finalized block before the providers read it all: most of the deadline is theirs. */
@@ -403,6 +429,14 @@ export type RpcProxyOptions = {
    * as every range is); default MAMORU_HYPERSYNC_SPOT_BLOCKS or 10. 0: no comparison when HyperSync covers the range.
    */
   hypersyncSpotBlocks?: number
+  /**
+   * otto/mamoru#461 (step 1): on the history lane (a request to `<path>?lane=history`: the engine's position history and
+   * mint-block reads), a range that reaches more than this many blocks at or below the finalized block, which HyperSync
+   * did not serve, is refused as queued (HISTORY_QUEUED, `historyQueued`) instead of paged through the keyed providers;
+   * the engine keeps what it read and asks again on a later review. Only with HyperSync on (`hypersync`). Default:
+   * MAMORU_HISTORY_KEYED_MAX_BLOCKS, else two pages of the upstream's log range (20,000 blocks on a 10,000-block range).
+   */
+  historyKeyedMaxBlocks?: number
   /**
    * otto/mamoru#500: the chain tail (chain-tail.ts) for this proxy's chain, or null (the default: off). Built by the boot
    * from MAMORU_CHAIN_TAIL; never for a loopback upstream (a fork is not mainnet). Needs `chainId`.
@@ -596,6 +630,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   }
   /** The component that made the request being served: the path the proxy was called on (`/c/<component>`), for the counters only. */
   const caller = new AsyncLocalStorage<Component>()
+  /** otto/mamoru#461 (step 1): whether the request being served came on the history lane (`?lane=history`). */
+  const lane = new AsyncLocalStorage<boolean>()
   /**
    * otto/mamoru#499: the provider requests one incoming request made (post() and HyperSync pages): one answered with none
    * is counted as saved for its component and method (/metrics `rpc.saved`). A request that shares another's read in
@@ -989,6 +1025,9 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     }
     let logs: unknown[] | null = null
     if (hyper && to - from + 1n > BigInt(hyperMinBlocks)) logs = await hyperRange(filter, from, to, seen, deadline)
+    // otto/mamoru#461 (step 1): a wide finalized history range HyperSync did not serve waits for a later review, never
+    // the keyed providers (live 3 Dec on Base: thousands of keyed requests an hour for history backfills).
+    if (logs === null && hyper && lane.getStore() === true) await queueWideHistory(from, to, deadline)
     logs ??= await providerLogs(filter, from, to, seen, deadline)
     if (tail && tail.mode === 'shadow' && sel && sel.address.length) {
       const component = caller.getStore() ?? 'unlabelled'
@@ -1110,6 +1149,22 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     }
     if (metrics) safeMetrics(() => metrics.recordLogRange(HYPERSYNC_LABEL, 'accepted'))
     return [...read.logs.filter((l) => BigInt(l.blockNumber) < tailFrom), ...tail]
+  }
+  /**
+   * otto/mamoru#461 (step 1): throws HISTORY_QUEUED when more than `historyKeyedMax` blocks of [from, to] are at or below
+   * the finalized block (all of it when that block is unknown); returns otherwise, and the providers read the range.
+   */
+  async function queueWideHistory(from: bigint, to: bigint, deadline: number): Promise<void> {
+    // Two pages of the upstream's range (10,000 blocks when it has none).
+    const upstreamRange = Number.isFinite(logProviders[0]!.logRange) ? logProviders[0]!.logRange : 10_000
+    const historyKeyedMax = opts.historyKeyedMaxBlocks ?? wholeFromEnv('MAMORU_HISTORY_KEYED_MAX_BLOCKS', 2 * upstreamRange)
+    const finalized = await finalizedBlock(deadline)
+    const end = finalized === null || finalized > to ? to : finalized
+    const deep = end >= from ? end - from + 1n : 0n
+    if (deep <= BigInt(historyKeyedMax)) return
+    const message = `eth_getLogs: history range of ${deep} finalized blocks queued until HyperSync can read it (not paged through the keyed providers)`
+    if (process.env.MAMORU_RPC_LOG) console.log(`[rpc] ${message}`)
+    throw Object.assign(new Error(message), { rpc: { code: HISTORY_QUEUED_CODE, message, data: { reason: HISTORY_QUEUED, retryAfterMs: HISTORY_RETRY_MS, from: `0x${from.toString(16)}`, to: `0x${to.toString(16)}` } } })
   }
   /** The range from the RPC providers, witnessed (the path every range took before HyperSync). */
   async function providerLogs(filter: any, from: bigint, to: bigint, seen: Witnessed, deadline: number): Promise<unknown[]> {
@@ -1380,7 +1435,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       const payload = (await req.json()) as Req | Req[]
       const seen: Witnessed = new Map()
       const answer = () => (Array.isArray(payload) ? Promise.all(payload.map((m) => handle(m, seen))) : handle(payload, seen))
-      return Response.json(await caller.run(componentOf(new URL(req.url).pathname), answer))
+      const u = new URL(req.url)
+      return Response.json(await caller.run(componentOf(u.pathname), () => lane.run(u.searchParams.get('lane') === HISTORY_LANE, answer)))
     },
   })
   tail?.run()

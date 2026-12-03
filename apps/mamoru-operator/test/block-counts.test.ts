@@ -31,6 +31,7 @@ const ALLOWED: Record<string, string> = {
   MONAD_HISTORY_LAG_BLOCKS: 'search budget in blocks (Monad only)',
   MONAD_CATCH_UP_BLOCKS: 'search budget in blocks (Monad only)',
   BASE_CATCH_UP_BLOCKS: 'search budget in blocks (Base only)',
+  BASE_FINALIZED_HISTORY_BLOCKS: 'RPC request size of one finalized history read, which HyperSync pages (Base only, #461)',
   // Reorg depth: a fixed depth on every chain, the same rule whatever tags a node serves (deposits.ts).
   DEPOSIT_CONFIRM_BLOCKS: 'the default for a caller without a chain; the operator uses DEPOSIT_CONFIRM_SECONDS',
   // Ethereum sibling scan: chain 1, not an engine chain.

@@ -22,6 +22,7 @@ import {
   SharedGuardReads,
   principalOwedBefore,
   readPositionHistory,
+  readMintBlocks,
   type ChainPositionEvent,
   readUserOpEvent,
   type UserOpEventRead,
@@ -396,6 +397,8 @@ const MAX_WAIT_BLOCKS = 32
  * of the upstream's 10,000-block log range.
  */
 export const HISTORY_IDLE_BLOCKS = 9_000n
+/** otto/mamoru#461 (step 1): after a mint-block read that failed or left a position without one, the next waits this long. */
+export const MINT_READ_RETRY_MS = 2 * 60_000
 /** Live: after a bundler rejection that left the nonce unmoved, the same premise or kind+pool is not proposed again for this long. */
 export const UNINCLUDABLE_BACKOFF_SECONDS = 600n
 /**
@@ -491,6 +494,21 @@ export type EngineConfig = {
   historyLean?: () => boolean
   /** otto/mamoru#461: blocks the positions of `historyLean` were minted in, by tokenId (the operator's record of this engine's mints). */
   mintedAt?: Readonly<Record<string, string>>
+  /**
+   * otto/mamoru#461 (step 1): with `historyLean` on, the mint block of a position new to the history cursor that
+   * `mintedAt` does not know is read (readMintBlocks: one eth_getLogs of the position manager's mints up to the finalized
+   * block) and handed to `onMintBlocks`, once. Until it is known the review fails OBS_RPC_UNAVAILABLE (read again after
+   * MINT_READ_RETRY_MS) instead of reading that position's history from the account's activation. Absent: as before.
+   */
+  mintLookup?: boolean
+  /**
+   * otto/mamoru#461 (step 1): the RPC URL the position history and the mint blocks are read from (the operator's proxy
+   * history lane, `historyLaneUrl`: a wide finalized range HyperSync cannot serve now is queued, never paged through the
+   * keyed providers). Absent: `rpcUrl`.
+   */
+  historyRpcUrl?: string
+  /** otto/mamoru#461 (step 1): ObserveInput.historyFinalizedStep (0: the finalized part in one read). Absent: as before. */
+  historyFinalizedStep?: bigint
   /** Session uses already confirmed on chain before this engine started (restart): replayed into the ledger so caps and usage limits count them. */
   priorIncluded?: { permissionId: Hex; calls: Execution[] }[]
   /**
@@ -677,6 +695,8 @@ export type EngineHooks = {
    * operator records it as admitted), with the block it was minted in.
    */
   onMinted?: (tokenId: bigint, block?: bigint) => void
+  /** otto/mamoru#461 (step 1): mint blocks read for positions the engine did not mint itself (`mintLookup`), to be kept. */
+  onMintBlocks?: (minted: ReadonlyMap<string, bigint>) => void
   /** Whether one more position may be minted (the live operator: under MAX_INVENTORY admitted). Absent: always. */
   mintAllowed?: () => boolean
   /**
@@ -841,6 +861,11 @@ export class Engine {
   private readonly historyCursor: HistoryCursor
   /** otto/mamoru#461: the block each position was minted in, when known (`EngineConfig.mintedAt` and this engine's own mints). */
   private readonly mintedAt = new Map<string, bigint>()
+  /** otto/mamoru#461 (step 1): no mint-block read before this time (ms), after one that failed or left an id unknown. */
+  private mintReadAt = 0
+  private mintReadError = ''
+  /** otto/mamoru#461 (step 1): the client of the history lane (`historyRpcUrl`), else the engine's. */
+  private readonly historyClient: PublicClient
 
   /** otto/mamoru#461: the history reads' HistoryLean when `historyLean` is on; undefined otherwise. */
   private historyLean(): HistoryLean | undefined {
@@ -916,6 +941,7 @@ export class Engine {
       }
     }
     this.client = rpcClient(cfg.rpcUrl)
+    this.historyClient = cfg.historyRpcUrl ? rpcClient(cfg.historyRpcUrl) : this.client
     this.registry = cfg.registry ?? baseRegistry
     this.v3 = uniswapV3(this.registry)
     this.multicall3 = multicall3Of(this.registry)
@@ -1001,7 +1027,43 @@ export class Engine {
   }
 
   async observe(): Promise<Observation> {
+    await this.resolveMintBlocks()
     return this.withAdmission(await this.observeChain())
+  }
+
+  /**
+   * otto/mamoru#461 (step 1): the mint block of every position whose history the cursor has yet to read (`mintLookup`),
+   * so that history starts at the mint and never at the account's activation. One read for every id without one; what
+   * it finds is kept (`onMintBlocks`). An id with no mint at or below the finalized block read up to, and no token then
+   * (`absent`), has no history there: its floor is the block after (kept in memory only, not as a mint). Unknown after a
+   * failed read, or not found while its token existed: the review fails OBS_RPC_UNAVAILABLE and the read is tried again
+   * after MINT_READ_RETRY_MS.
+   */
+  private async resolveMintBlocks(): Promise<void> {
+    if (!this.cfg.mintLookup || !this.historyLean()) return
+    const c = this.historyCursor
+    const held = c.fromBlock === this.historyFromBlock ? c.ids : new Set<string>()
+    const unknown = this.allowedTokenIds.filter((id) => !this.mintedAt.has(id.toString()))
+    const fresh = () => unknown.filter((id) => !held.has(id.toString()) && !this.mintedAt.has(id.toString()))
+    if (fresh().length === 0) return
+    if (Date.now() >= this.mintReadAt) {
+      try {
+        const { minted, through, absent } = await readMintBlocks(this.historyClient, unknown, this.registry)
+        for (const [id, block] of minted) this.mintedAt.set(id, block)
+        if (minted.size) this.hooks.onMintBlocks?.(minted)
+        for (const id of absent) this.mintedAt.set(id, through + 1n)
+        const open = unknown.length - minted.size - absent.length
+        this.mintReadAt = open > 0 ? Date.now() + MINT_READ_RETRY_MS : 0
+        this.mintReadError = open > 0 ? `no mint found at or below block ${through} for a position that existed there` : ''
+      } catch (e) {
+        this.mintReadAt = Date.now() + MINT_READ_RETRY_MS
+        // The proxy's own words (viem's `details`: why the range was queued) before viem's generic first line.
+        const details = (e as { details?: unknown })?.details
+        this.mintReadError = typeof details === 'string' && details ? `${details.slice(0, 200)}; ${thrownSummary(e)}` : thrownSummary(e)
+      }
+    }
+    const left = fresh()
+    if (left.length) throw new ReasonError('OBS_RPC_UNAVAILABLE', `history: mint block of position ${left.join(', ')} not known yet, read again later${this.mintReadError ? ` (${this.mintReadError})` : ''}`)
   }
 
   /**
@@ -1069,6 +1131,8 @@ export class Engine {
       historyCursor: this.historyCursor,
       ...(this.cfg.catchUpBlocks !== undefined ? { catchUpBlocks: this.cfg.catchUpBlocks, depositsCursor: this.depositsCursor } : {}),
       ...(this.historyLean() ? { historyLean: this.historyLean() } : {}),
+      ...(this.historyClient !== this.client ? { historyClient: this.historyClient } : {}),
+      ...(this.cfg.historyFinalizedStep !== undefined ? { historyFinalizedStep: this.cfg.historyFinalizedStep } : {}),
       poolCache: this.cfg.poolCache,
       intents: this.cfg.intents?.() ?? { paused: false, exitRequested: false },
       slot: live ? { opId: live.opId, state: live.state } : null,
