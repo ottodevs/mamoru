@@ -158,7 +158,10 @@ try {
     // on its branch, open, instead of going with a deleted branch.
     run(['scripts/merge-pr.sh', String(p.number), '--keep-branch'], { MAMORU_COORD_AS: as, MAMORU_EXPECT_HEAD: now.headRefOid, MAMORU_PREPUSH_CHECK: '1' }) !== 0) {
       failed++
-      Bun.spawnSync(['gh', 'pr', 'edit', String(p.number), '-R', repo, '--remove-label', AUTOMERGED])
+      // Off again only if the pull request is still open: a merge that happened while the script saw a failure stays
+      // counted, and a failed read leaves the label on (over-counts).
+      const st = Bun.spawnSync(['gh', 'pr', 'view', String(p.number), '-R', repo, '--json', 'state', '-q', '.state'], { stdout: 'pipe' })
+      if (st.exitCode === 0 && st.stdout.toString().trim() === 'OPEN') Bun.spawnSync(['gh', 'pr', 'edit', String(p.number), '-R', repo, '--remove-label', AUTOMERGED])
       continue
     }
     gh(['pr', 'comment', String(p.number), '-R', repo, '--body', `Merged by the merge queue (\`bun run queue\`): APTO on its head, deploy notes "None", every file T${tierOfAll(now.files)} or lower (otto/mamoru#514).`])
