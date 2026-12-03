@@ -264,11 +264,18 @@ describe('notices about funds, a signature or a pending action are in the frame,
       expect(html.match(/data-testid="restart"/g)?.length).toBe(1)
     }
   })
-  test('an operation to approve again: on every tab until one of its kind is sent again', async () => {
-    const failed = { opId: 'own-2-transfer', kind: 'transfer', state: 'failed', amountUsdc: '5000000', updatedAt: new Date(Date.now() - 3_600_000).toISOString() } as OpView
+  test('an operation to approve again: on every tab while it is the last of its kind the owner sent, for a week', async () => {
+    const failed = { opId: 'own-20-transfer', kind: 'transfer', state: 'failed', amountUsdc: '5000000', updatedAt: new Date(Date.now() - 3_600_000).toISOString() } as OpView
     for (const path of TABS) expect(inFrame((await page(path, saved, still(), [failed, ...v23Ops()])).html, 'retry-note')).toBe(true)
-    const later = { opId: 'own-3-transfer', kind: 'transfer', state: 'confirmed', amountUsdc: '5000000', updatedAt: new Date(Date.now() - 60_000).toISOString() } as OpView
+    const later = { opId: 'own-21-transfer', kind: 'transfer', state: 'confirmed', amountUsdc: '5000000', updatedAt: new Date(Date.now() - 60_000).toISOString() } as OpView
     expect((await page('/', saved, still(), [later, failed])).html).not.toContain('data-testid="retry-note"')
+    // Sent before a withdraw that went through, failed after it (a timeout): already redone, never offered again.
+    const lateFailure = { ...failed, updatedAt: new Date().toISOString() }
+    const redone = { ...later, updatedAt: new Date(Date.now() - 120_000).toISOString() }
+    expect((await page('/', saved, still(), [lateFailure, redone])).html).not.toContain('data-testid="retry-note"')
+    // Older than a week: a row of History only.
+    const old = { ...failed, updatedAt: new Date(Date.now() - 8 * 86_400_000).toISOString() }
+    expect((await page('/', saved, still(), [old])).html).not.toContain('data-testid="retry-note"')
   })
 })
 
