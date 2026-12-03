@@ -21,7 +21,7 @@ import { nextTag } from './lib/gate.ts'
 import { closedFromApi, TREE_CLOSED_VAR } from './lib/queue.ts'
 import { appendReleaseLog, readReleaseLog } from './lib/release-log.ts'
 import { smokeTest } from './lib/smoke.ts'
-import { decide, prodSha, windowText, PROD_WINDOW, type Batch, type FreezeRecord, type GoRecord, type Objection, type TrainInput } from './lib/train.ts'
+import { candidate, decide, mayStartDeploy, openObjections, parseArgs, prodSha, windowText, PROD_WINDOW, type Batch, type FreezeRecord, type GoRecord, type Objection, type TrainInput } from './lib/train.ts'
 import { errorsHealthy, tokenFromWranglerOutput, workerCounts } from './lib/worker-errors.ts'
 import { currentVersionId, rollback } from './lib/wrangler.ts'
 import { REFUSED_BEFORE_DEPLOY } from './lib/gate.ts'
@@ -81,26 +81,35 @@ if (argv[0] === 'go') {
   process.exit(0)
 }
 
-const noteOf = () => {
-  const i = argv.indexOf('--note')
-  return i >= 0 ? (argv[i + 1] ?? '').trim() : ''
-}
 const append = (file: string, rec: object) => {
   mkdirSync(state, { recursive: true })
   appendFileSync(file, `${JSON.stringify(rec)}\n`)
 }
+const oneLine = (note: string | undefined) => (note ?? '').trim().length >= 10 && !/\n/.test(note!)
+/** What lets a release through (a freeze, its cancellation, a withdrawal) is written only by the live lease holder
+ * (MAMORU_COORD_AS or --as): the train's ticks hold the same lease, so such a write never lands between a tick's reads
+ * and its action. An objection only stops things, so anyone may write one; the train reads them again before deploying. */
+function assertLease(as?: string) {
+  const r = Bun.spawnSync(['bun', 'scripts/release/coord.ts', 'assert', ...(as ? ['--as', as] : [])], { cwd: root, stdout: 'pipe', stderr: 'pipe' })
+  if (r.exitCode !== 0) throw new Error(`hold the coordinator lease first (bun run coord claim --as <you>): ${r.stderr.toString().trim()}`)
+}
 
 if (argv[0] === 'freeze') {
-  const note = noteOf()
-  if (note.length < 10 || /\n/.test(note)) throw new Error('usage: train freeze <full sha of what beta runs> --note "<who froze it, what was reverted>" | train freeze --cancel --note "<why>"')
-  if (argv.includes('--cancel')) {
+  const usage = 'usage: train freeze <full sha of what beta runs> --note "<who froze it, what was reverted>" | train freeze --cancel --note "<why>"'
+  const a = parseArgs(argv.slice(1), { values: ['note', 'as'], flags: ['cancel'] })
+  const note = a.values.note?.trim() ?? ''
+  if (!oneLine(note)) throw new Error(usage)
+  if (a.flags.has('cancel')) {
+    if (a.positional.length > 0) throw new Error(usage)
+    assertLease(a.values.as)
     append(freezeLog, { sha: '', at: new Date().toISOString(), note, cancel: true } satisfies FreezeRecord)
     note83(`freeze cancelled: ${note}. No candidate this week; beta follows main again.`)
     console.log('freeze cancelled')
     process.exit(0)
   }
-  const sha = argv[1] ?? ''
-  if (!SHA.test(sha)) throw new Error('train freeze needs the full 40-character sha')
+  const sha = a.positional[0] ?? ''
+  if (a.positional.length !== 1 || !SHA.test(sha)) throw new Error(usage)
+  assertLease(a.values.as)
   // The candidate is what beta runs, nothing else: deploy:prod only ships the tip of beta.
   await fetchRefs(root, 'main', 'beta')
   const beta = await revParse(root, 'origin/beta')
@@ -112,15 +121,31 @@ if (argv[0] === 'freeze') {
 }
 
 if (argv[0] === 'object') {
-  const pr = Number(argv[1])
-  const note = noteOf()
-  if (!Number.isInteger(pr) || pr <= 0 || note.length < 10 || /\n/.test(note))
+  const a = parseArgs(argv.slice(1), { values: ['note', 'as'], flags: ['withdraw'] })
+  const pr = Number(a.positional[0])
+  const note = a.values.note?.trim() ?? ''
+  if (a.positional.length !== 1 || !/^[1-9]\d*$/.test(a.positional[0]!) || !oneLine(note))
     throw new Error('usage: train object <pr number> --note "<what fails, where, who saw it>" [--withdraw]')
-  const withdrawn = argv.includes('--withdraw')
+  const withdrawn = a.flags.has('withdraw')
+  if (withdrawn) assertLease(a.values.as)
   append(objectionLog, { pr, at: new Date().toISOString(), note, ...(withdrawn ? { withdrawn: true } : {}) } satisfies Objection)
   note83(withdrawn ? `objection to #${pr} withdrawn: ${note}` : `objection to #${pr}: ${note}. It stops the candidate until it is reverted and withdrawn.`)
   console.log(withdrawn ? `withdrawn #${pr}` : `objected #${pr}`)
   process.exit(0)
+}
+
+/** The open objections, each marked with whether its pull request is in what `beta` runs (its merge commit is an
+ * ancestor). A pull request GitHub cannot answer for stops the train: unknown is not "not in beta". */
+async function readObjections(beta: string): Promise<Objection[]> {
+  const open = openObjections(readJsonl<Objection>(objectionLog))
+  const out: Objection[] = []
+  for (const o of open.values()) {
+    const v = JSON.parse(gh(['pr', 'view', String(o.pr), '-R', repo, '--json', 'state,mergeCommit'])) as { state: string; mergeCommit: { oid: string } | null }
+    let inBeta = false
+    if (v.state === 'MERGED' && v.mergeCommit) inBeta = (await $`git merge-base --is-ancestor ${v.mergeCommit.oid} ${beta}`.cwd(root).quiet().nothrow()).exitCode === 0
+    out.push({ ...o, inBeta })
+  }
+  return out
 }
 
 // ---- with --apply, the lease first: everything below is read while holding it, so nothing changes under the decision.
@@ -195,7 +220,7 @@ async function tick(): Promise<number> {
     next: await batch(beta, main),
     gos: readJsonl<GoRecord>(goLog),
     freezes: readJsonl<FreezeRecord>(freezeLog),
-    objections: readJsonl<Objection>(objectionLog),
+    objections: await readObjections(beta),
     mainCiGreen: main === beta ? true : ciGreen(main),
     live: { prod: await currentVersionId(appDir, ''), beta: await currentVersionId(appDir, 'beta') },
     ...(existsSync(watchMarker) ? { pendingWatch: JSON.parse(readFileSync(watchMarker, 'utf8')) as { sha: string; at: string } } : {}),
@@ -215,6 +240,11 @@ async function tick(): Promise<number> {
   }
 
   if (action.kind === 'cut') {
+    // A freeze written since the reads holds beta: nothing is cut over it.
+    if (candidate(readJsonl<FreezeRecord>(freezeLog), await readReleaseLog())) {
+      console.log('a freeze was recorded meanwhile; not cutting')
+      return 0
+    }
     // GitHub refuses the push unless it fast-forwards beta and CI passed on the sha; deploy:beta refuses if beta moved.
     if (run(['git', 'push', 'origin', `${action.sha}:refs/heads/beta`]) !== 0) throw new Error(`push of ${short(action.sha)} to beta refused`)
     if (run(['bun', 'scripts/release/deploy-beta.ts', action.sha]) !== 0) throw new Error(`deploy:beta of ${short(action.sha)} failed (its output has the rollback command)`)
@@ -248,6 +278,19 @@ async function promote(action: Extract<ReturnType<typeof decide>, { kind: 'promo
     return 0
   }
 
+  // Last look before deploying, at what may have changed since the reads: the freeze (cancelled or replaced), the
+  // objections, and the clock (the window, with room for the deploy to finish inside it).
+  const still = candidate(readJsonl<FreezeRecord>(freezeLog), await readReleaseLog())
+  const objectedNow = (await readObjections(action.sha)).filter((o) => o.inBeta || input.ship.prs.some((p) => p.number === o.pr))
+  const stop =
+    still?.sha !== action.sha ? 'the freeze changed since the decision'
+    : objectedNow.length > 0 ? `objected meanwhile: ${objectedNow.map((o) => `#${o.pr}`).join(' ')}`
+    : !mayStartDeploy(new Date(), input.window ?? PROD_WINDOW) ? `too close to the end of the window (${windowText(input.window ?? PROD_WINDOW)})`
+    : ''
+  if (stop) {
+    askOnce(`stopped ${action.sha} ${stop}`, `not promoting ${short(action.sha)}: ${stop}`)
+    return 0
+  }
   mkdirSync(state, { recursive: true })
   writeFileSync(watchMarker, JSON.stringify({ sha: action.sha, at: new Date().toISOString() }))
   const args = [action.sha, `--min-soak-hours=${action.minSoakHours}`, '--auto-rollback', `--decided-by=${action.reason}`]

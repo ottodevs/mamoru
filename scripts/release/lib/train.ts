@@ -46,6 +46,10 @@ export function inWindow(now: Date, w: Window): boolean {
   const hour = Number(parts.find((p) => p.type === 'hour')!.value)
   return day === w.weekday && hour >= w.fromHour && hour < w.toHour
 }
+/** A production deploy may start only with 15 minutes of the window still ahead: the build and the deploy itself must
+ * not run past its end. Checked by decide() and again right before deploy:prod (the reads take time). */
+export const START_MARGIN_MS = 15 * 60_000
+export const mayStartDeploy = (now: Date, w: Window) => inWindow(now, w) && inWindow(new Date(now.getTime() + START_MARGIN_MS), w)
 export const windowText = (w: Window) => `${DAYS[w.weekday]} ${String(w.fromHour).padStart(2, '0')}:00–${String(w.toHour).padStart(2, '0')}:00 ${w.tz}`
 
 /** Thursday's freeze: `sha` is the Friday candidate (what beta ran when it was recorded). A record with `cancel` drops the
@@ -53,7 +57,36 @@ export const windowText = (w: Window) => `${DAYS[w.weekday]} ${String(w.fromHour
 export type FreezeRecord = { sha: string; at: string; note: string; cancel?: boolean }
 /** A piece of beta someone saw fail or regress. The newest record per pull request wins; `withdrawn` clears it (after its
  * revert, or when it was a false alarm, said in the note). */
-export type Objection = { pr: number; at: string; note: string; withdrawn?: boolean }
+export type Objection = { pr: number; at: string; note: string; withdrawn?: boolean; inBeta?: boolean }
+// `inBeta` is set by the train when it reads the log: the pull request's merge commit is in what beta runs. An objection
+// stops the candidate when its pull request is in the batch or in beta at all, so a piece production already runs and
+// that regressed on beta is not shipped again unseen.
+
+/** Arguments of the train's subcommands, strictly: `--name value` for the names in `values`, `--name` alone for `flags`,
+ * anything else starting with `--` refused, and a value never taken for a flag (`--note --withdraw` is a note). */
+export function parseArgs(args: readonly string[], spec: { values: string[]; flags: string[] }) {
+  const positional: string[] = []
+  const values: Record<string, string> = {}
+  const flags = new Set<string>()
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    if (!a.startsWith('--')) {
+      positional.push(a)
+      continue
+    }
+    const name = a.slice(2)
+    if (spec.flags.includes(name)) {
+      if (flags.has(name)) throw new Error(`--${name} given twice`)
+      flags.add(name)
+    } else if (spec.values.includes(name)) {
+      const v = args[++i]
+      if (v === undefined) throw new Error(`--${name} needs a value`)
+      if (name in values) throw new Error(`--${name} given twice`)
+      values[name] = v
+    } else throw new Error(`unknown option ${a}`)
+  }
+  return { positional, values, flags }
+}
 
 export function openObjections(objections: readonly Objection[]): Map<number, Objection> {
   const last = new Map<number, Objection>()
@@ -95,8 +128,10 @@ export type TrainInput = {
 export function candidate(freezes: readonly FreezeRecord[], records: readonly ReleaseRecord[]): FreezeRecord | undefined {
   const f = [...freezes].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).at(-1)
   if (!f || f.cancel) return undefined
-  // Production runs it: shipped. Rolled back after shipping, it is a candidate again, and decide() stops on it.
-  return f.sha === prodSha(records) ? undefined : f
+  // Consumed by its deploy: once production got that sha after the freeze (good or rolled back), the freeze is spent, so
+  // a later release or rollback never brings it back. A sha production already runs is nothing to ship either.
+  const deployed = records.some((r) => r.env === 'prod' && r.sha === f.sha && Date.parse(r.at) >= Date.parse(f.at))
+  return deployed || f.sha === prodSha(records) ? undefined : f
 }
 
 export type Action =
@@ -204,7 +239,8 @@ export function decide(input: TrainInput): Action {
       return { kind: 'coordinator', reason: `the candidate frozen at ${frozen.at.slice(0, 16)} is ${short(frozen.sha)} but beta runs ${short(beta)}: freeze what beta runs (\`bun run train freeze ${beta} --note "…"\`) or cancel the freeze.` }
     if (failedInProd(beta)) return { kind: 'coordinator', reason: `${short(beta)} failed in production and was rolled back: fix forward, then freeze again.` }
     const open = openObjections(input.objections)
-    const objected = input.ship.prs.filter((p) => open.has(p.number)).map((p) => `#${p.number} (${open.get(p.number)!.note})`)
+    const inShip = new Set(input.ship.prs.map((p) => p.number))
+    const objected = [...open.values()].filter((o) => inShip.has(o.pr) || o.inBeta).map((o) => `#${o.pr} (${o.note})`)
     if (objected.length > 0)
       return { kind: 'coordinator', reason: `objected in the candidate ${short(beta)}: ${objected.join('; ')}. Revert each on main, cut beta, freeze again, then \`bun run train object <pr> --withdraw --note "reverted in #…"\`.` }
     const go = [...input.gos].reverse().find((g) => g.sha === beta)
@@ -215,7 +251,7 @@ export function decide(input: TrainInput): Action {
     const soak = soakVerdict(records, beta, input.now, { minHours: minSoakHours })
     // No hours means no soak at all (no record of beta running it, or its smoke test failed): a person looks.
     if (!soak.ok) return { kind: soak.hours === undefined ? 'coordinator' : 'wait', reason: soak.reason }
-    if (!inWindow(input.now, window)) return { kind: 'wait', reason: `candidate ${short(beta)} (frozen ${frozen.at.slice(0, 16)}) is ready; it ships in the window, ${windowText(window)}.` }
+    if (!mayStartDeploy(input.now, window)) return { kind: 'wait', reason: `candidate ${short(beta)} (frozen ${frozen.at.slice(0, 16)}) is ready; it ships in the window, ${windowText(window)}.` }
     return { kind: 'promote', sha: beta, minSoakHours, soakedHours: soak.hours!, reason: `weekly release: T${tier}, frozen ${frozen.at.slice(0, 16)} (${frozen.note})${go ? `, GO ${go.at.slice(0, 16)}: ${go.note}` : ''}` }
   }
 
