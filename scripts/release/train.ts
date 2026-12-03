@@ -43,6 +43,13 @@ function gh(args: string[]): string {
   if (!r.ok) throw new Error(`gh ${args.slice(0, 3).join(' ')} failed: ${r.stderr.trim()}`)
   return r.stdout
 }
+/** A note on #83 once per key (the last one sent), recorded as sent only when it was. */
+function askOnce(key: string, text: string) {
+  const file = join(state, 'train-last-ask')
+  if ((existsSync(file) ? readFileSync(file, 'utf8') : '') === key || !note83(text)) return
+  mkdirSync(state, { recursive: true })
+  writeFileSync(file, key)
+}
 /** Best effort: true when the comment was written on #83. */
 const note83 = (text: string) => cmd(['tk', 'comment', 'forgejo:otto/mamoru#83', `${stamp()} UTC [train] ${text}`], 30_000).ok
 const readJsonl = <T>(path: string): T[] => (existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as T) : [])
@@ -141,13 +148,7 @@ async function tick(): Promise<number> {
   if (!apply || action.kind === 'wait') return 0
 
   if (action.kind === 'coordinator') {
-    // Once per state and reason, and written as sent only when it was.
-    const key = join(state, 'train-last-ask')
-    const ask = `${beta} ${main} ${action.reason}`
-    if ((existsSync(key) ? readFileSync(key, 'utf8') : '') !== ask && note83(`needs a coordinator: ${action.reason}`)) {
-      mkdirSync(state, { recursive: true })
-      writeFileSync(key, ask)
-    }
+    askOnce(`${beta} ${main} ${action.reason}`, `needs a coordinator: ${action.reason}`)
     return 0
   }
 
@@ -168,8 +169,11 @@ async function promote(action: Extract<ReturnType<typeof decide>, { kind: 'promo
   const errs = await errorsSince('mamoru-app-beta', new Date(Date.now() - action.soakedHours * 3_600_000), new Date())
   if (!smoke.ok || !errs.ok) {
     const why = [!smoke.ok ? `beta smoke test fails (${smoke.checks.filter((c) => !c.ok).map((c) => c.name).join(', ')})` : '', !errs.ok ? `beta errors: ${errs.detail}` : ''].filter(Boolean).join('; ')
-    note83(`not promoting ${short(action.sha)}: ${why}`)
-    throw new Error(why)
+    // Once per sha and kind of failure, like the coordinator ask: a note every tick would bury the ones that matter.
+    const kind = `${!smoke.ok ? 'smoke' : ''}${!errs.ok ? (/no requests/.test(errs.detail) ? 'no-traffic' : 'errors') : ''}`
+    askOnce(`not-promoting ${action.sha} ${kind}`, `not promoting ${short(action.sha)}: ${why}`)
+    console.error(`not promoting: ${why}`)
+    return 1
   }
   // The queue may have closed while the state was read and beta checked.
   const closed = readClosed()
@@ -201,14 +205,26 @@ async function promote(action: Extract<ReturnType<typeof decide>, { kind: 'promo
     if (!s.ok) failed = `prod smoke test failed ${(i + 1) * 200} s after deploy`
   }
   if (!failed) {
-    // An analytics read that fails is a failed watch, not a pass.
-    const e = await errorsSince('mamoru-app', new Date(deployed.at), new Date()).catch((err: unknown) => ({ ok: false, detail: `unreadable: ${err instanceof Error ? err.message : err}` }))
+    // An analytics read that fails is a failed watch, not a pass. No requests at all is read again once two minutes
+    // later (analytics lag behind on a quiet hour) before it counts as a failure.
+    const read = () => errorsSince('mamoru-app', new Date(deployed.at), new Date()).catch((err: unknown) => ({ ok: false, detail: `unreadable: ${err instanceof Error ? err.message : err}` }))
+    let e = await read()
+    if (!e.ok && /no requests/.test(e.detail)) {
+      await Bun.sleep(120_000)
+      e = await read()
+    }
     if (!e.ok) failed = `prod errors after deploy: ${e.detail}`
   }
 
   if (failed) {
-    // 1. The log says first that this release is not good, so no later run builds on it even if what follows fails.
-    await appendReleaseLog({ ...deployed, smokeOk: false, rolledBack: true, at: new Date().toISOString() })
+    // 1. The log says first that this release is not good, so no later run builds on it. A failed write does not stop
+    // the rollback: the watch marker still blocks the train, and the note says the log is behind.
+    let logged = ''
+    try {
+      await appendReleaseLog({ ...deployed, smokeOk: false, rolledBack: true, at: new Date().toISOString() })
+    } catch (err) {
+      logged = ` The release log could not be written (${err instanceof Error ? err.message : err}): add the failure record by hand.`
+    }
     // 2. Roll back, and check what Cloudflare runs afterwards.
     let restored = false
     try {
@@ -221,10 +237,10 @@ async function promote(action: Extract<ReturnType<typeof decide>, { kind: 'promo
     await closeQueue(`${restored ? 'rolled back' : 'ROLLBACK FAILED for'} ${short(action.sha)}: ${failed}`)
     note83(
       restored
-        ? `rolled back production to ${deployed.previousVersionId} (${failed})`
-        : `ROLLBACK FAILED: production may still run ${deployed.versionId} (${short(action.sha)}). Roll back by hand: (cd apps/mamoru-app && bunx wrangler rollback --env '' ${deployed.previousVersionId}). ${failed}`,
+        ? `rolled back production to ${deployed.previousVersionId} (${failed}).${logged}`
+        : `ROLLBACK FAILED: production may still run ${deployed.versionId} (${short(action.sha)}). Roll back by hand: (cd apps/mamoru-app && bunx wrangler rollback --env '' ${deployed.previousVersionId}). ${failed}.${logged}`,
     )
-    if (restored) rmSync(watchMarker, { force: true })
+    if (restored && !logged) rmSync(watchMarker, { force: true })
     throw new Error(failed)
   }
   rmSync(watchMarker, { force: true })
