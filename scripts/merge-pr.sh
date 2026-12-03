@@ -126,6 +126,13 @@ done
 # Pull requests stacked on this branch, read before main moves (GitHub retargets them to main when it deletes the branch).
 children="$(gh pr list -R "$repo" --base "$head" --state open --json number -q '.[].number')"
 
+# automerge (#506): read the pull request once more right before main moves; a hold label or a NO-GO posted while CI
+# ran stops it here.
+if [ -n "${MAMORU_PREPUSH_CHECK:-}" ]; then
+  bun "$root/scripts/release/automerge.ts" --recheck "$pr" "${MAMORU_EXPECT_HEAD:?MAMORU_PREPUSH_CHECK needs MAMORU_EXPECT_HEAD}" \
+    || { echo "refusing: PR #$pr is no longer eligible for automerge" >&2; exit 1; }
+fi
+
 # Not forced: if main moved since the fetch above (another machine merged), this push is not a fast-forward and git
 # refuses it, so nothing lands on a main the overlap check did not see.
 git -C "$tmp" push -q origin "$new_head:refs/heads/main"
