@@ -75,3 +75,6 @@
   .hist-chips { gap: 6px; }
   .hist-chips button { padding: 4px 10px; font-size: 11px; }
 }
+
+/* The frame's notices (gate of PR 475): funds, signature or an action waiting, on every tab, above the header. */
+.frame-notes { margin: 4px 0 0; }
