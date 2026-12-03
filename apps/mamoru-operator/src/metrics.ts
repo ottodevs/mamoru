@@ -614,6 +614,10 @@ export type RelayerBalance = {
   low: boolean
   /** otto/mamoru#532: low, but no work needs this relayer now, so its page is held until some does. */
   held?: true
+  /** otto/mamoru#535 (bridge_out only): whether any work needs this relayer now, whatever the balance and gas price. */
+  needed?: boolean
+  /** otto/mamoru#535 (bridge_out only): when an owner action or a refused send last asked for it; null since boot. */
+  demandAt?: string | null
 }
 
 /** otto/mamoru#277: a relayer is read at most this often, whatever the tick that asks. */

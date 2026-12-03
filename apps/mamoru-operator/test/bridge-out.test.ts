@@ -516,7 +516,7 @@ describe('the Ethereum relayer balance is watched like the others (otto/mamoru#4
     console.error = (...a: unknown[]) => void errs.push(a.map(String).join(' '))
     try {
       await bo.tickRelayer()
-      expect(bo.relayers()[0]).toMatchObject({ low: true, held: true })
+      expect(bo.relayers()[0]).toMatchObject({ low: true, held: true, needed: false, demandAt: null })
       t += 11 * 60_000
       await bo.tickRelayer()
       expect(errs.filter((e) => e.includes('[alert] relayer bridge_out'))).toHaveLength(0)
@@ -525,6 +525,7 @@ describe('the Ethereum relayer balance is watched like the others (otto/mamoru#4
       await bo.tickRelayer()
       expect(errs.filter((e) => e.includes('[alert] relayer bridge_out'))).toHaveLength(1)
       expect(bo.relayers()[0]!.held).toBeUndefined()
+      expect(bo.relayers()[0]).toMatchObject({ needed: true, demandAt: new Date(t - 1_000).toISOString() })
       // A day later nothing is open: held again, and no second page.
       t += RELAYER_DEMAND_MS + 11 * 60_000
       await bo.tickRelayer()
@@ -557,6 +558,18 @@ describe('the Ethereum relayer balance is watched like the others (otto/mamoru#4
     } finally {
       console.error = orig
     }
+  })
+
+  test('otto/mamoru#535: needed and demandAt show at any balance, so the gate is checkable whatever the gas price', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bo-relayer-'))
+    const t = Date.parse('2026-12-03T22:00:00Z')
+    const l1 = { getBalance: async () => 10n ** 18n, getGasPrice: async () => 1_000_000_000n } as unknown as import('viem').PublicClient
+    const bo = new BridgeOut(l1, { address: '0x7777777777777777777777777777777777777777' as const, send: async () => Promise.reject(new Error('unused')) }, dir, fetch, () => t, undefined, () => false)
+    await bo.tickRelayer()
+    expect(bo.relayers()[0]).toMatchObject({ low: false, needed: false, demandAt: null })
+    expect(bo.relayers()[0]!.held).toBeUndefined()
+    ;(bo as unknown as Armable).journal.routes['acct'] = { state: 'sending' }
+    expect(bo.relayers()[0]).toMatchObject({ low: false, needed: true, demandAt: null })
   })
 
   test('a provider that never answers costs the balance read, never the tick', async () => {

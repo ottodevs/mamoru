@@ -2493,7 +2493,8 @@ export class BridgeOut {
   /** otto/mamoru#440: the Ethereum relayer's balance as last read, for /metrics `relayers`. */
   relayers(): RelayerBalance[] {
     const e = this.relayerWatch.last()
-    return e ? [e] : []
+    // otto/mamoru#535: whether work needs the relayer, read now from the journal, so it can be checked at any gas price.
+    return e ? [{ ...e, needed: this.relayerNeeded(), demandAt: this.demandAt ? new Date(this.demandAt).toISOString() : null }] : []
   }
 
   async tick(): Promise<void> {
