@@ -140,6 +140,39 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
     expect(w.sent.length).toBe(2) // deploy, then the enable
   }))
 
+  test('#507: no sibling once the home holds other owners; checked again at submit under the owner-set lock', pinned(async () => {
+    const changed = await (async () => {
+      const w = world({})
+      w.bo.siblingOwnersChanged = async () => true
+      return w.bo.prepareSibling(ctx).then(() => null, (e) => e)
+    })()
+    expect((changed as HttpError).code).toBe('SIBLING_NOT_OFFERED')
+    // prepared while unchanged, a backup added before the submit: refused, nothing sent
+    const w = world({})
+    let owners: boolean | null = false
+    w.bo.siblingOwnersChanged = async () => owners
+    const held = new Set<string>()
+    w.bo.ownerSetLock = (k) => (held.has(k) ? null : (held.add(k), () => void held.delete(k)))
+    const p = await w.bo.prepareSibling(ctx)
+    expect(w.bo.siblingStarted('k')).toBe(true) // a prepared sibling counts: no backup meanwhile
+    owners = true
+    const err = await w.bo.submitSibling(ctx, sign(p)).then(() => null, (e) => e)
+    expect((err as HttpError).code).toBe('SIBLING_NOT_OFFERED')
+    expect(held.size).toBe(0)
+    // the lock held elsewhere (a backup add on its way): refused, nothing sent
+    owners = false
+    const q = await w.bo.prepareSibling(ctx)
+    held.add('k')
+    const busy = await w.bo.submitSibling(ctx, sign(q)).then(() => null, (e) => e)
+    expect((busy as HttpError).code).toBe('SIBLING_IN_PROGRESS')
+    // unreadable owners: retryable, nothing sent
+    held.clear()
+    owners = null
+    const r = await w.bo.prepareSibling(ctx).then(() => null, (e) => e)
+    expect((r as HttpError).code).toBe('SIBLING_UNAVAILABLE')
+    expect(w.sent).toEqual([])
+  }))
+
   test('a live row blocks the send path itself, not only the prepare', pinned(async () => {
     const w = world({ state: 'unconfirmed', l1Tx: TX })
     const err = await w.bo.prepareSibling(ctx).then(() => null, (e) => e)

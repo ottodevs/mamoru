@@ -1476,9 +1476,14 @@ export class BridgeOut {
    */
   siblingOwnersChanged: ((ctx: AccountContext) => Promise<boolean | null>) | null = null
 
-  /** otto/mamoru#507: the account has a sibling row on Ethereum, in any state (set up, on its way, or failed after a deploy). */
+  /** otto/mamoru#507: set at boot (Operator.ownerSetLock): the account's owner-set lock, held from a sibling's owner check to its journal row. */
+  ownerSetLock: ((accountKey: string) => (() => void) | null) | null = null
+
+  /** otto/mamoru#507: the account has a sibling row on Ethereum in any state (set up, on its way, failed after a deploy), or a sibling approval waiting to be signed. */
   siblingStarted(accountKey: string): boolean {
-    return !!this.journal.siblings?.[accountKey]
+    if (this.journal.siblings?.[accountKey]) return true
+    const now = this.now()
+    return [...this.preparedSibling.values()].some((p) => p.accountKey === accountKey && p.expires >= now)
   }
 
   /**
@@ -1628,8 +1633,21 @@ export class BridgeOut {
       throw new HttpError(400, 'BAD_SIGNATURE', 'the passkey signature could not be read')
     }
     if (!(await verifyOwnerSignature(signature, p.safeTxHash, p.live.webauthn))) throw new HttpError(400, 'BAD_SIGNATURE', 'the passkey signature does not match this account')
-    this.on(ctx.accountKey)
-    return this.exclusive(() => this.sendSibling(ctx, p, signature))
+    // otto/mamoru#507: the home's owners are read again under the owner-set lock, which a backup add holds for its whole
+    // check-then-send: a backup cannot land between this check and the sibling's journal row.
+    const release = this.ownerSetLock ? this.ownerSetLock(ctx.accountKey) : () => {}
+    if (!release) throw new HttpError(409, 'SIBLING_IN_PROGRESS', 'your account is being updated, try again in a minute')
+    try {
+      if (this.siblingOwnersChanged) {
+        const changed = await this.siblingOwnersChanged(ctx)
+        if (changed === null) throw new HttpError(503, 'SIBLING_UNAVAILABLE', 'your Safe on Base could not be read just now, try again in a minute')
+        if (changed) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
+      }
+      this.on(ctx.accountKey)
+      return await this.exclusive(() => this.sendSibling(ctx, p, signature))
+    } finally {
+      release()
+    }
   }
 
   private async sendSibling(ctx: AccountContext, p: PreparedSibling, signature: Hex): Promise<SiblingView> {
