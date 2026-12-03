@@ -26,7 +26,11 @@ export function buildRouter(history?: RouterHistory) {
     createRoute({ getParentRoute: () => rootRoute, path: '/lab', component: lazyRouteComponent(() => import('./lab/page.tsx'), 'LabPage') }),
     // otto/mamoru#492: the recovery-file bench, fixtures mode only (statically false in a build, so the chunk is never emitted).
     ...(import.meta.env.VITE_FIXTURES === '1'
-      ? [createRoute({ getParentRoute: () => rootRoute, path: '/dev/recovery-file', component: lazyRouteComponent(() => import('./lab/recovery-file-dev.tsx'), 'RecoveryFileDevPage') })]
+      ? [
+          createRoute({ getParentRoute: () => rootRoute, path: '/dev/recovery-file', component: lazyRouteComponent(() => import('./lab/recovery-file-dev.tsx'), 'RecoveryFileDevPage') }),
+          // otto/mamoru#493: the backup-owner bench, same rule.
+          createRoute({ getParentRoute: () => rootRoute, path: '/dev/backup-owner', component: lazyRouteComponent(() => import('./lab/backup-owner-dev.tsx'), 'BackupOwnerDevPage') }),
+        ]
       : []),
     createRoute({ getParentRoute: () => rootRoute, path: '/onboarding', beforeLoad: home }),
     createRoute({ getParentRoute: () => rootRoute, path: '/dashboard', beforeLoad: home }),
