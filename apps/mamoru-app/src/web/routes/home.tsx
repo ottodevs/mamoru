@@ -1507,6 +1507,14 @@ function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos }: { ac
   )
 }
 
+/** The send order of an owner operation ("own-12-transfer" is 12); null for an engine row or a deposit. */
+export function ownSeq(opId: string): number | null {
+  const m = /^own-(\d+)-/.exec(opId)
+  return m ? Number(m[1]) : null
+}
+/** A failed owner operation is offered again in the frame for a week; after that it is only a row of History. */
+const RETRY_NOTE_MS = 7 * 86_400_000
+
 /**
  * The signed-in app (otto/mamoru#510): one view for the four tabs, so the account's reads, an open dialog and a prepared
  * signature survive a tab switch, and signing or saving the kit in one tab clears it in every tab. Each tab has the same
@@ -1776,9 +1784,20 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   // in the frame, on all four tabs, never inside one tab: the other network, the reading and the cap, money between
   // networks (stuck or not), a token not counted yet, a stopped account, an operation to approve again.
   const unpricedIdle = whole ? whole.s.idleTokens.filter((t) => t.unpriced).map((t) => t.token) : []
-  // A failed owner operation still to approve again: none of its kind has been sent since.
-  const settledLater = (op: OpView) => opList.some((o) => o.kind === op.kind && o.opId !== op.opId && o.state !== 'failed' && Date.parse(o.updatedAt) > Date.parse(op.updatedAt))
-  const retries = histRows.flatMap((r) => (r.entry.type === 'op' && r.entry.op.opId === r.id && needsRetry(r.entry.op) && !settledLater(r.entry.op) ? [{ r, op: r.entry.op }] : []))
+  // A failed owner operation still to approve again: the owner's last one of its kind (by the order they were sent, the
+  // sequence in "own-<n>-…", never by when their state last changed), from the last 7 days. One note per kind.
+  const lastOwn = new Map<string, OpView>()
+  for (const o of opList) {
+    const n = ownSeq(o.opId)
+    if (n === null) continue
+    const prev = lastOwn.get(o.kind)
+    if (!prev || n > ownSeq(prev.opId)!) lastOwn.set(o.kind, o)
+  }
+  const retries = histRows.flatMap((r) => {
+    if (r.entry.type !== 'op' || r.entry.op.opId !== r.id) return []
+    const op = r.entry.op
+    return needsRetry(op) && lastOwn.get(op.kind)?.opId === op.opId && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
+  })
   const stuck = f?.progress?.bridge && bridgeStuck(f.progress.bridge) ? f.progress.bridge : null
   const note = (key: string, body: ReactNode, testid = 'frame-note') => (
     <div key={key} className="wc-note" data-testid={testid}>
