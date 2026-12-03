@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
-// `bun run operator:shadow <40-char sha> [--unit mamoru-operator|mamoru-operator-monad] [--minutes 45] [--dry-run]` —
+// `bun run operator:shadow <40-char sha> [--unit mamoru-operator|mamoru-operator-monad] [--minutes N] [--dry-run]` (N: 45 on
+// Base, 90 on Monad by default) —
 // otto/mamoru#523 phase 1. Runs a build of origin/main as a shadow beside the live operator of that unit: its own
 // detached worktree, its own state dir seeded from a copy of the live one, its own port on loopback, and
 // MAMORU_OPERATOR_SHADOW=1, under which it decides and never sends (apps/mamoru-operator/src/shadow.ts). After the run
@@ -194,7 +195,7 @@ try {
   const notes = [...(died ? ['the shadow stopped before the end of the window'] : []), ...(live.found ? [] : [`${args.unit} writes no decision log (it runs a build from before #523)`]), ...(live.bad + shadow.bad ? [`${live.bad} live and ${shadow.bad} shadow lines not understood`] : [])]
   mkdirSync(dirname(names.verdictFile), { recursive: true })
   writeFileSync(names.verdictFile, `${JSON.stringify({ at: new Date().toISOString(), unit: args.unit, sha: args.sha, minutes: args.minutes, notes, ...cmp }, null, 1)}\n`)
-  outcome = `${cmp.verdict} (${cmp.why}); matched ${cmp.matchedReviews}, same ${cmp.sameDecisionPct ?? '-'}%, proposals only live ${cmp.proposalOnlyLive.length} / shadow ${cmp.proposalOnlyShadow.length}, shadow errors ${cmp.shadowErrors}${notes.length ? `; ${notes.join('; ')}` : ''}`
+  outcome = `${cmp.verdict} (${cmp.why}); pairs ${cmp.pairs}, same ${cmp.sameDecisionPct ?? '-'}%, same input different decision ${cmp.sameInputDifferentDecision}, excluded after a live op ${cmp.excludedAfterLiveOp.live}/${cmp.excludedAfterLiveOp.shadow}, proposals only live ${cmp.proposalOnlyLive.length} / shadow ${cmp.proposalOnlyShadow.length}, shadow errors ${cmp.shadowErrors}${notes.length ? `; ${notes.join('; ')}` : ''}`
   console.log(`verdict: ${outcome}`)
   console.log(`kept in ${names.verdictFile}`)
 } catch (e) {

@@ -126,7 +126,7 @@ Most merged pull requests need an operator redeploy, and only a coordinator may 
 that, whether a build of `main` decides what the running operator decides:
 
 ```sh
-bun run operator:shadow <40-char sha> [--unit mamoru-operator|mamoru-operator-monad] [--minutes 45] [--dry-run]
+bun run operator:shadow <40-char sha> [--unit mamoru-operator|mamoru-operator-monad] [--minutes N] [--dry-run]
 ```
 
 The sha must be a commit of `origin/main` signed by an allowed key, as for `operator:deploy`. The run takes no lease:
@@ -135,7 +135,9 @@ copies the live unit's state dir into `~/.local/state/mamoru-operator-shadow/<un
 and only a copy no write changed while it was taken), and starts the build as the transient unit
 `mamoru-operator-shadow-<unit>-<sha7>` with `MAMORU_OPERATOR_SHADOW=1`, on port 8797 (Base) or 8798 (Monad), loopback
 only, with `RuntimeMaxSec` so systemd stops it even if the runner dies. One shadow per unit at a time. `--dry-run`
-prints the plan and stops.
+prints the plan and stops. The run lasts 45 min on Base and 90 min on Monad by default: Monad reviews every 5 min, so
+45 min gives each engine about 8 pairs (about 40 with the 5 engines of 3 Dec 2026, under 30 with three engines or a
+few reviews left out after live ops).
 
 What a shadow does: it reads the chain, the engine settings and the peer operators, and its engines observe and decide
 on every review as the live ones do. What it never does: send or sign a transaction or a userOp (every relayer, the
@@ -146,16 +148,24 @@ to boot on a live state dir, a symlink into one, or port 8787/8788. The live ope
 always did, plus its decision log.
 
 Every operator, live or shadow, appends one JSON line per review that reached a decision to `decisions.log` in its
-state dir (`decisions.1.log` past 20 MB). The runner compares both logs over the window the shadow ran and writes the
-verdict to `~/.local/state/mamoru-operator/shadow/<unit>-<sha>.json` and one line on #83:
+state dir (`decisions.1.log` past 20 MB): the decision (kind, reason, the proposal's kind and pool), the block, the review
+period and `inputHash`, a hash of decide's input (the observation without its block number and hash, plus the policy
+hash; the block timestamp stays in because decide reads it, so two reviews share an input hash only at the same moment
+of the chain). The runner compares both logs over the window the shadow ran and writes the verdict to
+`~/.local/state/mamoru-operator/shadow/<unit>-<sha>.json` and one line on #83:
 
-- **agree**: at least 30 reviews made by both at the same account, chain and block, at least 99 % of them with the
-  same kind, reason and proposal, and every proposal that would have opened an op matched by one of the same kind and
-  pool on the other side within 90 s.
-- **diverge**: enough matched reviews, but under 99 % the same, or a proposal on one side only. `differing` and
-  `proposalOnlyLive` / `proposalOnlyShadow` in the verdict say where to look.
-- **insufficient**: under 30 matched reviews. The live operator must run a build with the decision log (from #523 on)
-  for any review to match.
+- Each live review is paired with the nearest shadow review of the same account and chain within 30 s, or within one
+  review period when that is longer (5 min on Monad), and the pair compares kind, reason and proposal. Pairs that differ
+  are listed with both lines. Reviews at the very same block are counted too, as information only.
+- A live and a shadow review with the same `inputHash` and another decision is a divergence on its own: decide is pure.
+- Reviews of an account in the 10 min after the live log shows a proposal that opened an op are left out on both sides
+  and counted apart (`excludedAfterLiveOp`): the live account then has an op in flight and has spent from its hold,
+  which the shadow does not see until the chain does.
+- **agree**: at least 30 pairs, at least 97 % of them the same, no same-input divergence, and every proposal that would
+  have opened an op matched by one of the same kind and pool on the other side within 90 s.
+- **diverge**: a same-input divergence, under 97 % the same, or a proposal on one side only.
+- **insufficient**: under 30 pairs (and no same-input divergence). The live operator must run a build with the decision
+  log (from #523 on) for any review to pair.
 
 `shadowErrors` (engine reviews that threw or failed to observe) is reported, not weighed. The shadow's worktree and its
 state copy (which holds key copies) are removed at the end. Phase 2, a redeploy decided by the verdict, is not built:

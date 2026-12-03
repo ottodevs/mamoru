@@ -1,5 +1,8 @@
 import { appendFileSync, renameSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { keccak256, stringToHex, type Hex } from 'viem'
+import { canonicalJson, type Observation } from '@mamoru/decide'
+import { policyHash, type PolicyVersion } from '@mamoru/policy'
 
 /**
  * otto/mamoru#523: one line per engine review that reached a decision, written by the live operator and by a shadow
@@ -18,6 +21,21 @@ export type DecisionLine = {
   premiseHash: string
   proposal: string | null
   held: string | null
+  /** The input decide was given (`inputHashOf`): two reviews with the same one must decide the same, decide is pure. */
+  inputHash: string
+  /** The operator's review period, so the comparison pairs reviews within one period of each other. */
+  reviewMs: number
+}
+
+/**
+ * otto/mamoru#523: a hash of decide's input, the observation and the policy hash. The block number and hash and the safe
+ * block are left out: decide reads none of them. The block timestamp stays in: decide reads it (session expiry,
+ * re-range cooldowns, dwell and return waits, harvest age), so two reviews only share an input hash when they also saw the
+ * same second of the chain, in practice the same block.
+ */
+export function inputHashOf(obs: Observation, policy: PolicyVersion): Hex {
+  const { block, safeBlock: _safe, ...rest } = obs
+  return keccak256(stringToHex(canonicalJson({ obs: { ...rest, block: { timestamp: block.timestamp } }, policy: policyHash(policy) })))
 }
 
 /**

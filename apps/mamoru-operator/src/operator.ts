@@ -81,7 +81,7 @@ import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats
 import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
 import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody } from './backup-owner.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
-import type { DecisionLog } from './decision-log.ts'
+import { inputHashOf, type DecisionLog } from './decision-log.ts'
 
 /** Known/active/armed account counts plus the operator's engine health for GET /metrics. */
 export type AccountsSummary = { known: number; active: number; armed: number }
@@ -9551,6 +9551,8 @@ export class Operator {
                 premiseHash: d.premiseHash,
                 proposal: d.proposal ? proposalKey(d.proposal) : null,
                 held: r.record.code ?? null,
+                inputHash: inputHashOf(r.observation, engine.cfg.policy),
+                reviewMs: this.cfg.reviewMs,
               }),
             )
             // otto/mamoru#277: an op that holds the slot for long (neither sent nor settled) pages ops once.

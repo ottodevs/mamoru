@@ -3,7 +3,9 @@ import { afterAll, describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DECISION_LOG, DECISION_LOG_OLD, DecisionLog, type DecisionLine } from '../src/decision-log.ts'
+import { conservadorLabV1, conservadorLiveV2 } from '@mamoru/policy'
+import type { Observation } from '@mamoru/decide'
+import { DECISION_LOG, DECISION_LOG_OLD, DecisionLog, inputHashOf, type DecisionLine } from '../src/decision-log.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'decision-log-'))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
@@ -19,6 +21,8 @@ const line = (block: number, over: Partial<DecisionLine> = {}): DecisionLine => 
   premiseHash: '0xabc',
   proposal: 'enter_swap|pool:USDC/cbBTC/500',
   held: null,
+  inputHash: '0x01',
+  reviewMs: 20_000,
   ...over,
 })
 
@@ -31,7 +35,7 @@ describe('the decision log', () => {
     log.append(line(102, { held: 'REVIEW_DEDUPED' }))
     const rows = readFileSync(join(dir, DECISION_LOG), 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l))
     expect(rows).toHaveLength(3)
-    expect(Object.keys(rows[0]).sort()).toEqual(['account', 'at', 'block', 'chainId', 'code', 'held', 'kind', 'premiseHash', 'proposal', 'reason'])
+    expect(Object.keys(rows[0]).sort()).toEqual(['account', 'at', 'block', 'chainId', 'code', 'held', 'inputHash', 'kind', 'premiseHash', 'proposal', 'reason', 'reviewMs'])
     expect(rows[1]).toMatchObject({ block: '101', proposal: null, held: null })
     expect(rows[2].held).toBe('REVIEW_DEDUPED')
     expect(log.errors).toBe(0)
@@ -69,5 +73,19 @@ describe('the decision log', () => {
     const log = new DecisionLog(join(root, 'missing', 'dir'))
     expect(() => log.append(line(1))).not.toThrow()
     expect(log.errors).toBe(1)
+  })
+})
+
+describe('inputHashOf', () => {
+  const obs = (over: Record<string, unknown> = {}) =>
+    ({ chainId: 8453, block: { number: 100n, hash: '0xaa', timestamp: 1_000n }, safeBlock: { number: 98n, hash: '0xbb' }, balances: { USDC: 5n }, positions: [], ...over }) as unknown as Observation
+  test('the block number and hash and the safe block do not move it: decide reads none of them', () => {
+    expect(inputHashOf(obs({ block: { number: 101n, hash: '0xcc', timestamp: 1_000n }, safeBlock: { number: 99n, hash: '0xdd' } }), conservadorLiveV2)).toBe(inputHashOf(obs(), conservadorLiveV2))
+  })
+  test('the timestamp (decide reads it), any other field and the policy do', () => {
+    const h = inputHashOf(obs(), conservadorLiveV2)
+    expect(inputHashOf(obs({ block: { number: 100n, hash: '0xaa', timestamp: 1_002n } }), conservadorLiveV2)).not.toBe(h)
+    expect(inputHashOf(obs({ balances: { USDC: 6n } }), conservadorLiveV2)).not.toBe(h)
+    expect(inputHashOf(obs(), conservadorLabV1)).not.toBe(h)
   })
 })

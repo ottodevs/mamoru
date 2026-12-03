@@ -7,6 +7,8 @@ describe('parseShadowArgs', () => {
   test('defaults: Base, 45 minutes, for real', () => {
     expect(parseShadowArgs([SHA])).toEqual({ sha: SHA, unit: 'mamoru-operator', minutes: 45, dryRun: false })
     expect(parseShadowArgs([SHA, '--unit', 'mamoru-operator-monad', '--minutes', '60', '--dry-run'])).toEqual({ sha: SHA, unit: 'mamoru-operator-monad', minutes: 60, dryRun: true })
+    // Monad reviews every 5 min: its default run is long enough for 30 pairs.
+    expect(parseShadowArgs([SHA, '--unit', 'mamoru-operator-monad'])).toMatchObject({ minutes: 90 })
   })
   test('refused: a short sha, another unit, odd minutes, a stray argument', () => {
     expect(parseShadowArgs(['abcdef1'])).toContain('all 40 characters')
