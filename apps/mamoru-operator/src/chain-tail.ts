@@ -24,7 +24,7 @@
 // it does not cover goes to the providers as before.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { isChainId, secondsToBlocks } from '@mamoru/domain'
+import { chainOf, isChainId, secondsToBlocks } from '@mamoru/domain'
 import { DEFAULT_HYPERSYNC_RPM, HYPERSYNC_URLS, LOG_FIELDS, MinuteLimiter, rpmFromEnv, sameLogs, toRpcLog, waitOf, type RpcLog, type Selection } from './hypersync.ts'
 
 type Env = Record<string, string | undefined>
@@ -1438,6 +1438,29 @@ const whole = (v: string | undefined, lo: number, hi: number): number | null => 
   return v !== undefined && v.trim() !== '' && Number.isInteger(n) && n >= lo && n <= hi ? n : null
 }
 
+/** Below this much chain time kept, the boot warns: most reads older than the head go back to the providers. */
+export const TAIL_WINDOW_WARN_SECONDS = 3_600
+
+/**
+ * otto/mamoru#461: the tail window in blocks. MAMORU_CHAIN_TAIL_WINDOW_BLOCKS (64 to 1,000,000) wins, as before;
+ * otherwise MAMORU_CHAIN_TAIL_WINDOW_SECONDS (60 to 7 days) in blocks of the chain; otherwise TAIL_WINDOW_SECONDS. The
+ * window it takes is logged in blocks and in chain time, with both variables when both are set, and a warning under
+ * TAIL_WINDOW_WARN_SECONDS.
+ */
+export function tailWindowFromEnv(chainId: number, env: Env, log: (line: string) => void = console.log, warn: (line: string) => void = console.error): bigint {
+  const known = isChainId(chainId)
+  const byBlocks = whole(env.MAMORU_CHAIN_TAIL_WINDOW_BLOCKS, 64, 1_000_000)
+  const bySeconds = known ? whole(env.MAMORU_CHAIN_TAIL_WINDOW_SECONDS, 60, 7 * 86_400) : null
+  const blocks = byBlocks !== null ? BigInt(byBlocks) : bySeconds !== null ? secondsToBlocks(chainId, bySeconds) : tailWindowBlocks(chainId)
+  const from = byBlocks !== null ? 'MAMORU_CHAIN_TAIL_WINDOW_BLOCKS' : bySeconds !== null ? 'MAMORU_CHAIN_TAIL_WINDOW_SECONDS' : 'default'
+  const both = byBlocks !== null && env.MAMORU_CHAIN_TAIL_WINDOW_SECONDS !== undefined && env.MAMORU_CHAIN_TAIL_WINDOW_SECONDS.trim() !== ''
+  const seconds = known ? Number((blocks * BigInt(chainOf(chainId).blockTimeMs)) / 1000n) : null
+  const time = seconds === null ? 'block time unknown' : `${(seconds / 3_600).toFixed(2)} h of chain time`
+  log(`[tail] chain ${chainId}: window ${blocks} blocks (${time}) from ${from}${both ? `; MAMORU_CHAIN_TAIL_WINDOW_SECONDS=${env.MAMORU_CHAIN_TAIL_WINDOW_SECONDS} ignored` : ''}`)
+  if (seconds !== null && seconds < TAIL_WINDOW_WARN_SECONDS) warn(`[tail] chain ${chainId}: window of ${blocks} blocks keeps ${seconds} s of chain time, under ${TAIL_WINDOW_WARN_SECONDS} s: older reads go back to the providers`)
+  return blocks
+}
+
 /** What the boot hears of the tail's requests, by source label (hyperrpc, hypersync). */
 export type TailHooks = {
   onRequest?: (label: string, method: string, calls: number) => void
@@ -1454,7 +1477,7 @@ export type TailHooks = {
  * after its refusal of the token), HyperSync otherwise (a token of the plans sold now serves one product).
  * MAMORU_CHAIN_TAIL_MS sets the tick (1 to 60 s; HyperSync 20 s, HyperRPC 12 s on Base and 6 s on Monad by default),
  * MAMORU_CHAIN_TAIL_HYPERSYNC_RPM the tail's own HyperSync requests a minute (default 4, apart from
- * MAMORU_HYPERSYNC_RPM), MAMORU_CHAIN_TAIL_WINDOW_BLOCKS the window in blocks (64 to 1,000,000; default four hours of
+ * MAMORU_HYPERSYNC_RPM), MAMORU_CHAIN_TAIL_WINDOW_BLOCKS / _SECONDS the window (tailWindowFromEnv; default four hours of
  * the chain), MAMORU_CHAIN_TAIL_SPOT the compared share in `on` mode (0 to 1, default 0.05). Read when the operator boots.
  */
 export function chainTailFromEnv(chainId: number, statePath: string | null, hooks: TailHooks = {}, env: Env = process.env): ChainTailConfig | null {
@@ -1510,12 +1533,12 @@ export function chainTailFromEnv(chainId: number, statePath: string | null, hook
     }
   }
   const spot = Number(env.MAMORU_CHAIN_TAIL_SPOT)
-  const window = whole(env.MAMORU_CHAIN_TAIL_WINDOW_BLOCKS, 64, 1_000_000)
+  const windowBlocks = tailWindowFromEnv(chainId, env)
   return {
     mode,
     transport,
     periodMs,
-    windowBlocks: window !== null ? BigInt(window) : tailWindowBlocks(chainId),
+    windowBlocks,
     spot: env.MAMORU_CHAIN_TAIL_SPOT !== undefined && env.MAMORU_CHAIN_TAIL_SPOT.trim() !== '' && Number.isFinite(spot) && spot >= 0 && spot <= 1 ? spot : 0.05,
     store: statePath ? fileTailStore(statePath) : null,
   }

@@ -4,10 +4,10 @@
 // it (each log checked against its receipt on a keyed provider); in `shadow` mode the providers answer and the tail is
 // compared; a source that refuses (403, 429) leaves every read on the providers.
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ChainTail, TAIL_WINDOW_SECONDS, TailError, chainTailFromEnv, covers, fileTailStore, filtersOf, hyperRpcTransport, matches, receiptsAgree, tailWindowBlocks, type Header, type SavedTail, type TailStore, type TailTransport } from '../src/chain-tail.ts'
+import { ChainTail, TAIL_WINDOW_SECONDS, TailError, chainTailFromEnv, covers, fileTailStore, filtersOf, hyperRpcTransport, matches, receiptsAgree, tailWindowBlocks, tailWindowFromEnv, type Header, type SavedTail, type TailStore, type TailTransport } from '../src/chain-tail.ts'
 import type { RpcLog, Selection } from '../src/hypersync.ts'
 import { RpcMetrics } from '../src/metrics.ts'
 import { startRpcProxy } from '../src/rpc-proxy.ts'
@@ -572,6 +572,50 @@ describe('HyperRPC transport', () => {
     expect(chainTailFromEnv(143, null, {}, env)?.windowBlocks).toBe(48_000n)
     expect(chainTailFromEnv(8453, null, {}, { ...env, MAMORU_CHAIN_TAIL_WINDOW_BLOCKS: '7200' })?.windowBlocks).toBe(7_200n)
     expect(chainTailFromEnv(8453, null, {}, { ...env, MAMORU_CHAIN_TAIL_WINDOW_BLOCKS: '10' })?.windowBlocks).toBe(72_000n)
+  })
+
+  test('otto/mamoru#461: MAMORU_CHAIN_TAIL_WINDOW_SECONDS in blocks of the chain; the BLOCKS one wins and both are logged; under an hour warns', () => {
+    const run = (chainId: number, env: Record<string, string>) => {
+      const logs: string[] = []
+      const warns: string[] = []
+      const blocks = tailWindowFromEnv(chainId, env, (l) => logs.push(l), (l) => warns.push(l))
+      return { blocks, logs, warns }
+    }
+    let r = run(8453, {})
+    expect(r.blocks).toBe(72_000n)
+    expect(r.logs).toEqual(['[tail] chain 8453: window 72000 blocks (4.00 h of chain time) from default'])
+    expect(r.warns).toEqual([])
+    r = run(143, { MAMORU_CHAIN_TAIL_WINDOW_SECONDS: '7200' })
+    expect(r.blocks).toBe(24_000n)
+    expect(r.logs[0]).toContain('from MAMORU_CHAIN_TAIL_WINDOW_SECONDS')
+    r = run(8453, { MAMORU_CHAIN_TAIL_WINDOW_BLOCKS: '72000', MAMORU_CHAIN_TAIL_WINDOW_SECONDS: '600' })
+    expect(r.blocks).toBe(72_000n)
+    expect(r.logs[0]).toBe('[tail] chain 8453: window 72000 blocks (4.00 h of chain time) from MAMORU_CHAIN_TAIL_WINDOW_BLOCKS; MAMORU_CHAIN_TAIL_WINDOW_SECONDS=600 ignored')
+    r = run(8453, { MAMORU_CHAIN_TAIL_WINDOW_BLOCKS: '7200' }) // the old default: 24 min at 200 ms
+    expect(r.warns).toEqual(['[tail] chain 8453: window of 7200 blocks keeps 1440 s of chain time, under 3600 s: older reads go back to the providers'])
+    r = run(8453, { MAMORU_CHAIN_TAIL_WINDOW_SECONDS: '59' }) // out of range: the default
+    expect(r.blocks).toBe(72_000n)
+    expect(run(31_337, { MAMORU_CHAIN_TAIL_WINDOW_SECONDS: '7200' }).blocks).toBe(7_200n)
+  })
+
+  test('otto/mamoru#461: the saved tail holds the cursor and the selections, never blocks: its size and save time do not grow with the window', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tail-store-'))
+    const store = fileTailStore(join(dir, 'tail.json'))
+    const addr = (i: number) => `0x${i.toString(16).padStart(40, '0')}`
+    const topic = (i: number) => `0x${i.toString(16).padStart(64, '0')}`
+    // MAX_SELECTIONS (256) selections of 8 addresses and 3 topic slots of 4 each: well past what the operator asks.
+    const selections = Array.from({ length: 256 }, (_, i) => ({ address: Array.from({ length: 8 }, (_, j) => addr(i * 8 + j)), topics: [[topic(i)], [topic(i + 1), topic(i + 2), topic(i + 3), topic(i + 4)], [topic(i + 5)]], lastAsked: 1 }))
+    const saved = { v: 1 as const, chainId: 8453, number: '40000000', hash: topic(9), savedAt: 1, selections }
+    store.save(saved)
+    const t0 = performance.now()
+    for (let i = 0; i < 20; i++) store.save(saved)
+    const ms = (performance.now() - t0) / 20
+    const bytes = statSync(join(dir, 'tail.json')).size
+    console.log(`[test] tail store: ${bytes} bytes, ${ms.toFixed(2)} ms a save`)
+    expect(bytes).toBeLessThan(1_000_000)
+    expect(ms).toBeLessThan(50)
+    expect(store.load()?.selections.length).toBe(256)
+    rmSync(dir, { recursive: true, force: true })
   })
 })
 

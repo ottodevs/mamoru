@@ -3504,7 +3504,7 @@ describe('a deposit shows at once in funding and in the history', () => {
   })
 
   // Security review: a deposit near the head may still reorg, and a node behind may not have served its logs: it
-  // shows at once as arriving, the cursor stays DEPOSIT_CONFIRM_BLOCKS under the head, a reorg takes the row away.
+  // shows at once as arriving, the cursor stays DEPOSIT_CONFIRM_SECONDS of blocks under the head, a reorg takes the row away.
   test('near the head a deposit is arriving, the cursor stays behind, a reorg drops it, depth confirms it', async () => {
     const w = await stored(5_000_000n)
     land(w, WALLET, 25_000_000n, 1_001n, 1_002n)

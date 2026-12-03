@@ -422,15 +422,19 @@ type RemoteReadyPeer = NonNullable<NonNullable<OperatorConfig['remotePeers']>[nu
  */
 const LANE1_LOG_CHUNK: Readonly<Record<number, bigint>> = { 8453: 1_000n, 143: 100n }
 export const LANE1_SCAN_SECONDS = 600
+/** The scan in blocks on a chain without a descriptor and no MAMORU_BLOCK_TIME_MS (a lab fork), as it was before. */
+export const LANE1_SCAN_FALLBACK_BLOCKS = 1_000n
 /** otto/mamoru#293 (review of #202, P1-11): the InitV4 C of a retired design-C Safe: one unit, so its session moves no value. */
 const RETIRED_SAFE_CAP_USD = 1n
 /**
  * otto/mamoru#293 (review of #202, P1-8): SessionCreated pages one background scan pass reads at most, and how far behind
- * the head it may be when a prepare finishes it: a request budget under the account lock (two 2,000-block pages), not a
- * time. otto/mamoru#461: 13 min of Base at 200 ms (2.2 h at 2 s), still above the 10 min between background scans.
+ * the head the scan may be (chain time) for a prepare to finish it, reading the rest in pages of oneAuthLogPage.
+ * otto/mamoru#461: written as 4,000 blocks, 8,000 s at 2 s; at 200 ms that was 13 min, barely above the 10 min between
+ * background scans, so a prepare was refused as pending more often. 8,000 s again: 40,000 Base blocks (20 pages at
+ * most under the account lock, 2 in the usual case of a scan less than 10 min old), 26,667 Monad blocks.
  */
 const INVENTORY_PAGES_PER_PASS = 200n
-const INVENTORY_SLACK_BLOCKS = 4_000n
+export const INVENTORY_SLACK_SECONDS = 8_000
 /** How long a stored engine operation left `submitted` (sent before a restart) keeps a renewal from revoking its grant. */
 const ENGINE_OP_PENDING_MS = 600_000
 /** How long a stop whose receipt was never read keeps a renewal from being prepared. */
@@ -1225,6 +1229,11 @@ export class Operator {
   /** `seconds` of chain time in blocks, rounded up. */
   private toBlocks(seconds: number): bigint {
     return (BigInt(seconds) * 1000n + this.blockMs - 1n) / this.blockMs
+  }
+  /** otto/mamoru#461: how far a lane-1 op is searched for past its block: LANE1_SCAN_SECONDS of this chain's blocks. */
+  private lane1ScanBlocks(): bigint {
+    if (this.cfg.blockTimeMs === undefined && !isChainId(this.cfg.registry?.chainId ?? BASE_CHAIN_ID)) return LANE1_SCAN_FALLBACK_BLOCKS
+    return this.toBlocks(LANE1_SCAN_SECONDS)
   }
   /** How many blocks fit in a span of chain time (bigint seconds), rounded down. */
   private spanBlocks(seconds: bigint): bigint {
@@ -7655,13 +7664,13 @@ export class Operator {
 
   /**
    * The inventory now, under the account lock and cheap: refused (null) while the background scan is more than
-   * INVENTORY_SLACK_BLOCKS behind the head; otherwise the last few blocks are read, SmartSession's enumeration is read, and
+   * INVENTORY_SLACK_SECONDS of blocks behind the head; otherwise the last few blocks are read, SmartSession's enumeration is read, and
    * inventoryOf decides. A mismatch is an ops alert and no offer.
    */
   private async inventoryNow(acc: AccountState): Promise<NonNullable<OneAuthState['inventory']> | null> {
     const head = await this.client.getBlockNumber()
     const had = acc.oneAuth?.inventory
-    if (!had || BigInt(had.scannedFrom) > this.inventoryFirst(acc) || BigInt(had.scannedTo) + INVENTORY_SLACK_BLOCKS < head) {
+    if (!had || BigInt(had.scannedFrom) > this.inventoryFirst(acc) || BigInt(had.scannedTo) + this.toBlocks(INVENTORY_SLACK_SECONDS) < head) {
       queueMicrotask(() => void this.scanInventory(acc).catch((e) => logErr(`[v4] ${acc.accountKey} inventory scan:`, e)))
       return null
     }
@@ -8581,7 +8590,7 @@ export class Operator {
 
   /** otto/mamoru#348: where a lane-1 op of this operator stands, from the EntryPoint's logs (readiness.ts userOpOutcome). */
   lane1Outcome(op: SentOp): Promise<OpOutcome> {
-    return userOpOutcome(this.client, address('EntryPointV07', this.cfg.registry), op, { expiresAt: a1ExpiresAt(BigInt(op.t)), chunk: LANE1_LOG_CHUNK[this.cfg.chainId] ?? 1_000n, maxBlocks: this.toBlocks(LANE1_SCAN_SECONDS) })
+    return userOpOutcome(this.client, address('EntryPointV07', this.cfg.registry), op, { expiresAt: a1ExpiresAt(BigInt(op.t)), chunk: LANE1_LOG_CHUNK[this.cfg.chainId] ?? 1_000n, maxBlocks: this.lane1ScanBlocks() })
   }
 
   /**
