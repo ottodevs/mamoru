@@ -33,7 +33,8 @@ const RATE_PAUSE_MS = 60_000
 const BLOCK_FIELDS = ['number', 'timestamp'] as const
 /** A whole number HyperSync gave as a number or a hex string; null otherwise. */
 const whole = (v: unknown): bigint | null => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : typeof v === 'string' && /^0x[0-9a-fA-F]+$/.test(v) ? BigInt(v) : null)
-const LOG_FIELDS = ['block_number', 'block_hash', 'transaction_hash', 'transaction_index', 'log_index', 'address', 'data', 'topic0', 'topic1', 'topic2', 'topic3', 'removed'] as const
+/** otto/mamoru#500: the fields of a HyperSync log, for every reader of /query (the chain tail too). */
+export const LOG_FIELDS = ['block_number', 'block_hash', 'transaction_hash', 'transaction_index', 'log_index', 'address', 'data', 'topic0', 'topic1', 'topic2', 'topic3', 'removed'] as const
 
 /**
  * Requests a minute for this process, over a sliding minute. `take` never waits: an empty budget sends the read to
@@ -58,6 +59,12 @@ export class MinuteLimiter {
 
   paused(now: number = Date.now()): boolean {
     return now < this.pausedUntil
+  }
+
+  /** otto/mamoru#500: requests `take` would still grant this minute (0 while paused). */
+  room(now: number = Date.now()): number {
+    if (now < this.pausedUntil) return 0
+    return Math.max(0, this.rpm - this.sent.filter((t) => now - t < 60_000 && t <= now).length)
   }
 }
 
@@ -186,7 +193,7 @@ export function toRpcLog(l: any): RpcLog {
 }
 
 /** The seconds a refusal for rate says to wait (Retry-After, else x-ratelimit-reset), in ms; null when it says none. */
-function waitOf(res: Response): number | null {
+export function waitOf(res: Response): number | null {
   for (const name of ['retry-after', 'x-ratelimit-reset']) {
     const v = Number(res.headers?.get?.(name))
     if (Number.isFinite(v) && v > 0 && v <= 3_600) return v * 1_000
