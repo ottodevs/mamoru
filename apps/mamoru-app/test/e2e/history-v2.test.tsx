@@ -2,29 +2,29 @@ import { describe, expect, test } from 'bun:test'
 import { v23Ops } from '../../src/web/fixtures/money.ts'
 import { historyRows } from '../../src/web/lib/history.ts'
 import { wholeMoney } from '../../src/web/lib/money.ts'
-import { History, historyPage, historyUsdc, historyWhen } from '../../src/web/routes/home.tsx'
+import { v23OlderOps } from '../../src/web/fixtures/money.ts'
+import { History, historyCsv, HISTORY_PAGE, historyPage, historyUsdc, historyWhen } from '../../src/web/routes/home.tsx'
 import { render } from './render.ts'
 
-// otto/mamoru#471: History, prototype v23 (30 Nov), on the prototype's own account; #486 (mockup v32): open, the last
-// 7 days then SEE MORE, no TX column, one line per operation. Idle capital is a note in Working capital now (working-v2).
+// otto/mamoru#471: History, prototype v23 (30 Nov), on the prototype's own account; #486 (mockup v32): open, no TX column,
+// one line per operation; #510 (prototype v24): its own tab, the filters and ↓ DOWNLOAD over the whole history, 10 rows
+// then SHOW OLDER ↓ and "Showing N of M". Idle capital is a note in Working capital now (working-v2).
 
 const NOW = Date.parse('2026-11-29T13:50:00.000Z')
 
 describe('History (v23)', () => {
   const ops = v23Ops(NOW)
-  test('open, "History · LAST 7 DAYS", no chips, no download, no fold, WHEN · BUCKET · WHAT HAPPENED · USDC, no TX column', () => {
+  test('open, the bucket filters and ↓ DOWNLOAD, WHEN · BUCKET · WHAT HAPPENED · USDC, no TX column, no fold', () => {
     const { text, html } = render(<History ops={v23Ops()} />)
     expect(html).toContain('data-open="true"')
-    expect(text).toContain('History Last 7 days')
-    expect(text).not.toContain('events')
-    expect(text).not.toContain('All Pools Stable Savings Networks Account')
-    expect(html).not.toContain('hist-chips')
+    expect(text).toContain('All Pools Stable Savings Networks Account Download')
+    expect(html).toContain('aria-pressed="true">All</button>')
+    expect(html).toContain('data-testid="history-download"')
+    expect(text).not.toContain('Last 7 days')
     expect(text).toContain('When Bucket What happened USDC')
     expect(text).not.toContain('When Bucket What happened USDC Tx')
     expect(html).not.toContain('data-testid="op-tx"')
     expect(text).toMatch(/Savings Savings Sent 0\.58 USDC to savings from USDC\/WETH fees · into Morpho vault USDC \+0\.58/)
-    expect(html).not.toContain('history-download')
-    expect(text).not.toMatch(/download|hide|show \+/i)
     expect(html).not.toContain('class="panel-head" aria-expanded')
     expect(html).not.toMatch(/<button[^>]*aria-hidden/)
   })
@@ -35,24 +35,33 @@ describe('History (v23)', () => {
     // The range move (close + open) is one row too.
     expect(rows.filter((r) => r.bucket === 'pools').length).toBe(2)
   })
-  test('the last 7 days, then SEE MORE adds older rows', () => {
-    const { html, text } = render(<History ops={v23Ops()} />)
-    // The deposit of 17 days ago waits behind SEE MORE.
-    expect(html.match(/class="op-row hist-row/g)?.length).toBe(6)
-    expect(text).not.toContain('Added 120.00 USDC')
-    expect(html).toContain('data-testid="history-more"')
-    expect(text).toContain('See more')
-    const now = Date.parse('2026-12-02T12:00:00Z')
-    const day = (d: number) => ({ at: new Date(now - d * 86_400_000).toISOString() })
-    const rows = [day(0), day(3), day(6.9), day(8), day(9), day(30)]
-    expect(historyPage(rows, 0, now)).toEqual({ page: rows.slice(0, 3), more: true })
-    expect(historyPage(rows, 2, now)).toEqual({ page: rows.slice(0, 5), more: true })
-    expect(historyPage(rows, 8, now)).toEqual({ page: rows, more: false })
-    // A row that waits or needs the owner stays, whatever its age.
-    const retry = { at: day(20).at, tone: 'retry' as const }
-    expect(historyPage([day(0), day(9), retry], 0, now)).toEqual({ page: [day(0), retry], more: true })
-    // Nothing in the week: the list starts empty and SEE MORE shows the older rows.
-    expect(historyPage(rows.slice(3), 0, now)).toEqual({ page: [], more: true })
+  test('10 rows, then SHOW OLDER ↓ (10 more each time) and "Showing N of M"', () => {
+    const ops = [...v23Ops(), ...v23OlderOps()]
+    const all = historyRows(ops, { chainName: 'Base' })
+    expect(all.length).toBeGreaterThan(20)
+    const { html, text } = render(<History ops={ops} />)
+    expect(html.match(/class="op-row hist-row/g)?.length).toBe(10)
+    expect(text).toContain('Show older ↓')
+    expect(text).toContain(`Showing 10 of ${all.length}`)
+    expect(HISTORY_PAGE).toBe(10)
+    const rows = Array.from({ length: 23 }, (_, i) => i)
+    expect(historyPage(rows, 10)).toEqual({ page: rows.slice(0, 10), more: true })
+    expect(historyPage(rows, 20)).toEqual({ page: rows.slice(0, 20), more: true })
+    expect(historyPage(rows, 30)).toEqual({ page: rows, more: false })
+    // Fewer than a page: every row, no SHOW OLDER, still the count.
+    const few = render(<History ops={v23Ops()} />)
+    expect(few.html).not.toContain('data-testid="history-more"')
+    expect(few.text).toContain(`Showing ${historyRows(v23Ops(), { chainName: 'Base' }).length} of ${historyRows(v23Ops(), { chainName: 'Base' }).length}`)
+  })
+  test('↓ DOWNLOAD is the whole history as CSV, whatever the filter or the page shown', () => {
+    const rows = historyRows([...v23Ops(), ...v23OlderOps()], { chainName: 'Base' })
+    const csv = historyCsv(rows, (tx) => `https://basescan.org/tx/${tx}`)
+    const lines = csv.trim().split('\n')
+    expect(lines[0]).toBe('when,bucket,what happened,detail,usdc,tx')
+    expect(lines.length).toBe(rows.length + 1)
+    expect(csv).toContain('-100.00')
+    // A cell a spreadsheet would read as a formula is quoted.
+    expect(historyCsv([{ ...rows[0]!, text: '=SUM(A1)' }], () => '')).toContain("'=SUM(A1)")
   })
   test('amounts as the table writes them; dates as "29 Nov 09:12"', () => {
     const rows = historyRows(ops, { chainName: 'Base' })
@@ -86,12 +95,12 @@ describe('Action plan (8.2)', () => {
     expect(render(<History ops={running} live="eng-9-1-op-21-rerange" />).text).not.toContain('Moving your')
     const { text } = render(<History ops={[...v23PlanOps('done', NOW), ...v23Ops(NOW)]} />)
     expect(text).toContain('Moved WETH / USDC to a new range 3 steps ›')
-    // otto/mamoru#486 part B: no TX column for it either, and it follows the last-7-days page like any row.
+    // otto/mamoru#486 part B: no TX column for it either.
     const done = render(<History ops={[...v23PlanOps('done', Date.now()), ...v23Ops(Date.now())]} />)
     expect(done.text).toContain('Moved WETH / USDC to a new range 3 steps ›')
     expect(done.html).not.toContain('data-testid="op-tx"')
+    // otto/mamoru#510: no 7-day window any more: an older finished move is a row like any other.
     const old = render(<History ops={v23PlanOps('done', Date.now() - 9 * 86_400_000)} />)
-    expect(old.text).not.toContain('Moved WETH / USDC to a new range')
-    expect(old.html).toContain('data-testid="history-more"')
+    expect(old.text).toContain('Moved WETH / USDC to a new range')
   })
 })

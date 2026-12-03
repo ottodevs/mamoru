@@ -1,11 +1,13 @@
-// The app's two sections (spec 013): Portfolio at "/", Stats at "/stats". otto/mamoru#473 (v23 / stats v4): one bar at the
-// top on every width: the mark (to the landing), PORTFOLIO and STATS, and LOG OUT at the right end when signed in.
-import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
+// The app's sections (spec 013, otto/mamoru#510): Portfolio at "/", Positions, History and Stats, one URL each. Desktop:
+// one bar at the top, the mark (to the landing), the tabs, and LOG OUT at the right end when signed in. Phone: the top bar
+// keeps the mark and LOG OUT; the tabs are a fixed bar at the bottom (components/tabs.tsx).
+import { useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys, useSession } from '../api/queries.ts'
 import { showToast } from './toast.tsx'
+import { BottomBar, MainTabs, tabsFor, type TabDots } from './tabs.tsx'
 import { Brand } from './ui.tsx'
 import '../stats.css'
 
@@ -15,30 +17,6 @@ export const LANDING_URL = 'https://mamoru.lol'
 export const navCopy = {
   logOut: 'Log out',
   logOutFailed: 'Could not log out. Try again.',
-}
-
-const ITEMS = [
-  { to: '/' as const, label: 'Portfolio' },
-  { to: '/stats' as const, label: 'Stats' },
-]
-
-function useSection(): '/' | '/stats' | null {
-  const path = useRouterState({ select: (s) => s.location.pathname })
-  return path.startsWith('/stats') ? '/stats' : path === '/' ? '/' : null
-}
-
-/** PORTFOLIO and STATS as text tabs. */
-export function MainTabs() {
-  const here = useSection()
-  return (
-    <nav className="main-tabs" aria-label="Main">
-      {ITEMS.map((it) => (
-        <Link key={it.to} to={it.to} aria-current={here === it.to ? 'page' : undefined}>
-          {it.label}
-        </Link>
-      ))}
-    </nav>
-  )
 }
 
 /**
@@ -71,17 +49,21 @@ export function LogOut() {
   )
 }
 
-/** The top bar of Portfolio, Stats and the footer pages. `live` sits before LOG OUT (Portfolio's sync pill). */
-export function TopNav({ live }: { live?: ReactNode }) {
+/** The top bar of every tab and the footer pages. `live` sits before LOG OUT (the sync pill); `dots` mark POSITIONS and HISTORY. */
+export function TopNav({ live, dots }: { live?: ReactNode; dots?: TabDots }) {
   const session = useSession()
+  const tabs = tabsFor(!!session.data?.accountKey)
   return (
-    <header className="top-nav">
-      <Brand site={LANDING_URL} />
-      <MainTabs />
-      <div className="top-nav-end">
-        {live}
-        {session.data?.accountKey ? <LogOut /> : null}
-      </div>
-    </header>
+    <>
+      <header className="top-nav">
+        <Brand site={LANDING_URL} />
+        <MainTabs tabs={tabs} dots={dots} />
+        <div className="top-nav-end">
+          {live}
+          {session.data?.accountKey ? <LogOut /> : null}
+        </div>
+      </header>
+      <BottomBar tabs={tabs} dots={dots} />
+    </>
   )
 }

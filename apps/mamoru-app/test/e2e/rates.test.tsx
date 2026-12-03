@@ -365,22 +365,24 @@ describe('idle breakdown without the operator list', () => {
     // otto/mamoru#486: one note, the cbBTC counted in its USDC value.
     expect(render(<IdleNote s={s} />).text).toContain('Idle 7.00 USDC waits for the next move.')
   })
-  test('cbBTC with no price stays listed, its value n/a and named on the line', () => {
+  test('cbBTC with no price stays listed, its value n/a and named behind the (i)', () => {
     const s = split(old, null)
     expect(s.idleTokens.map((t) => [t.token, t.unpriced ?? false])).toEqual([
       ['USDC', false],
       ['cbBTC', true],
     ])
-    const { text } = render(<IdleNote s={s} />)
-    expect(text).toContain('Idle 2.00 USDC waits for the next move. cbBTC not priced yet, not counted in the total.')
+    // otto/mamoru#510: two lines at most; what is not priced yet is behind the (i).
+    const { text, html } = render(<IdleNote s={s} />)
+    expect(text).toContain('Idle 2.00 USDC waits for the next move.')
+    expect(html).toContain('aria-label="More about idle money"')
   })
   test('only unpriced cbBTC idle: listed, never "nothing idle"', () => {
     const only = { ...old, usdc: '0' }
     const s = split(only, null)
     expect(s.idle).toBe(0n)
     expect(idleReason(only, s)).toBe('waiting to be placed')
-    const { text } = render(<IdleNote s={s} />)
-    expect(text).toContain('cbBTC not priced yet')
+    const { html } = render(<IdleNote s={s} />)
+    expect(html).toContain('aria-label="More about idle money"')
   })
   test('compact rows keep the token line in the markup', () => {
     const { html } = render(<Working f={placed} s={split(placed, null)} apy={apy} />)

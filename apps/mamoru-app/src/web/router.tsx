@@ -1,22 +1,31 @@
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect, type RouterHistory } from '@tanstack/react-router'
 import { AddMoneyPage } from './routes/add-money.tsx'
 import { HelpPage, HowItWorksPage, SendFeedbackPage } from './routes/footer-pages.tsx'
-import { IndexPage } from './routes/index.tsx'
+import { AppShell } from './routes/index.tsx'
 import { NotFound, RootLayout } from './routes/root.tsx'
-import { StatsPage } from './routes/stats.tsx'
 import { SupportSignInPage } from './routes/support-signin.tsx'
 
-// Client-only routes. "/" is onboarding or Home (the Portfolio); "/stats" is the public Stats (spec 013); "/add" waits for the first deposit; "/lab" replays recorded fork runs.
+// Client-only routes. The four tabs (otto/mamoru#510) share one layout, so switching tabs keeps the account's reads, an
+// open dialog and a prepared signature: "/" is onboarding or the Portfolio, "/positions", "/history", and "/stats" (public
+// without a session, spec 013). "/add" waits for the first deposit; "/lab" replays recorded fork runs.
 export function buildRouter(history?: RouterHistory) {
   const rootRoute = createRootRoute({ component: RootLayout, notFoundComponent: NotFound })
   const home = () => {
     throw redirect({ to: '/', replace: true })
   }
+  // The tab itself is read from the path by AppShell; the child routes only give each tab its URL.
+  const tabs = createRoute({ getParentRoute: () => rootRoute, id: 'tabs', component: AppShell })
+  const tab = (path: '/positions' | '/history' | '/stats') => createRoute({ getParentRoute: () => tabs, path, component: () => null })
   const routeTree = rootRoute.addChildren([
-    // ?signin=true opens on the returning-owner card: a deep link that found no session lands here.
-    createRoute({ getParentRoute: () => rootRoute, path: '/', component: IndexPage, validateSearch: (s: Record<string, unknown>): { signin?: true } => (s.signin ? { signin: true } : {}) }),
+    tabs.addChildren([
+      // ?signin=true opens on the returning-owner card: a deep link that found no session lands here.
+      createRoute({ getParentRoute: () => tabs, path: '/', component: () => null, validateSearch: (s: Record<string, unknown>): { signin?: true } => (s.signin ? { signin: true } : {}) }),
+      tab('/positions'),
+      tab('/history'),
+      tab('/stats'),
+    ]),
+    createRoute({ getParentRoute: () => rootRoute, path: '/portfolio', beforeLoad: home }),
     createRoute({ getParentRoute: () => rootRoute, path: '/add', component: AddMoneyPage }),
-    createRoute({ getParentRoute: () => rootRoute, path: '/stats', component: StatsPage }),
     // otto/mamoru#473: the footer's links, a page each.
     createRoute({ getParentRoute: () => rootRoute, path: '/how-it-works', component: HowItWorksPage }),
     createRoute({ getParentRoute: () => rootRoute, path: '/help', component: HelpPage }),

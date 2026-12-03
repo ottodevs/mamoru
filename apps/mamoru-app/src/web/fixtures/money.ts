@@ -254,6 +254,25 @@ export function v23Ops(now: number = Date.now()): OpView[] {
 }
 
 /**
+ * otto/mamoru#510: older weeks of the v23 account, for a History longer than one page (10 rows): `pairs` fee collections,
+ * each with its sweep to savings, one every two days before the account's first deposit in v23Ops.
+ */
+export function v23OlderOps(pairs = 8, now: number = Date.now()): OpView[] {
+  const TX = (n: number) => `0x${n.toString(16).padStart(64, '0')}` as Hex0x
+  const t = (h: number) => new Date(now - h * 3_600_000).toISOString()
+  const POOL = 'pool:WETH/USDC/3000'
+  const VAULT = 'vault:gtUSDCp'
+  return Array.from({ length: pairs }, (_, i) => {
+    const h = 430 + i * 48
+    const usdc = String(410000 + i * 13000)
+    return [
+      { opId: `eng-8-${i}-op-2-vault_deposit`, kind: 'enter', state: 'confirmed', step: 'vault_deposit', savings: true, pool: VAULT, amountIn: usdc, txHash: TX(200 + 2 * i), block: 90 - i, updatedAt: t(h) },
+      { opId: `eng-8-${i}-op-1-harvest`, kind: 'reduce', state: 'confirmed', step: 'harvest', pool: POOL, savingsIn: true, txHash: TX(201 + 2 * i), block: 90 - i, updatedAt: t(h + 0.01), facts: { at: t(h + 0.01), gasWei: '1', fees: [{ tokenId: '6436000', pool: POOL, fee0: '61000000000000', fee1: String(Number(usdc) - 200000), usdc }] } },
+    ] as OpView[]
+  }).flat()
+}
+
+/**
  * otto/mamoru#486 (8.2, mockup v32): a range move of the v23 account's WETH / USDC pool, on top of v23Ops. 'running':
  * the old range is closed and the swap is on its way (step 2 of 3); 'done': swapped and back in 3,410 – 3,780.
  */

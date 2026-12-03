@@ -9,6 +9,7 @@ import { useSession, useStats } from '../api/queries.ts'
 import { AreaChart, CATS, dayLabel, DayChart } from '../components/charts.tsx'
 import { TopNav } from '../components/nav.tsx'
 import { SiteFooter } from '../components/site-footer.tsx'
+import { TabHead } from '../components/tabs.tsx'
 import { InfoPopover } from '../components/ui.tsx'
 import '../stats.css'
 
@@ -47,8 +48,6 @@ function Num({ value, fmt }: { value: number; fmt: (v: number) => string }) {
 }
 
 export const statsCopy = {
-  title: 'Stats',
-  sub: 'Every Mamoru account, added up.',
   value: 'Total value',
   depositsTip: 'Value held in every Mamoru account, on every chain: positions, vaults, uncollected fees and money not placed yet.',
   working: 'Money working',
@@ -385,8 +384,27 @@ function StatsSkeleton() {
   )
 }
 
-export function StatsPage() {
+/** The figures, or their skeleton on a first visit, or the failure with a retry. Public page and the signed-in Stats tab. */
+export function StatsContent() {
   const stats = useStats()
+  return stats.data ? (
+    <div className="sx-body">
+      <StatsBody v={stats.data} />
+    </div>
+  ) : stats.isError ? (
+    <p className="err">
+      {statsCopy.failed}{' '}
+      <button type="button" className="underline" onClick={() => void stats.refetch()}>
+        {statsCopy.retry}
+      </button>
+    </p>
+  ) : (
+    <StatsSkeleton />
+  )
+}
+
+/** /stats without a session (otto/mamoru#510: signed in, Stats is a tab of Home and keeps its frame). */
+export function StatsPage() {
   const session = useSession()
   return (
     <main className="page sx">
@@ -400,24 +418,8 @@ export function StatsPage() {
           ) : null
         }
       />
-      <section className="sx-head">
-        <h1>{statsCopy.title}</h1>
-        <p>{statsCopy.sub}</p>
-      </section>
-      {stats.data ? (
-        <div className="sx-body">
-          <StatsBody v={stats.data} />
-        </div>
-      ) : stats.isError ? (
-        <p className="err">
-          {statsCopy.failed}{' '}
-          <button type="button" className="underline" onClick={() => void stats.refetch()}>
-            {statsCopy.retry}
-          </button>
-        </p>
-      ) : (
-        <StatsSkeleton />
-      )}
+      <TabHead tab="stats" />
+      <StatsContent />
       <SiteFooter />
     </main>
   )

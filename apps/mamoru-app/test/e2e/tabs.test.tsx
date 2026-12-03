@@ -1,0 +1,268 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+import type { FundingView, OpView, SessionView } from '@mamoru/domain'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
+import { ApiContext } from '../../src/web/api/client.ts'
+import { queryKeys } from '../../src/web/api/queries.ts'
+import { kitBandCopy } from '../../src/web/components/site-footer.tsx'
+import { historyDot, readHistorySeen, tabCopy, tabOf, writeHistorySeen } from '../../src/web/components/tabs.tsx'
+import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
+import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
+import { dashboardV23, v23Ops } from '../../src/web/fixtures/money.ts'
+import { poolsResponse } from '../../src/web/fixtures/pools.ts'
+import { fixtureStats } from '../../src/web/fixtures/stats.ts'
+import { buildRouter } from '../../src/web/router.tsx'
+import { render } from './render.ts'
+
+// otto/mamoru#510 (prototype v24/v24b, 3 Dec): four tabs, one URL each, the same frame on every tab.
+
+const unsaved: SessionView = { ...fixtureSession, recoverySaved: false }
+const saved: SessionView = { ...fixtureSession, recoverySaved: true }
+const dueApproval = { validUntil: Math.floor(Date.now() / 1000) + 3 * 86_400, renewDue: true, expired: false, policyId: 'conservador-live-v7' }
+const moving = (): FundingView => dashboardV23()
+const still = (): FundingView => {
+  const f = dashboardV23()
+  return { ...f, money: { ...f.money!, inFlight: [] } }
+}
+
+function client(session: SessionView | null, funding: FundingView = still(), ops: OpView[] = v23Ops()) {
+  const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+  qc.setQueryData(queryKeys.config, fixtureConfig)
+  qc.setQueryData(queryKeys.session, session)
+  qc.setQueryData(queryKeys.pools, poolsResponse)
+  qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), funding)
+  qc.setQueryData(queryKeys.ops(FIXTURE_ACCOUNT_KEY), { ops })
+  qc.setQueryData(queryKeys.ethereumSibling(FIXTURE_ACCOUNT_KEY), { state: 'none', offered: false })
+  qc.setQueryData(queryKeys.otherChains(FIXTURE_ACCOUNT_KEY), { address: FIXTURE_ADDRESS, accountChainId: 8453, chains: [] })
+  qc.setQueryData(queryKeys.stats, fixtureStats)
+  return qc
+}
+
+function paint(qc: QueryClient, router: ReturnType<typeof buildRouter>) {
+  return render(
+    <ApiContext.Provider value={fixtureClient}>
+      <QueryClientProvider client={qc}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    </ApiContext.Provider>,
+  )
+}
+
+async function page(path: string, session: SessionView | null = saved, funding?: FundingView, ops?: OpView[]) {
+  const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
+  await router.load()
+  return paint(client(session, funding, ops), router)
+}
+
+const between = (html: string, from: string, to: string) => html.slice(html.indexOf(from), html.indexOf(to, html.indexOf(from)))
+
+describe('one URL per tab', () => {
+  test('the paths name the tabs; /portfolio is Portfolio too; anything else is no tab', () => {
+    expect(tabOf('/')).toBe('portfolio')
+    expect(tabOf('/portfolio')).toBe('portfolio')
+    expect(tabOf('/positions')).toBe('positions')
+    expect(tabOf('/history/')).toBe('history')
+    expect(tabOf('/stats')).toBe('stats')
+    expect(tabOf('/help')).toBeNull()
+  })
+
+  for (const [path, tab] of [
+    ['/', 'portfolio'],
+    ['/positions', 'positions'],
+    ['/history', 'history'],
+    ['/stats', 'stats'],
+  ] as const)
+    test(`deep link ${path}: its tab is current, with its header`, async () => {
+      const { html, text } = await page(path)
+      expect(html).toContain(`data-testid="tab-head" data-tab="${tab}"`)
+      expect(text).toContain(`${tabCopy[tab].title} ${tabCopy[tab].sub}`)
+      const nav = between(html, 'class="main-tabs"', '</nav>')
+      expect(nav).toContain(`aria-current="page" data-tab="${tab}"`)
+      expect(nav.match(/aria-current="page"/g)?.length).toBe(1)
+    })
+
+  test('/portfolio redirects to /', async () => {
+    const router = buildRouter(createMemoryHistory({ initialEntries: ['/portfolio'] }))
+    const route = router.routesByPath['/portfolio'] as unknown as { options: { beforeLoad: () => void } }
+    let thrown: unknown
+    try {
+      route.options.beforeLoad()
+    } catch (e) {
+      thrown = e
+    }
+    expect(thrown).toBeInstanceOf(Response)
+    expect((thrown as { options?: { to?: string } }).options?.to).toBe('/')
+  })
+
+  test('back goes to the tab before; forward again; each step paints its tab', async () => {
+    const router = buildRouter(createMemoryHistory({ initialEntries: ['/'] }))
+    await router.load()
+    // The links push the tab's path (the browser's history in the app; a memory history here).
+    router.history.push('/positions')
+    await router.load()
+    router.history.push('/history')
+    await router.load()
+    expect(router.state.location.pathname).toBe('/history')
+    router.history.back()
+    await router.load()
+    expect(router.state.location.pathname).toBe('/positions')
+    expect(paint(client(saved), router).html).toContain('data-testid="tab-head" data-tab="positions"')
+    router.history.back()
+    await router.load()
+    expect(router.state.location.pathname).toBe('/')
+    expect(paint(client(saved), router).html).toContain('data-testid="tab-head" data-tab="portfolio"')
+    router.history.forward()
+    await router.load()
+    expect(router.state.location.pathname).toBe('/positions')
+  })
+})
+
+describe('the tabs bar', () => {
+  test('signed in: PORTFOLIO · POSITIONS · HISTORY · STATS, at the top and in the phone bar', async () => {
+    const { html } = await page('/')
+    for (const bar of [between(html, 'class="main-tabs"', '</nav>'), between(html, 'class="tab-bar"', '</nav>')]) {
+      const order = ['portfolio', 'positions', 'history', 'stats'].map((t) => bar.indexOf(`data-tab="${t}"`))
+      expect(order.every((x) => x > 0)).toBe(true)
+      expect([...order].sort((a, b) => a - b)).toEqual(order)
+      expect(bar).toContain('href="/positions"')
+      expect(bar).toContain('href="/history"')
+    }
+    // The phone bar: an icon and the label for each tab.
+    expect(between(html, 'class="tab-bar"', '</nav>').match(/<svg/g)?.length).toBe(4)
+  })
+
+  test('signed out: Portfolio and the public Stats only', async () => {
+    const { html } = await page('/stats', null)
+    const nav = between(html, 'class="main-tabs"', '</nav>')
+    expect(nav).toContain('data-tab="portfolio"')
+    expect(nav).toContain('data-tab="stats"')
+    expect(nav).not.toContain('data-tab="positions"')
+    expect(nav).not.toContain('data-tab="history"')
+  })
+})
+
+describe('the same frame on every tab', () => {
+  for (const path of ['/', '/positions', '/history', '/stats'])
+    test(`${path}: kit band, NEEDS YOUR SIGNATURE, LOG OUT, header with ADD CAPITAL · WITHDRAW, footer, in that order`, async () => {
+      const { html } = await page(path, unsaved, { ...still(), approval: dueApproval })
+      const at = (s: string) => html.indexOf(s)
+      expect(at('data-testid="kit-band"')).toBeGreaterThan(-1)
+      expect(at('data-testid="log-out"')).toBeGreaterThan(at('data-testid="kit-band"'))
+      expect(at('data-testid="renew"')).toBeGreaterThan(at('data-testid="log-out"'))
+      expect(at('data-testid="tab-head"')).toBeGreaterThan(at('data-testid="renew"'))
+      const head = between(html, 'data-testid="tab-head"', '</header>')
+      expect(head).toContain('Add capital')
+      expect(head).toContain('data-testid="withdraw-button"')
+      // REPORT is a Portfolio action and ships with its milestone: not shown yet, on any tab.
+      expect(html).not.toContain('data-testid="report-button"')
+      expect(at('<footer class="foot">')).toBeGreaterThan(at('data-testid="tab-head"'))
+      expect(html).toContain(kitBandCopy.save)
+    })
+
+  test('the actions are only in the header: not a second time in the Portfolio top row', async () => {
+    const { html } = await page('/')
+    expect(html.match(/data-testid="withdraw-button"/g)?.length).toBe(1)
+  })
+})
+
+describe('what each tab holds', () => {
+  test('Portfolio: the top row and chart, one engine line with Positions →; no Working capital, no History', async () => {
+    const { html, text } = await page('/')
+    expect(html).toContain('aria-labelledby="total-title"')
+    expect(html).toContain('data-testid="engine-line"')
+    expect(between(html, 'data-testid="engine-line"', '</div>')).toMatch(/Nothing to do right now\. Mamoru looks again at .+\./)
+    expect(html).toContain('class="pf-pulse-go" href="/positions"')
+    expect(text).toContain('Positions →')
+    expect(html).not.toContain('data-testid="working"')
+    expect(html).not.toContain('data-testid="history"')
+  })
+
+  test('Positions: Working capital and its rows, idle under the table; no top row, no History', async () => {
+    const { html, text } = await page('/positions', saved, moving())
+    expect(html).toContain('data-testid="working"')
+    expect(text).toContain('Working capital')
+    expect(html).toContain('data-testid="idle-note"')
+    expect(html.indexOf('data-testid="idle-note"')).toBeGreaterThan(html.lastIndexOf('class="wc-list'))
+    expect(html).not.toContain('aria-labelledby="total-title"')
+    expect(html).not.toContain('data-testid="history"')
+  })
+
+  test('History: the table, its filters and download; nothing else', async () => {
+    const { html } = await page('/history')
+    expect(html).toContain('data-testid="history"')
+    expect(html).toContain('data-testid="history-download"')
+    expect(html).not.toContain('data-testid="working"')
+    expect(html).not.toContain('aria-labelledby="total-title"')
+  })
+
+  test('Stats signed in: every account added up inside the frame; under Total value no deposited or earned (#474, 14)', async () => {
+    const { html, text } = await page('/stats')
+    expect(html).toContain('data-testid="stats-deposits"')
+    expect(html).toContain('data-testid="log-out"')
+    const hero = between(html, 'class="sx-hero"', '</section>')
+    for (const s of ['deposited', 'earned', 'since']) expect(hero).not.toContain(s)
+    expect(text).toContain('Every Mamoru account, added up.')
+  })
+
+  test('Stats signed out: the public page, the sign-in link, no actions, no bands', async () => {
+    const { html } = await page('/stats', null)
+    expect(html).toContain('data-testid="stats-deposits"')
+    expect(html).toContain('class="sx-signin"')
+    expect(html).toContain('data-testid="tab-head" data-tab="stats"')
+    expect(html).not.toContain('data-testid="withdraw-button"')
+    expect(html).not.toContain('data-testid="kit-band"')
+  })
+
+  test('Positions and History signed out: the sign-in, not an empty tab', async () => {
+    const { text } = await page('/history', null)
+    expect(text).toContain('Create your account')
+  })
+})
+
+describe('dots', () => {
+  const g = globalThis as { localStorage?: Storage }
+  const had = g.localStorage
+  afterEach(() => {
+    if (had) g.localStorage = had
+    else delete g.localStorage
+  })
+  const fakeStorage = (init: Record<string, string> = {}) => {
+    const m = new Map(Object.entries(init))
+    return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v), m }
+  }
+
+  test('POSITIONS: a dot while money is moving, none when it is still', async () => {
+    expect((await page('/', saved, moving())).html).toContain('data-testid="dot-positions"')
+    expect((await page('/', saved, still())).html).not.toContain('data-testid="dot-positions"')
+  })
+
+  test('HISTORY: a dot for rows newer than the last visit; none on History itself, none before a first visit', async () => {
+    const seen = new Date(Date.now() - 24 * 3_600_000).toISOString()
+    g.localStorage = fakeStorage({ [`mamoru:history-seen:${FIXTURE_ACCOUNT_KEY}`]: seen }) as unknown as Storage
+    expect((await page('/')).html).toContain('data-testid="dot-history"')
+    expect((await page('/positions')).html).toContain('data-testid="dot-history"')
+    expect((await page('/history')).html).not.toContain('data-testid="dot-history"')
+    // Seen after the newest row: no dot.
+    g.localStorage = fakeStorage({ [`mamoru:history-seen:${FIXTURE_ACCOUNT_KEY}`]: new Date(Date.now() + 60_000).toISOString() }) as unknown as Storage
+    expect((await page('/')).html).not.toContain('data-testid="dot-history"')
+    // Never visited: the first read is the baseline.
+    g.localStorage = fakeStorage() as unknown as Storage
+    expect((await page('/')).html).not.toContain('data-testid="dot-history"')
+  })
+
+  test('the last visit is kept per account and per viewer; blocked storage never throws', () => {
+    const s = fakeStorage()
+    writeHistorySeen('a1', '2026-12-03T10:00:00.000Z', () => s)
+    expect(readHistorySeen('a1', () => s)).toBe('2026-12-03T10:00:00.000Z')
+    expect(readHistorySeen('a2', () => s)).toBeNull()
+    const blocked = () => {
+      throw new Error('SecurityError')
+    }
+    expect(readHistorySeen('a1', blocked)).toBeNull()
+    expect(() => writeHistorySeen('a1', 'x', blocked)).not.toThrow()
+    expect(historyDot('2026-12-03T10:00:00.000Z', '2026-12-02T10:00:00.000Z')).toBe(true)
+    expect(historyDot('2026-12-02T10:00:00.000Z', '2026-12-03T10:00:00.000Z')).toBe(false)
+    expect(historyDot('2026-12-03T10:00:00.000Z', null)).toBe(false)
+    expect(historyDot(null, '2026-12-03T10:00:00.000Z')).toBe(false)
+  })
+})

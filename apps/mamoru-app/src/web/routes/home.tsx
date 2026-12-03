@@ -11,15 +11,17 @@ import { PositionSheet, venueLine, type PositionInfo } from '../components/posit
 import { InfoPopover, Modal } from '../components/ui.tsx'
 import { AreaChart, dayLabel } from '../components/charts.tsx'
 import { TopNav } from '../components/nav.tsx'
+import { EngineLine, historyDot, readHistorySeen, TabHead, tabCopy, writeHistorySeen, type Tab } from '../components/tabs.tsx'
+import { StatsContent } from './stats.tsx'
 import { KitBand, SiteFooter } from '../components/site-footer.tsx'
 import type { VsIdleView } from '../api/client.ts'
 import { TopActions, TopRow } from '../components/top-row.tsx'
-import { downloadJson, kitFilename } from '../lib/download.ts'
+import { downloadJson, downloadText, kitFilename } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Split } from '../lib/money.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
-import { BUCKET_LABEL, historyRows, type HistoryRow } from '../lib/history.ts'
+import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
 import { ActionPlan, PlanSteps } from '../components/action-plan.tsx'
 import { useMask, useMaskText } from '../lib/mask.ts'
@@ -37,7 +39,7 @@ import { DepositDetails, hasMoney } from './add-money.tsx'
 import { WrongNetwork } from '../components/other-chain-notice.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
 import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
-import { Fold, LiveSync, PullToRefresh, TweenPct, TweenUsd } from '../components/motion.tsx'
+import { LiveSync, PullToRefresh, TweenPct, TweenUsd } from '../components/motion.tsx'
 import { useThrottledRefresh } from '../lib/refresh-throttle.ts'
 import { isMultichainTarget, monadCopy, MonadConsentDialog, splitRows } from '../components/monad-consent.tsx'
 import { LeaveMonadCard } from '../components/leave-monad.tsx'
@@ -101,9 +103,6 @@ export const homeCopy = {
   idle: 'Idle capital',
   show: 'Show',
   hide: 'Hide',
-  // otto/mamoru#469 (v23): the panels' own toggle, in words.
-  showPanel: 'Show +',
-  hidePanel: 'Hide −',
   // otto/mamoru#469: the kicker of a transfer between networks inside Working capital.
   moving: 'Moving',
   colPosition: 'Position',
@@ -121,6 +120,7 @@ export const homeCopy = {
   idleNote: (amount: string) => `Idle ${amount} USDC`,
   idleWaits: ' waits for the next move.',
   idleMonad: ' Not a gas reserve: on Monad your account keeps 2 MON apart for gas, and Mamoru refills it.',
+  idleMore: 'More about idle money',
   colEarned: 'Earned',
   notMeasured: 'Not measured yet on this network.',
   target: (pct: number) => (pct === 0 ? 'target 0%, closing' : `target ${pct}%`),
@@ -162,9 +162,12 @@ export const homeCopy = {
   colBucket: 'Bucket',
   colWhat: 'What happened',
   colTx: 'Tx',
-  // otto/mamoru#486 (v32): History lists the last 7 days, then SEE MORE.
-  lastWeek: 'Last 7 days',
-  seeMore: 'See more',
+  // otto/mamoru#510: the History tab, its filters and download over the whole history, 10 rows then SHOW OLDER.
+  historyAll: 'All',
+  historyFilter: 'Show events of',
+  download: 'Download',
+  showOlder: 'Show older ↓',
+  showing: (n: number, m: number) => `Showing ${n} of ${m}`,
   notRunning: 'Mamoru is not running on this money yet.',
   armFirst: 'Approve once. Mamoru starts when your money lands.',
   stopBody: 'Mamoru closes every position and swaps back to USDC. Your USDC stays in your account.',
@@ -215,6 +218,7 @@ export function agoText(iso: string, now: number = Date.now()): string {
 }
 
 export function Balance({
+  actions = true,
   s,
   vsIdle = null,
   mamoruAprPct = null,
@@ -227,6 +231,8 @@ export function Balance({
   scopeNote = null,
   transfers = [],
 }: {
+  /** otto/mamoru#510: false when the tab's header carries ADD CAPITAL · WITHDRAW. */
+  actions?: boolean
   s: Split | null
   /** otto/mamoru#380: the net against idle USDC, its rows and series (GET .../vs-idle); null while it loads or fails (n/a). */
   vsIdle?: VsIdleView | null
@@ -280,7 +286,7 @@ export function Balance({
   )
   return (
     <section className="tr" aria-labelledby="total-title">
-      <TopActions onAdd={onAdd} onWithdraw={onWithdraw} addOff={down || !!shownPast || !!chain} withdrawOff={!s || down || !!shownPast || !!chain} />
+      {actions ? <TopActions onAdd={onAdd} onWithdraw={onWithdraw} addOff={down || !!shownPast || !!chain} withdrawOff={!s || down || !!shownPast || !!chain} /> : null}
       <TopRow v={vsIdle} total={shownTotal} totalPast={!!shownPast} under={under} mamoruAprPct={mamoruAprPct} />
     </section>
   )
@@ -584,20 +590,18 @@ export function Working({ f, s, apy, price = null, onStart = null, otherChainsUs
     )),
   ]
   return (
-    <Fold
-      defaultOpen
-      testId="working"
-      className="panel-v2 wc-panel"
-      toggle={{ show: homeCopy.showPanel, hide: homeCopy.hidePanel }}
-      head={
-        <>
+    // otto/mamoru#510: Working capital is the Positions tab's own content, always open: no fold.
+    <section className="panel is-open panel-static panel-v2 wc-panel" data-testid="working" data-open="true">
+      <div className="panel-head">
+        <span className="panel-head-main">
           <span className="dash-title">{homeCopy.working}</span>
           <span className="panel-sum wc-sum">
             <TweenUsd raw={s.working} /> <span className="panel-unit-v2">USDC</span>
           </span>
-        </>
-      }
-    >
+        </span>
+      </div>
+      <div className="panel-body">
+        <div className="panel-inner">
       {line ? (
         <p className="progress wc-status" role="status" aria-live="polite" data-testid="progress">
           <span className="progress-dot" aria-hidden="true" />
@@ -655,7 +659,9 @@ export function Working({ f, s, apy, price = null, onStart = null, otherChainsUs
         </div>
       ) : null}
       <PositionSheet info={sheet} apy={apy} pools={poolReads} onClose={() => setSheet(null)} />
-    </Fold>
+        </div>
+      </div>
+    </section>
   )
 }
 
@@ -700,9 +706,10 @@ export function engineLine(f: FundingView): string | null {
 }
 
 /**
- * otto/mamoru#486 (mockup v32): idle money is no longer a section. A note under Working capital says how much waits for
- * the next move (everything outside a position, every chain, valued in USDC) and, on an account that runs on Monad, that
- * it is not a gas reserve: the Monad Safe keeps 2 MON apart for gas. Nothing under dust is named.
+ * otto/mamoru#486 (mockup v32), #510: idle money is no longer a section. Under the positions, at most two lines: the fact
+ * in ink (how much waits for the next move: everything outside a position, every chain, valued in USDC) and, on an account
+ * that runs on Monad, the explanation smaller in stone (not a gas reserve: the Monad Safe keeps 2 MON apart for gas).
+ * Anything more (a token not priced yet) is behind an (i). Nothing under dust is named.
  */
 export function IdleNote({ s, monad = false }: { s: Split; monad?: boolean }) {
   const mask = useMask()
@@ -710,12 +717,14 @@ export function IdleNote({ s, monad = false }: { s: Split; monad?: boolean }) {
   // An unpriced token is named even when nothing priced is idle: it is money, just not counted yet.
   if (s.idle < DUST_USDC && !unpriced.length) return null
   return (
-    <p className="wc-idle" data-testid="idle-note">
-      <b>{homeCopy.idleNote(mask(usd(s.idle)))}</b>
-      {homeCopy.idleWaits}
-      {monad ? homeCopy.idleMonad : null}
-      {unpriced.length ? ` ${homeCopy.unpricedIdle(unpriced.join(', '))}.` : null}
-    </p>
+    <div className="wc-idle" data-testid="idle-note">
+      <p className="wc-idle-l1">
+        {homeCopy.idleNote(mask(usd(s.idle)))}
+        {homeCopy.idleWaits}
+        {unpriced.length ? <InfoPopover label={homeCopy.idleMore}>{`${homeCopy.unpricedIdle(unpriced.join(', '))}.`}</InfoPopover> : null}
+      </p>
+      {monad ? <p className="wc-idle-l2">{homeCopy.idleMonad.trim()}</p> : null}
+    </div>
   )
 }
 
@@ -734,25 +743,40 @@ export function historyUsdc(r: HistoryRow): string {
   return `${r.usdc.sign === '-' ? '−' : r.usdc.sign}${usd(r.usdc.amount)}`
 }
 
-const HISTORY_PAGE = 8
-/** otto/mamoru#486 (v32): History opens on the last 7 days; SEE MORE adds older rows, HISTORY_PAGE at a time. */
-const HISTORY_WINDOW_MS = 7 * 86_400_000
+/** otto/mamoru#471: the account's operations as CSV (History's ↓ DOWNLOAD), every row whatever the filter. */
+export function historyCsv(rows: readonly HistoryRow[], explorer: (tx: string) => string): string {
+  // A text cell that a spreadsheet would read as a formula starts with a quote; a negative amount stays a number.
+  const safe = (v: string) => (/^[=+\-@\t\r]/.test(v) && !/^-\d+(\.\d+)?$/.test(v) ? `'${v}` : v)
+  const cell = (raw: string) => {
+    const v = safe(raw)
+    return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v
+  }
+  const lines = [['when', 'bucket', 'what happened', 'detail', 'usdc', 'tx'].join(',')]
+  for (const r of rows) lines.push([r.at, BUCKET_LABEL[r.bucket], r.text, r.detail ?? '', r.usdc ? `${r.usdc.sign === '-' ? '-' : ''}${usd(r.usdc.amount).replace(/,/g, '')}` : '', r.txHash ? explorer(r.txHash) : ''].map(cell).join(','))
+  return `${lines.join('\n')}\n`
+}
 
-/**
- * The rows History lists, in their order: every row of the last 7 days and every row still waiting or needing the owner
- * (a retry is never hidden behind SEE MORE), then the `older` next ones.
- */
-export function historyPage<T extends { at: string; tone?: HistoryRow['tone'] }>(rows: readonly T[], older: number, now: number = Date.now()): { page: T[]; more: boolean } {
-  let extra = 0
-  const page = rows.filter((r) => !(Date.parse(r.at) < now - HISTORY_WINDOW_MS) || (r.tone !== undefined && r.tone !== 'done') || extra++ < older)
-  return { page, more: rows.length > page.length }
+/** otto/mamoru#510: History shows 10 rows, then SHOW OLDER adds 10 more each time. */
+export const HISTORY_PAGE = 10
+
+/** The rows History lists: the first `shown` of the (filtered) history, newest first, and whether older ones wait. */
+export function historyPage<T>(rows: readonly T[], shown: number): { page: T[]; more: boolean } {
+  return { page: rows.slice(0, shown), more: rows.length > shown }
+}
+
+function DownloadMark() {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+      <path d="M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 13.5h11" />
+    </svg>
+  )
 }
 
 /**
- * otto/mamoru#471 (prototype v23), #486 (mockup v32): History by bucket, always open: "History · LAST 7 DAYS",
- * then the table WHEN · BUCKET · WHAT HAPPENED · USDC (no TX column: a row opens its detail, which links the transaction),
- * the last 7 days then SEE MORE. One line per operation; what each row says
- * is lib/history.ts's (otto/mamoru#472).
+ * otto/mamoru#471 (prototype v23), #510 (prototype v24): the History tab. The bucket filters and ↓ DOWNLOAD over the
+ * whole history, then the table WHEN · BUCKET · WHAT HAPPENED · USDC (no TX column: a row opens its detail, which links the
+ * transaction), 10 rows then SHOW OLDER ↓ and "Showing N of M". One line per operation; what each row says is
+ * lib/history.ts's (otto/mamoru#472).
  */
 export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpView[]; onRetry?: (kind: OpView['kind']) => void; loaded?: boolean; /** otto/mamoru#486: the move shown as a plan in Working capital, left out here until done. */ live?: string | null }) {
   const chain = useChain()
@@ -764,7 +788,8 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
   const [openId, setOpenId] = useState<string | null>(null)
   // otto/mamoru#486 (8.2): a finished move's row opens its steps in place.
   const [stepsOf, setStepsOf] = useState<string | null>(null)
-  const [older, setOlder] = useState(0)
+  const [filter, setFilter] = useState<HistoryBucket | 'all'>('all')
+  const [shown, setShown] = useState(HISTORY_PAGE)
   const opened = openId ? rows.find((r) => r.id === openId)?.entry : undefined
   const head = opened ? detailHead(opened) : null
   // #235: an event that lands while the page is open glows once; what the first completed read returned does not.
@@ -780,22 +805,40 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
   useEffect(() => {
     if (seen.current) for (const r of rows) seen.current.add(r.id)
   })
-  const title = (
-    <>
-      <span className="dash-title">{homeCopy.history}</span>
-      <span className="panel-meta history-count">{homeCopy.lastWeek}</span>
-    </>
+  const download = () => downloadText(`mamoru-history-${new Date().toISOString().slice(0, 10)}.csv`, historyCsv(rows, (tx) => explorerTx(chain, tx)), 'text/csv')
+  const tools = (
+    <div className="hist-tools">
+      <div className="hist-chips" role="group" aria-label={homeCopy.historyFilter}>
+        {(['all', ...HISTORY_BUCKETS] as const).map((b) => (
+          <button
+            key={b}
+            type="button"
+            className={filter === b ? 'on' : undefined}
+            aria-pressed={filter === b}
+            onClick={() => {
+              setFilter(b)
+              setShown(HISTORY_PAGE)
+            }}
+          >
+            {b === 'all' ? homeCopy.historyAll : BUCKET_LABEL[b]}
+          </button>
+        ))}
+      </div>
+      <button type="button" className="hist-dl" onClick={download} disabled={!rows.length} data-testid="history-download">
+        <DownloadMark />
+        {homeCopy.download}
+      </button>
+    </div>
   )
-  // Nothing to list yet: the same head, with nothing to open.
+  // Nothing to list yet: the filters and download, with nothing under them.
   if (!rows.length)
     return (
-      <section className="panel panel-static panel-v2" data-testid="history">
-        <div className="panel-head">
-          <span className="panel-head-main">{title}</span>
-        </div>
+      <section className="panel panel-static panel-v2 history-panel" data-testid="history">
+        {tools}
       </section>
     )
-  const { page, more } = historyPage(rows, older, now)
+  const listed = filter === 'all' ? rows : rows.filter((r) => r.bucket === filter)
+  const { page, more } = historyPage(listed, shown)
   // A row that needs the owner again keeps its retry, under the sentence now that the TX column is gone.
   const retryOf = (op: OpView | null) =>
     op && needsRetry(op) && onRetry ? (
@@ -805,11 +848,8 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
     ) : null
   return (
     <>
-      {/* v32 draws History as a head and its rows: no fold, no filter chips, no download. */}
       <section className="panel is-open panel-static panel-v2 history-panel" data-testid="history" data-open="true">
-        <div className="panel-head">
-          <span className="panel-head-main">{title}</span>
-        </div>
+        {tools}
         <div className="panel-body">
           <div className="panel-inner">
         <div className="hist-cols" aria-hidden="true">
@@ -867,11 +907,16 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
             )
           })}
         </ol>
-        {more ? (
-          <button type="button" className="hist-more" onClick={() => setOlder((n) => n + HISTORY_PAGE)} data-testid="history-more">
-            {homeCopy.seeMore}
-          </button>
-        ) : null}
+        <div className="hist-foot">
+          {more ? (
+            <button type="button" className="hist-more" onClick={() => setShown((n) => n + HISTORY_PAGE)} data-testid="history-more">
+              {homeCopy.showOlder}
+            </button>
+          ) : null}
+          <p className="hist-count" data-testid="history-count">
+            {homeCopy.showing(page.length, listed.length)}
+          </p>
+        </div>
           </div>
         </div>
       </section>
@@ -1458,8 +1503,15 @@ function PlainStartRow({ accountKey, funded, waiting = false, onTap, pos }: { ac
   )
 }
 
-export function HomeView({ accountKey }: { accountKey: string }) {
+/**
+ * The signed-in app (otto/mamoru#510): one view for the four tabs, so the account's reads, an open dialog and a prepared
+ * signature survive a tab switch, and signing or saving the kit in one tab clears it in every tab. Each tab has the same
+ * frame (kit band, signature band, header with ADD CAPITAL · WITHDRAW, footer) around its own content.
+ */
+export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string; tab?: Tab }) {
   const api = useApi()
+  const chain = useChain()
+  const maskText = useMaskText()
   const ops = useOps(accountKey, true)
   const yieldLedger = useYieldLedger(accountKey)
   const vsIdle = useVsIdle(accountKey)
@@ -1692,51 +1744,84 @@ export function HomeView({ accountKey }: { accountKey: string }) {
   // One instance whatever holds the band, so its open screen survives the last step (it then says it is done).
   const leaveCard = f && monadSleeve && baseAddress ? <LeaveMonadCard baseKey={accountKey} monadKey={monadSleeve.accountKey} home={baseAddress} view={leave} pos={signFirst === 'leave' ? signPos : null} /> : null
 
+  // otto/mamoru#510: POSITIONS has a dot while money is moving (a transfer between networks, a move the engine works
+  // through, an operation in progress); HISTORY while there are rows newer than this viewer's last visit to History.
+  const moving = !!f && (transfers.length > 0 || !!plan || !!f.progress || !!f.engine?.placing)
+  const latestAt = ops.isSuccess ? (historyRows(opList, { chainName: chain.name, live: noPositions ? null : (plan?.id ?? null) }).reduce<string | null>((a, r) => (a === null || Date.parse(r.at) > Date.parse(a) ? r.at : a), null) ?? null) : null
+  const [seenAt, setSeenAt] = useState(() => readHistorySeen(accountKey))
+  useEffect(() => {
+    if (!ops.isSuccess) return
+    // Opening History clears its dot; the first read with no record is the baseline, so a first visit shows no dot.
+    const at = latestAt ?? new Date().toISOString()
+    if (tab === 'history' || seenAt === null) {
+      if (seenAt !== null && !historyDot(at, seenAt)) return
+      writeHistorySeen(accountKey, at)
+      setSeenAt(at)
+    }
+  }, [tab, latestAt, seenAt, ops.isSuccess, accountKey])
+  const dots = { positions: moving, history: tab !== 'history' && historyDot(latestAt, seenAt) }
+  const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain }
+  const head = <TabHead tab={tab} actions={{ onAdd: addMoney, onWithdraw: () => withdraw(), ...actionsOff }} />
+  const engineShown = plan?.line ?? (f ? (progressLine(f.progress) ?? engineLine(f)) : null)
+  const loading = !f ? (
+    liveDown ? (
+      past ? null : <p className="err card">{homeCopy.noReading}</p>
+    ) : (
+      <div className="card h-40 animate-pulse" aria-hidden="true" />
+    )
+  ) : null
+
   return (
     <>
       {kitBand ? <KitBand onSave={() => kit.mutate()} busy={kit.isPending} disabled={!cached} error={kit.isError ? homeCopy.kitFailed : null} /> : null}
-    <main className="page home enter">
-      <title>Mamoru</title>
+    <main className="page home enter" data-tab={tab}>
+      <title>{tab === 'portfolio' ? 'Mamoru' : `Mamoru · ${tabCopy[tab].title}`}</title>
       <PullToRefresh onRefresh={() => manual.run({ note: false })} />
-      <TopNav live={<LiveSync chain={fromChain} updatedAt={funding.dataUpdatedAt} intervalMs={fundingInterval(funding.data, inFlight, FUNDING_IDLE_MS)} fetching={funding.isFetching} down={liveDown} note={manual.note} onRefresh={() => void manual.run()} />} />
+      <TopNav dots={dots} live={<LiveSync chain={fromChain} updatedAt={funding.dataUpdatedAt} intervalMs={fundingInterval(funding.data, inFlight, FUNDING_IDLE_MS)} fetching={funding.isFetching} down={liveDown} note={manual.note} onRefresh={() => void manual.run()} />} />
       {signBanner}
       {startRow}
       {leaveCard}
-      <Balance
-        s={s}
-        vsIdle={vsIdle.isError || past ? null : (vsIdle.data ?? null)}
-        mamoruAprPct={apy.data?.monthlyPct ?? null}
-        onAdd={addMoney}
-        onWithdraw={() => withdraw()}
-        past={past}
-        down={liveDown}
-        chain={fromChain ? (f?.chainRead ?? { positions: 'unknown', listedAt: null }) : null}
-        total={total}
-        scopeNote={past && !cached ? moneyCopy.pastScope : totalScopeNote(f, !!monadSleeve, false)}
-        transfers={workingShown ? [] : transfers}
-      />
-      <WrongNetwork accountKey={accountKey} startPending={canStart || oneOpen} />
-      {/* otto/mamoru#469: with Working capital on screen, these readings are notes inside it. */}
-      {workingShown ? null : readingNotes}
-      {!f ? (
-        liveDown ? (
-          past ? null : <p className="err card">{homeCopy.noReading}</p>
-        ) : (
-          <div className="card h-40 animate-pulse" aria-hidden="true" />
-        )
-      ) : (
+      {head}
+      {tab === 'portfolio' ? (
         <>
+          <Balance
+            actions={false}
+            s={s}
+            vsIdle={vsIdle.isError || past ? null : (vsIdle.data ?? null)}
+            mamoruAprPct={apy.data?.monthlyPct ?? null}
+            onAdd={addMoney}
+            onWithdraw={() => withdraw()}
+            past={past}
+            down={liveDown}
+            chain={fromChain ? (f?.chainRead ?? { positions: 'unknown', listedAt: null }) : null}
+            total={total}
+            scopeNote={past && !cached ? moneyCopy.pastScope : totalScopeNote(f, !!monadSleeve, false)}
+            transfers={workingShown ? [] : transfers}
+          />
+          <WrongNetwork accountKey={accountKey} startPending={canStart || oneOpen} />
+          {/* otto/mamoru#469: with Working capital on screen, these readings are notes inside it (Positions). */}
+          {workingShown ? null : readingNotes}
           {/* otto/mamoru#311: the one approval says when it is done; that needs no signature, so it stays a card here. */}
-          {!canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
-          {/* otto/mamoru#263: the move to the mix with Monad, step by step, while it runs and for a day after. */}
-          {noPositions ? (
-            <>
-              {capNotes}
-              <IdleNote s={whole!.s} monad={hasMonad} />
-            </>
-          ) : <Working plan={plan} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} notes={[...(readingNotes ? [readingNotes] : []), ...(capNotes ? [capNotes] : [])]} onStart={canRestart ? start : null} />}
-          <History ops={opList} onRetry={retry} loaded={ops.isSuccess} live={noPositions ? null : (plan?.id ?? null)} />
+          {f && !canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
+          {engineShown ? <EngineLine line={maskText(engineShown)} /> : null}
         </>
+      ) : tab === 'positions' ? (
+        (loading ??
+        (noPositions ? (
+          <>
+            {readingNotes}
+            {capNotes}
+            <IdleNote s={whole!.s} monad={hasMonad} />
+          </>
+        ) : (
+          <Working plan={plan} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} notes={[...(readingNotes ? [readingNotes] : []), ...(capNotes ? [capNotes] : [])]} onStart={canRestart ? start : null} />
+        )))
+      ) : tab === 'history' ? (
+        <History ops={opList} onRetry={retry} loaded={ops.isSuccess} live={noPositions ? null : (plan?.id ?? null)} />
+      ) : (
+        <div className="sx">
+          <StatsContent />
+        </div>
       )}
       <SiteFooter />
 

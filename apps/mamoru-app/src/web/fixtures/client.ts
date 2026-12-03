@@ -4,7 +4,7 @@ import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-acco
 import { poolsResponse } from './pools.ts'
 import { braisAfterMove } from './brais-after.ts'
 import { braisFlight, type FlightStage } from './transfer.ts'
-import { braisFunding, braisToday, dashboardV23, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type BraisMoment } from './money.ts'
+import { braisFunding, braisToday, dashboardV23, v23OlderOps, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type BraisMoment } from './money.ts'
 import { fixtureStats } from './stats.ts'
 
 // Dev (VITE_FIXTURES=1) and tests only. Never imported by the production build.
@@ -283,7 +283,8 @@ const liveState = {
     ? [{ opId: 'own-1-activate', kind: 'activate', state: 'failed', code: 'DEPOSIT_OVER_CAP', amountUsdc: OVER_CAP_USDC, capUsdc: fixtureFunding.capUsdc, updatedAt: new Date().toISOString() }]
     : brais === 'v23'
       ? // otto/mamoru#486: &plan=running|done adds a range move of the WETH / USDC pool (a plan in Working capital, then one History row).
-        [...(planStage === 'running' || planStage === 'done' ? v23PlanOps(planStage) : []), ...v23Ops()]
+        // otto/mamoru#510: &longhistory adds older weeks, for History past its first page of 10 rows.
+        [...(planStage === 'running' || planStage === 'done' ? v23PlanOps(planStage) : []), ...v23Ops(), ...(param('longhistory') ? v23OlderOps() : [])]
     : historyOn
       ? historyV2 ? vaultHistory() : historyOps()
     : movesOn

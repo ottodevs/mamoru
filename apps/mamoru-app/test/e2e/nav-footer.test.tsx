@@ -12,7 +12,7 @@ import { poolsResponse } from '../../src/web/fixtures/pools.ts'
 import { buildRouter } from '../../src/web/router.tsx'
 import { render } from './render.ts'
 
-// otto/mamoru#473: nav and footer of Portfolio and /stats (v23, stats v4).
+// otto/mamoru#473: nav and footer of Portfolio and /stats (v23, stats v4); the four tabs themselves are tabs.test.tsx (#510).
 
 async function page(path: string, session: SessionView | null) {
   const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
@@ -47,8 +47,8 @@ describe('nav (#473)', () => {
       const nav = html.slice(html.indexOf('class="top-nav"'), html.indexOf('data-testid="log-out"'))
       expect(nav.indexOf('Portfolio')).toBeLessThan(nav.indexOf('Stats'))
       expect(nav.indexOf('Stats')).toBeGreaterThan(0)
-      // The bottom tab bar is gone: the tabs are at the top on every width.
-      expect(html).not.toContain('class="tab-bar"')
+      // otto/mamoru#510: on a phone the tabs are a bar at the bottom again (CSS shows one bar or the other).
+      expect(html).toContain('class="tab-bar"')
     })
 
   test('/stats without a session: no Log out, the sign-in link instead', async () => {
@@ -93,8 +93,9 @@ describe('recovery kit band (#473)', () => {
     expect(html).not.toContain('data-testid="kit-band"')
   })
 
-  test('/stats never shows the band', async () => {
-    const { html } = await page('/stats', unsaved)
-    expect(html).not.toContain('data-testid="kit-band"')
+  // otto/mamoru#510 (Brais, 3 Dec): Stats keeps the frame of every tab, the band included; the public page has none.
+  test('/stats signed in shows the band like every tab; the public /stats never does', async () => {
+    expect((await page('/stats', unsaved)).html).toContain('data-testid="kit-band"')
+    expect((await page('/stats', null)).html).not.toContain('data-testid="kit-band"')
   })
 })
