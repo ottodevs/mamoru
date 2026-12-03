@@ -1,6 +1,6 @@
 import { getAddress, hexToBigInt, sliceHex, toHex, type Hex } from 'viem'
 import type { UserOperation } from 'viem/account-abstraction'
-import type { Address } from '@mamoru/domain'
+import { ReasonError, type Address } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
 import { toRpcUserOp } from '@mamoru/erc4337'
 import type { PaymasterFields } from '@mamoru/account/userop'
@@ -218,7 +218,13 @@ export type BundlerReceipt = { success: boolean; actualGasCost: bigint; txHash: 
 export class L1Bundler {
   private readonly rpc: Rpc
 
-  constructor(url: string, fetcher: typeof fetch = fetch, timeoutMs = 15_000) {
+  constructor(
+    url: string,
+    fetcher: typeof fetch = fetch,
+    timeoutMs = 15_000,
+    /** otto/mamoru#523: set (a shadow operator), `send` is refused with this text before anything leaves. */
+    readonly refusal: string | null = null,
+  ) {
     this.rpc = rpcClient(url, fetcher, timeoutMs)
   }
 
@@ -254,6 +260,7 @@ export class L1Bundler {
   }
 
   async send(op: UserOperation<'0.7'>): Promise<Hex> {
+    if (this.refusal !== null) throw new ReasonError('CHAIN_UNSUPPORTED', this.refusal)
     return this.rpc<Hex>('eth_sendUserOperation', [toRpcUserOp(op), address('EntryPointV07', baseRegistry)])
   }
 

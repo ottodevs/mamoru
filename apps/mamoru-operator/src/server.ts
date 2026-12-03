@@ -12,6 +12,7 @@ import { Admission, authFraming, boundedText, DEFAULT_ADMISSION, type AdmissionL
 import type { RpcMetrics } from './metrics.ts'
 import { HttpError, type Operator } from './operator.ts'
 import { EXPOSURE_PATH, parseExposurePath } from './exposure.ts'
+import { SHADOW_REFUSAL } from './shadow.ts'
 
 /**
  * The old (pre-#140) 3-line payload has no `ts` segment, so it is just `${method} ${path}\n${header}\n${body}`
@@ -92,6 +93,9 @@ async function buildMetricsPayload(op: Operator, rpcMetrics: RpcMetrics, gitSha:
       gitSha,
       chainId: op.cfg.chainId,
       live: op.cfg.live,
+      // otto/mamoru#523: a shadow operator (sends nothing), and decision lines its log could not write.
+      shadow: op.cfg.shadow === true,
+      decisionLogErrors: op.cfg.decisionLog?.errors ?? 0,
       policyId: op.cfg.policy.policyId,
       relayer: { address: op.relayer.address, balanceWei: relayerBalance.wei, balanceCachedAgeMs: relayerBalance.cachedAgeMs },
       accounts: op.accountsSummary(),
@@ -149,7 +153,7 @@ async function buildMetricsPayload(op: Operator, rpcMetrics: RpcMetrics, gitSha:
 const STOP_BODY_BYTES = 4 * 1024
 const STOP_BODY_MS = 2_000
 
-export function startServer(op: Operator, opts: { secret: string; hostname: string; port: number; rpcMetrics: RpcMetrics; /** otto/mamoru#418 */ quota?: QuotaBook | null; /** otto/mamoru#419 */ rpcCache?: () => Record<string, ReadCacheStats | null>; /** otto/mamoru#500 */ chainTail?: () => unknown; gitSha: string; bootedAt: number; snapshot?: SnapshotLoop | null; /** Ethereum → Base moves (#133); routes answer 404 without it. */ bridgeOut?: BridgeOut | null; admission?: Partial<AdmissionLimits>; /** Tests only: the legacy cutoff (default LEGACY_HMAC_UNTIL). */ legacyHmacUntil?: number; /** otto/mamoru#449: Bun's idle timeout in seconds (default 120; 0 none). */ idleTimeoutSec?: number }): Server<undefined> {
+export function startServer(op: Operator, opts: { secret: string; hostname: string; port: number; rpcMetrics: RpcMetrics; /** otto/mamoru#418 */ quota?: QuotaBook | null; /** otto/mamoru#419 */ rpcCache?: () => Record<string, ReadCacheStats | null>; /** otto/mamoru#500 */ chainTail?: () => unknown; gitSha: string; bootedAt: number; snapshot?: SnapshotLoop | null; /** Ethereum → Base moves (#133); routes answer 404 without it. */ bridgeOut?: BridgeOut | null; admission?: Partial<AdmissionLimits>; /** Tests only: the legacy cutoff (default LEGACY_HMAC_UNTIL). */ legacyHmacUntil?: number; /** otto/mamoru#449: Bun's idle timeout in seconds (default 120; 0 none). */ idleTimeoutSec?: number; /** otto/mamoru#523: a shadow operator: GET only. */ shadow?: boolean }): Server<undefined> {
   const legacyUntil = opts.legacyHmacUntil ?? LEGACY_HMAC_UNTIL
   const admission = new Admission({ ...DEFAULT_ADMISSION, ...opts.admission })
   return Bun.serve({
@@ -163,6 +167,9 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
   })
 
   async function serve(req: Request): Promise<Response> {
+    // otto/mamoru#523: a shadow answers reads only. Every route that prepares, submits, provisions or moves anything
+    // is a POST; it is refused before its body is read, whoever signed it.
+    if (opts.shadow && req.method !== 'GET') return json(403, { error: SHADOW_REFUSAL, code: 'SHADOW' })
     const url = new URL(req.url)
     const path = url.pathname + url.search
     if (url.pathname === '/health') {

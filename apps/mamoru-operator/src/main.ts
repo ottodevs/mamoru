@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { bootOperator } from './boot.ts'
+import { muteAlerts, shadowFromEnv } from './shadow.ts'
 
 // Env file: ~/.config/mamoru-operator/env (BASE_RPC_URL/RPC_URL, OPERATOR_SECRET). Loaded here so the URL never goes through argv.
 const envFile = process.env.MAMORU_OPERATOR_ENV ?? join(homedir(), '.config/mamoru-operator/env')
@@ -12,6 +13,11 @@ if (existsSync(envFile)) {
     if (m && process.env[m[1]!] === undefined) process.env[m[1]!] = m[2]!.replace(/^["']|["']$/g, '')
   }
 }
+// otto/mamoru#523: read once, after the env file (a value there can only turn a shadow on). A shadow pages nobody and
+// never writes the env file it reads: it is the live unit's.
+const shadow = shadowFromEnv(process.env.MAMORU_OPERATOR_SHADOW)
+if (shadow) muteAlerts()
+if (shadow && !process.env.OPERATOR_SECRET) throw new Error(`refusing to boot a shadow operator: OPERATOR_SECRET is not set and a shadow never writes ${envFile}`)
 if (!process.env.OPERATOR_SECRET) {
   const secret = randomBytes(32).toString('hex')
   appendFileSync(envFile, `OPERATOR_SECRET=${secret}\n`, { mode: 0o600 })
@@ -41,5 +47,6 @@ const op = await bootOperator({
   ...(process.env.MAMORU_MONAD_RPC_URL ? { monadRpcUrl: process.env.MAMORU_MONAD_RPC_URL } : {}),
   ...(process.env.MAMORU_L1_PAYMASTER ? { l1Paymaster: process.env.MAMORU_L1_PAYMASTER } : {}),
   ...(process.env.MAMORU_L1_PAYMASTER_URL ? { l1PaymasterUrl: process.env.MAMORU_L1_PAYMASTER_URL } : {}),
+  ...(shadow ? { shadow: true } : {}),
 })
 for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => (op.stop(), process.exit(0)))
