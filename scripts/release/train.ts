@@ -166,11 +166,15 @@ async function tick(): Promise<number> {
 async function promote(action: Extract<ReturnType<typeof decide>, { kind: 'promote' }>, input: TrainInput): Promise<number> {
   // Health right before: beta answers now, and its Worker errors since its soak began are no worse than the day before.
   const smoke = await smokeTest('https://beta.mamoru.lol', { expectBetaBadge: true })
-  const errs = await errorsSince('mamoru-app-beta', new Date(Date.now() - action.soakedHours * 3_600_000), new Date())
+  // An analytics read that fails is not a pass either; it waits like a bad reading, with one note per sha.
+  const errs = await errorsSince('mamoru-app-beta', new Date(Date.now() - action.soakedHours * 3_600_000), new Date()).catch((err: unknown) => ({
+    ok: false as const,
+    detail: `unreadable: ${err instanceof Error ? err.message : err}`,
+  }))
   if (!smoke.ok || !errs.ok) {
     const why = [!smoke.ok ? `beta smoke test fails (${smoke.checks.filter((c) => !c.ok).map((c) => c.name).join(', ')})` : '', !errs.ok ? `beta errors: ${errs.detail}` : ''].filter(Boolean).join('; ')
     // Once per sha and kind of failure, like the coordinator ask: a note every tick would bury the ones that matter.
-    const kind = `${!smoke.ok ? 'smoke' : ''}${!errs.ok ? (/no requests/.test(errs.detail) ? 'no-traffic' : 'errors') : ''}`
+    const kind = `${!smoke.ok ? 'smoke' : ''}${!errs.ok ? (/no requests/.test(errs.detail) ? 'no-traffic' : /^unreadable/.test(errs.detail) ? 'unreadable' : 'errors') : ''}`
     askOnce(`not-promoting ${action.sha} ${kind}`, `not promoting ${short(action.sha)}: ${why}`)
     console.error(`not promoting: ${why}`)
     return 1
