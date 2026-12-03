@@ -29,6 +29,9 @@ describe('prodSha', () => {
     expect(prodSha([rec('prod', P, hoursAgo(5)), rec('prod', B, hoursAgo(2), { rolledBack: true }), rec('prod', M, hoursAgo(1), { smokeOk: false })])).toBe(P)
     expect(prodSha([rec('beta', B, hoursAgo(1))])).toBeUndefined()
   })
+  it('a rollback record written after a good deploy (the watch) cancels that deploy', () => {
+    expect(prodSha([rec('prod', P, hoursAgo(5)), rec('prod', B, hoursAgo(2)), rec('prod', B, hoursAgo(1.8), { smokeOk: false, rolledBack: true })])).toBe(P)
+  })
 })
 
 describe('promotion by policy', () => {

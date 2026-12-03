@@ -51,10 +51,17 @@ export type Action =
 
 const short = (s: string) => s.slice(0, 7)
 
-/** The sha production runs: the newest prod record with a passing smoke test that was not rolled back. */
+/** The sha production runs: newest first, the first prod record with a passing smoke test whose sha was not rolled back
+ * by a later record. A rollback record cancels every earlier deploy of its sha, so production falls back to the release
+ * before it, which is what the rollback put back. */
 export function prodSha(records: readonly ReleaseRecord[]): string | undefined {
   const prod = records.filter((r) => r.env === 'prod').sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
-  return prod.find((r) => r.smokeOk && !r.rolledBack)?.sha
+  const rolledBack = new Set<string>()
+  for (const r of prod) {
+    if (r.rolledBack) rolledBack.add(r.sha)
+    else if (r.smokeOk && !rolledBack.has(r.sha)) return r.sha
+  }
+  return undefined
 }
 
 /** Files a release reaches users through: the app, the packages it bundles, D1, dependencies. */
