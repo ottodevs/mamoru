@@ -13,7 +13,8 @@ import { render } from './render.ts'
 // otto/mamoru#486 (12): tapping Total value hides every money figure on the page, Working capital and History included.
 
 const NOW = Date.parse('2026-11-29T13:50:00.000Z')
-const money = /\d[\d,]*\.\d+(?![\d%])/
+// otto/mamoru#517 (7): a masked figure keeps its width as zeros under a bar; any figure with a real digit is a leak.
+const money = /(?=[\d,.]*[1-9])\d[\d,]*\.\d+(?![\d%])/
 
 afterEach(() => setAmountsHidden(false))
 

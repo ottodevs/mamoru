@@ -9,7 +9,7 @@ import { useSession, useStats } from '../api/queries.ts'
 import { AreaChart, CATS, dayLabel, DayChart } from '../components/charts.tsx'
 import { TopNav } from '../components/nav.tsx'
 import { SiteFooter } from '../components/site-footer.tsx'
-import { TabHead } from '../components/tabs.tsx'
+import { TabHead, TabSkeleton } from '../components/tabs.tsx'
 import { InfoPopover } from '../components/ui.tsx'
 import '../stats.css'
 
@@ -72,6 +72,7 @@ export const statsCopy = {
   largest: 'Largest account',
   largestTip: 'Value of the largest single account. No account is named.',
   signIn: 'Sign in',
+  na: 'n/a',
   failed: 'Stats did not load.',
   retry: 'Try again',
   source: (at: string) =>
@@ -155,16 +156,16 @@ function Hero({ v }: { v: StatsView }) {
   )
 }
 
-function Figures({ items, label }: { items: { name: string; tip: string; value: ReactNode | null; id: string }[]; label: string }) {
-  const shown = items.filter((x) => x.value !== null)
+function Figures({ items, label }: { items: { name: string; tip: string; value: ReactNode | null; id: string; /** otto/mamoru#518: never dropped; withheld, it says n/a. */ keep?: boolean }[]; label: string }) {
+  const shown = items.filter((x) => x.value !== null || x.keep)
   if (!shown.length) return null
   return (
     <section className={`sx-figs n${shown.length}`} aria-label={label}>
       {shown.map((x) => (
         <div className="sx-fig" key={x.id}>
           <Lab tip={x.tip}>{x.name}</Lab>
-          <div className="sx-val" data-testid={`stats-${x.id}`}>
-            {x.value}
+          <div className={`sx-val${x.value === null ? ' sx-na' : ''}`} data-testid={`stats-${x.id}`}>
+            {x.value ?? statsCopy.na}
           </div>
         </div>
       ))}
@@ -300,7 +301,9 @@ export function StatsBody({ v }: { v: StatsView }) {
         items={[
           { id: 'earned24h', name: statsCopy.earned24h, tip: statsCopy.earned24hTip, value: s.earned24h ? <Num value={s.earned24h.value} fmt={usdCents} /> : null },
           { id: 'total-earned', name: statsCopy.totalEarned, tip: statsCopy.totalEarnedTip, value: s.totalEarned ? <Num value={s.totalEarned.value} fmt={usdCents} /> : null },
-          { id: 'apr30d', name: statsCopy.apr30d, tip: statsCopy.apr30dTip, value: s.apr30d ? <Num value={s.apr30d.value} fmt={(v) => pct(v)} /> : null },
+          // otto/mamoru#518: the APR card stays when the figure is withheld (fewer than 30 clean days, a late reading, an
+          // older build's view): n/a in its place, so the row never loses a card between two reads.
+          { id: 'apr30d', name: statsCopy.apr30d, tip: statsCopy.apr30dTip, value: s.apr30d ? <Num value={s.apr30d.value} fmt={(v) => pct(v)} /> : null, keep: true },
         ]}
       />
       {tvl?.length || perDay?.length ? (
@@ -349,41 +352,6 @@ export function StatsBody({ v }: { v: StatsView }) {
   )
 }
 
-/** First visit only (later visits show the last read at once): the page's own shape, so nothing jumps when it fills. */
-function StatsSkeleton() {
-  return (
-    <div className="sx-skel" aria-busy="true" aria-label="Loading stats" data-testid="stats-skeleton">
-      <section className="sx-hero">
-        <div>
-          <span className="sk sk-lab" />
-          <span className="sk sk-big" />
-        </div>
-        <div className="sx-working">
-          <span className="sk sk-lab" />
-          <span className="sk sk-wv" />
-        </div>
-      </section>
-      <span className="sk sk-bar" />
-      <section className="sx-figs">
-        {[0, 1, 2].map((i) => (
-          <div className="sx-fig" key={i}>
-            <span className="sk sk-lab" />
-            <span className="sk sk-val" />
-          </div>
-        ))}
-      </section>
-      <section className="sx-two">
-        {[0, 1].map((i) => (
-          <div className="sx-block" key={i}>
-            <span className="sk sk-h2" />
-            <span className="sk sk-chart" />
-          </div>
-        ))}
-      </section>
-    </div>
-  )
-}
-
 /** The figures, or their skeleton on a first visit, or the failure with a retry. Public page and the signed-in Stats tab. */
 export function StatsContent() {
   const stats = useStats()
@@ -399,7 +367,8 @@ export function StatsContent() {
       </button>
     </p>
   ) : (
-    <StatsSkeleton />
+    // otto/mamoru#517 (6): first visit only (later visits show the last read at once): the tabs' one loading look.
+    <TabSkeleton />
   )
 }
 

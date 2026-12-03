@@ -18,7 +18,7 @@ export const enoughOwners = (owners: unknown): owners is number => Number.isInte
 
 export type Rounding = 'dollars' | 'cents' | 'pct' | 'count'
 /** A figure as the queries computed it: plain number (USD, percent or count) with the owners behind it. */
-export type GuardFigure = { value: number; owners: ReadonlySet<string>; complete: boolean; dataAsOf: string | null }
+export type GuardFigure = { value: number; owners: ReadonlySet<string>; complete: boolean; dataAsOf: string | null; /** Why it is not complete, for the log (otto/mamoru#518): "run 27 of 30 days". Never published. */ note?: string }
 export type GuardSlice = { key: string; usd: number; owners: ReadonlySet<string> }
 export type GuardSplit = { slices: GuardSlice[]; complete: boolean; dataAsOf: string | null }
 export type GuardAprDay = { day: string; earned: number; capital: number; owners: ReadonlySet<string>; complete: boolean }
@@ -46,6 +46,33 @@ export type GuardInput = {
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 export const round = (v: number, r: Rounding): number => (r === 'cents' ? Math.round(v * 100) / 100 : r === 'pct' ? Math.round(v * 10) / 10 : Math.round(v))
 const fresh = (dataAsOf: string | null, now: Date) => dataAsOf !== null && Number.isFinite(Date.parse(dataAsOf)) && now.getTime() - Date.parse(dataAsOf) <= STALE_MS
+
+/** Which guard withholds a figure, first that applies; null when it is published. No owner, address or amount in it. */
+export type WithheldWhy = 'missing' | 'incomplete' | 'not-finite' | 'negative' | 'owners' | 'stale'
+export function withheldWhy(f: GuardFigure | undefined, now: Date): WithheldWhy | null {
+  if (!f) return 'missing'
+  if (!f.complete) return 'incomplete'
+  if (!finite(f.value)) return 'not-finite'
+  if (f.value < 0) return 'negative'
+  if (!enoughOwners(f.owners.size)) return 'owners'
+  if (!fresh(f.dataAsOf, now)) return 'stale'
+  return null
+}
+
+/**
+ * otto/mamoru#518: one line per built view naming each snapshot figure withheld and the guard that withheld it (with
+ * the APR's run of valid days), so a figure that comes and goes can be traced to its guard in the Worker's logs. Counts
+ * only: no owner, address or amount.
+ */
+export function withheldReport(input: GuardInput): Partial<Record<SnapshotKey, string>> {
+  const out: Partial<Record<SnapshotKey, string>> = {}
+  for (const key of Object.keys(ROUNDING) as SnapshotKey[]) {
+    const f = input.snapshots[key]
+    const why = withheldWhy(f, input.now)
+    if (why) out[key] = why === 'incomplete' && f?.note ? `${why} (${f.note})` : why === 'owners' ? `${why} (${f!.owners.size})` : why
+  }
+  return out
+}
 
 export function guardFigure(f: GuardFigure | undefined, r: Rounding, now: Date): StatsFigure | undefined {
   if (!f || !f.complete || !finite(f.value) || f.value < 0 || !enoughOwners(f.owners.size) || !fresh(f.dataAsOf, now)) return undefined

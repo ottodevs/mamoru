@@ -267,7 +267,7 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   }
   const stable = new Contrib()
   for (const [t, c] of byToken) if (STABLES.has(t)) for (const [u, v] of c.byUser) stable.add(u, v)
-  const fig = (value: number, owners: ReadonlySet<string>, complete: boolean, at: string | null = dataAsOf): GuardFigure => ({ value, owners, complete, dataAsOf: at })
+  const fig = (value: number, owners: ReadonlySet<string>, complete: boolean, at: string | null = dataAsOf, note?: string): GuardFigure => ({ value, owners, complete, dataAsOf: at, ...(note ? { note } : {}) })
   const totalAccounts = new Set(accounts.filter((a) => a.chain_id === BASE).map((a) => a.user_id))
   const split = (m: Map<string, Contrib>, complete: boolean): GuardSplit => ({
     slices: [...m.entries()].map(([key, c]): GuardSlice => ({ key, usd: c.total / USD, owners: c.owners(FUNDED) })),
@@ -446,8 +446,8 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
       idleCapital: fig(s3.total / USD, s3.owners(FUNDED), snapshotComplete),
       earned24h: fig(last24 / USD, dayOwners.owners(EARNED_FLOOR), dayComplete, earnedAsOf),
       totalEarned: fig(total / USD, totalOwners.owners(EARNED_FLOOR), totalComplete, earnedAsOf),
-      apr7d: fig(s6, s6Owners, s6Complete),
-      apr30d: fig(s6b, s6bOwners, s6bComplete),
+      apr7d: fig(s6, s6Owners, s6Complete, dataAsOf, s6Complete ? undefined : `run ${last7.length} of 7 days`),
+      apr30d: fig(s6b, s6bOwners, s6bComplete, dataAsOf, s6bComplete ? undefined : `run ${last30.length} of 30 days`),
       // A count from the accounts table, read now: its time is the request's.
       totalAccounts: fig(totalAccounts.size, totalAccounts, true, now.toISOString()),
       averageAccount: fig(funded.length ? s1.total / USD / funded.length : Number.NaN, fundedOwners, snapshotComplete),

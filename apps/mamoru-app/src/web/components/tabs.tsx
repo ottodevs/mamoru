@@ -105,6 +105,21 @@ export function TabHead({ tab, actions = null }: { tab: Tab; actions?: { onAdd: 
   )
 }
 
+/**
+ * otto/mamoru#517 (6, mock v26): the one loading look of every tab (Portfolio, Positions, History, Stats): the same
+ * skeleton under the tab's header, the same shimmer and timing; the content then fades in the same way on each.
+ */
+export function TabSkeleton() {
+  return (
+    <div className="tab-skel" aria-busy="true" aria-label="Loading" data-testid="tab-skeleton">
+      <i />
+      <i />
+      <i />
+      <i className="big" />
+    </div>
+  )
+}
+
 /** Portfolio's one engine line: the pulsing dot, what Mamoru is doing, and the way to Positions. */
 export function EngineLine({ line }: { line: ReactNode }) {
   return (

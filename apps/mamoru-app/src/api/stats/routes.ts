@@ -11,12 +11,11 @@ import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import { apiError } from '../errors.ts'
 import { sha256 } from '../auth/webauthn.ts'
-import { guardStats, withoutStale } from './privacy.ts'
+import { guardStats, ROUNDING, withheldReport, withoutStale } from './privacy.ts'
 import { statsInput } from './queries.ts'
 
 export type StatsCache = { match(key: string): Promise<Response | undefined>; put(key: string, res: Response): Promise<void> }
 
-export const STATS_CACHE_KEY = 'https://stats.internal/v1'
 export const STATS_TTL_S = 300
 /** A stored view older than this is built again on the request: the cron writes one every 10 minutes. */
 export const STORED_TTL_S = 15 * 60
@@ -27,20 +26,46 @@ function workersCache(): StatsCache | null {
 }
 
 export async function buildStatsView(db: Db, now: Date): Promise<StatsView> {
-  return guardStats(await statsInput(db, now))
+  const input = await statsInput(db, now)
+  // otto/mamoru#518: which guard withheld which figure, one line per build (counts only, no owner or amount).
+  const withheld = withheldReport(input)
+  if (Object.keys(withheld).length) console.log(`stats: withheld ${JSON.stringify(withheld)}`)
+  return guardStats(input)
 }
+
+/**
+ * otto/mamoru#518: beta and production share D1, so both Workers' crons write this one row, newest first. While they run
+ * different builds, one may know a figure the other does not (production before 646e90e had no apr30d): served as is,
+ * the figure came and went with whichever cron wrote last. The row now carries the shape of the build that wrote it (the
+ * snapshot figures it computes), and a Worker serves only a view of its own shape; another one is built again on the
+ * request. Never served: the shape is not part of the public view.
+ */
+export const STATS_VIEW_SHAPE = Object.keys(ROUNDING).sort().join(',')
+/** A short tag of the shape for the edge cache key: beta and production are one zone, so they share caches.default. */
+const shapeTag = (shape: string): string => {
+  let h = 5381
+  for (let i = 0; i < shape.length; i++) h = ((h * 33) ^ shape.charCodeAt(i)) >>> 0
+  return h.toString(36)
+}
+export const STATS_CACHE_KEY = `https://stats.internal/v1?shape=${shapeTag(STATS_VIEW_SHAPE)}`
 
 export async function storeStatsView(db: Db, view: StatsView, builtMs: number): Promise<void> {
   await db
     .prepare('INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms WHERE excluded.built_ms > stats_view.built_ms')
-    .bind(JSON.stringify(view), builtMs)
+    .bind(JSON.stringify({ ...view, shape: STATS_VIEW_SHAPE }), builtMs)
     .run()
 }
 
 async function storedStatsView(db: Db): Promise<{ view: StatsView; builtMs: number } | null> {
   try {
     const row = await db.prepare('SELECT view_json, built_ms FROM stats_view WHERE id = 1').first<{ view_json: string; built_ms: number }>()
-    return row ? { view: JSON.parse(row.view_json) as StatsView, builtMs: row.built_ms } : null
+    if (!row) return null
+    const { shape, ...view } = JSON.parse(row.view_json) as StatsView & { shape?: string }
+    if (shape !== STATS_VIEW_SHAPE) {
+      console.log('stats: stored view is from another build, built again')
+      return null
+    }
+    return { view, builtMs: row.built_ms }
   } catch {
     return null
   }

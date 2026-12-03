@@ -94,15 +94,19 @@ describe('Action plan (8.2)', () => {
     expect(html).toContain('aria-current="step"')
     expect(render(<Working f={f} s={s} />).html).not.toContain('data-testid="action-plan"')
   })
-  test('History: the live move is not a row; the finished one is one row, "3 steps ›"', async () => {
+  test('History: the live move is not a row; the finished one is one row, "3 steps", its steps only in its sheet (#517)', async () => {
     const { v23PlanOps } = await import('../../src/web/fixtures/money.ts')
     const running = [...v23PlanOps('running', NOW), ...v23Ops(NOW)]
     expect(render(<History ops={running} live="eng-9-1-op-21-rerange" />).text).not.toContain('Moving your')
     const { text } = render(<History ops={[...v23PlanOps('done', NOW), ...v23Ops(NOW)]} />)
-    expect(text).toContain('Moved WETH / USDC to a new range 3 steps ›')
+    expect(text).toContain('Moved WETH / USDC to a new range 3 steps 29 Nov')
+    // otto/mamoru#517 (5): the row lists no step; they are in the sheet the row opens.
+    expect(text).not.toContain('1 of 3')
+    expect(text).not.toContain('›')
     // otto/mamoru#486 part B: no TX column for it either.
     const done = render(<History ops={[...v23PlanOps('done', Date.now()), ...v23Ops(Date.now())]} />)
-    expect(done.text).toContain('Moved WETH / USDC to a new range 3 steps ›')
+    expect(done.text).toContain('Moved WETH / USDC to a new range 3 steps')
+    expect(done.html).not.toContain('data-testid="move-steps"')
     expect(done.html).not.toContain('data-testid="op-tx"')
     // otto/mamoru#510: no 7-day window any more: an older finished move is a row like any other.
     const old = render(<History ops={v23PlanOps('done', Date.now() - 9 * 86_400_000)} />)

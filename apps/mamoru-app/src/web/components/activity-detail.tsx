@@ -95,25 +95,20 @@ export function MoveDetail({ move }: { move: Move }) {
   const from = rangeLabel(move.pool, move.close.tickLower, move.close.tickUpper)
   const to = move.open ? rangeLabel(move.pool, move.open.tickLower, move.open.tickUpper) : null
   const state = moveState(move)
+  // otto/mamoru#517 (5, mock v26c): History says only "3 steps"; the steps are here, first, "1 of 3" with what each did
+  // and its transaction, then what the move cost and earned.
+  const total = move.ops.length + (move.open ? 0 : 1)
   return (
     <div className="grid gap-5">
       <p className="m-0 text-[1rem] leading-[1.55]">{moveReason(move.why)}</p>
-      <dl className="drawer-facts">
-        <Fact label="Status" value={state === 'done' ? 'Done' : state === 'stalled' ? 'Not reopened yet' : 'In progress'} note={state === 'stalled' ? 'The tokens are back in this account. Mamoru places them again on a later review.' : undefined} />
-        {gas ? <Fact money label="Network fees" value={gasLabel(gas, native)} note={`${gas.count} transaction${gas.count === 1 ? '' : 's'}, paid from this account`} /> : <Fact label="Network fees" value="Not read yet" />}
-        {fees !== null ? <Fact money label="Earned by the closed range" value={`${small(fees)} USDC`} note="Fees collected when it closed" /> : null}
-        {from ? <Fact label="Previous range" value={from} /> : null}
-        {to ? <Fact label="New range" value={to} /> : null}
-      </dl>
       <section className="grid gap-2" aria-label="Steps">
-        <h3 className="m-0 font-mono text-[0.72rem] uppercase tracking-[0.06em] text-stone">Steps</h3>
-        <ol className="m-0 grid list-none gap-0 p-0">
+        <ol className="m-0 grid list-none gap-0 p-0 move-steps" data-testid="move-steps">
           {move.ops.map((op, i) => {
             const g = gasOf([op])
             return (
               <li key={op.opId} className="drawer-step">
-                <span className="drawer-step-n" aria-hidden="true">
-                  {i + 1}
+                <span className="drawer-step-n">
+                  {i + 1} of {total}
                 </span>
                 <div className="grid gap-[0.15rem]">
                   <span className={op.state === 'confirmed' ? undefined : 'text-stone'}>{maskText(stepLine(op, move.why))}</span>
@@ -129,15 +124,23 @@ export function MoveDetail({ move }: { move: Move }) {
           })}
           {move.open ? null : (
             <li className="drawer-step text-stone">
-              <span className="drawer-step-n" aria-hidden="true">
-                {move.ops.length + 1}
+              <span className="drawer-step-n">
+                {total} of {total}
               </span>
               <span>Open a position in range</span>
               <span />
             </li>
           )}
         </ol>
+        {state === 'done' ? <p className="m-0 text-[0.8rem] text-muted" data-testid="move-steps-foot">{`Done in ${total} steps. Each step has its own transaction.`}</p> : null}
       </section>
+      <dl className="drawer-facts">
+        <Fact label="Status" value={state === 'done' ? 'Done' : state === 'stalled' ? 'Not reopened yet' : 'In progress'} note={state === 'stalled' ? 'The tokens are back in this account. Mamoru places them again on a later review.' : undefined} />
+        {gas ? <Fact money label="Network fees" value={gasLabel(gas, native)} note={`${gas.count} transaction${gas.count === 1 ? '' : 's'}, paid from this account`} /> : <Fact label="Network fees" value="Not read yet" />}
+        {fees !== null ? <Fact money label="Earned by the closed range" value={`${small(fees)} USDC`} note="Fees collected when it closed" /> : null}
+        {from ? <Fact label="Previous range" value={from} /> : null}
+        {to ? <Fact label="New range" value={to} /> : null}
+      </dl>
     </div>
   )
 }

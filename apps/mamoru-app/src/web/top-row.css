@@ -21,19 +21,22 @@
 .tr-rep { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; margin-right: 14px; font-family: var(--font-mono); font-size: 12px; letter-spacing: .16em; text-transform: uppercase; color: var(--color-ink); }
 .tr-rep span { border-bottom: 1.5px solid transparent; padding-bottom: 2px; }
 .tr-rep:hover span { border-bottom-color: var(--color-ink); }
-.tr-btn:focus-visible, .tr-rep:focus-visible, .tr-tv:focus-visible, .tr-pill:focus-visible, .tr-tabs button:focus-visible, .tr-x:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
+.tr-btn:focus-visible, .tr-rep:focus-visible, .tr-eye:focus-visible, .tr-pill:focus-visible, .tr-tabs button:focus-visible, .tr-x:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
 
 /* Two near-equal columns; the chart runs from the TOTAL VALUE line to the APR labels (v32). */
 .tr-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 56px; margin-top: 26px; align-items: stretch; }
 .tr-left { display: flex; flex-direction: column; justify-content: space-between; gap: 28px; font-family: var(--font-mono); }
 .tr-lbl { margin: 0; display: flex; align-items: center; gap: 12px; font-family: var(--font-mono); font-size: 13px; font-weight: 700; letter-spacing: .2em; text-transform: uppercase; color: var(--color-ink); }
 .tr-lbl.sm { font-size: 10.5px; }
-.tr-tv { all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: baseline; gap: 8px; margin-top: 14px; white-space: nowrap; color: var(--color-ink); }
+.tr-tv { all: unset; box-sizing: border-box; display: flex; align-items: baseline; gap: 8px; margin-top: 14px; white-space: nowrap; color: var(--color-ink); }
 .tr-tv .n { font-family: var(--font-serif); font-size: 104px; line-height: .92; letter-spacing: -.015em; font-variant-numeric: tabular-nums; }
 .tr-tv.past .n { color: var(--color-muted); }
 .tr-tv .u { font-family: var(--font-mono); font-size: 30px; letter-spacing: .1em; }
-.tr-tv .eye { display: inline-flex; margin-left: 6px; color: var(--color-stone); }
-.tr-tv .eye svg { width: 24px; height: 24px; }
+/* otto/mamoru#517 (7, mock v26): the privacy toggle beside TOTAL VALUE, one fixed width for HIDE and SHOW. */
+.tr-eye { all: unset; box-sizing: border-box; cursor: pointer; flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px; width: 76px; height: 26px; border: 1px solid #c9c1af; border-radius: 14px; font-family: var(--font-mono); font-size: 11px; font-weight: 400; letter-spacing: .12em; text-transform: uppercase; color: var(--color-ink); }
+.tr-eye svg { flex: none; width: 16px; height: 16px; }
+.tr-eye .t { display: inline-block; width: 34px; text-align: left; }
+.tr-eye:hover { border-color: var(--color-ink); }
 .tr-dep { margin: 12px 0 0; font-size: 13.5px; color: var(--color-stone); }
 .tr-dep b { color: var(--color-ink); font-weight: 400; }
 
@@ -42,12 +45,17 @@
 .tr-pill .u { font-family: var(--font-mono); font-size: 17px; letter-spacing: .12em; }
 .tr-pill .tri { display: inline-flex; }
 .tr-pill .tri svg { width: 18px; height: 13px; }
-.tr-pill .chev { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 50%; }
-.tr-pill .chev svg { width: 10px; height: 10px; }
 .tr-pill.up { color: var(--color-emerald); background: color-mix(in srgb, var(--color-emerald) 10%, transparent); border: 1px solid #a9b8ae; }
-.tr-pill.up .chev { border: 1px solid #a9b8ae; }
 .tr-pill.down { color: var(--color-alert); background: color-mix(in srgb, var(--color-alert) 8%, transparent); border: 1px solid #d2a9a5; }
-.tr-pill.down .chev { border: 1px solid #d2a9a5; }
+/* otto/mamoru#517 (2, mock v26): the chevron reads as "this opens": a round 44 px button with an ink ring at rest, a
+   thick ink arrow, darker on hover and press, filled ink and turned half a turn while the breakdown is open. */
+.tr-pill .chev { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; margin-left: 10px; border-radius: 50%; border: 1.5px solid var(--color-ink); background: var(--color-paper); color: var(--color-ink); transition: background .15s, color .15s; }
+.tr-pill .chev svg { width: 20px; height: 13px; transition: transform .2s ease; }
+.tr-pill:hover .chev { background: #e6dfd0; }
+.tr-pill:active .chev { background: #d9d0bd; }
+.tr-pill .chev.is-open { background: var(--color-ink); color: var(--color-paper); }
+.tr-pill .chev.is-open svg { transform: rotate(180deg); }
+@media (prefers-reduced-motion: reduce) { .tr-pill .chev, .tr-pill .chev svg { transition: none; } }
 .tr-pill.na { cursor: default; padding: 10px 0; font-size: 40px; color: var(--color-muted); }
 .tr-cap { margin: 12px 0 0; font-size: 13.5px; color: var(--color-stone); }
 
@@ -108,14 +116,14 @@
   .tr-tv { margin-top: 8px; }
   .tr-tv .n { font-size: 32px; line-height: 1; letter-spacing: -.01em; }
   .tr-tv .u { font-size: 14px; letter-spacing: .12em; }
-  .tr-tv .eye svg { width: 18px; height: 18px; }
   .tr-dep { margin-top: 6px; font-size: 11.5px; }
   .tr-blk { margin-top: 18px; }
   .tr-pw { display: block; width: fit-content; }
   .tr-pill { gap: 8px; padding: 6px 8px 6px 14px; font-size: 18px; }
   .tr-pill .u { font-size: 11px; }
   .tr-pill .tri svg { width: 12px; height: 9px; }
-  .tr-pill .chev { width: 22px; height: 22px; }
+  .tr-pill .chev { width: 38px; height: 38px; margin-left: 4px; }
+  .tr-pill .chev svg { width: 17px; height: 11px; }
   .tr-pill.na { font-size: 18px; padding: 6px 0; }
   .tr-cap { margin-top: 6px; font-size: 11.5px; }
   .tr-card { left: 0; top: calc(100% + 10px); transform: none; width: min(340px, calc(100vw - 2.5rem)); }

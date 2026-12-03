@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { usd } from '../lib/money.ts'
-import { useMask } from '../lib/mask.ts'
+import { useAmountsHidden } from '../lib/mask.ts'
 
 /** Server render has no layout pass: the plain effect there, the layout one in the browser (no flash of the end value). */
 const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
@@ -61,12 +61,30 @@ function useDirection(value: number): { dir: 'up' | 'down' | null; n: number } {
  */
 export function TweenUsd({ raw, prefix = '', countUp = false, className }: { raw: bigint | string; prefix?: string; countUp?: boolean; className?: string }) {
   const target = Number(raw)
-  const mask = useMask()
   const v = useTween(target, { countUp })
   const { dir, n } = useDirection(target)
   return (
     <span key={n} className={`num-tick${dir ? ` num-${dir}` : ''}${className ? ` ${className}` : ''}`}>
-      {mask(prefix + usd(BigInt(Math.round(v))))}
+      <Fig text={prefix + usd(BigInt(Math.round(v)))} />
+    </span>
+  )
+}
+
+/** What a screen reader hears for a masked amount. */
+export const figCopy = { hidden: 'amount hidden' }
+
+/**
+ * otto/mamoru#517 (7): one money figure, in tabular figures. Masked (otto/mamoru#486), it keeps the exact width of the
+ * number it hides: every digit becomes a 0 of the same width, painted over by a bar, so switching never moves the page.
+ * The real digits never reach the page while masked; a screen reader hears that the amount is hidden.
+ */
+export function Fig({ text }: { text: string }) {
+  const hidden = useAmountsHidden()
+  if (!hidden) return <span className="fig">{text}</span>
+  return (
+    <span className="fig fig-m" data-testid="fig-masked">
+      <span aria-hidden="true">{text.replace(/\d/g, '0')}</span>
+      <span className="sr-only">{figCopy.hidden}</span>
     </span>
   )
 }
