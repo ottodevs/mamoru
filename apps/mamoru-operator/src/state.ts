@@ -73,6 +73,11 @@ export type StoredOp = OpView & {
   quotedIn?: string
   /** otto/mamoru#129: an engine op's userOp hash, so its facts count that userOp only (yield-receipts.ts). */
   userOpHash?: Hex
+  /**
+   * otto/mamoru#530: an engine row left `submitted` whose outcome the chain read at boot could not prove (Operator.settleStranded).
+   * Not terminal: the row keeps its state and is read again at every boot until evidence settles it. Sets no restart floor.
+   */
+  outcome?: 'unknown'
   /** otto/mamoru#129: an op's gas and collected fees, read once from its receipt (yield-receipts.ts). */
   facts?: OpFacts
   /**
