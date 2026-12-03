@@ -426,7 +426,6 @@ export class ChainTail {
   private readonly witnessed = new Set<bigint>()
   private witnessedOnce = false
   private witnessOkAt = 0
-  private safeSeen: bigint | null = null
   private head: bigint | null = null
   private inflight: Promise<void> | null = null
   private lastTickAt = 0
@@ -800,7 +799,6 @@ export class ChainTail {
     if (this.witnessedOnce && now - this.lastWitnessAt < (this.o.witnessMs ?? WITNESS_MS)) return
     this.lastWitnessAt = now
     const safe = await this.o.keyed.safe().catch(() => null)
-    if (safe !== null && (this.safeSeen === null || safe > this.safeSeen)) this.safeSeen = safe
     const under = safe === null ? [] : [...this.blocks.keys()].filter((n) => n <= safe && !this.witnessed.has(n)).sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
     // The newest kept block under safe, and up to two that hold logs.
     const pick = [...new Set([...under.slice(0, 1), ...under.filter((n) => this.blocks.get(n)!.logs.length > 0).slice(0, 2)])]
@@ -837,11 +835,6 @@ export class ChainTail {
     if (this.timer) clearInterval(this.timer)
     this.timer = null
     console.error(`[alert] chain tail ${this.name} stopped: ${reason}; log reads are back on the RPC providers`)
-  }
-
-  /** The highest safe block a keyed provider reported to the witness, or null. */
-  keyedSafe(): bigint | null {
-    return this.safeSeen
   }
 
   /** Whether the tail is stopped for good. */
@@ -966,7 +959,7 @@ export type ReceiptCheck = { result: 'ok' | 'mismatch' | 'missing'; logs: RpcLog
  * the receipt gives; a receipt that gives none leaves it unchecked, and the log is answered without it (the caller
  * dates it as it would a provider's log without one). One receipt per transaction with a log not checked yet; `checked`
  * holds each log already found (every field and its checked time, so another log of the same transaction is checked on
- * its own), and only where `cacheable` (at or below the safe block). `missing`: a receipt the keyed provider does not have yet (then the providers answer the request).
+ * its own), and only where `cacheable` (at or below the finalized block). `missing`: a receipt the keyed provider does not have yet (then the providers answer the request).
  */
 export async function receiptsAgree(logs: readonly RpcLog[], receiptOf: (tx: string) => Promise<any>, checked: Set<string>, cacheable: (l: RpcLog) => boolean = () => true): Promise<ReceiptCheck> {
   const out: RpcLog[] = []
@@ -1008,7 +1001,7 @@ export async function receiptsAgree(logs: readonly RpcLog[], receiptOf: (tx: str
       if (l.blockTimestamp !== undefined && t !== null && t !== l.blockTimestamp) return { result: 'mismatch', logs: [] }
       const kept = l.blockTimestamp !== undefined && t !== null ? l : strip(l)
       out.push(kept)
-      // Only a log at or below the safe block is kept as checked: above it, a reorg can still orphan it.
+      // Only where `cacheable` (at or below the finalized block): above it, a reorg can still orphan the log.
       if (!cacheable(l)) continue
       checked.add(`${k}|${kept.blockTimestamp ?? ''}`)
       if (checked.size > 4_096) checked.delete(checked.values().next().value as string)

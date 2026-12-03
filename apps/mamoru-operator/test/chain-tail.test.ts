@@ -643,14 +643,16 @@ describe('through the proxy', () => {
     expect(r.result?.map((l: any) => l.blockNumber)).toEqual([hex(1_003n)])
     expect(p.count('eth_getLogs')).toBe(before)
     expect(p.count('eth_getTransactionReceipt')).toBe(1)
-    // The same range again: nothing asked of any provider, counted as saved.
+    // The same range again: no eth_getLogs, and the receipt asked again (its block is above finalized, never cached).
     await getLogs('deposits', 1_001n, 1_010n)
     expect(p.count('eth_getLogs')).toBe(before)
-    expect(p.count('eth_getTransactionReceipt')).toBe(1)
+    expect(p.count('eth_getTransactionReceipt')).toBe(2)
     const s = proxy.tail()!
     expect(s.served.requests).toBe(2)
-    // Both answers agreed with the receipts; only the first had to ask for one.
     expect(s.receipts.ok).toBe(2)
+    // A covered range without logs asks no provider at all, counted as saved.
+    expect((await getLogs('deposits', 1_004n, 1_010n)).result).toEqual([])
+    expect(p.count('eth_getLogs')).toBe(before)
     expect(metrics.snapshot().saved.cumulative.deposits?.eth_getLogs?.requests).toBe(1)
   })
 

@@ -1006,10 +1006,9 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       // Within a third of what is left of the request: the providers keep the rest when a receipt is slow.
       const until = Math.min(deadline, Date.now() + Math.floor((deadline - Date.now()) / 3))
       const receiptOf = (tx: string) => (Date.now() >= until ? Promise.reject(new Error('no time left')) : withDeadline(one('eth_getTransactionReceipt', [tx]), until))
-      const fromClock = clock?.safeBlock() ?? null
-      const fromWitness = t.keyedSafe()
-      const safe = fromClock === null ? fromWitness : fromWitness === null || fromClock > fromWitness ? fromClock : fromWitness
-      const r = await receiptsAgree(got, receiptOf, tailChecked, (l) => safe !== null && BigInt(l.blockNumber) <= safe).catch(() => ({ result: 'missing' as const, logs: [] }))
+      // A check is remembered only for a log at or below the finalized block: a safe block can still be reorged (L1).
+      const final = cache?.finalBlock() ?? null
+      const r = await receiptsAgree(got, receiptOf, tailChecked, (l) => final !== null && BigInt(l.blockNumber) <= final).catch(() => ({ result: 'missing' as const, logs: [] }))
       t.noteReceipts(r.result)
       if (r.result === 'mismatch') console.warn(`[tail] ${proxyName}: a log of blocks ${from} to ${to} is not in its receipt on the keyed providers; read from them`)
       if (r.result !== 'ok') return null
