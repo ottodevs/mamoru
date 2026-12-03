@@ -69,7 +69,7 @@ describe('emptyAccount: which zero it is', () => {
   })
 })
 
-async function renderTab(path: string, session: SessionView, funding: FundingView, ops: OpView[] = []) {
+async function renderTab(path: string, session: SessionView, funding: FundingView, ops: OpView[] = [], reads: { other?: boolean | 'found'; bridge?: boolean } = {}) {
   const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
   qc.setQueryData(queryKeys.config, fixtureConfig)
   qc.setQueryData(queryKeys.session, session)
@@ -77,8 +77,9 @@ async function renderTab(path: string, session: SessionView, funding: FundingVie
   qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), funding, { updatedAt: Date.now() - 5_000 })
   qc.setQueryData(queryKeys.ops(FIXTURE_ACCOUNT_KEY), { ops })
   qc.setQueryData(queryKeys.ethereumSibling(FIXTURE_ACCOUNT_KEY), { state: 'none', offered: false })
-  qc.setQueryData(queryKeys.otherChains(FIXTURE_ACCOUNT_KEY), { address: FIXTURE_ADDRESS, accountChainId: 8453, chains: [] })
-  qc.setQueryData(queryKeys.bridgeOut(FIXTURE_ACCOUNT_KEY), { route: null, enabled: true })
+  const found = [{ chainId: 1, name: 'Ethereum', status: 'observed' as const, block: 21_000_000, usdc: '150000000', eth: '0', observedAt: '2026-12-03T00:00:00.000Z' }]
+  if (reads.other !== false) qc.setQueryData(queryKeys.otherChains(FIXTURE_ACCOUNT_KEY), { address: FIXTURE_ADDRESS, accountChainId: 8453, chains: reads.other === 'found' ? found : [] })
+  if (reads.bridge !== false) qc.setQueryData(queryKeys.bridgeOut(FIXTURE_ACCOUNT_KEY), { route: null, enabled: true })
   const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
   await router.load()
   return render(
@@ -135,6 +136,17 @@ describe('the deposit-first screens', () => {
   test('zero on Base with money on its way: the dashboard, not the empty screen', async () => {
     const flight = { id: 'c1', kind: 'cctp' as const, from: 143, to: 8453, recipient: FIXTURE_ADDRESS, amountUsdc: '15000000', stage: 'burned' as const, feeUsdc: '0', finality: 'standard' as const }
     const { html } = await renderTab('/', on, { ...zero, money: map({ totalUsdc: '15000000', inFlight: [flight] }) })
+    expect(html).not.toContain('data-testid="deposit-first"')
+    expect(html).toContain('Total value')
+  })
+  test('the other-network reads not answered yet: the dashboard, never a guess that nothing is there', async () => {
+    for (const reads of [{ other: false }, { bridge: false }]) {
+      const { html } = await renderTab('/', on, zero, [], reads)
+      expect(html).not.toContain('data-testid="deposit-first"')
+    }
+  })
+  test('USDC seen at the address on Ethereum: the dashboard and its notice, not the empty screen', async () => {
+    const { html } = await renderTab('/', on, zero, [], { other: 'found' })
     expect(html).not.toContain('data-testid="deposit-first"')
     expect(html).toContain('Total value')
   })
