@@ -130,6 +130,11 @@ export type ObserveInput = {
    * Absent: such a read fails the observation, as before.
    */
   historyDeferrable?: boolean
+  /**
+   * otto/mamoru#486 final pass: position events before `historyFromBlock` (from each position's mint, read once by the
+   * engine), folded before the cursor's history: the principal an NFT minted before the activation still owes.
+   */
+  historyPrefix?: readonly ChainPositionEvent[]
   intents: Observation['intents']
   slot: Observation['slot']
   twapWindowSeconds: number
@@ -366,7 +371,7 @@ export async function observe(client: PublicClient, input: ObserveInput): Promis
     ? await deferrable(readPositionHistoryFrom(client, input.historyCursor, readIds, input.historyFromBlock, blockNumber, safe.number, safe.hash, reg, input.catchUpBlocks, input.historyLean, input.historyFinalizedStep, input.historyClient))
     : null
   const history = cursorRead ? cursorRead.events : input.historyCursor ? [] : ((await deferrable(readPositionHistory(client, readIds, input.historyFromBlock, blockNumber, reg))) ?? [])
-  const owed = applyPrincipal(new Map(), history)
+  const owed = applyPrincipal(new Map(), [...(input.historyPrefix ?? []).filter((e) => e.blockNumber < input.historyFromBlock), ...history])
   const read = await readPositions(client, multicall3, acct, tokenIds, blockNumber, input, owed, pools)
   // The conservative bound: principal owed is at most what is collectable, so taking all of it as principal never counts
   // principal as fees. Only a harvest reads it; exits, reduces and re-ranges decide as with the history read.

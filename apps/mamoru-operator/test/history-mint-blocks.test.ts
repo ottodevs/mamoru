@@ -9,8 +9,8 @@ import type { Address } from '@mamoru/domain'
 import { POLICIES, grantKey, instantiateGrant } from '@mamoru/policy'
 import { permissionIdOf, toSmartSession } from '@mamoru/account/sessions'
 import { address, baseRegistry } from '@mamoru/registry'
-import { provenNonexistent } from '@mamoru/rpc'
-import { Engine, type EngineSession } from '@mamoru/scenarios/driver/engine.ts'
+import { provenNonexistent, type HistoryCursor } from '@mamoru/rpc'
+import { Engine, type EngineSession, type PreHistory } from '@mamoru/scenarios/driver/engine.ts'
 import { FakeChain } from '../../../packages/rpc/test/fake-chain.ts'
 import { historyLaneUrl, startRpcProxy } from '../src/rpc-proxy.ts'
 import { MinuteLimiter } from '../src/hypersync.ts'
@@ -57,9 +57,12 @@ function view(): FakeChain {
   return c
 }
 
-type Hooked = { minted: Map<string, bigint>[] }
-const engine = (rpcUrl: string, o: { ids: bigint[]; lean?: boolean; mintedAt?: Record<string, string>; historyRpcUrl?: string; proveNonexistent?: (ids: readonly bigint[], hash: Hex) => Promise<string[]> } & Partial<Hooked>) => {
-  const hooked: Hooked = { minted: [] }
+type Hooked = { minted: Map<string, bigint>[]; pre: [string, PreHistory][] }
+const engine = (
+  rpcUrl: string,
+  o: { ids: bigint[]; lean?: boolean; mintedAt?: Record<string, string>; historyRpcUrl?: string; proveNonexistent?: (ids: readonly bigint[], hash: Hex) => Promise<string[]>; origin?: bigint; historyCursor?: HistoryCursor; preHistory?: ReadonlyMap<string, PreHistory> } & Partial<Hooked>,
+) => {
+  const hooked: Hooked = { minted: [], pre: [] }
   const e = new Engine(
     {
       mode: 'live',
@@ -71,13 +74,15 @@ const engine = (rpcUrl: string, o: { ids: bigint[]; lean?: boolean; mintedAt?: R
       account: ACCOUNT,
       sessionKey,
       nonceLane: 0,
-      depositsAfter: ORIGIN,
-      historyFromBlock: ORIGIN,
+      depositsAfter: o.origin ?? ORIGIN,
+      historyFromBlock: o.origin ?? ORIGIN,
+      ...(o.historyCursor ? { historyCursor: o.historyCursor } : {}),
+      ...(o.preHistory ? { preHistory: o.preHistory } : {}),
       sessions: sessions(),
       catchUpBlocks: 40_000n,
       ...(o.lean ? { historyLean: () => true, mintedAt: o.mintedAt ?? {}, mintLookup: true, historyFinalizedStep: 0n, ...(o.historyRpcUrl ? { historyRpcUrl: o.historyRpcUrl } : {}), ...(o.proveNonexistent ? { proveNonexistent: o.proveNonexistent } : {}) } : {}),
     },
-    { waitBlock: async () => {}, onMintBlocks: (m) => hooked.minted.push(new Map(m)) },
+    { waitBlock: async () => {}, onMintBlocks: (m) => hooked.minted.push(new Map(m)), onPreHistory: (id, h) => hooked.pre.push([id, h]) },
   )
   e.allowedTokenIds.push(...o.ids)
   return { e, hooked }
@@ -245,5 +250,68 @@ describe('mint blocks for every position (otto/mamoru#461 step 1)', () => {
     expect(hsAsked.length).toBeGreaterThanOrEqual(1)
     // No position-manager log read reached a provider (the deposits read is the engine's own, not history).
     expect([...up.requests, ...wit.requests].filter((q) => q.method === 'eth_getLogs' && q.params[0]?.address?.toLowerCase() === NPM.toLowerCase())).toEqual([])
+  })
+
+  // otto/mamoru#486 final pass: being in a restored cursor is no coverage from the mint.
+  test('an imported NFT decreased before the activation, in a cursor from before mint blocks: pending, then read from its mint, principal right', async () => {
+    const chain = view()
+    let refuse = true
+    chain.onRequest = (r) => {
+      if (refuse && isMintRead(r)) throw Object.assign(new Error('history range queued'), { code: -32002 })
+    }
+    const s = chain.serve()
+    stops.push(s.stop)
+    // Activated at 1,000: the stranger's decrease at 850 (minted at 820) is before it. The cursor holds 13 from 1,000.
+    const restored = (): HistoryCursor => ({ fromBlock: 1_000n, through: 1_700n, hash: chain.hashOf(1_700n), ids: new Set(['13']), events: [], backfill: null })
+    const { e, hooked } = engine(s.url, { ids: [13n], lean: true, origin: 1_000n, historyCursor: restored() })
+    const first = await e.review()
+    if (first.kind !== 'decided') throw new Error(first.kind)
+    // No mint block yet: pending, on the conservative bound (nothing of it harvestable).
+    expect(first.observation.historyPending).toEqual([13n])
+    const p1 = first.observation.positions.find((p) => p.tokenId === 13n)!
+    expect([p1.principalOwed0, p1.principalOwed1]).toEqual([p1.collectable0, p1.collectable1])
+    // The mint read answers: its history from the mint to the activation is read once on the lane, and kept.
+    refuse = false
+    ;(e as unknown as { mintReadAt: number }).mintReadAt = 0
+    const second = await e.review()
+    if (second.kind !== 'decided') throw new Error(second.kind)
+    expect(second.observation.historyPending).toBeUndefined()
+    const p2 = second.observation.positions.find((p) => p.tokenId === 13n)!
+    expect([p2.principalOwed0, p2.principalOwed1]).toEqual([40n, 1n])
+    expect(hooked.pre.map(([id, h]) => [id, h.from, h.through, h.events.map((x) => x.blockNumber)])).toEqual([['13', 820n, 999n, [850n]]])
+    expect(historyReads(chain).some((r) => BigInt(r.params[0].fromBlock) === 820n && BigInt(r.params[0].toBlock) === 999n)).toBe(true)
+    // Without it (the cursor alone, from the activation), the decrease would be missed: principal 0, all of it "fees".
+    const plainChain = view()
+    const t = plainChain.serve()
+    stops.push(t.stop)
+    const plain = engine(t.url, { ids: [13n], origin: 1_000n, historyCursor: restored() })
+    const r = await plain.e.review()
+    if (r.kind !== 'decided') throw new Error(r.kind)
+    const p0 = r.observation.positions.find((p) => p.tokenId === 13n)!
+    expect([p0.principalOwed0, p0.principalOwed1]).toEqual([0n, 0n])
+
+    // A restart with what was kept: no mint read, no read before the activation.
+    const again = view()
+    const u = again.serve()
+    stops.push(u.stop)
+    const restarted = engine(u.url, { ids: [13n], lean: true, origin: 1_000n, mintedAt: { '13': '820' }, historyCursor: restored(), preHistory: new Map(hooked.pre) })
+    const third = await restarted.e.review()
+    if (third.kind !== 'decided') throw new Error(third.kind)
+    expect(third.observation.historyPending).toBeUndefined()
+    const p3 = third.observation.positions.find((p) => p.tokenId === 13n)!
+    expect([p3.principalOwed0, p3.principalOwed1]).toEqual([40n, 1n])
+    expect(again.requests.filter(isMintRead)).toEqual([])
+    expect(historyReads(again).every((x) => BigInt(x.params[0].fromBlock) >= 1_000n)).toBe(true)
+  })
+})
+
+describe('the stored history before the activation (otto/mamoru#486 final pass)', () => {
+  test('preHistorySeedOf reads back what onPreHistory stores; a damaged entry is dropped (read again)', async () => {
+    const { preHistorySeedOf } = await import('../src/operator.ts')
+    const ok = { from: '820', through: '999', events: [{ kind: 'decrease', tokenId: '13', amount0: '40', amount1: '1', logIndex: 0, blockNumber: '850', txHash: `0x${'01'.repeat(32)}` }] }
+    const seed = preHistorySeedOf({ '13': ok, '14': { ...ok, events: [{ ...ok.events[0]!, tokenId: '14', blockNumber: '1200' }] } })!
+    expect([...seed.keys()]).toEqual(['13'])
+    expect(seed.get('13')).toEqual({ from: 820n, through: 999n, events: [{ kind: 'decrease', tokenId: 13n, amount0: 40n, amount1: 1n, logIndex: 0, blockNumber: 850n, txHash: `0x${'01'.repeat(32)}` }] })
+    expect(preHistorySeedOf(undefined)).toBeUndefined()
   })
 })

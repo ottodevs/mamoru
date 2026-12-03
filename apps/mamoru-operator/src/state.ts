@@ -233,6 +233,11 @@ export type AccountState = {
    */
   mintBlocks?: Record<string, string>
   /**
+   * otto/mamoru#486 final pass: each position minted before the activation, its history from the mint to the block before
+   * `historyFromBlock` (EngineConfig.preHistory), read once. Only valid for that `historyFromBlock` (`through`).
+   */
+  preHistory?: Record<string, { from: string; through: string; events: { kind: string; tokenId: string; amount0: string; amount1: string; logIndex: number; blockNumber: string; txHash: string }[] }>
+  /**
    * otto/mamoru#184: the account's admitted positions at its last decided review, for the other accounts' depth
    * sizing. Kept across stops and restarts: a lapsed session leaves its positions in the pool. Liquidity as a decimal
    * string; null when an entry was decided before any review recorded them (unknown, as with no view). `entering`:
