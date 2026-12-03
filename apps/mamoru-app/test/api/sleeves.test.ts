@@ -277,3 +277,24 @@ describe('migrations/d1/*_remote_safe.sql', () => {
     expect(db.query('SELECT account_key FROM accounts ORDER BY account_key').all()).toEqual([{ account_key: 'base' }, { account_key: 'remote' }])
   })
 })
+
+describe('the deposit_first_empty flag on the session (otto/mamoru#521)', () => {
+  const depositFirst = (h: ReturnType<typeof harness>, accounts: string | null) =>
+    h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('deposit_first_empty', 1, 'ot', 'test', '2026-12-03T00:00:00Z', ?)`).run(accounts)
+
+  test('off: the session has no depositFirst field', async () => {
+    const h = harness()
+    const { cookie } = await owner(h)
+    const session = (await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView
+    expect(session.depositFirst).toBeUndefined()
+  })
+
+  test('scoped to this account: depositFirst true; scoped to another: absent', async () => {
+    const h = harness()
+    const { cookie, base } = await owner(h)
+    depositFirst(h, 'someone_else')
+    expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).depositFirst).toBeUndefined()
+    depositFirst(h, base.accountKey)
+    expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).depositFirst).toBe(true)
+  })
+})

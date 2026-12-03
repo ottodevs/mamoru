@@ -1,0 +1,145 @@
+import { describe, expect, test } from 'bun:test'
+import type { FundingView, MoneyMap, OpView, SessionView } from '@mamoru/domain'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
+import { ApiContext } from '../../src/web/api/client.ts'
+import { queryKeys } from '../../src/web/api/queries.ts'
+import { fixtureClient, fixtureConfig, fixtureFunding, fixtureSession } from '../../src/web/fixtures/client.ts'
+import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
+import { poolsResponse } from '../../src/web/fixtures/pools.ts'
+import { emptyAccount, type EmptyInputs } from '../../src/web/lib/empty-account.ts'
+import { buildRouter } from '../../src/web/router.tsx'
+import { render } from './render.ts'
+
+// otto/mamoru#521: a signed-in account with nothing in it opens on the deposit, behind the /ops flag deposit_first_empty.
+
+const zero: FundingView = { ...fixtureFunding, usdc: '0', cbbtc: '0', positions: [] }
+const tx = (n: number) => `0x${String(n).repeat(64)}` as `0x${string}`
+const deposit: OpView = { opId: `dep-${tx(1)}-0`, kind: 'deposit', state: 'confirmed', amountUsdc: '20000000', txHash: tx(1), updatedAt: '2026-11-20T09:00:00.000Z' }
+const withdrawal: OpView = { opId: 'own-2-transfer', kind: 'transfer', state: 'confirmed', amountUsdc: '20000000', txHash: tx(3), updatedAt: '2026-12-01T17:30:00.000Z' }
+const armed: OpView = { opId: 'own-1-activate', kind: 'activate', state: 'confirmed', txHash: tx(2), updatedAt: '2026-11-20T09:04:00.000Z' }
+const base = (over: Partial<EmptyInputs> = {}): EmptyInputs => ({ f: zero, live: true, price: null, otherChainsUsdc: 0n, ops: [], elsewhere: false, ...over })
+const map = (over: Partial<MoneyMap> = {}): MoneyMap => ({
+  totalUsdc: '0',
+  complete: true,
+  chains: [{ chainId: 8453, safe: FIXTURE_ADDRESS, explorerUrl: 'https://basescan.org', read: { block: 1, at: '2026-12-03T00:00:00.000Z', stale: false }, idle: [], positions: [], gas: { symbol: 'ETH', amount: '0' }, totalUsdc: '0' }],
+  inFlight: [],
+  ...over,
+})
+
+describe('emptyAccount: which zero it is', () => {
+  test('nothing ever deposited: never (an approval armed before the deposit does not count as money)', () => {
+    expect(emptyAccount(base())).toBe('never')
+    expect(emptyAccount(base({ ops: [armed] }))).toBe('never')
+  })
+  test('a deposit then a full withdrawal: withdrawn', () => {
+    expect(emptyAccount(base({ ops: [deposit, armed, withdrawal] }))).toBe('withdrawn')
+    // An account older than deposit rows: an engine move that confirmed is enough.
+    expect(emptyAccount(base({ ops: [armed, { opId: 'eng-1', kind: 'enter', state: 'confirmed', updatedAt: '2026-11-21T00:00:00.000Z' }] }))).toBe('withdrawn')
+  })
+  test('money anywhere is not empty: USDC, cbBTC, a position, dust under a cent is', () => {
+    expect(emptyAccount(base({ f: { ...zero, usdc: '500000' } }))).toBeNull()
+    expect(emptyAccount(base({ f: { ...zero, cbbtc: '1' } }))).toBeNull()
+    expect(emptyAccount(base({ f: { ...zero, positions: [{ tokenId: '1', pool: `0x${'a'.repeat(40)}`, liquidity: '1', inRange: true, amountUsdc: '1', amountCbbtc: '0' }] } }))).toBeNull()
+    expect(emptyAccount(base({ f: { ...zero, usdc: '9999' } }))).toBe('never')
+  })
+  test('funds in flight never show the empty screen', () => {
+    const flight = { id: 'c1', kind: 'cctp' as const, from: 143, to: 8453, recipient: FIXTURE_ADDRESS, amountUsdc: '15000000', stage: 'burned' as const, feeUsdc: '0', finality: 'standard' as const }
+    expect(emptyAccount(base({ f: { ...zero, money: map({ totalUsdc: '15000000', inFlight: [flight] }) } }))).toBeNull()
+    expect(emptyAccount(base({ f: { ...zero, progress: { step: 'withdrawing', since: '2026-12-03T00:00:00.000Z' } } }))).toBeNull()
+    expect(emptyAccount(base({ ops: [deposit, { ...withdrawal, state: 'submitted' }] }))).toBeNull()
+    expect(emptyAccount(base({ elsewhere: true }))).toBeNull()
+  })
+  test('not known is not empty: no live read, chain-only read, history or Monad not read, a map that missed a chain', () => {
+    expect(emptyAccount(base({ f: undefined }))).toBeNull()
+    expect(emptyAccount(base({ live: false }))).toBeNull()
+    expect(emptyAccount(base({ f: { ...zero, source: 'chain' } }))).toBeNull()
+    expect(emptyAccount(base({ ops: null }))).toBeNull()
+    expect(emptyAccount(base({ otherChainsUsdc: null }))).toBeNull()
+    expect(emptyAccount(base({ otherChainsUsdc: 2_000_000n }))).toBeNull()
+    expect(emptyAccount(base({ f: { ...zero, money: map({ complete: false }) } }))).toBeNull()
+    // With the money map the Monad sleeve is in its total; its own read is not waited for.
+    expect(emptyAccount(base({ f: { ...zero, money: map() }, otherChainsUsdc: null }))).toBe('never')
+  })
+  test('an unsigned prepare is not in flight; an armed one is', () => {
+    expect(emptyAccount(base({ ops: [{ opId: 'own-3-activate', kind: 'activate', state: 'proposed', updatedAt: '2026-12-03T00:00:00.000Z' }] }))).toBe('never')
+    expect(emptyAccount(base({ ops: [{ opId: 'own-3-activate', kind: 'activate', state: 'proposed', code: 'ARMED', updatedAt: '2026-12-03T00:00:00.000Z' }] }))).toBeNull()
+  })
+})
+
+async function renderTab(path: string, session: SessionView, funding: FundingView, ops: OpView[] = []) {
+  const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+  qc.setQueryData(queryKeys.config, fixtureConfig)
+  qc.setQueryData(queryKeys.session, session)
+  qc.setQueryData(queryKeys.pools, poolsResponse)
+  qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), funding, { updatedAt: Date.now() - 5_000 })
+  qc.setQueryData(queryKeys.ops(FIXTURE_ACCOUNT_KEY), { ops })
+  qc.setQueryData(queryKeys.ethereumSibling(FIXTURE_ACCOUNT_KEY), { state: 'none', offered: false })
+  qc.setQueryData(queryKeys.otherChains(FIXTURE_ACCOUNT_KEY), { address: FIXTURE_ADDRESS, accountChainId: 8453, chains: [] })
+  qc.setQueryData(queryKeys.bridgeOut(FIXTURE_ACCOUNT_KEY), { route: null, enabled: true })
+  const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
+  await router.load()
+  return render(
+    <ApiContext.Provider value={fixtureClient}>
+      <QueryClientProvider client={qc}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    </ApiContext.Provider>,
+  )
+}
+
+const on: SessionView = { ...fixtureSession, depositFirst: true }
+
+describe('the deposit-first screens', () => {
+  test('flag off: an empty account shows the dashboard as before', async () => {
+    const { html } = await renderTab('/', fixtureSession, zero)
+    expect(html).not.toContain('data-testid="deposit-first"')
+    expect(html).toContain('Total value')
+  })
+  test('never funded: Portfolio is the deposit card (Base, USDC, address, cap, minimum) and what comes after; the signature band stays', async () => {
+    const { html, text } = await renderTab('/', on, zero)
+    expect(html).toContain('data-testid="deposit-first"')
+    expect(html).toContain('data-kind="never"')
+    expect(text).toContain('Add capital to start')
+    expect(text).toContain('Only USDC on Base.')
+    expect(text.replace(/ /g, '')).toContain(FIXTURE_ADDRESS)
+    expect(text).toContain('Up to 25 USDC per account for now.')
+    expect(text).toContain('Mamoru starts from 1 USDC.')
+    expect(text).toContain('Mamoru starts after one approval with your passkey.')
+    expect(text).not.toContain('Total value')
+    expect(text).not.toContain('n/a')
+    // otto/mamoru#470/#510: the pending Start stays on top.
+    expect(text).toContain('Needs your signature')
+    expect(text).toContain('Approve once. Mamoru starts when your money lands.')
+  })
+  test('never funded: Positions and History point to the deposit', async () => {
+    const positions = await renderTab('/positions', on, zero)
+    expect(positions.html).toContain('data-testid="positions-empty"')
+    expect(positions.text).toContain('No positions yet.')
+    const history = await renderTab('/history', on, zero)
+    expect(history.html).toContain('data-testid="history-empty"')
+  })
+  test('fully withdrawn: the card says so, links History, and History keeps its rows', async () => {
+    const funding = { ...zero, active: true }
+    const { html, text } = await renderTab('/', on, funding, [deposit, armed, withdrawal])
+    expect(html).toContain('data-kind="withdrawn"')
+    expect(text).toContain('Your account is empty')
+    expect(text).toContain('Your past activity stays in History.')
+    expect(text).toContain('Mamoru puts it to work.')
+    const history = await renderTab('/history', on, funding, [deposit, armed, withdrawal])
+    expect(history.html).not.toContain('data-testid="history-empty"')
+    expect(history.html).toMatch(/data-testid="tab-history"(?! hidden)/)
+  })
+  test('zero on Base with money on its way: the dashboard, not the empty screen', async () => {
+    const flight = { id: 'c1', kind: 'cctp' as const, from: 143, to: 8453, recipient: FIXTURE_ADDRESS, amountUsdc: '15000000', stage: 'burned' as const, feeUsdc: '0', finality: 'standard' as const }
+    const { html } = await renderTab('/', on, { ...zero, money: map({ totalUsdc: '15000000', inFlight: [flight] }) })
+    expect(html).not.toContain('data-testid="deposit-first"')
+    expect(html).toContain('Total value')
+  })
+  test('zero with a renewal due: the signature band stays above the deposit card', async () => {
+    const funding: FundingView = { ...zero, active: true, approval: { validUntil: Math.floor(Date.now() / 1000) + 5 * 86_400, renewDue: true, expired: false } }
+    const { html, text } = await renderTab('/', on, funding, [deposit, armed, withdrawal])
+    expect(text).toContain('Needs your signature')
+    expect(html.indexOf('Needs your signature')).toBeLessThan(html.indexOf('data-testid="deposit-first"'))
+  })
+})

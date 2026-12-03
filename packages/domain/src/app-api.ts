@@ -29,6 +29,8 @@ export type SessionView = {
   address?: Hex0x
   /** otto/mamoru#489: what the owner's passkey reported about its copies; absent until it has been seen. */
   passkey?: PasskeyFlagsView
+  /** otto/mamoru#521: the /ops flag deposit_first_empty covers this account: an empty account opens on the deposit-first Portfolio. Absent = off. */
+  depositFirst?: boolean
 }
 
 /** otto/mamoru#489: backupEligible false = device-bound (lost with the device); true + backedUp = synced by a password manager or platform. */

@@ -133,6 +133,15 @@ export const OPS_FLAGS = {
     label: 'Engine: lean position-history reads (Base)',
     description: 'For Base accounts in scope, the engine reads a new position\'s history from its mint block and keeps its history cursor current while idle; same decisions, fewer RPC reads (otto/mamoru#461). Scopable to accounts.',
   },
+  /**
+   * otto/mamoru#521, default off, app only (the operator ignores it): a signed-in account with nothing in it (never
+   * funded, or fully withdrawn) opens on a deposit-first Portfolio instead of a dashboard of zeros. Scopable to accounts
+   * (key or Safe address), so it can be reviewed on beta accounts first. Funds in flight never show it.
+   */
+  deposit_first_empty: {
+    label: 'Deposit-first screen for empty accounts',
+    description: 'A signed-in account with no money (never funded or fully withdrawn, nothing in flight) opens Portfolio on the Add capital card instead of a dashboard of zeros; Positions and History point to it (otto/mamoru#521). Scopable to accounts.',
+  },
 } as const
 
 export type OpsFlagName = keyof typeof OPS_FLAGS
