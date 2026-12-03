@@ -80,6 +80,76 @@ describe('session', () => {
     now = new Date('2026-10-27T18:00:00Z')
     expect((await h.request('/api/session', { cookie })).status).toBe(401)
   })
+  // otto/mamoru#504: sliding session. A user who lost their passkey keeps viewing the account while they come back.
+  const issuedOf = (cookie: string) => Number(decodeURIComponent(cookie.split('=')[1]!).split('.')[0]!.split(':')[1])
+  const userOf = (cookie: string) => decodeURIComponent(cookie.split('=')[1]!).split(':')[0]
+
+  test('a 29-day-old cookie is issued again with today as its issue time, same user and attributes', async () => {
+    let now = new Date('2026-09-26T18:00:00Z')
+    const h = harness(() => now)
+    const { cookie, owner } = await onboard(h)
+    now = new Date('2026-10-25T18:00:00Z')
+    const res = await h.request('/api/session', { cookie })
+    expect(res.status).toBe(200)
+    expect(res.headers.getSetCookie()).toHaveLength(1)
+    const set = res.headers.get('set-cookie') ?? ''
+    expect(set).toStartWith('__Host-mamoru_session=')
+    for (const attr of ['Max-Age=2592000', 'Path=/', 'HttpOnly', 'Secure', 'SameSite=Lax']) expect(set).toContain(attr)
+    expect(set).not.toContain('Domain=')
+    const renewed = sessionCookie(res)
+    expect(issuedOf(renewed)).toBe(Math.floor(now.getTime() / 1000))
+    expect(userOf(renewed)).toBe(userOf(cookie))
+    // The renewed cookie carries the session past the first one's 30 days; the old one is refused there.
+    now = new Date('2026-11-20T18:00:00Z')
+    expect((await h.request('/api/session', { cookie })).status).toBe(401)
+    const later = await h.request('/api/session', { cookie: renewed })
+    expect(later.status).toBe(200)
+    expect(((await later.json()) as SessionView).accountKey).toBe(owner.accountKey)
+  })
+
+  test('a cookie older than 30 days is still refused and not renewed', async () => {
+    let now = new Date('2026-09-26T18:00:00Z')
+    const h = harness(() => now)
+    const { cookie } = await onboard(h)
+    now = new Date('2026-10-26T18:00:01Z')
+    const res = await h.request('/api/session', { cookie })
+    expect(res.status).toBe(401)
+    expect(res.headers.get('set-cookie')).toBeNull()
+  })
+
+  test('a cookie under 24 h old is not issued again', async () => {
+    let now = new Date('2026-09-26T18:00:00Z')
+    const h = harness(() => now)
+    const { cookie } = await onboard(h)
+    now = new Date('2026-09-27T17:59:59Z')
+    const res = await h.request('/api/session', { cookie })
+    expect(res.status).toBe(200)
+    expect(res.headers.get('set-cookie')).toBeNull()
+  })
+
+  test('signout of an old session answers with the cleared cookie only', async () => {
+    let now = new Date('2026-09-26T18:00:00Z')
+    const h = harness(() => now)
+    const { cookie } = await onboard(h)
+    now = new Date('2026-10-20T18:00:00Z')
+    expect((await h.request('/api/session', { cookie })).headers.get('set-cookie')).not.toBeNull()
+    const res = await h.post('/api/auth/signout', {}, { cookie })
+    const set = res.headers.getSetCookie()
+    expect(set).toHaveLength(1)
+    expect(set[0]).toMatch(/^__Host-mamoru_session=;/)
+  })
+
+  test('a route that answers with a Response it built itself still carries the renewed cookie', async () => {
+    let now = new Date('2026-09-26T18:00:00Z')
+    const operatorFetch = async () => new Response(JSON.stringify({ ops: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+    const h = harness(() => now, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET: 'operator-secret-for-tests-only-0123456789' }, operatorFetch })
+    const { cookie, owner } = await onboard(h)
+    now = new Date('2026-10-20T18:00:00Z')
+    const res = await h.request(`/api/accounts/${owner.accountKey}/ops`, { cookie })
+    expect(res.status).toBe(200)
+    expect(res.headers.get('cache-control')).toBe('no-store')
+    expect(issuedOf(sessionCookie(res))).toBe(Math.floor(now.getTime() / 1000))
+  })
 })
 
 describe('owner', () => {
