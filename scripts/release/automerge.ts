@@ -3,7 +3,8 @@
 //        bun scripts/release/automerge.ts --apply    claims the lease as timer-automerge-<run> only when it is free, merges
 //                                                     the eligible ones with merge-pr.sh one by one, then releases it
 import { join } from 'node:path'
-import { blockers, type Pr } from './lib/automerge.ts'
+import { readFileSync } from 'node:fs'
+import { blockers, diffPaths, type Pr } from './lib/automerge.ts'
 
 const repo = 'ottodevs/mamoru'
 const owner = 'ottodevs'
@@ -39,21 +40,27 @@ function comments(n: number) {
   return list.flat().map((c) => ({ author: c.user.login, body: c.body }))
 }
 // Every changed path from the REST API, a rename as both its old and its new name (the files field gives only the new).
+// The endpoint stops at 3,000 files: a list that long is treated as incomplete and blocks. The final word is the
+// rebased diff itself (--recheck below).
+const FILES_API_CAP = 3000
 function files(r: Raw): string[] {
   const pages = JSON.parse(gh(['api', '--paginate', '--slurp', `repos/${repo}/pulls/${r.number}/files?per_page=100`])) as { filename: string; previous_filename?: string }[][]
-  return pages.flat().flatMap((f) => (f.previous_filename ? [f.previous_filename, f.filename] : [f.filename]))
+  const list = pages.flat()
+  if (list.length >= FILES_API_CAP) return [`(${list.length} files: the API list may be cut, merge by hand)`]
+  return list.flatMap((f) => (f.previous_filename ? [f.previous_filename, f.filename] : [f.filename]))
 }
 
 const full = (r: Raw): Pr => ({ ...r, labels: r.labels.map((l) => l.name), files: files(r), comments: comments(r.number) })
-// --recheck <pr> <reviewed sha> <sha about to land>: merge-pr.sh calls it right before pushing main. The branch must
-// still point at what merge-pr.sh rebased and pushed (a later push is unreviewed work that would be left behind), the
-// pull request must be open, and the APTO must be on the reviewed sha; everything else is read fresh.
+// --recheck <pr> <reviewed sha> <sha about to land> <diff file>: merge-pr.sh calls it right before pushing main. The
+// files are the ones in the rebased diff that is about to land (no API cap), the branch must still point at what
+// merge-pr.sh rebased and pushed, the pull request must be open, and the APTO must be on the reviewed sha.
 if (recheckAt >= 0) {
-  const [n, reviewed, landing] = process.argv.slice(recheckAt + 1, recheckAt + 4)
+  const [n, reviewed, landing, diffFile] = process.argv.slice(recheckAt + 1, recheckAt + 5)
   const sha = /^[0-9a-f]{40}$/
-  if (!n || !/^\d+$/.test(n) || !reviewed || !sha.test(reviewed) || !landing || !sha.test(landing))
-    throw new Error('usage: automerge.ts --recheck <pr> <reviewed-sha> <landing-sha>')
-  const now = full(JSON.parse(gh(['pr', 'view', n, '-R', repo, '--json', fields])) as Raw)
+  if (!n || !/^\d+$/.test(n) || !reviewed || !sha.test(reviewed) || !landing || !sha.test(landing) || !diffFile)
+    throw new Error('usage: automerge.ts --recheck <pr> <reviewed-sha> <landing-sha> <diff-file>')
+  const pr = JSON.parse(gh(['pr', 'view', n, '-R', repo, '--json', fields])) as Raw
+  const now: Pr = { ...pr, labels: pr.labels.map((l) => l.name), files: diffPaths(readFileSync(diffFile, 'utf8')), comments: comments(pr.number) }
   const why = blockers({ ...now, headRefOid: reviewed }, owner)
   if (now.headRefOid !== landing) why.push(`branch head is ${now.headRefOid.slice(0, 7)}, not ${landing.slice(0, 7)} that would land`)
   for (const w of why) console.error(`#${n}: ${w}`)
@@ -93,7 +100,9 @@ try {
       continue
     }
     // merge-pr.sh refuses when the branch moved after this check (MAMORU_EXPECT_HEAD).
-    if (run(['scripts/merge-pr.sh', String(p.number)], { MAMORU_COORD_AS: as, MAMORU_EXPECT_HEAD: now.headRefOid, MAMORU_PREPUSH_CHECK: '1' }) !== 0) {
+    if (// --keep-branch: should the author push after the last check, main gets the reviewed commit and the newer one stays
+    // on its branch, open, instead of going with a deleted branch.
+    run(['scripts/merge-pr.sh', String(p.number), '--keep-branch'], { MAMORU_COORD_AS: as, MAMORU_EXPECT_HEAD: now.headRefOid, MAMORU_PREPUSH_CHECK: '1' }) !== 0) {
       failed++
       continue
     }

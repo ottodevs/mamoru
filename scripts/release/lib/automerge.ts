@@ -79,3 +79,18 @@ export function blockers(pr: Pr, owner: string): string[] {
   out.push(...coordinatorReasons(pr.files))
   return out
 }
+
+/** Every path a unified diff (`git diff --src-prefix=a/ --dst-prefix=b/`) touches, both sides of a rename. Throws on
+ * a non-empty diff with no header, so an unreadable diff refuses instead of passing as empty. */
+export function diffPaths(diff: string): string[] {
+  const out = new Set<string>()
+  for (const line of diff.split('\n')) {
+    const m = /^diff --git a\/(\S+) b\/(\S+)$/.exec(line)
+    if (m) {
+      out.add(m[1]!)
+      out.add(m[2]!)
+    }
+  }
+  if (out.size === 0 && diff.trim() !== '') throw new Error('automerge: the diff has no `diff --git a/… b/…` header')
+  return [...out]
+}

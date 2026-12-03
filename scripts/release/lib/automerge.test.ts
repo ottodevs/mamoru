@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { blockers, coordinatorReasons, deployNotesNone, latestVerdict, type Pr } from './automerge.ts'
+import { blockers, coordinatorReasons, deployNotesNone, diffPaths, latestVerdict, type Pr } from './automerge.ts'
 
 const H = 'abcdef0123456789abcdef0123456789abcdef01'
 const verdict = (v: 'APTO' | 'NO-GO', sha: string) =>
@@ -105,5 +105,14 @@ describe('blockers', () => {
     expect(blockers(pr({ body: body('Soak on beta') }), 'ottodevs')).toEqual(['deploy notes are not "None"'])
     expect(blockers(pr({ files: ['migrations/d1/XXXX_a.sql'] }), 'ottodevs')).toEqual(['needs a coordinator: migrations/d1/XXXX_a.sql'])
     expect(blockers(pr({ files: [] }), 'ottodevs')).toEqual(['no files'])
+  })
+})
+
+describe('diffPaths', () => {
+  it('reads both sides of every file header, renames included; an unreadable diff throws', () => {
+    const d = ['diff --git a/docs/a.md b/docs/a.md', '+x', 'diff --git a/docs/old.md b/apps/mamoru-operator/src/x.ts', 'similarity index 90%'].join('\n')
+    expect(diffPaths(d)).toEqual(['docs/a.md', 'docs/old.md', 'apps/mamoru-operator/src/x.ts'])
+    expect(diffPaths('')).toEqual([])
+    expect(() => diffPaths('+x only')).toThrow()
   })
 })
