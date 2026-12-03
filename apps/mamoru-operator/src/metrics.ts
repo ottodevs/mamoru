@@ -598,6 +598,21 @@ export type EngineHealthSnapshot = {
   errorsLastHour: number
   /** otto/mamoru#277: seconds the account's reviews have held DECIDE_SLOT_BUSY in a row (0: the slot is free). */
   slotBusyForS: number
+  /** otto/mamoru#486: positions of the last decided review on the conservative principal bound (Observation.historyPending). */
+  historyPending: number
+  /** otto/mamoru#486: since when the account's reviews have had positions history-pending (null: none now). */
+  historyPendingSince: string | null
+}
+
+/**
+ * otto/mamoru#486: the line an account's history-pending transition logs (EngineHealthTracker.history), or null when the
+ * review changed nothing: `[engine <key>] history pending: <n> positions (<why>)` on entering, `[engine <key>] history
+ * complete after <s> s` on leaving.
+ */
+export function historyTransitionLine(accountKey: string, t: { entered?: true; leftAfterMs?: number }, count: number, why: string): string | null {
+  if (t.entered) return `[engine ${accountKey}] history pending: ${count} positions (${why})`
+  if (t.leftAfterMs !== undefined) return `[engine ${accountKey}] history complete after ${Math.round(t.leftAfterMs / 1000)} s`
+  return null
 }
 
 /** otto/mamoru#277: a slot held this long (an op neither sent nor settled) pages ops once; #357 held one 13 h unseen. */
@@ -643,6 +658,23 @@ export class EngineHealthTracker {
   private byAccount = new Map<string, AccountHealth>()
   /** otto/mamoru#277: since when each account's reviews hold DECIDE_SLOT_BUSY, and whether that run was paged. */
   private busy = new Map<string, { since: number; paged: boolean }>()
+  /** otto/mamoru#486: each account's history-pending positions at its last decided review, and since when. */
+  private pending = new Map<string, { count: number; since: number }>()
+
+  /**
+   * otto/mamoru#486: a decided review's count of history-pending positions. Says `entered` on the first review with some
+   * after one with none, `leftAfterMs` on the first with none after some; nothing otherwise (one line per transition).
+   */
+  history(accountKey: string, count: number, now: number = Date.now()): { entered?: true; leftAfterMs?: number } {
+    const was = this.pending.get(accountKey)
+    if (count > 0) {
+      this.pending.set(accountKey, { count, since: was?.since ?? now })
+      return was ? {} : { entered: true }
+    }
+    if (!was) return {}
+    this.pending.delete(accountKey)
+    return { leftAfterMs: Math.max(0, now - was.since) }
+  }
 
   /**
    * otto/mamoru#277: a review that reached a decision says whether it held the slot busy. True exactly once per run of
@@ -696,6 +728,8 @@ export class EngineHealthTracker {
       reviewsLastHour: fresh ? h!.reviews : 0,
       errorsLastHour: fresh ? h!.errors : 0,
       slotBusyForS: Math.max(0, Math.floor((now - (this.busy.get(accountKey)?.since ?? now)) / 1000)),
+      historyPending: this.pending.get(accountKey)?.count ?? 0,
+      historyPendingSince: this.pending.has(accountKey) ? new Date(this.pending.get(accountKey)!.since).toISOString() : null,
     }
   }
 }

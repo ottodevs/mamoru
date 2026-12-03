@@ -1247,6 +1247,13 @@ export class Engine {
     return events.length ? { historyPrefix: events.sort((a, b) => (a.blockNumber === b.blockNumber ? a.logIndex - b.logIndex : a.blockNumber < b.blockNumber ? -1 : 1)) } : {}
   }
 
+  /** otto/mamoru#486: why these positions are history-pending: a mint block not known, history before the activation not read, or a queued read. */
+  historyPendingWhy(ids: readonly bigint[]): 'mint unknown' | 'pre-activation history' | 'queued' {
+    if (ids.some((id) => !this.mintedAt.has(id.toString()))) return 'mint unknown'
+    const before = new Set(this.prefixNeeded().map(String))
+    return ids.some((id) => before.has(String(id))) ? 'pre-activation history' : 'queued'
+  }
+
   /** otto/mamoru#486: why the last mint read left a position without its block ('' when none did). */
   get mintReadIssue(): string {
     return this.mintReadError
