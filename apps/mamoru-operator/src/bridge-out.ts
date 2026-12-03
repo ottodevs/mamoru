@@ -215,6 +215,8 @@ export const MAX_EXCLUSIVITY_SEC = 600
 export const MAX_FILL_DEADLINE_SEC = 24 * 3600
 /** The relayer does not send on Ethereum above this gas price (3 gwei; 18 Oct: 0.04). */
 export const MAX_GAS_PRICE_WEI = 3_000_000_000n
+/** otto/mamoru#532: an opened move, conversion or sibling, or a refused send, keeps the relayer's low-balance page armed this long. */
+export const RELAYER_DEMAND_MS = 24 * 3_600_000
 /** Most the relayer spends on Ethereum per UTC day across all accounts: 0.005 ETH (~150 moves at today's prices). */
 export const DAILY_BUDGET_WEI = 5_000_000_000_000_000n
 /** Moves one account may start per UTC day. */
@@ -700,7 +702,7 @@ export class BridgeOut {
     if (price > MAX_GAS_PRICE_WEI) throw new HttpError(503, 'BRIDGE_GAS_HIGH', 'Ethereum gas is too high right now, try later')
     const bound = gas * price * 2n
     if (this.committed() + bound > DAILY_BUDGET_WEI) throw new HttpError(503, 'BRIDGE_BUDGET', 'moves from Ethereum are paused for today, try tomorrow')
-    if ((await this.l1.getBalance({ address: this.relayer.address })) < bound) throw new HttpError(503, 'BRIDGE_RELAYER_EMPTY', 'moves from Ethereum are paused, try later')
+    if ((await this.l1.getBalance({ address: this.relayer.address })) < bound) this.relayerEmpty()
     return bound
   }
 
@@ -738,6 +740,36 @@ export class BridgeOut {
 
   private on(accountKey: string): void {
     if (!this.enabledFor(accountKey)) throw new HttpError(404, 'BRIDGE_OFF', 'moves from Ethereum are not available')
+    this.wantRelayer()
+  }
+
+  /**
+   * otto/mamoru#532: some work will need the relayer's ETH (an owner opened a move, a conversion or the sibling, or a
+   * send was refused for want of it). Arms the low-balance page for RELAYER_DEMAND_MS and reads the balance on the next
+   * tick, so ops hears of a short relayer within a minute rather than within RELAYER_READ_MS.
+   */
+  private wantRelayer(): void {
+    this.demandAt = this.now()
+    this.relayerReadAt = 0
+  }
+
+  /** A send refused because the relayer cannot cover it: arms the page, then refuses. */
+  private relayerEmpty(): never {
+    this.wantRelayer()
+    throw new HttpError(503, 'BRIDGE_RELAYER_EMPTY', 'moves from Ethereum are paused, try later')
+  }
+
+  /**
+   * otto/mamoru#532: whether anything would spend the relayer's ETH now. The relayer pays only for moves out of an
+   * account's address on Ethereum; with none open, none asked for and none refused lately, a low balance waits unpaged.
+   */
+  private relayerNeeded(): boolean {
+    if (this.now() - this.demandAt < RELAYER_DEMAND_MS) return true
+    if (Object.keys(this.journal.reservations ?? {}).length > 0) return true
+    if (Object.values(this.journal.routes).some((r) => NON_TERMINAL.has(r.state))) return true
+    const accounts = new Set([...Object.keys(this.journal.converts ?? {}), ...Object.keys(this.journal.siblings ?? {})])
+    for (const k of accounts) if (this.convertBlocking(k) || this.siblingInFlight(k) || this.journal.siblings?.[k]?.ready) return true
+    return false
   }
 
   async prepare(ctx: AccountContext): Promise<BridgeOutToSign> {
@@ -2396,7 +2428,7 @@ export class BridgeOut {
     if (price > MAX_GAS_PRICE_WEI) throw new HttpError(503, 'BRIDGE_GAS_HIGH', 'Ethereum gas is too high right now, try later')
     const bound = tx.gas * price
     if (this.committed() + bound > DAILY_BUDGET_WEI) throw new HttpError(503, 'BRIDGE_BUDGET', 'moves from Ethereum are paused for today, try tomorrow')
-    if ((await this.l1.getBalance({ address: this.relayer.address })) < 2n * bound) throw new HttpError(503, 'BRIDGE_RELAYER_EMPTY', 'moves from Ethereum are paused, try later')
+    if ((await this.l1.getBalance({ address: this.relayer.address })) < 2n * bound) this.relayerEmpty()
     this.spend(bound)
     let signed = false
     let r: { hash: Hex; receipt: TransactionReceipt }
@@ -2430,11 +2462,14 @@ export class BridgeOut {
 
   private readonly relayerWatch = new RelayerWatch()
   private relayerReadAt = 0
+  /** otto/mamoru#532: when work last asked for the relayer (0: not since boot). */
+  private demandAt = 0
 
   /**
    * otto/mamoru#440: reads the Ethereum relayer's ETH at most every RELAYER_READ_MS and pages once when it is under two
    * moves (bridgeOutRelayerNeed: the price read now, capped at the send ceiling, #513), as the Base and Monad relayers
-   * are watched (#277). A failed read keeps the last value; nothing throws into the tick.
+   * are watched (#277). The page is held while nothing needs the relayer (relayerNeeded, #532). A failed read keeps
+   * the last value; nothing throws into the tick.
    */
   async tickRelayer(): Promise<void> {
     if (this.now() - this.relayerReadAt < RELAYER_READ_MS) return
@@ -2446,7 +2481,7 @@ export class BridgeOut {
       // between reads, so at most one read is ever in flight.
       const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error('timeout')), RELAYER_READ_TIMEOUT_MS)))
       const [wei, price] = await Promise.race([Promise.all([this.l1.getBalance({ address: this.relayer.address }), this.l1.getGasPrice()]), late])
-      this.relayerWatch.observe('bridge_out', ETHEREUM_CHAIN_ID, this.relayer.address, wei, bridgeOutRelayerNeed(price, !!this.aa), 'moves', new Date(this.now()).toISOString())
+      this.relayerWatch.observe('bridge_out', ETHEREUM_CHAIN_ID, this.relayer.address, wei, bridgeOutRelayerNeed(price, !!this.aa), 'moves', new Date(this.now()).toISOString(), this.relayerNeeded())
     } catch {
       // Fixed text only: a viem error quotes the request URL, which carries the provider key.
       logErr('[bridge-out] Ethereum relayer balance not read (L1 unreachable or slow), last value kept', undefined)

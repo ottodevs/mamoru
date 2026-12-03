@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { TransactionNotFoundError, TransactionReceiptNotFoundError } from 'viem'
-import { ACROSS_SPOKE_POOL, BridgeOut, bridgeOutRelayerNeed, checkQuote, DAILY_BUDGET_WEI, DEPLOY_GAS, EXEC_GAS, L1_HANDLE_OPS_GAS, MAX_FEE_BPS, MAX_GAS_PRICE_WEI, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
+import { ACROSS_SPOKE_POOL, BridgeOut, bridgeOutRelayerNeed, RELAYER_DEMAND_MS, checkQuote, DAILY_BUDGET_WEI, DEPLOY_GAS, EXEC_GAS, L1_HANDLE_OPS_GAS, MAX_FEE_BPS, MAX_GAS_PRICE_WEI, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
 import { HttpError } from '../src/operator.ts'
 
 const NOW = 1_800_000_000
@@ -443,6 +443,8 @@ describe('convert and move: started only once the owner transaction is signed (o
   })
 })
 
+type Armable = { wantRelayer(): void; affordable(gas: bigint): Promise<bigint>; journal: { routes: Record<string, { state: string }> } }
+
 describe('the Ethereum relayer balance is watched like the others (otto/mamoru#440)', () => {
   const { mkdtempSync } = require('node:fs') as typeof import('node:fs')
   const { tmpdir } = require('node:os') as typeof import('node:os')
@@ -459,7 +461,8 @@ describe('the Ethereum relayer balance is watched like the others (otto/mamoru#4
     const orig = console.error
     console.error = (...a: unknown[]) => void errs.push(a.map(String).join(' '))
     try {
-      // Two moves: 2 x (DEPLOY_GAS + EXEC_GAS) x 2 gwei x 2 = 0.004 ETH; 0.001 ETH is under it.
+      // Two moves: 2 x (DEPLOY_GAS + EXEC_GAS) x 2 gwei x 2 = 0.004 ETH; 0.001 ETH is under it. A move is open (#532).
+      ;(bo as unknown as Armable).wantRelayer()
       await bo.tickRelayer()
       expect(bo.relayers()).toEqual([expect.objectContaining({ role: 'bridge_out', chainId: 1, wei: (10n ** 15n).toString(), lowBelowWei: (4n * 10n ** 15n).toString(), low: true })])
       t += 11 * 60_000
@@ -501,6 +504,59 @@ describe('the Ethereum relayer balance is watched like the others (otto/mamoru#4
       console.error = orig
     }
     expect(bo.relayers()[0]).toMatchObject({ role: 'bridge_out', lowBelowWei: (12n * 10n ** 15n).toString(), low: true })
+  })
+
+  test('otto/mamoru#532: with nothing to move on Ethereum a low relayer is held, not paged; an opened move pages it at the next tick', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bo-relayer-'))
+    let t = Date.parse('2026-12-03T10:00:00Z')
+    const l1 = { getBalance: async () => 10n ** 15n, getGasPrice: async () => 1_000_000_000n } as unknown as import('viem').PublicClient
+    const bo = new BridgeOut(l1, { address: '0x7777777777777777777777777777777777777777' as const, send: async () => Promise.reject(new Error('unused')) }, dir, fetch, () => t, undefined, () => false)
+    const errs: string[] = []
+    const orig = console.error
+    console.error = (...a: unknown[]) => void errs.push(a.map(String).join(' '))
+    try {
+      await bo.tickRelayer()
+      expect(bo.relayers()[0]).toMatchObject({ low: true, held: true })
+      t += 11 * 60_000
+      await bo.tickRelayer()
+      expect(errs.filter((e) => e.includes('[alert] relayer bridge_out'))).toHaveLength(0)
+      ;(bo as unknown as Armable).wantRelayer()
+      t += 1_000 // well inside RELAYER_READ_MS: the opened move forces the read
+      await bo.tickRelayer()
+      expect(errs.filter((e) => e.includes('[alert] relayer bridge_out'))).toHaveLength(1)
+      expect(bo.relayers()[0]!.held).toBeUndefined()
+      // A day later nothing is open: held again, and no second page.
+      t += RELAYER_DEMAND_MS + 11 * 60_000
+      await bo.tickRelayer()
+      expect(bo.relayers()[0]).toMatchObject({ low: true, held: true })
+      expect(errs.filter((e) => e.includes('[alert] relayer bridge_out'))).toHaveLength(1)
+    } finally {
+      console.error = orig
+    }
+  })
+
+  test('otto/mamoru#532: a send refused for want of relayer ETH, or a move still open, pages', async () => {
+    const orig = console.error
+    const errs: string[] = []
+    console.error = (...a: unknown[]) => void errs.push(a.map(String).join(' '))
+    try {
+      const l1 = { getBalance: async () => 10n ** 12n, getGasPrice: async () => 1_000_000_000n } as unknown as import('viem').PublicClient
+      const relayer = { address: '0x7777777777777777777777777777777777777777' as const, send: async () => Promise.reject(new Error('unused')) }
+      const refused = new BridgeOut(l1, relayer, mkdtempSync(join(tmpdir(), 'bo-relayer-')), fetch, Date.now, undefined, () => false)
+      await refused.tickRelayer()
+      expect(errs.filter((e) => e.includes('[alert] relayer bridge_out'))).toHaveLength(0)
+      await expect((refused as unknown as Armable).affordable(100_000n)).rejects.toMatchObject({ code: 'BRIDGE_RELAYER_EMPTY' })
+      await refused.tickRelayer()
+      expect(errs.filter((e) => e.includes('[alert] relayer bridge_out'))).toHaveLength(1)
+
+      const open = new BridgeOut(l1, relayer, mkdtempSync(join(tmpdir(), 'bo-relayer-')), fetch, Date.now, undefined, () => false)
+      ;(open as unknown as Armable).journal.routes['acct'] = { state: 'deposited' }
+      await open.tickRelayer()
+      expect(errs.filter((e) => e.includes('[alert] relayer bridge_out'))).toHaveLength(2)
+      expect(open.relayers()[0]!.held).toBeUndefined()
+    } finally {
+      console.error = orig
+    }
   })
 
   test('a provider that never answers costs the balance read, never the tick', async () => {
