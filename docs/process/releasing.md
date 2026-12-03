@@ -82,7 +82,7 @@ The week (Otto's decision, 3 Dec 2026, after that day's rollback; noema `2026-12
 | Monday | Sprint planning. Work starts. |
 | Monday–Thursday | Merges to `main` go to beta continuously. Otto, Brais and agents try beta and object to a piece that fails or regresses: `bun run train object <pr> --note "<what fails, where, who saw it>"`. |
 | Thursday | **Freeze.** Objected or unapproved pieces are reverted on `main`, beta is cut, and the coordinator freezes what beta runs: `bun run train freeze <sha> --note "<who, what was reverted>"`, holding the lease (`bun run coord claim`) from the reverts to the freeze so the train does not cut newer merges in between. That sha is Friday's candidate; beta holds it, so what merges later waits for next week unless a new freeze takes it. UI needs Otto's and Brais's OK on beta before the freeze. |
-| Friday | **Production**, automatic: the train ships the candidate between 10:00 and 17:00 (Europe/Madrid) by the rules below, with no GO per version. |
+| Friday | **Production**, automatic: the train ships the candidate between 10:00 and 17:00 (Europe/Madrid; a deploy starts by 16:45) by the rules below, with no GO per version. Right before deploying it reads the freeze, the objections and the clock again. |
 
 Nothing else reaches production. No freeze, no release that week (`bun run train freeze --cancel --note "…"` drops a
 candidate). A GO for one change never ships the whole beta: a change that cannot wait for Friday is a hotfix (a bug
@@ -90,7 +90,7 @@ that hurts users), on its own branch from what production runs, by hand (below).
 
 `bun run train` decides from these written rules and `--apply` does it. `mamoru-release-tick.timer` (`ops/systemd/`) runs `bun run queue --apply`
 and then `bun run train --apply` every 10 minutes on the release machine; each claims the lease only when it is free,
-under a per-run name, and every action is written on #83. Freezes, objections and GOs are recorded on the release
+under a per-run name, and every action is written on #83. A freeze, its cancellation and a withdrawal need the coordinator lease (`--as` or `MAMORU_COORD_AS`); anyone may object. An objection stops the candidate when its pull request is anywhere in what beta runs, production's part included. Freezes, objections and GOs are recorded on the release
 machine (`~/.local/state/mamoru-app/{freeze,objections,go}.jsonl`) and each one is noted on #83.
 
 - **Promote** the candidate, inside Friday's window, when:
@@ -204,7 +204,7 @@ today a verdict informs the coordinator and nothing else.
 
 When the train asks for a coordinator, or in an incident.
 
-Only the frozen candidate, inside the week's rules, or a hotfix (a bug that hurts users, Otto told). The train's
+Only the frozen candidate, inside the week's rules, or a hotfix (a bug that hurts users, Otto told). `deploy:prod` checks its own rules below, not the freeze, the objections or the window: the coordinator does. The train's
 rules above hold for a release by hand too. Write it in the tracking thread.
 
 A hotfix goes on its own branch from what production runs, never as all of beta. `deploy:prod` only ships the tip of

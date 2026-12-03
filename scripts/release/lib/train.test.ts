@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import type { ReleaseRecord } from './release-log.ts'
-import { appChanges, candidate, decide, inWindow, needsGo, notesAskNothing, openObjections, PROD_WINDOW, prodSha, type TrainInput } from './train.ts'
+import { appChanges, candidate, decide, inWindow, mayStartDeploy, needsGo, notesAskNothing, openObjections, parseArgs, PROD_WINDOW, prodSha, type TrainInput } from './train.ts'
 
 const sha = (c: string) => c.repeat(40)
 const P = sha('a') // production
@@ -127,6 +127,37 @@ describe('promotion of the frozen candidate', () => {
   })
   it('no good production release on record: a coordinator', () => {
     expect(decide(base({ records: [rec('beta', B, hoursAgo(9))] })).kind).toBe('coordinator')
+  })
+})
+
+describe('review of #484, round 1', () => {
+  it('a freeze is spent by its deploy: a later release or rollback never brings it back', () => {
+    const f = [{ sha: B, at: hoursAgo(10), note: 'Thursday freeze' }]
+    const H = 'e'.repeat(40)
+    const recs = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(12)), rec('prod', B, hoursAgo(5)), rec('prod', H, hoursAgo(1))]
+    expect(candidate(f, recs)).toBeUndefined()
+    expect(candidate(f, [rec('prod', P, hoursAgo(30)), rec('prod', B, hoursAgo(5)), rec('prod', B, hoursAgo(4.8), { smokeOk: false, rolledBack: true })])).toBeUndefined()
+    expect(candidate(f, [rec('prod', P, hoursAgo(30))])?.sha).toBe(B)
+  })
+  it('an objection to a piece beta has, even one production already runs, stops the candidate', () => {
+    const a = decide(base({ objections: [{ pr: 42, at: hoursAgo(0.5), note: 'regressed on beta, Brais', inBeta: true }] }))
+    expect(a.kind).toBe('coordinator')
+    expect(a.reason).toContain('#42')
+    expect(decide(base({ objections: [{ pr: 42, at: hoursAgo(0.5), note: 'not merged yet', inBeta: false }] })).kind).toBe('promote')
+  })
+  it('a deploy does not start in the last 15 minutes of the window', () => {
+    expect(mayStartDeploy(new Date('2026-12-04T15:40:00Z'), PROD_WINDOW)).toBe(true) // 16:40 CET
+    expect(mayStartDeploy(new Date('2026-12-04T15:50:00Z'), PROD_WINDOW)).toBe(false) // 16:50 CET
+  })
+  it('arguments: a value is never read as a flag, unknown options and repeats are refused', () => {
+    const spec = { values: ['note'], flags: ['withdraw'] }
+    const a = parseArgs(['123', '--note', '--withdraw'], spec)
+    expect(a.flags.has('withdraw')).toBe(false)
+    expect(a.values.note).toBe('--withdraw')
+    expect(parseArgs(['123', '--note', 'reverted in #9', '--withdraw'], spec).flags.has('withdraw')).toBe(true)
+    expect(() => parseArgs(['123', '--withdrawn'], spec)).toThrow('unknown option')
+    expect(() => parseArgs(['123', '--note'], spec)).toThrow('needs a value')
+    expect(() => parseArgs(['123', '--note', 'a', '--note', 'b'], spec)).toThrow('twice')
   })
 })
 
