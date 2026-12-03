@@ -17,7 +17,7 @@ ticket ─► branch + worktree ─► pull request ─► CI + independent revi
 | Review | CI green and an `APTO` verdict from a model that did not write the code | Reviewer | Verdict as a pull request comment |
 | `main` | Reviewed and merged. **Not yet released** | Coordinator | "Rebase and merge" |
 | `beta` | The sha of `main` now running on https://beta.mamoru.lol | Coordinator | `git push origin <sha>:beta`, then `bun run deploy:beta` |
-| Production | The sha that soaked on beta, on https://app.mamoru.lol | The release train by policy, or a coordinator | `bun run train --apply` / `bun run deploy:prod <sha>` |
+| Production | The sha that soaked on beta, on https://app.mamoru.lol | The release train with Otto's GO for that sha, or a coordinator with it | `bun run train --apply` / `bun run deploy:prod <sha>` |
 
 ## Branches
 
@@ -75,12 +75,14 @@ For a release by hand, a sha is ready for production when all of this is true an
 
 ## The release train (since 3 Dec 2026, otto/mamoru#515)
 
-Otto's GO is no longer asked for each version (his decision, 3 Dec 2026): `bun run train` decides from written rules,
-one release at a time, and `--apply` does it. `mamoru-release-tick.timer` (`ops/systemd/`) runs `bun run queue --apply`
+Production needs Otto's GO for every release (his decision, 3 Dec 2026 evening). `bun run train` cuts beta and decides,
+from the written rules below, when what beta runs is **ready**; it then says once on #83 "ready for production … needs
+Otto's GO" and deploys nothing. With his GO recorded for that sha (`bun run train go <sha> --note "<what Otto said,
+where>"`), the next run promotes it as below. One release at a time, and `--apply` does it. `mamoru-release-tick.timer` (`ops/systemd/`) runs `bun run queue --apply`
 and then `bun run train --apply` every 10 minutes on the release machine; each claims the lease only when it is free,
 under a per-run name, and every action is written on #83.
 
-- **Promote** what beta runs when:
+- **Ready**, and with a GO for that sha **promote**, what beta runs when:
   - it has soaked without interruption (the release log, as below): **2 h** when every file since production is T1,
     **6 h** otherwise. No person tries it on beta any more, so the soak is longer;
   - the beta smoke test passes right before, and the beta Worker's failed invocations during the soak are no worse
@@ -189,7 +191,7 @@ today a verdict informs the coordinator and nothing else.
 
 When the train asks for a coordinator, or in an incident.
 
-Needs Otto's GO for one sha when the train asked for one (record it with `bun run train go`); otherwise the train's
+Needs Otto's GO for that sha, always (record it with `bun run train go`); the train's
 rules above hold for a release by hand too. Write it in the tracking thread.
 
 1. `bun run deploy:prod <sha>`. The script holds the rules, and refuses if any is not met:
