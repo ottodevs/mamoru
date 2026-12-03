@@ -1815,7 +1815,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
         </>
       ) : tab === 'positions' ? (
         !f ? (
-          loading
+          // No live read: the error or the skeleton, or with a past reading its notice, never an empty tab.
+          (loading ?? readingNotes)
         ) : noPositions ? (
           <>
             {readingNotes}
