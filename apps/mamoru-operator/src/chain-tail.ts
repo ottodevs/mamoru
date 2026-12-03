@@ -1441,22 +1441,45 @@ const whole = (v: string | undefined, lo: number, hi: number): number | null => 
 /** Below this much chain time kept, the boot warns: most reads older than the head go back to the providers. */
 export const TAIL_WINDOW_WARN_SECONDS = 3_600
 
+/** The window's bounds in blocks, whichever variable sets it. */
+const TAIL_WINDOW_MIN_BLOCKS = 64
+const TAIL_WINDOW_MAX_BLOCKS = 1_000_000
+
 /**
  * otto/mamoru#461: the tail window in blocks. MAMORU_CHAIN_TAIL_WINDOW_BLOCKS (64 to 1,000,000) wins, as before;
- * otherwise MAMORU_CHAIN_TAIL_WINDOW_SECONDS (60 to 7 days) in blocks of the chain; otherwise TAIL_WINDOW_SECONDS. The
- * window it takes is logged in blocks and in chain time, with both variables when both are set, and a warning under
- * TAIL_WINDOW_WARN_SECONDS.
+ * otherwise MAMORU_CHAIN_TAIL_WINDOW_SECONDS (60 s to 7 days) in blocks of the chain, clamped to the same bounds;
+ * otherwise TAIL_WINDOW_SECONDS. The window it takes is logged in blocks and in chain time, with what was ignored or
+ * clamped, and a warning under TAIL_WINDOW_WARN_SECONDS. Always at the chain's reference block time, never
+ * MAMORU_BLOCK_TIME_MS: that override is for lab forks, and the tail never runs against a loopback upstream
+ * (rpc-proxy.ts chainTail), so on mainnet the reference is the block time.
  */
 export function tailWindowFromEnv(chainId: number, env: Env, log: (line: string) => void = console.log, warn: (line: string) => void = console.error): bigint {
   const known = isChainId(chainId)
-  const byBlocks = whole(env.MAMORU_CHAIN_TAIL_WINDOW_BLOCKS, 64, 1_000_000)
+  const set = (v: string | undefined) => v !== undefined && v.trim() !== ''
+  const byBlocks = whole(env.MAMORU_CHAIN_TAIL_WINDOW_BLOCKS, TAIL_WINDOW_MIN_BLOCKS, TAIL_WINDOW_MAX_BLOCKS)
   const bySeconds = known ? whole(env.MAMORU_CHAIN_TAIL_WINDOW_SECONDS, 60, 7 * 86_400) : null
-  const blocks = byBlocks !== null ? BigInt(byBlocks) : bySeconds !== null ? secondsToBlocks(chainId, bySeconds) : tailWindowBlocks(chainId)
-  const from = byBlocks !== null ? 'MAMORU_CHAIN_TAIL_WINDOW_BLOCKS' : bySeconds !== null ? 'MAMORU_CHAIN_TAIL_WINDOW_SECONDS' : 'default'
-  const both = byBlocks !== null && env.MAMORU_CHAIN_TAIL_WINDOW_SECONDS !== undefined && env.MAMORU_CHAIN_TAIL_WINDOW_SECONDS.trim() !== ''
+  const notes: string[] = []
+  let blocks: bigint
+  let from: string
+  if (byBlocks !== null) {
+    blocks = BigInt(byBlocks)
+    from = 'MAMORU_CHAIN_TAIL_WINDOW_BLOCKS'
+    if (set(env.MAMORU_CHAIN_TAIL_WINDOW_SECONDS)) notes.push(`MAMORU_CHAIN_TAIL_WINDOW_SECONDS=${env.MAMORU_CHAIN_TAIL_WINDOW_SECONDS} ignored`)
+  } else if (bySeconds !== null) {
+    const raw = secondsToBlocks(chainId, bySeconds)
+    const lo = BigInt(TAIL_WINDOW_MIN_BLOCKS)
+    const hi = BigInt(TAIL_WINDOW_MAX_BLOCKS)
+    blocks = raw < lo ? lo : raw > hi ? hi : raw
+    from = 'MAMORU_CHAIN_TAIL_WINDOW_SECONDS'
+    if (blocks !== raw) notes.push(`${bySeconds} s is ${raw} blocks, clamped to ${TAIL_WINDOW_MIN_BLOCKS}..${TAIL_WINDOW_MAX_BLOCKS}`)
+  } else {
+    blocks = tailWindowBlocks(chainId)
+    from = 'default'
+    if (!known && set(env.MAMORU_CHAIN_TAIL_WINDOW_SECONDS)) notes.push(`MAMORU_CHAIN_TAIL_WINDOW_SECONDS=${env.MAMORU_CHAIN_TAIL_WINDOW_SECONDS} ignored: no block time for this chain`)
+  }
   const seconds = known ? Number((blocks * BigInt(chainOf(chainId).blockTimeMs)) / 1000n) : null
   const time = seconds === null ? 'block time unknown' : `${(seconds / 3_600).toFixed(2)} h of chain time`
-  log(`[tail] chain ${chainId}: window ${blocks} blocks (${time}) from ${from}${both ? `; MAMORU_CHAIN_TAIL_WINDOW_SECONDS=${env.MAMORU_CHAIN_TAIL_WINDOW_SECONDS} ignored` : ''}`)
+  log(`[tail] chain ${chainId}: window ${blocks} blocks (${time}) from ${from}${notes.length ? `; ${notes.join('; ')}` : ''}`)
   if (seconds !== null && seconds < TAIL_WINDOW_WARN_SECONDS) warn(`[tail] chain ${chainId}: window of ${blocks} blocks keeps ${seconds} s of chain time, under ${TAIL_WINDOW_WARN_SECONDS} s: older reads go back to the providers`)
   return blocks
 }
