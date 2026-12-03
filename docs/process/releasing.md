@@ -17,7 +17,7 @@ ticket ─► branch + worktree ─► pull request ─► CI + independent revi
 | Review | CI green and an `APTO` verdict from a model that did not write the code | Reviewer | Verdict as a pull request comment |
 | `main` | Reviewed and merged. **Not yet released** | Coordinator | "Rebase and merge" |
 | `beta` | The sha of `main` now running on https://beta.mamoru.lol | Coordinator | `git push origin <sha>:beta`, then `bun run deploy:beta` |
-| Production | The sha that soaked on beta, on https://app.mamoru.lol | Coordinator, with Otto's GO | `bun run deploy:prod <sha>` |
+| Production | The sha that soaked on beta, on https://app.mamoru.lol | The release train by policy, or a coordinator | `bun run train --apply` / `bun run deploy:prod <sha>` |
 
 ## Branches
 
@@ -63,7 +63,8 @@ schedule, and not for a change that only touches the operator.
 
 ## Soak
 
-A sha is ready for production when all of this is true and written in the tracking thread:
+For a release by hand, a sha is ready for production when all of this is true and written in the tracking thread
+(the train's own rules are in "The release train"):
 
 - It has been on beta for at least **2 hours** (Ot's decision, 22-oct-2026, to keep the pace to the Mumbai
   hackathon). A fix for an incident in production may go sooner, on Otto's word, and says so. For a risky
@@ -72,9 +73,44 @@ A sha is ready for production when all of this is true and written in the tracki
 - No new error in the Worker logs of `mamoru-app-beta` that the change could explain.
 - The deploy notes that apply to production (secrets, migrations) are done.
 
-## Releasing to production
+## The release train (since 3 Dec 2026, otto/mamoru#515)
 
-Needs Otto's GO, given for one sha: the one that soaked. Write it in the tracking thread.
+Otto's GO is no longer asked for each version (his decision, 3 Dec 2026): `bun run train` decides from written rules,
+one release at a time, and `--apply` does it. `mamoru-release-tick.timer` (`ops/systemd/`) runs `bun run queue --apply`
+and then `bun run train --apply` every 10 minutes on the release machine; each claims the lease only when it is free,
+under a per-run name, and every action is written on #83.
+
+- **Promote** what beta runs when:
+  - it has soaked without interruption (the release log, as below): **2 h** when every file since production is T1,
+    **6 h** otherwise. No person tries it on beta any more, so the soak is longer;
+  - the beta smoke test passes right before, and the beta Worker's errors during the soak are no worse than the 24 h
+    before (Cloudflare analytics: at most 3 errors, or at most twice the earlier error ratio and under 1%);
+  - it never failed in production;
+  - nothing in it needs a GO (below).
+  It runs `deploy:prod <sha> --auto-rollback`: a failed smoke test rolls the Worker back at once. Then it watches for
+  10 minutes (three smoke tests, then the production Worker's errors since the deploy); a failure rolls back to the
+  previous version, writes that in the release log, and closes the queue. Last it tags and publishes the release.
+- **GO needed** (`bun run train go <sha> --note "<what Otto said, where>" [--soak-hours=H]`, only when he said it):
+  a change under `contracts/`, the Worker config (`apps/mamoru-app/wrangler.*`), or a pull request labelled
+  `needs-go` (its author knows of a step someone does in production itself). A GO under 2 h of soak is a hotfix and
+  carries its note into the release log. D1 is shared by beta and production, so a migration is already live when its
+  beta is cut and needs no GO of its own.
+- **Cut beta** at main's tip when production runs what beta runs, main has app changes (the app, packages,
+  migrations, dependencies; not tests or docs), CI finished green on that sha, and every pull request in it has deploy
+  notes that ask for nothing (`None`, or `None: no migration, no secret, no operator restart.`). Any other deploy
+  notes are steps before beta: the train asks for a coordinator on #83 and the coordinator cuts that beta by hand, as
+  below. A `hotfix` on main is cut at once, even over a release still soaking.
+- **Stops** while the queue is closed (`bun run queue close`), and whenever the release log of the machine has no good
+  production release to start from.
+
+`bun run train` without `--apply` prints the state and what it would do. The sections below are the same steps by hand.
+
+## Releasing to production by hand
+
+When the train asks for a coordinator, or in an incident.
+
+Needs Otto's GO for one sha when the train asked for one (record it with `bun run train go`); otherwise the train's
+rules above hold for a release by hand too. Write it in the tracking thread.
 
 1. `bun run deploy:prod <sha>`. The script holds the rules, and refuses if any is not met:
    - the sha is written in full, all 40 characters; a branch, a tag, `HEAD` or a short sha is refused,
@@ -192,7 +228,7 @@ merge order:
 - **Coordinator:** everything else. The listing names the next one (`next for a coordinator: #N`); the coordinator
   merges in queue order unless the deploy notes order it otherwise.
 - **Closing the queue** (an incident, a release that must go alone): `bun run queue close --reason "<why>"`; nothing
-  merges on its own. `bun run queue open` reopens it. It is the repository variable
+  merges on its own and the release train stops. `bun run queue open` reopens it. It is the repository variable
   `MAMORU_TREE_CLOSED`, so every machine reads the same state, each change is written on #83, and only a 404 for the variable,
   after the variables endpoint answered, reads as open: any other failure stops the run.
 

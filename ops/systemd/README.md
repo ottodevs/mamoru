@@ -5,7 +5,9 @@ a human (or the coordinator) applies each one explicitly.
 
 1. [Beta auto-deploy watcher](#beta-auto-deploy-watcher-proposed) (`mamoru-beta-deploy.*`,
    `beta-watch.sh`) — proposed, not installed.
-2. [Durable operator unit](#durable-operator-unit-mamoru-operatordservice) (`mamoru-operatord.service`)
+2. [Release tick](#release-tick-mamoru-release-tick) (`mamoru-release-tick.*`, `release-tick.sh`): the merge queue and
+   the release train every 10 minutes (otto/mamoru#514, #515). Installed by the coordinator.
+3. [Durable operator unit](#durable-operator-unit-mamoru-operatordservice) (`mamoru-operatord.service`)
    — the unit file only (otto/mamoru#7). The deploy tooling that creates its `current` release
    symlink and drives it (fetch/checkout, the transient-to-durable migration, health/journal
    verification) is a separate, not-yet-merged change; this unit is complete and installable on its
@@ -69,6 +71,27 @@ systemctl --user disable --now mamoru-beta-deploy.timer
 rm ~/.config/systemd/user/mamoru-beta-deploy.service ~/.config/systemd/user/mamoru-beta-deploy.timer
 systemctl --user daemon-reload
 ```
+
+## Release tick (`mamoru-release-tick.*`)
+
+Every 10 minutes after the last run ends: `bun run queue --apply`, then `bun run train --apply`
+(`docs/process/releasing.md`, "Merge queue and automerge" and "The release train"). It runs from its own clone at
+`~/.local/state/mamoru-release-tick/checkout`, moved to `origin/main` each tick, never from a session's checkout, and
+each step claims the coordinator lease only when it is free. It replaces the beta watcher above: the train deploys beta
+itself.
+
+Install (the coordinator, on the release machine, the one whose `~/.local/state/mamoru-app/releases.jsonl` holds the
+releases):
+
+```sh
+git clone git@github.com:ottodevs/mamoru.git ~/.local/state/mamoru-release-tick/checkout
+ln -s ~/.local/state/mamoru-release-tick/checkout/ops/systemd/mamoru-release-tick.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now mamoru-release-tick.timer
+journalctl --user -u mamoru-release-tick -n 50     # what the last tick did
+```
+
+Stop it: `bun run queue close --reason "<why>"` stops merges and releases on every machine;
+`systemctl --user disable --now mamoru-release-tick.timer` stops this one.
 
 ## Durable operator unit (`mamoru-operatord.service`)
 

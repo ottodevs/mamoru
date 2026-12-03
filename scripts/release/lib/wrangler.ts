@@ -51,6 +51,11 @@ export async function deploy(appDir: string, env: WranglerEnv): Promise<{ output
   return { output, versionId }
 }
 
+/** Runs `wrangler rollback` to the given version (the release train, otto/mamoru#515). Under the work lock like deploy. */
+export async function rollback(appDir: string, env: WranglerEnv, versionId: string, message: string): Promise<string> {
+  return await $`flock ${WORK_LOCK} bunx wrangler rollback ${envArgs(env)} ${versionId} --message ${message} --yes`.cwd(appDir).env(childEnv()).quiet().text()
+}
+
 /** POSIX single-quoting: safe to paste whatever the string holds. */
 export function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`

@@ -1,0 +1,8 @@
+[Unit]
+Description=Mamoru merge queue and release train, one tick (otto/mamoru#514, #515)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/state/mamoru-release-tick/checkout/ops/systemd/release-tick.sh
+TimeoutStartSec=45min

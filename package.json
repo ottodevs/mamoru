@@ -26,7 +26,8 @@
     "operator:deploy": "bun scripts/release/operator-deploy.ts",
     "review:pr": "bun scripts/release/review-pr.ts",
     "automerge": "bun scripts/release/automerge.ts",
-    "queue": "bun scripts/release/automerge.ts"
+    "queue": "bun scripts/release/automerge.ts",
+    "train": "bun scripts/release/train.ts"
   },
   "devDependencies": {
     "@types/bun": "1.3.13",

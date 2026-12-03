@@ -6,14 +6,15 @@
 // for; `--min-soak-hours=24` for a risky release). The sha is a full 40-character commit id: a branch, a tag or a short sha is refused. It is never
 // "whatever main is now": commits merged after the beta was cut cannot ride along.
 // Builds from an immutable detached-worktree snapshot of that sha, never the live working tree. Logs the
-// release and prints the rollback command even if something fails after the deploy itself. Manual only.
+// release and prints the rollback command even if something fails after the deploy itself. Run by a coordinator, or by
+// the release train (`bun run train`, otto/mamoru#515) with --auto-rollback and --decided-by=<policy or GO>.
 import { OP_LOCK, refuseLeftoverWork, requireLease, underFlock } from './lib/lease.ts'
 import { $ } from 'bun'
 import { fetchRefs, isAncestor, revParse } from './lib/git.ts'
 import { runCheck } from './lib/check.ts'
 import { nextTag, parseProdArgs, prodTarget, soakVerdict } from './lib/gate.ts'
 import { withSnapshot } from './lib/snapshot.ts'
-import { currentVersionId, deploy, describeFailure, rollbackCommand } from './lib/wrangler.ts'
+import { currentVersionId, deploy, describeFailure, rollback as rollbackTo, rollbackCommand } from './lib/wrangler.ts'
 import { smokeTest, printSmoke } from './lib/smoke.ts'
 import { appendReleaseLog, readReleaseLog } from './lib/release-log.ts'
 
@@ -34,7 +35,7 @@ const refuse = (reason: string): never => {
 // The sha is taken as written: a full 40-character commit id, never resolved from a name by git.
 const parsed = parseProdArgs(process.argv.slice(2))
 if (!parsed.ok) refuse(parsed.reason)
-const { sha, options: soakOptions } = parsed.ok ? parsed : refuse('unreachable')
+const { sha, options: soakOptions, run = {} } = parsed.ok ? parsed : refuse('unreachable')
 
 let beta: string
 let main: string
@@ -88,6 +89,18 @@ try {
   console.error('smoke test threw:', err instanceof Error ? err.message : err)
 }
 
+// --auto-rollback: a failed smoke test puts the previous version back before anything else (the release train).
+let rolledBack = false
+if (!smokeOk && run.autoRollback && before) {
+  try {
+    console.error(`smoke test failed: rolling back to ${before}`)
+    console.log(await rollbackTo(stableAppDir, '', before, `smoke test failed after ${sha.slice(0, 7)}`))
+    rolledBack = true
+  } catch (err) {
+    console.error('automatic rollback FAILED:', describeFailure(err))
+  }
+}
+
 try {
   const logPath = await appendReleaseLog({
     env: 'prod',
@@ -98,6 +111,8 @@ try {
     at: new Date().toISOString(),
     soakHours: Number(soak.hours!.toFixed(2)),
     ...(soakOptions.hotfix ? { hotfix: soakOptions.hotfix } : {}),
+    ...(rolledBack ? { rolledBack } : {}),
+    ...(run.decidedBy ? { decidedBy: run.decidedBy } : {}),
   })
   console.log(`release logged: ${logPath}`)
 } catch (err) {
@@ -107,8 +122,8 @@ try {
 const rollback = before ? rollbackCommand(stableAppDir, '', before) : null
 
 if (!smokeOk) {
-  console.error('prod smoke test FAILED after deploy.')
-  if (rollback) console.error(`rollback to the previous version: ${rollback}`)
+  console.error(`prod smoke test FAILED after deploy.${rolledBack ? ` Rolled back to ${before}.` : ''}`)
+  if (rollback && !rolledBack) console.error(`rollback to the previous version: ${rollback}`)
   process.exit(1)
 }
 

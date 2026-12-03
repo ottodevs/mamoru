@@ -27,6 +27,20 @@ describe('prodTarget', () => {
   })
 })
 
+describe('parseProdArgs: the release train flags', () => {
+  it('--auto-rollback and --decided-by are read apart from the soak options', () => {
+    expect(parseProdArgs([A, '--min-soak-hours=6', '--auto-rollback', '--decided-by=policy: T3, 6 h soak'])).toEqual({
+      ok: true,
+      sha: A,
+      options: { minHours: 6 },
+      run: { autoRollback: true, decidedBy: 'policy: T3, 6 h soak' },
+    })
+  })
+  it('without them nothing changes', () => {
+    expect(parseProdArgs([A])).toEqual({ ok: true, sha: A, options: { minHours: 2 } })
+  })
+})
+
 describe('parseProdArgs: the command line of deploy:prod', () => {
   it('takes one full sha as written, and the options', () => {
     expect(parseProdArgs([A])).toEqual({ ok: true, sha: A, options: { minHours: 2 } })
