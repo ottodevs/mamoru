@@ -430,11 +430,14 @@ const RETIRED_SAFE_CAP_USD = 1n
  * otto/mamoru#293 (review of #202, P1-8): SessionCreated pages one background scan pass reads at most, and how far behind
  * the head the scan may be (chain time) for a prepare to finish it, reading the rest in pages of oneAuthLogPage.
  * otto/mamoru#461: written as 4,000 blocks, 8,000 s at 2 s; at 200 ms that was 13 min, barely above the 10 min between
- * background scans, so a prepare was refused as pending more often. 8,000 s again: 40,000 Base blocks (20 pages at
- * most under the account lock, 2 in the usual case of a scan less than 10 min old), 26,667 Monad blocks.
+ * background scans, so a prepare was refused as pending more often. 8,000 s again, and at most INVENTORY_LOCK_PAGES pages
+ * read under the account lock: past either, the prepare is refused and the background pass reads the rest. With the
+ * default 2,000-block page (oneAuthLogPage is not set at boot, Base and Monad alike) that is 8,000 blocks: 27 min of
+ * Base, 40 min of Monad, both above the 10 min between background scans.
  */
 const INVENTORY_PAGES_PER_PASS = 200n
 export const INVENTORY_SLACK_SECONDS = 8_000
+export const INVENTORY_LOCK_PAGES = 4n
 /** How long a stored engine operation left `submitted` (sent before a restart) keeps a renewal from revoking its grant. */
 const ENGINE_OP_PENDING_MS = 600_000
 /** How long a stop whose receipt was never read keeps a renewal from being prepared. */
@@ -7664,17 +7667,20 @@ export class Operator {
 
   /**
    * The inventory now, under the account lock and cheap: refused (null) while the background scan is more than
-   * INVENTORY_SLACK_SECONDS of blocks behind the head; otherwise the last few blocks are read, SmartSession's enumeration is read, and
-   * inventoryOf decides. A mismatch is an ops alert and no offer.
+   * INVENTORY_SLACK_SECONDS of blocks or INVENTORY_LOCK_PAGES pages behind the head (no log read then); otherwise the
+   * last few blocks are read, SmartSession's enumeration is read, and inventoryOf decides. A mismatch is an ops alert
+   * and no offer.
    */
   private async inventoryNow(acc: AccountState): Promise<NonNullable<OneAuthState['inventory']> | null> {
     const head = await this.client.getBlockNumber()
     const had = acc.oneAuth?.inventory
-    if (!had || BigInt(had.scannedFrom) > this.inventoryFirst(acc) || BigInt(had.scannedTo) + this.toBlocks(INVENTORY_SLACK_SECONDS) < head) {
+    const page = this.cfg.oneAuthLogPage ?? 2_000n
+    const behind = had && head > BigInt(had.scannedTo) ? head - BigInt(had.scannedTo) : 0n
+    if (!had || BigInt(had.scannedFrom) > this.inventoryFirst(acc) || behind > this.toBlocks(INVENTORY_SLACK_SECONDS) || (behind + page - 1n) / page > INVENTORY_LOCK_PAGES) {
       queueMicrotask(() => void this.scanInventory(acc).catch((e) => logErr(`[v4] ${acc.accountKey} inventory scan:`, e)))
       return null
     }
-    const tail = BigInt(had.scannedTo) < head ? await sessionCreatedIds(this.client, this.cfg.registry, acc.ctx.address as Address, BigInt(had.scannedTo) + 1n, head, this.cfg.oneAuthLogPage ?? 2_000n) : []
+    const tail = BigInt(had.scannedTo) < head ? await sessionCreatedIds(this.client, this.cfg.registry, acc.ctx.address as Address, BigInt(had.scannedTo) + 1n, head, page) : []
     const events = [...new Set([...had.events, ...tail])] as Hex[]
     const { enabled } = await readSessionState(this.client, this.cfg.registry, acc.ctx.address as Address, [], head)
     const inv = inventoryOf({ events, enabled, stored: this.knownIds(acc) })

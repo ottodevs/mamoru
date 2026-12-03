@@ -595,7 +595,16 @@ describe('HyperRPC transport', () => {
     expect(r.warns).toEqual(['[tail] chain 8453: window of 7200 blocks keeps 1440 s of chain time, under 3600 s: older reads go back to the providers'])
     r = run(8453, { MAMORU_CHAIN_TAIL_WINDOW_SECONDS: '59' }) // out of range: the default
     expect(r.blocks).toBe(72_000n)
-    expect(run(31_337, { MAMORU_CHAIN_TAIL_WINDOW_SECONDS: '7200' }).blocks).toBe(7_200n)
+    r = run(31_337, { MAMORU_CHAIN_TAIL_WINDOW_SECONDS: '7200' })
+    expect(r.blocks).toBe(7_200n)
+    expect(r.logs).toEqual(['[tail] chain 31337: window 7200 blocks (block time unknown) from default; MAMORU_CHAIN_TAIL_WINDOW_SECONDS=7200 ignored: no block time for this chain'])
+    // Clamped to the BLOCKS bounds: 7 days of Base is 3,024,000 blocks; 60 s, the least accepted, is in range on both chains.
+    r = run(8453, { MAMORU_CHAIN_TAIL_WINDOW_SECONDS: String(7 * 86_400) })
+    expect(r.blocks).toBe(1_000_000n)
+    expect(r.logs[0]).toContain('604800 s is 3024000 blocks, clamped to 64..1000000')
+    r = run(143, { MAMORU_CHAIN_TAIL_WINDOW_SECONDS: '60' })
+    expect(r.blocks).toBe(200n)
+    expect(r.logs[0]).not.toContain('clamped')
   })
 
   test('otto/mamoru#461: the saved tail holds the cursor and the selections, never blocks: its size and save time do not grow with the window', () => {

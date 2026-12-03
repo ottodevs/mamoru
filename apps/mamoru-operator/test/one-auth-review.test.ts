@@ -156,10 +156,18 @@ describe('P1-8: the SessionCreated scan is off the request path, bounded and che
   })
 })
 
-describe('otto/mamoru#461: the scan may be 8,000 s of chain time behind for a prepare to finish it, whatever the block time', () => {
-  for (const [blockTimeMs, slack] of [[200, 40_000n], [2_000, 4_000n]] as const) {
-    test(`${blockTimeMs} ms blocks: ${slack} blocks behind is finished in pages, one more is refused and scanned in the background`, async () => {
-      const w = world(0n, { ...scoped, oneAuthLogPage: 2_000n, blockTimeMs })
+describe('otto/mamoru#461: a prepare finishes the scan when it is under 8,000 s and 4 pages behind, never a long read under the lock', () => {
+  // [block time, page, the most blocks behind that is still finished inline]: 4 pages of 2,000 on Base (200 ms) and on
+  // Monad (300 ms, the same default page); at 2 s the 8,000 s (4,000 blocks) binds first; a 100-block page binds at 400.
+  const cases = [
+    [200, 2_000n, 8_000n],
+    [300, 2_000n, 8_000n],
+    [2_000, 2_000n, 4_000n],
+    [300, 100n, 400n],
+  ] as const
+  for (const [blockTimeMs, page, most] of cases) {
+    test(`${blockTimeMs} ms blocks, ${page}-block pages: ${most} blocks behind is finished inline, one more is refused with no log read`, async () => {
+      const w = world(0n, { ...scoped, oneAuthLogPage: page, blockTimeMs })
       const acc = { accountKey: 'k', ctx, active: true, trusted: true, policyId: 'conservador-live-v2', sessionKey: KEY, grants: [], ops: [], revoked: [], managedTokenIds: [], depositsAfter: '1', historyFromBlock: '1000', epoch: 1, seq: 0 } as unknown as AccountState
       w.state.accounts.k = acc
       const head = 10_000_000n
@@ -168,20 +176,18 @@ describe('otto/mamoru#461: the scan may be 8,000 s of chain time behind for a pr
       let pages = 0
       c.getLogs = async () => (pages++, [])
       const p = w.op as unknown as { inventoryNow(a: AccountState): Promise<{ scannedTo: string } | null>; scanInventory(a: AccountState): Promise<void> }
-      p.scanInventory = async () => {}
+      let background = 0
+      p.scanInventory = async () => void background++
       const at = (behind: bigint) => (acc.oneAuth = { inventory: { ok: true, at: new Date().toISOString(), scannedFrom: '0', scannedTo: (head - behind).toString(), events: [] } } as never)
-      // 5,000 blocks: more than the 4,000 the constant was. At 200 ms that is 1,000 s, finished (3 pages); at 2 s it is
-      // 10,000 s, refused as before.
-      at(5_000n)
-      const near = await p.inventoryNow(acc)
-      if (blockTimeMs === 200) expect([near?.scannedTo, pages]).toEqual([head.toString(), 3])
-      else expect([near, pages]).toEqual([null, 0])
+      at(most)
+      expect((await p.inventoryNow(acc))?.scannedTo).toBe(head.toString())
+      expect(BigInt(pages)).toBe((most + page - 1n) / page)
+      expect(BigInt(pages)).toBeLessThanOrEqual(4n)
       pages = 0
-      at(slack)
-      expect(await p.inventoryNow(acc)).not.toBeNull()
-      expect(BigInt(pages)).toBe(slack / 2_000n)
-      at(slack + 1n)
+      at(most + 1n)
       expect(await p.inventoryNow(acc)).toBeNull()
+      await Bun.sleep(0)
+      expect([pages, background]).toEqual([0, 1])
     })
   }
 })
