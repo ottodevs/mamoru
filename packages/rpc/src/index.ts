@@ -725,12 +725,13 @@ const byChainOrder = (a: ChainPositionEvent, b: ChainPositionEvent) => (a.blockN
 export type HistoryLean = { mintedAt: ReadonlyMap<string, bigint>; idleBlocks: bigint }
 
 /** otto/mamoru#461: the first block any of `ids` can have history in: the latest of `fromBlock` and their mint blocks; `fromBlock` for an id whose mint block is not known. */
-export function historyFloor(ids: readonly (bigint | string)[], fromBlock: bigint, mintedAt?: ReadonlyMap<string, bigint>): bigint {
+export function historyFloor(ids: readonly (bigint | string)[], fromBlock: bigint, mintedAt?: ReadonlyMap<string, bigint>, ceiling?: bigint): bigint {
   if (!mintedAt || ids.length === 0) return fromBlock
   let floor: bigint | null = null
   for (const id of ids) {
     const m = mintedAt.get(String(id))
-    const at = m !== undefined && m > fromBlock ? m : fromBlock
+    // A recorded block past `ceiling` (the block being read up to) cannot be a mint block of a position held there: no floor.
+    const at = m !== undefined && m > fromBlock && (ceiling === undefined || m <= ceiling) ? m : fromBlock
     if (floor === null || at < floor) floor = at
   }
   return floor ?? fromBlock
@@ -807,8 +808,14 @@ export async function readPositionHistoryFrom(
   if (next.fromBlock !== fromBlock) resetCursor(next, fromBlock)
   // otto/mamoru#461: a cursor that holds no tokenId yet starts at the earliest mint block of the ones asked for: none of
   // them has history before it. Its block hash is not known there, as at the origin itself.
+  // A cursor floored that way has no block hash: it holds nothing for a tokenId asked for later whose history may start
+  // below its block (review of #461). Such a tokenId starts the cursor over, floored for every tokenId asked for.
+  if (lean && !next.hash && next.through >= fromBlock && next.ids.size > 0) {
+    const later = tokenIds.filter((id) => !next.ids.has(String(id)))
+    if (later.length > 0 && historyFloor(later, fromBlock, lean.mintedAt, toBlock) <= next.through) resetCursor(next, fromBlock)
+  }
   if (lean && next.ids.size === 0) {
-    const floor = historyFloor(tokenIds, fromBlock, lean.mintedAt)
+    const floor = historyFloor(tokenIds, fromBlock, lean.mintedAt, toBlock)
     if (next.through < floor - 1n) Object.assign(next, { through: floor - 1n, hash: null, events: [], backfill: null })
   }
   // A head behind the cursor (lagging node or rollback): its blocks cannot be checked here, so read in full and keep the cursor.
@@ -820,7 +827,7 @@ export async function readPositionHistoryFrom(
   const fresh = tokenIds.filter((id) => !next.ids.has(String(id)))
   // otto/mamoru#461: the fresh tokenIds' history starts at the earliest of their mint blocks (HistoryLean), never before
   // `fromBlock`. Without `lean`, `fromBlock` itself.
-  const freshFrom = lean ? historyFloor(fresh, fromBlock, lean.mintedAt) : fromBlock
+  const freshFrom = lean ? historyFloor(fresh, fromBlock, lean.mintedAt, toBlock) : fromBlock
   if (fresh.length > 0 && lean && next.through >= fromBlock && next.hash && freshFrom > next.through) {
     // Every fresh tokenId was minted after the cursor's block: none of them has history up to it.
     for (const id of fresh) next.ids.add(String(id))

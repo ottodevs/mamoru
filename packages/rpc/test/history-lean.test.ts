@@ -125,6 +125,32 @@ describe('lean history reads (otto/mamoru#461)', () => {
     }
   })
 
+  // Review of #461: a cursor floored at a mint block has no hash there; a tokenId asked for later whose history starts
+  // below it is read from its own start, not taken as having none.
+  test('a tokenId asked for after a floored cursor, with history below its block, is read in full', async () => {
+    for (const step of [undefined, STEP]) {
+      const [a, b] = [fakeClient(LOGS), fakeClient(LOGS)]
+      const [ca, cb] = [historyCursor(), historyCursor()]
+      // Only 2 (minted at 30,000) at first, with the safe block still below its mint: the cursor stays floored, unhashed.
+      const minted: HistoryLean = { mintedAt: new Map([['2', 30_000n]]), idleBlocks: 2_000n }
+      for (const [ids, head, safe] of [
+        [[2n], 30_050n, 29_900n],
+        [[1n, 2n], 30_100n, 29_950n],
+        [[1n, 2n], 60_000n, 59_900n],
+      ] as [bigint[], bigint, bigint][]) {
+        const plain = await read(a.client, ca, ids, FROM, head, safe, step)
+        const leaned = await read(b.client, cb, ids, FROM, head, safe, step, minted)
+        expect(leaned).toEqual(plain)
+        expect(leaned).toEqual((await readPositionHistory(a.client, ids, FROM, head)).map(key))
+      }
+    }
+  })
+
+  test('a recorded block past the read is no floor', () => {
+    expect(historyFloor([2n], FROM, MINT, 29_999n)).toBe(FROM)
+    expect(historyFloor([2n], FROM, MINT, 30_000n)).toBe(30_000n)
+  })
+
   test('a cursor with nothing to read follows the safe block without a read', async () => {
     const { client, ranges, blocks } = fakeClient(LOGS)
     const cursor = historyCursor()
