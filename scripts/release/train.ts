@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// The release train (lib/train.ts, otto/mamoru#515): one release at a time, beta then production, by policy.
+// The release train (lib/train.ts, otto/mamoru#515): one release at a time, beta by policy, production only with Otto's GO for the sha.
 // Usage: bun run train                         what the train would do now, and why (dry run)
 //        bun run train --apply                 claims the lease as timer-train-<run> only when it is free, then reads the
 //                                              state, cuts beta or promotes to production, watches it, releases the lease
@@ -156,6 +156,12 @@ async function tick(): Promise<number> {
     return 0
   }
   if (!apply || action.kind === 'wait') return 0
+
+  if (action.kind === 'ready') {
+    // Production only with Otto's GO for this sha: the train says it is ready, once, and deploys nothing.
+    askOnce(`ready ${action.sha}`, action.reason)
+    return 0
+  }
 
   if (action.kind === 'coordinator') {
     askOnce(`${beta} ${main} ${action.reason}`, `needs a coordinator: ${action.reason}`)

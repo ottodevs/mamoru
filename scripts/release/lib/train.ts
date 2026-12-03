@@ -2,8 +2,9 @@
 // reads (refs, the release log, the GO log, the pull requests in each batch, the queue state, the clock). Pure, so every
 // rule is tested without git, GitHub or wrangler.
 //
-// One release at a time, in order: beta runs a sha of main, it soaks, it goes to production by policy, then the next beta
-// is cut from main. Otto's GO is no longer asked for each version, only where a rule cannot decide (see needsGo):
+// One release at a time, in order: beta runs a sha of main, it soaks, and when it is ready the train says so on #83;
+// production gets it only with Otto's GO for that sha (`train go`, Otto, 3 Dec 2026 evening: no production release
+// without his GO). The rules below decide readiness; needsGo names what he must look at in particular:
 //
 //   soak     T1 batch 2 h (the default since 22-oct-2026), T3 batch 6 h: without a person trying the change on beta
 //            the soak is longer. A GO may set another soak; under 2 h it is a hotfix and says why.
@@ -54,6 +55,8 @@ export type Action =
   | { kind: 'wait'; reason: string }
   | { kind: 'coordinator'; reason: string }
   | { kind: 'promote'; sha: string; minSoakHours: number; soakedHours: number; hotfix?: string; reason: string }
+  /** Soaked and healthy by the rules, waiting for Otto's GO for this sha. The train says so once and deploys nothing. */
+  | { kind: 'ready'; sha: string; soakedHours: number; reason: string }
   | { kind: 'cut'; sha: string; reason: string }
 
 const short = (s: string) => s.slice(0, 7)
@@ -159,7 +162,8 @@ export function decide(input: TrainInput): Action {
     const soak = soakVerdict(records, beta, input.now, { minHours: minSoakHours })
     // No hours means no soak at all (no record of beta running it, or its smoke test failed): a person looks.
     if (!soak.ok) return { kind: soak.hours === undefined ? 'coordinator' : 'wait', reason: soak.reason }
-    const why = go ? `GO ${go.at.slice(0, 16)}: ${go.note}` : `policy: T${tier}, ${minSoakHours} h soak`
+    if (!go) return { kind: 'ready', sha: beta, soakedHours: soak.hours!, reason: `ready for production: T${tier}, soaked ${soak.hours!.toFixed(1)} h (asked ${minSoakHours} h); needs Otto's GO: \`bun run train go ${beta} --note "…"\`` }
+    const why = `GO ${go.at.slice(0, 16)}: ${go.note}`
     return { kind: 'promote', sha: beta, minSoakHours, soakedHours: soak.hours!, reason: why, ...(minSoakHours < SOAK_HOURS[1] ? { hotfix: `GO: ${go?.note ?? ''}` } : {}) }
   }
 
