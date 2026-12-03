@@ -168,22 +168,35 @@ and each broke e2e nobody ran. Two things keep that from happening again:
   `MAMORU_E2E_WAIVED="<pr>: <why>"` merges that one pull request anyway and posts the reason on it first; a smoke
   script that already fails on main is a reason, a slow run is not.
 
-### Automerge (since 3 Dec 2026, otto/mamoru#506)
+### Merge queue and automerge (since 3 Dec 2026, otto/mamoru#506, #514)
 
 In November the p90 wait between the last APTO and the merge was 20 h: a reviewed pull request waited for a session
-holding the lease. `bun run automerge` lists the open pull requests and why each one waits; with `--apply` it claims
-the lease under a per-run name (`timer-automerge-…`) only when it is free, merges the eligible ones through `scripts/merge-pr.sh` (rebase,
-overlap check, signatures, e2e rule, CI) and releases it.
+holding the lease. Every pull request with an APTO on its current head is in one queue; `bun run queue` prints it in
+merge order:
 
-Eligible: base `main`, not a draft, no `WIP` title, no `hold` label, the latest `bun run review:pr` verdict posted by
-the repository owner is APTO on the current head (full sha), the deploy notes say exactly `None`, and every file it
-changes, a rename by both names, is on an allowlist: `docs/`, `specs/` and `evidence/` (Markdown files only, no
-AGENTS, CLAUDE, GEMINI or SKILL file) and operator unit tests (`apps/mamoru-operator/test/*.test.ts`). An allowlist because
-code that reaches funds or a deployed service runs through more packages than a list of exclusions keeps up with
-(backtest reaches the lab runner through lab-bench). It covered 3 of the last 120
-merged pull requests; widening it (the app API, the UI once Ot and Rowan decide how consent works with flags) is a
-decision recorded on #83 in `scripts/release/lib/automerge.ts`. Each pull request is read again right before its
-merge, so a `hold` label or a push since the listing stops it. Releases to beta and production are unchanged.
+- **Order:** priority label (`hotfix` > `p0` > `p1` > `p2`, the default > `p3`), then the oldest APTO, then the lowest
+  number. Reordering is a label on GitHub; a hotfix goes to the front. A push after the APTO takes a pull request out
+  until `review:pr` runs again on the new head.
+- **Tiers** (`scripts/release/lib/risk-tier.ts`), by the riskiest file: T1 prose (Markdown in `docs/`, `specs/`,
+  `evidence/`, no AGENTS, CLAUDE, GEMINI or SKILL file) and operator unit tests; T2 the read-only files of the app API
+  (stats, pools, APY source, ENS, the account read routes that move nothing) and their tests; T3 everything else, and
+  any path no rule names. A test holds every T2 file to its imports: one that starts importing signing, passkeys,
+  sessions, onboarding, the account store or a ledger writer fails CI.
+- **AUTO:** T1 or T2, deploy notes exactly `None`, not a draft, no `WIP` title, no `hold` label, the APTO posted by the
+  repository owner on the full head sha. `bun run queue --apply` claims the lease under a per-run name
+  (`timer-automerge-…`) only when it is free, merges those from the front of the queue through `scripts/merge-pr.sh`
+  (rebase, overlap check, signatures, e2e rule, CI), at most 8 in 24 hours, and releases it. Each one is read again right
+  before its merge and once more right before main is pushed, so a `hold` label, a push or a closed queue stops it.
+- **Coordinator:** everything else. The listing names the next one (`next for a coordinator: #N`); the coordinator
+  merges in queue order unless the deploy notes order it otherwise.
+- **Closing the queue** (an incident, a release that must go alone): `bun run queue close p0 --reason "<why>"` lets
+  only `hotfix` and `p0` merge on their own; `close none` stops all of them; `bun run queue open` reopens. It is the
+  repository variable `MAMORU_TREE_CLOSED`, so every machine reads the same state, and each change is written on #83.
+  A value it cannot read keeps the queue closed.
+
+Of the 120 pull requests merged before 3 Dec, 2 were T1 and none T2 alone: 57 asked for an operator redeploy and most
+touch the operator or funds. Widening the tiers is a decision recorded on #83 in `scripts/release/lib/risk-tier.ts`.
+Releases to beta and production are unchanged.
 
 ## Repository settings
 
