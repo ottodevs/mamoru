@@ -16,6 +16,8 @@ import {
   handoverTx,
   isHandoverOnly,
   finalizeWithHandoverCall,
+  nextRecoveryStep,
+  handoverCall,
   checkPasskey,
   RECOVERY_MODULE,
   isCancelRecoveryOnly,
@@ -253,6 +255,24 @@ describe('the owner after recovery', () => {
     expect(() => checkPasskey(webAuthnSigner(0n, P256_GY))).toThrow('not a P-256')
     expect(() => checkPasskey({ x: P256_GX, y: P256_GY, verifiers: 0n })).toThrow('no verifier')
     expect(() => checkPasskey({ x: P256_GX, y: P256_GY, verifiers: 1n << 180n })).toThrow('no verifier')
+  })
+})
+
+describe('what the relayer sends next', () => {
+  test('wait, finalize with hand-over, hand-over alone after a lone finalize, re-sign when the nonce moved, foreign request', () => {
+    const owner = deriveRecoveryOwner(FILE_KEY, SAFE).address
+    const tx = handoverTx(SAFE, owner, webAuthnSigner(P256_GX, P256_GY), 4n)
+    const req = (newOwners: Address[]) => ({ approvals: 1n, newThreshold: 1n, executeAfter: 100n, newOwners })
+    const g = { moduleEnabled: true, guardians: [GUARDIAN], guardianThreshold: 1n }
+    const step = (over: object, now = 0n) => nextRecoveryStep(safeRead({ ...g, ...over }) as never, tx, owner, now).kind
+    expect(step({})).toBe('none')
+    expect(step({ request: req([owner]) }, 99n)).toBe('wait')
+    expect(step({ request: req([owner]) }, 100n)).toBe('finalize-with-handover')
+    expect(step({ request: req([owner]), nonce: 5n }, 100n)).toBe('re-sign')
+    expect(step({ request: req([other.address]) }, 100n)).toBe('foreign-request')
+    expect(step({ owners: [owner] })).toBe('handover')
+    expect(step({ owners: [owner], nonce: 5n })).toBe('re-sign')
+    expect(handoverCall(SAFE, tx, '0xab').to).toBe(SAFE)
   })
 })
 
