@@ -170,6 +170,13 @@
       "codeHash": "0xeaa32d0280053e2feea48a7c3fa15a535cd07c23ff60c9469cfa1999533e9332"
     },
     {
+      "name": "SocialRecoveryModule",
+      "kind": "safe",
+      "role": "recuperación por guardián con espera de 7 días (Candide 0.0.1, recoveryPeriod 604800 s)",
+      "address": "0x088f6cfD8BB1dDb1BB069CCb3fc1A98927D233f2",
+      "codeHash": "0xd1d497d06956a300c318dd3df28e7cbaf64dc509bf9e8674753c4f69fd50746a"
+    },
+    {
       "name": "P256Verifier",
       "kind": "safe",
       "role": "verificador P-256 de respaldo",
