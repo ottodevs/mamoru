@@ -13,45 +13,46 @@ const pr = (over: Partial<Pr> = {}): Pr => ({
   headRefOid: H,
   labels: [],
   body: body('None'),
-  files: ['apps/mamoru-app/src/api/stats.ts', 'apps/mamoru-app/test/api/stats.test.ts'],
+  files: ['docs/process/releasing.md', 'packages/backtest/src/run.ts'],
   comments: [{ author: 'ottodevs', body: verdict('APTO', H) }],
   ...over,
 })
 
-describe('coordinatorReasons', () => {
-  it('migrations, operator, contracts, funds packages, the SPA, tooling, CI, rules and manifests need a coordinator', () => {
+describe('coordinatorReasons (allowlist)', () => {
+  it('docs, specs, evidence, Markdown, operator unit tests and backtest merge without a coordinator', () => {
+    expect(
+      coordinatorReasons([
+        'docs/process/releasing.md',
+        'specs/014/spec.md',
+        'evidence/2026-11/run.json',
+        'apps/mamoru-app/README.md',
+        'apps/mamoru-operator/test/state.test.ts',
+        'packages/backtest/src/run.ts',
+      ]),
+    ).toEqual([])
+  })
+  it('everything else needs one, including code that reaches funds through any package', () => {
     for (const f of [
-      'migrations/d1/XXXX_x.sql',
-      'apps/mamoru-operator/src/operator.ts',
-      'contracts/action-policy/src/A.sol',
-      'packages/policy/src/policies.ts',
-      'packages/registry/base.json',
-      'packages/account/src/safe.ts',
+      'packages/decide/src/rebalance/lazy.ts',
+      'packages/rpc/src/guard-history.ts',
+      'packages/uniswap-v3/src/math.ts',
+      'packages/domain/src/index.ts',
+      'packages/lab-agent/src/x.ts',
+      'packages/backtest/package.json',
+      'apps/mamoru-app/src/api/stats.ts',
       'apps/mamoru-app/src/web/pages/Home.tsx',
+      'apps/mamoru-operator/src/operator.ts',
+      'apps/mamoru-operator/test/e2e-fork.ts',
+      'migrations/d1/XXXX_x.sql',
+      'contracts/action-policy/test/A.t.sol',
       'scripts/merge-pr.sh',
       '.github/workflows/ci.yml',
       'AGENTS.md',
-      'apps/mamoru-app/package.json',
-      'bun.lock',
-      'apps/mamoru-app/wrangler.jsonc',
+      'apps/mamoru-operator/AGENTS.md',
       'inputs/mamoru-spec-v1.md',
+      'bun.lock',
     ])
-      expect(coordinatorReasons([f])).toHaveLength(1)
-  })
-  it('operator tests, docs, specs, the API Worker and lab packages do not; other tests under a coordinated path do', () => {
-    expect(coordinatorReasons(['packages/policy/src/policies.test.ts'])).toHaveLength(1)
-    expect(coordinatorReasons(['scripts/test/x.ts', '.github/test/x.yml'])).toHaveLength(2)
-    expect(
-      coordinatorReasons([
-        'apps/mamoru-operator/test/e2e-fork.ts',
-        'docs/process/releasing.md',
-        'specs/014/spec.md',
-        'apps/mamoru-app/src/api/stats.ts',
-        'packages/backtest/src/run.ts',
-        'packages/scenarios/runner/cli.ts',
-      ]),
-    ).toEqual([])
-    expect(coordinatorReasons(['contracts/action-policy/test/A.t.sol'])).toHaveLength(1)
+      expect(coordinatorReasons([f])).toEqual([`needs a coordinator: ${f}`])
   })
 })
 
@@ -94,7 +95,7 @@ describe('blockers', () => {
     expect(blockers(pr({ comments: [{ author: 'ottodevs', body: verdict('APTO', H.slice(0, 7)) }] }), 'ottodevs')).toEqual(['APTO is on abcdef0 (short sha: run review:pr again), head is abcdef0'])
     expect(blockers(pr({ comments: [] }), 'ottodevs')).toEqual(['no review:pr verdict'])
     expect(blockers(pr({ body: body('Soak on beta') }), 'ottodevs')).toEqual(['deploy notes are not "None"'])
-    expect(blockers(pr({ files: ['migrations/d1/XXXX_a.sql'] }), 'ottodevs')).toEqual(['D1 migration (numbered at merge): migrations/d1/XXXX_a.sql'])
+    expect(blockers(pr({ files: ['migrations/d1/XXXX_a.sql'] }), 'ottodevs')).toEqual(['needs a coordinator: migrations/d1/XXXX_a.sql'])
     expect(blockers(pr({ files: [] }), 'ottodevs')).toEqual(['no files'])
   })
 })

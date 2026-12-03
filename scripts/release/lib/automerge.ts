@@ -4,34 +4,23 @@
 // release script, the UI consent of Ot and Brais); a pull request that needs none of that only needs the merge.
 //
 // Eligible: open, base main, not a draft, title not WIP, no `hold` label, the latest `bun run review:pr` verdict is
-// APTO on the current head and was posted by the repository owner, its deploy notes say "None", and no file it changes
-// is one that needs coordination (below). merge-pr.sh still does the rest: rebase, overlap check, signatures, the e2e
-// rule and CI on the rebased sha.
+// APTO on the current head and was posted by the repository owner, its deploy notes say "None", and every file it
+// changes is on the allowlist below. merge-pr.sh still does the rest: rebase, overlap check, signatures, the e2e rule
+// and CI on the rebased sha.
 
-/** Files whose change needs a coordinator at merge, with why. */
-export const NEEDS_COORDINATOR: { re: RegExp; why: string }[] = [
-  { re: /^migrations\//, why: 'D1 migration (numbered at merge)' },
-  { re: /^apps\/mamoru-operator\/(?!test\/)/, why: 'operator (redeploy by the coordinator)' },
-  { re: /^contracts\//, why: 'contracts' },
-  { re: /^packages\/(policy|registry|account|operator-auth|erc4337)\//, why: 'funds, signing or policy package' },
-  { re: /^apps\/mamoru-app\/src\/web\//, why: 'app UI (consent of Ot and Brais)' },
-  { re: /^scripts\//, why: 'release tooling' },
-  { re: /^\.github\//, why: 'CI configuration' },
-  { re: /^inputs\//, why: 'closed spec' },
-  { re: /(^|\/)AGENTS\.md$/, why: 'agent rules' },
-  { re: /(^|\/)package\.json$|^bun\.lock$/, why: 'dependencies or scripts' },
-  { re: /(^|\/)wrangler\.(toml|jsonc?)$/, why: 'Worker configuration' },
+/** The only paths a pull request may change to merge without a coordinator. An allowlist, not a denylist: code the
+ * live operator or the app runs reaches funds through more packages than any list of exclusions keeps up with
+ * (decide, rpc, uniswap-v3, domain...). Widening it is a decision recorded on otto/mamoru#83. */
+export const AUTOMERGE_PATHS: RegExp[] = [
+  /^(docs|specs|evidence)\//, // prose, specs and recorded evidence
+  /^(?!inputs\/)(?!.*(^|\/)AGENTS\.md$)[^]*\.md$/, // Markdown anywhere except agent rules and the closed spec
+  /^apps\/mamoru-operator\/test\/[^/]+\.test\.ts$/, // operator unit tests (not the e2e harness: the merge gate runs it)
+  /^packages\/backtest\/(?!package\.json$)/, // offline backtests (lab-agent and lab-bench run in the deployed lab runner)
 ]
 
-/** Why the files need a coordinator: one line per reason, empty when they do not. Every path counts, tests included
- * (only the operator rule leaves its own test/ out), and a rename is passed as both its old and new path. */
+/** Paths outside the allowlist: one line each, empty when all are in. A rename is passed as both its old and new path. */
 export function coordinatorReasons(files: string[]): string[] {
-  const out = new Set<string>()
-  for (const f of files) {
-    const hit = NEEDS_COORDINATOR.find((n) => n.re.test(f))
-    if (hit) out.add(`${hit.why}: ${f}`)
-  }
-  return [...out]
+  return files.filter((f) => !AUTOMERGE_PATHS.some((re) => re.test(f))).map((f) => `needs a coordinator: ${f}`)
 }
 
 export type Comment = { author: string; body: string }

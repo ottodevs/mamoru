@@ -40,9 +40,10 @@ function files(r: Raw): string[] {
   return pages.flat().flatMap((f) => (f.previous_filename ? [f.previous_filename, f.filename] : [f.filename]))
 }
 
-const prs: Pr[] = raw
-  .sort((a, b) => a.number - b.number)
-  .map((r) => ({ ...r, labels: r.labels.map((l) => l.name), files: files(r), comments: comments(r.number) }))
+const full = (r: Raw): Pr => ({ ...r, labels: r.labels.map((l) => l.name), files: files(r), comments: comments(r.number) })
+const prs: Pr[] = raw.sort((a, b) => a.number - b.number).map(full)
+// Read one pull request again right before its merge: a hold label, a push or a NO-GO since the listing counts.
+const fresh = (n: number): Pr => full(JSON.parse(gh(['pr', 'view', String(n), '-R', repo, '--json', fields])) as Raw)
 const eligible = prs.filter((p) => blockers(p, owner).length === 0)
 
 for (const p of prs) {
@@ -56,7 +57,8 @@ if (!apply || eligible.length === 0) process.exit(0)
 const run = (cmd: string[], env: Record<string, string> = {}) =>
   Bun.spawnSync(cmd, { cwd: root, stdout: 'inherit', stderr: 'inherit', env: { ...process.env, ...env } }).exitCode
 const status = Bun.spawnSync(['bun', 'scripts/release/coord.ts', 'status'], { cwd: root, stdout: 'pipe' }).stdout.toString().trim()
-if (status !== 'free') {
+// `free`, or `free (last holder ..., lapsed ...)` for a lease that expired: both can be claimed.
+if (!/^free\b/.test(status)) {
   console.log(`lease not free (${status}); nothing merged. A coordinator holding it can run this with --apply as itself.`)
   process.exit(0)
 }
@@ -66,8 +68,14 @@ let failed = 0
 try {
   for (const p of eligible) {
     console.log(`\n== merging #${p.number}`)
-    // merge-pr.sh refuses when the branch moved since the APTO this run checked.
-    if (run(['scripts/merge-pr.sh', String(p.number)], { MAMORU_COORD_AS: as, MAMORU_EXPECT_HEAD: p.headRefOid }) !== 0) {
+    const now = fresh(p.number)
+    const why = blockers(now, owner)
+    if (why.length > 0) {
+      console.log(`#${p.number} no longer eligible: ${why.join('; ')}`)
+      continue
+    }
+    // merge-pr.sh refuses when the branch moved after this check (MAMORU_EXPECT_HEAD).
+    if (run(['scripts/merge-pr.sh', String(p.number)], { MAMORU_COORD_AS: as, MAMORU_EXPECT_HEAD: now.headRefOid }) !== 0) {
       failed++
       continue
     }
