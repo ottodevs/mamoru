@@ -1,6 +1,8 @@
 [Unit]
 Description=Mamoru merge queue and release train, one tick (otto/mamoru#514, #515)
 After=network-online.target
+# A failed tick (fetch, install, a throw) says so on #83 instead of living only in the journal (#524).
+OnFailure=mamoru-release-tick-failed.service
 
 [Service]
 Type=oneshot

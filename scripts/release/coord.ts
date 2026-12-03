@@ -18,6 +18,9 @@ const flag = (name: string) => {
   return i >= 0 ? (argv[i + 1] ?? '') : ''
 }
 const who = sessionName(argv)
+// A timer claims and releases the lease every tick; announcing each one on #83 buried the notes that matter (a failed
+// rollback) under ~300 a day (otto/mamoru#524). Its actions are announced by the timer itself; `take` always posts.
+const quiet = argv.includes('--quiet') && /^timer-/.test(who ?? '')
 const path = leasePath()
 
 async function note83(text: string): Promise<void> {
@@ -60,7 +63,7 @@ if (cmd === 'claim' || cmd === 'take' || cmd === 'heartbeat') {
   if ('error' in out) fail(out.error)
   const fresh = !(prev && isLive(prev, Date.now()) && prev.holder === who)
   if (cmd === 'take') await note83(`${who} took the coordinator lease from ${prev?.holder ?? 'nobody'}: ${flag('reason')}. For: ${out.lease.note}`)
-  else if (fresh) await note83(`${who} is coordinator. For: ${out.lease.note || '(no note)'}`)
+  else if (fresh && !quiet) await note83(`${who} is coordinator. For: ${out.lease.note || '(no note)'}`)
   console.log(`coordinator: ${who}`)
   process.exit(0)
 }
@@ -73,7 +76,7 @@ if (cmd === 'release') {
     return true
   })
   if (!released) fail('you do not hold the lease')
-  await note83(`${who} released the coordinator lease${flag('note') ? `: ${flag('note')}` : ''}`)
+  if (!quiet) await note83(`${who} released the coordinator lease${flag('note') ? `: ${flag('note')}` : ''}`)
   console.log('released')
   process.exit(0)
 }

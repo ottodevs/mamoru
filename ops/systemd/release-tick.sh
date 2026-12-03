@@ -19,6 +19,11 @@ git -C "$WT" fetch -q origin main beta
 pinned=$(git -C "$WT" rev-parse HEAD)
 behind=$(git -C "$WT" rev-list --count "$pinned..origin/main" -- scripts/release scripts/merge-pr.sh ops/systemd package.json)
 [ "$behind" = 0 ] || echo "note: $behind commits on main change the release tooling after the pinned ${pinned:0:7}"
+# merge-pr.sh runs main as it is and refuses a checkout that is not a clean `main` at origin/main, which the pinned clone
+# never is: merges run in a second clone kept on main (#524). merge-pr.sh fast-forwards it itself.
+MERGE="$STATE/main"
+[ -d "$MERGE/.git" ] || { echo "no merge checkout at $MERGE: see ops/systemd/README.md" >&2; exit 1; }
+export MAMORU_MERGE_CHECKOUT="$MERGE"
 cd "$WT"
 bun install --frozen-lockfile >/dev/null
 rc=0
