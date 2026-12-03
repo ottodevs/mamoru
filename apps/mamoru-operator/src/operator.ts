@@ -64,7 +64,7 @@ import { closeCalls, planReduce, planVaultExit, routeOf, swapBackCalls, vaultExi
 import { accepts, divergenceLeg, divergenceWarning, judgeSwap, staleAcceptance, type AcceptedSwap } from './divergence.ts'
 import { ONE_ACTION_GAS_UNITS, gasReserveAlertOverrideFromEnv, gasReserveAlertWei, reserveRefillWei } from './gas-reserve.ts'
 import { Lock } from './lock.ts'
-import { classifyEngineError, EngineHealthTracker, GasReserveTracker, logErr, RELAYER_READ_MS, RelayerWatch, safeMetrics, SLOT_BUSY_ALERT_MS, type EngineHealthSnapshot, type GasReserveSnapshot, type RelayerBalance } from './metrics.ts'
+import { classifyEngineError, EngineHealthTracker, GasReserveTracker, historyTransitionLine, logErr, RELAYER_READ_MS, RelayerWatch, safeMetrics, SLOT_BUSY_ALERT_MS, type EngineHealthSnapshot, type GasReserveSnapshot, type RelayerBalance } from './metrics.ts'
 import type { Relayer } from './relayer.ts'
 import { historyLaneUrl } from './rpc-proxy.ts'
 import { yieldFee, YIELD_FEE_BPS, YIELD_FEE_FROM } from './yield-fee.ts'
@@ -9619,6 +9619,13 @@ export class Operator {
             if (last?.detail) logErr(prefix, last.detail)
             else console.log(prefix)
             safeMetrics(() => this.engineHealth.record(acc.accountKey, true, d.code, undefined))
+            // otto/mamoru#486: one line when the account's positions go history-pending (no harvest of them) and one when none is.
+            safeMetrics(() => {
+              const pending = r.observation.historyPending ?? []
+              const t = this.engineHealth.history(acc.accountKey, pending.length)
+              const line = historyTransitionLine(acc.accountKey, t, pending.length, t.entered ? engine.historyPendingWhy(pending) : '')
+              if (line) console.log(line)
+            })
             // otto/mamoru#523: the review's decision, for comparing a shadow build with the live one. Never breaks the review.
             safeMetrics(() =>
               this.cfg.decisionLog?.append({

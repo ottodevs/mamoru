@@ -271,6 +271,8 @@ describe('mint blocks for every position (otto/mamoru#461 step 1)', () => {
     if (first.kind !== 'decided') throw new Error(first.kind)
     // No mint block yet: pending, on the conservative bound (nothing of it harvestable).
     expect(first.observation.historyPending).toEqual([13n])
+    // otto/mamoru#486: why, for the operator's log line.
+    expect(e.historyPendingWhy([13n])).toBe('mint unknown')
     const p1 = first.observation.positions.find((p) => p.tokenId === 13n)!
     expect([p1.principalOwed0, p1.principalOwed1]).toEqual([p1.collectable0, p1.collectable1])
     // The mint read answers: its history from the mint to the activation is read once on the lane, and kept.
@@ -341,6 +343,7 @@ describe('the history lane in kept slices (otto/mamoru#486 r6)', () => {
     // One slice [820, 919]: kept with its decrease at 850, the position still pending.
     expect(first.observation.historyPending).toEqual([13n])
     expect(hooked.preScans.map((x) => x && [x.from, x.through, x.events.map((ev) => ev.blockNumber)])).toEqual([[820n, 919n, [850n]]])
+    expect(e.historyPendingWhy([13n])).toBe('pre-activation history')
     // Restarted with the slice kept: [920, 999] only, then the whole is kept and the principal is right.
     const again = view()
     const t = again.serve()
