@@ -211,11 +211,15 @@ export const fixtureStats: StatsView = {
 
 /**
  * ?stalestats (dev and screenshots only, otto/mamoru#518): read just now, with the 30-day APR withheld; the API sends its
- * last published value, from yesterday, under `last`.
+ * last published value, from yesterday, under `last` (`hero`: Total value and Money working withheld as well).
  */
-export function staleFixtureStats(now = Date.now()): StatsView {
+export function staleFixtureStats(now = Date.now(), hero = false): StatsView {
   const at = new Date(now - 60_000).toISOString()
+  const before = new Date(now - 26 * 3_600_000).toISOString()
   const snapshots = Object.fromEntries(Object.entries(fixtureStats.snapshots).map(([k, f]) => [k, { ...f, dataAsOf: at }])) as StatsView['snapshots']
-  const { apr30d, ...rest } = snapshots
-  return { ...fixtureStats, dataAsOf: at, snapshots: rest, last: { apr30d: { value: apr30d!.value, dataAsOf: new Date(now - 26 * 3_600_000).toISOString() } } }
+  const { apr30d, totalDeposits, moneyWorking, ...rest } = snapshots
+  // &stalehero: Total value and Money working withheld too.
+  const last: StatsView['snapshots'] = { apr30d: { value: apr30d!.value, dataAsOf: before } }
+  if (hero) Object.assign(last, { totalDeposits: { value: totalDeposits!.value, dataAsOf: before }, moneyWorking: { value: moneyWorking!.value, dataAsOf: before } })
+  return { ...fixtureStats, dataAsOf: at, snapshots: hero ? rest : { ...rest, totalDeposits, moneyWorking }, last }
 }
