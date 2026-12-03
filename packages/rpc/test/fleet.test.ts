@@ -24,6 +24,7 @@ import {
   type ObserveInput,
 } from '../src/index.ts'
 import { FakeChain, Revert } from './fake-chain.ts'
+import type { Observation } from '@mamoru/decide'
 
 const MC3 = address('Multicall3', baseRegistry).toLowerCase()
 const VAULTS = ['vault:gtUSDCp', 'vault:waBasUSDC'] as const
@@ -119,7 +120,7 @@ describe('otto/mamoru#534: the fleet observation', () => {
     const c = fleetChain()
     const own = freshCursors(17)
     const mine = freshCursors(17)
-    const expected = []
+    const expected: Observation[] = []
     for (let i = 0; i < 17; i++) expected.push(await observe(c.client, withCursors(i, own[i]!)))
     const fleet = await observeFleet(c.client, await anchorOf(c), Array.from({ length: 17 }, (_, i) => ({ key: `k${i}`, input: withCursors(i, mine[i]!) })))
     for (let i = 0; i < 17; i++) {
@@ -152,7 +153,7 @@ describe('otto/mamoru#534: the fleet observation', () => {
     const counts = () => {
       const m = c.byMethod()
       delete m.eth_chainId
-      return { total: Object.values(m).reduce((a, b) => a + b, 0), ...m }
+      return { total: Object.values(m).reduce((a, b) => a + b, 0), ...m } as { total: number } & Record<string, number>
     }
     // Warm both: cursors read from activation, the account code seen.
     for (let i = 0; i < 17; i++) await observe(c.client, withCursors(i, own[i]!))
