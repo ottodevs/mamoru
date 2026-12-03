@@ -77,16 +77,14 @@ export async function storeStatsView(db: Db, view: StatsView, builtMs: number): 
     } catch {
       beforeMs = Number.NaN
     }
-    const last = lastPublished(before?.last, before?.snapshots, view.last, view.snapshots)
-    const json = JSON.stringify({ ...view, last, shape: STATS_VIEW_SHAPE })
     if (Number.isNaN(beforeMs)) {
-      // The row could not be read: write as before, newest first.
-      await db
-        .prepare('INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms WHERE excluded.built_ms > stats_view.built_ms')
-        .bind(json, builtMs)
-        .run()
+      // The row could not be read (review r2): not written blind, which would drop the values it keeps. The stored view
+      // stays; the next cron writes again.
+      console.log('stats: stored view not read, not replaced')
       return
     }
+    const last = lastPublished(before?.last, before?.snapshots, view.last, view.snapshots)
+    const json = JSON.stringify({ ...view, last, shape: STATS_VIEW_SHAPE })
     await db
       .prepare('INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms WHERE excluded.built_ms > stats_view.built_ms AND stats_view.built_ms = ?')
       .bind(json, builtMs, beforeMs)
