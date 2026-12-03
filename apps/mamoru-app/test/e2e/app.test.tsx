@@ -71,6 +71,12 @@ async function renderRoute(
   )
 }
 
+/** otto/mamoru#510: Home's content is split over tabs; this is Portfolio, Positions and History rendered one after the other. */
+async function renderHome(...args: Parameters<typeof renderRoute> extends [string, ...infer R] ? R : never) {
+  const tabs = await Promise.all(['/', '/positions', '/history'].map((path) => renderRoute(path, ...args)))
+  return { html: tabs.map((t) => t.html).join('\n'), text: tabs.map((t) => t.text).join(' ') }
+}
+
 describe('routes', () => {
   test('no account: the one create screen, no marketing page', async () => {
     const { text } = await renderRoute('/', null)
@@ -86,7 +92,7 @@ describe('routes', () => {
     expect(text).not.toContain('SAVINGS. EXPLAINED.')
   })
   test('account: Home with total, working capital, idle and history', async () => {
-    const { text } = await renderRoute('/', fixtureSession, funded)
+    const { text } = await renderHome(fixtureSession, funded)
     expect(text).toContain('Total value')
     expect(text).toContain('Working capital')
     // otto/mamoru#469 (v23): no position count in the head.
@@ -115,7 +121,7 @@ describe('routes', () => {
       asOf: '2026-10-10T00:00:00.000Z',
     }
     const one: FundingView = { ...funded, positions: [{ tokenId: '1', pool: 'pool:USDC/cbBTC/500', liquidity: '1', inRange: true, amountUsdc: '5000000', amountCbbtc: '0', valueUsdc: '5000000' }] }
-    const { text, html } = await renderRoute('/', fixtureSession, one, { apy })
+    const { text, html } = await renderHome(fixtureSession, one, { apy })
     // otto/mamoru#380: the headline is vs idle USDC and one rate, APR · 30-day avg; Current rate and Monthly rate are gone.
     expect(text).toContain('vs. idle USDC')
     expect(text).toContain('APR · 30-DAY AVG')
@@ -127,7 +133,8 @@ describe('routes', () => {
     expect(text).not.toContain('Saves automatically')
     expect(text).toContain('Balanced USDC / cbBTC pool')
     expect(html).not.toContain('aria-label="Sources and method"')
-    expect(html).toMatch(/<section class="panel is-open panel-v2 wc-panel"[^>]*data-testid="working"/)
+    // otto/mamoru#510: Working capital is the Positions tab, always open.
+    expect(html).toMatch(/<section class="panel is-open panel-static panel-v2 wc-panel"[^>]*data-testid="working"/)
   })
   test('funds present but not running: one Start button', async () => {
     const { text } = await renderRoute('/', fixtureSession, { ...fixtureFunding, active: false })
@@ -150,7 +157,7 @@ describe('routes', () => {
   test('stopped after running: the restart is offered even at a (possibly stale) zero idle balance', async () => {
     const started: OpView = { opId: 'own-1-activate', kind: 'activate', state: 'confirmed', updatedAt: '2026-10-01T10:00:00Z' }
     const stopped: FundingView = { ...fixtureFunding, active: false, usdc: '0', cbbtc: '0', positions: [], overCap: null }
-    const { html } = await renderRoute('/', fixtureSession, stopped, { ops: [started] })
+    const { html } = await renderHome(fixtureSession, stopped, { ops: [started] })
     expect(html).toContain('>Start allocation</button>')
   })
   test('old paths redirect home; unknown paths are not found', async () => {
@@ -174,7 +181,7 @@ describe('deposit cap', () => {
   // not yet on this poll, could not reach the chain-reading prepare that would have let them start. Start now
   // stays offered next to the notice; its own prepare is what actually refuses one that is still over.
   test('Home over the cap: what happened, what to do, and Start stays offered next to it', async () => {
-    const { text, html } = await renderRoute('/', fixtureSession, overFunding, { ops: [refused] })
+    const { text, html } = await renderHome(fixtureSession, overFunding, { ops: [refused] })
     expect(text).toContain('This account is over the 25 USDC cap, so Mamoru has not started.')
     expect(text).toContain('It holds 26.92 USDC. Nothing was moved. Withdraw at least 1.92 USDC to an address you control, then start Mamoru.')
     expect(text).toContain('Withdraw 1.92 USDC')
@@ -186,7 +193,7 @@ describe('deposit cap', () => {
   })
   // otto/mamoru#469 (spec section 5): the limit is an engine note inside Working capital, never a card above the panels.
   test('the over-cap notice sits inside Working capital, under its status line', async () => {
-    const { html } = await renderRoute('/', fixtureSession, overFunding, { ops: [refused] })
+    const { html } = await renderHome(fixtureSession, overFunding, { ops: [refused] })
     const working = html.slice(html.indexOf('data-testid="working"'))
     expect(working).toContain('data-testid="over-cap"')
     expect(html.slice(0, html.indexOf('data-testid="working"'))).not.toContain('data-testid="over-cap"')
@@ -195,7 +202,7 @@ describe('deposit cap', () => {
   test('an operator that does not report overCap yet: the SPA derives it from the balance and the cap', async () => {
     const { overCap: _, ...old } = overFunding
     expect(overCapOf(old)).toEqual(over)
-    expect((await renderRoute('/', fixtureSession, old)).text).toContain('Withdraw 1.92 USDC')
+    expect((await renderHome(fixtureSession, old)).text).toContain('Withdraw 1.92 USDC')
     expect(overCapOf({ ...old, active: true })).toBeNull()
   })
   test('at the cap or under it nothing changes: one Start button', async () => {
@@ -211,7 +218,7 @@ describe('deposit cap', () => {
   test('stopped while the cap notice still reads over: the restart is still offered, not swallowed by it', async () => {
     const started: OpView = { opId: 'own-1-activate', kind: 'activate', state: 'confirmed', updatedAt: '2026-10-01T10:00:00Z' }
     const stoppedOver: FundingView = { ...fixtureFunding, active: false, usdc: '26920000', cbbtc: '0', positions: [] }
-    const { html } = await renderRoute('/', fixtureSession, stoppedOver, { ops: [started] })
+    const { html } = await renderHome(fixtureSession, stoppedOver, { ops: [started] })
     expect(html).toContain('data-testid="over-cap"')
     expect(html).toContain('>Start allocation</button>')
   })
@@ -221,14 +228,14 @@ describe('deposit cap', () => {
   })
   test('over the cap wins over an armed activation: the notice and the withdraw show while the start is still armed', async () => {
     const armedOp: OpView = { opId: 'own-1-activate', kind: 'activate', state: 'proposed', code: 'ARMED', updatedAt: '2026-10-01T10:00:00Z' }
-    const { text, html } = await renderRoute('/', fixtureSession, overFunding, { ops: [armedOp] })
+    const { text, html } = await renderHome(fixtureSession, overFunding, { ops: [armedOp] })
     expect(html).toContain('data-testid="over-cap"')
     expect(text).toContain('Withdraw 1.92 USDC')
     expect(html).not.toContain('data-testid="start"')
     // After the withdraw the operator fails the armed start as superseded: no notice, no stale line, a fresh Start.
     const superseded: OpView = { ...armedOp, state: 'failed', code: 'ARMED_SUPERSEDED' }
     const sent: OpView = { opId: 'own-2-transfer', kind: 'transfer', state: 'confirmed', amountUsdc: '1920000', updatedAt: '2026-10-01T10:05:00Z' }
-    const after = await renderRoute('/', fixtureSession, { ...overFunding, usdc: '25000000', deployed: true, overCap: null }, { ops: [superseded, sent] })
+    const after = await renderHome(fixtureSession, { ...overFunding, usdc: '25000000', deployed: true, overCap: null }, { ops: [superseded, sent] })
     expect(after.html).toContain('data-testid="start"')
     expect(after.html).not.toContain('data-testid="over-cap"')
     expect(after.text).toContain('Mamoru is not running on this money yet.')
@@ -236,14 +243,14 @@ describe('deposit cap', () => {
   })
   test('under the 1 USDC the relayer deploys for: the account says why nothing started', async () => {
     const small: FundingView = { ...fixtureFunding, usdc: '500000', active: false, deployed: false, overCap: null, deployMinUsdc: '1000000' }
-    const { text, html } = await renderRoute('/', fixtureSession, small)
+    const { text, html } = await renderHome(fixtureSession, small)
     expect(html).toContain('data-testid="below-minimum"')
     expect(text).toContain('Mamoru starts from 1 USDC. This account holds 0.50 USDC, so it has not started. Add at least 0.50 USDC more.')
     // otto/mamoru#135: the top-up that clears this is a deposit the poll can be behind: Start stays offered, and
     // its prepare reads the chain and refuses below the minimum (BELOW_DEPLOY_MINIMUM) if it still is.
     expect(html).toContain('data-testid="start"')
-    expect((await renderRoute('/', fixtureSession, { ...small, usdc: '1000000' })).html).toContain('data-testid="start"')
-    expect((await renderRoute('/', fixtureSession, { ...small, deployed: true })).html).toContain('data-testid="start"')
+    expect((await renderHome(fixtureSession, { ...small, usdc: '1000000' })).html).toContain('data-testid="start"')
+    expect((await renderHome(fixtureSession, { ...small, deployed: true })).html).toContain('data-testid="start"')
   })
   test('Add capital over the cap: the arrival line says why nothing started and stays', async () => {
     const { text } = await renderRoute('/add', fixtureSession, overFunding)
@@ -792,7 +799,7 @@ describe('funds by token and what Mamoru is doing', () => {
   })
 
   test('Home says the money is being placed; the idle note counts every token in USDC (otto/mamoru#486: no per-token list)', async () => {
-    const { text, html } = await renderRoute('/', fixtureSession, midEntry)
+    const { text, html } = await renderHome(fixtureSession, midEntry)
     expect(text).toContain('Total value 5.00 USDC')
     // otto/mamoru#486: one idle note, every token counted in its USDC value; the status line says it is being placed.
     expect(text).toContain('Putting 3.74 USDC to work.')
@@ -891,7 +898,7 @@ describe('funds by token and what Mamoru is doing', () => {
   })
 
   test('an account with nothing in progress keeps the plain label', async () => {
-    const { text } = await renderRoute('/', fixtureSession, { ...midEntry, engine: { placing: false, nextReviewAt: null } })
+    const { text } = await renderHome(fixtureSession, { ...midEntry, engine: { placing: false, nextReviewAt: null } })
     expect(text).toContain('Idle 5.00 USDC waits for the next move.')
     expect(text).not.toContain('Putting')
   })
@@ -931,13 +938,13 @@ describe('live balance down', () => {
     expect(html).toContain('Save recovery kit')
   })
   test('never loaded and no snapshot: the error says the money stays on-chain', async () => {
-    const { text, html } = await renderRoute('/', fixtureSession, undefined, { fundingDown: true })
+    const { text, html } = await renderHome(fixtureSession, undefined, { fundingDown: true })
     expect(text).toContain('Could not load your balance. Your money stays in your account on-chain.')
     // Review round 4: Add is off too, past reading or not; its dialog needs the live read.
     expect(html).toMatch(/<button type="button" class="tr-btn dark" disabled/)
   })
   test('the poll succeeds again: live, no past marking, no notice', async () => {
-    const { text, html } = await renderRoute('/', fixtureSession, funded, { lastBalance })
+    const { text, html } = await renderHome(fixtureSession, funded, { lastBalance })
     expect(text).not.toContain('Last reading')
     expect(text).not.toContain('cannot read your account')
     expect(html).not.toContain('tr-tv past')

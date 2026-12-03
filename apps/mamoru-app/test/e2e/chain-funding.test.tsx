@@ -30,7 +30,7 @@ const fromChain: FundingView = {
 }
 const idleOnly: FundingView = { ...fromChain, positions: [], chainRead: { positions: 'unknown', listedAt: null } }
 
-async function home(funding: FundingView) {
+async function tab(path: string, funding: FundingView) {
   const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
   qc.setQueryData(queryKeys.config, fixtureConfig)
   qc.setQueryData(queryKeys.session, fixtureSession)
@@ -38,7 +38,7 @@ async function home(funding: FundingView) {
   qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), funding)
   // the earlier tabs saw a stopped account with history: a chain read must not offer a restart from that
   qc.setQueryData(queryKeys.ops(FIXTURE_ACCOUNT_KEY), { ops: [{ opId: 'o1', kind: 'activate', state: 'confirmed', updatedAt: listedAt }] })
-  const router = buildRouter(createMemoryHistory({ initialEntries: ['/'] }))
+  const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
   await router.load()
   return render(
     <ApiContext.Provider value={fixtureClient}>
@@ -47,6 +47,12 @@ async function home(funding: FundingView) {
       </QueryClientProvider>
     </ApiContext.Provider>,
   )
+}
+
+/** otto/mamoru#510: Home's content over its tabs, Portfolio, Positions and History, one after the other. */
+async function home(funding: FundingView) {
+  const tabs = await Promise.all(['/', '/positions', '/history'].map((path) => tab(path, funding)))
+  return { html: tabs.map((t) => t.html).join('\n'), text: tabs.map((t) => t.text).join(' ') }
 }
 
 describe('Home on a balance read from chain', () => {

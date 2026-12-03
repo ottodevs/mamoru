@@ -2,14 +2,21 @@ import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
 import { useSession } from '../api/queries.ts'
 import { TopNav } from '../components/nav.tsx'
+import { useTab, type Tab } from '../components/tabs.tsx'
 import { ChainProvider } from '../lib/chain.tsx'
 import { knownCredentials } from '../lib/signin.ts'
 import { HomeView } from './home.tsx'
 import { Onboarding } from './onboarding.tsx'
 import { SignIn } from './signin.tsx'
+import { StatsPage } from './stats.tsx'
 
-/** app.mamoru.lol: Home when this device has a session with an account; otherwise the three cards, or the sign-in card for a returning owner. */
-export function IndexPage() {
+/**
+ * The tabs' layout (otto/mamoru#510): one instance across Portfolio, Positions, History and Stats. With a session that has
+ * an account, Home on the tab the path names; without one, /stats is the public Stats and every other tab the three
+ * cards, or the sign-in card for a returning owner.
+ */
+export function AppShell() {
+  const tab: Tab = useTab() ?? 'portfolio'
   const session = useSession()
   const navigate = useNavigate()
   const accountKey = session.data?.accountKey
@@ -36,14 +43,17 @@ export function IndexPage() {
     had.current = true
     return (
       <ChainProvider chainId={sleeve?.chainId}>
-        <HomeView key={accountKey} accountKey={accountKey} />
+        <HomeView key={accountKey} accountKey={accountKey} tab={tab} />
       </ChainProvider>
     )
   }
+  // Stats is public: while the session is read, or without an account, it shows every account added up.
+  if (tab === 'stats') return <StatsPage />
   const signedIn = () => {
     setBoarding(false)
     setChoice(null)
-    void navigate({ to: '/', search: {}, replace: true })
+    // A deep link (/positions, /history) stays where it was; "/" drops ?signin.
+    if (tab === 'portfolio') void navigate({ to: '/', search: {}, replace: true })
   }
   return (
     <main className="page">

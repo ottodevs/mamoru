@@ -1,0 +1,156 @@
+// otto/mamoru#510 (prototype v24/v24b, approved 3 Dec): the signed-in app is four tabs, PORTFOLIO · POSITIONS · HISTORY ·
+// STATS, one URL each. Every tab has the same frame: recovery-kit band, NEEDS YOUR SIGNATURE band, a header (title, one
+// line, ADD CAPITAL · WITHDRAW at the same place) and the footer; on a phone the tabs are a fixed bar at the bottom.
+import { Link, useRouterState } from '@tanstack/react-router'
+import type { ReactNode } from 'react'
+import { TopActions } from './top-row.tsx'
+import '../tabs.css'
+
+export type Tab = 'portfolio' | 'positions' | 'history' | 'stats'
+
+export const TAB_PATH = { portfolio: '/', positions: '/positions', history: '/history', stats: '/stats' } as const satisfies Record<Tab, string>
+
+export const tabCopy: Record<Tab, { label: string; title: string; sub: string }> = {
+  portfolio: { label: 'Portfolio', title: 'Portfolio', sub: 'Your money with Mamoru' },
+  positions: { label: 'Positions', title: 'Positions', sub: 'Where your money is working right now.' },
+  history: { label: 'History', title: 'History', sub: 'Everything Mamoru did with your money.' },
+  stats: { label: 'Stats', title: 'Stats', sub: 'Every Mamoru account, added up.' },
+}
+
+/** What a dot next to a tab says to a screen reader. */
+export const dotCopy = { positions: 'money moving', history: 'new' }
+
+/** The tab a path opens; null for a page that is not a tab (footer pages, /add, /lab). */
+export function tabOf(path: string): Tab | null {
+  const p = path.replace(/\/+$/, '') || '/'
+  if (p === '/' || p === '/portfolio') return 'portfolio'
+  if (p === '/positions') return 'positions'
+  if (p === '/history') return 'history'
+  if (p === '/stats') return 'stats'
+  return null
+}
+
+export function useTab(): Tab | null {
+  return tabOf(useRouterState({ select: (s) => s.location.pathname }))
+}
+
+export type TabDots = Partial<Record<'positions' | 'history', boolean>>
+
+/** Signed in: the four tabs. Signed out: Portfolio (the sign-in) and the public Stats. */
+export function tabsFor(signedIn: boolean): Tab[] {
+  return signedIn ? ['portfolio', 'positions', 'history', 'stats'] : ['portfolio', 'stats']
+}
+
+function Dot({ tab }: { tab: 'positions' | 'history' }) {
+  return (
+    <i className="tab-dot" data-testid={`dot-${tab}`}>
+      <span className="sr-only">, {dotCopy[tab]}</span>
+    </i>
+  )
+}
+
+const ICON: Record<Tab, string> = {
+  portfolio: 'M3 20h18M5 16l4-5 4 3 6-8',
+  positions: 'M12 3 3 8l9 5 9-5-9-5zM3 13l9 5 9-5M3 17.5l9 5 9-5',
+  history: 'M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z',
+  stats: 'M5 20V11M10 20V5M15 20v-7M20 20V8',
+}
+
+/** The tabs as text links in the top bar (desktop). */
+export function MainTabs({ tabs, dots = {} }: { tabs: Tab[]; dots?: TabDots }) {
+  const here = useTab()
+  return (
+    <nav className="main-tabs" aria-label="Main">
+      {tabs.map((t) => (
+        <Link key={t} to={TAB_PATH[t]} aria-current={here === t ? 'page' : undefined} data-tab={t}>
+          {tabCopy[t].label}
+          {(t === 'positions' || t === 'history') && dots[t] ? <Dot tab={t} /> : null}
+        </Link>
+      ))}
+    </nav>
+  )
+}
+
+/** The same tabs as a fixed bar at the bottom of a phone screen: icon and label. */
+export function BottomBar({ tabs, dots = {} }: { tabs: Tab[]; dots?: TabDots }) {
+  const here = useTab()
+  return (
+    <nav className="tab-bar" aria-label="Main" data-testid="tab-bar">
+      {tabs.map((t) => (
+        <Link key={t} to={TAB_PATH[t]} aria-current={here === t ? 'page' : undefined} data-tab={t}>
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+            <path d={ICON[t]} />
+          </svg>
+          <span>{tabCopy[t].label}</span>
+          {(t === 'positions' || t === 'history') && dots[t] ? <Dot tab={t} /> : null}
+        </Link>
+      ))}
+    </nav>
+  )
+}
+
+/**
+ * The header of a tab: its title and line on the left, ADD CAPITAL · WITHDRAW on the right (under it on a phone). The row
+ * keeps one height on every tab, actions or not, so switching tabs moves nothing.
+ */
+export function TabHead({ tab, actions = null }: { tab: Tab; actions?: { onAdd: () => void; onWithdraw: () => void; addOff: boolean; withdrawOff: boolean } | null }) {
+  return (
+    <header className="tab-head" data-testid="tab-head" data-tab={tab}>
+      <div className="tab-title">
+        <h1>{tabCopy[tab].title}</h1>
+        <p>{tabCopy[tab].sub}</p>
+      </div>
+      {actions ? <TopActions {...actions} /> : null}
+    </header>
+  )
+}
+
+/** Portfolio's one engine line: the pulsing dot, what Mamoru is doing, and the way to Positions. */
+export function EngineLine({ line }: { line: ReactNode }) {
+  return (
+    <div className="pf-pulse" data-testid="engine-line" role="status">
+      <span className="pf-pulse-line">
+        <span className="pf-pulse-dot" aria-hidden="true" />
+        <span>{line}</span>
+      </span>
+      <Link to={TAB_PATH.positions} className="pf-pulse-go">
+        {tabCopy.positions.label} →
+      </Link>
+    </div>
+  )
+}
+
+type SeenStore = Pick<Storage, 'getItem' | 'setItem'>
+const seenKey = (accountKey: string) => `mamoru:history-seen:${accountKey}`
+function local(): SeenStore | null {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage
+  } catch {
+    return null
+  }
+}
+
+/** When this viewer last opened History for this account (the newest row it showed then); null when never, or no storage. */
+export function readHistorySeen(accountKey: string, store: () => SeenStore | null = local): string | null {
+  try {
+    return store()?.getItem(seenKey(accountKey)) ?? null
+  } catch {
+    return null
+  }
+}
+
+export function writeHistorySeen(accountKey: string, at: string, store: () => SeenStore | null = local): void {
+  try {
+    store()?.setItem(seenKey(accountKey), at)
+  } catch {
+    // Private window or blocked storage: the dot then lasts this page only.
+  }
+}
+
+/** HISTORY's dot: a row newer than the last visit. Never visited (no record): no dot; the first read is the baseline. */
+export function historyDot(latestAt: string | null, seenAt: string | null): boolean {
+  if (!latestAt || !seenAt) return false
+  const a = Date.parse(latestAt)
+  const b = Date.parse(seenAt)
+  return Number.isFinite(a) && Number.isFinite(b) && a > b
+}

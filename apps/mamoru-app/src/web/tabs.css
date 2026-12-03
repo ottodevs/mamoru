@@ -1,0 +1,77 @@
+/* otto/mamoru#510 (prototype v24/v24b): the four tabs. Sizes from the prototype, colours from the app's tokens. Own block:
+   tab-, pf-pulse, hist-tools/chips/dl/foot/count and wc-idle-l1/l2 are styled here only. */
+
+/* The dot next to POSITIONS (money moving) and HISTORY (new since the last visit). */
+.main-tabs a { position: relative; }
+.tab-dot { position: absolute; top: .2rem; right: -.7rem; width: 7px; height: 7px; border-radius: 50%; background: var(--color-emerald); font-style: normal; }
+
+/* Phone: the tabs leave the top bar for a fixed bar at the bottom (icon + label); the top bar keeps the mark and LOG OUT. */
+.tab-bar { display: none; }
+@media (max-width: 759px) {
+  .top-nav .main-tabs { display: none; }
+  .top-nav .brand span { display: none; }
+  .tab-bar { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; background: var(--color-paper); border-top: 1px solid #c9c1af; padding: 6px 4px calc(6px + env(safe-area-inset-bottom)); }
+  .tab-bar a { flex: 1; position: relative; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 4px 0; font-family: var(--font-mono); font-size: 10px; letter-spacing: .08em; text-decoration: none; color: var(--color-stone); -webkit-tap-highlight-color: transparent; }
+  .tab-bar a[aria-current="page"] { color: var(--color-ink); }
+  .tab-bar a[aria-current="page"]::after { content: ''; position: absolute; top: -7px; left: 30%; right: 30%; height: 2px; background: var(--color-emerald); }
+  .tab-bar a:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: -2px; }
+  .tab-bar .tab-dot { top: 2px; right: calc(50% - 18px); }
+  /* The footer stays above the bar. */
+  .page:has(> .tab-bar) { padding-bottom: calc(5.5rem + env(safe-area-inset-bottom)); }
+}
+
+/* The header of every tab: title and line on the left, the actions at the right. One height on every tab, actions or not. */
+.tab-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 24px; margin: 20px 0 0; }
+.tab-title h1 { margin: 0; font-family: var(--font-serif); font-weight: 400; font-size: 44px; line-height: 1.1; letter-spacing: -.01em; }
+.tab-title p { margin: 6px 0 0; font-family: var(--font-mono); font-size: 14px; color: var(--color-muted); }
+.tab-head .tr-acts { margin: 0; }
+@media (max-width: 759px) {
+  .tab-head { flex-direction: column; align-items: stretch; gap: 18px; margin-top: 8px; }
+  .tab-head + .panel-v2 { margin-top: 24px; }
+  .tab-title h1 { font-size: 32px; }
+  .tab-title p { font-size: 13px; }
+  .tab-head .tr-acts { margin: 0; }
+}
+
+/* Positions and History: the panel is the tab's content, right under the header: no rule above it. */
+.tab-head + .panel-v2 { margin-top: 28px; padding-top: 0; border-top: 0; }
+
+/* Portfolio: the one engine line under the chart, the pulsing dot and the way to Positions. */
+.pf-pulse { display: flex; align-items: center; gap: 14px; margin: 8px 0 0; padding: 14px 18px; border: 1px solid var(--color-wash); font-family: var(--font-mono); font-size: 14px; color: var(--color-muted); }
+.pf-pulse-line { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.pf-pulse-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--color-emerald); box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-emerald) 15%, transparent); animation: progress-pulse 1.6s ease-in-out infinite; }
+.pf-pulse-go { margin-left: auto; flex: none; white-space: nowrap; font-size: 13px; letter-spacing: .12em; color: var(--color-ink); text-decoration: none; border-bottom: 1px solid var(--color-ink); }
+.pf-pulse-go:hover { color: var(--color-emerald); border-bottom-color: var(--color-emerald); }
+.pf-pulse-go:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) { .pf-pulse-dot { animation: none; } }
+@media (max-width: 759px) {
+  .pf-pulse { flex-wrap: wrap; gap: 8px; font-size: 12px; align-items: flex-start; }
+  .pf-pulse-line { align-items: flex-start; }
+  .pf-pulse-dot { margin-top: 3px; }
+  .pf-pulse-go { margin-left: 20px; }
+}
+
+/* Positions: idle under the table, at most two lines: the fact in ink, the explanation smaller in stone. */
+.wc-idle-l1 { margin: 0; color: var(--color-ink); }
+.wc-idle-l1 .info { margin-left: .25rem; vertical-align: middle; }
+.wc-idle-l2 { margin: .25rem 0 0; font-size: .6875rem; color: var(--color-stone); }
+
+/* History: the bucket filters and ↓ DOWNLOAD over the whole history, then SHOW OLDER ↓ and "Showing N of M". */
+.hist-tools { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-top: 8px; }
+.hist-chips { display: flex; flex-wrap: wrap; gap: 10px; }
+.hist-chips button { all: unset; cursor: pointer; padding: 6px 14px; border: 1px solid #c9c1af; border-radius: 999px; font-family: var(--font-mono); font-size: 12px; letter-spacing: .12em; text-transform: uppercase; color: var(--color-muted); }
+.hist-chips button.on { background: var(--color-ink); border-color: var(--color-ink); color: var(--color-paper); }
+.hist-chips button:not(.on):hover { border-color: var(--color-ink); color: var(--color-ink); }
+.hist-dl { all: unset; cursor: pointer; flex: none; display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 13px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-ink); }
+.hist-dl:hover:not(:disabled) { text-decoration: underline; }
+.hist-dl:disabled { opacity: .45; cursor: not-allowed; }
+.hist-chips button:focus-visible, .hist-dl:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
+.history-panel .hist-foot { margin-top: 16px; }
+.history-panel .hist-foot .hist-more { all: unset; cursor: pointer; display: inline-block; font-family: var(--font-mono); font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-stone); }
+.history-panel .hist-foot .hist-more:hover { color: var(--color-ink); }
+.hist-count { margin: 6px 0 0; font-family: var(--font-mono); font-size: 12px; color: var(--color-stone); }
+@media (max-width: 759px) {
+  .hist-tools { flex-direction: column; align-items: flex-start; gap: 12px; }
+  .hist-chips { gap: 6px; }
+  .hist-chips button { padding: 4px 10px; font-size: 11px; }
+}

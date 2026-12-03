@@ -69,10 +69,18 @@ describe('Working capital v2 (v23)', () => {
     const { text } = render(<Working f={w} s={s} pools={V23_POOLS.slice(0, 2)} />)
     expect(text).toContain('Not measured yet on this network.')
   })
-  test('the toggle reads HIDE − / SHOW +', () => {
+  test('otto/mamoru#510: Working capital is the Positions tab, always open: no HIDE / SHOW toggle', () => {
     const { w, s } = v23()
     const { html } = render(<Working f={w} s={s} />)
-    expect(html).toContain('<span class="panel-toggle" aria-hidden="true">Hide −</span>')
+    expect(html).toContain('data-open="true"')
+    expect(html).not.toContain('panel-toggle')
+    expect(html).not.toContain('aria-expanded')
+  })
+  test('otto/mamoru#510: idle under the table in two lines, the fact then the gas-reserve explanation', () => {
+    const { w, s } = v23()
+    const { html } = render(<Working f={w} s={s} monad />)
+    expect(html).toMatch(/<p class="wc-idle-l1">Idle 2\.40 USDC waits for the next move\.<\/p><p class="wc-idle-l2">Not a gas reserve: on Monad your account keeps 2 MON apart for gas, and Mamoru refills it\.<\/p>/)
+    expect(render(<Working f={w} s={s} />).html).not.toContain('wc-idle-l2')
   })
   test('the APR column: 30D is the owner\'s own (or the pool\'s in the first 30 days), 24H the pool\'s last day', () => {
     const earn = { pool: 'p', earnedUsd: 1, aprPct: 21.4 }
