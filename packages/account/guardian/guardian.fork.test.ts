@@ -36,6 +36,8 @@ import {
   guardianSetupCalls,
   handoverTx,
   finalizeWithHandoverCall,
+  handoverCall,
+  nextRecoveryStep,
   RECOVERY_MODULE,
   RECOVERY_MODULE_CODEHASH,
   planGuardian,
@@ -260,6 +262,40 @@ for (const chain of CHAINS) {
         const before = await pc.getBalance({ address: safe })
         await exec(safe, oldTry, signSafeTxWithPasskey(newPasskey, safe, chainId, oldTry))
         expect(await pc.getBalance({ address: safe })).toBe(before - 1n)
+
+        // finalizeRecovery is permissionless: a third party finalizes alone. The relayer reads the Safe, sees the recovery
+        // owner as owner and sends the pre-signed hand-over alone in the next transaction.
+        const lone = recoveryOwner
+        const third = await (async () => {
+          const g3 = safeOf(await read(safe))
+          const p = { chainId, safe, newOwners: [lone.address], nonce: g3.recoveryNonce, registry: reg }
+          const c = recoveryRequestCall({ ...p, guardian: file.address, signature: await signRecoveryRequest(file, p), guardians: g3.guardians })
+          const r = await send(c.to, c.data)
+          return (await pc.getBlock({ blockNumber: r.blockNumber })).timestamp
+        })()
+        const p3key = new SoftwarePasskey('0x3f3e3d3c3b3a393837363534333231302f2e2d2c2b2a29282726252423222120')
+        const pk3 = webAuthnSigner(p3key.x, p3key.y, reg)
+        const hand3 = handoverTx(safe, lone.address, pk3, await nonceOf(safe), reg)
+        const sig3 = await signSafeTx(lone, safe, chainId, hand3)
+        while ((await now()) < third + RECOVERY_PERIOD_SECONDS) await warp(30n)
+        expect(nextRecoveryStep(safeOf(await read(safe)), hand3, lone.address, await now()).kind).toBe('finalize-with-handover')
+        const f3 = finalizeRecoveryCall(safe, reg)
+        await pc.request({ method: 'anvil_setBalance', params: [file.address, '0xDE0B6B3A7640000'] } as never)
+        const h = await createWalletClient({ transport: http((pc.transport as unknown as { url: string }).url), account: privateKeyToAccount(FILE_KEY) }).sendTransaction({ to: f3.to, data: f3.data, chain: null })
+        await pc.waitForTransactionReceipt({ hash: h })
+        g = safeOf(await read(safe))
+        expect(g.owners).toEqual([lone.address])
+        expect(nextRecoveryStep(g, hand3, lone.address, await now()).kind).toBe('handover')
+        const hc = handoverCall(safe, hand3, sig3)
+        expect((await send(hc.to, hc.data)).status).toBe('success')
+        g = safeOf(await read(safe))
+        expect(g.owners).toEqual([SIGNER])
+        expect(nextRecoveryStep(g, hand3, lone.address, await now()).kind).toBe('none')
+        const p3 = new SoftwarePasskey('0x3f3e3d3c3b3a393837363534333231302f2e2d2c2b2a29282726252423222120')
+        const t3: SafeTx = { to: relayer, value: 1n, data: '0x', operation: 0, nonce: await nonceOf(safe) }
+        await exec(safe, t3, signSafeTxWithPasskey(p3, safe, chainId, t3))
+        expect(guardianMethods(g, [lone.address])).toEqual({ signing: 1, recovery: 1, ok: true })
+
       },
       LONG,
     )

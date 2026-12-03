@@ -18,7 +18,8 @@
 //   new owner cannot be a passkey on the shared signer directly. Here it is an EOA derived from the recovery file's key
 //   (`deriveRecoveryOwner`), which signs, with the request, one hand-over Safe transaction (`handoverTx`) that
 //   configures the new passkey on the shared signer, adds it and removes itself. The relayer sends finalize and that
-//   hand-over in one transaction (`finalizeWithHandoverCall`). The guardian stays a guardian through all of it.
+//   hand-over in one transaction (`finalizeWithHandoverCall`); finalize is permissionless, so a lone finalize by someone
+//   else is followed by the hand-over alone (`nextRecoveryStep`). The guardian stays a guardian through all of it.
 //
 // Recovery is per chain: each deployed Safe has its own guardians, nonce and request, so each needs its own signature,
 // its own wait and its own finalize. Pure builders and reads; nothing here signs with a passkey or sends anything.
@@ -359,8 +360,10 @@ export function checkPasskey(p: WebAuthnSigner): void {
  *   1. delegatecall SafeWebAuthnSharedSigner.configure(new passkey) (the Safe's own storage),
  *   2. call Safe.addOwnerWithThreshold(sharedSigner, 1)      -> owners [sharedSigner, recoveryOwner],
  *   3. call Safe.removeOwner(sharedSigner, recoveryOwner, 1) -> owners [sharedSigner].
- * Module transactions do not move the Safe nonce, so `nonce` is the Safe nonce when the request is made. Sent together
- * with finalize in one transaction (`finalizeWithHandoverCall`), no block ever has the recovery owner as an owner.
+ * Module transactions do not move the Safe nonce, so `nonce` is the Safe nonce when the request is made. The relayer
+ * sends it together with finalize (`finalizeWithHandoverCall`). `finalizeRecovery` is permissionless, though: if someone
+ * else finalizes alone, the recovery owner is the only owner until the relayer sends this hand-over alone
+ * (`nextRecoveryStep` says which), and whoever holds the recovery file can sign with it meanwhile.
  */
 export function handoverTx(safe: Address, recoveryOwner: Address, passkey: WebAuthnSigner, nonce: bigint, registry: Registry = baseRegistry): SafeTx {
   checkPasskey(passkey)
@@ -394,7 +397,7 @@ const multicall3Abi = parseAbi(['struct Call3 { address target; bool allowFailur
 /**
  * The relayer's one transaction after the wait: Multicall3.aggregate3 with `finalizeRecovery(safe)` then
  * `safe.execTransaction(handover, recoveryOwnerSignature)`, neither allowed to fail. Both land in the same transaction
- * or neither does, so the recovery owner is never the Safe's only owner in any block. The hand-over has no refund
+ * or neither does: when the relayer finalizes, the recovery owner is never an owner at the end of any block. The hand-over has no refund
  * (safeTxGas = gasPrice = 0), so a failing inner call reverts execTransaction (GS013) and with it the finalize.
  */
 export function finalizeWithHandoverCall(safe: Address, handover: SafeTx, recoveryOwnerSignature: Hex, registry: Registry = baseRegistry): { to: Address; data: Hex } {
@@ -413,6 +416,40 @@ export function finalizeWithHandoverCall(safe: Address, handover: SafeTx, recove
       ],
     }),
   }
+}
+
+/** The hand-over alone, for a Safe someone else already finalized (`nextRecoveryStep` = `handover`). Anyone sends it. */
+export function handoverCall(safe: Address, handover: SafeTx, recoveryOwnerSignature: Hex): { to: Address; data: Hex } {
+  if (handover.refund !== undefined || handover.value !== 0n) throw new GuardianError('BAD_OWNERS', 'The hand-over must carry no value and no refund.')
+  return { to: getAddress(safe), data: execTransactionData(handover, recoveryOwnerSignature) }
+}
+
+export type RecoveryNext =
+  /** No request and the recovery owner is not an owner: nothing to send. */
+  | { kind: 'none' }
+  /** A request for this recovery owner, still in its wait. */
+  | { kind: 'wait'; executeAfter: bigint }
+  /** The wait is over: send `finalizeWithHandoverCall`. */
+  | { kind: 'finalize-with-handover' }
+  /** Someone finalized alone: the recovery owner is an owner now; send `handoverCall` at once. */
+  | { kind: 'handover' }
+  /** The Safe nonce moved since the hand-over was signed: it can never execute; the recovery file must sign it again. */
+  | { kind: 're-sign'; safeNonce: bigint }
+  /** The pending request is for other owners than this recovery: not ours to finalize (an owner should cancel it). */
+  | { kind: 'foreign-request'; newOwners: Address[] }
+
+/**
+ * What the relayer (operator) does next for one Safe, from a fresh read, the signed hand-over and `now` (seconds).
+ * Checked before every send, so a stale hand-over never takes a finalize with it and a lone finalize never waits.
+ */
+export function nextRecoveryStep(r: Extract<GuardianRead, { kind: 'safe' }>, handover: SafeTx, recoveryOwner: Address, now: bigint): RecoveryNext {
+  const fresh = handover.nonce === r.nonce
+  if (r.owners.some((o) => isAddressEqual(o, recoveryOwner))) return fresh ? { kind: 'handover' } : { kind: 're-sign', safeNonce: r.nonce }
+  const req = r.request
+  if (!req) return { kind: 'none' }
+  if (req.newOwners.length !== 1 || !isAddressEqual(req.newOwners[0]!, recoveryOwner)) return { kind: 'foreign-request', newOwners: req.newOwners }
+  if (now < req.executeAfter) return { kind: 'wait', executeAfter: req.executeAfter }
+  return fresh ? { kind: 'finalize-with-handover' } : { kind: 're-sign', safeNonce: r.nonce }
 }
 
 // ---- (d): the owner cancels ----------------------------------------------------------------------------------------------
