@@ -733,7 +733,7 @@ export function IdleNote({ s, monad = false }: { s: Split; monad?: boolean }) {
   return (
     <div className="wc-idle" data-testid="idle-note">
       <p className="wc-idle-l1">
-        <MaskText text={homeCopy.idleNote(usd(s.idle))} />
+        <MaskText text={homeCopy.idleNote(usd(s.idle))} amount={usd(s.idle)} />
         {homeCopy.idleWaits}
       </p>
       {monad ? <p className="wc-idle-l2">{homeCopy.idleMonad.trim()}</p> : null}

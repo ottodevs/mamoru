@@ -498,11 +498,11 @@ describe('GET /api/stats: a view another build stored (#518)', () => {
 // otto/mamoru#518 (prototype v26e): a withheld figure keeps its last published value, dated, instead of going blank.
 describe('GET /api/stats: the last published value of a withheld figure (#518, v26e)', () => {
   const OLD = '2026-11-05T12:38:00.000Z'
-  test('the row keeps the last value of each figure, carried from the row it replaces, whichever build wrote it', async () => {
+  test('the row keeps the last value of each figure, carried from a row of this build\'s shape', async () => {
     const db = platform(5)
-    // An older build's row (no shape, no last) that published the 30-day APR yesterday.
-    const older = { dataAsOf: OLD, snapshots: { apr30d: { value: 24.6, dataAsOf: OLD } }, distributions: {}, series: {} }
-    db.raw.exec(`INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, '${JSON.stringify(older)}', ${NOW.getTime() - 86_400_000})`)
+    // A row this build's shape stored yesterday, when the 30-day APR was published.
+    const earlier = { dataAsOf: OLD, snapshots: { apr30d: { value: 24.6, dataAsOf: OLD } }, distributions: {}, series: {}, shape: STATS_VIEW_SHAPE }
+    db.raw.exec(`INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, '${JSON.stringify(earlier)}', ${NOW.getTime() - 86_400_000})`)
     await refreshStatsView(db, NOW)
     const row = JSON.parse((db.raw.query('SELECT view_json FROM stats_view WHERE id = 1').get() as { view_json: string }).view_json) as StatsView
     expect(row.snapshots.apr30d).toBeUndefined()
@@ -513,6 +513,17 @@ describe('GET /api/stats: the last published value of a withheld figure (#518, v
     await refreshStatsView(db, new Date(NOW.getTime() + 600_000))
     const next = JSON.parse((db.raw.query('SELECT view_json FROM stats_view WHERE id = 1').get() as { view_json: string }).view_json) as StatsView
     expect(next.last?.apr30d).toEqual({ value: 24.6, dataAsOf: OLD })
+  })
+  test('review r6: a row of another shape (an older build) gives nothing to `last`, neither its figures nor its own `last`', async () => {
+    const db = platform(5)
+    // An older build published an APR this build withholds on purpose; another shape's `last` is not trusted either.
+    const older = { dataAsOf: OLD, snapshots: { apr30d: { value: 24.6, dataAsOf: OLD } }, last: { apr7d: { value: 30, dataAsOf: OLD } }, distributions: {}, series: {} }
+    db.raw.exec(`INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, '${JSON.stringify(older)}', ${NOW.getTime() - 86_400_000})`)
+    await refreshStatsView(db, NOW)
+    const row = JSON.parse((db.raw.query('SELECT view_json FROM stats_view WHERE id = 1').get() as { view_json: string }).view_json) as StatsView
+    expect(row.last?.apr30d).toBeUndefined()
+    expect(row.last?.apr7d).toBeUndefined()
+    expect(row.last?.totalDeposits).toEqual(row.snapshots.totalDeposits)
   })
   test('served: `last` names only the figures withheld now; a figure gone stale moves there with its time', async () => {
     const h = harness(() => NOW, { statsCache: () => null })

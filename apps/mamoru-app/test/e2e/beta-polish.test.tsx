@@ -79,6 +79,16 @@ describe('Privacy toggle and masked figures (#517, 7)', () => {
     expect(line.text).toBe('Moved 00.00 * " . $ % amount hidden USDC to Monad, 2 of 3')
     expect(line.html.match(/class="fig fig-m"/g)?.length).toBe(1)
   })
+  test('review r6: the amount a sentence was built with is masked even as a whole number', () => {
+    setAmountsHidden(true)
+    const { text, html } = render(<MaskText text="Compared with keeping 1,020 USDC idle." amount="1,020" />)
+    expect(text).not.toContain('1,020')
+    expect(text).toContain('Compared with keeping')
+    expect(text).toContain('USDC idle.')
+    expect(html.match(/class="fig fig-m"/g)?.length).toBe(1)
+    setAmountsHidden(false)
+    expect(render(<MaskText text="Compared with keeping 1,020 USDC idle." amount="1,020" />).text).toBe('Compared with keeping 1,020 USDC idle.')
+  })
   test('the toggle is one button beside TOTAL VALUE, HIDE then SHOW; the total itself is not a button', () => {
     const shown = render(<TopRow v={null} total="1,039.16" mamoruAprPct={null} />).html
     expect(shown).toMatch(/id="total-title">Total value<\/span><button type="button" class="tr-eye" aria-pressed="false"[^>]*data-testid="mask-toggle">.*<span class="t" aria-hidden="true">Hide<\/span>/)
