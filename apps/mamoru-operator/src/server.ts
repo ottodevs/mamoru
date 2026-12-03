@@ -108,7 +108,7 @@ async function buildMetricsPayload(op: Operator, rpcMetrics: RpcMetrics, gitSha:
       relayers: [...op.relayersSnapshot(), ...(bridgeOut?.relayers() ?? [])],
       // otto/mamoru#401: remote Safes waiting for their pool's depth (Monad side), and sleeves whose idle USDC is due home
       // with no signed way back (Base side, needs a renewal).
-      remote: { stuck: op.remoteStuck(), depthHeld: op.remoteDepthHeld(), returnBlocked: op.remoteReturnBlocked() },
+      remote: { stuck: op.remoteStuck(), depthHeld: op.remoteDepthHeld(), returnBlocked: op.remoteReturnBlocked(), ownerMoves: op.ownerMoves() },
     },
     rpc: {
       cumulative: rpc.cumulative,

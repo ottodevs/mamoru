@@ -1,16 +1,17 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { encodeFunctionData, getAddress, pad, parseAbi, parseAbiItem, parseEventLogs, TransactionNotFoundError, TransactionReceiptNotFoundError, toHex, zeroAddress, type Hex, type Log, type PublicClient, type TransactionReceipt } from 'viem'
+import { encodeFunctionData, getAddress, isAddressEqual, pad, parseAbi, parseAbiItem, parseEventLogs, TransactionNotFoundError, TransactionReceiptNotFoundError, toHex, zeroAddress, type Hex, type Log, type PublicClient, type TransactionReceipt } from 'viem'
 import type { UserOperation } from 'viem/account-abstraction'
 import type { AccountContext, Address, BridgeOutRoute, BridgeOutToSign, BridgeOutView, EthConvert, EthConvertToSign, MigrateV4Input, OwnerSignature } from '@mamoru/domain'
-import { address, baseRegistry, entryPointV07Abi, erc20Abi, ethereumRegistry } from '@mamoru/registry'
+import { address, baseRegistry, entryPointV07Abi, erc20Abi, ethereumRegistry, safeAbi } from '@mamoru/registry'
 import { a1ExpiresAt, buildA1CallData, buildMigrateV4, mamoruActionPolicyV4Abi, mamoruV4HelperAbi, smartSessionV4Abi, v4Children, type A1Intent } from '@mamoru/account/one-auth'
 import { GAS_CAPS_V2_BY_CHAIN, oneAuthV4Deployment } from '@mamoru/policy'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { chmodSync, closeSync, fsyncSync, openSync, writeSync } from 'node:fs'
 import { browserOwnerSignature, deployCall, encodeWebAuthnSignature, liveAccountFromContext, ownerSafeTx, readSafeNonce, safeContractSignature, safeTxHashOf, verifyOwnerSignature, type LiveAccount } from '@mamoru/account/live'
 import { execTransactionData, type SafeTx } from '@mamoru/account/safe'
+import { ownerAddsFor } from '@mamoru/account/backup-owner'
 import { draftUserOp, handleOpsData, sessionNonceKey, signSessionUserOp, userOpHash } from '@mamoru/account/sessions'
 import { maxGasCostWei, OWNER_NONCE_KEY, ownerUserOp, ownerUserOpSignature, safeOpHash, userOpLogs, type PaymasterFields, type UserOpGas } from '@mamoru/account/userop'
 import { attestationValid, burnMatches, CCTP_DOMAIN_BASE, CCTP_DOMAIN_ETHEREUM, cctpAttestation, cctpCalls, cctpMessageKey, FINALITY_FAST, FINALITY_STANDARD, cctpFees, cctpMaxFee, decodeCctpMessage, FAST_FILL_SEC, MESSAGE_TRANSMITTER_V2, messageTransmitterV2Abi, mintIsFor, receiveMessageData, STANDARD_FILL_SEC, type Burn } from './cctp.ts'
@@ -181,10 +182,13 @@ export function convertMinOut(amountIn: bigint, quoted: bigint, oracle: { answer
 }
 
 /** Every line the owner signs to set up the sibling (#309, #41: the plain words of what the Safe tx does). */
-export function siblingStepLines(p: { capUsd: bigint; eth: bigint; usdc: bigint }): string[] {
+export function siblingStepLines(p: { capUsd: bigint; eth: bigint; usdc: bigint; addOwners?: readonly Address[] }): string[] {
   const usd = (raw: bigint) => `${(raw / 1_000_000n).toLocaleString('en-US')}`
   const held = [p.eth > 0n ? `${eth(p.eth)} ETH` : '', p.usdc > 0n ? `${usdc(p.usdc)} USDC` : ''].filter(Boolean).join(' and ')
+  // otto/mamoru#508: the owners it adds, named (they are already owners of the Safe on Base).
+  const adds = p.addOwners?.length ? [`Adds ${p.addOwners.join(', ')} as ${p.addOwners.length === 1 ? 'an owner' : 'owners'} of your Safe on Ethereum, as on your Safe on Base, so both have the same owners in the same order. Your passkey still signs alone`] : []
   return [
+    ...adds,
     `Lets Mamoru move what your Safe on Ethereum holds (${held || 'nothing yet'}) to your own Safe on Base, the same address, with no further signature`,
     'Mamoru may only turn ETH into USDC there (Uniswap, under the same price limits as on Base) and send the USDC to your Safe on Base. It can send it nowhere else',
     `At most ${usd(p.capUsd)} USDC of value a day, and nothing leaves until the contract has checked on chain that your Safe on Base is ready`,
@@ -404,7 +408,7 @@ export type SiblingLeg = {
   cancelTx?: Hex
 }
 
-type PreparedSibling = { prepareId: string; accountKey: string; live: LiveAccount; tx: SafeTx; safeTxHash: Hex; permissionId: Hex; sessionKey: Address; capUsdc: bigint; deployed: boolean; expires: number }
+type PreparedSibling = { prepareId: string; accountKey: string; live: LiveAccount; tx: SafeTx; safeTxHash: Hex; permissionId: Hex; sessionKey: Address; capUsdc: bigint; deployed: boolean; expires: number; addOwners: Address[] }
 
 /** What the owner signs for the sibling: the Safe tx, the plain lines, and the builder's input (the Worker rebuilds it). */
 export type SiblingToSign = { safe: Address; chainId: number; safeTxHash: Hex; summary: string[]; expiresAt: string; prepareId: string; built: { input: MigrateV4Input; safeTxHash: Hex } }
@@ -1470,11 +1474,24 @@ export class BridgeOut {
   /** The account's C on Base (USD units), set by boot from the operator (the same C a Base V4 home signs). Null: unknown. */
   siblingCapUsd: (ctx: AccountContext) => bigint | null = () => null
   /**
-   * otto/mamoru#507: whether the home's owners on Base are no longer the ones it was created with (a backup owner was
-   * added); null when that cannot be read. Set at boot (Operator.ownersChanged). A sibling is created with the home's
-   * original owners and bridges home only while its owners hash is the home's, so it is not set up after such a change.
+   * otto/mamoru#508: the home's owners on Base now, in `getOwners` order; null when they cannot be read. Set at boot
+   * (Operator.homeOwnersOnChain). A sibling starts with the owners the account was created with and bridges home only
+   * while its owners hash is the home's, so its setup adds the home's extra owners (a backup) in the same Safe tx, in the
+   * order that leaves it with the home's owners in the home's order.
    */
-  siblingOwnersChanged: ((ctx: AccountContext) => Promise<boolean | null>) | null = null
+  siblingHomeOwners: ((ctx: AccountContext) => Promise<Address[] | null>) | null = null
+
+  /** otto/mamoru#508: the owners the sibling must add (call order), from the home's owners and the sibling's own (deployed) or created ones. */
+  private async siblingAdds(ctx: AccountContext, safe: Address, deployed: boolean): Promise<Address[]> {
+    if (!this.siblingHomeOwners) return []
+    const home = await this.siblingHomeOwners(ctx)
+    if (!home) throw new HttpError(503, 'SIBLING_UNAVAILABLE', 'your Safe on Base could not be read just now, try again in a minute')
+    const current = deployed ? ((await this.l1.readContract({ address: safe, abi: safeAbi, functionName: 'getOwners' })) as Address[]) : (ctx.owners as Address[])
+    const adds = ownerAddsFor(home, current)
+    // An owner removed or reordered on Base cannot be followed by adding owners: not offered (fail closed).
+    if (!adds) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
+    return adds
+  }
 
   /** otto/mamoru#507: set at boot (Operator.ownerSetLock): the account's owner-set lock, held from a sibling's owner check to its journal row. */
   ownerSetLock: ((accountKey: string) => (() => void) | null) | null = null
@@ -1568,12 +1585,6 @@ export class BridgeOut {
     if (!deployment) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
     const live = this.live(ctx)
     if (this.siblingBlocking(ctx.accountKey)) throw new HttpError(409, 'SIBLING_IN_PROGRESS', 'your Safe on Ethereum is already set up or being set up')
-    // otto/mamoru#507: after a backup owner on Base, a sibling made now would hold other owners than the home: not offered.
-    if (this.siblingOwnersChanged) {
-      const changed = await this.siblingOwnersChanged(ctx)
-      if (changed === null) throw new HttpError(503, 'SIBLING_UNAVAILABLE', 'your Safe on Base could not be read just now, try again in a minute')
-      if (changed) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
-    }
     const cap = this.siblingCapUsd(ctx)
     if (!cap || cap <= 0n) throw new HttpError(503, 'SIBLING_UNAVAILABLE', 'your account limit could not be read just now, try again in a minute')
     // One Safe nonce at a time on Ethereum (review r2 of #227): never beside a conversion or a move in flight.
@@ -1597,22 +1608,24 @@ export class BridgeOut {
       }
     }
     if (eth < SIBLING_MIN_WEI && usdc < MIN_USDC) throw new HttpError(409, 'SIBLING_NOTHING', 'there is nothing on Ethereum for Mamoru to move')
+    // otto/mamoru#508: after a backup owner on Base, the sibling adds it in this same Safe tx (same owners, same order).
+    const addOwners = await this.siblingAdds(ctx, live.safe, state.deployed)
     const priv = this.siblingKey(ctx.accountKey)
     const sessionKey = privateKeyToAccount(priv).address
-    const input: MigrateV4Input = { chainId: ETHEREUM_CHAIN_ID, safe: live.safe, safeNonce: state.nonce.toString(), step: 1, capUsdc: cap.toString(), sessionKey, generation: '1', admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [], home: live.safe, homeDomain: SIBLING_HOME_DOMAIN }
+    const input: MigrateV4Input = { chainId: ETHEREUM_CHAIN_ID, safe: live.safe, safeNonce: state.nonce.toString(), step: 1, capUsdc: cap.toString(), sessionKey, generation: '1', admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [], home: live.safe, homeDomain: SIBLING_HOME_DOMAIN, ...(addOwners.length ? { addOwners } : {}) }
     const built = buildMigrateV4(input, ethereumRegistry)
     const tx: SafeTx = { to: built.safeTx.to, value: 0n, data: built.safeTx.data, operation: built.safeTx.operation, nonce: state.nonce }
     // The builder hashes with the chain's domain; the account's own view of the same tx must agree.
     if (safeTxHashOf(live, tx) !== built.safeTxHash) throw new Error('sibling: safeTxHash mismatch between the builder and the account')
     const prepareId = toHex(randomBytes(16)).slice(2)
     const expires = this.now() + PREPARE_TTL_MS
-    const p: PreparedSibling = { prepareId, accountKey: ctx.accountKey, live, tx, safeTxHash: built.safeTxHash, permissionId: built.permissionId, sessionKey, capUsdc: cap, deployed: state.deployed, expires }
+    const p: PreparedSibling = { prepareId, accountKey: ctx.accountKey, live, tx, safeTxHash: built.safeTxHash, permissionId: built.permissionId, sessionKey, capUsdc: cap, deployed: state.deployed, expires, addOwners }
     if (!admitPrepare(this.preparedSibling, p, MAX_PREPARED, this.now())) throw new HttpError(503, 'BRIDGE_BUSY', 'too many approvals are waiting, try again in a minute')
     return {
       safe: live.safe,
       chainId: ETHEREUM_CHAIN_ID,
       safeTxHash: built.safeTxHash,
-      summary: siblingStepLines({ capUsd: cap, eth, usdc }),
+      summary: siblingStepLines({ capUsd: cap, eth, usdc, addOwners }),
       expiresAt: new Date(expires).toISOString(),
       prepareId,
       built: { input, safeTxHash: built.safeTxHash },
@@ -1638,11 +1651,9 @@ export class BridgeOut {
     const release = this.ownerSetLock ? this.ownerSetLock(ctx.accountKey) : () => {}
     if (!release) throw new HttpError(409, 'SIBLING_IN_PROGRESS', 'your account is being updated, try again in a minute')
     try {
-      if (this.siblingOwnersChanged) {
-        const changed = await this.siblingOwnersChanged(ctx)
-        if (changed === null) throw new HttpError(503, 'SIBLING_UNAVAILABLE', 'your Safe on Base could not be read just now, try again in a minute')
-        if (changed) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
-      }
+      // otto/mamoru#508: the owners it adds are still the ones the home needs now, or it is prepared again.
+      const adds = await this.siblingAdds(ctx, p.live.safe, p.deployed)
+      if (adds.length !== p.addOwners.length || adds.some((o, i) => !isAddressEqual(o, p.addOwners[i]!))) throw new HttpError(409, 'BRIDGE_STALE', 'your Safe on Base changed, tap again')
       this.on(ctx.accountKey)
       return await this.exclusive(() => this.sendSibling(ctx, p, signature))
     } finally {

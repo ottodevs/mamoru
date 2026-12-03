@@ -6,7 +6,7 @@ import { address, monadRegistry } from '@mamoru/registry'
 import { decodeMamoruInitAny, labWmonUsdcMonadV1, MONAD_GAS_CAPS, V4_POOLS_MONAD, withActionPolicy } from '@mamoru/policy'
 import { accountSetup, counterfactualAddress, smartSessionInstallData } from '../recovery/index.ts'
 import { toSmartSession, v4PoliciesFor, v4DeploymentOf } from '../sessions/index.ts'
-import { assertRemoteSafe, monadV6Deployed, remoteInput, remotePolicyFor, remoteSafe } from './index.ts'
+import { assertRemoteSafe, baseKeyOf, monadV6Deployed, ownerSetRemoteAccountKey, remoteAccountKey, remoteInput, remotePolicyFor, remoteSafe, v4RemoteAccountKey } from './index.ts'
 import { deployCall, liveAccountFromContext } from '../live/index.ts'
 import { toHex } from 'viem'
 import { FIXTURE_PATH, fixture, fixtureInput, fixtureJson, V3_MONAD_PINNED, withPinnedV3 } from './fixture.ts'
@@ -135,5 +135,19 @@ describe('an account context with `remote` (otto/mamoru#251)', () => {
   test('only a known remote policy on its own chain', () => {
     expect(code(() => remotePolicyFor({ chainId: 143, policyId: 'lab-wmon-usdc-monad-v1' }, withPinnedV3()))).toBe('REMOTE_SAFE_MISMATCH')
     expect(code(() => remotePolicyFor({ chainId: 8453, policyId: 'live-wmon-usdc-monad-v6' }, withPinnedV3()))).toBe('REMOTE_SAFE_MISMATCH')
+  })
+})
+
+describe('remote account keys (#508)', () => {
+  test('a V4 remote for a changed owner set: its own key, fixed by the owners hash, back to the Base account', () => {
+    const h1 = `0x${'ab'.repeat(32)}`
+    const h2 = `0x${'cd'.repeat(32)}`
+    const k1 = ownerSetRemoteAccountKey('k', 143, h1)
+    expect(k1).toBe('k@143.oabababababababab')
+    expect(ownerSetRemoteAccountKey('k', 143, h1)).toBe(k1)
+    expect(ownerSetRemoteAccountKey('k', 143, h2)).not.toBe(k1)
+    for (const key of [k1, remoteAccountKey('k', 143), v4RemoteAccountKey('k', 143)]) expect(baseKeyOf(key, 143)).toBe('k')
+    for (const bad of ['k@143.oab', 'k@143.x', 'k@1', 'a@b@143', '@143', 'k@143.oABABABABABABABAB']) expect(baseKeyOf(bad, 143)).toBeNull()
+    expect(() => ownerSetRemoteAccountKey('k', 143, '0x12')).toThrow()
   })
 })

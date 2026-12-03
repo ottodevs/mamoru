@@ -79,7 +79,7 @@ import { draftUserOp, handleOpsData, permissionIdOf, sessionNonceKey, signSessio
 import { execTransactionData, webAuthnSigner, type Execution } from '@mamoru/account/safe'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { deployCall, liveAccountFromContext } from '@mamoru/account/live'
-import { V4_OP_GAS, v4EngineGas, type V4OpKind } from '@mamoru/scenarios/driver/engine.ts'
+import { tightUserOpGas, V4_OP_GAS, v4EngineGas, type V4OpKind } from '@mamoru/scenarios/driver/engine.ts'
 import { quoterV2Abi } from '@mamoru/uniswap-v3/quote'
 import { Lab, decodeEntryPointError, devAccount } from '../../../packages/scenarios/fixtures/lab.ts'
 import { startForkProxy, type ForkProxy } from '../../../packages/scenarios/proxy/index.ts'
@@ -135,6 +135,7 @@ const transmitterAbi = parseAbi([
   'function enableAttester(address)',
   'function setSignatureThreshold(uint256)',
   'event MessageSent(bytes message)',
+  'function receiveMessage(bytes message, bytes attestation) returns (bool)',
 ])
 const smartSessionAdminAbi = parseAbi(['function removeSession(bytes32 permissionId)'])
 const v4EventsAbi = parseAbi(['event Bridged(address indexed account, uint32 indexed domain, address indexed recipient, address token, uint256 amount)'])
@@ -399,6 +400,7 @@ describe.skipIf(!RUN)('#348 A1 end to end on Base and Monad forks (gate of T8)',
   let homeAcc: AccountState
   let tokenId = 0n
   let remote: Address
+  let remotePid: Hex
   const kinds: string[] = []
 
   /** One engine userOp of `account`'s V4 session (lane 0): the builder's batch (or `callData`), the kind's limits. */
@@ -625,6 +627,7 @@ describe.skipIf(!RUN)('#348 A1 end to end on Base and Monad forks (gate of T8)',
     expect(reg.remote).toBe(r.address)
     expect(reg.ownersHash).toBe(r.ownersHash)
     remote = r.address
+    remotePid = r.permissionId
     // no burn towards it before it is proven ready: the operator's simulation (eth_call from the EntryPoint) reverts
     const t = (await base.lab.client.getBlock()).timestamp
     const bridge = buildA1CallData({ chainId: 8453, account: home, policy: D.policy, t }, [{ kind: 'bridge', domain: DOMAIN_MONAD, token: BASE_USDC, amount: 100_000_000n, maxFee: 0n }]).callData
@@ -726,6 +729,111 @@ describe.skipIf(!RUN)('#348 A1 end to end on Base and Monad forks (gate of T8)',
     const [b1, , m1, d1] = await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'budgetLeft', args: [home, TOKEN_MESSENGER, 10_000] })
     expect([m0 - m1, d0 - d1]).toEqual([cap, cap])
     expect(b1).toBeLessThan(C)
+  }, LONG)
+
+  test("8b. #508: a backup owner on the home: V4 stops the old remote, the old remote still sends its funds home, the remote registered again for the new owners is ready and receives the next bridge", async () => {
+    const MONAD_USDC: Address = '0x754704Bc059F8C67012fEd69BC8A327a5aafb603'
+    const BACKUP = privateKeyToAccount(key('backup')).address
+    const remoteSk = privateKeyToAccount(REMOTE_SESSION_KEY).address
+    const lab = base.lab
+    const ownersBefore = await lab.client.readContract({ address: home, abi: safeAbi, functionName: 'getOwners' })
+    // the old remote holds 250 USDC on Monad (what earlier bridges and its engine left there)
+    const held = 250_000_000n
+    const slot = keccak256(encodeAbiParameters([{ type: 'address' }, { type: 'uint256' }], [remote, USDC_BALANCE_SLOT]))
+    await monad.lab.rpc('anvil_setStorageAt', [MONAD_USDC, slot, pad(toHex(held))])
+    expect(await bal(monad.lab, MONAD_USDC, remote)).toBe(held)
+    // the owner adds a backup (the same addOwnerWithThreshold(backup, 1) the relay sends): threshold 1, the backup first
+    await lab.setBalance(owner.address, 10n ** 18n)
+    expect(await ownerExec(lab, home, home, encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [BACKUP, 1n] }))).toBe(true)
+    const ownersNow = await lab.client.readContract({ address: home, abi: safeAbi, functionName: 'getOwners' })
+    expect(ownersNow).toEqual([BACKUP, ...ownersBefore])
+    // V4 no longer burns to the old remote: not ready, the bridge reverts (nothing leaves Base)
+    expect(await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'isReady', args: [home, DOMAIN_MONAD] })).toBe(false)
+    const t0 = (await lab.client.getBlock()).timestamp
+    await expect(lab.client.call({ account: address('EntryPointV07', baseReg), to: home, data: buildA1CallData({ chainId: 8453, account: home, policy: D.policy, t: t0 }, [{ kind: 'bridge', domain: DOMAIN_MONAD, token: BASE_USDC, amount: 1_000_000n, maxFee: 0n }]).callData })).rejects.toThrow()
+    // the operator's lane-1 sender registers the remote again: V4 derives it from the owners it reads now, a new Safe,
+    // which is the operator's own derivation over the new owners (what owner-move.ts provisions)
+    expect(await (baseOp as unknown as Lane1).sendV4SessionOp(homeAcc, [{ kind: 'registerRemote', domain: DOMAIN_MONAD, sessionKey: remoteSk }])).not.toBeNull()
+    const reg = await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'remoteOf', args: [home, DOMAIN_MONAD] })
+    const owners2 = ownerStateOf([...ownersNow], webAuthnSigner(PASSKEY.x, PASSKEY.y, baseReg), baseReg)
+    const r2 = v4Remote({ home, owners: owners2, domain: DOMAIN_MONAD, homeDomain: DOMAIN_BASE, sessionKey: remoteSk, capUsd: C, deployment: D, registry: monadReg })
+    expect([reg.remote, reg.ownersHash]).toEqual([r2.address, r2.ownersHash])
+    expect(r2.address).not.toBe(remote)
+    kinds.push(`owner move: old remote ${remote}, new remote ${r2.address} for ${ownersNow.length} owners`)
+    // the old remote, after the re-registration, still sends everything it holds home: its own session, V4 on Monad
+    // burns only to its home (no readiness, no owners hash involved)
+    await monad.lab.rpc('anvil_setNextBlockBaseFeePerGas', [toHex(100_000_000_000n)])
+    await monad.lab.rpc('evm_mine')
+    // Monad charges the gas limit: the remote's engine sizes the call gas from the simulation (tightUserOpGas), as here
+    const homeward: A1Intent[] = [{ kind: 'bridge', domain: DOMAIN_BASE, token: MONAD_USDC, amount: held, maxFee: 0n }]
+    const mb = await monad.lab.client.getBlock()
+    const homeData = buildA1CallData({ chainId: 143, account: remote, policy: D.policy, t: mb.timestamp }, homeward).callData
+    const simulated = await monad.lab.client.estimateGas({ account: address('EntryPointV07', monadReg), to: remote, data: homeData })
+    const start = v4EngineGas('bridge', 143, mb.baseFeePerGas ?? 0n, GAS_CAPS_V2_BY_CHAIN[143])!
+    const nonce = await monad.lab.entryPointNonce(remote, sessionNonceKey(0, address('SmartSession', monadReg)))
+    const tight = tightUserOpGas({ sender: remote, nonce, callData: homeData, ...start }, simulated)!
+    const burn = await monadBundler.handle(await signSessionUserOp(draftUserOp(remote, nonce, homeData, tight), 143, remotePid, privateKeyToAccount(REMOTE_SESSION_KEY), monadReg))
+    if (!burn.included || !burn.success) {
+      // why: the same calls run from the EntryPoint at the head (what the operator simulates before it signs)
+      const why = await monad.lab.client.call({ account: address('EntryPointV07', monadReg), to: remote, data: homeData }).then(() => 'simulates fine', (e) => {
+        const d = revertData(e)
+        try {
+          return d ? decodeErrorResult({ abi: mamoruActionPolicyV4Abi, data: d }).errorName : String((e as Error).message).slice(0, 300)
+        } catch {
+          return d ?? 'no data'
+        }
+      })
+      throw new Error(`old remote's burn home: ${burn.failedOp ? `refused at validation (${burn.failedOp.reason})` : `execution reverted (${why})`}`)
+    }
+    expect(await bal(monad.lab, MONAD_USDC, remote)).toBe(0n)
+    const bridged = parseEventLogs({ abi: v4EventsAbi, logs: burn.receipt!.logs, eventName: 'Bridged' }).filter((l) => isAddressEqual(l.address, D.policy))
+    expect(bridged.map((l) => [l.args.account, l.args.domain, l.args.recipient, l.args.amount])).toEqual([[remote, DOMAIN_BASE, home, held]])
+    // Circle's message of that burn (attested by the test attester) mints the 250 USDC to the home on Base
+    const sent = parseEventLogs({ abi: transmitterAbi, logs: burn.receipt!.logs, eventName: 'MessageSent' }).filter((l) => isAddressEqual(l.address, MESSAGE_TRANSMITTER))
+    expect(sent).toHaveLength(1)
+    const message = attestable(sent[0]!.args.message, 2000)
+    const usdcHome = await bal(lab, BASE_USDC, home)
+    expect((await lab.send(devAccount(3), MESSAGE_TRANSMITTER, encodeFunctionData({ abi: transmitterAbi, functionName: 'receiveMessage', args: [message, await attest(lab, message)] }), 0n, 1_000_000n)).ok).toBe(true)
+    expect(await bal(lab, BASE_USDC, home)).toBe(usdcHome + held)
+    kinds.push(`owner move: the old remote's ${held} USDC burned home (Monad tx ${burn.receipt!.transactionHash}) and minted to the home`)
+    // the new remote deployed with the home's owners in the home's order, then proven ready by the operators' own flow
+    expect((await monad.lab.send(devAccount(3), r2.createCall.to, r2.createCall.data, 0n, 5_000_000n)).ok).toBe(true)
+    expect(await monad.lab.client.readContract({ address: r2.address, abi: safeAbi, functionName: 'getOwners' })).toEqual([...ownersNow])
+    await monad.lab.setBalance(r2.address, 10n ** 19n)
+    const key2 = 'home.o2'
+    const acc2 = v4Account(key2, r2.address, 143, REMOTE_SESSION_KEY, r2.permissionId, V4_REMOTE_SESSION_SALT, D, monadReg)
+    acc2.policyId = ONE_AUTH_V4_REMOTE
+    const ctx2 = { accountKey: key2, chainId: 143, address: r2.address, owners: [...ownersNow], saltNonce: '0', passkey: PASSKEY, remote: { chainId: 143, policyId: ONE_AUTH_V4_REMOTE, sessionKey: remoteSk, validAfter: 0, validUntil: 0, capUsdc: C.toString(), home, homeDomain: DOMAIN_BASE } } as unknown as AccountContext
+    acc2.ctx = ctx2
+    ;(monadOp as unknown as { store: StateStore }).store.state.accounts[key2] = acc2
+    const peer = { key: async () => remoteSk, provision: async () => ({ state: 'active' as const, address: r2.address }), announce: (c: AccountContext, again?: Hex) => monadOp.announceRemote(c, again ? { again } : {}) }
+    let clock = Date.now() + 3_600_000
+    for (const o of [baseOp, monadOp]) (o as unknown as { readyNow: () => number }).readyNow = () => clock
+    delete homeAcc.oneAuth?.remoteReady
+    // Circle's iris stood in again, for this remote's announce (a fresh attested copy of its MessageSent)
+    const seen = new Map<string, Hex>()
+    ;(baseOp as unknown as { cfg: OperatorConfig }).cfg.irisFetch = async (url: string) => {
+      const m = /\/v2\/messages\/(\d+)\?transactionHash=(0x[0-9a-fA-F]{64})$/.exec(url)
+      const rc = await monad.lab.client.getTransactionReceipt({ hash: m![2] as Hex })
+      const msg = parseEventLogs({ abi: transmitterAbi, logs: rc.logs, eventName: 'MessageSent' }).filter((l) => isAddressEqual(l.address, MESSAGE_TRANSMITTER))[0]!.args.message
+      if (!seen.has(m![2]!)) seen.set(m![2]!, attestable(msg, 2000))
+      const message = seen.get(m![2]!)!
+      return new Response(JSON.stringify({ messages: [{ status: 'complete', message, attestation: await attest(lab, message) }] }), { status: 200 })
+    }
+    const step = () => (baseOp as unknown as { stepRemoteReady(a: AccountState, c: AccountContext, p: typeof peer): Promise<void> }).stepRemoteReady(homeAcc, ctx2, peer)
+    for (let i = 0; i < 8 && !(await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'isReady', args: [home, DOMAIN_MONAD] })); i++) {
+      await step()
+      clock += 120_000
+      await monad.lab.rpc('evm_mine')
+      await lab.rpc('evm_mine')
+    }
+    expect(await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'isReady', args: [home, DOMAIN_MONAD] })).toBe(true)
+    const ready = await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'readyOf', args: [home, DOMAIN_MONAD] })
+    expect([ready.remote, ready.ownersHash]).toEqual([r2.address, r2.ownersHash])
+    // the next bridge from the home goes to the new remote
+    const receipt = await engineOk('bridge', [{ kind: 'bridge', domain: DOMAIN_MONAD, token: BASE_USDC, amount: 50_000_000n, maxFee: 0n }], 'bridge 50 USDC to the remote registered for the new owners')
+    const out = parseEventLogs({ abi: v4EventsAbi, logs: receipt.logs, eventName: 'Bridged' }).filter((l) => isAddressEqual(l.address, D.policy))
+    expect(out.map((l) => l.args.recipient)).toEqual([r2.address])
   }, LONG)
 
   test('9. the owner exits with no Mamoru service: the recovery key removes the session and withdraws through the Safe', async () => {

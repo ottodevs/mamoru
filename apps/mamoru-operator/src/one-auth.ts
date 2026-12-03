@@ -3,6 +3,7 @@
 // the account's one V4 session, and the pools V4's rules make eligible, read on chain (cached per review; spec 010 A1:
 // MamoruV4Table's classes checked by MamoruV4Helper.priced, no registry). Everything here is reached only for an account
 // in the `one_auth_v4` scope on a chain whose registry pins the V4 stack, or for an account that already runs on V4.
+import type { OwnerMove } from './owner-move.ts'
 import type { ReadyFlow } from './readiness.ts'
 import { decodeFunctionResult, encodeFunctionData, keccak256, parseAbi, toHex, zeroAddress, type Hex, type PublicClient } from 'viem'
 import type { Address, WhatsNew } from '@mamoru/domain'
@@ -35,6 +36,13 @@ export type OneAuthState = {
   paused?: boolean
   /** otto/mamoru#348: the remote's readiness flow under way (readiness.ts), for the remote at `target`. Absent: ready or not started. */
   remoteReady?: ReadyFlow & { target?: string }
+  /**
+   * otto/mamoru#508: the owner set the account's V4 remote is bound to (Safe `getOwners` order), recorded when a move to a
+   * changed set finished. Absent: the set the account was created with (`ctx.owners`), which never changes.
+   */
+  owners?: Address[]
+  /** otto/mamoru#508: the remote moving to the home's new owner set (owner-move.ts). While present, nothing is bridged to Monad. */
+  ownerMove?: OwnerMove
 }
 
 /**

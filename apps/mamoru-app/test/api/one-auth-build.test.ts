@@ -56,7 +56,7 @@ async function world(prepare: (b: AccountRow) => unknown, opts: { sleeve?: boole
     }
     return h.app.request(`https://app.mamoru.lol/api/accounts/${accountKey}${path}`, { ...init, headers }, h.env)
   }
-  return { call, seen, base: () => base, sleeveAddress }
+  return { call, seen, base: () => base, sleeveAddress, db: h.db }
 }
 
 describe('#348: an operator without V4 pinned on Ethereum', () => {
@@ -129,6 +129,40 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
     expect((await otherHome.call('/ethereum-sibling/prepare', { method: 'POST', body: '{}' })).status).toBe(502)
     const noInput = await world(() => ({ safe: '0x1', chainId: 1, safeTxHash: '0x2', prepareId: 'p1' }))
     expect((await noInput.call('/ethereum-sibling/prepare', { method: 'POST', body: '{}' })).status).toBe(502)
+  })
+
+  test("#508: a sibling adds only the account's recorded owner set (a backup confirmed on Base), in that order; nothing else adds owners", async () => {
+    const B1 = '0x00000000000000000000000000000000000000B1' as const
+    const B2 = '0x00000000000000000000000000000000000000B2' as const
+    const withAdds = (adds: `0x${string}`[], over: (b: AccountRow) => MigrateV4Input = sibling) => (b: AccountRow) => {
+      const o = offer({ ...over(b), ...(adds.length ? { addOwners: adds } : {}) })
+      return { ...o, built: { input: o.input, safeTxHash: o.safeTxHash } }
+    }
+    const record = (t: Awaited<ReturnType<typeof world>>, owners: string[] | null) =>
+      t.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, owners_json, updated_at) VALUES (?, ?, 'wallet', 'x', ?, 'x')").run(t.base().account_key, B1, owners ? JSON.stringify(owners) : null)
+    const status = async (t: Awaited<ReturnType<typeof world>>) => (await t.call('/ethereum-sibling/prepare', { method: 'POST', body: '{}' })).status
+    // recorded [B1, signer]: adding B1 passes; adding another, or nothing at all where the set says B1, is refused
+    for (const [adds, want] of [[[B1], 200], [[B2], 502], [[B1, B2], 502]] as const) {
+      const t = await world(withAdds([...adds]))
+      record(t, [B1, ...(JSON.parse(t.base().owners_json) as string[])])
+      expect(await status(t)).toBe(want)
+    }
+    // two backups recorded [B2, B1, signer]: added B1 then B2
+    const two = await world(withAdds([B1, B2]))
+    record(two, [B2, B1, ...(JSON.parse(two.base().owners_json) as string[])])
+    expect(await status(two)).toBe(200)
+    // no owner set recorded (or not confirmed yet): no owner added
+    for (const owners of ['none', null] as const) {
+      const t = await world(withAdds([B1]))
+      if (owners !== 'none') record(t, owners)
+      expect(await status(t)).toBe(502)
+    }
+    // owner adds outside the sibling (a migration on Base): refused
+    const onBase = await world((b) => {
+      const o = offer(home(b))
+      return { ...o, input: { ...o.input, addOwners: [B1] } }
+    })
+    expect((await onBase.call('/migrate-v4/prepare', { method: 'POST', body: '{}' })).status).toBe(502)
   })
 
   test('review r1 of #239: migrate-v4/prepare without the builder input is refused', async () => {

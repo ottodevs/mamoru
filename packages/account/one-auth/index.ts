@@ -421,13 +421,24 @@ export function buildMigrateV4(input: MigrateV4Input, registry: Registry): { saf
   const safe = getAddress(input.safe)
   const init = { capUsd: dec(input.capUsdc, 'capUsdc'), generation: dec(input.generation, 'generation'), home: getAddress(input.home), homeDomain: input.homeDomain, admit: input.admit.map((a) => dec(a, 'admit')) }
   const session = v4Session({ sessionKey: getAddress(input.sessionKey), deployment, init, salt: remote ? V4_REMOTE_SESSION_SALT : v4HomeSessionSalt(init.generation), registry })
+  // otto/mamoru#508: owners the sibling adds so it holds its home's owners in the home's order (the sibling only).
+  const adds = (input.addOwners ?? []).map((o) => getAddress(o))
+  if (adds.length) {
+    if (input.step !== 1 || !isAddressEqual(getAddress(input.home), getAddress(input.safe))) throw new Error('buildMigrateV4: owners are added only on the Ethereum sibling')
+    const seen = new Set<string>()
+    for (const o of adds) {
+      if (BigInt(o) <= 1n || isAddressEqual(o, getAddress(input.safe)) || seen.has(o.toLowerCase())) throw new Error(`buildMigrateV4: ${o} cannot be added as an owner`)
+      seen.add(o.toLowerCase())
+    }
+  }
+  const ownerCalls = adds.map((o) => ({ to: getAddress(input.safe), value: 0n, data: encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [o, 1n] }) }))
   const extra = (input.transfers ?? []).map((t) => {
     if (!registry.entries.some((e) => e.kind === 'token' && isAddressEqual(e.address, t.token))) throw new Error(`buildMigrateV4: ${t.token} is not a token of the ${registry.chain} registry`)
     return { to: getAddress(t.token), value: 0n, data: encodeFunctionData({ abi: erc20TransferAbi, functionName: 'transfer', args: [getAddress(input.moveTo!), dec(t.amount, 'amount')] }) }
   })
   const nonce = dec(input.safeNonce, 'safeNonce')
   const attestData = keccak256(encodeAbiParameters([{ type: 'string' }, { type: 'address' }, { type: 'uint256' }], ['mamoru.v4.attest', safe, nonce]))
-  const tx = migrationTx({ account: safe, remove: input.removeIds, revoke: input.oldPermissionIds, noncesBefore: input.noncesBefore.map((n) => dec(n, 'noncesBefore')), session, deployment, attestData, extra, registry })
+  const tx = migrationTx({ account: safe, remove: input.removeIds, revoke: input.oldPermissionIds, noncesBefore: input.noncesBefore.map((n) => dec(n, 'noncesBefore')), session, deployment, attestData, extra: [...ownerCalls, ...extra], registry })
   const safeTx: WireSafeTx = { to: tx.to, value: '0', data: tx.data, operation: tx.operation, safeTxGas: '0', baseGas: '0', gasPrice: '0', gasToken: ZERO, refundReceiver: ZERO, nonce: nonce.toString() }
   const safeTxHash = hashTypedData(safeTxTypedData(safe, input.chainId, { to: tx.to, value: 0n, data: tx.data, operation: tx.operation, nonce }))
   return { safeTx, safeTxHash, calls: tx.calls, permissionId: tx.permissionId }

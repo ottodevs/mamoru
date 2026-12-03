@@ -30,7 +30,7 @@ import {
   type SafeTx,
 } from '@mamoru/account/live'
 import { multiSendCallOnly } from '@mamoru/account/safe'
-import { baseKeyOf, isV4RemoteSpec, remoteAccountKey, remoteInput, remoteSafe, v4RemoteAccountKey, v4RemoteFromSpec } from '@mamoru/account/remote'
+import { baseKeyOf, isV4RemoteSpec, ownerSetRemoteAccountKey, remoteAccountKey, remoteInput, remoteSafe, v4RemoteAccountKey, v4RemoteFromSpec } from '@mamoru/account/remote'
 import { buildStop, stopCalls } from '@mamoru/account/stop'
 import { buildMonadSell, MONAD_SELL_LIFETIME_SECONDS, MONAD_SELL_POOL, MONAD_SELL_TWAP_WINDOW_SECONDS, monadSellLines, monadSellMinOut, monadSellPrice, monadSellTwapValue, returnHomeLines, RETURN_HOME_WMON_DUST, buildReturnHome, RETURN_HOME_DOMAIN, RETURN_HOME_FINALITY, returnReleaseId, TOKEN_MESSENGER_V2 as RETURN_TOKEN_MESSENGER } from '@mamoru/account/return-home'
 import { a1ExpiresAt, buildA1CallData, buildMigrateV4, inventoryOf, mamoruActionPolicyV4Abi, mamoruV4HelperAbi, smartSessionV4Abi, v4Children, readSessionState, sessionCreatedIds, v4HomeSession, v4HomeSessionSalt, V4_REMOTE_SESSION_SALT, type A1Intent, type MigrateV4Input } from '@mamoru/account/one-auth'
@@ -45,7 +45,7 @@ import { draftUserOp, permissionIdOf, revocationCalls, sessionNonceKey, signSess
 import { minOut, sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { twapTickAt } from '@mamoru/uniswap-v3/twap'
 import { SELF_RESERVE_DEADLINE_SECONDS, SELF_RESERVE_PROBE_USDC, SELF_RESERVE_TWAP_SECONDS, reserveExpired, selfReserveConfirmed, selfReservePlan, usdcForWeiAtTick } from './self-reserve.ts'
-import { Engine, engineGas, isTransportError, thrownSummary, v4EngineGas, type BridgeSigning, type EngineConfig, type EngineSession, type HeldHistory } from '@mamoru/scenarios/driver/engine.ts'
+import { Engine, engineGas, isTransportError, LAB_GAS_LIMITS, TIGHT_CALL_GAS, thrownSummary, v4EngineGas, type BridgeSigning, type EngineConfig, type EngineSession, type HeldHistory } from '@mamoru/scenarios/driver/engine.ts'
 import type { EngineSettingsSource } from './engine-settings.ts'
 import { BRIDGE_MONAD_CHAIN_ID, type MonadBridge } from './bridge-monad.ts'
 import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from './money-map.ts'
@@ -80,6 +80,7 @@ import { poolDepthFor, type PoolDepthCache } from './pool-depth.ts'
 import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats.ts'
 import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
 import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody } from './backup-owner.ts'
+import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 
 /** Known/active/armed account counts plus the operator's engine health for GET /metrics. */
 export type AccountsSummary = { known: number; active: number; armed: number }
@@ -1066,6 +1067,11 @@ export function opStepView(o: Pick<OpRecord, 'kind' | 'causeCode' | 'quote' | 'm
 
 const now = () => new Date().toISOString()
 
+/** otto/mamoru#508: the same owners in the same order (Safe `getOwners` order). */
+function sameOwnerList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((o, i) => o.toLowerCase() === b[i]!.toLowerCase())
+}
+
 type Progress = NonNullable<FundingView['progress']>
 
 /** Engine op kind -> the progress line the SPA shows. close_position is the engine closing a position to re-range it. */
@@ -1737,17 +1743,18 @@ export class Operator {
   async ownersChanged(ctx: Pick<AccountContext, 'address' | 'owners'>): Promise<boolean | null> {
     const now = await this.homeOwnersOnChain(ctx)
     if (!now) return null
-    const created = (ctx.owners as Address[]).map((o) => getAddress(o))
-    return now.length !== created.length || now.some((o, i) => o !== created[i])
+    return !sameOwnerList(now, ctx.owners as Address[])
   }
 
   /**
-   * otto/mamoru#507: why this account cannot get a backup owner through Mamoru yet, or null. Explicit and fail closed:
-   * - a V4 account with a remote Safe (known here or registered on chain): V4 binds the remote to the home's owners
-   *   hash, and moving to a re-registered remote with the funds of the old one is not proven yet;
-   * - a design-C Safe on another chain: its owners would have to change in the same order, not relayed yet;
-   * - a V4 sibling on Ethereum set up or on its way: the same, and it bridges home only while the hashes match.
+   * otto/mamoru#508: the owner set the account's V4 remote is bound to: the one recorded when its last owner move finished
+   * (owner-move.ts), else the one the Safe was created with. Everything derived from the owners on Monad (the remote's
+   * address, its provisioning context) uses this set; it changes only once the remote for a new set is ready.
    */
+  boundOwners(acc: Pick<AccountState, 'ctx' | 'oneAuth'>): Address[] {
+    return (acc.oneAuth?.owners ?? acc.ctx.owners) as Address[]
+  }
+
   /** otto/mamoru#507: takes the account's owner-set lock, or null when something else holds it. Release with the returned function. */
   ownerSetLock(accountKey: string): (() => void) | null {
     if (this.ownerSetHeld.has(accountKey)) return null
@@ -1755,22 +1762,34 @@ export class Operator {
     return () => void this.ownerSetHeld.delete(accountKey)
   }
 
+  /**
+   * otto/mamoru#507, #508: why this account cannot get a backup owner through Mamoru now, or null. Explicit, fail closed:
+   * - the remote's move to the last owner change still running (one change at a time);
+   * - a design-C Safe on another chain: its owners would have to change in the same order, not relayed yet;
+   * - a V4 sibling on Ethereum set up or on its way: the same, and it bridges home only while the hashes match (a sibling
+   *   set up AFTER the backup adds it in its own setup: bridge-out.ts siblingAdds);
+   * - a V4 account with a Monad remote (or a bucket there) where this operator does not run the whole move (owner-move.ts:
+   *   the return leg, the Monad peer, the sleeve reads), or that is stopped, or while a return or a readiness flow runs.
+   */
   private async backupGate(acc: AccountState): Promise<{ code: string; message: string } | null> {
+    // otto/mamoru#508: one owner change at a time: the remote's move to the last one finishes first.
+    if (acc.oneAuth?.ownerMove) return { code: 'BACKUP_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
     if (acc.remote) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with a Safe on another network' }
-    if (this.onV4(acc) && acc.oneAuth?.remote) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with a Safe on another network' }
     if (this.siblingStarted?.(acc.accountKey)) return { code: 'BACKUP_NOT_OFFERED_SIBLING', message: 'a backup cannot be added yet to an account with its Safe on Ethereum set up' }
-    // An account whose policy has a bucket on another network gets a Safe there (V4 registers it from the home's owners,
-    // design C provisions it with the original ones): not before that path follows a changed owner set.
-    const buckets = this.onV4(acc) ? this.v4PolicyOf(acc).remoteBuckets : this.enginePolicyOf(acc).remoteBuckets
-    if (buckets?.length) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with savings on another network' }
-    const d = this.cfg.oneAuth
-    if (this.onV4(acc) && d) {
-      for (const domain of [V4_DOMAIN_BY_CHAIN[BRIDGE_MONAD_CHAIN_ID]!]) {
-        const reg = await readV4Remote(this.client, d.policy, acc.ctx.address as Address, domain)
-        if (!reg) throw new HttpError(503, 'BACKUP_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
-        if (BigInt(reg.remote) !== 0n) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with a Safe on another network' }
-      }
+    if (!this.onV4(acc)) {
+      // Design C provisions a remote with the owners recorded at approval: not before that path follows a changed set.
+      if (this.enginePolicyOf(acc).remoteBuckets?.length) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with savings on another network' }
+      return null
     }
+    // otto/mamoru#508: a V4 account's remote on Monad follows the new owners (owner-move.ts): its funds come home, V4
+    // registers the remote for the new set, the Monad operator creates and runs it. Offered only where all of that runs here.
+    const buckets = this.v4PolicyOf(acc).remoteBuckets ?? []
+    if (!buckets.length && !acc.oneAuth?.remote) return null
+    const peer = this.cfg.remotePeers?.[BRIDGE_MONAD_CHAIN_ID]
+    const leg = !!this.cfg.oneAuth && !!this.cfg.returnHome && !!this.cfg.bridgeMonad && !!peer?.key && !!peer.provision && !!peer.announce && !!peer.release && !!peer.releaseStatus
+    if (!leg || !buckets.length || buckets.some((b) => b.chainId !== BRIDGE_MONAD_CHAIN_ID) || !acc.active) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with a Safe on another network' }
+    // Its remote's readiness flow or a return home on its way: one thing at a time.
+    if (this.readyBusy.has(acc.accountKey) || acc.oneAuth?.remoteReady || this.cfg.returnHome!.busy(acc.accountKey)) return { code: 'BACKUP_BUSY', message: 'Mamoru is moving funds between your Safes right now: try again in a few minutes' }
     return null
   }
 
@@ -1817,6 +1836,14 @@ export class Operator {
       if (gate) throw new HttpError(409, gate.code, gate.message)
       const done = await this.backupOwnerRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, role: 'home', webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
       console.log(`[backup-owner] ${ctx.accountKey.slice(0, 8)} ${live.safe} owners now ${done.owners.length}${done.txHash ? ` tx ${done.txHash}` : ''}`)
+      // otto/mamoru#508: V4 no longer holds the remote ready (the home's owners hash changed): the engine stops bridging to
+      // it now, and the remote's move to the new owners starts at the next pass of tickOneAuth (within a minute).
+      this.oneAuthAt.delete(ctx.accountKey)
+      if (this.onV4(acc) && acc.oneAuth?.remote?.ready) {
+        acc.oneAuth = { ...acc.oneAuth, remote: { ...acc.oneAuth.remote, ready: false } }
+        this.store.save()
+        if (acc.active) this.startLoop(acc)
+      }
       return done
     } finally {
       release()
@@ -6956,6 +6983,14 @@ export class Operator {
     // otto/mamoru#293: a V4 home bridges only to the remote V4 registered and holds ready (A1: announceReady), with no end (no
     // REMOTE_BRIDGE_STOP: the remote's session does not expire). Not ready yet: no remote (the bucket waits).
     if (this.onV4(acc)) {
+      // otto/mamoru#508: while the remote moves to a new owner set, nothing is bridged out (not ready) and nothing is asked
+      // back by the engine (the move asks itself); what the old remote still holds, and its returns, count as before.
+      const move = acc.oneAuth?.ownerMove
+      if (move) {
+        const from = move.from
+        if (!from) return {}
+        return { remote: async (block: bigint) => ({ ...this.withReturns(acc, await bridge.remote(acc.accountKey, from.address, this.enginePolicyOf(acc).execution.twapWindowSeconds, block, [])), ready: false }) }
+      }
       const v = acc.oneAuth?.remote
       if (!v?.ready || !v.capUsd) return {}
       const t = this.v4RemoteTarget(acc, v.sessionKey as Address, BigInt(v.capUsd))
@@ -7308,7 +7343,18 @@ export class Operator {
     if (!v?.ready || !v.capUsd || !v.accountKey) return null
     const t = this.v4RemoteTarget(acc, v.sessionKey as Address, BigInt(v.capUsd))
     if (!t || t.address.toLowerCase() !== v.address.toLowerCase()) return null
-    return { accountKey: v.accountKey, chainId: BRIDGE_MONAD_CHAIN_ID, address: v.address as Address, owners: acc.ctx.owners, saltNonce: acc.ctx.saltNonce, passkey: acc.ctx.passkey, remote: t.spec }
+    return { accountKey: v.accountKey, chainId: BRIDGE_MONAD_CHAIN_ID, address: v.address as Address, owners: this.boundOwners(acc), saltNonce: acc.ctx.saltNonce, passkey: acc.ctx.passkey, remote: t.spec }
+  }
+
+  /**
+   * otto/mamoru#508: the context the home asks its OLD V4 remote with while the remote moves to a new owner set (the
+   * remote it was before: its address, its key on Monad, the owners it was derived from, its session key and C).
+   */
+  private ownerMoveFromContext(acc: AccountState): AccountContext | null {
+    const from = acc.oneAuth?.ownerMove?.from
+    if (!from) return null
+    const spec: RemoteSpec = { chainId: BRIDGE_MONAD_CHAIN_ID, policyId: ONE_AUTH_V4_REMOTE, sessionKey: from.sessionKey, validAfter: 0, validUntil: 0, capUsdc: from.capUsd, home: acc.ctx.address as Address, homeDomain: V4_DOMAIN_BY_CHAIN[BASE_CHAIN_ID]! }
+    return { accountKey: from.accountKey, chainId: BRIDGE_MONAD_CHAIN_ID, address: from.address, owners: this.boundOwners(acc), saltNonce: acc.ctx.saltNonce, passkey: acc.ctx.passkey, remote: spec }
   }
 
   /**
@@ -7318,7 +7364,7 @@ export class Operator {
   private async askReturn(acc: AccountState, amount: bigint, remoteValue: bigint, observedAt: number): Promise<void> {
     const r = this.cfg.returnHome
     const peer = this.cfg.remotePeers?.[BRIDGE_MONAD_CHAIN_ID]
-    if (!r || !peer?.release || !peer.releaseStatus || !this.onV4(acc) || !acc.active || r.busy(acc.accountKey)) return
+    if (!r || !peer?.release || !peer.releaseStatus || !this.onV4(acc) || !acc.active || r.busy(acc.accountKey) || acc.oneAuth?.ownerMove) return
     // A return that closed since this review began makes its view of the remote stale: the next review decides again.
     if (r.lastClosedAt(acc.accountKey) >= observedAt) return
     // Never against a bridge the other way still in flight (the review that found the excess saw none; one signed
@@ -7337,7 +7383,8 @@ export class Operator {
     if (!r || !peer?.release || !peer.releaseStatus) return
     await scoped('returns', () => r.tick((key) => {
       const acc = this.store.state.accounts[key]
-      const remote = acc ? this.v4RemoteContext(acc) : null
+      // otto/mamoru#508: during an owner move, the returns are the old remote's.
+      const remote = acc ? (this.v4RemoteContext(acc) ?? this.ownerMoveFromContext(acc)) : null
       return remote ? { remote, peer: peer as Required<Pick<RemotePeer, 'release' | 'releaseStatus'>> } : null
     }))
   }
@@ -7395,11 +7442,12 @@ export class Operator {
   }
 
   /** The V4 Safe on Monad an account's migration moves its design-C funds to: V4's derivation over the account's keys. */
-  private v4RemoteTarget(acc: AccountState, sessionKey: Address, capUsd: bigint): { address: Address; spec: RemoteSpec } | null {
+  private v4RemoteTarget(acc: AccountState, sessionKey: Address, capUsd: bigint, owners: readonly Address[] = this.boundOwners(acc)): { address: Address; spec: RemoteSpec; ownersHash: Hex } | null {
     const reg = this.remoteRegistryOf(BRIDGE_MONAD_CHAIN_ID)
     const spec: RemoteSpec = { chainId: BRIDGE_MONAD_CHAIN_ID, policyId: ONE_AUTH_V4_REMOTE, sessionKey, validAfter: 0, validUntil: 0, capUsdc: capUsd.toString(), home: acc.ctx.address as Address, homeDomain: V4_DOMAIN_BY_CHAIN[BASE_CHAIN_ID]! }
     try {
-      return { address: v4RemoteFromSpec(acc.ctx, spec, reg).address, spec }
+      const r = v4RemoteFromSpec({ ...acc.ctx, owners: [...owners] }, spec, reg)
+      return { address: r.address, spec, ownersHash: r.ownersHash }
     } catch {
       return null
     }
@@ -8221,7 +8269,7 @@ export class Operator {
     const last = this.oneAuthAt.get(acc.accountKey)
     if (last === undefined || last > at || at - last >= ONE_AUTH_SETTLED_MS) return true
     const done = this.v4StepsDone(acc)
-    const moving = !acc.oneAuth?.remote?.ready || !!acc.oneAuth.remoteReady || this.readyBusy.has(acc.accountKey) || this.migrationHold(acc) || (!!this.designC(acc) && done.has(0) && !done.has(1))
+    const moving = !acc.oneAuth?.remote?.ready || !!acc.oneAuth.remoteReady || !!acc.oneAuth.ownerMove || this.readyBusy.has(acc.accountKey) || this.migrationHold(acc) || (!!this.designC(acc) && done.has(0) && !done.has(1))
     return moving
   }
 
@@ -8243,6 +8291,13 @@ export class Operator {
     }
     const now0 = await readV4Remote(this.client, d.policy, acc.ctx.address as Address, domain)
     if (!now0) return
+    // otto/mamoru#508: the remote follows the home's owners. A remote V4 holds ready proves them unchanged (isReady compares
+    // the home's current owners hash with the registered one); otherwise they are read, and a change moves the remote.
+    if (acc.oneAuth?.ownerMove || !now0.ready) {
+      const owners = await this.homeOwnersOnChain(acc.ctx)
+      if (!owners) return
+      if (acc.oneAuth?.ownerMove || !sameOwnerList(owners, this.boundOwners(acc))) return this.ownerMoveStep(acc, owners, now0, peer, cfg.capUsd)
+    }
     const reregister = async (why: string) => {
       if (!peer || Date.now() - (this.registeredAt.get(acc.accountKey) ?? 0) < REREGISTER_MS) return
       this.registeredAt.set(acc.accountKey, Date.now())
@@ -8255,11 +8310,12 @@ export class Operator {
       const release = this.ownerSetLock(acc.accountKey)
       if (!release) return
       try {
-        const changed = await this.ownersChanged(acc.ctx)
+        // otto/mamoru#508: a change found here is the owner move's (next pass), never a plain registration.
+        const changed = await this.ownersChanged({ address: acc.ctx.address, owners: this.boundOwners(acc) })
         if (changed !== false) {
           if (changed && !this.ownersChangedAlerted.has(acc.accountKey)) {
             this.ownersChangedAlerted.add(acc.accountKey)
-            logErr(`[alert] ${acc.accountKey} V4 registerRemote(${domain}) held: the home's owners on chain are not the ones it was created with; re-registration with a new owner set is not supported yet`, undefined)
+            console.log(`[v4] ${acc.accountKey} registerRemote(${domain}) held: the home's owners changed; the remote moves to them on the next pass`)
           }
           return
         }
@@ -8297,11 +8353,117 @@ export class Operator {
     // outside the account lock (review r1 of #253, P2: it calls iris and the peer), from tickOneAuth.
     if (!now0.ready && peer) {
       // Review of #202 (P0-3): with a design-C Safe still under remoteAccountKey there, the V4 remote has a key of its own.
-      const ctx: AccountContext = { accountKey: acc.oneAuth!.remote!.accountKey!, chainId: BRIDGE_MONAD_CHAIN_ID, address: now0.remote, owners: acc.ctx.owners, saltNonce: acc.ctx.saltNonce, passkey: acc.ctx.passkey, remote: target.spec }
+      const ctx: AccountContext = { accountKey: acc.oneAuth!.remote!.accountKey!, chainId: BRIDGE_MONAD_CHAIN_ID, address: now0.remote, owners: this.boundOwners(acc), saltNonce: acc.ctx.saltNonce, passkey: acc.ctx.passkey, remote: target.spec }
       const res = await peer.provision(ctx)
       if (res.state !== 'active') logErr(`[v4] ${acc.accountKey} remote ${now0.remote} not provisioned yet:`, res.code)
       else if (this.oneAuthOnly(acc)) return { ctx, peer }
     }
+  }
+
+  /**
+   * otto/mamoru#508: one pass of a V4 home's remote move to its new owner set (owner-move.ts), under the account's owner-set
+   * lock (no backup add or sibling setup in between). Started here when the home's owners on chain differ from the set its
+   * remote is bound to; persisted on the account before anything is asked, so a restart resumes it. Done only when Base's
+   * V4 holds the new remote ready: then the owner set is recorded and the engine bridges to the new remote.
+   */
+  private async ownerMoveStep(acc: AccountState, owners: Address[], reg: Registration, peer: RemoteReadyPeer | undefined, capUsd: bigint): Promise<{ ctx: AccountContext; peer: RemoteReadyPeer } | void> {
+    const d = this.cfg.oneAuth
+    if (!d || !peer) return
+    const release = this.ownerSetLock(acc.accountKey)
+    if (!release) return
+    try {
+      const domain = V4_DOMAIN_BY_CHAIN[BRIDGE_MONAD_CHAIN_ID]!
+      let move = acc.oneAuth?.ownerMove
+      if (!move) {
+        const rec = acc.oneAuth?.remote
+        const registered = BigInt(reg.remote) !== 0n
+        const fromKey = rec && rec.address.toLowerCase() === reg.remote.toLowerCase() && rec.accountKey ? rec.accountKey : this.designC(acc) ? v4RemoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID) : remoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID)
+        const from: OwnerMove['from'] = registered ? { address: getAddress(reg.remote) as Address, accountKey: fromKey, sessionKey: getAddress(reg.sessionKey) as Address, capUsd: reg.capUsd.toString() } : undefined
+        move = startOwnerMove(owners, from, now())
+        const next = { ...acc.oneAuth, ownerMove: move }
+        if (next.remote) next.remote = { ...next.remote, ready: false }
+        delete next.remoteReady
+        acc.oneAuth = next
+        this.store.save()
+        console.log(`[v4] ${acc.accountKey} owners changed on Base (${owners.length} now): the Monad remote moves to them${from ? `, ${from.address}'s funds come home first` : ''}; bridges to Monad wait meanwhile`)
+        if (acc.active) this.startLoop(acc)
+      }
+      const r = this.cfg.returnHome
+      const ports: OwnerMovePorts = {
+        fromValue: async (from) => {
+          const bridge = this.cfg.bridgeMonad
+          if (!bridge) return null
+          try {
+            const v = await bridge.remote(acc.accountKey, from.address, this.enginePolicyOf(acc).execution.twapWindowSeconds, undefined, [])
+            return { value: v.value - v.inFlight, inFlight: v.inFlight }
+          } catch {
+            return null
+          }
+        },
+        returnOpen: () => !!r?.busy(acc.accountKey),
+        askReturn: async (from, amount) => {
+          const ctx = this.ownerMoveFromContext(acc)
+          if (!r || !peer.release || !peer.releaseStatus || !ctx || ctx.address.toLowerCase() !== from.address.toLowerCase()) throw new Error('no return leg to bring the old remote home')
+          const e = await r.request(acc.accountKey, acc.ctx.address as Address, ctx, peer as Required<Pick<RemotePeer, 'release' | 'releaseStatus'>>, amount, amount)
+          console.log(`[v4] ${acc.accountKey} owner move: asked ${from.address} for ${amount} home (${e.id})`)
+        },
+        sessionKey: async () => getAddress(await peer.key(acc.ctx)) as Address,
+        target: (o, sessionKey, cap) => {
+          const t = this.v4RemoteTarget(acc, sessionKey, cap, o)
+          return t ? { address: t.address, accountKey: ownerSetRemoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID, t.ownersHash) } : null
+        },
+        register: async (sessionKey) => {
+          if (Date.now() - (this.registeredAt.get(acc.accountKey) ?? 0) < REREGISTER_MS) return false
+          this.registeredAt.set(acc.accountKey, Date.now())
+          console.log(`[v4] ${acc.accountKey} registerRemote(${domain}): owner move to ${owners.length} owners`)
+          return (await this.sendV4SessionOp(acc, [{ kind: 'registerRemote', domain, sessionKey }])) !== null
+        },
+        provision: async (to, sessionKey, cap) => {
+          const t = this.v4RemoteTarget(acc, sessionKey, cap, owners)
+          if (!t || t.address.toLowerCase() !== to.address.toLowerCase()) return false
+          const res = await peer.provision({ accountKey: to.accountKey, chainId: BRIDGE_MONAD_CHAIN_ID, address: to.address, owners, saltNonce: acc.ctx.saltNonce, passkey: acc.ctx.passkey, remote: t.spec }).catch((e: unknown) => {
+            logErr(`[v4] ${acc.accountKey} owner move: remote ${to.address} not provisioned yet:`, e)
+            return null
+          })
+          return res?.state === 'active'
+        },
+        now,
+      }
+      const step = await stepOwnerMove(move, owners, reg, capUsd, ports)
+      if (step.done) {
+        const to = step.move.to!
+        const next = { ...acc.oneAuth, owners: step.move.owners, remote: { domain, address: to.address, sessionKey: getAddress(reg.sessionKey) as Hex, ready: true, capUsd: reg.capUsd.toString(), registeredAt: now(), accountKey: to.accountKey } }
+        delete next.ownerMove
+        delete next.remoteReady
+        acc.oneAuth = next
+        this.store.save()
+        console.log(`[v4] ${acc.accountKey} owner move done: remote ${to.address} ready for the ${step.move.owners.length} owners; bridges to Monad resume`)
+        if (acc.active) this.startLoop(acc)
+        return
+      }
+      if (step.changed) {
+        acc.oneAuth = { ...acc.oneAuth, ownerMove: step.move }
+        this.store.save()
+      }
+      if (step.readiness && step.move.to && this.oneAuthOnly(acc)) {
+        const t = this.v4RemoteTarget(acc, getAddress(reg.sessionKey) as Address, reg.capUsd, owners)
+        if (t) return { ctx: { accountKey: step.move.to.accountKey, chainId: BRIDGE_MONAD_CHAIN_ID, address: step.move.to.address, owners, saltNonce: acc.ctx.saltNonce, passkey: acc.ctx.passkey, remote: t.spec }, peer }
+      }
+    } finally {
+      release()
+    }
+  }
+
+  /** otto/mamoru#508: the V4 remotes moving to a new owner set, for /metrics `remote.ownerMoves`. */
+  ownerMoves(): { account: string; step: OwnerMove['step']; from?: string; to?: string; owners: number; note?: string; sinceS: number }[] {
+    const out: { account: string; step: OwnerMove['step']; from?: string; to?: string; owners: number; note?: string; sinceS: number }[] = []
+    for (const acc of Object.values(this.store.state.accounts)) {
+      const m = acc.oneAuth?.ownerMove
+      if (!m) continue
+      const since = Date.parse(m.at)
+      out.push({ account: acc.accountKey.slice(0, 8), step: m.step, ...(m.from ? { from: m.from.address } : {}), ...(m.to ? { to: m.to.address } : {}), owners: m.owners.length, ...(m.note ? { note: m.note } : {}), sinceS: Number.isFinite(since) ? Math.round((Date.now() - since) / 1000) : 0 })
+    }
+    return out
   }
 
   /** otto/mamoru#348: the iris client (Circle's attestation API); a config port so tests stand in for Circle. */
@@ -8526,7 +8688,24 @@ export class Operator {
         logErr(`[v4] ${acc.accountKey} lane-1 op (${intents.map((i) => i.kind).join(', ')}) would revert, nothing signed:`, why)
         return { fault: `would revert: ${why.slice(0, 120)}` }
       }
-      const op = await signSessionUserOp(draftUserOp(account, nonce, callData, gas), this.cfg.chainId, g.permissionId, privateKeyToAccount(acc.sessionKey), this.cfg.registry)
+      // otto/mamoru#508: a lane-1 op whose calls measure more than the kind's call gas (announceReady from a remote with
+      // more owners reads each of them) gets its call gas from the measure, as the engine sizes it on Monad (TIGHT_CALL_GAS),
+      // never above LAB_GAS_LIMITS; otherwise it would validate, pay, and revert out of gas. Never lowered.
+      let limits = gas
+      let measured: bigint | null = null
+      try {
+        measured = await this.client.estimateGas({ account: address('EntryPointV07', this.cfg.registry), to: account, data: callData, blockNumber: block.number })
+      } catch {
+        measured = null // not measured: the kind's limits, as before
+      }
+      if (measured !== null) {
+        const need = (measured * TIGHT_CALL_GAS.num) / TIGHT_CALL_GAS.den + TIGHT_CALL_GAS.plus
+        if (need > gas.callGasLimit) {
+          if (need > LAB_GAS_LIMITS.callGasLimit) return { wait: `lane-1 op measures ${measured} gas` }
+          limits = { ...gas, callGasLimit: need }
+        }
+      }
+      const op = await signSessionUserOp(draftUserOp(account, nonce, callData, limits), this.cfg.chainId, g.permissionId, privateKeyToAccount(acc.sessionKey), this.cfg.registry)
       const sent: SentOp = { userOpHash: userOpHash(op, this.cfg.chainId, this.cfg.registry), fromBlock: block.number!.toString(), t: block.timestamp.toString() }
       acc.lane1Open = { nonce: nonce.toString(), expiresAt: a1ExpiresAt(block.timestamp).toString() }
       this.store.save()
