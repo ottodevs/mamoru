@@ -94,10 +94,18 @@ releases):
 ```sh
 git clone git@github.com:ottodevs/mamoru.git ~/.local/state/mamoru-release-tick/checkout
 (cd ~/.local/state/mamoru-release-tick/checkout && git checkout --detach <reviewed sha> && bun install --frozen-lockfile)
-ln -s ~/.local/state/mamoru-release-tick/checkout/ops/systemd/mamoru-release-tick.{service,timer} ~/.config/systemd/user/
+# merges run here: merge-pr.sh wants a clean main at origin/main and fast-forwards it itself; nobody edits it
+git clone git@github.com:ottodevs/mamoru.git ~/.local/state/mamoru-release-tick/main
+(cd ~/.local/state/mamoru-release-tick/main && bun install --frozen-lockfile)
+ln -s ~/.local/state/mamoru-release-tick/checkout/ops/systemd/mamoru-release-tick{,-failed}.service ~/.local/state/mamoru-release-tick/checkout/ops/systemd/mamoru-release-tick.timer ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now mamoru-release-tick.timer
 journalctl --user -u mamoru-release-tick -n 50     # what the last tick did
 ```
+
+What it says on #83: what it did (a beta cut, a release, the merges), once what it waits for (a coordinator, a lease
+held by someone else), and every failure (a failed tick, a queue it closed with how to reopen it, a rollback). Lease
+claims and releases of the timer are quiet. Not covered: a timer someone disabled says nothing; `systemctl --user
+list-timers mamoru-release-tick.timer` shows the last and next run.
 
 Stop it: `bun run queue close --reason "<why>"` stops merges and releases on every machine;
 `systemctl --user disable --now mamoru-release-tick.timer` stops this one.

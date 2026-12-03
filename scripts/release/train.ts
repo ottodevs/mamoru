@@ -75,14 +75,18 @@ if (argv[0] === 'go') {
 // ---- with --apply, the lease first: everything below is read while holding it, so nothing changes under the decision
 const as = `timer-train-${process.pid}-${Date.now().toString(36)}`
 const coord = (args: string[]) => Bun.spawnSync(['bun', 'scripts/release/coord.ts', ...args], { cwd: root, stdout: 'pipe', stderr: 'inherit' })
+// A lease held by someone else: the train still decides (read-only) and, when it has something to do, says so once on
+// #83 instead of waiting in silence behind an idle session (#524).
+let heldBy = ''
 if (apply) {
   const status = coord(['status']).stdout.toString().trim()
   if (!/^free\b/.test(status)) {
-    console.log(`lease not free (${status}); the train waits.`)
-    process.exit(0)
+    console.log(`lease not free (${status}); the train only reports.`)
+    heldBy = status
   }
-  // claim refuses a live lease held by someone else, so two runs that both saw it free cannot both hold it.
-  if (coord(['claim', '--as', as, '--note', 'release train tick']).exitCode !== 0) process.exit(1)
+  // claim refuses a live lease held by someone else, so two runs that both saw it free cannot both hold it. Quiet: the
+  // train announces what it does, not each tick's lease (#524).
+  else if (coord(['claim', '--as', as, '--note', 'release train tick', '--quiet']).exitCode !== 0) process.exit(1)
 }
 const run = (args: string[]) => Bun.spawnSync(args, { cwd: root, stdout: 'inherit', stderr: 'inherit', env: { ...process.env, MAMORU_COORD_AS: as } }).exitCode
 
@@ -93,7 +97,7 @@ try {
   console.error(`train: ${err instanceof Error ? err.message : err}`)
   code = 1
 } finally {
-  if (apply) coord(['release', '--as', as])
+  if (apply && !heldBy) coord(['release', '--as', as, '--quiet'])
 }
 process.exit(code)
 
@@ -145,6 +149,10 @@ async function tick(): Promise<number> {
   const action = decide(input)
   console.log(`main ${short(main)} · beta ${short(beta)} · prod ${prod ? short(prod) : '?'}`)
   console.log(`${action.kind}${'sha' in action ? ` ${short(action.sha)}` : ''}: ${action.reason}`)
+  if (heldBy && action.kind !== 'wait') {
+    askOnce(`held ${heldBy.split(' since')[0]} ${action.kind} ${'sha' in action ? action.sha : beta}`, `would ${action.kind}${'sha' in action ? ` ${short(action.sha)}` : ''} (${action.reason}) but the lease is ${heldBy}`)
+    return 0
+  }
   if (!apply || action.kind === 'wait') return 0
 
   if (action.kind === 'coordinator') {
@@ -187,10 +195,22 @@ async function promote(action: Extract<ReturnType<typeof decide>, { kind: 'promo
   }
 
   mkdirSync(state, { recursive: true })
-  writeFileSync(watchMarker, JSON.stringify({ sha: action.sha, at: new Date().toISOString() }))
+  const before = await currentVersionId(appDir, '')
+  const startedAt = new Date().toISOString()
+  writeFileSync(watchMarker, JSON.stringify({ sha: action.sha, at: startedAt }))
   const args = [action.sha, `--min-soak-hours=${action.minSoakHours}`, '--auto-rollback', `--decided-by=${action.reason}`, ...(action.hotfix ? [`--hotfix=${action.hotfix}`] : [])]
   if (run(['bun', 'scripts/release/deploy-prod.ts', ...args]) !== 0) {
-    // deploy-prod rolled back on its own smoke failure, or stopped before deploying; either way a person looks first.
+    // deploy-prod refuses before deploying for reasons that say nothing about the release (the operation lock busy, a
+    // flaky check, a fetch error). Nothing deployed = production runs the version it ran before and the log has no new
+    // record of this sha: no queue close, one note, the next tick tries again (#524). Anything else (a deploy that
+    // happened, rolled back or not) closes the queue and a person looks first.
+    const now = await currentVersionId(appDir, '').catch(() => '')
+    const recorded = (await readReleaseLog()).some((r) => r.env === 'prod' && r.sha === action.sha && r.at >= startedAt)
+    if (now === before && !recorded) {
+      rmSync(watchMarker, { force: true })
+      askOnce(`refused ${action.sha}`, `deploy:prod of ${short(action.sha)} stopped before deploying (production still runs ${before}); the next tick tries again. Its output is in the tick's journal.`)
+      return 1
+    }
     await closeQueue(`production deploy of ${short(action.sha)} failed its smoke test or did not finish`)
     throw new Error('deploy:prod failed; the watch marker stays until a person checks production')
   }
@@ -215,6 +235,12 @@ async function promote(action: Extract<ReturnType<typeof decide>, { kind: 'promo
     let e = await read()
     if (!e.ok && /no requests/.test(e.detail)) {
       await Bun.sleep(120_000)
+      e = await read()
+    }
+    // An answer that cannot be read says nothing about production: read again for up to five minutes before it counts,
+    // so a Cloudflare analytics outage does not roll back a good release (#524).
+    for (let i = 0; i < 5 && !e.ok && /^unreadable/.test(e.detail); i++) {
+      await Bun.sleep(60_000)
       e = await read()
     }
     if (!e.ok) failed = `prod errors after deploy: ${e.detail}`
@@ -287,6 +313,8 @@ async function closeQueue(reason: string): Promise<boolean> {
   try {
     closed = set.ok && !!readClosed()
   } catch {}
-  note83(closed ? `queue closed: ${reason}` : `FAILED TO CLOSE THE QUEUE (${set.stderr.trim() || 'not closed on re-read'}). Close it by hand: bun run queue close --reason "${reason}"`)
+  // The note says how to reopen: nothing reopens the queue on its own (#524).
+  const reopen = ` Nothing merges or ships until a person checks production and runs \`bun run queue open\`; if the train also says the watch marker stays, remove ${watchMarker} after checking.`
+  note83(closed ? `queue closed: ${reason}.${reopen}` : `FAILED TO CLOSE THE QUEUE (${set.stderr.trim() || 'not closed on re-read'}). Close it by hand: bun run queue close --reason "${reason}"`)
   return closed
 }

@@ -6,7 +6,8 @@
 //        bun run queue open                     opens it again
 // Reorder with labels on GitHub: hotfix > p0 > p1 > p2 (none) > p3. Labels order; they never let anything through.
 import { join } from 'node:path'
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { blockers, diffPaths, latestVerdict, type Pr } from './lib/automerge.ts'
 import { capLeft, closedFromApi, DAILY_CAP, order, priorityOf, takeable, TREE_CLOSED_VAR } from './lib/queue.ts'
 import { tierOfAll } from './lib/risk-tier.ts'
@@ -38,6 +39,18 @@ type Raw = {
 }
 const fields = 'number,state,title,isDraft,baseRefName,headRefOid,body,labels'
 
+/** Best effort: true when the comment was written on #83. */
+const note83 = (text: string) =>
+  Bun.spawnSync(['tk', 'comment', 'forgejo:otto/mamoru#83', `${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC [queue] ${text}`], { stdout: 'pipe', stderr: 'pipe', timeout: 30_000 }).exitCode === 0
+/** A note once per key (the last one sent), so a tick every ten minutes does not repeat it (#524). */
+function noteOnce(key: string, text: string) {
+  const dir = process.env.MAMORU_TRAIN_STATE ?? join(homedir(), '.local/state/mamoru-app')
+  const file = join(dir, 'queue-last-note')
+  if ((existsSync(file) ? readFileSync(file, 'utf8') : '') === key || !note83(text)) return
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(file, key)
+}
+
 const sub = process.argv[2]
 if (sub === 'close' || sub === 'open') {
   const i = process.argv.indexOf('--reason')
@@ -46,7 +59,7 @@ if (sub === 'close' || sub === 'open') {
   if (sub === 'close') gh(['variable', 'set', TREE_CLOSED_VAR, '-R', repo, '--body', reason])
   else gh(['variable', 'delete', TREE_CLOSED_VAR, '-R', repo])
   const note = sub === 'close' ? `queue closed: ${reason}` : 'queue open'
-  Bun.spawnSync(['tk', 'comment', 'forgejo:otto/mamoru#83', `${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC [queue] ${note}`])
+  note83(note)
   console.log(note)
   process.exit(0)
 }
@@ -134,12 +147,19 @@ const status = Bun.spawnSync(['bun', 'scripts/release/coord.ts', 'status'], { cw
 // `free`, or `free (last holder ..., lapsed ...)` for a lease that expired: both can be claimed.
 if (!/^free\b/.test(status)) {
   console.log(`lease not free (${status}); nothing merged. A coordinator holding it can run this with --apply as itself.`)
+  // Once per holder and batch, so a lease held by an idle session is visible instead of a silent stall (#524).
+  noteOnce(`held ${status.split(' since')[0]} ${eligible.map((p) => p.number).join(',')}`, `${eligible.length} pull request(s) could merge on their own (${eligible.map((p) => `#${p.number}`).join(' ')}) but the lease is ${status}`)
   process.exit(0)
 }
+// merge-pr.sh runs main as it is and refuses any checkout that is not a clean `main` at origin/main. The tick's own
+// clone is pinned (detached) on purpose, so the merge runs in a second clone kept on main (MAMORU_MERGE_CHECKOUT,
+// ops/systemd/README.md); without it, the checkout this runs from (a session on main).
+const mergeRoot = process.env.MAMORU_MERGE_CHECKOUT ?? root
 const batch = eligible.slice(0, left)
 const note = `automerge: ${batch.map((p) => `#${p.number}`).join(' ')}`
-if (run(['bun', 'scripts/release/coord.ts', 'claim', '--as', as, '--note', note]) !== 0) process.exit(1)
+if (run(['bun', 'scripts/release/coord.ts', 'claim', '--as', as, '--note', note, '--quiet']) !== 0) process.exit(1)
 let failed = 0
+const merged: number[] = []
 try {
   for (const p of batch) {
     console.log(`\n== merging #${p.number}`)
@@ -156,7 +176,7 @@ try {
     // merge-pr.sh refuses when the branch moved after this check (MAMORU_EXPECT_HEAD).
     if (// --keep-branch: should the author push after the last check, main gets the reviewed commit and the newer one stays
     // on its branch, open, instead of going with a deleted branch.
-    run(['scripts/merge-pr.sh', String(p.number), '--keep-branch'], { MAMORU_COORD_AS: as, MAMORU_EXPECT_HEAD: now.headRefOid, MAMORU_PREPUSH_CHECK: '1' }) !== 0) {
+    Bun.spawnSync([join(mergeRoot, 'scripts/merge-pr.sh'), String(p.number), '--keep-branch'], { cwd: mergeRoot, stdout: 'inherit', stderr: 'inherit', env: { ...process.env, MAMORU_COORD_AS: as, MAMORU_EXPECT_HEAD: now.headRefOid, MAMORU_PREPUSH_CHECK: '1' } }).exitCode !== 0) {
       failed++
       // Off again only if the pull request is still open: a merge that happened while the script saw a failure stays
       // counted, and a failed read leaves the label on (over-counts).
@@ -164,9 +184,12 @@ try {
       if (st.exitCode === 0 && st.stdout.toString().trim() === 'OPEN') Bun.spawnSync(['gh', 'pr', 'edit', String(p.number), '-R', repo, '--remove-label', AUTOMERGED])
       continue
     }
+    merged.push(p.number)
     gh(['pr', 'comment', String(p.number), '-R', repo, '--body', `Merged by the merge queue (\`bun run queue\`): APTO on its head, deploy notes "None", every file T${tierOfAll(now.files)} or lower (otto/mamoru#514).`])
   }
 } finally {
-  run(['bun', 'scripts/release/coord.ts', 'release', '--as', as])
+  run(['bun', 'scripts/release/coord.ts', 'release', '--as', as, '--quiet'])
+  // The lease claims are quiet; what the queue did is said once here.
+  if (merged.length || failed) note83(`merged ${merged.map((n) => `#${n}`).join(' ') || 'nothing'}${failed ? `; ${failed} refused by merge-pr.sh (see the tick's journal)` : ''}`)
 }
 process.exit(failed === 0 ? 0 : 1)
