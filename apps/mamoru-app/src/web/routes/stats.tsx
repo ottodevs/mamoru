@@ -137,17 +137,17 @@ function SplitBar({ byToken, byChain }: { byToken?: StatsSlice[]; byChain?: Stat
 /**
  * otto/mamoru#518 (prototype v26e, review of 80225a1): the hero figures behave as the cards. Each shows its time; a figure
  * withheld now keeps its last published value with its date and the amber ⓘ, so Total value never drops the section and
- * Money working never disappears. Money working is a share of two figures: it reads as of the older one.
+ * Money working, a share of two figures, shows only while both are published now.
  */
 function Hero({ v }: { v: StatsView }) {
   const last = v.last ?? {}
   const dep = v.snapshots.totalDeposits ?? last.totalDeposits
   const depStale = !v.snapshots.totalDeposits && !!last.totalDeposits
-  // Review of d5e7e1a: a share is shown only from a numerator and denominator read together. A retained Money working
-  // is never divided by a Total value from another read (it could show a share that was never true); then it is left out.
-  const workRaw = v.snapshots.moneyWorking ?? last.moneyWorking
-  const work = workRaw && dep && (v.snapshots.moneyWorking && v.snapshots.totalDeposits ? true : workRaw.dataAsOf === dep.dataAsOf) ? workRaw : undefined
-  const workStale = depStale || (!v.snapshots.moneyWorking && !!last.moneyWorking)
+  // Reviews of d5e7e1a and 1cd3620: a share is shown only when both figures are published now. A retained Money working
+  // is never divided by any Total value (equal timestamps do not prove the same read), so it could show a share that
+  // was never true; withheld, it is left out until it is published again.
+  const work = v.snapshots.moneyWorking && v.snapshots.totalDeposits ? v.snapshots.moneyWorking : undefined
+  const workStale = false
   if (!dep) return null
   const workAt = work ? [work.dataAsOf, dep.dataAsOf].sort()[0]! : null
   return (

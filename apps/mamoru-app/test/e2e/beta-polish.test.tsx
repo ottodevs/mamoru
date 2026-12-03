@@ -141,11 +141,10 @@ describe('/stats APR card (#518)', () => {
     const v: StatsView = { ...fresh, snapshots: rest, last: { ...fresh.last, totalDeposits: { value: totalDeposits!.value, dataAsOf: at }, moneyWorking: { value: moneyWorking!.value, dataAsOf: at } } }
     const { html, text } = render(<StatsBody v={v} />)
     expect(text).toContain('Total value $9,824')
-    expect(text).toContain('Money working 95%')
+    // Money working is a share: retained, it is left out (never a share that may not have been true).
+    expect(html).not.toContain('data-testid="stats-working"')
     expect(html).toMatch(/data-testid="stats-deposits" data-stale="true"/)
-    expect(html).toMatch(/data-testid="stats-working" data-stale="true"/)
     expect(html).toContain('data-testid="stats-deposits-asof">2 Dec, 12:38 UTC')
-    expect(html).toContain('data-testid="stats-working-asof">2 Dec, 12:38 UTC')
     expect(text).toContain('Not updated since 2 Dec, 12:38 UTC. This is the last value Mamoru could confirm')
     // Only Money working withheld, Total value from a newer read: a retained numerator is never divided by another
     // read's denominator (it could show a share that was never true, e.g. 225 %), so Money working is left out.
@@ -154,9 +153,8 @@ describe('/stats APR card (#518)', () => {
     expect(w.html).not.toContain('data-testid="stats-working"')
     expect(w.html).not.toContain('225%')
     expect(w.html).not.toMatch(/data-testid="stats-deposits" data-stale/)
-    // Same read for both: the share shows, marked as the last one confirmed.
+    // Same timestamp is not the same read: a retained share is still left out.
     const s = render(<StatsBody v={{ ...fresh, snapshots: { ...rest, totalDeposits: { value: 3_000, dataAsOf: at } }, last: { moneyWorking: { value: 2_700, dataAsOf: at } } }} />)
-    expect(s.html).toMatch(/data-testid="stats-working" data-stale="true"/)
-    expect(s.html).toContain('90%')
+    expect(s.html).not.toContain('data-testid="stats-working"')
   })
 })
