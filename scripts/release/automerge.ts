@@ -20,6 +20,7 @@ function gh(args: string[]): string {
 
 type Raw = {
   number: number
+  state: string
   title: string
   isDraft: boolean
   baseRefName: string
@@ -27,7 +28,7 @@ type Raw = {
   body: string
   labels: { name: string }[]
 }
-const fields = 'number,title,isDraft,baseRefName,headRefOid,body,labels'
+const fields = 'number,state,title,isDraft,baseRefName,headRefOid,body,labels'
 const raw = JSON.parse(gh(['pr', 'list', '-R', repo, '--state', 'open', '--base', 'main', '--limit', '100', '--json', fields])) as Raw[]
 
 // Comments with their author come from the REST API: `gh pr list` does not give the login of each one reliably.
@@ -42,12 +43,17 @@ function files(r: Raw): string[] {
 }
 
 const full = (r: Raw): Pr => ({ ...r, labels: r.labels.map((l) => l.name), files: files(r), comments: comments(r.number) })
-// --recheck <pr> <reviewed sha>: merge-pr.sh calls it right before pushing main. merge-pr.sh has rebased and pushed
-// the branch by then, so the head is judged as the sha that was reviewed; everything else is read fresh.
+// --recheck <pr> <reviewed sha> <sha about to land>: merge-pr.sh calls it right before pushing main. The branch must
+// still point at what merge-pr.sh rebased and pushed (a later push is unreviewed work that would be left behind), the
+// pull request must be open, and the APTO must be on the reviewed sha; everything else is read fresh.
 if (recheckAt >= 0) {
-  const [n, reviewed] = [process.argv[recheckAt + 1], process.argv[recheckAt + 2]]
-  if (!n || !/^\d+$/.test(n) || !reviewed || !/^[0-9a-f]{40}$/.test(reviewed)) throw new Error('usage: automerge.ts --recheck <pr> <reviewed-sha>')
-  const why = blockers({ ...full(JSON.parse(gh(['pr', 'view', n, '-R', repo, '--json', fields])) as Raw), headRefOid: reviewed }, owner)
+  const [n, reviewed, landing] = process.argv.slice(recheckAt + 1, recheckAt + 4)
+  const sha = /^[0-9a-f]{40}$/
+  if (!n || !/^\d+$/.test(n) || !reviewed || !sha.test(reviewed) || !landing || !sha.test(landing))
+    throw new Error('usage: automerge.ts --recheck <pr> <reviewed-sha> <landing-sha>')
+  const now = full(JSON.parse(gh(['pr', 'view', n, '-R', repo, '--json', fields])) as Raw)
+  const why = blockers({ ...now, headRefOid: reviewed }, owner)
+  if (now.headRefOid !== landing) why.push(`branch head is ${now.headRefOid.slice(0, 7)}, not ${landing.slice(0, 7)} that would land`)
   for (const w of why) console.error(`#${n}: ${w}`)
   process.exit(why.length === 0 ? 0 : 1)
 }

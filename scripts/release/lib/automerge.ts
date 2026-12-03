@@ -13,7 +13,8 @@
  * (decide, rpc, uniswap-v3, domain...). Widening it is a decision recorded on otto/mamoru#83. */
 export const AUTOMERGE_PATHS: RegExp[] = [
   // Prose, specs and recorded evidence, minus any file an agent reads as instructions.
-  /^(docs|specs|evidence)\/(?!(.*\/)?(AGENTS|CLAUDE|GEMINI|SKILL)\.md$)[^.][^]*$/,
+  // Markdown only: specs/ also holds scorers and scripts (specs/004-loss-control/results/.../score.ts).
+  /^(docs|specs|evidence)\/(?!(.*\/)?(AGENTS|CLAUDE|GEMINI|SKILL)\.md$)(?!(.*\/)?\.)[^]*\.md$/,
   // Operator unit tests: no deployed code imports them, and the e2e harness (e2e-*.ts) is not one of them.
   /^apps\/mamoru-operator\/test\/[^/]+\.test\.ts$/,
   // Not Markdown elsewhere (.github/, .agents/, skills and rule files are Markdown) and no package: backtest reaches
@@ -48,6 +49,7 @@ export function deployNotesNone(body: string): boolean {
 
 export type Pr = {
   number: number
+  state: string
   title: string
   isDraft: boolean
   baseRefName: string
@@ -61,6 +63,7 @@ export type Pr = {
 /** Why this pull request cannot merge without a coordinator; empty when it can. */
 export function blockers(pr: Pr, owner: string): string[] {
   const out: string[] = []
+  if (pr.state !== 'OPEN') out.push(`state ${pr.state}`)
   if (pr.baseRefName !== 'main') out.push(`targets ${pr.baseRefName}, not main`)
   if (pr.isDraft) out.push('draft')
   if (/^\s*\[?wip\b/i.test(pr.title)) out.push('title says WIP')

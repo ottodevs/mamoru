@@ -7,6 +7,7 @@ const verdict = (v: 'APTO' | 'NO-GO', sha: string) =>
 const body = (notes: string) => `Ticket: x\n\n## What\n\nx\n\n## Risk\n\nlow\n\n## Deploy notes\n\n<!-- D1 migration ... -->\n${notes}\n`
 const pr = (over: Partial<Pr> = {}): Pr => ({
   number: 1,
+  state: 'OPEN',
   title: 'fix(app): x',
   isDraft: false,
   baseRefName: 'main',
@@ -24,7 +25,7 @@ describe('coordinatorReasons (allowlist)', () => {
       coordinatorReasons([
         'docs/process/releasing.md',
         'specs/014/spec.md',
-        'evidence/2026-11/run.json',
+        'evidence/2026-11/notes.md',
         'apps/mamoru-operator/test/state.test.ts',
       ]),
     ).toEqual([])
@@ -43,6 +44,8 @@ describe('coordinatorReasons (allowlist)', () => {
       'docs/AGENTS.md',
       'specs/014/CLAUDE.md',
       'docs/.hidden.md',
+      'specs/004-loss-control/results/harvest-modes-2026-11-22/score.ts',
+      'evidence/2026-11/run.json',
       'apps/mamoru-app/src/api/stats.ts',
       'apps/mamoru-app/src/web/pages/Home.tsx',
       'apps/mamoru-operator/src/operator.ts',
@@ -91,6 +94,7 @@ describe('blockers', () => {
   })
   it('each condition blocks on its own', () => {
     expect(blockers(pr({ isDraft: true }), 'ottodevs')).toEqual(['draft'])
+    expect(blockers(pr({ state: 'CLOSED' }), 'ottodevs')).toEqual(['state CLOSED'])
     expect(blockers(pr({ title: 'WIP: fix(app): x' }), 'ottodevs')).toEqual(['title says WIP'])
     expect(blockers(pr({ labels: ['hold'] }), 'ottodevs')).toEqual(['label hold'])
     expect(blockers(pr({ baseRefName: 'chore/x' }), 'ottodevs')).toEqual(['targets chore/x, not main'])
