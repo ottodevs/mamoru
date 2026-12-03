@@ -184,11 +184,16 @@ secondMethod.post('/', async (c) => {
     await recordPasskeyFlags(db, row.passkey_credential_id, { backupEligible: row.passkey_backup_eligible === 1, backedUp: row.passkey_backed_up === 1 }, transports)
   }
   // The backup and the owner set the account holds from creation, in getOwners order (the table #507 reads).
+  // A record, not a gate: the owners are in accounts.owners_json, which derives the address.
   const at = now.toISOString()
-  await db
-    .prepare('INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, owners_json, home_tx, updated_at) VALUES (?, ?, ?, ?, ?, NULL, ?)')
-    .bind(row.account_key, named.backup, kind, at, JSON.stringify(account.owners), at)
-    .run()
+  try {
+    await db
+      .prepare('INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, owners_json, home_tx, updated_at) VALUES (?, ?, ?, ?, ?, NULL, ?) ON CONFLICT(account_key) DO NOTHING')
+      .bind(row.account_key, named.backup, kind, at, JSON.stringify(account.owners), at)
+      .run()
+  } catch (e) {
+    console.error(`second method owner set not recorded for ${row.account_key}: ${e instanceof Error ? e.message : String(e)}`)
+  }
   c.set('accountKey', row.account_key)
   const out: OwnerResponse = { accountKey: accountRow.account_key, chainId: accountRow.chain_id, address: accountRow.address, owners: ownersOf(accountRow), deployed: false }
   return c.json(out, 201)
