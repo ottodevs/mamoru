@@ -65,6 +65,8 @@ export function createApp(options: AppOptions = {}) {
     // Single choke point: any route that resolves an account sets c.var.accountKey; this records it.
     try {
       await next()
+      // otto/mamoru#504: sliding session, on the final response so a hand-built Response carries it too.
+      await c.var.auth.commit(c)
     } finally {
       if (c.var.accountKey) recordActivity(c, c.var.accountKey)
     }
