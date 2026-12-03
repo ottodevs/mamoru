@@ -1,0 +1,150 @@
+// otto/mamoru#461 (step 1): on the proxy's history lane (`?lane=history`), a wide finalized range HyperSync cannot serve
+// now is refused as queued, never paged through the keyed providers; every other request, and a narrow history range,
+// is served as before.
+import { describe, expect, test } from 'bun:test'
+import { createPublicClient, http } from 'viem'
+import { MinuteLimiter, type HyperSyncConfig } from '../src/hypersync.ts'
+import { HISTORY_QUEUED, HISTORY_QUEUED_CODE, historyLaneUrl, historyQueued, startRpcProxy } from '../src/rpc-proxy.ts'
+
+const TOKEN = 'test-token-not-real'
+const HS = 'https://8453.hypersync.xyz'
+const UPSTREAM = 'https://base.rpc-upstream.test/k'
+const WITNESS = 'https://base-rpc.publicnode.com'
+const ADDR = '0x00000000000000000000000000000000000000aa'
+const TOPIC = `0x${'dd'.repeat(32)}`
+const hex = (n: number) => `0x${n.toString(16)}`
+const blockHash = (n: number) => `0x${'b'.repeat(8)}${n.toString(16).padStart(56, '0')}`
+const rpcLog = (block: number) => ({ address: ADDR, topics: [TOPIC], data: '0x', blockNumber: hex(block), blockHash: blockHash(block), transactionHash: `0x${'c'.repeat(56)}${block.toString(16).padStart(8, '0')}`, transactionIndex: '0x0', logIndex: '0x0', removed: false })
+const LOGS = [1_000, 3_000, 8_500, 9_400]
+
+/** Providers with 1,000-block log pages (two pages: 2,000 blocks), finalized at 9,000, head 10,000; HyperSync refusing for rate or answering. */
+function world(o: { hyperUp?: boolean } = {}) {
+  const pages: { url: string; from: number; to: number }[] = []
+  const hsBodies: any[] = []
+  const fetch = async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body))
+    if (url.startsWith(HS)) {
+      hsBodies.push(body)
+      if (!o.hyperUp) return new Response('', { status: 429 })
+      const rows = LOGS.filter((b) => b >= body.from_block && b < body.to_block).map((b) => ({ ...rpcLog(b), block_number: b, block_hash: blockHash(b), transaction_hash: rpcLog(b).transactionHash, transaction_index: 0, log_index: 0, topic0: TOPIC }))
+      return Response.json({ data: [{ logs: rows }], archive_height: 9_500, next_block: body.to_block })
+    }
+    const answer = (result: unknown) => Response.json({ jsonrpc: '2.0', id: body.id, result })
+    if (body.method === 'eth_chainId') return answer('0x2105')
+    if (body.method === 'eth_blockNumber') return answer(hex(10_000))
+    if (body.method === 'eth_getBlockByNumber' && body.params[0] === 'finalized') return answer({ number: hex(9_000), hash: blockHash(9_000) })
+    if (body.method === 'eth_getBlockByNumber') return answer({ number: body.params[0], hash: blockHash(Number(body.params[0])) })
+    const [from, to] = [Number(body.params[0].fromBlock), Number(body.params[0].toBlock)]
+    pages.push({ url, from, to })
+    return answer(LOGS.filter((b) => b >= from && b <= to).map(rpcLog))
+  }
+  const hypersync: HyperSyncConfig = { url: HS, token: TOKEN, limiter: new MinuteLimiter(100), fetch }
+  return { fetch, hypersync, pages, hsBodies }
+}
+
+function proxyOf(w: ReturnType<typeof world>, o: { hypersync?: HyperSyncConfig | null } = {}) {
+  return startRpcProxy(UPSTREAM, {
+    fetch: w.fetch,
+    fallbacks: [WITNESS],
+    logRanges: { 'rpc-upstream.test': 1_000, 'publicnode.com': 1_000 },
+    chunkLogs: false,
+    hypersync: o.hypersync === undefined ? w.hypersync : o.hypersync,
+    hypersyncMinBlocks: 100,
+    hypersyncSpotBlocks: 10,
+    finalizedWaitMs: 100,
+  })
+}
+
+async function getLogs(url: string, from: number, to: number) {
+  const res = await fetch(url, { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getLogs', params: [{ address: ADDR, topics: [TOPIC], fromBlock: hex(from), toBlock: hex(to) }] }) })
+  return (await res.json()) as { result?: unknown[]; error?: { code: number; message: string; data?: { reason?: string; retryAfterMs?: number } } }
+}
+
+describe('the history lane (otto/mamoru#461 step 1)', () => {
+  test('a wide finalized history range HyperSync cannot serve now: queued, not one keyed page asked', async () => {
+    const w = world()
+    const proxy = proxyOf(w)
+    try {
+      const r = await getLogs(historyLaneUrl(`${proxy.url}c/engine`), 1_000, 8_999)
+      expect(r.result).toBeUndefined()
+      expect(r.error?.code).toBe(HISTORY_QUEUED_CODE)
+      expect(r.error?.data?.reason).toBe(HISTORY_QUEUED)
+      expect(r.error?.data?.retryAfterMs).toBeGreaterThan(0)
+      expect(historyQueued(r.error)).toBe(true)
+      expect(w.hsBodies.length).toBe(1)
+      // Before: 8 pages of 1,000 blocks from the keyed upstream, plus their checks.
+      expect(w.pages).toEqual([])
+    } finally {
+      proxy.stop()
+    }
+  })
+
+  test('the same range on the engine path without the lane (a decision read): the providers serve it, as before', async () => {
+    const w = world()
+    const proxy = proxyOf(w)
+    try {
+      const r = await getLogs(`${proxy.url}c/engine`, 1_000, 8_999)
+      expect((r.result ?? []).length).toBe(3)
+      expect(w.pages.length).toBe(8)
+    } finally {
+      proxy.stop()
+    }
+  })
+
+  test('a narrow history range (two pages or less below finalized) is served by the providers', async () => {
+    const w = world()
+    const proxy = proxyOf(w)
+    try {
+      // 2,000 blocks at or below finalized, 1,000 above it.
+      const r = await getLogs(historyLaneUrl(`${proxy.url}c/engine`), 7_001, 10_000)
+      expect((r.result ?? []).map((l: any) => Number(l.blockNumber))).toEqual([8_500, 9_400])
+      expect(w.pages.length).toBe(3)
+    } finally {
+      proxy.stop()
+    }
+  })
+
+  test('HyperSync up: the wide history range is its, with one spot page from the providers', async () => {
+    const w = world({ hyperUp: true })
+    const proxy = proxyOf(w)
+    try {
+      const r = await getLogs(historyLaneUrl(`${proxy.url}c/engine`), 1_000, 8_999)
+      expect((r.result ?? []).map((l: any) => Number(l.blockNumber))).toEqual([1_000, 3_000, 8_500])
+      expect(w.hsBodies.length).toBe(1)
+      expect(w.pages).toEqual([{ url: UPSTREAM, from: 8_990, to: 8_999 }])
+    } finally {
+      proxy.stop()
+    }
+  })
+
+  test('no HyperSync on this proxy: the history lane is served by the providers, as before', async () => {
+    const w = world()
+    const proxy = proxyOf(w, { hypersync: null })
+    try {
+      const r = await getLogs(historyLaneUrl(`${proxy.url}c/engine`), 1_000, 8_999)
+      expect((r.result ?? []).length).toBe(3)
+      expect(w.pages.length).toBe(8)
+    } finally {
+      proxy.stop()
+    }
+  })
+
+  test('a viem client gets the queued error once: no retry spends HyperSync again', async () => {
+    const w = world()
+    const proxy = proxyOf(w)
+    try {
+      const client = createPublicClient({ transport: http(historyLaneUrl(`${proxy.url}c/engine`)) })
+      const e = await client.getLogs({ address: ADDR, fromBlock: 1_000n, toBlock: 8_999n }).catch((x) => x)
+      expect(e).toBeInstanceOf(Error)
+      expect(String((e as { details?: string }).details)).toContain('queued')
+      expect(w.hsBodies.length).toBe(1)
+      expect(w.pages).toEqual([])
+    } finally {
+      proxy.stop()
+    }
+  })
+
+  test('historyLaneUrl keeps the component path', () => {
+    expect(historyLaneUrl('http://127.0.0.1:4000/c/engine')).toBe('http://127.0.0.1:4000/c/engine?lane=history')
+  })
+})

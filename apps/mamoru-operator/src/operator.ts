@@ -66,6 +66,7 @@ import { ONE_ACTION_GAS_UNITS, gasReserveAlertOverrideFromEnv, gasReserveAlertWe
 import { Lock } from './lock.ts'
 import { classifyEngineError, EngineHealthTracker, GasReserveTracker, logErr, RELAYER_READ_MS, RelayerWatch, safeMetrics, SLOT_BUSY_ALERT_MS, type EngineHealthSnapshot, type GasReserveSnapshot, type RelayerBalance } from './metrics.ts'
 import type { Relayer } from './relayer.ts'
+import { historyLaneUrl } from './rpc-proxy.ts'
 import { yieldFee, YIELD_FEE_BPS, YIELD_FEE_FROM } from './yield-fee.ts'
 import { revertData } from './bundler.ts'
 import { readChainUsage, readPolicyBudgets, type ChainUsage } from './session-usage.ts'
@@ -602,6 +603,13 @@ const MONAD_CATCH_UP_BLOCKS = 10_000n
  * whole on every review for hours. In slices, what was read is kept and the next review goes on from there.
  */
 const BASE_CATCH_UP_BLOCKS = 40_000n
+/**
+ * otto/mamoru#461 (step 1): the widest history read at or below the finalized block on Base when the proxy has HyperSync
+ * (about 11.6 days of 0.2 s blocks). HyperSync pages a range in a few requests; a bound keeps one read within a page or two
+ * of the shared minute budget (MAMORU_HYPERSYNC_RPM), so a 12M-block backfill is three reads that each stay read, not one
+ * that a spent budget throws away on every review.
+ */
+const BASE_FINALIZED_HISTORY_BLOCKS = 5_000_000n
 /** otto/mamoru#358: an unchanged held-history read error is logged again after this long. */
 const HELD_HISTORY_ERROR_LOG_MS = 15 * 60_000
 /** otto/mamoru#358: how long a Monad review keeps reading those slices after its decision, while far behind. */
@@ -761,6 +769,13 @@ export type OperatorConfig = {
    * engine loops and nothing else. Absent: the live operator, as always.
    */
   shadow?: boolean
+  /**
+   * otto/mamoru#461 (step 1): this operator's proxy reads wide finalized log ranges from HyperSync (boot.ts: the same
+   * token and chain the proxy uses). On Base the engines then read position history on the proxy's history lane
+   * (queued, never paged through the keyed providers, when HyperSync cannot serve it), the finalized part in reads of
+   * BASE_FINALIZED_HISTORY_BLOCKS, and the mint block of every position new to the cursor. Absent: as before.
+   */
+  historyHyperSync?: boolean
   /**
    * otto/mamoru#523: a shadow's relayer is its own unfunded key; whether the live relayer could pay a bundle (the hold
    * RELAYER_NATIVE_LOW) is read at the live relayer's address. Absent: this operator's relayer, as always.
@@ -9314,7 +9329,10 @@ export class Operator {
         ...(this.cfg.chainId === BRIDGE_MONAD_CHAIN_ID ? { historyStepBlocks: MONAD_HISTORY_STEP_BLOCKS, historyLagBlocks: MONAD_HISTORY_LAG_BLOCKS, historyReadMs: MONAD_HISTORY_READ_MS, catchUpBlocks: MONAD_CATCH_UP_BLOCKS } : this.offBase() ? {} : { catchUpBlocks: BASE_CATCH_UP_BLOCKS }),
         // otto/mamoru#461: on Base, lean position-history reads for the accounts in the `engine_history_lean` scope (read at
         // every review), from the mint blocks recorded for this account's positions (onMinted). Same events either way.
-        ...(this.offBase() ? {} : { historyLean: () => this.inScope(acc, 'engine_history_lean'), mintedAt: acc.admittedAt ?? {} }),
+        ...(this.offBase() ? {} : { historyLean: () => this.inScope(acc, 'engine_history_lean'), mintedAt: { ...acc.mintBlocks, ...acc.admittedAt } }),
+        // otto/mamoru#461 (step 1): with HyperSync behind the proxy, history on its history lane (never paged through the
+        // keyed providers), the finalized part in wide reads, and the mint block of every position read once.
+        ...(this.offBase() || !this.cfg.historyHyperSync ? {} : { mintLookup: true, historyRpcUrl: historyLaneUrl(this.cfg.rpcUrl), historyFinalizedStep: BASE_FINALIZED_HISTORY_BLOCKS }),
         sessions,
         priorIncluded,
         carried: acc.carried ?? [],
@@ -9407,6 +9425,13 @@ export class Operator {
           if (!acc.admittedTokenIds || acc.admittedTokenIds.includes(id)) return
           acc.admittedTokenIds = [...acc.admittedTokenIds, id]
           if (block !== undefined) acc.admittedAt = { ...acc.admittedAt, [id]: block.toString() }
+          this.store.save()
+        },
+        // otto/mamoru#461 (step 1): a mint block read once is kept, so it is never read again (not after a restart either).
+        onMintBlocks: (minted) => {
+          const next = { ...acc.mintBlocks }
+          for (const [id, block] of minted) next[id] = block.toString()
+          acc.mintBlocks = next
           this.store.save()
         },
         // Sol review round 2 #4: never more admitted positions than one bounded read sees (chain.ts MAX_INVENTORY).

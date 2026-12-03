@@ -227,6 +227,12 @@ export type AccountState = {
   /** Sol review round 2 #3: the block each admitted id was minted in; a read from before it never prunes the id. */
   admittedAt?: Record<string, string>
   /**
+   * otto/mamoru#461 (step 1): the block each position the engine did not mint itself (sent to the Safe, or minted before
+   * the record) was minted in, read once from the chain (EngineConfig.mintLookup). The floor of its history, never pruned
+   * with `admittedAt`: a chain fact, whoever holds the NFT.
+   */
+  mintBlocks?: Record<string, string>
+  /**
    * otto/mamoru#184: the account's admitted positions at its last decided review, for the other accounts' depth
    * sizing. Kept across stops and restarts: a lapsed session leaves its positions in the pool. Liquidity as a decimal
    * string; null when an entry was decided before any review recorded them (unknown, as with no view). `entering`:

@@ -881,6 +881,8 @@ export async function bootOperator(o: BootOptions) {
       ...(homeClient ? { homeClient } : {}),
       ...(returnHome ? { returnHome } : {}),
       ...(o.shadow ? { shadow: true, ...(relayerReadAddress ? { relayerReadAddress } : {}) } : {}),
+      // otto/mamoru#461 (step 1): the proxy reads wide finalized ranges from HyperSync (the same token, chain and fork test).
+      ...(backfillHyper ? { historyHyperSync: true } : {}),
       decisionLog: new DecisionLog(o.stateDir),
     },
     client,

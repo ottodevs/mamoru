@@ -103,6 +103,18 @@ export type ObserveInput = {
   depositsCursor?: DepositsCursor
   /** otto/mamoru#461: the history cursor's lean reads (`HistoryLean`); absent: as before. */
   historyLean?: HistoryLean
+  /**
+   * otto/mamoru#461 (step 1): the client the position history is read with (its log reads and their block checks). The
+   * operator points it at its proxy's history lane, where a wide finalized range HyperSync cannot serve now is refused
+   * as queued (HISTORY_QUEUED) instead of paged through the keyed providers. Absent: `client`, as before.
+   */
+  historyClient?: PublicClient
+  /**
+   * otto/mamoru#461 (step 1): the history cursor reads what is at or below the finalized block in reads of up to this
+   * many blocks (0: the whole finalized part in one read) instead of `catchUpBlocks` slices (`readPositionHistoryFrom`
+   * `finalStep`). Absent: `catchUpBlocks` everywhere, as before.
+   */
+  historyFinalizedStep?: bigint
   intents: Observation['intents']
   slot: Observation['slot']
   twapWindowSeconds: number
@@ -325,10 +337,11 @@ export async function observe(client: PublicClient, input: ObserveInput): Promis
       // `details` is the JSON-RPC error message (why the proxy rejected the range); viem's first line is generic.
       throw e instanceof ReasonError ? e : new ReasonError('OBS_RPC_UNAVAILABLE', `logs: ${(e as { details?: string }).details ?? e.message.split('\n')[0]}`)
     })
+  const hc = input.historyClient ?? client
   const cursorRead = input.historyCursor
-    ? await logs(readPositionHistoryFrom(client, input.historyCursor, input.allowedTokenIds, input.historyFromBlock, blockNumber, safe.number, safe.hash, reg, input.catchUpBlocks, input.historyLean))
+    ? await logs(readPositionHistoryFrom(hc, input.historyCursor, input.allowedTokenIds, input.historyFromBlock, blockNumber, safe.number, safe.hash, reg, input.catchUpBlocks, input.historyLean, input.historyFinalizedStep))
     : null
-  const history = cursorRead ? cursorRead.events : await logs(readPositionHistory(client, input.allowedTokenIds, input.historyFromBlock, blockNumber, reg))
+  const history = cursorRead ? cursorRead.events : await logs(readPositionHistory(hc, input.allowedTokenIds, input.historyFromBlock, blockNumber, reg))
   const owed = applyPrincipal(new Map(), history)
   const positions = await readPositions(client, multicall3, acct, tokenIds, blockNumber, input, owed, pools)
   const ethPricePool = pools.find((p) => p.name === input.ethPricePool)
@@ -645,6 +658,67 @@ export async function readPositionHistory(client: PublicClient, tokenIds: readon
   return events.sort(byChainOrder)
 }
 
+const NFT_TRANSFER_TOPIC = toEventSelector('Transfer(address,address,uint256)')
+const ZERO_TOPIC = numberToHex(0n, { size: 32 })
+/** otto/mamoru#461 (step 1): at most this many tokenIds in one mint-block read (the OR list of its last topic). */
+export const MINT_READ_MAX_IDS = 100
+
+/**
+ * otto/mamoru#461 (step 1): the block each of `tokenIds` was minted in, from the position manager's
+ * `Transfer(0x0, to, tokenId)` at or below the finalized block, in one eth_getLogs over [0, finalized] filtered by topic
+ * (the operator's proxy hands it to HyperSync). The mint, not the block a position reached the Safe in: an NFT sent to
+ * the Safe carries the principal its earlier owners decreased and did not collect (`tokensOwed`), so its history for
+ * accounting (applyPrincipal) starts at its mint, whoever held it since.
+ *
+ * `minted`: the ids found. `through`: the finalized block read up to. `absent`: ids not found there whose `ownerOf` at
+ * `through` reverts (no such token then): minted after it, so they have no history at or below it. An id not found whose
+ * token did exist at `through` (an answer that left its mint out), or whose check failed, is in neither: the caller
+ * reads it again later. A failed log read throws.
+ */
+export async function readMintBlocks(client: PublicClient, tokenIds: readonly bigint[], registry: Registry = baseRegistry): Promise<{ minted: Map<string, bigint>; through: bigint; absent: string[] }> {
+  const final = (await client.getBlock({ blockTag: 'finalized' })).number
+  if (final === null || final === undefined) throw new ReasonError('OBS_RPC_UNAVAILABLE', 'no finalized block to read mint blocks to')
+  const minted = new Map<string, bigint>()
+  const npm = address('NonfungiblePositionManager', registry).toLowerCase()
+  for (let i = 0; i < tokenIds.length; i += MINT_READ_MAX_IDS) {
+    const ids = tokenIds.slice(i, i + MINT_READ_MAX_IDS)
+    const raw = (await client.request({
+      method: 'eth_getLogs',
+      params: [{ address: address('NonfungiblePositionManager', registry), topics: [NFT_TRANSFER_TOPIC, ZERO_TOPIC, null, ids.map((id) => numberToHex(id, { size: 32 }))], fromBlock: '0x0', toBlock: numberToHex(final) }],
+    } as never)) as { address?: string; topics?: Hex[]; blockNumber?: Hex | null; removed?: boolean }[]
+    for (const l of raw) {
+      // Only a mint of the position manager, at or below the block asked for.
+      if (l.removed || !l.blockNumber || l.address?.toLowerCase() !== npm || l.topics?.length !== 4 || l.topics[0]?.toLowerCase() !== NFT_TRANSFER_TOPIC || BigInt(l.topics[1]!) !== 0n) continue
+      const id = BigInt(l.topics[3]!).toString()
+      const block = BigInt(l.blockNumber)
+      if (block > final) continue
+      // A tokenId is minted once; the earliest is kept should a source answer twice.
+      const had = minted.get(id)
+      if (had === undefined || block < had) minted.set(id, block)
+    }
+  }
+  const absent: string[] = []
+  for (const id of tokenIds) {
+    if (minted.has(id.toString())) continue
+    try {
+      await client.readContract({ address: address('NonfungiblePositionManager', registry), abi: nonfungiblePositionManagerAbi, functionName: 'ownerOf', args: [id], blockNumber: final })
+    } catch (e) {
+      // Only a revert says the token did not exist then; a transport failure says nothing.
+      if (reverted(e)) absent.push(id.toString())
+    }
+  }
+  return { minted, through: final, absent }
+}
+
+/** Whether a failed call was the contract reverting (viem's ContractFunctionRevertedError, or a node's "execution reverted"). */
+function reverted(e: unknown): boolean {
+  for (let x: any = e, i = 0; x && i < 8; x = x.cause, i++) {
+    if (x.name === 'ContractFunctionRevertedError' || x.name === 'ContractFunctionZeroDataError') return true
+    if (typeof x.details === 'string' && /execution reverted|invalid token id/i.test(x.details)) return true
+  }
+  return false
+}
+
 /** Position history already read for `fromBlock`, up to `through` (a safe block whose hash is `hash`), and for which tokenIds. Owned by one engine. */
 export type HistoryCursor = {
   fromBlock: bigint
@@ -751,6 +825,14 @@ function resetCursor(cursor: HistoryCursor, fromBlock: bigint): void {
  * far from its origin, an RPC outage) is read in slices of it that end at safe blocks whose hash holds across the
  * read. After CATCH_UP_MS the slices read so far are committed to `cursor` (each one holds on its own) and the read
  * fails with OBS_RPC_UNAVAILABLE; the next call goes on from there.
+ *
+ * otto/mamoru#461 (step 1): with `finalStep`, what is at or below the finalized block is read in reads of up to
+ * `finalStep` blocks (0: all of it in one read) instead of `catchUpBlocks` slices: the operator's proxy hands a finalized
+ * range to HyperSync, which pages it in a few requests, where 40,000-block slices cost four keyed log requests and three
+ * block checks each (live 3 Dec on Base: 8 to 14 million blocks per backfill). Each read keeps the gate of #339 as a
+ * slice does: the hash of its last block is the same before and after it, and the block before it still has the hash
+ * it was kept with. Above the finalized block, `catchUpBlocks` slices as before. The finalized block is read once per
+ * call, and only when a range wider than one slice is left to read.
  */
 export async function readPositionHistoryFrom(
   client: PublicClient,
@@ -767,10 +849,30 @@ export async function readPositionHistoryFrom(
   catchUpBlocks?: bigint,
   /** otto/mamoru#461: lean reads (HistoryLean); absent: as before. */
   lean?: HistoryLean,
+  /** otto/mamoru#461 (step 1): the widest read at or below the finalized block (0: no limit); absent: `catchUpBlocks` slices there too. */
+  finalStep?: bigint,
 ): Promise<{ events: ChainPositionEvent[]; next: HistoryCursor }> {
   const next: HistoryCursor = { ...cursor, ids: new Set(cursor.ids), events: [...cursor.events], backfill: cursor.backfill ?? null }
   const step = catchUpBlocks !== undefined && catchUpBlocks > 0n ? catchUpBlocks : undefined
   const deadline = Date.now() + CATCH_UP_MS
+  // otto/mamoru#461 (step 1): the finalized block, read once per call and only when a wide range is left (null: unknown,
+  // then every slice is a `catchUpBlocks` one, as before).
+  let finalized: bigint | null | undefined
+  const finalizedNow = async (): Promise<bigint | null> => {
+    if (finalized === undefined) finalized = await client.getBlock({ blockTag: 'finalized' }).then((b) => b.number ?? null, () => null)
+    return finalized
+  }
+  // The last block of the next slice after `through`, never past `limit`: a finalized range in one read of up to
+  // `finalStep` blocks when that is wider than a slice, a `catchUpBlocks` slice otherwise.
+  const sliceEnd = async (through: bigint, limit: bigint): Promise<bigint> => {
+    const plain = through + step! < limit ? through + step! : limit
+    if (finalStep === undefined || limit - through <= step!) return plain
+    const f = await finalizedNow()
+    if (f === null) return plain
+    const cap = f < limit ? f : limit
+    const wide = finalStep > 0n && through + finalStep < cap ? through + finalStep : cap
+    return wide > plain ? wide : plain
+  }
   // A slice [from, to] read whole: the hash of `to` is the same before the read and after it, and the block before
   // `from` still has the hash it was kept with (`prev`), so the slice joins the ones before it on one chain. Otherwise
   // the observation fails and nothing read in this call is kept (gate of #339: no events of a reorged-out branch kept
@@ -841,7 +943,7 @@ export async function readPositionHistoryFrom(
     while (b.through < next.through) {
       next.backfill = b
       pause('backfill', b.through, next.through)
-      const to = b.through + step < next.through ? b.through + step : next.through
+      const to = await sliceEnd(b.through, next.through)
       const r = await sliced(() => slice(fresh, b.through + 1n, to, b.hash))
       // Its last slice ends at the cursor's block, which must still be the one the cursor holds.
       if (to === next.through && r.hash !== next.hash) throw new ReasonError('OBS_BLOCK_INCONSISTENT', `block ${to} changed hash during the history read`)
@@ -862,7 +964,7 @@ export async function readPositionHistoryFrom(
   const stable = safeBlock < toBlock ? safeBlock : toBlock
   while (step !== undefined && stable - next.through > step) {
     pause('cursor', next.through, stable)
-    const to = next.through + step
+    const to = await sliceEnd(next.through, stable)
     const r = await sliced(() => slice([...next.ids].map(BigInt), next.through + 1n, to, next.hash))
     next.events.push(...r.events)
     next.through = to
