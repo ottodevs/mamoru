@@ -8,7 +8,7 @@
 // is one that needs coordination (below). merge-pr.sh still does the rest: rebase, overlap check, signatures, the e2e
 // rule and CI on the rebased sha.
 
-/** Files whose change needs a coordinator at merge, with why. Tests under them do not count. */
+/** Files whose change needs a coordinator at merge, with why. */
 export const NEEDS_COORDINATOR: { re: RegExp; why: string }[] = [
   { re: /^migrations\//, why: 'D1 migration (numbered at merge)' },
   { re: /^apps\/mamoru-operator\/(?!test\/)/, why: 'operator (redeploy by the coordinator)' },
@@ -23,13 +23,11 @@ export const NEEDS_COORDINATOR: { re: RegExp; why: string }[] = [
   { re: /(^|\/)wrangler\.(toml|jsonc?)$/, why: 'Worker configuration' },
 ]
 
-const isTest = (path: string) => /(^|\/)test\/|\.test\.ts$/.test(path)
-
-/** Why the files need a coordinator: one line per reason, empty when they do not. */
+/** Why the files need a coordinator: one line per reason, empty when they do not. Every path counts, tests included
+ * (only the operator rule leaves its own test/ out), and a rename is passed as both its old and new path. */
 export function coordinatorReasons(files: string[]): string[] {
   const out = new Set<string>()
   for (const f of files) {
-    if (isTest(f) && !f.startsWith('contracts/')) continue
     const hit = NEEDS_COORDINATOR.find((n) => n.re.test(f))
     if (hit) out.add(`${hit.why}: ${f}`)
   }
@@ -39,12 +37,12 @@ export function coordinatorReasons(files: string[]): string[] {
 export type Comment = { author: string; body: string }
 
 /** The latest verdict review:pr posted, read only from comments by `owner` in the exact format review-pr.ts writes. */
-export function latestVerdict(comments: Comment[], owner: string): { verdict: 'APTO' | 'NO-GO'; sha7: string } | undefined {
+export function latestVerdict(comments: Comment[], owner: string): { verdict: 'APTO' | 'NO-GO'; sha: string } | undefined {
   for (let i = comments.length - 1; i >= 0; i--) {
     const c = comments[i]!
     if (c.author !== owner) continue
     const m = /^\*\*Independent review: (APTO|NO-GO)\*\* \(Codex `[^`]+`, at `([0-9a-f]{7,40})`, via `bun run review:pr`\)/.exec(c.body)
-    if (m) return { verdict: m[1] as 'APTO' | 'NO-GO', sha7: m[2]! }
+    if (m) return { verdict: m[1] as 'APTO' | 'NO-GO', sha: m[2]! }
   }
   return undefined
 }
@@ -79,7 +77,9 @@ export function blockers(pr: Pr, owner: string): string[] {
   const v = latestVerdict(pr.comments, owner)
   if (!v) out.push('no review:pr verdict')
   else if (v.verdict !== 'APTO') out.push('latest verdict NO-GO')
-  else if (!pr.headRefOid.startsWith(v.sha7)) out.push(`APTO is on ${v.sha7}, head is ${pr.headRefOid.slice(0, 7)}`)
+  // The full sha only: a 7-character prefix can be matched by a crafted commit. Verdicts before #506 carry 7 and need a
+  // new review:pr run to be eligible.
+  else if (v.sha.length !== 40 || v.sha !== pr.headRefOid) out.push(`APTO is on ${v.sha.slice(0, 7)}${v.sha.length !== 40 ? ' (short sha: run review:pr again)' : ''}, head is ${pr.headRefOid.slice(0, 7)}`)
   if (!deployNotesNone(pr.body)) out.push('deploy notes are not "None"')
   if (pr.files.length === 0) out.push('no files')
   out.push(...coordinatorReasons(pr.files))

@@ -102,7 +102,7 @@ const verdict = parseVerdict(message)
 writeFileSync(join(work, 'codex-output.txt'), out, EXCL)
 if (!verdict) stop(`no verdict line from ${model} (exit ${run.exitCode}): nothing posted; output kept in ${join(work, 'codex-output.txt')}`)
 
-const comment = `**Independent review: ${verdict}** (Codex \`${model}\`, at \`${pr.headRefOid.slice(0, 7)}\`, via \`bun run review:pr\`). Advisory: the coordinator reads the findings and decides the merge.\n\n${message.slice(0, 60_000)}`
+const comment = `**Independent review: ${verdict}** (Codex \`${model}\`, at \`${pr.headRefOid}\`, via \`bun run review:pr\`). Advisory: the coordinator reads the findings and decides the merge.\n\n${message.slice(0, 60_000)}`
 const file = join(work, 'comment.md')
 writeFileSync(file, comment, EXCL)
 await $`gh pr comment ${number} -R ${REPO} -F ${file}`.quiet()

@@ -25,9 +25,8 @@ type Raw = {
   headRefOid: string
   body: string
   labels: { name: string }[]
-  files: { path: string }[] | null
 }
-const fields = 'number,title,isDraft,baseRefName,headRefOid,body,labels,files'
+const fields = 'number,title,isDraft,baseRefName,headRefOid,body,labels'
 const raw = JSON.parse(gh(['pr', 'list', '-R', repo, '--state', 'open', '--base', 'main', '--limit', '100', '--json', fields])) as Raw[]
 
 // Comments with their author come from the REST API: `gh pr list` does not give the login of each one reliably.
@@ -35,10 +34,10 @@ function comments(n: number) {
   const list = JSON.parse(gh(['api', '--paginate', '--slurp', `repos/${repo}/issues/${n}/comments?per_page=100`])) as { user: { login: string }; body: string }[][]
   return list.flat().map((c) => ({ author: c.user.login, body: c.body }))
 }
-// The files field stops at 100; a larger pull request is read in full.
+// Every changed path from the REST API, a rename as both its old and its new name (the files field gives only the new).
 function files(r: Raw): string[] {
-  if (r.files && r.files.length < 100) return r.files.map((f) => f.path)
-  return gh(['pr', 'diff', String(r.number), '-R', repo, '--name-only']).split('\n').filter(Boolean)
+  const pages = JSON.parse(gh(['api', '--paginate', '--slurp', `repos/${repo}/pulls/${r.number}/files?per_page=100`])) as { filename: string; previous_filename?: string }[][]
+  return pages.flat().flatMap((f) => (f.previous_filename ? [f.previous_filename, f.filename] : [f.filename]))
 }
 
 const prs: Pr[] = raw
@@ -67,7 +66,8 @@ let failed = 0
 try {
   for (const p of eligible) {
     console.log(`\n== merging #${p.number}`)
-    if (run(['scripts/merge-pr.sh', String(p.number)], { MAMORU_COORD_AS: as }) !== 0) {
+    // merge-pr.sh refuses when the branch moved since the APTO this run checked.
+    if (run(['scripts/merge-pr.sh', String(p.number)], { MAMORU_COORD_AS: as, MAMORU_EXPECT_HEAD: p.headRefOid }) !== 0) {
       failed++
       continue
     }

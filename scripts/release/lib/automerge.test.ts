@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test'
 import { blockers, coordinatorReasons, deployNotesNone, latestVerdict, type Pr } from './automerge.ts'
 
+const H = 'abcdef0123456789abcdef0123456789abcdef01'
 const verdict = (v: 'APTO' | 'NO-GO', sha: string) =>
   `**Independent review: ${v}** (Codex \`gpt-6-sol\`, at \`${sha}\`, via \`bun run review:pr\`). Advisory: the coordinator reads the findings and decides the merge.\n\nVERDICT: ${v}`
 const body = (notes: string) => `Ticket: x\n\n## What\n\nx\n\n## Risk\n\nlow\n\n## Deploy notes\n\n<!-- D1 migration ... -->\n${notes}\n`
@@ -9,11 +10,11 @@ const pr = (over: Partial<Pr> = {}): Pr => ({
   title: 'fix(app): x',
   isDraft: false,
   baseRefName: 'main',
-  headRefOid: 'abcdef0123456789',
+  headRefOid: H,
   labels: [],
   body: body('None'),
   files: ['apps/mamoru-app/src/api/stats.ts', 'apps/mamoru-app/test/api/stats.test.ts'],
-  comments: [{ author: 'ottodevs', body: verdict('APTO', 'abcdef0') }],
+  comments: [{ author: 'ottodevs', body: verdict('APTO', H) }],
   ...over,
 })
 
@@ -37,11 +38,12 @@ describe('coordinatorReasons', () => {
     ])
       expect(coordinatorReasons([f])).toHaveLength(1)
   })
-  it('tests (outside contracts), docs, specs, the API Worker and lab packages do not', () => {
+  it('operator tests, docs, specs, the API Worker and lab packages do not; other tests under a coordinated path do', () => {
+    expect(coordinatorReasons(['packages/policy/src/policies.test.ts'])).toHaveLength(1)
+    expect(coordinatorReasons(['scripts/test/x.ts', '.github/test/x.yml'])).toHaveLength(2)
     expect(
       coordinatorReasons([
         'apps/mamoru-operator/test/e2e-fork.ts',
-        'packages/policy/src/policies.test.ts',
         'docs/process/releasing.md',
         'specs/014/spec.md',
         'apps/mamoru-app/src/api/stats.ts',
@@ -55,13 +57,13 @@ describe('coordinatorReasons', () => {
 
 describe('latestVerdict', () => {
   it('reads the last review:pr verdict by the owner, in its exact format', () => {
-    expect(latestVerdict([{ author: 'ottodevs', body: verdict('NO-GO', 'aaaaaaa') }, { author: 'ottodevs', body: verdict('APTO', 'bbbbbbb') }], 'ottodevs')).toEqual({ verdict: 'APTO', sha7: 'bbbbbbb' })
+    expect(latestVerdict([{ author: 'ottodevs', body: verdict('NO-GO', 'aaaaaaa') }, { author: 'ottodevs', body: verdict('APTO', 'bbbbbbb') }], 'ottodevs')).toEqual({ verdict: 'APTO', sha: 'bbbbbbb' })
     expect(latestVerdict([{ author: 'ottodevs', body: verdict('APTO', 'bbbbbbb') }, { author: 'ottodevs', body: verdict('NO-GO', 'ccccccc') }], 'ottodevs')?.verdict).toBe('NO-GO')
   })
   it('ignores anyone else, and text that only mentions APTO', () => {
-    expect(latestVerdict([{ author: 'someone', body: verdict('APTO', 'abcdef0') }], 'ottodevs')).toBeUndefined()
+    expect(latestVerdict([{ author: 'someone', body: verdict('APTO', H) }], 'ottodevs')).toBeUndefined()
     expect(latestVerdict([{ author: 'ottodevs', body: 'APTO from me, looks fine' }], 'ottodevs')).toBeUndefined()
-    expect(latestVerdict([{ author: 'ottodevs', body: `quoting: ${verdict('APTO', 'abcdef0')}` }], 'ottodevs')).toBeUndefined()
+    expect(latestVerdict([{ author: 'ottodevs', body: `quoting: ${verdict('APTO', H)}` }], 'ottodevs')).toBeUndefined()
   })
 })
 
@@ -87,7 +89,9 @@ describe('blockers', () => {
     expect(blockers(pr({ title: 'WIP: fix(app): x' }), 'ottodevs')).toEqual(['title says WIP'])
     expect(blockers(pr({ labels: ['hold'] }), 'ottodevs')).toEqual(['label hold'])
     expect(blockers(pr({ baseRefName: 'chore/x' }), 'ottodevs')).toEqual(['targets chore/x, not main'])
-    expect(blockers(pr({ headRefOid: '1234567890' }), 'ottodevs')).toEqual(['APTO is on abcdef0, head is 1234567'])
+    expect(blockers(pr({ headRefOid: '1234567890123456789012345678901234567890' }), 'ottodevs')).toEqual(['APTO is on abcdef0, head is 1234567'])
+    // A 7-character verdict never matches, even when the head starts with it: a prefix can be crafted.
+    expect(blockers(pr({ comments: [{ author: 'ottodevs', body: verdict('APTO', H.slice(0, 7)) }] }), 'ottodevs')).toEqual(['APTO is on abcdef0 (short sha: run review:pr again), head is abcdef0'])
     expect(blockers(pr({ comments: [] }), 'ottodevs')).toEqual(['no review:pr verdict'])
     expect(blockers(pr({ body: body('Soak on beta') }), 'ottodevs')).toEqual(['deploy notes are not "None"'])
     expect(blockers(pr({ files: ['migrations/d1/XXXX_a.sql'] }), 'ottodevs')).toEqual(['D1 migration (numbered at merge): migrations/d1/XXXX_a.sql'])
