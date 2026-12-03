@@ -14,7 +14,8 @@
     "./remote": "./remote/index.ts",
     "./one-auth": "./one-auth/index.ts",
     "./return-home": "./return-home/index.ts",
-    "./stop": "./stop/index.ts"
+    "./stop": "./stop/index.ts",
+    "./backup-owner": "./backup-owner/index.ts"
   },
   "dependencies": {
     "@mamoru/domain": "workspace:*",
