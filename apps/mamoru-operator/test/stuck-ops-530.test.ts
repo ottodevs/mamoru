@@ -4,7 +4,7 @@ import { describe, expect, test } from 'bun:test'
 import { keccak256, stringToHex, type Hex, type PublicClient } from 'viem'
 import type { AccountContext } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
-import { ENGINE_OP_PENDING_MS, FLOOR_RETRY_MAX, FOLLOW_UP_MS, Operator, RESTART_FLOOR_MARGIN_SECONDS, floorFollowUpMs, floorRetry, restartFloorDue } from '../src/operator.ts'
+import { ENGINE_OP_PENDING_MS, FLOOR_RETRY_MAX, FOLLOW_UP_MS, Operator, RESTART_FLOOR_MARGIN_SECONDS, STRANDED_SLACK_SECONDS, floorFollowUpMs, floorRetry, restartFloorDue } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore, StoredOp } from '../src/state.ts'
 
@@ -22,11 +22,10 @@ const KEY = 7n
 const NONCE = (KEY << 64n) | 12n
 const old = (min: number) => new Date(NOW - min * 60_000).toISOString()
 
-type Ev = { hash: Hex; nonce: bigint; tx: Hex; block: bigint; success?: boolean; sender?: Hex }
-type Chain = { finalized: 'down' | bigint; event: { block: bigint; success: boolean; sender?: Hex } | null; events: Ev[]; nonce: bigint; reads: string[]; ranges: [bigint, bigint][] }
+type Chain = { finalized: 'down' | bigint; event: { block: bigint; success: boolean; sender?: Hex } | null; nonce: bigint; reads: string[]; ranges: [bigint, bigint][] }
 
 function setup(ops: Partial<StoredOp>[], carried?: object[]) {
-  const chain: Chain = { finalized: FIN, event: null, events: [], nonce: NONCE, reads: [], ranges: [] }
+  const chain: Chain = { finalized: FIN, event: null, nonce: NONCE, reads: [], ranges: [] }
   const acc = {
     accountKey: 'k',
     ctx: { accountKey: 'k', address: SAFE } as unknown as AccountContext,
@@ -45,11 +44,9 @@ function setup(ops: Partial<StoredOp>[], carried?: object[]) {
       }
       throw new Error(`unexpected getBlock ${a.blockTag}`)
     },
-    getLogs: async ({ fromBlock, toBlock, args }: { fromBlock: bigint; toBlock: bigint; args: { userOpHash?: Hex; sender?: Hex } }) => {
-      chain.reads.push(args.sender ? 'getLogs:sender' : 'getLogs')
+    getLogs: async ({ fromBlock, toBlock, args }: { fromBlock: bigint; toBlock: bigint; args: { userOpHash: Hex } }) => {
+      chain.reads.push('getLogs')
       chain.ranges.push([fromBlock, toBlock])
-      // The provider filters by the sender topic; what it answers is checked again by the operator.
-      if (args.sender) return chain.events.filter((e) => e.block >= fromBlock && e.block <= toBlock).map((e) => ({ args: { userOpHash: e.hash, sender: e.sender ?? SAFE, nonce: e.nonce, success: e.success ?? true }, blockNumber: e.block, transactionHash: e.tx }))
       const e = chain.event
       if (!e || e.block < fromBlock || e.block > toBlock) return []
       return [{ args: { userOpHash: args.userOpHash, sender: e.sender ?? SAFE, nonce: NONCE, success: e.success, actualGasCost: 1n }, blockNumber: e.block, blockHash: `0x${'cd'.repeat(32)}`, transactionHash: TX, logIndex: 1 }]
@@ -73,12 +70,9 @@ function setup(ops: Partial<StoredOp>[], carried?: object[]) {
 
 /** A row the engine stored before its op landed, and one of the same account that landed. */
 const txOf = (n: number) => `0x${n.toString(16).padStart(64, '0')}` as Hex
-const hashOf = (n: number) => `0x${(n + 0x1000).toString(16).padStart(64, '0')}` as Hex
-const seq = (n: number) => (KEY << 64n) | BigInt(n)
 /** A stored engine row that landed in `block`, in tx `txOf(block)`. */
 const landed = (opId: string, block: number): Partial<StoredOp> => ({ opId, kind: 'enter', state: 'confirmed', code: 'EXEC_OK', block, txHash: txOf(block), updatedAt: old(600) })
-/** The UserOperationEvent of a landed row: nonce sequence `n` of KEY. */
-const evOf = (block: number, n: number, hash: Hex = hashOf(block)): Ev => ({ hash, nonce: seq(n), tx: txOf(block), block: BigInt(block) })
+
 const REJECTED = 'eng-18-162-op-1-enter_mint'
 
 describe('otto/mamoru#530: the restart floor only for an op sent recently', () => {
@@ -119,76 +113,67 @@ describe('otto/mamoru#530: a review made stale by the restart floor is followed 
   })
 })
 
-describe('otto/mamoru#530: stranded engine rows are settled only on evidence', () => {
-  // The last row that landed before (nonce 10), the stranded one, the first that landed after it.
-  const BEFORE_B = 65_550_000
-  const LATER_B = 65_557_505
-  const rows = (row: Partial<StoredOp>) => [landed('eng-18-161-op-8-enter_swap', BEFORE_B), row, landed('eng-18-163-op-1-enter_mint', LATER_B)]
+describe('otto/mamoru#530: a stranded row is settled only by its own event', () => {
   const rejected = (extra: Partial<StoredOp> = {}): Partial<StoredOp> => ({ opId: REJECTED, kind: 'enter', state: 'submitted', code: 'BUNDLER_REJECTED', userOpHash: HASH, updatedAt: old(330), ...extra })
+  /** Its search starts STRANDED_SLACK_SECONDS before its stored time, in 200 ms blocks back from finalized. */
+  const fromOf = (min: number) => FIN - ((FIN_TS - BigInt(Math.floor((NOW - min * 60_000) / 1000) - STRANDED_SLACK_SECONDS)) * 1000n) / 200n
 
-  test('superseded with evidence: every nonce up to the later op spent by another hash: RECON_NONCE_CONSUMED_BY_OTHER', async () => {
-    const w = setup(rows(rejected()))
-    w.chain.events = [evOf(BEFORE_B, 10), evOf(LATER_B, 11)]
-    expect(await w.settle()).toBe(1)
-    expect(w.row(REJECTED)).toMatchObject({ state: 'failed', code: 'RECON_NONCE_CONSUMED_BY_OTHER' })
-    expect(w.row(REJECTED).block).toBeUndefined()
-    // One read, by the sender topic, between the two landed rows.
-    expect(w.chain.ranges).toEqual([[BigInt(BEFORE_B), BigInt(LATER_B)]])
-    expect(w.saves()).toBe(1)
-  })
-
-  test('its own event between them settles it with its block and tx; reverted, failed with it', async () => {
+  test('its own event, searched in one read from before it was prepared through finalized: EXEC_OK, or EXEC_INNER_REVERT', async () => {
     for (const success of [true, false]) {
-      const w = setup(rows(rejected({ code: 'BUNDLER_ACCEPTED' })))
-      w.chain.events = [evOf(BEFORE_B, 10), { ...evOf(65_552_000, 11, HASH), success }, evOf(LATER_B, 12)]
+      const w = setup([rejected({ code: 'BUNDLER_ACCEPTED' })])
+      w.chain.event = { block: 65_552_000n, success }
       expect(await w.settle()).toBe(1)
-      expect(w.row(REJECTED)).toMatchObject({ state: success ? 'confirmed' : 'failed', code: success ? 'EXEC_OK' : 'EXEC_INNER_REVERT', block: 65_552_000, txHash: txOf(65_552_000), lateIncluded: true })
+      expect(w.row(REJECTED)).toMatchObject({ state: success ? 'confirmed' : 'failed', code: success ? 'EXEC_OK' : 'EXEC_INNER_REVERT', block: 65_552_000, txHash: TX, lateIncluded: true })
+      expect(w.chain.ranges).toEqual([[fromOf(330), FIN]])
     }
   })
 
-  test('no hash kept: never terminal, whatever the window shows; it stays unknown, sets no floor, and is not read', async () => {
-    const legacy = (): Partial<StoredOp> => ({ opId: 'eng-1-1-op-6-enter_mint', kind: 'enter', state: 'submitted', code: 'BUNDLER_ACCEPTED', updatedAt: '2026-09-26T23:49:44.979Z' })
-    const around = (row: Partial<StoredOp>) => [landed('eng-1-1-op-5-enter_mint', 51_838_582), row, landed('eng-1-24-op-1-rerange', 52_529_562)]
-    // Executed but never recorded: nonce 11 spent in a tx no stored row has.
-    const executed = setup(around(legacy()))
-    executed.chain.events = [evOf(51_838_582, 10), evOf(51_838_600, 11), evOf(52_529_562, 12)]
-    // Every nonce spent in a stored row's tx: it may still be this row's (the counterexample below).
-    const covered = setup(around(legacy()))
-    covered.chain.events = [evOf(51_838_582, 10), evOf(52_529_562, 11)]
-    // Bundled: the row ran K:11 in tx T next to another stored op of key J in the same T. T is a stored row's tx, yet
-    // K:11 is this row's: no attribution by tx may fail it.
-    const bundled = setup([landed('eng-1-1-op-5-enter_mint', 51_838_582), legacy(), { ...landed('eng-1-2-op-1-enter_swap', 51_838_700) }, landed('eng-1-24-op-1-rerange', 52_529_562)])
-    bundled.chain.events = [evOf(51_838_582, 10), evOf(51_838_700, 11), { ...evOf(51_838_700, 0, hashOf(9)), nonce: (9n << 64n) | 0n }, evOf(52_529_562, 12)]
-    for (const w of [executed, covered, bundled]) {
-      expect(await w.settle()).toBe(0)
-      expect(w.row('eng-1-1-op-6-enter_mint')).toMatchObject({ state: 'submitted', code: 'BUNDLER_ACCEPTED', outcome: 'unknown', updatedAt: '2026-09-26T23:49:44.979Z' })
-      expect(restartFloorDue(w.acc.ops, NOW)).toBe(false)
-      expect(w.chain.reads).toEqual(['getBlock:finalized'])
-    }
+  test('a reorg reorders nonces: neighbours that look complete prove nothing; it settles from its own event, or stays unknown', async () => {
+    // before 10 at block 100; X prepared with 12 over an unfinalized 11 that was reorged out; the later op runs 11 at
+    // 110, X runs 12 at 111. Searched through finalized, not up to its neighbour: X is found, never failed.
+    const rows = () => [landed('eng-18-161-op-8-enter_swap', 65_550_000), rejected(), landed('eng-18-163-op-1-enter_mint', 65_550_010)]
+    const ran = setup(rows())
+    ran.chain.event = { block: 65_550_011n, success: true }
+    expect(await ran.settle()).toBe(1)
+    expect(ran.row(REJECTED)).toMatchObject({ state: 'confirmed', code: 'EXEC_OK', block: 65_550_011 })
+    // Not landed yet (still relayable): unknown, kept, no floor.
+    const waiting = setup(rows())
+    expect(await waiting.settle()).toBe(0)
+    expect(waiting.row(REJECTED)).toMatchObject({ state: 'submitted', code: 'BUNDLER_REJECTED', outcome: 'unknown' })
+    expect(restartFloorDue(waiting.acc.ops, NOW)).toBe(false)
   })
 
-  test('short of proof: a nonce of the window without its event, another sender\'s event for its hash, no later op, a later op above finalized', async () => {
-    const gap = setup(rows(rejected()))
-    gap.chain.events = [evOf(BEFORE_B, 10), evOf(LATER_B, 12)]
-    const foreign = setup(rows(rejected()))
-    foreign.chain.events = [evOf(BEFORE_B, 10), { ...evOf(65_552_000, 11, HASH), sender: OTHER }, evOf(LATER_B, 12)]
-    const none = setup([landed('eng-18-161-op-8-enter_swap', BEFORE_B), rejected()])
-    const above = setup([landed('eng-18-161-op-8-enter_swap', BEFORE_B), rejected(), landed('eng-18-163-op-1-enter_mint', Number(FIN) + 10)])
-    for (const w of [gap, foreign, none, above]) {
-      expect(await w.settle()).toBe(0)
-      expect(w.row(REJECTED)).toMatchObject({ state: 'submitted', code: 'BUNDLER_REJECTED', outcome: 'unknown' })
-      expect(restartFloorDue(w.acc.ops, NOW)).toBe(false)
-    }
-    expect(none.chain.reads).toEqual(['getBlock:finalized'])
-    // Marked once: a second boot that learns nothing writes nothing.
-    const saves = gap.saves()
-    await gap.settle()
-    expect(gap.saves()).toBe(saves)
-    // Evidence later (the provider now serves nonce 11's event): settled, the marker dropped.
-    gap.chain.events = [evOf(BEFORE_B, 10), evOf(65_553_000, 11), evOf(LATER_B, 12)]
-    expect(await gap.settle()).toBe(1)
-    expect(gap.row(REJECTED)).toMatchObject({ state: 'failed', code: 'RECON_NONCE_CONSUMED_BY_OTHER' })
-    expect(gap.row(REJECTED).outcome).toBeUndefined()
+  test('not found: unknown, never terminal; marked once, read again at each boot, settled when its event shows', async () => {
+    const w = setup([landed('eng-18-161-op-8-enter_swap', 65_550_000), rejected(), landed('eng-18-163-op-1-enter_mint', 65_557_505)])
+    expect(await w.settle()).toBe(0)
+    const row = w.row(REJECTED)
+    expect(row).toMatchObject({ state: 'submitted', code: 'BUNDLER_REJECTED', outcome: 'unknown', updatedAt: old(330) })
+    const saves = w.saves()
+    await w.settle()
+    expect(w.saves()).toBe(saves)
+    w.chain.event = { block: 65_553_000n, success: true }
+    expect(await w.settle()).toBe(1)
+    expect(row).toMatchObject({ state: 'confirmed', code: 'EXEC_OK', block: 65_553_000 })
+    expect(row.outcome).toBeUndefined()
+  })
+
+  test('no userOpHash kept: unknown, never terminal, no log read', async () => {
+    const legacy: Partial<StoredOp> = { opId: 'eng-1-1-op-6-enter_mint', kind: 'enter', state: 'submitted', code: 'BUNDLER_ACCEPTED', updatedAt: '2026-09-26T23:49:44.979Z' }
+    const w = setup([landed('eng-1-1-op-5-enter_mint', 51_838_582), legacy, landed('eng-1-24-op-1-rerange', 52_529_562)])
+    expect(await w.settle()).toBe(0)
+    expect(w.row('eng-1-1-op-6-enter_mint')).toMatchObject({ state: 'submitted', code: 'BUNDLER_ACCEPTED', outcome: 'unknown', updatedAt: '2026-09-26T23:49:44.979Z' })
+    expect(restartFloorDue(w.acc.ops, NOW)).toBe(false)
+    expect(w.chain.reads).toEqual(['getBlock:finalized'])
+  })
+
+  test('a search reaching before activation starts at activation; another sender\'s event for its hash is refused', async () => {
+    const w = setup([rejected({ updatedAt: '2026-09-26T23:49:44.979Z' })])
+    expect(await w.settle()).toBe(0)
+    expect(w.chain.ranges).toEqual([[52_000_000n, FIN]])
+    const foreign = setup([rejected()])
+    foreign.chain.event = { block: 65_552_000n, success: true, sender: OTHER }
+    expect(await foreign.settle().catch((e: Error) => e.message)).toContain('UserOperationEvent of')
+    expect(foreign.row(REJECTED).state).toBe('submitted')
   })
 
   test('carried, past its on-chain expiry, nonce unspent at finalized, no event: failed RECON_UNINCLUDABLE and still carried', async () => {
@@ -216,10 +201,10 @@ describe('otto/mamoru#530: stranded engine rows are settled only on evidence', (
   })
 
   test('a recent row is the running engine\'s: no read at all; a failed finalized read writes nothing', async () => {
-    const recent = setup(rows(rejected({ updatedAt: old(5) })))
+    const recent = setup([rejected({ updatedAt: old(5) })])
     expect(await recent.settle()).toBe(0)
     expect(recent.chain.reads).toEqual([])
-    const down = setup(rows(rejected()))
+    const down = setup([rejected()])
     down.chain.finalized = 'down'
     expect(await down.settle().catch((e: Error) => e.message)).toContain('503')
     expect(down.row(REJECTED).state).toBe('submitted')
@@ -227,8 +212,8 @@ describe('otto/mamoru#530: stranded engine rows are settled only on evidence', (
   })
 
   test('a landing found raises the running engine\'s observation floor to its block', async () => {
-    const w = setup(rows(rejected()))
-    w.chain.events = [evOf(BEFORE_B, 10), evOf(65_556_000, 11, HASH), evOf(LATER_B, 12)]
+    const w = setup([rejected()])
+    w.chain.event = { block: 65_556_000n, success: true }
     const engine = { minObservationBlock: 65_550_000n }
     ;(w.op as unknown as { runners: Map<string, unknown> }).runners.set('k', { engine, epoch: 19, run: 150 })
     await w.settle()

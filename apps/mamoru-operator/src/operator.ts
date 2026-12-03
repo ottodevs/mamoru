@@ -5,7 +5,7 @@ import { BASE_CHAIN_ID, chainOf, isChainId, overCap, ReasonError, type AccountCo
 import { address, baseRegistry, tokenMessengerV2Abi, entry, entryPointV07Abi, isDeployed, erc20Abi, mamoruActionPolicyV2Abi, monadRegistry, moduleRegistryAbi, nonfungiblePositionManagerAbi, registryFor, safeAbi, safe7579Abi, smartSessionAbi, type Registry, type RegistryName } from '@mamoru/registry'
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
-import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, readUserOpEvent, restoreHistoryCursor, senderNotEoa, userOperationEvent, type HistoryCursor, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
+import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, readUserOpEvent, restoreHistoryCursor, senderNotEoa, type HistoryCursor, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
 import { MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import {
   LIVE_CAP_USDC,
@@ -311,8 +311,8 @@ export const RESTART_FLOOR_MARGIN_SECONDS = 60
 export const FLOOR_RETRY_MAX = 3
 /** otto/mamoru#530: stranded engine rows a boot resolves per account, at most (two reads each). */
 export const STRANDED_PER_BOOT = 4
-/** The sequence part of an ERC-4337 nonce (the key is the upper 192 bits). */
-const SEQ_MASK = (1n << 64n) - 1n
+/** otto/mamoru#530: how long before its stored time a stranded row's own event is searched from (prepare to last move). */
+export const STRANDED_SLACK_SECONDS = 3_600
 export const FOLLOW_UP_MS = 5_000
 export const FOLLOW_UP_MAX = 12
 /**
@@ -9895,8 +9895,8 @@ export class Operator {
    * - Carried (the engine watches its signed bytes, Engine.watchReleased): only its expiry is settled here. Its event
    *   absent up to finalized, its nonce unspent there, and finalized past its on-chain expiry: failed RECON_UNINCLUDABLE,
    *   still carried (a late landing marks the row, as for any RECON_UNINCLUDABLE). A spent nonce is the engine's drop.
-   * - Not carried (its bytes and nonce were dropped, or the row predates carrying): see strandedVerdict. No verdict
-   *   without evidence: a row it cannot prove is marked `outcome: 'unknown'`, keeps its state and is read again later.
+   * - Not carried (its bytes and nonce were dropped, or the row predates carrying): only its own event settles it
+   *   (strandedVerdict). Otherwise it is marked `outcome: 'unknown'`, keeps its state and is read again at each boot.
    * Anything else stays as it is; restartFloorDue no longer lets it hold a review.
    */
   async settleStranded(acc: AccountState, at: number = Date.now()): Promise<number> {
@@ -9920,7 +9920,7 @@ export class Operator {
         verdicts.push({ opId: row.opId, patch: { state: 'failed', code: 'RECON_UNINCLUDABLE' }, why: `nonce unspent at finalized block ${fin.number}, past its on-chain expiry ${carried.expiresAt}` })
         continue
       }
-      const verdict = await this.strandedVerdict(acc, row, fin.number)
+      const verdict = await this.strandedVerdict(acc, row, fin)
       if (verdict) verdicts.push({ opId: row.opId, ...verdict })
       else if (row.outcome !== 'unknown') verdicts.push({ opId: row.opId, patch: { outcome: 'unknown' }, why: 'outcome not provable from the chain yet: kept, read again at the next boot' })
     }
@@ -9953,38 +9953,25 @@ export class Operator {
   }
 
   /**
-   * otto/mamoru#530: a stranded row nobody watches, settled only on events. Needs the last engine row that landed before it
-   * (`before`, not late) and the first after it at or below finalized (`later`), both with their tx. One read: every
-   * UserOperationEvent of the Safe between their blocks. Their events give the nonces P (before) and M (later) on one
-   * key; this op was prepared after P was spent and before `later` was prepared, so its nonce N is in (P, M].
-   * - An event with its userOpHash: settled from it (EXEC_OK or EXEC_INNER_REVERT, with its tx and block).
-   * - Otherwise, when every nonce of (P, M] (its own among them) has its event, each with another userOpHash: failed
-   *   RECON_NONCE_CONSUMED_BY_OTHER.
-   * - A row with no userOpHash kept, or anything short of the above: null (unknown, never terminal).
+   * otto/mamoru#530: a stranded row nobody watches is settled only by its own UserOperationEvent (its userOpHash topic),
+   * searched in one read from the earliest block it can have been prepared in (its stored time less
+   * STRANDED_SLACK_SECONDS, never before the account's activation) through the finalized block: found, EXEC_OK or
+   * EXEC_INNER_REVERT with its tx and block. Not found, or no userOpHash kept: null (unknown, never terminal). Neighbouring
+   * rows prove nothing about its nonce (a reorg can reorder preparation and nonces; a bundle shares a tx), so no
+   * consumed-by-other verdict is drawn here: that one belongs to the engine, which holds the op's own nonce.
    */
-  private async strandedVerdict(acc: AccountState, row: StoredOp, fin: bigint): Promise<{ patch: Partial<StoredOp>; why: string } | null> {
-    // Round 3 of the gate: a row with no userOpHash (nor nonce) kept has no identity of its own on chain. A bundle runs
-    // several userOps in one tx, so no event can be attributed to it or ruled out: it stays unknown, never terminal.
+  private async strandedVerdict(acc: AccountState, row: StoredOp, fin: { number: bigint; timestamp: bigint }): Promise<{ patch: Partial<StoredOp>; why: string } | null> {
     if (!row.userOpHash) return null
-    const i = acc.ops.indexOf(row)
-    const eng = (o: StoredOp) => o.opId.startsWith('eng-') && o.block !== undefined && !!o.txHash
-    const later = acc.ops.slice(i + 1).find((o) => eng(o) && BigInt(o.block!) <= fin)
-    const before = acc.ops.slice(0, i).findLast((o) => eng(o) && !o.lateIncluded)
-    if (!later || !before || before.block! > later.block!) return null
-    const sender = acc.ctx.address as Address
-    const logs = (await this.client.getLogs({ address: address('EntryPointV07', this.cfg.registry), event: userOperationEvent, args: { sender }, fromBlock: BigInt(before.block!), toBlock: BigInt(later.block!) })) as unknown as { args: { userOpHash?: Hex; sender?: Address; nonce?: bigint; success?: boolean }; transactionHash: Hex | null; blockNumber: bigint | null }[]
-    const evs = logs.flatMap((l) => (l.args.userOpHash && l.args.sender?.toLowerCase() === sender.toLowerCase() && l.args.nonce !== undefined && l.transactionHash && l.blockNumber !== null ? [{ hash: l.args.userOpHash.toLowerCase(), nonce: l.args.nonce, success: l.args.success === true, tx: l.transactionHash.toLowerCase() as Hex, block: l.blockNumber }] : []))
-    const mine = row.userOpHash ? evs.find((e) => e.hash === row.userOpHash!.toLowerCase()) : undefined
-    if (mine) return { patch: { state: mine.success ? 'confirmed' : 'failed', code: mine.success ? 'EXEC_OK' : 'EXEC_INNER_REVERT', txHash: mine.tx, block: Number(mine.block), lateIncluded: true }, why: `its UserOperationEvent is in block ${mine.block}` }
-    const inTx = (tx: Hex) => evs.filter((e) => e.tx === tx.toLowerCase())
-    const [p, m] = [inTx(before.txHash!), inTx(later.txHash!)]
-    if (p.length !== 1 || m.length !== 1) return null
-    const key = m[0]!.nonce >> 64n
-    const [P, M] = [p[0]!.nonce, m[0]!.nonce]
-    if (P >> 64n !== key || M <= P) return null
-    const spent = evs.filter((e) => e.nonce > P && e.nonce <= M)
-    if (spent.length !== Number(M - P) || new Set(spent.map((e) => e.nonce)).size !== spent.length) return null
-    return { patch: { state: 'failed', code: 'RECON_NONCE_CONSUMED_BY_OTHER' }, why: `every nonce of key ${key} from ${(P & SEQ_MASK) + 1n} to ${M & SEQ_MASK} was spent by another userOp between blocks ${before.block} and ${later.block}` }
+    const at = Date.parse(row.updatedAt)
+    const since = Number.isNaN(at) ? 0n : BigInt(Math.floor(at / 1000) - STRANDED_SLACK_SECONDS)
+    // At this chain's block time (200 ms on Base since 5 Nov 2026): older blocks were slower, so this reaches further back.
+    const back = fin.timestamp > since ? this.spanBlocks(fin.timestamp - since) : 0n
+    const activation = BigInt(acc.historyFromBlock)
+    const from = Number.isNaN(at) || fin.number - activation <= back ? activation : fin.number - back
+    const ev = await readUserOpEvent(this.client, row.userOpHash, from, this.cfg.registry, fin.number)
+    if (!ev) return null
+    if (ev.sender.toLowerCase() !== (acc.ctx.address as string).toLowerCase()) throw new Error(`${row.opId}: UserOperationEvent of ${ev.sender} for its hash`)
+    return { patch: { state: ev.success ? 'confirmed' : 'failed', code: ev.success ? 'EXEC_OK' : 'EXEC_INNER_REVERT', txHash: ev.txHash, block: Number(ev.blockNumber), lateIncluded: true }, why: `its UserOperationEvent is in block ${ev.blockNumber}` }
   }
 
   private syncEngineOps(acc: AccountState, runner: Runner, moved?: OpRecord): void {

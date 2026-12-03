@@ -297,6 +297,33 @@ describe('a rejected or unseen userOp is settled from the chain only (otto/mamor
     expect(w.priv.released).toHaveLength(0)
   })
 
+  test('otto/mamoru#530: dropped only on its own key past its own nonce; a nonce below it (a reorg) or another key moving keeps it watched', async () => {
+    const w = engineAt({ timestamp: 1_121n })
+    const op = rejectedOp(w.engine, 1_120n)
+    await w.priv.resumePending()
+    // Its key moved below its nonce (an unfinalized nonce reorged out): it can still land.
+    w.chain.nonce = 4n
+    await w.priv.watchReleased()
+    expect(w.priv.released).toHaveLength(1)
+    // Its nonce read on its own key: another key's nonce past it proves nothing.
+    const key = op.nonce! >> 64n
+    const client = (w.engine as unknown as { client: { readContract: (q: { functionName: string; args?: readonly unknown[]; blockNumber?: bigint }) => Promise<unknown> } }).client
+    const read = client.readContract
+    const keys: unknown[] = []
+    client.readContract = async (q) => {
+      if (q.functionName !== 'getNonce') return read(q)
+      keys.push(q.args?.[1])
+      return q.args?.[1] === key ? op.nonce! : op.nonce! + 9n
+    }
+    await w.priv.watchReleased()
+    expect(w.priv.released).toHaveLength(1)
+    expect(keys).toEqual([key])
+    // Its own nonce spent, its own event absent: dropped (the operator settles the row consumed by another).
+    client.readContract = async (q) => (q.functionName === 'getNonce' ? (q.args?.[1] === key ? op.nonce! + 1n : 0n) : read(q))
+    await w.priv.watchReleased()
+    expect(w.priv.released).toHaveLength(0)
+  })
+
   /** Records the range of every log read of `w`'s client. */
   function logRanges(w: ReturnType<typeof engineAt>): [bigint, bigint | string][] {
     const ranges: [bigint, bigint | string][] = []

@@ -1622,8 +1622,15 @@ export class Engine {
   private async watchReleased(): Promise<void> {
     if (!this.released.length) return
     const safe = await this.client.getBlock({ blockTag: 'safe' })
-    const nonceAtSafe = await this.entryPointNonce(safe.number)
+    // otto/mamoru#530: each op is judged on its own nonce key (the upper 192 bits of its nonce), read once per key.
+    const nonces = new Map<bigint, Promise<bigint>>()
+    const nonceAt = (op: OpRecord) => {
+      const key = op.nonce! >> 64n
+      if (!nonces.has(key)) nonces.set(key, key === this.nonceKey ? this.entryPointNonce(safe.number) : this.client.readContract({ address: address('EntryPointV07', this.registry), abi: entryPointV07Abi, functionName: 'getNonce', args: [this.cfg.account, key], blockNumber: safe.number }))
+      return nonces.get(key)!
+    }
     for (const op of [...this.released]) {
+      const nonceAtSafe = await nonceAt(op)
       // #337: the nonce at `safe` still the op's own means it has not landed at or below `safe` (a landing spends it),
       // and only a safe landing is applied below: nothing to search for yet. A days-old op of an account whose nonce
       // never moved was searched from its prepare block on every review, a request that outlived the client's timeout.
@@ -1632,7 +1639,10 @@ export class Engine {
       if (found === 'searching') continue
       const ev = found
       if (!ev) {
-        if (nonceAtSafe !== op.nonce) {
+        // otto/mamoru#530: dropped only once its own nonce is spent at `safe` (past it, never short of it: a reorg can
+        // leave the chain's nonce below an op prepared on an unfinalized one) and its own event is not there: another
+        // userOp spent it. The operator settles its row RECON_NONCE_CONSUMED_BY_OTHER.
+        if (nonceAtSafe > op.nonce!) {
           this.released.splice(this.released.indexOf(op), 1)
           // The operator's stored copy goes too.
           try {
