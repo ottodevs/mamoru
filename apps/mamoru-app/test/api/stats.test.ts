@@ -539,6 +539,9 @@ describe('GET /api/stats: the last published value of a withheld figure (#518, v
     )
     expect(last).toEqual({ apr30d: { value: 21, dataAsOf: READ } })
   })
+  test('on a dataAsOf tie the later publication wins (a recomputed figure replaces the older one)', () => {
+    expect(lastPublished({ apr30d: { value: 20, dataAsOf: READ } }, { apr30d: { value: 20.4, dataAsOf: READ } })).toEqual({ apr30d: { value: 20.4, dataAsOf: READ } })
+  })
 })
 
 describe('storing the view: two builds that read the same row (#518, review r1)', () => {
