@@ -53,7 +53,6 @@ export const socialRecoveryModuleAbi = parseAbi([
   'function isGuardian(address _wallet, address _guardian) view returns (bool)',
   'function nonce(address _wallet) view returns (uint256)',
   'event RecoveryExecuted(address indexed wallet, address[] indexed newOwners, uint256 newThreshold, uint256 nonce, uint64 executeAfter, uint256 guardiansApprovalCount)',
-  'event RecoveryFinalized(address indexed wallet, address[] indexed newOwners, uint256 newThreshold, uint256 nonce)',
   'event RecoveryCanceled(address indexed wallet, uint256 nonce)',
   'event GuardianAdded(address indexed wallet, address indexed guardian)',
 ])
@@ -312,7 +311,7 @@ export function finalizeRecoveryCall(safe: Address, registry: Registry = baseReg
   return { to: recoveryModule(registry), data: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'finalizeRecovery', args: [getAddress(safe)] }) }
 }
 
-/** True when the request can be finalized at `now` (seconds): the module's own `block.timestamp >= executeAfter`. */
+/** True when `finalizeRecovery` can run at `now` (seconds): the module's own `block.timestamp >= executeAfter`. */
 export function canFinalize(request: RecoveryRequest | null, now: bigint): boolean {
   return !!request && now >= request.executeAfter
 }
