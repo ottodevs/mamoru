@@ -76,15 +76,24 @@ systemctl --user daemon-reload
 
 Every 10 minutes after the last run ends: `bun run queue --apply`, then `bun run train --apply`
 (`docs/process/releasing.md`, "Merge queue and automerge" and "The release train"). It runs from its own clone at
-`~/.local/state/mamoru-release-tick/checkout`, moved to `origin/main` each tick, never from a session's checkout, and
-each step claims the coordinator lease only when it is free. It replaces the beta watcher above: the train deploys beta
-itself.
+`~/.local/state/mamoru-release-tick/checkout`, never from a session's checkout, and each step claims the coordinator
+lease only when it is free. It replaces the beta watcher above: the train deploys beta itself.
+
+The clone is **pinned**: the tick fetches but never moves it, so release tooling merged to main reaches the tick only when
+the coordinator moves it to a reviewed commit (`git -C ~/.local/state/mamoru-release-tick/checkout checkout --detach
+<sha> && bun install --frozen-lockfile` there). The tick prints how many commits on main change the tooling after the
+pinned one.
+
+Before enabling it, once by hand: `bun run train` (dry run) and a rollback of beta to its previous version and back
+(`bunx wrangler rollback --env beta <id> --message "train rollback test" --yes`, then `bun run deploy:beta`), so the
+automatic rollback is known to work with this wrangler.
 
 Install (the coordinator, on the release machine, the one whose `~/.local/state/mamoru-app/releases.jsonl` holds the
 releases):
 
 ```sh
 git clone git@github.com:ottodevs/mamoru.git ~/.local/state/mamoru-release-tick/checkout
+(cd ~/.local/state/mamoru-release-tick/checkout && git checkout --detach <reviewed sha> && bun install --frozen-lockfile)
 ln -s ~/.local/state/mamoru-release-tick/checkout/ops/systemd/mamoru-release-tick.{service,timer} ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now mamoru-release-tick.timer
 journalctl --user -u mamoru-release-tick -n 50     # what the last tick did
