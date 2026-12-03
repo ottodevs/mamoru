@@ -3,7 +3,7 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import type { ApiError, ReasonCode } from '@mamoru/domain'
 
 /** App-local codes not (yet) in the domain catalog. */
-export type LocalCode = 'OPERATOR_UNAVAILABLE' | 'BODY_TOO_LARGE' | 'AUTH_SIGNIN_FAILED' | 'AUTH_LINK_INVALID' | 'AUTH_RATE_LIMITED' | 'ONB_PASSKEY_REFUSED' | 'FEEDBACK_RATE_LIMITED' | 'READ_RATE_LIMITED' | 'STATS_UNAVAILABLE'
+export type LocalCode = 'OPERATOR_UNAVAILABLE' | 'BODY_TOO_LARGE' | 'AUTH_SIGNIN_FAILED' | 'AUTH_LINK_INVALID' | 'AUTH_RATE_LIMITED' | 'ONB_PASSKEY_REFUSED' | 'FEEDBACK_RATE_LIMITED' | 'READ_RATE_LIMITED' | 'STATS_UNAVAILABLE' | 'BAD_REQUEST' | 'BACKUP_NOT_OFFERED' | 'BACKUP_CHALLENGE_NOT_FOUND' | 'BACKUP_CHALLENGE_EXPIRED' | 'BACKUP_PROOF_REFUSED' | 'BACKUP_RATE_LIMITED'
 
 export function apiError(c: Context, status: ContentfulStatusCode, error: string, code?: ReasonCode | LocalCode) {
   const body: ApiError = code ? { error, code } : { error }

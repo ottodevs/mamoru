@@ -14,6 +14,7 @@ import { recordActivity } from './accounts/activity.ts'
 import { accounts } from './accounts/routes.ts'
 import { pools } from './pools/routes.ts'
 import { operatorRoutes, type OperatorFetch } from './accounts/operator.ts'
+import { backupOwnerRoutes } from './accounts/backup-owner.ts'
 import { otherChainRoutes, type ChainFetch, type ReadGate } from './accounts/other-chains.ts'
 import { FundingGate } from './accounts/chain-funding.ts'
 import { apyRoutes } from './apy/routes.ts'
@@ -103,6 +104,7 @@ export function createApp(options: AppOptions = {}) {
   // otto/mamoru#238: the chain read the funding route answers with when the operator cannot (same fetch as other-chains).
   const chainFetch: ChainFetch = options.chainFetch ?? ((input, init) => fetch(input, init))
   app.route('/api/accounts', operatorRoutes(operatorFetch, { fetch: chainFetch, gate: options.fundingGate ?? new FundingGate(), capUsdc: LIVE_CAP_USDC }, options.remoteRegistry))
+  app.route('/api/accounts', backupOwnerRoutes(operatorFetch))
   app.route('/api/accounts', accounts)
   app.route('/api/accounts', otherChainRoutes(chainFetch, options.chainGate))
   app.route('/api/pools', pools)

@@ -1469,6 +1469,17 @@ export class BridgeOut {
   siblingInScope: (ctx: AccountContext) => boolean = () => false
   /** The account's C on Base (USD units), set by boot from the operator (the same C a Base V4 home signs). Null: unknown. */
   siblingCapUsd: (ctx: AccountContext) => bigint | null = () => null
+  /**
+   * otto/mamoru#507: whether the home's owners on Base are no longer the ones it was created with (a backup owner was
+   * added); null when that cannot be read. Set at boot (Operator.ownersChanged). A sibling is created with the home's
+   * original owners and bridges home only while its owners hash is the home's, so it is not set up after such a change.
+   */
+  siblingOwnersChanged: ((ctx: AccountContext) => Promise<boolean | null>) | null = null
+
+  /** otto/mamoru#507: the account has a sibling row on Ethereum, in any state (set up, on its way, or failed after a deploy). */
+  siblingStarted(accountKey: string): boolean {
+    return !!this.journal.siblings?.[accountKey]
+  }
 
   /**
    * #348 (A1), set by boot from the Base operator: the home's announceReady to its sibling here (its own session, lane 1),
@@ -1552,6 +1563,12 @@ export class BridgeOut {
     if (!deployment) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
     const live = this.live(ctx)
     if (this.siblingBlocking(ctx.accountKey)) throw new HttpError(409, 'SIBLING_IN_PROGRESS', 'your Safe on Ethereum is already set up or being set up')
+    // otto/mamoru#507: after a backup owner on Base, a sibling made now would hold other owners than the home: not offered.
+    if (this.siblingOwnersChanged) {
+      const changed = await this.siblingOwnersChanged(ctx)
+      if (changed === null) throw new HttpError(503, 'SIBLING_UNAVAILABLE', 'your Safe on Base could not be read just now, try again in a minute')
+      if (changed) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
+    }
     const cap = this.siblingCapUsd(ctx)
     if (!cap || cap <= 0n) throw new HttpError(503, 'SIBLING_UNAVAILABLE', 'your account limit could not be read just now, try again in a minute')
     // One Safe nonce at a time on Ethereum (review r2 of #227): never beside a conversion or a move in flight.

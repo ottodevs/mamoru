@@ -1024,6 +1024,9 @@ export async function bootOperator(o: BootOptions) {
     operator.bridgeInFlight = (accountKey) => bo.inFlightUsdc(accountKey)
     // otto/mamoru#309: the sibling's C is the C a V4 home of the account signs on Base.
     bo.siblingCapUsd = (ctx) => operator.siblingCapUsd(ctx)
+    // otto/mamoru#507: no sibling after a backup owner on Base; no backup once a sibling row exists.
+    bo.siblingOwnersChanged = (ctx) => operator.ownersChanged(ctx)
+    operator.siblingStarted = (accountKey) => bo.siblingStarted(accountKey)
     bo.siblingInScope = (ctx) => operator.siblingInScope(ctx)
     operator.siblingHoldingsUsdc = (ctx) => bo.siblingHoldingsUsdc(ctx)
     // otto/mamoru#348 (A1): the home's announceReady to its sibling goes from its own session on Base (lane 1), and is read back there.
