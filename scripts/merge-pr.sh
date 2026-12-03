@@ -129,7 +129,7 @@ children="$(gh pr list -R "$repo" --base "$head" --state open --json number -q '
 # automerge (#506): read the pull request once more right before main moves; a hold label or a NO-GO posted while CI
 # ran stops it here.
 if [ -n "${MAMORU_PREPUSH_CHECK:-}" ]; then
-  bun "$root/scripts/release/automerge.ts" --recheck "$pr" "${MAMORU_EXPECT_HEAD:?MAMORU_PREPUSH_CHECK needs MAMORU_EXPECT_HEAD}" \
+  bun "$root/scripts/release/automerge.ts" --recheck "$pr" "${MAMORU_EXPECT_HEAD:?MAMORU_PREPUSH_CHECK needs MAMORU_EXPECT_HEAD}" "$new_head" \
     || { echo "refusing: PR #$pr is no longer eligible for automerge" >&2; exit 1; }
 fi
 
