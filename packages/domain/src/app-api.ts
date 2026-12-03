@@ -25,7 +25,14 @@ export type SessionView = {
   sleeves?: SleeveView[]
   /** otto/mamoru#473: the recovery kit of the Base account was saved (recovery-ack). False shows the band at the top of Portfolio. */
   recoverySaved?: boolean
+  /** otto/mamoru#489: the Base account's address, so the SPA can name its passkey in the password manager. */
+  address?: Hex0x
+  /** otto/mamoru#489: what the owner's passkey reported about its copies; absent until it has been seen. */
+  passkey?: PasskeyFlagsView
 }
+
+/** otto/mamoru#489: backupEligible false = device-bound (lost with the device); true + backedUp = synced by a password manager or platform. */
+export type PasskeyFlagsView = { backupEligible: boolean; backedUp: boolean; transports: string[] }
 
 /** One sleeve: the account of an owner on one chain. The address is never shown without its chain. */
 export type SleeveView = { accountKey: string; chainId: number; chain: string; address: Hex0x }
@@ -59,7 +66,8 @@ export type RegistrationProof = { token: string; clientDataJSON: string; authent
 // (allowCredentials: that credential only, user verification required). The API registers the account only when that
 // assertion verifies against the public key in `passkey`. Fields as navigator.credentials.get returns them (base64url).
 export type PossessionProof = { token: string; authenticatorData: string; clientDataJSON: string; signature: string }
-export type OwnerRequest = { passkey: PasskeyOwner; proof: RegistrationProof; possession: PossessionProof; backupOwner?: Hex0x }
+// transports: PublicKeyCredential response getTransports() at create(), stored for /ops (otto/mamoru#489).
+export type OwnerRequest = { passkey: PasskeyOwner; proof: RegistrationProof; possession: PossessionProof; backupOwner?: Hex0x; transports?: string[] }
 export type OwnerResponse = {
   accountKey: string
   chainId: number

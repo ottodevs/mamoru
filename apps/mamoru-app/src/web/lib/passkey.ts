@@ -88,14 +88,17 @@ function fromBase64url(s: string): Uint8Array {
  * Registration only. Nothing is signed here. The challenge comes from the API, and what the browser returns for it
  * (clientDataJSON and authenticatorData) goes back as the proof that this credential id and key were made here, now.
  */
-export async function createOwnerPasskey(challenge: SignInChallenge): Promise<Pick<OwnerRequest, 'passkey' | 'proof'>> {
+export async function createOwnerPasskey(challenge: SignInChallenge): Promise<Pick<OwnerRequest, 'passkey' | 'proof' | 'transports'> & { userId: string }> {
   if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials) {
     throw new PasskeyError('This browser does not support passkeys. Open Mamoru in a browser with passkey support and try again.')
   }
+  const userId = crypto.getRandomValues(new Uint8Array(16))
   const credential = (await navigator.credentials.create({
     publicKey: {
       rp: { name: 'Mamoru' },
-      user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'Mamoru account owner', displayName: 'Mamoru account owner' },
+      // The account address derives from this key, so it cannot be known yet: the name is renamed to the short address
+      // once the account exists (labelPasskey, otto/mamoru#489).
+      user: { id: userId, name: PASSKEY_LABEL, displayName: PASSKEY_LABEL },
       challenge: fromBase64url(challenge.challenge) as BufferSource,
       pubKeyCredParams: [{ type: 'public-key', alg: ES256 }],
       authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
@@ -116,7 +119,28 @@ export async function createOwnerPasskey(challenge: SignInChallenge): Promise<Pi
   return {
     passkey: { credentialId: base64url(credential.rawId), x, y } satisfies PasskeyOwner,
     proof: { token: challenge.token, clientDataJSON: base64url(response.clientDataJSON), authenticatorData: base64url(authenticatorData) },
+    transports: typeof response.getTransports === 'function' ? response.getTransports() : [],
+    userId: base64url(userId),
   }
+}
+
+const PASSKEY_LABEL = 'Mamoru account'
+
+/** "Mamoru 0x1234…abcd": the account's short address, so passkeys of several accounts can be told apart. No email, no personal data. */
+export function passkeyLabel(address: string): string {
+  return /^0x[0-9a-fA-F]{40}$/.test(address) ? `Mamoru ${address.slice(0, 6)}…${address.slice(-4)}` : PASSKEY_LABEL
+}
+
+/**
+ * otto/mamoru#489: renames the passkey in the user's password manager to the short account address
+ * (WebAuthn signalCurrentUserDetails, where the browser has it). `userId` is the user handle: base64url. Best effort.
+ */
+export function labelPasskey(userId: string | null | undefined, address: string | undefined): void {
+  if (!userId || !address) return
+  const signal = (PublicKeyCredential as unknown as { signalCurrentUserDetails?: (o: { rpId: string; userId: string; name: string; displayName: string }) => Promise<void> }).signalCurrentUserDetails
+  if (typeof signal !== 'function') return
+  const label = passkeyLabel(address)
+  void signal.call(PublicKeyCredential, { rpId: location.hostname, userId, name: label, displayName: label }).catch(() => undefined)
 }
 
 /** The proof assertion failed: the new passkey did not sign, so it is treated as never saved. */

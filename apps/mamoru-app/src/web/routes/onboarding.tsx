@@ -5,7 +5,7 @@ import { useApi } from '../api/client.ts'
 import { downloadJson, kitFilename } from '../lib/download.ts'
 import { queryKeys, usePossessionChallenge, useRegistrationChallenge } from '../api/queries.ts'
 import { errorText, useOwnerAction } from '../lib/owner-flow.ts'
-import { createOwnerPasskey, proveOwnerPasskey } from '../lib/passkey.ts'
+import { createOwnerPasskey, labelPasskey, proveOwnerPasskey } from '../lib/passkey.ts'
 import { rememberCredential } from '../lib/passkey-sign.ts'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
 import { challengeUsable, signInCopy } from '../lib/signin.ts'
@@ -118,11 +118,12 @@ export function Onboarding({ onSignIn }: { onSignIn: () => void }) {
         challengeUsable(readyProof.data) ? readyProof.data : api.possessionChallenge(),
       ])
       try {
-        const made = await createOwnerPasskey(challenge)
+        const { userId, ...made } = await createOwnerPasskey(challenge)
         // otto/mamoru#462: the new passkey signs once before the account (and its deposit address) exists.
         const possession = await proveOwnerPasskey(possess, made.passkey.credentialId, signatureCopy.create.notSaved)
         const created = await api.createOwner({ ...made, possession })
         rememberCredential(created.accountKey, made.passkey.credentialId)
+        labelPasskey(userId, created.address)
         return created
       } catch (e) {
         void ready.refetch()

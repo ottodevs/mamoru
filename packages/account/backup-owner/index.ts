@@ -118,6 +118,19 @@ export type ChainOwners = SafeTarget & {
   passkey?: boolean
 }
 
+/**
+ * otto/mamoru#489: what the passkey owner reported about its copies (BE and BS of authenticatorData). Not backup eligible
+ * = device-bound: lost with the device, so it counts as one method that can disappear without a trace.
+ */
+export type PasskeyFlags = { backupEligible: boolean; backedUp: boolean }
+export type PasskeyRisk = 'device-bound' | 'synced' | 'unknown'
+
+/** 'device-bound' when the authenticator said it cannot back the passkey up; 'unknown' until a sign-in has shown the flags. */
+export function passkeyRisk(flags: PasskeyFlags | null | undefined): PasskeyRisk {
+  if (!flags) return 'unknown'
+  return flags.backupEligible ? 'synced' : 'device-bound'
+}
+
 export type OwnerReport = {
   chains: ChainOwners[]
   /** The owner set every chain should hold: the home's (else the first deployed chain's) owners in `getOwners` order. */
@@ -127,6 +140,8 @@ export type OwnerReport = {
   /** Every deployed chain holds the reference set in the same order with the same threshold, and every chain not deployed yet would be deployed with it. */
   consistent: boolean
   issues: OwnerIssue[]
+  /** otto/mamoru#489: a risk signal, not a verdict: it never changes `meetsInvariant`. 'unknown' when the flags were not given. */
+  passkeyRisk: PasskeyRisk
 }
 
 const same = (a: readonly Address[], b: readonly Address[]) => a.length === b.length && a.every((x, i) => isAddressEqual(x, b[i]!))
@@ -137,7 +152,7 @@ const sameSet = (a: readonly Address[], b: readonly Address[]) => a.length === b
  * matters, not only membership: MamoruActionPolicyV4 commits to `keccak(owners, threshold, passkey)` in `getOwners` order
  * (MamoruRemoteSafe.ownersHash), and a V4 sibling bridges home only while its hash equals the one the home announced.
  */
-export function ownerReport(targets: readonly SafeTarget[], reads: readonly SafeRead[], registry: Registry = baseRegistry, recovery: readonly Address[] = RECOVERY_MODULES): OwnerReport {
+export function ownerReport(targets: readonly SafeTarget[], reads: readonly SafeRead[], registry: Registry = baseRegistry, recovery: readonly Address[] = RECOVERY_MODULES, passkey?: PasskeyFlags | null): OwnerReport {
   if (targets.length !== reads.length) throw new Error('ownerReport: one read per target')
   const signer = address('SafeWebAuthnSharedSigner', registry)
   const chains: ChainOwners[] = targets.map((t, i) => {
@@ -171,7 +186,7 @@ export function ownerReport(targets: readonly SafeTarget[], reads: readonly Safe
   const unread = chains.some((c) => c.read.kind === 'unread')
   const meetsInvariant = !unread && deployed.length > 0 && deployed.every((c) => c.methods!.ok)
   const consistent = !unread && !issues.some((i) => i.code === 'OWNERS_DIFFER' || i.code === 'OWNER_ORDER_DIFFERS' || i.code === 'THRESHOLD_DIFFERS' || i.code === 'UNDEPLOYED_BEHIND')
-  return { chains, reference, meetsInvariant, consistent, issues }
+  return { chains, reference, meetsInvariant, consistent, issues, passkeyRisk: passkeyRisk(passkey) }
 }
 
 /**
@@ -183,6 +198,7 @@ export function ownerReportJson(r: OwnerReport) {
   return {
     meetsInvariant: r.meetsInvariant,
     consistent: r.consistent,
+    passkeyRisk: r.passkeyRisk,
     reference: r.reference ? { chainId: r.reference.chainId, owners: lower(r.reference.owners), threshold: r.reference.threshold.toString() } : null,
     chains: r.chains.map((c) => ({
       chainId: c.chainId,

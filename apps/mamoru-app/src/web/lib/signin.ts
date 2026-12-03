@@ -1,6 +1,6 @@
 import type { SessionView, SignInChallenge } from '@mamoru/domain'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
-import { base64url, PasskeyError } from './passkey.ts'
+import { base64url, labelPasskey, PasskeyError } from './passkey.ts'
 import { base64urlDecode, isPasskeyCancel, knownCredentials, rememberCredential } from './passkey-sign.ts'
 
 export const signInCopy = {
@@ -67,6 +67,8 @@ export async function signInWithPasskey(api: ApiClient, challenge: SignInChallen
     signature: base64url(r.signature),
   })
   if (session.accountKey) rememberCredential(session.accountKey, credentialId)
+  // Accounts made before the label existed are renamed the next time they sign in; the user handle comes with the assertion.
+  if (r.userHandle) labelPasskey(base64url(r.userHandle), session.address)
   return session
 }
 

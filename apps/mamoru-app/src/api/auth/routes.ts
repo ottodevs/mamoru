@@ -1,14 +1,15 @@
 import { Hono, type Context } from 'hono'
 import { deleteCookie } from 'hono/cookie'
-import type { SessionView, SignInChallenge } from '@mamoru/domain'
+import type { Hex0x, SessionView, SignInChallenge } from '@mamoru/domain'
 import type { AppEnv } from '../context.ts'
 import { apiError } from '../errors.ts'
-import { accountByCredential, markPasskeyVerified } from '../accounts/store.ts'
+import { accountByCredential, markPasskeyVerified, passkeyFlagsView, recordPasskeyFlags } from '../accounts/store.ts'
 import { issueChallenge, openChallenge, spendChallenge } from './challenge.ts'
 import { SIGNIN_LIMITS, allow, count, countNothing, credentialKey, ipKey } from './rate-limit.ts'
 import { assertionShape } from '@mamoru/account/live'
 import { SESSION_COOKIE } from './device-session.ts'
 import { assertionOf, readBody, verifyOwner } from './owner-assertion.ts'
+import { backupFlagsOf } from './webauthn.ts'
 
 // Returning owner (otto/mamoru#6): a device without a session proves it holds the passkey that owns an account, and
 // gets the same device session onboarding gives. No new authority: owner transactions still need a passkey signature each.
@@ -74,9 +75,14 @@ signIn.post('/signin', async (c) => {
 
   // otto/mamoru#462: this passkey just signed, so it exists. Every sleeve it owns (Base and any remote) is marked.
   await markPasskeyVerified(db, account.passkey_credential_id, now.toISOString())
+  // otto/mamoru#489: BE and BS come with every assertion; accounts that predate the columns fill in here.
+  const flags = backupFlagsOf(authenticatorData)
+  await recordPasskeyFlags(db, account.passkey_credential_id, flags)
   const session = await c.var.auth.bind(c, account.user_id)
   c.set('accountKey', account.account_key)
-  const view: SessionView = { ...session, accountKey: account.account_key }
+  const seen = flags ? { ...account, passkey_backup_eligible: flags.backupEligible ? 1 : 0, passkey_backed_up: flags.backedUp ? 1 : 0 } : account
+  const passkey = passkeyFlagsView(seen)
+  const view: SessionView = { ...session, accountKey: account.account_key, address: account.address as Hex0x, ...(passkey ? { passkey } : {}) }
   return c.json(view)
 })
 

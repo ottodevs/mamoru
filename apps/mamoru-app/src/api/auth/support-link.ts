@@ -4,13 +4,13 @@ import { assertionShape } from '@mamoru/account/live'
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import { apiError } from '../errors.ts'
-import { markPasskeyVerified, type AccountRow } from '../accounts/store.ts'
+import { markPasskeyVerified, recordPasskeyFlags, type AccountRow } from '../accounts/store.ts'
 import { envOfHostname } from '../accounts/env-of-host.ts'
 import { issueChallenge, openChallenge, spendChallenge } from './challenge.ts'
 import { SIGNIN_LIMITS, allow, ipKey } from './rate-limit.ts'
 import { assertionOf, readBody, verifyOwner } from './owner-assertion.ts'
 import { refused, site, slowDown } from './routes.ts'
-import { constantTimeEqual, sha256 } from './webauthn.ts'
+import { backupFlagsOf, constantTimeEqual, sha256 } from './webauthn.ts'
 
 // otto/mamoru#488: support sign-in link. A security key that keeps no resident passkey is invisible to the normal
 // sign-in, which asks the browser for any passkey of this site (allowCredentials: []). /ops issues a one-time link for
@@ -140,6 +140,7 @@ supportSignIn.post('/signin', async (c) => {
   }
 
   await markPasskeyVerified(db, account.passkey_credential_id, now.toISOString())
+  await recordPasskeyFlags(db, account.passkey_credential_id, backupFlagsOf(a.authenticatorData))
   const session = await c.var.auth.bind(c, account.user_id)
   c.set('accountKey', account.account_key)
   console.log(`support signin: link spent for account ${account.account_key}`)

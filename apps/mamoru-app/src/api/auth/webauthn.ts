@@ -49,6 +49,16 @@ export function signCountOf(authenticatorData: Uint8Array): number {
   return new DataView(authenticatorData.buffer, authenticatorData.byteOffset + 33, 4).getUint32(0)
 }
 
+/**
+ * The BE (bit 3) and BS (bit 4) flags of authenticatorData, which an authenticator sends with every registration and
+ * assertion. Null when the data is too short to have flags. Not backup eligible = device-bound.
+ */
+export function backupFlagsOf(authenticatorData: Uint8Array): { backupEligible: boolean; backedUp: boolean } | null {
+  if (authenticatorData.length < AUTH_DATA_MIN) return null
+  const flags = authenticatorData[32]!
+  return { backupEligible: (flags & FLAG_BE) !== 0, backedUp: (flags & FLAG_BS) !== 0 }
+}
+
 function refusalOf(client: Record<string, unknown> | null, auth: Uint8Array, rpIdHash: Uint8Array, expected: Expected): AssertionRefusal | null {
   if (!client) return 'client_data'
   if (client.type !== (expected.type ?? 'webauthn.get')) return 'type'
