@@ -129,12 +129,18 @@ that, whether a build of `main` decides what the running operator decides:
 bun run operator:shadow <40-char sha> [--unit mamoru-operator|mamoru-operator-monad] [--minutes N] [--dry-run]
 ```
 
-The sha must be a commit of `origin/main` signed by an allowed key, as for `operator:deploy`. The run takes no lease:
+The sha must be a commit of `origin/main` signed by an allowed key, as for `operator:deploy`, and carry this shadow mode
+(`apps/mamoru-operator/src/shadow.ts` and `SHADOW_BOOT_MARKER` v2 in `boot.ts`): an older build would ignore
+`MAMORU_OPERATOR_SHADOW`. The run takes no lease:
 it moves nothing live. It checks the sha out in its own detached worktree (`~/.local/share/mamoru-operator-shadow/<sha>`),
 copies the live unit's state dir into `~/.local/state/mamoru-operator-shadow/<unit>-<sha12>/` (only reading the live one,
-and only a copy no write changed while it was taken), and starts the build as the transient unit
+only a copy no write changed while it was taken, and never `relayer.key`), and starts the build as the transient unit
 `mamoru-operator-shadow-<unit>-<sha7>` with `MAMORU_OPERATOR_SHADOW=1`, on port 8797 (Base) or 8798 (Monad), loopback
-only, with `RuntimeMaxSec` so systemd stops it even if the runner dies. One shadow per unit at a time. `--dry-run`
+only, with `RuntimeMaxSec` so systemd stops it even if the runner dies. The process gets `MAMORU_LIVE=0` and an empty
+`MAMORU_CHAIN_WRITES`; the live unit's values travel as `MAMORU_SHADOW_LIVE` and `MAMORU_SHADOW_CHAIN_WRITES`, which only a
+shadow build reads, and the live relayer's address (from its `/health`, never its key) as
+`MAMORU_SHADOW_RELAYER_ADDRESS`, whose balance the shadow's engines read. The shadow makes its own relayer key, never
+funded. One shadow per unit at a time. `--dry-run`
 prints the plan and stops. The run lasts 45 min on Base and 90 min on Monad by default: Monad reviews every 5 min, so
 45 min gives each engine about 8 pairs (about 40 with the 5 engines of 3 Dec 2026, under 30 with three engines or a
 few reviews left out after live ops).
@@ -144,7 +150,9 @@ on every review as the live ones do. What it never does: send or sign a transact
 Ethereum bundler client and every RPC proxy refuse each on their own, and boot exits if a relayer lacks the refusal),
 fire or settle an owner op or an armed approval, run the bridge, return-home, reserve refill, remote provisioning or
 snapshot loops, answer a POST route, write the env file, or page anyone (`[alert]` becomes `[shadow-alert]`). It refuses
-to boot on a live state dir, a symlink into one, or port 8787/8788. The live operator only reads and writes what it
+to boot unless `MAMORU_OPERATOR_STATE_DIR` is set to a real directory under `~/.local/state/mamoru-operator-shadow/`
+with no symlink and no `relayer.key` in it, `MAMORU_LIVE=0`, `MAMORU_CHAIN_WRITES` empty, and a port other than
+8787/8788. The live operator only reads and writes what it
 always did, plus its decision log.
 
 Every operator, live or shadow, appends one JSON line per review that reached a decision to `decisions.log` in its
@@ -155,20 +163,26 @@ of the chain). The runner compares both logs over the window the shadow ran and 
 `~/.local/state/mamoru-operator/shadow/<unit>-<sha>.json` and one line on #83:
 
 - Each live review is paired with the nearest shadow review of the same account and chain within 30 s, or within one
-  review period when that is longer (5 min on Monad), and the pair compares kind, reason and proposal. Pairs that differ
+  review period when that is longer (5 min on Monad), one to one (nearest first; each shadow review pairs once), and the
+  pair compares kind, reason and proposal. Pairs that differ
   are listed with both lines. Reviews at the very same block are counted too, as information only.
-- A live and a shadow review with the same `inputHash` and another decision is a divergence on its own: decide is pure.
+- A live and a shadow review with the same `inputHash` and another decision is a divergence on its own, counted over the
+  whole window (reviews left out after a live op included): decide is pure.
 - Reviews of an account in the 10 min after the live log shows a proposal that opened an op are left out on both sides
   and counted apart (`excludedAfterLiveOp`): the live account then has an op in flight and has spent from its hold,
   which the shadow does not see until the chain does.
-- **agree**: at least 30 pairs, at least 97 % of them the same, no same-input divergence, and every proposal that would
-  have opened an op matched by one of the same kind and pool on the other side within 90 s.
-- **diverge**: a same-input divergence, under 97 % the same, or a proposal on one side only.
-- **insufficient**: under 30 pairs (and no same-input divergence). The live operator must run a build with the decision
-  log (from #523 on) for any review to pair.
+- **agree**: at least 30 pairs covering at least 80 % of the live reviews not left out, at least 97 % of the pairs the
+  same, no same-input divergence, shadow engine errors (reviews that threw or failed to observe) at most 10 % of its
+  reviews, and every proposal that would have opened an op matched by one of the same kind and pool on the other side
+  within 90 s.
+- **diverge**: a same-input divergence or shadow errors over 10 % of its reviews (either one whatever else is seen),
+  under 97 % the same, or a proposal on one side only.
+- **insufficient**: under 30 pairs, or under 80 % of the live reviews paired. The live operator must run a build with
+  the decision log (from #523 on) for any review to pair.
 
-`shadowErrors` (engine reviews that threw or failed to observe) is reported, not weighed. The shadow's worktree and its
-state copy (which holds key copies) are removed at the end. Phase 2, a redeploy decided by the verdict, is not built:
+The shadow's worktree and its state copy (which holds the accounts' session keys) are removed at the end, on SIGINT or
+SIGTERM of the runner, by the unit's own `ExecStopPost` (its literal path), and by the sweep at the start of the next
+run, which deletes every shadow state dir whose unit no longer runs. Phase 2, a redeploy decided by the verdict, is not built:
 today a verdict informs the coordinator and nothing else.
 
 ## Releasing to production by hand

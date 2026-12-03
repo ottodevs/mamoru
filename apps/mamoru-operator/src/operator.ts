@@ -761,6 +761,11 @@ export type OperatorConfig = {
    * engine loops and nothing else. Absent: the live operator, as always.
    */
   shadow?: boolean
+  /**
+   * otto/mamoru#523: a shadow's relayer is its own unfunded key; whether the live relayer could pay a bundle (the hold
+   * RELAYER_NATIVE_LOW) is read at the live relayer's address. Absent: this operator's relayer, as always.
+   */
+  relayerReadAddress?: Address
   /** otto/mamoru#523: where each review that reached a decision is written (decision-log.ts), live and shadow alike. Absent: nowhere. */
   decisionLog?: Pick<DecisionLog, 'append' | 'errors'>
 }
@@ -1415,7 +1420,7 @@ export class Operator {
   async relayerBalance(): Promise<{ wei: string; cachedAgeMs: number }> {
     const now = Date.now()
     if (!this.relayerBalanceCache || now - this.relayerBalanceCache.at >= RELAYER_BALANCE_CACHE_MS) {
-      const value = await this.client.getBalance({ address: this.relayer.address })
+      const value = await this.client.getBalance({ address: this.cfg.relayerReadAddress ?? this.relayer.address })
       this.relayerBalanceCache = { at: now, value }
     }
     return { wei: this.relayerBalanceCache.value.toString(), cachedAgeMs: now - this.relayerBalanceCache.at }

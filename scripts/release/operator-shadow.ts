@@ -15,9 +15,9 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync,
 import { dirname, join, relative } from 'node:path'
 import { metricsSignature } from '../../packages/operator-auth/src/index.ts'
 import { fetchRefs, isAncestor } from './lib/git.ts'
-import { signedOk, unitEnvironment, unitTarget } from './lib/operator.ts'
+import { envFileValue, signedOk, unitEnvironment, unitTarget } from './lib/operator.ts'
 import { compareShadow, parseDecisionLog, shadowErrorsIn, type DecisionRecord } from './lib/shadow-compare.ts'
-import { liveStateDirOf, parseShadowArgs, shadowEnv, shadowNames, stateCopyable } from './lib/shadow-run.ts'
+import { liveStateDirOf, parseShadowArgs, shadowEnv, shadowNames, shadowStateDirOk, shadowSupported, staleShadowDirs, stateCopyable } from './lib/shadow-run.ts'
 
 const HOME = process.env.HOME!
 const root = new URL('../../', import.meta.url).pathname
@@ -60,13 +60,39 @@ await fetchRefs(root, 'main')
 if (!(await isAncestor(root, args.sha, 'origin/main'))) refuse(`${args.sha.slice(0, 7)} is not a commit of origin/main`)
 const sig = (await $`git -C ${root} log -1 --format=%G?%x09%GF ${args.sha}`.quiet().nothrow().text()).trim().split('\t')
 if (!signedOk(sig[0] ?? '', sig[1] ?? '')) refuse(`${args.sha.slice(0, 7)} is not signed by an allowed key (git log --format=%G?%GF)`)
+// Review of #482, P1 1: a build from before shadow mode (or before this version of it) would ignore MAMORU_OPERATOR_SHADOW.
+const hasShadowTs = Bun.spawnSync(['git', '-C', root, 'cat-file', '-e', `${args.sha}:apps/mamoru-operator/src/shadow.ts`]).exitCode === 0
+const bootAt = Bun.spawnSync(['git', '-C', root, 'show', `${args.sha}:apps/mamoru-operator/src/boot.ts`], { stdout: 'pipe', stderr: 'ignore' })
+if (!shadowSupported(hasShadowTs, bootAt.exitCode === 0 ? bootAt.stdout.toString() : null)) refuse(`${args.sha.slice(0, 7)} has no shadow mode this runner can trust (shadow.ts and boot.ts SHADOW_BOOT_MARKER v2)`)
+const shadowRoot = `${HOME}/.local/state/mamoru-operator-shadow`
+if (!shadowStateDirOk(names.stateDir, shadowRoot)) refuse(`${names.stateDir} is not a shadow state dir under ${shadowRoot}`)
+const rmBin = Bun.which('rm') ?? refuse('no rm on PATH for the unit to delete its state dir')
+if (!/^\/[A-Za-z0-9/._-]+$/.test(rmBin)) refuse(`rm at ${rmBin}: not a plain absolute path`)
 
-// One shadow per unit at a time: two would share the port and the counts.
-const running = (await $`systemctl --user list-units --type=service --state=active,activating,deactivating --no-legend --plain ${`mamoru-operator-shadow-${args.unit}-*`}`.quiet().nothrow().text()).trim()
-if (running) refuse(`a shadow of ${args.unit} already runs: ${running.split(/\s+/)[0]}`)
+// The shadow units running now. One shadow per unit at a time: two would share the port and the counts.
+const activeShadows = new Set(
+  (await $`systemctl --user list-units --type=service --state=active,activating,deactivating --no-legend --plain ${'mamoru-operator-shadow-*'}`.quiet().nothrow().text())
+    .split('\n')
+    .map((l) => l.trim().split(/\s+/)[0]?.replace(/\.service$/, '') ?? '')
+    .filter(Boolean),
+)
+const running = [...activeShadows].find((u) => u.startsWith(`mamoru-operator-shadow-${args.unit}-`) && !u.startsWith(`mamoru-operator-shadow-${args.unit}-monad`))
+if (running) refuse(`a shadow of ${args.unit} already runs: ${running}`)
 if (existsSync(names.worktree)) refuse(`${names.worktree} exists (a run that did not clean up?): git worktree unlock ${names.worktree} && git worktree remove ${names.worktree}`)
 
-const env = shadowEnv(unitEnv, { envFile: target.envFile, liveStateDir, stateDir: names.stateDir, port: names.port, home: HOME, path: process.env.PATH ?? '' })
+// The live relayer's address (its public /health), never its key: the shadow reads its balance and signs with a key of its own.
+const liveRelayer = await (async () => {
+  try {
+    const r = await fetch(target.metricsUrl.replace(/\/metrics$/, '/health'), { signal: AbortSignal.timeout(5_000) })
+    const a = ((await r.json()) as { relayer?: unknown }).relayer
+    return typeof a === 'string' && /^0x[0-9a-fA-F]{40}$/.test(a) ? a : null
+  } catch {
+    return null
+  }
+})()
+if (!liveRelayer) refuse(`${args.unit} did not say its relayer address on /health`)
+const liveSwitches = { live: unitEnv.MAMORU_LIVE ?? envFileValue(envText, 'MAMORU_LIVE'), chainWrites: unitEnv.MAMORU_CHAIN_WRITES ?? envFileValue(envText, 'MAMORU_CHAIN_WRITES') }
+const env = shadowEnv(unitEnv, { envFile: target.envFile, liveStateDir, stateDir: names.stateDir, port: names.port, home: HOME, path: process.env.PATH ?? '', liveSwitches, relayer: liveRelayer })
 console.log(`shadow of ${args.unit} at ${args.sha.slice(0, 7)} for ${args.minutes} min`)
 console.log(`  unit ${names.unitName} (RuntimeMaxSec ${names.runtimeMaxSec}), port ${names.port} on 127.0.0.1`)
 console.log(`  worktree ${names.worktree}`)
@@ -111,7 +137,8 @@ function copyLiveState(): void {
       chmodSync(dest, 0o600)
     }
     if (JSON.stringify(listing()) === JSON.stringify(before)) {
-      for (const f of ['accounts.json', 'relayer.key']) if (!existsSync(join(names.stateDir, f))) throw new Error(`${f} missing from the copy`)
+      if (!existsSync(join(names.stateDir, 'accounts.json'))) throw new Error('accounts.json missing from the copy')
+      if (existsSync(join(names.stateDir, 'relayer.key'))) throw new Error('relayer.key in the copy')
       if (attempt > 1) console.log(`state copied on try ${attempt}`)
       return
     }
@@ -153,13 +180,39 @@ const stopUnit = async () => void (await $`systemctl --user stop ${names.unitNam
 let started = false
 let invocation = ''
 let outcome: string
+/**
+ * Review of #482, P1 3: the state copy holds the accounts' session keys. It goes with the run however the run ends: here,
+ * on SIGINT/SIGTERM, by the unit's ExecStopPost (its literal path), and by the sweep at the start of the next run.
+ */
+function cleanUp(): void {
+  if (started) Bun.spawnSync(['systemctl', '--user', 'stop', names.unitName])
+  Bun.spawnSync(['git', '-C', root, 'worktree', 'unlock', names.worktree])
+  Bun.spawnSync(['git', '-C', root, 'worktree', 'remove', '--force', names.worktree])
+  rmSync(names.stateDir, { recursive: true, force: true })
+}
+for (const sig of ['SIGINT', 'SIGTERM'] as const)
+  process.on(sig, () => {
+    console.error(`${sig}: stopping the shadow and removing its worktree and state`)
+    cleanUp()
+    process.exit(130)
+  })
+// Shadow state left by a run that died (its unit no longer runs): deleted before anything else.
+if (existsSync(shadowRoot)) {
+  for (const d of staleShadowDirs(readdirSync(shadowRoot), activeShadows)) {
+    const p = join(shadowRoot, d)
+    if (!shadowStateDirOk(p, shadowRoot)) continue
+    rmSync(p, { recursive: true, force: true })
+    console.log(`removed ${p} (left by a run whose shadow no longer runs)`)
+  }
+}
 try {
   await $`git -C ${root} worktree add --detach --lock --reason ${`operator:shadow ${args.unit} ${args.sha.slice(0, 7)}`} ${names.worktree} ${args.sha}`.quiet()
   await $`bun install --frozen-lockfile`.cwd(names.worktree).quiet()
   if (existsSync(names.stateDir) && lstatSync(names.stateDir).isSymbolicLink()) throw new Error(`${names.stateDir} is a symlink`)
   copyLiveState()
   const setenv = Object.entries(env).map(([k, v]) => `--setenv=${k}=${v}`)
-  await $`systemd-run --user --quiet --collect --unit=${names.unitName} -p ${`RuntimeMaxSec=${names.runtimeMaxSec}`} --working-directory=${names.worktree} ${setenv} ${process.execPath} apps/mamoru-operator/src/main.ts`.quiet()
+  // ExecStopPost deletes the state copy by its literal path (checked above: under the shadow root, plain characters).
+  await $`systemd-run --user --quiet --collect --unit=${names.unitName} -p ${`RuntimeMaxSec=${names.runtimeMaxSec}`} -p ${`ExecStopPost=${rmBin} -rf -- ${names.stateDir}`} --working-directory=${names.worktree} ${setenv} ${process.execPath} apps/mamoru-operator/src/main.ts`.quiet()
   started = true
   invocation = (await $`systemctl --user show -p InvocationID --value ${names.unitName}`.quiet().nothrow().text()).trim()
   // Booted means the signed /metrics answers and says it is a shadow; anything else stops it at once.
@@ -187,10 +240,11 @@ try {
     }
   }
   const to = Date.now()
+  // The shadow's decision log is read before the unit stops: its ExecStopPost deletes the whole state dir.
+  const shadow = readLog(names.stateDir)
   await stopUnit()
   const journal = invocation ? await $`journalctl --user _SYSTEMD_INVOCATION_ID=${invocation} --no-pager -o cat`.quiet().nothrow().text() : ''
   const live = readLog(liveStateDir)
-  const shadow = readLog(names.stateDir)
   const cmp = compareShadow(live.records, shadow.records, { from, to, shadowErrors: shadowErrorsIn(journal) })
   const notes = [...(died ? ['the shadow stopped before the end of the window'] : []), ...(live.found ? [] : [`${args.unit} writes no decision log (it runs a build from before #523)`]), ...(live.bad + shadow.bad ? [`${live.bad} live and ${shadow.bad} shadow lines not understood`] : [])]
   mkdirSync(dirname(names.verdictFile), { recursive: true })
@@ -202,11 +256,8 @@ try {
   outcome = `failed: ${String(e instanceof Error ? e.message : e).split('\n')[0]!.slice(0, 300)}`
   console.error(outcome)
 } finally {
-  if (started) await stopUnit()
-  // Its own worktree only, by path (never `git worktree prune`), and its own state copy, which holds key copies.
-  await $`git -C ${root} worktree unlock ${names.worktree}`.quiet().nothrow()
-  await $`git -C ${root} worktree remove --force ${names.worktree}`.quiet().nothrow()
-  rmSync(names.stateDir, { recursive: true, force: true })
+  // Its own worktree only, by path (never `git worktree prune`), and its own state copy.
+  cleanUp()
 }
 const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ')
 await $`tk comment forgejo:otto/mamoru#83 ${`${stamp} UTC [operator:shadow] ${args.unit} ${args.sha.slice(0, 7)} ${args.minutes} min: ${outcome}`}`.quiet().nothrow()

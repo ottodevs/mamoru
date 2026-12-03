@@ -78,21 +78,30 @@ export function liveStateDirOf(unitEnv: Record<string, string>, envFileText: str
 
 /**
  * Files of the live state a shadow is seeded with, by path relative to the state dir: everything but backups, logs (the
- * live decision log among them: a shadow's log must hold its own lines only), files being written (`*.tmp`) and the
- * shadow verdicts kept under the Base state dir.
+ * live decision log among them: a shadow's log must hold its own lines only), files being written (`*.tmp`), the
+ * shadow verdicts kept under the Base state dir, and the relayer key.
  */
 export function stateCopyable(rel: string): boolean {
   const name = rel.split('/').at(-1) ?? ''
   if (rel === 'shadow' || rel.startsWith('shadow/')) return false
+  // Review of #482, P1 1: never the live relayer key; the shadow makes its own, unfunded (boot refuses a dir that has one).
+  if (rel === 'relayer.key') return false
   return !name.includes('.bak') && !name.endsWith('.log') && !name.endsWith('.tmp')
 }
 
 /**
  * The shadow's environment, on top of what systemd gives every unit: the live unit's own Environment= entries (never a
  * secret: those stay in the env file, which the shadow reads and never writes), then what makes it a shadow. The
- * overrides come last, so nothing of the live unit's can undo them.
+ * overrides come last, so nothing of the live unit's can undo them. Review of #482 (P1 1): the process gets MAMORU_LIVE=0
+ * and an empty MAMORU_CHAIN_WRITES (empty, not unset: main.ts would fill an unset one from the env file), so even a build
+ * that ignored MAMORU_OPERATOR_SHADOW would only read; the live operator's switches travel as MAMORU_SHADOW_LIVE and
+ * MAMORU_SHADOW_CHAIN_WRITES, which only a shadow build reads. `liveSwitches`: the live unit's values (its Environment=,
+ * else its env file); `relayer`: the live relayer's address, whose balance the shadow's engines read.
  */
-export function shadowEnv(unitEnv: Record<string, string>, o: { envFile: string; liveStateDir: string; stateDir: string; port: number; home: string; path: string }): Record<string, string> {
+export function shadowEnv(
+  unitEnv: Record<string, string>,
+  o: { envFile: string; liveStateDir: string; stateDir: string; port: number; home: string; path: string; liveSwitches: { live?: string; chainWrites?: string }; relayer: string },
+): Record<string, string> {
   return {
     ...unitEnv,
     HOME: o.home,
@@ -102,5 +111,41 @@ export function shadowEnv(unitEnv: Record<string, string>, o: { envFile: string;
     MAMORU_OPERATOR_STATE_DIR: o.stateDir,
     MAMORU_OPERATOR_LIVE_STATE_DIR: o.liveStateDir,
     PORT: String(o.port),
+    MAMORU_LIVE: '0',
+    MAMORU_CHAIN_WRITES: '',
+    MAMORU_SHADOW_LIVE: o.liveSwitches.live ?? '',
+    MAMORU_SHADOW_CHAIN_WRITES: o.liveSwitches.chainWrites ?? '',
+    MAMORU_SHADOW_RELAYER_ADDRESS: o.relayer,
   }
+}
+
+/** The line boot.ts must carry at a sha for it to run as a shadow (apps/mamoru-operator/src/boot.ts SHADOW_BOOT_MARKER). */
+export const SHADOW_BOOT_MARKER_LINE = "export const SHADOW_BOOT_MARKER = 'otto/mamoru#523 shadow boot v2'"
+
+/**
+ * Review of #482, P1 1: a build from before shadow mode ignores MAMORU_OPERATOR_SHADOW. A sha runs as a shadow only when
+ * it has shadow.ts and its boot.ts carries the marker of the build that makes its own key and refuses its write switches.
+ */
+export function shadowSupported(hasShadowTs: boolean, bootTs: string | null): boolean {
+  return hasShadowTs && bootTs !== null && bootTs.includes(SHADOW_BOOT_MARKER_LINE)
+}
+
+/**
+ * Review of #482, P1 3: a shadow state dir is `<root>/<unit>-<sha12>` and nothing else, written in plain characters, so
+ * the unit's ExecStopPost can delete it by its literal path. Anything else is refused.
+ */
+export function shadowStateDirOk(dir: string, root: string): boolean {
+  if (!/^\/[A-Za-z0-9/._-]+$/.test(root) || root.includes('..') || !dir.startsWith(`${root}/`)) return false
+  return /^mamoru-operator(-monad)?-[0-9a-f]{12}$/.test(dir.slice(root.length + 1))
+}
+
+/**
+ * The shadow state dirs a run may delete before it starts: every `<unit>-<sha12>` under the root whose transient unit is
+ * not running (a run that died). `active`: the names of the shadow units running now.
+ */
+export function staleShadowDirs(entries: readonly string[], active: ReadonlySet<string>): string[] {
+  return entries.filter((e) => {
+    const m = /^(mamoru-operator(?:-monad)?)-([0-9a-f]{12})$/.exec(e)
+    return !!m && !active.has(`mamoru-operator-shadow-${m[1]}-${m[2]!.slice(0, 7)}`)
+  })
 }

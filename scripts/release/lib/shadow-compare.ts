@@ -45,6 +45,8 @@ export interface ShadowComparison {
   shadowReviews: number
   /** Live reviews paired with the nearest shadow review of the same account and chain (PAIR_WINDOW_MS or one review period). */
   pairs: number
+  /** Share of the live reviews in the window (those after a live op left out) that found a pair. */
+  pairedLivePct: number | null
   /** Pairs with the same kind, reason and proposal. */
   sameDecision: number
   sameDecisionPct: number | null
@@ -59,7 +61,7 @@ export interface ShadowComparison {
   excludedAfterLiveOp: { live: number; shadow: number }
   proposalOnlyLive: UnmatchedProposal[]
   proposalOnlyShadow: UnmatchedProposal[]
-  /** Engine errors of the shadow (from its log or /metrics): reported, not part of the verdict in phase 1. */
+  /** Engine errors of the shadow (from its journal): over MAX_SHADOW_ERROR_SHARE of its reviews, the verdict is diverge. */
   shadowErrors: number
   verdict: Verdict
   why: string
@@ -69,6 +71,10 @@ export interface ShadowComparison {
 export const AGREE_MIN_PAIRS = 30
 /** Share of pairs that must decide the same: two reviews seconds apart may see a price move between them. */
 export const AGREE_MIN_SAME = 0.97
+/** Share of the live reviews (not left out) that must find a pair: a shadow that reviews less is not evidence. */
+export const AGREE_MIN_COVERAGE = 0.8
+/** Shadow engine errors over this share of its reviews: diverge. */
+export const MAX_SHADOW_ERROR_SHARE = 0.1
 /** A live review pairs with a shadow review this close, or within one review period when that is longer (Monad: 5 min). */
 export const PAIR_WINDOW_MS = 30_000
 /** A proposal matches one of the same key on the other side this close in time. */
@@ -124,11 +130,13 @@ function unmatched(mine: DecisionRecord[], theirs: DecisionRecord[]): UnmatchedP
  * - Reviews within AFTER_LIVE_OP_MS after a live acting proposal of their account are left out on both sides (counted).
  * - Each remaining live review is paired with the nearest shadow review (any) of the same account and chain within
  *   PAIR_WINDOW_MS, or one review period when the log says it is longer; a pair compares kind, reason and proposal.
- * - Any live and shadow records with the same input hash and another decision are counted apart: decide is pure, so one
- *   is a divergence of the build on its own, whatever else is seen.
+ * - Any live and shadow records with the same input hash and another decision, over the whole window (left-out reviews
+ *   included), are counted apart: decide is pure, so one is a divergence of the build on its own.
  * - Every acting proposal of either side needs one of the same key on the other within ±PROPOSAL_WINDOW_MS.
- * Agree: at least AGREE_MIN_PAIRS pairs, at least AGREE_MIN_SAME of them the same, no same-input divergence, no
- * unmatched proposal. Fewer pairs: insufficient, unless a same-input divergence already says diverge.
+ * Agree: at least AGREE_MIN_PAIRS pairs (one to one), at least AGREE_MIN_COVERAGE of the live reviews paired, at least
+ * AGREE_MIN_SAME of the pairs the same, no same-input divergence, shadow errors within MAX_SHADOW_ERROR_SHARE of its
+ * reviews, no unmatched proposal. A same-input divergence or too many errors: diverge whatever else is seen. Too few
+ * pairs or too little coverage: insufficient.
  */
 export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], o: { from: number; to: number; shadowErrors?: number; afterLiveOpMs?: number }): ShadowComparison {
   const afterOp = o.afterLiveOpMs ?? AFTER_LIVE_OP_MS
@@ -143,29 +151,40 @@ export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], 
 
   // Candidates include the shadow reviews left out: the live review that opened an op pairs with the shadow review
   // seconds after it, which is inside its own exclusion. Any other live review there is left out itself.
+  // Review of #482, P1 5: one to one. Every candidate pair within reach, nearest first; each review is used once, so a
+  // few shadow reviews cannot stand in for many live ones.
   const byWho = new Map<string, DecisionRecord[]>()
   for (const s of S0) byWho.set(who(s), [...(byWho.get(who(s)) ?? []), s])
+  const candidates: { l: DecisionRecord; s: DecisionRecord; d: number }[] = []
+  for (const l of L) {
+    const reach = Math.max(PAIR_WINDOW_MS, l.reviewMs ?? 0)
+    for (const s of byWho.get(who(l)) ?? []) {
+      const d = Math.abs(t(s) - t(l))
+      if (d <= reach) candidates.push({ l, s, d })
+    }
+  }
+  candidates.sort((a, b) => a.d - b.d)
+  const usedL = new Set<DecisionRecord>()
+  const usedS = new Set<DecisionRecord>()
   let pairs = 0
   let sameCount = 0
   const differing: ReviewDiff[] = []
-  for (const l of L) {
-    const reach = Math.max(PAIR_WINDOW_MS, l.reviewMs ?? 0)
-    let best: DecisionRecord | null = null
-    for (const s of byWho.get(who(l)) ?? []) {
-      const d = Math.abs(t(s) - t(l))
-      if (d <= reach && (!best || d < Math.abs(t(best) - t(l)))) best = s
-    }
-    if (!best) continue
+  for (const { l, s } of candidates) {
+    if (usedL.has(l) || usedS.has(s)) continue
+    usedL.add(l)
+    usedS.add(s)
     pairs++
-    if (same(l, best)) sameCount++
-    else if (differing.length < DIFFS_KEPT) differing.push(diff(l, best))
+    if (same(l, s)) sameCount++
+    else if (differing.length < DIFFS_KEPT) differing.push(diff(l, s))
   }
 
+  // Review of #482, P1 4: over the whole window, exclusions or not. Decide is pure: an op in flight changes its input,
+  // never what it decides for one input.
   const shadowByInput = new Map<string, DecisionRecord[]>()
-  for (const s of S) if (s.inputHash) shadowByInput.set(s.inputHash, [...(shadowByInput.get(s.inputHash) ?? []), s])
+  for (const s of S0) if (s.inputHash) shadowByInput.set(s.inputHash, [...(shadowByInput.get(s.inputHash) ?? []), s])
   let sameInputDifferent = 0
   const sameInputDiffs: ReviewDiff[] = []
-  for (const l of L) {
+  for (const l of L0) {
     for (const s of (l.inputHash && shadowByInput.get(l.inputHash)) || []) {
       if (who(s) !== who(l) || same(l, s)) continue
       sameInputDifferent++
@@ -191,14 +210,23 @@ export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], 
   const proposalOnlyLive = unmatched(L, S0)
   const proposalOnlyShadow = unmatched(S, L0)
   const pct = pairs ? sameCount / pairs : null
+  const coverage = L.length ? pairs / L.length : null
+  const errors = o.shadowErrors ?? 0
   let verdict: Verdict
   let why: string
   if (sameInputDifferent > 0) {
     verdict = 'diverge'
     why = `${sameInputDifferent} review(s) with the same input decided differently`
+  } else if (errors > MAX_SHADOW_ERROR_SHARE * S0.length) {
+    // A build that fails more than one review in ten is a regression to report, not a lack of data.
+    verdict = 'diverge'
+    why = `${errors} shadow engine error(s) over ${S0.length} review(s), over ${MAX_SHADOW_ERROR_SHARE * 100}%`
   } else if (pairs < AGREE_MIN_PAIRS) {
     verdict = 'insufficient'
     why = `${pairs} pair(s), under ${AGREE_MIN_PAIRS}`
+  } else if (coverage! < AGREE_MIN_COVERAGE) {
+    verdict = 'insufficient'
+    why = `${pairs} of ${L.length} live reviews paired (${(coverage! * 100).toFixed(1)}%, under ${AGREE_MIN_COVERAGE * 100}%)`
   } else if (pct! < AGREE_MIN_SAME) {
     verdict = 'diverge'
     why = `${sameCount} of ${pairs} pairs decided the same (${(pct! * 100).toFixed(1)}%, under ${AGREE_MIN_SAME * 100}%)`
@@ -214,6 +242,7 @@ export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], 
     liveReviews: L0.length,
     shadowReviews: S0.length,
     pairs,
+    pairedLivePct: coverage === null ? null : Math.round(coverage * 10_000) / 100,
     sameDecision: sameCount,
     sameDecisionPct: pct === null ? null : Math.round(pct * 10_000) / 100,
     differing,
