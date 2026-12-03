@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { parseScope, readOpsFlagState, readOpsFlags } from '../../src/api/ops-flags.ts'
+import { depositFirstFor, parseScope, readOpsFlagState, readOpsFlags } from '../../src/api/ops-flags.ts'
 import { memoryD1 } from './d1.ts'
 
 function insert(db: ReturnType<typeof memoryD1>, flag: string, enabled: 0 | 1, createdAt = '2026-10-18T00:00:00Z') {
@@ -10,12 +10,12 @@ describe('readOpsFlags (otto/mamoru#129, migrations/d1/0012_ops_flags.sql)', () 
   test('migration not applied (no table): every flag off, not an error', async () => {
     const db = memoryD1()
     db.raw.exec('DROP TABLE ops_flag_changes')
-    expect(await readOpsFlags(db)).toEqual({ yield_ledger: false, onchain_action_policy_v4: false, onchain_action_policy_v5: false, monad_sleeves: false, multichain_v6: false, multichain_v6_new: false, one_auth_v4: false, vaults_v7: false, base_v8: false, stables_lp_exit: false, yield_fee: false, second_method_required: false, engine_history_lean: false })
+    expect(await readOpsFlags(db)).toEqual({ yield_ledger: false, onchain_action_policy_v4: false, onchain_action_policy_v5: false, monad_sleeves: false, multichain_v6: false, multichain_v6_new: false, one_auth_v4: false, vaults_v7: false, base_v8: false, stables_lp_exit: false, yield_fee: false, second_method_required: false, engine_history_lean: false, deposit_first_empty: false })
   })
 
   test('table applied, no row for a flag: off', async () => {
     const db = memoryD1()
-    expect(await readOpsFlags(db)).toEqual({ yield_ledger: false, onchain_action_policy_v4: false, onchain_action_policy_v5: false, monad_sleeves: false, multichain_v6: false, multichain_v6_new: false, one_auth_v4: false, vaults_v7: false, base_v8: false, stables_lp_exit: false, yield_fee: false, second_method_required: false, engine_history_lean: false })
+    expect(await readOpsFlags(db)).toEqual({ yield_ledger: false, onchain_action_policy_v4: false, onchain_action_policy_v5: false, monad_sleeves: false, multichain_v6: false, multichain_v6_new: false, one_auth_v4: false, vaults_v7: false, base_v8: false, stables_lp_exit: false, yield_fee: false, second_method_required: false, engine_history_lean: false, deposit_first_empty: false })
   })
 
   test('the newest row wins, whichever way it flips', async () => {
@@ -31,7 +31,7 @@ describe('readOpsFlags (otto/mamoru#129, migrations/d1/0012_ops_flags.sql)', () 
   test('a name this code does not know is ignored, not a crash', async () => {
     const db = memoryD1()
     insert(db, 'some_future_flag', 1)
-    expect(await readOpsFlags(db)).toEqual({ yield_ledger: false, onchain_action_policy_v4: false, onchain_action_policy_v5: false, monad_sleeves: false, multichain_v6: false, multichain_v6_new: false, one_auth_v4: false, vaults_v7: false, base_v8: false, stables_lp_exit: false, yield_fee: false, second_method_required: false, engine_history_lean: false })
+    expect(await readOpsFlags(db)).toEqual({ yield_ledger: false, onchain_action_policy_v4: false, onchain_action_policy_v5: false, monad_sleeves: false, multichain_v6: false, multichain_v6_new: false, one_auth_v4: false, vaults_v7: false, base_v8: false, stables_lp_exit: false, yield_fee: false, second_method_required: false, engine_history_lean: false, deposit_first_empty: false })
   })
 })
 
@@ -104,5 +104,41 @@ describe('scoped flags (otto/mamoru#217, migrations/d1/0021_ops_flag_accounts.sq
     const db = memoryD1()
     db.raw.exec('DROP TABLE ops_flag_changes')
     expect(await readOpsFlagState(db)).toMatchObject({ scopedFlags: {} })
+  })
+})
+
+describe('deposit_first_empty (otto/mamoru#521)', () => {
+  let t = 0
+  const row = (db: ReturnType<typeof memoryD1>, enabled: 0 | 1, accounts: string | null) =>
+    db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('deposit_first_empty', ?, 'ot', 'test', ?, ?)`).run(enabled, `2026-12-03T00:00:${String(t++ % 60).padStart(2, '0')}Z`, accounts)
+  const acct = { accountKey: 'Acct_A', address: '0xAbC0000000000000000000000000000000000001' }
+
+  test('no row: off', async () => {
+    expect(await depositFirstFor(memoryD1(), acct)).toBe(false)
+  })
+
+  test('on for everyone, then off again', async () => {
+    const db = memoryD1()
+    row(db, 1, '*')
+    expect(await depositFirstFor(db, acct)).toBe(true)
+    row(db, 0, null)
+    expect(await depositFirstFor(db, acct)).toBe(false)
+  })
+
+  test('scoped: by account key or by Safe address, any case; anyone else stays off', async () => {
+    const db = memoryD1()
+    row(db, 1, 'acct_a')
+    expect(await depositFirstFor(db, acct)).toBe(true)
+    expect(await depositFirstFor(db, { accountKey: 'acct_b', address: '0x01' })).toBe(false)
+    row(db, 1, '0xabc0000000000000000000000000000000000001')
+    expect(await depositFirstFor(db, acct)).toBe(true)
+    expect(await depositFirstFor(db, { accountKey: 'acct_a', address: null })).toBe(false)
+  })
+
+  test('a broken read answers off, never throws', async () => {
+    const db = memoryD1()
+    db.raw.exec('DROP TABLE ops_flag_changes')
+    db.raw.exec('CREATE TABLE ops_flag_changes (id INTEGER)')
+    expect(await depositFirstFor(db, acct)).toBe(false)
   })
 })

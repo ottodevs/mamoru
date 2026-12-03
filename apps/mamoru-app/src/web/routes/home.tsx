@@ -2,7 +2,7 @@ import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFli
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
-import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, usePools, useSession, useVsIdle, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
+import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useBridgeOut, usePools, useSession, useVsIdle, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
 import { AssetPicker } from '../components/asset-picker.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
@@ -36,7 +36,9 @@ import { localTime } from '../lib/time.ts'
 import { BASE_SLEEVE, explorerAddress, explorerTx, knownChain, sleeveChain, useChain } from '../lib/chain.tsx'
 import { JPYT_CAPTION, receiveLine, withdrawOptions } from '../lib/withdraw-assets.ts'
 import { DepositDetails, hasMoney } from './add-money.tsx'
-import { WrongNetwork } from '../components/other-chain-notice.tsx'
+import { fundsElsewhere, WrongNetwork } from '../components/other-chain-notice.tsx'
+import { DepositFirst, depositFirstCopy, EmptyPointer } from '../components/deposit-first.tsx'
+import { emptyAccount } from '../lib/empty-account.ts'
 import { OneApprovalStart } from '../components/one-approval.tsx'
 import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
 import { Fig, LiveSync, MaskText, PullToRefresh, reducedMotion, TweenPct, TweenUsd } from '../components/motion.tsx'
@@ -1737,6 +1739,18 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   // otto/mamoru#473: the kit band stays until the kit of this account is saved (recovery-ack, kept by the server).
   const kitBand = sessionData?.recoverySaved === false && !kit.isSuccess
 
+  // otto/mamoru#521, behind the /ops flag deposit_first_empty: an account with nothing in it opens on the deposit. Money
+  // seen at its address on another network, or on its way from there, is money: the read WrongNetwork shows (same query).
+  const depositFirstOn = sessionData?.depositFirst === true
+  const otherKey = depositFirstOn && chain.chainId === BASE_SLEEVE.chainId ? accountKey : undefined
+  const otherChains = useOtherChains(otherKey)
+  const bridgeOut = useBridgeOut(otherKey)
+  const route = bridgeOut.data?.route ?? null
+  const elsewhere = !!otherKey && ((otherChains.data === undefined && !otherChains.isError) || fundsElsewhere(otherChains.data).length > 0 || (route !== null && ['sending', 'deposited', 'unconfirmed', 'expired'].includes(route.state)))
+  const empty = depositFirstOn ? emptyAccount({ f, live: !liveDown && !past, price, otherChainsUsdc, ops: ops.isSuccess ? opList : null, elsewhere }) : null
+  // Zero on the poll but the history not read yet: the loading look, never a flash of 0.00 before the deposit card.
+  const emptyPending = depositFirstOn && !!f && !hasMoney(f) && !ops.isSuccess
+
   // otto/mamoru#469 (spec section 5): engine notes that need no signature sit inside Working capital, under its status line.
   // Signature notices (Start, renewals, Leave Monad) are not among them: they are the "Needs your signature" band above
   // everything (otto/mamoru#470).
@@ -1807,7 +1821,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   }, [tab, latestAt, seenAt, ops.isSuccess, accountKey])
   const dots = { positions: moving, history: tab !== 'history' && historyDot(latestAt, seenAt) }
   const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain }
-  const head = <TabHead tab={tab} actions={{ onAdd: addMoney, onWithdraw: () => withdraw(), ...actionsOff }} />
+  // otto/mamoru#521: on the deposit-first Portfolio the card is the action; the header keeps its title only.
+  const head = <TabHead tab={tab} actions={tab === 'portfolio' && empty ? null : { onAdd: addMoney, onWithdraw: () => withdraw(), ...actionsOff }} />
   const engineShown = plan?.line ?? (f ? (progressLine(f.progress) ?? engineLine(f)) : null)
   // No live read and no past one: said in the frame. Waiting for the first read: a placeholder in the tab.
   const noReading = !f && liveDown && !past ? <p className="err card">{homeCopy.noReading}</p> : null
@@ -1907,6 +1922,17 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
       {tab === 'portfolio' ? (
         skeleton && !past ? (
           skeleton
+        ) : empty && f ? (
+          <DepositFirst
+            kind={empty}
+            address={f.address}
+            capUsdc={f.capUsdc}
+            minUsdc={f.deployMinUsdc ? BigInt(f.deployMinUsdc) : null}
+            active={f.active}
+            onConfirmed={() => void qc.invalidateQueries({ queryKey: queryKeys.funding(accountKey) })}
+          />
+        ) : emptyPending ? (
+          <TabSkeleton />
         ) : (
         <>
           <Balance
@@ -1932,6 +1958,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
         !f ? (
           // No live read: the frame says why; waiting for the first read, a placeholder.
           skeleton
+        ) : empty ? (
+          <EmptyPointer line={empty === 'never' ? depositFirstCopy.positionsNever : depositFirstCopy.positionsWithdrawn} testid="positions-empty" />
         ) : noPositions ? (
           <IdleNote s={whole!.s} monad={hasMonad} />
         ) : (
@@ -1944,7 +1972,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
       ) : null}
       {/* History stays mounted on every tab, hidden but on the other three, so its filter, its pages and what arrived
           while it was away (#235's glow) survive a tab switch. */}
-      <div className="tab-history" hidden={tab !== 'history'} data-testid="tab-history">
+      {tab === 'history' && empty === 'never' ? <EmptyPointer line={depositFirstCopy.historyNever} testid="history-empty" /> : null}
+      <div className="tab-history" hidden={tab !== 'history' || empty === 'never'} data-testid="tab-history">
         <History ops={opList} onRetry={retry} loaded={ops.isSuccess} pending={ops.isPending} live={noPositions ? null : (plan?.id ?? null)} />
       </div>
       <SiteFooter />

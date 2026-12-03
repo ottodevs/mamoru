@@ -12,7 +12,7 @@ type FlagRow = { flag: string; enabled: number; accounts?: string | null }
 const missingTable = (e: unknown) => /no such (table|column)/i.test(e instanceof Error ? e.message : String(e))
 
 /** otto/mamoru#217: the flags that honor an account scope. Every other flag ignores the `accounts` column. */
-export const SCOPABLE_FLAGS: readonly OpsFlagName[] = ['multichain_v6', 'multichain_v6_new', 'one_auth_v4', 'vaults_v7', 'base_v8', 'stables_lp_exit', 'yield_fee', 'second_method_required', 'engine_history_lean']
+export const SCOPABLE_FLAGS: readonly OpsFlagName[] = ['multichain_v6', 'multichain_v6_new', 'one_auth_v4', 'vaults_v7', 'base_v8', 'stables_lp_exit', 'yield_fee', 'second_method_required', 'engine_history_lean', 'deposit_first_empty']
 
 /** Column value meaning "everyone", explicit. NULL means "carry the previous row's scope" (see effectiveScope). */
 export const SCOPE_EVERYONE = '*'
@@ -81,6 +81,25 @@ export async function secondMethodRequired(db: Db, env: 'prod' | 'beta'): Promis
   const state = await readOpsFlagState(db)
   if (state.flags.second_method_required) return true
   return state.scopedFlags.second_method_required?.includes(env) ?? false
+}
+
+/**
+ * otto/mamoru#521: whether this account gets the deposit-first screen when it is empty. On for everyone, or on with the
+ * account's key or Safe address in its scope. A failed read answers false: the screen it gates is a nicety, never a reason
+ * for /api/session to fail.
+ */
+export async function depositFirstFor(db: Db, account: { accountKey: string; address?: string | null }): Promise<boolean> {
+  let state: OpsFlagState
+  try {
+    state = await readOpsFlagState(db)
+  } catch (e) {
+    console.error('ops flags read failed', e instanceof Error ? e.message : String(e))
+    return false
+  }
+  if (state.flags.deposit_first_empty) return true
+  const scope = state.scopedFlags.deposit_first_empty
+  if (!scope) return false
+  return scope.includes(account.accountKey.toLowerCase()) || (!!account.address && scope.includes(account.address.toLowerCase()))
 }
 
 export async function readOpsFlags(db: Db): Promise<Record<OpsFlagName, boolean>> {

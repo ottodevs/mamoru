@@ -22,6 +22,7 @@ import { ens } from './ens/routes.ts'
 import { feedbackRoutes, type MattermostFetch } from './feedback.ts'
 import { engineSettingsRoutes } from './engine-settings.ts'
 import { sessionSleeves } from './sleeves.ts'
+import { depositFirstFor } from './ops-flags.ts'
 import type { RemoteRegistry } from './remote.ts'
 import type { ApyCache, Fetcher } from './apy/source.ts'
 
@@ -93,7 +94,7 @@ export function createApp(options: AppOptions = {}) {
     if (!session) return apiError(c, 401, 'No session yet. It starts with onboarding.', 'AUTH_REQUIRED')
     const account = await accountOfUser(c.env.DB, session.userId)
     if (account) c.set('accountKey', account.account_key)
-    const view: SessionView = { ...session, ...(account ? { accountKey: account.account_key, recoverySaved: account.recovery_ack_at !== null, address: account.address as Hex0x, ...(passkeyFlagsView(account) ? { passkey: passkeyFlagsView(account) } : {}), ...(await sessionSleeves(c, c.env.DB, session.userId)) } : {}) }
+    const view: SessionView = { ...session, ...(account ? { accountKey: account.account_key, recoverySaved: account.recovery_ack_at !== null, address: account.address as Hex0x, ...(passkeyFlagsView(account) ? { passkey: passkeyFlagsView(account) } : {}), ...(await sessionSleeves(c, c.env.DB, session.userId)), ...((await depositFirstFor(c.env.DB, { accountKey: account.account_key, address: account.address })) ? { depositFirst: true } : {}) } : {}) }
     return c.json(view)
   })
 

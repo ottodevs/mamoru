@@ -1,0 +1,30 @@
+/* otto/mamoru#521: the deposit-first Portfolio of an empty account, and the one-line pointers on Positions and History.
+   The app's own language (v26/v32): ink on paper, wash rules, the .tr-btn keys of the top row. */
+
+.df { margin: 8px 0 40px; border: 1.5px solid var(--color-ink); background: var(--color-paper); }
+.df-head { padding: 26px 28px 22px; border-bottom: 1px solid var(--color-wash); }
+.df-k { margin: 0; font-family: var(--font-mono); font-size: 12px; font-weight: 700; letter-spacing: .2em; text-transform: uppercase; color: var(--color-ink); }
+.df-head h2 { margin: 0; font-family: var(--font-serif); font-weight: 400; font-size: clamp(2rem, 4.2vw, 3.25rem); line-height: 1.02; letter-spacing: -.01em; color: var(--color-ink); }
+.df-sub { margin: 12px 0 0; max-width: 40rem; font-size: 1rem; line-height: 1.45; color: var(--color-ink); }
+.df-body { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 36px; padding: 26px 28px; }
+.df-after { align-self: start; padding-left: 28px; border-left: 1px solid var(--color-wash); }
+.df-after ol { margin: 14px 0 0; padding-left: 1.2rem; list-style: decimal; display: grid; gap: 10px; font-size: .95rem; line-height: 1.45; color: var(--color-ink); }
+.df-after li::marker { font-family: var(--font-mono); font-size: .8rem; color: var(--color-stone); }
+.df-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 24px; padding: 18px 28px 22px; border-top: 1px solid var(--color-wash); }
+.df-foot .tr-btn { flex: 0 0 auto; padding: 0 20px; }
+.df-hist { margin: 0; font-size: .9rem; color: var(--color-stone); }
+.df-hist a { color: var(--color-ink); text-decoration: underline; text-decoration-color: var(--color-wash); text-underline-offset: 4px; }
+.df-hist a:hover { color: var(--color-emerald); }
+
+.df-pointer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 24px; margin: 8px 0 40px; padding: 20px 24px; border: 1px solid var(--color-wash); }
+.df-pointer p { margin: 0; max-width: 36rem; font-size: 1rem; line-height: 1.45; color: var(--color-ink); }
+.df-pointer .tr-btn { flex: 0 0 auto; text-decoration: none; }
+
+@media (max-width: 760px) {
+  .df { margin-top: 4px; }
+  .df-head, .df-body, .df-foot { padding-left: 16px; padding-right: 16px; }
+  .df-body { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+  .df-after { padding: 20px 0 0; border-left: 0; border-top: 1px solid var(--color-wash); }
+  .df-foot .tr-btn, .df-pointer .tr-btn { flex: 1 1 100%; }
+  .df-pointer { padding: 16px; }
+}

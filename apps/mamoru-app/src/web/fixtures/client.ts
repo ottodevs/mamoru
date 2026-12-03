@@ -192,7 +192,7 @@ const signTwoApproval = (): Partial<FundingView> => ({
 })
 const sleeveState = { sleeves: monadOn || signTwo ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453), sleeveOf(MONAD_FIXTURE_KEY, 143)] : monadUpgrade ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453)] : null }
 // otto/mamoru#473: the kit band shows until the kit is saved; ?kitsaved (dev only) starts with it saved.
-const sessionNow = (): SessionView => ({ ...fixtureSession, recoverySaved: liveState.kitSaved, ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
 const renewdue = param('renewdue')
@@ -277,9 +277,40 @@ const movedRange = (): OpView[] => {
     { opId: 'eng-1-1-c-enter_mint', kind: 'enter', step: 'enter_mint', state: 'confirmed', pool, tokenId: '6358057', tickLower: 11, tickUpper: 52, txHash: '0xc1c079edf6d1c92509198cb2fb755d149dbd8dd23a02fff3d5e49f66c9541bea', updatedAt: at(603), facts: { at: at(603), gasWei: '7740558000000', gasUsdc: '17865', fees: [] } },
   ] as OpView[]
 }
+// ?depositfirst (dev only, otto/mamoru#521): a signed-in account with 0 USDC and the deposit_first_empty flag on.
+// &withdrawn: it had money, all withdrawn (History keeps the rows). &inflight: Base is at 0 but USDC is on its way from
+// Monad (the money map's transfer), so the dashboard shows as usual. With &renewdue: a signature waits on top.
+const depositFirst = param('depositfirst')
+const dfWithdrawn = depositFirst && param('withdrawn')
+const dfInflight = depositFirst && param('inflight')
+const dfOps = (): OpView[] => {
+  const tx = (n: number) => `0x${String(n).repeat(64)}` as Hex0x
+  const me = `0x${'ab'.repeat(20)}` as Hex0x
+  return [
+    { opId: `dep-${tx(1)}-0`, kind: 'deposit', state: 'confirmed', amountUsdc: '20000000', asset: 'USDC', from: me, txHash: tx(1), block: 100, updatedAt: '2026-11-20T09:00:00.000Z' },
+    { opId: 'own-1-activate', kind: 'activate', state: 'confirmed', txHash: tx(2), block: 101, updatedAt: '2026-11-20T09:04:00.000Z' },
+    { opId: 'own-2-transfer', kind: 'transfer', state: 'confirmed', amountUsdc: '20110000', to: me, txHash: tx(3), block: 140, updatedAt: '2026-12-01T17:30:00.000Z' },
+  ] as OpView[]
+}
+const dfFunding = (): Partial<FundingView> => ({
+  usdc: '0',
+  ...(dfWithdrawn ? { active: true, deployed: true } : {}),
+  ...(dfInflight
+    ? {
+        money: {
+          totalUsdc: '15000000',
+          complete: true,
+          chains: [{ chainId: 8453, safe: FIXTURE_ADDRESS, explorerUrl: 'https://basescan.org', read: { block: 36_000_000, at: new Date().toISOString(), stale: false }, idle: [], positions: [], gas: { symbol: 'ETH', amount: '300000000000000' }, totalUsdc: '0' }],
+          inFlight: [{ id: 'cctp-df-1', kind: 'cctp', from: 143, to: 8453, recipient: FIXTURE_ADDRESS, amountUsdc: '15000000', stage: 'burned', burnTx: `0x${'9'.repeat(64)}`, burnedAt: new Date(Date.now() - 5 * 60_000).toISOString(), eta: { from: new Date(Date.now() + 8 * 60_000).toISOString(), to: new Date(Date.now() + 14 * 60_000).toISOString(), late: false }, feeUsdc: '0', finality: 'standard' }],
+        },
+      }
+    : {}),
+})
 const liveState = {
-  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(signTwo ? signTwoApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (dashboardV7 ? placedV7() : placedThree()) : {}) } as FundingView,
-  ops: (overcap
+  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(signTwo ? signTwoApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (dashboardV7 ? placedV7() : placedThree()) : {}), ...(depositFirst ? dfFunding() : {}) } as FundingView,
+  ops: (dfWithdrawn
+    ? dfOps()
+    : overcap
     ? [{ opId: 'own-1-activate', kind: 'activate', state: 'failed', code: 'DEPOSIT_OVER_CAP', amountUsdc: OVER_CAP_USDC, capUsdc: fixtureFunding.capUsdc, updatedAt: new Date().toISOString() }]
     : rowan === 'v23'
       ? // otto/mamoru#486: &plan=running|done adds a range move of the WETH / USDC pool (a plan in Working capital, then one History row).
