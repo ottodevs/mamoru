@@ -71,18 +71,32 @@ describe('emptyAccount: which zero it is', () => {
     never.chains[0] = { ...never.chains[0]!, read: { block: 0, at: null, stale: false } }
     expect(emptyAccount(base({ f: { ...zero, money: never } }))).toBeNull()
   })
+  test('a vault or the peer chain that could not be valued: not known, not empty', () => {
+    const exposure = { totalUsdc: '0', capUsdc: '25000000', overUsdc: '0' }
+    expect(emptyAccount(base({ f: { ...zero, exposure: { ...exposure, vaultUnavailable: true } } }))).toBeNull()
+    expect(emptyAccount(base({ f: { ...zero, exposure: { ...exposure, peerUnavailable: true } } }))).toBeNull()
+    expect(emptyAccount(base({ f: { ...zero, exposure } }))).toBe('never')
+  })
   test('an unsigned prepare is not in flight; an armed one is', () => {
     expect(emptyAccount(base({ ops: [{ opId: 'own-3-activate', kind: 'activate', state: 'proposed', updatedAt: '2026-12-03T00:00:00.000Z' }] }))).toBe('never')
     expect(emptyAccount(base({ ops: [{ opId: 'own-3-activate', kind: 'activate', state: 'proposed', code: 'ARMED', updatedAt: '2026-12-03T00:00:00.000Z' }] }))).toBeNull()
   })
 })
 
-async function renderTab(path: string, session: SessionView, funding: FundingView, ops: OpView[] = [], reads: { other?: boolean | 'found' | 'not_observed'; bridge?: boolean; ops?: 'pending' | 'error' } = {}) {
+async function renderTab(path: string, session: SessionView, funding: FundingView, ops: OpView[] = [], reads: { other?: boolean | 'found' | 'not_observed'; bridge?: boolean; ops?: 'pending' | 'error'; monad?: { f: FundingView; failed?: boolean } } = {}) {
   const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
   qc.setQueryData(queryKeys.config, fixtureConfig)
   qc.setQueryData(queryKeys.session, session)
   qc.setQueryData(queryKeys.pools, poolsResponse)
   qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), funding, { updatedAt: Date.now() - 5_000 })
+  if (reads.monad) {
+    qc.setQueryData(queryKeys.funding(MONAD_KEY), reads.monad.f, { updatedAt: Date.now() - 5_000 })
+    if (reads.monad.failed) {
+      qc.setQueryDefaults(queryKeys.funding(MONAD_KEY), { retryOnMount: false, enabled: false })
+      const q = qc.getQueryCache().find({ queryKey: queryKeys.funding(MONAD_KEY) })!
+      q.setState({ status: 'error', error: new Error('down'), errorUpdatedAt: Date.now(), fetchStatus: 'idle' })
+    }
+  }
   if (reads.ops === undefined) qc.setQueryData(queryKeys.ops(FIXTURE_ACCOUNT_KEY), { ops })
   else {
     qc.setQueryDefaults(queryKeys.ops(FIXTURE_ACCOUNT_KEY), { retryOnMount: false, enabled: false })
@@ -105,6 +119,8 @@ async function renderTab(path: string, session: SessionView, funding: FundingVie
 }
 
 const on: SessionView = { ...fixtureSession, depositFirst: true }
+const MONAD_KEY = 'acct_fixture_monad'
+const onMonad: SessionView = { ...on, sleeves: [{ accountKey: FIXTURE_ACCOUNT_KEY, chainId: 8453, chain: 'Base', address: FIXTURE_ADDRESS }, { accountKey: MONAD_KEY, chainId: 143, chain: 'Monad', address: FIXTURE_ADDRESS }] }
 
 describe('the deposit-first screens', () => {
   test('flag off: an empty account shows the dashboard as before', async () => {
@@ -237,6 +253,32 @@ describe('review of PR 479', () => {
       expect(html).not.toContain('data-testid="deposit-first"')
       expect(shown(html)).not.toContain('data-testid="tab-skeleton"')
       expect(html).toContain('Total value')
+    }
+  })
+})
+
+describe('review of PR 479, round 2: the Monad sleeve without a money map', () => {
+  const shown = (html: string) => html.slice(0, html.indexOf('data-testid="tab-history"'))
+  test('its last read answered zero: the deposit card', async () => {
+    const { html } = await renderTab('/', onMonad, zero, [], { monad: { f: zero } })
+    expect(shown(html)).toContain('data-testid="deposit-first"')
+  })
+  test('a zero kept beside a failed poll, a chain-only read or a vault not valued: the dashboard', async () => {
+    const exposure = { totalUsdc: '0', capUsdc: '25000000', overUsdc: '0', vaultUnavailable: true }
+    for (const monad of [{ f: zero, failed: true }, { f: { ...zero, source: 'chain' as const } }, { f: { ...zero, exposure } }]) {
+      const { html } = await renderTab('/', onMonad, zero, [], { monad })
+      expect(shown(html)).not.toContain('data-testid="deposit-first"')
+    }
+  })
+  test('not read yet: the dashboard', async () => {
+    const { html } = await renderTab('/', onMonad, zero)
+    expect(shown(html)).not.toContain('data-testid="deposit-first"')
+  })
+  test('money or a position there: the dashboard', async () => {
+    const pos = { tokenId: '9', pool: `0x${'b'.repeat(40)}`, liquidity: '1', inRange: true, amountUsdc: '0', amountCbbtc: '0' }
+    for (const f of [{ ...zero, usdc: '5000000' }, { ...zero, positions: [pos] }]) {
+      const { html } = await renderTab('/', onMonad, zero, [], { monad: { f } })
+      expect(shown(html)).not.toContain('data-testid="deposit-first"')
     }
   })
 })

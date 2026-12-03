@@ -1756,7 +1756,11 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   // Every watched chain must have been observed: a 'not_observed' one (read failed or skipped) is a balance not known.
   const notObserved = (otherChains.data?.chains ?? []).some((c) => c.chainId !== otherChains.data?.accountChainId && c.status !== 'observed')
   const elsewhere = !!otherKey && (otherUnknown || bridgeUnknown || notObserved || fundsElsewhere(otherChains.data).length > 0 || (route !== null && ['sending', 'deposited', 'unconfirmed', 'expired'].includes(route.state)))
-  const empty = depositFirstOn ? emptyAccount({ f, live: !liveDown && !past, price, otherChainsUsdc, ops: ops.isSuccess ? opList : null, elsewhere }) : null
+  // Without the money map, the Monad sleeve counts only from a read that answered last time, from the operator, with
+  // every vault valued: a zero kept beside a failed poll is not a zero. Positions there are money whatever their value.
+  const m = monadFunding.data
+  const monadForEmpty = !monadSleeve ? 0n : m === undefined || monadFunding.isError || m.source === 'chain' || m.exposure?.vaultUnavailable ? null : m.positions.length > 0 ? DUST_USDC : moneyTotal(m, price)
+  const empty = depositFirstOn ? emptyAccount({ f, live: !liveDown && !past, price, otherChainsUsdc: monadForEmpty, ops: ops.isSuccess ? opList : null, elsewhere }) : null
   // Zero on the poll but the history not read yet: the loading look, never a flash of 0.00 before the deposit card.
   // Only the first load of the history, and only for an account with nothing anywhere (every chain, positions); a failed
   // history read keeps the dashboard.
