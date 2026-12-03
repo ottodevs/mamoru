@@ -639,6 +639,12 @@ function notYetReadable(e: unknown): boolean {
   )
 }
 
+/**
+ * otto/mamoru#528: findOwnerTx could not read the finalized part of its search (the finalized block, or the one log read
+ * over it). Nothing is concluded and nothing is paged instead: the op stays as it is until the next pass.
+ */
+class OwnerLogDeferred extends Error {}
+
 export class HttpError extends Error {
   constructor(
     readonly status: number,
@@ -1184,6 +1190,8 @@ export class Operator {
   private readonly locks = new Map<string, Lock>()
   private readonly runners = new Map<string, Runner>()
   private readonly reconciled = new Map<string, number>()
+  /** otto/mamoru#528: owner ops (account:op) whose finalized log read failed, logged once until a read answers. */
+  private readonly ownerLogDeferred = new Set<string>()
   /** otto/mamoru#456: per account, the hold after background passes that concluded nothing (RECONCILE_QUIET_MS). */
   private readonly reconcileQuiet = new Map<string, { sig: string; delay: number; until: number }>()
   /** Per account: the pending reconciliation timer and its current backoff (reconcileLater). */
@@ -4307,7 +4315,8 @@ export class Operator {
       }
       return 'none'
     } catch (e) {
-      logErr(`[settle] ${acc.accountKey} ${op.opId} execution unreadable, undecided:`, e)
+      // otto/mamoru#528: already logged once by findOwnerTx.
+      if (!(e instanceof OwnerLogDeferred)) logErr(`[settle] ${acc.accountKey} ${op.opId} execution unreadable, undecided:`, e)
       return 'unknown'
     }
   }
@@ -5224,15 +5233,21 @@ export class Operator {
    * otto/mamoru#163: the op's ExecutionSuccess (topics[1], any transaction) in a range search, bounded: from the op's
    * saved checkpoint (or before its first handover) on, at most SCAN_PAGES_PER_PASS pages of OWNER_LOG_PAGE_BLOCKS
    * per pass, the checkpoint advancing as pages answer. Only a hit counts: an empty page proves nothing.
+   * otto/mamoru#528: everything up to the finalized block is the first of those pages, in one request.
    */
   private async scanFast(acc: AccountState, op: StoredOp, upTo: bigint): Promise<{ hash: Hex; block: number } | null> {
     const own = op.safeTxHash
     if (!own) return null
     const safe = acc.ctx.address as Address
     let from = op.scannedTo !== undefined ? BigInt(op.scannedTo) + 1n : await this.firstSendBlock(op, upTo)
+    // otto/mamoru#528: the part at or below the finalized block is one request (HyperSync behind the proxy), whatever
+    // its length; above it, pages as before. A finalized block that cannot be read throws (executionAt reads the
+    // spending block instead): no pages in its place.
+    const fin = from <= upTo ? await this.finalizedBlock() : upTo
     try {
       for (let i = 0; i < SCAN_PAGES_PER_PASS && from <= upTo; i++) {
-        const to = from + OWNER_LOG_PAGE_BLOCKS - 1n < upTo ? from + OWNER_LOG_PAGE_BLOCKS - 1n : upTo
+        const pageEnd = from + OWNER_LOG_PAGE_BLOCKS - 1n < upTo ? from + OWNER_LOG_PAGE_BLOCKS - 1n : upTo
+        const to = from <= fin ? (fin < upTo ? fin : upTo) : pageEnd
         const page = (await this.client.getLogs({ address: safe, event: EXECUTION_SUCCESS_EVENT, args: { txHash: own }, fromBlock: from, toBlock: to } as never)) as unknown as { address: string; topics: Hex[]; transactionHash: Hex | null; blockNumber: bigint | null }[]
         const hit = (page as { topics: Hex[]; transactionHash: Hex | null; blockNumber: bigint | null; blockHash?: Hex | null }[]).find((l) => l.transactionHash && l.topics[0] === EXECUTION_SUCCESS && l.topics[1]?.toLowerCase() === own.toLowerCase())
         // A hit counts only on the canonical chain, deep enough, with the Safe nonce past N at that very block.
@@ -5259,6 +5274,13 @@ export class Operator {
     const data = encodeFunctionData({ abi: safeAbi, functionName: 'nonce' })
     const raw = (await this.client.request({ method: 'eth_call', params: [{ to: safe, data }, { blockHash }] } as never)) as Hex
     return decodeFunctionResult({ abi: safeAbi, functionName: 'nonce', data: raw }) as bigint
+  }
+
+  /** otto/mamoru#528: the chain's finalized block (the proxy's block clock serves the tag). Throws when it cannot be read. */
+  private async finalizedBlock(): Promise<bigint> {
+    const b = await this.client.getBlock({ blockTag: 'finalized' })
+    if (b.number === null || b.number === undefined) throw new Error('no finalized block')
+    return b.number
   }
 
   /**
@@ -6824,7 +6846,15 @@ export class Operator {
         const own = (op as StoredOp).safeTxHash?.toLowerCase()
         const ok = receipt.status === 'success' && receipt.logs.some((l) => l.address.toLowerCase() === safe && l.topics[0] === EXECUTION_SUCCESS && (!own || l.topics[1]?.toLowerCase() === own))
         found = { hash: receipt.transactionHash, block: Number(receipt.blockNumber), ok }
-      } else if (!(RELAYABLE_KINDS.has(op.kind) && (op as StoredOp).safeNonce !== undefined && (op as StoredOp).safeTxHash)) found = await this.findOwnerTx(acc, op)
+      } else if (!(RELAYABLE_KINDS.has(op.kind) && (op as StoredOp).safeNonce !== undefined && (op as StoredOp).safeTxHash)) {
+        try {
+          found = await this.findOwnerTx(acc, op)
+        } catch (e) {
+          // otto/mamoru#528: its finalized history could not be read (logged once): left as it is for the next pass.
+          if (e instanceof OwnerLogDeferred) continue
+          throw e
+        }
+      }
       // (An activation or renewal with its Safe nonce and Safe tx hash kept is read through executionAt below: no log
       // search while its nonce is unspent, a bounded one otherwise.)
       // otto/mamoru#163: a reverted activation or renewal is not final: its Safe nonce is unspent and anyone may relay its
@@ -6945,8 +6975,14 @@ export class Operator {
    * match, in any transaction (otto/mamoru#163: the owner's signature can be relayed by anyone). `anyTx`: searched to
    * the head (the Safe nonce is past the op's). Without a Safe tx hash (an op stored before it was kept): only the old
    * narrow window around its time, and the log of the op's own relayer transaction, or nothing.
+   * otto/mamoru#528: the part of the search at or below the finalized block is one request, and what it proved empty is
+   * kept (op.ownerLogScan) so no later pass reads it again; only the blocks above finalized are paged. When the
+   * finalized part cannot be read it throws OwnerLogDeferred (logged once), never pages it instead.
    */
   private async findOwnerTx(acc: AccountState, op: StoredOp, opts: { anyTx?: boolean; toBlock?: bigint } = {}): Promise<{ hash: Hex; block: number; ok: boolean } | null> {
+    // otto/mamoru#528: without a Safe tx hash and without a tx hash nothing the window below could hold is ever taken
+    // for it (the answer is null whatever the logs say): it is not read.
+    if (!op.safeTxHash && !op.txHash) return null
     const head = await this.client.getBlock()
     // From the first time a copy was handed to a provider (an armed Start may wait days between prepare and send),
     // else its creation, else its time; to a day past the latest handover.
@@ -6974,12 +7010,45 @@ export class Operator {
     // `toBlock`: exactly to that block (a pinned view, executionAt), whatever this head says.
     const last = opts.toBlock ?? (!opts.anyTx && lastAt + OWNER_LOG_SEARCH_BLOCKS < head.number ? lastAt + OWNER_LOG_SEARCH_BLOCKS : head.number)
     const logs: Awaited<ReturnType<PublicClient['getLogs']>> = []
-    for (let from = fromBlock; from <= last; from += OWNER_LOG_PAGE_BLOCKS) {
-      const to = from + OWNER_LOG_PAGE_BLOCKS - 1n < last ? from + OWNER_LOG_PAGE_BLOCKS - 1n : last
+    const read = async (from: bigint, to: bigint) => {
       const page = await this.client.getLogs({ address: acc.ctx.address as Address, event: EXECUTION_SUCCESS_EVENT, args: { txHash: own }, fromBlock: from, toBlock: to } as never)
       // ExecutionSuccess(bytes32 indexed txHash, uint256 payment): checked here too, whatever the provider filtered.
       logs.push(...(page as typeof logs).filter((l) => l.topics[0] === EXECUTION_SUCCESS && l.transactionHash && l.topics[1]?.toLowerCase() === own))
-      if (logs.length) break
+    }
+    // otto/mamoru#528: what an earlier pass proved empty at or below a finalized block (same Safe tx hash, a search
+    // that started no later than this one) is not read again.
+    const cp = op.ownerLogScan?.safeTxHash.toLowerCase() === own && BigInt(op.ownerLogScan.from) <= fromBlock ? op.ownerLogScan : undefined
+    let start = cp && BigInt(cp.to) + 1n > fromBlock ? BigInt(cp.to) + 1n : fromBlock
+    if (start <= last) {
+      // At or below the finalized block, one request (the proxy reads finalized history from HyperSync and spot-checks
+      // it): no reorg reaches it, so an empty answer is kept as the checkpoint. If it cannot be read, nothing is paged
+      // instead: the op is left for the next pass, logged once.
+      const key = `${acc.accountKey}:${op.opId}`
+      let fin: bigint | undefined
+      try {
+        fin = await this.finalizedBlock()
+        const end = fin < last ? fin : last
+        if (start <= end) {
+          await read(start, end)
+          if (!logs.length) {
+            op.ownerLogScan = { safeTxHash: own, from: (cp ? BigInt(cp.from) : fromBlock).toString(), to: end.toString() }
+            this.store.save()
+            start = end + 1n
+          }
+        }
+        this.ownerLogDeferred.delete(key)
+      } catch (e) {
+        if (!this.ownerLogDeferred.has(key)) {
+          this.ownerLogDeferred.add(key)
+          logErr(`[reconcile] ${acc.accountKey} ${op.opId} finalized log read ${fin === undefined ? '(finalized block unknown)' : `${start}-${fin < last ? fin : last}`} failed; left for a later pass:`, e)
+        }
+        throw new OwnerLogDeferred(`${op.opId}: finalized log read failed`)
+      }
+    }
+    // Above the finalized block: pages sent one after another, as before; an empty one proves nothing (reorg), not kept.
+    for (let from = start; !logs.length && from <= last; from += OWNER_LOG_PAGE_BLOCKS) {
+      const to = from + OWNER_LOG_PAGE_BLOCKS - 1n < last ? from + OWNER_LOG_PAGE_BLOCKS - 1n : last
+      await read(from, to)
     }
     // otto/mamoru#163: the Safe tx hash (topics[1]) is the match, in whatever transaction carried it: the owner's
     // signature can be relayed by anyone, so a log in another transaction than our copy is still this op's execution.

@@ -96,6 +96,11 @@ export type StoredOp = OpView & {
   /** otto/mamoru#163: the last block the bounded range search for its ExecutionSuccess has covered (checkpoint). */
   scannedTo?: string
   /**
+   * otto/mamoru#528: findOwnerTx's checkpoint. From `from` to `to` (both at or below a finalized block when read) the
+   * Safe logged no ExecutionSuccess of `safeTxHash`: a later search starts past `to`. Never set from blocks above finalized.
+   */
+  ownerLogScan?: { safeTxHash: Hex; from: string; to: string }
+  /**
    * otto/mamoru#218: an engine op that closed a position to re-range it (`kind` is `reduce` for it, as for a harvest),
    * and the block timestamp (unix seconds, decimal) it was included at. Both are set once it is confirmed; the operator
    * seeds a new engine's cooldown and weekly count from the confirmed ones.
