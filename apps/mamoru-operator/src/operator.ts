@@ -5,7 +5,7 @@ import { BASE_CHAIN_ID, chainOf, isChainId, overCap, ReasonError, type AccountCo
 import { address, baseRegistry, tokenMessengerV2Abi, entry, entryPointV07Abi, isDeployed, erc20Abi, mamoruActionPolicyV2Abi, monadRegistry, moduleRegistryAbi, nonfungiblePositionManagerAbi, registryFor, safeAbi, safe7579Abi, smartSessionAbi, type Registry, type RegistryName } from '@mamoru/registry'
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
-import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, restoreHistoryCursor, senderNotEoa, type HistoryCursor, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
+import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, readUserOpEvent, restoreHistoryCursor, senderNotEoa, type HistoryCursor, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
 import { MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import {
   LIVE_CAP_USDC,
@@ -302,8 +302,15 @@ const BUDGET_RESUME_MS = 1_800_000
  * next review comes this soon instead of a whole review period later: a deposit is placed in a couple of minutes, not
  * in half an hour. FOLLOW_UP_MAX in a row at most, so an engine that keeps producing operations cannot spin.
  */
-/** Blocks past the head (a minute on Base) no review looks before, when an engine operation was out at the last stop. */
-const RESTART_FLOOR_MARGIN = 30n
+/**
+ * Chain time past the head no review looks before, when an engine operation was out at the last stop (otto/mamoru#530:
+ * was 30 blocks, "a minute" at 2 s, 6 s at Base's 200 ms blocks). Turned into blocks of the chain (Operator.toBlocks).
+ */
+export const RESTART_FLOOR_MARGIN_SECONDS = 60
+/** otto/mamoru#530: quick reviews in a row a restart floor may still make stale before the normal pace resumes. */
+export const FLOOR_RETRY_MAX = 3
+/** otto/mamoru#530: stranded engine rows a boot resolves per account, at most (two reads each). */
+export const STRANDED_PER_BOOT = 4
 export const FOLLOW_UP_MS = 5_000
 export const FOLLOW_UP_MAX = 12
 /**
@@ -347,6 +354,41 @@ export function graceLeft(more: boolean, followUps: number, grace: number): { mo
   if (more) return { more: true, grace: 0 }
   if (followUps > 0 && grace < FOLLOW_UP_GRACE) return { more: true, grace: grace + 1 }
   return { more: false, grace: 0 }
+}
+
+/**
+ * otto/mamoru#530: whether a restarted engine sets the restart floor: an engine op stored `submitted` with no block, left
+ * within ENGINE_OP_PENDING_MS. One sent longer ago would have landed long before this head, or can land at any later time
+ * (still relayable): a floor past this head proves nothing about it either way, and only cost every boot a review. An
+ * unreadable time counts as recent (one floor, never a missed landing).
+ */
+export function restartFloorDue(ops: readonly Pick<OpView, 'opId' | 'state' | 'block' | 'updatedAt'>[], now: number): boolean {
+  return ops.some((o) => {
+    if (!o.opId.startsWith('eng-') || o.state !== 'submitted' || o.block !== undefined) return false
+    const at = Date.parse(o.updatedAt)
+    return Number.isNaN(at) || now - at < ENGINE_OP_PENDING_MS
+  })
+}
+
+/**
+ * otto/mamoru#530: when the review after one the restart floor made stale comes: once the floor is past (`floorAt`, ms),
+ * plus one FOLLOW_UP_MS for the provider's lag; never sooner than FOLLOW_UP_MS, never later than a review period. Given
+ * over the RPC budget too: it is the one review the floor took away.
+ */
+export function floorFollowUpMs(floorAt: number, now: number, reviewMs: number): number {
+  return Math.min(reviewMs, Math.max(FOLLOW_UP_MS, floorAt - now + FOLLOW_UP_MS))
+}
+
+/**
+ * otto/mamoru#530: whether a review that failed with `code` gets its next one when the restart floor is past instead of a
+ * review period later (the RPC budget brake included): a stale observation while the floor this loop set is still
+ * undecided, FLOOR_RETRY_MAX times at most. Sets the delay (`floorRetryMs`) the loop takes for its next review.
+ */
+export function floorRetry(code: string, runner: { floorAt?: number; floorRetries?: number; floorRetryMs?: number }, now: number, reviewMs: number): boolean {
+  if (code !== 'EHG_OBSERVATION_STALE' || runner.floorAt === undefined || (runner.floorRetries ?? 0) >= FLOOR_RETRY_MAX) return false
+  runner.floorRetries = (runner.floorRetries ?? 0) + 1
+  runner.floorRetryMs = floorFollowUpMs(runner.floorAt, now, reviewMs)
+  return true
 }
 
 /** The block of the latest engine operation stored for an account that reached the chain; 0 when none did. */
@@ -439,7 +481,7 @@ const INVENTORY_PAGES_PER_PASS = 200n
 export const INVENTORY_SLACK_SECONDS = 8_000
 export const INVENTORY_LOCK_PAGES = 4n
 /** How long a stored engine operation left `submitted` (sent before a restart) keeps a renewal from revoking its grant. */
-const ENGINE_OP_PENDING_MS = 600_000
+export const ENGINE_OP_PENDING_MS = 600_000
 /** How long a stop whose receipt was never read keeps a renewal from being prepared. */
 const UNKNOWN_STOP_MS = 3_600_000
 /** Owner op states after which nothing more happens to it. */
@@ -1049,7 +1091,7 @@ type Prepared = {
 /** otto/mamoru#430: the part of a Stop's builder input its plan chooses. */
 type StopPlan = Pick<StopInput, 'revokes' | 'positions' | 'deadline' | 'vaultExits' | 'swaps'>
 
-type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
+type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** otto/mamoru#530: when (ms) the restart floor this loop set is past, until a review decides; the quick reviews it took, and the delay of the next one. */ floorAt?: number; floorRetries?: number; floorRetryMs?: number; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
 
 const ENGINE_STATE: Record<OpRecord['state'], OpView['state'] | null> = {
   proposed: 'proposed',
@@ -1633,6 +1675,8 @@ export class Operator {
     void this.scanRevertedExposure().catch((e) => logErr('[exposure#163] scan failed:', e))
     const active = Object.values(this.store.state.accounts).filter((a) => a.active)
     active.forEach((acc, i) => this.startLoop(acc, bootReviewDelay(i, active.length, this.cfg.reviewMs)))
+    // otto/mamoru#530: engine rows a restart left `submitted` for good are resolved from the chain (bounded; off the review).
+    for (const acc of Object.values(this.store.state.accounts)) void this.settleStranded(acc).catch((e) => logErr(`[engine ${acc.accountKey}] stranded ops not resolved, left for the next boot:`, e))
     for (const acc of Object.values(this.store.state.accounts)) {
       if (acc.trusted && !acc.admittedTokenIds) void this.lock(acc.accountKey).run(() => this.seedAdmitted(acc)).catch((e) => logErr(`[admitted] ${acc.accountKey} not seeded:`, e))
     }
@@ -9523,7 +9567,8 @@ export class Operator {
     if (acc.grantsFromBlock && BigInt(acc.grantsFromBlock) > engine.minObservationBlock) engine.minObservationBlock = BigInt(acc.grantsFromBlock)
     // An engine operation that was out when the process stopped has no block stored: it may have landed since. The
     // first tick then puts the floor a margin past the head it reads, so a provider still before it is not believed.
-    const unsettled = acc.ops.some((o) => o.opId.startsWith('eng-') && o.state === 'submitted' && o.block === undefined)
+    // otto/mamoru#530: only one sent within ENGINE_OP_PENDING_MS: an old one never settled sets no floor (restartFloorDue).
+    const unsettled = restartFloorDue(acc.ops, Date.now())
     this.revokeManage(engine)
     const runner: Runner = { engine, timer: null, stopped: false, epoch: acc.epoch, run: acc.runs, seen: new Map(), alias: new Map() }
     this.runners.set(acc.accountKey, runner)
@@ -9541,9 +9586,11 @@ export class Operator {
         try {
           if (runner.floorPending) {
             const head = await this.client.getBlockNumber()
-            const floor = head + RESTART_FLOOR_MARGIN
+            const floor = head + this.toBlocks(RESTART_FLOOR_MARGIN_SECONDS)
             if (floor > engine.minObservationBlock) engine.minObservationBlock = floor
             runner.floorPending = false
+            runner.floorAt = Date.now() + RESTART_FLOOR_MARGIN_SECONDS * 1000
+            runner.floorRetries = 0
             console.log(`[engine ${acc.accountKey}] an operation was out at the last stop: no review before block ${floor}`)
           }
           // The provider may still serve a block before the activation that enabled the grants: wait for it.
@@ -9610,6 +9657,8 @@ export class Operator {
             logErr(`[engine ${acc.accountKey}] observation failed ${r.code}:`, r.detail)
             // The provider is behind the engine's last operation: asked again in seconds, not a whole period later.
             if (r.code === 'EHG_OBSERVATION_STALE') more = true
+            // otto/mamoru#530: stale on the restart floor: the next review once it is past, over the RPC budget too.
+            floorRetry(r.code, runner, Date.now(), this.cfg.reviewMs)
             safeMetrics(() => this.engineHealth.record(acc.accountKey, false, r.code, classifyEngineError(r.code, r.detail)))
           } else {
             this.recordPeerView(acc, r.observation, r.op)
@@ -9669,6 +9718,7 @@ export class Operator {
             // operation): one that was held, failed to observe or threw is tried again on the next tick.
             runner.reviewedAt = startedAt
             runner.transientRetried = false
+            runner.floorAt = undefined
             // Its operation landed: the next step of the entry (the mint after the swap, the next pool) is decided now.
             if (o?.state === 'confirmed') more = true
           }
@@ -9705,6 +9755,10 @@ export class Operator {
           const g = graceLeft(more, runner.followUps ?? 0, runner.grace ?? 0)
           runner.grace = g.grace
           const next = nextReview(g.more, runner.followUps ?? 0, this.rpcOverBudget(Date.now()), this.cfg.reviewMs)
+          if (runner.floorRetryMs !== undefined) {
+            next.ms = runner.floorRetryMs
+            runner.floorRetryMs = undefined
+          }
           this.setFollowUps(acc, runner, next.followUps)
           runner.nextAt = Date.now() + next.ms
           runner.timer = setTimeout(() => scoped('review', tick), next.ms)
@@ -9832,6 +9886,75 @@ export class Operator {
   }
 
   /** Journal ops that reached the chain path, as OpViews (discarded ones stay in the engine log only). */
+  /**
+   * otto/mamoru#530: engine rows left `submitted` with no block for longer than ENGINE_OP_PENDING_MS, resolved from the
+   * chain at boot (at most STRANDED_PER_BOOT per account, reads at or below the finalized block, none on a row it cannot
+   * conclude). Nothing is written when a read fails: the row is tried again at the next boot.
+   * - Carried (the engine watches its signed bytes, Engine.watchReleased): only its expiry is settled here. Its event
+   *   absent up to finalized, its nonce unspent there, and finalized past its on-chain expiry: failed RECON_UNINCLUDABLE,
+   *   still carried (a late landing marks the row, as for any RECON_UNINCLUDABLE). A spent nonce is the engine's drop.
+   * - Not carried (its bytes and nonce were dropped, or the row predates carrying): only once a later engine row of the
+   *   account has landed at or below finalized. That op was prepared after this one on the same nonce key, so its nonce
+   *   is at least this one's: the nonce is spent, and this op either landed before it or never will. Its
+   *   UserOperationEvent, searched from the last engine row that landed before it up to finalized, settles it (EXEC_OK
+   *   or EXEC_INNER_REVERT, lateIncluded, with its tx and block); none: failed RECON_NONCE_CONSUMED_BY_OTHER. A row with
+   *   no userOpHash kept cannot be searched: failed RECON_SEND_UNKNOWN (out of flight, outcome not provable).
+   * Anything else stays as it is; restartFloorDue no longer lets it hold a review.
+   */
+  async settleStranded(acc: AccountState, at: number = Date.now()): Promise<number> {
+    const isRow = (o: StoredOp) => o.opId.startsWith('eng-') && o.state === 'submitted' && o.block === undefined
+    const runner = this.runners.get(acc.accountKey)
+    const live = runner ? `eng-${runner.epoch}-${runner.run}-` : null
+    const stranded = acc.ops.filter((o) => isRow(o) && !(live && o.opId.startsWith(live)) && at - (Date.parse(o.updatedAt) || 0) >= ENGINE_OP_PENDING_MS).slice(-STRANDED_PER_BOOT)
+    if (!stranded.length) return 0
+    const sender = acc.ctx.address as Address
+    const fin = await this.client.getBlock({ blockTag: 'finalized' })
+    const verdicts: { opId: string; patch: Partial<StoredOp>; why: string }[] = []
+    for (const row of stranded) {
+      const carried = (acc.carried ?? []).find((o) => o.storedId === row.opId)
+      if (carried) {
+        if (carried.expiresAt === undefined || carried.expiresAt === null || fin.timestamp <= carried.expiresAt) continue
+        if (!carried.userOpHash || carried.nonce === undefined || carried.prepareBlock === undefined) continue
+        if (await readUserOpEvent(this.client, carried.userOpHash, carried.prepareBlock, this.cfg.registry, fin.number)) continue
+        const key = carried.nonce >> 64n
+        const nonce = (await this.client.readContract({ address: address('EntryPointV07', this.cfg.registry), abi: entryPointV07Abi, functionName: 'getNonce', args: [sender, key], blockNumber: fin.number })) as bigint
+        if (nonce !== carried.nonce) continue
+        verdicts.push({ opId: row.opId, patch: { state: 'failed', code: 'RECON_UNINCLUDABLE' }, why: `nonce unspent at finalized block ${fin.number}, past its on-chain expiry ${carried.expiresAt}` })
+        continue
+      }
+      const i = acc.ops.indexOf(row)
+      const later = acc.ops.slice(i + 1).find((o) => o.opId.startsWith('eng-') && o.block !== undefined && BigInt(o.block) <= fin.number)
+      if (!later) continue
+      if (!row.userOpHash) {
+        verdicts.push({ opId: row.opId, patch: { state: 'failed', code: 'RECON_SEND_UNKNOWN' }, why: `no userOpHash kept; ${later.opId} landed after it at block ${later.block}, so its nonce is spent` })
+        continue
+      }
+      const before = acc.ops.slice(0, i).findLast((o) => o.opId.startsWith('eng-') && o.block !== undefined && !o.lateIncluded)
+      const from = before ? BigInt(before.block!) : BigInt(acc.historyFromBlock)
+      const ev = await readUserOpEvent(this.client, row.userOpHash, from, this.cfg.registry, fin.number)
+      if (ev && ev.sender.toLowerCase() !== sender.toLowerCase()) throw new Error(`${row.opId}: UserOperationEvent of ${ev.sender} for its hash`)
+      if (ev) verdicts.push({ opId: row.opId, patch: { state: ev.success ? 'confirmed' : 'failed', code: ev.success ? 'EXEC_OK' : 'EXEC_INNER_REVERT', txHash: ev.txHash, block: Number(ev.blockNumber), lateIncluded: true }, why: `its UserOperationEvent is in block ${ev.blockNumber}` })
+      else verdicts.push({ opId: row.opId, patch: { state: 'failed', code: 'RECON_NONCE_CONSUMED_BY_OTHER' }, why: `no UserOperationEvent from block ${from} to finalized ${fin.number}; ${later.opId} landed after it at block ${later.block}` })
+    }
+    if (!verdicts.length) return 0
+    // Written under the account's lock, each row only if it is still the stranded one that was read.
+    return this.lock(acc.accountKey).run(async () => {
+      let n = 0
+      for (const v of verdicts) {
+        const row = acc.ops.find((o) => o.opId === v.opId)
+        if (!row || !isRow(row)) continue
+        const since = row.updatedAt
+        Object.assign(row, v.patch, { updatedAt: now() })
+        console.log(`[engine ${acc.accountKey}] ${row.opId} stranded since ${since}: settled ${row.state} ${row.code} (${v.why})`)
+        const r = this.runners.get(acc.accountKey)
+        if (r && row.block !== undefined && BigInt(row.block) > r.engine.minObservationBlock) r.engine.minObservationBlock = BigInt(row.block)
+        n++
+      }
+      if (n) this.store.save()
+      return n
+    })
+  }
+
   private syncEngineOps(acc: AccountState, runner: Runner, moved?: OpRecord): void {
     let changed = false
     // An op carried from an earlier engine that landed late: its stored row says so, with what it used (replayed).
@@ -9841,6 +9964,17 @@ export class Operator {
         // An op carried while still in flight (not settled failed first) is simply settled: confirmed or reverted.
         const inFlight = row.state === 'submitted'
         Object.assign(row, { lateIncluded: true, txHash: moved.included.txHash, block: Number(moved.included.blockNumber), ...(moved.userOpHash ? { userOpHash: moved.userOpHash } : {}), updatedAt: now(), ...(inFlight ? { state: moved.included.success ? 'confirmed' : 'failed', code: moved.included.success ? 'EXEC_OK' : 'EXEC_INNER_REVERT' } : {}), ...(moved.permissionId && moved.calls ? { permissionId: moved.permissionId, calls: moved.calls } : {}) })
+        changed = true
+      }
+    }
+    // otto/mamoru#530: a carried op the engine stopped watching without a landing (Engine.watchReleased: its nonce spent at
+    // `safe` by another userOp, no event of its own): it can never land. Its row, still in flight, is settled failed;
+    // before this it stayed `submitted` for ever. (A journal op, or one still carried, is not such a drop.)
+    if (moved?.storedId && !moved.lateIncluded && !runner.engine.journal.ops.includes(moved) && !runner.engine.carried().includes(moved)) {
+      const row = acc.ops.find((x) => x.opId === moved.storedId)
+      if (row && row.state === 'submitted' && row.block === undefined) {
+        Object.assign(row, { state: 'failed', code: 'RECON_NONCE_CONSUMED_BY_OTHER', updatedAt: now() })
+        console.log(`[engine ${acc.accountKey}] ${row.opId} settled failed RECON_NONCE_CONSUMED_BY_OTHER: its nonce was spent by another userOp`)
         changed = true
       }
     }
