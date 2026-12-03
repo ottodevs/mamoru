@@ -9,6 +9,7 @@ import { domainOfLabel, nextReset, QuotaBook, quotaExhausted, resetDaysFromEnv, 
 import { budgetWeights, type BudgetLeft } from './rpc-budget.ts'
 import { BlockClock, CLOCK_MS, CLOCK_TOLERANT, SAFE_HEADER_TTL_MS, TAG_CLOCK_MS, clockTag, type ClockStats } from './block-clock.ts'
 import { ChainTail, receiptsAgree, type ChainTailConfig, type TailStats } from './chain-tail.ts'
+import { SHADOW_REFUSAL, shadowRefuses } from './shadow.ts'
 
 type Req = { jsonrpc: '2.0'; id: unknown; method: string; params?: any[] }
 
@@ -413,6 +414,12 @@ export type RpcProxyOptions = {
   finalizedWaitMs?: number
   /** Tests: the upstream transport. */
   fetch?: (url: string, init: RequestInit) => Promise<Response>
+  /**
+   * otto/mamoru#523: a shadow operator's proxy. Every method that sends or asks a node to sign (shadow.ts
+   * `shadowRefuses`) is answered with an error here, before any provider is asked, and refused again at the one place
+   * a request leaves for a provider.
+   */
+  shadow?: boolean
 }
 
 /**
@@ -664,6 +671,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   // The upstream keeps its setting (Alchemy or MAMORU_LOG_RANGE: chunks of maxLogRange); every other provider has its own range.
   const logProviders = providers.map((url, i) => ({ url, logRange: i === 0 && chunkLogs ? maxLogRange : logRangeOf(url, logRanges) }))
   async function post(url: string, body: unknown, timeoutMs = providerTimeoutMs): Promise<{ status: number; json: any; retryAfter: string | null }> {
+    if (opts.shadow && [body].flat().some((b) => shadowRefuses((b as { method?: unknown } | null)?.method))) throw new Error(SHADOW_REFUSAL)
     asked()
     const res = await send(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) })
     let json: any = null
@@ -1267,6 +1275,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     console.log(`[rpc-trace] ${caller.getStore() ?? 'unlabelled'} ${method} ${tag}${call ? ` ${to} ${sel}` : ''}`)
   }
   async function handle(msg: Req, seen: Witnessed): Promise<unknown> {
+    // otto/mamoru#523: nothing a shadow sends gets past here; post() refuses it again below.
+    if (opts.shadow && shadowRefuses(msg?.method)) return { jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32003, message: SHADOW_REFUSAL } }
     const t = { asked: 0 }
     const r = await tally.run(t, () => serve(msg, seen))
     if (logRangeLog && msg.method === 'eth_getLogs') safeMetrics(() => logRange(msg, t.asked, r))

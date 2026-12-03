@@ -46,9 +46,10 @@ export class Relayer {
     chainId: number,
     /**
      * otto/mamoru#63: set, the relayer signs nothing and every send is refused with CHAIN_UNSUPPORTED and this text,
-     * before any read. boot.ts sets it when the operator reads a chain other than Base (`writeRefusal`).
+     * before any read. boot.ts sets it when the operator reads a chain other than Base (`writeRefusal`), and on every
+     * relayer of a shadow operator (otto/mamoru#523, SHADOW_REFUSAL), which boot checks before it returns.
      */
-    private readonly refusal: string | null = null,
+    readonly refusal: string | null = null,
   ) {
     this.account = privateKeyToAccount(key)
     this.gas = relayerGasProfile(chainId)

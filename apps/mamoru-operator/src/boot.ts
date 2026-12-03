@@ -35,6 +35,8 @@ import { EntryStore, withHoldValue } from './yield-entries.ts'
 import { codeAt, coverSource, hypersyncTransfers, transfersTo, usdcBalanceAt, withCover, type CoverSource } from './flow-cover.ts'
 import { withReceipts, type BlockTimeReader, type ReceiptReader, type ReceiptSource, type SafeBlockReader } from './yield-receipts.ts'
 import { EngineSettingsSource, type SettingsOverride } from './engine-settings.ts'
+import { DecisionLog } from './decision-log.ts'
+import { liveStateDirs, SHADOW_REFUSAL, shadowBootRefusal } from './shadow.ts'
 import { PeerExposure, parsePeerOperators } from './exposure.ts'
 
 /** otto/mamoru#343: the Monad snapshot loop reads every 5 minutes (RPC budget, otto/mamoru#285); the worked reader tolerates gaps up to 25. */
@@ -365,7 +367,12 @@ export type BootOptions = {
   trustedRpc?: string
   /** MAMORU_PEER_OPERATORS (otto/mamoru#212), see parsePeerOperators. Unset: the cap counts this chain only. */
   peerOperators?: string
+  /** MAMORU_OPERATOR_SHADOW=1 (otto/mamoru#523, shadow.ts): decide only, send nothing, on a copy of the live state. */
+  shadow?: boolean
 }
+
+/** otto/mamoru#523: a shadow's peer requests (all POSTs that ask another operator to act) never leave. */
+const shadowFetch = (): Promise<Response> => Promise.reject(new Error(SHADOW_REFUSAL))
 
 /**
  * Spec 006: with settings pulled from D1, MAMORU_DEPTH and MAMORU_CAP_USDC become an emergency override. They win for
@@ -604,8 +611,21 @@ const SIDE_CLIENT_TIMEOUT_MS = 60_000
 /** Their loopback servers keep a connection open while its failover runs (a little over the client's budget). */
 const SIDE_IDLE_TIMEOUT_SEC = 70
 
+/** otto/mamoru#523: throws unless every relayer of a shadow carries SHADOW_REFUSAL (the boot then exits non-zero). */
+export function assertShadowRelayers(relayers: readonly Pick<Relayer, 'refusal'>[]): void {
+  const open = relayers.filter((r) => r.refusal !== SHADOW_REFUSAL).length
+  if (open) throw new Error(`refusing to boot a shadow operator: ${open} of ${relayers.length} relayer(s) without the shadow refusal`)
+}
+
 /** Starts the operator: relayer key, state, loopback bundler, HTTP server, and the engine loops that were active. */
 export async function bootOperator(o: BootOptions) {
+  // otto/mamoru#523: a shadow refuses to start on a live state dir (or a link into one), a live port or a public
+  // address, before it reads or opens anything.
+  if (o.shadow) {
+    const why = shadowBootRefusal({ stateDir: o.stateDir, port: o.port ?? 8787, hostname: o.hostname ?? '127.0.0.1', liveStateDirs: liveStateDirs(process.env) })
+    if (why) throw new Error(`refusing to boot a shadow operator: ${why}`)
+    console.log(`[shadow] MAMORU_OPERATOR_SHADOW=1: decides only; relayers, bundler client and RPC proxies refuse every send; state ${o.stateDir}`)
+  }
   const bootedAt = Date.now()
   const gitSha = await gitShaOnce(process.cwd())
   const rpcMetrics = new RpcMetrics(o.stateDir)
@@ -631,7 +651,7 @@ export async function bootOperator(o: BootOptions) {
     onError: (label, method, kind) => safeMetrics(() => rpcMetrics.recordError(label, method, kind === 'rate' ? 'rateCapacity' : kind === 'timeout' ? 'timeout' : 'other')),
     alsoPause: sharedLimiter(),
   })
-  const proxy = startRpcProxy(o.rpcUrl, { metrics: rpcMetrics, quota, readCache: true, chainId: chain.chainId, proven: chain.proven, keyedLogMaxRequests: 4n, chainTail })
+  const proxy = startRpcProxy(o.rpcUrl, { metrics: rpcMetrics, quota, readCache: true, chainId: chain.chainId, proven: chain.proven, keyedLogMaxRequests: 4n, chainTail, ...(o.shadow ? { shadow: true } : {}) })
   // The flow-cover backfill reads its finalized history from HyperSync as the proxy reads wide log ranges: same token,
   // same per-process minute budget, never against a loopback upstream (a fork).
   const backfillHyper = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(new URL(o.rpcUrl).hostname) ? null : hypersyncFromEnv(chain.chainId)
@@ -703,7 +723,10 @@ export async function bootOperator(o: BootOptions) {
   // operator was opted into writing to that chain (otto/mamoru#61): then the bundler names its EntryPoint and, on a
   // chain that charges the gas limit, sizes each handleOps from its own estimate.
   const refusal = writeRefusal(registry, writes.on ? { chainId, optIn: writes.optIn } : undefined)
-  const relayer = new Relayer(relayerKey, relayerClient, via('relayer'), chainId, refusal)
+  // otto/mamoru#523: every relayer of a shadow carries SHADOW_REFUSAL, checked once they all exist (below).
+  const relayers: Relayer[] = []
+  const relayer = new Relayer(relayerKey, relayerClient, via('relayer'), chainId, o.shadow ? SHADOW_REFUSAL : refusal)
+  relayers.push(relayer)
   // otto/mamoru#215: the bridge leg of v6 accounts (Base operator only, assertBaseOnlyFeatures). The mints on Monad are
   // sent by this same relayer key in its own nonce space there (as on Ethereum for bridge-out): not the Monad
   // operator's relayer, which is another key in another process. Fund its address with MON for the mints.
@@ -730,6 +753,7 @@ export async function bootOperator(o: BootOptions) {
       quota,
       name: 'monad',
       readCache: true,
+      ...(o.shadow ? { shadow: true } : {}),
     })
     const monadUrl = `${monadProxy.url}c/bridge-monad`
     const monad = createPublicClient({ transport: http(monadUrl, { batch: true, timeout: SIDE_CLIENT_TIMEOUT_MS }) })
@@ -745,7 +769,8 @@ export async function bootOperator(o: BootOptions) {
     }
     // Review of #144: mints are writes; only a live Base operator sends them, and its relayer carries the same refusal.
     const mintRefusal = monadMintRefusal({ chainId, live })
-    const monadRelayer = mintRefusal === null ? new Relayer(relayerKey, monad, monadUrl, BRIDGE_MONAD_CHAIN_ID, mintRefusal) : null
+    const monadRelayer = mintRefusal === null ? new Relayer(relayerKey, monad, monadUrl, BRIDGE_MONAD_CHAIN_ID, o.shadow ? SHADOW_REFUSAL : mintRefusal) : null
+    if (monadRelayer) relayers.push(monadRelayer)
     bridgeMonad = new MonadBridge(o.stateDir, client, monad, monadRelayer, fetch, Date.now, baseRegistry, monadRegistry, checked ? undefined : () => checkMonadRpc(monad))
     remoteDepth = async (cid, pool, band, in1) => {
       if (cid !== BRIDGE_MONAD_CHAIN_ID) throw new Error(`no depth reader for chain ${cid}`)
@@ -754,8 +779,11 @@ export async function bootOperator(o: BootOptions) {
     }
     const bm = bridgeMonad
     const bmTick = () => scoped('bridge', () => bm.tick())
-    setInterval(() => void bmTick(), 60_000)
-    void bmTick()
+    // otto/mamoru#523: the leg's tick mints on Monad and settles burns: a shadow keeps the journal (its engines read it) and never ticks.
+    if (!o.shadow) {
+      setInterval(() => void bmTick(), 60_000)
+      void bmTick()
+    }
     console.log(`[operator] bridge leg to Monad on (v6 accounts): ${bm.pendingCount()} burn(s) in flight, ${monadRelayer ? `mints from relayer ${monadRelayer.address} on Monad` : `no mints (${mintRefusal})`}`)
   }
   const bundler = refusal === null ? startLiveBundler(client, relayer, chainId, writes.on ? { registry, gasModel: chainOf(registry.chainId).gasModel } : {}) : null
@@ -780,7 +808,7 @@ export async function bootOperator(o: BootOptions) {
   }
   const returnHome = chainId === BASE_CHAIN_ID && oneAuth && bridgeMonad ? new ReturnHome(o.stateDir, client, refusal === null ? relayer : null, monadV4) : undefined
   const remotePeers = Object.fromEntries(
-    chainId === BASE_CHAIN_ID && (v6Policy || oneAuth) ? peerList.filter((p) => (v6Policy?.remoteBuckets ?? []).some((b) => b.chainId === p.chainId) || (oneAuth && p.chainId === 143)).map((p) => [p.chainId, new RemotePeer(p.chainId, p.url, o.secret)]) : [],
+    chainId === BASE_CHAIN_ID && (v6Policy || oneAuth) ? peerList.filter((p) => (v6Policy?.remoteBuckets ?? []).some((b) => b.chainId === p.chainId) || (oneAuth && p.chainId === 143)).map((p) => [p.chainId, new RemotePeer(p.chainId, p.url, o.secret, o.shadow ? shadowFetch : undefined)]) : [],
   )
   if (v6Policy && chainId === BASE_CHAIN_ID) {
     const missing = (v6Policy.remoteBuckets ?? []).filter((b) => !remotePeers[b.chainId])
@@ -840,6 +868,8 @@ export async function bootOperator(o: BootOptions) {
       ...(oneAuth ? { oneAuth } : {}),
       ...(homeClient ? { homeClient } : {}),
       ...(returnHome ? { returnHome } : {}),
+      ...(o.shadow ? { shadow: true } : {}),
+      decisionLog: new DecisionLog(o.stateDir),
     },
     client,
     relayer,
@@ -867,7 +897,8 @@ export async function bootOperator(o: BootOptions) {
   // env vars. Without MAMORU_SETTINGS_URL there is no pull, so the flag is never learned and the loop stays off.
   let snapshot: SnapshotLoop | null = null
   // The snapshot, yield entries and yield receipts read Base (baseRegistry): started on chain 8453 with the Base registry only.
-  if (MULTICALL3 && chainId === BASE_CHAIN_ID && registry.chainId === BASE_CHAIN_ID) {
+  // otto/mamoru#523: a shadow builds neither snapshot loop: the yield ledger writes receipts onto the stored ops.
+  if (!o.shadow && MULTICALL3 && chainId === BASE_CHAIN_ID && registry.chainId === BASE_CHAIN_ID) {
     const snapshotClient = createPublicClient({ transport: http(via('snapshot'), { batch: true, timeout: 60_000 }) })
     const multicall3 = MULTICALL3
     const budget = rpcBudget(rpcMetrics)
@@ -905,7 +936,7 @@ export async function bootOperator(o: BootOptions) {
   // /snapshot only while its own `yield_ledger` flag is on. Off: /snapshot answers 404 "snapshot off", as before.
   let monadSnapshot: SnapshotLoop | null = null
   const multicall3Monad = chainId === BRIDGE_MONAD_CHAIN_ID && registry.chainId === BRIDGE_MONAD_CHAIN_ID ? multicall3Of(registry) : null
-  if (multicall3Monad && process.env.MAMORU_SNAPSHOT_MONAD === '1') {
+  if (!o.shadow && multicall3Monad && process.env.MAMORU_SNAPSHOT_MONAD === '1') {
     const snapshotClient = createPublicClient({ transport: http(via('snapshot'), { batch: true, timeout: 60_000 }) })
     const budget = rpcBudget(rpcMetrics)
     // otto/mamoru#358: the Monad engine ops' gas and collected fees too (yield-receipts.ts over the Monad registry), so a
@@ -970,6 +1001,7 @@ export async function bootOperator(o: BootOptions) {
       quota,
       name: 'l1',
       readCache: true,
+      ...(o.shadow ? { shadow: true } : {}),
     })
     const l1Url = `${l1Proxy.url}c/bridge-out`
     // Nothing reaches Ethereum before the RPC said it is Ethereum: the check runs before the first request and again
@@ -994,7 +1026,8 @@ export async function bootOperator(o: BootOptions) {
       logErr('[alert]', 'MAMORU_L1_RPC_URL and its trusted RPCs are unreachable at boot: moves from Ethereum wait until Ethereum answers and proves its chain')
     }
     const enabledFor = (accountKey: string) => settings?.forAccount(accountKey).settings.bridgeOut?.enabled === true
-    const l1Relayer = new Relayer(relayerKey, l1, l1Url, ETHEREUM_CHAIN_ID)
+    const l1Relayer = new Relayer(relayerKey, l1, l1Url, ETHEREUM_CHAIN_ID, o.shadow ? SHADOW_REFUSAL : null)
+    relayers.push(l1Relayer)
     // #180: with an ERC-20 paymaster the account pays its own gas in USDC. The operator bundles the userOp itself on a
     // second loopback bundler (no ERC-7562 factory-stake rule, so the Safe deploys in initCode): the relayer fronts
     // handleOps within the bridge-out gas guard and the EntryPoint refunds it from the paymaster's deposit.
@@ -1016,7 +1049,7 @@ export async function bootOperator(o: BootOptions) {
           },
         })
       : null
-    const aa = paymaster && l1Bundler ? { bundler: new L1Bundler(l1Bundler.url, fetch, L1_BUNDLER_TIMEOUT_MS), paymaster } : null
+    const aa = paymaster && l1Bundler ? { bundler: new L1Bundler(l1Bundler.url, fetch, L1_BUNDLER_TIMEOUT_MS, o.shadow ? SHADOW_REFUSAL : null), paymaster } : null
     // CCTP mints on Base go through the operator's Base client and relayer. The minter and the timer run whatever the
     // paymaster config: after a rollback to the relayer path, burns already made still get minted, and open bundle
     // reservations still settle.
@@ -1037,13 +1070,18 @@ export async function bootOperator(o: BootOptions) {
     // otto/mamoru#348 (A1): the home's announceReady to its sibling goes from its own session on Base (lane 1), and is read back there.
     if (chainId === BASE_CHAIN_ID && oneAuth) bo.home = { announce: (accountKey, onSigned) => operator.announceSiblingHome(accountKey, onSigned), outcome: (op) => operator.lane1Outcome(op) }
     const boTick = () => scoped('bridge', () => bo.tick())
-    setInterval(() => void boTick(), 60_000)
-    void boTick()
+    // otto/mamoru#523: the tick sends on Ethereum and mints on Base: a shadow keeps the journal (the cap counts what is in flight) and never ticks.
+    if (!o.shadow) {
+      setInterval(() => void boTick(), 60_000)
+      void boTick()
+    }
     if (aa) console.log(`[operator] bridge-out uses userOps on Ethereum: gas paid in USDC through the ${paymaster!.name} paymaster, bundled by the operator`)
     if (bo.pendingCctp() > 0) console.log(`[operator] bridge-out: ${bo.pendingCctp()} CCTP move(s) to finish on Base`)
     console.log(`[operator] bridge-out from Ethereum available (on per account from /ops), relayer ${relayer.address} (${wei ?? 'unknown'} wei on Ethereum)`)
   }
-  const server = startServer(operator, { secret: o.secret, hostname: o.hostname ?? '127.0.0.1', port: o.port ?? 8787, rpcMetrics, quota, rpcCache: () => ({ chain: proxy.cacheStats(), monad: monadProxy?.cacheStats() ?? null, l1: l1Proxy?.cacheStats() ?? null }), chainTail: () => proxy.tail(), gitSha, bootedAt, snapshot: snapshot ?? monadSnapshot, bridgeOut, ...(o.httpIdleTimeoutSec !== undefined ? { idleTimeoutSec: o.httpIdleTimeoutSec } : {}) })
+  // otto/mamoru#523: every relayer this boot built refuses in a shadow, checked before anything serves or reviews.
+  if (o.shadow) assertShadowRelayers(relayers)
+  const server = startServer(operator, { secret: o.secret, hostname: o.hostname ?? '127.0.0.1', ...(o.shadow ? { shadow: true } : {}), port: o.port ?? 8787, rpcMetrics, quota, rpcCache: () => ({ chain: proxy.cacheStats(), monad: monadProxy?.cacheStats() ?? null, l1: l1Proxy?.cacheStats() ?? null }), chainTail: () => proxy.tail(), gitSha, bootedAt, snapshot: snapshot ?? monadSnapshot, bridgeOut, ...(o.httpIdleTimeoutSec !== undefined ? { idleTimeoutSec: o.httpIdleTimeoutSec } : {}) })
   const eth = await client.getBalance({ address: relayer.address })
   console.log(`[operator] chain ${chainId} live=${live} policy ${policy.policyId} relayer ${relayer.address} (${eth} wei) sha ${gitSha} on http://${server.hostname}:${server.port}`)
   // Base keeps its boot line byte for byte; any other chain says whose contracts it reads and the relayer's unit.

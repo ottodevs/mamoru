@@ -428,6 +428,12 @@ export type EngineSession = {
 export type EngineConfig = {
   /** 'live' signs and sends on Base only with MAMORU_LIVE=1 (journal signBlocker and the bundler client both check). */
   mode: 'production' | 'lab' | 'live'
+  /**
+   * otto/mamoru#523: a shadow operator's engine. A review observes and decides, records the decision and returns with
+   * no op: nothing is proposed, prepared, simulated or signed. Ops carried from the live state (released, pending,
+   * included) are not settled either: their landing is the live operator's to apply, and a shadow acts on no op.
+   */
+  decideOnly?: boolean
   chainId: number
   signingChainIds: readonly number[]
   rpcUrl: string
@@ -796,8 +802,8 @@ export function settleUnincluded(p: {
   return null
 }
 
-/** Kind and pool of a proposal: the unit a live backoff holds back. */
-function proposalKey(p: Proposal): string {
+/** Kind and pool of a proposal: the unit a live backoff holds back, and what the decision log names (otto/mamoru#523). */
+export function proposalKey(p: Proposal): string {
   // otto/mamoru#215: a bridge's pool is on the other chain; its chain keeps it apart from any pool of this one.
   if (p.kind === 'bridge_out') return `${p.kind}|${p.chainId}|${p.pool}`
   return `${p.kind}|${p.pool}`
@@ -1107,9 +1113,11 @@ export class Engine {
       this.cfg.guardHistory = this.pendingRetune.guardHistory
       this.pendingRetune = null
     }
-    await this.watchReleased()
-    await this.resumePending()
-    await this.resumeIncluded()
+    if (!this.cfg.decideOnly) {
+      await this.watchReleased()
+      await this.resumePending()
+      await this.resumeIncluded()
+    }
     // A bridge-out settled failed by the resumes above (a late revert, unincludable) holds bridging before this review decides.
     this.reportBridgeFailures()
     let obs: Observation
@@ -1215,7 +1223,7 @@ export class Engine {
     const repeated = (!!decision.proposal && repeatsDiscard(this.journal.lastDiscarded(), decision.premiseHash)) || backedOff
     const held = await heldBy(decision.proposal, repeated, this.cfg)
     const record = this.journal.recordDecision(decision, held)
-    if (!decision.proposal || held) return { kind: 'decided', observation: obs, record, op: null }
+    if (!decision.proposal || held || this.cfg.decideOnly) return { kind: 'decided', observation: obs, record, op: null }
     const op = this.journal.propose(record, decision.proposal.grant)
     const p = decision.proposal
     this.capFreeing = p.kind === 'rerange' || p.kind === 'reduce' || p.kind === 'harvest' || (p.kind === 'enter_swap' && p.tokenIn !== this.cfg.policy.savingsAsset)

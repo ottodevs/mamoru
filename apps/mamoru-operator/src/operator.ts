@@ -45,7 +45,7 @@ import { draftUserOp, permissionIdOf, revocationCalls, sessionNonceKey, signSess
 import { minOut, sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { twapTickAt } from '@mamoru/uniswap-v3/twap'
 import { SELF_RESERVE_DEADLINE_SECONDS, SELF_RESERVE_PROBE_USDC, SELF_RESERVE_TWAP_SECONDS, reserveExpired, selfReserveConfirmed, selfReservePlan, usdcForWeiAtTick } from './self-reserve.ts'
-import { Engine, engineGas, isTransportError, LAB_GAS_LIMITS, TIGHT_CALL_GAS, thrownSummary, v4EngineGas, type BridgeSigning, type EngineConfig, type EngineSession, type HeldHistory } from '@mamoru/scenarios/driver/engine.ts'
+import { Engine, engineGas, isTransportError, LAB_GAS_LIMITS, proposalKey, TIGHT_CALL_GAS, thrownSummary, v4EngineGas, type BridgeSigning, type EngineConfig, type EngineSession, type HeldHistory } from '@mamoru/scenarios/driver/engine.ts'
 import type { EngineSettingsSource } from './engine-settings.ts'
 import { BRIDGE_MONAD_CHAIN_ID, type MonadBridge } from './bridge-monad.ts'
 import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from './money-map.ts'
@@ -81,6 +81,7 @@ import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats
 import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
 import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody } from './backup-owner.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
+import type { DecisionLog } from './decision-log.ts'
 
 /** Known/active/armed account counts plus the operator's engine health for GET /metrics. */
 export type AccountsSummary = { known: number; active: number; armed: number }
@@ -754,6 +755,14 @@ export type OperatorConfig = {
   oneAuthLogPage?: bigint
   /** otto/mamoru#293, Monad side: a read-only client of the home chain (Base), to check a home's V4 config before step 1. */
   homeClient?: PublicClient
+  /**
+   * otto/mamoru#523: a shadow operator (MAMORU_OPERATOR_SHADOW=1, shadow.ts). Its engines decide only (`decideOnly`), and
+   * every loop that would send, sign, settle an owner op or ask a peer operator to act is not run: resume starts the
+   * engine loops and nothing else. Absent: the live operator, as always.
+   */
+  shadow?: boolean
+  /** otto/mamoru#523: where each review that reached a decision is written (decision-log.ts), live and shadow alike. Absent: nowhere. */
+  decisionLog?: Pick<DecisionLog, 'append' | 'errors'>
 }
 
 /** otto/mamoru#293: the policies whose accounts the move to V4 is offered to (v2-v6). */
@@ -1576,6 +1585,17 @@ export class Operator {
     if (refusal) {
       const active = Object.values(this.store.state.accounts).filter((a) => a.active || a.armed).length
       console.log(`[operator] ${refusal}${active ? `; ${active} active or armed account(s) left untouched` : ''}`)
+      return
+    }
+    // otto/mamoru#523: a shadow runs the engine loops (decide only) and reads what they need, nothing else: no armed
+    // approval is fired or re-armed, no owner op is failed, recovered or reconciled. Those belong to the live operator.
+    if (this.cfg.shadow) {
+      const active = Object.values(this.store.state.accounts).filter((a) => a.active)
+      active.forEach((acc, i) => this.startLoop(acc, bootReviewDelay(i, active.length, this.cfg.reviewMs)))
+      for (const acc of active) {
+        if (acc.trusted && !acc.admittedTokenIds) void this.lock(acc.accountKey).run(() => this.seedAdmitted(acc)).catch((e) => logErr(`[admitted] ${acc.accountKey} not seeded:`, e))
+      }
+      console.log(`[shadow] ${active.length} engine loop(s), decide only; armed approvals, owner ops and reconciliation left to the live operator`)
       return
     }
     void this.scanRevertedExposure().catch((e) => logErr('[exposure#163] scan failed:', e))
@@ -5672,6 +5692,8 @@ export class Operator {
    * account still active, and released if nothing was signed. Never throws: it runs off the review's path.
    */
   private async refillReserve(acc: AccountState, obs: Observation): Promise<void> {
+    // otto/mamoru#523: the relayer sends the refill; a shadow never does (its relayer refuses too).
+    if (this.cfg.shadow) return
     const key = acc.accountKey
     if (this.refilling.has(key)) return
     this.refilling.add(key)
@@ -5953,7 +5975,8 @@ export class Operator {
 
   /** Every ARM_WATCH_MS: one pass over the armed accounts. */
   private async watchArmed(): Promise<void> {
-    if (this.armStopped) return
+    // otto/mamoru#523: an armed approval is executed by the relayer: never from a shadow.
+    if (this.armStopped || this.cfg.shadow) return
     await scoped('armed', () => this.checkArmed())
     if (!this.armStopped) this.armTimer = setTimeout(() => this.watchArmed(), ARM_WATCH_MS)
   }
@@ -6687,7 +6710,8 @@ export class Operator {
 
   /** Background pass (throttled, under the account lock): owner ops failed only because the receipt poll failed. */
   private reconcileSoon(acc: AccountState): void {
-    if (!this.unresolved(acc)) return
+    // otto/mamoru#523: owner ops are settled by the live operator; a shadow never acts on them.
+    if (this.cfg.shadow || !this.unresolved(acc)) return
     const last = this.reconciled.get(acc.accountKey) ?? 0
     if (Date.now() - last < RECONCILE_EVERY_MS) return this.reconcileLater(acc)
     if (this.reconcileHeld(acc)) return this.reconcileLater(acc)
@@ -7362,6 +7386,7 @@ export class Operator {
    * the excess, once (one open return per account), and never while the account is stopping or migrating.
    */
   private async askReturn(acc: AccountState, amount: bigint, remoteValue: bigint, observedAt: number): Promise<void> {
+    if (this.cfg.shadow) return
     const r = this.cfg.returnHome
     const peer = this.cfg.remotePeers?.[BRIDGE_MONAD_CHAIN_ID]
     if (!r || !peer?.release || !peer.releaseStatus || !this.onV4(acc) || !acc.active || r.busy(acc.accountKey) || acc.oneAuth?.ownerMove) return
@@ -7378,6 +7403,8 @@ export class Operator {
 
   /** otto/mamoru#278: every minute (with tickOneAuth), each V4 home's open return is followed and minted. */
   async tickReturns(): Promise<void> {
+    // otto/mamoru#523: asks the remote operator to send and mints here: never from a shadow.
+    if (this.cfg.shadow) return
     const r = this.cfg.returnHome
     const peer = this.cfg.remotePeers?.[BRIDGE_MONAD_CHAIN_ID]
     if (!r || !peer?.release || !peer.releaseStatus) return
@@ -8243,6 +8270,8 @@ export class Operator {
    * a step 1 forwarded to Monad is settled from its status there.
    */
   async tickOneAuth(): Promise<void> {
+    // otto/mamoru#523: registers, provisions and announces remotes (peer POSTs, session ops): never from a shadow.
+    if (this.cfg.shadow) return
     await this.tickReturns().catch((e) => logErr('[return] tick:', e))
     const at = Date.now()
     for (const acc of Object.values(this.store.state.accounts)) {
@@ -8938,6 +8967,8 @@ export class Operator {
 
   /** Base side, on a timer: every running account whose remote Safe is not running yet is provisioned again. */
   async tickRemotes(): Promise<void> {
+    // otto/mamoru#523: asks the remote operator to deploy and run a Safe: never from a shadow.
+    if (this.cfg.shadow) return
     for (const acc of Object.values(this.store.state.accounts)) {
       if (!acc.remote || acc.remote.ready || !acc.active || this.unfundable(acc, acc.remote)) continue
       await this.lock(acc.accountKey)
@@ -9015,6 +9046,8 @@ export class Operator {
 
   /** otto/mamoru#278: every minute, each V4 remote Safe's sending request is settled against the chain. */
   async tickReleases(): Promise<void> {
+    // otto/mamoru#523: settles a release against the chain and the remote's journal: the live operator's to do.
+    if (this.cfg.shadow) return
     for (const acc of Object.values(this.store.state.accounts)) {
       if (acc.policyId !== ONE_AUTH_V4_REMOTE || acc.release?.state !== 'sending') continue
       await this.lock(acc.accountKey).run(() => this.settleReleaseOf(acc))
@@ -9257,6 +9290,8 @@ export class Operator {
     const engine = new Engine(
       {
         mode: 'live',
+        // otto/mamoru#523: a shadow's engine decides and stops there (no op proposed, prepared, simulated or signed).
+        ...(this.cfg.shadow ? { decideOnly: true } : {}),
         chainId: this.cfg.chainId,
         signingChainIds: [this.cfg.chainId],
         rpcUrl: this.cfg.rpcUrl,
@@ -9503,17 +9538,33 @@ export class Operator {
             if (last?.detail) logErr(prefix, last.detail)
             else console.log(prefix)
             safeMetrics(() => this.engineHealth.record(acc.accountKey, true, d.code, undefined))
+            // otto/mamoru#523: the review's decision, for comparing a shadow build with the live one. Never breaks the review.
+            safeMetrics(() =>
+              this.cfg.decisionLog?.append({
+                at: new Date().toISOString(),
+                chainId: this.cfg.chainId,
+                account: acc.accountKey,
+                block: d.observationRef.block.toString(),
+                kind: d.kind,
+                reason: d.reason,
+                code: d.code,
+                premiseHash: d.premiseHash,
+                proposal: d.proposal ? proposalKey(d.proposal) : null,
+                held: r.record.code ?? null,
+              }),
+            )
             // otto/mamoru#277: an op that holds the slot for long (neither sent nor settled) pages ops once.
             safeMetrics(() => {
               if (this.engineHealth.slot(acc.accountKey, d.reason === 'DECIDE_SLOT_BUSY')) logErr('[alert]', `engine ${acc.accountKey.slice(0, 8)}@${this.cfg.chainId} has held DECIDE_SLOT_BUSY for over ${SLOT_BUSY_ALERT_MS / 60_000} min: an op is neither sent nor settled (live op ${engine.journal.live ? `${engine.journal.live.opId} ${engine.journal.live.state}` : 'unknown'}); nothing else runs for this account until it clears`)
             })
             // otto/mamoru#278: Growth above its target and band on the remote Safe: ask it for the excess.
             safeMetrics(() => this.noteReturnBlocked(acc, d.returnDue))
-            if (d.returnDue) await this.askReturn(acc, d.returnDue.amount, r.observation.remote?.value ?? 0n, startedAt).catch((e) => logErr(`[return] ${acc.accountKey}:`, e))
+            // otto/mamoru#523: asking the remote for money and refilling a reserve both send: never from a shadow.
+            if (d.returnDue && !this.cfg.shadow) await this.askReturn(acc, d.returnDue.amount, r.observation.remote?.value ?? 0n, startedAt).catch((e) => logErr(`[return] ${acc.accountKey}:`, e))
             // otto/mamoru#8: this review's own balance read (no extra RPC call), against the account's alert threshold.
             safeMetrics(() => this.recordGasReserve(acc, r.observation.native, r.observation.gas))
             // otto/mamoru#262: and a low reserve is refilled, off the review's path (it never waits on the relayer).
-            void this.refillReserve(acc, r.observation).catch(() => {})
+            if (!this.cfg.shadow) void this.refillReserve(acc, r.observation).catch(() => {})
             // Only a review that reached a decision counts, from when it started (it may then wait minutes on its
             // operation): one that was held, failed to observe or threw is tried again on the next tick.
             runner.reviewedAt = startedAt
