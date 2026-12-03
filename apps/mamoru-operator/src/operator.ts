@@ -473,6 +473,18 @@ export function heldHistorySeedOf(o: AccountState['heldHistory']): EngineConfig[
   return out.size ? out : undefined
 }
 
+/**
+ * otto/mamoru#486 final pass: the stored history before the activation (AccountState.preHistory) as the engine's seed,
+ * checked as a held history is (heldHistorySeedOf); a damaged entry is read again.
+ */
+export function preHistorySeedOf(o: AccountState['preHistory']): EngineConfig['preHistory'] {
+  if (!o || typeof o !== 'object') return undefined
+  const ZERO = `0x${'00'.repeat(32)}`
+  const held = heldHistorySeedOf(Object.fromEntries(Object.entries(o).map(([id, h]) => [id, { ...h, hash: ZERO }])) as AccountState['heldHistory'])
+  if (!held) return undefined
+  return new Map([...held].map(([id, h]) => [id, { from: h.from, through: h.through, events: h.events }]))
+}
+
 /** Live wait rule: the stored out-of-range clock as the engine's seed; undefined when there is none or it does not parse. */
 export function outOfRangeSeedOf(o: AccountState['outOfRange']): EngineConfig['outOfRangeSeed'] {
   if (!o || typeof o !== 'object' || typeof o.seenAt !== 'string' || !o.since || typeof o.since !== 'object') return undefined
@@ -9389,6 +9401,8 @@ export class Operator {
         rerangeHistory: rerangeHistoryOf(acc.ops, Math.floor(Date.now() / 1000)),
         ...(outOfRangeSeedOf(acc.outOfRange) ? { outOfRangeSeed: outOfRangeSeedOf(acc.outOfRange)! } : {}),
         ...(heldHistorySeedOf(acc.heldHistory) ? { heldHistorySeed: heldHistorySeedOf(acc.heldHistory)! } : {}),
+        // otto/mamoru#486 final pass: the history before the activation already read, never read again.
+        ...(preHistorySeedOf(acc.preHistory) ? { preHistory: preHistorySeedOf(acc.preHistory)! } : {}),
       },
       {
         waitBlock: () => Bun.sleep(this.cfg.waitBlockMs),
@@ -9437,6 +9451,11 @@ export class Operator {
           this.store.save()
         },
         // otto/mamoru#461 (step 1): a mint block read once is kept, so it is never read again (not after a restart either).
+        onPreHistory: (tokenId, h) => {
+          const s = (e: (typeof h.events)[number]) => ({ kind: e.kind, tokenId: e.tokenId.toString(), amount0: e.amount0.toString(), amount1: e.amount1.toString(), logIndex: e.logIndex, blockNumber: e.blockNumber.toString(), txHash: e.txHash })
+          acc.preHistory = { ...acc.preHistory, [tokenId]: { from: h.from.toString(), through: h.through.toString(), events: h.events.map(s) } }
+          this.store.save()
+        },
         onMintBlocks: (minted) => {
           const next = { ...acc.mintBlocks }
           for (const [id, block] of minted) next[id] = block.toString()

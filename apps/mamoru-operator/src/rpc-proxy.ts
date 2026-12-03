@@ -1,5 +1,6 @@
 import type { Server } from 'bun'
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { LATEST_QUIET_MS, ReadCache, blockParam as pinnedBlockParam, isRead, pinnedBlock, type ReadCacheStats } from './read-cache.ts'
 
 const TRACE_TAGS = new Set(['latest', 'pending', 'safe', 'finalized', 'earliest'])
@@ -452,6 +453,12 @@ export type RpcProxyOptions = {
   historyStuckAttempts?: number
   historyStuckMs?: number
   historyKeyedPagesPerHour?: number
+  /**
+   * otto/mamoru#486 final pass: where the history lane keeps its ranges in progress (and the hour's keyed pages) across
+   * restarts, as JSON written atomically. Each range resumes only once the block it was read up to still has the hash it
+   * was saved with; an unreadable, foreign or stale file is dropped. Absent: in memory only.
+   */
+  historyStateFile?: string
   /**
    * otto/mamoru#500: the chain tail (chain-tail.ts) for this proxy's chain, or null (the default: off). Built by the boot
    * from MAMORU_CHAIN_TAIL; never for a loopback upstream (a fork is not mainnet). Needs `chainId`.
@@ -1172,19 +1179,89 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
    * `stuck`: read on from the keyed providers (throttled) until HyperSync moves it again. `hyperOff`: HyperSync disagreed
    * with the providers on it.
    */
-  type HistoryProgress = { next: bigint; logs: unknown[]; logKeys: Set<string>; stalls: number; movedAt: number; touchedAt: number; hyperOff: boolean; stuck: boolean }
+  type HistoryProgress = { next: bigint; logs: unknown[]; logKeys: Set<string>; stalls: number; movedAt: number; touchedAt: number; hyperOff: boolean; stuck: boolean; nextHash?: string; verify?: string }
   const historyProgress = new Map<string, HistoryProgress>()
+  const HISTORY_ACTIVE_MAX = 64
+  /** otto/mamoru#486 final pass: what of the lane's progress is written to `historyStateFile` (bounded). */
+  const HISTORY_STATE_MAX_LOGS = 100_000
+  const historyFile = opts.historyStateFile
+  const laneHash = async (n: bigint): Promise<string | null> => {
+    const b = await one('eth_getBlockByNumber', [`0x${n.toString(16)}`, false])
+    return typeof b?.hash === 'string' ? b.hash.toLowerCase() : null
+  }
   /** otto/mamoru#486 review r2: one step at a time per range (`historyChains`); an identical request in flight is shared. */
   const historyChains = new Map<string, Promise<unknown>>()
   const historyInFlight = new Map<string, Promise<unknown[] | null>>()
   /** otto/mamoru#486: when each keyed page of the history lane was asked (the last hour's, for the throttle). */
   const keyedPagesAt: number[] = []
   /**
-   * otto/mamoru#486 review r2: at most this many ranges are read at once; a new one waits (queued) for a slot. A range in
+   * otto/mamoru#486 final pass: the lane's state from `historyStateFile`. All of it is checked before anything is kept:
+   * this chain, whole numbers and hex where they belong, each log inside its range's read part. Any doubt drops the file.
+   * A kept range resumes only after the hash check in historyStep (`verify`).
+   */
+  if (historyFile) {
+    let raw: string | null = null
+    try {
+      raw = readFileSync(historyFile, 'utf8')
+    } catch {
+      // none yet
+    }
+    if (raw !== null) {
+      try {
+        const j = JSON.parse(raw)
+        if (j?.version !== 1 || (opts.chainId !== undefined && j.chainId !== opts.chainId) || !Array.isArray(j.entries) || !Array.isArray(j.keyedPagesAt)) throw new Error('not this chain or version')
+        const isHex = (v: unknown): v is string => typeof v === 'string' && /^0x[0-9a-fA-F]+$/.test(v)
+        const loaded = new Map<string, HistoryProgress>()
+        for (const e of j.entries) {
+          if (typeof e?.key !== 'string' || !isHex(e.from) || !isHex(e.next) || !isHex(e.nextHash) || !Array.isArray(e.logs)) throw new Error('malformed range')
+          const from = BigInt(e.from)
+          const next = BigInt(e.next)
+          if (next <= from || !e.key.endsWith(`|${from}`)) throw new Error('malformed range')
+          const logKeys = new Set<string>()
+          for (const l of e.logs) {
+            if (!isHex(l?.blockNumber) || !isHex(l?.logIndex) || !isHex(l?.blockHash) || !isHex(l?.transactionHash) || typeof l?.address !== 'string' || !Array.isArray(l?.topics)) throw new Error('malformed log')
+            const b = BigInt(l.blockNumber)
+            if (b < from || b >= next) throw new Error('log outside its range')
+            logKeys.add(`${b}:${BigInt(l.logIndex)}`)
+          }
+          const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0)
+          loaded.set(e.key, { next, logs: e.logs, logKeys, stalls: n(e.stalls), movedAt: n(e.movedAt), touchedAt: Date.now(), hyperOff: e.hyperOff === true, stuck: e.stuck === true, verify: e.nextHash.toLowerCase(), nextHash: e.nextHash.toLowerCase() })
+        }
+        for (const [k, v] of loaded) if (historyProgress.size < HISTORY_ACTIVE_MAX) historyProgress.set(k, v)
+        const t = Date.now()
+        for (const at of j.keyedPagesAt) if (typeof at === 'number' && at <= t && t - at < 3_600_000) keyedPagesAt.push(at)
+        keyedPagesAt.sort((a, b) => a - b)
+      } catch (e) {
+        console.warn(`[rpc] ${proxyName}: history lane state dropped (${(e as Error).message}); its ranges are read again`)
+      }
+    }
+  }
+  /** otto/mamoru#486 final pass: the lane's state to `historyStateFile`, atomically (a temporary file, then a rename). */
+  function saveHistory(): void {
+    if (!historyFile) return
+    try {
+      let logs = 0
+      const entries: unknown[] = []
+      for (const [key, p] of historyProgress) {
+        // Only a range whose last read block has a hash to check it by on load, within the bound.
+        if (!p.nextHash || p.verify !== undefined || logs + p.logs.length > HISTORY_STATE_MAX_LOGS) continue
+        logs += p.logs.length
+        const from = BigInt(key.slice(key.lastIndexOf('|') + 1))
+        if (p.next <= from) continue
+        entries.push({ key, from: `0x${from.toString(16)}`, next: `0x${p.next.toString(16)}`, nextHash: p.nextHash, logs: p.logs, stalls: p.stalls, movedAt: p.movedAt, hyperOff: p.hyperOff, stuck: p.stuck })
+      }
+      const tmp = `${historyFile}.tmp`
+      writeFileSync(tmp, JSON.stringify({ version: 1, chainId: opts.chainId ?? null, entries, keyedPagesAt }))
+      renameSync(tmp, historyFile)
+    } catch (e) {
+      console.warn(`[rpc] ${proxyName}: history lane state not written: ${(e as Error).message}`)
+    }
+  }
+  /**
+   * otto/mamoru#486 review r2: at most HISTORY_ACTIVE_MAX ranges are read at once; a new one waits (queued) for a slot. A range in
    * progress is never evicted for room, so its progress and its stall count last until it ends (or goes unasked for
    * HISTORY_PROGRESS_TTL_MS: nobody wants it any more).
    */
-  const HISTORY_ACTIVE_MAX = 64
   const HISTORY_PROGRESS_TTL_MS = 6 * 3_600_000
   /** otto/mamoru#486: keyed pages one history request may ask, completion and spot pages included. */
   const HISTORY_KEYED_PAGES_PER_REQUEST = 4
@@ -1236,7 +1313,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     const shared = historyInFlight.get(same)
     if (shared) return shared
     const step = () => historyStep(filter, key, from, to, end, pageBlocks, seen, deadline)
-    const run = (historyChains.get(key) ?? Promise.resolve()).then(step, step)
+    const run = (historyChains.get(key) ?? Promise.resolve()).then(step, step).finally(saveHistory)
     historyInFlight.set(same, run)
     historyChains.set(key, run)
     const clear = () => {
@@ -1260,6 +1337,16 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     }
     const pr = p
     pr.touchedAt = now
+    // A range kept across a restart resumes only if the block it was read up to still has the hash it was saved with.
+    if (pr.verify !== undefined) {
+      const h = await laneHash(pr.next - 1n).catch(() => null)
+      if (h === null) throw queued(from, to, from - 1n, 'until its saved progress can be checked')
+      if (h !== pr.verify || pr.next - 1n > end) {
+        console.warn(`[rpc] ${proxyName}: history range from ${from}: saved progress to ${pr.next - 1n} no longer matches the chain; read again`)
+        Object.assign(pr, { next: from, logs: [], logKeys: new Set(), nextHash: undefined })
+      }
+      pr.verify = undefined
+    }
     // Each log once, at or above where the range stands: a page read twice never counts an event twice.
     const append = (logs: unknown[]) => {
       for (const l of logs as any[]) {
@@ -1324,6 +1411,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
         if (pr.next > start) console.log(`[rpc] ${proxyName}: history range from ${from}: no progress for ${pr.stalls} requests; blocks ${start} to ${pr.next - 1n} read from the keyed providers (${pagesOf(start, pr.next - 1n)} pages, ${hourLeft()} left this hour)`)
       }
     }
+    // The hash of the last block read, so the saved progress can be checked after a restart.
+    if (historyFile && pr.next > was) pr.nextHash = (await laneHash(pr.next - 1n).catch(() => null)) ?? undefined
     if (pr.next <= end) throw queued(from, to, pr.next - 1n, 'until HyperSync, or the throttled keyed providers, have read it')
     // Whole: the providers read its last `historySpotBlocks` (at most one page, so it always fits a request) to compare.
     // Without a keyed page left this hour, the range waits whole for the hour's next page.
