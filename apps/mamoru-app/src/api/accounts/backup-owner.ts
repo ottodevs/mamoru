@@ -22,8 +22,10 @@ import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operato
 // 3. submit: the passkey's assertion, passed to the operator, which sends exactly what it prepared. A confirmed add
 //    records the account's owner set, in order (account_owner_sets), for the Safes of the account not deployed yet.
 //
-// Base home accounts only: the operator refuses an account with a Safe on another network or a sibling on Ethereum
-// (its gate), since their owners would have to change in the same order and that is not relayed yet.
+// Base home accounts only. The operator's gate decides which: a V4 account's Monad remote then moves to the new owner set
+// (#508); an account with a design-C Safe on another network or a sibling already set up on Ethereum is refused, since
+// those Safes' owners would have to change in the same order and that is not relayed yet. A sibling set up later adds the
+// recorded owner set in its own setup (checked here against account_owner_sets, operator.ts checkBuilt).
 
 /** How long an issued challenge can be answered. The operator accepts a proof as old as this, no older. */
 export const BACKUP_CHALLENGE_TTL_MS = 10 * 60_000

@@ -5,6 +5,8 @@ import type { Address, Hex } from '@mamoru/domain'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { safeTxTypedData } from '../safe/index.ts'
 import {
+  addsReach,
+  ownerAddsFor,
   backupOwnerChallenge,
   BackupOwnerError,
   deploymentOwnerTxs,
@@ -369,5 +371,29 @@ describe('passkeyRisk', () => {
     expect(synced.passkeyRisk).toBe('synced')
     expect(bound.meetsInvariant).toBe(synced.meetsInvariant)
     expect(ownerReportJson(bound).passkeyRisk).toBe('device-bound')
+  })
+})
+
+describe('owner adds for a Safe deployed with fewer owners (#508)', () => {
+  const S = getAddress(`0x${'5'.repeat(40)}`) as Address
+  const B1 = getAddress(`0x${'b1'.repeat(20)}`) as Address
+  const B2 = getAddress(`0x${'b2'.repeat(20)}`) as Address
+  test('the missing leading owners, last-first (Safe puts a new owner first)', () => {
+    expect(ownerAddsFor([B2, B1, S], [S])).toEqual([B1, B2])
+    expect(ownerAddsFor([B2, B1, S], [B1, S])).toEqual([B2])
+    expect(ownerAddsFor([S], [S])).toEqual([])
+    // not reachable by adds alone: an owner removed or reordered
+    expect(ownerAddsFor([B1], [S])).toBeNull()
+    expect(ownerAddsFor([S, B1], [S])).toBeNull()
+    expect(ownerAddsFor([S], [B1, S])).toBeNull()
+  })
+  test('addsReach: only the leading owners of the recorded set, in that order, over the created ones', () => {
+    expect(addsReach([B2, B1, S], [S], [B1, B2])).toBe(true)
+    expect(addsReach([B2, B1, S], [S], [B2])).toBe(true) // a sibling already holding B1
+    expect(addsReach([B2, B1, S], [S], [])).toBe(true)
+    expect(addsReach([B2, B1, S], [S], [B2, B1])).toBe(false) // wrong order
+    expect(addsReach([B1, S], [S], [B2])).toBe(false) // not in the set
+    expect(addsReach([S], [S], [B1])).toBe(false) // nothing recorded: nothing added
+    expect(addsReach([B1, S], [S], [B1, S])).toBe(false)
   })
 })

@@ -5,12 +5,13 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { toHex, type Hex } from 'viem'
-import type { AccountContext, OwnerSignature } from '@mamoru/domain'
-import { address, baseRegistry, ethereumRegistry } from '@mamoru/registry'
+import { encodeFunctionData, getAddress, toHex, type Hex } from 'viem'
+import type { AccountContext, Address, OwnerSignature } from '@mamoru/domain'
+import { address, baseRegistry, ethereumRegistry, safeAbi } from '@mamoru/registry'
 import { oneAuthV4Deployment } from '@mamoru/policy'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
+import { buildMigrateV4 } from '@mamoru/account/one-auth'
 import { P256_N } from '@mamoru/account/live'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BridgeOut, type StoredSibling } from '../src/bridge-out.ts'
@@ -140,36 +141,41 @@ describe('sibling submit (a test A1 stack pinned on Ethereum)', () => {
     expect(w.sent.length).toBe(2) // deploy, then the enable
   }))
 
-  test('#507: no sibling once the home holds other owners; checked again at submit under the owner-set lock', pinned(async () => {
-    const changed = await (async () => {
-      const w = world({})
-      w.bo.siblingOwnersChanged = async () => true
-      return w.bo.prepareSibling(ctx).then(() => null, (e) => e)
-    })()
-    expect((changed as HttpError).code).toBe('SIBLING_NOT_OFFERED')
-    // prepared while unchanged, a backup added before the submit: refused, nothing sent
+  test('#508: a sibling set up after a backup owner on Base adds it in the same Safe tx; checked again at submit under the owner-set lock', pinned(async () => {
+    const B = getAddress(`0x${'b'.repeat(40)}`) as Address
+    const created = ctx.owners as Address[]
+    // the home holds [backup, signer]: the sibling's tx adds the backup (it ends with the home's owners, in order)
     const w = world({})
-    let owners: boolean | null = false
-    w.bo.siblingOwnersChanged = async () => owners
+    let home: Address[] | null = [B, ...created]
+    w.bo.siblingHomeOwners = async () => home
     const held = new Set<string>()
     w.bo.ownerSetLock = (k) => (held.has(k) ? null : (held.add(k), () => void held.delete(k)))
     const p = await w.bo.prepareSibling(ctx)
+    expect(p.built.input.addOwners).toEqual([B])
+    expect(p.summary[0]).toContain(`Adds ${B} as an owner of your Safe on Ethereum`)
+    const rebuilt = buildMigrateV4(p.built.input, ethereumRegistry)
+    expect(rebuilt.safeTxHash).toBe(p.safeTxHash)
+    expect(rebuilt.calls.filter((c) => c.to.toLowerCase() === ctx.address.toLowerCase()).map((c) => c.data)).toEqual([encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [B, 1n] })])
     expect(w.bo.siblingStarted('k')).toBe(true) // a prepared sibling counts: no backup meanwhile
-    owners = true
-    const err = await w.bo.submitSibling(ctx, sign(p)).then(() => null, (e) => e)
-    expect((err as HttpError).code).toBe('SIBLING_NOT_OFFERED')
+    // the home's owners changed between prepare and submit: refused, prepared again, nothing sent
+    home = [getAddress(`0x${'c'.repeat(40)}`) as Address, B, ...created]
+    const stale = await w.bo.submitSibling(ctx, sign(p)).then(() => null, (e) => e)
+    expect((stale as HttpError).code).toBe('BRIDGE_STALE')
     expect(held.size).toBe(0)
-    // the lock held elsewhere (a backup add on its way): refused, nothing sent
-    owners = false
+    // unchanged home: no owner added, as before
+    home = [...created]
     const q = await w.bo.prepareSibling(ctx)
+    expect(q.built.input.addOwners).toBeUndefined()
+    // the lock held elsewhere (a backup add on its way): refused, nothing sent
     held.add('k')
     const busy = await w.bo.submitSibling(ctx, sign(q)).then(() => null, (e) => e)
     expect((busy as HttpError).code).toBe('SIBLING_IN_PROGRESS')
-    // unreadable owners: retryable, nothing sent
     held.clear()
-    owners = null
-    const r = await w.bo.prepareSibling(ctx).then(() => null, (e) => e)
-    expect((r as HttpError).code).toBe('SIBLING_UNAVAILABLE')
+    // an owner removed or reordered on Base cannot be followed by adds: not offered; unreadable: retryable
+    home = [B]
+    expect(((await w.bo.prepareSibling(ctx).then(() => null, (e) => e)) as HttpError).code).toBe('SIBLING_NOT_OFFERED')
+    home = null
+    expect(((await w.bo.prepareSibling(ctx).then(() => null, (e) => e)) as HttpError).code).toBe('SIBLING_UNAVAILABLE')
     expect(w.sent).toEqual([])
   }))
 

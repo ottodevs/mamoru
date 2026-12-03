@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { decodeFunctionData, getAddress, keccak256, toHex, zeroAddress, type Hex } from 'viem'
-import { address, baseRegistry, ethereumRegistry, monadRegistry, moduleRegistryAbi, multiSendCallOnlyAbi, smartSessionAbi } from '@mamoru/registry'
+import { address, baseRegistry, ethereumRegistry, monadRegistry, moduleRegistryAbi, multiSendCallOnlyAbi, safeAbi, smartSessionAbi } from '@mamoru/registry'
 import { decodeGasCapsV2, decodeInitV4, GAS_CAPS_V2_BY_CHAIN, ONE_AUTH_V4_CONTRACTS, oneAuthV4Deployment } from '@mamoru/policy'
 import { permissionIdOf } from '../sessions/index.ts'
 import { webAuthnSigner } from '../safe/index.ts'
@@ -146,5 +146,25 @@ describe('buildMigrateV4 (the builder the operator prepares with and the Worker 
     expect(() => buildMigrateV4({ ...input, noncesBefore: ['0'] }, pinnedBase)).toThrow()
     expect(() => buildMigrateV4({ ...input, step: 1 }, pinnedBase)).toThrow() // step 1 names a home
     expect(() => buildMigrateV4({ ...input, safeNonce: '0x4' }, pinnedBase)).toThrow()
+  })
+
+  test("#508: the Ethereum sibling adds its home's extra owners (addOwnerWithThreshold(o, 1), from the Safe to itself), and nothing else may", () => {
+    const pinnedEth = { ...ethereumRegistry, undeployed: [], entries: [...ethereumRegistry.entries.filter((e) => !(ONE_AUTH_V4_CONTRACTS as readonly string[]).includes(e.name)), ...ONE_AUTH_V4_CONTRACTS.map((name) => ({ name, kind: 'smart-sessions-policy', role: 'test', address: at[name], codeHash: null }) as never)] }
+    const sibling = { ...input, chainId: 1, step: 1 as const, home: SAFE, homeDomain: 6, admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [] }
+    const B1 = getAddress(`0x${'b1'.repeat(20)}`)
+    const B2 = getAddress(`0x${'b2'.repeat(20)}`)
+    const plain = buildMigrateV4(sibling, pinnedEth)
+    const adds = buildMigrateV4({ ...sibling, addOwners: [B1, B2] }, pinnedEth)
+    expect(adds.safeTxHash).not.toBe(plain.safeTxHash)
+    expect(buildMigrateV4({ ...sibling, addOwners: [] }, pinnedEth).safeTxHash).toBe(plain.safeTxHash)
+    const own = adds.calls.filter((c) => c.to === getAddress(SAFE))
+    expect(own.map((c) => decodeFunctionData({ abi: safeAbi, data: c.data }))).toEqual([
+      { functionName: 'addOwnerWithThreshold', args: [B1, 1n] },
+      { functionName: 'addOwnerWithThreshold', args: [B2, 1n] },
+    ])
+    expect(adds.calls.length).toBe(plain.calls.length + 2)
+    // only on the sibling, never the Safe itself, the sentinel, zero or twice
+    expect(() => buildMigrateV4({ ...input, addOwners: [B1] }, pinnedBase)).toThrow('only on the Ethereum sibling')
+    for (const bad of [[SAFE], [zeroAddress], ['0x0000000000000000000000000000000000000001'], [B1, B1]]) expect(() => buildMigrateV4({ ...sibling, addOwners: bad as never }, pinnedEth)).toThrow('cannot be added')
   })
 })

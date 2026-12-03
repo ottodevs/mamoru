@@ -52,7 +52,8 @@ describe('P0-3: the V4 remote of a design-C account has its own key on the Monad
     const target = (w.op as unknown as { v4RemoteTarget(a: AccountState, k: Address, c: bigint): { address: Address } }).v4RemoteTarget(acc, privateKeyToAccount(KEY).address, v4CapUsdOf(100_000_000n))
     const c = priv(w.op).client
     const real = c.readContract.bind(c)
-    c.readContract = async (a) => (a.functionName === 'configOf' ? { set: true, capUsd: v4CapUsdOf(100_000_000n) } : a.functionName === 'remoteOf' ? { remote: target.address, capUsd: v4CapUsdOf(100_000_000n), ownersHash: `0x${'00'.repeat(32)}`, sessionKey: privateKeyToAccount(KEY).address } : a.functionName === 'isReady' ? false : real(a))
+    // #508: a remote not ready has the home's owners read (unchanged here)
+    c.readContract = async (a) => (a.functionName === 'configOf' ? { set: true, capUsd: v4CapUsdOf(100_000_000n) } : a.functionName === 'remoteOf' ? { remote: target.address, capUsd: v4CapUsdOf(100_000_000n), ownersHash: `0x${'00'.repeat(32)}`, sessionKey: privateKeyToAccount(KEY).address } : a.functionName === 'isReady' ? false : a.functionName === 'getOwners' ? ctx.owners : real(a))
     acc.oneAuth = { capUsd: v4CapUsdOf(100_000_000n).toString() }
     await priv(w.op).tickOneAuth()
     expect(provisioned.map((p) => p.accountKey)).toEqual([v4RemoteAccountKey('k', 143)])
@@ -257,13 +258,15 @@ describe('review of #202, round 2', () => {
     void acc
   })
 
-  test("#507: the home's owners on chain are not the ones it was created with (a backup owner): nothing is registered, alerted once; unreadable owners wait", async () => {
-    for (const [owners, alerted] of [[[`0x${'b'.repeat(40)}`, ...ctx.owners], true], [null, false]] as const) {
+  test("#507/#508: the home's owners on chain changed before any remote: the move registers the remote for them (V4 derives it from the owners on chain); unreadable owners wait", async () => {
+    for (const owners of [[`0x${'b'.repeat(40)}`, ...ctx.owners], null] as const) {
       const peer = { key: async () => privateKeyToAccount(KEY).address, provision: async () => ({ state: 'pending' as const, code: 'X' }) }
       const w = world(0n, { ...scoped, remotePeers: { 143: peer }, remoteRegistry: () => pinned(monadRegistry) })
-      onV4(w)
+      const acc = onV4(w)
       const registered: string[] = []
-      ;(w.op as unknown as { registerRemoteV4: (a: AccountState, d: number, k: Address) => Promise<void> }).registerRemoteV4 = async (_a, _d, k) => void registered.push(k)
+      ;(w.op as unknown as { registerRemoteV4: (a: AccountState, d: number, k: Address) => Promise<void> }).registerRemoteV4 = async (_a, _d, k) => void registered.push(`plain ${k}`)
+      ;(w.op as unknown as { sendV4SessionOp: (a: AccountState, i: { kind: string; sessionKey?: Address }[]) => Promise<Hex | null> }).sendV4SessionOp = async (_a, i) => (registered.push(`${i[0]!.kind} ${i[0]!.sessionKey}`), `0x${'1'.repeat(64)}`)
+      ;(w.op as unknown as { startLoop: (a: AccountState) => void }).startLoop = () => {}
       stub(w, (fn) => {
         if (fn === 'getOwners') {
           if (!owners) throw new Error('HTTP 429')
@@ -271,16 +274,10 @@ describe('review of #202, round 2', () => {
         }
         return fn === 'configOf' ? { set: true, capUsd: 170_000_000n } : fn === 'remoteOf' ? { remote: '0x0000000000000000000000000000000000000000', capUsd: 0n, ownersHash: `0x${'00'.repeat(32)}`, sessionKey: '0x0000000000000000000000000000000000000000' } : fn === 'isReady' ? false : undefined
       })
-      const logged: string[] = []
-      const orig = console.error
-      console.error = (...a: unknown[]) => void logged.push(a.map(String).join(' '))
-      try {
-        await priv(w.op).tickOneAuth()
-      } finally {
-        console.error = orig
-      }
-      expect(registered).toEqual([])
-      expect(logged.some((l) => l.includes('registerRemote(') && l.includes('held'))).toBe(alerted)
+      await priv(w.op).tickOneAuth()
+      expect(registered).toEqual(owners ? [`registerRemote ${privateKeyToAccount(KEY).address}`] : [])
+      expect(acc.oneAuth?.ownerMove?.step).toBe(owners ? 'registering' : undefined)
+      expect(acc.oneAuth?.ownerMove?.from).toBeUndefined()
     }
   })
 

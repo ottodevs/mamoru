@@ -12,8 +12,7 @@ import { HttpError, Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
 
-// otto/mamoru#507: which accounts the operator offers a backup owner to (explicit, fail closed), and the V4 remote
-// registration held while the home's owners on chain are not the ones it was created with.
+// otto/mamoru#507, #508: which accounts the operator offers a backup owner to (explicit, fail closed).
 
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 const passkey = new SoftwarePasskey(PASSKEY_SCALARS.a1)
@@ -29,7 +28,7 @@ const ctx: AccountContext = {
 }
 const REMOTE = getAddress(`0x${'4e'.repeat(20)}`)
 
-function world(o: { remoteOnChain?: Address | null; chainOwners?: Address[] | null; v4?: boolean } = {}) {
+function world(o: { remoteOnChain?: Address | null; chainOwners?: Address[] | null; v4?: boolean; leg?: { busy?: boolean } } = {}) {
   const client = {
     getCode: async () => '0x6080',
     readContract: async ({ functionName }: { functionName: string }) => {
@@ -59,7 +58,15 @@ function world(o: { remoteOnChain?: Address | null; chainOwners?: Address[] | nu
   const state = { accounts: {} as Record<string, AccountState> }
   const store = { state, save: () => {} } as unknown as StateStore
   const d = oneAuthV4Deployment(baseRegistry)
-  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(d ? { oneAuth: d } : {}) } satisfies OperatorConfig
+  // otto/mamoru#508: the Monad leg an owner move needs (the remote's peer, the return leg, the sleeve reads).
+  const leg = o.leg
+    ? {
+        remotePeers: { 143: { key: async () => zeroAddress, provision: async () => ({ state: 'active' as const, address: zeroAddress }), announce: async () => ({ state: 'ready' as const }), release: async () => ({ state: 'none' as const }), releaseStatus: async () => ({ state: 'none' as const }) } },
+        returnHome: { busy: () => o.leg!.busy === true } as unknown as OperatorConfig['returnHome'],
+        bridgeMonad: {} as unknown as OperatorConfig['bridgeMonad'],
+      }
+    : {}
+  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(d ? { oneAuth: d } : {}), ...leg } as OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0, ...(o.v4 ? { policyId: ONE_AUTH_V4 } : {}) }
   state.accounts[ctx.accountKey] = acc
@@ -96,14 +103,33 @@ describe('backup owner gate (#507)', () => {
     expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_NOT_OFFERED_REMOTE')
   })
 
-  test('refused: a V4 account with a remote known to the operator', async () => {
+  test('refused: a V4 account with a remote, where this operator does not run the Monad leg its owner move needs', async () => {
     const { op, acc } = world({ v4: true })
     acc.oneAuth = { remote: { domain: 15, address: REMOTE, sessionKey: zeroAddress, ready: false } } as unknown as AccountState['oneAuth']
     expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_NOT_OFFERED_REMOTE')
+    for (const remoteOnChain of [REMOTE, zeroAddress, null]) expect(await code(world({ v4: true, remoteOnChain }).op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_NOT_OFFERED_REMOTE')
   })
 
-  test('refused: a V4 account, remote registered or not yet (its policy has a Monad bucket: V4 registers a remote from the owners on chain)', async () => {
-    for (const remoteOnChain of [REMOTE, zeroAddress, null]) expect(await code(world({ v4: true, remoteOnChain }).op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_NOT_OFFERED_REMOTE')
+  test('#508: a V4 account with its Monad remote (registered or not yet) is offered the add where the Monad leg runs', async () => {
+    for (const remoteOnChain of [REMOTE, zeroAddress, null]) {
+      const { op, acc } = world({ v4: true, remoteOnChain, leg: {} })
+      if (remoteOnChain === REMOTE) acc.oneAuth = { remote: { domain: 15, address: REMOTE, sessionKey: zeroAddress, ready: true } } as unknown as AccountState['oneAuth']
+      const p = await op.prepareBackupOwner(ctx, await body())
+      expect(p.expectedOwners).toEqual([backupKey.address, SIGNER])
+    }
+  })
+
+  test('#508: refused while the remote moves to the last owner change, while a return home or the readiness flow runs, or with the account stopped', async () => {
+    const moving = world({ v4: true, leg: {} })
+    moving.acc.oneAuth = { ownerMove: { owners: [backupKey.address, SIGNER], step: 'draining', at: '', updatedAt: '' } } as unknown as AccountState['oneAuth']
+    expect(await code(moving.op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_BUSY')
+    expect(await code(world({ v4: true, leg: { busy: true } }).op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_BUSY')
+    const ready = world({ v4: true, leg: {} })
+    ready.acc.oneAuth = { remoteReady: { state: 'announcing' } } as unknown as AccountState['oneAuth']
+    expect(await code(ready.op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_BUSY')
+    const stopped = world({ v4: true, leg: {} })
+    stopped.acc.active = false
+    expect(await code(stopped.op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_NOT_OFFERED_REMOTE')
   })
 
   test('refused: a sibling on Ethereum set up, tried, or waiting to be signed', async () => {

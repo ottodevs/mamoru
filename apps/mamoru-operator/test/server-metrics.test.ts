@@ -55,6 +55,7 @@ function fakeOperator(): Operator {
     remoteStuck: () => [{ account: '3f9a7c21', chainId: 143, safe: '0x3333333333333333333333333333333333333333', code: 'REMOTE_SAFE_UNVERIFIED', sinceS: 2400 }],
     remoteDepthHeld: () => [{ account: '4e2cf182', pool: 'pool:WMON/USDC/3000', depthUsdc: '7400000000', perWindowUsdc: '15000000000', sinceS: 600 }],
     remoteReturnBlocked: () => [{ account: '3e4d1d49', amountUsdc: '449550202', sinceS: 21600 }],
+    ownerMoves: () => [],
     gasReserveSnapshot: () => [
       { account: '3f9a7c21', nativeWei: '250000000000000', thresholdWei: '500000000000000', low: true, lowSince: '2026-10-02T09:00:00.000Z' },
       { account: '9b0e41aa', nativeWei: '900000000000000', thresholdWei: '500000000000000', low: false, lowSince: null },
@@ -258,6 +259,7 @@ describe('GET /metrics never carries injected secret-shaped free text (finding #
       remoteStuck: () => [],
       remoteDepthHeld: () => [],
       remoteReturnBlocked: () => [],
+      ownerMoves: () => [],
       gasReserveSnapshot: () => [],
       authorizationsSnapshot: () => [],
     } as unknown as Operator

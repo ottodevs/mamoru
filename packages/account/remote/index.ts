@@ -113,14 +113,22 @@ export function v4RemoteAccountKey(baseKey: string, chainId: number): string {
   return `${remoteAccountKey(baseKey, chainId)}.v4`
 }
 
-/** The Base account key of a remote account key (design C or V4), or null when it is not one for `chainId`. */
+/**
+ * otto/mamoru#508: the account key of a Base account's V4 remote Safe on `chainId` registered for a changed owner set (a
+ * backup owner added on Base): V4 derives the remote from the home's owners hash, so a new owner set is a new Safe, held
+ * beside the old one (which still sends its funds home). Named by the first 8 bytes of that owners hash, so the same owner
+ * set always gives the same key (a restart finds it again) and two sets never share one.
+ */
+export function ownerSetRemoteAccountKey(baseKey: string, chainId: number, ownersHash: string): string {
+  if (!/^0x[0-9a-fA-F]{64}$/.test(ownersHash)) throw new Error('ownerSetRemoteAccountKey: not an owners hash')
+  return `${remoteAccountKey(baseKey, chainId)}.o${ownersHash.slice(2, 18).toLowerCase()}`
+}
+
+/** The Base account key of a remote account key (design C, V4, or V4 for a changed owner set), or null when it is not one for `chainId`. */
 export function baseKeyOf(remoteKey: string, chainId: number): string | null {
-  for (const suffix of [`@${chainId}`, `@${chainId}.v4`]) {
-    if (!remoteKey.endsWith(suffix)) continue
-    const base = remoteKey.slice(0, -suffix.length)
-    return base && !base.includes('@') ? base : null
-  }
-  return null
+  const m = new RegExp(`^(.+)@${chainId}(\\.v4|\\.o[0-9a-f]{16})?$`).exec(remoteKey)
+  const base = m?.[1]
+  return base && !base.includes('@') ? base : null
 }
 
 /** The remote policies a spec may name, wired to the chain's pinned contracts. Any other id is refused. */

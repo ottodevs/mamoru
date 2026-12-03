@@ -459,6 +459,12 @@ export type MigrateV4Input = {
   homeDomain: number
   moveTo?: Hex0x
   transfers?: { token: Hex0x; amount: string }[]
+  /**
+   * otto/mamoru#508, the Ethereum sibling only: the owners its home on Base gained after the account was created (a backup
+   * owner), in the order they are added (`addOwnerWithThreshold(o, 1)` each, threshold stays 1). Safe puts a new owner
+   * first, so the sibling ends with the home's owners in the home's order. Absent or empty: none.
+   */
+  addOwners?: Hex0x[]
 }
 // WebAuthn assertion for SafeWebAuthnSharedSigner (base64url fields as returned by the browser).
 export type OwnerSignature = {

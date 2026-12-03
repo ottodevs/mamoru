@@ -1025,7 +1025,8 @@ export async function bootOperator(o: BootOptions) {
     // otto/mamoru#309: the sibling's C is the C a V4 home of the account signs on Base.
     bo.siblingCapUsd = (ctx) => operator.siblingCapUsd(ctx)
     // otto/mamoru#507: no sibling after a backup owner on Base; no backup once a sibling row exists.
-    bo.siblingOwnersChanged = (ctx) => operator.ownersChanged(ctx)
+    // otto/mamoru#508: a sibling set up after a backup owner adds the home's extra owners in the same Safe tx.
+    bo.siblingHomeOwners = (ctx) => operator.homeOwnersOnChain(ctx)
     operator.siblingStarted = (accountKey) => bo.siblingStarted(accountKey)
     bo.ownerSetLock = (accountKey) => operator.ownerSetLock(accountKey)
     bo.siblingInScope = (ctx) => operator.siblingInScope(ctx)
