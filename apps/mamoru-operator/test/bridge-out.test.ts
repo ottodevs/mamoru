@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { TransactionNotFoundError, TransactionReceiptNotFoundError } from 'viem'
-import { ACROSS_SPOKE_POOL, BridgeOut, checkQuote, DAILY_BUDGET_WEI, MAX_FEE_BPS, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
+import { ACROSS_SPOKE_POOL, BridgeOut, bridgeOutRelayerNeed, checkQuote, DAILY_BUDGET_WEI, DEPLOY_GAS, EXEC_GAS, L1_HANDLE_OPS_GAS, MAX_FEE_BPS, MAX_GAS_PRICE_WEI, type AcrossQuote, type BaseMinter } from '../src/bridge-out.ts'
 import { HttpError } from '../src/operator.ts'
 
 const NOW = 1_800_000_000
@@ -476,6 +476,31 @@ describe('the Ethereum relayer balance is watched like the others (otto/mamoru#4
     expect(errs.filter((e) => e.includes('[alert] relayer bridge_out'))).toHaveLength(1)
     expect(errs.filter((e) => e.includes('[relayer] bridge_out') && e.includes('is back'))).toHaveLength(1)
     expect(bo.relayers()[0]).toMatchObject({ wei: (10n ** 17n).toString(), low: false })
+  })
+
+  test('otto/mamoru#513: the need is two moves at the price, capped at the send ceiling; a refunded userOp move is one handleOps', () => {
+    const gwei = 1_000_000_000n
+    // Under the ceiling: two moves at twice the price, as before.
+    expect(bridgeOutRelayerNeed(gwei, false)).toBe(2n * (DEPLOY_GAS + EXEC_GAS) * gwei * 2n)
+    // Above it nothing is sent, so the page never asks for more than two moves at the ceiling (3 Dec: 8.8 gwei asked 0.035 ETH).
+    expect(bridgeOutRelayerNeed(9n * gwei, false)).toBe(2n * (DEPLOY_GAS + EXEC_GAS) * MAX_GAS_PRICE_WEI * 2n)
+    expect(bridgeOutRelayerNeed(9n * gwei, false)).toBe(12_000_000_000_000_000n)
+    expect(bridgeOutRelayerNeed(9n * gwei, true)).toBe(2n * L1_HANDLE_OPS_GAS * MAX_GAS_PRICE_WEI * 2n)
+    expect(bridgeOutRelayerNeed(gwei, true)).toBe(2n * L1_HANDLE_OPS_GAS * gwei * 2n)
+  })
+
+  test('otto/mamoru#513: at a gas price over the ceiling the page is sized at the ceiling', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bo-relayer-'))
+    const l1 = { getBalance: async () => 11_377_611_303_026_125n, getGasPrice: async () => 8_811_547_140n } as unknown as import('viem').PublicClient
+    const bo = new BridgeOut(l1, { address: '0x7777777777777777777777777777777777777777' as const, send: async () => Promise.reject(new Error('unused')) }, dir, fetch, Date.now, undefined, () => false)
+    const orig = console.error
+    console.error = () => {}
+    try {
+      await bo.tickRelayer()
+    } finally {
+      console.error = orig
+    }
+    expect(bo.relayers()[0]).toMatchObject({ role: 'bridge_out', lowBelowWei: (12n * 10n ** 15n).toString(), low: true })
   })
 
   test('a provider that never answers costs the balance read, never the tick', async () => {
