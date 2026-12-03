@@ -1753,10 +1753,14 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   const otherUnknown = otherChains.data === undefined || otherChains.isError
   const bridgeNone = bridgeOut.error instanceof ApiRequestError && bridgeOut.error.status === 404
   const bridgeUnknown = !bridgeNone && (bridgeOut.data === undefined || bridgeOut.isError)
-  const elsewhere = !!otherKey && (otherUnknown || bridgeUnknown || fundsElsewhere(otherChains.data).length > 0 || (route !== null && ['sending', 'deposited', 'unconfirmed', 'expired'].includes(route.state)))
+  // Every watched chain must have been observed: a 'not_observed' one (read failed or skipped) is a balance not known.
+  const notObserved = (otherChains.data?.chains ?? []).some((c) => c.chainId !== otherChains.data?.accountChainId && c.status !== 'observed')
+  const elsewhere = !!otherKey && (otherUnknown || bridgeUnknown || notObserved || fundsElsewhere(otherChains.data).length > 0 || (route !== null && ['sending', 'deposited', 'unconfirmed', 'expired'].includes(route.state)))
   const empty = depositFirstOn ? emptyAccount({ f, live: !liveDown && !past, price, otherChainsUsdc, ops: ops.isSuccess ? opList : null, elsewhere }) : null
   // Zero on the poll but the history not read yet: the loading look, never a flash of 0.00 before the deposit card.
-  const emptyPending = depositFirstOn && !!f && !hasMoney(f) && !ops.isSuccess
+  // Only the first load of the history, and only for an account with nothing anywhere (every chain, positions); a failed
+  // history read keeps the dashboard.
+  const emptyPending = depositFirstOn && !!f && ops.isPending && wholeMoney(f, price).f.positions.length === 0 && moneyTotal(f, price) < DUST_USDC
   // The example account, only on request and only while the account is empty: this tab's state, never stored, never
   // sent; money arriving ends it. Its notice sits in the frame on every tab (#510) with the deposit and the way out.
   const [exampleAsked, setExampleAsked] = useState(false)
@@ -1945,13 +1949,23 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
       <TopNav dots={dots} live={<LiveSync chain={fromChain} updatedAt={funding.dataUpdatedAt} intervalMs={fundingInterval(funding.data, inFlight, FUNDING_IDLE_MS)} fetching={funding.isFetching} down={liveDown} note={manual.note} onRefresh={() => void manual.run()} />} />
       {exampleNote}
       {/* otto/mamoru#521: while the example shows, every notice stays in view but none acts on the real account (no
-          signature, restart or move from the example); leaving it brings them back as they were. */}
-      <div className="frame-wrap" inert={example} data-example={example || undefined}>
-        {signBanner}
-        {startRow}
-        {leaveCard}
-        {frame}
-      </div>
+          signature, restart or move from the example); leaving it brings them back as they were. Flag off: no wrapper,
+          the page is what it was. */}
+      {depositFirstOn ? (
+        <div className="frame-wrap" inert={example} data-example={example || undefined}>
+          {signBanner}
+          {startRow}
+          {leaveCard}
+          {frame}
+        </div>
+      ) : (
+        <>
+          {signBanner}
+          {startRow}
+          {leaveCard}
+          {frame}
+        </>
+      )}
       {head}
       {tab === 'portfolio' ? (
         skeleton && !past ? (

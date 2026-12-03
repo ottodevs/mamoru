@@ -42,7 +42,8 @@ function hadMoney(ops: readonly OpView[]): boolean {
 export function emptyAccount(i: EmptyInputs): EmptyAccount {
   const { f } = i
   if (!f || !i.live || f.source === 'chain' || i.ops === null || i.elsewhere) return null
-  if (f.money && !f.money.complete) return null
+  // `complete` stays true for a chain kept at its last value after a failed read (`stale`): zero there is not known.
+  if (f.money && (!f.money.complete || f.money.chains.some((c) => c.read.stale || c.read.at === null))) return null
   // With the money map the other chains are in its total; without it, the Monad sleeve's read is asked for apart.
   if (!f.money && (i.otherChainsUsdc === null || i.otherChainsUsdc > 0n)) return null
   // In flight, whatever the balances say.
