@@ -2503,7 +2503,7 @@ export class Engine {
     const lag = this.cfg.historyLagBlocks ?? step
     if (!read || (step !== undefined && !full && end - read.through > lag!)) {
       // otto/mamoru#461: from the position's mint block when known and lean (nothing of it is before).
-      if (step === undefined || full) return principalOwedBefore(this.client, [tokenId], this.historyLean() ? historyFloor([tokenId], this.historyFromBlock, this.mintedAt) : this.historyFromBlock, at, this.registry)
+      if (step === undefined || full) return principalOwedBefore(this.client, [tokenId], this.historyLean() ? historyFloor([tokenId], this.historyFromBlock, this.mintedAt, at.block) : this.historyFromBlock, at, this.registry)
       throw new ReasonError('OBS_RPC_UNAVAILABLE', `position ${tokenId}: its history is read to block ${read?.through ?? this.historyFromBlock - 1n} of ${end}, one slice per review`)
     }
     // Only what the read answers for (up to `through`), then the tail after it: no event is counted twice. The fold
