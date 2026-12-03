@@ -11,36 +11,44 @@ export type StatsSlice = { key: string; usd: number; pct: number }
 
 export type StatsAprPoint = { day: string; apr: number; apr7d?: number }
 
+export type StatsSnapshots = {
+  /** S1: idle + positions + vaults + uncollected fees + USDC in flight, every chain. */
+  totalDeposits?: StatsFigure
+  /** otto/mamoru#481: the owners' net deposited (USDC in minus out), only when every owner's flows are vouched. */
+  netDeposited?: StatsFigure
+  /** S2: positions + vaults. */
+  moneyWorking?: StatsFigure
+  /** S3: Safe balances not placed. */
+  idleCapital?: StatsFigure
+  /** S4, S5: fees collected + fees accrued + vault yield, USD to the cent. */
+  earned24h?: StatsFigure
+  totalEarned?: StatsFigure
+  /** S6: capital-weighted APR over the last 7 days, percent. */
+  apr7d?: StatsFigure
+  /** S6b: the same rate over the last 30 days (the Portfolio's window), percent. */
+  apr30d?: StatsFigure
+  /** S7: accounts created. */
+  totalAccounts?: StatsFigure
+  /** S8: S1 / accounts holding more than $1. */
+  averageAccount?: StatsFigure
+  /** S9: the largest account's value, the number only. */
+  largestAccount?: StatsFigure
+  /** S10: share of S1 in USD stablecoins, percent. */
+  inStablecoins?: StatsFigure
+}
+
 export type StatsView = {
   /** The oldest chain read behind the published figures (ISO). */
   dataAsOf: string | null
   /** The first UTC day (YYYY-MM-DD) the daily figures count from; sent only with `snapshots.totalEarned`. */
   since?: string
-  snapshots: {
-    /** S1: idle + positions + vaults + uncollected fees + USDC in flight, every chain. */
-    totalDeposits?: StatsFigure
-    /** otto/mamoru#481: the owners' net deposited (USDC in minus out), only when every owner's flows are vouched. */
-    netDeposited?: StatsFigure
-    /** S2: positions + vaults. */
-    moneyWorking?: StatsFigure
-    /** S3: Safe balances not placed. */
-    idleCapital?: StatsFigure
-    /** S4, S5: fees collected + fees accrued + vault yield, USD to the cent. */
-    earned24h?: StatsFigure
-    totalEarned?: StatsFigure
-    /** S6: capital-weighted APR over the last 7 days, percent. */
-    apr7d?: StatsFigure
-    /** S6b: the same rate over the last 30 days (the Portfolio's window), percent. */
-    apr30d?: StatsFigure
-    /** S7: accounts created. */
-    totalAccounts?: StatsFigure
-    /** S8: S1 / accounts holding more than $1. */
-    averageAccount?: StatsFigure
-    /** S9: the largest account's value, the number only. */
-    largestAccount?: StatsFigure
-    /** S10: share of S1 in USD stablecoins, percent. */
-    inStablecoins?: StatsFigure
-  }
+  snapshots: StatsSnapshots
+  /**
+   * otto/mamoru#518 (prototype v26e): for a snapshot figure withheld now, the last value published for it, with its own
+   * time (each one passed the guard above when it was published). The page shows it, dated, as not updated since then.
+   * Absent when every figure is published, or none was ever.
+   */
+  last?: StatsSnapshots
   /** D1 by token, D2 by chain, D3 by place. Slices backed by < 3 owners are merged into "Other". */
   distributions: { byToken?: StatsSlice[]; byChain?: StatsSlice[]; byPlace?: StatsSlice[] }
   series: {

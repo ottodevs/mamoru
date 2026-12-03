@@ -8,9 +8,9 @@
 // the net deposited by day (a step on each deposit or withdrawal), not the period's net.
 import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import type { VsIdleView } from '../api/client.ts'
-import { setAmountsHidden, useAmountsHidden, useMask } from '../lib/mask.ts'
+import { setAmountsHidden, useAmountsHidden } from '../lib/mask.ts'
 import { InfoPopover } from './ui.tsx'
-import { Fig, TweenPct, TweenUsd } from './motion.tsx'
+import { Fig, MaskText, TweenPct, TweenUsd } from './motion.tsx'
 import { dayLabel, EMERALD } from './charts.tsx'
 import '../top-row.css'
 
@@ -161,11 +161,12 @@ export function TopActions({ onAdd, onWithdraw, addOff, withdrawOff, onReport }:
  * Mamoru fee: label in ink, figure in red. The rows add up to the total.
  */
 export function BreakdownCard({ p, deposited, onClose }: { p: PeriodView; deposited: number; onClose?: () => void }) {
-  const mask = useMask()
   const row = (id: string, label: string, cents: number, cls: string) => (
     <tr data-testid={id}>
       <td>{label}</td>
-      <td className={`v ${cls}`}>{mask(signed(cents / 100))}</td>
+      <td className={`v ${cls}`}>
+        <Fig text={signed(cents / 100)} />
+      </td>
     </tr>
   )
   return (
@@ -188,11 +189,15 @@ export function BreakdownCard({ p, deposited, onClose }: { p: PeriodView; deposi
           {row('bd-fee', topRowCopy.fee, p.fee, 'a')}
           <tr className="t" data-testid="bd-net">
             <td>{topRowCopy.vsIdle}</td>
-            <td className={`v ${p.net < 0 ? 'a' : 'e'}`}>{mask(signed(p.net / 100))}</td>
+            <td className={`v ${p.net < 0 ? 'a' : 'e'}`}>
+              <Fig text={signed(p.net / 100)} />
+            </td>
           </tr>
         </tbody>
       </table>
-      <div className="tr-foot">{topRowCopy.foot(mask(num(deposited)))}</div>
+      <div className="tr-foot">
+        <MaskText text={topRowCopy.foot(num(deposited))} />
+      </div>
     </div>
   )
 }
@@ -385,7 +390,6 @@ export function chartScale(rows: ChartRow[], period: Period): { lo: number; hi: 
  */
 export function ValueChart({ rows, period }: { rows: ChartRow[]; period: Period }) {
   const { ref, w, h: H } = useBox()
-  const mask = useMask()
   const gid = useId().replace(/:/g, '')
   const [hover, setAt] = useState<number | null>(null)
   // The pointer's day from the chart before (a period switch from the keyboard keeps it): never past this one's end.
@@ -485,12 +489,14 @@ export function ValueChart({ rows, period }: { rows: ChartRow[]; period: Period 
         {withDep && H > 0 && at === null ? (
           <span className="tr-base" data-testid="chart-deposited" style={{ top: out === 'up' ? 4 : out === 'down' ? H - 20 : depY - 19 }}>
             {out === 'up' ? '↑ ' : out === 'down' ? '↓ ' : ''}
-            {topRowCopy.deposited} {mask(num(last.dep!))}
+            {topRowCopy.deposited} <Fig text={num(last.dep!)} />
           </span>
         ) : null}
         {at !== null && w > 0 ? (
           <span className="tr-tip" data-testid="chart-tip" style={{ left: Math.max(70, Math.min(w - 70, pts[at]![0])) }}>
-            {dayLabel(rows[at]!.day)} · <b>{mask(num(rows[at]!.usd))}</b> USDC
+            {dayLabel(rows[at]!.day)} · <b>
+              <Fig text={num(rows[at]!.usd)} />
+            </b> USDC
           </span>
         ) : null}
       </div>

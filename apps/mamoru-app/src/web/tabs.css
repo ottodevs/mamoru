@@ -67,8 +67,10 @@
 .hist-dl:disabled { opacity: .45; cursor: not-allowed; }
 .hist-chips button:focus-visible, .hist-dl:focus-visible, .history-panel .hist-foot .hist-more:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
 .history-panel .hist-foot { margin-top: 16px; }
-.history-panel .hist-foot .hist-more { all: unset; cursor: pointer; display: inline-block; font-family: var(--font-mono); font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-stone); }
-.history-panel .hist-foot .hist-more:hover { color: var(--color-ink); }
+/* otto/mamoru#517 (prototype v26f): SEE MORE ↓ and SHOW LESS ↑ side by side, the same underlined ink label. */
+.history-panel .hist-mores { display: flex; align-items: center; gap: 28px; }
+.history-panel .hist-foot .hist-more { all: unset; cursor: pointer; display: inline-block; font-family: var(--font-mono); font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-ink); border-bottom: 1px solid var(--color-stone); padding-bottom: 2px; }
+.history-panel .hist-foot .hist-more:hover { border-bottom-color: var(--color-ink); }
 .hist-count { margin: 6px 0 0; font-family: var(--font-mono); font-size: 12px; color: var(--color-stone); }
 @media (max-width: 759px) {
   .hist-tools { flex-direction: column; align-items: flex-start; gap: 12px; }

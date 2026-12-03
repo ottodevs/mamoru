@@ -2,7 +2,7 @@
 // Mamoru account added up, public, no session. Total value and where it sits, what it earns, whether the return holds,
 // then the accounts. A block whose figures the API did not send (incomplete, stale or backed by fewer than 3 accounts)
 // is not drawn.
-import type { StatsSlice, StatsView } from '@mamoru/domain'
+import type { StatsFigure, StatsSlice, StatsView } from '@mamoru/domain'
 import { Link } from '@tanstack/react-router'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useSession, useStats } from '../api/queries.ts'
@@ -73,6 +73,10 @@ export const statsCopy = {
   largestTip: 'Value of the largest single account. No account is named.',
   signIn: 'Sign in',
   na: 'n/a',
+  today: 'Today',
+  /** otto/mamoru#518 (prototype v26e): a card showing its last value because the figure is withheld now. */
+  staleLabel: 'Not updated',
+  stale: (at: string) => `Not updated since ${at}. This is the last value Mamoru could confirm; it updates by itself when fresh data arrives.`,
   failed: 'Stats did not load.',
   retry: 'Try again',
   source: (at: string) =>
@@ -156,19 +160,64 @@ function Hero({ v }: { v: StatsView }) {
   )
 }
 
-function Figures({ items, label }: { items: { name: string; tip: string; value: ReactNode | null; id: string; /** otto/mamoru#518: never dropped; withheld, it says n/a. */ keep?: boolean }[]; label: string }) {
-  const shown = items.filter((x) => x.value !== null || x.keep)
+/** A figure's time under its card (prototype v26e): "Today, 14:31 UTC", or "3 Dec, 12:38 UTC" on another UTC day. */
+export function asOfLabel(at: string, now = Date.now()): string {
+  const day = at.slice(0, 10)
+  const time = `${new Date(at).toISOString().slice(11, 16)} UTC`
+  return `${day === new Date(now).toISOString().slice(0, 10) ? statsCopy.today : dayLabel(day)}, ${time}`
+}
+
+/** otto/mamoru#518 (prototype v26e): the amber ⓘ beside a value that is the last one published; hover, focus or tap says since when. */
+function StaleMark({ at }: { at: string }) {
+  const [open, setOpen] = useState(false)
+  const since = `${dayLabel(at.slice(0, 10))}, ${new Date(at).toISOString().slice(11, 16)} UTC`
+  return (
+    <span className={`sx-stale${open ? ' is-open' : ''}`} onMouseLeave={() => setOpen(false)}>
+      <button type="button" className="sx-stale-i" aria-label={statsCopy.staleLabel} aria-expanded={open} onClick={() => setOpen((o) => !o)} onBlur={() => setOpen(false)}>
+        i
+      </button>
+      <span className="sx-stale-tip" role="tooltip">
+        {statsCopy.stale(since)}
+      </span>
+    </span>
+  )
+}
+
+type FigureItem = {
+  id: string
+  name: string
+  tip: string
+  /** The figure published now; absent when withheld. */
+  fig?: StatsFigure
+  /** otto/mamoru#518: its last published value, shown dated with the amber ⓘ while the figure is withheld. */
+  last?: StatsFigure
+  fmt: (v: number) => string
+  /** otto/mamoru#518: never dropped; withheld with no value ever published, it says n/a. */
+  keep?: boolean
+}
+
+function Figures({ items, label }: { items: FigureItem[]; label: string }) {
+  const shown = items.filter((x) => x.fig || x.last || x.keep)
   if (!shown.length) return null
   return (
     <section className={`sx-figs n${shown.length}`} aria-label={label}>
-      {shown.map((x) => (
-        <div className="sx-fig" key={x.id}>
-          <Lab tip={x.tip}>{x.name}</Lab>
-          <div className={`sx-val${x.value === null ? ' sx-na' : ''}`} data-testid={`stats-${x.id}`}>
-            {x.value ?? statsCopy.na}
+      {shown.map((x) => {
+        const f = x.fig ?? x.last
+        return (
+          <div className="sx-fig" key={x.id}>
+            <Lab tip={x.tip}>{x.name}</Lab>
+            <div className={`sx-val${f ? '' : ' sx-na'}`} data-testid={`stats-${x.id}`} data-stale={!x.fig && x.last ? 'true' : undefined}>
+              {f ? <Num value={f.value} fmt={x.fmt} /> : statsCopy.na}
+              {!x.fig && x.last ? <StaleMark at={x.last.dataAsOf} /> : null}
+            </div>
+            {f ? (
+              <div className="sx-asof" data-testid={`stats-${x.id}-asof`}>
+                {asOfLabel(f.dataAsOf)}
+              </div>
+            ) : null}
           </div>
-        </div>
-      ))}
+        )
+      })}
     </section>
   )
 }
@@ -288,6 +337,7 @@ export function withGaps<R extends { day: string }>(rows: readonly R[]): (R | { 
 
 export function StatsBody({ v }: { v: StatsView }) {
   const s = v.snapshots
+  const last = v.last ?? {}
   const d = v.distributions
   const series = v.series
   const tvl = series.totalDeposits
@@ -299,11 +349,11 @@ export function StatsBody({ v }: { v: StatsView }) {
       <Figures
         label="Earnings"
         items={[
-          { id: 'earned24h', name: statsCopy.earned24h, tip: statsCopy.earned24hTip, value: s.earned24h ? <Num value={s.earned24h.value} fmt={usdCents} /> : null },
-          { id: 'total-earned', name: statsCopy.totalEarned, tip: statsCopy.totalEarnedTip, value: s.totalEarned ? <Num value={s.totalEarned.value} fmt={usdCents} /> : null },
+          { id: 'earned24h', name: statsCopy.earned24h, tip: statsCopy.earned24hTip, fig: s.earned24h, last: last.earned24h, fmt: usdCents },
+          { id: 'total-earned', name: statsCopy.totalEarned, tip: statsCopy.totalEarnedTip, fig: s.totalEarned, last: last.totalEarned, fmt: usdCents },
           // otto/mamoru#518: the APR card stays when the figure is withheld (fewer than 30 clean days, a late reading, an
-          // older build's view): n/a in its place, so the row never loses a card between two reads.
-          { id: 'apr30d', name: statsCopy.apr30d, tip: statsCopy.apr30dTip, value: s.apr30d ? <Num value={s.apr30d.value} fmt={(v) => pct(v)} /> : null, keep: true },
+          // older build's view): its last published value with the amber ⓘ, or n/a if none was ever published.
+          { id: 'apr30d', name: statsCopy.apr30d, tip: statsCopy.apr30dTip, fig: s.apr30d, last: last.apr30d, fmt: (v) => pct(v), keep: true },
         ]}
       />
       {tvl?.length || perDay?.length ? (
@@ -337,9 +387,9 @@ export function StatsBody({ v }: { v: StatsView }) {
       <Figures
         label="Accounts"
         items={[
-          { id: 'accounts', name: statsCopy.accounts, tip: statsCopy.accountsTip, value: s.totalAccounts ? <Num value={s.totalAccounts.value} fmt={(v) => Math.round(v).toLocaleString('en-US')} /> : null },
-          { id: 'average', name: statsCopy.average, tip: statsCopy.averageTip, value: s.averageAccount ? <Num value={s.averageAccount.value} fmt={usd} /> : null },
-          { id: 'largest', name: statsCopy.largest, tip: statsCopy.largestTip, value: s.largestAccount ? <Num value={s.largestAccount.value} fmt={usd} /> : null },
+          { id: 'accounts', name: statsCopy.accounts, tip: statsCopy.accountsTip, fig: s.totalAccounts, last: last.totalAccounts, fmt: (v) => Math.round(v).toLocaleString('en-US') },
+          { id: 'average', name: statsCopy.average, tip: statsCopy.averageTip, fig: s.averageAccount, last: last.averageAccount, fmt: usd },
+          { id: 'largest', name: statsCopy.largest, tip: statsCopy.largestTip, fig: s.largestAccount, last: last.largestAccount, fmt: usd },
         ]}
       />
       {v.dataAsOf ? (

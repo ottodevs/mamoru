@@ -24,7 +24,7 @@ import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
 import { detailHead, MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
 import { ActionPlan } from '../components/action-plan.tsx'
-import { useMask, useMaskText } from '../lib/mask.ts'
+import { useMaskText } from '../lib/mask.ts'
 import { activePlan, type Plan } from '../lib/plan.ts'
 import { parseUsdc, useOwnerAction } from '../lib/owner-flow.ts'
 import { bridgeStuck, chainLabel, pairLabel, poolAddress, poolTokens, positionAmounts, progressLine, vaultAddress } from '../lib/positions.ts'
@@ -39,7 +39,7 @@ import { DepositDetails, hasMoney } from './add-money.tsx'
 import { WrongNetwork } from '../components/other-chain-notice.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
 import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
-import { Fig, LiveSync, PullToRefresh, TweenPct, TweenUsd } from '../components/motion.tsx'
+import { Fig, LiveSync, MaskText, PullToRefresh, reducedMotion, TweenPct, TweenUsd } from '../components/motion.tsx'
 import { useThrottledRefresh } from '../lib/refresh-throttle.ts'
 import { isMultichainTarget, monadCopy, MonadConsentDialog, splitRows } from '../components/monad-consent.tsx'
 import { LeaveMonadCard } from '../components/leave-monad.tsx'
@@ -169,7 +169,8 @@ export const homeCopy = {
   historyAll: 'All',
   historyFilter: 'Show events of',
   download: 'Download',
-  showOlder: 'Show older ↓',
+  seeMore: 'See more ↓',
+  showLess: 'Show less ↑',
   showing: (n: number, m: number) => `Showing ${n} of ${m}`,
   notRunning: 'Mamoru is not running on this money yet.',
   armFirst: 'Approve once. Mamoru starts when your money lands.',
@@ -726,14 +727,13 @@ export function engineLine(f: FundingView): string | null {
  * A token not priced yet is a notice in the tabs' frame (it changes what the total means). Nothing under dust is named.
  */
 export function IdleNote({ s, monad = false }: { s: Split; monad?: boolean }) {
-  const mask = useMask()
   const unpriced = s.idleTokens.filter((t) => t.unpriced).map((t) => t.token)
   // An unpriced token is named even when nothing priced is idle: it is money, just not counted yet.
   if (s.idle < DUST_USDC && !unpriced.length) return null
   return (
     <div className="wc-idle" data-testid="idle-note">
       <p className="wc-idle-l1">
-        {homeCopy.idleNote(mask(usd(s.idle)))}
+        <MaskText text={homeCopy.idleNote(usd(s.idle))} />
         {homeCopy.idleWaits}
       </p>
       {monad ? <p className="wc-idle-l2">{homeCopy.idleMonad.trim()}</p> : null}
@@ -805,6 +805,7 @@ export function History({ ops, onRetry, loaded = true, pending = false, live = n
   const [openId, setOpenId] = useState<string | null>(null)
   const [filter, setFilter] = useState<HistoryBucket | 'all'>('all')
   const [shown, setShown] = useState(HISTORY_PAGE)
+  const topRef = useRef<HTMLElement>(null)
   const opened = openId ? rows.find((r) => r.id === openId)?.entry : undefined
   const head = opened ? detailHead(opened) : null
   // #235: an event that lands while the page is open glows once; what the first completed read returned does not.
@@ -865,7 +866,7 @@ export function History({ ops, onRetry, loaded = true, pending = false, live = n
     ) : null
   return (
     <>
-      <section className="panel is-open panel-static panel-v2 history-panel" data-testid="history" data-open="true">
+      <section ref={topRef} className="panel is-open panel-static panel-v2 history-panel" data-testid="history" data-open="true">
         {tools}
         <div className="panel-body">
           <div className="panel-inner">
@@ -902,10 +903,10 @@ export function History({ ops, onRetry, loaded = true, pending = false, live = n
                     <span className={`hist-tag hist-tag-m hist-tag-${r.bucket}`} aria-hidden="true">
                       {BUCKET_LABEL[r.bucket]}
                     </span>
-                    {maskText(r.text)}
+                    <MaskText text={r.text} />
                     {r.detail ? (
                       <span className={`hist-detail${r.steps ? ' hist-steps-x' : ''}`} data-testid="op-detail">
-                        {r.steps ? <span className="hist-sev">{r.detail}</span> : maskText(r.detail)}
+                        {r.steps ? <span className="hist-sev">{r.detail}</span> : <MaskText text={r.detail} />}
                       </span>
                     ) : null}
                   </button>
@@ -915,7 +916,7 @@ export function History({ ops, onRetry, loaded = true, pending = false, live = n
                   {amount ? (
                     <>
                       <span className="sr-only">USDC </span>
-                      {maskText(amount)}
+                      <Fig text={amount} />
                     </>
                   ) : null}
                 </span>
@@ -924,10 +925,29 @@ export function History({ ops, onRetry, loaded = true, pending = false, live = n
           })}
         </ol>
         <div className="hist-foot">
-          {more ? (
-            <button type="button" className="hist-more" onClick={() => setShown((n) => n + HISTORY_PAGE)} data-testid="history-more">
-              {homeCopy.showOlder}
-            </button>
+          {/* otto/mamoru#517 (prototype v26f): SEE MORE adds 10 rows while older ones wait; SHOW LESS, once expanded, folds
+              back to the first 10 and brings the top of History into view. */}
+          {more || shown > HISTORY_PAGE ? (
+            <div className="hist-mores">
+              {more ? (
+                <button type="button" className="hist-more" onClick={() => setShown((n) => n + HISTORY_PAGE)} data-testid="history-more">
+                  {homeCopy.seeMore}
+                </button>
+              ) : null}
+              {shown > HISTORY_PAGE ? (
+                <button
+                  type="button"
+                  className="hist-more"
+                  onClick={() => {
+                    setShown(HISTORY_PAGE)
+                    topRef.current?.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' })
+                  }}
+                  data-testid="history-less"
+                >
+                  {homeCopy.showLess}
+                </button>
+              ) : null}
+            </div>
           ) : null}
           <p className="hist-count" data-testid="history-count">
             {homeCopy.showing(page.length, listed.length)}

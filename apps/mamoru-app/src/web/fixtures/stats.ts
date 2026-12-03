@@ -208,3 +208,14 @@ export const fixtureStats: StatsView = {
     ],
   },
 }
+
+/**
+ * ?stalestats (dev and screenshots only, otto/mamoru#518): read just now, with the 30-day APR withheld; the API sends its
+ * last published value, from yesterday, under `last`.
+ */
+export function staleFixtureStats(now = Date.now()): StatsView {
+  const at = new Date(now - 60_000).toISOString()
+  const snapshots = Object.fromEntries(Object.entries(fixtureStats.snapshots).map(([k, f]) => [k, { ...f, dataAsOf: at }])) as StatsView['snapshots']
+  const { apr30d, ...rest } = snapshots
+  return { ...fixtureStats, dataAsOf: at, snapshots: rest, last: { apr30d: { value: apr30d!.value, dataAsOf: new Date(now - 26 * 3_600_000).toISOString() } } }
+}

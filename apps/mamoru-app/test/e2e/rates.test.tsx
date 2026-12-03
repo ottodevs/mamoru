@@ -605,7 +605,7 @@ describe('Total value vs. deposited chart', () => {
 // otto/mamoru#486 (12): tap the total to mask the money figures.
 describe('masked amounts', () => {
   test('digits become the mock glyphs; signs, separators and the point stay', () => {
-    expect(maskDigits('1,000.00')).toBe('%,?$#."!')
+    expect(maskDigits('1,000.00')).toBe('*,"$%.)?')
     expect(maskDigits('−21.58')).toMatch(/^−[^0-9]{2}\.[^0-9]{2}$/)
   })
   test('hidden: Total value, deposited, the pill and the breakdown are masked; APRs and labels are not', () => {
@@ -620,7 +620,8 @@ describe('masked amounts', () => {
       expect(html).toContain('aria-pressed="true"')
       const p = periodView(f, 'ALL')!
       const card = render(<BreakdownCard p={p} deposited={1020} />).text
-      expect(card).not.toMatch(/[0-9]{2}\.[0-9]{2}/)
+      // otto/mamoru#517 (v26e): masked, a figure keeps its width as zeros; any other digit would be a leak.
+      expect(card).not.toMatch(/(?=[\d,.]*[1-9])\d[\d,]*\.\d+/)
       expect(card).toContain('Network')
     } finally {
       setAmountsHidden(false)

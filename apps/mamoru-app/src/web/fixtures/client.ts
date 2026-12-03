@@ -5,7 +5,7 @@ import { poolsResponse } from './pools.ts'
 import { rowanAfterMove } from './rowan-after.ts'
 import { rowanFlight, type FlightStage } from './transfer.ts'
 import { rowanFunding, rowanToday, dashboardV23, v23OlderOps, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
-import { fixtureStats } from './stats.ts'
+import { fixtureStats, staleFixtureStats } from './stats.ts'
 
 // Dev (VITE_FIXTURES=1) and tests only. Never imported by the production build.
 export const fixtureConfig: AppConfig = {
@@ -454,7 +454,8 @@ export const fixtureClient: ApiClient = {
         : [{ chainId: 1, name: 'Ethereum', status: 'not_observed' as const, observedAt: new Date().toISOString() }],
     }),
   // otto/mamoru#129: a few cents of uncollected fees, nothing collected yet (true of every live account on 15 Oct).
-  stats: () => delay(fixtureStats),
+  // ?stalestats (otto/mamoru#518): the 30-day APR withheld now, its last published value from yesterday.
+  stats: () => delay(param('stalestats') ? staleFixtureStats() : fixtureStats),
   // Spec 013: a month of closes, deposits on three days and a slow rise from fees and vault yield.
   valueSeries: () => {
     const start = Date.UTC(2026, 9, 12)

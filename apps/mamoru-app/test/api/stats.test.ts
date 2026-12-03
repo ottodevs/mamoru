@@ -3,7 +3,7 @@ import type { StatsView } from '@mamoru/domain'
 import { memoryD1 } from './d1.ts'
 import { harness } from './helpers.ts'
 import { inFlightNow, rowExposure, statsInput } from '../../src/api/stats/queries.ts'
-import { guardStats, withheldReport, withheldWhy } from '../../src/api/stats/privacy.ts'
+import { guardStats, lastPublished, servedView, withheldReport, withheldWhy } from '../../src/api/stats/privacy.ts'
 import { refreshStatsView, STATS_VIEW_SHAPE, STORED_TTL_S } from '../../src/api/stats/routes.ts'
 
 // Spec 013 amendment A1, task A1-D3: GET /api/stats v2 from D1 fixtures.
@@ -492,5 +492,51 @@ describe('GET /api/stats: a view another build stored (#518)', () => {
     expect(report.largestAccount).toBe('missing')
     expect(withheldWhy({ ...fresh, value: -1 }, NOW)).toBe('negative')
     expect(withheldWhy(fresh, NOW)).toBeNull()
+  })
+})
+
+// otto/mamoru#518 (prototype v26e): a withheld figure keeps its last published value, dated, instead of going blank.
+describe('GET /api/stats: the last published value of a withheld figure (#518, v26e)', () => {
+  const OLD = '2026-11-05T12:38:00.000Z'
+  test('the row keeps the last value of each figure, carried from the row it replaces, whichever build wrote it', async () => {
+    const db = platform(5)
+    // An older build's row (no shape, no last) that published the 30-day APR yesterday.
+    const older = { dataAsOf: OLD, snapshots: { apr30d: { value: 24.6, dataAsOf: OLD } }, distributions: {}, series: {} }
+    db.raw.exec(`INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, '${JSON.stringify(older)}', ${NOW.getTime() - 86_400_000})`)
+    await refreshStatsView(db, NOW)
+    const row = JSON.parse((db.raw.query('SELECT view_json FROM stats_view WHERE id = 1').get() as { view_json: string }).view_json) as StatsView
+    expect(row.snapshots.apr30d).toBeUndefined()
+    expect(row.last?.apr30d).toEqual({ value: 24.6, dataAsOf: OLD })
+    // What is published now is its own last value too.
+    expect(row.last?.totalDeposits).toEqual(row.snapshots.totalDeposits)
+    // The next build carries it again.
+    await refreshStatsView(db, new Date(NOW.getTime() + 600_000))
+    const next = JSON.parse((db.raw.query('SELECT view_json FROM stats_view WHERE id = 1').get() as { view_json: string }).view_json) as StatsView
+    expect(next.last?.apr30d).toEqual({ value: 24.6, dataAsOf: OLD })
+  })
+  test('served: `last` names only the figures withheld now; a figure gone stale moves there with its time', async () => {
+    const h = harness(() => NOW, { statsCache: () => null })
+    const db = platform(5)
+    h.env.DB = db
+    await refreshStatsView(db, new Date(NOW.getTime() - 60_000))
+    const v = (await (await h.request('/api/stats')).json()) as StatsView
+    expect(v.snapshots.totalDeposits?.value).toBe(3150)
+    expect(v.last?.totalDeposits).toBeUndefined()
+    expect(Object.keys(v.last ?? {})).not.toContain('totalDeposits')
+    const stale = '2026-11-06T17:00:00.000Z'
+    const view: StatsView = { dataAsOf: READ, snapshots: { totalDeposits: { value: 10, dataAsOf: READ }, earned24h: { value: 1.5, dataAsOf: stale } }, last: { apr30d: { value: 24.6, dataAsOf: OLD }, totalDeposits: { value: 9, dataAsOf: OLD } }, distributions: {}, series: {} }
+    const out = servedView(view, NOW)
+    expect(out.snapshots).toEqual({ totalDeposits: { value: 10, dataAsOf: READ } })
+    expect(out.last).toEqual({ earned24h: { value: 1.5, dataAsOf: stale }, apr30d: { value: 24.6, dataAsOf: OLD } })
+    // Everything published: no `last` at all.
+    expect(servedView({ ...view, snapshots: { totalDeposits: { value: 10, dataAsOf: READ } }, last: undefined }, NOW).last).toBeUndefined()
+  })
+  test('only well-formed figures are carried, the newest per figure', () => {
+    const last = lastPublished(
+      { apr30d: { value: 20, dataAsOf: OLD } },
+      { apr30d: { value: 21, dataAsOf: READ }, earned24h: { value: Number.NaN, dataAsOf: READ }, totalEarned: { value: -1, dataAsOf: READ } },
+      { apr30d: { value: 19, dataAsOf: '2026-10-01T00:00:00.000Z' }, largestAccount: { value: 5, dataAsOf: 'not a date' } },
+    )
+    expect(last).toEqual({ apr30d: { value: 21, dataAsOf: READ } })
   })
 })

@@ -35,13 +35,14 @@ describe('History (v23)', () => {
     // The range move (close + open) is one row too.
     expect(rows.filter((r) => r.bucket === 'pools').length).toBe(2)
   })
-  test('10 rows, then SHOW OLDER ↓ (10 more each time) and "Showing N of M"', () => {
+  test('10 rows, then SEE MORE ↓ (10 more each time) and "Showing N of M"; SHOW LESS ↑ only once expanded', () => {
     const ops = [...v23Ops(), ...v23OlderOps()]
     const all = historyRows(ops, { chainName: 'Base' })
     expect(all.length).toBeGreaterThan(20)
     const { html, text } = render(<History ops={ops} />)
     expect(html.match(/class="op-row hist-row/g)?.length).toBe(10)
-    expect(text).toContain('Show older ↓')
+    expect(text).toContain('See more ↓')
+    expect(html).not.toContain('data-testid="history-less"')
     expect(text).toContain(`Showing 10 of ${all.length}`)
     expect(HISTORY_PAGE).toBe(10)
     const rows = Array.from({ length: 23 }, (_, i) => ({ i, tone: 'done' as const }))
