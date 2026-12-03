@@ -5,36 +5,26 @@
 //
 // Eligible: open, base main, not a draft, title not WIP, no `hold` label, the latest `bun run review:pr` verdict is
 // APTO on the current head and was posted by the repository owner, its deploy notes say "None", and every file it
-// changes is on the allowlist below. merge-pr.sh still does the rest: rebase, overlap check, signatures, the e2e rule
+// changes is T1 or T2 (lib/risk-tier.ts). merge-pr.sh still does the rest: rebase, overlap check, signatures, the e2e rule
 // and CI on the rebased sha.
+import { tierOf } from './risk-tier.ts'
+import { closedReason, type Closed } from './queue.ts'
 
-/** The only paths a pull request may change to merge without a coordinator. An allowlist, not a denylist: code the
- * live operator or the app runs reaches funds through more packages than any list of exclusions keeps up with
- * (decide, rpc, uniswap-v3, domain...). Widening it is a decision recorded on otto/mamoru#83. */
-export const AUTOMERGE_PATHS: RegExp[] = [
-  // Prose, specs and recorded evidence, minus any file an agent reads as instructions.
-  // Markdown only: specs/ also holds scorers and scripts (specs/004-loss-control/results/.../score.ts).
-  /^(docs|specs|evidence)\/(?!(.*\/)?(AGENTS|CLAUDE|GEMINI|SKILL)\.md$)(?!(.*\/)?\.)[^]*\.md$/,
-  // Operator unit tests: no deployed code imports them, and the e2e harness (e2e-*.ts) is not one of them.
-  /^apps\/mamoru-operator\/test\/[^/]+\.test\.ts$/,
-  // Not Markdown elsewhere (.github/, .agents/, skills and rule files are Markdown) and no package: backtest reaches
-  // the deployed lab runner through lab-bench and lab-agent; any package may.
-]
-
-/** Paths outside the allowlist: one line each, empty when all are in. A rename is passed as both its old and new path. */
+/** Files a pull request changes that are T3 (lib/risk-tier.ts): one line each, empty when every file is T1 or T2. A
+ * rename is passed as both its old and new path. */
 export function coordinatorReasons(files: string[]): string[] {
-  return files.filter((f) => !AUTOMERGE_PATHS.some((re) => re.test(f))).map((f) => `needs a coordinator: ${f}`)
+  return files.filter((f) => tierOf(f) === 3).map((f) => `needs a coordinator: ${f}`)
 }
 
-export type Comment = { author: string; body: string }
+export type Comment = { author: string; body: string; at?: string }
 
 /** The latest verdict review:pr posted, read only from comments by `owner` in the exact format review-pr.ts writes. */
-export function latestVerdict(comments: Comment[], owner: string): { verdict: 'APTO' | 'NO-GO'; sha: string } | undefined {
+export function latestVerdict(comments: Comment[], owner: string): { verdict: 'APTO' | 'NO-GO'; sha: string; at?: string } | undefined {
   for (let i = comments.length - 1; i >= 0; i--) {
     const c = comments[i]!
     if (c.author !== owner) continue
     const m = /^\*\*Independent review: (APTO|NO-GO)\*\* \(Codex `[^`]+`, at `([0-9a-f]{7,40})`, via `bun run review:pr`\)/.exec(c.body)
-    if (m) return { verdict: m[1] as 'APTO' | 'NO-GO', sha: m[2]! }
+    if (m) return { verdict: m[1] as 'APTO' | 'NO-GO', sha: m[2]!, ...(c.at ? { at: c.at } : {}) }
   }
   return undefined
 }
@@ -60,9 +50,11 @@ export type Pr = {
   comments: Comment[]
 }
 
-/** Why this pull request cannot merge without a coordinator; empty when it can. */
-export function blockers(pr: Pr, owner: string): string[] {
+/** Why this pull request cannot merge without a coordinator; empty when it can. `closed` is the queue's state. */
+export function blockers(pr: Pr, owner: string, closed?: Closed): string[] {
   const out: string[] = []
+  const shut = closedReason(closed, pr.labels)
+  if (shut) out.push(shut)
   if (pr.state !== 'OPEN') out.push(`state ${pr.state}`)
   if (pr.baseRefName !== 'main') out.push(`targets ${pr.baseRefName}, not main`)
   if (pr.isDraft) out.push('draft')

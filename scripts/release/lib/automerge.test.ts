@@ -116,3 +116,10 @@ describe('diffPaths', () => {
     expect(() => diffPaths('+x only')).toThrow()
   })
 })
+
+describe('latestVerdict time', () => {
+  it('carries the time of the comment, which orders the queue', () => {
+    const v = latestVerdict([{ author: 'ottodevs', body: verdict('APTO', H), at: '2026-12-03T10:00:00Z' }], 'ottodevs')
+    expect(v).toEqual({ verdict: 'APTO', sha: H, at: '2026-12-03T10:00:00Z' })
+  })
+})
