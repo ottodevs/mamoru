@@ -416,13 +416,19 @@ const ETHEREUM_CHAIN_ID = 1
 type RemoteReadyPeer = NonNullable<NonNullable<OperatorConfig['remotePeers']>[number]>
 /**
  * otto/mamoru#348: reading a lane-1 op back from the EntryPoint's logs: blocks per eth_getLogs (Monad's RPCs serve 100),
- * and at most this many blocks from the one it was signed at (its A1 window, T + 300 s, at the chain's block time, twice).
+ * and at most this much chain time from the block it was signed at (its A1 window, T + 300 s, twice), in blocks of the
+ * chain. otto/mamoru#461: it was 400 Base blocks, 800 s at 2 s but 80 s at 200 ms, shorter than the window itself: an op
+ * included after that was never found and read as gone once its window passed. 600 s: 3,000 Base blocks, 2,000 Monad.
  */
 const LANE1_LOG_CHUNK: Readonly<Record<number, bigint>> = { 8453: 1_000n, 143: 100n }
-const LANE1_SCAN_BLOCKS: Readonly<Record<number, bigint>> = { 8453: 400n, 143: 2_000n }
+export const LANE1_SCAN_SECONDS = 600
 /** otto/mamoru#293 (review of #202, P1-11): the InitV4 C of a retired design-C Safe: one unit, so its session moves no value. */
 const RETIRED_SAFE_CAP_USD = 1n
-/** otto/mamoru#293 (review of #202, P1-8): SessionCreated pages one background scan pass reads at most, and how far behind the head it may be when a prepare finishes it. */
+/**
+ * otto/mamoru#293 (review of #202, P1-8): SessionCreated pages one background scan pass reads at most, and how far behind
+ * the head it may be when a prepare finishes it: a request budget under the account lock (two 2,000-block pages), not a
+ * time. otto/mamoru#461: 13 min of Base at 200 ms (2.2 h at 2 s), still above the 10 min between background scans.
+ */
 const INVENTORY_PAGES_PER_PASS = 200n
 const INVENTORY_SLACK_BLOCKS = 4_000n
 /** How long a stored engine operation left `submitted` (sent before a restart) keeps a renewal from revoking its grant. */
@@ -599,7 +605,8 @@ const MONAD_CATCH_UP_BLOCKS = 10_000n
  * otto/mamoru#388: the widest log range one read asks for on Base while an engine catches up: 4 requests of the upstream's
  * 10k-block ranges, its first tier. After a restart a position's history is read again from the account's activation
  * (2-3.7M blocks); in one read it went past every provider on 11 Nov ("An internal error", timeouts) and was retried
- * whole on every review for hours. In slices, what was read is kept and the next review goes on from there.
+ * whole on every review for hours. In slices, what was read is kept and the next review goes on from there. A request
+ * budget, not a time (otto/mamoru#461): 2.2 h of Base at 200 ms a slice (22 h at 2 s).
  */
 const BASE_CATCH_UP_BLOCKS = 40_000n
 /** otto/mamoru#358: an unchanged held-history read error is logged again after this long. */
@@ -8574,7 +8581,7 @@ export class Operator {
 
   /** otto/mamoru#348: where a lane-1 op of this operator stands, from the EntryPoint's logs (readiness.ts userOpOutcome). */
   lane1Outcome(op: SentOp): Promise<OpOutcome> {
-    return userOpOutcome(this.client, address('EntryPointV07', this.cfg.registry), op, { expiresAt: a1ExpiresAt(BigInt(op.t)), chunk: LANE1_LOG_CHUNK[this.cfg.chainId] ?? 1_000n, maxBlocks: LANE1_SCAN_BLOCKS[this.cfg.chainId] ?? 1_000n })
+    return userOpOutcome(this.client, address('EntryPointV07', this.cfg.registry), op, { expiresAt: a1ExpiresAt(BigInt(op.t)), chunk: LANE1_LOG_CHUNK[this.cfg.chainId] ?? 1_000n, maxBlocks: this.toBlocks(LANE1_SCAN_SECONDS) })
   }
 
   /**

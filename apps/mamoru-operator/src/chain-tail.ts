@@ -24,6 +24,7 @@
 // it does not cover goes to the providers as before.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { isChainId, secondsToBlocks } from '@mamoru/domain'
 import { DEFAULT_HYPERSYNC_RPM, HYPERSYNC_URLS, LOG_FIELDS, MinuteLimiter, rpmFromEnv, sameLogs, toRpcLog, waitOf, type RpcLog, type Selection } from './hypersync.ts'
 
 type Env = Record<string, string | undefined>
@@ -37,10 +38,21 @@ export const HYPERRPC_URLS: Readonly<Record<number, string>> = {
 }
 export const HYPERRPC_LABEL = 'hyperrpc'
 
-/** Tick period by chain (Base makes a block every 2 s, Monad every 0.4 s); a request a few blocks ahead catches the tail up. */
+/**
+ * Tick period by chain, a cadence in time (Base makes a block every 0.2 s since 5 Nov 2026, Monad every 0.3 s): each
+ * tick reads every block since the last one; a request a few blocks ahead catches the tail up.
+ */
 export const TAIL_PERIOD_MS: Readonly<Record<number, number>> = { 8453: 12_000, 143: 6_000 }
-/** Blocks kept behind the cursor by chain: about four hours on each. */
-export const TAIL_WINDOW_BLOCKS: Readonly<Record<number, bigint>> = { 8453: 7_200n, 143: 36_000n }
+/**
+ * otto/mamoru#461: chain time kept behind the cursor, four hours on each chain, turned into blocks of the chain
+ * (tailWindowBlocks). Written as 7,200 Base blocks (four hours at 2 s), which at 200 ms kept 24 minutes: requests for
+ * older blocks went back to the providers, and a restart of more than 24 min could not resume.
+ */
+export const TAIL_WINDOW_SECONDS = 4 * 3_600
+/** The window in blocks of `chainId` (Base 72,000, Monad 48,000); a chain without a descriptor keeps 7,200. */
+export function tailWindowBlocks(chainId: number): bigint {
+  return isChainId(chainId) ? secondsToBlocks(chainId, TAIL_WINDOW_SECONDS) : 7_200n
+}
 /** How often a kept block at or below the safe block is checked against a keyed provider. */
 export const WITNESS_MS = 60_000
 /** In `on` mode, nothing is answered when the last successful witness is older than this. */
@@ -782,7 +794,7 @@ export class ChainTail {
   }
 
   private get windowBlocks(): bigint {
-    return this.o.windowBlocks ?? TAIL_WINDOW_BLOCKS[this.o.chainId] ?? 7_200n
+    return this.o.windowBlocks ?? tailWindowBlocks(this.o.chainId)
   }
 
   /** Starts the loop (one tick every periodMs). */
@@ -1442,8 +1454,8 @@ export type TailHooks = {
  * after its refusal of the token), HyperSync otherwise (a token of the plans sold now serves one product).
  * MAMORU_CHAIN_TAIL_MS sets the tick (1 to 60 s; HyperSync 20 s, HyperRPC 12 s on Base and 6 s on Monad by default),
  * MAMORU_CHAIN_TAIL_HYPERSYNC_RPM the tail's own HyperSync requests a minute (default 4, apart from
- * MAMORU_HYPERSYNC_RPM), MAMORU_CHAIN_TAIL_WINDOW_BLOCKS the window, MAMORU_CHAIN_TAIL_SPOT the compared share in `on`
- * mode (0 to 1, default 0.05). Read when the operator boots.
+ * MAMORU_HYPERSYNC_RPM), MAMORU_CHAIN_TAIL_WINDOW_BLOCKS the window in blocks (64 to 1,000,000; default four hours of
+ * the chain), MAMORU_CHAIN_TAIL_SPOT the compared share in `on` mode (0 to 1, default 0.05). Read when the operator boots.
  */
 export function chainTailFromEnv(chainId: number, statePath: string | null, hooks: TailHooks = {}, env: Env = process.env): ChainTailConfig | null {
   const mode = tailModeFromEnv(env)
@@ -1503,7 +1515,7 @@ export function chainTailFromEnv(chainId: number, statePath: string | null, hook
     mode,
     transport,
     periodMs,
-    windowBlocks: window !== null ? BigInt(window) : (TAIL_WINDOW_BLOCKS[chainId] ?? 7_200n),
+    windowBlocks: window !== null ? BigInt(window) : tailWindowBlocks(chainId),
     spot: env.MAMORU_CHAIN_TAIL_SPOT !== undefined && env.MAMORU_CHAIN_TAIL_SPOT.trim() !== '' && Number.isFinite(spot) && spot >= 0 && spot <= 1 ? spot : 0.05,
     store: statePath ? fileTailStore(statePath) : null,
   }

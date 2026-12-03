@@ -6,7 +6,7 @@ import { nameOf, type Registry } from '@mamoru/registry'
  * otto/mamoru#340: a deposit is USDC sent to the Safe from outside Mamoru. It moves nothing of the account, so no
  * owner op and no engine journal move ever marked it: the funding cache answered without it until it aged out, and
  * the savings history (GET /ops, built from the account's ops) never had a row for it. The operator now reads the
- * Safe's incoming USDC Transfer logs itself, from a cursor that never passes head minus DEPOSIT_CONFIRM_BLOCKS,
+ * Safe's incoming USDC Transfer logs itself, from a cursor that never passes head minus DEPOSIT_CONFIRM_SECONDS of blocks,
  * keeps each deposit at or below it as a row of its own (`AccountState.deposits`, outside `ops`, so nothing that
  * settles or retries ops ever sees one) and serves it in GET /ops as an OpView of kind 'deposit'. A deposit above it
  * is re-read on every look and served as arriving ('submitted') until it is that deep.
@@ -126,7 +126,7 @@ export function mergeDeposits(kept: readonly DepositRow[], found: readonly Depos
   return { rows: all.filter((d) => !dropped.has(d)), added: added.filter((d) => !dropped.has(d)) }
 }
 
-/** The history row of a deposit: confirmed once DEPOSIT_CONFIRM_BLOCKS deep, 'submitted' (arriving) until then. */
+/** The history row of a deposit: confirmed once DEPOSIT_CONFIRM_SECONDS deep, 'submitted' (arriving) until then. */
 export function depositOpView(d: DepositRow, arriving = false): OpView {
   return { opId: `dep-${d.txHash.toLowerCase()}-${d.logIndex}`, kind: 'deposit', state: arriving ? 'submitted' : 'confirmed', txHash: d.txHash, block: Number(d.block), updatedAt: d.at, amountUsdc: d.amountUsdc, asset: 'USDC', from: d.from }
 }

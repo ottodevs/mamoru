@@ -233,7 +233,8 @@ export const PREPARE_TTL_MS = 120_000
 export const QUOTE_TIMEOUT_MS = 8_000
 /** Across status and chain reconciliation run at most this often per account. */
 export const STATUS_CACHE_MS = 10_000
-/** How far past the send reconciliation looks for the deposit event (~1 day), and in chunks of how many blocks.
+/** How far past the send reconciliation looks for the deposit event (~1 day of Ethereum's 12 s blocks: these searches
+ * read this.l1, so Base's block time does not change them), and in chunks of how many blocks.
  * Providers cap eth_getLogs ranges (18 Oct: QuickNode answered 1,000 and refused 7,200; Alchemy's free tier allows
  * 10). The owner transaction lands within minutes of the send, so the first chunk normally holds it. */
 const LOG_WINDOW_BLOCKS = 7_200n

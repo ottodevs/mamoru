@@ -10,6 +10,8 @@ const ROOT = join(import.meta.dir, '../../..')
 const SOURCES = ['apps/mamoru-operator/src', 'apps/mamoru-engine/src', 'packages/decide/src', 'packages/policy/src']
 /** A constant whose name has BLOCK(S), CONFIRMATIONS or LAG as a word (not REVOKE_FLAG) and a number for a value. */
 const BLOCK_CONST = /\bconst ((?:[A-Z0-9]+_)*(?:BLOCK|BLOCKS|CONFIRMATIONS|LAG)(?:_[A-Z0-9]+)*)\s*(?::[^=]+)?=\s*[0-9][0-9_ *]*n?\b/g
+/** otto/mamoru#461: the same name with a per-chain table of numbers for a value (TAIL_WINDOW_BLOCKS, LANE1_SCAN_BLOCKS slipped past the one above). */
+const BLOCK_TABLE = /\bconst ((?:[A-Z0-9]+_)*(?:BLOCK|BLOCKS|CONFIRMATIONS|LAG)(?:_[A-Z0-9]+)*)\s*(?::[^=]+)?=\s*\{\s*[0-9][0-9_]*\s*:\s*[0-9][0-9_]*n?\b/g
 
 const ALLOWED: Record<string, string> = {
   // eth_getLogs ranges: a provider limit in blocks, not a duration.
@@ -55,7 +57,8 @@ describe('waits and windows are written in seconds (#417)', () => {
     const unlisted: string[] = []
     for (const dir of SOURCES) {
       for (const f of files(join(ROOT, dir))) {
-        for (const m of readFileSync(f, 'utf8').matchAll(BLOCK_CONST)) if (!(m[1]! in ALLOWED)) unlisted.push(`${relative(ROOT, f)}: ${m[1]}`)
+        const text = readFileSync(f, 'utf8')
+        for (const m of [...text.matchAll(BLOCK_CONST), ...text.matchAll(BLOCK_TABLE)]) if (!(m[1]! in ALLOWED)) unlisted.push(`${relative(ROOT, f)}: ${m[1]}`)
       }
     }
     expect(unlisted).toEqual([])
@@ -69,5 +72,17 @@ describe('a block-time override (#445)', () => {
       expect(() => new Operator({ blockTimeMs } as never, {} as never, {} as never, { state: { accounts: {} }, save: () => {} } as never)).toThrow('not a positive integer')
     }
     expect(() => new Operator({ blockTimeMs: 1_000 } as never, {} as never, {} as never, { state: { accounts: {} }, save: () => {} } as never)).not.toThrow()
+  })
+})
+
+describe('waits that guard an outcome keep their time at 200 ms Base blocks (#461)', () => {
+  test('a lane-1 op is searched for twice its A1 window, in blocks of the chain', async () => {
+    const { LANE1_SCAN_SECONDS } = await import('../src/operator.ts')
+    const { a1ExpiresAt } = await import('@mamoru/account/one-auth')
+    const { secondsToBlocks } = await import('@mamoru/domain')
+    expect(BigInt(LANE1_SCAN_SECONDS)).toBeGreaterThanOrEqual(2n * a1ExpiresAt(0n))
+    // Was 400 Base blocks: 800 s at 2 s, 80 s at 200 ms, under the 300 s window.
+    expect(secondsToBlocks(8453, LANE1_SCAN_SECONDS)).toBe(3_000n)
+    expect(secondsToBlocks(143, LANE1_SCAN_SECONDS)).toBe(2_000n)
   })
 })
