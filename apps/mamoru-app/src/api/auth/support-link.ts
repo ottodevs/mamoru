@@ -14,7 +14,7 @@ import { constantTimeEqual, sha256 } from './webauthn.ts'
 
 // otto/mamoru#488: support sign-in link. A security key that keeps no resident passkey is invisible to the normal
 // sign-in, which asks the browser for any passkey of this site (allowCredentials: []). /ops issues a one-time link for
-// one account (migrations/d1/XXXX_support_signin_links.sql); this page asks the browser for that account's stored
+// one account (migrations/d1/0035_support_signin_links.sql); this page asks the browser for that account's stored
 // credential id only, and the assertion is verified exactly like a sign-in (owner-assertion.ts).
 //
 // Threat model:
