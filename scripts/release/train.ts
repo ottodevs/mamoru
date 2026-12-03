@@ -1,10 +1,16 @@
 #!/usr/bin/env bun
-// The release train (lib/train.ts, otto/mamoru#515): one release at a time, beta by policy, production only with Otto's GO for the sha.
+// The release train (lib/train.ts, otto/mamoru#515): beta follows main all week; Thursday's freeze picks the candidate;
+// the train ships it to production in Friday's window by the rules, with no GO per version (Otto, 3 Dec 2026).
 // Usage: bun run train                         what the train would do now, and why (dry run)
 //        bun run train --apply                 claims the lease as timer-train-<run> only when it is free, then reads the
 //                                              state, cuts beta or promotes to production, watches it, releases the lease
 //        bun run train go <sha> --note "…" [--soak-hours=H]
-//                                              records Otto's GO for one sha (only when he gave it; say where in the note)
+//                                              records Otto's GO for a step a rule cannot decide (contracts, Worker
+//                                              config, needs-go); it never moves the release out of Friday's window
+//        bun run train freeze <sha> --note "…"   Thursday: the sha beta runs becomes Friday's candidate; beta holds it
+//        bun run train freeze --cancel --note "…" drops the candidate (nothing ships this week; beta follows main again)
+//        bun run train object <pr> --note "…"    a piece of beta failed or regressed: it stops the candidate until it
+//                                              is reverted and the objection withdrawn (`--withdraw --note "…"`)
 // ops/systemd/mamoru-release-tick.* runs --apply every 10 minutes on the release machine.
 import { $ } from 'bun'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -15,7 +21,7 @@ import { nextTag } from './lib/gate.ts'
 import { closedFromApi, TREE_CLOSED_VAR } from './lib/queue.ts'
 import { appendReleaseLog, readReleaseLog } from './lib/release-log.ts'
 import { smokeTest } from './lib/smoke.ts'
-import { decide, prodSha, type Batch, type GoRecord, type TrainInput } from './lib/train.ts'
+import { decide, prodSha, windowText, PROD_WINDOW, type Batch, type FreezeRecord, type GoRecord, type Objection, type TrainInput } from './lib/train.ts'
 import { errorsHealthy, tokenFromWranglerOutput, workerCounts } from './lib/worker-errors.ts'
 import { currentVersionId, rollback } from './lib/wrangler.ts'
 import { REFUSED_BEFORE_DEPLOY } from './lib/gate.ts'
@@ -25,6 +31,8 @@ const root = join(import.meta.dir, '../..')
 const appDir = join(root, 'apps/mamoru-app')
 const state = process.env.MAMORU_TRAIN_STATE ?? `${homedir()}/.local/state/mamoru-app`
 const goLog = join(state, 'go.jsonl')
+const freezeLog = join(state, 'freeze.jsonl')
+const objectionLog = join(state, 'objections.jsonl')
 // Written before a production deploy, removed only when its watch ended (passed, or failed and was handled). Left behind
 // by a run that stopped in between (killed, rebooted, a throw), it stops the train until a person looks.
 const watchMarker = join(state, 'train-watch.json')
@@ -70,6 +78,48 @@ if (argv[0] === 'go') {
   appendFileSync(goLog, `${JSON.stringify(go)}\n`)
   note83(`GO recorded for ${short(sha)}${soak ? ` (soak ${soak} h)` : ''}: ${note}`)
   console.log(`GO recorded for ${short(sha)}`)
+  process.exit(0)
+}
+
+const noteOf = () => {
+  const i = argv.indexOf('--note')
+  return i >= 0 ? (argv[i + 1] ?? '').trim() : ''
+}
+const append = (file: string, rec: object) => {
+  mkdirSync(state, { recursive: true })
+  appendFileSync(file, `${JSON.stringify(rec)}\n`)
+}
+
+if (argv[0] === 'freeze') {
+  const note = noteOf()
+  if (note.length < 10 || /\n/.test(note)) throw new Error('usage: train freeze <full sha of what beta runs> --note "<who froze it, what was reverted>" | train freeze --cancel --note "<why>"')
+  if (argv.includes('--cancel')) {
+    append(freezeLog, { sha: '', at: new Date().toISOString(), note, cancel: true } satisfies FreezeRecord)
+    note83(`freeze cancelled: ${note}. No candidate this week; beta follows main again.`)
+    console.log('freeze cancelled')
+    process.exit(0)
+  }
+  const sha = argv[1] ?? ''
+  if (!SHA.test(sha)) throw new Error('train freeze needs the full 40-character sha')
+  // The candidate is what beta runs, nothing else: deploy:prod only ships the tip of beta.
+  await fetchRefs(root, 'main', 'beta')
+  const beta = await revParse(root, 'origin/beta')
+  if (sha !== beta) throw new Error(`beta runs ${short(beta)}, not ${short(sha)}: revert on main and cut beta first, then freeze what beta runs`)
+  append(freezeLog, { sha, at: new Date().toISOString(), note } satisfies FreezeRecord)
+  note83(`frozen: candidate ${short(sha)} (${note}). Beta holds it; it ships in ${windowText(PROD_WINDOW)} if nothing is objected. Merges after this wait for next week unless frozen again.`)
+  console.log(`frozen ${short(sha)}`)
+  process.exit(0)
+}
+
+if (argv[0] === 'object') {
+  const pr = Number(argv[1])
+  const note = noteOf()
+  if (!Number.isInteger(pr) || pr <= 0 || note.length < 10 || /\n/.test(note))
+    throw new Error('usage: train object <pr number> --note "<what fails, where, who saw it>" [--withdraw]')
+  const withdrawn = argv.includes('--withdraw')
+  append(objectionLog, { pr, at: new Date().toISOString(), note, ...(withdrawn ? { withdrawn: true } : {}) } satisfies Objection)
+  note83(withdrawn ? `objection to #${pr} withdrawn: ${note}` : `objection to #${pr}: ${note}. It stops the candidate until it is reverted and withdrawn.`)
+  console.log(withdrawn ? `withdrawn #${pr}` : `objected #${pr}`)
   process.exit(0)
 }
 
@@ -144,6 +194,8 @@ async function tick(): Promise<number> {
     ship: prod ? await batch(prod, beta) : { files: [], prs: [], unmapped: [] },
     next: await batch(beta, main),
     gos: readJsonl<GoRecord>(goLog),
+    freezes: readJsonl<FreezeRecord>(freezeLog),
+    objections: readJsonl<Objection>(objectionLog),
     mainCiGreen: main === beta ? true : ciGreen(main),
     live: { prod: await currentVersionId(appDir, ''), beta: await currentVersionId(appDir, 'beta') },
     ...(existsSync(watchMarker) ? { pendingWatch: JSON.parse(readFileSync(watchMarker, 'utf8')) as { sha: string; at: string } } : {}),
@@ -156,12 +208,6 @@ async function tick(): Promise<number> {
     return 0
   }
   if (!apply || action.kind === 'wait') return 0
-
-  if (action.kind === 'ready') {
-    // Production only with Otto's GO for this sha: the train says it is ready, once, and deploys nothing.
-    askOnce(`ready ${action.sha}`, action.reason)
-    return 0
-  }
 
   if (action.kind === 'coordinator') {
     askOnce(`${beta} ${main} ${action.reason}`, `needs a coordinator: ${action.reason}`)
@@ -204,7 +250,7 @@ async function promote(action: Extract<ReturnType<typeof decide>, { kind: 'promo
 
   mkdirSync(state, { recursive: true })
   writeFileSync(watchMarker, JSON.stringify({ sha: action.sha, at: new Date().toISOString() }))
-  const args = [action.sha, `--min-soak-hours=${action.minSoakHours}`, '--auto-rollback', `--decided-by=${action.reason}`, ...(action.hotfix ? [`--hotfix=${action.hotfix}`] : [])]
+  const args = [action.sha, `--min-soak-hours=${action.minSoakHours}`, '--auto-rollback', `--decided-by=${action.reason}`]
   const deployed0 = run(['bun', 'scripts/release/deploy-prod.ts', ...args])
   if (deployed0 !== 0) {
     // Exit 3 is deploy-prod's own word that it refused before `wrangler deploy` started (a refusal, a flaky check, a
