@@ -176,27 +176,28 @@ merge order:
 
 - **Order:** priority label (`hotfix` > `p0` > `p1` > `p2`, the default > `p3`), then the oldest APTO, then the lowest
   number. Reordering is a label on GitHub; a hotfix goes to the front. A push after the APTO takes a pull request out
-  until `review:pr` runs again on the new head.
-- **Tiers** (`scripts/release/lib/risk-tier.ts`), by the riskiest file: T1 prose (Markdown in `docs/`, `specs/`,
-  `evidence/`, no AGENTS, CLAUDE, GEMINI or SKILL file) and operator unit tests; T2 the read-only files of the app API
-  (stats, pools, APY source, ENS, the account read routes that move nothing) and their tests; T3 everything else, and
-  any path no rule names. A test holds every T2 file to its imports: one that starts importing signing, passkeys,
-  sessions, onboarding, the account store or a ledger writer fails CI.
-- **AUTO:** T1 or T2, deploy notes exactly `None`, not a draft, no `WIP` title, no `hold` label, the APTO posted by the
+  until `review:pr` runs again on the new head. Labels only order: every session acts as the same GitHub account, so a
+  label never lets anything through.
+- **Tiers** (`scripts/release/lib/risk-tier.ts`): T1 is prose (Markdown in `docs/`, `specs/`, `evidence/`, no AGENTS,
+  CLAUDE, GEMINI or SKILL file) and operator unit tests; T3 is everything else, and any path no rule names. A read-only
+  tier for the app API was tried and dropped: a route file gets the Worker's bindings and secrets whatever it imports,
+  ENS and pool answers can feed what a user signs, and it would have covered none of the last 120 pull requests.
+- **AUTO:** T1, deploy notes exactly `None`, not a draft, no `WIP` title, no `hold` label, the APTO posted by the
   repository owner on the full head sha. `bun run queue --apply` claims the lease under a per-run name
-  (`timer-automerge-…`) only when it is free, merges those from the front of the queue through `scripts/merge-pr.sh`
-  (rebase, overlap check, signatures, e2e rule, CI), at most 8 in 24 hours, and releases it. Each one is read again right
-  before its merge and once more right before main is pushed, so a `hold` label, a push or a closed queue stops it.
+  (`timer-automerge-…`) only when it is free and merges those from the front of the queue through `scripts/merge-pr.sh`
+  (rebase, overlap check, signatures, e2e rule, CI). It stops at a `hotfix` or `p0` that waits for a coordinator, so
+  nothing lands on main under it. At most 8 in 24 hours, counted on GitHub (label `automerged`), so every machine shares
+  the cap. Each pull request is read again right before its merge and once more right before main is pushed, so a
+  `hold` label, a push or a closed queue stops it.
 - **Coordinator:** everything else. The listing names the next one (`next for a coordinator: #N`); the coordinator
   merges in queue order unless the deploy notes order it otherwise.
-- **Closing the queue** (an incident, a release that must go alone): `bun run queue close p0 --reason "<why>"` lets
-  only `hotfix` and `p0` merge on their own; `close none` stops all of them; `bun run queue open` reopens. It is the
-  repository variable `MAMORU_TREE_CLOSED`, so every machine reads the same state, and each change is written on #83.
-  A value it cannot read keeps the queue closed.
+- **Closing the queue** (an incident, a release that must go alone): `bun run queue close --reason "<why>"`; nothing
+  merges on its own and the release train stops. `bun run queue open` reopens it. It is the repository variable
+  `MAMORU_TREE_CLOSED`, so every machine reads the same state, each change is written on #83, and a failed read of the
+  variables stops the run instead of reading as open.
 
-Of the 120 pull requests merged before 3 Dec, 2 were T1 and none T2 alone: 57 asked for an operator redeploy and most
-touch the operator or funds. Widening the tiers is a decision recorded on #83 in `scripts/release/lib/risk-tier.ts`.
-Releases to beta and production are unchanged.
+Of the 120 pull requests merged before 3 Dec, 2 were T1; 57 asked for an operator redeploy. Widening the tiers is a
+decision recorded on #83 in `scripts/release/lib/risk-tier.ts`.
 
 ## Repository settings
 

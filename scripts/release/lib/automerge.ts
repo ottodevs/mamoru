@@ -5,12 +5,12 @@
 //
 // Eligible: open, base main, not a draft, title not WIP, no `hold` label, the latest `bun run review:pr` verdict is
 // APTO on the current head and was posted by the repository owner, its deploy notes say "None", and every file it
-// changes is T1 or T2 (lib/risk-tier.ts). merge-pr.sh still does the rest: rebase, overlap check, signatures, the e2e rule
+// changes is T1 (lib/risk-tier.ts). merge-pr.sh still does the rest: rebase, overlap check, signatures, the e2e rule
 // and CI on the rebased sha.
 import { tierOf } from './risk-tier.ts'
 import { closedReason, type Closed } from './queue.ts'
 
-/** Files a pull request changes that are T3 (lib/risk-tier.ts): one line each, empty when every file is T1 or T2. A
+/** Files a pull request changes that are T3 (lib/risk-tier.ts): one line each, empty when every file is T1. A
  * rename is passed as both its old and new path. */
 export function coordinatorReasons(files: string[]): string[] {
   return files.filter((f) => tierOf(f) === 3).map((f) => `needs a coordinator: ${f}`)
@@ -53,7 +53,7 @@ export type Pr = {
 /** Why this pull request cannot merge without a coordinator; empty when it can. `closed` is the queue's state. */
 export function blockers(pr: Pr, owner: string, closed?: Closed): string[] {
   const out: string[] = []
-  const shut = closedReason(closed, pr.labels)
+  const shut = closedReason(closed)
   if (shut) out.push(shut)
   if (pr.state !== 'OPEN') out.push(`state ${pr.state}`)
   if (pr.baseRefName !== 'main') out.push(`targets ${pr.baseRefName}, not main`)

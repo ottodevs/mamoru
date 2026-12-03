@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { capLeft, closedReason, order, parseClosed, priorityOf } from './queue.ts'
+import { capLeft, closedFromVariables, closedReason, order, priorityOf, takeable } from './queue.ts'
 
 describe('priorityOf', () => {
   it('p2 without a priority label; the highest wins; case-insensitive', () => {
@@ -31,25 +31,24 @@ describe('order', () => {
 })
 
 describe('closed queue', () => {
-  it('missing or empty is open', () => {
-    expect(parseClosed(undefined)).toBeUndefined()
-    expect(parseClosed('  \n')).toBeUndefined()
+  it('open without the variable; closed with it, whatever its value', () => {
+    expect(closedFromVariables([])).toBeUndefined()
+    expect(closedFromVariables([{ name: 'OTHER', value: 'x' }])).toBeUndefined()
+    expect(closedFromVariables([{ name: 'MAMORU_TREE_CLOSED', value: ' withdrawals answer 500\n' }])).toEqual({ reason: 'withdrawals answer 500' })
+    expect(closedFromVariables([{ name: 'MAMORU_TREE_CLOSED', value: '' }])).toEqual({ reason: '(no reason given)' })
   })
-  it('lets through the priorities at or above the one named', () => {
-    const c = parseClosed('p0: withdrawals answer 500 on prod\n')!
-    expect(c).toEqual({ allow: 'p0', reason: 'withdrawals answer 500 on prod' })
-    expect(closedReason(c, ['hotfix'])).toBeUndefined()
-    expect(closedReason(c, ['p0'])).toBeUndefined()
-    expect(closedReason(c, ['p1'])).toBe('queue closed below p0: withdrawals answer 500 on prod')
-    expect(closedReason(c, [])).toContain('queue closed')
+  it('closed means closed: no label lets anything through', () => {
+    expect(closedReason({ reason: 'incident' })).toBe('queue closed: incident')
+    expect(closedReason(undefined)).toBeUndefined()
   })
-  it('none closes everything, hotfix included', () => {
-    expect(closedReason(parseClosed('none: chain halted')!, ['hotfix'])).toBe('queue closed: chain halted')
-  })
-  it('an unreadable value closes everything', () => {
-    const c = parseClosed('closed because reasons')!
-    expect(c.allow).toBe('none')
-    expect(closedReason(c, ['hotfix'])).toContain('unreadable')
+})
+
+describe('takeable', () => {
+  const e = (number: number, labels: string[], auto: boolean) => ({ number, labels, auto })
+  it('takes the automatic ones in order, past ordinary waiting ones, and stops at a waiting hotfix or p0', () => {
+    const q = [e(1, ['hotfix'], true), e(2, ['p1'], false), e(3, [], true), e(4, ['p0'], false), e(5, [], true)]
+    expect(takeable(q, (x) => x.auto).map((x) => x.number)).toEqual([1, 3])
+    expect(takeable([e(6, ['hotfix'], false), e(7, [], true)], (x) => x.auto)).toEqual([])
   })
 })
 

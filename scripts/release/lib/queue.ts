@@ -4,8 +4,12 @@
 //
 //   hotfix > p0 > p1 > p2 (no label) > p3, then the oldest APTO first, then the lowest number.
 //
-// The queue can be closed (a repository variable, not a file on one machine): nothing below the priority it names
-// merges on its own until it is opened again. Modelled on bors `treeclosed=<p>` and Prow Tide's blocker label.
+// Labels only order. They never let anything through: every session acts as the same GitHub account, so who put a
+// label cannot be told apart. A hotfix or p0 that waits for a coordinator stops automerge behind it, so nothing lands on
+// main under a fix that is waiting.
+//
+// The queue can be closed (a repository variable, the same on every machine, like bors `treeclosed` or Prow Tide's
+// blocker label): nothing merges on its own and the release train stops until it is opened again.
 
 export const PRIORITIES = ['hotfix', 'p0', 'p1', 'p2', 'p3'] as const
 export type Priority = (typeof PRIORITIES)[number]
@@ -27,27 +31,24 @@ export function order<T extends Queued>(entries: readonly T[]): T[] {
   )
 }
 
-/** The repository variable that closes the queue. Its value: `<lowest priority still allowed>: <reason>`. */
+/** The repository variable that closes the queue. Its value is the reason, in words. */
 export const TREE_CLOSED_VAR = 'MAMORU_TREE_CLOSED'
-export type Closed = { allow: Priority | 'none'; reason: string }
+export type Closed = { reason: string }
 
-/** Reads the variable's value. Empty or missing is open. A value that cannot be read closes everything: a typo must not
- * open a queue someone meant to close. */
-export function parseClosed(value: string | undefined): Closed | undefined {
-  const v = (value ?? '').trim()
-  if (v === '') return undefined
-  const m = /^(hotfix|p0|p1|p2|p3|none)\s*:\s*(\S[^]*)$/i.exec(v)
-  if (!m) return { allow: 'none', reason: `unreadable ${TREE_CLOSED_VAR} value '${v.slice(0, 80)}': closed to everything` }
-  return { allow: m[1]!.toLowerCase() as Priority | 'none', reason: m[2]!.trim() }
+/** The variables of the repository as `gh variable list --json name,value` gives them: closed when the variable is there
+ * with any value. A blank value still closes it: someone set it. */
+export function closedFromVariables(vars: readonly { name: string; value: string }[]): Closed | undefined {
+  const v = vars.find((x) => x.name === TREE_CLOSED_VAR)
+  if (!v) return undefined
+  return { reason: v.value.trim() || '(no reason given)' }
 }
 
-/** Why a pull request may not merge on its own while the queue is closed; undefined when it may. */
-export function closedReason(closed: Closed | undefined, labels: readonly string[]): string | undefined {
-  if (!closed) return undefined
-  const p = priorityOf(labels)
-  if (closed.allow !== 'none' && PRIORITIES.indexOf(p) <= PRIORITIES.indexOf(closed.allow)) return undefined
-  return `queue closed${closed.allow === 'none' ? '' : ` below ${closed.allow}`}: ${closed.reason}`
+export function closedReason(closed: Closed | undefined): string | undefined {
+  return closed ? `queue closed: ${closed.reason}` : undefined
 }
+
+/** Priorities that stop automerge behind them while they wait for a coordinator. */
+export const URGENT: readonly Priority[] = ['hotfix', 'p0']
 
 /** At most this many automatic merges in any 24 hours; a coordinator's merges do not count. */
 export const DAILY_CAP = 8
@@ -56,4 +57,15 @@ export const DAILY_CAP = 8
 export function capLeft(mergedAt: readonly string[], now: Date, cap = DAILY_CAP): number {
   const since = now.getTime() - 24 * 3_600_000
   return Math.max(0, cap - mergedAt.filter((t) => Date.parse(t) > since).length)
+}
+
+/** The entries automerge may take, in queue order: the ones `auto` accepts, up to the first hotfix or p0 that needs a
+ * coordinator (it goes first, and nothing should land on main under it while it waits). */
+export function takeable<T extends Queued>(queue: readonly T[], auto: (e: T) => boolean): T[] {
+  const out: T[] = []
+  for (const e of queue) {
+    if (auto(e)) out.push(e)
+    else if (URGENT.includes(priorityOf(e.labels))) break
+  }
+  return out
 }
