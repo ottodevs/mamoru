@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ChainTail, TailError, chainTailFromEnv, covers, fileTailStore, filtersOf, hyperRpcTransport, matches, receiptsAgree, type Header, type SavedTail, type TailStore, type TailTransport } from '../src/chain-tail.ts'
+import { ChainTail, TAIL_WINDOW_SECONDS, TailError, chainTailFromEnv, covers, fileTailStore, filtersOf, hyperRpcTransport, matches, receiptsAgree, tailWindowBlocks, type Header, type SavedTail, type TailStore, type TailTransport } from '../src/chain-tail.ts'
 import type { RpcLog, Selection } from '../src/hypersync.ts'
 import { RpcMetrics } from '../src/metrics.ts'
 import { startRpcProxy } from '../src/rpc-proxy.ts'
@@ -560,6 +560,18 @@ describe('HyperRPC transport', () => {
     expect(chainTailFromEnv(143, null, {}, { MAMORU_CHAIN_TAIL: 'on', ENVIO_HYPERRPC_TOKEN: 'y' })?.periodMs).toBe(6_000)
     expect(chainTailFromEnv(1, null, {}, { MAMORU_CHAIN_TAIL: 'on', ENVIO_HYPERRPC_TOKEN: 'y' })).toBeNull()
     expect(chainTailFromEnv(8453, null, {}, { MAMORU_CHAIN_TAIL: 'bogus', ENVIO_HYPERRPC_TOKEN: 'y' })).toBeNull()
+  })
+
+  test('otto/mamoru#461: the window is four hours of the chain (Base 200 ms, Monad 300 ms); the env override stays in blocks', () => {
+    expect(TAIL_WINDOW_SECONDS).toBe(14_400)
+    expect(tailWindowBlocks(8453)).toBe(72_000n)
+    expect(tailWindowBlocks(143)).toBe(48_000n)
+    expect(tailWindowBlocks(31_337)).toBe(7_200n)
+    const env = { MAMORU_CHAIN_TAIL: 'shadow', ENVIO_HYPERRPC_TOKEN: 'y' }
+    expect(chainTailFromEnv(8453, null, {}, env)?.windowBlocks).toBe(72_000n)
+    expect(chainTailFromEnv(143, null, {}, env)?.windowBlocks).toBe(48_000n)
+    expect(chainTailFromEnv(8453, null, {}, { ...env, MAMORU_CHAIN_TAIL_WINDOW_BLOCKS: '7200' })?.windowBlocks).toBe(7_200n)
+    expect(chainTailFromEnv(8453, null, {}, { ...env, MAMORU_CHAIN_TAIL_WINDOW_BLOCKS: '10' })?.windowBlocks).toBe(72_000n)
   })
 })
 

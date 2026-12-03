@@ -28,7 +28,7 @@ import type { Component } from './metrics.ts'
 /** Loops that only display or account: they may read the head and the safe/finalized tags from the longer window. */
 export const CLOCK_TOLERANT: ReadonlySet<Component> = new Set<Component>(['snapshot', 'usage', 'deposits'])
 
-/** How long one head read serves the tolerant loops (a few blocks: 2 on Base, 10 on Monad). */
+/** How long one head read serves the tolerant loops (a time: 20 Base blocks at 200 ms, 13 Monad blocks at 300 ms). */
 export const CLOCK_MS = 4_000
 /** How long one read of the safe or finalized tag serves the tolerant loops. */
 export const TAG_CLOCK_MS = 60_000
