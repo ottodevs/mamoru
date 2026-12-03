@@ -1747,7 +1747,11 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   const otherChains = useOtherChains(otherKey)
   const bridgeOut = useBridgeOut(otherKey)
   const route = bridgeOut.data?.route ?? null
-  const elsewhere = !!otherKey && ((otherChains.data === undefined && !otherChains.isError) || fundsElsewhere(otherChains.data).length > 0 || (route !== null && ['sending', 'deposited', 'unconfirmed', 'expired'].includes(route.state)))
+  // Fail closed: a read not answered yet or failed is not "nothing there". The move from Ethereum answers 404 where the
+  // operator has no Ethereum route at all, which is the one failure that means none.
+  const otherUnknown = otherChains.data === undefined
+  const bridgeUnknown = bridgeOut.data === undefined && !(bridgeOut.error instanceof ApiRequestError && bridgeOut.error.status === 404)
+  const elsewhere = !!otherKey && (otherUnknown || bridgeUnknown || fundsElsewhere(otherChains.data).length > 0 || (route !== null && ['sending', 'deposited', 'unconfirmed', 'expired'].includes(route.state)))
   const empty = depositFirstOn ? emptyAccount({ f, live: !liveDown && !past, price, otherChainsUsdc, ops: ops.isSuccess ? opList : null, elsewhere }) : null
   // Zero on the poll but the history not read yet: the loading look, never a flash of 0.00 before the deposit card.
   const emptyPending = depositFirstOn && !!f && !hasMoney(f) && !ops.isSuccess
@@ -1859,22 +1863,6 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
     </div>
   )
   const frameNotes: ReactNode[] = [
-    ...(example
-      ? [
-          note(
-            'example',
-            <ExampleNotice
-              addOff={actionsOff.addOff}
-              onAdd={() => {
-                setExampleAsked(false)
-                addMoney()
-              }}
-              onExit={() => setExampleAsked(false)}
-            />,
-            'example-note',
-          ),
-        ]
-      : []),
     ...(noReading ? [note('no-reading', noReading)] : []),
     ...(readingNotes ? [note('reading', readingNotes)] : []),
     ...(capNotes ? [note('cap', capNotes)] : []),
@@ -1916,6 +1904,23 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
       ),
     ),
   ]
+  // The example's notice, first in the frame and the one live control while the example shows (see `inert` below).
+  const exampleNote = example ? (
+    <div className="wc-notes frame-notes" data-testid="example-frame">
+      {note(
+        'example',
+        <ExampleNotice
+          addOff={actionsOff.addOff}
+          onAdd={() => {
+            setExampleAsked(false)
+            addMoney()
+          }}
+          onExit={() => setExampleAsked(false)}
+        />,
+        'example-note',
+      )}
+    </div>
+  ) : null
   const frame = (
     <>
       <WrongNetwork accountKey={accountKey} startPending={canStart || oneOpen} />
@@ -1936,10 +1941,15 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
       <title>{tab === 'portfolio' ? 'Mamoru' : `Mamoru · ${tabCopy[tab].title}`}</title>
       <PullToRefresh onRefresh={() => manual.run({ note: false })} />
       <TopNav dots={dots} live={<LiveSync chain={fromChain} updatedAt={funding.dataUpdatedAt} intervalMs={fundingInterval(funding.data, inFlight, FUNDING_IDLE_MS)} fetching={funding.isFetching} down={liveDown} note={manual.note} onRefresh={() => void manual.run()} />} />
-      {signBanner}
-      {startRow}
-      {leaveCard}
-      {frame}
+      {exampleNote}
+      {/* otto/mamoru#521: while the example shows, every notice stays in view but none acts on the real account (no
+          signature, restart or move from the example); leaving it brings them back as they were. */}
+      <div className="frame-wrap" inert={example} data-example={example || undefined}>
+        {signBanner}
+        {startRow}
+        {leaveCard}
+        {frame}
+      </div>
       {head}
       {tab === 'portfolio' ? (
         skeleton && !past ? (
@@ -2028,9 +2038,9 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
             // otto/mamoru#142 review: a renewal that moves to the mix with Monad always goes through its consent and the
             // Monad step, due, expired or paused alike: never a one-tap renewal to it, never one the Worker must refuse.
             f.approval.upgrade && isMultichainTarget(f.approval.upgradePolicy) && !isVaultMove(f.approval) ? (
-              <MonadUpgradeDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && dialog === null} onClose={closeRenewAsk} />
+              <MonadUpgradeDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && dialog === null && !example} onClose={closeRenewAsk} />
             ) : (
-              <RenewDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && dialog === null} onClose={closeRenewAsk} />
+              <RenewDialog onDone={markSigned} key={approvalRowKey(f.approval)} accountKey={accountKey} approval={f.approval} open={renewAsked && dialog === null && !example} onClose={closeRenewAsk} />
             )
           ) : null}
         </>

@@ -51,3 +51,7 @@
   .ex-amt { grid-column: 1 / -1; min-width: 0; text-align: left; }
   .ex .tr-main > div + div { margin-top: 28px; }
 }
+
+/* The frame's notices keep their place; with the example open they are inert and read as paused. */
+.frame-wrap { display: contents; }
+.frame-wrap[data-example] > * { opacity: .55; }
