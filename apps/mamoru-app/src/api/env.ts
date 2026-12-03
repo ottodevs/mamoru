@@ -64,10 +64,6 @@ export type Env = {
   MATTERMOST_OPS_CHANNEL_ID?: string
   TELEGRAM_BOT_TOKEN?: string
   TELEGRAM_ALERT_CHAT_ID?: string
-  // Var, optional (otto/mamoru#495): '1' = a new account must prove a second method (recovery file or own wallet) before
-  // it exists, so no deposit address is ever answered for a Safe with one owner. Unset or anything else: onboarding as
-  // before (one owner, the passkey), and the second-method path only when the client asks for it.
-  MAMORU_REQUIRE_SECOND_METHOD?: string
 }
 
 /** The part of the Workers Rate Limiting binding the app uses. */
@@ -97,11 +93,6 @@ export function readSettings(env: Env): AppSettings {
 }
 
 /** Live funds are on only when the var says so and an operator is configured. */
-/** otto/mamoru#495: whether a new account needs a proven second method before it is created. Default off. */
-export function requireSecondMethod(env: Env): boolean {
-  return env.MAMORU_REQUIRE_SECOND_METHOD === '1'
-}
-
 export function liveFunds(env: Env): boolean {
   return env.LIVE_FUNDS === '1' && !!env.OPERATOR_URL
 }

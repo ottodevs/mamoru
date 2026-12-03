@@ -68,7 +68,7 @@ export type RegistrationProof = { token: string; clientDataJSON: string; authent
 export type PossessionProof = { token: string; authenticatorData: string; clientDataJSON: string; signature: string }
 // transports: PublicKeyCredential response getTransports() at create(), stored for /ops (otto/mamoru#489).
 // secondMethod (otto/mamoru#495): the client will prove a second method before the account exists. The answer is then
-// 202 OwnerPending (no address); with MAMORU_REQUIRE_SECOND_METHOD=1 a request without it is 400 ONB_SECOND_METHOD_REQUIRED.
+// 202 OwnerPending (no address); with the /ops flag second_method_required on for this env, a request without it is 400 ONB_SECOND_METHOD_REQUIRED.
 export type OwnerRequest = { passkey: PasskeyOwner; proof: RegistrationProof; possession: PossessionProof; backupOwner?: Hex0x; transports?: string[]; secondMethod?: true }
 export type OwnerPending = { pending: true; expiresAt: string }
 

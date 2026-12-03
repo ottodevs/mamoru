@@ -15,7 +15,7 @@ import { issueChallenge, openChallenge, spendChallenge } from '../auth/challenge
 import { ONBOARDING_PER_IP, allow, ipKey } from '../auth/rate-limit.ts'
 import { checkPossession, checkRegistration } from '../auth/registration.ts'
 import { backupFlagsOf, decodeB64url } from '../auth/webauthn.ts'
-import { requireSecondMethod } from '../env.ts'
+import { secondMethodRequired } from '../ops-flags.ts'
 import { PENDING_TTL_MS, insertPending, pendingByCredential, pendingOfUser, pendingView, secondMethod } from './second-method.ts'
 
 async function jsonBody(c: Context): Promise<Record<string, unknown> | null> {
@@ -81,11 +81,6 @@ onboarding.post('/owner', async (c) => {
     if (waiting.passkey_credential_id === passkey.credentialId) return c.json(pendingView(waiting), 202)
     return apiError(c, 409, 'This session already has an account with another passkey.', 'INTENT_REJECTED_STATE')
   }
-  // otto/mamoru#495: with the flag on, an account with the passkey as its only owner is never created, so no address is
-  // answered for one. Refused before any challenge is spent: the same passkey can still go the second-method way.
-  if (!wantsSecond && requireSecondMethod(c.env)) {
-    return apiError(c, 400, 'Add a second way to sign (a recovery file or your own wallet) before your account is created.', 'ONB_SECOND_METHOD_REQUIRED')
-  }
 
   // Fail-closed (otto/mamoru#130): a host that is neither app.mamoru.lol nor beta.mamoru.lol is refused
   // before anything is written. There is no default env to fall back to, and the origin middleware alone
@@ -94,6 +89,12 @@ onboarding.post('/owner', async (c) => {
   // pass that check against itself).
   const env = envOfHostname(url.hostname)
   if (!env) return notRegistered(c, 'unrecognized host')
+  // otto/mamoru#495: with the /ops flag second_method_required on for this env, an account with the passkey as its only
+  // owner is never created, so no address is answered for one. Refused before any challenge is spent: the same passkey
+  // can still go the second-method way.
+  if (!wantsSecond && (await secondMethodRequired(db, env))) {
+    return apiError(c, 400, 'Add a second way to sign (a recovery file or your own wallet) before your account is created.', 'ONB_SECOND_METHOD_REQUIRED')
+  }
 
   // Anonymous from here: bounded per client IP, and nothing is written before the registration data checks out.
   const secret = c.var.settings.sessionSecret

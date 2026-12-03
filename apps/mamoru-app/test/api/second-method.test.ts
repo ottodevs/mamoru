@@ -1,10 +1,11 @@
 // otto/mamoru#495: a new account proves a second method (recovery file or own wallet) before it exists. Its Safe is
 // created with owners [passkey signer, backup], threshold 1, and no address is answered before the backup is proven.
-// MAMORU_REQUIRE_SECOND_METHOD=1 makes that the only way to create an account; unset, onboarding is as before.
+// The /ops flag second_method_required (D1, scoped by env) makes that the only way to create an account; off, onboarding
+// is as before.
 import { describe, expect, test } from 'bun:test'
 import { getAddress, hexToBigInt } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import type { OwnerPending, OwnerResponse, SecondMethodChallenge, SessionView } from '@mamoru/domain'
+import type { OwnerPending, OwnerResponse, SecondMethodChallenge, SessionView, SignInChallenge } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
 import { accountSetup, counterfactualAddress, type RecoveryKit } from '@mamoru/account/recovery'
 import { liveAccountFromContext } from '@mamoru/account/live'
@@ -13,13 +14,22 @@ import { webAuthnSigner } from '@mamoru/account/safe'
 import { accountOwners, counterfactualAccount, passkeySigner, saltNonceOf } from '../../src/api/onboarding/account.ts'
 import { accountContext } from '../../src/api/accounts/operator.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
-import { harness, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
+import { harness, PASSKEY_A, PASSKEY_B, possessionProof, register, registrationProof, sessionCookie } from './helpers.ts'
 
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 const BACKUP = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
 const OTHER = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d')
-const ON = { MAMORU_REQUIRE_SECOND_METHOD: '1' }
 type H = ReturnType<typeof harness>
+/** A flip of second_method_required as /ops writes it: `scope` null = carry the previous one (none = everyone). */
+function flag(h: H, enabled: boolean, scope: string | null = null) {
+  h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('second_method_required', ?, 'test', 'test', '2026-09-26T00:00:00Z', ?)").run(enabled ? 1 : 0, scope)
+}
+/** A harness with the flag on for everyone. */
+function on(now?: () => Date): H {
+  const h = harness(now)
+  flag(h, true, '*')
+  return h
+}
 const code = async (r: Response) => ((await r.json()) as { code?: string }).code
 
 const count = (h: H, table: string) => (h.db.raw.query(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n
@@ -43,7 +53,7 @@ async function prove(h: H, cookie: string, signer = BACKUP, kind = 'recovery-fil
 
 describe('second method before the account exists (#495)', () => {
   test('with the flag on, an account with the passkey as its only owner is refused, and nothing is written', async () => {
-    const h = harness(undefined, { env: ON })
+    const h = on()
     const res = await register(h, PASSKEY_A)
     expect(res.status).toBe(400)
     expect(await code(res)).toBe('ONB_SECOND_METHOD_REQUIRED')
@@ -55,9 +65,9 @@ describe('second method before the account exists (#495)', () => {
     expect(count(h, 'auth_challenge_used')).toBe(0)
   })
 
-  for (const env of [ON, {}]) {
-    test(`flag ${env === ON ? 'on' : 'off'}: passkey, then backup; the address exists only once the backup is proven, owners [passkey, backup]`, async () => {
-      const h = harness(undefined, { env })
+  for (const flagOn of [true, false]) {
+    test(`flag ${flagOn ? 'on' : 'off'}: passkey, then backup; the address exists only once the backup is proven, owners [passkey, backup]`, async () => {
+      const h = flagOn ? on() : harness()
       const first = await pending(h)
       expect(first.status).toBe(202)
       const body = (await first.json()) as OwnerPending & { address?: string }
@@ -102,7 +112,7 @@ describe('second method before the account exists (#495)', () => {
   }
 
   test('the operator, a remote and a V4 owner state derive from the same ordered owners', async () => {
-    const h = harness(undefined, { env: ON })
+    const h = on()
     const cookie = sessionCookie(await pending(h))
     const owner = (await (await prove(h, cookie)).res.json()) as OwnerResponse
     const row = rowOf(h, owner.accountKey)
@@ -135,8 +145,8 @@ describe('second method before the account exists (#495)', () => {
     const owner = (await res.json()) as OwnerResponse
     const cookie = sessionCookie(res)
     expect(owner.owners).toEqual([SIGNER])
-    // Same database, flag now on (the harness reads this env object on every request).
-    before.env.MAMORU_REQUIRE_SECOND_METHOD = '1'
+    // Same database, flag now on.
+    flag(before, true, '*')
     const view = (await (await before.request('/api/session', { cookie })).json()) as SessionView & { address?: string }
     expect(view.accountKey).toBe(owner.accountKey)
     expect(view.address).toBe(owner.address)
@@ -145,7 +155,7 @@ describe('second method before the account exists (#495)', () => {
   })
 
   test('refusals: another key signs, the token is replayed, the backup is the signer, no session, another passkey', async () => {
-    const h = harness(undefined, { env: ON })
+    const h = on()
     const cookie = sessionCookie(await pending(h))
 
     // Signed by another key than the one named.
@@ -185,22 +195,45 @@ describe('second method before the account exists (#495)', () => {
   })
 
   test('a credential id waiting in one session cannot be registered from another', async () => {
-    const h = harness(undefined, { env: ON })
+    const h = on()
     expect((await pending(h)).status).toBe(202)
     const again = await pending(h)
     expect(again.status).toBe(400)
     expect(await code(again)).toBe('ONB_PASSKEY_REFUSED')
-    // Nor as a one-owner account with the flag off (the harness reads this env object on every request).
-    delete h.env.MAMORU_REQUIRE_SECOND_METHOD
+    // Nor as a one-owner account with the flag off.
+    flag(h, false)
     const res = await register(h, PASSKEY_A)
     expect(res.status).toBe(400)
     expect(await code(res)).toBe('ONB_PASSKEY_REFUSED')
     expect(count(h, 'accounts')).toBe(0)
   })
 
+  test('scoped by env: beta alone requires it, prod onboards as before; off again means off', async () => {
+    const h = harness()
+    flag(h, true, 'beta')
+    const BETA = 'https://beta.mamoru.lol'
+    const site = { rpId: 'beta.mamoru.lol', origin: BETA }
+    const postBeta = (path: string, body: unknown) => h.app.request(`${BETA}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', origin: BETA }, body: JSON.stringify(body) }, h.env)
+    const registerOnBeta = async () => {
+      const proof = registrationProof(PASSKEY_A, (await (await postBeta('/api/onboarding/challenge', {})).json()) as SignInChallenge, site)
+      const possession = await possessionProof(PASSKEY_A, (await (await postBeta('/api/onboarding/possession-challenge', {})).json()) as SignInChallenge, site)
+      return postBeta('/api/onboarding/owner', { passkey: PASSKEY_A, proof, possession })
+    }
+    const refused = await registerOnBeta()
+    expect(refused.status).toBe(400)
+    expect(await code(refused)).toBe('ONB_SECOND_METHOD_REQUIRED')
+    // prod is outside the scope: one owner, as today.
+    const prod = await register(h, PASSKEY_B)
+    expect(prod.status).toBe(201)
+    expect(((await prod.json()) as OwnerResponse).owners).toEqual([SIGNER])
+    // Turned off (the scope carries, the flag is off): beta onboards as before too.
+    flag(h, false)
+    expect((await registerOnBeta()).status).toBe(201)
+  })
+
   test('a pending passkey expires after 24 hours', async () => {
     let now = new Date('2026-09-26T18:00:00Z')
-    const h = harness(() => now, { env: ON })
+    const h = on(() => now)
     const cookie = sessionCookie(await pending(h))
     now = new Date('2026-09-27T18:00:01Z')
     const res = await challenge(h, cookie)
@@ -211,7 +244,7 @@ describe('second method before the account exists (#495)', () => {
   })
 
   test('a recovery file and a wallet name the same Safe for the same backup; the backup is checksummed', async () => {
-    const h = harness(undefined, { env: ON })
+    const h = on()
     const cookie = sessionCookie(await pending(h))
     const a = (await (await challenge(h, cookie, BACKUP.address.toLowerCase(), 'wallet')).json()) as SecondMethodChallenge
     const b = (await (await challenge(h, cookie, BACKUP.address, 'recovery-file')).json()) as SecondMethodChallenge

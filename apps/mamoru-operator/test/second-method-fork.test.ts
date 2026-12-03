@@ -82,7 +82,8 @@ describe.skipIf(!RUN)('a new account created with two owners on a Base fork (#49
     'the Worker’s address is the factory’s; owners [passkey, backup], threshold 1; either owner moves the Safe alone',
     async () => {
       // 1. Onboarding with the flag on: passkey (202, no address), then the backup's proof (201, the address).
-      const h = harness(() => new Date(), { env: { MAMORU_REQUIRE_SECOND_METHOD: '1' } })
+      const h = harness(() => new Date())
+      h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('second_method_required', 1, 'test', 'test', '2026-12-03T00:00:00Z', '*')").run()
       const first = await register(h, PASSKEY_A, { body: (b) => ({ ...b, secondMethod: true }) })
       expect(first.status).toBe(202)
       const cookie = sessionCookie(first)
