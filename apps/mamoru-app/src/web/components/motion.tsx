@@ -99,9 +99,21 @@ export function Fig({ text }: { text: string }) {
 
 /**
  * otto/mamoru#517 (prototype v26e): a sentence whose amounts (lib/mask.ts `AMOUNT`) are figures, so masked they keep their
- * width too.
+ * width too. `amount`: the money figure the sentence was built with, masked as a figure whatever its format (a whole
+ * number has no decimal part for `AMOUNT` to find).
  */
-export function MaskText({ text }: { text: string }) {
+export function MaskText({ text, amount }: { text: string; amount?: string }) {
+  if (amount) {
+    const at = text.indexOf(amount)
+    if (at >= 0)
+      return (
+        <>
+          {text.slice(0, at)}
+          <Fig text={amount} />
+          <MaskText text={text.slice(at + amount.length)} />
+        </>
+      )
+  }
   const parts: ReactNode[] = []
   let last = 0
   for (const m of text.matchAll(AMOUNT)) {

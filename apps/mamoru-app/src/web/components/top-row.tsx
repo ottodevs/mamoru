@@ -196,7 +196,7 @@ export function BreakdownCard({ p, deposited, onClose }: { p: PeriodView; deposi
         </tbody>
       </table>
       <div className="tr-foot">
-        <MaskText text={topRowCopy.foot(num(deposited))} />
+        <MaskText text={topRowCopy.foot(num(deposited))} amount={num(deposited)} />
       </div>
     </div>
   )

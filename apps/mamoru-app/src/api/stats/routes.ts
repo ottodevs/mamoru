@@ -83,7 +83,10 @@ export async function storeStatsView(db: Db, view: StatsView, builtMs: number): 
       console.log('stats: stored view not read, not replaced')
       return
     }
-    const last = lastPublished(before?.last, before?.snapshots, view.last, view.snapshots)
+    // Review r6: only a row of this build's shape is carried. Another build may publish what this one withholds on purpose
+    // (an APR from incomplete days): neither its figures nor its `last` become this build's "last confirmed" value.
+    const same = (before as { shape?: string } | null)?.shape === STATS_VIEW_SHAPE
+    const last = lastPublished(same ? before?.last : undefined, same ? before?.snapshots : undefined, view.last, view.snapshots)
     const json = JSON.stringify({ ...view, last, shape: STATS_VIEW_SHAPE })
     await db
       .prepare('INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms WHERE excluded.built_ms > stats_view.built_ms AND stats_view.built_ms = ?')
