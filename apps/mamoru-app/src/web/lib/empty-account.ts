@@ -21,7 +21,7 @@ export type EmptyInputs = {
   live: boolean
   /** cbBTC price, for the totals. */
   price: bigint | null
-  /** The Monad sleeve's USDC when it is read apart from the money map (ignored with one); null = not known yet. */
+  /** The Monad sleeve's value when it is read apart from the money map (ignored with one); null = not known: not read yet, its last read failed, or it was a chain-only read. */
   otherChainsUsdc: bigint | null
   /** The account's history; null while it loads. */
   ops: readonly OpView[] | null
@@ -43,6 +43,8 @@ export function emptyAccount(i: EmptyInputs): EmptyAccount {
   const { f } = i
   if (!f || !i.live || f.source === 'chain' || i.ops === null || i.elsewhere) return null
   // `complete` stays true for a chain kept at its last value after a failed read (`stale`): zero there is not known.
+  // A vault (or the peer chain) that could not be valued is left out of the total: a balance not known, never a zero.
+  if (f.exposure?.vaultUnavailable || f.exposure?.peerUnavailable) return null
   if (f.money && (!f.money.complete || f.money.chains.some((c) => c.read.stale || c.read.at === null))) return null
   // With the money map the other chains are in its total; without it, the Monad sleeve's read is asked for apart.
   if (!f.money && (i.otherChainsUsdc === null || i.otherChainsUsdc > 0n)) return null
