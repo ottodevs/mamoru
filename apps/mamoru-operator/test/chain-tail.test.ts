@@ -179,6 +179,29 @@ describe('the tail near the head', () => {
     expect(Array.isArray(got) && got.length).toBe(8)
   })
 
+  test('a selection asked for earlier blocks is backfilled; a read cut short covers nothing until every block was read', async () => {
+    const c = chain(1_000n)
+    const src = source(c, { limit: 3 })
+    const { tail } = tailOver(c, { src })
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    for (let n = 1_005n; n <= 1_012n; n++) c.transfer(n, OTHER)
+    c.head = 1_020n
+    await tail.tick()
+    const toOther: Selection = { address: [USDC], topics: [[TRANSFER], [], [pad(OTHER)]] }
+    tail.learn(toOther, 1_001n)
+    c.head = 1_022n
+    // First read of it from 1_021; blocks 1_001 to 1_020 are backfilled over the next ticks, three logs at most per read.
+    await tail.tick()
+    await tail.tick()
+    expect(tail.answer(toOther, 1_001n, 1_022n)).toBe('filter')
+    expect(tail.answer(toOther, 1_015n, 1_022n)).toBe('filter')
+    for (let i = 0; i < 6; i++) await tail.tick()
+    const got = tail.answer(toOther, 1_001n, 1_022n)
+    expect(Array.isArray(got) && got.map((l) => Number(l.blockNumber))).toEqual([1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012])
+    expect(tail.stats().backfills).toBe(1)
+  })
+
   test('a reorg: the block after the cursor names another parent; the tail steps back, drops the orphaned logs and reads the new branch', async () => {
     const c = chain(1_000n)
     const { tail } = tailOver(c)
@@ -383,6 +406,10 @@ describe('receipts', () => {
     expect(await receiptsAgree([l], async () => null, new Set())).toBe('missing')
     expect(await receiptsAgree([l], async () => ({ ...receipt, blockHash: word('b', 1_000n) }), new Set())).toBe('mismatch')
     expect(await receiptsAgree([l], async () => ({ ...receipt, logs: [{ ...l, data: '0x02' }] }), new Set())).toBe('mismatch')
+    // A log the receipt does not hold, in a transaction already checked for another log, is checked on its own.
+    const forged = { ...l, logIndex: '0x5', topics: [TRANSFER, pad(OTHER), pad(SAFE)] }
+    expect(await receiptsAgree([l, forged], async () => receipt, checked)).toBe('mismatch')
+    expect(await receiptsAgree([l], async () => null, checked)).toBe('ok')
   })
 })
 

@@ -400,7 +400,13 @@ export type TailOptions = {
   name?: string
 }
 
-type Learned = { sel: Selection; since: bigint | null; askFrom: bigint; lastAsked: number }
+/**
+ * A selection the tail reads. `readFrom`: the first block a tick read it from (null until one did). When it was asked
+ * for blocks before that which the window holds, those are backfilled from `fillFrom`, `filledTo` being the last block
+ * read so far. `since`: the first block it is covered from, set only once everything from there to the cursor was read.
+ */
+type Learned = { sel: Selection; since: bigint | null; askFrom: bigint; lastAsked: number; readFrom: bigint | null; fillFrom: bigint | null; filledTo: bigint | null }
+const unread = { since: null, readFrom: null, fillFrom: null, filledTo: null }
 type Kept = { hash: string; logs: RpcLog[] }
 
 export class ChainTail {
@@ -487,7 +493,7 @@ export class ChainTail {
       for (const [key, l] of this.learned) if (l.lastAsked < at) [oldest, at] = [key, l.lastAsked]
       if (oldest !== null) this.learned.delete(oldest)
     }
-    this.learned.set(k, { sel, since: null, askFrom: from, lastAsked: now })
+    this.learned.set(k, { sel, askFrom: from, lastAsked: now, ...unread })
   }
 
   /** One tick; a tick already running is joined, not doubled. */
@@ -579,7 +585,7 @@ export class ChainTail {
         this.blocks.set(n, { hash: h.hash, logs: [] })
         for (const s of saved.selections) {
           const sel = { address: s.address, topics: s.topics }
-          this.learned.set(keyOf(sel), { sel, since: n + 1n, askFrom: n + 1n, lastAsked: Math.min(s.lastAsked, now) })
+          this.learned.set(keyOf(sel), { sel, askFrom: n + 1n, lastAsked: Math.min(s.lastAsked, now), since: n + 1n, readFrom: n + 1n, fillFrom: null, filledTo: null })
         }
         this.st.resumed++
         console.log(`[tail] ${this.name}: resumed at block ${n} with ${saved.selections.length} selections`)
@@ -592,7 +598,7 @@ export class ChainTail {
     this.start = head.number + 1n
     this.head = head.number
     this.blocks.set(head.number, { hash: head.hash, logs: [] })
-    for (const l of this.learned.values()) l.since = null
+    for (const l of this.learned.values()) Object.assign(l, unread)
     if (saved && this.st.restarts === 0) for (const s of saved.selections) this.learn({ address: s.address, topics: s.topics }, head.number + 1n)
     this.progressed()
   }
@@ -601,16 +607,21 @@ export class ChainTail {
     return [...this.learned.values()]
   }
 
-  /** Selections first asked for blocks the window holds: their logs there, read once (blocks the tail keeps must agree). */
+  /**
+   * Selections asked for blocks the window holds before the tick that first read them: those blocks, read in steps
+   * (blocks the tail keeps must agree). A selection is covered from `fillFrom` only once every block up to the one
+   * before `readFrom` was read; a read cut short (the source's log limit) keeps what it read and goes on from there.
+   */
   private async backfill(): Promise<void> {
     const c = this.cursor!
-    const start = this.start!
-    const pending = this.active().filter((l) => l.since === null && l.askFrom <= c.n)
+    const pending = this.active().filter((l) => l.since === null && l.fillFrom !== null && l.readFrom !== null)
     if (!pending.length) return
-    const lo = pending.reduce((m, l) => (l.askFrom < m ? l.askFrom : m), c.n)
-    const from = lo < start ? start : lo
-    if (from > c.n || c.n - from + 1n > MAX_READ_BLOCKS) return
-    const r = await this.readSplit(filtersOf(pending.map((l) => l.sel)), from, c.n, [])
+    const from = pending.reduce((m, l) => (l.filledTo! + 1n < m ? l.filledTo! + 1n : m), c.n + 1n)
+    let to = pending.reduce((m, l) => (l.readFrom! - 1n > m ? l.readFrom! - 1n : m), from - 1n)
+    if (to > c.n) to = c.n
+    if (to - from + 1n > MAX_READ_BLOCKS) to = from + MAX_READ_BLOCKS - 1n
+    if (to < from) return
+    const r = await this.readSplit(filtersOf(pending.map((l) => l.sel)), from, to, [])
     for (const l of r.logs) {
       const k = this.blocks.get(BigInt(l.blockNumber))
       if (k && k.hash !== l.blockHash) {
@@ -618,10 +629,27 @@ export class ChainTail {
         return
       }
     }
-    // The cursor moved back meanwhile (it cannot: ticks are serial), or a log above it: not kept.
-    this.keep(r.logs.filter((l) => BigInt(l.blockNumber) <= c.n), new Map(), pending.map((l) => l.sel))
-    for (const l of pending) l.since = l.askFrom < start ? start : l.askFrom
-    this.st.backfills++
+    // Only what was read: [from, r.to].
+    this.keep(r.logs.filter((l) => BigInt(l.blockNumber) >= from && BigInt(l.blockNumber) <= r.to), new Map(), pending.map((l) => l.sel))
+    for (const l of pending) {
+      // `from` is the lowest next block of them all: each one's own next block up to r.to was read.
+      if (r.to > l.filledTo!) l.filledTo = r.to
+      if (l.filledTo! >= l.readFrom! - 1n) {
+        l.since = l.fillFrom
+        this.st.backfills++
+      }
+    }
+  }
+
+  /** The first tick that reads a selection: covered from there, or backfilled first when it was asked for earlier blocks the window holds. */
+  private firstRead(l: Learned, at: bigint): void {
+    l.readFrom = at
+    const start = this.start!
+    const fill = l.askFrom < start ? start : l.askFrom
+    if (fill < at && at - fill <= this.windowBlocks) {
+      l.fillFrom = fill
+      l.filledTo = fill - 1n
+    } else l.since = at
   }
 
   /** Reads `filters` over [from, to] in one batch; past the source's log limit, over the first half (then the rest next tick). */
@@ -676,7 +704,7 @@ export class ChainTail {
       seen.set(b, l.blockHash)
     }
     this.keep(r.logs, headers, all.map((l) => l.sel))
-    for (const l of all) if (l.since === null) l.since = c.n + 1n
+    for (const l of all) if (l.readFrom === null) this.firstRead(l, c.n + 1n)
     this.cursor = { n: to, hash: last.hash }
     this.evict()
     this.progressed()
@@ -747,7 +775,7 @@ export class ChainTail {
     this.cursor = null
     this.start = null
     this.witnessedOnce = false
-    for (const l of this.learned.values()) l.since = null
+    for (const l of this.learned.values()) Object.assign(l, unread)
   }
 
   private async maybeWitness(): Promise<void> {
@@ -900,35 +928,36 @@ export class ChainTail {
   }
 }
 
+/** A log's identity for the receipt check: its transaction, block, position and every field it carries. */
+const receiptKey = (l: RpcLog) => [l.transactionHash, l.blockHash, l.logIndex, l.address, l.topics.join(','), l.data].join('|')
+
 /**
- * Whether every log a tail answer holds is in its transaction's receipt on a keyed provider, in the same block: one
- * receipt per transaction, those already checked skipped (`checked`, txHash|blockHash). `missing`: a receipt the keyed
- * provider does not have yet (then the providers answer the request).
+ * Whether every log a tail answer holds is in its transaction's receipt on a keyed provider, in the same block, with the
+ * same position, address, topics and data. One receipt per transaction with a log not checked yet; `checked` holds each
+ * log already found in its receipt (by every field, so another log of the same transaction is checked on its own).
+ * `missing`: a receipt the keyed provider does not have yet (then the providers answer the request).
  */
 export async function receiptsAgree(logs: readonly RpcLog[], receiptOf: (tx: string) => Promise<any>, checked: Set<string>): Promise<'ok' | 'mismatch' | 'missing'> {
   const byTx = new Map<string, RpcLog[]>()
   for (const l of logs) {
-    const k = `${l.transactionHash}|${l.blockHash}`
-    if (checked.has(k)) continue
-    byTx.set(k, [...(byTx.get(k) ?? []), l])
+    if (checked.has(receiptKey(l))) continue
+    byTx.set(l.transactionHash, [...(byTx.get(l.transactionHash) ?? []), l])
   }
-  for (const [k, ls] of byTx) {
-    const r = await receiptOf(ls[0]!.transactionHash)
+  for (const [tx, ls] of byTx) {
+    const r = await receiptOf(tx)
     if (!r || typeof r !== 'object') return 'missing'
-    if (String(r.blockHash ?? '').toLowerCase() !== ls[0]!.blockHash || !Array.isArray(r.logs)) return 'mismatch'
-    for (const l of ls) {
-      let found = false
-      for (const x of r.logs) {
-        try {
-          const y = logOf({ ...x, removed: false })
-          if (y.logIndex === l.logIndex && y.address === l.address && y.data === l.data && y.topics.join() === l.topics.join()) found = true
-        } catch {}
-        if (found) break
-      }
-      if (!found) return 'mismatch'
+    if (!Array.isArray(r.logs)) return 'mismatch'
+    const theirs = new Set<string>()
+    for (const x of r.logs) {
+      try {
+        theirs.add(receiptKey(logOf({ ...x, transactionHash: x.transactionHash ?? tx, blockHash: x.blockHash ?? r.blockHash, blockNumber: x.blockNumber ?? r.blockNumber, transactionIndex: x.transactionIndex ?? r.transactionIndex, removed: false })))
+      } catch {}
     }
-    checked.add(k)
-    if (checked.size > 4_096) checked.delete(checked.values().next().value as string)
+    for (const l of ls) if (String(r.blockHash ?? '').toLowerCase() !== l.blockHash || !theirs.has(receiptKey(l))) return 'mismatch'
+    for (const l of ls) {
+      checked.add(receiptKey(l))
+      if (checked.size > 4_096) checked.delete(checked.values().next().value as string)
+    }
   }
   return 'ok'
 }
