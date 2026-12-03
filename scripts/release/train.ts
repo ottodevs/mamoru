@@ -142,7 +142,13 @@ async function readObjections(beta: string): Promise<Objection[]> {
   for (const o of open.values()) {
     const v = JSON.parse(gh(['pr', 'view', String(o.pr), '-R', repo, '--json', 'state,mergeCommit'])) as { state: string; mergeCommit: { oid: string } | null }
     let inBeta = false
-    if (v.state === 'MERGED' && v.mergeCommit) inBeta = (await $`git merge-base --is-ancestor ${v.mergeCommit.oid} ${beta}`.cwd(root).quiet().nothrow()).exitCode === 0
+    if (v.state === 'MERGED' && v.mergeCommit) {
+      // 0 = an ancestor, 1 = not one; anything else (an object missing from this clone, a bad sha) is an error, never
+      // "not in beta": the train stops on it.
+      const code = (await $`git merge-base --is-ancestor ${v.mergeCommit.oid} ${beta}`.cwd(root).quiet().nothrow()).exitCode
+      if (code !== 0 && code !== 1) throw new Error(`cannot tell whether objected #${o.pr} (${short(v.mergeCommit.oid)}) is in beta: git merge-base exit ${code}`)
+      inBeta = code === 0
+    }
     out.push({ ...o, inBeta })
   }
   return out
