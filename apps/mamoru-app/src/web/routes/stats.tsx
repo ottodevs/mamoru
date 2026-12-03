@@ -143,7 +143,10 @@ function Hero({ v }: { v: StatsView }) {
   const last = v.last ?? {}
   const dep = v.snapshots.totalDeposits ?? last.totalDeposits
   const depStale = !v.snapshots.totalDeposits && !!last.totalDeposits
-  const work = v.snapshots.moneyWorking ?? last.moneyWorking
+  // Review of d5e7e1a: a share is shown only from a numerator and denominator read together. A retained Money working
+  // is never divided by a Total value from another read (it could show a share that was never true); then it is left out.
+  const workRaw = v.snapshots.moneyWorking ?? last.moneyWorking
+  const work = workRaw && dep && (v.snapshots.moneyWorking && v.snapshots.totalDeposits ? true : workRaw.dataAsOf === dep.dataAsOf) ? workRaw : undefined
   const workStale = depStale || (!v.snapshots.moneyWorking && !!last.moneyWorking)
   if (!dep) return null
   const workAt = work ? [work.dataAsOf, dep.dataAsOf].sort()[0]! : null

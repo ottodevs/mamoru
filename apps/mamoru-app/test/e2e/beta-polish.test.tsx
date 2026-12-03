@@ -147,9 +147,16 @@ describe('/stats APR card (#518)', () => {
     expect(html).toContain('data-testid="stats-deposits-asof">2 Dec, 12:38 UTC')
     expect(html).toContain('data-testid="stats-working-asof">2 Dec, 12:38 UTC')
     expect(text).toContain('Not updated since 2 Dec, 12:38 UTC. This is the last value Mamoru could confirm')
-    // Only Money working withheld: its share still shows, marked; Total value is current.
-    const w = render(<StatsBody v={{ ...fresh, snapshots: { ...rest, totalDeposits }, last: { moneyWorking: { value: moneyWorking!.value, dataAsOf: at } } }} />)
-    expect(w.html).toMatch(/data-testid="stats-working" data-stale="true"/)
+    // Only Money working withheld, Total value from a newer read: a retained numerator is never divided by another
+    // read's denominator (it could show a share that was never true, e.g. 225 %), so Money working is left out.
+    const newer = { value: 1_200, dataAsOf: '2026-12-03T16:00:00.000Z' }
+    const w = render(<StatsBody v={{ ...fresh, snapshots: { ...rest, totalDeposits: newer }, last: { moneyWorking: { value: 2_700, dataAsOf: at } } }} />)
+    expect(w.html).not.toContain('data-testid="stats-working"')
+    expect(w.html).not.toContain('225%')
     expect(w.html).not.toMatch(/data-testid="stats-deposits" data-stale/)
+    // Same read for both: the share shows, marked as the last one confirmed.
+    const s = render(<StatsBody v={{ ...fresh, snapshots: { ...rest, totalDeposits: { value: 3_000, dataAsOf: at } }, last: { moneyWorking: { value: 2_700, dataAsOf: at } } }} />)
+    expect(s.html).toMatch(/data-testid="stats-working" data-stale="true"/)
+    expect(s.html).toContain('90%')
   })
 })
