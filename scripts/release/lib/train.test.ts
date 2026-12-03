@@ -1,0 +1,134 @@
+import { describe, expect, it } from 'bun:test'
+import type { ReleaseRecord } from './release-log.ts'
+import { appChanges, decide, needsGo, notesAskNothing, prodSha, type TrainInput } from './train.ts'
+
+const sha = (c: string) => c.repeat(40)
+const P = sha('a') // production
+const B = sha('b') // beta
+const M = sha('c') // main
+const now = new Date('2026-12-03T12:00:00Z')
+const hoursAgo = (h: number) => new Date(now.getTime() - h * 3_600_000).toISOString()
+const rec = (env: 'prod' | 'beta', s: string, at: string, over: Partial<ReleaseRecord> = {}): ReleaseRecord => ({ env, sha: s, versionId: `v-${s[0]}`, previousVersionId: 'v-0', smokeOk: true, at, ...over })
+const none = (n: number, labels: string[] = []) => ({ number: n, labels, body: '## What\n\nx\n\n## Deploy notes\n\nNone\n' })
+const notes = (n: number, text: string) => ({ number: n, labels: [], body: `## Deploy notes\n\n${text}\n` })
+
+const base = (over: Partial<TrainInput> = {}): TrainInput => ({
+  now,
+  main: M,
+  beta: B,
+  records: [rec('prod', P, hoursAgo(30)), rec('beta', P, hoursAgo(40)), rec('beta', B, hoursAgo(7))],
+  ship: { files: ['apps/mamoru-app/src/api/stats/queries.ts'], prs: [none(1)] },
+  next: { files: [], prs: [] },
+  gos: [],
+  mainCiGreen: true,
+  ...over,
+})
+
+describe('prodSha', () => {
+  it('is the newest good production record, skipping failed and rolled-back ones', () => {
+    expect(prodSha([rec('prod', P, hoursAgo(5)), rec('prod', B, hoursAgo(2), { rolledBack: true }), rec('prod', M, hoursAgo(1), { smokeOk: false })])).toBe(P)
+    expect(prodSha([rec('beta', B, hoursAgo(1))])).toBeUndefined()
+  })
+})
+
+describe('promotion by policy', () => {
+  it('a T1 batch goes after 2 h of soak', () => {
+    const a = decide(base({ ship: { files: ['docs/x.md'], prs: [none(1)] }, records: [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(2.5))] }))
+    expect(a).toMatchObject({ kind: 'promote', sha: B, minSoakHours: 2 })
+    expect(a.reason).toContain('policy: T1')
+  })
+  it('a T3 batch waits 6 h', () => {
+    const t3 = { files: ['apps/mamoru-operator/src/operator.ts', 'apps/mamoru-app/src/api/accounts/operator.ts'], prs: [none(1)] }
+    expect(decide(base({ ship: t3, records: [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(3))] }))).toMatchObject({ kind: 'wait' })
+    expect(decide(base({ ship: t3 }))).toMatchObject({ kind: 'promote', minSoakHours: 6 })
+  })
+  it('contracts, Worker config and a needs-go label need a GO; a D1 migration (shared with beta) and deploy notes do not', () => {
+    expect(needsGo({ files: ['migrations/d1/0042_x.sql'], prs: [notes(2, 'D1 migration 0042 before the Worker.')] })).toEqual([])
+    expect(needsGo({ files: ['apps/mamoru-app/wrangler.jsonc'], prs: [none(1)] })[0]).toContain('Worker config')
+    expect(needsGo({ files: ['contracts/src/V.sol'], prs: [none(1)] })[0]).toContain('contract')
+    expect(needsGo({ files: ['x'], prs: [{ ...none(4), labels: ['needs-go'] }] })[0]).toContain('#4 is labelled needs-go')
+    expect(needsGo({ files: ['x'], prs: [notes(5, 'Operator redeploy, Base and Monad, before the app.')] })).toEqual([])
+    expect(needsGo({ files: ['x'], prs: [] })[0]).toContain('no pull request')
+    const a = decide(base({ ship: { files: ['apps/mamoru-app/wrangler.jsonc'], prs: [none(1)] } }))
+    expect(a.kind).toBe('coordinator')
+    expect(a.reason).toContain(`train go ${B}`)
+  })
+  it('with a GO it promotes, at the soak the GO names; under 2 h it is a hotfix', () => {
+    const ship = { files: ['apps/mamoru-app/wrangler.jsonc'], prs: [none(1)] }
+    const records = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(1))]
+    const a = decide(base({ ship, records, gos: [{ sha: B, at: hoursAgo(0.5), note: 'Ot GO in chat 12:00', soakHours: 0.5 }] }))
+    expect(a).toMatchObject({ kind: 'promote', minSoakHours: 0.5 })
+    expect('hotfix' in a && a.hotfix).toContain('Ot GO')
+    expect(decide(base({ ship, records, gos: [{ sha: M, at: hoursAgo(0.5), note: 'GO for another sha', soakHours: 0.5 }] })).kind).toBe('coordinator')
+  })
+  it('no soak at all (no record, or failed smoke on beta) goes to a coordinator, not a silent wait', () => {
+    expect(decide(base({ records: [rec('prod', P, hoursAgo(30))] })).kind).toBe('coordinator')
+    expect(decide(base({ records: [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(7), { smokeOk: false })] })).kind).toBe('coordinator')
+  })
+  it('a sha that failed in production is never promoted again', () => {
+    const records = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(9)), rec('prod', B, hoursAgo(3), { rolledBack: true })]
+    expect(decide(base({ records }))).toMatchObject({ kind: 'coordinator' })
+  })
+  it('a closed queue stops it, hotfix included', () => {
+    expect(decide(base({ closed: { reason: 'incident' } }))).toMatchObject({ kind: 'wait', reason: 'queue closed: incident' })
+    expect(decide(base({ closed: { reason: 'incident' }, ship: { files: ['docs/x.md'], prs: [none(1, ['hotfix'])] } }))).toMatchObject({ kind: 'wait' })
+  })
+  it('no good production release on record: a coordinator', () => {
+    expect(decide(base({ records: [rec('beta', B, hoursAgo(9))] })).kind).toBe('coordinator')
+  })
+})
+
+describe('cutting beta', () => {
+  const settled = [rec('prod', B, hoursAgo(1)), rec('beta', B, hoursAgo(9))]
+  const app = { files: ['apps/mamoru-app/src/web/routes/home.tsx', 'docs/x.md'], prs: [none(7)] }
+  it('when production runs beta and main has app changes with deploy notes None and CI green', () => {
+    expect(decide(base({ records: settled, next: app }))).toMatchObject({ kind: 'cut', sha: M })
+  })
+  it('waits for CI, and does nothing without app changes or without commits', () => {
+    expect(decide(base({ records: settled, next: app, mainCiGreen: false }))).toMatchObject({ kind: 'wait' })
+    expect(decide(base({ records: settled, next: { files: ['docs/x.md', 'apps/mamoru-operator/src/a.ts', 'apps/mamoru-app/test/a.test.ts'], prs: [none(7)] } }))).toMatchObject({ kind: 'wait' })
+    expect(decide(base({ records: settled, main: B }))).toMatchObject({ kind: 'wait' })
+  })
+  it('deploy notes that are not None are steps before beta: a coordinator cuts it', () => {
+    const a = decide(base({ records: settled, next: { files: app.files, prs: [none(7), notes(8, 'Operator redeploy first.')] } }))
+    expect(a).toMatchObject({ kind: 'coordinator' })
+    expect(a.reason).toContain('#8')
+  })
+  it('a hotfix on main is cut at once, over a release still soaking', () => {
+    const soaking = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(1))]
+    expect(decide(base({ records: soaking, next: app })).kind).toBe('wait')
+    const a = decide(base({ records: soaking, next: { files: app.files, prs: [none(9, ['hotfix'])] } }))
+    expect(a).toMatchObject({ kind: 'cut', sha: M })
+    expect(a.reason).toContain('hotfix')
+  })
+  it('a hotfix on main without app changes does not hold back the release on beta', () => {
+    const soaked = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(7))]
+    expect(decide(base({ records: soaked, next: { files: ['docs/x.md'], prs: [none(9, ['hotfix'])] } })).kind).toBe('promote')
+  })
+  it('app changes: the app, packages, migrations and dependencies, not tests', () => {
+    expect(appChanges(['apps/mamoru-app/src/a.ts', 'packages/domain/src/b.ts', 'migrations/d1/1.sql', 'bun.lock', 'packages/domain/test/c.test.ts', 'apps/mamoru-operator/src/x.ts', 'docs/y.md'])).toEqual([
+      'apps/mamoru-app/src/a.ts',
+      'packages/domain/src/b.ts',
+      'migrations/d1/1.sql',
+      'bun.lock',
+    ])
+  })
+})
+
+describe('notesAskNothing', () => {
+  const b = (t: string) => `## Deploy notes\n\n${t}\n`
+  it('None, and None with the things not needed', () => {
+    expect(notesAskNothing(b('None'))).toBe(true)
+    expect(notesAskNothing(b('None: no migration, no secret, no operator restart.'))).toBe(true)
+    expect(notesAskNothing(b('None: no migration, no secret, no operator restart. App only. Soak on beta: yes. Try LOG OUT, then sign in again.'))).toBe(true)
+    expect(notesAskNothing(b('None. Soak on beta: yes, open a pool row and a vault row.'))).toBe(true)
+  })
+  it('anything that still asks for a step', () => {
+    expect(notesAskNothing(b('Operator redeploy, Base and Monad.'))).toBe(false)
+    expect(notesAskNothing(b('None: no migration. Operator restart to pick up the code.'))).toBe(false)
+    expect(notesAskNothing(b('None, but set the secret FOO first.'))).toBe(false)
+    expect(notesAskNothing(b('None. Order: after #467.'))).toBe(false)
+    expect(notesAskNothing(b('Nonetheless redeploy'))).toBe(false)
+    expect(notesAskNothing('no section')).toBe(false)
+  })
+})

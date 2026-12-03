@@ -53,7 +53,23 @@ export function parseSoakOptions(args: readonly string[]): { ok: true; options: 
  * a short sha is refused before git ever sees it: the release is the commit that was written down, not what
  * a name points at when the command runs.
  */
-export function parseProdArgs(args: readonly string[]): { ok: true; sha: string; options: SoakOptions } | { ok: false; reason: string } {
+export type ProdRun = { autoRollback?: true; decidedBy?: string }
+
+export function parseProdArgs(args: readonly string[]): { ok: true; sha: string; options: SoakOptions; run?: ProdRun } | { ok: false; reason: string } {
+  // The release train's flags (otto/mamoru#515): roll back by itself when the smoke test fails, and who decided.
+  const run: ProdRun = {}
+  const rest: string[] = []
+  for (const a of args) {
+    const by = /^--decided-by=(.+)$/s.exec(a)
+    if (a === '--auto-rollback') run.autoRollback = true
+    else if (by) run.decidedBy = by[1]!.trim()
+    else rest.push(a)
+  }
+  const parsed = parseProdArgsCore(rest)
+  return parsed.ok && Object.keys(run).length > 0 ? { ...parsed, run } : parsed
+}
+
+function parseProdArgsCore(args: readonly string[]): { ok: true; sha: string; options: SoakOptions } | { ok: false; reason: string } {
   const positional = args.filter((a) => !a.startsWith('--'))
   if (positional.length === 0) return { ok: false, reason: 'name the sha to release: `bun run deploy:prod <sha>`. It is the sha that soaked on beta and that Otto gave the GO for.' }
   if (positional.length > 1) return { ok: false, reason: `one sha and nothing else: got ${positional.map((p) => `'${p}'`).join(', ')}. Options are written --name=value, in one word (quote a reason: --hotfix="...").` }

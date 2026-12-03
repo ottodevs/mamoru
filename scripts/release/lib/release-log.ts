@@ -16,6 +16,10 @@ export type ReleaseRecord = {
   /** prod only: how long the sha had been on beta, and the reason when the soak was cut short. */
   soakHours?: number
   hotfix?: string
+  /** prod only: the deploy was rolled back right after (smoke test or post-deploy watch failed). */
+  rolledBack?: boolean
+  /** prod only: who decided the release — `policy` or the GO it ran on. */
+  decidedBy?: string
 }
 
 export function releaseLogPath(): string {
