@@ -19,7 +19,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { createPublicClient, createWalletClient, getAddress, http, keccak256, parseEventLogs, type Hex, type PublicClient, type WalletClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
-import { address, baseRegistry, entry, monadRegistry, safeAbi, safeProxyFactoryAbi, type Registry } from '@mamoru/registry'
+import { address, baseRegistry, monadRegistry, safeAbi, safeProxyFactoryAbi, type Registry } from '@mamoru/registry'
 import { startForkProxy, type ForkProxy } from '../../scenarios/proxy/index.ts'
 import { assertLabChainId, assertNoKeyInArgv, sanitizedEnv } from '../../scenarios/fork/anvil.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey, signSafeTxWithPasskey } from '../../scenarios/webauthn/index.ts'
@@ -34,7 +34,9 @@ import {
   finalizeRecoveryCall,
   guardianMethods,
   guardianSetupCalls,
-  handoverTx,
+  handoverTxs,
+  RECOVERY_MODULE,
+  RECOVERY_MODULE_CODEHASH,
   planGuardian,
   readGuardian,
   recoveryHash,
@@ -58,10 +60,11 @@ for (const chain of CHAINS) {
     const reg = chain.registry
     const chainId = chain.labChainId
     const SIGNER = address('SafeWebAuthnSharedSigner', reg)
-    const MODULE = address('SocialRecoveryModule', reg)
+    const MODULE = RECOVERY_MODULE
     const passkey = new SoftwarePasskey(PASSKEY_SCALARS.a1)
     const newPasskey = new SoftwarePasskey(PASSKEY_SCALARS.a2)
-    const file = privateKeyToAccount('0x3b1f7c9e2d5a4f60c8e9b2a17d4c6e5f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d')
+    const FILE_KEY = '0x3b1f7c9e2d5a4f60c8e9b2a17d4c6e5f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d' as const
+    const file = privateKeyToAccount(FILE_KEY)
     let proxy: ForkProxy
     let proc: ReturnType<typeof Bun.spawn>
     let pc: PublicClient
@@ -125,9 +128,9 @@ for (const chain of CHAINS) {
       proxy?.stop()
     })
 
-    test('the module code is the one the registry pins', async () => {
+    test('the module code is the one the library pins', async () => {
       const code = await pc.getCode({ address: MODULE })
-      expect(keccak256(code!)).toBe(entry('SocialRecoveryModule', reg).codeHash!)
+      expect(keccak256(code!)).toBe(RECOVERY_MODULE_CODEHASH)
     })
 
     test(
@@ -181,7 +184,7 @@ for (const chain of CHAINS) {
 
         // The file holds no gas: everything it signs, the relayer sends.
         expect(await pc.getBalance({ address: file.address })).toBe(0n)
-        const recoveryOwner = await deriveRecoveryOwner(file, safe)
+        const recoveryOwner = deriveRecoveryOwner(FILE_KEY, safe)
         const request = async () => {
           const g = safeOf(await read(safe))
           const p = { chainId, safe, newOwners: [recoveryOwner.address], nonce: g.recoveryNonce, registry: reg }
@@ -219,8 +222,13 @@ for (const chain of CHAINS) {
         await warp(600n)
         await expect(pc.call({ account: relayer, ...finalizeRecoveryCall(safe, reg) })).rejects.toThrow('no ongoing recovery')
 
-        // A new request, finalized only after the full 7 days.
+        // A new request, finalized only after the full 7 days. The hand-over is signed with the request (the Safe nonce does
+        // not move under module transactions), so the file is not needed after it.
         const second = await request()
+        const pk2 = webAuthnSigner(newPasskey.x, newPasskey.y, reg)
+        const hand = handoverTxs(safe, recoveryOwner.address, pk2, await nonceOf(safe), reg)
+        const addSig = await signSafeTx(recoveryOwner, safe, chainId, hand.add)
+        const removeSig = signSafeTxWithPasskey(newPasskey, safe, chainId, hand.remove)
         await warp(RECOVERY_PERIOD_SECONDS - 60n)
         await finalizeReverts(safe)
         await holds(safe)
@@ -231,16 +239,20 @@ for (const chain of CHAINS) {
         expect(g.owners).toEqual([recoveryOwner.address])
         expect(g.request).toBeNull()
         expect(g.guardians).toEqual([file.address])
-        expect(guardianMethods(g)).toEqual({ signing: 1, recovery: 1, ok: true })
+        // Between finalize and the hand-over the file is the only method (its owner and the guardian are one secret): the
+        // add is sent right after finalize to close that window.
+        expect(guardianMethods(g, [recoveryOwner.address]).ok).toBe(false)
 
-        // The recovery owner signs the hand-over: the new passkey on the shared signer, the recovery owner out.
-        const pk2 = webAuthnSigner(newPasskey.x, newPasskey.y, reg)
-        const hand = handoverTx(safe, recoveryOwner.address, pk2, await nonceOf(safe), reg)
-        await exec(safe, hand, await signSafeTx(recoveryOwner, safe, chainId, hand))
+        // The recovery owner adds the new passkey; the new passkey, proven, removes the recovery owner.
+        await exec(safe, hand.add, addSig)
+        g = safeOf(await read(safe))
+        expect(g.owners).toEqual([SIGNER, recoveryOwner.address])
+        expect(guardianMethods(g, [recoveryOwner.address]).ok).toBe(true)
+        await exec(safe, hand.remove, removeSig)
         g = safeOf(await read(safe))
         expect(g.owners).toEqual([SIGNER])
         expect(g.guardians).toEqual([file.address])
-        expect(guardianMethods(g)).toEqual({ signing: 1, recovery: 1, ok: true })
+        expect(guardianMethods(g, [recoveryOwner.address])).toEqual({ signing: 1, recovery: 1, ok: true })
 
         // The new passkey signs; the old one no longer does; the recovery owner no longer does.
         const by = async (nonce: bigint) => ({ to: relayer, value: 1n, data: '0x' as Hex, operation: 0 as const, nonce })
