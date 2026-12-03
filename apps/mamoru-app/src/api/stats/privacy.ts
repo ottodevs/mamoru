@@ -211,6 +211,7 @@ const published = (f: unknown): f is StatsFigure =>
 /**
  * otto/mamoru#518 (prototype v26e): the last value published for each snapshot figure, newest per figure, across the
  * given sets (a view's snapshots, the `last` a stored view carries). Only values that left the guard reach these sets.
+ * Sets go oldest publication first: on a dataAsOf tie the later set wins, so a recomputed figure replaces the older one.
  */
 export function lastPublished(...sets: (StatsSnapshots | undefined | null)[]): StatsSnapshots {
   const out: StatsSnapshots = {}
@@ -219,7 +220,7 @@ export function lastPublished(...sets: (StatsSnapshots | undefined | null)[]): S
     for (const key of Object.keys(ROUNDING) as SnapshotKey[]) {
       const f: unknown = set[key]
       const had = out[key]
-      if (published(f) && (!had || Date.parse(f.dataAsOf) > Date.parse(had.dataAsOf))) out[key] = { value: f.value, dataAsOf: f.dataAsOf }
+      if (published(f) && (!had || Date.parse(f.dataAsOf) >= Date.parse(had.dataAsOf))) out[key] = { value: f.value, dataAsOf: f.dataAsOf }
     }
   }
   return out
