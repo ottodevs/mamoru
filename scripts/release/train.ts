@@ -187,13 +187,20 @@ try {
       if (!s.ok) failed = `production smoke test failed ${i * 200 + 200} s after the deploy`
     }
     if (!failed) {
-      const e = await errorsSince('mamoru-app', new Date(deployed.at), new Date())
+      // An analytics read that fails is a failed watch, not a pass.
+      const e = await errorsSince('mamoru-app', new Date(deployed.at), new Date()).catch((err: unknown) => ({ ok: false, detail: `could not read: ${err instanceof Error ? err.message : err}` }))
       if (!e.ok) failed = `production errors after the deploy: ${e.detail}`
     }
     if (failed) {
-      await rollback(appDir, '', deployed.previousVersionId, `train watch: ${failed}`.slice(0, 200))
-      await appendReleaseLog({ ...deployed, versionId: deployed.previousVersionId, previousVersionId: deployed.versionId, smokeOk: false, rolledBack: true, at: new Date().toISOString() })
-      closeQueue(`rolled back ${short(action.sha)} from production: ${failed}`)
+      // The queue closes first, so the train stops even if the rollback or the log write fails after it.
+      closeQueue(`rolling back ${short(action.sha)} from production: ${failed}`)
+      try {
+        await rollback(appDir, '', deployed.previousVersionId, `train watch: ${failed}`.slice(0, 200))
+        await appendReleaseLog({ ...deployed, versionId: deployed.previousVersionId, previousVersionId: deployed.versionId, smokeOk: false, rolledBack: true, at: new Date().toISOString() })
+        note83(`rolled back production to ${deployed.previousVersionId}`)
+      } catch (err) {
+        note83(`ROLLBACK FAILED for ${short(action.sha)}: ${err instanceof Error ? err.message : err}. Roll back by hand: (cd apps/mamoru-app && bunx wrangler rollback --env '' ${deployed.previousVersionId})`)
+      }
       throw new Error(failed)
     }
     // Tag and publish the release; a failure here leaves production as it is and says so.
