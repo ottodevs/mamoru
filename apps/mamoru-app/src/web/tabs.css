@@ -27,14 +27,14 @@
 .tab-head .tr-acts { margin: 0; }
 @media (max-width: 759px) {
   .tab-head { flex-direction: column; align-items: stretch; gap: 18px; margin-top: 8px; }
-  .tab-head + .panel-v2 { margin-top: 24px; }
+  .tab-head + .panel-v2, .tab-history > .panel-v2 { margin-top: 24px; }
   .tab-title h1 { font-size: 32px; }
   .tab-title p { font-size: 13px; }
   .tab-head .tr-acts { margin: 0; }
 }
 
 /* Positions and History: the panel is the tab's content, right under the header: no rule above it. */
-.tab-head + .panel-v2 { margin-top: 28px; padding-top: 0; border-top: 0; }
+.tab-head + .panel-v2, .tab-history > .panel-v2 { margin-top: 28px; padding-top: 0; border-top: 0; }
 
 /* Portfolio: the one engine line under the chart, the pulsing dot and the way to Positions. */
 .pf-pulse { display: flex; align-items: center; gap: 14px; margin: 8px 0 0; padding: 14px 18px; border: 1px solid var(--color-wash); font-family: var(--font-mono); font-size: 14px; color: var(--color-muted); }
@@ -65,7 +65,7 @@
 .hist-dl { all: unset; cursor: pointer; flex: none; display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 13px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-ink); }
 .hist-dl:hover:not(:disabled) { text-decoration: underline; }
 .hist-dl:disabled { opacity: .45; cursor: not-allowed; }
-.hist-chips button:focus-visible, .hist-dl:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
+.hist-chips button:focus-visible, .hist-dl:focus-visible, .history-panel .hist-foot .hist-more:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
 .history-panel .hist-foot { margin-top: 16px; }
 .history-panel .hist-foot .hist-more { all: unset; cursor: pointer; display: inline-block; font-family: var(--font-mono); font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-stone); }
 .history-panel .hist-foot .hist-more:hover { color: var(--color-ink); }

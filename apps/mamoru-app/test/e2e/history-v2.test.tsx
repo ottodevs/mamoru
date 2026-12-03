@@ -44,10 +44,13 @@ describe('History (v23)', () => {
     expect(text).toContain('Show older ↓')
     expect(text).toContain(`Showing 10 of ${all.length}`)
     expect(HISTORY_PAGE).toBe(10)
-    const rows = Array.from({ length: 23 }, (_, i) => i)
+    const rows = Array.from({ length: 23 }, (_, i) => ({ i, tone: 'done' as const }))
     expect(historyPage(rows, 10)).toEqual({ page: rows.slice(0, 10), more: true })
     expect(historyPage(rows, 20)).toEqual({ page: rows.slice(0, 20), more: true })
     expect(historyPage(rows, 30)).toEqual({ page: rows, more: false })
+    // A row that waits or needs the owner stays, however old.
+    const retry = { i: 99, tone: 'retry' as const }
+    expect(historyPage([...rows, retry], 10)).toEqual({ page: [...rows.slice(0, 10), retry], more: true })
     // Fewer than a page: every row, no SHOW OLDER, still the count.
     const few = render(<History ops={v23Ops()} />)
     expect(few.html).not.toContain('data-testid="history-more"')
@@ -62,6 +65,8 @@ describe('History (v23)', () => {
     expect(csv).toContain('-100.00')
     // A cell a spreadsheet would read as a formula is quoted.
     expect(historyCsv([{ ...rows[0]!, text: '=SUM(A1)' }], () => '')).toContain("'=SUM(A1)")
+    expect(historyCsv([{ ...rows[0]!, text: ' =SUM(A1)' }], () => '')).toContain("' =SUM(A1)")
+    expect(historyCsv([{ ...rows[0]!, text: '\n@x' }], () => '')).toContain(`"'\n@x"`)
   })
   test('amounts as the table writes them; dates as "29 Nov 09:12"', () => {
     const rows = historyRows(ops, { chainName: 'Base' })
