@@ -2,6 +2,7 @@
 // shadow (an engine's own observation diffed field by field against the fleet's at the same block, nothing of the engine
 // touched), the fallback when the providers disagree, and `on` (the engines it triggers take their observation from it).
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { createPublicClient, custom, type PublicClient } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import type { Observation } from '@mamoru/decide'
@@ -299,6 +300,25 @@ describe('fleet tick, on (otto/mamoru#534)', () => {
     await run
     expect(await first!).not.toBeNull()
     expect(await t.observeFor('k1', input(1))).toBeNull()
+  })
+})
+
+describe('fleet tick, gate r1 (otto/mamoru#534)', () => {
+  test('a fleet observation that never completes is given up: engines observe on their own, their cursors untouched, the next tick runs', async () => {
+    const c = chain()
+    const hung = createPublicClient({ transport: custom({ request: (r: { method: string }) => (r.method === 'eth_getLogs' ? new Promise(() => {}) : c.client.request(r as never)) }, { retryCount: 0 }) }) as PublicClient
+    const { t } = tickOf(c, { mode: 'on', client: hung, observeTimeoutMs: 150 })
+    const inp = input(0)
+    const before = stableJson(inp.historyCursor) + stableJson(inp.depositsCursor)
+    let got: Promise<Observation | null> | null = null
+    t.attach({ due: () => ['k0'], kick: () => (got = t.observeFor('k0', inp)) })
+    await t.tick()
+    expect(await got!).toBeNull()
+    expect((t as unknown as { running: boolean }).running).toBe(false)
+    expect(stableJson(inp.historyCursor) + stableJson(inp.depositsCursor)).toBe(before)
+    expect(t.metrics()).toMatchObject({ anchors: 1, failedTicks: 1, served: 0 })
+    await t.tick()
+    expect(t.metrics()).toMatchObject({ anchors: 2, failedTicks: 2 })
   })
 })
 

@@ -59,6 +59,7 @@ export class MergedRounds {
   private live: number
   private wave: Waiting[] = []
   private readonly left = new Set<number>()
+  private aborted: unknown = null
   /** aggregate3 requests sent, and merged batches (waves). */
   requests = 0
   waves = 0
@@ -74,6 +75,7 @@ export class MergedRounds {
   }
 
   submit(who: number, reads: readonly Read<unknown>[]): Promise<Settled<unknown>[]> {
+    if (this.aborted !== null) return Promise.reject(this.aborted)
     if (this.left.has(who)) return Promise.reject(new Error(`participant ${who} already left`))
     if (this.wave.some((w) => w.who === who)) return Promise.reject(new Error(`participant ${who} is already waiting`))
     if (reads.length === 0) return Promise.resolve([])
@@ -81,6 +83,15 @@ export class MergedRounds {
       this.wave.push({ who, reads, resolve, reject })
       this.check()
     })
+  }
+
+  /** The fleet observation was given up: every batch waiting, and any later one, fails with `e`. */
+  abort(e: unknown): void {
+    if (this.aborted !== null) return
+    this.aborted = e
+    const wave = this.wave
+    this.wave = []
+    for (const w of wave) w.reject(e)
   }
 
   leave(who: number): void {
@@ -120,7 +131,12 @@ export type FleetOptions = {
   /** The code check: the fleet's own (createDeployedChecker), never shared with the engines' observe. */
   deployed?: ReturnType<typeof createDeployedChecker>
   limits?: ChunkLimits
+  /** The whole observation is given up after this long (OBS_RPC_UNAVAILABLE): nothing of it is applied. Default FLEET_OBSERVE_TIMEOUT_MS. */
+  timeoutMs?: number
 }
+
+/** otto/mamoru#534 (gate r1): no fleet observation outlives this; its engines then observe on their own. */
+export const FLEET_OBSERVE_TIMEOUT_MS = 45_000
 
 /**
  * Every account of `accounts` at `anchor` (its block and safe block, already read and agreed). The accounts' reads are
@@ -133,63 +149,104 @@ export type FleetOptions = {
 export async function observeFleet(client: PublicClient, anchor: ObservationAnchor, accounts: readonly FleetAccount[], opts: FleetOptions = {}): Promise<FleetObservation> {
   const n = anchor.block.number
   const deployed = opts.deployed ?? createDeployedChecker()
+  // Merged: the accounts of the anchor's chain that batch through the first one's Multicall3 (gate r1: only those are
+  // participants of the merged rounds and share the pool reads; any other account reads alone, never waited on).
   const multicall3 = accounts.length ? observeMulticall3(accounts[0]!.input) : null
-  const rounds = multicall3 ? new MergedRounds(client, multicall3, n, accounts.length + 1, opts.limits) : null
-  const batchFor = (who: number, mc3: Address | null) => (at: bigint) => {
-    if (at !== n) throw new Error(`fleet batch at block ${at}, anchor is ${n}`)
-    return rounds && mc3 === multicall3 ? new Batch(client, mc3, at, (reads) => rounds.submit(who, reads)) : new Batch(client, mc3, at)
+  const merges = (input: ObserveInput) => multicall3 !== null && input.chainId === anchor.chainId && observeMulticall3(input) === multicall3
+  const merged = accounts.map((a) => merges(a.input))
+  const participants = merged.filter(Boolean).length
+  const rounds = multicall3 && participants > 0 ? new MergedRounds(client, multicall3, n, participants + 1, opts.limits) : null
+  const at = (b: bigint) => {
+    if (b !== n) throw new Error(`fleet batch at block ${b}, anchor is ${n}`)
+    return b
   }
+  const mergedBatch = (who: number) => (b: bigint) => new Batch(client, multicall3, at(b), (reads) => rounds!.submit(who, reads))
 
-  // The pools, once per distinct window (and TVL reads), in the first merged round.
-  const pools = poolStateCache(64)
-  const poolBatch = batchFor(0, multicall3)(n)
-  const builders = new Map<string, () => Promise<PoolObs[]>>()
-  for (const { input } of accounts) {
-    if (input.chainId !== anchor.chainId || observeMulticall3(input) !== multicall3) continue
-    const key = poolStateKey(anchor.chainId, anchor.block, input)
-    if (!builders.has(key)) builders.set(key, poolStateReads(poolBatch, client, n, input))
-  }
-  const poolsRan = builders.size ? poolBatch.run() : Promise.resolve()
-  void poolsRan.then(
-    () => rounds?.leave(0),
-    () => rounds?.leave(0),
-  )
-  for (const [key, build] of builders) {
-    const p = poolsRan.then(build)
-    p.catch(() => {})
-    pools.set(key, p)
-  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let gaveUp = false
+  const timeoutMs = opts.timeoutMs ?? FLEET_OBSERVE_TIMEOUT_MS
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      gaveUp = true
+      const e = new ReasonError('OBS_RPC_UNAVAILABLE', `fleet observation at block ${n} gave up after ${timeoutMs} ms`)
+      rounds?.abort(e)
+      reject(e)
+    }, timeoutMs)
+  })
+  timeout.catch(() => {})
 
-  const reads = await Promise.allSettled(
-    accounts.map(async ({ input }, i): Promise<AccountRead> => {
-      const who = i + 1
-      try {
-        if (input.chainId !== anchor.chainId) throw new ReasonError('OBS_CHAIN_MISMATCH', `fleet anchor is chain ${anchor.chainId}, engine is ${input.chainId}`)
-        return await readAccountAt(client, { ...input, poolCache: pools }, anchor, { batch: batchFor(who, observeMulticall3(input)), deployed })
-      } finally {
-        rounds?.leave(who)
+  const run = async (): Promise<FleetObservation> => {
+    // The pools, once per distinct window (and TVL reads), in the first merged round.
+    const pools = poolStateCache(64)
+    const builders = new Map<string, () => Promise<PoolObs[]>>()
+    if (rounds) {
+      const poolBatch = mergedBatch(0)(n)
+      for (const [i, { input }] of accounts.entries()) {
+        if (!merged[i]) continue
+        const key = poolStateKey(anchor.chainId, anchor.block, input)
+        if (!builders.has(key)) builders.set(key, poolStateReads(poolBatch, client, n, input))
       }
-    }),
-  )
-  const again = await client.getBlock({ blockNumber: n })
-  if (again.hash !== anchor.block.hash) {
-    for (const r of reads) if (r.status === 'fulfilled') r.value.discard()
-    throw new ReasonError('OBS_BLOCK_INCONSISTENT', `block ${n} changed hash during the fleet observation`)
-  }
-  const results = new Map<string, FleetOutcome>()
-  for (const [i, r] of reads.entries()) {
-    const key = accounts[i]!.key
-    if (r.status === 'rejected') {
-      results.set(key, { ok: false, error: r.reason })
-      continue
+      const poolsRan = poolBatch.run()
+      void poolsRan.then(
+        () => rounds.leave(0),
+        () => rounds.leave(0),
+      )
+      for (const [key, build] of builders) {
+        const p = poolsRan.then(build)
+        p.catch(() => {})
+        pools.set(key, p)
+      }
     }
-    try {
-      results.set(key, { ok: true, observation: await r.value.finish() })
-    } catch (error) {
-      results.set(key, { ok: false, error })
+
+    const reads = await Promise.allSettled(
+      accounts.map(async ({ input }, i): Promise<AccountRead> => {
+        const who = i + 1
+        try {
+          if (input.chainId !== anchor.chainId) throw new ReasonError('OBS_CHAIN_MISMATCH', `fleet anchor is chain ${anchor.chainId}, engine is ${input.chainId}`)
+          if (!merged[i]) {
+            const own = observeMulticall3(input)
+            return await readAccountAt(client, { ...input, poolCache: undefined }, anchor, { batch: (b) => new Batch(client, own, at(b)), deployed })
+          }
+          return await readAccountAt(client, { ...input, poolCache: pools }, anchor, { batch: mergedBatch(who), deployed })
+        } finally {
+          if (merged[i]) rounds?.leave(who)
+        }
+      }),
+    )
+    const discardAll = () => {
+      for (const r of reads) if (r.status === 'fulfilled') r.value.discard()
     }
+    if (gaveUp) {
+      discardAll()
+      throw new ReasonError('OBS_RPC_UNAVAILABLE', `fleet observation at block ${n} gave up`)
+    }
+    const again = await client.getBlock({ blockNumber: n })
+    if (again.hash !== anchor.block.hash) {
+      discardAll()
+      throw new ReasonError('OBS_BLOCK_INCONSISTENT', `block ${n} changed hash during the fleet observation`)
+    }
+    const results = new Map<string, FleetOutcome>()
+    for (const [i, r] of reads.entries()) {
+      // Given up meanwhile: nothing more is applied (what was is the caller's to drop: it gets no results).
+      if (gaveUp) throw new ReasonError('OBS_RPC_UNAVAILABLE', `fleet observation at block ${n} gave up`)
+      const key = accounts[i]!.key
+      if (r.status === 'rejected') {
+        results.set(key, { ok: false, error: r.reason })
+        continue
+      }
+      try {
+        results.set(key, { ok: true, observation: await r.value.finish() })
+      } catch (error) {
+        results.set(key, { ok: false, error })
+      }
+    }
+    return { anchor, results, waves: rounds?.waves ?? 0, aggregates: rounds?.requests ?? 0 }
   }
-  return { anchor, results, waves: rounds?.waves ?? 0, aggregates: rounds?.requests ?? 0 }
+  try {
+    return await Promise.race([run(), timeout])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /** A copy of a history cursor that shares nothing with it: the fleet tick in shadow reads on it, never on the engine's. */

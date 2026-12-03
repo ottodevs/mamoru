@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, type Hex } from 'viem'
+import { createPublicClient, custom, decodeFunctionData, encodeFunctionData, encodeFunctionResult, type Hex, type PublicClient } from 'viem'
 import { ReasonError, type Address } from '@mamoru/domain'
 import { address, baseRegistry, erc20Abi, erc4626Abi } from '@mamoru/registry'
 import {
@@ -271,5 +271,32 @@ describe('otto/mamoru#534: the fleet observation', () => {
     const e = cloneDepositsCursor(d)
     e.deposits.push({ token: 'USDC', amount: 1n, block: 1n, txHash: `0x${'2'.repeat(64)}`, logIndex: 0, safe: true })
     expect(d.deposits).toEqual([])
+  })
+
+  test('gate r1: accounts with another Multicall3 setting (none) read alone, never waited on; the tick completes', async () => {
+    const c = fleetChain()
+    const own = freshCursors(3)
+    const mine = freshCursors(3)
+    const over = [{}, { multicall3: null }, {}] as Partial<ObserveInput>[]
+    const expected = []
+    for (const i of [0, 1, 2]) expected.push(await observe(c.client, withCursors(i, own[i]!, over[i])))
+    const fleet = await observeFleet(c.client, await anchorOf(c), [0, 1, 2].map((i) => ({ key: `k${i}`, input: withCursors(i, mine[i]!, over[i]) })), { timeoutMs: 5_000 })
+    for (const i of [0, 1, 2]) {
+      const r = fleet.results.get(`k${i}`)!
+      expect(r.ok).toBe(true)
+      if (r.ok) expect(stableJson(r.observation)).toBe(stableJson(expected[i]!))
+    }
+  })
+
+  test('gate r1: a participant that never gets its reads: the whole observation is given up at its timeout, nothing applied', async () => {
+    const c = fleetChain()
+    // Every log read hangs: no account ever finishes its reads.
+    const hung = createPublicClient({ transport: custom({ request: (r: { method: string; params?: unknown }) => (r.method === 'eth_getLogs' ? new Promise(() => {}) : c.client.request(r as never)) }, { retryCount: 0 }) }) as PublicClient
+    const cursors = freshCursors(3)
+    const started = Date.now()
+    const run = observeFleet(hung, await anchorOf(c), [0, 1, 2].map((i) => ({ key: `k${i}`, input: withCursors(i, cursors[i]!) })), { timeoutMs: 150 })
+    await expect(run).rejects.toThrow('gave up')
+    expect(Date.now() - started).toBeLessThan(2_000)
+    for (const k of cursors) expect(k.history.through).toBe(-1n)
   })
 })
