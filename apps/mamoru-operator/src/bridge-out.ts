@@ -252,6 +252,17 @@ export const USEROP_CALL_GAS = 200_000n
 export const L1_HANDLE_OPS_GAS = 1_400_000n
 /** The operator's Ethereum bundler answers eth_sendUserOperation after the bundle's receipt (~1-3 blocks). */
 export const L1_BUNDLER_TIMEOUT_MS = 180_000
+/**
+ * otto/mamoru#513: what the Ethereum relayer must hold for two moves, the level its low-balance page is sized on. Every
+ * send is refused above MAX_GAS_PRICE_WEI and needs the relayer to hold its gas at twice the price read (affordable),
+ * so the need is two moves at the lower of the price and that ceiling: above it nothing is sent, and more ETH would
+ * move nothing. `userOps`: with the USDC paymaster a move is one handleOps the EntryPoint refunds (L1_HANDLE_OPS_GAS);
+ * without it the relayer pays the deploy and the owner transaction itself (DEPLOY_GAS + EXEC_GAS).
+ */
+export function bridgeOutRelayerNeed(price: bigint, userOps: boolean): bigint {
+  const p = price > MAX_GAS_PRICE_WEI ? MAX_GAS_PRICE_WEI : price
+  return 2n * ((userOps ? L1_HANDLE_OPS_GAS : DEPLOY_GAS + EXEC_GAS) * p * 2n)
+}
 /** Floor for preVerificationGas; the bundler's estimate wins when higher. */
 export const USEROP_PVG_FLOOR = 80_000n
 /** The SafeOp is valid this long after the prepare. */
@@ -2421,8 +2432,8 @@ export class BridgeOut {
 
   /**
    * otto/mamoru#440: reads the Ethereum relayer's ETH at most every RELAYER_READ_MS and pages once when it is under two
-   * moves (a deploy and an owner transaction, DEPLOY_GAS + EXEC_GAS, at twice the gas price read now), as the Base and
-   * Monad relayers are watched (#277). A failed read keeps the last value; nothing throws into the tick.
+   * moves (bridgeOutRelayerNeed: the price read now, capped at the send ceiling, #513), as the Base and Monad relayers
+   * are watched (#277). A failed read keeps the last value; nothing throws into the tick.
    */
   async tickRelayer(): Promise<void> {
     if (this.now() - this.relayerReadAt < RELAYER_READ_MS) return
@@ -2434,7 +2445,7 @@ export class BridgeOut {
       // between reads, so at most one read is ever in flight.
       const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error('timeout')), RELAYER_READ_TIMEOUT_MS)))
       const [wei, price] = await Promise.race([Promise.all([this.l1.getBalance({ address: this.relayer.address }), this.l1.getGasPrice()]), late])
-      this.relayerWatch.observe('bridge_out', ETHEREUM_CHAIN_ID, this.relayer.address, wei, 2n * ((DEPLOY_GAS + EXEC_GAS) * price * 2n), 'moves', new Date(this.now()).toISOString())
+      this.relayerWatch.observe('bridge_out', ETHEREUM_CHAIN_ID, this.relayer.address, wei, bridgeOutRelayerNeed(price, !!this.aa), 'moves', new Date(this.now()).toISOString())
     } catch {
       // Fixed text only: a viem error quotes the request URL, which carries the provider key.
       logErr('[bridge-out] Ethereum relayer balance not read (L1 unreachable or slow), last value kept', undefined)
