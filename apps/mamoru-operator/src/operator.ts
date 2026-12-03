@@ -9958,11 +9958,14 @@ export class Operator {
    * UserOperationEvent of the Safe between their blocks. Their events give the nonces P (before) and M (later) on one
    * key; this op was prepared after P was spent and before `later` was prepared, so its nonce N is in (P, M].
    * - An event with its userOpHash: settled from it (EXEC_OK or EXEC_INNER_REVERT, with its tx and block).
-   * - Otherwise, when every nonce of (P, M] has its event and each was spent by another userOp (another hash; for a row
-   *   with no hash kept, each in the tx of another stored engine row, one per tx): failed RECON_NONCE_CONSUMED_BY_OTHER.
-   * - Anything short of that: null (unknown).
+   * - Otherwise, when every nonce of (P, M] (its own among them) has its event, each with another userOpHash: failed
+   *   RECON_NONCE_CONSUMED_BY_OTHER.
+   * - A row with no userOpHash kept, or anything short of the above: null (unknown, never terminal).
    */
   private async strandedVerdict(acc: AccountState, row: StoredOp, fin: bigint): Promise<{ patch: Partial<StoredOp>; why: string } | null> {
+    // Round 3 of the gate: a row with no userOpHash (nor nonce) kept has no identity of its own on chain. A bundle runs
+    // several userOps in one tx, so no event can be attributed to it or ruled out: it stays unknown, never terminal.
+    if (!row.userOpHash) return null
     const i = acc.ops.indexOf(row)
     const eng = (o: StoredOp) => o.opId.startsWith('eng-') && o.block !== undefined && !!o.txHash
     const later = acc.ops.slice(i + 1).find((o) => eng(o) && BigInt(o.block!) <= fin)
@@ -9981,12 +9984,6 @@ export class Operator {
     if (P >> 64n !== key || M <= P) return null
     const spent = evs.filter((e) => e.nonce > P && e.nonce <= M)
     if (spent.length !== Number(M - P) || new Set(spent.map((e) => e.nonce)).size !== spent.length) return null
-    if (!row.userOpHash) {
-      // No hash of its own to tell it apart: each spending event must be another stored engine op's, alone in its tx.
-      const known = new Set(acc.ops.filter((o) => o !== row && o.opId.startsWith('eng-') && o.txHash).map((o) => o.txHash!.toLowerCase()))
-      const txs = spent.map((e) => e.tx)
-      if (new Set(txs).size !== txs.length || !txs.every((t) => known.has(t))) return null
-    }
     return { patch: { state: 'failed', code: 'RECON_NONCE_CONSUMED_BY_OTHER' }, why: `every nonce of key ${key} from ${(P & SEQ_MASK) + 1n} to ${M & SEQ_MASK} was spent by another userOp between blocks ${before.block} and ${later.block}` }
   }
 
