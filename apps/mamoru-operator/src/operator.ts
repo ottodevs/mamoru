@@ -45,7 +45,7 @@ import { draftUserOp, permissionIdOf, revocationCalls, sessionNonceKey, signSess
 import { minOut, sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { twapTickAt } from '@mamoru/uniswap-v3/twap'
 import { SELF_RESERVE_DEADLINE_SECONDS, SELF_RESERVE_PROBE_USDC, SELF_RESERVE_TWAP_SECONDS, reserveExpired, selfReserveConfirmed, selfReservePlan, usdcForWeiAtTick } from './self-reserve.ts'
-import { Engine, engineGas, isTransportError, LAB_GAS_LIMITS, proposalKey, TIGHT_CALL_GAS, thrownSummary, v4EngineGas, type BridgeSigning, type EngineConfig, type EngineSession, type HeldHistory } from '@mamoru/scenarios/driver/engine.ts'
+import { Engine, engineGas, isTransportError, LAB_GAS_LIMITS, MINT_SCAN_BLOCKS, proposalKey, TIGHT_CALL_GAS, thrownSummary, v4EngineGas, type BridgeSigning, type EngineConfig, type EngineSession, type HeldHistory } from '@mamoru/scenarios/driver/engine.ts'
 import type { EngineSettingsSource } from './engine-settings.ts'
 import { BRIDGE_MONAD_CHAIN_ID, type MonadBridge } from './bridge-monad.ts'
 import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from './money-map.ts'
@@ -622,6 +622,15 @@ const BASE_CATCH_UP_BLOCKS = 40_000n
  * that a spent budget throws away on every review.
  */
 const BASE_FINALIZED_HISTORY_BLOCKS = 5_000_000n
+/**
+ * otto/mamoru#486 r6: the history lane's slice widths, MAMORU_HISTORY_LANE_BLOCKS (history, default
+ * BASE_FINALIZED_HISTORY_BLOCKS) and MAMORU_MINT_SCAN_BLOCKS (mint-block scan, default the engine's MINT_SCAN_BLOCKS):
+ * each slice is kept by the engine once read, so a restart loses at most one.
+ */
+export function laneBlocksFromEnv(name: 'MAMORU_HISTORY_LANE_BLOCKS' | 'MAMORU_MINT_SCAN_BLOCKS', fallback: bigint, env: Record<string, string | undefined> = process.env): bigint {
+  const v = env[name]?.trim()
+  return v && /^\d{1,12}$/.test(v) && BigInt(v) > 0n ? BigInt(v) : fallback
+}
 /** otto/mamoru#358: an unchanged held-history read error is logged again after this long. */
 const HELD_HISTORY_ERROR_LOG_MS = 15 * 60_000
 /** otto/mamoru#358: how long a Monad review keeps reading those slices after its decision, while far behind. */
@@ -9351,7 +9360,10 @@ export class Operator {
           : {
               mintLookup: true,
               historyRpcUrl: historyLaneUrl(this.cfg.rpcUrl),
-              historyFinalizedStep: BASE_FINALIZED_HISTORY_BLOCKS,
+              historyFinalizedStep: laneBlocksFromEnv('MAMORU_HISTORY_LANE_BLOCKS', BASE_FINALIZED_HISTORY_BLOCKS),
+              mintScanBlocks: laneBlocksFromEnv('MAMORU_MINT_SCAN_BLOCKS', MINT_SCAN_BLOCKS),
+              ...(mintScanOf(acc.mintScan) ? { mintScan: mintScanOf(acc.mintScan)! } : {}),
+              ...(preScanOf(acc.preScan) ? { preScan: preScanOf(acc.preScan)! } : {}),
               proveNonexistent: (ids: readonly bigint[], hash: Hex) => provenNonexistent((this.cfg.trustedClients ?? []).map((t) => t.client), ids, hash, this.cfg.registry),
             }),
         sessions,
@@ -9451,6 +9463,17 @@ export class Operator {
           this.store.save()
         },
         // otto/mamoru#461 (step 1): a mint block read once is kept, so it is never read again (not after a restart either).
+        onMintScan: (scan) => {
+          if (scan) acc.mintScan = { ids: [...scan.ids], through: scan.through.toString() }
+          else delete acc.mintScan
+          this.store.save()
+        },
+        onPreScan: (scan) => {
+          const s = (e: (typeof scan & {})['events'][number]) => ({ kind: e.kind, tokenId: e.tokenId.toString(), amount0: e.amount0.toString(), amount1: e.amount1.toString(), logIndex: e.logIndex, blockNumber: e.blockNumber.toString(), txHash: e.txHash })
+          if (scan) acc.preScan = { ids: [...scan.ids], from: scan.from.toString(), through: scan.through.toString(), hash: scan.hash, events: scan.events.map(s) }
+          else delete acc.preScan
+          this.store.save()
+        },
         onPreHistory: (tokenId, h) => {
           const s = (e: (typeof h.events)[number]) => ({ kind: e.kind, tokenId: e.tokenId.toString(), amount0: e.amount0.toString(), amount1: e.amount1.toString(), logIndex: e.logIndex, blockNumber: e.blockNumber.toString(), txHash: e.txHash })
           acc.preHistory = { ...acc.preHistory, [tokenId]: { from: h.from.toString(), through: h.through.toString(), events: h.events.map(s) } }
@@ -9651,7 +9674,8 @@ export class Operator {
           this.store.save()
         }
         // otto/mamoru#389: the position history as well (a restart read it again from activation, 2-3.7M blocks on Base).
-        if (runner.engine.historyThrough - savedThrough(acc) >= this.blocks.depositsSave) {
+        // otto/mamoru#486 r6: and every slice of a backfill under way, so a restart loses at most the one being read.
+        if (runner.engine.historyThrough - savedThrough(acc) >= this.blocks.depositsSave || runner.engine.historyBackfillThrough !== savedBackfillThrough(acc)) {
           acc.historyCursor = runner.engine.storedHistory()
           this.store.save()
         }
@@ -10072,6 +10096,36 @@ function fmtUnits(v: bigint, decimals: number): string {
 }
 
 /** otto/mamoru#389: how far the saved position history goes; -1 when there is none or it cannot be read (then it is replaced). */
+/** otto/mamoru#486 r6: how far the saved backfill under way is read (-1: none). */
+function savedBackfillThrough(acc: AccountState): bigint {
+  try {
+    return acc.historyCursor?.backfill ? BigInt(acc.historyCursor.backfill.through) : -1n
+  } catch {
+    return -1n
+  }
+}
+
+/** otto/mamoru#486 r6: the saved mint-block scan as the engine's seed; a damaged one is started again. */
+export function mintScanOf(o: AccountState['mintScan']): EngineConfig['mintScan'] {
+  try {
+    if (!o || !Array.isArray(o.ids) || !o.ids.every((x) => typeof x === 'string' && /^\d{1,78}$/.test(x)) || !/^-?\d{1,20}$/.test(o.through)) return undefined
+    return { ids: [...o.ids], through: BigInt(o.through) }
+  } catch {
+    return undefined
+  }
+}
+
+/** otto/mamoru#486 r6: the saved pre-activation scan as the engine's seed, checked as a held history is; a damaged one is started again. */
+export function preScanOf(o: AccountState['preScan']): EngineConfig['preScan'] {
+  if (!o || !Array.isArray(o.ids) || !o.ids.every((x) => typeof x === 'string' && /^\d{1,78}$/.test(x)) || !/^0x[0-9a-fA-F]{64}$/.test(o.hash)) return undefined
+  // The events are checked per token by heldHistorySeedOf (decimal fields, hashes, blocks inside [from, through]).
+  const per = Object.fromEntries(o.ids.map((id) => [id, { from: o.from, through: o.through, hash: o.hash, events: o.events.filter((e) => e.tokenId === id) }]))
+  const held = heldHistorySeedOf(per as AccountState['heldHistory'])
+  if (!held || held.size !== o.ids.length || o.events.some((e) => !o.ids.includes(e.tokenId))) return undefined
+  const first = held.values().next().value!
+  return { ids: [...o.ids], from: first.from, through: first.through, hash: o.hash as Hex, events: [...held.values()].flatMap((h) => h.events).sort((a, b) => (a.blockNumber === b.blockNumber ? a.logIndex - b.logIndex : a.blockNumber < b.blockNumber ? -1 : 1)) }
+}
+
 function savedThrough(acc: AccountState): bigint {
   try {
     return acc.historyCursor ? BigInt(acc.historyCursor.through) : -1n

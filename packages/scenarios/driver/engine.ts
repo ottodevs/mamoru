@@ -23,6 +23,7 @@ import {
   principalOwedBefore,
   readPositionHistory,
   readMintBlocks,
+  laneEscapeBlocks,
   type ChainPositionEvent,
   readUserOpEvent,
   type UserOpEventRead,
@@ -524,6 +525,14 @@ export type EngineConfig = {
    * there; the cursor reads only from `historyFromBlock`. Kept for one `historyFromBlock` (`through` = it less one).
    */
   preHistory?: ReadonlyMap<string, PreHistory>
+  /**
+   * otto/mamoru#486 r6: the slices the history lane is read in, each kept once read so a restart loses at most one:
+   * `mintScanBlocks` per mint-block read (default MINT_SCAN_BLOCKS), the pre-activation history in
+   * `historyFinalizedStep` slices. Seeds of the scans under way (`onMintScan`, `onPreScan`).
+   */
+  mintScanBlocks?: bigint
+  mintScan?: MintScan
+  preScan?: PreScan
   /** Session uses already confirmed on chain before this engine started (restart): replayed into the ledger so caps and usage limits count them. */
   priorIncluded?: { permissionId: Hex; calls: Execution[] }[]
   /**
@@ -680,6 +689,23 @@ export const OUT_OF_RANGE_SAVE_S = 1_800n
 export type HeldHistory = { from: bigint; through: bigint; hash: Hex | null; events: ChainPositionEvent[] }
 /** otto/mamoru#486 final pass: a position's history from its mint (`from`) to the block before the activation (`through`). */
 export type PreHistory = { from: bigint; through: bigint; events: ChainPositionEvent[] }
+/** otto/mamoru#486 r6: a mint-block scan of `ids` under way, read from block 0 up to `through`. */
+export type MintScan = { ids: string[]; through: bigint }
+/** otto/mamoru#486 r6: the pre-activation history of `ids` under way, read from `from` up to `through` (hash of it: `hash`). */
+export type PreScan = { ids: string[]; from: bigint; through: bigint; hash: Hex; events: ChainPositionEvent[] }
+/** otto/mamoru#486 r6: blocks of one mint-block read on the history lane (a topic-filtered NPM query, sparse). */
+export const MINT_SCAN_BLOCKS = 10_000_000n
+/** otto/mamoru#486 r6: how long the lane's slices stay at the width its keyed escape serves in one request. */
+export const LANE_ESCAPE_HOLD_MS = 60 * 60_000
+/**
+ * otto/mamoru#486 r6: a position's principal is not known yet (its history from the mint is still being read). What
+ * needs it waits; a review never stops for it.
+ */
+export class HistoryPendingError extends ReasonError {
+  constructor(detail: string) {
+    super('OBS_RPC_UNAVAILABLE', detail)
+  }
+}
 
 /** otto/mamoru#358: the seed entries read from this same activation, up to a block whose hash they kept, not yet checked. */
 export function heldHistoryFromSeed(seed: ReadonlyMap<string, HeldHistory> | undefined, historyFromBlock: bigint): Map<string, HeldHistory & { checked: boolean }> {
@@ -716,6 +742,10 @@ export type EngineHooks = {
   onMintBlocks?: (minted: ReadonlyMap<string, bigint>) => void
   /** otto/mamoru#486 final pass: a position's history before the activation, read once (EngineConfig.preHistory), to be kept. */
   onPreHistory?: (tokenId: string, h: PreHistory) => void
+  /** otto/mamoru#486 r6: a mint-block scan moved (null: none under way), to be kept so a restart goes on from there. */
+  onMintScan?: (scan: MintScan | null) => void
+  /** otto/mamoru#486 r6: a pre-activation history scan moved (null: none under way), to be kept likewise. */
+  onPreScan?: (scan: PreScan | null) => void
   /** Whether one more position may be minted (the live operator: under MAX_INVENTORY admitted). Absent: always. */
   mintAllowed?: () => boolean
   /**
@@ -886,6 +916,10 @@ export class Engine {
   /** otto/mamoru#486 final pass: the history before the activation of positions minted before it, by tokenId. */
   private readonly preHistory = new Map<string, PreHistory>()
   private preReadAt = 0
+  private mintScan: MintScan | null = null
+  private preScan: PreScan | null = null
+  /** otto/mamoru#486 r6: the lane's slices narrowed to what its keyed escape reads in one request, until `until` (ms). */
+  private laneNarrow: { blocks: bigint; until: number } | null = null
   /** otto/mamoru#461 (step 1): the client of the history lane (`historyRpcUrl`), else the engine's. */
   private readonly historyClient: PublicClient
 
@@ -897,6 +931,11 @@ export class Engine {
   /** otto/mamoru#389: the position history read so far, as the operator saves it. */
   storedHistory(): StoredHistoryCursor {
     return storeHistoryCursor(this.historyCursor)
+  }
+
+  /** otto/mamoru#486 r6: how far a backfill under way is read (-1: none), so the operator keeps each slice of it. */
+  get historyBackfillThrough(): bigint {
+    return this.historyCursor.backfill?.hash ? this.historyCursor.backfill.through : -1n
   }
 
   /** How far the position history is read (-1: not yet). */
@@ -972,6 +1011,8 @@ export class Engine {
     this.depositsAfter = cfg.depositsAfter
     this.historyFromBlock = cfg.historyFromBlock ?? cfg.depositsAfter
     for (const [id, h] of cfg.preHistory ?? []) this.preHistory.set(id, h)
+    this.mintScan = cfg.mintScan ?? null
+    this.preScan = cfg.preScan ?? null
     for (const s of cfg.sessions) this.addSession(s)
     for (const u of cfg.priorIncluded ?? []) this.ledger.recordIncluded(u.permissionId, u.calls)
     for (const op of cfg.carried ?? []) if (op.userOpHash && op.nonce !== undefined && op.prepareBlock !== undefined) this.released.push(op)
@@ -1067,28 +1108,67 @@ export class Engine {
     // otto/mamoru#486 final pass: every position needs its mint block, one in the cursor too: being in the cursor says
     // its history is read from the activation, not from its mint.
     const unknown = this.allowedTokenIds.filter((id) => !this.mintedAt.has(id.toString()))
-    if (unknown.length && Date.now() >= this.mintReadAt) {
-      try {
-        const { minted, through, throughHash } = await readMintBlocks(this.historyClient, unknown, this.registry)
-        for (const [id, block] of minted) this.mintedAt.set(id, block)
-        if (minted.size) this.hooks.onMintBlocks?.(minted)
-        const missing = unknown.filter((id) => !minted.has(id.toString()))
-        const absent = missing.length && this.cfg.proveNonexistent ? await this.cfg.proveNonexistent(missing, throughHash).catch(() => [] as string[]) : []
-        for (const id of absent) this.mintedAt.set(id, through + 1n)
-        const open = missing.length - absent.length
-        this.mintReadAt = open > 0 ? Date.now() + MINT_READ_RETRY_MS : 0
-        this.mintReadError = open > 0 ? `no mint found at or below block ${through} and no proof the token did not exist there` : ''
-      } catch (e) {
-        this.mintReadAt = Date.now() + MINT_READ_RETRY_MS
-        // The proxy's own words (viem's `details`: why the range was queued) before viem's generic first line.
-        const details = (e as { details?: unknown })?.details
-        this.mintReadError = typeof details === 'string' && details ? `${details.slice(0, 200)}; ${thrownSummary(e)}` : thrownSummary(e)
-      }
-    }
+    if (unknown.length && Date.now() >= this.mintReadAt) await this.scanMints(unknown)
     const before = this.prefixNeeded()
     if (before.length && Date.now() >= this.preReadAt) await this.readPreHistory(before)
     const pending = new Set([...this.allowedTokenIds.filter((id) => !this.mintedAt.has(id.toString())), ...this.prefixNeeded()].map(String))
     return [...pending].map(BigInt)
+  }
+
+  /** otto/mamoru#486 r6: the lane's slice width now: `step`, or narrower while its keyed escape serves less in a request. */
+  private laneStep(step: bigint): bigint {
+    const n = this.laneNarrow
+    if (!n || Date.now() >= n.until) return step
+    return step === 0n || n.blocks < step ? n.blocks : step
+  }
+
+  /** otto/mamoru#486 r6: a lane refusal that says how wide a range its keyed escape reads in one request narrows the slices. */
+  private heardLane(detail: string | undefined): void {
+    const blocks = laneEscapeBlocks(detail)
+    if (blocks !== null && blocks > 0n) this.laneNarrow = { blocks, until: Date.now() + LANE_ESCAPE_HOLD_MS }
+  }
+
+  /**
+   * otto/mamoru#486 r6: one slice of the mint-block scan of every position without one: [through + 1, through + slice]
+   * up to the finalized block, kept (`onMintScan`) once read, so a restart goes on from there. A position not in the scan
+   * under way starts a new one with all of them. Done at the finalized block: an id still not found is floored after it
+   * only on proof that its token did not exist there (`proveNonexistent`); otherwise it waits.
+   */
+  private async scanMints(unknown: bigint[]): Promise<void> {
+    try {
+      const fin = (await this.client.getBlock({ blockTag: 'finalized' })).number
+      if (fin === null || fin === undefined) throw new Error('no finalized block')
+      const want = unknown.map(String)
+      if (!this.mintScan || want.some((id) => !this.mintScan!.ids.includes(id))) this.mintScan = { ids: want, through: -1n }
+      const scan = this.mintScan
+      if (scan.through < fin) {
+        const step = this.laneStep(this.cfg.mintScanBlocks ?? MINT_SCAN_BLOCKS)
+        const to = step > 0n && scan.through + step < fin ? scan.through + step : fin
+        const ids = scan.ids.filter((id) => !this.mintedAt.has(id)).map(BigInt)
+        const { minted } = await readMintBlocks(this.historyClient, ids, this.registry, { from: scan.through + 1n, to })
+        for (const [id, block] of minted) this.mintedAt.set(id, block)
+        if (minted.size) this.hooks.onMintBlocks?.(minted)
+        scan.through = to
+      }
+      const missing = scan.ids.filter((id) => !this.mintedAt.has(id))
+      if (scan.through >= fin && missing.length) {
+        const hash = (await this.client.getBlock({ blockNumber: scan.through })).hash
+        const absent = this.cfg.proveNonexistent ? await this.cfg.proveNonexistent(missing.map(BigInt), hash).catch(() => [] as string[]) : []
+        for (const id of absent) this.mintedAt.set(id, scan.through + 1n)
+      }
+      const open = scan.ids.filter((id) => !this.mintedAt.has(id))
+      if (!open.length) this.mintScan = null
+      this.hooks.onMintScan?.(this.mintScan)
+      // Done and still open: wait for the proof; a slice still to read: go on at the next review.
+      this.mintReadAt = open.length && scan.through >= fin ? Date.now() + MINT_READ_RETRY_MS : 0
+      this.mintReadError = open.length && scan.through >= fin ? `no mint found at or below block ${scan.through} and no proof the token did not exist there` : ''
+    } catch (e) {
+      this.mintReadAt = Date.now() + MINT_READ_RETRY_MS
+      // The proxy's own words (viem's `details`: why the range was queued) before viem's generic first line.
+      const details = (e as { details?: unknown })?.details
+      this.heardLane(typeof details === 'string' ? details : undefined)
+      this.mintReadError = typeof details === 'string' && details ? `${details.slice(0, 200)}; ${thrownSummary(e)}` : thrownSummary(e)
+    }
   }
 
   /** otto/mamoru#486 final pass: positions minted before the activation whose history before it is not read yet. */
@@ -1103,9 +1183,11 @@ export class Engine {
   }
 
   /**
-   * otto/mamoru#486 final pass: the history of `ids` from their mints to the block before the activation, in one read on
-   * the history lane (all of it at or below the finalized block, or it waits). Kept only when that block's hash is the
-   * same before and after the read (gate of #339); then once for good (`onPreHistory`). A failure waits MINT_READ_RETRY_MS.
+   * otto/mamoru#486 final pass, r6: the history of `ids` from their mints to the block before the activation, on the
+   * history lane (all of it at or below the finalized block, or it waits), in `historyFinalizedStep` slices. Each slice
+   * is kept (`onPreScan`) only when its last block's hash is the same before and after the read, and the block before it
+   * still has the hash the scan was kept with (gate of #339); a restart goes on from there. Whole: each id's part is kept
+   * for good (`onPreHistory`). A failure waits MINT_READ_RETRY_MS.
    */
   private async readPreHistory(ids: bigint[]): Promise<void> {
     const end = this.historyFromBlock - 1n
@@ -1113,19 +1195,37 @@ export class Engine {
       const fin = (await this.client.getBlock({ blockTag: 'finalized' })).number
       if (fin === null || fin === undefined || end > fin) throw new Error(`block ${end} is not finalized yet`)
       const from = ids.reduce((m, id) => (this.mintedAt.get(id.toString())! < m ? this.mintedAt.get(id.toString())! : m), end)
-      const before = (await this.client.getBlock({ blockNumber: end })).hash
-      const events = await readPositionHistory(this.historyClient, ids, from, end, this.registry)
-      if ((await this.client.getBlock({ blockNumber: end })).hash !== before) throw new Error(`block ${end} changed hash during the read`)
-      for (const id of ids) {
-        const m = this.mintedAt.get(id.toString())!
-        const h: PreHistory = { from: m, through: end, events: events.filter((e) => e.tokenId === id && e.blockNumber >= m) }
+      const want = ids.map(String)
+      let scan = this.preScan
+      if (!scan || scan.from > from || scan.through >= end + 1n || want.some((id) => !scan!.ids.includes(id)) || (await this.client.getBlock({ blockNumber: scan.through })).hash !== scan.hash) scan = null
+      const read = scan ?? { ids: want, from, through: from - 1n, hash: '0x' as Hex, events: [] }
+      const stepBlocks = this.laneStep(this.cfg.historyFinalizedStep ?? 0n)
+      const to = stepBlocks > 0n && read.through + stepBlocks < end ? read.through + stepBlocks : end
+      const before = (await this.client.getBlock({ blockNumber: to })).hash
+      const events = await readPositionHistory(this.historyClient, read.ids.map(BigInt), read.through + 1n, to, this.registry)
+      if ((await this.client.getBlock({ blockNumber: to })).hash !== before) throw new Error(`block ${to} changed hash during the read`)
+      if (scan && (await this.client.getBlock({ blockNumber: scan.through })).hash !== scan.hash) throw new Error(`block ${scan.through} changed hash during the read`)
+      const next: PreScan = { ids: read.ids, from: read.from, through: to, hash: before, events: [...read.events, ...events] }
+      if (to < end) {
+        this.preScan = next
+        this.hooks.onPreScan?.(next)
+        this.preReadAt = 0
+        return
+      }
+      for (const id of next.ids.map(BigInt)) {
+        const m = this.mintedAt.get(id.toString())
+        if (m === undefined) continue
+        const h: PreHistory = { from: m, through: end, events: next.events.filter((e) => e.tokenId === id && e.blockNumber >= m) }
         this.preHistory.set(id.toString(), h)
         this.hooks.onPreHistory?.(id.toString(), h)
       }
+      this.preScan = null
+      this.hooks.onPreScan?.(null)
       this.preReadAt = 0
     } catch (e) {
       this.preReadAt = Date.now() + MINT_READ_RETRY_MS
       const details = (e as { details?: unknown })?.details
+      this.heardLane(typeof details === 'string' ? details : undefined)
       this.mintReadError = `history before the activation not read: ${typeof details === 'string' && details ? details.slice(0, 200) : thrownSummary(e)}`
     }
   }
@@ -1218,7 +1318,7 @@ export class Engine {
       ...(this.cfg.catchUpBlocks !== undefined ? { catchUpBlocks: this.cfg.catchUpBlocks, depositsCursor: this.depositsCursor } : {}),
       ...(this.historyLean() ? { historyLean: this.historyLean() } : {}),
       ...(this.historyClient !== this.client ? { historyClient: this.historyClient } : {}),
-      ...(this.cfg.historyFinalizedStep !== undefined ? { historyFinalizedStep: this.cfg.historyFinalizedStep } : {}),
+      ...(this.cfg.historyFinalizedStep !== undefined ? { historyFinalizedStep: this.laneStep(this.cfg.historyFinalizedStep), onHistoryDeferred: (d: string) => this.heardLane(d) } : {}),
       // otto/mamoru#486: with mint lookups (Base behind HyperSync), history that cannot be read now never stops a review.
       ...(this.cfg.mintLookup ? { historyDeferrable: true, ...(historyPending.length ? { historyPending } : {}), ...this.prefixInput(historyPending) } : {}),
       poolCache: this.cfg.poolCache,
@@ -1266,9 +1366,14 @@ export class Engine {
       this.pendingRetune = null
     }
     if (!this.cfg.decideOnly) {
-      await this.watchReleased()
-      await this.resumePending()
-      await this.resumeIncluded()
+      // otto/mamoru#486 r6: an op whose effects need a principal still being read (a carried harvest after the upgrade)
+      // stays where it is, applied at a later review; this review goes on, and its observation reads that history.
+      const later = (e: unknown) => {
+        if (!(e instanceof HistoryPendingError)) throw e
+      }
+      await this.watchReleased().catch(later)
+      await this.resumePending().catch(later)
+      await this.resumeIncluded().catch(later)
     }
     // A bridge-out settled failed by the resumes above (a late revert, unincludable) holds bridging before this review decides.
     this.reportBridgeFailures()
@@ -2650,7 +2755,7 @@ export class Engine {
     // otto/mamoru#486 final pass: a position minted before the activation counts its history before it too; not read yet,
     // nothing is harvested from it (its principal is not known).
     const prefix = this.prefixOf(tokenId)
-    if (prefix === null) throw new ReasonError('OBS_RPC_UNAVAILABLE', `position ${tokenId}: its history from its mint is not read yet`)
+    if (prefix === null) throw new HistoryPendingError(`position ${tokenId}: its history from its mint is not read yet`)
     const c = this.historyCursor
     const held = this.heldHistory.get(String(tokenId))
     const read =

@@ -657,7 +657,7 @@ export async function bootOperator(o: BootOptions) {
     onError: (label, method, kind) => safeMetrics(() => rpcMetrics.recordError(label, method, kind === 'rate' ? 'rateCapacity' : kind === 'timeout' ? 'timeout' : 'other')),
     alsoPause: sharedLimiter(),
   })
-  const proxy = startRpcProxy(o.rpcUrl, { metrics: rpcMetrics, quota, readCache: true, chainId: chain.chainId, proven: chain.proven, keyedLogMaxRequests: 4n, chainTail, historyStateFile: join(o.stateDir, `history-lane-${chain.chainId}.json`), ...(o.shadow ? { shadow: true } : {}) })
+  const proxy = startRpcProxy(o.rpcUrl, { metrics: rpcMetrics, quota, readCache: true, chainId: chain.chainId, proven: chain.proven, keyedLogMaxRequests: 4n, chainTail, ...(o.shadow ? { shadow: true } : {}) })
   // The flow-cover backfill reads its finalized history from HyperSync as the proxy reads wide log ranges: same token,
   // same per-process minute budget, never against a loopback upstream (a fork).
   const backfillHyper = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(new URL(o.rpcUrl).hostname) ? null : hypersyncFromEnv(chain.chainId)
