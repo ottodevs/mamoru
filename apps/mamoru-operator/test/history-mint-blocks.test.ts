@@ -3,12 +3,13 @@
 // history from its mint, never from the account's activation. An NFT sent to the Safe counts from its mint too: the
 // principal its earlier owner decreased and did not collect is still owed with it.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { numberToHex, toEventSelector, type Hex } from 'viem'
+import { createPublicClient, http, numberToHex, toEventSelector, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { POLICIES, grantKey, instantiateGrant } from '@mamoru/policy'
 import { permissionIdOf, toSmartSession } from '@mamoru/account/sessions'
 import { address, baseRegistry } from '@mamoru/registry'
+import { provenNonexistent } from '@mamoru/rpc'
 import { Engine, type EngineSession } from '@mamoru/scenarios/driver/engine.ts'
 import { FakeChain } from '../../../packages/rpc/test/fake-chain.ts'
 import { historyLaneUrl, startRpcProxy } from '../src/rpc-proxy.ts'
@@ -57,7 +58,7 @@ function view(): FakeChain {
 }
 
 type Hooked = { minted: Map<string, bigint>[] }
-const engine = (rpcUrl: string, o: { ids: bigint[]; lean?: boolean; mintedAt?: Record<string, string>; historyRpcUrl?: string } & Partial<Hooked>) => {
+const engine = (rpcUrl: string, o: { ids: bigint[]; lean?: boolean; mintedAt?: Record<string, string>; historyRpcUrl?: string; proveNonexistent?: (ids: readonly bigint[], hash: Hex) => Promise<string[]> } & Partial<Hooked>) => {
   const hooked: Hooked = { minted: [] }
   const e = new Engine(
     {
@@ -74,7 +75,7 @@ const engine = (rpcUrl: string, o: { ids: bigint[]; lean?: boolean; mintedAt?: R
       historyFromBlock: ORIGIN,
       sessions: sessions(),
       catchUpBlocks: 40_000n,
-      ...(o.lean ? { historyLean: () => true, mintedAt: o.mintedAt ?? {}, mintLookup: true, historyFinalizedStep: 0n, ...(o.historyRpcUrl ? { historyRpcUrl: o.historyRpcUrl } : {}) } : {}),
+      ...(o.lean ? { historyLean: () => true, mintedAt: o.mintedAt ?? {}, mintLookup: true, historyFinalizedStep: 0n, ...(o.historyRpcUrl ? { historyRpcUrl: o.historyRpcUrl } : {}), ...(o.proveNonexistent ? { proveNonexistent: o.proveNonexistent } : {}) } : {}),
     },
     { waitBlock: async () => {}, onMintBlocks: (m) => hooked.minted.push(new Map(m)) },
   )
@@ -126,40 +127,60 @@ describe('mint blocks for every position (otto/mamoru#461 step 1)', () => {
     expect(again.requests.filter(isMintRead)).toEqual([])
   })
 
-  test('a failed mint read: the review fails, nothing is read from the activation, and it is read again only after the wait', async () => {
-    const chain = view()
+  test('a failed mint read: the review still decides (no harvest of that position), nothing is read from the activation, read again after the wait', async () => {
+    const [chain, ref] = [view(), view()]
     let refuse = true
     chain.onRequest = (r) => {
       if (refuse && isMintRead(r)) throw Object.assign(new Error('history range queued'), { code: -32002 })
     }
-    const s = chain.serve()
-    stops.push(s.stop)
+    const [s, t] = [chain.serve(), ref.serve()]
+    stops.push(s.stop, t.stop)
     const { e, hooked } = engine(s.url, { ids: [13n], lean: true })
-    const first = await e.review()
-    expect(first.kind).toBe('observation-failed')
-    if (first.kind !== 'observation-failed') throw new Error('unreachable')
-    expect(first.code).toBe('OBS_RPC_UNAVAILABLE')
-    expect(first.detail).toContain('mint block of position 13')
+    const reference = engine(t.url, { ids: [13n] })
+    const [first, y] = [await e.review(), await reference.e.review()]
+    if (first.kind !== 'decided' || y.kind !== 'decided') throw new Error(`${first.kind} / ${y.kind}`)
+    // Marked, on the conservative bound (all collectable is principal), and the same decision as with its history read.
+    expect(first.observation.historyPending).toEqual([13n])
+    const p13 = first.observation.positions.find((p) => p.tokenId === 13n)!
+    expect([p13.principalOwed0, p13.principalOwed1]).toEqual([p13.collectable0, p13.collectable1])
+    expect(plain(first.record.decision)).toEqual(plain(y.record.decision))
+    expect(e.mintReadIssue).toContain('queued')
     expect(historyReads(chain)).toEqual([])
     expect(chain.requests.filter(isMintRead).length).toBe(1)
-    // At once again: not asked (MINT_READ_RETRY_MS), still failing.
-    expect((await e.review()).kind).toBe('observation-failed')
+    // At once again: not asked (MINT_READ_RETRY_MS).
+    expect((await e.review()).kind).toBe('decided')
     expect(chain.requests.filter(isMintRead).length).toBe(1)
-    // After the wait, the read answers.
+    // After the wait, the read answers and the history is read from the mint.
     refuse = false
     ;(e as unknown as { mintReadAt: number }).mintReadAt = 0
-    expect((await e.review()).kind).toBe('decided')
+    const done = await e.review()
+    if (done.kind !== 'decided') throw new Error(done.kind)
+    expect(done.observation.historyPending).toBeUndefined()
     expect(hooked.minted).toEqual([new Map([['13', 820n]])])
+    expect(historyReads(chain).length).toBeGreaterThan(0)
     expect(historyReads(chain).every((r) => BigInt(r.params[0].fromBlock) >= 820n)).toBe(true)
   })
 
-  test('a position minted above the finalized block: no history at or below it, nothing kept as its mint', async () => {
+  /** Two independent providers that answer ownerOf (FakeChain: the position manager's nonexistent-token revert for an unknown id). */
+  const trusted = (c: () => FakeChain) => {
+    const servers = [c().serve(), c().serve()]
+    stops.push(...servers.map((x) => x.stop))
+    return servers.map((x) => createPublicClient({ transport: http(x.url, { retryCount: 0 }) }))
+  }
+
+  test('a position minted above the finalized block, proven nonexistent there by both providers: floored, never kept as a mint', async () => {
     const [lean, ref] = [view(), view()]
     // The fake answers ownerOf at any block: 14 is left out of its positions, so it has no owner at the finalized block.
+    const without14 = () => {
+      const c = view()
+      c.positions.splice(c.positions.findIndex((p) => p.tokenId === 14n), 1)
+      return c
+    }
     for (const c of [lean, ref]) c.positions.splice(c.positions.findIndex((p) => p.tokenId === 14n), 1)
     const [a, b] = [lean.serve(), ref.serve()]
     stops.push(a.stop, b.stop)
-    const leaned = engine(a.url, { ids: [14n], lean: true })
+    const clients = trusted(without14)
+    const leaned = engine(a.url, { ids: [14n], lean: true, proveNonexistent: (ids, hash) => provenNonexistent(clients, ids, hash) })
     const reference = engine(b.url, { ids: [14n] })
     const [x, y] = [await leaned.e.review(), await reference.e.review()]
     if (x.kind !== 'decided' || y.kind !== 'decided') throw new Error(`${x.kind} / ${y.kind}`)
@@ -168,21 +189,32 @@ describe('mint blocks for every position (otto/mamoru#461 step 1)', () => {
     expect(historyReads(lean).every((r) => BigInt(r.params[0].fromBlock) >= 1801n)).toBe(true)
   })
 
-  test('a position not found while its token existed at the finalized block: the review waits, nothing floored', async () => {
+  test('a faulty 0x backend beside a provider that proves it: not floored, the position stays pending', async () => {
     const chain = view()
-    // Its mint left out of the answer: ownerOf answers, so it is not taken as minted after the finalized block.
+    // Its mint left out of the answer, and one provider answering an empty revert: no proof it did not exist.
     chain.logs.splice(chain.logs.findIndex((l) => l.topics[3] === word(13n) && l.topics[1] === word(0n)), 1)
     const s = chain.serve()
     stops.push(s.stop)
-    const { e, hooked } = engine(s.url, { ids: [13n], lean: true })
+    const [proves] = trusted(() => {
+      const c = view()
+      c.positions.splice(c.positions.findIndex((p) => p.tokenId === 13n), 1)
+      return c
+    })
+    const faulty = view()
+    faulty.failRead(NPM, 'ownerOf(uint256)')
+    const f = faulty.serve()
+    stops.push(f.stop)
+    const clients = [proves!, createPublicClient({ transport: http(f.url, { retryCount: 0 }) })]
+    const { e, hooked } = engine(s.url, { ids: [13n], lean: true, proveNonexistent: (ids, hash) => provenNonexistent(clients, ids, hash) })
     const r = await e.review()
-    if (r.kind !== 'observation-failed') throw new Error(r.kind)
-    expect(r.detail).toContain('existed there')
+    if (r.kind !== 'decided') throw new Error(r.kind)
+    expect(r.observation.historyPending).toEqual([13n])
+    expect(e.mintReadIssue).toContain('no proof')
     expect(hooked.minted).toEqual([])
     expect(historyReads(chain)).toEqual([])
   })
 
-  test('through the proxy with HyperSync down: the mint read is queued, no keyed page is asked, the review waits', async () => {
+  test('through the proxy with HyperSync down: the mint read is queued, no keyed history page is asked, the review still decides', async () => {
     const [up, wit] = [view(), view()]
     const served: Record<string, { url: string; stop: () => void }> = { [UPSTREAM]: up.serve(), [WITNESS]: wit.serve() }
     const hsAsked: unknown[] = []
@@ -207,10 +239,11 @@ describe('mint blocks for every position (otto/mamoru#461 step 1)', () => {
     const url = `${proxy.url}c/engine`
     const { e } = engine(url, { ids: [13n], lean: true, historyRpcUrl: historyLaneUrl(url) })
     const r = await e.review()
-    expect(r.kind).toBe('observation-failed')
-    if (r.kind !== 'observation-failed') throw new Error('unreachable')
-    expect(r.detail).toContain('queued')
-    expect(hsAsked.length).toBe(1)
-    expect([...up.requests, ...wit.requests].filter((q) => q.method === 'eth_getLogs')).toEqual([])
+    if (r.kind !== 'decided') throw new Error(r.kind)
+    expect(r.observation.historyPending).toEqual([13n])
+    expect(e.mintReadIssue).toContain('queued')
+    expect(hsAsked.length).toBeGreaterThanOrEqual(1)
+    // No position-manager log read reached a provider (the deposits read is the engine's own, not history).
+    expect([...up.requests, ...wit.requests].filter((q) => q.method === 'eth_getLogs' && q.params[0]?.address?.toLowerCase() === NPM.toLowerCase())).toEqual([])
   })
 })

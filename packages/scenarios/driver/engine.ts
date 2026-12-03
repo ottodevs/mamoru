@@ -497,8 +497,10 @@ export type EngineConfig = {
   /**
    * otto/mamoru#461 (step 1): with `historyLean` on, the mint block of a position new to the history cursor that
    * `mintedAt` does not know is read (readMintBlocks: one eth_getLogs of the position manager's mints up to the finalized
-   * block) and handed to `onMintBlocks`, once. Until it is known the review fails OBS_RPC_UNAVAILABLE (read again after
-   * MINT_READ_RETRY_MS) instead of reading that position's history from the account's activation. Absent: as before.
+   * block) and handed to `onMintBlocks`, once; until then that position's history is not read (never from the account's
+   * activation) and it takes the conservative principal bound (ObserveInput.historyPending), read again after
+   * MINT_READ_RETRY_MS. otto/mamoru#486: a history read the proxy queues no longer fails the review either
+   * (ObserveInput.historyDeferrable): exits and every other decision are made, only harvests wait. Absent: as before.
    */
   mintLookup?: boolean
   /**
@@ -509,6 +511,12 @@ export type EngineConfig = {
   historyRpcUrl?: string
   /** otto/mamoru#461 (step 1): ObserveInput.historyFinalizedStep (0: the finalized part in one read). Absent: as before. */
   historyFinalizedStep?: bigint
+  /**
+   * otto/mamoru#486: which of `ids` did not exist at the block `hash` (positive proof by independent providers:
+   * provenNonexistent). A position not found by the mint read is floored after that block only when proven here.
+   * Absent: never floored; read again until its mint is found.
+   */
+  proveNonexistent?: (ids: readonly bigint[], hash: Hex) => Promise<string[]>
   /** Session uses already confirmed on chain before this engine started (restart): replayed into the ledger so caps and usage limits count them. */
   priorIncluded?: { permissionId: Hex; calls: Execution[] }[]
   /**
@@ -1027,34 +1035,36 @@ export class Engine {
   }
 
   async observe(): Promise<Observation> {
-    await this.resolveMintBlocks()
-    return this.withAdmission(await this.observeChain())
+    const pending = await this.resolveMintBlocks()
+    return this.withAdmission(await this.observeChain(pending))
   }
 
   /**
    * otto/mamoru#461 (step 1): the mint block of every position whose history the cursor has yet to read (`mintLookup`),
    * so that history starts at the mint and never at the account's activation. One read for every id without one; what
-   * it finds is kept (`onMintBlocks`). An id with no mint at or below the finalized block read up to, and no token then
-   * (`absent`), has no history there: its floor is the block after (kept in memory only, not as a mint). Unknown after a
-   * failed read, or not found while its token existed: the review fails OBS_RPC_UNAVAILABLE and the read is tried again
-   * after MINT_READ_RETRY_MS.
+   * it finds is kept (`onMintBlocks`). otto/mamoru#486: an id not found is floored after the finalized block read up to
+   * only on positive proof that its token did not exist there (`proveNonexistent`, in memory only); otherwise it stays
+   * unknown and is read again after MINT_READ_RETRY_MS. Returns the positions still without one, new to the cursor:
+   * their history is not read in this review (ObserveInput.historyPending).
    */
-  private async resolveMintBlocks(): Promise<void> {
-    if (!this.cfg.mintLookup || !this.historyLean()) return
+  private async resolveMintBlocks(): Promise<bigint[]> {
+    if (!this.cfg.mintLookup || !this.historyLean()) return []
     const c = this.historyCursor
     const held = c.fromBlock === this.historyFromBlock ? c.ids : new Set<string>()
     const unknown = this.allowedTokenIds.filter((id) => !this.mintedAt.has(id.toString()))
     const fresh = () => unknown.filter((id) => !held.has(id.toString()) && !this.mintedAt.has(id.toString()))
-    if (fresh().length === 0) return
+    if (fresh().length === 0) return []
     if (Date.now() >= this.mintReadAt) {
       try {
-        const { minted, through, absent } = await readMintBlocks(this.historyClient, unknown, this.registry)
+        const { minted, through, throughHash } = await readMintBlocks(this.historyClient, unknown, this.registry)
         for (const [id, block] of minted) this.mintedAt.set(id, block)
         if (minted.size) this.hooks.onMintBlocks?.(minted)
+        const missing = unknown.filter((id) => !minted.has(id.toString()))
+        const absent = missing.length && this.cfg.proveNonexistent ? await this.cfg.proveNonexistent(missing, throughHash).catch(() => [] as string[]) : []
         for (const id of absent) this.mintedAt.set(id, through + 1n)
-        const open = unknown.length - minted.size - absent.length
+        const open = missing.length - absent.length
         this.mintReadAt = open > 0 ? Date.now() + MINT_READ_RETRY_MS : 0
-        this.mintReadError = open > 0 ? `no mint found at or below block ${through} for a position that existed there` : ''
+        this.mintReadError = open > 0 ? `no mint found at or below block ${through} and no proof the token did not exist there` : ''
       } catch (e) {
         this.mintReadAt = Date.now() + MINT_READ_RETRY_MS
         // The proxy's own words (viem's `details`: why the range was queued) before viem's generic first line.
@@ -1062,8 +1072,12 @@ export class Engine {
         this.mintReadError = typeof details === 'string' && details ? `${details.slice(0, 200)}; ${thrownSummary(e)}` : thrownSummary(e)
       }
     }
-    const left = fresh()
-    if (left.length) throw new ReasonError('OBS_RPC_UNAVAILABLE', `history: mint block of position ${left.join(', ')} not known yet, read again later${this.mintReadError ? ` (${this.mintReadError})` : ''}`)
+    return fresh()
+  }
+
+  /** otto/mamoru#486: why the last mint read left a position without its block ('' when none did). */
+  get mintReadIssue(): string {
+    return this.mintReadError
   }
 
   /**
@@ -1117,7 +1131,7 @@ export class Engine {
     return [...new Set([...this.cfg.policy.buckets.flatMap((b) => b.vaults ?? []), ...own])]
   }
 
-  private async observeChain(): Promise<Observation> {
+  private async observeChain(historyPending: bigint[] = []): Promise<Observation> {
     const live = this.journal.live
     const obs = await observe(this.client, {
       chainId: this.cfg.chainId,
@@ -1133,6 +1147,8 @@ export class Engine {
       ...(this.historyLean() ? { historyLean: this.historyLean() } : {}),
       ...(this.historyClient !== this.client ? { historyClient: this.historyClient } : {}),
       ...(this.cfg.historyFinalizedStep !== undefined ? { historyFinalizedStep: this.cfg.historyFinalizedStep } : {}),
+      // otto/mamoru#486: with mint lookups (Base behind HyperSync), history that cannot be read now never stops a review.
+      ...(this.cfg.mintLookup ? { historyDeferrable: true, ...(historyPending.length ? { historyPending } : {}) } : {}),
       poolCache: this.cfg.poolCache,
       intents: this.cfg.intents?.() ?? { paused: false, exitRequested: false },
       slot: live ? { opId: live.opId, state: live.state } : null,

@@ -18,7 +18,7 @@ const rpcLog = (block: number) => ({ address: ADDR, topics: [TOPIC], data: '0x',
 const LOGS = [1_000, 3_000, 8_500, 9_400]
 
 /** Providers with 1,000-block log pages (two pages: 2,000 blocks), finalized at 9,000, head 10,000; HyperSync refusing for rate or answering. */
-function world(o: { hyperUp?: boolean } = {}) {
+function world(o: { hyperUp?: boolean; page?: number; maxPages?: number } = {}) {
   const pages: { url: string; from: number; to: number }[] = []
   const hsBodies: any[] = []
   const fetch = async (url: string, init: RequestInit) => {
@@ -27,7 +27,9 @@ function world(o: { hyperUp?: boolean } = {}) {
       hsBodies.push(body)
       if (!o.hyperUp) return new Response('', { status: 429 })
       const rows = LOGS.filter((b) => b >= body.from_block && b < body.to_block).map((b) => ({ ...rpcLog(b), block_number: b, block_hash: blockHash(b), transaction_hash: rpcLog(b).transactionHash, transaction_index: 0, log_index: 0, topic0: TOPIC }))
-      return Response.json({ data: [{ logs: rows }], archive_height: 9_500, next_block: body.to_block })
+      const next = Math.min(body.to_block, body.from_block + (o.page ?? 1_000_000))
+      const rows2 = rows.filter((l) => l.block_number < next)
+      return Response.json({ data: [{ logs: rows2 }], archive_height: 9_500, next_block: next })
     }
     const answer = (result: unknown) => Response.json({ jsonrpc: '2.0', id: body.id, result })
     if (body.method === 'eth_chainId') return answer('0x2105')
@@ -38,12 +40,14 @@ function world(o: { hyperUp?: boolean } = {}) {
     pages.push({ url, from, to })
     return answer(LOGS.filter((b) => b >= from && b <= to).map(rpcLog))
   }
-  const hypersync: HyperSyncConfig = { url: HS, token: TOKEN, limiter: new MinuteLimiter(100), fetch }
+  const hypersync: HyperSyncConfig = { url: HS, token: TOKEN, limiter: new MinuteLimiter(100), fetch, ...(o.maxPages ? { maxPages: o.maxPages } : {}) }
   return { fetch, hypersync, pages, hsBodies }
 }
 
-function proxyOf(w: ReturnType<typeof world>, o: { hypersync?: HyperSyncConfig | null } = {}) {
+function proxyOf(w: ReturnType<typeof world>, o: { hypersync?: HyperSyncConfig | null; stuckAttempts?: number; pagesPerHour?: number } = {}) {
   return startRpcProxy(UPSTREAM, {
+    ...(o.stuckAttempts !== undefined ? { historyStuckAttempts: o.stuckAttempts } : {}),
+    ...(o.pagesPerHour !== undefined ? { historyKeyedPagesPerHour: o.pagesPerHour } : {}),
     fetch: w.fetch,
     fallbacks: [WITNESS],
     logRanges: { 'rpc-upstream.test': 1_000, 'publicnode.com': 1_000 },
@@ -141,6 +145,57 @@ describe('the history lane (otto/mamoru#461 step 1)', () => {
       expect(w.pages).toEqual([])
     } finally {
       proxy.stop()
+    }
+  })
+
+  // otto/mamoru#486: a range HyperSync needs more pages for than one request's budget completes across requests.
+  test('a 2-page scan with a 1-page budget per request completes across requests, resuming where it stopped', async () => {
+    const w = world({ hyperUp: true, page: 4_500, maxPages: 1 })
+    const proxy = proxyOf(w)
+    try {
+      const url = historyLaneUrl(`${proxy.url}c/engine`)
+      const first = await getLogs(url, 0, 8_999)
+      expect(historyQueued(first.error)).toBe(true)
+      expect((first.error?.data as { covered?: string }).covered).toBe(hex(4_499))
+      const second = await getLogs(url, 0, 8_999)
+      expect((second.result ?? []).map((l: any) => Number(l.blockNumber))).toEqual([1_000, 3_000, 8_500])
+      // Two HyperSync pages in all (the second from block 4,500, not from 0 again), the spot page from the providers.
+      expect(w.hsBodies.map((b) => b.from_block)).toEqual([0, 4_500])
+      expect(w.pages).toEqual([{ url: UPSTREAM, from: 8_990, to: 8_999 }])
+    } finally {
+      proxy.stop()
+    }
+  })
+
+  test('a stuck range (HyperSync refusing) is read on from the keyed providers, throttled per hour, and ends', async () => {
+    const w = world()
+    const proxy = proxyOf(w, { stuckAttempts: 2, pagesPerHour: 6 })
+    try {
+      const url = historyLaneUrl(`${proxy.url}c/engine`)
+      // 1st: no progress, no keyed page. 2nd: stuck, 4 keyed pages. 3rd: the 2 left this hour. 4th: none left.
+      for (let i = 0; i < 4; i++) expect(historyQueued((await getLogs(url, 1_000, 8_999)).error)).toBe(true)
+      expect(w.pages.map((x) => [x.from, x.to])).toEqual([
+        [1_000, 1_999],
+        [2_000, 2_999],
+        [3_000, 3_999],
+        [4_000, 4_999],
+        [5_000, 5_999],
+        [6_000, 6_999],
+      ])
+    } finally {
+      proxy.stop()
+    }
+    const w2 = world()
+    const proxy2 = proxyOf(w2, { stuckAttempts: 2, pagesPerHour: 20 })
+    try {
+      const url = historyLaneUrl(`${proxy2.url}c/engine`)
+      let r = await getLogs(url, 1_000, 8_999)
+      for (let i = 0; i < 5 && r.error; i++) r = await getLogs(url, 1_000, 8_999)
+      expect((r.result ?? []).map((l: any) => Number(l.blockNumber))).toEqual([1_000, 3_000, 8_500])
+      // 8 keyed pages for the range, then the spot page; never more than 4 in one request.
+      expect(w2.pages.length).toBe(9)
+    } finally {
+      proxy2.stop()
     }
   })
 

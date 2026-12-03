@@ -438,6 +438,15 @@ export type RpcProxyOptions = {
    */
   historyKeyedMaxBlocks?: number
   /**
+   * otto/mamoru#486: a queued history range that made no progress for this many requests in a row, or for
+   * `historyStuckMs`, is read on from the keyed providers, at most `historyKeyedPagesPerHour` pages an hour for the
+   * whole proxy, so it always ends. Defaults: MAMORU_HISTORY_STUCK_ATTEMPTS (5), MAMORU_HISTORY_STUCK_MS (15 min),
+   * MAMORU_HISTORY_KEYED_PAGES_PER_HOUR (20).
+   */
+  historyStuckAttempts?: number
+  historyStuckMs?: number
+  historyKeyedPagesPerHour?: number
+  /**
    * otto/mamoru#500: the chain tail (chain-tail.ts) for this proxy's chain, or null (the default: off). Built by the boot
    * from MAMORU_CHAIN_TAIL; never for a loopback upstream (a fork is not mainnet). Needs `chainId`.
    */
@@ -1024,10 +1033,10 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       }
     }
     let logs: unknown[] | null = null
-    if (hyper && to - from + 1n > BigInt(hyperMinBlocks)) logs = await hyperRange(filter, from, to, seen, deadline)
-    // otto/mamoru#461 (step 1): a wide finalized history range HyperSync did not serve waits for a later review, never
-    // the keyed providers (live 3 Dec on Base: thousands of keyed requests an hour for history backfills).
-    if (logs === null && hyper && lane.getStore() === true) await queueWideHistory(from, to, deadline)
+    // otto/mamoru#461 (step 1): a wide finalized history range is read from HyperSync across requests, never paged at once
+    // through the keyed providers (live 3 Dec on Base: thousands of keyed requests an hour for history backfills).
+    if (hyper && lane.getStore() === true) logs = await historyRange(filter, from, to, seen, deadline)
+    if (logs === null && hyper && to - from + 1n > BigInt(hyperMinBlocks)) logs = await hyperRange(filter, from, to, seen, deadline)
     logs ??= await providerLogs(filter, from, to, seen, deadline)
     if (tail && tail.mode === 'shadow' && sel && sel.address.length) {
       const component = caller.getStore() ?? 'unlabelled'
@@ -1151,20 +1160,112 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     return [...read.logs.filter((l) => BigInt(l.blockNumber) < tailFrom), ...tail]
   }
   /**
-   * otto/mamoru#461 (step 1): throws HISTORY_QUEUED when more than `historyKeyedMax` blocks of [from, to] are at or below
-   * the finalized block (all of it when that block is unknown); returns otherwise, and the providers read the range.
+   * otto/mamoru#461 step 1, #486: a history-lane range read across requests, by selection and first block. `next`: the
+   * first block not read yet; `logs`: what was read below it (finalized blocks: they never change). `stalls`: requests in
+   * a row HyperSync read nothing of it; `movedAt`: when HyperSync last moved it. `stuck`: read on from the keyed
+   * providers (throttled) until HyperSync moves it again. `hyperOff`: HyperSync disagreed with the providers on it.
    */
-  async function queueWideHistory(from: bigint, to: bigint, deadline: number): Promise<void> {
-    // Two pages of the upstream's range (10,000 blocks when it has none).
-    const upstreamRange = Number.isFinite(logProviders[0]!.logRange) ? logProviders[0]!.logRange : 10_000
-    const historyKeyedMax = opts.historyKeyedMaxBlocks ?? wholeFromEnv('MAMORU_HISTORY_KEYED_MAX_BLOCKS', 2 * upstreamRange)
+  type HistoryProgress = { next: bigint; logs: unknown[]; stalls: number; movedAt: number; touchedAt: number; hyperOff: boolean; stuck: boolean }
+  const historyProgress = new Map<string, HistoryProgress>()
+  /** otto/mamoru#486: when each keyed page of a stuck history range was asked (the last hour's, for the throttle). */
+  const keyedPagesAt: number[] = []
+  const HISTORY_PROGRESS_MAX = 64
+  const HISTORY_PROGRESS_TTL_MS = 6 * 3_600_000
+  /**
+   * otto/mamoru#461 step 1, #486: a history-lane range with more than `historyKeyedMax` blocks at or below the finalized
+   * block, read across requests until it is whole: HyperSync pages as far as this request's share of its budget goes,
+   * and the next request goes on from there (the engine asks the same range again on its next review). A range that
+   * made no progress for `historyStuckAttempts` requests or `historyStuckMs` is read on from the keyed providers, a few
+   * pages a request within `historyKeyedPagesPerHour` for the proxy, so it always ends. Until it is whole: HISTORY_QUEUED.
+   * Whole: the blocks above finalized and the last `hyperSpotBlocks` of it from the providers, compared as hyperRange
+   * does (a difference drops what was read and reads it again from the providers, throttled). Null for a narrower range.
+   */
+  async function historyRange(filter: any, from: bigint, to: bigint, seen: Witnessed, deadline: number): Promise<unknown[] | null> {
+    const pageBlocks = Number.isFinite(logProviders[0]!.logRange) ? logProviders[0]!.logRange : 10_000
+    const keyedMax = opts.historyKeyedMaxBlocks ?? wholeFromEnv('MAMORU_HISTORY_KEYED_MAX_BLOCKS', 2 * pageBlocks)
+    const stuckAttempts = opts.historyStuckAttempts ?? wholeFromEnv('MAMORU_HISTORY_STUCK_ATTEMPTS', 5)
+    const stuckMs = opts.historyStuckMs ?? wholeFromEnv('MAMORU_HISTORY_STUCK_MS', 15 * 60_000)
+    const perHour = opts.historyKeyedPagesPerHour ?? wholeFromEnv('MAMORU_HISTORY_KEYED_PAGES_PER_HOUR', 20)
     const finalized = await finalizedBlock(deadline)
     const end = finalized === null || finalized > to ? to : finalized
-    const deep = end >= from ? end - from + 1n : 0n
-    if (deep <= BigInt(historyKeyedMax)) return
-    const message = `eth_getLogs: history range of ${deep} finalized blocks queued until HyperSync can read it (not paged through the keyed providers)`
+    const sel = selectionOf(filter)
+    if (finalized === null || end < from || end - from + 1n <= BigInt(keyedMax) || !sel) {
+      // Finalized unknown: nothing can be said final; a wide range waits (never paged at once through the keyed providers).
+      if (finalized === null && to - from + 1n > BigInt(keyedMax)) throw queued(from, to, from - 1n, 'the finalized block is not known')
+      return null
+    }
+    const now = Date.now()
+    for (const [k, v] of historyProgress) if (now - v.touchedAt >= HISTORY_PROGRESS_TTL_MS) historyProgress.delete(k)
+    const key = `${JSON.stringify(sel)}|${from}`
+    let p = historyProgress.get(key)
+    if (!p) {
+      while (historyProgress.size >= HISTORY_PROGRESS_MAX) historyProgress.delete(historyProgress.keys().next().value as string)
+      p = { next: from, logs: [], stalls: 0, movedAt: now, touchedAt: now, hyperOff: false, stuck: false }
+      historyProgress.set(key, p)
+    }
+    p.touchedAt = now
+    const was = p.next
+    const component = caller.getStore()
+    if (!p.hyperOff && p.next <= end) {
+      try {
+        const read = await hypersyncLogs(hyper!, filter, p.next, end, {
+          partial: true,
+          deadline: Math.min(deadline, Date.now() + Math.floor((deadline - Date.now()) / 3)),
+          onRequest: (page) => {
+            asked()
+            if (metrics) safeMetrics(() => metrics.recordRequest(HYPERSYNC_LABEL, 'eth_getLogs', page > 0, Date.now(), component))
+          },
+        })
+        if (read.covered >= p.next) {
+          p.logs.push(...read.logs)
+          p.next = read.covered + 1n
+        }
+      } catch (e) {
+        if (metrics && !(e instanceof HyperSyncError && e.kind === 'rate' && e.status === undefined)) safeMetrics(() => metrics.recordFallback(HYPERSYNC_LABEL, 'eth_getLogs'))
+      }
+    }
+    if (p.next > was) Object.assign(p, { stalls: 0, movedAt: now, stuck: false })
+    else if (p.next <= end) {
+      p.stalls++
+      if (p.stalls >= stuckAttempts || now - p.movedAt >= stuckMs) p.stuck = true
+      if (p.stuck) {
+        while (keyedPagesAt.length && now - keyedPagesAt[0]! >= 3_600_000) keyedPagesAt.shift()
+        const pages = Math.min(4, perHour - keyedPagesAt.length)
+        if (pages > 0) {
+          const last = p.next + BigInt(pages * pageBlocks) - 1n < end ? p.next + BigInt(pages * pageBlocks) - 1n : end
+          const used = Number((last - p.next) / BigInt(pageBlocks)) + 1
+          for (let i = 0; i < used; i++) keyedPagesAt.push(now)
+          try {
+            const got = await providerLogs(filter, p.next, last, seen, deadline)
+            console.log(`[rpc] ${proxyName}: history range from ${from}: no progress for ${p.stalls} requests; blocks ${p.next} to ${last} read from the keyed providers (${used} pages, ${Math.max(0, perHour - keyedPagesAt.length)} left this hour)`)
+            p.logs.push(...got)
+            p.next = last + 1n
+          } catch (e) {
+            console.log(`[rpc] ${proxyName}: history range from ${from}: keyed pages ${p.next} to ${last} failed: ${providerWords((e as any)?.rpc?.message ?? (e as Error).message).slice(0, 120)}`)
+          }
+        }
+      }
+    }
+    if (p.next <= end) throw queued(from, to, p.next - 1n, 'until HyperSync, or the throttled keyed providers, have read it')
+    // Whole up to the finalized block: the providers read the blocks above it and the last ones of it, to compare.
+    historyProgress.delete(key)
+    const spotFrom = end + 1n - BigInt(hyperSpotBlocks) > from ? end + 1n - BigInt(hyperSpotBlocks) : from
+    const tail = await providerLogs(filter, spotFrom, to, seen, deadline)
+    const inOverlap = (l: any) => BigInt(l.blockNumber) >= spotFrom && BigInt(l.blockNumber) <= end
+    const mine = p.logs.filter((l: any) => BigInt(l.blockNumber) >= from && BigInt(l.blockNumber) <= end)
+    if (!sameLogs(mine.filter(inOverlap) as RpcLog[], tail.filter(inOverlap) as RpcLog[])) {
+      console.warn(`[rpc] eth_getLogs history: logs of blocks ${spotFrom} to ${end} differ from the RPC providers'; read again from them`)
+      if (metrics) safeMetrics(() => (metrics.recordLogRange(HYPERSYNC_LABEL, 'hash_mismatch'), metrics.recordFallback(HYPERSYNC_LABEL, 'eth_getLogs')))
+      historyProgress.set(key, { next: from, logs: [], stalls: stuckAttempts, movedAt: 0, touchedAt: now, hyperOff: true, stuck: true })
+      throw queued(from, to, from - 1n, 'read again from the providers after a difference with HyperSync')
+    }
+    return [...mine.filter((l: any) => BigInt(l.blockNumber) < spotFrom), ...tail]
+  }
+  /** otto/mamoru#461 step 1: the HISTORY_QUEUED refusal of a history range, read up to `covered`. */
+  function queued(from: bigint, to: bigint, covered: bigint, why: string): Error {
+    const message = `eth_getLogs: history range ${from} to ${to} queued ${why} (read to ${covered}; never paged at once through the keyed providers)`
     if (process.env.MAMORU_RPC_LOG) console.log(`[rpc] ${message}`)
-    throw Object.assign(new Error(message), { rpc: { code: HISTORY_QUEUED_CODE, message, data: { reason: HISTORY_QUEUED, retryAfterMs: HISTORY_RETRY_MS, from: `0x${from.toString(16)}`, to: `0x${to.toString(16)}` } } })
+    return Object.assign(new Error(message), { rpc: { code: HISTORY_QUEUED_CODE, message, data: { reason: HISTORY_QUEUED, retryAfterMs: HISTORY_RETRY_MS, from: `0x${from.toString(16)}`, to: `0x${to.toString(16)}`, covered: `0x${(covered < 0n ? 0n : covered).toString(16)}` } } })
   }
   /** The range from the RPC providers, witnessed (the path every range took before HyperSync). */
   async function providerLogs(filter: any, from: bigint, to: bigint, seen: Witnessed, deadline: number): Promise<unknown[]> {

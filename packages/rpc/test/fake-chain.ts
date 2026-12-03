@@ -321,7 +321,7 @@ export class FakeChain {
     }
     if (call.functionName === 'ownerOf') {
       const p = this.positions.find((x) => x.tokenId === call.args[0])
-      if (!p) throw new Revert('ERC721: invalid token ID')
+      if (!p) throw new Revert('ERC721: owner query for nonexistent token')
       return encodeFunctionResult({ abi: nonfungiblePositionManagerAbi, functionName: 'ownerOf', result: p.owner })
     }
     if (call.functionName === 'positions') {
