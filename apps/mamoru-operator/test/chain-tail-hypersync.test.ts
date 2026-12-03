@@ -264,6 +264,8 @@ describe('the tail on HyperSync', () => {
       (j) => (j.data[0].blocks[1].parent_hash = word('f', 1)),
       (j) => (j.data[0].logs[0].block_hash = word('f', 2)),
       (j) => (j.rollback_guard.hash = word('f', 3)),
+      // A block of the range left out: nothing is checked by its absence.
+      (j) => j.data[0].blocks.splice(2, 1),
       (j) => (j.data = 'nothing'),
       (j) => delete j.next_block,
     ]
@@ -271,6 +273,77 @@ describe('the tail on HyperSync', () => {
       const { t } = transportOver(c, { tamper })
       await expect(t.read([toSafe], 996n, 1_000n, [996n, 1_000n])).rejects.toMatchObject({ kind: 'answer' })
     }
+  })
+
+  test('a rollback asks every probe in one answer', async () => {
+    const c = chain(1_000n)
+    const { t, hs } = transportOver(c)
+    const { tail } = tailOver(c, t)
+    await tail.tick()
+    for (let h = 1_001n; h <= 1_006n; h++) {
+      c.head = h
+      await tail.tick()
+    }
+    c.reorg(1_005n, 'b')
+    c.head = 1_008n
+    const q = hs.queries.length
+    await tail.tick()
+    // The read that found it, and one header query for the probes.
+    expect(hs.queries.length - q).toBe(2)
+    expect(tail.stats().reorgs).toBe(1)
+    await tail.tick()
+    expect(tail.stats().cursor).toBe('1008')
+  })
+
+  test('a rollback cut short by the budget keeps the tail out of service until it ends', async () => {
+    const c = chain(1_000n)
+    let now = 5_000_000
+    const { t } = transportOver(c, { now: () => now })
+    const { tail, advance } = tailOver(c, t, { now: () => now })
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    c.head = 1_003n
+    await tail.tick()
+    c.head = 1_005n
+    await tail.tick()
+    c.reorg(1_004n, 'b')
+    c.head = 1_006n
+    // A share of one a minute: the read that finds the reorg takes it, the probes find none left.
+    const spend = new MinuteLimiter(1)
+    const tight = hyperSyncTailTransport({ url: HS, token: TOKEN, limiter: spend, now: () => now, fetch: hyperSync(c).fetch })
+    ;(tail as any).o.transport = tight
+    await tail.tick()
+    expect(tail.stats().errors.budget).toBe(1)
+    expect(tail.answer(toSafe, 1_001n, 1_003n)).toBe('not_running')
+    // A later tick with nothing new still does not put it back in service while the rollback is pending.
+    now += 61_000
+    advance(61_000)
+    await tail.tick()
+    now += 61_000
+    advance(61_000)
+    await tail.tick()
+    expect(tail.stats().cursor).toBe('1006')
+    expect(tail.stats().state).toBe('running')
+    expect(tail.stats().reorgs).toBe(1)
+  })
+
+  test('a selection asked from further back than one answer can tie to the cursor is covered from its first read on', async () => {
+    const c = chain(100_000n)
+    const { t } = transportOver(c)
+    const { tail } = tailOver(c, t, { windowBlocks: 50_000n })
+    await tail.tick()
+    c.head = 109_500n
+    // Advance in reads of at most MAX_READ_BLOCKS.
+    for (let i = 0; i < 3; i++) await tail.tick()
+    expect(tail.stats().cursor).toBe('109500')
+    c.transfer(109_499n)
+    // Asked from far back: beyond what one HyperSync answer ties to the cursor, so only from the first read on.
+    tail.learn(toSafe, 100_100n)
+    c.head = 109_501n
+    await tail.tick()
+    await tail.tick()
+    expect(tail.answer(toSafe, 100_100n, 109_501n)).toBe('filter')
+    expect((tail.answer(toSafe, 109_501n, 109_501n) as RpcLog[]).length).toBe(0)
   })
 
   test('a header outside the read comes in the same answer while the span is small', async () => {
@@ -288,7 +361,7 @@ describe('the tail on HyperSync', () => {
 // ---- the tail's share of the minute, 429, 403, timeouts --------------------------------------------------------
 
 describe('rate limits and fallback', () => {
-  test('its own share: past it nothing is sent (budget), the tail answers nothing until a tick reads again', async () => {
+  test('its own share: past it nothing is sent (budget); what the tail holds still answers, and it reads again once a request frees up', async () => {
     const c = chain(1_000n)
     let now = 5_000_000
     const { t, hs, limiter } = transportOver(c, { rpm: 2, now: () => now })
@@ -304,7 +377,8 @@ describe('rate limits and fallback', () => {
     await tail.tick()
     expect(hs.queries.length).toBe(q)
     expect(tail.stats().errors.budget).toBe(1)
-    expect(tail.answer(toSafe, 1_001n, 1_002n)).toBe('not_running')
+    expect(tail.answer(toSafe, 1_001n, 1_002n)).toEqual([])
+    expect(tail.answer(toSafe, 1_001n, 1_004n)).toBe('ahead')
     now += 60_001
     advance(60_001)
     await tail.tick()
@@ -477,7 +551,10 @@ describe('configuration', () => {
     expect(tailSourceFromEnv(8453, { MAMORU_CHAIN_TAIL_SOURCE: 'bogus' })).toBe('auto')
     expect(chainTailFromEnv(8453, null, {}, { MAMORU_CHAIN_TAIL: 'shadow', MAMORU_CHAIN_TAIL_SOURCE: 'hyperrpc', ENVIO_API_TOKEN: 'x' })?.transport.label).toBe('hyperrpc')
     expect(chainTailFromEnv(8453, null, {}, { MAMORU_CHAIN_TAIL: 'shadow', MAMORU_CHAIN_TAIL_SOURCE: 'hypersync', ENVIO_HYPERRPC_TOKEN: 'y' })).toBeNull()
-    expect(chainTailFromEnv(8453, null, {}, { MAMORU_CHAIN_TAIL: 'shadow', ENVIO_HYPERRPC_TOKEN: 'y', ENVIO_API_TOKEN: 'x' })?.transport.label).toBe('hyperrpc')
+    // auto with both tokens: HyperRPC first, the tick sized for HyperSync (where a refusal sends it).
+    const both = chainTailFromEnv(8453, null, {}, { MAMORU_CHAIN_TAIL: 'shadow', ENVIO_HYPERRPC_TOKEN: 'y', ENVIO_API_TOKEN: 'x', MAMORU_HYPERSYNC_RPM: '2' })
+    expect(both?.transport.label).toBe('hyperrpc')
+    expect(both?.periodMs).toBe(20_000)
     expect(chainTailFromEnv(1, null, {}, { MAMORU_CHAIN_TAIL: 'shadow', ENVIO_API_TOKEN: 'x' })).toBeNull()
   })
 
@@ -496,9 +573,11 @@ describe('configuration', () => {
       expect(rpmFromEnv(env)).toBe(2)
       // Sized right: no warning about the budget.
       expect(errors).toEqual([])
-      // The default proxy share with the tail's warns.
-      chainTailFromEnv(8453, null, {}, { ...env, MAMORU_HYPERSYNC_RPM: '' })
+      // The default proxy share with the tail's does not fit the token: the tail does not start.
+      expect(chainTailFromEnv(8453, null, {}, { ...env, MAMORU_HYPERSYNC_RPM: '' })).toBeNull()
       expect(errors.some((e) => e.includes('lower MAMORU_HYPERSYNC_RPM'))).toBe(true)
+      // Nor does a tick that leaves nothing to spare.
+      expect(chainTailFromEnv(8453, null, {}, { ...env, MAMORU_CHAIN_TAIL_MS: '15000' })).toBeNull()
     } finally {
       console.error = err
     }

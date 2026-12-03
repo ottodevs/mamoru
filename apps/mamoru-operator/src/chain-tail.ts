@@ -98,8 +98,12 @@ export interface TailTransport {
   read(filters: readonly Selection[], from: bigint, to: bigint, headers: readonly bigint[]): Promise<TailRead>
   /** The newest block's number only, where the source gives it for free (HyperSync /height): an advance then asks no head header. */
   height?(): Promise<bigint>
-  /** Requests left in the tail's share of this minute, when it has one: a catch-up is only started with one to spare. */
+  /** Requests left in the tail's share of this minute, when it has one: a catch-up or a backfill is only started with one to spare. */
   room?(): number
+  /** Every header of [from, to] in one view (one request), where the source can: a rollback then asks once. */
+  headers?(from: bigint, to: bigint): Promise<Map<bigint, Header>>
+  /** Most blocks one read can answer a header outside its range for: a backfill reaches no further back than this from the cursor. */
+  readonly span?: bigint
 }
 
 const HASH = /^0x[0-9a-f]{64}$/
@@ -409,7 +413,7 @@ export function hyperSyncTailTransport(o: HyperSyncTailOptions): TailTransport {
   const now = o.now ?? Date.now
   async function http(path: string, method: string, body: unknown | null): Promise<any> {
     if (body !== null) {
-      if (!o.limiter.take(now())) throw new TailError('budget', "the tail's HyperSync budget of this minute is spent")
+      if (!o.limiter.take(now())) throw new TailError('budget', "the tail's HyperSync budget of this minute is spent", undefined, o.limiter.waitMs(now()))
       o.onRequest?.(method, 1)
     }
     const fail = (e: TailError): never => {
@@ -458,20 +462,25 @@ export function hyperSyncTailTransport(o: HyperSyncTailOptions): TailTransport {
     if (a.archive !== null && a.archive < end) end = a.archive
     return end < upTo ? end : upTo
   }
-  /** One view: blocks name their parent, logs their block's hash, the guard what the blocks say. */
-  const consistent = (a: HsAnswer): void => {
-    for (const [n, b] of a.blocks) {
-      const p = a.blocks.get(n - 1n)
-      if (p && b.parentHash !== p.hash) throw new TailError('answer', `HyperSync answered block ${n} without block ${n - 1n} as its parent`)
+  /**
+   * One view, complete: every block of [from, end] is in the answer (include_all_blocks) and names the one before as its
+   * parent; every log of the answer is of one of those blocks and carries its hash; the rollback guard, when given,
+   * names hashes those blocks have. Anything missing is no answer, never skipped.
+   */
+  const consistent = (a: HsAnswer, from: bigint, end: bigint): void => {
+    for (let n = from; n <= end; n++) {
+      const b = a.blocks.get(n)
+      if (!b) throw new TailError('answer', `HyperSync answered without block ${n} of the range it read`)
+      if (n > from && b.parentHash !== a.blocks.get(n - 1n)!.hash) throw new TailError('answer', `HyperSync answered block ${n} without block ${n - 1n} as its parent`)
     }
     for (const l of a.logs) {
-      const b = a.blocks.get(BigInt(l.blockNumber))
-      if (b && b.hash !== l.blockHash) throw new TailError('answer', `HyperSync answered a log of block ${BigInt(l.blockNumber)} with another hash than the block's`)
+      const n = BigInt(l.blockNumber)
+      if (n < from || n > end) continue
+      if (a.blocks.get(n)!.hash !== l.blockHash) throw new TailError('answer', `HyperSync answered a log of block ${n} with another hash than the block's`)
     }
     if (a.guard) {
-      const last = a.blocks.get(a.guard.n)
-      const first = a.blocks.get(a.guard.first)
-      if ((last && last.hash !== a.guard.hash) || (first && first.parentHash !== a.guard.firstParent)) throw new TailError('answer', 'HyperSync answered a rollback guard other than its blocks')
+      const inside = (n: bigint) => n >= from && n <= end
+      if ((inside(a.guard.n) && a.blocks.get(a.guard.n)!.hash !== a.guard.hash) || (inside(a.guard.first) && a.blocks.get(a.guard.first)!.parentHash !== a.guard.firstParent)) throw new TailError('answer', 'HyperSync answered a rollback guard other than its blocks')
     }
   }
   const header = (b: HsBlock): Header => ({ number: b.number, hash: b.hash, parentHash: b.parentHash })
@@ -488,13 +497,20 @@ export function hyperSyncTailTransport(o: HyperSyncTailOptions): TailTransport {
   }
 
   async function headerAt(n: bigint): Promise<Header | null> {
-    const a = await query('eth_getBlockByNumber', { from_block: Number(n), to_block: Number(n + 1n), field_selection: blockFields })
-    consistent(a)
-    const b = a.blocks.get(n)
-    if (b) return header(b)
-    // Not there yet (the archive ends before it): the source does not have it.
-    if (lastOf(a, n) < n) return null
-    throw new TailError('answer', `HyperSync answered no header for block ${n}`)
+    const got = await headersOf(n, n)
+    return got.get(n) ?? null
+  }
+
+  /** Every header of [from, to] in one answer; those past where the source's archive ends are left out. */
+  async function headersOf(from: bigint, to: bigint): Promise<Map<bigint, Header>> {
+    const a = await query('eth_getBlockByNumber', { from_block: Number(from), to_block: Number(to + 1n), field_selection: blockFields })
+    const end = lastOf(a, to)
+    consistent(a, from, end)
+    // A short answer that is not the archive's end is a page: the source has those blocks, so it is no answer.
+    if (end < to && (a.archive === null || a.archive > end)) throw new TailError('answer', `HyperSync answered headers ${from} to ${end} of ${to}`)
+    const out = new Map<bigint, Header>()
+    for (let n = from; n <= end; n++) out.set(n, header(a.blocks.get(n)!))
+    return out
   }
 
   return {
@@ -506,14 +522,14 @@ export function hyperSyncTailTransport(o: HyperSyncTailOptions): TailTransport {
       // A few blocks under the height: the query servers may be a block or two behind /height.
       const from = h > 4n ? h - 4n : 0n
       const a = await query('eth_getBlockByNumber', { from_block: Number(from), field_selection: blockFields })
-      consistent(a)
       const end = lastOf(a, h + 64n)
-      let top: HsBlock | null = null
-      for (const b of a.blocks.values()) if (b.number <= end && (!top || b.number > top.number)) top = b
-      if (!top) throw new TailError('answer', 'HyperSync answered no header near its height')
-      return header(top)
+      if (end < from) throw new TailError('answer', 'HyperSync answered no header near its height')
+      consistent(a, from, end)
+      return header(a.blocks.get(end)!)
     },
     header: headerAt,
+    headers: headersOf,
+    span: ALL_BLOCKS_MAX - 1_000n,
     async read(filters, from, to, headers) {
       if (!filters.length && !headers.length) return { logs: [], headers: new Map() }
       if (to - from + 1n > ALL_BLOCKS_MAX) throw new TailError('limit', `HyperSync: more than ${ALL_BLOCKS_MAX} blocks for one read`)
@@ -529,8 +545,8 @@ export function hyperSyncTailTransport(o: HyperSyncTailOptions): TailTransport {
         logs: filters.map((f) => ({ address: f.address, topics: f.topics })),
         field_selection: { ...blockFields, log: LOG_FIELDS },
       })
-      consistent(a)
       const end = lastOf(a, qTo)
+      consistent(a, qFrom, end)
       const readTo = end < to ? end : to
       if (readTo < from) return { logs: [], headers: new Map(), to: from - 1n }
       const got = new Map<bigint, Header>()
@@ -539,19 +555,18 @@ export function hyperSyncTailTransport(o: HyperSyncTailOptions): TailTransport {
         if (!b) throw new TailError('answer', `HyperSync answered no header for block ${n}`)
         got.set(n, header(b))
       }
-      for (const n of out) {
-        const b = n <= end ? a.blocks.get(n) : undefined
-        if (b) got.set(n, header(b))
-        else {
-          // Past what this answer holds (a span too wide, or a short page): asked on its own, a view of its own.
-          const h = await headerAt(n)
-          if (h) got.set(n, h)
-        }
-      }
+      // A header outside the range only from this same answer: one past it (a span too wide, a short page) is left
+      // out, and the caller does not take the read as tied to it (a backfill gives up).
+      for (const n of out) if (n >= qFrom && n <= end) got.set(n, header(a.blocks.get(n)!))
       const logs: RpcLog[] = []
+      const seen = new Set<string>()
       for (const l of a.logs) {
         const n = BigInt(l.blockNumber)
         if (n < from || n > readTo) continue
+        // A log two selections match is one log.
+        const id = `${n}:${l.logIndex}`
+        if (seen.has(id)) continue
+        seen.add(id)
         // Deposits date themselves by the block time, as with a provider that gives it with the log (deposits.ts).
         const t = a.blocks.get(n)?.timestamp
         logs.push(t !== null && t !== undefined && t > 0n ? { ...l, blockTimestamp: hex(t) } : l)
@@ -734,6 +749,8 @@ export class ChainTail {
   private accessLogged = false
   private timer: ReturnType<typeof setInterval> | null = null
   private mismatchLogged = 0
+  /** A rollback started and not finished (a failure inside it leaves the tail out of service until a tick reads again). */
+  private rolling = false
   private readonly st = {
     ticks: 0,
     reads: 0,
@@ -822,7 +839,8 @@ export class ChainTail {
       await this.maybeWitness()
       // A witness that found another hash stopped the tail during this tick.
       const state = this.state as TailState
-      if (state !== 'stopped') {
+      if (state !== 'stopped' && this.rolling) this.state = 'error'
+      else if (state !== 'stopped') {
         if (state === 'no_access') console.log(`[tail] ${this.name}: ${this.o.transport.label} answers again`)
         this.state = 'running'
         this.accessLogged = false
@@ -843,6 +861,11 @@ export class ChainTail {
       this.pausedUntil = now + ACCESS_RETRY_MS
       if (!this.accessLogged) console.error(`[tail] ${this.name}: ${this.o.transport.label} refused the token (${(e as TailError).status ?? '?'}): enable ${this.o.transport.label} for it; log reads stay on the RPC providers`)
       this.accessLogged = true
+    } else if (kind === 'budget') {
+      // Nothing was sent: what the tail holds still stands, and it waits for a request of its share to free up. Only a
+      // rollback cut short leaves it out of service (blocks above the fork may still be kept).
+      this.pausedUntil = now + ((e as TailError).waitMs ?? 5_000)
+      if (this.rolling) this.state = 'error'
     } else if (kind === 'rate') {
       this.state = 'rate'
       this.pausedUntil = now + ((e as TailError).waitMs ?? RATE_PAUSE_MS)
@@ -917,6 +940,9 @@ export class ChainTail {
     const c = this.cursor!
     const pending = this.active().filter((l) => l.since === null && l.fillFrom !== null && l.readFrom !== null)
     if (!pending.length) return
+    // With a share of the minute, the advance goes first: a backfill only with a request to spare for it.
+    const room = this.o.transport.room?.()
+    if (room !== undefined && room < 2) return
     const from = pending.reduce((m, l) => (l.filledTo! + 1n < m ? l.filledTo! + 1n : m), c.n + 1n)
     let to = pending.reduce((m, l) => (l.readFrom! - 1n > m ? l.readFrom! - 1n : m), from - 1n)
     if (to > c.n) to = c.n
@@ -927,7 +953,22 @@ export class ChainTail {
     const r = await this.readSplit(filtersOf(pending.map((l) => l.sel)), from, to, [], null, [c.n])
     // The source has nothing of the range yet (its archive ends before it): nothing is covered, the next tick asks again.
     if (r.to < from) return
-    if (r.headers.get(c.n)?.hash !== c.hash) {
+    // The cursor's header not in the same answer: no view ties these logs to the chain the tail holds, and nothing of
+    // the read counts. A read cut short (a page) is asked again; a whole one without it (the span too wide for one
+    // answer) gives the backfill up: those selections are covered from the block the tail first read them at.
+    if (!r.headers.has(c.n) && r.to < to) {
+      this.st.inconsistent++
+      return
+    }
+    if (!r.headers.has(c.n)) {
+      for (const l of pending) {
+        l.since = l.readFrom
+        l.fillFrom = l.filledTo = null
+      }
+      this.st.inconsistent++
+      return
+    }
+    if (r.headers.get(c.n)!.hash !== c.hash) {
       this.st.inconsistent++
       return
     }
@@ -955,7 +996,8 @@ export class ChainTail {
     l.readFrom = at
     const start = this.start!
     const fill = l.askFrom < start ? start : l.askFrom
-    if (fill < at && at - fill <= this.windowBlocks) {
+    const reach = this.o.transport.span !== undefined && this.o.transport.span < this.windowBlocks ? this.o.transport.span : this.windowBlocks
+    if (fill < at && at - fill <= reach) {
       l.fillFrom = fill
       l.filledTo = fill - 1n
     } else l.since = at
@@ -981,6 +1023,8 @@ export class ChainTail {
   }
 
   private async advance(): Promise<void> {
+    // A rollback cut short goes on first: nothing is read past a cursor that may be gone.
+    if (this.rolling) return this.rollback()
     const c = this.cursor!
     const t = this.o.transport
     // A source with a free height (HyperSync) gives the head's number only: no header is known before the read, which
@@ -1067,13 +1111,21 @@ export class ChainTail {
 
   /** The block the cursor was on is gone: back to the newest kept block that still stands, or start over. */
   private async rollback(): Promise<void> {
-    this.st.reorgs++
+    if (!this.rolling) this.st.reorgs++
+    // Until it ends, the tail answers nothing (a failure inside it, a spent budget too, keeps it so across ticks).
+    this.rolling = true
     const c = this.cursor!
     // Only blocks whose hash a header gave with the parent chain: a hash learnt from a log alone (a backfill) is no ancestor.
     const kept = [...this.blocks.entries()].filter(([n, k]) => n < c.n && k.anchor).map(([n]) => n).sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
-    for (const [i, m] of kept.slice(0, ROLLBACK_PROBES).entries()) {
-      const h = await this.o.transport.header(m)
+    const probes = kept.slice(0, ROLLBACK_PROBES)
+    // A source that gives a range of headers in one view is asked once for all the probes.
+    const t = this.o.transport
+    const lo = probes.length ? probes[probes.length - 1]! : null
+    const range = lo !== null && t.headers && (t.span === undefined || probes[0]! - lo < t.span) ? await t.headers(lo, probes[0]!) : null
+    for (const [i, m] of probes.entries()) {
+      const h = range ? (range.get(m) ?? null) : await t.header(m)
       if (h && h.hash === this.blocks.get(m)!.hash) {
+        this.rolling = false
         for (const n of [...this.blocks.keys()]) {
           if (n <= m) continue
           this.logsKept -= this.blocks.get(n)!.logs.length
@@ -1088,6 +1140,7 @@ export class ChainTail {
       }
     }
     console.log(`[tail] ${this.name}: reorg deeper than the ${Math.min(kept.length, ROLLBACK_PROBES)} newest kept blocks below ${c.n}: starting over at the head`)
+    this.rolling = false
     this.restart()
   }
 
@@ -1393,8 +1446,10 @@ export function chainTailFromEnv(chainId: number, statePath: string | null, hook
     ...(hooks.fetch ? { fetch: hooks.fetch } : {}),
   })
   let rpm = TAIL_HYPERSYNC_RPM
+  let builtHyperSync = false
   const hyperSync = (): TailTransport | null => {
     if (!hsUrl || !apiToken) return null
+    builtHyperSync = true
     rpm = whole(env.MAMORU_CHAIN_TAIL_HYPERSYNC_RPM, 1, 60) ?? TAIL_HYPERSYNC_RPM
     // The proxy's and the flow-cover's share is paused with it on a 429: the token's minute is spent for both.
     return hyperSyncTailTransport({ url: hsUrl, token: apiToken, limiter: new MinuteLimiter(rpm), alsoPause: hooks.alsoPause ?? null, ...label(HYPERSYNC_TAIL_LABEL) })
@@ -1412,14 +1467,22 @@ export function chainTailFromEnv(chainId: number, statePath: string | null, hook
     if (hsUrl || rpcUrl) console.error(`[tail] MAMORU_CHAIN_TAIL=${mode} (source ${source}) without a token for it (ENVIO_API_TOKEN, ENVIO_HYPERRPC_TOKEN): off`)
     return null
   }
-  const onHyperSync = transport.label === HYPERSYNC_TAIL_LABEL
-  const periodMs = whole(env.MAMORU_CHAIN_TAIL_MS, 1_000, 60_000) ?? (onHyperSync ? TAIL_PERIOD_HYPERSYNC_MS[chainId] : TAIL_PERIOD_MS[chainId]) ?? 20_000
-  if (onHyperSync || transport.room) {
+  // HyperSync now or after a refusal of HyperRPC (auto): the tick is sized for HyperSync's minute either way.
+  const mayHyperSync = builtHyperSync
+  const periodMs = whole(env.MAMORU_CHAIN_TAIL_MS, 1_000, 60_000) ?? (mayHyperSync ? TAIL_PERIOD_HYPERSYNC_MS[chainId] : TAIL_PERIOD_MS[chainId]) ?? 20_000
+  if (mayHyperSync) {
     const ticks = Math.ceil(60_000 / periodMs)
-    if (ticks >= rpm) console.error(`[tail] a tick every ${periodMs / 1000} s takes ${ticks} of the tail's ${rpm} HyperSync requests a minute: nothing left to catch up; raise MAMORU_CHAIN_TAIL_MS or MAMORU_CHAIN_TAIL_HYPERSYNC_RPM`)
-    // Both operators hold the token: this one keeps within what the other leaves at its default share, with a fifth spare.
+    if (ticks >= rpm) {
+      console.error(`[tail] a tick every ${periodMs / 1000} s takes ${ticks} of the tail's ${rpm} HyperSync requests a minute, nothing left to catch up or roll back: off; raise MAMORU_CHAIN_TAIL_MS or MAMORU_CHAIN_TAIL_HYPERSYNC_RPM`)
+      return null
+    }
+    // Both operators hold the token: this one keeps within what the other leaves at its default share, with a fifth
+    // spare. Past it the tail does not start (it would take the proxy's and the backfill's minute).
     const other = rpmFromEnv(env)
-    if (rpm + other > Math.floor(TOKEN_RPM * 0.8) - DEFAULT_HYPERSYNC_RPM) console.error(`[tail] this process may send ${rpm + other} HyperSync requests a minute (tail ${rpm}, proxy and backfill ${other}); the token allows ${TOKEN_RPM} for both operators: lower MAMORU_HYPERSYNC_RPM here`)
+    if (rpm + other > Math.floor(TOKEN_RPM * 0.8) - DEFAULT_HYPERSYNC_RPM) {
+      console.error(`[tail] this process would send ${rpm + other} HyperSync requests a minute (tail ${rpm}, proxy and backfill ${other}); the token allows ${TOKEN_RPM} for both operators: off; lower MAMORU_HYPERSYNC_RPM here`)
+      return null
+    }
   }
   const spot = Number(env.MAMORU_CHAIN_TAIL_SPOT)
   const window = whole(env.MAMORU_CHAIN_TAIL_WINDOW_BLOCKS, 64, 1_000_000)
