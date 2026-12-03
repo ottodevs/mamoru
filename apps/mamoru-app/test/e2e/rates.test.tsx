@@ -277,7 +277,7 @@ describe('positions without valueUsdc', () => {
     // Round 2: the unvalued one may hold most of the capital, so no rate that leaves it out.
     expect(currentRate(rows, apy)).toMatchObject({ pct: null, gap: 'no-value', of: 2 })
     expect(monthlyRate(rows, apy)).toMatchObject({ pct: null, gap: 'no-value', of: 2 })
-    const { text } = render(<Working f={f} s={split(f, null)} apy={apy} onStop={null} />)
+    const { text } = render(<Working f={f} s={split(f, null)} apy={apy} />)
     expect(text).toContain('n/a: no USDC price for USDT in this view yet, so its value, its share and the account rates show n/a.')
     expect(text).toContain('Share n/a')
   })
@@ -293,7 +293,7 @@ describe('positions without valueUsdc', () => {
     expect(monthlyRate(rows, apy)).toMatchObject({ pct: null, gap: 'no-value' })
   })
   test('the compact (mobile) APR carries its label for screen readers, not aria-hidden', () => {
-    const { html } = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} />)
+    const { html } = render(<Working f={placed} s={split(placed, null)} apy={apy} />)
     const compact = html.match(/<span class="wc-apr-m[^"]*"[^>]*>.*?<\/span>/)?.[0] ?? ''
     expect(html).not.toMatch(/class="wc-apr-m[^"]*"[^>]*aria-hidden/)
     expect(compact).toContain('<span class="sr-only">APR · 30d </span>')
@@ -304,36 +304,36 @@ describe('positions without valueUsdc', () => {
 describe('working capital: APR 30d and Earned', () => {
   const view = (pools: { pool: string; earnedUsd: number; aprPct: number | null }[]) => pools
   test('the columns, with no Current rate or Monthly rate', () => {
-    const { text } = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} pools={view([])} />)
+    const { text } = render(<Working f={placed} s={split(placed, null)} apy={apy} pools={view([])} />)
     expect(text).toContain('Position Amount · APR · 30D 24H Share APR · 30D 24H Earned')
     expect(text).not.toContain('Current rate')
     expect(text).not.toContain('Monthly rate')
   })
   test("first 30 days (#481): a pool that earned but has no APR of its own yet shows the pool's 30-day rate; later, n/a", () => {
-    const young = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} firstDays pools={view([{ pool: 'pool:USDC/USDT/100', earnedUsd: 1.23, aprPct: null }])} />)
+    const young = render(<Working f={placed} s={split(placed, null)} apy={apy} firstDays pools={view([{ pool: 'pool:USDC/USDT/100', earnedUsd: 1.23, aprPct: null }])} />)
     expect(young.html).toMatch(/data-testid="position-apr"[^>]*><span class="sr-only">APR · 30d <\/span>4\.5%/)
-    const old = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} pools={view([{ pool: 'pool:USDC/USDT/100', earnedUsd: 1.23, aprPct: null }])} />)
+    const old = render(<Working f={placed} s={split(placed, null)} apy={apy} pools={view([{ pool: 'pool:USDC/USDT/100', earnedUsd: 1.23, aprPct: null }])} />)
     expect(old.html).toMatch(/data-testid="position-apr"[^>]*><span class="sr-only">APR · 30d <\/span>n\/a/)
   })
   test('a pool with earnings shows its APR and earned; none measured says n/a and why; not loaded shows n/a only', () => {
-    const got = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} pools={view([{ pool: 'pool:USDC/USDT/100', earnedUsd: 1.23, aprPct: 4.5 }])} />)
+    const got = render(<Working f={placed} s={split(placed, null)} apy={apy} pools={view([{ pool: 'pool:USDC/USDT/100', earnedUsd: 1.23, aprPct: 4.5 }])} />)
     expect(got.html).toMatch(/data-testid="position-apr"[^>]*><span class="sr-only">APR · 30d <\/span>4\.5%/)
     expect(got.html).toContain('+1.23')
-    const none = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} pools={view([])} />)
+    const none = render(<Working f={placed} s={split(placed, null)} apy={apy} pools={view([])} />)
     expect(none.text).toContain('Not measured yet on this network.')
     expect(none.text).toContain('n/a')
-    const loading = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} />)
+    const loading = render(<Working f={placed} s={split(placed, null)} apy={apy} />)
     expect(loading.text).not.toContain('Not measured yet on this network.')
   })
   test('savings sit next to the Stable vault amount, small and green, and never in a share', () => {
     const vaultPos = { ...pos('9', 'pool:USDC/USDT/100', '50000000'), vault: { name: 'vault:gtUSDCp', label: 'Gauntlet USDC Prime', shares: '1' } } as unknown as FundingView['positions'][number]
     const f = { ...placed, positions: [vaultPos] } as FundingView
-    const { html } = render(<Working f={f} s={split(f, null)} apy={apy} onStop={null} pools={[]} savingsUsd={2.5} />)
+    const { html } = render(<Working f={f} s={split(f, null)} apy={apy} pools={[]} savingsUsd={2.5} />)
     expect(html).toContain('data-testid="position-savings"')
     expect(html).toContain('+2.50')
     // otto/mamoru#469 (v23): a pill under the amount, where pools show their second token.
     expect(html).toMatch(/class="wc-savings"[^>]*>\+2\.50<span class="wc-savings-unit"> USDC<\/span> <i>savings<\/i>/)
-    const none = render(<Working f={f} s={split(f, null)} apy={apy} onStop={null} pools={[]} savingsUsd={0} />)
+    const none = render(<Working f={f} s={split(f, null)} apy={apy} pools={[]} savingsUsd={0} />)
     expect(none.html).not.toContain('position-savings')
   })
 })
@@ -383,12 +383,12 @@ describe('idle breakdown without the operator list', () => {
     expect(text).toContain('cbBTC not priced yet')
   })
   test('compact rows keep the token line in the markup', () => {
-    const { html } = render(<Working f={placed} s={split(placed, null)} apy={apy} onStop={null} />)
+    const { html } = render(<Working f={placed} s={split(placed, null)} apy={apy} />)
     expect(html).toContain('class="wc-legs"')
   })
   test('otto/mamoru#350: no row says In range or draws a range gauge, even with the ticks', () => {
     const ranged = { ...placed, positions: placed.positions.map((p) => ({ ...p, range: { lower: -100, upper: 100, tick: 0 } })) }
-    const { html } = render(<Working f={ranged} s={split(ranged, null)} apy={apy} onStop={null} />)
+    const { html } = render(<Working f={ranged} s={split(ranged, null)} apy={apy} />)
     expect(html).not.toContain('class="gauge')
     expect(html).not.toContain('In range')
   })

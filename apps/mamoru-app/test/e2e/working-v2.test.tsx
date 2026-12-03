@@ -20,7 +20,7 @@ const rowsOf = (html: string) => html.split('data-testid="position"').slice(1)
 describe('Working capital v2 (v23)', () => {
   test('columns POSITION · AMOUNT · SHARE · APR 30D/24H switch · EARNED; no Current rate, Monthly rate, Your mix or position count', () => {
     const { w, s } = v23()
-    const { text, html } = render(<Working f={w} s={s} onStop={null} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} />)
+    const { text, html } = render(<Working f={w} s={s} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} />)
     expect(text).toContain('Position Amount · APR · 30D 24H Share APR · 30D 24H Earned')
     expect(html).toContain('aria-pressed="true">APR · 30D</button>')
     expect(html).toContain('aria-pressed="false">24H</button>')
@@ -28,7 +28,7 @@ describe('Working capital v2 (v23)', () => {
   })
   test('each row: bucket, plain description and the venue line, a chevron, opens its sheet; largest first; "USDC vault"', () => {
     const { w, s } = v23()
-    const { html } = render(<Working f={w} s={s} onStop={null} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} />)
+    const { html } = render(<Working f={w} s={s} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} />)
     const rows = rowsOf(html).map((r) => r.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '))
     expect(rows[0]).toContain('About USDC vault Stable USDC vault Morpho · Base')
     expect(rows[1]).toContain('Balanced WETH / USDC pool Uniswap v3 · 0.30% · Base')
@@ -41,7 +41,7 @@ describe('Working capital v2 (v23)', () => {
   })
   test('amount, token split USDC first, savings as a pill in the vault row, own APR and Earned', () => {
     const { w, s } = v23()
-    const { html } = render(<Working f={w} s={s} onStop={null} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} />)
+    const { html } = render(<Working f={w} s={s} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} />)
     const [vault, weth, wmon] = rowsOf(html).map((r) => r.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '))
     expect(vault).toContain('510.20')
     expect(vault).toContain('+6.38 USDC savings')
@@ -55,7 +55,7 @@ describe('Working capital v2 (v23)', () => {
   })
   test('the status line and the money moving between networks are inside the panel, the moving one as a note', () => {
     const { f, w, s } = v23()
-    const { html, text } = render(<Working f={w} s={s} onStop={null} pools={V23_POOLS} transfers={f.money!.inFlight} />)
+    const { html, text } = render(<Working f={w} s={s} pools={V23_POOLS} transfers={f.money!.inFlight} />)
     expect(html).toContain('data-testid="progress"')
     expect(text).toMatch(/Nothing to do right now\. Mamoru looks again at /)
     expect(html).toContain('class="progress-dot"')
@@ -66,12 +66,12 @@ describe('Working capital v2 (v23)', () => {
   })
   test('a pool with no measure says n/a and why', () => {
     const { w, s } = v23()
-    const { text } = render(<Working f={w} s={s} onStop={null} pools={V23_POOLS.slice(0, 2)} />)
+    const { text } = render(<Working f={w} s={s} pools={V23_POOLS.slice(0, 2)} />)
     expect(text).toContain('Not measured yet on this network.')
   })
   test('the toggle reads HIDE − / SHOW +', () => {
     const { w, s } = v23()
-    const { html } = render(<Working f={w} s={s} onStop={null} />)
+    const { html } = render(<Working f={w} s={s} />)
     expect(html).toContain('<span class="panel-toggle" aria-hidden="true">Hide −</span>')
   })
   test('the APR column: 30D is the owner\'s own (or the pool\'s in the first 30 days), 24H the pool\'s last day', () => {
@@ -85,7 +85,7 @@ describe('Working capital v2 (v23)', () => {
   test('the plan (8.2) sits under the status line, before the notes and the rows', () => {
     const { f, w, s } = v23()
     const plan = activePlan(v23PlanOps('running', NOW), undefined, NOW)
-    const { html } = render(<Working f={w} s={s} onStop={null} transfers={f.money!.inFlight} plan={plan} />)
+    const { html } = render(<Working f={w} s={s} transfers={f.money!.inFlight} plan={plan} />)
     const at = html.indexOf('data-testid="action-plan"')
     expect(at).toBeGreaterThan(html.indexOf('data-testid="progress"'))
     expect(at).toBeLessThan(html.indexOf('data-testid="wc-note"'))
@@ -95,7 +95,7 @@ describe('Working capital v2 (v23)', () => {
 describe('Idle note (otto/mamoru#486)', () => {
   test('under the rows: the idle sum and, on an account with Monad, the 2 MON gas reserve; no Idle capital section', () => {
     const { w, s } = v23()
-    const { text, html } = render(<Working f={w} s={s} onStop={null} monad />)
+    const { text, html } = render(<Working f={w} s={s} monad />)
     expect(text).toContain('Idle 2.40 USDC waits for the next move. Not a gas reserve: on Monad your account keeps 2 MON apart for gas, and Mamoru refills it.')
     expect(html.indexOf('data-testid="idle-note"')).toBeGreaterThan(html.lastIndexOf('data-testid="position"'))
     expect(text).not.toContain('Idle capital')
