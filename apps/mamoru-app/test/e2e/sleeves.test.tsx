@@ -65,7 +65,7 @@ describe('Monad sleeve on Home', () => {
     const { html, text } = render(
       wrap(
         <ChainProvider chainId={143}>
-          <Working f={monadFunding} s={s} onStop={null} />
+          <Working f={monadFunding} s={s} />
           <History ops={ops} />
         </ChainProvider>,
       ),
@@ -77,9 +77,9 @@ describe('Monad sleeve on Home', () => {
   })
 
   test('each position names its chain beside the venue (otto/mamoru#201: no switch, the chain is a position detail)', () => {
-    const monad = render(wrap(<ChainProvider chainId={143}><Working f={monadFunding} s={split(monadFunding, null)} onStop={null} /></ChainProvider>)).text
+    const monad = render(wrap(<ChainProvider chainId={143}><Working f={monadFunding} s={split(monadFunding, null)} /></ChainProvider>)).text
     expect(monad).toContain('Uniswap v3 · 0.30% · Monad')
-    const base = render(wrap(<Working f={monadFunding} s={split(monadFunding, null)} onStop={null} />)).text
+    const base = render(wrap(<Working f={monadFunding} s={split(monadFunding, null)} />)).text
     expect(base).toContain('Uniswap v3 · 0.30% · Base')
   })
 })

@@ -25,11 +25,11 @@ describe('masked amounts below the top row', () => {
   test('Working capital: amounts, token split, savings, Earned, the plan and the idle note', () => {
     const { f, s } = wholeMoney(dashboardV23(NOW))
     const plan = activePlan(v23PlanOps('running', NOW), undefined, NOW)
-    const shown = render(<Working f={f} s={s} onStop={null} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} plan={plan} />).text
+    const shown = render(<Working f={f} s={s} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} plan={plan} />).text
     expect(shown).toContain('182.40 USDC')
     expect(shown).toContain('+4.12')
     setAmountsHidden(true)
-    const { text } = render(<Working f={f} s={s} onStop={null} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} plan={plan} />)
+    const { text } = render(<Working f={f} s={s} pools={V23_POOLS} savingsUsd={V23_SAVINGS_USD} plan={plan} />)
     expect(text).not.toMatch(money)
     expect(text).toContain('step 2 of 3')
     expect(text).toContain('21.4%')

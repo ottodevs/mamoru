@@ -40,7 +40,7 @@ describe('Working lists the largest position first; no money map card', () => {
     const f = withMonadPosition(braisFunding('minted', NOW), '20000000')
     const { f: w, s } = wholeMoney(f)
     expect((w.positions[0] as { chainId?: number }).chainId).toBe(8453)
-    const [first, second] = rowsOf(render(<Working f={w} s={s} onStop={null} />).html)
+    const [first, second] = rowsOf(render(<Working f={w} s={s} />).html)
     expect(first).toContain('Monad')
     expect(second).toContain('Base')
   })
@@ -66,7 +66,7 @@ describe('Working lists the largest position first; no money map card', () => {
     const f = braisToday(NOW)
     const { f: w, s } = wholeMoney(f)
     expect(s.working + s.idle).toBe(moneyTotal(f))
-    const rows = rowsOf(render(<Working f={w} s={s} onStop={null} />).html)
+    const rows = rowsOf(render(<Working f={w} s={s} />).html)
     expect(rows.length).toBe(3)
     // otto/mamoru#469 (v23): plain descriptions, never the vault's product name.
     expect(rows[0]).toContain('USDC vault')
@@ -111,7 +111,7 @@ describe('a bridge on its way (Brais, 3 Nov)', () => {
 
   test('Working says how many positions, never how many are in range', () => {
     const { f: w, s } = wholeMoney(braisToday(NOW))
-    const text = render(<Working f={w} s={s} onStop={null} />).text
+    const text = render(<Working f={w} s={s} />).text
     expect(text).not.toContain('3 positions')
     expect(text).not.toMatch(/in range/i)
   })
@@ -134,7 +134,7 @@ describe('an operator without the money map', () => {
 describe('Working: shares are against the whole money', () => {
   test('the position is 10.60 of 13.78, with the transfer counted, not of 11.70', () => {
     const f: FundingView = { ...braisFunding('flight', NOW), approval: { validUntil: 2_000_000_000, renewDue: false, expired: false, policyId: 'conservador-live-v6' } }
-    const { text } = render(<Working f={f} s={split(f, null)} onStop={null} />)
+    const { text } = render(<Working f={f} s={split(f, null)} />)
     // 10.60 / 13.78 = 77 %; against the Base balance alone it would read 91 %.
     expect(text).toContain('Share 76.9%')
     expect(text).not.toContain('Share 91%')
@@ -170,7 +170,7 @@ describe('Working + Idle + in flight = Total balance', () => {
     // otto/mamoru#486: idle money is one note under Working capital, every chain together.
     const idle = render(<IdleNote s={s} monad />).text
     expect(idle).toContain('Idle 3.18 USDC waits for the next move.')
-    expect(render(<Working f={w} s={s} onStop={null} />).text).toContain('Uniswap v3 · 0.01% · Base')
+    expect(render(<Working f={w} s={s} />).text).toContain('Uniswap v3 · 0.01% · Base')
   })
 
   test('a position on Monad is listed under Working and tagged Monad', () => {
@@ -181,7 +181,7 @@ describe('Working + Idle + in flight = Total balance', () => {
     monad.totalUsdc = '2000000'
     const { f: w, s } = wholeMoney(f)
     expect(s.working).toBe(12_600_000n)
-    const text = render(<Working f={w} s={s} onStop={null} />).text
+    const text = render(<Working f={w} s={s} />).text
     expect(text).toContain('Uniswap v3 · 0.30% · Monad')
     expect(text).toContain('· Base')
   })
@@ -205,7 +205,7 @@ describe('operator version skew and odd rows', () => {
     expect(moneyTotal(f)).toBe(BRAIS_TOTAL)
     const { f: w, s } = wholeMoney(f)
     expect(s.working + s.idle).toBe(BRAIS_TOTAL)
-    const working = render(<Working f={w} s={s} onStop={null} />)
+    const working = render(<Working f={w} s={s} />)
     expect(working.text).toContain('chain 42161')
     // otto/mamoru#486: the rows carry no explorer link (the sheet does, and only for a known chain: position-sheet test).
     expect(working.html).not.toContain('basescan.org')
@@ -222,7 +222,7 @@ describe('only one place per amount; positions only on Monad', () => {
   test('Monad idle is counted once, in the idle note, not in a position row', () => {
     const f = braisFunding('minted', NOW)
     const { f: w, s } = wholeMoney(f)
-    const working = render(<Working f={w} s={s} onStop={null} />)
+    const working = render(<Working f={w} s={s} />)
     expect(working.text).toContain('Idle 3.18 USDC')
     const rows = working.html.split('data-testid="position"').slice(1).join('')
     expect(rows).not.toContain('2.07')
@@ -234,9 +234,9 @@ describe('only one place per amount; positions only on Monad', () => {
     const { f: w, s } = wholeMoney(f)
     expect(s.working).toBe(10_600_000n)
     expect(s.working + s.idle + counted(f)).toBe(BRAIS_TOTAL)
-    const { text, html } = render(<Working f={w} s={s} onStop={() => {}} />)
+    const { text, html } = render(<Working f={w} s={s} />)
     expect(text).toContain('Uniswap v3 · 0.30% · Monad')
-    expect(text).toContain('Stop allocation')
+    expect(text).not.toContain('Stop allocation')
     // otto/mamoru#486: the explorer link is in the row's sheet; the row names Monad and never Basescan.
     expect(html).not.toContain('basescan.org')
   })
@@ -248,7 +248,7 @@ describe('only one place per amount; positions only on Monad', () => {
     const { f: w, s } = wholeMoney(f)
     expect(w.positions.length).toBe(2)
     expect(w.positions[0]!.tokenId).toBe(w.positions[1]!.tokenId)
-    expect(render(<Working f={w} s={s} onStop={null} />).html.match(/data-testid="position"/g)?.length).toBe(2)
+    expect(render(<Working f={w} s={s} />).html.match(/data-testid="position"/g)?.length).toBe(2)
   })
 })
 
@@ -274,7 +274,7 @@ describe('review round 2', () => {
   test('P1-1: no share is set against a partial total (chain never read, or an unsure transfer)', () => {
     for (const f of [withUnreadMonad(braisFunding('minted', NOW)), (() => { const u = braisFunding('flight', NOW); u.money!.complete = false; u.money!.inFlight[0]!.unsure = true; return u })()]) {
       const g: FundingView = { ...f, approval: v6 }
-      const text = render(<Working f={wholeMoney(g).f} s={wholeMoney(g).s} onStop={null} />).text
+      const text = render(<Working f={wholeMoney(g).f} s={wholeMoney(g).s} />).text
       expect(text).not.toContain('target 50%')
       expect(text).not.toContain('Share 91%')
     }
@@ -288,7 +288,7 @@ describe('review round 2', () => {
     monad.positions = [{ ...structuredClone(home.positions[0]!), chainId: 143, pool: 'pool:WMON/USDC/3000' }]
     const g: FundingView = { ...f, engine: { placing: false, nextReviewAt: null, rangeHolds: [{ tokenId: '5101', code: 'DECIDE_RANGE_COOLDOWN' }] } }
     const { f: w, s } = wholeMoney(g)
-    const html = render(<Working f={w} s={s} onStop={null} />).html
+    const html = render(<Working f={w} s={s} />).html
     const rows = html.split('data-testid="position"').slice(1)
     expect(rows.length).toBe(2)
     const cooldown = rangeHoldCopy('DECIDE_RANGE_COOLDOWN')
@@ -304,7 +304,7 @@ describe('review round 2', () => {
   test('P1-3: money present means the separate Monad read is never used (Working ignores it, the share is the map\'s)', () => {
     const f: FundingView = { ...braisFunding('flight', NOW), approval: v6 }
     const { f: w, s } = wholeMoney(f)
-    expect(render(<Working f={w} s={s} otherChainsUsdc={999_000_000n} onStop={null} />).text).toContain('Share 76.9%')
+    expect(render(<Working f={w} s={s} otherChainsUsdc={999_000_000n} />).text).toContain('Share 76.9%')
   })
 
   test('P1-4: Start is funded by Base money only; Monad or in-flight money does not count', () => {
@@ -342,7 +342,7 @@ describe('a partial chain read', () => {
     const f = withPartialBase(braisFunding('before', NOW))
     expect(home(f)).toContain('Some positions on Base could not be listed, so the total may be short.')
     const g: FundingView = { ...f, approval: { validUntil: 2_000_000_000, renewDue: false, expired: false, policyId: 'conservador-live-v6' } }
-    expect(render(<Working f={wholeMoney(g).f} s={wholeMoney(g).s} onStop={null} />).text).not.toContain('target 50%')
+    expect(render(<Working f={wholeMoney(g).f} s={wholeMoney(g).s} />).text).not.toContain('target 50%')
   })
 
   test('two stale chains: no note under the balance', () => {

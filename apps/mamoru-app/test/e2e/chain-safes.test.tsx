@@ -11,7 +11,7 @@ import { render } from './render.ts'
 const NOW = Date.parse('2026-11-01T11:43:00.000Z')
 const views = (f: ReturnType<typeof braisAfterMove>) => {
   const { f: w, s } = wholeMoney(f)
-  return { working: render(<Working f={w} s={s} onStop={null} />), idle: render(<IdleNote s={s} monad />) }
+  return { working: render(<Working f={w} s={s} />), idle: render(<IdleNote s={s} monad />) }
 }
 
 describe('Brais after the move', () => {
@@ -43,7 +43,7 @@ describe('Brais after the move', () => {
 describe('other moments', () => {
   test('positions on Base and Monad: one list, largest first', () => {
     const { f: w, s } = wholeMoney(braisToday(NOW))
-    const { html } = render(<Working f={w} s={s} onStop={null} />)
+    const { html } = render(<Working f={w} s={s} />)
     expect(html).not.toContain('data-testid="chain-group"')
     expect(html.indexOf('USDC lending')).toBeLessThan(html.indexOf('WETH / USDC pool'))
     expect(html).toContain('WMON / USDC pool')

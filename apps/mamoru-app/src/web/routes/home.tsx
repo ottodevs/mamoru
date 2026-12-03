@@ -14,12 +14,12 @@ import { TopNav } from '../components/nav.tsx'
 import { KitBand, SiteFooter } from '../components/site-footer.tsx'
 import type { VsIdleView } from '../api/client.ts'
 import { TopActions, TopRow } from '../components/top-row.tsx'
-import { downloadJson, downloadText, kitFilename } from '../lib/download.ts'
+import { downloadJson, kitFilename } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Split } from '../lib/money.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
-import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
+import { BUCKET_LABEL, historyRows, type HistoryRow } from '../lib/history.ts'
 import { detailHead, MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
 import { ActionPlan, PlanSteps } from '../components/action-plan.tsx'
 import { useMask, useMaskText } from '../lib/mask.ts'
@@ -156,16 +156,12 @@ export const homeCopy = {
   whyDepth: 'they are not deep enough for more right now',
   whyFall: 'their markets are falling fast',
   whyBoth: 'some are not deep enough for more right now, some are falling fast',
-  // otto/mamoru#471 (v23): History by bucket, its columns, chips and download.
+  // otto/mamoru#471 (v23): History by bucket and its columns.
   history: 'History',
-  historyAll: 'All',
-  historyFilter: 'Show events of',
   colWhen: 'When',
   colBucket: 'Bucket',
   colWhat: 'What happened',
   colTx: 'Tx',
-  download: 'Download',
-  showMore: 'Show more ↓',
   // otto/mamoru#486 (v32): History lists the last 7 days, then SEE MORE.
   lastWeek: 'Last 7 days',
   seeMore: 'See more',
@@ -538,7 +534,7 @@ function holdsApply(p: { chainId?: number }, homeChain: number): boolean {
  * Notices that need the owner's signature are never passed here: they are the "Needs your signature" band above
  * everything (otto/mamoru#470, SignBanner).
  */
-export function Working({ f, s, apy, price = null, onStop, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null, poolReads, monad = false }: { /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; /** otto/mamoru#486: the public pool reads (/api/pools), for a pool's TVL in its sheet. */ poolReads?: PoolsResponse; /** The account has a Monad sleeve: the idle note says where its gas reserve is. */ monad?: boolean; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStop: (() => void) | null; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
+export function Working({ f, s, apy, price = null, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null, poolReads, monad = false }: { /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; /** otto/mamoru#486: the public pool reads (/api/pools), for a pool's TVL in its sheet. */ poolReads?: PoolsResponse; /** The account has a Monad sleeve: the idle note says where its gas reserve is. */ monad?: boolean; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
   const n = f.positions.length
   const homeChain = useChain().chainId
   // otto/mamoru#216: targets are shares of the whole account, sleeves on other chains included; while their value is
@@ -651,10 +647,10 @@ export function Working({ f, s, apy, price = null, onStop, onStart = null, other
         </>
       )}
       <IdleNote s={s} monad={monad} />
-      {onStop || onStart ? (
+      {onStart ? (
         <div className="flex justify-end pt-4">
-          <button type="button" className={onStop ? 'act stop' : 'act'} onClick={() => (onStop ?? onStart)!()}>
-            {onStop ? homeCopy.stop : homeCopy.startAllocation}
+          <button type="button" className="act" onClick={() => onStart()}>
+            {homeCopy.startAllocation}
           </button>
         </div>
       ) : null}
@@ -738,19 +734,6 @@ export function historyUsdc(r: HistoryRow): string {
   return `${r.usdc.sign === '-' ? '−' : r.usdc.sign}${usd(r.usdc.amount)}`
 }
 
-/** otto/mamoru#471: the account's operations as CSV (the open History's ↓ DOWNLOAD), every row whatever the filter. */
-export function historyCsv(rows: readonly HistoryRow[], explorer: (tx: string) => string): string {
-  // A text cell that a spreadsheet would read as a formula starts with a quote; a negative amount stays a number.
-  const safe = (v: string) => (/^[=+\-@\t\r]/.test(v) && !/^-\d+(\.\d+)?$/.test(v) ? `'${v}` : v)
-  const cell = (raw: string) => {
-    const v = safe(raw)
-    return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v
-  }
-  const lines = [['when', 'bucket', 'what happened', 'detail', 'usdc', 'tx'].join(',')]
-  for (const r of rows) lines.push([r.at, BUCKET_LABEL[r.bucket], r.text, r.detail ?? '', r.usdc ? `${r.usdc.sign === '-' ? '-' : ''}${usd(r.usdc.amount).replace(/,/g, '')}` : '', r.txHash ? explorer(r.txHash) : ''].map(cell).join(','))
-  return `${lines.join('\n')}\n`
-}
-
 const HISTORY_PAGE = 8
 /** otto/mamoru#486 (v32): History opens on the last 7 days; SEE MORE adds older rows, HISTORY_PAGE at a time. */
 const HISTORY_WINDOW_MS = 7 * 86_400_000
@@ -765,18 +748,10 @@ export function historyPage<T extends { at: string; tone?: HistoryRow['tone'] }>
   return { page, more: rows.length > page.length }
 }
 
-function DownloadMark() {
-  return (
-    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
-      <path d="M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 13.5h11" />
-    </svg>
-  )
-}
-
 /**
- * otto/mamoru#471 (prototype v23), #486 (mockup v32): History by bucket, open: "History · LAST 7 DAYS", the bucket chips,
+ * otto/mamoru#471 (prototype v23), #486 (mockup v32): History by bucket, always open: "History · LAST 7 DAYS",
  * then the table WHEN · BUCKET · WHAT HAPPENED · USDC (no TX column: a row opens its detail, which links the transaction),
- * the last 7 days then SEE MORE, and ↓ DOWNLOAD of the account's operations. One line per operation; what each row says
+ * the last 7 days then SEE MORE. One line per operation; what each row says
  * is lib/history.ts's (otto/mamoru#472).
  */
 export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpView[]; onRetry?: (kind: OpView['kind']) => void; loaded?: boolean; /** otto/mamoru#486: the move shown as a plan in Working capital, left out here until done. */ live?: string | null }) {
@@ -789,7 +764,6 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
   const [openId, setOpenId] = useState<string | null>(null)
   // otto/mamoru#486 (8.2): a finished move's row opens its steps in place.
   const [stepsOf, setStepsOf] = useState<string | null>(null)
-  const [filter, setFilter] = useState<HistoryBucket | 'all'>('all')
   const [older, setOlder] = useState(0)
   const opened = openId ? rows.find((r) => r.id === openId)?.entry : undefined
   const head = opened ? detailHead(opened) : null
@@ -821,9 +795,7 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
         </div>
       </section>
     )
-  const listed = filter === 'all' ? rows : rows.filter((r) => r.bucket === filter)
-  const { page, more } = historyPage(listed, older, now)
-  const download = () => downloadText(`mamoru-history-${new Date().toISOString().slice(0, 10)}.csv`, historyCsv(rows, (tx) => explorerTx(chain, tx)), 'text/csv')
+  const { page, more } = historyPage(rows, older, now)
   // A row that needs the owner again keeps its retry, under the sentence now that the TX column is gone.
   const retryOf = (op: OpView | null) =>
     op && needsRetry(op) && onRetry ? (
@@ -833,35 +805,13 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
     ) : null
   return (
     <>
-      <Fold
-        testId="history"
-        className="panel-v2 history-panel"
-        defaultOpen
-        toggle={{ show: homeCopy.showPanel, hide: homeCopy.hidePanel }}
-        actions={
-          <button type="button" className="hist-dl" onClick={download} data-testid="history-download">
-            <DownloadMark />
-            {homeCopy.download}
-          </button>
-        }
-        head={title}
-      >
-        <div className="hist-chips" role="group" aria-label={homeCopy.historyFilter}>
-          {(['all', ...HISTORY_BUCKETS] as const).map((b) => (
-            <button
-              key={b}
-              type="button"
-              className={filter === b ? 'on' : undefined}
-              aria-pressed={filter === b}
-              onClick={() => {
-                setFilter(b)
-                setOlder(0)
-              }}
-            >
-              {b === 'all' ? homeCopy.historyAll : BUCKET_LABEL[b]}
-            </button>
-          ))}
+      {/* v32 draws History as a head and its rows: no fold, no filter chips, no download. */}
+      <section className="panel is-open panel-static panel-v2 history-panel" data-testid="history" data-open="true">
+        <div className="panel-head">
+          <span className="panel-head-main">{title}</span>
         </div>
+        <div className="panel-body">
+          <div className="panel-inner">
         <div className="hist-cols" aria-hidden="true">
           <span>{homeCopy.colWhen}</span>
           <span>{homeCopy.colBucket}</span>
@@ -922,7 +872,9 @@ export function History({ ops, onRetry, loaded = true, live = null }: { ops: OpV
             {homeCopy.seeMore}
           </button>
         ) : null}
-      </Fold>
+          </div>
+        </div>
+      </section>
       <Sheet open={!!opened} onClose={() => setOpenId(null)} kicker={head?.kicker ?? ''} title={maskText(head?.title ?? '')}>
         {opened ? opened.type === 'move' ? <MoveDetail move={opened.move} /> : <OpDetail op={opened.op} /> : null}
       </Sheet>
@@ -1782,7 +1734,7 @@ export function HomeView({ accountKey }: { accountKey: string }) {
               {capNotes}
               <IdleNote s={whole!.s} monad={hasMonad} />
             </>
-          ) : <Working plan={plan} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} notes={[...(readingNotes ? [readingNotes] : []), ...(capNotes ? [capNotes] : [])]} onStop={!fromChain && (f.active || whole!.f.positions.length > 0) ? () => setDialog('stop') : null} onStart={canRestart ? start : null} />}
+          ) : <Working plan={plan} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} notes={[...(readingNotes ? [readingNotes] : []), ...(capNotes ? [capNotes] : [])]} onStart={canRestart ? start : null} />}
           <History ops={opList} onRetry={retry} loaded={ops.isSuccess} live={noPositions ? null : (plan?.id ?? null)} />
         </>
       )}

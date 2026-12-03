@@ -11,7 +11,7 @@ import { render } from './render.ts'
 // retrying; the app says why in plain words, that the money is safe, and how to finish it without Mamoru.
 
 const NOW = Date.parse('2026-11-01T10:30:00.000Z')
-const working = (f: FundingView) => render(<Working f={f} s={split(f, null)} onStop={null} />)
+const working = (f: FundingView) => render(<Working f={f} s={split(f, null)} />)
 // otto/mamoru#350: the money map card is gone; the stuck note lives under Working capital. A transfer row renders it as
 // the card did, for the cases the fixture's progress does not carry.
 const note = (t: MoneyInFlight) => render(<StuckNote reason={t.stuckReason} from={t.from} to={t.to} burnTx={t.burnTx} landed={t.stage !== 'sending'} />)

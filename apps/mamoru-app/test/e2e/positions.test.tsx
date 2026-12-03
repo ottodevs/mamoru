@@ -42,7 +42,7 @@ describe('positions of every pool', () => {
     expect(progressLine({ step: 'withdrawing', since: '' })).toBe('Sending your withdrawal')
   })
   test('Working renders the progress line and both legs of each pool', () => {
-    const { text } = render(<Working f={multi} s={split(multi, null)} onStop={null} />)
+    const { text } = render(<Working f={multi} s={split(multi, null)} />)
     expect(text).toContain('Swapping USDC to cbBTC')
     expect(text).toContain('Stable USDC / USDT pool')
     expect(text).toContain('Growth WETH / USDC pool')
@@ -51,15 +51,15 @@ describe('positions of every pool', () => {
     expect(text).toContain('1.00 USDC · 0.00025 WETH')
     expect(text).toContain('Amount 3.00')
     expect(text).toContain('Temporarily out of range. Mamoru will put it back to work soon.')
-    expect(render(<Working f={{ ...multi, progress: null }} s={split(multi, null)} onStop={null} />).text).not.toContain('Swapping')
+    expect(render(<Working f={{ ...multi, progress: null }} s={split(multi, null)} />).text).not.toContain('Swapping')
   })
   // otto/mamoru#223: the position and the status line say what the engine decided, by its re-range code.
   test('an out-of-range position says why the engine leaves it', () => {
     const held = (code: string): FundingView => ({ ...multi, progress: null, engine: { placing: false, nextReviewAt: '2026-10-27T10:00:00.000Z', rangeHolds: [{ tokenId: '2', code }] } })
-    const below = render(<Working f={held('DECIDE_RANGE_BELOW_COST')} s={split(multi, null)} onStop={null} />).text
+    const below = render(<Working f={held('DECIDE_RANGE_BELOW_COST')} s={split(multi, null)} />).text
     expect(below).toContain('Too small to re-centre at a profit')
     expect(below).not.toContain('put it back to work')
-    expect(render(<Working f={held('DECIDE_RANGE_COOLDOWN')} s={split(multi, null)} onStop={null} />).text).toContain('waits a little before re-centring')
+    expect(render(<Working f={held('DECIDE_RANGE_COOLDOWN')} s={split(multi, null)} />).text).toContain('waits a little before re-centring')
     expect(engineLine({ ...held('DECIDE_RANGE_BELOW_COST'), active: true })).toContain('too small to re-centre at a profit')
     expect(engineLine({ ...held('DECIDE_RANGE_BELOW_COST'), active: true, engine: { placing: false, nextReviewAt: '2026-10-27T10:00:00.000Z' } })).toContain('Nothing to do right now')
     // The price came back since the last review: the row is in range, so the status line no longer names the hold.
