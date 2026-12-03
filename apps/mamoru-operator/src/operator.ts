@@ -5,7 +5,7 @@ import { BASE_CHAIN_ID, chainOf, isChainId, overCap, ReasonError, type AccountCo
 import { address, baseRegistry, tokenMessengerV2Abi, entry, entryPointV07Abi, isDeployed, erc20Abi, mamoruActionPolicyV2Abi, monadRegistry, moduleRegistryAbi, nonfungiblePositionManagerAbi, registryFor, safeAbi, safe7579Abi, smartSessionAbi, type Registry, type RegistryName } from '@mamoru/registry'
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
-import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, restoreHistoryCursor, senderNotEoa, type HistoryCursor, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
+import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, provenNonexistent, restoreHistoryCursor, senderNotEoa, type HistoryCursor, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
 import { MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import {
   LIVE_CAP_USDC,
@@ -9332,7 +9332,16 @@ export class Operator {
         ...(this.offBase() ? {} : { historyLean: () => this.inScope(acc, 'engine_history_lean'), mintedAt: { ...acc.mintBlocks, ...acc.admittedAt } }),
         // otto/mamoru#461 (step 1): with HyperSync behind the proxy, history on its history lane (never paged through the
         // keyed providers), the finalized part in wide reads, and the mint block of every position read once.
-        ...(this.offBase() || !this.cfg.historyHyperSync ? {} : { mintLookup: true, historyRpcUrl: historyLaneUrl(this.cfg.rpcUrl), historyFinalizedStep: BASE_FINALIZED_HISTORY_BLOCKS }),
+        // otto/mamoru#486: a position whose mint is not found is taken as minted after the finalized block only when every
+        // MAMORU_RPC_TRUSTED provider (two at least, independent) proves its token did not exist at that block's hash.
+        ...(this.offBase() || !this.cfg.historyHyperSync
+          ? {}
+          : {
+              mintLookup: true,
+              historyRpcUrl: historyLaneUrl(this.cfg.rpcUrl),
+              historyFinalizedStep: BASE_FINALIZED_HISTORY_BLOCKS,
+              proveNonexistent: (ids: readonly bigint[], hash: Hex) => provenNonexistent((this.cfg.trustedClients ?? []).map((t) => t.client), ids, hash, this.cfg.registry),
+            }),
         sessions,
         priorIncluded,
         carried: acc.carried ?? [],

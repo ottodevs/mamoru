@@ -2,6 +2,7 @@ import {
   createPublicClient,
   decodeFunctionResult,
   encodeFunctionData,
+  decodeAbiParameters,
   formatLog,
   http,
   numberToHex,
@@ -115,6 +116,19 @@ export type ObserveInput = {
    * `finalStep`). Absent: `catchUpBlocks` everywhere, as before.
    */
   historyFinalizedStep?: bigint
+  /**
+   * otto/mamoru#486 (review of #461 step 1): positions whose history is not read in this observation (their mint block is
+   * not known yet): never read from the account's activation; their principal owed is the conservative bound, all that
+   * is collectable (no fees, so no harvest of them), and they are listed in `Observation.historyPending`.
+   */
+  historyPending?: readonly bigint[]
+  /**
+   * otto/mamoru#486: a history read that cannot be served now (OBS_RPC_UNAVAILABLE: queued, paused, a provider down)
+   * leaves the observation standing: what was read stays in the cursor, and every position takes the conservative bound
+   * above, so every other decision (exits, reduces, re-ranges) is still made. A changed block hash still fails it.
+   * Absent: such a read fails the observation, as before.
+   */
+  historyDeferrable?: boolean
   intents: Observation['intents']
   slot: Observation['slot']
   twapWindowSeconds: number
@@ -338,12 +352,27 @@ export async function observe(client: PublicClient, input: ObserveInput): Promis
       throw e instanceof ReasonError ? e : new ReasonError('OBS_RPC_UNAVAILABLE', `logs: ${(e as { details?: string }).details ?? e.message.split('\n')[0]}`)
     })
   const hc = input.historyClient ?? client
+  const pending = new Set((input.historyPending ?? []).map(String))
+  const readIds = pending.size ? input.allowedTokenIds.filter((id) => !pending.has(String(id))) : input.allowedTokenIds
+  // otto/mamoru#486: a deferrable history read that cannot be served now leaves every position on the conservative bound.
+  let deferred = false
+  const deferrable = <T>(read: Promise<T>): Promise<T | null> =>
+    logs(read).catch((e: unknown) => {
+      if (!input.historyDeferrable || !(e instanceof ReasonError) || e.code !== 'OBS_RPC_UNAVAILABLE') throw e
+      deferred = true
+      return null
+    })
   const cursorRead = input.historyCursor
-    ? await logs(readPositionHistoryFrom(hc, input.historyCursor, input.allowedTokenIds, input.historyFromBlock, blockNumber, safe.number, safe.hash, reg, input.catchUpBlocks, input.historyLean, input.historyFinalizedStep))
+    ? await deferrable(readPositionHistoryFrom(hc, input.historyCursor, readIds, input.historyFromBlock, blockNumber, safe.number, safe.hash, reg, input.catchUpBlocks, input.historyLean, input.historyFinalizedStep))
     : null
-  const history = cursorRead ? cursorRead.events : await logs(readPositionHistory(hc, input.allowedTokenIds, input.historyFromBlock, blockNumber, reg))
+  const history = cursorRead ? cursorRead.events : input.historyCursor ? [] : ((await deferrable(readPositionHistory(hc, readIds, input.historyFromBlock, blockNumber, reg))) ?? [])
   const owed = applyPrincipal(new Map(), history)
-  const positions = await readPositions(client, multicall3, acct, tokenIds, blockNumber, input, owed, pools)
+  const read = await readPositions(client, multicall3, acct, tokenIds, blockNumber, input, owed, pools)
+  // The conservative bound: principal owed is at most what is collectable, so taking all of it as principal never counts
+  // principal as fees. Only a harvest reads it; exits, reduces and re-ranges decide as with the history read.
+  const unread = (id: bigint) => deferred || pending.has(String(id))
+  const positions = read.map((p) => (unread(p.tokenId) ? { ...p, principalOwed0: p.collectable0, principalOwed1: p.collectable1 } : p))
+  const historyPending = deferred ? [...new Set([...input.allowedTokenIds, ...tokenIds].map(String))].map(BigInt) : [...pending].map(BigInt)
   const ethPricePool = pools.find((p) => p.name === input.ethPricePool)
   const ethSqrtPriceX96 = priceSlot0 ? (await priceSlot0.need())[0] : ethPricePool!.sqrtPriceX96
   const deposits = await logs(readDeposits(client, acct, input, blockNumber, safe.number))
@@ -377,6 +406,8 @@ export async function observe(client: PublicClient, input: ObserveInput): Promis
     slot: input.slot,
     ...(vaults.length ? { vaults } : {}),
     ...(vaultsUnread.length ? { vaultsUnread } : {}),
+    // otto/mamoru#486: positions on the conservative principal bound (history not read in this observation).
+    ...(historyPending.length ? { historyPending: historyPending.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) } : {}),
     // otto/mamoru#61: decide's gates compare pool identities with the observation's registry; a Base observation keeps
     // leaving it out (the default), so its shape is the one it always had.
     ...(reg !== baseRegistry ? { registry: reg } : {}),
@@ -670,14 +701,14 @@ export const MINT_READ_MAX_IDS = 100
  * the Safe carries the principal its earlier owners decreased and did not collect (`tokensOwed`), so its history for
  * accounting (applyPrincipal) starts at its mint, whoever held it since.
  *
- * `minted`: the ids found. `through`: the finalized block read up to. `absent`: ids not found there whose `ownerOf` at
- * `through` reverts (no such token then): minted after it, so they have no history at or below it. An id not found whose
- * token did exist at `through` (an answer that left its mint out), or whose check failed, is in neither: the caller
- * reads it again later. A failed log read throws.
+ * `minted`: the ids found. `through`/`throughHash`: the finalized block read up to. An id not found is not taken as
+ * minted after it here: an answer can leave a log out. Only `nonexistentTokenAt`, agreed by independent providers at
+ * `throughHash`, proves that (otto/mamoru#486 review). A failed log read throws.
  */
-export async function readMintBlocks(client: PublicClient, tokenIds: readonly bigint[], registry: Registry = baseRegistry): Promise<{ minted: Map<string, bigint>; through: bigint; absent: string[] }> {
-  const final = (await client.getBlock({ blockTag: 'finalized' })).number
-  if (final === null || final === undefined) throw new ReasonError('OBS_RPC_UNAVAILABLE', 'no finalized block to read mint blocks to')
+export async function readMintBlocks(client: PublicClient, tokenIds: readonly bigint[], registry: Registry = baseRegistry): Promise<{ minted: Map<string, bigint>; through: bigint; throughHash: Hex }> {
+  const fin = await client.getBlock({ blockTag: 'finalized' })
+  const final = fin.number
+  if (final === null || final === undefined || !fin.hash) throw new ReasonError('OBS_RPC_UNAVAILABLE', 'no finalized block to read mint blocks to')
   const minted = new Map<string, bigint>()
   const npm = address('NonfungiblePositionManager', registry).toLowerCase()
   for (let i = 0; i < tokenIds.length; i += MINT_READ_MAX_IDS) {
@@ -697,26 +728,57 @@ export async function readMintBlocks(client: PublicClient, tokenIds: readonly bi
       if (had === undefined || block < had) minted.set(id, block)
     }
   }
-  const absent: string[] = []
-  for (const id of tokenIds) {
-    if (minted.has(id.toString())) continue
-    try {
-      await client.readContract({ address: address('NonfungiblePositionManager', registry), abi: nonfungiblePositionManagerAbi, functionName: 'ownerOf', args: [id], blockNumber: final })
-    } catch (e) {
-      // Only a revert says the token did not exist then; a transport failure says nothing.
-      if (reverted(e)) absent.push(id.toString())
-    }
-  }
-  return { minted, through: final, absent }
+  return { minted, through: final, throughHash: fin.hash }
 }
 
-/** Whether a failed call was the contract reverting (viem's ContractFunctionRevertedError, or a node's "execution reverted"). */
-function reverted(e: unknown): boolean {
-  for (let x: any = e, i = 0; x && i < 8; x = x.cause, i++) {
-    if (x.name === 'ContractFunctionRevertedError' || x.name === 'ContractFunctionZeroDataError') return true
-    if (typeof x.details === 'string' && /execution reverted|invalid token id/i.test(x.details)) return true
+/**
+ * otto/mamoru#486 (review of #461 step 1): the revert reason of the Uniswap v3 position manager's `ownerOf` for a token
+ * that does not exist (OpenZeppelin 3.4 ERC721, `_tokenOwners.get(tokenId, ...)`), which the deployed manager uses.
+ */
+export const NPM_NONEXISTENT_TOKEN = 'ERC721: owner query for nonexistent token'
+const ERROR_STRING_SELECTOR = '0x08c379a0'
+
+/**
+ * otto/mamoru#486: positive proof from one provider that `tokenId` did not exist at the block `blockHash` (EIP-1898):
+ * `ownerOf` reverted with exactly NPM_NONEXISTENT_TOKEN, as revert data `Error(string)` or in the node's own message.
+ * Anything else (an answer, an empty `0x`, another reason, a transport error, an unknown block) is no proof: false.
+ */
+export async function nonexistentTokenAt(client: PublicClient, tokenId: bigint, blockHash: Hex, registry: Registry = baseRegistry): Promise<boolean> {
+  try {
+    await client.request({
+      method: 'eth_call',
+      params: [{ to: address('NonfungiblePositionManager', registry), data: encodeFunctionData({ abi: nonfungiblePositionManagerAbi, functionName: 'ownerOf', args: [tokenId] }) }, { blockHash, requireCanonical: true }],
+    } as never)
+    return false
+  } catch (e) {
+    for (let x: any = e, i = 0; x && i < 8; x = x.cause, i++) {
+      const data = typeof x.data === 'string' ? x.data : typeof x.data?.data === 'string' ? x.data.data : null
+      if (data && data.toLowerCase().startsWith(ERROR_STRING_SELECTOR)) {
+        try {
+          const [reason] = decodeAbiParameters([{ type: 'string' }], `0x${data.slice(10)}` as Hex)
+          return reason === NPM_NONEXISTENT_TOKEN
+        } catch {
+          return false
+        }
+      }
+      for (const text of [x.details, x.shortMessage]) if (typeof text === 'string' && new RegExp(`execution reverted:? ${NPM_NONEXISTENT_TOKEN}$`).test(text.trim())) return true
+    }
+    return false
   }
-  return false
+}
+
+/**
+ * otto/mamoru#486: the ids of `tokenIds` that did not exist at `blockHash`, proven by every one of `clients`, at least two
+ * independent providers (MAMORU_RPC_TRUSTED). Fewer than two clients: none is proven.
+ */
+export async function provenNonexistent(clients: readonly PublicClient[], tokenIds: readonly bigint[], blockHash: Hex, registry: Registry = baseRegistry): Promise<string[]> {
+  if (clients.length < 2) return []
+  const out: string[] = []
+  for (const id of tokenIds) {
+    const all = await Promise.all(clients.map((c) => nonexistentTokenAt(c, id, blockHash, registry)))
+    if (all.every(Boolean)) out.push(id.toString())
+  }
+  return out
 }
 
 /** Position history already read for `fromBlock`, up to `through` (a safe block whose hash is `hash`), and for which tokenIds. Owned by one engine. */

@@ -6,7 +6,7 @@ import { encodeAbiParameters, encodeEventTopics, numberToHex, toEventSelector, z
 import { positionEventsAbi } from '@mamoru/projector'
 import { ReasonError } from '@mamoru/domain'
 import { baseRegistry, address } from '@mamoru/registry'
-import { historyCursor, MINT_READ_MAX_IDS, readMintBlocks, readPositionHistoryFrom, type HistoryCursor } from '../src/index.ts'
+import { MINT_READ_MAX_IDS, NPM_NONEXISTENT_TOKEN, nonexistentTokenAt, provenNonexistent, readMintBlocks, readPositionHistoryFrom, type HistoryCursor } from '../src/index.ts'
 
 const NPM = address('NonfungiblePositionManager', baseRegistry)
 const TRANSFER = toEventSelector('Transfer(address,address,uint256)')
@@ -19,19 +19,13 @@ type Raw = { eventName: 'DecreaseLiquidity' | 'Collect'; tokenId: bigint; block:
  * makes it (the operator's proxy turns each eth_getLogs below finalized into HyperSync pages, each above it into keyed
  * provider pages). `fork` changes the hash a block answers with from the n-th read of it on (a reorg mid-read).
  */
-function chain(o: { logs?: Raw[]; mints?: { tokenId: bigint; block: bigint; to?: bigint }[]; finalized: bigint; existing?: bigint[] }) {
+function chain(o: { logs?: Raw[]; mints?: { tokenId: bigint; block: bigint; to?: bigint }[]; finalized: bigint }) {
   const ranges: [bigint, bigint][] = []
   const calls = { getLogs: 0, getBlock: 0, finalized: 0 }
   const reads = new Map<bigint, number>()
   const forks = new Map<bigint, number>()
   const hashOf = (n: bigint, forked = false) => `0x${forked ? 'f' : 'a'}${n.toString(16)}` as Hex
   const client = {
-    // ownerOf at a block: a token minted by then (or listed in `existing`) has an owner; any other reverts.
-    async readContract({ args: [id], blockNumber }: any) {
-      const m = (o.mints ?? []).find((x) => x.tokenId === id)
-      if ((m && m.block <= blockNumber) || (o.existing ?? []).includes(id)) return '0x00000000000000000000000000000000000000aa'
-      throw Object.assign(new Error('execution reverted: ERC721: invalid token ID'), { name: 'ContractFunctionExecutionError', cause: { name: 'ContractFunctionRevertedError' } })
-    },
     async getBlock({ blockNumber, blockTag }: any) {
       calls.getBlock++
       if (blockTag === 'finalized') {
@@ -206,16 +200,16 @@ describe('readMintBlocks (otto/mamoru#461 step 1)', () => {
   test("one read from block 0 to the finalized block: an engine mint and an NFT sent to the Safe are both found at their mint", async () => {
     // 7 was minted to someone else and sent to the Safe later: its mint is the Transfer from 0x0, whoever received it.
     const c = chain({ finalized: FINALIZED, mints: [{ tokenId: 5n, block: 9_000_000n }, { tokenId: 7n, block: 2_000_000n, to: 0xbeefn }, { tokenId: 9n, block: FINALIZED + 10n }] })
-    const { minted, through, absent } = await readMintBlocks(c.client, [5n, 7n, 9n])
+    const { minted, through, throughHash } = await readMintBlocks(c.client, [5n, 7n, 9n])
     expect(minted).toEqual(
       new Map([
         ['5', 9_000_000n],
         ['7', 2_000_000n],
       ]),
     )
-    // 9 is minted after the finalized block: not found, and no token then (ownerOf reverts at `through`).
+    // 9 is minted after the finalized block: not found, and nothing is said about it here.
     expect(through).toBe(FINALIZED)
-    expect(absent).toEqual(['9'])
+    expect(throughHash).toBe(c.hashOf(FINALIZED))
     expect(c.ranges).toEqual([[0n, FINALIZED]])
     expect(c.calls).toEqual({ getLogs: 1, getBlock: 1, finalized: 1 })
   })
@@ -228,18 +222,62 @@ describe('readMintBlocks (otto/mamoru#461 step 1)', () => {
     expect(c.calls.getLogs).toBe(2)
   })
 
-  test('an id not found whose token existed at the finalized block (an answer that left its mint out) is neither found nor absent', async () => {
-    const c = chain({ finalized: FINALIZED, existing: [8n] })
-    const { minted, absent } = await readMintBlocks(c.client, [8n])
-    expect(minted.size).toBe(0)
-    expect(absent).toEqual([])
-  })
-
   test('a failed read throws (the caller reads again later)', async () => {
     const c = chain({ finalized: FINALIZED })
     ;(c.client as any).request = async () => {
       throw new Error('history_queued')
     }
     await expect(readMintBlocks(c.client, [1n])).rejects.toThrow('history_queued')
+  })
+})
+
+describe('proof that a token did not exist (otto/mamoru#486)', () => {
+  const HASH = `0x${'ab'.repeat(32)}` as Hex
+  const reasonData = (reason: string) => `0x08c379a0${encodeAbiParameters([{ type: 'string' }], [reason]).slice(2)}` as Hex
+  /** A provider whose eth_call answers with `answer` (a throw is the node's error), recording the block asked at. */
+  const provider = (answer: () => unknown) => {
+    const asked: unknown[] = []
+    const client = {
+      async request({ params }: any) {
+        asked.push(params[1])
+        return answer()
+      },
+    } as unknown as PublicClient
+    return { client, asked }
+  }
+  const rpcError = (message: string, data?: Hex) => Object.assign(new Error(message), { details: message, cause: { name: 'RpcRequestError', details: message, data } })
+  const proves = provider(() => {
+    throw rpcError(`execution reverted: ${NPM_NONEXISTENT_TOKEN}`, reasonData(NPM_NONEXISTENT_TOKEN))
+  })
+  const provesByText = provider(() => {
+    throw rpcError(`execution reverted: ${NPM_NONEXISTENT_TOKEN}`)
+  })
+  // A faulty backend: an empty `0x` revert, or any other answer, is no proof.
+  const empty = provider(() => {
+    throw rpcError('execution reverted', '0x')
+  })
+  const other = provider(() => {
+    throw rpcError('execution reverted: Invalid token ID', reasonData('Invalid token ID'))
+  })
+  const down = provider(() => {
+    throw new Error('fetch failed')
+  })
+  const owns = provider(() => `0x${'00'.repeat(12)}${'aa'.repeat(20)}`)
+
+  test('only the position manager\'s nonexistent-token revert, at the block hash asked, is proof', async () => {
+    expect(await nonexistentTokenAt(proves.client, 9n, HASH)).toBe(true)
+    expect(proves.asked[0]).toEqual({ blockHash: HASH, requireCanonical: true })
+    expect(await nonexistentTokenAt(provesByText.client, 9n, HASH)).toBe(true)
+    for (const p of [empty, other, down, owns]) expect(await nonexistentTokenAt(p.client, 9n, HASH)).toBe(false)
+  })
+
+  test('a faulty 0x backend beside a provider that proves it: not proven', async () => {
+    expect(await provenNonexistent([proves.client, empty.client], [9n], HASH)).toEqual([])
+    expect(await provenNonexistent([proves.client, down.client], [9n], HASH)).toEqual([])
+  })
+
+  test('both independent providers prove it: proven; one alone never is', async () => {
+    expect(await provenNonexistent([proves.client, provesByText.client], [9n, 10n], HASH)).toEqual(['9', '10'])
+    expect(await provenNonexistent([proves.client], [9n], HASH)).toEqual([])
   })
 })

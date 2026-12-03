@@ -17,6 +17,12 @@ export type Observation = {
   native: bigint
   balances: Record<RegistryName, bigint>
   positions: PositionObs[]
+  /**
+   * otto/mamoru#486 (review of #461 step 1): positions whose history was not read for this observation (queued, or a mint
+   * block not known yet). Their principal owed is the conservative bound, everything collectable: no fees, so no harvest
+   * of them; every other decision is made as usual. Absent: every position's history was read.
+   */
+  historyPending?: bigint[]
   pools: PoolObs[]
   /** Price source for the gas cost in the savings asset: WETH/USDC 0.3% slot0. */
   ethPrice: { pool: RegistryName; sqrtPriceX96: bigint; token0: RegistryName }
