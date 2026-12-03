@@ -549,12 +549,14 @@ describe('HyperRPC transport', () => {
     expect(await t.header(2_000n)).toBeNull()
   })
 
-  test('configuration: off by default; HyperRPC token first, else the HyperSync one; a chain without HyperRPC has none', () => {
+  test('configuration: off by default; a HyperRPC token reads HyperRPC, the HyperSync one HyperSync; a chain without either has none', () => {
     expect(chainTailFromEnv(8453, null, {}, {})).toBeNull()
     expect(chainTailFromEnv(8453, null, {}, { MAMORU_CHAIN_TAIL: 'shadow' })).toBeNull()
-    const cfg = chainTailFromEnv(8453, null, {}, { MAMORU_CHAIN_TAIL: 'shadow', ENVIO_API_TOKEN: 'x' })
+    const cfg = chainTailFromEnv(8453, null, {}, { MAMORU_CHAIN_TAIL: 'shadow', ENVIO_API_TOKEN: 'x', MAMORU_HYPERSYNC_RPM: '2' })
     expect(cfg?.mode).toBe('shadow')
-    expect(cfg?.periodMs).toBe(12_000)
+    expect(cfg?.transport.label).toBe('hypersync')
+    expect(cfg?.periodMs).toBe(20_000)
+    expect(chainTailFromEnv(8453, null, {}, { MAMORU_CHAIN_TAIL: 'shadow', ENVIO_HYPERRPC_TOKEN: 'y' })?.periodMs).toBe(12_000)
     expect(chainTailFromEnv(143, null, {}, { MAMORU_CHAIN_TAIL: 'on', ENVIO_HYPERRPC_TOKEN: 'y' })?.periodMs).toBe(6_000)
     expect(chainTailFromEnv(1, null, {}, { MAMORU_CHAIN_TAIL: 'on', ENVIO_HYPERRPC_TOKEN: 'y' })).toBeNull()
     expect(chainTailFromEnv(8453, null, {}, { MAMORU_CHAIN_TAIL: 'bogus', ENVIO_HYPERRPC_TOKEN: 'y' })).toBeNull()

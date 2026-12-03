@@ -25,8 +25,8 @@ import { BridgeOut, ETHEREUM_CHAIN_ID, L1_BUNDLER_TIMEOUT_MS, L1_HANDLE_OPS_GAS,
 import { L1Bundler, paymasterFromEnv } from './paymaster.ts'
 import { QuotaBook } from './quota.ts'
 import { HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, MONAD_PUBLIC_FALLBACKS, proveChain, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
-import { hypersyncFromEnv } from './hypersync.ts'
-import { HYPERRPC_LABEL, chainTailFromEnv } from './chain-tail.ts'
+import { hypersyncFromEnv, sharedLimiter } from './hypersync.ts'
+import { chainTailFromEnv } from './chain-tail.ts'
 import { startServer } from './server.ts'
 import { readSnapshot, SnapshotLoop, snapshotIntervalMs, withBridges, withSavings, type Snapshot } from './snapshot.ts'
 import { MULTICALL3, multicall3Of } from '@mamoru/rpc'
@@ -622,11 +622,14 @@ export async function bootOperator(o: BootOptions) {
   // and about 617k Alchemy CU in one hour on 11 Nov, against a 40k budget, and still no answer.
   // otto/mamoru#500: the chain tail of this operator's chain (MAMORU_CHAIN_TAIL, default off), its HyperRPC requests
   // counted as the `tail` component's, its cursor and selections kept in the state dir across restarts.
+  // Its source (HyperSync by default, HyperRPC with its own token) is the label its requests are counted under; on
+  // HyperSync it has its own share of the token's minute, and a 429 pauses the proxy's and the backfill's share too.
   const chainTail = chainTailFromEnv(chain.chainId, join(o.stateDir, `chain-tail-${chain.chainId}.json`), {
-    onRequest: (method, calls) => safeMetrics(() => {
-      for (let i = 0; i < calls; i++) rpcMetrics.recordRequest(HYPERRPC_LABEL, method, false, Date.now(), 'tail')
+    onRequest: (label, method, calls) => safeMetrics(() => {
+      for (let i = 0; i < calls; i++) rpcMetrics.recordRequest(label, method, false, Date.now(), 'tail')
     }),
-    onError: (method, kind) => safeMetrics(() => rpcMetrics.recordError(HYPERRPC_LABEL, method, kind === 'rate' ? 'rateCapacity' : kind === 'timeout' ? 'timeout' : 'other')),
+    onError: (label, method, kind) => safeMetrics(() => rpcMetrics.recordError(label, method, kind === 'rate' ? 'rateCapacity' : kind === 'timeout' ? 'timeout' : 'other')),
+    alsoPause: sharedLimiter(),
   })
   const proxy = startRpcProxy(o.rpcUrl, { metrics: rpcMetrics, quota, readCache: true, chainId: chain.chainId, proven: chain.proven, keyedLogMaxRequests: 4n, chainTail })
   // The flow-cover backfill reads its finalized history from HyperSync as the proxy reads wide log ranges: same token,
