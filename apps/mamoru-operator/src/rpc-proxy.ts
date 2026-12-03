@@ -4,10 +4,11 @@ import { LATEST_QUIET_MS, ReadCache, blockParam as pinnedBlockParam, isRead, pin
 
 const TRACE_TAGS = new Set(['latest', 'pending', 'safe', 'finalized', 'earliest'])
 import { classifyRpcError, componentOf, redactSecrets, safeMetrics, type Component, type LogRangeOutcome, type RpcMetrics } from './metrics.ts'
-import { HyperSyncError, hypersyncFromEnv, hypersyncLogs, sameLogs, type HyperSyncConfig } from './hypersync.ts'
+import { HyperSyncError, hypersyncFromEnv, hypersyncLogs, sameLogs, selectionOf, type HyperSyncConfig, type RpcLog, type Selection } from './hypersync.ts'
 import { domainOfLabel, nextReset, QuotaBook, quotaExhausted, resetDaysFromEnv, resetFromAnswer } from './quota.ts'
 import { budgetWeights, type BudgetLeft } from './rpc-budget.ts'
 import { BlockClock, CLOCK_MS, CLOCK_TOLERANT, SAFE_HEADER_TTL_MS, TAG_CLOCK_MS, clockTag, type ClockStats } from './block-clock.ts'
+import { ChainTail, receiptsAgree, type ChainTailConfig, type TailStats } from './chain-tail.ts'
 
 type Req = { jsonrpc: '2.0'; id: unknown; method: string; params?: any[] }
 
@@ -297,6 +298,11 @@ export const HYPERSYNC_LABEL = 'hypersync'
 const FINALIZED_TTL_MS = 30_000
 /** otto/mamoru#459: what a range waits for the finalized block before the providers read it all: most of the deadline is theirs. */
 const FINALIZED_WAIT_MS = 5_000
+/** otto/mamoru#500: how long a request a few blocks ahead of the chain tail waits for it to catch up before the providers read it. */
+export const TAIL_CATCH_UP_MS = 2_500
+/** otto/mamoru#500: in `on` mode, this many answers that differ from the providers' within TAIL_SPOT_WINDOW_MS stop the tail. */
+const TAIL_SPOT_MISSES = 3
+const TAIL_SPOT_WINDOW_MS = 10 * 60_000
 
 /** `p`, or a throw when `deadline` (ms since the epoch) comes first. */
 function withDeadline<T>(p: Promise<T>, deadline: number): Promise<T> {
@@ -396,6 +402,13 @@ export type RpcProxyOptions = {
    * as every range is); default MAMORU_HYPERSYNC_SPOT_BLOCKS or 10. 0: no comparison when HyperSync covers the range.
    */
   hypersyncSpotBlocks?: number
+  /**
+   * otto/mamoru#500: the chain tail (chain-tail.ts) for this proxy's chain, or null (the default: off). Built by the boot
+   * from MAMORU_CHAIN_TAIL; never for a loopback upstream (a fork is not mainnet). Needs `chainId`.
+   */
+  chainTail?: ChainTailConfig | null
+  /** otto/mamoru#500: tests only; how long a request a few blocks ahead of the tail waits for it (default TAIL_CATCH_UP_MS). */
+  tailCatchUpMs?: number
   /** otto/mamoru#459: tests only; how long a range waits for the finalized block (default FINALIZED_WAIT_MS). */
   finalizedWaitMs?: number
   /** Tests: the upstream transport. */
@@ -499,7 +512,7 @@ export class OutageWatch {
   }
 }
 
-export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { url: string; stop: () => void; cacheStats: () => (ReadCacheStats & { clock?: ClockStats }) | null } {
+export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { url: string; stop: () => void; cacheStats: () => (ReadCacheStats & { clock?: ClockStats }) | null; tail: () => TailStats | null } {
   const providerTimeoutMs = opts.providerTimeoutMs ?? 30_000
   const rawSend = opts.fetch ?? fetch
   // otto/mamoru#285: with `chainId`, every provider proves its chain before its first use. Another chain shuts it
@@ -957,11 +970,59 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     // Review of #398: the whole request answers within LOGS_REQUEST_MS, every ask in it bounded by what is left (the caller
     // times out at 60 s; before, sequential provider asks of up to 30 s each could outlast it). HyperSync's share included.
     const deadline = Date.now() + (opts.logsRequestMs ?? LOGS_REQUEST_MS)
-    if (hyper && to - from + 1n > BigInt(hyperMinBlocks)) {
-      const logs = await hyperRange(filter, from, to, seen, deadline)
-      if (logs) return logs
+    // otto/mamoru#500: the chain tail learns every selection asked for; in `on` mode it answers what it covers.
+    const sel = tail ? selectionOf(filter) : null
+    if (tail && sel && sel.address.length) {
+      tail.learn(sel, from)
+      if (tail.mode === 'on') {
+        const logs = await fromTail(sel, filter, from, to, seen, deadline)
+        if (logs) return logs
+      }
     }
-    return providerLogs(filter, from, to, seen, deadline)
+    let logs: unknown[] | null = null
+    if (hyper && to - from + 1n > BigInt(hyperMinBlocks)) logs = await hyperRange(filter, from, to, seen, deadline)
+    logs ??= await providerLogs(filter, from, to, seen, deadline)
+    if (tail && tail.mode === 'shadow' && sel && sel.address.length) {
+      const component = caller.getStore() ?? 'unlabelled'
+      safeMetrics(() => tail.compare(sel, from, to, logs, component))
+    }
+    return logs
+  }
+  /** otto/mamoru#500: receipts already checked against a keyed provider (txHash|blockHash), for the tail's answers. */
+  const tailChecked = new Set<string>()
+  const tailMisses: number[] = []
+  /**
+   * otto/mamoru#500: the tail's answer to a request it covers (after a short catch-up when the request is a few blocks
+   * ahead), or null for the providers. Every log in it must be in its transaction's receipt on a keyed provider, in the
+   * same block; a share of answers (`spot`) is also read from the providers and compared, and TAIL_SPOT_MISSES that
+   * differ within TAIL_SPOT_WINDOW_MS stop the tail.
+   */
+  async function fromTail(sel: Selection, filter: any, from: bigint, to: bigint, seen: Witnessed, deadline: number): Promise<unknown[] | null> {
+    const t = tail!
+    if (t.answer(sel, from, to, false) === 'ahead' && t.near(to)) await t.catchUp(opts.tailCatchUpMs ?? TAIL_CATCH_UP_MS)
+    const got = t.answer(sel, from, to)
+    if (typeof got === 'string') return null
+    if (got.length) {
+      const r = await receiptsAgree(got, (tx) => one('eth_getTransactionReceipt', [tx]), tailChecked).catch(() => 'missing' as const)
+      t.noteReceipts(r)
+      if (r === 'mismatch') console.warn(`[tail] ${proxyName}: a log of blocks ${from} to ${to} is not in its receipt on the keyed providers; read from them`)
+      if (r !== 'ok') return null
+    }
+    if (tailSpot > 0 && random() < tailSpot) {
+      const theirs = await providerLogs(filter, from, to, seen, deadline)
+      const same = sameLogs(got, theirs)
+      t.noteSpot(same)
+      if (!same) {
+        const now = Date.now()
+        tailMisses.push(now)
+        while (tailMisses.length && now - tailMisses[0]! > TAIL_SPOT_WINDOW_MS) tailMisses.shift()
+        console.warn(`[tail] ${proxyName}: blocks ${from} to ${to}: the tail has ${got.length} logs, the providers ${theirs.length}`)
+        if (tailMisses.length >= TAIL_SPOT_MISSES) t.halt(`${tailMisses.length} answers differed from the providers' within ${TAIL_SPOT_WINDOW_MS / 60_000} min`)
+        return theirs
+      }
+    }
+    t.noteServed(got.length)
+    return got as RpcLog[]
   }
   /**
    * otto/mamoru#459: the chain's finalized block, read from the trusted providers and kept FINALIZED_TTL_MS. Null when
@@ -1132,6 +1193,31 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   const clock = !cache
     ? null
     : new BlockClock(headTtl, opts.tagClockMs ?? wholeFromEnv('MAMORU_TAG_CLOCK_MS', TAG_CLOCK_MS), opts.safeHeaderTtlMs ?? wholeFromEnv('MAMORU_SAFE_HEADER_TTL_MS', SAFE_HEADER_TTL_MS), (b) => cache.noteFinal(b))
+  // otto/mamoru#500: the chain tail. The keyed providers witness it: a block's hash and the safe block, read through this
+  // proxy (counted as the tail's), never from a public node.
+  const tailCfg = local || opts.chainId === undefined ? null : (opts.chainTail ?? null)
+  const tailSpot = tailCfg?.spot ?? 0
+  const tail: ChainTail | null = !tailCfg
+    ? null
+    : new ChainTail({
+        chainId: opts.chainId!,
+        mode: tailCfg.mode,
+        transport: tailCfg.transport,
+        periodMs: tailCfg.periodMs,
+        windowBlocks: tailCfg.windowBlocks,
+        store: tailCfg.store,
+        name: proxyName,
+        keyed: {
+          hash: (n) => caller.run('tail', () => one('eth_getBlockByNumber', [hex(n), false])).then((b: any) => (typeof b?.hash === 'string' ? b.hash : null)),
+          safe: () =>
+            caller.run('tail', async () => {
+              const known = clock?.safeBlock() ?? null
+              if (known !== null) return known
+              const b: any = await one('eth_getBlockByNumber', ['safe', false])
+              return typeof b?.number === 'string' && /^0x[0-9a-fA-F]+$/.test(b.number) ? BigInt(b.number) : null
+            }),
+        },
+      })
   /** otto/mamoru#499: without a configured chain id, the first chain id a trusted provider answered (it never changes). */
   let chainIdSeen: string | null = null
   /**
@@ -1262,5 +1348,14 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       return Response.json(await caller.run(componentOf(new URL(req.url).pathname), answer))
     },
   })
-  return { url: `http://127.0.0.1:${server.port}/`, stop: () => server.stop(true), cacheStats: () => (cache ? { ...cache.snapshot(), headShared, ...(clock ? { clock: clock.snapshot() } : {}) } : null) }
+  tail?.run()
+  return {
+    url: `http://127.0.0.1:${server.port}/`,
+    stop: () => {
+      tail?.stop()
+      server.stop(true)
+    },
+    cacheStats: () => (cache ? { ...cache.snapshot(), headShared, ...(clock ? { clock: clock.snapshot() } : {}) } : null),
+    tail: () => tail?.stats() ?? null,
+  }
 }

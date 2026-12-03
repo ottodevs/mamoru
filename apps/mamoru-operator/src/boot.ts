@@ -26,6 +26,7 @@ import { L1Bundler, paymasterFromEnv } from './paymaster.ts'
 import { QuotaBook } from './quota.ts'
 import { HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, MONAD_PUBLIC_FALLBACKS, proveChain, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
 import { hypersyncFromEnv } from './hypersync.ts'
+import { HYPERRPC_LABEL, chainTailFromEnv } from './chain-tail.ts'
 import { startServer } from './server.ts'
 import { readSnapshot, SnapshotLoop, snapshotIntervalMs, withBridges, withSavings, type Snapshot } from './snapshot.ts'
 import { MULTICALL3, multicall3Of } from '@mamoru/rpc'
@@ -619,7 +620,15 @@ export async function bootOperator(o: BootOptions) {
   // otto/mamoru#367, #388: the 10-block keyed fallback serves no log range that takes it more than 4 requests, on any
   // chain. On Base an archive range fell through to it after the upstream (QuickNode since 2 Nov) failed: 8,172 chunks
   // and about 617k Alchemy CU in one hour on 11 Nov, against a 40k budget, and still no answer.
-  const proxy = startRpcProxy(o.rpcUrl, { metrics: rpcMetrics, quota, readCache: true, chainId: chain.chainId, proven: chain.proven, keyedLogMaxRequests: 4n })
+  // otto/mamoru#500: the chain tail of this operator's chain (MAMORU_CHAIN_TAIL, default off), its HyperRPC requests
+  // counted as the `tail` component's, its cursor and selections kept in the state dir across restarts.
+  const chainTail = chainTailFromEnv(chain.chainId, join(o.stateDir, `chain-tail-${chain.chainId}.json`), {
+    onRequest: (method, calls) => safeMetrics(() => {
+      for (let i = 0; i < calls; i++) rpcMetrics.recordRequest(HYPERRPC_LABEL, method, false, Date.now(), 'tail')
+    }),
+    onError: (method, kind) => safeMetrics(() => rpcMetrics.recordError(HYPERRPC_LABEL, method, kind === 'rate' ? 'rateCapacity' : kind === 'timeout' ? 'timeout' : 'other')),
+  })
+  const proxy = startRpcProxy(o.rpcUrl, { metrics: rpcMetrics, quota, readCache: true, chainId: chain.chainId, proven: chain.proven, keyedLogMaxRequests: 4n, chainTail })
   // The flow-cover backfill reads its finalized history from HyperSync as the proxy reads wide log ranges: same token,
   // same per-process minute budget, never against a loopback upstream (a fork).
   const backfillHyper = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(new URL(o.rpcUrl).hostname) ? null : hypersyncFromEnv(chain.chainId)
@@ -1026,7 +1035,7 @@ export async function bootOperator(o: BootOptions) {
     if (bo.pendingCctp() > 0) console.log(`[operator] bridge-out: ${bo.pendingCctp()} CCTP move(s) to finish on Base`)
     console.log(`[operator] bridge-out from Ethereum available (on per account from /ops), relayer ${relayer.address} (${wei ?? 'unknown'} wei on Ethereum)`)
   }
-  const server = startServer(operator, { secret: o.secret, hostname: o.hostname ?? '127.0.0.1', port: o.port ?? 8787, rpcMetrics, quota, rpcCache: () => ({ chain: proxy.cacheStats(), monad: monadProxy?.cacheStats() ?? null, l1: l1Proxy?.cacheStats() ?? null }), gitSha, bootedAt, snapshot: snapshot ?? monadSnapshot, bridgeOut, ...(o.httpIdleTimeoutSec !== undefined ? { idleTimeoutSec: o.httpIdleTimeoutSec } : {}) })
+  const server = startServer(operator, { secret: o.secret, hostname: o.hostname ?? '127.0.0.1', port: o.port ?? 8787, rpcMetrics, quota, rpcCache: () => ({ chain: proxy.cacheStats(), monad: monadProxy?.cacheStats() ?? null, l1: l1Proxy?.cacheStats() ?? null }), chainTail: () => proxy.tail(), gitSha, bootedAt, snapshot: snapshot ?? monadSnapshot, bridgeOut, ...(o.httpIdleTimeoutSec !== undefined ? { idleTimeoutSec: o.httpIdleTimeoutSec } : {}) })
   const eth = await client.getBalance({ address: relayer.address })
   console.log(`[operator] chain ${chainId} live=${live} policy ${policy.policyId} relayer ${relayer.address} (${eth} wei) sha ${gitSha} on http://${server.hostname}:${server.port}`)
   // Base keeps its boot line byte for byte; any other chain says whose contracts it reads and the relayer's unit.
