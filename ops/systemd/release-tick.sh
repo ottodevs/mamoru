@@ -24,6 +24,11 @@ behind=$(git -C "$WT" rev-list --count "$pinned..origin/main" -- scripts/release
 MERGE="$STATE/main"
 [ -d "$MERGE/.git" ] || { echo "no merge checkout at $MERGE: see ops/systemd/README.md" >&2; exit 1; }
 export MAMORU_MERGE_CHECKOUT="$MERGE"
+# Its dependencies follow main: merge-pr.sh's checks run there. Brought to origin/main here (it is only ever a clean main,
+# so a fast-forward), and installed after it.
+git -C "$MERGE" fetch -q origin main
+git -C "$MERGE" merge -q --ff-only origin/main
+(cd "$MERGE" && bun install --frozen-lockfile >/dev/null)
 cd "$WT"
 bun install --frozen-lockfile >/dev/null
 rc=0

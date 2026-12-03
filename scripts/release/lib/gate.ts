@@ -2,6 +2,10 @@
 // clock), so every refusal is tested without git, wrangler or a network.
 import type { ReleaseRecord } from './release-log.ts'
 
+/** deploy:prod's exit code when it refused before `wrangler deploy` started: production was not touched. The release
+ * train retries those on its next tick instead of closing the queue (otto/mamoru#524). Any other non-zero exit may have
+ * touched production. */
+export const REFUSED_BEFORE_DEPLOY = 3
 export const DEFAULT_SOAK_HOURS = 2
 /** The shortest soak a release may ask for without calling itself a hotfix. Equal to the default since 22-oct-2026. */
 export const SHORT_SOAK_HOURS = 2

@@ -18,6 +18,7 @@ import { smokeTest } from './lib/smoke.ts'
 import { decide, prodSha, type Batch, type GoRecord, type TrainInput } from './lib/train.ts'
 import { errorsHealthy, tokenFromWranglerOutput, workerCounts } from './lib/worker-errors.ts'
 import { currentVersionId, rollback } from './lib/wrangler.ts'
+import { REFUSED_BEFORE_DEPLOY } from './lib/gate.ts'
 
 const repo = 'ottodevs/mamoru'
 const root = join(import.meta.dir, '../..')
@@ -72,7 +73,8 @@ if (argv[0] === 'go') {
   process.exit(0)
 }
 
-// ---- with --apply, the lease first: everything below is read while holding it, so nothing changes under the decision
+// ---- with --apply, the lease first: everything below is read while holding it, so nothing changes under the decision.
+// With the lease held by someone else, tick() still runs up to decide(): fetches and reads only, no write, no command.
 const as = `timer-train-${process.pid}-${Date.now().toString(36)}`
 const coord = (args: string[]) => Bun.spawnSync(['bun', 'scripts/release/coord.ts', ...args], { cwd: root, stdout: 'pipe', stderr: 'inherit' })
 // A lease held by someone else: the train still decides (read-only) and, when it has something to do, says so once on
@@ -195,21 +197,17 @@ async function promote(action: Extract<ReturnType<typeof decide>, { kind: 'promo
   }
 
   mkdirSync(state, { recursive: true })
-  const before = await currentVersionId(appDir, '')
-  const startedAt = new Date().toISOString()
-  writeFileSync(watchMarker, JSON.stringify({ sha: action.sha, at: startedAt }))
+  writeFileSync(watchMarker, JSON.stringify({ sha: action.sha, at: new Date().toISOString() }))
   const args = [action.sha, `--min-soak-hours=${action.minSoakHours}`, '--auto-rollback', `--decided-by=${action.reason}`, ...(action.hotfix ? [`--hotfix=${action.hotfix}`] : [])]
-  if (run(['bun', 'scripts/release/deploy-prod.ts', ...args]) !== 0) {
-    // deploy-prod refuses before deploying for reasons that say nothing about the release (the operation lock busy, a
-    // flaky check, a fetch error). Nothing deployed = production runs the version it ran before and the log has no new
-    // record of this sha: no queue close, one note, the next tick tries again (#524). Anything else (a deploy that
-    // happened, rolled back or not) closes the queue and a person looks first.
-    const now = await currentVersionId(appDir, '').catch(() => '')
-    const recorded = (await readReleaseLog()).some((r) => r.env === 'prod' && r.sha === action.sha && r.at >= startedAt)
-    if (now === before && !recorded) {
+  const deployed0 = run(['bun', 'scripts/release/deploy-prod.ts', ...args])
+  if (deployed0 !== 0) {
+    // Exit 3 is deploy-prod's own word that it refused before `wrangler deploy` started (a refusal, a flaky check, a
+    // read): production untouched, no queue close, one note, the next tick tries again (#524). It is not inferred from
+    // version ids or the log. Any other exit, a rolled-back deploy included, closes the queue and a person looks first.
+    if (deployed0 === REFUSED_BEFORE_DEPLOY) {
       rmSync(watchMarker, { force: true })
-      askOnce(`refused ${action.sha}`, `deploy:prod of ${short(action.sha)} stopped before deploying (production still runs ${before}); the next tick tries again. Its output is in the tick's journal.`)
-      return 1
+      askOnce(`refused ${action.sha}`, `deploy:prod of ${short(action.sha)} stopped before deploying; production untouched, the next tick tries again. Its output is in the tick's journal.`)
+      return 0
     }
     await closeQueue(`production deploy of ${short(action.sha)} failed its smoke test or did not finish`)
     throw new Error('deploy:prod failed; the watch marker stays until a person checks production')
