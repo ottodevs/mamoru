@@ -192,13 +192,12 @@ describe('deposit cap', () => {
     expect(text.split('How Mamoru works Help Feedback')[0]).not.toContain('!')
   })
   // otto/mamoru#469 (spec section 5): the limit is an engine note inside Working capital, never a card above the panels.
-  test('the over-cap notice sits inside Working capital, under its status line (Positions); Portfolio shows it too', async () => {
-    expect((await renderRoute('/', fixtureSession, overFunding, { ops: [refused] })).html).toContain('data-testid="over-cap"')
-    const { html } = await renderRoute('/positions', fixtureSession, overFunding, { ops: [refused] })
-    const working = html.slice(html.indexOf('data-testid="working"'))
-    expect(working).toContain('data-testid="over-cap"')
-    expect(html.slice(0, html.indexOf('data-testid="working"'))).not.toContain('data-testid="over-cap"')
-    expect(working.indexOf('data-testid="over-cap"')).toBeLessThan(working.indexOf('data-testid="idle-note"'))
+  test('otto/mamoru#510: the over-cap notice is in the frame, above the header, on every tab', async () => {
+    for (const path of ['/', '/positions', '/history', '/stats']) {
+      const { html } = await renderRoute(path, fixtureSession, overFunding, { ops: [refused] })
+      expect(html).toContain('data-testid="over-cap"')
+      expect(html.indexOf('data-testid="over-cap"')).toBeLessThan(html.indexOf('data-testid="tab-head"'))
+    }
   })
   test('an operator that does not report overCap yet: the SPA derives it from the balance and the cap', async () => {
     const { overCap: _, ...old } = overFunding

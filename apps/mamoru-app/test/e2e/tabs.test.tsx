@@ -214,9 +214,61 @@ describe('what each tab holds', () => {
     expect(html).not.toContain('data-testid="kit-band"')
   })
 
-  test('Positions and History signed out: the sign-in, not an empty tab', async () => {
-    const { text } = await page('/history', null)
-    expect(text).toContain('Create your account')
+  test('Positions and History signed out: the returning-owner sign-in, never the create card', async () => {
+    for (const path of ['/positions', '/history']) {
+      const { html, text } = await page(path, null)
+      expect(html).toContain('data-testid="signin"')
+      expect(text).not.toContain('Create your account')
+    }
+  })
+})
+
+describe('notices about funds, a signature or a pending action are in the frame, on every tab (gate of PR 475)', () => {
+  const TABS = ['/', '/positions', '/history', '/stats']
+  const inFrame = (html: string, testid: string) => {
+    const at = html.indexOf(`data-testid="${testid}"`)
+    return at > -1 && at < html.indexOf('data-testid="tab-head"')
+  }
+  test('money between networks: the MOVING note on every tab, Positions included, once', async () => {
+    for (const path of TABS) {
+      const { html } = await page(path, saved, moving())
+      expect(inFrame(html, 'frame-notes')).toBe(true)
+      expect(between(html, 'data-testid="frame-notes"', 'data-testid="tab-head"')).toContain('Moving')
+      expect(html.match(/class="wc-note-k">Moving</g)?.length).toBe(1)
+    }
+  })
+  test('a stuck crossing: its note on every tab', async () => {
+    const { withStuckTransfer } = await import('../../src/web/fixtures/money.ts')
+    for (const path of TABS) expect(inFrame((await page(path, saved, withStuckTransfer('mint_budget'))).html, 'frame-notes')).toBe(true)
+  })
+  test('a token not priced yet: named in words on every tab, not behind an (i)', async () => {
+    // An older view (no idle list) with cbBTC idle and no pool price to value it.
+    const withCb: FundingView = { ...still(), money: undefined, idle: undefined, usdc: '2000000', cbbtc: '5000' }
+    for (const path of TABS) {
+      const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
+      await router.load()
+      const qc = client(saved, withCb)
+      qc.removeQueries({ queryKey: queryKeys.pools })
+      const { html, text } = paint(qc, router)
+      expect(inFrame(html, 'unpriced-note')).toBe(true)
+      expect(text).toContain('cbBTC not priced yet, not counted in the total.')
+    }
+  })
+  test('a stopped account: the restart on every tab', async () => {
+    const f = still()
+    const stopped: FundingView = { ...f, active: false, positions: [], money: undefined }
+    const ops: OpView[] = [{ opId: 'own-1-activate', kind: 'activate', state: 'confirmed', updatedAt: '2026-11-01T00:00:00.000Z' } as OpView]
+    for (const path of TABS) {
+      const { html } = await page(path, saved, stopped, ops)
+      expect(inFrame(html, 'stopped-note')).toBe(true)
+      expect(html.match(/data-testid="restart"/g)?.length).toBe(1)
+    }
+  })
+  test('an operation to approve again: on every tab until one of its kind is sent again', async () => {
+    const failed = { opId: 'own-2-transfer', kind: 'transfer', state: 'failed', amountUsdc: '5000000', updatedAt: new Date(Date.now() - 3_600_000).toISOString() } as OpView
+    for (const path of TABS) expect(inFrame((await page(path, saved, still(), [failed, ...v23Ops()])).html, 'retry-note')).toBe(true)
+    const later = { opId: 'own-3-transfer', kind: 'transfer', state: 'confirmed', amountUsdc: '5000000', updatedAt: new Date(Date.now() - 60_000).toISOString() } as OpView
+    expect((await page('/', saved, still(), [later, failed])).html).not.toContain('data-testid="retry-note"')
   })
 })
 
@@ -233,8 +285,8 @@ describe('the live read down', () => {
     await router.load()
     return paint(qc, router)
   }
-  test('no reading at all: Portfolio and Positions both say so', async () => {
-    for (const path of ['/', '/positions']) expect((await down(path)).text).toContain('Your money stays')
+  test('no reading at all: every tab says so, in the frame', async () => {
+    for (const path of ['/', '/positions', '/history', '/stats']) expect((await down(path)).text).toContain('Your money stays')
   })
   test('a past reading and no live one: Positions paints (no crash), Portfolio shows the past total', async () => {
     const last = { totalUsd: '21540000', readAt: new Date(Date.now() - 3_600_000).toISOString() }

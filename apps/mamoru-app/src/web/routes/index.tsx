@@ -34,8 +34,14 @@ export function AppShell() {
   // Decided when the cards open and kept: creating an account must not flip the cards to the sign-in card.
   const opened = useRef<'signin' | 'create' | null>(null)
   if (!cards) opened.current = null
-  else if (opened.current === null) opened.current = asked || known || had.current ? 'signin' : 'create'
+  // A deep link into the account (/positions, /history) that found no session is a returning owner: the sign-in card.
+  const deep = tab === 'positions' || tab === 'history'
+  if (cards && opened.current === null) opened.current = asked || known || had.current || deep ? 'signin' : 'create'
   const signin = (choice ?? opened.current) === 'signin'
+  // The convention of every deep link without a session: "/?signin=true", the returning-owner card.
+  useEffect(() => {
+    if (deep && session.isSuccess && !accountKey) void navigate({ to: '/', search: { signin: true }, replace: true })
+  }, [deep, session.isSuccess, accountKey, navigate])
   // otto/mamoru#201: one dashboard, no chain switch. The owner never picks a chain: each position names its own.
   // The session's account (Base) is the one on screen; the sleeve plumbing (#67) stays for the automatic split.
   const sleeve = (session.data?.sleeves ?? []).find((s) => s.accountKey === accountKey)

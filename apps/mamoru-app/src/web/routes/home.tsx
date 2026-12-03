@@ -96,6 +96,8 @@ export const homeCopy = {
   withdraw: 'Withdraw',
   stop: 'Stop allocation',
   startAllocation: 'Start allocation',
+  // otto/mamoru#510: a stopped account, on every tab, next to its restart.
+  stoppedNote: 'Mamoru is stopped. Your money stays in your account.',
   startBody: 'Mamoru puts your idle USDC back to work in Uniswap v3 USDC/cbBTC. You approve with your passkey.',
   retry: 'Approve again',
   start: 'Start',
@@ -120,7 +122,6 @@ export const homeCopy = {
   idleNote: (amount: string) => `Idle ${amount} USDC`,
   idleWaits: ' waits for the next move.',
   idleMonad: ' Not a gas reserve: on Monad your account keeps 2 MON apart for gas, and Mamoru refills it.',
-  idleMore: 'More about idle money',
   colEarned: 'Earned',
   notMeasured: 'Not measured yet on this network.',
   target: (pct: number) => (pct === 0 ? 'target 0%, closing' : `target ${pct}%`),
@@ -540,7 +541,7 @@ function holdsApply(p: { chainId?: number }, homeChain: number): boolean {
  * Notices that need the owner's signature are never passed here: they are the "Needs your signature" band above
  * everything (otto/mamoru#470, SignBanner).
  */
-export function Working({ f, s, apy, price = null, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null, poolReads, monad = false }: { /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; /** otto/mamoru#486: the public pool reads (/api/pools), for a pool's TVL in its sheet. */ poolReads?: PoolsResponse; /** The account has a Monad sleeve: the idle note says where its gas reserve is. */ monad?: boolean; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
+export function Working({ stuckInFrame = false, f, s, apy, price = null, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null, poolReads, monad = false }: { /** otto/mamoru#510: the stuck-transfer note is in the tabs' frame, not here. */ stuckInFrame?: boolean; /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; /** otto/mamoru#486: the public pool reads (/api/pools), for a pool's TVL in its sheet. */ poolReads?: PoolsResponse; /** The account has a Monad sleeve: the idle note says where its gas reserve is. */ monad?: boolean; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
   const n = f.positions.length
   const homeChain = useChain().chainId
   // otto/mamoru#216: targets are shares of the whole account, sleeves on other chains included; while their value is
@@ -576,7 +577,7 @@ export function Working({ f, s, apy, price = null, onStart = null, otherChainsUs
         <TransferRow flight={t} />
       </div>
     )),
-    ...(bridgeStuck(bridge)
+    ...(bridgeStuck(bridge) && !stuckInFrame
       ? [
           <div key="stuck" className="wc-note" data-testid="wc-note">
             <StuckNote reason={bridge.stuckReason} from={homeChain} to={bridge.chainId} burnTx={bridge.burnTx} landed={bridge.state === 'burned'} />
@@ -709,7 +710,7 @@ export function engineLine(f: FundingView): string | null {
  * otto/mamoru#486 (mockup v32), #510: idle money is no longer a section. Under the positions, at most two lines: the fact
  * in ink (how much waits for the next move: everything outside a position, every chain, valued in USDC) and, on an account
  * that runs on Monad, the explanation smaller in stone (not a gas reserve: the Monad Safe keeps 2 MON apart for gas).
- * Anything more (a token not priced yet) is behind an (i). Nothing under dust is named.
+ * A token not priced yet is a notice in the tabs' frame (it changes what the total means). Nothing under dust is named.
  */
 export function IdleNote({ s, monad = false }: { s: Split; monad?: boolean }) {
   const mask = useMask()
@@ -721,7 +722,6 @@ export function IdleNote({ s, monad = false }: { s: Split; monad?: boolean }) {
       <p className="wc-idle-l1">
         {homeCopy.idleNote(mask(usd(s.idle)))}
         {homeCopy.idleWaits}
-        {unpriced.length ? <InfoPopover label={homeCopy.idleMore}>{`${homeCopy.unpricedIdle(unpriced.join(', '))}.`}</InfoPopover> : null}
       </p>
       {monad ? <p className="wc-idle-l2">{homeCopy.idleMonad.trim()}</p> : null}
     </div>
@@ -1751,7 +1751,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   // otto/mamoru#510: POSITIONS has a dot while money is moving (a transfer between networks, a move the engine works
   // through, an operation in progress); HISTORY while there are rows newer than this viewer's last visit to History.
   const moving = !!f && (transfers.length > 0 || !!plan || !!f.progress || !!f.engine?.placing)
-  const latestAt = ops.isSuccess ? (historyRows(opList, { chainName: chain.name, live: noPositions ? null : (plan?.id ?? null) }).reduce<string | null>((a, r) => (a === null || Date.parse(r.at) > Date.parse(a) ? r.at : a), null) ?? null) : null
+  const histRows = historyRows(opList, { chainName: chain.name, live: noPositions ? null : (plan?.id ?? null) })
+  const latestAt = ops.isSuccess ? (histRows.reduce<string | null>((a, r) => (a === null || Date.parse(r.at) > Date.parse(a) ? r.at : a), null) ?? null) : null
   const [seenAt, setSeenAt] = useState(() => readHistorySeen(accountKey))
   useEffect(() => {
     if (!ops.isSuccess) return
@@ -1768,13 +1769,76 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain }
   const head = <TabHead tab={tab} actions={{ onAdd: addMoney, onWithdraw: () => withdraw(), ...actionsOff }} />
   const engineShown = plan?.line ?? (f ? (progressLine(f.progress) ?? engineLine(f)) : null)
-  const loading = !f ? (
-    liveDown ? (
-      past ? null : <p className="err card">{homeCopy.noReading}</p>
-    ) : (
-      <div className="card h-40 animate-pulse" aria-hidden="true" />
-    )
-  ) : null
+  // No live read and no past one: said in the frame. Waiting for the first read: a placeholder in the tab.
+  const noReading = !f && liveDown && !past ? <p className="err card">{homeCopy.noReading}</p> : null
+  const skeleton = !f && !liveDown ? <div className="card h-40 animate-pulse" aria-hidden="true" /> : null
+  // otto/mamoru#510 (gate of PR 475): every notice about the owner's funds, a signature or an action waiting for them is
+  // in the frame, on all four tabs, never inside one tab: the other network, the reading and the cap, money between
+  // networks (stuck or not), a token not counted yet, a stopped account, an operation to approve again.
+  const unpricedIdle = whole ? whole.s.idleTokens.filter((t) => t.unpriced).map((t) => t.token) : []
+  // A failed owner operation still to approve again: none of its kind has been sent since.
+  const settledLater = (op: OpView) => opList.some((o) => o.kind === op.kind && o.opId !== op.opId && o.state !== 'failed' && Date.parse(o.updatedAt) > Date.parse(op.updatedAt))
+  const retries = histRows.flatMap((r) => (r.entry.type === 'op' && r.entry.op.opId === r.id && needsRetry(r.entry.op) && !settledLater(r.entry.op) ? [{ r, op: r.entry.op }] : []))
+  const stuck = f?.progress?.bridge && bridgeStuck(f.progress.bridge) ? f.progress.bridge : null
+  const note = (key: string, body: ReactNode, testid = 'frame-note') => (
+    <div key={key} className="wc-note" data-testid={testid}>
+      {body}
+    </div>
+  )
+  const frameNotes: ReactNode[] = [
+    ...(noReading ? [note('no-reading', noReading)] : []),
+    ...(readingNotes ? [note('reading', readingNotes)] : []),
+    ...(capNotes ? [note('cap', capNotes)] : []),
+    ...transfers.map((t) =>
+      note(
+        `t:${t.id}`,
+        <>
+          <span className="wc-note-k">{homeCopy.moving}</span>
+          <TransferRow flight={t} />
+        </>,
+      ),
+    ),
+    ...(stuck ? [note('stuck', <StuckNote reason={stuck.stuckReason} from={chain.chainId} to={stuck.chainId} burnTx={stuck.burnTx} landed={stuck.state === 'burned'} />)] : []),
+    ...(unpricedIdle.length ? [note('unpriced', <span className="text-[0.85rem]">{`${homeCopy.unpricedIdle(unpricedIdle.join(', '))}.`}</span>, 'unpriced-note')] : []),
+    ...(f && canRestart
+      ? [
+          note(
+            'stopped',
+            <span className="flex flex-wrap items-center justify-between gap-3">
+              <span className="text-[0.85rem]">{homeCopy.stoppedNote}</span>
+              <button type="button" className="act" onClick={start} data-testid="restart">
+                {homeCopy.startAllocation}
+              </button>
+            </span>,
+            'stopped-note',
+          ),
+        ]
+      : []),
+    ...retries.map(({ r, op }) =>
+      note(
+        `retry:${r.id}`,
+        <span className="flex flex-wrap items-center justify-between gap-3">
+          <span className="text-[0.85rem]">{maskText(r.text)}</span>
+          <button type="button" className="chipbtn" onClick={() => retry(op.kind)}>
+            {homeCopy.retry}
+          </button>
+        </span>,
+        'retry-note',
+      ),
+    ),
+  ]
+  const frame = (
+    <>
+      <WrongNetwork accountKey={accountKey} startPending={canStart || oneOpen} />
+      {/* otto/mamoru#311: the one approval says when it is done; that needs no signature, so it stays a card. */}
+      {f && !canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
+      {frameNotes.length ? (
+        <div className="wc-notes frame-notes" data-testid="frame-notes">
+          {frameNotes}
+        </div>
+      ) : null}
+    </>
+  )
 
   return (
     <>
@@ -1786,6 +1850,7 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
       {signBanner}
       {startRow}
       {leaveCard}
+      {frame}
       {head}
       {tab === 'portfolio' ? (
         <>
@@ -1801,30 +1866,21 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
             chain={fromChain ? (f?.chainRead ?? { positions: 'unknown', listedAt: null }) : null}
             total={total}
             scopeNote={past && !cached ? moneyCopy.pastScope : totalScopeNote(f, !!monadSleeve, false)}
-            transfers={workingShown ? [] : transfers}
+            transfers={[]}
           />
-          <WrongNetwork accountKey={accountKey} startPending={canStart || oneOpen} />
-          {/* Notices about the total or about why nothing started: on Portfolio too, where the owner lands (on Positions they
-              are notes inside Working capital). */}
-          {readingNotes}
-          {capNotes}
-          {loading}
-          {/* otto/mamoru#311: the one approval says when it is done; that needs no signature, so it stays a card here. */}
-          {f && !canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
+          {skeleton}
+          {/* No positions: what is idle, under the total (with positions it is under the table, on Positions). */}
+          {f && noPositions ? <IdleNote s={whole!.s} monad={hasMonad} /> : null}
           {engineShown ? <EngineLine line={maskText(engineShown)} /> : null}
         </>
       ) : tab === 'positions' ? (
         !f ? (
-          // No live read: the error or the skeleton, or with a past reading its notice, never an empty tab.
-          (loading ?? readingNotes)
+          // No live read: the frame says why; waiting for the first read, a placeholder.
+          skeleton
         ) : noPositions ? (
-          <>
-            {readingNotes}
-            {capNotes}
-            <IdleNote s={whole!.s} monad={hasMonad} />
-          </>
+          <IdleNote s={whole!.s} monad={hasMonad} />
         ) : (
-          <Working plan={plan} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} notes={[...(readingNotes ? [readingNotes] : []), ...(capNotes ? [capNotes] : [])]} onStart={canRestart ? start : null} />
+          <Working plan={plan} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
         )
       ) : tab === 'stats' ? (
         <div className="sx">
