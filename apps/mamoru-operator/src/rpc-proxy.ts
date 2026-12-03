@@ -23,6 +23,14 @@ type Req = { jsonrpc: '2.0'; id: unknown; method: string; params?: any[] }
  */
 export const BASE_PUBLIC_FALLBACKS = 'https://base-rpc.publicnode.com,https://base.drpc.org,https://mainnet.base.org'
 
+/**
+ * otto/mamoru#534: the fleet tick's anchor, asked of this proxy as a JSON-RPC method: `params: [{ number?: hex, lag?: n }]`.
+ * The block `number` (or the head less `lag` blocks) read from two trusted providers of different operators; `agree` when
+ * both have it with the same hash, and then the block as the first answered it. Either one failing or not having the
+ * block is an error: no anchor. A fork (loopback upstream) is one node: its own answer.
+ */
+export const FLEET_ANCHOR_METHOD = 'mamoru_fleetAnchor'
+
 type Env = Record<string, string | undefined>
 
 /**
@@ -1287,8 +1295,29 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     }
     return r
   }
+  /** otto/mamoru#534: FLEET_ANCHOR_METHOD. */
+  async function fleetAnchor(msg: Req): Promise<unknown> {
+    try {
+      const p = (msg.params?.[0] ?? {}) as { number?: unknown; lag?: unknown }
+      const lag = typeof p.lag === 'number' && Number.isSafeInteger(p.lag) && p.lag >= 0 ? BigInt(p.lag) : 0n
+      const n = typeof p.number === 'string' && /^0x[0-9a-fA-F]{1,16}$/.test(p.number) ? BigInt(p.number) : (await head(false)) - lag
+      const first = trusted[0]!
+      const second = trusted.find((u) => !sameOperator(u, first))
+      if (!local && second === undefined) throw Object.assign(new Error('no second trusted provider of another operator to agree on an anchor'), { rpc: { code: -32603, message: 'no independent trusted provider for an anchor' } })
+      const urls = local ? [first] : [first, second!]
+      const blocks = await Promise.all(urls.map((u) => ask(u, 'eth_getBlockByNumber', [hex(n), false])))
+      if (blocks.some((b) => !b || typeof b.hash !== 'string')) return { jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: `a trusted provider does not have block ${n} yet` } }
+      for (const [i, b] of blocks.entries()) remember(urls[i]!, b)
+      const agree = blocks.every((b) => String(b.hash).toLowerCase() === String(blocks[0].hash).toLowerCase())
+      return { jsonrpc: '2.0', id: msg.id, result: { agree, number: hex(n), block: agree ? blocks[0] : null } }
+    } catch (e) {
+      const rpc = (e as any).rpc ?? { code: -32603, message: (e as Error).message.split('\n')[0] }
+      return { jsonrpc: '2.0', id: msg.id, error: rpc }
+    }
+  }
   async function serve(msg: Req, seen: Witnessed): Promise<unknown> {
     trace(msg)
+    if (msg.method === FLEET_ANCHOR_METHOD) return fleetAnchor(msg)
     // otto/mamoru#419: every provider this proxy uses proved `chainId` before its first request (see onChain): the
     // answer is known, and asking for it again (observe() does on every review) proves nothing more.
     // A send drops every kept latest answer before it goes out and quiets the layer until it is settled (read-cache.ts).

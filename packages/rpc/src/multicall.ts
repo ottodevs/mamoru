@@ -75,7 +75,8 @@ export function blockNumberRead(client: PublicClient, multicall3: Address | null
   }
 }
 
-type Settled<T> = { ok: true; value: T } | { ok: false; error?: unknown }
+/** How one read of a batch ended: its decoded value, or a failure (the direct read is what reports it). */
+export type Settled<T> = { ok: true; value: T } | { ok: false; error?: unknown }
 
 /** The result of one read of a batch, available once the batch ran. */
 export type Handle<T> = {
@@ -85,23 +86,60 @@ export type Handle<T> = {
   maybe: () => T | null
 }
 
-/** Splits calls into chunks within BATCH_MAX_CALLS and BATCH_MAX_BYTES; a single oversized call gets its own chunk. */
-export function chunkCalls<C extends { data: Hex }>(calls: readonly C[]): C[][] {
+/**
+ * otto/mamoru#534: what one aggregate3 may carry. `maxGas` (with `gasOf`) bounds the summed estimate of the reads' gas: a
+ * batch merged across accounts must never run out of the provider's eth_call gas cap, since an inner call starved of gas
+ * fails like a revert and `allowFailure` would hide it. Absent: no gas bound (an account's own batch, as before).
+ */
+export type ChunkLimits = { maxCalls: number; maxBytes: number; maxGas?: bigint; gasOf?: (data: Hex) => bigint }
+
+/** Splits calls into chunks within BATCH_MAX_CALLS and BATCH_MAX_BYTES (or `limits`); a single oversized call gets its own chunk. */
+export function chunkCalls<C extends { data: Hex }>(calls: readonly C[], limits: ChunkLimits = { maxCalls: BATCH_MAX_CALLS, maxBytes: BATCH_MAX_BYTES }): C[][] {
   const chunks: C[][] = []
   let current: C[] = []
   let bytes = 0
+  let gas = 0n
   for (const c of calls) {
     const size = (c.data.length - 2) / 2 + CALL_OVERHEAD_BYTES
-    if (current.length > 0 && (current.length >= BATCH_MAX_CALLS || bytes + size > BATCH_MAX_BYTES)) {
+    const g = limits.maxGas !== undefined && limits.gasOf ? limits.gasOf(c.data) : 0n
+    if (current.length > 0 && (current.length >= limits.maxCalls || bytes + size > limits.maxBytes || (limits.maxGas !== undefined && gas + g > limits.maxGas))) {
       chunks.push(current)
       current = []
       bytes = 0
+      gas = 0n
     }
     current.push(c)
     bytes += size
+    gas += g
   }
   if (current.length > 0) chunks.push(current)
   return chunks
+}
+
+/**
+ * The reads as Multicall3.aggregate3 requests pinned to `blockNumber` (undefined: `latest`), allowFailure on every call,
+ * in chunks within `limits`. A read whose call failed, or whose return data does not decode, is `{ ok: false }`.
+ */
+export async function aggregateReads(client: PublicClient, multicall3: Address, blockNumber: bigint | undefined, reads: readonly Read<unknown>[], limits?: ChunkLimits): Promise<Settled<unknown>[]> {
+  const chunks = chunkCalls(reads, limits)
+  const results = await Promise.all(
+    chunks.map(async (chunk) => {
+      const data = encodeFunctionData({ abi: multicall3Abi, functionName: 'aggregate3', args: [chunk.map((r) => ({ target: r.to, allowFailure: true, callData: r.data }))] })
+      const raw = await client.call(blockNumber === undefined ? { to: multicall3, data } : { to: multicall3, data, blockNumber })
+      const out = decodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', data: raw.data ?? '0x' })
+      if (out.length !== chunk.length) throw new Error(`Multicall3 answered ${out.length} results for ${chunk.length} calls`)
+      return out.map((r, i): Settled<unknown> => {
+        if (!r.success) return { ok: false }
+        try {
+          return { ok: true, value: chunk[i]!.decode(r.returnData) }
+        } catch {
+          // Empty or malformed return data (no contract at the target): the direct read reports it.
+          return { ok: false }
+        }
+      })
+    }),
+  )
+  return results.flat()
 }
 
 /**
@@ -118,6 +156,11 @@ export class Batch {
     private readonly multicall3: Address | null,
     /** Every read of the batch is pinned here; undefined is `latest`. */
     private readonly blockNumber?: bigint,
+    /**
+     * otto/mamoru#534: runs the reads instead of this batch's own aggregate3 requests (the fleet tick merges the batches
+     * of several accounts into shared ones). Same answer shape: one Settled per read, in order. Ignored without Multicall3.
+     */
+    private readonly exec?: (reads: readonly Read<unknown>[]) => Promise<Settled<unknown>[]>,
   ) {}
 
   get size(): number {
@@ -152,25 +195,8 @@ export class Batch {
       this.settled = await Promise.all(this.reads.map((r) => r.direct().then((value): Settled<unknown> => ({ ok: true, value }), (error): Settled<unknown> => ({ ok: false, error }))))
       return
     }
-    const multicall3 = this.multicall3
-    const chunks = chunkCalls(this.reads)
-    const results = await Promise.all(
-      chunks.map(async (chunk) => {
-        const data = encodeFunctionData({ abi: multicall3Abi, functionName: 'aggregate3', args: [chunk.map((r) => ({ target: r.to, allowFailure: true, callData: r.data }))] })
-        const raw = await this.client.call(this.blockNumber === undefined ? { to: multicall3, data } : { to: multicall3, data, blockNumber: this.blockNumber })
-        const out = decodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', data: raw.data ?? '0x' })
-        if (out.length !== chunk.length) throw new Error(`Multicall3 answered ${out.length} results for ${chunk.length} calls`)
-        return out.map((r, i): Settled<unknown> => {
-          if (!r.success) return { ok: false }
-          try {
-            return { ok: true, value: chunk[i]!.decode(r.returnData) }
-          } catch {
-            // Empty or malformed return data (no contract at the target): the direct read reports it.
-            return { ok: false }
-          }
-        })
-      }),
-    )
-    this.settled = results.flat()
+    const settled = this.exec ? await this.exec(this.reads) : await aggregateReads(this.client, this.multicall3, this.blockNumber, this.reads)
+    if (settled.length !== this.reads.length) throw new Error(`batch answered ${settled.length} results for ${this.reads.length} reads`)
+    this.settled = settled
   }
 }

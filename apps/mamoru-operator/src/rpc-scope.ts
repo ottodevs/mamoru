@@ -48,3 +48,31 @@ export function scopedHttp(urlOf: (component: Component) => string, fallback: Co
     )
   }
 }
+
+/**
+ * otto/mamoru#534: the plain http transport to `url`, with the number of JSON-RPC requests made through it (each request of
+ * a batch counts), for a loop that reports its own cost (the fleet tick).
+ */
+export function countingHttp(url: string, opts: HttpTransportConfig = {}): { transport: Transport; count: () => number } {
+  let n = 0
+  const transport: Transport = (params) => {
+    const inner = http(url, opts)(params)
+    return createTransport(
+      {
+        key: 'counting-http',
+        name: 'Counting HTTP JSON-RPC',
+        type: 'http',
+        methods: inner.config.methods,
+        retryCount: inner.config.retryCount,
+        retryDelay: inner.config.retryDelay,
+        timeout: inner.config.timeout,
+        request: ((args: Parameters<EIP1193RequestFn>[0]) => {
+          n++
+          return inner.config.request(args)
+        }) as EIP1193RequestFn,
+      },
+      inner.value,
+    )
+  }
+  return { transport, count: () => n }
+}
