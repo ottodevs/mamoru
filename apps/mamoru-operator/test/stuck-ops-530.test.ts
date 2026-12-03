@@ -146,27 +146,25 @@ describe('otto/mamoru#530: stranded engine rows are settled only on evidence', (
     }
   })
 
-  test('executed but never recorded, no hash kept: an unattributed event in the window keeps it unknown, never failed', async () => {
-    const legacy: Partial<StoredOp> = { opId: 'eng-1-1-op-6-enter_mint', kind: 'enter', state: 'submitted', code: 'BUNDLER_ACCEPTED', updatedAt: '2026-09-26T23:49:44.979Z' }
-    const w = setup([landed('eng-1-1-op-5-enter_mint', 51_838_582), legacy, landed('eng-1-24-op-1-rerange', 52_529_562)])
-    // Nonce 11 spent in a tx no stored row has: it may be this very op.
-    w.chain.events = [evOf(51_838_582, 10), evOf(51_838_600, 11), evOf(52_529_562, 12)]
-    expect(await w.settle()).toBe(0)
-    const row = w.row('eng-1-1-op-6-enter_mint')
-    expect(row).toMatchObject({ state: 'submitted', code: 'BUNDLER_ACCEPTED', outcome: 'unknown', updatedAt: '2026-09-26T23:49:44.979Z' })
-    // Unknown: it sets no restart floor, and the next boot reads it again (settled when evidence is there).
-    expect(restartFloorDue(w.acc.ops, NOW)).toBe(false)
-    w.chain.events = [evOf(51_838_582, 10), evOf(52_529_562, 11)]
-    expect(await w.settle()).toBe(1)
-    expect(row).toMatchObject({ state: 'failed', code: 'RECON_NONCE_CONSUMED_BY_OTHER' })
-    expect(row.outcome).toBeUndefined()
-  })
-
-  test('no hash kept, superseded: its only possible nonce spent by the later stored op: RECON_NONCE_CONSUMED_BY_OTHER', async () => {
-    const w = setup([landed('eng-1-1-op-5-enter_mint', 51_838_582), { opId: 'eng-1-1-op-6-enter_mint', kind: 'enter', state: 'submitted', updatedAt: old(90_000) }, landed('eng-1-24-op-1-rerange', 52_529_562)])
-    w.chain.events = [evOf(51_838_582, 10), evOf(52_529_562, 11)]
-    expect(await w.settle()).toBe(1)
-    expect(w.row('eng-1-1-op-6-enter_mint')).toMatchObject({ state: 'failed', code: 'RECON_NONCE_CONSUMED_BY_OTHER' })
+  test('no hash kept: never terminal, whatever the window shows; it stays unknown, sets no floor, and is not read', async () => {
+    const legacy = (): Partial<StoredOp> => ({ opId: 'eng-1-1-op-6-enter_mint', kind: 'enter', state: 'submitted', code: 'BUNDLER_ACCEPTED', updatedAt: '2026-09-26T23:49:44.979Z' })
+    const around = (row: Partial<StoredOp>) => [landed('eng-1-1-op-5-enter_mint', 51_838_582), row, landed('eng-1-24-op-1-rerange', 52_529_562)]
+    // Executed but never recorded: nonce 11 spent in a tx no stored row has.
+    const executed = setup(around(legacy()))
+    executed.chain.events = [evOf(51_838_582, 10), evOf(51_838_600, 11), evOf(52_529_562, 12)]
+    // Every nonce spent in a stored row's tx: it may still be this row's (the counterexample below).
+    const covered = setup(around(legacy()))
+    covered.chain.events = [evOf(51_838_582, 10), evOf(52_529_562, 11)]
+    // Bundled: the row ran K:11 in tx T next to another stored op of key J in the same T. T is a stored row's tx, yet
+    // K:11 is this row's: no attribution by tx may fail it.
+    const bundled = setup([landed('eng-1-1-op-5-enter_mint', 51_838_582), legacy(), { ...landed('eng-1-2-op-1-enter_swap', 51_838_700) }, landed('eng-1-24-op-1-rerange', 52_529_562)])
+    bundled.chain.events = [evOf(51_838_582, 10), evOf(51_838_700, 11), { ...evOf(51_838_700, 0, hashOf(9)), nonce: (9n << 64n) | 0n }, evOf(52_529_562, 12)]
+    for (const w of [executed, covered, bundled]) {
+      expect(await w.settle()).toBe(0)
+      expect(w.row('eng-1-1-op-6-enter_mint')).toMatchObject({ state: 'submitted', code: 'BUNDLER_ACCEPTED', outcome: 'unknown', updatedAt: '2026-09-26T23:49:44.979Z' })
+      expect(restartFloorDue(w.acc.ops, NOW)).toBe(false)
+      expect(w.chain.reads).toEqual(['getBlock:finalized'])
+    }
   })
 
   test('short of proof: a nonce of the window without its event, another sender\'s event for its hash, no later op, a later op above finalized', async () => {
@@ -186,6 +184,11 @@ describe('otto/mamoru#530: stranded engine rows are settled only on evidence', (
     const saves = gap.saves()
     await gap.settle()
     expect(gap.saves()).toBe(saves)
+    // Evidence later (the provider now serves nonce 11's event): settled, the marker dropped.
+    gap.chain.events = [evOf(BEFORE_B, 10), evOf(65_553_000, 11), evOf(LATER_B, 12)]
+    expect(await gap.settle()).toBe(1)
+    expect(gap.row(REJECTED)).toMatchObject({ state: 'failed', code: 'RECON_NONCE_CONSUMED_BY_OTHER' })
+    expect(gap.row(REJECTED).outcome).toBeUndefined()
   })
 
   test('carried, past its on-chain expiry, nonce unspent at finalized, no event: failed RECON_UNINCLUDABLE and still carried', async () => {
