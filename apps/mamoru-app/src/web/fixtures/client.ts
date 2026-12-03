@@ -455,7 +455,7 @@ export const fixtureClient: ApiClient = {
     }),
   // otto/mamoru#129: a few cents of uncollected fees, nothing collected yet (true of every live account on 15 Oct).
   // ?stalestats (otto/mamoru#518): the 30-day APR withheld now, its last published value from yesterday.
-  stats: () => delay(param('stalestats') ? staleFixtureStats() : fixtureStats),
+  stats: () => delay(param('stalestats') ? staleFixtureStats(Date.now(), param('stalehero')) : fixtureStats),
   // Spec 013: a month of closes, deposits on three days and a slow rise from fees and vault yield.
   valueSeries: () => {
     const start = Date.UTC(2026, 9, 12)

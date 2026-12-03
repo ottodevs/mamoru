@@ -10,7 +10,8 @@ describe('Stats page', () => {
     const v: StatsView = { ...fixtureStats, snapshots: { ...fixtureStats.snapshots, netDeposited: { value: 9600, dataAsOf: fixtureStats.dataAsOf! } } }
     for (const view of [fixtureStats, v]) {
       const { text } = render(<StatsBody v={view} />)
-      expect(text).toContain('Total value $9,824 Money working 95%')
+      // otto/mamoru#518 (v26e): each hero figure has its time under it, and nothing else.
+      expect(text).toContain('Total value $9,824 1 Dec, 09:07 UTC Money working 95% 1 Dec, 09:07 UTC By asset')
       for (const s of ['deposited', 'since', '$9,600', 'n/a']) expect(text).not.toContain(s)
     }
   })

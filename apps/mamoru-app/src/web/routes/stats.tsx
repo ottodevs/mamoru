@@ -134,25 +134,42 @@ function SplitBar({ byToken, byChain }: { byToken?: StatsSlice[]; byChain?: Stat
   )
 }
 
+/**
+ * otto/mamoru#518 (prototype v26e, review of 80225a1): the hero figures behave as the cards. Each shows its time; a figure
+ * withheld now keeps its last published value with its date and the amber ⓘ, so Total value never drops the section and
+ * Money working never disappears. Money working is a share of two figures: it reads as of the older one.
+ */
 function Hero({ v }: { v: StatsView }) {
-  const dep = v.snapshots.totalDeposits
-  const work = v.snapshots.moneyWorking
+  const last = v.last ?? {}
+  const dep = v.snapshots.totalDeposits ?? last.totalDeposits
+  const depStale = !v.snapshots.totalDeposits && !!last.totalDeposits
+  const work = v.snapshots.moneyWorking ?? last.moneyWorking
+  const workStale = depStale || (!v.snapshots.moneyWorking && !!last.moneyWorking)
   if (!dep) return null
+  const workAt = work ? [work.dataAsOf, dep.dataAsOf].sort()[0]! : null
   return (
     <section className="sx-hero" aria-labelledby="sx-dep">
       <div>
         <div id="sx-dep">
           <Lab tip={statsCopy.depositsTip}>{statsCopy.value}</Lab>
         </div>
-        <div className="sx-big" data-testid="stats-deposits">
+        <div className="sx-big" data-testid="stats-deposits" data-stale={depStale ? 'true' : undefined}>
           <Num value={dep.value} fmt={usd} />
+          {depStale ? <StaleMark at={dep.dataAsOf} /> : null}
+        </div>
+        <div className="sx-asof" data-testid="stats-deposits-asof">
+          {asOfLabel(dep.dataAsOf)}
         </div>
       </div>
-      {work && dep.value > 0 ? (
+      {work && workAt && dep.value > 0 ? (
         <div className="sx-working">
           <Lab tip={statsCopy.workingTip}>{statsCopy.working}</Lab>
-          <div className="sx-wv" data-testid="stats-working">
+          <div className="sx-wv" data-testid="stats-working" data-stale={workStale ? 'true' : undefined}>
             <Num value={(work.value / dep.value) * 100} fmt={(v) => `${Math.round(v)}%`} />
+            {workStale ? <StaleMark at={workAt} /> : null}
+          </div>
+          <div className="sx-asof" data-testid="stats-working-asof">
+            {asOfLabel(workAt)}
           </div>
         </div>
       ) : null}

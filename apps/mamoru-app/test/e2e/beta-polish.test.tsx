@@ -127,4 +127,29 @@ describe('/stats APR card (#518)', () => {
     expect(html).toMatch(/data-testid="stats-earned24h">[^]*?data-testid="stats-earned24h-asof">\S+, \d{2}:\d{2} UTC/)
     expect(html).not.toMatch(/data-testid="stats-earned24h" data-stale/)
   })
+  test('the hero too: Total value and Money working withheld keep their last value, date and the amber note', () => {
+    const now = Date.parse('2026-12-03T14:40:00.000Z')
+    const fresh = staleFixtureStats(now)
+    // Published now: both figures with their time, no note.
+    const a = render(<StatsBody v={fresh} />)
+    expect(a.html).toMatch(/data-testid="stats-deposits-asof">\S+, \d{2}:\d{2} UTC/)
+    expect(a.html).toMatch(/data-testid="stats-working-asof">\S+, \d{2}:\d{2} UTC/)
+    expect(a.html).not.toMatch(/data-testid="stats-(deposits|working)" data-stale/)
+    // Withheld now: the section stays, at the last values, dated, with the note.
+    const { totalDeposits, moneyWorking, ...rest } = fresh.snapshots
+    const at = '2026-12-02T12:38:00.000Z'
+    const v: StatsView = { ...fresh, snapshots: rest, last: { ...fresh.last, totalDeposits: { value: totalDeposits!.value, dataAsOf: at }, moneyWorking: { value: moneyWorking!.value, dataAsOf: at } } }
+    const { html, text } = render(<StatsBody v={v} />)
+    expect(text).toContain('Total value $9,824')
+    expect(text).toContain('Money working 95%')
+    expect(html).toMatch(/data-testid="stats-deposits" data-stale="true"/)
+    expect(html).toMatch(/data-testid="stats-working" data-stale="true"/)
+    expect(html).toContain('data-testid="stats-deposits-asof">2 Dec, 12:38 UTC')
+    expect(html).toContain('data-testid="stats-working-asof">2 Dec, 12:38 UTC')
+    expect(text).toContain('Not updated since 2 Dec, 12:38 UTC. This is the last value Mamoru could confirm')
+    // Only Money working withheld: its share still shows, marked; Total value is current.
+    const w = render(<StatsBody v={{ ...fresh, snapshots: { ...rest, totalDeposits }, last: { moneyWorking: { value: moneyWorking!.value, dataAsOf: at } } }} />)
+    expect(w.html).toMatch(/data-testid="stats-working" data-stale="true"/)
+    expect(w.html).not.toMatch(/data-testid="stats-deposits" data-stale/)
+  })
 })
