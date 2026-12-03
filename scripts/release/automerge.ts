@@ -1,13 +1,15 @@
 // Merge the open pull requests that need no coordinator (lib/automerge.ts, otto/mamoru#506).
 // Usage: bun scripts/release/automerge.ts            dry run: prints each open pull request and why it waits
-//        bun scripts/release/automerge.ts --apply    claims the lease as timer-automerge only when it is free, merges
+//        bun scripts/release/automerge.ts --apply    claims the lease as timer-automerge-<run> only when it is free, merges
 //                                                     the eligible ones with merge-pr.sh one by one, then releases it
 import { join } from 'node:path'
 import { blockers, type Pr } from './lib/automerge.ts'
 
 const repo = 'ottodevs/mamoru'
 const owner = 'ottodevs'
-const as = 'timer-automerge'
+// One identity per run: two runs that both see the lease free cannot both claim it (a claim by the same holder is a
+// renewal), so the second fails instead of later releasing the lease of the first one mid-merge.
+const as = `timer-automerge-${process.pid}-${Date.now().toString(36)}`
 const root = join(import.meta.dir, '../..')
 const apply = process.argv.includes('--apply')
 const recheckAt = process.argv.indexOf('--recheck')
