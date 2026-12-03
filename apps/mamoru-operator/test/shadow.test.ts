@@ -14,7 +14,7 @@ import { Relayer } from '../src/relayer.ts'
 import { RemotePeer } from '../src/remote-peer.ts'
 import { startRpcProxy } from '../src/rpc-proxy.ts'
 import { operatorSignature, startServer } from '../src/server.ts'
-import { LIVE_PORTS, liveStateDirs, muteAlerts, SHADOW_REFUSAL, shadowBootRefusal, shadowFromEnv, shadowRefuses } from '../src/shadow.ts'
+import { LIVE_PORTS, liveStateDirs, muteAlerts, SHADOW_REFUSAL, shadowBootRefusal, shadowFromEnv, shadowRefuses, shadowSwitches } from '../src/shadow.ts'
 
 const KEY = `0x${'11'.repeat(32)}` as const
 const TO = '0x00000000000000000000000000000000000000aa'
@@ -181,12 +181,15 @@ describe('a shadow refuses to boot on live state or a live port', () => {
   const live = join(root, 'live')
   mkdirSync(live)
   writeFileSync(join(live, 'accounts.json'), '{}')
-  const ok = join(root, 'shadow')
-  mkdirSync(ok)
+  const shadowRoot = join(root, 'mamoru-operator-shadow')
+  const ok = join(shadowRoot, `mamoru-operator-${'a'.repeat(12)}`)
+  mkdirSync(ok, { recursive: true })
   writeFileSync(join(ok, 'accounts.json'), '{}')
-  const at = (stateDir: string, over: { port?: number; hostname?: string } = {}) => shadowBootRefusal({ stateDir, port: over.port ?? 8797, hostname: over.hostname ?? '127.0.0.1', liveStateDirs: [live] })
+  type Over = { port?: number; hostname?: string; explicitStateDir?: string | undefined; env?: Record<string, string | undefined> }
+  const at = (stateDir: string, over: Over = {}) =>
+    shadowBootRefusal({ stateDir, port: over.port ?? 8797, hostname: over.hostname ?? '127.0.0.1', liveStateDirs: [live], explicitStateDir: 'explicitStateDir' in over ? over.explicitStateDir : stateDir, shadowRoot, env: over.env ?? { MAMORU_LIVE: '0', MAMORU_CHAIN_WRITES: '' } })
 
-  test('a copy of its own on a shadow port, on loopback: allowed', () => {
+  test('a copy of its own under the shadow root, on a shadow port, on loopback, its switches off: allowed', () => {
     expect(at(ok)).toBeNull()
   })
   test('the live state dir itself, a dir inside it, or one that holds it', () => {
@@ -196,16 +199,33 @@ describe('a shadow refuses to boot on live state or a live port', () => {
     expect(at(root)).toContain('overlaps the live state dir')
   })
   test('a symlink to the live dir, or a symlink inside its own dir', () => {
-    const link = join(root, 'link')
+    const link = join(shadowRoot, 'link')
     symlinkSync(live, link)
     expect(at(link)).toContain('is a symlink')
-    const sneaky = join(root, 'sneaky')
+    const sneaky = join(shadowRoot, `mamoru-operator-${'b'.repeat(12)}`)
     mkdirSync(sneaky)
     symlinkSync(join(live, 'accounts.json'), join(sneaky, 'accounts.json'))
     expect(at(sneaky)).toContain('holds a symlink')
   })
   test('a missing state dir (a shadow runs on a copy)', () => {
-    expect(at(join(root, 'nope'))).toContain('does not exist')
+    expect(at(join(shadowRoot, 'nope'))).toContain('does not exist')
+  })
+  test('review of #482: no default dir, nothing outside the shadow root, no relayer key of the live one', () => {
+    expect(at(ok, { explicitStateDir: undefined })).toContain('MAMORU_OPERATOR_STATE_DIR is not set')
+    expect(at(ok, { explicitStateDir: join(shadowRoot, 'other') })).toContain('MAMORU_OPERATOR_STATE_DIR is not set')
+    const elsewhere = join(root, 'elsewhere')
+    mkdirSync(elsewhere)
+    expect(at(elsewhere)).toContain('is not under')
+    const keyed = join(shadowRoot, `mamoru-operator-${'c'.repeat(12)}`)
+    mkdirSync(keyed)
+    writeFileSync(join(keyed, 'relayer.key'), `0x${'11'.repeat(32)}`)
+    expect(at(keyed)).toContain('holds relayer.key')
+  })
+  test('review of #482: its own write switches off (MAMORU_LIVE=0, no chain opt-in)', () => {
+    expect(at(ok, { env: { MAMORU_LIVE: '1' } })).toContain('MAMORU_LIVE=1')
+    expect(at(ok, { env: {} })).toContain('MAMORU_LIVE=(unset)')
+    expect(at(ok, { env: { MAMORU_LIVE: '0', MAMORU_CHAIN_WRITES: '143' } })).toContain('MAMORU_CHAIN_WRITES=143')
+    expect(shadowSwitches({ MAMORU_LIVE: '0', MAMORU_SHADOW_LIVE: '1', MAMORU_SHADOW_CHAIN_WRITES: '143' })).toEqual({ MAMORU_LIVE: '1', MAMORU_CHAIN_WRITES: '143' })
   })
   test('a live port, or an address other than loopback', () => {
     for (const port of LIVE_PORTS) expect(at(ok, { port })).toContain('live operator')
@@ -223,4 +243,16 @@ test('[alert] lines of a shadow say [shadow-alert]', () => {
   c.error('[alert] peer down')
   c.log('[alert]', 'x', 3)
   expect(lines).toEqual([['[shadow-alert] peer down'], ['[shadow-alert]', 'x', 3]])
+})
+
+test('the relayer balance a shadow reads is the live relayer address it was given', async () => {
+  const asked: string[] = []
+  const op = Object.assign(Object.create(Operator.prototype), {
+    cfg: { relayerReadAddress: '0x00000000000000000000000000000000000000bb' },
+    relayer: { address: '0x00000000000000000000000000000000000000cc' },
+    relayerBalanceCache: null,
+    client: { getBalance: async ({ address }: { address: string }) => (asked.push(address), 5n) },
+  }) as Operator
+  expect((await op.relayerBalance()).wei).toBe('5')
+  expect(asked).toEqual(['0x00000000000000000000000000000000000000bb'])
 })

@@ -36,7 +36,7 @@ import { codeAt, coverSource, hypersyncTransfers, transfersTo, usdcBalanceAt, wi
 import { withReceipts, type BlockTimeReader, type ReceiptReader, type ReceiptSource, type SafeBlockReader } from './yield-receipts.ts'
 import { EngineSettingsSource, type SettingsOverride } from './engine-settings.ts'
 import { DecisionLog } from './decision-log.ts'
-import { liveStateDirs, SHADOW_REFUSAL, shadowBootRefusal } from './shadow.ts'
+import { liveStateDirs, SHADOW_REFUSAL, shadowBootRefusal, shadowStateRoot, shadowSwitches } from './shadow.ts'
 import { PeerExposure, parsePeerOperators } from './exposure.ts'
 
 /** otto/mamoru#343: the Monad snapshot loop reads every 5 minutes (RPC budget, otto/mamoru#285); the worked reader tolerates gaps up to 25. */
@@ -371,6 +371,12 @@ export type BootOptions = {
   shadow?: boolean
 }
 
+/**
+ * otto/mamoru#523: the release runner starts a sha as a shadow only when its boot.ts carries this line (with shadow.ts),
+ * so a build from before every check below is never handed the live state. Change it when a later build must be required.
+ */
+export const SHADOW_BOOT_MARKER = 'otto/mamoru#523 shadow boot v2'
+
 /** otto/mamoru#523: a shadow's peer requests (all POSTs that ask another operator to act) never leave. */
 const shadowFetch = (): Promise<Response> => Promise.reject(new Error(SHADOW_REFUSAL))
 
@@ -622,7 +628,7 @@ export async function bootOperator(o: BootOptions) {
   // otto/mamoru#523: a shadow refuses to start on a live state dir (or a link into one), a live port or a public
   // address, before it reads or opens anything.
   if (o.shadow) {
-    const why = shadowBootRefusal({ stateDir: o.stateDir, port: o.port ?? 8787, hostname: o.hostname ?? '127.0.0.1', liveStateDirs: liveStateDirs(process.env) })
+    const why = shadowBootRefusal({ stateDir: o.stateDir, port: o.port ?? 8787, hostname: o.hostname ?? '127.0.0.1', liveStateDirs: liveStateDirs(process.env), explicitStateDir: process.env.MAMORU_OPERATOR_STATE_DIR, shadowRoot: shadowStateRoot(), env: process.env })
     if (why) throw new Error(`refusing to boot a shadow operator: ${why}`)
     console.log(`[shadow] MAMORU_OPERATOR_SHADOW=1: decides only; relayers, bundler client and RPC proxies refuse every send; state ${o.stateDir}`)
   }
@@ -680,12 +686,15 @@ export async function bootOperator(o: BootOptions) {
   // against the chain itself (writeRegistry). Without it, nothing below changes for any chain.
   // Writes off Base need BOTH the opt-in and MAMORU_LIVE=1 (review of #116, P1-1): the flag alone, without live, leaves
   // the operator read only exactly as without it (no write registry, relayer refusal, no bundler, no Monad policy).
-  const flagged = chainWritesFor(chainId, readRegistry, process.env)
-  const writes = { ...flagged, on: flagged.on && process.env.MAMORU_LIVE === '1' }
+  // otto/mamoru#523 (review of #482): a shadow runs with MAMORU_LIVE=0 and no opt-in, and decides as the live operator
+  // would from the switches it names apart (shadow.ts shadowSwitches); everything it would send is refused.
+  const switches = o.shadow ? shadowSwitches(process.env) : { MAMORU_LIVE: process.env.MAMORU_LIVE, MAMORU_CHAIN_WRITES: process.env.MAMORU_CHAIN_WRITES }
+  const flagged = chainWritesFor(chainId, readRegistry, { ...process.env, ...switches })
+  const writes = { ...flagged, on: flagged.on && switches.MAMORU_LIVE === '1' }
   const registry = writes.on ? await writeRegistry(client, readRegistry) : readRegistry
   // Live (owner transactions and engine loops) needs Base itself: chain id 8453, hence the Base registry; or the chain
   // this operator was opted into writing to (otto/mamoru#61), on its own chain id, MAMORU_LIVE=1 included in writes.on.
-  const live = (chainId === BASE_CHAIN_ID && process.env.MAMORU_LIVE === '1') || writes.on
+  const live = (chainId === BASE_CHAIN_ID && switches.MAMORU_LIVE === '1') || writes.on
   const named = resolveNamedPolicy(o.policyId ?? 'conservador-live-v2', process.env, { chainWrites: writes.on })
   if (!named) throw new Error(`unknown policy ${o.policyId}`)
   // Test-only (MAMORU_TEST_OVERRIDES=1): the fork E2E may shorten the re-range cooldown.
@@ -718,7 +727,10 @@ export async function bootOperator(o: BootOptions) {
   assertV4Resolvable(Object.values(store.state.accounts), process.env)
   // The relayer's own reads (gas estimate, nonce, the wait for a receipt) are counted as the relayer's, like its sends.
   const relayerClient = createPublicClient({ transport: http(via('relayer'), { batch: true, timeout: 60_000 }) })
+  // otto/mamoru#523: a shadow's key is made here (boot refused a state dir that had one) and never funded. Its engines ask
+  // whether the live relayer could pay a bundle (RELAYER_NATIVE_LOW), so it reads the live relayer's balance, by address.
   const relayerKey = loadOrCreateKey(join(o.stateDir, 'relayer.key'), generatePrivateKey)
+  const relayerReadAddress = o.shadow && process.env.MAMORU_SHADOW_RELAYER_ADDRESS && isAddress(process.env.MAMORU_SHADOW_RELAYER_ADDRESS) ? getAddress(process.env.MAMORU_SHADOW_RELAYER_ADDRESS) : undefined
   // otto/mamoru#63: off Base the relayer refuses every send and no loopback bundler starts (fail closed), unless this
   // operator was opted into writing to that chain (otto/mamoru#61): then the bundler names its EntryPoint and, on a
   // chain that charges the gas limit, sizes each handleOps from its own estimate.
@@ -868,7 +880,7 @@ export async function bootOperator(o: BootOptions) {
       ...(oneAuth ? { oneAuth } : {}),
       ...(homeClient ? { homeClient } : {}),
       ...(returnHome ? { returnHome } : {}),
-      ...(o.shadow ? { shadow: true } : {}),
+      ...(o.shadow ? { shadow: true, ...(relayerReadAddress ? { relayerReadAddress } : {}) } : {}),
       decisionLog: new DecisionLog(o.stateDir),
     },
     client,

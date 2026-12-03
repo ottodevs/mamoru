@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 
@@ -35,6 +35,21 @@ export function shadowRefuses(method: unknown): boolean {
   return typeof method !== 'string' || SEND_METHOD.test(method)
 }
 
+/** Where every shadow state dir lives (operator-shadow.ts): a shadow's state dir must be inside it. */
+export function shadowStateRoot(home = homedir()): string {
+  return join(home, '.local/state/mamoru-operator-shadow')
+}
+
+/**
+ * The write switches a shadow is started with (review of #482, P1 1). The runner gives the process MAMORU_LIVE=0 and an
+ * empty MAMORU_CHAIN_WRITES, so a build that does not know MAMORU_OPERATOR_SHADOW is read only. A shadow decides as the
+ * live operator would from MAMORU_SHADOW_LIVE and MAMORU_SHADOW_CHAIN_WRITES (names no older build reads), while every
+ * send is refused; boot refuses a shadow whose own switches are on.
+ */
+export function shadowSwitches(env: Record<string, string | undefined>): { MAMORU_LIVE: string | undefined; MAMORU_CHAIN_WRITES: string | undefined } {
+  return { MAMORU_LIVE: env.MAMORU_SHADOW_LIVE, MAMORU_CHAIN_WRITES: env.MAMORU_SHADOW_CHAIN_WRITES }
+}
+
 /** The state dirs of the live operators (their defaults, and MAMORU_OPERATOR_LIVE_STATE_DIR when the runner names it). */
 export function liveStateDirs(env: Record<string, string | undefined>, home = homedir()): string[] {
   return [join(home, '.local/state/mamoru-operator'), join(home, '.local/state/mamoru-operator-monad'), ...(env.MAMORU_OPERATOR_LIVE_STATE_DIR ? [env.MAMORU_OPERATOR_LIVE_STATE_DIR] : [])]
@@ -66,9 +81,22 @@ function firstSymlink(dir: string, depth = 4): string | null {
  * live one, not inside one, not holding one, and with no symlink in it (a shadow's state is copies only, so a write can
  * never land in a live file). Its port is neither live port and its server listens on loopback only.
  */
-export function shadowBootRefusal(o: { stateDir: string; port: number; hostname: string; liveStateDirs: readonly string[] }): string | null {
+export function shadowBootRefusal(o: {
+  stateDir: string
+  port: number
+  hostname: string
+  liveStateDirs: readonly string[]
+  /** MAMORU_OPERATOR_STATE_DIR as given: a shadow never falls back to a default dir. */
+  explicitStateDir: string | undefined
+  /** shadowStateRoot(): the only place a shadow's state may be. */
+  shadowRoot: string
+  env: Record<string, string | undefined>
+}): string | null {
   if (LIVE_PORTS.includes(o.port)) return `PORT ${o.port} is a live operator's port`
   if (o.hostname !== '127.0.0.1') return `a shadow listens on 127.0.0.1 only, not ${o.hostname}`
+  if (o.env.MAMORU_LIVE !== '0') return `MAMORU_LIVE=${o.env.MAMORU_LIVE ?? '(unset)'}: a shadow runs with MAMORU_LIVE=0 (MAMORU_SHADOW_LIVE says what the live one runs with)`
+  if ((o.env.MAMORU_CHAIN_WRITES ?? '').trim() !== '') return `MAMORU_CHAIN_WRITES=${o.env.MAMORU_CHAIN_WRITES}: a shadow runs with it empty (MAMORU_SHADOW_CHAIN_WRITES says what the live one runs with)`
+  if (!o.explicitStateDir || resolve(o.explicitStateDir) !== resolve(o.stateDir)) return 'MAMORU_OPERATOR_STATE_DIR is not set: a shadow never uses a default state dir'
   let st
   try {
     st = lstatSync(o.stateDir)
@@ -81,8 +109,12 @@ export function shadowBootRefusal(o: { stateDir: string; port: number; hostname:
   for (const live of o.liveStateDirs.map(real)) {
     if (mine === live || mine.startsWith(live + sep) || live.startsWith(mine + sep)) return `state dir ${o.stateDir} is or overlaps the live state dir ${live}`
   }
+  const root = real(o.shadowRoot)
+  if (!mine.startsWith(root + sep)) return `state dir ${o.stateDir} is not under ${o.shadowRoot}`
   const link = firstSymlink(mine)
   if (link) return `state dir ${o.stateDir} holds a symlink (${link}): a shadow's state is copies only`
+  // Review of #482, P1 1: a shadow signs with a key of its own, made at boot and never funded, never the live relayer's.
+  if (existsSync(join(mine, 'relayer.key'))) return `state dir ${o.stateDir} holds relayer.key: a shadow makes its own unfunded relayer key`
   return null
 }
 

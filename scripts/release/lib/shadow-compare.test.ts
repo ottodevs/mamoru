@@ -34,7 +34,7 @@ describe('pairing on the nearest review of the same account', () => {
     const sparse = (s0: number) => holds(40).map((r, i) => ({ ...r, at: at(s0 + i * 120) }))
     expect(compareShadow(sparse(0), sparse(45), window).pairs).toBe(0)
     const monad = (s0: number) => holds(40, s0, { chainId: 143, reviewMs: 300_000 }).map((r, i) => ({ ...r, at: at(s0 + i * 300) }))
-    const v = compareShadow(monad(0), monad(170), window)
+    const v = compareShadow(monad(0), monad(100), window)
     expect(v.pairs).toBe(40)
     expect(v.verdict).toBe('agree')
   })
@@ -108,10 +108,12 @@ describe('proposals', () => {
 
 test('only the window counts; the shadow errors are reported as given', () => {
   const late = holds(40, 20_000)
+  expect(compareShadow(late, late, window).verdict).toBe('insufficient')
   const v = compareShadow(late, late, { ...window, shadowErrors: 3 })
   expect(v.liveReviews).toBe(0)
-  expect(v.verdict).toBe('insufficient')
   expect(v.shadowErrors).toBe(3)
+  // Errors and not one review in the window: a shadow that only fails.
+  expect(v.verdict).toBe('diverge')
 })
 
 describe('parseDecisionLog', () => {
@@ -131,4 +133,51 @@ describe('parseDecisionLog', () => {
 test('shadowErrorsIn counts the engine lines that did not decide', () => {
   const j = ['[engine a] review error: boom', '[engine a] block 1 hold DECIDE_NO_CAPITAL', '[engine b] observation failed OBS_RPC_UNAVAILABLE: x', '[engine b] tick error: y', '[rpc] other'].join('\n')
   expect(shadowErrorsIn(j)).toBe(3)
+})
+
+describe('review of #482', () => {
+  test('reproduction 1: 41 clean pairs and one same input deciding differently inside a live op exclusion: diverge', () => {
+    const live = holds(60).map((r) => (r.at === at(1000) ? { ...r, ...enter } : r))
+    // The shadow at the live op's very block: same input, another decision. Inside the exclusion; it still counts.
+    const shadow = offset(holds(60)).map((r) => (r.at === at(1027) ? { ...r, at: at(1020), block: '600', inputHash: '0xin600', reason: 'DECIDE_WAIT' } : r))
+    const v = compareShadow(live, shadow, window)
+    expect(v.pairs).toBeGreaterThanOrEqual(41)
+    expect(v.excludedAfterLiveOp.live).toBeGreaterThan(0)
+    expect(v.sameInputDifferentDecision).toBe(1)
+    expect(v.verdict).toBe('diverge')
+  })
+
+  test('reproduction 2: 30 live reviews and 10 shadow reviews never agree', () => {
+    const live = holds(30)
+    // One shadow review every 60 s, each within 30 s of three live reviews.
+    const shadow = holds(10).map((r, i) => ({ ...r, at: at(i * 60 + 20), inputHash: `x${i}` }))
+    const v = compareShadow(live, shadow, window)
+    expect(v.pairs).toBe(10)
+    expect(v.verdict).not.toBe('agree')
+    expect(v.verdict).toBe('insufficient')
+  })
+
+  test('one to one: the nearest live review takes the shadow review; the others look for their own', () => {
+    const live = [rec(1, 0), rec(2, 10), rec(3, 20)]
+    const shadow = [rec(9, 11, { inputHash: 'a' }), rec(10, 21, { inputHash: 'b' })]
+    const v = compareShadow(live, shadow, window)
+    expect(v.pairs).toBe(2)
+  })
+
+  test('coverage: 30 pairs but under 80% of the live reviews paired is insufficient', () => {
+    const live = holds(40)
+    const shadow = offset(holds(40)).slice(0, 31)
+    const v = compareShadow(live, shadow, window)
+    expect(v.pairs).toBe(31)
+    expect(v.pairedLivePct).toBe(77.5)
+    expect(v.verdict).toBe('insufficient')
+    expect(compareShadow(live, offset(holds(40)).slice(0, 32), window).verdict).toBe('agree')
+  })
+
+  test('shadow engine errors over 10% of its reviews: diverge (a regression, not a lack of data)', () => {
+    expect(compareShadow(holds(40), offset(holds(40)), { ...window, shadowErrors: 4 }).verdict).toBe('agree')
+    const v = compareShadow(holds(40), offset(holds(40)), { ...window, shadowErrors: 5 })
+    expect(v.verdict).toBe('diverge')
+    expect(v.why).toContain('5 shadow engine error(s) over 40')
+  })
 })

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { liveStateDirOf, parseShadowArgs, shadowEnv, shadowNames, stateCopyable } from './shadow-run.ts'
+import { liveStateDirOf, parseShadowArgs, SHADOW_BOOT_MARKER_LINE, shadowEnv, shadowNames, shadowStateDirOk, shadowSupported, staleShadowDirs, stateCopyable } from './shadow-run.ts'
 
 const SHA = 'a'.repeat(40)
 
@@ -41,11 +41,61 @@ test('liveStateDirOf: the unit, then its env file, then the default', () => {
 })
 
 test('stateCopyable: no backups, logs (the live decision log among them), files being written, or verdicts', () => {
-  for (const f of ['accounts.json', 'relayer.key', 'bridge/journal.json']) expect(stateCopyable(f)).toBe(true)
+  for (const f of ['accounts.json', 'bridge/journal.json']) expect(stateCopyable(f)).toBe(true)
   for (const f of ['accounts.json.bak-1', 'decisions.log', 'decisions.1.log', 'accounts.json.tmp', 'shadow', 'shadow/x.json']) expect(stateCopyable(f)).toBe(false)
 })
 
-test('shadowEnv: the live unit environment, then the shadow overrides it cannot undo', () => {
-  const e = shadowEnv({ MAMORU_LIVE: '1', PORT: '8787', MAMORU_OPERATOR_STATE_DIR: '/live', MAMORU_OPERATOR_SHADOW: '0' }, { envFile: '/e', liveStateDir: '/live', stateDir: '/shadow', port: 8797, home: '/h', path: '/bin' })
-  expect(e).toEqual({ MAMORU_LIVE: '1', PORT: '8797', MAMORU_OPERATOR_STATE_DIR: '/shadow', MAMORU_OPERATOR_SHADOW: '1', MAMORU_OPERATOR_ENV: '/e', MAMORU_OPERATOR_LIVE_STATE_DIR: '/live', HOME: '/h', PATH: '/bin' })
+test('shadowEnv: the live unit environment, then the shadow overrides it cannot undo; write switches off, the live ones passed apart', () => {
+  const e = shadowEnv(
+    { MAMORU_LIVE: '1', MAMORU_CHAIN_WRITES: '143', PORT: '8787', MAMORU_OPERATOR_STATE_DIR: '/live', MAMORU_OPERATOR_SHADOW: '0' },
+    { envFile: '/e', liveStateDir: '/live', stateDir: '/shadow', port: 8797, home: '/h', path: '/bin', liveSwitches: { live: '1', chainWrites: '143' }, relayer: '0xabc' },
+  )
+  expect(e).toEqual({
+    PORT: '8797',
+    MAMORU_OPERATOR_STATE_DIR: '/shadow',
+    MAMORU_OPERATOR_SHADOW: '1',
+    MAMORU_OPERATOR_ENV: '/e',
+    MAMORU_OPERATOR_LIVE_STATE_DIR: '/live',
+    HOME: '/h',
+    PATH: '/bin',
+    // Empty, not unset: main.ts would fill an unset one from the live env file.
+    MAMORU_LIVE: '0',
+    MAMORU_CHAIN_WRITES: '',
+    MAMORU_SHADOW_LIVE: '1',
+    MAMORU_SHADOW_CHAIN_WRITES: '143',
+    MAMORU_SHADOW_RELAYER_ADDRESS: '0xabc',
+  })
+})
+
+test('stateCopyable never copies the live relayer key', () => {
+  expect(stateCopyable('relayer.key')).toBe(false)
+})
+
+describe('review of #482: only a build with this shadow mode runs as one', () => {
+  test('shadow.ts and the v2 marker in boot.ts, both', () => {
+    expect(shadowSupported(true, `x\n${SHADOW_BOOT_MARKER_LINE}\n`)).toBe(true)
+    expect(shadowSupported(false, SHADOW_BOOT_MARKER_LINE)).toBe(false)
+    expect(shadowSupported(true, null)).toBe(false)
+    expect(shadowSupported(true, "export const SHADOW_BOOT_MARKER = 'otto/mamoru#523 shadow boot v1'")).toBe(false)
+  })
+  test('this tree carries the marker the runner looks for', async () => {
+    const boot = await Bun.file(new URL('../../../apps/mamoru-operator/src/boot.ts', import.meta.url)).text()
+    expect(shadowSupported(true, boot)).toBe(true)
+  })
+})
+
+describe('review of #482: the state copy is removed however a run ends', () => {
+  const root = '/h/.local/state/mamoru-operator-shadow'
+  test('only <root>/<unit>-<sha12>, in plain characters, may be deleted by literal path', () => {
+    expect(shadowStateDirOk(`${root}/mamoru-operator-${'a'.repeat(12)}`, root)).toBe(true)
+    expect(shadowStateDirOk(`${root}/mamoru-operator-monad-${'a'.repeat(12)}`, root)).toBe(true)
+    for (const d of [root, `${root}/`, `${root}/x`, `${root}/mamoru-operator-${'a'.repeat(12)}/..`, '/h/.local/state/mamoru-operator', `${root}/mamoru-operator-${'A'.repeat(12)}`, ''])
+      expect(shadowStateDirOk(d, root)).toBe(false)
+    expect(shadowStateDirOk(`/h h/x/mamoru-operator-${'a'.repeat(12)}`, '/h h/x')).toBe(false)
+    expect(shadowStateDirOk(`/h/../x/mamoru-operator-${'a'.repeat(12)}`, '/h/../x')).toBe(false)
+  })
+  test('the sweep deletes the dirs of shadows that no longer run, and nothing else', () => {
+    const sha = 'b'.repeat(12)
+    expect(staleShadowDirs([`mamoru-operator-${sha}`, `mamoru-operator-monad-${sha}`, 'notes', `mamoru-operator-${'c'.repeat(12)}`], new Set([`mamoru-operator-shadow-mamoru-operator-${'c'.repeat(7)}`]))).toEqual([`mamoru-operator-${sha}`, `mamoru-operator-monad-${sha}`])
+  })
 })
