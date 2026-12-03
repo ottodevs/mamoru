@@ -13,13 +13,14 @@ import {
   guardianMethods,
   guardianSetupCalls,
   guardianSetupTx,
-  handoverTx,
+  handoverTxs,
+  checkPasskey,
+  RECOVERY_MODULE,
   isCancelRecoveryOnly,
   isGuardianSetupOnly,
   planGuardian,
   recoveryHash,
   recoveryModule,
-  recoveryOwnerMessage,
   recoveryRequestCall,
   recoveryTypedData,
   signRecoveryRequest,
@@ -28,9 +29,13 @@ import {
 } from './index.ts'
 
 const MODULE = '0x088f6cfD8BB1dDb1BB069CCb3fc1A98927D233f2' as Address
+// The P-256 generator: a point on the curve.
+const P256_GX = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296n
+const P256_GY = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5n
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 const SAFE = '0x1111111111111111111111111111111111111111' as Address
-const file = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d')
+const FILE_KEY = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d'
+const file = privateKeyToAccount(FILE_KEY)
 const other = privateKeyToAccount('0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a')
 const GUARDIAN = file.address
 
@@ -38,10 +43,12 @@ function safeRead(over: Partial<Extract<GuardianRead, { kind: 'safe' }>> = {}): 
   return { kind: 'safe', owners: [SIGNER], threshold: 1n, nonce: 4n, modules: [], moreModules: false, guard: zeroAddress, moduleEnabled: false, guardians: [], guardianThreshold: 0n, recoveryNonce: 0n, request: null, ...over }
 }
 
-describe('the module in the registry', () => {
-  test('same address on Base and Monad', () => {
+describe('the module', () => {
+  test('same address on Base and Monad; refused on a chain where it was not read', () => {
+    expect(RECOVERY_MODULE).toBe(MODULE)
     expect(recoveryModule(baseRegistry)).toBe(MODULE)
     expect(recoveryModule(monadRegistry)).toBe(MODULE)
+    expect(() => recoveryModule({ ...baseRegistry, chainId: 10 })).toThrow('not read on chain 10')
   })
 })
 
@@ -84,13 +91,28 @@ describe('the invariant with a guardian', () => {
     expect(guardianMethods(safeRead({ owners: [SIGNER, GUARDIAN], moduleEnabled: true, guardians: [GUARDIAN], guardianThreshold: 1n }) as never)).toEqual({ signing: 2, recovery: 0, ok: true })
     expect(guardianMethods(safeRead({ owners: [SIGNER, other.address], threshold: 2n, moduleEnabled: true, guardians: [GUARDIAN], guardianThreshold: 1n }) as never)).toEqual({ signing: 2, recovery: 1, ok: true })
   })
+
+  test('an owner derived from the file and the file as guardian are one method, not two', () => {
+    const eoa = deriveRecoveryOwner(FILE_KEY, SAFE).address
+    const g = { moduleEnabled: true, guardians: [GUARDIAN], guardianThreshold: 1n }
+    // Right after finalize: the file's owner alone. Losing or leaking the file takes everything.
+    expect(guardianMethods(safeRead({ owners: [eoa], ...g }) as never, [eoa]).ok).toBe(false)
+    // Without saying which owners come from the file, the count would wrongly pass.
+    expect(guardianMethods(safeRead({ owners: [eoa], ...g }) as never).ok).toBe(true)
+    // Hand-over halfway (new passkey added, file owner still there) and done.
+    expect(guardianMethods(safeRead({ owners: [SIGNER, eoa], ...g }) as never, [eoa]).ok).toBe(true)
+    expect(guardianMethods(safeRead({ owners: [SIGNER], ...g }) as never, [eoa]).ok).toBe(true)
+    // A file owner with no guardian is still one method.
+    expect(guardianMethods(safeRead({ owners: [SIGNER, eoa] }) as never, [eoa]).ok).toBe(true)
+    expect(guardianMethods(safeRead({ owners: [eoa] }) as never, [eoa]).ok).toBe(false)
+  })
 })
 
 describe('(b) the plan per chain', () => {
   const t = (chainId: number, role: SafeTarget['role'] = 'home'): SafeTarget => ({ chainId, safe: SAFE, role })
   test('one step per chain, never guessed', () => {
     const steps = planGuardian(
-      [t(8453), t(143, 'remote'), t(1, 'sibling'), t(8453), t(8453), t(8453), t(8453), t(8453), t(8453)],
+      [t(8453), t(143, 'remote'), t(1, 'sibling'), t(8453), t(8453), t(8453), t(8453), t(8453), t(8453), t(8453), t(8453)],
       [
         safeRead(),
         { kind: 'none' },
@@ -101,10 +123,12 @@ describe('(b) the plan per chain', () => {
         safeRead({ moduleEnabled: true, guardians: [GUARDIAN], guardianThreshold: 1n, request: { approvals: 1n, newThreshold: 1n, executeAfter: 1n, newOwners: [other.address] } }),
         safeRead({ guard: other.address }),
         safeRead({ owners: [other.address] }),
+        safeRead({ modules: [other.address] }),
+        safeRead({ modules: [address('Safe7579', baseRegistry), MODULE], moreModules: true }),
       ],
       GUARDIAN,
     )
-    expect(steps.map((s) => (s.kind === 'blocked' ? s.reason : s.kind))).toEqual(['setup', 'at-deploy', 'NOT_READ', 'present', 'GUARDIAN_IS_OWNER', 'OTHER_GUARDIANS', 'RECOVERY_PENDING', 'GUARD_SET', 'NO_PASSKEY_OWNER'])
+    expect(steps.map((s) => (s.kind === 'blocked' ? s.reason : s.kind))).toEqual(['setup', 'at-deploy', 'NOT_READ', 'present', 'GUARDIAN_IS_OWNER', 'OTHER_GUARDIANS', 'RECOVERY_PENDING', 'GUARD_SET', 'NO_PASSKEY_OWNER', 'UNKNOWN_MODULE', 'UNKNOWN_MODULE'])
     const setup = steps[0] as Extract<(typeof steps)[number], { kind: 'setup' }>
     expect(setup.tx.nonce).toBe(4n)
     expect(setup.enables).toBe(true)
@@ -115,7 +139,7 @@ describe('(b) the plan per chain', () => {
   })
 
   test('module already enabled: only the add', () => {
-    const [s] = planGuardian([t(8453)], [safeRead({ moduleEnabled: true })], GUARDIAN)
+    const [s] = planGuardian([t(8453)], [safeRead({ moduleEnabled: true, modules: [address('Safe7579', baseRegistry), MODULE] })], GUARDIAN)
     expect(s).toMatchObject({ kind: 'setup', enables: false, tx: { to: MODULE, operation: 0 } })
   })
 })
@@ -157,6 +181,8 @@ describe('(c) the recovery request', () => {
     expect(() => recoveryRequestCall({ ...base, newOwners: [] })).toThrow('do not reach')
     expect(() => recoveryRequestCall({ ...base, newOwners: [file.address] })).toThrow('cannot be a new owner')
     expect(() => recoveryRequestCall({ ...base, newOwners: [SAFE] })).toThrow('cannot be a new owner')
+    // The shared signer would come back configured with the lost passkey.
+    expect(() => recoveryRequestCall({ ...base, newOwners: [SIGNER] })).toThrow('cannot be a new owner')
     expect(() => recoveryRequestCall({ ...base, newOwners: [other.address, getAddress(other.address.toLowerCase())] })).toThrow('twice')
     expect(() => recoveryRequestCall({ ...base, newOwners: [other.address], newThreshold: 2n })).toThrow('do not reach')
     expect(() => recoveryRequestCall({ ...base, newOwners: [other.address], guardians: [SIGNER] })).toThrow('not a guardian')
@@ -173,29 +199,39 @@ describe('(c) the recovery request', () => {
 })
 
 describe('the owner after recovery', () => {
-  test('derived from the file: same on every try, one per account, never the guardian', async () => {
-    const a = await deriveRecoveryOwner(file, SAFE)
-    expect((await deriveRecoveryOwner(file, SAFE)).address).toBe(a.address)
-    expect((await deriveRecoveryOwner(file, '0x2222222222222222222222222222222222222222')).address).not.toBe(a.address)
-    expect((await deriveRecoveryOwner(other, SAFE)).address).not.toBe(a.address)
+  test('derived from the file key: same on every try, one per account, never the guardian', () => {
+    const a = deriveRecoveryOwner(FILE_KEY, SAFE)
+    expect(deriveRecoveryOwner(FILE_KEY, SAFE).address).toBe(a.address)
+    expect(deriveRecoveryOwner(FILE_KEY, '0x2222222222222222222222222222222222222222').address).not.toBe(a.address)
+    expect(deriveRecoveryOwner('0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a', SAFE).address).not.toBe(a.address)
     expect(a.address).not.toBe(file.address)
-    expect(recoveryOwnerMessage(SAFE)).toContain(SAFE)
+    // Fixed vector: a change of tag or encoding is a change of every recovery owner.
+    expect(a.address).toBe(privateKeyToAccount(keccak256(encodePacked(['string', 'bytes32', 'address'], ['mamoru-recovery-owner-v1', FILE_KEY, SAFE]))).address)
+    expect(() => deriveRecoveryOwner('0x01', SAFE)).toThrow('32 bytes')
   })
 
-  test('hand-over: configure the new passkey (delegatecall) and swap the recovery owner for the shared signer', async () => {
-    const owner = await deriveRecoveryOwner(file, SAFE)
-    const pk = webAuthnSigner(11n, 22n)
-    const tx = handoverTx(SAFE, owner.address, pk, 9n)
-    expect(tx).toMatchObject({ to: address('MultiSend_141', baseRegistry), operation: 1, value: 0n, nonce: 9n })
-    const { args } = decodeFunctionData({ abi: multiSendCallOnlyAbi, data: tx.data })
-    const packed = args[0] as string
-    // operation byte of each entry: 1 (delegatecall configure), then 0 (call swapOwner on the Safe).
-    expect(packed.slice(2, 4)).toBe('01')
-    expect(packed.toLowerCase()).toContain(SIGNER.slice(2).toLowerCase())
-    const swap = `00${SAFE.slice(2).toLowerCase()}`
-    expect(packed.toLowerCase()).toContain(swap)
-    expect(packed.toLowerCase()).toContain(toHex(22n, { size: 32 }).slice(2))
-    expect(() => handoverTx(SAFE, owner.address, { x: 0n, y: 1n, verifiers: 0n }, 0n)).toThrow('no public key')
+  test('hand-over in two steps: the recovery owner adds the new passkey, the new passkey removes it', () => {
+    const owner = deriveRecoveryOwner(FILE_KEY, SAFE)
+    const pk = webAuthnSigner(P256_GX, P256_GY)
+    const { add, remove } = handoverTxs(SAFE, owner.address, pk, 9n)
+    expect(add).toMatchObject({ to: address('MultiSend_141', baseRegistry), operation: 1, value: 0n, nonce: 9n })
+    const packed = (decodeFunctionData({ abi: multiSendCallOnlyAbi, data: add.data }).args[0] as string).toLowerCase()
+    // operation byte of each entry: 1 (delegatecall configure on the shared signer), then 0 (call addOwnerWithThreshold on the Safe).
+    expect(packed.slice(2, 44)).toBe(`01${SIGNER.slice(2).toLowerCase()}`)
+    expect(packed).toContain(`00${SAFE.slice(2).toLowerCase()}`)
+    expect(packed).toContain(toHex(P256_GY, { size: 32 }).slice(2))
+    expect(remove).toMatchObject({ to: SAFE, operation: 0, value: 0n, nonce: 10n })
+    expect(decodeFunctionData({ abi: safeAbi, data: remove.data })).toMatchObject({ functionName: 'removeOwner', args: [SIGNER, owner.address, 1n] })
+    expect(() => handoverTxs(SAFE, SIGNER, pk, 0n)).toThrow('cannot be the recovery owner')
+    expect(() => handoverTxs(SAFE, zeroAddress, pk, 0n)).toThrow('cannot be the recovery owner')
+  })
+
+  test('the new passkey must be a P-256 point with a verifier', () => {
+    expect(() => checkPasskey(webAuthnSigner(P256_GX, P256_GY))).not.toThrow()
+    expect(() => checkPasskey(webAuthnSigner(P256_GY, P256_GX))).toThrow('not a P-256')
+    expect(() => checkPasskey(webAuthnSigner(0n, P256_GY))).toThrow('not a P-256')
+    expect(() => checkPasskey({ x: P256_GX, y: P256_GY, verifiers: 0n })).toThrow('no verifier')
+    expect(() => checkPasskey({ x: P256_GX, y: P256_GY, verifiers: 1n << 180n })).toThrow('no verifier')
   })
 })
 

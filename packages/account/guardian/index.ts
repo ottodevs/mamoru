@@ -1,7 +1,7 @@
 // otto/mamoru#512: the recovery file as a guardian of the account's Safe, with a 7-day delay, instead of an owner.
 //
-// The module is Candide's SocialRecoveryModule 0.0.1 (registry `SocialRecoveryModule`, same runtime code on Base and
-// Monad, recoveryPeriod 604800 s baked into the code). What it does, read from the verified source:
+// The module is Candide's SocialRecoveryModule 0.0.1 (`RECOVERY_MODULE`, same runtime code on Base, Monad and Ethereum,
+// recoveryPeriod 604800 s baked into the code). What it does, read from the verified source:
 //
 // - The Safe enables it (`enableModule`, a Safe self-call) and then calls `addGuardianWithThreshold(guardian, 1)` on it.
 //   The module keeps the guardians per Safe (msg.sender); it refuses a guardian that is an owner of that Safe.
@@ -15,13 +15,13 @@
 // - After the wait anyone can call `finalizeRecovery(wallet)`. The module then, through `execTransactionFromModule` with
 //   operation CALL, removes every owner but the first, swaps the first for `newOwners[0]`, adds the rest and sets the
 //   threshold. A CALL cannot `configure` SafeWebAuthnSharedSigner (that is a delegatecall into the Safe's storage), so the
-//   new owner cannot be a passkey on the shared signer directly. Here it is an EOA derived from the recovery file
-//   (`deriveRecoveryOwner`), which right after signs the hand-over (`handoverTx`): configure the new passkey on the shared
-//   signer and swap itself out. The guardian stays a guardian through all of it.
+//   new owner cannot be a passkey on the shared signer directly. Here it is an EOA derived from the recovery file's key
+//   (`deriveRecoveryOwner`), which right after adds the new passkey on the shared signer; the new passkey then removes
+//   it (`handoverTxs`). The guardian stays a guardian through all of it.
 //
 // Recovery is per chain: each deployed Safe has its own guardians, nonce and request, so each needs its own signature,
 // its own wait and its own finalize. Pure builders and reads; nothing here signs with a passkey or sends anything.
-import { encodeFunctionData, encodePacked, getAddress, hashTypedData, isAddressEqual, keccak256, parseAbi, size, concat, stringToHex, zeroAddress, type LocalAccount } from 'viem'
+import { concat, encodeFunctionData, encodePacked, getAddress, hashTypedData, isAddressEqual, keccak256, parseAbi, size, zeroAddress, type LocalAccount } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address, Hex } from '@mamoru/domain'
 import { address, baseRegistry, multiSendCallOnlyAbi, safeAbi, type Registry } from '@mamoru/registry'
@@ -58,8 +58,20 @@ export const socialRecoveryModuleAbi = parseAbi([
   'event GuardianAdded(address indexed wallet, address indexed guardian)',
 ])
 
+/** Candide SocialRecoveryModule 0.0.1, 7 days: one address, one runtime code on every chain below. */
+export const RECOVERY_MODULE: Address = '0x088f6cfD8BB1dDb1BB069CCb3fc1A98927D233f2'
+/** keccak256 of its runtime code, read on Base, Monad and Ethereum (3 Dec 2026); the fork tests check it again. */
+export const RECOVERY_MODULE_CODEHASH: Hex = '0xd1d497d06956a300c318dd3df28e7cbaf64dc509bf9e8674753c4f69fd50746a'
+/** Chains where that code was read at that address. Base and Monad at their registries' pinned blocks too. */
+export const RECOVERY_MODULE_CHAINS: readonly number[] = [8453, 143, 1]
+
+/**
+ * The module for a registry's chain. Kept here rather than in the registry until the Monad scenario prestate is pinned
+ * again with it (the registry test requires every Monad entry in that prestate). Refuses a chain where it was not read.
+ */
 export function recoveryModule(registry: Registry = baseRegistry): Address {
-  return address('SocialRecoveryModule', registry)
+  if (!RECOVERY_MODULE_CHAINS.includes(registry.chainId)) throw new Error(`SocialRecoveryModule was not read on chain ${registry.chainId}`)
+  return RECOVERY_MODULE
 }
 
 export class GuardianError extends Error {
@@ -166,15 +178,24 @@ export async function readGuardian(client: GuardianClient, safe: Address, regist
 export type GuardianMethods = { signing: number; recovery: number; ok: boolean }
 
 /**
- * The account rule on one deployed Safe, counting the guardian: owners that can sign, plus 1 when the module is enabled
- * and its guardians (none of them an owner) can reach their threshold. It holds when one method can be lost and the rest
- * still reach the Safe threshold or recover (`owners - threshold + recovery >= 1`), the same rule as `methodsOf`.
+ * The account rule on one deployed Safe, counting the guardian: it holds when any one method can be lost and the rest
+ * still reach the Safe threshold, or can still recover. Methods: each owner, and the recovery file. The file is the
+ * guardian (when the module is enabled and its guardians, none of them an owner, reach their threshold) together with
+ * every owner derived from it (`fileOwners`, e.g. `deriveRecoveryOwner` right after a finalize): one secret, one method,
+ * so losing or leaking the file takes all of them at once. Without `fileOwners` it is the rule of `methodsOf`.
  */
-export function guardianMethods(r: Extract<GuardianRead, { kind: 'safe' }>): GuardianMethods {
+export function guardianMethods(r: Extract<GuardianRead, { kind: 'safe' }>, fileOwners: readonly Address[] = []): GuardianMethods {
   const independent = r.guardians.filter((g) => !r.owners.some((o) => isAddressEqual(o, g)))
-  const recovery = r.moduleEnabled && r.guardianThreshold >= 1n && BigInt(independent.length) >= r.guardianThreshold ? 1 : 0
-  const signing = r.owners.length
-  return { signing, recovery, ok: BigInt(signing) >= r.threshold && BigInt(signing) - r.threshold + BigInt(recovery) >= 1n }
+  const guardianOk = r.moduleEnabled && r.guardianThreshold >= 1n && BigInt(independent.length) >= r.guardianThreshold
+  const ofFile = r.owners.filter((o) => fileOwners.some((f) => isAddressEqual(f, o))).length
+  const total = BigInt(r.owners.length)
+  // Each method lost in turn: an owner other than the file's, or the file (its owners and the guardian together).
+  const losses: { signers: number; keepsRecovery: boolean }[] = [
+    ...r.owners.filter((o) => !fileOwners.some((f) => isAddressEqual(f, o))).map(() => ({ signers: 1, keepsRecovery: guardianOk })),
+    ...(guardianOk || ofFile ? [{ signers: ofFile, keepsRecovery: false }] : []),
+  ]
+  const ok = total >= r.threshold && losses.length > 0 && losses.every((l) => total - BigInt(l.signers) >= r.threshold || l.keepsRecovery)
+  return { signing: r.owners.length, recovery: guardianOk ? 1 : 0, ok }
 }
 
 // ---- (b): the plan for existing accounts, one Safe transaction per deployed chain -----------------------------------------
@@ -189,7 +210,7 @@ export type GuardianStep =
   | {
       kind: 'blocked'
       target: SafeTarget
-      reason: 'NOT_READ' | 'GUARD_SET' | 'NO_PASSKEY_OWNER' | 'THRESHOLD_NOT_ONE' | 'GUARDIAN_IS_OWNER' | 'OTHER_GUARDIANS' | 'RECOVERY_PENDING' | 'MODULE_STATE'
+      reason: 'NOT_READ' | 'GUARD_SET' | 'NO_PASSKEY_OWNER' | 'THRESHOLD_NOT_ONE' | 'GUARDIAN_IS_OWNER' | 'OTHER_GUARDIANS' | 'RECOVERY_PENDING' | 'MODULE_STATE' | 'UNKNOWN_MODULE'
     }
 
 /**
@@ -207,6 +228,9 @@ export function planGuardian(targets: readonly SafeTarget[], reads: readonly Gua
     if (r.kind === 'none') return { kind: 'at-deploy', target, calls: guardianSetupCalls(target.safe, g, { registry }) }
     if (r.owners.some((o) => isAddressEqual(o, g))) return { kind: 'blocked', target, reason: 'GUARDIAN_IS_OWNER' }
     if (r.request) return { kind: 'blocked', target, reason: 'RECOVERY_PENDING' }
+    // A Safe module other than Safe7579 and this one can act for the Safe outside the owners: not ours to vouch for.
+    const known = [address('Safe7579', registry), recoveryModule(registry)]
+    if (r.moreModules || r.modules.some((m) => !known.some((k) => isAddressEqual(k, m)))) return { kind: 'blocked', target, reason: 'UNKNOWN_MODULE' }
     const has = r.guardians.some((x) => isAddressEqual(x, g))
     if (r.guardians.length > (has ? 1 : 0)) return { kind: 'blocked', target, reason: 'OTHER_GUARDIANS' }
     if (has && r.moduleEnabled && r.guardianThreshold === 1n) return { kind: 'present', target }
@@ -251,8 +275,9 @@ function checkNewOwners(safe: Address, newOwners: readonly Address[], guardians:
   const owners = newOwners.map((o) => getAddress(o))
   if (!owners.length || newThreshold < 1n || BigInt(owners.length) < newThreshold) throw new GuardianError('BAD_OWNERS', 'The new owners do not reach the threshold.')
   if (new Set(owners.map((o) => o.toLowerCase())).size !== owners.length) throw new GuardianError('BAD_OWNERS', 'An owner is listed twice.')
-  const bad = [...RESERVED, getAddress(safe), recoveryModule(registry), ...guardians]
-  if (owners.some((o) => bad.some((b) => isAddressEqual(b, o)))) throw new GuardianError('BAD_OWNERS', 'A guardian, the account itself or a reserved address cannot be a new owner.')
+  // SafeWebAuthnSharedSigner would come back with the lost passkey's configuration: the module cannot configure it.
+  const bad = [...RESERVED, getAddress(safe), recoveryModule(registry), address('SafeWebAuthnSharedSigner', registry), ...guardians]
+  if (owners.some((o) => bad.some((b) => isAddressEqual(b, o)))) throw new GuardianError('BAD_OWNERS', 'A guardian, the passkey signer, the account itself or a reserved address cannot be a new owner.')
   return owners
 }
 
@@ -294,49 +319,62 @@ export function canFinalize(request: RecoveryRequest | null, now: bigint): boole
 
 // ---- the owner after recovery -------------------------------------------------------------------------------------------
 
-/** The text the recovery file signs to derive the recovery owner. Names the account, so each account gets its own key. */
-export function recoveryOwnerMessage(account: Address): string {
-  return `Mamoru recovery owner\nAccount: ${getAddress(account)}\nVersion: 1`
-}
-
 const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n
+const RECOVERY_OWNER_TAG = 'mamoru-recovery-owner-v1'
 
 /**
- * The EOA a recovery makes the owner, derived from the recovery file's key: keccak256 of its signature over
- * `recoveryOwnerMessage(account)`. ECDSA signing here is deterministic (RFC 6979), so the same file gives the same owner
- * on every chain and on every try, and the file is all the user needs during the wait. It is never the guardian (the
- * module forbids that) and is used once: to hand over to the new passkey (`handoverTx`).
+ * The EOA a recovery makes the owner, derived from the recovery file's private key and the account:
+ * `keccak256(tag ‖ fileKey ‖ account)`. No signature is involved, so no other site can get it signed out of the file,
+ * and no signing library changes it. The same file gives the same owner on every chain and every try; each account its
+ * own. It is never the guardian (the module forbids that) and is used once, to hand over to a new passkey (`handoverTxs`).
  */
-export async function deriveRecoveryOwner(file: LocalAccount, account: Address): Promise<LocalAccount> {
-  if (!file.signMessage) throw new Error('the recovery file cannot sign')
-  const sig = await file.signMessage({ message: recoveryOwnerMessage(account) })
-  const key = keccak256(concat([stringToHex('mamoru-recovery-owner-v1'), sig]))
+export function deriveRecoveryOwner(fileKey: Hex, account: Address): LocalAccount {
+  if (size(fileKey) !== 32) throw new Error('the recovery file key must be 32 bytes')
+  const key = keccak256(encodePacked(['string', 'bytes32', 'address'], [RECOVERY_OWNER_TAG, fileKey, getAddress(account)]))
   const k = BigInt(key)
-  if (k === 0n || k >= SECP256K1_N) throw new Error('derived key out of range; sign again')
+  if (k === 0n || k >= SECP256K1_N) throw new Error('derived key out of range')
   const owner = privateKeyToAccount(key)
-  if (isAddressEqual(owner.address, file.address)) throw new Error('derived owner equals the guardian')
+  if (isAddressEqual(owner.address, privateKeyToAccount(fileKey).address)) throw new Error('derived owner equals the guardian')
   return owner
 }
 
+// P-256 (secp256r1): y^2 = x^3 - 3x + b over p.
+const P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn
+const P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn
+const mod = (a: bigint) => ((a % P256_P) + P256_P) % P256_P
+
+/** A passkey public key that SafeWebAuthnSharedSigner can verify: a point on P-256 and a verifier set. */
+export function checkPasskey(p: WebAuthnSigner): void {
+  const onCurve = p.x > 0n && p.y > 0n && p.x < P256_P && p.y < P256_P && mod(p.y * p.y) === mod(p.x * p.x * p.x - 3n * p.x + P256_B)
+  if (!onCurve) throw new GuardianError('BAD_PASSKEY', 'The new passkey is not a P-256 public key.')
+  const precompile = p.verifiers >> 160n
+  const fallback = p.verifiers & ((1n << 160n) - 1n)
+  if (p.verifiers >> 176n !== 0n || (precompile === 0n && fallback === 0n)) throw new GuardianError('BAD_PASSKEY', 'The new passkey has no verifier.')
+}
+
 /**
- * After `finalizeRecovery` with `newOwners = [recoveryOwner]`: the Safe transaction the recovery owner signs to put the
- * new passkey in its place. MultiSend 1.4.1 (it allows the delegatecall `configure` needs): configure
- * SafeWebAuthnSharedSigner with the new passkey for this Safe, then `swapOwner(SENTINEL, recoveryOwner, sharedSigner)`.
- * The owners end as `[sharedSigner]`, threshold 1, the guardian still set: one signer and one recovery.
- * `nonce` is the Safe nonce after finalize (module transactions do not move it), so it can be signed before finalize.
+ * After `finalizeRecovery` with `newOwners = [recoveryOwner]`, two Safe transactions put the new passkey in its place,
+ * and the recovery owner leaves only once the passkey has signed:
+ * - `add` (the recovery owner signs, nonce `nonce`): MultiSend 1.4.1 (it allows the delegatecall `configure` needs)
+ *   configures SafeWebAuthnSharedSigner with the new passkey for this Safe, then `addOwnerWithThreshold(sharedSigner, 1)`.
+ *   Owners `[sharedSigner, recoveryOwner]`.
+ * - `remove` (the new passkey signs, nonce `nonce + 1`): `removeOwner(sharedSigner, recoveryOwner, 1)`. Owners
+ *   `[sharedSigner]`, the guardian still set: one signer and one recovery. If the passkey cannot sign, the recovery owner
+ *   is still there to try another one.
+ * Module transactions do not move the Safe nonce, so both can be signed when the request is made, and sent right after
+ * finalize: the recovery file is then not needed after the request.
  */
-export function handoverTx(safe: Address, recoveryOwner: Address, passkey: WebAuthnSigner, nonce: bigint, registry: Registry = baseRegistry): SafeTx {
-  if (passkey.x === 0n || passkey.y === 0n) throw new GuardianError('BAD_PASSKEY', 'The new passkey has no public key.')
+export function handoverTxs(safe: Address, recoveryOwner: Address, passkey: WebAuthnSigner, nonce: bigint, registry: Registry = baseRegistry): { add: SafeTx; remove: SafeTx } {
+  checkPasskey(passkey)
   const signer = address('SafeWebAuthnSharedSigner', registry)
+  const owner = getAddress(recoveryOwner)
+  if ([...RESERVED, getAddress(safe), signer, recoveryModule(registry)].some((b) => isAddressEqual(b, owner))) throw new GuardianError('BAD_OWNERS', 'This address cannot be the recovery owner.')
   const cfg = configureSharedSigner(passkey.x, passkey.y, passkey.verifiers, registry)
-  const swap = { to: getAddress(safe), data: encodeFunctionData({ abi: safeAbi, functionName: 'swapOwner', args: [SENTINEL, getAddress(recoveryOwner), signer] }), operation: OPERATION_CALL }
-  const packed = concat([cfg, swap].map((c) => encodePacked(['uint8', 'address', 'uint256', 'uint256', 'bytes'], [c.operation, c.to, 0n, BigInt(size(c.data)), c.data])))
+  const addOwner = { to: getAddress(safe), data: encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [signer, 1n] }), operation: OPERATION_CALL }
+  const packed = concat([cfg, addOwner].map((c) => encodePacked(['uint8', 'address', 'uint256', 'uint256', 'bytes'], [c.operation, c.to, 0n, BigInt(size(c.data)), c.data])))
   return {
-    to: address('MultiSend_141', registry),
-    value: 0n,
-    data: encodeFunctionData({ abi: multiSendCallOnlyAbi, functionName: 'multiSend', args: [packed] }),
-    operation: OPERATION_DELEGATECALL,
-    nonce,
+    add: { to: address('MultiSend_141', registry), value: 0n, data: encodeFunctionData({ abi: multiSendCallOnlyAbi, functionName: 'multiSend', args: [packed] }), operation: OPERATION_DELEGATECALL, nonce },
+    remove: { to: getAddress(safe), value: 0n, data: encodeFunctionData({ abi: safeAbi, functionName: 'removeOwner', args: [signer, owner, 1n] }), operation: OPERATION_CALL, nonce: nonce + 1n },
   }
 }
 
