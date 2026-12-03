@@ -1,0 +1,79 @@
+// Merge the open pull requests that need no coordinator (lib/automerge.ts, otto/mamoru#506).
+// Usage: bun scripts/release/automerge.ts            dry run: prints each open pull request and why it waits
+//        bun scripts/release/automerge.ts --apply    claims the lease as timer-automerge only when it is free, merges
+//                                                     the eligible ones with merge-pr.sh one by one, then releases it
+import { join } from 'node:path'
+import { blockers, type Pr } from './lib/automerge.ts'
+
+const repo = 'ottodevs/mamoru'
+const owner = 'ottodevs'
+const as = 'timer-automerge'
+const root = join(import.meta.dir, '../..')
+const apply = process.argv.includes('--apply')
+
+function gh(args: string[]): string {
+  const r = Bun.spawnSync(['gh', ...args], { stdout: 'pipe', stderr: 'pipe' })
+  if (r.exitCode !== 0) throw new Error(`gh ${args.slice(0, 3).join(' ')} failed (exit ${r.exitCode}): ${r.stderr.toString().trim()}`)
+  return r.stdout.toString()
+}
+
+type Raw = {
+  number: number
+  title: string
+  isDraft: boolean
+  baseRefName: string
+  headRefOid: string
+  body: string
+  labels: { name: string }[]
+  files: { path: string }[] | null
+}
+const fields = 'number,title,isDraft,baseRefName,headRefOid,body,labels,files'
+const raw = JSON.parse(gh(['pr', 'list', '-R', repo, '--state', 'open', '--base', 'main', '--limit', '100', '--json', fields])) as Raw[]
+
+// Comments with their author come from the REST API: `gh pr list` does not give the login of each one reliably.
+function comments(n: number) {
+  const list = JSON.parse(gh(['api', '--paginate', '--slurp', `repos/${repo}/issues/${n}/comments?per_page=100`])) as { user: { login: string }; body: string }[][]
+  return list.flat().map((c) => ({ author: c.user.login, body: c.body }))
+}
+// The files field stops at 100; a larger pull request is read in full.
+function files(r: Raw): string[] {
+  if (r.files && r.files.length < 100) return r.files.map((f) => f.path)
+  return gh(['pr', 'diff', String(r.number), '-R', repo, '--name-only']).split('\n').filter(Boolean)
+}
+
+const prs: Pr[] = raw
+  .sort((a, b) => a.number - b.number)
+  .map((r) => ({ ...r, labels: r.labels.map((l) => l.name), files: files(r), comments: comments(r.number) }))
+const eligible = prs.filter((p) => blockers(p, owner).length === 0)
+
+for (const p of prs) {
+  const why = blockers(p, owner)
+  console.log(`#${p.number} ${why.length === 0 ? 'ELIGIBLE' : 'waits'}  ${p.title.slice(0, 90)}`)
+  for (const w of why) console.log(`    ${w}`)
+}
+console.log(`\n${eligible.length} of ${prs.length} open pull requests can merge without a coordinator${apply ? '' : ' (dry run)'}`)
+if (!apply || eligible.length === 0) process.exit(0)
+
+const run = (cmd: string[], env: Record<string, string> = {}) =>
+  Bun.spawnSync(cmd, { cwd: root, stdout: 'inherit', stderr: 'inherit', env: { ...process.env, ...env } }).exitCode
+const status = Bun.spawnSync(['bun', 'scripts/release/coord.ts', 'status'], { cwd: root, stdout: 'pipe' }).stdout.toString().trim()
+if (status !== 'free') {
+  console.log(`lease not free (${status}); nothing merged. A coordinator holding it can run this with --apply as itself.`)
+  process.exit(0)
+}
+const note = `automerge: ${eligible.map((p) => `#${p.number}`).join(' ')}`
+if (run(['bun', 'scripts/release/coord.ts', 'claim', '--as', as, '--note', note]) !== 0) process.exit(1)
+let failed = 0
+try {
+  for (const p of eligible) {
+    console.log(`\n== merging #${p.number}`)
+    if (run(['scripts/merge-pr.sh', String(p.number)], { MAMORU_COORD_AS: as }) !== 0) {
+      failed++
+      continue
+    }
+    gh(['pr', 'comment', String(p.number), '-R', repo, '--body', 'Merged by `scripts/release/automerge.ts`: APTO on its head, deploy notes "None", no file that needs a coordinator (otto/mamoru#506).'])
+  }
+} finally {
+  run(['bun', 'scripts/release/coord.ts', 'release', '--as', as])
+}
+process.exit(failed === 0 ? 0 : 1)

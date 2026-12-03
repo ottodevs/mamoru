@@ -168,6 +168,20 @@ and each broke e2e nobody ran. Two things keep that from happening again:
   `MAMORU_E2E_WAIVED="<pr>: <why>"` merges that one pull request anyway and posts the reason on it first; a smoke
   script that already fails on main is a reason, a slow run is not.
 
+### Automerge (since 3 Dec 2026, otto/mamoru#506)
+
+In November the p90 wait between the last APTO and the merge was 20 h: a reviewed pull request waited for a session
+holding the lease. `bun run automerge` lists the open pull requests and why each one waits; with `--apply` it claims
+the lease as `timer-automerge` only when it is free, merges the eligible ones through `scripts/merge-pr.sh` (rebase,
+overlap check, signatures, e2e rule, CI) and releases it.
+
+Eligible: base `main`, not a draft, no `WIP` title, no `hold` label, the latest `bun run review:pr` verdict posted by
+the repository owner is APTO on the current head, the deploy notes say exactly `None`, and no file it changes needs a
+coordinator: D1 migrations, the operator, contracts, the funds, signing and policy packages, the app UI (consent of
+Ot and Rowan), release tooling, CI, `AGENTS.md`, manifests and Worker configuration. The list lives in
+`scripts/release/lib/automerge.ts`; widening it is a decision recorded on #83. A `hold` label keeps any pull request
+out. Releases to beta and production are unchanged.
+
 ## Repository settings
 
 Applied by the coordinator; the rules above assume them.

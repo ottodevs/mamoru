@@ -24,7 +24,8 @@
     "deploy:prod": "bun scripts/release/deploy-prod.ts",
     "coord": "bun scripts/release/coord.ts",
     "operator:deploy": "bun scripts/release/operator-deploy.ts",
-    "review:pr": "bun scripts/release/review-pr.ts"
+    "review:pr": "bun scripts/release/review-pr.ts",
+    "automerge": "bun scripts/release/automerge.ts"
   },
   "devDependencies": {
     "@types/bun": "1.3.13",
