@@ -2,13 +2,13 @@
 // Usage: bun run queue                          the queue in merge order, and why each pull request waits
 //        bun run queue --apply                  claims the lease as timer-automerge-<run> only when it is free, merges the
 //                                               T1 pull requests from the front of the queue with merge-pr.sh, releases it
-//        bun run queue close --reason "…"       nothing merges on its own and the release train stops
+//        bun run queue close --reason "…"       nothing merges on its own
 //        bun run queue open                     opens it again
 // Reorder with labels on GitHub: hotfix > p0 > p1 > p2 (none) > p3. Labels order; they never let anything through.
 import { join } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { blockers, diffPaths, latestVerdict, type Pr } from './lib/automerge.ts'
-import { capLeft, closedFromVariables, DAILY_CAP, order, priorityOf, takeable, TREE_CLOSED_VAR } from './lib/queue.ts'
+import { capLeft, closedFromApi, DAILY_CAP, order, priorityOf, takeable, TREE_CLOSED_VAR } from './lib/queue.ts'
 import { tierOfAll } from './lib/risk-tier.ts'
 
 const repo = 'ottodevs/mamoru'
@@ -50,8 +50,14 @@ if (sub === 'close' || sub === 'open') {
   console.log(note)
   process.exit(0)
 }
-// The list of variables, not a lookup of one: a failed read (no access, network) throws instead of reading as "open".
-const readClosed = () => closedFromVariables(JSON.parse(gh(['variable', 'list', '-R', repo, '--json', 'name,value'])) as { name: string; value: string }[])
+// lib/queue.ts closedFromApi: only a 404 on the variable, after the variables endpoint answered, reads as open.
+function readClosed() {
+  const call = (path: string) => {
+    const r = Bun.spawnSync(['gh', 'api', path], { stdout: 'pipe', stderr: 'pipe' })
+    return { ok: r.exitCode === 0, stdout: r.stdout.toString(), stderr: r.stderr.toString() }
+  }
+  return closedFromApi(call(`repos/${repo}/actions/variables?per_page=1`), call(`repos/${repo}/actions/variables/${TREE_CLOSED_VAR}`))
+}
 const closed = readClosed()
 
 const raw = JSON.parse(gh(['pr', 'list', '-R', repo, '--state', 'open', '--base', 'main', '--limit', '100', '--json', fields])) as Raw[]
@@ -112,7 +118,8 @@ console.log(`\nwaiting for an APTO on their head: ${unreviewed.map((p) => `#${p.
 console.log(`${eligible.length} of ${queue.length} queued pull requests can merge without a coordinator${apply ? '' : ' (dry run)'}`)
 if (!apply || eligible.length === 0) process.exit(0)
 
-// The daily cap counts the automatic merges on GitHub (label \`automerged\`), so every machine and session shares it.
+// The daily cap counts the automatic merges on GitHub (label `automerged`, put on before each merge), so every machine
+// and session shares it.
 const AUTOMERGED = 'automerged'
 const since = new Date(Date.now() - 24 * 3_600_000).toISOString().slice(0, 19)
 const done = (JSON.parse(gh(['pr', 'list', '-R', repo, '--state', 'merged', '--label', AUTOMERGED, '--search', `merged:>=${since}Z`, '--limit', '100', '--json', 'mergedAt'])) as { mergedAt: string }[]).map((p) => p.mergedAt)
@@ -142,15 +149,18 @@ try {
       console.log(`#${p.number} no longer eligible: ${why.join('; ')}`)
       continue
     }
+    // Counted before the merge, so a merge whose label step would fail is never left uncounted: on a failed merge the
+    // label comes off again, and if that fails too it over-counts, which is the safe side.
+    gh(['label', 'create', AUTOMERGED, '-R', repo, '--force', '--color', 'BFD4F2', '--description', 'Merged by the merge queue without a coordinator'])
+    gh(['pr', 'edit', String(p.number), '-R', repo, '--add-label', AUTOMERGED])
     // merge-pr.sh refuses when the branch moved after this check (MAMORU_EXPECT_HEAD).
     if (// --keep-branch: should the author push after the last check, main gets the reviewed commit and the newer one stays
     // on its branch, open, instead of going with a deleted branch.
     run(['scripts/merge-pr.sh', String(p.number), '--keep-branch'], { MAMORU_COORD_AS: as, MAMORU_EXPECT_HEAD: now.headRefOid, MAMORU_PREPUSH_CHECK: '1' }) !== 0) {
       failed++
+      Bun.spawnSync(['gh', 'pr', 'edit', String(p.number), '-R', repo, '--remove-label', AUTOMERGED])
       continue
     }
-    gh(['label', 'create', AUTOMERGED, '-R', repo, '--force', '--color', 'BFD4F2', '--description', 'Merged by the merge queue without a coordinator'])
-    gh(['pr', 'edit', String(p.number), '-R', repo, '--add-label', AUTOMERGED])
     gh(['pr', 'comment', String(p.number), '-R', repo, '--body', `Merged by the merge queue (\`bun run queue\`): APTO on its head, deploy notes "None", every file T${tierOfAll(now.files)} or lower (otto/mamoru#514).`])
   }
 } finally {
