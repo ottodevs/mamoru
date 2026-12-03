@@ -6,7 +6,7 @@ import { encodeAbiParameters, encodeEventTopics, numberToHex, toEventSelector, z
 import { positionEventsAbi } from '@mamoru/projector'
 import { ReasonError } from '@mamoru/domain'
 import { baseRegistry, address } from '@mamoru/registry'
-import { MINT_READ_MAX_IDS, NPM_NONEXISTENT_TOKEN, nonexistentTokenAt, provenNonexistent, readMintBlocks, readPositionHistoryFrom, type HistoryCursor } from '../src/index.ts'
+import { laneEscapeBlocks, restoreHistoryCursor, storeHistoryCursor, MINT_READ_MAX_IDS, NPM_NONEXISTENT_TOKEN, nonexistentTokenAt, provenNonexistent, readMintBlocks, readPositionHistoryFrom, type HistoryCursor } from '../src/index.ts'
 
 const NPM = address('NonfungiblePositionManager', baseRegistry)
 const TRANSFER = toEventSelector('Transfer(address,address,uint256)')
@@ -24,7 +24,7 @@ function chain(o: { logs?: Raw[]; mints?: { tokenId: bigint; block: bigint; to?:
   const calls = { getLogs: 0, getBlock: 0, finalized: 0 }
   const reads = new Map<bigint, number>()
   const forks = new Map<bigint, number>()
-  const hashOf = (n: bigint, forked = false) => `0x${forked ? 'f' : 'a'}${n.toString(16)}` as Hex
+  const hashOf = (n: bigint, forked = false) => `0x${forked ? 'f' : 'a'}${n.toString(16).padStart(63, '0')}` as Hex
   const client = {
     async getBlock({ blockNumber, blockTag }: any) {
       calls.getBlock++
@@ -202,6 +202,38 @@ describe('history at or below the finalized block in wide reads (otto/mamoru#461
     const { events } = await readPositionHistoryFrom(c.client, cursor, [1n, 2n], ORIGIN, HEAD, SAFE, c.hashOf(SAFE), baseRegistry, STEP, undefined, 5_000_000n)
     expect(c.ranges[before]).toEqual([ORIGIN + 5_000_000n, ORIGIN + 9_999_999n])
     expect(events.map(key)).toEqual((await backfill()).events)
+  })
+
+  // otto/mamoru#486 r6: each finished slice of a backfill is kept in the stored cursor, so a restart loses at most one.
+  test('a backfill stopped mid-way is stored with its read slices and a restart goes on from them', async () => {
+    const c = chain({ logs: LOGS, finalized: FINALIZED })
+    const cursor = held(c)
+    const request = c.client.request.bind(c.client)
+    let n = 0
+    ;(c.client as any).request = async (args: any) => {
+      if (++n === 2) throw new Error('history_queued')
+      return request(args)
+    }
+    await expect(readPositionHistoryFrom(c.client, cursor, [1n, 2n], ORIGIN, HEAD, SAFE, c.hashOf(SAFE), baseRegistry, STEP, undefined, 5_000_000n)).rejects.toThrow('history_queued')
+    // The operator's save, through JSON, and a restart.
+    const stored = JSON.parse(JSON.stringify(storeHistoryCursor(cursor)))
+    expect(stored.backfill.through).toBe(String(ORIGIN + 4_999_999n))
+    const back = restoreHistoryCursor(stored)!
+    expect(back.backfill?.through).toBe(ORIGIN + 4_999_999n)
+    ;(c.client as any).request = request
+    const before = c.ranges.length
+    const { events } = await readPositionHistoryFrom(c.client, back, [1n, 2n], ORIGIN, HEAD, SAFE, c.hashOf(SAFE), baseRegistry, STEP, undefined, 5_000_000n)
+    expect(c.ranges[before]).toEqual([ORIGIN + 5_000_000n, ORIGIN + 9_999_999n])
+    expect(events.map(key)).toEqual((await backfill()).events)
+    // A damaged backfill is dropped alone: the cursor stays.
+    const bad = restoreHistoryCursor({ ...stored, backfill: { ...stored.backfill, hash: 'nope' } })!
+    expect(bad.backfill).toBeNull()
+    expect(bad.through).toBe(THROUGH)
+  })
+
+  test("laneEscapeBlocks reads the proxy's keyed escape width", () => {
+    expect(laneEscapeBlocks('eth_getLogs: history range 1 to 2 queued until the throttled keyed providers have read it (keyed pages of 30000 blocks a request) (read to 0)')).toBe(30_000n)
+    expect(laneEscapeBlocks('queued until HyperSync has read it')).toBeNull()
   })
 
   test('no finalized block: catchUpBlocks slices, as before', async () => {

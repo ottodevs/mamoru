@@ -1,10 +1,7 @@
 // otto/mamoru#461 (step 1): on the proxy's history lane (`?lane=history`), a wide finalized range HyperSync cannot serve
 // now is refused as queued, never paged through the keyed providers; every other request, and a narrow history range,
 // is served as before.
-import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { describe, expect, test } from 'bun:test'
 import { createPublicClient, http } from 'viem'
 import { MinuteLimiter, type HyperSyncConfig } from '../src/hypersync.ts'
 import { HISTORY_ABOVE_FINALIZED, HISTORY_ABOVE_FINALIZED_CODE, HISTORY_QUEUED, HISTORY_QUEUED_CODE, historyLaneUrl, historyQueued, startRpcProxy } from '../src/rpc-proxy.ts'
@@ -48,10 +45,9 @@ function world(o: { hyperUp?: boolean; page?: number; maxPages?: number; stuckTo
   return { fetch, hypersync, pages, hsBodies }
 }
 
-function proxyOf(w: ReturnType<typeof world>, o: { hypersync?: HyperSyncConfig | null; stuckAttempts?: number; pagesPerHour?: number; stateFile?: string } = {}) {
+function proxyOf(w: ReturnType<typeof world>, o: { hypersync?: HyperSyncConfig | null; stuckAttempts?: number; pagesPerHour?: number } = {}) {
   return startRpcProxy(UPSTREAM, {
     chainId: 8453,
-    ...(o.stateFile ? { historyStateFile: o.stateFile } : {}),
     ...(o.stuckAttempts !== undefined ? { historyStuckAttempts: o.stuckAttempts } : {}),
     ...(o.pagesPerHour !== undefined ? { historyKeyedPagesPerHour: o.pagesPerHour } : {}),
     fetch: w.fetch,
@@ -63,16 +59,6 @@ function proxyOf(w: ReturnType<typeof world>, o: { hypersync?: HyperSyncConfig |
     hypersyncSpotBlocks: 10,
     finalizedWaitMs: 100,
   })
-}
-
-const dirs: string[] = []
-afterEach(() => {
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
-})
-const stateDir = () => {
-  const d = mkdtempSync(join(tmpdir(), 'mamoru-lane-'))
-  dirs.push(d)
-  return d
 }
 
 async function getLogs(url: string, from: number, to: number, topic = TOPIC) {
@@ -189,7 +175,12 @@ describe('the history lane (otto/mamoru#461 step 1)', () => {
     try {
       const url = historyLaneUrl(`${proxy.url}c/engine`)
       // 1st: no progress, no keyed page. 2nd: stuck, 4 keyed pages. 3rd: the 2 left this hour. 4th: none left.
-      for (let i = 0; i < 4; i++) expect(historyQueued((await getLogs(url, 1_000, 8_999)).error)).toBe(true)
+      for (let i = 0; i < 4; i++) {
+        const q = await getLogs(url, 1_000, 8_999)
+        expect(historyQueued(q.error)).toBe(true)
+        // Stuck: it says how wide a range its keyed escape reads whole in one request (3 pages and the check).
+        if (i > 0) expect(q.error?.message).toContain('keyed pages of 3000 blocks a request')
+      }
       expect(w.pages.map((x) => [x.from, x.to])).toEqual([
         [1_000, 1_999],
         [2_000, 2_999],
@@ -337,69 +328,6 @@ describe('the history lane (otto/mamoru#461 step 1)', () => {
       proxy.stop()
     }
   }, 30_000)
-
-  // otto/mamoru#486 final pass: a range in progress survives a restart of the proxy.
-  test('progress survives a proxy restart and the range completes from where it stood', async () => {
-    const file = join(stateDir(), 'history-lane.json')
-    const w = world({ hyperUp: true, page: 4_500, maxPages: 1 })
-    const first = proxyOf(w, { stateFile: file })
-    try {
-      expect(historyQueued((await getLogs(historyLaneUrl(`${first.url}c/engine`), 0, 8_999)).error)).toBe(true)
-    } finally {
-      first.stop()
-    }
-    const saved = JSON.parse(readFileSync(file, 'utf8'))
-    expect(saved.entries.map((e: any) => e.next)).toEqual([hex(4_500)])
-    const again = proxyOf(w, { stateFile: file })
-    try {
-      const r = await getLogs(historyLaneUrl(`${again.url}c/engine`), 0, 8_999)
-      expect((r.result ?? []).map((l: any) => Number(l.blockNumber))).toEqual([1_000, 3_000, 8_500])
-      // Resumed at 4,500: block 0 was not read again.
-      expect(w.hsBodies.map((b) => b.from_block)).toEqual([0, 4_500])
-    } finally {
-      again.stop()
-    }
-    // Done: nothing left to resume.
-    expect(JSON.parse(readFileSync(file, 'utf8')).entries).toEqual([])
-  })
-
-  test('a corrupt, foreign or stale progress file is dropped and the range is read from its start', async () => {
-    const make = (mutate: (j: any) => unknown) => {
-      const file = join(stateDir(), 'history-lane.json')
-      const j = { version: 1, chainId: 8453, keyedPagesAt: [], entries: [{ key: `${JSON.stringify({ address: [ADDR], topics: [[TOPIC]] })}|0`, from: '0x0', next: hex(4_500), nextHash: blockHash(4_499), logs: [rpcLog(1_000), rpcLog(3_000)], stalls: 0, movedAt: 0, hyperOff: false, stuck: false }] }
-      const out = mutate(j)
-      writeFileSync(file, typeof out === 'string' ? out : JSON.stringify(j))
-      return file
-    }
-    const cases: [string, (j: any) => unknown][] = [
-      ['corrupt', () => '{ not json'],
-      ['another chain', (j) => (j.chainId = 1)],
-      ['a log outside its range', (j) => j.entries[0].logs.push(rpcLog(8_500))],
-      // The block it was read up to has another hash now: stale.
-      ['stale', (j) => (j.entries[0].nextHash = `0x${'99'.repeat(32)}`)],
-    ]
-    for (const [, mutate] of cases) {
-      const w = world({ hyperUp: true })
-      const proxy = proxyOf(w, { stateFile: make(mutate) })
-      try {
-        const r = await getLogs(historyLaneUrl(`${proxy.url}c/engine`), 0, 8_999)
-        expect((r.result ?? []).map((l: any) => Number(l.blockNumber))).toEqual([1_000, 3_000, 8_500])
-        expect(w.hsBodies.map((b) => b.from_block)).toEqual([0])
-      } finally {
-        proxy.stop()
-      }
-    }
-    // A sound file is resumed from: the same entry unchanged.
-    const w = world({ hyperUp: true })
-    const proxy = proxyOf(w, { stateFile: make(() => undefined) })
-    try {
-      const r = await getLogs(historyLaneUrl(`${proxy.url}c/engine`), 0, 8_999)
-      expect((r.result ?? []).map((l: any) => Number(l.blockNumber))).toEqual([1_000, 3_000, 8_500])
-      expect(w.hsBodies.map((b) => b.from_block)).toEqual([4_500])
-    } finally {
-      proxy.stop()
-    }
-  })
 
   test('historyLaneUrl keeps the component path', () => {
     expect(historyLaneUrl('http://127.0.0.1:4000/c/engine')).toBe('http://127.0.0.1:4000/c/engine?lane=history')

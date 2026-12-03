@@ -135,6 +135,8 @@ export type ObserveInput = {
    * engine), folded before the cursor's history: the principal an NFT minted before the activation still owes.
    */
   historyPrefix?: readonly ChainPositionEvent[]
+  /** otto/mamoru#486 r6: what a deferred history read was refused with (the proxy's words), for the caller's slice size. */
+  onHistoryDeferred?: (detail: string) => void
   intents: Observation['intents']
   slot: Observation['slot']
   twapWindowSeconds: number
@@ -365,6 +367,7 @@ export async function observe(client: PublicClient, input: ObserveInput): Promis
     logs(read).catch((e: unknown) => {
       if (!input.historyDeferrable || !(e instanceof ReasonError) || e.code !== 'OBS_RPC_UNAVAILABLE') throw e
       deferred = true
+      input.onHistoryDeferred?.(e.detail ?? e.message)
       return null
     })
   const cursorRead = input.historyCursor
@@ -710,30 +713,46 @@ export const MINT_READ_MAX_IDS = 100
  * minted after it here: an answer can leave a log out. Only `nonexistentTokenAt`, agreed by independent providers at
  * `throughHash`, proves that (otto/mamoru#486 review). A failed log read throws.
  */
-export async function readMintBlocks(client: PublicClient, tokenIds: readonly bigint[], registry: Registry = baseRegistry): Promise<{ minted: Map<string, bigint>; through: bigint; throughHash: Hex }> {
-  const fin = await client.getBlock({ blockTag: 'finalized' })
+export async function readMintBlocks(
+  client: PublicClient,
+  tokenIds: readonly bigint[],
+  registry: Registry = baseRegistry,
+  /** otto/mamoru#486 r6: only [from, to] (at or below the finalized block), for a scan in slices; absent: [0, finalized]. */
+  range?: { from: bigint; to: bigint },
+): Promise<{ minted: Map<string, bigint>; through: bigint; throughHash: Hex }> {
+  const fin = range ? await client.getBlock({ blockNumber: range.to }) : await client.getBlock({ blockTag: 'finalized' })
   const final = fin.number
   if (final === null || final === undefined || !fin.hash) throw new ReasonError('OBS_RPC_UNAVAILABLE', 'no finalized block to read mint blocks to')
+  const start = range ? range.from : 0n
   const minted = new Map<string, bigint>()
   const npm = address('NonfungiblePositionManager', registry).toLowerCase()
   for (let i = 0; i < tokenIds.length; i += MINT_READ_MAX_IDS) {
     const ids = tokenIds.slice(i, i + MINT_READ_MAX_IDS)
     const raw = (await client.request({
       method: 'eth_getLogs',
-      params: [{ address: address('NonfungiblePositionManager', registry), topics: [NFT_TRANSFER_TOPIC, ZERO_TOPIC, null, ids.map((id) => numberToHex(id, { size: 32 }))], fromBlock: '0x0', toBlock: numberToHex(final) }],
+      params: [{ address: address('NonfungiblePositionManager', registry), topics: [NFT_TRANSFER_TOPIC, ZERO_TOPIC, null, ids.map((id) => numberToHex(id, { size: 32 }))], fromBlock: numberToHex(start), toBlock: numberToHex(final) }],
     } as never)) as { address?: string; topics?: Hex[]; blockNumber?: Hex | null; removed?: boolean }[]
     for (const l of raw) {
       // Only a mint of the position manager, at or below the block asked for.
       if (l.removed || !l.blockNumber || l.address?.toLowerCase() !== npm || l.topics?.length !== 4 || l.topics[0]?.toLowerCase() !== NFT_TRANSFER_TOPIC || BigInt(l.topics[1]!) !== 0n) continue
       const id = BigInt(l.topics[3]!).toString()
       const block = BigInt(l.blockNumber)
-      if (block > final) continue
+      if (block > final || block < start) continue
       // A tokenId is minted once; the earliest is kept should a source answer twice.
       const had = minted.get(id)
       if (had === undefined || block < had) minted.set(id, block)
     }
   }
   return { minted, through: final, throughHash: fin.hash }
+}
+
+/**
+ * otto/mamoru#486 r6: the widest range the proxy's history lane says its throttled keyed providers read whole in one
+ * request (its HISTORY_QUEUED words), or null when it says none: a caller that hears it asks for slices no wider.
+ */
+export function laneEscapeBlocks(text: string | undefined): bigint | null {
+  const m = /keyed pages of (\d+) blocks a request/.exec(text ?? '')
+  return m ? BigInt(m[1]!) : null
 }
 
 /**
@@ -810,17 +829,30 @@ export type StoredHistoryCursor = {
   through: string
   hash: Hex | null
   ids: string[]
-  events: { kind: 'decrease' | 'collect'; tokenId: string; amount0: string; amount1: string; logIndex: number; blockNumber: string; txHash: Hex }[]
+  events: StoredEvent[]
+  /**
+   * otto/mamoru#486 r6: a backfill under way, kept once at least one of its slices is read (`hash` of its last block):
+   * a restart goes on from there. Its last block's hash is checked again before it is used (readPositionHistoryFrom).
+   */
+  backfill?: { ids: string[]; through: string; hash: Hex; events: StoredEvent[] }
+}
+type StoredEvent = { kind: 'decrease' | 'collect'; tokenId: string; amount0: string; amount1: string; logIndex: number; blockNumber: string; txHash: Hex }
+const storeEvent = (e: ChainPositionEvent): StoredEvent => ({ kind: e.kind, tokenId: e.tokenId.toString(), amount0: e.amount0.toString(), amount1: e.amount1.toString(), logIndex: e.logIndex, blockNumber: e.blockNumber.toString(), txHash: e.txHash })
+const restoreEvent = (e: StoredEvent): ChainPositionEvent => {
+  if ((e.kind !== 'decrease' && e.kind !== 'collect') || !Number.isInteger(e.logIndex) || !/^0x[0-9a-fA-F]{64}$/.test(e.txHash)) throw new Error('bad event')
+  return { kind: e.kind, tokenId: BigInt(e.tokenId), amount0: BigInt(e.amount0), amount1: BigInt(e.amount1), logIndex: e.logIndex, blockNumber: BigInt(e.blockNumber), txHash: e.txHash }
 }
 
-/** otto/mamoru#389: the cursor as the operator saves it. A backfill under way is left out: it is read again. */
+/** otto/mamoru#389: the cursor as the operator saves it, with a backfill under way once a slice of it is read (#486 r6). */
 export function storeHistoryCursor(c: HistoryCursor): StoredHistoryCursor {
+  const b = c.backfill
   return {
     fromBlock: c.fromBlock.toString(),
     through: c.through.toString(),
     hash: c.hash,
     ids: [...c.ids],
-    events: c.events.map((e) => ({ kind: e.kind, tokenId: e.tokenId.toString(), amount0: e.amount0.toString(), amount1: e.amount1.toString(), logIndex: e.logIndex, blockNumber: e.blockNumber.toString(), txHash: e.txHash })),
+    events: c.events.map(storeEvent),
+    ...(b && b.hash ? { backfill: { ids: [...b.ids], through: b.through.toString(), hash: b.hash, events: b.events.map(storeEvent) } } : {}),
   }
 }
 
@@ -833,14 +865,23 @@ export function restoreHistoryCursor(s: unknown): HistoryCursor | null {
   try {
     const c = s as StoredHistoryCursor
     if (!c || !Array.isArray(c.ids) || !Array.isArray(c.events) || (c.hash !== null && !/^0x[0-9a-fA-F]+$/.test(c.hash))) return null
-    const events: ChainPositionEvent[] = c.events.map((e) => {
-      if ((e.kind !== 'decrease' && e.kind !== 'collect') || !Number.isInteger(e.logIndex) || !/^0x[0-9a-fA-F]{64}$/.test(e.txHash)) throw new Error('bad event')
-      return { kind: e.kind, tokenId: BigInt(e.tokenId), amount0: BigInt(e.amount0), amount1: BigInt(e.amount1), logIndex: e.logIndex, blockNumber: BigInt(e.blockNumber), txHash: e.txHash }
-    })
+    const events: ChainPositionEvent[] = c.events.map(restoreEvent)
     const through = BigInt(c.through)
     if (c.hash === null && through >= 0n) return null
     if (events.some((e) => e.blockNumber > through)) return null
-    return { fromBlock: BigInt(c.fromBlock), through, hash: c.hash, ids: new Set(c.ids.map((x) => BigInt(x).toString())), events, backfill: null }
+    // A damaged backfill is dropped alone: it is read again, the cursor stays.
+    let backfill: HistoryCursor['backfill'] = null
+    try {
+      const b = c.backfill
+      if (b && Array.isArray(b.ids) && Array.isArray(b.events) && /^0x[0-9a-fA-F]{64}$/.test(b.hash)) {
+        const bt = BigInt(b.through)
+        const bev = b.events.map(restoreEvent)
+        if (bt <= through && !bev.some((e) => e.blockNumber > bt)) backfill = { ids: new Set(b.ids.map((x) => BigInt(x).toString())), through: bt, hash: b.hash, events: bev }
+      }
+    } catch {
+      backfill = null
+    }
+    return { fromBlock: BigInt(c.fromBlock), through, hash: c.hash, ids: new Set(c.ids.map((x) => BigInt(x).toString())), events, backfill }
   } catch {
     return null
   }

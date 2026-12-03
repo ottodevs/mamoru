@@ -236,6 +236,10 @@ export type AccountState = {
    * otto/mamoru#486 final pass: each position minted before the activation, its history from the mint to the block before
    * `historyFromBlock` (EngineConfig.preHistory), read once. Only valid for that `historyFromBlock` (`through`).
    */
+  /** otto/mamoru#486 r6: the mint-block scan under way (EngineConfig.mintScan): its ids, read from block 0 up to `through`. */
+  mintScan?: { ids: string[]; through: string }
+  /** otto/mamoru#486 r6: the pre-activation history scan under way (EngineConfig.preScan). */
+  preScan?: { ids: string[]; from: string; through: string; hash: string; events: { kind: string; tokenId: string; amount0: string; amount1: string; logIndex: number; blockNumber: string; txHash: string }[] }
   preHistory?: Record<string, { from: string; through: string; events: { kind: string; tokenId: string; amount0: string; amount1: string; logIndex: number; blockNumber: string; txHash: string }[] }>
   /**
    * otto/mamoru#184: the account's admitted positions at its last decided review, for the other accounts' depth

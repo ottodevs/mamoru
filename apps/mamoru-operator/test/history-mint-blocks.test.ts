@@ -10,7 +10,7 @@ import { POLICIES, grantKey, instantiateGrant } from '@mamoru/policy'
 import { permissionIdOf, toSmartSession } from '@mamoru/account/sessions'
 import { address, baseRegistry } from '@mamoru/registry'
 import { provenNonexistent, type HistoryCursor } from '@mamoru/rpc'
-import { Engine, type EngineSession, type PreHistory } from '@mamoru/scenarios/driver/engine.ts'
+import { Engine, HistoryPendingError, type EngineSession, type MintScan, type PreHistory, type PreScan } from '@mamoru/scenarios/driver/engine.ts'
 import { FakeChain } from '../../../packages/rpc/test/fake-chain.ts'
 import { historyLaneUrl, startRpcProxy } from '../src/rpc-proxy.ts'
 import { MinuteLimiter } from '../src/hypersync.ts'
@@ -57,12 +57,12 @@ function view(): FakeChain {
   return c
 }
 
-type Hooked = { minted: Map<string, bigint>[]; pre: [string, PreHistory][] }
+type Hooked = { minted: Map<string, bigint>[]; pre: [string, PreHistory][]; mintScans: (MintScan | null)[]; preScans: (PreScan | null)[] }
 const engine = (
   rpcUrl: string,
-  o: { ids: bigint[]; lean?: boolean; mintedAt?: Record<string, string>; historyRpcUrl?: string; proveNonexistent?: (ids: readonly bigint[], hash: Hex) => Promise<string[]>; origin?: bigint; historyCursor?: HistoryCursor; preHistory?: ReadonlyMap<string, PreHistory> } & Partial<Hooked>,
+  o: { ids: bigint[]; lean?: boolean; mintedAt?: Record<string, string>; historyRpcUrl?: string; proveNonexistent?: (ids: readonly bigint[], hash: Hex) => Promise<string[]>; origin?: bigint; historyCursor?: HistoryCursor; preHistory?: ReadonlyMap<string, PreHistory>; mintScanBlocks?: bigint; laneBlocks?: bigint; mintScan?: MintScan; preScan?: PreScan } & Partial<Hooked>,
 ) => {
-  const hooked: Hooked = { minted: [], pre: [] }
+  const hooked: Hooked = { minted: [], pre: [], mintScans: [], preScans: [] }
   const e = new Engine(
     {
       mode: 'live',
@@ -78,11 +78,14 @@ const engine = (
       historyFromBlock: o.origin ?? ORIGIN,
       ...(o.historyCursor ? { historyCursor: o.historyCursor } : {}),
       ...(o.preHistory ? { preHistory: o.preHistory } : {}),
+      ...(o.mintScanBlocks ? { mintScanBlocks: o.mintScanBlocks } : {}),
+      ...(o.mintScan ? { mintScan: o.mintScan } : {}),
+      ...(o.preScan ? { preScan: o.preScan } : {}),
       sessions: sessions(),
       catchUpBlocks: 40_000n,
-      ...(o.lean ? { historyLean: () => true, mintedAt: o.mintedAt ?? {}, mintLookup: true, historyFinalizedStep: 0n, ...(o.historyRpcUrl ? { historyRpcUrl: o.historyRpcUrl } : {}), ...(o.proveNonexistent ? { proveNonexistent: o.proveNonexistent } : {}) } : {}),
+      ...(o.lean ? { historyLean: () => true, mintedAt: o.mintedAt ?? {}, mintLookup: true, historyFinalizedStep: o.laneBlocks ?? 0n, ...(o.historyRpcUrl ? { historyRpcUrl: o.historyRpcUrl } : {}), ...(o.proveNonexistent ? { proveNonexistent: o.proveNonexistent } : {}) } : {}),
     },
-    { waitBlock: async () => {}, onMintBlocks: (m) => hooked.minted.push(new Map(m)), onPreHistory: (id, h) => hooked.pre.push([id, h]) },
+    { waitBlock: async () => {}, onMintBlocks: (m) => hooked.minted.push(new Map(m)), onPreHistory: (id, h) => hooked.pre.push([id, h]), onMintScan: (x) => hooked.mintScans.push(x && { ...x, ids: [...x.ids] }), onPreScan: (x) => hooked.preScans.push(x && { ...x, events: [...x.events] }) },
   )
   e.allowedTokenIds.push(...o.ids)
   return { e, hooked }
@@ -302,6 +305,91 @@ describe('mint blocks for every position (otto/mamoru#461 step 1)', () => {
     expect([p3.principalOwed0, p3.principalOwed1]).toEqual([40n, 1n])
     expect(again.requests.filter(isMintRead)).toEqual([])
     expect(historyReads(again).every((x) => BigInt(x.params[0].fromBlock) >= 1_000n)).toBe(true)
+  })
+})
+
+describe('the history lane in kept slices (otto/mamoru#486 r6)', () => {
+  test('the mint scan reads one kept slice per review; a restart goes on from the slice kept', async () => {
+    const chain = view()
+    const s = chain.serve()
+    stops.push(s.stop)
+    const { e, hooked } = engine(s.url, { ids: [13n], lean: true, mintScanBlocks: 500n })
+    await e.review()
+    expect(hooked.mintScans).toEqual([{ ids: ['13'], through: 499n }])
+    expect(hooked.minted).toEqual([])
+    // Restarted with the scan kept: from 500, not from 0, and the mint at 820 is found there.
+    const again = view()
+    const t = again.serve()
+    stops.push(t.stop)
+    const r = engine(t.url, { ids: [13n], lean: true, mintScanBlocks: 500n, mintScan: hooked.mintScans[0]! })
+    const x = await r.e.review()
+    if (x.kind !== 'decided') throw new Error(x.kind)
+    expect(again.requests.filter(isMintRead).map((q) => [BigInt(q.params[0].fromBlock), BigInt(q.params[0].toBlock)])).toEqual([[500n, 999n]])
+    expect(r.hooked.minted).toEqual([new Map([['13', 820n]])])
+    expect(r.hooked.mintScans).toEqual([null])
+    expect(x.observation.historyPending).toBeUndefined()
+  })
+
+  test('the history before the activation reads one kept slice per review, gated by hash; a restart goes on from it', async () => {
+    const chain = view()
+    const s = chain.serve()
+    stops.push(s.stop)
+    const restored = (): HistoryCursor => ({ fromBlock: 1_000n, through: 1_700n, hash: chain.hashOf(1_700n), ids: new Set(['13']), events: [], backfill: null })
+    const { e, hooked } = engine(s.url, { ids: [13n], lean: true, origin: 1_000n, historyCursor: restored(), mintedAt: { '13': '820' }, laneBlocks: 100n })
+    const first = await e.review()
+    if (first.kind !== 'decided') throw new Error(first.kind)
+    // One slice [820, 919]: kept with its decrease at 850, the position still pending.
+    expect(first.observation.historyPending).toEqual([13n])
+    expect(hooked.preScans.map((x) => x && [x.from, x.through, x.events.map((ev) => ev.blockNumber)])).toEqual([[820n, 919n, [850n]]])
+    // Restarted with the slice kept: [920, 999] only, then the whole is kept and the principal is right.
+    const again = view()
+    const t = again.serve()
+    stops.push(t.stop)
+    const r = engine(t.url, { ids: [13n], lean: true, origin: 1_000n, historyCursor: restored(), mintedAt: { '13': '820' }, laneBlocks: 100n, preScan: hooked.preScans[0]! })
+    const x = await r.e.review()
+    if (x.kind !== 'decided') throw new Error(x.kind)
+    expect(historyReads(again).filter((q) => BigInt(q.params[0].toBlock) < 1_000n).map((q) => [BigInt(q.params[0].fromBlock), BigInt(q.params[0].toBlock)])).toEqual([[920n, 999n]])
+    expect(r.hooked.pre.map(([id, h]) => [id, h.from, h.through, h.events.map((ev) => ev.blockNumber)])).toEqual([['13', 820n, 999n, [850n]]])
+    const p = x.observation.positions.find((q) => q.tokenId === 13n)!
+    expect([p.principalOwed0, p.principalOwed1]).toEqual([40n, 1n])
+    // A kept slice whose last block has another hash now is read again from the mint.
+    const forked = view()
+    forked.forked.add(919n)
+    const u = forked.serve()
+    stops.push(u.stop)
+    const f = engine(u.url, { ids: [13n], lean: true, origin: 1_000n, historyCursor: { ...restored(), hash: forked.hashOf(1_700n) }, mintedAt: { '13': '820' }, laneBlocks: 100n, preScan: hooked.preScans[0]! })
+    await f.e.review()
+    expect(historyReads(forked).filter((q) => BigInt(q.params[0].toBlock) < 1_000n).map((q) => BigInt(q.params[0].fromBlock))).toEqual([820n])
+  })
+
+  // otto/mamoru#486 r6, P1-4: an op whose effects need a principal still being read never stops a review.
+  test('a carried harvest whose principal waits for the history: the review goes on, the history is read, then it settles', async () => {
+    const chain = view()
+    const s = chain.serve()
+    stops.push(s.stop)
+    const restored = (): HistoryCursor => ({ fromBlock: 1_000n, through: 1_700n, hash: chain.hashOf(1_700n), ids: new Set(['13']), events: [], backfill: null })
+    const { e } = engine(s.url, { ids: [13n], lean: true, origin: 1_000n, historyCursor: restored() })
+    const internals = e as unknown as { watchReleased: () => Promise<void>; principalOwed: (id: bigint, at: { block: bigint; logIndex: number }, full?: boolean) => Promise<Map<bigint, [bigint, bigint]>> }
+    // The carried harvest's watcher: it applies its accounting only with the principal owed before its Collect at 1,500.
+    const settled: [bigint, bigint][] = []
+    const thrown: unknown[] = []
+    internals.watchReleased = async () => {
+      try {
+        settled.push((await internals.principalOwed(13n, { block: 1_500n, logIndex: 0 }, true)).get(13n) ?? [0n, 0n])
+      } catch (x) {
+        thrown.push(x)
+        throw x
+      }
+    }
+    const first = await e.review()
+    // Not settled (its history is not read yet), and the review went on to observe and decide.
+    expect(thrown[0]).toBeInstanceOf(HistoryPendingError)
+    expect(first.kind).toBe('decided')
+    expect(settled).toEqual([])
+    const second = await e.review()
+    expect(second.kind).toBe('decided')
+    // Settled with the stranger's decrease before the activation counted.
+    expect(settled).toEqual([[40n, 1n]])
   })
 })
 
