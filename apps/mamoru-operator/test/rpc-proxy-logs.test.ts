@@ -698,3 +698,40 @@ describe('Monad log providers with keyedLogMaxRequests (otto/mamoru#367)', () =>
     expect(m.calls[KEYED] ?? 0).toBeGreaterThan(0)
   })
 })
+
+describe('MAMORU_RPC_LOG_RANGES', () => {
+  test('logs each eth_getLogs with its range, span, the upstream requests it took and nothing that names a provider or a filter', async () => {
+    const w = world(LOGS)
+    const lines: string[] = []
+    const log = console.log
+    const was = process.env.MAMORU_RPC_LOG_RANGES
+    process.env.MAMORU_RPC_LOG_RANGES = '1'
+    console.log = (...a: unknown[]) => void lines.push(a.map(String).join(' '))
+    try {
+      const r = await getLogs(w, 1000, 5999)
+      expect(r.result).toEqual(inOrder(1000, 5999))
+    } finally {
+      console.log = log
+      if (was === undefined) delete process.env.MAMORU_RPC_LOG_RANGES
+      else process.env.MAMORU_RPC_LOG_RANGES = was
+    }
+    const ranges = lines.filter((l) => l.startsWith('[rpc-range]'))
+    expect(ranges).toHaveLength(1)
+    expect(ranges[0]).toMatch(/^\[rpc-range\] unlabelled 1000\.\.5999 span=5000 behind=0 asked=[1-9]\d* ok$/)
+    expect(ranges[0]).not.toContain('0x01')
+    expect(ranges[0]).not.toContain('drpc')
+  })
+
+  test('off by default: no range lines', async () => {
+    const w = world(LOGS)
+    const lines: string[] = []
+    const log = console.log
+    console.log = (...a: unknown[]) => void lines.push(a.map(String).join(' '))
+    try {
+      await getLogs(w, 1000, 1149)
+    } finally {
+      console.log = log
+    }
+    expect(lines.some((l) => l.startsWith('[rpc-range]'))).toBe(false)
+  })
+})

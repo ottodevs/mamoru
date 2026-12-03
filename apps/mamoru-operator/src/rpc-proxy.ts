@@ -1235,6 +1235,23 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   // otto/mamoru#419: MAMORU_RPC_TRACE_SAMPLE=N logs one request in N with its component, method, block tag and, for a
   // call, its target and selector: enough to name the code that makes it, never a URL, a key or calldata past 4 bytes.
   const traceEvery = Number(process.env.MAMORU_RPC_TRACE_SAMPLE ?? 0)
+  // MAMORU_RPC_LOG_RANGES=1 logs every eth_getLogs with its component, block range, the highest block this proxy has
+  // seen and how many upstream requests answering it took: what each loop's log reads cost, to the request. Block
+  // numbers and counts only, never a URL, an address or a topic.
+  const logRangeLog = process.env.MAMORU_RPC_LOG_RANGES === '1'
+  let headSeen = 0n
+  const logRange = (msg: Req, asked: number, r: unknown) => {
+    const f = (msg.params?.[0] ?? {}) as { fromBlock?: unknown; toBlock?: unknown; blockHash?: unknown }
+    const num = (v: unknown) => (typeof v === 'string' && /^0x[0-9a-fA-F]{1,16}$/.test(v) ? BigInt(v) : null)
+    const from = num(f.fromBlock)
+    const to = num(f.toBlock)
+    if (to !== null && to > headSeen) headSeen = to
+    const label = (v: unknown, n: bigint | null) => (n !== null ? n.toString() : typeof v === 'string' && TRACE_TAGS.has(v) ? v : '-')
+    const span = from !== null && to !== null ? (to - from + 1n).toString() : '-'
+    const behind = to !== null && headSeen > 0n ? (headSeen - to).toString() : '-'
+    const out = (r as { error?: unknown })?.error ? 'error' : 'ok'
+    console.log(`[rpc-range] ${caller.getStore() ?? 'unlabelled'} ${f.blockHash ? 'hash' : `${label(f.fromBlock, from)}..${label(f.toBlock, to)}`} span=${span} behind=${behind} asked=${asked} ${out}`)
+  }
   let traced = 0
   const trace = (msg: Req) => {
     if (!(traceEvery > 0) || ++traced % traceEvery !== 0) return
@@ -1252,6 +1269,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   async function handle(msg: Req, seen: Witnessed): Promise<unknown> {
     const t = { asked: 0 }
     const r = await tally.run(t, () => serve(msg, seen))
+    if (logRangeLog && msg.method === 'eth_getLogs') safeMetrics(() => logRange(msg, t.asked, r))
     // otto/mamoru#499: answered without asking any provider: what the clock and the caches saved, by loop and method.
     if (metrics && t.asked === 0 && !(r as any)?.error && msg.method !== 'eth_sendRawTransaction' && typeof metrics.recordSaved === 'function') {
       const component = caller.getStore() ?? 'unlabelled'
