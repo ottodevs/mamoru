@@ -177,9 +177,10 @@ overlap check, signatures, e2e rule, CI) and releases it.
 
 Eligible: base `main`, not a draft, no `WIP` title, no `hold` label, the latest `bun run review:pr` verdict posted by
 the repository owner is APTO on the current head (full sha), the deploy notes say exactly `None`, and every file it
-changes, a rename by both names, is on an allowlist: `docs/`, `specs/`, `evidence/`, Markdown outside `inputs/` and
-`AGENTS.md`, operator unit tests (`apps/mamoru-operator/test/*.test.ts`) and `packages/backtest`. An allowlist because
-code that reaches funds runs through more packages than a list of exclusions keeps up with. It covered 7 of the last 120
+changes, a rename by both names, is on an allowlist: `docs/`, `specs/` and `evidence/` (no agent-instruction file:
+AGENTS, CLAUDE, GEMINI, SKILL) and operator unit tests (`apps/mamoru-operator/test/*.test.ts`). An allowlist because
+code that reaches funds or a deployed service runs through more packages than a list of exclusions keeps up with
+(backtest reaches the lab runner through lab-bench). It covered 3 of the last 120
 merged pull requests; widening it (the app API, the UI once Ot and Rowan decide how consent works with flags) is a
 decision recorded on #83 in `scripts/release/lib/automerge.ts`. Each pull request is read again right before its
 merge, so a `hold` label or a push since the listing stops it. Releases to beta and production are unchanged.
