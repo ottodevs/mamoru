@@ -192,8 +192,9 @@ describe('deposit cap', () => {
     expect(text.split('How Mamoru works Help Feedback')[0]).not.toContain('!')
   })
   // otto/mamoru#469 (spec section 5): the limit is an engine note inside Working capital, never a card above the panels.
-  test('the over-cap notice sits inside Working capital, under its status line', async () => {
-    const { html } = await renderHome(fixtureSession, overFunding, { ops: [refused] })
+  test('the over-cap notice sits inside Working capital, under its status line (Positions); Portfolio shows it too', async () => {
+    expect((await renderRoute('/', fixtureSession, overFunding, { ops: [refused] })).html).toContain('data-testid="over-cap"')
+    const { html } = await renderRoute('/positions', fixtureSession, overFunding, { ops: [refused] })
     const working = html.slice(html.indexOf('data-testid="working"'))
     expect(working).toContain('data-testid="over-cap"')
     expect(html.slice(0, html.indexOf('data-testid="working"'))).not.toContain('data-testid="over-cap"')

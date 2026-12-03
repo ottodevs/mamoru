@@ -746,7 +746,7 @@ export function historyUsdc(r: HistoryRow): string {
 /** otto/mamoru#471: the account's operations as CSV (History's ↓ DOWNLOAD), every row whatever the filter. */
 export function historyCsv(rows: readonly HistoryRow[], explorer: (tx: string) => string): string {
   // A text cell that a spreadsheet would read as a formula starts with a quote; a negative amount stays a number.
-  const safe = (v: string) => (/^[=+\-@\t\r]/.test(v) && !/^-\d+(\.\d+)?$/.test(v) ? `'${v}` : v)
+  const safe = (v: string) => (/^(\s*[=+\-@]|[\t\r\n])/.test(v) && !/^-\d+(\.\d+)?$/.test(v) ? `'${v}` : v)
   const cell = (raw: string) => {
     const v = safe(raw)
     return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v
@@ -759,9 +759,13 @@ export function historyCsv(rows: readonly HistoryRow[], explorer: (tx: string) =
 /** otto/mamoru#510: History shows 10 rows, then SHOW OLDER adds 10 more each time. */
 export const HISTORY_PAGE = 10
 
-/** The rows History lists: the first `shown` of the (filtered) history, newest first, and whether older ones wait. */
-export function historyPage<T>(rows: readonly T[], shown: number): { page: T[]; more: boolean } {
-  return { page: rows.slice(0, shown), more: rows.length > shown }
+/**
+ * The rows History lists, in their order: the first `shown` of the (filtered) history, newest first, and every row still
+ * waiting or needing the owner (a retry is never hidden behind SHOW OLDER); `more` when older ones wait.
+ */
+export function historyPage<T extends { tone?: HistoryRow['tone'] }>(rows: readonly T[], shown: number): { page: T[]; more: boolean } {
+  const page = rows.filter((r, i) => i < shown || (r.tone !== undefined && r.tone !== 'done'))
+  return { page, more: rows.length > page.length }
 }
 
 function DownloadMark() {
@@ -1751,8 +1755,9 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   const [seenAt, setSeenAt] = useState(() => readHistorySeen(accountKey))
   useEffect(() => {
     if (!ops.isSuccess) return
-    // Opening History clears its dot; the first read with no record is the baseline, so a first visit shows no dot.
-    const at = latestAt ?? new Date().toISOString()
+    // Opening History clears its dot; the first read with no record is the baseline, so a first visit shows no dot. An
+    // empty history is seen as of the epoch (never the device clock, which may run ahead): its first row brings the dot.
+    const at = latestAt ?? new Date(0).toISOString()
     if (tab === 'history' || seenAt === null) {
       if (seenAt !== null && !historyDot(at, seenAt)) return
       writeHistorySeen(accountKey, at)
@@ -1799,15 +1804,19 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
             transfers={workingShown ? [] : transfers}
           />
           <WrongNetwork accountKey={accountKey} startPending={canStart || oneOpen} />
-          {/* otto/mamoru#469: with Working capital on screen, these readings are notes inside it (Positions). */}
-          {workingShown ? null : readingNotes}
+          {/* Notices about the total or about why nothing started: on Portfolio too, where the owner lands (on Positions they
+              are notes inside Working capital). */}
+          {readingNotes}
+          {capNotes}
+          {loading}
           {/* otto/mamoru#311: the one approval says when it is done; that needs no signature, so it stays a card here. */}
           {f && !canStart && one.finished && !oneOpen ? <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} /> : null}
           {engineShown ? <EngineLine line={maskText(engineShown)} /> : null}
         </>
       ) : tab === 'positions' ? (
-        (loading ??
-        (noPositions ? (
+        !f ? (
+          loading
+        ) : noPositions ? (
           <>
             {readingNotes}
             {capNotes}
@@ -1815,14 +1824,17 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
           </>
         ) : (
           <Working plan={plan} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} transfers={transfers} notes={[...(readingNotes ? [readingNotes] : []), ...(capNotes ? [capNotes] : [])]} onStart={canRestart ? start : null} />
-        )))
-      ) : tab === 'history' ? (
-        <History ops={opList} onRetry={retry} loaded={ops.isSuccess} live={noPositions ? null : (plan?.id ?? null)} />
-      ) : (
+        )
+      ) : tab === 'stats' ? (
         <div className="sx">
           <StatsContent />
         </div>
-      )}
+      ) : null}
+      {/* History stays mounted on every tab, hidden but on the other three, so its filter, its pages and what arrived
+          while it was away (#235's glow) survive a tab switch. */}
+      <div className="tab-history" hidden={tab !== 'history'} data-testid="tab-history">
+        <History ops={opList} onRetry={retry} loaded={ops.isSuccess} live={noPositions ? null : (plan?.id ?? null)} />
+      </div>
       <SiteFooter />
 
       {f && s ? (

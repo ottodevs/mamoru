@@ -174,7 +174,8 @@ describe('what each tab holds', () => {
     expect(html).toContain('class="pf-pulse-go" href="/positions"')
     expect(text).toContain('Positions →')
     expect(html).not.toContain('data-testid="working"')
-    expect(html).not.toContain('data-testid="history"')
+    // History stays mounted (its filter and pages survive a switch), hidden.
+    expect(html).toContain('<div class="tab-history" hidden="" data-testid="tab-history">')
   })
 
   test('Positions: Working capital and its rows, idle under the table; no top row, no History', async () => {
@@ -184,12 +185,12 @@ describe('what each tab holds', () => {
     expect(html).toContain('data-testid="idle-note"')
     expect(html.indexOf('data-testid="idle-note"')).toBeGreaterThan(html.lastIndexOf('class="wc-list'))
     expect(html).not.toContain('aria-labelledby="total-title"')
-    expect(html).not.toContain('data-testid="history"')
+    expect(html).toContain('<div class="tab-history" hidden="" data-testid="tab-history">')
   })
 
   test('History: the table, its filters and download; nothing else', async () => {
     const { html } = await page('/history')
-    expect(html).toContain('data-testid="history"')
+    expect(html).toContain('<div class="tab-history" data-testid="tab-history">')
     expect(html).toContain('data-testid="history-download"')
     expect(html).not.toContain('data-testid="working"')
     expect(html).not.toContain('aria-labelledby="total-title"')
@@ -216,6 +217,29 @@ describe('what each tab holds', () => {
   test('Positions and History signed out: the sign-in, not an empty tab', async () => {
     const { text } = await page('/history', null)
     expect(text).toContain('Create your account')
+  })
+})
+
+describe('the live read down', () => {
+  async function down(path: string, lastBalance?: { totalUsd: string; readAt: string }) {
+    const { ApiRequestError } = await import('../../src/web/api/client.ts')
+    const qc = client(saved)
+    qc.removeQueries({ queryKey: queryKeys.funding(FIXTURE_ACCOUNT_KEY) })
+    qc.setQueryDefaults(queryKeys.funding(FIXTURE_ACCOUNT_KEY), { retryOnMount: false })
+    const q = qc.getQueryCache().build(qc, { queryKey: queryKeys.funding(FIXTURE_ACCOUNT_KEY) })
+    q.setState({ status: 'error', error: new ApiRequestError(503, { error: 'down', code: 'OPERATOR_UNAVAILABLE' }), errorUpdatedAt: Date.now(), fetchStatus: 'idle' })
+    if (lastBalance) qc.setQueryData(queryKeys.yieldLedger(FIXTURE_ACCOUNT_KEY), { asOf: null, accruedUsd: null, collectedUsd: null, earnedSoFarUsd: null, gasPaidWei: null, valueVsHoldUsd: null, feeAccruedUsd: null, lastBalance })
+    const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
+    await router.load()
+    return paint(qc, router)
+  }
+  test('no reading at all: Portfolio and Positions both say so', async () => {
+    for (const path of ['/', '/positions']) expect((await down(path)).text).toContain('Your money stays')
+  })
+  test('a past reading and no live one: Positions paints (no crash), Portfolio shows the past total', async () => {
+    const last = { totalUsd: '21540000', readAt: new Date(Date.now() - 3_600_000).toISOString() }
+    expect((await down('/positions', last)).html).toContain('data-tab="positions"')
+    expect((await down('/', last)).html).toContain('data-testid="past-reading"')
   })
 })
 
