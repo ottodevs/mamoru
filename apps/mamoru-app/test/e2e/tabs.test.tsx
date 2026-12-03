@@ -238,7 +238,9 @@ describe('the live read down', () => {
   })
   test('a past reading and no live one: Positions paints (no crash), Portfolio shows the past total', async () => {
     const last = { totalUsd: '21540000', readAt: new Date(Date.now() - 3_600_000).toISOString() }
-    expect((await down('/positions', last)).html).toContain('data-tab="positions"')
+    const positions = (await down('/positions', last)).html
+    expect(positions).toContain('data-tab="positions"')
+    expect(positions).toContain('data-testid="past-notice"')
     expect((await down('/', last)).html).toContain('data-testid="past-reading"')
   })
 })
