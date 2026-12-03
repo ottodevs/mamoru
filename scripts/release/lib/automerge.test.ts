@@ -13,21 +13,19 @@ const pr = (over: Partial<Pr> = {}): Pr => ({
   headRefOid: H,
   labels: [],
   body: body('None'),
-  files: ['docs/process/releasing.md', 'packages/backtest/src/run.ts'],
+  files: ['docs/process/releasing.md', 'apps/mamoru-operator/test/state.test.ts'],
   comments: [{ author: 'ottodevs', body: verdict('APTO', H) }],
   ...over,
 })
 
 describe('coordinatorReasons (allowlist)', () => {
-  it('docs, specs, evidence, Markdown, operator unit tests and backtest merge without a coordinator', () => {
+  it('docs, specs, evidence and operator unit tests merge without a coordinator', () => {
     expect(
       coordinatorReasons([
         'docs/process/releasing.md',
         'specs/014/spec.md',
         'evidence/2026-11/run.json',
-        'apps/mamoru-app/README.md',
         'apps/mamoru-operator/test/state.test.ts',
-        'packages/backtest/src/run.ts',
       ]),
     ).toEqual([])
   })
@@ -38,7 +36,13 @@ describe('coordinatorReasons (allowlist)', () => {
       'packages/uniswap-v3/src/math.ts',
       'packages/domain/src/index.ts',
       'packages/lab-agent/src/x.ts',
-      'packages/backtest/package.json',
+      'packages/backtest/src/run.ts',
+      'apps/mamoru-app/README.md',
+      '.github/copilot-instructions.md',
+      '.agents/skills/x/SKILL.md',
+      'docs/AGENTS.md',
+      'specs/014/CLAUDE.md',
+      'docs/.hidden.md',
       'apps/mamoru-app/src/api/stats.ts',
       'apps/mamoru-app/src/web/pages/Home.tsx',
       'apps/mamoru-operator/src/operator.ts',

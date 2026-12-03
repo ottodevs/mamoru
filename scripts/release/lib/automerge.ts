@@ -12,10 +12,12 @@
  * live operator or the app runs reaches funds through more packages than any list of exclusions keeps up with
  * (decide, rpc, uniswap-v3, domain...). Widening it is a decision recorded on otto/mamoru#83. */
 export const AUTOMERGE_PATHS: RegExp[] = [
-  /^(docs|specs|evidence)\//, // prose, specs and recorded evidence
-  /^(?!inputs\/)(?!.*(^|\/)AGENTS\.md$)[^]*\.md$/, // Markdown anywhere except agent rules and the closed spec
-  /^apps\/mamoru-operator\/test\/[^/]+\.test\.ts$/, // operator unit tests (not the e2e harness: the merge gate runs it)
-  /^packages\/backtest\/(?!package\.json$)/, // offline backtests (lab-agent and lab-bench run in the deployed lab runner)
+  // Prose, specs and recorded evidence, minus any file an agent reads as instructions.
+  /^(docs|specs|evidence)\/(?!(.*\/)?(AGENTS|CLAUDE|GEMINI|SKILL)\.md$)[^.][^]*$/,
+  // Operator unit tests: no deployed code imports them, and the e2e harness (e2e-*.ts) is not one of them.
+  /^apps\/mamoru-operator\/test\/[^/]+\.test\.ts$/,
+  // Not Markdown elsewhere (.github/, .agents/, skills and rule files are Markdown) and no package: backtest reaches
+  // the deployed lab runner through lab-bench and lab-agent; any package may.
 ]
 
 /** Paths outside the allowlist: one line each, empty when all are in. A rename is passed as both its old and new path. */
