@@ -12,7 +12,8 @@ import { RemotePeer } from './remote-peer.ts'
 import { rpcBudget } from './budget.ts'
 import { startLiveBundler } from './bundler.ts'
 import { RpcMetrics, logErr, safeMetrics, type Component } from './metrics.ts'
-import { scoped, scopedHttp } from './rpc-scope.ts'
+import { countingHttp, scoped, scopedHttp } from './rpc-scope.ts'
+import { FleetTick, fleetTickModeFromEnv } from './fleet-tick.ts'
 import { livePool, writeRefusal } from './chain.ts'
 import { writeRegistry } from './chain-writes.ts'
 import { Operator, type OperatorConfig } from './operator.ts'
@@ -848,6 +849,17 @@ export async function bootOperator(o: BootOptions) {
   if (settings && settings.status().override.length) console.log(`[settings] EMERGENCY OVERRIDE from env: ${settings.status().override.join(', ')} win over D1 until removed from the env`)
   // otto/mamoru#245: the stuck deadlines of each account's burns come from its engine settings (bridge.stuckAfterMin).
   if (bridgeMonad && settings) bridgeMonad.stuckAfterOf = (accountKey) => bridgeStuckAfterOf(settings.forAccount(accountKey).settings)
+  // otto/mamoru#534: the fleet tick (MAMORU_FLEET_TICK=off|shadow|on, default off), on Base only: Monad and every other
+  // chain never get one. Its reads go through the proxy's `fleet` path, counted apart (rpc-usage.json, /metrics).
+  const fleetMode = fleetTickModeFromEnv(process.env)
+  const fleetTick =
+    fleetMode !== 'off' && chainId === BASE_CHAIN_ID
+      ? (() => {
+          const counted = countingHttp(via('fleet'), { batch: true, timeout: 60_000 })
+          return new FleetTick({ mode: fleetMode, chainId, client: createPublicClient({ transport: counted.transport }), periodMs: o.reviewMs ?? 20_000, requestCount: counted.count })
+        })()
+      : null
+  if (fleetMode !== 'off') console.log(fleetTick ? `[fleet] tick ${fleetMode}, every ${Math.round((o.reviewMs ?? 20_000) / 1000)} s` : `[fleet] MAMORU_FLEET_TICK=${fleetMode} ignored: chain ${chainId} is not Base`)
   const operator = new Operator(
     {
       chainId,
@@ -882,6 +894,7 @@ export async function bootOperator(o: BootOptions) {
       ...(returnHome ? { returnHome } : {}),
       ...(o.shadow ? { shadow: true, ...(relayerReadAddress ? { relayerReadAddress } : {}) } : {}),
       decisionLog: new DecisionLog(o.stateDir),
+      ...(fleetTick ? { fleetTick } : {}),
     },
     client,
     relayer,
@@ -1104,6 +1117,7 @@ export async function bootOperator(o: BootOptions) {
   await settings?.pull()
   syncYieldLedger()
   operator.resume()
+  fleetTick?.start()
   settings?.start()
   return {
     operator,

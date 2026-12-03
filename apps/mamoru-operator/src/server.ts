@@ -139,6 +139,9 @@ async function buildMetricsPayload(op: Operator, rpcMetrics: RpcMetrics, gitSha:
       note: 'cuEstimate is a static per-method estimate (see metrics.ts CU_TABLE), not Alchemy\'s billed figure',
     },
     engines: op.engineHealthSnapshot(),
+    // otto/mamoru#534: the fleet tick (null when MAMORU_FLEET_TICK is off): mode, anchors and disagreements, accounts
+    // observed, and in shadow the engine observations diffed against it with the fields that differed.
+    fleet: op.cfg.fleetTick?.metrics() ?? null,
     // otto/mamoru#129: the newest 300 engine/owner ops across every account, newest first, for the /ops console
     // (mirrored into D1 by apps/mamoru-app's cron). Trimmed to accountKey/kind/state/at/code only — see Operator.recentOps.
     opsRecent: op.recentOps(300),

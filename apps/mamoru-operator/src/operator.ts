@@ -5,7 +5,7 @@ import { BASE_CHAIN_ID, chainOf, isChainId, overCap, ReasonError, type AccountCo
 import { address, baseRegistry, tokenMessengerV2Abi, entry, entryPointV07Abi, isDeployed, erc20Abi, mamoruActionPolicyV2Abi, monadRegistry, moduleRegistryAbi, nonfungiblePositionManagerAbi, registryFor, safeAbi, safe7579Abi, smartSessionAbi, type Registry, type RegistryName } from '@mamoru/registry'
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
-import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, readUserOpEvent, restoreHistoryCursor, senderNotEoa, type HistoryCursor, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
+import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, readUserOpEvent, restoreHistoryCursor, senderNotEoa, type HistoryCursor, type ObserveInput, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
 import { MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import {
   LIVE_CAP_USDC,
@@ -47,6 +47,7 @@ import { twapTickAt } from '@mamoru/uniswap-v3/twap'
 import { SELF_RESERVE_DEADLINE_SECONDS, SELF_RESERVE_PROBE_USDC, SELF_RESERVE_TWAP_SECONDS, reserveExpired, selfReserveConfirmed, selfReservePlan, usdcForWeiAtTick } from './self-reserve.ts'
 import { Engine, engineGas, isTransportError, LAB_GAS_LIMITS, proposalKey, TIGHT_CALL_GAS, thrownSummary, v4EngineGas, type BridgeSigning, type EngineConfig, type EngineSession, type HeldHistory } from '@mamoru/scenarios/driver/engine.ts'
 import type { EngineSettingsSource } from './engine-settings.ts'
+import type { FleetTick } from './fleet-tick.ts'
 import { BRIDGE_MONAD_CHAIN_ID, type MonadBridge } from './bridge-monad.ts'
 import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from './money-map.ts'
 import type { GuardReadsState } from './guard-reads-state.ts'
@@ -832,6 +833,11 @@ export type OperatorConfig = {
   relayerReadAddress?: Address
   /** otto/mamoru#523: where each review that reached a decision is written (decision-log.ts), live and shadow alike. Absent: nowhere. */
   decisionLog?: Pick<DecisionLog, 'append' | 'errors'>
+  /**
+   * otto/mamoru#534: the fleet tick (MAMORU_FLEET_TICK, fleet-tick.ts), Base only. Shadow: the engines' own observations are
+   * diffed against it. On: due engines take their observation from it. Absent: as before.
+   */
+  fleetTick?: FleetTick
 }
 
 /** otto/mamoru#293: the policies whose accounts the move to V4 is offered to (v2-v6). */
@@ -1093,7 +1099,7 @@ type Prepared = {
 /** otto/mamoru#430: the part of a Stop's builder input its plan chooses. */
 type StopPlan = Pick<StopInput, 'revokes' | 'positions' | 'deadline' | 'vaultExits' | 'swaps'>
 
-type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** otto/mamoru#530: when (ms) the restart floor this loop set is past, until a review decides; the quick reviews it took, and the delay of the next one. */ floorAt?: number; floorRetries?: number; floorRetryMs?: number; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
+type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** otto/mamoru#534: a review is running (from its timer or a fleet tick's kick). */ reviewing?: boolean; /** otto/mamoru#534: starts the review now, in place of the timer. */ kick?: () => void; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** otto/mamoru#530: when (ms) the restart floor this loop set is past, until a review decides; the quick reviews it took, and the delay of the next one. */ floorAt?: number; floorRetries?: number; floorRetryMs?: number; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
 
 const ENGINE_STATE: Record<OpRecord['state'], OpView['state'] | null> = {
   proposed: 'proposed',
@@ -1385,6 +1391,20 @@ export class Operator {
     this.poolStats = cfg.registry?.chainId === baseRegistry.chainId ? livePoolStats(cfg.poolStatsStateFile) : cfg.registry?.chainId === monadRegistry.chainId ? monadPoolStats(cfg.poolStatsStateFile) : undefined
     // Base only, like the stats: the curve reads the Base pools and their QuoterV2. Monad pools are not in the ladder's list.
     this.poolDepth = poolDepthFor(cfg.registry, client, { over: () => cfg.rpcBudget?.over() ?? false })
+    // otto/mamoru#534 (on): the tick starts the review of every engine due this period, which then observes at its anchor.
+    cfg.fleetTick?.attach({ due: () => this.fleetDue(), kick: (key) => this.kickReview(key) })
+  }
+
+  /** otto/mamoru#534: the engines whose regular review falls in the coming period (not stopped, not following up). */
+  private fleetDue(now: number = Date.now()): string[] {
+    return [...this.runners].filter(([, r]) => !r.stopped && !r.reviewing && (r.followUps ?? 0) === 0 && (r.nextAt === undefined || r.nextAt <= now + this.cfg.reviewMs)).map(([key]) => key)
+  }
+
+  /** otto/mamoru#534: starts `key`'s review now, in place of its timer; never while one is running (its timer is set after it). */
+  private kickReview(key: string): void {
+    const r = this.runners.get(key)
+    if (!r || r.stopped || r.reviewing || !r.kick) return
+    r.kick()
   }
 
   /** GET /metrics: accounts known / active / armed. */
@@ -1730,6 +1750,7 @@ export class Operator {
   shutdown(): void {
     this.armStopped = true
     this.shutDown = true
+    this.cfg.fleetTick?.stop()
     for (const t of this.reconcileTimers.values()) if (t.timer) clearTimeout(t.timer)
     this.reconcileTimers.clear()
     if (this.armTimer) clearTimeout(this.armTimer)
@@ -9459,6 +9480,9 @@ export class Operator {
         carried: acc.carried ?? [],
         maxWaitBlocks: this.cfg.maxWaitBlocks,
         poolCache: this.poolCache,
+        // otto/mamoru#534: shadow, every observation of the engine's own is diffed by the fleet tick; on, the tick observes for it.
+        ...(this.cfg.fleetTick?.mode === 'shadow' ? { onObserved: (obs: Observation, input: ObserveInput) => this.cfg.fleetTick!.noteEngineObservation(acc.accountKey, obs, input) } : {}),
+        ...(this.cfg.fleetTick?.mode === 'on' ? { fleetObserve: (input: ObserveInput) => this.cfg.fleetTick!.observeFor(acc.accountKey, input) } : {}),
         // otto/mamoru#61: off Base the engine reads the chain's registry, prices gas on its native pool and, where the
         // chain charges the gas limit, sizes each userOp from its simulation. On Base none of these is set (as before).
         ...(this.offBase() ? { registry: this.cfg.registry, nativePricePool: nativePricePool(this.cfg.registry), gasModel: chainOf(this.cfg.registry.chainId).gasModel } : {}),
@@ -9582,6 +9606,7 @@ export class Operator {
       if (runner.stopped) return
       // Whether this review leaves the next one something to do at once.
       let more = false
+      runner.reviewing = true
       try {
       await this.lock(acc.accountKey).run(async () => {
         if (runner.stopped || this.reviewBraked(runner)) return
@@ -9753,6 +9778,7 @@ export class Operator {
         // Nothing thrown by a tick may end the loop: the account would silently stop being reviewed.
         logErr(`[engine ${acc.accountKey}] tick error:`, e)
       } finally {
+        runner.reviewing = false
         if (!runner.stopped) {
           const g = graceLeft(more, runner.followUps ?? 0, runner.grace ?? 0)
           runner.grace = g.grace
@@ -9769,6 +9795,13 @@ export class Operator {
     }
     runner.nextAt = Date.now() + firstMs
     runner.timer = setTimeout(() => scoped('review', tick), firstMs)
+    // otto/mamoru#534: the fleet tick (on) starts the review now; the timer it replaces is set again after the review.
+    runner.kick = () => {
+      if (runner.stopped || runner.reviewing) return
+      if (runner.timer) clearTimeout(runner.timer)
+      runner.nextAt = Date.now()
+      runner.timer = setTimeout(() => scoped('review', tick), 0)
+    }
     console.log(`[engine ${acc.accountKey}] loop started for ${acc.ctx.address} every ${this.cfg.reviewMs}ms${firstMs ? ` (first review in ${Math.round(firstMs / 1000)} s)` : ''}`)
   }
 
@@ -9884,6 +9917,7 @@ export class Operator {
     // otto/mamoru#8: a stopped (or about-to-restart, startLoop calls this first) account must not keep counting
     // towards gasReserveLowCount, nor hand its stale pre-stop balance to a restarted loop's first /metrics read.
     this.gasReserve.evict(key)
+    this.cfg.fleetTick?.forget(key)
     console.log(`[engine ${key}] loop stopped`)
   }
 

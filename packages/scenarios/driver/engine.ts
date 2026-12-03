@@ -28,6 +28,7 @@ import {
   rpcClient,
   simulateFromEntryPoint,
   type GuardSeries,
+  type ObserveInput,
   type PoolStateCache,
   type Simulation,
 } from '@mamoru/rpc'
@@ -500,6 +501,14 @@ export type EngineConfig = {
   carried?: OpRecord[]
   /** Pool state per block, shared with the other engines of the process. */
   poolCache?: PoolStateCache
+  /**
+   * otto/mamoru#534 (MAMORU_FLEET_TICK=on): this review's observation from the fleet tick, made from the same input the
+   * engine would observe with (its cursors move, its first-batch reads apply, as in its own observe); null: the engine
+   * observes on its own. A failed read of the account throws, as its own observe would. Absent: as before.
+   */
+  fleetObserve?: (input: ObserveInput) => Promise<Observation | null>
+  /** otto/mamoru#534 (shadow): every observation the engine made on its own, with its input, for the fleet tick to diff. Never changes the review. */
+  onObserved?: (obs: Observation, input: ObserveInput) => void
   /**
    * Spec 004 (#101) LC-T6: builds `Observation.guard.pools` for these pools every review, one more Multicall3
    * batch pinned to the same block as the rest of the observation (`@mamoru/rpc`'s `observeGuardHistory`).
@@ -1057,7 +1066,7 @@ export class Engine {
 
   private async observeChain(): Promise<Observation> {
     const live = this.journal.live
-    const obs = await observe(this.client, {
+    const input: ObserveInput = {
       chainId: this.cfg.chainId,
       account: this.cfg.account,
       nonceKey: this.nonceKey,
@@ -1080,7 +1089,15 @@ export class Engine {
       ...(this.cfg.registry ? { registry: this.cfg.registry } : {}),
       // otto/mamoru#210: the vaults of a vault bucket; otto/mamoru#352: and every other savings vault of the registry.
       ...(this.observedVaults().length ? { vaults: this.observedVaults() } : {}),
-    })
+    }
+    // otto/mamoru#534: the fleet tick's observation at its anchor when it has one for this review; otherwise the engine's own.
+    const fleet = this.cfg.fleetObserve ? await this.cfg.fleetObserve(input) : null
+    const obs = fleet ?? (await observe(this.client, input))
+    if (!fleet && this.cfg.onObserved) {
+      try {
+        this.cfg.onObserved(obs, input)
+      } catch {}
+    }
     const gh = this.cfg.guardHistory
     if (!gh || gh.pools.length === 0) return obs
     // Pinned to the same block as the rest of the observation (FR-RPC-001): a second Multicall3 batch, never a second block.

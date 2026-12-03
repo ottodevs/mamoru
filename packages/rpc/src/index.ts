@@ -43,8 +43,27 @@ const userOperationEvent = parseAbiItem(
   'event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)',
 )
 
+// otto/mamoru#534: the fleet tick's observation (fleet.ts reads through readAccountAt below; nothing of it runs at load).
+export {
+  FLEET_CHUNK_GAS,
+  FLEET_CHUNK_LIMITS,
+  FLEET_POOL_OBSERVE_GAS,
+  FLEET_READ_GAS,
+  FLEET_VAULT_READ_GAS,
+  MergedRounds,
+  cloneDepositsCursor,
+  cloneHistoryCursor,
+  fleetReadGas,
+  observationDiff,
+  observeFleet,
+  stableJson,
+  type FleetAccount,
+  type FleetObservation,
+  type FleetOptions,
+  type FleetOutcome,
+} from './fleet.ts'
 export { SIM_READER_CODE, decodeReaderRun, runSimReader, simReaderAbi, simulateUnserved, type ReaderRun } from './sim-reader.ts'
-export { BATCH_MAX_BYTES, BATCH_MAX_CALLS, Batch, balanceRead, blockNumberRead, chunkCalls, contractRead, multicall3Abi, multicall3Of, type Handle, type Read } from './multicall.ts'
+export { BATCH_MAX_BYTES, BATCH_MAX_CALLS, Batch, aggregateReads, balanceRead, blockNumberRead, chunkCalls, contractRead, multicall3Abi, multicall3Of, type ChunkLimits, type Handle, type Read, type Settled } from './multicall.ts'
 export {
   addFeePoint,
   addGuardPoint,
@@ -236,6 +255,48 @@ export function poolStateCache(max = 8): PoolStateCache & { readonly size: numbe
 }
 
 /**
+ * otto/mamoru#534: the block an observation is pinned to and the safe block its log reads stop at, as read before any
+ * account read. `observe` reads them itself; the fleet tick reads them once for every account it observes.
+ */
+export type ObservationAnchor = {
+  chainId: number
+  block: { number: bigint; hash: Hex; timestamp: bigint; baseFeePerGas?: bigint | null }
+  safe: { number: bigint; hash: Hex }
+}
+
+/**
+ * otto/mamoru#534: how an account's reads run. `batch` makes the batch of one round, pinned to the anchor's block (its
+ * own aggregate3 requests in `observe`; merged with other accounts' in the fleet tick); `deployed` is the code check.
+ */
+export type ObserveIo = {
+  batch: (blockNumber: bigint) => Batch
+  deployed: (client: PublicClient, account: Address, blockNumber: bigint, safeNumber: bigint) => Promise<boolean>
+}
+
+/** An account read at an anchor, before the block hash was checked again: `finish` applies and builds it, `discard` drops it. */
+export type AccountRead = { finish: () => Promise<Observation>; discard: () => void }
+
+/** The Multicall3 an observation of `input` batches through. */
+export function observeMulticall3(input: Pick<ObserveInput, 'multicall3' | 'registry'>): Address | null {
+  return input.multicall3 === undefined ? (input.registry ? multicall3Of(input.registry) : MULTICALL3) : input.multicall3
+}
+
+/** The key of a pool state read in `poolCache`: chain, block, hash, TWAP window, and the TVL reads when asked. */
+export function poolStateKey(chainId: number, block: { number: bigint; hash: Hex }, input: Pick<ObserveInput, 'twapWindowSeconds' | 'poolTvl' | 'savingsAsset'>): string {
+  return `${chainId}:${block.number}:${block.hash}:${input.twapWindowSeconds}${input.poolTvl === true ? `:tvl:${input.savingsAsset}` : ''}`
+}
+
+/**
+ * otto/mamoru#534: the state of every registry pool at `blockNumber` for `input`'s window, as `observe` reads it, with its
+ * reads added to `batch`: the returned function builds the pools once the batch ran.
+ */
+export function poolStateReads(batch: Batch, client: PublicClient, blockNumber: bigint, input: Pick<ObserveInput, 'twapWindowSeconds' | 'poolTvl' | 'savingsAsset' | 'registry'>): () => Promise<PoolObs[]> {
+  const reg = input.registry ?? baseRegistry
+  const finish = registryNames(reg).pools.map((p) => poolReads(batch, client, p, blockNumber, input.twapWindowSeconds, reg, input.poolTvl === true, input.savingsAsset))
+  return () => Promise.all(finish.map((f) => f()))
+}
+
+/**
  * FR-RPC-001: every read of one observation is pinned to the same block
  * number, and the block hash is checked again at the end. The contract reads
  * go through Multicall3 in a fixed number of requests.
@@ -246,22 +307,39 @@ export async function observe(client: PublicClient, input: ObserveInput): Promis
   })
   if (chainId !== input.chainId) throw new ReasonError('OBS_CHAIN_MISMATCH', `rpc answered ${chainId}, engine is ${input.chainId}`)
   const [block, safe] = await Promise.all([client.getBlock({ blockTag: 'latest' }), client.getBlock({ blockTag: 'safe' })])
+  const multicall3 = observeMulticall3(input)
+  const read = await readAccountAt(client, input, { chainId, block, safe }, { batch: (n) => new Batch(client, multicall3, n), deployed: isDeployed })
+  const again = await client.getBlock({ blockNumber: block.number })
+  if (again.hash !== block.hash) {
+    read.discard()
+    throw new ReasonError('OBS_BLOCK_INCONSISTENT', `block ${block.number} changed hash during the observation`)
+  }
+  return read.finish()
+}
+
+/**
+ * otto/mamoru#534: every read of `input`'s account at `at`, the part of `observe` between its block reads and its final
+ * block-hash check, in the same order with the same requests. The caller checks the hash again, then calls `finish`
+ * (what the caller read in the first batch is applied, the history cursor moves, the observation is built) or `discard`.
+ */
+export async function readAccountAt(client: PublicClient, input: ObserveInput, at: ObservationAnchor, io: ObserveIo): Promise<AccountRead> {
+  const { chainId, block, safe } = at
   const blockNumber = block.number
   const acct = input.account
   const reg = input.registry ?? baseRegistry
   const { tokens: TOKENS, pools: POOLS } = registryNames(reg)
   const npm = address('NonfungiblePositionManager', reg)
-  const multicall3 = input.multicall3 === undefined ? (input.registry ? multicall3Of(reg) : MULTICALL3) : input.multicall3
+  const multicall3 = observeMulticall3(input)
 
   // Round 1: the account's balances, nonce and position ids, and the pool state unless another account read it at this block.
-  const first = new Batch(client, multicall3, blockNumber)
+  const first = io.batch(blockNumber)
   const native = first.add(balanceRead(client, multicall3, acct, blockNumber))
   const nonce = first.add(contractRead(client, { address: address('EntryPointV07', reg), abi: entryPointV07Abi, functionName: 'getNonce', args: [acct, input.nonceKey], blockNumber }))
   const nftCount = first.add(contractRead(client, { address: npm, abi: nonfungiblePositionManagerAbi, functionName: 'balanceOf', args: [acct], blockNumber }))
   const balances = TOKENS.map((t) => first.add(contractRead(client, { address: address(t, reg), abi: erc20Abi, functionName: 'balanceOf', args: [acct], blockNumber })))
-  const idsOf = tokenIdReads(client, multicall3, first, acct, blockNumber, npm)
+  const idsOf = tokenIdReads(client, multicall3, first, acct, blockNumber, npm, (n) => io.batch(n ?? blockNumber))
   const tvl = input.poolTvl === true
-  const poolKey = `${chainId}:${blockNumber}:${block.hash}:${input.twapWindowSeconds}${tvl ? `:tvl:${input.savingsAsset}` : ''}`
+  const poolKey = poolStateKey(chainId, block, input)
   const shared = input.poolCache?.get(poolKey)
   const own = shared ? null : POOLS.map((p) => poolReads(first, client, p, blockNumber, input.twapWindowSeconds, reg, tvl, input.savingsAsset))
   const priceSlot0 = POOLS.includes(input.ethPricePool) ? null : first.add(contractRead(client, { address: address(input.ethPricePool, reg), abi: uniswapV3PoolAbi, functionName: 'slot0', blockNumber }))
@@ -276,7 +354,7 @@ export async function observe(client: PublicClient, input: ObserveInput): Promis
     return { name, one, shares: read('balanceOf', acct), maxWithdraw: read('maxWithdraw', acct), maxDeposit: read('maxDeposit', acct), maxRedeem: read('maxRedeem', acct), price: read('convertToAssets', one) }
   })
   const afterFirst = input.firstBatch?.(first, blockNumber)
-  const round = Promise.all([isDeployed(client, acct, blockNumber, safe.number), first.run()])
+  const round = Promise.all([io.deployed(client, acct, blockNumber, safe.number), first.run()])
   const ownPools = own ? round.then(() => Promise.all(own.map((finish) => finish()))) : null
   if (ownPools) {
     // Published before it resolves, so accounts observing this block at the same time wait for it instead of reading again.
@@ -308,7 +386,7 @@ export async function observe(client: PublicClient, input: ObserveInput): Promis
     )
   ).filter((v): v is VaultObs => v !== null)
   const readAlone = async () => {
-    const batch = new Batch(client, multicall3, blockNumber)
+    const batch = io.batch(blockNumber)
     const finish = POOLS.map((p) => poolReads(batch, client, p, blockNumber, input.twapWindowSeconds, reg, tvl, input.savingsAsset))
     await batch.run()
     return Promise.all(finish.map((f) => f()))
@@ -330,43 +408,45 @@ export async function observe(client: PublicClient, input: ObserveInput): Promis
     : null
   const history = cursorRead ? cursorRead.events : await logs(readPositionHistory(client, input.allowedTokenIds, input.historyFromBlock, blockNumber, reg))
   const owed = applyPrincipal(new Map(), history)
-  const positions = await readPositions(client, multicall3, acct, tokenIds, blockNumber, input, owed, pools)
+  const positions = await readPositions(client, multicall3, acct, tokenIds, blockNumber, input, owed, pools, io.batch)
   const ethPricePool = pools.find((p) => p.name === input.ethPricePool)
   const ethSqrtPriceX96 = priceSlot0 ? (await priceSlot0.need())[0] : ethPricePool!.sqrtPriceX96
   const deposits = await logs(readDeposits(client, acct, input, blockNumber, safe.number))
 
-  const again = await client.getBlock({ blockNumber })
-  if (again.hash !== block.hash) {
-    // The pool state this observation published was read around a reorg: no other account may use it.
-    if (ownPools) input.poolCache?.delete(poolKey)
-    throw new ReasonError('OBS_BLOCK_INCONSISTENT', `block ${blockNumber} changed hash during the observation`)
-  }
-  // What the caller read in the first batch is applied only now: the block is the one it was read at.
-  if (afterFirst) await afterFirst()
-  // Only a consistent observation moves the history cursor.
-  if (cursorRead && input.historyCursor) Object.assign(input.historyCursor, cursorRead.next)
-
-  const baseFee = block.baseFeePerGas ?? 0n
   return {
-    chainId,
-    block: { number: blockNumber, hash: block.hash, timestamp: block.timestamp },
-    safeBlock: { number: safe.number, hash: safe.hash },
-    account: { address: acct, deployed: accountDeployed, nonceKey: input.nonceKey, nonce: accountNonce },
-    sessions: typeof input.sessions === 'function' ? input.sessions() : input.sessions,
-    native: nativeBalance,
-    balances: Object.fromEntries(TOKENS.map((t, i) => [t, tokenBalances[i]!])),
-    positions,
-    pools,
-    ethPrice: { pool: input.ethPricePool, sqrtPriceX96: ethSqrtPriceX96, token0: entry(input.ethPricePool, reg).token0! },
-    gas: { maxFeePerGas: baseFee * 2n + input.maxPriorityFeePerGas, opGasUnits: input.opGasUnits },
-    deposits,
-    intents: input.intents,
-    slot: input.slot,
-    ...(vaults.length ? { vaults } : {}),
-    ...(vaultsUnread.length ? { vaultsUnread } : {}),
-    // otto/mamoru#61: decide's gates compare pool identities with the observation's registry; a Base observation keeps
-    // leaving it out (the default), so its shape is the one it always had.
-    ...(reg !== baseRegistry ? { registry: reg } : {}),
+    // The pool state this observation published was read around a reorg: no other account may use it.
+    discard: () => {
+      if (ownPools) input.poolCache?.delete(poolKey)
+    },
+    finish: async () => {
+      // What the caller read in the first batch is applied only now: the block is the one it was read at.
+      if (afterFirst) await afterFirst()
+      // Only a consistent observation moves the history cursor.
+      if (cursorRead && input.historyCursor) Object.assign(input.historyCursor, cursorRead.next)
+
+      const baseFee = block.baseFeePerGas ?? 0n
+      return {
+        chainId,
+        block: { number: blockNumber, hash: block.hash, timestamp: block.timestamp },
+        safeBlock: { number: safe.number, hash: safe.hash },
+        account: { address: acct, deployed: accountDeployed, nonceKey: input.nonceKey, nonce: accountNonce },
+        sessions: typeof input.sessions === 'function' ? input.sessions() : input.sessions,
+        native: nativeBalance,
+        balances: Object.fromEntries(TOKENS.map((t, i) => [t, tokenBalances[i]!])),
+        positions,
+        pools,
+        ethPrice: { pool: input.ethPricePool, sqrtPriceX96: ethSqrtPriceX96, token0: entry(input.ethPricePool, reg).token0! },
+        gas: { maxFeePerGas: baseFee * 2n + input.maxPriorityFeePerGas, opGasUnits: input.opGasUnits },
+        deposits,
+        intents: input.intents,
+        slot: input.slot,
+        ...(vaults.length ? { vaults } : {}),
+        ...(vaultsUnread.length ? { vaultsUnread } : {}),
+        // otto/mamoru#61: decide's gates compare pool identities with the observation's registry; a Base observation keeps
+        // leaving it out (the default), so its shape is the one it always had.
+        ...(reg !== baseRegistry ? { registry: reg } : {}),
+      }
+    },
   }
 }
 
@@ -381,11 +461,20 @@ export async function observe(client: PublicClient, input: ObserveInput): Promis
  * `npm` is the NonfungiblePositionManager of the chain read (otto/mamoru#63: the operator passes its registry's);
  * omitted, Base's, as the engine's observe has always read.
  */
-export function tokenIdReads(client: PublicClient, multicall3: Address | null, first: Batch, owner: Address, blockNumber?: bigint, npm: Address = address('NonfungiblePositionManager', baseRegistry)): (count: number, restBlock?: bigint) => Promise<bigint[]> {
+export function tokenIdReads(
+  client: PublicClient,
+  multicall3: Address | null,
+  first: Batch,
+  owner: Address,
+  blockNumber?: bigint,
+  npm: Address = address('NonfungiblePositionManager', baseRegistry),
+  /** otto/mamoru#534: how the one-more-request round is batched (the fleet tick merges it with other accounts'). */
+  batchOf: (n: bigint | undefined) => Batch = (n) => new Batch(client, multicall3, n),
+): (count: number, restBlock?: bigint) => Promise<bigint[]> {
   const at = (i: number, n: bigint | undefined) => contractRead(client, { address: npm, abi: enumerableAbi, functionName: 'tokenOfOwnerByIndex', args: [owner, BigInt(i)], blockNumber: n })
   const ahead = multicall3 === null ? [] : Array.from({ length: SPECULATIVE_TOKEN_IDS }, (_, i) => first.add(at(i, blockNumber)))
   return async (count, restBlock = blockNumber) => {
-    const rest = new Batch(client, multicall3, restBlock)
+    const rest = batchOf(restBlock)
     const ids = Array.from({ length: count }, (_, i) => ahead[i]?.maybe() ?? rest.add(at(i, restBlock)))
     if (rest.size > 0) await rest.run()
     return Promise.all(ids.map((id) => (typeof id === 'bigint' ? id : id.need())))
@@ -402,6 +491,7 @@ async function readPositions(
   input: ObserveInput,
   principal: ReadonlyMap<bigint, Pair>,
   pools: readonly PoolObs[],
+  batchOf: (n: bigint) => Batch = (n) => new Batch(client, multicall3, n),
 ): Promise<PositionObs[]> {
   if (tokenIds.length === 0) return []
   const oneByOne = () => Promise.all(tokenIds.map((id) => readPosition(client, acct, id, blockNumber, input, principal)))
@@ -442,7 +532,7 @@ async function readPositions(
     })
     return hit && hit.identity.factoryPool !== zeroAddress ? hit.identity.factoryPool : null
   }
-  const asked = new Batch(client, multicall3, blockNumber)
+  const asked = batchOf(blockNumber)
   const poolAddrs = rows.map(({ p }) => known(p[2], p[3], p[4]) ?? asked.add(contractRead(client, { address: address('UniswapV3Factory', reg), abi: uniswapV3FactoryAbi, functionName: 'getPool', args: [p[2], p[3], p[4]], blockNumber })))
   if (asked.size > 0) await asked.run()
   return Promise.all(
