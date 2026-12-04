@@ -7,6 +7,7 @@ import { isVault, pairLabel, vaultName } from '../lib/positions.ts'
 import { localTime } from '../lib/time.ts'
 import { useChain } from '../lib/chain.tsx'
 import { useMaskText } from '../lib/mask.ts'
+import { useScrollLock } from '../lib/scroll-lock.ts'
 import { BasescanLink } from './ui.tsx'
 
 /**
@@ -18,6 +19,7 @@ export function Sheet({ open, onClose, kicker, title, children }: { open: boolea
   const ref = useRef<HTMLDialogElement>(null)
   const titleRef = useRef<HTMLHeadingElement>(null)
   const titleId = useId()
+  useScrollLock(open)
   useEffect(() => {
     const d = ref.current
     if (!d) return

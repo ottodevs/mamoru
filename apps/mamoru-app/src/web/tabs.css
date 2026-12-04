@@ -10,7 +10,7 @@
 @media (max-width: 759px) {
   .top-nav .main-tabs { display: none; }
   .top-nav .brand span { display: none; }
-  .tab-bar { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; background: var(--color-paper); border-top: 1px solid #c9c1af; padding: 6px 4px calc(6px + env(safe-area-inset-bottom)); }
+  .tab-bar { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: var(--z-tabbar); background: var(--color-paper); border-top: 1px solid #c9c1af; padding: 6px 4px calc(6px + env(safe-area-inset-bottom)); }
   .tab-bar a { flex: 1; position: relative; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 4px 0; font-family: var(--font-mono); font-size: 10px; letter-spacing: .08em; text-decoration: none; color: var(--color-stone); -webkit-tap-highlight-color: transparent; }
   .tab-bar a[aria-current="page"] { color: var(--color-ink); }
   .tab-bar a[aria-current="page"]::after { content: ''; position: absolute; top: -7px; left: 30%; right: 30%; height: 2px; background: var(--color-emerald); }
