@@ -134,7 +134,9 @@ describe('/stats APR card (#518)', () => {
     expect(text).toContain('APR · 30-day avg 44.6%')
     expect(text).not.toContain('n/a')
     expect(html).toMatch(/data-testid="stats-apr30d" data-stale="true"/)
-    expect(text).toContain('Not updated since 2 Dec, 12:40 UTC. This is the last value Mamoru could confirm; it updates by itself when fresh data arrives.')
+    expect(html).toContain('Not updated since 2 Dec, 12:40 UTC. This is the last value Mamoru could confirm; it updates by itself when fresh data arrives.')
+    // The note is the amber InfoTip's (otto/mamoru#548), not text painted on the card.
+    expect(html).toContain('class="infotip is-warn"')
     expect(html).toContain('data-testid="stats-apr30d-asof">2 Dec, 12:40 UTC')
     // A figure published now: its time, no note.
     expect(html).toMatch(/data-testid="stats-earned24h">[^]*?data-testid="stats-earned24h-asof">\S+, \d{2}:\d{2} UTC/)
@@ -160,7 +162,7 @@ describe('/stats APR card (#518)', () => {
     expect(html).not.toContain('data-testid="stats-working"')
     expect(html).toMatch(/data-testid="stats-deposits" data-stale="true"/)
     expect(html).toContain('data-testid="stats-deposits-asof">2 Dec, 12:38 UTC')
-    expect(text).toContain('Not updated since 2 Dec, 12:38 UTC. This is the last value Mamoru could confirm')
+    expect(html).toContain('Not updated since 2 Dec, 12:38 UTC. This is the last value Mamoru could confirm')
     // Only Money working withheld, Total value from a newer read: a retained numerator is never divided by another
     // read's denominator (it could show a share that was never true, e.g. 225 %), so Money working is left out.
     const newer = { value: 1_200, dataAsOf: '2026-12-03T16:00:00.000Z' }

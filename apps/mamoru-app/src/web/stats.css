@@ -43,8 +43,8 @@
 /* otto/mamoru#518: a day with no data points, marked faintly: a dotted rule, and an open ring where the line passes it. */
 .cx-plot .cx-gap { stroke: var(--color-stone); stroke-width: 1; stroke-dasharray: 1 3; opacity: .55; }
 .cx-plot .cx-gap-ring { fill: var(--color-paper); stroke: var(--color-stone); stroke-width: 1.25; }
-.cx-tip { position: absolute; pointer-events: none; background: var(--color-ink); color: var(--color-rice); padding: .5rem .65rem; font-family: var(--font-mono); font-size: .72rem; line-height: 1.4; white-space: nowrap; opacity: 0; transform: translateY(4px); transition: opacity .12s ease, transform .12s ease; z-index: 4; }
-.cx-tip b { display: block; font-family: var(--font-serif); font-weight: 400; font-size: 1.05rem; margin-bottom: .1rem; }
+.cx-tip { position: absolute; pointer-events: none; padding: .5rem .65rem; white-space: nowrap; opacity: 0; transform: translateY(4px); transition: opacity .12s ease, transform .12s ease; z-index: 4; }
+.cx-tip b { display: block; margin-bottom: .1rem; }
 .cx-tip.on { opacity: 1; transform: none; }
 .cx-draw { stroke-dasharray: var(--len); animation: cx-draw .45s cubic-bezier(.2,.7,.2,1) both; }
 .cx-fill { animation: cx-fade .6s .15s ease both; }
@@ -81,9 +81,8 @@
 .sx-head h1 { font-weight: 400; font-size: 2.75rem; line-height: 1.05; margin: 0 0 .25rem; letter-spacing: -.01em; }
 .sx-head p { margin: 0; color: var(--color-muted); font-family: var(--font-mono); font-size: .875rem; }
 .sx-lab { font-family: var(--font-mono); font-size: .8125rem; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: var(--color-ink); display: inline-flex; align-items: center; gap: .4rem; line-height: 1; }
-.sx-lab .info, .sx-bh .info { display: inline-flex; align-items: center; }
-.sx-lab .info-btn, .sx-bh .info-btn { margin: -3px 0; color: var(--color-ink); }
-.sx-lab .info-panel, .sx-bh .info-panel { text-transform: none; letter-spacing: 0; font-weight: 400; }
+.sx-lab .infotip-btn, .sx-bh .infotip-btn { color: var(--color-ink); }
+.sx-lab .infotip-btn:hover, .sx-bh .infotip-btn:hover, .sx-lab .infotip-btn[aria-expanded="true"], .sx-bh .infotip-btn[aria-expanded="true"] { color: var(--color-emerald); }
 .sx-hero { display: flex; justify-content: space-between; align-items: flex-end; gap: 2rem; margin-top: 2.5rem; padding-bottom: 2rem; border-bottom: 1px solid var(--color-wash); }
 .sx-big { font-size: 6.5rem; line-height: 1; margin-top: .875rem; letter-spacing: -.02em; }
 .sx-working { text-align: right; }
@@ -243,16 +242,4 @@
 /* otto/mamoru#518: under an average whose window missed a day, how many days it covers; faint, with the usual ⓘ. */
 .sx-win { margin-top: .25rem; display: inline-flex; align-items: center; gap: .35rem; }
 .cx-tip .sx-tip-gap { display: block; white-space: normal; width: 13.5rem; margin-top: .2rem; color: #c9c1af; }
-.sx-stale { position: relative; display: inline-flex; vertical-align: super; margin-left: 12px; }
-.sx-stale-i { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid #b07a1e; color: #8a5a14; background: #f5e8cc; font-family: var(--font-serif); font-size: 12px; line-height: 1; cursor: pointer; }
-.sx-stale-i:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
-.sx-stale-tip { display: none; position: absolute; left: 50%; bottom: calc(100% + 10px); transform: translateX(-50%); width: 260px; background: var(--color-ink); color: #f4f0e6; font-family: var(--font-mono); font-size: 12px; line-height: 1.45; padding: 10px 12px; z-index: var(--z-popover); text-align: left; letter-spacing: 0; white-space: normal; }
-.sx-stale:hover .sx-stale-tip, .sx-stale:focus-within .sx-stale-tip, .sx-stale.is-open .sx-stale-tip { display: block; }
-/* Money working sits at the page's right edge: its note opens leftwards. */
-.sx-wv .sx-stale-tip { left: auto; right: -10px; transform: none; }
-@media (max-width: 640px) {
-  /* One column: the note spans the page's width from the value's left edge instead of centring on the mark. */
-  .sx-val, .sx-big, .sx-wv { position: relative; }
-  .sx-stale { position: static; }
-  .sx-stale-tip, .sx-wv .sx-stale-tip { left: 0; right: auto; transform: none; width: calc(100vw - 2.5rem); max-width: 100vw; }
-}
+.sx-stale { display: inline-flex; vertical-align: super; margin-left: 12px; }

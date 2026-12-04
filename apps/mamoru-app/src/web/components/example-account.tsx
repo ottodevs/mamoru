@@ -4,7 +4,7 @@
 // and no action (add, withdraw, report) works on it: the frame's notice is the way to deposit or to leave.
 import type { StatsSlice, StatsView, StatsWindow } from '@mamoru/domain'
 import { windowState } from '../lib/apr-window.ts'
-import { InfoPopover } from './ui.tsx'
+import { InfoTip } from './info-tip.tsx'
 import '../deposit-first.css'
 import '../top-row.css'
 
@@ -76,7 +76,7 @@ function Rate({ pct, what, window }: { pct: number | undefined; what: string; wi
       <p className={`n${pct === undefined ? ' na' : ''}`}>{pct === undefined ? exampleCopy.na : `${pct.toFixed(1)}%`}</p>
       <p className="c">
         <b>APR</b> · {what.toUpperCase()}
-        {note ? <InfoPopover label={`About "${note.text}"`}>{`${note.text}. ${note.tip}`}</InfoPopover> : null}
+        {note ? <InfoTip label={`About "${note.text}"`}>{`${note.text}. ${note.tip}`}</InfoTip> : null}
       </p>
     </div>
   )

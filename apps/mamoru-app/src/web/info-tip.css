@@ -1,0 +1,160 @@
+/* otto/mamoru#548: the one (i) and its note (components/info-tip.tsx), and the shared look of the chart hover
+   tips. One surface: ink, paper text, mono 13 px, square corners, one shadow. */
+
+.infotip {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  flex: none;
+  line-height: 0;
+}
+
+.infotip-btn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 1.25rem;
+  height: 1.25rem;
+  margin: -0.125rem 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-stone);
+  cursor: pointer;
+  transition: color 0.16s ease-out;
+}
+.infotip-btn svg {
+  width: 0.9375rem;
+  height: 0.9375rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.3;
+  stroke-linecap: round;
+}
+.infotip-btn .infotip-dot {
+  fill: currentColor;
+  stroke: none;
+}
+.infotip-btn:hover,
+.infotip-btn[aria-expanded="true"] {
+  color: var(--color-emerald);
+}
+.infotip-btn:focus-visible {
+  color: var(--color-emerald);
+  outline: 2px solid var(--color-emerald);
+  outline-offset: 2px;
+  border-radius: 999px;
+}
+/* A 44 px touch target around the small icon, without moving anything around it. */
+@media (pointer: coarse) {
+  .infotip-btn::before {
+    content: "";
+    position: absolute;
+    inset: 50% auto auto 50%;
+    width: 2.75rem;
+    height: 2.75rem;
+    transform: translate(-50%, -50%);
+  }
+}
+
+/* The amber mark: a figure shown with its last published value. */
+.infotip.is-warn .infotip-btn,
+.infotip.is-warn .infotip-btn:hover,
+.infotip.is-warn .infotip-btn[aria-expanded="true"] {
+  color: #8a5a14;
+}
+.infotip.is-warn .infotip-btn svg {
+  width: 1.125rem;
+  height: 1.125rem;
+}
+.infotip.is-warn .infotip-ring {
+  fill: #f5e8cc;
+  stroke: #b07a1e;
+  stroke-width: 1.4;
+}
+.infotip.is-warn .infotip-btn:hover .infotip-ring,
+.infotip.is-warn .infotip-btn[aria-expanded="true"] .infotip-ring {
+  fill: #efdcb4;
+}
+
+/* The shared tip surface: the (i) note and the chart hover tips. */
+.infotip-panel,
+.cx-tip,
+.tr-tip {
+  background: var(--color-ink);
+  color: var(--color-paper);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 400;
+  font-style: normal;
+  line-height: 1.5;
+  letter-spacing: 0;
+  text-transform: none;
+  text-align: left;
+  box-shadow: 0 10px 28px -14px rgb(15 15 14 / 55%);
+}
+.cx-tip b,
+.tr-tip b {
+  font-family: var(--font-serif);
+  font-weight: 400;
+  font-size: 1rem;
+  letter-spacing: 0;
+}
+
+.infotip-panel {
+  position: fixed;
+  /* Under the phone tab bar (the panel keeps clear of it, see info-tip.tsx), the banners and every dialog. */
+  z-index: var(--z-popover);
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(18rem, calc(100vw - 1.5rem));
+  padding: 0.625rem 0.75rem;
+  font-size: 0.8125rem;
+  white-space: normal;
+  overflow-wrap: break-word;
+  pointer-events: auto;
+  animation: infotip-in 0.12s ease-out;
+}
+/* Several lines of a note (the rate sources) stack. */
+.infotip-panel > span {
+  display: block;
+}
+.infotip-panel > span + span {
+  margin-top: 0.25rem;
+}
+.infotip-panel.is-warn {
+  border-top: 2px solid #b07a1e;
+}
+/* The arrow points at the icon. */
+.infotip-panel::before {
+  content: "";
+  position: absolute;
+  left: var(--arrow, 50%);
+  top: -4px;
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  background: inherit;
+  transform: rotate(45deg);
+}
+.infotip-panel.is-warn::before {
+  top: -5px;
+  background: #b07a1e;
+}
+.infotip-panel.is-above::before,
+.infotip-panel.is-warn.is-above::before {
+  top: auto;
+  bottom: -4px;
+  background: var(--color-ink);
+}
+@keyframes infotip-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+}
+@media (pointer: coarse) {
+  .infotip-panel {
+    font-size: 0.875rem;
+  }
+}
