@@ -80,7 +80,7 @@ import type { AccountState, ArmedActivation, RemoteSafeRecord, StateStore, Store
 import { poolDepthFor, type PoolDepthCache } from './pool-depth.ts'
 import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats.ts'
 import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
-import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody } from './backup-owner.ts'
+import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody, type BackupSubmitBody } from './backup-owner.ts'
 import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
 import { readGuardian, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
@@ -2107,13 +2107,21 @@ export class Operator {
     const { acc, live } = this.account(ctx, { readOnly: true })
     if (ctx.remote) throw new HttpError(409, 'BACKUP_NOT_OFFERED_REMOTE', 'add the backup from your account on Base')
     await this.settleBackupInFlight(acc)
-    const gate = await this.backupGate(acc)
-    if (gate) throw new HttpError(409, gate.code, gate.message)
-    return this.backupOwnerRelay().prepare({ accountKey: ctx.accountKey, safe: live.safe, role: 'home', webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
+    // otto/mamoru#539: held for the prepare too. A prepare that read the Safe while a submit was between its reads and its
+    // send would build on owners about to change, and the Worker would name its backup over the one being sent.
+    const release = this.ownerSetLock(ctx.accountKey)
+    if (!release) throw new HttpError(409, 'BACKUP_BUSY', 'your account is being updated, try again in a minute')
+    try {
+      const gate = await this.backupGate(acc)
+      if (gate) throw new HttpError(409, gate.code, gate.message)
+      return await this.backupOwnerRelay().prepare({ accountKey: ctx.accountKey, safe: live.safe, role: 'home', webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
+    } finally {
+      release()
+    }
   }
 
   /** otto/mamoru#507: POST backup-owner. The passkey's signature over the held add; the gate is asked again before the send. */
-  async submitBackupOwner(ctx: AccountContext, body: OwnerSignature): Promise<BackupOwnerDone> {
+  async submitBackupOwner(ctx: AccountContext, body: BackupSubmitBody): Promise<BackupOwnerDone> {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
     if (ctx.remote) throw new HttpError(409, 'BACKUP_NOT_OFFERED_REMOTE', 'add the backup from your account on Base')

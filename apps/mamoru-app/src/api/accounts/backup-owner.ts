@@ -23,7 +23,8 @@ import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operato
 //    is checked; only then is the operator asked to build the add, with the proof (it checks it again). Its answer is
 //    rebuilt here: the transaction must be `addOwnerWithThreshold(backup, 1)` from the account's Safe to itself, nothing
 //    else, with the hash the passkey will sign.
-// 3. submit: the passkey's assertion, passed to the operator, which sends exactly what it prepared. A confirmed add
+// 3. submit: the passkey's assertion, passed to the operator with the backup named in step 2 (#539), which sends exactly
+//    what it prepared, and only when that prepare is for the named backup. A confirmed add
 //    records the account's owner set, in order (account_owner_sets), for the Safes of the account not deployed yet.
 //    otto/mamoru#498 (P1-4): only the set the signed add gives (the backup first, then the last recorded set, else the
 //    owners the Safe was created with) and only once the Worker's own read of the home Safe shows exactly that set. An
@@ -281,7 +282,11 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (row instanceof Response) return row
     const body = await readJson(c)
     if (body instanceof Response) return body
-    const r = await operatorPost(c, row, 'backup-owner', JSON.stringify(body))
+    // otto/mamoru#539: the operator sends only the add of the backup named here (the last prepare this Worker named). A
+    // prepare it refused to name stays held at the operator; its add is not sent. The caller's own field is never trusted.
+    const named = await ownerSetRow(c.env.DB, row)
+    if (!named) return apiError(c, 409, 'This backup is not the one your account is adding now. Nothing was sent. Start again.', 'BACKUP_NOT_NAMED')
+    const r = await operatorPost(c, row, 'backup-owner', JSON.stringify({ ...body, namedBackup: named.backup }))
     if (r instanceof Response) return r
     if (r.status === 200) {
       try {

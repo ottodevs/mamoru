@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { decodeFunctionData, encodeFunctionResult, getAddress, pad, toHex, zeroAddress, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import type { AccountContext, Address, OwnerSignature } from '@mamoru/domain'
+import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { POLICIES, ONE_AUTH_V4, oneAuthV4Deployment } from '@mamoru/policy'
 import { backupOwnerChallenge } from '@mamoru/account/backup-owner'
@@ -11,6 +11,7 @@ import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/we
 import { HttpError, Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
+import type { BackupSubmitBody } from '../src/backup-owner.ts'
 
 // otto/mamoru#507, #508: which accounts the operator offers a backup owner to (explicit, fail closed).
 
@@ -95,10 +96,10 @@ function der(r: bigint, s: bigint): Uint8Array {
   const body = Buffer.concat([int(r), int(s)])
   return Buffer.concat([Buffer.from([0x30, body.length]), body])
 }
-function assertion(safeTxHash: Hex, prepareId: string): OwnerSignature {
+function assertion(safeTxHash: Hex, prepareId: string): BackupSubmitBody {
   const a = passkey.assert(safeTxHash)
   const b64url = (b: Uint8Array | string) => Buffer.from(b).toString('base64url')
-  return { prepareId, authenticatorData: b64url(Buffer.from(a.authenticatorData.slice(2), 'hex')), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(der(a.r, a.s)) }
+  return { prepareId, namedBackup: backupKey.address, authenticatorData: b64url(Buffer.from(a.authenticatorData.slice(2), 'hex')), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(der(a.r, a.s)) }
 }
 
 async function body() {
@@ -171,11 +172,23 @@ describe('backup owner gate (#507)', () => {
     const p = await op.prepareBackupOwner(ctx, await body())
     const release = op.ownerSetLock(ctx.accountKey)!
     expect(op.ownerSetLock(ctx.accountKey)).toBeNull()
-    expect(await code(op.submitBackupOwner(ctx, { prepareId: p.prepareId, authenticatorData: '', clientDataJSON: '', signature: '' }))).toBe('BACKUP_BUSY')
+    expect(await code(op.submitBackupOwner(ctx, { prepareId: p.prepareId, namedBackup: backupKey.address, authenticatorData: '', clientDataJSON: '', signature: '' }))).toBe('BACKUP_BUSY')
     release()
     // the prepare is still held (the busy refusal did not spend it): a bad signature is what stops it now
-    expect(await code(op.submitBackupOwner(ctx, { prepareId: p.prepareId, authenticatorData: '', clientDataJSON: '', signature: '' }))).toBe('BAD_SIGNATURE')
+    expect(await code(op.submitBackupOwner(ctx, { prepareId: p.prepareId, namedBackup: backupKey.address, authenticatorData: '', clientDataJSON: '', signature: '' }))).toBe('BAD_SIGNATURE')
     expect(op.ownerSetLock(ctx.accountKey)).not.toBeNull()
+  })
+
+  test('#539: a prepare holds the owner-set lock too: refused while a submit (or a registration) holds it, and frees it after', async () => {
+    const { op } = world()
+    const release = op.ownerSetLock(ctx.accountKey)!
+    expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_BUSY')
+    release()
+    expect((await op.prepareBackupOwner(ctx, await body())).expectedOwners).toEqual([backupKey.address, SIGNER])
+    expect(await code(op.prepareBackupOwner(ctx, { backup: 'nope' }))).toBe('BAD_REQUEST')
+    const again = op.ownerSetLock(ctx.accountKey)
+    expect(again).not.toBeNull()
+    again!()
   })
 
   test('refused: a remote Safe asking for itself', async () => {
@@ -187,7 +200,7 @@ describe('backup owner gate (#507)', () => {
     const { op } = world()
     const p = await op.prepareBackupOwner(ctx, await body())
     op.siblingStarted = () => true
-    expect(await code(op.submitBackupOwner(ctx, { prepareId: p.prepareId, authenticatorData: '', clientDataJSON: '', signature: '' }))).toBe('BACKUP_NOT_OFFERED_SIBLING')
+    expect(await code(op.submitBackupOwner(ctx, { prepareId: p.prepareId, namedBackup: backupKey.address, authenticatorData: '', clientDataJSON: '', signature: '' }))).toBe('BACKUP_NOT_OFFERED_SIBLING')
   })
 
   test('#498 P1-3: a receipt wait that fails after the broadcast keeps the owner-set lock (a sibling setup is refused), across a restart, until the chain shows the add', async () => {
