@@ -185,6 +185,7 @@ for (const chain of CHAINS) {
           const plan = planFactory(factorySpec(), ((await pc.getCode({ address: '0xF7488fFbe67327ac9f37D5F722d83Fc900852Fbf' })) ?? '0x') as Hex)
           for (const step of plan.steps) expect((await send(step.to, step.data)).receipt.status).toBe('success')
         }
+        persisted.length = 0
         // Another key signed the request text.
         await refusedWith(relay.prepare(account(), await prepareBody(stranger)), 'RECOVERY_PROOF_REFUSED')
         // The text names another site than the one the nonce was issued for.

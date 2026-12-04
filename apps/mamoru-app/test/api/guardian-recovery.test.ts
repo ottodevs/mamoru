@@ -160,6 +160,9 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const lost = await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })
     expect(lost.status).toBe(504)
     expect(((await lost.json()) as { code: string }).code).toBe('RECOVERY_UNKNOWN')
+    // A gateway that gave up (502/504/52x) is the same unknown, never passed on as a refusal.
+    w.answers.request = () => ({ status: 524, body: { error: 'timeout' } })
+    expect((await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(504)
     // The new passkey is still on the spent challenge for the sign-in after the recovery.
     expect(w.h.db.raw.query('SELECT credential_id, new_owner FROM guardian_recovery_challenges WHERE nonce = ?').get(c.nonce)).toEqual({ credential_id: NEW.credentialId, new_owner: owner })
   })

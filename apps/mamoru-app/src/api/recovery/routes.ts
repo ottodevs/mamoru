@@ -222,10 +222,13 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const now = c.var.now().getTime()
     // The prepare this request follows: its nonce spent by a prepare that checked the file's text, recently.
     const ch = await c.env.DB.prepare('SELECT * FROM guardian_recovery_challenges WHERE nonce = ? AND account_key = ? AND used_at IS NOT NULL AND new_owner IS NOT NULL').bind(nonce, row.account_key).first<ChallengeRow>()
-    if (!ch || ch.prepare_id !== body.prepareId || (ch.used_at ?? 0) < now - RECOVERY_CHALLENGE_TTL_MS) return apiError(c, 404, 'That request is not known or expired. Start again.', 'RECOVERY_CHALLENGE_NOT_FOUND')
+    if (!ch || !ch.prepare_id || ch.prepare_id !== body.prepareId || (ch.used_at ?? 0) < now - RECOVERY_CHALLENGE_TTL_MS) return apiError(c, 404, 'That request is not known or expired. Start again.', 'RECOVERY_CHALLENGE_NOT_FOUND')
     const r = await operatorPost(c, row, 'guardian-recovery', JSON.stringify({ prepareId: body.prepareId, signature: body.signature }))
     // No answer is not "nothing was sent": the operator may have sent the request after the wait gave up.
-    if (r instanceof Response) return r.status === 503 ? apiError(c, 504, 'No answer arrived. The recovery may have started: do not start another one, and check again in a few minutes.', 'RECOVERY_UNKNOWN') : r
+    const unknown = () => apiError(c, 504, 'No answer arrived. The recovery may have started: do not start another one, and check again in a few minutes.', 'RECOVERY_UNKNOWN')
+    if (r instanceof Response) return r.status === 503 ? unknown() : r
+    // A gateway between the Worker and the operator that gave up answers 502/504/52x: the same unknown.
+    if (r.status === 502 || r.status === 504 || (r.status >= 520 && r.status <= 527)) return unknown()
     if (r.status === 200) {
       try {
         const done = JSON.parse(r.text) as { state?: unknown; chainId?: unknown; safe?: unknown; newOwner?: unknown; executeAfter?: unknown; txHash?: unknown }

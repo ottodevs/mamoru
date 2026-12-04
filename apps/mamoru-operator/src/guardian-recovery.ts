@@ -91,7 +91,7 @@ export type RecoveryStep =
   | { kind: 'unread' }
   /** Still sending: not on chain yet, not old enough to drop. */
   | { kind: 'unsettled' }
-  /** Sending, never seen on chain, the module's nonce unmoved for RECOVERY_UNSETTLED_MS: it never landed. */
+  /** Sending, never seen on chain, the module's nonce unmoved for RECOVERY_UNSETTLED_MS and its transaction unknown to the node: it never landed. */
   | { kind: 'dropped' }
   | { kind: 'wait'; executeAfter: bigint }
   /** The owners are exactly [new passkey]; `txHash` when this pass finalized. */
@@ -263,11 +263,21 @@ export class GuardianRecoveryRelay {
     if (plan.kind === 'none') {
       const same = r.owners.length === rec.ownersBefore.length && r.owners.every((o, i) => isAddressEqual(o, rec.ownersBefore[i] as Address))
       if (!same) return { kind: 'taken', owners: r.owners }
-      // Never seen on chain: landed and cancelled once the module's nonce moved; dropped once it is old enough.
-      if (rec.state === 'sending' && r.recoveryNonce <= BigInt(rec.recoveryNonce)) {
-        return this.now() - Date.parse(rec.requestedAt) > RECOVERY_UNSETTLED_MS ? { kind: 'dropped' } : { kind: 'unsettled' }
+      // A request that lands moves the module's nonce past the one the file signed, and a cancel never moves it back: only
+      // then is "nothing waits" a cancel. With the nonce unmoved this read is behind the request (a lagging node, a
+      // reorg) or the request never landed: a `waiting` record is never released on it.
+      if (r.recoveryNonce > BigInt(rec.recoveryNonce)) return { kind: 'cancelled' }
+      if (rec.state !== 'sending') return { kind: 'unsettled' }
+      if (this.now() - Date.parse(rec.requestedAt) <= RECOVERY_UNSETTLED_MS) return { kind: 'unsettled' }
+      // Old enough, and the transaction (when its hash is known) is neither mined nor pending anywhere we can see.
+      if (rec.txHash) {
+        try {
+          if (await this.deps.client.getTransaction({ hash: rec.txHash as Hex })) return { kind: 'unsettled' }
+        } catch {
+          // Not found: viem throws TransactionNotFoundError.
+        }
       }
-      return { kind: 'cancelled' }
+      return { kind: 'dropped' }
     }
     if (plan.kind === 'foreign') return plan
     if (plan.kind === 'wait') return { kind: 'wait', executeAfter: plan.executeAfter }

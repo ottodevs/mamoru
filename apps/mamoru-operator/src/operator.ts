@@ -86,7 +86,7 @@ import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type Backup
 import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
 import { readGuardian, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
-import { GuardianRecoveryRelay, type RecoveryPrepareBody, type RecoveryRequested, type RecoveryToSign, type RecoveryRecord } from './guardian-recovery.ts'
+import { GuardianRecoveryRelay, RECOVERY_UNSETTLED_MS, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryToSign } from './guardian-recovery.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
 import type { ReplayLog } from './replay-log.ts'
@@ -2361,9 +2361,18 @@ export class Operator {
       // unknown still holds the owner-set lock, and the tick settles it from the chain. Read-only above: no write before
       // the file's signature checked out.
       const persist = (rec: RecoveryRecord) => {
-        acc.guardianRecovery = rec
+        const had = { rec: acc.guardianRecovery, known: !!this.store.state.accounts[ctx.accountKey] }
+        acc.guardianRecovery = { ...rec }
         this.store.state.accounts[ctx.accountKey] ??= acc
-        this.store.save()
+        try {
+          this.store.save()
+        } catch (e) {
+          // Not on disk: nothing is sent, and nothing stays in memory either.
+          if (had.rec) acc.guardianRecovery = had.rec
+          else delete acc.guardianRecovery
+          if (!had.known) delete this.store.state.accounts[ctx.accountKey]
+          throw e
+        }
       }
       const done = await this.guardianRecoveryRelay().request({ accountKey: ctx.accountKey, safe: live.safe }, body, persist).catch((e) => this.backupRefusal(e))
       logErr('[alert]', `recovery requested by the recovery file on ${ctx.accountKey.slice(0, 8)} ${live.safe} chain ${this.cfg.chainId}: new owner ${done.newOwner} after ${new Date(Number(done.executeAfter) * 1000).toISOString()}${done.txHash ? ` tx ${done.txHash}` : ''}; the live passkey can cancel until then`)
@@ -2386,6 +2395,8 @@ export class Operator {
       const rec = acc.guardianRecovery
       if (!rec || rec.chainId !== this.cfg.chainId || rec.state === 'done' || rec.state === 'taken') continue
       if (!this.inScope(acc, 'guardian_recovery')) continue
+      // A request being relayed right now holds the owner-set lock: its own path writes the record.
+      if (this.ownerSetHeld.has(acc.accountKey)) continue
       const tag = `${acc.accountKey.slice(0, 8)} ${rec.safe}`
       try {
         const step = await this.guardianRecoveryRelay().advance(rec)
@@ -2406,7 +2417,8 @@ export class Operator {
             break
           case 'cancelled':
           case 'dropped':
-            console.log(`[guardian-recovery] ${tag} recovery ${step.kind === 'cancelled' ? 'cancelled on chain' : 'never landed'}: lock released`)
+            if (step.kind === 'dropped') logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId} never landed (${RECOVERY_UNSETTLED_MS / 60_000} min, transaction unknown to the node): record dropped, lock released`)
+            else console.log(`[guardian-recovery] ${tag} recovery cancelled on chain: lock released`)
             delete acc.guardianRecovery
             this.store.save()
             break
