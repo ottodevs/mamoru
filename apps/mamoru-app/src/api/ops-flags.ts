@@ -12,7 +12,7 @@ type FlagRow = { flag: string; enabled: number; accounts?: string | null }
 const missingTable = (e: unknown) => /no such (table|column)/i.test(e instanceof Error ? e.message : String(e))
 
 /** otto/mamoru#217: the flags that honor an account scope. Every other flag ignores the `accounts` column. */
-export const SCOPABLE_FLAGS: readonly OpsFlagName[] = ['multichain_v6', 'multichain_v6_new', 'one_auth_v4', 'vaults_v7', 'base_v8', 'stables_lp_exit', 'yield_fee', 'second_method_required', 'engine_history_lean', 'deposit_first_empty']
+export const SCOPABLE_FLAGS: readonly OpsFlagName[] = ['multichain_v6', 'multichain_v6_new', 'one_auth_v4', 'vaults_v7', 'base_v8', 'stables_lp_exit', 'yield_fee', 'second_method_required', 'engine_history_lean', 'deposit_first_empty', 'user_report']
 
 /** Column value meaning "everyone", explicit. NULL means "carry the previous row's scope" (see effectiveScope). */
 export const SCOPE_EVERYONE = '*'
@@ -89,6 +89,16 @@ export async function secondMethodRequired(db: Db, env: 'prod' | 'beta'): Promis
  * for /api/session to fail.
  */
 export async function depositFirstFor(db: Db, account: { accountKey: string; address?: string | null }): Promise<boolean> {
+  return accountFlagFor(db, 'deposit_first_empty', account)
+}
+
+/** otto/mamoru#475: whether this account gets the REPORT action and its PDF. Same rule as depositFirstFor. */
+export async function userReportFor(db: Db, account: { accountKey: string; address?: string | null }): Promise<boolean> {
+  return accountFlagFor(db, 'user_report', account)
+}
+
+/** An account-scoped app flag: on for everyone, or on with the account's key or Safe address in its scope; a failed read is off. */
+async function accountFlagFor(db: Db, flag: OpsFlagName, account: { accountKey: string; address?: string | null }): Promise<boolean> {
   let state: OpsFlagState
   try {
     state = await readOpsFlagState(db)
@@ -96,8 +106,8 @@ export async function depositFirstFor(db: Db, account: { accountKey: string; add
     console.error('ops flags read failed', e instanceof Error ? e.message : String(e))
     return false
   }
-  if (state.flags.deposit_first_empty) return true
-  const scope = state.scopedFlags.deposit_first_empty
+  if (state.flags[flag]) return true
+  const scope = state.scopedFlags[flag]
   if (!scope) return false
   return scope.includes(account.accountKey.toLowerCase()) || (!!account.address && scope.includes(account.address.toLowerCase()))
 }

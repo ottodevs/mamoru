@@ -62,7 +62,7 @@ function header({ p, d }: Ctx, b: Box, images: ReportImages, preset: ReportPrese
     p.image('ImLogo', x, b.y + 6, 24, 24 * (images.logo.height / images.logo.width))
     x += 30
   }
-  x += p.text(x, b.y + 28, copy.wordmark.toLowerCase(), { font: SERIF, size: 26 }) + 8
+  x += p.text(x, b.y + 28, copy.wordmark, { font: SERIF, size: 26 }) + 8
   p.text(x, b.y + 27, copy.subtitle(d.range.days, preset), { font: SERIF, size: 11, color: C.muted })
   const r = b.x + b.w
   p.text(r, b.y + 10, copy.rangeLine(d.range.from, d.range.to, d.range.days), { font: MONO, size: 7, color: C.muted, align: 'right' })
@@ -76,6 +76,9 @@ function lead({ p, d }: Ctx, b: Box): number {
   return p.paragraph(b.x, b.y + 11, text, b.w, { font: SERIF, size: 9.6, leading: 12.5 })
 }
 
+/** "120" for a whole amount, "120.50" otherwise (the moves card holds two figures). */
+const whole = (c: number) => (c % 100 === 0 ? money(c).replace(/\.00$/, '') : money(c))
+
 function kpis({ p, d }: Ctx, b: Box) {
   const today = d.range.to === d.range.generatedAt.slice(0, 10)
   const r = d.rows
@@ -85,7 +88,7 @@ function kpis({ p, d }: Ctx, b: Box) {
     { label: copy.kpi.result, value: r ? signed(r.resultCents) : na, ex: copy.kpi.resultEx(d.resultPct) },
     { label: copy.kpi.yield, value: r ? signed(r.yieldCents) : na, ex: copy.kpi.yieldEx(d.savingsMovedCents) },
     { label: copy.kpi.price, value: r ? signed(r.priceCents) : na, ex: copy.kpi.priceEx },
-    { label: copy.kpi.moves, value: `+${money(d.moves.depositCents)} · –${money(d.moves.withdrawalCents)}`, ex: copy.kpi.movesEx, tint: C.moveTint },
+    { label: copy.kpi.moves, value: `+${whole(d.moves.depositCents)} / –${whole(d.moves.withdrawalCents)}`, ex: copy.kpi.movesEx, tint: C.moveTint },
     { label: copy.kpi.cost, value: r ? money(-r.feeCents) : na, ex: copy.kpi.costEx(r ? -r.networkCents : 0) },
   ]
   const g = 6
@@ -100,7 +103,7 @@ function kpis({ p, d }: Ctx, b: Box) {
     }
     // The figure shrinks until it fits the card (the moves card holds two).
     let size = 11.5
-    while (size > 7 && textWidth(c.value, MONO_B, size) > w - 22) size -= 0.5
+    while (size > 6 && textWidth(c.value, MONO_B, size) > w - 22) size -= 0.5
     p.text(x + 7, y + 9, c.value, { font: MONO_B, size })
     p.text(x + w - 7, y + 9, '$', { font: MONO, size: 7, color: C.muted, align: 'right' })
     p.paragraph(x + 7, y + 20, c.ex, w - 14, { font: SERIF, size: 6.3, color: C.muted, leading: 7.6 })
@@ -345,10 +348,16 @@ function inRangeBlock({ p, d }: Ctx, b: Box) {
   tableRows(p, { ...b, h: top - b.y + shown.length * 12 + 4 }, top, shown.map((r) => ({ label: `${r.label} · ${r.chain}`, value: `${r.pct.toLocaleString('en-US', { maximumFractionDigits: 1 })} %` })))
   const out = rows.filter((r) => r.outHours >= 0.5)
   const missed = out.some((r) => r.missedCents === null) ? null : out.reduce((n, r) => n + (r.missedCents ?? 0), 0)
-  const text = out.length ? copy.inRange.out(out, missed, out.reduce((n, r) => n + r.backInRange, 0)) : copy.inRange.allIn
   let y = top + shown.length * 12 + 9
   if (d.inRangeNotMeasured.length) y = p.paragraph(b.x + 9, y, copy.inRange.notMeasuredOn(d.inRangeNotMeasured), b.w - 18, { font: SERIF, size: 6.4, color: C.muted, leading: 7.8 }) + 2
-  p.paragraph(b.x + 9, y, text, b.w - 18, { font: SERIF, size: 6.6, leading: 8 })
+  if (!out.length) return void p.paragraph(b.x + 9, y, copy.inRange.allIn, b.w - 18, { font: SERIF, size: 6.6, leading: 8 })
+  // The lead in bold mono, the rest of the sentence after it (mockup of 4 Dec).
+  const lw = p.text(b.x + 9, y, copy.inRange.outLead, { font: MONO_B, size: 6 }) + 3
+  const words = copy.inRange.out(out, missed, out.reduce((n, r) => n + r.backInRange, 0)).split(' ')
+  let first = ''
+  while (words.length && textWidth(first ? `${first} ${words[0]}` : words[0]!, SERIF, 6.6) <= b.w - 18 - lw) first = first ? `${first} ${words.shift()}` : words.shift()!
+  p.text(b.x + 9 + lw, y, first, { font: SERIF, size: 6.6 })
+  if (words.length) p.paragraph(b.x + 9, y + 8, words.join(' '), b.w - 18, { font: SERIF, size: 6.6, leading: 8 })
 }
 
 function marketBlock({ p, d }: Ctx, b: Box) {

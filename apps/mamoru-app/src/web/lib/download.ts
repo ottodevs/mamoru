@@ -4,7 +4,11 @@ export function downloadJson(filename: string, data: unknown): void {
 
 /** otto/mamoru#471: any text file (History's CSV). */
 export function downloadText(filename: string, text: string, type: string): void {
-  const blob = new Blob([text], { type })
+  downloadBlob(filename, new Blob([text], { type }))
+}
+
+/** otto/mamoru#475: any file already in hand (the account report's PDF). */
+export function downloadBlob(filename: string, blob: Blob): void {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url

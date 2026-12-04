@@ -31,6 +31,8 @@ export type SessionView = {
   passkey?: PasskeyFlagsView
   /** otto/mamoru#521: the /ops flag deposit_first_empty covers this account: an empty account opens on the deposit-first Portfolio. Absent = off. */
   depositFirst?: boolean
+  /** otto/mamoru#475: the /ops flag user_report covers this account: Portfolio shows REPORT and GET .../report answers. Absent = off. */
+  userReport?: boolean
 }
 
 /** otto/mamoru#489: backupEligible false = device-bound (lost with the device); true + backedUp = synced by a password manager or platform. */
