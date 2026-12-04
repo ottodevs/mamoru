@@ -39,6 +39,7 @@ export function accountContext(row: AccountRow): AccountContext {
     saltNonce: row.salt_nonce,
     passkey: { credentialId: row.passkey_credential_id, x: row.passkey_x, y: row.passkey_y },
     ...(row.remote_json ? { remote: JSON.parse(row.remote_json) as RemoteSpec } : {}),
+    ...(row.guardian ? { guardian: row.guardian } : {}),
   }
 }
 

@@ -60,6 +60,9 @@ export function liveAccountFromContext(ctx: AccountContext, registry?: Registry)
   const owners = ctx.owners as Address[]
   const saltNonce = BigInt(ctx.saltNonce)
   const webauthn = webAuthnSigner(hexToBigInt(ctx.passkey.x), hexToBigInt(ctx.passkey.y), reg)
+  // otto/mamoru#512: a guardian is set in the setup of a plain home Safe only. A remote or V4 Safe derived from these keys
+  // would come without it (no recovery method there), so it is refused, fail closed, until its setup carries it.
+  if (ctx.guardian && (ctx.remote || ctx.oneAuth)) throw new Error('an account with a recovery guardian has no remote or V4 Safe yet')
   // otto/mamoru#293: a V4 remote Safe is MamoruActionPolicyV4's own derivation over the home account's keys.
   if (ctx.remote && isV4RemoteSpec(ctx.remote)) {
     const r = v4RemoteFromSpec({ address: ctx.remote.home ?? '0x', owners, passkey: ctx.passkey }, ctx.remote, reg)
@@ -76,10 +79,11 @@ export function liveAccountFromContext(ctx: AccountContext, registry?: Registry)
     return { safe: created.address, chainId: ctx.chainId, owners, saltNonce, webauthn, ...(registry ? { registry } : {}), setup: created.setup }
   }
   // otto/mamoru#251: the account's own Safe on a remote chain is rebuilt with its sessions, from the same keys.
-  const setup = ctx.remote ? remoteSafe(remoteInput(ctx, ctx.remote, reg)).setup : accountSetup(owners, saltNonce, webauthn, reg)
+  const setup = ctx.remote ? remoteSafe(remoteInput(ctx, ctx.remote, reg)).setup : accountSetup(owners, saltNonce, webauthn, reg, [], ctx.guardian as Address | undefined)
   const safe = counterfactualAddress(setup, reg)
   if (safe.toLowerCase() !== ctx.address.toLowerCase()) throw new Error(`counterfactual address ${safe} does not match context ${ctx.address}`)
-  return { safe, chainId: ctx.chainId, owners, saltNonce, webauthn, ...(registry ? { registry } : {}), ...(ctx.remote ? { setup } : {}) }
+  // A setup with a guardian is carried too, so `deployCall` deploys exactly it.
+  return { safe, chainId: ctx.chainId, owners, saltNonce, webauthn, ...(registry ? { registry } : {}), ...(ctx.remote || ctx.guardian ? { setup } : {}) }
 }
 
 /** SafeProxyFactory.createProxyWithNonce for the account. Any EOA can send it. */

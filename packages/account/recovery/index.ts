@@ -1,8 +1,9 @@
-import { concat, decodeFunctionData, encodeAbiParameters, encodeFunctionData, encodePacked, getContractAddress, keccak256, pad } from 'viem'
+import { concat, decodeFunctionData, encodeAbiParameters, encodeFunctionData, encodePacked, getAddress, getContractAddress, keccak256, pad } from 'viem'
 import type { Address, Hex } from '@mamoru/domain'
 import { baseRegistry, address, safeProxyFactoryAbi, smartSessionAbi, type Registry } from '@mamoru/registry'
 import { createProxyCall, safeInitializer, setupDelegate, type SafeSetup, type WebAuthnSigner } from '../safe/index.ts'
 import type { SmartSessionStruct } from '../sessions/index.ts'
+import { recoveryModule } from '../guardian/index.ts'
 
 /** SmartSession's install mode that enables the sessions in its init data with no owner signature (the Safe's setup is the owner's act). */
 export const SMART_SESSION_UNSAFE_ENABLE: Hex = '0x02'
@@ -33,10 +34,19 @@ export const SAFE_PROXY_141_CREATION_CODE: Hex =
  * otto/mamoru#251: with `sessions`, Smart Sessions is installed with them enabled (`smartSessionInstallData`), and the
  * address commits to them too: the account's Safe on another chain (`remoteSafe`, ../remote).
  */
-export function accountSetup(owners: Address[], saltNonce: bigint, webauthn: WebAuthnSigner | null, registry: Registry = baseRegistry, sessions: readonly SmartSessionStruct[] = []): SafeSetup {
+export function accountSetup(
+  owners: Address[],
+  saltNonce: bigint,
+  webauthn: WebAuthnSigner | null,
+  registry: Registry = baseRegistry,
+  sessions: readonly SmartSessionStruct[] = [],
+  guardian?: Address,
+): SafeSetup {
   if (owners.length === 0) throw new Error('at least one owner')
   const setup: SafeSetup = { owners, threshold: 1n, validators: [{ module: address('SmartSession', registry), initData: smartSessionInstallData(sessions) }], saltNonce }
   if (webauthn) setup.webauthn = { ...webauthn }
+  // otto/mamoru#512: the recovery file as guardian of the 7-day SocialRecoveryModule, from the Safe's first block.
+  if (guardian) setup.guardian = { module: recoveryModule(registry), guardian: getAddress(guardian) }
   setupDelegate(setup, registry)
   return setup
 }
@@ -82,6 +92,8 @@ export type RecoveryKit = {
     attesterThreshold: number
   }
   owners: Address[]
+  /** otto/mamoru#512: the guardian the setup gives the recovery module (Candide SocialRecoveryModule, 7 days). Absent: none. */
+  guardian?: { module: Address; address: Address; threshold: '1' }
   permissionIds: Hex[]
   tokenIds: string[]
   walkaway: typeof WALKAWAY_DOC
@@ -94,11 +106,13 @@ export type RecoveryKitInput = {
   webauthn: WebAuthnSigner | null
   permissionIds: Hex[]
   tokenIds: bigint[]
+  /** otto/mamoru#512: the recovery file's address, guardian of the recovery module set in the setup. */
+  guardian?: Address
 }
 
 /** Copies only the listed fields: extra fields on the input never reach the kit. */
 export function recoveryKit(input: RecoveryKitInput): RecoveryKit {
-  const setup = accountSetup([...input.owners], input.saltNonce, input.webauthn)
+  const setup = accountSetup([...input.owners], input.saltNonce, input.webauthn, baseRegistry, [], input.guardian)
   const delegate = setupDelegate(setup)
   return {
     chainId: input.chainId,
@@ -130,6 +144,7 @@ export function recoveryKit(input: RecoveryKitInput): RecoveryKit {
       attesterThreshold: 1,
     },
     owners: [...setup.owners],
+    ...(setup.guardian ? { guardian: { module: setup.guardian.module, address: setup.guardian.guardian, threshold: '1' } } : {}),
     permissionIds: [...input.permissionIds],
     tokenIds: input.tokenIds.map((t) => t.toString()),
     walkaway: WALKAWAY_DOC,

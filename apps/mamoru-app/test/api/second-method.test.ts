@@ -1,7 +1,8 @@
-// otto/mamoru#495: a new account proves a second method (recovery file or own wallet) before it exists. Its Safe is
-// created with owners [passkey signer, backup], threshold 1, and no address is answered before the backup is proven.
-// The /ops flag second_method_required (D1, scoped by env) makes that the only way to create an account; off, onboarding
-// is as before.
+// otto/mamoru#495: a new account proves a second method (recovery file or own wallet) before it exists, and the
+// registered passkey signs that choice (#498 audit). A wallet makes owners [passkey signer, wallet]; a recovery file
+// (otto/mamoru#512) is the guardian of the 7-day recovery module set in the Safe's setup, owners [passkey signer].
+// No address is answered before the second method is proven. The /ops flag second_method_required (D1, scoped by env)
+// cannot refuse a signup client that does not offer the second step (the signup screen today).
 import { describe, expect, test } from 'bun:test'
 import { getAddress, hexToBigInt } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
@@ -14,6 +15,7 @@ import { webAuthnSigner } from '@mamoru/account/safe'
 import { accountOwners, counterfactualAccount, passkeySigner, saltNonceOf } from '../../src/api/onboarding/account.ts'
 import { accountContext } from '../../src/api/accounts/operator.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
+import { RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { harness, PASSKEY_A, PASSKEY_B, possessionProof, register, registrationProof, sessionCookie } from './helpers.ts'
 
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
@@ -44,29 +46,66 @@ async function challenge(h: H, cookie: string, addr: string = BACKUP.address, ki
   return h.post('/api/onboarding/second-method/challenge', { address: addr, kind }, { cookie })
 }
 
-/** The whole second step: challenge for `signer`'s address, signed by `signer`, submitted. */
+/** The registered passkey's assertion over a second-method binding challenge. */
+const bind = (ch: SecondMethodChallenge, passkey = PASSKEY_A) => possessionProof(passkey, { challenge: ch.passkeyChallenge, token: '' } as unknown as SignInChallenge)
+
+/** The whole second step: challenge for `signer`'s address, signed by `signer` and bound by the passkey, submitted. */
 async function prove(h: H, cookie: string, signer = BACKUP, kind = 'recovery-file') {
   const ch = (await (await challenge(h, cookie, signer.address, kind)).json()) as SecondMethodChallenge
   const signature = await signer.signMessage({ message: ch.message })
-  return { ch, res: await h.post('/api/onboarding/second-method', { token: ch.token, proof: { kind, address: signer.address, message: ch.message, signature } }, { cookie }) }
+  const { token: _t, ...passkey } = await bind(ch)
+  return { ch, res: await h.post('/api/onboarding/second-method', { token: ch.token, proof: { kind, address: signer.address, message: ch.message, signature }, passkey }, { cookie }) }
 }
 
 describe('second method before the account exists (#495)', () => {
-  test('with the flag on, an account with the passkey as its only owner is refused, and nothing is written', async () => {
-    const h = on()
-    const res = await register(h, PASSKEY_A)
-    expect(res.status).toBe(400)
-    expect(await code(res)).toBe('ONB_SECOND_METHOD_REQUIRED')
-    expect(res.headers.get('set-cookie')).toBeNull()
-    expect(count(h, 'accounts')).toBe(0)
-    expect(count(h, 'users')).toBe(0)
-    expect(count(h, 'onboarding_pending')).toBe(0)
-    // Refused before the challenges are spent: nothing recorded.
-    expect(count(h, 'auth_challenge_used')).toBe(0)
-  })
+  // #498 audit P1: the signup screen never sends secondMethod; the flag on must not refuse it.
+  for (const scope of ['*', 'prod']) {
+    test(`flag on (${scope}): the signup screen as it is (no second step) still creates its account`, async () => {
+      const h = harness()
+      flag(h, true, scope)
+      const res = await register(h, PASSKEY_A)
+      expect(res.status).toBe(201)
+      expect(((await res.json()) as OwnerResponse).owners).toEqual([SIGNER])
+      expect(count(h, 'accounts')).toBe(1)
+      expect(count(h, 'onboarding_pending')).toBe(0)
+    })
+  }
 
   for (const flagOn of [true, false]) {
-    test(`flag ${flagOn ? 'on' : 'off'}: passkey, then backup; the address exists only once the backup is proven, owners [passkey, backup]`, async () => {
+    test(`flag ${flagOn ? 'on' : 'off'}: passkey, then a recovery file; the address exists only once it is proven; owners [passkey], the file is the guardian`, async () => {
+      const h = flagOn ? on() : harness()
+      const cookie = sessionCookie(await pending(h))
+      const { ch, res } = await prove(h, cookie)
+      expect(res.status).toBe(201)
+      const owner = (await res.json()) as OwnerResponse
+      expect(owner.owners).toEqual([SIGNER])
+      expect(owner.guardian).toBe(BACKUP.address)
+      const setup = accountSetup([SIGNER], saltNonceOf(owner.accountKey), passkeySigner(PASSKEY_A.x, PASSKEY_A.y), baseRegistry, [], BACKUP.address)
+      expect(setup.guardian).toEqual({ module: RECOVERY_MODULE, guardian: BACKUP.address })
+      const expected = counterfactualAddress(setup)
+      expect(owner.address).toBe(expected)
+      expect(ch.account).toBe(expected)
+      // Not the address of the same passkey without the guardian, nor with the file as owner.
+      expect(expected).not.toBe(counterfactualAccount(owner.accountKey, PASSKEY_A).address)
+      expect(expected).not.toBe(counterfactualAccount(owner.accountKey, PASSKEY_A, BACKUP.address).address)
+      const row = rowOf(h, owner.accountKey)
+      expect(JSON.parse(row.owners_json)).toEqual([SIGNER])
+      expect(row.guardian).toBe(BACKUP.address)
+      // No owner-set record: a guardian is no owner.
+      expect(h.db.raw.query('SELECT * FROM account_owner_sets WHERE account_key = ?').get(owner.accountKey)).toBeNull()
+      // The operator rebuilds the address with the guardian; the kit carries it.
+      const live = liveAccountFromContext(accountContext(row), baseRegistry)
+      expect(live.safe).toBe(expected)
+      expect(live.setup?.guardian?.guardian).toBe(BACKUP.address)
+      const kit = (await (await h.request(`/api/onboarding/kit?accountKey=${owner.accountKey}`, { cookie })).json()) as RecoveryKit
+      expect(kit.address).toBe(expected)
+      expect(kit.owners).toEqual([SIGNER])
+      expect(kit.guardian).toEqual({ module: RECOVERY_MODULE, address: BACKUP.address, threshold: '1' })
+      // A remote or V4 Safe from these keys would come without the guardian: refused.
+      expect(() => liveAccountFromContext({ ...accountContext(row), oneAuth: { sessionKey: OTHER.address, capUsdc: '1' } }, baseRegistry)).toThrow('recovery guardian')
+    })
+
+    test(`flag ${flagOn ? 'on' : 'off'}: passkey, then own wallet; the address exists only once the wallet is proven, owners [passkey, wallet]`, async () => {
       const h = flagOn ? on() : harness()
       const first = await pending(h)
       expect(first.status).toBe(202)
@@ -80,10 +119,11 @@ describe('second method before the account exists (#495)', () => {
       expect((view0 as { address?: string }).address).toBeUndefined()
       expect(await (await h.request('/api/onboarding/second-method', { cookie })).json()).toEqual(body)
 
-      const { ch, res } = await prove(h, cookie)
+      const { ch, res } = await prove(h, cookie, BACKUP, 'wallet')
       expect(res.status).toBe(201)
       const owner = (await res.json()) as OwnerResponse
       expect(owner.owners).toEqual([SIGNER, BACKUP.address])
+      expect(owner.guardian).toBeUndefined()
       const expected = counterfactualAddress(accountSetup([SIGNER, BACKUP.address], saltNonceOf(owner.accountKey), passkeySigner(PASSKEY_A.x, PASSKEY_A.y)))
       expect(owner.address).toBe(expected)
       // The text the backup signed named that very Safe.
@@ -96,7 +136,7 @@ describe('second method before the account exists (#495)', () => {
       expect(row).toMatchObject({ address: expected, passkey_credential_id: PASSKEY_A.credentialId, env: 'prod', is_test: 0 })
       expect(row.passkey_backup_eligible).not.toBeNull()
       const set = h.db.raw.query('SELECT * FROM account_owner_sets WHERE account_key = ?').get(owner.accountKey) as Record<string, string>
-      expect(set).toMatchObject({ backup: BACKUP.address, backup_kind: 'recovery-file' })
+      expect(set).toMatchObject({ backup: BACKUP.address, backup_kind: 'wallet' })
       expect(JSON.parse(set.owners_json!)).toEqual([SIGNER, BACKUP.address])
       expect(count(h, 'onboarding_pending')).toBe(0)
 
@@ -114,7 +154,7 @@ describe('second method before the account exists (#495)', () => {
   test('the operator, a remote and a V4 owner state derive from the same ordered owners', async () => {
     const h = on()
     const cookie = sessionCookie(await pending(h))
-    const owner = (await (await prove(h, cookie)).res.json()) as OwnerResponse
+    const owner = (await (await prove(h, cookie, BACKUP, 'wallet')).res.json()) as OwnerResponse
     const row = rowOf(h, owner.accountKey)
     // The context the Worker sends the operator rebuilds the stored address (the operator refuses a mismatch).
     const live = liveAccountFromContext(accountContext(row), baseRegistry)
@@ -152,6 +192,30 @@ describe('second method before the account exists (#495)', () => {
     expect(view.address).toBe(owner.address)
     expect((await register(before, PASSKEY_A, { cookie })).status).toBe(200)
     expect(JSON.parse(rowOf(before, owner.accountKey).owners_json)).toEqual([SIGNER])
+  })
+
+  test('the passkey binds the second method: a session cookie alone cannot choose it (#498 audit P1)', async () => {
+    const h = on()
+    const cookie = sessionCookie(await pending(h))
+    // Whoever holds the cookie asks for their own address and signs with it, but has no passkey assertion over it.
+    const send = async (ch: SecondMethodChallenge, passkey?: unknown) =>
+      h.post('/api/onboarding/second-method', { token: ch.token, proof: { kind: 'wallet', address: OTHER.address, message: ch.message, signature: await OTHER.signMessage({ message: ch.message }) }, ...(passkey ? { passkey } : {}) }, { cookie })
+    const ch1 = (await (await challenge(h, cookie, OTHER.address)).json()) as SecondMethodChallenge
+    expect(await code(await send(ch1))).toBe('ONB_SECOND_METHOD_REFUSED')
+    // Another passkey's assertion over the right binding.
+    const ch2 = (await (await challenge(h, cookie, OTHER.address)).json()) as SecondMethodChallenge
+    const { token: _a, ...byB } = await bind(ch2, PASSKEY_B)
+    expect((await send(ch2, byB)).status).toBe(400)
+    // The account's passkey over another binding (the one it gave for the owner's own file), replayed for this address.
+    const mine = (await (await challenge(h, cookie, BACKUP.address, 'recovery-file')).json()) as SecondMethodChallenge
+    const ch3 = (await (await challenge(h, cookie, OTHER.address)).json()) as SecondMethodChallenge
+    const { token: _b, ...forMine } = await bind(mine)
+    expect((await send(ch3, forMine)).status).toBe(400)
+    // The binding commits to the kind too: a wallet's binding does not pass for a recovery file.
+    expect(mine.passkeyChallenge).not.toBe(((await (await challenge(h, cookie, BACKUP.address, 'wallet')).json()) as SecondMethodChallenge).passkeyChallenge)
+    expect(count(h, 'accounts')).toBe(0)
+    // The owner, with the passkey: created.
+    expect((await prove(h, cookie)).res.status).toBe(201)
   })
 
   test('refusals: another key signs, the token is replayed, the backup is the signer, no session, another passkey', async () => {
@@ -208,7 +272,7 @@ describe('second method before the account exists (#495)', () => {
     expect(count(h, 'accounts')).toBe(0)
   })
 
-  test('scoped by env: beta alone requires it, prod onboards as before; off again means off', async () => {
+  test('scoped by env: beta on does not refuse the signup screen there either; prod onboards as before', async () => {
     const h = harness()
     flag(h, true, 'beta')
     const BETA = 'https://beta.mamoru.lol'
@@ -219,16 +283,10 @@ describe('second method before the account exists (#495)', () => {
       const possession = await possessionProof(PASSKEY_A, (await (await postBeta('/api/onboarding/possession-challenge', {})).json()) as SignInChallenge, site)
       return postBeta('/api/onboarding/owner', { passkey: PASSKEY_A, proof, possession })
     }
-    const refused = await registerOnBeta()
-    expect(refused.status).toBe(400)
-    expect(await code(refused)).toBe('ONB_SECOND_METHOD_REQUIRED')
-    // prod is outside the scope: one owner, as today.
+    expect((await registerOnBeta()).status).toBe(201)
     const prod = await register(h, PASSKEY_B)
     expect(prod.status).toBe(201)
     expect(((await prod.json()) as OwnerResponse).owners).toEqual([SIGNER])
-    // Turned off (the scope carries, the flag is off): beta onboards as before too.
-    flag(h, false)
-    expect((await registerOnBeta()).status).toBe(201)
   })
 
   test('a pending passkey expires after 24 hours', async () => {
@@ -243,12 +301,12 @@ describe('second method before the account exists (#495)', () => {
     expect(count(h, 'accounts')).toBe(0)
   })
 
-  test('a recovery file and a wallet name the same Safe for the same backup; the backup is checksummed', async () => {
+  test('a recovery file (guardian) and a wallet (owner) name different Safes for the same address; the address is checksummed', async () => {
     const h = on()
     const cookie = sessionCookie(await pending(h))
     const a = (await (await challenge(h, cookie, BACKUP.address.toLowerCase(), 'wallet')).json()) as SecondMethodChallenge
     const b = (await (await challenge(h, cookie, BACKUP.address, 'recovery-file')).json()) as SecondMethodChallenge
-    expect(a.account).toBe(b.account)
+    expect(a.account).not.toBe(b.account)
     expect(a.message).toContain(`Backup: ${getAddress(BACKUP.address)}`)
     expect(a.nonce).not.toBe(b.nonce)
   })

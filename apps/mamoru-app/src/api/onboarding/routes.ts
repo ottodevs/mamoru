@@ -25,7 +25,7 @@ async function jsonBody(c: Context): Promise<Record<string, unknown> | null> {
 }
 
 function ownerResponse(row: AccountRow): OwnerResponse {
-  return { accountKey: row.account_key, chainId: row.chain_id, address: row.address, owners: ownersOf(row), deployed: false }
+  return { accountKey: row.account_key, chainId: row.chain_id, address: row.address, owners: ownersOf(row), ...(row.guardian ? { guardian: row.guardian } : {}), deployed: false }
 }
 
 export const onboarding = new Hono<AppEnv>()
@@ -89,11 +89,12 @@ onboarding.post('/owner', async (c) => {
   // pass that check against itself).
   const env = envOfHostname(url.hostname)
   if (!env) return notRegistered(c, 'unrecognized host')
-  // otto/mamoru#495: with the /ops flag second_method_required on for this env, an account with the passkey as its only
-  // owner is never created, so no address is answered for one. Refused before any challenge is spent: the same passkey
-  // can still go the second-method way.
+  // otto/mamoru#495: the /ops flag second_method_required asks new accounts for a second method. The signup screen does
+  // not offer one yet (it never sends secondMethod), so refusing here would refuse every signup (#498 audit, P1): until
+  // that screen ships, a client that does not ask for the second-method path is answered as before, and the flag is
+  // only logged. The screen's change turns this back into a refusal, with its test.
   if (!wantsSecond && (await secondMethodRequired(db, env))) {
-    return apiError(c, 400, 'Add a second way to sign (a recovery file or your own wallet) before your account is created.', 'ONB_SECOND_METHOD_REQUIRED')
+    console.log('second_method_required is on but this signup client offers no second method: created as before')
   }
 
   // Anonymous from here: bounded per client IP, and nothing is written before the registration data checks out.
@@ -212,7 +213,7 @@ onboarding.get('/kit', async (c) => {
   const row = await ownedSleeve(c, session.userId, accountKey)
   if (!row) return accountNotFound(c)
   c.set('accountKey', row.account_key)
-  const kit = recoveryKit({ chainId: row.chain_id, owners: ownersOf(row), saltNonce: BigInt(row.salt_nonce), webauthn: passkeySigner(row.passkey_x, row.passkey_y), permissionIds: [], tokenIds: [] })
+  const kit = recoveryKit({ chainId: row.chain_id, owners: ownersOf(row), saltNonce: BigInt(row.salt_nonce), webauthn: passkeySigner(row.passkey_x, row.passkey_y), permissionIds: [], tokenIds: [], ...(row.guardian ? { guardian: row.guardian } : {}) })
   if (kit.address.toLowerCase() !== row.address.toLowerCase()) return apiError(c, 500, 'The recovery kit does not match the stored account address.')
   c.header('content-disposition', `attachment; filename="mamoru-recovery-kit-${row.address}.json"`)
   c.header('cache-control', 'no-store')

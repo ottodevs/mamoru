@@ -38,13 +38,16 @@ export function accountOwners(backup?: Address): Address[] {
 }
 
 /**
- * Counterfactual Safe on Base whose address commits to the passkey and, with a backup, to the backup as second owner.
+ * Counterfactual Safe on Base whose address commits to the passkey and, with a backup, to the backup as second owner;
+ * with a guardian (otto/mamoru#512: the recovery file), to that guardian of the 7-day recovery module set in the setup.
  * Nothing is signed or sent. Every other derivation (operator context, recovery kit, a remote or sibling Safe) reads
  * the stored owners_json, so the backup is in all of them.
  */
-export function counterfactualAccount(accountKey: string, passkey: { x: Hex0x; y: Hex0x }, backup?: Address) {
+export function counterfactualAccount(accountKey: string, passkey: { x: Hex0x; y: Hex0x }, backup?: Address, guardian?: Address) {
+  if (backup && guardian) throw new Error('one second method: a backup owner or a guardian')
   const owners = accountOwners(backup)
   const saltNonce = saltNonceOf(accountKey)
   const webauthn = passkeySigner(passkey.x, passkey.y)
-  return { owners, saltNonce, webauthn, address: counterfactualAddress(accountSetup(owners, saltNonce, webauthn)) }
+  const g = guardian ? getAddress(guardian) : undefined
+  return { owners, saltNonce, webauthn, ...(g ? { guardian: g } : {}), address: counterfactualAddress(accountSetup(owners, saltNonce, webauthn, baseRegistry, [], g)) }
 }

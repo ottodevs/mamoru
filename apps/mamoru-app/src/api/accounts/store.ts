@@ -32,6 +32,11 @@ export type AccountRow = {
   passkey_transports?: string | null
   /** otto/mamoru#251: the RemoteSpec (JSON) of an account that is the remote Safe of a Base account; null on Base and on every account before the migration. */
   remote_json?: string | null
+  /**
+   * otto/mamoru#512: the recovery file's address, guardian of the 7-day SocialRecoveryModule set inside the Safe's setup
+   * (so the address commits to it). Null on every account created without one.
+   */
+  guardian?: Address | null
 }
 
 /** The owner's default sleeve: the Base account (otto/mamoru#67: a Monad sleeve is never the one a session opens on). */
@@ -133,6 +138,8 @@ export function ownedAccount(db: Db, userId: string, accountKey: string): Promis
 const MISSING_COLUMN = /no such column|has no column named/i
 
 export async function insertAccount(db: Db, row: AccountRow): Promise<boolean> {
+  // otto/mamoru#512: a guardian derives the address, so its row is written with it in one statement or not at all.
+  if (row.guardian) return insertAccountWithGuardian(db, row)
   try {
     await db
     .prepare(
@@ -155,6 +162,25 @@ export async function insertAccount(db: Db, row: AccountRow): Promise<boolean> {
 }
 
 /** The 15-column INSERT this function ran before XXXX_passkey_verified_at.sql; falls back to the 13-column one before 0007. */
+async function insertAccountWithGuardian(db: Db, row: AccountRow): Promise<boolean> {
+  try {
+    await db
+      .prepare(
+        `INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y,
+          salt_nonce, preset, policy_version, recovery_ack_at, created_at, env, is_test, passkey_verified_at, guardian) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        row.account_key, row.user_id, row.chain_id, row.address, row.owners_json, row.passkey_credential_id, row.passkey_x, row.passkey_y,
+        row.salt_nonce, row.preset, row.policy_version, row.recovery_ack_at, row.created_at, row.env, row.is_test, row.passkey_verified_at ?? null, row.guardian ?? null,
+      )
+      .run()
+    return true
+  } catch (e) {
+    if (/UNIQUE constraint failed/i.test(e instanceof Error ? e.message : String(e))) return false
+    throw e
+  }
+}
+
 async function insertAccountWithoutVerifiedAt(db: Db, row: AccountRow): Promise<boolean> {
   try {
     await db

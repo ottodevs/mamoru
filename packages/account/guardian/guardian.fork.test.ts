@@ -4,6 +4,7 @@
 // Per chain:
 // 1. A new account is deployed by its first userOp (initCode = the account's SafeProxyFactory call), whose callData,
 //    signed by the passkey, enables the module and adds the file as the one guardian (threshold 1).
+// 1b. A new account created with the guardian in its Safe setup (onboarding): any plain factory deploy holds it.
 // 2. An existing account (deployed with the passkey alone) gets the same through an owner Safe transaction (planGuardian).
 // 3. The file signs a recovery request (EIP-712); the relayer sends it: the file holds no gas. Finalize is refused before
 //    7 days; the passkey still moves funds during the wait; the passkey cancels; the old signature cannot be replayed;
@@ -163,6 +164,38 @@ for (const chain of CHAINS) {
         expect(guardianMethods(r)).toEqual({ signing: 1, recovery: 1, ok: true })
         // Safe7579 is still the account's adapter.
         expect(r.modules.map((m) => m.toLowerCase())).toContain(address('Safe7579', reg).toLowerCase())
+      },
+      LONG,
+    )
+
+    test(
+      'new account (#512 onboarding): the guardian is in the Safe setup, so a plain factory deploy by anyone holds it',
+      async () => {
+        const setup = accountSetup([SIGNER], 0x512cn, webAuthnSigner(passkey.x, passkey.y, reg), reg, [], file.address)
+        const safe = counterfactualAddress(setup, reg)
+        // The address commits to the guardian: the same keys without it are another Safe.
+        expect(safe).not.toBe(counterfactualAddress(accountSetup([SIGNER], 0x512cn, webAuthnSigner(passkey.x, passkey.y, reg), reg), reg))
+        expect(await pc.getCode({ address: safe })).toBeUndefined()
+        const call = createProxyCall(setup, reg)
+        const created = parseEventLogs({ abi: safeProxyFactoryAbi, logs: (await send(call.to, call.data)).logs, eventName: 'ProxyCreation' })
+        expect(getAddress(created[0]!.args.proxy)).toBe(safe)
+        const r = safeOf(await read(safe))
+        expect(r).toMatchObject({ owners: [SIGNER], threshold: 1n, moduleEnabled: true, guardians: [file.address], guardianThreshold: 1n, request: null })
+        expect(r.modules.map((m) => m.toLowerCase())).toContain(address('Safe7579', reg).toLowerCase())
+        expect(guardianMethods(r)).toEqual({ signing: 1, recovery: 1, ok: true })
+        // The passkey configured in the same setup signs; the file can start a recovery; the passkey cancels it.
+        await pc.request({ method: 'anvil_setBalance', params: [safe, '0x100'] } as never)
+        const out: SafeTx = { to: relayer, value: 1n, data: '0x', operation: 0, nonce: await nonceOf(safe) }
+        await exec(safe, out, signSafeTxWithPasskey(passkey, safe, chainId, out))
+        const owner = deriveRecoveryOwner(FILE_KEY, safe)
+        const p = { chainId, safe, newOwners: [owner.address], nonce: r.recoveryNonce, registry: reg }
+        const c = recoveryRequestCall({ ...p, guardian: file.address, signature: await signRecoveryRequest(file, p), guardians: r.guardians })
+        expect((await send(c.to, c.data)).status).toBe('success')
+        expect(safeOf(await read(safe)).request?.newOwners).toEqual([owner.address])
+        const cancel = cancelRecoveryTx(await nonceOf(safe), reg)
+        await exec(safe, cancel, signSafeTxWithPasskey(passkey, safe, chainId, cancel))
+        expect(safeOf(await read(safe)).request).toBeNull()
+        await holds(safe)
       },
       LONG,
     )
