@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { AppConfig } from '@mamoru/domain'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router'
@@ -9,7 +11,7 @@ import { greeting, VisitorView } from '../../src/web/components/visitor.tsx'
 import { fixtureClient, fixtureConfig } from '../../src/web/fixtures/client.ts'
 import { fixtureStats } from '../../src/web/fixtures/stats.ts'
 import { buildRouter } from '../../src/web/router.tsx'
-import { autoCard, cardOf, pageOf, type AuthCard } from '../../src/web/routes/index.tsx'
+import { cardOf, pageOf, visitorAutoCard, type AuthCard } from '../../src/web/routes/index.tsx'
 import { render } from './render.ts'
 
 // otto/mamoru#520: a visitor without an account, behind the /ops flag visitor_example (AppConfig.visitorExample).
@@ -176,20 +178,30 @@ describe('review of PR 534', () => {
  */
 type World = { visitor: boolean; configSettled: boolean; tab: Tab; returning: boolean; creating: boolean; cards: boolean; act?: AuthCard }
 function shell(steps: Partial<World>[]) {
-  let decided: AuthCard | undefined
+  let opened: 'signin' | 'create' | null = null
+  let auto: AuthCard | undefined
   let choice: AuthCard | undefined
+  let prev: { layout: ReturnType<typeof pageOf>; card: AuthCard } | null = null
   let w: World = { visitor: false, configSettled: false, tab: 'portfolio', returning: false, creating: false, cards: true }
   return steps.map((step) => {
     const { act, ...rest } = step
     w = { ...w, ...rest }
     if (act !== undefined) choice = act
-    // As AppShell: leaving the signed-out shell ends the decision in render, and the visitor's choice in an effect after it
-    // (so the render that leaves still sees the old choice: cardOf alone must show no card there).
-    if (!w.cards) decided = undefined
-    if (w.cards && decided === undefined) decided = autoCard({ returning: w.returning || w.tab === 'positions' || w.tab === 'history', configSettled: w.configSettled, visitor: w.visitor, tab: w.tab })
-    const out = { page: pageOf({ cards: w.cards, visitor: w.visitor, tab: w.tab }), card: cardOf({ cards: w.cards, creating: w.creating, choice, decided }) }
+    if (!w.cards) {
+      opened = null
+      auto = undefined
+    }
+    const returning = w.returning || w.tab === 'positions' || w.tab === 'history'
+    if (w.cards && opened === null) opened = returning ? 'signin' : 'create'
+    if (w.cards && auto === undefined) auto = visitorAutoCard({ returning, tab: w.tab })
+    const layout = pageOf({ cards: w.cards, visitor: w.visitor, tab: w.tab })
+    const carried = prev && prev.layout !== layout ? prev.card : null
+    const card = cardOf({ cards: w.cards, creating: w.creating, choice, carried, layout, tab: w.tab, configSettled: w.configSettled, opened, visitorAuto: auto ?? null })
+    // As AppShell: a carried card becomes the visitor's; leaving the shell ends the choice (an effect, after this render).
+    if (carried !== null && choice === undefined && w.cards) choice = carried
+    prev = { layout, card }
     if (!w.cards) choice = undefined
-    return out
+    return { page: layout, card }
   })
 }
 const cardsOf = (steps: Partial<World>[]) => shell(steps).map((r) => r.card)
@@ -231,10 +243,12 @@ describe('review of PR 534, round 5', () => {
   test('Stats is public: no card opens there by itself, for a returning owner either, flag on or off', () => {
     for (const visitor of [true, false]) expect(cardsOf([{ tab: 'stats', returning: true, visitor, configSettled: true }])).toEqual([null])
   })
-  test('the decision on Stats is frozen: going to another tab never opens a card by itself', () => {
-    for (const visitor of [true, false]) {
-      expect(cardsOf([{ tab: 'stats', visitor, configSettled: true }, { tab: 'positions' }, { tab: 'history' }, { tab: 'portfolio', returning: true }])).toEqual([null, null, null, null])
-    }
+  test('flag on, the decision on Stats is frozen: going to another tab never opens a card by itself', () => {
+    expect(cardsOf([{ tab: 'stats', visitor: true, configSettled: true }, { tab: 'positions' }, { tab: 'history' }, { tab: 'portfolio', returning: true }])).toEqual([null, null, null, null])
+  })
+  test('flag off, as before #520: Stats then Portfolio opens the card decided when the cards started', () => {
+    expect(cardsOf([{ tab: 'stats', configSettled: true }, { tab: 'portfolio' }])).toEqual([null, 'create'])
+    expect(cardsOf([{ tab: 'stats', configSettled: true, returning: true }, { tab: 'portfolio' }])).toEqual([null, 'signin'])
   })
   test('a card opened on Stats is the visitor\'s, and stays until they close it', () => {
     expect(cardsOf([{ tab: 'stats', configSettled: true }, { act: 'signin' }, { tab: 'portfolio' }, { act: null }])).toEqual([null, 'signin', 'signin', null])
@@ -242,7 +256,36 @@ describe('review of PR 534, round 5', () => {
   test('no card outside the signed-out shell, and the choice ends with it: a session error, then signed out again', () => {
     expect(cardsOf([{ visitor: true, configSettled: true }, { act: 'create' }, { cards: false }, { cards: true, returning: true }])).toEqual([null, 'create', null, 'signin'])
   })
-  test('every card can be closed, in both layouts and on Stats', async () => {
-    for (const [path, config] of [['/positions', on], ['/positions', 'pending'], ['/', fixtureConfig]] as const) expect((await app(path, config)).html).toContain('data-testid="card-close"')
+  test('flag on, every card can be closed, also once the page under it is no longer the visitor\'s', async () => {
+    expect((await app('/positions', on)).html).toContain('data-testid="card-close"')
   })
+  test('flag off: no "Not now", no Sign in / Open account box', async () => {
+    for (const path of ['/', '/positions', '/history', '/stats']) {
+      const { html } = await app(path, fixtureConfig)
+      expect(html).not.toContain('card-close')
+      expect(html).not.toContain('cards-closed')
+    }
+  })
+})
+
+describe('flag off: the signed-out app as main renders it', () => {
+  // __golden__/signed-out-*.html were rendered from main (220b30b3, this branch's base) with the same query data, flag off.
+  // The card is the same markup; only its place differs: main draws it as the last child of <main>, this branch as the
+  // shell's second child right after it (the one slot that keeps it mounted across a layout switch). Both are the same
+  // fixed overlay, so nothing on screen moves; the comparison puts it back where main had it.
+  const golden = (f: string) => readFileSync(join(import.meta.dir, '__golden__', f), 'utf8').trimEnd()
+  const asMain = (html: string) => {
+    const at = html.lastIndexOf('</main><div class="fixed inset-0')
+    if (at === -1) return html
+    // The card runs to the router's scroll-restoration script that follows the shell, or to the end.
+    const rest = html.slice(at + '</main>'.length)
+    const end = rest.indexOf('<script>')
+    const card = end === -1 ? rest : rest.slice(0, end)
+    return `${html.slice(0, at)}${card}</main>${end === -1 ? '' : rest.slice(end)}`
+  }
+  for (const [path, name] of [['/', 'root'], ['/stats', 'stats'], ['/positions', 'positions'], ['/history', 'history']] as const) {
+    test(`${path}: identical to main`, async () => {
+      expect(asMain((await app(path, fixtureConfig)).html)).toBe(golden(`signed-out-${name}.html`))
+    })
+  }
 })
