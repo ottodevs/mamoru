@@ -882,6 +882,8 @@ export async function bootOperator(o: BootOptions) {
       ...(o.blockTimeMs !== undefined ? { blockTimeMs: o.blockTimeMs } : {}),
       rpcBudget: rpcBudget(rpcMetrics),
       watchClient,
+      // otto/mamoru#501: funding's Safe reads kept while the chain tail watches the Safe (null with MAMORU_CHAIN_TAIL off).
+      fundingTail: proxy.chainTail,
       ...knobs,
       trustedClients: parseTrustedRpc(o.trustedRpc).map((t) => ({ label: t.label, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) })),
       ...(settings ? { settings, opsFlags: () => settings.flags(), opsScopedFlags: () => settings.scopedFlags() } : {}),

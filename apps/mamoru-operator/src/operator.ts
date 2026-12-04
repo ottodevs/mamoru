@@ -58,6 +58,7 @@ import { isTerminal } from '@mamoru/journal'
 import type { RpcBudget } from './budget.ts'
 import { MAX_INVENTORY, POSITION_DUST_USDC, amountsForLiquidity, idleTokens, inUsdc, livePool, nativePricePool, positionUsdc, positionView, priceOf, readSafe, usdcPools, writeRefusal, type PoolPosition, type SafeRead } from './chain.ts'
 import { FundingCache, fundingCacheKey, isAccountKey } from './funding-cache.ts'
+import { FUNDING_TAIL_MS, FundingTailWatch, fundingTokens, type TailWatch } from './funding-tail.ts'
 import { coverAfterLook, mergeMints, mintsOf, type CoverAccount, type MintRow } from './flow-cover.ts'
 import { balanceMoves, DEPOSIT_BACKFILL_SECONDS, DEPOSIT_CONFIRM_SECONDS, DEPOSIT_LOOK_BLOCKS, DEPOSIT_PAGE_BLOCKS, depositId, depositOpView, depositRange, depositsOf, mergeDeposits, readTransfersIn, type DepositRow } from './deposits.ts'
 import { exposureOf, joinReads, totalOf, type ChainExposure, type Covered, type ExposureWire, type PeerExposure, type PeerRead } from './exposure.ts'
@@ -750,6 +751,11 @@ export type OperatorConfig = {
   rpcBudget?: RpcBudget
   /** Client of the armed watcher's batched balance reads, so the counters tell them apart; absent: the operator's client. */
   watchClient?: PublicClient
+  /**
+   * otto/mamoru#501: this operator's chain tail (boot.ts, from the RPC proxy), which funding asks to watch each Safe it
+   * shows (funding-tail.ts). Absent or null: funding's read ages are what they were without it.
+   */
+  fundingTail?: TailWatch | null
   /** Per-account cap on the USDC at Start, base units (otto/mamoru#127); absent: LIVE_CAP_USDC. Session caps are sized from it. */
   capUsdc?: bigint
   /** Depth sizing of entries for the engine (otto/mamoru#127); absent: entries are sized as before. */
@@ -1330,7 +1336,9 @@ export class Operator {
   private relayerGasPriceCache: { at: number; value: bigint } | null = null
   private relayerShortLoggedAt = 0
   /** otto/mamoru#135: one readSafe shared by every open tab and poll of the same account; dropped whenever the account moves (fundingMoved). */
-  private readonly fundingCache = new FundingCache<SafeRead>(Date.now, FUNDING_STALE_MS)
+  private readonly fundingCache = new FundingCache<SafeRead>(Date.now, FUNDING_TAIL_MS)
+  /** otto/mamoru#501: the tail's watch of the Safes funding shows; a log of one drops its account's funding read. */
+  private readonly tailWatch: FundingTailWatch | null
   /** otto/mamoru#456: per account and Safe, when funding's read last found it without code; per account, how many times it moved. */
   private readonly noCodeAt = new Map<string, number>()
   private readonly moveGen = new Map<string, number>()
@@ -1409,6 +1417,9 @@ export class Operator {
     // otto/mamoru#445: a block-time override that is not a positive integer stops the boot, not the first settlement.
     if (cfg.blockTimeMs !== undefined) void this.blockMs
     this.v3 = uniswapV3(cfg.registry)
+    this.tailWatch = cfg.fundingTail
+      ? new FundingTailWatch(cfg.fundingTail, fundingTokens(cfg.registry), (key) => this.accountMoved(key))
+      : null
     const saved = cfg.guardReadsState
     const restored = saved?.load()
     this.guardReads = new SharedGuardReads({ fees: restored?.fees, series: restored?.series, onUpdate: saved ? (s) => saved.update(s) : undefined })
@@ -3205,7 +3216,8 @@ export class Operator {
       held: this.heldPositions(acc, r).filter((p) => p.liquidity > 0n || p.tokensOwed0 > 0n || p.tokensOwed1 > 0n),
       extraPositions: this.vaultRows(r),
       at: new Date(readAt).toISOString(),
-      stale: Date.now() - readAt > FUNDING_FRESH_MS,
+      // otto/mamoru#501: a read the chain tail watches the Safe from is current for FUNDING_TAIL_MS.
+      stale: Date.now() - readAt > (this.tailWatch?.covers(safe, r.block) ? FUNDING_TAIL_MS : FUNDING_FRESH_MS),
       gasSymbol: 'ETH',
       reserveTarget: this.policyOf(acc).gasReserveWei.toString(),
       ...(waiting ? { why: { code: waiting.code, ...(engine?.reviewedAt ? { since: engine.reviewedAt } : {}) } } : {}),
@@ -3334,7 +3346,11 @@ export class Operator {
   private async readSafeCached(acc: AccountState, safe: Address, fresh: boolean): Promise<SafeRead> {
     // otto/mamoru#340: a deposit look that reached the head lately stands in for the 15 s age (see DEPOSIT_SCAN_MS).
     const maxAge = fresh ? FUNDING_FRESH_READ_MS : (this.cfg.rpcBudget?.over(Date.now()) ?? false) || this.depositsCurrent(acc, safe) ? FUNDING_STALE_MS : FUNDING_FRESH_MS
-    return this.fundingCache.get(fundingCacheKey(acc.accountKey, safe), maxAge, () => this.readOf(acc, safe, true))
+    // otto/mamoru#501: a read the chain tail watches the Safe from is kept FUNDING_TAIL_MS (a log of the Safe drops it); `fresh` as before.
+    const watch = this.tailWatch
+    const r = await this.fundingCache.get(fundingCacheKey(acc.accountKey, safe), fresh || !watch ? maxAge : (v) => (watch.covers(safe, v.block) ? FUNDING_TAIL_MS : maxAge), () => this.readOf(acc, safe, true))
+    watch?.watch(acc.accountKey, safe, r.block)
+    return r
   }
 
   /** otto/mamoru#340: funding's read of the Safe, after a look for a deposit, waited on for DEPOSIT_SCAN_WAIT_MS at most. */
@@ -3503,11 +3519,16 @@ export class Operator {
    * move, the engine starting or ending an entry): the next funding read goes to the chain.
    */
   private fundingMoved(acc: AccountState): void {
+    this.accountMoved(acc.accountKey)
+  }
+
+  /** fundingMoved by the account's key (otto/mamoru#501: the chain tail names a Safe funding read, whatever the store holds). */
+  private accountMoved(accountKey: string): void {
     // otto/mamoru#456: and a Safe read without code is asked about its code again (an owner op may have deployed it).
-    this.moveGen.set(acc.accountKey, (this.moveGen.get(acc.accountKey) ?? 0) + 1)
-    for (const k of [...this.noCodeAt.keys()]) if (k.startsWith(`${acc.accountKey}:`)) this.noCodeAt.delete(k)
+    this.moveGen.set(accountKey, (this.moveGen.get(accountKey) ?? 0) + 1)
+    for (const k of [...this.noCodeAt.keys()]) if (k.startsWith(`${accountKey}:`)) this.noCodeAt.delete(k)
     // Every Safe this account was read for, not only acc.ctx's: a request's context is what funding keys by.
-    this.fundingCache.invalidateWhere((k) => isAccountKey(k, acc.accountKey))
+    this.fundingCache.invalidateWhere((k) => isAccountKey(k, accountKey))
   }
 
   /** Between operations: whether the engine is working through an entry, and when it looks at the account next. */
