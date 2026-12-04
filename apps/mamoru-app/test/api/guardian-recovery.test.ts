@@ -220,7 +220,8 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(401)
     // The first passkey still signs in while the recovery is not done.
     expect((await signIn(PASSKEY_A.credentialId, PASSKEY_A)).status).toBe(200)
-    // Done on chain: the new passkey's proxy is the one owner.
+    // Done on chain: the new passkey's proxy is the one owner. The lost passkey's counter (7) is not the new one's.
+    w.h.db.raw.query('UPDATE accounts SET passkey_sign_count = 7 WHERE account_key = ?').run(w.acc.accountKey)
     w.chain.owners = [owner]
     const ok = await signIn(NEW.credentialId, PASSKEY_B)
     expect(ok.status).toBe(200)

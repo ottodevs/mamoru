@@ -10,7 +10,7 @@ import { assertionShape } from '@mamoru/account/live'
 import { SESSION_COOKIE } from './device-session.ts'
 import { assertionOf, readBody, verifyOwner } from './owner-assertion.ts'
 import { backupFlagsOf } from './webauthn.ts'
-import { ownCredentialState, recoveredAccount } from '../recovery/binding.ts'
+import { advanceRecoveredSignCount, ownCredentialState, recoveredAccount, type RecoveredRow } from '../recovery/binding.ts'
 
 // Returning owner (otto/mamoru#6): a device without a session proves it holds the passkey that owns an account, and
 // gets the same device session onboarding gives. No new authority: owner transactions still need a passkey signature each.
@@ -68,7 +68,8 @@ signIn.post('/signin', async (c) => {
   const row = own ? (replaced || ambiguous ? null : own) : await recoveredAccount(c, c.var.settings.chainId, credentialId)
   if (replaced) console.log(`signin: account ${own!.account_key} was recovered to another passkey; its first passkey no longer signs in`)
   if (ambiguous) console.warn(`signin: credential of account ${own!.account_key} is also named by a recovery: refused as ambiguous`)
-  const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row)
+  const recovered = row && 'recoveryNonce' in row ? (row as RecoveredRow).recoveryNonce : null
+  const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row, recovered ? (n) => advanceRecoveredSignCount(db, recovered, n) : undefined)
   if (why || !account) {
     // Failures are counted per credential only here (complete assertion, valid challenge) and only for credentials that
     // exist; the count is for the log and never refuses anyone. An unknown credential runs the same statements on no row.

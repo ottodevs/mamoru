@@ -234,4 +234,16 @@ describe('support sign-in link', () => {
     const res = await h.app.request(`${ORIGIN}/api/auth/support/challenge`, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json', origin: 'https://evil.example' } }, h.env)
     expect(res.status).toBe(403)
   })
+
+  // otto/mamoru#497: an unused link issued before a recovery bound a new passkey does not sign the replaced passkey in.
+  test('a passkey a recovery replaced does not sign in through a support link either', async () => {
+    const h = harness(() => NOW)
+    const a = await authenticator()
+    const owner = await onboard(h, a)
+    const link = await issue(h, owner.accountKey)
+    const c = await ready(h, link)
+    // The account was recovered to another passkey (its binding recorded).
+    h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id, passkey_x, passkey_y, bound_at) VALUES (?, ?, 'x', 0, 1, ?, 'cmVjb3ZlcmVkLWNyZWRlbnRpYWwtaWQ', '0x01', '0x02', ?)`).run('v'.repeat(43), owner.accountKey, '0x00000000000000000000000000000000000000aa', NOW.toISOString())
+    await expectRefused(await signIn(h, await assertion(a, link, c)))
+  })
 })

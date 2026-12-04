@@ -41,7 +41,14 @@ export function assertionOf(body: Record<string, unknown>): AssertionBody | null
  * cannot tell an unknown credential from a wrong key or a refused flag by what the request cost.
  * Returns the account only when every check passed; `why` names the first refusal, for the log.
  */
-export async function verifyOwner(db: Db, a: AssertionBody, expected: Expected, row: AccountRow | null): Promise<{ account: AccountRow | null; why: string | null }> {
+export async function verifyOwner(
+  db: Db,
+  a: AssertionBody,
+  expected: Expected,
+  row: AccountRow | null,
+  /** otto/mamoru#497: where this credential's counter is kept when it is not the account's own (a recovered passkey). */
+  advance: (count: number) => Promise<boolean> = (count) => advanceSignCount(db, row!.account_key, count),
+): Promise<{ account: AccountRow | null; why: string | null }> {
   const claims = await checkClaims(a, expected)
   const verified = await verifyP256(row ? { x: row.passkey_x, y: row.passkey_y } : DECOY_KEY, claims.signed, a.signature)
   const account: AccountRow | null = row && verified ? row : null
@@ -51,7 +58,7 @@ export async function verifyOwner(db: Db, a: AssertionBody, expected: Expected, 
     // seen, it must increase: one that does not is a second copy of the authenticator, and that assertion is refused.
     const seen = signCountOf(a.authenticatorData)
     const stored = account.passkey_sign_count ?? 0
-    if ((seen !== 0 || stored !== 0) && !(seen > stored && (await advanceSignCount(db, account.account_key, seen)))) {
+    if ((seen !== 0 || stored !== 0) && !(seen > stored && (await advance(seen)))) {
       console.warn(`signin: signature counter did not increase for account ${account.account_key} (stored ${stored}, got ${seen})`)
       why = 'sign count'
     }

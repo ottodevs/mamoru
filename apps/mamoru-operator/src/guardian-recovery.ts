@@ -117,7 +117,8 @@ export type RecoveryRelayDeps = {
   registry: Registry
   client: PublicClient
   relayer: () => Address
-  send: (tx: { to: Address; data: Hex }) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
+  /** `onSigned`: the signed transaction's hash, before it is broadcast (a throw there sends nothing). */
+  send: (tx: { to: Address; data: Hex }, onSigned?: (hash: Hex) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
   now?: () => number
 }
 
@@ -149,8 +150,8 @@ export class GuardianRecoveryRelay {
     }
   }
 
-  /** `retry`: a request of this account still `sending` with no transaction: allowed again while its signed nonce is unspent. */
-  async prepare(account: RecoveryAccount, body: RecoveryPrepareBody, retry?: { recoveryNonce: string; guardian: string }): Promise<RecoveryToSign> {
+  /** `retry`: a request of this account still `sending` with no signed transaction: allowed again, for the same new passkey, while its signed nonce is unspent. */
+  async prepare(account: RecoveryAccount, body: RecoveryPrepareBody, retry?: { recoveryNonce: string; guardian: string; owner: string }): Promise<RecoveryToSign> {
     const guardian = addressOrNull(body?.guardian)
     if (!guardian) refuse(400, 'BAD_REQUEST', 'the recovery file is not an address')
     const key = parsePasskeyKey(body?.newPasskey)
@@ -168,7 +169,8 @@ export class GuardianRecoveryRelay {
       refuse(400, 'RECOVERY_PROOF_REFUSED', e instanceof Error ? e.message : 'the request does not check out')
     }
     const r = await this.checked(account, guardian!, owner!)
-    if (retry && (r.recoveryNonce !== BigInt(retry.recoveryNonce) || !isAddressEqual(getAddress(retry.guardian), guardian!))) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
+    // A retry keeps its first target: the same file for the same new passkey (if the first send left after all, the two requests are one).
+    if (retry && (r.recoveryNonce !== BigInt(retry.recoveryNonce) || !isAddressEqual(getAddress(retry.guardian), guardian!) || !isAddressEqual(getAddress(retry.owner), owner!.address))) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account; a retry must name the same new passkey')
     if (!(await this.factoryReady())) refuse(409, 'RECOVERY_NOT_OFFERED_CHAIN', 'a new passkey cannot be made the owner on this network yet')
     const hash = recoveryHash({ chainId: this.deps.chainId, safe: account.safe, newOwners: [owner!.address], nonce: r.recoveryNonce, registry: this.deps.registry })
     this.sweep()
@@ -238,14 +240,17 @@ export class GuardianRecoveryRelay {
     persist(record)
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
     try {
-      sent = await this.deps.send(call)
+      // The hash is on disk before the transaction leaves: a send in doubt is never taken for one that never left.
+      sent = await this.deps.send(call, (hash) => {
+        record.txHash = hash
+        persist({ ...record })
+      })
     } catch (e) {
       // A send that errored may still have landed: the chain decides, now or at the tick.
       console.error(`[guardian-recovery] ${account.accountKey.slice(0, 8)} request send:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
     }
-    if (sent) {
+    if (sent && record.txHash !== sent.hash) {
       record.txHash = sent.hash
-      // The hash on disk before anything else: it is the only proof a request in doubt can never land (a reverted receipt).
       try {
         persist({ ...record })
       } catch (e) {

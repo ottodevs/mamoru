@@ -2326,12 +2326,12 @@ export class Operator {
 
   /**
    * otto/mamoru#497: the account's relayed request that may be sent again: still `sending`, with no transaction recorded
-   * (the send failed before broadcast, or its hash was never known). Whoever lost the passkey can then retry with the
+   * (the hash is stored when the transaction is signed, before it leaves: none means it never left). Whoever lost the passkey can then retry with the
    * file; the relay refuses unless the chain shows nothing waiting and the signed nonce unspent.
    */
-  private retryableRecovery(acc: AccountState): { recoveryNonce: string; guardian: string } | null {
+  private retryableRecovery(acc: AccountState): { recoveryNonce: string; guardian: string; owner: string } | null {
     const r = acc.guardianRecovery
-    return r && r.state === 'sending' && !r.txHash && r.chainId === this.cfg.chainId ? { recoveryNonce: r.recoveryNonce, guardian: r.guardian } : null
+    return r && r.state === 'sending' && !r.txHash && r.chainId === this.cfg.chainId ? { recoveryNonce: r.recoveryNonce, guardian: r.guardian, owner: r.owner } : null
   }
 
   private recoveryRetryHold(accountKey: string): (() => void) | null {
@@ -2346,7 +2346,7 @@ export class Operator {
       registry: this.cfg.registry,
       client: this.client,
       relayer: () => this.relayer.address,
-      send: (tx) => this.relayer.send(tx),
+      send: (tx, onSigned) => this.relayer.send(tx, undefined, undefined, onSigned ? (hash) => onSigned(hash) : undefined),
     })
     return this.recoveryRelay
   }
