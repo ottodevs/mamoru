@@ -8,6 +8,7 @@ import { writeIncome, type AccountVaultWire, type IncomeEventWire } from './inco
 import { writeSavings } from './savings-ledger.ts'
 import type { AccountSavings } from '@mamoru/domain'
 import { writeFlows, type FlowWire } from './flows-ledger.ts'
+import { writePrincipal, type AccountPrincipalWire } from './principal-ledger.ts'
 import { writeCover, type FlowCoverWire } from './flow-cover.ts'
 
 export type OperatorFetch = (input: string, init: RequestInit) => Promise<Response>
@@ -95,7 +96,7 @@ export type SnapshotWire = {
    * yield-receipts.ts), the last few days only, including accounts the snapshot did not read (stopped). Absent from
    * an operator older than this field.
    */
-  receipts?: { safe: string; days: DayReceiptWire[]; events?: IncomeEventWire[]; vault?: AccountVaultWire; flows?: FlowWire[]; cover?: FlowCoverWire }[]
+  receipts?: { safe: string; days: DayReceiptWire[]; events?: IncomeEventWire[]; vault?: AccountVaultWire; flows?: FlowWire[]; cover?: FlowCoverWire; /** otto/mamoru#519 */ principal?: AccountPrincipalWire }[]
   /** Spec 013 plan §3.5: CCTP transfers between an account's Safes (Base operator only). Absent: journals not read. */
   bridges?: BridgeWire[]
 }
@@ -477,9 +478,19 @@ export async function pullYieldLedger(db: Db, operatorUrl: string, operatorSecre
   await writeReceipts(db, snapshot, now)
   await writeIncomeSafely(db, snapshot, now)
   await writeFlowsSafely(db, snapshot, now)
+  await writePrincipalSafely(db, snapshot, now)
   await writeStatsFactsSafely(db, snapshot, now)
   await writeSavingsSafely(db, snapshot, now)
   return { accounts: accounts.written, positions: positions.written }
+}
+
+/** otto/mamoru#519: principal moves (principal-ledger.ts); a failure (the tables not migrated yet) is logged and leaves the rest written. */
+async function writePrincipalSafely(db: Db, snapshot: SnapshotWire, now: Date): Promise<void> {
+  try {
+    await writePrincipal(db, snapshot, now, (chainId, address) => resolveAccount(db, chainId, address))
+  } catch (e) {
+    console.error('yield-ledger: principal not written', e instanceof Error ? e.message : String(e))
+  }
 }
 
 /** otto/mamoru#413: the savings layer; a failure (the table not migrated yet) is logged and leaves the other tables written. */
