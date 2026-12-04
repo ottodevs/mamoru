@@ -86,7 +86,7 @@ import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type Backup
 import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
 import { readGuardian, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
-import { GuardianRecoveryRelay, RECOVERY_UNSETTLED_MS, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryToSign } from './guardian-recovery.ts'
+import { GuardianRecoveryRelay, RECOVERY_UNSETTLED_MS, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryToSign, type TxStatus } from './guardian-recovery.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
 import type { ReplayLog } from './replay-log.ts'
@@ -2467,23 +2467,28 @@ export class Operator {
       const seen = { rec, state: rec.state, txHash: rec.txHash }
       const relay = this.guardianRecoveryRelay()
       const inFlight = rec.state === 'sending' && !!rec.txHash
-      // First the request's own transaction: refused while it is pending, or when that cannot be read.
-      if (inFlight) {
-        const pending = await relay.txPending(rec.txHash as Hex).catch(() => null)
-        if (pending !== false) throw new HttpError(409, 'RECOVERY_IN_FLIGHT', pending === null ? 'whether its transaction is pending could not be read: nothing released' : 'its transaction is still pending: nothing released')
+      // The request's own transaction is read once before and once after the module, each a single status read (receipt,
+      // else whether the node knows it): two separate checks could be answered by different replicas and lose a receipt
+      // one of them saw. Refused while either read is pending or unknown.
+      const txStatus = async (): Promise<TxStatus | null> => (inFlight ? await relay.txStatus(rec.txHash as Hex).catch(() => null) : 'absent')
+      const inFlightRefusal = (s: TxStatus | null) => {
+        if (s === null || s === 'pending') throw new HttpError(409, 'RECOVERY_IN_FLIGHT', s === null ? 'its transaction could not be read: nothing released' : 'its transaction is still pending: nothing released')
       }
+      const before = await txStatus()
+      inFlightRefusal(before)
       // Then the module, read after that answer.
       const r = await relay.read(getAddress(rec.safe) as Address)
       if (r.kind === 'unread') throw new HttpError(503, 'RECOVERY_READ_UNAVAILABLE', 'the Safe could not be read: nothing released')
       if (r.kind === 'safe' && r.request) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery waits on chain: only an owner cancel ends it')
       // A request record whose Safe reads as not deployed is a read that cannot be trusted here: refused.
       if (r.kind === 'none' && rec.state === 'sending') throw new HttpError(409, 'RECOVERY_IN_FLIGHT', 'the Safe reads as not deployed: nothing released, look again')
-      // And the transaction again: one that landed (a successful receipt) while the module read does not show it yet (the
-      // signed nonce unspent there) is in flight, whatever the order the two reads were answered in.
-      if (inFlight) {
-        const landed = await relay.txLanded(rec.txHash as Hex).catch(() => null)
-        // Released only when the module read positively shows the signed nonce spent; any other read (behind, no Safe) refuses.
-        if (landed === null || (landed && !(r.kind === 'safe' && r.recoveryNonce > BigInt(rec.recoveryNonce)))) throw new HttpError(409, 'RECOVERY_IN_FLIGHT', 'its transaction landed or could not be read: nothing released, look again')
+      // And the transaction again, after the module read.
+      const after = await txStatus()
+      inFlightRefusal(after)
+      // Landed at either look: released only when the module read positively shows the signed nonce spent (landed, then
+      // cancelled); a read behind (nonce unspent, no request yet) or with no Safe refuses.
+      if ((before === 'landed' || after === 'landed') && !(r.kind === 'safe' && r.recoveryNonce > BigInt(rec.recoveryNonce))) {
+        throw new HttpError(409, 'RECOVERY_IN_FLIGHT', 'its transaction landed but the module read does not show it yet: nothing released, look again')
       }
       // The record must be the one read: same object, state and transaction.
       const now = acc.guardianRecovery ?? acc.guardianRecoveryDone

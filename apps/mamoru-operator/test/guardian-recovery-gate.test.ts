@@ -35,7 +35,7 @@ const record: RecoveryRecord = { chainId: 8453, safe: ctx.address, guardian: fil
 type Request = { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: Address[] }
 const none: Request = { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
 
-function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean; provisioned?: unknown[]; landsAfter?: number; noCode?: boolean } = {}) {
+function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean; provisioned?: unknown[]; landsAfter?: number; noCode?: boolean; txSeq?: Array<'landed' | 'reverted' | 'pending' | 'absent' | 'error'> } = {}) {
   const sent: unknown[] = []
   let receipts = 0
   const client = {
@@ -44,6 +44,14 @@ function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; mo
     getBlockNumber: async () => 12n,
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
       receipts++
+      // One transaction status per read, in order (each read starts with the receipt): e.g. two replicas answering in turn.
+      if (o.txSeq) {
+        const s = o.txSeq[Math.min(receipts, o.txSeq.length) - 1]
+        if (s === 'landed') return { status: 'success', blockNumber: 11n }
+        if (s === 'reverted') return { status: 'reverted', blockNumber: 11n }
+        if (s === 'error') throw new Error('HTTP 503')
+        throw new TransactionReceiptNotFoundError({ hash })
+      }
       // A transaction that lands after `landsAfter` receipt reads (between two reads of one caller).
       if (o.landsAfter !== undefined && receipts > o.landsAfter) return { status: 'success', blockNumber: 11n }
       if (o.receipt === 'reverted') return { status: 'reverted', blockNumber: 10n }
@@ -51,7 +59,7 @@ function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; mo
       throw new TransactionReceiptNotFoundError({ hash })
     },
     getTransaction: async ({ hash }: { hash: Hex }) => {
-      if (o.pendingTx) return { hash }
+      if (o.pendingTx || (o.txSeq && o.txSeq[Math.min(receipts, o.txSeq.length) - 1] === 'pending')) return { hash }
       throw new TransactionNotFoundError({ hash })
     },
     call: async () => ({ data: '0x' }),
@@ -426,5 +434,41 @@ describe('the relay after the broadcast (#497)', () => {
     const gone = world()
     gone.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: tx }
     expect(await gone.op.releaseGuardianRecovery(ctx.accountKey, 'dropped by the node, checked', false)).toEqual({ released: ['sending'], kept: null })
+  })
+
+  test('ops release: one status read before and after the module read; landed at either look needs the nonce spent', async () => {
+    const tx = `0x${'ee'.repeat(32)}` as const
+    const run = async (txSeq: Array<'landed' | 'reverted' | 'pending' | 'absent' | 'error'>, moduleNonce = 0n) => {
+      const w = world({ txSeq, moduleNonce })
+      w.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: tx }
+      const out = await code(w.op.releaseGuardianRecovery(ctx.accountKey, 'looks stuck to me', false))
+      return { out, w }
+    }
+    // (a) Two replicas: the first sees the mined receipt, the module read and the second read hit one a block behind
+    // (no receipt, no request, nonce unspent): in flight, nothing released.
+    const stale = await run(['landed', 'absent'])
+    expect(stale.out).toBe('RECOVERY_IN_FLIGHT')
+    expect(stale.w.acc.guardianRecovery).toMatchObject({ state: 'sending', txHash: tx })
+    expect(stale.w.op.ownerSetLock(ctx.accountKey)).toBeNull()
+    // (b) Not in the mempool at the first look, pending at the second: refused.
+    const late = await run(['absent', 'pending'])
+    expect(late.out).toBe('RECOVERY_IN_FLIGHT')
+    expect(late.w.acc.guardianRecovery?.state).toBe('sending')
+    expect((await run(['pending', 'absent'])).out).toBe('RECOVERY_IN_FLIGHT')
+    // (c) Landed at both looks and the module shows the signed nonce spent with nothing waiting: released.
+    const spent = await run(['landed', 'landed'], 1n)
+    expect(spent.out).toBe('OK')
+    expect(spent.w.acc.guardianRecovery).toBeUndefined()
+    // Landed at both, nonce unspent: refused.
+    expect((await run(['landed', 'landed'])).out).toBe('RECOVERY_IN_FLIGHT')
+    // (d) A failed read at either look: refused.
+    expect((await run(['error', 'absent'])).out).toBe('RECOVERY_IN_FLIGHT')
+    const errAfter = await run(['absent', 'error'])
+    expect(errAfter.out).toBe('RECOVERY_IN_FLIGHT')
+    expect(errAfter.w.acc.guardianRecovery?.state).toBe('sending')
+    expect((await run(['landed', 'error'], 1n)).out).toBe('RECOVERY_IN_FLIGHT')
+    // Absent or reverted at both looks: the request never landed, released.
+    expect((await run(['absent', 'absent'])).out).toBe('OK')
+    expect((await run(['reverted', 'reverted'])).out).toBe('OK')
   })
 })
