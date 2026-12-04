@@ -12,15 +12,21 @@ const FIXTURE = '?braismoney=v23&history=v2'
 test.skip(process.env.MAMORU_FIXTURE_SERVER !== '1', 'needs the fixture dev server (see the comment at the top)')
 
 async function touchScroll(page: Page, x: number, y: number, dy: number): Promise<void> {
+  // A finger dragged upward by `dy` px in small steps: the content under it scrolls down. (CDP's synthesized scroll
+  // gesture does not scroll anything in headless Chromium; raw touch events do.)
   const cdp = await page.context().newCDPSession(page)
-  // A finger drag upward by `dy` px: the content under it scrolls down.
-  await cdp.send('Input.synthesizeScrollGesture', { x, y, yDistance: -dy, gestureSourceType: 'touch', speed: 1200, repeatCount: 1 })
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+  for (let i = 1; i <= 10; i++) {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y - (dy * i) / 10 }] })
+    await page.waitForTimeout(16)
+  }
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
   await cdp.detach()
   await page.waitForTimeout(400)
 }
 
 async function checkDrawer(page: Page, open: () => Promise<void>, name: string): Promise<void> {
-  await page.evaluate(() => window.scrollTo(0, 240))
+  await page.evaluate(() => window.scrollTo(0, 300))
   await page.waitForTimeout(200)
   await open()
   const drawer = page.locator('dialog.drawer[open]')
@@ -31,7 +37,7 @@ async function checkDrawer(page: Page, open: () => Promise<void>, name: string):
     await page.screenshot({ path: join(SHOTS, `${test.info().project.name}-${name}-open.png`) })
   }
 
-  // Where the page was when the drawer opened (the click may have scrolled the row into view first).
+  // Where the page was when the drawer opened (the row is clicked without scrolling it into view).
   const pinned = await page.evaluate(() => document.body.style.top)
   const before = -parseInt(pinned, 10)
   expect(before).toBeGreaterThan(0)
@@ -63,12 +69,54 @@ test('History drawer holds the page still', async ({ page }) => {
   await page.goto(`/history${FIXTURE}`)
   const rows = page.locator('.row-open')
   await expect(rows.first()).toBeVisible()
-  await checkDrawer(page, () => rows.nth(2).click(), 'history-drawer')
+  await checkDrawer(page, () => rows.nth(4).dispatchEvent('click'), 'history-drawer')
 })
 
 test('Working capital drawer holds the page still', async ({ page }) => {
   await page.goto(`/positions${FIXTURE}`)
   const items = page.getByTestId('position-open')
   await expect(items.first()).toBeVisible()
-  await checkDrawer(page, () => items.nth(1).click(), 'working-capital-drawer')
+  await checkDrawer(page, () => items.nth(1).dispatchEvent('click'), 'working-capital-drawer')
+})
+
+// Review of PR 532. Browser Back with a History drawer open: History stays mounted but hidden, so its drawer must close
+// and let go of the page; the tab it returns to scrolls.
+test('Back with a History drawer open closes it and frees the page', async ({ page }) => {
+  await page.goto(`/positions${FIXTURE}`)
+  await expect(page.getByTestId('position-open').first()).toBeVisible()
+  await page.locator('.tab-bar a[data-tab="history"]').click()
+  await expect(page).toHaveURL(/\/history/)
+  await page.locator('.row-open').nth(2).click()
+  await expect(page.locator('dialog.drawer[open]')).toBeVisible()
+  await page.goBack()
+  await expect(page).toHaveURL(/\/positions/)
+  await expect(page.locator('dialog[open]')).toHaveCount(0)
+  expect(await page.evaluate(() => [document.body.style.position, document.documentElement.style.overflow])).toEqual(['', ''])
+  const y0 = await page.evaluate(() => window.scrollY)
+  await touchScroll(page, 195, 500, 300)
+  expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(y0)
+})
+
+// Review of PR 532. Scrolled Positions, a Working capital drawer open, Back then Forward: Positions comes back at the
+// offset it had, not at the top (the router recorded the real offset, not the 0 of a pinned body).
+test('Back and Forward with a Working capital drawer open keep Positions where it was', async ({ page }) => {
+  await page.goto(`/history${FIXTURE}`)
+  await expect(page.locator('.row-open').first()).toBeVisible()
+  await page.locator('.tab-bar a[data-tab="positions"]').click()
+  await expect(page).toHaveURL(/\/positions/)
+  const item = page.getByTestId('position-open').nth(1)
+  await expect(item).toBeVisible()
+  await item.scrollIntoViewIfNeeded()
+  await page.evaluate(() => window.scrollBy(0, 120))
+  await page.waitForTimeout(300)
+  const y = await page.evaluate(() => window.scrollY)
+  expect(y).toBeGreaterThan(0)
+  await item.dispatchEvent('click')
+  await expect(page.locator('dialog.drawer[open]')).toBeVisible()
+  await page.goBack()
+  await expect(page).toHaveURL(/\/history/)
+  await expect(page.locator('dialog[open]')).toHaveCount(0)
+  await page.goForward()
+  await expect(page).toHaveURL(/\/positions/)
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(y)
 })

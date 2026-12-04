@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { lockScroll, scrollLockHolds } from '../../src/web/lib/scroll-lock.ts'
+import { createMemoryHistory } from '@tanstack/react-router'
+import { lockScroll, onScrollLocksReleased, releaseScrollLocks, scrollLockHolds } from '../../src/web/lib/scroll-lock.ts'
+import { buildRouter } from '../../src/web/router.tsx'
 
 // otto/mamoru#546: the page behind an open drawer or dialog is pinned where it was and put back on close.
 function fakeWindow(y: number, x = 0, scrollbar = 0) {
@@ -51,5 +53,72 @@ describe('lockScroll', () => {
     expect(body.style.paddingRight).toBe('15px')
     release()
     expect(body.style.paddingRight).toBe('')
+  })
+})
+
+// Review of PR 532: navigation (browser Back) ends the holds before the router records the page's scroll, tells each
+// holder (its drawer closes), and a hold from before no longer moves the page it was not opened on.
+describe('navigation releases the page', () => {
+  test('releaseScrollLocks restores the page, notifies holders, and makes earlier releases inert', () => {
+    const { win, body, moves } = fakeWindow(500)
+    const drawer = lockScroll(win)
+    const dialog = lockScroll(win)
+    let told = 0
+    const off = onScrollLocksReleased(() => told++)
+    releaseScrollLocks()
+    off()
+    expect(told).toBe(1)
+    expect(scrollLockHolds()).toBe(0)
+    expect(body.style.position).toBe('')
+    expect(moves).toEqual([[0, 500]])
+    drawer()
+    dialog()
+    expect(moves).toEqual([[0, 500]])
+    expect(scrollLockHolds()).toBe(0)
+    // A new hold afterwards counts from zero again.
+    const next = lockScroll(win)
+    expect(scrollLockHolds()).toBe(1)
+    next()
+    expect(scrollLockHolds()).toBe(0)
+  })
+
+  // The router, in the browser, emits onBeforeNavigate then onBeforeLoad (where its scroll restoration records the page
+  // it leaves) for every navigation; bun has no document, so the events are emitted here in that order.
+  const change = (from: string, to: string) => {
+    const at = (href: string) => {
+      const u = new URL(href, 'https://app.test')
+      return { href, pathname: u.pathname, search: Object.fromEntries(u.searchParams), searchStr: u.search, hash: '', state: {} }
+    }
+    return { fromLocation: at(from), toLocation: at(to), pathChanged: at(from).pathname !== at(to).pathname, hrefChanged: from !== to, hashChanged: false } as never
+  }
+
+  test('the router lets go of the page before it records the scroll of the route it leaves', async () => {
+    const router = buildRouter(createMemoryHistory({ initialEntries: ['/positions'] }))
+    const { win, body, moves } = fakeWindow(720)
+    lockScroll(win)
+    let atSnapshot: { holds: number; position: string } | null = null
+    const unsub = router.subscribe('onBeforeLoad', () => {
+      atSnapshot = { holds: scrollLockHolds(), position: body.style.position ?? '' }
+    })
+    let told = 0
+    const off = onScrollLocksReleased(() => told++)
+    const e = change('/history', '/positions')
+    router.emit({ type: 'onBeforeNavigate', ...(e as object) } as never)
+    router.emit({ type: 'onBeforeLoad', ...(e as object) } as never)
+    unsub()
+    off()
+    expect(atSnapshot!).toEqual({ holds: 0, position: '' })
+    expect(moves).toEqual([[0, 720]])
+    expect(told).toBe(1)
+  })
+
+  test('a search-only change keeps the drawer open', () => {
+    const router = buildRouter(createMemoryHistory({ initialEntries: ['/'] }))
+    const { win } = fakeWindow(10)
+    const release = lockScroll(win)
+    router.emit({ type: 'onBeforeNavigate', ...(change('/', '/?signin=true') as object) } as never)
+    expect(scrollLockHolds()).toBe(1)
+    release()
+    expect(scrollLockHolds()).toBe(0)
   })
 })
