@@ -851,8 +851,6 @@ export class ChainTail {
   private journalOk = true
   /** The newest block the keyed providers called finalized, as last read (the archive fill reads nothing above it). */
   private finalized: bigint | null = null
-  /** The newest block a keyed provider witnessed with the tail's hash (the tail's chain is canonical up to it). */
-  private witnessedMax: bigint | null = null
   private readonly jst = { archive: { reads: 0, logs: 0, filled: 0, inconsistent: 0 }, served: { requests: 0, logs: 0 }, compare: { match: 0, mismatch: 0 } }
   private readonly st = {
     ticks: 0,
@@ -1211,7 +1209,7 @@ export class ChainTail {
     const room = t.room?.()
     if (room !== undefined && room < 2) return
     const fin = this.o.keyed.finalized ? await this.o.keyed.finalized().catch(() => null) : null
-    if (fin !== null) this.settle(fin)
+    if (fin !== null) await this.settle(fin)
     const final = this.finalized
     if (final === null) return
     const from = pending.reduce((m, l) => (l.archTo! + 1n < m ? l.archTo! + 1n : m), pending[0]!.archTo! + 1n)
@@ -1238,6 +1236,7 @@ export class ChainTail {
     this.jst.archive.logs += read.length
     // The logs and the fill's progress go in before any selection is called covered by them (no await in between).
     this.flush()
+    if (!this.journalOk) return
     for (const l of pending) {
       const end = r.to < l.since! - 1n ? r.to : l.since! - 1n
       if (end > l.archTo!) l.archTo = end
@@ -1255,10 +1254,18 @@ export class ChainTail {
    * provider witnessed with the tail's own hash. Below it the tail's source and the keyed providers are on one chain
    * (the tail reads parent-linked headers up to it), so an archive read of it is of that chain.
    */
-  private settle(fin: bigint): void {
-    const w = this.witnessedMax
-    if (w === null) return
-    const s = fin < w ? fin : w
+  private async settle(fin: bigint): Promise<void> {
+    // The newest block at or below finalized that a keyed provider witnessed with the tail's hash, still held.
+    let s: bigint | null = null
+    for (const n of this.witnessed) if (n <= fin && (s === null || n > s) && this.blocks.has(n)) s = n
+    if (s === null || (this.finalized !== null && s <= this.finalized)) return
+    const mine = this.blocks.get(s)!.hash
+    // Asked again now, after the finalized height: a keyed provider that has moved to another branch since it witnessed
+    // this block answers another hash here, and nothing is settled (the chains agree at s and below only if it matches).
+    const kh = await this.o.keyed.hash(s).catch(() => null)
+    if (kh === null || kh.toLowerCase() !== mine) return
+    // A rollback while it was asked: the block may be gone.
+    if (this.blocks.get(s)?.hash !== mine) return
     if (this.finalized === null || s > this.finalized) this.finalized = s
   }
 
@@ -1502,11 +1509,8 @@ export class ChainTail {
 
   /** otto/mamoru#547: a rollback to `m`: the journal drops what is above it, and nothing read above it is written. */
   private dropPending(m: bigint): void {
-    if (this.witnessedMax !== null && this.witnessedMax > m) {
-      let w: bigint | null = null
-      for (const n of this.witnessed) if (n <= m && (w === null || n > w)) w = n
-      this.witnessedMax = w
-    }
+    // Nothing above the fork is settled any more (a fork there contradicts it; the journal keeps nothing past it).
+    if (this.finalized !== null && this.finalized > m) this.finalized = m
     if (!this.journal || !this.journalOk) return
     this.pending.dropAbove = this.pending.dropAbove === null || m < this.pending.dropAbove ? m : this.pending.dropAbove
     for (const n of [...this.pending.blocks.keys()]) if (n > m) this.pending.blocks.delete(n)
@@ -1552,7 +1556,6 @@ export class ChainTail {
     this.flushDropOnly(cap)
     this.blocks.clear()
     this.witnessed.clear()
-    this.witnessedMax = null
     this.logsKept = 0
     this.cursor = null
     this.start = null
@@ -1606,7 +1609,6 @@ export class ChainTail {
         return
       }
       this.witnessed.add(n)
-      if (this.witnessedMax === null || n > this.witnessedMax) this.witnessedMax = n
       this.witnessedOnce = true
       this.witnessOkAt = now
       this.st.witness.ok++
