@@ -189,6 +189,16 @@ describe('ops view link', () => {
     // A link made for prod, for an account born on beta: refused too.
     h.db.raw.query("UPDATE accounts SET env = 'beta' WHERE account_key = ?").run(owner.accountKey)
     expect((await open(h, await issue(h, owner.accountKey))).status).toBe(404)
+    // A prod link for an account of prod whose owner's Home (Base) account was born on beta: refused.
+    h.db.raw.query("UPDATE accounts SET env = 'prod' WHERE account_key = ?").run(owner.accountKey)
+    const sleeve = 'sleeve-' + owner.accountKey.slice(0, 8)
+    h.db.raw.exec('PRAGMA foreign_keys = OFF')
+    // The owner's Monad sleeve, born on prod: a copy of the Base row on another chain.
+    h.db.raw.query('CREATE TEMP TABLE sleeve AS SELECT * FROM accounts WHERE account_key = ?').run(owner.accountKey)
+    h.db.raw.query("UPDATE sleeve SET account_key = ?, chain_id = 143, env = 'prod'").run(sleeve)
+    h.db.raw.exec('INSERT INTO accounts SELECT * FROM sleeve')
+    h.db.raw.query("UPDATE accounts SET env = 'beta' WHERE account_key = ?").run(owner.accountKey)
+    expect((await open(h, await issue(h, sleeve))).status).toBe(404)
     // The table refuses any other environment.
     await expect(issue(h, owner.accountKey, { env: 'dev' })).rejects.toThrow()
   })
@@ -225,7 +235,7 @@ describe('ops view link', () => {
     const auth = new DeviceSessionAuth(h.db, SECRET, () => T0)
     const app = new Hono<AppEnv>()
     app.use('*', async (c, next) => {
-      c.set('opsView', { userId, accountKey: owner.accountKey, issued: Math.floor(T0.getTime() / 1000) })
+      c.set('opsView', { userId, accountKey: owner.accountKey, env: 'prod', issued: Math.floor(T0.getTime() / 1000) })
       await next()
     })
     app.all('*', async (c) => c.json(await auth.current(c)))
@@ -258,6 +268,17 @@ describe('ops view link', () => {
     expect((await h.request('/api/session', { cookie: view })).status).toBe(401)
     // An expired view no longer blocks writes either: it is gone.
     expect((await h.post('/api/auth/signout', {}, { cookie: view })).status).toBe(200)
+  })
+
+  test('GET /api/session answers the owner view with readOnly true, and a view cookie works only on the app it was opened on', async () => {
+    const h = harness(() => T0)
+    const { owner } = await onboard(h)
+    const view = await opened(h, owner.accountKey)
+    const res = await h.request('/api/session', { cookie: view })
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as SessionView).readOnly).toBe(true)
+    const beta = await h.app.request('https://beta.mamoru.lol/api/session', { headers: { cookie: view } }, h.env)
+    expect(beta.status).toBe(401)
   })
 
   test('a view cookie value never passes as a session, nor a session value as a view', async () => {
