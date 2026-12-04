@@ -16,18 +16,21 @@ const app = createApp()
  * flag is on (D1, set from /ops) and the operator is configured; a missing answer or an unexpected error never
  * fails the cron. `fetcher` is injectable for tests; the real cron always uses the global fetch.
  */
-/** The flags of one cron tick, read at most once and only when something asks (otto/mamoru#519: shared, never an extra read). */
-export type TickFlags = () => Promise<OpsFlagState>
+/**
+ * The flags of one cron tick, read at most once, by the yield ledger (the only reader before otto/mamoru#519). `read()`
+ * reads (or reuses) them; `peek()` gives them only if the tick has read them already, never reading on its own.
+ */
+export type TickFlags = { read(): Promise<OpsFlagState>; peek(): Promise<OpsFlagState> | null }
 export const tickFlags = (env: Env): TickFlags => {
   let p: Promise<OpsFlagState> | null = null
-  return () => (p ??= readOpsFlagState(env.DB))
+  return { read: () => (p ??= readOpsFlagState(env.DB)), peek: () => p }
 }
 
 export async function runYieldLedger(env: Env, fetcher: OperatorFetch = (input, init) => fetch(input, init), flags: TickFlags = tickFlags(env)): Promise<void> {
   if (!env.OPERATOR_URL || !env.OPERATOR_SECRET) return
   try {
     // Inside the try: a D1 read that fails skips this run like any other error, it never fails the cron.
-    if (!(await flags()).flags.yield_ledger) return
+    if (!(await flags.read()).flags.yield_ledger) return
     await pullYieldLedger(env.DB, env.OPERATOR_URL, env.OPERATOR_SECRET, fetcher, new Date())
   } catch (e) {
     console.error('yield-ledger: cron run failed', e instanceof Error ? e.message : String(e))
@@ -36,7 +39,7 @@ export async function runYieldLedger(env: Env, fetcher: OperatorFetch = (input, 
   // try so a Monad failure never costs the Base pull. Unset URL, 404 (its loop is off) or unreachable: skipped quietly.
   try {
     const monadUrl = operatorUrlFor(env, 143)
-    if (monadUrl && (await flags()).flags.yield_ledger) await pullWorkedSamples(env.DB, 143, monadUrl, env.OPERATOR_SECRET, fetcher, new Date())
+    if (monadUrl && (await flags.read()).flags.yield_ledger) await pullWorkedSamples(env.DB, 143, monadUrl, env.OPERATOR_SECRET, fetcher, new Date())
   } catch (e) {
     console.error('yield-ledger: monad worked samples run failed', e instanceof Error ? e.message : String(e))
   }
@@ -60,10 +63,14 @@ export async function runOperatorMetrics(env: Env, fetcher: OperatorFetch = (inp
 /**
  * otto/mamoru#519: keeps Mamoru's daily price store (prices/store.ts) while the /ops flag vs_benchmarks is on for anyone:
  * a backfill on the first run, then at most once an hour. One fetch for every account. A failure never fails the cron.
+ * It never reads the flags itself: it runs after the yield ledger and uses the flags that one read; a tick that read none
+ * (no operator configured) keeps no prices. Off, it adds no read and no fetch.
  */
 export async function runPriceStore(env: Env, fetcher: PriceFetch = (input, init) => fetch(input, init), now = new Date(), flags: TickFlags = tickFlags(env)): Promise<void> {
   try {
-    const s = await flags()
+    const read = flags.peek()
+    if (!read) return
+    const s = await read
     if (!(s.flags.vs_benchmarks || (s.scopedFlags.vs_benchmarks?.length ?? 0) > 0)) return
     await refreshPrices(env.DB, fetcher, now)
   } catch (e) {
@@ -81,9 +88,10 @@ export default {
     // Stats are built from what the pull just stored.
     // One read of the flags for the whole tick, shared by the yield ledger and the price store (otto/mamoru#519).
     const flags = tickFlags(env)
-    ctx.waitUntil(runYieldLedger(env, undefined, flags).then(() => refreshStatsView(env.DB, new Date())))
+    const ledger = runYieldLedger(env, undefined, flags)
+    ctx.waitUntil(ledger.then(() => refreshStatsView(env.DB, new Date())))
     ctx.waitUntil(runOperatorMetrics(env))
-    ctx.waitUntil(runPriceStore(env, undefined, undefined, flags))
+    ctx.waitUntil(ledger.then(() => runPriceStore(env, undefined, undefined, flags)))
     ctx.waitUntil(runOperatorLinkWatch(env, (input, init) => fetch(input, init), new Date()))
   },
 }

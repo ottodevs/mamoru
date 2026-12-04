@@ -123,11 +123,6 @@ export async function userReportFor(db: Db, account: { accountKey: string; addre
   return accountFlagFor(db, 'user_report', account)
 }
 
-/** otto/mamoru#519: whether this account's vs. idle pill offers ETH, BTC and mix. Same rule as depositFirstFor. */
-export async function vsBenchmarksFor(db: Db, account: { accountKey: string; address?: string | null }): Promise<boolean> {
-  return accountFlagFor(db, 'vs_benchmarks', account)
-}
-
 /** An account-scoped app flag: on for everyone, or on with the account's key or Safe address in its scope; a failed read is off. */
 async function accountFlagFor(db: Db, flag: OpsFlagName, account: { accountKey: string; address?: string | null }): Promise<boolean> {
   return (await accountFlagsFor(db, [flag], account))[flag] ?? false
