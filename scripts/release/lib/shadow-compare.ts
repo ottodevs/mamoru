@@ -150,19 +150,45 @@ const diff = (l: DecisionRecord, s: DecisionRecord): ReviewDiff => ({ account: l
 /** A proposal that would have opened an op: one the review did not hold (REVIEW_DEDUPED, RELAYER_NATIVE_LOW). */
 const acting = (r: DecisionRecord): r is DecisionRecord & { proposal: string } => r.proposal !== null && r.held === null
 
+/** The longest review period the comparison takes from a live log (Base reviews an account every 15 min). */
+export const MAX_REVIEW_PERIOD_MS = 15 * 60_000
+/** A live record's review period, as the comparison trusts it: from the live log only, capped. */
+const livePeriod = (r: DecisionRecord) => Math.min(r.reviewMs ?? 0, MAX_REVIEW_PERIOD_MS)
+
 /**
- * A proposal matches one of the same key on the other side within PROPOSAL_WINDOW_MS, or within one review period when
- * either log says it is longer: each side reviews an account on its own phase (Base reviews an account every 15 min,
- * Base shadow of 4 Dec 2026: the shadow proposed a harvest at 09:57, the live one at its next review, 10:05).
+ * The acting proposals of each side without a partner of the same key on the other, matched one to one (pairOneToOne).
+ * The window is PROPOSAL_WINDOW_MS, or, when the live record's period is longer, just under that period: each side
+ * reviews an account on its own phase (Base shadow of 4 Dec 2026: the shadow proposed a harvest at 09:57, the live one
+ * at its next review, 10:05), and a phase offset is always under one period. The period comes from the live log only
+ * (capped): the build under test never sets its own tolerance. One to one: one proposal of one side never stands in
+ * for two of the other.
  */
-function unmatched(mine: DecisionRecord[], theirs: DecisionRecord[]): UnmatchedProposal[] {
-  const other = theirs.filter(acting)
-  const reach = (p: DecisionRecord, q: DecisionRecord) => Math.max(PROPOSAL_WINDOW_MS, p.reviewMs ?? 0, q.reviewMs ?? 0)
-  return mine
-    .filter(acting)
-    .filter((p) => !other.some((q) => who(q) === who(p) && q.proposal === p.proposal && Math.abs(t(q) - t(p)) <= reach(p, q)))
-    .map((p) => ({ at: p.at, account: p.account, chainId: p.chainId, block: p.block, proposal: p.proposal }))
+function unmatchedBoth(live: DecisionRecord[], shadow: DecisionRecord[]): { onlyLive: DecisionRecord[]; onlyShadow: DecisionRecord[] } {
+  const key = (r: DecisionRecord) => `${who(r)}|${r.proposal}`
+  const group = (rs: DecisionRecord[]) => {
+    const m = new Map<string, DecisionRecord[]>()
+    for (const r of rs.filter(acting)) m.set(key(r), [...(m.get(key(r)) ?? []), r])
+    return m
+  }
+  const L = group(live)
+  const S = group(shadow)
+  const reach = (l: DecisionRecord) => Math.max(PROPOSAL_WINDOW_MS, livePeriod(l) - 1)
+  const onlyLive: DecisionRecord[] = []
+  const onlyShadow: DecisionRecord[] = []
+  for (const k of new Set([...L.keys(), ...S.keys()])) {
+    const ls = L.get(k) ?? []
+    const ss = S.get(k) ?? []
+    const paired = pairOneToOne(ls, ss, reach)
+    const pl = new Set(paired.map(([a]) => a))
+    const ps = new Set(paired.map(([, b]) => b))
+    onlyLive.push(...ls.filter((r) => !pl.has(r)))
+    onlyShadow.push(...ss.filter((r) => !ps.has(r)))
+  }
+  return { onlyLive, onlyShadow }
 }
+
+const proposalOf = (p: DecisionRecord): UnmatchedProposal => ({ at: p.at, account: p.account, chainId: p.chainId, block: p.block, proposal: p.proposal! })
+
 
 /**
  * Compares the live and shadow records inside [from, to] (ms).
@@ -202,7 +228,7 @@ export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], 
   let sameCount = 0
   const differing: ReviewDiff[] = []
   for (const [k, ls] of liveByWho) {
-    for (const [l, s] of pairOneToOne(ls, byWho.get(k) ?? [])) {
+    for (const [l, s] of pairOneToOne(ls, byWho.get(k) ?? [], (r) => Math.max(PAIR_WINDOW_MS, livePeriod(r)))) {
       pairs++
       if (same(l, s)) sameCount++
       else if (differing.length < DIFFS_KEPT) differing.push(diff(l, s))
@@ -238,8 +264,11 @@ export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], 
 
   // A proposal kept on one side is matched against every proposal of the other in the window, excluded ones included:
   // the shadow's proposal seconds after the live op it matches is itself inside that op's exclusion.
-  const proposalOnlyLive = unmatched(L, S0)
-  const proposalOnlyShadow = unmatched(S, L0)
+  const kept = unmatchedBoth(L0, S0)
+  const inL = new Set(L)
+  const inS = new Set(S)
+  const proposalOnlyLive = kept.onlyLive.filter((r) => inL.has(r)).map(proposalOf)
+  const proposalOnlyShadow = kept.onlyShadow.filter((r) => inS.has(r)).map(proposalOf)
   const pct = pairs ? sameCount / pairs : null
   const coverage = L.length ? pairs / L.length : null
   const errors = o.shadowErrors ?? 0
@@ -296,45 +325,54 @@ export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], 
 }
 
 /**
- * The pairs of one account's live and shadow reviews: as many as possible, each live review with a shadow review within
- * its reach (PAIR_WINDOW_MS or one review period), in time order, and among those the least total distance. Nearest
- * first was not enough: with reviews every 15 min on phases 7 min apart, taking each nearest pair first left one live
- * review in three without a partner (Base shadow of 4 Dec 2026, 72.5 % paired).
+ * One to one pairs of live and shadow records (one account; one proposal key when matching proposals): as many as
+ * possible, each live record with a shadow record within `reach` of it, in time order, and among those the least total
+ * distance. Nearest first was not enough: with reviews every 15 min on phases 7 min apart, taking each nearest pair
+ * first left one live review in three without a partner (Base shadow of 4 Dec 2026, 72.5 % paired). Memory n·m per
+ * account in typed arrays: a run is at most 240 min (parseShadowArgs), 720 reviews per account at 20 s, about 6 MB.
  */
-export function pairOneToOne(live: readonly DecisionRecord[], shadow: readonly DecisionRecord[]): [DecisionRecord, DecisionRecord][] {
+export function pairOneToOne(live: readonly DecisionRecord[], shadow: readonly DecisionRecord[], reach: (l: DecisionRecord) => number): [DecisionRecord, DecisionRecord][] {
   const L = [...live].sort((a, b) => t(a) - t(b))
   const S = [...shadow].sort((a, b) => t(a) - t(b))
   const n = L.length
   const m = S.length
-  // best[i][j]: [pairs, total distance] over L[i..] and S[j..].
-  const best: [number, number][][] = Array.from({ length: n + 1 }, () => Array.from({ length: m + 1 }, () => [0, 0] as [number, number]))
-  const better = (a: [number, number], b: [number, number]) => a[0] > b[0] || (a[0] === b[0] && a[1] < b[1])
-  const reach = (l: DecisionRecord) => Math.max(PAIR_WINDOW_MS, l.reviewMs ?? 0)
+  const w = m + 1
+  // At (i, j): the most pairs over L[i..] and S[j..], and their least total distance.
+  const cnt = new Int32Array((n + 1) * w)
+  const dist = new Float64Array((n + 1) * w)
+  const at = (i: number, j: number) => i * w + j
+  const canPair = (i: number, j: number) => Math.abs(t(S[j]!) - t(L[i]!)) <= reach(L[i]!)
+  const better = (c1: number, d1: number, c2: number, d2: number) => c1 > c2 || (c1 === c2 && d1 < d2)
   for (let i = n - 1; i >= 0; i--) {
     for (let j = m - 1; j >= 0; j--) {
-      let b = best[i + 1]![j]!
-      if (better(best[i]![j + 1]!, b)) b = best[i]![j + 1]!
-      const d = Math.abs(t(S[j]!) - t(L[i]!))
-      if (d <= reach(L[i]!)) {
-        const rest = best[i + 1]![j + 1]!
-        const take: [number, number] = [rest[0] + 1, rest[1] + d]
-        if (better(take, b)) b = take
+      let c = cnt[at(i + 1, j)]!
+      let d = dist[at(i + 1, j)]!
+      if (better(cnt[at(i, j + 1)]!, dist[at(i, j + 1)]!, c, d)) {
+        c = cnt[at(i, j + 1)]!
+        d = dist[at(i, j + 1)]!
       }
-      best[i]![j] = b
+      if (canPair(i, j)) {
+        const tc = cnt[at(i + 1, j + 1)]! + 1
+        const td = dist[at(i + 1, j + 1)]! + Math.abs(t(S[j]!) - t(L[i]!))
+        if (better(tc, td, c, d)) {
+          c = tc
+          d = td
+        }
+      }
+      cnt[at(i, j)] = c
+      dist[at(i, j)] = d
     }
   }
   const out: [DecisionRecord, DecisionRecord][] = []
   let i = 0
   let j = 0
   while (i < n && j < m) {
-    const d = Math.abs(t(S[j]!) - t(L[i]!))
-    const rest = best[i + 1]![j + 1]!
-    const here = best[i]![j]!
-    if (d <= reach(L[i]!) && rest[0] + 1 === here[0] && rest[1] + d === here[1]) {
+    const here = at(i, j)
+    if (canPair(i, j) && cnt[at(i + 1, j + 1)]! + 1 === cnt[here] && dist[at(i + 1, j + 1)]! + Math.abs(t(S[j]!) - t(L[i]!)) === dist[here]) {
       out.push([L[i]!, S[j]!])
       i++
       j++
-    } else if (best[i + 1]![j]![0] === here[0] && best[i + 1]![j]![1] === here[1]) i++
+    } else if (cnt[at(i + 1, j)] === cnt[here] && dist[at(i + 1, j)] === dist[here]) i++
     else j++
   }
   return out

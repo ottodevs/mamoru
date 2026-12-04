@@ -200,7 +200,8 @@ of the chain). The runner compares both logs over the window the shadow ran and 
 - **agree**: at least 30 pairs covering at least 80 % of the live reviews not left out, at least 97 % of the pairs the
   same, no same-input divergence, shadow engine errors (reviews that threw or failed to observe) at most 10 % of its
   reviews, and every proposal that would have opened an op matched by one of the same kind and pool on the other side
-  within 90 s, or one review period when that is longer (each side reviews an account on its own phase). The shadow's
+  within 90 s, or just under one review period when that is longer (each side reviews an account on its own phase),
+  one to one. The period is the live log's, capped at 15 min: the build under test never sets its own tolerance. The shadow's
   decision log is kept beside the verdict (`<unit>-<sha>.decisions.log`).
 - **diverge**: a same-input divergence or shadow errors over 10 % of its reviews (either one whatever else is seen),
   under 97 % the same, or a proposal on one side only.
