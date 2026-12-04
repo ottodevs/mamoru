@@ -56,9 +56,9 @@ import type { BridgeLimit, Decision, Observation, PeerPositionObs, Proposal } fr
 import { bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, RETURN_IDLE_BPS } from '@mamoru/decide'
 import { isTerminal } from '@mamoru/journal'
 import type { RpcBudget } from './budget.ts'
-import { MAX_INVENTORY, POSITION_DUST_USDC, amountsForLiquidity, idleTokens, inUsdc, livePool, nativePricePool, positionUsdc, positionView, priceOf, readSafe, usdcPools, writeRefusal, type PoolPosition, type SafeRead } from './chain.ts'
+import { MAX_INVENTORY, POSITION_DUST_USDC, amountsForLiquidity, idleTokens, inUsdc, livePool, nativePricePool, positionUsdc, positionView, priceOf, readSafe, safeBalanceContracts, usdcPools, writeRefusal, type PoolPosition, type SafeRead } from './chain.ts'
 import { FundingCache, fundingCacheKey, isAccountKey } from './funding-cache.ts'
-import { FUNDING_TAIL_MS, FundingTailWatch, fundingTokens, type TailWatch } from './funding-tail.ts'
+import { FUNDING_TAIL_MS, FundingTailWatch, type TailWatch } from './funding-tail.ts'
 import { coverAfterLook, mergeMints, mintsOf, type CoverAccount, type MintRow } from './flow-cover.ts'
 import { balanceMoves, DEPOSIT_BACKFILL_SECONDS, DEPOSIT_CONFIRM_SECONDS, DEPOSIT_LOOK_BLOCKS, DEPOSIT_PAGE_BLOCKS, depositId, depositOpView, depositRange, depositsOf, mergeDeposits, readTransfersIn, type DepositRow } from './deposits.ts'
 import { exposureOf, joinReads, totalOf, type ChainExposure, type Covered, type ExposureWire, type PeerExposure, type PeerRead } from './exposure.ts'
@@ -1418,7 +1418,7 @@ export class Operator {
     if (cfg.blockTimeMs !== undefined) void this.blockMs
     this.v3 = uniswapV3(cfg.registry)
     this.tailWatch = cfg.fundingTail
-      ? new FundingTailWatch(cfg.fundingTail, fundingTokens(cfg.registry), (key) => this.accountMoved(key))
+      ? new FundingTailWatch(cfg.fundingTail, cfg.chainId, safeBalanceContracts(cfg.registry), (key) => this.accountMoved(key))
       : null
     const saved = cfg.guardReadsState
     const restored = saved?.load()
@@ -1786,6 +1786,7 @@ export class Operator {
   shutdown(): void {
     this.armStopped = true
     this.shutDown = true
+    this.tailWatch?.close()
     this.cfg.fleetTick?.stop()
     for (const t of this.reconcileTimers.values()) if (t.timer) clearTimeout(t.timer)
     this.reconcileTimers.clear()
@@ -3217,7 +3218,7 @@ export class Operator {
       extraPositions: this.vaultRows(r),
       at: new Date(readAt).toISOString(),
       // otto/mamoru#501: a read the chain tail watches the Safe from is current for FUNDING_TAIL_MS.
-      stale: Date.now() - readAt > (this.tailWatch?.covers(safe, r.block) ? FUNDING_TAIL_MS : FUNDING_FRESH_MS),
+      stale: Date.now() - readAt > (this.tailKeeps(safe, r) ? FUNDING_TAIL_MS : FUNDING_FRESH_MS),
       gasSymbol: 'ETH',
       reserveTarget: this.policyOf(acc).gasReserveWei.toString(),
       ...(waiting ? { why: { code: waiting.code, ...(engine?.reviewedAt ? { since: engine.reviewedAt } : {}) } } : {}),
@@ -3348,9 +3349,14 @@ export class Operator {
     const maxAge = fresh ? FUNDING_FRESH_READ_MS : (this.cfg.rpcBudget?.over(Date.now()) ?? false) || this.depositsCurrent(acc, safe) ? FUNDING_STALE_MS : FUNDING_FRESH_MS
     // otto/mamoru#501: a read the chain tail watches the Safe from is kept FUNDING_TAIL_MS (a log of the Safe drops it); `fresh` as before.
     const watch = this.tailWatch
-    const r = await this.fundingCache.get(fundingCacheKey(acc.accountKey, safe), fresh || !watch ? maxAge : (v) => (watch.covers(safe, v.block) ? FUNDING_TAIL_MS : maxAge), () => this.readOf(acc, safe, true))
+    const r = await this.fundingCache.get(fundingCacheKey(acc.accountKey, safe), fresh || !watch ? maxAge : (v) => (this.tailKeeps(safe, v) ? FUNDING_TAIL_MS : maxAge), () => this.readOf(acc, safe, true))
     watch?.watch(acc.accountKey, safe, r.block)
     return r
+  }
+
+  /** otto/mamoru#501: whether the chain tail watches `safe` well enough for read `r` to be kept FUNDING_TAIL_MS (funding-tail.ts). */
+  private tailKeeps(safe: Address, r: SafeRead): boolean {
+    return this.tailWatch?.covers(safe, { block: r.block, deployed: r.deployed, at: this.homeReadAt.get(r) }) ?? false
   }
 
   /** otto/mamoru#340: funding's read of the Safe, after a look for a deposit, waited on for DEPOSIT_SCAN_WAIT_MS at most. */

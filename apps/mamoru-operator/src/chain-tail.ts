@@ -821,22 +821,25 @@ export class ChainTail {
   }
 
   /** A selection a request asked for, from block `from`: read from the next tick on (with what the window holds of it). */
-  learn(sel: Selection, from: bigint): void {
-    if (!sel.address.length) return
+  learn(sel: Selection, from: bigint, opts: { evict?: boolean } = {}): boolean {
+    if (!sel.address.length) return false
     const k = keyOf(sel)
     const now = this.now()
     const e = this.learned.get(k)
     if (e) {
       e.lastAsked = now
-      return
+      return true
     }
     if (this.learned.size >= (this.o.maxSelections ?? MAX_SELECTIONS)) {
+      // otto/mamoru#501: a learner that must not push out what the proxy's requests asked for (funding's watch).
+      if (opts.evict === false) return false
       let oldest: string | null = null
       let at = Number.POSITIVE_INFINITY
       for (const [key, l] of this.learned) if (l.lastAsked < at) [oldest, at] = [key, l.lastAsked]
       if (oldest !== null) this.learned.delete(oldest)
     }
     this.learned.set(k, { sel, askFrom: from, lastAsked: now, ...unread })
+    return true
   }
 
   /** One tick; a tick already running is joined, not doubled. */
@@ -1264,17 +1267,23 @@ export class ChainTail {
   }
 
   /**
-   * otto/mamoru#501: whether every log `sel` selects in a block after `from` reaches the onLogs listeners as the tail
-   * reads it: the tail is running and moving (as for an answer), no rollback is under way, and a selection that covers
-   * `sel` has been read without a gap from a block at or before `from` (its `since`). Unlike answer(), `from` may be
-   * ahead of the cursor (the blocks up to it are told as the tail reaches them) and no witness is needed: a listener
-   * only learns earlier that something moved.
+   * otto/mamoru#501: whether every log `sel` selects in the blocks after `from` up to the cursor has reached the onLogs
+   * listeners, and the ones after it will as the tail reads them: the tail is running and moving (as for an answer), no
+   * rollback is under way, it has reached `from`, a keyed provider witnessed it within WITNESS_STALE_MS (in any mode),
+   * and a selection that covers `sel` has been read without a gap from a block at or before `from` (its `since`).
    */
   watching(sel: Selection, from: bigint): boolean {
+    const now = this.now()
     const period = this.o.periodMs ?? TAIL_PERIOD_MS[this.o.chainId] ?? 8_000
-    if (this.state !== 'running' || this.rolling || !this.cursor || this.start === null || this.now() - this.progressAt > Math.max(3 * period, 60_000)) return false
-    if (from < this.start) return false
+    if (this.state !== 'running' || this.rolling || !this.cursor || this.start === null || now - this.progressAt > Math.max(3 * period, 60_000)) return false
+    if (from < this.start || from > this.cursor.n) return false
+    if (!this.witnessedOnce || now - this.witnessOkAt > WITNESS_STALE_MS) return false
     return this.active().some((l) => l.since !== null && l.since <= from && covers(l.sel, sel))
+  }
+
+  /** otto/mamoru#501: the last block the tail has read (its cursor), or null before its first read. */
+  reached(): bigint | null {
+    return this.cursor?.n ?? null
   }
 
   /** Whether the tail is stopped for good. */

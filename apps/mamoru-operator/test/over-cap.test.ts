@@ -3317,8 +3317,9 @@ describe('funding kept while the chain tail watches the Safe', () => {
     const t = {
       on: true,
       learned: [] as Selection[],
-      learn: (sel: Selection) => void t.learned.push(sel),
+      learn: (sel: Selection) => (t.learned.push(sel), true),
       watching: (_sel: Selection, from: bigint) => t.on && from >= 100n,
+      reached: () => 10_000n,
       onLogs: (fn: (e: TailEvent) => void) => (fns.push(fn), () => {}),
       tell: (e: TailEvent) => fns.forEach((f) => f(e)),
     }
@@ -3331,6 +3332,7 @@ describe('funding kept while the chain tail watches the Safe', () => {
     at(0)
     const tail = fakeTail()
     const w = world(OVER, 'conservador-live-v2', { fundingTail: tail })
+    w.chain.deployed = true
     expect((await w.op.funding(ctx)).usdc).toBe('101920000')
     expect(tail.learned.some((s) => s.address.includes(SAFE.toLowerCase()))).toBe(true)
     w.chain.usdc = 50_000_000n
@@ -3348,6 +3350,7 @@ describe('funding kept while the chain tail watches the Safe', () => {
     at(0)
     const tail = fakeTail()
     const w = world(OVER, 'conservador-live-v2', { fundingTail: tail })
+    w.chain.deployed = true
     await w.op.funding(ctx)
     w.chain.usdc = 50_000_000n
     tail.tell({ reorg: true })
@@ -3358,10 +3361,37 @@ describe('funding kept while the chain tail watches the Safe', () => {
     expect((await w.op.funding(ctx)).usdc).toBe('30000000')
   })
 
+  test('a Safe without code is read again after 15 s (ETH reaching it emits nothing)', async () => {
+    at(0)
+    const tail = fakeTail()
+    const w = world(OVER, 'conservador-live-v2', { fundingTail: tail })
+    await w.op.funding(ctx)
+    w.chain.usdc = 50_000_000n
+    at(16_000)
+    expect((await w.op.funding(ctx)).usdc).toBe('50000000')
+  })
+
+  test('the home leg is not marked stale while the tail keeps the read', async () => {
+    at(0)
+    const tail = fakeTail()
+    const w = world(OVER, 'conservador-live-v2', { fundingTail: tail })
+    w.chain.deployed = true
+    await w.op.funding(ctx)
+    at(2 * 60_000)
+    const home = (await w.op.funding(ctx)).money?.chains.find((c) => c.chainId === 8453)
+    expect(home?.read.stale).toBe(false)
+    tail.on = false
+    at(2 * 60_000 + 1)
+    const again = (await w.op.funding(ctx)).money?.chains.find((c) => c.chainId === 8453)
+    // Read again (no longer kept): a new read, not stale either.
+    expect(again?.read.stale).toBe(false)
+  })
+
   test('fresh=1 still reads at most 2 s old', async () => {
     at(0)
     const tail = fakeTail()
     const w = world(OVER, 'conservador-live-v2', { fundingTail: tail })
+    w.chain.deployed = true
     await w.op.funding(ctx)
     w.chain.usdc = 50_000_000n
     at(3_000)
