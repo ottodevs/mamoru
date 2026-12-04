@@ -739,6 +739,13 @@ const unread = { since: null, readFrom: null, fillFrom: null, filledTo: null }
 /** A kept block: its hash, the logs kept of it, and whether its hash came from a header read with the parent chain (`anchor`), not only from a log. */
 type Kept = { hash: string; logs: RpcLog[]; anchor: boolean }
 
+/**
+ * otto/mamoru#501: what the tail tells a listener (onLogs). `logs`: the logs of blocks it has just read (an advance or a
+ * backfill) that some selection it reads asks for. `reorg`: blocks it had read were dropped (a rollback, or a start over
+ * at the head); what it told about them may no longer hold.
+ */
+export type TailEvent = { logs: readonly RpcLog[]; reorg?: false } | { logs?: undefined; reorg: true }
+
 export class ChainTail {
   readonly mode: Exclude<TailMode, 'off'>
   private readonly now: () => number
@@ -768,6 +775,7 @@ export class ChainTail {
   private shortBackfills = 0
   /** A rollback started and not finished (a failure inside it leaves the tail out of service until a tick reads again). */
   private rolling = false
+  private readonly listeners = new Set<(e: TailEvent) => void>()
   private readonly st = {
     ticks: 0,
     reads: 0,
@@ -998,7 +1006,9 @@ export class ChainTail {
       }
     }
     // Only what was read: [from, r.to].
-    this.keep(r.logs.filter((l) => BigInt(l.blockNumber) >= from && BigInt(l.blockNumber) <= r.to), new Map(), pending.map((l) => l.sel))
+    const read = r.logs.filter((l) => BigInt(l.blockNumber) >= from && BigInt(l.blockNumber) <= r.to)
+    this.keep(read, new Map(), pending.map((l) => l.sel))
+    this.emitLogs(read, pending.map((l) => l.sel))
     for (const l of pending) {
       // `from` is the lowest next block of them all: each one's own next block up to r.to was read.
       if (r.to > l.filledTo!) l.filledTo = r.to
@@ -1086,6 +1096,7 @@ export class ChainTail {
       seen.set(b, l.blockHash)
     }
     this.keep(r.logs, headers, all.map((l) => l.sel))
+    this.emitLogs(r.logs, all.map((l) => l.sel))
     for (const l of all) if (l.readFrom === null) this.firstRead(l, c.n + 1n)
     this.cursor = { n: to, hash: last.hash }
     this.evict()
@@ -1158,6 +1169,7 @@ export class ChainTail {
           this.witnessed.delete(n)
         }
         this.cursor = { n: m, hash: h.hash }
+        this.emit({ reorg: true })
         const depth = Number(c.n - m)
         if (depth > this.st.reorgDepthMax) this.st.reorgDepthMax = depth
         console.log(`[tail] ${this.name}: reorg, back from block ${c.n} to ${m} after ${i + 1} header reads`)
@@ -1179,6 +1191,7 @@ export class ChainTail {
     this.start = null
     this.witnessedOnce = false
     for (const l of this.learned.values()) Object.assign(l, unread)
+    this.emit({ reorg: true })
   }
 
   private async maybeWitness(): Promise<void> {
@@ -1223,6 +1236,45 @@ export class ChainTail {
     if (this.timer) clearInterval(this.timer)
     this.timer = null
     console.error(`[alert] chain tail ${this.name} stopped: ${reason}; log reads are back on the RPC providers`)
+  }
+
+  /**
+   * otto/mamoru#501: calls `fn` with every TailEvent from now on; returns the call that stops it. A listener that throws
+   * is logged and changes nothing of the tail.
+   */
+  onLogs(fn: (e: TailEvent) => void): () => void {
+    this.listeners.add(fn)
+    return () => void this.listeners.delete(fn)
+  }
+
+  private emit(e: TailEvent): void {
+    for (const fn of this.listeners) {
+      try {
+        fn(e)
+      } catch (err) {
+        console.error(`[tail] ${this.name}: a listener failed:`, err)
+      }
+    }
+  }
+
+  private emitLogs(logs: readonly RpcLog[], sels: readonly Selection[]): void {
+    if (!this.listeners.size) return
+    const asked = logs.filter((l) => sels.some((s) => matches(s, l)))
+    if (asked.length) this.emit({ logs: asked })
+  }
+
+  /**
+   * otto/mamoru#501: whether every log `sel` selects in a block after `from` reaches the onLogs listeners as the tail
+   * reads it: the tail is running and moving (as for an answer), no rollback is under way, and a selection that covers
+   * `sel` has been read without a gap from a block at or before `from` (its `since`). Unlike answer(), `from` may be
+   * ahead of the cursor (the blocks up to it are told as the tail reaches them) and no witness is needed: a listener
+   * only learns earlier that something moved.
+   */
+  watching(sel: Selection, from: bigint): boolean {
+    const period = this.o.periodMs ?? TAIL_PERIOD_MS[this.o.chainId] ?? 8_000
+    if (this.state !== 'running' || this.rolling || !this.cursor || this.start === null || this.now() - this.progressAt > Math.max(3 * period, 60_000)) return false
+    if (from < this.start) return false
+    return this.active().some((l) => l.since !== null && l.since <= from && covers(l.sel, sel))
   }
 
   /** Whether the tail is stopped for good. */

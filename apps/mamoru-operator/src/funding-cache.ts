@@ -2,7 +2,8 @@
  * otto/mamoru#135: a home tab polls GET /funding every few seconds; without this, each call pays for its own
  * readSafe. One readSafe answer is shared by every open tab and every poll of the same account + Safe, as long as
  * it is younger than the `maxAgeMs` the caller asks for (the operator asks 15 s, 60 s while the keyed RPC
- * provider is over its hourly budget, 2 s for a `fresh` read). Concurrent callers for a key with nothing young
+ * provider is over its hourly budget, 2 s for a `fresh` read; otto/mamoru#501: 5 min for a read the chain tail watches,
+ * which the caller decides from the cached value itself, see `get`). Concurrent callers for a key with nothing young
  * enough cached share one fetch instead of each starting their own. An entry is stamped when its fetch completes.
  *
  * `invalidate` drops one key's entry and pending fetch and bumps its generation: the operator calls it whenever
@@ -33,12 +34,15 @@ export class FundingCache<T> {
     return s
   }
 
-  /** A value for `key` no older than `maxAgeMs`, fetched with `fetch` otherwise (shared across concurrent callers). */
-  async get(key: string, maxAgeMs: number, fetch: () => Promise<T>): Promise<T> {
+  /**
+   * A value for `key` no older than `maxAgeMs`, fetched with `fetch` otherwise (shared across concurrent callers).
+   * otto/mamoru#501: `maxAgeMs` may be a function of the cached value (asked on every attempt, at the time of asking).
+   */
+  async get(key: string, maxAgeMs: number | ((value: T) => number), fetch: () => Promise<T>): Promise<T> {
     const s = this.slot(key)
     for (;;) {
       // Read the clock on every attempt: a loop after an invalidation must not judge age by when it first came in.
-      if (s.entry && this.clock() - s.entry.at < maxAgeMs) return s.entry.value
+      if (s.entry && this.clock() - s.entry.at < (typeof maxAgeMs === 'function' ? maxAgeMs(s.entry.value) : maxAgeMs)) return s.entry.value
       const gen = s.gen
       // A pending fetch always belongs to the current generation: invalidate() drops it.
       if (!s.pending) {

@@ -12,6 +12,8 @@ import type { Relayer } from '../src/relayer.ts'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { answerAggregate3 } from './fake-multicall.ts'
 import type { AccountState, ArmedActivation, StateStore } from '../src/state.ts'
+import type { TailEvent } from '../src/chain-tail.ts'
+import type { Selection } from '../src/hypersync.ts'
 
 const RELAYER = `0x${'7'.repeat(40)}` as const
 const TO = getAddress(`0x${'c'.repeat(40)}`)
@@ -38,7 +40,7 @@ const armedTries = async (acc: AccountState, n: number, ms = 10_000) => {
 }
 
 /** A chain with one counterfactual Safe holding `usdc`: no code until the relayer sends the factory call. */
-function world(usdc: bigint, policyId: keyof typeof POLICIES = 'conservador-live-v2') {
+function world(usdc: bigint, policyId: keyof typeof POLICIES = 'conservador-live-v2', extra: Partial<OperatorConfig> = {}) {
   const sent: { to: string; data?: Hex; value?: bigint }[] = []
   /** Every eth_simulateV1 the operator ran, as its list of calls. */
   const simulated: { from?: string; to: string; data: Hex }[][] = []
@@ -189,7 +191,7 @@ function world(usdc: bigint, policyId: keyof typeof POLICIES = 'conservador-live
   const state = { accounts: {} as Record<string, AccountState> }
   const store = { state, save: () => {} } as unknown as StateStore
   // otto/mamoru#445: this world's heights were written at Base's old 2 s blocks; it keeps that pace.
-  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES[policyId]!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1 } satisfies OperatorConfig
+  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES[policyId]!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...extra } satisfies OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
   ;(op as unknown as { retryMs: number }).retryMs = 0
   const w = { op, chain, sent, simulated, called, knobs, factory, state }
@@ -3300,6 +3302,71 @@ describe('funding caches its readSafe for a few seconds, shared across polls', (
     w.chain.usdc = 40_000_000n
     // The op's state just moved (patchOp): funding reads again instead of answering from before it.
     expect((await w.op.funding(ctx)).usdc).toBe('40000000')
+  })
+})
+
+// otto/mamoru#501: with the chain tail watching the Safe, a funding read is kept 5 min, and any log the tail reads of the
+// Safe (a Transfer to or from it, an event it emits) or a reorg drops it at once. Without the tail's watch: 15 s as before.
+describe('funding kept while the chain tail watches the Safe', () => {
+  const at = (ms: number) => setSystemTime(new Date(1_790_000_000_000 + ms))
+  afterEach(() => setSystemTime())
+  const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
+  const pad = (a: string) => `0x${a.slice(2).toLowerCase().padStart(64, '0')}`
+  function fakeTail() {
+    const fns: ((e: TailEvent) => void)[] = []
+    const t = {
+      on: true,
+      learned: [] as Selection[],
+      learn: (sel: Selection) => void t.learned.push(sel),
+      watching: (_sel: Selection, from: bigint) => t.on && from >= 100n,
+      onLogs: (fn: (e: TailEvent) => void) => (fns.push(fn), () => {}),
+      tell: (e: TailEvent) => fns.forEach((f) => f(e)),
+    }
+    return t
+  }
+  // At the block funding read (100): only the invalidation, not a newer block, can drop the read.
+  const usdcLog = (topics: string[]) => ({ address: address('USDC', baseRegistry).toLowerCase(), topics, data: '0x', blockNumber: '0x64', blockHash: `0x${'1'.repeat(64)}`, transactionHash: `0x${'2'.repeat(64)}`, transactionIndex: '0x0', logIndex: '0x0', removed: false })
+
+  test('a 4 min old read is served; a Transfer to the Safe the tail reads drops it', async () => {
+    at(0)
+    const tail = fakeTail()
+    const w = world(OVER, 'conservador-live-v2', { fundingTail: tail })
+    expect((await w.op.funding(ctx)).usdc).toBe('101920000')
+    expect(tail.learned.some((s) => s.address.includes(SAFE.toLowerCase()))).toBe(true)
+    w.chain.usdc = 50_000_000n
+    at(4 * 60_000)
+    expect((await w.op.funding(ctx)).usdc).toBe('101920000')
+    tail.tell({ logs: [usdcLog([TRANSFER_TOPIC, pad(TO), pad(SAFE)])] })
+    expect((await w.op.funding(ctx)).usdc).toBe('50000000')
+    // Past 5 min the read goes to the chain anyway.
+    w.chain.usdc = 40_000_000n
+    at(4 * 60_000 + 5 * 60_000)
+    expect((await w.op.funding(ctx)).usdc).toBe('40000000')
+  })
+
+  test('a reorg drops it; a tail that stops watching brings back the 15 s age', async () => {
+    at(0)
+    const tail = fakeTail()
+    const w = world(OVER, 'conservador-live-v2', { fundingTail: tail })
+    await w.op.funding(ctx)
+    w.chain.usdc = 50_000_000n
+    tail.tell({ reorg: true })
+    expect((await w.op.funding(ctx)).usdc).toBe('50000000')
+    w.chain.usdc = 30_000_000n
+    tail.on = false
+    at(16_000)
+    expect((await w.op.funding(ctx)).usdc).toBe('30000000')
+  })
+
+  test('fresh=1 still reads at most 2 s old', async () => {
+    at(0)
+    const tail = fakeTail()
+    const w = world(OVER, 'conservador-live-v2', { fundingTail: tail })
+    await w.op.funding(ctx)
+    w.chain.usdc = 50_000_000n
+    at(3_000)
+    expect((await w.op.funding(ctx)).usdc).toBe('101920000')
+    expect((await w.op.funding(ctx, true)).usdc).toBe('50000000')
   })
 })
 

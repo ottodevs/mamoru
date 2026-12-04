@@ -545,7 +545,7 @@ export class OutageWatch {
   }
 }
 
-export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { url: string; stop: () => void; handle: (req: Request) => Promise<Response>; cacheStats: () => (ReadCacheStats & { clock?: ClockStats }) | null; tail: () => TailStats | null } {
+export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { url: string; stop: () => void; handle: (req: Request) => Promise<Response>; cacheStats: () => (ReadCacheStats & { clock?: ClockStats }) | null; tail: () => TailStats | null; chainTail: ChainTail | null } {
   const providerTimeoutMs = opts.providerTimeoutMs ?? 30_000
   const rawSend = opts.fetch ?? fetch
   // otto/mamoru#285: with `chainId`, every provider proves its chain before its first use. Another chain shuts it
@@ -1444,5 +1444,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     },
     cacheStats: () => (cache ? { ...cache.snapshot(), headShared, ...(clock ? { clock: clock.snapshot() } : {}) } : null),
     tail: () => tail?.stats() ?? null,
+    /** otto/mamoru#501: the tail itself, for funding's watch of the Safes it shows (funding-tail.ts). */
+    chainTail: tail,
   }
 }

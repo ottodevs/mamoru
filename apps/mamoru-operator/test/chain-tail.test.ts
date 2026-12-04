@@ -759,3 +759,94 @@ describe('through the proxy', () => {
     expect(proxy.tail()!.served.requests).toBe(0)
   })
 })
+
+// otto/mamoru#501: funding's watch of a Safe. The tail tells a listener the logs it reads (advance and backfill) and
+// every reorg; `watching` says whether everything a selection selects after a block reaches the listener.
+describe('listeners and watching', () => {
+  test('the logs a tick reads are told once, only those some selection asks for', async () => {
+    const c = chain(1_000n)
+    const { tail } = tailOver(c)
+    const told: string[] = []
+    tail.onLogs((e) => {
+      if (!e.reorg) for (const l of e.logs) told.push(`${Number(l.blockNumber)}:${l.topics[2]}`)
+    })
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    c.transfer(1_002n)
+    c.transfer(1_003n, OTHER)
+    c.head = 1_004n
+    await tail.tick()
+    expect(told).toEqual([`1002:${pad(SAFE)}`])
+    // Nothing new: nothing told again.
+    await tail.tick()
+    expect(told.length).toBe(1)
+  })
+
+  test('a backfill tells the logs it reads', async () => {
+    const c = chain(1_000n)
+    const { tail } = tailOver(c)
+    tail.learn({ address: [OTHER], topics: [] }, 1_001n)
+    await tail.tick()
+    c.transfer(1_003n)
+    c.head = 1_006n
+    await tail.tick()
+    const told: number[] = []
+    tail.onLogs((e) => {
+      if (!e.reorg) for (const l of e.logs) told.push(Number(l.blockNumber))
+    })
+    // Asked from 1_002 after the tail passed it: the next ticks read the new blocks, then backfill 1_002..1_006.
+    tail.learn(toSafe, 1_002n)
+    c.head = 1_007n
+    for (let i = 0; i < 3; i++) await tail.tick()
+    expect(told).toContain(1003)
+    expect(tail.watching(toSafe, 1_002n)).toBe(true)
+  })
+
+  test('a reorg is told; a listener that throws changes nothing of the tail', async () => {
+    const c = chain(1_000n)
+    const { tail } = tailOver(c)
+    let reorgs = 0
+    tail.onLogs(() => {
+      throw new Error('listener down')
+    })
+    tail.onLogs((e) => {
+      if (e.reorg) reorgs++
+    })
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    c.transfer(1_003n)
+    c.head = 1_004n
+    await tail.tick()
+    const before = reorgs
+    c.reorg(1_003n, 'b')
+    c.head = 1_005n
+    await tail.tick()
+    expect(reorgs).toBeGreaterThan(before)
+    await tail.tick()
+    expect(tail.stats().cursor).toBe('1005')
+  })
+
+  test('watching: covered from the block the selection was first read at, ahead of the cursor too; not when stalled or stopped', async () => {
+    const c = chain(1_000n)
+    const { tail, advance } = tailOver(c, { periodMs: 10_000 })
+    expect(tail.watching(toSafe, 1_001n)).toBe(false)
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    c.head = 1_002n
+    await tail.tick()
+    expect(tail.watching(toSafe, 1_001n)).toBe(true)
+    // A read of a block the tail has not reached yet: the blocks up to it are told as it gets there.
+    expect(tail.watching(toSafe, 1_500n)).toBe(true)
+    // Before the selection was read, and a selection never asked for, are not.
+    expect(tail.watching(toSafe, 999n)).toBe(false)
+    expect(tail.watching({ address: [OTHER], topics: [] }, 1_001n)).toBe(false)
+    // No progress for longer than three periods (60 s at least).
+    advance(61_000)
+    expect(tail.watching(toSafe, 1_001n)).toBe(false)
+    c.head = 1_003n
+    await tail.tick()
+    expect(tail.watching(toSafe, 1_001n)).toBe(true)
+    tail.halt('test')
+    expect(tail.watching(toSafe, 1_001n)).toBe(false)
+  })
+})

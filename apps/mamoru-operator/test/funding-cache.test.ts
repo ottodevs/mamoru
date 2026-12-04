@@ -37,6 +37,27 @@ describe('FundingCache', () => {
     expect(await c.get('a', 60_000, fetch)).toBe(3)
   })
 
+  // otto/mamoru#501: the age a caller accepts may depend on the value cached (a read the chain tail watches: 5 min).
+  test('a maxAge function is asked of the cached value on every get', async () => {
+    const { c, clock } = cache(5 * 60_000)
+    let calls = 0
+    const fetch = async () => ++calls
+    let watched = true
+    const age = (v: number) => (watched && v > 0 ? 5 * 60_000 : 15_000)
+    expect(await c.get('a', age, fetch)).toBe(1)
+    clock.t = 4 * 60_000
+    expect(await c.get('a', age, fetch)).toBe(1)
+    // No longer watched: the same entry is judged on 15 s.
+    watched = false
+    expect(await c.get('a', age, fetch)).toBe(2)
+    // An invalidation drops it whatever age is accepted.
+    watched = true
+    c.invalidate('a')
+    expect(await c.get('a', age, fetch)).toBe(3)
+    clock.t += 5 * 60_000
+    expect(await c.get('a', age, fetch)).toBe(4)
+  })
+
   // Review finding 5: an entry is stamped when its fetch completes, not when the caller came in.
   test('an entry is stamped at completion: a slow fetch is not born already old', async () => {
     const { c, clock } = cache()
