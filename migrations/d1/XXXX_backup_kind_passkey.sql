@@ -2,7 +2,7 @@
 -- 0037_backup_owner.sql take 'passkey' as well. Lossless: every row and column is copied as it is.
 --
 -- SQLite cannot change a CHECK in place, so both tables are rebuilt (create the new table, copy, drop, rename, index
--- again). The file runs as one batch: no reader sees a table missing. The old Worker keeps working against this
+-- again). After applying, the row counts match the ones before and no *_new table is left. The old Worker keeps working against this
 -- schema (same columns, same names, a wider CHECK). Apply before the Worker that issues 'passkey' challenges.
 
 CREATE TABLE backup_owner_challenges_new (
