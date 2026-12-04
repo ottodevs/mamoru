@@ -204,12 +204,6 @@ export class ChainJournal {
         if (c.dropAbove !== null && c.dropAbove !== undefined) {
           this.db.query('DELETE FROM logs WHERE n > ?').run(num(c.dropAbove))
           this.db.query('DELETE FROM blocks WHERE n > ?').run(num(c.dropAbove))
-          // What a selection covered or filled past the fork is no longer known (its logs just went).
-          const m = num(c.dropAbove)
-          this.db.query('UPDATE selections SET since = NULL, through = NULL WHERE since > ?').run(m)
-          this.db.query('UPDATE selections SET through = ? WHERE through > ?').run(m, m)
-          this.db.query('UPDATE selections SET arch_from = NULL, arch_to = NULL WHERE arch_from > ?').run(m)
-          this.db.query('UPDATE selections SET arch_to = ? WHERE arch_to > ?').run(m, m)
         }
         const block = this.db.query('INSERT INTO blocks (n, hash, anchor) VALUES (?, ?, ?) ON CONFLICT (n) DO UPDATE SET hash = excluded.hash, anchor = MAX(anchor, excluded.anchor)')
         for (const b of c.blocks ?? []) block.run(num(b.n), b.hash.toLowerCase(), b.anchor ? 1 : 0)
@@ -225,6 +219,15 @@ export class ChainJournal {
            ON CONFLICT (key) DO UPDATE SET since = excluded.since, through = excluded.through, ask_from = excluded.ask_from, arch_from = excluded.arch_from, arch_to = excluded.arch_to, last_asked = excluded.last_asked, active = excluded.active`,
         )
         for (const s of c.selections ?? []) sel.run(s.key, JSON.stringify(s.sel), optNum(s.since), optNum(s.through), num(s.askFrom), optNum(s.archFrom), optNum(s.archTo), Math.floor(s.lastAsked), s.active ? 1 : 0)
+        // What a selection covered or filled past the fork is no longer known (its logs just went): clamped after the
+        // rows of this commit are written, so a row written with it (a retired one) is clamped too.
+        if (c.dropAbove !== null && c.dropAbove !== undefined) {
+          const m = num(c.dropAbove)
+          this.db.query('UPDATE selections SET since = NULL, through = NULL WHERE since > ?').run(m)
+          this.db.query('UPDATE selections SET through = ? WHERE through > ?').run(m, m)
+          this.db.query('UPDATE selections SET arch_from = NULL, arch_to = NULL WHERE arch_from > ?').run(m)
+          this.db.query('UPDATE selections SET arch_to = ? WHERE arch_to > ?').run(m, m)
+        }
         if (c.pruneBelow !== null && c.pruneBelow !== undefined) this.db.query('DELETE FROM blocks WHERE n < ? AND n NOT IN (SELECT n FROM logs)').run(num(c.pruneBelow))
         const put = this.db.query('INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)')
         put.run('cursor_n', c.cursor.n.toString())
