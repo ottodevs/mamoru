@@ -309,6 +309,8 @@ describe('second method before the account exists (#495)', () => {
     expect(a.account).not.toBe(b.account)
     expect(a.message).toContain(`Backup: ${getAddress(BACKUP.address)}`)
     expect(a.nonce).not.toBe(b.nonce)
+    // An address the module would refuse inside setup (zero, its sentinel) or the passkey signer is no recovery file.
+    for (const bad of ['0x0000000000000000000000000000000000000001', '0x0000000000000000000000000000000000000000', SIGNER, RECOVERY_MODULE]) expect((await challenge(h, cookie, bad, 'recovery-file')).status).toBe(400)
   })
 })
 
@@ -323,6 +325,7 @@ describe('a guardian account gets no remote Safe without its guardian (#512)', (
     const spec = { chainId: 143, policyId: 'x', sessionKey: OTHER.address, validAfter: 0, validUntil: 0, capUsdc: '1' }
     expect(() => remoteInput(ctx, spec, monadRegistry)).toThrow('recovery guardian')
     expect(() => v4RemoteFromSpec(ctx, { ...spec, home: a.address }, monadRegistry)).toThrow('recovery guardian')
-    expect(() => verifyRemote(ctx, { chainId: 143, address: a.address, spec })).toThrow()
+    expect(() => verifyRemote(ctx, { chainId: 143, address: a.address, spec })).toThrow('recovery guardian')
+    expect(() => verifyRemote(ctx, { chainId: 143, address: a.address, spec: { ...spec, policyId: 'one-auth-v4-remote', home: a.address } })).toThrow('recovery guardian')
   })
 })

@@ -161,7 +161,7 @@ export async function insertAccount(db: Db, row: AccountRow): Promise<boolean> {
   }
 }
 
-/** The 15-column INSERT this function ran before XXXX_passkey_verified_at.sql; falls back to the 13-column one before 0007. */
+/** otto/mamoru#512: the row of an account created with a recovery guardian; no fallback (fail closed without the column). */
 async function insertAccountWithGuardian(db: Db, row: AccountRow): Promise<boolean> {
   try {
     await db
@@ -181,6 +181,7 @@ async function insertAccountWithGuardian(db: Db, row: AccountRow): Promise<boole
   }
 }
 
+/** The 15-column INSERT this function ran before XXXX_passkey_verified_at.sql; falls back to the 13-column one before 0007. */
 async function insertAccountWithoutVerifiedAt(db: Db, row: AccountRow): Promise<boolean> {
   try {
     await db

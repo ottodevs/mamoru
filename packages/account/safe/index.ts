@@ -85,7 +85,9 @@ export function setupDelegate(setup: SafeSetup, registry: Registry = baseRegistr
     // runs in its context) gives the module its guardian under msg.sender = the Safe. The module refuses a guardian that
     // is an owner, and so does the setup.
     const { module, guardian } = setup.guardian
-    if (setup.owners.some((o) => o.toLowerCase() === guardian.toLowerCase())) throw new Error('the guardian cannot be an owner')
+    // What addGuardianWithThreshold would refuse inside setup (an undeployable address), or what can hold no key.
+    const reserved = [zeroAddress, '0x0000000000000000000000000000000000000001', module, address('SafeWebAuthnSharedSigner', registry), ...setup.owners]
+    if (reserved.some((o) => o.toLowerCase() === guardian.toLowerCase())) throw new Error('the guardian cannot be zero, the sentinel, the module, the passkey signer or an owner')
     entries.push({ to: SAFE_MODULE_SETUP, data: encodeFunctionData({ abi: safeModuleSetupAbi, functionName: 'enableModules', args: [[module]] }), operation: OPERATION_DELEGATECALL })
     entries.push({ to: module, data: encodeFunctionData({ abi: guardianAbi, functionName: 'addGuardianWithThreshold', args: [guardian, 1n] }), operation: OPERATION_CALL })
   }
