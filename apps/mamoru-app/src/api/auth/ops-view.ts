@@ -11,7 +11,7 @@ import { envOfHostname } from '../accounts/env-of-host.ts'
 import { sha256 } from './webauthn.ts'
 
 // otto/mamoru#485: /ops opens an account's Home and Portfolio read-only, as its owner sees them. /ops (behind its own
-// Google sign-in) writes one row in ops_views for the operator and the account (migrations/d1/XXXX_ops_views.sql) and
+// Google sign-in) writes one row in ops_views for the operator and the account (migrations/d1/0042_ops_views.sql) and
 // sends the operator to /ops-view#<token>. This module spends that link once and opens a read-only view session.
 //
 // What a view session can and cannot do:
