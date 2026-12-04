@@ -67,7 +67,8 @@ const num = (n: bigint): number => {
   if (n < 0n || n > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error(`block ${n} out of range`)
   return Number(n)
 }
-const optNum = (n: bigint | null | undefined): number | null => (n === null || n === undefined ? null : num(n))
+// A fill from block zero has read up to block −1 before its first page.
+const optNum = (n: bigint | null | undefined): number | null => (n === null || n === undefined ? null : n === -1n ? -1 : num(n))
 
 export class JournalError extends Error {}
 
