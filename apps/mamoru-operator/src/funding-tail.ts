@@ -106,6 +106,10 @@ export class FundingTailWatch {
     let keys = this.safes.get(s)
     if (!keys) {
       if (this.safes.size >= MAX_WATCHED_SAFES) this.prune()
+      // Again after prune: a listener it moved may have watched this Safe meanwhile; its entry is kept, not overwritten.
+      keys = this.safes.get(s)
+    }
+    if (!keys) {
       if (this.safes.size >= MAX_WATCHED_SAFES) return
       this.safes.set(s, (keys = new Set()))
       this.enteredAt.set(s, this.tail.reached() ?? 0n)
@@ -150,7 +154,7 @@ export class FundingTailWatch {
       this.lastAt.delete(s)
       for (const k of keys) moved.add(k)
     }
-    // After the loop: a listener that reads funding again (and so calls watch) never runs mid-prune.
+    // After the loop, so a listener never runs mid-prune; watch re-reads its Safe's entry after prune returns.
     for (const k of moved) this.moved(k)
   }
 
