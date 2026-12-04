@@ -84,14 +84,14 @@ account keys are shortened to 8 chars. Example (values illustrative):
     "note": "cuEstimate is a static per-method estimate (see metrics.ts CU_TABLE), not Alchemy's billed figure"
   },
   "engines": [
-    { "account": "3f9a7c21", "lastReviewAt": "2026-10-02T09:14:40.000Z", "lastDecisionCode": "DECIDE_HOLD", "consecutiveErrors": 0, "lastErrorClass": null, "lastErrorAt": null, "reviewsLastHour": 58, "errorsLastHour": 0 },
-    { "account": "9b0e41aa", "lastReviewAt": "2026-10-02T09:14:55.000Z", "lastDecisionCode": null, "consecutiveErrors": 4, "lastErrorClass": "rpc_other", "lastErrorAt": "2026-10-02T09:14:55.000Z", "reviewsLastHour": 12, "errorsLastHour": 4 }
+    { "account": "3f9a7c21", "lastReviewAt": "2026-10-02T09:14:40.000Z", "lastDecisionCode": "DECIDE_HOLD", "consecutiveErrors": 0, "lastErrorClass": null, "lastErrorAt": null, "reviewsLastHour": 58, "errorsLastHour": 0, "slotBusyForS": 0, "waitCode": "DECIDE_RANGE_COOLDOWN", "waitSince": "2026-10-02T08:40:00.000Z" },
+    { "account": "9b0e41aa", "lastReviewAt": "2026-10-02T09:14:55.000Z", "lastDecisionCode": null, "consecutiveErrors": 4, "lastErrorClass": "rpc_other", "lastErrorAt": "2026-10-02T09:14:55.000Z", "reviewsLastHour": 12, "errorsLastHour": 4, "slotBusyForS": 0, "waitCode": null, "waitSince": null }
   ],
   // otto/mamoru#129: the newest 300 ops across every account, newest first (Operator.recentOps). Exactly these
-  // five fields — never a grant, session key, signature, salt or userOp.
+  // seven fields — never a grant, session key, signature, salt or userOp.
   "opsRecent": [
-    { "accountKey": "3f9a7c21", "kind": "enter", "state": "confirmed", "at": "2026-10-02T09:14:41.000Z", "code": null },
-    { "accountKey": "9b0e41aa", "kind": "activate", "state": "failed", "at": "2026-10-02T09:14:30.000Z", "code": "DEPOSIT_OVER_CAP" }
+    { "accountKey": "3f9a7c21", "kind": "reduce", "state": "confirmed", "at": "2026-10-02T09:14:41.000Z", "code": null, "step": "rerange", "reason": "DECIDE_RANGE_ADJUST" },
+    { "accountKey": "9b0e41aa", "kind": "activate", "state": "failed", "at": "2026-10-02T09:14:30.000Z", "code": "DEPOSIT_OVER_CAP", "step": null, "reason": null }
   ],
   "gasReserve": [
     { "account": "3f9a7c21", "nativeWei": "250000000000000", "thresholdWei": "500000000000000", "low": true, "lowSince": "2026-10-02T09:00:00.000Z" },
@@ -143,8 +143,16 @@ account keys are shortened to 8 chars. Example (values illustrative):
 - **Engine health** is in-memory only (reset on an operator restart) and only lists accounts with a
   running engine loop; it is a live-ops view, not the durable record (`accounts.json`'s per-account
   `ops` journal is).
+- **Hold reason** (`engines[].waitCode`, otto/mamoru#525): the `Decision.reason` of the account's last decided review
+  when it held — a range hold (`DECIDE_RANGE_COOLDOWN`, …), an entry pause (`DECIDE_ENTRY_PAUSED_FALL`), a gate's NO GO
+  (`EHG_PRICE_DIVERGENCE`, …), a bucket wait (`DECIDE_WAIT_DEPTH`, `DECIDE_WAIT_GAS`, …), or `DECIDE_IN_RANGE` /
+  `DECIDE_NO_CAPITAL` when nothing blocks an entry. `null` when that review proposed an op. A failed review leaves it as it
+  was. `waitSince` is when that code started (in memory: a restart starts it again). An idle-money alert reads it to tell
+  money waiting on a known hold from money nothing is moving.
 - **`opsRecent`** (otto/mamoru#129) reads straight from that durable record (`accounts.json`'s per-account `ops`),
-  across every account, newest `updatedAt` first, capped at 300. Mirrored into D1 (`operator_metrics_latest`,
+  across every account, newest `updatedAt` first, capped at 300. `step` is the engine's own op kind (`kind` folds a
+  re-range, a trim and a harvest into `reduce`) and `reason` the decision's reason code (`OpView.cause`); both null on
+  owner ops and on rows stored before otto/mamoru#219 (otto/mamoru#525). Mirrored into D1 (`operator_metrics_latest`,
   `migrations/d1/0013_operator_metrics.sql`) by `apps/mamoru-app/src/api/operator-metrics.ts`'s cron pull, for the
   `/ops` console (separate repo) to read without hitting the operator directly.
 - **Gas reserve (otto/mamoru#8), detection + alert only, no automatic top-up**: the relayer funds a

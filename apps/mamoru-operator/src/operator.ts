@@ -89,9 +89,11 @@ import { inputHashOf, type DecisionLog } from './decision-log.ts'
 
 /** Known/active/armed account counts plus the operator's engine health for GET /metrics. */
 export type AccountsSummary = { known: number; active: number; armed: number }
-/** GET /metrics `opsRecent` (otto/mamoru#129): exactly these five fields, never a grant, session key, signature,
- * salt or userOp — the same trim GET /ops already applies per-account, here across every account at once. */
-export type RecentOp = { accountKey: string; kind: OpView['kind']; state: OpView['state']; at: string; code: string | null }
+/** GET /metrics `opsRecent` (otto/mamoru#129): exactly these seven fields, never a grant, session key, signature,
+ * salt or userOp — the same trim GET /ops already applies per-account, here across every account at once.
+ * otto/mamoru#525: `step` is the engine's own op kind (`kind` folds a re-range, a trim and a harvest into 'reduce')
+ * and `reason` the decision's reason code (OpView `cause`); both closed enums, null on owner ops and older rows. */
+export type RecentOp = { accountKey: string; kind: OpView['kind']; state: OpView['state']; at: string; code: string | null; step: NonNullable<OpView['step']> | null; reason: string | null }
 
 /** Where an account's cap at Start came from (otto/mamoru#26). */
 export type CapSource = 'override' | 'canary' | 'env' | 'default' | 'emergency'
@@ -1424,12 +1426,12 @@ export class Operator {
   }
 
   /** GET /metrics `opsRecent` (otto/mamoru#129): the newest `limit` ops across every account, newest first,
-   * trimmed to accountKey (8 chars), kind, state, updatedAt and code only. */
+   * trimmed to accountKey (8 chars), kind, state, updatedAt, code, step and reason (otto/mamoru#525) only. */
   recentOps(limit: number): RecentOp[] {
     const all: { accountKey: string; op: StoredOp }[] = []
     for (const acc of Object.values(this.store.state.accounts)) for (const op of acc.ops) all.push({ accountKey: acc.accountKey, op })
     all.sort((a, b) => Date.parse(b.op.updatedAt) - Date.parse(a.op.updatedAt))
-    return all.slice(0, limit).map(({ accountKey, op }) => ({ accountKey: accountKey.slice(0, 8), kind: op.kind, state: op.state, at: op.updatedAt, code: op.code ?? null }))
+    return all.slice(0, limit).map(({ accountKey, op }) => ({ accountKey: accountKey.slice(0, 8), kind: op.kind, state: op.state, at: op.updatedAt, code: op.code ?? null, step: op.step ?? null, reason: op.cause ?? null }))
   }
 
   /** The Safes the snapshot loop reads (otto/mamoru#136): every active or armed account. */
@@ -10127,6 +10129,9 @@ export class Operator {
             if (last?.detail) logErr(prefix, last.detail)
             else console.log(prefix)
             safeMetrics(() => this.engineHealth.record(acc.accountKey, true, d.code, undefined))
+            // otto/mamoru#525: why the engine holds (DECIDE_RANGE_COOLDOWN, DECIDE_ENTRY_PAUSED_FALL, EHG_PRICE_DIVERGENCE,
+            // DECIDE_WAIT_DEPTH, ...), so an idle-money alert tells a known wait from stuck money; null once it acts.
+            safeMetrics(() => this.engineHealth.wait(acc.accountKey, d.kind === 'hold' ? d.reason : null))
             // otto/mamoru#523: the review's decision, for comparing a shadow build with the live one. Never breaks the review.
             safeMetrics(() =>
               this.cfg.decisionLog?.append({

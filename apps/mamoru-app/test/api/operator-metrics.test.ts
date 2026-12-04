@@ -28,8 +28,8 @@ function rawMetrics(over: Partial<OperatorMetricsWire> = {}): OperatorMetricsWir
       byComponent: { cumulative: { engine: { eth_call: { requests: 100, cuEstimate: 2600 } } }, last48h: [] },
       note: "cuEstimate is a static per-method estimate (see metrics.ts CU_TABLE), not Alchemy's billed figure",
     },
-    engines: [{ account: '3f9a7c21', lastReviewAt: '2026-10-18T08:59:00.000Z', lastDecisionCode: 'DECIDE_HOLD', consecutiveErrors: 0, lastErrorClass: null, lastErrorAt: null, reviewsLastHour: 58, errorsLastHour: 0 }],
-    opsRecent: [{ accountKey: '3f9a7c21', kind: 'enter', state: 'confirmed', at: '2026-10-18T08:58:00.000Z', code: null }],
+    engines: [{ account: '3f9a7c21', lastReviewAt: '2026-10-18T08:59:00.000Z', lastDecisionCode: 'DECIDE_HOLD', consecutiveErrors: 0, lastErrorClass: null, lastErrorAt: null, reviewsLastHour: 58, errorsLastHour: 0, waitCode: 'DECIDE_IN_RANGE', waitSince: '2026-10-18T08:00:00.000Z' }],
+    opsRecent: [{ accountKey: '3f9a7c21', kind: 'enter', state: 'confirmed', at: '2026-10-18T08:58:00.000Z', code: null, step: 'enter_mint', reason: 'DECIDE_ENTER' }],
     authorizations: [AUTH],
     ...over,
   }
@@ -59,7 +59,7 @@ describe('toStoredMetrics (otto/mamoru#129 follow-up)', () => {
     expect(stored.rpc.cuEstimateTotal).toBe(1_452_300)
     expect(stored.rpc.last48h).toEqual([{ hourStart: '2026-10-17T10:00:00.000Z', data: {} }])
     expect(stored.engines.length).toBe(1)
-    expect(stored.opsRecent).toEqual([{ accountKey: '3f9a7c21', kind: 'enter', state: 'confirmed', at: '2026-10-18T08:58:00.000Z', code: null }])
+    expect(stored.opsRecent).toEqual([{ accountKey: '3f9a7c21', kind: 'enter', state: 'confirmed', at: '2026-10-18T08:58:00.000Z', code: null, step: 'enter_mint', reason: 'DECIDE_ENTER' }])
   })
 })
 
@@ -102,8 +102,8 @@ describe('toStoredMetrics never spreads the input (code-review finding, PR #92)'
       ],
     })
     const stored = toStoredMetrics(dirty)
-    expect(stored.opsRecent).toEqual([{ accountKey: '3f9a7c21', kind: 'enter', state: 'confirmed', at: '2026-10-18T08:58:00.000Z', code: null }])
-    expect(Object.keys(stored.opsRecent[0]!).sort()).toEqual(['accountKey', 'at', 'code', 'kind', 'state'])
+    expect(stored.opsRecent).toEqual([{ accountKey: '3f9a7c21', kind: 'enter', state: 'confirmed', at: '2026-10-18T08:58:00.000Z', code: null, step: null, reason: null }])
+    expect(Object.keys(stored.opsRecent[0]!).sort()).toEqual(['accountKey', 'at', 'code', 'kind', 'reason', 'state', 'step'])
     const dump = JSON.stringify(stored)
     expect(dump).not.toContain('ownerGrants')
     expect(dump).not.toContain('sessionKey')
@@ -122,8 +122,32 @@ describe('toStoredMetrics never spreads the input (code-review finding, PR #92)'
 
   test('a non-array opsRecent, or an item missing a required field, is dropped rather than stored malformed', () => {
     expect(toStoredMetrics(rawMetrics({ opsRecent: 'not an array' as unknown as never })).opsRecent).toEqual([])
-    const stored = toStoredMetrics(rawMetrics({ opsRecent: [{ accountKey: '3f9a7c21', kind: 'enter' } as never, { accountKey: '9b0e41aa', kind: 'renew', state: 'confirmed', at: '2026-10-18T08:00:00.000Z', code: null }] }))
-    expect(stored.opsRecent).toEqual([{ accountKey: '9b0e41aa', kind: 'renew', state: 'confirmed', at: '2026-10-18T08:00:00.000Z', code: null }])
+    const stored = toStoredMetrics(rawMetrics({ opsRecent: [{ accountKey: '3f9a7c21', kind: 'enter' } as never, { accountKey: '9b0e41aa', kind: 'renew', state: 'confirmed', at: '2026-10-18T08:00:00.000Z', code: null, step: null, reason: null }] }))
+    expect(stored.opsRecent).toEqual([{ accountKey: '9b0e41aa', kind: 'renew', state: 'confirmed', at: '2026-10-18T08:00:00.000Z', code: null, step: null, reason: null }])
+  })
+
+  test('otto/mamoru#525: opsRecent keeps step and reason, engines keep waitCode/waitSince; a non-string becomes null', () => {
+    const stored = toStoredMetrics(
+      rawMetrics({
+        opsRecent: [
+          { accountKey: '3f9a7c21', kind: 'reduce', state: 'confirmed', at: '2026-12-03T10:00:00.000Z', code: null, step: 'rerange', reason: 'DECIDE_RANGE_ADJUST' },
+          { accountKey: '9b0e41aa', kind: 'reduce', state: 'confirmed', at: '2026-12-03T09:00:00.000Z', code: null, step: 7 as never, reason: {} as never },
+        ],
+        engines: [{ account: '3f9a7c21', lastReviewAt: null, lastDecisionCode: 'DECIDE_HOLD', consecutiveErrors: 0, lastErrorClass: null, lastErrorAt: null, reviewsLastHour: 1, errorsLastHour: 0, waitCode: 'DECIDE_ENTRY_PAUSED_FALL', waitSince: '2026-12-03T10:05:00.000Z' }],
+      }),
+    )
+    expect(stored.opsRecent.map((o) => [o.step, o.reason])).toEqual([
+      ['rerange', 'DECIDE_RANGE_ADJUST'],
+      [null, null],
+    ])
+    expect(stored.engines[0]).toMatchObject({ waitCode: 'DECIDE_ENTRY_PAUSED_FALL', waitSince: '2026-12-03T10:05:00.000Z' })
+    // An operator that predates #525: both null.
+    const older = rawMetrics()
+    const { waitCode: _c, waitSince: _s, ...engine } = older.engines[0]!
+    const { step: _st, reason: _r, ...op } = older.opsRecent[0]!
+    const stale = toStoredMetrics({ ...older, engines: [engine], opsRecent: [op] })
+    expect(stale.engines[0]).toMatchObject({ waitCode: null, waitSince: null })
+    expect(stale.opsRecent[0]).toMatchObject({ step: null, reason: null })
   })
 
   test('a whole operator/rpc/engines section that is missing, or not the right shape, defaults rather than throws', () => {

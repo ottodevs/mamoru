@@ -308,6 +308,28 @@ describe('EngineHealthTracker', () => {
     expect(s.lastErrorClass).toBe('rpc_other')
   })
 
+  test('otto/mamoru#525: waitCode is the last decided hold reason with its start; an op clears it, a failed review keeps it', () => {
+    const t = new EngineHealthTracker()
+    const now = Date.parse('2026-12-03T10:00:00.000Z')
+    expect(t.snapshot('acc-1', now)).toMatchObject({ waitCode: null, waitSince: null })
+    t.wait('acc-1', 'DECIDE_RANGE_COOLDOWN', now)
+    t.wait('acc-1', 'DECIDE_RANGE_COOLDOWN', now + 60_000)
+    expect(t.snapshot('acc-1', now + 60_000)).toMatchObject({ waitCode: 'DECIDE_RANGE_COOLDOWN', waitSince: new Date(now).toISOString() })
+    // A failed review records no wait: the last known one stays.
+    t.record('acc-1', false, 'OBS_RPC_UNAVAILABLE', 'rpc_other', now + 120_000)
+    expect(t.snapshot('acc-1', now + 120_000).waitCode).toBe('DECIDE_RANGE_COOLDOWN')
+    // A new reason restarts the clock.
+    t.wait('acc-1', 'DECIDE_ENTRY_PAUSED_FALL', now + 180_000)
+    expect(t.snapshot('acc-1', now + 180_000)).toMatchObject({ waitCode: 'DECIDE_ENTRY_PAUSED_FALL', waitSince: new Date(now + 180_000).toISOString() })
+    // The engine acted: no wait.
+    t.wait('acc-1', null, now + 240_000)
+    expect(t.snapshot('acc-1', now + 240_000)).toMatchObject({ waitCode: null, waitSince: null })
+    // Per account.
+    t.wait('acc-2', 'EHG_PRICE_DIVERGENCE', now)
+    expect(t.snapshot('acc-1', now).waitCode).toBeNull()
+    expect(t.snapshot('acc-2', now).waitCode).toBe('EHG_PRICE_DIVERGENCE')
+  })
+
   test('shortens the account key to 8 chars in the snapshot', () => {
     const t = new EngineHealthTracker()
     t.record('3f9a7c21-aaaa-4bbb-8ccc-ddddeeeeffff', true, 'DECIDE_HOLD', undefined)
