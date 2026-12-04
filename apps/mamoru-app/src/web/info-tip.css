@@ -114,11 +114,16 @@
   pointer-events: auto;
   animation: infotip-in 0.12s ease-out;
 }
+/* Capped only when the note fits on neither side of the icon (a short or zoomed screen): it scrolls. */
+.infotip-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 /* Several lines of a note (the rate sources) stack. */
-.infotip-panel > span {
+.infotip-body > span {
   display: block;
 }
-.infotip-panel > span + span {
+.infotip-body > span + span {
   margin-top: 0.25rem;
 }
 .infotip-panel.is-warn {
