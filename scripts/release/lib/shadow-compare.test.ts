@@ -270,9 +270,21 @@ describe('reviews every 15 min on phases minutes apart (Base shadow of 4 Dec 202
     const capped = compareShadow([rec(1, 0, { ...harvest, reviewMs: 900_000_000 })], [rec(2, 3600, { ...harvest })], window)
     expect(capped.proposalOnlyLive.length).toBe(1)
   })
-  test('one to one: one live proposal never stands in for two shadow proposals', () => {
+  test('a shadow proposal left out after the live op never takes the partner of a kept one', () => {
     const harvest = { kind: 'harvest', reason: 'DECIDE_HARVEST', code: 'DECIDE_HARVEST', proposal: 'harvest|pool:USDC/cbBTC/500' }
-    const v = compareShadow([rec(1, 7 * 60, { ...harvest, reviewMs: Q })], [rec(2, 0, { ...harvest, reviewMs: Q }), rec(3, 15 * 60, { ...harvest, reviewMs: Q })], window)
+    // Shadow at -15 s (kept), live at 0 (opens the op), shadow again at +5 s (left out after the live op).
+    const v = compareShadow([rec(1, 1000, { ...harvest })], [rec(2, 985, { ...harvest }), rec(3, 1005, { ...harvest })], window)
+    expect(v.proposalOnlyLive).toEqual([])
+    expect(v.proposalOnlyShadow).toEqual([])
+    // Base, 15 min, with an exclusion that covers the shadow's next review: shadow 09:57 (kept), live 10:05, shadow 10:12 (left out).
+    const b = compareShadow([rec(1, 8 * 60, { ...harvest, reviewMs: Q })], [rec(2, 0, { ...harvest, reviewMs: Q }), rec(3, 15 * 60, { ...harvest, reviewMs: Q })], { ...window, afterLiveOpMs: 10 * 60_000 })
+    expect(b.proposalOnlyShadow).toEqual([])
+  })
+
+  test('one to one: one live proposal never stands in for two kept shadow proposals', () => {
+    const harvest = { kind: 'harvest', reason: 'DECIDE_HARVEST', code: 'DECIDE_HARVEST', proposal: 'harvest|pool:USDC/cbBTC/500' }
+    // Both shadow proposals before the live one, so neither is left out after it.
+    const v = compareShadow([rec(1, 14 * 60, { ...harvest, reviewMs: Q })], [rec(2, 0, { ...harvest, reviewMs: Q }), rec(3, 10 * 60, { ...harvest, reviewMs: Q })], window)
     expect(v.proposalOnlyShadow.length).toBe(1)
     expect(v.verdict).not.toBe('agree')
   })
