@@ -37,6 +37,11 @@ describe('read-only view guard', () => {
       el('textarea'),
       el('select'),
       el('div', { role: 'button' }),
+      el('button', { class: 'wc-open', 'aria-expanded': 'false' }),
+      el('button', { class: 'tr-rep', 'aria-haspopup': 'dialog' }),
+      el('button', { class: 'tok-now', 'aria-haspopup': 'listbox' }),
+      el('button', { 'aria-haspopup': 'dialog' }),
+      el('button', { 'aria-controls': 'x' }),
       el('a', { href: '/add' }),
       el('a', { href: '/feedback' }),
     ]) {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { TopNav } from '../components/nav.tsx'
 import { linkFromHash } from '../lib/support-signin.ts'
@@ -10,10 +10,13 @@ export function OpsViewPage() {
   // Read once, then taken off the address bar and the history entry.
   const [link] = useState(() => (typeof location === 'undefined' ? null : linkFromHash(location.hash)))
   const [problem, setProblem] = useState<string | null>(link ? null : opsViewCopy.invalid)
+  // The link works once: sent once, also when an effect runs twice.
+  const sent = useRef(false)
 
   useEffect(() => {
     if (location.hash) history.replaceState(history.state, '', location.pathname)
-    if (!link) return
+    if (!link || sent.current) return
+    sent.current = true
     api
       .opsView(link)
       // A full load: every read starts again under the view, nothing cached from another session survives.

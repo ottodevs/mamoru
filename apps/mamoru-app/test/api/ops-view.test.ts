@@ -11,6 +11,7 @@ const T0 = new Date('2026-12-04T10:00:00Z')
 const unix = (d: Date) => Math.floor(d.getTime() / 1000)
 const b64url = (b: Uint8Array) => Buffer.from(b).toString('base64url')
 const INVALID = { error: 'This view link has expired or was already used. Open the account again from /ops.', code: 'OPS_VIEW_LINK_INVALID' }
+const VECTOR = '555a74bf2e366e60c354cd1f364b67db2f3b6f44c7833df6b64cae622d3baa4f'
 const READ_ONLY = { error: 'This is a read-only view from /ops. Nothing can be changed from it.', code: 'OPS_VIEW_READ_ONLY' }
 
 async function onboard(h: H, passkey = PASSKEY_A) {
@@ -48,6 +49,10 @@ async function opened(h: H, accountKey: string): Promise<string> {
 const viewRow = async (h: H, token: string) => h.db.raw.query('SELECT * FROM ops_views WHERE token_hash = ?').get(await viewLinkHash(token)) as Record<string, unknown>
 
 describe('ops view link', () => {
+  test('the hash of a token is the one /ops stores (same vector in ottodevs/mamoru-landing)', async () => {
+    expect(await viewLinkHash('A'.repeat(43))).toBe(VECTOR)
+  })
+
   test('opens a read-only view of the link account: the same session view as its owner, marked readOnly', async () => {
     const h = harness(() => T0)
     const { cookie, owner } = await onboard(h)
@@ -102,7 +107,7 @@ describe('ops view link', () => {
       expect((await res.json()) as unknown).toEqual(INVALID)
     }
     // The table refuses a link that lasts longer than ten minutes.
-    expect(issue(h, owner.accountKey, { ttl: LINK_MAX_TTL_SECONDS + 1 })).rejects.toThrow()
+    await expect(issue(h, owner.accountKey, { ttl: LINK_MAX_TTL_SECONDS + 1 })).rejects.toThrow()
   })
 
   test('the view writes nothing: every request that is not a read is refused, even with the owner session beside it', async () => {

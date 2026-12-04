@@ -20,8 +20,6 @@ export const CONTROLS = 'button, input, select, textarea, [role="button"], a[hre
 export const VIEW_CONTROLS = [
   '[data-ops-view-end]',
   '[aria-expanded]',
-  '[aria-haspopup]',
-  '[aria-controls]',
   'summary',
   '.chipbtn',
   '.row-open',
@@ -31,6 +29,9 @@ export const VIEW_CONTROLS = [
   '[aria-label="Close"]',
 ].join(', ')
 
+/** Controls that start an owner's flow, blocked even when they also open a panel (wallet connect, asset picker, report). */
+export const ACTION_CONTROLS = ['.cta', '.act', '.tr-btn', '.wc-open', '.tok-now', '.tr-rep', '.log-out', '.ob-btn', '.sign-btn'].join(', ')
+
 /** The app's tabs: a link to one of them only changes the screen. */
 const TAB_PATHS = new Set(['/', '/positions', '/history', '/stats'])
 
@@ -38,6 +39,7 @@ const TAB_PATHS = new Set(['/', '/positions', '/history', '/stats'])
 export function blockedInView(el: ElementLike, origin: string): boolean {
   const control = el.closest(CONTROLS)
   if (!control) return false
+  if (control.matches(ACTION_CONTROLS)) return true
   if (control.matches(VIEW_CONTROLS)) return false
   if (control.tagName.toUpperCase() === 'A') {
     let url: URL
