@@ -354,17 +354,27 @@ describe('backup owner relay, Worker side (#507)', () => {
     expect(((await (await submit()).json()) as { code: string }).code).toBe('BACKUP_PENDING')
     expect(w.recorded(o.accountKey)).toBeNull()
     // a gateway in front of the operator that gave up (no operator code in its answer): the same unknown
+    const answered = async () => {
+      const r = await submit()
+      return { status: r.status, code: ((await r.json()) as { code: string }).code }
+    }
     for (const status of [502, 504, 524]) {
       w.onSubmit(() => ({ status, body: '<html>gateway timeout</html>' }))
-      expect(((await (await submit()).json()) as { code: string }).code).toBe('BACKUP_PENDING')
+      expect(await answered()).toEqual({ status: 503, code: 'BACKUP_PENDING' })
     }
+    // a gateway's own JSON is not the operator's refusal
+    w.onSubmit(() => ({ status: 504, body: { code: 'timeout', message: 'upstream' } }))
+    expect(await answered()).toEqual({ status: 503, code: 'BACKUP_PENDING' })
+    expect(w.recorded(o.accountKey)).toBeNull()
     // the operator's own refusal on a 502 is its answer, passed as it came
     w.onSubmit(() => ({ status: 502, body: { error: 'x', code: 'BACKUP_SEND_FAILED' } }))
-    expect(((await (await submit()).json()) as { code: string }).code).toBe('BACKUP_SEND_FAILED')
-    // the home cannot be read either: still pending, nothing recorded
+    expect(await answered()).toEqual({ status: 502, code: 'BACKUP_SEND_FAILED' })
+    // the home cannot be read either (every provider answers 503): still pending, nothing recorded
     w.chain.owners = null
+    const asked = w.chain.asked
     w.onSubmit(timeout)
-    expect(((await (await submit()).json()) as { code: string }).code).toBe('BACKUP_PENDING')
+    expect(await answered()).toEqual({ status: 503, code: 'BACKUP_PENDING' })
+    expect(w.chain.asked).toBeGreaterThan(asked)
     expect(w.recorded(o.accountKey)).toBeNull()
     // the add landed while the Worker waited: still pending to the caller, and the owner set is recorded from the chain
     w.chain.owners = [backupKey.address, SIGNER]

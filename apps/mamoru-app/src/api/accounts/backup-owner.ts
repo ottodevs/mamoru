@@ -140,7 +140,9 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
   const operatorCode = (text: string): boolean => {
     try {
       const v = JSON.parse(text) as unknown
-      return typeof v === 'object' && v !== null && typeof (v as { code?: unknown }).code === 'string'
+      // The operator's refusals are { error, code } with a code of its catalog (upper snake case); a gateway's JSON is not.
+      const o = v as { error?: unknown; code?: unknown }
+      return typeof v === 'object' && v !== null && typeof o.error === 'string' && typeof o.code === 'string' && /^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$/.test(o.code)
     } catch {
       return false
     }
