@@ -26,7 +26,7 @@ import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type Hi
 import { detailHead, MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
 import { ActionPlan } from '../components/action-plan.tsx'
 import { useMaskText } from '../lib/mask.ts'
-import { activePlan, type Plan } from '../lib/plan.ts'
+import { activePlan, recentMovePool, type Plan } from '../lib/plan.ts'
 import { parseUsdc, useOwnerAction } from '../lib/owner-flow.ts'
 import { bridgeStuck, chainLabel, pairLabel, poolAddress, poolTokens, positionAmounts, progressLine, vaultAddress } from '../lib/positions.ts'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
@@ -127,7 +127,9 @@ export const homeCopy = {
   // otto/mamoru#486 (v32): idle money is no longer a section, a note under Working capital.
   idleNote: (amount: string) => `Idle ${amount} USDC`,
   idleWaits: ' waits for the next move.',
-  idleMonad: ' Not a gas reserve: on Monad your account keeps 2 MON apart for gas, and Mamoru refills it.',
+  // otto/mamoru#549: the gas reserve, in view and apart from the money (it pays Mamoru's transactions, Mamoru refills it).
+  gasReserve: (eth: string | null, monad: boolean) =>
+    `Gas reserve, apart from your money: ${[eth ? `${eth} ETH on Base` : null, monad ? '2 MON on Monad' : null].filter(Boolean).join(' · ')}. Mamoru refills it.`,
   colEarned: 'Earned',
   notMeasured: 'Not measured yet on this network.',
   target: (pct: number) => (pct === 0 ? 'target 0%, closing' : `target ${pct}%`),
@@ -147,22 +149,42 @@ export const homeCopy = {
   nothingPlaced: 'Nothing in a position right now.',
   placing: 'Placing your money. The next step starts in a few seconds.',
   // otto/mamoru#191: right after a deposit the dashboard names the amount on its way in.
-  putting: (amount: string) => `Putting ${amount} USDC to work. This takes a few seconds.`,
-  upToDate: (time: string) => `Nothing to do right now. Mamoru looks again at ${time}.`,
-  // otto/mamoru#223: the status line when the only thing held is an out-of-range position, by its re-range code.
-  upToDateHeld: (code: string, time: string) =>
-    `${code === 'DECIDE_RANGE_BELOW_COST' ? 'An out-of-range position is too small to re-centre at a profit, so Mamoru leaves it.' : code === 'DECIDE_RANGE_COOLDOWN' ? 'An out-of-range position waits a little before it is re-centred.' : 'An out-of-range position is left for now: its pool fees are not measured yet.'} Mamoru looks again at ${time}.`,
-  waitDepth: (amount: string, pair: string, time: string) => `${amount} USDC is waiting: the ${pair} pool is not deep enough for more right now. Checked at ${time}.`,
-  waitFall: (amount: string, pair: string, time: string) => `${amount} USDC is waiting: ${pair} is falling fast, so Mamoru adds nothing there until it settles. Checked at ${time}.`,
-  waitMany: (amount: string, n: number, why: string, time: string) => `${amount} USDC is waiting in ${n} pools: ${why}. Checked at ${time}.`,
+  putting: (amount: string) => `Putting ${amount} USDC to work. A few seconds.`,
+  // otto/mamoru#549: the status line answers what Mamoru does with the money now. All of it placed (only the gas reserve
+  // apart, which is not idle money): the cruise line. Any idle money from the smallest entry up: a waiting line, never this.
+  allWorking: (time: string) => `All your money is working. Next check at ${time}.`,
+  allWorkingNow: 'All your money is working.',
+  // otto/mamoru#549: out-of-range lines name the pair; the per-row notes keep their own wording (#223, #402).
+  heldLine: (pair: string, code: string | undefined) =>
+    code === 'DECIDE_RANGE_BELOW_COST'
+      ? `${pair} is out of range and too small to move at a profit; it earns again if the price returns.`
+      : code === 'DECIDE_RANGE_COOLDOWN'
+        ? `${pair} is out of range. Mamoru waits out short swings.`
+        : code === 'DECIDE_RANGE_NO_FEE_HISTORY'
+          ? `${pair} is out of range. Its fees are not measured yet, so Mamoru leaves it for now.`
+          : `${pair} is out of range. Mamoru will put it back to work soon.`,
+  nextCheck: (time: string) => ` Next check ${time}.`,
+  nextTry: (time: string) => ` Next try at ${time}.`,
+  // otto/mamoru#549: money waiting, always with its amount and the reason the engine gave.
+  rejoin: (amount: string, pair: string) => `${amount} USDC waiting to rejoin ${pair}.`,
+  waitDepth: (amount: string, pair: string) => `${amount} USDC waiting: ${pair} can't take more right now.`,
+  waitFall: (amount: string, token: string) => `${amount} USDC waiting: ${token} is falling fast. Back in once it settles.`,
+  waitMany: (amount: string, n: number, why: string) => `${amount} USDC waiting in ${n} pools: ${why}.`,
+  waitGas: (amount: string) => `${amount} USDC waiting until moving it is worth the gas.`,
+  waitScheduled: (amount: string) => `New moves are paused for now. ${amount} USDC waits.`,
+  waitBridge: (amount: string) => `${amount} USDC waiting to move to your other network.`,
+  waitVaultIn: (amount: string) => `${amount} USDC waiting: the vault can't take it right now.`,
+  waitVaultOut: (amount: string) => `${amount} USDC waiting: the vault can't pay it out right now.`,
+  waitRenewal: (amount: string) => `${amount} USDC waits for your approval.`,
+  waitIdle: (amount: string) => `${amount} USDC waiting to be placed.`,
   // otto/mamoru#212: the cap holds the account's total across every network; above it, new money stays idle.
   overLimit: (amount: string, cap: string) => `${amount} USDC above your ${cap} USDC limit stays idle.`,
-  peerUnread: 'Mamoru is adding nothing new right now: your balance on the other network could not be read. It tries again shortly.',
-  vaultUnread: 'Mamoru is adding nothing new right now: what you lend through a vault could not be read. It tries again shortly.',
+  peerUnread: "No new moves for now: can't read your balance on the other network. Retrying shortly.",
+  vaultUnread: "No new moves for now: can't read what you lend through a vault. Retrying shortly.",
   capRaiseTitle: (cap: string, signed: string) => `Your limit is now ${cap} USDC. Mamoru keeps to the ${signed} USDC you approved until you renew its approval.`,
-  whyDepth: 'they are not deep enough for more right now',
+  whyDepth: "they can't take more right now",
   whyFall: 'their markets are falling fast',
-  whyBoth: 'some are not deep enough for more right now, some are falling fast',
+  whyBoth: "some can't take more right now, some are falling fast",
   // otto/mamoru#471 (v23): History by bucket and its columns.
   history: 'History',
   colWhen: 'When',
@@ -547,7 +569,7 @@ function holdsApply(p: { chainId?: number }, homeChain: number): boolean {
  * Notices that need the owner's signature are never passed here: they are the "Needs your signature" band above
  * everything (otto/mamoru#470, SignBanner).
  */
-export function Working({ stuckInFrame = false, f, s, apy, price = null, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null, poolReads, monad = false }: { /** otto/mamoru#510: the stuck-transfer note is in the tabs' frame, not here. */ stuckInFrame?: boolean; /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; /** otto/mamoru#486: the public pool reads (/api/pools), for a pool's TVL in its sheet. */ poolReads?: PoolsResponse; /** The account has a Monad sleeve: the idle note says where its gas reserve is. */ monad?: boolean; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
+export function Working({ stuckInFrame = false, rejoin = null, f, s, apy, price = null, onStart = null, otherChainsUsdc = 0n, pools = null, savingsUsd = 0, firstDays = false, transfers = [], notes = [], plan = null, poolReads, monad = false }: { /** otto/mamoru#510: the stuck-transfer note is in the tabs' frame, not here. */ stuckInFrame?: boolean; /** otto/mamoru#549: the pool of a recent range move (recentMovePool). */ rejoin?: string | null; /** otto/mamoru#486 (8.2): the move Mamoru is working through now, as a plan. */ plan?: Plan | null; /** otto/mamoru#486: the public pool reads (/api/pools), for a pool's TVL in its sheet. */ poolReads?: PoolsResponse; /** The account has a Monad sleeve: the idle note says where its gas reserve is. */ monad?: boolean; f: FundingView; s: Split; apy?: ApyView; price?: bigint | null; /** otto/mamoru#481: the account is in its first 30 days (vs-idle `apr.reason`): a pool whose own APR is not measured shows the pool's 30-day rate, as the top row shows the Mamoru average. */ firstDays?: boolean; /** otto/mamoru#380: what each pool or vault earned the owner, from GET .../vs-idle; null while it loads. */ pools?: VsIdleView['pools'] | null; /** otto/mamoru#413 seam: the savings layer inside the Stable vault, shown under the Stable amount. */ savingsUsd?: number; onStart?: (() => void) | null; otherChainsUsdc?: bigint | null; /** otto/mamoru#264: transfers between the owner's Safes, one MOVING note each. */ transfers?: MoneyInFlight[]; /** Engine notes that need no signature, each shown as a bordered note under the status line. */ notes?: ReactNode[] }) {
   const n = f.positions.length
   const homeChain = useChain().chainId
   // otto/mamoru#216: targets are shares of the whole account, sleeves on other chains included; while their value is
@@ -561,7 +583,8 @@ export function Working({ stuckInFrame = false, f, s, apy, price = null, onStart
   const workingPct = totalForShare !== null && totalForShare > 0n && s.working > 0n ? Math.min(100, (Number(s.working) / Number(totalForShare)) * 100) : null
   // An operation in flight says what it is; between operations the engine says whether more is coming and when it looks next.
   const maskText = useMaskText()
-  const shownLine = plan?.line ?? progressLine(f.progress) ?? engineLine(f)
+  const shown = shownStatus(plan, f, rejoin)
+  const shownLine = shown?.line ?? null
   // otto/mamoru#486 (12): the engine's sentence names amounts ("Putting 41.20 USDC to work"); masked with the total.
   const line = shownLine === null ? null : maskText(shownLine)
   const bridge = f.progress?.bridge
@@ -622,7 +645,7 @@ export function Working({ stuckInFrame = false, f, s, apy, price = null, onStart
       <div className="panel-body">
         <div className="panel-inner">
       {line ? (
-        <p className="progress wc-status" role="status" aria-live="polite" data-testid="progress">
+        <p className={`progress wc-status is-${shown!.tier}`} role="status" aria-live="polite" data-testid="progress">
           <span className="progress-dot" aria-hidden="true" />
           {line}
         </p>
@@ -669,7 +692,7 @@ export function Working({ stuckInFrame = false, f, s, apy, price = null, onStart
           </ul>
         </>
       )}
-      <IdleNote s={s} monad={monad} />
+      <IdleNote s={s} monad={monad} gasWei={f.eth} />
       {onStart ? (
         <div className="flex justify-end pt-4">
           <button type="button" className="act" onClick={() => onStart()}>
@@ -692,36 +715,130 @@ function tokenAmount(raw: string, token: string, decimals: number): string {
   return `${s.slice(0, -decimals) || '0'}${frac ? `.${frac}` : ''}`
 }
 
-/** What the engine of a running account says between operations; null when it is not running or says nothing. */
-export function engineLine(f: FundingView): string | null {
+/**
+ * otto/mamoru#549: the tier of the status line, for its dot. `acting`: an operation runs (the dot pulses). `waiting`: money
+ * or a position is held back, or the engine cannot read something. `working`: everything is placed.
+ */
+export type EngineTier = 'acting' | 'waiting' | 'working'
+export type EngineStatus = { line: string; tier: EngineTier }
+
+/** otto/mamoru#549: the pair in the order its row and the plan write it ("WETH/USDC"). */
+const pairOf = (pool: string | undefined, amounts?: FundingView['positions'][number]['amounts']) => poolTokens(pool, amounts).join('/')
+
+const hhmm = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+
+/** The token of a pool that is not USDC ("cbBTC" for USDC/cbBTC); the pair when both or neither are. */
+function marketOf(pool: string | null | undefined): string {
+  if (!pool) return 'its market'
+  const t = poolTokens(pool ?? undefined).filter((x) => x !== 'USDC')
+  return t.length === 1 ? t[0]! : pairOf(pool ?? undefined)
+}
+
+/** One waiting entry as a sentence, by its reason code (otto/mamoru#128, #549: every code the engine sends). */
+function waitSentence(code: string, amount: string, pool: string | null): string {
+  // A wait without a pool names none: the default pair would name the wrong one.
+  const pair = pool ? pairOf(pool) : 'the pool'
+  switch (code) {
+    case 'DECIDE_WAIT_DEPTH':
+    case 'REMOTE_DEPTH_BELOW_BUDGET':
+      return homeCopy.waitDepth(amount, pair)
+    case 'DECIDE_ENTRY_PAUSED_FALL':
+      return homeCopy.waitFall(amount, marketOf(pool))
+    case 'DECIDE_WAIT_GAS':
+      return homeCopy.waitGas(amount)
+    case 'DECIDE_ENTRY_PAUSED_SCHEDULED':
+      return homeCopy.waitScheduled(amount)
+    case 'DECIDE_WAIT_BRIDGE':
+    case 'DECIDE_WAIT_BRIDGE_LIMIT':
+      return homeCopy.waitBridge(amount)
+    case 'DECIDE_WAIT_BUDGET':
+      return homeCopy.waitVaultIn(amount)
+    case 'DECIDE_WAIT_VAULT_LIQUIDITY':
+      return homeCopy.waitVaultOut(amount)
+    case 'DECIDE_WAIT_RENEWAL':
+      return homeCopy.waitRenewal(amount)
+    default:
+      return homeCopy.waitIdle(amount)
+  }
+}
+
+/** otto/mamoru#549: the vault floor (1 USDC on v7/v8): idle money under it with no engine reason is dust for the savings sweep. */
+const SWEEP_DUST_USDC = 1_000_000n
+
+/** Everything the account holds outside a position, valued in USDC (every token the operator lists; else its USDC). */
+function idleValue(f: FundingView): bigint {
+  const listed = f.idle ? f.idle.reduce((a, t) => a + BigInt(t.valueUsdc), 0n) : 0n
+  const usdc = BigInt(f.usdc)
+  return listed > usdc ? listed : usdc
+}
+
+/**
+ * What the engine of a running account says between operations, and its tier; null when it is not running. First that applies (otto/mamoru#549): placing, a reading missing, over the limit, money waiting, a position
+ * held out of range, all working. Idle money the engine names, or any from the vault floor up, is a waiting line, never the
+ * cruise line.
+ * `rejoin`: the pool of a range move of the last hours, so money left out of its new range is named as rejoining it.
+ */
+export function engineStatus(f: FundingView, rejoin: string | null = null): EngineStatus | null {
   if (!f.active || !f.engine) return null
   // Under the smallest entry (10 cents) a remainder is rounding, never named as money on its way (otto/mamoru#194).
-  if (f.engine.placing) return BigInt(f.usdc) >= MIN_ENTRY_USDC ? homeCopy.putting(usd(f.usdc)) : homeCopy.placing
+  if (f.engine.placing) return { line: BigInt(f.usdc) >= MIN_ENTRY_USDC ? homeCopy.putting(usd(f.usdc)) : homeCopy.placing, tier: 'acting' }
   // otto/mamoru#212: past the cap (counted across networks) new money stays idle; gains on what is placed are kept.
-  if (f.exposure?.peerUnavailable) return homeCopy.peerUnread
-  if (f.exposure?.vaultUnavailable) return homeCopy.vaultUnread
+  if (f.exposure?.peerUnavailable) return { line: homeCopy.peerUnread, tier: 'waiting' }
+  if (f.exposure?.vaultUnavailable) return { line: homeCopy.vaultUnread, tier: 'waiting' }
+  const idle = idleValue(f)
   const over = BigInt(f.exposure?.overUsdc ?? '0')
-  const held = over < BigInt(f.usdc) ? over : BigInt(f.usdc)
-  if (held >= MIN_ENTRY_USDC) return homeCopy.overLimit(usd(held), usdPlain(f.exposure!.capUsdc))
-  // otto/mamoru#128: money held back on purpose says why, so a still account never looks stopped.
-  const waits = (f.engine.waiting ?? []).filter((w) => w.code === 'DECIDE_WAIT_DEPTH' || w.code === 'DECIDE_ENTRY_PAUSED_FALL')
-  if (waits.length) {
-    const time = f.engine.reviewedAt ? new Date(f.engine.reviewedAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : 'the last review'
-    if (waits.length > 1) {
-      const codes = new Set(waits.map((w) => w.code))
-      const why = codes.size > 1 ? homeCopy.whyBoth : codes.has('DECIDE_WAIT_DEPTH') ? homeCopy.whyDepth : homeCopy.whyFall
-      return homeCopy.waitMany(usd(waits.reduce((s, w) => s + BigInt(w.amountUsdc), 0n)), waits.length, why, time)
+  const held = over < idle ? over : idle
+  if (held >= MIN_ENTRY_USDC) return { line: homeCopy.overLimit(usd(held), usdPlain(f.exposure!.capUsdc)), tier: 'waiting' }
+  const next = f.engine.nextReviewAt ? hhmm(f.engine.nextReviewAt) : null
+  const checkAt = next ? homeCopy.nextCheck(next) : f.engine.reviewedAt ? ` Checked at ${hhmm(f.engine.reviewedAt)}.` : ''
+  // otto/mamoru#128, #549: money held back on purpose says why, so a still account never looks stopped.
+  const waits = (f.engine.waiting ?? []).filter((w) => BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
+  const waitSum = waits.reduce((a, w) => a + BigInt(w.amountUsdc), 0n)
+  // A reason covers what it names: idle money beyond it by a vault floor or more is said as waiting, with the whole sum.
+  if (waits.length && idle - waitSum < SWEEP_DUST_USDC) {
+    const sum = usd(waitSum)
+    const kind = (code: string) => (code === 'DECIDE_WAIT_DEPTH' || code === 'REMOTE_DEPTH_BELOW_BUDGET' ? 'depth' : code === 'DECIDE_ENTRY_PAUSED_FALL' ? 'fall' : null)
+    if (waits.length > 1 && waits.every((w) => kind(w.code) !== null)) {
+      const kinds = new Set(waits.map((w) => kind(w.code)))
+      const why = kinds.size > 1 ? homeCopy.whyBoth : kinds.has('depth') ? homeCopy.whyDepth : homeCopy.whyFall
+      return { line: homeCopy.waitMany(sum, waits.length, why) + checkAt, tier: 'waiting' }
     }
-    const w = waits[0]!
-    const pair = pairLabel(w.pool ?? undefined).replace(/ /g, '')
-    return w.code === 'DECIDE_WAIT_DEPTH' ? homeCopy.waitDepth(usd(w.amountUsdc), pair, time) : homeCopy.waitFall(usd(w.amountUsdc), pair, time)
+    // Several reasons: the largest amount names it, the sum is what waits.
+    const w = [...waits].sort((x, y) => (BigInt(y.amountUsdc) > BigInt(x.amountUsdc) ? 1 : -1))[0]!
+    return { line: waitSentence(w.code, sum, w.pool) + checkAt, tier: 'waiting' }
   }
-  if (!f.engine.nextReviewAt) return null
-  const next = new Date(f.engine.nextReviewAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
-  // Only a hold whose position is still out of range now: the price may have come back since the last review.
-  // otto/mamoru#402: the precise codes DECIDE_RANGE_WAIT / _WEEKLY_CAP / _EXIT_ONLY are for logs and /ops; users see what they saw for OBS_POSITION_OUT_OF_RANGE.
-  const hold = f.engine.rangeHolds?.find((h) => RANGE_HOLD_COPY_CODES.has(h.code) && f.positions.some((p) => p.tokenId === h.tokenId && !p.inRange && holdsApply(p as { chainId?: number }, BASE_SLEEVE.chainId)))
-  return hold ? homeCopy.upToDateHeld(hold.code, next) : homeCopy.upToDate(next)
+  // otto/mamoru#549: idle money with no reason from the engine (what a range move left out of its new range, a block the
+  // engine does not report) still waits, and says so. Under the vault floor it is dust the savings sweep takes with the
+  // next harvests (Ot, 4 Dec: everything placed but the gas reserve), so it is not named as waiting.
+  if (idle >= SWEEP_DUST_USDC || (waits.length && idle >= MIN_ENTRY_USDC)) {
+    const tryAt = next ? homeCopy.nextTry(next) : checkAt
+    const line = rejoin ? homeCopy.rejoin(usd(idle), pairOf(rejoin)) : homeCopy.waitIdle(usd(idle))
+    return { line: line + tryAt, tier: 'waiting' }
+  }
+  // Only a position still out of range now: the price may have come back since the last review. otto/mamoru#402: the
+  // precise codes DECIDE_RANGE_WAIT / _WEEKLY_CAP / _EXIT_ONLY read as the generic line, as on the position's row.
+  // Any network's position out of range keeps the cruise line away; its hold code is read only on the account's own chain.
+  const out = f.positions.find((p) => !p.inRange && !p.vault)
+  if (out) {
+    const code = holdsApply(out as { chainId?: number }, BASE_SLEEVE.chainId) ? f.engine.rangeHolds?.find((h) => h.tokenId === out.tokenId)?.code : undefined
+    return { line: homeCopy.heldLine(pairOf(out.pool, out.amounts), code && RANGE_HOLD_COPY_CODES.has(code) ? code : undefined) + checkAt, tier: 'waiting' }
+  }
+  // Nothing placed is no cruise: the panel says so on its own (nothingPlaced). A token without a price is a notice in the
+  // tabs' frame; a few wei of a priced token value at 0 and are rounding, so value 0 alone is not read as unpriced here.
+  if (f.positions.length === 0) return null
+  return { line: next ? homeCopy.allWorking(next) : homeCopy.allWorkingNow, tier: 'working' }
+}
+
+/** otto/mamoru#549: the line Working capital and Portfolio show: the plan or step in flight, else the engine's. */
+export function shownStatus(plan: Plan | null, f: FundingView, rejoin: string | null = null): EngineStatus | null {
+  if (plan) return { line: plan.line, tier: 'acting' }
+  const step = progressLine(f.progress)
+  return step ? { line: step, tier: 'acting' } : engineStatus(f, rejoin)
+}
+
+/** The status line's text alone (engineStatus). */
+export function engineLine(f: FundingView, rejoin: string | null = null): string | null {
+  return engineStatus(f, rejoin)?.line ?? null
 }
 
 /**
@@ -730,17 +847,27 @@ export function engineLine(f: FundingView): string | null {
  * that runs on Monad, the explanation smaller in stone (not a gas reserve: the Monad Safe keeps 2 MON apart for gas).
  * A token not priced yet is a notice in the tabs' frame (it changes what the total means). Nothing under dust is named.
  */
-export function IdleNote({ s, monad = false }: { s: Split; monad?: boolean }) {
+export function IdleNote({ s, monad = false, gasWei = '0' }: { s: Split; monad?: boolean; /** otto/mamoru#549: the Base Safe's ETH, its gas reserve. */ gasWei?: string }) {
   const unpriced = s.idleTokens.filter((t) => t.unpriced).map((t) => t.token)
+  // otto/mamoru#549: the gas reserve is always in view (full transparency), apart from the money and never called idle.
+  const gas = /^\d+$/.test(gasWei) && BigInt(gasWei) > 0n ? formatUnits(gasWei, 'ETH') : null
+  const gasLine = gas || monad ? homeCopy.gasReserve(gas, monad) : null
   // An unpriced token is named even when nothing priced is idle: it is money, just not counted yet.
-  if (s.idle < DUST_USDC && !unpriced.length) return null
+  const idleShown = s.idle >= DUST_USDC || unpriced.length > 0
+  if (!idleShown && !gasLine) return null
   return (
     <div className="wc-idle" data-testid="idle-note">
-      <p className="wc-idle-l1">
-        <MaskText text={homeCopy.idleNote(usd(s.idle))} amount={usd(s.idle)} />
-        {homeCopy.idleWaits}
-      </p>
-      {monad ? <p className="wc-idle-l2">{homeCopy.idleMonad.trim()}</p> : null}
+      {idleShown ? (
+        <p className="wc-idle-l1">
+          <MaskText text={homeCopy.idleNote(usd(s.idle))} amount={usd(s.idle)} />
+          {homeCopy.idleWaits}
+        </p>
+      ) : null}
+      {gasLine ? (
+        <p className="wc-idle-l2" data-testid="gas-reserve">
+          {gasLine}
+        </p>
+      ) : null}
     </div>
   )
 }
@@ -1626,6 +1753,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   const signedOut = funding.error instanceof ApiRequestError && funding.error.status === 401
   // otto/mamoru#486 (8.2): the move the engine is working through, as a plan inside Working capital.
   const plan = activePlan(opList, funding.data)
+  // otto/mamoru#549: a range move of the last hours names the pool its left-over money waits to rejoin.
+  const rejoin = plan ? null : recentMovePool(opList)
   useEffect(() => {
     if (signedOut) void qc.invalidateQueries({ queryKey: queryKeys.session })
   }, [signedOut, qc])
@@ -1889,7 +2018,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   // otto/mamoru#475: REPORT and its period card on Portfolio, while the /ops flag user_report covers the account.
   const report = tab === 'portfolio' && sessionData?.userReport === true && chain.chainId === BASE_SLEEVE.chainId ? <ReportAction key={accountKey} accountKey={accountKey} since={vsIdle.data?.since ?? null} /> : undefined
   const head = <TabHead tab={tab} actions={example || (tab === 'portfolio' && empty) ? null : { onAdd: addMoney, onWithdraw: () => withdraw(), ...actionsOff, report }} />
-  const engineShown = plan?.line ?? (f ? (progressLine(f.progress) ?? engineLine(f)) : null)
+  const engineStatusShown = whole ? shownStatus(plan, whole.f, rejoin) : null
+  const engineShown = engineStatusShown?.line ?? null
   // No live read and no past one: said in the frame. Waiting for the first read: a placeholder in the tab.
   const noReading = !f && liveDown && !past ? <p className="err card">{homeCopy.noReading}</p> : null
   // otto/mamoru#517 (6): the tabs' one loading look, the same on Portfolio, Positions, History and Stats.
@@ -2055,8 +2185,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
             transfers={[]}
           />
           {/* No positions: what is idle, under the total (with positions it is under the table, on Positions). */}
-          {f && noPositions ? <IdleNote s={whole!.s} monad={hasMonad} /> : null}
-          {engineShown ? <EngineLine line={maskText(engineShown)} /> : null}
+          {f && noPositions ? <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.eth} /> : null}
+          {engineShown ? <EngineLine line={maskText(engineShown)} tier={engineStatusShown!.tier} /> : null}
         </>
         )
       ) : tab === 'positions' ? (
@@ -2068,9 +2198,9 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
         ) : empty ? (
           <EmptyPointer line={empty === 'never' ? depositFirstCopy.positionsNever : depositFirstCopy.positionsWithdrawn} testid="positions-empty" />
         ) : noPositions ? (
-          <IdleNote s={whole!.s} monad={hasMonad} />
+          <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.eth} />
         ) : (
-          <Working plan={plan} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
+          <Working plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
         )
       ) : tab === 'stats' ? (
         <div className="sx">

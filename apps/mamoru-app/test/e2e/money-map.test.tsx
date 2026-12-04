@@ -333,7 +333,7 @@ describe('review round 2', () => {
     expect(text).not.toContain('waiting to be placed')
     expect(text).not.toContain('being placed')
     expect(text).toContain('Idle 2.07 USDC')
-    expect(text).toContain('on Monad your account keeps 2 MON apart for gas')
+    expect(text).toContain('2 MON on Monad. Mamoru refills it.')
   })
 })
 

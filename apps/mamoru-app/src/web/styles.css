@@ -1549,6 +1549,17 @@
   height: 0.625rem;
   box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-emerald) 15%, transparent);
 }
+/* otto/mamoru#549: the dot pulses only while Mamoru acts; steady green when everything works, steady stone while money or a position waits. */
+.wc-status.is-working > .progress-dot {
+  animation: none;
+  opacity: 1;
+}
+.wc-status.is-waiting > .progress-dot {
+  animation: none;
+  opacity: 1;
+  background: var(--color-stone);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-stone) 18%, transparent);
+}
 .wc-notes {
   display: grid;
   gap: 0.5rem;
