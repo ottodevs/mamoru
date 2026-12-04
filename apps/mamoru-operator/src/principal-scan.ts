@@ -12,16 +12,18 @@
 // - Resumable: every read of a window is kept on the account (the window in progress), so a run with any budget goes on
 //   where the last one stopped; the cursor moves only with a whole window. A hard cap of reads per run, whatever the Safe
 //   holds, and `hold()` checked before every read.
-// - Only the Safe's own positions (security reviews of #538): a mint the Safe sent and paid, exactly, to the minted pool
-//   (principal.ts ownMint, on the mint's receipt, read only when the Safe paid a non-zero amount in that transaction).
-//   Position NFTs minted to it by anyone else are never read further and never hold `complete` back.
+// - Only the Safe's own positions (security reviews of #538): a mint in a transaction the Safe executed (its UserOperation
+//   or its own execution), checked on that transaction's receipt (principal.ts ownMint: the Safe's execution encloses
+//   the mint, and it paid the minted pool exactly). One receipt per transaction. Position NFTs minted to it by anyone
+//   else are never read further and never hold `complete` back; a mint the Safe sent that does not check out keeps the
+//   account incomplete (fail closed), never dropped.
 // - Where the history starts: the Safe's oldest known block (oldest deposit, op or flow cover). A start found earlier than
 //   the one scanned restarts the scan from it (moves are idempotent by `<txHash>:<logIndex>`). Complete only from a
 //   proven start: the flow cover's verified first block (the Safe had no code before it, flow-cover.ts verifyCovers).
 // Logs are read with eth_getLogs through the operator's proxy, which asks HyperSync first and the RPC providers after.
 import { decodeEventLog, keccak256, pad, parseAbi, toHex, type Address, type Hex, type Log } from 'viem'
 import { address, type Registry } from '@mamoru/registry'
-import { ownMint, type PrincipalMove } from './principal.ts'
+import { ownMint, SAFE_EXECUTED, USER_OP_EVENT, type PrincipalMove } from './principal.ts'
 
 const npmAbi = parseAbi([
   'event IncreaseLiquidity(uint256 indexed tokenId, uint128 liquidity, uint256 amount0, uint256 amount1)',
@@ -50,9 +52,11 @@ export type ScanMove = PrincipalMove & { txHash: string; block: string; t: numbe
  * whose transaction the Safe itself paid tokens in), the next token-id chunk to read, the moves' logs read so far, and
  * the block times read.
  */
-export type ScanWindow = { to: string; head: string; mints?: { id: string; tx: string }[]; paid?: string[]; chunk: number; raw: RawLog[]; times: Record<string, number> }
+export type ScanWindow = { to: string; head: string; mints?: { id: string; tx: string }[]; /** Transactions of the Safe's UserOperations, then with its own executions. */ userOps?: string[]; executed?: string[]; /** Mint transactions whose receipt was read (each once). */ checked: string[]; chunk: number; raw: RawLog[]; times: Record<string, number> }
 /** Kept on the account. `proven`: `from` is the Safe's verified first block. `tokens`: the Safe's own positions only. */
-export type PrincipalScan = { from: string; proven: boolean; through: string | null; caught: boolean; tokens: Record<string, { pool: string | null; mintTx: string }>; moves: ScanMove[]; window?: ScanWindow; /** Token ids minted to the Safe that are not its own (ownMint said no): never read again. */ rejected?: string[] }
+/** Bumped when what the scan keeps changes meaning; a scan of another version is dropped and done again. */
+export const SCAN_VERSION = 2
+export type PrincipalScan = { v?: number; from: string; proven: boolean; through: string | null; caught: boolean; tokens: Record<string, { pool: string | null; mintTx: string }>; moves: ScanMove[]; window?: ScanWindow }
 
 export type ScanDeps = {
   logs(filter: { address: Address | Address[]; topics: (Hex | Hex[] | null)[] }, from: bigint, to: bigint): Promise<RawLog[]>
@@ -78,8 +82,9 @@ export function scanStart(a: { deposits?: { block: string }[]; ops: { facts?: { 
 
 /** The scan to step from: a new one, or the kept one restarted from an earlier start (moves and pools kept). */
 export function scanFrom(kept: PrincipalScan | undefined, start: { block: bigint; proven: boolean }): PrincipalScan {
-  const fresh = { from: start.block.toString(), proven: start.proven, through: null, caught: false }
-  if (!kept) return { ...fresh, tokens: {}, moves: [] }
+  const fresh = { v: SCAN_VERSION, from: start.block.toString(), proven: start.proven, through: null, caught: false }
+  // A scan of another version (an older classification of the Safe's own mints): dropped, moves and all, and done again.
+  if (!kept || kept.v !== SCAN_VERSION) return { ...fresh, tokens: {}, moves: [] }
   if (start.block < BigInt(kept.from)) {
     const { window: _w, ...rest } = kept
     return { ...rest, ...fresh }
@@ -88,7 +93,6 @@ export function scanFrom(kept: PrincipalScan | undefined, start: { block: bigint
 }
 
 const big = (h: string) => BigInt(h)
-const tokenAddresses = (registry: Registry) => registry.entries.filter((e) => e.kind === 'token').map((e) => e.address as Address)
 
 /**
  * One run on one window: every read costs one unit of `budget` (a hard cap) and is kept in `window`, so the next run goes
@@ -103,7 +107,6 @@ export async function scanStep(state: PrincipalScan, safe: Address, registry: Re
     budget.left--
   }
   const tokens = { ...state.tokens }
-  let rejectedOut = state.rejected
   const npm = address('NonfungiblePositionManager', registry)
   const from = state.through === null ? BigInt(state.from) : BigInt(state.through) + 1n
   let w: ScanWindow | undefined = state.window ? { ...state.window, raw: [...state.window.raw], times: { ...state.window.times } } : undefined
@@ -113,33 +116,42 @@ export async function scanStep(state: PrincipalScan, safe: Address, registry: Re
       const head = await deps.finalized()
       // Not finalized yet: nothing scanned, nothing caught (review of #538).
       if (from > head) return state.through === null ? state : { ...state, caught: true }
-      w = { to: (from + SCAN_WINDOW_BLOCKS - 1n < head ? from + SCAN_WINDOW_BLOCKS - 1n : head).toString(), head: head.toString(), chunk: 0, raw: [], times: {} }
+      w = { to: (from + SCAN_WINDOW_BLOCKS - 1n < head ? from + SCAN_WINDOW_BLOCKS - 1n : head).toString(), head: head.toString(), checked: [], chunk: 0, raw: [], times: {} }
     }
     const to = BigInt(w.to)
     if (!w.mints) {
       spend()
       w.mints = (await deps.logs({ address: npm, topics: [TRANSFER, ZERO, pad(safe.toLowerCase() as Hex, { size: 32 })] }, from, to)).map((m) => ({ id: big(m.topics[3]!).toString(), tx: m.transactionHash.toLowerCase() }))
     }
-    if (!w.paid) {
-      // The transactions in which the Safe paid a non-zero amount of a token: the only ones worth a receipt read (a
-      // zero-value transferFrom anyone can make is not a payment).
+    if (!w.executed) {
+      // The transactions the Safe executed: its UserOperations (EntryPoint UserOperationEvent, sender = Safe) and its own
+      // executions (ExecutionSuccess / ExecutionFromModuleSuccess emitted by the Safe). Only their mints can be its own;
+      // anyone can mint an NFT to it, nobody else can make it execute.
+      if (!w.userOps) {
+        spend()
+        w.userOps = [...new Set((await deps.logs({ address: address('EntryPointV07', registry), topics: [USER_OP_EVENT, null, pad(safe.toLowerCase() as Hex, { size: 32 })] }, from, to)).map((l) => l.transactionHash.toLowerCase()))]
+      }
       spend()
-      w.paid = [...new Set((await deps.logs({ address: tokenAddresses(registry), topics: [TRANSFER, pad(safe.toLowerCase() as Hex, { size: 32 })] }, from, to)).filter((l) => l.data !== '0x' && BigInt(l.data) > 0n).map((l) => l.transactionHash.toLowerCase()))]
+      const own = await deps.logs({ address: safe, topics: [SAFE_EXECUTED] }, from, to)
+      w.executed = [...new Set([...w.userOps, ...own.map((l) => l.transactionHash.toLowerCase())])]
     }
-    const paid = new Set(w.paid)
-    const rejected = new Set(state.rejected ?? [])
-    // Each candidate's mint receipt says whether it is the Safe's own (principal.ts ownMint: sent by the Safe, paid by it
-    // to the minted pool exactly). One read each, before any of its moves is read.
-    for (const m of w.mints) {
-      if (tokens[m.id] || rejected.has(m.id) || !paid.has(m.tx)) continue
+    const executed = new Set(w.executed)
+    const checked = new Set(w.checked)
+    // One receipt per mint transaction, every candidate id of it classified at once (principal.ts ownMint). A mint the
+    // Safe sent that does not check out is kept with pool '' (the account is then not complete: fail closed).
+    for (const tx of new Set(w.mints.filter((m) => executed.has(m.tx) && !tokens[m.id]).map((m) => m.tx))) {
+      if (checked.has(tx)) continue
       spend()
-      const r = await deps.receipt(m.tx as Hex)
-      if (!r) throw new Error(`mint receipt ${m.tx} not found`)
-      const pool = ownMint(r.logs, safe, registry, m.id)
-      if (pool === null) rejected.add(m.id)
-      else tokens[m.id] = { pool, mintTx: m.tx }
+      const r = await deps.receipt(tx as Hex)
+      if (!r) throw new Error(`mint receipt ${tx} not found`)
+      for (const m of w.mints) {
+        if (m.tx !== tx || tokens[m.id]) continue
+        const pool = ownMint(r.logs, safe, registry, m.id)
+        if (pool !== null) tokens[m.id] = { pool, mintTx: tx }
+      }
+      checked.add(tx)
+      w.checked = [...checked]
     }
-    if (rejected.size) rejectedOut = [...rejected]
     const ids = Object.keys(tokens).sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1))
     for (; w.chunk * TOKEN_IDS_PER_READ < ids.length; w.chunk++) {
       spend()
@@ -168,11 +180,12 @@ export async function scanStep(state: PrincipalScan, safe: Address, registry: Re
     const known = new Set(state.moves.map((m) => `${m.txHash}:${m.logIndex}`))
     const { window: _done, ...rest } = state
     // Caught once a window ends at the head read when it started; the next run asks the head again.
-    return { ...rest, tokens, ...(rejectedOut ? { rejected: rejectedOut } : {}), through: w.to, caught: BigInt(w.to) >= BigInt(w.head), moves: [...state.moves, ...moves.filter((m) => !known.has(`${m.txHash}:${m.logIndex}`))] }
+    return { ...rest, tokens, through: w.to, caught: BigInt(w.to) >= BigInt(w.head), moves: [...state.moves, ...moves.filter((m) => !known.has(`${m.txHash}:${m.logIndex}`))] }
   } catch (e) {
     if (!(e instanceof OutOfBudget)) throw e
     // Keep everything read so far; the next run goes on from here.
-    return { ...state, tokens, ...(rejectedOut ? { rejected: rejectedOut } : {}), ...(w ? { window: w } : {}) }
+    // A window open is never caught up (review of #538 r2): the loop resumes it at its next run.
+    return { ...state, tokens, ...(w ? { window: w, caught: false } : {}) }
   }
 }
 
@@ -186,7 +199,7 @@ export function principalWire(scan: PrincipalScan | null, ops: readonly { txHash
   const through = scan.through === null ? -1n : BigInt(scan.through)
   // An op that landed past the scanned head (or whose block is not known yet) has moves the scan has not read.
   const behind = ops.some((o) => o.txHash && (!o.facts?.block || BigInt(o.facts.block) > through))
-  const complete = scan.proven && scan.caught && !behind && Object.values(scan.tokens).every((t) => !!t.pool)
+  const complete = scan.v === SCAN_VERSION && scan.proven && scan.caught && !scan.window && !behind && Object.values(scan.tokens).every((t) => !!t.pool)
   const moves = scan.moves.map(({ txHash, block, t, ...m }) => ({ ...m, id: `${txHash}:${m.logIndex}`, t, block: Number(block) }))
   return { moves, complete }
 }
@@ -230,7 +243,7 @@ export class PrincipalScanLoop {
     try {
       const due = this.source
         .accounts()
-        .filter((a) => a.start !== null && (!a.scan?.caught || now - (this.stepped.get(a.accountKey) ?? 0) >= SCAN_REFRESH_MS))
+        .filter((a) => a.start !== null && (!a.scan?.caught || !!a.scan.window || a.scan.v !== SCAN_VERSION || now - (this.stepped.get(a.accountKey) ?? 0) >= SCAN_REFRESH_MS))
         .sort((x, y) => Number(!!x.scan?.caught) - Number(!!y.scan?.caught) || (this.stepped.get(x.accountKey) ?? 0) - (this.stepped.get(y.accountKey) ?? 0))
       const a = due[0]
       if (!a) return false

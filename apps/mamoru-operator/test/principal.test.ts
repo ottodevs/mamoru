@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { encodeAbiParameters, encodeEventTopics, parseAbi, zeroAddress, type Address, type Hex, type Log } from 'viem'
+import { encodeAbiParameters, encodeEventTopics, keccak256, parseAbi, toHex, zeroAddress, type Address, type Hex, type Log } from 'viem'
 import { address, baseRegistry, entryPointV07Abi } from '@mamoru/registry'
 import { livePool } from '../src/chain.ts'
 import { ownMint, principalFromLogs } from '../src/principal.ts'
@@ -77,16 +77,36 @@ describe('ownMint (security reviews of #538)', () => {
   const pay = (token: Address, from: Address, to: Address, v: bigint) => log(token, encodeEventTopics({ abi: erc20, eventName: 'Transfer', args: { from, to } }) as Hex[], encodeAbiParameters([{ type: 'uint256' }], [v]))
   const userOp = (sender: Address, success = true) =>
     log(EP, encodeEventTopics({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', args: { userOpHash: `0x${'ab'.repeat(32)}`, sender, paymaster: zeroAddress } }) as Hex[], encodeAbiParameters([{ type: 'uint256' }, { type: 'bool' }, { type: 'uint256' }, { type: 'uint256' }], [0n, success, 1n, 1n]))
-  const mintBy = (sender: Address, payer: Address, p0: bigint, p1: bigint, success = true) => [poolMint(10n, 20n), pay(T0, payer, POOL, p0), pay(T1, payer, POOL, p1), minted(7n), increase(7n, 10n, 20n), userOp(sender, success)]
+  // The real order: the payment in the mint callback, then the pool's Mint, the NFT, IncreaseLiquidity, the UserOperation's end.
+  const mintBy = (sender: Address, payer: Address, p0: bigint, p1: bigint, success = true) => [pay(T0, payer, POOL, p0), pay(T1, payer, POOL, p1), poolMint(10n, 20n), minted(7n), increase(7n, 10n, 20n), userOp(sender, success)]
 
   test('the Safe\'s own userOp paying the minted pool exactly: its own, with the pool', () => {
     expect(ownMint(mintBy(SAFE, SAFE, 10n, 20n), SAFE, baseRegistry, '7')).toBe(POOL_NAME)
   })
-  test('another sender, a failed userOp, someone else paying, or amounts that do not match: not its own', () => {
+  test('another sender or a failed UserOperation: not its own (null, ignored)', () => {
     expect(ownMint(mintBy(OTHER, SAFE, 10n, 20n), SAFE, baseRegistry, '7')).toBeNull()
     expect(ownMint(mintBy(SAFE, SAFE, 10n, 20n, false), SAFE, baseRegistry, '7')).toBeNull()
-    expect(ownMint(mintBy(SAFE, OTHER, 10n, 20n), SAFE, baseRegistry, '7')).toBeNull()
-    expect(ownMint(mintBy(SAFE, SAFE, 0n, 0n), SAFE, baseRegistry, '7')).toBeNull()
-    expect(ownMint(mintBy(SAFE, SAFE, 10n, 19n), SAFE, baseRegistry, '7')).toBeNull()
+  })
+  test('sent by the Safe but someone else paid, nothing was paid, or the amounts do not match: kept unverified (\'\', fail closed)', () => {
+    expect(ownMint(mintBy(SAFE, OTHER, 10n, 20n), SAFE, baseRegistry, '7')).toBe('')
+    expect(ownMint(mintBy(SAFE, SAFE, 0n, 0n), SAFE, baseRegistry, '7')).toBe('')
+    expect(ownMint(mintBy(SAFE, SAFE, 10n, 19n), SAFE, baseRegistry, '7')).toBe('')
+  })
+  test('two mints in one execution: each payment counts for its own mint only', () => {
+    const second = [pay(T0, SAFE, POOL, 10n), pay(T1, SAFE, POOL, 20n), poolMint(10n, 20n), minted(8n), increase(8n, 10n, 20n)]
+    const logs = [pay(T0, SAFE, POOL, 10n), pay(T1, SAFE, POOL, 20n), poolMint(10n, 20n), minted(7n), increase(7n, 10n, 20n), ...second, userOp(SAFE)]
+    expect(ownMint(logs, SAFE, baseRegistry, '7')).toBe(POOL_NAME)
+    expect(ownMint(logs, SAFE, baseRegistry, '8')).toBe(POOL_NAME)
+    // 8 paid by nobody: the first mint's payment is not counted twice.
+    const unpaid = [pay(T0, SAFE, POOL, 10n), pay(T1, SAFE, POOL, 20n), poolMint(10n, 20n), minted(7n), increase(7n, 10n, 20n), poolMint(10n, 20n), minted(8n), increase(8n, 10n, 20n), userOp(SAFE)]
+    expect(ownMint(unpaid, SAFE, baseRegistry, '8')).toBe('')
+  })
+  test('the first UserOperation of a bundle starts at the EntryPoint\'s BeforeExecution; a mint before it is not inside', () => {
+    const before = log(EP, [keccak256(toHex('BeforeExecution()'))], '0x')
+    expect(ownMint([before, ...mintBy(SAFE, SAFE, 10n, 20n)], SAFE, baseRegistry, '7')).toBe(POOL_NAME)
+    // Logs are numbered as they are made: the mint's, then a BeforeExecution, then the Safe's UserOperationEvent.
+    const mintLogs = [pay(T0, SAFE, POOL, 10n), pay(T1, SAFE, POOL, 20n), poolMint(10n, 20n), minted(7n), increase(7n, 10n, 20n)]
+    const later = log(EP, [keccak256(toHex('BeforeExecution()'))], '0x')
+    expect(ownMint([...mintLogs, later, userOp(SAFE)], SAFE, baseRegistry, '7')).toBeNull()
   })
 })
