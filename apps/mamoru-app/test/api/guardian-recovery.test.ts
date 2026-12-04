@@ -7,7 +7,7 @@ import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/gu
 import { encodeFunctionResult } from 'viem'
 import type { SignInChallenge } from '@mamoru/domain'
 import { safeAbi } from '@mamoru/registry'
-import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, possessionProof, register } from './helpers.ts'
+import { harness, holdKey, ORIGIN, PASSKEY_A, PASSKEY_B, possessionProof, register } from './helpers.ts'
 
 // otto/mamoru#497: the Worker side of a recovery with the recovery file. No session: an account in scope of the /ops flag
 // guardian_recovery is named by its address; a nonce is single use and bound to it; the file's signed request text is
@@ -21,10 +21,11 @@ const NEW = { credentialId: 'bmV3LXBhc3NrZXktb24tbmV3LWRldmljZQ', x: PASSKEY_B.x
 const owner = recoveryPasskeyOwner(BigInt(NEW.x), BigInt(NEW.y)).address
 
 type Answer = (safe: Address, body: Record<string, unknown>) => { status: number; body: unknown }
-const honestPrepare: Answer = (safe, body) => ({
-  status: 200,
-  body: { prepareId: 'ab'.repeat(16), chainId: 8453, safe, guardian: body.guardian, newOwner: owner, newPasskey: body.newPasskey, recoveryNonce: '0', recoveryHash: recoveryHash({ chainId: 8453, safe, newOwners: [owner], nonce: 0n }), expiresAt: 'x' },
-})
+const honestPrepare: Answer = (safe, body) => {
+  const np = body.newPasskey as { x: string; y: string }
+  const to = recoveryPasskeyOwner(BigInt(np.x), BigInt(np.y)).address
+  return { status: 200, body: { prepareId: 'ab'.repeat(16), chainId: 8453, safe, guardian: body.guardian, newOwner: to, newPasskey: body.newPasskey, recoveryNonce: '0', recoveryHash: recoveryHash({ chainId: 8453, safe, newOwners: [to], nonce: 0n }), expiresAt: 'x' } }
+}
 const honestRequest: Answer = (safe) => ({ status: 200, body: { state: 'requested', chainId: 8453, safe, newOwner: owner, executeAfter: '1765447200', txHash: `0x${'cd'.repeat(32)}` } })
 
 async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Address | null } = {}) {
@@ -226,6 +227,79 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     w.chain.owners = null
     expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(200)
     expect((await signIn(PASSKEY_A.credentialId, PASSKEY_A)).status).toBe(401)
+  })
+
+  test('one credential, one account: an account\'s own credential or another account\'s recovery passkey is refused', async () => {
+    const w = await world()
+    // Named with a credential id that is an account's own (A's), whatever key comes with it.
+    const c = await challenge(w)
+    const b = await prepareBody(c)
+    const own = await w.post('/prepare', { ...b, newPasskey: { ...b.newPasskey, credentialId: PASSKEY_A.credentialId } })
+    expect(own.status).toBe(409)
+    expect(((await own.json()) as { code: string }).code).toBe('RECOVERY_PASSKEY_REFUSED')
+    // Named already by another account's recovery.
+    w.h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id) VALUES (?, 'another-account', 'x', 0, 1, ?, ?)`).run('z'.repeat(43), owner, NEW.credentialId)
+    const taken = await w.post('/prepare', await prepareBody(await challenge(w)))
+    expect(taken.status).toBe(409)
+    expect(w.seen).toHaveLength(0)
+    // The unique index refuses a second row naming the same credential, whatever the route does.
+    expect(() => w.h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id) VALUES (?, 'third', 'x', 0, 1, ?, ?)`).run('y'.repeat(43), owner, NEW.credentialId)).toThrow()
+    // A retry of this account's own recovery with the same passkey is fine (the other account's row removed).
+    w.h.db.raw.query(`DELETE FROM guardian_recovery_challenges WHERE account_key = 'another-account'`).run()
+    expect((await w.post('/prepare', await prepareBody(await challenge(w)))).status).toBe(200)
+    expect((await w.post('/prepare', await prepareBody(await challenge(w)))).status).toBe(200)
+  })
+
+  test('a binding goes stale: the owners are read again past the cache, and a newer recovery of the account replaces it', async () => {
+    const w = await world()
+    const signIn = async (credentialId: string, as: Parameters<typeof possessionProof>[0]) => {
+      const ch = (await (await w.h.post('/api/auth/challenge', {})).json()) as SignInChallenge
+      const p = await possessionProof(as, ch)
+      return w.h.request('/api/auth/signin', { method: 'POST', body: JSON.stringify({ ...p, credentialId }), headers: { 'content-type': 'application/json', origin: ORIGIN } })
+    }
+    const c = await challenge(w)
+    expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
+    w.chain.owners = [owner]
+    expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(200)
+    // Within the cache it signs in on the last read; past it, the chain decides.
+    w.chain.owners = null
+    expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(200)
+    w.at.t += 11 * 60_000
+    expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(401)
+    w.chain.owners = [getAddress('0x00000000000000000000000000000000000000aa'), owner]
+    expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(200)
+    w.at.t += 11 * 60_000
+    w.chain.owners = [getAddress('0x00000000000000000000000000000000000000aa')]
+    expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(401)
+    // A newer recovery to another passkey (C) binds: only it counts; B no longer signs in even with its owner back.
+    const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
+    const jwk = await crypto.subtle.exportKey('jwk', pair.publicKey)
+    const hex = (v: string) => `0x${Buffer.from(v, 'base64url').toString('hex')}` as Hex
+    const C = { credentialId: 'dGhpcmQtcGFzc2tleS1mb3ItcmVjb3Zlcnk', x: hex(jwk.x!), y: hex(jwk.y!) }
+    holdKey(C, pair.privateKey)
+    const ownerC = recoveryPasskeyOwner(BigInt(C.x), BigInt(C.y)).address
+    const c2 = await challenge(w)
+    const message = recoveryRequestMessage({ domain: c2.domain, account: c2.account, guardian: file.address, newOwner: ownerC, chainIds: c2.chainIds, nonce: c2.nonce, issuedAt: c2.issuedAt })
+    const a = await possessionProof(C, { challenge: c2.nonce, token: '' } as unknown as SignInChallenge)
+    const prep = await w.post('/prepare', { account: c2.account, nonce: c2.nonce, guardian: file.address, newPasskey: { ...C, assertion: { authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature } }, proof: { message, signature: await file.signMessage({ message }) } })
+    expect(prep.status).toBe(200)
+    w.chain.owners = [ownerC]
+    expect((await signIn(C.credentialId, C)).status).toBe(200)
+    w.chain.owners = [owner, ownerC]
+    expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(401)
+  })
+
+  test('a credential named by recoveries of two accounts never signs in (refused as ambiguous, even without the index)', async () => {
+    const w = await world()
+    const c = await challenge(w)
+    expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
+    w.chain.owners = [owner]
+    w.h.db.raw.query('DROP INDEX guardian_recovery_challenges_credential').run()
+    w.h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id, passkey_x, passkey_y) VALUES (?, 'another-account', 'x', 0, 1, ?, ?, ?, ?)`).run('z'.repeat(43), owner, NEW.credentialId, NEW.x, NEW.y)
+    const ch = (await (await w.h.post('/api/auth/challenge', {})).json()) as SignInChallenge
+    const p = await possessionProof(PASSKEY_B, ch)
+    const res = await w.h.request('/api/auth/signin', { method: 'POST', body: JSON.stringify({ ...p, credentialId: NEW.credentialId }), headers: { 'content-type': 'application/json', origin: ORIGIN } })
+    expect(res.status).toBe(401)
   })
 
   test('bounded per IP bucket, never per account (a stranger cannot lock the owner out)', async () => {

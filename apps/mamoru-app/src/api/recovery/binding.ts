@@ -16,32 +16,67 @@ import { checkClaims, decodeB64url, verifyP256, type Expected } from '../auth/we
 // the chain shows the recovery done: the home Safe's owners are exactly [that proxy], read by the Worker itself, and the
 // binding is kept (bound_at). From then on the old passkey no longer signs in.
 
-type RecoveryRow = { nonce: string; account_key: string; new_owner: string; credential_id: string; passkey_x: string; passkey_y: string; bound_at: string | null }
+type RecoveryRow = { nonce: string; account_key: string; new_owner: string; credential_id: string; passkey_x: string; passkey_y: string; bound_at: string | null; checked_at: string | null }
 
-/** The newest recovery that named this credential, with its account; null when none did. */
-async function recoveryOf(db: Db, credentialId: string): Promise<RecoveryRow | null> {
-  return db
-    .prepare('SELECT nonce, account_key, new_owner, credential_id, passkey_x, passkey_y, bound_at FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL AND used_at IS NOT NULL ORDER BY bound_at IS NULL, used_at DESC LIMIT 1')
-    .bind(credentialId)
-    .first<RecoveryRow>()
-}
+/** How long a bound recovered passkey signs in on its last owners read before the chain is read again. */
+export const RECOVERED_OWNER_CHECK_MS = 10 * 60_000
 
 /**
- * The account row the recovered credential signs in as (its passkey fields replaced by the new passkey's), or null: no
- * recovery named it, or the home Safe is not (yet) owned by exactly its proxy, or nobody could say.
+ * The account a recovered credential signs in to, with its passkey fields replaced by the new passkey's; null when no
+ * recovery named it, when more than one account's recovery did (ambiguous: refused), when it is not the account's latest
+ * bound recovery, or when the home Safe's owners do not show its proxy. First sign-in: the owners must be exactly
+ * [proxy] (the recovery is done), and the binding is kept; every older binding of the account is cleared, so only the
+ * latest recovery counts. After that: the owners must still include the proxy, read again at most every
+ * RECOVERED_OWNER_CHECK_MS; a read that nobody answers past that refuses.
  */
 export async function recoveredAccount(c: Context<AppEnv>, chainId: number, credentialId: string): Promise<AccountRow | null> {
   const db = c.env.DB
-  const r = await recoveryOf(db, credentialId)
-  if (!r) return null
+  const rows = (
+    await db
+      .prepare('SELECT nonce, account_key, new_owner, credential_id, passkey_x, passkey_y, bound_at, checked_at FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL AND used_at IS NOT NULL ORDER BY bound_at IS NULL, used_at DESC')
+      .bind(credentialId)
+      .all<RecoveryRow>()
+  ).results
+  if (!rows.length) return null
+  if (new Set(rows.map((r) => r.account_key)).size > 1) {
+    console.warn('signin: a recovered credential is named by recoveries of more than one account: refused')
+    return null
+  }
+  const r = rows[0]!
   const row = await db.prepare('SELECT * FROM accounts WHERE account_key = ? AND chain_id = ? AND remote_json IS NULL').bind(r.account_key, chainId).first<AccountRow>()
   if (!row) return null
+  const now = c.var.now()
+  const proxy = getAddress(r.new_owner) as Address
   if (!r.bound_at) {
     const owners = await readSafeOwners(c.var.chainFetch, fundingRpcUrls(c.env, chainId), row.address)
-    if (!owners || owners.length !== 1 || !isAddressEqual(owners[0]!, getAddress(r.new_owner) as Address)) return null
-    await db.prepare('UPDATE guardian_recovery_challenges SET bound_at = ? WHERE nonce = ? AND bound_at IS NULL').bind(c.var.now().toISOString(), r.nonce).run()
+    if (!owners || owners.length !== 1 || !isAddressEqual(owners[0]!, proxy)) return null
+    const at = now.toISOString()
+    await db.prepare('UPDATE guardian_recovery_challenges SET bound_at = ?, checked_at = ? WHERE nonce = ?').bind(at, at, r.nonce).run()
+    // Only the latest recovery counts: an older binding of this account no longer signs in.
+    await db.prepare('UPDATE guardian_recovery_challenges SET bound_at = NULL, checked_at = NULL WHERE account_key = ? AND nonce != ? AND bound_at IS NOT NULL').bind(r.account_key, r.nonce).run()
+  } else {
+    const latest = await db.prepare('SELECT nonce FROM guardian_recovery_challenges WHERE account_key = ? AND bound_at IS NOT NULL ORDER BY bound_at DESC LIMIT 1').bind(r.account_key).first<{ nonce: string }>()
+    if (latest?.nonce !== r.nonce) return null
+    if (!r.checked_at || now.getTime() - Date.parse(r.checked_at) > RECOVERED_OWNER_CHECK_MS) {
+      const owners = await readSafeOwners(c.var.chainFetch, fundingRpcUrls(c.env, chainId), row.address)
+      if (!owners || !owners.some((o) => isAddressEqual(o, proxy))) return null
+      await db.prepare('UPDATE guardian_recovery_challenges SET checked_at = ? WHERE nonce = ?').bind(now.toISOString(), r.nonce).run()
+    }
   }
   return { ...row, passkey_credential_id: r.credential_id, passkey_x: r.passkey_x as AccountRow['passkey_x'], passkey_y: r.passkey_y as AccountRow['passkey_y'] }
+}
+
+/**
+ * Whether `credentialId` may be named as the new passkey of `accountKey`'s recovery: not an account's credential, not on
+ * another account's recovery, and not a passkey this account was already recovered to. A retry of this account's own
+ * recovery with the same passkey takes the name over from its earlier, unbound rows.
+ */
+export async function credentialFree(db: Db, accountKey: string, credentialId: string, nonce: string): Promise<boolean> {
+  if (await db.prepare('SELECT 1 AS x FROM accounts WHERE passkey_credential_id = ? LIMIT 1').bind(credentialId).first<{ x: number }>()) return false
+  const other = await db.prepare('SELECT account_key, bound_at FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL AND nonce != ?').bind(credentialId, nonce).all<{ account_key: string; bound_at: string | null }>()
+  if (other.results.some((r) => r.account_key !== accountKey || r.bound_at)) return false
+  await db.prepare('UPDATE guardian_recovery_challenges SET new_owner = NULL WHERE account_key = ? AND credential_id = ? AND nonce != ? AND bound_at IS NULL').bind(accountKey, credentialId, nonce).run()
+  return true
 }
 
 /** The account's owner is a recovered passkey now: the passkey it was created with no longer signs in. */

@@ -20,9 +20,12 @@ CREATE TABLE IF NOT EXISTS guardian_recovery_challenges (
   passkey_x TEXT,
   passkey_y TEXT,
   prepare_id TEXT,                     -- the operator's prepare answered for it: the request must name it
-  bound_at TEXT                        -- set when the new passkey first signs in after the home Safe shows it as the one owner
+  bound_at TEXT,                       -- set when the new passkey first signs in after the home Safe shows it as the one owner; cleared when a newer recovery of the account binds
+  checked_at TEXT                      -- last read of the home Safe's owners that still showed the new passkey's proxy
 );
 CREATE INDEX IF NOT EXISTS guardian_recovery_challenges_account ON guardian_recovery_challenges(account_key, expires_at);
+-- One named passkey, one recovery row: a credential never maps to two accounts.
+CREATE UNIQUE INDEX IF NOT EXISTS guardian_recovery_challenges_credential ON guardian_recovery_challenges(credential_id) WHERE new_owner IS NOT NULL;
 CREATE INDEX IF NOT EXISTS guardian_recovery_challenges_unspent ON guardian_recovery_challenges(expires_at) WHERE used_at IS NULL;
 
 -- guardian_recoveries: each recovery the operator started on chain (a record; the chain is the truth). The new passkey's
