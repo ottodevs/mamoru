@@ -10,6 +10,7 @@ import { assertionShape } from '@mamoru/account/live'
 import { SESSION_COOKIE } from './device-session.ts'
 import { assertionOf, readBody, verifyOwner } from './owner-assertion.ts'
 import { backupFlagsOf } from './webauthn.ts'
+import { recoveredAccount, replacedByRecovery } from '../recovery/binding.ts'
 
 // Returning owner (otto/mamoru#6): a device without a session proves it holds the passkey that owns an account, and
 // gets the same device session onboarding gives. No new authority: owner transactions still need a passkey signature each.
@@ -58,7 +59,12 @@ signIn.post('/signin', async (c) => {
 
   // From here on every request does the same work whatever is wrong with it (owner-assertion.ts): the account row is
   // read and verifyOwner runs, and the outcome is decided at the end.
-  const row = await accountByCredential(db, c.var.settings.chainId, credentialId)
+  // otto/mamoru#497: a passkey a recovery made the owner signs in to that account (the chain shows the recovery done); the
+  // passkey the account was created with no longer does once that happened.
+  const own = await accountByCredential(db, c.var.settings.chainId, credentialId)
+  const replaced = own ? await replacedByRecovery(db, own.account_key) : false
+  const row = own ? (replaced ? null : own) : await recoveredAccount(c, c.var.settings.chainId, credentialId)
+  if (replaced) console.log(`signin: account ${own!.account_key} was recovered to another passkey; its first passkey no longer signs in`)
   const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row)
   if (why || !account) {
     // Failures are counted per credential only here (complete assertion, valid challenge) and only for credentials that

@@ -26,9 +26,10 @@ describe('recovery with the recovery file, browser (#497)', () => {
       if (path.endsWith('/prepare')) return prepared(body as Record<string, unknown>)
       return { state: 'requested', chainId: 8453, safe: SAFE, newOwner: owner, executeAfter: '1765447200' }
     }
-    const done = await startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post })
+    const done = await startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post, assert: async () => ({ authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }) })
     expect(done.state).toBe('requested')
     expect(calls.map((x) => x.path)).toEqual(['/api/recovery/challenge', '/api/recovery/prepare', '/api/recovery/request'])
+    expect((calls[1]!.body.newPasskey as { assertion: unknown }).assertion).toEqual({ authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' })
     const proof = calls[1]!.body.proof as { message: string; signature: Hex }
     expect(proof.message).toContain(`New owner: ${owner}`)
     expect(await recoverMessageAddress({ message: proof.message, signature: proof.signature })).toBe(f.address)
@@ -38,11 +39,11 @@ describe('recovery with the recovery file, browser (#497)', () => {
     // A prepare for another owner: nothing is signed, no request is sent.
     calls.length = 0
     prepared = (body) => ({ prepareId: 'ab'.repeat(16), chainId: 8453, safe: SAFE, guardian: body.guardian, newOwner: SAFE, recoveryNonce: '2', recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [SAFE], nonce: 2n }), expiresAt: 'x' })
-    await expect(startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post })).rejects.toBeInstanceOf(RecoveryRequestError)
+    await expect(startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post, assert: async () => ({ authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }) })).rejects.toBeInstanceOf(RecoveryRequestError)
     expect(calls.map((x) => x.path)).toEqual(['/api/recovery/challenge', '/api/recovery/prepare'])
     // A challenge for another site: nothing is opened or signed.
     calls.length = 0
-    await expect(startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'beta.mamoru.lol', post })).rejects.toBeInstanceOf(RecoveryRequestError)
+    await expect(startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'beta.mamoru.lol', post, assert: async () => ({ authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }) })).rejects.toBeInstanceOf(RecoveryRequestError)
     expect(calls.map((x) => x.path)).toEqual(['/api/recovery/challenge'])
   })
 

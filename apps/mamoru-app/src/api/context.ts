@@ -17,5 +17,7 @@ export type AppEnv = {
     opsView?: OpsView
     /** otto/mamoru#67: the fetch the operator routes use, also used to ask a chain's operator for /health. */
     operatorFetch: (input: string, init: RequestInit) => Promise<Response>
+    /** otto/mamoru#497: the chain read sign-in uses to see a recovery done (same fetch as the funding and other-chain reads). */
+    chainFetch: (input: string, init: RequestInit) => Promise<Response>
   }
 }

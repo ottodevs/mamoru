@@ -111,6 +111,18 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     expect(await code(world().op.prepareGuardianRecovery(ctx, {}))).toBe('BAD_REQUEST')
   })
 
+  test('a request still sending with no transaction may be retried with the file; one with a transaction may not', async () => {
+    const unsent = world()
+    unsent.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0' }
+    // Past the gate: the relay now wants the file's request (an empty body here).
+    expect(await code(unsent.op.prepareGuardianRecovery(ctx, {}))).toBe('BAD_REQUEST')
+    expect(await code(unsent.op.requestGuardianRecovery(ctx, {}))).toBe('PREPARE_NOT_FOUND')
+    const sent = world()
+    sent.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: `0x${'ee'.repeat(32)}` }
+    expect(await code(sent.op.prepareGuardianRecovery(ctx, {}))).toBe('RECOVERY_PENDING')
+    expect(await code(sent.op.requestGuardianRecovery(ctx, {}))).toBe('RECOVERY_BUSY')
+  })
+
   test('while a relayed recovery waits, the owner set is locked and a second one is refused', async () => {
     const { op, acc } = world()
     const free = op.ownerSetLock(ctx.accountKey)
@@ -206,12 +218,13 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     expect(reverted.acc.guardianRecovery).toMatchObject({ state: 'sending', reported: 'reverted' })
     // ownerSetLock returns null when the lock cannot be taken: held by the record.
     expect(reverted.op.ownerSetLock(ctx.accountKey)).toBeNull()
-    // The owner's exit: the file revoked as guardian; its signature can never land, so the record goes.
+    // The file revoked as guardian: its signature cannot land now but could once it is a guardian again (nonce unspent),
+    // so the record and the lock stay (`void`, reported once).
     const revoked = world({ receipt: 'reverted', guardians: [] })
     revoked.acc.guardianRecovery = { ...old }
     await revoked.op.tickGuardianRecoveries()
-    expect(revoked.acc.guardianRecovery).toBeUndefined()
-    expect(revoked.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
+    expect(revoked.acc.guardianRecovery).toMatchObject({ state: 'sending', reported: 'void' })
+    expect(revoked.op.ownerSetLock(ctx.accountKey)).toBeNull()
     // A waiting record read from a node behind its request (nothing waits, module nonce unmoved): never released.
     const behind = world()
     behind.acc.guardianRecovery = { ...record }

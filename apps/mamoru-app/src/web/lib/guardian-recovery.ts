@@ -9,6 +9,7 @@ import type { Address } from '@mamoru/domain'
 import { recoveryHash } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
 import { parseKeystore, RecoveryFileError, withDecryptedKey, type Progress } from './recovery-file.ts'
+import { base64urlDecode, signOwnerTx } from './passkey-sign.ts'
 
 export type NewPasskey = { credentialId: string; x: Hex; y: Hex }
 
@@ -20,6 +21,19 @@ export type RecoveryToSign = { prepareId: string; chainId: number; safe: Address
 export type RecoveryStarted = { state: 'requested'; chainId: number; safe: Address; newOwner: Address; executeAfter: string; txHash?: Hex }
 
 type Post = (path: string, body: unknown) => Promise<unknown>
+
+/** The new passkey's assertion, every field base64url as navigator.credentials.get returns it. */
+export type NewPasskeyAssertion = { authenticatorData: string; clientDataJSON: string; signature: string }
+
+/**
+ * The new passkey signs the Worker's nonce (its 32 bytes are the WebAuthn challenge, user verified): the proof that the
+ * key just created is held by an authenticator before it is ever made an owner.
+ */
+export async function assertNewPasskey(credentialId: string, nonce: string): Promise<NewPasskeyAssertion> {
+  const hash = `0x${Array.from(base64urlDecode(nonce), (b) => b.toString(16).padStart(2, '0')).join('')}` as Hex
+  const sig = await signOwnerTx({ safe: '0x0000000000000000000000000000000000000000', chainId: 0, safeTxHash: hash, summary: [], expiresAt: new Date(Date.now() + 60_000).toISOString(), prepareId: 'recovery-new-passkey' }, credentialId)
+  return { authenticatorData: sig.authenticatorData, clientDataJSON: sig.clientDataJSON, signature: sig.signature }
+}
 
 /** A recovery step the server refused, with its code. */
 export class RecoveryRequestError extends Error {
@@ -64,8 +78,9 @@ export function checkPrepared(t: RecoveryToSign, c: RecoveryChallenge, guardian:
  * Starts the recovery of `account` with the recovery file, for the new passkey. Opens the file once; the 7-day wait
  * starts when this returns. `host` is the site the browser is on: a challenge for another site is refused.
  */
-export async function startRecoveryWithFile(opts: { account: Address; file: unknown; password: string; newPasskey: NewPasskey; host?: string; post?: Post } & Progress): Promise<RecoveryStarted> {
+export async function startRecoveryWithFile(opts: { account: Address; file: unknown; password: string; newPasskey: NewPasskey; host?: string; post?: Post; assert?: (credentialId: string, nonce: string) => Promise<NewPasskeyAssertion> } & Progress): Promise<RecoveryStarted> {
   const send = opts.post ?? post
+  const assert = opts.assert ?? assertNewPasskey
   const ks = parseKeystore(opts.file)
   if (!ks.address) throw new RecoveryFileError('not-a-keystore', 'This file does not name its address.')
   const guardian = getAddress(`0x${ks.address.replace(/^0x/i, '')}`) as Address
@@ -74,12 +89,14 @@ export async function startRecoveryWithFile(opts: { account: Address; file: unkn
   const host = opts.host ?? (globalThis as { location?: { host?: string } }).location?.host
   if (!host || c.domain !== host || !isAddressEqual(c.account, opts.account)) throw new RecoveryRequestError('BUILD_MISMATCH', 'The recovery request names another site or account. Nothing was signed.')
   const message = recoveryRequestMessage({ domain: c.domain, account: c.account, guardian, newOwner, chainIds: c.chainIds, nonce: c.nonce, issuedAt: c.issuedAt })
+  // The new passkey signs the nonce first (one prompt), so the file is opened only for a passkey that works.
+  const assertion = await assert(opts.newPasskey.credentialId, c.nonce)
   return withDecryptedKey(
     opts.file,
     opts.password,
     async (key) => {
       const proof = { message, signature: signDigest(key, hashMessage(message)) }
-      const t = (await send('/api/recovery/prepare', { account: c.account, nonce: c.nonce, guardian, newPasskey: opts.newPasskey, proof })) as RecoveryToSign
+      const t = (await send('/api/recovery/prepare', { account: c.account, nonce: c.nonce, guardian, newPasskey: { ...opts.newPasskey, assertion }, proof })) as RecoveryToSign
       checkPrepared(t, c, guardian, newOwner)
       const signature = signDigest(key, t.recoveryHash)
       return (await send('/api/recovery/request', { account: c.account, nonce: c.nonce, prepareId: t.prepareId, signature })) as RecoveryStarted

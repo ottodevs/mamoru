@@ -72,6 +72,7 @@ for (const chain of CHAINS) {
     let relay: GuardianRecoveryRelay
     let safe: Address
     let n = 0
+    let failNextSend = false
     const persisted: RecoveryRecord[] = []
     const persist = (rec: RecoveryRecord) => void persisted.push({ ...rec })
 
@@ -161,7 +162,19 @@ for (const chain of CHAINS) {
       relayerAddr = first
       wc = createWalletClient({ transport: http(url, { timeout: 120_000 }), account: relayerAddr })
       bundler = startLabBundler(new Lab(url, chainId, reg), devAccount(1))
-      relay = new GuardianRecoveryRelay({ chainId, registry: reg, client: pc, relayer: () => relayerAddr, send: (tx) => send(tx.to, tx.data) })
+      relay = new GuardianRecoveryRelay({
+        chainId,
+        registry: reg,
+        client: pc,
+        relayer: () => relayerAddr,
+        send: (tx) => {
+          if (failNextSend) {
+            failNextSend = false
+            return Promise.reject(new Error('fee read failed before broadcast'))
+          }
+          return send(tx.to, tx.data)
+        },
+      })
       // An account created with the file as guardian in its Safe setup (#512), funded for gas.
       const call = createProxyCall(accountSetup([SIGNER], 0x497an, webAuthnSigner(live.x, live.y, reg), reg, [], file.address), reg)
       const created = parseEventLogs({ abi: safeProxyFactoryAbi, logs: (await send(call.to, call.data)).receipt.logs, eventName: 'ProxyCreation' })
@@ -197,6 +210,22 @@ for (const chain of CHAINS) {
         await refusedWith(relay.request(account(), { prepareId: t.prepareId, signature: await signRequest(file, t.recoveryNonce) }, persist), 'PREPARE_NOT_FOUND')
         expect(persisted).toHaveLength(0)
         expect((await read()).request).toBeNull()
+        // A send that fails before broadcast: the record stays `sending` with no transaction (lock held); the file retries
+        // with a new prepare (the signed nonce is unspent, nothing waits) and the request lands.
+        const t1 = await relay.prepare(account(), await prepareBody())
+        failNextSend = true
+        await refusedWith(relay.request(account(), { prepareId: t1.prepareId, signature: await signRequest(file, t1.recoveryNonce) }, persist), 'RECOVERY_UNSETTLED')
+        const stuck = persisted[persisted.length - 1]!
+        expect(stuck).toMatchObject({ state: 'sending' })
+        expect(stuck.txHash).toBeUndefined()
+        expect((await relay.advance(stuck)).kind).toBe('unsettled')
+        const t2 = await relay.prepare(account(), await prepareBody(), { recoveryNonce: stuck.recoveryNonce, guardian: stuck.guardian })
+        const again = await relay.request(account(), { prepareId: t2.prepareId, signature: await signRequest(file, t2.recoveryNonce) }, persist)
+        expect(again.state).toBe('requested')
+        // Leave the account as it was for the next test: the live passkey cancels.
+        const undo = cancelRecoveryTx(await nonceOf(), reg)
+        await exec(undo, signSafeTxWithPasskey(live, safe, chainId, undo))
+        expect((await relay.advance(again.record)).kind).toBe('cancelled')
       },
       LONG,
     )

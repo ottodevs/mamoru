@@ -1,5 +1,5 @@
 import { Hono, type Context } from 'hono'
-import { getAddress, isAddress, isAddressEqual, type Hex } from 'viem'
+import { getAddress, isAddress, isAddressEqual, toHex, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { recoveryHash } from '@mamoru/account/guardian'
 import { addressOrNull, parsePasskeyKey, RECOVERY_PROOF_MAX_AGE_MS, recoveryPasskeyOwner, verifyRecoveryRequestProof } from '@mamoru/account/guardian/recovery'
@@ -12,6 +12,7 @@ import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operato
 import { allow, ipKey, RECOVERY_PER_IP } from '../auth/rate-limit.ts'
 import { guardianRecoveryFor } from '../ops-flags.ts'
 import { BASE } from '../sleeves.ts'
+import { newPasskeyProof } from './binding.ts'
 
 // otto/mamoru#497: a recovery with the recovery file, which is the guardian of the account's 7-day recovery module
 // (otto/mamoru#512): after 7 days a NEW passkey (its SafeWebAuthnSignerProxy, #496) becomes the owner, unless the live
@@ -186,11 +187,17 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     } catch (e) {
       return apiError(c, 400, e instanceof Error ? e.message : 'The signature does not check out.', 'RECOVERY_PROOF_REFUSED')
     }
+    // The new passkey proves it signs: an assertion over this nonce by the key it names. An owner nobody holds is never asked for.
+    const xy = { x: toHex(key.x, { size: 32 }), y: toHex(key.y, { size: 32 }) }
+    const url = new URL(c.req.url)
+    if (!(await newPasskeyProof((np as { assertion?: unknown }).assertion, xy, { challenge: ch.nonce, origin: url.origin, rpId: url.hostname }))) {
+      return apiError(c, 400, 'The new passkey did not sign this request. Start again.', 'RECOVERY_PASSKEY_REFUSED')
+    }
     await db
       .prepare('UPDATE guardian_recovery_challenges SET guardian = ?, new_owner = ?, credential_id = ?, passkey_x = ?, passkey_y = ? WHERE nonce = ?')
-      .bind(guardian, newOwner, np.credentialId, (np as { x: string }).x, (np as { y: string }).y, ch.nonce)
+      .bind(guardian, newOwner, np.credentialId, xy.x, xy.y, ch.nonce)
       .run()
-    const forwarded = JSON.stringify({ guardian, newPasskey: { x: (np as { x: string }).x, y: (np as { y: string }).y }, proof: { message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at, domain: a.domain })
+    const forwarded = JSON.stringify({ guardian, newPasskey: xy, proof: { message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at, domain: a.domain })
     const r = await operatorPost(c, row, 'guardian-recovery/prepare', forwarded)
     if (r instanceof Response) return r
     if (r.status === 200) {
