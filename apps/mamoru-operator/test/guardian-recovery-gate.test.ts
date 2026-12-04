@@ -1,0 +1,151 @@
+import { describe, expect, test } from 'bun:test'
+import { getAddress, pad, toHex, zeroAddress, type PublicClient } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
+import type { AccountContext, Address } from '@mamoru/domain'
+import { address, baseRegistry } from '@mamoru/registry'
+import { POLICIES } from '@mamoru/policy'
+import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
+import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
+import { webAuthnSigner } from '@mamoru/account/safe'
+import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
+import { HttpError, Operator, type OperatorConfig } from '../src/operator.ts'
+import type { Relayer } from '../src/relayer.ts'
+import type { AccountState, StateStore } from '../src/state.ts'
+import type { RecoveryRecord } from '../src/guardian-recovery.ts'
+
+// otto/mamoru#497: which accounts the operator relays a recovery for, the owner-set lock while one waits, and what the
+// minute tick does with a recovery it relayed (the chain decides; the relay itself is in guardian-recovery-fork.test.ts).
+
+const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
+const passkey = new SoftwarePasskey(PASSKEY_SCALARS.a1)
+const fresh = new SoftwarePasskey(PASSKEY_SCALARS.a2)
+const owner = recoveryPasskeyOwner(fresh.x, fresh.y)
+const file = privateKeyToAccount('0x3b1f7c9e2d5a4f60c8e9b2a17d4c6e5f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d')
+const owners = [SIGNER]
+const ctx: AccountContext = {
+  accountKey: 'k',
+  chainId: 8453,
+  address: counterfactualAddress(accountSetup(owners, 7n, webAuthnSigner(passkey.x, passkey.y))),
+  owners,
+  saltNonce: '7',
+  passkey: { credentialId: 'unit', x: toHex(passkey.x, { size: 32 }), y: toHex(passkey.y, { size: 32 }) },
+}
+const record: RecoveryRecord = { chainId: 8453, safe: ctx.address, guardian: file.address, owner: owner.address, x: toHex(fresh.x, { size: 32 }), y: toHex(fresh.y, { size: 32 }), requestedAt: '2026-12-04T10:00:00Z', executeAfter: '2000' }
+
+type Request = { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: Address[] }
+const none: Request = { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
+
+function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint } = {}) {
+  const sent: unknown[] = []
+  const client = {
+    getCode: async () => '0x6080',
+    getBlock: async () => ({ timestamp: o.now ?? 1_000n }),
+    call: async () => ({ data: '0x' }),
+    readContract: async ({ functionName }: { functionName: string }) => {
+      switch (functionName) {
+        case 'getOwners':
+          return o.chainOwners ?? owners
+        case 'getThreshold':
+          return 1n
+        case 'nonce':
+          return 0n
+        case 'getModulesPaginated':
+          return [[], '0x0000000000000000000000000000000000000001']
+        case 'getStorageAt':
+          return pad('0x00', { size: 32 })
+        case 'isModuleEnabled':
+          return true
+        case 'getGuardians':
+          return [file.address]
+        case 'threshold':
+          return 1n
+        case 'getRecoveryRequest':
+          return o.request ?? none
+        default:
+          throw new Error(functionName)
+      }
+    },
+  } as unknown as PublicClient
+  const relayer = {
+    address: `0x${'7'.repeat(40)}`,
+    send: async (tx: unknown) => {
+      sent.push(tx)
+      throw new Error('nothing lands in these tests')
+    },
+  } as unknown as Relayer
+  const state = { accounts: {} as Record<string, AccountState> }
+  const store = { state, save: () => {} } as unknown as StateStore
+  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1 } as OperatorConfig
+  const op = new Operator(cfg, client, relayer, store)
+  const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
+  state.accounts[ctx.accountKey] = acc
+  return { op, acc, sent }
+}
+
+async function code(p: Promise<unknown>): Promise<string> {
+  try {
+    await p
+  } catch (e) {
+    if (e instanceof HttpError) return e.code
+    throw e
+  }
+  return 'OK'
+}
+
+describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
+  test('refused for an account with a Safe on another network or one on its way', async () => {
+    const remote = world()
+    remote.acc.remote = { chainId: 143, address: getAddress(`0x${'4e'.repeat(20)}`), spec: { chainId: 143, policyId: 'x', sessionKey: zeroAddress, validAfter: 0, validUntil: 1, capUsdc: '0' }, permissionIds: [] } as unknown as AccountState['remote']
+    expect(await code(remote.op.prepareGuardianRecovery(ctx, {}))).toBe('RECOVERY_NOT_OFFERED_MULTICHAIN')
+    const sibling = world()
+    sibling.op.siblingStarted = () => true
+    expect(await code(sibling.op.prepareGuardianRecovery(ctx, {}))).toBe('RECOVERY_NOT_OFFERED_MULTICHAIN')
+    expect(await code(sibling.op.requestGuardianRecovery(ctx, {}))).toBe('RECOVERY_NOT_OFFERED_MULTICHAIN')
+    // A Base account with no other Safe reaches the relay, which wants the file's request.
+    expect(await code(world().op.prepareGuardianRecovery(ctx, {}))).toBe('BAD_REQUEST')
+  })
+
+  test('while a relayed recovery waits, the owner set is locked and a second one is refused', async () => {
+    const { op, acc } = world()
+    const free = op.ownerSetLock(ctx.accountKey)
+    expect(free).not.toBeNull()
+    free!()
+    acc.guardianRecovery = record
+    expect(op.ownerSetLock(ctx.accountKey)).toBeNull()
+    expect(await code(op.prepareGuardianRecovery(ctx, {}))).toBe('RECOVERY_PENDING')
+    expect(await code(op.requestGuardianRecovery(ctx, {}))).toBe('RECOVERY_BUSY')
+  })
+
+  test('tick: kept while it waits, never finalizes a request for other owners, dropped once cancelled or done', async () => {
+    const waiting = world({ request: { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 2_000n, newOwners: [owner.address] } })
+    waiting.acc.guardianRecovery = record
+    await waiting.op.tickGuardianRecoveries()
+    expect(waiting.acc.guardianRecovery).toEqual(record)
+    expect(waiting.sent).toHaveLength(0)
+
+    const foreign = world({ request: { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 500n, newOwners: [getAddress(`0x${'5a'.repeat(20)}`) as Address] }, now: 5_000n })
+    foreign.acc.guardianRecovery = record
+    await foreign.op.tickGuardianRecoveries()
+    expect(foreign.acc.guardianRecovery).toEqual(record)
+    expect(foreign.sent).toHaveLength(0)
+
+    const due = world({ request: { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 2_000n, newOwners: [owner.address] }, now: 2_000n })
+    due.acc.guardianRecovery = record
+    await due.op.tickGuardianRecoveries()
+    // The finalize was sent (it did not land here): the record stays for the next pass.
+    expect(due.sent).toHaveLength(1)
+    expect(due.acc.guardianRecovery).toEqual(record)
+
+    const cancelled = world()
+    cancelled.acc.guardianRecovery = record
+    await cancelled.op.tickGuardianRecoveries()
+    expect(cancelled.acc.guardianRecovery).toBeUndefined()
+    expect(cancelled.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
+
+    const done = world({ chainOwners: [owner.address] })
+    done.acc.guardianRecovery = record
+    await done.op.tickGuardianRecoveries()
+    expect(done.acc.guardianRecovery).toBeUndefined()
+    expect(done.sent).toHaveLength(0)
+  })
+})

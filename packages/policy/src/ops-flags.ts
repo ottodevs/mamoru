@@ -181,6 +181,16 @@ export const OPS_FLAGS = {
     label: 'Engine: event-driven reviews',
     description: 'For accounts in scope, the engine reads only its pools\' current tick each period (one shared Multicall3) and runs the full review only after a chain-tail event naming the Safe, a tick out of band, an open operation, or 1 h; never acts without a full observation (otto/mamoru#502). Needs the chain tail. Scopable to accounts.',
   },
+  /**
+   * otto/mamoru#497, default off: the recovery file (guardian of the 7-day recovery module, otto/mamoru#512) may start a
+   * recovery that makes a new passkey the owner after 7 days, through Mamoru's relay, and the app shows a pending recovery
+   * on the account with its countdown and the live passkey's cancel. Off until the alerts are on (otto/mamoru#512).
+   * Scopable to accounts (key or Safe address). The operator finalizes only recoveries it relayed.
+   */
+  guardian_recovery: {
+    label: 'Recovery with the recovery file (7-day guardian)',
+    description: 'Accounts in scope can start a recovery with their recovery file: a new passkey becomes the owner after 7 days unless the current passkey cancels; the app shows the pending recovery and its cancel (otto/mamoru#497). Scopable to accounts.',
+  },
 } as const
 
 export type OpsFlagName = keyof typeof OPS_FLAGS

@@ -18,6 +18,7 @@
     "./backup-owner": "./backup-owner/index.ts",
     "./guardian": "./guardian/index.ts",
     "./guardian/remote": "./guardian/remote.ts",
+    "./guardian/recovery": "./guardian/recovery.ts",
     "./passkey-owner": "./passkey-owner/index.ts"
   },
   "dependencies": {
