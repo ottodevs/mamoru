@@ -29,6 +29,12 @@ export const FUNDING_TAIL_BEHIND_MS = 45_000
 export const FUNDING_REORG_SETTLE_MS = 30_000
 /** Safes watched at most: three selections each, so the tail's other selections (the proxy's requests) keep room. */
 export const MAX_WATCHED_SAFES = 32
+/**
+ * otto/mamoru#541: a Safe no funding read asked about for this long gives its room to a new one. Every funding read
+ * (cache hit or not) calls watch, and no read is kept past FUNDING_TAIL_MS from when it was taken, so a Safe idle this
+ * long has no read the watch still keeps long.
+ */
+export const WATCHED_SAFE_IDLE_MS = FUNDING_TAIL_MS
 
 export const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
 
@@ -67,6 +73,8 @@ export type WatchedRead = { block: bigint; deployed: boolean; at: number | undef
 export class FundingTailWatch {
   /** Safe (lowercase) to the accounts whose funding read it. At most MAX_WATCHED_SAFES. */
   private readonly safes = new Map<string, Set<string>>()
+  /** Safe (lowercase) to when a funding read last asked for it (ms). */
+  private readonly askedAt = new Map<string, number>()
   /** Safe (lowercase) to the newest block of a log the tail told of it. */
   private readonly lastAt = new Map<string, bigint>()
   private reorgAt = Number.NEGATIVE_INFINITY
@@ -84,16 +92,19 @@ export class FundingTailWatch {
 
   /**
    * Asks the tail to read `safe` from `block` (a funding read's block) on, for `accountKey`; again on every read, so it
-   * stays asked. Never pushes out a selection the tail already reads: without room, the Safe is not watched.
+   * stays asked. Never pushes out a selection the tail already reads: without room, the Safe is not watched. Room is
+   * made by letting go of Safes idle WATCHED_SAFE_IDLE_MS or more (prune); a Safe asked for more recently is never let go.
    */
   watch(accountKey: string, safe: string, block: bigint): void {
     const s = safe.toLowerCase()
     let keys = this.safes.get(s)
     if (!keys) {
+      if (this.safes.size >= MAX_WATCHED_SAFES) this.prune()
       if (this.safes.size >= MAX_WATCHED_SAFES) return
       this.safes.set(s, (keys = new Set()))
     }
     keys.add(accountKey)
+    this.askedAt.set(s, this.now())
     for (const sel of safeSelections(s, this.tokens)) this.tail.learn(sel, block, { evict: false })
   }
 
@@ -112,6 +123,23 @@ export class FundingTailWatch {
 
   close(): void {
     this.stop()
+  }
+
+  /**
+   * otto/mamoru#541: lets go of every Safe no funding read asked for in WATCHED_SAFE_IDLE_MS. Its accounts are moved
+   * (their funding reads dropped), so a read taken while it was watched is never judged later against logs the watch no
+   * longer recorded. Only this watch's own bookkeeping goes: the tail's selections are left to its own TTL, since a
+   * proxy request may ask for the same ones.
+   */
+  private prune(): void {
+    const now = this.now()
+    for (const [s, keys] of this.safes) {
+      if (now - (this.askedAt.get(s) ?? Number.NEGATIVE_INFINITY) < WATCHED_SAFE_IDLE_MS) continue
+      this.safes.delete(s)
+      this.askedAt.delete(s)
+      this.lastAt.delete(s)
+      for (const k of keys) this.moved(k)
+    }
   }
 
   private onEvent(e: TailEvent): void {

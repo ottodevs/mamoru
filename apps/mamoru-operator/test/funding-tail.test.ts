@@ -4,7 +4,7 @@ import { describe, expect, test } from 'bun:test'
 import { address, baseRegistry } from '@mamoru/registry'
 import { ChainTail, matches, type Header, type TailEvent, type TailTransport } from '../src/chain-tail.ts'
 import { safeBalanceContracts, safeTokenNames, usdcVaults } from '../src/chain.ts'
-import { FUNDING_REORG_SETTLE_MS, FUNDING_TAIL_BEHIND_MS, FundingTailWatch, MAX_WATCHED_SAFES, TRANSFER_TOPIC, addressesOf, safeSelections, type TailWatch } from '../src/funding-tail.ts'
+import { FUNDING_REORG_SETTLE_MS, FUNDING_TAIL_BEHIND_MS, FundingTailWatch, MAX_WATCHED_SAFES, WATCHED_SAFE_IDLE_MS, TRANSFER_TOPIC, addressesOf, safeSelections, type TailWatch } from '../src/funding-tail.ts'
 import type { RpcLog, Selection } from '../src/hypersync.ts'
 
 const SAFE = '0x00000000000000000000000000000000000000AA'
@@ -111,6 +111,41 @@ describe('FundingTailWatch.covers', () => {
     w.watch('late', SAFE, 200n)
     expect(t.learned.length).toBe(n)
     expect(w.covers(SAFE, read(200n, clock.t))).toBe(false)
+  })
+
+  // otto/mamoru#541: the list is pruned, so the 5 min keep goes on working past MAX_WATCHED_SAFES distinct Safes.
+  test('a Safe idle WATCHED_SAFE_IDLE_MS gives its room to a new one; its accounts are moved and it is no longer covered', () => {
+    const t = fakeTail()
+    const { w, clock, moved } = watchOver(t)
+    const safeAt = (i: number) => `0x${(i + 1).toString(16).padStart(40, '0')}`
+    for (let i = 0; i < MAX_WATCHED_SAFES; i++) w.watch(`a${i}`, safeAt(i), 200n)
+    clock.t += WATCHED_SAFE_IDLE_MS - 1
+    // Asked again just before going idle: every Safe but a0 stays.
+    for (let i = 1; i < MAX_WATCHED_SAFES; i++) w.watch(`a${i}`, safeAt(i), 200n)
+    clock.t += 1
+    w.watch('late', SAFE, 200n)
+    expect(w.covers(SAFE, read(200n, clock.t))).toBe(true)
+    expect(moved).toEqual(['a0'])
+    expect(w.covers(safeAt(0), read(200n, clock.t))).toBe(false)
+    for (let i = 1; i < MAX_WATCHED_SAFES; i++) expect(w.covers(safeAt(i), read(200n, clock.t))).toBe(true)
+    // Full again and nothing idle: a new Safe is not watched, nothing is let go.
+    w.watch('later', OTHER, 200n)
+    expect(w.covers(OTHER, read(200n, clock.t))).toBe(false)
+    expect(moved).toEqual(['a0'])
+  })
+
+  test('prune runs only for a new Safe on a full list, and never drops the tail selections (they may be the proxy\'s)', () => {
+    const t = fakeTail()
+    const { w, clock, moved } = watchOver(t)
+    w.watch('a', SAFE, 200n)
+    clock.t += 10 * WATCHED_SAFE_IDLE_MS
+    // Room left: an idle Safe stays watched and is covered again on its next read.
+    w.watch('c', OTHER, 300n)
+    expect(moved).toEqual([])
+    w.watch('a', SAFE, 300n)
+    expect(w.covers(SAFE, read(300n, clock.t))).toBe(true)
+    // Every learn asked never to evict, and the watch has no way to unlearn: the tail's TTL drops what nobody asks for.
+    expect(t.learned.every((l) => l.evict === false)).toBe(true)
   })
 })
 
