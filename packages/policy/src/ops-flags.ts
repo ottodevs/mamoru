@@ -160,6 +160,16 @@ export const OPS_FLAGS = {
     label: 'Stopped account in the signature band',
     description: 'A stopped account (Stop sent, or permissions removed outside the app) shows "Mamoru is stopped" in the NEEDS YOUR SIGNATURE band with its restart, on every tab, instead of a note next to the restart (otto/mamoru#516). Scopable to accounts.',
   },
+  /**
+   * otto/mamoru#531, default off, app only (the operator ignores it): tell production from beta at sign-in. On
+   * app.mamoru.lol the sign-in card links to beta; on beta the passkey is named `Mamoru beta 0x1234…abcd`; on both hosts
+   * the top bar shows the signed-in account's short address and its environment. Scoped by environment, not by account
+   * (the sign-in card has no account yet): `prod`, `beta` or `*` (both).
+   */
+  signin_env_hint: {
+    label: 'Sign-in: tell production from beta',
+    description: 'Production sign-in links to beta; beta passkeys are named "Mamoru beta 0x…"; the top bar shows the account and its environment (otto/mamoru#531). Scope by environment: beta, prod or * (both).',
+  },
 } as const
 
 export type OpsFlagName = keyof typeof OPS_FLAGS

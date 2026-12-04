@@ -1,12 +1,12 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useApi } from '../api/client.ts'
-import { queryKeys, useSignInChallenge } from '../api/queries.ts'
-import { challengeUsable, knownCredentials, signInCopy, signInProblem, signInWithPasskey, WALKAWAY_URL, type SignInProblem } from '../lib/signin.ts'
+import { queryKeys, useConfig, useSignInChallenge } from '../api/queries.ts'
+import { BETA_URL, challengeUsable, knownCredentials, signInCopy, signInProblem, signInWithPasskey, WALKAWAY_URL, type SignInProblem } from '../lib/signin.ts'
 import { CARD_LINK, CardFrame } from './onboarding.tsx'
 
 /** The returning-owner card, as it paints for a given state. */
-export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, onCreate }: {
+export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, onCreate, betaHint = false }: {
   busy: boolean
   problem: SignInProblem | null
   /** This browser knows a credential id: offered after a prompt that found nothing. */
@@ -14,6 +14,8 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
   onSignIn: () => void
   onRemembered: () => void
   onCreate: () => void
+  /** otto/mamoru#531: production with signin_env_hint on: one line pointing beta owners to beta.mamoru.lol. */
+  betaHint?: boolean
 }) {
   return (
     <CardFrame label="Sign in to Mamoru" testId="signin">
@@ -55,6 +57,14 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
             {signInCopy.kitLink}
           </a>
         </p>
+        {betaHint ? (
+          <p className="mt-2 mb-0 text-[0.95rem] leading-[1.45]" data-testid="signin-beta">
+            {signInCopy.betaAsk}{' '}
+            <a className={CARD_LINK} href={BETA_URL}>
+              {signInCopy.betaLink}
+            </a>
+          </p>
+        ) : null}
       </div>
     </CardFrame>
   )
@@ -65,6 +75,7 @@ export function SignIn({ onDone, onCreate }: { onDone: () => void; onCreate: () 
   const api = useApi()
   const qc = useQueryClient()
   const ready = useSignInChallenge(true)
+  const envHint = useConfig().data?.envHint
   const [busy, setBusy] = useState(false)
   const [problem, setProblem] = useState<SignInProblem | null>(null)
   const [known] = useState(() => knownCredentials())
@@ -75,7 +86,7 @@ export function SignIn({ onDone, onCreate }: { onDone: () => void; onCreate: () 
     try {
       // The challenge is fetched ahead, so the prompt opens inside the tap. A stale one is replaced first.
       const challenge = challengeUsable(ready.data) ? ready.data : await api.signInChallenge()
-      const session = await signInWithPasskey(api, challenge, only)
+      const session = await signInWithPasskey(api, challenge, only, envHint === 'beta')
       qc.setQueryData(queryKeys.session, session)
       // otto/mamoru#473: the sign-in answer is minimal; the full session view says whether the kit is saved.
       void qc.invalidateQueries({ queryKey: queryKeys.session })
@@ -89,5 +100,5 @@ export function SignIn({ onDone, onCreate }: { onDone: () => void; onCreate: () 
     }
   }
 
-  return <SignInCard busy={busy} problem={problem} remembered={known.length > 0} onSignIn={() => void run([])} onRemembered={() => void run(known)} onCreate={onCreate} />
+  return <SignInCard busy={busy} problem={problem} remembered={known.length > 0} onSignIn={() => void run([])} onRemembered={() => void run(known)} onCreate={onCreate} betaHint={envHint === 'prod'} />
 }

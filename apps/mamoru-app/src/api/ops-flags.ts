@@ -12,7 +12,7 @@ type FlagRow = { flag: string; enabled: number; accounts?: string | null }
 const missingTable = (e: unknown) => /no such (table|column)/i.test(e instanceof Error ? e.message : String(e))
 
 /** otto/mamoru#217: the flags that honor an account scope. Every other flag ignores the `accounts` column. */
-export const SCOPABLE_FLAGS: readonly OpsFlagName[] = ['multichain_v6', 'multichain_v6_new', 'one_auth_v4', 'vaults_v7', 'base_v8', 'stables_lp_exit', 'yield_fee', 'second_method_required', 'engine_history_lean', 'deposit_first_empty', 'user_report', 'stopped_in_signature_band']
+export const SCOPABLE_FLAGS: readonly OpsFlagName[] = ['multichain_v6', 'multichain_v6_new', 'one_auth_v4', 'vaults_v7', 'base_v8', 'stables_lp_exit', 'yield_fee', 'second_method_required', 'engine_history_lean', 'deposit_first_empty', 'user_report', 'stopped_in_signature_band', 'signin_env_hint']
 
 /** Column value meaning "everyone", explicit. NULL means "carry the previous row's scope" (see effectiveScope). */
 export const SCOPE_EVERYONE = '*'
@@ -81,6 +81,21 @@ export async function secondMethodRequired(db: Db, env: 'prod' | 'beta'): Promis
   const state = await readOpsFlagState(db)
   if (state.flags.second_method_required) return true
   return state.scopedFlags.second_method_required?.includes(env) ?? false
+}
+
+/**
+ * otto/mamoru#531: whether the sign-in screens of this environment tell production from beta. Scoped by environment like
+ * second_method_required. A failed read answers false: the hint is a nicety, never a reason for /api/config to fail.
+ */
+export async function signinEnvHint(db: Db, env: 'prod' | 'beta'): Promise<boolean> {
+  try {
+    const state = await readOpsFlagState(db)
+    if (state.flags.signin_env_hint) return true
+    return state.scopedFlags.signin_env_hint?.includes(env) ?? false
+  } catch (e) {
+    console.error('ops flags read failed', e instanceof Error ? e.message : String(e))
+    return false
+  }
 }
 
 /**

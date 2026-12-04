@@ -192,7 +192,11 @@ const signTwoApproval = (): Partial<FundingView> => ({
 })
 const sleeveState = { sleeves: monadOn || signTwo ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453), sleeveOf(MONAD_FIXTURE_KEY, 143)] : monadUpgrade ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453)] : null }
 // otto/mamoru#473: the kit band shows until the kit is saved; ?kitsaved (dev only) starts with it saved.
-const sessionNow = (): SessionView => ({ ...fixtureSession, recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+// ?envhint=prod|beta (dev only, otto/mamoru#531): the signin_env_hint flag on for that environment (the sign-in card's
+// beta line on prod, the account and environment in the top bar). With &fresh the sign-in card shows (no owner yet).
+const envHintParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('envhint') : null
+const envHint = envHintParam === 'prod' || envHintParam === 'beta' ? envHintParam : null
+const sessionNow = (): SessionView => ({ ...fixtureSession, ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
 const renewdue = param('renewdue')
@@ -437,7 +441,7 @@ export function fixtureDivergence(amountUsdc: bigint): PriceDivergenceWarning {
 }
 
 export const fixtureClient: ApiClient = {
-  config: () => delay(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000' } : fixtureConfig),
+  config: () => delay(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}) } : fixtureConfig),
   session: () => delay(liveState.owner ? sessionNow() : null),
   dashboard: () => delay(emptyAccount),
   pools: () => delay(poolsResponse),
