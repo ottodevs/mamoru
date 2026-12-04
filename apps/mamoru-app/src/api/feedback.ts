@@ -52,7 +52,40 @@ function block(text: string): string {
   return ['```', plain(text).replace(BACKTICK, "'").replace(/@/g, '@\u200b'), '```'].join('\n')
 }
 
-type Note = { id: string; kind: FeedbackRequest['kind']; body: string; contact: string | null; route: string; accountKey: string | null }
+type Note = { id: string; kind: FeedbackRequest['kind']; body: string; contact: string | null; route: string; accountKey: string | null; caseNo?: number | null }
+
+/** `SOP-023`: zero-padded to three digits, and longer once it passes 999. */
+export const caseId = (n: number) => `SOP-${String(n).padStart(3, '0')}`
+
+// Support cases are numbered (otto/mamoru#484). The number is handed out when the note is stored, from
+// support_cases (migration *_support_cases.sql), and read back when the post is built, so a post sent later by the
+// drain carries the same number. Where the table is not there yet, a note has no number and is posted as before.
+const NO_CASES_TABLE = /no such (table|column)/i
+
+/** The next case number for a support note, in one statement. Null when the table is not there yet or does not answer: the note is stored anyway. */
+async function openCase(db: Db, feedbackId: string, now: Date): Promise<number | null> {
+  try {
+    const row = await db
+      .prepare('INSERT INTO support_cases (feedback_id, created_at) VALUES (?, ?) RETURNING n')
+      .bind(feedbackId, now.toISOString())
+      .first<{ n: number }>()
+    return typeof row?.n === 'number' ? row.n : null
+  } catch (e) {
+    if (!NO_CASES_TABLE.test(e instanceof Error ? e.message : String(e))) console.error('feedback: could not number the case')
+    return null
+  }
+}
+
+/** The number a support note was given, if it has one. */
+async function caseOf(db: Db, feedbackId: string): Promise<number | null> {
+  try {
+    const row = await db.prepare('SELECT n FROM support_cases WHERE feedback_id = ?').bind(feedbackId).first<{ n: number }>()
+    return typeof row?.n === 'number' ? row.n : null
+  } catch (e) {
+    if (!NO_CASES_TABLE.test(e instanceof Error ? e.message : String(e))) console.error('feedback: could not read the case number')
+    return null
+  }
+}
 
 /** Mamoru's own lines first, then what the sender typed, each part under a label Mamoru wrote and inside a code block. */
 function message(title: string, n: Note): string {
@@ -63,7 +96,10 @@ function message(title: string, n: Note): string {
   return lines.join('\n')
 }
 
-const supportMessage = (n: Note) => message(`Support request · \`${n.id.slice(0, 8)}\` · \`${n.route}\``, n)
+const supportMessage = (n: Note) =>
+  typeof n.caseNo === 'number'
+    ? message(`#### 🎫 ${caseId(n.caseNo)} · [ayuda] \`${n.route}\`\n\`${n.id.slice(0, 8)}\``, n)
+    : message(`Support request · \`${n.id.slice(0, 8)}\` · \`${n.route}\``, n)
 const feedbackMessage = (n: Note) => message(`Feedback (${n.kind}) · \`${n.id.slice(0, 8)}\` · \`${n.route}\``, n)
 
 export const MATTERMOST_TIMEOUT_MS = 5_000
@@ -212,7 +248,8 @@ export async function drainFeedback(db: Db, fetcher: MattermostFetch, env: Env, 
           await db.prepare('UPDATE feedback SET mm_post_id = NULL WHERE id = ? AND mm_post_id = ?').bind(row.id, claim).run()
           break
         }
-        const result = await postToMattermost(fetcher, env, { id: row.id, kind: row.kind, body: row.body, contact: row.contact, route: row.route, accountKey: row.account_key })
+        const caseNo = row.kind === 'support' ? await caseOf(db, row.id) : null
+        const result = await postToMattermost(fetcher, env, { id: row.id, kind: row.kind, body: row.body, contact: row.contact, route: row.route, accountKey: row.account_key, caseNo })
         if (result.postId) {
           await db.prepare('UPDATE feedback SET mm_post_id = ?, post_next_at = NULL WHERE id = ? AND mm_post_id = ?').bind(result.postId, row.id, claim).run()
           posted++
@@ -334,6 +371,8 @@ export function feedbackRoutes(mattermostFetch: MattermostFetch) {
     await bump(db, 'fb:stored', window)
 
     const id = crypto.randomUUID()
+    // Numbered before the row exists, so a drain can never see a support note that is still waiting for its number.
+    if (kind === 'support') await openCase(db, id, now)
     await db
       .prepare(
         `INSERT INTO feedback (id, created_at, kind, body, contact, route, app_version, account_key, status)
