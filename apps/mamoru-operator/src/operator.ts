@@ -10344,12 +10344,14 @@ export class Operator {
 
   /**
    * otto/mamoru#502: the operator's reasons for a full review whatever the gate knows: an operation not settled, a
-   * follow-up or a retry due, the restart floor not passed, or a release asked from another chain (no log here says so).
+   * follow-up or a retry due, the restart floor not passed, money the last decision left waiting (some waits clear on
+   * time alone), or a release asked from another chain (no log here says so).
    */
   private reviewOpen(acc: AccountState, runner: Runner): boolean {
     const j = runner.engine.journal
     if (j.live !== null || j.ops.some((o) => o.state === 'included')) return true
     if ((runner.followUps ?? 0) > 0 || runner.transientRetried || runner.floorPending || runner.floorAt !== undefined) return true
+    if ((runner.waiting?.length ?? 0) > 0 || (runner.rangeHolds?.length ?? 0) > 0) return true
     return runner.engine.cfg.release !== undefined || !!acc.oneAuth?.remote
   }
 

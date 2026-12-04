@@ -11,8 +11,9 @@
 //   engine settings);
 // - the chain tail does not watch the Safe from that review's block on (funding-tail.ts covers: running, witnessed,
 //   keeping up, gap-free, nothing newer of the Safe, no recent reorg): without it nothing says the Safe did not move;
-// - the light read failed, or a pool's tick moved more than REVIEW_BAND_TICKS from the full review's, or crossed the
-//   edge of one of the account's positions there.
+// - a position was out of its range at that review (its wait and cooldown rules run on time), or the light read failed,
+//   or a pool's tick moved more than REVIEW_BAND_TICKS from the full review's, or crossed the edge of one of the
+//   account's positions there.
 // The light read never stands in for the observation: no decision is made on it, and every operation is decided on
 // the full review's own observation, read in that review.
 
@@ -33,7 +34,7 @@ export type FullView = {
   ranges: { address: string; tickLower: number; tickUpper: number }[]
 }
 
-export type GateReason = 'open' | 'first' | 'max-age' | 'tail-event' | 'unwatched' | 'light-failed' | 'out-of-band'
+export type GateReason = 'open' | 'first' | 'max-age' | 'tail-event' | 'out-of-range' | 'unwatched' | 'light-failed' | 'out-of-band'
 export type GateAnswer = { full: true; reason: GateReason } | { full: false }
 
 /** The ticks of `addresses` now (null: not read). One Multicall3 of slot0 in the operator. */
@@ -141,6 +142,9 @@ export class ReviewGate {
     if (!v) return { full: true, reason: 'first' }
     if (this.now() - v.at >= (this.o.maxMs ?? REVIEW_FULL_MAX_MS)) return { full: true, reason: 'max-age' }
     if (this.movedSince(accountKey, v)) return { full: true, reason: 'tail-event' }
+    const then = new Map(v.pools.map((p) => [p.address, p.tick]))
+    const inRange = (r: FullView['ranges'][number], x: number) => x >= r.tickLower && x < r.tickUpper
+    if (v.ranges.some((r) => !inRange(r, then.get(r.address) ?? Number.NaN))) return { full: true, reason: 'out-of-range' }
     if (!this.o.watched(v.safe, v.block, v.deployed, v.at)) return { full: true, reason: 'unwatched' }
     const addresses = [...new Set([...v.pools.map((p) => p.address), ...v.ranges.map((r) => r.address)])]
     let ticks: Map<string, number | null>
@@ -155,13 +159,10 @@ export class ReviewGate {
       if (t === null || t === undefined) return { full: true, reason: 'light-failed' }
       if (Math.abs(t - p.tick) > band) return { full: true, reason: 'out-of-band' }
     }
-    const then = new Map(v.pools.map((p) => [p.address, p.tick]))
     for (const r of v.ranges) {
       const t = ticks.get(r.address)
-      const t0 = then.get(r.address)
-      if (t === null || t === undefined || t0 === undefined) return { full: true, reason: 'light-failed' }
-      const inRange = (x: number) => x >= r.tickLower && x < r.tickUpper
-      if (inRange(t) !== inRange(t0)) return { full: true, reason: 'out-of-band' }
+      if (t === null || t === undefined) return { full: true, reason: 'light-failed' }
+      if (!inRange(r, t)) return { full: true, reason: 'out-of-band' }
     }
     // A log told while the light read was out.
     if (this.movedSince(accountKey, v)) return { full: true, reason: 'tail-event' }
