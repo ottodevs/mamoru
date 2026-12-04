@@ -273,7 +273,8 @@ describe('the PDF (pdf.ts, layout.ts, png.ts)', () => {
 
 describe('GET /api/accounts/:key/report', () => {
   // otto/mamoru#475: the /ops flag user_report, on for this account only unless `scope` says otherwise.
-  const flag = (h: ReturnType<typeof harness>, enabled: 0 | 1, scope: string) => h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('user_report', ?, 'ot', 'test', '2026-11-29T00:00:00Z', ?)`).run(enabled, scope)
+  let tick = 0
+  const flag = (h: ReturnType<typeof harness>, enabled: 0 | 1, scope: string) => h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('user_report', ?, 'ot', 'test', ?, ?)`).run(enabled, `2026-11-29T00:00:${String(tick++ % 60).padStart(2, '0')}Z`, scope)
   async function owner(env: Parameters<typeof harness>[1] = {}, opts: { flag?: boolean } = {}) {
     const h = harness(() => REPORT_NOW, env)
     const res = await register(h, PASSKEY_A)
@@ -317,6 +318,16 @@ describe('GET /api/accounts/:key/report', () => {
   test('a range that is not one: 400 (bad day, reversed, after today, too long)', async () => {
     const { h, cookie, key } = await owner()
     for (const q of ['from=2026-13-01&to=2026-11-29', 'from=2026-11-31&to=2026-12-01', 'from=2026-11-20&to=2026-11-10', 'from=2026-11-20&to=2026-11-30', 'from=2025-01-01&to=2026-11-29', 'to=2026-11-29']) expect((await h.request(url(key, q), { cookie })).status).toBe(400)
+  })
+
+  test('400 days is the longest range (inclusive); a preset a day ahead of the Worker clock is cut to today', async () => {
+    const { h, cookie, key } = await owner()
+    expect((await h.request(url(key, 'from=2025-10-26&to=2026-11-29'), { cookie })).status).toBe(200)
+    expect((await h.request(url(key, 'from=2025-10-25&to=2026-11-29'), { cookie })).status).toBe(400)
+    const ahead = await h.request(url(key, 'from=2026-11-01&to=2026-11-30&preset=last'), { cookie })
+    expect(ahead.status).toBe(200)
+    expect(ahead.headers.get('content-disposition')).toContain('2026-11-01-2026-11-29')
+    expect((await h.request(url(key, 'from=2026-11-01&to=2026-11-30&preset=custom'), { cookie })).status).toBe(400)
   })
 
   test('its own rate limit, per account: over it, 429 with Retry-After', async () => {

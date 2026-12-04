@@ -16,7 +16,9 @@ describe('the period as UTC days', () => {
     expect(reportRange('last7', NOW, '2026-10-18', none)).toEqual({ from: '2026-11-23', to: '2026-11-29', preset: 'last' })
     expect(reportRange('last30', NOW, '2026-10-18', none)).toEqual({ from: '2026-10-31', to: '2026-11-29', preset: 'last' })
     expect(reportRange('start', NOW, '2026-10-18', none)).toEqual({ from: '2026-10-18', to: '2026-11-29', preset: 'start' })
-    expect(reportRange('start', NOW, null, none)!.from).toBe('2025-10-26') // 400 days, the route's longest
+    expect(reportRange('start', NOW, null, none)).toBeNull() // waits for the account's first day
+    expect(reportRange('start', NOW, '2026-11-30', none)).toEqual({ from: '2026-11-29', to: '2026-11-29', preset: 'start' }) // a first day past this clock's today
+    expect(reportRange('start', NOW, '2024-01-01', none)!.from).toBe('2025-10-26') // 400 days, the route's longest
   })
   test('custom: the days typed; before the account opened it starts at the opening and says so; nonsense is null', () => {
     expect(reportRange('custom', NOW, '2026-10-18', { from: '2026-11-01', to: '2026-11-15' })).toEqual({ from: '2026-11-01', to: '2026-11-15', preset: 'custom' })
@@ -25,6 +27,10 @@ describe('the period as UTC days', () => {
     expect(reportRange('custom', NOW, '2026-10-18', { from: '2026-11-01', to: '2026-11-30' })).toBeNull()
     expect(reportRange('custom', NOW, '2026-10-18', { from: '2026-02-30', to: '2026-11-01' })).toBeNull()
     expect(reportRange('custom', NOW, '2026-10-18', { from: '2026-09-01', to: '2026-10-01' })).toBeNull()
+    expect(reportRange('custom', NOW, '2026-10-18', { from: '2026-13-01', to: '2026-11-01' })).toBeNull()
+    // 400 days ending on `to`, however long ago: an old account's past year is a range.
+    expect(reportRange('custom', NOW, '2024-01-01', { from: '2025-01-01', to: '2025-12-31' })).toEqual({ from: '2025-01-01', to: '2025-12-31', preset: 'custom' })
+    expect(reportRange('custom', NOW, '2024-01-01', { from: '2024-06-01', to: '2025-12-31' })).toBeNull()
   })
   test('one download at a time from the page, a gap between them, a few a minute', () => {
     expect(reportAllowed(NOW, [])).toBe(true)

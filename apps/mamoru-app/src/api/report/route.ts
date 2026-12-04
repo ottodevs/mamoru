@@ -59,11 +59,17 @@ export async function reportRoute(c: Context<AppEnv>) {
   c.set('accountKey', account.account_key)
 
   const today = c.var.now().toISOString().slice(0, 10)
-  const from = c.req.query('from')
-  const to = c.req.query('to')
+  const presetQ = c.req.query('preset')
+  let from = c.req.query('from')
+  let to = c.req.query('to')
+  // A preset range ends on the page's today: a clock a little ahead of the Worker's (past UTC midnight) asks for
+  // tomorrow; it is cut to today rather than refused. A custom range is taken as typed.
+  if ((presetQ === 'last' || presetQ === 'start') && validDay(from) && validDay(to) && to > today && daysBetween(today, to) <= 2) {
+    to = today
+    if (from > to) from = to
+  }
   if (!validDay(from) || !validDay(to) || from > to || to > today) return apiError(c, 400, 'Pick a period with a start and an end day, up to today.')
   if (daysBetween(from, to) > REPORT_MAX_DAYS) return apiError(c, 400, `A report covers at most ${REPORT_MAX_DAYS} days.`)
-  const presetQ = c.req.query('preset')
   const preset: ReportPreset = presetQ === 'last' || presetQ === 'start' ? presetQ : 'custom'
 
   const limiter = c.env.REPORT_LIMIT
