@@ -8,7 +8,7 @@ import { Brand } from '../components/ui.tsx'
 
 export function RootLayout() {
   return (
-    <div className="flex min-h-dvh flex-col">
+    <div className="flex min-h-dvh flex-col pt-[env(safe-area-inset-top)]">
       {import.meta.env.VITE_FIXTURES === '1' ? (
         <p className="m-0 bg-ink px-4 py-1 text-center font-mono text-[0.68rem] tracking-[0.05em] text-rice">Fixture data. Not from Mamoru's API.</p>
       ) : null}
