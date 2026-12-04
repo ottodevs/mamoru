@@ -23,7 +23,7 @@ import { privateKeyToAccount } from 'viem/accounts'
 import type { UserOperation } from 'viem/account-abstraction'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, entryPointV07Abi, monadRegistry, safeAbi, safeProxyFactoryAbi, type Registry } from '@mamoru/registry'
-import { cancelRecoveryTx, guardianMethods, readGuardian, recoveryTypedData, type GuardianRead } from '@mamoru/account/guardian'
+import { cancelRecoveryTx, guardianMethods, readGuardian, RECOVERY_MODULE, recoveryHash, recoveryTypedData, socialRecoveryModuleAbi, type GuardianRead } from '@mamoru/account/guardian'
 import { recoveredHoldsRule, recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
 import { passkeySafeSignature } from '@mamoru/account/passkey-owner'
 import { accountSetup } from '@mamoru/account/recovery'
@@ -204,9 +204,17 @@ for (const chain of CHAINS) {
     test(
       'request -> cancel: the wait starts and the proxy exists; the live passkey cancels; the relay drops the record',
       async () => {
+        const before = (await read()).recoveryNonce
+        // The module's EIP-712 hash is ours, newThreshold included (ExecuteRecovery(wallet,newOwners,newThreshold,nonce)).
+        const onChain = (t: bigint) => pc.readContract({ address: RECOVERY_MODULE, abi: socialRecoveryModuleAbi, functionName: 'getRecoveryHash', args: [safe, [owner.address], t, before] })
+        expect(await onChain(1n)).toBe(recoveryHash({ chainId, safe, newOwners: [owner.address], newThreshold: 1n, nonce: before, registry: reg }))
+        expect(await onChain(2n)).not.toBe(await onChain(1n))
         const rec = await start()
         const r = await read()
         expect(r.request?.newOwners).toEqual([owner.address])
+        // A request that lands moves the module nonce past the one the file signed (the tick's proof that it landed).
+        expect(r.recoveryNonce).toBe(before + 1n)
+        expect(rec.recoveryNonce).toBe(before.toString())
         expect(BigInt(rec.executeAfter)).toBe(r.request!.executeAfter)
         expect((await pc.getCode({ address: owner.address }))?.length).toBeGreaterThan(2)
         // One request at a time; the owners have not changed and the old passkey still signs.
@@ -215,6 +223,8 @@ for (const chain of CHAINS) {
         const cancel = cancelRecoveryTx(await nonceOf(), reg)
         await exec(cancel, signSafeTxWithPasskey(live, safe, chainId, cancel))
         expect((await read()).request).toBeNull()
+        // A cancel never moves it back: the nonce stays past the signed one, so the tick releases the record.
+        expect((await read()).recoveryNonce).toBeGreaterThan(before)
         expect((await relay.advance(rec)).kind).toBe('cancelled')
         expect((await read()).owners).toEqual([SIGNER])
       },

@@ -7,7 +7,7 @@
 -- named (credential id and key) and the operator's prepare id, so the request that follows names that prepare and is
 -- recorded with it. Unspent rows are swept once expired; spent ones are kept (they hold the new passkey even when the
 -- request's answer never arrived).
-CREATE TABLE guardian_recovery_challenges (
+CREATE TABLE IF NOT EXISTS guardian_recovery_challenges (
   nonce TEXT PRIMARY KEY CHECK (length(nonce) = 43),
   account_key TEXT NOT NULL,           -- the Base account (accounts.account_key)
   issued_at TEXT NOT NULL,             -- ISO time written into the signed text
@@ -20,12 +20,12 @@ CREATE TABLE guardian_recovery_challenges (
   passkey_y TEXT,
   prepare_id TEXT                      -- the operator's prepare answered for it: the request must name it
 );
-CREATE INDEX guardian_recovery_challenges_account ON guardian_recovery_challenges(account_key, expires_at);
-CREATE INDEX guardian_recovery_challenges_unspent ON guardian_recovery_challenges(expires_at) WHERE used_at IS NULL;
+CREATE INDEX IF NOT EXISTS guardian_recovery_challenges_account ON guardian_recovery_challenges(account_key, expires_at);
+CREATE INDEX IF NOT EXISTS guardian_recovery_challenges_unspent ON guardian_recovery_challenges(expires_at) WHERE used_at IS NULL;
 
 -- guardian_recoveries: each recovery the operator started on chain (a record; the chain is the truth). The new passkey's
 -- credential is kept so the device that asked can sign in once the recovery is final.
-CREATE TABLE guardian_recoveries (
+CREATE TABLE IF NOT EXISTS guardian_recoveries (
   account_key TEXT NOT NULL,
   chain_id INTEGER NOT NULL,
   safe TEXT NOT NULL,

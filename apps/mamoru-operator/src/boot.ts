@@ -927,7 +927,7 @@ export async function bootOperator(o: BootOptions) {
     backupTick = true
     void scoped('operator', () => operator.tickBackupInFlight()).finally(() => (backupTick = false))
   }, 60_000).unref?.()
-  // otto/mamoru#497: recoveries this operator relayed: finalized after their 7-day wait, dropped once cancelled.
+  // otto/mamoru#497: recoveries this operator relayed: finalized after their 7-day wait, released once cancelled.
   let recoveryTick = false
   setInterval(() => {
     if (recoveryTick) return

@@ -199,11 +199,12 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     down.acc.guardianRecovery = { ...old }
     await down.op.tickGuardianRecoveries()
     expect(down.acc.guardianRecovery?.state).toBe('sending')
-    // Its own transaction mined and reverted: it can never land, dropped.
+    // Its own transaction reverted, the signed nonce unspent: anyone can resend the public signature, so kept (lock held).
     const reverted = world({ receipt: 'reverted' })
     reverted.acc.guardianRecovery = { ...old }
     await reverted.op.tickGuardianRecoveries()
-    expect(reverted.acc.guardianRecovery).toBeUndefined()
+    expect(reverted.acc.guardianRecovery?.state).toBe('sending')
+    expect(reverted.op.ownerSetLock(ctx.accountKey)).toBeNull()
     // A waiting record read from a node behind its request (nothing waits, module nonce unmoved): never released.
     const behind = world()
     behind.acc.guardianRecovery = { ...record }

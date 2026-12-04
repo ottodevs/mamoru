@@ -2384,7 +2384,7 @@ export class Operator {
 
   /**
    * otto/mamoru#497: every minute, each recovery this operator relayed, from the chain: a request still `sending` is
-   * settled (seen, or dropped when it never landed); one that waits is finalized once its delay is over (the new passkey's
+   * settled (seen on chain, or kept and reported while the signed nonce is unspent); one that waits is finalized once its delay is over (the new passkey's
    * proxy becomes the one owner); a cancelled one is dropped and frees the lock. A request for other owners is never
    * finalized here. Once the owners changed (our finalize, anyone's, or someone else's owners) the record stays and keeps
    * the owner-set lock: the account's other paths derive from its old owners until it is bound to the new one. Only for
@@ -2416,15 +2416,15 @@ export class Operator {
             logErr('[alert]', `recovery finalized on ${tag} chain ${rec.chainId}: the new passkey ${rec.owner} is the owner${step.txHash ? ` (tx ${step.txHash})` : ' (finalized by someone else)'}; the account stays locked until it is bound to it`)
             break
           case 'stale':
-            if (!this.recoveryForeignSeen.has(`${acc.accountKey}:stale:${rec.requestedAt}`)) {
-              this.recoveryForeignSeen.add(`${acc.accountKey}:stale:${rec.requestedAt}`)
-              logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId} not seen on chain after ${RECOVERY_UNSETTLED_MS / 60_000} min${rec.txHash ? ` (tx ${rec.txHash} not mined)` : ' (no transaction hash recorded)'}: kept with the owner-set lock; look at it`)
+          case 'reverted':
+            if (!this.recoveryForeignSeen.has(`${acc.accountKey}:${step.kind}:${rec.requestedAt}`)) {
+              this.recoveryForeignSeen.add(`${acc.accountKey}:${step.kind}:${rec.requestedAt}`)
+              const why = step.kind === 'reverted' ? `its transaction ${rec.txHash} reverted` : `not seen on chain after ${RECOVERY_UNSETTLED_MS / 60_000} min${rec.txHash ? ` (tx ${rec.txHash} not mined)` : ' (no transaction hash recorded)'}`
+              logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId}: ${why}; the file's signature stays valid until the module nonce moves, so the record and the owner-set lock are kept: look at it`)
             }
             break
           case 'cancelled':
-          case 'dropped':
-            if (step.kind === 'dropped') logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId} reverted on chain (tx ${rec.txHash}): record dropped, lock released`)
-            else console.log(`[guardian-recovery] ${tag} recovery cancelled on chain: lock released`)
+            console.log(`[guardian-recovery] ${tag} recovery cancelled on chain: lock released`)
             delete acc.guardianRecovery
             this.store.save()
             break
