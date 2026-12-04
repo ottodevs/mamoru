@@ -109,6 +109,8 @@ export type VsIdleView = {
    * pill can select, each on the days of `series` (accounts/benchmarks.ts). Absent: the pill is vs. idle USDC alone.
    */
   benchmarks?: BenchmarkView[]
+  /** otto/mamoru#519: why vs. mix is not among `benchmarks` (recorded provenance does not cover the history, or a token has no price). */
+  mixUnavailable?: 'provenance' | 'price'
 }
 export type SeriesPoint = { day: string; netUsd: number; yieldUsd: number; costsUsd: number; feeUsd: number }
 

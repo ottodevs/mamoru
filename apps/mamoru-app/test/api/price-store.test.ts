@@ -20,19 +20,19 @@ function llama(opts: { quoteAt?: () => number; quoteOf?: (coin: string) => numbe
       if (opts.down?.current) return new Response('rate limited', { status: 429 })
       const ts = opts.quoteAt?.() ?? Math.floor(Date.now() / 1000)
       const q = (coin: string, price: number) => ({ price, timestamp: opts.quoteOf?.(coin) ?? ts })
-      return Response.json({ coins: { 'coingecko:ethereum': q('coingecko:ethereum', 2500), 'coingecko:bitcoin': q('coingecko:bitcoin', 70_000) } })
+      return Response.json({ coins: { 'coingecko:ethereum': q('coingecko:ethereum', 2500), 'coingecko:bitcoin': q('coingecko:bitcoin', 70_000), 'coingecko:monad': q('coingecko:monad', 0.01) } })
     }
     if (opts.down?.chart) return new Response('down', { status: 503 })
     const start = Number(u.searchParams.get('start'))
     const span = Number(u.searchParams.get('span'))
     // `failOn`: a request covering one of these closed days fails (503).
     for (let i = 0; i < span; i++) if (opts.failOn?.has(dayAt(start + i * DAY - DAY))) return new Response('down', { status: 503 })
-    if (span * 2 > 500) return Response.json({ message: 'too many points' }, { status: 400 })
+    if (span * 3 > 500) return Response.json({ message: 'too many points' }, { status: 400 })
     const pts = (base: number) =>
       Array.from({ length: span }, (_, i) => start + i * DAY)
         .filter((ts) => !opts.skip?.has(dayAt(ts - DAY)))
         .map((ts) => ({ timestamp: ts, price: base + idx(ts) }))
-    return Response.json({ coins: { 'coingecko:ethereum': { prices: pts(2000) }, 'coingecko:bitcoin': { prices: pts(60_000) } } })
+    return Response.json({ coins: { 'coingecko:ethereum': { prices: pts(2000) }, 'coingecko:bitcoin': { prices: pts(60_000) }, 'coingecko:monad': { prices: pts(1) } } })
   }
   return { fetcher, calls }
 }
@@ -52,19 +52,19 @@ describe('price store (otto/mamoru#519)', () => {
     expect(p.get('ETH')!.get('2026-08-01')).toBe(2001)
     expect(p.get('BTC')!.get('2026-08-10')).toBe(60_010)
     expect(p.get('ETH')!.get('2026-08-11')).toBe(2500)
-    expect(closes(db)).toBe(20)
+    expect(closes(db)).toBe(30)
     expect(calls.filter((c) => c.includes('/chart/')).length).toBe(1)
   })
 
   test('review #530 (1): a backfill longer than DefiLlama takes in one request is chunked and progresses', async () => {
     const db = memoryD1()
     const { fetcher, calls } = llama()
-    // 400 closed days: one request would be 800 points (refused); two chunks of at most CHART_DAYS_MAX days each.
+    // 400 closed days: one request would be 1,200 points (refused); chunks of at most CHART_DAYS_MAX days each.
     const now = new Date((D0 + 400 * DAY + 3600) * 1000)
     await refreshPrices(db, fetcher, now)
-    expect(closes(db)).toBe(800)
+    expect(closes(db)).toBe(1200)
     const spans = calls.filter((c) => c.includes('/chart/')).map((c) => Number(new URL(c).searchParams.get('span')))
-    expect(spans.every((s) => s <= CHART_DAYS_MAX && s * 2 <= 500)).toBe(true)
+    expect(spans.every((s) => s <= CHART_DAYS_MAX && s * 3 <= 500)).toBe(true)
     expect(spans.reduce((a, b) => a + b, 0)).toBe(400)
   })
 
@@ -92,7 +92,7 @@ describe('price store (otto/mamoru#519)', () => {
     const down = { current: true }
     const { fetcher, calls } = llama({ down, quoteAt: () => secs('2026-08-11T15:09:00Z') })
     await expect(refreshPrices(db, fetcher, at('2026-08-11T15:00:00Z'))).rejects.toThrow('429')
-    expect(closes(db)).toBe(20)
+    expect(closes(db)).toBe(30)
     calls.length = 0
     down.current = false
     await refreshPrices(db, fetcher, at('2026-08-11T15:10:00Z'))
@@ -138,16 +138,16 @@ describe('price store (otto/mamoru#519)', () => {
     await refreshPrices(db, fetcher, at('2026-08-11T15:10:00Z'))
     expect(calls.filter((c) => c.includes('/chart/')).length).toBe(0)
     await refreshPrices(db, fetcher, at('2026-08-11T17:05:00Z'))
-    expect(closes(db)).toBe(20)
+    expect(closes(db)).toBe(30)
   })
 
   test('review #530 r3 (3): a failing chunk backs off and the run goes on to older gaps', async () => {
     const db = memoryD1()
-    // 400 closed days: two chunks, newest first; the newest fails.
+    // 400 closed days: three chunks (three coins), newest first; the newest fails.
     const { fetcher, calls } = llama({ failOn: new Set([dayAt(D0 + 399 * DAY)]) })
     await expect(refreshPrices(db, fetcher, new Date((D0 + 400 * DAY + 3600) * 1000))).rejects.toThrow('503')
-    expect(calls.filter((c) => c.includes('/chart/')).length).toBe(2)
-    expect(closes(db)).toBe(2 * (400 - CHART_DAYS_MAX)) // the older chunk, written
+    expect(calls.filter((c) => c.includes('/chart/')).length).toBe(3)
+    expect(closes(db)).toBe(3 * (400 - CHART_DAYS_MAX)) // the older chunk, written
     expect((db.raw.query(`SELECT COUNT(*) AS n FROM price_gap`).get() as { n: number }).n).toBe(CHART_DAYS_MAX) // the failed one, backed off
   })
 
@@ -206,7 +206,7 @@ describe('price store (otto/mamoru#519)', () => {
     for (let i = 0; i < 10; i++) {
       const d = dayAt(D0 + i * DAY)
       if (skip.has(d) || d === '2026-08-10') continue
-      for (const a of ['ETH', 'BTC']) db.raw.exec(`INSERT INTO price_daily (asset, day, usd, source, price_at, updated_at) VALUES ('${a}', '${d}', 1, 'llama:chart', 0, 'x')`)
+      for (const a of ['ETH', 'BTC', 'MON']) db.raw.exec(`INSERT INTO price_daily (asset, day, usd, source, price_at, updated_at) VALUES ('${a}', '${d}', 1, 'llama:chart', 0, 'x')`)
     }
     await refreshPrices(db, fetcher, at('2026-08-11T15:00:00Z'))
     expect(row(db, 'ETH', '2026-08-10')!.usd).toBe(2010) // the newest gap went first and filled

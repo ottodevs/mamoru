@@ -16,9 +16,24 @@ describe('vs. benchmarks in the top row (#519)', () => {
   })
 
   test('with benchmarks: a select of USDC first, then each benchmark the API sent (mix only when sent)', () => {
-    const { html } = render(<TopRow v={{ ...v, benchmarks: [...benchmarks, { asset: 'mix' as const, series: benchmarks[0]!.series }] }} total="1,039.16" mamoruAprPct={null} />)
+    const { html } = render(<TopRow v={{ ...v, benchmarks }} total="1,039.16" mamoruAprPct={null} />)
     expect(html).toContain('data-testid="vs-bench"')
     expect([...html.matchAll(/<option value="([^"]+)"[^>]*>([^<]+)<\/option>/g)].map((m) => `${m[1]}:${m[2]}`)).toEqual(['USDC:vs. idle USDC', 'ETH:vs. idle ETH', 'BTC:vs. idle BTC', 'mix:vs. mix'])
+  })
+
+  test('vs. mix without full provenance: listed disabled, with why; never a figure', () => {
+    const { html } = render(<TopRow v={{ ...v, benchmarks: benchmarks.filter((b) => b.asset !== 'mix'), mixUnavailable: 'provenance' }} total="1,039.16" mamoruAprPct={null} />)
+    expect(html).toMatch(/<option value="mix-na" disabled="" data-testid="vs-bench-mix-na">vs\. mix \(needs your positions(&#x27;|')? full history\)<\/option>/)
+    expect(html).not.toContain('<option value="mix">')
+  })
+
+  test('the fixture\'s mix: a re-range funded by its own exit leaves the basket as it was (no step on day 20)', () => {
+    const mix = benchmarks.find((b) => b.asset === 'mix')!
+    expect(mix.series.length).toBe(v.series.length)
+    // Between day 19 and 20 the basket only gains the 150 deposit (as USDC): its change is 150 plus the ETH price move.
+    const d19 = mix.series[19]!.holdUsd
+    const d20 = mix.series[20]!.holdUsd
+    expect(Math.abs(d20 - d19 - 150)).toBeLessThan(10)
   })
 
   test('each period: the USDC net plus the difference is the benchmark net, to the cent; ALL is its last point', () => {

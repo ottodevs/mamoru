@@ -39,10 +39,12 @@ export const topRowCopy = {
   na: 'n/a',
   // otto/mamoru#519: the pill's benchmarks (behind the /ops flag vs_benchmarks).
   benchLabel: 'Compare with',
+  // otto/mamoru#519: vs. mix needs the recorded history of every position; until then it is listed, disabled, with why.
+  mixUnavailable: { provenance: 'vs. mix (needs your positions\' full history)', price: 'vs. mix (a token has no price)' } as Record<'provenance' | 'price', string>,
   bench: { USDC: 'vs. idle USDC', ETH: 'vs. idle ETH', BTC: 'vs. idle BTC', mix: 'vs. mix' } as Record<Bench, string>,
-  benchBase: { USDC: 'deposited', ETH: 'held as ETH', BTC: 'held as BTC', mix: 'held as deposited' } as Record<Bench, string>,
+  benchBase: { USDC: 'deposited', ETH: 'held as ETH', BTC: 'held as BTC', mix: 'held as entered' } as Record<Bench, string>,
   benchDiff: { USDC: '', ETH: 'USDC vs. ETH', BTC: 'USDC vs. BTC', mix: 'USDC vs. mix' } as Record<Bench, string>,
-  benchFoot: { USDC: '', ETH: 'Compared with holding ETH: each deposit bought at its day\'s price, each withdrawal sold.', BTC: 'Compared with holding BTC: each deposit bought at its day\'s price, each withdrawal sold.', mix: 'Compared with keeping the tokens you deposited, in their amounts.' } as Record<Bench, string>,
+  benchFoot: { USDC: '', ETH: 'Compared with holding ETH: each deposit bought at its day\'s price, each withdrawal sold.', BTC: 'Compared with holding BTC: each deposit bought at its day\'s price, each withdrawal sold.', mix: 'Compared with holding the tokens each position entered with, as if never put to work.' } as Record<Bench, string>,
 }
 
 /** otto/mamoru#519: what the pill compares with; USDC is today's figure. */
@@ -314,6 +316,11 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
                     {topRowCopy.bench[b]}
                   </option>
                 ))}
+                {v?.mixUnavailable && !benches.some((b) => b.asset === 'mix') ? (
+                  <option value="mix-na" disabled data-testid="vs-bench-mix-na">
+                    {topRowCopy.mixUnavailable[v.mixUnavailable]}
+                  </option>
+                ) : null}
               </select>
               <svg viewBox="0 0 12 8" aria-hidden="true">
                 <path d="M1.5 1.5 6 6l4.5-4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />

@@ -16,9 +16,9 @@
 import type { Db, DbStatement } from '../env.ts'
 
 export type Fetcher = (input: string, init?: RequestInit) => Promise<Response>
-export type PriceAsset = 'ETH' | 'BTC'
+export type PriceAsset = 'ETH' | 'BTC' | 'MON'
 /** DefiLlama coin ids. USDC is not stored: it is 1. */
-export const PRICE_COINS: Record<PriceAsset, string> = { ETH: 'coingecko:ethereum', BTC: 'coingecko:bitcoin' }
+export const PRICE_COINS: Record<PriceAsset, string> = { ETH: 'coingecko:ethereum', BTC: 'coingecko:bitcoin', MON: 'coingecko:monad' }
 const ASSETS = Object.keys(PRICE_COINS) as PriceAsset[]
 /** Before the first Mamoru account; every flow and every value day is after it. */
 export const BACKFILL_FROM = '2026-08-01'

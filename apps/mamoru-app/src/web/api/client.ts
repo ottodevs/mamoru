@@ -59,6 +59,8 @@ export type VsIdleView = {
   values?: { day: string; usd: number }[]
   /** otto/mamoru#519: the other benchmarks of the pill, on the days of `series`; only while the /ops flag vs_benchmarks covers the account. */
   benchmarks?: { asset: 'ETH' | 'BTC' | 'mix'; series: { day: string; netUsd: number; holdUsd: number }[] }[]
+  /** otto/mamoru#519: why vs. mix is not offered; the select shows it disabled with a note. */
+  mixUnavailable?: 'provenance' | 'price'
 }
 
 /** `GET /api/accounts/:key/value-series` (src/api/accounts/value-series.ts). */
