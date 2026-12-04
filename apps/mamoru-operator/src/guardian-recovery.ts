@@ -237,20 +237,27 @@ export class GuardianRecoveryRelay {
       // A send that errored may still have landed: the chain decides, now or at the tick.
       console.error(`[guardian-recovery] ${account.accountKey.slice(0, 8)} request send:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
     }
-    if (sent) record.txHash = sent.hash
+    if (sent) {
+      record.txHash = sent.hash
+      // The hash on disk before anything else: it is the only proof a request in doubt can never land (a reverted receipt).
+      try {
+        persist({ ...record })
+      } catch (e) {
+        console.error(`[guardian-recovery] ${account.accountKey.slice(0, 8)} tx hash not recorded:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
+      }
+    }
     // Anything that fails from here on is "unknown", never "nothing was sent".
     const after = safeOf(await this.read(account.safe).catch(() => ({ kind: 'unread', error: 'read failed' }) as GuardianRead))
     if (!after || !isRequestFor(after.request, held.owner.address)) refuse(503, 'RECOVERY_UNSETTLED', 'whether the recovery started could not be confirmed yet: do not start another one, check again in a few minutes')
-    record.state = 'waiting'
-    record.executeAfter = after!.request!.executeAfter.toString()
+    const waiting: RecoveryRecord = { ...record, state: 'waiting', executeAfter: after!.request!.executeAfter.toString() }
     try {
-      persist(record)
+      persist(waiting)
     } catch (e) {
       // The request is on chain; the `sending` record already on disk holds the lock and the tick settles it.
       console.error(`[guardian-recovery] ${account.accountKey.slice(0, 8)} record not updated after the send:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
       refuse(503, 'RECOVERY_UNSETTLED', 'the recovery started but could not be recorded yet: do not start another one, check again in a few minutes')
     }
-    return { state: 'requested', chainId: this.deps.chainId, safe: account.safe, newOwner: held.owner.address, executeAfter: record.executeAfter, ...(sent ? { txHash: sent.hash } : {}), record }
+    return { state: 'requested', chainId: this.deps.chainId, safe: account.safe, newOwner: held.owner.address, executeAfter: waiting.executeAfter, ...(sent ? { txHash: sent.hash } : {}), record: waiting }
   }
 
   /**
@@ -287,7 +294,15 @@ export class GuardianRecoveryRelay {
         } catch (e) {
           if (!(e instanceof TransactionReceiptNotFoundError)) throw e
         }
-        if (receipt?.status === 'reverted') return { kind: 'dropped' }
+        if (receipt?.status === 'reverted') {
+          // Our transaction failed; someone may still have sent the same signed request. Read again, at or after the
+          // receipt's block: dropped only when no request for this owner waits and the signed nonce is still unspent.
+          if ((await this.deps.client.getBlockNumber()) < receipt.blockNumber) return { kind: 'unsettled' }
+          const again = safeOf(await this.read(safe))
+          if (!again) return { kind: 'unsettled' }
+          if (again.request || again.recoveryNonce > BigInt(rec.recoveryNonce)) return { kind: 'unsettled' }
+          return { kind: 'dropped' }
+        }
       }
       return this.now() - Date.parse(rec.requestedAt) > RECOVERY_UNSETTLED_MS ? { kind: 'stale' } : { kind: 'unsettled' }
     }
