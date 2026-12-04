@@ -311,3 +311,18 @@ describe('second method before the account exists (#495)', () => {
     expect(a.nonce).not.toBe(b.nonce)
   })
 })
+
+describe('a guardian account gets no remote Safe without its guardian (#512)', () => {
+  test('the Worker and the operator derivations refuse a design-C or V4 remote for it', async () => {
+    const { remoteInput, v4RemoteFromSpec } = await import('@mamoru/account/remote')
+    const { verifyRemote } = await import('../../src/api/remote.ts')
+    const { monadRegistry } = await import('@mamoru/registry')
+    const key = '6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f'
+    const a = counterfactualAccount(key, PASSKEY_A, undefined, BACKUP.address)
+    const ctx = { accountKey: key, chainId: 8453, address: a.address, owners: a.owners, saltNonce: a.saltNonce.toString(), passkey: PASSKEY_A, guardian: BACKUP.address }
+    const spec = { chainId: 143, policyId: 'x', sessionKey: OTHER.address, validAfter: 0, validUntil: 0, capUsdc: '1' }
+    expect(() => remoteInput(ctx, spec, monadRegistry)).toThrow('recovery guardian')
+    expect(() => v4RemoteFromSpec(ctx, { ...spec, home: a.address }, monadRegistry)).toThrow('recovery guardian')
+    expect(() => verifyRemote(ctx, { chainId: 143, address: a.address, spec })).toThrow()
+  })
+})

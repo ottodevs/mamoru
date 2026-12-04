@@ -139,7 +139,9 @@ export function remotePolicyFor(spec: Pick<RemoteSpec, 'chainId' | 'policyId'>, 
 }
 
 /** `remoteSafe`'s input from an account context (the Base account's keys) and a remote spec. */
-export function remoteInput(ctx: Pick<AccountContext, 'owners' | 'saltNonce' | 'passkey'>, spec: RemoteSpec, registry: Registry = monadRegistry): RemoteSafeInput {
+export function remoteInput(ctx: Pick<AccountContext, 'owners' | 'saltNonce' | 'passkey'> & Pick<Partial<AccountContext>, 'guardian'>, spec: RemoteSpec, registry: Registry = monadRegistry): RemoteSafeInput {
+  // otto/mamoru#512: a home with a recovery guardian would get a remote Safe without it (no recovery method there).
+  if (ctx.guardian) throw new ReasonError('REMOTE_SAFE_MISMATCH', 'an account with a recovery guardian has no remote Safe yet')
   const capUsdc = BigInt(spec.capUsdc)
   return {
     owners: ctx.owners as Address[],
@@ -164,7 +166,9 @@ export function isV4RemoteSpec(spec: Pick<RemoteSpec, 'policyId'> | undefined): 
  * C, home = the account itself. Refused (REMOTE_SAFE_MISMATCH) when the spec names another home, a domain or validity
  * V4 does not use, or when the remote chain's registry does not pin the V4 stack.
  */
-export function v4RemoteFromSpec(base: Pick<AccountContext, 'address' | 'owners' | 'passkey'>, spec: RemoteSpec, registry: Registry, homeChainId = 8453): V4Remote {
+export function v4RemoteFromSpec(base: Pick<AccountContext, 'address' | 'owners' | 'passkey'> & Pick<Partial<AccountContext>, 'guardian'>, spec: RemoteSpec, registry: Registry, homeChainId = 8453): V4Remote {
+  // otto/mamoru#512: a home with a recovery guardian would get a remote Safe without it (no recovery method there).
+  if (base.guardian) throw new ReasonError('REMOTE_SAFE_MISMATCH', 'an account with a recovery guardian has no remote Safe yet')
   if (!isV4RemoteSpec(spec)) throw new ReasonError('REMOTE_SAFE_MISMATCH', `${spec.policyId} is not a V4 remote`)
   if (!spec.home || spec.home.toLowerCase() !== String(base.address).toLowerCase()) throw new ReasonError('REMOTE_SAFE_MISMATCH', `V4 remote of ${spec.home}, not of this account`)
   if (!V4_HOME_CHAINS.includes(homeChainId)) throw new ReasonError('REMOTE_SAFE_MISMATCH', `V4 remote with its home on chain ${homeChainId}: not an engine chain`)
