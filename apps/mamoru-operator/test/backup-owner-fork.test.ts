@@ -87,7 +87,7 @@ describe.skipIf(!RUN)('backup owner through the relay on a Base fork (#507)', ()
     async () => {
       const relayer = new Relayer(RELAYER_KEY, pc, rpc, 8453)
       const records = new Map<string, BackupInFlight>()
-      // anvil mines only on a send: no block comes to make an add BACKUP_CONFIRMATIONS deep (#539), so the depth is 0 here.
+      // anvil mines only on a send: no block comes to make an add BACKUP_CONFIRM_SECONDS deep (#539), so the depth is 0 here.
       const relay = new BackupOwnerRelay({ chainId: 8453, registry: baseRegistry, client: pc, confirmations: 0n, relayer: () => relayer.address, send: (tx, onSigned) => relayer.send(tx, undefined, undefined, onSigned), inFlight: { get: (k) => records.get(k), set: (k, r) => void records.set(k, r), clear: (k) => void records.delete(k) } })
       const sent: string[] = []
       // The operator's two routes, as server.ts dispatches them, on the context the Worker signs.

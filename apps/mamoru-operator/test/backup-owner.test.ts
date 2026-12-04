@@ -1,13 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, getAddress, pad, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import type { Address } from '@mamoru/domain'
+import { secondsToBlocks, type Address } from '@mamoru/domain'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { backupOwnerChallenge, isAddOwnerOnly } from '@mamoru/account/backup-owner'
 import { encodeWebAuthnSignature } from '@mamoru/account/live'
 import { passkeyOwner, passkeyProofChallenge } from '@mamoru/account/passkey-owner'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
-import { BACKUP_CONFIRM_POLL_MS, BACKUP_CONFIRM_WAIT_MS, BACKUP_CONFIRMATIONS, BACKUP_MAX_RESENDS, BACKUP_PREPARE_TTL_MS, BackupOwnerRefusal, BackupOwnerRelay, EXECUTION_SUCCESS_TOPIC, executed, type BackupAccount, type BackupInFlight, type BackupSubmitBody } from '../src/backup-owner.ts'
+import { BACKUP_CONFIRM_POLL_MS, BACKUP_CONFIRM_SECONDS, BACKUP_CONFIRM_WAIT_MS, BACKUP_MAX_RESENDS, BACKUP_PREPARE_TTL_MS, BackupOwnerRefusal, BackupOwnerRelay, EXECUTION_SUCCESS_TOPIC, executed, type BackupAccount, type BackupInFlight, type BackupSubmitBody } from '../src/backup-owner.ts'
 
 // otto/mamoru#507: the operator side of the backup owner relay, on a Safe answered by a fake node. The passkey is the
 // software authenticator, so the signature path is the one a browser assertion takes (browserOwnerSignature +
@@ -22,6 +22,9 @@ const other = new SoftwarePasskey(PASSKEY_SCALARS.a2)
 const backupKey = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
 const strangerKey = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d')
 const T0 = Date.parse('2026-12-03T10:00:00Z')
+/** BACKUP_CONFIRM_SECONDS in Base blocks (200 ms), and the blocks Base makes while a submit sleeps one poll. */
+const BACKUP_CONFIRMATIONS = secondsToBlocks(8453, BACKUP_CONFIRM_SECONDS)
+const BLOCKS_PER_POLL = secondsToBlocks(8453, BACKUP_CONFIRM_POLL_MS / 1000)
 
 function der(r: bigint, s: bigint): Uint8Array {
   const int = (v: bigint) => {
@@ -99,10 +102,10 @@ function world(o: { owners?: Address[]; threshold?: bigint; code?: boolean; simu
     client,
     relayer: () => RELAYER,
     now: () => now,
-    // A block every poll of a submit waiting for its add to be deep enough (none when stalled).
+    // Base's blocks of one poll, while a submit waits for its add to be deep enough (none when stalled).
     sleep: async () => {
       chain.slept += 1
-      if (!chain.stalled) chain.block += 1n
+      if (!chain.stalled) chain.block += BLOCKS_PER_POLL
     },
     inFlight: { get: (k) => records.get(k), set: (k, r) => void records.set(k, r), clear: (k) => void records.delete(k) },
     send: async (tx, onSigned) => {
@@ -364,6 +367,14 @@ describe('backup owner relay, operator side (#507)', () => {
     expect(w.records.get(account.accountKey)?.resends).toBe(1)
   })
 
+  test('#539: a later prepare (another backup) replaces the held one: the earlier backup, though still named, is not sent', async () => {
+    const w = world()
+    const p = await w.relay.prepare(account, await proofFor())
+    await w.relay.prepare(account, await proofFor(strangerKey))
+    expect(await refusal(w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId)))).toBe('PREPARE_NOT_FOUND')
+    expect(w.sent).toHaveLength(0)
+  })
+
   test('#539: only the add of the backup the Worker named is sent; missing or another, refused and spent, nothing sent', async () => {
     const w = world()
     const p = await w.relay.prepare(account, await proofFor())
@@ -380,8 +391,8 @@ describe('backup owner relay, operator side (#507)', () => {
     const w = world()
     const p = await w.relay.prepare(account, await proofFor())
     expect(await w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId))).toMatchObject({ state: 'done', owners: [backupKey.address, SIGNER] })
-    // mined at 101: done once the head is 101 + BACKUP_CONFIRMATIONS, read at 101
-    expect(w.chain.slept).toBe(Number(BACKUP_CONFIRMATIONS))
+    // mined at 101: done once the head is 101 + BACKUP_CONFIRMATIONS, read there
+    expect(w.chain.slept).toBe(Number(BACKUP_CONFIRMATIONS / BLOCKS_PER_POLL))
     expect(w.chain.readAt.at(-1)).toBe(101n)
     expect(w.records.size).toBe(0)
     // no block comes: after BACKUP_CONFIRM_WAIT_MS it answers pending and keeps the record (the tick settles it later)

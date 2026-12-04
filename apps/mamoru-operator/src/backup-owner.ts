@@ -10,7 +10,7 @@
 // withdrawal is never blocked by this change.
 import { randomBytes } from 'node:crypto'
 import { decodeFunctionResult, getAddress, isAddress, isAddressEqual, toHex, zeroAddress, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
-import type { Address, OwnerSignature } from '@mamoru/domain'
+import { secondsToBlocks, type Address, type OwnerSignature } from '@mamoru/domain'
 import { address, safeAbi, type Registry } from '@mamoru/registry'
 import { browserOwnerSignature, verifyOwnerSignature } from '@mamoru/account/live'
 import { execTransactionData, type SafeTx } from '@mamoru/account/safe'
@@ -84,12 +84,12 @@ export type BackupInFlight = { safe: Address; backup: Address; safeTxHash: Hex; 
 export const BACKUP_MAX_RESENDS = 3
 
 /**
- * otto/mamoru#539: blocks under the head an add in flight is read at before it is called landed or dropped. Base's head
- * is unsafe (a reorg can undo it); a few blocks under it, the decision that frees the owner-set lock (and lets the Worker
- * record the owner set) holds.
+ * otto/mamoru#539: how far under the head (in chain time: 30 blocks of 200 ms on Base) an add in flight is read before it is called
+ * landed or dropped. Base's head is unsafe (a reorg can undo it); a few blocks under it, the decision that frees the
+ * owner-set lock (and lets the Worker record the owner set) holds.
  */
-export const BACKUP_CONFIRMATIONS = 3n
-/** How long a submit waits for its add to reach BACKUP_CONFIRMATIONS before it answers pending; and how often it looks. */
+export const BACKUP_CONFIRM_SECONDS = 6
+/** How long a submit waits for its add to be BACKUP_CONFIRM_SECONDS deep before it answers pending; and how often it looks. */
 export const BACKUP_CONFIRM_WAIT_MS = 20_000
 export const BACKUP_CONFIRM_POLL_MS = 2_000
 
@@ -122,7 +122,7 @@ export type BackupRelayDeps = {
   /** otto/mamoru#498: the persisted add in flight per account. */
   inFlight: InFlightStore
   now?: () => number
-  /** otto/mamoru#539: blocks under the head an add in flight is read at (default BACKUP_CONFIRMATIONS). */
+  /** otto/mamoru#539: blocks under the head an add in flight is read at (default: BACKUP_CONFIRM_SECONDS of this chain). */
   confirmations?: bigint
   sleep?: (ms: number) => Promise<void>
 }
@@ -162,7 +162,7 @@ export class BackupOwnerRelay {
 
   constructor(private readonly deps: BackupRelayDeps) {
     this.now = deps.now ?? Date.now
-    this.confirmations = deps.confirmations ?? BACKUP_CONFIRMATIONS
+    this.confirmations = deps.confirmations ?? secondsToBlocks(deps.chainId, BACKUP_CONFIRM_SECONDS)
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)))
   }
 
@@ -259,7 +259,7 @@ export class BackupOwnerRelay {
     }
     // Never signed: nothing left the relayer, nothing can land.
     if (!signed) refuse(502, 'BACKUP_SEND_FAILED', 'adding your backup did not go through; nothing changed, try again')
-    // Null: the minute tick settled it meanwhile; its outcome is kept for this hash. Mined but not yet BACKUP_CONFIRMATIONS
+    // Null: the minute tick settled it meanwhile; its outcome is kept for this hash. Mined but not yet BACKUP_CONFIRM_SECONDS
     // deep: waited for, a few seconds, before the answer is pending (#539).
     const settle = async () => (await this.resolveInFlight(account.accountKey, sent?.receipt.blockNumber)) ?? this.lastSettled(account.accountKey, held.safeTxHash) ?? { kind: 'pending' as const, why: 'no record' }
     let out: InFlightOutcome = await settle()
@@ -345,7 +345,7 @@ export class BackupOwnerRelay {
   /**
    * Everything read at one block, so the answers agree with each other (a load-balanced provider can answer from nodes at
    * different heights): the Safe's owners and nonce, and the relayer's mined transaction count. A node that does not have
-   * that block fails the read, which is `pending`. The block is BACKUP_CONFIRMATIONS under the head (#539), so a reorg of
+   * that block fails the read, which is `pending`. The block is BACKUP_CONFIRM_SECONDS under the head (#539), so a reorg of
    * the unsafe head does not undo a landed or dropped; a `minBlock` above it is `pending` (`confirming`) until it is that deep.
    */
   private async readInFlight(rec: BackupInFlight, minBlock?: bigint): Promise<InFlightOutcome> {
