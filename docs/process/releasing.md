@@ -227,7 +227,8 @@ beta on `main` today, so until it can ship a hotfix branch a coordinator does it
    - it must be a commit of `origin/main`;
    - it must carry every hotfix production runs (the hotfix records of the release log since the last release
      that was not one): each hotfix pull request's merge commit is in the sha, or it would undo the fix. A
-     hotfix it cannot check on GitHub or in git is a refusal too (otto/mamoru#538);
+     hotfix it cannot check on GitHub or in git is a refusal too (otto/mamoru#538). There is no flag past it: a
+     hotfix is merged into main before it ships, so beta is cut again at a main that has it;
    - by the release log, beta must have been running it without interruption for at least 2 hours: the
      latest beta deploy is this sha with a passing smoke test, and no other commit and no failed smoke
      test since the run began. Putting another commit on beta and coming back starts the soak again.
