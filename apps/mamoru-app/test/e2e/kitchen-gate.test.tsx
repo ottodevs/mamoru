@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { confirmKitchen } from '../../src/web/routes/kitchen.tsx'
+import { confirmKitchen, kitchenOpen } from '../../src/web/routes/kitchen.tsx'
 import { fixtureClient, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { buildRouter } from '../../src/web/router.tsx'
 import { render } from './render.ts'
@@ -52,5 +52,21 @@ describe('/kitchen behind the kitchen_sink flag', () => {
   })
   test('the fresh read confirms the flag: open', async () => {
     expect(await confirmKitchen(qcWith(fixtureSession), { session: async () => cachedOn })).toBe(true)
+  })
+  test('an in-flight session request from before is not reused: the read is a new request', async () => {
+    const qc = qcWith(cachedOn)
+    qc.invalidateQueries({ queryKey: queryKeys.session })
+    let calls = 0
+    const old = qc.fetchQuery({ queryKey: queryKeys.session, queryFn: () => new Promise<SessionView>((r) => setTimeout(() => r(cachedOn), 30)), staleTime: 0 })
+    const ok = await confirmKitchen(qc, { session: async () => (calls++, fixtureSession) })
+    await old.catch(() => undefined)
+    expect(calls).toBe(1)
+    expect(ok).toBe(false)
+  })
+  test('open only while the confirmation and the observed session both carry the flag', () => {
+    expect(kitchenOpen(true, cachedOn)).toBe(true)
+    expect(kitchenOpen(true, fixtureSession)).toBe(false) // a later session result without the flag unmounts it
+    expect(kitchenOpen(true, undefined)).toBe(false)
+    expect(kitchenOpen(false, cachedOn)).toBe(false)
   })
 })
