@@ -15,7 +15,7 @@ import { betaTarget, parseBetaArgs } from './lib/gate.ts'
 import { withSnapshot } from './lib/snapshot.ts'
 import { fetchRefs, isAncestor, revParse } from './lib/git.ts'
 import { appendReleaseLog, readReleaseLog } from './lib/release-log.ts'
-import { hotfixTarget, readHotfixFacts } from './lib/hotfix.ts'
+import { HOTFIX_SOAK_HOURS, hotfixTarget, readHotfixFacts } from './lib/hotfix.ts'
 import { prodSha } from './lib/train.ts'
 import { currentVersionId, deploy, describeFailure, rollbackCommand } from './lib/wrangler.ts'
 import { smokeTest, printSmoke } from './lib/smoke.ts'
@@ -54,7 +54,12 @@ if (!parsedArgs.ok) {
 }
 const expected = parsedArgs.expected
 const hotfixPr = parsedArgs.hotfixPr
+const hotfixSoak = parsedArgs.soakHours
 if (hotfixPr !== undefined) {
+  if (!(hotfixSoak! >= HOTFIX_SOAK_HOURS)) {
+    console.error(`refusing: a hotfix soaks at least ${HOTFIX_SOAK_HOURS} h on beta; asked ${hotfixSoak} h.`)
+    process.exit(1)
+  }
   // A hotfix build: never origin/beta's tip, and checked against the release log's production sha and the pull request.
   sha = expected!
   const facts = await readHotfixFacts(root, { requested: sha, pr: hotfixPr, prod: prodSha(await readReleaseLog()), main }).catch((err: unknown) => {
@@ -110,7 +115,7 @@ try {
 }
 
 try {
-  const logPath = await appendReleaseLog({ env: 'beta', sha, versionId: after, previousVersionId: before ?? 'none', smokeOk, at: new Date().toISOString(), ...(hotfixPr !== undefined ? { hotfixPr } : {}) })
+  const logPath = await appendReleaseLog({ env: 'beta', sha, versionId: after, previousVersionId: before ?? 'none', smokeOk, at: new Date().toISOString(), ...(hotfixPr !== undefined ? { hotfixPr, soakHours: hotfixSoak! } : {}) })
   console.log(`release logged: ${logPath}`)
 } catch (err) {
   console.error('failed to write the release log (deploy result above still stands; without the record deploy:prod will not accept this sha):', err instanceof Error ? err.message : err)

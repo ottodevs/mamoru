@@ -88,9 +88,18 @@ describe('hotfixStep: build, beta, soak, production, beta back', () => {
     expect(hotfixStep(input({ soakHours: 0.1 }))).toMatchObject({ kind: 'refuse' })
     expect(hotfixStep(input({ soakHours: Number.NaN }))).toMatchObject({ kind: 'refuse' })
   })
-  it('a beta smoke test that failed stops it', () => {
+  it('a beta smoke test that failed: beta goes back, then it stops', () => {
     const failed = [...baseRecords, rec('beta', H, hoursAgo(1), { hotfixPr: 540, smokeOk: false })]
-    expect(hotfixStep(input({ branchHead: H, records: failed })).reason).toContain('failed its smoke test')
+    expect(hotfixStep(input({ branchHead: H, records: failed }))).toMatchObject({ kind: 'restore-beta' })
+    const back = [...failed, rec('beta', B, hoursAgo(0.5))]
+    const r = hotfixStep(input({ branchHead: H, records: back }))
+    expect(r.kind).toBe('refuse')
+    expect(r.reason).toContain('failed its smoke test')
+  })
+  it('the soak asked when the build went to beta binds later runs', () => {
+    const soaking = [...baseRecords, rec('beta', H, hoursAgo(1), { hotfixPr: 540, soakHours: 4 })]
+    expect(hotfixStep(input({ branchHead: H, records: soaking }))).toMatchObject({ kind: 'wait' })
+    expect(hotfixStep(input({ branchHead: H, records: [...baseRecords, rec('beta', H, hoursAgo(4.1), { hotfixPr: 540, soakHours: 4 })] }))).toMatchObject({ kind: 'prod' })
   })
   it('once production runs it, beta goes back to origin/beta, then it is done', () => {
     const shipped = [...baseRecords, rec('beta', H, hoursAgo(1), { hotfixPr: 540 }), rec('prod', H, hoursAgo(0.1), { hotfixPr: 540, hotfix: 'withdrawals answer 500' })]
@@ -99,9 +108,12 @@ describe('hotfixStep: build, beta, soak, production, beta back', () => {
     const back = [...shipped, rec('beta', B, hoursAgo(0.05))]
     expect(hotfixStep(input({ records: back, liveProd: 'v-d-prod' }))).toMatchObject({ kind: 'done' })
   })
-  it('a hotfix that failed in production is not tried again', () => {
+  it('a hotfix that failed in production is not tried again; beta goes back first', () => {
     const rolled = [...baseRecords, rec('beta', H, hoursAgo(1), { hotfixPr: 540 }), rec('prod', H, hoursAgo(0.1), { hotfixPr: 540, smokeOk: false, rolledBack: true })]
-    expect(hotfixStep(input({ branchHead: H, records: rolled })).reason).toContain('failed in production')
+    expect(hotfixStep(input({ branchHead: H, records: rolled }))).toMatchObject({ kind: 'restore-beta' })
+    const back = [...rolled, rec('beta', B, hoursAgo(0.05))]
+    expect(hotfixStep(input({ branchHead: H, records: back }))).toMatchObject({ kind: 'refuse' })
+    expect(hotfixStep(input({ branchHead: H, records: back })).reason).toContain('failed in production')
   })
   it('a hotfix production already moved past is not built again', () => {
     const later = [...baseRecords, rec('prod', H, hoursAgo(20), { hotfixPr: 540 }), rec('prod', sha('f'), hoursAgo(2))]
@@ -123,6 +135,8 @@ describe('patchId', () => {
     expect(await patchId(diff(1))).toBe(await patchId(diff(40)))
     expect(await patchId(diff(1))).not.toBe(await patchId(diff(1).replace('+c', '+e')))
     expect(await patchId('')).toBe('')
+    // Whitespace inside a changed line is part of the change.
+    expect(await patchId(diff(1))).not.toBe(await patchId(diff(1).replace('+c', '+c ')))
   })
 })
 

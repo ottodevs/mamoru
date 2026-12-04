@@ -124,8 +124,8 @@ export type TrainInput = {
   window?: Window
   /** CI finished green on main's sha (GitHub refuses the push to beta otherwise). */
   mainCiGreen: boolean
-  /** When production runs a hotfix (its record has `hotfixPr`): whether that pull request is in what beta runs. */
-  prodHotfixInBeta?: boolean
+  /** For each hotfix production carries (prodHotfixes): whether that pull request is in what beta runs. */
+  prodHotfixesInBeta?: Record<number, boolean>
 }
 
 /** The candidate waiting for Friday: the newest freeze, unless it was cancelled or production already ran it. */
@@ -158,6 +158,28 @@ export function prodSha(records: readonly ReleaseRecord[]): string | undefined {
   }
   return undefined
 }
+
+/**
+ * The hotfixes production carries (otto/mamoru#533): a hotfix is built on what production ran, so a second one stacks on
+ * the first. Newest first, the good production records back to the last release that was not a hotfix (rolled-back and
+ * failed ones skipped, as prodSha does); every `hotfixPr` among them is in production now.
+ */
+export function prodHotfixes(records: readonly ReleaseRecord[]): number[] {
+  const prod = records.filter((r) => r.env === 'prod').sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+  const rolledBack = new Set<string>()
+  const out: number[] = []
+  for (const r of prod) {
+    if (r.rolledBack) rolledBack.add(r.sha)
+    else if (r.smokeOk && !rolledBack.has(r.sha)) {
+      if (r.hotfixPr === undefined) break
+      if (!out.includes(r.hotfixPr)) out.push(r.hotfixPr)
+    }
+  }
+  return out
+}
+
+/** A hotfix build left on beta this long is stalled (abandoned, or a step failed): a person looks. */
+export const HOTFIX_STALE_HOURS = 6
 
 /** Files a release reaches users through: the app, the packages it bundles, D1, the lockfile (the root package.json
  * holds scripts; a dependency change shows in bun.lock). */
@@ -230,6 +252,12 @@ export function decide(input: TrainInput): Action {
   // A hotfix build on beta (otto/mamoru#533): beta runs it on purpose, not origin/beta. While it soaks the train waits; once
   // production has it, beta goes back to its branch.
   if (betaRec?.hotfixPr !== undefined && input.live.beta === betaRec.versionId) {
+    const put = `put beta back with \`bun run deploy:beta\``
+    if (!betaRec.smokeOk) return { kind: 'coordinator', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) failed its smoke test on beta: ${put}.` }
+    if (records.some((r) => r.env === 'prod' && r.sha === betaRec.sha && (!r.smokeOk || r.rolledBack)))
+      return { kind: 'coordinator', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) failed in production and beta still runs it: ${put}.` }
+    if (input.now.getTime() - Date.parse(betaRec.at) > HOTFIX_STALE_HOURS * 3_600_000 && !newest('prod', betaRec.sha))
+      return { kind: 'coordinator', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) has been on beta for over ${HOTFIX_STALE_HOURS} h without shipping: ship it or ${put}.` }
     if (newest('prod', betaRec.sha))
       return { kind: 'coordinator', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) is in production and beta still runs it: put beta back with \`bun run train hotfix ${betaRec.hotfixPr} --note "…" --apply\` or \`bun run deploy:beta\`.` }
     return { kind: 'wait', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) soaks on beta; \`bun run train hotfix ${betaRec.hotfixPr}\` ships it and puts beta back.` }
@@ -250,8 +278,9 @@ export function decide(input: TrainInput): Action {
       return { kind: 'coordinator', reason: `the candidate frozen at ${frozen.at.slice(0, 16)} is ${short(frozen.sha)} but beta runs ${short(beta)}: freeze what beta runs (\`bun run train freeze ${beta} --note "…"\`) or cancel the freeze.` }
     if (failedInProd(beta)) return { kind: 'coordinator', reason: `${short(beta)} failed in production and was rolled back: fix forward, then freeze again.` }
     // Production runs a hotfix: a candidate without its pull request would take the fix back out.
-    if (prodRec.hotfixPr !== undefined && input.prodHotfixInBeta !== true)
-      return { kind: 'coordinator', reason: `production runs hotfix #${prodRec.hotfixPr} (${short(prod)}) and the candidate ${short(beta)} does not have it: promoting would undo it. Cut beta at a main that has it and freeze again.` }
+    const missing = prodHotfixes(records).filter((pr) => input.prodHotfixesInBeta?.[pr] !== true)
+    if (missing.length > 0)
+      return { kind: 'coordinator', reason: `production runs hotfix ${missing.map((n) => `#${n}`).join(' ')} and the candidate ${short(beta)} does not have it: promoting would undo it. Cut beta at a main that has it and freeze again.` }
     const open = openObjections(input.objections)
     const inShip = new Set(input.ship.prs.map((p) => p.number))
     const objected = [...open.values()].filter((o) => inShip.has(o.pr) || o.inBeta).map((o) => `#${o.pr} (${o.note})`)

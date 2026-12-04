@@ -116,11 +116,18 @@ export function hotfixStep(input: HotfixInput): HotfixStep {
 
   if (input.branchHead === null) return { kind: 'build', prod, reason: `${hotfixBranch(pr, prod)} from ${short(prod)}, what production runs, with the commits of #${pr}.` }
   const sha = input.branchHead
-  if (records.some((r) => r.env === 'prod' && r.sha === sha && (!r.smokeOk || r.rolledBack)))
-    return { kind: 'refuse', reason: `${short(sha)} failed in production and was rolled back: fix forward with a new pull request.` }
-  if (!lastBeta || lastBeta.sha !== sha || lastBeta.hotfixPr !== pr) return { kind: 'beta', sha, reason: `${short(sha)} to beta for a soak of ${input.soakHours} h.` }
-  if (!lastBeta.smokeOk) return { kind: 'refuse', reason: `the beta deploy of hotfix ${short(sha)} failed its smoke test. Put beta back (\`bun run deploy:beta\`) and fix forward.` }
-  const soak = soakVerdict(records, sha, input.now, { minHours: input.soakHours })
+  const onBeta = !!lastBeta && lastBeta.sha === sha && lastBeta.hotfixPr === pr
+  // A build that failed (its beta smoke test, or in production) is never tried again; beta goes back to its branch first.
+  const failedProd = records.some((r) => r.env === 'prod' && r.sha === sha && (!r.smokeOk || r.rolledBack))
+  const failedBeta = records.some((r) => r.env === 'beta' && r.sha === sha && r.hotfixPr === pr && !r.smokeOk)
+  if (failedProd || failedBeta) {
+    const why = failedProd ? `${short(sha)} failed in production and was rolled back` : `the beta deploy of hotfix ${short(sha)} failed its smoke test`
+    return onBeta ? { kind: 'restore-beta', reason: `${why}: beta goes back to origin/beta at ${short(input.beta)}; then fix forward with a new pull request.` } : { kind: 'refuse', reason: `${why}: fix forward with a new pull request.` }
+  }
+  if (!onBeta) return { kind: 'beta', sha, reason: `${short(sha)} to beta for a soak of ${input.soakHours} h.` }
+  // The soak asked when the build went to beta binds every later run: a run may ask more, never less.
+  const minHours = Math.max(input.soakHours, lastBeta!.soakHours ?? 0)
+  const soak = soakVerdict(records, sha, input.now, { minHours })
   if (!soak.ok) return soak.hours === undefined ? { kind: 'refuse', reason: soak.reason } : { kind: 'wait', sha, reason: soak.reason }
   return { kind: 'prod', sha, reason: `${short(sha)} soaked ${(Math.floor(soak.hours! * 100) / 100).toFixed(2)} h on beta.` }
 }
@@ -132,7 +139,8 @@ const REPO = 'ottodevs/mamoru'
 /** The patch id of a unified diff: the same change gives the same id whatever its line numbers. Empty diff: ''. */
 export async function patchId(diff: string): Promise<string> {
   if (!diff.trim()) return ''
-  const p = Bun.spawn(['git', 'patch-id', '--stable'], { stdin: new Blob([diff]), stdout: 'pipe', stderr: 'ignore' })
+  // --verbatim: whitespace is part of the change (strings, templates, YAML).
+  const p = Bun.spawn(['git', 'patch-id', '--verbatim'], { stdin: new Blob([diff]), stdout: 'pipe', stderr: 'ignore' })
   const out = await new Response(p.stdout).text()
   if ((await p.exited) !== 0) throw new Error('git patch-id failed')
   return out.trim().split(/\s+/)[0] ?? ''
@@ -147,13 +155,11 @@ function gh(args: string[]): string {
 export type PrState = { merged: boolean; mergeCommit: string | null; commits: number }
 
 export function readPr(pr: number): PrState {
-  const v = JSON.parse(gh(['pr', 'view', String(pr), '-R', REPO, '--json', 'state,baseRefName,mergeCommit,commits'])) as {
-    state: string
-    baseRefName: string
-    mergeCommit: { oid: string } | null
-    commits: unknown[]
-  }
-  return { merged: v.state === 'MERGED' && v.baseRefName === 'main' && !!v.mergeCommit, mergeCommit: v.mergeCommit?.oid ?? null, commits: v.commits.length }
+  const v = JSON.parse(gh(['pr', 'view', String(pr), '-R', REPO, '--json', 'state,baseRefName,mergeCommit'])) as { state: string; baseRefName: string; mergeCommit: { oid: string } | null }
+  // The count from the REST pull request itself: a commit list may be paged or capped, a count is not.
+  const commits = Number(gh(['api', `repos/${REPO}/pulls/${pr}`, '--jq', '.commits']).trim())
+  if (!Number.isInteger(commits) || commits < 1) throw new Error(`could not read the commit count of #${pr}`)
+  return { merged: v.state === 'MERGED' && v.baseRefName === 'main' && !!v.mergeCommit, mergeCommit: v.mergeCommit?.oid ?? null, commits }
 }
 
 /** The pull request's commits as they landed on main (rebase merge: the last `commits` commits up to its merge commit),
@@ -189,8 +195,9 @@ export async function readHotfixFacts(root: string, input: { requested: string; 
   let samePatch = false
   const commits = prod && known ? await prCommitsOnMain(root, pr, state) : null
   if (prod && commits) {
-    const ours = await patchId(await $`git diff -U0 ${prod} ${requested}`.cwd(root).quiet().text())
-    const reviewed = await patchId(await $`git diff -U0 ${`${commits[0]}^`} ${commits.at(-1)!}`.cwd(root).quiet().text())
+    // --binary: a binary file's content is part of the change, not just "Binary files differ".
+    const ours = await patchId(await $`git diff --binary -U0 ${prod} ${requested}`.cwd(root).quiet().text())
+    const reviewed = await patchId(await $`git diff --binary -U0 ${`${commits[0]}^`} ${commits.at(-1)!}`.cwd(root).quiet().text())
     samePatch = ours !== '' && ours === reviewed
   }
   return { requested, pr, prMerged: state.merged, prod, branchHead, descendsFromProd, onMain, samePatch }

@@ -23,7 +23,7 @@ import { nextTag } from './lib/gate.ts'
 import { closedFromApi, TREE_CLOSED_VAR } from './lib/queue.ts'
 import { appendReleaseLog, readReleaseLog } from './lib/release-log.ts'
 import { smokeTest } from './lib/smoke.ts'
-import { candidate, decide, mayStartDeploy, openObjections, parseArgs, prodSha, windowText, PROD_WINDOW, type Batch, type FreezeRecord, type GoRecord, type Objection, type TrainInput } from './lib/train.ts'
+import { candidate, decide, mayStartDeploy, openObjections, parseArgs, prodHotfixes, prodSha, windowText, PROD_WINDOW, type Batch, type FreezeRecord, type GoRecord, type Objection, type TrainInput } from './lib/train.ts'
 import { errorsHealthy, tokenFromWranglerOutput, workerCounts } from './lib/worker-errors.ts'
 import { currentVersionId, rollback } from './lib/wrangler.ts'
 import { REFUSED_BEFORE_DEPLOY } from './lib/gate.ts'
@@ -198,15 +198,14 @@ async function tick(): Promise<number> {
   const beta = await revParse(root, 'origin/beta')
   const records = await readReleaseLog()
   const prod = prodSha(records)
-  // Production runs a hotfix: is its pull request in what beta runs? Unknown is an error, never "yes" or "no".
-  const prodRec = records.filter((r) => r.env === 'prod' && r.sha === prod && r.smokeOk && !r.rolledBack).sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0]
-  let prodHotfixInBeta: boolean | undefined
-  if (prodRec?.hotfixPr !== undefined) {
-    const v = JSON.parse(gh(['pr', 'view', String(prodRec.hotfixPr), '-R', repo, '--json', 'mergeCommit'])) as { mergeCommit: { oid: string } | null }
-    if (!v.mergeCommit) throw new Error(`hotfix #${prodRec.hotfixPr} has no merge commit on GitHub`)
+  // The hotfixes production carries: is each pull request in what beta runs? Unknown is an error, never "yes" or "no".
+  const prodHotfixesInBeta: Record<number, boolean> = {}
+  for (const pr of prodHotfixes(records)) {
+    const v = JSON.parse(gh(['pr', 'view', String(pr), '-R', repo, '--json', 'mergeCommit'])) as { mergeCommit: { oid: string } | null }
+    if (!v.mergeCommit) throw new Error(`hotfix #${pr} has no merge commit on GitHub`)
     const code = (await $`git merge-base --is-ancestor ${v.mergeCommit.oid} ${beta}`.cwd(root).quiet().nothrow()).exitCode
-    if (code !== 0 && code !== 1) throw new Error(`cannot tell whether hotfix #${prodRec.hotfixPr} is in beta: git merge-base exit ${code}`)
-    prodHotfixInBeta = code === 0
+    if (code !== 0 && code !== 1) throw new Error(`cannot tell whether hotfix #${pr} is in beta: git merge-base exit ${code}`)
+    prodHotfixesInBeta[pr] = code === 0
   }
 
   /** Files, merged pull requests, and the commits that belong to no pull request merged into main. */
@@ -246,7 +245,7 @@ async function tick(): Promise<number> {
     freezes: readJsonl<FreezeRecord>(freezeLog),
     objections: await readObjections(beta),
     mainCiGreen: main === beta ? true : ciGreen(main),
-    ...(prodHotfixInBeta !== undefined ? { prodHotfixInBeta } : {}),
+    prodHotfixesInBeta,
     live: { prod: await currentVersionId(appDir, ''), beta: await currentVersionId(appDir, 'beta') },
     ...(existsSync(watchMarker) ? { pendingWatch: JSON.parse(readFileSync(watchMarker, 'utf8')) as { sha: string; at: string } } : {}),
   }
