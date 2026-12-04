@@ -598,6 +598,13 @@ export type EngineHealthSnapshot = {
   errorsLastHour: number
   /** otto/mamoru#277: seconds the account's reviews have held DECIDE_SLOT_BUSY in a row (0: the slot is free). */
   slotBusyForS: number
+  /**
+   * otto/mamoru#525: the reason code of the last decided review when it held (`Decision.reason`: a range hold, an entry
+   * pause, a gate's NO GO, a bucket wait, or DECIDE_IN_RANGE when nothing blocks), null when it proposed an op or before
+   * any decided review. A failed review leaves it as it was. `waitSince`: when that code started, ISO.
+   */
+  waitCode: string | null
+  waitSince: string | null
 }
 
 /** otto/mamoru#277: a slot held this long (an op neither sent nor settled) pages ops once; #357 held one 13 h unseen. */
@@ -658,6 +665,14 @@ export class EngineHealthTracker {
   private byAccount = new Map<string, AccountHealth>()
   /** otto/mamoru#277: since when each account's reviews hold DECIDE_SLOT_BUSY, and whether that run was paged. */
   private busy = new Map<string, { since: number; paged: boolean }>()
+  /** otto/mamoru#525: each account's current hold reason and since when it holds it. */
+  private waits = new Map<string, { code: string; since: number }>()
+
+  /** otto/mamoru#525: a decided review's hold reason (`Decision.reason` on a hold), or null when it proposed an op. */
+  wait(accountKey: string, code: string | null, now: number = Date.now()): void {
+    if (code === null) this.waits.delete(accountKey)
+    else if (this.waits.get(accountKey)?.code !== code) this.waits.set(accountKey, { code, since: now })
+  }
 
   /**
    * otto/mamoru#277: a review that reached a decision says whether it held the slot busy. True exactly once per run of
@@ -701,6 +716,7 @@ export class EngineHealthTracker {
   snapshot(accountKey: string, now: number = Date.now()): EngineHealthSnapshot {
     const h = this.byAccount.get(accountKey)
     const fresh = !!h && now - h.hourStart < HOUR_MS
+    const w = this.waits.get(accountKey)
     return {
       account: accountKey.slice(0, 8),
       lastReviewAt: h ? new Date(h.lastAt).toISOString() : null,
@@ -711,6 +727,8 @@ export class EngineHealthTracker {
       reviewsLastHour: fresh ? h!.reviews : 0,
       errorsLastHour: fresh ? h!.errors : 0,
       slotBusyForS: Math.max(0, Math.floor((now - (this.busy.get(accountKey)?.since ?? now)) / 1000)),
+      waitCode: w?.code ?? null,
+      waitSince: w ? new Date(w.since).toISOString() : null,
     }
   }
 }

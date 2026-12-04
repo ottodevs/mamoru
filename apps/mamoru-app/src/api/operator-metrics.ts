@@ -26,6 +26,9 @@ export type EngineHealthWire = {
   lastErrorAt: string | null
   reviewsLastHour: number
   errorsLastHour: number
+  /** otto/mamoru#525: the last decided review's hold reason (null when it acted, or from an older operator) and since when. */
+  waitCode: string | null
+  waitSince: string | null
 }
 
 /**
@@ -49,9 +52,10 @@ export type AuthorizationWire = {
 
 /**
  * GET /metrics `opsRecent` (otto/mamoru#129, apps/mamoru-operator/src/operator.ts Operator.recentOps): exactly
- * these five fields, never a grant, session key, signature, salt or userOp.
+ * these seven fields, never a grant, session key, signature, salt or userOp. `step` (the engine's op kind) and
+ * `reason` (the decision's reason code) are otto/mamoru#525: null on owner ops, older rows and older operators.
  */
-export type RecentOpWire = { accountKey: string; kind: string; state: string; at: string; code: string | null }
+export type RecentOpWire = { accountKey: string; kind: string; state: string; at: string; code: string | null; step: string | null; reason: string | null }
 
 type RpcCountersWire = { requests: number; errors: { rateCapacity: number; invalidParams: number; timeout: number; other: number }; fallbacks: number; getLogsChunks: number; cuEstimate: number }
 type RpcSnapshotWire = Record<string, Record<string, RpcCountersWire>>
@@ -256,6 +260,8 @@ function engineHealth(v: unknown): EngineHealthWire | null {
     lastErrorAt: asNullableStr(o.lastErrorAt),
     reviewsLastHour: asNum(o.reviewsLastHour),
     errorsLastHour: asNum(o.errorsLastHour),
+    waitCode: asNullableStr(o.waitCode),
+    waitSince: asNullableStr(o.waitSince),
   }
 }
 
@@ -287,14 +293,14 @@ function authorization(v: unknown): AuthorizationWire | null {
   }
 }
 
-/** Exactly the five fields `opsRecent` carries, rebuilt field by field — never a grant, session key, signature,
+/** Exactly the seven fields `opsRecent` carries, rebuilt field by field — never a grant, session key, signature,
  * permissionId, calls or any other StoredOp field, whatever the input object actually has on it. A malformed
  * entry (missing accountKey/kind/state, or an `at` that does not parse as a date) is dropped, not stored. */
 function recentOp(v: unknown): RecentOpWire | null {
   const o = asObj(v)
   const at = asIso(o.at)
   if (typeof o.accountKey !== 'string' || typeof o.kind !== 'string' || typeof o.state !== 'string' || !at) return null
-  return { accountKey: o.accountKey.slice(0, 8), kind: o.kind, state: o.state, at, code: typeof o.code === 'string' ? o.code : null }
+  return { accountKey: o.accountKey.slice(0, 8), kind: o.kind, state: o.state, at, code: typeof o.code === 'string' ? o.code : null, step: typeof o.step === 'string' ? o.step : null, reason: typeof o.reason === 'string' ? o.reason : null }
 }
 
 /**

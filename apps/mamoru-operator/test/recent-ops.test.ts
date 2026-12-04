@@ -43,8 +43,8 @@ describe('Operator.recentOps (otto/mamoru#129)', () => {
       ]),
     })
     expect(op.recentOps(10)).toEqual([
-      { accountKey: 'aaaaaaaa', kind: 'transfer', state: 'confirmed', at: at(2), code: null },
-      { accountKey: 'aaaaaaaa', kind: 'activate', state: 'failed', at: at(1), code: 'DEPOSIT_OVER_CAP' },
+      { accountKey: 'aaaaaaaa', kind: 'transfer', state: 'confirmed', at: at(2), code: null, step: null, reason: null },
+      { accountKey: 'aaaaaaaa', kind: 'activate', state: 'failed', at: at(1), code: 'DEPOSIT_OVER_CAP', step: null, reason: null },
     ])
   })
 
@@ -61,7 +61,7 @@ describe('Operator.recentOps (otto/mamoru#129)', () => {
     expect(out.map((o) => o.at)).toEqual([at(3), at(2)])
   })
 
-  test('never carries a grant, session key, signature, permissionId, calls or any field beyond the five allowed', () => {
+  test('never carries a grant, session key, signature, permissionId, calls or any field beyond the seven allowed', () => {
     const op = world({
       a: account('aaaaaaaa', [
         {
@@ -79,7 +79,20 @@ describe('Operator.recentOps (otto/mamoru#129)', () => {
       ]),
     })
     const [row] = op.recentOps(10)
-    expect(Object.keys(row!).sort()).toEqual(['accountKey', 'at', 'code', 'kind', 'state'])
+    expect(Object.keys(row!).sort()).toEqual(['accountKey', 'at', 'code', 'kind', 'reason', 'state', 'step'])
+  })
+
+  test('otto/mamoru#525: an engine row carries its step and the decision reason, never the rest of the row', () => {
+    const op = world({
+      a: account('aaaaaaaa', [
+        { opId: 'eng-1-1-op-1-rerange', kind: 'reduce', state: 'confirmed', code: 'EXEC_OK', updatedAt: at(2), step: 'rerange', cause: 'DECIDE_RANGE_ADJUST', why: 'out', pool: 'pool:USDC/cbBTC/500', tokenId: '7' },
+        { opId: 'eng-1-1-op-2-reduce', kind: 'reduce', state: 'confirmed', updatedAt: at(1), step: 'reduce', cause: 'STRATEGY_PREFERENCE_DEVIATION' },
+      ]),
+    })
+    expect(op.recentOps(10)).toEqual([
+      { accountKey: 'aaaaaaaa', kind: 'reduce', state: 'confirmed', at: at(2), code: 'EXEC_OK', step: 'rerange', reason: 'DECIDE_RANGE_ADJUST' },
+      { accountKey: 'aaaaaaaa', kind: 'reduce', state: 'confirmed', at: at(1), code: null, step: 'reduce', reason: 'STRATEGY_PREFERENCE_DEVIATION' },
+    ])
   })
 
   test('no accounts, or accounts with no ops, return an empty list', () => {
