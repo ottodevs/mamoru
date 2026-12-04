@@ -4,7 +4,10 @@ import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { recoveryHash } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
-import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register } from './helpers.ts'
+import { encodeFunctionResult } from 'viem'
+import type { SignInChallenge } from '@mamoru/domain'
+import { safeAbi } from '@mamoru/registry'
+import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, possessionProof, register } from './helpers.ts'
 
 // otto/mamoru#497: the Worker side of a recovery with the recovery file. No session: an account in scope of the /ops flag
 // guardian_recovery is named by its address; a nonce is single use and bound to it; the file's signed request text is
@@ -36,7 +39,14 @@ async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Ad
     return Response.json(a.body, { status: a.status })
   }
   const at = { t: Date.parse('2026-12-04T10:00:00Z') }
-  const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
+  // The home Safe's owners as the Worker's own RPC read answers them (sign-in after a recovery reads them).
+  const chain: { owners: Address[] | null } = { owners: null }
+  const chainFetch = async (_url: string, init: RequestInit) => {
+    const req = JSON.parse(String(init.body)) as { id: number; method: string }
+    if (!chain.owners || req.method !== 'eth_call') return new Response('down', { status: 503 })
+    return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.owners }) })
+  }
+  const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://base-rpc.test' }, operatorFetch, chainFetch })
   const res = await register(h, PASSKEY_A)
   const acc = (await res.json()) as { accountKey: string; address: Address }
   const guardian = opts.guardian === undefined ? file.address : opts.guardian
@@ -45,7 +55,7 @@ async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Ad
   if (flag !== 'off') h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('guardian_recovery', 1, 'ot', 'test', '2026-12-04T00:00:00Z', ?)`).run(flag === 'everyone' ? '*' : acc.address.toLowerCase())
   // No cookie anywhere below: whoever recovers has no session.
   const post = (path: string, body: unknown, ip = '203.0.113.7') => h.app.request(`${ORIGIN}/api/recovery${path}`, { method: 'POST', body: JSON.stringify(body), headers: { origin: ORIGIN, 'content-type': 'application/json', 'cf-connecting-ip': ip } }, h.env)
-  return { h, seen, at, answers, acc, post }
+  return { h, seen, at, answers, acc, post, chain }
 }
 
 type Challenge = { account: Address; chainIds: number[]; domain: string; nonce: string; issuedAt: string }
@@ -54,9 +64,15 @@ async function challenge(w: Awaited<ReturnType<typeof world>>): Promise<Challeng
   expect(res.status).toBe(200)
   return (await res.json()) as Challenge
 }
-async function prepareBody(c: Challenge, signer = file, over: Partial<{ newOwner: Address; domain: string }> = {}) {
+/** The new passkey's assertion over `challenge` (PASSKEY_B's key: the new passkey's coordinates are B's). */
+async function newAssertion(challenge: string, shape: Parameters<typeof possessionProof>[2] = {}) {
+  const p = await possessionProof(PASSKEY_B, { challenge, token: '' } as unknown as SignInChallenge, shape)
+  return { authenticatorData: p.authenticatorData, clientDataJSON: p.clientDataJSON, signature: p.signature }
+}
+async function prepareBody(c: Challenge, signer = file, over: Partial<{ newOwner: Address; domain: string; assertion: unknown }> = {}) {
   const message = recoveryRequestMessage({ domain: over.domain ?? c.domain, account: c.account, guardian: file.address, newOwner: over.newOwner ?? owner, chainIds: c.chainIds, nonce: c.nonce, issuedAt: c.issuedAt })
-  return { account: c.account, nonce: c.nonce, guardian: file.address, newPasskey: NEW, proof: { message, signature: await signer.signMessage({ message }) } }
+  const assertion = 'assertion' in over ? over.assertion : await newAssertion(c.nonce)
+  return { account: c.account, nonce: c.nonce, guardian: file.address, newPasskey: { ...NEW, assertion }, proof: { message, signature: await signer.signMessage({ message }) } }
 }
 
 describe('recovery with the recovery file, Worker side (#497)', () => {
@@ -81,7 +97,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const t = (await prep.json()) as { prepareId: string; recoveryHash: Hex }
     expect(t.recoveryHash).toBe(recoveryHash({ chainId: 8453, safe: getAddress(w.acc.address), newOwners: [owner], nonce: 0n }))
     expect(w.seen[0]!.path).toBe(`/api/accounts/${w.acc.accountKey}/guardian-recovery/prepare`)
-    expect(w.seen[0]!.body).toMatchObject({ guardian: file.address, newPasskey: { x: NEW.x, y: NEW.y }, nonce: c.nonce, issuedAt: c.issuedAt, domain: 'app.mamoru.lol' })
+    expect(w.seen[0]!.body).toMatchObject({ guardian: file.address, newPasskey: { x: NEW.x.toLowerCase(), y: NEW.y.toLowerCase() }, nonce: c.nonce, issuedAt: c.issuedAt, domain: 'app.mamoru.lol' })
     const sig = `0x${'11'.repeat(65)}` as Hex
     const req = await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: t.prepareId, signature: sig })
     expect(req.status).toBe(200)
@@ -167,6 +183,49 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     }
     // The new passkey is still on the spent challenge for the sign-in after the recovery.
     expect(w.h.db.raw.query('SELECT credential_id, new_owner FROM guardian_recovery_challenges WHERE nonce = ?').get(c.nonce)).toEqual({ credential_id: NEW.credentialId, new_owner: owner })
+  })
+
+  test('the new passkey must prove it signs: an assertion over this nonce by the key it names', async () => {
+    const w = await world()
+    // None, or one over another challenge.
+    for (const assertion of [undefined, await newAssertion('x'.repeat(43))]) {
+      const res = await w.post('/prepare', await prepareBody(await challenge(w), file, { assertion }))
+      expect(res.status).toBe(400)
+      expect(((await res.json()) as { code: string }).code).toBe('RECOVERY_PASSKEY_REFUSED')
+    }
+    // Signed by another key than the one named (the account's own passkey A).
+    const c = await challenge(w)
+    const a = await possessionProof(PASSKEY_A, { challenge: c.nonce, token: '' } as unknown as SignInChallenge)
+    const res = await w.post('/prepare', await prepareBody(c, file, { assertion: { authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature } }))
+    expect(res.status).toBe(400)
+    expect(w.seen).toHaveLength(0)
+  })
+
+  test('after the recovery, the new passkey signs in to the account once the home Safe is owned by its proxy; the first passkey no longer does', async () => {
+    const w = await world()
+    const c = await challenge(w)
+    expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
+    expect((await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(200)
+    const signIn = async (credentialId: string, as: typeof PASSKEY_A) => {
+      const ch = (await (await w.h.post('/api/auth/challenge', {})).json()) as SignInChallenge
+      const p = await possessionProof(as, ch)
+      return w.h.request('/api/auth/signin', { method: 'POST', body: JSON.stringify({ ...p, credentialId }), headers: { 'content-type': 'application/json', origin: ORIGIN } })
+    }
+    // Waiting (the chain still shows the old owner), or nobody answers: refused.
+    expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(401)
+    w.chain.owners = [getAddress('0x00000000000000000000000000000000000000aa')]
+    expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(401)
+    // The first passkey still signs in while the recovery is not done.
+    expect((await signIn(PASSKEY_A.credentialId, PASSKEY_A)).status).toBe(200)
+    // Done on chain: the new passkey's proxy is the one owner.
+    w.chain.owners = [owner]
+    const ok = await signIn(NEW.credentialId, PASSKEY_B)
+    expect(ok.status).toBe(200)
+    expect(((await ok.json()) as { accountKey: string }).accountKey).toBe(w.acc.accountKey)
+    // Bound: it keeps signing in without the chain, and the first passkey is refused.
+    w.chain.owners = null
+    expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(200)
+    expect((await signIn(PASSKEY_A.credentialId, PASSKEY_A)).status).toBe(401)
   })
 
   test('bounded per IP bucket, never per account (a stranger cannot lock the owner out)', async () => {

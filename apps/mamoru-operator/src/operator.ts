@@ -2324,6 +2324,22 @@ export class Operator {
     return null
   }
 
+  /**
+   * otto/mamoru#497: the account's relayed request that may be sent again: still `sending`, with no transaction recorded
+   * (the send failed before broadcast, or its hash was never known). Whoever lost the passkey can then retry with the
+   * file; the relay refuses unless the chain shows nothing waiting and the signed nonce unspent.
+   */
+  private retryableRecovery(acc: AccountState): { recoveryNonce: string; guardian: string } | null {
+    const r = acc.guardianRecovery
+    return r && r.state === 'sending' && !r.txHash && r.chainId === this.cfg.chainId ? { recoveryNonce: r.recoveryNonce, guardian: r.guardian } : null
+  }
+
+  private recoveryRetryHold(accountKey: string): (() => void) | null {
+    if (this.ownerSetHeld.has(accountKey)) return null
+    this.ownerSetHeld.add(accountKey)
+    return () => void this.ownerSetHeld.delete(accountKey)
+  }
+
   private guardianRecoveryRelay(): GuardianRecoveryRelay {
     this.recoveryRelay ??= new GuardianRecoveryRelay({
       chainId: this.cfg.chainId,
@@ -2342,17 +2358,20 @@ export class Operator {
   async prepareGuardianRecovery(ctx: AccountContext, body: RecoveryPrepareBody): Promise<RecoveryToSign> {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
-    if (acc.guardianRecovery) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
+    const retry = this.retryableRecovery(acc)
+    if (acc.guardianRecovery && !retry) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
     const gate = this.recoveryGate(acc)
     if (gate) throw new HttpError(409, gate.code, gate.message)
-    return this.guardianRecoveryRelay().prepare({ accountKey: ctx.accountKey, safe: live.safe }, body).catch((e) => this.backupRefusal(e))
+    return this.guardianRecoveryRelay().prepare({ accountKey: ctx.accountKey, safe: live.safe }, body, retry ?? undefined).catch((e) => this.backupRefusal(e))
   }
 
   /** otto/mamoru#497: POST guardian-recovery. The file's EIP-712 signature; the owner-set lock is held from the gate to the record. */
   async requestGuardianRecovery(ctx: AccountContext, body: { prepareId?: unknown; signature?: unknown }): Promise<RecoveryRequested> {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
-    const release = this.ownerSetLock(ctx.accountKey)
+    // A request still `sending` with no transaction may be sent again (the relay checks its nonce is unspent): its record
+    // holds the owner-set lock, so the retry takes the in-flight hold alone.
+    const release = this.retryableRecovery(acc) ? this.recoveryRetryHold(ctx.accountKey) : this.ownerSetLock(ctx.accountKey)
     if (!release) throw new HttpError(409, 'RECOVERY_BUSY', 'this account is being updated or a recovery already waits, try again later')
     try {
       const gate = this.recoveryGate(acc)
@@ -2417,18 +2436,14 @@ export class Operator {
             break
           case 'stale':
           case 'reverted':
+          case 'void':
             // Reported once (the mark is on the record, so a restart does not report it again); a revert can follow a stale.
             if (rec.reported !== step.kind) {
               rec.reported = step.kind
               this.store.save()
-              const why = step.kind === 'reverted' ? `its transaction ${rec.txHash} reverted` : `not seen on chain after ${RECOVERY_UNSETTLED_MS / 60_000} min${rec.txHash ? ` (tx ${rec.txHash} not mined)` : ' (no transaction hash recorded)'}`
-              logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId}: ${why}; the file's signature stays valid until the module nonce moves, so the record and the owner-set lock are kept. Released when the owner cancels a request that lands, or revokes this file as guardian (its signature can then never land)`)
+              const why = step.kind === 'void' ? `the file ${rec.guardian} is no longer a guardian there (or the module is off); it would sign again once it is` : step.kind === 'reverted' ? `its transaction ${rec.txHash} reverted` : `not seen on chain after ${RECOVERY_UNSETTLED_MS / 60_000} min${rec.txHash ? ` (tx ${rec.txHash} not mined)` : ' (no transaction hash recorded)'}`
+              logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId}: ${why}; the file's signature stays valid until the module nonce moves, so the record and the owner-set lock are kept until the module nonce moves`)
             }
-            break
-          case 'void':
-            logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId}: the file ${rec.guardian} is no longer a guardian there (or the module is off), so its signature cannot land: record dropped, lock released`)
-            delete acc.guardianRecovery
-            this.store.save()
             break
           case 'cancelled':
             console.log(`[guardian-recovery] ${tag} recovery cancelled on chain: lock released`)

@@ -73,6 +73,7 @@ export function createApp(options: AppOptions = {}) {
     c.set('settings', settings)
     c.set('now', now)
     c.set('operatorFetch', operatorFetch)
+    c.set('chainFetch', chainFetch)
     c.set('auth', new DeviceSessionAuth(c.env.DB, settings.sessionSecret, now))
     c.header('cache-control', 'no-store')
     // Single choke point: any route that resolves an account sets c.var.accountKey; this records it.

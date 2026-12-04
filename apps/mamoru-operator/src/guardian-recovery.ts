@@ -85,7 +85,7 @@ export type RecoveryRecord = {
   /** The finalize this operator sent, once it did. */
   finalizeTx?: string
   /** A request in doubt already reported to ops (kept across restarts, so the alert is sent once). */
-  reported?: 'stale' | 'reverted'
+  reported?: 'stale' | 'reverted' | 'void'
 }
 
 /** What one pass of the tick found (and did) for a relayed recovery. */
@@ -95,7 +95,7 @@ export type RecoveryStep =
   | { kind: 'unsettled' }
   /** Sending, its own transaction mined and reverted, the signed nonce still unspent: kept (anyone can resend it), reported. */
   | { kind: 'reverted' }
-  /** Sending, nothing waits, and the file is no longer a guardian (or the module is off): the signature cannot land. */
+  /** Sending, nothing waits, the file no longer a guardian (or the module off): cannot land now, could again; kept, reported. */
   | { kind: 'void' }
   /** Sending, not seen on chain for RECOVERY_UNSETTLED_MS, and no proof it cannot land: kept, reported. */
   | { kind: 'stale' }
@@ -149,7 +149,8 @@ export class GuardianRecoveryRelay {
     }
   }
 
-  async prepare(account: RecoveryAccount, body: RecoveryPrepareBody): Promise<RecoveryToSign> {
+  /** `retry`: a request of this account still `sending` with no transaction: allowed again while its signed nonce is unspent. */
+  async prepare(account: RecoveryAccount, body: RecoveryPrepareBody, retry?: { recoveryNonce: string; guardian: string }): Promise<RecoveryToSign> {
     const guardian = addressOrNull(body?.guardian)
     if (!guardian) refuse(400, 'BAD_REQUEST', 'the recovery file is not an address')
     const key = parsePasskeyKey(body?.newPasskey)
@@ -167,6 +168,7 @@ export class GuardianRecoveryRelay {
       refuse(400, 'RECOVERY_PROOF_REFUSED', e instanceof Error ? e.message : 'the request does not check out')
     }
     const r = await this.checked(account, guardian!, owner!)
+    if (retry && (r.recoveryNonce !== BigInt(retry.recoveryNonce) || !isAddressEqual(getAddress(retry.guardian), guardian!))) refuse(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
     if (!(await this.factoryReady())) refuse(409, 'RECOVERY_NOT_OFFERED_CHAIN', 'a new passkey cannot be made the owner on this network yet')
     const hash = recoveryHash({ chainId: this.deps.chainId, safe: account.safe, newOwners: [owner!.address], nonce: r.recoveryNonce, registry: this.deps.registry })
     this.sweep()
@@ -288,9 +290,9 @@ export class GuardianRecoveryRelay {
       // reorg) or the request never landed: a `waiting` record is never released on it.
       if (r.recoveryNonce > BigInt(rec.recoveryNonce)) return { kind: 'cancelled' }
       if (rec.state !== 'sending') return { kind: 'unsettled' }
-      // The file is no longer a guardian here (an owner revoked it) or the module is off: its signature can never start a
-      // request, whatever its nonce. This is the owner's exit for a request in doubt (the live passkey revokes the file,
-      // then sets a new one); re-adding this same file would make the old signature usable again.
+      // The file is no longer a guardian here (an owner revoked it) or the module is off: its signature cannot start a
+      // request now. It still can once that file is a guardian again (its nonce is unspent), so the record and the lock
+      // stay (`void`, reported); released only once the module nonce moves.
       if (!r.moduleEnabled || !r.guardians.some((g) => isAddressEqual(g, rec.guardian as Address))) return { kind: 'void' }
       // Never released while the signed nonce is unspent, even when our own transaction reverted: the file's signature is
       // public in that calldata, so anyone can still send the same request, and a recovery could then wait with no record

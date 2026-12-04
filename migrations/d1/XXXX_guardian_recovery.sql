@@ -5,7 +5,8 @@
 -- (recoveryRequestMessage: site, account, guardian, new owner, chains, nonce, issued_at). Issued with no session (the
 -- passkey is lost), single use, bound to one account, 10 minutes. The prepare that spends it writes the new passkey it
 -- named (credential id and key) and the operator's prepare id, so the request that follows names that prepare and is
--- recorded with it. Unspent rows are swept once expired; spent ones are kept (they hold the new passkey even when the
+-- recorded with it; once the home Safe's owners are exactly that passkey's proxy, the passkey signs in to the account
+-- (bound_at) and the account's first passkey no longer does. Unspent rows are swept once expired; spent ones are kept (they hold the new passkey even when the
 -- request's answer never arrived).
 CREATE TABLE IF NOT EXISTS guardian_recovery_challenges (
   nonce TEXT PRIMARY KEY CHECK (length(nonce) = 43),
@@ -18,7 +19,8 @@ CREATE TABLE IF NOT EXISTS guardian_recovery_challenges (
   credential_id TEXT,                  -- the new passkey's WebAuthn credential id (base64url)
   passkey_x TEXT,
   passkey_y TEXT,
-  prepare_id TEXT                      -- the operator's prepare answered for it: the request must name it
+  prepare_id TEXT,                     -- the operator's prepare answered for it: the request must name it
+  bound_at TEXT                        -- set when the new passkey first signs in after the home Safe shows it as the one owner
 );
 CREATE INDEX IF NOT EXISTS guardian_recovery_challenges_account ON guardian_recovery_challenges(account_key, expires_at);
 CREATE INDEX IF NOT EXISTS guardian_recovery_challenges_unspent ON guardian_recovery_challenges(expires_at) WHERE used_at IS NULL;
