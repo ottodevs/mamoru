@@ -463,26 +463,63 @@ describe('review round 1 (otto/mamoru#269)', () => {
   })
 })
 
-describe('home leg staleness follows the funding cache (otto/mamoru#521)', () => {
-  const look = (s: ReturnType<typeof setup>, okAt: number) =>
-    (s.op as unknown as { depositLooks: Map<string, { at: number; safe?: string; okAt?: number; arriving: unknown[]; moved: Set<string> }> }).depositLooks.set(ctx.accountKey, { at: okAt, safe: ctx.address.toLowerCase(), okAt, arriving: [], moved: new Set() })
+describe('a zero is current only from a full Safe read inside the window (otto/mamoru#521)', () => {
+  type Op = { depositLooks: Map<string, { at: number; safe?: string; okAt?: number; arriving: unknown[]; moved: Set<string> }>; homeReadAt: WeakMap<object, number>; cfg: { rpcBudget?: { over: (now?: number) => boolean } }; remoteLegs: (...a: unknown[]) => Promise<unknown>; readOf: () => Promise<SafeRead> }
+  const op = (s: ReturnType<typeof setup>) => s.op as unknown as Op
+  const look = (s: ReturnType<typeof setup>) => op(s).depositLooks.set(ctx.accountKey, { at: Date.now(), safe: ctx.address.toLowerCase(), okAt: Date.now(), arriving: [], moved: new Set() })
+  const zeroRead = (s: ReturnType<typeof setup>, ageMs: number) => {
+    s.home.read = readOf(baseRegistry, 1_020n, {})
+    op(s).homeReadAt.set(s.home.read, Date.now() - ageMs)
+  }
 
-  test('a 30 s old read served while the deposit look is current is not stale', async () => {
+  test('a fresh zero read is current', async () => {
     const s = setup()
-    s.home.read = readOf(baseRegistry, 1_020n, BASE_AFTER)
-    ;(s.op as unknown as { homeReadAt: WeakMap<object, number> }).homeReadAt.set(s.home.read, Date.now() - 30_000)
-    look(s, Date.now())
-    const f = await s.fund()
-    expect(baseLeg(f.money!).read.stale).toBe(false)
+    zeroRead(s, 1_000)
+    expect(baseLeg((await s.fund()).money!).read.stale).toBe(false)
   })
 
-  test('the same read without a current deposit look, or past the 60 s the cache keeps it, is stale', async () => {
+  test('1: the RPC budget brake never stretches a cached zero: 50 s old under the brake is stale', async () => {
     const s = setup()
-    s.home.read = readOf(baseRegistry, 1_020n, BASE_AFTER)
-    ;(s.op as unknown as { homeReadAt: WeakMap<object, number> }).homeReadAt.set(s.home.read, Date.now() - 30_000)
+    zeroRead(s, 50_000)
+    op(s).cfg.rpcBudget = { over: () => true }
     expect(baseLeg((await s.fund()).money!).read.stale).toBe(true)
-    ;(s.op as unknown as { homeReadAt: WeakMap<object, number> }).homeReadAt.set(s.home.read, Date.now() - 61_000)
-    look(s, Date.now())
+  })
+
+  test('2: a current USDC-only deposit scan does not make a 30 s old zero current', async () => {
+    const s = setup()
+    zeroRead(s, 30_000)
+    look(s)
+    expect(baseLeg((await s.fund()).money!).read.stale).toBe(true)
+  })
+
+  test('2: funding re-reads an empty-looking Safe past 15 s even while the deposit scan is current', async () => {
+    const s = setup()
+    let reads = 0
+    op(s).readOf = async () => {
+      reads++
+      const r = readOf(baseRegistry, 1_020n + BigInt(reads), {})
+      op(s).homeReadAt.set(r, Date.now())
+      return r
+    }
+    const cached = (Operator.prototype as unknown as { readSafeCached: (acc: AccountState, safe: string, fresh: boolean) => Promise<SafeRead> }).readSafeCached
+    const acc = s.op.account(ctx).acc
+    await cached.call(s.op, acc, ctx.address, false)
+    expect(reads).toBe(1)
+    // The cached read is 20 s old; the scan reached the head just now.
+    for (const slot of (s.op as unknown as { fundingCache: { slots: Map<string, { entry?: { at: number } }> } }).fundingCache.slots.values()) if (slot.entry) slot.entry.at -= 20_000
+    look(s)
+    await cached.call(s.op, acc, ctx.address, false)
+    expect(reads).toBe(2)
+  })
+
+  test('3: a scan that turns current while the answer is assembled does not make the read it holds current', async () => {
+    const s = setup()
+    zeroRead(s, 30_000)
+    const legs = op(s).remoteLegs.bind(s.op)
+    op(s).remoteLegs = async (...a: unknown[]) => {
+      look(s)
+      return legs(...a)
+    }
     expect(baseLeg((await s.fund()).money!).read.stale).toBe(true)
   })
 })
