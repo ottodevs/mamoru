@@ -35,11 +35,11 @@ const record: RecoveryRecord = { chainId: 8453, safe: ctx.address, guardian: fil
 type Request = { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: Address[] }
 const none: Request = { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
 
-function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean; provisioned?: unknown[]; landsAfter?: number } = {}) {
+function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean; provisioned?: unknown[]; landsAfter?: number; noCode?: boolean } = {}) {
   const sent: unknown[] = []
   let receipts = 0
   const client = {
-    getCode: async () => '0x6080',
+    getCode: async () => (o.noCode ? undefined : '0x6080'),
     getBlock: async () => ({ timestamp: o.now ?? 1_000n }),
     getBlockNumber: async () => 12n,
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
@@ -410,6 +410,18 @@ describe('the relay after the broadcast (#497)', () => {
     expect(await code(race.op.releaseGuardianRecovery(ctx.accountKey, 'looks stuck to me', false))).toBe('RECOVERY_IN_FLIGHT')
     expect(race.acc.guardianRecovery).toMatchObject({ state: 'sending', txHash: tx })
     expect(race.op.ownerSetLock(ctx.accountKey)).toBeNull()
+    // Landed, and the module read is behind (the signed nonce unspent there) or shows no Safe: refused either way.
+    const behind = world({ landsAfter: 1, moduleNonce: 0n })
+    behind.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: tx }
+    expect(await code(behind.op.releaseGuardianRecovery(ctx.accountKey, 'looks stuck to me', false))).toBe('RECOVERY_IN_FLIGHT')
+    const noSafe = world({ noCode: true })
+    noSafe.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: tx }
+    expect(await code(noSafe.op.releaseGuardianRecovery(ctx.accountKey, 'looks stuck to me', false))).toBe('RECOVERY_IN_FLIGHT')
+    expect(noSafe.acc.guardianRecovery?.state).toBe('sending')
+    // Landed and the read shows the nonce spent with nothing waiting (landed, then cancelled): released.
+    const spent = world({ landsAfter: 1, moduleNonce: 1n })
+    spent.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: tx }
+    expect(await spent.op.releaseGuardianRecovery(ctx.accountKey, 'landed and cancelled, checked', false)).toEqual({ released: ['sending'], kept: null })
     // Never landed (no receipt at either look, pending nowhere): released.
     const gone = world()
     gone.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: tx }

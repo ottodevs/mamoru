@@ -2476,11 +2476,14 @@ export class Operator {
       const r = await relay.read(getAddress(rec.safe) as Address)
       if (r.kind === 'unread') throw new HttpError(503, 'RECOVERY_READ_UNAVAILABLE', 'the Safe could not be read: nothing released')
       if (r.kind === 'safe' && r.request) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery waits on chain: only an owner cancel ends it')
+      // A request record whose Safe reads as not deployed is a read that cannot be trusted here: refused.
+      if (r.kind === 'none' && rec.state === 'sending') throw new HttpError(409, 'RECOVERY_IN_FLIGHT', 'the Safe reads as not deployed: nothing released, look again')
       // And the transaction again: one that landed (a successful receipt) while the module read does not show it yet (the
       // signed nonce unspent there) is in flight, whatever the order the two reads were answered in.
       if (inFlight) {
         const landed = await relay.txLanded(rec.txHash as Hex).catch(() => null)
-        if (landed === null || (landed && r.kind === 'safe' && r.recoveryNonce <= BigInt(rec.recoveryNonce))) throw new HttpError(409, 'RECOVERY_IN_FLIGHT', 'its transaction landed or could not be read: nothing released, look again')
+        // Released only when the module read positively shows the signed nonce spent; any other read (behind, no Safe) refuses.
+        if (landed === null || (landed && !(r.kind === 'safe' && r.recoveryNonce > BigInt(rec.recoveryNonce)))) throw new HttpError(409, 'RECOVERY_IN_FLIGHT', 'its transaction landed or could not be read: nothing released, look again')
       }
       // The record must be the one read: same object, state and transaction.
       const now = acc.guardianRecovery ?? acc.guardianRecoveryDone
