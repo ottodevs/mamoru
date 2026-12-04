@@ -417,9 +417,12 @@ describe('provenance', () => {
     expect(j.logsIn([NPM], 100n, 200n, true)).toHaveLength(1)
     expect(j.logsIn([NPM], 100n, 200n)).toHaveLength(2)
     // Read by the tail itself later: it becomes live; an archive read again never lowers it.
-    j.commit({ cursor: { n: 300n, hash: c.hash(300n) }, logs: [b!] })
-    j.commit({ cursor: { n: 300n, hash: c.hash(300n) }, archived: [a!, b!] })
-    expect(j.logsIn([NPM], 100n, 200n, true)).toHaveLength(2)
+    j.commit({ cursor: { n: 300n, hash: c.hash(300n) }, logs: [{ ...b!, blockTimestamp: '0x10' }] })
+    j.commit({ cursor: { n: 300n, hash: c.hash(300n) }, archived: [a!, { ...b!, blockTimestamp: '0x99' }] })
+    const live = j.logsIn([NPM], 100n, 200n, true)
+    expect(live).toHaveLength(2)
+    // The tail's own copy is what is kept and served, never the archive's.
+    expect(live[1]!.blockTimestamp).toBe('0x10')
     j.close()
   })
 })
