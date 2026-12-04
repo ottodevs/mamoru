@@ -2415,9 +2415,15 @@ export class Operator {
             this.store.save()
             logErr('[alert]', `recovery finalized on ${tag} chain ${rec.chainId}: the new passkey ${rec.owner} is the owner${step.txHash ? ` (tx ${step.txHash})` : ' (finalized by someone else)'}; the account stays locked until it is bound to it`)
             break
+          case 'stale':
+            if (!this.recoveryForeignSeen.has(`${acc.accountKey}:stale:${rec.requestedAt}`)) {
+              this.recoveryForeignSeen.add(`${acc.accountKey}:stale:${rec.requestedAt}`)
+              logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId} not seen on chain after ${RECOVERY_UNSETTLED_MS / 60_000} min${rec.txHash ? ` (tx ${rec.txHash} not mined)` : ' (no transaction hash recorded)'}: kept with the owner-set lock; look at it`)
+            }
+            break
           case 'cancelled':
           case 'dropped':
-            if (step.kind === 'dropped') logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId} never landed (${RECOVERY_UNSETTLED_MS / 60_000} min, transaction unknown to the node): record dropped, lock released`)
+            if (step.kind === 'dropped') logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId} reverted on chain (tx ${rec.txHash}): record dropped, lock released`)
             else console.log(`[guardian-recovery] ${tag} recovery cancelled on chain: lock released`)
             delete acc.guardianRecovery
             this.store.save()

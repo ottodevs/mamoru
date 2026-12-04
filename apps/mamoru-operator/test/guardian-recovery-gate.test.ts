@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { getAddress, pad, toHex, zeroAddress, type PublicClient } from 'viem'
+import { getAddress, pad, toHex, TransactionReceiptNotFoundError, zeroAddress, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
@@ -35,14 +35,15 @@ const record: RecoveryRecord = { chainId: 8453, safe: ctx.address, guardian: fil
 type Request = { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: Address[] }
 const none: Request = { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
 
-function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; pendingTx?: boolean } = {}) {
+function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down' } = {}) {
   const sent: unknown[] = []
   const client = {
     getCode: async () => '0x6080',
     getBlock: async () => ({ timestamp: o.now ?? 1_000n }),
-    getTransaction: async () => {
-      if (o.pendingTx) return { hash: '0x01' }
-      throw new Error('Transaction not found')
+    getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
+      if (o.receipt === 'reverted') return { status: 'reverted' }
+      if (o.receipt === 'rpc-down') throw new Error('HTTP 429')
+      throw new TransactionReceiptNotFoundError({ hash })
     },
     call: async () => ({ data: '0x' }),
     readContract: async ({ functionName }: { functionName: string }) => {
@@ -184,16 +185,24 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     await pending.op.tickGuardianRecoveries()
     expect(pending.acc.guardianRecovery?.state).toBe('sending')
     expect(pending.op.ownerSetLock(ctx.accountKey)).toBeNull()
-    // Never landed (module nonce unmoved for 30 min): dropped.
-    const old = world()
-    old.acc.guardianRecovery = { ...sending, requestedAt: new Date(Date.now() - 31 * 60_000).toISOString() }
-    await old.op.tickGuardianRecoveries()
-    expect(old.acc.guardianRecovery).toBeUndefined()
-    // Old, but its transaction is still pending at the node: kept.
-    const stuck = world({ pendingTx: true })
-    stuck.acc.guardianRecovery = { ...sending, txHash: `0x${'ee'.repeat(32)}`, requestedAt: new Date(Date.now() - 31 * 60_000).toISOString() }
-    await stuck.op.tickGuardianRecoveries()
-    expect(stuck.acc.guardianRecovery?.state).toBe('sending')
+    const old = { ...sending, txHash: `0x${'ee'.repeat(32)}`, requestedAt: new Date(Date.now() - 31 * 60_000).toISOString() }
+    // Old, its transaction not mined (pending somewhere, or unknown to this node), or no hash: kept and reported, never dropped.
+    for (const rec of [old, { ...old, txHash: undefined }]) {
+      const w = world()
+      w.acc.guardianRecovery = { ...rec }
+      await w.op.tickGuardianRecoveries()
+      expect(w.acc.guardianRecovery?.state).toBe('sending')
+    }
+    // A failed read settles nothing.
+    const down = world({ receipt: 'rpc-down' })
+    down.acc.guardianRecovery = { ...old }
+    await down.op.tickGuardianRecoveries()
+    expect(down.acc.guardianRecovery?.state).toBe('sending')
+    // Its own transaction mined and reverted: it can never land, dropped.
+    const reverted = world({ receipt: 'reverted' })
+    reverted.acc.guardianRecovery = { ...old }
+    await reverted.op.tickGuardianRecoveries()
+    expect(reverted.acc.guardianRecovery).toBeUndefined()
     // A waiting record read from a node behind its request (nothing waits, module nonce unmoved): never released.
     const behind = world()
     behind.acc.guardianRecovery = { ...record }

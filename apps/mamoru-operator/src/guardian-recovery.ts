@@ -12,7 +12,7 @@
 // decides every step: a cancelled request (any owner may cancel during the wait) ends the record; a request for other
 // owners is never finalized here.
 import { randomBytes } from 'node:crypto'
-import { getAddress, isAddressEqual, keccak256, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
+import { getAddress, isAddressEqual, keccak256, toHex, TransactionReceiptNotFoundError, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import type { Address } from '@mamoru/domain'
 import type { Registry } from '@mamoru/registry'
 import { readGuardian, recoveryHash, type GuardianClient, type GuardianRead } from '@mamoru/account/guardian'
@@ -57,7 +57,7 @@ export type RecoveryToSign = {
   expiresAt: string
 }
 
-/** How long a request whose send outcome is unknown may stay unseen on chain before it is taken as never landed. */
+/** How long a request whose send outcome is unknown may stay unseen on chain before it is reported for a person to look at. */
 export const RECOVERY_UNSETTLED_MS = 30 * 60_000
 
 /**
@@ -91,8 +91,10 @@ export type RecoveryStep =
   | { kind: 'unread' }
   /** Still sending: not on chain yet, not old enough to drop. */
   | { kind: 'unsettled' }
-  /** Sending, never seen on chain, the module's nonce unmoved for RECOVERY_UNSETTLED_MS and its transaction unknown to the node: it never landed. */
+  /** Sending, and its own transaction mined and reverted: it can never land. */
   | { kind: 'dropped' }
+  /** Sending, not seen on chain for RECOVERY_UNSETTLED_MS, and no proof it cannot land: kept, reported. */
+  | { kind: 'stale' }
   | { kind: 'wait'; executeAfter: bigint }
   /** The owners are exactly [new passkey]; `txHash` when this pass finalized. */
   | { kind: 'done'; txHash?: Hex }
@@ -236,11 +238,18 @@ export class GuardianRecoveryRelay {
       console.error(`[guardian-recovery] ${account.accountKey.slice(0, 8)} request send:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
     }
     if (sent) record.txHash = sent.hash
-    const after = safeOf(await this.read(account.safe))
+    // Anything that fails from here on is "unknown", never "nothing was sent".
+    const after = safeOf(await this.read(account.safe).catch(() => ({ kind: 'unread', error: 'read failed' }) as GuardianRead))
     if (!after || !isRequestFor(after.request, held.owner.address)) refuse(503, 'RECOVERY_UNSETTLED', 'whether the recovery started could not be confirmed yet: do not start another one, check again in a few minutes')
     record.state = 'waiting'
     record.executeAfter = after!.request!.executeAfter.toString()
-    persist(record)
+    try {
+      persist(record)
+    } catch (e) {
+      // The request is on chain; the `sending` record already on disk holds the lock and the tick settles it.
+      console.error(`[guardian-recovery] ${account.accountKey.slice(0, 8)} record not updated after the send:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
+      refuse(503, 'RECOVERY_UNSETTLED', 'the recovery started but could not be recorded yet: do not start another one, check again in a few minutes')
+    }
     return { state: 'requested', chainId: this.deps.chainId, safe: account.safe, newOwner: held.owner.address, executeAfter: record.executeAfter, ...(sent ? { txHash: sent.hash } : {}), record }
   }
 
@@ -268,16 +277,19 @@ export class GuardianRecoveryRelay {
       // reorg) or the request never landed: a `waiting` record is never released on it.
       if (r.recoveryNonce > BigInt(rec.recoveryNonce)) return { kind: 'cancelled' }
       if (rec.state !== 'sending') return { kind: 'unsettled' }
-      if (this.now() - Date.parse(rec.requestedAt) <= RECOVERY_UNSETTLED_MS) return { kind: 'unsettled' }
-      // Old enough, and the transaction (when its hash is known) is neither mined nor pending anywhere we can see.
+      // Released only on proof that it can never land: its own transaction mined and reverted. A pending or unknown
+      // transaction (one node's view, a lost hash) keeps the record and the lock; past RECOVERY_UNSETTLED_MS it is
+      // reported (`stale`) for a person to look at. A read that fails throws: the tick retries.
       if (rec.txHash) {
+        let receipt: TransactionReceipt | null = null
         try {
-          if (await this.deps.client.getTransaction({ hash: rec.txHash as Hex })) return { kind: 'unsettled' }
-        } catch {
-          // Not found: viem throws TransactionNotFoundError.
+          receipt = await this.deps.client.getTransactionReceipt({ hash: rec.txHash as Hex })
+        } catch (e) {
+          if (!(e instanceof TransactionReceiptNotFoundError)) throw e
         }
+        if (receipt?.status === 'reverted') return { kind: 'dropped' }
       }
-      return { kind: 'dropped' }
+      return this.now() - Date.parse(rec.requestedAt) > RECOVERY_UNSETTLED_MS ? { kind: 'stale' } : { kind: 'unsettled' }
     }
     if (plan.kind === 'foreign') return plan
     if (plan.kind === 'wait') return { kind: 'wait', executeAfter: plan.executeAfter }
