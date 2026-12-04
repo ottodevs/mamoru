@@ -729,13 +729,15 @@ const hhmm = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour
 
 /** The token of a pool that is not USDC ("cbBTC" for USDC/cbBTC); the pair when both or neither are. */
 function marketOf(pool: string | null | undefined): string {
+  if (!pool) return 'its market'
   const t = poolTokens(pool ?? undefined).filter((x) => x !== 'USDC')
   return t.length === 1 ? t[0]! : pairOf(pool ?? undefined)
 }
 
 /** One waiting entry as a sentence, by its reason code (otto/mamoru#128, #549: every code the engine sends). */
 function waitSentence(code: string, amount: string, pool: string | null): string {
-  const pair = pairOf(pool ?? undefined)
+  // A wait without a pool names none: the default pair would name the wrong one.
+  const pair = pool ? pairOf(pool) : 'the pool'
   switch (code) {
     case 'DECIDE_WAIT_DEPTH':
     case 'REMOTE_DEPTH_BELOW_BUDGET':
@@ -791,12 +793,14 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   const checkAt = next ? homeCopy.nextCheck(next) : f.engine.reviewedAt ? ` Checked at ${hhmm(f.engine.reviewedAt)}.` : ''
   // otto/mamoru#128, #549: money held back on purpose says why, so a still account never looks stopped.
   const waits = (f.engine.waiting ?? []).filter((w) => BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
-  if (waits.length) {
-    const sum = usd(waits.reduce((s, w) => s + BigInt(w.amountUsdc), 0n))
-    const pooled = waits.filter((w) => w.code === 'DECIDE_WAIT_DEPTH' || w.code === 'DECIDE_ENTRY_PAUSED_FALL')
-    if (waits.length > 1 && pooled.length === waits.length) {
-      const codes = new Set(pooled.map((w) => w.code))
-      const why = codes.size > 1 ? homeCopy.whyBoth : codes.has('DECIDE_WAIT_DEPTH') ? homeCopy.whyDepth : homeCopy.whyFall
+  const waitSum = waits.reduce((a, w) => a + BigInt(w.amountUsdc), 0n)
+  // A reason covers what it names: idle money beyond it by a vault floor or more is said as waiting, with the whole sum.
+  if (waits.length && idle - waitSum < SWEEP_DUST_USDC) {
+    const sum = usd(waitSum)
+    const kind = (code: string) => (code === 'DECIDE_WAIT_DEPTH' || code === 'REMOTE_DEPTH_BELOW_BUDGET' ? 'depth' : code === 'DECIDE_ENTRY_PAUSED_FALL' ? 'fall' : null)
+    if (waits.length > 1 && waits.every((w) => kind(w.code) !== null)) {
+      const kinds = new Set(waits.map((w) => kind(w.code)))
+      const why = kinds.size > 1 ? homeCopy.whyBoth : kinds.has('depth') ? homeCopy.whyDepth : homeCopy.whyFall
       return { line: homeCopy.waitMany(sum, waits.length, why) + checkAt, tier: 'waiting' }
     }
     // Several reasons: the largest amount names it, the sum is what waits.
@@ -806,7 +810,7 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   // otto/mamoru#549: idle money with no reason from the engine (what a range move left out of its new range, a block the
   // engine does not report) still waits, and says so. Under the vault floor it is dust the savings sweep takes with the
   // next harvests (Ot, 4 Dec: everything placed but the gas reserve), so it is not named as waiting.
-  if (idle >= SWEEP_DUST_USDC) {
+  if (idle >= SWEEP_DUST_USDC || (waits.length && idle >= MIN_ENTRY_USDC)) {
     const tryAt = next ? homeCopy.nextTry(next) : checkAt
     const line = rejoin ? homeCopy.rejoin(usd(idle), pairOf(rejoin)) : homeCopy.waitIdle(usd(idle))
     return { line: line + tryAt, tier: 'waiting' }
@@ -819,6 +823,10 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
     const code = holdsApply(out as { chainId?: number }, BASE_SLEEVE.chainId) ? f.engine.rangeHolds?.find((h) => h.tokenId === out.tokenId)?.code : undefined
     return { line: homeCopy.heldLine(pairOf(out.pool, out.amounts), code && RANGE_HOLD_COPY_CODES.has(code) ? code : undefined) + checkAt, tier: 'waiting' }
   }
+  // Nothing placed is no cruise: the panel says so on its own (nothingPlaced). A token idle without a price is money the
+  // line cannot size: the frame names it, the dot does not turn green.
+  if (f.positions.length === 0) return null
+  if (f.idle?.some((t) => t.token !== 'USDC' && BigInt(t.amount) > 0n && BigInt(t.valueUsdc) === 0n)) return null
   return { line: next ? homeCopy.allWorking(next) : homeCopy.allWorkingNow, tier: 'working' }
 }
 

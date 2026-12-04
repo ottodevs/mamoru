@@ -100,12 +100,14 @@ export function activePlan(ops: readonly OpView[], f: Pick<FundingView, 'progres
 }
 
 /**
- * otto/mamoru#549: the pool of the newest range move of the last MOVE_WINDOW_MS, settled or not; null when none. Money
+ * otto/mamoru#549: the pool of the newest range move of the last MOVE_WINDOW_MS, settled or not, when no other op came
+ * after it; null otherwise. Money
  * left idle after such a move is money that did not fit its new range, so the status line says it waits to rejoin it.
  */
 export function recentMovePool(ops: readonly OpView[], now: number = Date.now()): string | null {
+  // Newest first: an op after the move (a deposit, an entry, a harvest) means idle money is no longer only its left-over.
   for (const e of historyEntries(liveOps(ops), now)) {
-    if (e.type !== 'move') continue
+    if (e.type !== 'move') return null
     if (now - Date.parse(e.move.updatedAt) > MOVE_WINDOW_MS) return null
     return e.move.pool ?? null
   }

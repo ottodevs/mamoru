@@ -83,5 +83,10 @@ describe('recentMovePool', () => {
     expect(recentMovePool(v23PlanOps('running', NOW), NOW)).toBe(done)
     expect(recentMovePool(v23PlanOps('done', NOW), NOW + 7 * 60 * 60 * 1000)).toBeNull()
     expect(recentMovePool([], NOW)).toBeNull()
+    // An op after the move (here a deposit): idle money is no longer only the move's left-over.
+    const ops = v23PlanOps('done', NOW)
+    const last = ops.reduce((m, o) => (o.updatedAt > m.updatedAt ? o : m))
+    const later = { ...last, opId: 'dep-later', kind: 'deposit', state: 'confirmed', step: undefined, pool: undefined, updatedAt: new Date(Date.parse(last.updatedAt) + 60_000).toISOString(), block: last.block !== undefined ? last.block + 10 : undefined } as unknown as OpView
+    expect(recentMovePool([...ops, later], NOW + 120_000)).toBeNull()
   })
 })
