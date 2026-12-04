@@ -113,7 +113,7 @@ describe.skipIf(!RUN)('guardian on a V4 remote and a design-C remote, Monad fork
   const presign = (r: V4Remote): { tx: SafeTx; signature: Hex } => {
     const step = planV4RemoteGuardian(r, [SIGNER], { kind: 'none' }, file.address, reg)
     if (step.kind !== 'presign') throw new Error(`expected presign, got ${step.kind}`)
-    expect(step.safeTxHash).toBe(v4RemoteGuardianHash(r, step.tx))
+    expect(step.safeTxHash).toBe(v4RemoteGuardianHash(r, [SIGNER], file.address, reg))
     return { tx: step.tx, signature: signSafeTxWithPasskey(passkey, r.address, chainId, step.tx) }
   }
   const canonical = async (r: V4Remote, home: Address) => {
@@ -136,7 +136,7 @@ describe.skipIf(!RUN)('guardian on a V4 remote and a design-C remote, Monad fork
       const r = remoteOf(home)
       expect(await f.pc.getCode({ address: r.address })).toBeUndefined()
       const { tx, signature } = presign(r)
-      const call = v4RemoteGuardianDeploy(r, tx, signature, reg)
+      const call = v4RemoteGuardianDeploy(r, [SIGNER], file.address, signature, reg)
       expect(isV4RemoteGuardianCall(call, r, [SIGNER], file.address, reg)).toBe(true)
       const receipt = await send(call.to, call.data)
       expect(receipt.status).toBe('success')
@@ -144,7 +144,7 @@ describe.skipIf(!RUN)('guardian on a V4 remote and a design-C remote, Monad fork
       const g = safeOf(await read(r.address))
       expect(g).toMatchObject({ owners: [SIGNER], threshold: 1n, nonce: 1n, moduleEnabled: true, guardians: [file.address], guardianThreshold: 1n, request: null })
       expect(guardianMethods(g)).toEqual({ signing: 1, recovery: 1, ok: true })
-      expect(remoteHoldsGuardian(g, r, file.address, reg)).toBe(true)
+      expect(remoteHoldsGuardian(g, r, [SIGNER], file.address, reg)).toBe(true)
       expect(planV4RemoteGuardian(r, [SIGNER], g, file.address, reg).kind).toBe('present')
       await canonical(r, home)
       // The file starts a recovery on the remote (the relayer pays); the operator's rule reads it as not held; the passkey cancels.
@@ -152,10 +152,10 @@ describe.skipIf(!RUN)('guardian on a V4 remote and a design-C remote, Monad fork
       const p = { chainId, safe: r.address, newOwners: [owner.address], nonce: g.recoveryNonce, registry: reg }
       const req = recoveryRequestCall({ ...p, guardian: file.address, signature: await signRecoveryRequest(file, p), guardians: g.guardians })
       expect((await send(req.to, req.data)).status).toBe('success')
-      expect(remoteHoldsGuardian(await read(r.address), r, file.address, reg)).toBe(false)
+      expect(remoteHoldsGuardian(await read(r.address), r, [SIGNER], file.address, reg)).toBe(false)
       const cancel = cancelRecoveryTx(await nonceOf(r.address), reg)
       expect((await send(r.address, execTransactionData(cancel, signSafeTxWithPasskey(passkey, r.address, chainId, cancel)))).status).toBe('success')
-      expect(remoteHoldsGuardian(await read(r.address), r, file.address, reg)).toBe(true)
+      expect(remoteHoldsGuardian(await read(r.address), r, [SIGNER], file.address, reg)).toBe(true)
     },
     LONG,
   )
@@ -166,8 +166,10 @@ describe.skipIf(!RUN)('guardian on a V4 remote and a design-C remote, Monad fork
       const r = remoteOf(getAddress('0x0000000000000000000000000000000000508A02'))
       const { tx } = presign(r)
       const other = new SoftwarePasskey(PASSKEY_SCALARS.a2)
-      const call = v4RemoteGuardianDeploy(r, tx, signSafeTxWithPasskey(other, r.address, chainId, tx), reg)
+      const call = v4RemoteGuardianDeploy(r, [SIGNER], file.address, signSafeTxWithPasskey(other, r.address, chainId, tx), reg)
       await expect(f.pc.call({ account: f.relayer, to: call.to, data: call.data, gas: 6_000_000n })).rejects.toThrow()
+      // Sent for real (explicit gas, so it is mined): reverted, and the remote still has no code.
+      expect((await send(call.to, call.data)).status).toBe('reverted')
       expect(await f.pc.getCode({ address: r.address })).toBeUndefined()
     },
     LONG,
@@ -182,17 +184,17 @@ describe.skipIf(!RUN)('guardian on a V4 remote and a design-C remote, Monad fork
       expect((await send(r.createCall.to, r.createCall.data)).status).toBe('success')
       const bare = safeOf(await read(r.address))
       expect(bare).toMatchObject({ nonce: 0n, moduleEnabled: false, guardians: [] })
-      expect(remoteHoldsGuardian(bare, r, file.address, reg)).toBe(false)
+      expect(remoteHoldsGuardian(bare, r, [SIGNER], file.address, reg)).toBe(false)
       // The plan for the deployed remote is the very transaction that was presigned.
       const step = planV4RemoteGuardian(r, [SIGNER], bare, file.address, reg)
       expect(step).toMatchObject({ kind: 'setup', tx })
       // The deploy-and-add call now fails (already deployed); the exec alone does not.
-      const both = v4RemoteGuardianDeploy(r, tx, signature, reg)
+      const both = v4RemoteGuardianDeploy(r, [SIGNER], file.address, signature, reg)
       await expect(f.pc.call({ account: f.relayer, to: both.to, data: both.data, gas: 6_000_000n })).rejects.toThrow()
-      const exec = v4RemoteGuardianExec(r, tx, signature)
+      const exec = v4RemoteGuardianExec(r, [SIGNER], file.address, signature, reg)
       expect(isV4RemoteGuardianCall(exec, r, [SIGNER], file.address, reg)).toBe(true)
       expect((await send(exec.to, exec.data)).status).toBe('success')
-      expect(remoteHoldsGuardian(await read(r.address), r, file.address, reg)).toBe(true)
+      expect(remoteHoldsGuardian(await read(r.address), r, [SIGNER], file.address, reg)).toBe(true)
       await canonical(r, home)
     },
     LONG,
@@ -207,13 +209,13 @@ describe.skipIf(!RUN)('guardian on a V4 remote and a design-C remote, Monad fork
       await f.pc.request({ method: 'anvil_setBalance', params: [r.address, '0x100'] } as never)
       const out: SafeTx = { to: f.relayer, value: 1n, data: '0x', operation: 0, nonce: 0n }
       expect((await send(r.address, execTransactionData(out, signSafeTxWithPasskey(passkey, r.address, chainId, out)))).status).toBe('success')
-      const stale = v4RemoteGuardianExec(r, tx, signature)
+      const stale = v4RemoteGuardianExec(r, [SIGNER], file.address, signature, reg)
       await expect(f.pc.call({ account: f.relayer, to: stale.to, data: stale.data })).rejects.toThrow()
       const step = planV4RemoteGuardian(r, [SIGNER], safeOf(await read(r.address)), file.address, reg)
       if (step.kind !== 'setup') throw new Error(`expected setup, got ${step.kind}`)
       expect(step.tx.nonce).toBe(1n)
       expect((await send(r.address, execTransactionData(step.tx, signSafeTxWithPasskey(passkey, r.address, chainId, step.tx)))).status).toBe('success')
-      expect(remoteHoldsGuardian(await read(r.address), r, file.address, reg)).toBe(true)
+      expect(remoteHoldsGuardian(await read(r.address), r, [SIGNER], file.address, reg)).toBe(true)
     },
     LONG,
   )
