@@ -35,6 +35,8 @@ export type SessionView = {
   depositFirst?: boolean
   /** otto/mamoru#475: the /ops flag user_report covers this account: Portfolio shows REPORT and GET .../report answers. Absent = off. */
   userReport?: boolean
+  /** otto/mamoru#544: the /ops flag kitchen_sink covers this account: /kitchen (the component catalogue, fixture data) opens. Absent = off. */
+  kitchenSink?: boolean
   /** otto/mamoru#516: the /ops flag stopped_in_signature_band covers this account: a stopped account shows in the signature band with its restart. Absent = off. */
   stoppedInBand?: boolean
   /**

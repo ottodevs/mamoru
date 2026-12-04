@@ -1,4 +1,7 @@
-import { useEffect, useState } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { useEffect, useMemo, useState } from 'react'
+import { ApiContext } from '../api/client.ts'
+import { fixtureClient } from '../fixtures/client.ts'
 import { AreaChart, CATS, DayChart, Donut, EMERALD } from '../components/charts.tsx'
 import { Chevron, Fig, Fold, LiveSync, Spark, TweenPct, TweenUsd } from '../components/motion.tsx'
 import { showToast } from '../components/toast.tsx'
@@ -9,8 +12,8 @@ import { KitchenComponents } from './kitchen-components.tsx'
 import { Section, Spec, States } from './kitchen-kit.tsx'
 
 // otto/mamoru#544: the kitchen sink. Every component of src/web/components (and the exported pieces of routes/) as the
-// app renders it, with its variants and states, on one page, mounted at /dev/kitchen only with VITE_FIXTURES=1 (the router
-// leaves the route out otherwise, so the chunk is never emitted in a build). Nothing here is a copy: the real components,
+// app renders it, with its variants and states, on one page, mounted at /dev/kitchen with VITE_FIXTURES=1 and at /kitchen behind the /ops flag kitchen_sink (lazy chunk, fetched only
+// when the flag covers the session). Nothing here is a copy: the real components,
 // the real stylesheet, the fixture client. A component that throws is shown as an error tile, never takes the page down.
 // `docs/design/component-audit.md` is the written audit of what this page shows.
 
@@ -311,15 +314,33 @@ function Basics() {
   )
 }
 
+/**
+ * The page with its own fixture API and query cache: whoever opens it (a flagged /ops session on a real build, or the
+ * fixtures dev server), every component reads fixture data, never the account's own.
+ */
 export function KitchenPage() {
+  const client = useMemo(() => new QueryClient({ defaultOptions: { queries: { retry: 0, refetchOnWindowFocus: false } } }), [])
+  return (
+    <ApiContext.Provider value={fixtureClient}>
+      <QueryClientProvider client={client}>
+        <Kitchen />
+      </QueryClientProvider>
+    </ApiContext.Provider>
+  )
+}
+
+function Kitchen() {
   return (
     <main className="mx-auto w-[min(80rem,calc(100%-2rem))] pt-8 pb-28" data-testid="kitchen">
       <title>Mamoru · Kitchen sink</title>
-      <header className="grid gap-2">
+      <p className="m-0 w-fit border border-ink px-2 py-1 font-mono text-[0.78rem] tracking-[0.08em] uppercase" data-testid="kitchen-note">
+        Component catalogue · fixture data
+      </p>
+      <header className="mt-4 grid gap-2">
         <Brand />
         <h1 className="m-0 text-[2rem] font-normal">Kitchen sink</h1>
         <p className="m-0 max-w-[60rem] text-[0.95rem] text-muted">
-          Every component, its variants and states, from the real source. Fixtures only (VITE_FIXTURES=1): this route is not in any build. Hover and press states are live: use the pointer. The written audit is docs/design/component-audit.md.
+          Every component, its variants and states, from the real source. Every figure here is a fixture, none is from an account. Opens at /kitchen for accounts under the /ops flag kitchen_sink, and at /dev/kitchen on the fixtures dev server. Hover and press states are live: use the pointer. The written audit is docs/design/component-audit.md.
         </p>
         <nav className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[0.78rem]" aria-label="Sections">
           {['colour', 'type', 'space', 'motion', 'buttons', 'marks', 'inputs', 'pills', 'dialogs', 'bands', 'rows', 'charts', 'nav'].map((s) => (

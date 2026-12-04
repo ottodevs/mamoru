@@ -152,6 +152,15 @@ export const OPS_FLAGS = {
     description: 'REPORT next to Add capital in Portfolio: pick a period (7 days, 30 days, since start, custom) and download a one-page PDF of the account (otto/mamoru#475, #476). Scopable to accounts.',
   },
   /**
+   * otto/mamoru#544, default off, app only (the operator ignores it): /kitchen, the component catalogue: every UI component
+   * with its variants and states, drawn from fixture data (never the account's own). Scopable to accounts (key or Safe
+   * address); off, the route answers as an unknown page and its code is never fetched.
+   */
+  kitchen_sink: {
+    label: 'Component catalogue (/kitchen)',
+    description: 'Opens /kitchen for the covered accounts: every component, variant and state of the app on one page, with fixture data only (otto/mamoru#544). Scopable to accounts.',
+  },
+  /**
    * otto/mamoru#516, default off, app only (the operator ignores it): a stopped account (Stop sent, or Mamoru's
    * permissions removed outside the app) shows in the NEEDS YOUR SIGNATURE band with its restart, instead of a note in
    * the frame. Same text, same restart. Scopable to accounts (key or Safe address).
