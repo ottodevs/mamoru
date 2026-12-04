@@ -12,7 +12,8 @@ import { liveFunds, operatorUrlFor } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
-import type { AccountRow } from './store.ts'
+import { ownersOf, type AccountRow } from './store.ts'
+import { ownerSetRow } from './owner-set.ts'
 import { BACKUP_CHALLENGE_TTL_MS, BACKUP_OPEN_CHALLENGES } from './backup-owner.ts'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
@@ -72,11 +73,13 @@ type PreparedRemote = Prepared & { remote?: unknown; step?: unknown; offer?: { c
 
 /**
  * otto/mamoru#508: what the operator's prepare of the V4 remote's guardian must be, rebuilt here. The remote is the one
- * the row's own keys give (verifyRemote: V4's derivation, home = this account); the guardian is the row's (set in its
- * setup); the transaction is exactly the guardian setup of that remote (nonce 0 before it exists, else at its nonce)
- * with its hash. `present` and `blocked` carry nothing to sign. Null when it checks out; otherwise why not.
+ * the row's own keys give (verifyRemote: V4's derivation, home = this account) over `owners`, the account's current
+ * confirmed owner set (account_owner_sets, else the row's: V4 derives the remote from the home's owners, so after a
+ * confirmed owner change it is the new set's remote); the guardian is the row's (set in its setup); the transaction is
+ * exactly the guardian setup of that remote (nonce 0 before it exists, else at its nonce) with its hash. `present` and
+ * `blocked` carry nothing to sign. Null when it checks out; otherwise why not.
  */
-export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id' | 'guardian'> & Parameters<typeof accountContext>[0], body: unknown, registryOf: RemoteRegistry = defaultRemoteRegistry): string | null {
+export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id' | 'guardian'> & Parameters<typeof accountContext>[0], body: unknown, registryOf: RemoteRegistry = defaultRemoteRegistry, owners?: readonly Address[]): string | null {
   if (typeof body !== 'object' || body === null) return 'no body'
   const b = body as PreparedRemote
   const guardian = row.guardian
@@ -84,7 +87,7 @@ export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' |
   if (typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
   const o = b.offer
   if (!o || typeof o.address !== 'string' || !isAddress(o.address, { strict: false }) || typeof o.chainId !== 'number' || typeof o.spec !== 'object' || o.spec === null) return 'no remote'
-  const ctx = accountContext(row)
+  const ctx = { ...accountContext(row), ...(owners?.length ? { owners: owners.map((o) => getAddress(o)) } : {}) }
   try {
     verifyRemote(ctx, { chainId: o.chainId, address: getAddress(o.address), spec: o.spec as RemoteSpec }, registryOf)
   } catch {
@@ -279,7 +282,9 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     } catch {
       parsed = null
     }
-    const why = preparedRemoteGuardianMismatch(row, parsed, remoteRegistry)
+    // The current confirmed owner set (a backup owner added and confirmed on the home), else the one it was created with.
+    const owners = (await ownerSetRow(c.env.DB, row))?.recorded ?? ownersOf(row)
+    const why = preparedRemoteGuardianMismatch(row, parsed, remoteRegistry, owners)
     if (why) {
       console.error(`guardian remote prepare refused for ${row.account_key}: ${why}`)
       return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')

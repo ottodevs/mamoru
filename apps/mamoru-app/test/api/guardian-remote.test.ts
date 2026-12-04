@@ -14,6 +14,7 @@ import { v4RemoteFromSpec } from '@mamoru/account/remote'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../../packages/scenarios/webauthn/index.ts'
 import { preparedRemoteGuardianMismatch } from '../../src/api/accounts/guardian.ts'
 import { upsertRemoteSleeve } from '../../src/api/remote.ts'
+import { harness, ORIGIN, PASSKEY_A, register, sessionCookie } from './helpers.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
@@ -74,5 +75,55 @@ describe('no Worker row for a guardian account\'s remote (#508)', () => {
     const db = new Proxy({}, { get: () => { throw new Error('the database was used') } }) as never
     expect(await upsertRemoteSleeve(db, row, { chainId: 143, address: remote, spec }, new Date())).toBe('withheld')
     await expect(upsertRemoteSleeve(db, row, { chainId: 143, address: remote, spec: { ...spec, policyId: 'x' } }, new Date())).rejects.toThrow('design-C')
+  })
+})
+
+describe('the remote guardian prepare after a confirmed owner change (#508)', () => {
+  const OPERATOR_SECRET = 'operator-secret-for-tests-only-0123456789'
+  const WALLET = getAddress('0x00000000000000000000000000000000000ba0c0') as Address
+
+  /** An operator that derives the remote over `owners` (the move's set), as the home operator does. */
+  async function world(owners: (home: Address, rowOwners: Address[]) => Address[]) {
+    const operatorFetch = async (url: string, init?: RequestInit) => {
+      const ctx = JSON.parse(Buffer.from(String((init?.headers as Record<string, string>)['x-mamoru-account']), 'base64url').toString()) as { address: Address; owners: Address[]; passkey: { credentialId: string; x: Hex; y: Hex } }
+      if (!url.endsWith('/guardian/remote/prepare')) return Response.json({ step: 'present' })
+      const set = owners(ctx.address, ctx.owners)
+      const sp = { ...spec, home: ctx.address }
+      const r = v4RemoteFromSpec({ address: ctx.address, owners: set, passkey: ctx.passkey }, sp, monadRegistry).address
+      const tx = v4RemoteGuardianTx({ address: r }, set, FILE, monadRegistry)
+      return Response.json({ chainId: 143, remote: r, guardian: FILE, step: 'presign', tx: txJson(tx), safeTxHash: v4RemoteGuardianHash({ address: r, chainId: 143 }, set, FILE, monadRegistry), offer: { chainId: 143, address: r, spec: sp } })
+    }
+    const h = harness(() => new Date('2026-12-04T10:00:00Z'), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
+    const res = await register(h, PASSKEY_A)
+    const cookie = sessionCookie(res)
+    const acc = (await res.json()) as { accountKey: string; address: Address }
+    // The account was created with its recovery file as guardian (#512).
+    await h.env.DB.prepare('UPDATE accounts SET guardian = ? WHERE account_key = ?').bind(FILE, acc.accountKey).run()
+    const prepare = () => h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}/guardian/remote/prepare`, { method: 'POST', body: '{}', headers: { cookie, origin: ORIGIN, 'content-type': 'application/json' } }, h.env)
+    const confirm = async (set: Address[] | null) => {
+      await h.env.DB.prepare('INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, owners_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)').bind(acc.accountKey, WALLET, 'wallet', '2026-12-04T09:00:00Z', set ? JSON.stringify(set) : null, '2026-12-04T09:00:00Z').run()
+    }
+    return { prepare, confirm }
+  }
+  const status = async (r: Response) => ({ status: r.status, code: r.status === 200 ? undefined : ((await r.json()) as { code?: string }).code })
+
+  test('before any owner change: the remote of the created owners passes', async () => {
+    const w = await world((_h, rowOwners) => rowOwners)
+    expect(await status(await w.prepare())).toEqual({ status: 200, code: undefined })
+  })
+
+  test('guardian account, owner change confirmed: the prepare for the new set\'s remote passes; the old set\'s is refused', async () => {
+    const moved = await world((_h, rowOwners) => [WALLET, ...rowOwners])
+    await moved.confirm([WALLET, SIGNER])
+    expect(await status(await moved.prepare())).toEqual({ status: 200, code: undefined })
+    const stale = await world((_h, rowOwners) => rowOwners)
+    await stale.confirm([WALLET, SIGNER])
+    expect(await status(await stale.prepare())).toEqual({ status: 502, code: 'BUILD_MISMATCH' })
+  })
+
+  test('a proven backup not confirmed yet (no recorded set): the created owners still decide', async () => {
+    const w = await world((_h, rowOwners) => rowOwners)
+    await w.confirm(null)
+    expect((await w.prepare()).status).toBe(200)
   })
 })
