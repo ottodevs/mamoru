@@ -184,7 +184,7 @@ describe('what each tab holds', () => {
     const { html, text } = await page('/')
     expect(html).toContain('aria-labelledby="total-title"')
     expect(html).toContain('data-testid="engine-line"')
-    expect(between(html, 'data-testid="engine-line"', '</div>')).toMatch(/Nothing to do right now\. Mamoru looks again at .+\./)
+    expect(between(html, 'data-testid="engine-line"', '</div>')).toMatch(/(All your money is working\. Next check at|USDC waiting to be placed\. Next try at) .+\./)
     expect(html).toContain('class="pf-pulse-go" href="/positions"')
     expect(text).toContain('Positions →')
     expect(html).not.toContain('data-testid="working"')

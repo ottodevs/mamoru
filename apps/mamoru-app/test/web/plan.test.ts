@@ -3,7 +3,7 @@ import type { OpView } from '@mamoru/domain'
 import { engineStepMoved } from '../../src/web/api/queries.ts'
 import { v23Ops, v23PlanOps } from '../../src/web/fixtures/money.ts'
 import { historyRows } from '../../src/web/lib/history.ts'
-import { activePlan, stepLabels } from '../../src/web/lib/plan.ts'
+import { activePlan, recentMovePool, stepLabels } from '../../src/web/lib/plan.ts'
 
 // otto/mamoru#486 (8.2, mockup v32): a range move as a plan in Working capital, then one grouped History row.
 
@@ -72,5 +72,16 @@ describe('engineStepMoved', () => {
     expect(engineStepMoved(a, { ...a, progress: { ...a.progress, step: 'swapping', since: at(0) } })).toBe(true)
     expect(engineStepMoved(a, { progress: null, engine: { placing: true, nextReviewAt: null } })).toBe(true)
     expect(engineStepMoved(undefined, a)).toBe(false)
+  })
+})
+
+// otto/mamoru#549: money a range move left out of its new range waits to rejoin that pool, for the move's window only.
+describe('recentMovePool', () => {
+  test('names the pool of a range move of the last hours, settled or not; none later or without a move', () => {
+    const done = recentMovePool(v23PlanOps('done', NOW), NOW)
+    expect(done).not.toBeNull()
+    expect(recentMovePool(v23PlanOps('running', NOW), NOW)).toBe(done)
+    expect(recentMovePool(v23PlanOps('done', NOW), NOW + 7 * 60 * 60 * 1000)).toBeNull()
+    expect(recentMovePool([], NOW)).toBeNull()
   })
 })
