@@ -91,8 +91,8 @@ export type RecoveryStep =
   | { kind: 'unread' }
   /** Still sending: not on chain yet, not old enough to drop. */
   | { kind: 'unsettled' }
-  /** Sending, and its own transaction mined and reverted: it can never land. */
-  | { kind: 'dropped' }
+  /** Sending, its own transaction mined and reverted, the signed nonce still unspent: kept (anyone can resend it), reported. */
+  | { kind: 'reverted' }
   /** Sending, not seen on chain for RECOVERY_UNSETTLED_MS, and no proof it cannot land: kept, reported. */
   | { kind: 'stale' }
   | { kind: 'wait'; executeAfter: bigint }
@@ -284,9 +284,10 @@ export class GuardianRecoveryRelay {
       // reorg) or the request never landed: a `waiting` record is never released on it.
       if (r.recoveryNonce > BigInt(rec.recoveryNonce)) return { kind: 'cancelled' }
       if (rec.state !== 'sending') return { kind: 'unsettled' }
-      // Released only on proof that it can never land: its own transaction mined and reverted. A pending or unknown
-      // transaction (one node's view, a lost hash) keeps the record and the lock; past RECOVERY_UNSETTLED_MS it is
-      // reported (`stale`) for a person to look at. A read that fails throws: the tick retries.
+      // Never released while the signed nonce is unspent, even when our own transaction reverted: the file's signature is
+      // public in that calldata, so anyone can still send the same request, and a recovery could then wait with no record
+      // and no lock. Reported (`reverted`, or `stale` past RECOVERY_UNSETTLED_MS) for a person to look at; released only
+      // once the nonce moves (landed, then cancelled). A read that fails throws: the tick retries.
       if (rec.txHash) {
         let receipt: TransactionReceipt | null = null
         try {
@@ -294,15 +295,7 @@ export class GuardianRecoveryRelay {
         } catch (e) {
           if (!(e instanceof TransactionReceiptNotFoundError)) throw e
         }
-        if (receipt?.status === 'reverted') {
-          // Our transaction failed; someone may still have sent the same signed request. Read again, at or after the
-          // receipt's block: dropped only when no request for this owner waits and the signed nonce is still unspent.
-          if ((await this.deps.client.getBlockNumber()) < receipt.blockNumber) return { kind: 'unsettled' }
-          const again = safeOf(await this.read(safe))
-          if (!again) return { kind: 'unsettled' }
-          if (again.request || again.recoveryNonce > BigInt(rec.recoveryNonce)) return { kind: 'unsettled' }
-          return { kind: 'dropped' }
-        }
+        if (receipt?.status === 'reverted') return { kind: 'reverted' }
       }
       return this.now() - Date.parse(rec.requestedAt) > RECOVERY_UNSETTLED_MS ? { kind: 'stale' } : { kind: 'unsettled' }
     }

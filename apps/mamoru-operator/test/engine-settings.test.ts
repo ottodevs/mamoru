@@ -325,6 +325,9 @@ describe('operator scopedFlags (otto/mamoru#217)', () => {
     expect(p.scopedFlags).toEqual({ multichain_v6: ['k', '0xab'], monad_sleeves: [], yield_ledger: null })
     expect(checkPayload({ ...base, scopedFlags: { multichain_v6: null } }, null).scopedFlags).toEqual({ multichain_v6: null })
   })
+  test('guardian_recovery (otto/mamoru#497) reaches the operator with its scope', () => {
+    expect(checkPayload({ ...base, scopedFlags: { guardian_recovery: ['K'] } }, null).scopedFlags).toEqual({ guardian_recovery: ['k'] })
+  })
   test('a non-object field refuses the pull', () => {
     expect(() => checkPayload({ ...base, scopedFlags: 'k' }, null)).toThrow('scopedFlags must be an object')
   })
