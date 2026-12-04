@@ -30,10 +30,10 @@ export function useLogOut() {
  * What follows a sign-out on this device. No session first: Home unmounts and stops polling before its cached reads are
  * removed; a session read in flight is cancelled so it cannot put the old session back. The lock ends with the session.
  */
-export async function afterSignOut(qc: QueryClient, toSignIn: () => Promise<unknown>, unlock: () => void = clearLock): Promise<void> {
+export async function afterSignOut(qc: QueryClient, toSignIn: () => Promise<unknown>, unlock: () => unknown = () => clearLock()): Promise<void> {
   await qc.cancelQueries({ queryKey: queryKeys.session })
   qc.setQueryData(queryKeys.session, null)
-  unlock()
+  await unlock()
   await toSignIn()
   qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.session[0] })
 }
