@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, grantKey, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
+import { conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, grantKey, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
 import { address, baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { decide, positionValue, weightTargets, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
@@ -108,6 +108,23 @@ describe('exposure (otto/mamoru#552)', () => {
     const d = decide(settled, at(6000))
     expect(d.proposal).toBeNull()
     expect(d.reason).toBe('DECIDE_IN_RANGE')
+  })
+
+  test('a cut inside the usual 5-point band sells nothing by itself: 9000 leaves a 25 % bucket where it is', () => {
+    // Targets 22.5 / 22.5 / 55: each pool bucket is 2.5 points over, the vault 5 under.
+    const d = decide(balanced(), at(9000))
+    expect(d.proposal).toBeNull()
+    // 7000 puts them 7.5 points over: reduced to the new target.
+    expect(decide(balanced(), at(7000)).proposal).toMatchObject({ kind: 'reduce', pool: WETH.name })
+  })
+
+  test('a policy with no Stable bucket (a remote sleeve) is not scaled, at any share', () => {
+    const sleeve = sleeveEnginePolicy(liveWmonUsdcMonadV6)
+    for (const bps of [0, 6000]) {
+      const p = withEngineSettings(sleeve, { ...DEFAULT_ENGINE_SETTINGS, exposure: { volatileBps: bps } })
+      expect(p.volatileExposureBps).toBe(bps)
+      expect(weightTargets(balanced(), p)).toBeNull()
+    }
   })
 
   test('at 0 a position is taken out whole, in range or not, and never re-ranged', () => {
