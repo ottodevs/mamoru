@@ -12,6 +12,7 @@ import { setAmountsHidden, useAmountsHidden } from '../lib/mask.ts'
 import { InfoPopover } from './ui.tsx'
 import { Fig, MaskText, TweenPct, TweenUsd } from './motion.tsx'
 import { dayLabel, EMERALD } from './charts.tsx'
+import { PERIOD_DAYS, PERIODS, periodView, type Period, type PeriodView } from '../lib/period.ts'
 import '../top-row.css'
 
 export const topRowCopy = {
@@ -42,9 +43,8 @@ export const topRowCopy = {
 /** REPORT ships with the "User report v1" milestone (otto/mamoru#475); until then it is not shown. */
 export const REPORT_READY = false
 
-export type Period = '1W' | '1M' | 'ALL'
-export const PERIODS: readonly Period[] = ['1W', '1M', 'ALL']
-const PERIOD_DAYS: Record<Exclude<Period, 'ALL'>, number> = { '1W': 7, '1M': 30 }
+// otto/mamoru#476: the period math lives in lib/period.ts, shared with the account report.
+export { PERIODS, periodView, type Period, type PeriodView } from '../lib/period.ts'
 
 const ALERT = '#9b2c2c'
 const STONE = '#8a8578'
@@ -52,44 +52,6 @@ const num = (n: number) => n.toLocaleString('en-US', { minimumFractionDigits: 2,
 const c = (usd: number | undefined) => Math.round((usd ?? 0) * 100)
 /** A signed figure as the mock writes it: +19.16 and −8.44 (a real minus sign). */
 export const signed = (n: number) => `${n < 0 ? '−' : '+'}${num(Math.abs(n))}`
-
-/** One period's figures, in cents: the rows add up to `net` by construction. */
-export type PeriodView = {
-  since: string
-  yield: number
-  price: number
-  network: number
-  fee: number
-  net: number
-}
-
-/**
- * The period's rows from the series: the difference between its last point and the point before the period (the zero
- * before the first day for ALL, or when the account is younger than the period). The price move is the residual.
- * Null when there is no series (the baseline is not complete) or the points do not carry their rows.
- */
-export function periodView(v: Pick<VsIdleView, 'series' | 'since'>, period: Period): PeriodView | null {
-  const s = v.series
-  if (!s.length || s.some((p) => p.yieldUsd === undefined)) return null
-  const n = period === 'ALL' ? Infinity : PERIOD_DAYS[period]
-  const all = s.length <= n
-  const rows = all ? s : s.slice(-(n + 1))
-  const base = all ? { netUsd: 0, yieldUsd: 0, costsUsd: 0, feeUsd: 0 } : rows[0]!
-  const end = s[s.length - 1]!
-  const net = c(end.netUsd) - c(base.netUsd)
-  const yld = c(end.yieldUsd) - c(base.yieldUsd)
-  // Network is the costs row of the API: the gas the Safe paid plus the engine's realized slippage (vs-idle.ts).
-  const network = c(end.costsUsd) - c(base.costsUsd)
-  const fee = c(end.feeUsd) - c(base.feeUsd)
-  return {
-    since: all ? (v.since ?? s[0]!.day) : rows[0]!.day,
-    yield: yld,
-    price: net - yld - network - fee,
-    network,
-    fee,
-    net,
-  }
-}
 
 /** The last n days plus the day before (all of it for ALL); one point is no chart. */
 function lastDays<T>(s: T[], period: Period): T[] | null {

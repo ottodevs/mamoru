@@ -9,6 +9,7 @@ import { ownedSleeve } from '../sleeves.ts'
 import { loadYieldLedger } from './yield.ts'
 import { loadValueSeries } from './value-series.ts'
 import { loadVsIdle } from './vs-idle.ts'
+import { reportRoute } from '../report/route.ts'
 
 export const accounts = new Hono<AppEnv>()
 
@@ -68,3 +69,7 @@ accounts.get('/:accountKey/vs-idle', async (c) => {
   c.set('accountKey', account.account_key)
   return c.json(await loadVsIdle(c.env.DB, session.userId, c.var.now()))
 })
+
+// GET /api/accounts/:accountKey/report?from&to -> application/pdf (otto/mamoru#476): the one-page report of the owner's
+// account for those UTC days. Same ownership rule as the reads above, plus its own rate limit (report/route.ts).
+accounts.get('/:accountKey/report', reportRoute)
