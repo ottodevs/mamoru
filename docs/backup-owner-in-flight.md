@@ -6,7 +6,7 @@ For the coordinator. It covers the add of a backup owner (`addOwnerWithThreshold
 
 When the relayer signs the add, the operator writes it to the account in `accounts.json` (`backupInFlight`: Safe, backup, `safeTxHash`, Safe nonce, relayer tx hash and nonce, the signed `exec` calldata, `resends`). While that record exists, the account's owner-set lock is held. Every backup prepare or submit, remote registration and sibling setup of that account is refused (`BACKUP_PENDING` / `BACKUP_BUSY`). Funds are not affected: the threshold stays 1 and the passkey still signs everything.
 
-The tick reads the chain every minute, `BACKUP_CONFIRMATIONS` blocks under the head:
+The tick reads the chain every minute, `BACKUP_CONFIRM_SECONDS` under the head (30 blocks on Base):
 
 - the backup is an owner: **landed**. The record is cleared and the lock is free.
 - the Safe's nonce moved past the add's nonce without the backup: **dropped**. The record is cleared and the lock is free.
@@ -30,5 +30,7 @@ This alert is logged once per boot, in two cases: the add has been pending for m
    - **The owner moves the nonce.** Any other Safe transaction the passkey signs at that nonce makes the add dropped. The app refuses owner changes while the lock is held, so this transaction is built by hand for the owner to sign. Ask on otto/mamoru#83 before you contact the owner.
 4. **Never edit `accounts.json` by hand while the operator runs, and never just delete `backupInFlight`.** The add may still run, and its calldata may be public. Without the record, a sibling setup or a registration would read owners that are about to change. The Worker would also never record the owner set.
 5. After it settles, the Worker records the owner set at the next backup prepare or sibling build check (`settleOwnerSet`). Nothing has to be done by hand there.
+
+Deploy order: the Worker that sends `namedBackup` goes first, then the operator that requires it. A Worker rolled back under that operator makes every backup submit fail closed (`BACKUP_NOT_NAMED`, nothing sent) until the Worker is forward again.
 
 Write each case on otto/mamoru#83: the account key (first 8), the `safeTxHash`, how it settled.
