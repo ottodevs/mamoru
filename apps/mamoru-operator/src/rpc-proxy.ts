@@ -1,6 +1,7 @@
 import type { Server } from 'bun'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { LATEST_QUIET_MS, ReadCache, blockParam as pinnedBlockParam, isRead, pinnedBlock, type ReadCacheStats } from './read-cache.ts'
+import { BASE_CHAIN_ID, chainOf, isChainId } from '@mamoru/domain'
+import { finalMarginBlocks, LATEST_QUIET_MS, ReadCache, blockParam as pinnedBlockParam, isRead, pinnedBlock, type ReadCacheStats } from './read-cache.ts'
 
 const TRACE_TAGS = new Set(['latest', 'pending', 'safe', 'finalized', 'earliest'])
 import { classifyRpcError, componentOf, redactSecrets, safeMetrics, type Component, type LogRangeOutcome, type RpcMetrics } from './metrics.ts'
@@ -53,6 +54,23 @@ const PUBLIC_FALLBACKS_BY_CHAIN: Readonly<Record<number, string>> = {
 }
 
 /** A JSON-RPC chain id answer: hex, above zero. Anything else is no answer. */
+
+/**
+ * otto/mamoru#529: how far behind the tip `latest` is served, in time: providers' nodes are spread in time, not blocks.
+ * Base: 6 s, what 3 blocks were at 2 s (30 blocks at 200 ms since Denim).
+ */
+export const HEAD_LAG_MS: Readonly<Record<number, number>> = { [BASE_CHAIN_ID]: 6_000 }
+/** The lag of a chain without a time above (a lab fork, no chain id), in blocks, as before. */
+export const HEAD_LAG_FALLBACK = 3n
+
+/** otto/mamoru#529: HEAD_LAG_MS of `chainId` in its blocks (rounded up); HEAD_LAG_FALLBACK for any other chain or none. */
+export function headLagBlocks(chainId?: number): bigint {
+  const ms = chainId === undefined ? undefined : HEAD_LAG_MS[chainId]
+  if (ms === undefined || !isChainId(chainId!)) return HEAD_LAG_FALLBACK
+  const block = BigInt(chainOf(chainId!).blockTimeMs)
+  return (BigInt(ms) + block - 1n) / block
+}
+
 function chainIdAnswer(result: unknown): number | null {
   if (typeof result !== 'string' || !/^0x[0-9a-f]+$/i.test(result)) return null
   const n = Number(result)
@@ -359,7 +377,8 @@ export type RpcProxyOptions = {
   /** Review of #398: an eth_getLogs request's deadline (default LOGS_REQUEST_MS, 50 s). */
   logsRequestMs?: number
   /**
-   * Blocks behind the tip that `latest` is served at; default MAMORU_HEAD_LAG or 3. 0 for Ethereum and Monad
+   * Blocks behind the tip that `latest` is served at; default MAMORU_HEAD_LAG, else headLagBlocks(chainId) (otto/mamoru#529:
+   * HEAD_LAG_MS in the chain's blocks, 30 on Base; 3 without a chain). 0 for Ethereum and Monad
    * (otto/mamoru#285): a move's send block (`fromBlock`) is read at the tip, so its log scans start where the send is.
    * Terminal decisions on Ethereum read the `finalized` tag, which this proxy passes through unchanged.
    */
@@ -1166,7 +1185,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   }
   // A load-balanced provider answers from nodes a block or two apart: a head read from one node and a call pinned
   // to it on another gives "0x", null fields or "block not found". Serve `latest` a few blocks behind the tip.
-  const lag = opts.headLag ?? BigInt(process.env.MAMORU_HEAD_LAG ?? 3)
+  const lag = opts.headLag ?? (process.env.MAMORU_HEAD_LAG !== undefined ? BigInt(process.env.MAMORU_HEAD_LAG) : headLagBlocks(opts.chainId))
   /**
    * otto/mamoru#420: the head comes from whichever trusted provider the spread drew, so a provider a block behind
    * another could step the served head back. For HEAD_HOLD_MS a lower answer serves the last head again: every read
@@ -1211,7 +1230,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     if (answered.url) noteHeadSource(n, answered.url)
     return n
   }
-  const cache = opts.readCache !== true ? null : new ReadCache(() => one('eth_getBlockByNumber', ['finalized', false]))
+  const cache = opts.readCache !== true ? null : new ReadCache(() => one('eth_getBlockByNumber', ['finalized', false]), undefined, undefined, undefined, undefined, undefined, finalMarginBlocks(opts.chainId))
   // otto/mamoru#499: the block clock (block-clock.ts), with the read cache only. A finalized block it reads tells the cache.
   const clock = !cache
     ? null
