@@ -12,18 +12,19 @@
 // - Resumable: every read of a window is kept on the account (the window in progress), so a run with any budget goes on
 //   where the last one stopped; the cursor moves only with a whole window. A hard cap of reads per run, whatever the Safe
 //   holds, and `hold()` checked before every read.
-// - Only the Safe's own positions (security reviews of #538): a mint in a transaction the Safe executed (its UserOperation
-//   or its own execution), checked on that transaction's receipt (principal.ts ownMint: the Safe's execution encloses
-//   the mint, and it paid the minted pool exactly). One receipt per transaction. Position NFTs minted to it by anyone
+// - Only the Safe's own positions (security reviews of #538): a mint in a transaction anchored to the Safe by the
+//   transaction itself (sent by Mamoru's own relayer/bundler, or to the Safe by one of its owners), checked on its
+//   receipt (principal.ts ownMint: the Safe's execution, bounded by the EntryPoint's or the Safe's own events, encloses
+//   the mint, and it paid the minted pool exactly). One transaction and one receipt read per transaction. Position NFTs minted to it by anyone
 //   else are never read further and never hold `complete` back; a mint the Safe sent that does not check out keeps the
 //   account incomplete (fail closed), never dropped.
 // - Where the history starts: the Safe's oldest known block (oldest deposit, op or flow cover). A start found earlier than
 //   the one scanned restarts the scan from it (moves are idempotent by `<txHash>:<logIndex>`). Complete only from a
 //   proven start: the flow cover's verified first block (the Safe had no code before it, flow-cover.ts verifyCovers).
 // Logs are read with eth_getLogs through the operator's proxy, which asks HyperSync first and the RPC providers after.
-import { decodeEventLog, keccak256, pad, parseAbi, toHex, type Address, type Hex, type Log } from 'viem'
+import { decodeEventLog, isAddressEqual, keccak256, pad, parseAbi, toHex, type Address, type Hex, type Log } from 'viem'
 import { address, type Registry } from '@mamoru/registry'
-import { ownMint, SAFE_EXECUTED, USER_OP_EVENT, type PrincipalMove } from './principal.ts'
+import { ownMint, SAFE_EXECUTED, USER_OP_EVENT, type MintAnchor, type PrincipalMove } from './principal.ts'
 
 const npmAbi = parseAbi([
   'event IncreaseLiquidity(uint256 indexed tokenId, uint128 liquidity, uint256 amount0, uint256 amount1)',
@@ -52,13 +53,18 @@ export type ScanMove = PrincipalMove & { txHash: string; block: string; t: numbe
  * whose transaction the Safe itself paid tokens in), the next token-id chunk to read, the moves' logs read so far, and
  * the block times read.
  */
-export type ScanWindow = { to: string; head: string; mints?: { id: string; tx: string }[]; /** Transactions of the Safe's UserOperations, then with its own executions. */ userOps?: string[]; executed?: string[]; /** Mint transactions whose receipt was read (each once). */ checked: string[]; chunk: number; raw: RawLog[]; times: Record<string, number> }
+export type ScanWindow = { to: string; head: string; mints?: { id: string; tx: string }[]; /** Transactions of the Safe's UserOperations, then with its own executions. */ userOps?: string[]; executed?: string[]; /** Mint transactions done (each read once). */ checked: string[]; /** Each candidate transaction's anchor, once read. */ anchors?: Record<string, MintAnchor | 'none'>; chunk: number; raw: RawLog[]; times: Record<string, number> }
 /** Kept on the account. `proven`: `from` is the Safe's verified first block. `tokens`: the Safe's own positions only. */
 /** Bumped when what the scan keeps changes meaning; a scan of another version is dropped and done again. */
-export const SCAN_VERSION = 2
+export const SCAN_VERSION = 3
 export type PrincipalScan = { v?: number; from: string; proven: boolean; through: string | null; caught: boolean; tokens: Record<string, { pool: string | null; mintTx: string }>; moves: ScanMove[]; window?: ScanWindow }
 
 export type ScanDeps = {
+  /** Mamoru's own sending addresses on this chain (the operator's relayer, which also sends the bundles). Public. */
+  senders: readonly Address[]
+  tx(hash: Hex): Promise<{ from: Address; to: Address | null; blockNumber: bigint } | null>
+  /** The Safe's owners at a block (getOwners). */
+  owners(safe: Address, block: bigint): Promise<readonly Address[]>
   logs(filter: { address: Address | Address[]; topics: (Hex | Hex[] | null)[] }, from: bigint, to: bigint): Promise<RawLog[]>
   receipt(hash: Hex): Promise<{ logs: Log[]; blockNumber: bigint } | null>
   blockTime(block: bigint): Promise<bigint>
@@ -141,13 +147,30 @@ export async function scanStep(state: PrincipalScan, safe: Address, registry: Re
     // Safe sent that does not check out is kept with pool '' (the account is then not complete: fail closed).
     for (const tx of new Set(w.mints.filter((m) => executed.has(m.tx) && !tokens[m.id]).map((m) => m.tx))) {
       if (checked.has(tx)) continue
-      spend()
-      const r = await deps.receipt(tx as Hex)
-      if (!r) throw new Error(`mint receipt ${tx} not found`)
-      for (const m of w.mints) {
-        if (m.tx !== tx || tokens[m.id]) continue
-        const pool = ownMint(r.logs, safe, registry, m.id)
-        if (pool !== null) tokens[m.id] = { pool, mintTx: tx }
+      // The anchor first, from the transaction itself (security review of #538): sent by Mamoru's own relayer/bundler,
+      // or to the Safe by one of its owners. Without one the transaction is an outsider's: its mints are ignored.
+      if (w.anchors?.[tx] === undefined) {
+        spend()
+        const t = await deps.tx(tx as Hex)
+        if (!t) throw new Error(`transaction ${tx} not found`)
+        let anchor: MintAnchor | 'none' = 'none'
+        if (deps.senders.some((a) => isAddressEqual(a, t.from))) anchor = t.to && isAddressEqual(t.to, address('EntryPointV07', registry)) ? 'userops' : 'whole'
+        else if (t.to && isAddressEqual(t.to, safe)) {
+          spend()
+          if ((await deps.owners(safe, t.blockNumber)).some((o) => isAddressEqual(o, t.from))) anchor = 'whole'
+        }
+        w.anchors = { ...(w.anchors ?? {}), [tx]: anchor }
+      }
+      const anchor = w.anchors![tx]!
+      if (anchor !== 'none') {
+        spend()
+        const r = await deps.receipt(tx as Hex)
+        if (!r) throw new Error(`mint receipt ${tx} not found`)
+        for (const m of w.mints) {
+          if (m.tx !== tx || tokens[m.id]) continue
+          const pool = ownMint(r.logs, safe, registry, m.id, anchor)
+          if (pool !== null) tokens[m.id] = { pool, mintTx: tx }
+        }
       }
       checked.add(tx)
       w.checked = [...checked]

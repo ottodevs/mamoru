@@ -74,11 +74,21 @@ const asRaw = (e: Ev): RawLog => ({ address: e.address, topics: e.topics, data: 
 const asLog = (e: Ev): Log => ({ address: e.address, topics: e.topics as [Hex, ...Hex[]], data: e.data, logIndex: e.idx, blockNumber: BigInt(e.block), blockHash: '0x01', transactionHash: e.tx, transactionIndex: 0, removed: false }) as Log
 const matches = (want: Hex | Hex[] | null | undefined, got: Hex | undefined) => want === null || want === undefined || (Array.isArray(want) ? want.some((w) => w.toLowerCase() === got?.toLowerCase()) : want.toLowerCase() === got?.toLowerCase())
 
-function deps(head = 1_000, opts: { failLogs?: number; extra?: Ev[] } = {}) {
+/** Mamoru's relayer (it also sends the bundles), and an owner of the Safe who can call it directly. */
+const RELAYER = '0x3333333333333333333333333333333333333333' as Address
+const OWNER = '0x4444444444444444444444444444444444444444' as Address
+/** Who sent each fixture transaction, and to what: the Safe's own ones went through the relayer to the Safe. */
+const SENT: Record<string, { from: Address; to: Address }> = { [tx(1)]: { from: RELAYER, to: SAFE }, [tx(2)]: { from: OTHER, to: OTHER }, [tx(3)]: { from: RELAYER, to: SAFE }, [tx(4)]: { from: RELAYER, to: SAFE } }
+
+function deps(head = 1_000, opts: { failLogs?: number; extra?: Ev[]; sent?: Record<string, { from: Address; to: Address }> } = {}) {
   const all = [...chain, ...(opts.extra ?? [])]
-  const calls = { logs: 0, receipts: 0, blocks: 0, finalized: 0, idsPerRead: [] as number[] }
+  const sent = { ...SENT, ...(opts.sent ?? {}) }
+  const calls = { logs: 0, receipts: 0, blocks: 0, finalized: 0, txs: 0, owners: 0, idsPerRead: [] as number[] }
   let fail = opts.failLogs ?? 0
   const d: ScanDeps = {
+    senders: [RELAYER],
+    tx: async (h) => (calls.txs++, { ...(sent[h] ?? { from: OTHER, to: OTHER }), blockNumber: BigInt(all.find((e) => e.tx === h)?.block ?? 0) }),
+    owners: async () => (calls.owners++, [OWNER]),
     logs: async (f, from, to) => {
       calls.logs++
       if (Array.isArray(f.topics[1])) calls.idsPerRead.push(f.topics[1].length)
@@ -122,7 +132,7 @@ describe('principal scan (otto/mamoru#519)', () => {
     expect(principalWire(s, [])!.complete).toBe(true)
   })
 
-  test('security review #538: a mint to the Safe inside a transaction it executed, but in another execution: not its own', async () => {
+  test('security review #538: a relayed execution without an anchor (sent by someone else, not to the Safe by an owner): ignored, no receipt read', async () => {
     // One transaction: the Safe executes something (its ExecutionSuccess), then another account's execution mints to it.
     const t = pad(toHex(21_000), { size: 32 })
     const ev: Ev[] = []
@@ -139,7 +149,8 @@ describe('principal scan (otto/mamoru#519)', () => {
     let s = fresh()
     for (let i = 0; i < 10 && !s.caught; i++) s = await scanStep(s, SAFE, baseRegistry, d, { left: SCAN_READS_PER_RUN })
     expect(Object.keys(s.tokens).sort()).toEqual(['7', '8'])
-    expect(calls.receipts).toBe(3) // read once (the Safe executed in it), found not its own
+    expect(calls.receipts).toBe(2) // only the anchored ones
+    expect(calls.txs).toBe(3)
     expect(principalWire(s, [])!.complete).toBe(true)
   })
 
@@ -153,7 +164,7 @@ describe('principal scan (otto/mamoru#519)', () => {
     ev.push(at({ block: 180, tx: t, idx: 0, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'Transfer', args: { from: zeroAddress, to: SAFE, tokenId: 62_000n } }) as Hex[], data: '0x' }, 3))
     ev.push(at({ block: 180, tx: t, idx: 0, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'IncreaseLiquidity', args: { tokenId: 62_000n } }) as Hex[], data: amounts(5n, 5n) }, 4))
     ev.push(at(executed(180, t), 5))
-    const { d } = deps(1_000, { extra: ev })
+    const { d } = deps(1_000, { extra: ev, sent: { [t]: { from: RELAYER, to: SAFE } } })
     let s = fresh()
     for (let i = 0; i < 10 && !s.caught; i++) s = await scanStep(s, SAFE, baseRegistry, d, { left: SCAN_READS_PER_RUN })
     expect(s.tokens['62000']).toEqual({ pool: '', mintTx: t })
@@ -173,12 +184,35 @@ describe('principal scan (otto/mamoru#519)', () => {
       ev.push(at({ block: 190, tx: t, idx: 0, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'IncreaseLiquidity', args: { tokenId: id } }) as Hex[], data: amounts(3n, 4n) }))
     }
     ev.push(at(executed(190, t)))
-    const { d, calls } = deps(1_000, { extra: ev })
+    const { d, calls } = deps(1_000, { extra: ev, sent: { [t]: { from: RELAYER, to: SAFE } } })
     let s = fresh()
     for (let k = 0; k < 10 && !s.caught; k++) s = await scanStep(s, SAFE, baseRegistry, d, { left: SCAN_READS_PER_RUN })
     expect(Object.keys(s.tokens).sort()).toEqual(['63000', '63001', '63002', '7', '8'])
     expect(Object.values(s.tokens).every((x) => x.pool === POOL_NAME)).toBe(true)
     expect(calls.receipts).toBe(3)
+  })
+
+  test('security review #538: a genuine operator-sent mint counts; one the Safe\'s owner sent to it directly counts; a stranger calling the Safe does not', async () => {
+    const mk = (n: number, id: bigint) => {
+      const t = pad(toHex(n), { size: 32 })
+      const ev: Ev[] = []
+      let i = 0
+      const at = (e: Ev): Ev => ({ ...e, idx: n + i++ })
+      ev.push(at(erc20Transfer(195, t, TOKEN0, SAFE, POOL, 3n)))
+      ev.push(at(erc20Transfer(195, t, TOKEN1, SAFE, POOL, 4n)))
+      ev.push(at({ block: 195, tx: t, idx: 0, address: POOL, topics: encodeEventTopics({ abi: poolAbi, eventName: 'Mint', args: { owner: NPM, tickLower: -10, tickUpper: 10 } }) as Hex[], data: encodeAbiParameters([{ type: 'address' }, { type: 'uint128' }, { type: 'uint256' }, { type: 'uint256' }], [NPM, 1n, 3n, 4n]) }))
+      ev.push(at({ block: 195, tx: t, idx: 0, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'Transfer', args: { from: zeroAddress, to: SAFE, tokenId: id } }) as Hex[], data: '0x' }))
+      ev.push(at({ block: 195, tx: t, idx: 0, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'IncreaseLiquidity', args: { tokenId: id } }) as Hex[], data: amounts(3n, 4n) }))
+      ev.push(at(executed(195, t)))
+      return { t, ev }
+    }
+    const byOwner = mk(70_000, 64_000n)
+    const byStranger = mk(71_000, 64_001n)
+    const { d } = deps(1_000, { extra: [...byOwner.ev, ...byStranger.ev], sent: { [byOwner.t]: { from: OWNER, to: SAFE }, [byStranger.t]: { from: OTHER, to: SAFE } } })
+    let s = fresh()
+    for (let k = 0; k < 10 && !s.caught; k++) s = await scanStep(s, SAFE, baseRegistry, d, { left: SCAN_READS_PER_RUN })
+    expect(Object.keys(s.tokens).sort()).toEqual(['64000', '7', '8'])
+    expect(principalWire(s, [])!.complete).toBe(true)
   })
 
   test('review #538 r2: a scan of an older version is dropped and done again', () => {
@@ -223,8 +257,8 @@ describe('principal scan (otto/mamoru#519)', () => {
     expect(s.caught).toBe(true)
     expect(summary(s)).toEqual(ALL)
     expect(s.window).toBeUndefined()
-    // Each read made once: head, mints, payments, one id chunk, two mint receipts, three block times.
-    expect(calls.finalized + calls.logs + calls.receipts + calls.blocks).toBe(runs)
+    // Each read made once: head, mints, the Safe's UserOperations and executions, two transactions and their receipts, one id chunk, three block times.
+    expect(calls.finalized + calls.logs + calls.receipts + calls.blocks + calls.txs + calls.owners).toBe(runs)
   })
 
   test('out of budget: the cursor stays and everything read so far is kept on the window', async () => {
@@ -252,9 +286,9 @@ describe('principal scan (otto/mamoru#519)', () => {
     let s = fresh()
     const perRun: number[] = []
     for (let i = 0; i < 20 && !s.caught; i++) {
-      const before = calls.finalized + calls.logs + calls.receipts + calls.blocks
+      const before = calls.finalized + calls.logs + calls.receipts + calls.blocks + calls.txs + calls.owners
       s = await scanStep(s, SAFE, baseRegistry, d, { left: SCAN_READS_PER_RUN })
-      perRun.push(calls.finalized + calls.logs + calls.receipts + calls.blocks - before)
+      perRun.push(calls.finalized + calls.logs + calls.receipts + calls.blocks + calls.txs + calls.owners - before)
     }
     expect(Math.max(...perRun)).toBeLessThanOrEqual(SCAN_READS_PER_RUN)
     expect(Object.keys(s.tokens).sort()).toEqual(['7', '8'])

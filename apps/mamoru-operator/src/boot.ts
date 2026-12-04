@@ -55,6 +55,8 @@ function withYieldLedger(stateDir: string, read: () => Promise<Snapshot>, receip
   return async () => withReceipts(withHoldValue(await read(), entries), receipts.source, receipts.readReceipt, receipts.blockTime, receipts.safeBlock, tried)
 }
 
+const SAFE_OWNERS_ABI = [{ type: 'function', name: 'getOwners', stateMutability: 'view', inputs: [], outputs: [{ type: 'address[]' }] }] as const
+
 type ScanAccount = { accountKey: string; ctx: { address: Address }; principalScan?: PrincipalScan; deposits?: { block: string }[]; ops: { facts?: { block?: string } }[]; flowCover?: { fromBlock: string; verified?: true } }
 
 /** otto/mamoru#519: what the snapshot puts on the wire: each account's principal scan, read only. */
@@ -67,9 +69,16 @@ function principalScanOf(store: { state: { accounts: Record<string, ScanAccount>
  * with its own per-run budget, held whenever the snapshot's RPC budget is over: it never runs inside the snapshot loop
  * and never draws on its receipts. eth_getLogs goes through the proxy (HyperSync first, then the RPC providers).
  */
-function startPrincipalScan(store: { state: { accounts: Record<string, ScanAccount> }; save(): void }, client: PublicClient, registry: Registry, hold: () => boolean): PrincipalScanLoop {
+function startPrincipalScan(store: { state: { accounts: Record<string, ScanAccount> }; save(): void }, client: PublicClient, registry: Registry, hold: () => boolean, senders: readonly Address[]): PrincipalScanLoop {
   const request = client.request as unknown as (args: { method: string; params: unknown[] }) => Promise<unknown>
   const deps: ScanDeps = {
+    // Mamoru's own sending address on this chain: the relayer, which also sends the bundles (bundler.ts). Public.
+    senders,
+    tx: async (hash) => {
+      const t = await client.getTransaction({ hash }).catch(() => null)
+      return t ? { from: t.from, to: t.to, blockNumber: t.blockNumber! } : null
+    },
+    owners: async (safe, blockNumber) => (await client.readContract({ address: safe, abi: SAFE_OWNERS_ABI, functionName: 'getOwners', blockNumber })) as readonly Address[],
     logs: async (filter, from, to) => (await request({ method: 'eth_getLogs', params: [{ address: filter.address, topics: filter.topics, fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}` }] })) as RawLog[],
     finalized: async () => {
       const n = (await client.getBlock({ blockTag: 'finalized' })).number
@@ -1025,7 +1034,7 @@ export async function bootOperator(o: BootOptions) {
       safeBlock: async () => (await snapshotClient.getBlock({ blockTag: 'safe' })).number,
     }
     const ledger = withYieldLedger(o.stateDir, read, receipts)
-    startPrincipalScan(store, createPublicClient({ transport: http(via('principal'), { batch: true, timeout: 60_000 }) }), registry, () => budget.over())
+    startPrincipalScan(store, createPublicClient({ transport: http(via('principal'), { batch: true, timeout: 60_000 }) }), registry, () => budget.over(), [relayer.address])
     // spec 013 plan §3.5: the CCTP journals ride on the Base snapshot, so the Worker counts USDC in flight once.
     // otto/mamoru#413: each account's savings figure rides on the same snapshot, from the operator's books at its block.
     // otto/mamoru#438: and what the operator vouches of each account's flows (flow-cover.ts), on the same transport and budget.
@@ -1073,7 +1082,7 @@ export async function bootOperator(o: BootOptions) {
       () => budget.over(),
     )
     monadSnapshot.start()
-    startPrincipalScan(store, createPublicClient({ transport: http(via('principal'), { batch: true, timeout: 60_000 }) }), registry, () => budget.over())
+    startPrincipalScan(store, createPublicClient({ transport: http(via('principal'), { batch: true, timeout: 60_000 }) }), registry, () => budget.over(), [relayer.address])
     console.log('[snapshot] Monad worked-capital loop on (MAMORU_SNAPSHOT_MONAD=1)')
   }
   let yieldLedgerOn = false
