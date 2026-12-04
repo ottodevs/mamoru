@@ -12,10 +12,10 @@ import { useScrollLock } from '../lib/scroll-lock.ts'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
 import { challengeUsable, signInCopy } from '../lib/signin.ts'
 
-// A text link on the card: the card is darker than the page, so stone on wash would not read.
 /** otto/mamoru#520: the way back from a visitor's card to the page. */
 export const cardCloseCopy = 'Not now'
 
+// A text link on the card: the card is darker than the page, so stone on wash would not read.
 export const CARD_LINK = 'text-[0.88rem] text-[color-mix(in_srgb,var(--color-ink)_68%,transparent)] underline decoration-[color-mix(in_srgb,var(--color-ink)_35%,transparent)] underline-offset-4 hover:text-ink'
 
 /** The dimmed backdrop and the card every first-screen step sits in. `onClose` (otto/mamoru#520, a visitor's card): a way back to the page. */
