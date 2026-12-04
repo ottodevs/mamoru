@@ -20,8 +20,13 @@ export type LabWindow = {
   /** UTC, inclusive start and end. Backfilled windows start and end at 00:00 UTC. */
   from: string
   to: string
-  /** Blocks between samples: 150 = 5 min, 300 = 10 min. */
+  /** Blocks between samples: 150 = 5 min, 300 = 10 min at two seconds a block; 3000 = 10 min at 200 ms. */
   step: number
+  /**
+   * otto/mamoru#550: first and last sampled block, read from the chain. Base left two seconds a block on 5 Nov 2026
+   * (#445), so a window after that day cannot get its blocks from its dates with `blockAt`.
+   */
+  blocks?: { from: number; to: number }
 }
 
 /**
@@ -56,6 +61,8 @@ export const LAB_WINDOWS: readonly LabWindow[] = [
   { id: 'jun2025', file: 'base-2025-06-calm-10m.json', split: 'test', regime: 'calm', label: 'Jun 2025, BTC range-bound; WETH dips 25% on 22 Jun and recovers', from: '2025-06-01T00:00:00Z', to: '2025-07-01T00:00:00Z', step: 300 },
   { id: 'calm-2026-05', file: 'base-2026-05-calm-10m.json', split: 'test', regime: 'calm', label: 'May 2026, drawn calm month', from: '2026-05-01T00:00:00Z', to: '2026-06-01T00:00:00Z', step: 300 },
   { id: 'feb2026', file: 'base-2026-02-usdt-10m.json', split: 'test', regime: 'stable-stress', label: 'Feb 2026, USDT 84 bps under USDC on 6 Feb, inside a crypto fall', from: '2026-02-02T00:00:00Z', to: '2026-02-09T00:00:00Z', step: 300 },
+  // otto/mamoru#550: the fall the live accounts went through, added after it happened and before any rule was run on it.
+  { id: 'nov2026', file: 'base-2026-11-fall-10m.json', split: 'test', regime: 'crash', label: 'Nov-Dec 2026, a month-long fall (BTC -37%, ETH -31%), no rebound', from: '2026-11-06T00:00:00Z', to: '2026-12-04T20:00:00Z', step: 3000, blocks: { from: 53_664_000, to: 66_120_000 } },
 ]
 
 export function datasetsDir(): string {
@@ -71,6 +78,7 @@ export function blockAt(iso: string): number {
  * dataset backfilled before this rule can hold one earlier sample; the sweep replays only the window's blocks.
  */
 export function windowBlocks(w: LabWindow): { fromBlock: number; toBlock: number } {
+  if (w.blocks) return { fromBlock: w.blocks.from, toBlock: w.blocks.to }
   const a = blockAt(w.from)
   const b = blockAt(w.to)
   let from = a + ((w.step - (a % w.step)) % w.step)
