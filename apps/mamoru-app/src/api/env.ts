@@ -53,6 +53,8 @@ export type Env = {
   ACCOUNT_READ_LIMIT?: RateLimiter
   // Spec 013: reads of the public GET /api/stats per client address (stats/routes.ts). Absent in tests and local runs.
   STATS_READ_LIMIT?: RateLimiter
+  // otto/mamoru#476: the account report (PDF), per account (report/route.ts). Absent in tests and local runs.
+  REPORT_LIMIT?: RateLimiter
   // Mattermost fan-out for feedback (feedback.ts). All secrets, all optional: unset, a row is still stored and
   // nothing is posted. MATTERMOST_BOT_TOKEN is never logged.
   MATTERMOST_URL?: string

@@ -1,0 +1,203 @@
+import { describe, expect, test } from 'bun:test'
+import type { OwnerResponse } from '@mamoru/domain'
+import { memoryD1 } from './d1.ts'
+import { harness, register, sessionCookie, PASSKEY_A, PASSKEY_B } from './helpers.ts'
+import { REPORT_NOW, seedReportAccount } from './report-fixture.ts'
+import { loadReport, type ReportData } from '../../src/api/report/data.ts'
+import { renderReport } from '../../src/api/report/layout.ts'
+import { pngToPdfImage } from '../../src/api/report/png.ts'
+import { textWidth, winAnsi, wrap } from '../../src/api/report/pdf.ts'
+import { loadVsIdle } from '../../src/api/accounts/vs-idle.ts'
+import { sleevesOfUser } from '../../src/api/accounts/store.ts'
+import { periodView } from '../../src/web/lib/period.ts'
+
+// otto/mamoru#476: the one-page account report: its figures are the Portfolio's, deposits and withdrawals are their own
+// category, the equation adds up to the cent, out-of-range time is explained, and only the owner gets it.
+
+async function report(range: { from: string; to: string }, opts: { complete?: boolean } = {}) {
+  const db = memoryD1()
+  seedReportAccount(db, undefined, opts)
+  const acct = (await sleevesOfUser(db, 'u1'))[0]!
+  return { db, d: await loadReport(db, 'u1', acct, range, REPORT_NOW) }
+}
+
+/** start + deposits − withdrawals + yield + price + network + fee (the last two signed, ≤ 0) */
+const equation = (d: ReportData) => d.startCents! + d.moves.depositCents - d.moves.withdrawalCents + d.rows!.yieldCents + d.rows!.priceCents + d.rows!.networkCents + d.rows!.feeCents
+
+describe('report figures (data.ts)', () => {
+  test('last 30 days: the rows are the top row 1M rows, and the equation adds up to the end balance to the cent', async () => {
+    const { db, d } = await report({ from: '2026-10-31', to: '2026-11-29' })
+    const vs = await loadVsIdle(db, 'u1', REPORT_NOW)
+    const top = periodView(vs, '1M')!
+    expect(d.status).toBe('complete')
+    expect(d.rows).toEqual({ yieldCents: top.yield, priceCents: top.price, networkCents: top.network, feeCents: top.fee, resultCents: top.net })
+    expect(d.endCents).toBe(Math.round(vs.valueUsd! * 100))
+    expect(equation(d)).toBe(d.endCents!)
+    expect(d.rows!.yieldCents).toBeGreaterThan(0)
+  })
+
+  test('deposits and withdrawals are their own category: listed with their transaction, never in the result', async () => {
+    const { d } = await report({ from: '2026-10-31', to: '2026-11-29' })
+    expect(d.moves.depositCents).toBe(12_000)
+    expect(d.moves.withdrawalCents).toBe(10_000)
+    expect(d.moves.list.map((m) => [m.kind, m.cents, m.at.slice(0, 10), m.chain])).toEqual([
+      ['in', 12_000, '2026-11-12', 'Base'],
+      ['out', 10_000, '2026-11-27', 'Base'],
+    ])
+    expect(d.moves.list[0]!.tx).toBe(`0x${'a3'.repeat(32)}`)
+    // The result is the end less the start less the net moved in: a deposit is not a gain.
+    expect(d.rows!.resultCents).toBe(d.endCents! - d.startCents! - (d.moves.depositCents - d.moves.withdrawalCents))
+    // The daily balance carries the net deposited, stepping on the move days.
+    const dep = (day: string) => d.daily.find((x) => x.day === day)!.depCents!
+    expect(dep('2026-11-12') - dep('2026-11-11')).toBe(12_000)
+    expect(dep('2026-11-27') - dep('2026-11-26')).toBe(-10_000)
+  })
+
+  test('since start: the start is 0, every deposit counts, and the rows are the top row ALL rows', async () => {
+    const { db, d } = await report({ from: '2026-10-01', to: '2026-11-29' })
+    const top = periodView(await loadVsIdle(db, 'u1', REPORT_NOW), 'ALL')!
+    expect(d.startCents).toBe(0)
+    expect(d.moves.depositCents).toBe(128_000)
+    expect(d.moves.withdrawalCents).toBe(10_000)
+    expect(d.rows!.resultCents).toBe(top.net)
+    expect(equation(d)).toBe(d.endCents!)
+  })
+
+  test('a custom range inside the history: the equation still closes on that range', async () => {
+    const { d } = await report({ from: '2026-11-10', to: '2026-11-20' })
+    expect(d.moves.depositCents).toBe(12_000)
+    expect(d.moves.withdrawalCents).toBe(0)
+    expect(equation(d)).toBe(d.endCents!)
+    expect(d.yieldByDay.map((x) => x.day)).toEqual(Array.from({ length: 11 }, (_, i) => `2026-11-${String(10 + i).padStart(2, '0')}`))
+    expect(d.yieldByDay.reduce((n, x) => n + x.cents, 0)).toBe(d.rows!.yieldCents)
+  })
+
+  test('yield per position adds up to the yield, the not-collected change being its own row', async () => {
+    const { d } = await report({ from: '2026-10-31', to: '2026-11-29' })
+    expect(d.byPosition.map((p) => p.label)).toEqual(['Pool WETH/USDC', 'Pool WMON/USDC', 'Morpho vault'])
+    expect(d.byPosition.reduce((n, p) => n + p.cents, 0) + d.byPositionRest).toBe(d.rows!.yieldCents)
+  })
+
+  test('time in range: each pool out once, for how long, the fees it likely missed and that it came back', async () => {
+    const { d } = await report({ from: '2026-10-31', to: '2026-11-29' })
+    const weth = d.inRange.find((r) => r.label === 'Pool WETH/USDC')!
+    const wmon = d.inRange.find((r) => r.label === 'Pool WMON/USDC')!
+    expect(weth.outHours).toBe(26)
+    expect(wmon.outHours).toBe(60)
+    expect(weth.backInRange).toBe(1)
+    expect(wmon.backInRange).toBe(1)
+    expect(weth.pct).toBeGreaterThan(96)
+    expect(weth.pct).toBeLessThan(97)
+    expect(weth.missedCents).toBeGreaterThan(0)
+    expect(d.inRange[0]!.label).toBe('Pool WMON/USDC') // the least in range first
+  })
+
+  test('where the money is, the engine and the market', async () => {
+    const { d } = await report({ from: '2026-10-31', to: '2026-11-29' })
+    expect(d.placement.map((p) => [p.label, p.chain, p.kind])).toEqual([
+      ['Morpho vault', 'Base', 'vault'],
+      ['Pool WETH/USDC', 'Base', 'pool'],
+      ['Pool WMON/USDC', 'Monad', 'pool'],
+      ['Not invested', 'Base', 'idle'],
+    ])
+    expect(d.placement.reduce((n, p) => n + p.cents, 0)).toBe(d.placementCents)
+    expect(d.placement[0]!.savingsCents).toBeGreaterThan(0)
+    expect(d.engine.collects).toBe(60)
+    expect(d.engine.reRanges).toBe(3)
+    expect(d.engine.gas.map((g) => g.token)).toEqual(['ETH', 'MON'])
+    expect(d.savingsMovedCents).toBe(300)
+    expect(d.account.chains).toEqual(['Base', 'Monad'])
+    expect(d.account.preset).toBe('Conservative')
+    const eth = d.market.find((m) => m.token === 'ETH')!
+    expect(eth.points).toHaveLength(30)
+    expect(eth.points[0]!.usd).toBeCloseTo(3120 - 6 * 1.2 + Math.sin(2) * 40, 1)
+  })
+
+  test('without a vouched baseline: no result, no rows, the moves and balance still there, and it says so', async () => {
+    const { d } = await report({ from: '2026-10-31', to: '2026-11-29' }, { complete: false })
+    expect(d.rows).toBeNull()
+    expect(d.status).toBe('partial')
+    expect(d.notCounted).toContain('flows')
+    expect(d.endCents).not.toBeNull()
+    expect(d.moves.depositCents).toBe(12_000)
+    expect((await renderReport(d)).length).toBeGreaterThan(1000)
+  })
+})
+
+describe('the PDF (pdf.ts, layout.ts, png.ts)', () => {
+  test('a valid one-page PDF: header, xref offsets that point at their objects, trailer', async () => {
+    const { d } = await report({ from: '2026-10-31', to: '2026-11-29' })
+    const bytes = await renderReport(d, { preset: 'last' })
+    const text = Array.from(bytes, (b) => String.fromCharCode(b)).join('')
+    expect(text.startsWith('%PDF-1.4\n')).toBe(true)
+    expect(text.trimEnd().endsWith('%%EOF')).toBe(true)
+    const startxref = Number(/startxref\n(\d+)\n%%EOF/.exec(text)![1])
+    expect(text.slice(startxref, startxref + 4)).toBe('xref')
+    const entries = text.slice(startxref).split('\n').slice(2).filter((l) => / n $/.test(l))
+    entries.forEach((l, i) => expect(text.slice(Number(l.slice(0, 10)), Number(l.slice(0, 10)) + 12)).toStartWith(`${i + 1} 0 obj`))
+    expect(text).toContain('/Count 1')
+    expect(bytes.length).toBeLessThan(200_000)
+  })
+
+  test('the app PNGs become images with their alpha', async () => {
+    const seal = await pngToPdfImage(new Uint8Array(await Bun.file(`${import.meta.dir}/../../public/seal-mamoru.png`).arrayBuffer()))
+    expect(seal).not.toBeNull()
+    expect([seal!.width, seal!.height]).toEqual([144, 144])
+    expect(seal!.alpha).toBeDefined()
+    expect(await pngToPdfImage(new Uint8Array([1, 2, 3]))).toBeNull()
+  })
+
+  test('text: WinAnsi bytes, the minus as an en dash, widths from the font metrics, wrapping', () => {
+    expect(winAnsi('a·b')).toEqual([97, 183, 98])
+    expect(winAnsi('−')).toEqual([150])
+    expect(winAnsi('守')).toEqual([63])
+    expect(textWidth('MMMM', 'Courier', 10)).toBe(24)
+    for (const line of wrap('one two three four five six seven eight nine ten', 'Times-Roman', 10, 60)) expect(textWidth(line, 'Times-Roman', 10)).toBeLessThanOrEqual(60)
+  })
+})
+
+describe('GET /api/accounts/:key/report', () => {
+  async function owner(env: Parameters<typeof harness>[1] = {}) {
+    const h = harness(() => REPORT_NOW, env)
+    const res = await register(h, PASSKEY_A)
+    const o = (await res.json()) as OwnerResponse
+    const userId = (h.db.raw.query('SELECT user_id FROM accounts WHERE account_key = ?').get(o.accountKey) as { user_id: string }).user_id
+    seedReportAccount(h.db, { userId, baseKey: o.accountKey, monadKey: `${o.accountKey}-m` })
+    return { h, cookie: sessionCookie(res), key: o.accountKey }
+  }
+  const url = (key: string, q = 'from=2026-10-31&to=2026-11-29&preset=last') => `/api/accounts/${key}/report?${q}`
+
+  test('the owner gets a PDF to download', async () => {
+    const { h, cookie, key } = await owner()
+    const res = await h.request(url(key), { cookie })
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-type')).toBe('application/pdf')
+    expect(res.headers.get('content-disposition')).toBe('attachment; filename="mamoru-report-2026-10-31-2026-11-29.pdf"')
+    expect(res.headers.get('cache-control')).toBe('private, no-store')
+    expect(new TextDecoder().decode((await res.arrayBuffer()).slice(0, 8))).toBe('%PDF-1.4')
+  })
+
+  test('signed out: 401; another owner, or a key that is not theirs: the same 404', async () => {
+    const { h, cookie, key } = await owner()
+    expect((await h.request(url(key))).status).toBe(401)
+    const other = sessionCookie(await register(h, PASSKEY_B))
+    expect((await h.request(url(key), { cookie: other })).status).toBe(404)
+    expect((await h.request(url('acct_nope'), { cookie })).status).toBe(404)
+  })
+
+  test('a range that is not one: 400 (bad day, reversed, after today, too long)', async () => {
+    const { h, cookie, key } = await owner()
+    for (const q of ['from=2026-11-31&to=2026-12-01', 'from=2026-11-20&to=2026-11-10', 'from=2026-11-20&to=2026-11-30', 'from=2025-01-01&to=2026-11-29', 'to=2026-11-29']) expect((await h.request(url(key, q), { cookie })).status).toBe(400)
+  })
+
+  test('its own rate limit, per account: over it, 429 with Retry-After', async () => {
+    const keys: string[] = []
+    let left = 1
+    const { h, cookie, key } = await owner({ env: { REPORT_LIMIT: { limit: async ({ key: k }) => (keys.push(k), { success: left-- > 0 }) } } })
+    expect((await h.request(url(key), { cookie })).status).toBe(200)
+    const res = await h.request(url(key), { cookie })
+    expect(res.status).toBe(429)
+    expect(res.headers.get('retry-after')).toBe('60')
+    expect(keys).toEqual([`report:${key}`, `report:${key}`])
+  })
+})

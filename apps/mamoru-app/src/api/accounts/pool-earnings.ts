@@ -17,13 +17,16 @@ const YEAR_S = 365 * DAY_S
 
 export type PoolEarning = { pool: string; earnedUsd: number; aprPct: number | null }
 
-type Row = { pool: string; t: number; usd: number; from?: number | null; vault: boolean; chain: number }
+/** One income row of a pool or vault: `t` unix s (an LP day's collects at that day's end), `usd` raw USDC, gross. */
+export type EarningRow = { pool: string; t: number; usd: number; from?: number | null; vault: boolean; chain: number }
+type Row = EarningRow
 
 const net = (usd: number, t: number) => (t >= MAMORU_FEE_FROM ? usd * (1 - Number(MAMORU_FEE_BPS) / 10_000) : usd)
 const VAULT_YIELD = /^vault:\d+:[^:]+:(.+):\d+$/
 const VAULT_BACKFILL = /^vault-backfill:\d+:[^:]+:(.+)$/
 
-async function rowsOf(db: Db, chainId: number, accountKey: string): Promise<Row[]> {
+/** otto/mamoru#476: also the account report's yield per position, so both say the same per pool. */
+export async function rowsOf(db: Db, chainId: number, accountKey: string): Promise<Row[]> {
   // `chain` tags each row so the APR counts only the chains whose capital-time it divides by.
   const rows: Row[] = []
   const lp = (
