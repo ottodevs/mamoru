@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, setSystemTime, test } from 'bun:test'
 import type { StatsView } from '@mamoru/domain'
 import { dashboardV23, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD } from '../../src/web/fixtures/money.ts'
 import { fixtureStats, staleFixtureStats } from '../../src/web/fixtures/stats.ts'
@@ -17,6 +17,7 @@ import { render } from './render.ts'
 
 const NOW = Date.parse('2026-11-29T13:50:00.000Z')
 afterEach(() => setAmountsHidden(false))
+afterEach(() => setSystemTime())
 
 describe('Positions: Working capital (#517)', () => {
   test('next to the total, only the figure and its share as a pill, no words', () => {
@@ -123,6 +124,8 @@ describe('/stats APR card (#518)', () => {
   })
   test('v26e: every card shows its time; withheld, the last published value stays with its date and the amber note', () => {
     const now = Date.parse('2026-12-03T14:40:00.000Z')
+    // StatsBody labels a time against the wall clock (Today vs a date): pin the clock to the fixture's now.
+    setSystemTime(new Date(now))
     expect(asOfLabel('2026-12-03T14:31:10.000Z', now)).toBe('Today, 14:31 UTC')
     expect(asOfLabel('2026-12-02T12:38:00.000Z', now)).toBe('2 Dec, 12:38 UTC')
     const v = staleFixtureStats(now)
@@ -139,6 +142,8 @@ describe('/stats APR card (#518)', () => {
   })
   test('the hero too: Total value and Money working withheld keep their last value, date and the amber note', () => {
     const now = Date.parse('2026-12-03T14:40:00.000Z')
+    // StatsBody labels a time against the wall clock (Today vs a date): pin the clock to the fixture's now.
+    setSystemTime(new Date(now))
     const fresh = staleFixtureStats(now)
     // Published now: both figures with their time, no note.
     const a = render(<StatsBody v={fresh} />)
