@@ -47,7 +47,7 @@ export function v4RemoteGuardianTx(remote: Pick<V4Remote, 'address'>, owners: re
  * the owners and the guardian, never taken from a caller, so a signing flow cannot be handed any other nonce-0 transaction.
  */
 export function v4RemoteGuardianHash(remote: Pick<V4Remote, 'address' | 'chainId'>, owners: readonly Address[], guardian: Address, registry: Registry = monadRegistry): Hex {
-  if (registry.chainId !== remote.chainId) throw new Error(`v4RemoteGuardianHash: registry of chain ${registry.chainId}, remote on ${remote.chainId}`)
+  checkChain(remote, registry)
   return safeTxHashOf(getAddress(remote.address), remote.chainId, v4RemoteGuardianTx(remote, owners, guardian, registry))
 }
 
@@ -57,7 +57,7 @@ export function v4RemoteGuardianHash(remote: Pick<V4Remote, 'address' | 'chainId
  * a bad signature or a failing inner call reverts the whole transaction, the deploy with it. The relay runs it as an
  * eth_call first and sends `v4RemoteGuardianExec` instead when the remote already has code (someone deployed it bare).
  */
-export function v4RemoteGuardianDeploy(remote: Pick<V4Remote, 'address' | 'createCall'>, owners: readonly Address[], guardian: Address, signature: Hex, registry: Registry = monadRegistry): { to: Address; data: Hex } {
+export function v4RemoteGuardianDeploy(remote: Pick<V4Remote, 'address' | 'chainId' | 'createCall'>, owners: readonly Address[], guardian: Address, signature: Hex, registry: Registry = monadRegistry): { to: Address; data: Hex } {
   const exec = v4RemoteGuardianExec(remote, owners, guardian, signature, registry)
   return {
     to: address('Multicall3', registry),
@@ -75,9 +75,14 @@ export function v4RemoteGuardianDeploy(remote: Pick<V4Remote, 'address' | 'creat
 }
 
 /** The same signed transaction alone, for a remote someone deployed bare (still at nonce 0). Anyone sends it. */
-export function v4RemoteGuardianExec(remote: Pick<V4Remote, 'address'>, owners: readonly Address[], guardian: Address, signature: Hex, registry: Registry = monadRegistry): { to: Address; data: Hex } {
+export function v4RemoteGuardianExec(remote: Pick<V4Remote, 'address' | 'chainId'>, owners: readonly Address[], guardian: Address, signature: Hex, registry: Registry = monadRegistry): { to: Address; data: Hex } {
+  checkChain(remote, registry)
   checkSignature(signature)
   return { to: getAddress(remote.address), data: execTransactionData(v4RemoteGuardianTx(remote, owners, guardian, registry), signature) }
+}
+
+function checkChain(remote: Pick<V4Remote, 'chainId'>, registry: Registry): void {
+  if (registry.chainId !== remote.chainId) throw new Error(`registry of chain ${registry.chainId}, remote on ${remote.chainId}`)
 }
 
 function checkSignature(signature: Hex): void {
@@ -89,10 +94,13 @@ function checkSignature(signature: Hex): void {
 /**
  * The relay's allowlist: true only when `call` is exactly what `v4RemoteGuardianDeploy` or `v4RemoteGuardianExec` builds
  * for this remote, this guardian and these owners, with a signature of a sane length (the Safe checks the signature
- * itself). Nothing else is sent for a remote under this name. Never throws: anything malformed is false.
+ * itself), and no value (the relay sends 0, never a value from the request). Nothing else is sent for a remote under
+ * this name. Never throws: anything malformed is false.
  */
-export function isV4RemoteGuardianCall(call: { to: Address; data: Hex }, remote: Pick<V4Remote, 'address' | 'createCall'>, owners: readonly Address[], guardian: Address, registry: Registry = monadRegistry): boolean {
+export function isV4RemoteGuardianCall(call: { to: Address; data: Hex; value?: bigint }, remote: Pick<V4Remote, 'address' | 'chainId' | 'createCall'>, owners: readonly Address[], guardian: Address, registry: Registry = monadRegistry): boolean {
   try {
+    if (call.value !== undefined && call.value !== 0n) return false
+    checkChain(remote, registry)
     const want = v4RemoteGuardianTx(remote, owners, guardian, registry)
     const isExec = (target: Address, data: Hex): boolean => {
       if (!isAddressEqual(target, remote.address)) return false
@@ -142,13 +150,17 @@ export function planV4RemoteGuardian(remote: Pick<V4Remote, 'address' | 'chainId
  * The operator's rule before anything is bridged to a remote of an account with a guardian, on a fresh read of THAT
  * remote on its chain: it holds exactly that guardian with threshold 1 and the module enabled, nothing `planGuardian`
  * would block (no recovery under way: a request waiting is the owner's to cancel and an alert, never a bridge), and its
- * owners and threshold are still exactly `owners` and 1 (a finalized recovery leaves the guardian listed but changes the
- * owners). `read` carries no address: the caller reads `remote.address` and nothing else.
+ * owners are still exactly the set `owners` at threshold 1 (a finalized recovery leaves the guardian listed but changes
+ * the owners). Compared as sets: Safe's addOwner prepends, so order differs between chains for the same owners (V4's
+ * readiness checks the exact order itself, through the owners hash). `read` carries no address: the caller reads
+ * `remote.address` and nothing else.
  */
 export function remoteHoldsGuardian(read: GuardianRead, remote: Pick<V4Remote, 'address' | 'chainId'>, owners: readonly Address[], guardian: Address, registry: Registry = monadRegistry): boolean {
   if (registry.chainId !== remote.chainId) return false
   if (read.kind !== 'safe' || read.request || read.threshold !== 1n) return false
-  if (read.owners.length !== owners.length || read.owners.some((o, i) => !isAddressEqual(o, owners[i]!))) return false
+  const want = new Set(owners.map((o) => o.toLowerCase()))
+  const got = new Set(read.owners.map((o) => o.toLowerCase()))
+  if (!want.size || want.size !== owners.length || got.size !== read.owners.length || got.size !== want.size || [...got].some((o) => !want.has(o))) return false
   const [step] = planGuardian([{ chainId: remote.chainId, safe: getAddress(remote.address), role: 'remote' }], [read], guardian, registry)
   return step?.kind === 'present'
 }
