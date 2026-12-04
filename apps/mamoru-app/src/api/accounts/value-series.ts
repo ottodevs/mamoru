@@ -85,7 +85,7 @@ export async function loadValueSeries(db: Db, userId: string, now: Date): Promis
  * The series plus, per day, the uncollected fees inside each day's total (account_daily.fees_close_usdc, carried the
  * same way, raw USDC): vs-idle.ts takes them out of a total, since pending fees are shown apart, not as earned.
  */
-export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): Promise<{ view: ValueSeriesView; pending: Map<string, number> }> {
+export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): Promise<{ view: ValueSeriesView; pending: Map<string, number>; flows: Flow[] }> {
   const pending = new Map<string, number>()
   const sleeves = await sleevesOfUser(db, userId)
   const perChain: { chainId: number; byDay: Map<string, Close>; readAt: string | null }[] = []
@@ -121,7 +121,7 @@ export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): 
       placedNow: 0, // set from the last point below
     })
   }
-  if (!perChain.length) return { view: { asOf: null, points: [], chains: [], netDeposited: { usd: 0, status: 'none' } }, pending }
+  if (!perChain.length) return { view: { asOf: null, points: [], chains: [], netDeposited: { usd: 0, status: 'none' } }, pending, flows: [] }
 
   const baseKey = sleeves.find((s) => s.chain_id === BASE)?.account_key
   let bridges: Bridge[] = []
@@ -176,10 +176,11 @@ export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): 
   const known = reads.filter((r): r is string => r !== null).sort()
   const stale = reads.some((r) => r === null || now.getTime() - Date.parse(r) > VALUE_STALE_MS)
   if (stale && points.length) points[points.length - 1] = { ...points[points.length - 1]!, partial: true }
-  return { view: { asOf: known[0] ?? null, points, chains: perChain.map((c) => c.chainId), netDeposited }, pending }
+  return { view: { asOf: known[0] ?? null, points, chains: perChain.map((c) => c.chainId), netDeposited }, pending, flows }
 }
 
-export type Flow = { kind: 'in' | 'out' | 'gap'; t_s: number; usd: number; chain_id: number }
+/** `token`: what a deposit brought, when the record names it (account_flows records USDC only today). */
+export type Flow = { kind: 'in' | 'out' | 'gap'; t_s: number; usd: number; chain_id: number; token?: { asset: string; amount: number } }
 
 export async function flowsOf(db: Db, sleeves: { chain_id: number; account_key: string }[]): Promise<Flow[]> {
   const out: Flow[] = []

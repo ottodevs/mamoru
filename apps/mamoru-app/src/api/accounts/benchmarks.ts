@@ -12,31 +12,37 @@
 // one up to PRICE_LOOKBACK_DAYS back; further, or a token with no price at all: no benchmark (never a wrong figure).
 import type { Db } from '../env.ts'
 import { BACKFILL_FROM, readPrices } from '../prices/store.ts'
-import { sleevesOfUser } from './store.ts'
-import { flowsOf } from './value-series.ts'
+import type { Flow } from './value-series.ts'
 import type { VsIdleView } from './vs-idle.ts'
-import { BENCHMARKS, PRICE_LOOKBACK_DAYS, benchmarkSeries, mixDiffers, type BenchFlow, type BenchmarkView } from '../../web/lib/benchmark.ts'
+import { BENCHMARKS, PRICE_LOOKBACK_DAYS, benchFlows, benchmarkSeries, mixDiffers, type BenchmarkView } from '../../web/lib/benchmark.ts'
 
 const DAY_S = 86_400
 const dayOf = (s: number) => new Date(s * 1000).toISOString().slice(0, 10)
 
-export { BENCHMARKS, PRICE_LOOKBACK_DAYS, benchmarkSeries, mixDiffers, priceOn, type BenchFlow, type BenchPoint, type BenchmarkAsset, type BenchmarkView, type Prices } from '../../web/lib/benchmark.ts'
+export { BENCHMARKS, PRICE_LOOKBACK_DAYS, benchFlows, benchmarkSeries, mixDiffers, priceOn, type BenchFlow, type BenchPoint, type BenchmarkAsset, type BenchmarkView, type Prices } from '../../web/lib/benchmark.ts'
+
+/**
+ * otto/mamoru#519: "vs. mix" waits on Ot's definition (the tokens deposited, or Revert-style each position's entry
+ * amounts held). Until then it is never listed; the math and the deposits' tokens are already passed through.
+ */
+export const MIX_LISTED = false
 
 /**
  * The benchmarks the owner can be shown, on the days of the vs. idle USDC series (same baseline rule: none while net
- * deposited is not complete). Account flows are USDC today (account_flows), so each deposit's token is USDC.
+ * deposited is not complete), from the very flows that series was built from (`flows`, loadVsIdle's snapshot): a flow
+ * recorded between two reads must never be in one and not the other.
  */
-export async function loadBenchmarks(db: Db, userId: string, v: Pick<VsIdleView, 'netDeposited' | 'series' | 'values'>): Promise<BenchmarkView[]> {
+export async function loadBenchmarks(db: Db, v: Pick<VsIdleView, 'netDeposited' | 'series' | 'values'>, recorded: readonly Flow[]): Promise<BenchmarkView[]> {
   if (v.netDeposited.status !== 'complete' || !v.series.length) return []
   const tv = new Map(v.values.map((p) => [p.day, p.usd]))
   const values = v.series.flatMap((p) => (tv.has(p.day) ? [{ day: p.day, usd: tv.get(p.day)! }] : []))
   if (values.length !== v.series.length) return []
-  const flows: BenchFlow[] = (await flowsOf(db, await sleevesOfUser(db, userId))).flatMap((f) => (f.kind === 'gap' ? [] : [{ t_s: f.t_s, kind: f.kind, usd: f.usd / 1e6 }]))
+  const flows = benchFlows(recorded)
   const first = flows.length ? dayOf(Math.min(...flows.map((f) => f.t_s)) - PRICE_LOOKBACK_DAYS * DAY_S) : BACKFILL_FROM
   const prices = await readPrices(db, first < BACKFILL_FROM ? first : BACKFILL_FROM)
   const out: BenchmarkView[] = []
   for (const asset of BENCHMARKS) {
-    if (asset === 'mix' && !mixDiffers(flows)) continue
+    if (asset === 'mix' && !(MIX_LISTED && mixDiffers(flows))) continue
     const series = benchmarkSeries(asset, flows, values, prices)
     if (series && series.length === values.length) out.push({ asset, series })
   }

@@ -599,13 +599,13 @@ export const fixtureClient: ApiClient = {
     if (reportFail) throw new ApiRequestError(429, { error: 'A report was made a moment ago. Wait a minute and try again.', code: 'READ_RATE_LIMITED' })
     return { blob: new Blob(['%PDF-1.4\n% fixture\n'], { type: 'application/pdf' }), filename: `mamoru-report-${q.from}-${q.to}.pdf` }
   },
-  vsIdle: () =>
+  vsIdle: (_k, benchmarks) =>
     delay({
       ...(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'partial' ? vsIdlePartial() : vsIdleFixture(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'down')),
       savingsUsd: brais === 'v23' ? V23_SAVINGS_USD : 0,
       pools: brais === 'v23' ? V23_POOLS : [],
       // ?bench (otto/mamoru#519): the /ops flag vs_benchmarks on: the pill's select with ETH, BTC and mix.
-      ...(param('bench') ? { benchmarks: fixtureBenchmarks(vsIdleFixture(param('vsidle') && new URLSearchParams(location.search).get('vsidle') === 'down')) } : {}),
+      ...(benchmarks && param('bench') ? { benchmarks: fixtureBenchmarks(vsIdleFixture(param('vsidle') && new URLSearchParams(location.search).get('vsidle') === 'down')) } : {}),
     }),
   yieldLedger: () =>
     delay({
@@ -897,7 +897,8 @@ export function fixtureBenchmarks(v: ReturnType<typeof vsIdleFixture>) {
     { t_s: noon(33), kind: 'out', usd: 50 },
   ]
   const mixFlows: BenchFlow[] = flows.map((f, i) => (i === 1 ? { ...f, token: { asset: 'ETH', amount: 150 / ethOn20 } } : f))
-  return (['ETH', 'BTC', 'mix'] as const).flatMap((asset) => {
+  // The mix is drawn only with ?benchmix: it is not listed for real accounts until Ot defines it (#519).
+  return (param('benchmix') ? (['ETH', 'BTC', 'mix'] as const) : (['ETH', 'BTC'] as const)).flatMap((asset) => {
     const series = benchmarkSeries(asset, asset === 'mix' ? mixFlows : flows, v.values, prices)
     return series ? [{ asset, series }] : []
   })

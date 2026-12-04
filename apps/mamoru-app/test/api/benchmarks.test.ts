@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { benchmarkSeries, loadBenchmarks, priceOn, type BenchFlow } from '../../src/api/accounts/benchmarks.ts'
+import { benchFlows, benchmarkSeries, loadBenchmarks, MIX_LISTED, mixDiffers, priceOn, type BenchFlow } from '../../src/api/accounts/benchmarks.ts'
+import type { Flow } from '../../src/api/accounts/value-series.ts'
 import { loadVsIdle } from '../../src/api/accounts/vs-idle.ts'
 import type { OwnerResponse } from '@mamoru/domain'
 import { memoryD1 } from './d1.ts'
@@ -50,6 +51,19 @@ describe('benchmarkSeries (otto/mamoru#519)', () => {
     expect(s[0]).toEqual({ day: '2026-11-03', holdUsd: 1600, netUsd: -40 })
     expect(s[1]).toEqual({ day: '2026-11-04', holdUsd: 1440, netUsd: -40 })
     expect(s[2]).toEqual({ day: '2026-11-05', holdUsd: 1350, netUsd: -50 })
+  })
+
+  test('review #530 (6): mix after a deficit: a withdrawal takes exactly its value, the USDC owed is a debt, not sold', () => {
+    // 100 USDC in, 150 out (50 owed), 200 of ETH in: worth 150. A 75 withdrawal sells 75 of ETH: 75 left, never 50.
+    const flows: BenchFlow[] = [
+      { t_s: t('2026-11-01'), kind: 'in', usd: 100 },
+      { t_s: t('2026-11-02'), kind: 'out', usd: 150 },
+      { t_s: t('2026-11-03'), kind: 'in', usd: 200, token: { asset: 'ETH', amount: 0.1 } },
+      { t_s: t('2026-11-04'), kind: 'out', usd: 75 },
+    ]
+    const eth = prices('ETH', { '2026-11-01': 2000, '2026-11-02': 2000, '2026-11-03': 2000, '2026-11-04': 2000, '2026-11-05': 3000 })
+    const s = benchmarkSeries('mix', flows, vals({ '2026-11-02': 0, '2026-11-03': 150, '2026-11-04': 75, '2026-11-05': 75 }), eth)!
+    expect(s.map((p) => p.holdUsd)).toEqual([-50, 150, 75, 0.0625 * 3000 - 50])
   })
 
   test('a withdrawal larger than the hold leaves it below zero (the gains taken out), as net deposited does', () => {
@@ -108,7 +122,7 @@ function seeded() {
   flow(143, 'monad-u1', 'in:0xb:0', '2026-11-02', 400)
   income(8453, 'base-u1')
   income(143, 'monad-u1')
-  const price = (asset: string, day: string, usd: number) => db.raw.exec(`INSERT INTO price_daily (asset, day, usd, source, updated_at) VALUES ('${asset}', '${day}', ${usd}, 'llama:chart', 'x')`)
+  const price = (asset: string, day: string, usd: number) => db.raw.exec(`INSERT INTO price_daily (asset, day, usd, source, price_at, updated_at) VALUES ('${asset}', '${day}', ${usd}, 'llama:chart', 0, 'x')`)
   for (const [d, eth, btc] of [['2026-11-01', 2000, 60_000], ['2026-11-02', 2200, 80_000], ['2026-11-03', 2100, 70_000]] as const) {
     price('ETH', d, eth)
     price('BTC', d, btc)
@@ -121,10 +135,11 @@ describe('loadBenchmarks (otto/mamoru#519)', () => {
 
   test('B on D1: Base and Monad flows, Total value of both chains, prices from the store', async () => {
     const db = seeded()
-    const v = await loadVsIdle(db, 'u1', NOW, true)
+    const snap: { flows?: Flow[] } = {}
+    const v = await loadVsIdle(db, 'u1', NOW, true, snap)
     const view = { ...v, netDeposited: { ...v.netDeposited, status: 'complete' as const } }
     expect(view.series.map((p) => p.netUsd)).toEqual([0, 0, 20])
-    const b = await loadBenchmarks(db, 'u1', view)
+    const b = await loadBenchmarks(db, view, snap.flows!)
     expect(b.map((x) => x.asset)).toEqual(['ETH', 'BTC']) // the mix is USDC: not listed
     const btc = b.find((x) => x.asset === 'BTC')!
     expect(btc.series).toEqual([
@@ -139,27 +154,71 @@ describe('loadBenchmarks (otto/mamoru#519)', () => {
 
   test('net deposited not complete: no benchmark; a price missing: that one is not listed', async () => {
     const db = seeded()
-    const v = await loadVsIdle(db, 'u1', NOW, true)
-    expect(await loadBenchmarks(db, 'u1', { ...v, netDeposited: { ...v.netDeposited, status: 'partial' } })).toEqual([])
+    const snap: { flows?: Flow[] } = {}
+    const v = await loadVsIdle(db, 'u1', NOW, true, snap)
+    expect(await loadBenchmarks(db, { ...v, netDeposited: { ...v.netDeposited, status: 'partial' } }, snap.flows!)).toEqual([])
     db.raw.exec(`DELETE FROM price_daily WHERE asset = 'BTC'`)
-    const b = await loadBenchmarks(db, 'u1', { ...v, netDeposited: { ...v.netDeposited, status: 'complete' } })
+    const b = await loadBenchmarks(db, { ...v, netDeposited: { ...v.netDeposited, status: 'complete' } }, snap.flows!)
     expect(b.map((x) => x.asset)).toEqual(['ETH'])
+  })
+
+  test('review #530 (5): the benchmarks use the flows the view was built from, not a later read', async () => {
+    const db = seeded()
+    const snap: { flows?: Flow[] } = {}
+    const v = await loadVsIdle(db, 'u1', NOW, true, snap)
+    // A Monad deposit lands in D1 after Total value and the USDC series were built: it is in neither, nor in the benchmark.
+    db.raw.exec(`INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (143, 'monad-u1', 'in:0xc:0', 'in', ${t('2026-11-03')}, ${1000 * U}, 'x')`)
+    const b = await loadBenchmarks(db, { ...v, netDeposited: { ...v.netDeposited, status: 'complete' } }, snap.flows!)
+    expect(b.find((x) => x.asset === 'BTC')!.series.at(-1)).toEqual({ day: '2026-11-03', holdUsd: 1050, netUsd: -30 })
+  })
+
+  test('review #530 (6): deposits reach the math with their token; the mix stays unlisted until Ot defines it', async () => {
+    expect(MIX_LISTED).toBe(false)
+    const recorded: Flow[] = [
+      { kind: 'in', t_s: t('2026-11-01'), usd: 100 * U, chain_id: 8453 },
+      { kind: 'in', t_s: t('2026-11-02'), usd: 200 * U, chain_id: 8453, token: { asset: 'ETH', amount: 0.1 } },
+      { kind: 'out', t_s: t('2026-11-03'), usd: 50 * U, chain_id: 8453 },
+      { kind: 'gap', t_s: t('2026-11-03'), usd: 0, chain_id: 8453 },
+    ]
+    const f = benchFlows(recorded)
+    expect(f).toEqual([
+      { t_s: t('2026-11-01'), kind: 'in', usd: 100, token: { asset: 'USDC', amount: 100 } },
+      { t_s: t('2026-11-02'), kind: 'in', usd: 200, token: { asset: 'ETH', amount: 0.1 } },
+      { t_s: t('2026-11-03'), kind: 'out', usd: 50 },
+    ])
+    expect(mixDiffers(f)).toBe(true)
   })
 })
 
 describe('GET .../vs-idle behind the /ops flag vs_benchmarks (otto/mamoru#519)', () => {
-  test('off (or scoped to another account): no `benchmarks`, the view is today\'s; on for the account: it is there', async () => {
+  test('off (or scoped elsewhere): the session does not say it, and the route without ?benchmarks reads no flag; on: both', async () => {
     const h = harness(() => new Date('2026-11-29T09:30:00.000Z'))
     const res = await register(h, PASSKEY_A)
     const { accountKey } = (await res.json()) as OwnerResponse
     const cookie = sessionCookie(res)
-    const read = async () => (await (await h.request(`/api/accounts/${accountKey}/vs-idle`, { cookie })).json()) as { benchmarks?: unknown[] }
+    let flagReads = 0
+    const prepare = h.db.prepare
+    h.db.prepare = (sql: string) => {
+      if (sql.includes('ops_flag_changes')) flagReads++
+      return prepare(sql)
+    }
+    const read = async (q = '') => (await (await h.request(`/api/accounts/${accountKey}/vs-idle${q}`, { cookie })).json()) as { benchmarks?: unknown[] }
+    const session = async () => ((await (await h.request('/api/session', { cookie })).json()) as { vsBenchmarks?: boolean }).vsBenchmarks
     let n = 0
     const flag = (scope: string) => h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('vs_benchmarks', 1, 'ot', 'test', ?, ?)`).run(`2026-11-29T00:00:0${n++}Z`, scope)
+    // review #530 (7): the plain read (what the SPA sends while the session does not carry the flag) adds no flag read.
+    flagReads = 0
     expect('benchmarks' in (await read())).toBe(false)
+    expect(flagReads).toBe(0)
+    expect(await session()).toBeUndefined()
     flag('acct_someone_else')
-    expect('benchmarks' in (await read())).toBe(false)
+    expect(await session()).toBeUndefined()
+    expect('benchmarks' in (await read('?benchmarks=1'))).toBe(false) // asked, but out of scope
     flag(accountKey)
-    expect((await read()).benchmarks).toEqual([]) // no value yet: nothing to compare
+    expect(await session()).toBe(true)
+    flagReads = 0
+    expect('benchmarks' in (await read())).toBe(false)
+    expect(flagReads).toBe(0)
+    expect((await read('?benchmarks=1')).benchmarks).toEqual([]) // no value yet: nothing to compare
   })
 })

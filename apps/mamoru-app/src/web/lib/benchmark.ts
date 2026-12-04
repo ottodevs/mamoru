@@ -1,5 +1,6 @@
 // otto/mamoru#519: the benchmark math, pure (no D1, no DOM): the API (api/accounts/benchmarks.ts) computes the series
 // here and the dev fixtures draw theirs with it. The definition is on the ticket and in api/accounts/benchmarks.ts.
+// Every flow changes the hold by exactly its value at its day's prices (a deposit adds, a withdrawal takes away).
 export type BenchmarkAsset = 'ETH' | 'BTC' | 'mix'
 export const BENCHMARKS: readonly BenchmarkAsset[] = ['ETH', 'BTC', 'mix']
 export const PRICE_LOOKBACK_DAYS = 3
@@ -59,12 +60,19 @@ export function benchmarkSeries(asset: BenchmarkAsset | 'USDC', flows: readonly 
       add(tok.asset, tok.amount)
       return true
     }
-    // A withdrawal takes the same fraction of every token held, at its day's prices; the rest is negative USDC.
-    const v = worth(day)
-    if (v === null) return false
-    const frac = v > 0 ? Math.min(1, f.usd / v) : 0
+    // A withdrawal of X sells the same fraction of every token held (the positive amounts), worth X in all at its day's
+    // prices; what they cannot cover is owed as negative USDC. The hold falls by exactly X, whatever was owed before (a
+    // USDC deficit is a debt, not something to sell): review of #530.
+    let gross = 0
+    for (const [t, n] of held) {
+      if (n <= 0) continue
+      const p = priceOn(prices, t, day)
+      if (p === null) return false
+      gross += n * p
+    }
+    const frac = gross > 0 ? Math.min(1, f.usd / gross) : 0
     for (const [t, n] of held) if (n > 0) held.set(t, n * (1 - frac))
-    add('USDC', -(f.usd - frac * Math.max(0, v)))
+    add('USDC', -(f.usd - frac * gross))
     return true
   }
   const out: BenchPoint[] = []
@@ -78,6 +86,11 @@ export function benchmarkSeries(asset: BenchmarkAsset | 'USDC', flows: readonly 
     out.push({ day: p.day, holdUsd: cents(hold) / 100, netUsd: (cents(p.usd) - cents(hold)) / 100 })
   }
   return out
+}
+
+/** A recorded flow as the benchmarks read it: a deposit carries its token (USDC unless the flow names another). */
+export function benchFlows(flows: readonly { kind: 'in' | 'out' | 'gap'; t_s: number; usd: number; token?: { asset: string; amount: number } }[]): BenchFlow[] {
+  return flows.flatMap((f) => (f.kind === 'gap' ? [] : [{ t_s: f.t_s, kind: f.kind, usd: f.usd / 1e6, ...(f.kind === 'in' ? { token: f.token ?? { asset: 'USDC', amount: f.usd / 1e6 } } : {}) }]))
 }
 
 /** The mix is worth listing only when it holds a token other than USDC; otherwise it is vs. idle USDC. */

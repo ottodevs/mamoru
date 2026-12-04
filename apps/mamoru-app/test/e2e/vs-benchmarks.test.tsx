@@ -15,8 +15,8 @@ describe('vs. benchmarks in the top row (#519)', () => {
     expect(html).not.toContain('data-testid="vs-bench"')
   })
 
-  test('with benchmarks: a select of USDC, ETH, BTC and mix, USDC first and selected', () => {
-    const { html } = render(<TopRow v={{ ...v, benchmarks }} total="1,039.16" mamoruAprPct={null} />)
+  test('with benchmarks: a select of USDC first, then each benchmark the API sent (mix only when sent)', () => {
+    const { html } = render(<TopRow v={{ ...v, benchmarks: [...benchmarks, { asset: 'mix' as const, series: benchmarks[0]!.series }] }} total="1,039.16" mamoruAprPct={null} />)
     expect(html).toContain('data-testid="vs-bench"')
     expect([...html.matchAll(/<option value="([^"]+)"[^>]*>([^<]+)<\/option>/g)].map((m) => `${m[1]}:${m[2]}`)).toEqual(['USDC:vs. idle USDC', 'ETH:vs. idle ETH', 'BTC:vs. idle BTC', 'mix:vs. mix'])
   })

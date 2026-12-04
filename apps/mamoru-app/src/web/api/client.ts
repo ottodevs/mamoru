@@ -107,7 +107,8 @@ export type ApiClient = {
   stats(): Promise<StatsView>
   /** Spec 013 STATS-R14: the owner's total value by UTC day, every chain. */
   valueSeries(accountKey: string): Promise<ValueSeriesView>
-  vsIdle(accountKey: string): Promise<VsIdleView>
+  /** `benchmarks`: ask for the pill's other benchmarks (otto/mamoru#519), only while the session's `vsBenchmarks` is on. */
+  vsIdle(accountKey: string, benchmarks?: boolean): Promise<VsIdleView>
   /** otto/mamoru#475, #476: the one-page PDF of the account for UTC days `from`..`to`, as a file to save. */
   report(accountKey: string, q: { from: string; to: string; preset: 'last' | 'start' | 'custom' }): Promise<{ blob: Blob; filename: string }>
   ops(accountKey: string): Promise<{ ops: OpView[] }>
@@ -218,7 +219,7 @@ export const httpClient: ApiClient = {
   yieldLedger: (k) => request<YieldLedgerView>(acct(k, 'yield')),
   stats: () => request<StatsView>('/api/stats'),
   valueSeries: (k) => request<ValueSeriesView>(acct(k, 'value-series')),
-  vsIdle: (k) => request<VsIdleView>(acct(k, 'vs-idle')),
+  vsIdle: (k, benchmarks) => request<VsIdleView>(acct(k, benchmarks ? 'vs-idle?benchmarks=1' : 'vs-idle')),
   report: async (k, q) => {
     const res = await fetch(acct(k, `report?${new URLSearchParams(q).toString()}`), { credentials: 'same-origin', headers: { accept: 'application/pdf' } })
     if (!res.ok) throw new ApiRequestError(res.status, (await res.json().catch(() => null)) as ApiError | null)

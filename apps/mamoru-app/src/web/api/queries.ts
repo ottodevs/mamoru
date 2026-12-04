@@ -218,9 +218,10 @@ export function useValueSeries(accountKey: string | undefined) {
 }
 
 /** otto/mamoru#380: the Portfolio's net against idle USDC, its rows, series and APR. No retry: a failure shows n/a. */
-export function useVsIdle(accountKey: string | undefined) {
+export function useVsIdle(accountKey: string | undefined, benchmarks = false) {
   const api = useApi()
-  return useQuery({ queryKey: queryKeys.vsIdle(accountKey ?? ''), queryFn: () => api.vsIdle(accountKey as string), enabled: accountKey !== undefined, retry: false, refetchInterval: 5 * 60_000 })
+  // otto/mamoru#519: `benchmarks` only while the session says the /ops flag vs_benchmarks covers the account.
+  return useQuery({ queryKey: [...queryKeys.vsIdle(accountKey ?? ''), benchmarks ? 'benchmarks' : 'usdc'], queryFn: () => api.vsIdle(accountKey as string, benchmarks), enabled: accountKey !== undefined, retry: false, refetchInterval: 5 * 60_000 })
 }
 
 /** The account address on chains Mamoru does not run on (a transfer sent on the wrong network). Slow poll, no retry: a failure shows nothing. */
