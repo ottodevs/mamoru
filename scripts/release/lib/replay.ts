@@ -73,6 +73,8 @@ export type ReplayComparison = {
   threw: number
   /** Recorded inputs whose policy was not in the policies log. */
   noPolicy: number
+  /** Lines of the replay log that could not be read. */
+  bad: number
   diffs: ReplayDiff[]
   verdict: ReplayVerdict
   why: string
@@ -86,9 +88,10 @@ export function sameDecision(live: ReplayDecision, got: Replayed['got']): boolea
 /**
  * The verdict of a replay. diverge: any input decided otherwise, or one the candidate's decide threw on (the live
  * operator recorded it, so a build that cannot decide on it would fail in production the same way). insufficient: under
- * REPLAY_MIN_LINES replayed reviews. agree: every replayed input decided the same.
+ * REPLAY_MIN_LINES replayed reviews, or any recorded input left out (a line that could not be read, a policy not
+ * found): a replay that did not see every input cannot say agree. agree: every recorded input decided the same.
  */
-export function compareReplay(results: readonly Replayed[], o: { from: number; to: number; noPolicy?: number }): ReplayComparison {
+export function compareReplay(results: readonly Replayed[], o: { from: number; to: number; noPolicy?: number; bad?: number }): ReplayComparison {
   let same = 0
   let threw = 0
   const diffs: ReplayDiff[] = []
@@ -112,9 +115,12 @@ export function compareReplay(results: readonly Replayed[], o: { from: number; t
   } else if (results.length < REPLAY_MIN_LINES) {
     verdict = 'insufficient'
     why = `${results.length} recorded input(s) replayed, under ${REPLAY_MIN_LINES}`
+  } else if ((o.noPolicy ?? 0) + (o.bad ?? 0) > 0) {
+    verdict = 'insufficient'
+    why = `recorded inputs left out: ${o.bad ?? 0} line(s) not read, ${o.noPolicy ?? 0} without their policy`
   } else {
     verdict = 'agree'
     why = `all ${results.length} recorded inputs decided the same`
   }
-  return { window: { from: new Date(o.from).toISOString(), to: new Date(o.to).toISOString() }, replayed: results.length, same, differing, threw, noPolicy: o.noPolicy ?? 0, diffs, verdict, why }
+  return { window: { from: new Date(o.from).toISOString(), to: new Date(o.to).toISOString() }, replayed: results.length, same, differing, threw, noPolicy: o.noPolicy ?? 0, bad: o.bad ?? 0, diffs, verdict, why }
 }

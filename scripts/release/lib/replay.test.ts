@@ -32,6 +32,12 @@ describe('replay verdict', () => {
     expect(threw).toMatchObject({ verdict: 'diverge', differing: 1, threw: 1 })
     expect(threw.diffs[0]!.candidate).toEqual({ error: 'cannot read properties of undefined' })
   })
+  test('a recorded input left out (a line not read, a policy not found) keeps a replay from saying agree', () => {
+    const rs = Array.from({ length: REPLAY_MIN_LINES + 5 }, (_, i) => same(rec(i)))
+    expect(compareReplay(rs, { ...window, noPolicy: 1 })).toMatchObject({ verdict: 'insufficient', noPolicy: 1 })
+    expect(compareReplay(rs, { ...window, bad: 1 })).toMatchObject({ verdict: 'insufficient', bad: 1 })
+    expect(compareReplay(rs, window).verdict).toBe('agree')
+  })
   test('the premise hash is not compared; kind, reason, code and proposal are', () => {
     const r = rec(1)
     expect(sameDecision(r.decision, { kind: 'hold', reason: 'DECIDE_IN_RANGE', code: 'DECIDE_HOLD', proposal: null })).toBe(true)
