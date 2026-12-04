@@ -20,7 +20,7 @@ import { withSnapshot } from './lib/snapshot.ts'
 import { currentVersionId, deploy, describeFailure, rollback as rollbackTo, rollbackCommand } from './lib/wrangler.ts'
 import { smokeTest, printSmoke } from './lib/smoke.ts'
 import { appendReleaseLog, readReleaseLog } from './lib/release-log.ts'
-import { goodProdRecord, HOTFIX_SOAK_HOURS, hotfixTarget, readHotfixFacts } from './lib/hotfix.ts'
+import { goodProdRecord, HOTFIX_SOAK_HOURS, hotfixTarget, promisedSoak, readHotfixFacts } from './lib/hotfix.ts'
 import { prodSha } from './lib/train.ts'
 
 const root = new URL('../../', import.meta.url).pathname
@@ -62,8 +62,7 @@ const hotfixFacts =
 if (hotfixFacts) {
   // A hotfix soaks at least HOTFIX_SOAK_HOURS, and at least what its beta deploy promised; it goes on top of what
   // production runs now, by Cloudflare, not only by the log.
-  const promised = records.filter((r) => r.env === 'beta' && r.sha === sha && r.hotfixPr === run.hotfixPr).at(-1)?.soakHours ?? 0
-  const floor = Math.max(HOTFIX_SOAK_HOURS, promised)
+  const floor = Math.max(HOTFIX_SOAK_HOURS, promisedSoak(records, sha, run.hotfixPr!))
   if (soakOptions.minHours < floor) refuse(`hotfix #${run.hotfixPr} soaks at least ${floor} h on beta; asked ${soakOptions.minHours} h.`)
   const logged = hotfixFacts.prod ? goodProdRecord(records, hotfixFacts.prod)?.versionId : undefined
   const live = await currentVersionId(stableAppDir, '').catch(() => refuse('could not read the production version Cloudflare runs.'))

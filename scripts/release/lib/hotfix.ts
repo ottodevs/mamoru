@@ -31,6 +31,11 @@ export function goodProdRecord(records: readonly ReleaseRecord[], sha: string): 
   return records.filter((r) => r.env === 'prod' && r.sha === sha && r.smokeOk && !r.rolledBack).sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0]
 }
 
+/** The soak promised for a hotfix build: the largest asked by any of its beta deploys. A later deploy never lowers it. */
+export function promisedSoak(records: readonly ReleaseRecord[], sha: string, pr: number): number {
+  return Math.max(0, ...records.filter((r) => r.env === 'beta' && r.sha === sha && r.hotfixPr === pr).map((r) => r.soakHours ?? 0))
+}
+
 const newestBeta = (records: readonly ReleaseRecord[]) => records.filter((r) => r.env === 'beta').sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0]
 
 export type HotfixFacts = {
@@ -74,7 +79,7 @@ export type HotfixStep =
   | { kind: 'build'; prod: string; reason: string }
   | { kind: 'beta'; sha: string; reason: string }
   | { kind: 'wait'; sha: string; reason: string }
-  | { kind: 'prod'; sha: string; reason: string }
+  | { kind: 'prod'; sha: string; minHours: number; reason: string }
   | { kind: 'restore-beta'; reason: string }
   | { kind: 'done'; reason: string }
 
@@ -117,19 +122,19 @@ export function hotfixStep(input: HotfixInput): HotfixStep {
   if (input.branchHead === null) return { kind: 'build', prod, reason: `${hotfixBranch(pr, prod)} from ${short(prod)}, what production runs, with the commits of #${pr}.` }
   const sha = input.branchHead
   const onBeta = !!lastBeta && lastBeta.sha === sha && lastBeta.hotfixPr === pr
-  // A build that failed (its beta smoke test, or in production) is never tried again; beta goes back to its branch first.
-  const failedProd = records.some((r) => r.env === 'prod' && r.sha === sha && (!r.smokeOk || r.rolledBack))
-  const failedBeta = records.some((r) => r.env === 'beta' && r.sha === sha && r.hotfixPr === pr && !r.smokeOk)
-  if (failedProd || failedBeta) {
-    const why = failedProd ? `${short(sha)} failed in production and was rolled back` : `the beta deploy of hotfix ${short(sha)} failed its smoke test`
+  // A build that failed in production is never tried again; beta goes back to its branch first.
+  if (records.some((r) => r.env === 'prod' && r.sha === sha && (!r.smokeOk || r.rolledBack))) {
+    const why = `${short(sha)} failed in production and was rolled back`
     return onBeta ? { kind: 'restore-beta', reason: `${why}: beta goes back to origin/beta at ${short(input.beta)}; then fix forward with a new pull request.` } : { kind: 'refuse', reason: `${why}: fix forward with a new pull request.` }
   }
+  // A failed smoke test on beta puts beta back; the next run deploys the build to beta again (a retry, its soak from zero).
+  if (onBeta && !lastBeta!.smokeOk) return { kind: 'restore-beta', reason: `the beta deploy of hotfix ${short(sha)} failed its smoke test: beta goes back to origin/beta at ${short(input.beta)}. Run again to retry, or fix forward.` }
   if (!onBeta) return { kind: 'beta', sha, reason: `${short(sha)} to beta for a soak of ${input.soakHours} h.` }
   // The soak asked when the build went to beta binds every later run: a run may ask more, never less.
-  const minHours = Math.max(input.soakHours, lastBeta!.soakHours ?? 0)
+  const minHours = Math.max(input.soakHours, promisedSoak(records, sha, pr))
   const soak = soakVerdict(records, sha, input.now, { minHours })
   if (!soak.ok) return soak.hours === undefined ? { kind: 'refuse', reason: soak.reason } : { kind: 'wait', sha, reason: soak.reason }
-  return { kind: 'prod', sha, reason: `${short(sha)} soaked ${(Math.floor(soak.hours! * 100) / 100).toFixed(2)} h on beta.` }
+  return { kind: 'prod', sha, minHours, reason: `${short(sha)} soaked ${(Math.floor(soak.hours! * 100) / 100).toFixed(2)} h on beta.` }
 }
 
 // ---- reads (git and GitHub) -------------------------------------------------------------------------------------------

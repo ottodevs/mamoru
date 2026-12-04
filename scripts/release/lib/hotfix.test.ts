@@ -5,7 +5,7 @@ import { describe, expect, it } from 'bun:test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { HOTFIX_SOAK_HOURS, hotfixBranch, hotfixStep, hotfixTarget, patchId, type HotfixFacts, type HotfixInput } from './hotfix.ts'
+import { HOTFIX_SOAK_HOURS, hotfixBranch, hotfixStep, hotfixTarget, patchId, promisedSoak, type HotfixFacts, type HotfixInput } from './hotfix.ts'
 import type { ReleaseRecord } from './release-log.ts'
 
 const sha = (c: string) => c.repeat(40)
@@ -88,18 +88,23 @@ describe('hotfixStep: build, beta, soak, production, beta back', () => {
     expect(hotfixStep(input({ soakHours: 0.1 }))).toMatchObject({ kind: 'refuse' })
     expect(hotfixStep(input({ soakHours: Number.NaN }))).toMatchObject({ kind: 'refuse' })
   })
-  it('a beta smoke test that failed: beta goes back, then it stops', () => {
+  it('a beta smoke test that failed: beta goes back, and the next run retries with a fresh soak', () => {
     const failed = [...baseRecords, rec('beta', H, hoursAgo(1), { hotfixPr: 540, smokeOk: false })]
     expect(hotfixStep(input({ branchHead: H, records: failed }))).toMatchObject({ kind: 'restore-beta' })
-    const back = [...failed, rec('beta', B, hoursAgo(0.5))]
-    const r = hotfixStep(input({ branchHead: H, records: back }))
-    expect(r.kind).toBe('refuse')
-    expect(r.reason).toContain('failed its smoke test')
+    const back = [...failed, rec('beta', B, hoursAgo(0.9))]
+    expect(hotfixStep(input({ branchHead: H, records: back }))).toMatchObject({ kind: 'beta', sha: H })
+    // A retry that passes soaks from its own deploy, and ships.
+    const retried = [...back, rec('beta', H, hoursAgo(0.6), { hotfixPr: 540, soakHours: 0.5 })]
+    expect(hotfixStep(input({ branchHead: H, records: retried }))).toMatchObject({ kind: 'prod', sha: H })
   })
-  it('the soak asked when the build went to beta binds later runs', () => {
+  it('the soak asked when the build went to beta binds later runs, and the prod step carries it', () => {
     const soaking = [...baseRecords, rec('beta', H, hoursAgo(1), { hotfixPr: 540, soakHours: 4 })]
     expect(hotfixStep(input({ branchHead: H, records: soaking }))).toMatchObject({ kind: 'wait' })
-    expect(hotfixStep(input({ branchHead: H, records: [...baseRecords, rec('beta', H, hoursAgo(4.1), { hotfixPr: 540, soakHours: 4 })] }))).toMatchObject({ kind: 'prod' })
+    expect(hotfixStep(input({ branchHead: H, records: [...baseRecords, rec('beta', H, hoursAgo(4.1), { hotfixPr: 540, soakHours: 4 })] }))).toMatchObject({ kind: 'prod', minHours: 4 })
+    // A later beta deploy of the same build asking less does not lower it.
+    const lowered = [...baseRecords, rec('beta', H, hoursAgo(1.2), { hotfixPr: 540, soakHours: 4 }), rec('beta', H, hoursAgo(1), { hotfixPr: 540, soakHours: 0.5 })]
+    expect(promisedSoak(lowered, H, 540)).toBe(4)
+    expect(hotfixStep(input({ branchHead: H, records: lowered }))).toMatchObject({ kind: 'wait' })
   })
   it('once production runs it, beta goes back to origin/beta, then it is done', () => {
     const shipped = [...baseRecords, rec('beta', H, hoursAgo(1), { hotfixPr: 540 }), rec('prod', H, hoursAgo(0.1), { hotfixPr: 540, hotfix: 'withdrawals answer 500' })]
@@ -164,6 +169,19 @@ describe('a cherry-pick onto production keeps the patch id of the change on main
       expect(await patchId((await git('diff', '-U0', prod, head)).text())).toBe(reviewed)
       // With context the ids differ (b vs B2 around the fix): why the comparison uses -U0.
       expect(await patchId((await git('diff', prod, head)).text())).not.toBe(await patchId((await git('diff', `${fix}^`, fix)).text()))
+      // A binary file is part of the id: another byte, another id.
+      await writeFile(join(dir, 'b.bin'), Buffer.from([0, 1, 2]))
+      await git('add', 'b.bin')
+      await git('commit', '-qm', 'bin')
+      const binBase = (await git('rev-parse', 'HEAD')).text().trim()
+      await writeFile(join(dir, 'b.bin'), Buffer.from([0, 1, 3]))
+      await git('commit', '-qam', 'bin 3')
+      const one = await patchId((await git('diff', '--binary', '-U0', binBase, 'HEAD')).text())
+      await writeFile(join(dir, 'b.bin'), Buffer.from([0, 1, 4]))
+      await git('commit', '-qam', 'bin 4')
+      expect(one).not.toBe('')
+      expect(await patchId((await git('diff', '--binary', '-U0', binBase, 'HEAD')).text())).not.toBe(one)
+      await git('checkout', '-q', '--detach', head)
       // Anything more on the build changes the id.
       await lines(['a', 'b', 'c', 'D-fixed', 'e', 'f', 'extra'])
       await git('commit', '-qam', 'extra')
