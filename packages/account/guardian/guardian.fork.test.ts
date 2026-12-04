@@ -27,7 +27,7 @@ import { PASSKEY_SCALARS, SoftwarePasskey, signSafeTxWithPasskey } from '../../s
 import { encodeWebAuthnSignature, safeContractSignature, type LiveAccount } from '../live/index.ts'
 import { accountSetup, counterfactualAddress } from '../recovery/index.ts'
 import { handleOpsData, userOpHash } from '../sessions/index.ts'
-import { createProxyCall, execTransactionData, signSafeTx, webAuthnSigner, type SafeTx } from '../safe/index.ts'
+import { createProxyCall, execTransactionData, SAFE_MODULE_SETUP, SAFE_MODULE_SETUP_CODEHASH, signSafeTx, webAuthnSigner, type SafeTx } from '../safe/index.ts'
 import { ownerUserOp, ownerUserOpSignature, safeOpHash, userOpLogs } from '../userop/index.ts'
 import {
   cancelRecoveryTx,
@@ -135,6 +135,8 @@ for (const chain of CHAINS) {
     test('the module code is the one the library pins', async () => {
       const code = await pc.getCode({ address: MODULE })
       expect(keccak256(code!)).toBe(RECOVERY_MODULE_CODEHASH)
+      // Safe's SafeModuleSetup, which enables the module inside a new account's setup.
+      expect(keccak256((await pc.getCode({ address: SAFE_MODULE_SETUP }))!)).toBe(SAFE_MODULE_SETUP_CODEHASH)
     })
 
     test(
