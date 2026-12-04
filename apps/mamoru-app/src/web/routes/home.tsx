@@ -1876,7 +1876,7 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain }
   // otto/mamoru#521: on the deposit-first Portfolio the card is the action; the header keeps its title only.
   // otto/mamoru#475: REPORT and its period card on Portfolio, while the /ops flag user_report covers the account.
-  const report = tab === 'portfolio' && sessionData?.userReport === true && chain.chainId === BASE_SLEEVE.chainId ? <ReportAction accountKey={accountKey} since={vsIdle.data?.since ?? null} /> : undefined
+  const report = tab === 'portfolio' && sessionData?.userReport === true && chain.chainId === BASE_SLEEVE.chainId ? <ReportAction key={accountKey} accountKey={accountKey} since={vsIdle.data?.since ?? null} /> : undefined
   const head = <TabHead tab={tab} actions={example || (tab === 'portfolio' && empty) ? null : { onAdd: addMoney, onWithdraw: () => withdraw(), ...actionsOff, report }} />
   const engineShown = plan?.line ?? (f ? (progressLine(f.progress) ?? engineLine(f)) : null)
   // No live read and no past one: said in the frame. Waiting for the first read: a placeholder in the tab.
