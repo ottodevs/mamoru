@@ -20,7 +20,8 @@ function fakeTail() {
   const fns: ((e: TailEvent) => void)[] = []
   const t = {
     on: true,
-    cursor: 1_000n as bigint | null,
+    // Where the tail is when a Safe enters the watch: reads from there on can be covered (otto/mamoru#541).
+    cursor: 200n as bigint | null,
     room: true,
     learned: [] as { sel: Selection; from: bigint; evict?: boolean }[],
     learn: (sel: Selection, from: bigint, opts: { evict?: boolean } = {}) => (t.learned.push({ sel, from, evict: opts.evict }), t.room),
@@ -143,9 +144,32 @@ describe('FundingTailWatch.covers', () => {
     w.watch('c', OTHER, 300n)
     expect(moved).toEqual([])
     w.watch('a', SAFE, 300n)
+    t.cursor = 300n
     expect(w.covers(SAFE, read(300n, clock.t))).toBe(true)
     // Every learn asked never to evict, and the watch has no way to unlearn: the tail's TTL drops what nobody asks for.
     expect(t.learned.every((l) => l.evict === false)).toBe(true)
+  })
+  test('a read taken while the Safe was not watched is not covered once it is watched again (logs of it went unrecorded)', () => {
+    const t = fakeTail()
+    const { w, clock } = watchOver(t)
+    const safeAt = (i: number) => `0x${(i + 1).toString(16).padStart(40, '0')}`
+    t.cursor = 300n
+    w.watch('a', SAFE, 300n)
+    for (let i = 1; i < MAX_WATCHED_SAFES; i++) w.watch(`a${i}`, safeAt(i), 300n)
+    clock.t += WATCHED_SAFE_IDLE_MS
+    for (let i = 1; i < MAX_WATCHED_SAFES; i++) w.watch(`a${i}`, safeAt(i), 300n)
+    // SAFE is let go; 'b' reads it at 400 with the list full, so it is not watched.
+    w.watch('c', OTHER, 300n)
+    t.cursor = 400n
+    w.watch('b', SAFE, 400n)
+    // A Transfer to SAFE at 405 is read by the tail (its selections live on) but not recorded: SAFE is not watched.
+    t.tell({ logs: [log(405n, USDC, [TRANSFER_TOPIC, pad(OTHER), pad(SAFE)])] })
+    // Room again; b's cached read at 400 asks for SAFE, which enters with the tail at 410.
+    clock.t += WATCHED_SAFE_IDLE_MS
+    t.cursor = 410n
+    w.watch('b', SAFE, 400n)
+    expect(w.covers(SAFE, read(400n, clock.t))).toBe(false)
+    expect(w.covers(SAFE, read(410n, clock.t))).toBe(true)
   })
 })
 
@@ -156,6 +180,7 @@ describe('FundingTailWatch events', () => {
     w.watch('a', SAFE, 200n)
     w.watch('b', SAFE, 200n)
     w.watch('c', OTHER, 200n)
+    t.cursor = 1_000n
     t.tell({ logs: [log(201n, USDC, [TRANSFER_TOPIC, pad(OTHER), pad(SAFE)]), log(201n, safe, ['0x01'], 1)] })
     expect(moved.sort()).toEqual(['a', 'b', 'c'])
     // A provider behind the tail: its read at 200 is before what moved at 201. A read at 201 or after is kept.
