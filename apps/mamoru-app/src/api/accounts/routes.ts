@@ -9,6 +9,8 @@ import { ownedSleeve } from '../sleeves.ts'
 import { loadYieldLedger } from './yield.ts'
 import { loadValueSeries } from './value-series.ts'
 import { loadVsIdle } from './vs-idle.ts'
+import { loadBenchmarks } from './benchmarks.ts'
+import { vsBenchmarksFor } from '../ops-flags.ts'
 import { reportRoute } from '../report/route.ts'
 
 export const accounts = new Hono<AppEnv>()
@@ -67,7 +69,10 @@ accounts.get('/:accountKey/vs-idle', async (c) => {
   const account = await ownedSleeve(c, session.userId, accountKey)
   if (!account) return accountNotFound(c)
   c.set('accountKey', account.account_key)
-  return c.json(await loadVsIdle(c.env.DB, session.userId, c.var.now()))
+  const view = await loadVsIdle(c.env.DB, session.userId, c.var.now())
+  // otto/mamoru#519: the other benchmarks of the pill, only while the /ops flag vs_benchmarks covers the account.
+  if (await vsBenchmarksFor(c.env.DB, { accountKey: account.account_key, address: account.address })) view.benchmarks = await loadBenchmarks(c.env.DB, session.userId, view)
+  return c.json(view)
 })
 
 // GET /api/accounts/:accountKey/report?from&to -> application/pdf (otto/mamoru#476): the one-page report of the owner's

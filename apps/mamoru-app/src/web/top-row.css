@@ -40,6 +40,11 @@
 .tr-dep { margin: 12px 0 0; font-size: 13.5px; color: var(--color-stone); }
 .tr-dep b { color: var(--color-ink); font-weight: 400; }
 
+/* otto/mamoru#519: the label above the pill as a select (vs. idle USDC · ETH · BTC · mix): the same type, a caret after it. */
+.tr-sel { position: relative; display: flex; width: fit-content; gap: 6px; cursor: pointer; }
+.tr-sel select { all: unset; cursor: pointer; font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit; padding: 2px 16px 2px 0; border-bottom: 1.5px solid var(--color-ink); }
+.tr-sel svg { position: absolute; right: 0; top: 50%; width: 10px; height: 7px; transform: translateY(-50%); pointer-events: none; }
+.tr-sel select:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
 .tr-pw { position: relative; display: inline-block; margin-top: 8px; }
 .tr-pill { all: unset; box-sizing: border-box; cursor: pointer; display: inline-flex; align-items: center; gap: 14px; padding: 10px 14px 10px 24px; border-radius: 40px; font-family: var(--font-serif); font-size: 46px; line-height: 1.1; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .tr-pill .u { font-family: var(--font-mono); font-size: 17px; letter-spacing: .12em; }

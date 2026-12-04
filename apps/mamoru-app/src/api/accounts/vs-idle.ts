@@ -35,6 +35,7 @@
 //   fees in) less the Mamoru fee owed, so with a complete baseline it is `deposited + net`. `apr24h` is APR · last 24 h, the same
 //   definition as the 30-day one over the last day of income (realized only) and of worked capital.
 import type { Db } from '../env.ts'
+import type { BenchmarkView } from './benchmarks.ts'
 import { loadEarned } from '../earned.ts'
 import { loadVaultSavingsUsd } from '../savings-ledger.ts'
 import { sleevesOfUser } from './store.ts'
@@ -103,6 +104,11 @@ export type VsIdleView = {
    * deposited is not vouched yet. Gross closes (value-series) when the fee is unknown, as Total value then is.
    */
   values: { day: string; usd: number }[]
+  /**
+   * otto/mamoru#519, only while the /ops flag vs_benchmarks covers the account (routes.ts): the other benchmarks the
+   * pill can select, each on the days of `series` (accounts/benchmarks.ts). Absent: the pill is vs. idle USDC alone.
+   */
+  benchmarks?: BenchmarkView[]
 }
 export type SeriesPoint = { day: string; netUsd: number; yieldUsd: number; costsUsd: number; feeUsd: number }
 

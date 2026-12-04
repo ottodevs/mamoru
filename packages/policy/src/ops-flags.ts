@@ -11,7 +11,7 @@ type OpsFlagDef = {
   /** Required, no default: honors an account/environment scope in the `accounts` column (true) or is global only (false). */
   scopable: boolean
   /** App flags carried on the session: the SessionView field set when the flag is on for the account. */
-  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers'
+  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks'
 }
 
 export const OPS_FLAGS = {
@@ -200,6 +200,18 @@ export const OPS_FLAGS = {
     description: 'A stopped account (Stop sent, or permissions removed outside the app) shows "Mamoru is stopped" in the NEEDS YOUR SIGNATURE band with its restart, on every tab, instead of a note next to the restart (otto/mamoru#516). Scopable to accounts.',
   },
   /**
+   * otto/mamoru#519, default off, app only (the operator ignores it): the Portfolio's "vs. idle" pill becomes a select:
+   * vs. idle USDC (as today), vs. idle ETH, vs. idle BTC and vs. mix (the tokens deposited, held as they came), from
+   * Mamoru's own daily price store (D1 price_daily, refreshed by the app Worker's cron only while this flag is on for
+   * anyone). Scopable to accounts (key or Safe address); off, the top row is exactly today's.
+   */
+  vs_benchmarks: {
+    scopable: true,
+    sessionField: 'vsBenchmarks',
+    label: 'Portfolio: vs. idle ETH / BTC / mix',
+    description: 'The "vs. idle" pill in Portfolio becomes a select: vs. idle USDC, vs. idle ETH, vs. idle BTC, vs. mix; chart and figure follow it. Prices from Mamoru\'s daily price store (otto/mamoru#519). Scopable to accounts.',
+  },
+  /**
    * otto/mamoru#531, default off, app only (the operator ignores it): tell production from beta at sign-in. On
    * app.mamoru.lol the sign-in card links to beta; on beta the passkey is named `Mamoru beta 0x1234…abcd`; on both hosts
    * the top bar shows the signed-in account's short address and its environment. Scoped by environment, not by account
@@ -285,7 +297,7 @@ export const SESSION_FLAG_FIELDS = Object.fromEntries(
     const d: OpsFlagDef = OPS_FLAGS[f]
     return d.sessionField ? [[f, d.sessionField]] : []
   }),
-) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers'>
+) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks'>
 
 /** Every flag off: the value of `readOpsFlags` / the engine settings `flags` with no rows. For defaults and tests. */
 export const allFlagsOff = (): Record<OpsFlagName, boolean> => Object.fromEntries(Object.keys(OPS_FLAGS).map((f) => [f, false])) as Record<OpsFlagName, boolean>
