@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import type { ReleaseRecord } from './release-log.ts'
-import { appChanges, candidate, decide, inWindow, mayStartDeploy, needsGo, notesAskNothing, openObjections, parseArgs, PROD_WINDOW, prodSha, type TrainInput } from './train.ts'
+import { appChanges, candidate, decide, inWindow, mayStartDeploy, needsGo, notesAskNothing, openObjections, parseArgs, PROD_WINDOW, prodHotfixes, prodSha, type TrainInput } from './train.ts'
 
 const sha = (c: string) => c.repeat(40)
 const P = sha('a') // production
@@ -258,5 +258,29 @@ describe('notesAskNothing is an allowlist', () => {
       'None. Soak on beta: yes. Try LOG OUT, then sign in again.',
       'None. Run bun run backfill on prod after deploy.', 'None. Deploy contracts first.', 'None; apply 0042_x.sql by hand.', 'None. Rotate the KV key.', 'None: no migration. Soak on beta: yes, then run the backfill.'])
       expect(notesAskNothing(b(t))).toBe(false)
+  })
+})
+
+// otto/mamoru#538: what deploy:prod by hand checks beta carries.
+describe('prodHotfixes', () => {
+  it('lists the hotfixes stacked on the last release that was not one, newest first', () => {
+    const records = [rec('prod', P, hoursAgo(30)), rec('prod', B, hoursAgo(20), { hotfixPr: 41 }), rec('prod', M, hoursAgo(10), { hotfixPr: 42 })]
+    expect(prodHotfixes(records)).toEqual([42, 41])
+  })
+  it('a release that is not a hotfix ends the chain: older hotfixes are in it or were dropped by it', () => {
+    expect(prodHotfixes([rec('prod', B, hoursAgo(20), { hotfixPr: 41 }), rec('prod', P, hoursAgo(10))])).toEqual([])
+  })
+  it('skips a hotfix that failed its smoke test or was rolled back', () => {
+    const records = [
+      rec('prod', P, hoursAgo(30)),
+      rec('prod', B, hoursAgo(20), { hotfixPr: 41 }),
+      rec('prod', M, hoursAgo(10), { hotfixPr: 42, smokeOk: false }),
+      rec('prod', sha('d'), hoursAgo(5), { hotfixPr: 43 }),
+      rec('prod', sha('d'), hoursAgo(4), { hotfixPr: 43, rolledBack: true }),
+    ]
+    expect(prodHotfixes(records)).toEqual([41])
+  })
+  it('is empty with no production release', () => {
+    expect(prodHotfixes([rec('beta', B, hoursAgo(1))])).toEqual([])
   })
 })

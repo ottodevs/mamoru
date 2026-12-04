@@ -18,12 +18,24 @@ const short = (sha: string) => sha.slice(0, 7)
 /**
  * Production gets one sha: the one named on the command line, which must be the tip of beta (what is
  * running there) and must be on main (reviewed and merged). Nothing is taken from "whatever the tip is now".
+ * It must also carry every hotfix production runs (otto/mamoru#538): `prodHotfixes` are their pull requests (lib/train.ts),
+ * `hotfixesInBeta` says for each whether its merge commit is in the sha. Not there, or not known, is a refusal: the release
+ * would take the fix back out, and its record would end the hotfix chain the train reads.
  */
-export function prodTarget(input: { requested: string; beta: string; betaIsOnMain: boolean }): Verdict {
+export function prodTarget(input: {
+  requested: string
+  beta: string
+  betaIsOnMain: boolean
+  prodHotfixes: readonly number[]
+  hotfixesInBeta: Readonly<Record<number, boolean>>
+}): Verdict {
   const { requested, beta, betaIsOnMain } = input
   if (!SHA.test(requested)) return { ok: false, reason: `'${requested}' is not a full commit sha.` }
   if (requested !== beta) return { ok: false, reason: `${short(requested)} is not what beta runs: origin/beta is at ${short(beta)}. Production only gets the sha that is on beta.` }
   if (!betaIsOnMain) return { ok: false, reason: `${short(beta)} is not on origin/main. beta must point at a commit of main.` }
+  const missing = input.prodHotfixes.filter((pr) => input.hotfixesInBeta[pr] !== true)
+  if (missing.length > 0)
+    return { ok: false, reason: `production runs hotfix ${missing.map((n) => `#${n}`).join(' ')} and ${short(beta)} does not have it: releasing it would undo the fix. Move beta to a commit of main that has it.` }
   return { ok: true }
 }
 

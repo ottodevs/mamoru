@@ -9,21 +9,36 @@ const T0 = new Date('2026-10-11T12:00:00.000Z')
 const hoursAgo = (h: number) => new Date(T0.getTime() - h * 3_600_000).toISOString()
 const beta = (sha: string, h: number, smokeOk = true): ReleaseRecord => ({ env: 'beta', sha, versionId: 'v', previousVersionId: 'p', smokeOk, at: hoursAgo(h) })
 
+const noHotfix = { prodHotfixes: [], hotfixesInBeta: {} }
+
 describe('prodTarget', () => {
   it('accepts only the named sha when it is the tip of beta and on main', () => {
-    expect(prodTarget({ requested: A, beta: A, betaIsOnMain: true })).toEqual({ ok: true })
+    expect(prodTarget({ requested: A, beta: A, betaIsOnMain: true, ...noHotfix })).toEqual({ ok: true })
   })
   it('refuses a sha that is not what beta runs, even if it is on main', () => {
-    const v = prodTarget({ requested: B, beta: A, betaIsOnMain: true })
+    const v = prodTarget({ requested: B, beta: A, betaIsOnMain: true, ...noHotfix })
     expect(v.ok ? '' : v.reason).toContain('not what beta runs')
   })
   it('refuses when beta points off main', () => {
-    const v = prodTarget({ requested: A, beta: A, betaIsOnMain: false })
+    const v = prodTarget({ requested: A, beta: A, betaIsOnMain: false, ...noHotfix })
     expect(v.ok ? '' : v.reason).toContain('not on origin/main')
   })
   it('refuses anything that is not a full sha, should one ever reach it', () => {
-    expect(prodTarget({ requested: 'aaaaaaa', beta: A, betaIsOnMain: true }).ok).toBe(false)
-    expect(prodTarget({ requested: 'main', beta: A, betaIsOnMain: true }).ok).toBe(false)
+    expect(prodTarget({ requested: 'aaaaaaa', beta: A, betaIsOnMain: true, ...noHotfix }).ok).toBe(false)
+    expect(prodTarget({ requested: 'main', beta: A, betaIsOnMain: true, ...noHotfix }).ok).toBe(false)
+  })
+  // otto/mamoru#538: a release by hand must not undo a hotfix production runs.
+  it('accepts beta when it carries every hotfix production runs', () => {
+    expect(prodTarget({ requested: A, beta: A, betaIsOnMain: true, prodHotfixes: [41, 42], hotfixesInBeta: { 41: true, 42: true } })).toEqual({ ok: true })
+  })
+  it('refuses beta when it lacks a hotfix production runs, naming each missing one', () => {
+    const v = prodTarget({ requested: A, beta: A, betaIsOnMain: true, prodHotfixes: [41, 42, 43], hotfixesInBeta: { 41: true, 42: false, 43: false } })
+    expect(v.ok ? '' : v.reason).toContain('production runs hotfix #42 #43')
+    expect(v.ok ? '' : v.reason).not.toContain('#41')
+  })
+  it('refuses when whether beta has a hotfix is not known', () => {
+    const v = prodTarget({ requested: A, beta: A, betaIsOnMain: true, prodHotfixes: [41], hotfixesInBeta: {} })
+    expect(v.ok ? '' : v.reason).toContain('#41')
   })
 })
 
