@@ -1106,12 +1106,15 @@ export class ChainTail {
       if (head.number < saved.n) return this.notYet(`the source's head ${head.number} is behind the journal's cursor ${saved.n}`)
       // Far behind (a long stop): the tail starts at the head as without a journal (the gap is not read block by block,
       // every request meanwhile ahead of it); each selection is filled again from the archive, nothing dropped.
-      if (head.number - saved.n > this.windowBlocks) {
+      const h = head.number === saved.n ? head : await this.o.transport.header(saved.n)
+      if (!h) return this.notYet(`the source has no header for the journal's cursor ${saved.n}`)
+      // The cursor still stands, the stop longer than the window: the tail starts at the head as without a journal (the gap
+      // not read block by block, every request meanwhile ahead of it); what the journal holds is of this chain (every
+      // ancestor of the cursor is), each selection filled again from the archive past what it covered.
+      if (h.hash === saved.hash && head.number - saved.n > this.windowBlocks) {
         console.log(`[tail] ${this.name}: the journal's cursor ${saved.n} is ${head.number - saved.n} blocks behind the head; starting at the head`)
         return this.startAtHead(head, j.selections().filter((r) => r.active))
       }
-      const h = head.number === saved.n ? head : await this.o.transport.header(saved.n)
-      if (!h) return this.notYet(`the source has no header for the journal's cursor ${saved.n}`)
       if (h.hash === saved.hash) {
         const rows = j.selections().filter((r) => r.active)
         this.cursor = { n: saved.n, hash: h.hash }
@@ -1223,7 +1226,9 @@ export class ChainTail {
   private async archive(): Promise<void> {
     const j = this.journal
     const t = this.o.transport
-    if (!j || !this.journalOk || !t.archive || this.rolling || !this.cursor) return
+    // Shadow only: in `on` nothing the archive fills is served (it waits for the conservation checks), so its reads and
+    // the keyed finalized height would buy nothing there.
+    if (!j || !this.journalOk || this.journalMode !== 'shadow' || !t.archive || this.rolling || !this.cursor) return
     for (const l of this.learned.values()) {
       if (l.since === null || l.archFrom !== null && l.archFrom !== undefined) continue
       if (l.askFrom < l.since) {
