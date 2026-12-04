@@ -53,8 +53,6 @@ const PUBLIC_FALLBACKS_BY_CHAIN: Readonly<Record<number, string>> = {
   8453: BASE_PUBLIC_FALLBACKS,
 }
 
-/** A JSON-RPC chain id answer: hex, above zero. Anything else is no answer. */
-
 /**
  * otto/mamoru#529: how far behind the tip `latest` is served, in time: providers' nodes are spread in time, not blocks.
  * Base: 6 s, what 3 blocks were at 2 s (30 blocks at 200 ms since Denim).
@@ -71,6 +69,7 @@ export function headLagBlocks(chainId?: number): bigint {
   return (BigInt(ms) + block - 1n) / block
 }
 
+/** A JSON-RPC chain id answer: hex, above zero. Anything else is no answer. */
 function chainIdAnswer(result: unknown): number | null {
   if (typeof result !== 'string' || !/^0x[0-9a-f]+$/i.test(result)) return null
   const n = Number(result)
@@ -1185,7 +1184,10 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   }
   // A load-balanced provider answers from nodes a block or two apart: a head read from one node and a call pinned
   // to it on another gives "0x", null fields or "block not found". Serve `latest` a few blocks behind the tip.
-  const lag = opts.headLag ?? (process.env.MAMORU_HEAD_LAG !== undefined ? BigInt(process.env.MAMORU_HEAD_LAG) : headLagBlocks(opts.chainId))
+  // otto/mamoru#529: an empty MAMORU_HEAD_LAG is unset (never 0); a loopback upstream (a lab fork of Base keeps chain id
+  // 8453 and may mine a block per transaction) keeps HEAD_LAG_FALLBACK, as before.
+  const envLag = process.env.MAMORU_HEAD_LAG?.trim()
+  const lag = opts.headLag ?? (envLag ? BigInt(envLag) : headLagBlocks(local ? undefined : opts.chainId))
   /**
    * otto/mamoru#420: the head comes from whichever trusted provider the spread drew, so a provider a block behind
    * another could step the served head back. For HEAD_HOLD_MS a lower answer serves the last head again: every read
@@ -1224,7 +1226,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     const tip = BigInt(r.result)
     cache?.noteHead(tip)
     const now = Date.now()
-    const n = tip - lag
+    const n = tip > lag ? tip - lag : 0n
     if (served && n < served.n && now - served.at < HEAD_HOLD_MS && now >= served.at) return served.n
     served = { n, at: now }
     if (answered.url) noteHeadSource(n, answered.url)

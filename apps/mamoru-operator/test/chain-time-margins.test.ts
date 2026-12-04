@@ -45,8 +45,7 @@ describe('the Base proxy serves latest 6 s behind the tip (otto/mamoru#529)', ()
     else process.env.MAMORU_HEAD_LAG = saved
   })
 
-  const blockNumber = async (opts: { chainId?: number; headLag?: bigint }) => {
-    const upstream = 'https://base-primary.example/rpc'
+  const blockNumber = async ({ upstream = 'https://base-primary.example/rpc', ...opts }: { chainId?: number; headLag?: bigint; upstream?: string }) => {
     const fetchFn = async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body))
       if (body.method === 'eth_blockNumber') return Response.json({ jsonrpc: '2.0', id: body.id, result: hex(1_000_000n) })
@@ -66,5 +65,12 @@ describe('the Base proxy serves latest 6 s behind the tip (otto/mamoru#529)', ()
     expect(await blockNumber({ chainId: 8453, headLag: 0n })).toBe(1_000_000n)
     process.env.MAMORU_HEAD_LAG = '5'
     expect(await blockNumber({ chainId: 8453 })).toBe(1_000_000n - 5n)
+    // Empty is unset, never 0.
+    process.env.MAMORU_HEAD_LAG = ' '
+    expect(await blockNumber({ chainId: 8453 })).toBe(1_000_000n - 30n)
+  })
+
+  test('a loopback upstream (a lab fork that keeps the Base chain id) keeps the old 3 blocks', async () => {
+    expect(await blockNumber({ chainId: 8453, upstream: 'http://127.0.0.1:9/' })).toBe(1_000_000n - HEAD_LAG_FALLBACK)
   })
 })
