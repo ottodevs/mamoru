@@ -141,6 +141,10 @@ describe('toStoredMetrics never spreads the input (code-review finding, PR #92)'
       [null, null],
     ])
     expect(stored.engines[0]).toMatchObject({ waitCode: 'DECIDE_ENTRY_PAUSED_FALL', waitSince: '2026-12-03T10:05:00.000Z' })
+    // A since that is not a date, or without a code, is dropped.
+    const bad = rawMetrics()
+    expect(toStoredMetrics({ ...bad, engines: [{ ...bad.engines[0]!, waitSince: 'yesterday' }] }).engines[0]!.waitSince).toBeNull()
+    expect(toStoredMetrics({ ...bad, engines: [{ ...bad.engines[0]!, waitCode: null }] }).engines[0]!.waitSince).toBeNull()
     // An operator that predates #525: both null.
     const older = rawMetrics()
     const { waitCode: _c, waitSince: _s, ...engine } = older.engines[0]!

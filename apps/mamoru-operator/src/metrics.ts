@@ -670,7 +670,7 @@ export class EngineHealthTracker {
 
   /** otto/mamoru#525: a decided review's hold reason (`Decision.reason` on a hold), or null when it proposed an op. */
   wait(accountKey: string, code: string | null, now: number = Date.now()): void {
-    if (code === null) this.waits.delete(accountKey)
+    if (!code) this.waits.delete(accountKey)
     else if (this.waits.get(accountKey)?.code !== code) this.waits.set(accountKey, { code, since: now })
   }
 
