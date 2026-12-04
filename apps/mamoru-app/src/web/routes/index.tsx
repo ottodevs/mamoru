@@ -47,10 +47,8 @@ export function AppShell() {
   if (cards && opened.current === null) opened.current = asked || known || had.current || deep ? 'signin' : 'create'
   // The convention of every deep link without a session used to be a redirect to "/?signin=true". otto/mamoru#520: the
   // sign-in card opens over the tab the link named instead, so the URL is never lost while the config is still read.
-  // otto/mamoru#520: SIGN IN from a footer page lands on "/?signin=true": the sign-in card, over the visitor's page.
-  useEffect(() => {
-    if (asked && visitorOn) setChoice('signin')
-  }, [asked, visitorOn])
+  // otto/mamoru#520: SIGN IN from a footer page lands on "/?signin=true": `opened` is the sign-in card, over the visitor's
+  // page. Nothing here reacts to the config: an open card changes only by the visitor's own choice (see shellCard).
   const [closed, setClosed] = useState(false)
   // otto/mamoru#520: the create card for a new visitor waits for the config (at most CONFIG_WAIT_MS, then the flag is off),
   // so it does not open only to close when the visitor's page arrives. The sign-in card never waits.
@@ -76,6 +74,7 @@ export function AppShell() {
   const signedIn = () => {
     setBoarding(false)
     setChoice(null)
+    setClosed(false)
     setExample(false)
     // A deep link (/positions, /history) stays where it was; "/" drops ?signin.
     if (tab === 'portfolio') void navigate({ to: '/', search: {}, replace: true })
@@ -135,7 +134,8 @@ export type AuthCard = 'signin' | 'create' | null
  * otto/mamoru#520: which page and which card the signed-out shell shows. Pure, so the race between the session and the
  * config can be tested step by step. Flag off (or config not read): the cards as before, the returning owner's sign-in card
  * at once, a new visitor's create card once the config is read or CONFIG_WAIT_MS passed. Flag on: the visitor's tabs, a card
- * only when asked for, for a returning owner, or when one was already on screen (`shown`), which a layout switch keeps.
+ * only when asked for, for a returning owner, or when one was already on screen. In both layouts a card on screen (`shown`)
+ * changes only by the visitor's choice: the config arriving, flipping or failing never unmounts or replaces it.
  */
 export function shellCard(i: {
   cards: boolean
@@ -155,6 +155,6 @@ export function shellCard(i: {
   }
   if (i.tab === 'stats') return { layout: 'stats', card: null }
   if (!i.cards) return { layout: 'cards', card: null }
-  const signin = (i.choice ?? i.opened) === 'signin'
-  return { layout: 'cards', card: signin ? 'signin' : i.configSettled || i.shown === 'create' || i.creating ? 'create' : null }
+  // An open card (the visitor's choice, or the one on screen) stays whatever the config says; else as before.
+  return { layout: 'cards', card: i.creating ? 'create' : (i.choice ?? i.shown ?? (i.opened === 'signin' ? 'signin' : i.configSettled ? 'create' : null)) }
 }

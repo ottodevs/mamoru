@@ -205,3 +205,22 @@ describe('review of PR 534, round 2: the session and the config race', () => {
     for (const { html } of [legacy, visitor]) expect(html.indexOf('data-testid="signin"')).toBeGreaterThan(html.lastIndexOf('</main>'))
   })
 })
+
+describe('review of PR 534, round 3: an open card changes only by the visitor', () => {
+  type Step = Parameters<typeof shellCard>[0]
+  const at = (over: Partial<Step>): Step => ({ cards: true, visitor: false, configSettled: false, tab: 'portfolio', choice: null, opened: 'signin', closed: false, creating: false, shown: null, ...over })
+  const run = (steps: Partial<Step>[]) => {
+    let shown: AuthCard = null
+    return steps.map((s) => {
+      const r = shellCard(at({ ...s, shown }))
+      shown = r.card
+      return r.card
+    })
+  }
+  test('?signin=true, Create chosen after the wait, then the config says on, then fails: the create card throughout', () => {
+    expect(run([{}, { configSettled: true }, { configSettled: true, choice: 'create' }, { configSettled: true, choice: 'create', visitor: true }, { configSettled: true, choice: 'create' }])).toEqual(['signin', 'signin', 'create', 'create', 'create'])
+  })
+  test('a create card on screen with no choice recorded stays when the layout goes back to the cards', () => {
+    expect(run([{ visitor: true, configSettled: true, choice: 'create' }, { visitor: true, configSettled: true }, { configSettled: true }])).toEqual(['create', 'create', 'create'])
+  })
+})
