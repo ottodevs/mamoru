@@ -35,7 +35,7 @@ const record: RecoveryRecord = { chainId: 8453, safe: ctx.address, guardian: fil
 type Request = { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: Address[] }
 const none: Request = { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
 
-function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down' } = {}) {
+function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[] } = {}) {
   const sent: unknown[] = []
   const client = {
     getCode: async () => '0x6080',
@@ -62,7 +62,7 @@ function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; mo
         case 'isModuleEnabled':
           return true
         case 'getGuardians':
-          return [file.address]
+          return o.guardians ?? [file.address]
         case 'threshold':
           return 1n
         case 'getRecoveryRequest':
@@ -203,8 +203,15 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     const reverted = world({ receipt: 'reverted' })
     reverted.acc.guardianRecovery = { ...old }
     await reverted.op.tickGuardianRecoveries()
-    expect(reverted.acc.guardianRecovery?.state).toBe('sending')
+    expect(reverted.acc.guardianRecovery).toMatchObject({ state: 'sending', reported: 'reverted' })
+    // ownerSetLock returns null when the lock cannot be taken: held by the record.
     expect(reverted.op.ownerSetLock(ctx.accountKey)).toBeNull()
+    // The owner's exit: the file revoked as guardian; its signature can never land, so the record goes.
+    const revoked = world({ receipt: 'reverted', guardians: [] })
+    revoked.acc.guardianRecovery = { ...old }
+    await revoked.op.tickGuardianRecoveries()
+    expect(revoked.acc.guardianRecovery).toBeUndefined()
+    expect(revoked.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
     // A waiting record read from a node behind its request (nothing waits, module nonce unmoved): never released.
     const behind = world()
     behind.acc.guardianRecovery = { ...record }

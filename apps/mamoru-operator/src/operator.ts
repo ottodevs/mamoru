@@ -2417,11 +2417,18 @@ export class Operator {
             break
           case 'stale':
           case 'reverted':
-            if (!this.recoveryForeignSeen.has(`${acc.accountKey}:${step.kind}:${rec.requestedAt}`)) {
-              this.recoveryForeignSeen.add(`${acc.accountKey}:${step.kind}:${rec.requestedAt}`)
+            // Reported once (the mark is on the record, so a restart does not report it again); a revert can follow a stale.
+            if (rec.reported !== step.kind) {
+              rec.reported = step.kind
+              this.store.save()
               const why = step.kind === 'reverted' ? `its transaction ${rec.txHash} reverted` : `not seen on chain after ${RECOVERY_UNSETTLED_MS / 60_000} min${rec.txHash ? ` (tx ${rec.txHash} not mined)` : ' (no transaction hash recorded)'}`
-              logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId}: ${why}; the file's signature stays valid until the module nonce moves, so the record and the owner-set lock are kept: look at it`)
+              logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId}: ${why}; the file's signature stays valid until the module nonce moves, so the record and the owner-set lock are kept. Released when the owner cancels a request that lands, or revokes this file as guardian (its signature can then never land)`)
             }
+            break
+          case 'void':
+            logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId}: the file ${rec.guardian} is no longer a guardian there (or the module is off), so its signature cannot land: record dropped, lock released`)
+            delete acc.guardianRecovery
+            this.store.save()
             break
           case 'cancelled':
             console.log(`[guardian-recovery] ${tag} recovery cancelled on chain: lock released`)

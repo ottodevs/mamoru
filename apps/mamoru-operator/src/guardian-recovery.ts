@@ -84,6 +84,8 @@ export type RecoveryRecord = {
   txHash?: string
   /** The finalize this operator sent, once it did. */
   finalizeTx?: string
+  /** A request in doubt already reported to ops (kept across restarts, so the alert is sent once). */
+  reported?: 'stale' | 'reverted'
 }
 
 /** What one pass of the tick found (and did) for a relayed recovery. */
@@ -93,6 +95,8 @@ export type RecoveryStep =
   | { kind: 'unsettled' }
   /** Sending, its own transaction mined and reverted, the signed nonce still unspent: kept (anyone can resend it), reported. */
   | { kind: 'reverted' }
+  /** Sending, nothing waits, and the file is no longer a guardian (or the module is off): the signature cannot land. */
+  | { kind: 'void' }
   /** Sending, not seen on chain for RECOVERY_UNSETTLED_MS, and no proof it cannot land: kept, reported. */
   | { kind: 'stale' }
   | { kind: 'wait'; executeAfter: bigint }
@@ -284,10 +288,15 @@ export class GuardianRecoveryRelay {
       // reorg) or the request never landed: a `waiting` record is never released on it.
       if (r.recoveryNonce > BigInt(rec.recoveryNonce)) return { kind: 'cancelled' }
       if (rec.state !== 'sending') return { kind: 'unsettled' }
+      // The file is no longer a guardian here (an owner revoked it) or the module is off: its signature can never start a
+      // request, whatever its nonce. This is the owner's exit for a request in doubt (the live passkey revokes the file,
+      // then sets a new one); re-adding this same file would make the old signature usable again.
+      if (!r.moduleEnabled || !r.guardians.some((g) => isAddressEqual(g, rec.guardian as Address))) return { kind: 'void' }
       // Never released while the signed nonce is unspent, even when our own transaction reverted: the file's signature is
       // public in that calldata, so anyone can still send the same request, and a recovery could then wait with no record
       // and no lock. Reported (`reverted`, or `stale` past RECOVERY_UNSETTLED_MS) for a person to look at; released only
       // once the nonce moves (landed, then cancelled). A read that fails throws: the tick retries.
+      if (rec.reported === 'reverted') return { kind: 'reverted' }
       if (rec.txHash) {
         let receipt: TransactionReceipt | null = null
         try {

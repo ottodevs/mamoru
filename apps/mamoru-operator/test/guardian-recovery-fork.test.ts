@@ -224,7 +224,7 @@ for (const chain of CHAINS) {
         await exec(cancel, signSafeTxWithPasskey(live, safe, chainId, cancel))
         expect((await read()).request).toBeNull()
         // A cancel never moves it back: the nonce stays past the signed one, so the tick releases the record.
-        expect((await read()).recoveryNonce).toBeGreaterThan(before)
+        expect((await read()).recoveryNonce).toBe(before + 1n)
         expect((await relay.advance(rec)).kind).toBe('cancelled')
         expect((await read()).owners).toEqual([SIGNER])
       },
