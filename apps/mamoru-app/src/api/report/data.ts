@@ -309,7 +309,9 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
     if (judged.length) measured = judged.every((day) => cov(dayStart(day), dayEnd(day) + 1) >= COVERAGE_MIN)
     else if (poolT?.a != null && poolT.z != null) {
       const from0 = heldAt(prevDay) ? startS : poolT.a
-      const to0 = heldAt(days.at(-1)!) && dayEnd(days.at(-1)!) <= clipEnd ? Math.min(endS, clipEnd) : poolT.z
+      // To the last close the pool was held at (through that whole day), or the pool's last sample, whichever is later.
+      const lastHeld = days.filter((day) => dayEnd(day) <= clipEnd && heldAt(day)).at(-1)
+      const to0 = Math.max(poolT.z, lastHeld ? Math.min(clipEnd, dayEnd(lastHeld) + 1) : 0)
       measured = to0 > from0 && cov(from0, to0) >= COVERAGE_MIN
     } else measured = false
     if (!measured) {
