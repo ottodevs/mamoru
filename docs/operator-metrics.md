@@ -147,7 +147,8 @@ account keys are shortened to 8 chars. Example (values illustrative):
   when it held — a range hold (`DECIDE_RANGE_COOLDOWN`, …), an entry pause (`DECIDE_ENTRY_PAUSED_FALL`), a gate's NO GO
   (`EHG_PRICE_DIVERGENCE`, …), a bucket wait (`DECIDE_WAIT_DEPTH`, `DECIDE_WAIT_GAS`, …), or `DECIDE_IN_RANGE` /
   `DECIDE_NO_CAPITAL` when nothing blocks an entry. `null` when that review proposed an op. A failed review leaves it as it
-  was. `waitSince` is when that code started (in memory: a restart starts it again). An idle-money alert reads it to tell
+  was, so an engine whose reviews keep failing keeps its last code: read it with `consecutiveErrors`/`lastErrorAt`.
+  `waitSince` is when that code started (in memory: a restart starts it again). An idle-money alert reads it to tell
   money waiting on a known hold from money nothing is moving.
 - **`opsRecent`** (otto/mamoru#129) reads straight from that durable record (`accounts.json`'s per-account `ops`),
   across every account, newest `updatedAt` first, capped at 300. `step` is the engine's own op kind (`kind` folds a

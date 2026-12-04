@@ -93,7 +93,7 @@ export type AccountsSummary = { known: number; active: number; armed: number }
  * salt or userOp — the same trim GET /ops already applies per-account, here across every account at once.
  * otto/mamoru#525: `step` is the engine's own op kind (`kind` folds a re-range, a trim and a harvest into 'reduce')
  * and `reason` the decision's reason code (OpView `cause`); both closed enums, null on owner ops and older rows. */
-export type RecentOp = { accountKey: string; kind: OpView['kind']; state: OpView['state']; at: string; code: string | null; step: NonNullable<OpView['step']> | null; reason: string | null }
+export type RecentOp = { accountKey: string; kind: OpView['kind']; state: OpView['state']; at: string; code: string | null; step: NonNullable<OpView['step']> | null; reason: NonNullable<OpView['cause']> | null }
 
 /** Where an account's cap at Start came from (otto/mamoru#26). */
 export type CapSource = 'override' | 'canary' | 'env' | 'default' | 'emergency'

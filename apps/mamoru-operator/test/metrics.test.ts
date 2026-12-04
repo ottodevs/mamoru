@@ -324,6 +324,10 @@ describe('EngineHealthTracker', () => {
     // The engine acted: no wait.
     t.wait('acc-1', null, now + 240_000)
     expect(t.snapshot('acc-1', now + 240_000)).toMatchObject({ waitCode: null, waitSince: null })
+    // An empty code is no wait, never a since without a code.
+    t.wait('acc-1', 'DECIDE_IN_RANGE', now + 250_000)
+    t.wait('acc-1', '', now + 260_000)
+    expect(t.snapshot('acc-1', now + 260_000)).toMatchObject({ waitCode: null, waitSince: null })
     // Per account.
     t.wait('acc-2', 'EHG_PRICE_DIVERGENCE', now)
     expect(t.snapshot('acc-1', now).waitCode).toBeNull()

@@ -261,7 +261,8 @@ function engineHealth(v: unknown): EngineHealthWire | null {
     reviewsLastHour: asNum(o.reviewsLastHour),
     errorsLastHour: asNum(o.errorsLastHour),
     waitCode: asNullableStr(o.waitCode),
-    waitSince: asNullableStr(o.waitSince),
+    // Review of otto/mamoru#525: a since without a code, or one that is not a date, is not stored.
+    waitSince: typeof o.waitCode === 'string' ? asIso(o.waitSince) : null,
   }
 }
 
