@@ -118,12 +118,15 @@ try {
   const l1 = createPublicClient({ transport: http(anvilUrl) })
   check((await l1.getChainId()) === 1, 'fork keeps chain id 1')
   // The fork's fees: from its first mined block on, its base fee is FORK_BASE_FEE_WEI (or lower, as EIP-1559 lowers it
-  // over empty blocks), whatever mainnet's is now (read from the upstream). The forked block itself keeps mainnet's.
+  // over empty blocks), whatever mainnet's is now (read from the upstream). The forked block itself keeps mainnet's, so
+  // one block is mined first: from here on no fee read (eth_gasPrice, the head's baseFeePerGas) sees mainnet's.
   const upstream = createPublicClient({ transport: http(proxy.url) })
   const mainnetBlock = await upstream.getBlock()
+  await lab.rpc('evm_mine', [])
+  const head = await l1.getBlock()
   const forkGasPrice = await l1.getGasPrice()
-  console.log(`  mainnet at block ${mainnetBlock.number}: base fee ${mainnetBlock.baseFeePerGas} wei; fork gas price ${forkGasPrice} wei (base fee pinned at ${FORK_BASE_FEE_WEI})`)
-  check(forkGasPrice <= FORK_BASE_FEE_WEI + 1_000_000_000n, `fork gas price ${forkGasPrice} wei: base fee pinned at ${FORK_BASE_FEE_WEI} wei + anvil's 1 gwei priority, not mainnet's (otto/mamoru#511)`)
+  console.log(`  mainnet at block ${mainnetBlock.number}: base fee ${mainnetBlock.baseFeePerGas} wei; fork head ${head.number}: base fee ${head.baseFeePerGas} wei, gas price ${forkGasPrice} wei`)
+  check(head.baseFeePerGas! <= FORK_BASE_FEE_WEI && forkGasPrice <= FORK_BASE_FEE_WEI + 1_000_000_000n, `fork base fee pinned at ${FORK_BASE_FEE_WEI} wei (head ${head.baseFeePerGas}, gas price ${forkGasPrice}), not mainnet's (otto/mamoru#511)`)
 
   // The real Pimlico paymaster: code, EntryPoint deposit, and a dev signer written into signers[].
   const pm = PIMLICO_ERC20_PAYMASTER_V07
