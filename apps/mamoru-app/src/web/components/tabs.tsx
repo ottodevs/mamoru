@@ -37,9 +37,12 @@ export function useTab(): Tab | null {
 
 export type TabDots = Partial<Record<'positions' | 'history', boolean>>
 
-/** Signed in: the four tabs. Signed out: Portfolio (the sign-in) and the public Stats. */
-export function tabsFor(signedIn: boolean): Tab[] {
-  return signedIn ? ['portfolio', 'positions', 'history', 'stats'] : ['portfolio', 'stats']
+/**
+ * Signed in: the four tabs. Signed out: Portfolio (the sign-in) and the public Stats; with the /ops flag visitor_example
+ * (otto/mamoru#520), the four tabs as well.
+ */
+export function tabsFor(signedIn: boolean, visitor = false): Tab[] {
+  return signedIn || visitor ? ['portfolio', 'positions', 'history', 'stats'] : ['portfolio', 'stats']
 }
 
 function Dot({ tab }: { tab: 'positions' | 'history' }) {
@@ -103,14 +106,22 @@ function BottomBarNav({ tabs, dots }: { tabs: Tab[]; dots: TabDots }) {
  * The header of a tab: its title and line on the left, ADD CAPITAL · WITHDRAW on the right (under it on a phone). The row
  * keeps one height on every tab, actions or not, so switching tabs moves nothing.
  */
-export function TabHead({ tab, actions = null }: { tab: Tab; actions?: { onAdd: () => void; onWithdraw: (() => void) | null; addOff: boolean; withdrawOff: boolean; report?: ReactNode } | null }) {
+export function TabHead({ tab, actions = null, title, sub, end = null }: {
+  tab: Tab
+  actions?: { onAdd: () => void; onWithdraw: (() => void) | null; addOff: boolean; withdrawOff: boolean; report?: ReactNode } | null
+  /** otto/mamoru#520: the visitor's Portfolio greets instead of naming the tab. */
+  title?: string
+  sub?: string
+  /** otto/mamoru#520: the visitor's one action (OPEN ACCOUNT), where ADD CAPITAL · WITHDRAW sit for an owner. */
+  end?: ReactNode
+}) {
   return (
     <header className="tab-head" data-testid="tab-head" data-tab={tab}>
       <div className="tab-title">
-        <h1>{tabCopy[tab].title}</h1>
-        <p>{tabCopy[tab].sub}</p>
+        <h1>{title ?? tabCopy[tab].title}</h1>
+        <p>{sub ?? tabCopy[tab].sub}</p>
       </div>
-      {actions ? <TopActions {...actions} /> : null}
+      {actions ? <TopActions {...actions} /> : end}
     </header>
   )
 }

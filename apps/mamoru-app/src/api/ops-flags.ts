@@ -12,7 +12,7 @@ type FlagRow = { flag: string; enabled: number; accounts?: string | null }
 const missingTable = (e: unknown) => /no such (table|column)/i.test(e instanceof Error ? e.message : String(e))
 
 /** otto/mamoru#217: the flags that honor an account scope. Every other flag ignores the `accounts` column. */
-export const SCOPABLE_FLAGS: readonly OpsFlagName[] = ['multichain_v6', 'multichain_v6_new', 'one_auth_v4', 'vaults_v7', 'base_v8', 'stables_lp_exit', 'yield_fee', 'second_method_required', 'engine_history_lean', 'deposit_first_empty', 'user_report', 'kitchen_sink', 'stopped_in_signature_band', 'signin_env_hint', 'review_event_driven', 'guardian_recovery', 'settings_menu']
+export const SCOPABLE_FLAGS: readonly OpsFlagName[] = ['multichain_v6', 'multichain_v6_new', 'one_auth_v4', 'vaults_v7', 'base_v8', 'stables_lp_exit', 'yield_fee', 'second_method_required', 'engine_history_lean', 'deposit_first_empty', 'user_report', 'kitchen_sink', 'stopped_in_signature_band', 'signin_env_hint', 'review_event_driven', 'guardian_recovery', 'settings_menu', 'visitor_example']
 
 /** Column value meaning "everyone", explicit. NULL means "carry the previous row's scope" (see effectiveScope). */
 export const SCOPE_EVERYONE = '*'
@@ -88,17 +88,24 @@ export async function secondMethodRequired(db: Db, env: 'prod' | 'beta'): Promis
  * second_method_required. A failed or slow read answers false: the hint is a nicety, never a reason for /api/config to fail.
  */
 export async function signinEnvHint(db: Db, env: 'prod' | 'beta', timeoutMs = 1500): Promise<boolean> {
+  return (await envFlagsFor(db, ['signin_env_hint'], env, timeoutMs)).signin_env_hint ?? false
+}
+
+/**
+ * otto/mamoru#531, #520: the environment-scoped app flags /api/config carries, from one read: on for everyone, or on with
+ * this environment in the flag's scope. A failed or slow read answers every flag off: never a reason for /api/config to fail.
+ */
+export async function envFlagsFor<F extends OpsFlagName>(db: Db, flags: readonly F[], env: 'prod' | 'beta', timeoutMs = 1500): Promise<Partial<Record<F, boolean>>> {
   try {
-    // A slow D1 must not hold up /api/config (the SPA boots on it): past the timeout the hint is off.
+    // A slow D1 must not hold up /api/config (the SPA boots on it): past the timeout every flag is off.
     let timer: ReturnType<typeof setTimeout> | undefined
     const late = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), timeoutMs)))
     const state = await Promise.race([readOpsFlagState(db), late]).finally(() => clearTimeout(timer))
-    if (!state) return false
-    if (state.flags.signin_env_hint) return true
-    return state.scopedFlags.signin_env_hint?.includes(env) ?? false
+    if (!state) return {}
+    return Object.fromEntries(flags.map((f) => [f, state.flags[f] || (state.scopedFlags[f]?.includes(env) ?? false)])) as Partial<Record<F, boolean>>
   } catch (e) {
     console.error('ops flags read failed', e instanceof Error ? e.message : String(e))
-    return false
+    return {}
   }
 }
 

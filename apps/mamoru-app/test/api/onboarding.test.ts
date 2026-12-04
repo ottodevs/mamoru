@@ -97,6 +97,38 @@ describe('config: signin_env_hint (otto/mamoru#531)', () => {
   })
 })
 
+describe('config: visitor_example (otto/mamoru#520)', () => {
+  let t = 0
+  const flag = (h: ReturnType<typeof harness>, name: string, enabled: 0 | 1, accounts: string | null) =>
+    h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, ?, 'ot', 'test', ?, ?)`).run(name, enabled, `2026-12-04T01:00:${String(t++ % 60).padStart(2, '0')}Z`, accounts)
+  const config = async (h: ReturnType<typeof harness>, host: string) => (await (await h.app.request(`https://${host}/api/config`, {}, h.env)).json()) as AppConfig
+
+  test('off by default; scoped by environment; never on another host', async () => {
+    const h = harness()
+    expect((await config(h, 'app.mamoru.lol')).visitorExample).toBeUndefined()
+    flag(h, 'visitor_example', 1, 'beta')
+    expect((await config(h, 'beta.mamoru.lol')).visitorExample).toBe(true)
+    expect((await config(h, 'app.mamoru.lol')).visitorExample).toBeUndefined()
+    flag(h, 'visitor_example', 1, '*')
+    expect((await config(h, 'app.mamoru.lol')).visitorExample).toBe(true)
+    expect((await config(h, 'mamoru-app.example.workers.dev')).visitorExample).toBeUndefined()
+    flag(h, 'visitor_example', 0, null)
+    expect((await config(h, 'beta.mamoru.lol')).visitorExample).toBeUndefined()
+  })
+
+  test('read with signin_env_hint, each by its own scope', async () => {
+    const h = harness()
+    flag(h, 'signin_env_hint', 1, 'prod')
+    flag(h, 'visitor_example', 1, 'beta')
+    const prod = await config(h, 'app.mamoru.lol')
+    expect(prod.envHint).toBe('prod')
+    expect(prod.visitorExample).toBeUndefined()
+    const beta = await config(h, 'beta.mamoru.lol')
+    expect(beta.envHint).toBeUndefined()
+    expect(beta.visitorExample).toBe(true)
+  })
+})
+
 describe('session', () => {
   test('401 before onboarding', async () => {
     const res = await harness().request('/api/session')

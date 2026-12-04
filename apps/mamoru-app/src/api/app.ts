@@ -26,7 +26,7 @@ import { ens } from './ens/routes.ts'
 import { feedbackRoutes, type MattermostFetch } from './feedback.ts'
 import { engineSettingsRoutes } from './engine-settings.ts'
 import { sessionSleeves } from './sleeves.ts'
-import { accountFlagsFor, signinEnvHint } from './ops-flags.ts'
+import { accountFlagsFor, envFlagsFor } from './ops-flags.ts'
 import { envOfHostname } from './accounts/env-of-host.ts'
 import type { RemoteRegistry } from './remote.ts'
 import type { ApyCache, Fetcher } from './apy/source.ts'
@@ -101,9 +101,13 @@ export function createApp(options: AppOptions = {}) {
     }
     // Live funds: the operator moves funds; the engine Worker stays read-only (CORE_DRY_RUN unchanged).
     const config: AppConfig = liveFunds(c.env) ? { ...base, banner: { kind: 'live', text: LIVE_BANNER }, fundsGate: 'live', dryRun: false, capUsdc: LIVE_CAP_USDC } : base
-    // otto/mamoru#531: only on app.mamoru.lol and beta.mamoru.lol (any other host fails closed), when the flag covers it.
+    // otto/mamoru#531, #520: only on app.mamoru.lol and beta.mamoru.lol (any other host fails closed), when the flag covers it.
     const env = envOfHostname(new URL(c.req.url).hostname)
-    if (env && (await signinEnvHint(c.env.DB, env))) config.envHint = env
+    if (env) {
+      const f = await envFlagsFor(c.env.DB, ['signin_env_hint', 'visitor_example'], env)
+      if (f.signin_env_hint) config.envHint = env
+      if (f.visitor_example) config.visitorExample = true
+    }
     return c.json(config)
   })
 

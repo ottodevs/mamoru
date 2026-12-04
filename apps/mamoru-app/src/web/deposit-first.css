@@ -55,3 +55,7 @@
 /* The frame's notices keep their place; with the example open they are inert and read as paused. */
 .frame-wrap { display: contents; }
 .frame-wrap[data-example] > * { opacity: .55; }
+
+/* otto/mamoru#520: the visitor's tabs keep the gap a tab's content has under its header. */
+[data-visitor] .tab-head + .ex, [data-visitor] .tab-head + .df-pointer { margin-top: 28px; }
+@media (max-width: 760px) { [data-visitor] .tab-head + .ex, [data-visitor] .tab-head + .df-pointer { margin-top: 24px; } }

@@ -209,6 +209,16 @@ export const OPS_FLAGS = {
     label: 'Recovery with the recovery file (7-day guardian) — DO NOT ENABLE yet',
     description: 'Accounts in scope can start a recovery with their recovery file: a new passkey becomes the owner after 7 days unless the current passkey cancels (otto/mamoru#497). Not to be turned on until the checklist on otto/mamoru#497 is closed: owner actions signed by the recovered passkey, the lost passkey and its sessions revoked on finalize, and the pending-recovery alert with its cancel in the app. Scopable to accounts.',
   },
+  /**
+   * otto/mamoru#520, default off, app only (the operator ignores it): a visitor without an account sees the four tabs, SIGN
+   * IN and OPEN ACCOUNT, and can ask for the example account (10,000 USDC at Mamoru's real rates, from Stats) on every tab,
+   * always under its fixed notice; never by default. Scoped by environment like signin_env_hint (there is no account):
+   * `prod`, `beta` or `*` (both). Off, the signed-out app is what it was.
+   */
+  visitor_example: {
+    label: 'Visitor: four tabs and the example account on request',
+    description: 'Without an account: the four tabs, SIGN IN and OPEN ACCOUNT, and "See an example account" (10,000 USDC at Mamoru\'s real rates) behind a fixed notice, only when asked (otto/mamoru#520). Scope by environment: beta, prod or * (both).',
+  },
 } as const
 
 export type OpsFlagName = keyof typeof OPS_FLAGS

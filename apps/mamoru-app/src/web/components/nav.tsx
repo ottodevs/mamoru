@@ -2,6 +2,7 @@
 // one bar at the top, the mark (to the landing), the tabs, and LOG OUT at the right end when signed in. Phone: the top bar
 // keeps the mark and LOG OUT; the tabs are a fixed bar at the bottom (components/tabs.tsx).
 // otto/mamoru#545, behind the /ops flag settings_menu: SETTINGS takes LOG OUT's place, on every width (Log out is inside).
+import { Link } from '@tanstack/react-router'
 import type { ReactNode } from 'react'
 import { useConfig, useSession } from '../api/queries.ts'
 import { shortAddress } from '../lib/passkey.ts'
@@ -16,6 +17,7 @@ export const LANDING_URL = 'https://mamoru.lol'
 
 export const navCopy = {
   ...logOutCopy,
+  signIn: 'Sign in',
   // otto/mamoru#531, behind the /ops flag signin_env_hint.
   env: { prod: 'Production', beta: 'Beta' },
 }
@@ -31,12 +33,18 @@ export function LogOut() {
   )
 }
 
-/** The top bar of every tab and the footer pages. `live` sits before LOG OUT (the sync pill); `dots` mark POSITIONS and HISTORY. */
-export function TopNav({ live, dots }: { live?: ReactNode; dots?: TabDots }) {
+/**
+ * The top bar of every tab and the footer pages. `live` sits before LOG OUT (the sync pill); `dots` mark POSITIONS and
+ * HISTORY. otto/mamoru#520, with the /ops flag visitor_example: signed out, the four tabs and SIGN IN where LOG OUT is;
+ * `onSignIn` opens the sign-in card in place, else SIGN IN links to it.
+ */
+export function TopNav({ live, dots, onSignIn }: { live?: ReactNode; dots?: TabDots; onSignIn?: () => void }) {
   const session = useSession()
-  const tabs = tabsFor(!!session.data?.accountKey)
+  const config = useConfig().data
+  const visitor = config?.visitorExample === true && session.isSuccess && !session.data?.accountKey
+  const tabs = tabsFor(!!session.data?.accountKey, visitor)
   // otto/mamoru#531: with signin_env_hint on for this host, the signed-in account and its environment, before LOG OUT.
-  const envHint = useConfig().data?.envHint
+  const envHint = config?.envHint
   const address = session.data?.accountKey ? session.data.address : undefined
   const accountKey = session.data?.accountKey
   return (
@@ -54,6 +62,17 @@ export function TopNav({ live, dots }: { live?: ReactNode; dots?: TabDots }) {
             </span>
           ) : null}
           {accountKey ? session.data?.settingsMenu ? <SettingsMenu accountKey={accountKey} canLock={session.data.readOnly !== true} /> : <LogOut /> : null}
+          {visitor ? (
+            onSignIn ? (
+              <button type="button" className="log-out" onClick={onSignIn} data-testid="nav-signin">
+                {navCopy.signIn}
+              </button>
+            ) : (
+              <Link to="/" search={{ signin: true }} className="log-out" data-testid="nav-signin">
+                {navCopy.signIn}
+              </Link>
+            )
+          ) : null}
         </div>
       </header>
       <BottomBar tabs={tabs} dots={dots} />
