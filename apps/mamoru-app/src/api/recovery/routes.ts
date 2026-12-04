@@ -12,7 +12,7 @@ import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operato
 import { allow, ipKey, RECOVERY_PER_IP } from '../auth/rate-limit.ts'
 import { guardianRecoveryFor } from '../ops-flags.ts'
 import { BASE } from '../sleeves.ts'
-import { newPasskeyProof } from './binding.ts'
+import { credentialFree, newPasskeyProof } from './binding.ts'
 
 // otto/mamoru#497: a recovery with the recovery file, which is the guardian of the account's 7-day recovery module
 // (otto/mamoru#512): after 7 days a NEW passkey (its SafeWebAuthnSignerProxy, #496) becomes the owner, unless the live
@@ -193,6 +193,8 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     if (!(await newPasskeyProof((np as { assertion?: unknown }).assertion, xy, { challenge: ch.nonce, origin: url.origin, rpId: url.hostname }))) {
       return apiError(c, 400, 'The new passkey did not sign this request. Start again.', 'RECOVERY_PASSKEY_REFUSED')
     }
+    // One credential, one account: never an account's own credential, never another account's recovery.
+    if (!(await credentialFree(db, row.account_key, np.credentialId, ch.nonce))) return apiError(c, 409, 'This passkey cannot be used for this recovery. Create a new one and start again.', 'RECOVERY_PASSKEY_REFUSED')
     await db
       .prepare('UPDATE guardian_recovery_challenges SET guardian = ?, new_owner = ?, credential_id = ?, passkey_x = ?, passkey_y = ? WHERE nonce = ?')
       .bind(guardian, newOwner, np.credentialId, xy.x, xy.y, ch.nonce)
