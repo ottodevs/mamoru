@@ -117,3 +117,25 @@ export async function verifySettingsResponse(secret: string, body: string, sig: 
   for (const m of [minute, minute - 1, minute + 1]) if (await timingSafeEqualHex(await settingsResponseSignature(secret, body, m), sig)) return true
   return false
 }
+
+/**
+ * otto/mamoru#497: an ops request that changes state (a recovery record released on the operator, a recovery block
+ * lifted on the Worker), signed by whoever holds OPERATOR_SECRET over the path, the exact body and a unix time:
+ *
+ *   x-mamoru-sig = hex HMAC-SHA256(OPERATOR_SECRET, `ops-request-v1 ${unixSeconds}\n${path}\n${body}`), x-mamoru-ts = unixSeconds
+ *
+ * Its own label, so no other signature stands in for it; the body is covered (a captured signature cannot be resent
+ * with other fields), and it is refused outside OPS_REQUEST_WINDOW_S of now (no replay later).
+ */
+export const OPS_REQUEST_WINDOW_S = 60
+
+export async function opsRequestSignature(secret: string, path: string, body: string, unixSeconds: number): Promise<string> {
+  return toHex(await hmacBytes(await hmacKey(secret), new TextEncoder().encode(`ops-request-v1 ${unixSeconds}\n${path}\n${body}`)))
+}
+
+export async function verifyOpsRequest(secret: string, path: string, body: string, sig: string | null | undefined, ts: string | null | undefined, now: number = Date.now()): Promise<boolean> {
+  if (!sig || !ts || !/^[0-9]{1,12}$/.test(ts)) return false
+  const t = Number(ts)
+  if (Math.abs(Math.floor(now / 1000) - t) > OPS_REQUEST_WINDOW_S) return false
+  return timingSafeEqualHex(await opsRequestSignature(secret, path, body, t), sig)
+}

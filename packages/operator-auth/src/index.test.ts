@@ -121,3 +121,19 @@ describe('engine settings response signature (spec 006)', () => {
     expect(await verifySettingsResponse('s3cret', '{"a":1}', await metricsSignature('s3cret', 'GET', '/x', minute), now)).toBe(false)
   })
 })
+
+describe('ops request signature (otto/mamoru#497)', () => {
+  test('covers path, body and time; refused outside the window or with another body', async () => {
+    const { opsRequestSignature, verifyOpsRequest } = await import('./index.ts')
+    const now = 1_765_000_000_000
+    const ts = String(Math.floor(now / 1000))
+    const body = JSON.stringify({ reason: 'stuck since monday', all: false })
+    const sig = await opsRequestSignature('s3cret', '/recovery-release/k', body, Number(ts))
+    expect(await verifyOpsRequest('s3cret', '/recovery-release/k', body, sig, ts, now)).toBe(true)
+    expect(await verifyOpsRequest('s3cret', '/recovery-release/k', JSON.stringify({ reason: 'stuck since monday', all: true }), sig, ts, now)).toBe(false)
+    expect(await verifyOpsRequest('s3cret', '/recovery-release/other', body, sig, ts, now)).toBe(false)
+    expect(await verifyOpsRequest('s3cret', '/recovery-release/k', body, sig, ts, now + 61_000)).toBe(false)
+    expect(await verifyOpsRequest('other', '/recovery-release/k', body, sig, ts, now)).toBe(false)
+    expect(await verifyOpsRequest('s3cret', '/recovery-release/k', body, sig, null, now)).toBe(false)
+  })
+})

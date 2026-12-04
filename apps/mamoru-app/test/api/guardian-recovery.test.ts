@@ -7,6 +7,7 @@ import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/gu
 import { encodeFunctionResult } from 'viem'
 import type { SignInChallenge } from '@mamoru/domain'
 import { safeAbi } from '@mamoru/registry'
+import { opsRequestSignature } from '@mamoru/operator-auth'
 import { createPrivateKey } from 'node:crypto'
 import { PASSKEY_SCALARS } from '../../../../packages/scenarios/webauthn/index.ts'
 import { harness, holdKey, ORIGIN, PASSKEY_A, PASSKEY_B, possessionProof, register } from './helpers.ts'
@@ -28,7 +29,7 @@ const honestPrepare: Answer = (safe, body) => {
   const to = recoveryPasskeyOwner(BigInt(np.x), BigInt(np.y)).address
   return { status: 200, body: { prepareId: 'ab'.repeat(16), chainId: 8453, safe, guardian: body.guardian, newOwner: to, newPasskey: body.newPasskey, recoveryNonce: '0', recoveryHash: recoveryHash({ chainId: 8453, safe, newOwners: [to], nonce: 0n }), expiresAt: 'x' } }
 }
-const honestRequest: Answer = (safe) => ({ status: 200, body: { state: 'requested', chainId: 8453, safe, newOwner: owner, executeAfter: '1765447200', txHash: `0x${'cd'.repeat(32)}` } })
+const honestRequest: Answer = (safe) => ({ status: 200, body: { state: 'requested', chainId: 8453, safe, newOwner: owner, executeAfter: '1796983200', txHash: `0x${'cd'.repeat(32)}` } })
 
 async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Address | null } = {}) {
   const seen: { path: string; body: Record<string, unknown> }[] = []
@@ -112,7 +113,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect(req.status).toBe(200)
     expect(w.seen[1]!.body).toEqual({ prepareId: t.prepareId, signature: sig })
     const row = w.h.db.raw.query('SELECT * FROM guardian_recoveries').get() as Record<string, unknown>
-    expect(row).toMatchObject({ account_key: w.acc.accountKey, chain_id: 8453, guardian: file.address, new_owner: owner, credential_id: NEW.credentialId, execute_after: 1765447200 })
+    expect(row).toMatchObject({ account_key: w.acc.accountKey, chain_id: 8453, guardian: file.address, new_owner: owner, credential_id: NEW.credentialId, execute_after: 1796983200 })
   })
 
   test('the nonce is single use and bound to the account; an old one is refused', async () => {
@@ -348,15 +349,49 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const blocked = await w.post('/prepare', await prepareBody(await challenge(w)))
     expect(blocked.status).toBe(409)
     expect(((await blocked.json()) as { code: string }).code).toBe('RECOVERY_UNBOUND')
-    // Nobody can say whether it finished: refused too (fail closed).
+    // Nobody can say whether it finished: refused too (fail closed), with its own code.
     w.chain.owners = null
-    expect((await w.post('/prepare', await prepareBody(await challenge(w)))).status).toBe(409)
+    const unread = await w.post('/prepare', await prepareBody(await challenge(w)))
+    expect(unread.status).toBe(503)
+    expect(((await unread.json()) as { code: string }).code).toBe('CHAIN_UNREADABLE')
     // B signs in (binds); a new recovery may start.
     w.chain.owners = [owner]
     expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(200)
     // (Named again with B, which is bound now, it is refused as a passkey already recovered to; not as unbound.)
     const after = await w.post('/prepare', await prepareBody(await challenge(w)))
     expect(((await after.json()) as { code: string }).code).not.toBe('RECOVERY_UNBOUND')
+  })
+
+  test('the block of a never-bound finished recovery lifts after 7 days, or when ops lifts it (signed over body and time)', async () => {
+    const w = await world()
+    const c = await challenge(w)
+    expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
+    expect((await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(200)
+    w.chain.owners = [owner]
+    const code = async () => ((await (await w.post('/prepare', await prepareBody(await challenge(w)))).json()) as { code?: string }).code
+    expect(await code()).toBe('RECOVERY_UNBOUND')
+    // Ops: unsigned, or signed over another body, is refused; signed, the block is lifted.
+    const path = '/api/recovery/ops/unblock'
+    const body = JSON.stringify({ account: c.account, reason: 'passkey lost before first sign-in, checked' })
+    const ops = (b: string, sig: string, ts: string) => w.h.app.request(`${ORIGIN}${path}`, { method: 'POST', body: b, headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-mamoru-sig': sig, 'x-mamoru-ts': ts } }, w.h.env)
+    const ts = String(Math.floor(w.at.t / 1000))
+    expect((await ops(body, '00', ts)).status).toBe(401)
+    const sig = await opsRequestSignature(OPERATOR_SECRET, path, body, Number(ts))
+    expect((await ops(JSON.stringify({ account: c.account, reason: 'another reason entirely, replayed' }), sig, ts)).status).toBe(401)
+    const lifted = await ops(body, sig, ts)
+    expect(lifted.status).toBe(200)
+    expect(((await lifted.json()) as { lifted: number }).lifted).toBe(1)
+    expect(await code()).not.toBe('RECOVERY_UNBOUND')
+    // Without ops: 7 days after it could be finalized, the block lifts by itself.
+    const w2 = await world()
+    const c2 = await challenge(w2)
+    expect((await w2.post('/prepare', await prepareBody(c2))).status).toBe(200)
+    expect((await w2.post('/request', { account: c2.account, nonce: c2.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(200)
+    w2.chain.owners = [owner]
+    const code2 = async () => ((await (await w2.post('/prepare', await prepareBody(await challenge(w2)))).json()) as { code?: string }).code
+    expect(await code2()).toBe('RECOVERY_UNBOUND')
+    w2.at.t = (1796983200 + 7 * 86_400 + 60) * 1000
+    expect(await code2()).not.toBe('RECOVERY_UNBOUND')
   })
 
   test('the id of another account\'s registered passkey is never named as a recovery passkey', async () => {

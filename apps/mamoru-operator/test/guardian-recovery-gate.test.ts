@@ -356,4 +356,23 @@ describe('the relay after the broadcast (#497)', () => {
     expect(await stuck.op.releaseGuardianRecovery(ctx.accountKey, 'bound to the new owner, checked', true)).toEqual({ released: ['done'], kept: null })
     expect(stuck.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
   })
+
+  test('ops release holds the owner-set lock throughout, and refuses a record whose transaction is in flight or unreadable', async () => {
+    const tx = `0x${'ee'.repeat(32)}` as const
+    const inflight = world({ pendingTx: true })
+    inflight.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: tx }
+    expect(await code(inflight.op.releaseGuardianRecovery(ctx.accountKey, 'looks stuck to me', false))).toBe('RECOVERY_IN_FLIGHT')
+    const unreadable = world({ receipt: 'rpc-down' })
+    unreadable.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: tx }
+    expect(await code(unreadable.op.releaseGuardianRecovery(ctx.accountKey, 'looks stuck to me', false))).toBe('RECOVERY_IN_FLIGHT')
+    expect(unreadable.acc.guardianRecovery?.txHash).toBe(tx)
+    // While a release runs, a retry cannot take the hold (and the release refuses while one runs).
+    const busy = world()
+    busy.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0' }
+    const hold = (busy.op as unknown as { recoveryRetryHold: (k: string) => (() => void) | null }).recoveryRetryHold(ctx.accountKey)
+    expect(hold).not.toBeNull()
+    expect(await code(busy.op.releaseGuardianRecovery(ctx.accountKey, 'looks stuck to me', false))).toBe('RECOVERY_BUSY')
+    hold!()
+    expect(await busy.op.releaseGuardianRecovery(ctx.accountKey, 'never signed, checked', false)).toEqual({ released: ['sending'], kept: null })
+  })
 })
