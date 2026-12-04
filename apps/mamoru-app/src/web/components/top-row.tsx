@@ -94,7 +94,8 @@ const UP = 'M8 11V2M4.5 5.5 8 2l3.5 3.5M2.5 14h11'
  * REPORT · ADD CAPITAL · WITHDRAW in one row; buttons as mockup v28. `report` is the REPORT action with its card
  * (components/report-dialog.tsx), given only on Portfolio and while the /ops flag user_report covers the account (otto/mamoru#475).
  */
-export function TopActions({ onAdd, onWithdraw, addOff, withdrawOff, report }: { onAdd: () => void; onWithdraw: () => void; addOff: boolean; withdrawOff: boolean; report?: ReactNode }) {
+/** `onWithdraw` null: no Withdraw at all (an account with nothing to withdraw; otto/mamoru#521, Ot 4 Dec), never a disabled one. */
+export function TopActions({ onAdd, onWithdraw, addOff, withdrawOff, report }: { onAdd: () => void; onWithdraw: (() => void) | null; addOff: boolean; withdrawOff: boolean; report?: ReactNode }) {
   return (
     <div className="tr-acts">
       {report ?? null}
@@ -104,10 +105,12 @@ export function TopActions({ onAdd, onWithdraw, addOff, withdrawOff, report }: {
         {topRowCopy.add}
       </button>
       {/* otto/mamoru#135: never disabled on the poll's balance; the operator's prepare reads the chain and says why. */}
-      <button type="button" className="tr-btn" data-testid="withdraw-button" onClick={onWithdraw} disabled={withdrawOff}>
-        <Icon d={UP} />
-        {topRowCopy.withdraw}
-      </button>
+      {onWithdraw ? (
+        <button type="button" className="tr-btn" data-testid="withdraw-button" onClick={onWithdraw} disabled={withdrawOff}>
+          <Icon d={UP} />
+          {topRowCopy.withdraw}
+        </button>
+      ) : null}
     </div>
   )
 }

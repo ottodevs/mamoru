@@ -1,13 +1,15 @@
 import { describe, expect, test } from 'bun:test'
 import type { FundingView, MoneyMap, OpView, SessionView } from '@mamoru/domain'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
+import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
 import { fixtureClient, fixtureConfig, fixtureFunding, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
-import { emptyAccount, type EmptyInputs } from '../../src/web/lib/empty-account.ts'
+import { emptyAccount, nothingToWithdraw, type EmptyInputs } from '../../src/web/lib/empty-account.ts'
+import { split } from '../../src/web/lib/money.ts'
+import { headActions, HomeView, WithdrawDialog } from '../../src/web/routes/home.tsx'
 import { buildRouter } from '../../src/web/router.tsx'
 import { fixtureStats } from '../../src/web/fixtures/stats.ts'
 import { ExampleAccount, ExampleNotice } from '../../src/web/components/example-account.tsx'
@@ -332,5 +334,133 @@ describe('peer gate of PR 479', () => {
     const { html } = await renderTab('/history', on, zero, [armed, failed])
     expect(html).not.toContain('data-testid="history-empty"')
     expect(html).toMatch(/data-testid="tab-history"(?! hidden)/)
+  })
+})
+
+// otto/mamoru#521, amended (Ot, 4 Dec): an account with nothing in it never shows WITHDRAW, flag or not; the example
+// account has one action, the deposit; Withdraw itself, opened on an empty account, says there is nothing to withdraw.
+describe('no Withdraw on an empty account', () => {
+  const head = (html: string) => html.slice(html.indexOf('data-testid="tab-head"'), html.indexOf('</header>', html.indexOf('data-testid="tab-head"')))
+  test('nothingToWithdraw: zero is nothing; money, money moving, or a read not known keeps Withdraw', () => {
+    const w = (over: Partial<EmptyInputs> = {}) => nothingToWithdraw(base(over))
+    expect(w()).toBe(true)
+    // History and other networks play no part: a deposit row on its way with nothing landed leaves nothing to withdraw.
+    expect(w({ ops: null, elsewhere: true })).toBe(true)
+    expect(w({ f: { ...zero, usdc: '500000' } })).toBe(false)
+    expect(w({ f: { ...zero, cbbtc: '1' } })).toBe(false)
+    expect(w({ f: { ...zero, progress: { step: 'withdrawing', since: '2026-12-03T00:00:00.000Z' } } })).toBe(false)
+    expect(w({ f: undefined })).toBe(false)
+    expect(w({ live: false })).toBe(false)
+    expect(w({ f: { ...zero, source: 'chain' } })).toBe(false)
+    expect(w({ otherChainsUsdc: null })).toBe(false)
+    expect(w({ otherChainsUsdc: 2_000_000n })).toBe(false)
+  })
+  test('headActions: the example none, the deposit card none, nothing to withdraw ADD CAPITAL alone, else both', () => {
+    for (const tab of ['portfolio', 'positions', 'history', 'stats'] as const) {
+      expect(headActions({ tab, example: true, empty: 'never', noWithdraw: true })).toBe('none')
+      expect(headActions({ tab, example: false, empty: null, noWithdraw: false })).toBe('both')
+      expect(headActions({ tab, example: false, empty: null, noWithdraw: true })).toBe('add')
+    }
+    expect(headActions({ tab: 'portfolio', example: false, empty: 'withdrawn', noWithdraw: true })).toBe('none')
+    expect(headActions({ tab: 'history', example: false, empty: 'withdrawn', noWithdraw: false })).toBe('add')
+  })
+  for (const [name, session] of [['flag off', fixtureSession], ['flag on', on]] as const)
+    test(`${name}: an empty account has no Withdraw on any tab; ADD CAPITAL stays where the header has actions`, async () => {
+      for (const path of ['/', '/positions', '/history']) {
+        const { html } = await renderTab(path, session, zero)
+        expect(html).not.toContain('data-testid="withdraw-button"')
+        if (session === fixtureSession || path !== '/') expect(head(html)).toContain('Add capital')
+      }
+    })
+  test('fully withdrawn, flag off: no Withdraw either', async () => {
+    const { html } = await renderTab('/', fixtureSession, { ...zero, active: true }, [deposit, armed, withdrawal])
+    expect(html).not.toContain('data-testid="withdraw-button"')
+  })
+  test('a funded account keeps ADD CAPITAL · WITHDRAW, flag on or off, on every tab', async () => {
+    for (const session of [fixtureSession, on])
+      for (const path of ['/', '/positions', '/history']) {
+        const { html } = await renderTab(path, session, fixtureFunding)
+        expect(head(html)).toContain('Add capital')
+        expect(head(html)).toMatch(/data-testid="withdraw-button"(?![^>]*disabled)/)
+      }
+  })
+  test('money on its way to an empty Base (a transfer between networks): Withdraw stays, as before', async () => {
+    const flight = { id: 'c1', kind: 'cctp' as const, from: 143, to: 8453, recipient: FIXTURE_ADDRESS, amountUsdc: '15000000', stage: 'burned' as const, feeUsdc: '0', finality: 'standard' as const }
+    const { html } = await renderTab('/', fixtureSession, { ...zero, money: map({ totalUsdc: '15000000', inFlight: [flight] }) })
+    expect(html).toContain('data-testid="withdraw-button"')
+  })
+
+  async function renderExample(path: '/' | '/positions' | '/history', session: SessionView = { ...on, recoverySaved: false }) {
+    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+    qc.setQueryData(queryKeys.config, fixtureConfig)
+    qc.setQueryData(queryKeys.session, session)
+    qc.setQueryData(queryKeys.pools, poolsResponse)
+    qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), zero, { updatedAt: Date.now() - 5_000 })
+    qc.setQueryData(queryKeys.ops(FIXTURE_ACCOUNT_KEY), { ops: [] })
+    qc.setQueryData(queryKeys.ethereumSibling(FIXTURE_ACCOUNT_KEY), { state: 'none', offered: false })
+    qc.setQueryData(queryKeys.otherChains(FIXTURE_ACCOUNT_KEY), { address: FIXTURE_ADDRESS, accountChainId: 8453, chains: [] })
+    qc.setQueryData(queryKeys.bridgeOut(FIXTURE_ACCOUNT_KEY), { route: null, enabled: true })
+    const tab = path === '/' ? 'portfolio' : path === '/positions' ? 'positions' : 'history'
+    const router = createRouter({ routeTree: createRootRoute({ component: () => <HomeView accountKey={FIXTURE_ACCOUNT_KEY} tab={tab} initialExample /> }), history: createMemoryHistory({ initialEntries: [path] }) })
+    await router.load()
+    return render(
+      <ApiContext.Provider value={fixtureClient}>
+        <QueryClientProvider client={qc}>
+          <RouterProvider router={router} />
+        </QueryClientProvider>
+      </ApiContext.Provider>,
+    )
+  }
+  for (const path of ['/', '/positions', '/history'] as const)
+    test(`example account ${path}: the deposit is the one action, highlighted; no Withdraw, Report, Download, Sign, Start or restart`, async () => {
+      const { html } = await renderExample(path)
+      expect(html).toContain('data-testid="example-notice"')
+      // The deposit, as the primary button.
+      expect(html).toMatch(/class="tr-btn dark"[^>]*data-testid="example-add"/)
+      // The header carries no actions in the example.
+      expect(head(html)).not.toContain('<button')
+      expect(html).not.toContain('data-testid="kit-band"')
+      // The frame's notices (the pending Start's signature among them) stay mounted, hidden and inert; History's table
+      // (and its Download) stays mounted hidden, as on every tab.
+      expect(html).toMatch(/class="frame-wrap"[^>]*inert=""[^>]*hidden=""/)
+      expect(html).toContain('<div class="tab-history" hidden="" data-testid="tab-history">')
+      const visible = html
+        .replace(/<div class="frame-wrap"[\s\S]*?(?=<header class="tab-head")/, '')
+        .replace(/<header class="top-nav"[\s\S]*?<\/header>/, '')
+        .replace(/<nav class="tab-bar"[\s\S]*?<\/nav>/, '')
+        .replace(/<div class="tab-history" hidden=""[\s\S]*$/, '')
+      for (const id of ['withdraw-button', 'report-button', 'history-download', 'sign-button', 'restart', 'view-example', 'deposit-first']) expect(visible).not.toContain(`data-testid="${id}"`)
+      // What is left to press: the deposit and the way out of the example (History's pointer back to the deposit).
+      const actionIds = (visible.match(/<(?:button|a)\b[^>]*>/g) ?? []).map((t) => t.match(/data-testid="([^"]+)"/)?.[1] ?? t)
+      expect(actionIds).toContain('example-add')
+      for (const id of actionIds) expect(['example-add', 'example-exit', 'history-empty-add']).toContain(id)
+    })
+
+  test('Withdraw opened on an empty account: "nothing to withdraw yet" and the deposit, no form', () => {
+    const qc = new QueryClient()
+    const { html, text } = render(
+      <ApiContext.Provider value={fixtureClient}>
+        <QueryClientProvider client={qc}>
+          <WithdrawDialog accountKey={FIXTURE_ACCOUNT_KEY} s={split(zero, null)} open onClose={() => {}} nothing onAdd={() => {}} />
+        </QueryClientProvider>
+      </ApiContext.Provider>,
+    )
+    expect(html).toContain('data-testid="withdraw-nothing"')
+    expect(text).toContain('Nothing to withdraw yet.')
+    expect(html).toMatch(/class="tr-btn dark"[^>]*data-testid="withdraw-nothing-add"/)
+    expect(html).not.toContain('<form')
+    expect(html).not.toContain('<input')
+  })
+  test('Withdraw on a funded account: the form, as before', () => {
+    const qc = new QueryClient()
+    const { html } = render(
+      <ApiContext.Provider value={fixtureClient}>
+        <QueryClientProvider client={qc}>
+          <WithdrawDialog accountKey={FIXTURE_ACCOUNT_KEY} s={split(fixtureFunding, null)} open onClose={() => {}} />
+        </QueryClientProvider>
+      </ApiContext.Provider>,
+    )
+    expect(html).not.toContain('data-testid="withdraw-nothing"')
+    expect(html).toContain('<form')
   })
 })

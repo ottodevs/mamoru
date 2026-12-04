@@ -103,7 +103,7 @@ function BottomBarNav({ tabs, dots }: { tabs: Tab[]; dots: TabDots }) {
  * The header of a tab: its title and line on the left, ADD CAPITAL · WITHDRAW on the right (under it on a phone). The row
  * keeps one height on every tab, actions or not, so switching tabs moves nothing.
  */
-export function TabHead({ tab, actions = null }: { tab: Tab; actions?: { onAdd: () => void; onWithdraw: () => void; addOff: boolean; withdrawOff: boolean; report?: ReactNode } | null }) {
+export function TabHead({ tab, actions = null }: { tab: Tab; actions?: { onAdd: () => void; onWithdraw: (() => void) | null; addOff: boolean; withdrawOff: boolean; report?: ReactNode } | null }) {
   return (
     <header className="tab-head" data-testid="tab-head" data-tab={tab}>
       <div className="tab-title">

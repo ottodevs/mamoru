@@ -39,7 +39,7 @@ import { JPYT_CAPTION, receiveLine, withdrawOptions } from '../lib/withdraw-asse
 import { DepositDetails, hasMoney } from './add-money.tsx'
 import { fundsElsewhere, WrongNetwork } from '../components/other-chain-notice.tsx'
 import { DepositFirst, depositFirstCopy, EmptyPointer } from '../components/deposit-first.tsx'
-import { emptyAccount, opOnItsWay } from '../lib/empty-account.ts'
+import { emptyAccount, nothingToWithdraw, opOnItsWay, type EmptyAccount } from '../lib/empty-account.ts'
 import { ExampleAccount, exampleCopy, ExampleNotice } from '../components/example-account.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
 import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
@@ -98,6 +98,8 @@ export const homeCopy = {
   earnedGap: 'not measured yet',
   add: 'Add capital',
   withdraw: 'Withdraw',
+  nothingTitle: 'Nothing to withdraw yet.',
+  nothingBody: 'Your account has no money in it. Add capital and it shows here once it lands.',
   stop: 'Stop allocation',
   startAllocation: 'Start allocation',
   // otto/mamoru#510: a stopped account, on every tab, next to its restart.
@@ -223,6 +225,16 @@ export function agoText(iso: string, now: number = Date.now()): string {
   const h = Math.floor(min / 60)
   if (h < 48) return `${h} h`
   return `${Math.floor(h / 24)} days`
+}
+
+/**
+ * otto/mamoru#521 (Ot, 4 Dec): what the tab header offers. The example account: nothing (its notice holds the deposit).
+ * Portfolio on the deposit-first card: nothing (the card is the action). An account with nothing to withdraw: ADD
+ * CAPITAL alone, Withdraw hidden. Otherwise both.
+ */
+export function headActions({ tab, example, empty, noWithdraw }: { tab: Tab; example: boolean; empty: EmptyAccount; noWithdraw: boolean }): 'none' | 'add' | 'both' {
+  if (example || (tab === 'portfolio' && empty)) return 'none'
+  return noWithdraw || empty ? 'add' : 'both'
 }
 
 export function Balance({
@@ -1031,7 +1043,22 @@ export function Review({
   )
 }
 
-function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '', deployed = true }: { accountKey: string; s: Split; open: boolean; onClose: () => void; initialAmount?: string; deployed?: boolean }) {
+/** otto/mamoru#521 (Ot, 4 Dec): what Withdraw shows on an account with nothing in it: no form, the deposit instead. */
+export function NothingToWithdraw({ onAdd }: { onAdd: () => void }) {
+  return (
+    <div className="grid gap-4" data-testid="withdraw-nothing">
+      <p className="m-0 text-[1.05rem]">{homeCopy.nothingTitle}</p>
+      <p className="m-0 text-stone">{homeCopy.nothingBody}</p>
+      <div className="flex justify-end">
+        <button type="button" className="tr-btn dark" onClick={onAdd} data-testid="withdraw-nothing-add">
+          {homeCopy.add}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '', deployed = true, nothing = false, onAdd }: { accountKey: string; s: Split; open: boolean; onClose: () => void; initialAmount?: string; deployed?: boolean; /** Nothing to withdraw: the empty state with the deposit, never the form. */ nothing?: boolean; onAdd?: () => void }) {
   const flow = useOwnerAction(accountKey, 'transfer')
   const [amount, setAmount] = useState(initialAmount)
   const [to, setTo] = useState('')
@@ -1045,7 +1072,7 @@ function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '', depl
   const [acceptedWarning, setAcceptedWarning] = useState<PriceDivergenceWarning | null>(null)
   const dest = useDestination(to)
   const chain = useChain()
-  const assetsQ = useWithdrawAssets(accountKey, open)
+  const assetsQ = useWithdrawAssets(accountKey, open && !nothing)
   const options = withdrawOptions(assetsQ.data?.assets)
   const locale = detectLocale()
   const close = () => {
@@ -1080,6 +1107,8 @@ function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '', depl
             </button>
           </div>
         </div>
+      ) : nothing && !flow.prepared ? (
+        <NothingToWithdraw onAdd={onAdd ?? close} />
       ) : flow.prepared ? (
         <WithdrawReview
           amount={usdExactInput(BigInt(parseUsdc(amount) ?? '0'))}
@@ -1563,7 +1592,7 @@ const RETRY_NOTE_MS = 7 * 86_400_000
  * signature survive a tab switch, and signing or saving the kit in one tab clears it in every tab. Each tab has the same
  * frame (kit band, signature band, header with ADD CAPITAL · WITHDRAW, footer) around its own content.
  */
-export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string; tab?: Tab }) {
+export function HomeView({ accountKey, tab = 'portfolio', initialExample = false }: { accountKey: string; tab?: Tab; /** Opens on the example (tests and screenshots); it still shows only while the account is empty. */ initialExample?: boolean }) {
   const api = useApi()
   const chain = useChain()
   const maskText = useMaskText()
@@ -1770,8 +1799,13 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   // Without the money map, the Monad sleeve counts only from a read that answered last time, from the operator, with
   // every vault valued: a zero kept beside a failed poll is not a zero. Positions there are money whatever their value.
   const m = monadFunding.data
-  // The Monad sleeve's own operations (a leave, a burn to Base): one on its way is money moving. Read only for the flag.
-  const monadOps = useOps(depositFirstOn && monadSleeve ? monadSleeve.accountKey : undefined, true)
+  // Ot, 4 Dec: Withdraw goes when there is nothing to withdraw, flag or not. Base alone at zero is where the Monad sleeve
+  // decides it, so that is the one other case its history is read.
+  const baseLive = !liveDown && !past
+  const baseZero = nothingToWithdraw({ f, live: baseLive, price, otherChainsUsdc: 0n })
+  // The Monad sleeve's own operations (a leave, a burn to Base): one on its way is money moving. Read only for the flag,
+  // or for an account whose Base sleeve holds nothing.
+  const monadOps = useOps((depositFirstOn || baseZero) && monadSleeve ? monadSleeve.accountKey : undefined, true)
   const monadOpsKnown = !monadSleeve || (monadOps.isSuccess && !monadOps.isError)
   // With the money map, Monad counts as read only when the map has a fresh Monad chain; else its own read decides.
   const mapHasMonad = !!f?.money?.chains.some((c) => c.chainId === 143 && !c.read.stale && c.read.at !== null)
@@ -1792,6 +1826,9 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
             : emptyAccount({ f: m, live: true, price, otherChainsUsdc: 0n, ops: [], elsewhere: false }) === null
               ? DUST_USDC
               : 0n
+  // Ot, 4 Dec: no Withdraw where it has nothing to act on (hidden, never off), and none before any reading at all; a past
+  // reading with money keeps it, off, as before.
+  const noWithdraw = (!f && (!past || BigInt(past.totalUsd) < DUST_USDC)) || nothingToWithdraw({ f, live: baseLive, price, otherChainsUsdc: monadForEmpty })
   const empty = depositFirstOn ? emptyAccount({ f, live: !liveDown && !past, price, otherChainsUsdc: monadForEmpty, ops: ops.isSuccess ? opList : null, elsewhere }) : null
   // Zero on the poll but the history not read yet: the loading look, never a flash of 0.00 before the deposit card.
   // Only the first load of the history, and only for an account with nothing anywhere (every chain, positions); a failed
@@ -1803,7 +1840,7 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   // sent; money arriving ends it. Its notice sits in the frame on every tab (#510) with the deposit and the way out.
   // History's own pointer only when there is truly nothing in it: rows of any kind are never hidden.
   const historyNone = empty === 'never' && ops.isSuccess && opList.length === 0
-  const [exampleAsked, setExampleAsked] = useState(false)
+  const [exampleAsked, setExampleAsked] = useState(initialExample)
   const example = exampleAsked && !!empty
   // The ask ends with the empty state: money arriving closes the example for good, never to reopen it on its own later.
   useEffect(() => {
@@ -1888,7 +1925,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   // otto/mamoru#521: on the deposit-first Portfolio the card is the action; the header keeps its title only.
   // otto/mamoru#475: REPORT and its period card on Portfolio, while the /ops flag user_report covers the account.
   const report = tab === 'portfolio' && sessionData?.userReport === true && chain.chainId === BASE_SLEEVE.chainId ? <ReportAction key={accountKey} accountKey={accountKey} since={vsIdle.data?.since ?? null} /> : undefined
-  const head = <TabHead tab={tab} actions={example || (tab === 'portfolio' && empty) ? null : { onAdd: addMoney, onWithdraw: () => withdraw(), ...actionsOff, report }} />
+  const shownActions = headActions({ tab, example, empty, noWithdraw })
+  const head = <TabHead tab={tab} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
   const engineShown = plan?.line ?? (f ? (progressLine(f.progress) ?? engineLine(f)) : null)
   // No live read and no past one: said in the frame. Waiting for the first read: a placeholder in the tab.
   const noReading = !f && liveDown && !past ? <p className="err card">{homeCopy.noReading}</p> : null
@@ -1993,17 +2031,17 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
 
   return (
     <>
-      {kitBand ? <KitBand onSave={() => kit.mutate()} busy={kit.isPending} disabled={!cached} error={kit.isError ? homeCopy.kitFailed : null} /> : null}
+      {kitBand && !example ? <KitBand onSave={() => kit.mutate()} busy={kit.isPending} disabled={!cached} error={kit.isError ? homeCopy.kitFailed : null} /> : null}
     <main className="page home enter" data-tab={tab}>
       <title>{tab === 'portfolio' ? 'Mamoru' : `Mamoru · ${tabCopy[tab].title}`}</title>
       <PullToRefresh onRefresh={() => manual.run({ note: false })} />
       <TopNav dots={dots} live={<LiveSync chain={fromChain} updatedAt={funding.dataUpdatedAt} intervalMs={fundingInterval(funding.data, inFlight, FUNDING_IDLE_MS)} fetching={funding.isFetching} down={liveDown} note={manual.note} onRefresh={() => void manual.run()} />} />
       {exampleNote}
-      {/* otto/mamoru#521: while the example shows, every notice stays in view but none acts on the real account (no
-          signature, restart or move from the example); leaving it brings them back as they were. Flag off: no wrapper,
-          the page is what it was. */}
+      {/* otto/mamoru#521 (Ot, 4 Dec): while the example shows, the deposit is its one action: the frame's notices and
+          their buttons (signature, Start, restart, Leave Monad, retry) are hidden, kept mounted so a prepared step is not
+          lost, and come back as they were when the example closes. Flag off: no wrapper, the page is what it was. */}
       {depositFirstOn ? (
-        <div className="frame-wrap" inert={example} data-example={example || undefined}>
+        <div className="frame-wrap" inert={example} hidden={example} data-example={example || undefined}>
           {signBanner}
           {startRow}
           {leaveCard}
@@ -2098,7 +2136,7 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
               }}
             />
           </Modal>
-          <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} />
+          <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} nothing={noWithdraw} onAdd={addMoney} />
           <StopDialog accountKey={accountKey} s={s} open={dialog === 'stop'} onClose={() => setDialog(null)} />
           <StartDialog accountKey={accountKey} s={s} open={dialog === 'start'} onClose={() => setDialog(null)} />
           {f.approval && f.active && !renewing && !leaveRenews && approvalOpen && (renewAsk || f.approval.renewDue || f.approval.paused || f.approval.expired || (f.approval.missing ?? 0) > 0 || f.approval.usage || f.approval.upgrade || f.approval.capRaise) ? (

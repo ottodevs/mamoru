@@ -141,16 +141,19 @@ describe('routes', () => {
     expect(text).toContain('Mamoru is not running on this money yet.')
     expect(text).toContain('Needs your signature')
   })
-  // otto/mamoru#135 review: a deposit never invalidates the operator's funding-poll cache (only an owner op
-  // does), so a cached total of 0 can be stale. The Withdraw button must not disable off it — only "funding
-  // has not loaded at all" does, same as the rest of the page.
-  test('withdraw button: enabled once funding has loaded, even at a (possibly stale) zero total', async () => {
+  // otto/mamoru#135 review: a funded account's Withdraw is never disabled off the poll's balance. otto/mamoru#521 (Ot,
+  // 4 Dec): an account whose live read shows nothing at all has no Withdraw (hidden, not off), nor one with no read yet.
+  test('withdraw button: enabled on a funded account; none on a zero one or before the first read', async () => {
     const buttonTag = (html: string) => html.match(/<button[^>]*data-testid="withdraw-button"[^>]*>/)?.[0] ?? ''
+    const funded = await renderRoute('/', fixtureSession, fixtureFunding)
+    expect(buttonTag(funded.html)).not.toBe('')
+    expect(buttonTag(funded.html)).not.toContain('disabled')
     const zero: FundingView = { ...fixtureFunding, usdc: '0', cbbtc: '0', positions: [] }
     const loaded = await renderRoute('/', fixtureSession, zero)
-    expect(buttonTag(loaded.html)).not.toContain('disabled')
+    expect(loaded.html).not.toContain('data-testid="withdraw-button"')
+    expect(loaded.text).toContain('Add capital')
     const notLoaded = await renderRoute('/', fixtureSession)
-    expect(buttonTag(notLoaded.html)).toContain('disabled')
+    expect(notLoaded.html).not.toContain('data-testid="withdraw-button"')
   })
   // otto/mamoru#135 review: a stopped account's restart is offered on the operator's state, not on the poll's
   // idle balance, which can be behind the deposit that makes a restart possible.
