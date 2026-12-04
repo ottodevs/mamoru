@@ -74,7 +74,9 @@ export class SharedSlot0 {
     const all = new Set(this.known.keys())
     const startedAt = this.now()
     const p = this.read([...all]).then((ticks) => {
-      if (!this.last || startedAt >= this.last.at) this.last = { at: startedAt, ticks }
+      // A pool that was not read is not kept: the next engine asking reads it again.
+      const read = new Map([...ticks].filter(([, t]) => t !== null))
+      if (!this.last || startedAt >= this.last.at) this.last = { at: startedAt, ticks: read }
       return ticks
     })
     this.inflight = { addresses: all, p }
@@ -164,15 +166,18 @@ export class ReviewGate {
     for (const p of v.pools) {
       const t = ticks.get(p.address)
       if (t === null || t === undefined) return { full: true, reason: 'light-failed' }
-      if (Math.abs(t - p.tick) > Math.min(band, REVIEW_BAND_SPACINGS * Math.max(1, p.tickSpacing))) return { full: true, reason: 'out-of-band' }
+      const width = Math.min(band, REVIEW_BAND_SPACINGS * Math.max(1, p.tickSpacing))
+      if (!Number.isFinite(width) || !Number.isFinite(p.tick)) return { full: true, reason: 'light-failed' }
+      if (Math.abs(t - p.tick) > width) return { full: true, reason: 'out-of-band' }
     }
     for (const r of v.ranges) {
       const t = ticks.get(r.address)
       if (t === null || t === undefined) return { full: true, reason: 'light-failed' }
       if (!inRange(r, t)) return { full: true, reason: 'out-of-band' }
     }
-    // A log told while the light read was out.
+    // A log told, or the tail lost the Safe, while the light read was out.
     if (this.movedSince(accountKey, v)) return { full: true, reason: 'tail-event' }
+    if (!this.o.watched(v.safe, v.block, v.deployed, v.at)) return { full: true, reason: 'unwatched' }
     return { full: false }
   }
 

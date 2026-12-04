@@ -10185,7 +10185,7 @@ export class Operator {
             const g = await this.reviewGate.check(acc.accountKey, this.reviewOpen(acc, runner))
             if (!g.full) return
             if (runner.stopped || !acc.active) return
-          }
+          } else this.reviewGate?.forget(acc.accountKey) // Out of scope: back in, it starts from a full review.
           const startedAt = Date.now()
           const r = await engine.review()
           this.revokeManage(engine)
@@ -10257,6 +10257,7 @@ export class Operator {
             // operation): one that was held, failed to observe or threw is tried again on the next tick.
             runner.reviewedAt = startedAt
             runner.transientRetried = false
+            runner.wantFull = false
             // otto/mamoru#502: what this full review saw, for the gate; and the tail asked to watch the Safe from its block.
             // Only in scope: off, the tail is asked nothing more than before.
             if (this.reviewGate && this.inScope(acc, 'review_event_driven')) {
@@ -10308,7 +10309,7 @@ export class Operator {
           this.setFollowUps(acc, runner, next.followUps)
           // otto/mamoru#502: this review left the next one something to do (the mint after a swap, a retry): a full one,
           // even when the follow-up count is spent or over the RPC budget.
-          runner.wantFull = g.more
+          if (g.more) runner.wantFull = true
           runner.nextAt = Date.now() + next.ms
           runner.timer = setTimeout(() => scoped('review', tick), next.ms)
         }
