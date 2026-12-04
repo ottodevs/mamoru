@@ -54,6 +54,8 @@ export type JournalCommit = {
   dropAbove?: bigint | null
   blocks?: readonly JournalBlock[]
   logs?: readonly RpcLog[]
+  /** Logs the archive fill read (kept apart: never served in `on` mode, only compared). */
+  archived?: readonly RpcLog[]
   selections?: readonly JournalSelection[]
   settled?: bigint | null
   /** Blocks without logs below this go (the window's start). */
@@ -120,7 +122,7 @@ export class ChainJournal {
       db.run('BEGIN IMMEDIATE')
       db.run(`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT`)
       db.run(`CREATE TABLE IF NOT EXISTS blocks (n INTEGER PRIMARY KEY, hash TEXT NOT NULL, anchor INTEGER NOT NULL) STRICT`)
-      db.run(`CREATE TABLE IF NOT EXISTS logs (n INTEGER NOT NULL, idx INTEGER NOT NULL, address TEXT NOT NULL, hash TEXT NOT NULL, log TEXT NOT NULL, PRIMARY KEY (n, idx)) STRICT`)
+      db.run(`CREATE TABLE IF NOT EXISTS logs (n INTEGER NOT NULL, idx INTEGER NOT NULL, address TEXT NOT NULL, hash TEXT NOT NULL, log TEXT NOT NULL, live INTEGER NOT NULL, PRIMARY KEY (n, idx)) STRICT`)
       db.run(`CREATE INDEX IF NOT EXISTS logs_address ON logs (address, n)`)
       db.run(
         `CREATE TABLE IF NOT EXISTS selections (key TEXT PRIMARY KEY, sel TEXT NOT NULL, since INTEGER, live_since INTEGER, through INTEGER, ask_from INTEGER NOT NULL, arch_from INTEGER, arch_to INTEGER, last_asked INTEGER NOT NULL, active INTEGER NOT NULL) STRICT`,
@@ -192,12 +194,16 @@ export class ChainJournal {
     return this.db.query<{ hash: string }, [number]>('SELECT hash FROM logs WHERE n = ? LIMIT 1').get(num(n))?.hash ?? null
   }
 
-  /** Every log kept in [from, to] of any of `addresses` (none: of any address), in chain order. */
-  logsIn(addresses: readonly string[], from: bigint, to: bigint): RpcLog[] {
+  /**
+   * Every log kept in [from, to] of any of `addresses` (none: of any address), in chain order. `liveOnly`: only logs the
+   * tail read itself (what `on` mode serves), not those only the archive fill gave.
+   */
+  logsIn(addresses: readonly string[], from: bigint, to: bigint, liveOnly = false): RpcLog[] {
     if (to < from) return []
+    const live = liveOnly ? ' AND live = 1' : ''
     const rows = addresses.length
-      ? this.db.query<{ log: string }, any[]>(`SELECT log FROM logs WHERE address IN (${addresses.map(() => '?').join(',')}) AND n BETWEEN ? AND ? ORDER BY n, idx`).all(...addresses.map((a) => a.toLowerCase()), num(from), num(to))
-      : this.db.query<{ log: string }, [number, number]>('SELECT log FROM logs WHERE n BETWEEN ? AND ? ORDER BY n, idx').all(num(from), num(to))
+      ? this.db.query<{ log: string }, any[]>(`SELECT log FROM logs WHERE address IN (${addresses.map(() => '?').join(',')}) AND n BETWEEN ? AND ?${live} ORDER BY n, idx`).all(...addresses.map((a) => a.toLowerCase()), num(from), num(to))
+      : this.db.query<{ log: string }, [number, number]>(`SELECT log FROM logs WHERE n BETWEEN ? AND ?${live} ORDER BY n, idx`).all(num(from), num(to))
     return rows.map((r) => JSON.parse(r.log) as RpcLog)
   }
 
@@ -211,13 +217,16 @@ export class ChainJournal {
         }
         const block = this.db.query('INSERT INTO blocks (n, hash, anchor) VALUES (?, ?, ?) ON CONFLICT (n) DO UPDATE SET hash = excluded.hash, anchor = MAX(anchor, excluded.anchor)')
         for (const b of c.blocks ?? []) block.run(num(b.n), b.hash.toLowerCase(), b.anchor ? 1 : 0)
-        const log = this.db.query('INSERT INTO logs (n, idx, address, hash, log) VALUES (?, ?, ?, ?, ?) ON CONFLICT (n, idx) DO NOTHING')
-        for (const l of c.logs ?? []) {
+        // A log the tail reads itself after the archive gave it becomes live; an archive read never lowers a live one.
+        const log = this.db.query('INSERT INTO logs (n, idx, address, hash, log, live) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (n, idx) DO UPDATE SET live = MAX(live, excluded.live)')
+        const putLog = (l: RpcLog, live: number) => {
           const n = BigInt(l.blockNumber)
           const have = this.db.query<{ hash: string }, [number, number]>('SELECT hash FROM logs WHERE n = ? AND idx = ?').get(num(n), Number(BigInt(l.logIndex)))
           if (have && have.hash !== l.blockHash.toLowerCase()) throw new JournalError(`block ${n} has another hash in the journal`)
-          log.run(num(n), Number(BigInt(l.logIndex)), l.address.toLowerCase(), l.blockHash.toLowerCase(), JSON.stringify(l))
+          log.run(num(n), Number(BigInt(l.logIndex)), l.address.toLowerCase(), l.blockHash.toLowerCase(), JSON.stringify(l), live)
         }
+        for (const l of c.logs ?? []) putLog(l, 1)
+        for (const l of c.archived ?? []) putLog(l, 0)
         const sel = this.db.query(
           `INSERT INTO selections (key, sel, since, live_since, through, ask_from, arch_from, arch_to, last_asked, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (key) DO UPDATE SET since = excluded.since, live_since = excluded.live_since, through = excluded.through, ask_from = excluded.ask_from, arch_from = excluded.arch_from, arch_to = excluded.arch_to, last_asked = excluded.last_asked, active = excluded.active`,

@@ -851,7 +851,7 @@ export class ChainTail {
   private rolling = false
   private readonly listeners = new Set<(e: TailEvent) => void>()
   /** otto/mamoru#547: what the next flush writes to the journal (a step's blocks, logs, rollback and retired selections). */
-  private pending: { blocks: Map<bigint, JournalBlock>; logs: RpcLog[]; dropAbove: bigint | null; retired: Map<string, JournalSelection> } = { blocks: new Map(), logs: [], dropAbove: null, retired: new Map() }
+  private pending: { blocks: Map<bigint, JournalBlock>; logs: RpcLog[]; archived: RpcLog[]; dropAbove: bigint | null; retired: Map<string, JournalSelection> } = { blocks: new Map(), logs: [], archived: [], dropAbove: null, retired: new Map() }
   /** False after a commit failed: nothing is answered from the journal (it may lack what the tail read since). */
   private journalOk = true
   /** The newest block the keyed providers called finalized, as last read (the archive fill reads nothing above it). */
@@ -1102,8 +1102,17 @@ export class ChainTail {
     const now = this.now()
     if (saved) {
       const head = await this.o.transport.head()
-      const h = head.number >= saved.n ? (head.number === saved.n ? head : await this.o.transport.header(saved.n)) : null
-      if (h && h.hash === saved.hash) {
+      // A source behind the cursor (another replica, a deploy) proves nothing: asked again next tick, nothing dropped.
+      if (head.number < saved.n) return this.notYet(`the source's head ${head.number} is behind the journal's cursor ${saved.n}`)
+      // Far behind (a long stop): the tail starts at the head as without a journal (the gap is not read block by block,
+      // every request meanwhile ahead of it); each selection is filled again from the archive, nothing dropped.
+      if (head.number - saved.n > this.windowBlocks) {
+        console.log(`[tail] ${this.name}: the journal's cursor ${saved.n} is ${head.number - saved.n} blocks behind the head; starting at the head`)
+        return this.startAtHead(head, j.selections().filter((r) => r.active))
+      }
+      const h = head.number === saved.n ? head : await this.o.transport.header(saved.n)
+      if (!h) return this.notYet(`the source has no header for the journal's cursor ${saved.n}`)
+      if (h.hash === saved.hash) {
         const rows = j.selections().filter((r) => r.active)
         this.cursor = { n: saved.n, hash: h.hash }
         this.start = saved.n + 1n
@@ -1130,14 +1139,30 @@ export class ChainTail {
         this.progressed()
         return this.advance()
       }
-      // The cursor's block is gone, or the source is behind it: nothing in the journal is tied to the chain any more.
-      this.wipeJournal(`its cursor ${saved.n} no longer stands`)
+      // The source gives another hash at the cursor: the block is gone, nothing in the journal is tied to the chain.
+      this.wipeJournal(`its cursor ${saved.n} has another hash on the source`)
     }
-    const head = await this.o.transport.head()
+    return this.startAtHead(await this.o.transport.head(), this.journalOk ? j.selections().filter((r) => r.active) : [])
+  }
+
+  private behindTries = 0
+  /** A start that cannot tie the journal's cursor to the source yet: no progress this tick (alerted once after 15). */
+  private notYet(why: string): never {
+    if (++this.behindTries === 15) console.error(`[alert] chain tail ${this.name}: cannot resume from the journal for ${this.behindTries} ticks: ${why}`)
+    throw new TailError('answer', why)
+  }
+
+  /** The tail at the head; each journal row kept, its coverage to be filled again from the archive past it. */
+  private startAtHead(head: Header, rows: readonly JournalSelection[]): void {
+    const now = this.now()
     this.cursor = { n: head.number, hash: head.hash }
     this.start = head.number + 1n
     this.head = head.number
     this.blocks.set(head.number, { hash: head.hash, logs: [], anchor: true })
+    for (const r of rows) {
+      const fill = r.since !== null && r.through !== null ? { archFrom: r.since, archTo: r.through } : { archFrom: r.archFrom, archTo: r.archTo }
+      this.learned.set(r.key, { sel: r.sel, askFrom: r.askFrom, lastAsked: Math.min(r.lastAsked, now), ...unread, ...fill })
+    }
     this.progressed()
     this.flush()
   }
@@ -1149,7 +1174,7 @@ export class ChainTail {
    */
   private wipeJournal(why: string): void {
     const j = this.journal
-    this.pending = { blocks: new Map(), logs: [], dropAbove: null, retired: new Map() }
+    this.pending = { blocks: new Map(), logs: [], archived: [], dropAbove: null, retired: new Map() }
     this.finalized = null
     for (const l of this.learned.values()) Object.assign(l, unread, { archFrom: null, archTo: null })
     if (!j || !this.journalOk) return
@@ -1177,11 +1202,12 @@ export class ChainTail {
       dropAbove: p.dropAbove,
       blocks: [...p.blocks.values()],
       logs: p.logs,
+      archived: p.archived,
       selections,
       settled: this.finalized,
       pruneBelow: this.start,
     })
-    this.pending = { blocks: new Map(), logs: [], dropAbove: null, retired: new Map() }
+    this.pending = { blocks: new Map(), logs: [], archived: [], dropAbove: null, retired: new Map() }
     if (!ok) {
       this.journalOk = false
       console.error(`[alert] chain journal ${this.name}: a commit failed; nothing is answered from it until a restart`)
@@ -1237,11 +1263,13 @@ export class ChainTail {
         return
       }
     }
-    const sels = pending.map((l) => l.sel)
-    const read = r.logs.filter((lg) => BigInt(lg.blockNumber) >= from && BigInt(lg.blockNumber) <= r.to && sels.some((s) => matches(s, lg)))
-    // Inside the window too (the memory the tail answers it from): what was not read of these selections there.
-    this.keep(read.filter((lg) => this.start !== null && BigInt(lg.blockNumber) >= this.start), new Map(), sels)
-    for (const lg of read) if (this.start === null || BigInt(lg.blockNumber) < this.start) this.pending.logs.push(lg)
+    // Each log only for a selection whose own fill range holds it (a merged filter reads more), kept apart from what the
+    // tail read itself: in the journal only (never the window's memory), marked as the archive's, never served in `on`.
+    const read = r.logs.filter((lg) => {
+      const n = BigInt(lg.blockNumber)
+      return n >= from && n <= r.to && pending.some((l) => n > l.archTo! && n < l.since! && matches(l.sel, lg))
+    })
+    this.pending.archived.push(...read)
     this.jst.archive.logs += read.length
     // The logs and the fill's progress go in before any selection is called covered by them (no await in between).
     this.flush()
@@ -1515,6 +1543,7 @@ export class ChainTail {
     this.pending.dropAbove = this.pending.dropAbove === null || m < this.pending.dropAbove ? m : this.pending.dropAbove
     for (const n of [...this.pending.blocks.keys()]) if (n > m) this.pending.blocks.delete(n)
     this.pending.logs = this.pending.logs.filter((l) => BigInt(l.blockNumber) <= m)
+    this.pending.archived = this.pending.archived.filter((l) => BigInt(l.blockNumber) <= m)
     // What a fill read past `m` is no longer known (the commit clamps the retired rows the same way).
     for (const l of this.learned.values()) {
       if (l.archFrom !== null && l.archFrom !== undefined && l.archFrom > m) l.archFrom = l.archTo = null
@@ -1640,7 +1669,12 @@ export class ChainTail {
   private coveredFrom(sel: Selection, from: bigint, archived = false): boolean {
     // With a journal, what is served is what the tail read itself (`live`); the archive's reach only in a comparison.
     const first = (l: Learned) => (this.journal && !archived ? (l.live ?? null) : l.since)
-    const by = (s: Selection) => this.active().some((l) => { const f = first(l); return f !== null && f <= from && covers(l.sel, s) })
+    const ok = (l: Learned | undefined) => {
+      const f = l ? first(l) : null
+      return f !== null && f <= from
+    }
+    // The part itself first (a map lookup), then any selection that covers it.
+    const by = (s: Selection) => ok(this.learned.get(keyOf(s))) || this.active().some((l) => ok(l) && covers(l.sel, s))
     if (by(sel)) return true
     return !!this.journal && partsOf(sel).every(by)
   }
@@ -1670,7 +1704,7 @@ export class ChainTail {
     for (const [n, k] of this.blocks) if (n >= from && n <= to && n >= this.start!) for (const l of k.logs) if (matches(sel, l)) out.push(l)
     // otto/mamoru#547: below the window, from the journal (only in `on` journal mode does `uncovered` let it through).
     if (from < this.start!) {
-      const below = this.journal!.logsIn(sel.address, from, to < this.start! ? to : this.start! - 1n).filter((l) => matches(sel, l))
+      const below = this.journal!.logsIn(sel.address, from, to < this.start! ? to : this.start! - 1n, true).filter((l) => matches(sel, l))
       out.push(...below)
       if (count) {
         this.jst.served.requests++
@@ -1702,10 +1736,11 @@ export class ChainTail {
     const period = this.o.periodMs ?? TAIL_PERIOD_MS[this.o.chainId] ?? 8_000
     if (this.state !== 'running' || this.rolling || !this.cursor || this.start === null || now - this.progressAt > Math.max(3 * period, 60_000)) return null
     if (to > this.cursor.n || !this.coveredFrom(sel, from, true)) return null
-    const out: RpcLog[] = []
-    for (const [n, k] of this.blocks) if (n >= this.start && n >= from && n <= to) for (const l of k.logs) if (matches(sel, l)) out.push(l)
-    out.push(...this.journal!.logsIn(sel.address, from, to < this.start ? to : this.start - 1n).filter((l) => matches(sel, l)))
-    return out.sort(byChainOrder)
+    // What the tail read itself (memory, journal) and what the archive filled (journal only, at any height), once each.
+    const out = new Map<string, RpcLog>()
+    for (const l of this.journal!.logsIn(sel.address, from, to)) if (matches(sel, l)) out.set(`${l.blockNumber}:${l.logIndex}`, l)
+    for (const [n, k] of this.blocks) if (n >= this.start && n >= from && n <= to) for (const l of k.logs) if (matches(sel, l)) out.set(`${l.blockNumber}:${l.logIndex}`, l)
+    return [...out.values()].sort(byChainOrder)
   }
 
   private uncovered(sel: Selection, from: bigint, to: bigint): Uncovered | null {
@@ -1763,7 +1798,8 @@ export class ChainTail {
   }
 
   private persist(force: boolean): void {
-    if (this.journal) return this.flush()
+    // With a journal the JSON cursor is still written: turning the journal off resumes as before.
+    if (this.journal) this.flush()
     const store = this.o.store
     if (!store || !this.cursor) return
     const now = this.now()
