@@ -16,7 +16,6 @@ import { PERIOD_DAYS, PERIODS, periodView, type Period, type PeriodView } from '
 import '../top-row.css'
 
 export const topRowCopy = {
-  report: 'Report',
   add: 'Add capital',
   withdraw: 'Withdraw',
   total: 'Total value',
@@ -39,9 +38,6 @@ export const topRowCopy = {
   hideLabel: 'Hide amounts',
   na: 'n/a',
 }
-
-/** REPORT ships with the "User report v1" milestone (otto/mamoru#475); until then it is not shown. */
-export const REPORT_READY = false
 
 // otto/mamoru#476: the period math lives in lib/period.ts, shared with the account report.
 export { PERIODS, periodView, type Period, type PeriodView } from '../lib/period.ts'
@@ -94,16 +90,14 @@ const Icon = ({ d, size = 16 }: { d: string; size?: number }) => (
 const DOWN = 'M8 2v9M4.5 7.5 8 11l3.5-3.5M2.5 14h11'
 const UP = 'M8 11V2M4.5 5.5 8 2l3.5 3.5M2.5 14h11'
 
-/** REPORT · ADD CAPITAL · WITHDRAW in one row (REPORT once the report ships); buttons as mockup v28. */
-export function TopActions({ onAdd, onWithdraw, addOff, withdrawOff, onReport }: { onAdd: () => void; onWithdraw: () => void; addOff: boolean; withdrawOff: boolean; onReport?: () => void }) {
+/**
+ * REPORT · ADD CAPITAL · WITHDRAW in one row; buttons as mockup v28. `report` is the REPORT action with its card
+ * (components/report-dialog.tsx), given only on Portfolio and while the /ops flag user_report covers the account (otto/mamoru#475).
+ */
+export function TopActions({ onAdd, onWithdraw, addOff, withdrawOff, report }: { onAdd: () => void; onWithdraw: () => void; addOff: boolean; withdrawOff: boolean; report?: ReactNode }) {
   return (
     <div className="tr-acts">
-      {REPORT_READY && onReport ? (
-        <button type="button" className="tr-rep" onClick={onReport} data-testid="report-button">
-          <Icon d="M8 2v8M4.5 6.5 8 10l3.5-3.5M2.5 13.5h11" size={14} />
-          <span>{topRowCopy.report}</span>
-        </button>
-      ) : null}
+      {report ?? null}
       {/* otto/mamoru#208: the add dialog needs the live read (address, cap); off while only a past one shows. */}
       <button type="button" className="tr-btn dark" onClick={onAdd} disabled={addOff}>
         <Icon d={DOWN} />

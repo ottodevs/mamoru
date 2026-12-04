@@ -1,13 +1,15 @@
 // otto/mamoru#476: GET /api/accounts/:accountKey/report?from=YYYY-MM-DD&to=YYYY-MM-DD[&preset=last|start|custom]
 // -> application/pdf, the one-page report of the signed-in owner's account. Same ownership rule as every account read
-// (a key that is not the session's own is the same 404). It is the heaviest read the app serves, so it has its own limit
-// on top of the account read limit: REPORT_LIMIT (wrangler.jsonc), keyed by account, few per minute; the page throttles
-// its button as well. Pure D1 reads (data.ts), never the operator; nothing is written.
+// (a key that is not the session's own is the same 404), and behind the /ops flag user_report (otto/mamoru#475). It is
+// the heaviest read the app serves, so it has its own limit on top of the account read limit: REPORT_LIMIT
+// (wrangler.jsonc), keyed by account, few per minute; the page throttles its button as well. Pure D1 reads (data.ts),
+// never the operator; nothing is written.
 import type { Context } from 'hono'
 import type { AppEnv } from '../context.ts'
 import { accountNotFound, apiError } from '../errors.ts'
 import { ACCOUNT_KEY } from '../onboarding/account.ts'
 import { ownedSleeve } from '../sleeves.ts'
+import { userReportFor } from '../ops-flags.ts'
 import { daysBetween, loadReport } from './data.ts'
 import { renderReport, type ReportImages, type ReportPreset } from './layout.ts'
 import { pngToPdfImage } from './png.ts'
@@ -52,6 +54,8 @@ export async function reportRoute(c: Context<AppEnv>) {
   if (!ACCOUNT_KEY.test(accountKey)) return accountNotFound(c)
   const account = await ownedSleeve(c, session.userId, accountKey)
   if (!account) return accountNotFound(c)
+  // otto/mamoru#475: behind the /ops flag user_report (default off); off, the route is not there for this account.
+  if (!(await userReportFor(c.env.DB, { accountKey: account.account_key, address: account.address }))) return accountNotFound(c)
   c.set('accountKey', account.account_key)
 
   const today = c.var.now().toISOString().slice(0, 10)

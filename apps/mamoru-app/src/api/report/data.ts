@@ -89,14 +89,14 @@ function entriesOf(chainId: number): Entry[] {
   }
 }
 
-/** "Pool WETH/USDC", "Morpho vault", as the app names them (web/lib/positions.ts). */
+/** "WETH/USDC pool", "Morpho USDC vault" (mockup of 4 Dec). */
 export function placeLabel(name: string, chainId: number): string {
   if (name.startsWith('vault:')) {
     const label = entriesOf(chainId).find((e) => e.kind === 'vault' && e.name === name)?.label
-    return `${label?.split(' · ')[0] ?? 'Stable'} vault`
+    return `${label?.split(' · ')[0] ?? 'Stable'} USDC vault`
   }
   const m = /^pool:([^/]+)\/([^/]+)\//.exec(name)
-  return m ? `Pool ${m[1]}/${m[2]}` : name
+  return m ? `${m[1]}/${m[2]} pool` : name
 }
 
 /** UTC days from..to inclusive. */
@@ -228,9 +228,9 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
     const vault = r.total_usdc - r.idle_usdc - r.lp_usdc - r.fees_usdc - r.owed_usdc
     if (vault * keep >= 10_000) {
       const name = (await db.prepare("SELECT pool FROM account_worked_samples WHERE chain_id = ? AND account_key = ? AND pool LIKE 'vault:%' ORDER BY t_s DESC, value_usd DESC LIMIT 1").bind(s.chain_id, s.account_key).first<{ pool: string }>())?.pool
-      placement.push({ label: name ? placeLabel(name, s.chain_id) : 'Stable vault', chain, cents: rawToCents(vault * keep), pct: 0, kind: 'vault' })
+      placement.push({ label: name ? placeLabel(name, s.chain_id) : 'Stable USDC vault', chain, cents: rawToCents(vault * keep), pct: 0, kind: 'vault' })
     }
-    if (r.idle_usdc * keep >= 10_000) placement.push({ label: 'Not invested', chain, cents: rawToCents(r.idle_usdc * keep), pct: 0, kind: 'idle' })
+    if (r.idle_usdc * keep >= 10_000) placement.push({ label: 'Idle USDC', chain, cents: rawToCents(r.idle_usdc * keep), pct: 0, kind: 'idle' })
   }
   const placementCents = placement.reduce((n, p) => n + p.cents, 0)
   for (const p of placement) p.pct = placementCents > 0 ? Math.round((p.cents / placementCents) * 1000) / 10 : 0

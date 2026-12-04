@@ -103,6 +103,8 @@ export type ApiClient = {
   /** Spec 013 STATS-R14: the owner's total value by UTC day, every chain. */
   valueSeries(accountKey: string): Promise<ValueSeriesView>
   vsIdle(accountKey: string): Promise<VsIdleView>
+  /** otto/mamoru#475, #476: the one-page PDF of the account for UTC days `from`..`to`, as a file to save. */
+  report(accountKey: string, q: { from: string; to: string; preset: 'last' | 'start' | 'custom' }): Promise<{ blob: Blob; filename: string }>
   ops(accountKey: string): Promise<{ ops: OpView[] }>
   activatePrepare(accountKey: string): Promise<OwnerTxToSign>
   activate(accountKey: string, sig: OwnerSignature): Promise<OpView>
@@ -210,6 +212,12 @@ export const httpClient: ApiClient = {
   stats: () => request<StatsView>('/api/stats'),
   valueSeries: (k) => request<ValueSeriesView>(acct(k, 'value-series')),
   vsIdle: (k) => request<VsIdleView>(acct(k, 'vs-idle')),
+  report: async (k, q) => {
+    const res = await fetch(acct(k, `report?${new URLSearchParams(q).toString()}`), { credentials: 'same-origin', headers: { accept: 'application/pdf' } })
+    if (!res.ok) throw new ApiRequestError(res.status, (await res.json().catch(() => null)) as ApiError | null)
+    const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1]
+    return { blob: await res.blob(), filename: name ?? `mamoru-report-${q.from}-${q.to}.pdf` }
+  },
   // otto/mamoru#340: with the deposit rows (the operator leaves them out for apps that do not ask).
   ops: (k) => request<{ ops: OpView[] }>(acct(k, 'ops?deposits=1')),
   activatePrepare: (k) => post<OwnerTxToSign>(acct(k, 'activate/prepare')),

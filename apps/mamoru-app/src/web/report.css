@@ -1,0 +1,37 @@
+/* otto/mamoru#475: REPORT and its period card (mock-3 desktop, mock-3b phone). The card is the breakdown's (.tr-card),
+   anchored under the REPORT button with a small notch; only what differs is here. */
+.tr-rep-wrap { position: relative; display: inline-flex; margin-right: 14px; }
+.tr-rep-wrap .tr-rep { margin: 0; }
+.tr-rep-wrap .tr-rep[aria-expanded='true'] span { border-bottom-color: var(--color-ink); }
+
+.tr-card.rep-card { left: 50%; top: calc(100% + 20px); transform: translateX(-64%); width: 440px; padding: 22px 22px 18px; text-align: left; letter-spacing: normal; text-transform: none; cursor: default; }
+.rep-card::before { content: ''; position: absolute; top: -7px; left: 64%; width: 12px; height: 12px; background: #f6f3ec; border-left: 1px solid #c9c1af; border-top: 1px solid #c9c1af; transform: translateX(-50%) rotate(45deg); }
+.rep-lbl { margin: 18px 0 10px; font-size: 11px; letter-spacing: .22em; text-transform: uppercase; color: var(--color-stone); }
+.rep-opts { display: flex; flex-wrap: wrap; gap: 8px; }
+.rep-opts button { all: unset; box-sizing: border-box; cursor: pointer; padding: 8px 13px; border: 1px solid #c9c1af; font-family: var(--font-mono); font-size: 13px; color: var(--color-ink); background: transparent; transition: background-color .15s, color .15s, border-color .15s; }
+.rep-opts button:hover { border-color: var(--color-ink); }
+.rep-opts button.on { background: var(--color-ink); border-color: var(--color-ink); color: var(--color-paper); }
+.rep-opts button:focus-visible, .rep-go:focus-visible, .rep-custom input:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
+.rep-custom { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+.rep-custom label { display: grid; gap: 5px; }
+.rep-custom span { font-size: 10px; letter-spacing: .2em; text-transform: uppercase; color: var(--color-stone); }
+.rep-custom input { box-sizing: border-box; width: 100%; padding: 6px 0; border: 0; border-bottom: 1px solid var(--color-ink); background: transparent; font-family: var(--font-mono); font-size: 14px; color: var(--color-ink); }
+.rep-note { margin: 14px 0 0; padding: 9px 12px; border-left: 3px solid #b9a27a; background: #f0e8d4; font-size: 12px; line-height: 1.5; color: var(--color-ink); }
+.rep-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--color-wash); }
+.rep-what { margin: 0; font-size: 12px; line-height: 1.45; color: var(--color-muted); }
+.rep-go { all: unset; box-sizing: border-box; flex: none; cursor: pointer; padding: 13px 26px; background: var(--color-ink); color: var(--color-paper); font-family: var(--font-mono); font-size: 13px; letter-spacing: .2em; text-transform: uppercase; transition: background-color .2s; }
+.rep-go:not(:disabled):hover { background: var(--color-emerald); }
+.rep-go:disabled { opacity: .55; cursor: default; }
+.rep-go[aria-busy='true'] { opacity: .8; cursor: progress; }
+.rep-status { margin: 10px 0 0; font-size: 11.5px; color: var(--color-emerald); text-align: right; }
+.rep-status.warn { color: var(--color-alert); }
+.rep-status:empty { display: none; }
+
+/* Phone: REPORT centred under ADD CAPITAL · WITHDRAW, the card across the page under it. */
+@media (max-width: 759px) {
+  .tr-rep-wrap { order: 3; flex: 1 0 100%; justify-content: center; margin: 0; }
+  .tr-card.rep-card { left: 50%; transform: translateX(-50%); width: calc(100vw - 2.5rem); padding: 20px 18px 16px; }
+  .rep-card::before { left: 50%; }
+  .rep-foot { gap: 12px; }
+  .rep-go { padding: 13px 18px; }
+}

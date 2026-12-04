@@ -192,7 +192,7 @@ const signTwoApproval = (): Partial<FundingView> => ({
 })
 const sleeveState = { sleeves: monadOn || signTwo ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453), sleeveOf(MONAD_FIXTURE_KEY, 143)] : monadUpgrade ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453)] : null }
 // otto/mamoru#473: the kit band shows until the kit is saved; ?kitsaved (dev only) starts with it saved.
-const sessionNow = (): SessionView => ({ ...fixtureSession, recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
 const renewdue = param('renewdue')
@@ -277,6 +277,10 @@ const movedRange = (): OpView[] => {
     { opId: 'eng-1-1-c-enter_mint', kind: 'enter', step: 'enter_mint', state: 'confirmed', pool, tokenId: '6358057', tickLower: 11, tickUpper: 52, txHash: '0xc1c079edf6d1c92509198cb2fb755d149dbd8dd23a02fff3d5e49f66c9541bea', updatedAt: at(603), facts: { at: at(603), gasWei: '7740558000000', gasUsdc: '17865', fees: [] } },
   ] as OpView[]
 }
+// ?report (dev only, otto/mamoru#475): the user_report flag on, so Portfolio shows REPORT and its dialog; &reportfail: the
+// download answers 429 (a report was made a moment ago).
+const userReport = param('report')
+const reportFail = userReport && param('reportfail')
 // ?depositfirst (dev only, otto/mamoru#521): a signed-in account with 0 USDC and the deposit_first_empty flag on.
 // &withdrawn: it had money, all withdrawn (History keeps the rows). &inflight: Base is at 0 but USDC is on its way from
 // Monad (the money map's transfer), so the dashboard shows as usual. With &renewdue: a signature waits on top.
@@ -500,6 +504,11 @@ export const fixtureClient: ApiClient = {
   // 19.16, and the rows of every day (yield, network, fee; price move the residual) so 1W / 1M / ALL add up.
   // ?vsidle=down: the same account below its baseline (red pill, red zone). ?braismoney=v23: Working capital's pools and savings.
   // ?vsidle=partial (otto/mamoru#481): net deposited not vouched yet: no net series, the chart is Total value by day.
+  report: async (_k, q) => {
+    await new Promise((r) => setTimeout(r, 900))
+    if (reportFail) throw new ApiRequestError(429, { error: 'A report was made a moment ago. Wait a minute and try again.', code: 'READ_RATE_LIMITED' })
+    return { blob: new Blob(['%PDF-1.4\n% fixture\n'], { type: 'application/pdf' }), filename: `mamoru-report-${q.from}-${q.to}.pdf` }
+  },
   vsIdle: () =>
     delay({
       ...(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'partial' ? vsIdlePartial() : vsIdleFixture(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'down')),

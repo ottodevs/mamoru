@@ -74,14 +74,14 @@ describe('report figures (data.ts)', () => {
 
   test('yield per position adds up to the yield, the not-collected change being its own row', async () => {
     const { d } = await report({ from: '2026-10-31', to: '2026-11-29' })
-    expect(d.byPosition.map((p) => p.label)).toEqual(['Pool WETH/USDC', 'Pool WMON/USDC', 'Morpho vault'])
+    expect(d.byPosition.map((p) => p.label)).toEqual(['WETH/USDC pool', 'WMON/USDC pool', 'Morpho USDC vault'])
     expect(d.byPosition.reduce((n, p) => n + p.cents, 0) + d.byPositionRest).toBe(d.rows!.yieldCents)
   })
 
   test('time in range: each pool out once, for how long, the fees it likely missed and that it came back', async () => {
     const { d } = await report({ from: '2026-10-31', to: '2026-11-29' })
-    const weth = d.inRange.find((r) => r.label === 'Pool WETH/USDC')!
-    const wmon = d.inRange.find((r) => r.label === 'Pool WMON/USDC')!
+    const weth = d.inRange.find((r) => r.label === 'WETH/USDC pool')!
+    const wmon = d.inRange.find((r) => r.label === 'WMON/USDC pool')!
     expect(weth.outHours).toBe(26)
     expect(wmon.outHours).toBe(60)
     expect(weth.backInRange).toBe(1)
@@ -89,16 +89,16 @@ describe('report figures (data.ts)', () => {
     expect(weth.pct).toBeGreaterThan(96)
     expect(weth.pct).toBeLessThan(97)
     expect(weth.missedCents).toBeGreaterThan(0)
-    expect(d.inRange[0]!.label).toBe('Pool WMON/USDC') // the least in range first
+    expect(d.inRange[0]!.label).toBe('WMON/USDC pool') // the least in range first
   })
 
   test('where the money is, the engine and the market', async () => {
     const { d } = await report({ from: '2026-10-31', to: '2026-11-29' })
     expect(d.placement.map((p) => [p.label, p.chain, p.kind])).toEqual([
-      ['Morpho vault', 'Base', 'vault'],
-      ['Pool WETH/USDC', 'Base', 'pool'],
-      ['Pool WMON/USDC', 'Monad', 'pool'],
-      ['Not invested', 'Base', 'idle'],
+      ['Morpho USDC vault', 'Base', 'vault'],
+      ['WETH/USDC pool', 'Base', 'pool'],
+      ['WMON/USDC pool', 'Monad', 'pool'],
+      ['Idle USDC', 'Base', 'idle'],
     ])
     expect(d.placement.reduce((n, p) => n + p.cents, 0)).toBe(d.placementCents)
     expect(d.placement[0]!.savingsCents).toBeGreaterThan(0)
@@ -272,12 +272,15 @@ describe('the PDF (pdf.ts, layout.ts, png.ts)', () => {
 })
 
 describe('GET /api/accounts/:key/report', () => {
-  async function owner(env: Parameters<typeof harness>[1] = {}) {
+  // otto/mamoru#475: the /ops flag user_report, on for this account only unless `scope` says otherwise.
+  const flag = (h: ReturnType<typeof harness>, enabled: 0 | 1, scope: string) => h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('user_report', ?, 'ot', 'test', '2026-11-29T00:00:00Z', ?)`).run(enabled, scope)
+  async function owner(env: Parameters<typeof harness>[1] = {}, opts: { flag?: boolean } = {}) {
     const h = harness(() => REPORT_NOW, env)
     const res = await register(h, PASSKEY_A)
     const o = (await res.json()) as OwnerResponse
     const userId = (h.db.raw.query('SELECT user_id FROM accounts WHERE account_key = ?').get(o.accountKey) as { user_id: string }).user_id
     seedReportAccount(h.db, { userId, baseKey: o.accountKey, monadKey: `${o.accountKey}-m` })
+    if (opts.flag !== false) flag(h, 1, o.accountKey)
     return { h, cookie: sessionCookie(res), key: o.accountKey }
   }
   const url = (key: string, q = 'from=2026-10-31&to=2026-11-29&preset=last') => `/api/accounts/${key}/report?${q}`
@@ -298,6 +301,17 @@ describe('GET /api/accounts/:key/report', () => {
     const other = sessionCookie(await register(h, PASSKEY_B))
     expect((await h.request(url(key), { cookie: other })).status).toBe(404)
     expect((await h.request(url('acct_nope'), { cookie })).status).toBe(404)
+  })
+
+  test('behind the /ops flag user_report: off (or scoped to another account) the route is the same 404, and the session says so', async () => {
+    const { h, cookie, key } = await owner({}, { flag: false })
+    expect((await h.request(url(key), { cookie })).status).toBe(404)
+    expect(((await (await h.request('/api/session', { cookie })).json()) as { userReport?: boolean }).userReport).toBeUndefined()
+    flag(h, 1, 'acct_someone_else')
+    expect((await h.request(url(key), { cookie })).status).toBe(404)
+    flag(h, 1, '*')
+    expect((await h.request(url(key), { cookie })).status).toBe(200)
+    expect(((await (await h.request('/api/session', { cookie })).json()) as { userReport?: boolean }).userReport).toBe(true)
   })
 
   test('a range that is not one: 400 (bad day, reversed, after today, too long)', async () => {

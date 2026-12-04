@@ -142,6 +142,15 @@ export const OPS_FLAGS = {
     label: 'Deposit-first screen for empty accounts',
     description: 'A signed-in account with no money (never funded or fully withdrawn, nothing in flight) opens Portfolio on the Add capital card instead of a dashboard of zeros; Positions and History point to it (otto/mamoru#521). Scopable to accounts.',
   },
+  /**
+   * otto/mamoru#475, default off, app only (the operator ignores it): the REPORT action in Portfolio and its period
+   * dialog, and the PDF it downloads (GET /api/accounts/:key/report, otto/mamoru#476). Scopable to accounts (key or
+   * Safe address); off, the report route answers 404.
+   */
+  user_report: {
+    label: 'Account report (PDF)',
+    description: 'REPORT next to Add capital in Portfolio: pick a period (7 days, 30 days, since start, custom) and download a one-page PDF of the account (otto/mamoru#475, #476). Scopable to accounts.',
+  },
 } as const
 
 export type OpsFlagName = keyof typeof OPS_FLAGS

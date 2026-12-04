@@ -16,6 +16,7 @@ import { StatsContent } from './stats.tsx'
 import { KitBand, SiteFooter } from '../components/site-footer.tsx'
 import type { VsIdleView } from '../api/client.ts'
 import { TopActions, TopRow } from '../components/top-row.tsx'
+import { ReportAction } from '../components/report-dialog.tsx'
 import { downloadJson, downloadText, kitFilename } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
@@ -1874,7 +1875,9 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   const dots = { positions: moving, history: tab !== 'history' && historyDot(latestAt, seenAt) }
   const actionsOff = { addOff: liveDown || !!past || fromChain, withdrawOff: !s || liveDown || !!past || fromChain }
   // otto/mamoru#521: on the deposit-first Portfolio the card is the action; the header keeps its title only.
-  const head = <TabHead tab={tab} actions={example || (tab === 'portfolio' && empty) ? null : { onAdd: addMoney, onWithdraw: () => withdraw(), ...actionsOff }} />
+  // otto/mamoru#475: REPORT and its period card on Portfolio, while the /ops flag user_report covers the account.
+  const report = tab === 'portfolio' && sessionData?.userReport === true && chain.chainId === BASE_SLEEVE.chainId ? <ReportAction accountKey={accountKey} since={vsIdle.data?.since ?? null} /> : undefined
+  const head = <TabHead tab={tab} actions={example || (tab === 'portfolio' && empty) ? null : { onAdd: addMoney, onWithdraw: () => withdraw(), ...actionsOff, report }} />
   const engineShown = plan?.line ?? (f ? (progressLine(f.progress) ?? engineLine(f)) : null)
   // No live read and no past one: said in the frame. Waiting for the first read: a placeholder in the tab.
   const noReading = !f && liveDown && !past ? <p className="err card">{homeCopy.noReading}</p> : null
