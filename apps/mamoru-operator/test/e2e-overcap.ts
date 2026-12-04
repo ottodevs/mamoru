@@ -20,7 +20,7 @@ import { Lab } from '../../../packages/scenarios/fixtures/lab.ts'
 import { WHALE } from '../../../packages/scenarios/fixtures/world.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { bootOperator } from '../src/boot.ts'
-import { signedCall, warmPrepare } from './e2e-client.ts'
+import { signedCall } from './e2e-client.ts'
 import { forkUpstreamArgs } from './fork-funding.ts'
 import { e2eBaseEnv } from './e2e-env.ts'
 
@@ -156,8 +156,10 @@ try {
   check(!f0.deployed && f0.usdc === '0' && !f0.active && !f0.overCap && f0.capUsdc === LIVE_CAP_USDC.toString(), `funding before arming: not deployed, 0 USDC, cap ${f0.capUsdc}, no over-cap report`)
 
   // --- arm, then a deposit over the cap lands --------------------------------------
-  // Warm the cold fork in-process first (see warmPrepare): the signed prepare then fits the operator's idle timeout.
-  await warmPrepare(op.operator, () => op.operator.prepareActivate(ctx))
+  // No warmPrepare here (otto/mamoru#478): each prepare draws a new session key, so the fork slots it reads are new
+  // every time. Measured 4 Dec on the public Base node: the unsigned warm-up read 3416 slots in 381 s and the signed
+  // prepare after it still read 3316 in 370 s, about 3% saved for one more prepare. The e2e operator has no idle
+  // timeout and signedCall waits as long (#449), so the signed prepare runs cold here.
   const prep = await call<OwnerTxToSign>('POST', `${base}/activate/prepare`)
   const armed = await call<OpView>('POST', `${base}/activate`, browserSign(prep.json))
   check(armed.status === 200 && armed.json.code === 'ARMED', 'activation armed with 0 USDC')
