@@ -52,6 +52,11 @@ const ATTESTER = privateKeyToAccount(generatePrivateKey())
 const attestableAbi = parseAbi(['function attesterManager() view returns (address)', 'function enableAttester(address newAttester)', 'function setSignatureThreshold(uint256 newSignatureThreshold)'])
 const supplyAbi = parseAbi(['function totalSupply() view returns (uint256)'])
 const TREASURY = '0x000000000000000000000000000000000000beef' as const
+/** otto/mamoru#511: the Ethereum fork's base fee, pinned. Forked as is, it carries mainnet's base fee of the moment, and
+ * BridgeOut refuses a bundle whose bound (handleOps gas x 2 x gas price) crosses DAILY_BUDGET_WEI (0.005 ETH): with
+ * ~1.2M gas that is any gas price above ~2 gwei, i.e. a mainnet base fee above ~1 gwei next to anvil's 1 gwei priority
+ * fee. 0.1 gwei is a typical mainnet base fee (18 Oct: 0.04 gwei); the bundle is then ~1.1 gwei a gas on every run. */
+const FORK_BASE_FEE_WEI = 100_000_000n
 
 let failures = 0
 const check = (ok: boolean, what: string) => {
@@ -83,6 +88,7 @@ function fork(env: 'L1_RPC_URL' | 'BASE_RPC_URL', chainId: number) {
   const port = probe.port as number
   probe.stop(true)
   const argv = ['--fork-url', proxy.url, '--chain-id', String(chainId), '--host', '127.0.0.1', '--port', String(port), '--no-request-size-limit']
+  if (chainId === 1) argv.push('--block-base-fee-per-gas', String(FORK_BASE_FEE_WEI))
   assertNoKeyInArgv(argv, ['L1_RPC_URL', 'BASE_RPC_URL'])
   const log = Bun.file(join(dir, `anvil-${chainId}.log`))
   const anvil = Bun.spawn([anvilBinary(), ...argv], { stdout: log, stderr: log, env: sanitizedEnv() })
@@ -111,10 +117,13 @@ try {
   await ready(baseLab)
   const l1 = createPublicClient({ transport: http(anvilUrl) })
   check((await l1.getChainId()) === 1, 'fork keeps chain id 1')
-  // Mainnet fees at the fork block, before the fork mines anything: what a real move would pay now.
-  const mainnetFees = await l1.estimateFeesPerGas()
-  const forkBlock = await l1.getBlock()
-  console.log(`  mainnet at block ${forkBlock.number}: base fee ${forkBlock.baseFeePerGas} wei, maxFeePerGas ${mainnetFees.maxFeePerGas}, priority ${mainnetFees.maxPriorityFeePerGas}`)
+  // The fork's fees: from its first mined block on, its base fee is FORK_BASE_FEE_WEI (or lower, as EIP-1559 lowers it
+  // over empty blocks), whatever mainnet's is now (read from the upstream). The forked block itself keeps mainnet's.
+  const upstream = createPublicClient({ transport: http(proxy.url) })
+  const mainnetBlock = await upstream.getBlock()
+  const forkGasPrice = await l1.getGasPrice()
+  console.log(`  mainnet at block ${mainnetBlock.number}: base fee ${mainnetBlock.baseFeePerGas} wei; fork gas price ${forkGasPrice} wei (base fee pinned at ${FORK_BASE_FEE_WEI})`)
+  check(forkGasPrice <= FORK_BASE_FEE_WEI + 1_000_000_000n, `fork gas price ${forkGasPrice} wei: base fee pinned at ${FORK_BASE_FEE_WEI} wei + anvil's 1 gwei priority, not mainnet's (otto/mamoru#511)`)
 
   // The real Pimlico paymaster: code, EntryPoint deposit, and a dev signer written into signers[].
   const pm = PIMLICO_ERC20_PAYMASTER_V07
@@ -608,10 +617,9 @@ try {
 
   // ---- 3. What the first move costs at today's mainnet gas --------------------------------------------------------
   // anvil answers 1 gwei for the priority fee; the upstream node's answer is what a bundler would see today.
-  const upstream = createPublicClient({ transport: http(proxy.url) })
   const priority = await upstream.estimateMaxPriorityFeePerGas()
-  const price = forkBlock.baseFeePerGas! + priority
-  console.log(`  mainnet now: base fee ${forkBlock.baseFeePerGas} + priority ${priority} = ${price} wei`)
+  const price = mainnetBlock.baseFeePerGas! + priority
+  console.log(`  mainnet now: base fee ${mainnetBlock.baseFeePerGas} + priority ${priority} = ${price} wei`)
   const usdcAtPrice = (g: bigint, p: bigint) => (g * p * rate) / 10n ** 18n
   console.log('\n  cost of the first move (deploy + gas in USDC + bridge), Pimlico rate without markup:')
   for (const [label, g] of [['Across', deployGasUsed], ['CCTP', cev.mine.actualGasUsed], ['Across, deployed account', ev2.mine.actualGasUsed]] as const) {
