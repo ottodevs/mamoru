@@ -256,8 +256,10 @@ export function decide(input: TrainInput): Action {
     if (!betaRec.smokeOk) return { kind: 'coordinator', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) failed its smoke test on beta: ${put}.` }
     if (records.some((r) => r.env === 'prod' && r.sha === betaRec.sha && (!r.smokeOk || r.rolledBack)))
       return { kind: 'coordinator', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) failed in production and beta still runs it: ${put}.` }
-    if (input.now.getTime() - Date.parse(betaRec.at) > HOTFIX_STALE_HOURS * 3_600_000 && !newest('prod', betaRec.sha))
-      return { kind: 'coordinator', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) has been on beta for over ${HOTFIX_STALE_HOURS} h without shipping: ship it or ${put}.` }
+    // Stalled: well past the soak it promised (at least HOTFIX_STALE_HOURS), and still not shipped.
+    const staleHours = Math.max(HOTFIX_STALE_HOURS, (betaRec.soakHours ?? 0) + 2)
+    if (input.now.getTime() - Date.parse(betaRec.at) > staleHours * 3_600_000 && !newest('prod', betaRec.sha))
+      return { kind: 'coordinator', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) has been on beta for over ${staleHours} h without shipping: ship it or ${put}.` }
     if (newest('prod', betaRec.sha))
       return { kind: 'coordinator', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) is in production and beta still runs it: put beta back with \`bun run train hotfix ${betaRec.hotfixPr} --note "…" --apply\` or \`bun run deploy:beta\`.` }
     return { kind: 'wait', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) soaks on beta; \`bun run train hotfix ${betaRec.hotfixPr}\` ships it and puts beta back.` }

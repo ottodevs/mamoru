@@ -308,5 +308,8 @@ describe('hotfixes (otto/mamoru#533)', () => {
     expect(decide(base({ records: failedProd })).reason).toContain('failed in production')
     const stale = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(10)), rec('beta', H, hoursAgo(7), { hotfixPr: 540 })]
     expect(decide(base({ records: stale })).reason).toContain('without shipping')
+    // A long soak asked on purpose is not stalled until well past it.
+    const long = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(10)), rec('beta', H, hoursAgo(7), { hotfixPr: 540, soakHours: 8 })]
+    expect(decide(base({ records: long })).kind).toBe('wait')
   })
 })

@@ -113,7 +113,7 @@ for (let i = 0; i < 6; i++) {
     }
     note83(`${short(step.sha)} on beta; soak ${soakHours} h, then \`bun run train hotfix ${pr} --note "…" --apply\` ships it`)
   } else if (step.kind === 'prod') {
-    const code = run(['scripts/release/deploy-prod.ts', step.sha, `--min-soak-hours=${soakHours}`, `--hotfix=${note}`, `--hotfix-pr=${pr}`, '--auto-rollback', `--decided-by=hotfix #${pr}: ${note}`])
+    const code = run(['scripts/release/deploy-prod.ts', step.sha, `--min-soak-hours=${step.minHours}`, `--hotfix=${note}`, `--hotfix-pr=${pr}`, '--auto-rollback', `--decided-by=hotfix #${pr}: ${note}`])
     if (code === REFUSED_BEFORE_DEPLOY) {
       note83(`deploy:prod refused ${short(step.sha)} before deploying; production untouched. Beta still runs the hotfix build.`)
       process.exit(1)
