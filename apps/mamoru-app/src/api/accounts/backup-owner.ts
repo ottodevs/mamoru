@@ -11,7 +11,7 @@ import { BASE, ownedSleeve } from '../sleeves.ts'
 import { fundingRpcUrls } from './chain-funding.ts'
 import type { ChainFetch } from './other-chains.ts'
 import { ownerSetRow, readSafeOwners, settleOwnerSet } from './owner-set.ts'
-import type { AccountRow } from './store.ts'
+import { ownersOf, type AccountRow } from './store.ts'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
 // otto/mamoru#507: a backup owner on the account's Safe (#493), relayed.
@@ -215,14 +215,29 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         console.error(`backup-owner prepare refused for ${row.account_key}: ${why}`)
         return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
       }
-      // Named only once there is an add of it to sign (a refused prepare leaves the last proven backup in place).
-      await db
+      // The operator built on the Safe as it read it then: it must be the set settled above, or an earlier backup landed
+      // in between (#498 round 2) and naming this one would leave that one unrecorded. Asked again, it settles first.
+      const base = settled.owners ?? ownersOf(row)
+      const prepared = (parsed as { owners: string[] }).owners.map((o) => getAddress(o))
+      if (!sameOwners(prepared, base)) {
+        console.error(`backup-owner prepare for ${row.account_key} held: the operator read ${prepared.join(',')}, the settled set is ${base.join(',')}`)
+        return apiError(c, 409, 'Your account changed just now. Nothing was prepared. Try again.', 'BACKUP_OWNERS_UNSETTLED')
+      }
+      // Named only once there is an add of it to sign (a refused prepare leaves the last proven backup in place), and only
+      // over the backup that was settled (a concurrent prepare that named another one first wins; this one is refused).
+      const named = await db
         .prepare(
           `INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(account_key) DO UPDATE SET backup = excluded.backup, backup_kind = excluded.backup_kind, verified_at = excluded.verified_at, updated_at = excluded.updated_at`,
+           ON CONFLICT(account_key) DO UPDATE SET backup = excluded.backup, backup_kind = excluded.backup_kind, verified_at = excluded.verified_at, updated_at = excluded.updated_at
+           WHERE account_owner_sets.backup = ?
+           RETURNING backup`,
         )
-        .bind(row.account_key, backup, ch.kind, at, at)
-        .run()
+        .bind(row.account_key, backup, ch.kind, at, at, settled.backup ?? '')
+        .first<{ backup: string }>()
+      if (!named) {
+        console.error(`backup-owner prepare for ${row.account_key} held: another backup was named meanwhile`)
+        return apiError(c, 409, 'Your account changed just now. Nothing was prepared. Try again.', 'BACKUP_OWNERS_UNSETTLED')
+      }
     }
     return pass(r)
   })
