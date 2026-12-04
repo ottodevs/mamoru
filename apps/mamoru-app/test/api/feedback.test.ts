@@ -126,6 +126,27 @@ describe('feedback: support cases carry the next SOP-NNN (#484)', () => {
     expect(mm.posts.map((p) => p.message.split('\n')[0])).toEqual(['#### 🎫 SOP-023 · [ayuda] `/add`', '#### 🎫 SOP-025 · [ayuda] `/add`'])
   })
 
+  test('a lookup that fails for another reason leaves the note waiting, not posted under the old title', async () => {
+    const mm = mattermost()
+    const h = harness(() => T0, { env: MM, mattermostFetch: mm.fetch })
+    const real = h.db.prepare.bind(h.db)
+    let broken = false
+    h.db.prepare = (sql: string) => (broken && sql.includes('FROM support_cases') ? { bind: () => ({ first: async () => { throw new Error('D1_ERROR: network connection lost') } }) } as never : real(sql))
+    const original = console.error
+    console.error = () => {}
+    try {
+      broken = true
+      await send(h, support(), { ip: '203.0.113.1' })
+      expect(mm.posts).toEqual([])
+      expect(rows(h)[0]!.mm_post_id).toBeNull()
+      broken = false
+      expect(await drainFeedback(h.db, mm.fetch, h.env, T0, DRAIN_PER_CRON)).toBe(1)
+      expect(mm.posts[0]!.message.split('\n')[0]).toBe('#### 🎫 SOP-023 · [ayuda] `/add`')
+    } finally {
+      console.error = original
+    }
+  })
+
   test('numbers grow past 999 without losing the padding below it', async () => {
     const mm = mattermost()
     const h = harness(() => T0, { env: MM, mattermostFetch: mm.fetch })
