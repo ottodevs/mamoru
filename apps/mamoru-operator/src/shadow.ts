@@ -166,13 +166,17 @@ export type FollowStats = {
  */
 export class LiveStateFollower {
   readonly stats: FollowStats = { reloads: 0, failures: 0, parseFailures: 0, longestGapMs: 0, failingNow: 0, lastAt: null, lastError: null }
+  /** The gap before the first good take counts from here: failures from the start are a gap like any other. */
+  private readonly since: number
 
   constructor(
     private readonly store: { state: OperatorState },
     readonly liveFile: string,
     private readonly read: (p: string) => string = (p) => readFileSync(p, 'utf8'),
     private readonly now: () => Date = () => new Date(),
-  ) {}
+  ) {
+    this.since = now().getTime()
+  }
 
   /** One take of the live file. True when the state now is the live one. */
   tick(): boolean {
@@ -191,7 +195,7 @@ export class LiveStateFollower {
       return this.failed(e)
     }
     const now = this.now()
-    if (this.stats.lastAt) this.stats.longestGapMs = Math.max(this.stats.longestGapMs, now.getTime() - Date.parse(this.stats.lastAt))
+    this.stats.longestGapMs = Math.max(this.stats.longestGapMs, now.getTime() - (this.stats.lastAt ? Date.parse(this.stats.lastAt) : this.since))
     this.stats.reloads++
     this.stats.failingNow = 0
     this.stats.lastAt = now.toISOString()
