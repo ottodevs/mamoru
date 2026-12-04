@@ -300,6 +300,22 @@ describe('backup owner relay, operator side (#507)', () => {
     expect(x.records.get(account.accountKey)?.resends).toBe(BACKUP_MAX_RESENDS)
   })
 
+  test('#498: no resend while the add is still being sent, and none without the signed calldata', async () => {
+    const w = world({ sendFails: 'unmined' })
+    const p = await w.relay.prepare(account, await proofFor())
+    expect(await refusal(w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId)))).toBe('BACKUP_PENDING')
+    w.useRelayerNonce()
+    const rec = w.records.get(account.accountKey)!
+    w.records.set(account.accountKey, { ...rec, exec: undefined as unknown as Hex })
+    expect(await w.relay.settleInFlight(account.accountKey)).toMatchObject({ kind: 'exhausted' })
+    expect(w.sent).toHaveLength(1)
+    // two settles at once: one sends, the other does not
+    w.records.set(account.accountKey, rec)
+    const both = await Promise.all([w.relay.settleInFlight(account.accountKey), w.relay.settleInFlight(account.accountKey)])
+    expect(w.sent).toHaveLength(2)
+    expect(both.every((o) => o?.kind === 'pending')).toBe(true)
+  })
+
   test("#498: an add in flight is dropped only when the Safe's nonce moved past it without the backup", async () => {
     const v = world({ sendFails: 'unmined' })
     const q = await v.relay.prepare(account, await proofFor())

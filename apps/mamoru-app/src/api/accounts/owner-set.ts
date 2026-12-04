@@ -47,7 +47,7 @@ export async function ownerSetRow(db: Env['DB'], row: AccountRow): Promise<{ bac
 }
 
 /** Whether the recorded owner set can be built on now. `unsettled`: a proven backup's add may have run and the home could not say. */
-export type SettledOwnerSet = { state: 'settled'; owners: Address[] | null } | { state: 'unsettled'; why: string }
+export type SettledOwnerSet = { state: 'settled'; owners: Address[] | null; backup: Address | null } | { state: 'unsettled'; why: string }
 
 /**
  * The account's owner set for anything that builds on it (a sibling's build check, the next backup's prepare). When the
@@ -58,17 +58,17 @@ export type SettledOwnerSet = { state: 'settled'; owners: Address[] | null } | {
  */
 export async function settleOwnerSet(env: Env, fetcher: ChainFetch | undefined, row: AccountRow, at: string): Promise<SettledOwnerSet> {
   const set = await ownerSetRow(env.DB, row)
-  if (!set) return { state: 'settled', owners: null }
-  if (set.recorded && sameOwners(set.recorded, set.signed)) return { state: 'settled', owners: set.recorded }
+  if (!set) return { state: 'settled', owners: null, backup: null }
+  if (set.recorded && sameOwners(set.recorded, set.signed)) return { state: 'settled', owners: set.recorded, backup: set.backup }
   if (!fetcher) return { state: 'unsettled', why: 'no chain read' }
   const chain = await readSafeOwners(fetcher, fundingRpcUrls(env, row.chain_id), row.address as Address)
   if (!chain) return { state: 'unsettled', why: 'the home Safe could not be read' }
   if (sameOwners(chain, set.signed)) {
     await env.DB.prepare('UPDATE account_owner_sets SET owners_json = ?, updated_at = ? WHERE account_key = ? AND backup = ?').bind(JSON.stringify(set.signed), at, row.account_key, set.backup).run()
     console.log(`backup-owner owner set of ${row.account_key} recorded from the home Safe`)
-    return { state: 'settled', owners: set.signed }
+    return { state: 'settled', owners: set.signed, backup: set.backup }
   }
-  if (sameOwners(chain, set.recorded ?? ownersOf(row))) return { state: 'settled', owners: set.recorded }
+  if (sameOwners(chain, set.recorded ?? ownersOf(row))) return { state: 'settled', owners: set.recorded, backup: set.backup }
   return { state: 'unsettled', why: `the home Safe holds ${chain.join(',')}` }
 }
 

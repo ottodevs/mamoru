@@ -19,22 +19,24 @@ const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 const backupKey = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
 const strangerKey = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d')
 
-type Built = (safe: Address, backup: Address) => unknown
-/** What an honest operator answers: the add at nonce 0 on a Safe owned by the passkey alone. */
-const honest: Built = (safe, backup) => {
+type Built = (safe: Address, backup: Address, owners?: Address[]) => unknown
+/** What an honest operator answers: the add at nonce 0 on a Safe owned by `owners` (the passkey alone by default). */
+const honest: Built = (safe, backup, owners = [SIGNER]) => {
   const tx = addOwnerTx(safe, backup, 0n)
-  return { prepareId: 'p1', safe, chainId: 8453, safeTxHash: safeTxHashOf(safe, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '0' }, backup, owners: [SIGNER], expectedOwners: [backup, SIGNER], expiresAt: 'x' }
+  return { prepareId: 'p1', safe, chainId: 8453, safeTxHash: safeTxHashOf(safe, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '0' }, backup, owners, expectedOwners: [backup, ...owners], expiresAt: 'x' }
 }
 
 function world(built: Built = honest, at = { t: Date.parse('2026-12-03T10:00:00Z') }) {
   const seen: { path: string; body: Record<string, unknown> }[] = []
+  /** The home's owners as the operator reads them at prepare. */
+  const opRead: { owners: Address[] } = { owners: [SIGNER] }
   let submitAnswer: (safe: Address) => { status: number; body: unknown } = (safe) => ({ status: 200, body: { state: 'done', chainId: 8453, safe, backup: backupKey.address, owners: [backupKey.address, SIGNER], txHash: `0x${'ab'.repeat(32)}` } })
   const operatorFetch = async (url: string, init?: RequestInit) => {
     const path = url.slice(url.indexOf('/api/accounts/'))
     const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
     seen.push({ path, body })
     const ctx = JSON.parse(Buffer.from(String((init?.headers as Record<string, string>)['x-mamoru-account']), 'base64url').toString()) as { address: Address }
-    if (path.endsWith('/backup-owner/prepare')) return Response.json(built(ctx.address, getAddress(String(body.backup))))
+    if (path.endsWith('/backup-owner/prepare')) return Response.json(built(ctx.address, getAddress(String(body.backup)), opRead.owners))
     const a = submitAnswer(ctx.address)
     return Response.json(a.body, { status: a.status })
   }
@@ -53,6 +55,7 @@ function world(built: Built = honest, at = { t: Date.parse('2026-12-03T10:00:00Z
     at,
     chain,
     chainFetch,
+    opRead,
     /** What a sibling's build check reads (operator.ts checkBuilt). */
     async reconcile(accountKey: string) {
       const row = h.db.raw.query('SELECT * FROM accounts WHERE account_key = ?').get(accountKey) as AccountRow
@@ -311,6 +314,7 @@ describe('backup owner relay, Worker side (#507)', () => {
     expect((w.h.db.raw.query('SELECT backup FROM account_owner_sets WHERE account_key = ?').get(o.accountKey) as { backup: string }).backup).toBe(backupKey.address)
     // the home answers [B1, P]: B1 recorded first, then B2 named, and its add recorded on top
     w.chain.owners = [backupKey.address, SIGNER]
+    w.opRead.owners = [backupKey.address, SIGNER]
     expect((await o.post('/prepare', await proofBody(await challenge(o, strangerKey.address), strangerKey))).status).toBe(200)
     expect(w.recorded(o.accountKey)).toEqual([backupKey.address, SIGNER])
     const after = [strangerKey.address, backupKey.address, SIGNER]
@@ -328,12 +332,32 @@ describe('backup owner relay, Worker side (#507)', () => {
     expect(w.h.db.raw.query('SELECT backup FROM account_owner_sets WHERE account_key = ?').get(o.accountKey)).toBeNull()
   })
 
+  test('#498: B1 landing between the settle and the operator prepare: the prepare is refused, B1 stays named, and the next one records it first', async () => {
+    const w = world()
+    const o = await w.owner()
+    expect((await o.post('/prepare', await proofBody(await challenge(o)))).status).toBe(200)
+    w.onSubmit(() => ({ status: 503, body: { error: 'x', code: 'BACKUP_PENDING' } }))
+    expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(503)
+    // the Worker's read still shows [P]; the operator, a moment later, reads [B1, P]
+    w.chain.owners = [SIGNER]
+    w.opRead.owners = [backupKey.address, SIGNER]
+    const raced = await o.post('/prepare', await proofBody(await challenge(o, strangerKey.address), strangerKey))
+    expect(raced.status).toBe(409)
+    expect(((await raced.json()) as { code: string }).code).toBe('BACKUP_OWNERS_UNSETTLED')
+    expect((w.h.db.raw.query('SELECT backup FROM account_owner_sets WHERE account_key = ?').get(o.accountKey) as { backup: string }).backup).toBe(backupKey.address)
+    w.chain.owners = [backupKey.address, SIGNER]
+    expect((await o.post('/prepare', await proofBody(await challenge(o, strangerKey.address), strangerKey))).status).toBe(200)
+    expect(w.recorded(o.accountKey)).toEqual([backupKey.address, SIGNER])
+    expect((w.h.db.raw.query('SELECT backup FROM account_owner_sets WHERE account_key = ?').get(o.accountKey) as { backup: string }).backup).toBe(strangerKey.address)
+  })
+
   test('#498: a second backup is recorded on top of the first recorded set, in Safe order', async () => {
     const w = world()
     const o = await w.owner()
     expect((await o.post('/prepare', await proofBody(await challenge(o)))).status).toBe(200)
     expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(200)
     expect(w.recorded(o.accountKey)).toEqual([backupKey.address, SIGNER])
+    w.opRead.owners = [backupKey.address, SIGNER]
     const c2 = await challenge(o, strangerKey.address)
     expect((await o.post('/prepare', await proofBody(c2, strangerKey))).status).toBe(200)
     // the prepare names the new backup; the recorded set stays until its add is confirmed
