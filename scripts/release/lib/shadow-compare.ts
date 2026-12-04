@@ -163,7 +163,7 @@ const livePeriod = (r: DecisionRecord) => Math.min(r.reviewMs ?? 0, MAX_REVIEW_P
  * (capped): the build under test never sets its own tolerance. One to one: one proposal of one side never stands in
  * for two of the other.
  */
-function unmatchedBoth(live: DecisionRecord[], shadow: DecisionRecord[]): { onlyLive: DecisionRecord[]; onlyShadow: DecisionRecord[] } {
+function unmatchedBoth(live: DecisionRecord[], shadow: DecisionRecord[], keptLive: ReadonlySet<DecisionRecord>, keptShadow: ReadonlySet<DecisionRecord>): { onlyLive: DecisionRecord[]; onlyShadow: DecisionRecord[] } {
   const key = (r: DecisionRecord) => `${who(r)}|${r.proposal}`
   const group = (rs: DecisionRecord[]) => {
     const m = new Map<string, DecisionRecord[]>()
@@ -178,11 +178,15 @@ function unmatchedBoth(live: DecisionRecord[], shadow: DecisionRecord[]): { only
   for (const k of new Set([...L.keys(), ...S.keys()])) {
     const ls = L.get(k) ?? []
     const ss = S.get(k) ?? []
-    const paired = pairOneToOne(ls, ss, reach)
-    const pl = new Set(paired.map(([a]) => a))
-    const ps = new Set(paired.map(([, b]) => b))
-    onlyLive.push(...ls.filter((r) => !pl.has(r)))
-    onlyShadow.push(...ss.filter((r) => !ps.has(r)))
+    // One matching per direction, so a record left out after a live op never takes the partner of a kept one: the kept
+    // live proposals against every shadow one, and every live proposal against the kept shadow ones (live first, so
+    // the window is always the live record's).
+    const keptL = ls.filter((r) => keptLive.has(r))
+    const keptS = ss.filter((r) => keptShadow.has(r))
+    const pl = new Set(pairOneToOne(keptL, ss, reach).map(([a]) => a))
+    const ps = new Set(pairOneToOne(ls, keptS, reach).map(([, b]) => b))
+    onlyLive.push(...keptL.filter((r) => !pl.has(r)))
+    onlyShadow.push(...keptS.filter((r) => !ps.has(r)))
   }
   return { onlyLive, onlyShadow }
 }
@@ -264,11 +268,9 @@ export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], 
 
   // A proposal kept on one side is matched against every proposal of the other in the window, excluded ones included:
   // the shadow's proposal seconds after the live op it matches is itself inside that op's exclusion.
-  const kept = unmatchedBoth(L0, S0)
-  const inL = new Set(L)
-  const inS = new Set(S)
-  const proposalOnlyLive = kept.onlyLive.filter((r) => inL.has(r)).map(proposalOf)
-  const proposalOnlyShadow = kept.onlyShadow.filter((r) => inS.has(r)).map(proposalOf)
+  const kept = unmatchedBoth(L0, S0, new Set(L), new Set(S))
+  const proposalOnlyLive = kept.onlyLive.map(proposalOf)
+  const proposalOnlyShadow = kept.onlyShadow.map(proposalOf)
   const pct = pairs ? sameCount / pairs : null
   const coverage = L.length ? pairs / L.length : null
   const errors = o.shadowErrors ?? 0
