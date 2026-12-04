@@ -1,6 +1,6 @@
 import { useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query'
-import { useApi } from '../api/client.ts'
+import { ApiRequestError, useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { showToast } from '../components/toast.tsx'
 import { clearLock } from './lock.ts'
@@ -15,15 +15,29 @@ export const logOutCopy = {
  * dropped and the page opens on the sign-in card. On failure nothing changes and a notice says so. Shared by LOG OUT
  * (otto/mamoru#473), the Settings card and the locked screen (otto/mamoru#545); a lock ends with the session.
  */
-export function useLogOut() {
+export function useLogOut({ fromLockedScreen = false }: { fromLockedScreen?: boolean } = {}) {
   const api = useApi()
   const qc = useQueryClient()
   const navigate = useNavigate()
+  const toSignIn = () => navigate({ to: '/', search: { signin: true }, replace: true })
   return useMutation({
     mutationFn: () => api.signOut(),
-    onSuccess: () => afterSignOut(qc, () => navigate({ to: '/', search: { signin: true }, replace: true })),
-    onError: () => showToast({ text: logOutCopy.logOutFailed }),
+    onSuccess: () => afterSignOut(qc, toSignIn),
+    onError: async (e) => {
+      // otto/mamoru#545: from the locked screen with no session to end, the sign-out failing changes nothing on the
+      // server; the lock and the cache still go, so the device is signed out and not stuck on the locked screen.
+      if (fromLockedScreen && noSessionToEnd(e, qc.getQueryData(queryKeys.session))) return afterSignOut(qc, toSignIn)
+      showToast({ text: logOutCopy.logOutFailed })
+    },
   })
+}
+
+/**
+ * The sign-out failed but there is no session to end: the API said so (401), or the last session read answered "none".
+ * Any other failure (network, 5xx) with a session keeps the lock: the cookie may still open the account.
+ */
+export function noSessionToEnd(e: unknown, session: unknown): boolean {
+  return (e instanceof ApiRequestError && e.status === 401) || session === null
 }
 
 /**

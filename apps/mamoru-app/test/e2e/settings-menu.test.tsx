@@ -10,11 +10,12 @@ import { fixtureClient, fixtureConfig, fixtureFunding, fixtureSession } from '..
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
 import { fixtureStats } from '../../src/web/fixtures/stats.ts'
-import { clearLock, clearLockHeld, credentialAccepted, foreignLockChange, LOCK_KEY, lockAccount, lockGate, readLock, unlockOutcome, type LockRecord, type LockStore, type Mutex } from '../../src/web/lib/lock.ts'
+import { clearLock, clearLockHeld, credentialAccepted, foreignLockChange, onForeignLockChange, resumeLockChange, LOCK_KEY, lockAccount, lockGate, readLock, unlockOutcome, type LockRecord, type LockStore, type Mutex } from '../../src/web/lib/lock.ts'
 import { CredentialRefused } from '../../src/web/lib/signin.ts'
 import { afterForeignLockChange } from '../../src/web/routes/root.tsx'
 import { applyPreferences, DEFAULT_PREFERENCES, LANGUAGES, readPreferences, THEMES } from '../../src/web/lib/preferences.ts'
-import { afterSignOut } from '../../src/web/lib/use-log-out.ts'
+import { afterSignOut, noSessionToEnd } from '../../src/web/lib/use-log-out.ts'
+import { ApiRequestError } from '../../src/web/api/client.ts'
 import { buildRouter } from '../../src/web/router.tsx'
 import { render } from './render.ts'
 
@@ -456,5 +457,75 @@ describe('the app behind the lock', () => {
     const { html } = await page({ ...flagged, settingsMenu: undefined })
     expect(html).not.toContain('data-testid="locked"')
     expect(html).toContain('data-testid="log-out"')
+  })
+})
+
+describe('final gate: back/forward cache and shown again', () => {
+  test('resume compares the stored lock with the last one seen', () => {
+    expect(resumeLockChange(null, null)).toBeNull()
+    expect(resumeLockChange('a', 'a')).toBeNull()
+    expect(resumeLockChange(null, 'a')).toBe('locked')
+    expect(resumeLockChange('a', 'b')).toBe('locked')
+    expect(resumeLockChange('a', null)).toBe('unlocked')
+  })
+
+  test('a lock written while the page was frozen (no storage event) is caught on pageshow and on visibilitychange', () => {
+    const g = globalThis as Record<string, unknown>
+    const store = memoryStore()
+    const doc = Object.assign(new EventTarget(), { visibilityState: 'hidden' })
+    g.window = new EventTarget()
+    g.document = doc
+    g.localStorage = store
+    try {
+      const seen: string[] = []
+      const off = onForeignLockChange((c) => seen.push(c))
+      // Another tab locks while this page sits in the bfcache: its storage event never arrives.
+      store.setItem(LOCK_KEY, JSON.stringify({ accountKey: FIXTURE_ACCOUNT_KEY, at: 1, id: 'x' }))
+      ;(g.window as EventTarget).dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }))
+      expect(seen).toEqual([]) // an ordinary load is not a resume
+      ;(g.window as EventTarget).dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+      expect(seen).toEqual(['locked'])
+      // Unlocked elsewhere while hidden; seen on becoming visible.
+      store.removeItem(LOCK_KEY)
+      doc.dispatchEvent(new Event('visibilitychange'))
+      expect(seen).toEqual(['locked']) // still hidden
+      doc.visibilityState = 'visible'
+      doc.dispatchEvent(new Event('visibilitychange'))
+      expect(seen).toEqual(['locked', 'unlocked'])
+      off()
+    } finally {
+      delete g.window
+      delete g.document
+      delete g.localStorage
+    }
+  })
+
+  test('on such a resume with a lock, this tab drops its cached account reads', async () => {
+    const qc = new QueryClient()
+    qc.setQueryData(queryKeys.session, fixtureSession)
+    qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), fixtureFunding)
+    await afterForeignLockChange(qc, resumeLockChange(null, '{"accountKey":"k","id":"x"}')!)
+    expect(qc.getQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY))).toBeUndefined()
+  })
+})
+
+describe('final gate: Log out from the locked screen when there is no session', () => {
+  test('a failed sign-out with no session to end still signs the device out; any other failure with a session keeps the lock', () => {
+    expect(noSessionToEnd(new ApiRequestError(401, { error: 'no session', code: 'AUTH' }), fixtureSession)).toBe(true)
+    expect(noSessionToEnd(new Error('network'), null)).toBe(true)
+    expect(noSessionToEnd(new Error('network'), fixtureSession)).toBe(false)
+    expect(noSessionToEnd(new ApiRequestError(503, { error: 'down', code: 'X' }), fixtureSession)).toBe(false)
+  })
+  test('the fallback clears the lock and the cache and shows signed out', async () => {
+    const s = memoryStore()
+    await locked(s)
+    const qc = new QueryClient()
+    qc.setQueryData(queryKeys.session, null)
+    qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), fixtureFunding)
+    let signin = false
+    await afterSignOut(qc, async () => void (signin = true), () => clearLock(() => s, null))
+    expect(readLock(() => s)).toBeNull()
+    expect(qc.getQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY))).toBeUndefined()
+    expect(signin).toBe(true)
   })
 })

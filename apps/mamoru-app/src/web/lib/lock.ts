@@ -155,14 +155,48 @@ export function foreignLockChange(e: Pick<StorageEvent, 'key' | 'oldValue' | 'ne
   if (e.newValue) return 'locked'
   return e.oldValue ? 'unlocked' : null
 }
+/**
+ * A page back from the back/forward cache, or a tab shown again, may have missed `storage` events while it was frozen:
+ * compare the stored lock with the last one this page saw. Same: nothing. A lock now (new, or another id): 'locked'.
+ * None now where there was one: 'unlocked'.
+ */
+export function resumeLockChange(seen: string | null, now: string | null): ForeignLockChange | null {
+  if (seen === now) return null
+  return now !== null ? 'locked' : 'unlocked'
+}
+
 export function onForeignLockChange(cb: (c: ForeignLockChange) => void): () => void {
   if (typeof window === 'undefined') return () => {}
-  const h = (e: StorageEvent) => {
+  let seen = rawLock()
+  const onStorage = (e: StorageEvent) => {
     const c = foreignLockChange(e)
+    seen = rawLock()
     if (c) cb(c)
   }
-  window.addEventListener('storage', h)
-  return () => window.removeEventListener('storage', h)
+  // This tab's own changes are not foreign: just remember them.
+  const onOwn = () => void (seen = rawLock())
+  const onResume = () => {
+    const now = rawLock()
+    const c = resumeLockChange(seen, now)
+    seen = now
+    if (c) cb(c)
+  }
+  const onPageShow = (e: PageTransitionEvent) => {
+    if (e.persisted) onResume()
+  }
+  const onVisible = () => {
+    if (document.visibilityState === 'visible') onResume()
+  }
+  window.addEventListener('storage', onStorage)
+  window.addEventListener(LOCK_EVENT, onOwn)
+  window.addEventListener('pageshow', onPageShow)
+  document.addEventListener('visibilitychange', onVisible)
+  return () => {
+    window.removeEventListener('storage', onStorage)
+    window.removeEventListener(LOCK_EVENT, onOwn)
+    window.removeEventListener('pageshow', onPageShow)
+    document.removeEventListener('visibilitychange', onVisible)
+  }
 }
 
 function subscribe(onChange: () => void): () => void {
@@ -170,11 +204,22 @@ function subscribe(onChange: () => void): () => void {
   const onStorage = (e: StorageEvent) => {
     if (e.key === null || e.key === LOCK_KEY) onChange()
   }
+  // Back from the bfcache or shown again: read the lock again (a storage event may have been missed while frozen).
+  const onPageShow = (e: PageTransitionEvent) => {
+    if (e.persisted) onChange()
+  }
+  const onVisible = () => {
+    if (document.visibilityState === 'visible') onChange()
+  }
   window.addEventListener(LOCK_EVENT, onChange)
   window.addEventListener('storage', onStorage)
+  window.addEventListener('pageshow', onPageShow)
+  document.addEventListener('visibilitychange', onVisible)
   return () => {
     window.removeEventListener(LOCK_EVENT, onChange)
     window.removeEventListener('storage', onStorage)
+    window.removeEventListener('pageshow', onPageShow)
+    document.removeEventListener('visibilitychange', onVisible)
   }
 }
 
