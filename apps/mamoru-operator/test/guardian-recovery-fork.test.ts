@@ -116,7 +116,11 @@ for (const chain of CHAINS) {
       const t = await relay.prepare(account(), await prepareBody())
       const done = await relay.request(account(), { prepareId: t.prepareId, signature: await signRequest(file, t.recoveryNonce) }, persist)
       // Stored before the broadcast (sending), then again once read back (waiting).
-      expect(persisted.slice(-2).map((r) => r.state)).toEqual(['sending', 'waiting'])
+      expect(persisted.slice(-3).map((r) => [r.state, !!r.txHash])).toEqual([
+        ['sending', false],
+        ['sending', true],
+        ['waiting', true],
+      ])
       expect(done).toMatchObject({ state: 'requested', chainId, safe, newOwner: owner.address })
       return done.record
     }
@@ -167,12 +171,15 @@ for (const chain of CHAINS) {
         registry: reg,
         client: pc,
         relayer: () => relayerAddr,
-        send: (tx) => {
+        send: async (tx, onSigned) => {
           if (failNextSend) {
             failNextSend = false
-            return Promise.reject(new Error('fee read failed before broadcast'))
+            throw new Error('fee read failed before broadcast')
           }
-          return send(tx.to, tx.data)
+          // The lab wallet signs and broadcasts in one call: the hash is handed over right after.
+          const r = await send(tx.to, tx.data)
+          onSigned?.(r.hash)
+          return r
         },
       })
       // An account created with the file as guardian in its Safe setup (#512), funded for gas.
@@ -219,7 +226,9 @@ for (const chain of CHAINS) {
         expect(stuck).toMatchObject({ state: 'sending' })
         expect(stuck.txHash).toBeUndefined()
         expect((await relay.advance(stuck)).kind).toBe('unsettled')
-        const t2 = await relay.prepare(account(), await prepareBody(), { recoveryNonce: stuck.recoveryNonce, guardian: stuck.guardian })
+        // A retry must name the same new passkey.
+        await refusedWith(relay.prepare(account(), await prepareBody(), { recoveryNonce: stuck.recoveryNonce, guardian: stuck.guardian, owner: stranger.address }), 'RECOVERY_PENDING')
+        const t2 = await relay.prepare(account(), await prepareBody(), { recoveryNonce: stuck.recoveryNonce, guardian: stuck.guardian, owner: stuck.owner })
         const again = await relay.request(account(), { prepareId: t2.prepareId, signature: await signRequest(file, t2.recoveryNonce) }, persist)
         expect(again.state).toBe('requested')
         // Leave the account as it was for the next test: the live passkey cancels.

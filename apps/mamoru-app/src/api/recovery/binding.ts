@@ -16,7 +16,10 @@ import { checkClaims, decodeB64url, verifyP256, type Expected } from '../auth/we
 // the chain shows the recovery done: the home Safe's owners are exactly [that proxy], read by the Worker itself, and the
 // binding is kept (bound_at). From then on the old passkey no longer signs in.
 
-type RecoveryRow = { nonce: string; account_key: string; new_owner: string; credential_id: string; passkey_x: string; passkey_y: string; bound_at: string | null; checked_at: string | null }
+type RecoveryRow = { nonce: string; account_key: string; new_owner: string; credential_id: string; passkey_x: string; passkey_y: string; bound_at: string | null; checked_at: string | null; sign_count: number | null }
+
+/** A recovered credential's account row: its passkey fields are the new passkey's, its counter kept on the recovery row. */
+export type RecoveredRow = AccountRow & { recoveryNonce: string }
 
 /** How long a bound recovered passkey signs in on its last owners read before the chain is read again. */
 export const RECOVERED_OWNER_CHECK_MS = 10 * 60_000
@@ -29,11 +32,11 @@ export const RECOVERED_OWNER_CHECK_MS = 10 * 60_000
  * latest recovery counts. After that: the owners must still include the proxy, read again at most every
  * RECOVERED_OWNER_CHECK_MS; a read that nobody answers past that refuses.
  */
-export async function recoveredAccount(c: Context<AppEnv>, chainId: number, credentialId: string): Promise<AccountRow | null> {
+export async function recoveredAccount(c: Context<AppEnv>, chainId: number, credentialId: string): Promise<RecoveredRow | null> {
   const db = c.env.DB
   const rows = (
     await db
-      .prepare('SELECT nonce, account_key, new_owner, credential_id, passkey_x, passkey_y, bound_at, checked_at FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL AND used_at IS NOT NULL ORDER BY bound_at IS NULL, used_at DESC')
+      .prepare('SELECT nonce, account_key, new_owner, credential_id, passkey_x, passkey_y, bound_at, checked_at, sign_count FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL AND used_at IS NOT NULL ORDER BY bound_at IS NULL, used_at DESC')
       .bind(credentialId)
       .all<RecoveryRow>()
   ).results
@@ -63,7 +66,13 @@ export async function recoveredAccount(c: Context<AppEnv>, chainId: number, cred
       await db.prepare('UPDATE guardian_recovery_challenges SET checked_at = ? WHERE nonce = ?').bind(now.toISOString(), r.nonce).run()
     }
   }
-  return { ...row, passkey_credential_id: r.credential_id, passkey_x: r.passkey_x as AccountRow['passkey_x'], passkey_y: r.passkey_y as AccountRow['passkey_y'] }
+  return { ...row, passkey_credential_id: r.credential_id, passkey_x: r.passkey_x as AccountRow['passkey_x'], passkey_y: r.passkey_y as AccountRow['passkey_y'], passkey_sign_count: r.sign_count ?? 0, recoveryNonce: r.nonce }
+}
+
+/** The recovered credential's signature counter, kept on its recovery row (never the lost passkey's): only ever up. */
+export async function advanceRecoveredSignCount(db: Db, nonce: string, count: number): Promise<boolean> {
+  const r = await db.prepare('UPDATE guardian_recovery_challenges SET sign_count = ? WHERE nonce = ? AND COALESCE(sign_count, 0) < ? RETURNING nonce').bind(count, nonce, count).first<{ nonce: string }>()
+  return r !== null
 }
 
 /**

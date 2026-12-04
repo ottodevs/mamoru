@@ -11,6 +11,7 @@ import { SIGNIN_LIMITS, allow, ipKey } from './rate-limit.ts'
 import { assertionOf, readBody, verifyOwner } from './owner-assertion.ts'
 import { refused, site, slowDown } from './routes.ts'
 import { backupFlagsOf, constantTimeEqual, sha256 } from './webauthn.ts'
+import { ownCredentialState } from '../recovery/binding.ts'
 
 // otto/mamoru#488: support sign-in link. A security key that keeps no resident passkey is invisible to the normal
 // sign-in, which asks the browser for any passkey of this site (allowCredentials: []). /ops issues a one-time link for
@@ -122,7 +123,11 @@ supportSignIn.post('/signin', async (c) => {
   const live = await liveLink(c, db, hash, now)
   const link = 'why' in live ? null : live.link
   // Only the link's own credential is a candidate; anything else verifies against the decoy key and is refused.
-  const row = 'why' in live ? null : constantTimeEqual(live.account.passkey_credential_id, a.credentialId) ? live.account : null
+  const linked = 'why' in live ? null : constantTimeEqual(live.account.passkey_credential_id, a.credentialId) ? live.account : null
+  // otto/mamoru#497: the same eligibility as sign-in: a passkey a recovery replaced, or an id a recovery also names, never
+  // signs in. One statement whatever the outcome.
+  const state = await ownCredentialState(db, linked?.account_key ?? '', a.credentialId)
+  const row = linked && !state.replaced && !state.ambiguous ? linked : null
   const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row)
 
   // Spent in the same request that signs in: a second valid assertion for this link finds it used.
