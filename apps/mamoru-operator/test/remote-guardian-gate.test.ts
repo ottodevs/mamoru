@@ -35,7 +35,7 @@ type Internals = {
   enginePolicyOf: (acc: AccountState) => unknown
   v4RemoteTarget: (acc: AccountState, sessionKey: Address, capUsd: bigint) => { address: Address; spec: AccountContext['remote'] } | null
   remoteOf: (acc: AccountState) => { remote?: unknown }
-  recordRemoteGuardian: (acc: AccountState, held: boolean) => void
+  recordRemoteGuardian: (acc: AccountState, remote: Hex, held: boolean) => void
   remoteGuardianCtx: (acc: AccountState, accountKey: string, address: Address, spec: NonNullable<AccountContext['remote']>) => AccountContext
   startLoop: (acc: AccountState) => void
   cfg: OperatorConfig
@@ -106,14 +106,22 @@ describe('remote guardian, home side (#508)', () => {
     const leg = i.remoteOf(acc).remote as (block: bigint) => Promise<{ ready: boolean }>
     expect(leg).toBeDefined()
     expect((await leg(1n)).ready).toBe(false)
-    i.recordRemoteGuardian(acc, true)
+    // A read about another remote (an owner move's new one) is not recorded on this one.
+    i.recordRemoteGuardian(acc, SESSION as Hex, true)
+    expect((await leg(1n)).ready).toBe(false)
+    i.recordRemoteGuardian(acc, target!.address as Hex, true)
+    expect((await leg(1n)).ready).toBe(true)
+    // A record for another address does not count either.
+    acc.oneAuth.remote!.guardian = { ...acc.oneAuth.remote!.guardian!, address: SESSION as Hex }
+    expect((await leg(1n)).ready).toBe(false)
+    i.recordRemoteGuardian(acc, target!.address as Hex, true)
     expect((await leg(1n)).ready).toBe(true)
     // An old read does not count; neither does one from the future.
-    acc.oneAuth.remote!.guardian = { held: true, at: new Date(Date.now() - 16 * 60_000).toISOString() }
+    acc.oneAuth.remote!.guardian = { held: true, at: new Date(Date.now() - 16 * 60_000).toISOString(), address: target!.address as Hex }
     expect((await leg(1n)).ready).toBe(false)
-    acc.oneAuth.remote!.guardian = { held: true, at: new Date(Date.now() + 10 * 60_000).toISOString() }
+    acc.oneAuth.remote!.guardian = { held: true, at: new Date(Date.now() + 10 * 60_000).toISOString(), address: target!.address as Hex }
     expect((await leg(1n)).ready).toBe(false)
-    i.recordRemoteGuardian(acc, false)
+    i.recordRemoteGuardian(acc, target!.address as Hex, false)
     expect((await leg(1n)).ready).toBe(false)
     expect(loops).toEqual([])
     // An account without a guardian is not asked.
@@ -142,6 +150,14 @@ describe('remote guardian, remote side refusals (#508)', () => {
     return new Operator(cfg, { readContract: async () => { throw new Error('no chain here') }, getCode: async () => { throw new Error('no chain here') } } as unknown as PublicClient, { address: SIGNER } as unknown as Relayer, store)
   }
   const code = (p: Promise<unknown>) => p.then(() => 'OK', (e: HttpError) => e.code)
+
+  test('the owner move key and the design-C-era V4 key resolve to the same remote key as provisioning', async () => {
+    const { ownerSetRemoteAccountKey, v4RemoteAccountKey } = await import('@mamoru/account/remote')
+    for (const accountKey of [ownerSetRemoteAccountKey('k', 143, `0x${'ab'.repeat(32)}`), v4RemoteAccountKey('k', 143)]) {
+      expect(await code(monad().prepareRemoteGuardianHere({ ...rctx, accountKey }))).toBe('REMOTE_GUARDIAN_UNREADABLE')
+      expect(await code(monad({ key: false }).prepareRemoteGuardianHere({ ...rctx, accountKey }))).toBe('REMOTE_KEY_UNKNOWN')
+    }
+  })
 
   test('a session key this operator did not give is refused before any read', async () => {
     expect(await code(monad({ key: false }).prepareRemoteGuardianHere(rctx))).toBe('REMOTE_KEY_UNKNOWN')

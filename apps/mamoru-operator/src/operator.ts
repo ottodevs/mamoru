@@ -7435,11 +7435,12 @@ export class Operator {
    * otto/mamoru#508: whether the account's V4 remote holds its recovery guardian, from the remote operator's last answer
    * about it. Kept in memory every read (its time is what the bridge ages it by), written to disk when it changes.
    */
-  private recordRemoteGuardian(acc: AccountState, held: boolean): void {
+  private recordRemoteGuardian(acc: AccountState, remote: Hex, held: boolean): void {
     const r = acc.oneAuth?.remote
-    if (!r) return
+    // A read about another remote (an owner move's new one) is never recorded on this one.
+    if (!r || r.address.toLowerCase() !== remote.toLowerCase()) return
     const was = r.guardian?.held === true
-    r.guardian = { held, at: now() }
+    r.guardian = { held, at: now(), address: r.address }
     if (was === held) return
     this.store.save()
     if (!held) logErr(`[alert] ${acc.accountKey} V4 remote ${r.address} does not hold the recovery file: nothing is bridged to it`, undefined)
@@ -7448,9 +7449,11 @@ export class Operator {
   /** otto/mamoru#508: the bridge's rule, read at every bridge: no guardian on the account, or the remote held it at a read younger than REMOTE_GUARDIAN_READ_MAX_AGE_MS. */
   private remoteGuardianFresh(acc: AccountState): boolean {
     if (!acc.ctx.guardian) return true
-    const g = acc.oneAuth?.remote?.guardian
+    const r = acc.oneAuth?.remote
+    const g = r?.guardian
     const at = g ? Date.parse(g.at) : NaN
-    const fresh = g?.held === true && Number.isFinite(at) && Date.now() - at <= REMOTE_GUARDIAN_READ_MAX_AGE_MS && at <= Date.now() + 60_000
+    // Bound to the remote it was read for: a record without that address, or for another one, does not count.
+    const fresh = g?.held === true && !!g.address && !!r && g.address.toLowerCase() === r.address.toLowerCase() && Number.isFinite(at) && Date.now() - at <= REMOTE_GUARDIAN_READ_MAX_AGE_MS && at <= Date.now() + 60_000
     // A held read that aged out (the remote's operator did not answer about it): fail closed, and said once.
     if (!fresh && g?.held === true && !this.guardianAgedLogged.has(acc.accountKey)) {
       this.guardianAgedLogged.add(acc.accountKey)
@@ -8859,8 +8862,8 @@ export class Operator {
       const res = await peer.provision(ctx)
       if (guarded) {
         // Recorded only from an answer about the guardian: a peer that did not answer leaves the last read to age out.
-        if (res.state === 'active' && (res.guardian === 'held' || res.guardian === 'missing')) this.recordRemoteGuardian(acc, res.guardian === 'held')
-        else if (res.state === 'pending' && ['REMOTE_GUARDIAN_UNSIGNED', 'REMOTE_GUARDIAN_MISSING', 'REMOTE_GUARDIAN_BLOCKED'].includes(res.code)) this.recordRemoteGuardian(acc, false)
+        if (res.state === 'active' && (res.guardian === 'held' || res.guardian === 'missing')) this.recordRemoteGuardian(acc, now0.remote, res.guardian === 'held')
+        else if (res.state === 'pending' && (res.code === 'REMOTE_GUARDIAN_UNSIGNED' || res.code === 'REMOTE_GUARDIAN_MISSING')) this.recordRemoteGuardian(acc, now0.remote, false)
       }
       if (res.state !== 'active') {
         const quiet = res.code === 'REMOTE_GUARDIAN_UNSIGNED' && this.unsignedLogged.has(now0.remote.toLowerCase())
@@ -9097,7 +9100,9 @@ export class Operator {
       if (raw !== undefined && (typeof raw !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(raw))) throw new HttpError(400, 'BAD_REQUEST', 'again must be a transaction hash')
       // otto/mamoru#508: a remote of an account with a recovery guardian is proven ready only while it holds it.
       const guarded = this.remoteGuardianTarget(acc.ctx)
-      if (guarded && (await remoteGuardianHeld(guarded, this.remoteGuardianPorts())) !== 'held') throw new HttpError(409, 'REMOTE_GUARDIAN_MISSING', 'the remote Safe does not hold the recovery file: it is not announced')
+      const held = guarded ? await remoteGuardianHeld(guarded, this.remoteGuardianPorts()) : 'held'
+      if (held === 'unknown') throw new HttpError(503, 'REMOTE_GUARDIAN_UNREADABLE', 'the remote Safe could not be read just now: it is not announced, it is retried')
+      if (held !== 'held') throw new HttpError(409, 'REMOTE_GUARDIAN_MISSING', 'the remote Safe does not hold the recovery file: it is not announced')
       const safe = acc.ctx.address as Address
       const persist = (record: AnnounceRecord | undefined) => {
         if (record) acc.readyAnnounce = record
