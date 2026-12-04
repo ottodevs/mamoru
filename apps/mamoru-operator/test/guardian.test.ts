@@ -330,6 +330,32 @@ describe('guardian gate and what it blocks after (#512)', () => {
     expect(op.guardianBlocksRemote(ctx.accountKey)).toBeNull()
   })
 
+  test('the gate is asked again right before the broadcast: a sibling started meanwhile stops the setup, nothing is sent', async () => {
+    const { op, acc, w } = operator()
+    const p = await op.prepareGuardian(ctx, await gateBody())
+    // The sibling starts while the passkey's signature and the simulation are checked (the simulation is the await).
+    const client = (w.relay as unknown as { deps: { client: { call: () => Promise<unknown> } } }).deps.client
+    const call = client.call
+    client.call = async () => {
+      op.siblingStarted = () => true
+      return call()
+    }
+    const code = await op.submitGuardian(ctx, assertion(passkey, p.safeTxHash, p.prepareId)).then(() => 'OK', (e: HttpError) => e.code)
+    expect(code).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
+    expect(w.sent).toHaveLength(0)
+    expect(acc.guardian).toBeUndefined()
+  })
+
+  test('a pending record does not strand the account: the setup can be tried again at the same nonce', async () => {
+    const { op, acc, w } = operator({ sendFails: 'before' })
+    const p = await op.prepareGuardian(ctx, await gateBody())
+    await op.submitGuardian(ctx, assertion(passkey, p.safeTxHash, p.prepareId)).catch(() => null)
+    expect(acc.guardian?.pending).toBeDefined()
+    const q = await op.prepareGuardian(ctx, await gateBody())
+    expect(q.tx.nonce).toBe('3')
+    expect(w.sent).toHaveLength(1)
+  })
+
   test('a pending record that landed late is confirmed by the status read', async () => {
     const { op, acc, w } = operator({ sendFails: 'before' })
     const p = await op.prepareGuardian(ctx, await gateBody())
