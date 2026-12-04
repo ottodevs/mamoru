@@ -60,6 +60,7 @@ function useReportDownload(accountKey: string, now: () => number = Date.now) {
     // A download counts against the throttle when it went (or the Worker refused it); a failure can be tried again.
     const count = () => (past.current = [...past.current.filter((x) => t - x < 60_000), t])
     busy.current = true
+    clearTimeout(timer.current) // a finished one's return to idle must not land on this one
     setStatus({ kind: 'working' })
     try {
       const { blob, filename } = await api.report(accountKey, { from: range.from, to: range.to, preset: range.preset })
