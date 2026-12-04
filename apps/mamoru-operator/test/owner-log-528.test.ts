@@ -202,6 +202,7 @@ describe('otto/mamoru#528: owner tx search over finalized history', () => {
     delete (w.stop() as { safeTxHash?: Hex }).safeTxHash
     await w.op.reconcileOwner(w.acc)
     expect(w.chain.ranges).toHaveLength(0)
-    expect(w.stop()).toMatchObject({ state: 'failed', code: 'OWNER_TX_ERROR' })
+    // otto/mamoru#457: and, 68 days old with nothing kept to match, it is settled untraceable.
+    expect(w.stop()).toMatchObject({ state: 'failed', code: 'OWNER_TX_UNTRACEABLE' })
   })
 })

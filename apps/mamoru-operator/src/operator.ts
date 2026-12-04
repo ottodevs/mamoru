@@ -232,6 +232,16 @@ export function sweepsToCover(others: number, engine: number): number {
 }
 /** An owner op whose receipt poll failed after the tx was sent: the tx may still have landed. */
 const RECEIPT_UNKNOWN = 'OWNER_TX_ERROR'
+/**
+ * otto/mamoru#457: an unread receipt that kept no tx hash, no Safe tx hash and no Safe nonce. Nothing on chain can be
+ * matched to it, so reconciliation settles it with this code instead of asking again on every pass. Its grants stay
+ * tracked and revoked by a stop as an unread receipt's are (`unresolvedOwner`): settling it proves nothing about them.
+ */
+export const OWNER_TX_UNTRACEABLE = 'OWNER_TX_UNTRACEABLE'
+/** An owner op whose outcome the chain may still hold: an unread receipt, or one settled untraceable (otto/mamoru#457). */
+const unresolvedOwner = (o: OpView): boolean => o.state === 'failed' && (o.code === RECEIPT_UNKNOWN || o.code === OWNER_TX_UNTRACEABLE)
+/** otto/mamoru#457: nothing kept that the chain could answer for (no tx hash, Safe tx hash or Safe nonce). */
+export const untraceable = (o: StoredOp): boolean => !o.txHash && !o.safeTxHash && o.safeNonce === undefined
 /** Armed activations retry this many times across watcher passes before failing visibly. */
 const ARM_MAX_TRIES = 20
 /**
@@ -4505,7 +4515,7 @@ export class Operator {
   private async enforceGrants(acc: AccountState, opts: { full?: boolean; others?: boolean } = { full: true }): Promise<boolean> {
     const low = (id: string) => id.toLowerCase()
     const engine = acc.grants.map((g) => g.permissionId)
-    const pendingOps = acc.ops.filter((o) => o.opId.startsWith('own-') && (!TERMINAL_STATES.has(o.state) || (o.state === 'failed' && o.code === RECEIPT_UNKNOWN)))
+    const pendingOps = acc.ops.filter((o) => o.opId.startsWith('own-') && (!TERMINAL_STATES.has(o.state) || unresolvedOwner(o)))
     // Every other permission id the account knows, in a stable order: superseded, pending ops' and the armed
     // approval's, then every owner op's grants and revocations and the revoked list. None is ever dropped (I3).
     const mine = new Set(engine.map(low))
@@ -4743,7 +4753,7 @@ export class Operator {
    */
   private unsettledRenewalGrants(acc: AccountState): Hex[] {
     return acc.ops
-      .filter((o) => o.opId.startsWith('own-') && o.kind === 'renew' && (!TERMINAL_STATES.has(o.state) || (o.state === 'failed' && o.code === RECEIPT_UNKNOWN)))
+      .filter((o) => o.opId.startsWith('own-') && o.kind === 'renew' && (!TERMINAL_STATES.has(o.state) || unresolvedOwner(o)))
       .flatMap((o) => ((o as StoredOp).ownerGrants ?? []).map((g) => g.permissionId))
   }
 
@@ -5400,7 +5410,7 @@ export class Operator {
     // enabled by this very op and cannot come back.
     const revoked = new Set(acc.revoked.map((id) => id.toLowerCase()))
     return acc.ops
-      .filter((o) => o.opId.startsWith('own-') && o.kind === 'activate' && o.state === 'failed' && o.code === RECEIPT_UNKNOWN)
+      .filter((o) => o.opId.startsWith('own-') && o.kind === 'activate' && unresolvedOwner(o))
       .flatMap((o) => ((o as StoredOp).ownerGrants ?? []).map((g) => g.permissionId))
       .filter((id) => !revoked.has(id.toLowerCase()))
   }
@@ -7176,6 +7186,14 @@ export class Operator {
     const safe = (acc.ctx.address as string).toLowerCase()
     // An unproven renewal too (otto/mamoru#140): asked again until its receipt or log answers for good.
     for (const op of acc.ops.filter((o) => o.opId.startsWith('own-') && o.state === 'failed' && (o.code === RECEIPT_UNKNOWN || (o.kind === 'renew' && o.code === 'RENEWAL_UNPROVEN')))) {
+      // otto/mamoru#457: nothing kept to match on chain (no receipt, log or nonce can ever answer for it): settled with a
+      // reason once UNKNOWN_STOP_MS old, so a stop among them still counts as in flight for as long as it did before.
+      if (op.code === RECEIPT_UNKNOWN && untraceable(op as StoredOp)) {
+        if (Date.now() - (Date.parse(op.updatedAt) || 0) < UNKNOWN_STOP_MS) continue
+        console.log(`[reconcile] ${op.opId} ${OWNER_TX_UNTRACEABLE}: no tx hash, Safe tx hash or Safe nonce was kept; nothing on chain can be matched to it`)
+        this.patchOp(acc, op.opId, { code: OWNER_TX_UNTRACEABLE })
+        continue
+      }
       let found: { hash: Hex; block: number; ok: boolean } | null = null
       const receipt = op.txHash ? await this.receiptOf(op.txHash as Hex) : null
       if (receipt) {
