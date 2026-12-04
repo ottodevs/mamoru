@@ -24,6 +24,8 @@ describe('signCases', () => {
     expect(signCases({ approval: a({ expired: true }), stopped: true, start: false, one: false, leave: true })).toEqual(['approval', 'stopped', 'leave'])
     expect(signCases({ approval: a({ renewDue: true }), stopped: true, start: false, one: false, leave: false })).toEqual(['stopped', 'approval'])
     expect(signCases({ approval: null, stopped: true, start: false, one: false, leave: false })).toEqual(['stopped'])
+    // Start's one approval still open goes first; the stopped note then stays in the frame (see tabs.test.tsx).
+    expect(signCases({ approval: null, stopped: true, start: false, one: true, leave: false })).toEqual(['one', 'stopped'])
     expect(signCases({ approval: null, stopped: false, start: false, one: false, leave: false })).toEqual([])
   })
 })
