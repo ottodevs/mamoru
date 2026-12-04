@@ -97,6 +97,7 @@ async function buildMetricsPayload(op: Operator, rpcMetrics: RpcMetrics, gitSha:
       shadow: op.cfg.shadow === true,
       ...(op.cfg.shadowFollow ? { shadowFollow: op.cfg.shadowFollow.stats } : {}),
       decisionLogErrors: op.cfg.decisionLog?.errors ?? 0,
+      replayLogErrors: op.cfg.replayLog?.errors ?? 0,
       policyId: op.cfg.policy.policyId,
       relayer: { address: op.relayer.address, balanceWei: relayerBalance.wei, balanceCachedAgeMs: relayerBalance.cachedAgeMs },
       accounts: op.accountsSummary(),

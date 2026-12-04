@@ -26,6 +26,7 @@
     "coord": "bun scripts/release/coord.ts",
     "operator:deploy": "bun scripts/release/operator-deploy.ts",
     "operator:shadow": "bun scripts/release/operator-shadow.ts",
+    "operator:replay": "bun scripts/release/operator-replay.ts",
     "review:pr": "bun scripts/release/review-pr.ts",
     "automerge": "bun scripts/release/automerge.ts",
     "queue": "bun scripts/release/automerge.ts",

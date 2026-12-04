@@ -88,6 +88,7 @@ import { readGuardian, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
+import type { ReplayLog } from './replay-log.ts'
 import type { LiveStateFollower } from './shadow.ts'
 
 /** Known/active/armed account counts plus the operator's engine health for GET /metrics. */
@@ -876,6 +877,8 @@ export type OperatorConfig = {
   shadowFollow?: Pick<LiveStateFollower, 'stats'>
   /** otto/mamoru#523: where each review that reached a decision is written (decision-log.ts), live and shadow alike. Absent: nowhere. */
   decisionLog?: Pick<DecisionLog, 'append' | 'errors'>
+  /** otto/mamoru#523 replay: each review's decide input and decision (replay-log.ts), live only. Absent: nowhere. */
+  replayLog?: Pick<ReplayLog, 'append' | 'errors'>
   /**
    * otto/mamoru#534: the fleet tick (MAMORU_FLEET_TICK, fleet-tick.ts), Base only. Shadow: the engines' own observations are
    * diffed against it. On: due engines take their observation from it. Absent: as before.
@@ -10241,6 +10244,17 @@ export class Operator {
                 held: r.record.code ?? null,
                 inputHash: inputHashOf(r.observation, engine.cfg.policy),
                 reviewMs: this.cfg.reviewMs,
+              }),
+            )
+            // otto/mamoru#523 replay: the same review's decide input, so a candidate build can decide on it again.
+            safeMetrics(() =>
+              this.cfg.replayLog?.append({
+                at: new Date().toISOString(),
+                chainId: this.cfg.chainId,
+                account: acc.accountKey,
+                obs: r.observation,
+                policy: engine.cfg.policy,
+                decision: { kind: d.kind, reason: d.reason, code: d.code, premiseHash: d.premiseHash, proposal: d.proposal ? proposalKey(d.proposal) : null },
               }),
             )
             // otto/mamoru#277: an op that holds the slot for long (neither sent nor settled) pages ops once.

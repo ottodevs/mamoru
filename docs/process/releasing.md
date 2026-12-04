@@ -135,6 +135,30 @@ machine (`~/.local/state/mamoru-app/{freeze,objections,go}.jsonl`) and each one 
 
 A stage is measured only when its record exists. A review that is not posted as a verdict comment is a review the metrics cannot see; `bun run verdict` posts one in the format they read. Whether a change needs production or an operator redeploy comes from the files it touches and the workspace packages each deployable depends on.
 
+## Operator replay (otto/mamoru#523)
+
+`bun run operator:replay <40-char sha> [--unit mamoru-operator|mamoru-operator-monad] [--hours N]` (N: 24) gives the
+candidate build's `decide` the very inputs the live operator decided on and compares the decisions. The live operator
+writes, for each review that reached a decision, the observation, the policy (by hash, in `replay-policies.log`) and
+the decision to `replay.log` in its state dir (`apps/mamoru-operator/src/replay-log.ts`; 64 MB with one older file,
+`.log`, so the standby push and the shadow's copy leave it out; failed writes are counted on /metrics
+`replayLogErrors` and never break a review). The runner checks out the sha in its own detached worktree and runs only
+its `decide` in a separate process (`scripts/release/replay-worker.ts`); the live state dir is only read.
+
+`decide` is pure, so the comparison needs no pairing in time and no exclusion after live ops: kind, reason, code and
+proposal key must be the same for every recorded input (the premise hash is not compared).
+- **agree**: at least 30 recorded inputs in the window, all decided the same.
+- **diverge**: any input decided otherwise, or one the candidate's `decide` threw on; up to 20 are listed. A build that
+  means to change decisions diverges by design: the list is what a reviewer reads.
+- **insufficient**: under 30 inputs.
+
+The verdict is kept in `~/.local/state/mamoru-operator/replay/<unit>-<sha>.json`, with one line on #83. A unit whose
+live build is from before the replay log has no `replay.log` and is refused. The replay tests the decisions only; the
+shadow below still shows whether the build boots, observes and reviews without errors. The shadow's own comparison
+pairs reviews made at different moments: the 4 Dec 2026 Base runs came out 94 % the same with every difference a
+review minutes apart around a live op, and the shadow's engines keep the account they started with (the live state it
+follows reaches only what reads the state file afresh).
+
 ## Operator shadow runs (phase 1, otto/mamoru#523)
 
 Most merged pull requests need an operator redeploy, and only a coordinator may do one. A shadow run measures, before

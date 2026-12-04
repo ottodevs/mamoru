@@ -37,6 +37,7 @@ import { codeAt, coverSource, hypersyncTransfers, transfersTo, usdcBalanceAt, wi
 import { withReceipts, type BlockTimeReader, type ReceiptReader, type ReceiptSource, type SafeBlockReader } from './yield-receipts.ts'
 import { EngineSettingsSource, type SettingsOverride } from './engine-settings.ts'
 import { DecisionLog } from './decision-log.ts'
+import { ReplayLog } from './replay-log.ts'
 import { LiveStateFollower, liveStateDirs, liveStateFileOf, SHADOW_FOLLOW_MS, SHADOW_REFUSAL, shadowBootRefusal, shadowStateRoot, shadowSwitches } from './shadow.ts'
 import { PeerExposure, parsePeerOperators } from './exposure.ts'
 
@@ -904,6 +905,8 @@ export async function bootOperator(o: BootOptions) {
       ...(o.shadow ? { shadow: true, ...(relayerReadAddress ? { relayerReadAddress } : {}) } : {}),
       ...(shadowFollow ? { shadowFollow } : {}),
       decisionLog: new DecisionLog(o.stateDir),
+      // otto/mamoru#523 replay: the live operator only; a shadow's inputs are its own and never replayed.
+      ...(o.shadow ? {} : { replayLog: new ReplayLog(o.stateDir) }),
       ...(fleetTick ? { fleetTick } : {}),
     },
     client,
