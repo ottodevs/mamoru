@@ -9,9 +9,11 @@
 // - Finalized history only: a move, once read, is never replaced by a reorg (no receipt read at the `safe` block).
 // - Only the Safe's own positions: the token ids minted to it (ERC-721 Transfer from 0x0), then their
 //   IncreaseLiquidity/DecreaseLiquidity, at most TOKEN_IDS_PER_READ ids per eth_getLogs.
-// - Resumable: the cursor (kept on the account) moves only with a whole window; a token id's pool, once read, is kept
-//   even when the window is not finished; a window that does not fit a run's budget shrinks for the next run, so a busy
-//   history always makes progress.
+// - Resumable: every read of a window is kept on the account (the window in progress), so a run with any budget goes on
+//   where the last one stopped; the cursor moves only with a whole window. A hard cap of reads per run, whatever the Safe
+//   holds, and `hold()` checked before every read.
+// - Only the Safe's own positions: a mint in a transaction where the Safe itself paid tokens. Position NFTs minted to it
+//   by anyone else (airdrops) are never read further and never hold `complete` back (security review of #538).
 // - Where the history starts: the Safe's oldest known block (oldest deposit, op or flow cover). A start found earlier than
 //   the one scanned restarts the scan from it (moves are idempotent by `<txHash>:<logIndex>`). Complete only from a
 //   proven start: the flow cover's verified first block (the Safe had no code before it, flow-cover.ts verifyCovers).
@@ -29,12 +31,11 @@ const INCREASE = keccak256(toHex('IncreaseLiquidity(uint256,uint128,uint256,uint
 const DECREASE = keccak256(toHex('DecreaseLiquidity(uint256,uint128,uint256,uint256)'))
 const ZERO = pad('0x', { size: 32 })
 
-/** eth_getLogs request size of one scan window at most; a window that does not fit a run shrinks (SCAN_WINDOW_MIN_BLOCKS). */
+/** eth_getLogs request size of one scan window (blocks). */
 export const SCAN_WINDOW_BLOCKS = 500_000n
-export const SCAN_WINDOW_MIN_BLOCKS = 2_000n
 /** Token ids in one eth_getLogs topic filter (providers cap OR-lists). */
 export const TOKEN_IDS_PER_READ = 50
-/** Reads one run of the loop may make. */
+/** Reads one run of the loop may make: a hard cap, whatever the Safe holds (security review of #538). */
 export const SCAN_READS_PER_RUN = 8
 /** How often the loop runs, and how often a Safe already at the head is stepped again. */
 export const SCAN_EVERY_MS = 60_000
@@ -43,16 +44,23 @@ export const SCAN_REFRESH_MS = 30 * 60_000
 /** A raw eth_getLogs log (hex fields); `blockTimestamp` when the source gives it (HyperSync through the proxy). */
 export type RawLog = { address: string; topics: string[]; data: string; blockNumber: string; transactionHash: string; logIndex: string; blockTimestamp?: string }
 export type ScanMove = PrincipalMove & { txHash: string; block: string; t: number }
-/** Kept on the account. `proven`: `from` is the Safe's verified first block. */
-export type PrincipalScan = { from: string; proven: boolean; through: string | null; caught: boolean; window: string; tokens: Record<string, { pool: string | null; mintTx: string }>; moves: ScanMove[]; /** Block times read for the window in progress, kept across runs so a busy window always finishes. */ times?: Record<string, number> }
+/**
+ * The window in progress, kept across runs so every read is made once: its end, the Safe's own mints in it (a mint
+ * whose transaction the Safe itself paid tokens in), the next token-id chunk to read, the moves' logs read so far, and
+ * the block times read.
+ */
+export type ScanWindow = { to: string; head: string; mints?: { id: string; tx: string }[]; paid?: string[]; chunk: number; raw: RawLog[]; times: Record<string, number> }
+/** Kept on the account. `proven`: `from` is the Safe's verified first block. `tokens`: the Safe's own positions only. */
+export type PrincipalScan = { from: string; proven: boolean; through: string | null; caught: boolean; tokens: Record<string, { pool: string | null; mintTx: string }>; moves: ScanMove[]; window?: ScanWindow }
 
 export type ScanDeps = {
-  logs(filter: { address: Address; topics: (Hex | Hex[] | null)[] }, from: bigint, to: bigint): Promise<RawLog[]>
+  logs(filter: { address: Address | Address[]; topics: (Hex | Hex[] | null)[] }, from: bigint, to: bigint): Promise<RawLog[]>
   receipt(hash: Hex): Promise<{ logs: Log[]; blockNumber: bigint } | null>
   blockTime(block: bigint): Promise<bigint>
   finalized(): Promise<bigint>
 }
-export type ScanBudget = { left: number }
+/** `hold`: checked before every read; true stops the run (the snapshot's RPC budget is over). */
+export type ScanBudget = { left: number; hold?: () => boolean }
 class OutOfBudget extends Error {}
 
 /** The Safe's first known block and whether it is proven (the flow cover's verified start). */
@@ -69,46 +77,60 @@ export function scanStart(a: { deposits?: { block: string }[]; ops: { facts?: { 
 
 /** The scan to step from: a new one, or the kept one restarted from an earlier start (moves and pools kept). */
 export function scanFrom(kept: PrincipalScan | undefined, start: { block: bigint; proven: boolean }): PrincipalScan {
-  const fresh = { from: start.block.toString(), proven: start.proven, through: null, caught: false, window: SCAN_WINDOW_BLOCKS.toString() }
+  const fresh = { from: start.block.toString(), proven: start.proven, through: null, caught: false }
   if (!kept) return { ...fresh, tokens: {}, moves: [] }
-  if (start.block < BigInt(kept.from)) return { ...kept, ...fresh }
+  if (start.block < BigInt(kept.from)) {
+    const { window: _w, ...rest } = kept
+    return { ...rest, ...fresh }
+  }
   return start.proven && !kept.proven && start.block === BigInt(kept.from) ? { ...kept, proven: true } : kept
 }
 
 const big = (h: string) => BigInt(h)
+const tokenAddresses = (registry: Registry) => registry.entries.filter((e) => e.kind === 'token').map((e) => e.address as Address)
 
 /**
- * One window of the scan: the next state. Out of budget, the same cursor with what was learnt (pools) and a smaller
- * window; a failed read throws and changes nothing.
+ * One run on one window: every read costs one unit of `budget` (a hard cap) and is kept in `window`, so the next run goes
+ * on where this one stopped; the cursor moves only when the window is whole. Only the Safe's own positions count: a
+ * mint whose transaction the Safe paid tokens in (an ERC-20 Transfer from it). Position NFTs minted to it by anyone else
+ * (airdrops) are never read further, never take budget beyond the window's two listing reads, and never hold
+ * `complete` back. A failed read throws and keeps nothing of this run.
  */
 export async function scanStep(state: PrincipalScan, safe: Address, registry: Registry, deps: ScanDeps, budget: ScanBudget): Promise<PrincipalScan> {
   const spend = () => {
-    if (budget.left <= 0) throw new OutOfBudget()
+    if (budget.left <= 0 || budget.hold?.()) throw new OutOfBudget()
     budget.left--
   }
   const tokens = { ...state.tokens }
-  let learnt: Record<string, number> = { ...(state.times ?? {}) }
+  const npm = address('NonfungiblePositionManager', registry)
+  const from = state.through === null ? BigInt(state.from) : BigInt(state.through) + 1n
+  let w: ScanWindow | undefined = state.window ? { ...state.window, raw: [...state.window.raw], times: { ...state.window.times } } : undefined
   try {
-    const npm = address('NonfungiblePositionManager', registry)
-    spend()
-    const head = await deps.finalized()
-    const from = state.through === null ? BigInt(state.from) : BigInt(state.through) + 1n
-    // Not finalized yet: nothing scanned, nothing caught (review of #538).
-    if (from > head) return state.through === null ? state : { ...state, caught: true }
-    const window = BigInt(state.window)
-    const to = from + window - 1n < head ? from + window - 1n : head
-    spend()
-    for (const m of await deps.logs({ address: npm, topics: [TRANSFER, ZERO, pad(safe.toLowerCase() as Hex, { size: 32 })] }, from, to)) {
-      const id = big(m.topics[3]!).toString()
-      if (!tokens[id]) tokens[id] = { pool: null, mintTx: m.transactionHash.toLowerCase() }
-    }
-    const ids = Object.keys(tokens)
-    const raw: RawLog[] = []
-    for (let i = 0; i < ids.length; i += TOKEN_IDS_PER_READ) {
+    if (!w) {
       spend()
-      raw.push(...(await deps.logs({ address: npm, topics: [[INCREASE, DECREASE], ids.slice(i, i + TOKEN_IDS_PER_READ).map((x) => pad(toHex(BigInt(x)), { size: 32 }))] }, from, to)))
+      const head = await deps.finalized()
+      // Not finalized yet: nothing scanned, nothing caught (review of #538).
+      if (from > head) return state.through === null ? state : { ...state, caught: true }
+      w = { to: (from + SCAN_WINDOW_BLOCKS - 1n < head ? from + SCAN_WINDOW_BLOCKS - 1n : head).toString(), head: head.toString(), chunk: 0, raw: [], times: {} }
     }
-    for (const id of new Set(raw.map((l) => big(l.topics[1]!).toString()))) {
+    const to = BigInt(w.to)
+    if (!w.mints) {
+      spend()
+      w.mints = (await deps.logs({ address: npm, topics: [TRANSFER, ZERO, pad(safe.toLowerCase() as Hex, { size: 32 })] }, from, to)).map((m) => ({ id: big(m.topics[3]!).toString(), tx: m.transactionHash.toLowerCase() }))
+    }
+    if (!w.paid) {
+      // The transactions in which the Safe itself paid tokens: its own mints are among them, an airdrop is not.
+      spend()
+      w.paid = [...new Set((await deps.logs({ address: tokenAddresses(registry), topics: [TRANSFER, pad(safe.toLowerCase() as Hex, { size: 32 })] }, from, to)).map((l) => l.transactionHash.toLowerCase()))]
+    }
+    const paid = new Set(w.paid)
+    for (const m of w.mints) if (!tokens[m.id] && paid.has(m.tx)) tokens[m.id] = { pool: null, mintTx: m.tx }
+    const ids = Object.keys(tokens).sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1))
+    for (; w.chunk * TOKEN_IDS_PER_READ < ids.length; w.chunk++) {
+      spend()
+      w.raw.push(...(await deps.logs({ address: npm, topics: [[INCREASE, DECREASE], ids.slice(w.chunk * TOKEN_IDS_PER_READ, (w.chunk + 1) * TOKEN_IDS_PER_READ).map((x) => pad(toHex(BigInt(x)), { size: 32 }))] }, from, to)))
+    }
+    for (const id of new Set(w.raw.map((l) => big(l.topics[1]!).toString()))) {
       const tk = tokens[id]
       if (!tk || tk.pool !== null) continue
       spend()
@@ -118,19 +140,17 @@ export async function scanStep(state: PrincipalScan, safe: Address, registry: Re
       // A pool not in the registry: its moves cannot be priced; kept as '' (the account is then not complete).
       tokens[id] = { ...tk, pool: own?.pool ?? '' }
     }
-    const times = new Map<string, number>(Object.entries(state.times ?? {}))
     const moves: ScanMove[] = []
-    for (const l of raw.sort((a, b) => Number(big(a.blockNumber) - big(b.blockNumber)) || Number(big(a.logIndex) - big(b.logIndex)))) {
+    for (const l of [...w.raw].sort((a, b) => Number(big(a.blockNumber) - big(b.blockNumber)) || Number(big(a.logIndex) - big(b.logIndex)))) {
       const id = big(l.topics[1]!).toString()
-      const tk = tokens[id]!
-      if (!tk.pool) continue
+      const tk = tokens[id]
+      if (!tk?.pool) continue
       const block = big(l.blockNumber).toString()
-      if (!times.has(block)) {
-        if (l.blockTimestamp) times.set(block, Number(big(l.blockTimestamp)))
+      if (w.times[block] === undefined) {
+        if (l.blockTimestamp) w.times[block] = Number(big(l.blockTimestamp))
         else {
           spend()
-          times.set(block, Number(await deps.blockTime(BigInt(block))))
-          learnt = Object.fromEntries(times)
+          w.times[block] = Number(await deps.blockTime(BigInt(block)))
         }
       }
       const ev = decodeEventLog({ abi: npmAbi, data: l.data as Hex, topics: l.topics as [Hex, ...Hex[]] })
@@ -138,17 +158,16 @@ export async function scanStep(state: PrincipalScan, safe: Address, registry: Re
       if (args.amount0 === 0n && args.amount1 === 0n) continue
       const tx = l.transactionHash.toLowerCase()
       const inc = ev.eventName === 'IncreaseLiquidity'
-      moves.push({ tokenId: id, pool: tk.pool, dir: inc ? 'in' : 'out', amount0: args.amount0.toString(), amount1: args.amount1.toString(), logIndex: Number(big(l.logIndex)), txHash: tx, block, t: times.get(block)!, ...(inc && tx === tk.mintTx ? { mint: true as const } : {}) })
+      moves.push({ tokenId: id, pool: tk.pool, dir: inc ? 'in' : 'out', amount0: args.amount0.toString(), amount1: args.amount1.toString(), logIndex: Number(big(l.logIndex)), txHash: tx, block, t: w.times[block]!, ...(inc && tx === tk.mintTx ? { mint: true as const } : {}) })
     }
     const known = new Set(state.moves.map((m) => `${m.txHash}:${m.logIndex}`))
-    const { times: _done, ...rest } = state
-    return { ...rest, tokens, through: to.toString(), caught: to >= head, moves: [...state.moves, ...moves.filter((m) => !known.has(`${m.txHash}:${m.logIndex}`))] }
+    const { window: _done, ...rest } = state
+    // Caught once a window ends at the head read when it started; the next run asks the head again.
+    return { ...rest, tokens, through: w.to, caught: BigInt(w.to) >= BigInt(w.head), moves: [...state.moves, ...moves.filter((m) => !known.has(`${m.txHash}:${m.logIndex}`))] }
   } catch (e) {
     if (!(e instanceof OutOfBudget)) throw e
-    // Keep what was learnt (pools, block times); the next run tries a quarter of the window. With both kept, each run
-    // reads things the one before did not, so even a window at its minimum size finishes.
-    const smaller = BigInt(state.window) / 4n
-    return { ...state, tokens, times: learnt, window: (smaller < SCAN_WINDOW_MIN_BLOCKS ? SCAN_WINDOW_MIN_BLOCKS : smaller).toString() }
+    // Keep everything read so far; the next run goes on from here.
+    return { ...state, tokens, ...(w ? { window: w } : {}) }
   }
 }
 
@@ -212,9 +231,8 @@ export class PrincipalScanLoop {
       if (!a) return false
       this.stepped.set(a.accountKey, now)
       const from = scanFrom(a.scan, a.start!)
-      // A run always has room to learn something beyond its fixed reads (head, mints, one read per TOKEN_IDS_PER_READ ids).
-      const fixed = 2 + Math.ceil(Object.keys(from.tokens).length / TOKEN_IDS_PER_READ)
-      const next = await scanStep(from, a.safe, this.registry, this.deps, { left: Math.max(this.opts.readsPerRun ?? SCAN_READS_PER_RUN, fixed + 2) })
+      // A hard cap per run, whatever the Safe holds; the window kept on the scan carries the rest to the next run.
+      const next = await scanStep(from, a.safe, this.registry, this.deps, { left: this.opts.readsPerRun ?? SCAN_READS_PER_RUN, hold: this.hold })
       if (next !== a.scan) {
         this.source.set(a.accountKey, next)
         this.source.save()
