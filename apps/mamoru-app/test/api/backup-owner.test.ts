@@ -439,9 +439,14 @@ describe('a second passkey as backup owner (#496)', () => {
     const noKey = passkeyProof(await challenge(o, proxy, 'passkey'), second) as { proof: Record<string, unknown> }
     delete noKey.proof.passkey
     await refused(noKey)
-    // The account's own passkey behind a proxy is the same method twice.
+    // The second key behind the proxy of the first: the proxy is recomputed from the key, which does not match.
+    await refused(passkeyProof(await challenge(o, proxy, 'passkey'), second, first))
+    // The account's own passkey behind a proxy is the same method twice: not even a challenge is issued for it.
     const own = passkeyOwner(first.x, first.y, baseRegistry).address
-    await refused(passkeyProof(await challenge(o, own, 'passkey'), first))
+    expect((await o.post('/challenge', { address: own, kind: 'passkey' })).status).toBe(400)
+    expect((await o.post('/challenge', { address: own, kind: 'wallet' })).status).toBe(400)
+    // Nor is a proof whose key is the account's own passkey, whatever address it names.
+    await refused(passkeyProof(await challenge(o, proxy, 'passkey'), first, first))
     await refused(await proofBody(await challenge(o, backupKey.address, 'passkey'), backupKey, 'wallet'))
     expect(w.seen).toHaveLength(0)
     expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM account_owner_sets').get()).toEqual({ n: 0 })
@@ -459,9 +464,20 @@ describe('a second passkey as backup owner (#496)', () => {
     db.exec(`INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, owners_json, home_tx, updated_at) VALUES ('k1', '${B}', 'wallet', 'v', '["${B}"]', '0xt', 'u')`)
     const insertPasskey = () => db.exec(`INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES ('k2', '${B}', 'passkey', 'v', 'u')`)
     expect(insertPasskey).toThrow(/CHECK/)
-    const before = [db.query('SELECT * FROM backup_owner_challenges').all(), db.query('SELECT * FROM account_owner_sets').all()]
+    // Rows, columns (type, NOT NULL, default, key), indexes, foreign keys and triggers: all as they were.
+    const shape = () =>
+      ['backup_owner_challenges', 'account_owner_sets'].map((t) => ({
+        rows: db.query(`SELECT * FROM ${t}`).all(),
+        columns: db.query(`PRAGMA table_info(${t})`).all(),
+        indexes: (db.query(`PRAGMA index_list(${t})`).all() as { name: string; unique: number; origin: string }[]).map((i) => ({ ...i, cols: db.query(`PRAGMA index_info(${i.name})`).all() })),
+        fks: db.query(`PRAGMA foreign_key_list(${t})`).all(),
+        triggers: db.query(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?`).all(t),
+      }))
+    const fkTo = () => db.query("SELECT m.name FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table' AND f.\"table\" IN ('backup_owner_challenges', 'account_owner_sets')").all()
+    expect(fkTo()).toEqual([])
+    const before = shape()
     db.exec(readFileSync(join(dir, mine), 'utf8'))
-    expect([db.query('SELECT * FROM backup_owner_challenges').all(), db.query('SELECT * FROM account_owner_sets').all()]).toEqual(before)
+    expect(shape()).toEqual(before)
     insertPasskey()
     db.exec(`INSERT INTO backup_owner_challenges (nonce, account_key, backup, kind, issued_at, expires_at) VALUES ('${'p'.repeat(43)}', 'k2', '${B}', 'passkey', 'i', 5)`)
     expect(() => db.exec(`INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES ('k3', '${B}', 'other', 'v', 'u')`)).toThrow(/CHECK/)

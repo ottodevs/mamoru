@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono'
 import { getAddress, isAddress, isAddressEqual, zeroAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { backupOwnerChallenge, BackupOwnerError, isAddOwnerOnly, ownersAfterAdd, safeTxHashOf, sameOwners, SENTINEL, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
-import { proofKey } from '@mamoru/account/passkey-owner'
+import { passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
 import { address, baseRegistry } from '@mamoru/registry'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor } from '../env.ts'
@@ -62,6 +62,19 @@ function backupAddress(raw: unknown, safe: Address): Address | null {
   if ([zeroAddress, SENTINEL, safe, address('SafeWebAuthnSharedSigner', baseRegistry)].some((x) => isAddressEqual(x as Address, b))) return null
   return b
 }
+
+/** otto/mamoru#496: the proxy of the account's own passkey, or null when its key cannot be read. Never a backup. */
+function ownPasskeyProxy(row: Pick<AccountRow, 'passkey_x' | 'passkey_y'>): Address | null {
+  const key = proofKey({ x: row.passkey_x, y: row.passkey_y })
+  if (!key) return null
+  try {
+    return passkeyOwner(key.x, key.y, baseRegistry).address
+  } catch {
+    return null
+  }
+}
+
+const hex32 = (v: bigint): Hex => `0x${v.toString(16).padStart(64, '0')}`
 
 /** What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. */
 export function preparedMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, backup: Address, body: unknown): string | null {
@@ -155,6 +168,9 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const backup = backupAddress(body.address, row.address)
     const kind = KINDS.find((k) => k === body.kind)
     if (!backup || !kind) return apiError(c, 400, 'That address cannot be a backup of this account.', 'BAD_REQUEST')
+    // otto/mamoru#496: the account's own passkey behind a proxy is the same method twice.
+    const own = ownPasskeyProxy(row)
+    if (!own || isAddressEqual(own, backup)) return apiError(c, 400, 'That address cannot be a backup of this account.', 'BAD_REQUEST')
     const now = c.var.now().getTime()
     const db = c.env.DB
     await db.prepare('DELETE FROM backup_owner_challenges WHERE account_key = ? AND expires_at < ?').bind(row.account_key, now - BACKUP_CHALLENGE_TTL_MS).run()
@@ -192,9 +208,11 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       return apiError(c, 400, 'The signature is not from the backup you named.', 'BACKUP_PROOF_REFUSED')
     }
     // otto/mamoru#496: the second passkey must be another key. The account's own passkey behind a proxy is the same method
-    // twice, and the account would still have one way to sign.
+    // twice, and the account would still have one way to sign. That its key is the one behind `backup` is checked by
+    // verifyBackupProof (the proxy is recomputed from the key).
     const key = proof.kind === 'passkey' ? proofKey(proof.passkey) : null
-    if (proof.kind === 'passkey' && (!key || (key.x === BigInt(row.passkey_x) && key.y === BigInt(row.passkey_y)))) {
+    const own = proofKey({ x: row.passkey_x, y: row.passkey_y })
+    if (proof.kind === 'passkey' && (!key || !own || (key.x === own.x && key.y === own.y))) {
       return apiError(c, 400, 'The second passkey must be another passkey than the one that signs in.', 'BACKUP_PROOF_REFUSED')
     }
     try {
@@ -213,7 +231,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     }
     const forwarded = JSON.stringify({
       backup,
-      proof: { kind: proof.kind, address: backup, message: proof.message, signature: proof.signature, ...(proof.kind === 'passkey' ? { passkey: proof.passkey } : {}) },
+      proof: { kind: proof.kind, address: backup, message: proof.message, signature: proof.signature, ...(key ? { passkey: { x: hex32(key.x), y: hex32(key.y) } } : {}) },
       nonce: ch.nonce,
       issuedAt: ch.issued_at,
     })
