@@ -1,6 +1,6 @@
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
-import { useConfig, useSession } from '../api/queries.ts'
+import { useConfig, useSession, visitorExampleOn } from '../api/queries.ts'
 import { TopNav } from '../components/nav.tsx'
 import { TAB_PATH, useTab, type Tab } from '../components/tabs.tsx'
 import { VisitorView } from '../components/visitor.tsx'
@@ -24,7 +24,8 @@ export function AppShell() {
   const navigate = useNavigate()
   const accountKey = session.data?.accountKey
   const config = useConfig()
-  const visitorOn = config.data?.visitorExample === true
+  // Pending or failed config read: the flag is off (the signed-out app as before, never a stale "on").
+  const visitorOn = visitorExampleOn(config)
   // otto/mamoru#520: the visitor's example, asked for with a button; kept across tab switches, never stored.
   const [example, setExample] = useState(false)
   const asked = (useSearch({ strict: false }) as { signin?: true }).signin === true
@@ -47,10 +48,10 @@ export function AppShell() {
   const signin = (choice ?? opened.current) === 'signin'
   // The convention of every deep link without a session: "/?signin=true", the returning-owner card.
   // otto/mamoru#520: with visitor_example the tabs are the visitor's own, so a deep link stays on its tab (the sign-in card
-  // opens over it). Decided once the config is read, so the flag being off is known, not assumed.
+  // opens over it). Off, or the config not read: the session alone decides, as before.
   useEffect(() => {
-    if (deep && session.isSuccess && !accountKey && config.isFetched && !visitorOn) void navigate({ to: '/', search: { signin: true }, replace: true })
-  }, [deep, session.isSuccess, accountKey, navigate, config.isFetched, visitorOn])
+    if (deep && session.isSuccess && !accountKey && !visitorOn) void navigate({ to: '/', search: { signin: true }, replace: true })
+  }, [deep, session.isSuccess, accountKey, navigate, visitorOn])
   // otto/mamoru#520: SIGN IN from a footer page lands on "/?signin=true": the sign-in card, over the visitor's page.
   useEffect(() => {
     if (asked && visitorOn) setChoice('signin')
@@ -90,16 +91,13 @@ export function AppShell() {
     }
     return (
       <>
-        <VisitorView tab={tab} example={example} onExample={() => setExample(true)} onExit={() => setExample(false)} onOpen={() => openCard('create')} onSignIn={() => openCard('signin')} />
+        <VisitorView inert={card !== null} tab={tab} example={example} onExample={() => setExample(true)} onExit={() => setExample(false)} onOpen={() => openCard('create')} onSignIn={() => openCard('signin')} />
         {card === 'signin' ? <SignIn onDone={signedIn} onCreate={() => openCard('create')} onClose={close} /> : card === 'create' ? <Onboarding onSignIn={() => openCard('signin')} onClose={close} /> : null}
       </>
     )
   }
   // Stats is public: while the session is read, or without an account, it shows every account added up.
   if (tab === 'stats') return <StatsPage />
-  // otto/mamoru#520: no account and the config not read yet: the bar alone for that moment, so a visitor with the flag on
-  // never sees the create card flash before the visitor's page. A failed config read is the flag off.
-  const configWait = cards && config.isPending && !session.isError
   return (
     <main className="page">
       <title>Mamoru</title>
@@ -112,7 +110,7 @@ export function AppShell() {
           </button>
         </p>
       ) : null}
-      {cards && !configWait ? signin ? <SignIn onDone={signedIn} onCreate={() => setChoice('create')} /> : <Onboarding onSignIn={() => setChoice('signin')} /> : null}
+      {cards ? signin ? <SignIn onDone={signedIn} onCreate={() => setChoice('create')} /> : <Onboarding onSignIn={() => setChoice('signin')} /> : null}
     </main>
   )
 }

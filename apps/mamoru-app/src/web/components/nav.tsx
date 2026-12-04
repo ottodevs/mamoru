@@ -4,7 +4,7 @@
 // otto/mamoru#545, behind the /ops flag settings_menu: SETTINGS takes LOG OUT's place, on every width (Log out is inside).
 import { Link } from '@tanstack/react-router'
 import type { ReactNode } from 'react'
-import { useConfig, useSession } from '../api/queries.ts'
+import { useConfig, useSession, visitorExampleOn } from '../api/queries.ts'
 import { shortAddress } from '../lib/passkey.ts'
 import { logOutCopy, useLogOut } from '../lib/use-log-out.ts'
 import { LogOutIcon, SettingsMenu } from './settings-menu.tsx'
@@ -38,10 +38,11 @@ export function LogOut() {
  * HISTORY. otto/mamoru#520, with the /ops flag visitor_example: signed out, the four tabs and SIGN IN where LOG OUT is;
  * `onSignIn` opens the sign-in card in place, else SIGN IN links to it.
  */
-export function TopNav({ live, dots, onSignIn }: { live?: ReactNode; dots?: TabDots; onSignIn?: () => void }) {
+export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNode; dots?: TabDots; onSignIn?: () => void; /** otto/mamoru#520: a card is open over the page; the bottom bar (outside the page) goes inert with it. */ inert?: boolean }) {
   const session = useSession()
-  const config = useConfig().data
-  const visitor = config?.visitorExample === true && session.isSuccess && !session.data?.accountKey
+  const configRead = useConfig()
+  const config = configRead.data
+  const visitor = visitorExampleOn(configRead) && session.isSuccess && !session.data?.accountKey
   const tabs = tabsFor(!!session.data?.accountKey, visitor)
   // otto/mamoru#531: with signin_env_hint on for this host, the signed-in account and its environment, before LOG OUT.
   const envHint = config?.envHint
@@ -75,7 +76,7 @@ export function TopNav({ live, dots, onSignIn }: { live?: ReactNode; dots?: TabD
           ) : null}
         </div>
       </header>
-      <BottomBar tabs={tabs} dots={dots} />
+      <BottomBar tabs={tabs} dots={dots} inert={inert} />
     </>
   )
 }

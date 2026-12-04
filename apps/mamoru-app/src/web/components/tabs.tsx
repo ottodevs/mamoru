@@ -80,15 +80,15 @@ export function MainTabs({ tabs, dots = {} }: { tabs: Tab[]; dots?: TabDots }) {
  * <body>, outside the page, so no ancestor (the page's entrance animation leaves a transform in effect) can become the
  * containing block of `position: fixed` and carry the bar along with the scroll. No document (static render): in place.
  */
-export function BottomBar({ tabs, dots = {} }: { tabs: Tab[]; dots?: TabDots }) {
-  const bar = <BottomBarNav tabs={tabs} dots={dots} />
+export function BottomBar({ tabs, dots = {}, inert = false }: { tabs: Tab[]; dots?: TabDots; inert?: boolean }) {
+  const bar = <BottomBarNav tabs={tabs} dots={dots} inert={inert} />
   return typeof document === 'undefined' ? bar : createPortal(bar, document.body)
 }
 
-function BottomBarNav({ tabs, dots }: { tabs: Tab[]; dots: TabDots }) {
+function BottomBarNav({ tabs, dots, inert }: { tabs: Tab[]; dots: TabDots; inert: boolean }) {
   const here = useTab()
   return (
-    <nav className="tab-bar" aria-label="Main" data-testid="tab-bar">
+    <nav className="tab-bar" aria-label="Main" data-testid="tab-bar" inert={inert || undefined}>
       {tabs.map((t) => (
         <Link key={t} to={TAB_PATH[t]} aria-current={here === t ? 'page' : undefined} data-tab={t}>
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">

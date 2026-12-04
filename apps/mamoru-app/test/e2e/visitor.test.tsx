@@ -15,16 +15,24 @@ import { render } from './render.ts'
 
 const on: AppConfig = { ...fixtureConfig, visitorExample: true }
 
-function client(config: AppConfig) {
+/** `config`: the answer; 'pending': not read yet; { stale }: a read that failed after an earlier answer (kept beside the error). */
+type ConfigRead = AppConfig | 'pending' | { stale: AppConfig }
+
+function client(read: ConfigRead) {
   const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
-  qc.setQueryData(queryKeys.config, config)
+  if (read !== 'pending' && !('stale' in read)) qc.setQueryData(queryKeys.config, read)
+  if (read !== 'pending' && 'stale' in read) {
+    qc.setQueryData(queryKeys.config, read.stale)
+    qc.setQueryDefaults(queryKeys.config, { retryOnMount: false, enabled: false })
+    qc.getQueryCache().find({ queryKey: queryKeys.config })!.setState({ status: 'error', error: new Error('down'), errorUpdatedAt: Date.now(), fetchStatus: 'idle' })
+  }
   qc.setQueryData(queryKeys.session, null)
   qc.setQueryData(queryKeys.stats, fixtureStats)
   return qc
 }
 
 /** The app as a visitor without a session sees it on `path`. */
-async function app(path: string, config: AppConfig) {
+async function app(path: string, config: ConfigRead) {
   const qc = client(config)
   const router = buildRouter(createMemoryHistory({ initialEntries: [path] }))
   await router.load()
@@ -38,9 +46,9 @@ async function app(path: string, config: AppConfig) {
 }
 
 /** One visitor tab, example asked for or not. */
-async function view(tab: Tab, example: boolean, hour = 9) {
+async function view(tab: Tab, example: boolean, hour = 9, inert = false) {
   const qc = client(on)
-  const router = createRouter({ routeTree: createRootRoute({ component: () => <VisitorView tab={tab} example={example} onExample={() => {}} onExit={() => {}} onOpen={() => {}} onSignIn={() => {}} hour={hour} /> }), history: createMemoryHistory({ initialEntries: ['/'] }) })
+  const router = createRouter({ routeTree: createRootRoute({ component: () => <VisitorView inert={inert} tab={tab} example={example} onExample={() => {}} onExit={() => {}} onOpen={() => {}} onSignIn={() => {}} hour={hour} /> }), history: createMemoryHistory({ initialEntries: ['/'] }) })
   await router.load()
   return render(
     <ApiContext.Provider value={fixtureClient}>
@@ -127,5 +135,36 @@ describe('the example, only when asked for, always under its notice', () => {
   test('Positions: the shares applied to the example; History: no history', async () => {
     expect((await view('positions', true)).html).toContain('data-testid="example-places"')
     expect((await view('history', true)).text).toContain('An example account has no history.')
+  })
+})
+
+describe('review of PR 534', () => {
+  test('config not read yet: the flag-off app, the session alone decides (create card on /, sign-in on a deep link)', async () => {
+    const root = await app('/', 'pending')
+    expect(root.html).toContain('data-testid="onboarding"')
+    expect(root.html).not.toContain('nav-signin')
+    const deep = await app('/positions', 'pending')
+    expect(deep.html).toContain('data-testid="signin"')
+  })
+  test('a failed config read is the flag off, even with an earlier "on" kept beside the error', async () => {
+    const { html } = await app('/', { stale: on })
+    expect(html).toContain('data-testid="onboarding"')
+    expect(html).not.toContain('data-tab="positions"')
+    expect(html).not.toContain('nav-signin')
+    expect(html).not.toContain('visitor-')
+  })
+  test('Stats offers the example too, and shows the notice once asked', async () => {
+    expect((await view('stats', false)).html).toContain('data-testid="visitor-example"')
+    const asked = await view('stats', true)
+    expect(asked.html).toContain('data-testid="example-notice"')
+    expect(asked.html).not.toContain('data-testid="visitor-example"')
+  })
+  test('a card open: the page and the bottom bar behind it are inert; no card: nothing inert', async () => {
+    const { html } = await app('/positions', on)
+    expect(html).toContain('data-testid="signin"')
+    expect(html).toMatch(/<main[^>]*inert=""/)
+    expect(html).toMatch(/data-testid="tab-bar" inert=""/)
+    const open = await app('/', on)
+    expect(open.html).not.toContain('inert=""')
   })
 })

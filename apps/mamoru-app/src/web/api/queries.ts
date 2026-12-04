@@ -1,4 +1,4 @@
-import type { FundingView, OpView, StatsView } from '@mamoru/domain'
+import type { AppConfig, FundingView, OpView, StatsView } from '@mamoru/domain'
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect } from 'react'
 import { useApi, type ApiClient } from './client.ts'
@@ -29,6 +29,14 @@ const TERMINAL = new Set(['confirmed', 'failed'])
 export function useConfig() {
   const api = useApi()
   return useQuery({ queryKey: queryKeys.config, queryFn: () => api.config(), staleTime: Infinity })
+}
+
+/**
+ * otto/mamoru#520: the /ops flag visitor_example as the config read says it now. Off while the read is pending and off
+ * after a failed read, even with an older answer kept beside the error: never a stale "on".
+ */
+export function visitorExampleOn(config: { data?: AppConfig; isError: boolean }): boolean {
+  return !config.isError && config.data?.visitorExample === true
 }
 
 export function useSession(enabled = true) {
