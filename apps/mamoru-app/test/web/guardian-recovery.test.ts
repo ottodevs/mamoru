@@ -3,7 +3,7 @@ import { getAddress, recoverMessageAddress, recoverTypedDataAddress, type Hex } 
 import type { Address } from '@mamoru/domain'
 import { recoveryHash, recoveryTypedData } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner } from '@mamoru/account/guardian/recovery'
-import { checkPrepared, RecoveryRequestError, startRecoveryWithFile, type RecoveryChallenge } from '../../src/web/lib/guardian-recovery.ts'
+import { assertNewPasskey, checkPrepared, RecoveryRequestError, startRecoveryWithFile, type RecoveryChallenge } from '../../src/web/lib/guardian-recovery.ts'
 import { createRecoveryFile } from '../../src/web/lib/recovery-file.ts'
 
 // otto/mamoru#497: the browser side of a recovery with the recovery file. The file is opened once; the request text and
@@ -17,7 +17,7 @@ const PASSWORD = 'correct horse battery staple'
 describe('recovery with the recovery file, browser (#497)', () => {
   test('signs the request text and the EIP-712 request with the file, for the new passkey; never another prepare', async () => {
     const f = await createRecoveryFile(PASSWORD, { n: 2 ** 10 })
-    const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: '2026-12-04T10:00:00.000Z' }
+    const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', rpId: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: '2026-12-04T10:00:00.000Z' }
     const calls: { path: string; body: Record<string, unknown> }[] = []
     let prepared = (body: Record<string, unknown>) => ({ prepareId: 'ab'.repeat(16), chainId: 8453, safe: SAFE, guardian: body.guardian, newOwner: owner, recoveryNonce: '2', recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 2n }), expiresAt: 'x' })
     const post = async (path: string, body: unknown) => {
@@ -48,10 +48,62 @@ describe('recovery with the recovery file, browser (#497)', () => {
   })
 
   test('checkPrepared: the hash the browser computes must match', () => {
-    const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: 'x' }
+    const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', rpId: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: 'x' }
     const ok = { prepareId: 'p', chainId: 8453, safe: SAFE, guardian: SAFE, newOwner: owner, recoveryNonce: '0', recoveryHash: recoveryHash({ chainId: 8453, safe: SAFE, newOwners: [owner], nonce: 0n }), expiresAt: 'x' }
     expect(() => checkPrepared(ok, c, SAFE, owner)).not.toThrow()
     expect(() => checkPrepared({ ...ok, recoveryNonce: '1' }, c, SAFE, owner)).toThrow()
     expect(() => checkPrepared({ ...ok, chainId: 143 }, c, SAFE, owner)).toThrow()
+  })
+
+  test('assertNewPasskey asks the authenticator with the server\'s rpId and the nonce\'s bytes, and maps a cancel to RecoveryRequestError', async () => {
+    const g = globalThis as Record<string, unknown>
+    const saved = { nav: g.navigator, pkc: g.PublicKeyCredential }
+    const asked: { rpId?: string; challenge?: Uint8Array; allow?: Uint8Array }[] = []
+    let behaviour: 'ok' | 'cancel' | 'fail' = 'ok'
+    const bytes = (s: string) => new TextEncoder().encode(s).buffer
+    Object.defineProperty(globalThis, 'PublicKeyCredential', { value: class {}, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        credentials: {
+          get: async (o: { publicKey: { rpId: string; challenge: Uint8Array; allowCredentials: { id: Uint8Array }[] } }) => {
+            asked.push({ rpId: o.publicKey.rpId, challenge: new Uint8Array(o.publicKey.challenge), allow: new Uint8Array(o.publicKey.allowCredentials[0]!.id) })
+            if (behaviour === 'cancel') throw new DOMException('cancelled', 'NotAllowedError')
+            if (behaviour === 'fail') throw new DOMException('bad', 'InvalidStateError')
+            return { rawId: new Uint8Array([1, 2, 3]).buffer, response: { authenticatorData: bytes('ad'), clientDataJSON: bytes('cd'), signature: bytes('sg') } }
+          },
+        },
+      },
+    })
+    try {
+      const nonce = Buffer.from(new Uint8Array(32).fill(7)).toString('base64url')
+      const a = await assertNewPasskey(NEW.credentialId, nonce, 'beta.mamoru.lol')
+      expect(asked[0]!.rpId).toBe('beta.mamoru.lol')
+      expect(Buffer.from(asked[0]!.challenge!).toString('base64url')).toBe(nonce)
+      expect(Buffer.from(asked[0]!.allow!).toString('base64url')).toBe(NEW.credentialId)
+      expect(a).toEqual({ credentialId: 'AQID', authenticatorData: Buffer.from('ad').toString('base64url'), clientDataJSON: Buffer.from('cd').toString('base64url'), signature: Buffer.from('sg').toString('base64url') })
+      behaviour = 'cancel'
+      const cancelled = await assertNewPasskey(NEW.credentialId, nonce, 'app.mamoru.lol').catch((e: unknown) => e)
+      expect(cancelled).toBeInstanceOf(RecoveryRequestError)
+      expect((cancelled as RecoveryRequestError).code).toBe('PASSKEY_CANCELLED')
+      behaviour = 'fail'
+      expect(((await assertNewPasskey(NEW.credentialId, nonce, 'app.mamoru.lol').catch((e: unknown) => e)) as RecoveryRequestError).code).toBe('PASSKEY_FAILED')
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', { value: saved.nav, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'PublicKeyCredential', { value: saved.pkc, configurable: true, writable: true })
+    }
+  })
+
+  test('startRecoveryWithFile asks the new passkey with the challenge\'s rpId', async () => {
+    const f = await createRecoveryFile(PASSWORD, { n: 2 ** 10 })
+    const c: RecoveryChallenge = { account: SAFE, chainIds: [8453], domain: 'app.mamoru.lol', rpId: 'app.mamoru.lol', nonce: 'n'.repeat(43), issuedAt: '2026-12-04T10:00:00.000Z' }
+    const seen: string[] = []
+    const post = async (path: string) => {
+      if (path.endsWith('/challenge')) return c
+      throw new RecoveryRequestError('STOP', 'stop here')
+    }
+    await startRecoveryWithFile({ account: SAFE, file: f.keystore, password: PASSWORD, newPasskey: NEW, host: 'app.mamoru.lol', post, assert: async (_id, _n, rpId) => (seen.push(rpId), { credentialId: NEW.credentialId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' }) }).catch(() => null)
+    expect(seen).toEqual(['app.mamoru.lol'])
   })
 })

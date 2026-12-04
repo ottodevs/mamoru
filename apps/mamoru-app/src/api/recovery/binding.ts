@@ -76,6 +76,26 @@ export async function advanceRecoveredSignCount(db: Db, nonce: string, count: nu
 }
 
 /**
+ * A finished recovery whose passkey has not signed in yet: a request of this account that started on chain, whose passkey
+ * never bound, and whose proxy the home Safe holds as an owner now. While there is one, no new recovery starts (its holder, the real owner, signs in and
+ * binds first; then it can cancel anything that follows). 'unknown' when there are candidates and the chain cannot say.
+ */
+export async function unboundFinishedRecovery(c: Context<AppEnv>, row: AccountRow): Promise<boolean | 'unknown'> {
+  const db = c.env.DB
+  // Candidates: requests that started on chain (guardian_recoveries) whose passkey never bound.
+  const rows = (
+    await db
+      .prepare('SELECT g.new_owner FROM guardian_recoveries g WHERE g.account_key = ? AND NOT EXISTS (SELECT 1 FROM guardian_recovery_challenges c WHERE c.credential_id = g.credential_id AND c.bound_at IS NOT NULL)')
+      .bind(row.account_key)
+      .all<{ new_owner: string }>()
+  ).results
+  if (!rows.length) return false
+  const owners = await readSafeOwners(c.var.chainFetch, fundingRpcUrls(c.env, row.chain_id), row.address)
+  if (!owners) return 'unknown'
+  return rows.some((r) => owners.some((o) => isAddressEqual(o, getAddress(r.new_owner) as Address)))
+}
+
+/**
  * For an account's own credential at sign-in, in one statement (sign-in does the same work whatever the outcome): whether
  * the account was recovered to another passkey, and whether a recovery also names this credential (ambiguous).
  */

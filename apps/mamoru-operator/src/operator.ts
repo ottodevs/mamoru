@@ -2335,6 +2335,18 @@ export class Operator {
     return r && r.state === 'sending' && !r.txHash && r.chainId === this.cfg.chainId ? { recoveryNonce: r.recoveryNonce, guardian: r.guardian, owner: r.owner } : null
   }
 
+  /**
+   * otto/mamoru#497: the account's current recovery attempt is over (cancelled on chain): the finished recovery kept apart
+   * before it, if any, takes its place again with its lock; otherwise nothing is left and the lock is free. The one way an
+   * attempt leaves `guardianRecovery`, so a finished record is never orphaned.
+   */
+  private endRecoveryAttempt(acc: AccountState): void {
+    if (acc.guardianRecoveryDone) {
+      acc.guardianRecovery = acc.guardianRecoveryDone
+      delete acc.guardianRecoveryDone
+    } else delete acc.guardianRecovery
+  }
+
   private recoveryRetryHold(accountKey: string): (() => void) | null {
     if (this.ownerSetHeld.has(accountKey)) return null
     this.ownerSetHeld.add(accountKey)
@@ -2457,15 +2469,17 @@ export class Operator {
             break
           case 'cancelled':
             console.log(`[guardian-recovery] ${tag} recovery cancelled on chain: ${acc.guardianRecoveryDone ? 'the finished one before it stays, with its lock' : 'lock released'}`)
-            // The earlier finished recovery (kept apart) takes its place again, and with it the lock.
-            if (acc.guardianRecoveryDone) {
-              acc.guardianRecovery = acc.guardianRecoveryDone
-              delete acc.guardianRecoveryDone
-            } else delete acc.guardianRecovery
+            this.endRecoveryAttempt(acc)
             this.store.save()
             break
           case 'taken':
             rec.state = 'taken'
+            // The owners are someone else's now: a finished recovery kept apart no longer describes them. Settled here, and
+            // said, rather than left behind; the `taken` record keeps the lock.
+            if (acc.guardianRecoveryDone) {
+              console.log(`[guardian-recovery] ${tag} the earlier finished recovery to ${acc.guardianRecoveryDone.owner} is superseded by the owner change`)
+              delete acc.guardianRecoveryDone
+            }
             this.store.save()
             logErr('[alert]', `${tag} chain ${rec.chainId}: the owners changed to ${step.owners.join(',')} while a recovery for ${rec.owner} waited; the account stays locked`)
             break

@@ -9,12 +9,13 @@ import type { Address } from '@mamoru/domain'
 import { recoveryHash } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
 import { parseKeystore, RecoveryFileError, withDecryptedKey, type Progress } from './recovery-file.ts'
-import { base64urlDecode } from './passkey-sign.ts'
+import { base64urlDecode, isPasskeyCancel } from './passkey-sign.ts'
 import { base64url } from './passkey.ts'
 
 export type NewPasskey = { credentialId: string; x: Hex; y: Hex }
 
-export type RecoveryChallenge = { account: Address; chainIds: number[]; domain: string; nonce: string; issuedAt: string }
+/** `rpId`: the server's, the one the new passkey is created and asked with and that its assertion is checked against. */
+export type RecoveryChallenge = { account: Address; chainIds: number[]; domain: string; rpId: string; nonce: string; issuedAt: string }
 
 /** What the operator holds for the file to sign (POST /api/recovery/prepare). */
 export type RecoveryToSign = { prepareId: string; chainId: number; safe: Address; guardian: Address; newOwner: Address; recoveryNonce: string; recoveryHash: Hex; expiresAt: string }
@@ -30,12 +31,19 @@ export type NewPasskeyAssertion = { credentialId: string; authenticatorData: str
  * The new passkey signs the Worker's nonce (its 32 bytes are the WebAuthn challenge, user verified): the proof that the
  * key just created is held by an authenticator before it is ever made an owner, and the id that authenticator answers to.
  */
-export async function assertNewPasskey(credentialId: string, nonce: string): Promise<NewPasskeyAssertion> {
-  if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials) throw new RecoveryRequestError('NO_PASSKEYS', 'This browser does not support passkeys.')
-  const got = (await navigator.credentials.get({
-    publicKey: { challenge: base64urlDecode(nonce) as BufferSource, allowCredentials: [{ type: 'public-key', id: base64urlDecode(credentialId) as BufferSource }], userVerification: 'required', rpId: location.hostname, timeout: 60_000 },
-  })) as PublicKeyCredential | null
-  if (!got) throw new RecoveryRequestError('NO_PASSKEY', 'No passkey signature was returned. Try again.')
+export async function assertNewPasskey(credentialId: string, nonce: string, rpId: string): Promise<NewPasskeyAssertion> {
+  const creds = (globalThis as { navigator?: { credentials?: CredentialsContainer } }).navigator?.credentials
+  if (typeof PublicKeyCredential === 'undefined' || !creds) throw new RecoveryRequestError('PASSKEY_UNSUPPORTED', 'This browser does not support passkeys.')
+  let got: PublicKeyCredential | null
+  try {
+    got = (await creds.get({
+      publicKey: { challenge: base64urlDecode(nonce) as BufferSource, allowCredentials: [{ type: 'public-key', id: base64urlDecode(credentialId) as BufferSource }], userVerification: 'required', rpId, timeout: 60_000 },
+    })) as PublicKeyCredential | null
+  } catch (e) {
+    if (isPasskeyCancel(e)) throw new RecoveryRequestError('PASSKEY_CANCELLED', 'The new passkey was not used. Try again.')
+    throw new RecoveryRequestError('PASSKEY_FAILED', 'The new passkey could not sign. Try again.')
+  }
+  if (!got) throw new RecoveryRequestError('PASSKEY_FAILED', 'No passkey signature was returned. Try again.')
   const r = got.response as AuthenticatorAssertionResponse
   return { credentialId: base64url(got.rawId), authenticatorData: base64url(r.authenticatorData), clientDataJSON: base64url(r.clientDataJSON), signature: base64url(r.signature) }
 }
@@ -83,7 +91,7 @@ export function checkPrepared(t: RecoveryToSign, c: RecoveryChallenge, guardian:
  * Starts the recovery of `account` with the recovery file, for the new passkey. Opens the file once; the 7-day wait
  * starts when this returns. `host` is the site the browser is on: a challenge for another site is refused.
  */
-export async function startRecoveryWithFile(opts: { account: Address; file: unknown; password: string; newPasskey: NewPasskey; host?: string; post?: Post; assert?: (credentialId: string, nonce: string) => Promise<NewPasskeyAssertion> } & Progress): Promise<RecoveryStarted> {
+export async function startRecoveryWithFile(opts: { account: Address; file: unknown; password: string; newPasskey: NewPasskey; host?: string; post?: Post; assert?: (credentialId: string, nonce: string, rpId: string) => Promise<NewPasskeyAssertion> } & Progress): Promise<RecoveryStarted> {
   const send = opts.post ?? post
   const assert = opts.assert ?? assertNewPasskey
   const ks = parseKeystore(opts.file)
@@ -95,7 +103,7 @@ export async function startRecoveryWithFile(opts: { account: Address; file: unkn
   if (!host || c.domain !== host || !isAddressEqual(c.account, opts.account)) throw new RecoveryRequestError('BUILD_MISMATCH', 'The recovery request names another site or account. Nothing was signed.')
   const message = recoveryRequestMessage({ domain: c.domain, account: c.account, guardian, newOwner, chainIds: c.chainIds, nonce: c.nonce, issuedAt: c.issuedAt })
   // The new passkey signs the nonce first (one prompt), so the file is opened only for a passkey that works.
-  const assertion = await assert(opts.newPasskey.credentialId, c.nonce)
+  const assertion = await assert(opts.newPasskey.credentialId, c.nonce, c.rpId)
   return withDecryptedKey(
     opts.file,
     opts.password,

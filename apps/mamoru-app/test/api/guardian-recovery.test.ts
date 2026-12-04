@@ -61,7 +61,7 @@ async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Ad
   return { h, seen, at, answers, acc, post, chain }
 }
 
-type Challenge = { account: Address; chainIds: number[]; domain: string; nonce: string; issuedAt: string }
+type Challenge = { account: Address; chainIds: number[]; domain: string; rpId: string; nonce: string; issuedAt: string }
 async function challenge(w: Awaited<ReturnType<typeof world>>): Promise<Challenge> {
   const res = await w.post('/challenge', { account: w.acc.address })
   expect(res.status).toBe(200)
@@ -93,7 +93,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
   test('challenge -> prepare -> request, without a session; recorded with the new passkey', async () => {
     const w = await world()
     const c = await challenge(w)
-    expect(c).toMatchObject({ account: getAddress(w.acc.address), chainIds: [8453], domain: 'app.mamoru.lol' })
+    expect(c).toMatchObject({ account: getAddress(w.acc.address), chainIds: [8453], domain: 'app.mamoru.lol', rpId: 'app.mamoru.lol' })
     expect(c.nonce).toHaveLength(43)
     const prep = await w.post('/prepare', await prepareBody(c))
     expect(prep.status).toBe(200)
@@ -325,6 +325,47 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const p = await possessionProof(PASSKEY_A, ch)
     const res = await w.h.request('/api/auth/signin', { method: 'POST', body: JSON.stringify({ ...p, credentialId: PASSKEY_A.credentialId }), headers: { 'content-type': 'application/json', origin: ORIGIN } })
     expect(res.status).toBe(401)
+  })
+
+  test('a finished recovery whose passkey has not signed in blocks a new one; once it signs in, a new one may start', async () => {
+    const w = await world()
+    const signIn = async (credentialId: string, as: Parameters<typeof possessionProof>[0]) => {
+      const ch = (await (await w.h.post('/api/auth/challenge', {})).json()) as SignInChallenge
+      const p = await possessionProof(as, ch)
+      return w.h.request('/api/auth/signin', { method: 'POST', body: JSON.stringify({ ...p, credentialId }), headers: { 'content-type': 'application/json', origin: ORIGIN } })
+    }
+    const c = await challenge(w)
+    expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
+    expect((await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(200)
+    // Finished on chain, B not signed in yet.
+    w.chain.owners = [owner]
+    const blocked = await w.post('/prepare', await prepareBody(await challenge(w)))
+    expect(blocked.status).toBe(409)
+    expect(((await blocked.json()) as { code: string }).code).toBe('RECOVERY_UNBOUND')
+    // Nobody can say whether it finished: refused too (fail closed).
+    w.chain.owners = null
+    expect((await w.post('/prepare', await prepareBody(await challenge(w)))).status).toBe(409)
+    // B signs in (binds); a new recovery may start.
+    w.chain.owners = [owner]
+    expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(200)
+    // (Named again with B, which is bound now, it is refused as a passkey already recovered to; not as unbound.)
+    const after = await w.post('/prepare', await prepareBody(await challenge(w)))
+    expect(((await after.json()) as { code: string }).code).not.toBe('RECOVERY_UNBOUND')
+  })
+
+  test('the id of another account\'s registered passkey is never named as a recovery passkey', async () => {
+    const w = await world()
+    const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
+    const jwk = await crypto.subtle.exportKey('jwk', pair.publicKey)
+    const hex = (v: string) => `0x${Buffer.from(v, 'base64url').toString('hex')}` as Hex
+    const other = { credentialId: 'YW5vdGhlci1hY2NvdW50cy1wYXNza2V5LWlk', x: hex(jwk.x!), y: hex(jwk.y!) }
+    holdKey(other, pair.privateKey)
+    expect((await register(w.h, other, { ip: '198.51.100.30' })).status).toBe(201)
+    const c = await challenge(w)
+    const b = await prepareBody(c, file, { assertion: await newAssertion(c.nonce, {}, other.credentialId) })
+    const res = await w.post('/prepare', { ...b, newPasskey: { ...b.newPasskey, credentialId: other.credentialId } })
+    expect(res.status).toBe(409)
+    expect(((await res.json()) as { code: string }).code).toBe('RECOVERY_PASSKEY_REFUSED')
   })
 
   test('a credential named by recoveries of two accounts never signs in (refused as ambiguous, even without the index)', async () => {
