@@ -123,12 +123,14 @@ Figures for `nov2026` are the corrected ones.
    exposure. On the month-long fall it adds 1.4 points entering on 6 Nov, 1.3 on 13 Nov, and loses 1.2 on 20 Nov
    (mean 0.5), with its own correction carrying half a point of doubt. "Equal or a little better than the control" is
    what the data carries.
-4. `staged-3-6-9-ema` is the best on TRAIN (-0.07%) and one of the three best on this fall (second on 6 Nov, first on
-   13 Nov, third on 20 Nov; mean -5.10% against -4.87% for CPPI 85%), and it loses on the calm TEST windows (-1.57% on
-   jun2025, -0.31% mean): the same whipsaw seen in October. The two wider staged exits are no better than the live rule
-   outside this fall (`staged-9-10-11-ema`: TRAIN -0.62% against -0.52%, TEST as simulated -2.36% against -2.26%). Not
-   candidates.
-5. No variant turns the fall into a gain: with BTC -37% the best measured is -5%.
+4. `staged-3-6-9-ema` is the best on TRAIN (-0.07%). On this fall, among the four variants, it is second entering
+   on 6 Nov, first on 13 Nov and third on 20 Nov, where it also ends 1.1 points under the held mix (mean -5.10%
+   against -4.87% for CPPI 85%). It loses on the calm TEST windows (-1.57% on jun2025, -0.31% mean): the same whipsaw
+   seen in October. The two wider staged exits are no better than the live rule outside this fall
+   (`staged-9-10-11-ema`: TRAIN -0.62% against -0.52%, TEST as simulated -2.36% against -2.26%). Not candidates.
+5. No variant turns the fall into a gain: entering on 6 Nov, with BTC -37% over the window, the best is -6.4% (CPPI
+   85%, a corrected figure with half a point of doubt); as simulated it was -4.1%. Its mean over the three start dates
+   is -4.9%, but the later two did not go through the whole fall.
 6. A run-to-run gap under a point between two variants is noise: fee income of a narrow range depends on being in range
    in the few hours of the highest volume, in the volatile pools as in the Stable pool above.
 
