@@ -4,8 +4,8 @@
 // own observation comes before anything it does.
 import { describe, expect, test } from 'bun:test'
 import type { Observation } from '@mamoru/decide'
-import type { TailEvent } from '../src/chain-tail.ts'
-import { FundingTailWatch, TRANSFER_TOPIC, type TailWatch } from '../src/funding-tail.ts'
+import { matches, type TailEvent } from '../src/chain-tail.ts'
+import { FundingTailWatch, TRANSFER_TOPIC, WATCHED_SAFE_IDLE_MS, type TailWatch } from '../src/funding-tail.ts'
 import type { RpcLog, Selection } from '../src/hypersync.ts'
 import { fullViewOf } from '../src/operator.ts'
 import { REVIEW_BAND_TICKS, REVIEW_FULL_MAX_MS, ReviewGate, SharedSlot0, type FullView } from '../src/review-gate.ts'
@@ -24,14 +24,21 @@ function fakeTail() {
     on: true,
     cursor: 2_000n as bigint | null,
     learned: [] as { sel: Selection; from: bigint }[],
-    learn: (sel: Selection, from: bigint) => (t.learned.push({ sel, from }), true),
+    told: [] as RpcLog[],
+    asked: 0,
+    learn: (sel: Selection, from: bigint) => (t.asked++, t.learned.push({ sel, from }), true),
     watching: (_sel: Selection, from: bigint) => t.on && t.cursor !== null && from <= t.cursor,
     reached: () => t.cursor,
+    // otto/mamoru#541: what the tail holds for [from, to], while it is on and has reached `to`.
+    answer: (sel: Selection, from: bigint, to: bigint, _count?: boolean): RpcLog[] | 'ahead' => (t.on && t.cursor !== null && to <= t.cursor ? t.told.filter((l) => BigInt(l.blockNumber) >= from && BigInt(l.blockNumber) <= to && matches(sel, l)) : 'ahead'),
     onLogs: (fn: (e: TailEvent) => void) => {
       fns.push(fn)
       return () => void fns.splice(fns.indexOf(fn), 1)
     },
-    tell: (e: TailEvent) => fns.forEach((f) => f(e)),
+    tell: (e: TailEvent) => {
+      if (e.logs) t.told.push(...e.logs)
+      fns.forEach((f) => f(e))
+    },
   }
   return t satisfies TailWatch
 }
@@ -52,7 +59,7 @@ function setup(ticks: Record<string, number | null> = { [POOL_A]: 100, [POOL_B]:
     20_000,
     () => clock.t,
   )
-  const gate = new ReviewGate({ slot0, watched: (safe, block, deployed, at) => watch.covers(safe, { block, deployed, at }), now: () => clock.t })
+  const gate = new ReviewGate({ slot0, watched: (safe, block, deployed, at) => watch.covers(safe, { block, deployed, at }), onLight: (k, v) => watch.watch(k, v.safe, v.block), now: () => clock.t })
   gateRef.g = gate
   return { clock, tail, watch, gate, reads, ticks: now }
 }
@@ -167,6 +174,17 @@ describe('review gate (otto/mamoru#502)', () => {
     s.gate.noteFull('acc1', view(s.clock.t, { ranges: [{ address: 'unread:X', tickLower: 0, tickUpper: 1 }] }))
     s.clock.t += 20_000
     expect((await period(s, 'acc1'))[0]).toBe('full:out-of-range')
+  })
+
+  test('a light period asks the tail to keep watching the Safe (not let go as idle)', async () => {
+    const s = setup()
+    await period(s, 'acc1')
+    const before = s.tail.asked
+    s.clock.t += WATCHED_SAFE_IDLE_MS + 20_000
+    // The tail kept up with the chain meanwhile (Base: 5 blocks a second).
+    s.tail.cursor = 1_999n + 2_000n
+    expect(await period(s, 'acc1')).toEqual(['light'])
+    expect(s.tail.asked).toBeGreaterThan(before)
   })
 
   test('an hour since the last full review: full', async () => {
