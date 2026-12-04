@@ -105,7 +105,7 @@ describe('the journal file', () => {
       cursor: { n: 100n, hash: c.hash(100n) },
       blocks: [{ n: 100n, hash: c.hash(100n), anchor: true }],
       logs: [c.log(c.entries[0]!)],
-      selections: [{ key: 'k', sel: history(7), since: 50n, through: 100n, askFrom: 40n, archFrom: null, archTo: null, lastAsked: 1, active: true }],
+      selections: [{ key: 'k', sel: history(7), since: 50n, live: 50n, through: 100n, askFrom: 40n, archFrom: null, archTo: null, lastAsked: 1, active: true }],
       settled: 80n,
     })
     expect(ok).toBe(true)
@@ -117,7 +117,7 @@ describe('the journal file', () => {
     expect(k.cursor()).toMatchObject({ n: 100n, hash: c.hash(100n) })
     expect(k.settled()).toBe(80n)
     expect(k.logsIn([NPM], 0n, 100n).length).toBe(1)
-    expect(k.selection('k')).toMatchObject({ since: 50n, through: 100n, askFrom: 40n, active: true })
+    expect(k.selection('k')).toMatchObject({ since: 50n, live: 50n, through: 100n, askFrom: 40n, active: true })
     expect(k.hashOf(90n)).toBe(c.hash(90n))
     k.close()
   })
@@ -192,14 +192,16 @@ describe('the tail on a journal', () => {
       await t2.tick()
     }
     expect(t2.stats().resumed).toBe(1)
-    // Not asked for two hours, the selection had expired: asked again, the gap since is filled from the archive, and
-    // what it covered before stays covered (no read below the gap).
+    // Not asked for two hours, the selection had expired: asked again, the gap since is filled from the archive (no
+    // read below it), and what the archive filled is compared, never served: `on` serves what the tail read itself.
     t2.learn(history(7), 1_001n)
     expect(t2.answer(history(7), 1_001n, BigInt(t2.stats().cursor!))).toBe('filter')
     await run(c, t2, clock2, 3)
-    const again = t2.answer(history(7), 1_001n, BigInt(t2.stats().cursor!))
-    expect(Array.isArray(again) && again.length).toBe(1)
+    expect(t2.answer(history(7), 1_001n, BigInt(t2.stats().cursor!))).toBe('filter')
+    expect(t2.stats().journal!.archive.filled).toBeGreaterThan(0)
     expect(s2.archives.every((a) => a.from > 1_003n)).toBe(true)
+    const live = BigInt(t2.stats().cursor!) - 5n
+    expect(Array.isArray(t2.answer(history(7), live, BigInt(t2.stats().cursor!)))).toBe(true)
     db2.close()
 
     // Shadow: nothing below the window is served; it is only compared.
@@ -226,10 +228,11 @@ describe('the tail on a journal', () => {
     await run(c, tail, clock, 1)
     expect(tail.answer(history(7), 100n, BigInt(tail.stats().cursor!))).toBe('filter')
     await run(c, tail, clock, 2)
-    const got = tail.answer(history(7), 100n, BigInt(tail.stats().cursor!))
-    expect(Array.isArray(got) && got.map((l) => BigInt(l.blockNumber))).toEqual([200n, 4_000n])
-    // Every archive read ended at or below finalized, and none was of a keyed provider (the transport is the source).
+    // Filled and kept, compared in shadow, never served in `on` (only what the tail read itself is).
+    expect(tail.answer(history(7), 100n, BigInt(tail.stats().cursor!))).toBe('filter')
+    expect(db.logsIn([NPM], 100n, 5_000n).map((l) => BigInt(l.blockNumber))).toEqual([200n, 4_000n])
     expect(src.archives.length).toBeGreaterThan(0)
+    for (const a of src.archives) expect(a.to <= c.head - 10n).toBe(true)
     expect(tail.stats().journal!.archive.filled).toBe(2)
     db.close()
   })
@@ -266,12 +269,12 @@ describe('the tail on a journal', () => {
     await tail.tick()
     tail.learn(history(7), 100n)
     await run(c, tail, clock, 3)
-    expect(Array.isArray(tail.answer(history(7), 100n, BigInt(tail.stats().cursor!)))).toBe(true)
+    expect(tail.stats().journal!.archive.filled).toBe(2)
     const before = src.archives.length
     tail.learn(history(7, 8), 100n)
     await run(c, tail, clock, 3)
-    const got = tail.answer(history(7, 8), 100n, BigInt(tail.stats().cursor!))
-    expect(Array.isArray(got) && got.map((l) => BigInt(l.blockNumber))).toEqual([200n, 300n])
+    expect(tail.stats().journal!.archive.filled).toBe(4)
+    expect(db.logsIn([NPM], 100n, 5_000n).map((l) => BigInt(l.blockNumber))).toEqual([200n, 300n])
     for (const a of src.archives.slice(before)) for (const f of a.filters) expect(f.topics[1]).toEqual([id(8)])
     db.close()
   })
@@ -302,9 +305,9 @@ describe('coverage across a fork', () => {
     j.commit({
       cursor: { n: 200n, hash: c.hash(200n) },
       selections: [
-        { ...row, key: 'a', since: 50n, through: 200n, archFrom: null, archTo: null },
-        { ...row, key: 'b', since: 180n, through: 200n, archFrom: null, archTo: null },
-        { ...row, key: 'c', since: null, through: null, archFrom: 20n, archTo: 190n },
+        { ...row, key: 'a', since: 50n, live: 60n, through: 200n, archFrom: null, archTo: null },
+        { ...row, key: 'b', since: 180n, live: 180n, through: 200n, archFrom: null, archTo: null },
+        { ...row, key: 'c', since: null, live: null, through: null, archFrom: 20n, archTo: 190n },
       ],
     })
     j.commit({ cursor: { n: 150n, hash: c.hash(150n) }, dropAbove: 150n })
@@ -322,7 +325,7 @@ describe('clamps written with the rows', () => {
     j.commit({
       cursor: { n: 150n, hash: c.hash(150n) },
       dropAbove: 150n,
-      selections: [{ key: 'r', sel: history(7), since: 50n, through: 200n, askFrom: 10n, archFrom: null, archTo: null, lastAsked: 1, active: false }],
+      selections: [{ key: 'r', sel: history(7), since: 50n, live: 50n, through: 200n, askFrom: 10n, archFrom: null, archTo: null, lastAsked: 1, active: false }],
     })
     expect(j.selection('r')).toMatchObject({ since: 50n, through: 150n })
     j.close()
@@ -333,12 +336,12 @@ describe('review round 1', () => {
   test('a fill from block zero is written (its progress is block −1 before the first page)', () => {
     const j = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
     const c = chain(10n)
-    expect(j.commit({ cursor: { n: 10n, hash: c.hash(10n) }, selections: [{ key: 'z', sel: history(7), since: 5n, through: 10n, askFrom: 0n, archFrom: 0n, archTo: -1n, lastAsked: 1, active: true }] })).toBe(true)
+    expect(j.commit({ cursor: { n: 10n, hash: c.hash(10n) }, selections: [{ key: 'z', sel: history(7), since: 5n, live: 5n, through: 10n, askFrom: 0n, archFrom: 0n, archTo: -1n, lastAsked: 1, active: true }] })).toBe(true)
     expect(j.selection('z')).toMatchObject({ archFrom: 0n, archTo: -1n })
     j.close()
   })
 
-  test('the fill reads nothing above the newest block a keyed provider witnessed, whatever finalized says', async () => {
+  test('a tail its keyed witness stopped fills nothing from the archive', async () => {
     const c = chain(5_000n)
     c.collect(200n, 7)
     const db = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
@@ -350,7 +353,7 @@ describe('review round 1', () => {
       transport: src.t,
       windowBlocks: 50n,
       journal: { db, mode: 'on' },
-      // The keyed providers never confirm the tail's hash: nothing is settled.
+      // The keyed providers never confirm the tail's hash: the witness stops the tail.
       keyed: { hash: async () => word('f', 1), safe: async () => c.head, finalized: async () => c.head - 10n },
       now: () => t,
     })
@@ -379,35 +382,25 @@ describe('review round 1', () => {
   })
 })
 
-describe('review round 2', () => {
-  test('nothing is settled when the keyed providers no longer give the tail hash for the block (moved branch)', async () => {
-    const c = chain(5_000n)
-    c.collect(200n, 7)
-    const db = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
-    const src = source(c)
-    let t = 1_000_000
-    let moved = false
-    const tail = new ChainTail({
-      chainId: 8453,
-      mode: 'on',
-      transport: src.t,
-      windowBlocks: 50n,
-      journal: { db, mode: 'on' },
-      keyed: { hash: async (n) => (moved ? word('b', n) : c.hash(n)), safe: async () => c.head, finalized: async () => c.head - 10n },
-      now: () => t,
-    })
+describe('review round 3', () => {
+  test('a cursor that no longer stands at start empties the journal (nothing kept on a cached height)', async () => {
+    const path = join(tmp(), 'j.sqlite')
+    const c = chain(1_000n)
+    const db = ChainJournal.open(path, 8453)
+    const { tail, clock } = tailOver(c, db)
     await tail.tick()
-    tail.learn(history(7), 100n)
-    c.head += 5n
-    t += 20_000
-    await tail.tick()
-    moved = true
-    for (let i = 0; i < 3; i++) {
-      c.head += 5n
-      t += 20_000
-      await tail.tick()
-    }
-    expect(src.archives.length).toBe(0)
+    tail.learn(history(7), 1_001n)
+    c.collect(1_004n, 7)
+    await run(c, tail, clock, 3)
+    tail.stop()
     db.close()
+    c.reorg(900n, 'b')
+    const db2 = ChainJournal.open(path, 8453)
+    const { tail: t2, clock: k2 } = tailOver(c, db2, { now: { t: clock.t + 60_000 } })
+    await run(c, t2, k2, 1)
+    expect(db2.logsIn([NPM], 0n, 2_000n)).toHaveLength(0)
+    expect(db2.settled()).toBeNull()
+    expect(db2.selections().every((r) => r.since === null && r.live === null && r.archFrom === null)).toBe(true)
+    db2.close()
   })
 })
