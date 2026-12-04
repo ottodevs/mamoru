@@ -17,6 +17,7 @@ import { withSnapshot } from './lib/snapshot.ts'
 import { currentVersionId, deploy, describeFailure, rollback as rollbackTo, rollbackCommand } from './lib/wrangler.ts'
 import { smokeTest, printSmoke } from './lib/smoke.ts'
 import { appendReleaseLog, readReleaseLog } from './lib/release-log.ts'
+import { prodHotfixes } from './lib/train.ts'
 
 const root = new URL('../../', import.meta.url).pathname
 const stableAppDir = `${root}apps/mamoru-app`
@@ -48,10 +49,30 @@ try {
   refuse('could not read origin/main and origin/beta.')
 }
 
-const target = prodTarget({ requested: sha, beta: beta!, betaIsOnMain: beta! === main! || (await isAncestor(root, beta!, main!)) })
+const records = await readReleaseLog().catch((err: unknown) => refuse(`could not read the release log: ${err instanceof Error ? err.message : err}`))
+// The hotfixes production carries (otto/mamoru#538): is each pull request's merge commit in what beta runs? A read that
+// fails, or an answer git cannot give, refuses: unknown is never "yes".
+const hotfixes = prodHotfixes(records)
+const hotfixesInBeta: Record<number, boolean> = {}
+for (const pr of hotfixes) {
+  const r = Bun.spawnSync(['gh', 'pr', 'view', String(pr), '-R', 'ottodevs/mamoru', '--json', 'mergeCommit'], { stdout: 'pipe', stderr: 'pipe', timeout: 60_000 })
+  if (r.exitCode !== 0) refuse(`could not read hotfix #${pr} on GitHub: ${r.stderr.toString().trim()}`)
+  let merge: string | undefined
+  try {
+    merge = (JSON.parse(r.stdout.toString()) as { mergeCommit: { oid: string } | null }).mergeCommit?.oid
+  } catch {
+    refuse(`could not read hotfix #${pr} on GitHub: the answer is not JSON.`)
+  }
+  if (!merge || !/^[0-9a-f]{40}$/.test(merge)) refuse(`hotfix #${pr} has no merge commit on GitHub: cannot tell whether beta has it.`)
+  const code = (await $`git merge-base --is-ancestor ${merge!} ${beta!}`.cwd(root).quiet().nothrow()).exitCode
+  if (code !== 0 && code !== 1) refuse(`cannot tell whether hotfix #${pr} (${merge!.slice(0, 7)}) is in beta: git merge-base exit ${code}.`)
+  hotfixesInBeta[pr] = code === 0
+}
+
+const target = prodTarget({ requested: sha, beta: beta!, betaIsOnMain: beta! === main! || (await isAncestor(root, beta!, main!)), prodHotfixes: hotfixes, hotfixesInBeta })
 if (!target.ok) refuse(target.reason)
 
-const soak = soakVerdict(await readReleaseLog(), sha, new Date(), soakOptions)
+const soak = soakVerdict(records, sha, new Date(), soakOptions)
 if (!soak.ok) refuse(soak.reason)
 console.log(`deploying ${sha.slice(0, 7)}: on beta without interruption for ${(Math.floor(soak.hours! * 100) / 100).toFixed(2)} h (asked: ${soakOptions.minHours} h)${soakOptions.hotfix ? `, hotfix: ${soakOptions.hotfix}` : ''}`)
 if (main! !== sha) console.log(`note: origin/main is ahead at ${main!.slice(0, 7)}. Those commits are NOT in this release.`)

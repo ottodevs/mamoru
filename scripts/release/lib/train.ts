@@ -155,6 +155,25 @@ export function prodSha(records: readonly ReleaseRecord[]): string | undefined {
   return undefined
 }
 
+/**
+ * The hotfixes production carries (otto/mamoru#533): a hotfix is built on what production ran, so a second one stacks on
+ * the first. Newest first, the good production records back to the last release that was not a hotfix (rolled-back and
+ * failed ones skipped, as prodSha does); every `hotfixPr` among them is in production now.
+ */
+export function prodHotfixes(records: readonly ReleaseRecord[]): number[] {
+  const prod = records.filter((r) => r.env === 'prod').sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+  const rolledBack = new Set<string>()
+  const out: number[] = []
+  for (const r of prod) {
+    if (r.rolledBack) rolledBack.add(r.sha)
+    else if (r.smokeOk && !rolledBack.has(r.sha)) {
+      if (r.hotfixPr === undefined) break
+      if (!out.includes(r.hotfixPr)) out.push(r.hotfixPr)
+    }
+  }
+  return out
+}
+
 /** Files a release reaches users through: the app, the packages it bundles, D1, the lockfile (the root package.json
  * holds scripts; a dependency change shows in bun.lock). */
 export const APP_PATHS = /^(apps\/mamoru-app\/|packages\/|migrations\/|bun\.lock$)/
