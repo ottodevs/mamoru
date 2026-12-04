@@ -63,8 +63,8 @@ export async function reportRoute(c: Context<AppEnv>) {
   let from = c.req.query('from')
   let to = c.req.query('to')
   // A preset range ends on the page's today: a clock a little ahead of the Worker's (past UTC midnight) asks for
-  // tomorrow; it is cut to today rather than refused. A custom range is taken as typed.
-  if ((presetQ === 'last' || presetQ === 'start') && validDay(from) && validDay(to) && to > today && daysBetween(today, to) <= 2) {
+  // tomorrow (one day ahead, `daysBetween` counts both ends); it is cut to today rather than refused. A custom range is taken as typed.
+  if ((presetQ === 'last' || presetQ === 'start') && validDay(from) && validDay(to) && from <= to && to > today && daysBetween(today, to) === 2) {
     to = today
     if (from > to) from = to
   }
