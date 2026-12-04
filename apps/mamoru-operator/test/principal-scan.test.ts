@@ -4,7 +4,7 @@ import { address, baseRegistry } from '@mamoru/registry'
 import { livePool } from '../src/chain.ts'
 import type { StoredOp } from '../src/state.ts'
 import type { Snapshot } from '../src/snapshot.ts'
-import { PrincipalScanLoop, principalWire, SCAN_WINDOW_BLOCKS, SCAN_WINDOW_MIN_BLOCKS, scanFrom, scanStart, scanStep, TOKEN_IDS_PER_READ, type PrincipalScan, type RawLog, type ScanDeps } from '../src/principal-scan.ts'
+import { PrincipalScanLoop, principalWire, SCAN_READS_PER_RUN, scanFrom, scanStart, scanStep, TOKEN_IDS_PER_READ, type PrincipalScan, type RawLog, type ScanDeps } from '../src/principal-scan.ts'
 import { withReceipts } from '../src/yield-receipts.ts'
 
 // otto/mamoru#519: the principal of positions whose op predates the recording, from the chain's own history. A fixture
@@ -38,12 +38,30 @@ mint(100, tx(2), 9n, OTHER, 5n, 5n)
 decrease(200, tx(3), 7n, 1100n, 1900n)
 mint(200, tx(3), 8n, SAFE, 1050n, 1950n)
 decrease(300, tx(4), 8n, 1060n, 1940n)
+// The Safe paid tokens in its own mints (USDC to the pool): that is what makes a mint its own, not an airdrop.
+const USDC = address('USDC', baseRegistry)
+const erc20 = parseAbi(['event Transfer(address indexed from, address indexed to, uint256 value)'])
+const pay = (block: number, t: Hex) => chain.push({ block, tx: t, idx: chain.length, address: USDC, topics: encodeEventTopics({ abi: erc20, eventName: 'Transfer', args: { from: SAFE, to: POOL } }) as Hex[], data: encodeAbiParameters([{ type: 'uint256' }], [1n]) })
+pay(100, tx(1))
+pay(200, tx(3))
+/** Position NFTs anyone minted to the Safe (it paid nothing), each with its liquidity: `n` of them at block 150. */
+function airdrops(n: number): Ev[] {
+  const out: Ev[] = []
+  for (let i = 0; i < n; i++) {
+    const t = pad(toHex(10_000 + i), { size: 32 })
+    const id = BigInt(50_000 + i)
+    out.push({ block: 150, tx: t, idx: 1000 + 2 * i, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'Transfer', args: { from: zeroAddress, to: SAFE, tokenId: id } }) as Hex[], data: '0x' })
+    out.push({ block: 150, tx: t, idx: 1001 + 2 * i, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'IncreaseLiquidity', args: { tokenId: id } }) as Hex[], data: amounts(1n, 1n) })
+  }
+  return out
+}
 
 const asRaw = (e: Ev): RawLog => ({ address: e.address, topics: e.topics, data: e.data, blockNumber: toHex(e.block), transactionHash: e.tx, logIndex: toHex(e.idx) })
 const asLog = (e: Ev): Log => ({ address: e.address, topics: e.topics as [Hex, ...Hex[]], data: e.data, logIndex: e.idx, blockNumber: BigInt(e.block), blockHash: '0x01', transactionHash: e.tx, transactionIndex: 0, removed: false }) as Log
 const matches = (want: Hex | Hex[] | null | undefined, got: Hex | undefined) => want === null || want === undefined || (Array.isArray(want) ? want.some((w) => w.toLowerCase() === got?.toLowerCase()) : want.toLowerCase() === got?.toLowerCase())
 
-function deps(head = 1_000, opts: { failLogs?: number } = {}) {
+function deps(head = 1_000, opts: { failLogs?: number; extra?: Ev[] } = {}) {
+  const all = [...chain, ...(opts.extra ?? [])]
   const calls = { logs: 0, receipts: 0, blocks: 0, finalized: 0, idsPerRead: [] as number[] }
   let fail = opts.failLogs ?? 0
   const d: ScanDeps = {
@@ -51,9 +69,10 @@ function deps(head = 1_000, opts: { failLogs?: number } = {}) {
       calls.logs++
       if (Array.isArray(f.topics[1])) calls.idsPerRead.push(f.topics[1].length)
       if (fail-- > 0) throw new Error('rate')
-      return chain.filter((e) => e.address.toLowerCase() === f.address.toLowerCase() && e.block >= Number(from) && e.block <= Number(to) && f.topics.every((w, i) => matches(w, e.topics[i]))).map(asRaw)
+      const addrs = (Array.isArray(f.address) ? f.address : [f.address]).map((a) => a.toLowerCase())
+      return all.filter((e) => addrs.includes(e.address.toLowerCase()) && e.block >= Number(from) && e.block <= Number(to) && f.topics.every((w, i) => matches(w, e.topics[i]))).map(asRaw)
     },
-    receipt: async (h) => (calls.receipts++, { logs: chain.filter((e) => e.tx === h).map(asLog), blockNumber: BigInt(chain.find((e) => e.tx === h)!.block) }),
+    receipt: async (h) => (calls.receipts++, { logs: all.filter((e) => e.tx === h).map(asLog), blockNumber: BigInt(all.find((e) => e.tx === h)!.block) }),
     blockTime: async (b) => (calls.blocks++, 1_790_000_000n + b),
     finalized: async () => (calls.finalized++, BigInt(head)),
   }
@@ -80,24 +99,49 @@ describe('principal scan (otto/mamoru#519)', () => {
     expect(s.through).toBe('250')
   })
 
-  test('review #538 P0: never livelocks on a busy window: a tiny budget keeps what it learnt, shrinks, and finishes', async () => {
-    const { d } = deps()
+  test('review #538 P0: never livelocks: with a budget of 1 read a run, every read is kept and the window finishes', async () => {
+    const { d, calls } = deps()
     let s = fresh()
-    for (let i = 0; i < 20 && !s.caught; i++) s = await scanStep(s, SAFE, baseRegistry, d, { left: 4 })
+    let runs = 0
+    for (; runs < 40 && !s.caught; runs++) s = await scanStep(s, SAFE, baseRegistry, d, { left: 1 })
     expect(s.caught).toBe(true)
     expect(summary(s)).toEqual(ALL)
-    expect(s.times).toBeUndefined()
+    expect(s.window).toBeUndefined()
+    // Each read made once: head, mints, payments, one id chunk, two mint receipts, three block times.
+    expect(calls.finalized + calls.logs + calls.receipts + calls.blocks).toBe(runs)
   })
 
-  test('out of budget: the cursor stays, pools learnt are kept, the window shrinks', async () => {
+  test('out of budget: the cursor stays and everything read so far is kept on the window', async () => {
     const { d } = deps()
     const s = await scanStep(fresh(), SAFE, baseRegistry, d, { left: 4 })
     expect(s.through).toBeNull()
-    expect(s.tokens['7']!.pool).toBe(POOL_NAME)
-    expect(BigInt(s.window)).toBe(SCAN_WINDOW_BLOCKS / 4n)
-    let w = s
-    for (let i = 0; i < 10; i++) w = await scanStep(w, SAFE, baseRegistry, d, { left: 0 })
-    expect(BigInt(w.window)).toBe(SCAN_WINDOW_MIN_BLOCKS)
+    expect(s.window).toMatchObject({ to: '1000', chunk: 1 })
+    expect(s.window!.mints!.length).toBe(2)
+  })
+
+  test('hold() is checked before every read: it stops the run, keeping what was read', async () => {
+    const { d, calls } = deps()
+    let reads = 0
+    const s = await scanStep(fresh(), SAFE, baseRegistry, d, { left: 50, hold: () => reads++ >= 2 })
+    expect(calls.finalized + calls.logs).toBe(2)
+    expect(s.window!.mints).toBeDefined()
+    expect(s.window!.paid).toBeUndefined()
+  })
+
+  test('security review #538: 500 airdropped position NFTs: bounded reads per run, never in the tokens, never hold complete back', async () => {
+    const { d, calls } = deps(1_000, { extra: airdrops(500) })
+    let s = fresh()
+    const perRun: number[] = []
+    for (let i = 0; i < 20 && !s.caught; i++) {
+      const before = calls.finalized + calls.logs + calls.receipts + calls.blocks
+      s = await scanStep(s, SAFE, baseRegistry, d, { left: SCAN_READS_PER_RUN })
+      perRun.push(calls.finalized + calls.logs + calls.receipts + calls.blocks - before)
+    }
+    expect(Math.max(...perRun)).toBeLessThanOrEqual(SCAN_READS_PER_RUN)
+    expect(Object.keys(s.tokens).sort()).toEqual(['7', '8'])
+    expect(calls.receipts).toBe(2)
+    expect(summary(s)).toEqual(ALL)
+    expect(principalWire(s, [])!.complete).toBe(true)
   })
 
   test('review #538 P1: nothing finalized yet past the start: not caught, nothing marked', async () => {
@@ -124,7 +168,8 @@ describe('principal scan (otto/mamoru#519)', () => {
     const { d, calls } = deps()
     const many = fresh()
     for (let i = 1000; i < 1000 + 2 * TOKEN_IDS_PER_READ + 5; i++) many.tokens[String(i)] = { pool: POOL_NAME, mintTx: '0x00' }
-    await scanStep(many, SAFE, baseRegistry, d, { left: 30 })
+    let m = many
+    for (let i = 0; i < 5 && !m.caught; i++) m = await scanStep(m, SAFE, baseRegistry, d, { left: 30 })
     expect(Math.max(...calls.idsPerRead)).toBeLessThanOrEqual(TOKEN_IDS_PER_READ)
     expect(calls.idsPerRead.length).toBe(3)
   })
