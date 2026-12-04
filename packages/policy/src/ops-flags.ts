@@ -180,6 +180,15 @@ export const OPS_FLAGS = {
     description: 'Production sign-in links to beta; beta passkeys are named "Mamoru beta 0x…"; the top bar shows the account and its environment (otto/mamoru#531). Scope by environment: beta, prod or * (both).',
   },
   /**
+   * otto/mamoru#545, default off, app only (the operator ignores it): the nav's LOG OUT becomes SETTINGS, a card with Log
+   * out, Lock (the app hides the account on this device until the account's passkey signs in again), Language, Theme and
+   * Version. Off, the nav keeps LOG OUT exactly as before. Scopable to accounts (key or Safe address).
+   */
+  settings_menu: {
+    label: 'Settings menu (Log out, Lock, Language, Theme, Version)',
+    description: 'The nav shows SETTINGS in place of LOG OUT: Log out, Lock with passkey unlock, Language, Theme and Version in one card (otto/mamoru#545). Scopable to accounts.',
+  },
+  /**
    * otto/mamoru#502, default off: on the operator, the engine of an account in scope reviews on events. Each period it
    * reads only the current tick of its pools, from one slot0 Multicall3 shared by every engine of the chain; the full
    * review (its own trusted observation, then decide and act) runs only when the chain tail saw a log naming the Safe,

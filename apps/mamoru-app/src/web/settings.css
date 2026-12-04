@@ -1,0 +1,25 @@
+/* otto/mamoru#545: SETTINGS in the top bar and its card. The button is LOG OUT's (.log-out); the card is REPORT's floating
+   card (.tr-card, .tr-ph, .rep-lbl, .rep-opts), anchored under the button at the bar's right end. Only what differs is here. */
+.set-wrap { position: relative; display: inline-flex; }
+.nav-settings[aria-expanded='true'] { color: var(--color-emerald); }
+.nav-account + .set-wrap .nav-settings { white-space: nowrap; }
+
+.tr-card.set-card { left: auto; right: 0; top: calc(100% + 12px); transform: none; width: 340px; z-index: 40; padding: 20px 22px 16px; text-align: left; letter-spacing: normal; text-transform: none; cursor: default; }
+.set-card::before { content: ''; position: absolute; top: -7px; right: 28px; width: 12px; height: 12px; background: #f6f3ec; border-left: 1px solid #c9c1af; border-top: 1px solid #c9c1af; transform: rotate(45deg); }
+.set-sec .rep-lbl { margin: 16px 0 8px; }
+.set-card .rep-opts button.on { cursor: default; }
+.set-card .rep-opts button:focus-visible, .set-card .tr-x:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
+.set-note { margin: 8px 0 0; font-size: 11.5px; line-height: 1.45; color: var(--color-muted); }
+.set-value { margin: 0; font-size: 13px; color: var(--color-ink); font-variant-numeric: tabular-nums; }
+.set-acts { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 18px; padding-top: 6px; border-top: 1px solid var(--color-wash); }
+.set-acts .log-out { font-size: .75rem; }
+
+/* The locked screen: the mark, and the sign-in card's look with nothing of the account. */
+.lock-page .top-nav { margin-bottom: 0; }
+.lock-card { max-width: 36rem; margin: 12vh auto 0; }
+
+@media (max-width: 640px) {
+  .tr-card.set-card { right: -4px; width: min(340px, calc(100vw - 2rem)); }
+  .set-card::before { right: 22px; }
+  .lock-card { margin-top: 6vh; }
+}

@@ -1,0 +1,256 @@
+// otto/mamoru#545, behind the /ops flag settings_menu: SETTINGS in the top bar, where LOG OUT was, on every width. On a
+// phone the bottom bar holds the four sections (navigation) and the top bar's right end holds what acts on the account,
+// as LOG OUT did; Settings stays there, so it is in the same place on every width and the bottom bar keeps four tabs.
+// It opens a card anchored under the button, in the floating-card look of REPORT and the breakdown (.tr-card).
+import type { AppConfig, SessionView } from '@mamoru/domain'
+import { useNavigate } from '@tanstack/react-router'
+import { useQueryClient } from '@tanstack/react-query'
+import { useEffect, useId, useRef, useState, type ComponentType } from 'react'
+import { useApi } from '../api/client.ts'
+import { queryKeys, useSignInChallenge } from '../api/queries.ts'
+import { clearLock, lockAccount, unlockOutcome } from '../lib/lock.ts'
+import { storedCredential } from '../lib/passkey-sign.ts'
+import { buildInfo, LANGUAGES, setPreference, THEMES, usePreferences } from '../lib/preferences.ts'
+import { challengeUsable, signInProblem, signInWithPasskey, type SignInProblem } from '../lib/signin.ts'
+import { afterSignOut, logOutCopy, useLogOut } from '../lib/use-log-out.ts'
+import { showToast } from './toast.tsx'
+import { Brand } from './ui.tsx'
+import '../settings.css'
+
+export const settingsCopy = {
+  button: 'Settings',
+  title: 'Settings',
+  close: 'Close',
+  language: 'Language',
+  theme: 'Theme',
+  themeNote: 'Dark is not available yet.',
+  version: 'Version',
+  lock: 'Lock',
+  lockHint: 'Hide your account on this device until your passkey opens it.',
+  lockFailed: 'Could not lock: this browser blocks site storage.',
+  logOut: logOutCopy.logOut,
+  // The locked screen.
+  lockedStep: 'Locked',
+  lockedTitle: 'Mamoru is locked',
+  lockedBody: 'Your account is hidden on this device. Use its passkey to open it again. No money moves.',
+  unlock: 'Unlock with passkey',
+  unlocking: 'Waiting for passkey',
+  otherAccount: 'That passkey opens a different account, so you were signed out. Sign in with the passkey of the account you want.',
+}
+
+const GearIcon = () => (
+  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
+    <circle cx="8" cy="8" r="2.2" />
+    <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4" />
+  </svg>
+)
+
+const LockIcon = () => (
+  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+    <rect x="3" y="7" width="10" height="7" />
+    <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />
+  </svg>
+)
+
+export const LogOutIcon = () => (
+  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+    <path d="M6 2.5H3v11h3M10.5 5 13.5 8l-3 3M13.5 8H6" />
+  </svg>
+)
+
+/** One choice among the options that exist, in REPORT's option look. A single option shows as chosen, not as a control. */
+function Options<T extends string>({ labelId, options, value, onPick, testid }: { labelId: string; options: readonly { id: T; label: string }[]; value: T; onPick: (v: T) => void; testid: string }) {
+  return (
+    <div className="rep-opts" role="radiogroup" aria-labelledby={labelId}>
+      {options.map((o) => (
+        <button key={o.id} type="button" role="radio" aria-checked={value === o.id} className={value === o.id ? 'on' : undefined} onClick={() => onPick(o.id)} data-testid={`${testid}-${o.id}`}>
+          {o.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+function LanguageSetting({ labelId }: { labelId: string }) {
+  const prefs = usePreferences()
+  return <Options labelId={labelId} options={LANGUAGES.map((l) => ({ id: l.code, label: l.label }))} value={prefs.language} onPick={(v) => setPreference('language', v)} testid="settings-language" />
+}
+
+function ThemeSetting({ labelId }: { labelId: string }) {
+  const prefs = usePreferences()
+  return (
+    <>
+      <Options labelId={labelId} options={THEMES} value={prefs.theme} onPick={(v) => setPreference('theme', v)} testid="settings-theme" />
+      {THEMES.length === 1 ? <p className="set-note">{settingsCopy.themeNote}</p> : null}
+    </>
+  )
+}
+
+function VersionSetting() {
+  const b = buildInfo()
+  return (
+    <p className="set-value" data-testid="settings-version">
+      {b.commit} · {b.env}
+    </p>
+  )
+}
+
+/**
+ * The card's settings, in order. A new user setting is one entry here: its label and the control that reads and writes
+ * it. Account actions (Lock, Log out) close the card below these.
+ */
+export type SettingsSection = { id: string; label: string; Control: ComponentType<{ labelId: string }> }
+export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
+  { id: 'language', label: settingsCopy.language, Control: LanguageSetting },
+  { id: 'theme', label: settingsCopy.theme, Control: ThemeSetting },
+  { id: 'version', label: settingsCopy.version, Control: VersionSetting },
+]
+
+/** Locks this device for the account: the lock first, then every cached read of the account goes (the session stays). */
+function useLockNow(accountKey: string, done: () => void) {
+  const qc = useQueryClient()
+  return () => {
+    if (!lockAccount(accountKey)) return showToast({ text: settingsCopy.lockFailed })
+    done()
+    qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.session[0] && q.queryKey[0] !== queryKeys.config[0] })
+  }
+}
+
+export function SettingsCard({ id, accountKey, canLock, onClose }: { id: string; accountKey: string; canLock: boolean; onClose: () => void }) {
+  const out = useLogOut()
+  const lock = useLockNow(accountKey, onClose)
+  const first = useRef<HTMLButtonElement>(null)
+  useEffect(() => first.current?.focus(), [])
+  return (
+    <div className="tr-card set-card" id={id} role="dialog" aria-label={settingsCopy.title} data-testid="settings-card">
+      <div className="tr-ph">
+        <span>{settingsCopy.title}</span>
+        <button ref={first} type="button" className="tr-x" aria-label={settingsCopy.close} onClick={onClose}>
+          ×
+        </button>
+      </div>
+      {SETTINGS_SECTIONS.map(({ id: sid, label, Control }) => (
+        <section key={sid} className="set-sec" data-testid={`settings-${sid}-section`}>
+          <p className="rep-lbl" id={`${id}-${sid}`}>
+            {label}
+          </p>
+          <Control labelId={`${id}-${sid}`} />
+        </section>
+      ))}
+      <div className="set-acts">
+        {canLock ? (
+          <button type="button" className="log-out" onClick={lock} title={settingsCopy.lockHint} data-testid="settings-lock">
+            <LockIcon />
+            {settingsCopy.lock}
+          </button>
+        ) : null}
+        <button type="button" className="log-out" onClick={() => out.mutate()} disabled={out.isPending} aria-busy={out.isPending || undefined} data-testid="log-out">
+          <LogOutIcon />
+          {settingsCopy.logOut}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+/** SETTINGS in the top bar and, open, its card. */
+export function SettingsMenu({ accountKey, canLock }: { accountKey: string; canLock: boolean }) {
+  const [open, setOpen] = useState(false)
+  const wrap = useRef<HTMLSpanElement>(null)
+  const id = useId()
+  useEffect(() => {
+    if (!open) return
+    const outside = (e: MouseEvent) => {
+      if (wrap.current && !wrap.current.contains(e.target as Node)) setOpen(false)
+    }
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', outside)
+    document.addEventListener('keydown', esc)
+    return () => {
+      document.removeEventListener('mousedown', outside)
+      document.removeEventListener('keydown', esc)
+    }
+  }, [open])
+  return (
+    <span className="set-wrap" ref={wrap}>
+      <button type="button" className="log-out nav-settings" aria-expanded={open} aria-controls={id} aria-haspopup="dialog" onClick={() => setOpen((o) => !o)} data-testid="settings-button">
+        <GearIcon />
+        {settingsCopy.button}
+      </button>
+      {open ? <SettingsCard id={id} accountKey={accountKey} canLock={canLock} onClose={() => setOpen(false)} /> : null}
+    </span>
+  )
+}
+
+/** The locked screen as it paints for a given state: nothing of the account, the unlock and Log out. */
+export function LockedCard({ busy, problem, onUnlock, onLogOut, loggingOut }: { busy: boolean; problem: SignInProblem | null; onUnlock: () => void; onLogOut: () => void; loggingOut: boolean }) {
+  return (
+    <main className="page lock-page" data-testid="locked">
+      <title>Mamoru · Locked</title>
+      <header className="top-nav">
+        <Brand site="https://mamoru.lol" />
+      </header>
+      <section className="ob-card lock-card" aria-live="polite">
+        <p className="ob-step">{settingsCopy.lockedStep}</p>
+        <h1 className="ob-title">{settingsCopy.lockedTitle}</h1>
+        <p className="ob-body">{settingsCopy.lockedBody}</p>
+        {problem ? (
+          <p className="err mt-3" role="alert" data-testid={`unlock-${problem.kind}`}>
+            {problem.message}
+          </p>
+        ) : null}
+        <div className="mt-[1.6rem] flex flex-wrap items-center justify-between gap-3">
+          <button type="button" className="log-out" onClick={onLogOut} disabled={loggingOut || busy} aria-busy={loggingOut || undefined} data-testid="locked-log-out">
+            <LogOutIcon />
+            {settingsCopy.logOut}
+          </button>
+          <button type="button" className="ob-btn solid ml-auto" onClick={onUnlock} disabled={busy || loggingOut} data-testid="unlock">
+            {busy ? settingsCopy.unlocking : settingsCopy.unlock}
+          </button>
+        </div>
+      </section>
+    </main>
+  )
+}
+
+/**
+ * The locked screen (RootLayout paints it in place of every route while the lock holds). Unlock is the returning-owner
+ * sign-in (lib/signin.ts): the account's passkey signs a server challenge and the API checks it. The prompt asks for the
+ * passkey this browser used for the account when it knows it. Only a sign-in to the locked account unlocks; a passkey of
+ * another account signs this device out (lib/lock.ts unlockOutcome).
+ */
+export function LockScreen({ accountKey }: { accountKey: string }) {
+  const api = useApi()
+  const qc = useQueryClient()
+  const navigate = useNavigate()
+  const out = useLogOut()
+  const ready = useSignInChallenge(true)
+  const [busy, setBusy] = useState(false)
+  const [problem, setProblem] = useState<SignInProblem | null>(null)
+  const unlock = async () => {
+    setProblem(null)
+    setBusy(true)
+    try {
+      const challenge = challengeUsable(ready.data) ? ready.data : await api.signInChallenge()
+      const known = storedCredential(accountKey)
+      const session: SessionView = await signInWithPasskey(api, challenge, known ? [known] : [], () => qc.getQueryData<AppConfig>(queryKeys.config)?.envHint === 'beta')
+      if (unlockOutcome(accountKey, session.accountKey) === 'unlocked') {
+        clearLock()
+        void qc.invalidateQueries({ queryKey: queryKeys.session })
+        return
+      }
+      // Another account's passkey: its sign-in replaced this device's session. Sign out, show nothing of either.
+      await api.signOut().catch(() => undefined)
+      await afterSignOut(qc, () => navigate({ to: '/', search: { signin: true }, replace: true }))
+      showToast({ text: settingsCopy.otherAccount })
+    } catch (e) {
+      setProblem(signInProblem(e))
+      void ready.refetch()
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <LockedCard busy={busy} problem={problem} onUnlock={() => void unlock()} onLogOut={() => out.mutate()} loggingOut={out.isPending} />
+}

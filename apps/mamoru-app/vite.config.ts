@@ -1,6 +1,7 @@
 import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Plugin } from 'vite'
@@ -29,6 +30,16 @@ const replay = (): Plugin => ({
   },
 })
 
+// otto/mamoru#545: the commit this build is made from, shown in Settings → Version. The release scripts build inside a git
+// worktree of the sha they deploy (scripts/release/lib/snapshot.ts), so this is that sha. `dev` when git cannot answer.
+function buildCommit(): string {
+  try {
+    return execFileSync('git', ['rev-parse', '--short=7', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || 'dev'
+  } catch {
+    return 'dev'
+  }
+}
+
 // The SPA talks only to /api on its own origin. In dev that is `wrangler dev` on 8787,
 // or the origin in MAMORU_API_ORIGIN (e.g. https://app.mamoru.lol) to try the SPA against a deployed API.
 const API_ORIGIN = process.env.MAMORU_API_ORIGIN ?? 'http://localhost:8787'
@@ -39,6 +50,7 @@ export default defineConfig(({ command, mode }) => {
     throw new Error('VITE_FIXTURES=1 is dev only. Fixtures never ship in the production build.')
   }
   return {
+    define: { 'import.meta.env.VITE_APP_COMMIT': JSON.stringify(buildCommit()) },
     plugins: [react(), tailwindcss(), ...(command === 'serve' && env.VITE_FIXTURES === '1' ? [replay()] : [])],
     build: { outDir: 'dist', emptyOutDir: true, sourcemap: false },
     server: {
