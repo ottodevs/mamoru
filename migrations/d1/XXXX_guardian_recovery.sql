@@ -43,5 +43,6 @@ CREATE TABLE IF NOT EXISTS guardian_recoveries (
   execute_after INTEGER NOT NULL,      -- unix seconds, from the module
   tx_hash TEXT,
   requested_at TEXT NOT NULL,
+  unblocked_at TEXT,                   -- ops lifted the block this request (finished, never bound) puts on the next recovery
   PRIMARY KEY (account_key, chain_id, execute_after)
 );

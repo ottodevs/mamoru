@@ -76,6 +76,9 @@ export async function advanceRecoveredSignCount(db: Db, nonce: string, count: nu
   return r !== null
 }
 
+/** How long a finished recovery whose passkey never signed in blocks the next one, from when it could be finalized. */
+export const UNBOUND_BLOCK_S = 7 * 86_400
+
 /**
  * A finished recovery whose passkey has not signed in yet: a request of this account that started on chain, whose passkey
  * never bound, and whose proxy the home Safe holds as an owner now. While there is one, no new recovery starts (its holder, the real owner, signs in and
@@ -83,11 +86,14 @@ export async function advanceRecoveredSignCount(db: Db, nonce: string, count: nu
  */
 export async function unboundFinishedRecovery(c: Context<AppEnv>, row: AccountRow): Promise<boolean | 'unknown'> {
   const db = c.env.DB
-  // Candidates: requests that started on chain (guardian_recoveries) whose passkey never bound.
+  // Candidates: requests that started on chain (guardian_recoveries) whose passkey never bound, not lifted by ops, and
+  // whose finalize became possible less than UNBOUND_BLOCK_S ago: a passkey lost before it ever signed in must not lock
+  // the account for good (the next recovery still waits 7 days, which that passkey can cancel if it still exists).
+  const cutoff = Math.floor(c.var.now().getTime() / 1000) - UNBOUND_BLOCK_S
   const rows = (
     await db
-      .prepare('SELECT g.new_owner FROM guardian_recoveries g WHERE g.account_key = ? AND NOT EXISTS (SELECT 1 FROM guardian_recovery_challenges c WHERE c.credential_id = g.credential_id AND c.bound_at IS NOT NULL)')
-      .bind(row.account_key)
+      .prepare('SELECT g.new_owner FROM guardian_recoveries g WHERE g.account_key = ? AND g.unblocked_at IS NULL AND g.execute_after > ? AND NOT EXISTS (SELECT 1 FROM guardian_recovery_challenges c WHERE c.credential_id = g.credential_id AND c.bound_at IS NOT NULL)')
+      .bind(row.account_key, cutoff)
       .all<{ new_owner: string }>()
   ).results
   if (!rows.length) return false
@@ -132,12 +138,14 @@ export async function credentialFree(db: Db, accountKey: string, credentialId: s
  * when another request took it in between (the index refuses).
  */
 export async function nameNewPasskey(db: Db, accountKey: string, nonce: string, p: { guardian: string; newOwner: string; credentialId: string; x: string; y: string; prepareId: string }): Promise<boolean> {
-  await db.prepare('UPDATE guardian_recovery_challenges SET new_owner = NULL WHERE account_key = ? AND credential_id = ? AND nonce != ? AND bound_at IS NULL').bind(accountKey, p.credentialId, nonce).run()
+  // One batch, one transaction: if the second refuses (the unique index), the first did not happen either.
   try {
-    await db
-      .prepare('UPDATE guardian_recovery_challenges SET guardian = ?, new_owner = ?, credential_id = ?, passkey_x = ?, passkey_y = ?, prepare_id = ? WHERE nonce = ?')
-      .bind(p.guardian, p.newOwner, p.credentialId, p.x, p.y, p.prepareId, nonce)
-      .run()
+    await db.batch([
+      db.prepare('UPDATE guardian_recovery_challenges SET new_owner = NULL WHERE account_key = ? AND credential_id = ? AND nonce != ? AND bound_at IS NULL').bind(accountKey, p.credentialId, nonce),
+      db
+        .prepare('UPDATE guardian_recovery_challenges SET guardian = ?, new_owner = ?, credential_id = ?, passkey_x = ?, passkey_y = ?, prepare_id = ? WHERE nonce = ?')
+        .bind(p.guardian, p.newOwner, p.credentialId, p.x, p.y, p.prepareId, nonce),
+    ])
     return true
   } catch {
     return false

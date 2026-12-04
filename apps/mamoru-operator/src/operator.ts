@@ -2436,25 +2436,41 @@ export class Operator {
     const acc = this.store.state.accounts[accountKey]
     if (!acc?.guardianRecovery && !acc?.guardianRecoveryDone) throw new HttpError(404, 'NO_RECOVERY_RECORD', 'this account has no recovery record')
     if (reason.trim().length < 8) throw new HttpError(400, 'BAD_REQUEST', 'say why (at least 8 characters)')
-    if (this.ownerSetHeld.has(accountKey)) throw new HttpError(409, 'RECOVERY_BUSY', 'a recovery of this account is being relayed right now')
-    const rec = acc.guardianRecovery ?? acc.guardianRecoveryDone!
-    const r = await this.guardianRecoveryRelay().read(getAddress(rec.safe) as Address)
-    if (r.kind === 'unread') throw new HttpError(503, 'RECOVERY_READ_UNAVAILABLE', 'the Safe could not be read: nothing released')
-    if (r.kind === 'safe' && r.request) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery waits on chain: only an owner cancel ends it')
-    const released: string[] = []
-    if (acc.guardianRecovery && acc.guardianRecovery.state !== 'done') {
-      released.push(acc.guardianRecovery.state)
-      this.endRecoveryAttempt(acc)
+    // The owner-set hold for the whole release (a retry with the file takes the same hold): nothing relays meanwhile.
+    const release = this.recoveryRetryHold(accountKey)
+    if (!release) throw new HttpError(409, 'RECOVERY_BUSY', 'a recovery of this account is being relayed right now')
+    try {
+      const rec = acc.guardianRecovery ?? acc.guardianRecoveryDone!
+      const seen = { rec, state: rec.state, txHash: rec.txHash }
+      const r = await this.guardianRecoveryRelay().read(getAddress(rec.safe) as Address)
+      if (r.kind === 'unread') throw new HttpError(503, 'RECOVERY_READ_UNAVAILABLE', 'the Safe could not be read: nothing released')
+      if (r.kind === 'safe' && r.request) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery waits on chain: only an owner cancel ends it')
+      // A request still in flight may land after the release: refused while its transaction is pending, or unreadable.
+      if (rec.state === 'sending' && rec.txHash) {
+        const pending = await this.guardianRecoveryRelay().txPending(rec.txHash as Hex).catch(() => null)
+        if (pending !== false) throw new HttpError(409, 'RECOVERY_IN_FLIGHT', pending === null ? 'whether its transaction is pending could not be read: nothing released' : 'its transaction is still pending: nothing released')
+      }
+      // The record must be the one read: same object, state and transaction.
+      const now = acc.guardianRecovery ?? acc.guardianRecoveryDone
+      if (now !== seen.rec || now.state !== seen.state || now.txHash !== seen.txHash) throw new HttpError(409, 'RECOVERY_CHANGED', 'the record changed meanwhile: nothing released, look again')
+      const released: string[] = []
+      if (acc.guardianRecovery && acc.guardianRecovery.state !== 'done') {
+        released.push(acc.guardianRecovery.state)
+        this.endRecoveryAttempt(acc)
+      }
+      if (all) {
+        for (const x of [acc.guardianRecovery, acc.guardianRecoveryDone]) if (x) released.push(x.state)
+        delete acc.guardianRecovery
+        delete acc.guardianRecoveryDone
+      }
+      this.store.save()
+      logErr('[alert]', `recovery record of ${accountKey.slice(0, 8)} released by ops (${released.join(',') || 'nothing'}): ${reason.slice(0, 200)}`)
+      return { released, kept: acc.guardianRecovery?.state ?? null }
+    } finally {
+      release()
     }
-    if (all) {
-      for (const x of [acc.guardianRecovery, acc.guardianRecoveryDone]) if (x) released.push(x.state)
-      delete acc.guardianRecovery
-      delete acc.guardianRecoveryDone
-    }
-    this.store.save()
-    logErr('[alert]', `recovery record of ${accountKey.slice(0, 8)} released by ops (${released.join(',') || 'nothing'}): ${reason.slice(0, 200)}`)
-    return { released, kept: acc.guardianRecovery?.state ?? null }
   }
+
 
   /**
    * otto/mamoru#497: every minute, each recovery this operator relayed, from the chain: a request still `sending` is

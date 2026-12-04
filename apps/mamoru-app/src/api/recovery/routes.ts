@@ -12,6 +12,7 @@ import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operato
 import { allow, ipKey, RECOVERY_PER_IP } from '../auth/rate-limit.ts'
 import { site } from '../auth/routes.ts'
 import { guardianRecoveryFor } from '../ops-flags.ts'
+import { verifyOpsRequest } from '@mamoru/operator-auth'
 import { BASE } from '../sleeves.ts'
 import { credentialFree, nameNewPasskey, newPasskeyProof, readGuardians, unboundFinishedRecovery } from './binding.ts'
 
@@ -200,11 +201,12 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     // The file must be a guardian of this Safe now, read from the chain by the Worker itself (not the column, which can be
     // stale or absent): nothing about the new passkey is written for a file that cannot recover this account.
     const guardians = await readGuardians(c, row)
-    if (!guardians) return apiError(c, 503, 'The account could not be read just now. Try again in a minute.', 'OPERATOR_UNAVAILABLE')
+    if (!guardians) return apiError(c, 503, 'The account could not be read just now. Try again in a minute.', 'CHAIN_UNREADABLE')
     if (!guardians.some((g) => isAddressEqual(g, guardian))) return apiError(c, 400, 'This recovery file cannot recover this account.', 'RECOVERY_PROOF_REFUSED')
     // A finished recovery whose passkey never signed in comes first: its holder signs in (and can cancel what follows).
     const unbound = await unboundFinishedRecovery(c, row)
-    if (unbound) return apiError(c, 409, unbound === 'unknown' ? 'The account could not be read just now. Try again in a minute.' : 'This account was already recovered to a passkey that has not signed in yet. Sign in with it first.', 'RECOVERY_UNBOUND')
+    if (unbound === 'unknown') return apiError(c, 503, 'The account could not be read just now. Try again in a minute.', 'CHAIN_UNREADABLE')
+    if (unbound) return apiError(c, 409, 'This account was already recovered to a passkey that has not signed in yet. Sign in with it first.', 'RECOVERY_UNBOUND')
     // A retry for the same new passkey keeps its credential id: one key, one id.
     const otherId = await db.prepare('SELECT 1 AS x FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner = ? AND nonce != ? AND credential_id != ? LIMIT 1').bind(row.account_key, newOwner, ch.nonce, np.credentialId).first<{ x: number }>()
     if (otherId) return apiError(c, 409, 'This passkey was named with another id. Start again with the passkey you created.', 'RECOVERY_PASSKEY_REFUSED')
@@ -268,6 +270,32 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
       }
     }
     return pass(r)
+  })
+
+  /**
+   * Ops lifts the block a finished, never-bound recovery puts on the next one (its passkey was lost before it signed in).
+   * Signed with OPERATOR_SECRET over the path, the exact body and a unix time (verifyOpsRequest); body { account, reason }.
+   * Marks the account's unbound requests as lifted; nothing else changes (the next recovery still waits 7 days).
+   */
+  routes.post('/ops/unblock', async (c) => {
+    const text = await c.req.text()
+    if (text.length > 4096) return apiError(c, 413, 'Request body too large.', 'BODY_TOO_LARGE')
+    const secret = c.env.OPERATOR_SECRET
+    if (!secret || !(await verifyOpsRequest(secret, new URL(c.req.url).pathname, text, c.req.header('x-mamoru-sig'), c.req.header('x-mamoru-ts'), c.var.now().getTime()))) return apiError(c, 401, 'Not allowed.', 'AUTH_REQUIRED')
+    let body: { account?: unknown; reason?: unknown }
+    try {
+      body = JSON.parse(text) as typeof body
+    } catch {
+      return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    }
+    const safe = addressOrNull(body.account)
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
+    if (!safe || reason.length < 8) return apiError(c, 400, 'Name the account and say why.', 'BAD_REQUEST')
+    const row = await c.env.DB.prepare('SELECT * FROM accounts WHERE lower(address) = ? AND chain_id = ? AND remote_json IS NULL').bind(safe.toLowerCase(), BASE).first<AccountRow>()
+    if (!row) return apiError(c, 404, 'Account not found.')
+    const lifted = (await c.env.DB.prepare('UPDATE guardian_recoveries SET unblocked_at = ? WHERE account_key = ? AND unblocked_at IS NULL RETURNING account_key').bind(c.var.now().toISOString(), row.account_key).all<{ account_key: string }>()).results.length
+    console.warn(`guardian-recovery: ops lifted the unbound-recovery block of ${row.account_key} (${lifted} request(s)): ${reason.slice(0, 200)}`)
+    return c.json({ account: getAddress(row.address), lifted }, 200, { 'cache-control': 'no-store' })
   })
 
   return routes

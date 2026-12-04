@@ -3,7 +3,7 @@ import type { QuotaBook } from './quota.ts'
 import type { ReadCacheStats } from './read-cache.ts'
 import type { Server } from 'bun'
 import type { AccountContext } from '@mamoru/domain'
-import { verifyMetricsSignature } from '@mamoru/operator-auth'
+import { verifyMetricsSignature, verifyOpsRequest } from '@mamoru/operator-auth'
 import { logErr } from './metrics.ts'
 import { scoped } from './rpc-scope.ts'
 import type { SnapshotLoop } from './snapshot.ts'
@@ -227,14 +227,17 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
       }
     }
     if (url.pathname.startsWith('/recovery-release/')) {
-      // otto/mamoru#497: ops releases a recovery record stuck with its owner-set lock. Signed like /metrics (OPERATOR_SECRET,
-      // method POST, this path); body { reason, all? }. Never while a recovery waits on chain.
+      // otto/mamoru#497: ops releases a recovery record stuck with its owner-set lock. Signed over the path, the exact body
+      // and a unix time (verifyOpsRequest: x-mamoru-sig, x-mamoru-ts, a 60 s window); body { reason, all? }. Never while a
+      // recovery waits on chain or its transaction is in flight.
       if (req.method !== 'POST') return json(405, { error: 'method not allowed' })
-      if (!(await verifyMetricsSignature(opts.secret, 'POST', url.pathname, req.headers.get('x-mamoru-sig')))) return json(401, { error: 'unauthorized', code: 'OPERATOR_AUTH' })
+      const text = await req.text()
+      if (text.length > 4096) return json(413, { error: 'body too large' })
+      if (!(await verifyOpsRequest(opts.secret, url.pathname, text, req.headers.get('x-mamoru-sig'), req.headers.get('x-mamoru-ts')))) return json(401, { error: 'unauthorized', code: 'OPERATOR_AUTH' })
       const key = decodeURIComponent(url.pathname.slice('/recovery-release/'.length))
       let body: { reason?: unknown; all?: unknown } = {}
       try {
-        body = (await req.json()) as typeof body
+        body = JSON.parse(text) as typeof body
       } catch {
         return json(400, { error: 'bad body', code: 'BAD_REQUEST' })
       }
