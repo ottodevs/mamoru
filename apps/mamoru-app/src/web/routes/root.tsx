@@ -1,8 +1,9 @@
 import { Link, Outlet } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
-import { useSession } from '../api/queries.ts'
-import { lockGate, useLock } from '../lib/lock.ts'
+import { queryKeys, useSession } from '../api/queries.ts'
+import { useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { lockGate, onForeignLockChange, useLock, type ForeignLockChange } from '../lib/lock.ts'
 import { guardView, opsViewCopy } from '../lib/ops-view.ts'
 import { LockScreen } from '../components/settings-menu.tsx'
 import { Toast } from '../components/toast.tsx'
@@ -27,19 +28,36 @@ export function RootLayout() {
 }
 
 /**
- * otto/mamoru#545, behind the /ops flag settings_menu: while this device is locked for the signed-in account, the locked
- * screen replaces every route, so nothing of the account mounts or reads. A lock found on reload paints nothing until the
- * session answers. A lock for an account this device is not signed in to does nothing (signing in is the unlock).
+ * otto/mamoru#545: while this device holds a lock and is signed in at all, the locked screen replaces every route, so
+ * nothing of any account mounts or reads. Fail-closed (lib/lock.ts lockGate): session not read yet paints nothing; a failed
+ * read, another account or the locked one paint the locked screen. Honoured whatever the settings_menu flag says. A lock
+ * changed in another tab drops this tab's cached reads first (foreignLockChange).
  */
 function LockGate() {
   const session = useSession()
   const lock = useLock()
-  // Flag off, the lock does nothing: the app is exactly as before. The flag is read from the session itself.
-  const flagged = session.data === undefined || session.data?.settingsMenu === true
-  const gate = lock && flagged ? lockGate(lock, session.isPending ? undefined : (session.data ?? null)) : 'open'
+  const qc = useQueryClient()
+  useEffect(() => onForeignLockChange((c) => void afterForeignLockChange(qc, c)), [qc])
+  const gate = lockGate(lock, session.isPending ? undefined : session.isError && session.data === undefined ? 'error' : (session.data ?? null))
   if (gate === 'pending') return null
-  if (gate === 'locked' && lock) return <LockScreen accountKey={lock.accountKey} />
+  if (gate === 'locked' && lock) return <LockScreen lock={lock} />
   return <Outlet />
+}
+
+/**
+ * A lock set in another tab: drop this tab's account reads (the session stays). A lock dropped in another tab (an unlock,
+ * or a log out there): drop every read, the session too, and read it again, so this tab shows what the server says
+ * (signed out = the sign-in card) and never a cached account.
+ */
+export async function afterForeignLockChange(qc: QueryClient, change: ForeignLockChange): Promise<void> {
+  if (change === 'locked') {
+    qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.session[0] && q.queryKey[0] !== queryKeys.config[0] })
+    return
+  }
+  await qc.cancelQueries()
+  qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.session[0] && q.queryKey[0] !== queryKeys.config[0] })
+  // Reset, not remove: the mounted session reader goes back to "not read yet" (nothing paints) and reads again.
+  await qc.resetQueries({ queryKey: queryKeys.session })
 }
 
 /**
