@@ -45,18 +45,23 @@ export function AppShell() {
   // A deep link into the account (/positions, /history) that found no session is a returning owner: the sign-in card.
   const deep = tab === 'positions' || tab === 'history'
   if (cards && opened.current === null) opened.current = asked || known || had.current || deep ? 'signin' : 'create'
-  const signin = (choice ?? opened.current) === 'signin'
-  // The convention of every deep link without a session: "/?signin=true", the returning-owner card.
-  // otto/mamoru#520: with visitor_example the tabs are the visitor's own, so a deep link stays on its tab (the sign-in card
-  // opens over it). Off, or the config not read: the session alone decides, as before.
-  useEffect(() => {
-    if (deep && session.isSuccess && !accountKey && !visitorOn) void navigate({ to: '/', search: { signin: true }, replace: true })
-  }, [deep, session.isSuccess, accountKey, navigate, visitorOn])
+  // The convention of every deep link without a session used to be a redirect to "/?signin=true". otto/mamoru#520: the
+  // sign-in card opens over the tab the link named instead, so the URL is never lost while the config is still read.
   // otto/mamoru#520: SIGN IN from a footer page lands on "/?signin=true": the sign-in card, over the visitor's page.
   useEffect(() => {
     if (asked && visitorOn) setChoice('signin')
   }, [asked, visitorOn])
   const [closed, setClosed] = useState(false)
+  // otto/mamoru#520: the create card for a new visitor waits for the config (at most CONFIG_WAIT_MS, then the flag is off),
+  // so it does not open only to close when the visitor's page arrives. The sign-in card never waits.
+  const [waited, setWaited] = useState(false)
+  useEffect(() => {
+    if (!config.isPending) return
+    const t = setTimeout(() => setWaited(true), CONFIG_WAIT_MS)
+    return () => clearTimeout(t)
+  }, [config.isPending])
+  // The card on screen last render: a layout switch (the config arriving) keeps it, with its state.
+  const shown = useRef<AuthCard>(null)
   // otto/mamoru#201: one dashboard, no chain switch. The owner never picks a chain: each position names its own.
   // The session's account (Base) is the one on screen; the sleeve plumbing (#67) stays for the automatic split.
   const sleeve = (session.data?.sleeves ?? []).find((s) => s.accountKey === accountKey)
@@ -75,42 +80,81 @@ export function AppShell() {
     // A deep link (/positions, /history) stays where it was; "/" drops ?signin.
     if (tab === 'portfolio') void navigate({ to: '/', search: {}, replace: true })
   }
-  // otto/mamoru#520: the visitor's tabs. A card shows only when asked for (OPEN ACCOUNT, SIGN IN) or for a returning owner
-  // (the same signals as before), and "Not now" goes back to the page. An account being created keeps its card.
-  if (visitorOn && cards && !session.isError) {
-    const card = boarding && accountKey ? 'create' : closed ? null : (choice ?? (opened.current === 'signin' ? 'signin' : null))
-    const openCard = (c: 'signin' | 'create') => {
-      setExample(false)
-      setClosed(false)
-      setChoice(c)
-    }
-    const close = () => {
-      setClosed(true)
-      setChoice(null)
-      if (asked) void navigate({ to: TAB_PATH[tab], replace: true })
-    }
-    return (
-      <>
-        <VisitorView inert={card !== null} tab={tab} example={example} onExample={() => setExample(true)} onExit={() => setExample(false)} onOpen={() => openCard('create')} onSignIn={() => openCard('signin')} />
-        {card === 'signin' ? <SignIn onDone={signedIn} onCreate={() => openCard('create')} onClose={close} /> : card === 'create' ? <Onboarding onSignIn={() => openCard('signin')} onClose={close} /> : null}
-      </>
-    )
+  const openCard = (c: 'signin' | 'create') => {
+    setExample(false)
+    setClosed(false)
+    setChoice(c)
   }
-  // Stats is public: while the session is read, or without an account, it shows every account added up.
-  if (tab === 'stats') return <StatsPage />
+  const close = () => {
+    setClosed(true)
+    setChoice(null)
+    if (asked) void navigate({ to: TAB_PATH[tab], replace: true })
+  }
+  const { layout, card } = shellCard({ cards, visitor: visitorOn && !session.isError, configSettled: !config.isPending || waited, tab, choice, opened: opened.current, closed, creating: boarding && !!accountKey, shown: shown.current })
+  shown.current = card
+  const visitor = layout === 'visitor'
+  // The page changes with the layout; the card is always the second child, so the config arriving never unmounts it.
+  const page =
+    layout === 'visitor' ? (
+      <VisitorView inert={card !== null} tab={tab} example={example} onExample={() => setExample(true)} onExit={() => setExample(false)} onOpen={() => openCard('create')} onSignIn={() => openCard('signin')} />
+    ) : layout === 'stats' ? (
+      // Stats is public: while the session is read, or without an account, it shows every account added up.
+      <StatsPage />
+    ) : (
+      <main className="page">
+        <title>Mamoru</title>
+        <TopNav />
+        {session.isError ? (
+          <p className="err">
+            Mamoru did not answer.{' '}
+            <button type="button" className="underline" onClick={() => void session.refetch()}>
+              Try again
+            </button>
+          </p>
+        ) : null}
+      </main>
+    )
   return (
-    <main className="page">
-      <title>Mamoru</title>
-      <TopNav />
-      {session.isError ? (
-        <p className="err">
-          Mamoru did not answer.{' '}
-          <button type="button" className="underline" onClick={() => void session.refetch()}>
-            Try again
-          </button>
-        </p>
+    <>
+      {page}
+      {card === 'signin' ? (
+        <SignIn key="signin" onDone={signedIn} onCreate={() => (visitor ? openCard('create') : setChoice('create'))} onClose={visitor ? close : undefined} />
+      ) : card === 'create' ? (
+        <Onboarding key="create" onSignIn={() => (visitor ? openCard('signin') : setChoice('signin'))} onClose={visitor ? close : undefined} />
       ) : null}
-      {cards ? signin ? <SignIn onDone={signedIn} onCreate={() => setChoice('create')} /> : <Onboarding onSignIn={() => setChoice('signin')} /> : null}
-    </main>
+    </>
   )
+}
+
+/** How long a new visitor's create card waits for /api/config before the flag counts as off (otto/mamoru#520). */
+export const CONFIG_WAIT_MS = 1500
+
+export type AuthCard = 'signin' | 'create' | null
+
+/**
+ * otto/mamoru#520: which page and which card the signed-out shell shows. Pure, so the race between the session and the
+ * config can be tested step by step. Flag off (or config not read): the cards as before, the returning owner's sign-in card
+ * at once, a new visitor's create card once the config is read or CONFIG_WAIT_MS passed. Flag on: the visitor's tabs, a card
+ * only when asked for, for a returning owner, or when one was already on screen (`shown`), which a layout switch keeps.
+ */
+export function shellCard(i: {
+  cards: boolean
+  visitor: boolean
+  configSettled: boolean
+  tab: Tab
+  choice: AuthCard
+  opened: AuthCard
+  closed: boolean
+  /** The account was just created and its approval is under way: its card stays whatever happens. */
+  creating: boolean
+  shown: AuthCard
+}): { layout: 'visitor' | 'stats' | 'cards'; card: AuthCard } {
+  if (i.visitor && i.cards) {
+    const card = i.creating ? 'create' : i.closed ? null : (i.choice ?? i.shown ?? (i.opened === 'signin' ? 'signin' : null))
+    return { layout: 'visitor', card }
+  }
+  if (i.tab === 'stats') return { layout: 'stats', card: null }
+  if (!i.cards) return { layout: 'cards', card: null }
+  const signin = (i.choice ?? i.opened) === 'signin'
+  return { layout: 'cards', card: signin ? 'signin' : i.configSettled || i.shown === 'create' || i.creating ? 'create' : null }
 }

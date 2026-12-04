@@ -9,6 +9,7 @@ import { greeting, VisitorView } from '../../src/web/components/visitor.tsx'
 import { fixtureClient, fixtureConfig } from '../../src/web/fixtures/client.ts'
 import { fixtureStats } from '../../src/web/fixtures/stats.ts'
 import { buildRouter } from '../../src/web/router.tsx'
+import { shellCard, type AuthCard } from '../../src/web/routes/index.tsx'
 import { render } from './render.ts'
 
 // otto/mamoru#520: a visitor without an account, behind the /ops flag visitor_example (AppConfig.visitorExample).
@@ -139,9 +140,9 @@ describe('the example, only when asked for, always under its notice', () => {
 })
 
 describe('review of PR 534', () => {
-  test('config not read yet: the flag-off app, the session alone decides (create card on /, sign-in on a deep link)', async () => {
+  test('config not read yet: the flag-off app; the sign-in card at once (on the tab the link named), the create card waits', async () => {
     const root = await app('/', 'pending')
-    expect(root.html).toContain('data-testid="onboarding"')
+    expect(root.html).not.toContain('data-testid="onboarding"')
     expect(root.html).not.toContain('nav-signin')
     const deep = await app('/positions', 'pending')
     expect(deep.html).toContain('data-testid="signin"')
@@ -166,5 +167,41 @@ describe('review of PR 534', () => {
     expect(html).toMatch(/data-testid="tab-bar" inert=""/)
     const open = await app('/', on)
     expect(open.html).not.toContain('inert=""')
+  })
+})
+
+describe('review of PR 534, round 2: the session and the config race', () => {
+  type Step = Parameters<typeof shellCard>[0]
+  const at = (over: Partial<Step>): Step => ({ cards: true, visitor: false, configSettled: false, tab: 'portfolio', choice: null, opened: 'create', closed: false, creating: false, shown: null, ...over })
+  /** Runs the steps as renders do: each one sees the card the previous one showed. */
+  const run = (steps: Partial<Step>[]) => {
+    let shown: AuthCard = null
+    return steps.map((s) => {
+      const r = shellCard(at({ ...s, shown }))
+      shown = r.card
+      return r
+    })
+  }
+  test('a deep link while the config is read: the sign-in card on that tab, kept when the flag turns out on or off', () => {
+    for (const visitor of [true, false]) {
+      const [before, after] = run([{ tab: 'positions', opened: 'signin' }, { tab: 'positions', opened: 'signin', configSettled: true, visitor }])
+      expect(before).toEqual({ layout: 'cards', card: 'signin' })
+      expect(after!.card).toBe('signin')
+      expect(after!.layout).toBe(visitor ? 'visitor' : 'cards')
+    }
+  })
+  test('a new visitor: no create card while the config is read; flag on, none; flag off or the wait over, the create card', () => {
+    expect(run([{}, { configSettled: true, visitor: true }]).map((r) => r.card)).toEqual([null, null])
+    expect(run([{}, { configSettled: true }]).map((r) => r.card)).toEqual([null, 'create'])
+  })
+  test('a create card already open when the config says on stays open (same card, same place)', () => {
+    const [, open, on] = run([{}, { configSettled: true }, { configSettled: true, visitor: true }])
+    expect(open).toEqual({ layout: 'cards', card: 'create' })
+    expect(on).toEqual({ layout: 'visitor', card: 'create' })
+  })
+  test('the card is the same child in both layouts: the page first, the card second', async () => {
+    const legacy = await app('/positions', 'pending')
+    const visitor = await app('/positions', on)
+    for (const { html } of [legacy, visitor]) expect(html.indexOf('data-testid="signin"')).toBeGreaterThan(html.lastIndexOf('</main>'))
   })
 })
