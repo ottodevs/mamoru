@@ -186,9 +186,10 @@ describe('FundingTailWatch.covers', () => {
     t.told.push(log(995n, safe, ['0x01']))
     expect(w.covers(SAFE, read(990n, clock.t))).toBe(false)
     expect(w.covers(SAFE, read(995n, clock.t))).toBe(true)
-    // A tail that cannot answer for the gap (not on): not covered.
+    // A tail that watches the read's block but cannot answer for the whole gap (its cursor back below 1000): not covered.
     t.told.length = 0
-    t.on = false
+    t.cursor = 999n
+    expect(t.watching(safeSelections(SAFE, [USDC])[0]!, 990n)).toBe(true)
     expect(w.covers(SAFE, read(990n, clock.t))).toBe(false)
   })
 })
