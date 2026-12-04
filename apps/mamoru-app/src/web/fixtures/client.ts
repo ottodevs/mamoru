@@ -502,7 +502,10 @@ export const fixtureClient: ApiClient = {
       accountChainId: 8453,
       chains: param('wrongchain') || param('wrongchaineth')
         ? [{ chainId: 1, name: 'Ethereum', status: 'observed' as const, block: 21_000_000, usdc: param('wrongchain') ? liveState.ethereumUsdc : liveState.ethereumUsdc === '150000000' ? '0' : liveState.ethereumUsdc, eth: liveState.ethereumEth, observedAt: new Date().toISOString() }]
-        : [{ chainId: 1, name: 'Ethereum', status: 'not_observed' as const, observedAt: new Date().toISOString() }],
+        : depositFirst
+          ? // ?depositfirst: Ethereum read and empty, so the deposit card shows (a chain not observed keeps the dashboard).
+            [{ chainId: 1, name: 'Ethereum', status: 'observed' as const, block: 21_000_000, usdc: '0', eth: '0', observedAt: new Date().toISOString() }]
+          : [{ chainId: 1, name: 'Ethereum', status: 'not_observed' as const, observedAt: new Date().toISOString() }],
     }),
   // otto/mamoru#129: a few cents of uncollected fees, nothing collected yet (true of every live account on 15 Oct).
   // ?stalestats (otto/mamoru#518): the 30-day APR withheld now, its last published value from yesterday.

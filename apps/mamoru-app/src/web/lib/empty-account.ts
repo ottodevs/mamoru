@@ -55,3 +55,14 @@ export function emptyAccount(i: EmptyInputs): EmptyAccount {
   if (moneyTotal(f, i.price) >= DUST_USDC || BigInt(f.cbbtc) > 0n) return null
   return hadMoney(i.ops) ? 'withdrawn' : 'never'
 }
+
+/**
+ * otto/mamoru#521 (Ot, 4 Dec): Withdraw has nothing to act on, so it is not offered at all (hidden, never disabled).
+ * The same test as `emptyAccount`, without the history and the other networks: money there is not what Withdraw takes
+ * from this account, and a deposit or an operation still on its way leaves nothing to withdraw yet. Anything not known
+ * (no live read, a chain-only read, a chain or vault not read, the Monad sleeve not read) keeps Withdraw.
+ * Independent of the /ops flag deposit_first_empty: this is a fix of existing behaviour.
+ */
+export function nothingToWithdraw(i: Pick<EmptyInputs, 'f' | 'live' | 'price' | 'otherChainsUsdc'>): boolean {
+  return emptyAccount({ ...i, ops: [], elsewhere: false }) !== null
+}
