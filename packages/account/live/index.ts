@@ -425,14 +425,27 @@ export function decodeOwnerSignature(signature: Hex, registry: Registry = baseRe
  */
 export async function verifyOwnerSignature(signature: Hex, safeTxHash: Hex, key: { x: bigint; y: bigint }, registry: Registry = baseRegistry): Promise<boolean> {
   try {
-    const { authenticatorData, clientDataFields, r, s } = decodeOwnerSignature(signature, registry)
+    return await verifyWebAuthnSignature(decodeOwnerSignature(signature, registry), safeTxHash, key)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * otto/mamoru#496: the WebAuthn check alone, for any P-256 owner that verifies the way SafeWebAuthnSharedSigner and
+ * SafeWebAuthnSignerProxy do (both run WebAuthn.verifySignature over the same `abi.encode(authenticatorData,
+ * clientDataFields, r, s)`): the passkey (x, y) signed, with user verification, an assertion whose challenge is `challenge`.
+ */
+export async function verifyWebAuthnSignature(parts: { authenticatorData: Hex; clientDataFields: string; r: bigint; s: bigint }, challenge: Hex, key: { x: bigint; y: bigint }): Promise<boolean> {
+  try {
+    const { authenticatorData, clientDataFields, r, s } = parts
     const auth = hexToBytes(authenticatorData)
     // WebAuthn.sol checks `authenticatorData.length > 32` and the flag bits, nothing about the sign counter: the
     // same here (otto/mamoru#140 part2 #5), so the mirror refuses nothing the chain accepts on this account.
     if (auth.length <= 32 || !(auth[32]! & FLAG_UV)) return false
     if (r === 0n || r >= P256_N || s === 0n || s >= P256_N) return false
     // The contract rebuilds clientDataJSON around the hash it is asked about; so does this.
-    const clientDataJSON = `${CLIENT_DATA_PREFIX}${toB64url(hexToBytes(safeTxHash))}",${clientDataFields}}`
+    const clientDataJSON = `${CLIENT_DATA_PREFIX}${toB64url(hexToBytes(challenge))}",${clientDataFields}}`
     const clientHash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(clientDataJSON)))
     const message = new Uint8Array(auth.length + 32)
     message.set(auth)

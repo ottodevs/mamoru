@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono'
 import { getAddress, isAddress, isHex } from 'viem'
 import type { Hex0x, OwnerPending, OwnerResponse, SecondMethodChallenge } from '@mamoru/domain'
 import { conservadorV1 } from '@mamoru/policy'
-import { backupOwnerChallenge, BackupOwnerError, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
+import { backupOwnerChallenge, BackupOwnerError, verifyBackupProof, type KeyBackupProof } from '@mamoru/account/backup-owner'
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import { apiError } from '../errors.ts'
@@ -67,7 +67,7 @@ async function jsonBody(c: Context): Promise<Record<string, unknown> | null> {
 }
 
 const KINDS = ['recovery-file', 'wallet'] as const
-const kindOf = (v: unknown): BackupProof['kind'] | null => (KINDS.includes(v as BackupProof['kind']) ? (v as BackupProof['kind']) : null)
+const kindOf = (v: unknown): KeyBackupProof['kind'] | null => (KINDS.includes(v as KeyBackupProof['kind']) ? (v as KeyBackupProof['kind']) : null)
 
 /** The backup the request names, checksummed, or null when it is not an address or cannot be an owner. */
 function backupOf(v: unknown, row: PendingRow): { backup: Hex0x; account: ReturnType<typeof counterfactualAccount> } | null {

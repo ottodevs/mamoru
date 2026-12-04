@@ -4,6 +4,8 @@ import { privateKeyToAccount } from 'viem/accounts'
 import type { Address, OwnerSignature } from '@mamoru/domain'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { backupOwnerChallenge, isAddOwnerOnly } from '@mamoru/account/backup-owner'
+import { encodeWebAuthnSignature } from '@mamoru/account/live'
+import { passkeyOwner, passkeyProofChallenge } from '@mamoru/account/passkey-owner'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BACKUP_PREPARE_TTL_MS, BackupOwnerRefusal, BackupOwnerRelay, EXECUTION_SUCCESS_TOPIC, executed, type BackupAccount } from '../src/backup-owner.ts'
 
@@ -117,6 +119,29 @@ describe('backup owner relay, operator side (#507)', () => {
     expect(w.sent).toHaveLength(1)
     // execTransaction's selector, to the Safe
     expect(w.sent[0]!.slice(0, 10)).toBe(encodeFunctionData({ abi: safeAbi, functionName: 'execTransaction', args: [SAFE, 0n, '0x', 0, 0n, 0n, 0n, SAFE, SAFE, '0x'] }).slice(0, 10))
+  })
+
+  test('#496: a second passkey is a backup like any other: its proxy is added, the first passkey signing', async () => {
+    const w = world()
+    const owner = passkeyOwner(other.x, other.y, baseRegistry)
+    const nonce = 'nonce-0000000496'
+    const issuedAt = new Date(T0).toISOString()
+    const message = backupOwnerChallenge({ account: SAFE, backup: owner.address, nonce, issuedAt })
+    const proof = (by: SoftwarePasskey) => ({
+      kind: 'passkey',
+      address: owner.address,
+      message,
+      signature: encodeWebAuthnSignature(by.assert(passkeyProofChallenge(message))),
+      passkey: { x: `0x${other.x.toString(16).padStart(64, '0')}`, y: `0x${other.y.toString(16).padStart(64, '0')}` },
+    })
+    // Signed by the first passkey instead of the second: not a proof for this proxy.
+    expect(await refusal(w.relay.prepare(account, { backup: owner.address, nonce, issuedAt, proof: proof(passkey) }))).toBe('BACKUP_PROOF_BAD_SIGNATURE')
+    const p = await w.relay.prepare(account, { backup: owner.address, nonce, issuedAt, proof: proof(other) })
+    expect(p.expectedOwners).toEqual([owner.address, SIGNER])
+    // The second passkey cannot sign the add itself (it is not an owner yet, and this relay takes the shared signer only).
+    expect(await refusal(w.relay.submit(account, assertion(other, p.safeTxHash, p.prepareId)))).toBe('BAD_SIGNATURE')
+    const q = await w.relay.prepare(account, { backup: owner.address, nonce, issuedAt, proof: proof(other) })
+    expect(await w.relay.submit(account, assertion(passkey, q.safeTxHash, q.prepareId))).toMatchObject({ state: 'done', owners: [owner.address, SIGNER] })
   })
 
   test('a prepare id is single use: replayed after a send, refused; nothing more is sent', async () => {

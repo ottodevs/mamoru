@@ -16,7 +16,8 @@
     "./return-home": "./return-home/index.ts",
     "./stop": "./stop/index.ts",
     "./backup-owner": "./backup-owner/index.ts",
-    "./guardian": "./guardian/index.ts"
+    "./guardian": "./guardian/index.ts",
+    "./passkey-owner": "./passkey-owner/index.ts"
   },
   "dependencies": {
     "@mamoru/domain": "workspace:*",
