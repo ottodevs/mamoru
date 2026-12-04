@@ -298,8 +298,9 @@ production sha of the log, is not a commit of `main`, and its changed lines from
 pull request's commits on `main` (`git patch-id --verbatim` over `--binary -U0` diffs, `scripts/release/lib/hotfix.ts`); `deploy:prod` also
 refuses when Cloudflare runs another production version than the log. One hotfix at a time; a second one stacks on the
 first (it starts from what production runs). One that failed in production puts beta back and is not tried again (fix
-forward); one whose beta smoke test failed puts beta back, and running the command again retries it. The train never promotes a candidate that lacks any hotfix production carries (every hotfix since
-the last release that was not one), and asks a coordinator when a hotfix build fails on beta or stays there over 6 h.
+forward); one whose beta smoke test failed puts beta back and stops; running the command again retries it. The train never promotes a candidate that lacks any hotfix production carries (every hotfix since
+the last release that was not one), and asks a coordinator when a hotfix build fails on beta or stays there unshipped past its soak (6 h, or the promised soak
+plus 2 h when longer).
 
 ## What CI checks, and what it does not
 

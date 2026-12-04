@@ -311,5 +311,8 @@ describe('hotfixes (otto/mamoru#533)', () => {
     // A long soak asked on purpose is not stalled until well past it.
     const long = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(10)), rec('beta', H, hoursAgo(7), { hotfixPr: 540, soakHours: 8 })]
     expect(decide(base({ records: long })).kind).toBe('wait')
+    // The promise is the largest any beta deploy of the build asked, not the newest one's.
+    const lowered = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(10)), rec('beta', H, hoursAgo(8), { hotfixPr: 540, soakHours: 8 }), rec('beta', H, hoursAgo(7), { hotfixPr: 540, soakHours: 0.5 })]
+    expect(decide(base({ records: lowered })).kind).toBe('wait')
   })
 })

@@ -31,7 +31,7 @@
 import { deployNotesNone } from './automerge.ts'
 import { soakVerdict } from './gate.ts'
 import { closedReason, type Closed } from './queue.ts'
-import type { ReleaseRecord } from './release-log.ts'
+import { promisedSoak, type ReleaseRecord } from './release-log.ts'
 import { tierOfAll, type Tier } from './risk-tier.ts'
 
 export const SOAK_HOURS: Record<Tier, number> = { 1: 2, 3: 6 }
@@ -257,7 +257,7 @@ export function decide(input: TrainInput): Action {
     if (records.some((r) => r.env === 'prod' && r.sha === betaRec.sha && (!r.smokeOk || r.rolledBack)))
       return { kind: 'coordinator', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) failed in production and beta still runs it: ${put}.` }
     // Stalled: well past the soak it promised (at least HOTFIX_STALE_HOURS), and still not shipped.
-    const staleHours = Math.max(HOTFIX_STALE_HOURS, (betaRec.soakHours ?? 0) + 2)
+    const staleHours = Math.max(HOTFIX_STALE_HOURS, promisedSoak(records, betaRec.sha, betaRec.hotfixPr) + 2)
     if (input.now.getTime() - Date.parse(betaRec.at) > staleHours * 3_600_000 && !newest('prod', betaRec.sha))
       return { kind: 'coordinator', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) has been on beta for over ${staleHours} h without shipping: ship it or ${put}.` }
     if (newest('prod', betaRec.sha))
