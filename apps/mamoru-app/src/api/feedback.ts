@@ -76,14 +76,17 @@ async function openCase(db: Db, feedbackId: string, now: Date): Promise<number |
   }
 }
 
-/** The number a support note was given, if it has one. */
+/**
+ * The number a support note was given, if it has one: null when the table is not there yet or the note has none.
+ * Any other error throws, so a transient failure never posts a numbered note under the old title for good.
+ */
 async function caseOf(db: Db, feedbackId: string): Promise<number | null> {
   try {
     const row = await db.prepare('SELECT n FROM support_cases WHERE feedback_id = ?').bind(feedbackId).first<{ n: number }>()
     return typeof row?.n === 'number' ? row.n : null
   } catch (e) {
-    if (!NO_CASES_TABLE.test(e instanceof Error ? e.message : String(e))) console.error('feedback: could not read the case number')
-    return null
+    if (NO_CASES_TABLE.test(e instanceof Error ? e.message : String(e))) return null
+    throw e
   }
 }
 
@@ -237,6 +240,16 @@ export async function drainFeedback(db: Db, fetcher: MattermostFetch, env: Env, 
       let failuresInARow = 0
       for (const row of waiting.results) {
         if (posted >= max) return posted
+        // Looked up before the note is claimed or charged to the budget: if D1 does not answer, the note waits for the next run.
+        let caseNo: number | null = null
+        if (row.kind === 'support') {
+          try {
+            caseNo = await caseOf(db, row.id)
+          } catch {
+            console.error('feedback: could not read the case number, note waits')
+            continue
+          }
+        }
         const claim = claimOf(now)
         const mine = await db
           .prepare('UPDATE feedback SET mm_post_id = ? WHERE id = ? AND (mm_post_id IS NULL OR mm_post_id = ?) RETURNING id')
@@ -248,7 +261,6 @@ export async function drainFeedback(db: Db, fetcher: MattermostFetch, env: Env, 
           await db.prepare('UPDATE feedback SET mm_post_id = NULL WHERE id = ? AND mm_post_id = ?').bind(row.id, claim).run()
           break
         }
-        const caseNo = row.kind === 'support' ? await caseOf(db, row.id) : null
         const result = await postToMattermost(fetcher, env, { id: row.id, kind: row.kind, body: row.body, contact: row.contact, route: row.route, accountKey: row.account_key, caseNo })
         if (result.postId) {
           await db.prepare('UPDATE feedback SET mm_post_id = ?, post_next_at = NULL WHERE id = ? AND mm_post_id = ?').bind(result.postId, row.id, claim).run()
