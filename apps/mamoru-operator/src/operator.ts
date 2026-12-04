@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { concat, decodeErrorResult, decodeFunctionData, decodeFunctionResult, encodeAbiParameters, encodeFunctionData, pad, parseAbi, parseAbiItem, parseEventLogs, getAddress, isAddress, isAddressEqual, keccak256, stringToHex, toFunctionSelector, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { BASE_CHAIN_ID, chainOf, isChainId, overCap, ReasonError, type AccountContext, type AccountSavings, type Address, type MonadSellInput, type RemoteSpec, type ReturnHomeInput, type ReturnHomeStatus, type StopInput, type WhatsNew, type FundingView, type MoneyChain, type MoneyInFlight, type MoneyMap, type OpView, type OwnerSignature, type OwnerTxToSign, type PriceDivergenceLeg, type PriceDivergenceWarning, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
-import { address, baseRegistry, tokenMessengerV2Abi, entry, entryPointV07Abi, isDeployed, erc20Abi, mamoruActionPolicyV2Abi, monadRegistry, moduleRegistryAbi, nonfungiblePositionManagerAbi, registryFor, safeAbi, safe7579Abi, smartSessionAbi, type Registry, type RegistryName } from '@mamoru/registry'
+import { address, baseRegistry, uniswapV3PoolAbi, tokenMessengerV2Abi, entry, entryPointV07Abi, isDeployed, erc20Abi, mamoruActionPolicyV2Abi, monadRegistry, moduleRegistryAbi, nonfungiblePositionManagerAbi, registryFor, safeAbi, safe7579Abi, smartSessionAbi, type Registry, type RegistryName } from '@mamoru/registry'
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
 import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, readUserOpEvent, restoreHistoryCursor, senderNotEoa, type HistoryCursor, type ObserveInput, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
@@ -59,6 +59,7 @@ import type { RpcBudget } from './budget.ts'
 import { MAX_INVENTORY, POSITION_DUST_USDC, amountsForLiquidity, idleTokens, inUsdc, livePool, nativePricePool, positionUsdc, positionView, priceOf, readSafe, safeBalanceContracts, usdcPools, writeRefusal, type PoolPosition, type SafeRead } from './chain.ts'
 import { FundingCache, fundingCacheKey, isAccountKey } from './funding-cache.ts'
 import { FUNDING_TAIL_MS, FundingTailWatch, type TailWatch } from './funding-tail.ts'
+import { ReviewGate, SharedSlot0, type FullView } from './review-gate.ts'
 import { coverAfterLook, mergeMints, mintsOf, type CoverAccount, type MintRow } from './flow-cover.ts'
 import { balanceMoves, DEPOSIT_BACKFILL_SECONDS, DEPOSIT_CONFIRM_SECONDS, DEPOSIT_LOOK_BLOCKS, DEPOSIT_PAGE_BLOCKS, depositId, depositOpView, depositRange, depositsOf, mergeDeposits, readTransfersIn, type DepositRow } from './deposits.ts'
 import { exposureOf, joinReads, totalOf, type ChainExposure, type Covered, type ExposureWire, type PeerExposure, type PeerRead } from './exposure.ts'
@@ -392,6 +393,22 @@ export function restartFloorDue(ops: readonly Pick<OpView, 'opId' | 'state' | 'b
     const at = Date.parse(o.updatedAt)
     return Number.isNaN(at) || now - at < ENGINE_OP_PENDING_MS
   })
+}
+
+/** otto/mamoru#502: what a full review's observation shows the gate (review-gate.ts FullView). */
+export function fullViewOf(obs: Pick<Observation, 'block' | 'account' | 'pools' | 'positions'>, at: number): FullView {
+  const byName = new Map(obs.pools.map((p) => [p.name, p.address.toLowerCase()]))
+  return {
+    at,
+    block: obs.block.number,
+    safe: obs.account.address.toLowerCase(),
+    deployed: obs.account.deployed,
+    pools: obs.pools.map((p) => ({ address: p.address.toLowerCase(), tick: p.tick })),
+    ranges: obs.positions.flatMap((p) => {
+      const address = p.pool !== null && p.liquidity > 0n ? byName.get(p.pool) : undefined
+      return address ? [{ address, tickLower: p.tickLower, tickUpper: p.tickUpper }] : []
+    }),
+  }
 }
 
 /**
@@ -1339,6 +1356,8 @@ export class Operator {
   private readonly fundingCache = new FundingCache<SafeRead>(Date.now, FUNDING_TAIL_MS)
   /** otto/mamoru#501: the tail's watch of the Safes funding shows; a log of one drops its account's funding read. */
   private readonly tailWatch: FundingTailWatch | null
+  /** otto/mamoru#502: the event-driven review's gate (review-gate.ts); null without the chain tail (every review full). */
+  private readonly reviewGate: ReviewGate | null
   /** otto/mamoru#456: per account and Safe, when funding's read last found it without code; per account, how many times it moved. */
   private readonly noCodeAt = new Map<string, number>()
   private readonly moveGen = new Map<string, number>()
@@ -1419,6 +1438,14 @@ export class Operator {
     this.v3 = uniswapV3(cfg.registry)
     this.tailWatch = cfg.fundingTail
       ? new FundingTailWatch(cfg.fundingTail, cfg.chainId, safeBalanceContracts(cfg.registry), (key) => this.accountMoved(key))
+      : null
+    // otto/mamoru#502: one slot0 Multicall3 per review period for the pools of every engine in the `review_event_driven` scope.
+    const tailWatch = this.tailWatch
+    this.reviewGate = tailWatch
+      ? new ReviewGate({
+          slot0: new SharedSlot0((pools) => this.readTicks(pools), cfg.reviewMs),
+          watched: (safe, block, deployed, at) => tailWatch.covers(safe, { block, deployed, at }),
+        })
       : null
     const saved = cfg.guardReadsState
     const restored = saved?.load()
@@ -2749,6 +2776,8 @@ export class Operator {
       try {
         const policy = this.enginePolicyOf(acc)
         runner.engine.retune(policy, this.guardHistoryOf(policy))
+        // otto/mamoru#502: new settings are decided on at the next review, a full one.
+        this.reviewGate?.moved(key)
       } catch (e) {
         logErr(`[settings] ${key} not retuned:`, e)
       }
@@ -2872,7 +2901,7 @@ export class Operator {
    * field counts: null = everyone (and the boolean agrees); a list = only those accounts (key or Safe address);
    * malformed reached us as [] = nobody; missing (an older Worker) = nobody.
    */
-  private inScope(acc: AccountState, flag: 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean'): boolean {
+  private inScope(acc: AccountState, flag: 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven'): boolean {
     const scope = this.cfg.opsScopedFlags?.()[flag]
     if (scope === null) return this.cfg.opsFlags?.()[flag] === true
     return Array.isArray(scope) && (scope.includes(acc.accountKey.toLowerCase()) || scope.includes(String(acc.ctx.address).toLowerCase()))
@@ -3535,6 +3564,8 @@ export class Operator {
     for (const k of [...this.noCodeAt.keys()]) if (k.startsWith(`${accountKey}:`)) this.noCodeAt.delete(k)
     // Every Safe this account was read for, not only acc.ctx's: a request's context is what funding keys by.
     this.fundingCache.invalidateWhere((k) => isAccountKey(k, accountKey))
+    // otto/mamoru#502: and its next review is a full one.
+    this.reviewGate?.moved(accountKey)
   }
 
   /** Between operations: whether the engine is working through an entry, and when it looks at the account next. */
@@ -10150,6 +10181,13 @@ export class Operator {
               return
             }
           }
+          // otto/mamoru#502: in the `review_event_driven` scope, a period with no tail event, no open operation, every
+          // tick in band and a full review within the hour ends on the shared slot0 read: nothing is observed, decided or sent.
+          if (this.reviewGate && this.inScope(acc, 'review_event_driven')) {
+            const g = await this.reviewGate.check(acc.accountKey, this.reviewOpen(acc, runner))
+            if (!g.full) return
+            if (runner.stopped || !acc.active) return
+          }
           const startedAt = Date.now()
           const r = await engine.review()
           this.revokeManage(engine)
@@ -10221,6 +10259,11 @@ export class Operator {
             // operation): one that was held, failed to observe or threw is tried again on the next tick.
             runner.reviewedAt = startedAt
             runner.transientRetried = false
+            // otto/mamoru#502: what this full review saw, for the gate; and the tail asked to watch the Safe from its block.
+            if (this.reviewGate) {
+              this.reviewGate.noteFull(acc.accountKey, fullViewOf(r.observation, startedAt))
+              this.tailWatch?.watch(acc.accountKey, r.observation.account.address, r.observation.block.number)
+            }
             runner.floorAt = undefined
             // Its operation landed: the next step of the entry (the mint after the swap, the next pool) is decided now.
             if (o?.state === 'confirmed') more = true
@@ -10297,6 +10340,28 @@ export class Operator {
     if (!this.rpcOverBudget(now)) return false
     if (runner.includedAt !== undefined && now - runner.includedAt < BUDGET_RESUME_MS) return false
     return runner.reviewedAt !== undefined && now >= runner.reviewedAt && now - runner.reviewedAt < BUDGET_REVIEW_MS
+  }
+
+  /**
+   * otto/mamoru#502: the operator's reasons for a full review whatever the gate knows: an operation not settled, a
+   * follow-up or a retry due, the restart floor not passed, or a release asked from another chain (no log here says so).
+   */
+  private reviewOpen(acc: AccountState, runner: Runner): boolean {
+    const j = runner.engine.journal
+    if (j.live !== null || j.ops.some((o) => o.state === 'included')) return true
+    if ((runner.followUps ?? 0) > 0 || runner.transientRetried || runner.floorPending || runner.floorAt !== undefined) return true
+    return runner.engine.cfg.release !== undefined || !!acc.oneAuth?.remote
+  }
+
+  /** otto/mamoru#502: the tick of each pool now, in one Multicall3 of slot0 at the head; a read that failed is null. */
+  private async readTicks(pools: readonly string[]): Promise<Map<string, number | null>> {
+    const batch = new Batch(this.client, multicall3Of(this.cfg.registry))
+    const reads = pools.map((a) => batch.add(contractRead(this.client, { address: a as Address, abi: uniswapV3PoolAbi, functionName: 'slot0' })))
+    await batch.run()
+    return new Map(pools.map((a, i) => {
+      const s0 = reads[i]!.maybe()
+      return [a, s0 ? Number(s0[1]) : null]
+    }))
   }
 
   private budgetLoggedHour = -1
@@ -10394,6 +10459,7 @@ export class Operator {
     // towards gasReserveLowCount, nor hand its stale pre-stop balance to a restarted loop's first /metrics read.
     this.gasReserve.evict(key)
     this.cfg.fleetTick?.forget(key)
+    this.reviewGate?.forget(key)
     console.log(`[engine ${key}] loop stopped`)
   }
 

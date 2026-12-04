@@ -170,6 +170,17 @@ export const OPS_FLAGS = {
     label: 'Sign-in: tell production from beta',
     description: 'Production sign-in links to beta; beta passkeys are named "Mamoru beta 0x…"; the top bar shows the account and its environment (otto/mamoru#531). Scope by environment: beta, prod or * (both).',
   },
+  /**
+   * otto/mamoru#502, default off: on the operator, the engine of an account in scope reviews on events. Each period it
+   * reads only the current tick of its pools, from one slot0 Multicall3 shared by every engine of the chain; the full
+   * review (its own trusted observation, then decide and act) runs only when the chain tail saw a log naming the Safe,
+   * a pool's tick left the band of the last full review, an operation is open, or the last full review is 1 h old.
+   * Without the chain tail watching the Safe, every review is full, as before. Scopable to accounts.
+   */
+  review_event_driven: {
+    label: 'Engine: event-driven reviews',
+    description: 'For accounts in scope, the engine reads only its pools\' current tick each period (one shared Multicall3) and runs the full review only after a chain-tail event naming the Safe, a tick out of band, an open operation, or 1 h; never acts without a full observation (otto/mamoru#502). Needs the chain tail. Scopable to accounts.',
+  },
 } as const
 
 export type OpsFlagName = keyof typeof OPS_FLAGS
