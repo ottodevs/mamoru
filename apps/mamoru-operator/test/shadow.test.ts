@@ -342,6 +342,20 @@ describe('a shadow follows the live state file (boot v3)', () => {
     expect(f.stats).toMatchObject({ longestGapMs: 35_000, failures: 6, parseFailures: 0, failingNow: 0 })
   })
 
+  test('failures from the very start are a gap too, counted from when the follower was made', () => {
+    let t = Date.parse('2026-12-04T10:00:00Z')
+    let fail = true
+    const f = new LiveStateFollower({ state: { accounts: {} } }, liveFile, () => {
+      if (fail) throw new Error('EACCES')
+      return '{"accounts":{}}'
+    }, () => new Date(t))
+    for (let i = 0; i < 300; i++) (t += 5_000), f.tick()
+    fail = false
+    t += 5_000
+    f.tick()
+    expect(f.stats.longestGapMs).toBeGreaterThanOrEqual(300 * 5_000)
+  })
+
   test('it only reads the live file', () => {
     const calls: string[] = []
     const f = new LiveStateFollower({ state: { accounts: {} } }, liveFile, (q) => (calls.push(q), '{"accounts":{}}'))
