@@ -161,8 +161,10 @@ export function v4HomeSession(p: { sessionKey: Address; deployment: Pick<OneAuth
  * so the address commits to it and creating the account is the owner's only authorization. V4's Init reads no market
  * state (only code hashes; no admitted positions at creation), so the same setup deploys on any later day.
  */
-export function v4CreateSetup(owners: Address[], saltNonce: bigint, webauthn: WebAuthnSigner | null, session: SmartSessionStruct, registry: Registry): { setup: SafeSetup; address: Address; permissionId: Hex } {
-  const setup = accountSetup(owners, saltNonce, webauthn, registry, [session])
+export function v4CreateSetup(owners: Address[], saltNonce: bigint, webauthn: WebAuthnSigner | null, session: SmartSessionStruct, registry: Registry, guardian?: Address): { setup: SafeSetup; address: Address; permissionId: Hex } {
+  // otto/mamoru#508: a recovery guardian (#512) set in the same setup. It is not part of V4's owners hash, so the home's
+  // V4 remote is the same Safe with or without it (that remote gets it from `v4RemoteGuardianTx`).
+  const setup = accountSetup(owners, saltNonce, webauthn, registry, [session], guardian)
   return { setup, address: counterfactualAddress(setup, registry), permissionId: permissionIdOf(session) }
 }
 
