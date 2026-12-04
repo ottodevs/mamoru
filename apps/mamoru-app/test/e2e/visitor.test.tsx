@@ -269,7 +269,7 @@ describe('review of PR 534, round 5', () => {
 })
 
 describe('flag off: the signed-out app as main renders it', () => {
-  // __golden__/signed-out-*.html were rendered from main (220b30b3, this branch's base) with the same query data, flag off.
+  // __golden__/signed-out-*.html were rendered from main (e264b989, this branch's base) with the same query data, flag off.
   // The card is the same markup; only its place differs: main draws it as the last child of <main>, this branch as the
   // shell's second child right after it (the one slot that keeps it mounted across a layout switch). Both are the same
   // fixed overlay, so nothing on screen moves; the comparison puts it back where main had it.
