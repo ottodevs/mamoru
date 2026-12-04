@@ -65,6 +65,26 @@ export type BackupOwnerToSign = {
 
 export type BackupOwnerDone = { state: 'done'; chainId: number; safe: Address; backup: Address; owners: Address[]; txHash?: Hex }
 
+/**
+ * otto/mamoru#498 (P1-3): an add whose transaction was signed for the relayer and may have been broadcast, while the chain
+ * has not said yet whether it ran. Persisted on the account (written before the transaction leaves, Relayer.send
+ * onSigned), so a restart keeps it. While it is there the account's owner-set lock stays taken (Operator.ownerSetLock):
+ * no sibling setup or remote registration can read the owners the add is about to change. Cleared only by a read of the
+ * chain at one block that shows the add ran (the backup is an owner), or that it never can: the Safe's nonce moved past
+ * it, or the relayer's nonce was used by a transaction that did not add it.
+ */
+export type BackupInFlight = { safe: Address; backup: Address; safeTxHash: Hex; safeNonce: string; hash: Hex; relayerNonce: number; at: string }
+
+/** What the chain says of an add in flight. */
+export type InFlightOutcome = { kind: 'landed'; owners: Address[] } | { kind: 'dropped'; why: string } | { kind: 'pending'; why: string }
+
+/** Where the relay keeps the add in flight of each account (the operator's state file). `set` throws when it cannot persist. */
+export type InFlightStore = {
+  get(accountKey: string): BackupInFlight | undefined
+  set(accountKey: string, rec: BackupInFlight): void
+  clear(accountKey: string): void
+}
+
 type Prepared = { prepareId: string; accountKey: string; safe: Address; backup: Address; tx: SafeTx; safeTxHash: Hex; owners: Address[]; expectedOwners: Address[]; expires: number }
 
 export type BackupRelayDeps = {
@@ -73,8 +93,13 @@ export type BackupRelayDeps = {
   client: PublicClient
   /** The relayer's address (simulation `from`). */
   relayer: () => Address
-  /** Sends one transaction from the relayer and waits for its receipt. */
-  send: (tx: { to: Address; data: Hex }) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
+  /**
+   * Sends one transaction from the relayer and waits for its receipt. `onSigned` runs with the signed transaction's hash
+   * and relayer nonce before it is broadcast; if it throws, nothing is broadcast (Relayer.send).
+   */
+  send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
+  /** otto/mamoru#498: the persisted add in flight per account. */
+  inFlight: InFlightStore
   now?: () => number
 }
 
@@ -118,6 +143,7 @@ export class BackupOwnerRelay {
     const intended = parseOwners(body?.intendedOwners)
     // Home first: every other Safe of the account is matched to the set the home ended with, in order (#494).
     if (account.role !== 'home' && !intended) refuse(409, 'BACKUP_HOME_FIRST', 'add the backup on Base first')
+    await this.notInFlight(account.accountKey)
     const read = await readSafe(this.ownerClient, account.safe)
     if (read.kind === 'unread') refuse(503, 'BACKUP_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
     if (read.kind === 'none') refuse(409, 'BACKUP_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
@@ -158,6 +184,7 @@ export class BackupOwnerRelay {
     const held = p!
     // Single use: whatever happens next, this prepare is gone.
     this.prepared.delete(held.prepareId)
+    await this.notInFlight(account.accountKey)
     if (held.expires < this.now()) refuse(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
     if (!isAddOwnerOnly(held.tx, account.safe, held.backup) || safeTxHashOf(account.safe, this.deps.chainId, held.tx) !== held.safeTxHash) throw new Error('backup-owner: the held transaction changed')
     let signature: Hex
@@ -177,19 +204,75 @@ export class BackupOwnerRelay {
     const exec = execTransactionData(held.tx, signature!)
     await this.simulate(account.safe, exec)
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
+    let signed = false
     try {
-      sent = await this.deps.send({ to: account.safe, data: exec })
+      sent = await this.deps.send({ to: account.safe, data: exec }, (hash, nonce) => {
+        // Persisted before the transaction leaves: from here on it may land, and the owner-set lock stays taken until the
+        // chain says whether it did (#498 P1-3).
+        this.deps.inFlight.set(account.accountKey, { safe: account.safe, backup: held.backup, safeTxHash: held.safeTxHash, safeNonce: held.tx.nonce.toString(), hash, relayerNonce: nonce, at: new Date(this.now()).toISOString() })
+        signed = true
+      })
     } catch (e) {
-      // A send that errored may still have landed: the chain decides.
+      // A send that errored after it was signed may still land: the chain decides.
       console.error(`[backup-owner] ${account.accountKey.slice(0, 8)} send:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
     }
-    const after = await readSafe(this.ownerClient, account.safe)
-    const landed = after.kind === 'safe' && after.owners.some((o) => isAddressEqual(o, held.backup))
-    if (!landed) refuse(502, 'BACKUP_SEND_FAILED', 'adding your backup did not go through; nothing changed, try again')
-    const owners = (after as Extract<typeof after, { kind: 'safe' }>).owners
+    // Never signed: nothing left the relayer, nothing can land.
+    if (!signed) refuse(502, 'BACKUP_SEND_FAILED', 'adding your backup did not go through; nothing changed, try again')
+    const out = (await this.resolveInFlight(account.accountKey, sent?.receipt.blockNumber)) ?? { kind: 'pending' as const, why: 'no record' }
+    if (out.kind === 'dropped') refuse(502, 'BACKUP_SEND_FAILED', 'adding your backup did not go through; nothing changed, try again')
+    if (out.kind === 'pending') {
+      console.error(`[backup-owner] ${account.accountKey.slice(0, 8)} add ${held.safeTxHash} sent, not confirmed yet (${out.why}): owner changes held until it is`)
+      refuse(503, 'BACKUP_PENDING', 'adding your backup was sent and is not confirmed yet. Nothing else changes on your account until it is; check again in a few minutes')
+    }
+    const owners = (out as Extract<InFlightOutcome, { kind: 'landed' }>).owners
     if (sent && !executed(sent.receipt, account.safe, held.safeTxHash)) console.error(`[backup-owner] ${account.accountKey.slice(0, 8)} owner present but no ExecutionSuccess for ${held.safeTxHash} in ${sent.hash}`)
     if (!sameOwners(owners, held.expectedOwners)) console.error(`[alert] backup-owner ${account.accountKey.slice(0, 8)}: owners on chain ${owners.join(',')} are not the expected ${held.expectedOwners.join(',')}`)
     return { state: 'done', chainId: this.deps.chainId, safe: account.safe, backup: held.backup, owners, ...(sent ? { txHash: sent.hash } : {}) }
+  }
+
+  /**
+   * otto/mamoru#498: settles the account's add in flight against the chain, if it has one. Null: none. `landed` and
+   * `dropped` clear the record (and so free the owner-set lock); `pending` keeps it. `minBlock`: a block the read must not
+   * be older than (the receipt's, when there is one).
+   */
+  async resolveInFlight(accountKey: string, minBlock?: bigint): Promise<InFlightOutcome | null> {
+    const rec = this.deps.inFlight.get(accountKey)
+    if (!rec) return null
+    const out = await this.readInFlight(rec, minBlock)
+    if (out.kind !== 'pending') {
+      this.deps.inFlight.clear(accountKey)
+      if (out.kind === 'dropped') console.error(`[backup-owner] ${accountKey.slice(0, 8)} add ${rec.safeTxHash} (tx ${rec.hash}) did not run: ${out.why}`)
+    }
+    return out
+  }
+
+  /** Refuses while an earlier add of this account is still in flight (after one more look at the chain). */
+  private async notInFlight(accountKey: string): Promise<void> {
+    const out = await this.resolveInFlight(accountKey)
+    if (out?.kind === 'pending') refuse(409, 'BACKUP_PENDING', 'your last backup add is not confirmed yet: try again in a few minutes')
+  }
+
+  /**
+   * Everything read at one block, so the answers agree with each other (a load-balanced provider can answer from nodes at
+   * different heights): the Safe's owners and nonce, and the relayer's mined transaction count. A node that does not have
+   * that block fails the read, which is `pending`.
+   */
+  private async readInFlight(rec: BackupInFlight, minBlock?: bigint): Promise<InFlightOutcome> {
+    try {
+      const head = await this.deps.client.getBlockNumber({ cacheTime: 0 })
+      const blockNumber = minBlock !== undefined && minBlock > head ? minBlock : head
+      const [owners, nonce, relayerNonce] = await Promise.all([
+        this.deps.client.readContract({ address: rec.safe, abi: safeAbi, functionName: 'getOwners', blockNumber }) as Promise<readonly Address[]>,
+        this.deps.client.readContract({ address: rec.safe, abi: safeAbi, functionName: 'nonce', blockNumber }) as Promise<bigint>,
+        this.deps.client.getTransactionCount({ address: this.deps.relayer(), blockNumber }),
+      ])
+      if (owners.some((o) => isAddressEqual(o, rec.backup))) return { kind: 'landed', owners: owners.map((o) => getAddress(o)) }
+      if (nonce > BigInt(rec.safeNonce)) return { kind: 'dropped', why: `the Safe's nonce is ${nonce}, past the add's ${rec.safeNonce}, without the backup` }
+      if (relayerNonce > rec.relayerNonce) return { kind: 'dropped', why: `the relayer's nonce ${rec.relayerNonce} was used without the add` }
+      return { kind: 'pending', why: `not mined at block ${blockNumber}` }
+    } catch (e) {
+      return { kind: 'pending', why: `unread: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}` }
+    }
   }
 
   /** The backup's proof again: the exact challenge for this Safe, recent, signed by the backup's key. */

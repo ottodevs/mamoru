@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { getAddress, pad, toHex, zeroAddress, type Hex, type PublicClient } from 'viem'
+import { decodeFunctionData, encodeFunctionResult, getAddress, pad, toHex, zeroAddress, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import type { AccountContext, Address } from '@mamoru/domain'
-import { address, baseRegistry } from '@mamoru/registry'
+import type { AccountContext, Address, OwnerSignature } from '@mamoru/domain'
+import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { POLICIES, ONE_AUTH_V4, oneAuthV4Deployment } from '@mamoru/policy'
 import { backupOwnerChallenge } from '@mamoru/account/backup-owner'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
@@ -28,18 +28,29 @@ const ctx: AccountContext = {
 }
 const REMOTE = getAddress(`0x${'4e'.repeat(20)}`)
 
-function world(o: { remoteOnChain?: Address | null; chainOwners?: Address[] | null; v4?: boolean; leg?: { busy?: boolean } } = {}) {
+/**
+ * otto/mamoru#498: `chain` is the Safe and the relayer as the fake node holds them (shared across operators built on the
+ * same `state`, as after a restart); `send` is the relayer's send.
+ */
+type Chain = { owners: Address[]; nonce: bigint; block: bigint; relayerNonce: number }
+type Send = (tx: { to: Address; data?: Hex }, onSent?: unknown, onSending?: unknown, onSigned?: (hash: Hex, nonce: number) => void) => Promise<never>
+
+function world(o: { remoteOnChain?: Address | null; chainOwners?: Address[] | null; v4?: boolean; leg?: { busy?: boolean }; chain?: Chain; send?: Send; state?: { accounts: Record<string, AccountState> } } = {}) {
+  const chain = o.chain
   const client = {
     getCode: async () => '0x6080',
+    getBlockNumber: async () => chain?.block ?? 1n,
+    getTransactionCount: async () => chain?.relayerNonce ?? 0,
+    call: async () => ({ data: encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: true }) }),
     readContract: async ({ functionName }: { functionName: string }) => {
       switch (functionName) {
         case 'getOwners':
           if (o.chainOwners === null) throw new Error('HTTP 429')
-          return o.chainOwners ?? owners
+          return chain?.owners ?? o.chainOwners ?? owners
         case 'getThreshold':
           return 1n
         case 'nonce':
-          return 0n
+          return chain?.nonce ?? 0n
         case 'getModulesPaginated':
           return [[], '0x0000000000000000000000000000000000000001']
         case 'getStorageAt':
@@ -54,8 +65,9 @@ function world(o: { remoteOnChain?: Address | null; chainOwners?: Address[] | nu
       }
     },
   } as unknown as PublicClient
-  const relayer = { address: `0x${'7'.repeat(40)}`, send: async () => { throw new Error('nothing is sent in these tests') } } as unknown as Relayer
-  const state = { accounts: {} as Record<string, AccountState> }
+  const relayer = { address: `0x${'7'.repeat(40)}`, send: o.send ?? (async () => { throw new Error('nothing is sent in these tests') }) } as unknown as Relayer
+  const state = o.state ?? { accounts: {} as Record<string, AccountState> }
+  const saved = !!o.state
   const store = { state, save: () => {} } as unknown as StateStore
   const d = oneAuthV4Deployment(baseRegistry)
   // otto/mamoru#508: the Monad leg an owner move needs (the remote's peer, the return leg, the sleeve reads).
@@ -68,9 +80,25 @@ function world(o: { remoteOnChain?: Address | null; chainOwners?: Address[] | nu
     : {}
   const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(d ? { oneAuth: d } : {}), ...leg } as OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
-  const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0, ...(o.v4 ? { policyId: ONE_AUTH_V4 } : {}) }
+  const acc: AccountState = saved && state.accounts[ctx.accountKey] ? state.accounts[ctx.accountKey]! : { accountKey: ctx.accountKey, ctx, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0, ...(o.v4 ? { policyId: ONE_AUTH_V4 } : {}) }
   state.accounts[ctx.accountKey] = acc
-  return { op, acc }
+  return { op, acc, state }
+}
+
+function der(r: bigint, s: bigint): Uint8Array {
+  const int = (v: bigint) => {
+    let b = Buffer.from(v.toString(16).padStart(64, '0'), 'hex')
+    while (b.length > 1 && b[0] === 0 && !(b[1]! & 0x80)) b = b.subarray(1)
+    if (b[0]! & 0x80) b = Buffer.concat([Buffer.from([0]), b])
+    return Buffer.concat([Buffer.from([0x02, b.length]), b])
+  }
+  const body = Buffer.concat([int(r), int(s)])
+  return Buffer.concat([Buffer.from([0x30, body.length]), body])
+}
+function assertion(safeTxHash: Hex, prepareId: string): OwnerSignature {
+  const a = passkey.assert(safeTxHash)
+  const b64url = (b: Uint8Array | string) => Buffer.from(b).toString('base64url')
+  return { prepareId, authenticatorData: b64url(Buffer.from(a.authenticatorData.slice(2), 'hex')), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(der(a.r, a.s)) }
 }
 
 async function body() {
@@ -160,6 +188,60 @@ describe('backup owner gate (#507)', () => {
     const p = await op.prepareBackupOwner(ctx, await body())
     op.siblingStarted = () => true
     expect(await code(op.submitBackupOwner(ctx, { prepareId: p.prepareId, authenticatorData: '', clientDataJSON: '', signature: '' }))).toBe('BACKUP_NOT_OFFERED_SIBLING')
+  })
+
+  test('#498 P1-3: a receipt wait that fails after the broadcast keeps the owner-set lock (a sibling setup is refused), across a restart, until the chain shows the add', async () => {
+    const chain: Chain = { owners: [SIGNER], nonce: 0n, block: 50n, relayerNonce: 9 }
+    let mempool: Hex | null = null
+    // The relayer signs (onSigned: recorded before anything leaves), broadcasts, and the receipt wait times out.
+    const send: Send = async (tx, _a, _b, onSigned) => {
+      onSigned!(`0x${'cd'.repeat(32)}`, chain.relayerNonce)
+      mempool = tx.data!
+      throw new Error('timed out while waiting for the receipt')
+    }
+    const { op, state } = world({ chain, send })
+    const p = await op.prepareBackupOwner(ctx, await body())
+    expect(await code(op.submitBackupOwner(ctx, assertion(p.safeTxHash, p.prepareId)))).toBe('BACKUP_PENDING')
+    expect(state.accounts[ctx.accountKey]!.backupInFlight).toMatchObject({ backup: backupKey.address, safeTxHash: p.safeTxHash, relayerNonce: 9 })
+    // the gap the audit names: a sibling setup (or a remote registration) asks for the lock and is refused
+    expect(op.ownerSetLock(ctx.accountKey)).toBeNull()
+    expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_PENDING')
+    // a restart: a new operator on the same state file still holds it
+    const again = world({ chain, send, state })
+    expect(again.op.ownerSetLock(ctx.accountKey)).toBeNull()
+    await again.op.tickBackupInFlight()
+    expect(again.op.ownerSetLock(ctx.accountKey)).toBeNull()
+    // the add is mined: the tick settles it and the lock is free again; a sibling now reads [backup, signer]
+    const exec = decodeFunctionData({ abi: safeAbi, data: mempool! })
+    const inner = decodeFunctionData({ abi: safeAbi, data: exec.args![2] as Hex })
+    chain.owners = [getAddress(inner.args![0] as Address), ...chain.owners]
+    chain.nonce += 1n
+    chain.relayerNonce += 1
+    chain.block += 1n
+    await again.op.tickBackupInFlight()
+    expect(state.accounts[ctx.accountKey]!.backupInFlight).toBeUndefined()
+    const release = again.op.ownerSetLock(ctx.accountKey)
+    expect(release).not.toBeNull()
+    release!()
+  })
+
+  test('#498 P1-3: an add in flight proven dropped (its relayer nonce used by another transaction) frees the lock; nothing was added', async () => {
+    const chain: Chain = { owners: [SIGNER], nonce: 0n, block: 50n, relayerNonce: 9 }
+    const send: Send = async (_tx, _a, _b, onSigned) => {
+      onSigned!(`0x${'cd'.repeat(32)}`, chain.relayerNonce)
+      throw new Error('timed out while waiting for the receipt')
+    }
+    const { op, state } = world({ chain, send })
+    const p = await op.prepareBackupOwner(ctx, await body())
+    expect(await code(op.submitBackupOwner(ctx, assertion(p.safeTxHash, p.prepareId)))).toBe('BACKUP_PENDING')
+    expect(op.ownerSetLock(ctx.accountKey)).toBeNull()
+    chain.relayerNonce += 1
+    chain.block += 1n
+    // the next request settles it first, then goes through to the prepare
+    const q = await op.prepareBackupOwner(ctx, await body())
+    expect(q.owners).toEqual([SIGNER])
+    expect(state.accounts[ctx.accountKey]!.backupInFlight).toBeUndefined()
+    expect(op.ownerSetLock(ctx.accountKey)).not.toBeNull()
   })
 
   test('ownersChanged reads the chain, in order: same, changed, reordered, unreadable', async () => {

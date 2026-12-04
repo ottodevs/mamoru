@@ -1,14 +1,16 @@
 import { Hono, type Context } from 'hono'
-import { getAddress, isAddress, isAddressEqual, zeroAddress, type Hex } from 'viem'
+import { decodeFunctionResult, encodeFunctionData, getAddress, isAddress, isAddressEqual, zeroAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { backupOwnerChallenge, BackupOwnerError, isAddOwnerOnly, ownersAfterAdd, safeTxHashOf, sameOwners, SENTINEL, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
-import { address, baseRegistry } from '@mamoru/registry'
+import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
-import type { AccountRow } from './store.ts'
+import { fundingRpcUrls, rpc } from './chain-funding.ts'
+import { MAX_PROVIDERS, type ChainFetch } from './other-chains.ts'
+import { ownersOf, type AccountRow } from './store.ts'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
 // otto/mamoru#507: a backup owner on the account's Safe (#493), relayed.
@@ -21,6 +23,9 @@ import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operato
 //    else, with the hash the passkey will sign.
 // 3. submit: the passkey's assertion, passed to the operator, which sends exactly what it prepared. A confirmed add
 //    records the account's owner set, in order (account_owner_sets), for the Safes of the account not deployed yet.
+//    otto/mamoru#498 (P1-4): only the set the signed add gives (the backup first, then the owners the Safe was created
+//    with) and only once the Worker's own read of the home Safe shows exactly that set. An operator that reports any
+//    other set is refused; a read that disagrees or does not answer records nothing (siblings then add nothing: closed).
 //
 // Base home accounts only. The operator's gate decides which: a V4 account's Monad remote then moves to the new owner set
 // (#508); an account with a design-C Safe on another network or a sibling already set up on Ethereum is refused, since
@@ -71,7 +76,34 @@ export function preparedMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, 
   return null
 }
 
-export function backupOwnerRoutes(operatorFetch: OperatorFetch) {
+/**
+ * otto/mamoru#498: what a confirmed add may be recorded as, or why not. `reported`: the operator's owners; `signed`: the set
+ * the passkey's add gives on the Safe as created; `chain`: the Worker's own read of the home Safe (null: no answer).
+ */
+export function confirmedOwnerSet(reported: readonly Address[] | null, signed: readonly Address[], chain: readonly Address[] | null): { record: Address[] } | { refuse: string } | { skip: string } {
+  if (!reported || !sameOwners(reported, signed)) return { refuse: `the operator reported ${reported?.join(',') ?? 'no list'}, the signed add gives ${signed.join(',')}` }
+  if (!chain) return { skip: 'the home Safe could not be read' }
+  if (!sameOwners(chain, signed)) return { skip: `the home Safe holds ${chain.join(',')}` }
+  return { record: [...signed] }
+}
+
+/** getOwners() of `safe` from the first provider of `urls` that answers; null when none does. */
+export async function readSafeOwners(fetcher: ChainFetch, urls: readonly string[], safe: Address): Promise<Address[] | null> {
+  const data = encodeFunctionData({ abi: safeAbi, functionName: 'getOwners' })
+  for (const [i, url] of urls.slice(0, MAX_PROVIDERS).entries()) {
+    try {
+      const raw = await rpc(fetcher, url, 'eth_call', [{ to: safe, data }, 'latest'])
+      const owners = decodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', data: raw as Hex }) as readonly string[]
+      if (owners.length) return owners.map((o) => getAddress(o))
+    } catch {
+      // The URL carries a key and a foreign error may quote it: the provider is named by its place in the list.
+      console.error('backup-owner owners read failed', `provider ${i + 1} of ${urls.length}`)
+    }
+  }
+  return null
+}
+
+export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: ChainFetch = (input, init) => fetch(input, init)) {
   const routes = new Hono<AppEnv>()
 
   /** The signed-in owner's Base home row for the path's key, or a response that says why not. */
@@ -211,11 +243,29 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch) {
       try {
         const done = JSON.parse(r.text) as { state?: unknown; safe?: unknown; backup?: unknown; owners?: unknown; txHash?: unknown }
         const owners = Array.isArray(done.owners) && done.owners.every((o) => typeof o === 'string' && isAddress(o, { strict: false })) ? (done.owners as string[]).map((o) => getAddress(o)) : null
-        if (done.state === 'done' && typeof done.safe === 'string' && isAddressEqual(done.safe as Address, row.address) && typeof done.backup === 'string' && owners?.some((o) => isAddressEqual(o, done.backup as Address))) {
-          const at = c.var.now().toISOString()
-          await c.env.DB.prepare('UPDATE account_owner_sets SET owners_json = ?, home_tx = COALESCE(?, home_tx), updated_at = ? WHERE account_key = ? AND backup = ?')
-            .bind(JSON.stringify(owners), typeof done.txHash === 'string' ? done.txHash : null, at, row.account_key, getAddress(done.backup))
-            .run()
+        if (done.state === 'done' && typeof done.safe === 'string' && isAddressEqual(done.safe as Address, row.address) && typeof done.backup === 'string' && isAddress(done.backup, { strict: false })) {
+          // otto/mamoru#498 (P1-4): the backup whose proof checked (the row the prepare wrote), added to the Safe as
+          // created: that is the only set the passkey's add can give. Never the operator's list as it came.
+          const set = await c.env.DB.prepare('SELECT backup FROM account_owner_sets WHERE account_key = ?').bind(row.account_key).first<{ backup: string }>()
+          if (!set || !isAddressEqual(set.backup as Address, done.backup as Address)) {
+            console.error(`[alert] backup-owner ${row.account_key}: the operator confirmed backup ${done.backup}, the proven one is ${set?.backup ?? 'none'}`)
+            return apiError(c, 502, 'Mamoru could not confirm the owners of your account after this change. Contact support before you change anything else.', 'BACKUP_OWNERS_MISMATCH')
+          }
+          const signed = ownersAfterAdd(ownersOf(row), getAddress(set.backup))
+          const chain = await readSafeOwners(chainFetch, fundingRpcUrls(c.env, row.chain_id), row.address as Address)
+          const verdict = confirmedOwnerSet(owners, signed, chain)
+          if ('refuse' in verdict) {
+            console.error(`[alert] backup-owner ${row.account_key}: owner set not recorded: ${verdict.refuse}`)
+            return apiError(c, 502, 'Mamoru could not confirm the owners of your account after this change. Contact support before you change anything else.', 'BACKUP_OWNERS_MISMATCH')
+          }
+          if ('skip' in verdict) {
+            console.error(`backup-owner owner set not recorded for ${row.account_key}: ${verdict.skip}`)
+          } else {
+            const at = c.var.now().toISOString()
+            await c.env.DB.prepare('UPDATE account_owner_sets SET owners_json = ?, home_tx = COALESCE(?, home_tx), updated_at = ? WHERE account_key = ? AND backup = ?')
+              .bind(JSON.stringify(verdict.record), typeof done.txHash === 'string' ? done.txHash : null, at, row.account_key, getAddress(set.backup))
+              .run()
+          }
         }
       } catch (e) {
         // A record, not a gate: the add is on chain either way, and the chain is what every reader trusts.
