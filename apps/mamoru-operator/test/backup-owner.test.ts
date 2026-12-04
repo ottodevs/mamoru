@@ -407,6 +407,13 @@ describe('backup owner relay, operator side (#507)', () => {
     expect(s.chain.readAt.at(-1)).toBe(s.chain.block - BACKUP_CONFIRMATIONS)
   })
 
+  test('#539: the depth fits in the submit wait; Base is 30 blocks (200 ms, measured 4 Dec: 10,000 blocks in 2,000 s); a chain without a block time refuses to build', () => {
+    expect(BACKUP_CONFIRM_SECONDS * 1000).toBeLessThanOrEqual(BACKUP_CONFIRM_WAIT_MS - BACKUP_CONFIRM_POLL_MS)
+    expect(BACKUP_CONFIRMATIONS).toBe(30n)
+    const deps = { registry: baseRegistry, client: {} as PublicClient, relayer: () => RELAYER, send: async () => ({}) as never, inFlight: { get: () => undefined, set: () => {}, clear: () => {} } }
+    expect(() => new BackupOwnerRelay({ ...deps, chainId: 999_999 })).toThrow()
+  })
+
   test('executed() wants the Safe and the exact hash in ExecutionSuccess', () => {
     const hash = `0x${'12'.repeat(32)}` as Hex
     const log = (addr: Address, h: Hex) => ({ address: addr, topics: [EXECUTION_SUCCESS_TOPIC], data: `${h}${'0'.repeat(64)}` })
