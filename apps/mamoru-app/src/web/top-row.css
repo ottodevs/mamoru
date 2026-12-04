@@ -94,8 +94,8 @@
 .tr-chart.empty { cursor: default; }
 .tr-chart svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
 .tr-base { position: absolute; right: 12px; padding: 0 2px; font-family: var(--font-mono); font-size: 11px; color: var(--color-muted); background: rgba(244, 240, 230, .85); white-space: nowrap; pointer-events: none; }
-.tr-tip { position: absolute; z-index: 3; top: -6px; transform: translateX(-50%); padding: 4px 8px; background: var(--color-ink); color: var(--color-paper); font-family: var(--font-mono); font-size: 11px; white-space: nowrap; pointer-events: none; }
-.tr-tip b { font-family: var(--font-serif); font-weight: 400; font-size: 13px; }
+/* Surface and type shared with the (i) note and the Stats charts: info-tip.css. */
+.tr-tip { position: absolute; z-index: 3; top: -6px; transform: translateX(-50%); padding: 4px 8px; white-space: nowrap; pointer-events: none; }
 .tr-ax { display: flex; justify-content: space-between; min-height: 14px; margin-top: 6px; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: .1em; color: var(--color-stone); }
 
 /* Between phone and the full desktop: the same row, figures a step down so 4-digit totals fit their column. */

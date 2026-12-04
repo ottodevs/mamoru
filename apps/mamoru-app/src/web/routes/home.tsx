@@ -10,7 +10,8 @@ import { WithdrawProgress } from '../components/withdraw-progress.tsx'
 import { maxOptions, pickTier, savingsMax, savingsShortMessage, tierCopy, withdrawInFlight, withdrawRequest, withdrawTiersFor } from '../lib/withdraw-tiers.ts'
 import { TokenMark } from '../components/token-mark.tsx'
 import { PositionSheet, venueLine, type PositionInfo } from '../components/position-sheet.tsx'
-import { InfoPopover, Modal } from '../components/ui.tsx'
+import { Modal } from '../components/ui.tsx'
+import { InfoTip } from '../components/info-tip.tsx'
 import { AreaChart, dayLabel } from '../components/charts.tsx'
 import { TopNav } from '../components/nav.tsx'
 import { EngineLine, historyDot, readHistorySeen, TabHead, tabCopy, TabSkeleton, writeHistorySeen, type Tab } from '../components/tabs.tsx'
@@ -358,16 +359,11 @@ export function Indicators({ f, apy, price, worked = null, otherChain = false, n
   const baseOnly = monthly.baseOnly && current.baseOnly ? homeCopy.baseOnly.both : monthly.baseOnly ? homeCopy.baseOnly.month : current.baseOnly ? homeCopy.baseOnly.day : null
   const info =
     monthlySrc || currentSrc || baseOnly ? (
-      <details className="rate-info" data-testid="rate-sources">
-        <summary aria-label={homeCopy.sources}>
-          <span aria-hidden="true">i</span>
-        </summary>
-        <p className="rate-sources">
-          {monthlySrc ? <span>{homeCopy.monthlySource}: {monthlySrc}</span> : null}
-          {currentSrc ? <span>{homeCopy.currentSource}: {currentSrc}</span> : null}
-          {baseOnly ? <span data-testid="rate-base-only">{baseOnly}</span> : null}
-        </p>
-      </details>
+      <InfoTip label={homeCopy.sources} testid="rate-sources">
+        {monthlySrc ? <span>{homeCopy.monthlySource}: {monthlySrc}</span> : null}
+        {currentSrc ? <span>{homeCopy.currentSource}: {currentSrc}</span> : null}
+        {baseOnly ? <span data-testid="rate-base-only">{baseOnly}</span> : null}
+      </InfoTip>
     ) : null
   return (
     <section className="rates" aria-label="Rates">

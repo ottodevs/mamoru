@@ -53,7 +53,6 @@
 
 /* Positions: idle under the table, at most two lines: the fact in ink, the explanation smaller in stone. */
 .wc-idle-l1 { margin: 0; color: var(--color-ink); }
-.wc-idle-l1 .info { margin-left: .25rem; vertical-align: middle; }
 .wc-idle-l2 { margin: .25rem 0 0; font-size: .6875rem; color: var(--color-stone); }
 
 /* History: the bucket filters and ↓ DOWNLOAD over the whole history, then SHOW OLDER ↓ and "Showing N of M". */

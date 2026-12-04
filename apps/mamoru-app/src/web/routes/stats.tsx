@@ -10,7 +10,7 @@ import { AreaChart, CATS, dayLabel, DayChart } from '../components/charts.tsx'
 import { TopNav } from '../components/nav.tsx'
 import { SiteFooter } from '../components/site-footer.tsx'
 import { TabHead, TabSkeleton } from '../components/tabs.tsx'
-import { InfoPopover } from '../components/ui.tsx'
+import { InfoTip } from '../components/info-tip.tsx'
 import { windowCopy, windowState } from '../lib/apr-window.ts'
 import '../stats.css'
 
@@ -94,7 +94,7 @@ function Lab({ children, tip }: { children: ReactNode; tip: string }) {
   return (
     <span className="sx-lab">
       {children}
-      <InfoPopover label={`How "${String(children)}" is computed`}>{tip}</InfoPopover>
+      <InfoTip label={`How "${String(children)}" is computed`}>{tip}</InfoTip>
     </span>
   )
 }
@@ -196,16 +196,12 @@ export function asOfLabel(at: string, now = Date.now()): string {
 
 /** otto/mamoru#518 (prototype v26e): the amber ⓘ beside a value that is the last one published; hover, focus or tap says since when. */
 function StaleMark({ at }: { at: string }) {
-  const [open, setOpen] = useState(false)
   const since = `${dayLabel(at.slice(0, 10))}, ${new Date(at).toISOString().slice(11, 16)} UTC`
   return (
-    <span className={`sx-stale${open ? ' is-open' : ''}`} onMouseLeave={() => setOpen(false)}>
-      <button type="button" className="sx-stale-i" aria-label={statsCopy.staleLabel} aria-expanded={open} onClick={() => setOpen((o) => !o)} onBlur={() => setOpen(false)}>
-        i
-      </button>
-      <span className="sx-stale-tip" role="tooltip">
+    <span className="sx-stale">
+      <InfoTip tone="warn" label={statsCopy.staleLabel}>
         {statsCopy.stale(since)}
-      </span>
+      </InfoTip>
     </span>
   )
 }
@@ -232,7 +228,7 @@ function WindowNote({ w, published, id }: { w?: StatsWindow; published: boolean;
   return (
     <div className="sx-asof sx-win" data-testid={`stats-${id}-window`}>
       {note.text}
-      <InfoPopover label={`About "${note.text}"`}>{note.tip}</InfoPopover>
+      <InfoTip label={`About "${note.text}"`}>{note.tip}</InfoTip>
     </div>
   )
 }
@@ -270,7 +266,7 @@ function Block({ id, title, tip, side, children }: { id: string; title: string; 
       <header className="sx-bh">
         <h2 id={id}>
           {title}
-          <InfoPopover label={`About "${title}"`}>{tip}</InfoPopover>
+          <InfoTip label={`About "${title}"`}>{tip}</InfoTip>
         </h2>
         {side}
       </header>
