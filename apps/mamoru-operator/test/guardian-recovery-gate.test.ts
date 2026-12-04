@@ -35,13 +35,17 @@ const record: RecoveryRecord = { chainId: 8453, safe: ctx.address, guardian: fil
 type Request = { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: Address[] }
 const none: Request = { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
 
-function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean; provisioned?: unknown[] } = {}) {
+function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean; provisioned?: unknown[]; landsAfter?: number } = {}) {
   const sent: unknown[] = []
+  let receipts = 0
   const client = {
     getCode: async () => '0x6080',
     getBlock: async () => ({ timestamp: o.now ?? 1_000n }),
     getBlockNumber: async () => 12n,
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
+      receipts++
+      // A transaction that lands after `landsAfter` receipt reads (between two reads of one caller).
+      if (o.landsAfter !== undefined && receipts > o.landsAfter) return { status: 'success', blockNumber: 11n }
       if (o.receipt === 'reverted') return { status: 'reverted', blockNumber: 10n }
       if (o.receipt === 'rpc-down') throw new Error('HTTP 429')
       throw new TransactionReceiptNotFoundError({ hash })
@@ -396,5 +400,19 @@ describe('the relay after the broadcast (#497)', () => {
     delete remote.acc.guardianRecovery
     await remote.op.provisionRemote(remote.acc).catch(() => undefined)
     expect(provisioned).toHaveLength(1)
+  })
+
+  test('ops release: a transaction that lands between its reads is in flight, nothing is released', async () => {
+    const tx = `0x${'ee'.repeat(32)}` as const
+    // Not pending, no receipt at the first look; the module read shows nothing (behind); then the receipt is there.
+    const race = world({ landsAfter: 1 })
+    race.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: tx }
+    expect(await code(race.op.releaseGuardianRecovery(ctx.accountKey, 'looks stuck to me', false))).toBe('RECOVERY_IN_FLIGHT')
+    expect(race.acc.guardianRecovery).toMatchObject({ state: 'sending', txHash: tx })
+    expect(race.op.ownerSetLock(ctx.accountKey)).toBeNull()
+    // Never landed (no receipt at either look, pending nowhere): released.
+    const gone = world()
+    gone.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: tx }
+    expect(await gone.op.releaseGuardianRecovery(ctx.accountKey, 'dropped by the node, checked', false)).toEqual({ released: ['sending'], kept: null })
   })
 })

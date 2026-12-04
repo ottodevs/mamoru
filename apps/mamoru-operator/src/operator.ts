@@ -2465,13 +2465,22 @@ export class Operator {
     try {
       const rec = acc.guardianRecovery ?? acc.guardianRecoveryDone!
       const seen = { rec, state: rec.state, txHash: rec.txHash }
-      const r = await this.guardianRecoveryRelay().read(getAddress(rec.safe) as Address)
+      const relay = this.guardianRecoveryRelay()
+      const inFlight = rec.state === 'sending' && !!rec.txHash
+      // First the request's own transaction: refused while it is pending, or when that cannot be read.
+      if (inFlight) {
+        const pending = await relay.txPending(rec.txHash as Hex).catch(() => null)
+        if (pending !== false) throw new HttpError(409, 'RECOVERY_IN_FLIGHT', pending === null ? 'whether its transaction is pending could not be read: nothing released' : 'its transaction is still pending: nothing released')
+      }
+      // Then the module, read after that answer.
+      const r = await relay.read(getAddress(rec.safe) as Address)
       if (r.kind === 'unread') throw new HttpError(503, 'RECOVERY_READ_UNAVAILABLE', 'the Safe could not be read: nothing released')
       if (r.kind === 'safe' && r.request) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery waits on chain: only an owner cancel ends it')
-      // A request still in flight may land after the release: refused while its transaction is pending, or unreadable.
-      if (rec.state === 'sending' && rec.txHash) {
-        const pending = await this.guardianRecoveryRelay().txPending(rec.txHash as Hex).catch(() => null)
-        if (pending !== false) throw new HttpError(409, 'RECOVERY_IN_FLIGHT', pending === null ? 'whether its transaction is pending could not be read: nothing released' : 'its transaction is still pending: nothing released')
+      // And the transaction again: one that landed (a successful receipt) while the module read does not show it yet (the
+      // signed nonce unspent there) is in flight, whatever the order the two reads were answered in.
+      if (inFlight) {
+        const landed = await relay.txLanded(rec.txHash as Hex).catch(() => null)
+        if (landed === null || (landed && r.kind === 'safe' && r.recoveryNonce <= BigInt(rec.recoveryNonce))) throw new HttpError(409, 'RECOVERY_IN_FLIGHT', 'its transaction landed or could not be read: nothing released, look again')
       }
       // The record must be the one read: same object, state and transaction.
       const now = acc.guardianRecovery ?? acc.guardianRecoveryDone

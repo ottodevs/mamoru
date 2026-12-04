@@ -344,6 +344,16 @@ export class GuardianRecoveryRelay {
     }
   }
 
+  /** The transaction has a successful receipt (it landed). False when it has none or reverted. A failed read throws. */
+  async txLanded(hash: Hex): Promise<boolean> {
+    try {
+      return (await this.deps.client.getTransactionReceipt({ hash })).status === 'success'
+    } catch (e) {
+      if (e instanceof TransactionReceiptNotFoundError) return false
+      throw e
+    }
+  }
+
   /** The call must succeed when the relayer makes it now; a revert refuses before anything is paid. */
   private async simulate(call: { to: Address; data: Hex }, code: string): Promise<void> {
     try {
