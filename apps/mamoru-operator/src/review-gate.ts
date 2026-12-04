@@ -12,8 +12,8 @@
 // - the chain tail does not watch the Safe from that review's block on (funding-tail.ts covers: running, witnessed,
 //   keeping up, gap-free, nothing newer of the Safe, no recent reorg): without it nothing says the Safe did not move;
 // - a position was out of its range at that review (its wait and cooldown rules run on time), or the light read failed,
-//   or a pool's tick moved more than REVIEW_BAND_TICKS from the full review's, or crossed the edge of one of the
-//   account's positions there.
+//   or a pool's tick moved more than REVIEW_BAND_TICKS (at most REVIEW_BAND_SPACINGS tick spacings) from the full
+//   review's, or crossed the edge of one of the account's positions there.
 // The light read never stands in for the observation: no decision is made on it, and every operation is decided on
 // the full review's own observation, read in that review.
 
@@ -21,6 +21,10 @@
 export const REVIEW_FULL_MAX_MS = 3_600_000
 /** How far (ticks, about 0.5 % of price) a pool's tick may move from the last full review's before a full review. */
 export const REVIEW_BAND_TICKS = 50
+/** And at most this many tick spacings: a stable pair (spacing 1) gets 10 ticks, about 0.1 %. */
+export const REVIEW_BAND_SPACINGS = 10
+/** A pool no engine asked for in this many read periods is no longer read. */
+export const SLOT0_KEEP_PERIODS = 10
 
 /** What the last full review saw, for the gate: when it started (ms), its block, the Safe and its pools' ticks. */
 export type FullView = {
@@ -29,7 +33,7 @@ export type FullView = {
   safe: string
   deployed: boolean
   /** Each pool the observation read (address lowercase) and its tick then. */
-  pools: { address: string; tick: number }[]
+  pools: { address: string; tick: number; tickSpacing: number }[]
   /** The account's positions with liquidity: their pool (address lowercase) and range. */
   ranges: { address: string; tickLower: number; tickUpper: number }[]
 }
@@ -45,7 +49,8 @@ export type Slot0Read = (addresses: readonly string[]) => Promise<Map<string, nu
  * union of the pools any of them asked for. A read in flight is joined when it covers what is asked.
  */
 export class SharedSlot0 {
-  private readonly known = new Set<string>()
+  /** Pool to when (ms) an engine last asked for it. */
+  private readonly known = new Map<string, number>()
   private last: { at: number; ticks: Map<string, number | null> } | null = null
   private inflight: { addresses: Set<string>; p: Promise<Map<string, number | null>> } | null = null
   private readonly st = { reads: 0, served: 0 }
@@ -58,13 +63,15 @@ export class SharedSlot0 {
 
   async ticks(addresses: readonly string[]): Promise<Map<string, number | null>> {
     const want = addresses.map((a) => a.toLowerCase())
-    for (const a of want) this.known.add(a)
+    const now = this.now()
+    for (const a of want) this.known.set(a, now)
+    for (const [a, at] of this.known) if (now - at > SLOT0_KEEP_PERIODS * this.ttlMs) this.known.delete(a)
     this.st.served++
     const last = this.last
     if (last && this.now() - last.at < this.ttlMs && want.every((a) => last.ticks.has(a))) return last.ticks
     const f = this.inflight
     if (f && want.every((a) => f.addresses.has(a))) return f.p
-    const all = new Set(this.known)
+    const all = new Set(this.known.keys())
     const startedAt = this.now()
     const p = this.read([...all]).then((ticks) => {
       if (!this.last || startedAt >= this.last.at) this.last = { at: startedAt, ticks }
@@ -157,7 +164,7 @@ export class ReviewGate {
     for (const p of v.pools) {
       const t = ticks.get(p.address)
       if (t === null || t === undefined) return { full: true, reason: 'light-failed' }
-      if (Math.abs(t - p.tick) > band) return { full: true, reason: 'out-of-band' }
+      if (Math.abs(t - p.tick) > Math.min(band, REVIEW_BAND_SPACINGS * Math.max(1, p.tickSpacing))) return { full: true, reason: 'out-of-band' }
     }
     for (const r of v.ranges) {
       const t = ticks.get(r.address)

@@ -403,11 +403,9 @@ export function fullViewOf(obs: Pick<Observation, 'block' | 'account' | 'pools' 
     block: obs.block.number,
     safe: obs.account.address.toLowerCase(),
     deployed: obs.account.deployed,
-    pools: obs.pools.map((p) => ({ address: p.address.toLowerCase(), tick: p.tick })),
-    ranges: obs.positions.flatMap((p) => {
-      const address = p.pool !== null && p.liquidity > 0n ? byName.get(p.pool) : undefined
-      return address ? [{ address, tickLower: p.tickLower, tickUpper: p.tickUpper }] : []
-    }),
+    pools: obs.pools.map((p) => ({ address: p.address.toLowerCase(), tick: p.tick, tickSpacing: p.tickSpacing })),
+    // A position whose pool the observation did not read keeps a range on no pool: the gate then always asks a full review.
+    ranges: obs.positions.flatMap((p) => (p.pool !== null && p.liquidity > 0n ? [{ address: byName.get(p.pool) ?? `unread:${p.pool}`, tickLower: p.tickLower, tickUpper: p.tickUpper }] : [])),
   }
 }
 
@@ -1144,7 +1142,7 @@ type Prepared = {
 /** otto/mamoru#430: the part of a Stop's builder input its plan chooses. */
 type StopPlan = Pick<StopInput, 'revokes' | 'positions' | 'deadline' | 'vaultExits' | 'swaps'>
 
-type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** otto/mamoru#534: a review is running (from its timer or a fleet tick's kick). */ reviewing?: boolean; /** otto/mamoru#534: starts the review now, in place of the timer. */ kick?: () => void; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** otto/mamoru#530: when (ms) the restart floor this loop set is past, until a review decides; the quick reviews it took, and the delay of the next one. */ floorAt?: number; floorRetries?: number; floorRetryMs?: number; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
+type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** otto/mamoru#534: a review is running (from its timer or a fleet tick's kick). */ reviewing?: boolean; /** otto/mamoru#502: the last review asked for another at once: the next one is full, whatever the gate knows. */ wantFull?: boolean; /** otto/mamoru#534: starts the review now, in place of the timer. */ kick?: () => void; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** otto/mamoru#530: when (ms) the restart floor this loop set is past, until a review decides; the quick reviews it took, and the delay of the next one. */ floorAt?: number; floorRetries?: number; floorRetryMs?: number; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
 
 const ENGINE_STATE: Record<OpRecord['state'], OpView['state'] | null> = {
   proposed: 'proposed',
@@ -1443,7 +1441,7 @@ export class Operator {
     const tailWatch = this.tailWatch
     this.reviewGate = tailWatch
       ? new ReviewGate({
-          slot0: new SharedSlot0((pools) => this.readTicks(pools), cfg.reviewMs),
+          slot0: new SharedSlot0((pools) => this.readTicks(pools), Math.max(1_000, Math.floor(cfg.reviewMs / 2))),
           watched: (safe, block, deployed, at) => tailWatch.covers(safe, { block, deployed, at }),
         })
       : null
@@ -10260,7 +10258,8 @@ export class Operator {
             runner.reviewedAt = startedAt
             runner.transientRetried = false
             // otto/mamoru#502: what this full review saw, for the gate; and the tail asked to watch the Safe from its block.
-            if (this.reviewGate) {
+            // Only in scope: off, the tail is asked nothing more than before.
+            if (this.reviewGate && this.inScope(acc, 'review_event_driven')) {
               this.reviewGate.noteFull(acc.accountKey, fullViewOf(r.observation, startedAt))
               this.tailWatch?.watch(acc.accountKey, r.observation.account.address, r.observation.block.number)
             }
@@ -10307,6 +10306,9 @@ export class Operator {
             runner.floorRetryMs = undefined
           }
           this.setFollowUps(acc, runner, next.followUps)
+          // otto/mamoru#502: this review left the next one something to do (the mint after a swap, a retry): a full one,
+          // even when the follow-up count is spent or over the RPC budget.
+          runner.wantFull = g.more
           runner.nextAt = Date.now() + next.ms
           runner.timer = setTimeout(() => scoped('review', tick), next.ms)
         }
@@ -10350,7 +10352,7 @@ export class Operator {
   private reviewOpen(acc: AccountState, runner: Runner): boolean {
     const j = runner.engine.journal
     if (j.live !== null || j.ops.some((o) => o.state === 'included')) return true
-    if ((runner.followUps ?? 0) > 0 || runner.transientRetried || runner.floorPending || runner.floorAt !== undefined) return true
+    if (runner.wantFull || (runner.followUps ?? 0) > 0 || runner.transientRetried || runner.floorPending || runner.floorAt !== undefined) return true
     if ((runner.waiting?.length ?? 0) > 0 || (runner.rangeHolds?.length ?? 0) > 0) return true
     return runner.engine.cfg.release !== undefined || !!acc.oneAuth?.remote
   }
