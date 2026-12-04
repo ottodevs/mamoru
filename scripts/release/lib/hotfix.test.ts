@@ -90,7 +90,8 @@ describe('hotfixStep: build, beta, soak, production, beta back', () => {
   })
   it('a beta smoke test that failed: beta goes back, and the next run retries with a fresh soak', () => {
     const failed = [...baseRecords, rec('beta', H, hoursAgo(1), { hotfixPr: 540, smokeOk: false })]
-    expect(hotfixStep(input({ branchHead: H, records: failed }))).toMatchObject({ kind: 'restore-beta' })
+    // The run that puts beta back stops there: it never deploys the failed build again in the same run.
+    expect(hotfixStep(input({ branchHead: H, records: failed }))).toMatchObject({ kind: 'restore-beta', stop: true })
     const back = [...failed, rec('beta', B, hoursAgo(0.9))]
     expect(hotfixStep(input({ branchHead: H, records: back }))).toMatchObject({ kind: 'beta', sha: H })
     // A retry that passes soaks from its own deploy, and ships.
@@ -105,6 +106,9 @@ describe('hotfixStep: build, beta, soak, production, beta back', () => {
     const lowered = [...baseRecords, rec('beta', H, hoursAgo(1.2), { hotfixPr: 540, soakHours: 4 }), rec('beta', H, hoursAgo(1), { hotfixPr: 540, soakHours: 0.5 })]
     expect(promisedSoak(lowered, H, 540)).toBe(4)
     expect(hotfixStep(input({ branchHead: H, records: lowered }))).toMatchObject({ kind: 'wait' })
+    // A retry after a failed smoke test asks the promised soak again, whatever this run asks.
+    const retry = [...baseRecords, rec('beta', H, hoursAgo(2), { hotfixPr: 540, soakHours: 4, smokeOk: false }), rec('beta', B, hoursAgo(1))]
+    expect(hotfixStep(input({ branchHead: H, records: retry }))).toMatchObject({ kind: 'beta', minHours: 4 })
   })
   it('once production runs it, beta goes back to origin/beta, then it is done', () => {
     const shipped = [...baseRecords, rec('beta', H, hoursAgo(1), { hotfixPr: 540 }), rec('prod', H, hoursAgo(0.1), { hotfixPr: 540, hotfix: 'withdrawals answer 500' })]
@@ -115,7 +119,7 @@ describe('hotfixStep: build, beta, soak, production, beta back', () => {
   })
   it('a hotfix that failed in production is not tried again; beta goes back first', () => {
     const rolled = [...baseRecords, rec('beta', H, hoursAgo(1), { hotfixPr: 540 }), rec('prod', H, hoursAgo(0.1), { hotfixPr: 540, smokeOk: false, rolledBack: true })]
-    expect(hotfixStep(input({ branchHead: H, records: rolled }))).toMatchObject({ kind: 'restore-beta' })
+    expect(hotfixStep(input({ branchHead: H, records: rolled }))).toMatchObject({ kind: 'restore-beta', stop: true })
     const back = [...rolled, rec('beta', B, hoursAgo(0.05))]
     expect(hotfixStep(input({ branchHead: H, records: back }))).toMatchObject({ kind: 'refuse' })
     expect(hotfixStep(input({ branchHead: H, records: back })).reason).toContain('failed in production')

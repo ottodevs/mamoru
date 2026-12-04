@@ -25,6 +25,12 @@ export type ReleaseRecord = {
   decidedBy?: string
 }
 
+/** The soak promised for a hotfix build (otto/mamoru#533): the largest asked by any of its beta deploys. A later deploy
+ * never lowers it. */
+export function promisedSoak(records: readonly ReleaseRecord[], sha: string, pr: number): number {
+  return Math.max(0, ...records.filter((r) => r.env === 'beta' && r.sha === sha && r.hotfixPr === pr).map((r) => r.soakHours ?? 0))
+}
+
 export function releaseLogPath(): string {
   return process.env.MAMORU_RELEASE_LOG ?? `${homedir()}/.local/state/mamoru-app/releases.jsonl`
 }
