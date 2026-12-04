@@ -80,7 +80,7 @@ const kindOf = (v: unknown): KeyBackupProof['kind'] | null => (KINDS.includes(v 
  * The second method the request names, checksummed, and the account it gives: a wallet is a second owner, a recovery file
  * the guardian of the recovery module (#512). Null when it is not an address or cannot be that.
  */
-function backupOf(v: unknown, kind: BackupProof['kind'], row: PendingRow): { backup: Hex0x; account: ReturnType<typeof counterfactualAccount> } | null {
+function backupOf(v: unknown, kind: KeyBackupProof['kind'], row: PendingRow): { backup: Hex0x; account: ReturnType<typeof counterfactualAccount> } | null {
   if (typeof v !== 'string' || !isAddress(v, { strict: false })) return null
   const backup = getAddress(v)
   const passkey = { x: row.passkey_x, y: row.passkey_y }
@@ -102,7 +102,7 @@ const b64url = (b: Uint8Array) => {
  * SHA-256 over a text naming the account, the kind, the address and the nonce. Without the passkey's signature over it,
  * whoever holds the session cookie could put their own address in as the second method.
  */
-export async function bindChallenge(p: { account: Hex0x; kind: BackupProof['kind']; address: Hex0x; nonce: string }): Promise<string> {
+export async function bindChallenge(p: { account: Hex0x; kind: KeyBackupProof['kind']; address: Hex0x; nonce: string }): Promise<string> {
   const text = `Mamoru second method\nAccount: ${getAddress(p.account)}\nKind: ${p.kind}\nAddress: ${getAddress(p.address)}\nNonce: ${p.nonce}`
   return b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))))
 }
