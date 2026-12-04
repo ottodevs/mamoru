@@ -1,13 +1,19 @@
+import { Database } from 'bun:sqlite'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, test } from 'bun:test'
 import { encodeFunctionData, encodeFunctionResult, getAddress, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
+import { encodeWebAuthnSignature } from '@mamoru/account/live'
+import { passkeyOwner, passkeyProofChallenge } from '@mamoru/account/passkey-owner'
 import { multiSendCallOnly } from '@mamoru/account/safe'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { BACKUP_CHALLENGE_TTL_MS, confirmedOwnerSet, preparedMismatch } from '../../src/api/accounts/backup-owner.ts'
 import { reconciledOwnerSet } from '../../src/api/accounts/owner-set.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
+import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../../packages/scenarios/webauthn/index.ts'
 import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
 
 // otto/mamoru#507: the Worker side of the backup owner relay. A challenge is single use, bound to one account and one
@@ -392,5 +398,75 @@ describe('backup owner relay, Worker side (#507)', () => {
     // a Monad sleeve whose chain is not ready reads as unknown (404); a ready one is refused as not offered (409)
     expect([404, 409]).toContain(res.status)
     expect(w.seen).toHaveLength(0)
+  })
+})
+
+describe('a second passkey as backup owner (#496)', () => {
+  const hex = (v: bigint) => `0x${v.toString(16).padStart(64, '0')}` as Hex
+  /** The proof a second passkey gives for a challenge: WebAuthn over the EIP-191 hash of the text, with its key. */
+  const passkeyProof = (c: Challenge, by: SoftwarePasskey, key: SoftwarePasskey = by) => ({
+    nonce: c.nonce,
+    proof: { kind: 'passkey', address: c.backup, message: c.message, signature: encodeWebAuthnSignature(by.assert(passkeyProofChallenge(c.message))), passkey: { x: hex(key.x), y: hex(key.y) } },
+  })
+  const second = new SoftwarePasskey(PASSKEY_SCALARS.a2)
+  const proxy = passkeyOwner(second.x, second.y, baseRegistry).address
+
+  test('challenge, prepare and submit: the proxy is named with kind passkey, the key reaches the operator, the owner set is recorded', async () => {
+    const w = world()
+    const o = await w.owner(PASSKEY_A)
+    const c = await challenge(o, proxy, 'passkey')
+    expect(w.h.db.raw.query('SELECT kind FROM backup_owner_challenges WHERE nonce = ?').get(c.nonce)).toEqual({ kind: 'passkey' })
+    const res = await o.post('/prepare', passkeyProof(c, second))
+    expect(res.status).toBe(200)
+    expect(w.seen[0]!.body).toMatchObject({ backup: proxy, proof: { kind: 'passkey', address: proxy, passkey: { x: hex(second.x), y: hex(second.y) } } })
+    expect(w.h.db.raw.query('SELECT backup, backup_kind, owners_json FROM account_owner_sets WHERE account_key = ?').get(o.accountKey)).toEqual({ backup: proxy, backup_kind: 'passkey', owners_json: null })
+    w.chain.owners = [proxy, SIGNER]
+    w.onSubmit((safe) => ({ status: 200, body: { state: 'done', chainId: 8453, safe, backup: proxy, owners: [proxy, SIGNER], txHash: `0x${'cd'.repeat(32)}` } }))
+    expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(200)
+    expect(w.recorded(o.accountKey)).toEqual([proxy, SIGNER])
+  })
+
+  test('refused before the operator: signed by another key, a missing key, the passkey that signs in, a wallet proof on a passkey challenge', async () => {
+    const w = world()
+    const o = await w.owner(PASSKEY_A)
+    const first = new SoftwarePasskey(PASSKEY_SCALARS.a1)
+    const refused = async (body: unknown) => {
+      const res = await o.post('/prepare', body)
+      expect(res.status).toBe(400)
+      expect(((await res.json()) as { code: string }).code).toBe('BACKUP_PROOF_REFUSED')
+    }
+    await refused(passkeyProof(await challenge(o, proxy, 'passkey'), first, second))
+    const noKey = passkeyProof(await challenge(o, proxy, 'passkey'), second) as { proof: Record<string, unknown> }
+    delete noKey.proof.passkey
+    await refused(noKey)
+    // The account's own passkey behind a proxy is the same method twice.
+    const own = passkeyOwner(first.x, first.y, baseRegistry).address
+    await refused(passkeyProof(await challenge(o, own, 'passkey'), first))
+    await refused(await proofBody(await challenge(o, backupKey.address, 'passkey'), backupKey, 'wallet'))
+    expect(w.seen).toHaveLength(0)
+    expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM account_owner_sets').get()).toEqual({ n: 0 })
+  })
+
+  test('migrations/d1/*_backup_kind_passkey.sql keeps every row and index, and takes passkey', () => {
+    const dir = join(import.meta.dir, '../../../../migrations/d1')
+    const files = readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()
+    const mine = files.find((f) => f.endsWith('_backup_kind_passkey.sql'))!
+    const db = new Database(':memory:', { strict: true })
+    for (const f of files) if (f !== mine) db.exec(readFileSync(join(dir, f), 'utf8'))
+    const B = '0x' + '12'.repeat(20)
+    const n = 'n'.repeat(43)
+    db.exec(`INSERT INTO backup_owner_challenges (nonce, account_key, backup, kind, issued_at, expires_at, used_at) VALUES ('${n}', 'k1', '${B}', 'wallet', 'i', 5, 6)`)
+    db.exec(`INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, owners_json, home_tx, updated_at) VALUES ('k1', '${B}', 'wallet', 'v', '["${B}"]', '0xt', 'u')`)
+    const insertPasskey = () => db.exec(`INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES ('k2', '${B}', 'passkey', 'v', 'u')`)
+    expect(insertPasskey).toThrow(/CHECK/)
+    const before = [db.query('SELECT * FROM backup_owner_challenges').all(), db.query('SELECT * FROM account_owner_sets').all()]
+    db.exec(readFileSync(join(dir, mine), 'utf8'))
+    expect([db.query('SELECT * FROM backup_owner_challenges').all(), db.query('SELECT * FROM account_owner_sets').all()]).toEqual(before)
+    insertPasskey()
+    db.exec(`INSERT INTO backup_owner_challenges (nonce, account_key, backup, kind, issued_at, expires_at) VALUES ('${'p'.repeat(43)}', 'k2', '${B}', 'passkey', 'i', 5)`)
+    expect(() => db.exec(`INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES ('k3', '${B}', 'other', 'v', 'u')`)).toThrow(/CHECK/)
+    expect(() => db.exec(`INSERT INTO backup_owner_challenges (nonce, account_key, backup, kind, issued_at, expires_at) VALUES ('short', 'k2', '${B}', 'passkey', 'i', 5)`)).toThrow(/CHECK/)
+    expect(db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'backup_owner_challenges' AND sql IS NOT NULL").all()).toEqual([{ name: 'backup_owner_challenges_account' }])
+    expect(db.query("SELECT name FROM sqlite_master WHERE name LIKE '%_new'").all()).toEqual([])
   })
 })

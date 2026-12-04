@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono'
 import { getAddress, isAddress, isAddressEqual, zeroAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { backupOwnerChallenge, BackupOwnerError, isAddOwnerOnly, ownersAfterAdd, safeTxHashOf, sameOwners, SENTINEL, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
+import { proofKey } from '@mamoru/account/passkey-owner'
 import { address, baseRegistry } from '@mamoru/registry'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor } from '../env.ts'
@@ -40,10 +41,11 @@ export const BACKUP_CHALLENGE_TTL_MS = 10 * 60_000
 /** Unspent challenges one account may hold at once. */
 export const BACKUP_OPEN_CHALLENGES = 5
 
-type ChallengeRow = { nonce: string; account_key: string; backup: string; kind: 'recovery-file' | 'wallet'; issued_at: string; expires_at: number; used_at: number | null }
+type ChallengeRow = { nonce: string; account_key: string; backup: string; kind: 'recovery-file' | 'wallet' | 'passkey'; issued_at: string; expires_at: number; used_at: number | null }
 
 // otto/mamoru#512: a recovery file is a guardian of the 7-day recovery module (accounts/guardian.ts), never an owner.
-const KINDS = ['wallet'] as const
+// otto/mamoru#496: a second passkey is an owner through its SafeWebAuthnSignerProxy (the backup address is the proxy).
+const KINDS = ['wallet', 'passkey'] as const
 
 function randomNonce(): string {
   const b = new Uint8Array(32)
@@ -184,10 +186,16 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (!ch) return apiError(c, 404, 'That request is not known or was already used. Start again.', 'BACKUP_CHALLENGE_NOT_FOUND')
     if (ch.expires_at < now) return apiError(c, 410, 'That request expired. Start again.', 'BACKUP_CHALLENGE_EXPIRED')
     // otto/mamoru#512: a recovery file's challenge (issued for a guardian) never adds an owner.
-    if (ch.kind !== 'wallet') return apiError(c, 400, 'A recovery file is set up as a guardian, not as an owner.', 'BACKUP_PROOF_REFUSED')
+    if (ch.kind !== 'wallet' && ch.kind !== 'passkey') return apiError(c, 400, 'A recovery file is set up as a guardian, not as an owner.', 'BACKUP_PROOF_REFUSED')
     const backup = getAddress(ch.backup)
     if (typeof proof.address !== 'string' || !isAddress(proof.address, { strict: false }) || !isAddressEqual(proof.address, backup) || proof.kind !== ch.kind) {
       return apiError(c, 400, 'The signature is not from the backup you named.', 'BACKUP_PROOF_REFUSED')
+    }
+    // otto/mamoru#496: the second passkey must be another key. The account's own passkey behind a proxy is the same method
+    // twice, and the account would still have one way to sign.
+    const key = proof.kind === 'passkey' ? proofKey(proof.passkey) : null
+    if (proof.kind === 'passkey' && (!key || (key.x === BigInt(row.passkey_x) && key.y === BigInt(row.passkey_y)))) {
+      return apiError(c, 400, 'The second passkey must be another passkey than the one that signs in.', 'BACKUP_PROOF_REFUSED')
     }
     try {
       await verifyBackupProof(proof, { account: row.address, nonce: ch.nonce, issuedAt: ch.issued_at, now, maxAgeMs: BACKUP_CHALLENGE_TTL_MS })
@@ -203,7 +211,12 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       console.error(`backup-owner prepare for ${row.account_key} held: ${settled.why}`)
       return apiError(c, 503, 'Mamoru could not confirm the owners of your account just now. Nothing was prepared. Try again in a minute.', 'BACKUP_OWNERS_UNSETTLED')
     }
-    const forwarded = JSON.stringify({ backup, proof: { kind: proof.kind, address: backup, message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at })
+    const forwarded = JSON.stringify({
+      backup,
+      proof: { kind: proof.kind, address: backup, message: proof.message, signature: proof.signature, ...(proof.kind === 'passkey' ? { passkey: proof.passkey } : {}) },
+      nonce: ch.nonce,
+      issuedAt: ch.issued_at,
+    })
     const r = await operatorPost(c, row, 'backup-owner/prepare', forwarded)
     if (r instanceof Response) return r
     if (r.status === 200) {
