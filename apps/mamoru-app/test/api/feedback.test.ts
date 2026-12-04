@@ -72,6 +72,81 @@ function parts(message: string): { own: string[]; blocks: string[] } {
 
 const valid = { kind: 'bug' as const, body: 'The deposit screen is blank on Safari.', route: '/' }
 
+describe('feedback: support cases carry the next SOP-NNN (#484)', () => {
+  const support = (body = 'help') => ({ kind: 'support' as const, body, route: '/add' })
+  const cases = (h: ReturnType<typeof harness>) => h.db.raw.query('SELECT n, feedback_id FROM support_cases ORDER BY n').all() as { n: number; feedback_id: string | null }[]
+
+  test('a support note takes the next number when it is saved, and the root post is titled with it', async () => {
+    const mm = mattermost()
+    const h = harness(() => T0, { env: MM, mattermostFetch: mm.fetch })
+    const a = (await (await send(h, support('one'), { ip: '203.0.113.1' })).json()) as FeedbackResponse
+    const b = (await (await send(h, support('two'), { ip: '203.0.113.2' })).json()) as FeedbackResponse
+    expect(cases(h)).toEqual([{ n: 22, feedback_id: null }, { n: 23, feedback_id: a.id }, { n: 24, feedback_id: b.id }])
+    expect(mm.posts.map((p) => p.message.split('\n').slice(0, 2))).toEqual([
+      ['#### 🎫 SOP-023 · [ayuda] `/add`', `\`${a.id.slice(0, 8)}\``],
+      ['#### 🎫 SOP-024 · [ayuda] `/add`', `\`${b.id.slice(0, 8)}\``],
+    ])
+  })
+
+  test('bug and idea take no number and keep their title', async () => {
+    const mm = mattermost()
+    const h = harness(() => T0, { env: MM, mattermostFetch: mm.fetch })
+    await send(h, { kind: 'bug', body: 'b', route: '/' }, { ip: '203.0.113.1' })
+    await send(h, { kind: 'idea', body: 'i', route: '/' }, { ip: '203.0.113.2' })
+    expect(cases(h)).toEqual([{ n: 22, feedback_id: null }])
+    expect(mm.posts.map((p) => p.message.split('\n')[0]!.replace(/`[0-9a-f]{8}`/, 'ID'))).toEqual(['Feedback (bug) · ID · `/`', 'Feedback (idea) · ID · `/`'])
+  })
+
+  test('a post sent later by the drain keeps the number it was given when saved', async () => {
+    const mm = mattermost()
+    let up = false
+    const fetch = async (input: string, init: RequestInit) => (up ? mm.fetch(input, init) : new Response('down', { status: 503 }))
+    const original = console.error
+    console.error = () => {}
+    try {
+      const h = harness(() => T0, { env: MM, mattermostFetch: fetch })
+      await send(h, support('late'), { ip: '203.0.113.1' })
+      // A case opened by hand in between does not renumber the waiting note.
+      h.db.raw.exec("INSERT INTO support_cases (feedback_id, created_at) VALUES (NULL, 'x')")
+      up = true
+      expect(await drainFeedback(h.db, fetch, h.env, new Date(T0.getTime() + 11 * 60_000), DRAIN_PER_CRON)).toBe(1)
+      expect(mm.posts[0]!.message.split('\n')[0]).toBe('#### 🎫 SOP-023 · [ayuda] `/add`')
+    } finally {
+      console.error = original
+    }
+  })
+
+  test('a case opened by hand and the app share one counter', async () => {
+    const mm = mattermost()
+    const h = harness(() => T0, { env: MM, mattermostFetch: mm.fetch })
+    await send(h, support(), { ip: '203.0.113.1' })
+    const manual = h.db.raw.query("INSERT INTO support_cases (feedback_id, created_at) VALUES (NULL, 'now') RETURNING n").get() as { n: number }
+    expect(manual.n).toBe(24)
+    await send(h, support(), { ip: '203.0.113.2' })
+    expect(mm.posts.map((p) => p.message.split('\n')[0])).toEqual(['#### 🎫 SOP-023 · [ayuda] `/add`', '#### 🎫 SOP-025 · [ayuda] `/add`'])
+  })
+
+  test('numbers grow past 999 without losing the padding below it', async () => {
+    const mm = mattermost()
+    const h = harness(() => T0, { env: MM, mattermostFetch: mm.fetch })
+    h.db.raw.exec("INSERT INTO support_cases (n, feedback_id, created_at) VALUES (998, NULL, 'x')")
+    await send(h, support(), { ip: '203.0.113.1' })
+    await send(h, support(), { ip: '203.0.113.2' })
+    expect(mm.posts.map((p) => p.message.split('\n')[0])).toEqual(['#### 🎫 SOP-999 · [ayuda] `/add`', '#### 🎫 SOP-1000 · [ayuda] `/add`'])
+  })
+
+  test('migration not applied yet: the note is stored and posted with today\'s title', async () => {
+    const mm = mattermost()
+    const h = harness(() => T0, { env: MM, mattermostFetch: mm.fetch })
+    h.db.raw.exec('DROP TABLE support_cases')
+    const res = await send(h, support(), { ip: '203.0.113.1' })
+    expect(res.status).toBe(200)
+    const { id } = (await res.json()) as FeedbackResponse
+    expect(rows(h).length).toBe(1)
+    expect(mm.posts[0]!.message.split('\n')[0]).toBe(`Support request · \`${id.slice(0, 8)}\` · \`/add\``)
+  })
+})
+
 describe('feedback: one button, two paths (#72)', () => {
   test('stores a row with exactly the allowed columns, and the connecting IP never appears in it', async () => {
     const h = harness(() => T0)
@@ -291,11 +366,13 @@ describe('feedback: one button, two paths (#72)', () => {
       expect(mm.posts.length).toBe(4)
       const short = (i: number) => ids[i]!.slice(0, 8)
       expect(mm.posts.map((p) => p.message.split('\n')[0])).toEqual([
-        `Support request · \`${short(1)}\` · \`/\``,
-        `Support request · \`${short(3)}\` · \`/\``,
+        '#### 🎫 SOP-023 · [ayuda] `/`',
+        '#### 🎫 SOP-024 · [ayuda] `/`',
         `Feedback (bug) · \`${short(0)}\` · \`/\``,
         `Feedback (idea) · \`${short(2)}\` · \`/\``,
       ])
+      // The id8 sits on the line below the title, and the numbers were given when the notes were stored (a drained post keeps its own).
+      expect(mm.posts.slice(0, 2).map((p) => p.message.split('\n')[1])).toEqual([`\`${short(1)}\``, `\`${short(3)}\``])
       expect(rows(h).every((r) => r.mm_post_id?.startsWith('mm-post-'))).toBe(true)
       // A later run finds nothing to do.
       expect(await drainFeedback(h.db, fetch, h.env, new Date(now.getTime() + 60_000), DRAIN_PER_CRON)).toBe(0)
@@ -529,7 +606,7 @@ describe('feedback: one button, two paths (#72)', () => {
     expect(mm.posts.length).toBe(1)
     expect(mm.posts[0]).toMatchObject({ url: 'https://chat.example/api/v4/posts', channel_id: 'support-chan', auth: 'Bearer bot-secret-token' })
     expect(parts(mm.posts[0]!.message)).toEqual({
-      own: [`Support request · \`${id.slice(0, 8)}\` · \`/add\``, 'Message:', 'Contact, as typed by the sender:'],
+      own: ['#### 🎫 SOP-023 · [ayuda] `/add`', `\`${id.slice(0, 8)}\``, 'Message:', 'Contact, as typed by the sender:'],
       blocks: ['My deposit never arrived.\nSent 20 USDC.', 'ot@\u200bexample.com'],
     })
     expect(rows(h)[0]!.mm_post_id).toBe('mm-post-1')
@@ -542,7 +619,7 @@ describe('feedback: one button, two paths (#72)', () => {
     const owner = (await reg.json()) as OwnerResponse
     await send(h, { kind: 'support', body: 'help', route: '/', attachAccount: true }, { cookie: sessionCookie(reg) })
     const { own } = parts(mm.posts[0]!.message)
-    expect(own[1]).toBe(`Account attached by the sender: \`${owner.accountKey}\``)
+    expect(own[2]).toBe(`Account attached by the sender: \`${owner.accountKey}\``)
     expect(mm.posts[0]!.message.indexOf('Account attached')).toBeLessThan(mm.posts[0]!.message.indexOf('Message:'))
   })
 
@@ -584,8 +661,9 @@ describe('feedback: one button, two paths (#72)', () => {
     const message = mm.posts[0]!.message
     const { own, blocks } = parts(message)
     // Outside the blocks there is only what Mamoru wrote: the title and its two labels. No account line: none was attached.
-    expect(own).toEqual([own[0]!, 'Message:', 'Contact, as typed by the sender:'])
-    expect(own[0]).toMatch(/^Support request · `[0-9a-f]{8}` · `\/`$/)
+    expect(own).toEqual([own[0]!, own[1]!, 'Message:', 'Contact, as typed by the sender:'])
+    expect(own[0]).toBe('#### 🎫 SOP-023 · [ayuda] `/`')
+    expect(own[1]).toMatch(/^`[0-9a-f]{8}`$/)
     expect(blocks.length).toBe(2)
     // The sender's text is all there, as text: nothing was dropped but the characters that cannot be shown safely.
     for (const piece of ['@\u200bchannel @\u200ball @\u200bhere @\u200bsomeone', 'https://evil.example/phish', '![x](https://evil.example/pixel.png)', '===', '    indented code', '\\[x^2\\]', '> quote']) expect(blocks[0]).toContain(piece)
