@@ -73,6 +73,12 @@ export type WatchedRead = { block: bigint; deployed: boolean; at: number | undef
 export class FundingTailWatch {
   /** Safe (lowercase) to the accounts whose funding read it. At most MAX_WATCHED_SAFES. */
   private readonly safes = new Map<string, Set<string>>()
+  /**
+   * otto/mamoru#541: Safe (lowercase) to the tail's cursor when it (re)entered the list. Logs of it the tail told before
+   * were not recorded (a pruned Safe's selections may still be read: they are left to the tail's TTL, and learn does not
+   * rewind a live one), so only reads at or after this block are covered.
+   */
+  private readonly enteredAt = new Map<string, bigint>()
   /** Safe (lowercase) to when a funding read last asked for it (ms). */
   private readonly askedAt = new Map<string, number>()
   /** Safe (lowercase) to the newest block of a log the tail told of it. */
@@ -102,6 +108,7 @@ export class FundingTailWatch {
       if (this.safes.size >= MAX_WATCHED_SAFES) this.prune()
       if (this.safes.size >= MAX_WATCHED_SAFES) return
       this.safes.set(s, (keys = new Set()))
+      this.enteredAt.set(s, this.tail.reached() ?? 0n)
     }
     keys.add(accountKey)
     this.askedAt.set(s, this.now())
@@ -113,6 +120,7 @@ export class FundingTailWatch {
     const s = safe.toLowerCase()
     if (!r.deployed || r.at === undefined || !this.safes.has(s) || !isChainId(this.chainId)) return false
     if (r.at < this.reorgAt + FUNDING_REORG_SETTLE_MS) return false
+    if (r.block < (this.enteredAt.get(s) ?? 0n)) return false
     const last = this.lastAt.get(s)
     if (last !== undefined && last > r.block) return false
     const cursor = this.tail.reached()
@@ -133,13 +141,17 @@ export class FundingTailWatch {
    */
   private prune(): void {
     const now = this.now()
+    const moved = new Set<string>()
     for (const [s, keys] of this.safes) {
       if (now - (this.askedAt.get(s) ?? Number.NEGATIVE_INFINITY) < WATCHED_SAFE_IDLE_MS) continue
       this.safes.delete(s)
       this.askedAt.delete(s)
+      this.enteredAt.delete(s)
       this.lastAt.delete(s)
-      for (const k of keys) this.moved(k)
+      for (const k of keys) moved.add(k)
     }
+    // After the loop: a listener that reads funding again (and so calls watch) never runs mid-prune.
+    for (const k of moved) this.moved(k)
   }
 
   private onEvent(e: TailEvent): void {
