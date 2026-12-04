@@ -18,9 +18,10 @@ function fakeGh(views: string[], heads: string[], diffs: (string | Error)[] = []
         calls.push('view')
         return { headRefOid: views[v++]!, title: 't' }
       },
-      diff: async () => {
+      // Bound to the PR it is given, as review-pr.ts asks GitHub for the diff of that head's sha.
+      diff: async (pr: Pr) => {
         calls.push('diff')
-        const x = diffs[d++] ?? `diff@${views[v - 1]}`
+        const x = diffs[d++] ?? `diff@${pr.headRefOid}`
         if (x instanceof Error) throw x
         return x
       },
@@ -54,10 +55,14 @@ describe('readSettledPr (otto/mamoru#509)', () => {
   })
 
   it('a gh read that fails is retried the same way', async () => {
-    const gh = fakeGh(['abc1234', 'abc1234'], ['abc1234'], [new Error('HTTP 502\nmore'), 'the diff'])
-    const r = await readSettledPr(gh.io, { tries: 3, waitMs: 10 })
+    const failed = Object.assign(new Error('Failed with exit code 1'), { stderr: Buffer.from('gh: HTTP 502\nmore') })
+    const gh = fakeGh(['abc1234', 'abc1234'], ['abc1234'], [failed, 'the diff'])
+    const lines: string[] = []
+    const r = await readSettledPr({ ...gh.io, log: (l) => lines.push(l) }, { tries: 3, waitMs: 10 })
     expect(r).toEqual({ pr: { headRefOid: 'abc1234', title: 't' }, diff: 'the diff' })
     expect(gh.slept).toEqual([10])
+    // gh's stderr, not Bun's "Failed with exit code 1", names the failure.
+    expect(lines[0]).toContain('read failed: gh: HTTP 502 while reading the PR')
   })
 
   it('a head that keeps moving stops after `tries` reads, with every move in the reason and no wait after the last', async () => {

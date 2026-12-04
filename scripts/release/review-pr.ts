@@ -72,13 +72,15 @@ const picked = pickModel(opt('model', 'auto'), last, await seatRemaining())
 if ('error' in picked) stop(picked.error)
 const model = picked.model
 
-type Pr = { title: string; body: string; headRefOid: string; state: string; comments: { body: string }[] }
+type Pr = { title: string; body: string; headRefOid: string; baseRefName: string; state: string; comments: { body: string }[] }
 // The diff and the checkout must be the same revision: a push in between would review one against the other. Right
 // after a push GitHub's head lags a few seconds, so a moved head is read again before it is an error (otto/mamoru#509).
 const settled = await readSettledPr<Pr>({
-  view: async () => JSON.parse(await $`gh pr view ${number} -R ${REPO} --json title,body,headRefOid,state,comments`.text()) as Pr,
-  diff: () => $`gh pr diff ${number} -R ${REPO}`.text(),
-  head: () => $`gh pr view ${number} -R ${REPO} --json headRefOid -q .headRefOid`.text(),
+  view: async () => JSON.parse(await $`gh pr view ${number} -R ${REPO} --json title,body,headRefOid,baseRefName,state,comments`.quiet().text()) as Pr,
+  // The diff of that exact head (what `gh pr diff` shows: base...head from their merge base), asked for by sha so it
+  // cannot be another revision than the one checked out below, whatever GitHub's PR views lag.
+  diff: (p) => $`gh api ${`repos/${REPO}/compare/${p.baseRefName}...${p.headRefOid}`} -H ${'Accept: application/vnd.github.diff'}`.quiet().text(),
+  head: () => $`gh pr view ${number} -R ${REPO} --json headRefOid -q .headRefOid`.quiet().text(),
   sleep: (ms) => Bun.sleep(ms),
   log: (line) => console.log(`review:pr #${number}: ${line}`),
 })
