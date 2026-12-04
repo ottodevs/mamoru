@@ -298,3 +298,23 @@ describe('the deposit_first_empty flag on the session (otto/mamoru#521)', () => 
     expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).depositFirst).toBe(true)
   })
 })
+
+describe('the stopped_in_signature_band flag on the session (otto/mamoru#516)', () => {
+  const inBand = (h: ReturnType<typeof harness>, accounts: string | null) =>
+    h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('stopped_in_signature_band', 1, 'ot', 'test', '2026-12-04T00:00:00Z', ?)`).run(accounts)
+
+  test('off: the session has no stoppedInBand field', async () => {
+    const h = harness()
+    const { cookie } = await owner(h)
+    expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).stoppedInBand).toBeUndefined()
+  })
+
+  test('scoped to this account: stoppedInBand true; scoped to another: absent', async () => {
+    const h = harness()
+    const { cookie, base } = await owner(h)
+    inBand(h, 'someone_else')
+    expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).stoppedInBand).toBeUndefined()
+    inBand(h, base.accountKey)
+    expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).stoppedInBand).toBe(true)
+  })
+})

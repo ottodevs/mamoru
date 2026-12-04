@@ -192,7 +192,7 @@ const signTwoApproval = (): Partial<FundingView> => ({
 })
 const sleeveState = { sleeves: monadOn || signTwo ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453), sleeveOf(MONAD_FIXTURE_KEY, 143)] : monadUpgrade ? [sleeveOf(FIXTURE_ACCOUNT_KEY, 8453)] : null }
 // otto/mamoru#473: the kit band shows until the kit is saved; ?kitsaved (dev only) starts with it saved.
-const sessionNow = (): SessionView => ({ ...fixtureSession, recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
 const renewdue = param('renewdue')
@@ -285,6 +285,14 @@ const reportFail = userReport && param('reportfail')
 // &withdrawn: it had money, all withdrawn (History keeps the rows). &inflight: Base is at 0 but USDC is on its way from
 // Monad (the money map's transfer), so the dashboard shows as usual. With &renewdue: a signature waits on top.
 const depositFirst = param('depositfirst')
+// ?stopped (dev only, otto/mamoru#516): an account that ran and was stopped (Stop sent): 19.90 USDC idle, no position.
+// &band: the stopped_in_signature_band flag on, so it shows in the signature band instead of a frame note.
+const stoppedOn = param('stopped')
+const stoppedBand = stoppedOn && param('band')
+const stoppedOps = (): OpView[] => [
+  { opId: 'own-1-activate', kind: 'activate', state: 'confirmed', txHash: `0x${'2'.repeat(64)}`, updatedAt: '2026-11-20T09:04:00.000Z' },
+  { opId: 'own-2-exit', kind: 'exit', state: 'confirmed', txHash: `0x${'3'.repeat(64)}`, updatedAt: '2026-12-01T17:30:00.000Z' },
+] as OpView[]
 const dfWithdrawn = depositFirst && param('withdrawn')
 const dfInflight = depositFirst && param('inflight')
 const dfOps = (): OpView[] => {
@@ -311,9 +319,11 @@ const dfFunding = (): Partial<FundingView> => ({
     : {}),
 })
 const liveState = {
-  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(signTwo ? signTwoApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (dashboardV7 ? placedV7() : placedThree()) : {}), ...(depositFirst ? dfFunding() : {}) } as FundingView,
+  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(signTwo ? signTwoApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (dashboardV7 ? placedV7() : placedThree()) : {}), ...(depositFirst ? dfFunding() : {}), ...(stoppedOn ? { deployed: true, active: false, positions: [], usdc: '19900000' } : {}) } as FundingView,
   ops: (dfWithdrawn
     ? dfOps()
+    : stoppedOn
+    ? stoppedOps()
     : overcap
     ? [{ opId: 'own-1-activate', kind: 'activate', state: 'failed', code: 'DEPOSIT_OVER_CAP', amountUsdc: OVER_CAP_USDC, capUsdc: fixtureFunding.capUsdc, updatedAt: new Date().toISOString() }]
     : rowan === 'v23'

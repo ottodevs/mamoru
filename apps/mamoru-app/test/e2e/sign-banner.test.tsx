@@ -19,6 +19,13 @@ describe('signCases', () => {
     expect(signCases({ approval: null, start: false, one: true, leave: false })).toEqual(['one'])
     expect(signCases({ approval: null, start: false, one: false, leave: false })).toEqual([])
   })
+  test('otto/mamoru#516: a stopped account comes after an approval that has stopped Mamoru, before renewals due', () => {
+    expect(signCases({ approval: a({ paused: true }), stopped: true, start: false, one: false, leave: false })).toEqual(['approval', 'stopped'])
+    expect(signCases({ approval: a({ expired: true }), stopped: true, start: false, one: false, leave: true })).toEqual(['approval', 'stopped', 'leave'])
+    expect(signCases({ approval: a({ renewDue: true }), stopped: true, start: false, one: false, leave: false })).toEqual(['stopped', 'approval'])
+    expect(signCases({ approval: null, stopped: true, start: false, one: false, leave: false })).toEqual(['stopped'])
+    expect(signCases({ approval: null, stopped: false, start: false, one: false, leave: false })).toEqual([])
+  })
 })
 
 describe('the band', () => {

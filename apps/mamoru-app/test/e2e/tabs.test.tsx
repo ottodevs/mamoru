@@ -278,6 +278,22 @@ describe('notices about funds, a signature or a pending action are in the frame,
       expect(html.match(/data-testid="restart"/g)?.length).toBe(1)
     }
   })
+  test('otto/mamoru#516, flag stopped_in_signature_band: a stopped account is in the signature band on every tab, same text, one restart, no frame note', async () => {
+    const f = still()
+    const stopped: FundingView = { ...f, active: false, positions: [], money: undefined }
+    const ops: OpView[] = [{ opId: 'own-1-activate', kind: 'activate', state: 'confirmed', updatedAt: '2026-11-01T00:00:00.000Z' } as OpView]
+    for (const path of TABS) {
+      const { html, text } = await page(path, { ...saved, stoppedInBand: true }, stopped, ops)
+      expect(html).toContain('data-testid="stopped"')
+      expect(html).not.toContain('data-testid="stopped-note"')
+      expect(text).toContain('Needs your signature Mamoru is stopped. Your money stays in your account. One tap with your passkey. Sign')
+      expect(html.match(/data-testid="restart"/g)?.length).toBe(1)
+      // The band sits above the tab's header, like every signature.
+      expect(html.indexOf('data-testid="stopped"')).toBeLessThan(html.indexOf('data-testid="tab-head"'))
+    }
+    // A running account: no band for it, flag or not.
+    expect((await page('/', { ...saved, stoppedInBand: true }, still())).html).not.toContain('data-testid="stopped"')
+  })
   test('an operation to approve again: on every tab while it is the last of its kind the owner sent, for a week', async () => {
     const failed = { opId: 'own-20-transfer', kind: 'transfer', state: 'failed', amountUsdc: '5000000', updatedAt: new Date(Date.now() - 3_600_000).toISOString() } as OpView
     for (const path of TABS) expect(inFrame((await page(path, saved, still(), [failed, ...v23Ops()])).html, 'retry-note')).toBe(true)

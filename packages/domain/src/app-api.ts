@@ -33,6 +33,8 @@ export type SessionView = {
   depositFirst?: boolean
   /** otto/mamoru#475: the /ops flag user_report covers this account: Portfolio shows REPORT and GET .../report answers. Absent = off. */
   userReport?: boolean
+  /** otto/mamoru#516: the /ops flag stopped_in_signature_band covers this account: a stopped account shows in the signature band with its restart. Absent = off. */
+  stoppedInBand?: boolean
 }
 
 /** otto/mamoru#489: backupEligible false = device-bound (lost with the device); true + backedUp = synced by a password manager or platform. */

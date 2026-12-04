@@ -1329,13 +1329,15 @@ export function ApprovalRow({ approval, onOpen, pos = null }: { approval: NonNul
  * a grant spent), Start, the rest of Start's one approval (Ethereum), an approval running out (due, a grant near its
  * end), Leave Monad, then an approval that changes the mix (Monad, vault, new limits, a cap raise, missing grants).
  */
-export type SignCase = 'approval' | 'start' | 'one' | 'leave'
-export function signCases(c: { approval: NonNullable<FundingView['approval']> | null; start: boolean; one: boolean; leave: boolean }): SignCase[] {
+export type SignCase = 'approval' | 'stopped' | 'start' | 'one' | 'leave'
+/** otto/mamoru#516: `stopped`, a stopped account's restart (behind the /ops flag stopped_in_signature_band), comes after an approval that has stopped Mamoru and before renewals due. */
+export function signCases(c: { approval: NonNullable<FundingView['approval']> | null; stopped?: boolean; start: boolean; one: boolean; leave: boolean }): SignCase[] {
   const a = c.approval
   const stopped = !!a && (!!a.paused || !!a.expired || !!a.usage?.spent)
   const soon = !!a && !stopped && (!!a.renewDue || !!a.usage)
   const out: SignCase[] = []
   if (stopped) out.push('approval')
+  if (c.stopped) out.push('stopped')
   if (c.start) out.push('start')
   if (c.one) out.push('one')
   if (soon) out.push('approval')
@@ -1495,6 +1497,11 @@ export function ActivateScope({ summary }: { summary: string[] }) {
       {activateLine(summary)} <strong>{signatureCopy.activate.never}</strong>
     </>
   )
+}
+
+/** otto/mamoru#516: a stopped account in the NEEDS YOUR SIGNATURE band; SIGN opens the same restart as the frame note did. */
+export function StoppedRow({ onRestart, pos = null }: { onRestart: () => void; pos?: BannerPos | null }) {
+  return <SignBanner testid="stopped" sentence={homeCopy.stoppedNote} sub={signBannerCopy.oneTap} onSign={onRestart} btnTestid="restart" pos={pos} />
 }
 
 function StartRow({ accountKey, funded, one, pos }: { accountKey: string; funded: boolean; one: OneApproval; /** Null: another signature holds the band; the row keeps its state, hidden. */ pos: BannerPos | null }) {
@@ -1842,11 +1849,15 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
   // otto/mamoru#470: one signature at a time in the band above everything, the most urgent first.
   const approvalAsk = !!f && !over && !below && f.active && !!f.approval && approvalOpen && (f.approval.renewDue || !!f.approval.paused || !!f.approval.expired || (f.approval.missing ?? 0) > 0 || !!f.approval.usage || !!f.approval.upgrade || !!f.approval.capRaise) && !renewing && !leaveRenews
   const leaveAsk = !!f && !!monadSleeve && !!baseAddress && !!leave
-  const cases = f ? signCases({ approval: approvalAsk ? f.approval! : null, start: canStart, one: !canStart && oneOpen, leave: leaveAsk }) : []
+  // otto/mamoru#516: behind the /ops flag stopped_in_signature_band, a stopped account's restart is a signature in the band, not a frame note.
+  const stoppedInBand = !!f && canRestart && sessionData?.stoppedInBand === true
+  const cases = f ? signCases({ approval: approvalAsk ? f.approval! : null, stopped: stoppedInBand, start: canStart, one: !canStart && oneOpen, leave: leaveAsk }) : []
   const signFirst = cases[0] ?? null
   const signPos = { i: 1, n: cases.length }
   const signBanner = !f ? null : signFirst === 'approval' ? (
     <ApprovalRow key={approvalRowKey(f.approval!)} approval={f.approval!} onOpen={openApproval} pos={signPos} />
+  ) : signFirst === 'stopped' ? (
+    <StoppedRow onRestart={start} pos={signPos} />
   ) : signFirst === 'one' ? (
     <OneApprovalStart flow={one} title={homeCopy.notRunning} startLabel={homeCopy.start} pos={signPos} />
   ) : null
@@ -1922,7 +1933,7 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
     ),
     ...(stuck ? [note('stuck', <StuckNote reason={stuck.stuckReason} from={chain.chainId} to={stuck.chainId} burnTx={stuck.burnTx} landed={stuck.state === 'burned'} />)] : []),
     ...(unpricedIdle.length ? [note('unpriced', <span className="text-[0.85rem]">{`${homeCopy.unpricedIdle(unpricedIdle.join(', '))}.`}</span>, 'unpriced-note')] : []),
-    ...(f && canRestart
+    ...(f && canRestart && !stoppedInBand
       ? [
           note(
             'stopped',
