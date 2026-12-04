@@ -46,6 +46,15 @@ export type SafeSetup = {
 }
 
 const guardianAbi = parseAbi(['function addGuardianWithThreshold(address _guardian, uint256 _threshold)'])
+const safeModuleSetupAbi = parseAbi(['function enableModules(address[] modules)'])
+
+/**
+ * Safe's SafeModuleSetup 0.3.0 (safe-modules, 4337 package): `enableModules(address[])` calls `enableModule` on
+ * address(this), meant to be delegatecalled inside Safe.setup. One address and one runtime code on Base, Monad, Ethereum
+ * and Optimism (source verified there, exact match), read 4 Dec 2026; the guardian fork test checks the hash again.
+ */
+export const SAFE_MODULE_SETUP: Address = '0x2dd68b007B46fBe91B9A7c3EDa5A7a1063cB5b47'
+export const SAFE_MODULE_SETUP_CODEHASH: Hex = '0xaf2d170bb766d2773c3fa88717f5b3599827478074d3767d1dee55e5c2f3fbcb'
 
 /**
  * The delegatecall Safe.setup makes. The launchpad's addSafe7579 enables
@@ -71,13 +80,13 @@ export function setupDelegate(setup: SafeSetup, registry: Registry = baseRegistr
   const entries: { to: Address; data: Hex; operation: number }[] = [{ ...launch, operation: OPERATION_DELEGATECALL }]
   if (setup.webauthn) entries.push({ ...configureSharedSigner(setup.webauthn.x, setup.webauthn.y, setup.webauthn.verifiers, registry), operation: OPERATION_DELEGATECALL })
   if (setup.guardian) {
-    // Plain calls from the Safe (MultiSend runs in its context): enableModule is a self-call, then the module keeps the
-    // guardian under msg.sender = the Safe. The Safe's own address is not known inside its initializer (it derives from
-    // it): MultiSend 1.4.1 sends an entry whose `to` is zero to address(this). The module refuses a guardian that is an
-    // owner, and so does the setup.
+    // The Safe's own address is not known inside its initializer (it derives from it), so the module is enabled by Safe's
+    // SafeModuleSetup, delegatecalled: it calls enableModule on address(this). Then a plain call from the Safe (MultiSend
+    // runs in its context) gives the module its guardian under msg.sender = the Safe. The module refuses a guardian that
+    // is an owner, and so does the setup.
     const { module, guardian } = setup.guardian
     if (setup.owners.some((o) => o.toLowerCase() === guardian.toLowerCase())) throw new Error('the guardian cannot be an owner')
-    entries.push({ to: zeroAddress, data: encodeFunctionData({ abi: safeAbi, functionName: 'enableModule', args: [module] }), operation: OPERATION_CALL })
+    entries.push({ to: SAFE_MODULE_SETUP, data: encodeFunctionData({ abi: safeModuleSetupAbi, functionName: 'enableModules', args: [[module]] }), operation: OPERATION_DELEGATECALL })
     entries.push({ to: module, data: encodeFunctionData({ abi: guardianAbi, functionName: 'addGuardianWithThreshold', args: [guardian, 1n] }), operation: OPERATION_CALL })
   }
   const packed = concat(entries.map((c) => encodePacked(['uint8', 'address', 'uint256', 'uint256', 'bytes'], [c.operation, c.to, 0n, BigInt(size(c.data)), c.data])))
