@@ -23,3 +23,11 @@ CREATE TABLE price_refresh (
   chart_ok_at TEXT,
   quote_ok_at TEXT
 );
+
+-- Closed days a chart answer did not have: asked again only after retry_at (2 h, doubling, at most a week), so days
+-- upstream never has cannot take the refresh's requests from the days it does have. Deleted when the day fills.
+CREATE TABLE price_gap (
+  day TEXT PRIMARY KEY,
+  tries INTEGER NOT NULL,
+  retry_at TEXT NOT NULL
+) WITHOUT ROWID;

@@ -7,10 +7,11 @@
 // only over an older live quote. Two parts, each committed on its own (review of #530):
 // - closes: every closed day from BACKFILL_FROM to yesterday that has no close for some asset is a gap. The gaps are
 //   fetched as runs of days, at most CHART_DAYS_MAX days per request (DefiLlama refuses more than 500 points; two coins)
-//   and at most CHART_REQUESTS_MAX requests per run, each chunk written as it arrives, so a long backfill makes progress
-//   and a gap upstream fills later is fetched again. After a run that succeeded the next is at least REFRESH_EVERY_MS
+//   and at most CHART_REQUESTS_MAX requests per run, newest days first, each chunk written as it arrives, so a long
+//   backfill makes progress and a gap upstream fills later is fetched again. A day an answer still lacks backs off
+//   (price_gap: 2 h, doubling, at most a week), so days upstream never has cannot take the requests of the others. After a run that succeeded the next is at least REFRESH_EVERY_MS
 //   later (a day upstream never has is asked for once an hour, not every tick); a failed run is retried on the next tick.
-// - the live quote: at most once per REFRESH_EVERY_MS after the last one that was written; a failure retries next tick.
+// - the live quote: at most once per REFRESH_EVERY_MS after a run that wrote one on today; otherwise next tick.
 import type { Db, DbStatement } from '../env.ts'
 
 export type Fetcher = (input: string, init?: RequestInit) => Promise<Response>
@@ -61,14 +62,24 @@ type Row = { asset: string; day: string; usd: number; at: number }
 
 const good = (p: unknown): p is number => typeof p === 'number' && Number.isFinite(p) && p > 0
 
-/** The closed days `from`..`to` that lack a close for some asset, as runs of consecutive days. */
-export async function missingRuns(db: Db, from: string, to: string): Promise<{ from: string; to: string }[]> {
-  if (from > to) return []
+/** The closed days `from`..`to` with a close for every asset. */
+async function fullDays(db: Db, from: string, to: string): Promise<Set<string>> {
   const rows = (await db.prepare("SELECT day, COUNT(*) AS n FROM price_daily WHERE source = 'llama:chart' AND day >= ? AND day <= ? GROUP BY day").bind(from, to).all<{ day: string; n: number }>()).results
-  const full = new Set(rows.filter((r) => r.n >= ASSETS.length).map((r) => r.day))
+  return new Set(rows.filter((r) => r.n >= ASSETS.length).map((r) => r.day))
+}
+
+/**
+ * The closed days `from`..`to` that lack a close for some asset, as runs of consecutive days, oldest first. A day
+ * upstream did not have when it was last asked (price_gap) is left out until its `retry_at` (review #530 r2: a day
+ * upstream never has must not take the requests of the days it does have).
+ */
+export async function missingRuns(db: Db, from: string, to: string, now: Date = new Date()): Promise<{ from: string; to: string }[]> {
+  if (from > to) return []
+  const full = await fullDays(db, from, to)
+  const waiting = new Set((await db.prepare('SELECT day FROM price_gap WHERE retry_at > ?').bind(now.toISOString()).all<{ day: string }>()).results.map((r) => r.day))
   const runs: { from: string; to: string }[] = []
   for (let d = from; d <= to; d = addDays(d, 1)) {
-    if (full.has(d)) continue
+    if (full.has(d) || waiting.has(d)) continue
     const last = runs.at(-1)
     if (last && addDays(last.to, 1) === d) last.to = d
     else runs.push({ from: d, to: d })
@@ -97,6 +108,8 @@ async function chartChunk(fetcher: Fetcher, from: string, to: string): Promise<R
 
 // A close always wins over a live quote; a live quote only replaces an older live quote, never a close.
 const PUT_CLOSE = "INSERT INTO price_daily (asset, day, usd, source, price_at, updated_at) VALUES (?, ?, ?, 'llama:chart', ?, ?) ON CONFLICT (asset, day) DO UPDATE SET usd = excluded.usd, source = excluded.source, price_at = excluded.price_at, updated_at = excluded.updated_at"
+const PUT_GAP = `INSERT INTO price_gap (day, tries, retry_at) VALUES (?, 1, strftime('%Y-%m-%dT%H:%M:%fZ', ?, '+2 hours'))
+  ON CONFLICT (day) DO UPDATE SET tries = price_gap.tries + 1, retry_at = strftime('%Y-%m-%dT%H:%M:%fZ', ?, '+' || MIN(168, 2 << MIN(price_gap.tries, 7)) || ' hours')`
 const PUT_QUOTE = "INSERT INTO price_daily (asset, day, usd, source, price_at, updated_at) VALUES (?, ?, ?, 'llama:current', ?, ?) ON CONFLICT (asset, day) DO UPDATE SET usd = excluded.usd, price_at = excluded.price_at, updated_at = excluded.updated_at WHERE price_daily.source = 'llama:current' AND excluded.price_at > price_daily.price_at"
 
 async function meta(db: Db): Promise<{ chart_ok_at: string | null; quote_ok_at: string | null }> {
@@ -121,13 +134,19 @@ export async function refreshPrices(db: Db, fetcher: Fetcher, now: Date): Promis
   // Closes: the gaps, a chunk at a time, each written as it arrives.
   if (!recent(m.chart_ok_at, now)) {
     try {
+      // Newest first: the days a benchmark needs soonest (today's flows, the last week) never wait behind old gaps.
       const chunks: { from: string; to: string }[] = []
-      for (const run of await missingRuns(db, BACKFILL_FROM, addDays(today, -1)))
-        for (let d = run.from; d <= run.to; d = addDays(d, CHART_DAYS_MAX)) chunks.push({ from: d, to: addDays(d, CHART_DAYS_MAX - 1) < run.to ? addDays(d, CHART_DAYS_MAX - 1) : run.to })
+      for (const run of (await missingRuns(db, BACKFILL_FROM, addDays(today, -1), now)).reverse())
+        for (let e = run.to; e >= run.from; e = addDays(e, -CHART_DAYS_MAX)) chunks.push({ from: addDays(e, -(CHART_DAYS_MAX - 1)) > run.from ? addDays(e, -(CHART_DAYS_MAX - 1)) : run.from, to: e })
       for (const ch of chunks.slice(0, CHART_REQUESTS_MAX)) {
         const rows = await chartChunk(fetcher, ch.from, ch.to)
         if (rows.length) await db.batch(rows.map((r) => db.prepare(PUT_CLOSE).bind(r.asset, r.day, r.usd, r.at, at)))
         written += rows.length
+        // A day the answer still lacks waits before it is asked again (2 h, doubling, at most a week); a filled one is cleared.
+        const full = await fullDays(db, ch.from, ch.to)
+        const gaps: DbStatement[] = []
+        for (let d = ch.from; d <= ch.to; d = addDays(d, 1)) gaps.push(full.has(d) ? db.prepare('DELETE FROM price_gap WHERE day = ?').bind(d) : db.prepare(PUT_GAP).bind(d, at, at))
+        await db.batch(gaps)
       }
       // A backfill cut at CHART_REQUESTS_MAX goes on at the next tick; otherwise wait the hour.
       if (chunks.length <= CHART_REQUESTS_MAX) await mark(db, 'chart_ok_at', at).run()
@@ -149,10 +168,12 @@ export async function refreshPrices(db: Db, fetcher: Fetcher, now: Date): Promis
         if (!q || !good(q.price) || typeof q.timestamp !== 'number' || q.timestamp > nowS + 300 || nowS - q.timestamp > QUOTE_MAX_AGE_S) continue
         rows.push({ asset, day: dayOf(q.timestamp), usd: q.price, at: q.timestamp })
       }
-      if (rows.length) {
-        await db.batch([...rows.map((r) => db.prepare(PUT_QUOTE).bind(r.asset, r.day, r.usd, r.at, at)), ...(rows.length === ASSETS.length ? [mark(db, 'quote_ok_at', at)] : [])])
-        written += rows.length
-      }
+      if (rows.length) await db.batch(rows.map((r) => db.prepare(PUT_QUOTE).bind(r.asset, r.day, r.usd, r.at, at)))
+      // Success only when this run wrote a quote on today (review #530 r2): quotes stamped before midnight, kept off
+      // yesterday's closes, leave today without a price, so the next tick asks again.
+      const wrote = await db.prepare("SELECT COUNT(*) AS n FROM price_daily WHERE day = ? AND source = 'llama:current' AND updated_at = ?").bind(today, at).first<{ n: number }>()
+      written += wrote?.n ?? 0
+      if ((wrote?.n ?? 0) > 0) await mark(db, 'quote_ok_at', at).run()
     } catch (e) {
       failure ??= e
     }

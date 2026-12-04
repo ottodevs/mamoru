@@ -213,12 +213,12 @@ describe('GET .../vs-idle behind the /ops flag vs_benchmarks (otto/mamoru#519)',
     expect(await session()).toBeUndefined()
     flag('acct_someone_else')
     expect(await session()).toBeUndefined()
-    expect('benchmarks' in (await read('?benchmarks=1'))).toBe(false) // asked, but out of scope
     flag(accountKey)
     expect(await session()).toBe(true)
     flagReads = 0
     expect('benchmarks' in (await read())).toBe(false)
-    expect(flagReads).toBe(0)
+    // review #530 r2 (3): asked (the session said so), answered with no flag read of the route's own.
     expect((await read('?benchmarks=1')).benchmarks).toEqual([]) // no value yet: nothing to compare
+    expect(flagReads).toBe(0)
   })
 })
