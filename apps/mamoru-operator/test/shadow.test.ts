@@ -2,7 +2,7 @@
 // client, every RPC proxy, the peer client, the HTTP routes that act), the loops that would act return at once, and
 // the boot refuses a live state dir, a link into one, a live port or a public address.
 import { afterAll, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { PublicClient } from 'viem'
@@ -14,7 +14,8 @@ import { Relayer } from '../src/relayer.ts'
 import { RemotePeer } from '../src/remote-peer.ts'
 import { startRpcProxy } from '../src/rpc-proxy.ts'
 import { operatorSignature, startServer } from '../src/server.ts'
-import { LIVE_PORTS, liveStateDirs, muteAlerts, SHADOW_REFUSAL, shadowBootRefusal, shadowFromEnv, shadowRefuses, shadowSwitches } from '../src/shadow.ts'
+import { LIVE_PORTS, LiveStateFollower, liveStateDirs, liveStateFileOf, muteAlerts, SHADOW_REFUSAL, shadowBootRefusal, shadowFromEnv, shadowRefuses, shadowSwitches } from '../src/shadow.ts'
+import { StateStore } from '../src/state.ts'
 
 const KEY = `0x${'11'.repeat(32)}` as const
 const TO = '0x00000000000000000000000000000000000000aa'
@@ -255,4 +256,84 @@ test('the relayer balance a shadow reads is the live relayer address it was give
   }) as Operator
   expect((await op.relayerBalance()).wei).toBe('5')
   expect(asked).toEqual(['0x00000000000000000000000000000000000000bb'])
+})
+
+describe('a shadow follows the live state file (boot v3)', () => {
+  const base = mkdtempSync(join(tmpdir(), 'shadow-follow-'))
+  afterAll(() => rmSync(base, { recursive: true, force: true }))
+  const live = join(base, 'live')
+  const own = join(base, 'own')
+  mkdirSync(live)
+  const liveFile = join(live, 'accounts.json')
+  // As the live operator writes it: a new file renamed over the old one.
+  const writeLive = (state: unknown) => {
+    writeFileSync(`${liveFile}.tmp`, JSON.stringify(state))
+    renameSync(`${liveFile}.tmp`, liveFile)
+  }
+
+  test('takes the live state at once, again when the live file changes, and not when nothing changed', () => {
+    writeLive({ accounts: { a: { accountKey: 'a', n: 1 } } })
+    const store = new StateStore(own)
+    const f = new LiveStateFollower(store, liveFile)
+    expect(f.tick()).toBe(true)
+    expect(store.state.accounts.a).toEqual({ accountKey: 'a', n: 1 } as never)
+    expect(f.tick()).toBe(false)
+    writeLive({ accounts: { a: { accountKey: 'a', n: 2 }, b: { accountKey: 'b' } } })
+    expect(f.tick()).toBe(true)
+    expect(Object.keys(store.state.accounts)).toEqual(['a', 'b'])
+    expect(f.stats).toMatchObject({ reloads: 2, failures: 0 })
+  })
+
+  test('its own write is undone on the next tick: it decides on the live state, never on what it proposed itself', () => {
+    writeLive({ accounts: { a: { accountKey: 'a', ops: [] } } })
+    const store = new StateStore(own)
+    const f = new LiveStateFollower(store, liveFile)
+    f.tick()
+    ;(store.state.accounts.a as unknown as { ops: string[] }).ops.push('refused-by-shadow')
+    store.save()
+    expect(f.tick()).toBe(true)
+    expect(store.state.accounts.a).toEqual({ accountKey: 'a', ops: [] } as never)
+  })
+
+  test('bigints come back as bigints', () => {
+    writeLive({ accounts: { a: { accountKey: 'a', held: { $big: '123' } } } })
+    const store = new StateStore(own)
+    new LiveStateFollower(store, liveFile).tick()
+    expect((store.state.accounts.a as unknown as { held: bigint }).held).toBe(123n)
+  })
+
+  test('a live file it cannot read or parse keeps the state it has, counted', () => {
+    writeLive({ accounts: { a: { accountKey: 'a' } } })
+    const store = new StateStore(own)
+    const f = new LiveStateFollower(store, liveFile)
+    f.tick()
+    writeFileSync(liveFile, '{"accounts": {')
+    expect(f.tick()).toBe(false)
+    writeFileSync(liveFile, '[]')
+    expect(f.tick()).toBe(false)
+    expect(store.state.accounts.a).toBeDefined()
+    expect(f.stats.failures).toBe(2)
+    rmSync(liveFile)
+    expect(f.tick()).toBe(false)
+    expect(f.stats.failures).toBe(3)
+  })
+
+  test('it only reads the live dir', () => {
+    writeLive({ accounts: {} })
+    const calls: string[] = []
+    const store = { state: { accounts: {} }, saves: 0 }
+    const f = new LiveStateFollower(store, liveFile, {
+      statSync: (q) => (calls.push(`stat ${q}`), { ino: 1, mtimeMs: 1, size: 1 }),
+      readFileSync: (q) => (calls.push(`read ${q}`), '{"accounts":{}}'),
+    })
+    f.tick()
+    f.tick()
+    expect(calls).toEqual([`stat ${liveFile}`, `read ${liveFile}`, `stat ${liveFile}`])
+  })
+
+  test('the live file is the one the runner names; unset, or the shadow dir itself, refuses the boot', () => {
+    expect(liveStateFileOf({ MAMORU_OPERATOR_LIVE_STATE_DIR: live }, own)).toBe(liveFile)
+    expect(liveStateFileOf({}, own)).toEqual([expect.stringContaining('not set')])
+    expect(liveStateFileOf({ MAMORU_OPERATOR_LIVE_STATE_DIR: own }, own)).toEqual([expect.stringContaining("shadow's own")])
+  })
 })

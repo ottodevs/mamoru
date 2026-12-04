@@ -77,6 +77,8 @@ describe('review of #482: only a build with this shadow mode runs as one', () =>
     expect(shadowSupported(false, SHADOW_BOOT_MARKER_LINE)).toBe(false)
     expect(shadowSupported(true, null)).toBe(false)
     expect(shadowSupported(true, "export const SHADOW_BOOT_MARKER = 'otto/mamoru#523 shadow boot v1'")).toBe(false)
+    // v2 ran on a one-time copy of the live state (first Base run, 3 Dec 2026): no longer trusted.
+    expect(shadowSupported(true, "export const SHADOW_BOOT_MARKER = 'otto/mamoru#523 shadow boot v2'")).toBe(false)
   })
   test('this tree carries the marker the runner looks for', async () => {
     const boot = await Bun.file(new URL('../../../apps/mamoru-operator/src/boot.ts', import.meta.url)).text()

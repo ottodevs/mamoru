@@ -37,7 +37,7 @@ import { codeAt, coverSource, hypersyncTransfers, transfersTo, usdcBalanceAt, wi
 import { withReceipts, type BlockTimeReader, type ReceiptReader, type ReceiptSource, type SafeBlockReader } from './yield-receipts.ts'
 import { EngineSettingsSource, type SettingsOverride } from './engine-settings.ts'
 import { DecisionLog } from './decision-log.ts'
-import { liveStateDirs, SHADOW_REFUSAL, shadowBootRefusal, shadowStateRoot, shadowSwitches } from './shadow.ts'
+import { LiveStateFollower, liveStateDirs, liveStateFileOf, SHADOW_FOLLOW_MS, SHADOW_REFUSAL, shadowBootRefusal, shadowStateRoot, shadowSwitches } from './shadow.ts'
 import { PeerExposure, parsePeerOperators } from './exposure.ts'
 
 /** otto/mamoru#343: the Monad snapshot loop reads every 5 minutes (RPC budget, otto/mamoru#285); the worked reader tolerates gaps up to 25. */
@@ -376,7 +376,7 @@ export type BootOptions = {
  * otto/mamoru#523: the release runner starts a sha as a shadow only when its boot.ts carries this line (with shadow.ts),
  * so a build from before every check below is never handed the live state. Change it when a later build must be required.
  */
-export const SHADOW_BOOT_MARKER = 'otto/mamoru#523 shadow boot v2'
+export const SHADOW_BOOT_MARKER = 'otto/mamoru#523 shadow boot v3'
 
 /** otto/mamoru#523: a shadow's peer requests (all POSTs that ask another operator to act) never leave. */
 const shadowFetch = (): Promise<Response> => Promise.reject(new Error(SHADOW_REFUSAL))
@@ -631,6 +631,8 @@ export async function bootOperator(o: BootOptions) {
   if (o.shadow) {
     const why = shadowBootRefusal({ stateDir: o.stateDir, port: o.port ?? 8787, hostname: o.hostname ?? '127.0.0.1', liveStateDirs: liveStateDirs(process.env), explicitStateDir: process.env.MAMORU_OPERATOR_STATE_DIR, shadowRoot: shadowStateRoot(), env: process.env })
     if (why) throw new Error(`refusing to boot a shadow operator: ${why}`)
+    const follows = liveStateFileOf(process.env, o.stateDir)
+    if (Array.isArray(follows)) throw new Error(`refusing to boot a shadow operator: ${follows[0]}`)
     console.log(`[shadow] MAMORU_OPERATOR_SHADOW=1: decides only; relayers, bundler client and RPC proxies refuse every send; state ${o.stateDir}`)
   }
   const bootedAt = Date.now()
@@ -720,6 +722,14 @@ export async function bootOperator(o: BootOptions) {
   if (v8Policy) assertBootPolicies(policy, v8Policy, registry, { live, writes: writes.on })
   if (writes.on) assertWritePolicy(policy, registry, chainId)
   const store = new StateStore(o.stateDir)
+  // otto/mamoru#523 (boot v3): a shadow takes the live state file again whenever it changes or the shadow wrote its own
+  // copy, so it decides on what the live operator has done since the copy (shadow.ts LiveStateFollower). Read only.
+  const shadowFollow = o.shadow ? new LiveStateFollower(store, liveStateFileOf(process.env, o.stateDir) as string) : null
+  if (shadowFollow) {
+    shadowFollow.tick()
+    setInterval(() => shadowFollow.tick(), SHADOW_FOLLOW_MS)
+    console.log(`[shadow] follows ${shadowFollow.liveFile} every ${SHADOW_FOLLOW_MS / 1000} s (read only)`)
+  }
   // otto/mamoru#433: the vault growth fee starts counting here, once, on a live boot only; flows dated before are never charged.
   stampVaultFeeFrom(store, live)
   // Review round 2: an account already moved to the on-chain action policy needs that policy to resolve after a
@@ -893,6 +903,7 @@ export async function bootOperator(o: BootOptions) {
       ...(homeClient ? { homeClient } : {}),
       ...(returnHome ? { returnHome } : {}),
       ...(o.shadow ? { shadow: true, ...(relayerReadAddress ? { relayerReadAddress } : {}) } : {}),
+      ...(shadowFollow ? { shadowFollow } : {}),
       decisionLog: new DecisionLog(o.stateDir),
       ...(fleetTick ? { fleetTick } : {}),
     },

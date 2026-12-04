@@ -122,11 +122,12 @@ export function shadowEnv(
 }
 
 /** The line boot.ts must carry at a sha for it to run as a shadow (apps/mamoru-operator/src/boot.ts SHADOW_BOOT_MARKER). */
-export const SHADOW_BOOT_MARKER_LINE = "export const SHADOW_BOOT_MARKER = 'otto/mamoru#523 shadow boot v2'"
+export const SHADOW_BOOT_MARKER_LINE = "export const SHADOW_BOOT_MARKER = 'otto/mamoru#523 shadow boot v3'"
 
 /**
  * Review of #482, P1 1: a build from before shadow mode ignores MAMORU_OPERATOR_SHADOW. A sha runs as a shadow only when
- * it has shadow.ts and its boot.ts carries the marker of the build that makes its own key and refuses its write switches.
+ * it has shadow.ts and its boot.ts carries the marker of the build that makes its own key, refuses its write switches
+ * and (v3) follows the live state file while it runs.
  */
 export function shadowSupported(hasShadowTs: boolean, bootTs: string | null): boolean {
   return hasShadowTs && bootTs !== null && bootTs.includes(SHADOW_BOOT_MARKER_LINE)

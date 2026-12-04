@@ -86,6 +86,7 @@ import { readGuardian, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
+import type { LiveStateFollower } from './shadow.ts'
 
 /** Known/active/armed account counts plus the operator's engine health for GET /metrics. */
 export type AccountsSummary = { known: number; active: number; armed: number }
@@ -850,6 +851,8 @@ export type OperatorConfig = {
    * RELAYER_NATIVE_LOW) is read at the live relayer's address. Absent: this operator's relayer, as always.
    */
   relayerReadAddress?: Address
+  /** otto/mamoru#523 (boot v3): a shadow's reloads of the live state file, shown on /metrics. Absent: not a shadow. */
+  shadowFollow?: Pick<LiveStateFollower, 'stats'>
   /** otto/mamoru#523: where each review that reached a decision is written (decision-log.ts), live and shadow alike. Absent: nowhere. */
   decisionLog?: Pick<DecisionLog, 'append' | 'errors'>
   /**

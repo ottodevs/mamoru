@@ -95,6 +95,7 @@ async function buildMetricsPayload(op: Operator, rpcMetrics: RpcMetrics, gitSha:
       live: op.cfg.live,
       // otto/mamoru#523: a shadow operator (sends nothing), and decision lines its log could not write.
       shadow: op.cfg.shadow === true,
+      ...(op.cfg.shadowFollow ? { shadowFollow: op.cfg.shadowFollow.stats } : {}),
       decisionLogErrors: op.cfg.decisionLog?.errors ?? 0,
       policyId: op.cfg.policy.policyId,
       relayer: { address: op.relayer.address, balanceWei: relayerBalance.wei, balanceCachedAgeMs: relayerBalance.cachedAgeMs },

@@ -2,7 +2,7 @@
 // `bun run operator:shadow <40-char sha> [--unit mamoru-operator|mamoru-operator-monad] [--minutes N] [--dry-run]` (N: 45 on
 // Base, 90 on Monad by default) —
 // otto/mamoru#523 phase 1. Runs a build of origin/main as a shadow beside the live operator of that unit: its own
-// detached worktree, its own state dir seeded from a copy of the live one, its own port on loopback, and
+// detached worktree, its own state dir seeded from a copy of the live one and re-read from the live state file whenever that changes (boot v3), its own port on loopback, and
 // MAMORU_OPERATOR_SHADOW=1, under which it decides and never sends (apps/mamoru-operator/src/shadow.ts). After the run
 // it compares the two decision logs over the same window (lib/shadow-compare.ts), keeps the verdict under
 // ~/.local/state/mamoru-operator/shadow/ and writes one line on otto/mamoru#83.
@@ -177,14 +177,15 @@ function readLog(dir: string): { records: DecisionRecord[]; bad: number; found: 
   return { records: out, bad, found }
 }
 
-async function shadowMetrics(): Promise<{ shadow?: boolean } | null> {
+type FollowStats = { reloads: number; failures: number; lastAt: string | null; lastError: string | null }
+async function shadowMetrics(): Promise<{ shadow?: boolean; shadowFollow?: FollowStats } | null> {
   try {
     const secret = envText.match(/^OPERATOR_SECRET=(.*)$/m)?.[1]?.replace(/^["']|["']$/g, '')
     if (!secret) return null
     const s = await metricsSignature(secret, 'GET', '/metrics', Math.floor(Date.now() / 60_000))
     const r = await fetch(`http://127.0.0.1:${names.port}/metrics`, { headers: { 'x-mamoru-sig': s }, signal: AbortSignal.timeout(5_000) })
     if (!r.ok) return null
-    return ((await r.json()) as { operator?: { shadow?: boolean } }).operator ?? null
+    return ((await r.json()) as { operator?: { shadow?: boolean; shadowFollow?: FollowStats } }).operator ?? null
   } catch {
     return null
   }
@@ -247,15 +248,17 @@ try {
     }
   }
   const to = Date.now()
+  // Boot v3: how often the shadow took the live state again. None, or failures, and the comparison is on stale state.
+  const follow = died ? null : ((await shadowMetrics())?.shadowFollow ?? null)
   // The shadow's decision log is read before the unit stops: its ExecStopPost deletes the whole state dir.
   const shadow = readLog(names.stateDir)
   await stopUnit()
   const journal = invocation ? await $`journalctl --user _SYSTEMD_INVOCATION_ID=${invocation} --no-pager -o cat`.quiet().nothrow().text() : ''
   const live = readLog(liveStateDir)
   const cmp = compareShadow(live.records, shadow.records, { from, to, shadowErrors: shadowErrorsIn(journal) })
-  const notes = [...(died ? ['the shadow stopped before the end of the window'] : []), ...(live.found ? [] : [`${args.unit} writes no decision log (it runs a build from before #523)`]), ...(live.bad + shadow.bad ? [`${live.bad} live and ${shadow.bad} shadow lines not understood`] : [])]
+  const notes = [...(died ? ['the shadow stopped before the end of the window'] : []), ...(!died && !follow ? ['the shadow did not say how it followed the live state'] : []), ...(follow && follow.reloads < 2 ? [`the shadow took the live state ${follow.reloads} time(s): the live state did not change, or it could not read it`] : []), ...(follow?.failures ? [`${follow.failures} failed read(s) of the live state (last: ${follow.lastError})`] : []), ...(live.found ? [] : [`${args.unit} writes no decision log (it runs a build from before #523)`]), ...(live.bad + shadow.bad ? [`${live.bad} live and ${shadow.bad} shadow lines not understood`] : [])]
   mkdirSync(dirname(names.verdictFile), { recursive: true })
-  writeFileSync(names.verdictFile, `${JSON.stringify({ at: new Date().toISOString(), unit: args.unit, sha: args.sha, minutes: args.minutes, notes, ...cmp }, null, 1)}\n`)
+  writeFileSync(names.verdictFile, `${JSON.stringify({ at: new Date().toISOString(), unit: args.unit, sha: args.sha, minutes: args.minutes, notes, follow, ...cmp }, null, 1)}\n`)
   outcome = `${cmp.verdict} (${cmp.why}); pairs ${cmp.pairs}, same ${cmp.sameDecisionPct ?? '-'}%, same input different decision ${cmp.sameInputDifferentDecision}, excluded after a live op ${cmp.excludedAfterLiveOp.live}/${cmp.excludedAfterLiveOp.shadow}, proposals only live ${cmp.proposalOnlyLive.length} / shadow ${cmp.proposalOnlyShadow.length}, shadow errors ${cmp.shadowErrors}${notes.length ? `; ${notes.join('; ')}` : ''}`
   console.log(`verdict: ${outcome}`)
   console.log(`kept in ${names.verdictFile}`)

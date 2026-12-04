@@ -80,10 +80,12 @@ export const PAIR_WINDOW_MS = 30_000
 /** A proposal matches one of the same key on the other side this close in time. */
 export const PROPOSAL_WINDOW_MS = 90_000
 /**
- * After a live proposal opens an op, the live account has an op in flight and has spent from its hold; the shadow sees
- * neither until the chain does. Reviews of that account (both sides) are left out this long after it.
+ * After a live proposal opens an op, the live account has an op in flight and has spent from its hold. A shadow build
+ * of boot v3 follows the live state file (SHADOW_FOLLOW_MS, 5 s), so it sees both within seconds of the live save;
+ * what is left is the send itself landing on chain while the two read blocks some seconds apart. Reviews of that
+ * account (both sides) are left out this long after it. It was 10 min while the shadow ran on a one-time copy.
  */
-export const AFTER_LIVE_OP_MS = 10 * 60_000
+export const AFTER_LIVE_OP_MS = 2 * 60_000
 const DIFFS_KEPT = 20
 
 /** The records of a decision log's text; lines that are not a record are counted, never guessed at. */
