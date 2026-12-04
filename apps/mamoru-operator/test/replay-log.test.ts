@@ -8,7 +8,7 @@ import { address, baseRegistry, entry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { decide, type Observation } from '@mamoru/decide'
 import { proposalKey } from '@mamoru/scenarios/driver/engine.ts'
-import { REPLAY_LOG, REPLAY_LOG_OLD, REPLAY_POLICIES, ReplayLog } from '../src/replay-log.ts'
+import { REPLAY_LOG, REPLAY_LOG_OLD, REPLAY_POLICIES, REPLAY_POLICIES_OLD, ReplayLog } from '../src/replay-log.ts'
 import { compareReplay, parseReplayLog, parseReplayPolicies, type Replayed } from '../../../scripts/release/lib/replay.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'replay-log-'))
@@ -88,6 +88,28 @@ describe('the replay log', () => {
     const { records } = parseReplayLog(readFileSync(join(dir, REPLAY_LOG), 'utf8'))
     const v = compareReplay([{ record: records[0]!, got: { kind: 'hold', reason: 'DECIDE_NO_CAPITAL', code: 'DECIDE_HOLD', proposal: null } }], { from: 0, to: 1 })
     expect(v.verdict).toBe('diverge')
+  })
+
+  test('the policies file holds each policy once, across restarts, and is bounded', () => {
+    const dir = mkdtempSync(join(root, 'policies-'))
+    const o = obs()
+    const add = (log: ReplayLog) => log.append({ at: '2026-12-04T12:00:00.000Z', chainId: 8453, account: 'acc-1', obs: o, policy: conservadorLabV1, decision: decisionOf(o) })
+    add(new ReplayLog(dir))
+    add(new ReplayLog(dir))
+    add(new ReplayLog(dir))
+    expect(readFileSync(join(dir, REPLAY_POLICIES), 'utf8').trimEnd().split('\n')).toHaveLength(1)
+    const small = mkdtempSync(join(root, 'policies-small-'))
+    const log = new ReplayLog(small, undefined, undefined, 10)
+    add(log)
+    add(log)
+    add(new ReplayLog(small, undefined, undefined, 10))
+    expect(existsSync(join(small, REPLAY_POLICIES_OLD))).toBe(false)
+    add(log)
+    const two = new ReplayLog(small, undefined, undefined, 10)
+    ;(two as unknown as { policiesWritten: Set<string> }).policiesWritten.clear()
+    add(two)
+    expect(existsSync(join(small, REPLAY_POLICIES_OLD))).toBe(true)
+    expect(readFileSync(join(small, REPLAY_POLICIES), 'utf8').trimEnd().split('\n')).toHaveLength(1)
   })
 
   test('bounded: one older file past the size; a failed write is counted, never thrown', () => {

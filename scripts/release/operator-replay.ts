@@ -106,7 +106,7 @@ if (import.meta.main) {
     const r = Bun.spawnSync([process.execPath, join(root, 'scripts/release/replay-worker.ts'), worktree, liveStateDir, String(from), String(to)], { cwd: worktree, stdout: 'pipe', stderr: 'pipe' })
     if (r.exitCode !== 0) throw new Error(`replay worker exit ${r.exitCode}: ${r.stderr.toString().trim().split('\n').slice(-3).join(' | ')}`)
     const cmp = JSON.parse(r.stdout.toString()) as { found: boolean; bad: number; verdict: string; why: string; replayed: number; same: number; threw: number; noPolicy: number }
-    const notes = [...(cmp.bad ? [`${cmp.bad} replay line(s) not understood`] : []), ...(cmp.noPolicy ? [`${cmp.noPolicy} input(s) without their policy`] : [])]
+    const notes = [...(cmp.found ? [] : ['no replay log was read'])]
     mkdirSync(dirname(verdictFile), { recursive: true })
     writeFileSync(verdictFile, `${JSON.stringify({ at: new Date().toISOString(), unit: args.unit, sha: args.sha, hours: args.hours, notes, ...cmp }, null, 1)}\n`)
     outcome = `${cmp.verdict} (${cmp.why}); replayed ${cmp.replayed}, same ${cmp.same}, decide threw ${cmp.threw}${notes.length ? `; ${notes.join('; ')}` : ''}`

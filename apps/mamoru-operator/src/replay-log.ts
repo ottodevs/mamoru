@@ -1,4 +1,4 @@
-import { appendFileSync, renameSync, statSync } from 'node:fs'
+import { appendFileSync, readFileSync, renameSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Observation } from '@mamoru/decide'
 import { policyHash, type PolicyVersion } from '@mamoru/policy'
@@ -17,6 +17,12 @@ import { policyHash, type PolicyVersion } from '@mamoru/policy'
 export const REPLAY_LOG = 'replay.log'
 export const REPLAY_LOG_OLD = 'replay.1.log'
 export const REPLAY_POLICIES = 'replay-policies.log'
+export const REPLAY_POLICIES_OLD = 'replay-policies.1.log'
+/**
+ * The policies file holds each distinct policy once (the hashes already in it are read at start, so a restart does not
+ * write them again). Past this size it is renamed to one older file and the next lines write their policy again.
+ */
+export const REPLAY_POLICIES_MAX_BYTES = 8 * 1024 * 1024
 /** One older file is kept past this size: two at most on disk. */
 export const REPLAY_LOG_MAX_BYTES = 64 * 1024 * 1024
 export const REPLAY_VERSION = 1
@@ -50,7 +56,7 @@ export function replayReviver(_k: string, v: unknown): unknown {
   return v
 }
 
-type Fs = { appendFileSync: typeof appendFileSync; statSync: typeof statSync; renameSync: typeof renameSync }
+type Fs = { appendFileSync: typeof appendFileSync; statSync: typeof statSync; renameSync: typeof renameSync; readFileSync?: (p: string, enc: 'utf8') => string }
 
 export class ReplayLog {
   /** Lines that could not be written. Writing never breaks a review: a failure is counted and dropped. */
@@ -59,26 +65,51 @@ export class ReplayLog {
   private readonly file: string
   private readonly old: string
   private readonly policies: string
+  private readonly policiesOld: string
   private readonly policiesWritten = new Set<string>()
 
   constructor(
     dir: string,
     private readonly maxBytes = REPLAY_LOG_MAX_BYTES,
-    private readonly fs: Fs = { appendFileSync, statSync, renameSync },
+    private readonly fs: Fs = { appendFileSync, statSync, renameSync, readFileSync },
+    private readonly policiesMaxBytes = REPLAY_POLICIES_MAX_BYTES,
   ) {
     this.file = join(dir, REPLAY_LOG)
     this.old = join(dir, REPLAY_LOG_OLD)
     this.policies = join(dir, REPLAY_POLICIES)
+    this.policiesOld = join(dir, REPLAY_POLICIES_OLD)
+    // The policies already on file are not written again by this process.
+    try {
+      for (const raw of (this.fs.readFileSync?.(this.policies, 'utf8') ?? '').split('\n')) {
+        const m = /"policyHash":"(0x[0-9a-f]+)"/.exec(raw)
+        if (m) this.policiesWritten.add(m[1]!)
+      }
+    } catch {
+      // no file yet
+    }
+  }
+
+  private writePolicy(hash: string, policy: PolicyVersion): void {
+    const text = `${JSON.stringify({ v: REPLAY_VERSION, policyHash: hash, policy } satisfies ReplayPolicyLine, replayReplacer)}\n`
+    let size = 0
+    try {
+      size = this.fs.statSync(this.policies).size
+    } catch {
+      size = 0
+    }
+    if (size > 0 && size + text.length > this.policiesMaxBytes) {
+      this.fs.renameSync(this.policies, this.policiesOld)
+      this.policiesWritten.clear()
+    }
+    this.fs.appendFileSync(this.policies, text, { mode: 0o600 })
+    this.policiesWritten.add(hash)
   }
 
   append(o: { at: string; chainId: number; account: string; obs: Observation; policy: PolicyVersion; decision: ReplayDecision }): void {
     try {
       const hash = policyHash(o.policy)
-      if (!this.policiesWritten.has(hash)) {
-        const p: ReplayPolicyLine = { v: REPLAY_VERSION, policyHash: hash, policy: o.policy }
-        this.fs.appendFileSync(this.policies, `${JSON.stringify(p, replayReplacer)}\n`, { mode: 0o600 })
-        this.policiesWritten.add(hash)
-      }
+      // The policy goes to its file before the line that names it: a reader that has a line can find its policy.
+      if (!this.policiesWritten.has(hash)) this.writePolicy(hash, o.policy)
       const line: ReplayLine = { v: REPLAY_VERSION, at: o.at, chainId: o.chainId, account: o.account, block: o.obs.block.number.toString(), policyHash: hash, decision: o.decision, obs: o.obs }
       const text = `${JSON.stringify(line, replayReplacer)}\n`
       if (this.size === null) {
