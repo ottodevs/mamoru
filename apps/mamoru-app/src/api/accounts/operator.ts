@@ -10,6 +10,7 @@ import { liveFunds, operatorUrlFor } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { ownersOf, type AccountRow } from './store.ts'
+import { reconciledOwnerSet } from './owner-set.ts'
 import { readStopChain } from './stop-reads.ts'
 import { readMonadSellChain, readReturnHomeChain, sessionSetMismatch } from './return-home-reads.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
@@ -169,11 +170,12 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       : null
     // otto/mamoru#508: a sibling adds exactly the owners that leave it with the account's recorded owner set (a backup
     // confirmed on its Safe on Base), in that order; with no set recorded, it adds none. Nothing else adds owners.
+    // otto/mamoru#498: a set the backup submit could not record (confirmed later, a lagging read) is recorded here once
+    // the Worker's own read of the home Safe shows the one the proven backup's add gives.
     let ownerSet: Address[] | null = null
     if (sibling || input.addOwners?.length) {
       try {
-        const r = await c.env.DB.prepare('SELECT owners_json FROM account_owner_sets WHERE account_key = ?').bind(row.account_key).first<{ owners_json: string | null }>()
-        ownerSet = r?.owners_json ? (JSON.parse(r.owners_json) as Address[]) : null
+        ownerSet = await reconciledOwnerSet(c.env, chain?.fetch, row, c.var.now().toISOString())
       } catch {
         return refusedBuild(c, row, 'owner set unreadable')
       }
