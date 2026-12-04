@@ -74,7 +74,8 @@ describe('owner receipt reconciliation', () => {
   test('without a hash and without the Safe tx hash (an op stored before it was kept), no log is taken for it', async () => {
     const { acc, op } = setup(false, true, SAFE_TX, null)
     await op.reconcileOwner(acc)
-    expect(acc.ops[1]).toMatchObject({ state: 'failed', code: 'OWNER_TX_ERROR' })
+    // otto/mamoru#457: nothing kept to match it on chain: settled untraceable, never confirmed.
+    expect(acc.ops[1]).toMatchObject({ state: 'failed', code: 'OWNER_TX_UNTRACEABLE' })
     expect(acc.active).toBe(true)
   })
 
