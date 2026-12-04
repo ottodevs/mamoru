@@ -8,10 +8,10 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useId, useRef, useState, type ComponentType } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys, useSignInChallenge } from '../api/queries.ts'
-import { clearLock, lockAccount, unlockOutcome } from '../lib/lock.ts'
+import { clearLockIf, credentialAccepted, lockAccount, unlockOutcome, type LockRecord, type LockStore } from '../lib/lock.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import { buildInfo, LANGUAGES, setPreference, THEMES, usePreferences } from '../lib/preferences.ts'
-import { challengeUsable, signInProblem, signInWithPasskey, type SignInProblem } from '../lib/signin.ts'
+import { challengeUsable, CredentialRefused, signInProblem, signInWithPasskey, type SignInProblem } from '../lib/signin.ts'
 import { afterSignOut, logOutCopy, useLogOut } from '../lib/use-log-out.ts'
 import { showToast } from './toast.tsx'
 import { Brand } from './ui.tsx'
@@ -36,6 +36,8 @@ export const settingsCopy = {
   unlock: 'Unlock with passkey',
   unlocking: 'Waiting for passkey',
   otherAccount: 'That passkey opens a different account, so you were signed out. Sign in with the passkey of the account you want.',
+  otherAccountStuck: 'That passkey opens a different account, and Mamoru could not sign it out here. Use Log out.',
+  wrongPasskey: 'That passkey is not the one for this account. Use the passkey of the locked account, or log out.',
 }
 
 const GearIcon = () => (
@@ -215,13 +217,31 @@ export function LockedCard({ busy, problem, onUnlock, onLogOut, loggingOut }: { 
   )
 }
 
+export type UnlockResult = 'unlocked' | 'superseded' | 'other-signed-out' | 'other-sign-out-failed'
+
+/**
+ * One unlock, against the lock it started on (lib/lock.ts). `signIn(accept)` is the returning-owner passkey sign-in; its
+ * `accept` refuses, before anything is sent, a credential other than the one this browser knows for the locked account.
+ * A sign-in to the locked account drops that lock only (a newer lock stays: 'superseded'). Any other account: the lock
+ * stays in place through the sign-out of the session that account's sign-in installed, and is dropped only once the
+ * sign-out has answered; a failed sign-out keeps it and says so. Errors of the sign-in itself propagate, lock untouched.
+ */
+export async function runUnlock(lock: LockRecord, deps: { known: string | undefined; signIn: (accept: (credentialId: string) => boolean) => Promise<SessionView>; signOut: () => Promise<unknown>; store?: () => LockStore | null }): Promise<UnlockResult> {
+  const session = await deps.signIn((id) => credentialAccepted(deps.known, id))
+  if (unlockOutcome(lock.accountKey, session.accountKey) === 'unlocked') return clearLockIf(lock.id, deps.store) ? 'unlocked' : 'superseded'
+  try {
+    await deps.signOut()
+  } catch {
+    return 'other-sign-out-failed'
+  }
+  return 'other-signed-out'
+}
+
 /**
  * The locked screen (RootLayout paints it in place of every route while the lock holds). Unlock is the returning-owner
- * sign-in (lib/signin.ts): the account's passkey signs a server challenge and the API checks it. The prompt asks for the
- * passkey this browser used for the account when it knows it. Only a sign-in to the locked account unlocks; a passkey of
- * another account signs this device out (lib/lock.ts unlockOutcome).
+ * sign-in (lib/signin.ts): the account's passkey signs a server challenge and the API checks it (runUnlock above).
  */
-export function LockScreen({ accountKey }: { accountKey: string }) {
+export function LockScreen({ lock }: { lock: LockRecord }) {
   const api = useApi()
   const qc = useQueryClient()
   const navigate = useNavigate()
@@ -234,19 +254,20 @@ export function LockScreen({ accountKey }: { accountKey: string }) {
     setBusy(true)
     try {
       const challenge = challengeUsable(ready.data) ? ready.data : await api.signInChallenge()
-      const known = storedCredential(accountKey)
-      const session: SessionView = await signInWithPasskey(api, challenge, known ? [known] : [], () => qc.getQueryData<AppConfig>(queryKeys.config)?.envHint === 'beta')
-      if (unlockOutcome(accountKey, session.accountKey) === 'unlocked') {
-        clearLock()
+      const known = lock.accountKey ? storedCredential(lock.accountKey) : undefined
+      const beta = () => qc.getQueryData<AppConfig>(queryKeys.config)?.envHint === 'beta'
+      const result = await runUnlock(lock, { known, signIn: (accept) => signInWithPasskey(api, challenge, known ? [known] : [], beta, accept), signOut: () => api.signOut() })
+      if (result === 'unlocked') {
         void qc.invalidateQueries({ queryKey: queryKeys.session })
-        return
+      } else if (result === 'other-signed-out') {
+        await afterSignOut(qc, () => navigate({ to: '/', search: { signin: true }, replace: true }))
+        showToast({ text: settingsCopy.otherAccount })
+      } else if (result === 'other-sign-out-failed') {
+        setProblem({ kind: 'failed', message: settingsCopy.otherAccountStuck })
       }
-      // Another account's passkey: its sign-in replaced this device's session. Sign out, show nothing of either.
-      await api.signOut().catch(() => undefined)
-      await afterSignOut(qc, () => navigate({ to: '/', search: { signin: true }, replace: true }))
-      showToast({ text: settingsCopy.otherAccount })
+      // 'superseded': a newer lock holds; this screen stays on it.
     } catch (e) {
-      setProblem(signInProblem(e))
+      setProblem(e instanceof CredentialRefused ? { kind: 'refused', message: settingsCopy.wrongPasskey } : signInProblem(e))
       void ready.refetch()
     } finally {
       setBusy(false)

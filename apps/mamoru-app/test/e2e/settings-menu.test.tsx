@@ -5,12 +5,14 @@ import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } fr
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
 import { TopNav } from '../../src/web/components/nav.tsx'
-import { LockedCard, SettingsCard, SETTINGS_SECTIONS, settingsCopy } from '../../src/web/components/settings-menu.tsx'
+import { LockedCard, runUnlock, SettingsCard, SETTINGS_SECTIONS, settingsCopy } from '../../src/web/components/settings-menu.tsx'
 import { fixtureClient, fixtureConfig, fixtureFunding, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
 import { fixtureStats } from '../../src/web/fixtures/stats.ts'
-import { clearLock, LOCK_KEY, lockAccount, lockGate, readLock, unlockOutcome, type LockStore } from '../../src/web/lib/lock.ts'
+import { clearLock, clearLockIf, credentialAccepted, foreignLockChange, LOCK_KEY, lockAccount, lockGate, readLock, unlockOutcome, type LockRecord, type LockStore } from '../../src/web/lib/lock.ts'
+import { CredentialRefused } from '../../src/web/lib/signin.ts'
+import { afterForeignLockChange } from '../../src/web/routes/root.tsx'
 import { applyPreferences, DEFAULT_PREFERENCES, LANGUAGES, readPreferences, THEMES } from '../../src/web/lib/preferences.ts'
 import { afterSignOut } from '../../src/web/lib/use-log-out.ts'
 import { buildRouter } from '../../src/web/router.tsx'
@@ -29,6 +31,7 @@ function memoryStore(backing = new Map<string, string>()): LockStore & { backing
 }
 
 const OTHER = 'base:0x0000000000000000000000000000000000000bad'
+const rec = (accountKey: string, id: string): LockRecord => ({ accountKey, at: 0, id })
 
 describe('lock state', () => {
   test('no record: not locked', () => {
@@ -37,24 +40,39 @@ describe('lock state', () => {
     expect(lockGate(readLock(() => s), { accountKey: FIXTURE_ACCOUNT_KEY })).toBe('open')
   })
 
-  test('lock holds the account key only, and survives a reload (a new reader of the same storage)', () => {
+  test('lock holds the account key and a fresh id, and survives a reload (a new reader of the same storage)', () => {
     const backing = new Map<string, string>()
-    expect(lockAccount(FIXTURE_ACCOUNT_KEY, () => memoryStore(backing), () => 1_000)).toBe(true)
-    expect(JSON.parse(backing.get(LOCK_KEY) ?? '{}')).toEqual({ accountKey: FIXTURE_ACCOUNT_KEY, at: 1_000 })
+    expect(lockAccount(FIXTURE_ACCOUNT_KEY, () => memoryStore(backing), () => 1_000, () => 'id-1')).toBe(true)
+    expect(JSON.parse(backing.get(LOCK_KEY) ?? '{}')).toEqual({ accountKey: FIXTURE_ACCOUNT_KEY, at: 1_000, id: 'id-1' })
     const afterReload = readLock(() => memoryStore(backing))
-    expect(afterReload).toEqual({ accountKey: FIXTURE_ACCOUNT_KEY, at: 1_000 })
+    expect(afterReload).toEqual({ accountKey: FIXTURE_ACCOUNT_KEY, at: 1_000, id: 'id-1' })
     expect(lockGate(afterReload, { accountKey: FIXTURE_ACCOUNT_KEY })).toBe('locked')
   })
 
-  test('on reload, nothing paints until the session answers', () => {
-    expect(lockGate({ accountKey: FIXTURE_ACCOUNT_KEY, at: 0 }, undefined)).toBe('pending')
+  test('two locks get two ids', () => {
+    const s = memoryStore()
+    lockAccount(FIXTURE_ACCOUNT_KEY, () => s)
+    const a = readLock(() => s)?.id
+    lockAccount(FIXTURE_ACCOUNT_KEY, () => s)
+    expect(readLock(() => s)?.id).not.toBe(a)
   })
 
-  test('a lock for another account, or no session, does not lock (signing in is the unlock)', () => {
-    const lock = { accountKey: FIXTURE_ACCOUNT_KEY, at: 0 }
-    expect(lockGate(lock, { accountKey: OTHER })).toBe('open')
+  test('fail-closed gate: pending paints nothing; any session or a failed read is locked; only no session is open', () => {
+    const lock = rec(FIXTURE_ACCOUNT_KEY, 'x')
+    expect(lockGate(lock, undefined)).toBe('pending')
+    expect(lockGate(lock, { accountKey: FIXTURE_ACCOUNT_KEY })).toBe('locked')
+    expect(lockGate(lock, { accountKey: OTHER })).toBe('locked')
+    expect(lockGate(lock, {})).toBe('locked')
+    expect(lockGate(lock, 'error')).toBe('locked')
     expect(lockGate(lock, null)).toBe('open')
-    expect(lockGate(lock, {})).toBe('open')
+  })
+
+  test('a record that does not parse is still a lock (of no known account), which no passkey unlocks', () => {
+    const s = memoryStore(new Map([[LOCK_KEY, '{not json']]))
+    const lock = readLock(() => s)
+    expect(lock).not.toBeNull()
+    expect(lockGate(lock, { accountKey: FIXTURE_ACCOUNT_KEY })).toBe('locked')
+    expect(unlockOutcome(lock!.accountKey, FIXTURE_ACCOUNT_KEY)).toBe('other')
   })
 
   test('blocked storage: lock reports it did not hold', () => {
@@ -63,20 +81,13 @@ describe('lock state', () => {
     expect(lockAccount(FIXTURE_ACCOUNT_KEY, () => throwing)).toBe(false)
   })
 
-  test('a record that does not parse is no lock', () => {
-    const s = memoryStore(new Map([[LOCK_KEY, '{not json']]))
-    expect(readLock(() => s)).toBeNull()
-    const empty = memoryStore(new Map([[LOCK_KEY, JSON.stringify({ accountKey: '' })]]))
-    expect(readLock(() => empty)).toBeNull()
-  })
-
   test('only a sign-in to the locked account unlocks', () => {
     expect(unlockOutcome(FIXTURE_ACCOUNT_KEY, FIXTURE_ACCOUNT_KEY)).toBe('unlocked')
     expect(unlockOutcome(FIXTURE_ACCOUNT_KEY, OTHER)).toBe('other')
     expect(unlockOutcome(FIXTURE_ACCOUNT_KEY, undefined)).toBe('other')
   })
 
-  test('clearLock drops it', () => {
+  test('clearLock (log out) drops whatever lock there is', () => {
     const s = memoryStore()
     lockAccount(FIXTURE_ACCOUNT_KEY, () => s)
     clearLock(() => s)
@@ -95,6 +106,113 @@ describe('lock state', () => {
     )
     expect(order).toEqual(['unlock', 'signin:no-session'])
     expect(qc.getQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY))).toBeUndefined()
+  })
+})
+
+const session = (accountKey: string): SessionView => ({ ...fixtureSession, accountKey })
+
+describe('unlock (review round 1)', () => {
+  test('P1-1: a known credential that is not the locked account\'s is refused before anything is sent', async () => {
+    const s = memoryStore()
+    lockAccount(FIXTURE_ACCOUNT_KEY, () => s)
+    const lock = readLock(() => s)!
+    let sent = false
+    let signedOut = false
+    const run = runUnlock(lock, {
+      known: 'cred-A',
+      store: () => s,
+      signIn: async (accept) => {
+        if (!accept('cred-B')) throw new CredentialRefused('refused')
+        sent = true
+        return session(OTHER)
+      },
+      signOut: async () => void (signedOut = true),
+    })
+    await expect(run).rejects.toBeInstanceOf(CredentialRefused)
+    expect(sent).toBe(false)
+    expect(signedOut).toBe(false)
+    expect(readLock(() => s)?.id).toBe(lock.id)
+    expect(credentialAccepted('cred-A', 'cred-A')).toBe(true)
+    expect(credentialAccepted(undefined, 'cred-B')).toBe(true)
+  })
+
+  test('P1-1: another account answered (credential unknown): the lock stays through the sign-out, and the gate stays locked meanwhile', async () => {
+    const s = memoryStore()
+    lockAccount(FIXTURE_ACCOUNT_KEY, () => s)
+    const lock = readLock(() => s)!
+    const seen: { gate: string | null } = { gate: null }
+    const r = await runUnlock(lock, {
+      known: undefined,
+      store: () => s,
+      signIn: async () => session(OTHER),
+      // A reload here reads the other account's session: the persisted lock must still lock it.
+      signOut: async () => void (seen.gate = lockGate(readLock(() => s), session(OTHER))),
+    })
+    expect(r).toBe('other-signed-out')
+    expect(seen.gate).toBe('locked')
+  })
+
+  test('P1-1: a failed sign-out of the other account keeps the lock and reports it', async () => {
+    const s = memoryStore()
+    lockAccount(FIXTURE_ACCOUNT_KEY, () => s)
+    const lock = readLock(() => s)!
+    const r = await runUnlock(lock, { known: undefined, store: () => s, signIn: async () => session(OTHER), signOut: async () => Promise.reject(new Error('503')) })
+    expect(r).toBe('other-sign-out-failed')
+    expect(readLock(() => s)?.id).toBe(lock.id)
+    expect(lockGate(readLock(() => s), session(OTHER))).toBe('locked')
+  })
+
+  test('P1-4: a late unlock answer clears only the lock it started on, never a newer one', async () => {
+    const s = memoryStore()
+    lockAccount(FIXTURE_ACCOUNT_KEY, () => s, Date.now, () => 'old')
+    const old = readLock(() => s)!
+    let answer!: (v: SessionView) => void
+    const run = runUnlock(old, { known: undefined, store: () => s, signIn: () => new Promise((res) => (answer = res)), signOut: async () => {} })
+    // Meanwhile another tab unlocked and locked again.
+    clearLock(() => s)
+    lockAccount(FIXTURE_ACCOUNT_KEY, () => s, Date.now, () => 'new')
+    answer(session(FIXTURE_ACCOUNT_KEY))
+    expect(await run).toBe('superseded')
+    expect(readLock(() => s)?.id).toBe('new')
+    expect(clearLockIf('old', () => s)).toBe(false)
+    expect(clearLockIf('new', () => s)).toBe(true)
+  })
+
+  test('a sign-in to the locked account unlocks it', async () => {
+    const s = memoryStore()
+    lockAccount(FIXTURE_ACCOUNT_KEY, () => s)
+    const r = await runUnlock(readLock(() => s)!, { known: undefined, store: () => s, signIn: async () => session(FIXTURE_ACCOUNT_KEY), signOut: async () => {} })
+    expect(r).toBe('unlocked')
+    expect(readLock(() => s)).toBeNull()
+  })
+})
+
+describe('another tab (review round 1, P1-2)', () => {
+  test('storage events: set = locked, removed or storage cleared = unlocked, other keys ignored', () => {
+    expect(foreignLockChange({ key: LOCK_KEY, oldValue: null, newValue: '{}' })).toBe('locked')
+    expect(foreignLockChange({ key: LOCK_KEY, oldValue: '{}', newValue: null })).toBe('unlocked')
+    expect(foreignLockChange({ key: null, oldValue: null, newValue: null })).toBe('unlocked')
+    expect(foreignLockChange({ key: 'mamoru:pref:theme', oldValue: null, newValue: 'light' })).toBeNull()
+  })
+
+  test('lock dropped in another tab (its log out): this tab forgets its cached session and account reads and reads the session again', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    qc.setQueryData(queryKeys.config, fixtureConfig)
+    qc.setQueryData(queryKeys.session, fixtureSession)
+    qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), fixtureFunding)
+    await afterForeignLockChange(qc, 'unlocked')
+    expect(qc.getQueryData(queryKeys.session)).toBeUndefined()
+    expect(qc.getQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY))).toBeUndefined()
+    expect(qc.getQueryData<unknown>(queryKeys.config)).toEqual(fixtureConfig)
+  })
+
+  test('lock set in another tab: this tab drops its account reads', async () => {
+    const qc = new QueryClient()
+    qc.setQueryData(queryKeys.session, fixtureSession)
+    qc.setQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY), fixtureFunding)
+    await afterForeignLockChange(qc, 'locked')
+    expect(qc.getQueryData(queryKeys.funding(FIXTURE_ACCOUNT_KEY))).toBeUndefined()
+    expect(qc.getQueryData<unknown>(queryKeys.session)).toEqual(fixtureSession)
   })
 })
 
@@ -239,15 +357,21 @@ describe('the app behind the lock', () => {
     expect(html).not.toContain('data-testid="locked"')
     expect(html).toContain('settings-button')
   })
-  test('flag off: a lock left behind does nothing, the app is as before', async () => {
+  test('P1-3: flag turned off after locking: the lock still holds (the flag only offers Settings)', async () => {
     lockAccount(FIXTURE_ACCOUNT_KEY)
+    const { html } = await page({ ...flagged, settingsMenu: undefined })
+    expect(html).toContain('data-testid="locked"')
+    expect(html).not.toContain('data-testid="tab-head"')
+  })
+  test('P1-1: a lock with another account\'s session (a wrong passkey before its sign-out): locked screen, nothing of either', async () => {
+    lockAccount(OTHER)
+    const { html } = await page(flagged)
+    expect(html).toContain('data-testid="locked"')
+    expect(html).not.toContain('data-testid="tab-head"')
+  })
+  test('flag off and no lock: the app exactly as before', async () => {
     const { html } = await page({ ...flagged, settingsMenu: undefined })
     expect(html).not.toContain('data-testid="locked"')
     expect(html).toContain('data-testid="log-out"')
-  })
-  test('a lock for another account: not this one\'s screen', async () => {
-    lockAccount(OTHER)
-    const { html } = await page(flagged)
-    expect(html).not.toContain('data-testid="locked"')
   })
 })
