@@ -37,9 +37,20 @@ function LockGate() {
   const session = useSession()
   const lock = useLock()
   const qc = useQueryClient()
-  useEffect(() => onForeignLockChange((c) => void afterForeignLockChange(qc, c)), [qc])
-  const gate = lockGate(lock, session.isPending ? undefined : session.isError && session.data === undefined ? 'error' : (session.data ?? null))
-  if (gate === 'pending') return null
+  // A lock dropped in another tab: nothing paints from the storage event until this tab's reads are reset and the session
+  // read again (the flag is set in the same event the lock store hears, so they render together).
+  const [resync, setResync] = useState(false)
+  useEffect(
+    () =>
+      onForeignLockChange((c) => {
+        if (c === 'unlocked') setResync(true)
+        void afterForeignLockChange(qc, c).finally(() => setResync(false))
+      }),
+    [qc],
+  )
+  // A session read in error keeps the gate closed even with an earlier answer cached.
+  const gate = lockGate(lock, session.isPending ? undefined : session.isError ? 'error' : (session.data ?? null))
+  if (resync || gate === 'pending') return null
   if (gate === 'locked' && lock) return <LockScreen lock={lock} />
   return <Outlet />
 }

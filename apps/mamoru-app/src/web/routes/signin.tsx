@@ -4,7 +4,6 @@ import { useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys, useConfig, useSignInChallenge } from '../api/queries.ts'
 import { BETA_URL, challengeUsable, knownCredentials, signInCopy, signInProblem, signInWithPasskey, WALKAWAY_URL, type SignInProblem } from '../lib/signin.ts'
-import { clearLockIf, readLock } from '../lib/lock.ts'
 import { CARD_LINK, CardFrame } from './onboarding.tsx'
 
 /** The returning-owner card, as it paints for a given state. */
@@ -89,9 +88,6 @@ export function SignIn({ onDone, onCreate }: { onDone: () => void; onCreate: () 
       // The challenge is fetched ahead, so the prompt opens inside the tap. A stale one is replaced first.
       const challenge = challengeUsable(ready.data) ? ready.data : await api.signInChallenge()
       const session = await signInWithPasskey(api, challenge, only, () => qc.getQueryData<AppConfig>(queryKeys.config)?.envHint === 'beta')
-      // otto/mamoru#545: a passkey sign-in to the locked account is its unlock; any other lock stays (the locked screen).
-      const lock = readLock()
-      if (lock && session.accountKey && lock.accountKey === session.accountKey) clearLockIf(lock.id)
       qc.setQueryData(queryKeys.session, session)
       // otto/mamoru#473: the sign-in answer is minimal; the full session view says whether the kit is saved.
       void qc.invalidateQueries({ queryKey: queryKeys.session })

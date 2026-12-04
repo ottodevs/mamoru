@@ -22,15 +22,19 @@ function local(): LockStore | null {
   }
 }
 
-/** The lock in a stored value. Present but unreadable is still a lock (of no known account), never "no lock". */
+/**
+ * The lock in a stored value. No key = no lock. Any value at all is a lock; it is readable only with a non-empty account
+ * key and id, else it is a lock of no known account (accountKey and id ''), which no passkey unlocks: only Log out ends it.
+ */
 export function parseLock(raw: string | null | undefined): LockRecord | null {
-  if (!raw) return null
+  if (raw === null || raw === undefined) return null
+  const unreadable: LockRecord = { accountKey: '', at: 0, id: '' }
   try {
-    const v = JSON.parse(raw) as Partial<LockRecord>
-    const accountKey = typeof v.accountKey === 'string' ? v.accountKey : ''
-    return { accountKey, at: typeof v.at === 'number' ? v.at : 0, id: typeof v.id === 'string' ? v.id : '' }
+    const v = JSON.parse(raw) as Partial<LockRecord> | null
+    if (!v || typeof v.accountKey !== 'string' || v.accountKey === '' || typeof v.id !== 'string' || v.id === '') return unreadable
+    return { accountKey: v.accountKey, at: typeof v.at === 'number' ? v.at : 0, id: v.id }
   } catch {
-    return { accountKey: '', at: 0, id: '' }
+    return unreadable
   }
 }
 
@@ -49,26 +53,43 @@ function notify() {
 
 const newId = (): string => (typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`)
 
+/**
+ * Every read-then-write of the lock across this browser's tabs runs one at a time under the Web Locks API (localStorage
+ * has no compare-and-delete). Null where the browser has no navigator.locks: then nothing is ever cleared automatically,
+ * only Log out ends a lock.
+ */
+export type Mutex = <T>(fn: () => Promise<T>) => Promise<T>
+export const MUTEX_NAME = 'mamoru-lock'
+export function webMutex(): Mutex | null {
+  const locks = typeof navigator !== 'undefined' ? (navigator as Navigator & { locks?: LockManager }).locks : undefined
+  if (!locks || typeof locks.request !== 'function') return null
+  return <T,>(fn: () => Promise<T>) => locks.request(MUTEX_NAME, { mode: 'exclusive' }, fn) as Promise<T>
+}
+
 /** Locks the app on this device for `accountKey`. False when storage is blocked: the caller says the lock did not hold. */
-export function lockAccount(accountKey: string, store: () => LockStore | null = local, now: () => number = Date.now, id: () => string = newId): boolean {
-  try {
-    const s = store()
-    if (!s) return false
-    const rec: LockRecord = { accountKey, at: now(), id: id() }
-    s.setItem(LOCK_KEY, JSON.stringify(rec))
-    notify()
-    const back = readLock(store)
-    return back?.accountKey === accountKey && back.id === rec.id
-  } catch {
-    return false
+export async function lockAccount(accountKey: string, store: () => LockStore | null = local, mutex: Mutex | null = webMutex(), now: () => number = Date.now, id: () => string = newId): Promise<boolean> {
+  const write = async () => {
+    try {
+      const s = store()
+      if (!s) return false
+      const rec: LockRecord = { accountKey, at: now(), id: id() }
+      s.setItem(LOCK_KEY, JSON.stringify(rec))
+      notify()
+      const back = readLock(store)
+      return back?.accountKey === accountKey && back.id === rec.id
+    } catch {
+      return false
+    }
   }
+  // Writing a lock is always safe to do; under the mutex it cannot land between another tab's check and its delete.
+  return mutex ? mutex(write) : write()
 }
 
 /**
- * Unlock: drops the lock only while it is still the one with `id` (a newer lock, from this tab or another, stays). True
- * when it was dropped.
+ * Unlock: drops the lock only while it is still the one with `id`. The caller already holds the mutex (runUnlock); this is
+ * the check-and-delete inside it. True when it was dropped.
  */
-export function clearLockIf(id: string, store: () => LockStore | null = local): boolean {
+export function clearLockHeld(id: string, store: () => LockStore | null = local): boolean {
   const cur = readLock(store)
   if (!cur || cur.id === '' || cur.id !== id) return false
   try {
@@ -80,29 +101,32 @@ export function clearLockIf(id: string, store: () => LockStore | null = local): 
   return readLock(store) === null
 }
 
-/** Log out: the session is gone, so whatever lock there is goes with it. */
-export function clearLock(store: () => LockStore | null = local): void {
-  try {
-    store()?.removeItem(LOCK_KEY)
-  } catch {
-    // Storage blocked: there was no lock to keep either.
+/** Log out: the session is gone, so whatever lock there is goes with it (under the mutex when there is one). */
+export async function clearLock(store: () => LockStore | null = local, mutex: Mutex | null = webMutex()): Promise<void> {
+  const drop = async () => {
+    try {
+      store()?.removeItem(LOCK_KEY)
+    } catch {
+      // Storage blocked: there was no lock to keep either.
+    }
+    notify()
   }
-  notify()
+  await (mutex ? mutex(drop) : drop())
 }
 
 /**
  * What the app may paint. `session`: undefined while the session read has not answered, 'error' when it failed, null
  * with no session, else the session (with or without an account).
- *  - 'open': no lock, or no session at all (the sign-in card shows nothing of any account).
+ *  - 'open': no lock.
  *  - 'pending': a lock and the session not read yet: nothing is painted (no flash on reload).
  *  - 'locked': a lock and anything else: the locked account, another account (a wrong passkey's session before its sign-out
- *    finished), an account-less session, or a failed read. The locked screen, and nothing of any account.
+ *    finished), an account-less session, no session (an expired one: the locked screen's unlock is the sign-in, with its
+ *    checks), or a failed read (even with an earlier answer cached). The locked screen, and nothing of any account.
  */
 export type LockGate = 'locked' | 'pending' | 'open'
 export function lockGate(lock: LockRecord | null, session: { accountKey?: string } | null | undefined | 'error'): LockGate {
   if (!lock) return 'open'
   if (session === undefined) return 'pending'
-  if (session === null) return 'open'
   return 'locked'
 }
 

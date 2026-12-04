@@ -8,7 +8,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useId, useRef, useState, type ComponentType } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys, useSignInChallenge } from '../api/queries.ts'
-import { clearLockIf, credentialAccepted, lockAccount, unlockOutcome, type LockRecord, type LockStore } from '../lib/lock.ts'
+import { clearLockHeld, credentialAccepted, lockAccount, readLock, unlockOutcome, webMutex, type LockRecord, type LockStore, type Mutex } from '../lib/lock.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import { buildInfo, LANGUAGES, setPreference, THEMES, usePreferences } from '../lib/preferences.ts'
 import { challengeUsable, CredentialRefused, signInProblem, signInWithPasskey, type SignInProblem } from '../lib/signin.ts'
@@ -37,6 +37,7 @@ export const settingsCopy = {
   unlocking: 'Waiting for passkey',
   otherAccount: 'That passkey opens a different account, so you were signed out. Sign in with the passkey of the account you want.',
   otherAccountStuck: 'That passkey opens a different account, and Mamoru could not sign it out here. Use Log out.',
+  noMutex: 'This browser cannot unlock Mamoru safely. Use Log out, then sign in again.',
   wrongPasskey: 'That passkey is not the one for this account. Use the passkey of the locked account, or log out.',
 }
 
@@ -111,8 +112,8 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
 /** Locks this device for the account: the lock first, then every cached read of the account goes (the session stays). */
 function useLockNow(accountKey: string, done: () => void) {
   const qc = useQueryClient()
-  return () => {
-    if (!lockAccount(accountKey)) return showToast({ text: settingsCopy.lockFailed })
+  return async () => {
+    if (!(await lockAccount(accountKey))) return showToast({ text: settingsCopy.lockFailed })
     done()
     qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.session[0] && q.queryKey[0] !== queryKeys.config[0] })
   }
@@ -141,7 +142,7 @@ export function SettingsCard({ id, accountKey, canLock, onClose }: { id: string;
       ))}
       <div className="set-acts">
         {canLock ? (
-          <button type="button" className="log-out" onClick={lock} title={settingsCopy.lockHint} data-testid="settings-lock">
+          <button type="button" className="log-out" onClick={() => void lock()} title={settingsCopy.lockHint} data-testid="settings-lock">
             <LockIcon />
             {settingsCopy.lock}
           </button>
@@ -217,24 +218,42 @@ export function LockedCard({ busy, problem, onUnlock, onLogOut, loggingOut }: { 
   )
 }
 
-export type UnlockResult = 'unlocked' | 'superseded' | 'other-signed-out' | 'other-sign-out-failed'
+export type UnlockResult = 'unlocked' | 'superseded' | 'other-signed-out' | 'other-sign-out-failed' | 'no-mutex'
 
 /**
- * One unlock, against the lock it started on (lib/lock.ts). `signIn(accept)` is the returning-owner passkey sign-in; its
- * `accept` refuses, before anything is sent, a credential other than the one this browser knows for the locked account.
- * A sign-in to the locked account drops that lock only (a newer lock stays: 'superseded'). Any other account: the lock
- * stays in place through the sign-out of the session that account's sign-in installed, and is dropped only once the
- * sign-out has answered; a failed sign-out keeps it and says so. Errors of the sign-in itself propagate, lock untouched.
+ * One unlock against the lock it STARTED on (`lock`, captured at the tap), run whole under the cross-tab mutex (lib/lock.ts
+ * webMutex), so no other tab's lock, unlock or log out interleaves with it:
+ *  - Inside the mutex the lock is read again; if it is no longer that lock (another tab unlocked, logged out or locked
+ *    again), nothing is asked or sent: 'superseded'.
+ *  - `signIn(accept)` is the returning-owner passkey sign-in; `accept` refuses, before anything is sent, a credential other
+ *    than the one this browser knows for the locked account.
+ *  - The locked account: `beforeClear` puts that session in place of every cached read, then the lock (still that id) is
+ *    dropped. Any other account: the lock stays through the sign-out of the session its sign-in installed; a failed
+ *    sign-out keeps it and says so.
+ *  - No mutex in this browser: nothing is asked; only Log out ends the lock ('no-mutex').
+ * Errors of the sign-in itself propagate, lock untouched.
  */
-export async function runUnlock(lock: LockRecord, deps: { known: string | undefined; signIn: (accept: (credentialId: string) => boolean) => Promise<SessionView>; signOut: () => Promise<unknown>; store?: () => LockStore | null }): Promise<UnlockResult> {
-  const session = await deps.signIn((id) => credentialAccepted(deps.known, id))
-  if (unlockOutcome(lock.accountKey, session.accountKey) === 'unlocked') return clearLockIf(lock.id, deps.store) ? 'unlocked' : 'superseded'
-  try {
-    await deps.signOut()
-  } catch {
-    return 'other-sign-out-failed'
-  }
-  return 'other-signed-out'
+export async function runUnlock(
+  lock: LockRecord,
+  deps: { known: string | undefined; signIn: (accept: (credentialId: string) => boolean) => Promise<SessionView>; signOut: () => Promise<unknown>; beforeClear?: (s: SessionView) => Promise<void> | void; store?: () => LockStore | null; mutex?: Mutex | null },
+): Promise<UnlockResult> {
+  const mutex = deps.mutex === undefined ? webMutex() : deps.mutex
+  if (!mutex || lock.id === '') return 'no-mutex'
+  return mutex(async () => {
+    if (readLock(deps.store)?.id !== lock.id) return 'superseded'
+    const session = await deps.signIn((id) => credentialAccepted(deps.known, id))
+    if (unlockOutcome(lock.accountKey, session.accountKey) === 'unlocked') {
+      if (readLock(deps.store)?.id !== lock.id) return 'superseded'
+      await deps.beforeClear?.(session)
+      return clearLockHeld(lock.id, deps.store) ? 'unlocked' : 'superseded'
+    }
+    try {
+      await deps.signOut()
+    } catch {
+      return 'other-sign-out-failed'
+    }
+    return 'other-signed-out'
+  })
 }
 
 /**
@@ -256,9 +275,21 @@ export function LockScreen({ lock }: { lock: LockRecord }) {
       const challenge = challengeUsable(ready.data) ? ready.data : await api.signInChallenge()
       const known = lock.accountKey ? storedCredential(lock.accountKey) : undefined
       const beta = () => qc.getQueryData<AppConfig>(queryKeys.config)?.envHint === 'beta'
-      const result = await runUnlock(lock, { known, signIn: (accept) => signInWithPasskey(api, challenge, known ? [known] : [], beta, accept), signOut: () => api.signOut() })
+      const result = await runUnlock(lock, {
+        known,
+        signIn: (accept) => signInWithPasskey(api, challenge, known ? [known] : [], beta, accept),
+        signOut: () => api.signOut(),
+        // Nothing cached from before the lock (or from a wrong passkey's session) survives the unlock.
+        beforeClear: async (s) => {
+          await qc.cancelQueries()
+          qc.removeQueries({ predicate: (q) => q.queryKey[0] !== queryKeys.config[0] })
+          qc.setQueryData(queryKeys.session, s)
+        },
+      })
       if (result === 'unlocked') {
         void qc.invalidateQueries({ queryKey: queryKeys.session })
+      } else if (result === 'no-mutex') {
+        setProblem({ kind: 'unsupported', message: settingsCopy.noMutex })
       } else if (result === 'other-signed-out') {
         await afterSignOut(qc, () => navigate({ to: '/', search: { signin: true }, replace: true }))
         showToast({ text: settingsCopy.otherAccount })
