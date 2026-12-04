@@ -52,9 +52,9 @@ export type AppOptions = {
 export const LIVE_CAP_USDC = '100000000'
 
 /** otto/mamoru#521, #475, #516: the account-scoped /ops flags the session carries, from one read; the account is the Base one. */
-async function sessionFlags(db: Db, account: { account_key: string; address: string }): Promise<Pick<SessionView, 'depositFirst' | 'userReport' | 'stoppedInBand'>> {
-  const f = await accountFlagsFor(db, ['deposit_first_empty', 'user_report', 'stopped_in_signature_band'], { accountKey: account.account_key, address: account.address })
-  return { ...(f.deposit_first_empty ? { depositFirst: true } : {}), ...(f.user_report ? { userReport: true } : {}), ...(f.stopped_in_signature_band ? { stoppedInBand: true } : {}) }
+async function sessionFlags(db: Db, account: { account_key: string; address: string }): Promise<Pick<SessionView, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand'>> {
+  const f = await accountFlagsFor(db, ['deposit_first_empty', 'user_report', 'kitchen_sink', 'stopped_in_signature_band'], { accountKey: account.account_key, address: account.address })
+  return { ...(f.deposit_first_empty ? { depositFirst: true } : {}), ...(f.user_report ? { userReport: true } : {}), ...(f.kitchen_sink ? { kitchenSink: true } : {}), ...(f.stopped_in_signature_band ? { stoppedInBand: true } : {}) }
 }
 
 export function createApp(options: AppOptions = {}) {

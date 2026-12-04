@@ -318,3 +318,18 @@ describe('the stopped_in_signature_band flag on the session (otto/mamoru#516)', 
     expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).stoppedInBand).toBe(true)
   })
 })
+
+describe('the kitchen_sink flag on the session (otto/mamoru#544)', () => {
+  const on = (h: ReturnType<typeof harness>, accounts: string | null) =>
+    h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('kitchen_sink', 1, 'ot', 'test', '2026-12-04T00:00:00Z', ?)`).run(accounts)
+
+  test('off: no kitchenSink field; scoped to another account: absent; scoped to this one: true', async () => {
+    const h = harness()
+    const { cookie, base } = await owner(h)
+    expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).kitchenSink).toBeUndefined()
+    on(h, 'someone_else')
+    expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).kitchenSink).toBeUndefined()
+    on(h, base.accountKey)
+    expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).kitchenSink).toBe(true)
+  })
+})
