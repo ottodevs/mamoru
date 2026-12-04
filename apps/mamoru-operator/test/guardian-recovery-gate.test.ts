@@ -35,11 +35,15 @@ const record: RecoveryRecord = { chainId: 8453, safe: ctx.address, guardian: fil
 type Request = { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: Address[] }
 const none: Request = { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
 
-function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean } = {}) {
+function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; pendingTx?: boolean } = {}) {
   const sent: unknown[] = []
   const client = {
     getCode: async () => '0x6080',
     getBlock: async () => ({ timestamp: o.now ?? 1_000n }),
+    getTransaction: async () => {
+      if (o.pendingTx) return { hash: '0x01' }
+      throw new Error('Transaction not found')
+    },
     call: async () => ({ data: '0x' }),
     readContract: async ({ functionName }: { functionName: string }) => {
       switch (functionName) {
@@ -185,6 +189,16 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     old.acc.guardianRecovery = { ...sending, requestedAt: new Date(Date.now() - 31 * 60_000).toISOString() }
     await old.op.tickGuardianRecoveries()
     expect(old.acc.guardianRecovery).toBeUndefined()
+    // Old, but its transaction is still pending at the node: kept.
+    const stuck = world({ pendingTx: true })
+    stuck.acc.guardianRecovery = { ...sending, txHash: `0x${'ee'.repeat(32)}`, requestedAt: new Date(Date.now() - 31 * 60_000).toISOString() }
+    await stuck.op.tickGuardianRecoveries()
+    expect(stuck.acc.guardianRecovery?.state).toBe('sending')
+    // A waiting record read from a node behind its request (nothing waits, module nonce unmoved): never released.
+    const behind = world()
+    behind.acc.guardianRecovery = { ...record }
+    await behind.op.tickGuardianRecoveries()
+    expect(behind.acc.guardianRecovery).toEqual(record)
     // Landed and cancelled (the module nonce moved): dropped.
     const moved = world({ moduleNonce: 1n })
     moved.acc.guardianRecovery = { ...sending }

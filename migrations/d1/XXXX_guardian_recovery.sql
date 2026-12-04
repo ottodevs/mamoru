@@ -21,6 +21,7 @@ CREATE TABLE guardian_recovery_challenges (
   prepare_id TEXT                      -- the operator's prepare answered for it: the request must name it
 );
 CREATE INDEX guardian_recovery_challenges_account ON guardian_recovery_challenges(account_key, expires_at);
+CREATE INDEX guardian_recovery_challenges_unspent ON guardian_recovery_challenges(expires_at) WHERE used_at IS NULL;
 
 -- guardian_recoveries: each recovery the operator started on chain (a record; the chain is the truth). The new passkey's
 -- credential is kept so the device that asked can sign in once the recovery is final.
