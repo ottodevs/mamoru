@@ -16,6 +16,9 @@ export type ReleaseRecord = {
   /** prod only: how long the sha had been on beta, and the reason when the soak was cut short. */
   soakHours?: number
   hotfix?: string
+  /** A hotfix deploy (otto/mamoru#533), beta or prod: the pull request whose change it ships alone, built on what
+   * production ran (lib/hotfix.ts). The train reads it to tell a hotfix from a release made outside the log. */
+  hotfixPr?: number
   /** prod only: the deploy was rolled back right after (smoke test or post-deploy watch failed). */
   rolledBack?: boolean
   /** prod only: who decided the release — `policy` or the GO it ran on. */

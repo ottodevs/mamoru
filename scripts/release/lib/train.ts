@@ -9,8 +9,10 @@
 //                    the frozen sha is Friday's candidate. Beta holds it: nothing is cut until it ships or the freeze
 //                    is cancelled, so what merges after the freeze waits for next week unless a new freeze takes it.
 //   Friday           the train promotes the candidate inside PROD_WINDOW by the rules below, with no GO per version.
-// Nothing else reaches production: no candidate, no release. A hotfix (a bug that hurts users) is done by hand on its
-// own branch from what production runs (docs/process/releasing.md); a GO for one change never ships the whole beta.
+// Nothing else reaches production: no candidate, no release. A hotfix (a bug that hurts users) is a merged pull request
+// shipped alone on its own branch from what production runs, by a coordinator (`train hotfix`, lib/hotfix.ts,
+// otto/mamoru#533); a GO for one change never ships the whole beta. The train waits while a hotfix soaks on beta, and
+// never promotes a candidate that lacks the hotfix production runs.
 // The rules:
 //
 //   soak     T1 batch 2 h (the default since 22-oct-2026), T3 batch 6 h: without a person trying the change on beta
@@ -122,6 +124,8 @@ export type TrainInput = {
   window?: Window
   /** CI finished green on main's sha (GitHub refuses the push to beta otherwise). */
   mainCiGreen: boolean
+  /** When production runs a hotfix (its record has `hotfixPr`): whether that pull request is in what beta runs. */
+  prodHotfixInBeta?: boolean
 }
 
 /** The candidate waiting for Friday: the newest freeze, unless it was cancelled or production already ran it. */
@@ -223,6 +227,13 @@ export function decide(input: TrainInput): Action {
   if (!prodRec || input.live.prod !== prodRec.versionId)
     return { kind: 'coordinator', reason: `production runs version ${input.live.prod ?? 'none'}, the release log says ${prodRec?.versionId ?? '?'} (${short(prod)}): a release or rollback happened outside this log.` }
   const betaRec = records.filter((r) => r.env === 'beta').sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0]
+  // A hotfix build on beta (otto/mamoru#533): beta runs it on purpose, not origin/beta. While it soaks the train waits; once
+  // production has it, beta goes back to its branch.
+  if (betaRec?.hotfixPr !== undefined && input.live.beta === betaRec.versionId) {
+    if (newest('prod', betaRec.sha))
+      return { kind: 'coordinator', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) is in production and beta still runs it: put beta back with \`bun run train hotfix ${betaRec.hotfixPr} --note "…" --apply\` or \`bun run deploy:beta\`.` }
+    return { kind: 'wait', reason: `hotfix #${betaRec.hotfixPr} (${short(betaRec.sha)}) soaks on beta; \`bun run train hotfix ${betaRec.hotfixPr}\` ships it and puts beta back.` }
+  }
   if (!betaRec || betaRec.sha !== beta || input.live.beta !== betaRec.versionId)
     return { kind: 'coordinator', reason: `beta runs version ${input.live.beta ?? 'none'}, the release log's last beta deploy is ${betaRec ? `${betaRec.versionId} (${short(betaRec.sha)})` : 'none'}, origin/beta is ${short(beta)}: deploy beta again with \`bun run deploy:beta\`.` }
 
@@ -238,6 +249,9 @@ export function decide(input: TrainInput): Action {
     if (beta !== frozen.sha)
       return { kind: 'coordinator', reason: `the candidate frozen at ${frozen.at.slice(0, 16)} is ${short(frozen.sha)} but beta runs ${short(beta)}: freeze what beta runs (\`bun run train freeze ${beta} --note "…"\`) or cancel the freeze.` }
     if (failedInProd(beta)) return { kind: 'coordinator', reason: `${short(beta)} failed in production and was rolled back: fix forward, then freeze again.` }
+    // Production runs a hotfix: a candidate without its pull request would take the fix back out.
+    if (prodRec.hotfixPr !== undefined && input.prodHotfixInBeta !== true)
+      return { kind: 'coordinator', reason: `production runs hotfix #${prodRec.hotfixPr} (${short(prod)}) and the candidate ${short(beta)} does not have it: promoting would undo it. Cut beta at a main that has it and freeze again.` }
     const open = openObjections(input.objections)
     const inShip = new Set(input.ship.prs.map((p) => p.number))
     const objected = [...open.values()].filter((o) => inShip.has(o.pr) || o.inBeta).map((o) => `#${o.pr} (${o.note})`)
