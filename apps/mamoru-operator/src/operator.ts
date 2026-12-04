@@ -7439,7 +7439,7 @@ export class Operator {
     const r = acc.oneAuth?.remote
     // A read about another remote (an owner move's new one) is never recorded on this one.
     if (!r || r.address.toLowerCase() !== remote.toLowerCase()) return
-    const was = r.guardian?.held === true
+    const was = r.guardian?.held === true && r.guardian.address?.toLowerCase() === r.address.toLowerCase()
     r.guardian = { held, at: now(), address: r.address }
     if (was === held) return
     this.store.save()
@@ -7455,7 +7455,7 @@ export class Operator {
     // Bound to the remote it was read for: a record without that address, or for another one, does not count.
     const fresh = g?.held === true && !!g.address && !!r && g.address.toLowerCase() === r.address.toLowerCase() && Number.isFinite(at) && Date.now() - at <= REMOTE_GUARDIAN_READ_MAX_AGE_MS && at <= Date.now() + 60_000
     // A held read that aged out (the remote's operator did not answer about it): fail closed, and said once.
-    if (!fresh && g?.held === true && !this.guardianAgedLogged.has(acc.accountKey)) {
+    if (!fresh && g?.held === true && g.address?.toLowerCase() === r?.address.toLowerCase() && !this.guardianAgedLogged.has(acc.accountKey)) {
       this.guardianAgedLogged.add(acc.accountKey)
       logErr(`[alert] ${acc.accountKey} V4 remote guardian not read since ${g.at}: nothing is bridged to it until it is`, undefined)
     }
