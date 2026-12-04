@@ -660,6 +660,7 @@ export async function bootOperator(o: BootOptions) {
     }),
     onError: (label, method, kind) => safeMetrics(() => rpcMetrics.recordError(label, method, kind === 'rate' ? 'rateCapacity' : kind === 'timeout' ? 'timeout' : 'other')),
     alsoPause: sharedLimiter(),
+    journalPath: join(o.stateDir, `chain-journal-${chain.chainId}.sqlite`),
   })
   const proxy = startRpcProxy(o.rpcUrl, { metrics: rpcMetrics, quota, readCache: true, chainId: chain.chainId, proven: chain.proven, keyedLogMaxRequests: 4n, chainTail, ...(o.shadow ? { shadow: true } : {}) })
   // The flow-cover backfill reads its finalized history from HyperSync as the proxy reads wide log ranges: same token,
