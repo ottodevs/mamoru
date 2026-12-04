@@ -15,7 +15,7 @@ import type { Db } from '../env.ts'
 import { rangeView, type RowsPoint } from '../../web/lib/period.ts'
 import { loadVsIdle, type NotCounted } from '../accounts/vs-idle.ts'
 import { rowsOf } from '../accounts/pool-earnings.ts'
-import { COVERAGE_MIN, coverage, sampledIntervals, sampledShare } from '../accounts/sampled.ts'
+import { COVERAGE_MIN, overlapS, sampledIntervals, sampledShare } from '../accounts/sampled.ts'
 import { bridgeMoves } from '../accounts/value-series.ts'
 import { sleevesOfUser, type AccountRow } from '../accounts/store.ts'
 
@@ -281,18 +281,38 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
   const clipEnd = Math.min(endS, Math.floor(now.getTime() / 1000))
   const inRangeNotMeasured: string[] = []
   for (const s of sleeves) {
-    // Coverage is judged on the days this chain held a pool, each on its own: a day with a pool at its close, or with a
-    // pool in its samples (held inside the day). A day that is not over yet, or the first held day of a stretch (the
-    // pool may have opened late in it), does not count against it, so an account or sleeve that starts inside the range,
-    // or closes and reopens a pool, is measured on its own days. Another chain's gap never hides these rows.
-    const closes = await orEmpty(db.prepare('SELECT day FROM account_daily WHERE chain_id = ? AND account_key = ? AND day >= ? AND day <= ? AND lp_close_usdc > 0').bind(s.chain_id, s.account_key, from, to).all<{ day: string }>())
-    const sampledDays = await orEmpty(db.prepare("SELECT DISTINCT date(t_s, 'unixepoch') AS day FROM account_worked_samples WHERE chain_id = ? AND account_key = ? AND pool LIKE 'pool:%' AND value_usd > 0 AND t_s > ? AND t_s <= ?").bind(s.chain_id, s.account_key, startS, clipEnd).all<{ day: string }>())
-    const heldDays = [...new Set([...closes.map((r) => r.day), ...sampledDays.map((r) => r.day)])].sort()
-    if (!heldDays.length) continue
+    // Coverage is judged on the days a pool was held through the whole UTC day: held at that day's close and at the close
+    // before (a day with no close row between two held ones counts as held, so an outage of both jobs is not skipped).
+    // Every such day that is over must be COVERAGE_MIN sampled. Opening and closing days are not judged (the pool was
+    // there part of the day). With no such day (a short range or a short holding), the span the pool's own samples cover
+    // is judged as one. A pool seen only in samples (held inside a day) still counts as held.
+    const prevDay = utcDayOf(startS - DAY_S)
+    const rowsD = await orEmpty(db.prepare('SELECT day, lp_close_usdc AS lp FROM account_daily WHERE chain_id = ? AND account_key = ? AND day >= ? AND day <= ?').bind(s.chain_id, s.account_key, prevDay, to).all<{ day: string; lp: number }>())
+    const lpOn = new Map(rowsD.map((r) => [r.day, r.lp > 0]))
+    const known = [...lpOn.keys()].sort()
+    const heldAt = (day: string): boolean => {
+      const v = lpOn.get(day)
+      if (v !== undefined) return v
+      const before = known.filter((d) => d < day).at(-1)
+      const after = known.find((d) => d > day)
+      return !!before && !!after && lpOn.get(before)! && lpOn.get(after)!
+    }
+    const poolT = await db.prepare("SELECT MIN(t_s) AS a, MAX(t_s) AS z FROM account_worked_samples WHERE chain_id = ? AND account_key = ? AND pool LIKE 'pool:%' AND value_usd > 0 AND t_s > ? AND t_s <= ?").bind(s.chain_id, s.account_key, startS, clipEnd).first<{ a: number | null; z: number | null }>()
+    const days: string[] = []
+    for (let t = startS; t <= Math.min(endS, clipEnd); t += DAY_S) days.push(utcDayOf(t))
+    if (!days.some(heldAt) && poolT?.a == null) continue
     const iv = await sampledIntervals(db, s.chain_id, s.account_key, startS, clipEnd)
-    const judged = heldDays.filter((day, i) => dayEnd(day) <= clipEnd && i > 0 && heldDays[i - 1] === utcDayOf(dayStart(day) - DAY_S))
-    const covered = judged.filter((day) => coverage(iv, dayStart(day), dayEnd(day) + 1) >= COVERAGE_MIN).length
-    if (!iv.length || (judged.length && covered / judged.length < COVERAGE_MIN)) {
+    // The part of [a, b] the intervals cover (sampled.ts `coverage` assumes intervals inside its window; these span the range).
+    const cov = (a: number, b: number) => (b > a ? overlapS(iv, a, b) / (b - a) : 0)
+    const judged = days.filter((day) => dayEnd(day) <= clipEnd && heldAt(day) && heldAt(utcDayOf(dayStart(day) - DAY_S)))
+    let measured: boolean
+    if (judged.length) measured = judged.every((day) => cov(dayStart(day), dayEnd(day) + 1) >= COVERAGE_MIN)
+    else if (poolT?.a != null && poolT.z != null) {
+      const from0 = heldAt(prevDay) ? startS : poolT.a
+      const to0 = heldAt(days.at(-1)!) && dayEnd(days.at(-1)!) <= clipEnd ? Math.min(endS, clipEnd) : poolT.z
+      measured = to0 > from0 && cov(from0, to0) >= COVERAGE_MIN
+    } else measured = false
+    if (!measured) {
       inRangeNotMeasured.push(CHAIN_NAME[s.chain_id] ?? String(s.chain_id))
       continue
     }

@@ -340,8 +340,8 @@ function inRangeBlock({ p, d }: Ctx, b: Box) {
   const top = card(p, b, copy.inRange.title, copy.inRange.ex)
   const rows = d.inRange
   if (!rows.length) return void p.paragraph(b.x + 9, top + 8, d.inRangeState === 'not-measured' ? copy.inRange.notMeasured : copy.inRange.none, b.w - 18, { font: SERIF, size: 7.4, color: C.muted, leading: 9 })
-  // Room for the note on a chain not measured and the out-of-range sentence: fewer rows when the note is there.
-  const shown = rows.slice(0, d.inRangeNotMeasured.length ? 2 : 3)
+  // One row less when the note on a chain not measured takes its place.
+  const shown = rows.slice(0, d.inRangeNotMeasured.length ? 3 : 4)
   tableRows(p, { ...b, h: top - b.y + shown.length * 12 + 4 }, top, shown.map((r) => ({ label: `${r.label} · ${r.chain}`, value: `${r.pct.toLocaleString('en-US', { maximumFractionDigits: 1 })} %` })))
   const out = rows.filter((r) => r.outHours >= 0.5)
   const missed = out.some((r) => r.missedCents === null) ? null : out.reduce((n, r) => n + (r.missedCents ?? 0), 0)

@@ -176,6 +176,19 @@ describe('review findings (#495 r1)', () => {
     expect(d.inRange.map((r) => r.chain).sort()).toEqual(['Base', 'Monad'])
   })
 
+  test('round 4: dark days inside a holding (closes say held, no samples) make that chain not measured; a one-day range is judged on its own span', async () => {
+    const db = memoryD1()
+    seedReportAccount(db)
+    db.raw.query("DELETE FROM account_worked_samples WHERE chain_id = 8453 AND t_s > ? AND t_s <= ?").run(Date.parse('2026-11-10T00:00:00Z') / 1000, Date.parse('2026-11-13T00:00:00Z') / 1000)
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+    expect(d.inRangeNotMeasured).toEqual(['Base'])
+    expect(d.inRange.map((r) => r.chain)).toEqual(['Monad'])
+    const one = await loadReport(db, 'u1', acct, { from: '2026-11-28', to: '2026-11-28' }, REPORT_NOW)
+    expect(one.inRangeNotMeasured).toEqual([])
+    expect(one.inRangeState).toBe('measured')
+  })
+
   test('round 2: a transfer on its way while one side has no read yet makes the split partial', async () => {
     const db = memoryD1()
     seedReportAccount(db)
