@@ -3,12 +3,16 @@ import { RouterProvider } from '@tanstack/react-router'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ApiContext, httpClient, type ApiClient } from './api/client.ts'
+import { applyPreferences } from './lib/preferences.ts'
 import { buildRouter } from './router.tsx'
 import './styles.css'
 
 // Statically false in `vite build` (the config refuses VITE_FIXTURES there), so the fixture chunk is never emitted.
 const fixtures = import.meta.env.VITE_FIXTURES === '1'
 const api: ApiClient = fixtures ? (await import('./fixtures/client.ts')).fixtureClient : httpClient
+
+// otto/mamoru#545: this device's language and theme on <html> before the first paint.
+applyPreferences()
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } })
 const router = buildRouter()

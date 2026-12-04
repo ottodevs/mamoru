@@ -196,7 +196,7 @@ const sleeveState = { sleeves: monadOn || signTwo ? [sleeveOf(FIXTURE_ACCOUNT_KE
 // beta line on prod, the account and environment in the top bar). With &fresh the sign-in card shows (no owner yet).
 const envHintParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('envhint') : null
 const envHint = envHintParam === 'prod' || envHintParam === 'beta' ? envHintParam : null
-const sessionNow = (): SessionView => ({ ...fixtureSession, ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
 const renewdue = param('renewdue')
@@ -284,6 +284,8 @@ const movedRange = (): OpView[] => {
 // ?report (dev only, otto/mamoru#475): the user_report flag on, so Portfolio shows REPORT and its dialog; &reportfail: the
 // download answers 429 (a report was made a moment ago).
 const userReport = param('report')
+// ?settings (dev only, otto/mamoru#545): the settings_menu flag on: SETTINGS in place of LOG OUT, with Lock.
+const settingsMenu = param('settings')
 const reportFail = userReport && param('reportfail')
 // ?depositfirst (dev only, otto/mamoru#521): a signed-in account with 0 USDC and the deposit_first_empty flag on.
 // &withdrawn: it had money, all withdrawn (History keeps the rows). &inflight: Base is at 0 but USDC is on its way from

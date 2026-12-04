@@ -2,7 +2,9 @@ import { Link, Outlet } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { useSession } from '../api/queries.ts'
+import { lockGate, useLock } from '../lib/lock.ts'
 import { guardView, opsViewCopy } from '../lib/ops-view.ts'
+import { LockScreen } from '../components/settings-menu.tsx'
 import { Toast } from '../components/toast.tsx'
 import { Brand } from '../components/ui.tsx'
 
@@ -19,9 +21,25 @@ export function RootLayout() {
       ) : null}
       <OpsViewBanner />
       <Toast />
-      <Outlet />
+      <LockGate />
     </div>
   )
+}
+
+/**
+ * otto/mamoru#545, behind the /ops flag settings_menu: while this device is locked for the signed-in account, the locked
+ * screen replaces every route, so nothing of the account mounts or reads. A lock found on reload paints nothing until the
+ * session answers. A lock for an account this device is not signed in to does nothing (signing in is the unlock).
+ */
+function LockGate() {
+  const session = useSession()
+  const lock = useLock()
+  // Flag off, the lock does nothing: the app is exactly as before. The flag is read from the session itself.
+  const flagged = session.data === undefined || session.data?.settingsMenu === true
+  const gate = lock && flagged ? lockGate(lock, session.isPending ? undefined : (session.data ?? null)) : 'open'
+  if (gate === 'pending') return null
+  if (gate === 'locked' && lock) return <LockScreen accountKey={lock.accountKey} />
+  return <Outlet />
 }
 
 /**

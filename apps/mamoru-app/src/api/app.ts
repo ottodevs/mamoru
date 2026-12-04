@@ -51,10 +51,10 @@ export type AppOptions = {
 /** Hard cap per account in live mode, USDC base units (100 USDC). */
 export const LIVE_CAP_USDC = '100000000'
 
-/** otto/mamoru#521, #475, #516: the account-scoped /ops flags the session carries, from one read; the account is the Base one. */
-async function sessionFlags(db: Db, account: { account_key: string; address: string }): Promise<Pick<SessionView, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand'>> {
-  const f = await accountFlagsFor(db, ['deposit_first_empty', 'user_report', 'kitchen_sink', 'stopped_in_signature_band'], { accountKey: account.account_key, address: account.address })
-  return { ...(f.deposit_first_empty ? { depositFirst: true } : {}), ...(f.user_report ? { userReport: true } : {}), ...(f.kitchen_sink ? { kitchenSink: true } : {}), ...(f.stopped_in_signature_band ? { stoppedInBand: true } : {}) }
+/** otto/mamoru#521, #475, #516, #545: the account-scoped /ops flags the session carries, from one read; the account is the Base one. */
+async function sessionFlags(db: Db, account: { account_key: string; address: string }): Promise<Pick<SessionView, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu'>> {
+  const f = await accountFlagsFor(db, ['deposit_first_empty', 'user_report', 'kitchen_sink', 'stopped_in_signature_band', 'settings_menu'], { accountKey: account.account_key, address: account.address })
+  return { ...(f.deposit_first_empty ? { depositFirst: true } : {}), ...(f.user_report ? { userReport: true } : {}), ...(f.kitchen_sink ? { kitchenSink: true } : {}), ...(f.stopped_in_signature_band ? { stoppedInBand: true } : {}), ...(f.settings_menu ? { settingsMenu: true } : {}) }
 }
 
 export function createApp(options: AppOptions = {}) {

@@ -39,6 +39,8 @@ export type SessionView = {
   kitchenSink?: boolean
   /** otto/mamoru#516: the /ops flag stopped_in_signature_band covers this account: a stopped account shows in the signature band with its restart. Absent = off. */
   stoppedInBand?: boolean
+  /** otto/mamoru#545: the /ops flag settings_menu covers this account: the nav shows SETTINGS (Log out, Lock, Language, Theme, Version) in place of LOG OUT. Absent = off. */
+  settingsMenu?: boolean
   /**
    * otto/mamoru#485: an /ops operator's read-only view of this account, not the owner's session. The SPA shows the
    * owner's screens with a banner and every action disabled; the API refuses anything but reads. Absent = the owner.
