@@ -191,6 +191,27 @@ describe('backup owner gate (#507)', () => {
     again!()
   })
 
+  test('#539: a prepare while a submit is between its reads and its send is refused BACKUP_BUSY; nothing is replaced', async () => {
+    const chain: Chain = { owners: [SIGNER], nonce: 0n, block: 50n, relayerNonce: 9 }
+    let go!: () => void
+    const held = new Promise<void>((r) => (go = r))
+    let sending!: () => void
+    const atSend = new Promise<void>((r) => (sending = r))
+    const send: Send = async () => {
+      sending()
+      await held
+      throw new Error('provider refused')
+    }
+    const { op } = world({ chain, send })
+    const p = await op.prepareBackupOwner(ctx, await body())
+    const submit = code(op.submitBackupOwner(ctx, assertion(p.safeTxHash, p.prepareId)))
+    await atSend
+    expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_BUSY')
+    go()
+    expect(await submit).toBe('BACKUP_SEND_FAILED')
+    expect((await op.prepareBackupOwner(ctx, await body())).owners).toEqual([SIGNER])
+  })
+
   test('refused: a remote Safe asking for itself', async () => {
     const { op } = world()
     expect(await code(op.prepareBackupOwner({ ...ctx, remote: { chainId: 143, policyId: 'x', sessionKey: zeroAddress, validAfter: 0, validUntil: 1, capUsdc: '0' } }, await body()))).not.toBe('OK')
