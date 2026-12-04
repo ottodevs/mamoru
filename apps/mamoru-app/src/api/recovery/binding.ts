@@ -67,21 +67,35 @@ export async function recoveredAccount(c: Context<AppEnv>, chainId: number, cred
 }
 
 /**
- * Whether `credentialId` may be named as the new passkey of `accountKey`'s recovery: not an account's credential, not on
+ * For an account's own credential at sign-in, in one statement (sign-in does the same work whatever the outcome): whether
+ * the account was recovered to another passkey, and whether a recovery also names this credential (ambiguous).
+ */
+export async function ownCredentialState(db: Db, accountKey: string, credentialId: string): Promise<{ replaced: boolean; ambiguous: boolean }> {
+  const r = await db
+    .prepare('SELECT (SELECT COUNT(*) FROM guardian_recovery_challenges WHERE account_key = ? AND bound_at IS NOT NULL) AS replaced, (SELECT COUNT(*) FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL) AS named')
+    .bind(accountKey, credentialId)
+    .first<{ replaced: number; named: number }>()
+  return { replaced: (r?.replaced ?? 0) > 0, ambiguous: (r?.named ?? 0) > 0 }
+}
+
+/** A recovery names this credential as its new passkey: no account (or pending sign-up) may take it. */
+export async function credentialOnRecovery(db: Db, credentialId: string): Promise<boolean> {
+  return !!(await db.prepare('SELECT 1 AS x FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL LIMIT 1').bind(credentialId).first<{ x: number }>())
+}
+
+/**
+ * Whether `credentialId` may be named as the new passkey of `accountKey`'s recovery: not an account's (or a pending
+ * sign-up's) credential, not on
  * another account's recovery, and not a passkey this account was already recovered to. A retry of this account's own
  * recovery with the same passkey takes the name over from its earlier, unbound rows.
  */
 export async function credentialFree(db: Db, accountKey: string, credentialId: string, nonce: string): Promise<boolean> {
   if (await db.prepare('SELECT 1 AS x FROM accounts WHERE passkey_credential_id = ? LIMIT 1').bind(credentialId).first<{ x: number }>()) return false
+  if (await db.prepare('SELECT 1 AS x FROM onboarding_pending WHERE passkey_credential_id = ? LIMIT 1').bind(credentialId).first<{ x: number }>()) return false
   const other = await db.prepare('SELECT account_key, bound_at FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL AND nonce != ?').bind(credentialId, nonce).all<{ account_key: string; bound_at: string | null }>()
   if (other.results.some((r) => r.account_key !== accountKey || r.bound_at)) return false
   await db.prepare('UPDATE guardian_recovery_challenges SET new_owner = NULL WHERE account_key = ? AND credential_id = ? AND nonce != ? AND bound_at IS NULL').bind(accountKey, credentialId, nonce).run()
   return true
-}
-
-/** The account's owner is a recovered passkey now: the passkey it was created with no longer signs in. */
-export async function replacedByRecovery(db: Db, accountKey: string): Promise<boolean> {
-  return !!(await db.prepare('SELECT 1 AS x FROM guardian_recovery_challenges WHERE account_key = ? AND bound_at IS NOT NULL LIMIT 1').bind(accountKey).first<{ x: number }>())
 }
 
 /**

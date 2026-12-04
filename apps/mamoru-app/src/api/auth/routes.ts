@@ -10,7 +10,7 @@ import { assertionShape } from '@mamoru/account/live'
 import { SESSION_COOKIE } from './device-session.ts'
 import { assertionOf, readBody, verifyOwner } from './owner-assertion.ts'
 import { backupFlagsOf } from './webauthn.ts'
-import { recoveredAccount, replacedByRecovery } from '../recovery/binding.ts'
+import { ownCredentialState, recoveredAccount } from '../recovery/binding.ts'
 
 // Returning owner (otto/mamoru#6): a device without a session proves it holds the passkey that owns an account, and
 // gets the same device session onboarding gives. No new authority: owner transactions still need a passkey signature each.
@@ -62,9 +62,12 @@ signIn.post('/signin', async (c) => {
   // otto/mamoru#497: a passkey a recovery made the owner signs in to that account (the chain shows the recovery done); the
   // passkey the account was created with no longer does once that happened.
   const own = await accountByCredential(db, c.var.settings.chainId, credentialId)
-  const replaced = own ? await replacedByRecovery(db, own.account_key) : false
-  const row = own ? (replaced ? null : own) : await recoveredAccount(c, c.var.settings.chainId, credentialId)
+  // An id that is both an account's and a recovery's new passkey is ambiguous: it signs in to neither. One statement here,
+  // as the unknown-credential path makes one (recoveredAccount's lookup), so both cost the same.
+  const { replaced, ambiguous } = own ? await ownCredentialState(db, own.account_key, credentialId) : { replaced: false, ambiguous: false }
+  const row = own ? (replaced || ambiguous ? null : own) : await recoveredAccount(c, c.var.settings.chainId, credentialId)
   if (replaced) console.log(`signin: account ${own!.account_key} was recovered to another passkey; its first passkey no longer signs in`)
+  if (ambiguous) console.warn(`signin: credential of account ${own!.account_key} is also named by a recovery: refused as ambiguous`)
   const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row)
   if (why || !account) {
     // Failures are counted per credential only here (complete assertion, valid challenge) and only for credentials that
