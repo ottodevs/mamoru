@@ -37,6 +37,11 @@ export type SessionView = {
   userReport?: boolean
   /** otto/mamoru#516: the /ops flag stopped_in_signature_band covers this account: a stopped account shows in the signature band with its restart. Absent = off. */
   stoppedInBand?: boolean
+  /**
+   * otto/mamoru#485: an /ops operator's read-only view of this account, not the owner's session. The SPA shows the
+   * owner's screens with a banner and every action disabled; the API refuses anything but reads. Absent = the owner.
+   */
+  readOnly?: true
 }
 
 /** otto/mamoru#489: backupEligible false = device-bound (lost with the device); true + backedUp = synced by a password manager or platform. */
@@ -60,6 +65,9 @@ export type SignInRequest = { token: string; credentialId: string; authenticator
 export type SupportSignInChallenge = SignInChallenge & { credentialId: string; transports?: string[] }
 // POST /api/auth/support/signin  body: SupportSignInRequest -> 200 SessionView + session cookie | 401 AUTH_SIGNIN_FAILED | 429 AUTH_RATE_LIMITED
 export type SupportSignInRequest = SignInRequest & { link: string }
+// otto/mamoru#485: /ops view link, /ops-view#<token>. Spent once; opens a read-only view of the link's account.
+// POST /api/auth/ops-view  body: { link } -> 200 { readOnly: true } + view cookie | 404 OPS_VIEW_LINK_INVALID | 429 AUTH_RATE_LIMITED
+// POST /api/auth/ops-view/end -> 200 { ok: true }, the view cookie cleared. While a view is open, any other write answers 403 OPS_VIEW_READ_ONLY.
 
 // Passkey owner as produced by navigator.credentials.create (P-256).
 export type PasskeyOwner = { credentialId: string; x: Hex0x; y: Hex0x }

@@ -4,7 +4,8 @@ import type { Context } from 'hono'
  * Product login (plan, ProductAuthPort). A login identifies a person; it never
  * signs, never owns the account and has no authority over funds (FR-ONB-001).
  */
-export type ProductSession = { userId: string; email?: string }
+/** readOnly: an /ops view of the owner's account (otto/mamoru#485), never a session of the owner. */
+export type ProductSession = { userId: string; email?: string; readOnly?: true }
 
 export interface ProductAuthPort {
   /** The session carried by the request, or null. */

@@ -87,6 +87,9 @@ export type ApiClient = {
   /** otto/mamoru#488: a support link's challenge (asks for its account's credential only), then the assertion over it. */
   supportChallenge(link: string): Promise<SupportSignInChallenge>
   supportSignIn(body: SupportSignInRequest): Promise<SessionView>
+  /** otto/mamoru#485: spends an /ops view link; the server sets a read-only view cookie. endOpsView clears it. */
+  opsView(link: string): Promise<{ readOnly: true }>
+  endOpsView(): Promise<{ ok: true }>
   /** otto/mamoru#473: Log out. The server clears this device's session cookie. */
   signOut(): Promise<{ ok: true }>
   recoveryKit(accountKey: string): Promise<unknown>
@@ -202,6 +205,8 @@ export const httpClient: ApiClient = {
   signIn: (body) => post<SessionView>('/api/auth/signin', body),
   supportChallenge: (link) => post<SupportSignInChallenge>('/api/auth/support/challenge', { link }),
   supportSignIn: (body) => post<SessionView>('/api/auth/support/signin', body),
+  opsView: (link) => post<{ readOnly: true }>('/api/auth/ops-view', { link }),
+  endOpsView: () => post<{ ok: true }>('/api/auth/ops-view/end'),
   signOut: () => post<{ ok: true }>('/api/auth/signout'),
   recoveryKit: (accountKey) => request<unknown>(`/api/onboarding/kit?accountKey=${encodeURIComponent(accountKey)}`),
   ackRecovery: (accountKey) =>

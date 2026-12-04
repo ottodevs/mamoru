@@ -3,6 +3,7 @@ import { AddMoneyPage } from './routes/add-money.tsx'
 import { HelpPage, HowItWorksPage, SendFeedbackPage } from './routes/footer-pages.tsx'
 import { AppShell } from './routes/index.tsx'
 import { NotFound, RootLayout } from './routes/root.tsx'
+import { OpsViewPage } from './routes/ops-view.tsx'
 import { SupportSignInPage } from './routes/support-signin.tsx'
 
 // Client-only routes. The four tabs (otto/mamoru#510) share one layout, so switching tabs keeps the account's reads, an
@@ -32,6 +33,8 @@ export function buildRouter(history?: RouterHistory) {
     createRoute({ getParentRoute: () => rootRoute, path: '/feedback', component: SendFeedbackPage }),
     // otto/mamoru#488: one-time support link, /support-signin#<token>.
     createRoute({ getParentRoute: () => rootRoute, path: '/support-signin', component: SupportSignInPage }),
+    // otto/mamoru#485: read-only /ops view link, /ops-view#<token>.
+    createRoute({ getParentRoute: () => rootRoute, path: '/ops-view', component: OpsViewPage }),
     createRoute({ getParentRoute: () => rootRoute, path: '/lab', component: lazyRouteComponent(() => import('./lab/page.tsx'), 'LabPage') }),
     // otto/mamoru#492: the recovery-file bench, fixtures mode only (statically false in a build, so the chunk is never emitted).
     ...(import.meta.env.VITE_FIXTURES === '1'

@@ -2936,3 +2936,9 @@ a.wc-link:hover {
 .fig-m { position: relative; display: inline-block; }
 .fig-m > .fig-z { color: transparent; -webkit-text-fill-color: transparent; }
 .fig-m > .fig-s { position: absolute; inset: 0; display: flex; align-items: center; justify-content: space-between; font-family: var(--font-mono); font-size: .78em; line-height: 1; white-space: nowrap; pointer-events: none; }
+
+/* otto/mamoru#485: an /ops read-only view. Every control that could act reads as switched off. */
+html[data-read-only] [aria-disabled='true'] {
+  cursor: not-allowed;
+  opacity: 0.45;
+}

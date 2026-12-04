@@ -483,6 +483,8 @@ export const fixtureClient: ApiClient = {
     liveState.kitSaved = true
     return delay({ ok: true as const })
   },
+  opsView: () => delay({ readOnly: true as const }),
+  endOpsView: () => delay({ ok: true as const }),
   signOut: () => {
     liveState.owner = false
     return delay({ ok: true as const })
