@@ -178,7 +178,8 @@ of the chain). The runner compares both logs over the window the shadow ran and 
 `~/.local/state/mamoru-operator/shadow/<unit>-<sha>.json` and one line on #83:
 
 - Each live review is paired with the nearest shadow review of the same account and chain within 30 s, or within one
-  review period when that is longer (5 min on Monad), one to one (nearest first; each shadow review pairs once), and the
+  review period when that is longer (15 min per account on Base, 5 min on Monad), one to one, as many pairs as possible
+  in time order and then the least total distance (each shadow review pairs once), and the
   pair compares kind, reason and proposal. Pairs that differ
   are listed with both lines. Reviews at the very same block are counted too, as information only.
 - A live and a shadow review with the same `inputHash` and another decision is a divergence on its own, counted over the
@@ -199,7 +200,8 @@ of the chain). The runner compares both logs over the window the shadow ran and 
 - **agree**: at least 30 pairs covering at least 80 % of the live reviews not left out, at least 97 % of the pairs the
   same, no same-input divergence, shadow engine errors (reviews that threw or failed to observe) at most 10 % of its
   reviews, and every proposal that would have opened an op matched by one of the same kind and pool on the other side
-  within 90 s.
+  within 90 s, or one review period when that is longer (each side reviews an account on its own phase). The shadow's
+  decision log is kept beside the verdict (`<unit>-<sha>.decisions.log`).
 - **diverge**: a same-input divergence or shadow errors over 10 % of its reviews (either one whatever else is seen),
   under 97 % the same, or a proposal on one side only.
 - **insufficient**: under 30 pairs, or under 80 % of the live reviews paired. The live operator must run a build with

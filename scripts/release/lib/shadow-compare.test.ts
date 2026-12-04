@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { AFTER_LIVE_OP_MS, AFTER_LIVE_OP_MS_BY_UNIT, AGREE_MIN_PAIRS, compareShadow, followGap, parseDecisionLog, shadowErrorsIn, type DecisionRecord } from './shadow-compare.ts'
+import { pairOneToOne, AFTER_LIVE_OP_MS, AFTER_LIVE_OP_MS_BY_UNIT, AGREE_MIN_PAIRS, compareShadow, followGap, parseDecisionLog, shadowErrorsIn, type DecisionRecord } from './shadow-compare.ts'
 
 const T0 = Date.parse('2026-12-03T10:00:00.000Z')
 const at = (s: number) => new Date(T0 + s * 1000).toISOString()
@@ -229,5 +229,36 @@ describe('how the shadow followed the live state (boot v3)', () => {
   test('Monad leaves reviews out longer after a live op than Base', () => {
     expect(AFTER_LIVE_OP_MS_BY_UNIT['mamoru-operator']).toBe(AFTER_LIVE_OP_MS)
     expect(AFTER_LIVE_OP_MS_BY_UNIT['mamoru-operator-monad']).toBeGreaterThanOrEqual(5 * 60_000)
+  })
+})
+
+describe('reviews every 15 min on phases minutes apart (Base shadow of 4 Dec 2026)', () => {
+  const Q = 900_000
+  // Per account: live at +8, +23, +38 min; shadow at 0, +15, +30 min (it booted 8 min before the live phase).
+  const accounts = Array.from({ length: 17 }, (_, k) => `acc-${k}`)
+  const live = accounts.flatMap((a) => [8, 23, 38].map((m, i) => rec(1000 + i, m * 60, { account: a, reviewMs: Q })))
+  const shadow = accounts.flatMap((a) => [0, 15, 30].map((m, i) => rec(2000 + i, m * 60, { account: a, reviewMs: Q, inputHash: `0xs${i}` })))
+  test('every live review finds its partner: nearest first left one in three alone', () => {
+    const v = compareShadow(live, shadow, window)
+    expect(v.pairs).toBe(51)
+    expect(v.pairedLivePct).toBe(100)
+    expect(v.verdict).toBe('agree')
+  })
+  test('pairOneToOne: the most pairs, then the least distance, never one review twice', () => {
+    const l = [rec(1, 480, { reviewMs: Q }), rec(2, 1380, { reviewMs: Q }), rec(3, 2280, { reviewMs: Q })]
+    const s = [rec(4, 0), rec(5, 900), rec(6, 1800)]
+    expect(pairOneToOne(l, s).map(([a, b]) => [a.block, b.block])).toEqual([['1', '4'], ['2', '5'], ['3', '6']])
+    expect(pairOneToOne([rec(1, 100), rec(2, 110)], [rec(3, 105)]).length).toBe(1)
+    expect(pairOneToOne([rec(1, 100)], [rec(3, 100 + 31)])).toEqual([])
+  })
+  test('the same proposal one review apart on each side matches; two review periods apart does not', () => {
+    const harvest = { kind: 'harvest', reason: 'DECIDE_HARVEST', code: 'DECIDE_HARVEST', proposal: 'harvest|pool:USDC/cbBTC/500' }
+    const l = live.map((r) => (r.account === 'acc-0' && r.at === at(23 * 60) ? { ...r, ...harvest } : r))
+    const near = shadow.map((r) => (r.account === 'acc-0' && r.at === at(15 * 60) ? { ...r, ...harvest } : r))
+    const v = compareShadow(l, near, window)
+    expect(v.proposalOnlyLive).toEqual([])
+    expect(v.proposalOnlyShadow).toEqual([])
+    const far = compareShadow([rec(1, 0, { ...harvest, reviewMs: Q })], [rec(2, 2 * 900 + 60, { ...harvest, reviewMs: Q })], window)
+    expect(far.proposalOnlyLive.length).toBe(1)
   })
 })

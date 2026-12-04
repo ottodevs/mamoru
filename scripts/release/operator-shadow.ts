@@ -251,6 +251,10 @@ try {
   const follow = died ? null : ((await shadowMetrics())?.shadowFollow ?? null)
   // The shadow's decision log is read before the unit stops: its ExecStopPost deletes the whole state dir.
   const shadow = readLog(names.stateDir)
+  // Kept beside the verdict (decision lines only: accounts, blocks, kinds, hashes; no key), so a comparison can be run
+  // again on it after the state dir is gone.
+  mkdirSync(dirname(names.verdictFile), { recursive: true })
+  writeFileSync(names.verdictFile.replace(/\.json$/, '.decisions.log'), shadow.records.map((r) => JSON.stringify(r)).join('\n') + '\n', { mode: 0o600 })
   await stopUnit()
   const journal = invocation ? await $`journalctl --user _SYSTEMD_INVOCATION_ID=${invocation} --no-pager -o cat`.quiet().nothrow().text() : ''
   const live = readLog(liveStateDir)
