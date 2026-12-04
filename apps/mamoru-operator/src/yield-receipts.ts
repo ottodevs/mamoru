@@ -33,6 +33,11 @@ import type { FlowCoverWire } from './flow-cover.ts'
 import type { DepositRow } from './deposits.ts'
 import type { Snapshot } from './snapshot.ts'
 import { needsPrincipal, principalOf, principalWire, type AccountPrincipalWire } from './principal.ts'
+import { scanStep, type PrincipalScan, type ScanDeps } from './principal-scan.ts'
+
+/** otto/mamoru#519: a caught-up scan steps again (to the new head) at most this often; each Safe's last step, per process. */
+export const SCAN_REFRESH_MS = 30 * 60_000
+const scanTicks = new Map<string, number>()
 
 const poolCollectAbi = parseAbi(['event Collect(address indexed owner, address recipient, int24 indexed tickLower, int24 indexed tickUpper, uint128 amount0, uint128 amount1)'])
 // spec 012 HRV-R5: the ERC-4626 flows of this Safe's own shares (owner = Safe), so vault yield is counted only on the
@@ -560,6 +565,8 @@ export type ReceiptSource = {
   save(): void
   /** otto/mamoru#371: whether the account is in the yield fee's scope now. Absent: never (no fee on this chain). */
   feeScope?(accountKey: string): boolean
+  /** otto/mamoru#519: the account's principal scan (principal-scan.ts), kept on its state; absent: no scan on this chain. */
+  principalScan?: { get(accountKey: string): PrincipalScan | undefined; set(accountKey: string, s: PrincipalScan): void; start(accountKey: string): bigint | null }
 }
 
 export type ReceiptReader = (txHash: Hex) => Promise<{ logs: Log[]; blockNumber: bigint } | null>
@@ -638,7 +645,7 @@ export function vaultWire(ops: readonly StoredOp[]): AccountVaultWire | undefine
  * least recently tried first (`tried`, kept by the caller across ticks), so receipts that keep failing go to the
  * back instead of using every tick. Nothing here throws into the snapshot loop.
  */
-export async function withReceipts(snapshot: Snapshot, source: ReceiptSource, readReceipt: ReceiptReader, blockTime: BlockTimeReader, safeBlock: SafeBlockReader, tried: Map<string, number> = new Map(), registry: Registry = baseRegistry): Promise<Snapshot & { receipts: AccountReceiptsWire[] }> {
+export async function withReceipts(snapshot: Snapshot, source: ReceiptSource, readReceipt: ReceiptReader, blockTime: BlockTimeReader, safeBlock: SafeBlockReader, tried: Map<string, number> = new Map(), registry: Registry = baseRegistry, scan?: Pick<ScanDeps, 'logs' | 'finalized'>): Promise<Snapshot & { receipts: AccountReceiptsWire[] }> {
   const accounts = source.accounts()
   const due = accounts
     .flatMap((a) => a.ops.filter(needsFacts).map((op) => ({ a, op, key: `${a.accountKey}:${op.opId}` })))
@@ -703,6 +710,32 @@ export async function withReceipts(snapshot: Snapshot, source: ReceiptSource, re
       }
     }
   }
+  // otto/mamoru#519: the principal scan of the chain's history, one Safe per tick (least recently stepped first), with what
+  // the receipt budget leaves for its receipt and block reads. Resumable: the cursor moves only with a whole window.
+  if (scan && source.principalScan) {
+    const ps = source.principalScan
+    const pending = accounts.filter((a) => !ps.get(a.accountKey)?.caught || (scanTicks.get(a.accountKey) ?? 0) + SCAN_REFRESH_MS < Date.now())
+    const next = pending.sort((x, y) => (scanTicks.get(x.accountKey) ?? 0) - (scanTicks.get(y.accountKey) ?? 0))[0]
+    if (next) {
+      scanTicks.set(next.accountKey, Date.now())
+      try {
+        const start = ps.get(next.accountKey) ?? (() => {
+          const b = ps.start(next.accountKey)
+          return b === null ? null : { from: b.toString(), through: null, caught: false, tokens: {}, moves: [] }
+        })()
+        if (start) {
+          const used = { left: Math.max(0, FACTS_PER_TICK - due.length - backfill.length) }
+          const after = await scanStep(start, next.safe, registry, { ...scan, receipt: readReceipt, blockTime }, used)
+          if (after !== start) {
+            ps.set(next.accountKey, after)
+            changed = true
+          }
+        }
+      } catch (e) {
+        console.error(`yield-receipts: ${next.accountKey.slice(0, 8)} principal scan`, e instanceof Error ? e.message : String(e))
+      }
+    }
+  }
   for (const a of accounts) for (const op of a.ops) if (op.facts && priceFees(op.facts, snapshot.pools, registry)) changed = true
   if (changed) source.save()
   const receipts = accounts
@@ -710,7 +743,7 @@ export async function withReceipts(snapshot: Snapshot, source: ReceiptSource, re
       const events = incomeEvents(a.ops)
       const vault = vaultWire(a.ops)
       const flows = accountFlows(a.deposits, a.ops)
-      const principal = principalWire(a.ops, (o) => inFlight(o, a.ops) || lostSubmit(o, a.ops) || gaveUp(o))
+      const principal = principalWire(a.ops, (o) => inFlight(o, a.ops) || lostSubmit(o, a.ops) || gaveUp(o), scan && source.principalScan ? (source.principalScan.get(a.accountKey) ?? null) : undefined)
       return { safe: a.safe, days: dayReceipts(a.ops), ...(events.length ? { events } : {}), ...(vault ? { vault } : {}), ...(flows.length ? { flows } : {}), ...(principal ? { principal } : {}) }
     })
     // An account with no day yet still goes out when its vault state is unknown: "pending" must reach the Worker, not "none".

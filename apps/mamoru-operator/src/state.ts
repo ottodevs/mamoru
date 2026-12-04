@@ -13,6 +13,7 @@ import type { RecoveryRecord } from './guardian-recovery.ts'
 import type { SponsorEntry } from './sponsorship.ts'
 import type { OpFacts } from './yield-receipts.ts'
 import type { OpPrincipal } from './principal.ts'
+import type { PrincipalScan } from './principal-scan.ts'
 import type { OneAuthState } from './one-auth.ts'
 import type { RemoteGuardianSignature } from './remote-guardian.ts'
 import type { ReleaseState } from './release.ts'
@@ -229,6 +230,8 @@ export type AccountState = {
   depositsSeen?: { safe: string; block: string }
   /** otto/mamoru#438: from which block the deposit look has read every incoming USDC transfer, and the USDC minted to the Safe (flow-cover.ts). */
   flowCover?: FlowCover
+  /** otto/mamoru#519: the principal scan of this Safe's history (principal-scan.ts): resumable cursor and moves. Recording only. */
+  principalScan?: PrincipalScan
   flowMints?: MintRow[]
   /**
    * otto/mamoru#140 (Sol review round 2 of #64): engine ops whose signed bytes may still be included (Engine.carried),

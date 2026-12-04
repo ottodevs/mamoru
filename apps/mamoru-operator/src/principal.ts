@@ -12,6 +12,7 @@
 import { isAddressEqual, parseAbi, parseEventLogs, zeroAddress, type Address, type Hex, type Log } from 'viem'
 import { address, nameOf, type Registry } from '@mamoru/registry'
 import type { StoredOp } from './state.ts'
+import { scanPriced, type PrincipalScan } from './principal-scan.ts'
 
 const npmAbi = parseAbi([
   'event IncreaseLiquidity(uint256 indexed tokenId, uint128 liquidity, uint256 amount0, uint256 amount1)',
@@ -79,8 +80,16 @@ export type PrincipalWire = PrincipalMove & { id: string; t: number; block: numb
  */
 export type AccountPrincipalWire = { moves: PrincipalWire[]; complete: boolean }
 
-export function principalWire(ops: readonly StoredOp[], onTheirWay: (op: StoredOp) => boolean): AccountPrincipalWire | undefined {
+/**
+ * `scan` (principal-scan.ts): the moves read from the chain's history. With it the account is complete only once the scan
+ * reached the finalized head and knows every position's pool; the two sources merge by id.
+ */
+export function principalWire(ops: readonly StoredOp[], onTheirWay: (op: StoredOp) => boolean, scan?: PrincipalScan | null): AccountPrincipalWire | undefined {
   const byId = new Map<string, PrincipalWire>()
+  for (const m of scan?.moves ?? []) {
+    const { txHash, block, t, ...move } = m
+    byId.set(`${txHash}:${m.logIndex}`, { ...move, id: `${txHash}:${m.logIndex}`, t, block: Number(block) })
+  }
   for (const op of ops) {
     const p = op.principal
     if (!p || needsPrincipal(op)) continue
@@ -90,7 +99,7 @@ export function principalWire(ops: readonly StoredOp[], onTheirWay: (op: StoredO
       if (!byId.has(id)) byId.set(id, { ...m, id, t, block: Number(p.block) })
     }
   }
-  const complete = !ops.some((o) => needsPrincipal(o) || onTheirWay(o))
+  const complete = !ops.some((o) => needsPrincipal(o) || onTheirWay(o)) && (scan === undefined || (!!scan && scan.caught && scanPriced(scan)))
   // Nothing moved yet: nothing to say (an account with no position needs no cover; the app reads it so).
   if (!byId.size) return undefined
   const moves = [...byId.values()].sort((a, b) => a.block - b.block || a.logIndex - b.logIndex)

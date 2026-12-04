@@ -38,6 +38,7 @@ import { withReceipts, type BlockTimeReader, type ReceiptReader, type ReceiptSou
 import { EngineSettingsSource, type SettingsOverride } from './engine-settings.ts'
 import { DecisionLog } from './decision-log.ts'
 import { ReplayLog } from './replay-log.ts'
+import { scanStart, type PrincipalScan, type RawLog, type ScanDeps } from './principal-scan.ts'
 import { LiveStateFollower, liveStateDirs, liveStateFileOf, SHADOW_FOLLOW_MS, SHADOW_REFUSAL, shadowBootRefusal, shadowStateRoot, shadowSwitches } from './shadow.ts'
 import { PeerExposure, parsePeerOperators } from './exposure.ts'
 
@@ -48,10 +49,38 @@ const MONAD_SNAPSHOT_MS = 5 * 60_000
  * Wraps a snapshot reader with #129's hold-value baseline, stored in its own file under `stateDir`, and the per-day
  * gas and collected fees of every account's engine ops (yield-receipts.ts), kept on their stored rows.
  */
-function withYieldLedger(stateDir: string, read: () => Promise<Snapshot>, receipts: { source: ReceiptSource; readReceipt: ReceiptReader; blockTime: BlockTimeReader; safeBlock: SafeBlockReader }): () => Promise<Snapshot> {
+function withYieldLedger(stateDir: string, read: () => Promise<Snapshot>, receipts: { source: ReceiptSource; readReceipt: ReceiptReader; blockTime: BlockTimeReader; safeBlock: SafeBlockReader; scan?: Pick<ScanDeps, 'logs' | 'finalized'> }): () => Promise<Snapshot> {
   const entries = new EntryStore(stateDir)
   const tried = new Map<string, number>()
-  return async () => withReceipts(withHoldValue(await read(), entries), receipts.source, receipts.readReceipt, receipts.blockTime, receipts.safeBlock, tried)
+  return async () => withReceipts(withHoldValue(await read(), entries), receipts.source, receipts.readReceipt, receipts.blockTime, receipts.safeBlock, tried, undefined, receipts.scan)
+}
+
+/** otto/mamoru#519: the principal scan's state, kept on each account (accounts.json), and where a Safe's history starts. */
+function principalScanOf(store: { state: { accounts: Record<string, { principalScan?: PrincipalScan; deposits?: { block: string }[]; ops: { facts?: { block?: string } }[]; flowCover?: { fromBlock: string } }> } }): NonNullable<ReceiptSource['principalScan']> {
+  return {
+    get: (k) => store.state.accounts[k]?.principalScan,
+    set: (k, s) => {
+      const a = store.state.accounts[k]
+      if (a) a.principalScan = s
+    },
+    start: (k) => {
+      const a = store.state.accounts[k]
+      return a ? scanStart(a) : null
+    },
+  }
+}
+
+/** otto/mamoru#519: eth_getLogs through the operator's proxy (HyperSync first, then the RPC providers) and the finalized head. */
+function scanDepsOf(client: { request: (...args: never[]) => Promise<unknown>; getBlock(args: { blockTag: 'finalized' }): Promise<{ number: bigint | null }> }): Pick<ScanDeps, 'logs' | 'finalized'> {
+  const request = client.request as unknown as (args: { method: string; params: unknown[] }) => Promise<unknown>
+  return {
+    logs: async (filter, from, to) => (await request({ method: 'eth_getLogs', params: [{ address: filter.address, topics: filter.topics, fromBlock: `0x${from.toString(16)}`, toBlock: `0x${to.toString(16)}` }] })) as RawLog[],
+    finalized: async () => {
+      const n = (await client.getBlock({ blockTag: 'finalized' })).number
+      if (n === null) throw new Error('no finalized block')
+      return n
+    },
+  }
 }
 
 /**
@@ -963,6 +992,7 @@ export async function bootOperator(o: BootOptions) {
         save: () => store.save(),
         // otto/mamoru#371: facts taken while the account is in the yield fee's scope are the fee's base.
         feeScope: (accountKey: string) => operator.yieldFeeScope(accountKey),
+        principalScan: principalScanOf(store),
       },
       // Same transport as the read: these calls count against the snapshot's RPC budget, not the engines'.
       readReceipt: async (hash: Hex) => {
@@ -974,6 +1004,7 @@ export async function bootOperator(o: BootOptions) {
       },
       blockTime: async (blockNumber: bigint) => (await snapshotClient.getBlock({ blockNumber })).timestamp,
       safeBlock: async () => (await snapshotClient.getBlock({ blockTag: 'safe' })).number,
+      scan: scanDepsOf(snapshotClient),
     }
     const ledger = withYieldLedger(o.stateDir, read, receipts)
     // spec 013 plan §3.5: the CCTP journals ride on the Base snapshot, so the Worker counts USDC in flight once.
@@ -1003,6 +1034,7 @@ export async function bootOperator(o: BootOptions) {
         // otto/mamoru#391: Monad yield owes the fee too, from facts read from here on (facts read before had no scope and
         // stay uncharged). Only with engine settings: without them no scope is known.
         ...(settings ? { feeScope: (accountKey: string) => operator.yieldFeeScope(accountKey) } : {}),
+        principalScan: principalScanOf(store),
       },
       readReceipt: async (hash: Hex) => {
         const r = await snapshotClient.getTransactionReceipt({ hash }).catch((e: unknown) => {
@@ -1017,7 +1049,7 @@ export async function bootOperator(o: BootOptions) {
     const readMonad = () => readSnapshot(snapshotClient, multicall3Monad, chainId, registry, operator.snapshotTargets())
     const cover = coverSource(store, operator, transfersTo(snapshotClient), async (blockNumber) => (await snapshotClient.getBlock({ blockNumber })).timestamp, usdcBalanceAt(snapshotClient), codeAt(snapshotClient), registry, () => budget.over(), wideReader(snapshotClient))
     monadSnapshot = new SnapshotLoop(
-      async () => withCover(await withReceipts(await readMonad(), receipts.source, receipts.readReceipt, receipts.blockTime, receipts.safeBlock, tried, registry), cover),
+      async () => withCover(await withReceipts(await readMonad(), receipts.source, receipts.readReceipt, receipts.blockTime, receipts.safeBlock, tried, registry, scanDepsOf(snapshotClient)), cover),
       MONAD_SNAPSHOT_MS,
       () => budget.over(),
     )
