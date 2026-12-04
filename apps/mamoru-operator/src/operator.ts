@@ -1845,7 +1845,8 @@ export class Operator {
   siblingInScope(ctx: AccountContext): boolean {
     const acc = this.store.state.accounts[ctx.accountKey]
     // otto/mamoru#512: no Ethereum sibling for a home with a recovery guardian relayed after creation (it would hold none).
-    return !!acc && this.oneAuthOnly(acc) && !this.guardianBlocksRemote(ctx.accountKey)
+    // A guardian set in the setup at creation is in the sibling's own setup (the same initializer), so it is carried.
+    return !!acc && this.oneAuthOnly(acc) && !acc.guardian
   }
 
   /**
@@ -2066,10 +2067,15 @@ export class Operator {
     // A guardian set in the Safe's setup at creation: that is the account's recovery file already.
     if (acc.ctx.guardian) return { code: 'GUARDIAN_PRESENT', message: 'your account already has a recovery file' }
     if (acc.oneAuth?.ownerMove) return { code: 'GUARDIAN_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
-    if (acc.remote || acc.oneAuth?.remote || this.siblingStarted?.(acc.accountKey) || (this.onV4(acc) ? this.v4PolicyOf(acc) : this.enginePolicyOf(acc)).remoteBuckets?.length) {
+    if (this.otherChainSafe(acc)) {
       return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'a recovery file cannot be set up yet for an account with a Safe on another network' }
     }
     return null
+  }
+
+  /** The account has, or is on its way to, a Safe on another network (design C, V4 remote or buckets, Ethereum sibling). */
+  private otherChainSafe(acc: AccountState): boolean {
+    return !!(acc.remote || acc.oneAuth?.remote || this.siblingStarted?.(acc.accountKey) || (this.onV4(acc) ? this.v4PolicyOf(acc) : this.enginePolicyOf(acc)).remoteBuckets?.length)
   }
 
   private guardianRelay(): GuardianRelay {
@@ -2090,8 +2096,13 @@ export class Operator {
     // A guardian found on chain that this operator did not record (a lost state, a setup outside Mamoru): recorded now,
     // so no Safe on another chain is set up without it.
     const g = status.state === 'deployed' && status.moduleEnabled ? status.guardians[0] : undefined
-    if (g && !acc.guardian && !acc.ctx.guardian) {
+    // Only on an account with no Safe on another network: one that has them keeps them running (they were set up before).
+    if (g && (!acc.guardian || acc.guardian.pending) && !acc.ctx.guardian && !this.otherChainSafe(acc)) {
       acc.guardian = { address: getAddress(g), at: new Date().toISOString() }
+      this.store.save()
+    } else if (!g && acc.guardian?.pending && status.state === 'deployed' && BigInt(status.nonce) > BigInt(acc.guardian.pending.nonce)) {
+      // The Safe spent that nonce on something else and holds no guardian: the setup can never land.
+      delete acc.guardian
       this.store.save()
     }
     return status
@@ -2118,8 +2129,13 @@ export class Operator {
     try {
       const gate = this.guardianGate(acc)
       if (gate) throw new HttpError(409, gate.code, gate.message)
-      const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn }, 'setup', body).catch((e) => this.backupRefusal(e))
-      // Recorded before anything else can start: from here no Safe of the account on another chain is set up.
+      // Recorded as pending before the broadcast (fail closed): a send that errors may still land, and from then on no Safe
+      // of the account on another chain may be set up. A status read clears it only when it can no longer land.
+      const onSend = ({ guardian, nonce }: { guardian: Address | null; nonce: bigint }) => {
+        acc.guardian = { address: getAddress(guardian!), at: new Date().toISOString(), pending: { nonce: nonce.toString() } }
+        this.store.save()
+      }
+      const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn }, 'setup', body, onSend).catch((e) => this.backupRefusal(e))
       const g = done.status.state === 'deployed' ? done.status.guardians[0] : undefined
       if (g) {
         acc.guardian = { address: getAddress(g), at: new Date().toISOString() }
@@ -2137,6 +2153,7 @@ export class Operator {
    * the request itself: an owner can always cancel, whatever else the account holds.
    */
   async prepareCancelRecovery(ctx: AccountContext): Promise<GuardianToSign> {
+    // Only what makes a send impossible (a read-only chain, a dry run): the cancel answers to nothing else.
     this.assertLive()
     const { live } = this.account(ctx, { readOnly: true })
     return this.guardianRelay().prepareCancel({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn }).catch((e) => this.backupRefusal(e))

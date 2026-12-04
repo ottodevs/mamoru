@@ -33,7 +33,7 @@ const asPrepared = (safe: Address, action: 'setup' | 'cancel', tx: ReturnType<ty
 const honestSetup: Built = (safe, guardian) => asPrepared(safe, 'setup', guardianSetupTx(safe, guardian!, 0n, { registry: baseRegistry }), guardian!)
 const honestCancel: Built = (safe) => asPrepared(safe, 'cancel', cancelRecoveryTx(5n, baseRegistry))
 
-function world(built: { setup?: Built; cancel?: Built } = {}, at = { t: Date.parse('2026-12-04T10:00:00Z') }) {
+function world(built: { setup?: Built; cancel?: Built } = {}, at = { t: Date.parse('2026-12-04T10:00:00Z') }, liveFunds = true) {
   const seen: { path: string; method: string; body: Record<string, unknown> }[] = []
   const operatorFetch = async (url: string, init?: RequestInit) => {
     const path = url.slice(url.indexOf('/api/accounts/'))
@@ -45,7 +45,7 @@ function world(built: { setup?: Built; cancel?: Built } = {}, at = { t: Date.par
     if (init?.method === 'GET') return Response.json({ state: 'deployed', safe: ctx.address.toLowerCase(), guardians: [] })
     return Response.json({ state: 'done', safe: ctx.address })
   }
-  const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
+  const h = harness(() => new Date(at.t), { env: { ...(liveFunds ? { LIVE_FUNDS: '1' } : {}), OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
   return {
     h,
     seen,
@@ -148,6 +148,16 @@ describe('recovery file as guardian, Worker side (#512)', () => {
     expect(res.status).toBe(400)
     expect(await code(res)).toBe('BACKUP_PROOF_REFUSED')
     expect(w.seen).toHaveLength(0)
+  })
+
+  test('with live funds off, the setup waits but the status and the cancel still reach the operator', async () => {
+    const w = world({}, undefined, false)
+    const o = await w.owner()
+    expect((await o.post('/challenge', { address: fileKey.address })).status).toBe(200)
+    expect(await code(await o.post('/prepare', await proofBody(await challenge(o))))).toBe('OPERATOR_UNAVAILABLE')
+    expect((await o.get()).status).toBe(200)
+    expect((await o.post('/cancel/prepare')).status).toBe(200)
+    expect(w.seen.map((s) => s.path.split('/').slice(4).join('/'))).toEqual(['guardian', 'guardian/cancel/prepare'])
   })
 
   test('preparedGuardianMismatch, directly', () => {

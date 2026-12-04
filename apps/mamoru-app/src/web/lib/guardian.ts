@@ -29,6 +29,8 @@ export type GuardianToSign = {
  */
 export function checkPrepared(p: GuardianToSign, safe: Address, guardian?: Address): void {
   const tx = { to: p.tx.to, value: 0n, data: p.tx.data, operation: p.tx.operation, nonce: BigInt(p.tx.nonce) }
+  // Base only: the same Safe address on another chain is another Safe, and these routes serve the Base home.
+  if (p.chainId !== 8453) throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
   const registry = registryFor(p.chainId)
   const only = p.action === 'setup' ? !!guardian && isGuardianSetupOnly(tx, safe, guardian, registry) : isCancelRecoveryOnly(tx, registry)
   if (!only || p.safe.toLowerCase() !== safe.toLowerCase() || safeTxHashOf(safe, p.chainId, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) {

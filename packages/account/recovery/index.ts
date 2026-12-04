@@ -3,7 +3,7 @@ import type { Address, Hex } from '@mamoru/domain'
 import { baseRegistry, address, safeProxyFactoryAbi, smartSessionAbi, type Registry } from '@mamoru/registry'
 import { createProxyCall, safeInitializer, setupDelegate, type SafeSetup, type WebAuthnSigner } from '../safe/index.ts'
 import type { SmartSessionStruct } from '../sessions/index.ts'
-import { recoveryModule } from '../guardian/index.ts'
+import { recoveryModule } from '../guardian/module.ts'
 
 /** SmartSession's install mode that enables the sessions in its init data with no owner signature (the Safe's setup is the owner's act). */
 export const SMART_SESSION_UNSAFE_ENABLE: Hex = '0x02'
