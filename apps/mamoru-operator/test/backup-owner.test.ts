@@ -7,7 +7,7 @@ import { backupOwnerChallenge, isAddOwnerOnly } from '@mamoru/account/backup-own
 import { encodeWebAuthnSignature } from '@mamoru/account/live'
 import { passkeyOwner, passkeyProofChallenge } from '@mamoru/account/passkey-owner'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
-import { BACKUP_PREPARE_TTL_MS, BackupOwnerRefusal, BackupOwnerRelay, EXECUTION_SUCCESS_TOPIC, executed, type BackupAccount } from '../src/backup-owner.ts'
+import { BACKUP_PREPARE_TTL_MS, BackupOwnerRefusal, BackupOwnerRelay, EXECUTION_SUCCESS_TOPIC, executed, type BackupAccount, type BackupInFlight } from '../src/backup-owner.ts'
 
 // otto/mamoru#507: the operator side of the backup owner relay, on a Safe answered by a fake node. The passkey is the
 // software authenticator, so the signature path is the one a browser assertion takes (browserOwnerSignature +
@@ -39,14 +39,27 @@ function assertion(key: SoftwarePasskey, safeTxHash: Hex, prepareId: string): Ow
   return { prepareId, authenticatorData: b64url(Buffer.from(a.authenticatorData.slice(2), 'hex')), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(der(a.r, a.s)) }
 }
 
-/** A Safe on a fake node: owners, threshold, nonce; `send` runs an add the way Safe does (new owner first, nonce + 1). */
-function world(o: { owners?: Address[]; threshold?: bigint; code?: boolean; simulate?: boolean; sendFails?: 'before' | 'after' } = {}) {
+/**
+ * A Safe on a fake node: owners, threshold, nonce; `send` runs an add the way Safe does (new owner first, nonce + 1).
+ * sendFails: 'before' nothing is signed; 'after' the add lands and the receipt wait fails; 'unmined' it is signed and
+ * broadcast, the receipt wait fails and nothing is mined yet (`mine()` lands it later, `useRelayerNonce()` drops it).
+ */
+function world(o: { owners?: Address[]; threshold?: bigint; code?: boolean; simulate?: boolean; sendFails?: 'before' | 'after' | 'unmined'; unreadable?: boolean } = {}) {
   const safe = { owners: o.owners ?? [SIGNER], threshold: o.threshold ?? 1n, nonce: 3n, code: o.code ?? true }
+  const chain = { block: 100n, relayerNonce: 7, unreadable: o.unreadable ?? false }
   let now = T0
   const sent: Hex[] = []
+  const records = new Map<string, BackupInFlight>()
+  let mempool: Hex | null = null
   const client = {
+    getBlockNumber: async () => chain.block,
+    getTransactionCount: async () => {
+      if (chain.unreadable) throw new Error('header not found')
+      return chain.relayerNonce
+    },
     getCode: async () => (safe.code ? '0x6080' : '0x'),
     readContract: async ({ functionName }: { functionName: string }) => {
+      if (chain.unreadable && functionName === 'getOwners') throw new Error('header not found')
       switch (functionName) {
         case 'getOwners':
           return safe.owners
@@ -77,15 +90,35 @@ function world(o: { owners?: Address[]; threshold?: bigint; code?: boolean; simu
     client,
     relayer: () => RELAYER,
     now: () => now,
-    send: async (tx) => {
+    inFlight: { get: (k) => records.get(k), set: (k, r) => void records.set(k, r), clear: (k) => void records.delete(k) },
+    send: async (tx, onSigned) => {
       sent.push(tx.data)
       if (o.sendFails === 'before') throw new Error('provider refused')
+      onSigned(`0x${'ab'.repeat(32)}`, chain.relayerNonce)
+      if (o.sendFails === 'unmined') {
+        mempool = tx.data
+        throw new Error('receipt timed out')
+      }
       add(tx.data)
+      chain.relayerNonce += 1
+      chain.block += 1n
       if (o.sendFails === 'after') throw new Error('receipt timed out')
-      return { hash: `0x${'ab'.repeat(32)}`, receipt: { status: 'success', logs: [] } as unknown as TransactionReceipt }
+      return { hash: `0x${'ab'.repeat(32)}`, receipt: { status: 'success', logs: [], blockNumber: chain.block } as unknown as TransactionReceipt }
     },
   })
-  return { safe, relay, sent, tick: (ms: number) => (now += ms) }
+  const mine = () => {
+    if (mempool) add(mempool)
+    mempool = null
+    chain.relayerNonce += 1
+    chain.block += 1n
+  }
+  /** Another relayer transaction takes the add's relayer nonce: the add can never be mined. */
+  const useRelayerNonce = () => {
+    mempool = null
+    chain.relayerNonce += 1
+    chain.block += 1n
+  }
+  return { safe, chain, relay, sent, records, mine, useRelayerNonce, tick: (ms: number) => (now += ms) }
 }
 
 const account: BackupAccount = { accountKey: 'acct-1', safe: SAFE, role: 'home', webauthn: { x: passkey.x, y: passkey.y } }
@@ -219,6 +252,45 @@ describe('backup owner relay, operator side (#507)', () => {
     const lost = world({ sendFails: 'before' })
     const q = await lost.relay.prepare(account, await proofFor())
     expect(await refusal(lost.relay.submit(account, assertion(passkey, q.safeTxHash, q.prepareId)))).toBe('BACKUP_SEND_FAILED')
+  })
+
+  test('#498: sent and not mined when the receipt wait fails: pending, recorded, and every later prepare or submit refused until the chain settles it', async () => {
+    const w = world({ sendFails: 'unmined' })
+    const p = await w.relay.prepare(account, await proofFor())
+    expect(await refusal(w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId)))).toBe('BACKUP_PENDING')
+    expect(w.records.get(account.accountKey)).toMatchObject({ safe: SAFE, backup: backupKey.address, safeTxHash: p.safeTxHash, safeNonce: '3', relayerNonce: 7 })
+    expect(await refusal(w.relay.prepare(account, await proofFor()))).toBe('BACKUP_PENDING')
+    // an unreadable chain settles nothing
+    w.chain.unreadable = true
+    expect(await w.relay.resolveInFlight(account.accountKey)).toMatchObject({ kind: 'pending' })
+    w.chain.unreadable = false
+    expect(w.records.has(account.accountKey)).toBe(true)
+    // mined later: landed, and the record is gone
+    w.mine()
+    expect(await w.relay.resolveInFlight(account.accountKey)).toEqual({ kind: 'landed', owners: [backupKey.address, SIGNER] })
+    expect(w.records.has(account.accountKey)).toBe(false)
+    expect(await w.relay.resolveInFlight(account.accountKey)).toBeNull()
+  })
+
+  test("#498: an add in flight is dropped only when the chain proves it: the relayer's nonce used without it, or the Safe's nonce past it", async () => {
+    const w = world({ sendFails: 'unmined' })
+    const p = await w.relay.prepare(account, await proofFor())
+    expect(await refusal(w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId)))).toBe('BACKUP_PENDING')
+    w.useRelayerNonce()
+    expect(await w.relay.resolveInFlight(account.accountKey)).toMatchObject({ kind: 'dropped' })
+    expect(w.records.has(account.accountKey)).toBe(false)
+    const v = world({ sendFails: 'unmined' })
+    const q = await v.relay.prepare(account, await proofFor())
+    expect(await refusal(v.relay.submit(account, assertion(passkey, q.safeTxHash, q.prepareId)))).toBe('BACKUP_PENDING')
+    v.safe.nonce += 1n
+    expect(await v.relay.resolveInFlight(account.accountKey)).toMatchObject({ kind: 'dropped' })
+  })
+
+  test('#498: a send refused before it was signed leaves no record', async () => {
+    const w = world({ sendFails: 'before' })
+    const p = await w.relay.prepare(account, await proofFor())
+    expect(await refusal(w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId)))).toBe('BACKUP_SEND_FAILED')
+    expect(w.records.size).toBe(0)
   })
 
   test('executed() wants the Safe and the exact hash in ExecutionSuccess', () => {

@@ -22,7 +22,7 @@ import { startForkProxy, type ForkProxy } from '../../../packages/scenarios/prox
 import { assertNoKeyInArgv, sanitizedEnv } from '../../../packages/scenarios/fork/anvil.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { harness, ORIGIN, PASSKEY_A, register, sessionCookie } from '../../mamoru-app/test/api/helpers.ts'
-import { BackupOwnerRefusal, BackupOwnerRelay } from '../src/backup-owner.ts'
+import { BackupOwnerRefusal, BackupOwnerRelay, type BackupInFlight } from '../src/backup-owner.ts'
 import { Relayer } from '../src/relayer.ts'
 
 const RUN = process.env.MAMORU_BACKUP_OWNER_FORK === '1'
@@ -86,7 +86,8 @@ describe.skipIf(!RUN)('backup owner through the relay on a Base fork (#507)', ()
     'challenge, proof, passkey signature, relayed send: the Safe has [backup, passkey]; replays refused; the backup moves it alone',
     async () => {
       const relayer = new Relayer(RELAYER_KEY, pc, rpc, 8453)
-      const relay = new BackupOwnerRelay({ chainId: 8453, registry: baseRegistry, client: pc, relayer: () => relayer.address, send: (tx) => relayer.send(tx) })
+      const records = new Map<string, BackupInFlight>()
+      const relay = new BackupOwnerRelay({ chainId: 8453, registry: baseRegistry, client: pc, relayer: () => relayer.address, send: (tx, onSigned) => relayer.send(tx, undefined, undefined, onSigned), inFlight: { get: (k) => records.get(k), set: (k, r) => void records.set(k, r), clear: (k) => void records.delete(k) } })
       const sent: string[] = []
       // The operator's two routes, as server.ts dispatches them, on the context the Worker signs.
       const operatorFetch = async (url: string, init?: RequestInit) => {
@@ -103,7 +104,8 @@ describe.skipIf(!RUN)('backup owner through the relay on a Base fork (#507)', ()
           throw e
         }
       }
-      const h = harness(() => new Date(), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
+      // otto/mamoru#498: the Worker reads the home's owners itself before it records them (its pool wants https URLs).
+      const h = harness(() => new Date(), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://base-fork.test' }, operatorFetch, chainFetch: (_url, init) => fetch(rpc, init) })
       const res = await register(h, PASSKEY_A)
       const cookie = sessionCookie(res)
       const { accountKey, address: safe } = (await res.json()) as { accountKey: string; address: Address }

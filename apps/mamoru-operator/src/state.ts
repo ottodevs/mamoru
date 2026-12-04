@@ -6,6 +6,7 @@ import type { SessionGrant } from '@mamoru/policy'
 import type { SafeTx } from '@mamoru/account/live'
 import type { Execution } from '@mamoru/account/safe'
 import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
+import type { BackupInFlight } from './backup-owner.ts'
 import type { DepositRow } from './deposits.ts'
 import type { FlowBackfillJob, FlowCover, MintRow } from './flow-cover.ts'
 import type { SponsorEntry } from './sponsorship.ts'
@@ -253,6 +254,11 @@ export type AccountState = {
    * restart does not read a Monad position's history from activation again. Amounts and blocks as decimal strings.
    */
   heldHistory?: Record<string, { from: string; through: string; hash: string; events: { kind: string; tokenId: string; amount0: string; amount1: string; logIndex: number; blockNumber: string; txHash: string }[] }>
+  /**
+   * otto/mamoru#498 (P1-3): a backup owner add signed for the relayer and not settled on chain yet (backup-owner.ts
+   * BackupInFlight). While set, the account's owner-set lock is held.
+   */
+  backupInFlight?: BackupInFlight
   /** otto/mamoru#140 (part2 #6): owner transactions of this account the relayer paid for, last 24 h (sponsorship limits). */
   sponsored?: SponsorEntry[]
   /**

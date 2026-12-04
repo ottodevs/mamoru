@@ -1,11 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import { encodeFunctionData, getAddress, type Hex } from 'viem'
+import { encodeFunctionData, encodeFunctionResult, getAddress, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
 import { multiSendCallOnly } from '@mamoru/account/safe'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
-import { BACKUP_CHALLENGE_TTL_MS, preparedMismatch } from '../../src/api/accounts/backup-owner.ts'
+import { BACKUP_CHALLENGE_TTL_MS, confirmedOwnerSet, preparedMismatch } from '../../src/api/accounts/backup-owner.ts'
 import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
 
 // otto/mamoru#507: the Worker side of the backup owner relay. A challenge is single use, bound to one account and one
@@ -36,11 +36,20 @@ function world(built: Built = honest, at = { t: Date.parse('2026-12-03T10:00:00Z
     const a = submitAnswer(ctx.address)
     return Response.json(a.body, { status: a.status })
   }
-  const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
+  // otto/mamoru#498: the home Safe's owners as the Worker's own RPC read answers them (null: no provider answers).
+  const chain: { owners: Address[] | null; asked: number } = { owners: [backupKey.address, SIGNER], asked: 0 }
+  const chainFetch = async (_url: string, init: RequestInit) => {
+    chain.asked += 1
+    const req = JSON.parse(String(init.body)) as { id: number; method: string }
+    if (!chain.owners || req.method !== 'eth_call') return new Response('down', { status: 503 })
+    return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.owners }) })
+  }
+  const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://base-rpc.test' }, operatorFetch, chainFetch })
   return {
     h,
     seen,
     at,
+    chain,
     onSubmit(f: typeof submitAnswer) {
       submitAnswer = f
     },
@@ -212,6 +221,52 @@ describe('backup owner relay, Worker side (#507)', () => {
     const row = w.h.db.raw.query('SELECT owners_json, home_tx FROM account_owner_sets WHERE account_key = ?').get(o.accountKey) as { owners_json: string; home_tx: string }
     expect(JSON.parse(row.owners_json)).toEqual([backupKey.address, SIGNER])
     expect(row.home_tx).toBe(`0x${'ab'.repeat(32)}`)
+  })
+
+  test('#498 P1-4: a tampered operator answer (an owner the passkey never signed for) is refused and records nothing', async () => {
+    const w = world()
+    const o = await w.owner()
+    expect((await o.post('/prepare', await proofBody(await challenge(o)))).status).toBe(200)
+    const X = getAddress(`0x${'99'.repeat(20)}`)
+    w.chain.owners = [backupKey.address, X, SIGNER]
+    w.onSubmit((safe) => ({ status: 200, body: { state: 'done', chainId: 8453, safe, backup: backupKey.address, owners: [backupKey.address, X, SIGNER], txHash: `0x${'ab'.repeat(32)}` } }))
+    const res = await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })
+    expect(res.status).toBe(502)
+    expect(((await res.json()) as { code: string }).code).toBe('BACKUP_OWNERS_MISMATCH')
+    expect(w.h.db.raw.query('SELECT owners_json FROM account_owner_sets WHERE account_key = ?').get(o.accountKey)).toEqual({ owners_json: null })
+    // another backup than the one whose proof checked: refused the same way
+    w.onSubmit((safe) => ({ status: 200, body: { state: 'done', chainId: 8453, safe, backup: strangerKey.address, owners: [strangerKey.address, SIGNER] } }))
+    expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(502)
+    expect(w.h.db.raw.query('SELECT owners_json FROM account_owner_sets WHERE account_key = ?').get(o.accountKey)).toEqual({ owners_json: null })
+  })
+
+  test("#498 P1-4: the right answer is recorded only when the Worker's own chain read shows the same set", async () => {
+    const w = world()
+    const o = await w.owner()
+    expect((await o.post('/prepare', await proofBody(await challenge(o)))).status).toBe(200)
+    const submit = () => o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })
+    // no provider answers: passed on, nothing recorded (a sibling then adds nothing: closed)
+    w.chain.owners = null
+    expect((await submit()).status).toBe(200)
+    expect(w.h.db.raw.query('SELECT owners_json FROM account_owner_sets WHERE account_key = ?').get(o.accountKey)).toEqual({ owners_json: null })
+    // the chain still shows the old set (a lagging node): nothing recorded
+    w.chain.owners = [SIGNER]
+    expect((await submit()).status).toBe(200)
+    expect(w.h.db.raw.query('SELECT owners_json FROM account_owner_sets WHERE account_key = ?').get(o.accountKey)).toEqual({ owners_json: null })
+    w.chain.owners = [backupKey.address, SIGNER]
+    expect((await submit()).status).toBe(200)
+    expect(JSON.parse((w.h.db.raw.query('SELECT owners_json FROM account_owner_sets WHERE account_key = ?').get(o.accountKey) as { owners_json: string }).owners_json)).toEqual([backupKey.address, SIGNER])
+  })
+
+  test('confirmedOwnerSet: refuses any reported set but the signed one; records only what the chain also shows', () => {
+    const B = backupKey.address
+    const X = getAddress(`0x${'99'.repeat(20)}`)
+    expect(confirmedOwnerSet([B, SIGNER], [B, SIGNER], [B, SIGNER])).toEqual({ record: [B, SIGNER] })
+    expect(confirmedOwnerSet([B, X, SIGNER], [B, SIGNER], [B, X, SIGNER])).toHaveProperty('refuse')
+    expect(confirmedOwnerSet([SIGNER, B], [B, SIGNER], [SIGNER, B])).toHaveProperty('refuse')
+    expect(confirmedOwnerSet(null, [B, SIGNER], [B, SIGNER])).toHaveProperty('refuse')
+    expect(confirmedOwnerSet([B, SIGNER], [B, SIGNER], null)).toHaveProperty('skip')
+    expect(confirmedOwnerSet([B, SIGNER], [B, SIGNER], [B, X, SIGNER])).toHaveProperty('skip')
   })
 
   test('a row that is not a Base home (a Monad sleeve) is not offered', async () => {

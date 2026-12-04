@@ -291,6 +291,8 @@ const ARM_DAY_MS = 86_400_000
 const ARM_STALE_MS = 1_800_000
 /** otto/mamoru#456: how long funding's display read takes a Safe found without code as still undeployed (no eth_getCode). */
 const NO_CODE_KEEP_MS = 10 * 60_000
+/** otto/mamoru#498: a backup add sent and still unsettled this long is alerted (once per boot); its lock stays. */
+const BACKUP_IN_FLIGHT_ALERT_MS = 30 * 60_000
 /** otto/mamoru#456: a V4 home whose remote is registered, ready and settled is read by tickOneAuth this often (else every minute). */
 const ONE_AUTH_SETTLED_MS = 300_000
 /** Over the RPC budget an account with nothing in flight is still reviewed at least this often. */
@@ -1364,6 +1366,8 @@ export class Operator {
   siblingStarted: ((accountKey: string) => boolean) | null = null
   /** otto/mamoru#507: the backup owner relay on this chain, made on first use. */
   private backupRelay: BackupOwnerRelay | null = null
+  /** otto/mamoru#498: accounts already alerted for a backup add unsettled too long (once per boot). */
+  private readonly backupInFlightAlerted = new Set<string>()
   /** otto/mamoru#507: accounts already alerted for an owner set that changed under a V4 remote registration (once per boot). */
   private readonly ownersChangedAlerted = new Set<string>()
   /**
@@ -1874,9 +1878,13 @@ export class Operator {
     return (acc.oneAuth?.owners ?? acc.ctx.owners) as Address[]
   }
 
-  /** otto/mamoru#507: takes the account's owner-set lock, or null when something else holds it. Release with the returned function. */
+  /**
+   * otto/mamoru#507: takes the account's owner-set lock, or null when something else holds it. Release with the returned
+   * function. otto/mamoru#498 (P1-3): a backup add that was sent and is not settled on chain yet (`backupInFlight`,
+   * persisted) holds it too, across restarts, until tickBackupInFlight or the next backup request settles it.
+   */
   ownerSetLock(accountKey: string): (() => void) | null {
-    if (this.ownerSetHeld.has(accountKey)) return null
+    if (this.ownerSetHeld.has(accountKey) || this.store.state.accounts[accountKey]?.backupInFlight) return null
     this.ownerSetHeld.add(accountKey)
     return () => void this.ownerSetHeld.delete(accountKey)
   }
@@ -1918,9 +1926,70 @@ export class Operator {
       registry: this.cfg.registry,
       client: this.client,
       relayer: () => this.relayer.address,
-      send: (tx) => this.relayer.send(tx),
+      send: (tx, onSigned) => this.relayer.send(tx, undefined, undefined, onSigned),
+      inFlight: {
+        get: (k) => this.store.state.accounts[k]?.backupInFlight,
+        set: (k, rec) => {
+          const acc = this.store.state.accounts[k]
+          // Thrown before the broadcast (Relayer.send onSigned): an add that cannot be recorded is not sent.
+          if (!acc) throw new Error(`backup-owner: no account ${k.slice(0, 8)} to record the add in flight on`)
+          acc.backupInFlight = rec
+          this.store.save()
+        },
+        clear: (k) => {
+          const acc = this.store.state.accounts[k]
+          if (!acc?.backupInFlight) return
+          delete acc.backupInFlight
+          this.store.save()
+        },
+      },
     })
     return this.backupRelay
+  }
+
+  /**
+   * otto/mamoru#508: after a backup landed on the home, V4 no longer holds the remote ready (the home's owners hash
+   * changed): the engine stops bridging to it now, and the remote's move to the new owners starts at the next pass of
+   * tickOneAuth (within a minute).
+   */
+  private backupLanded(acc: AccountState): void {
+    this.oneAuthAt.delete(acc.accountKey)
+    if (this.onV4(acc) && acc.oneAuth?.remote?.ready) {
+      acc.oneAuth = { ...acc.oneAuth, remote: { ...acc.oneAuth.remote, ready: false } }
+      this.store.save()
+      if (acc.active) this.startLoop(acc)
+    }
+  }
+
+  /**
+   * otto/mamoru#498: an earlier add still in flight holds the owner-set lock; one more look at the chain may settle it.
+   * Landed: the same follow-up as a confirmed submit. Still pending: refused.
+   */
+  private async settleBackupInFlight(acc: AccountState): Promise<void> {
+    if (!acc.backupInFlight) return
+    const out = await this.backupOwnerRelay().resolveInFlight(acc.accountKey)
+    if (out?.kind === 'landed') this.backupLanded(acc)
+    if (out?.kind === 'pending') throw new HttpError(409, 'BACKUP_PENDING', 'your last backup add is not confirmed yet: try again in a few minutes')
+  }
+
+  /**
+   * otto/mamoru#498 (P1-3): every minute, each backup add sent and not settled yet is read again at one block. Landed: the
+   * same follow-up as a confirmed submit; landed or proven dropped: the owner-set lock is free again. Still pending after
+   * BACKUP_IN_FLIGHT_ALERT_MS: alerted once per boot (the lock stays: nothing else may change the owners meanwhile).
+   */
+  async tickBackupInFlight(): Promise<void> {
+    for (const acc of Object.values(this.store.state.accounts)) {
+      const rec = acc.backupInFlight
+      if (!rec) continue
+      const out = await this.backupOwnerRelay().resolveInFlight(acc.accountKey).catch((e: unknown) => ({ kind: 'pending' as const, why: e instanceof Error ? e.message : String(e) }))
+      if (out?.kind === 'landed') {
+        console.log(`[backup-owner] ${acc.accountKey.slice(0, 8)} ${rec.safe} add ${rec.safeTxHash} confirmed later: owners now ${out.owners.length}`)
+        this.backupLanded(acc)
+      } else if (out?.kind === 'pending' && Date.now() - Date.parse(rec.at) > BACKUP_IN_FLIGHT_ALERT_MS && !this.backupInFlightAlerted.has(acc.accountKey)) {
+        this.backupInFlightAlerted.add(acc.accountKey)
+        logErr(`[alert] backup-owner ${acc.accountKey.slice(0, 8)}: add ${rec.safeTxHash} (tx ${rec.hash}, relayer nonce ${rec.relayerNonce}) unsettled since ${rec.at}; owner changes held (${out.why})`, undefined)
+      }
+    }
   }
 
   private backupRefusal(e: unknown): never {
@@ -1937,6 +2006,7 @@ export class Operator {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
     if (ctx.remote) throw new HttpError(409, 'BACKUP_NOT_OFFERED_REMOTE', 'add the backup from your account on Base')
+    await this.settleBackupInFlight(acc)
     const gate = await this.backupGate(acc)
     if (gate) throw new HttpError(409, gate.code, gate.message)
     return this.backupOwnerRelay().prepare({ accountKey: ctx.accountKey, safe: live.safe, role: 'home', webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
@@ -1947,7 +2017,9 @@ export class Operator {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
     if (ctx.remote) throw new HttpError(409, 'BACKUP_NOT_OFFERED_REMOTE', 'add the backup from your account on Base')
-    // Held from the gate to the confirmed add: a remote registration or a sibling setup cannot start in between.
+    await this.settleBackupInFlight(acc)
+    // Held from the gate to the confirmed add (or, sent and unconfirmed, until the chain settles it: backupInFlight): a
+    // remote registration or a sibling setup cannot start in between.
     const release = this.ownerSetLock(ctx.accountKey)
     if (!release) throw new HttpError(409, 'BACKUP_BUSY', 'your account is being updated, try again in a minute')
     try {
@@ -1955,14 +2027,7 @@ export class Operator {
       if (gate) throw new HttpError(409, gate.code, gate.message)
       const done = await this.backupOwnerRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, role: 'home', webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
       console.log(`[backup-owner] ${ctx.accountKey.slice(0, 8)} ${live.safe} owners now ${done.owners.length}${done.txHash ? ` tx ${done.txHash}` : ''}`)
-      // otto/mamoru#508: V4 no longer holds the remote ready (the home's owners hash changed): the engine stops bridging to
-      // it now, and the remote's move to the new owners starts at the next pass of tickOneAuth (within a minute).
-      this.oneAuthAt.delete(ctx.accountKey)
-      if (this.onV4(acc) && acc.oneAuth?.remote?.ready) {
-        acc.oneAuth = { ...acc.oneAuth, remote: { ...acc.oneAuth.remote, ready: false } }
-        this.store.save()
-        if (acc.active) this.startLoop(acc)
-      }
+      this.backupLanded(acc)
       return done
     } finally {
       release()

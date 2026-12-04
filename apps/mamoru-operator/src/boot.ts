@@ -905,6 +905,8 @@ export async function bootOperator(o: BootOptions) {
   if (Object.keys(remotePeers).length) setInterval(() => void scoped('remotes', () => operator.tickRemotes()), 60_000).unref?.()
   // otto/mamoru#277: each relayer's native balance is read on this minute tick, at most every 10 min (metrics.ts RELAYER_READ_MS).
   setInterval(() => void scoped('relayers', () => operator.tickRelayers()), 60_000).unref?.()
+  // otto/mamoru#498: a backup owner add sent and not settled yet is read again every minute; the owner-set lock waits on it.
+  setInterval(() => void scoped('operator', () => operator.tickBackupInFlight()), 60_000).unref?.()
   // otto/mamoru#367: held-position history read between reviews (only engines with a history step: Monad).
   let heldTick = false
   setInterval(() => {
