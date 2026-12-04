@@ -93,18 +93,28 @@ export const AFTER_LIVE_OP_MS = 2 * 60_000
 export const AFTER_LIVE_OP_MS_BY_UNIT: Readonly<Record<string, number>> = { 'mamoru-operator': AFTER_LIVE_OP_MS, 'mamoru-operator-monad': 6 * 60_000 }
 
 /** What a shadow said on /metrics about following the live state (apps/mamoru-operator/src/shadow.ts FollowStats). */
-export type FollowReport = { reloads: number; failures: number; failingNow?: number; lastAt: string | null; lastError: string | null }
+export type FollowReport = { reloads: number; failures: number; parseFailures?: number; longestGapMs?: number; failingNow?: number; lastAt: string | null; lastError: string | null }
+
+/** The longest a shadow may go without a good take of the live state, anywhere in the run, and still say `agree`. */
+export const FOLLOW_MAX_GAP_MS = 60_000
+
+export type FollowGap = { verdict: 'diverge' | 'insufficient'; why: string }
 
 /**
- * Why a run cannot say `agree` on how its shadow followed the live state, or null. A shadow of boot v3 takes the live
- * state every 5 s; one that did not say so, was failing at the end, or last took it long before the end decided on
- * stale state, as the one-time copy did.
+ * Whether a run can say `agree` on how its shadow followed the live state. A shadow of boot v3 takes the live state
+ * every 5 s. diverge: the new build could not parse a live state file it read (the build would not load its own state
+ * on a restart: a regression in itself). insufficient: it did not say how it followed, was failing at the end, last
+ * took the state long before the end, or went over FOLLOW_MAX_GAP_MS without a good take anywhere in the run (fields
+ * absent count as failing: an older report is not trusted). Otherwise null.
  */
-export function followGap(follow: FollowReport | null, to: number, followMs = 5_000): string | null {
-  if (!follow) return 'the shadow did not say how it followed the live state'
-  if ((follow.failingNow ?? 0) > 0) return `the shadow could not read the live state at the end (${follow.failingNow} read(s) in a row: ${follow.lastError})`
+export function followGap(follow: FollowReport | null, to: number): FollowGap | null {
+  if (!follow) return { verdict: 'insufficient', why: 'the shadow did not say how it followed the live state' }
+  if (follow.parseFailures === undefined || follow.longestGapMs === undefined || follow.failingNow === undefined) return { verdict: 'insufficient', why: 'the shadow said how it followed the live state without parseFailures, longestGapMs or failingNow' }
+  if (follow.parseFailures > 0) return { verdict: 'diverge', why: `the shadow build could not parse the live state ${follow.parseFailures} time(s) (last: ${follow.lastError})` }
+  if (follow.failingNow > 0) return { verdict: 'insufficient', why: `the shadow could not read the live state at the end (${follow.failingNow} read(s) in a row: ${follow.lastError})` }
   const last = follow.lastAt ? Date.parse(follow.lastAt) : Number.NaN
-  if (!Number.isFinite(last) || to - last > 6 * followMs) return `the shadow last took the live state at ${follow.lastAt ?? 'never'}`
+  if (!Number.isFinite(last) || to - last > FOLLOW_MAX_GAP_MS / 2) return { verdict: 'insufficient', why: `the shadow last took the live state at ${follow.lastAt ?? 'never'}` }
+  if (follow.longestGapMs > FOLLOW_MAX_GAP_MS) return { verdict: 'insufficient', why: `the shadow went ${Math.round(follow.longestGapMs / 1000)} s without the live state (over ${FOLLOW_MAX_GAP_MS / 1000} s)` }
   return null
 }
 const DIFFS_KEPT = 20
@@ -161,7 +171,7 @@ function unmatched(mine: DecisionRecord[], theirs: DecisionRecord[]): UnmatchedP
  * reviews, no unmatched proposal. A same-input divergence or too many errors: diverge whatever else is seen. Too few
  * pairs or too little coverage: insufficient.
  */
-export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], o: { from: number; to: number; shadowErrors?: number; afterLiveOpMs?: number; /** followGap(): set, an `agree` is `insufficient`. */ followGap?: string | null }): ShadowComparison {
+export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], o: { from: number; to: number; shadowErrors?: number; afterLiveOpMs?: number; /** followGap(): diverge wins over anything but a same-input divergence; insufficient replaces an `agree`. */ followGap?: FollowGap | null }): ShadowComparison {
   const afterOp = o.afterLiveOpMs ?? AFTER_LIVE_OP_MS
   const inWindow = (r: DecisionRecord) => t(r) >= o.from && t(r) <= o.to
   const L0 = live.filter(inWindow)
@@ -240,6 +250,9 @@ export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], 
   if (sameInputDifferent > 0) {
     verdict = 'diverge'
     why = `${sameInputDifferent} review(s) with the same input decided differently`
+  } else if (o.followGap?.verdict === 'diverge') {
+    verdict = 'diverge'
+    why = o.followGap.why
   } else if (errors > MAX_SHADOW_ERROR_SHARE * S0.length) {
     // A build that fails more than one review in ten is a regression to report, not a lack of data.
     verdict = 'diverge'
@@ -258,7 +271,7 @@ export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], 
     why = `proposals on one side only: ${proposalOnlyLive.length} live, ${proposalOnlyShadow.length} shadow`
   } else if (o.followGap) {
     verdict = 'insufficient'
-    why = o.followGap
+    why = o.followGap.why
   } else {
     verdict = 'agree'
     why = `${sameCount} of ${pairs} pairs decided the same; no same-input divergence; every proposal matched`

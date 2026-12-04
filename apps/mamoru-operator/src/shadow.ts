@@ -135,7 +135,12 @@ export const SHADOW_FOLLOW_MS = 5_000
 
 export type FollowStats = {
   reloads: number
+  /** Failed takes: the file could not be read, or (counted in parseFailures too) this build could not parse it. */
   failures: number
+  /** Takes where the file was read and this build could not parse it: the build cannot load the live state. */
+  parseFailures: number
+  /** The longest time between two good takes over the run (ms): how long the shadow decided on stale state at worst. */
+  longestGapMs: number
   /** Failed reads since the last good one: above 0 at the end of a run, the shadow was deciding on stale state. */
   failingNow: number
   /** The last time the live state was taken (ISO). */
@@ -160,7 +165,7 @@ export type FollowStats = {
  * failing at the end or did not say how it followed.
  */
 export class LiveStateFollower {
-  readonly stats: FollowStats = { reloads: 0, failures: 0, failingNow: 0, lastAt: null, lastError: null }
+  readonly stats: FollowStats = { reloads: 0, failures: 0, parseFailures: 0, longestGapMs: 0, failingNow: 0, lastAt: null, lastError: null }
 
   constructor(
     private readonly store: { state: OperatorState },
@@ -171,20 +176,33 @@ export class LiveStateFollower {
 
   /** One take of the live file. True when the state now is the live one. */
   tick(): boolean {
+    let text: string
     try {
-      const next = parseState(this.read(this.liveFile))
+      text = this.read(this.liveFile)
+    } catch (e) {
+      return this.failed(e)
+    }
+    try {
+      const next = parseState(text)
       if (!next || typeof next !== 'object' || Array.isArray(next) || typeof next.accounts !== 'object' || next.accounts === null) throw new Error('no accounts in the live state')
       this.store.state = next
-      this.stats.reloads++
-      this.stats.failingNow = 0
-      this.stats.lastAt = this.now().toISOString()
-      return true
     } catch (e) {
-      this.stats.failures++
-      this.stats.failingNow++
-      this.stats.lastError = String(e instanceof Error ? e.message : e).slice(0, 200)
-      return false
+      this.stats.parseFailures++
+      return this.failed(e)
     }
+    const now = this.now()
+    if (this.stats.lastAt) this.stats.longestGapMs = Math.max(this.stats.longestGapMs, now.getTime() - Date.parse(this.stats.lastAt))
+    this.stats.reloads++
+    this.stats.failingNow = 0
+    this.stats.lastAt = now.toISOString()
+    return true
+  }
+
+  private failed(e: unknown): false {
+    this.stats.failures++
+    this.stats.failingNow++
+    this.stats.lastError = String(e instanceof Error ? e.message : e).slice(0, 200)
+    return false
   }
 }
 

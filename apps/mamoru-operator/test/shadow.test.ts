@@ -280,7 +280,7 @@ describe('a shadow follows the live state file (boot v3)', () => {
     writeLive({ accounts: { a: { accountKey: 'a', n: 2 }, b: { accountKey: 'b' } } })
     expect(f.tick()).toBe(true)
     expect(Object.keys(store.state.accounts)).toEqual(['a', 'b'])
-    expect(f.stats).toEqual({ reloads: 2, failures: 0, failingNow: 0, lastAt: '2026-12-04T10:00:00.000Z', lastError: null })
+    expect(f.stats).toEqual({ reloads: 2, failures: 0, parseFailures: 0, longestGapMs: 0, failingNow: 0, lastAt: '2026-12-04T10:00:00.000Z', lastError: null })
   })
 
   test('what the shadow wrote into its state, saved or not, lasts one tick: a review written back over a newer take is undone', () => {
@@ -317,10 +317,29 @@ describe('a shadow follows the live state file (boot v3)', () => {
     rmSync(liveFile)
     expect(f.tick()).toBe(false)
     expect(store.state.accounts.a).toBeDefined()
-    expect(f.stats).toMatchObject({ failures: 3, failingNow: 3 })
+    // Two parse failures (the build could not load what it read), one read failure (the file was gone).
+    expect(f.stats).toMatchObject({ failures: 3, parseFailures: 2, failingNow: 3 })
     writeLive({ accounts: {} })
     expect(f.tick()).toBe(true)
     expect(f.stats).toMatchObject({ failures: 3, failingNow: 0 })
+  })
+
+  test('longestGapMs is the longest time between two good takes', () => {
+    let t = Date.parse('2026-12-04T10:00:00Z')
+    let fail = false
+    const f = new LiveStateFollower({ state: { accounts: {} } }, liveFile, () => {
+      if (fail) throw new Error('EACCES')
+      return '{"accounts":{}}'
+    }, () => new Date(t))
+    f.tick()
+    t += 5_000
+    f.tick()
+    fail = true
+    for (let i = 0; i < 6; i++) (t += 5_000), f.tick()
+    fail = false
+    t += 5_000
+    f.tick()
+    expect(f.stats).toMatchObject({ longestGapMs: 35_000, failures: 6, parseFailures: 0, failingNow: 0 })
   })
 
   test('it only reads the live file', () => {

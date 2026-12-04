@@ -193,23 +193,37 @@ describe('review of #482', () => {
 
 describe('how the shadow followed the live state (boot v3)', () => {
   const to = T0 + 3_600_000
-  const ok = { reloads: 700, failures: 0, failingNow: 0, lastAt: new Date(to - 3_000).toISOString(), lastError: null }
-  test('a shadow taking the live state up to the end leaves agree as it is', () => {
+  const ok = { reloads: 700, failures: 0, parseFailures: 0, longestGapMs: 5_100, failingNow: 0, lastAt: new Date(to - 3_000).toISOString(), lastError: null }
+  const agreeing = (gap: ReturnType<typeof followGap>) => compareShadow(holds(AGREE_MIN_PAIRS), offset(holds(AGREE_MIN_PAIRS)), { ...window, followGap: gap })
+  test('a shadow taking the live state all along leaves agree as it is; a few short read failures too', () => {
     expect(followGap(ok, to)).toBeNull()
-    expect(followGap({ ...ok, failures: 2 }, to)).toBeNull()
-    const v = compareShadow(holds(AGREE_MIN_PAIRS), offset(holds(AGREE_MIN_PAIRS)), { ...window, followGap: followGap(ok, to) })
-    expect(v.verdict).toBe('agree')
+    expect(followGap({ ...ok, failures: 2, longestGapMs: 15_000 }, to)).toBeNull()
+    expect(agreeing(followGap(ok, to)).verdict).toBe('agree')
   })
-  test('not said, failing at the end, or last taken long before the end: insufficient, never agree', () => {
-    for (const gap of [followGap(null, to), followGap({ ...ok, failingNow: 4, lastError: 'EACCES' }, to), followGap({ ...ok, lastAt: new Date(to - 60_000).toISOString() }, to), followGap({ ...ok, lastAt: null }, to)]) {
-      expect(gap).toBeString()
-      const v = compareShadow(holds(AGREE_MIN_PAIRS), offset(holds(AGREE_MIN_PAIRS)), { ...window, followGap: gap })
+  test('not said, an older report, failing at the end, last taken long before the end, or a long gap mid-run: insufficient', () => {
+    const cases = [
+      followGap(null, to),
+      followGap({ reloads: 700, failures: 0, lastAt: ok.lastAt, lastError: null }, to),
+      followGap({ ...ok, failingNow: 4, failures: 4, lastError: 'EACCES' }, to),
+      followGap({ ...ok, lastAt: new Date(to - 60_000).toISOString() }, to),
+      followGap({ ...ok, lastAt: null }, to),
+      // 25 min on the state from before a live op, then back: the end looks healthy.
+      followGap({ ...ok, failures: 300, longestGapMs: 25 * 60_000 }, to),
+    ]
+    for (const gap of cases) {
+      expect(gap?.verdict).toBe('insufficient')
+      const v = agreeing(gap)
       expect(v.verdict).toBe('insufficient')
-      expect(v.why).toBe(gap!)
+      expect(v.why).toBe(gap!.why)
     }
   })
+  test('a live state file the new build cannot parse is a divergence of the build', () => {
+    const gap = followGap({ ...ok, failures: 1, parseFailures: 1, lastError: 'Unexpected token' }, to)
+    expect(gap?.verdict).toBe('diverge')
+    expect(agreeing(gap).verdict).toBe('diverge')
+  })
   test('a divergence is still reported as one whatever the follow', () => {
-    const v = compareShadow(holds(AGREE_MIN_PAIRS), offset(holds(AGREE_MIN_PAIRS)).map((r, i) => (i < 5 ? { ...r, ...enter } : r)), { ...window, followGap: 'x' })
+    const v = compareShadow(holds(AGREE_MIN_PAIRS), offset(holds(AGREE_MIN_PAIRS)).map((r, i) => (i < 5 ? { ...r, ...enter } : r)), { ...window, followGap: { verdict: 'insufficient', why: 'x' } })
     expect(v.verdict).toBe('diverge')
   })
   test('Monad leaves reviews out longer after a live op than Base', () => {
