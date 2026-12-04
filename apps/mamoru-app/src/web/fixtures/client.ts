@@ -319,7 +319,7 @@ const dfFunding = (): Partial<FundingView> => ({
     : {}),
 })
 const liveState = {
-  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(signTwo ? signTwoApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (dashboardV7 ? placedV7() : placedThree()) : {}), ...(depositFirst ? dfFunding() : {}), ...(stoppedOn ? { deployed: true, active: false, positions: [], usdc: '19900000' } : {}) } as FundingView,
+  funding: { ...structuredClone(fixtureFunding), ...(fresh ? { usdc: '0' } : {}), ...(overcap ? capState(OVER_CAP_USDC) : {}), ...(placing ? midEntry() : {}), ...(renewdue ? dueApproval() : {}), ...(signTwo ? signTwoApproval() : {}), ...(monadUpgrade ? upgradeApproval() : {}), ...(dashboard ? (dashboardV7 ? placedV7() : placedThree()) : {}), ...(depositFirst ? dfFunding() : {}), ...(stoppedOn ? { deployed: true, active: false, positions: [], usdc: '19900000', money: undefined } : {}) } as FundingView,
   ops: (dfWithdrawn
     ? dfOps()
     : stoppedOn

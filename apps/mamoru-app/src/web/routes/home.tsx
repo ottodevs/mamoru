@@ -1330,16 +1330,16 @@ export function ApprovalRow({ approval, onOpen, pos = null }: { approval: NonNul
  * end), Leave Monad, then an approval that changes the mix (Monad, vault, new limits, a cap raise, missing grants).
  */
 export type SignCase = 'approval' | 'stopped' | 'start' | 'one' | 'leave'
-/** otto/mamoru#516: `stopped`, a stopped account's restart (behind the /ops flag stopped_in_signature_band), comes after an approval that has stopped Mamoru and before renewals due. */
+/** otto/mamoru#516: `stopped`, a stopped account's restart (behind the /ops flag stopped_in_signature_band), comes after an approval that has stopped Mamoru, Start and its one approval, and before renewals due. */
 export function signCases(c: { approval: NonNullable<FundingView['approval']> | null; stopped?: boolean; start: boolean; one: boolean; leave: boolean }): SignCase[] {
   const a = c.approval
   const stopped = !!a && (!!a.paused || !!a.expired || !!a.usage?.spent)
   const soon = !!a && !stopped && (!!a.renewDue || !!a.usage)
   const out: SignCase[] = []
   if (stopped) out.push('approval')
-  if (c.stopped) out.push('stopped')
   if (c.start) out.push('start')
   if (c.one) out.push('one')
+  if (c.stopped) out.push('stopped')
   if (soon) out.push('approval')
   if (c.leave) out.push('leave')
   if (a && !stopped && !soon) out.push('approval')
@@ -1933,7 +1933,8 @@ export function HomeView({ accountKey, tab = 'portfolio' }: { accountKey: string
     ),
     ...(stuck ? [note('stuck', <StuckNote reason={stuck.stuckReason} from={chain.chainId} to={stuck.chainId} burnTx={stuck.burnTx} landed={stuck.state === 'burned'} />)] : []),
     ...(unpricedIdle.length ? [note('unpriced', <span className="text-[0.85rem]">{`${homeCopy.unpricedIdle(unpricedIdle.join(', '))}.`}</span>, 'unpriced-note')] : []),
-    ...(f && canRestart && !stoppedInBand
+    // otto/mamoru#516: the note goes only while the band shows the restart, so there is always exactly one restart.
+    ...(f && canRestart && signFirst !== 'stopped'
       ? [
           note(
             'stopped',
