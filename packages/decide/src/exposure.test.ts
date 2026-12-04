@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, grantKey, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
-import { address, baseRegistry, entry } from '@mamoru/registry'
+import { conservadorLiveV7, conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, grantKey, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
+import { address, baseRegistry, entry, monadRegistry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { decide, positionValue, weightTargets, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
 
@@ -24,8 +24,9 @@ function pool(name: string, tick: number): PoolObs {
     tickSpacing: e.tickSpacing!,
     sqrtPriceX96: sqrtRatioAtTick(tick),
     tick,
-    liquidity: 10n ** 18n,
+    liquidity: 10n ** 22n,
     twapTick: tick,
+    twapLiquidity: 10n ** 22n,
     identity: { factoryPool: e.address, token0: address(e.token0!, baseRegistry), token1: address(e.token1!, baseRegistry), fee: e.fee!, tickSpacing: e.tickSpacing! },
   }
 }
@@ -118,12 +119,21 @@ describe('exposure (otto/mamoru#552)', () => {
     expect(decide(balanced(), at(7000)).proposal).toMatchObject({ kind: 'reduce', pool: WETH.name })
   })
 
-  test('a policy with no Stable bucket (a remote sleeve) is not scaled, at any share', () => {
+  test('a policy with no Stable bucket (a remote sleeve) is not scaled and decides as before, at any share', () => {
     const sleeve = sleeveEnginePolicy(liveWmonUsdcMonadV6)
+    const e = entry('pool:WMON/USDC/3000', monadRegistry)
+    const tick = -260_000
+    const monad: PoolObs = { name: e.name, address: e.address, token0: e.token0!, token1: e.token1!, fee: e.fee!, tickSpacing: e.tickSpacing!, sqrtPriceX96: sqrtRatioAtTick(tick), tick, liquidity: 10n ** 18n, twapTick: tick, twapLiquidity: 10n ** 18n, identity: { factoryPool: e.address, token0: address(e.token0!, monadRegistry), token1: address(e.token1!, monadRegistry), fee: e.fee!, tickSpacing: e.tickSpacing! } }
+    const held: PositionObs = { tokenId: 50_578n, pool: monad.name, tickLower: tick - 1_500, tickUpper: tick + 1_500, liquidity: 10n ** 15n, collectable0: 0n, collectable1: 0n, principalOwed0: 0n, principalOwed1: 0n, managed: true }
+    const o = obs({ chainId: 143, registry: monadRegistry, sessions: liveWmonUsdcMonadV6.session.grants.map((g, i) => ({ grant: grantKey(g), permissionId: `0x${(i + 1).toString(16).padStart(2, '0').repeat(32)}` as const, validUntil: 10_000, active: true })), balances: { USDC: 5n * USDC, WMON: 10n ** 20n }, positions: [held], pools: [monad], vaults: [], ethPrice: { pool: monad.name, sqrtPriceX96: monad.sqrtPriceX96, token0: 'WMON' } })
+    const plain = decide(o, withEngineSettings(sleeve, DEFAULT_ENGINE_SETTINGS))
     for (const bps of [0, 6000]) {
       const p = withEngineSettings(sleeve, { ...DEFAULT_ENGINE_SETTINGS, exposure: { volatileBps: bps } })
-      expect(p.volatileExposureBps).toBe(bps)
-      expect(weightTargets(balanced(), p)).toBeNull()
+      expect(weightTargets(o, p)).toBeNull()
+      const d = decide(o, p)
+      expect(d.proposal).toEqual(plain.proposal)
+      expect(d.reason).toBe(plain.reason)
+      expect(d.buckets).toEqual(plain.buckets)
     }
   })
 
@@ -159,20 +169,52 @@ describe('exposure (otto/mamoru#552)', () => {
     expect(decide(done, at(6000)).proposal).toMatchObject({ kind: 'vault_redeem', bucket: 'stables', assets: 300n * USDC })
   })
 
-  test('with depth sizing on, the sale goes in slices the pool takes; a deep pool takes it whole; an unread pool waits', () => {
+  test('the sale goes in slices the pool takes; a deep pool takes it whole; an unread pool waits and says so', () => {
     const sized = withEngineSettings(V8, { ...DEFAULT_ENGINE_SETTINGS, capUsdc: 10_000, depth: { impactBps: 30, shareBps: 500, stablesImpactBps: 5 }, exposure: { volatileBps: 0 } })
     // 2.5 WETH on the Safe, about 10,000 USDC at the pool price.
     const weth = 2_500_000_000_000_000_000n
-    const withPool = (twapLiquidity: bigint | undefined) => obs({ balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: weth }, pools: [POOLS[0]!, BTC, { ...WETH, liquidity: twapLiquidity ?? WETH.liquidity, ...(twapLiquidity === undefined ? {} : { twapLiquidity }) }], vaults: vaults(1_000n) })
-    const thin = decide(withPool(10n ** 17n), sized).proposal as { kind: string; amountIn: bigint } | null
-    expect(thin).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC' })
-    expect(thin!.amountIn > 0n && thin!.amountIn < weth).toBe(true)
-    const deep = decide(withPool(10n ** 22n), sized).proposal
-    expect(deep).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC', amountIn: weth })
-    // No TWAP liquidity read: no room is known, so nothing is sold blind.
-    expect(decide(withPool(undefined), sized).proposal).toBeNull()
-    // Depth sizing off: the sale as the idle convert sizes it.
-    expect(decide(withPool(10n ** 17n), at(0)).proposal).toMatchObject({ kind: 'enter_swap', amountIn: weth })
+    const withPool = (twapLiquidity: bigint | undefined) => {
+      const { twapLiquidity: _drop, ...bare } = WETH
+      return obs({ balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: weth }, pools: [POOLS[0]!, BTC, { ...bare, liquidity: twapLiquidity ?? WETH.liquidity, ...(twapLiquidity === undefined ? {} : { twapLiquidity }) }], vaults: vaults(1_000n) })
+    }
+    // With depth sizing and without it (the chain exit's 30 bps then): never the whole bucket into a thin pool.
+    for (const policy of [sized, at(0)]) {
+      const thin = decide(withPool(10n ** 17n), policy).proposal as { kind: string; amountIn: bigint } | null
+      expect(thin).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC' })
+      expect(thin!.amountIn > 0n && thin!.amountIn < weth).toBe(true)
+      expect(decide(withPool(10n ** 22n), policy).proposal).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC', amountIn: weth })
+      // No TWAP liquidity read: no room is known. Nothing is sold blind, and the bucket says what it waits for.
+      const unread = decide(withPool(undefined), policy)
+      expect(unread.proposal).toBeNull()
+      expect(unread.buckets).toContainEqual({ bucket: 'risk', code: 'DECIDE_WAIT_DEPTH' })
+    }
+  })
+
+  test('at 0 two positions in one pool are not merged: each is taken out', () => {
+    const o = obs({ positions: [{ ...position(WETH, 1n, 125n * USDC), admitted: true }, { ...position(WETH, 3n, 125n * USDC, 60), admitted: true }, { ...position(BTC, 2n, 250n * USDC), admitted: true }], vaults: vaults(500n) })
+    // Under the default settings the second position is folded into the first.
+    expect(decide(o, at()).proposal).toMatchObject({ kind: 'rerange', why: 'merge' })
+    const d = decide(o, at(0)).proposal
+    expect(d).toMatchObject({ kind: 'reduce', pool: WETH.name })
+    expect((d as { why?: string }).why).toBeUndefined()
+  })
+
+  test('at 6000, what a reduce left on the Safe is sold and placed: the token first, then the USDC', () => {
+    // After the reduce of 100: 0.0125 WETH (about 50 USDC) and 50 USDC on the Safe, 150 still in the position.
+    const after = obs({ balances: { USDC: 50n * USDC, USDT: 0n, cbBTC: 0n, WETH: 12_500_000_000_000_000n }, positions: [position(WETH, 1n, 150n * USDC), position(BTC, 2n, 150n * USDC)], vaults: vaults(600n) })
+    expect(decide(after, at(6000)).proposal).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC', amountIn: 12_500_000_000_000_000n })
+  })
+
+  test('v7 (Stable 50 in vaults, WETH/USDC 35, a remote 15): its pool bucket is scaled the same way', () => {
+    const V7 = v7EnginePolicy(conservadorLiveV7)
+    const v7 = (bps: number) => withEngineSettings(V7, { ...DEFAULT_ENGINE_SETTINGS, exposure: { volatileBps: bps } })
+    const o = obs({ sessions: V7.session.grants.map((g, i) => ({ grant: grantKey(g), permissionId: `0x${(i + 1).toString(16).padStart(2, '0').repeat(32)}` as const, validUntil: 10_000, active: true })), positions: [position(WETH, 1n, 400n * USDC)], vaults: vaults(600n) })
+    const w = (bps: number) => Object.fromEntries(weightTargets(o, v7(bps))!.map((b) => [b.id, b.preference]))
+    const signed = Object.fromEntries(V7.buckets.map((b) => [b.id, b.preference]))
+    expect(w(6000).risk).toBe(Math.floor((signed.risk! * 6000) / 10_000))
+    expect(w(6000).stables).toBe(signed.stables! + signed.risk! - w(6000).risk!)
+    expect(w(0).risk).toBe(0)
+    expect(decide(o, v7(0)).proposal).toEqual({ kind: 'reduce', grant: 'manage-any:pool:WETH/USDC/3000', pool: WETH.name, tokenId: 1n, liquidity: o.positions[0]!.liquidity })
   })
 
   test('every step it asks for is one the signed sessions of v8 already allow', () => {
