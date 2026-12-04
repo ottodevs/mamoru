@@ -1020,6 +1020,11 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       const component = caller.getStore() ?? 'unlabelled'
       safeMetrics(() => tail.compare(sel, from, to, logs, component))
     }
+    // otto/mamoru#547: the journal's answer below the window, compared with the providers' (journal in shadow).
+    if (tail && tail.journalMode === 'shadow' && sel && sel.address.length) {
+      const component = caller.getStore() ?? 'unlabelled'
+      safeMetrics(() => tail.compareJournal(sel, from, to, logs as unknown[], component))
+    }
     return logs
   }
   /** otto/mamoru#500: receipts already checked against a keyed provider (txHash|blockHash), for the tail's answers. */
@@ -1250,6 +1255,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
         periodMs: tailCfg.periodMs,
         windowBlocks: tailCfg.windowBlocks,
         store: tailCfg.store,
+        journal: tailCfg.journal ?? null,
         name: proxyName,
         keyed: {
           hash: (n) => caller.run('tail', () => one('eth_getBlockByNumber', [hex(n), false])).then((b: any) => (typeof b?.hash === 'string' ? b.hash : null)),
@@ -1260,6 +1266,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
               const b: any = await one('eth_getBlockByNumber', ['safe', false])
               return typeof b?.number === 'string' && /^0x[0-9a-fA-F]+$/.test(b.number) ? BigInt(b.number) : null
             }),
+          // otto/mamoru#547: the archive fill reads nothing above it.
+          finalized: () => caller.run('tail', () => finalizedBlock(Date.now() + 10_000)),
         },
       })
   /** otto/mamoru#499: without a configured chain id, the first chain id a trusted provider answered (it never changes). */
