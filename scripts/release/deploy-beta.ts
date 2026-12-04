@@ -57,7 +57,10 @@ const hotfixPr = parsedArgs.hotfixPr
 if (hotfixPr !== undefined) {
   // A hotfix build: never origin/beta's tip, and checked against the release log's production sha and the pull request.
   sha = expected!
-  const facts = await readHotfixFacts(root, { requested: sha, pr: hotfixPr, prod: prodSha(await readReleaseLog()), main })
+  const facts = await readHotfixFacts(root, { requested: sha, pr: hotfixPr, prod: prodSha(await readReleaseLog()), main }).catch((err: unknown) => {
+    console.error(`refusing: could not read hotfix #${hotfixPr}: ${err instanceof Error ? err.message : err}`)
+    process.exit(1)
+  })
   const target = hotfixTarget(facts)
   if (!target.ok) {
     console.error(`refusing: ${target.reason}`)

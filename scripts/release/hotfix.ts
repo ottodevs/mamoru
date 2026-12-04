@@ -16,6 +16,7 @@ import { $ } from 'bun'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { REFUSED_BEFORE_DEPLOY } from './lib/gate.ts'
 import { fetchRefs, revParse } from './lib/git.ts'
 import { HOTFIX_SOAK_HOURS, hotfixBranch, hotfixStep, hotfixTarget, prCommitsOnMain, readHotfixFacts, readPr, remoteBranchHead, type HotfixStep } from './lib/hotfix.ts'
 import { OP_LOCK, refuseLeftoverWork, requireLease, underFlock } from './lib/lease.ts'
@@ -113,6 +114,10 @@ for (let i = 0; i < 6; i++) {
     note83(`${short(step.sha)} on beta; soak ${soakHours} h, then \`bun run train hotfix ${pr} --note "…" --apply\` ships it`)
   } else if (step.kind === 'prod') {
     const code = run(['scripts/release/deploy-prod.ts', step.sha, `--min-soak-hours=${soakHours}`, `--hotfix=${note}`, `--hotfix-pr=${pr}`, '--auto-rollback', `--decided-by=hotfix #${pr}: ${note}`])
+    if (code === REFUSED_BEFORE_DEPLOY) {
+      note83(`deploy:prod refused ${short(step.sha)} before deploying; production untouched. Beta still runs the hotfix build.`)
+      process.exit(1)
+    }
     if (code !== 0) {
       note83(`deploy:prod of ${short(step.sha)} failed (exit ${code}); check production. Beta still runs the hotfix build.`)
       process.exit(1)
