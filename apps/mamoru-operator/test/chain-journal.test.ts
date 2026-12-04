@@ -378,3 +378,36 @@ describe('review round 1', () => {
     expect((tail as any).pending.logs.length).toBe(0)
   })
 })
+
+describe('review round 2', () => {
+  test('nothing is settled when the keyed providers no longer give the tail hash for the block (moved branch)', async () => {
+    const c = chain(5_000n)
+    c.collect(200n, 7)
+    const db = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
+    const src = source(c)
+    let t = 1_000_000
+    let moved = false
+    const tail = new ChainTail({
+      chainId: 8453,
+      mode: 'on',
+      transport: src.t,
+      windowBlocks: 50n,
+      journal: { db, mode: 'on' },
+      keyed: { hash: async (n) => (moved ? word('b', n) : c.hash(n)), safe: async () => c.head, finalized: async () => c.head - 10n },
+      now: () => t,
+    })
+    await tail.tick()
+    tail.learn(history(7), 100n)
+    c.head += 5n
+    t += 20_000
+    await tail.tick()
+    moved = true
+    for (let i = 0; i < 3; i++) {
+      c.head += 5n
+      t += 20_000
+      await tail.tick()
+    }
+    expect(src.archives.length).toBe(0)
+    db.close()
+  })
+})
