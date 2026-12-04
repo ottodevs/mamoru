@@ -16,13 +16,12 @@ CREATE TABLE price_daily (
   PRIMARY KEY (asset, day)
 ) WITHOUT ROWID;
 
--- When each part of the store's refresh last succeeded (one row, id '_refresh'): the cron waits an hour after a
--- success, and retries at the next tick after a failure.
+-- When each part of the store's refresh last succeeded: id 'chart', and 'quote:<asset>' per asset. The cron waits an
+-- hour after a success, and retries at the next tick after a failure.
 CREATE TABLE price_refresh (
   id TEXT PRIMARY KEY,
-  chart_ok_at TEXT,
-  quote_ok_at TEXT
-);
+  ok_at TEXT NOT NULL
+) WITHOUT ROWID;
 
 -- Closed days a chart answer did not have: asked again only after retry_at (2 h, doubling, at most a week), so days
 -- upstream never has cannot take the refresh's requests from the days it does have. Deleted when the day fills.
