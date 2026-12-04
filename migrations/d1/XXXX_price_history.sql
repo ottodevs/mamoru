@@ -1,15 +1,25 @@
 -- otto/mamoru#519: Mamoru's own daily price history, the one place the Portfolio's benchmarks ("vs. idle ETH", "vs. idle
 -- BTC", "vs. mix") read a price. Additive only; the coordinator numbers it and applies it before the Worker that reads it.
 --
--- One row per asset and UTC day. `usd` is the asset's USD close of that day (the price at 00:00 UTC of the next day);
--- today's row is the latest price, rewritten by the app Worker's cron until the day ends. Every account reads these rows;
--- no account ever fetches a price of its own. Written only by apps/mamoru-app/src/api/prices/store.ts (DefiLlama coins
--- API, free, no key). USDC is not stored: it is 1.
+-- price_daily: one row per asset and UTC day. A closed day's row ('llama:chart') is the asset's USD close of that day
+-- (the price at 00:00 UTC of the next day); a live quote ('llama:current') sits on the UTC day of its own timestamp and
+-- never replaces a close, only an older live quote (price_at). Every account reads these rows; no account ever fetches a
+-- price of its own. Written only by apps/mamoru-app/src/api/prices/store.ts (DefiLlama coins API, free, no key). USDC
+-- is not stored: it is 1.
 CREATE TABLE price_daily (
   asset TEXT NOT NULL,            -- 'ETH', 'BTC'
   day TEXT NOT NULL,              -- 'YYYY-MM-DD', UTC
   usd REAL NOT NULL CHECK (usd > 0),
-  source TEXT NOT NULL,           -- 'llama:chart' (a closed day) or 'llama:current' (today, latest)
+  source TEXT NOT NULL CHECK (source IN ('llama:chart', 'llama:current')),
+  price_at INTEGER NOT NULL,      -- unix s of the price point (the close's 00:00 point, or the quote's own timestamp)
   updated_at TEXT NOT NULL,
   PRIMARY KEY (asset, day)
 ) WITHOUT ROWID;
+
+-- When each part of the store's refresh last succeeded (one row, id '_refresh'): the cron waits an hour after a
+-- success, and retries at the next tick after a failure.
+CREATE TABLE price_refresh (
+  id TEXT PRIMARY KEY,
+  chart_ok_at TEXT,
+  quote_ok_at TEXT
+);

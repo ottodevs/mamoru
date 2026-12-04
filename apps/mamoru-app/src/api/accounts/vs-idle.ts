@@ -42,7 +42,7 @@ import { sleevesOfUser } from './store.ts'
 import { loadWorked } from './worked.ts'
 import { COVERAGE_MIN, coverage, sampledIntervals, sampledShare, type Interval } from './sampled.ts'
 import { loadPoolEarnings, type PoolEarning } from './pool-earnings.ts'
-import { loadValueSeriesDetail, type NetDeposited } from './value-series.ts'
+import { loadValueSeriesDetail, type Flow, type NetDeposited } from './value-series.ts'
 
 /** Mamoru's yield fee, 10 %. Mirrors the operator's rule (apps/mamoru-operator/src/yield-fee.ts); read here, never charged here. */
 export const MAMORU_FEE_BPS = 1_000n
@@ -125,8 +125,10 @@ const usd = (c: number) => c / 100
  */
 const isComplete = (nd: { status: string }) => nd.status === 'complete'
 
-export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComplete?: boolean): Promise<VsIdleView> {
-  const { view, pending } = await loadValueSeriesDetail(db, userId, now)
+/** `snapshot`, when given, receives the flows this view was built from (otto/mamoru#519: the benchmarks use the same ones). */
+export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComplete?: boolean, snapshot?: { flows?: Flow[] }): Promise<VsIdleView> {
+  const { view, pending, flows } = await loadValueSeriesDetail(db, userId, now)
+  if (snapshot) snapshot.flows = flows
   const complete = baselineComplete ?? isComplete(view.netDeposited)
   const last = view.points.at(-1)
   const empty: VsIdleView = { asOf: view.asOf, totalUsd: last?.usd ?? null, netDeposited: view.netDeposited, since: view.points[0]?.day ?? null, breakdown: null, pendingUsd: last ? usd(toCents(BigInt(pending.get(last.day) ?? 0))) : 0, savingsUsd: 0, pools: [], apr: { pct: null, reason: 'not-measured' }, apr24h: { pct: null, reason: 'not-measured' }, valueUsd: null, status: 'partial', notCounted: [], series: [], values: [] }

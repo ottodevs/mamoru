@@ -1,7 +1,7 @@
 import { createApp } from './api/app.ts'
 import { operatorUrlFor, type Env } from './api/env.ts'
 import { DRAIN_PER_CRON, drainFeedback } from './api/feedback.ts'
-import { readOpsFlags, vsBenchmarksAnywhere } from './api/ops-flags.ts'
+import { readOpsFlagState, type OpsFlagState } from './api/ops-flags.ts'
 import { refreshPrices, type Fetcher as PriceFetch } from './api/prices/store.ts'
 import { pullOperatorMetrics } from './api/operator-metrics.ts'
 import { runOperatorLinkWatch } from './api/operator-link-watch.ts'
@@ -16,11 +16,18 @@ const app = createApp()
  * flag is on (D1, set from /ops) and the operator is configured; a missing answer or an unexpected error never
  * fails the cron. `fetcher` is injectable for tests; the real cron always uses the global fetch.
  */
-export async function runYieldLedger(env: Env, fetcher: OperatorFetch = (input, init) => fetch(input, init)): Promise<void> {
+/** The flags of one cron tick, read at most once and only when something asks (otto/mamoru#519: shared, never an extra read). */
+export type TickFlags = () => Promise<OpsFlagState>
+export const tickFlags = (env: Env): TickFlags => {
+  let p: Promise<OpsFlagState> | null = null
+  return () => (p ??= readOpsFlagState(env.DB))
+}
+
+export async function runYieldLedger(env: Env, fetcher: OperatorFetch = (input, init) => fetch(input, init), flags: TickFlags = tickFlags(env)): Promise<void> {
   if (!env.OPERATOR_URL || !env.OPERATOR_SECRET) return
   try {
     // Inside the try: a D1 read that fails skips this run like any other error, it never fails the cron.
-    if (!(await readOpsFlags(env.DB)).yield_ledger) return
+    if (!(await flags()).flags.yield_ledger) return
     await pullYieldLedger(env.DB, env.OPERATOR_URL, env.OPERATOR_SECRET, fetcher, new Date())
   } catch (e) {
     console.error('yield-ledger: cron run failed', e instanceof Error ? e.message : String(e))
@@ -29,7 +36,7 @@ export async function runYieldLedger(env: Env, fetcher: OperatorFetch = (input, 
   // try so a Monad failure never costs the Base pull. Unset URL, 404 (its loop is off) or unreachable: skipped quietly.
   try {
     const monadUrl = operatorUrlFor(env, 143)
-    if (monadUrl && (await readOpsFlags(env.DB)).yield_ledger) await pullWorkedSamples(env.DB, 143, monadUrl, env.OPERATOR_SECRET, fetcher, new Date())
+    if (monadUrl && (await flags()).flags.yield_ledger) await pullWorkedSamples(env.DB, 143, monadUrl, env.OPERATOR_SECRET, fetcher, new Date())
   } catch (e) {
     console.error('yield-ledger: monad worked samples run failed', e instanceof Error ? e.message : String(e))
   }
@@ -54,9 +61,10 @@ export async function runOperatorMetrics(env: Env, fetcher: OperatorFetch = (inp
  * otto/mamoru#519: keeps Mamoru's daily price store (prices/store.ts) while the /ops flag vs_benchmarks is on for anyone:
  * a backfill on the first run, then at most once an hour. One fetch for every account. A failure never fails the cron.
  */
-export async function runPriceStore(env: Env, fetcher: PriceFetch = (input, init) => fetch(input, init), now = new Date()): Promise<void> {
+export async function runPriceStore(env: Env, fetcher: PriceFetch = (input, init) => fetch(input, init), now = new Date(), flags: TickFlags = tickFlags(env)): Promise<void> {
   try {
-    if (!(await vsBenchmarksAnywhere(env.DB))) return
+    const s = await flags()
+    if (!(s.flags.vs_benchmarks || (s.scopedFlags.vs_benchmarks?.length ?? 0) > 0)) return
     await refreshPrices(env.DB, fetcher, now)
   } catch (e) {
     console.error('price-store: cron run failed', e instanceof Error ? e.message : String(e))
@@ -71,9 +79,11 @@ export default {
   scheduled(_event: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }) {
     ctx.waitUntil(drainFeedback(env.DB, (input, init) => fetch(input, init), env, new Date(), DRAIN_PER_CRON))
     // Stats are built from what the pull just stored.
-    ctx.waitUntil(runYieldLedger(env).then(() => refreshStatsView(env.DB, new Date())))
+    // One read of the flags for the whole tick, shared by the yield ledger and the price store (otto/mamoru#519).
+    const flags = tickFlags(env)
+    ctx.waitUntil(runYieldLedger(env, undefined, flags).then(() => refreshStatsView(env.DB, new Date())))
     ctx.waitUntil(runOperatorMetrics(env))
-    ctx.waitUntil(runPriceStore(env))
+    ctx.waitUntil(runPriceStore(env, undefined, undefined, flags))
     ctx.waitUntil(runOperatorLinkWatch(env, (input, init) => fetch(input, init), new Date()))
   },
 }

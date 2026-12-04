@@ -1656,7 +1656,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const maskText = useMaskText()
   const ops = useOps(accountKey, true)
   const yieldLedger = useYieldLedger(accountKey)
-  const vsIdle = useVsIdle(accountKey)
+  // otto/mamoru#519: the benchmarks are asked for only while the /ops flag vs_benchmarks covers the account (session).
+  const vsIdle = useVsIdle(accountKey, useSession().data?.vsBenchmarks === true)
   const opList = ops.data?.ops ?? []
   // An owner prepare that was never signed is not in flight; only armed or sent ops are. Keeps funding polling
   // fast (otto/mamoru#135) while one is on its way: an activation, renewal, transfer or stop.

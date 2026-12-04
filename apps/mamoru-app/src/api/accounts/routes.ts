@@ -10,6 +10,7 @@ import { loadYieldLedger } from './yield.ts'
 import { loadValueSeries } from './value-series.ts'
 import { loadVsIdle } from './vs-idle.ts'
 import { loadBenchmarks } from './benchmarks.ts'
+import type { Flow } from './value-series.ts'
 import { vsBenchmarksFor } from '../ops-flags.ts'
 import { reportRoute } from '../report/route.ts'
 
@@ -69,9 +70,12 @@ accounts.get('/:accountKey/vs-idle', async (c) => {
   const account = await ownedSleeve(c, session.userId, accountKey)
   if (!account) return accountNotFound(c)
   c.set('accountKey', account.account_key)
-  const view = await loadVsIdle(c.env.DB, session.userId, c.var.now())
-  // otto/mamoru#519: the other benchmarks of the pill, only while the /ops flag vs_benchmarks covers the account.
-  if (await vsBenchmarksFor(c.env.DB, { accountKey: account.account_key, address: account.address })) view.benchmarks = await loadBenchmarks(c.env.DB, session.userId, view)
+  // otto/mamoru#519: `?benchmarks=1` (the SPA asks only when the session says the /ops flag vs_benchmarks covers the
+  // account) adds the pill's other benchmarks, from the same flows as the view. Without it nothing more is read.
+  const asked = c.req.query('benchmarks') === '1'
+  const snapshot: { flows?: Flow[] } = {}
+  const view = await loadVsIdle(c.env.DB, session.userId, c.var.now(), undefined, asked ? snapshot : undefined)
+  if (asked && (await vsBenchmarksFor(c.env.DB, { accountKey: account.account_key, address: account.address }))) view.benchmarks = await loadBenchmarks(c.env.DB, view, snapshot.flows ?? [])
   return c.json(view)
 })
 

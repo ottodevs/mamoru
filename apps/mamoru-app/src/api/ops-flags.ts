@@ -128,16 +128,6 @@ export async function vsBenchmarksFor(db: Db, account: { accountKey: string; add
   return accountFlagFor(db, 'vs_benchmarks', account)
 }
 
-/** otto/mamoru#519: on for anyone (everyone or a scope): the price store is kept only then. A failed read is off. */
-export async function vsBenchmarksAnywhere(db: Db): Promise<boolean> {
-  try {
-    const s = await readOpsFlagState(db)
-    return s.flags.vs_benchmarks || (s.scopedFlags.vs_benchmarks?.length ?? 0) > 0
-  } catch {
-    return false
-  }
-}
-
 /** An account-scoped app flag: on for everyone, or on with the account's key or Safe address in its scope; a failed read is off. */
 async function accountFlagFor(db: Db, flag: OpsFlagName, account: { accountKey: string; address?: string | null }): Promise<boolean> {
   return (await accountFlagsFor(db, [flag], account))[flag] ?? false
