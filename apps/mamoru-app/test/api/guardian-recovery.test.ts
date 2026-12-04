@@ -140,6 +140,30 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect((await w.post('/request', { account: fresh.account, nonce: fresh.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(404)
   })
 
+  test('scoped to one account: another registered account out of scope gets the 404', async () => {
+    const w = await world()
+    const res = await register(w.h, PASSKEY_B)
+    const other = (await res.json()) as { address: Address }
+    const r = await w.post('/challenge', { account: other.address })
+    expect(r.status).toBe(404)
+    expect((await w.post('/challenge', { account: w.acc.address })).status).toBe(200)
+  })
+
+  test('the request must name the prepare its nonce answered; no answer from the operator is not "nothing was sent"', async () => {
+    const w = await world()
+    const c = await challenge(w)
+    expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
+    expect((await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'cd'.repeat(16), signature: '0x00' })).status).toBe(404)
+    w.answers.request = () => {
+      throw new Error('timeout')
+    }
+    const lost = await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })
+    expect(lost.status).toBe(504)
+    expect(((await lost.json()) as { code: string }).code).toBe('RECOVERY_UNKNOWN')
+    // The new passkey is still on the spent challenge for the sign-in after the recovery.
+    expect(w.h.db.raw.query('SELECT credential_id, new_owner FROM guardian_recovery_challenges WHERE nonce = ?').get(c.nonce)).toEqual({ credential_id: NEW.credentialId, new_owner: owner })
+  })
+
   test('bounded per IP bucket, never per account (a stranger cannot lock the owner out)', async () => {
     const w = await world({ flag: 'everyone', guardian: null })
     for (let i = 0; i < 8; i++) expect((await w.post('/challenge', { account: w.acc.address }, '192.0.2.1')).status).toBe(200)

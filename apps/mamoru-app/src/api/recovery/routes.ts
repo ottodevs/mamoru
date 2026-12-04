@@ -43,6 +43,7 @@ type ChallengeRow = {
   credential_id: string | null
   passkey_x: string | null
   passkey_y: string | null
+  prepare_id: string | null
 }
 
 function randomNonce(): string {
@@ -138,7 +139,9 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     if (a instanceof Response) return a
     const now = c.var.now().getTime()
     const db = c.env.DB
-    await db.prepare('DELETE FROM guardian_recovery_challenges WHERE account_key = ? AND expires_at < ?').bind(a.row.account_key, now - RECOVERY_CHALLENGE_TTL_MS).run()
+    // Unspent challenges are swept for every account; a spent one keeps the new passkey it named (the sign-in after the
+    // recovery reads it, even when the request's answer never arrived).
+    await db.prepare('DELETE FROM guardian_recovery_challenges WHERE used_at IS NULL AND expires_at < ?').bind(now - RECOVERY_CHALLENGE_TTL_MS).run()
     // No cap per account: anyone can name an account, so a cap there would let a stranger lock its owner out of recovery.
     // The IP bucket above bounds how many challenges anyone can hold.
     const nonce = randomNonce()
@@ -202,6 +205,8 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
         console.error(`guardian-recovery prepare refused for ${row.account_key}: ${why}`)
         return apiError(c, 502, 'Mamoru could not confirm what you are about to sign. Nothing was signed.', 'BUILD_MISMATCH')
       }
+      // The request that follows must name this prepare and no other.
+      await db.prepare('UPDATE guardian_recovery_challenges SET prepare_id = ? WHERE nonce = ?').bind((parsed as { prepareId: string }).prepareId, ch.nonce).run()
     }
     return pass(r)
   })
@@ -217,9 +222,10 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const now = c.var.now().getTime()
     // The prepare this request follows: its nonce spent by a prepare that checked the file's text, recently.
     const ch = await c.env.DB.prepare('SELECT * FROM guardian_recovery_challenges WHERE nonce = ? AND account_key = ? AND used_at IS NOT NULL AND new_owner IS NOT NULL').bind(nonce, row.account_key).first<ChallengeRow>()
-    if (!ch || (ch.used_at ?? 0) < now - RECOVERY_CHALLENGE_TTL_MS) return apiError(c, 404, 'That request is not known or expired. Start again.', 'RECOVERY_CHALLENGE_NOT_FOUND')
+    if (!ch || ch.prepare_id !== body.prepareId || (ch.used_at ?? 0) < now - RECOVERY_CHALLENGE_TTL_MS) return apiError(c, 404, 'That request is not known or expired. Start again.', 'RECOVERY_CHALLENGE_NOT_FOUND')
     const r = await operatorPost(c, row, 'guardian-recovery', JSON.stringify({ prepareId: body.prepareId, signature: body.signature }))
-    if (r instanceof Response) return r
+    // No answer is not "nothing was sent": the operator may have sent the request after the wait gave up.
+    if (r instanceof Response) return r.status === 503 ? apiError(c, 504, 'No answer arrived. The recovery may have started: do not start another one, and check again in a few minutes.', 'RECOVERY_UNKNOWN') : r
     if (r.status === 200) {
       try {
         const done = JSON.parse(r.text) as { state?: unknown; chainId?: unknown; safe?: unknown; newOwner?: unknown; executeAfter?: unknown; txHash?: unknown }

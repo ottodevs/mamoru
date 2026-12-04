@@ -72,6 +72,8 @@ for (const chain of CHAINS) {
     let relay: GuardianRecoveryRelay
     let safe: Address
     let n = 0
+    const persisted: RecoveryRecord[] = []
+    const persist = (rec: RecoveryRecord) => void persisted.push({ ...rec })
 
     const send = async (to: Address, data: Hex) => {
       const hash = await wc.sendTransaction({ to, data, account: relayerAddr, chain: null })
@@ -111,7 +113,9 @@ for (const chain of CHAINS) {
     /** The full relay path: prepare with the Worker's body, then the file's EIP-712 signature. */
     const start = async (): Promise<RecoveryRecord> => {
       const t = await relay.prepare(account(), await prepareBody())
-      const done = await relay.request(account(), { prepareId: t.prepareId, signature: await signRequest(file, t.recoveryNonce) })
+      const done = await relay.request(account(), { prepareId: t.prepareId, signature: await signRequest(file, t.recoveryNonce) }, persist)
+      // Stored before the broadcast (sending), then again once read back (waiting).
+      expect(persisted.slice(-2).map((r) => r.state)).toEqual(['sending', 'waiting'])
       expect(done).toMatchObject({ state: 'requested', chainId, safe, newOwner: owner.address })
       return done.record
     }
@@ -188,8 +192,9 @@ for (const chain of CHAINS) {
         await refusedWith(relay.prepare(account(), { ...b, domain: 'beta.mamoru.lol' }), 'RECOVERY_PROOF_REFUSED')
         // The file's EIP-712 request signed by another key; then the prepare is gone (single use).
         const t = await relay.prepare(account(), await prepareBody())
-        await refusedWith(relay.request(account(), { prepareId: t.prepareId, signature: await signRequest(stranger, t.recoveryNonce) }), 'BAD_SIGNATURE')
-        await refusedWith(relay.request(account(), { prepareId: t.prepareId, signature: await signRequest(file, t.recoveryNonce) }), 'PREPARE_NOT_FOUND')
+        await refusedWith(relay.request(account(), { prepareId: t.prepareId, signature: await signRequest(stranger, t.recoveryNonce) }, persist), 'BAD_SIGNATURE')
+        await refusedWith(relay.request(account(), { prepareId: t.prepareId, signature: await signRequest(file, t.recoveryNonce) }, persist), 'PREPARE_NOT_FOUND')
+        expect(persisted).toHaveLength(0)
         expect((await read()).request).toBeNull()
       },
       LONG,
@@ -205,11 +210,11 @@ for (const chain of CHAINS) {
         expect((await pc.getCode({ address: owner.address }))?.length).toBeGreaterThan(2)
         // One request at a time; the owners have not changed and the old passkey still signs.
         await refusedWith(relay.prepare(account(), await prepareBody()), 'RECOVERY_PENDING')
-        expect((await relay.advance(rec)).plan.kind).toBe('wait')
+        expect((await relay.advance(rec)).kind).toBe('wait')
         const cancel = cancelRecoveryTx(await nonceOf(), reg)
         await exec(cancel, signSafeTxWithPasskey(live, safe, chainId, cancel))
         expect((await read()).request).toBeNull()
-        expect((await relay.advance(rec)).plan.kind).toBe('none')
+        expect((await relay.advance(rec)).kind).toBe('cancelled')
         expect((await read()).owners).toEqual([SIGNER])
       },
       LONG,
@@ -220,11 +225,11 @@ for (const chain of CHAINS) {
       async () => {
         const rec = await start()
         await warp(3600n)
-        expect((await relay.advance(rec)).plan.kind).toBe('wait')
+        expect((await relay.advance(rec)).kind).toBe('wait')
         for (let r = await read(); (await pc.getBlock()).timestamp < r.request!.executeAfter; ) await warp(86_400n)
-        const { plan, txHash } = await relay.advance(rec)
-        expect(plan.kind).toBe('done')
-        expect(txHash).toBeDefined()
+        const step = await relay.advance(rec)
+        expect(step.kind).toBe('done')
+        expect(step.kind === 'done' && step.txHash).toBeTruthy()
         const after = await read()
         expect(after.owners).toEqual([owner.address])
         expect(after.threshold).toBe(1n)
@@ -232,7 +237,7 @@ for (const chain of CHAINS) {
         expect(recoveredHoldsRule(after, owner.address, file.address)).toBe(true)
         expect(guardianMethods(after)).toEqual({ signing: 1, recovery: 1, ok: true })
         // Another pass finds it done and sends nothing.
-        expect(await relay.advance(rec)).toEqual({ plan: { kind: 'done' } })
+        expect(await relay.advance(rec)).toEqual({ kind: 'done' })
 
         const { op, hash } = await op1wei([owner.address])
         // The old passkey (the shared signer) is no longer an owner.
