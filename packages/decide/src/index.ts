@@ -139,7 +139,8 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   // is left alone here.
   const emptied = new Set<string>()
   if (targets && given.volatileExposureBps !== undefined) for (const b of given.buckets) {
-    if (b.id !== 'stables' && b.pools[0] && b.preference > 0 && targets.find((t) => t.id === b.id)?.preference === 0) emptied.add(b.id)
+    // By the exposure alone: a bucket another rule of the Lab brings to 0 (a CPPI floor, a staged exit) keeps that rule's band.
+    if (b.id !== 'stables' && b.pools[0] && b.preference > 0 && Number.isInteger(given.volatileExposureBps) && given.volatileExposureBps >= 0 && Math.floor((b.preference * given.volatileExposureBps) / 10_000) === 0) emptied.add(b.id)
   }
 
   // Plan §9, step 10 and FR-DEC-009: annotations for every position, harvest only for managed ones.
@@ -328,16 +329,19 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     let idle = idleAt(keep)
     if (targets && given.volatileExposureBps !== undefined) {
       const waits = new Set<string>(keep)
+      let sale: EnterSwapProposal | null = null
       for (let tries = 0; idle && tries <= obs.pools.length; tries++) {
         const sliced = exposureSlice(obs, policy, idle)
         if (!sliced.held) {
-          idle = sliced.sale
+          sale = sliced.sale
           break
         }
         for (const b of policy.buckets) if (b.pools.includes(sliced.held as never)) buckets.push({ bucket: b.id, code: 'DECIDE_WAIT_DEPTH' })
         waits.add(sliced.held)
         idle = idleAt(waits)
       }
+      // Only a sale that went through the slice leaves this block: running out of tries sells nothing.
+      idle = sale
     }
     // otto/mamoru#278: an open release (the home account wants savings back) is all this Safe does until it is sent.
     // Every pool of a frozen bucket, not only the guard's own, and the depegged one.
