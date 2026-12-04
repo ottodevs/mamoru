@@ -45,7 +45,7 @@ export function remoteOf(body: unknown): RemoteOffer | undefined {
 const SPEC_KEYS: readonly (keyof RemoteSpec)[] = ['chainId', 'policyId', 'sessionKey', 'validAfter', 'validUntil', 'capUsdc']
 const sameSpec = (a: RemoteSpec, b: RemoteSpec) => SPEC_KEYS.every((k) => String(a[k]).toLowerCase() === String(b[k]).toLowerCase())
 
-export type RemoteUpsert = 'inserted' | 'unchanged' | 'kept'
+export type RemoteUpsert = 'inserted' | 'unchanged' | 'kept' | 'withheld'
 
 /**
  * The owner's account row on `offer.chainId`, from the Base row `base` and a remote Safe already verified against it
@@ -55,10 +55,13 @@ export type RemoteUpsert = 'inserted' | 'unchanged' | 'kept'
  */
 export async function upsertRemoteSleeve(db: Db, base: AccountRow, offer: RemoteOffer, now: Date): Promise<RemoteUpsert> {
   if (base.chain_id !== BASE) throw new Error('upsertRemoteSleeve: needs the Base account row')
-  // otto/mamoru#512, #508: an account with a recovery guardian gets a row only for its V4 remote, which takes the guardian
-  // from its presigned transaction (the operators run nothing on it until it holds it). Its row carries the guardian, so
-  // every context built from it says so. A design-C remote still has no path for it.
-  if (base.guardian && !isV4RemoteSpec(offer.spec)) throw new Error('upsertRemoteSleeve: an account with a recovery guardian has no design-C remote Safe')
+  // otto/mamoru#512: no remote row for an account with a recovery guardian. otto/mamoru#508: its V4 remote may exist (it
+  // takes the guardian from its presigned transaction, and the home sends it nothing until it holds it), but it gets no
+  // row of its own here (nothing reads it as one of the owner's Safes before then); a design-C remote has no path at all.
+  if (base.guardian) {
+    if (isV4RemoteSpec(offer.spec)) return 'withheld'
+    throw new Error('upsertRemoteSleeve: an account with a recovery guardian has no design-C remote Safe')
+  }
   const existing = () => db.prepare('SELECT * FROM accounts WHERE user_id = ? AND chain_id = ?').bind(base.user_id, offer.chainId).first<AccountRow>()
   const found = await existing()
   if (found) return reconcile(db, found, offer)
@@ -66,13 +69,12 @@ export async function upsertRemoteSleeve(db: Db, base: AccountRow, offer: Remote
     await db
       .prepare(
         `INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y,
-          salt_nonce, preset, policy_version, recovery_ack_at, created_at, env, is_test, remote_json${base.guardian ? ', guardian' : ''}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${base.guardian ? ', ?' : ''})`,
+          salt_nonce, preset, policy_version, recovery_ack_at, created_at, env, is_test, remote_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         // The key the Base and remote operators name this Safe by (remoteAccountKey): derived, so all three agree.
         remoteAccountKey(base.account_key, offer.chainId), base.user_id, offer.chainId, offer.address, base.owners_json, base.passkey_credential_id, base.passkey_x, base.passkey_y,
         base.salt_nonce, base.preset, base.policy_version, null, now.toISOString(), base.env, base.is_test, JSON.stringify(offer.spec),
-        ...(base.guardian ? [base.guardian] : []),
       )
       .run()
     return 'inserted'

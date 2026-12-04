@@ -53,18 +53,34 @@ function operator(onV4 = true) {
 }
 
 describe('remote guardian, home side (#508)', () => {
-  test('a guardian set at creation lets a V4 account get its remote; a relayed one, or a design-C account, still does not', async () => {
+  test('per request: the home key and a V4 remote context with the same guardian pass; any other Safe of the account is refused', async () => {
     const v4 = operator(true)
-    expect(v4.op.guardianBlocksRemote(ctx.accountKey)).toBeNull()
+    const spec = { chainId: 143, policyId: 'one-auth-v4-remote', sessionKey: SESSION, validAfter: 0, validUntil: 0, capUsdc: '1', home: ctx.address as Address, homeDomain: 6 }
+    const remote = { ...ctx, accountKey: 'k@143', chainId: 143, remote: spec }
+    expect(v4.op.guardianBlocksRemote('k', ctx)).toBeNull()
+    expect(v4.op.guardianBlocksRemote('k', remote)).toBeNull()
+    // No context, a remote context without the guardian or with another, a design-C spec, another account's context.
+    expect(v4.op.guardianBlocksRemote('k')).not.toBeNull()
+    expect(v4.op.guardianBlocksRemote('k', { ...remote, guardian: undefined })).not.toBeNull()
+    expect(v4.op.guardianBlocksRemote('k', { ...remote, guardian: getAddress('0x00000000000000000000000000000000000f11e1') })).not.toBeNull()
+    expect(v4.op.guardianBlocksRemote('k', { ...remote, remote: { ...spec, policyId: 'x' } })).not.toBeNull()
+    expect(v4.op.guardianBlocksRemote('k', { ...ctx, accountKey: 'other' })).not.toBeNull()
+    // A guardian relayed after creation, or an account not on V4: nothing passes.
     v4.acc.guardian = { address: FILE, at: '' }
-    expect(v4.op.guardianBlocksRemote(ctx.accountKey)).not.toBeNull()
+    expect(v4.op.guardianBlocksRemote('k', remote)).not.toBeNull()
     const c = operator(false)
-    expect(c.op.guardianBlocksRemote(ctx.accountKey)).not.toBeNull()
+    expect(c.op.guardianBlocksRemote('k', remote)).not.toBeNull()
+    // An account without a guardian is never blocked.
+    const plain = operator(true)
+    plain.acc.ctx = { ...ctx, guardian: undefined }
+    expect(plain.op.guardianBlocksRemote('k')).toBeNull()
+    // The peer hands its context to the guard.
     const peer = new RemotePeer(143, 'http://127.0.0.1:1', 's', async () => {
       throw new Error('never asked')
     })
-    peer.guard = (k) => c.op.guardianBlocksRemote(k)
-    await expect(peer.remoteGuardian({ ...ctx, accountKey: `${ctx.accountKey}@143` }, 'prepare')).rejects.toThrow('recovery guardian')
+    peer.guard = (k, x) => c.op.guardianBlocksRemote(k, x)
+    await expect(peer.remoteGuardian(remote, 'prepare')).rejects.toThrow('recovery guardian')
+    await expect(peer.migrateV4(remote, 'prepare', {})).rejects.toThrow('recovery guardian')
   })
 
   test('the remote context carries the home guardian', () => {
@@ -75,25 +91,30 @@ describe('remote guardian, home side (#508)', () => {
     expect(i.remoteGuardianCtx(acc, 'k@143', SESSION, spec).guardian).toBeUndefined()
   })
 
-  test('the bridge goes to a ready remote only while it held the guardian at the last read; a change restarts the loop', () => {
+  test('the bridge counts the remote ready only while it held the guardian at a recent read, asked at each bridge', async () => {
     const { acc, i, loops } = operator()
     i.cfg.bridgeMonad = { remote: async () => ({ value: 0n, inFlight: 0n, ready: true }) } as unknown as OperatorConfig['bridgeMonad']
     i.enginePolicyOf = () => ({ remoteBuckets: [{ chainId: 143 }], execution: { twapWindowSeconds: 60 } })
+    ;(i as unknown as { withReturns: (a: unknown, r: unknown) => unknown }).withReturns = (_a, r) => r
+    ;(i as unknown as { idleMinOf: () => undefined }).idleMinOf = () => undefined
     const target = i.v4RemoteTarget(acc, SESSION, 1_000_000_000n)
     expect(target).not.toBeNull()
     acc.oneAuth = { remote: { domain: 15, address: target!.address as Hex, sessionKey: SESSION, ready: true, capUsd: '1000000000', accountKey: 'k@143' } }
-    expect(i.remoteOf(acc).remote).toBeUndefined()
+    const leg = i.remoteOf(acc).remote as (block: bigint) => Promise<{ ready: boolean }>
+    expect(leg).toBeDefined()
+    expect((await leg(1n)).ready).toBe(false)
     i.recordRemoteGuardian(acc, true)
-    expect(acc.oneAuth.remote?.guardian?.held).toBe(true)
-    expect(i.remoteOf(acc).remote).toBeDefined()
-    expect(loops).toEqual(['k'])
+    expect((await leg(1n)).ready).toBe(true)
+    // An old read does not count; neither does one from the future.
+    acc.oneAuth.remote!.guardian = { held: true, at: new Date(Date.now() - 16 * 60_000).toISOString() }
+    expect((await leg(1n)).ready).toBe(false)
+    acc.oneAuth.remote!.guardian = { held: true, at: new Date(Date.now() + 10 * 60_000).toISOString() }
+    expect((await leg(1n)).ready).toBe(false)
     i.recordRemoteGuardian(acc, false)
-    expect(i.remoteOf(acc).remote).toBeUndefined()
-    expect(loops).toEqual(['k', 'k'])
-    i.recordRemoteGuardian(acc, false)
-    expect(loops).toEqual(['k', 'k'])
+    expect((await leg(1n)).ready).toBe(false)
+    expect(loops).toEqual([])
     // An account without a guardian is not asked.
     acc.ctx = { ...ctx, guardian: undefined }
-    expect(i.remoteOf(acc).remote).toBeDefined()
+    expect((await leg(1n)).ready).toBe(true)
   })
 })

@@ -13,6 +13,7 @@ import { webAuthnSigner } from '@mamoru/account/safe'
 import { v4RemoteFromSpec } from '@mamoru/account/remote'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../../packages/scenarios/webauthn/index.ts'
 import { preparedRemoteGuardianMismatch } from '../../src/api/accounts/guardian.ts'
+import { upsertRemoteSleeve } from '../../src/api/remote.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
@@ -65,5 +66,13 @@ describe('Worker check of the remote guardian prepare (#508)', () => {
     expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'present' })).toBe('a transaction where none is signed')
     expect(preparedRemoteGuardianMismatch(row, { ...presign(), step: 'other' })).toBe('another step')
     expect(preparedRemoteGuardianMismatch(row, null)).toBe('no body')
+  })
+})
+
+describe('no Worker row for a guardian account\'s remote (#508)', () => {
+  test('its V4 remote is withheld (no row), a design-C one refused; the database is not touched', async () => {
+    const db = new Proxy({}, { get: () => { throw new Error('the database was used') } }) as never
+    expect(await upsertRemoteSleeve(db, row, { chainId: 143, address: remote, spec }, new Date())).toBe('withheld')
+    await expect(upsertRemoteSleeve(db, row, { chainId: 143, address: remote, spec: { ...spec, policyId: 'x' } }, new Date())).rejects.toThrow('design-C')
   })
 })
