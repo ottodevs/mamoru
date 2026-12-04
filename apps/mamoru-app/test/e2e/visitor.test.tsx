@@ -9,7 +9,7 @@ import { greeting, VisitorView } from '../../src/web/components/visitor.tsx'
 import { fixtureClient, fixtureConfig } from '../../src/web/fixtures/client.ts'
 import { fixtureStats } from '../../src/web/fixtures/stats.ts'
 import { buildRouter } from '../../src/web/router.tsx'
-import { shellCard, type AuthCard } from '../../src/web/routes/index.tsx'
+import { autoCard, cardOf, pageOf, type AuthCard } from '../../src/web/routes/index.tsx'
 import { render } from './render.ts'
 
 // otto/mamoru#520: a visitor without an account, behind the /ops flag visitor_example (AppConfig.visitorExample).
@@ -170,57 +170,54 @@ describe('review of PR 534', () => {
   })
 })
 
-describe('review of PR 534, round 2: the session and the config race', () => {
-  type Step = Parameters<typeof shellCard>[0]
-  const at = (over: Partial<Step>): Step => ({ cards: true, visitor: false, configSettled: false, tab: 'portfolio', choice: null, opened: 'create', closed: false, creating: false, shown: null, ...over })
-  /** Runs the steps as renders do: each one sees the card the previous one showed. */
-  const run = (steps: Partial<Step>[]) => {
-    let shown: AuthCard = null
-    return steps.map((s) => {
-      const r = shellCard(at({ ...s, shown }))
-      shown = r.card
-      return r
-    })
-  }
+/**
+ * The shell's card as AppShell runs it, render by render: decided once by itself (then frozen), then only the visitor's own
+ * actions (`act`) change it. Config and route (`visitor`, `configSettled`, `tab`) only choose the page.
+ */
+type World = { visitor: boolean; configSettled: boolean; tab: Tab; returning: boolean; creating: boolean; act?: AuthCard }
+function shell(steps: Partial<World>[]) {
+  let decided: AuthCard | undefined
+  let choice: AuthCard | undefined
+  let w: World = { visitor: false, configSettled: false, tab: 'portfolio', returning: false, creating: false }
+  return steps.map((step) => {
+    const { act, ...rest } = step
+    w = { ...w, ...rest }
+    if (act !== undefined) choice = act
+    if (decided === undefined) decided = autoCard({ returning: w.returning, configSettled: w.configSettled, visitor: w.visitor, tab: w.tab })
+    return { page: pageOf({ cards: true, visitor: w.visitor, tab: w.tab }), card: cardOf({ creating: w.creating, choice, decided }) }
+  })
+}
+const cardsOf = (steps: Partial<World>[]) => shell(steps).map((r) => r.card)
+
+describe('review of PR 534, rounds 2-4: one card, changed only by the visitor', () => {
   test('a deep link while the config is read: the sign-in card on that tab, kept when the flag turns out on or off', () => {
     for (const visitor of [true, false]) {
-      const [before, after] = run([{ tab: 'positions', opened: 'signin' }, { tab: 'positions', opened: 'signin', configSettled: true, visitor }])
-      expect(before).toEqual({ layout: 'cards', card: 'signin' })
-      expect(after!.card).toBe('signin')
-      expect(after!.layout).toBe(visitor ? 'visitor' : 'cards')
+      const [before, after] = shell([{ tab: 'positions', returning: true }, { configSettled: true, visitor }])
+      expect(before).toEqual({ page: 'cards', card: 'signin' })
+      expect(after).toEqual({ page: visitor ? 'visitor' : 'cards', card: 'signin' })
     }
   })
   test('a new visitor: no create card while the config is read; flag on, none; flag off or the wait over, the create card', () => {
-    expect(run([{}, { configSettled: true, visitor: true }]).map((r) => r.card)).toEqual([null, null])
-    expect(run([{}, { configSettled: true }]).map((r) => r.card)).toEqual([null, 'create'])
+    expect(cardsOf([{}, { configSettled: true, visitor: true }])).toEqual([null, null])
+    expect(cardsOf([{}, { configSettled: true }])).toEqual([null, 'create'])
   })
-  test('a create card already open when the config says on stays open (same card, same place)', () => {
-    const [, open, on] = run([{}, { configSettled: true }, { configSettled: true, visitor: true }])
-    expect(open).toEqual({ layout: 'cards', card: 'create' })
-    expect(on).toEqual({ layout: 'visitor', card: 'create' })
+  test('a create card open when the config says on stays (round 2)', () => {
+    expect(cardsOf([{}, { configSettled: true }, { visitor: true }])).toEqual([null, 'create', 'create'])
   })
-  test('the card is the same child in both layouts: the page first, the card second', async () => {
+  test('?signin=true, Create chosen after the wait, then the config on, then failing: the create card throughout (round 3)', () => {
+    expect(cardsOf([{ returning: true }, { configSettled: true }, { act: 'create' }, { visitor: true }, { visitor: false }])).toEqual(['signin', 'signin', 'create', 'create', 'create'])
+  })
+  test('on Stats, Create opened and the account being approved: the config failing keeps the card over Stats (round 4)', () => {
+    const r = shell([{ tab: 'stats', visitor: true, configSettled: true }, { act: 'create' }, { creating: true }, { visitor: false }])
+    expect(r.map((x) => x.card)).toEqual([null, 'create', 'create', 'create'])
+    expect(r[3]!.page).toBe('stats')
+  })
+  test('Not now, the flag off, Create chosen, the flag back on: never reopened by itself, never closed by itself (round 4)', () => {
+    expect(cardsOf([{ visitor: true, configSettled: true, returning: true }, { act: null }, { visitor: false }, { act: 'create' }, { visitor: true }])).toEqual(['signin', null, null, 'create', 'create'])
+  })
+  test('the card is the same child on every route and in both layouts: the page first, the card second', async () => {
     const legacy = await app('/positions', 'pending')
     const visitor = await app('/positions', on)
     for (const { html } of [legacy, visitor]) expect(html.indexOf('data-testid="signin"')).toBeGreaterThan(html.lastIndexOf('</main>'))
-  })
-})
-
-describe('review of PR 534, round 3: an open card changes only by the visitor', () => {
-  type Step = Parameters<typeof shellCard>[0]
-  const at = (over: Partial<Step>): Step => ({ cards: true, visitor: false, configSettled: false, tab: 'portfolio', choice: null, opened: 'signin', closed: false, creating: false, shown: null, ...over })
-  const run = (steps: Partial<Step>[]) => {
-    let shown: AuthCard = null
-    return steps.map((s) => {
-      const r = shellCard(at({ ...s, shown }))
-      shown = r.card
-      return r.card
-    })
-  }
-  test('?signin=true, Create chosen after the wait, then the config says on, then fails: the create card throughout', () => {
-    expect(run([{}, { configSettled: true }, { configSettled: true, choice: 'create' }, { configSettled: true, choice: 'create', visitor: true }, { configSettled: true, choice: 'create' }])).toEqual(['signin', 'signin', 'create', 'create', 'create'])
-  })
-  test('a create card on screen with no choice recorded stays when the layout goes back to the cards', () => {
-    expect(run([{ visitor: true, configSettled: true, choice: 'create' }, { visitor: true, configSettled: true }, { configSettled: true }])).toEqual(['create', 'create', 'create'])
   })
 })
