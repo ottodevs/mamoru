@@ -55,6 +55,8 @@ export type RemoteUpsert = 'inserted' | 'unchanged' | 'kept'
  */
 export async function upsertRemoteSleeve(db: Db, base: AccountRow, offer: RemoteOffer, now: Date): Promise<RemoteUpsert> {
   if (base.chain_id !== BASE) throw new Error('upsertRemoteSleeve: needs the Base account row')
+  // otto/mamoru#512: no remote row for an account with a recovery guardian (its remote Safe would have none).
+  if (base.guardian) throw new Error('upsertRemoteSleeve: an account with a recovery guardian has no remote Safe yet')
   const existing = () => db.prepare('SELECT * FROM accounts WHERE user_id = ? AND chain_id = ?').bind(base.user_id, offer.chainId).first<AccountRow>()
   const found = await existing()
   if (found) return reconcile(db, found, offer)

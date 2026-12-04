@@ -27,7 +27,7 @@ Your account address exists before the Safe does (it is counterfactual). Anythin
 - Call `createProxyWithNonce(singleton, initializer, saltNonce)` on `setup.factory`, with `setup.singleton`, `setup.initializer` and `setup.saltNonce` from the kit.
 - Check that the new Safe's address equals `address` in the kit. If it does not, stop: the parameters are wrong.
 
-The initializer sets the owners, threshold 1, the Safe7579 adapter and the Smart Sessions module with no sessions. With a passkey owner, the same setup also configures your passkey on the shared signer through a MultiSend 1.4.1 delegatecall (kit fields `setup.to` and `setup.data`), so the account address commits to your passkey: a different passkey gives a different address.
+The initializer sets the owners, threshold 1, the Safe7579 adapter and the Smart Sessions module with no sessions. With a passkey owner, the same setup also configures your passkey on the shared signer through a MultiSend 1.4.1 delegatecall (kit fields `setup.to` and `setup.data`), so the account address commits to your passkey: a different passkey gives a different address. If the kit has a `guardian` block, the same setup also enables the social recovery module `guardian.module` (through Safe's SafeModuleSetup `0x2dd68b007B46fBe91B9A7c3EDa5A7a1063cB5b47`) and makes your recovery file's address (`guardian.address`) its one guardian. A guardian is not an owner: it cannot sign this transaction. With the recovery file alone, you ask that module for a new owner, wait 7 days (your passkey can cancel during the wait), and then sign as that owner.
 
 If the Safe is already deployed (it is once Mamoru has operated for you), skip this step.
 
