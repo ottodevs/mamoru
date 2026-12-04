@@ -271,28 +271,31 @@ describe('a shadow follows the live state file (boot v3)', () => {
     renameSync(`${liveFile}.tmp`, liveFile)
   }
 
-  test('takes the live state at once, again when the live file changes, and not when nothing changed', () => {
+  test('takes the live state on every tick', () => {
     writeLive({ accounts: { a: { accountKey: 'a', n: 1 } } })
     const store = new StateStore(own)
-    const f = new LiveStateFollower(store, liveFile)
+    const f = new LiveStateFollower(store, liveFile, undefined, () => new Date('2026-12-04T10:00:00Z'))
     expect(f.tick()).toBe(true)
     expect(store.state.accounts.a).toEqual({ accountKey: 'a', n: 1 } as never)
-    expect(f.tick()).toBe(false)
     writeLive({ accounts: { a: { accountKey: 'a', n: 2 }, b: { accountKey: 'b' } } })
     expect(f.tick()).toBe(true)
     expect(Object.keys(store.state.accounts)).toEqual(['a', 'b'])
-    expect(f.stats).toMatchObject({ reloads: 2, failures: 0 })
+    expect(f.stats).toEqual({ reloads: 2, failures: 0, failingNow: 0, lastAt: '2026-12-04T10:00:00.000Z', lastError: null })
   })
 
-  test('its own write is undone on the next tick: it decides on the live state, never on what it proposed itself', () => {
-    writeLive({ accounts: { a: { accountKey: 'a', ops: [] } } })
+  test('what the shadow wrote into its state, saved or not, lasts one tick: a review written back over a newer take is undone', () => {
+    writeLive({ accounts: { a: { accountKey: 'a', ops: ['live-op'] } } })
     const store = new StateStore(own)
     const f = new LiveStateFollower(store, liveFile)
     f.tick()
+    // A review that read the account before the take writes it back after its awaits, without the live op.
+    store.state.accounts.a = { accountKey: 'a', ops: [] } as never
+    expect(f.tick()).toBe(true)
+    expect(store.state.accounts.a).toEqual({ accountKey: 'a', ops: ['live-op'] } as never)
     ;(store.state.accounts.a as unknown as { ops: string[] }).ops.push('refused-by-shadow')
     store.save()
-    expect(f.tick()).toBe(true)
-    expect(store.state.accounts.a).toEqual({ accountKey: 'a', ops: [] } as never)
+    f.tick()
+    expect(store.state.accounts.a).toEqual({ accountKey: 'a', ops: ['live-op'] } as never)
   })
 
   test('bigints come back as bigints', () => {
@@ -302,7 +305,7 @@ describe('a shadow follows the live state file (boot v3)', () => {
     expect((store.state.accounts.a as unknown as { held: bigint }).held).toBe(123n)
   })
 
-  test('a live file it cannot read or parse keeps the state it has, counted', () => {
+  test('a live file it cannot read or parse keeps the state it has; failingNow counts the reads in a row', () => {
     writeLive({ accounts: { a: { accountKey: 'a' } } })
     const store = new StateStore(own)
     const f = new LiveStateFollower(store, liveFile)
@@ -311,24 +314,21 @@ describe('a shadow follows the live state file (boot v3)', () => {
     expect(f.tick()).toBe(false)
     writeFileSync(liveFile, '[]')
     expect(f.tick()).toBe(false)
-    expect(store.state.accounts.a).toBeDefined()
-    expect(f.stats.failures).toBe(2)
     rmSync(liveFile)
     expect(f.tick()).toBe(false)
-    expect(f.stats.failures).toBe(3)
+    expect(store.state.accounts.a).toBeDefined()
+    expect(f.stats).toMatchObject({ failures: 3, failingNow: 3 })
+    writeLive({ accounts: {} })
+    expect(f.tick()).toBe(true)
+    expect(f.stats).toMatchObject({ failures: 3, failingNow: 0 })
   })
 
-  test('it only reads the live dir', () => {
-    writeLive({ accounts: {} })
+  test('it only reads the live file', () => {
     const calls: string[] = []
-    const store = { state: { accounts: {} }, saves: 0 }
-    const f = new LiveStateFollower(store, liveFile, {
-      statSync: (q) => (calls.push(`stat ${q}`), { ino: 1, mtimeMs: 1, size: 1 }),
-      readFileSync: (q) => (calls.push(`read ${q}`), '{"accounts":{}}'),
-    })
+    const f = new LiveStateFollower({ state: { accounts: {} } }, liveFile, (q) => (calls.push(q), '{"accounts":{}}'))
     f.tick()
     f.tick()
-    expect(calls).toEqual([`stat ${liveFile}`, `read ${liveFile}`, `stat ${liveFile}`])
+    expect(calls).toEqual([liveFile, liveFile])
   })
 
   test('the live file is the one the runner names; unset, or the shadow dir itself, refuses the boot', () => {

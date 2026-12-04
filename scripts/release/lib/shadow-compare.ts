@@ -86,6 +86,27 @@ export const PROPOSAL_WINDOW_MS = 90_000
  * account (both sides) are left out this long after it. It was 10 min while the shadow ran on a one-time copy.
  */
 export const AFTER_LIVE_OP_MS = 2 * 60_000
+/**
+ * Monad: whether an op has landed is read by each process's own snapshot loop, every 5 min on phases of its own
+ * (otto/mamoru#343), so the two sides can disagree about it for up to that long.
+ */
+export const AFTER_LIVE_OP_MS_BY_UNIT: Readonly<Record<string, number>> = { 'mamoru-operator': AFTER_LIVE_OP_MS, 'mamoru-operator-monad': 6 * 60_000 }
+
+/** What a shadow said on /metrics about following the live state (apps/mamoru-operator/src/shadow.ts FollowStats). */
+export type FollowReport = { reloads: number; failures: number; failingNow?: number; lastAt: string | null; lastError: string | null }
+
+/**
+ * Why a run cannot say `agree` on how its shadow followed the live state, or null. A shadow of boot v3 takes the live
+ * state every 5 s; one that did not say so, was failing at the end, or last took it long before the end decided on
+ * stale state, as the one-time copy did.
+ */
+export function followGap(follow: FollowReport | null, to: number, followMs = 5_000): string | null {
+  if (!follow) return 'the shadow did not say how it followed the live state'
+  if ((follow.failingNow ?? 0) > 0) return `the shadow could not read the live state at the end (${follow.failingNow} read(s) in a row: ${follow.lastError})`
+  const last = follow.lastAt ? Date.parse(follow.lastAt) : Number.NaN
+  if (!Number.isFinite(last) || to - last > 6 * followMs) return `the shadow last took the live state at ${follow.lastAt ?? 'never'}`
+  return null
+}
 const DIFFS_KEPT = 20
 
 /** The records of a decision log's text; lines that are not a record are counted, never guessed at. */
@@ -140,7 +161,7 @@ function unmatched(mine: DecisionRecord[], theirs: DecisionRecord[]): UnmatchedP
  * reviews, no unmatched proposal. A same-input divergence or too many errors: diverge whatever else is seen. Too few
  * pairs or too little coverage: insufficient.
  */
-export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], o: { from: number; to: number; shadowErrors?: number; afterLiveOpMs?: number }): ShadowComparison {
+export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], o: { from: number; to: number; shadowErrors?: number; afterLiveOpMs?: number; /** followGap(): set, an `agree` is `insufficient`. */ followGap?: string | null }): ShadowComparison {
   const afterOp = o.afterLiveOpMs ?? AFTER_LIVE_OP_MS
   const inWindow = (r: DecisionRecord) => t(r) >= o.from && t(r) <= o.to
   const L0 = live.filter(inWindow)
@@ -235,6 +256,9 @@ export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], 
   } else if (proposalOnlyLive.length || proposalOnlyShadow.length) {
     verdict = 'diverge'
     why = `proposals on one side only: ${proposalOnlyLive.length} live, ${proposalOnlyShadow.length} shadow`
+  } else if (o.followGap) {
+    verdict = 'insufficient'
+    why = o.followGap
   } else {
     verdict = 'agree'
     why = `${sameCount} of ${pairs} pairs decided the same; no same-input divergence; every proposal matched`

@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { parseState, type OperatorState } from './state.ts'
@@ -130,48 +130,58 @@ export function muteAlerts(c: Pick<Console, 'log' | 'error' | 'warn'> = console)
   }
 }
 
-/** How often a shadow looks at the live operator's state file. */
+/** How often a shadow takes the live operator's state file again. */
 export const SHADOW_FOLLOW_MS = 5_000
 
-export type FollowStats = { reloads: number; failures: number; lastAt: string | null; lastError: string | null }
+export type FollowStats = {
+  reloads: number
+  failures: number
+  /** Failed reads since the last good one: above 0 at the end of a run, the shadow was deciding on stale state. */
+  failingNow: number
+  /** The last time the live state was taken (ISO). */
+  lastAt: string | null
+  lastError: string | null
+}
 
 /**
  * otto/mamoru#523, after the first Base run (3 Dec 2026, verdict insufficient): a shadow seeded once from a copy never
  * saw what the live operator did next. The live one harvested at 20:41; the shadow, still on the positions it was
- * copied with, kept proposing what the live one had already done, and its own proposals (refused, never sent) left
- * records the live state never had. So the shadow follows the live state: whenever the live `accounts.json` changes, or
- * the shadow itself wrote its own copy, it takes the live file as its whole state again. It only ever reads the live
- * file (stat and read; the live operator writes it by rename, so a read is never half a file). A read or parse that
- * fails keeps the state it has and tries again on the next tick (counted, shown on /metrics).
+ * copied with, kept proposing on them, and its own proposals (refused, never sent) left records the live state never
+ * had. So the shadow follows the live state: every tick it takes the live `accounts.json` as its whole state again.
+ * Every tick, not only when the file changed: whatever the shadow wrote into its state in between (a review writes its
+ * account back after its awaits, possibly over a state taken mid-review) lasts one tick at most, and each account is
+ * reviewed far less often than that (20 s on Base, 5 min on Monad), so every review starts on the live state.
+ *
+ * What it proves, then: the new build decides as the live one on the live state. What the new build itself would
+ * write into its state (op records, holds) is replaced at once and is not compared.
+ *
+ * It only ever reads the live file (one read; the live operator writes it by rename, so a read is never half a file).
+ * A read or parse that fails keeps the state it has, counted; the runner refuses an `agree` from a shadow that was
+ * failing at the end or did not say how it followed.
  */
 export class LiveStateFollower {
-  readonly stats: FollowStats = { reloads: 0, failures: 0, lastAt: null, lastError: null }
-  private seen: string | null = null
-  private savesSeen = -1
+  readonly stats: FollowStats = { reloads: 0, failures: 0, failingNow: 0, lastAt: null, lastError: null }
 
   constructor(
-    private readonly store: { state: OperatorState; readonly saves: number },
+    private readonly store: { state: OperatorState },
     readonly liveFile: string,
-    private readonly fs: { statSync: (p: string) => { ino: number | bigint; mtimeMs: number; size: number }; readFileSync: (p: string, enc: 'utf8') => string } = { statSync, readFileSync },
+    private readonly read: (p: string) => string = (p) => readFileSync(p, 'utf8'),
     private readonly now: () => Date = () => new Date(),
   ) {}
 
-  /** One look at the live file. True when the state was taken from it again. */
+  /** One take of the live file. True when the state now is the live one. */
   tick(): boolean {
     try {
-      const st = this.fs.statSync(this.liveFile)
-      const sig = `${st.ino}:${st.mtimeMs}:${st.size}`
-      if (sig === this.seen && this.store.saves === this.savesSeen) return false
-      const next = parseState(this.fs.readFileSync(this.liveFile, 'utf8'))
-      if (!next || typeof next !== 'object' || typeof next.accounts !== 'object' || next.accounts === null) throw new Error('no accounts in the live state')
+      const next = parseState(this.read(this.liveFile))
+      if (!next || typeof next !== 'object' || Array.isArray(next) || typeof next.accounts !== 'object' || next.accounts === null) throw new Error('no accounts in the live state')
       this.store.state = next
-      this.seen = sig
-      this.savesSeen = this.store.saves
       this.stats.reloads++
+      this.stats.failingNow = 0
       this.stats.lastAt = this.now().toISOString()
       return true
     } catch (e) {
       this.stats.failures++
+      this.stats.failingNow++
       this.stats.lastError = String(e instanceof Error ? e.message : e).slice(0, 200)
       return false
     }

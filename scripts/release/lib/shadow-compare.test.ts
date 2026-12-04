@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { AFTER_LIVE_OP_MS, AGREE_MIN_PAIRS, compareShadow, parseDecisionLog, shadowErrorsIn, type DecisionRecord } from './shadow-compare.ts'
+import { AFTER_LIVE_OP_MS, AFTER_LIVE_OP_MS_BY_UNIT, AGREE_MIN_PAIRS, compareShadow, followGap, parseDecisionLog, shadowErrorsIn, type DecisionRecord } from './shadow-compare.ts'
 
 const T0 = Date.parse('2026-12-03T10:00:00.000Z')
 const at = (s: number) => new Date(T0 + s * 1000).toISOString()
@@ -188,5 +188,32 @@ describe('review of #482', () => {
     const v = compareShadow(holds(40), offset(holds(40)), { ...window, shadowErrors: 5 })
     expect(v.verdict).toBe('diverge')
     expect(v.why).toContain('5 shadow engine error(s) over 40')
+  })
+})
+
+describe('how the shadow followed the live state (boot v3)', () => {
+  const to = T0 + 3_600_000
+  const ok = { reloads: 700, failures: 0, failingNow: 0, lastAt: new Date(to - 3_000).toISOString(), lastError: null }
+  test('a shadow taking the live state up to the end leaves agree as it is', () => {
+    expect(followGap(ok, to)).toBeNull()
+    expect(followGap({ ...ok, failures: 2 }, to)).toBeNull()
+    const v = compareShadow(holds(AGREE_MIN_PAIRS), offset(holds(AGREE_MIN_PAIRS)), { ...window, followGap: followGap(ok, to) })
+    expect(v.verdict).toBe('agree')
+  })
+  test('not said, failing at the end, or last taken long before the end: insufficient, never agree', () => {
+    for (const gap of [followGap(null, to), followGap({ ...ok, failingNow: 4, lastError: 'EACCES' }, to), followGap({ ...ok, lastAt: new Date(to - 60_000).toISOString() }, to), followGap({ ...ok, lastAt: null }, to)]) {
+      expect(gap).toBeString()
+      const v = compareShadow(holds(AGREE_MIN_PAIRS), offset(holds(AGREE_MIN_PAIRS)), { ...window, followGap: gap })
+      expect(v.verdict).toBe('insufficient')
+      expect(v.why).toBe(gap!)
+    }
+  })
+  test('a divergence is still reported as one whatever the follow', () => {
+    const v = compareShadow(holds(AGREE_MIN_PAIRS), offset(holds(AGREE_MIN_PAIRS)).map((r, i) => (i < 5 ? { ...r, ...enter } : r)), { ...window, followGap: 'x' })
+    expect(v.verdict).toBe('diverge')
+  })
+  test('Monad leaves reviews out longer after a live op than Base', () => {
+    expect(AFTER_LIVE_OP_MS_BY_UNIT['mamoru-operator']).toBe(AFTER_LIVE_OP_MS)
+    expect(AFTER_LIVE_OP_MS_BY_UNIT['mamoru-operator-monad']).toBeGreaterThanOrEqual(5 * 60_000)
   })
 })

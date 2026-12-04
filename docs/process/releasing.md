@@ -183,12 +183,17 @@ of the chain). The runner compares both logs over the window the shadow ran and 
   are listed with both lines. Reviews at the very same block are counted too, as information only.
 - A live and a shadow review with the same `inputHash` and another decision is a divergence on its own, counted over the
   whole window (reviews left out after a live op included): decide is pure.
-- Reviews of an account in the 2 min after the live log shows a proposal that opened an op are left out on both sides
-  and counted apart (`excludedAfterLiveOp`): the live account then has an op in flight and has spent from its hold. The
-  shadow (boot v3) re-reads the live `accounts.json` every 5 s whenever it changed, or whenever the shadow wrote its own
-  copy, so it sees the op within seconds; the 2 min cover the send landing while the two read blocks apart. The verdict
-  keeps `follow` (reloads, failed reads) and a note when the shadow took the live state fewer than twice or could not
-  read it. Before v3 the shadow ran on a one-time copy and the first Base run (3 Dec 2026) came out insufficient on it.
+- The shadow (boot v3) takes the live `accounts.json` as its whole state every 5 s (read only; it refuses to boot when it
+  cannot read it), so it decides on what the live operator has done since the copy. What the new build itself writes
+  into its state lasts one tick and is not compared: the run checks decisions on the live state, not the build's state
+  writes. Other live files (guard reads, pool stats, engine settings) stay on the copy. Before v3 the shadow ran on a
+  one-time copy and the first Base run (3 Dec 2026) came out insufficient on it.
+- Reviews of an account after the live log shows a proposal that opened an op are left out on both sides and counted
+  apart (`excludedAfterLiveOp`): 2 min on Base (the op in flight reaches the shadow within seconds; the 2 min cover the
+  send landing while the two read blocks apart), 6 min on Monad (each side reads whether an op landed from its own 5 min
+  snapshot loop).
+- The verdict keeps `follow` (/metrics `shadowFollow`). A shadow that did not say how it followed, could not read the
+  live state at the end, or last took it more than 30 s before the end cannot say **agree**: insufficient.
 - **agree**: at least 30 pairs covering at least 80 % of the live reviews not left out, at least 97 % of the pairs the
   same, no same-input divergence, shadow engine errors (reviews that threw or failed to observe) at most 10 % of its
   reviews, and every proposal that would have opened an op matched by one of the same kind and pool on the other side

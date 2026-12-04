@@ -352,8 +352,6 @@ export function parseState(text: string): OperatorState {
 export class StateStore {
   readonly file: string
   state: OperatorState
-  /** How many times save() ran: a shadow re-reads the live state after its own writes (shadow.ts LiveStateFollower). */
-  saves = 0
 
   constructor(readonly dir: string) {
     ensureDir(dir)
@@ -366,7 +364,6 @@ export class StateStore {
     writeFileSync(tmp, JSON.stringify(this.state, replacer, 1), { mode: 0o600 })
     chmodSync(tmp, 0o600)
     renameSync(tmp, this.file)
-    this.saves++
   }
 }
 
