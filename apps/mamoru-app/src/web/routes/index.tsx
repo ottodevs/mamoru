@@ -38,30 +38,52 @@ export function AppShell() {
   const [known] = useState(() => knownCredentials().length > 0)
   const had = useRef(false)
   const cards = boarding || (session.isSuccess && !accountKey)
-  // A deep link into the account (/positions, /history) that found no session is a returning owner: the sign-in card, over
-  // the tab the link named (otto/mamoru#520: no redirect to "/?signin=true", so the URL is never lost).
+  // A deep link into the account (/positions, /history) that found no session is a returning owner: the sign-in card.
   const deep = tab === 'positions' || tab === 'history'
-  // otto/mamoru#520: the create card for a new visitor waits for the config (at most CONFIG_WAIT_MS, then the flag is off),
-  // so it does not open only to close when the visitor's page arrives. The sign-in card never waits.
+  // otto/mamoru#520: the config read, or CONFIG_WAIT_MS without an answer (then the flag counts as off).
   const [waited, setWaited] = useState(false)
   useEffect(() => {
     if (!config.isPending) return
     const t = setTimeout(() => setWaited(true), CONFIG_WAIT_MS)
     return () => clearTimeout(t)
   }, [config.isPending])
-  // otto/mamoru#520: the auth card is one state, the same slot on every route and in both layouts. It opens by itself once
-  // (decided, then frozen), and after that only the visitor's own actions change it (open, switch, Not now, signed in).
-  // The config arriving, flipping or failing, and the route, change only the page under it.
-  const decided = useRef<AuthCard | undefined>(undefined)
+  const configSettled = !config.isPending || waited
+  const layout = pageOf({ cards, visitor: visitorOn && !session.isError, tab })
+  // otto/mamoru#520: one auth card, one slot on every route and in both layouts (see cardOf). Flag off it opens exactly as
+  // before: decided once when the cards start (`opened`), none on Stats. Flag on: decided once too (`visitorAuto`, none on
+  // Stats, the sign-in card for a returning owner), else only the visitor's own actions (`choice`) open or change it. A card
+  // on screen when the layout changes (the config arriving, flipping or failing) is kept as the visitor's.
+  const opened = useRef<'signin' | 'create' | null>(null)
+  const auto = useRef<AuthCard | undefined>(undefined)
   const [choice, setChoice] = useState<AuthCard | undefined>(undefined)
-  if (!cards) decided.current = undefined
-  if (cards && decided.current === undefined) decided.current = autoCard({ returning: asked || known || had.current || deep, configSettled: !config.isPending || waited, visitor: visitorOn, tab })
-  // Any auth transition (signed in, session failed, signed out) ends the visitor's choice with the cards: the next time
-  // they start, they start as new.
+  const prev = useRef<{ layout: typeof layout; card: AuthCard }>({ layout, card: null })
+  // A card that was on screen with the visitor's page keeps its way out ("Not now") whatever page is under it now.
+  const closable = useRef(false)
+  const visitorSeen = useRef(false)
+  if (!cards) {
+    opened.current = null
+    auto.current = undefined
+    closable.current = false
+  }
+  const returning = asked || known || had.current || deep
+  if (cards && opened.current === null) opened.current = returning ? 'signin' : 'create'
+  if (cards && auto.current === undefined) auto.current = visitorAutoCard({ returning, tab })
+  const carried = prev.current.layout !== layout ? prev.current.card : null
+  const card = cardOf({ cards, creating: boarding && !!accountKey, choice, carried, layout, tab, configSettled, opened: opened.current, visitorAuto: auto.current ?? null })
+  if (carried !== null && choice === undefined && cards) setChoice(carried)
+  prev.current = { layout, card }
+  if (layout === 'visitor') visitorSeen.current = true
+  if (layout === 'visitor' && card !== null) closable.current = true
+  // Any auth transition (signed in, session failed, signed out) ends the visitor's choice with the cards.
   useEffect(() => {
     if (!cards) setChoice(undefined)
   }, [cards])
-  const card = cardOf({ cards, creating: boarding && !!accountKey, choice, decided: decided.current })
+  // Flag off, as before: every deep link without a session goes to "/?signin=true", the returning-owner card. Only once the
+  // config is read (or CONFIG_WAIT_MS passed) and says off, and never after the visitor's page showed, so a visitor never
+  // loses the tab the link named. The card is already open and stays (same slot).
+  useEffect(() => {
+    if (deep && session.isSuccess && !accountKey && configSettled && !visitorOn && !visitorSeen.current) void navigate({ to: '/', search: { signin: true }, replace: true })
+  }, [deep, session.isSuccess, accountKey, configSettled, visitorOn, navigate])
   // otto/mamoru#201: one dashboard, no chain switch. The owner never picks a chain: each position names its own.
   // The session's account (Base) is the one on screen; the sleeve plumbing (#67) stays for the automatic split.
   const sleeve = (session.data?.sleeves ?? []).find((s) => s.accountKey === accountKey)
@@ -88,9 +110,8 @@ export function AppShell() {
     setChoice(null)
     if (asked) void navigate({ to: TAB_PATH[tab], replace: true })
   }
-  const layout = pageOf({ cards, visitor: visitorOn && !session.isError, tab })
   // The page changes with the layout and the route; the card is always the second child, on every route and in both
-  // layouts, so neither ever unmounts it. Every card can be closed ("Not now"), whatever the page under it.
+  // layouts, so neither ever unmounts it. "Not now" only for a card opened with the visitor's page (flag off: as before).
   const page =
     layout === 'visitor' ? (
       <VisitorView inert={card !== null} tab={tab} example={example} onExample={() => setExample(true)} onExit={() => setExample(false)} onOpen={() => openCard('create')} onSignIn={() => openCard('signin')} />
@@ -101,8 +122,8 @@ export function AppShell() {
       <main className="page">
         <title>Mamoru</title>
         <TopNav />
-        {/* otto/mamoru#520: a card closed while the visitor's page showed, then the flag went off: the two ways back. */}
-        {cards && card === null && decided.current !== undefined && !session.isError ? (
+        {/* otto/mamoru#520: a card closed with "Not now" (flag on), then the flag went off: the two ways back. Never flag off alone. */}
+        {cards && card === null && choice === null && !session.isError ? (
           <section className="df-pointer" data-testid="cards-closed">
             <p>{visitorCopy.portfolio}</p>
             <span className="ex-note-acts">
@@ -129,9 +150,9 @@ export function AppShell() {
     <>
       {page}
       {card === 'signin' ? (
-        <SignIn key="signin" onDone={signedIn} onCreate={() => openCard('create')} onClose={close} />
+        <SignIn key="signin" onDone={signedIn} onCreate={() => openCard('create')} onClose={closable.current ? close : undefined} />
       ) : card === 'create' ? (
-        <Onboarding key="create" onSignIn={() => openCard('signin')} onClose={close} />
+        <Onboarding key="create" onSignIn={() => openCard('signin')} onClose={closable.current ? close : undefined} />
       ) : null}
     </>
   )
@@ -143,26 +164,41 @@ export const CONFIG_WAIT_MS = 1500
 export type AuthCard = 'signin' | 'create' | null
 
 /**
- * otto/mamoru#520: the card that opens by itself, decided once when the signed-out shell starts and then frozen. A returning
- * Stats: nothing, for anyone. Elsewhere a returning owner (?signin=true, a known passkey, a session that ended here, a deep
- * link): the sign-in card at once, in either layout. A new visitor: once the config is read or CONFIG_WAIT_MS passed, the create card when the
- * flag is off and none when it is on. `undefined`: not decided yet (asked again next render).
+ * otto/mamoru#520, flag on: the card that opens by itself, decided once when the signed-out shell starts and then frozen.
+ * Stats (public): none, for anyone, and frozen so that moving to another tab never opens one by itself. Elsewhere, a
+ * returning owner (?signin=true, a known passkey, a session that ended here, a deep link): the sign-in card; a new visitor:
+ * none (OPEN ACCOUNT and SIGN IN open them).
  */
-export function autoCard(i: { returning: boolean; configSettled: boolean; visitor: boolean; tab: Tab }): AuthCard | undefined {
-  // Stats is public: nothing opens there by itself, for anyone, and that decision is frozen like any other, so moving to
-  // another tab later never opens a card by itself either.
+export function visitorAutoCard(i: { returning: boolean; tab: Tab }): AuthCard {
   if (i.tab === 'stats') return null
-  if (i.returning) return 'signin'
-  if (!i.configSettled) return undefined
-  return i.visitor ? null : 'create'
+  return i.returning ? 'signin' : null
 }
 
-/** The card on screen: none without the signed-out shell (signed in, session failed); the account being approved keeps its card; else the visitor's last choice; else the one opened by itself. */
-export function cardOf(i: { cards: boolean; creating: boolean; choice: AuthCard | undefined; decided: AuthCard | undefined }): AuthCard {
+/**
+ * The card on screen. None outside the signed-out shell; the account being approved keeps its card; then the visitor's own
+ * choice; then a card carried over a layout switch (kept as theirs). Flag on: the frozen visitorAutoCard. Flag off (or the
+ * config not read), exactly as before #520: none on Stats, else the card decided when the cards started (`opened`); a new
+ * visitor's create card only once the config is read or CONFIG_WAIT_MS passed, so it does not flash before the visitor's page.
+ */
+export function cardOf(i: {
+  cards: boolean
+  creating: boolean
+  choice: AuthCard | undefined
+  carried: AuthCard
+  layout: 'visitor' | 'stats' | 'cards'
+  tab: Tab
+  configSettled: boolean
+  opened: 'signin' | 'create' | null
+  visitorAuto: AuthCard
+}): AuthCard {
   if (!i.cards) return null
   if (i.creating) return 'create'
   if (i.choice !== undefined) return i.choice
-  return i.decided ?? null
+  if (i.carried !== null) return i.carried
+  if (i.layout === 'visitor') return i.visitorAuto
+  if (i.tab === 'stats') return null
+  if (i.opened === 'signin') return 'signin'
+  return i.configSettled ? 'create' : null
 }
 
 /** The page under the card: the route and the flag decide it, never the card. */
