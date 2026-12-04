@@ -4,6 +4,7 @@ import {
   encodeFunctionData,
   encodePacked,
   numberToHex,
+  parseAbi,
   pad,
   size,
   zeroAddress,
@@ -36,7 +37,15 @@ export type SafeSetup = {
   saltNonce: bigint
   /** Required when SafeWebAuthnSharedSigner is an owner: configured inside Safe.setup, so the address commits to it. */
   webauthn?: WebAuthnSigner
+  /**
+   * otto/mamoru#512: a guardian of a recovery module (Candide SocialRecoveryModule) set inside Safe.setup: the setup enables
+   * `module` and calls `addGuardianWithThreshold(guardian, 1)` on it, both from the Safe. The address commits to it, so
+   * every deployment of this Safe, on any chain and by anyone, holds the guardian from its first block.
+   */
+  guardian?: { module: Address; guardian: Address }
 }
+
+const guardianAbi = parseAbi(['function addGuardianWithThreshold(address _guardian, uint256 _threshold)'])
 
 /**
  * The delegatecall Safe.setup makes. The launchpad's addSafe7579 enables
@@ -58,11 +67,20 @@ export function setupDelegate(setup: SafeSetup, registry: Registry = baseRegistr
       args: [safe7579, setup.validators, [], [], [], [address('RhinestoneAttester', registry)], 1],
     }),
   }
-  if (!setup.webauthn) return launch
-  const cfg = configureSharedSigner(setup.webauthn.x, setup.webauthn.y, setup.webauthn.verifiers, registry)
-  const packed = concat(
-    [launch, cfg].map((c) => encodePacked(['uint8', 'address', 'uint256', 'uint256', 'bytes'], [OPERATION_DELEGATECALL, c.to, 0n, BigInt(size(c.data)), c.data])),
-  )
+  if (!setup.webauthn && !setup.guardian) return launch
+  const entries: { to: Address; data: Hex; operation: number }[] = [{ ...launch, operation: OPERATION_DELEGATECALL }]
+  if (setup.webauthn) entries.push({ ...configureSharedSigner(setup.webauthn.x, setup.webauthn.y, setup.webauthn.verifiers, registry), operation: OPERATION_DELEGATECALL })
+  if (setup.guardian) {
+    // Plain calls from the Safe (MultiSend runs in its context): enableModule is a self-call, then the module keeps the
+    // guardian under msg.sender = the Safe. The Safe's own address is not known inside its initializer (it derives from
+    // it): MultiSend 1.4.1 sends an entry whose `to` is zero to address(this). The module refuses a guardian that is an
+    // owner, and so does the setup.
+    const { module, guardian } = setup.guardian
+    if (setup.owners.some((o) => o.toLowerCase() === guardian.toLowerCase())) throw new Error('the guardian cannot be an owner')
+    entries.push({ to: zeroAddress, data: encodeFunctionData({ abi: safeAbi, functionName: 'enableModule', args: [module] }), operation: OPERATION_CALL })
+    entries.push({ to: module, data: encodeFunctionData({ abi: guardianAbi, functionName: 'addGuardianWithThreshold', args: [guardian, 1n] }), operation: OPERATION_CALL })
+  }
+  const packed = concat(entries.map((c) => encodePacked(['uint8', 'address', 'uint256', 'uint256', 'bytes'], [c.operation, c.to, 0n, BigInt(size(c.data)), c.data])))
   // MultiSend 1.4.1 has the same multiSend(bytes) signature as MultiSendCallOnly, but allows delegatecall entries.
   return { to: address('MultiSend_141', registry), data: encodeFunctionData({ abi: multiSendCallOnlyAbi, functionName: 'multiSend', args: [packed] }) }
 }

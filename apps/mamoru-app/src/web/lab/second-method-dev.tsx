@@ -19,14 +19,18 @@ const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
 const PASSKEY = { x: '0x984225585d2285c138033d6140e3cef8b91859704e53c313f8b636ba4f967649', y: '0x9734144f46fd19a767a545287c4396b97b69dd38faaea8981adc1a4fed9b401e' } as const
 const SALT = 0x495n
 
-/** The Worker's derivation (api/onboarding/account.ts): owners [passkey signer, backup?], threshold 1. */
-function derive(backup?: Address) {
-  const owners = backup ? [SIGNER, backup] : [SIGNER]
-  return { owners, address: counterfactualAddress(accountSetup(owners, SALT, webAuthnSigner(hexToBigInt(PASSKEY.x), hexToBigInt(PASSKEY.y)))) }
+/**
+ * The Worker's derivation (api/onboarding/account.ts), threshold 1: a wallet is a second owner [passkey signer, wallet];
+ * a recovery file (otto/mamoru#512) is the guardian of the 7-day recovery module set in the setup, owners [passkey signer].
+ */
+function derive(backup?: Address, kind: BackupProof['kind'] = 'wallet') {
+  const guardian = backup && kind === 'recovery-file' ? backup : undefined
+  const owners = backup && !guardian ? [SIGNER, backup] : [SIGNER]
+  return { owners, guardian, address: counterfactualAddress(accountSetup(owners, SALT, webAuthnSigner(hexToBigInt(PASSKEY.x), hexToBigInt(PASSKEY.y)), baseRegistry, [], guardian)) }
 }
 
 type Status = { kind: 'idle' } | { kind: 'busy'; what: string } | { kind: 'error'; message: string }
-type Created = { owners: Address[]; address: Address; kind: BackupProof['kind'] | null }
+type Created = { owners: Address[]; guardian?: Address | undefined; address: Address; kind: BackupProof['kind'] | null }
 
 export function SecondMethodDevPage() {
   const [required, setRequired] = useState(true)
@@ -41,12 +45,12 @@ export function SecondMethodDevPage() {
   const fail = (e: unknown) => setStatus({ kind: 'error', message: e instanceof RecoveryFileError ? `${e.code}: ${e.message}` : e instanceof Error ? e.message : String(e) })
 
   /** What POST /second-method/challenge answers for this backup: the text names the Safe the backup will own. */
-  const challengeFor = (backup: Address): Challenge => ({ account: derive(backup).address, nonce: crypto.randomUUID().replace(/-/g, ''), issuedAt: new Date().toISOString() })
+  const challengeFor = (backup: Address, kind: BackupProof['kind']): Challenge => ({ account: derive(backup, kind).address, nonce: crypto.randomUUID().replace(/-/g, ''), issuedAt: new Date().toISOString() })
 
   /** What POST /second-method checks before the account exists. */
   async function finish(proof: BackupProof, c: Challenge) {
     const ok = await verifyBackupProof(proof, { account: c.account, nonce: c.nonce, issuedAt: c.issuedAt })
-    const d = derive(ok.address)
+    const d = derive(ok.address, ok.kind)
     if (proof.message !== backupOwnerChallenge({ account: d.address, backup: ok.address, nonce: c.nonce, issuedAt: c.issuedAt })) throw new Error('the text does not name this Safe')
     setCreated({ ...d, kind: ok.kind })
     setStatus({ kind: 'idle' })
@@ -67,7 +71,7 @@ export function SecondMethodDevPage() {
     if (!file) return
     setStatus({ kind: 'busy', what: 'Opening the file to sign' })
     try {
-      const c = challengeFor(file.address)
+      const c = challengeFor(file.address, 'recovery-file')
       await finish(await recoveryFileProof(file.keystore, again, c), c)
       setAgain('')
     } catch (e) {
@@ -80,13 +84,13 @@ export function SecondMethodDevPage() {
     try {
       if (throwaway || !eth) {
         const key = privateKeyToAccount(generatePrivateKey())
-        const c = challengeFor(key.address)
+        const c = challengeFor(key.address, 'wallet')
         const message = backupOwnerChallenge({ account: c.account, backup: key.address, nonce: c.nonce, issuedAt: c.issuedAt })
         return await finish({ kind: 'wallet', address: key.address, message, signature: await key.signMessage({ message }) }, c)
       }
       const [first] = await eth.request({ method: 'eth_requestAccounts' })
       if (!first) throw new Error('The wallet shared no address.')
-      const c = challengeFor(first as Address)
+      const c = challengeFor(first as Address, 'wallet')
       await finish(await walletProof(eth, c), c)
     } catch (e) {
       fail(e)
@@ -175,7 +179,7 @@ export function SecondMethodDevPage() {
         <section className="mt-6" aria-label="Account">
           <h2 className="text-[1.1rem] font-normal">3. Account created</h2>
           <pre className="mt-2 whitespace-pre-wrap break-all text-[0.75rem]" data-testid="account">
-            {JSON.stringify({ address: created.address, owners: created.owners, threshold: 1, second: created.kind ?? 'none (one owner)' }, null, 2)}
+            {JSON.stringify({ address: created.address, owners: created.owners, guardian: created.guardian ?? null, threshold: 1, second: created.kind ?? 'none (one owner)' }, null, 2)}
           </pre>
           <button type="button" className="act mt-3" onClick={reset}>
             Start again

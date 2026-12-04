@@ -81,7 +81,7 @@ export function buildDashboard(input: DashboardInput, now: Date): DashboardPaylo
   const chainId = account.chain_id
   const miss = <T>(src: Provenance['source'], unit?: string) => notObserved<T>(src, chainId, now, unit)
 
-  const rebuilt = counterfactualAddress(accountSetup(ownersOf(account), BigInt(account.salt_nonce), passkeySigner(account.passkey_x, account.passkey_y)))
+  const rebuilt = counterfactualAddress(accountSetup(ownersOf(account), BigInt(account.salt_nonce), passkeySigner(account.passkey_x, account.passkey_y), undefined, [], account.guardian ?? undefined))
   const addressMatches = rebuilt.toLowerCase() === account.address.toLowerCase()
   const address: Figure<Hex0x> = {
     value: account.address,

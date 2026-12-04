@@ -77,17 +77,28 @@ export type OwnerPending = { pending: true; expiresAt: string }
 // otto/mamoru#495: the second method of a new account, after a 202 OwnerPending (session required).
 // GET  /api/onboarding/second-method -> OwnerPending | 404
 // POST /api/onboarding/second-method/challenge  body: { address, kind } -> SecondMethodChallenge: `message` is the exact
-//   text the backup signs (personal_sign); it names the Safe the account will have, whose owners are [passkey, backup].
-// POST /api/onboarding/second-method  body: SecondMethodRequest -> 201 OwnerResponse (owners [passkey signer, backup])
+//   text the backup signs (personal_sign); it names the Safe the account will have. A wallet becomes a second owner
+//   [passkey, wallet]; a recovery file (otto/mamoru#512) is the guardian of the 7-day recovery module set in the setup,
+//   owners [passkey]. `passkeyChallenge` is what the registered passkey must assert (navigator.credentials.get) to bind
+//   that second method to itself: it commits to the account, the kind, the address and the nonce, so a session cookie
+//   alone can never choose the second method.
+// POST /api/onboarding/second-method  body: SecondMethodRequest -> 201 OwnerResponse
 //   | 400 ONB_SECOND_METHOD_REFUSED | 404 | 410 ONB_SECOND_METHOD_EXPIRED
 export type SecondMethodKind = 'recovery-file' | 'wallet'
-export type SecondMethodChallenge = { token: string; account: Hex0x; nonce: string; issuedAt: string; expiresAt: string; message: string }
-export type SecondMethodRequest = { token: string; proof: { kind: SecondMethodKind; address: Hex0x; message: string; signature: Hex0x } }
+export type SecondMethodChallenge = { token: string; account: Hex0x; nonce: string; issuedAt: string; expiresAt: string; message: string; passkeyChallenge: string }
+export type SecondMethodRequest = {
+  token: string
+  proof: { kind: SecondMethodKind; address: Hex0x; message: string; signature: Hex0x }
+  /** The registered passkey's assertion over `passkeyChallenge` (base64url fields, as navigator.credentials.get returns them). */
+  passkey: { authenticatorData: string; clientDataJSON: string; signature: string }
+}
 export type OwnerResponse = {
   accountKey: string
   chainId: number
   address: Hex0x          // counterfactual Safe on Base
   owners: Hex0x[]
+  /** otto/mamoru#512: the recovery file's address, guardian of the 7-day recovery module, when the account has one. */
+  guardian?: Hex0x
   deployed: false
 }
 
@@ -671,6 +682,8 @@ export type AccountContext = {
    * the address from it; creating the Safe is the owner's whole authorization.
    */
   oneAuth?: { sessionKey: Hex0x; capUsdc: string }
+  /** otto/mamoru#512: the recovery file's address, set as guardian of the 7-day recovery module inside the Safe's setup. */
+  guardian?: Hex0x
 }
 
 /**
