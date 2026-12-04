@@ -1,0 +1,50 @@
+[
+  {
+    "name": "leg-stable-pool",
+    "policy": "conservador-live-v2",
+    "overrides": {
+      "buckets": [
+        {
+          "id": "stables",
+          "preference": 10000,
+          "pools": [
+            "pool:USDC/USDT/100"
+          ]
+        },
+        {
+          "id": "btc-usdc",
+          "preference": 0,
+          "pools": [
+            "pool:USDC/cbBTC/500"
+          ]
+        },
+        {
+          "id": "risk",
+          "preference": 0,
+          "pools": [
+            "pool:WETH/USDC/3000"
+          ]
+        }
+      ]
+    },
+    "engine": {
+      "depth": {
+        "impactBps": 30,
+        "shareBps": 500,
+        "stablesImpactBps": 5
+      },
+      "capUsdc": 10000,
+      "rerange": {
+        "mode": "lazy",
+        "edgeBufferTicks": 100,
+        "edgeBufferBps": 2500,
+        "minDwellSeconds": 1800,
+        "maxWaitSeconds": 21600,
+        "horizonSeconds": 86400,
+        "lvrWeightBps": 10000,
+        "costTest": "off",
+        "maxPerWeek": 2
+      }
+    }
+  }
+]
