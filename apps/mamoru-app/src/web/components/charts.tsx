@@ -2,6 +2,7 @@
 // a smooth area line, day bars/dots/line on a band axis, and a donut. Each measures its own width, so it redraws on
 // resize, and shows a tooltip with the value and the day on hover or tap.
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import '../info-tip.css'
 
 export const EMERALD = '#2f5d50'
 /** Distribution colours in fixed order; labels carry identity, colour only separates. */

@@ -9,7 +9,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import type { VsIdleView } from '../api/client.ts'
 import { setAmountsHidden, useAmountsHidden } from '../lib/mask.ts'
-import { InfoPopover } from './ui.tsx'
+import { InfoTip } from './info-tip.tsx'
 import { Fig, MaskText, TweenPct, TweenUsd } from './motion.tsx'
 import { dayLabel, EMERALD } from './charts.tsx'
 import { PERIOD_DAYS, PERIODS, periodView, type Period, type PeriodView } from '../lib/period.ts'
@@ -276,7 +276,7 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
           ) : null}
         </div>
         <div className="tr-aprs">
-          <Apr pct={apr30} what={topRowCopy.apr30.toUpperCase()} testid="vs-idle-apr" info={<InfoPopover label={`About "APR · ${topRowCopy.apr30}"`}>{topRowCopy.aprTip}</InfoPopover>} />
+          <Apr pct={apr30} what={topRowCopy.apr30.toUpperCase()} testid="vs-idle-apr" info={<InfoTip label={`About "APR · ${topRowCopy.apr30}"`}>{topRowCopy.aprTip}</InfoTip>} />
           <Apr pct={apr24} what={topRowCopy.apr24.toUpperCase()} testid="vs-idle-apr24" />
         </div>
       </div>
