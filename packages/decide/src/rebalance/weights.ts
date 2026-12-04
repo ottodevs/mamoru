@@ -18,6 +18,7 @@ const SCALE = 1_000_000
  *   cushion = value - floorBps of max(peak, value).
  * - stagedExit: times (3 - thirds out) / 3, the thirds the engine reports in `guard.stages`.
  * - volatileExposureBps (#552): times that share of 10000, on top of the others; 0 leaves every pool bucket at 0.
+ *   "Volatile" is what it is for the rules above: every bucket with a pool whose id is not `stables`.
  */
 /**
  * A scale on the grid of `step`: the grid level nearest the current weight among those inside [lo, hi], or the level
@@ -33,8 +34,19 @@ export function levelOf(lo: number, hi: number, cur: number, step: number): numb
   return inside.length > 0 ? inside.reduce(near(cur)) : levels.reduce(near((lo + hi) / 2))
 }
 
+/**
+ * otto/mamoru#552: the share of the volatile weight in force, or null for none set. `withEngineSettings` only ever puts
+ * a whole number from 0 to 9999 on the policy; anything else (a policy built some other way) is no setting at all, so a
+ * value that makes no sense never sells.
+ */
+function exposureOf(policy: PolicyVersion): number | null {
+  const x = policy.volatileExposureBps
+  return typeof x === 'number' && Number.isInteger(x) && x >= 0 && x < 10_000 ? x : null
+}
+
 export function weightTargets(obs: Observation, policy: PolicyVersion): PolicyVersion['buckets'] | null {
-  if (!policy.volTarget && !policy.cppi && !policy.stagedExit && policy.volatileExposureBps === undefined) return null
+  const exposure = exposureOf(policy)
+  if (!policy.volTarget && !policy.cppi && !policy.stagedExit && exposure === null) return null
   if (!policy.buckets.some((b) => b.id === 'stables')) return null
   let cppiScale = SCALE
   const values = bucketValues(obs, policy, new Set(policy.buckets.flatMap((b) => b.pools)))
@@ -73,8 +85,9 @@ export function weightTargets(obs: Observation, policy: PolicyVersion): PolicyVe
     }
     // Staged exits (#101 round 3): a third of the preference per step in force, on top of the other rules.
     const out3 = policy.stagedExit ? Math.max(0, Math.min(3, obs.guard?.stages?.[b.id] ?? 0)) : 0
-    const exposure = Math.max(0, Math.min(10_000, policy.volatileExposureBps ?? 10_000))
-    const preference = Math.floor((b.preference * Math.min(scale, SCALE) * (3 - out3) * exposure) / (SCALE * 3 * 10_000))
+    const ruled = Math.floor((b.preference * Math.min(scale, SCALE) * (3 - out3)) / (SCALE * 3))
+    // Only when set: without it the preference is the one the Lab rules gave, to the unit.
+    const preference = exposure === null ? ruled : Math.floor((ruled * exposure) / 10_000)
     freed += b.preference - preference
     return { ...b, preference }
   })

@@ -402,6 +402,8 @@ describe('exposure (otto/mamoru#552)', () => {
     expect(withEngineSettings(conservadorLiveV2, withX({ volatileBps: 0 })).volatileExposureBps).toBe(0)
     expect(withEngineSettings(conservadorLiveV2, withX({ volatileBps: 10_000 })).volatileExposureBps).toBeUndefined()
     expect(withEngineSettings(conservadorLiveV2, DEFAULT_ENGINE_SETTINGS).volatileExposureBps).toBeUndefined()
+    // A damaged share never reaches the engine: the version is refused whole, so the operator keeps the one it had.
+    expect(() => parseEngineSettings(withX({ volatileBps: '0' }))).toThrow('exposure.volatileBps must be a whole number from 0 to 10000')
     // Whatever the settings came from: never a sale from a value the validator would refuse.
     for (const bad of [-1, 10_001, 0.5, '0', null]) expect(volatileExposureOf(withX({ volatileBps: bad }))).toBe(10_000)
     expect(volatileExposureOf(withX(null))).toBe(10_000)

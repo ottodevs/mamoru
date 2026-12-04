@@ -478,9 +478,10 @@ export function withEngineSettings(p: PolicyVersion, s: EngineSettings): PolicyV
 }
 
 /**
- * otto/mamoru#552: the volatile weight in force under these settings, in basis points of the policy's own. Clamped here
- * whatever the settings came from (D1, last-known-good, the local file): anything that is not a whole number within
- * the bounds is the whole weight, so a damaged value never sells anything.
+ * otto/mamoru#552: the volatile weight in force under these settings, in basis points of the policy's own. A second
+ * line behind `parseEngineSettings`, which refuses a version whose share is not a whole number within the bounds (the
+ * operator then keeps the last version it accepted, a brake included). Should a value get past it all the same, it
+ * reads as the whole weight: of the two ways to be wrong, that one sells nothing.
  */
 export function volatileExposureOf(s: EngineSettings): number {
   const v = (s.exposure as { volatileBps?: unknown } | undefined)?.volatileBps
