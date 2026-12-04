@@ -1,4 +1,4 @@
-import { OPS_FLAGS, type OpsFlagName } from '@mamoru/policy'
+import { allFlagsOff, OPS_FLAGS, SCOPABLE_FLAGS, type OpsFlagName } from '@mamoru/policy'
 import type { Db } from './env.ts'
 
 /**
@@ -11,8 +11,8 @@ type FlagRow = { flag: string; enabled: number; accounts?: string | null }
 
 const missingTable = (e: unknown) => /no such (table|column)/i.test(e instanceof Error ? e.message : String(e))
 
-/** otto/mamoru#217: the flags that honor an account scope. Every other flag ignores the `accounts` column. */
-export const SCOPABLE_FLAGS: readonly OpsFlagName[] = ['multichain_v6', 'multichain_v6_new', 'one_auth_v4', 'vaults_v7', 'base_v8', 'stables_lp_exit', 'yield_fee', 'second_method_required', 'engine_history_lean', 'deposit_first_empty', 'user_report', 'kitchen_sink', 'stopped_in_signature_band', 'signin_env_hint', 'review_event_driven', 'guardian_recovery', 'settings_menu', 'visitor_example']
+/** otto/mamoru#217: the flags that honor an account scope (`scopable` in packages/policy/src/ops-flags.ts). Every other flag ignores the `accounts` column. */
+export { SCOPABLE_FLAGS }
 
 /** Column value meaning "everyone", explicit. NULL means "carry the previous row's scope" (see effectiveScope). */
 export const SCOPE_EVERYONE = '*'
@@ -27,7 +27,7 @@ export type OpsFlagState = {
   scopedFlags: Partial<Record<OpsFlagName, FlagScope>>
 }
 
-const allOff = (): OpsFlagState => ({ flags: Object.fromEntries(Object.keys(OPS_FLAGS).map((f) => [f, false])) as Record<OpsFlagName, boolean>, scopedFlags: {} })
+const allOff = (): OpsFlagState => ({ flags: allFlagsOff(), scopedFlags: {} })
 
 /**
  * Every known flag, defaulted off; missing table (migration 0012 not applied yet) answers the same as no rows.

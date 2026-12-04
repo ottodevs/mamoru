@@ -5,8 +5,18 @@
  * MAMORU_YIELD_LEDGER, app Worker YIELD_LEDGER): flipping a flag no longer needs a redeploy or an operator restart.
  * Names here are shared between the app and the operator; add a flag by adding one entry.
  */
+type OpsFlagDef = {
+  label: string
+  description: string
+  /** Required, no default: honors an account/environment scope in the `accounts` column (true) or is global only (false). */
+  scopable: boolean
+  /** App flags carried on the session: the SessionView field set when the flag is on for the account. */
+  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu'
+}
+
 export const OPS_FLAGS = {
   yield_ledger: {
+    scopable: false,
     label: 'Yield ledger',
     description: 'The app Worker cron pulls the operator snapshot into D1, and the operator runs the yield-ledger entry baseline (otto/mamoru#129).',
   },
@@ -20,6 +30,7 @@ export const OPS_FLAGS = {
    * environment instead, for exactly that timing reason (see its own doc comment).
    */
   onchain_action_policy_v4: {
+    scopable: false,
     label: 'On-chain action policy (v4)',
     description: 'Offers running v2/v3 accounts the renewal that moves them to conservadorLiveV4 (otto/mamoru#151, T7). The deployed MamoruActionPolicy and MamoruGasPolicy addresses are operator settings, never hardcoded.',
   },
@@ -30,6 +41,7 @@ export const OPS_FLAGS = {
    * precedence over `onchain_action_policy_v4` for v2/v3 accounts. Accounts already on v5 keep their renewals whatever it says.
    */
   onchain_action_policy_v5: {
+    scopable: false,
     label: 'On-chain action policy (v5, MamoruActionPolicyV2)',
     description: 'Offers running v2/v3/v4 accounts the renewal that moves them to conservadorLiveV5 on MamoruActionPolicyV2 (otto/mamoru#151, #171). The V2 address is an operator setting, never hardcoded.',
   },
@@ -39,6 +51,7 @@ export const OPS_FLAGS = {
    * D1 and its flags), never on any other host (apps/mamoru-app/src/api/sleeves.ts). Not scopable: on means every owner.
    */
   monad_sleeves: {
+    scopable: false,
     label: 'Monad sleeves',
     description: 'Owners on app.mamoru.lol and beta.mamoru.lol can have a Monad (143) sleeve, deposit USDC there and see its WMON/USDC positions (otto/mamoru#67). On means every owner, prod and beta.',
   },
@@ -50,6 +63,7 @@ export const OPS_FLAGS = {
    * while `monad_sleeves` is on, so turn both on together.
    */
   multichain_v6: {
+    scopable: true,
     label: 'Multichain (v6: Base + Monad growth)',
     description: 'Offers running Base accounts the renewal that moves them to conservadorLiveV6: growth 15 % on the owner\'s Monad sleeve, bridge-out behind MamoruPauseGate (otto/mamoru#214). The renewal provisions the owner\'s Monad Safe; turn on monad_sleeves with it so the app shows it. Scopable to accounts.',
   },
@@ -60,6 +74,7 @@ export const OPS_FLAGS = {
    * approval fits its gas (#259), the two-chain e2e reaches the Monad LP (#272) and the return leg exists (#278).
    */
   multichain_v6_new: {
+    scopable: true,
     label: 'Multichain for new accounts (v6 on Start)',
     description: 'A Start activates the account directly on conservadorLiveV6 (Base + its own Safe on Monad, growth 15 %) instead of the default policy (otto/mamoru#231). Scope it to test accounts until #259, #272 and #278 are done.',
   },
@@ -74,6 +89,7 @@ export const OPS_FLAGS = {
    * until per-account non-exportable session keys (spec 009 KEY-01) are done.
    */
   one_auth_v4: {
+    scopable: true,
     label: 'One authorization (V4)',
     description: 'Offers accounts in scope the move to MamoruActionPolicyV4 (spec 010 A1, otto/mamoru#293): the owner signs once and has no more renewals; pools and vaults are fixed in code and in the immutable T8 contracts, with no registry and no admin. Inert until the four V4 contracts are pinned. Scope it to a list of accounts until KEY-01 (per-account session keys) is done.',
   },
@@ -84,6 +100,7 @@ export const OPS_FLAGS = {
    * over `multichain_v6` for an account in both scopes. Not in any default offer.
    */
   vaults_v7: {
+    scopable: true,
     label: 'Stable in lending vaults (v7)',
     description: 'Offers running Base accounts the renewal that moves them to conservadorLiveV7: Stable 50 % in Morpho gtUSDCp / Aave waBasUSDC on MamoruActionPolicyV3, USDC/USDT exit only (otto/mamoru#210). Scopable to accounts.',
   },
@@ -93,6 +110,7 @@ export const OPS_FLAGS = {
    * moves it there, ahead of everything else (for a Monad account, step 0 of leaving Monad). Scopable to accounts.
    */
   base_v8: {
+    scopable: true,
     label: 'Base only, no Monad (v8)',
     description: 'Starts on conservadorLiveV8 and offers every v2-v7 account the move to it: v7 without the Monad bucket, 15 % USDC/cbBTC, no bridge to Monad (otto/mamoru#428). Scopable to accounts.',
   },
@@ -102,6 +120,7 @@ export const OPS_FLAGS = {
    * automatic and an opt-in migration: until then it is opt-in, per account.
    */
   stables_lp_exit: {
+    scopable: true,
     label: 'v7: wind down USDC/USDT (opt-in)',
     description: 'For v7 accounts in scope, the engine exits the old USDC/USDT positions in full and the USDC goes to the lending vaults; out of scope they stay as they are (otto/mamoru#210). Scopable to accounts.',
   },
@@ -111,6 +130,7 @@ export const OPS_FLAGS = {
    * but the account). Scopable to accounts.
    */
   yield_fee: {
+    scopable: true,
     label: 'Yield fee (10 % at withdrawal)',
     description: 'Withdrawals of accounts in scope pay Mamoru 10 % of the yield collected since 5 Nov 2026, to the relayer, shown in the approval (otto/mamoru#371). Scopable to accounts.',
   },
@@ -121,6 +141,7 @@ export const OPS_FLAGS = {
    * for app.mamoru.lol, `*` for both. Existing accounts are not affected. Keep it off until the onboarding screen ships.
    */
   second_method_required: {
+    scopable: true,
     label: 'Second method required at sign-up',
     description: 'New accounts must add a recovery file or their own wallet before they get a deposit address; the Safe is created with both owners (otto/mamoru#495). Scope by environment: beta, prod or * (both). Turn on only once the onboarding screen is live.',
   },
@@ -130,6 +151,7 @@ export const OPS_FLAGS = {
    * it has no position to read. Same events and decisions; far fewer log and block reads when positions change.
    */
   engine_history_lean: {
+    scopable: true,
     label: 'Engine: lean position-history reads (Base)',
     description: 'For Base accounts in scope, the engine reads a new position\'s history from its mint block and keeps its history cursor current while idle; same decisions, fewer RPC reads (otto/mamoru#461). Scopable to accounts.',
   },
@@ -139,6 +161,8 @@ export const OPS_FLAGS = {
    * (key or Safe address), so it can be reviewed on beta accounts first. Funds in flight never show it.
    */
   deposit_first_empty: {
+    scopable: true,
+    sessionField: 'depositFirst',
     label: 'Deposit-first screen for empty accounts',
     description: 'A signed-in account with no money (never funded or fully withdrawn, nothing in flight) opens Portfolio on the Add capital card instead of a dashboard of zeros; Positions and History point to it (otto/mamoru#521). Scopable to accounts.',
   },
@@ -148,6 +172,8 @@ export const OPS_FLAGS = {
    * Safe address); off, the report route answers 404.
    */
   user_report: {
+    scopable: true,
+    sessionField: 'userReport',
     label: 'Account report (PDF)',
     description: 'REPORT next to Add capital in Portfolio: pick a period (7 days, 30 days, since start, custom) and download a one-page PDF of the account (otto/mamoru#475, #476). Scopable to accounts.',
   },
@@ -157,6 +183,8 @@ export const OPS_FLAGS = {
    * address); off, the route answers as an unknown page and its code is never fetched.
    */
   kitchen_sink: {
+    scopable: true,
+    sessionField: 'kitchenSink',
     label: 'Component catalogue (/kitchen)',
     description: 'Opens /kitchen for the covered accounts: every component, variant and state of the app on one page, with fixture data only (otto/mamoru#544). Scopable to accounts.',
   },
@@ -166,6 +194,8 @@ export const OPS_FLAGS = {
    * the frame. Same text, same restart. Scopable to accounts (key or Safe address).
    */
   stopped_in_signature_band: {
+    scopable: true,
+    sessionField: 'stoppedInBand',
     label: 'Stopped account in the signature band',
     description: 'A stopped account (Stop sent, or permissions removed outside the app) shows "Mamoru is stopped" in the NEEDS YOUR SIGNATURE band with its restart, on every tab, instead of a note next to the restart (otto/mamoru#516). Scopable to accounts.',
   },
@@ -176,6 +206,7 @@ export const OPS_FLAGS = {
    * (the sign-in card has no account yet): `prod`, `beta` or `*` (both).
    */
   signin_env_hint: {
+    scopable: true,
     label: 'Sign-in: tell production from beta',
     description: 'Production sign-in links to beta; beta passkeys are named "Mamoru beta 0x…"; the top bar shows the account and its environment (otto/mamoru#531). Scope by environment: beta, prod or * (both).',
   },
@@ -185,6 +216,8 @@ export const OPS_FLAGS = {
    * Version. Off, the nav keeps LOG OUT exactly as before. Scopable to accounts (key or Safe address).
    */
   settings_menu: {
+    scopable: true,
+    sessionField: 'settingsMenu',
     label: 'Settings menu (Log out, Lock, Language, Theme, Version)',
     description: 'The nav shows SETTINGS in place of LOG OUT: Log out, Lock with passkey unlock, Language, Theme and Version in one card (otto/mamoru#545). Scopable to accounts.',
   },
@@ -196,6 +229,7 @@ export const OPS_FLAGS = {
    * Without the chain tail watching the Safe, every review is full, as before. Scopable to accounts.
    */
   review_event_driven: {
+    scopable: true,
     label: 'Engine: event-driven reviews',
     description: 'For accounts in scope, the engine reads only its pools\' current tick each period (one shared Multicall3) and runs the full review only after a chain-tail event naming the Safe, a tick out of band, an open operation, or 1 h; never acts without a full observation (otto/mamoru#502). Needs the chain tail. Scopable to accounts.',
   },
@@ -206,6 +240,7 @@ export const OPS_FLAGS = {
    * Scopable to accounts (key or Safe address). The operator finalizes only recoveries it relayed.
    */
   guardian_recovery: {
+    scopable: true,
     label: 'Recovery with the recovery file (7-day guardian) — DO NOT ENABLE yet',
     description: 'Accounts in scope can start a recovery with their recovery file: a new passkey becomes the owner after 7 days unless the current passkey cancels (otto/mamoru#497). Not to be turned on until the checklist on otto/mamoru#497 is closed: owner actions signed by the recovered passkey, the lost passkey and its sessions revoked on finalize, and the pending-recovery alert with its cancel in the app. Scopable to accounts.',
   },
@@ -216,9 +251,28 @@ export const OPS_FLAGS = {
    * `prod`, `beta` or `*` (both). Off, the signed-out app is what it was.
    */
   visitor_example: {
+    scopable: true,
     label: 'Visitor: four tabs and the example account on request',
     description: 'Without an account: the four tabs, SIGN IN and OPEN ACCOUNT, and "See an example account" (10,000 USDC at Mamoru\'s real rates) behind a fixed notice, only when asked (otto/mamoru#520). Scope by environment: beta, prod or * (both).',
   },
-} as const
+} as const satisfies Record<string, OpsFlagDef>
 
 export type OpsFlagName = keyof typeof OPS_FLAGS
+
+/**
+ * Flags that honor an account (or environment) scope in the `accounts` column; every other flag ignores it. Derived from
+ * each definition's `scopable`, so a new flag decides it once, in its entry above. A flag left out would turn global as
+ * soon as any row enabled it.
+ */
+export const SCOPABLE_FLAGS: readonly OpsFlagName[] = (Object.keys(OPS_FLAGS) as OpsFlagName[]).filter((f) => OPS_FLAGS[f].scopable)
+
+/** Session fields (SessionView) the app carries for account-scoped app flags: flag name -> field. Derived from `sessionField`. */
+export const SESSION_FLAG_FIELDS = Object.fromEntries(
+  (Object.keys(OPS_FLAGS) as OpsFlagName[]).flatMap((f) => {
+    const d: OpsFlagDef = OPS_FLAGS[f]
+    return d.sessionField ? [[f, d.sessionField]] : []
+  }),
+) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu'>
+
+/** Every flag off: the value of `readOpsFlags` / the engine settings `flags` with no rows. For defaults and tests. */
+export const allFlagsOff = (): Record<OpsFlagName, boolean> => Object.fromEntries(Object.keys(OPS_FLAGS).map((f) => [f, false])) as Record<OpsFlagName, boolean>

@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import { PRODUCTION_BANNER, LIVE_BANNER, type AppConfig, type Hex0x, type SessionView } from '@mamoru/domain'
+import { SESSION_FLAG_FIELDS, type OpsFlagName } from '@mamoru/policy'
 import type { AppEnv } from './context.ts'
 import type { Db } from './env.ts'
 import { ConfigError, liveFunds, readSettings } from './env.ts'
@@ -53,8 +54,9 @@ export const LIVE_CAP_USDC = '100000000'
 
 /** otto/mamoru#521, #475, #516, #545: the account-scoped /ops flags the session carries, from one read; the account is the Base one. */
 async function sessionFlags(db: Db, account: { account_key: string; address: string }): Promise<Pick<SessionView, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu'>> {
-  const f = await accountFlagsFor(db, ['deposit_first_empty', 'user_report', 'kitchen_sink', 'stopped_in_signature_band', 'settings_menu'], { accountKey: account.account_key, address: account.address })
-  return { ...(f.deposit_first_empty ? { depositFirst: true } : {}), ...(f.user_report ? { userReport: true } : {}), ...(f.kitchen_sink ? { kitchenSink: true } : {}), ...(f.stopped_in_signature_band ? { stoppedInBand: true } : {}), ...(f.settings_menu ? { settingsMenu: true } : {}) }
+  const names = Object.keys(SESSION_FLAG_FIELDS) as OpsFlagName[]
+  const f = await accountFlagsFor(db, names, { accountKey: account.account_key, address: account.address })
+  return Object.fromEntries(names.filter((n) => f[n]).map((n) => [SESSION_FLAG_FIELDS[n], true]))
 }
 
 export function createApp(options: AppOptions = {}) {
