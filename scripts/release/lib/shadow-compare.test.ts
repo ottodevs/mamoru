@@ -247,9 +247,10 @@ describe('reviews every 15 min on phases minutes apart (Base shadow of 4 Dec 202
   test('pairOneToOne: the most pairs, then the least distance, never one review twice', () => {
     const l = [rec(1, 480, { reviewMs: Q }), rec(2, 1380, { reviewMs: Q }), rec(3, 2280, { reviewMs: Q })]
     const s = [rec(4, 0), rec(5, 900), rec(6, 1800)]
-    expect(pairOneToOne(l, s).map(([a, b]) => [a.block, b.block])).toEqual([['1', '4'], ['2', '5'], ['3', '6']])
-    expect(pairOneToOne([rec(1, 100), rec(2, 110)], [rec(3, 105)]).length).toBe(1)
-    expect(pairOneToOne([rec(1, 100)], [rec(3, 100 + 31)])).toEqual([])
+    const reach = (r: DecisionRecord) => Math.max(30_000, r.reviewMs ?? 0)
+    expect(pairOneToOne(l, s, reach).map(([a, b]) => [a.block, b.block])).toEqual([['1', '4'], ['2', '5'], ['3', '6']])
+    expect(pairOneToOne([rec(1, 100), rec(2, 110)], [rec(3, 105)], () => 30_000).length).toBe(1)
+    expect(pairOneToOne([rec(1, 100)], [rec(3, 100 + 31)], () => 30_000)).toEqual([])
   })
   test('the same proposal one review apart on each side matches; two review periods apart does not', () => {
     const harvest = { kind: 'harvest', reason: 'DECIDE_HARVEST', code: 'DECIDE_HARVEST', proposal: 'harvest|pool:USDC/cbBTC/500' }
@@ -260,5 +261,19 @@ describe('reviews every 15 min on phases minutes apart (Base shadow of 4 Dec 202
     expect(v.proposalOnlyShadow).toEqual([])
     const far = compareShadow([rec(1, 0, { ...harvest, reviewMs: Q })], [rec(2, 2 * 900 + 60, { ...harvest, reviewMs: Q })], window)
     expect(far.proposalOnlyLive.length).toBe(1)
+  })
+  test('the window comes from the live log only, capped: a shadow logging a huge period widens nothing', () => {
+    const harvest = { kind: 'harvest', reason: 'DECIDE_HARVEST', code: 'DECIDE_HARVEST', proposal: 'harvest|pool:USDC/cbBTC/500' }
+    const v = compareShadow([rec(1, 0, { ...harvest, reviewMs: 20_000 })], [rec(2, 600, { ...harvest, reviewMs: 900_000_000 })], window)
+    expect(v.proposalOnlyLive.length).toBe(1)
+    expect(v.proposalOnlyShadow.length).toBe(1)
+    const capped = compareShadow([rec(1, 0, { ...harvest, reviewMs: 900_000_000 })], [rec(2, 3600, { ...harvest })], window)
+    expect(capped.proposalOnlyLive.length).toBe(1)
+  })
+  test('one to one: one live proposal never stands in for two shadow proposals', () => {
+    const harvest = { kind: 'harvest', reason: 'DECIDE_HARVEST', code: 'DECIDE_HARVEST', proposal: 'harvest|pool:USDC/cbBTC/500' }
+    const v = compareShadow([rec(1, 7 * 60, { ...harvest, reviewMs: Q })], [rec(2, 0, { ...harvest, reviewMs: Q }), rec(3, 15 * 60, { ...harvest, reviewMs: Q })], window)
+    expect(v.proposalOnlyShadow.length).toBe(1)
+    expect(v.verdict).not.toBe('agree')
   })
 })
