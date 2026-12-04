@@ -11,7 +11,7 @@
 // - the Safe has code (an undeployed Safe emits nothing when ETH reaches it);
 // - the tail has read past the read's block, gap-free for all three selections, and is running, moving and witnessed
 //   (ChainTail.watching);
-// - the tail keeps up with the chain: its cursor is no more than FUNDING_TAIL_LAG_MS of chain time behind where the
+// - the tail keeps up with the chain: its cursor is no more than FUNDING_TAIL_BEHIND_MS of chain time behind where the
 //   chain is now, counted from the read's block and time;
 // - nothing the tail told of the Safe is newer than the read's block (a provider behind the tail);
 // - the read was taken FUNDING_REORG_SETTLE_MS or more after the tail last reported a reorg (a provider still on the
@@ -24,7 +24,7 @@ import type { RpcLog, Selection } from './hypersync.ts'
 /** How old funding's Safe read may be while the tail watches the Safe. */
 export const FUNDING_TAIL_MS = 5 * 60_000
 /** Chain time the tail may be behind the chain for a read to be kept that long. */
-export const FUNDING_TAIL_LAG_MS = 45_000
+export const FUNDING_TAIL_BEHIND_MS = 45_000
 /** After a reorg, reads taken within this are not kept long. */
 export const FUNDING_REORG_SETTLE_MS = 30_000
 /** Safes watched at most: three selections each, so the tail's other selections (the proxy's requests) keep room. */
@@ -105,7 +105,7 @@ export class FundingTailWatch {
     const last = this.lastAt.get(s)
     if (last !== undefined && last > r.block) return false
     const cursor = this.tail.reached()
-    const behind = Math.max(0, this.now() - r.at - FUNDING_TAIL_LAG_MS)
+    const behind = Math.max(0, this.now() - r.at - FUNDING_TAIL_BEHIND_MS)
     if (cursor === null || cursor < r.block + (behind > 0 ? secondsToBlocks(this.chainId, Math.floor(behind / 1000)) : 0n)) return false
     return safeSelections(s, this.tokens).every((sel) => this.tail.watching(sel, r.block))
   }
