@@ -19,7 +19,8 @@ export function Sheet({ open, onClose, kicker, title, children }: { open: boolea
   const ref = useRef<HTMLDialogElement>(null)
   const titleRef = useRef<HTMLHeadingElement>(null)
   const titleId = useId()
-  useScrollLock(open)
+  // otto/mamoru#546: navigating away (browser Back) closes it, so no hold outlives a visible drawer.
+  useScrollLock(open, onClose)
   useEffect(() => {
     const d = ref.current
     if (!d) return

@@ -1,4 +1,5 @@
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect, type RouterHistory } from '@tanstack/react-router'
+import { releaseScrollLocks } from './lib/scroll-lock.ts'
 import { AddMoneyPage } from './routes/add-money.tsx'
 import { HelpPage, HowItWorksPage, SendFeedbackPage } from './routes/footer-pages.tsx'
 import { AppShell } from './routes/index.tsx'
@@ -58,7 +59,13 @@ export function buildRouter(history?: RouterHistory) {
     createRoute({ getParentRoute: () => rootRoute, path: '/onboarding', beforeLoad: home }),
     createRoute({ getParentRoute: () => rootRoute, path: '/dashboard', beforeLoad: home }),
   ])
-  return createRouter({ routeTree, defaultPreload: false, scrollRestoration: true, ...(history ? { history } : {}) })
+  const router = createRouter({ routeTree, defaultPreload: false, scrollRestoration: true, ...(history ? { history } : {}) })
+  // otto/mamoru#546: before the router records the page's scroll (onBeforeLoad, right after this), an open drawer or
+  // dialog lets go of the page, so the real offset is recorded and the tab left behind closes its overlays.
+  router.subscribe('onBeforeNavigate', (e) => {
+    if (e.pathChanged) releaseScrollLocks()
+  })
+  return router
 }
 
 declare module '@tanstack/react-router' {
