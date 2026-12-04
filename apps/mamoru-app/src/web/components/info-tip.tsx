@@ -6,7 +6,8 @@ import '../info-tip.css'
  * otto/mamoru#548: the one (i) of the app. A small circled-i button that shows a short read-only note.
  *
  * - Mouse: opens on hover, closes on leave. Tap or click: toggles and stays open. Keyboard: opens on focus,
- *   Enter/Space toggles, Escape or leaving the button closes. A tap or click outside closes it.
+ *   Enter/Space toggles, Escape or leaving the button closes; arrows and Page keys scroll a capped note. A tap or
+ *   click outside closes it.
  * - The visible panel is drawn on `document.body` (or the open `<dialog>` it sits in) with fixed coordinates,
  *   so no card, overflow or stacking context can clip it. It sits under the icon, flips above when there is
  *   no room below, and stays 12 px inside both screen edges; it follows the icon on scroll and resize.
@@ -118,7 +119,7 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
   const hoverOut = (e: ReactPointerEvent) => {
     if (e.pointerType !== 'mouse' || openedBy.current !== 'hover') return
     cancelLeave()
-    leaveTimer.current = setTimeout(() => setOpen(false), 120)
+    leaveTimer.current = setTimeout(close, 120)
   }
 
   return (
@@ -135,6 +136,15 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
         onPointerLeave={hoverOut}
         onFocus={(e) => {
           if (!quietFocus.current && e.currentTarget.matches(':focus-visible')) show('focus')
+        }}
+        onKeyDown={(e) => {
+          // A note capped on a short or zoomed screen scrolls from the button: arrows and Page keys, focus stays put.
+          const body = panelRef.current?.firstElementChild as HTMLElement | undefined
+          if (!open || !body || body.scrollHeight <= body.clientHeight) return
+          const step = { ArrowDown: 40, ArrowUp: -40, PageDown: body.clientHeight - 20, PageUp: 20 - body.clientHeight }[e.key]
+          if (step === undefined) return
+          e.preventDefault()
+          body.scrollBy({ top: step })
         }}
         onBlur={() => {
           if (!inPanel.current) close()
