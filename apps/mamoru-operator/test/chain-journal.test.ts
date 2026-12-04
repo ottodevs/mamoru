@@ -193,14 +193,13 @@ describe('the tail on a journal', () => {
       await t2.tick()
     }
     expect(t2.stats().resumed).toBe(1)
-    // Not asked for two hours, the selection had expired: asked again, the gap since is filled from the archive (no
-    // read below it), and what the archive filled is compared, never served: `on` serves what the tail read itself.
+    // Not asked for two hours, the selection had expired: asked again, what it covered before is not served across the
+    // gap (`on` serves what the tail read itself without a gap), and `on` reads nothing from the archive.
     t2.learn(history(7), 1_001n)
     expect(t2.answer(history(7), 1_001n, BigInt(t2.stats().cursor!))).toBe('filter')
     await run(c, t2, clock2, 3)
     expect(t2.answer(history(7), 1_001n, BigInt(t2.stats().cursor!))).toBe('filter')
-    expect(t2.stats().journal!.archive.filled).toBeGreaterThan(0)
-    expect(s2.archives.every((a) => a.from > 1_003n)).toBe(true)
+    expect(s2.archives).toHaveLength(0)
     const live = BigInt(t2.stats().cursor!) - 5n
     expect(Array.isArray(t2.answer(history(7), live, BigInt(t2.stats().cursor!)))).toBe(true)
     db2.close()
@@ -211,6 +210,9 @@ describe('the tail on a journal', () => {
     const { tail: t3 } = tailOver(c, db3, { mode: 'shadow', now: clock3 })
     clock3.t += 20_000
     await t3.tick()
+    t3.learn(history(7), 1_001n)
+    // Shadow fills the gaps from the archive, then compares.
+    await run(c, t3, clock3, 3)
     t3.learn(history(7), 1_001n)
     expect(t3.answer(history(7), 1_001n, BigInt(t3.stats().cursor!))).toBe('before')
     t3.compareJournal(history(7), 1_001n, BigInt(t3.stats().cursor!), [c.log(c.entries[0]!)], 'engine')
@@ -223,14 +225,15 @@ describe('the tail on a journal', () => {
     c.collect(200n, 7)
     c.collect(4_000n, 7)
     const db = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
-    const { tail, clock, src } = tailOver(c, db)
+    const { tail, clock, src } = tailOver(c, db, { mode: 'shadow' })
     await tail.tick()
     tail.learn(history(7), 100n)
-    await run(c, tail, clock, 1)
-    expect(tail.answer(history(7), 100n, BigInt(tail.stats().cursor!))).toBe('filter')
-    await run(c, tail, clock, 2)
-    // Filled and kept, compared in shadow, never served in `on` (only what the tail read itself is).
-    expect(tail.answer(history(7), 100n, BigInt(tail.stats().cursor!))).toBe('filter')
+    await run(c, tail, clock, 3)
+    // Filled and kept (shadow only), compared, never served (only what the tail read itself is).
+    expect(tail.answer(history(7), 100n, BigInt(tail.stats().cursor!))).toBe('before')
+    const cursor = BigInt(tail.stats().cursor!)
+    tail.compareJournal(history(7), 100n, cursor, c.entries.map((e) => c.log(e)), 'engine')
+    expect(tail.stats().journal!.compare).toEqual({ match: 1, mismatch: 0 })
     expect(db.logsIn([NPM], 100n, 5_000n).map((l) => BigInt(l.blockNumber))).toEqual([200n, 4_000n])
     expect(src.archives.length).toBeGreaterThan(0)
     for (const a of src.archives) expect(a.to <= c.head - 10n).toBe(true)
@@ -244,7 +247,7 @@ describe('the tail on a journal', () => {
     c.collect(300n, 7)
     const db = ChainJournal.open(path, 8453)
     const src = source(c, { archivePage: 1_000n })
-    const { tail, clock } = tailOver(c, db, { src })
+    const { tail, clock } = tailOver(c, db, { src, mode: 'shadow' })
     await tail.tick()
     tail.learn({ address: [NPM], topics: [[COLLECT], [id(7)]] }, 100n)
     await run(c, tail, clock, 3)
@@ -255,7 +258,7 @@ describe('the tail on a journal', () => {
 
     const db2 = ChainJournal.open(path, 8453)
     const src2 = source(c, { archivePage: 1_000n })
-    const { tail: t2, clock: k2 } = tailOver(c, db2, { src: src2, now: { t: clock.t + 60_000 } })
+    const { tail: t2, clock: k2 } = tailOver(c, db2, { src: src2, mode: 'shadow', now: { t: clock.t + 60_000 } })
     await run(c, t2, k2, 2)
     expect(src2.archives[0]!.from).toBe(reached + 1n)
     db2.close()
@@ -266,7 +269,7 @@ describe('the tail on a journal', () => {
     c.collect(200n, 7)
     c.collect(300n, 8)
     const db = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
-    const { tail, clock, src } = tailOver(c, db)
+    const { tail, clock, src } = tailOver(c, db, { mode: 'shadow' })
     await tail.tick()
     tail.learn(history(7), 100n)
     await run(c, tail, clock, 3)
@@ -462,5 +465,29 @@ describe('review round 4', () => {
     await run(c, t3, k3, 1)
     expect(db3.selections().some((r) => r.archFrom !== null || r.since !== null)).toBe(true)
     db3.close()
+  })
+})
+
+describe('final gate round', () => {
+  test('a long stop over a reorg at the cursor empties the journal instead of keeping orphans', async () => {
+    const path = join(tmp(), 'j.sqlite')
+    const c = chain(1_000n)
+    const db = ChainJournal.open(path, 8453)
+    const { tail, clock } = tailOver(c, db)
+    await tail.tick()
+    tail.learn(history(7), 1_001n)
+    c.collect(1_004n, 7)
+    await run(c, tail, clock, 3)
+    tail.stop()
+    db.close()
+    const saved = c.head
+    c.reorg(saved - 20n, 'b')
+    c.head += 1_000n
+    const db2 = ChainJournal.open(path, 8453)
+    const { tail: t2 } = tailOver(c, db2, { now: { t: clock.t + 60_000 } })
+    await t2.tick()
+    expect(BigInt(t2.stats().cursor!)).toBe(c.head)
+    expect(db2.logsIn([NPM], 0n, 5_000n)).toHaveLength(0)
+    db2.close()
   })
 })
