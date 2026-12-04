@@ -280,9 +280,12 @@ describe('backup owner relay, Worker side (#507)', () => {
     // not mined yet: the home still holds the passkey alone, nothing recorded
     w.chain.owners = [SIGNER]
     expect(await w.reconcile(o.accountKey)).toBeNull()
-    // an owner the proven backup's add does not give: nothing recorded
+    // an owner the proven backup's add does not give, or no answer: the build check refuses (never builds on a guess)
     w.chain.owners = [getAddress(`0x${'99'.repeat(20)}`), SIGNER]
-    expect(await w.reconcile(o.accountKey)).toBeNull()
+    await expect(w.reconcile(o.accountKey)).rejects.toThrow('owner set unsettled')
+    w.chain.owners = null
+    await expect(w.reconcile(o.accountKey)).rejects.toThrow('owner set unsettled')
+    expect(w.recorded(o.accountKey)).toBeNull()
     // the add mined: recorded from the Worker's own read, then served without a read
     w.chain.owners = [backupKey.address, SIGNER]
     expect(await w.reconcile(o.accountKey)).toEqual([backupKey.address, SIGNER])
@@ -290,6 +293,39 @@ describe('backup owner relay, Worker side (#507)', () => {
     const asked = w.chain.asked
     expect(await w.reconcile(o.accountKey)).toEqual([backupKey.address, SIGNER])
     expect(w.chain.asked).toBe(asked)
+  })
+
+  test('#498: an unrecorded backup add that landed is recorded before the next backup is prepared; while the home cannot say, nothing is prepared', async () => {
+    const w = world()
+    const o = await w.owner()
+    expect((await o.post('/prepare', await proofBody(await challenge(o)))).status).toBe(200)
+    w.onSubmit(() => ({ status: 503, body: { error: 'x', code: 'BACKUP_PENDING' } }))
+    expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(503)
+    // B1 landed later; nobody recorded it. A prepare for B2 while the home cannot be read: refused, B1 stays named
+    w.chain.owners = null
+    const seen = w.seen.length
+    const refused = await o.post('/prepare', await proofBody(await challenge(o, strangerKey.address), strangerKey))
+    expect(refused.status).toBe(503)
+    expect(((await refused.json()) as { code: string }).code).toBe('BACKUP_OWNERS_UNSETTLED')
+    expect(w.seen.length).toBe(seen)
+    expect((w.h.db.raw.query('SELECT backup FROM account_owner_sets WHERE account_key = ?').get(o.accountKey) as { backup: string }).backup).toBe(backupKey.address)
+    // the home answers [B1, P]: B1 recorded first, then B2 named, and its add recorded on top
+    w.chain.owners = [backupKey.address, SIGNER]
+    expect((await o.post('/prepare', await proofBody(await challenge(o, strangerKey.address), strangerKey))).status).toBe(200)
+    expect(w.recorded(o.accountKey)).toEqual([backupKey.address, SIGNER])
+    const after = [strangerKey.address, backupKey.address, SIGNER]
+    w.chain.owners = after
+    w.onSubmit((safe) => ({ status: 200, body: { state: 'done', chainId: 8453, safe, backup: strangerKey.address, owners: after } }))
+    expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(200)
+    expect(w.recorded(o.accountKey)).toEqual(after)
+  })
+
+  test("#498: a prepare that does not check out (the operator's answer is not the add) does not name the backup", async () => {
+    const w = world((safe) => ({ error: 'busy', code: 'BACKUP_PENDING', safe }))
+    const o = await w.owner()
+    const res = await o.post('/prepare', await proofBody(await challenge(o)))
+    expect(res.status).not.toBe(200)
+    expect(w.h.db.raw.query('SELECT backup FROM account_owner_sets WHERE account_key = ?').get(o.accountKey)).toBeNull()
   })
 
   test('#498: a second backup is recorded on top of the first recorded set, in Safe order', async () => {

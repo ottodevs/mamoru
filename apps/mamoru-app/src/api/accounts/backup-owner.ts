@@ -10,7 +10,7 @@ import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
 import { fundingRpcUrls } from './chain-funding.ts'
 import type { ChainFetch } from './other-chains.ts'
-import { ownerSetRow, readSafeOwners } from './owner-set.ts'
+import { ownerSetRow, readSafeOwners, settleOwnerSet } from './owner-set.ts'
 import type { AccountRow } from './store.ts'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
@@ -27,7 +27,8 @@ import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operato
 //    otto/mamoru#498 (P1-4): only the set the signed add gives (the backup first, then the last recorded set, else the
 //    owners the Safe was created with) and only once the Worker's own read of the home Safe shows exactly that set. An
 //    operator that reports any other set is refused. A read that disagrees or does not answer records nothing here; the
-//    next sibling build check reads the home again and records it then (owner-set.ts reconciledOwnerSet).
+//    next sibling build check, or the next backup's prepare, reads the home again and records it then; either refuses
+//    while the home cannot say (owner-set.ts settleOwnerSet).
 //
 // Base home accounts only. The operator's gate decides which: a V4 account's Monad remote then moves to the new owner set
 // (#508); an account with a design-C Safe on another network or a sibling already set up on Ethereum is refused, since
@@ -192,13 +193,13 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       return apiError(c, 400, why, 'BACKUP_PROOF_REFUSED')
     }
     const at = new Date(now).toISOString()
-    await db
-      .prepare(
-        `INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(account_key) DO UPDATE SET backup = excluded.backup, backup_kind = excluded.backup_kind, verified_at = excluded.verified_at, updated_at = excluded.updated_at`,
-      )
-      .bind(row.account_key, backup, ch.kind, at, at)
-      .run()
+    // otto/mamoru#498: the row names one backup; a proven backup whose add is not recorded yet is settled against the home
+    // first, or this one would replace it and an add of it that did land could never be recorded.
+    const settled = await settleOwnerSet(c.env, chainFetch, row, at)
+    if (settled.state === 'unsettled') {
+      console.error(`backup-owner prepare for ${row.account_key} held: ${settled.why}`)
+      return apiError(c, 503, 'Mamoru could not confirm the owners of your account just now. Nothing was prepared. Try again in a minute.', 'BACKUP_OWNERS_UNSETTLED')
+    }
     const forwarded = JSON.stringify({ backup, proof: { kind: proof.kind, address: backup, message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at })
     const r = await operatorPost(c, row, 'backup-owner/prepare', forwarded)
     if (r instanceof Response) return r
@@ -214,6 +215,14 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         console.error(`backup-owner prepare refused for ${row.account_key}: ${why}`)
         return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
       }
+      // Named only once there is an add of it to sign (a refused prepare leaves the last proven backup in place).
+      await db
+        .prepare(
+          `INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(account_key) DO UPDATE SET backup = excluded.backup, backup_kind = excluded.backup_kind, verified_at = excluded.verified_at, updated_at = excluded.updated_at`,
+        )
+        .bind(row.account_key, backup, ch.kind, at, at)
+        .run()
     }
     return pass(r)
   })

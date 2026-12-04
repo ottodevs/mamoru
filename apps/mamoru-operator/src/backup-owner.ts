@@ -71,12 +71,20 @@ export type BackupOwnerDone = { state: 'done'; chainId: number; safe: Address; b
  * onSigned), so a restart keeps it. While it is there the account's owner-set lock stays taken (Operator.ownerSetLock):
  * no sibling setup or remote registration can read the owners the add is about to change. Cleared only by a read of the
  * chain at one block that shows the add ran (the backup is an owner), or that it never can: the Safe's nonce moved past
- * it, or the relayer's nonce was used by a transaction that did not add it.
+ * it. A relayer transaction that was mined without the add (reverted, replaced) does not clear it: the signed add is
+ * valid from any sender until the Safe's nonce moves, and its calldata may be public, so the operator sends `exec` again
+ * (tickBackupInFlight, at most BACKUP_MAX_RESENDS times) and keeps the lock meanwhile.
  */
-export type BackupInFlight = { safe: Address; backup: Address; safeTxHash: Hex; safeNonce: string; hash: Hex; relayerNonce: number; at: string }
+export type BackupInFlight = { safe: Address; backup: Address; safeTxHash: Hex; safeNonce: string; hash: Hex; relayerNonce: number; at: string; exec: Hex; resends?: number }
 
-/** What the chain says of an add in flight. */
-export type InFlightOutcome = { kind: 'landed'; owners: Address[] } | { kind: 'dropped'; why: string } | { kind: 'pending'; why: string }
+/** Sends of an add in flight after the first, before it is only alerted (the lock stays). */
+export const BACKUP_MAX_RESENDS = 3
+
+/**
+ * What the chain says of an add in flight. `resend`: the relayer's transaction was mined without the add and the Safe's
+ * nonce has not moved: the add can still run, by anyone, and is sent again.
+ */
+export type InFlightOutcome = { kind: 'landed'; owners: Address[] } | { kind: 'dropped'; why: string } | { kind: 'pending'; why: string; resend?: true }
 
 /** Where the relay keeps the add in flight of each account (the operator's state file). `set` throws when it cannot persist. */
 export type InFlightStore = {
@@ -128,6 +136,8 @@ function parseOwners(raw: unknown): Address[] | null {
  */
 export class BackupOwnerRelay {
   private readonly prepared = new Map<string, Prepared>()
+  /** The last settled outcome per account (by its add's hash), for a submit whose record the tick settled first. */
+  private readonly settled = new Map<string, { safeTxHash: Hex; out: InFlightOutcome }>()
   private readonly now: () => number
 
   constructor(private readonly deps: BackupRelayDeps) {
@@ -209,7 +219,7 @@ export class BackupOwnerRelay {
       sent = await this.deps.send({ to: account.safe, data: exec }, (hash, nonce) => {
         // Persisted before the transaction leaves: from here on it may land, and the owner-set lock stays taken until the
         // chain says whether it did (#498 P1-3).
-        this.deps.inFlight.set(account.accountKey, { safe: account.safe, backup: held.backup, safeTxHash: held.safeTxHash, safeNonce: held.tx.nonce.toString(), hash, relayerNonce: nonce, at: new Date(this.now()).toISOString() })
+        this.deps.inFlight.set(account.accountKey, { safe: account.safe, backup: held.backup, safeTxHash: held.safeTxHash, safeNonce: held.tx.nonce.toString(), hash, relayerNonce: nonce, at: new Date(this.now()).toISOString(), exec })
         signed = true
       })
     } catch (e) {
@@ -218,7 +228,8 @@ export class BackupOwnerRelay {
     }
     // Never signed: nothing left the relayer, nothing can land.
     if (!signed) refuse(502, 'BACKUP_SEND_FAILED', 'adding your backup did not go through; nothing changed, try again')
-    const out = (await this.resolveInFlight(account.accountKey, sent?.receipt.blockNumber)) ?? { kind: 'pending' as const, why: 'no record' }
+    // Null: the minute tick settled it meanwhile; its outcome is kept for this hash.
+    const out = (await this.resolveInFlight(account.accountKey, sent?.receipt.blockNumber)) ?? this.lastSettled(account.accountKey, held.safeTxHash) ?? { kind: 'pending' as const, why: 'no record' }
     if (out.kind === 'dropped') refuse(502, 'BACKUP_SEND_FAILED', 'adding your backup did not go through; nothing changed, try again')
     if (out.kind === 'pending') {
       console.error(`[backup-owner] ${account.accountKey.slice(0, 8)} add ${held.safeTxHash} sent, not confirmed yet (${out.why}): owner changes held until it is`)
@@ -240,10 +251,41 @@ export class BackupOwnerRelay {
     if (!rec) return null
     const out = await this.readInFlight(rec, minBlock)
     if (out.kind !== 'pending') {
+      this.settled.set(accountKey, { safeTxHash: rec.safeTxHash, out })
       this.deps.inFlight.clear(accountKey)
       if (out.kind === 'dropped') console.error(`[backup-owner] ${accountKey.slice(0, 8)} add ${rec.safeTxHash} (tx ${rec.hash}) did not run: ${out.why}`)
     }
     return out
+  }
+
+  /**
+   * The tick's step: settles the account's add in flight and, when its relayer transaction was mined without it (the
+   * Safe's nonce unmoved), sends the same signed `exec` again after a simulation, at most BACKUP_MAX_RESENDS times. `exhausted`:
+   * no more sends; the record and the lock stay for a person to look at.
+   */
+  async settleInFlight(accountKey: string): Promise<InFlightOutcome | { kind: 'exhausted'; why: string } | null> {
+    const out = await this.resolveInFlight(accountKey)
+    if (out?.kind !== 'pending' || !out.resend) return out
+    const rec = this.deps.inFlight.get(accountKey)
+    if (!rec) return out
+    if ((rec.resends ?? 0) >= BACKUP_MAX_RESENDS) return { kind: 'exhausted', why: `sent ${1 + (rec.resends ?? 0)} times, ${out.why}` }
+    try {
+      await this.simulate(rec.safe, rec.exec)
+    } catch (e) {
+      return { kind: 'pending', why: `not sent again, ${e instanceof Error ? e.message : String(e)}` }
+    }
+    try {
+      await this.deps.send({ to: rec.safe, data: rec.exec }, (hash, nonce) => this.deps.inFlight.set(accountKey, { ...rec, hash, relayerNonce: nonce, resends: (rec.resends ?? 0) + 1 }))
+    } catch (e) {
+      console.error(`[backup-owner] ${accountKey.slice(0, 8)} resend:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
+    }
+    return (await this.resolveInFlight(accountKey)) ?? this.lastSettled(accountKey, rec.safeTxHash)
+  }
+
+  /** What the last settle of this account found for this add, if it was this add. */
+  private lastSettled(accountKey: string, safeTxHash: Hex): InFlightOutcome | null {
+    const s = this.settled.get(accountKey)
+    return s && s.safeTxHash === safeTxHash ? s.out : null
   }
 
   /** Refuses while an earlier add of this account is still in flight (after one more look at the chain). */
@@ -268,7 +310,7 @@ export class BackupOwnerRelay {
       ])
       if (owners.some((o) => isAddressEqual(o, rec.backup))) return { kind: 'landed', owners: owners.map((o) => getAddress(o)) }
       if (nonce > BigInt(rec.safeNonce)) return { kind: 'dropped', why: `the Safe's nonce is ${nonce}, past the add's ${rec.safeNonce}, without the backup` }
-      if (relayerNonce > rec.relayerNonce) return { kind: 'dropped', why: `the relayer's nonce ${rec.relayerNonce} was used without the add` }
+      if (relayerNonce > rec.relayerNonce) return { kind: 'pending', why: `the relayer's nonce ${rec.relayerNonce} was used without the add`, resend: true }
       return { kind: 'pending', why: `not mined at block ${blockNumber}` }
     } catch (e) {
       return { kind: 'pending', why: `unread: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}` }
