@@ -52,7 +52,7 @@ describe('REPORT and its card', () => {
     expect(on).toContain('aria-expanded="false"')
   })
   test('the card: the four periods, Last 30 days chosen, the range, PDF, your account only, DOWNLOAD; no contents or format choice', () => {
-    const out = html(<ReportCard id="r" accountKey="k" since="2026-10-18" onClose={() => {}} now={() => NOW} />)
+    const out = html(<ReportCard id="r" since="2026-10-18" status={{ kind: "idle" }} onDownload={() => {}} onClose={() => {}} now={() => NOW} />)
     expect(out).toContain('Last 7 days')
     expect(out).toContain('Since start')
     expect(out).toContain('Custom')

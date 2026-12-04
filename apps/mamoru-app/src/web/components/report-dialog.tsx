@@ -6,7 +6,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { downloadBlob } from '../lib/download.ts'
-import { REPORT_PERIODS, reportAllowed, reportRange, utcDay, type ReportPeriod } from '../lib/report.ts'
+import { REPORT_PERIODS, reportAllowed, reportRange, utcDay, type ReportPeriod, type ReportRange } from '../lib/report.ts'
 import { dayLabel } from './charts.tsx'
 import '../report.css'
 
@@ -29,7 +29,7 @@ export const reportCopy = {
   close: 'Close',
 }
 
-type Status = { kind: 'idle' } | { kind: 'working' } | { kind: 'done' } | { kind: 'note'; text: string }
+export type Status = { kind: 'idle' } | { kind: 'working' } | { kind: 'done' } | { kind: 'note'; text: string }
 
 const DownIcon = () => (
   <svg className="ic" width={14} height={14} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
@@ -37,12 +37,50 @@ const DownIcon = () => (
   </svg>
 )
 
+/**
+ * The download, its feedback and the page throttle, owned by the REPORT button (always mounted): closing and opening
+ * the card again neither resets the throttle nor loses a download on its way, and the card shows its end either way.
+ */
+function useReportDownload(accountKey: string, now: () => number = Date.now) {
+  const api = useApi()
+  const [status, setStatus] = useState<Status>({ kind: 'idle' })
+  const past = useRef<number[]>([])
+  const busy = useRef(false)
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(timer.current), [])
+  const settle = (st: Status) => {
+    setStatus(st)
+    clearTimeout(timer.current)
+    if (st.kind === 'done' || st.kind === 'note') timer.current = setTimeout(() => setStatus({ kind: 'idle' }), 4_000)
+  }
+  const download = async (range: ReportRange) => {
+    if (busy.current) return
+    const t = now()
+    if (!reportAllowed(t, past.current)) return settle({ kind: 'note', text: reportCopy.wait })
+    // A download counts against the throttle when it went (or the Worker refused it); a failure can be tried again.
+    const count = () => (past.current = [...past.current.filter((x) => t - x < 60_000), t])
+    busy.current = true
+    setStatus({ kind: 'working' })
+    try {
+      const { blob, filename } = await api.report(accountKey, { from: range.from, to: range.to, preset: range.preset })
+      count()
+      downloadBlob(filename, blob)
+      settle({ kind: 'done' })
+    } catch (e) {
+      const code = e instanceof ApiRequestError ? e.status : 0
+      if (code === 429) count()
+      settle({ kind: 'note', text: code === 429 ? reportCopy.wait : code === 401 ? reportCopy.signIn : code === 400 ? reportCopy.badRange : reportCopy.failed })
+    } finally {
+      busy.current = false
+    }
+  }
+  return { status, download }
+}
+
 /** The REPORT text button and, open, its card. `since`: the account's first day with a value (vs-idle), for Since start. */
 export function ReportAction({ accountKey, since }: { accountKey: string; since: string | null }) {
   const [open, setOpen] = useState(false)
-  // Kept here, not in the card: closing and opening the card again neither resets the throttle nor forgets a download
-  // on its way.
-  const gate = useRef<ReportGate>({ past: [], busy: false })
+  const { status, download } = useReportDownload(accountKey)
   const wrap = useRef<HTMLSpanElement>(null)
   const id = useId()
   useEffect(() => {
@@ -66,55 +104,21 @@ export function ReportAction({ accountKey, since }: { accountKey: string; since:
         <DownIcon />
         <span>{reportCopy.button}</span>
       </button>
-      {open ? <ReportCard id={id} accountKey={accountKey} since={since} gate={gate.current} onClose={() => setOpen(false)} /> : null}
+      {open ? <ReportCard id={id} since={since} status={status} onDownload={download} onClose={() => setOpen(false)} /> : null}
     </span>
   )
 }
 
-/** When downloads went (successful or refused by the Worker) and whether one is on its way: the page throttle's state. */
-export type ReportGate = { past: number[]; busy: boolean }
-
-export function ReportCard({ id, accountKey, since, onClose, gate = { past: [], busy: false }, now = Date.now }: { id: string; accountKey: string; since: string | null; onClose: () => void; gate?: ReportGate; now?: () => number }) {
-  const api = useApi()
+export function ReportCard({ id, since, status, onDownload, onClose, now = Date.now }: { id: string; since: string | null; status: Status; onDownload: (r: ReportRange) => void; onClose: () => void; now?: () => number }) {
   const today = utcDay(now())
   const [period, setPeriod] = useState<ReportPeriod>('last30')
-  const [custom, setCustom] = useState({ from: since && since > utcDay(now() - 29 * 86_400_000) ? since : utcDay(now() - 29 * 86_400_000), to: today })
-  const [status, setStatus] = useState<Status>(gate.busy ? { kind: 'working' } : { kind: 'idle' })
-  const alive = useRef(true)
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const start30 = utcDay(now() - 29 * 86_400_000)
+  const [custom, setCustom] = useState({ from: since && since > start30 ? (since > today ? today : since) : start30, to: today })
   const first = useRef<HTMLButtonElement>(null)
   useEffect(() => first.current?.focus(), [])
-  useEffect(() => () => {
-    alive.current = false
-    clearTimeout(timer.current)
-  }, [])
   const range = reportRange(period, now(), since, custom)
-  const settle = (s: Status) => {
-    if (!alive.current) return
-    setStatus(s)
-    clearTimeout(timer.current)
-    if (s.kind === 'done' || s.kind === 'note') timer.current = setTimeout(() => setStatus({ kind: 'idle' }), 4_000)
-  }
-  const download = async () => {
-    if (!range || gate.busy) return
-    const t = now()
-    if (!reportAllowed(t, gate.past)) return settle({ kind: 'note', text: reportCopy.wait })
-    // A download counts against the throttle when it went (or the Worker refused it); a failure can be tried again.
-    const count = () => (gate.past = [...gate.past.filter((x) => t - x < 60_000), t])
-    gate.busy = true
-    setStatus({ kind: 'working' })
-    try {
-      const { blob, filename } = await api.report(accountKey, { from: range.from, to: range.to, preset: range.preset })
-      count()
-      downloadBlob(filename, blob)
-      settle({ kind: 'done' })
-    } catch (e) {
-      const code = e instanceof ApiRequestError ? e.status : 0
-      if (code === 429) count()
-      settle({ kind: 'note', text: code === 429 ? reportCopy.wait : code === 401 ? reportCopy.signIn : code === 400 ? reportCopy.badRange : reportCopy.failed })
-    } finally {
-      gate.busy = false
-    }
+  const download = () => {
+    if (range && status.kind !== 'working') onDownload(range)
   }
   const working = status.kind === 'working'
   return (
