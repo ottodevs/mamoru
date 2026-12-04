@@ -12,7 +12,6 @@ import type { FlowBackfillJob, FlowCover, MintRow } from './flow-cover.ts'
 import type { RecoveryRecord } from './guardian-recovery.ts'
 import type { SponsorEntry } from './sponsorship.ts'
 import type { OpFacts } from './yield-receipts.ts'
-import type { OpPrincipal } from './principal.ts'
 import type { PrincipalScan } from './principal-scan.ts'
 import type { OneAuthState } from './one-auth.ts'
 import type { RemoteGuardianSignature } from './remote-guardian.ts'
@@ -85,8 +84,6 @@ export type StoredOp = OpView & {
   outcome?: 'unknown'
   /** otto/mamoru#129: an op's gas and collected fees, read once from its receipt (yield-receipts.ts). */
   facts?: OpFacts
-  /** otto/mamoru#519: the principal its receipt moved in and out of positions (principal.ts). Recording only. */
-  principal?: OpPrincipal
   /**
    * otto/mamoru#413 (spec 012 savings-layer.md), engine ops stored by the savings code: `savingsIn` on a harvest or a
    * harvest sale (its USDC is savings), `savings` on a savings deposit (its shares are tagged savings). Owner withdrawal:
@@ -230,7 +227,7 @@ export type AccountState = {
   depositsSeen?: { safe: string; block: string }
   /** otto/mamoru#438: from which block the deposit look has read every incoming USDC transfer, and the USDC minted to the Safe (flow-cover.ts). */
   flowCover?: FlowCover
-  /** otto/mamoru#519: the principal scan of this Safe's history (principal-scan.ts): resumable cursor and moves. Recording only. */
+  /** otto/mamoru#519: the principal scan of this Safe's finalized history (principal-scan.ts): resumable cursor and moves. Recording only. */
   principalScan?: PrincipalScan
   flowMints?: MintRow[]
   /**

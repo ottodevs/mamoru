@@ -69,6 +69,17 @@ describe('mixSeries (otto/mamoru#519)', () => {
     expect(mixSeries(ev, vals({ '2026-11-03': 2000 }), P)!.at(-1)!.holdUsd).toBe(Math.round((eth * 2400 + usdc) * 100) / 100)
   })
 
+  test('review #538 P1: same-second events in any input order: out and fee reach R before the entry (no double count)', () => {
+    const at = t('2026-11-03', 10)
+    const scrambled: MixEvent[] = [
+      ...base,
+      { t: at, ord: 20, kind: 'in', tokens: [['ETH', 0.3], ['USDC', 390]] }, // A' from A's exit + 30 of fees: 1,110
+      { t: at, kind: 'fee', usd: 30 },
+      { t: at, ord: 10, kind: 'out', tokens: [['ETH', 0.2], ['USDC', 600]] }, // 1,080
+    ]
+    for (const order of [scrambled, [...scrambled].reverse()]) expect(mixSeries(order, vals({ '2026-11-03': 1700 }), P)!.at(-1)!.holdUsd).toBe(1750)
+  })
+
   test('a token without a price: no mix (never a figure on a wrong price)', () => {
     expect(mixSeries([{ t: t('2026-11-01'), kind: 'deposit', usd: 10 }, { t: t('2026-11-01', 13), kind: 'in', tokens: [['MON', 100]] }], vals({ '2026-11-01': 10 }), P)).toBeNull()
   })
@@ -120,26 +131,46 @@ describe('rebalance from receipts (otto/mamoru#519)', () => {
 describe('writePrincipal (otto/mamoru#519)', () => {
   const seed = () => {
     const db = memoryD1()
-    db.raw.exec(`INSERT INTO yield_ledger_position_entry (chain_id, token_id, account_key, address, env, pool, entry_day, entry_block, entry_amount0, entry_amount1, captured_at) VALUES (8453, 5, 'base-u1', 'a', 'prod', '${POOL_NAME}', '2026-10-20', 1, '0', '0', 'x')`)
+    db.raw.exec(`INSERT INTO yield_ledger_position_entry (chain_id, token_id, account_key, address, env, pool, entry_day, entry_block, entry_amount0, entry_amount1, captured_at) VALUES (8453, 5, 'base-u1', 'a', 'prod', '${POOL_NAME}', '2026-10-20', 1, '9', '9', 'x')`)
     return db
   }
   const move = (id: string, tokenId: string, dir: 'in' | 'out', mint = false): PrincipalWire => ({ id, t: t('2026-11-01'), block: 10, tokenId, pool: POOL_NAME, dir, amount0: '1', amount1: '2', logIndex: 3, ...(mint ? { mint: true as const } : {}) })
   const resolve = async () => ({ accountKey: 'base-u1' })
+  const snap = (moves: PrincipalWire[], complete: boolean) => ({ chainId: 8453, receipts: [{ safe: '0xSAFE', principal: { moves, complete } }] })
+  const counting = (db: ReturnType<typeof seed>) => {
+    const sql: string[] = []
+    const prepare = db.prepare
+    db.prepare = (q: string) => (sql.push(q), prepare(q))
+    return sql
+  }
 
-  test('moves written once, the cover with them, and a recorded mint makes that baseline an entry (also when its row comes later)', async () => {
+  test('moves written once, the cover with them; a recorded mint marks its position, its observed amounts untouched (also when its row comes later)', async () => {
     const db = seed()
-    const snap = (moves: PrincipalWire[], complete: boolean) => ({ chainId: 8453, receipts: [{ safe: '0xSAFE', principal: { moves, complete } }] })
     expect(await writePrincipal(db, snap([move('0x1:3', '7', 'in', true), move('0x2:4', '5', 'out')], false), new Date('2026-11-01T13:00:00Z'), resolve)).toBe(2)
     expect(await writePrincipal(db, snap([move('0x1:3', '7', 'in', true), move('0x2:4', '5', 'out')], true), new Date('2026-11-01T13:10:00Z'), resolve)).toBe(0)
     expect((db.raw.query('SELECT COUNT(*) AS n FROM yield_ledger_principal').get() as { n: number }).n).toBe(2)
     expect(db.raw.query('SELECT complete FROM yield_ledger_principal_cover').get()).toEqual({ complete: 1 })
-    // Token 5 was seen mid-life (no mint recorded): observed. Token 7's entry row arrives after its mint: entry at the next pull.
-    db.raw.exec(`INSERT INTO yield_ledger_position_entry (chain_id, token_id, account_key, address, env, pool, entry_day, entry_block, entry_amount0, entry_amount1, captured_at) VALUES (8453, 7, 'base-u1', 'a', 'prod', '${POOL_NAME}', '2026-11-01', 10, '1', '2', 'x')`)
-    await writePrincipal(db, snap([], true), new Date('2026-11-01T13:20:00Z'), resolve)
-    expect(db.raw.query('SELECT token_id, baseline FROM yield_ledger_position_entry ORDER BY token_id').all()).toEqual([
-      { token_id: 5, baseline: 'observed' },
-      { token_id: 7, baseline: 'entry' },
+    db.raw.exec(`INSERT INTO yield_ledger_position_entry (chain_id, token_id, account_key, address, env, pool, entry_day, entry_block, entry_amount0, entry_amount1, captured_at) VALUES (8453, 7, 'base-u1', 'a', 'prod', '${POOL_NAME}', '2026-11-02', 20, '8', '8', 'x')`)
+    await writePrincipal(db, snap([move('0x1:3', '7', 'in', true), move('0x2:4', '5', 'out')], true), new Date('2026-11-01T13:20:00Z'), resolve)
+    expect(db.raw.query('SELECT token_id, mint_recorded, entry_amount0 FROM yield_ledger_position_entry ORDER BY token_id').all()).toEqual([
+      { token_id: 5, mint_recorded: 0, entry_amount0: '9' },
+      { token_id: 7, mint_recorded: 1, entry_amount0: '8' },
     ])
+  })
+
+  test('review #538 P1: a pull with nothing new writes nothing (one read); many new moves go in batches', async () => {
+    const db = seed()
+    const many = Array.from({ length: 120 }, (_, i) => move(`0x${i}:1`, String(100 + i), 'in', true))
+    const batches: number[] = []
+    const batch = db.batch
+    db.batch = (st) => (batches.push(st.length), batch(st))
+    expect(await writePrincipal(db, snap(many, true), new Date('2026-11-01T13:00:00Z'), resolve)).toBe(120)
+    expect(Math.max(...batches)).toBeLessThanOrEqual(50)
+    batches.length = 0
+    const sql = counting(db)
+    expect(await writePrincipal(db, snap(many, true), new Date('2026-11-01T13:10:00Z'), resolve)).toBe(0)
+    expect(batches).toEqual([])
+    expect(sql.length).toBe(1)
   })
 
   test('a move that is not one is not written; an unknown account writes nothing', async () => {
