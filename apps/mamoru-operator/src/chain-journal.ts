@@ -36,6 +36,8 @@ export type JournalSelection = {
   key: string
   sel: Selection
   since: bigint | null
+  /** The first block of what the tail read itself without a gap to `through` (served in `on`); `since` may be lower (archive). */
+  live: bigint | null
   through: bigint | null
   askFrom: bigint
   archFrom: bigint | null
@@ -77,6 +79,7 @@ function selectionRow(r: any): JournalSelection {
     key: r.key,
     sel: JSON.parse(r.sel) as Selection,
     since: big(r.since),
+    live: big(r.live_since),
     through: big(r.through),
     askFrom: BigInt(r.ask_from),
     archFrom: big(r.arch_from),
@@ -120,7 +123,7 @@ export class ChainJournal {
       db.run(`CREATE TABLE IF NOT EXISTS logs (n INTEGER NOT NULL, idx INTEGER NOT NULL, address TEXT NOT NULL, hash TEXT NOT NULL, log TEXT NOT NULL, PRIMARY KEY (n, idx)) STRICT`)
       db.run(`CREATE INDEX IF NOT EXISTS logs_address ON logs (address, n)`)
       db.run(
-        `CREATE TABLE IF NOT EXISTS selections (key TEXT PRIMARY KEY, sel TEXT NOT NULL, since INTEGER, through INTEGER, ask_from INTEGER NOT NULL, arch_from INTEGER, arch_to INTEGER, last_asked INTEGER NOT NULL, active INTEGER NOT NULL) STRICT`,
+        `CREATE TABLE IF NOT EXISTS selections (key TEXT PRIMARY KEY, sel TEXT NOT NULL, since INTEGER, live_since INTEGER, through INTEGER, ask_from INTEGER NOT NULL, arch_from INTEGER, arch_to INTEGER, last_asked INTEGER NOT NULL, active INTEGER NOT NULL) STRICT`,
       )
       const get = db.query<{ v: string }, [string]>('SELECT v FROM meta WHERE k = ?')
       const version = get.get('version')?.v
@@ -216,15 +219,16 @@ export class ChainJournal {
           log.run(num(n), Number(BigInt(l.logIndex)), l.address.toLowerCase(), l.blockHash.toLowerCase(), JSON.stringify(l))
         }
         const sel = this.db.query(
-          `INSERT INTO selections (key, sel, since, through, ask_from, arch_from, arch_to, last_asked, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT (key) DO UPDATE SET since = excluded.since, through = excluded.through, ask_from = excluded.ask_from, arch_from = excluded.arch_from, arch_to = excluded.arch_to, last_asked = excluded.last_asked, active = excluded.active`,
+          `INSERT INTO selections (key, sel, since, live_since, through, ask_from, arch_from, arch_to, last_asked, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (key) DO UPDATE SET since = excluded.since, live_since = excluded.live_since, through = excluded.through, ask_from = excluded.ask_from, arch_from = excluded.arch_from, arch_to = excluded.arch_to, last_asked = excluded.last_asked, active = excluded.active`,
         )
-        for (const s of c.selections ?? []) sel.run(s.key, JSON.stringify(s.sel), optNum(s.since), optNum(s.through), num(s.askFrom), optNum(s.archFrom), optNum(s.archTo), Math.floor(s.lastAsked), s.active ? 1 : 0)
+        for (const s of c.selections ?? []) sel.run(s.key, JSON.stringify(s.sel), optNum(s.since), optNum(s.live), optNum(s.through), num(s.askFrom), optNum(s.archFrom), optNum(s.archTo), Math.floor(s.lastAsked), s.active ? 1 : 0)
         // What a selection covered or filled past the fork is no longer known (its logs just went): clamped after the
         // rows of this commit are written, so a row written with it (a retired one) is clamped too.
         if (c.dropAbove !== null && c.dropAbove !== undefined) {
           const m = num(c.dropAbove)
-          this.db.query('UPDATE selections SET since = NULL, through = NULL WHERE since > ?').run(m)
+          this.db.query('UPDATE selections SET since = NULL, live_since = NULL, through = NULL WHERE since > ?').run(m)
+          this.db.query('UPDATE selections SET live_since = NULL WHERE live_since > ?').run(m)
           this.db.query('UPDATE selections SET through = ? WHERE through > ?').run(m, m)
           this.db.query('UPDATE selections SET arch_from = NULL, arch_to = NULL WHERE arch_from > ?').run(m)
           this.db.query('UPDATE selections SET arch_to = ? WHERE arch_to > ?').run(m, m)
@@ -241,6 +245,26 @@ export class ChainJournal {
     } catch (e) {
       this.failures++
       console.error(`[journal] chain ${this.chainId}: a commit failed: ${(e as Error)?.message ?? 'error'}`)
+      return false
+    }
+  }
+
+  /**
+   * Everything read goes (blocks, logs, cursor, settled block, every coverage and fill); each selection keeps the block it
+   * was first asked from. False when it could not be done (nothing changed).
+   */
+  wipe(): boolean {
+    try {
+      this.db.transaction(() => {
+        this.db.run('DELETE FROM logs')
+        this.db.run('DELETE FROM blocks')
+        this.db.run('UPDATE selections SET since = NULL, live_since = NULL, through = NULL, arch_from = NULL, arch_to = NULL')
+        this.db.run("DELETE FROM meta WHERE k IN ('cursor_n', 'cursor_hash', 'saved_at', 'settled')")
+      })()
+      return true
+    } catch (e) {
+      this.failures++
+      console.error(`[journal] chain ${this.chainId}: could not be emptied: ${(e as Error)?.message ?? 'error'}`)
       return false
     }
   }
