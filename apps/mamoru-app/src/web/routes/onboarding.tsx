@@ -8,6 +8,7 @@ import { queryKeys, useConfig, usePossessionChallenge, useRegistrationChallenge 
 import { errorText, useOwnerAction } from '../lib/owner-flow.ts'
 import { createOwnerPasskey, labelPasskey, proveOwnerPasskey } from '../lib/passkey.ts'
 import { rememberCredential } from '../lib/passkey-sign.ts'
+import { useScrollLock } from '../lib/scroll-lock.ts'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
 import { challengeUsable, signInCopy } from '../lib/signin.ts'
 
@@ -16,8 +17,9 @@ export const CARD_LINK = 'text-[0.88rem] text-[color-mix(in_srgb,var(--color-ink
 
 /** The dimmed backdrop and the card every first-screen step sits in. */
 export function CardFrame({ label, testId, children }: { label: string; testId: string; children: ReactNode }) {
+  useScrollLock(true)
   return (
-    <div className="fixed inset-0 z-30 grid place-items-center overflow-y-auto bg-[color-mix(in_srgb,var(--color-ink)_42%,transparent)] p-4" role="dialog" aria-modal="true" aria-label={label}>
+    <div className="fixed inset-0 z-(--z-dialog) grid place-items-center overflow-y-auto overscroll-contain bg-[color-mix(in_srgb,var(--color-ink)_42%,transparent)] p-4" role="dialog" aria-modal="true" aria-label={label}>
       <div className="w-[min(48rem,100%)] min-[761px]:w-[min(60vw,48rem)]">
         <section className="ob-card rise" aria-live="polite" data-testid={testId}>
           {children}

@@ -2,6 +2,7 @@ import { Link } from '@tanstack/react-router'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { encodeQr, qrPath } from '../lib/qr.ts'
 import { explorerTx, useChain } from '../lib/chain.tsx'
+import { useScrollLock } from '../lib/scroll-lock.ts'
 
 /** The mark and name. `site`: the Portfolio sends it to the website instead of back to the app (otto/mamoru#380). */
 export function Brand({ site }: { site?: string }) {
@@ -100,6 +101,7 @@ export function Modal({ open, onClose, title, plain = false, children }: { open:
   const ref = useRef<HTMLDialogElement>(null)
   const titleRef = useRef<HTMLHeadingElement>(null)
   const titleId = useId()
+  useScrollLock(open)
   useEffect(() => {
     const d = ref.current
     if (!d) return
