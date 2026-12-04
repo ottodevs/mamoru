@@ -12,7 +12,7 @@ type FlagRow = { flag: string; enabled: number; accounts?: string | null }
 const missingTable = (e: unknown) => /no such (table|column)/i.test(e instanceof Error ? e.message : String(e))
 
 /** otto/mamoru#217: the flags that honor an account scope. Every other flag ignores the `accounts` column. */
-export const SCOPABLE_FLAGS: readonly OpsFlagName[] = ['multichain_v6', 'multichain_v6_new', 'one_auth_v4', 'vaults_v7', 'base_v8', 'stables_lp_exit', 'yield_fee', 'second_method_required', 'engine_history_lean', 'deposit_first_empty', 'user_report', 'stopped_in_signature_band', 'signin_env_hint', 'review_event_driven']
+export const SCOPABLE_FLAGS: readonly OpsFlagName[] = ['multichain_v6', 'multichain_v6_new', 'one_auth_v4', 'vaults_v7', 'base_v8', 'stables_lp_exit', 'yield_fee', 'second_method_required', 'engine_history_lean', 'deposit_first_empty', 'user_report', 'stopped_in_signature_band', 'signin_env_hint', 'review_event_driven', 'guardian_recovery']
 
 /** Column value meaning "everyone", explicit. NULL means "carry the previous row's scope" (see effectiveScope). */
 export const SCOPE_EVERYONE = '*'
@@ -136,6 +136,24 @@ export async function accountFlagsFor<F extends OpsFlagName>(db: Db, flags: read
 function scopedOn(state: OpsFlagState, flag: OpsFlagName, account: { accountKey: string; address?: string | null }): boolean {
   if (state.flags[flag]) return true
   const scope = state.scopedFlags[flag]
+  if (!scope) return false
+  return scope.includes(account.accountKey.toLowerCase()) || (!!account.address && scope.includes(account.address.toLowerCase()))
+}
+
+/**
+ * otto/mamoru#497: whether this account may start (and see) a recovery with its recovery file. On for everyone, or on with
+ * the account's key or Safe address in its scope. A failed read answers false: closed.
+ */
+export async function guardianRecoveryFor(db: Db, account: { accountKey: string; address?: string | null }): Promise<boolean> {
+  let state: OpsFlagState
+  try {
+    state = await readOpsFlagState(db)
+  } catch (e) {
+    console.error('ops flags read failed', e instanceof Error ? e.message : String(e))
+    return false
+  }
+  if (state.flags.guardian_recovery) return true
+  const scope = state.scopedFlags.guardian_recovery
   if (!scope) return false
   return scope.includes(account.accountKey.toLowerCase()) || (!!account.address && scope.includes(account.address.toLowerCase()))
 }

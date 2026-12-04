@@ -1,0 +1,37 @@
+-- otto/mamoru#497: a recovery started with the recovery file (guardian of the 7-day recovery module, #512) for a new
+-- passkey owner. Additive only.
+--
+-- guardian_recovery_challenges: the nonce of the text the recovery file signs to ask for a recovery
+-- (recoveryRequestMessage: site, account, guardian, new owner, chains, nonce, issued_at). Issued with no session (the
+-- passkey is lost), single use, bound to one account, 10 minutes. The prepare that spends it writes the new passkey it
+-- named (credential id and key) so the request that follows can be recorded with it.
+CREATE TABLE guardian_recovery_challenges (
+  nonce TEXT PRIMARY KEY CHECK (length(nonce) = 43),
+  account_key TEXT NOT NULL,           -- the Base account (accounts.account_key)
+  issued_at TEXT NOT NULL,             -- ISO time written into the signed text
+  expires_at INTEGER NOT NULL,         -- unix ms
+  used_at INTEGER,                     -- unix ms of the prepare that spent it; NULL while unused
+  guardian TEXT,                       -- set by that prepare: the recovery file's address
+  new_owner TEXT,                      -- the new passkey's SafeWebAuthnSignerProxy
+  credential_id TEXT,                  -- the new passkey's WebAuthn credential id (base64url)
+  passkey_x TEXT,
+  passkey_y TEXT
+);
+CREATE INDEX guardian_recovery_challenges_account ON guardian_recovery_challenges(account_key, expires_at);
+
+-- guardian_recoveries: each recovery the operator started on chain (a record; the chain is the truth). The new passkey's
+-- credential is kept so the device that asked can sign in once the recovery is final.
+CREATE TABLE guardian_recoveries (
+  account_key TEXT NOT NULL,
+  chain_id INTEGER NOT NULL,
+  safe TEXT NOT NULL,
+  guardian TEXT NOT NULL,
+  new_owner TEXT NOT NULL,
+  credential_id TEXT NOT NULL,
+  passkey_x TEXT NOT NULL,
+  passkey_y TEXT NOT NULL,
+  execute_after INTEGER NOT NULL,      -- unix seconds, from the module
+  tx_hash TEXT,
+  requested_at TEXT NOT NULL,
+  PRIMARY KEY (account_key, chain_id, execute_after)
+);

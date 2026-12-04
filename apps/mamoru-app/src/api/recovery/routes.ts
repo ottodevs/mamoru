@@ -1,0 +1,244 @@
+import { Hono, type Context } from 'hono'
+import { getAddress, isAddress, isAddressEqual, type Hex } from 'viem'
+import type { Address } from '@mamoru/domain'
+import { recoveryHash } from '@mamoru/account/guardian'
+import { addressOrNull, parsePasskeyKey, RECOVERY_PROOF_MAX_AGE_MS, recoveryPasskeyOwner, verifyRecoveryRequestProof } from '@mamoru/account/guardian/recovery'
+import type { AppEnv } from '../context.ts'
+import { liveFunds, operatorUrlFor } from '../env.ts'
+import { apiError } from '../errors.ts'
+import { envOfHostname } from '../accounts/env-of-host.ts'
+import type { AccountRow } from '../accounts/store.ts'
+import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from '../accounts/operator.ts'
+import { allow, ipKey, RECOVERY_PER_IP } from '../auth/rate-limit.ts'
+import { guardianRecoveryFor } from '../ops-flags.ts'
+import { BASE } from '../sleeves.ts'
+
+// otto/mamoru#497: a recovery with the recovery file, which is the guardian of the account's 7-day recovery module
+// (otto/mamoru#512): after 7 days a NEW passkey (its SafeWebAuthnSignerProxy, #496) becomes the owner, unless the live
+// passkey cancels during the wait. Whoever asks has lost the passkey: there is no session. What stands in for one:
+//
+// 1. challenge: names the account by its Safe address; the Worker issues a nonce, single use, bound to that account, for
+//    RECOVERY_CHALLENGE_TTL_MS. Bounded per IP bucket (never per account: a stranger could then lock the owner out).
+// 2. prepare: the recovery file's signature (personal_sign) over `recoveryRequestMessage`: this site, the account, the
+//    file's address, the new passkey's owner address, the chains, the nonce. The nonce is spent first, the text checked,
+//    then the operator is asked to hold the module's EIP-712 request (it checks the text again and reads the chain). Its
+//    answer is rebuilt here: this Safe, this chain, this file, this owner, and the hash of that request.
+// 3. request: the file's EIP-712 signature over that request, passed to the operator, which checks it, simulates and
+//    sends; the started recovery is recorded with the new passkey's credential.
+//
+// Only Base home accounts in the /ops flag `guardian_recovery` (default off). An unknown account and one out of scope
+// get the same answer.
+
+/** How long an issued challenge can be answered (the operator accepts a request text as old as this, no older). */
+export const RECOVERY_CHALLENGE_TTL_MS = RECOVERY_PROOF_MAX_AGE_MS
+
+type ChallengeRow = {
+  nonce: string
+  account_key: string
+  issued_at: string
+  expires_at: number
+  used_at: number | null
+  guardian: string | null
+  new_owner: string | null
+  credential_id: string | null
+  passkey_x: string | null
+  passkey_y: string | null
+}
+
+function randomNonce(): string {
+  const b = new Uint8Array(32)
+  crypto.getRandomValues(b)
+  let bin = ''
+  for (const x of b) bin += String.fromCharCode(x)
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+const CREDENTIAL = /^[A-Za-z0-9_-]{16,1024}$/
+
+/** What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. */
+export function recoveryPreparedMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, guardian: Address, newOwner: Address, body: unknown): string | null {
+  if (typeof body !== 'object' || body === null) return 'no body'
+  const b = body as { prepareId?: unknown; chainId?: unknown; safe?: unknown; guardian?: unknown; newOwner?: unknown; recoveryNonce?: unknown; recoveryHash?: unknown }
+  if (typeof b.prepareId !== 'string' || !/^[0-9a-f]{32}$/.test(b.prepareId)) return 'prepareId'
+  if (b.chainId !== row.chain_id) return 'another chain'
+  if (typeof b.safe !== 'string' || !isAddress(b.safe, { strict: false }) || !isAddressEqual(b.safe, row.address)) return 'another Safe'
+  if (typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
+  if (typeof b.newOwner !== 'string' || !isAddress(b.newOwner, { strict: false }) || !isAddressEqual(b.newOwner, newOwner)) return 'another owner'
+  if (typeof b.recoveryNonce !== 'string' || !/^[0-9]{1,30}$/.test(b.recoveryNonce)) return 'nonce'
+  const want = recoveryHash({ chainId: row.chain_id, safe: row.address, newOwners: [newOwner], nonce: BigInt(b.recoveryNonce) })
+  if (typeof b.recoveryHash !== 'string' || b.recoveryHash.toLowerCase() !== want.toLowerCase()) return 'recoveryHash'
+  return null
+}
+
+export function recoveryRoutes(operatorFetch: OperatorFetch) {
+  const routes = new Hono<AppEnv>()
+
+  const readJson = async (c: Context<AppEnv>): Promise<Record<string, unknown> | Response> => {
+    const declared = Number(c.req.header('content-length') ?? '0')
+    if (declared > MAX_BODY_BYTES) return apiError(c, 413, 'Request body too large.', 'BODY_TOO_LARGE')
+    const text = await c.req.text()
+    if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) return apiError(c, 413, 'Request body too large.', 'BODY_TOO_LARGE')
+    try {
+      const v = JSON.parse(text || '{}') as unknown
+      return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    } catch {
+      return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    }
+  }
+
+  const notOffered = (c: Context<AppEnv>) => apiError(c, 404, 'No recovery with a recovery file is offered for this account.', 'RECOVERY_NOT_OFFERED')
+
+  /**
+   * The Base home account the body names by its Safe address, in scope of `guardian_recovery`, asked on one of our two
+   * sites and within the IP bucket's budget; otherwise a response. Counts one attempt for the IP bucket either way.
+   */
+  const account = async (c: Context<AppEnv>, body: Record<string, unknown>): Promise<{ row: AccountRow; domain: string } | Response> => {
+    const host = new URL(c.req.url).host
+    if (!envOfHostname(new URL(c.req.url).hostname)) return notOffered(c)
+    const db = c.env.DB
+    const ip = c.req.header('cf-connecting-ip') ?? 'unknown'
+    if (!(await allow(db, await ipKey(c.var.settings.sessionSecret, ip, 'rcv'), RECOVERY_PER_IP, c.var.now()))) return apiError(c, 429, 'Too many recovery requests from this network. Wait a few minutes.', 'RECOVERY_RATE_LIMITED')
+    const safe = addressOrNull(body.account)
+    if (!safe) return apiError(c, 400, 'Name the account by its address.', 'BAD_REQUEST')
+    const row = await db.prepare('SELECT * FROM accounts WHERE lower(address) = ? AND chain_id = ? AND remote_json IS NULL').bind(safe.toLowerCase(), BASE).first<AccountRow>()
+    if (!row || !(await guardianRecoveryFor(db, { accountKey: row.account_key, address: row.address }))) return notOffered(c)
+    c.set('accountKey', row.account_key)
+    return { row, domain: host }
+  }
+
+  /** A signed POST of `/api/accounts/<key>/<what>` at the operator of the row's chain. */
+  const operatorPost = async (c: Context<AppEnv>, row: AccountRow, what: string, body: string): Promise<{ status: number; text: string; type: string } | Response> => {
+    const env = c.env
+    const operatorUrl = operatorUrlFor(env, row.chain_id)
+    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+    const path = `/api/accounts/${row.account_key}/${what}`
+    const header = base64url(JSON.stringify(accountContext(row)))
+    const ts = Math.floor(Date.now() / 1000).toString()
+    const sig = await operatorSignature(env.OPERATOR_SECRET, 'POST', path, header, body, ts)
+    try {
+      const res = await operatorFetch(operatorUrl + path, {
+        method: 'POST',
+        headers: { 'x-mamoru-account': header, 'x-mamoru-sig': sig, 'x-mamoru-ts': ts, accept: 'application/json', 'content-type': 'application/json' },
+        body,
+        signal: AbortSignal.timeout(OPERATOR_TIMEOUT_MS),
+      })
+      return { status: res.status, text: await res.text(), type: res.headers.get('content-type') ?? 'application/json' }
+    } catch (e) {
+      console.error('operator unreachable', e instanceof Error ? e.message : String(e))
+      return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+    }
+  }
+
+  const pass = (r: { status: number; text: string; type: string }) => new Response(r.text, { status: r.status, headers: { 'content-type': r.type, 'cache-control': 'no-store' } })
+
+  routes.post('/challenge', async (c) => {
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const a = await account(c, body)
+    if (a instanceof Response) return a
+    const now = c.var.now().getTime()
+    const db = c.env.DB
+    await db.prepare('DELETE FROM guardian_recovery_challenges WHERE account_key = ? AND expires_at < ?').bind(a.row.account_key, now - RECOVERY_CHALLENGE_TTL_MS).run()
+    // No cap per account: anyone can name an account, so a cap there would let a stranger lock its owner out of recovery.
+    // The IP bucket above bounds how many challenges anyone can hold.
+    const nonce = randomNonce()
+    const issuedAt = new Date(now).toISOString()
+    const expiresAt = now + RECOVERY_CHALLENGE_TTL_MS
+    await db.prepare('INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at) VALUES (?, ?, ?, ?)').bind(nonce, a.row.account_key, issuedAt, expiresAt).run()
+    return c.json({ account: getAddress(a.row.address), chainIds: [a.row.chain_id], domain: a.domain, nonce, issuedAt, expiresAt: new Date(expiresAt).toISOString() }, 200, { 'cache-control': 'no-store' })
+  })
+
+  routes.post('/prepare', async (c) => {
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const a = await account(c, body)
+    if (a instanceof Response) return a
+    const { row } = a
+    const nonce = typeof body.nonce === 'string' ? body.nonce : ''
+    const guardian = addressOrNull(body.guardian)
+    const np = body.newPasskey as { credentialId?: unknown } | undefined
+    const key = parsePasskeyKey(np)
+    const proof = body.proof as { message?: unknown; signature?: unknown } | undefined
+    if (!nonce || !guardian || !key || typeof np?.credentialId !== 'string' || !CREDENTIAL.test(np.credentialId) || !proof || typeof proof !== 'object') return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    let newOwner: Address
+    try {
+      newOwner = recoveryPasskeyOwner(key.x, key.y).address
+    } catch {
+      return apiError(c, 400, 'The new passkey cannot sign for this account.', 'BAD_REQUEST')
+    }
+    const now = c.var.now().getTime()
+    const db = c.env.DB
+    // Spent before anything else is looked at: one answer per nonce, right or wrong; another account's nonce is not found.
+    const ch = await db
+      .prepare('UPDATE guardian_recovery_challenges SET used_at = ? WHERE nonce = ? AND account_key = ? AND used_at IS NULL RETURNING *')
+      .bind(now, nonce, row.account_key)
+      .first<ChallengeRow>()
+    if (!ch) return apiError(c, 404, 'That request is not known or was already used. Start again.', 'RECOVERY_CHALLENGE_NOT_FOUND')
+    if (ch.expires_at < now) return apiError(c, 410, 'That request expired. Start again.', 'RECOVERY_CHALLENGE_EXPIRED')
+    // An account created with its guardian in the Safe setup names it; the operator reads the chain for the others.
+    if (row.guardian && !isAddressEqual(row.guardian, guardian)) return apiError(c, 400, 'This recovery file cannot recover this account.', 'RECOVERY_PROOF_REFUSED')
+    const text = { domain: a.domain, account: row.address, guardian, newOwner, chainIds: [row.chain_id], nonce: ch.nonce, issuedAt: ch.issued_at }
+    try {
+      await verifyRecoveryRequestProof({ message: proof.message, signature: proof.signature }, text, now, RECOVERY_CHALLENGE_TTL_MS)
+    } catch (e) {
+      return apiError(c, 400, e instanceof Error ? e.message : 'The signature does not check out.', 'RECOVERY_PROOF_REFUSED')
+    }
+    await db
+      .prepare('UPDATE guardian_recovery_challenges SET guardian = ?, new_owner = ?, credential_id = ?, passkey_x = ?, passkey_y = ? WHERE nonce = ?')
+      .bind(guardian, newOwner, np.credentialId, (np as { x: string }).x, (np as { y: string }).y, ch.nonce)
+      .run()
+    const forwarded = JSON.stringify({ guardian, newPasskey: { x: (np as { x: string }).x, y: (np as { y: string }).y }, proof: { message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at, domain: a.domain })
+    const r = await operatorPost(c, row, 'guardian-recovery/prepare', forwarded)
+    if (r instanceof Response) return r
+    if (r.status === 200) {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(r.text)
+      } catch {
+        parsed = null
+      }
+      const why = recoveryPreparedMismatch(row, guardian, newOwner, parsed)
+      if (why) {
+        console.error(`guardian-recovery prepare refused for ${row.account_key}: ${why}`)
+        return apiError(c, 502, 'Mamoru could not confirm what you are about to sign. Nothing was signed.', 'BUILD_MISMATCH')
+      }
+    }
+    return pass(r)
+  })
+
+  routes.post('/request', async (c) => {
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const a = await account(c, body)
+    if (a instanceof Response) return a
+    const { row } = a
+    const nonce = typeof body.nonce === 'string' ? body.nonce : ''
+    if (!nonce || typeof body.prepareId !== 'string' || typeof body.signature !== 'string') return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    const now = c.var.now().getTime()
+    // The prepare this request follows: its nonce spent by a prepare that checked the file's text, recently.
+    const ch = await c.env.DB.prepare('SELECT * FROM guardian_recovery_challenges WHERE nonce = ? AND account_key = ? AND used_at IS NOT NULL AND new_owner IS NOT NULL').bind(nonce, row.account_key).first<ChallengeRow>()
+    if (!ch || (ch.used_at ?? 0) < now - RECOVERY_CHALLENGE_TTL_MS) return apiError(c, 404, 'That request is not known or expired. Start again.', 'RECOVERY_CHALLENGE_NOT_FOUND')
+    const r = await operatorPost(c, row, 'guardian-recovery', JSON.stringify({ prepareId: body.prepareId, signature: body.signature }))
+    if (r instanceof Response) return r
+    if (r.status === 200) {
+      try {
+        const done = JSON.parse(r.text) as { state?: unknown; chainId?: unknown; safe?: unknown; newOwner?: unknown; executeAfter?: unknown; txHash?: unknown }
+        if (done.state === 'requested' && done.chainId === row.chain_id && typeof done.safe === 'string' && isAddressEqual(done.safe as Address, row.address) && typeof done.newOwner === 'string' && isAddressEqual(done.newOwner as Address, ch.new_owner as Address) && typeof done.executeAfter === 'string' && /^[0-9]{1,15}$/.test(done.executeAfter)) {
+          await c.env.DB.prepare(
+            `INSERT INTO guardian_recoveries (account_key, chain_id, safe, guardian, new_owner, credential_id, passkey_x, passkey_y, execute_after, tx_hash, requested_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+          )
+            .bind(row.account_key, row.chain_id, row.address, ch.guardian, ch.new_owner, ch.credential_id, ch.passkey_x, ch.passkey_y, Number(done.executeAfter), typeof done.txHash === 'string' ? (done.txHash as Hex) : null, c.var.now().toISOString())
+            .run()
+        } else console.error(`guardian-recovery request answer for ${row.account_key} not recorded: it is not this request`)
+      } catch (e) {
+        // A record, not a gate: the request is on chain either way, and the chain is what every reader trusts.
+        console.error(`guardian-recovery not recorded for ${row.account_key}: ${e instanceof Error ? e.message : String(e)}`)
+      }
+    }
+    return pass(r)
+  })
+
+  return routes
+}
+

@@ -9,6 +9,7 @@ import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
 import type { BackupInFlight } from './backup-owner.ts'
 import type { DepositRow } from './deposits.ts'
 import type { FlowBackfillJob, FlowCover, MintRow } from './flow-cover.ts'
+import type { RecoveryRecord } from './guardian-recovery.ts'
 import type { SponsorEntry } from './sponsorship.ts'
 import type { OpFacts } from './yield-receipts.ts'
 import type { OneAuthState } from './one-auth.ts'
@@ -168,6 +169,12 @@ export type AccountState = {
   savingsCuts?: SavingsCuts
   /** Spec 006: the cap (base units) the account's current grants were sized for, from its last confirmed activation or renewal. Absent: LIVE_CAP_USDC. */
   signedCapUsdc?: string
+  /**
+   * otto/mamoru#497: a recovery this operator relayed (the recovery file, guardian of the 7-day module, for a new passkey
+   * owner): kept until the chain shows it done or cancelled. While it is here the owner set is locked (ownerSetLock):
+   * no Safe on another chain is set up and no owner is added, so every chain keeps one owner set.
+   */
+  guardianRecovery?: RecoveryRecord
   accountKey: string
   ctx: AccountContext
   /**

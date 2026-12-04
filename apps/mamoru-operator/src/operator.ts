@@ -86,6 +86,7 @@ import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type Backup
 import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
 import { readGuardian, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
+import { GuardianRecoveryRelay, type RecoveryPrepareBody, type RecoveryRequested, type RecoveryToSign } from './guardian-recovery.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
 import type { ReplayLog } from './replay-log.ts'
@@ -1417,6 +1418,9 @@ export class Operator {
   /** otto/mamoru#498: accounts already alerted for a backup add unsettled too long (once per boot). */
   private readonly backupInFlightAlerted = new Set<string>()
   private guardianRelayHeld: GuardianRelay | null = null
+  private recoveryRelay: GuardianRecoveryRelay | null = null
+  /** otto/mamoru#497: recoveries for other owners already reported this boot (one alert each, not one a minute). */
+  private readonly recoveryForeignSeen = new Set<string>()
   /** otto/mamoru#507: accounts already alerted for an owner set that changed under a V4 remote registration (once per boot). */
   private readonly ownersChangedAlerted = new Set<string>()
   /**
@@ -2022,6 +2026,9 @@ export class Operator {
    */
   ownerSetLock(accountKey: string): (() => void) | null {
     if (this.ownerSetHeld.has(accountKey) || this.store.state.accounts[accountKey]?.backupInFlight) return null
+    // otto/mamoru#497: a relayed recovery changes the owners after its wait: nothing else changes them, or sets up a Safe
+    // on another chain from the old set, until the chain shows it done or cancelled (tickGuardianRecoveries).
+    if (this.store.state.accounts[accountKey]?.guardianRecovery) return null
     this.ownerSetHeld.add(accountKey)
     return () => void this.ownerSetHeld.delete(accountKey)
   }
@@ -2300,6 +2307,94 @@ export class Operator {
     const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn }, 'cancel', body).catch((e) => this.backupRefusal(e))
     console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} recovery cancelled${done.txHash ? ` tx ${done.txHash}` : ''}`)
     return done
+  }
+
+  /**
+   * otto/mamoru#497: why this account cannot be recovered through Mamoru now, or null. The owners change on every chain
+   * the account has a Safe on, or on none: until a recovery is relayed on each of them in step, only an account whose one
+   * Safe is the Base home is offered (no remote, no sibling on Ethereum, none on its way, no owner move running).
+   */
+  private recoveryGate(acc: AccountState): { code: string; message: string } | null {
+    const other = { code: 'RECOVERY_NOT_OFFERED_MULTICHAIN', message: 'this account has a Safe on another network: its recovery is not relayed yet' }
+    if (acc.ctx.remote || acc.remote || acc.oneAuth?.remote || acc.oneAuth?.ownerMove) return other
+    if (this.siblingStarted?.(acc.accountKey)) return other
+    if (this.onV4(acc) ? (this.v4PolicyOf(acc).remoteBuckets ?? []).length : (this.enginePolicyOf(acc).remoteBuckets ?? []).length) return other
+    return null
+  }
+
+  private guardianRecoveryRelay(): GuardianRecoveryRelay {
+    this.recoveryRelay ??= new GuardianRecoveryRelay({
+      chainId: this.cfg.chainId,
+      registry: this.cfg.registry,
+      client: this.client,
+      relayer: () => this.relayer.address,
+      send: (tx) => this.relayer.send(tx),
+    })
+    return this.recoveryRelay
+  }
+
+  /**
+   * otto/mamoru#497: POST guardian-recovery/prepare. No session: the Worker spent a nonce it issued for this account and
+   * checked the recovery file's signed request; it is checked again here. Holds the EIP-712 request the file signs.
+   */
+  async prepareGuardianRecovery(ctx: AccountContext, body: RecoveryPrepareBody): Promise<RecoveryToSign> {
+    this.assertLive()
+    const { acc, live } = this.account(ctx, { readOnly: true })
+    if (acc.guardianRecovery) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
+    const gate = this.recoveryGate(acc)
+    if (gate) throw new HttpError(409, gate.code, gate.message)
+    return this.guardianRecoveryRelay().prepare({ accountKey: ctx.accountKey, safe: live.safe }, body).catch((e) => this.backupRefusal(e))
+  }
+
+  /** otto/mamoru#497: POST guardian-recovery. The file's EIP-712 signature; the owner-set lock is held from the gate to the record. */
+  async requestGuardianRecovery(ctx: AccountContext, body: { prepareId?: unknown; signature?: unknown }): Promise<RecoveryRequested> {
+    this.assertLive()
+    const { acc, live } = this.account(ctx, { readOnly: true })
+    const release = this.ownerSetLock(ctx.accountKey)
+    if (!release) throw new HttpError(409, 'RECOVERY_BUSY', 'this account is being updated or a recovery already waits, try again later')
+    try {
+      const gate = this.recoveryGate(acc)
+      if (gate) throw new HttpError(409, gate.code, gate.message)
+      const done = await this.guardianRecoveryRelay().request({ accountKey: ctx.accountKey, safe: live.safe }, body).catch((e) => this.backupRefusal(e))
+      acc.guardianRecovery = done.record
+      // Read-only above (no write before the file's signature checked out); a request on chain is worth a row.
+      this.store.state.accounts[ctx.accountKey] ??= acc
+      this.store.save()
+      logErr('[alert]', `recovery requested by the recovery file on ${ctx.accountKey.slice(0, 8)} ${live.safe} chain ${this.cfg.chainId}: new owner ${done.newOwner} after ${new Date(Number(done.executeAfter) * 1000).toISOString()}${done.txHash ? ` tx ${done.txHash}` : ''}; the live passkey can cancel until then`)
+      return done
+    } finally {
+      release()
+    }
+  }
+
+  /**
+   * otto/mamoru#497: every minute, each recovery this operator relayed: finalized once its wait is over (the new passkey's
+   * proxy becomes the one owner), dropped once the chain shows it cancelled. A request for other owners is never
+   * finalized here: it is reported and the record kept (the lock stays) until an owner cancels it.
+   */
+  async tickGuardianRecoveries(): Promise<void> {
+    for (const acc of Object.values(this.store.state.accounts)) {
+      const rec = acc.guardianRecovery
+      if (!rec || rec.chainId !== this.cfg.chainId) continue
+      try {
+        const { plan, txHash } = await this.guardianRecoveryRelay().advance(rec)
+        if (plan.kind === 'done') {
+          console.log(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${rec.safe} recovered: owner ${rec.owner}${txHash ? ` finalize ${txHash}` : ' (finalized elsewhere)'}`)
+          if (txHash) logErr('[alert]', `recovery finalized on ${acc.accountKey.slice(0, 8)} ${rec.safe} chain ${rec.chainId}: the new passkey ${rec.owner} is the owner (tx ${txHash})`)
+          delete acc.guardianRecovery
+          this.store.save()
+        } else if (plan.kind === 'none') {
+          console.log(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${rec.safe} recovery cancelled on chain`)
+          delete acc.guardianRecovery
+          this.store.save()
+        } else if (plan.kind === 'foreign' && !this.recoveryForeignSeen.has(`${acc.accountKey}:${plan.executeAfter}`)) {
+          this.recoveryForeignSeen.add(`${acc.accountKey}:${plan.executeAfter}`)
+          logErr('[alert]', `${acc.accountKey.slice(0, 8)} ${rec.safe}: a recovery for other owners (${plan.newOwners.join(',')}) waits until ${new Date(Number(plan.executeAfter) * 1000).toISOString()}; not finalized by Mamoru`)
+        }
+      } catch (e) {
+        logErr(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${rec.safe}:`, e)
+      }
+    }
   }
 
   siblingCapUsd(ctx: AccountContext): bigint | null {

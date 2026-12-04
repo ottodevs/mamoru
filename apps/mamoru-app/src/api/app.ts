@@ -18,6 +18,7 @@ import { pools } from './pools/routes.ts'
 import { operatorRoutes, type OperatorFetch } from './accounts/operator.ts'
 import { backupOwnerRoutes } from './accounts/backup-owner.ts'
 import { guardianRoutes } from './accounts/guardian.ts'
+import { recoveryRoutes } from './recovery/routes.ts'
 import { otherChainRoutes, type ChainFetch, type ReadGate } from './accounts/other-chains.ts'
 import { FundingGate } from './accounts/chain-funding.ts'
 import { apyRoutes } from './apy/routes.ts'
@@ -125,6 +126,8 @@ export function createApp(options: AppOptions = {}) {
   app.route('/api/accounts', operatorRoutes(operatorFetch, { fetch: chainFetch, gate: options.fundingGate ?? new FundingGate(), capUsdc: LIVE_CAP_USDC }, options.remoteRegistry))
   app.route('/api/accounts', backupOwnerRoutes(operatorFetch, chainFetch))
   app.route('/api/accounts', guardianRoutes(operatorFetch))
+  // otto/mamoru#497: a recovery with the recovery file; no session (the passkey is lost), behind /ops guardian_recovery.
+  app.route('/api/recovery', recoveryRoutes(operatorFetch))
   app.route('/api/accounts', accounts)
   app.route('/api/accounts', otherChainRoutes(chainFetch, options.chainGate))
   app.route('/api/pools', pools)

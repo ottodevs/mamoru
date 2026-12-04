@@ -1,0 +1,89 @@
+// otto/mamoru#497: the browser side of a recovery with the recovery file. The new passkey is created on this device first
+// (its credential id and P-256 key); this file opens the recovery file with its password once and, with the key held only
+// inside that one call, signs the request text (proof that the file is here, no session needed) and the module's EIP-712
+// request for the new passkey's owner, after checking that what Mamoru prepared is exactly that request. The key is wiped
+// when the call returns (recovery-file.ts). No UI here: the screens follow the agreed mockup, behind /ops guardian_recovery.
+import { secp256k1 } from '@noble/curves/secp256k1'
+import { getAddress, hashMessage, hexToBytes, isAddressEqual, type Hex } from 'viem'
+import type { Address } from '@mamoru/domain'
+import { recoveryHash } from '@mamoru/account/guardian'
+import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
+import { parseKeystore, RecoveryFileError, withDecryptedKey, type Progress } from './recovery-file.ts'
+
+export type NewPasskey = { credentialId: string; x: Hex; y: Hex }
+
+export type RecoveryChallenge = { account: Address; chainIds: number[]; domain: string; nonce: string; issuedAt: string }
+
+/** What the operator holds for the file to sign (POST /api/recovery/prepare). */
+export type RecoveryToSign = { prepareId: string; chainId: number; safe: Address; guardian: Address; newOwner: Address; recoveryNonce: string; recoveryHash: Hex; expiresAt: string }
+
+export type RecoveryStarted = { state: 'requested'; chainId: number; safe: Address; newOwner: Address; executeAfter: string; txHash?: Hex }
+
+type Post = (path: string, body: unknown) => Promise<unknown>
+
+/** A recovery step the server refused, with its code. */
+export class RecoveryRequestError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'RecoveryRequestError'
+  }
+}
+
+const post: Post = async (path, body) => {
+  const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), credentials: 'same-origin' })
+  const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string }
+  if (!res.ok) throw new RecoveryRequestError(data.code ?? `HTTP_${res.status}`, data.error ?? 'The recovery could not be started.')
+  return data
+}
+
+/** 65 bytes r ‖ s ‖ v (27/28) over a 32-byte digest, with the key `recovery-file.ts` hands over. */
+function signDigest(key: Uint8Array, digest: Hex): Hex {
+  const sig = secp256k1.sign(hexToBytes(digest), key)
+  return `0x${sig.r.toString(16).padStart(64, '0')}${sig.s.toString(16).padStart(64, '0')}${(27 + sig.recovery).toString(16)}` as Hex
+}
+
+/**
+ * The prepared request is exactly the one asked for: this account, one of the challenge's chains, this file, this
+ * passkey's owner, and a hash this browser computes itself. Throws when it is not; nothing is signed then.
+ */
+export function checkPrepared(t: RecoveryToSign, c: RecoveryChallenge, guardian: Address, newOwner: Address): void {
+  const ok =
+    c.chainIds.includes(t.chainId) &&
+    isAddressEqual(t.safe, c.account) &&
+    isAddressEqual(t.guardian, guardian) &&
+    isAddressEqual(t.newOwner, newOwner) &&
+    /^[0-9]{1,30}$/.test(t.recoveryNonce) &&
+    recoveryHash({ chainId: t.chainId, safe: c.account, newOwners: [newOwner], nonce: BigInt(t.recoveryNonce) }).toLowerCase() === t.recoveryHash.toLowerCase()
+  if (!ok) throw new RecoveryRequestError('BUILD_MISMATCH', 'Mamoru prepared something other than this recovery. Nothing was signed.')
+}
+
+/**
+ * Starts the recovery of `account` with the recovery file, for the new passkey. Opens the file once; the 7-day wait
+ * starts when this returns. `host` is the site the browser is on: a challenge for another site is refused.
+ */
+export async function startRecoveryWithFile(opts: { account: Address; file: unknown; password: string; newPasskey: NewPasskey; host?: string; post?: Post } & Progress): Promise<RecoveryStarted> {
+  const send = opts.post ?? post
+  const ks = parseKeystore(opts.file)
+  if (!ks.address) throw new RecoveryFileError('not-a-keystore', 'This file does not name its address.')
+  const guardian = getAddress(`0x${ks.address.replace(/^0x/i, '')}`) as Address
+  const newOwner = recoveryPasskeyOwner(BigInt(opts.newPasskey.x), BigInt(opts.newPasskey.y)).address
+  const c = (await send('/api/recovery/challenge', { account: opts.account })) as RecoveryChallenge
+  const host = opts.host ?? (globalThis as { location?: { host?: string } }).location?.host
+  if (!host || c.domain !== host || !isAddressEqual(c.account, opts.account)) throw new RecoveryRequestError('BUILD_MISMATCH', 'The recovery request names another site or account. Nothing was signed.')
+  const message = recoveryRequestMessage({ domain: c.domain, account: c.account, guardian, newOwner, chainIds: c.chainIds, nonce: c.nonce, issuedAt: c.issuedAt })
+  return withDecryptedKey(
+    opts.file,
+    opts.password,
+    async (key) => {
+      const proof = { message, signature: signDigest(key, hashMessage(message)) }
+      const t = (await send('/api/recovery/prepare', { account: c.account, nonce: c.nonce, guardian, newPasskey: opts.newPasskey, proof })) as RecoveryToSign
+      checkPrepared(t, c, guardian, newOwner)
+      const signature = signDigest(key, t.recoveryHash)
+      return (await send('/api/recovery/request', { account: c.account, nonce: c.nonce, prepareId: t.prepareId, signature })) as RecoveryStarted
+    },
+    opts,
+  )
+}
