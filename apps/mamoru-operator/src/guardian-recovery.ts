@@ -12,7 +12,7 @@
 // decides every step: a cancelled request (any owner may cancel during the wait) ends the record; a request for other
 // owners is never finalized here.
 import { randomBytes } from 'node:crypto'
-import { getAddress, isAddressEqual, keccak256, toHex, TransactionReceiptNotFoundError, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
+import { getAddress, isAddressEqual, keccak256, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import type { Address } from '@mamoru/domain'
 import type { Registry } from '@mamoru/registry'
 import { readGuardian, recoveryHash, type GuardianClient, type GuardianRead } from '@mamoru/account/guardian'
@@ -325,6 +325,23 @@ export class GuardianRecoveryRelay {
     const after = safeOf(await this.read(safe))
     if (!after || planRecovery(after, owner.address, now).kind !== 'done') throw new Error(`guardian-recovery: finalize ${sent.hash} sent but the owners are not the new passkey`)
     return { kind: 'done', txHash: sent.hash }
+  }
+
+  /** The transaction is known to the node and not mined: it may still land. A failed read throws. */
+  async txPending(hash: Hex): Promise<boolean> {
+    try {
+      await this.deps.client.getTransactionReceipt({ hash })
+      return false
+    } catch (e) {
+      if (!(e instanceof TransactionReceiptNotFoundError)) throw e
+    }
+    try {
+      await this.deps.client.getTransaction({ hash })
+      return true
+    } catch (e) {
+      if (e instanceof TransactionNotFoundError) return false
+      throw e
+    }
   }
 
   /** The call must succeed when the relayer makes it now; a revert refuses before anything is paid. */

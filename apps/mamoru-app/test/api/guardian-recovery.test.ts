@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { getAddress, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
-import { recoveryHash } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, recoveryHash, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
 import { encodeFunctionResult } from 'viem'
 import type { SignInChallenge } from '@mamoru/domain'
@@ -43,10 +43,16 @@ async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Ad
   }
   const at = { t: Date.parse('2026-12-04T10:00:00Z') }
   // The home Safe's owners as the Worker's own RPC read answers them (sign-in after a recovery reads them).
-  const chain: { owners: Address[] | null } = { owners: null }
+  const chain: { owners: Address[] | null; guardians: Address[] | null } = { owners: null, guardians: [file.address] }
   const chainFetch = async (_url: string, init: RequestInit) => {
-    const req = JSON.parse(String(init.body)) as { id: number; method: string }
-    if (!chain.owners || req.method !== 'eth_call') return new Response('down', { status: 503 })
+    const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ to: string; data: string }] }
+    if (req.method !== 'eth_call') return new Response('down', { status: 503 })
+    // The module's getGuardians(safe), or the Safe's getOwners().
+    if (req.params[0].to.toLowerCase() === RECOVERY_MODULE.toLowerCase()) {
+      if (!chain.guardians) return new Response('down', { status: 503 })
+      return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', result: chain.guardians }) })
+    }
+    if (!chain.owners) return new Response('down', { status: 503 })
     return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.owners }) })
   }
   const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, BASE_RPC_URLS: 'https://base-rpc.test' }, operatorFetch, chainFetch })
@@ -379,6 +385,28 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const p = await possessionProof(PASSKEY_B, ch)
     const res = await w.h.request('/api/auth/signin', { method: 'POST', body: JSON.stringify({ ...p, credentialId: NEW.credentialId }), headers: { 'content-type': 'application/json', origin: ORIGIN } })
     expect(res.status).toBe(401)
+  })
+
+  test('the file must be a guardian on chain (not only the column), and nothing is written before the operator answers', async () => {
+    // No guardian column (an account given one after creation): the chain read decides.
+    const w = await world({ guardian: null })
+    w.chain.guardians = [stranger.address]
+    const refused = await w.post('/prepare', await prepareBody(await challenge(w)))
+    expect(refused.status).toBe(400)
+    expect(w.seen).toHaveLength(0)
+    expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recovery_challenges WHERE new_owner IS NOT NULL OR credential_id IS NOT NULL').get()).toEqual({ n: 0 })
+    // Nobody can read the guardians: refused, nothing written.
+    w.chain.guardians = null
+    expect((await w.post('/prepare', await prepareBody(await challenge(w)))).status).toBe(503)
+    // The operator refuses: nothing named either.
+    w.chain.guardians = [file.address]
+    w.answers.prepare = () => ({ status: 409, body: { error: 'pending', code: 'RECOVERY_PENDING' } })
+    expect((await w.post('/prepare', await prepareBody(await challenge(w)))).status).toBe(409)
+    expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recovery_challenges WHERE new_owner IS NOT NULL OR credential_id IS NOT NULL').get()).toEqual({ n: 0 })
+    // Spent rows that named nothing are swept with the expired ones.
+    w.at.t += 25 * 60_000
+    await challenge(w)
+    expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recovery_challenges WHERE used_at IS NOT NULL').get()).toEqual({ n: 0 })
   })
 
   test('bounded per IP bucket, never per account (a stranger cannot lock the owner out)', async () => {

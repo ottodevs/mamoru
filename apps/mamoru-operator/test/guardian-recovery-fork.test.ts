@@ -18,7 +18,7 @@
 // RPC: BASE_FORK_RPC_URL (default https://mainnet.base.org), MONAD_RPC_URL (default https://rpc.monad.xyz), through the
 // loopback fork proxy (never in argv). Lab chain ids, never 8453 or 143. Nothing is broadcast but to the local anvil.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { createPublicClient, createWalletClient, getAddress, http, parseEventLogs, type Hex, type PublicClient, type WalletClient } from 'viem'
+import { createPublicClient, createWalletClient, getAddress, http, keccak256, parseEventLogs, type Hex, type PublicClient, type WalletClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { UserOperation } from 'viem/account-abstraction'
 import type { Address } from '@mamoru/domain'
@@ -73,6 +73,8 @@ for (const chain of CHAINS) {
     let safe: Address
     let n = 0
     let failNextSend = false
+    // anvil's first dev account (public test key), so the relay's sends can be signed before they are broadcast.
+    const relayerKey = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80')
     const persisted: RecoveryRecord[] = []
     const persist = (rec: RecoveryRecord) => void persisted.push({ ...rec })
 
@@ -176,10 +178,14 @@ for (const chain of CHAINS) {
             failNextSend = false
             throw new Error('fee read failed before broadcast')
           }
-          // The lab wallet signs and broadcasts in one call: the hash is handed over right after.
-          const r = await send(tx.to, tx.data)
-          onSigned?.(r.hash)
-          return r
+          // As the Relayer does: sign, hand over the hash, then broadcast.
+          const req = await wc.prepareTransactionRequest({ account: relayerKey, to: tx.to, data: tx.data, chain: null, type: 'eip1559' } as never)
+          const serialized = await relayerKey.signTransaction({ ...(req as object), chainId } as never)
+          const signedHash = keccak256(serialized)
+          onSigned?.(signedHash)
+          const hash = await pc.sendRawTransaction({ serializedTransaction: serialized })
+          expect(hash).toBe(signedHash)
+          return { hash, receipt: await pc.waitForTransactionReceipt({ hash }) }
         },
       })
       // An account created with the file as guardian in its Safe setup (#512), funded for gas.

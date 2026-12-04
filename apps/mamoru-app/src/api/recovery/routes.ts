@@ -13,7 +13,7 @@ import { allow, ipKey, RECOVERY_PER_IP } from '../auth/rate-limit.ts'
 import { site } from '../auth/routes.ts'
 import { guardianRecoveryFor } from '../ops-flags.ts'
 import { BASE } from '../sleeves.ts'
-import { credentialFree, newPasskeyProof, unboundFinishedRecovery } from './binding.ts'
+import { credentialFree, nameNewPasskey, newPasskeyProof, readGuardians, unboundFinishedRecovery } from './binding.ts'
 
 // otto/mamoru#497: a recovery with the recovery file, which is the guardian of the account's 7-day recovery module
 // (otto/mamoru#512): after 7 days a NEW passkey (its SafeWebAuthnSignerProxy, #496) becomes the owner, unless the live
@@ -141,9 +141,9 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     if (a instanceof Response) return a
     const now = c.var.now().getTime()
     const db = c.env.DB
-    // Unspent challenges are swept for every account; a spent one keeps the new passkey it named (the sign-in after the
-    // recovery reads it, even when the request's answer never arrived).
-    await db.prepare('DELETE FROM guardian_recovery_challenges WHERE used_at IS NULL AND expires_at < ?').bind(now - RECOVERY_CHALLENGE_TTL_MS).run()
+    // Swept for every account: unspent challenges, and spent ones that never named a passkey (a refused or failed prepare).
+    // One that named a passkey is kept (the sign-in after the recovery reads it, even when the request's answer never came).
+    await db.prepare('DELETE FROM guardian_recovery_challenges WHERE new_owner IS NULL AND expires_at < ?').bind(now - RECOVERY_CHALLENGE_TTL_MS).run()
     // No cap per account: anyone can name an account, so a cap there would let a stranger lock its owner out of recovery.
     // The IP bucket above bounds how many challenges anyone can hold.
     const nonce = randomNonce()
@@ -181,8 +181,6 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
       .first<ChallengeRow>()
     if (!ch) return apiError(c, 404, 'That request is not known or was already used. Start again.', 'RECOVERY_CHALLENGE_NOT_FOUND')
     if (ch.expires_at < now) return apiError(c, 410, 'That request expired. Start again.', 'RECOVERY_CHALLENGE_EXPIRED')
-    // An account created with its guardian in the Safe setup names it; the operator reads the chain for the others.
-    if (row.guardian && !isAddressEqual(row.guardian, guardian)) return apiError(c, 400, 'This recovery file cannot recover this account.', 'RECOVERY_PROOF_REFUSED')
     const text = { domain: a.domain, account: row.address, guardian, newOwner, chainIds: [row.chain_id], nonce: ch.nonce, issuedAt: ch.issued_at }
     try {
       await verifyRecoveryRequestProof({ message: proof.message, signature: proof.signature }, text, now, RECOVERY_CHALLENGE_TTL_MS)
@@ -199,6 +197,11 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     if (asserted !== np.credentialId || !(await newPasskeyProof((np as { assertion?: unknown }).assertion, xy, { challenge: ch.nonce, origin, rpId }))) {
       return apiError(c, 400, 'The new passkey did not sign this request. Start again.', 'RECOVERY_PASSKEY_REFUSED')
     }
+    // The file must be a guardian of this Safe now, read from the chain by the Worker itself (not the column, which can be
+    // stale or absent): nothing about the new passkey is written for a file that cannot recover this account.
+    const guardians = await readGuardians(c, row)
+    if (!guardians) return apiError(c, 503, 'The account could not be read just now. Try again in a minute.', 'OPERATOR_UNAVAILABLE')
+    if (!guardians.some((g) => isAddressEqual(g, guardian))) return apiError(c, 400, 'This recovery file cannot recover this account.', 'RECOVERY_PROOF_REFUSED')
     // A finished recovery whose passkey never signed in comes first: its holder signs in (and can cancel what follows).
     const unbound = await unboundFinishedRecovery(c, row)
     if (unbound) return apiError(c, 409, unbound === 'unknown' ? 'The account could not be read just now. Try again in a minute.' : 'This account was already recovered to a passkey that has not signed in yet. Sign in with it first.', 'RECOVERY_UNBOUND')
@@ -207,10 +210,6 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     if (otherId) return apiError(c, 409, 'This passkey was named with another id. Start again with the passkey you created.', 'RECOVERY_PASSKEY_REFUSED')
     // One credential, one account: never an account's own credential, never another account's recovery.
     if (!(await credentialFree(db, row.account_key, np.credentialId, ch.nonce))) return apiError(c, 409, 'This passkey cannot be used for this recovery. Create a new one and start again.', 'RECOVERY_PASSKEY_REFUSED')
-    await db
-      .prepare('UPDATE guardian_recovery_challenges SET guardian = ?, new_owner = ?, credential_id = ?, passkey_x = ?, passkey_y = ? WHERE nonce = ?')
-      .bind(guardian, newOwner, np.credentialId, xy.x, xy.y, ch.nonce)
-      .run()
     const forwarded = JSON.stringify({ guardian, newPasskey: xy, proof: { message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at, domain: a.domain })
     const r = await operatorPost(c, row, 'guardian-recovery/prepare', forwarded)
     if (r instanceof Response) return r
@@ -226,8 +225,9 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
         console.error(`guardian-recovery prepare refused for ${row.account_key}: ${why}`)
         return apiError(c, 502, 'Mamoru could not confirm what you are about to sign. Nothing was signed.', 'BUILD_MISMATCH')
       }
-      // The request that follows must name this prepare and no other.
-      await db.prepare('UPDATE guardian_recovery_challenges SET prepare_id = ? WHERE nonce = ?').bind((parsed as { prepareId: string }).prepareId, ch.nonce).run()
+      // Written only now, the operator having answered: the new passkey, and the prepare the request must name.
+      const named = await nameNewPasskey(db, row.account_key, ch.nonce, { guardian, newOwner, credentialId: np.credentialId, x: xy.x, y: xy.y, prepareId: (parsed as { prepareId: string }).prepareId })
+      if (!named) return apiError(c, 409, 'This passkey cannot be used for this recovery. Create a new one and start again.', 'RECOVERY_PASSKEY_REFUSED')
     }
     return pass(r)
   })

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { getAddress, pad, toHex, TransactionReceiptNotFoundError, zeroAddress, type Hex, type PublicClient } from 'viem'
+import { getAddress, pad, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, zeroAddress, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
@@ -35,7 +35,7 @@ const record: RecoveryRecord = { chainId: 8453, safe: ctx.address, guardian: fil
 type Request = { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: Address[] }
 const none: Request = { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
 
-function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[] } = {}) {
+function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean } = {}) {
   const sent: unknown[] = []
   const client = {
     getCode: async () => '0x6080',
@@ -45,6 +45,10 @@ function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; mo
       if (o.receipt === 'reverted') return { status: 'reverted', blockNumber: 10n }
       if (o.receipt === 'rpc-down') throw new Error('HTTP 429')
       throw new TransactionReceiptNotFoundError({ hash })
+    },
+    getTransaction: async ({ hash }: { hash: Hex }) => {
+      if (o.pendingTx) return { hash }
+      throw new TransactionNotFoundError({ hash })
     },
     call: async () => ({ data: '0x' }),
     readContract: async ({ functionName }: { functionName: string }) => {
@@ -155,10 +159,18 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     expect(taken.acc.guardianRecovery?.state).toBe('taken')
     expect(taken.acc.guardianRecoveryDone).toBeUndefined()
     expect(taken.op.ownerSetLock(ctx.accountKey)).toBeNull()
-    const sent = world()
+    // Its transaction still pending: not retried.
+    const sent = world({ pendingTx: true })
     sent.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: `0x${'ee'.repeat(32)}` }
     expect(await code(sent.op.prepareGuardianRecovery(ctx, {}))).toBe('RECOVERY_PENDING')
     expect(await code(sent.op.requestGuardianRecovery(ctx, {}))).toBe('RECOVERY_BUSY')
+    // Its transaction pending nowhere (dropped, replaced) or reverted: the file may send it again (single use on chain).
+    for (const o of [{}, { receipt: 'reverted' as const }]) {
+      const dropped = world(o)
+      dropped.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: `0x${'ee'.repeat(32)}`, reported: 'stale' }
+      expect(await code(dropped.op.prepareGuardianRecovery(ctx, {}))).toBe('BAD_REQUEST')
+      expect(await code(dropped.op.requestGuardianRecovery(ctx, {}))).toBe('PREPARE_NOT_FOUND')
+    }
   })
 
   test('while a relayed recovery waits, the owner set is locked and a second one is refused', async () => {
@@ -326,5 +338,22 @@ describe('the relay after the broadcast (#497)', () => {
       ['sending', `0x${'ab'.repeat(32)}`],
     ])
     expect(reads).toBeGreaterThan(1)
+  })
+
+  test('ops release: refused while a request waits on chain; otherwise ends the attempt (a finished one comes back), `all` drops both', async () => {
+    const waiting = world({ request: { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 2_000n, newOwners: [owner.address] } })
+    waiting.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0' }
+    expect(await code(waiting.op.releaseGuardianRecovery(ctx.accountKey, 'stuck since monday', false))).toBe('RECOVERY_PENDING')
+    const stuck = world()
+    expect(await code(stuck.op.releaseGuardianRecovery(ctx.accountKey, 'stuck since monday', false))).toBe('NO_RECOVERY_RECORD')
+    const done = { ...record, state: 'done' as const, owner: getAddress(`0x${'5b'.repeat(20)}`) }
+    stuck.acc.guardianRecoveryDone = done
+    stuck.acc.guardianRecovery = { ...record, state: 'taken' }
+    expect(await code(stuck.op.releaseGuardianRecovery(ctx.accountKey, 'short', false))).toBe('BAD_REQUEST')
+    expect(await stuck.op.releaseGuardianRecovery(ctx.accountKey, 'taken by an owner change, checked', false)).toEqual({ released: ['taken'], kept: 'done' })
+    expect(stuck.acc.guardianRecovery).toEqual(done)
+    expect(stuck.op.ownerSetLock(ctx.accountKey)).toBeNull()
+    expect(await stuck.op.releaseGuardianRecovery(ctx.accountKey, 'bound to the new owner, checked', true)).toEqual({ released: ['done'], kept: null })
+    expect(stuck.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
   })
 })

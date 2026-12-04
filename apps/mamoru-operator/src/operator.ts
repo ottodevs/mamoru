@@ -2326,19 +2326,23 @@ export class Operator {
   }
 
   /**
-   * otto/mamoru#497: the account's relayed request that may be sent again: still `sending`, with no transaction recorded
-   * (the hash is stored when the transaction is signed, before it leaves: none means it never left). Whoever lost the passkey can then retry with the
+   * otto/mamoru#497: the account's relayed request that may be sent again: still `sending`, and its transaction, if one
+   * was signed (the hash is stored then, before it leaves), pending nowhere. Whoever lost the passkey can then retry with the
    * file; the relay refuses unless the chain shows nothing waiting and the signed nonce unspent.
    */
-  private retryableRecovery(acc: AccountState): { recoveryNonce: string; guardian: string; owner: string } | null {
+  private async retryableRecovery(acc: AccountState): Promise<{ recoveryNonce: string; guardian: string; owner: string } | null> {
     const r = acc.guardianRecovery
-    return r && r.state === 'sending' && !r.txHash && r.chainId === this.cfg.chainId ? { recoveryNonce: r.recoveryNonce, guardian: r.guardian, owner: r.owner } : null
+    if (!r || r.state !== 'sending' || r.chainId !== this.cfg.chainId) return null
+    // Its transaction, when one was signed, must be pending nowhere: never mined (dropped, replaced) or mined and reverted.
+    // The signed request is single use (the module's nonce), so sending it again can never start two recoveries.
+    if (r.txHash && (await this.guardianRecoveryRelay().txPending(r.txHash as Hex).catch(() => true))) return null
+    return { recoveryNonce: r.recoveryNonce, guardian: r.guardian, owner: r.owner }
   }
 
   /**
-   * otto/mamoru#497: the account's current recovery attempt is over (cancelled on chain): the finished recovery kept apart
-   * before it, if any, takes its place again with its lock; otherwise nothing is left and the lock is free. The one way an
-   * attempt leaves `guardianRecovery`, so a finished record is never orphaned.
+   * otto/mamoru#497: the account's current recovery attempt is over (cancelled on chain, or released by ops): the finished
+   * recovery kept apart before it, if any, takes its place again with its lock; otherwise nothing is left and the lock is
+   * free. The one way an attempt leaves `guardianRecovery`, so a finished record is never orphaned.
    */
   private endRecoveryAttempt(acc: AccountState): void {
     if (acc.guardianRecoveryDone) {
@@ -2371,7 +2375,7 @@ export class Operator {
   async prepareGuardianRecovery(ctx: AccountContext, body: RecoveryPrepareBody): Promise<RecoveryToSign> {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
-    const retry = this.retryableRecovery(acc)
+    const retry = await this.retryableRecovery(acc)
     // A finished recovery does not block the next one (the new passkey may be lost in turn): the file starts it again.
     const finished = acc.guardianRecovery?.state === 'done'
     if (acc.guardianRecovery && !retry && !finished) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
@@ -2387,7 +2391,7 @@ export class Operator {
     // A request still `sending` with no transaction may be sent again (the relay checks its nonce is unspent): its record
     // holds the owner-set lock, so the retry takes the in-flight hold alone.
     // Its own record holds the owner-set lock for a retry and after a finished recovery: those take the in-flight hold alone.
-    const ownRecord = !!this.retryableRecovery(acc) || acc.guardianRecovery?.state === 'done' || (!acc.guardianRecovery && !!acc.guardianRecoveryDone)
+    const ownRecord = !!(await this.retryableRecovery(acc)) || acc.guardianRecovery?.state === 'done' || (!acc.guardianRecovery && !!acc.guardianRecoveryDone)
     const release = ownRecord ? this.recoveryRetryHold(ctx.accountKey) : this.ownerSetLock(ctx.accountKey)
     if (!release) throw new HttpError(409, 'RECOVERY_BUSY', 'this account is being updated or a recovery already waits, try again later')
     try {
@@ -2420,6 +2424,36 @@ export class Operator {
     } finally {
       release()
     }
+  }
+
+  /**
+   * otto/mamoru#497: the ops release of a recovery record stuck with its lock (a request that will never land, `taken`,
+   * `void`, a finished one an operator decides to settle). Refused while a request waits on chain (only an owner's cancel
+   * ends that) and while the account's record is being relayed. Ends the attempt as a cancel would (a finished record kept
+   * apart comes back); `all` also drops a finished one. Logged as an alert with the reason.
+   */
+  async releaseGuardianRecovery(accountKey: string, reason: string, all: boolean): Promise<{ released: string[]; kept: string | null }> {
+    const acc = this.store.state.accounts[accountKey]
+    if (!acc?.guardianRecovery && !acc?.guardianRecoveryDone) throw new HttpError(404, 'NO_RECOVERY_RECORD', 'this account has no recovery record')
+    if (reason.trim().length < 8) throw new HttpError(400, 'BAD_REQUEST', 'say why (at least 8 characters)')
+    if (this.ownerSetHeld.has(accountKey)) throw new HttpError(409, 'RECOVERY_BUSY', 'a recovery of this account is being relayed right now')
+    const rec = acc.guardianRecovery ?? acc.guardianRecoveryDone!
+    const r = await this.guardianRecoveryRelay().read(getAddress(rec.safe) as Address)
+    if (r.kind === 'unread') throw new HttpError(503, 'RECOVERY_READ_UNAVAILABLE', 'the Safe could not be read: nothing released')
+    if (r.kind === 'safe' && r.request) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery waits on chain: only an owner cancel ends it')
+    const released: string[] = []
+    if (acc.guardianRecovery && acc.guardianRecovery.state !== 'done') {
+      released.push(acc.guardianRecovery.state)
+      this.endRecoveryAttempt(acc)
+    }
+    if (all) {
+      for (const x of [acc.guardianRecovery, acc.guardianRecoveryDone]) if (x) released.push(x.state)
+      delete acc.guardianRecovery
+      delete acc.guardianRecoveryDone
+    }
+    this.store.save()
+    logErr('[alert]', `recovery record of ${accountKey.slice(0, 8)} released by ops (${released.join(',') || 'nothing'}): ${reason.slice(0, 200)}`)
+    return { released, kept: acc.guardianRecovery?.state ?? null }
   }
 
   /**
@@ -9691,6 +9725,8 @@ export class Operator {
   async provisionRemote(acc: AccountState): Promise<void> {
     const rs = acc.remote
     if (!rs || rs.ready || !acc.active || this.unfundable(acc, rs)) return
+    // otto/mamoru#497: never a Safe on another chain from owners a relayed recovery is changing (or changed).
+    if (acc.guardianRecovery || acc.guardianRecoveryDone) return
     const peer = this.cfg.remotePeers?.[rs.chainId]
     if (!peer) return
     const res = await peer.provision(this.remoteContext(acc, rs))
