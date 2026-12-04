@@ -228,7 +228,8 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const unknown = () => apiError(c, 504, 'No answer arrived. The recovery may have started: do not start another one, and check again in a few minutes.', 'RECOVERY_UNKNOWN')
     if (r instanceof Response) return r.status === 503 ? unknown() : r
     // A gateway between the Worker and the operator that gave up answers 502/504/52x: the same unknown.
-    if (r.status === 502 || r.status === 504 || (r.status >= 520 && r.status <= 527)) return unknown()
+    // An operator error that is not one of its coded refusals (500) may come after the send: also unknown.
+    if (r.status === 500 || r.status === 502 || r.status === 504 || (r.status >= 520 && r.status <= 527)) return unknown()
     if (r.status === 200) {
       try {
         const done = JSON.parse(r.text) as { state?: unknown; chainId?: unknown; safe?: unknown; newOwner?: unknown; executeAfter?: unknown; txHash?: unknown }
