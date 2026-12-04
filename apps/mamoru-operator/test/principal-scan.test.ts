@@ -27,33 +27,37 @@ const amounts = (a0: bigint, a1: bigint) => encodeAbiParameters([{ type: 'uint12
 type Ev = { block: number; tx: Hex; idx: number; address: Address; topics: Hex[]; data: Hex }
 const chain: Ev[] = []
 const tx = (n: number) => pad(toHex(n), { size: 32 })
-function mint(block: number, t: Hex, id: bigint, to: Address, a0: bigint, a1: bigint) {
-  chain.push({ block, tx: t, idx: chain.length, address: POOL, topics: encodeEventTopics({ abi: poolAbi, eventName: 'Mint', args: { owner: NPM, tickLower: -10, tickUpper: 10 } }) as Hex[], data: encodeAbiParameters([{ type: 'address' }, { type: 'uint128' }, { type: 'uint256' }, { type: 'uint256' }], [NPM, 1n, a0, a1]) })
-  chain.push({ block, tx: t, idx: chain.length, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'Transfer', args: { from: zeroAddress, to, tokenId: id } }) as Hex[], data: '0x' })
-  chain.push({ block, tx: t, idx: chain.length, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'IncreaseLiquidity', args: { tokenId: id } }) as Hex[], data: amounts(a0, a1) })
-}
-const decrease = (block: number, t: Hex, id: bigint, a0: bigint, a1: bigint) => chain.push({ block, tx: t, idx: chain.length, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'DecreaseLiquidity', args: { tokenId: id } }) as Hex[], data: amounts(a0, a1) })
-mint(100, tx(1), 7n, SAFE, 1000n, 2000n)
-mint(100, tx(2), 9n, OTHER, 5n, 5n)
-decrease(200, tx(3), 7n, 1100n, 1900n)
-mint(200, tx(3), 8n, SAFE, 1050n, 1950n)
-decrease(300, tx(4), 8n, 1060n, 1940n)
-// What makes a mint the Safe's own (security reviews of #538): the Safe executed the transaction (its ExecutionSuccess)
-// and paid the minted pool exactly the IncreaseLiquidity amounts in the pool's two tokens.
+// The events a real mint emits, in their order: the payment pulled in the pool's mint callback (ERC-20 Transfers to the
+// pool), the pool's Mint, the position manager's ERC-721 Transfer from 0x0 and its IncreaseLiquidity. An own transaction
+// ends with the Safe's ExecutionSuccess (security reviews of #538: the Safe executed it).
 const poolEntry = baseRegistry.entries.find((e) => e.name === POOL_NAME) as { token0: string; token1: string }
 const TOKEN0 = address(poolEntry.token0 as never, baseRegistry)
 const TOKEN1 = address(poolEntry.token1 as never, baseRegistry)
 const erc20 = parseAbi(['event Transfer(address indexed from, address indexed to, uint256 value)'])
 const safeAbi = parseAbi(['event ExecutionSuccess(bytes32 txHash, uint256 payment)'])
 const erc20Transfer = (block: number, t: Hex, token: Address, from: Address, to: Address, value: bigint): Ev => ({ block, tx: t, idx: chain.length, address: token, topics: encodeEventTopics({ abi: erc20, eventName: 'Transfer', args: { from, to } }) as Hex[], data: encodeAbiParameters([{ type: 'uint256' }], [value]) })
-const executed = (block: number, t: Hex): Ev => ({ block, tx: t, idx: chain.length, address: SAFE, topics: encodeEventTopics({ abi: safeAbi, eventName: 'ExecutionSuccess' }) as Hex[], data: encodeAbiParameters([{ type: 'bytes32' }, { type: 'uint256' }], [pad('0x01', { size: 32 }), 0n]) })
-function ownPay(block: number, t: Hex, a0: bigint, a1: bigint) {
-  chain.push(erc20Transfer(block, t, TOKEN0, SAFE, POOL, a0))
-  chain.push(erc20Transfer(block, t, TOKEN1, SAFE, POOL, a1))
-  chain.push(executed(block, t))
+const executedBy = (who: Address) => (block: number, t: Hex): Ev => ({ block, tx: t, idx: chain.length, address: who, topics: encodeEventTopics({ abi: safeAbi, eventName: 'ExecutionSuccess' }) as Hex[], data: encodeAbiParameters([{ type: 'bytes32' }, { type: 'uint256' }], [pad('0x01', { size: 32 }), 0n]) })
+const executed = executedBy(SAFE)
+function mint(block: number, t: Hex, id: bigint, to: Address, a0: bigint, a1: bigint, payer: Address = to) {
+  chain.push(erc20Transfer(block, t, TOKEN0, payer, POOL, a0))
+  chain.push(erc20Transfer(block, t, TOKEN1, payer, POOL, a1))
+  chain.push({ block, tx: t, idx: chain.length, address: POOL, topics: encodeEventTopics({ abi: poolAbi, eventName: 'Mint', args: { owner: NPM, tickLower: -10, tickUpper: 10 } }) as Hex[], data: encodeAbiParameters([{ type: 'address' }, { type: 'uint128' }, { type: 'uint256' }, { type: 'uint256' }], [NPM, 1n, a0, a1]) })
+  chain.push({ block, tx: t, idx: chain.length, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'Transfer', args: { from: zeroAddress, to, tokenId: id } }) as Hex[], data: '0x' })
+  chain.push({ block, tx: t, idx: chain.length, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'IncreaseLiquidity', args: { tokenId: id } }) as Hex[], data: amounts(a0, a1) })
 }
-ownPay(100, tx(1), 1000n, 2000n)
-ownPay(200, tx(3), 1050n, 1950n)
+const decrease = (block: number, t: Hex, id: bigint, a0: bigint, a1: bigint) => chain.push({ block, tx: t, idx: chain.length, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'DecreaseLiquidity', args: { tokenId: id } }) as Hex[], data: amounts(a0, a1) })
+mint(100, tx(1), 7n, SAFE, 1000n, 2000n)
+chain.push(executed(100, tx(1)))
+mint(100, tx(2), 9n, OTHER, 5n, 5n)
+chain.push(executedBy(OTHER)(100, tx(2)))
+decrease(200, tx(3), 7n, 1100n, 1900n)
+mint(200, tx(3), 8n, SAFE, 1050n, 1950n)
+chain.push(executed(200, tx(3)))
+decrease(300, tx(4), 8n, 1060n, 1940n)
+chain.push(executed(300, tx(4)))
+/** The ids of the Safe's four moves, as the chain fixture logs them. */
+const MOVE_IDS = chain.filter((e) => e.address === NPM && (e.topics[0] === encodeEventTopics({ abi: npmAbi, eventName: 'IncreaseLiquidity' })[0] || e.topics[0] === encodeEventTopics({ abi: npmAbi, eventName: 'DecreaseLiquidity' })[0]) && e.tx !== tx(2)).map((e) => `${e.tx}:${e.idx}`)
+
 /** Position NFTs anyone minted to the Safe (it paid nothing), each with its liquidity: `n` of them at block 150. */
 function airdrops(n: number): Ev[] {
   const out: Ev[] = []
@@ -118,16 +122,81 @@ describe('principal scan (otto/mamoru#519)', () => {
     expect(principalWire(s, [])!.complete).toBe(true)
   })
 
-  test('security review #538: a non-zero payment from the Safe in the same transaction, but not to the minted pool, or a mint the Safe did not send: not its own', async () => {
+  test('security review #538: a mint to the Safe inside a transaction it executed, but in another execution: not its own', async () => {
+    // One transaction: the Safe executes something (its ExecutionSuccess), then another account's execution mints to it.
     const t = pad(toHex(21_000), { size: 32 })
-    const sneaky: Ev[] = spoof().map((e) => ({ ...e, tx: t }))
-    sneaky.push({ ...erc20Transfer(160, t, TOKEN0, SAFE, OTHER, 7n), idx: 3010 }) // the Safe paid someone, not the pool; no ExecutionSuccess
-    const { d, calls } = deps(1_000, { extra: sneaky })
+    const ev: Ev[] = []
+    const at = (e: Ev, i: number): Ev => ({ ...e, idx: 4000 + i })
+    ev.push(at(erc20Transfer(170, t, TOKEN0, SAFE, OTHER, 7n), 0))
+    ev.push(at(executed(170, t), 1))
+    ev.push(at(erc20Transfer(170, t, TOKEN0, OTHER, POOL, 5n), 2))
+    ev.push(at(erc20Transfer(170, t, TOKEN1, OTHER, POOL, 5n), 3))
+    ev.push(at({ block: 170, tx: t, idx: 0, address: POOL, topics: encodeEventTopics({ abi: poolAbi, eventName: 'Mint', args: { owner: NPM, tickLower: -10, tickUpper: 10 } }) as Hex[], data: encodeAbiParameters([{ type: 'address' }, { type: 'uint128' }, { type: 'uint256' }, { type: 'uint256' }], [NPM, 1n, 5n, 5n]) }, 4))
+    ev.push(at({ block: 170, tx: t, idx: 0, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'Transfer', args: { from: zeroAddress, to: SAFE, tokenId: 61_000n } }) as Hex[], data: '0x' }, 5))
+    ev.push(at({ block: 170, tx: t, idx: 0, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'IncreaseLiquidity', args: { tokenId: 61_000n } }) as Hex[], data: amounts(5n, 5n) }, 6))
+    ev.push(at(executedBy(OTHER)(170, t), 7))
+    const { d, calls } = deps(1_000, { extra: ev })
     let s = fresh()
     for (let i = 0; i < 10 && !s.caught; i++) s = await scanStep(s, SAFE, baseRegistry, d, { left: SCAN_READS_PER_RUN })
     expect(Object.keys(s.tokens).sort()).toEqual(['7', '8'])
-    expect(s.rejected).toEqual(['60000'])
+    expect(calls.receipts).toBe(3) // read once (the Safe executed in it), found not its own
+    expect(principalWire(s, [])!.complete).toBe(true)
+  })
+
+  test('review #538 r2 P1: a mint the Safe sent that does not check out (paid by someone else) keeps the account incomplete', async () => {
+    const t = pad(toHex(22_000), { size: 32 })
+    const ev: Ev[] = []
+    const at = (e: Ev, i: number): Ev => ({ ...e, idx: 5000 + i })
+    ev.push(at(erc20Transfer(180, t, TOKEN0, OTHER, POOL, 5n), 0))
+    ev.push(at(erc20Transfer(180, t, TOKEN1, OTHER, POOL, 5n), 1))
+    ev.push(at({ block: 180, tx: t, idx: 0, address: POOL, topics: encodeEventTopics({ abi: poolAbi, eventName: 'Mint', args: { owner: NPM, tickLower: -10, tickUpper: 10 } }) as Hex[], data: encodeAbiParameters([{ type: 'address' }, { type: 'uint128' }, { type: 'uint256' }, { type: 'uint256' }], [NPM, 1n, 5n, 5n]) }, 2))
+    ev.push(at({ block: 180, tx: t, idx: 0, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'Transfer', args: { from: zeroAddress, to: SAFE, tokenId: 62_000n } }) as Hex[], data: '0x' }, 3))
+    ev.push(at({ block: 180, tx: t, idx: 0, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'IncreaseLiquidity', args: { tokenId: 62_000n } }) as Hex[], data: amounts(5n, 5n) }, 4))
+    ev.push(at(executed(180, t), 5))
+    const { d } = deps(1_000, { extra: ev })
+    let s = fresh()
+    for (let i = 0; i < 10 && !s.caught; i++) s = await scanStep(s, SAFE, baseRegistry, d, { left: SCAN_READS_PER_RUN })
+    expect(s.tokens['62000']).toEqual({ pool: '', mintTx: t })
+    expect(principalWire(s, [])!.complete).toBe(false)
+  })
+
+  test('security review #538: one receipt per mint transaction, however many ids it minted', async () => {
+    const t = pad(toHex(23_000), { size: 32 })
+    const ev: Ev[] = []
+    let i = 0
+    const at = (e: Ev): Ev => ({ ...e, idx: 6000 + i++ })
+    for (const id of [63_000n, 63_001n, 63_002n]) {
+      ev.push(at(erc20Transfer(190, t, TOKEN0, SAFE, POOL, 3n)))
+      ev.push(at(erc20Transfer(190, t, TOKEN1, SAFE, POOL, 4n)))
+      ev.push(at({ block: 190, tx: t, idx: 0, address: POOL, topics: encodeEventTopics({ abi: poolAbi, eventName: 'Mint', args: { owner: NPM, tickLower: -10, tickUpper: 10 } }) as Hex[], data: encodeAbiParameters([{ type: 'address' }, { type: 'uint128' }, { type: 'uint256' }, { type: 'uint256' }], [NPM, 1n, 3n, 4n]) }))
+      ev.push(at({ block: 190, tx: t, idx: 0, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'Transfer', args: { from: zeroAddress, to: SAFE, tokenId: id } }) as Hex[], data: '0x' }))
+      ev.push(at({ block: 190, tx: t, idx: 0, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'IncreaseLiquidity', args: { tokenId: id } }) as Hex[], data: amounts(3n, 4n) }))
+    }
+    ev.push(at(executed(190, t)))
+    const { d, calls } = deps(1_000, { extra: ev })
+    let s = fresh()
+    for (let k = 0; k < 10 && !s.caught; k++) s = await scanStep(s, SAFE, baseRegistry, d, { left: SCAN_READS_PER_RUN })
+    expect(Object.keys(s.tokens).sort()).toEqual(['63000', '63001', '63002', '7', '8'])
+    expect(Object.values(s.tokens).every((x) => x.pool === POOL_NAME)).toBe(true)
     expect(calls.receipts).toBe(3)
+  })
+
+  test('review #538 r2: a scan of an older version is dropped and done again', () => {
+    const old = { ...fresh(), v: 1, tokens: { '99': { pool: POOL_NAME, mintTx: '0x' } }, moves: [{ tokenId: '99', pool: POOL_NAME, dir: 'in' as const, amount0: '1', amount1: '1', logIndex: 1, txHash: '0x', block: '1', t: 1 }], through: '900', caught: true }
+    const again = scanFrom(old, { block: 50n, proven: true })
+    expect(again).toMatchObject({ through: null, caught: false, tokens: {}, moves: [] })
+    expect(principalWire(old, [])!.complete).toBe(false)
+  })
+
+  test('review #538 r2 P1: a caught-up scan that opens a window and runs out of budget is no longer caught up', async () => {
+    const { d } = deps(1_000)
+    const done = await scanStep(fresh(), SAFE, baseRegistry, d, { left: 50 })
+    expect(done.caught).toBe(true)
+    const { d: later } = deps(2_000)
+    const open = await scanStep(done, SAFE, baseRegistry, later, { left: 2 })
+    expect(open.window).toBeDefined()
+    expect(open.caught).toBe(false)
+    expect(principalWire(open, [])!.complete).toBe(false)
   })
 
   test('reconstructs every move of the Safe\'s positions from finalized history; another Safe\'s are left out', async () => {
@@ -162,10 +231,11 @@ describe('principal scan (otto/mamoru#519)', () => {
     const { d } = deps()
     const s = await scanStep(fresh(), SAFE, baseRegistry, d, { left: 4 })
     expect(s.through).toBeNull()
-    // Head, mints, payments, then the first mint's receipt: 7 is verified and kept; 8's receipt waits for the next run.
-    expect(s.window).toMatchObject({ to: '1000', chunk: 0 })
+    // Head, mints, the Safe's UserOperations, its own executions: the receipts wait for the next run.
+    expect(s.window).toMatchObject({ to: '1000', chunk: 0, checked: [] })
     expect(s.window!.mints!.length).toBe(2)
-    expect(Object.keys(s.tokens)).toEqual(['7'])
+    expect(s.window!.executed!.length).toBe(3)
+    expect(Object.keys(s.tokens)).toEqual([])
   })
 
   test('hold() is checked before every read: it stops the run, keeping what was read', async () => {
@@ -174,7 +244,7 @@ describe('principal scan (otto/mamoru#519)', () => {
     const s = await scanStep(fresh(), SAFE, baseRegistry, d, { left: 50, hold: () => reads++ >= 2 })
     expect(calls.finalized + calls.logs).toBe(2)
     expect(s.window!.mints).toBeDefined()
-    expect(s.window!.paid).toBeUndefined()
+    expect(s.window!.executed).toBeUndefined()
   })
 
   test('security review #538: 500 airdropped position NFTs: bounded reads per run, never in the tokens, never hold complete back', async () => {
@@ -279,6 +349,6 @@ describe('the scan\'s own loop (review #538 P0)', () => {
     const out = await withReceipts(snapshot(), source, async () => (reads++, null), async () => (reads++, 0n), async () => (reads++, 1_000n))
     expect(reads).toBe(0)
     expect(out.receipts[0]!.principal).toMatchObject({ complete: true })
-    expect(out.receipts[0]!.principal!.moves.map((m) => m.id)).toEqual([`${tx(1)}:2`, `${tx(3)}:6`, `${tx(3)}:9`, `${tx(4)}:10`])
+    expect(out.receipts[0]!.principal!.moves.map((m) => m.id)).toEqual(MOVE_IDS)
   })
 })
