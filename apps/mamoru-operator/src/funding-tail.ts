@@ -38,7 +38,7 @@ export const WATCHED_SAFE_IDLE_MS = FUNDING_TAIL_MS
 
 export const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
 
-export type TailWatch = Pick<ChainTail, 'learn' | 'watching' | 'reached' | 'onLogs'>
+export type TailWatch = Pick<ChainTail, 'learn' | 'watching' | 'reached' | 'onLogs' | 'answer'>
 
 const topicOf = (a: string) => `0x${a.slice(2).toLowerCase().padStart(64, '0')}`
 const ADDRESS_TOPIC = /^0x0{24}([0-9a-f]{40})$/
@@ -76,7 +76,8 @@ export class FundingTailWatch {
   /**
    * otto/mamoru#541: Safe (lowercase) to the tail's cursor when it (re)entered the list. Logs of it the tail told before
    * were not recorded (a pruned Safe's selections may still be read: they are left to the tail's TTL, and learn does not
-   * rewind a live one), so only reads at or after this block are covered.
+   * rewind a live one; or a proxy request's selection covered them). A read before this block is covered only when the
+   * tail holds no log of the Safe from after the read up to it (covers).
    */
   private readonly enteredAt = new Map<string, bigint>()
   /** Safe (lowercase) to when a funding read last asked for it (ms). */
@@ -124,13 +125,22 @@ export class FundingTailWatch {
     const s = safe.toLowerCase()
     if (!r.deployed || r.at === undefined || !this.safes.has(s) || !isChainId(this.chainId)) return false
     if (r.at < this.reorgAt + FUNDING_REORG_SETTLE_MS) return false
-    if (r.block < (this.enteredAt.get(s) ?? 0n)) return false
+    const entered = this.enteredAt.get(s) ?? 0n
+    if (r.block < entered && !this.quietBetween(s, r.block + 1n, entered)) return false
     const last = this.lastAt.get(s)
     if (last !== undefined && last > r.block) return false
     const cursor = this.tail.reached()
     const behind = Math.max(0, this.now() - r.at - FUNDING_TAIL_BEHIND_MS)
     if (cursor === null || cursor < r.block + (behind > 0 ? secondsToBlocks(this.chainId, Math.floor(behind / 1000)) : 0n)) return false
     return safeSelections(s, this.tokens).every((sel) => this.tail.watching(sel, r.block))
+  }
+
+  /** otto/mamoru#541: whether the tail covers [from, to] for every selection of `safe` and holds no log of it there. */
+  private quietBetween(safe: string, from: bigint, to: bigint): boolean {
+    return safeSelections(safe, this.tokens).every((sel) => {
+      const logs = this.tail.answer(sel, from, to, false)
+      return typeof logs !== 'string' && logs.length === 0
+    })
   }
 
   close(): void {

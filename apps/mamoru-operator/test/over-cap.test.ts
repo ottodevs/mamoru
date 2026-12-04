@@ -13,7 +13,7 @@ import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { answerAggregate3 } from './fake-multicall.ts'
 import type { AccountState, ArmedActivation, StateStore } from '../src/state.ts'
 import type { TailEvent } from '../src/chain-tail.ts'
-import type { Selection } from '../src/hypersync.ts'
+import type { RpcLog, Selection } from '../src/hypersync.ts'
 
 const RELAYER = `0x${'7'.repeat(40)}` as const
 const TO = getAddress(`0x${'c'.repeat(40)}`)
@@ -3320,6 +3320,8 @@ describe('funding kept while the chain tail watches the Safe', () => {
       learn: (sel: Selection) => (t.learned.push(sel), true),
       watching: (_sel: Selection, from: bigint) => t.on && from >= 100n,
       reached: () => 10_000n,
+      // otto/mamoru#541: no log of the Safe held between the read and where the tail was when the watch began.
+      answer: (_sel: Selection, _from: bigint, _to: bigint, _count?: boolean): RpcLog[] => [],
       onLogs: (fn: (e: TailEvent) => void) => (fns.push(fn), () => {}),
       tell: (e: TailEvent) => fns.forEach((f) => f(e)),
     }
