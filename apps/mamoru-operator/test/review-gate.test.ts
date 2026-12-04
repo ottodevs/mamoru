@@ -140,6 +140,14 @@ describe('review gate (otto/mamoru#502)', () => {
     expect((await period(s, 'acc1'))[0]).toBe('full:out-of-band')
   })
 
+  test('a position out of its range at the full review (its wait and cooldown run on time): every review full', async () => {
+    const s = setup({ [POOL_A]: 300, [POOL_B]: -5_000 })
+    await period(s, 'acc1')
+    s.gate.noteFull('acc1', view(s.clock.t, { pools: [{ address: POOL_A, tick: 300 }, { address: POOL_B, tick: -5_000 }] }))
+    s.clock.t += 20_000
+    expect((await period(s, 'acc1'))[0]).toBe('full:out-of-range')
+  })
+
   test('an hour since the last full review: full', async () => {
     const s = setup()
     await period(s, 'acc1')
