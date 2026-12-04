@@ -5,7 +5,8 @@ import { useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { useApi } from '../api/client.ts'
-import { queryKeys, useSession } from '../api/queries.ts'
+import { queryKeys, useConfig, useSession } from '../api/queries.ts'
+import { shortAddress } from '../lib/passkey.ts'
 import { showToast } from './toast.tsx'
 import { BottomBar, MainTabs, tabsFor, type TabDots } from './tabs.tsx'
 import { Brand } from './ui.tsx'
@@ -17,6 +18,8 @@ export const LANDING_URL = 'https://mamoru.lol'
 export const navCopy = {
   logOut: 'Log out',
   logOutFailed: 'Could not log out. Try again.',
+  // otto/mamoru#531, behind the /ops flag signin_env_hint.
+  env: { prod: 'Production', beta: 'Beta' },
 }
 
 /**
@@ -53,6 +56,9 @@ export function LogOut() {
 export function TopNav({ live, dots }: { live?: ReactNode; dots?: TabDots }) {
   const session = useSession()
   const tabs = tabsFor(!!session.data?.accountKey)
+  // otto/mamoru#531: with signin_env_hint on for this host, the signed-in account and its environment, before LOG OUT.
+  const envHint = useConfig().data?.envHint
+  const address = session.data?.accountKey ? session.data.address : undefined
   return (
     <>
       <header className="top-nav">
@@ -60,6 +66,11 @@ export function TopNav({ live, dots }: { live?: ReactNode; dots?: TabDots }) {
         <MainTabs tabs={tabs} dots={dots} />
         <div className="top-nav-end">
           {live}
+          {envHint && address ? (
+            <span className="nav-account" data-testid="nav-account" data-env={envHint}>
+              <span>{shortAddress(address)}</span> · <span>{navCopy.env[envHint]}</span>
+            </span>
+          ) : null}
           {session.data?.accountKey ? <LogOut /> : null}
         </div>
       </header>

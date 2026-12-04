@@ -24,7 +24,8 @@ import { ens } from './ens/routes.ts'
 import { feedbackRoutes, type MattermostFetch } from './feedback.ts'
 import { engineSettingsRoutes } from './engine-settings.ts'
 import { sessionSleeves } from './sleeves.ts'
-import { accountFlagsFor } from './ops-flags.ts'
+import { accountFlagsFor, signinEnvHint } from './ops-flags.ts'
+import { envOfHostname } from './accounts/env-of-host.ts'
 import type { RemoteRegistry } from './remote.ts'
 import type { ApyCache, Fetcher } from './apy/source.ts'
 
@@ -84,7 +85,7 @@ export function createApp(options: AppOptions = {}) {
   app.use('/api/*', sameOrigin)
   app.use('/api/accounts/:accountKey/*', accountReadLimit)
 
-  app.get('/api/config', (c) => {
+  app.get('/api/config', async (c) => {
     const base: AppConfig = {
       mode: c.var.settings.mode,
       chainId: c.var.settings.chainId,
@@ -94,6 +95,9 @@ export function createApp(options: AppOptions = {}) {
     }
     // Live funds: the operator moves funds; the engine Worker stays read-only (CORE_DRY_RUN unchanged).
     const config: AppConfig = liveFunds(c.env) ? { ...base, banner: { kind: 'live', text: LIVE_BANNER }, fundsGate: 'live', dryRun: false, capUsdc: LIVE_CAP_USDC } : base
+    // otto/mamoru#531: only on app.mamoru.lol and beta.mamoru.lol (any other host fails closed), when the flag covers it.
+    const env = envOfHostname(new URL(c.req.url).hostname)
+    if (env && (await signinEnvHint(c.env.DB, env))) config.envHint = env
     return c.json(config)
   })
 

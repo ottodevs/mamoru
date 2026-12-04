@@ -126,20 +126,28 @@ export async function createOwnerPasskey(challenge: SignInChallenge): Promise<Pi
 
 const PASSKEY_LABEL = 'Mamoru account'
 
-/** "Mamoru 0x1234…abcd": the account's short address, so passkeys of several accounts can be told apart. No email, no personal data. */
-export function passkeyLabel(address: string): string {
-  return /^0x[0-9a-fA-F]{40}$/.test(address) ? `Mamoru ${address.slice(0, 6)}…${address.slice(-4)}` : PASSKEY_LABEL
+/** "0x1234…abcd": an account's short address. */
+export function shortAddress(address: string): string {
+  return `${address.slice(0, 6)}…${address.slice(-4)}`
+}
+
+/**
+ * "Mamoru 0x1234…abcd": the account's short address, so passkeys of several accounts can be told apart. No email, no
+ * personal data. otto/mamoru#531: `beta` (the signin_env_hint flag on beta) names it "Mamoru beta 0x1234…abcd".
+ */
+export function passkeyLabel(address: string, beta = false): string {
+  return /^0x[0-9a-fA-F]{40}$/.test(address) ? `Mamoru ${beta ? 'beta ' : ''}${shortAddress(address)}` : PASSKEY_LABEL
 }
 
 /**
  * otto/mamoru#489: renames the passkey in the user's password manager to the short account address
  * (WebAuthn signalCurrentUserDetails, where the browser has it). `userId` is the user handle: base64url. Best effort.
  */
-export function labelPasskey(userId: string | null | undefined, address: string | undefined): void {
+export function labelPasskey(userId: string | null | undefined, address: string | undefined, beta = false): void {
   if (!userId || !address) return
   const signal = (PublicKeyCredential as unknown as { signalCurrentUserDetails?: (o: { rpId: string; userId: string; name: string; displayName: string }) => Promise<void> }).signalCurrentUserDetails
   if (typeof signal !== 'function') return
-  const label = passkeyLabel(address)
+  const label = passkeyLabel(address, beta)
   void signal.call(PublicKeyCredential, { rpId: location.hostname, userId, name: label, displayName: label }).catch(() => undefined)
 }
 

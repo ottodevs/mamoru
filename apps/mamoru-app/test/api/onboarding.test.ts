@@ -41,6 +41,48 @@ describe('config', () => {
   })
 })
 
+describe('config: signin_env_hint (otto/mamoru#531)', () => {
+  let t = 0
+  const flag = (h: ReturnType<typeof harness>, enabled: 0 | 1, accounts: string | null) =>
+    h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('signin_env_hint', ?, 'ot', 'test', ?, ?)`).run(enabled, `2026-12-04T00:00:${String(t++ % 60).padStart(2, '0')}Z`, accounts)
+  const hint = async (h: ReturnType<typeof harness>, host: string) => ((await (await h.app.request(`https://${host}/api/config`, {}, h.env)).json()) as AppConfig).envHint
+
+  test('off by default: no envHint on either host', async () => {
+    const h = harness()
+    expect(await hint(h, 'app.mamoru.lol')).toBeUndefined()
+    expect(await hint(h, 'beta.mamoru.lol')).toBeUndefined()
+  })
+
+  test('scoped by environment: prod only, beta only, both, then off', async () => {
+    const h = harness()
+    flag(h, 1, 'prod')
+    expect(await hint(h, 'app.mamoru.lol')).toBe('prod')
+    expect(await hint(h, 'beta.mamoru.lol')).toBeUndefined()
+    flag(h, 1, 'beta')
+    expect(await hint(h, 'app.mamoru.lol')).toBeUndefined()
+    expect(await hint(h, 'beta.mamoru.lol')).toBe('beta')
+    flag(h, 1, '*')
+    expect(await hint(h, 'app.mamoru.lol')).toBe('prod')
+    expect(await hint(h, 'beta.mamoru.lol')).toBe('beta')
+    flag(h, 0, null)
+    expect(await hint(h, 'app.mamoru.lol')).toBeUndefined()
+  })
+
+  test('any other host stays off, whatever the row says', async () => {
+    const h = harness()
+    flag(h, 1, '*')
+    expect(await hint(h, 'mamoru-app.example.workers.dev')).toBeUndefined()
+  })
+
+  test('a broken flags read answers off and the config still serves', async () => {
+    const h = harness()
+    h.db.raw.exec('DROP TABLE ops_flag_changes')
+    const res = await h.app.request('https://app.mamoru.lol/api/config', {}, h.env)
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as AppConfig).envHint).toBeUndefined()
+  })
+})
+
 describe('session', () => {
   test('401 before onboarding', async () => {
     const res = await harness().request('/api/session')

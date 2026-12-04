@@ -3,7 +3,7 @@ import { useNavigate } from '@tanstack/react-router'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { downloadJson, kitFilename } from '../lib/download.ts'
-import { queryKeys, usePossessionChallenge, useRegistrationChallenge } from '../api/queries.ts'
+import { queryKeys, useConfig, usePossessionChallenge, useRegistrationChallenge } from '../api/queries.ts'
 import { errorText, useOwnerAction } from '../lib/owner-flow.ts'
 import { createOwnerPasskey, labelPasskey, proveOwnerPasskey } from '../lib/passkey.ts'
 import { rememberCredential } from '../lib/passkey-sign.ts'
@@ -110,6 +110,7 @@ export function Onboarding({ onSignIn }: { onSignIn: () => void }) {
   const qc = useQueryClient()
   const navigate = useNavigate()
   const [go, setGo] = useState(false)
+  const envHint = useConfig().data?.envHint
   const owner = useMutation({
     mutationFn: async () => {
       // Fetched ahead while the screen is up; a stale one is replaced first. One challenge is one attempt.
@@ -123,7 +124,7 @@ export function Onboarding({ onSignIn }: { onSignIn: () => void }) {
         const possession = await proveOwnerPasskey(possess, made.passkey.credentialId, signatureCopy.create.notSaved)
         const created = await api.createOwner({ ...made, possession })
         rememberCredential(created.accountKey, made.passkey.credentialId)
-        labelPasskey(userId, created.address)
+        labelPasskey(userId, created.address, envHint === 'beta')
         return created
       } catch (e) {
         void ready.refetch()

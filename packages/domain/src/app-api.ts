@@ -10,6 +10,8 @@ export type AppConfig = {
   fundsGate: 'closed' | 'lab' | 'live'
   dryRun: boolean
   capUsdc?: string        // live only: hard cap per account, base units
+  /** otto/mamoru#531: the /ops flag signin_env_hint covers this host's environment; the value is that environment. Absent = off. */
+  envHint?: 'prod' | 'beta'
 }
 
 // GET /api/session -> 200 SessionView | 401
