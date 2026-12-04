@@ -197,12 +197,26 @@ export function positionUsdc(p: PoolPosition, sqrtPriceX96: bigint, registry: Re
  * `undeployed`: the caller read this Safe without code moments ago and nothing of it moved since (otto/mamoru#456, the
  * funding display only): it is reported undeployed without asking eth_getCode again.
  */
+/** The tokens whose balance of a Safe readSafe reads: both tokens of every USDC pool. */
+export function safeTokenNames(registry: Registry): string[] {
+  return [...new Set(usdcPools(registry).flatMap((p) => [entry(p, registry).token0!, entry(p, registry).token1!]))]
+}
+
+/**
+ * otto/mamoru#501: every contract whose balance of a Safe readSafe reads (the pools' tokens, the USDC vaults' shares, the
+ * position NFTs), lowercase: what the chain tail watches Transfers of for funding.
+ */
+export function safeBalanceContracts(registry: Registry): string[] {
+  const names = [...safeTokenNames(registry), ...usdcVaults(registry), 'NonfungiblePositionManager']
+  return [...new Set(names.map((n) => address(n, registry).toLowerCase()))].sort()
+}
+
 export async function readSafe(client: PublicClient, safe: Address, registry: Registry, opts: { admitted?: readonly bigint[]; undeployed?: boolean } = {}): Promise<SafeRead> {
   const pools = usdcPools(registry)
   const live = livePool(registry)
   const npm = address('NonfungiblePositionManager', registry)
   const multicall3 = multicall3Of(registry)
-  const tokenNames = [...new Set(pools.flatMap((p) => [entry(p, registry).token0!, entry(p, registry).token1!]))]
+  const tokenNames = safeTokenNames(registry)
   const first = new Batch(client, multicall3, undefined)
   const blockRead = first.add(blockNumberRead(client, multicall3))
   const ethRead = first.add(balanceRead(client, multicall3, safe))

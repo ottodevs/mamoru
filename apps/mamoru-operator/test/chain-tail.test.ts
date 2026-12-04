@@ -826,7 +826,7 @@ describe('listeners and watching', () => {
     expect(tail.stats().cursor).toBe('1005')
   })
 
-  test('watching: covered from the block the selection was first read at, ahead of the cursor too; not when stalled or stopped', async () => {
+  test('watching: from the block the selection was first read at up to the cursor; not ahead of it, when stalled, unwitnessed or stopped', async () => {
     const c = chain(1_000n)
     const { tail, advance } = tailOver(c, { periodMs: 10_000 })
     expect(tail.watching(toSafe, 1_001n)).toBe(false)
@@ -835,8 +835,9 @@ describe('listeners and watching', () => {
     c.head = 1_002n
     await tail.tick()
     expect(tail.watching(toSafe, 1_001n)).toBe(true)
-    // A read of a block the tail has not reached yet: the blocks up to it are told as it gets there.
-    expect(tail.watching(toSafe, 1_500n)).toBe(true)
+    expect(tail.reached()).toBe(1_002n)
+    // A block the tail has not reached yet: not until it does.
+    expect(tail.watching(toSafe, 1_003n)).toBe(false)
     // Before the selection was read, and a selection never asked for, are not.
     expect(tail.watching(toSafe, 999n)).toBe(false)
     expect(tail.watching({ address: [OTHER], topics: [] }, 1_001n)).toBe(false)
@@ -847,6 +848,58 @@ describe('listeners and watching', () => {
     await tail.tick()
     expect(tail.watching(toSafe, 1_001n)).toBe(true)
     tail.halt('test')
+    expect(tail.watching(toSafe, 1_001n)).toBe(false)
+  })
+})
+
+describe('listeners and watching (2)', () => {
+  test('without a witness within WITNESS_STALE_MS, not watching', async () => {
+    const c = chain(1_000n)
+    let keyed = true
+    const { tail, advance } = tailOver(c, { periodMs: 10_000, keyedHash: (n) => (keyed ? c.hash(n) : null) })
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    c.head = 1_002n
+    await tail.tick()
+    expect(tail.watching(toSafe, 1_001n)).toBe(true)
+    keyed = false
+    for (let i = 0; i < 5; i++) {
+      advance(50_000)
+      c.head += 1n
+      await tail.tick()
+    }
+    expect(tail.watching(toSafe, 1_001n)).toBe(false)
+  })
+
+  test('learn with evict false never pushes out a selection; asked again it keeps its coverage', async () => {
+    const c = chain(1_000n)
+    const { tail } = tailOver(c, { maxSelections: 1 })
+    expect(tail.learn(toSafe, 1_001n)).toBe(true)
+    expect(tail.learn({ address: [OTHER], topics: [] }, 1_001n, { evict: false })).toBe(false)
+    await tail.tick()
+    c.head = 1_002n
+    await tail.tick()
+    expect(tail.watching(toSafe, 1_001n)).toBe(true)
+    // Asked again from an older block: nothing is read again, its coverage stands.
+    expect(tail.learn(toSafe, 900n, { evict: false })).toBe(true)
+    expect(tail.watching(toSafe, 1_001n)).toBe(true)
+    expect(tail.stats().selections).toBe(1)
+  })
+
+  test('a restart at the head is told as a reorg and nothing is watched until read again', async () => {
+    const c = chain(1_000n)
+    const { tail } = tailOver(c)
+    let reorgs = 0
+    tail.onLogs((e) => {
+      if (e.reorg) reorgs++
+    })
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    c.head = 1_002n
+    await tail.tick()
+    const before = reorgs
+    ;(tail as unknown as { restart(): void }).restart()
+    expect(reorgs).toBe(before + 1)
     expect(tail.watching(toSafe, 1_001n)).toBe(false)
   })
 })

@@ -3,7 +3,8 @@
 import { describe, expect, test } from 'bun:test'
 import { address, baseRegistry } from '@mamoru/registry'
 import { ChainTail, matches, type Header, type TailEvent, type TailTransport } from '../src/chain-tail.ts'
-import { FUNDING_TAIL_MS, FundingTailWatch, TRANSFER_TOPIC, addressesOf, fundingTokens, safeSelections, type TailWatch } from '../src/funding-tail.ts'
+import { safeBalanceContracts, safeTokenNames, usdcVaults } from '../src/chain.ts'
+import { FUNDING_REORG_SETTLE_MS, FUNDING_TAIL_LAG_MS, FundingTailWatch, MAX_WATCHED_SAFES, TRANSFER_TOPIC, addressesOf, safeSelections, type TailWatch } from '../src/funding-tail.ts'
 import type { RpcLog, Selection } from '../src/hypersync.ts'
 
 const SAFE = '0x00000000000000000000000000000000000000AA'
@@ -14,30 +15,37 @@ const pad = (a: string) => `0x${a.slice(2).toLowerCase().padStart(64, '0')}`
 const hex = (n: bigint) => `0x${n.toString(16)}`
 const log = (n: bigint, addr: string, topics: string[], idx = 0): RpcLog => ({ address: addr, topics, data: '0x', blockNumber: hex(n), blockHash: `0x${n.toString(16).padStart(64, '0')}`, transactionHash: `0x${(n * 10n + BigInt(idx)).toString(16).padStart(64, '0')}`, transactionIndex: '0x0', logIndex: hex(BigInt(idx)), removed: false })
 
-/** A tail stand-in: what was learned, a switch for `watching`, and a way to tell the listener. */
+/** A tail stand-in: what was learned, a switch for `watching`, its cursor, and a way to tell the listener. */
 function fakeTail() {
-  const learned: { sel: Selection; from: bigint }[] = []
   const fns: ((e: TailEvent) => void)[] = []
   const t = {
     on: true,
-    learned,
-    learn: (sel: Selection, from: bigint) => void learned.push({ sel, from }),
-    watching: (_sel: Selection, from: bigint) => t.on && from >= 100n,
+    cursor: 1_000n as bigint | null,
+    room: true,
+    learned: [] as { sel: Selection; from: bigint; evict?: boolean }[],
+    learn: (sel: Selection, from: bigint, opts: { evict?: boolean } = {}) => (t.learned.push({ sel, from, evict: opts.evict }), t.room),
+    watching: (_sel: Selection, from: bigint) => t.on && from >= 100n && t.cursor !== null && from <= t.cursor,
+    reached: () => t.cursor,
     onLogs: (fn: (e: TailEvent) => void) => {
       fns.push(fn)
       return () => void fns.splice(fns.indexOf(fn), 1)
     },
     tell: (e: TailEvent) => fns.forEach((f) => f(e)),
   }
-  return t satisfies TailWatch & { tell: unknown }
+  return t satisfies TailWatch
 }
+function watchOver(t: ReturnType<typeof fakeTail>, moved: string[] = []) {
+  const clock = { t: 1_000_000 }
+  const w = new FundingTailWatch(t, 8453, [USDC], (k) => moved.push(k), () => clock.t)
+  return { w, clock, moved }
+}
+const read = (block: bigint, at: number, deployed = true) => ({ block, at, deployed })
 
 describe('what the tail is asked to read', () => {
-  test('every log of the Safe, and Transfers to or from it of the contracts funding reads', () => {
-    const tokens = fundingTokens(baseRegistry)
+  test('every log of the Safe, and Transfers to or from it of every contract readSafe reads a balance of', () => {
+    const tokens = safeBalanceContracts(baseRegistry)
+    for (const n of [...safeTokenNames(baseRegistry), ...usdcVaults(baseRegistry), 'NonfungiblePositionManager']) expect(tokens).toContain(address(n, baseRegistry).toLowerCase())
     expect(tokens).toContain(USDC)
-    expect(tokens).toContain(address('NonfungiblePositionManager', baseRegistry).toLowerCase())
-    expect(tokens.every((t) => t === t.toLowerCase())).toBe(true)
     const [own, out, inn] = safeSelections(SAFE, tokens)
     const exec = log(5n, safe, ['0x442e715f626346e8c54381002da614f62bee8d27386535b2521ec8540898556e'])
     const sent = log(5n, USDC, [TRANSFER_TOPIC, pad(SAFE), pad(OTHER)])
@@ -56,52 +64,91 @@ describe('what the tail is asked to read', () => {
   })
 })
 
-describe('FundingTailWatch', () => {
-  test('watch asks the tail for the three selections from the read block; covers once the tail watches them all', () => {
+describe('FundingTailWatch.covers', () => {
+  test('watch asks the tail for the three selections from the read block, never evicting; covered once the tail watches them all', () => {
     const t = fakeTail()
-    const w = new FundingTailWatch(t, [USDC], () => {})
-    expect(w.covers(SAFE, 200n)).toBe(false)
+    const { w, clock } = watchOver(t)
+    expect(w.covers(SAFE, read(200n, clock.t))).toBe(false)
     w.watch('acc', SAFE, 200n)
-    expect(t.learned.map((l) => l.from)).toEqual([200n, 200n, 200n])
-    expect(w.covers(SAFE, 200n)).toBe(true)
-    expect(w.covers(SAFE.toLowerCase(), 99n)).toBe(false)
+    expect(t.learned.map((l) => [l.from, l.evict])).toEqual([[200n, false], [200n, false], [200n, false]])
+    expect(w.covers(SAFE, read(200n, clock.t))).toBe(true)
+    expect(w.covers(SAFE, read(99n, clock.t))).toBe(false)
     t.on = false
-    expect(w.covers(SAFE, 200n)).toBe(false)
+    expect(w.covers(SAFE, read(200n, clock.t))).toBe(false)
   })
 
+  test('not a Safe without code (ETH reaching it emits nothing), not a read of unknown time', () => {
+    const t = fakeTail()
+    const { w, clock } = watchOver(t)
+    w.watch('acc', SAFE, 200n)
+    expect(w.covers(SAFE, read(200n, clock.t, false))).toBe(false)
+    expect(w.covers(SAFE, { block: 200n, deployed: true, at: undefined })).toBe(false)
+  })
+
+  test('not before the tail reached the read block, nor once it falls behind the chain', () => {
+    const t = fakeTail()
+    const { w, clock } = watchOver(t)
+    w.watch('acc', SAFE, 900n)
+    t.cursor = 899n
+    expect(w.covers(SAFE, read(900n, clock.t))).toBe(false)
+    t.cursor = 900n
+    const at = clock.t
+    expect(w.covers(SAFE, read(900n, at))).toBe(true)
+    // Two minutes on, Base made 600 blocks; the tail still at 900 is more than FUNDING_TAIL_LAG_MS behind.
+    clock.t += 120_000
+    expect(w.covers(SAFE, read(900n, at))).toBe(false)
+    // Within the lag (75 s of 120 s = 375 blocks at 200 ms): kept.
+    t.cursor = 900n + 375n
+    expect(w.covers(SAFE, read(900n, at))).toBe(true)
+    expect(FUNDING_TAIL_LAG_MS).toBe(45_000)
+  })
+
+  test('room for at most MAX_WATCHED_SAFES Safes; one more is not watched', () => {
+    const t = fakeTail()
+    const { w, clock } = watchOver(t)
+    for (let i = 0; i < MAX_WATCHED_SAFES; i++) w.watch(`a${i}`, `0x${(i + 1).toString(16).padStart(40, '0')}`, 200n)
+    const n = t.learned.length
+    w.watch('late', SAFE, 200n)
+    expect(t.learned.length).toBe(n)
+    expect(w.covers(SAFE, read(200n, clock.t))).toBe(false)
+  })
+})
+
+describe('FundingTailWatch events', () => {
   test('a log naming the Safe moves each account that reads it; one newer than a read keeps that read short', () => {
     const t = fakeTail()
-    const moved: string[] = []
-    const w = new FundingTailWatch(t, [USDC], (k) => moved.push(k))
+    const { w, clock, moved } = watchOver(t)
     w.watch('a', SAFE, 200n)
     w.watch('b', SAFE, 200n)
     w.watch('c', OTHER, 200n)
     t.tell({ logs: [log(201n, USDC, [TRANSFER_TOPIC, pad(OTHER), pad(SAFE)]), log(201n, safe, ['0x01'], 1)] })
-    // Once per account per event, whatever how many of its logs it held.
     expect(moved.sort()).toEqual(['a', 'b', 'c'])
-    // The Safe's read at 200 is before what moved at 201: not kept long. A read at 201 or after is.
-    expect(w.covers(SAFE, 200n)).toBe(false)
-    expect(w.covers(SAFE, 201n)).toBe(true)
+    // A provider behind the tail: its read at 200 is before what moved at 201. A read at 201 or after is kept.
+    expect(w.covers(SAFE, read(200n, clock.t))).toBe(false)
+    expect(w.covers(SAFE, read(201n, clock.t))).toBe(true)
     moved.length = 0
     t.tell({ logs: [log(202n, USDC, [TRANSFER_TOPIC, pad('0x00000000000000000000000000000000000000cc'), pad('0x00000000000000000000000000000000000000dd')])] })
     expect(moved).toEqual([])
   })
 
-  test('a reorg moves every account watched; close stops listening', () => {
+  test('a reorg moves every account watched, and reads taken just after it are not kept long; close stops listening', () => {
     const t = fakeTail()
-    const moved: string[] = []
-    const w = new FundingTailWatch(t, [USDC], (k) => moved.push(k))
+    const { w, clock, moved } = watchOver(t)
     w.watch('a', SAFE, 200n)
     w.watch('c', OTHER, 200n)
     t.tell({ reorg: true })
     expect(moved.sort()).toEqual(['a', 'c'])
+    expect(w.covers(SAFE, read(200n, clock.t + 1_000))).toBe(false)
+    clock.t += FUNDING_REORG_SETTLE_MS
+    expect(w.covers(SAFE, read(200n, clock.t))).toBe(true)
     w.close()
     t.tell({ reorg: true })
     expect(moved.length).toBe(2)
   })
 
-  test('over a real tail: a Transfer to the Safe the tail reads moves the account, and a read after it is covered', async () => {
+  test('over a real tail: covered once the tail passed the read block and was witnessed; a Transfer to the Safe moves the account', async () => {
     let head = 1_000n
+    let now = 1_000_000
     const entries: RpcLog[] = []
     const h = (n: bigint): Header => ({ number: n, hash: `0x${n.toString(16).padStart(64, '0')}`, parentHash: `0x${(n - 1n).toString(16).padStart(64, '0')}` })
     const transport: TailTransport = {
@@ -110,20 +157,22 @@ describe('FundingTailWatch', () => {
       header: async (n) => (n <= head ? h(n) : null),
       read: async (filters, from, to, headers) => ({ logs: entries.filter((l) => BigInt(l.blockNumber) >= from && BigInt(l.blockNumber) <= to && filters.some((f) => matches(f, l))), headers: new Map(headers.map((n) => [n, h(n)])) }),
     }
-    const tail = new ChainTail({ chainId: 8453, mode: 'shadow', transport, keyed: { hash: async (n) => h(n).hash, safe: async () => head }, now: () => 1_000_000 })
+    const tail = new ChainTail({ chainId: 8453, mode: 'shadow', transport, keyed: { hash: async (n) => h(n).hash, safe: async () => head }, now: () => now })
     const moved: string[] = []
-    const w = new FundingTailWatch(tail, fundingTokens(baseRegistry), (k) => moved.push(k))
+    const w = new FundingTailWatch(tail, 8453, safeBalanceContracts(baseRegistry), (k) => moved.push(k), () => now)
     await tail.tick()
     w.watch('acc', SAFE, 1_001n)
+    // A read ahead of the tail is not covered until the tail reaches it.
+    expect(w.covers(SAFE, read(1_002n, now))).toBe(false)
     head = 1_002n
     await tail.tick()
-    expect(w.covers(SAFE, 1_002n)).toBe(true)
+    expect(w.covers(SAFE, read(1_002n, now))).toBe(true)
     entries.push(log(1_004n, USDC, [TRANSFER_TOPIC, pad(OTHER), pad(SAFE)]))
     head = 1_005n
+    now += 1_000
     await tail.tick()
     expect(moved).toEqual(['acc'])
-    expect(w.covers(SAFE, 1_003n)).toBe(false)
-    expect(w.covers(SAFE, 1_005n)).toBe(true)
-    expect(FUNDING_TAIL_MS).toBe(300_000)
+    expect(w.covers(SAFE, read(1_003n, now))).toBe(false)
+    expect(w.covers(SAFE, read(1_005n, now))).toBe(true)
   })
 })

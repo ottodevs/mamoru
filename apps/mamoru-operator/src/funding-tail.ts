@@ -2,35 +2,37 @@
 //
 // The tail (chain-tail.ts) reads, near the head, the selections it is given. For each Safe funding shows, it is given
 // three: every log the Safe itself emits (an execution of the owner or of a module, ETH received, its setup when it is
-// deployed), and every Transfer to or from the Safe of a contract whose balance funding reads (the pools' tokens, the
-// USDC vaults' shares, the position NFTs). Any log of those, or any log the tail reads that names the Safe in a topic,
-// says the account moved: its funding read is dropped. A reorg drops every one.
+// deployed), and every Transfer to or from the Safe of a contract whose balance funding reads (chain.ts
+// safeBalanceContracts: the pools' tokens, the USDC vaults' shares, the position NFTs). Any log the tail reads that
+// names a watched Safe (its emitter, or an address in a topic) says the account moved: its funding read is dropped. A
+// reorg drops every one.
 //
-// A read is kept up to FUNDING_TAIL_MS only while the tail watches all three selections from the read's block on
-// (ChainTail.watching) and nothing the tail told of the Safe is newer than that block (a provider behind the tail).
-// Otherwise the operator's shorter ages apply, as without the tail.
-import { address, entry, type Registry } from '@mamoru/registry'
+// A read is kept up to FUNDING_TAIL_MS only when all of these hold (covers), else the operator's shorter ages apply:
+// - the Safe has code (an undeployed Safe emits nothing when ETH reaches it);
+// - the tail has read past the read's block, gap-free for all three selections, and is running, moving and witnessed
+//   (ChainTail.watching);
+// - the tail keeps up with the chain: its cursor is no more than FUNDING_TAIL_LAG_MS of chain time behind where the
+//   chain is now, counted from the read's block and time;
+// - nothing the tail told of the Safe is newer than the read's block (a provider behind the tail);
+// - the read was taken FUNDING_REORG_SETTLE_MS or more after the tail last reported a reorg (a provider still on the
+//   dropped branch).
+// What moves with no log naming the Safe (pool prices, fees owed to a position) can show up to FUNDING_TAIL_MS late.
+import { isChainId, secondsToBlocks } from '@mamoru/domain'
 import type { ChainTail, TailEvent } from './chain-tail.ts'
-import { usdcPools, usdcVaults } from './chain.ts'
 import type { RpcLog, Selection } from './hypersync.ts'
 
 /** How old funding's Safe read may be while the tail watches the Safe. */
 export const FUNDING_TAIL_MS = 5 * 60_000
+/** Chain time the tail may be behind the chain for a read to be kept that long. */
+export const FUNDING_TAIL_LAG_MS = 45_000
+/** After a reorg, reads taken within this are not kept long. */
+export const FUNDING_REORG_SETTLE_MS = 30_000
+/** Safes watched at most: three selections each, so the tail's other selections (the proxy's requests) keep room. */
+export const MAX_WATCHED_SAFES = 32
 
 export const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
 
-export type TailWatch = Pick<ChainTail, 'learn' | 'watching' | 'onLogs'>
-
-/** The contracts whose balance of a Safe funding reads (chain.ts readSafe): the pools' tokens, the USDC vaults, the position NFTs. */
-export function fundingTokens(registry: Registry): string[] {
-  const names = new Set<string>(['NonfungiblePositionManager', ...usdcVaults(registry)])
-  for (const p of usdcPools(registry)) {
-    const e = entry(p, registry)
-    if (e.token0) names.add(e.token0)
-    if (e.token1) names.add(e.token1)
-  }
-  return [...new Set([...names].map((n) => address(n, registry).toLowerCase()))].sort()
-}
+export type TailWatch = Pick<ChainTail, 'learn' | 'watching' | 'reached' | 'onLogs'>
 
 const topicOf = (a: string) => `0x${a.slice(2).toLowerCase().padStart(64, '0')}`
 const ADDRESS_TOPIC = /^0x0{24}([0-9a-f]{40})$/
@@ -55,41 +57,57 @@ export function addressesOf(log: RpcLog): string[] {
   return out
 }
 
+/** A funding read as covers() judges it: its block, whether the Safe had code, and when it was taken (ms). */
+export type WatchedRead = { block: bigint; deployed: boolean; at: number | undefined }
+
 /**
  * The Safes funding shows, as the tail sees them. `moved(accountKey)` is called for each account a log names (or every
  * account, on a reorg); the operator drops its funding read then.
  */
 export class FundingTailWatch {
-  /** Safe (lowercase) to the accounts whose funding read it. Bounded by the Safes the operator serves. */
+  /** Safe (lowercase) to the accounts whose funding read it. At most MAX_WATCHED_SAFES. */
   private readonly safes = new Map<string, Set<string>>()
   /** Safe (lowercase) to the newest block of a log the tail told of it. */
   private readonly lastAt = new Map<string, bigint>()
+  private reorgAt = Number.NEGATIVE_INFINITY
   private readonly stop: () => void
 
   constructor(
     private readonly tail: TailWatch,
+    private readonly chainId: number,
     private readonly tokens: readonly string[],
     private readonly moved: (accountKey: string) => void,
+    private readonly now: () => number = Date.now,
   ) {
     this.stop = tail.onLogs((e) => this.onEvent(e))
   }
 
-  /** Asks the tail to read `safe` from `block` (a funding read's block) on, for `accountKey`; again on every read, so it stays asked. */
+  /**
+   * Asks the tail to read `safe` from `block` (a funding read's block) on, for `accountKey`; again on every read, so it
+   * stays asked. Never pushes out a selection the tail already reads: without room, the Safe is not watched.
+   */
   watch(accountKey: string, safe: string, block: bigint): void {
     const s = safe.toLowerCase()
     let keys = this.safes.get(s)
-    if (!keys) this.safes.set(s, (keys = new Set()))
+    if (!keys) {
+      if (this.safes.size >= MAX_WATCHED_SAFES) return
+      this.safes.set(s, (keys = new Set()))
+    }
     keys.add(accountKey)
-    for (const sel of safeSelections(s, this.tokens)) this.tail.learn(sel, block)
+    for (const sel of safeSelections(s, this.tokens)) this.tail.learn(sel, block, { evict: false })
   }
 
-  /** Whether a read of `safe` at `block` may be kept up to FUNDING_TAIL_MS (see the head of this file). */
-  covers(safe: string, block: bigint): boolean {
+  /** Whether a read of `safe` may be kept up to FUNDING_TAIL_MS (see the head of this file). */
+  covers(safe: string, r: WatchedRead): boolean {
     const s = safe.toLowerCase()
-    if (!this.safes.has(s)) return false
+    if (!r.deployed || r.at === undefined || !this.safes.has(s) || !isChainId(this.chainId)) return false
+    if (r.at < this.reorgAt + FUNDING_REORG_SETTLE_MS) return false
     const last = this.lastAt.get(s)
-    if (last !== undefined && last > block) return false
-    return safeSelections(s, this.tokens).every((sel) => this.tail.watching(sel, block))
+    if (last !== undefined && last > r.block) return false
+    const cursor = this.tail.reached()
+    const behind = Math.max(0, this.now() - r.at - FUNDING_TAIL_LAG_MS)
+    if (cursor === null || cursor < r.block + (behind > 0 ? secondsToBlocks(this.chainId, Math.floor(behind / 1000)) : 0n)) return false
+    return safeSelections(s, this.tokens).every((sel) => this.tail.watching(sel, r.block))
   }
 
   close(): void {
@@ -98,6 +116,7 @@ export class FundingTailWatch {
 
   private onEvent(e: TailEvent): void {
     if (e.reorg) {
+      this.reorgAt = this.now()
       for (const keys of this.safes.values()) for (const k of keys) this.moved(k)
       return
     }
