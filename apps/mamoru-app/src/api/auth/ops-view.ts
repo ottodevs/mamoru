@@ -6,6 +6,7 @@ import type { Db } from '../env.ts'
 import { apiError } from '../errors.ts'
 import { SIGNIN_LIMITS, allow, ipKey } from './rate-limit.ts'
 import { readBody } from './owner-assertion.ts'
+import { accountOfUser } from '../accounts/store.ts'
 import { sha256 } from './webauthn.ts'
 
 // otto/mamoru#485: /ops opens an account's Home and Portfolio read-only, as its owner sees them. /ops (behind its own
@@ -13,9 +14,9 @@ import { sha256 } from './webauthn.ts'
 // sends the operator to /ops-view#<token>. This module spends that link once and opens a read-only view session.
 //
 // What a view session can and cannot do:
-// - It reads what the owner's session reads: /api/session answers for the owner, with readOnly set.
-// - It writes nothing: every request that is not a read (anything but GET and HEAD) is refused while its cookie is in
-//   place (readOnlyGuard), except ending the view. Signing needs the owner's own passkey, which the operator does not
+// - It reads only what Home and Portfolio read, and only for the one account it was opened on: an allowlist of reads
+//   (VIEW_READS, ACCOUNT_READS), the account signed into the cookie. Any other request is refused while its cookie is
+//   in place (readOnlyGuard): every write except ending the view, any other read, any other account. Signing needs the owner's own passkey, which the operator does not
 //   have, and every route that would take a signature is a POST.
 // - It is not the owner's session: its own cookie, its own value shape and its own key, so its value can never pass as
 //   a session cookie. It lasts VIEW_TTL_SECONDS and is never renewed. It is not counted as the owner's activity.
@@ -44,31 +45,59 @@ export async function viewLinkHash(token: string): Promise<string> {
 /** The view cookie is signed with its own key, derived from the session secret, so no session cookie verifies as one. */
 const viewKey = (secret: string) => `${secret}\n${LINK_LABEL}`
 
-export type OpsView = { userId: string; issued: number }
+export type OpsView = { userId: string; accountKey: string; issued: number }
+const ACCOUNT_KEY = /^[A-Za-z0-9_-]{1,128}$/
 
 /** The view the request carries: a valid signature, the right shape, issued within VIEW_TTL_SECONDS. No D1 read. */
 export async function opsViewOf(c: Context, secret: string, now: Date): Promise<OpsView | null> {
   const raw = await getSignedCookie(c, viewKey(secret), OPS_VIEW_COOKIE, 'host')
   if (!raw) return null
-  const [tag, userId, issued, extra] = raw.split(':')
-  if (tag !== VALUE_TAG || extra !== undefined || !userId || !USER_ID.test(userId) || !issued || !/^\d+$/.test(issued)) return null
+  const [tag, userId, accountKey, issued, extra] = raw.split(':')
+  if (tag !== VALUE_TAG || extra !== undefined || !userId || !USER_ID.test(userId) || !accountKey || !ACCOUNT_KEY.test(accountKey) || !issued || !/^\d+$/.test(issued)) return null
   const age = unix(now) - Number(issued)
   if (age < 0 || age > VIEW_TTL_SECONDS) return null
-  return { userId, issued: Number(issued) }
+  return { userId, accountKey, issued: Number(issued) }
 }
 
 const READS = new Set(['GET', 'HEAD'])
 /** The only writes a view may send: opening a view (which replaces it) and ending it. */
 const VIEW_ROUTES = new Set(['/api/auth/ops-view', '/api/auth/ops-view/end'])
+/** Reads of no account that Home and Portfolio make. */
+export const VIEW_READS = new Set(['/api/config', '/api/session', '/api/pools', '/api/apy', '/api/stats', '/api/ens'])
+/**
+ * Reads of the account that Home and Portfolio make, as /api/accounts/<key>/<read>. Left out on purpose: the recovery
+ * kit, the report, the withdraw assets and the guardian and backup routes (an owner's flows, not the screens).
+ */
+export const ACCOUNT_READS = new Set(['dashboard', 'funding', 'other-chains', 'yield', 'value-series', 'vs-idle', 'ops', 'bridge-out', 'ethereum-sibling'])
+const ACCOUNT_PATH = /^\/api\/accounts\/([^/]+)\/([a-z-]+)$/
+
+/** Whether a view of `view.accountKey` may send this request. */
+export function viewAllows(method: string, path: string, query: URLSearchParams, view: Pick<OpsView, 'accountKey'>): boolean {
+  if (VIEW_ROUTES.has(path)) return method === 'POST'
+  if (!READS.has(method)) return false
+  const asked = query.get('accountKey')
+  if (asked !== null && asked.toLowerCase() !== view.accountKey.toLowerCase()) return false
+  if (VIEW_READS.has(path)) return true
+  const m = ACCOUNT_PATH.exec(path)
+  if (!m) return false
+  let key: string
+  try {
+    key = decodeURIComponent(m[1]!)
+  } catch {
+    return false
+  }
+  return key.toLowerCase() === view.accountKey.toLowerCase() && ACCOUNT_READS.has(m[2]!)
+}
 
 /**
  * Refuses every request that is not a read while a view cookie is in place, and marks the reads it lets through as a
  * view (not the owner's activity). Runs before any route.
  */
 export const readOnlyGuard: MiddlewareHandler<AppEnv> = async (c, next) => {
-  if (!(await opsViewOf(c, c.var.settings.sessionSecret, c.var.now()))) return next()
+  const view = await opsViewOf(c, c.var.settings.sessionSecret, c.var.now())
+  if (!view) return next()
   c.set('opsView', true)
-  if (READS.has(c.req.method) || VIEW_ROUTES.has(c.req.path)) return next()
+  if (viewAllows(c.req.method, c.req.path, new URL(c.req.url).searchParams, view)) return next()
   return apiError(c, 403, 'This is a read-only view from /ops. Nothing can be changed from it.', 'OPS_VIEW_READ_ONLY')
 }
 
@@ -105,15 +134,20 @@ opsViewRoutes.post('/', async (c) => {
   if (!row) return linkInvalid(c, 'link unknown')
   if (row.opened_at !== null) return linkInvalid(c, 'link used')
   if (row.expires_at <= unix(now) || row.expires_at - row.created_at > LINK_MAX_TTL_SECONDS || row.created_at > unix(now)) return linkInvalid(c, 'link expired')
-  const account = await db.prepare('SELECT user_id FROM accounts WHERE account_key = ?').bind(row.account_key).first<{ user_id: string }>()
-  if (!account || !USER_ID.test(account.user_id)) return linkInvalid(c, 'link account')
+  const linked = await db.prepare('SELECT user_id FROM accounts WHERE account_key = ?').bind(row.account_key).first<{ user_id: string }>()
+  if (!linked || !USER_ID.test(linked.user_id)) return linkInvalid(c, 'link account')
+  // The view opens on the account the owner's Home opens on (their Base account); a link made from one of the owner's
+  // other sleeves opens the same screens. Only that account is readable from the view.
+  const home = await accountOfUser(db, linked.user_id)
+  if (!home || !ACCOUNT_KEY.test(home.account_key)) return linkInvalid(c, 'link account')
+  const account = { user_id: linked.user_id, account_key: home.account_key }
   // Spent in one statement: a second request with the same link finds it opened.
   const spent = await db
     .prepare('UPDATE ops_views SET opened_at = ? WHERE token_hash = ? AND opened_at IS NULL RETURNING token_hash')
     .bind(unix(now), hash)
     .first<{ token_hash: string }>()
   if (!spent) return linkInvalid(c, 'link used')
-  await setSignedCookie(c, OPS_VIEW_COOKIE, `${VALUE_TAG}:${account.user_id}:${unix(now)}`, viewKey(c.var.settings.sessionSecret), {
+  await setSignedCookie(c, OPS_VIEW_COOKIE, `${VALUE_TAG}:${account.user_id}:${account.account_key}:${unix(now)}`, viewKey(c.var.settings.sessionSecret), {
     prefix: 'host',
     path: '/',
     httpOnly: true,

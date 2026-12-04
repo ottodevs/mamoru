@@ -136,6 +136,42 @@ describe('ops view link', () => {
     expect((await h.post('/api/onboarding/recovery-ack', { accountKey: owner.accountKey }, { cookie })).status).toBe(200)
   })
 
+  test('reads only the account it was opened on: another account is refused', async () => {
+    const h = harness(() => T0)
+    const a = await onboard(h)
+    const b = await onboard(h, PASSKEY_B)
+    const view = await opened(h, a.owner.accountKey)
+    expect((await h.request(`/api/accounts/${a.owner.accountKey}/dashboard`, { cookie: view })).status).toBe(200)
+    for (const path of [`/api/accounts/${b.owner.accountKey}/dashboard`, `/api/accounts/${b.owner.accountKey}/funding`, `/api/onboarding/kit?accountKey=${b.owner.accountKey}`, `/api/config?accountKey=${b.owner.accountKey}`]) {
+      const res = await h.request(path, { cookie: view })
+      expect(res.status).toBe(403)
+      expect((await res.json()) as unknown).toEqual(READ_ONLY)
+    }
+    // Not even with the other account's own session beside it.
+    const res = await h.request(`/api/accounts/${b.owner.accountKey}/dashboard`, { cookie: `${b.cookie}; ${view}` })
+    expect(res.status).toBe(403)
+  })
+
+  test('reads only what Home and Portfolio read: anything outside the allowlist is refused', async () => {
+    const h = harness(() => T0)
+    const { owner } = await onboard(h)
+    const view = await opened(h, owner.accountKey)
+    for (const path of [
+      `/api/onboarding/kit?accountKey=${owner.accountKey}`,
+      `/api/accounts/${owner.accountKey}/report?from=2026-12-01&to=2026-12-02&preset=custom`,
+      `/api/accounts/${owner.accountKey}/withdraw-assets`,
+      `/api/accounts/${owner.accountKey}/guardian`,
+      `/api/accounts/${owner.accountKey}`,
+      '/api/onboarding/second-method',
+      '/api/nothing-here',
+    ]) {
+      const res = await h.request(path, { cookie: view })
+      expect(res.status).toBe(403)
+      expect((await res.json()) as unknown).toEqual(READ_ONLY)
+    }
+    for (const path of ['/api/config', '/api/session', `/api/accounts/${owner.accountKey}/dashboard`]) expect((await h.request(path, { cookie: view })).status).toBe(200)
+  })
+
   test('the view is not the owner activity, is never renewed, and ends after its time or on request', async () => {
     let now = T0
     const h = harness(() => now)
