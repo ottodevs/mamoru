@@ -68,9 +68,9 @@ async function challenge(w: Awaited<ReturnType<typeof world>>): Promise<Challeng
   return (await res.json()) as Challenge
 }
 /** The new passkey's assertion over `challenge` (PASSKEY_B's key: the new passkey's coordinates are B's). */
-async function newAssertion(challenge: string, shape: Parameters<typeof possessionProof>[2] = {}) {
+async function newAssertion(challenge: string, shape: Parameters<typeof possessionProof>[2] = {}, credentialId = NEW.credentialId) {
   const p = await possessionProof(PASSKEY_B, { challenge, token: '' } as unknown as SignInChallenge, shape)
-  return { authenticatorData: p.authenticatorData, clientDataJSON: p.clientDataJSON, signature: p.signature }
+  return { credentialId, authenticatorData: p.authenticatorData, clientDataJSON: p.clientDataJSON, signature: p.signature }
 }
 async function prepareBody(c: Challenge, signer = file, over: Partial<{ newOwner: Address; domain: string; assertion: unknown }> = {}) {
   const message = recoveryRequestMessage({ domain: over.domain ?? c.domain, account: c.account, guardian: file.address, newOwner: over.newOwner ?? owner, chainIds: c.chainIds, nonce: c.nonce, issuedAt: c.issuedAt })
@@ -196,10 +196,15 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
       expect(res.status).toBe(400)
       expect(((await res.json()) as { code: string }).code).toBe('RECOVERY_PASSKEY_REFUSED')
     }
+    // The authenticator answered with another id than the one named.
+    const co = await challenge(w)
+    const other = await w.post('/prepare', await prepareBody(co, file, { assertion: await newAssertion(co.nonce, {}, 'b3RoZXItaWQtdGhhbi1uYW1lZA') }))
+    expect(other.status).toBe(400)
+    expect(((await other.json()) as { code: string }).code).toBe('RECOVERY_PASSKEY_REFUSED')
     // Signed by another key than the one named (the account's own passkey A).
     const c = await challenge(w)
     const a = await possessionProof(PASSKEY_A, { challenge: c.nonce, token: '' } as unknown as SignInChallenge)
-    const res = await w.post('/prepare', await prepareBody(c, file, { assertion: { authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature } }))
+    const res = await w.post('/prepare', await prepareBody(c, file, { assertion: { credentialId: NEW.credentialId, authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature } }))
     expect(res.status).toBe(400)
     expect(w.seen).toHaveLength(0)
   })
@@ -236,7 +241,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const w = await world()
     // Named with a credential id that is an account's own (A's), whatever key comes with it.
     const c = await challenge(w)
-    const b = await prepareBody(c)
+    const b = await prepareBody(c, file, { assertion: await newAssertion(c.nonce, {}, PASSKEY_A.credentialId) })
     const own = await w.post('/prepare', { ...b, newPasskey: { ...b.newPasskey, credentialId: PASSKEY_A.credentialId } })
     expect(own.status).toBe(409)
     expect(((await own.json()) as { code: string }).code).toBe('RECOVERY_PASSKEY_REFUSED')
@@ -247,6 +252,13 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect(w.seen).toHaveLength(0)
     // The unique index refuses a second row naming the same credential, whatever the route does.
     expect(() => w.h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id) VALUES (?, 'third', 'x', 0, 1, ?, ?)`).run('y'.repeat(43), owner, NEW.credentialId)).toThrow()
+    // The same key named again under another id: refused (one key, one id).
+    w.h.db.raw.query(`DELETE FROM guardian_recovery_challenges WHERE account_key = 'another-account'`).run()
+    expect((await w.post('/prepare', await prepareBody(await challenge(w)))).status).toBe(200)
+    const cx = await challenge(w)
+    const bx = await prepareBody(cx, file, { assertion: await newAssertion(cx.nonce, {}, 'c2FtZS1rZXktb3RoZXItaWQtMDAx') })
+    const renamed = await w.post('/prepare', { ...bx, newPasskey: { ...bx.newPasskey, credentialId: 'c2FtZS1rZXktb3RoZXItaWQtMDAx' } })
+    expect(renamed.status).toBe(409)
     // A retry of this account's own recovery with the same passkey is fine (the other account's row removed).
     w.h.db.raw.query(`DELETE FROM guardian_recovery_challenges WHERE account_key = 'another-account'`).run()
     expect((await w.post('/prepare', await prepareBody(await challenge(w)))).status).toBe(200)
@@ -284,7 +296,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const c2 = await challenge(w)
     const message = recoveryRequestMessage({ domain: c2.domain, account: c2.account, guardian: file.address, newOwner: ownerC, chainIds: c2.chainIds, nonce: c2.nonce, issuedAt: c2.issuedAt })
     const a = await possessionProof(C, { challenge: c2.nonce, token: '' } as unknown as SignInChallenge)
-    const prep = await w.post('/prepare', { account: c2.account, nonce: c2.nonce, guardian: file.address, newPasskey: { ...C, assertion: { authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature } }, proof: { message, signature: await file.signMessage({ message }) } })
+    const prep = await w.post('/prepare', { account: c2.account, nonce: c2.nonce, guardian: file.address, newPasskey: { ...C, assertion: { credentialId: C.credentialId, authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature } }, proof: { message, signature: await file.signMessage({ message }) } })
     expect(prep.status).toBe(200)
     w.chain.owners = [ownerC]
     expect((await signIn(C.credentialId, C)).status).toBe(200)

@@ -117,6 +117,13 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     // Past the gate: the relay now wants the file's request (an empty body here).
     expect(await code(unsent.op.prepareGuardianRecovery(ctx, {}))).toBe('BAD_REQUEST')
     expect(await code(unsent.op.requestGuardianRecovery(ctx, {}))).toBe('PREPARE_NOT_FOUND')
+    // A finished recovery does not block the next one (the new passkey may be lost in turn).
+    const finished = world()
+    finished.acc.guardianRecovery = { ...record, state: 'done' }
+    expect(await code(finished.op.prepareGuardianRecovery(ctx, {}))).toBe('BAD_REQUEST')
+    expect(await code(finished.op.requestGuardianRecovery(ctx, {}))).toBe('PREPARE_NOT_FOUND')
+    // ...while other owner changes stay locked by it.
+    expect(finished.op.ownerSetLock(ctx.accountKey)).toBeNull()
     const sent = world()
     sent.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: `0x${'ee'.repeat(32)}` }
     expect(await code(sent.op.prepareGuardianRecovery(ctx, {}))).toBe('RECOVERY_PENDING')
