@@ -12,11 +12,12 @@ import { bucketObs, savingsSweepOf } from './savings/index.ts'
 import { weightTargets } from './rebalance/weights.ts'
 import { releaseOf } from './release/index.ts'
 import { chainExitStep } from './guard/chain-exit.ts'
+import { depthOf } from './depth/index.ts'
 import { anyKey, convertKey, idleConvertOf, isManaged, mergeOf, ratioConvertOf, reduceOf, rerangeOf } from './rerange/index.ts'
-import type { Decision, GateStep, GuardNote, Observation, Proposal, RerangeProposal, ShadowNote, ShadowRisk, VaultRedeemProposal } from './types.ts'
+import type { Decision, EnterSwapProposal, GateStep, GuardNote, Observation, Proposal, RerangeProposal, ShadowNote, ShadowRisk, VaultRedeemProposal } from './types.ts'
 import { capRoomOf, withinCap } from './cap.ts'
 import { fitOpRoom } from './op-room.ts'
-import { opCostInSavings } from './value.ts'
+import { inSavings, opCostInSavings } from './value.ts'
 import { poolStatsShadowRisk } from './shadow-pool-stats.ts'
 import { poolDepthShadowRisk } from './shadow-pool-depth.ts'
 
@@ -60,6 +61,23 @@ export function canonicalJson(value: unknown): string {
     if (v && typeof v === 'object' && !Array.isArray(v)) return Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]]))
     return v
   })
+}
+
+/**
+ * otto/mamoru#552: `sale` cut to what its pool takes now at the depth sizing's impact (`depthOf` sellRoom, as
+ * `chainExitStep`). Without depth sizing it is the sale as it is. A slice not worth its gas, or a pool whose TWAP
+ * liquidity was not read, waits (null) rather than sell blind or pay for dust.
+ */
+function exposureSlice(obs: Observation, policy: PolicyVersion, sale: EnterSwapProposal | null): EnterSwapProposal | null {
+  if (!sale || !policy.depth || sale.tokenOut !== policy.savingsAsset) return sale
+  const pool = obs.pools.find((x) => x.name === sale.pool)
+  if (!pool) return sale
+  const impact = policy.depth.maxImpactBpsByPool?.[pool.name] ?? policy.depth.maxImpactBps
+  const room = depthOf(obs, { ...policy, depth: { maxImpactBps: impact, maxShareBps: 10_000 } }, pool, policy.range.widthTicksByPool?.[pool.name] ?? policy.range.widthTicks)?.sellRoom ?? 0n
+  if (sale.amountIn <= room) return sale
+  const floor = opCostInSavings(obs, policy.savingsAsset) * BigInt(policy.harvest.costFactorBps)
+  if (inSavings(pool, sale.tokenIn, room, policy.savingsAsset) * 10_000n <= floor) return null
+  return { ...sale, amountIn: room }
 }
 
 function hashOf(value: unknown): Hex {
@@ -302,7 +320,10 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     if (reduce?.proposal?.kind === 'vault_redeem' && policy.allocation === 'target-weights' && redeemReturns(reduce.proposal)) reduce = { code: null, proposal: null }
     // otto/mamoru#210: a vault that cannot pay out its excess yet says so on its bucket.
     if (reduce?.code === 'DECIDE_WAIT_VAULT_LIQUIDITY') buckets.push({ bucket: 'stables', code: reduce.code })
-    const idle = exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, keep)
+    const idleWhole = exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, keep)
+    // otto/mamoru#552: under an exposure setting the token of a cut bucket is sold in slices the pool takes at the depth
+    // sizing's impact, as the chain exit sells: a whole bucket never goes in one sale at any price.
+    const idle = given.volatileExposureBps !== undefined ? exposureSlice(obs, policy, idleWhole) : idleWhole
     // otto/mamoru#278: an open release (the home account wants savings back) is all this Safe does until it is sent.
     // Every pool of a frozen bucket, not only the guard's own, and the depegged one.
     const release = releaseOf(obs, policy, policyPools, new Set([...frozenPools, ...policy.buckets.filter((b) => frozen.has(b.id)).flatMap((b) => b.pools)]))
