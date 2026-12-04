@@ -823,10 +823,9 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
     const code = holdsApply(out as { chainId?: number }, BASE_SLEEVE.chainId) ? f.engine.rangeHolds?.find((h) => h.tokenId === out.tokenId)?.code : undefined
     return { line: homeCopy.heldLine(pairOf(out.pool, out.amounts), code && RANGE_HOLD_COPY_CODES.has(code) ? code : undefined) + checkAt, tier: 'waiting' }
   }
-  // Nothing placed is no cruise: the panel says so on its own (nothingPlaced). A token idle without a price is money the
-  // line cannot size: the frame names it, the dot does not turn green.
+  // Nothing placed is no cruise: the panel says so on its own (nothingPlaced). A token without a price is a notice in the
+  // tabs' frame; a few wei of a priced token value at 0 and are rounding, so value 0 alone is not read as unpriced here.
   if (f.positions.length === 0) return null
-  if (f.idle?.some((t) => t.token !== 'USDC' && BigInt(t.amount) > 0n && BigInt(t.valueUsdc) === 0n)) return null
   return { line: next ? homeCopy.allWorking(next) : homeCopy.allWorkingNow, tier: 'working' }
 }
 

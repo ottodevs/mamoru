@@ -849,8 +849,8 @@ describe('funds by token and what Mamoru is doing', () => {
     expect(shownStatus(null, { ...midEntry, positions: [placedPos], usdc: '0', idle: [], engine: { placing: false, nextReviewAt: at } })!.tier).toBe('working')
     // Nothing placed and nothing idle: no line (the panel says nothing is in a position), never the cruise line.
     expect(engineLine({ ...midEntry, usdc: '0', idle: [], engine: { placing: false, nextReviewAt: at } })).toBeNull()
-    // A token idle without a price: no green line.
-    expect(engineLine({ ...midEntry, positions: [placedPos], usdc: '0', idle: [{ token: 'WMON', amount: '5', decimals: 18, valueUsdc: '0' }], engine: { placing: false, nextReviewAt: at } })).toBeNull()
+    // A few wei of WETH valued at 0 are rounding: still the cruise line.
+    expect(engineLine({ ...midEntry, positions: [placedPos], usdc: '0', idle: [{ token: 'WETH', amount: '754', decimals: 18, valueUsdc: '0' }], engine: { placing: false, nextReviewAt: at } })).toStartWith('All your money is working.')
     expect(engineLine({ ...midEntry, active: false })).toBeNull()
     expect(engineLine({ ...midEntry, engine: null })).toBeNull()
   })
