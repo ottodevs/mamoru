@@ -99,13 +99,22 @@ export async function userReportFor(db: Db, account: { accountKey: string; addre
 
 /** An account-scoped app flag: on for everyone, or on with the account's key or Safe address in its scope; a failed read is off. */
 async function accountFlagFor(db: Db, flag: OpsFlagName, account: { accountKey: string; address?: string | null }): Promise<boolean> {
+  return (await accountFlagsFor(db, [flag], account))[flag] ?? false
+}
+
+/** Several account-scoped app flags from one read of the flags table (the session asks for two). */
+export async function accountFlagsFor<F extends OpsFlagName>(db: Db, flags: readonly F[], account: { accountKey: string; address?: string | null }): Promise<Partial<Record<F, boolean>>> {
   let state: OpsFlagState
   try {
     state = await readOpsFlagState(db)
   } catch (e) {
     console.error('ops flags read failed', e instanceof Error ? e.message : String(e))
-    return false
+    return {}
   }
+  return Object.fromEntries(flags.map((f) => [f, scopedOn(state, f, account)])) as Partial<Record<F, boolean>>
+}
+
+function scopedOn(state: OpsFlagState, flag: OpsFlagName, account: { accountKey: string; address?: string | null }): boolean {
   if (state.flags[flag]) return true
   const scope = state.scopedFlags[flag]
   if (!scope) return false

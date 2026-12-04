@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { PRODUCTION_BANNER, LIVE_BANNER, type AppConfig, type Hex0x, type SessionView } from '@mamoru/domain'
 import type { AppEnv } from './context.ts'
+import type { Db } from './env.ts'
 import { ConfigError, liveFunds, readSettings } from './env.ts'
 import { apiError } from './errors.ts'
 import { DeviceSessionAuth } from './auth/device-session.ts'
@@ -22,7 +23,7 @@ import { ens } from './ens/routes.ts'
 import { feedbackRoutes, type MattermostFetch } from './feedback.ts'
 import { engineSettingsRoutes } from './engine-settings.ts'
 import { sessionSleeves } from './sleeves.ts'
-import { depositFirstFor, userReportFor } from './ops-flags.ts'
+import { accountFlagsFor } from './ops-flags.ts'
 import type { RemoteRegistry } from './remote.ts'
 import type { ApyCache, Fetcher } from './apy/source.ts'
 
@@ -45,6 +46,12 @@ export type AppOptions = {
 
 /** Hard cap per account in live mode, USDC base units (100 USDC). */
 export const LIVE_CAP_USDC = '100000000'
+
+/** otto/mamoru#521, #475: the account-scoped /ops flags the session carries, from one read; the account is the Base one. */
+async function sessionFlags(db: Db, account: { account_key: string; address: string }): Promise<Pick<SessionView, 'depositFirst' | 'userReport'>> {
+  const f = await accountFlagsFor(db, ['deposit_first_empty', 'user_report'], { accountKey: account.account_key, address: account.address })
+  return { ...(f.deposit_first_empty ? { depositFirst: true } : {}), ...(f.user_report ? { userReport: true } : {}) }
+}
 
 export function createApp(options: AppOptions = {}) {
   const now = options.now ?? (() => new Date())
@@ -94,7 +101,7 @@ export function createApp(options: AppOptions = {}) {
     if (!session) return apiError(c, 401, 'No session yet. It starts with onboarding.', 'AUTH_REQUIRED')
     const account = await accountOfUser(c.env.DB, session.userId)
     if (account) c.set('accountKey', account.account_key)
-    const view: SessionView = { ...session, ...(account ? { accountKey: account.account_key, recoverySaved: account.recovery_ack_at !== null, address: account.address as Hex0x, ...(passkeyFlagsView(account) ? { passkey: passkeyFlagsView(account) } : {}), ...(await sessionSleeves(c, c.env.DB, session.userId)), ...((await depositFirstFor(c.env.DB, { accountKey: account.account_key, address: account.address })) ? { depositFirst: true } : {}), ...((await userReportFor(c.env.DB, { accountKey: account.account_key, address: account.address })) ? { userReport: true } : {}) } : {}) }
+    const view: SessionView = { ...session, ...(account ? { accountKey: account.account_key, recoverySaved: account.recovery_ack_at !== null, address: account.address as Hex0x, ...(passkeyFlagsView(account) ? { passkey: passkeyFlagsView(account) } : {}), ...(await sessionSleeves(c, c.env.DB, session.userId)), ...(await sessionFlags(c.env.DB, account)) } : {}) }
     return c.json(view)
   })
 

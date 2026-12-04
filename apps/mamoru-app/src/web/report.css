@@ -10,6 +10,7 @@
 .rep-opts { display: flex; flex-wrap: wrap; gap: 8px; }
 .rep-opts button { all: unset; box-sizing: border-box; cursor: pointer; padding: 8px 13px; border: 1px solid #c9c1af; font-family: var(--font-mono); font-size: 13px; color: var(--color-ink); background: transparent; transition: background-color .15s, color .15s, border-color .15s; }
 .rep-opts button:hover { border-color: var(--color-ink); }
+.rep-opts button:disabled { opacity: .45; cursor: default; }
 .rep-opts button.on { background: var(--color-ink); border-color: var(--color-ink); color: var(--color-paper); }
 .rep-opts button:focus-visible, .rep-go:focus-visible, .rep-custom input:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
 .rep-custom { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }

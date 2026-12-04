@@ -39,7 +39,7 @@ export const copy = {
     result: 'Result',
     resultEx: (p: number | null) => `${p !== null ? `${p >= 0 ? '+' : '–'}${pct(Math.abs(p))} on the period's average capital. ` : ''}Same as "vs. idle USDC".`,
     yield: 'Yield',
-    yieldEx: (savings: number | null) => `Pool and vault fees, already collected.${savings !== null && savings > 0 ? ` Savings grew by ${money(savings)}.` : ''}`,
+    yieldEx: (savings: number | null) => `Pool fees (collected or not yet) and vault growth.${savings !== null && savings > 0 ? ` Savings grew by ${money(savings)}.` : ''}`,
     price: 'Price effect',
     priceEx: 'What ETH and MON prices did to your positions.',
     moves: 'Deposits · withdrawals',

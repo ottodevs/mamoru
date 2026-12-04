@@ -10,26 +10,30 @@ export const REPORT_MAX_DAYS = 400
 const DAY_MS = 86_400_000
 export const utcDay = (t: number) => new Date(t).toISOString().slice(0, 10)
 const shift = (day: string, days: number) => utcDay(Date.parse(`${day}T00:00:00.000Z`) + days * DAY_MS)
-const isDay = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && utcDay(Date.parse(`${s}T00:00:00.000Z`)) === s
+const isDay = (s: string) => {
+  const t = /^\d{4}-\d{2}-\d{2}$/.test(s) ? Date.parse(`${s}T00:00:00.000Z`) : NaN
+  return Number.isFinite(t) && utcDay(t) === s
+}
 
 /** `opened`: a custom start before the account's first day was moved to it (mockup of 4 Dec: start at opening + a note). */
 export type ReportRange = { from: string; to: string; preset: 'last' | 'start' | 'custom'; opened?: string }
 
 /**
- * The days of a period, today included. `since`: the account's first day with a value (vs-idle `since`); without it,
- * Since start is the longest range. Custom: the days typed, or null when they are not a range the route takes.
+ * The days of a period, today included. `since`: the account's first day with a value (vs-idle `since`); Since start
+ * waits for it (null until known). Custom: the days typed, at most REPORT_MAX_DAYS ending on `to`; a start before the
+ * account opened moves to the opening. Null when it is not a range the route takes.
  */
 export function reportRange(period: ReportPeriod, now: number, since: string | null, custom: { from: string; to: string }): ReportRange | null {
   const today = utcDay(now)
-  const floor = shift(today, -(REPORT_MAX_DAYS - 1))
+  const open = since && isDay(since) ? (since > today ? today : since) : null
   if (period === 'last7') return { from: shift(today, -6), to: today, preset: 'last' }
   if (period === 'last30') return { from: shift(today, -29), to: today, preset: 'last' }
-  if (period === 'start') return { from: since && since > floor ? since : floor, to: today, preset: 'start' }
+  if (period === 'start') return open && open >= shift(today, -(REPORT_MAX_DAYS - 1)) ? { from: open, to: today, preset: 'start' } : open ? { from: shift(today, -(REPORT_MAX_DAYS - 1)), to: today, preset: 'start' } : null
   const { from, to } = custom
   if (!isDay(from) || !isDay(to) || from > to || to > today) return null
-  if (since && from < since) return since > to || since < floor ? null : { from: since, to, preset: 'custom', opened: since }
-  if (from < floor) return null
-  return { from, to, preset: 'custom' }
+  const start = open && from < open ? open : from
+  if (start > to || start < shift(to, -(REPORT_MAX_DAYS - 1))) return null
+  return start !== from ? { from: start, to, preset: 'custom', opened: start } : { from, to, preset: 'custom' }
 }
 
 export const REPORT_GAP_MS = 15_000
