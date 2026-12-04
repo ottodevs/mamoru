@@ -67,6 +67,7 @@ const cents = (usd: number) => Math.round(usd * 100)
 const rawToCents = (raw: number) => Math.round(raw / 10_000)
 const dayStart = (day: string) => Date.parse(`${day}T00:00:00.000Z`) / 1000
 const dayEnd = (day: string) => dayStart(day) + DAY_S - 1
+const utcDayOf = (t: number) => new Date(t * 1000).toISOString().slice(0, 10)
 const missing = (e: unknown) => /no such (table|column)/i.test(e instanceof Error ? e.message : String(e))
 async function orEmpty<T>(p: Promise<{ results: T[] }>): Promise<T[]> {
   try {
@@ -200,7 +201,9 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
   const closeOf = (id: number) => (snaps.has(id) ? { total: snaps.get(id)!.total_usdc, fees: snaps.get(id)!.fees_usdc, block: snaps.get(id)!.block } : undefined)
   const moved = bridgeMoves(bridgesP, closeOf(8453), closeOf(143))
   // A transfer on its way while one side has no read yet is in neither split: say so rather than leave it out silently.
-  if (moved.unplaced || ((!snaps.has(8453) || !snaps.has(143)) && bridgesP.some((b) => b.state !== 'minted'))) notCounted.add('placement')
+  // So is one whose destination has no read at all: minted there, it is in no snapshot.
+  const dst = (b: { direction: string }) => (b.direction === 'out' ? 143 : 8453)
+  if (moved.unplaced || ((!snaps.has(8453) || !snaps.has(143)) && bridgesP.some((b) => b.state !== 'minted' || !snaps.has(dst(b))))) notCounted.add('placement')
   const placement: ReportPlace[] = []
   for (const s of sleeves) {
     const r = snaps.get(s.chain_id)
@@ -278,14 +281,18 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
   const clipEnd = Math.min(endS, Math.floor(now.getTime() / 1000))
   const inRangeNotMeasured: string[] = []
   for (const s of sleeves) {
-    // Coverage is judged over the days this chain held a pool (its closes with LP value), so an account or a sleeve that
-    // started or ended inside the range is measured over its own days; another chain's gap never hides these rows.
-    const held = await orEmpty(db.prepare('SELECT day FROM account_daily WHERE chain_id = ? AND account_key = ? AND day >= ? AND day <= ? AND lp_close_usdc > 0 ORDER BY day').bind(s.chain_id, s.account_key, from, to).all<{ day: string }>())
-    if (!held.length) continue
-    const a = Math.max(startS, dayStart(held[0]!.day))
-    const z = Math.min(clipEnd, dayEnd(held[held.length - 1]!.day))
+    // Coverage is judged on the days this chain held a pool, each on its own: a day with a pool at its close, or with a
+    // pool in its samples (held inside the day). A day that is not over yet, or the first held day of a stretch (the
+    // pool may have opened late in it), does not count against it, so an account or sleeve that starts inside the range,
+    // or closes and reopens a pool, is measured on its own days. Another chain's gap never hides these rows.
+    const closes = await orEmpty(db.prepare('SELECT day FROM account_daily WHERE chain_id = ? AND account_key = ? AND day >= ? AND day <= ? AND lp_close_usdc > 0').bind(s.chain_id, s.account_key, from, to).all<{ day: string }>())
+    const sampledDays = await orEmpty(db.prepare("SELECT DISTINCT date(t_s, 'unixepoch') AS day FROM account_worked_samples WHERE chain_id = ? AND account_key = ? AND pool LIKE 'pool:%' AND value_usd > 0 AND t_s > ? AND t_s <= ?").bind(s.chain_id, s.account_key, startS, clipEnd).all<{ day: string }>())
+    const heldDays = [...new Set([...closes.map((r) => r.day), ...sampledDays.map((r) => r.day)])].sort()
+    if (!heldDays.length) continue
     const iv = await sampledIntervals(db, s.chain_id, s.account_key, startS, clipEnd)
-    if (z <= a || coverage(iv, a, z) < COVERAGE_MIN) {
+    const judged = heldDays.filter((day, i) => dayEnd(day) <= clipEnd && i > 0 && heldDays[i - 1] === utcDayOf(dayStart(day) - DAY_S))
+    const covered = judged.filter((day) => coverage(iv, dayStart(day), dayEnd(day) + 1) >= COVERAGE_MIN).length
+    if (!iv.length || (judged.length && covered / judged.length < COVERAGE_MIN)) {
       inRangeNotMeasured.push(CHAIN_NAME[s.chain_id] ?? String(s.chain_id))
       continue
     }

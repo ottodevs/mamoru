@@ -163,6 +163,19 @@ describe('review findings (#495 r1)', () => {
     expect(d.inRangeState).toBe('measured')
   })
 
+  test('round 3: a pool closed for some days and opened again is measured on the days it was held', async () => {
+    const db = memoryD1()
+    seedReportAccount(db)
+    const a = Date.parse('2026-11-05T00:00:00Z') / 1000
+    const z = Date.parse('2026-11-11T00:00:00Z') / 1000
+    db.raw.query("DELETE FROM account_worked_samples WHERE chain_id = 8453 AND pool LIKE 'pool:%' AND t_s > ? AND t_s <= ?").run(a, z)
+    db.raw.exec("UPDATE account_daily SET lp_close_usdc = 0 WHERE chain_id = 8453 AND day >= '2026-11-05' AND day <= '2026-11-10'")
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+    expect(d.inRangeNotMeasured).toEqual([])
+    expect(d.inRange.map((r) => r.chain).sort()).toEqual(['Base', 'Monad'])
+  })
+
   test('round 2: a transfer on its way while one side has no read yet makes the split partial', async () => {
     const db = memoryD1()
     seedReportAccount(db)
