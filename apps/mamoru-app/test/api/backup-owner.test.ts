@@ -375,6 +375,20 @@ describe('backup owner relay, Worker side (#507)', () => {
     expect(w.recorded(o.accountKey)).toEqual(after)
   })
 
+  test('#539: the submit carries the backup this Worker named, over any the caller sends; with none named, nothing reaches the operator', async () => {
+    const w = world()
+    const o = await w.owner()
+    const sig = { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c', namedBackup: strangerKey.address }
+    const none = await o.post('', sig)
+    expect(none.status).toBe(409)
+    expect(((await none.json()) as { code: string }).code).toBe('BACKUP_NOT_NAMED')
+    expect(w.seen).toHaveLength(0)
+    expect((await o.post('/prepare', await proofBody(await challenge(o)))).status).toBe(200)
+    expect((await o.post('', sig)).status).toBe(200)
+    expect(w.seen.at(-1)!.path).toBe(`/api/accounts/${o.accountKey}/backup-owner`)
+    expect(w.seen.at(-1)!.body).toMatchObject({ prepareId: 'p1', namedBackup: backupKey.address })
+  })
+
   test('confirmedOwnerSet: refuses any reported set but the signed one; records only what the chain also shows', () => {
     const B = backupKey.address
     const X = getAddress(`0x${'99'.repeat(20)}`)

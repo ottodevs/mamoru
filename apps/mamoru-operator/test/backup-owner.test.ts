@@ -1,13 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, getAddress, pad, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import type { Address, OwnerSignature } from '@mamoru/domain'
+import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { backupOwnerChallenge, isAddOwnerOnly } from '@mamoru/account/backup-owner'
 import { encodeWebAuthnSignature } from '@mamoru/account/live'
 import { passkeyOwner, passkeyProofChallenge } from '@mamoru/account/passkey-owner'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
-import { BACKUP_MAX_RESENDS, BACKUP_PREPARE_TTL_MS, BackupOwnerRefusal, BackupOwnerRelay, EXECUTION_SUCCESS_TOPIC, executed, type BackupAccount, type BackupInFlight } from '../src/backup-owner.ts'
+import { BACKUP_CONFIRM_POLL_MS, BACKUP_CONFIRM_WAIT_MS, BACKUP_CONFIRMATIONS, BACKUP_MAX_RESENDS, BACKUP_PREPARE_TTL_MS, BackupOwnerRefusal, BackupOwnerRelay, EXECUTION_SUCCESS_TOPIC, executed, type BackupAccount, type BackupInFlight, type BackupSubmitBody } from '../src/backup-owner.ts'
 
 // otto/mamoru#507: the operator side of the backup owner relay, on a Safe answered by a fake node. The passkey is the
 // software authenticator, so the signature path is the one a browser assertion takes (browserOwnerSignature +
@@ -34,9 +34,10 @@ function der(r: bigint, s: bigint): Uint8Array {
   return Buffer.concat([Buffer.from([0x30, body.length]), body])
 }
 const b64url = (b: Uint8Array | string) => Buffer.from(b).toString('base64url')
-function assertion(key: SoftwarePasskey, safeTxHash: Hex, prepareId: string): OwnerSignature {
+/** `namedBackup`: what the Worker adds, the backup it named for this account (#539). */
+function assertion(key: SoftwarePasskey, safeTxHash: Hex, prepareId: string, namedBackup: Address | null = backupKey.address): BackupSubmitBody {
   const a = key.assert(safeTxHash)
-  return { prepareId, authenticatorData: b64url(Buffer.from(a.authenticatorData.slice(2), 'hex')), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(der(a.r, a.s)) }
+  return { prepareId, ...(namedBackup ? { namedBackup } : {}), authenticatorData: b64url(Buffer.from(a.authenticatorData.slice(2), 'hex')), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(der(a.r, a.s)) }
 }
 
 /**
@@ -46,19 +47,27 @@ function assertion(key: SoftwarePasskey, safeTxHash: Hex, prepareId: string): Ow
  */
 function world(o: { owners?: Address[]; threshold?: bigint; code?: boolean; simulate?: boolean; sendFails?: 'before' | 'after' | 'unmined'; unreadable?: boolean } = {}) {
   const safe = { owners: o.owners ?? [SIGNER], threshold: o.threshold ?? 1n, nonce: 3n, code: o.code ?? true }
-  const chain = { block: 100n, relayerNonce: 7, unreadable: o.unreadable ?? false }
+  /** `gate`: the next head read waits on it (a read that answers late); `stalled`: no block is produced while a submit waits; `readAt`: the blocks the in-flight reads asked for. */
+  const chain = { block: 100n, relayerNonce: 7, unreadable: o.unreadable ?? false, gate: null as Promise<void> | null, stalled: false, slept: 0, readAt: [] as bigint[] }
   let now = T0
   const sent: Hex[] = []
   const records = new Map<string, BackupInFlight>()
   let mempool: Hex | null = null
   const client = {
-    getBlockNumber: async () => chain.block,
+    getBlockNumber: async () => {
+      const g = chain.gate
+      chain.gate = null
+      const head = chain.block
+      if (g) await g
+      return head
+    },
     getTransactionCount: async () => {
       if (chain.unreadable) throw new Error('header not found')
       return chain.relayerNonce
     },
     getCode: async () => (safe.code ? '0x6080' : '0x'),
-    readContract: async ({ functionName }: { functionName: string }) => {
+    readContract: async ({ functionName, blockNumber }: { functionName: string; blockNumber?: bigint }) => {
+      if (blockNumber !== undefined && functionName === 'nonce') chain.readAt.push(blockNumber)
       if (chain.unreadable && functionName === 'getOwners') throw new Error('header not found')
       switch (functionName) {
         case 'getOwners':
@@ -90,6 +99,11 @@ function world(o: { owners?: Address[]; threshold?: bigint; code?: boolean; simu
     client,
     relayer: () => RELAYER,
     now: () => now,
+    // A block every poll of a submit waiting for its add to be deep enough (none when stalled).
+    sleep: async () => {
+      chain.slept += 1
+      if (!chain.stalled) chain.block += 1n
+    },
     inFlight: { get: (k) => records.get(k), set: (k, r) => void records.set(k, r), clear: (k) => void records.delete(k) },
     send: async (tx, onSigned) => {
       sent.push(tx.data)
@@ -172,9 +186,9 @@ describe('backup owner relay, operator side (#507)', () => {
     const p = await w.relay.prepare(account, { backup: owner.address, nonce, issuedAt, proof: proof(other) })
     expect(p.expectedOwners).toEqual([owner.address, SIGNER])
     // The second passkey cannot sign the add itself (it is not an owner yet, and this relay takes the shared signer only).
-    expect(await refusal(w.relay.submit(account, assertion(other, p.safeTxHash, p.prepareId)))).toBe('BAD_SIGNATURE')
+    expect(await refusal(w.relay.submit(account, assertion(other, p.safeTxHash, p.prepareId, owner.address)))).toBe('BAD_SIGNATURE')
     const q = await w.relay.prepare(account, { backup: owner.address, nonce, issuedAt, proof: proof(other) })
-    expect(await w.relay.submit(account, assertion(passkey, q.safeTxHash, q.prepareId))).toMatchObject({ state: 'done', owners: [owner.address, SIGNER] })
+    expect(await w.relay.submit(account, assertion(passkey, q.safeTxHash, q.prepareId, owner.address))).toMatchObject({ state: 'done', owners: [owner.address, SIGNER] })
   })
 
   test('a prepare id is single use: replayed after a send, refused; nothing more is sent', async () => {
@@ -329,6 +343,57 @@ describe('backup owner relay, operator side (#507)', () => {
     const p = await w.relay.prepare(account, await proofFor())
     expect(await refusal(w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId)))).toBe('BACKUP_SEND_FAILED')
     expect(w.records.size).toBe(0)
+  })
+
+  test('#539: a settle whose read started before another settle sent the add again sends nothing (its outcome is about the earlier send)', async () => {
+    const w = world({ sendFails: 'unmined' })
+    const p = await w.relay.prepare(account, await proofFor())
+    expect(await refusal(w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId)))).toBe('BACKUP_PENDING')
+    w.useRelayerNonce()
+    let answer!: () => void
+    w.chain.gate = new Promise((r) => (answer = r))
+    // A reads the chain and its answer comes late; B reads, sends again, and finishes first
+    const a = w.relay.settleInFlight(account.accountKey)
+    const b = await w.relay.settleInFlight(account.accountKey)
+    expect(b).toMatchObject({ kind: 'pending' })
+    expect(w.sent).toHaveLength(2)
+    expect(w.records.get(account.accountKey)?.resends).toBe(1)
+    answer()
+    expect(await a).toMatchObject({ kind: 'pending', why: 'sent again meanwhile' })
+    expect(w.sent).toHaveLength(2)
+    expect(w.records.get(account.accountKey)?.resends).toBe(1)
+  })
+
+  test('#539: only the add of the backup the Worker named is sent; missing or another, refused and spent, nothing sent', async () => {
+    const w = world()
+    const p = await w.relay.prepare(account, await proofFor())
+    expect(await refusal(w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId, strangerKey.address)))).toBe('BACKUP_NOT_NAMED')
+    expect(await refusal(w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId)))).toBe('PREPARE_NOT_FOUND')
+    const q = await w.relay.prepare(account, await proofFor())
+    expect(await refusal(w.relay.submit(account, assertion(passkey, q.safeTxHash, q.prepareId, null)))).toBe('BACKUP_NOT_NAMED')
+    expect(w.sent).toHaveLength(0)
+    const r = await w.relay.prepare(account, await proofFor())
+    expect(await w.relay.submit(account, assertion(passkey, r.safeTxHash, r.prepareId))).toMatchObject({ state: 'done' })
+  })
+
+  test(`#539: an add in flight is settled ${BACKUP_CONFIRMATIONS} blocks under the head; a submit waits for its block to be that deep, else pending`, async () => {
+    const w = world()
+    const p = await w.relay.prepare(account, await proofFor())
+    expect(await w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId))).toMatchObject({ state: 'done', owners: [backupKey.address, SIGNER] })
+    // mined at 101: done once the head is 101 + BACKUP_CONFIRMATIONS, read at 101
+    expect(w.chain.slept).toBe(Number(BACKUP_CONFIRMATIONS))
+    expect(w.chain.readAt.at(-1)).toBe(101n)
+    expect(w.records.size).toBe(0)
+    // no block comes: after BACKUP_CONFIRM_WAIT_MS it answers pending and keeps the record (the tick settles it later)
+    const s = world()
+    s.chain.stalled = true
+    const q = await s.relay.prepare(account, await proofFor())
+    expect(await refusal(s.relay.submit(account, assertion(passkey, q.safeTxHash, q.prepareId)))).toBe('BACKUP_PENDING')
+    expect(s.chain.slept).toBe(BACKUP_CONFIRM_WAIT_MS / BACKUP_CONFIRM_POLL_MS)
+    expect(s.records.has(account.accountKey)).toBe(true)
+    s.chain.block += BACKUP_CONFIRMATIONS
+    expect(await s.relay.resolveInFlight(account.accountKey)).toMatchObject({ kind: 'landed' })
+    expect(s.chain.readAt.at(-1)).toBe(s.chain.block - BACKUP_CONFIRMATIONS)
   })
 
   test('executed() wants the Safe and the exact hash in ExecutionSuccess', () => {
