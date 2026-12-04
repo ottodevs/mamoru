@@ -179,9 +179,9 @@ export async function loadValueSeriesDetail(db: Db, userId: string, now: Date): 
   return { view: { asOf: known[0] ?? null, points, chains: perChain.map((c) => c.chainId), netDeposited }, pending }
 }
 
-type Flow = { kind: 'in' | 'out' | 'gap'; t_s: number; usd: number; chain_id: number }
+export type Flow = { kind: 'in' | 'out' | 'gap'; t_s: number; usd: number; chain_id: number }
 
-async function flowsOf(db: Db, sleeves: { chain_id: number; account_key: string }[]): Promise<Flow[]> {
+export async function flowsOf(db: Db, sleeves: { chain_id: number; account_key: string }[]): Promise<Flow[]> {
   const out: Flow[] = []
   for (const s of sleeves) {
     try {

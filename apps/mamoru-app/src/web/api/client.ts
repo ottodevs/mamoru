@@ -57,6 +57,8 @@ export type VsIdleView = {
   series: { day: string; netUsd: number; yieldUsd?: number; costsUsd?: number; feeUsd?: number }[]
   /** otto/mamoru#481: Total value by day as shown (its last point is `valueUsd`); drawn while the baseline is not vouched. */
   values?: { day: string; usd: number }[]
+  /** otto/mamoru#519: the other benchmarks of the pill, on the days of `series`; only while the /ops flag vs_benchmarks covers the account. */
+  benchmarks?: { asset: 'ETH' | 'BTC' | 'mix'; series: { day: string; netUsd: number; holdUsd: number }[] }[]
 }
 
 /** `GET /api/accounts/:key/value-series` (src/api/accounts/value-series.ts). */

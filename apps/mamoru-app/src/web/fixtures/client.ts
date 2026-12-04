@@ -6,6 +6,7 @@ import { rowanAfterMove } from './rowan-after.ts'
 import { rowanFlight, type FlightStage } from './transfer.ts'
 import { rowanFunding, rowanToday, dashboardV23, v23OlderOps, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
 import { fixtureStats, staleFixtureStats } from './stats.ts'
+import { benchmarkSeries, type BenchFlow } from '../lib/benchmark.ts'
 import { usd } from '../lib/money.ts'
 import { savingsMax } from '../lib/withdraw-tiers.ts'
 
@@ -207,7 +208,7 @@ const visitorOn = param('visitor')
 // &configdelay=<ms> (dev only, otto/mamoru#520): /api/config answers that late, to watch the session and config race.
 const configDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('configdelay') ?? 0) || 0 : 0
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
-const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
 const renewdue = param('renewdue')
@@ -603,6 +604,8 @@ export const fixtureClient: ApiClient = {
       ...(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'partial' ? vsIdlePartial() : vsIdleFixture(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'down')),
       savingsUsd: rowan === 'v23' ? V23_SAVINGS_USD : 0,
       pools: rowan === 'v23' ? V23_POOLS : [],
+      // ?bench (otto/mamoru#519): the /ops flag vs_benchmarks on: the pill's select with ETH, BTC and mix.
+      ...(param('bench') ? { benchmarks: fixtureBenchmarks(vsIdleFixture(param('vsidle') && new URLSearchParams(location.search).get('vsidle') === 'down')) } : {}),
     }),
   yieldLedger: () =>
     delay({
@@ -874,4 +877,28 @@ export function vsIdleFixture(down = false) {
     series,
     values,
   }
+}
+
+/**
+ * otto/mamoru#519: the benchmarks of the vs-idle fixture, by the same math as the API (web/lib/benchmark.ts), on made-up
+ * prices: ETH falls 18 % over the 43 days (the account beats it), BTC rises 9 % (it does not). The flows are the fixture's
+ * steps (920 in, 150 more on day 20, 50 out on day 33); for the mix, the day-20 deposit came as ETH.
+ */
+export function fixtureBenchmarks(v: ReturnType<typeof vsIdleFixture>) {
+  const days = v.series.map((p) => p.day)
+  const noon = (i: number) => Date.parse(`${days[i]!}T12:00:00.000Z`) / 1000
+  const n = days.length - 1
+  const path = (start: number, drift: number, wob: number) => new Map(days.map((d, i) => [d, Math.round(start * (1 + (drift * i) / n + wob * Math.sin(i * 0.6)) * 100) / 100]))
+  const prices = new Map([['ETH', path(3200, -0.18, 0.02)], ['BTC', path(91_000, 0.09, 0.012)]])
+  const ethOn20 = prices.get('ETH')!.get(days[20]!)!
+  const flows: BenchFlow[] = [
+    { t_s: noon(0), kind: 'in', usd: 920 },
+    { t_s: noon(20), kind: 'in', usd: 150 },
+    { t_s: noon(33), kind: 'out', usd: 50 },
+  ]
+  const mixFlows: BenchFlow[] = flows.map((f, i) => (i === 1 ? { ...f, token: { asset: 'ETH', amount: 150 / ethOn20 } } : f))
+  return (['ETH', 'BTC', 'mix'] as const).flatMap((asset) => {
+    const series = benchmarkSeries(asset, asset === 'mix' ? mixFlows : flows, v.values, prices)
+    return series ? [{ asset, series }] : []
+  })
 }

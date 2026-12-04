@@ -37,6 +37,32 @@ export const topRowCopy = {
   show: 'Show',
   hideLabel: 'Hide amounts',
   na: 'n/a',
+  // otto/mamoru#519: the pill's benchmarks (behind the /ops flag vs_benchmarks).
+  benchLabel: 'Compare with',
+  bench: { USDC: 'vs. idle USDC', ETH: 'vs. idle ETH', BTC: 'vs. idle BTC', mix: 'vs. mix' } as Record<Bench, string>,
+  benchBase: { USDC: 'deposited', ETH: 'held as ETH', BTC: 'held as BTC', mix: 'held as deposited' } as Record<Bench, string>,
+  benchDiff: { USDC: '', ETH: 'USDC vs. ETH', BTC: 'USDC vs. BTC', mix: 'USDC vs. mix' } as Record<Bench, string>,
+  benchFoot: { USDC: '', ETH: 'Compared with holding ETH: each deposit bought at its day\'s price, each withdrawal sold.', BTC: 'Compared with holding BTC: each deposit bought at its day\'s price, each withdrawal sold.', mix: 'Compared with keeping the tokens you deposited, in their amounts.' } as Record<Bench, string>,
+}
+
+/** otto/mamoru#519: what the pill compares with; USDC is today's figure. */
+export type Bench = 'USDC' | 'ETH' | 'BTC' | 'mix'
+type BenchSeries = NonNullable<VsIdleView['benchmarks']>[number]
+
+/**
+ * otto/mamoru#519: a benchmark's period, on the same two points as the USDC period (the series share their days): its
+ * net is `net(end) − net(base)` (zero before the first day for ALL); `diff` is what it adds to the USDC net, so
+ * `usdc + diff = net` to the cent. Null when the benchmark does not reach the USDC series' days.
+ */
+export function benchView(v: Pick<VsIdleView, 'series'>, b: BenchSeries, p: PeriodView, period: Period): (PeriodView & { usdc: number; diff: number }) | null {
+  const s = v.series
+  if (b.series.length !== s.length || b.series.some((x, i) => x.day !== s[i]!.day)) return null
+  const n = period === 'ALL' ? Infinity : PERIOD_DAYS[period]
+  const all = s.length <= n
+  const end = c(b.series.at(-1)!.netUsd)
+  const base = all ? 0 : c(b.series[s.length - n - 1]!.netUsd)
+  const net = end - base
+  return { ...p, usdc: p.net, diff: net - p.net, net }
 }
 
 // otto/mamoru#476: the period math lives in lib/period.ts, shared with the account report.
@@ -70,10 +96,11 @@ export type ChartRow = { day: string; usd: number; dep?: number }
  * close), so it steps on each deposit or withdrawal day; days the series does not reach are left out. While net
  * deposited is not complete (Ot, 2 Dec): the value line alone.
  */
-export function chartRows(v: Pick<VsIdleView, 'values' | 'series' | 'netDeposited'>, period: Period): ChartRow[] | null {
+export function chartRows(v: Pick<VsIdleView, 'values' | 'series' | 'netDeposited'>, period: Period, bench?: BenchSeries | null): ChartRow[] | null {
   const values = v.values ?? []
   if (v.netDeposited.status !== 'complete' || !v.series.length) return lastDays<ChartRow>(values, period)
-  const net = new Map(v.series.map((p) => [p.day, p.netUsd]))
+  // otto/mamoru#519: with a benchmark selected the dashed line is what the deposits would be worth held in it (value − its net).
+  const net = new Map((bench ? bench.series : v.series).map((p) => [p.day, p.netUsd]))
   const rows: ChartRow[] = []
   for (const p of values) {
     const n = net.get(p.day)
@@ -119,7 +146,7 @@ export function TopActions({ onAdd, onWithdraw, addOff, withdrawOff, report }: {
  * The breakdown card (v32): Yield · Price movement · Network · Mamoru fee, one size, then vs. idle USDC. Network and
  * Mamoru fee: label in ink, figure in red. The rows add up to the total.
  */
-export function BreakdownCard({ p, deposited, onClose }: { p: PeriodView; deposited: number; onClose?: () => void }) {
+export function BreakdownCard({ p, deposited, onClose, bench = 'USDC' }: { p: PeriodView & { usdc?: number; diff?: number }; deposited: number; onClose?: () => void; bench?: Bench }) {
   const row = (id: string, label: string, cents: number, cls: string) => (
     <tr data-testid={id}>
       <td>{label}</td>
@@ -142,12 +169,22 @@ export function BreakdownCard({ p, deposited, onClose }: { p: PeriodView; deposi
       </div>
       <table>
         <tbody>
+          {bench !== 'USDC' && p.usdc !== undefined && p.diff !== undefined ? (
+            <>
+              {/* otto/mamoru#519: the USDC net, then what the benchmark adds to it: the two add up to the total. */}
+              {row('bd-usdc', topRowCopy.vsIdle, p.usdc, p.usdc < 0 ? 'a' : 'p')}
+              {row('bd-diff', topRowCopy.benchDiff[bench], p.diff, p.diff < 0 ? 'a' : 'p')}
+            </>
+          ) : (
+            <>
           {row('bd-yield', topRowCopy.yield, p.yield, p.yield < 0 ? 'n' : 'p')}
           {row('bd-price', topRowCopy.price, p.price, p.price < 0 ? 'n' : 'p')}
           {row('bd-network', topRowCopy.network, p.network, 'a')}
           {row('bd-fee', topRowCopy.fee, p.fee, 'a')}
+            </>
+          )}
           <tr className="t" data-testid="bd-net">
-            <td>{topRowCopy.vsIdle}</td>
+            <td>{topRowCopy.bench[bench]}</td>
             <td className={`v ${p.net < 0 ? 'a' : 'e'}`}>
               <Fig text={signed(p.net / 100)} />
             </td>
@@ -155,7 +192,7 @@ export function BreakdownCard({ p, deposited, onClose }: { p: PeriodView; deposi
         </tbody>
       </table>
       <div className="tr-foot">
-        <MaskText text={topRowCopy.foot(num(deposited))} amount={num(deposited)} />
+        {bench === 'USDC' ? <MaskText text={topRowCopy.foot(num(deposited))} amount={num(deposited)} /> : topRowCopy.benchFoot[bench]}
       </div>
     </div>
   )
@@ -222,14 +259,20 @@ function PrivacyToggle({ hidden }: { hidden: boolean }) {
 export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v: VsIdleView | null | undefined; total: ReactNode; totalPast?: boolean; under?: ReactNode; mamoruAprPct: number | null }) {
   const [period, setPeriod] = useState<Period>('ALL')
   const [open, setOpen] = useState(false)
+  const [bench, setBench] = useState<Bench>('USDC')
   const hidden = useAmountsHidden()
   const cardId = useId()
   const wrap = useRef<HTMLDivElement>(null)
-  const p = v && v.breakdown?.netUsd != null ? periodView(v, period) : null
+  const pUsdc = v && v.breakdown?.netUsd != null ? periodView(v, period) : null
+  // otto/mamoru#519: the select is there only while the API sends benchmarks (the /ops flag vs_benchmarks); otherwise USDC alone, as before.
+  const benches = v?.benchmarks ?? []
+  const chosen = bench === 'USDC' ? null : (benches.find((b) => b.asset === bench) ?? null)
+  const sel: Bench = chosen ? bench : 'USDC'
+  const p = pUsdc && chosen && v ? benchView(v, chosen, pUsdc, period) : pUsdc
   const complete = !!v && v.netDeposited.status === 'complete'
   const apr30 = v ? (v.apr.pct ?? (v.apr.reason === 'first-30-days' ? mamoruAprPct : null)) : null
   const apr24 = v?.apr24h?.pct ?? null
-  const rows = v ? chartRows(v, period) : null
+  const rows = v ? chartRows(v, period, chosen) : null
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false)
@@ -263,12 +306,27 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
           {under}
         </div>
         <div className="tr-blk" data-testid="vs-idle">
-          <p className="tr-lbl sm">{topRowCopy.vsIdle}</p>
+          {benches.length ? (
+            <label className="tr-lbl sm tr-sel">
+              <select aria-label={topRowCopy.benchLabel} value={sel} onChange={(e) => setBench(e.target.value as Bench)} data-testid="vs-bench">
+                {(['USDC', ...benches.map((b) => b.asset)] as Bench[]).map((b) => (
+                  <option key={b} value={b}>
+                    {topRowCopy.bench[b]}
+                  </option>
+                ))}
+              </select>
+              <svg viewBox="0 0 12 8" aria-hidden="true">
+                <path d="M1.5 1.5 6 6l4.5-4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </label>
+          ) : (
+            <p className="tr-lbl sm">{topRowCopy.vsIdle}</p>
+          )}
           <div className="tr-pw" ref={wrap}>
             <Pill p={p} open={open} onToggle={() => setOpen((o) => !o)} cardId={cardId} />
             {open && p ? (
               <div id={cardId}>
-                <BreakdownCard p={p} deposited={v!.netDeposited.usd} onClose={() => setOpen(false)} />
+                <BreakdownCard p={p} deposited={v!.netDeposited.usd} onClose={() => setOpen(false)} bench={sel} />
               </div>
             ) : null}
           </div>
@@ -293,7 +351,7 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
         </div>
         <div className="tr-plate">
           {rows ? (
-            <ValueChart rows={rows} period={period} />
+            <ValueChart rows={rows} period={period} baseLabel={topRowCopy.benchBase[sel]} stepped={sel === 'USDC'} />
           ) : (
             <>
               <div className="tr-chart empty" aria-hidden="true" />
@@ -346,8 +404,9 @@ export function chartScale(rows: ChartRow[], period: Period): { lo: number; hi: 
  * a step on each deposit or withdrawal day): green above it, red below, area and line. `deposited X` sits above the
  * dashed line on the right; when the week's range leaves it out, no line, a mark `↑ deposited X` inside the edge.
  * Hover or touch: a crosshair and that day's total. Rows without `dep` (net deposited not vouched): the line alone.
+ * otto/mamoru#519: with a benchmark the dashed line is its hold by day, `baseLabel` names it, and it is drawn day to day (`stepped` off).
  */
-export function ValueChart({ rows, period }: { rows: ChartRow[]; period: Period }) {
+export function ValueChart({ rows, period, baseLabel = topRowCopy.deposited, stepped = true }: { rows: ChartRow[]; period: Period; baseLabel?: string; stepped?: boolean }) {
   const { ref, w, h: H } = useBox()
   const gid = useId().replace(/:/g, '')
   const [hover, setAt] = useState<number | null>(null)
@@ -423,7 +482,7 @@ export function ValueChart({ rows, period }: { rows: ChartRow[]; period: Period 
             <path d={valueArea} fill={`url(#d${gid})`} clipPath={`url(#cd${gid})`} />
             <path d={line} fill="none" stroke={EMERALD} strokeWidth="2.2" strokeLinejoin="round" clipPath={`url(#cu${gid})`} />
             <path d={line} fill="none" stroke={ALERT} strokeWidth="2.2" strokeLinejoin="round" clipPath={`url(#cd${gid})`} />
-            {out ? null : <path d={path(step(y))} fill="none" stroke={STONE} strokeDasharray="5 6" clipPath={`url(#cb${gid})`} data-testid="deposited-line" />}
+            {out ? null : <path d={path(stepped ? step(y) : rows.map((r, i) => [x(i), y(r.dep!)] as [number, number]))} fill="none" stroke={STONE} strokeDasharray="5 6" clipPath={`url(#cb${gid})`} data-testid="deposited-line" />}
           </>
         ) : (
           <>
@@ -448,7 +507,7 @@ export function ValueChart({ rows, period }: { rows: ChartRow[]; period: Period 
         {withDep && H > 0 && at === null ? (
           <span className="tr-base" data-testid="chart-deposited" style={{ top: out === 'up' ? 4 : out === 'down' ? H - 20 : depY - 19 }}>
             {out === 'up' ? '↑ ' : out === 'down' ? '↓ ' : ''}
-            {topRowCopy.deposited} <Fig text={num(last.dep!)} />
+            {baseLabel} <Fig text={num(last.dep!)} />
           </span>
         ) : null}
         {at !== null && w > 0 ? (

@@ -45,6 +45,8 @@ export type SessionView = {
   settingsMenu?: boolean
   /** otto/mamoru#202: the /ops flag withdraw_tiers covers this account: Withdraw offers Max from savings and Max from everything, with progress. Absent = off. */
   withdrawTiers?: boolean
+  /** otto/mamoru#519: the /ops flag vs_benchmarks covers this account: Portfolio asks GET .../vs-idle?benchmarks=1 and shows the select. Absent = off. */
+  vsBenchmarks?: boolean
   /**
    * otto/mamoru#485: an /ops operator's read-only view of this account, not the owner's session. The SPA shows the
    * owner's screens with a banner and every action disabled; the API refuses anything but reads. Absent = the owner.

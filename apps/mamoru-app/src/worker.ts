@@ -1,7 +1,8 @@
 import { createApp } from './api/app.ts'
 import { operatorUrlFor, type Env } from './api/env.ts'
 import { DRAIN_PER_CRON, drainFeedback } from './api/feedback.ts'
-import { readOpsFlags } from './api/ops-flags.ts'
+import { readOpsFlags, vsBenchmarksAnywhere } from './api/ops-flags.ts'
+import { refreshPrices, type Fetcher as PriceFetch } from './api/prices/store.ts'
 import { pullOperatorMetrics } from './api/operator-metrics.ts'
 import { runOperatorLinkWatch } from './api/operator-link-watch.ts'
 import { refreshStatsView } from './api/stats/routes.ts'
@@ -49,6 +50,19 @@ export async function runOperatorMetrics(env: Env, fetcher: OperatorFetch = (inp
   }
 }
 
+/**
+ * otto/mamoru#519: keeps Mamoru's daily price store (prices/store.ts) while the /ops flag vs_benchmarks is on for anyone:
+ * a backfill on the first run, then at most once an hour. One fetch for every account. A failure never fails the cron.
+ */
+export async function runPriceStore(env: Env, fetcher: PriceFetch = (input, init) => fetch(input, init), now = new Date()): Promise<void> {
+  try {
+    if (!(await vsBenchmarksAnywhere(env.DB))) return
+    await refreshPrices(env.DB, fetcher, now)
+  } catch (e) {
+    console.error('price-store: cron run failed', e instanceof Error ? e.message : String(e))
+  }
+}
+
 export default {
   fetch: app.fetch,
   // Cron (wrangler.jsonc `triggers`): posts the help and feedback notes that are stored and not yet in Mattermost,
@@ -59,6 +73,7 @@ export default {
     // Stats are built from what the pull just stored.
     ctx.waitUntil(runYieldLedger(env).then(() => refreshStatsView(env.DB, new Date())))
     ctx.waitUntil(runOperatorMetrics(env))
+    ctx.waitUntil(runPriceStore(env))
     ctx.waitUntil(runOperatorLinkWatch(env, (input, init) => fetch(input, init), new Date()))
   },
 }
