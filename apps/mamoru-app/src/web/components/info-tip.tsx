@@ -27,10 +27,10 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
   const btnRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const leaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // Escape hands focus back to the button; that focus must not open the note again.
-  const quietFocus = useRef(false)
   // A press inside the note (to scroll a capped one) takes focus off the button; that blur must not close it.
   const inPanel = useRef(false)
+  // Escape hands focus back to the button; that focus must not open the note again.
+  const quietFocus = useRef(false)
 
   const cancelLeave = () => {
     if (leaveTimer.current) clearTimeout(leaveTimer.current)
@@ -39,11 +39,12 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
   const close = useCallback(() => {
     cancelLeave()
     openedBy.current = null
+    inPanel.current = false
     setOpen(false)
   }, [])
   const show = (by: 'hover' | 'focus' | 'click') => {
     cancelLeave()
-    if (!openedBy.current || by === 'click') openedBy.current = by
+    if (!openedBy.current || openedBy.current === 'hover' || by === 'click') openedBy.current = by
     // Inside a modal <dialog> (top layer) the panel must live in it, or the dialog covers it.
     setHost(btnRef.current?.closest('dialog[open]') ?? document.body)
     setOpen(true)
@@ -78,15 +79,21 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
       // capped to it and scrollable, so no line is ever cut off.
       const above = ph > roomBelow && (ph <= roomAbove || roomAbove > roomBelow)
       const room = above ? roomAbove : roomBelow
-      const h = ph > room ? Math.max(room, frame + 48) : ph
-      setPos({ left, top: above ? r.top - gap - h : r.bottom + gap, arrow: Math.max(10, Math.min(cx - left, pw - 10)), above, maxHeight: ph > room ? h - frame : undefined })
+      // A few lines at least, but never taller than the screen; then kept inside it.
+      const h = ph > room ? Math.min(Math.max(room, frame + 48), vh - 2 * edge) : ph
+      const top = Math.max(edge, Math.min(above ? r.top - gap - h : r.bottom + gap, vh - edge - h))
+      setPos({ left, top, arrow: Math.max(10, Math.min(cx - left, pw - 10)), above, maxHeight: ph > room ? h - frame : undefined })
+    }
+    // Scrolling the note itself moves nothing.
+    const onScroll = (e: Event) => {
+      if (!panelRef.current?.contains(e.target as Node)) place()
     }
     place()
     window.addEventListener('resize', place)
-    window.addEventListener('scroll', place, true)
+    window.addEventListener('scroll', onScroll, true)
     return () => {
       window.removeEventListener('resize', place)
-      window.removeEventListener('scroll', place, true)
+      window.removeEventListener('scroll', onScroll, true)
     }
   }, [open, host, close])
 
@@ -94,7 +101,13 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
+      // Only the note closes, never the dialog it sits in.
+      e.preventDefault()
+      e.stopPropagation()
+      const hoverOnly = openedBy.current === 'hover' && document.activeElement !== btnRef.current
       close()
+      // Focus goes back to the button only when it was there; a note opened by hover leaves focus where it is.
+      if (hoverOnly) return
       quietFocus.current = true
       btnRef.current?.focus()
       quietFocus.current = false
@@ -103,10 +116,10 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
       const t = e.target as Node
       if (!btnRef.current?.contains(t) && !panelRef.current?.contains(t)) close()
     }
-    document.addEventListener('keydown', onKey)
+    document.addEventListener('keydown', onKey, true)
     document.addEventListener('pointerdown', onDown)
     return () => {
-      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('keydown', onKey, true)
       document.removeEventListener('pointerdown', onDown)
     }
   }, [open, close])
@@ -130,7 +143,7 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
         className="infotip-btn"
         aria-label={label}
         aria-expanded={open}
-        aria-describedby={id}
+        aria-describedby={open ? `${id}-panel` : id}
         data-testid={testid}
         onPointerEnter={hoverIn}
         onPointerLeave={hoverOut}
@@ -161,25 +174,29 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
           <circle cx="8" cy="4.7" r="0.85" className="infotip-dot" />
         </svg>
       </button>
+      {/* While open the note lives in the floating panel only (no duplicate ids or test ids); it describes the button. */}
       <span id={id} hidden>
-        {children}
+        {open ? null : children}
       </span>
       {open && host
         ? createPortal(
             <div
               ref={panelRef}
+              id={`${id}-panel`}
               className={`infotip-panel${tone ? ` is-${tone}` : ''}${pos?.above ? ' is-above' : ''}`}
               aria-hidden="true"
               style={pos ? { left: pos.left, top: pos.top, ['--arrow' as string]: `${pos.arrow}px` } : { left: 0, top: 0, visibility: 'hidden' }}
               onPointerEnter={(e) => e.pointerType === 'mouse' && cancelLeave()}
               onPointerDown={() => {
                 inPanel.current = true
-              }}
-              onPointerUp={() => {
-                inPanel.current = false
-              }}
-              onPointerCancel={() => {
-                inPanel.current = false
+                // Released anywhere (also outside the note): the next blur closes again.
+                const release = () => {
+                  inPanel.current = false
+                  window.removeEventListener('pointerup', release, true)
+                  window.removeEventListener('pointercancel', release, true)
+                }
+                window.addEventListener('pointerup', release, true)
+                window.addEventListener('pointercancel', release, true)
               }}
               onPointerLeave={hoverOut}
             >
