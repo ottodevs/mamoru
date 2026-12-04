@@ -15,6 +15,7 @@
     "scenarios:probe-profile": "bun packages/scenarios/proxy/probe-profile.ts",
     "scenarios:monad:deploy-fork": "bun packages/scenarios/monad/deploy-fork.ts",
     "monad:deploy-policies": "bun scripts/monad/deploy-policies.ts",
+    "monad:deploy-webauthn-factory": "bun scripts/monad/deploy-webauthn-factory.ts",
     "sync:once": "bun run --cwd apps/mamoru-engine sync:once",
     "mb:probe": "bun run --cwd apps/mamoru-engine mb:probe",
     "operator": "bun apps/mamoru-operator/src/main.ts",
