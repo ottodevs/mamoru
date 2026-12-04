@@ -26,7 +26,6 @@ import {
   recoveryRequestSigner,
   requestToPasskeyCall,
   verifyRecoveryRequestProof,
-  type RecoveryPlan,
 } from '@mamoru/account/guardian/recovery'
 import { SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH, type PasskeyOwner } from '@mamoru/account/passkey-owner'
 import { BackupOwnerRefusal } from './backup-owner.ts'
@@ -58,7 +57,15 @@ export type RecoveryToSign = {
   expiresAt: string
 }
 
-/** What a relayed recovery leaves on the account (operator state), until the chain shows it done or cancelled. */
+/** How long a request whose send outcome is unknown may stay unseen on chain before it is taken as never landed. */
+export const RECOVERY_UNSETTLED_MS = 30 * 60_000
+
+/**
+ * What a relayed recovery leaves on the account (operator state). Written BEFORE the request is broadcast (`sending`),
+ * so a send whose outcome is unknown still holds the owner-set lock and is settled from the chain by the tick. Kept for
+ * good once `done` (or once the owners were changed by anyone else): the owner set is no longer the one the account's
+ * other paths derive from, so they stay locked until the account is bound to its new owner.
+ */
 export type RecoveryRecord = {
   chainId: number
   safe: string
@@ -66,13 +73,34 @@ export type RecoveryRecord = {
   owner: string
   x: string
   y: string
+  /** The module's nonce the file signed: once it moved and nothing waits, this request landed and was cancelled. */
+  recoveryNonce: string
+  /** The owners when the request was made: a change to anything but [owner] is someone else's doing. */
+  ownersBefore: string[]
   requestedAt: string
-  /** Unix seconds, from the module. */
+  state: 'sending' | 'waiting' | 'done' | 'taken'
+  /** Unix seconds, from the module; '0' while sending. */
   executeAfter: string
   txHash?: string
   /** The finalize this operator sent, once it did. */
   finalizeTx?: string
 }
+
+/** What one pass of the tick found (and did) for a relayed recovery. */
+export type RecoveryStep =
+  | { kind: 'unread' }
+  /** Still sending: not on chain yet, not old enough to drop. */
+  | { kind: 'unsettled' }
+  /** Sending, never seen on chain, the module's nonce unmoved for RECOVERY_UNSETTLED_MS: it never landed. */
+  | { kind: 'dropped' }
+  | { kind: 'wait'; executeAfter: bigint }
+  /** The owners are exactly [new passkey]; `txHash` when this pass finalized. */
+  | { kind: 'done'; txHash?: Hex }
+  /** Nothing waits and the owners are as before: cancelled. */
+  | { kind: 'cancelled' }
+  /** Nothing waits and the owners changed to something else than [new passkey]: someone else's doing. */
+  | { kind: 'taken'; owners: Address[] }
+  | { kind: 'foreign'; newOwners: Address[]; executeAfter: bigint }
 
 export type RecoveryRequested = { state: 'requested'; chainId: number; safe: Address; newOwner: Address; executeAfter: string; txHash?: Hex; record: RecoveryRecord }
 
@@ -169,8 +197,12 @@ export class GuardianRecoveryRelay {
     return r
   }
 
-  /** Sends the held request with the file's EIP-712 signature. Single use; refused unless the chain is as prepared. */
-  async request(account: RecoveryAccount, body: { prepareId?: unknown; signature?: unknown }): Promise<RecoveryRequested> {
+  /**
+   * Sends the held request with the file's EIP-712 signature. Single use; refused unless the chain is as prepared.
+   * `persist` stores the record (state `sending`) before anything is broadcast; when it throws nothing is sent. When the
+   * outcome cannot be read back, the record stays (the lock with it) and the tick settles it from the chain.
+   */
+  async request(account: RecoveryAccount, body: { prepareId?: unknown; signature?: unknown }, persist: (rec: RecoveryRecord) => void): Promise<RecoveryRequested> {
     const p = typeof body?.prepareId === 'string' ? this.prepared.get(body.prepareId) : undefined
     if (!p || p.accountKey !== account.accountKey || !isAddressEqual(p.safe, account.safe)) refuse(404, 'PREPARE_NOT_FOUND', 'that request is not known, start again')
     const held = p!
@@ -183,44 +215,62 @@ export class GuardianRecoveryRelay {
     if (r.recoveryNonce !== held.recoveryNonce) refuse(409, 'RECOVERY_STALE', 'the account changed since this was prepared, start again')
     const call = requestToPasskeyCall({ chainId: this.deps.chainId, safe: account.safe, owner: held.owner, guardian: held.guardian, signature, guardians: r.guardians, nonce: held.recoveryNonce, registry: this.deps.registry })
     await this.simulate(call, 'RECOVERY_SIMULATION_FAILED')
-    let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
-    try {
-      sent = await this.deps.send(call)
-    } catch (e) {
-      // A send that errored may still have landed: the chain decides.
-      console.error(`[guardian-recovery] ${account.accountKey.slice(0, 8)} request send:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
-    }
-    const after = safeOf(await this.read(account.safe))
-    if (!after || !isRequestFor(after.request, held.owner.address)) refuse(502, 'RECOVERY_SEND_FAILED', 'the recovery did not start; nothing changed, try again')
     const record: RecoveryRecord = {
       chainId: this.deps.chainId,
       safe: account.safe,
       guardian: held.guardian,
       owner: held.owner.address,
       ...words(held.owner),
+      recoveryNonce: held.recoveryNonce.toString(),
+      ownersBefore: r.owners.map((o) => getAddress(o)),
       requestedAt: new Date(this.now()).toISOString(),
-      executeAfter: after!.request!.executeAfter.toString(),
-      ...(sent ? { txHash: sent.hash } : {}),
+      state: 'sending',
+      executeAfter: '0',
     }
+    persist(record)
+    let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
+    try {
+      sent = await this.deps.send(call)
+    } catch (e) {
+      // A send that errored may still have landed: the chain decides, now or at the tick.
+      console.error(`[guardian-recovery] ${account.accountKey.slice(0, 8)} request send:`, e instanceof Error ? e.message.split('\n')[0] : String(e))
+    }
+    if (sent) record.txHash = sent.hash
+    const after = safeOf(await this.read(account.safe))
+    if (!after || !isRequestFor(after.request, held.owner.address)) refuse(503, 'RECOVERY_UNSETTLED', 'whether the recovery started could not be confirmed yet: do not start another one, check again in a few minutes')
+    record.state = 'waiting'
+    record.executeAfter = after!.request!.executeAfter.toString()
+    persist(record)
     return { state: 'requested', chainId: this.deps.chainId, safe: account.safe, newOwner: held.owner.address, executeAfter: record.executeAfter, ...(sent ? { txHash: sent.hash } : {}), record }
   }
 
   /**
    * One pass for a relayed recovery: read the Safe, plan from the chain's time, and finalize when the wait is over. Never
-   * finalizes a request for other owners. Returns the plan it acted on (or saw) and the finalize's hash when it sent one.
+   * finalizes a request for other owners. A record still `sending` is settled from the chain first.
    */
-  async advance(rec: RecoveryRecord): Promise<{ plan: RecoveryPlan | { kind: 'unread' }; txHash?: Hex }> {
+  async advance(rec: RecoveryRecord): Promise<RecoveryStep> {
     const safe = getAddress(rec.safe) as Address
     const r = safeOf(await this.read(safe))
-    if (!r) return { plan: { kind: 'unread' } }
+    if (!r) return { kind: 'unread' }
     let now: bigint
     try {
       now = (await this.deps.client.getBlock()).timestamp
     } catch {
-      return { plan: { kind: 'unread' } }
+      return { kind: 'unread' }
     }
     const plan = planRecovery(r, getAddress(rec.owner) as Address, now)
-    if (plan.kind !== 'finalize') return { plan }
+    if (plan.kind === 'done') return { kind: 'done' }
+    if (plan.kind === 'none') {
+      const same = r.owners.length === rec.ownersBefore.length && r.owners.every((o, i) => isAddressEqual(o, rec.ownersBefore[i] as Address))
+      if (!same) return { kind: 'taken', owners: r.owners }
+      // Never seen on chain: landed and cancelled once the module's nonce moved; dropped once it is old enough.
+      if (rec.state === 'sending' && r.recoveryNonce <= BigInt(rec.recoveryNonce)) {
+        return this.now() - Date.parse(rec.requestedAt) > RECOVERY_UNSETTLED_MS ? { kind: 'dropped' } : { kind: 'unsettled' }
+      }
+      return { kind: 'cancelled' }
+    }
+    if (plan.kind === 'foreign') return plan
+    if (plan.kind === 'wait') return { kind: 'wait', executeAfter: plan.executeAfter }
     const owner = recoveryPasskeyOwner(BigInt(rec.x), BigInt(rec.y), this.deps.registry)
     if (!isAddressEqual(owner.address, getAddress(rec.owner))) throw new Error('guardian-recovery: the record names another owner than its passkey')
     const call = finalizeToPasskeyCall(safe, owner, this.deps.registry)
@@ -228,7 +278,7 @@ export class GuardianRecoveryRelay {
     const sent = await this.deps.send(call)
     const after = safeOf(await this.read(safe))
     if (!after || planRecovery(after, owner.address, now).kind !== 'done') throw new Error(`guardian-recovery: finalize ${sent.hash} sent but the owners are not the new passkey`)
-    return { plan: { kind: 'done' }, txHash: sent.hash }
+    return { kind: 'done', txHash: sent.hash }
   }
 
   /** The call must succeed when the relayer makes it now; a revert refuses before anything is paid. */

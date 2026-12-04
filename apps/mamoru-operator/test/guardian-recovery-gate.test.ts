@@ -30,12 +30,12 @@ const ctx: AccountContext = {
   saltNonce: '7',
   passkey: { credentialId: 'unit', x: toHex(passkey.x, { size: 32 }), y: toHex(passkey.y, { size: 32 }) },
 }
-const record: RecoveryRecord = { chainId: 8453, safe: ctx.address, guardian: file.address, owner: owner.address, x: toHex(fresh.x, { size: 32 }), y: toHex(fresh.y, { size: 32 }), requestedAt: '2026-12-04T10:00:00Z', executeAfter: '2000' }
+const record: RecoveryRecord = { chainId: 8453, safe: ctx.address, guardian: file.address, owner: owner.address, x: toHex(fresh.x, { size: 32 }), y: toHex(fresh.y, { size: 32 }), recoveryNonce: '0', ownersBefore: [SIGNER], requestedAt: '2026-12-04T10:00:00Z', state: 'waiting', executeAfter: '2000' }
 
 type Request = { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: Address[] }
 const none: Request = { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
 
-function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint } = {}) {
+function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean } = {}) {
   const sent: unknown[] = []
   const client = {
     getCode: async () => '0x6080',
@@ -48,7 +48,7 @@ function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint } =
         case 'getThreshold':
           return 1n
         case 'nonce':
-          return 0n
+          return o.moduleNonce ?? 0n
         case 'getModulesPaginated':
           return [[], '0x0000000000000000000000000000000000000001']
         case 'getStorageAt':
@@ -75,7 +75,7 @@ function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint } =
   } as unknown as Relayer
   const state = { accounts: {} as Record<string, AccountState> }
   const store = { state, save: () => {} } as unknown as StateStore
-  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1 } as OperatorConfig
+  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, opsFlags: () => ({}), opsScopedFlags: () => (o.flag === false ? {} : { guardian_recovery: [ctx.accountKey] }) } as unknown as OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
   state.accounts[ctx.accountKey] = acc
@@ -116,36 +116,79 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     expect(await code(op.requestGuardianRecovery(ctx, {}))).toBe('RECOVERY_BUSY')
   })
 
-  test('tick: kept while it waits, never finalizes a request for other owners, dropped once cancelled or done', async () => {
+  test('flag off at the operator: no new request, and the tick sends nothing', async () => {
+    const off = world({ flag: false, request: { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 2_000n, newOwners: [owner.address] }, now: 5_000n })
+    expect(await code(off.op.prepareGuardianRecovery(ctx, {}))).toBe('RECOVERY_NOT_OFFERED')
+    off.acc.guardianRecovery = { ...record }
+    await off.op.tickGuardianRecoveries()
+    expect(off.sent).toHaveLength(0)
+    expect(off.acc.guardianRecovery).toEqual(record)
+  })
+
+  test('tick: kept while it waits, never finalizes a request for other owners, frees the lock only once cancelled', async () => {
     const waiting = world({ request: { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 2_000n, newOwners: [owner.address] } })
-    waiting.acc.guardianRecovery = record
+    waiting.acc.guardianRecovery = { ...record }
     await waiting.op.tickGuardianRecoveries()
     expect(waiting.acc.guardianRecovery).toEqual(record)
     expect(waiting.sent).toHaveLength(0)
 
     const foreign = world({ request: { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 500n, newOwners: [getAddress(`0x${'5a'.repeat(20)}`) as Address] }, now: 5_000n })
-    foreign.acc.guardianRecovery = record
+    foreign.acc.guardianRecovery = { ...record }
     await foreign.op.tickGuardianRecoveries()
     expect(foreign.acc.guardianRecovery).toEqual(record)
     expect(foreign.sent).toHaveLength(0)
 
     const due = world({ request: { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 2_000n, newOwners: [owner.address] }, now: 2_000n })
-    due.acc.guardianRecovery = record
+    due.acc.guardianRecovery = { ...record }
     await due.op.tickGuardianRecoveries()
     // The finalize was sent (it did not land here): the record stays for the next pass.
     expect(due.sent).toHaveLength(1)
     expect(due.acc.guardianRecovery).toEqual(record)
 
-    const cancelled = world()
-    cancelled.acc.guardianRecovery = record
+    const cancelled = world({ moduleNonce: 1n })
+    cancelled.acc.guardianRecovery = { ...record }
     await cancelled.op.tickGuardianRecoveries()
     expect(cancelled.acc.guardianRecovery).toBeUndefined()
     expect(cancelled.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
+  })
 
+  test('tick: once the owners changed (done, or by someone else) the record and the lock stay', async () => {
     const done = world({ chainOwners: [owner.address] })
-    done.acc.guardianRecovery = record
+    done.acc.guardianRecovery = { ...record }
     await done.op.tickGuardianRecoveries()
-    expect(done.acc.guardianRecovery).toBeUndefined()
+    expect(done.acc.guardianRecovery?.state).toBe('done')
     expect(done.sent).toHaveLength(0)
+    expect(done.op.ownerSetLock(ctx.accountKey)).toBeNull()
+
+    const taken = world({ chainOwners: [getAddress(`0x${'5a'.repeat(20)}`) as Address] })
+    taken.acc.guardianRecovery = { ...record }
+    await taken.op.tickGuardianRecoveries()
+    expect(taken.acc.guardianRecovery?.state).toBe('taken')
+    expect(taken.op.ownerSetLock(ctx.accountKey)).toBeNull()
+  })
+
+  test('tick: a request whose send outcome was unknown is settled from the chain', async () => {
+    const sending = { ...record, state: 'sending' as const, executeAfter: '0', requestedAt: new Date().toISOString() }
+    // Seen on chain: it waits now.
+    const seen = world({ request: { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: 2_000n, newOwners: [owner.address] } })
+    seen.acc.guardianRecovery = { ...sending }
+    await seen.op.tickGuardianRecoveries()
+    expect(seen.acc.guardianRecovery).toMatchObject({ state: 'waiting', executeAfter: '2000' })
+    // Not on chain yet, recent: kept (lock held).
+    const pending = world()
+    pending.acc.guardianRecovery = { ...sending }
+    await pending.op.tickGuardianRecoveries()
+    expect(pending.acc.guardianRecovery?.state).toBe('sending')
+    expect(pending.op.ownerSetLock(ctx.accountKey)).toBeNull()
+    // Never landed (module nonce unmoved for 30 min): dropped.
+    const old = world()
+    old.acc.guardianRecovery = { ...sending, requestedAt: new Date(Date.now() - 31 * 60_000).toISOString() }
+    await old.op.tickGuardianRecoveries()
+    expect(old.acc.guardianRecovery).toBeUndefined()
+    // Landed and cancelled (the module nonce moved): dropped.
+    const moved = world({ moduleNonce: 1n })
+    moved.acc.guardianRecovery = { ...sending }
+    await moved.op.tickGuardianRecoveries()
+    expect(moved.acc.guardianRecovery).toBeUndefined()
   })
 })

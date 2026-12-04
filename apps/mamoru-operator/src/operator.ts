@@ -86,7 +86,7 @@ import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type Backup
 import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
 import { readGuardian, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
-import { GuardianRecoveryRelay, type RecoveryPrepareBody, type RecoveryRequested, type RecoveryToSign } from './guardian-recovery.ts'
+import { GuardianRecoveryRelay, type RecoveryPrepareBody, type RecoveryRequested, type RecoveryToSign, type RecoveryRecord } from './guardian-recovery.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
 import type { ReplayLog } from './replay-log.ts'
@@ -2315,6 +2315,8 @@ export class Operator {
    * Safe is the Base home is offered (no remote, no sibling on Ethereum, none on its way, no owner move running).
    */
   private recoveryGate(acc: AccountState): { code: string; message: string } | null {
+    // The /ops flag is checked here too, not only in the Worker: turning it off stops new requests at the operator.
+    if (!this.inScope(acc, 'guardian_recovery')) return { code: 'RECOVERY_NOT_OFFERED', message: 'no recovery with a recovery file is offered for this account' }
     const other = { code: 'RECOVERY_NOT_OFFERED_MULTICHAIN', message: 'this account has a Safe on another network: its recovery is not relayed yet' }
     if (acc.ctx.remote || acc.remote || acc.oneAuth?.remote || acc.oneAuth?.ownerMove) return other
     if (this.siblingStarted?.(acc.accountKey)) return other
@@ -2355,11 +2357,15 @@ export class Operator {
     try {
       const gate = this.recoveryGate(acc)
       if (gate) throw new HttpError(409, gate.code, gate.message)
-      const done = await this.guardianRecoveryRelay().request({ accountKey: ctx.accountKey, safe: live.safe }, body).catch((e) => this.backupRefusal(e))
-      acc.guardianRecovery = done.record
-      // Read-only above (no write before the file's signature checked out); a request on chain is worth a row.
-      this.store.state.accounts[ctx.accountKey] ??= acc
-      this.store.save()
+      // The record is stored before the request is broadcast (and again once it is read back): a send whose outcome is
+      // unknown still holds the owner-set lock, and the tick settles it from the chain. Read-only above: no write before
+      // the file's signature checked out.
+      const persist = (rec: RecoveryRecord) => {
+        acc.guardianRecovery = rec
+        this.store.state.accounts[ctx.accountKey] ??= acc
+        this.store.save()
+      }
+      const done = await this.guardianRecoveryRelay().request({ accountKey: ctx.accountKey, safe: live.safe }, body, persist).catch((e) => this.backupRefusal(e))
       logErr('[alert]', `recovery requested by the recovery file on ${ctx.accountKey.slice(0, 8)} ${live.safe} chain ${this.cfg.chainId}: new owner ${done.newOwner} after ${new Date(Number(done.executeAfter) * 1000).toISOString()}${done.txHash ? ` tx ${done.txHash}` : ''}; the live passkey can cancel until then`)
       return done
     } finally {
@@ -2368,31 +2374,58 @@ export class Operator {
   }
 
   /**
-   * otto/mamoru#497: every minute, each recovery this operator relayed: finalized once its wait is over (the new passkey's
-   * proxy becomes the one owner), dropped once the chain shows it cancelled. A request for other owners is never
-   * finalized here: it is reported and the record kept (the lock stays) until an owner cancels it.
+   * otto/mamoru#497: every minute, each recovery this operator relayed, from the chain: a request still `sending` is
+   * settled (seen, or dropped when it never landed); one that waits is finalized once its delay is over (the new passkey's
+   * proxy becomes the one owner); a cancelled one is dropped and frees the lock. A request for other owners is never
+   * finalized here. Once the owners changed (our finalize, anyone's, or someone else's owners) the record stays and keeps
+   * the owner-set lock: the account's other paths derive from its old owners until it is bound to the new one. Only for
+   * accounts in the /ops flag guardian_recovery: turning it off stops every send here (the lock stays).
    */
   async tickGuardianRecoveries(): Promise<void> {
     for (const acc of Object.values(this.store.state.accounts)) {
       const rec = acc.guardianRecovery
-      if (!rec || rec.chainId !== this.cfg.chainId) continue
+      if (!rec || rec.chainId !== this.cfg.chainId || rec.state === 'done' || rec.state === 'taken') continue
+      if (!this.inScope(acc, 'guardian_recovery')) continue
+      const tag = `${acc.accountKey.slice(0, 8)} ${rec.safe}`
       try {
-        const { plan, txHash } = await this.guardianRecoveryRelay().advance(rec)
-        if (plan.kind === 'done') {
-          console.log(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${rec.safe} recovered: owner ${rec.owner}${txHash ? ` finalize ${txHash}` : ' (finalized elsewhere)'}`)
-          if (txHash) logErr('[alert]', `recovery finalized on ${acc.accountKey.slice(0, 8)} ${rec.safe} chain ${rec.chainId}: the new passkey ${rec.owner} is the owner (tx ${txHash})`)
-          delete acc.guardianRecovery
-          this.store.save()
-        } else if (plan.kind === 'none') {
-          console.log(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${rec.safe} recovery cancelled on chain`)
-          delete acc.guardianRecovery
-          this.store.save()
-        } else if (plan.kind === 'foreign' && !this.recoveryForeignSeen.has(`${acc.accountKey}:${plan.executeAfter}`)) {
-          this.recoveryForeignSeen.add(`${acc.accountKey}:${plan.executeAfter}`)
-          logErr('[alert]', `${acc.accountKey.slice(0, 8)} ${rec.safe}: a recovery for other owners (${plan.newOwners.join(',')}) waits until ${new Date(Number(plan.executeAfter) * 1000).toISOString()}; not finalized by Mamoru`)
+        const step = await this.guardianRecoveryRelay().advance(rec)
+        switch (step.kind) {
+          case 'wait':
+            if (rec.state !== 'waiting' || rec.executeAfter !== step.executeAfter.toString()) {
+              rec.state = 'waiting'
+              rec.executeAfter = step.executeAfter.toString()
+              this.store.save()
+              logErr('[alert]', `recovery by the recovery file seen on chain for ${tag} chain ${rec.chainId}: new owner ${rec.owner} after ${new Date(Number(step.executeAfter) * 1000).toISOString()}`)
+            }
+            break
+          case 'done':
+            rec.state = 'done'
+            if (step.txHash) rec.finalizeTx = step.txHash
+            this.store.save()
+            logErr('[alert]', `recovery finalized on ${tag} chain ${rec.chainId}: the new passkey ${rec.owner} is the owner${step.txHash ? ` (tx ${step.txHash})` : ' (finalized by someone else)'}; the account stays locked until it is bound to it`)
+            break
+          case 'cancelled':
+          case 'dropped':
+            console.log(`[guardian-recovery] ${tag} recovery ${step.kind === 'cancelled' ? 'cancelled on chain' : 'never landed'}: lock released`)
+            delete acc.guardianRecovery
+            this.store.save()
+            break
+          case 'taken':
+            rec.state = 'taken'
+            this.store.save()
+            logErr('[alert]', `${tag} chain ${rec.chainId}: the owners changed to ${step.owners.join(',')} while a recovery for ${rec.owner} waited; the account stays locked`)
+            break
+          case 'foreign':
+            if (!this.recoveryForeignSeen.has(`${acc.accountKey}:${step.executeAfter}`)) {
+              this.recoveryForeignSeen.add(`${acc.accountKey}:${step.executeAfter}`)
+              logErr('[alert]', `${tag}: a recovery for other owners (${step.newOwners.join(',')}) waits until ${new Date(Number(step.executeAfter) * 1000).toISOString()}; not finalized by Mamoru`)
+            }
+            break
+          default:
+            break
         }
       } catch (e) {
-        logErr(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${rec.safe}:`, e)
+        logErr(`[guardian-recovery] ${tag}:`, e)
       }
     }
   }
@@ -2999,7 +3032,7 @@ export class Operator {
    * field counts: null = everyone (and the boolean agrees); a list = only those accounts (key or Safe address);
    * malformed reached us as [] = nobody; missing (an older Worker) = nobody.
    */
-  private inScope(acc: AccountState, flag: 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven'): boolean {
+  private inScope(acc: AccountState, flag: 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery'): boolean {
     const scope = this.cfg.opsScopedFlags?.()[flag]
     if (scope === null) return this.cfg.opsFlags?.()[flag] === true
     return Array.isArray(scope) && (scope.includes(acc.accountKey.toLowerCase()) || scope.includes(String(acc.ctx.address).toLowerCase()))

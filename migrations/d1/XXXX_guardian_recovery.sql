@@ -4,7 +4,9 @@
 -- guardian_recovery_challenges: the nonce of the text the recovery file signs to ask for a recovery
 -- (recoveryRequestMessage: site, account, guardian, new owner, chains, nonce, issued_at). Issued with no session (the
 -- passkey is lost), single use, bound to one account, 10 minutes. The prepare that spends it writes the new passkey it
--- named (credential id and key) so the request that follows can be recorded with it.
+-- named (credential id and key) and the operator's prepare id, so the request that follows names that prepare and is
+-- recorded with it. Unspent rows are swept once expired; spent ones are kept (they hold the new passkey even when the
+-- request's answer never arrived).
 CREATE TABLE guardian_recovery_challenges (
   nonce TEXT PRIMARY KEY CHECK (length(nonce) = 43),
   account_key TEXT NOT NULL,           -- the Base account (accounts.account_key)
@@ -15,7 +17,8 @@ CREATE TABLE guardian_recovery_challenges (
   new_owner TEXT,                      -- the new passkey's SafeWebAuthnSignerProxy
   credential_id TEXT,                  -- the new passkey's WebAuthn credential id (base64url)
   passkey_x TEXT,
-  passkey_y TEXT
+  passkey_y TEXT,
+  prepare_id TEXT                      -- the operator's prepare answered for it: the request must name it
 );
 CREATE INDEX guardian_recovery_challenges_account ON guardian_recovery_challenges(account_key, expires_at);
 

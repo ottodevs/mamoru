@@ -928,7 +928,12 @@ export async function bootOperator(o: BootOptions) {
     void scoped('operator', () => operator.tickBackupInFlight()).finally(() => (backupTick = false))
   }, 60_000).unref?.()
   // otto/mamoru#497: recoveries this operator relayed: finalized after their 7-day wait, dropped once cancelled.
-  setInterval(() => void scoped('recovery', () => operator.tickGuardianRecoveries()), 60_000).unref?.()
+  let recoveryTick = false
+  setInterval(() => {
+    if (recoveryTick) return
+    recoveryTick = true
+    void scoped('recovery', () => operator.tickGuardianRecoveries()).finally(() => (recoveryTick = false))
+  }, 60_000).unref?.()
   // otto/mamoru#367: held-position history read between reviews (only engines with a history step: Monad).
   let heldTick = false
   setInterval(() => {
