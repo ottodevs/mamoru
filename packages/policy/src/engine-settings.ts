@@ -58,7 +58,9 @@ export type EngineSettings = {
    * preferences are multiplied by it and the difference goes to the Stable bucket: a bucket over its new weight is
    * reduced, its volatile token sold for the savings asset and the savings placed, all by the ordinary operations and
    * within the sessions the owner signed. 0 empties the pool buckets and keeps them empty (the brake); 6000 turns
-   * 50/25/25 into 70/15/15. Absent = 10000, so older versions keep their hash.
+   * 50/25/25 into 70/15/15. A bucket is reduced only past the usual 5-point drift band, so on v8 a share over 8000
+   * sells nothing by itself: it only makes later entries smaller. A policy without a Stable bucket (a remote sleeve)
+   * is not scaled. Absent = 10000, so older versions keep their hash.
    */
   exposure?: { volatileBps: number }
 }
