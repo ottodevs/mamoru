@@ -26,6 +26,7 @@ export {
   ENGINE_SETTINGS_TEMPLATES,
   entryPauseFor,
   chainExitOf,
+  volatileExposureOf,
   lazyOf,
   parseEngineSettings,
   riskyChanges,
