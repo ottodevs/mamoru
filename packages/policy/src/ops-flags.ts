@@ -151,6 +151,15 @@ export const OPS_FLAGS = {
     label: 'Account report (PDF)',
     description: 'REPORT next to Add capital in Portfolio: pick a period (7 days, 30 days, since start, custom) and download a one-page PDF of the account (otto/mamoru#475, #476). Scopable to accounts.',
   },
+  /**
+   * otto/mamoru#516, default off, app only (the operator ignores it): a stopped account (Stop sent, or Mamoru's
+   * permissions removed outside the app) shows in the NEEDS YOUR SIGNATURE band with its restart, instead of a note in
+   * the frame. Same text, same restart. Scopable to accounts (key or Safe address).
+   */
+  stopped_in_signature_band: {
+    label: 'Stopped account in the signature band',
+    description: 'A stopped account (Stop sent, or permissions removed outside the app) shows "Mamoru is stopped" in the NEEDS YOUR SIGNATURE band with its restart, on every tab, instead of a note next to the restart (otto/mamoru#516). Scopable to accounts.',
+  },
 } as const
 
 export type OpsFlagName = keyof typeof OPS_FLAGS
