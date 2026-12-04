@@ -260,3 +260,32 @@ describe('notesAskNothing is an allowlist', () => {
       expect(notesAskNothing(b(t))).toBe(false)
   })
 })
+
+describe('hotfixes (otto/mamoru#533)', () => {
+  const H = sha('d')
+  it('a hotfix build soaking on beta: the train waits instead of asking for beta to be deployed again', () => {
+    const records = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(7)), rec('beta', H, hoursAgo(0.2), { hotfixPr: 540 })]
+    const a = decide(base({ records }))
+    expect(a.kind).toBe('wait')
+    expect(a.reason).toContain('hotfix #540')
+  })
+  it('a hotfix in production with beta still on it: a coordinator puts beta back', () => {
+    const records = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(7)), rec('beta', H, hoursAgo(1), { hotfixPr: 540 }), rec('prod', H, hoursAgo(0.2), { hotfixPr: 540 })]
+    const a = decide(base({ records, prodHotfixInBeta: false }))
+    expect(a.kind).toBe('coordinator')
+    expect(a.reason).toContain('put beta back')
+  })
+  it('a production hotfix recorded in the log is not a release outside the log', () => {
+    const records = [rec('prod', P, hoursAgo(30)), rec('beta', H, hoursAgo(1), { hotfixPr: 540 }), rec('prod', H, hoursAgo(0.5), { hotfixPr: 540 }), rec('beta', B, hoursAgo(0.4))]
+    expect(decide(base({ records, freezes: [], prodHotfixInBeta: false })).reason).not.toContain('outside this log')
+  })
+  it('never promotes a candidate that lacks the hotfix production runs', () => {
+    const records = [rec('prod', P, hoursAgo(30)), rec('beta', H, hoursAgo(9), { hotfixPr: 540 }), rec('prod', H, hoursAgo(8.5), { hotfixPr: 540 }), rec('beta', B, hoursAgo(7))]
+    const without = decide(base({ records, prodHotfixInBeta: false }))
+    expect(without.kind).toBe('coordinator')
+    expect(without.reason).toContain('would undo it')
+    // Unknown is not "in beta" either.
+    expect(decide(base({ records })).kind).toBe('coordinator')
+    expect(decide(base({ records, prodHotfixInBeta: true }))).toMatchObject({ kind: 'promote', sha: B })
+  })
+})

@@ -18,6 +18,7 @@ ticket ─► branch + worktree ─► pull request ─► CI + independent revi
 | `main` | Reviewed and merged. **Not yet released** | Coordinator | "Rebase and merge" |
 | `beta` | The sha of `main` now running on https://beta.mamoru.lol | Coordinator | `git push origin <sha>:beta`, then `bun run deploy:beta` |
 | Production | Thursday's frozen sha, on https://app.mamoru.lol | The release train in Friday's window; a coordinator only when the train asks | `bun run train --apply` / `bun run deploy:prod <sha>` |
+| Hotfix | One merged pull request alone, on what production runs | Coordinator, on Otto's word | `bun run train hotfix <pr> --note "…" --apply` ([Hotfix](#hotfix)) |
 
 ## Branches
 
@@ -86,7 +87,7 @@ The week (Otto's decision, 3 Dec 2026, after that day's rollback; noema `2026-12
 
 Nothing else reaches production. No freeze, no release that week (`bun run train freeze --cancel --note "…"` drops a
 candidate). A GO for one change never ships the whole beta: a change that cannot wait for Friday is a hotfix (a bug
-that hurts users), on its own branch from what production runs, by hand (below).
+that hurts users), on its own branch from what production runs (`bun run train hotfix`, [Hotfix](#hotfix)).
 
 `bun run train` decides from these written rules and `--apply` does it. `mamoru-release-tick.timer` (`ops/systemd/`) runs `bun run queue --apply`
 and then `bun run train --apply` every 10 minutes on the release machine; each claims the lease only when it is free,
@@ -126,6 +127,9 @@ machine (`~/.local/state/mamoru-app/{freeze,objections,go}.jsonl`) and each one 
   read by a person: the train asks for a coordinator on #83 and the coordinator cuts that beta by hand, as below.
 - **Stops** while the queue is closed (`bun run queue close`), and whenever the release log of the machine has no good
   production release to start from.
+- **Hotfixes:** while a hotfix build soaks on beta the train waits; once production runs it and beta still does, it asks a
+  coordinator to put beta back. It never promotes a candidate that lacks the hotfix production runs (the pull request's
+  merge commit is not in beta): cut beta at a main that has it and freeze again.
 
 `bun run train` without `--apply` prints the state and what it would do. The sections below are the same steps by hand.
 
@@ -207,8 +211,7 @@ When the train asks for a coordinator, or in an incident.
 Only the frozen candidate, inside the week's rules, or a hotfix (a bug that hurts users, Otto told). `deploy:prod` checks its own rules below, not the freeze, the objections or the window: the coordinator does. The train's
 rules above hold for a release by hand too. Write it in the tracking thread.
 
-A hotfix goes on its own branch from what production runs, never as all of beta. `deploy:prod` only ships the tip of
-beta on `main` today, so until it can ship a hotfix branch a coordinator does it with Otto, step by step in the thread.
+A hotfix goes on its own branch from what production runs, never as all of beta: `bun run train hotfix` ([Hotfix](#hotfix)).
 
 1. `bun run deploy:prod <sha>`. The script holds the rules, and refuses if any is not met:
    - the sha is written in full, all 40 characters; a branch, a tag, `HEAD` or a short sha is refused,
@@ -264,9 +267,34 @@ Rules:
 
 ## Hotfix
 
-The same path, shorter: a pull request against `main`, CI, one independent review, merge, beta, production.
-What changes is the soak, which Otto can cut to the time it takes to try the fix on beta. There is no
-branch that skips `main` and no deploy from a working tree.
+Only for a bug that hurts users, on Otto's word (noema decision `2026-12-03-ciclo-de-release-semanal`). It ships one
+pull request alone, from what production runs: never the tip of beta, never what else was merged since.
+
+1. **The fix is an ordinary pull request against `main`**, labelled `hotfix` (the front of the merge queue): CI, one
+   independent review, merged by the coordinator. The forward port is done before the hotfix starts, so the next
+   release keeps the fix.
+2. **Plan it** (no lease, reads only): `bun run train hotfix <pr> --note "<what hurts users, who asked to ship it>"`
+   prints the next step and why.
+3. **Run it** holding the coordinator lease: `MAMORU_COORD_AS=<you> bun run train hotfix <pr> --note "…" --apply`. It does
+   every step that is due, notes each on #83, and stops at the soak; run the same command again after it.
+   - **build:** the production sha comes from the release log (`~/.local/state/mamoru-app/releases.jsonl`, the newest
+     good production record; refused when Cloudflare runs another version, a release outside the log). The pull
+     request's commits on `main` are cherry-picked onto it (`-x`) in a throwaway worktree and pushed as
+     `hotfix/<pr>-<prod7>`. When they do not apply cleanly it stops: a person builds that branch and has it reviewed.
+   - **beta:** `deploy:beta <sha> --hotfix-pr=<pr>` deploys the build to the beta Worker (typecheck, tests, smoke test) and
+     writes it to the release log with `hotfixPr`. Beta shares D1 and the operator with production, as always.
+   - **soak:** 30 minutes on beta without interruption (`--soak-hours=H` asks more, never less). Try the fix there with a
+     real passkey.
+   - **prod:** `deploy:prod <sha> --hotfix-pr=<pr> --hotfix="<note>" --auto-rollback`: a failed smoke test puts the
+     previous version back at once. The release log records `hotfix`, `hotfixPr` and the soak, so the train reads
+     production as a release of the log, not one made outside it. Tag it with the commands it prints.
+   - **restore:** `deploy:beta` puts beta back on `origin/beta`. A candidate that was soaking starts its soak again: beta
+     did not run it during the hotfix.
+
+`deploy:beta` and `deploy:prod` accept a hotfix sha only when it is the tip of `hotfix/<pr>-<prod7>`, starts from the
+production sha of the log, is not a commit of `main`, and its change from production has the patch id of the pull
+request's diff on GitHub (`scripts/release/lib/hotfix.ts`). One hotfix at a time; one that failed in production is not
+tried again (fix forward). The train never promotes a candidate without the hotfix production runs.
 
 ## What CI checks, and what it does not
 

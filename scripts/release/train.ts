@@ -11,6 +11,8 @@
 //        bun run train freeze --cancel --note "…" drops the candidate (nothing ships this week; beta follows main again)
 //        bun run train object <pr> --note "…"    a piece of beta failed or regressed: it stops the candidate until it
 //                                              is reverted and the objection withdrawn (`--withdraw --note "…"`)
+//        bun run train hotfix <pr> --note "…" [--soak-hours=H] [--apply]
+//                                              ships one merged pull request alone from what production runs (hotfix.ts)
 // ops/systemd/mamoru-release-tick.* runs --apply every 10 minutes on the release machine.
 import { $ } from 'bun'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -65,6 +67,12 @@ const readJsonl = <T>(path: string): T[] => (existsSync(path) ? readFileSync(pat
 const readClosed = () => {
   const call = (path: string) => cmd(['gh', 'api', path])
   return closedFromApi(call(`repos/${repo}/actions/variables?per_page=1`), call(`repos/${repo}/actions/variables/${TREE_CLOSED_VAR}`))
+}
+
+// A hotfix has its own script (otto/mamoru#533): the train only hands it the arguments.
+if (argv[0] === 'hotfix') {
+  const r = Bun.spawnSync(['bun', join(import.meta.dir, 'hotfix.ts'), ...argv.slice(1)], { cwd: root, stdio: ['inherit', 'inherit', 'inherit'] })
+  process.exit(r.exitCode ?? 1)
 }
 
 if (argv[0] === 'go') {
@@ -190,6 +198,16 @@ async function tick(): Promise<number> {
   const beta = await revParse(root, 'origin/beta')
   const records = await readReleaseLog()
   const prod = prodSha(records)
+  // Production runs a hotfix: is its pull request in what beta runs? Unknown is an error, never "yes" or "no".
+  const prodRec = records.filter((r) => r.env === 'prod' && r.sha === prod && r.smokeOk && !r.rolledBack).sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0]
+  let prodHotfixInBeta: boolean | undefined
+  if (prodRec?.hotfixPr !== undefined) {
+    const v = JSON.parse(gh(['pr', 'view', String(prodRec.hotfixPr), '-R', repo, '--json', 'mergeCommit'])) as { mergeCommit: { oid: string } | null }
+    if (!v.mergeCommit) throw new Error(`hotfix #${prodRec.hotfixPr} has no merge commit on GitHub`)
+    const code = (await $`git merge-base --is-ancestor ${v.mergeCommit.oid} ${beta}`.cwd(root).quiet().nothrow()).exitCode
+    if (code !== 0 && code !== 1) throw new Error(`cannot tell whether hotfix #${prodRec.hotfixPr} is in beta: git merge-base exit ${code}`)
+    prodHotfixInBeta = code === 0
+  }
 
   /** Files, merged pull requests, and the commits that belong to no pull request merged into main. */
   async function batch(from: string, to: string): Promise<Batch> {
@@ -228,6 +246,7 @@ async function tick(): Promise<number> {
     freezes: readJsonl<FreezeRecord>(freezeLog),
     objections: await readObjections(beta),
     mainCiGreen: main === beta ? true : ciGreen(main),
+    ...(prodHotfixInBeta !== undefined ? { prodHotfixInBeta } : {}),
     live: { prod: await currentVersionId(appDir, ''), beta: await currentVersionId(appDir, 'beta') },
     ...(existsSync(watchMarker) ? { pendingWatch: JSON.parse(readFileSync(watchMarker, 'utf8')) as { sha: string; at: string } } : {}),
   }

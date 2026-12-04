@@ -81,6 +81,26 @@ describe('parseBetaArgs', () => {
   })
 })
 
+describe('hotfix arguments (otto/mamoru#533)', () => {
+  it('deploy:prod takes --hotfix-pr with the reason it needs for the log', () => {
+    const v = parseProdArgs([A, '--min-soak-hours=0.5', '--hotfix=withdrawals answer 500', '--hotfix-pr=540', '--auto-rollback'])
+    expect(v).toMatchObject({ ok: true, sha: A, options: { minHours: 0.5, hotfix: 'withdrawals answer 500' }, run: { hotfixPr: 540, autoRollback: true } })
+  })
+  it('deploy:prod refuses --hotfix-pr without a reason, twice, or with no number', () => {
+    expect(parseProdArgs([A, '--hotfix-pr=540']).ok).toBe(false)
+    expect(parseProdArgs([A, '--hotfix=withdrawals answer 500', '--hotfix-pr=540', '--hotfix-pr=541']).ok).toBe(false)
+    for (const n of ['', '0', 'abc', '540;x']) expect(parseProdArgs([A, '--hotfix=withdrawals answer 500', `--hotfix-pr=${n}`]).ok).toBe(false)
+  })
+  it('deploy:beta takes a hotfix build as one full sha and one pull request', () => {
+    expect(parseBetaArgs([A, '--hotfix-pr=540'])).toEqual({ ok: true, expected: A, hotfixPr: 540 })
+    expect(parseBetaArgs(['--hotfix-pr=540', A])).toEqual({ ok: true, expected: A, hotfixPr: 540 })
+  })
+  it('deploy:beta refuses a hotfix without its sha, with a short one, or with two pull requests', () => {
+    for (const args of [['--hotfix-pr=540'], [A.slice(0, 7), '--hotfix-pr=540'], [A, B, '--hotfix-pr=540'], [A, '--hotfix-pr=540', '--hotfix-pr=541'], [A, '--hotfix-pr=x']])
+      expect(parseBetaArgs(args).ok).toBe(false)
+  })
+})
+
 describe('betaTarget', () => {
   it('accepts a tip that is on main, and the sha a watcher expected', () => {
     expect(betaTarget({ beta: A, betaIsOnMain: true })).toEqual({ ok: true })

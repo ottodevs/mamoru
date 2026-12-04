@@ -6,12 +6,17 @@
 // work. Every run that reaches the deploy step is written to the release log (that record is what
 // deploy:prod reads to know how long a sha has soaked) and prints the rollback command.
 // Never creates origin/beta; refuses if it does not exist.
+// `bun run deploy:beta <sha> --hotfix-pr=<pr>` (otto/mamoru#533, run by `bun run train hotfix`) deploys a hotfix build
+// instead: the tip of origin/hotfix/<pr>-<prod7>, built on what production runs with that pull request's change alone
+// (lib/hotfix.ts). It soaks there; `deploy:beta` with no argument puts beta back on origin/beta afterwards.
 import { OP_LOCK, refuseLeftoverWork, requireLease, underFlock } from './lib/lease.ts'
 import { runTypecheckAndTest, buildApp } from './lib/check.ts'
 import { betaTarget, parseBetaArgs } from './lib/gate.ts'
 import { withSnapshot } from './lib/snapshot.ts'
 import { fetchRefs, isAncestor, revParse } from './lib/git.ts'
-import { appendReleaseLog } from './lib/release-log.ts'
+import { appendReleaseLog, readReleaseLog } from './lib/release-log.ts'
+import { hotfixTarget, readHotfixFacts } from './lib/hotfix.ts'
+import { prodSha } from './lib/train.ts'
 import { currentVersionId, deploy, describeFailure, rollbackCommand } from './lib/wrangler.ts'
 import { smokeTest, printSmoke } from './lib/smoke.ts'
 
@@ -48,12 +53,25 @@ if (!parsedArgs.ok) {
   process.exit(1)
 }
 const expected = parsedArgs.expected
-const target = betaTarget({ beta: sha, betaIsOnMain: sha === main || (await isAncestor(root, sha, main)), ...(expected ? { expected } : {}) })
-if (!target.ok) {
-  console.error(`refusing: ${target.reason}`)
-  process.exit(1)
+const hotfixPr = parsedArgs.hotfixPr
+if (hotfixPr !== undefined) {
+  // A hotfix build: never origin/beta's tip, and checked against the release log's production sha and the pull request.
+  sha = expected!
+  const facts = await readHotfixFacts(root, { requested: sha, pr: hotfixPr, prod: prodSha(await readReleaseLog()), main })
+  const target = hotfixTarget(facts)
+  if (!target.ok) {
+    console.error(`refusing: ${target.reason}`)
+    process.exit(1)
+  }
+  console.log(`deploying hotfix #${hotfixPr} at ${sha.slice(0, 7)} (on ${facts.prod!.slice(0, 7)}, what production runs) from a clean snapshot`)
+} else {
+  const target = betaTarget({ beta: sha, betaIsOnMain: sha === main || (await isAncestor(root, sha, main)), ...(expected ? { expected } : {}) })
+  if (!target.ok) {
+    console.error(`refusing: ${target.reason}`)
+    process.exit(1)
+  }
+  console.log(`deploying origin/beta at ${sha.slice(0, 7)} from a clean snapshot`)
 }
-console.log(`deploying origin/beta at ${sha.slice(0, 7)} from a clean snapshot`)
 
 let output: string
 let versionId: string | null
@@ -89,7 +107,7 @@ try {
 }
 
 try {
-  const logPath = await appendReleaseLog({ env: 'beta', sha, versionId: after, previousVersionId: before ?? 'none', smokeOk, at: new Date().toISOString() })
+  const logPath = await appendReleaseLog({ env: 'beta', sha, versionId: after, previousVersionId: before ?? 'none', smokeOk, at: new Date().toISOString(), ...(hotfixPr !== undefined ? { hotfixPr } : {}) })
   console.log(`release logged: ${logPath}`)
 } catch (err) {
   console.error('failed to write the release log (deploy result above still stands; without the record deploy:prod will not accept this sha):', err instanceof Error ? err.message : err)
@@ -104,4 +122,4 @@ if (!smokeOk) {
 }
 console.log(`beta deploy OK. version ${after}, sha ${sha.slice(0, 7)}. The soak starts now.`)
 if (rollback) console.log(`rollback if needed later: ${rollback}`)
-console.log(`when it has soaked and Otto gives the GO: bun run deploy:prod ${sha}`)
+console.log(hotfixPr !== undefined ? `when it has soaked: bun run train hotfix ${hotfixPr} --note "…" --apply` : `it ships with the week's release train (docs/process/releasing.md)`)
