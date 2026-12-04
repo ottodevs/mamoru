@@ -225,7 +225,7 @@ describe('backup owner gate (#507)', () => {
     release!()
   })
 
-  test('#498 P1-3: an add in flight proven dropped (its relayer nonce used by another transaction) frees the lock; nothing was added', async () => {
+  test("#498 P1-3: an add in flight proven dropped (the Safe's nonce moved past it without the backup) frees the lock; nothing was added", async () => {
     const chain: Chain = { owners: [SIGNER], nonce: 0n, block: 50n, relayerNonce: 9 }
     const send: Send = async (_tx, _a, _b, onSigned) => {
       onSigned!(`0x${'cd'.repeat(32)}`, chain.relayerNonce)
@@ -235,7 +235,11 @@ describe('backup owner gate (#507)', () => {
     const p = await op.prepareBackupOwner(ctx, await body())
     expect(await code(op.submitBackupOwner(ctx, assertion(p.safeTxHash, p.prepareId)))).toBe('BACKUP_PENDING')
     expect(op.ownerSetLock(ctx.accountKey)).toBeNull()
+    // the relayer's nonce used without the add is not enough: the signed add could still run
     chain.relayerNonce += 1
+    chain.block += 1n
+    expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_PENDING')
+    chain.nonce += 1n
     chain.block += 1n
     // the next request settles it first, then goes through to the prepare
     const q = await op.prepareBackupOwner(ctx, await body())

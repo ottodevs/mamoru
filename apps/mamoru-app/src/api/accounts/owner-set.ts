@@ -46,18 +46,35 @@ export async function ownerSetRow(db: Env['DB'], row: AccountRow): Promise<{ bac
   return { backup, recorded, signed: signedOwnerSet(recorded ?? ownersOf(row), backup) }
 }
 
+/** Whether the recorded owner set can be built on now. `unsettled`: a proven backup's add may have run and the home could not say. */
+export type SettledOwnerSet = { state: 'settled'; owners: Address[] | null } | { state: 'unsettled'; why: string }
+
 /**
- * The account's owner set for a reader that builds on it: the recorded one, brought up to the signed set first when the
- * home Safe is read to hold exactly that (written then, conditional on the same backup). A read that does not answer or
- * shows anything else changes nothing. Null: nothing recorded (a sibling then adds no owner).
+ * The account's owner set for anything that builds on it (a sibling's build check, the next backup's prepare). When the
+ * proven backup's add is not recorded, the home Safe decides, read by the Worker itself: holding exactly the set that add
+ * gives, it is recorded (conditional on the same backup) and returned; holding the recorded set (else the one it was
+ * created with), the add never ran and the recorded set stands. Anything else, or no answer, is `unsettled`: the caller
+ * refuses, so nothing is built on a set the home may no longer hold.
  */
-export async function reconciledOwnerSet(env: Env, fetcher: ChainFetch | undefined, row: AccountRow, at: string): Promise<Address[] | null> {
+export async function settleOwnerSet(env: Env, fetcher: ChainFetch | undefined, row: AccountRow, at: string): Promise<SettledOwnerSet> {
   const set = await ownerSetRow(env.DB, row)
-  if (!set) return null
-  if (!fetcher || (set.recorded && sameOwners(set.recorded, set.signed))) return set.recorded
+  if (!set) return { state: 'settled', owners: null }
+  if (set.recorded && sameOwners(set.recorded, set.signed)) return { state: 'settled', owners: set.recorded }
+  if (!fetcher) return { state: 'unsettled', why: 'no chain read' }
   const chain = await readSafeOwners(fetcher, fundingRpcUrls(env, row.chain_id), row.address as Address)
-  if (!chain || !sameOwners(chain, set.signed)) return set.recorded
-  await env.DB.prepare('UPDATE account_owner_sets SET owners_json = ?, updated_at = ? WHERE account_key = ? AND backup = ?').bind(JSON.stringify(set.signed), at, row.account_key, set.backup).run()
-  console.log(`backup-owner owner set of ${row.account_key} recorded from the home Safe`)
-  return set.signed
+  if (!chain) return { state: 'unsettled', why: 'the home Safe could not be read' }
+  if (sameOwners(chain, set.signed)) {
+    await env.DB.prepare('UPDATE account_owner_sets SET owners_json = ?, updated_at = ? WHERE account_key = ? AND backup = ?').bind(JSON.stringify(set.signed), at, row.account_key, set.backup).run()
+    console.log(`backup-owner owner set of ${row.account_key} recorded from the home Safe`)
+    return { state: 'settled', owners: set.signed }
+  }
+  if (sameOwners(chain, set.recorded ?? ownersOf(row))) return { state: 'settled', owners: set.recorded }
+  return { state: 'unsettled', why: `the home Safe holds ${chain.join(',')}` }
+}
+
+/** settleOwnerSet for a build check: the owners, or a throw that refuses the build. */
+export async function reconciledOwnerSet(env: Env, fetcher: ChainFetch | undefined, row: AccountRow, at: string): Promise<Address[] | null> {
+  const s = await settleOwnerSet(env, fetcher, row, at)
+  if (s.state === 'unsettled') throw new Error(`owner set unsettled: ${s.why}`)
+  return s.owners
 }

@@ -1933,8 +1933,16 @@ export class Operator {
           const acc = this.store.state.accounts[k]
           // Thrown before the broadcast (Relayer.send onSigned): an add that cannot be recorded is not sent.
           if (!acc) throw new Error(`backup-owner: no account ${k.slice(0, 8)} to record the add in flight on`)
+          const before = acc.backupInFlight
           acc.backupInFlight = rec
-          this.store.save()
+          try {
+            this.store.save()
+          } catch (e) {
+            // Not on disk: not in memory either (nothing is broadcast, and the lock must not hang on a record never kept).
+            if (before) acc.backupInFlight = before
+            else delete acc.backupInFlight
+            throw e
+          }
         },
         clear: (k) => {
           const acc = this.store.state.accounts[k]
@@ -1981,11 +1989,11 @@ export class Operator {
     for (const acc of Object.values(this.store.state.accounts)) {
       const rec = acc.backupInFlight
       if (!rec) continue
-      const out = await this.backupOwnerRelay().resolveInFlight(acc.accountKey).catch((e: unknown) => ({ kind: 'pending' as const, why: e instanceof Error ? e.message : String(e) }))
+      const out = await this.backupOwnerRelay().settleInFlight(acc.accountKey).catch((e: unknown) => ({ kind: 'pending' as const, why: e instanceof Error ? e.message : String(e) }))
       if (out?.kind === 'landed') {
         console.log(`[backup-owner] ${acc.accountKey.slice(0, 8)} ${rec.safe} add ${rec.safeTxHash} confirmed later: owners now ${out.owners.length}`)
         this.backupLanded(acc)
-      } else if (out?.kind === 'pending' && Date.now() - Date.parse(rec.at) > BACKUP_IN_FLIGHT_ALERT_MS && !this.backupInFlightAlerted.has(acc.accountKey)) {
+      } else if ((out?.kind === 'exhausted' || (out?.kind === 'pending' && Date.now() - Date.parse(rec.at) > BACKUP_IN_FLIGHT_ALERT_MS)) && !this.backupInFlightAlerted.has(acc.accountKey)) {
         this.backupInFlightAlerted.add(acc.accountKey)
         logErr(`[alert] backup-owner ${acc.accountKey.slice(0, 8)}: add ${rec.safeTxHash} (tx ${rec.hash}, relayer nonce ${rec.relayerNonce}) unsettled since ${rec.at}; owner changes held (${out.why})`, undefined)
       }

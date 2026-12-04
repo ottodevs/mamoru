@@ -7,7 +7,7 @@ import { backupOwnerChallenge, isAddOwnerOnly } from '@mamoru/account/backup-own
 import { encodeWebAuthnSignature } from '@mamoru/account/live'
 import { passkeyOwner, passkeyProofChallenge } from '@mamoru/account/passkey-owner'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
-import { BACKUP_PREPARE_TTL_MS, BackupOwnerRefusal, BackupOwnerRelay, EXECUTION_SUCCESS_TOPIC, executed, type BackupAccount, type BackupInFlight } from '../src/backup-owner.ts'
+import { BACKUP_MAX_RESENDS, BACKUP_PREPARE_TTL_MS, BackupOwnerRefusal, BackupOwnerRelay, EXECUTION_SUCCESS_TOPIC, executed, type BackupAccount, type BackupInFlight } from '../src/backup-owner.ts'
 
 // otto/mamoru#507: the operator side of the backup owner relay, on a Safe answered by a fake node. The passkey is the
 // software authenticator, so the signature path is the one a browser assertion takes (browserOwnerSignature +
@@ -118,7 +118,7 @@ function world(o: { owners?: Address[]; threshold?: bigint; code?: boolean; simu
     chain.relayerNonce += 1
     chain.block += 1n
   }
-  return { safe, chain, relay, sent, records, mine, useRelayerNonce, tick: (ms: number) => (now += ms) }
+  return { safe, chain, relay, sent, records, mine, useRelayerNonce, tick: (ms: number) => (now += ms), sendMode: (m: typeof o.sendFails) => (o.sendFails = m) }
 }
 
 const account: BackupAccount = { accountKey: 'acct-1', safe: SAFE, role: 'home', webauthn: { x: passkey.x, y: passkey.y } }
@@ -272,13 +272,35 @@ describe('backup owner relay, operator side (#507)', () => {
     expect(await w.relay.resolveInFlight(account.accountKey)).toBeNull()
   })
 
-  test("#498: an add in flight is dropped only when the chain proves it: the relayer's nonce used without it, or the Safe's nonce past it", async () => {
+  test("#498: the relayer's nonce used without the add does not drop it (the signed add still runs from anyone): it is sent again, at most BACKUP_MAX_RESENDS times", async () => {
     const w = world({ sendFails: 'unmined' })
     const p = await w.relay.prepare(account, await proofFor())
     expect(await refusal(w.relay.submit(account, assertion(passkey, p.safeTxHash, p.prepareId)))).toBe('BACKUP_PENDING')
+    const first = w.records.get(account.accountKey)!
+    expect(first.exec).toBe(w.sent[0]!)
     w.useRelayerNonce()
-    expect(await w.relay.resolveInFlight(account.accountKey)).toMatchObject({ kind: 'dropped' })
+    expect(await w.relay.resolveInFlight(account.accountKey)).toMatchObject({ kind: 'pending', resend: true })
+    expect(w.records.has(account.accountKey)).toBe(true)
+    // the tick's step sends the same exec again; it lands
+    w.sendMode(undefined)
+    expect(await w.relay.settleInFlight(account.accountKey)).toEqual({ kind: 'landed', owners: [backupKey.address, SIGNER] })
+    expect(w.sent).toHaveLength(2)
+    expect(w.sent[1]).toBe(first.exec)
     expect(w.records.has(account.accountKey)).toBe(false)
+    // never mined however often it is sent: after BACKUP_MAX_RESENDS, exhausted and still held
+    const x = world({ sendFails: 'unmined' })
+    const q0 = await x.relay.prepare(account, await proofFor())
+    expect(await refusal(x.relay.submit(account, assertion(passkey, q0.safeTxHash, q0.prepareId)))).toBe('BACKUP_PENDING')
+    for (let i = 0; i < BACKUP_MAX_RESENDS; i++) {
+      x.useRelayerNonce()
+      expect(await x.relay.settleInFlight(account.accountKey)).toMatchObject({ kind: 'pending' })
+    }
+    x.useRelayerNonce()
+    expect(await x.relay.settleInFlight(account.accountKey)).toMatchObject({ kind: 'exhausted' })
+    expect(x.records.get(account.accountKey)?.resends).toBe(BACKUP_MAX_RESENDS)
+  })
+
+  test("#498: an add in flight is dropped only when the Safe's nonce moved past it without the backup", async () => {
     const v = world({ sendFails: 'unmined' })
     const q = await v.relay.prepare(account, await proofFor())
     expect(await refusal(v.relay.submit(account, assertion(passkey, q.safeTxHash, q.prepareId)))).toBe('BACKUP_PENDING')
