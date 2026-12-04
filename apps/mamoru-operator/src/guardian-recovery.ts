@@ -122,6 +122,9 @@ export type RecoveryRelayDeps = {
   now?: () => number
 }
 
+/** A relayed transaction as one node read sees it (see GuardianRecoveryRelay.txStatus). */
+export type TxStatus = 'pending' | 'landed' | 'reverted' | 'absent'
+
 export type RecoveryAccount = { accountKey: string; safe: Address }
 
 const safeOf = (r: GuardianRead) => (r.kind === 'safe' ? r : null)
@@ -327,31 +330,28 @@ export class GuardianRecoveryRelay {
     return { kind: 'done', txHash: sent.hash }
   }
 
-  /** The transaction is known to the node and not mined: it may still land. A failed read throws. */
-  async txPending(hash: Hex): Promise<boolean> {
+  /**
+   * One read of the transaction's status: a receipt is `landed` (success) or `reverted`; no receipt but the node knows the
+   * transaction is `pending`; neither is `absent`. A failed read throws (unknown): callers fail closed on it.
+   */
+  async txStatus(hash: Hex): Promise<TxStatus> {
     try {
-      await this.deps.client.getTransactionReceipt({ hash })
-      return false
+      return (await this.deps.client.getTransactionReceipt({ hash })).status === 'success' ? 'landed' : 'reverted'
     } catch (e) {
       if (!(e instanceof TransactionReceiptNotFoundError)) throw e
     }
     try {
       await this.deps.client.getTransaction({ hash })
-      return true
+      return 'pending'
     } catch (e) {
-      if (e instanceof TransactionNotFoundError) return false
+      if (e instanceof TransactionNotFoundError) return 'absent'
       throw e
     }
   }
 
-  /** The transaction has a successful receipt (it landed). False when it has none or reverted. A failed read throws. */
-  async txLanded(hash: Hex): Promise<boolean> {
-    try {
-      return (await this.deps.client.getTransactionReceipt({ hash })).status === 'success'
-    } catch (e) {
-      if (e instanceof TransactionReceiptNotFoundError) return false
-      throw e
-    }
+  /** The transaction is known to the node and not mined: it may still land. A failed read throws. */
+  async txPending(hash: Hex): Promise<boolean> {
+    return (await this.txStatus(hash)) === 'pending'
   }
 
   /** The call must succeed when the relayer makes it now; a revert refuses before anything is paid. */
