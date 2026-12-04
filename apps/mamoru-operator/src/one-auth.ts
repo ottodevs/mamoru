@@ -41,7 +41,7 @@ export type OneAuthState = {
     accountKey?: string
     capUsd?: string
     /** otto/mamoru#508: an account with a recovery guardian: the remote held it at the last read (`at`). Nothing is bridged otherwise. */
-    guardian?: { held: boolean; at: string }
+    guardian?: { held: boolean; at: string; address?: Hex }
   }
   /** The account's pause from the last read: the V2/V3 guardian's before V4 (V4 has no pause, A1: always false there). */
   paused?: boolean
