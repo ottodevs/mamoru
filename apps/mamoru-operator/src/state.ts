@@ -175,6 +175,11 @@ export type AccountState = {
    * no Safe on another chain is set up and no owner is added, so every chain keeps one owner set.
    */
   guardianRecovery?: RecoveryRecord
+  /**
+   * otto/mamoru#497: the account's last finished recovery while a newer attempt runs in `guardianRecovery`. Kept apart so
+   * the attempt being cancelled never takes the finished one (and its owner-set lock) with it.
+   */
+  guardianRecoveryDone?: RecoveryRecord
   accountKey: string
   ctx: AccountContext
   /**

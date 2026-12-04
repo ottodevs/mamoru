@@ -124,6 +124,15 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     expect(await code(finished.op.requestGuardianRecovery(ctx, {}))).toBe('PREPARE_NOT_FOUND')
     // ...while other owner changes stay locked by it.
     expect(finished.op.ownerSetLock(ctx.accountKey)).toBeNull()
+    // done -> a new attempt -> cancelled on chain: the finished record comes back, and the lock with it.
+    const again = world({ moduleNonce: 1n })
+    const done = { ...record, state: 'done' as const, owner: getAddress(`0x${'5b'.repeat(20)}`) }
+    again.acc.guardianRecoveryDone = done
+    again.acc.guardianRecovery = { ...record, state: 'waiting', ownersBefore: [SIGNER] }
+    await again.op.tickGuardianRecoveries()
+    expect(again.acc.guardianRecovery).toEqual(done)
+    expect(again.acc.guardianRecoveryDone).toBeUndefined()
+    expect(again.op.ownerSetLock(ctx.accountKey)).toBeNull()
     const sent = world()
     sent.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: `0x${'ee'.repeat(32)}` }
     expect(await code(sent.op.prepareGuardianRecovery(ctx, {}))).toBe('RECOVERY_PENDING')

@@ -2028,7 +2028,8 @@ export class Operator {
     if (this.ownerSetHeld.has(accountKey) || this.store.state.accounts[accountKey]?.backupInFlight) return null
     // otto/mamoru#497: a relayed recovery changes the owners after its wait: nothing else changes them, or sets up a Safe
     // on another chain from the old set, until the chain shows it done or cancelled (tickGuardianRecoveries).
-    if (this.store.state.accounts[accountKey]?.guardianRecovery) return null
+    const held = this.store.state.accounts[accountKey]
+    if (held?.guardianRecovery || held?.guardianRecoveryDone) return null
     this.ownerSetHeld.add(accountKey)
     return () => void this.ownerSetHeld.delete(accountKey)
   }
@@ -2374,7 +2375,7 @@ export class Operator {
     // A request still `sending` with no transaction may be sent again (the relay checks its nonce is unspent): its record
     // holds the owner-set lock, so the retry takes the in-flight hold alone.
     // Its own record holds the owner-set lock for a retry and after a finished recovery: those take the in-flight hold alone.
-    const ownRecord = !!this.retryableRecovery(acc) || acc.guardianRecovery?.state === 'done'
+    const ownRecord = !!this.retryableRecovery(acc) || acc.guardianRecovery?.state === 'done' || (!acc.guardianRecovery && !!acc.guardianRecoveryDone)
     const release = ownRecord ? this.recoveryRetryHold(ctx.accountKey) : this.ownerSetLock(ctx.accountKey)
     if (!release) throw new HttpError(409, 'RECOVERY_BUSY', 'this account is being updated or a recovery already waits, try again later')
     try {
@@ -2384,7 +2385,9 @@ export class Operator {
       // unknown still holds the owner-set lock, and the tick settles it from the chain. Read-only above: no write before
       // the file's signature checked out.
       const persist = (rec: RecoveryRecord) => {
-        const had = { rec: acc.guardianRecovery, known: !!this.store.state.accounts[ctx.accountKey] }
+        const had = { rec: acc.guardianRecovery, done: acc.guardianRecoveryDone, known: !!this.store.state.accounts[ctx.accountKey] }
+        // A finished recovery moves aside (never overwritten): it keeps the owner-set lock whatever the new attempt does.
+        if (acc.guardianRecovery?.state === 'done') acc.guardianRecoveryDone = acc.guardianRecovery
         acc.guardianRecovery = { ...rec }
         this.store.state.accounts[ctx.accountKey] ??= acc
         try {
@@ -2393,6 +2396,8 @@ export class Operator {
           // Not on disk: nothing is sent, and nothing stays in memory either.
           if (had.rec) acc.guardianRecovery = had.rec
           else delete acc.guardianRecovery
+          if (had.done) acc.guardianRecoveryDone = had.done
+          else delete acc.guardianRecoveryDone
           if (!had.known) delete this.store.state.accounts[ctx.accountKey]
           throw e
         }
@@ -2434,6 +2439,7 @@ export class Operator {
             break
           case 'done':
             rec.state = 'done'
+            delete acc.guardianRecoveryDone
             if (step.txHash) rec.finalizeTx = step.txHash
             this.store.save()
             logErr('[alert]', `recovery finalized on ${tag} chain ${rec.chainId}: the new passkey ${rec.owner} is the owner${step.txHash ? ` (tx ${step.txHash})` : ' (finalized by someone else)'}; the account stays locked until it is bound to it`)
@@ -2450,8 +2456,12 @@ export class Operator {
             }
             break
           case 'cancelled':
-            console.log(`[guardian-recovery] ${tag} recovery cancelled on chain: lock released`)
-            delete acc.guardianRecovery
+            console.log(`[guardian-recovery] ${tag} recovery cancelled on chain: ${acc.guardianRecoveryDone ? 'the finished one before it stays, with its lock' : 'lock released'}`)
+            // The earlier finished recovery (kept apart) takes its place again, and with it the lock.
+            if (acc.guardianRecoveryDone) {
+              acc.guardianRecovery = acc.guardianRecoveryDone
+              delete acc.guardianRecoveryDone
+            } else delete acc.guardianRecovery
             this.store.save()
             break
           case 'taken':
