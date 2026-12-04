@@ -5,7 +5,7 @@ import type { ReleaseView } from './release.ts'
 import type { PeerAnnounceAnswer } from './readiness.ts'
 
 /** What the remote operator answers a provision with: the Safe runs (`active`), or it is not provisioned yet and why. */
-export type RemoteProvision = { state: 'active'; address: Address; guardian?: 'held' | 'missing' } | { state: 'pending'; code: string }
+export type RemoteProvision = { state: 'active'; address: Address; guardian?: 'held' | 'missing' | 'unknown' } | { state: 'pending'; code: string }
 
 /**
  * otto/mamoru#251: the Base operator's client of the operator that runs the account's own Safe on another chain (Monad),
@@ -79,7 +79,7 @@ export class RemotePeer {
     this.refuseGuarded(remote)
     const { status, body } = await this.post(remote, 'provision')
     const b = body as { state?: unknown; address?: unknown; code?: unknown; guardian?: unknown } | null
-    if (status === 200 && b?.state === 'active' && typeof b.address === 'string') return { state: 'active', address: getAddress(b.address), ...(b.guardian === 'held' || b.guardian === 'missing' ? { guardian: b.guardian } : {}) }
+    if (status === 200 && b?.state === 'active' && typeof b.address === 'string') return { state: 'active', address: getAddress(b.address), ...(b.guardian === 'held' || b.guardian === 'missing' || b.guardian === 'unknown' ? { guardian: b.guardian } : {}) }
     return { state: 'pending', code: typeof b?.code === 'string' ? b.code : `HTTP_${status}` }
   }
 

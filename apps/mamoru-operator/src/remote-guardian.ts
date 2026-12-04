@@ -134,7 +134,9 @@ export async function remoteGuardianAtProvision(t: Target, ports: RemoteGuardian
   return { txHash: sent.hash, ...(read.kind === 'none' ? { deployedBy: 'guardian-deploy' as const } : {}) }
 }
 
-/** The remote holds the guardian now (a read that fails says no). */
-export async function remoteGuardianHeld(t: Target, ports: Pick<RemoteGuardianPorts, 'read'>): Promise<boolean> {
-  return remoteHoldsGuardian(await ports.read(t.remote.address), t.remote, t.owners, t.guardian, t.registry)
+/** Whether the remote holds the guardian now: `unknown` when the chain could not be read (the home then keeps its last read, which ages out). */
+export async function remoteGuardianHeld(t: Target, ports: Pick<RemoteGuardianPorts, 'read'>): Promise<'held' | 'missing' | 'unknown'> {
+  const read = await ports.read(t.remote.address)
+  if (read.kind === 'unread') return 'unknown'
+  return remoteHoldsGuardian(read, t.remote, t.owners, t.guardian, t.registry) ? 'held' : 'missing'
 }
