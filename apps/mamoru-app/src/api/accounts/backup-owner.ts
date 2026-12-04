@@ -136,9 +136,19 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     }
   }
 
+  const GATEWAY_GAVE_UP = new Set([502, 504, 520, 521, 522, 523, 524])
+  const operatorCode = (text: string): boolean => {
+    try {
+      const v = JSON.parse(text) as unknown
+      return typeof v === 'object' && v !== null && typeof (v as { code?: unknown }).code === 'string'
+    } catch {
+      return false
+    }
+  }
+
   /**
    * A signed POST of `/api/accounts/<key>/<what>` at the operator of the row's chain. `lost` answers a call that was
-   * started and got no answer (a timeout, a dropped connection): by then the request may have reached the operator, so
+   * started and got no answer (a timeout, a dropped connection, a gateway that gave up): by then the request may have reached the operator, so
    * only a call that never started says "Nothing was sent" for the caller.
    */
   const operatorPost = async (c: Context<AppEnv>, row: AccountRow, what: string, body: string, lost?: () => Promise<Response>): Promise<{ status: number; text: string; type: string } | Response> => {
@@ -156,7 +166,14 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         body,
         signal: AbortSignal.timeout(OPERATOR_TIMEOUT_MS),
       })
-      return { status: res.status, text: await res.text(), type: res.headers.get('content-type') ?? 'application/json' }
+      const text = await res.text()
+      // A gateway in front of the operator that gave up waiting (502/504, Cloudflare 520-524) answers without a code of
+      // the operator's: as unknown as no answer at all.
+      if (lost && GATEWAY_GAVE_UP.has(res.status) && !operatorCode(text)) {
+        console.error(`operator call answered ${res.status} by a gateway`)
+        return lost()
+      }
+      return { status: res.status, text, type: res.headers.get('content-type') ?? 'application/json' }
     } catch (e) {
       console.error('operator unreachable', e instanceof Error ? e.message : String(e))
       if (lost) return lost()
