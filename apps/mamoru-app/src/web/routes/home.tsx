@@ -1,4 +1,4 @@
-import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFlight, OpView, OverCap, PriceDivergenceWarning, WithdrawAsset } from '@mamoru/domain'
+import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFlight, OpView, OverCap, PriceDivergenceWarning, WithdrawAsset, WithdrawTier } from '@mamoru/domain'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
@@ -6,6 +6,8 @@ import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, quer
 import { AssetPicker } from '../components/asset-picker.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
+import { WithdrawProgress } from '../components/withdraw-progress.tsx'
+import { maxOptions, pickTier, savingsMax, savingsShortMessage, tierCopy, withdrawInFlight, withdrawRequest, withdrawTiersFor } from '../lib/withdraw-tiers.ts'
 import { TokenMark } from '../components/token-mark.tsx'
 import { PositionSheet, venueLine, type PositionInfo } from '../components/position-sheet.tsx'
 import { InfoPopover, Modal } from '../components/ui.tsx'
@@ -1058,8 +1060,15 @@ export function NothingToWithdraw({ onAdd }: { onAdd: () => void }) {
   )
 }
 
-export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '', deployed = true, nothing = false, onAdd }: { accountKey: string; s: Split; open: boolean; onClose: () => void; initialAmount?: string; deployed?: boolean; /** Nothing to withdraw: the empty state with the deposit, never the form. */ nothing?: boolean; onAdd?: () => void }) {
+/**
+ * `savings` (otto/mamoru#202, the withdraw_tiers flag): what the Safe pays without unwinding (lib/withdraw-tiers.ts). Null
+ * (flag off): today's screen, one Max, no path sent with the prepare.
+ */
+export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '', deployed = true, nothing = false, onAdd, savings = null }: { accountKey: string; s: Split; open: boolean; onClose: () => void; initialAmount?: string; deployed?: boolean; /** Nothing to withdraw: the empty state with the deposit, never the form. */ nothing?: boolean; onAdd?: () => void; savings?: bigint | null }) {
   const flow = useOwnerAction(accountKey, 'transfer')
+  const tiers = savings !== null
+  // The path the last prepare was sent with: what the review checks the plan against.
+  const [sentTier, setSentTier] = useState<WithdrawTier | null>(null)
   const [amount, setAmount] = useState(initialAmount)
   const [to, setTo] = useState('')
   const [asset, setAsset] = useState<WithdrawAsset>('USDC')
@@ -1079,20 +1088,44 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
     flow.reset()
     setInvalid(null)
     setAcceptedWarning(null)
+    setSentTier(null)
     onClose()
+  }
+  // otto/mamoru#202: any change to the amount, recipient or asset drops the last answer (a SAVINGS_SHORT and its
+  // "Take it from everything"), so nothing on screen refers to an earlier request.
+  const edit =
+    <T,>(set: (v: T) => void) =>
+    (v: T) => {
+      set(v)
+      // Flag off: the form behaves as it always did.
+      if (tiers && (flow.error !== null || sentTier !== null)) {
+        flow.reset()
+        setSentTier(null)
+      }
+    }
+  const send = async (tier: WithdrawTier | ((raw: bigint) => WithdrawTier) | null) => {
+    // otto/mamoru#135: no local check against `s.total`, which can be behind a deposit. prepareTransfer reads
+    // the chain, and its refusal (INSUFFICIENT_FUNDS -> humanMessage below) is what the amount field shows.
+    const r = withdrawRequest({ raw: parseUsdc(amount), dest, asset, available: !!options.find((o) => o.asset === asset)?.available }, tier)
+    if ('invalid' in r) return setInvalid(r.invalid)
+    setInvalid(null)
+    setSentTier(r.body.tier ?? null)
+    await flow.prepare(r.body)
   }
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    const raw = parseUsdc(amount)
-    if (raw === null) return setInvalid('Enter an amount above zero.')
-    // otto/mamoru#135: no local check against `s.total`, which can be behind a deposit. prepareTransfer reads
-    // the chain, and its refusal (INSUFFICIENT_FUNDS -> humanMessage below) is what the amount field shows.
-    if (dest.state !== 'ok') return setInvalid(dest.state === 'invalid' ? dest.message : `Enter where the ${asset} should go.`)
-    if (!options.find((o) => o.asset === asset)?.available) return setInvalid(`${asset} is not available right now.`)
-    setInvalid(null)
-    await flow.prepare({ to: dest.address as Hex0x, amountUsdc: raw, ...(asset === 'USDC' ? {} : { asset }) })
+    await send(tiers ? (raw) => pickTier(raw, savings) : null)
   }
-  const error = flow.error ? humanMessage(flow.error, s.maxWithdraw) : null
+  // otto/mamoru#202: after SAVINGS_SHORT, only on the owner's tap: what is on screen now, on the everything path.
+  const takeFromEverything = () => send('all')
+  const short = tiers && sentTier === 'savings' ? savingsShortMessage(flow.error) : null
+  const error = flow.error ? short ?? humanMessage(flow.error, s.maxWithdraw) : null
+  // otto/mamoru#202: fail closed. A savings-path prepare must never come back with an unwind (an operator that ignores
+  // the path would plan one): the review then says so and its confirm stays off.
+  const unexpectedUnwind = tiers && sentTier === 'savings' && (flow.prepared?.reduce?.length ?? 0) > 0
+  const typed = parseUsdc(amount)
+  const path = tiers && typed !== null ? pickTier(BigInt(typed), savings) : null
+  const maxes = tiers ? maxOptions(savings, s.maxWithdraw) : []
   const done = flow.result !== null
   const divergence = flow.prepared?.divergence
 
@@ -1118,12 +1151,12 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
           chain={chain.name}
           scope={signatureCopy.withdraw(asset, { create: !deployed, fromPool: !!flow.prepared.reduce?.length })}
           busy={flow.busy}
-          error={error}
+          error={unexpectedUnwind ? tierCopy.unexpectedUnwind : error}
           onApprove={() => void flow.approve(acceptancePayload(divergence, acceptedWarning))}
           onCancel={close}
           cancelLabel={divergence ? waitLabel(locale) : undefined}
           confirmLabel={divergence ? withdrawAnywayLabel(locale) : undefined}
-          confirmDisabled={transferConfirmDisabled(flow.busy, divergence, acceptedWarning)}
+          confirmDisabled={unexpectedUnwind || transferConfirmDisabled(flow.busy, divergence, acceptedWarning)}
         >
           {flow.prepared.receive && flow.prepared.receive.asset !== 'USDC' ? (
             <div className="grid gap-1" data-testid="receive">
@@ -1145,20 +1178,38 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
         </WithdrawReview>
       ) : (
         <form className="grid gap-[0.55rem]" onSubmit={submit}>
-          <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-stretch gap-2">
-            <AssetPicker value={asset} options={options} onChange={setAsset} />
+          <div className={`grid ${tiers ? 'grid-cols-[auto_minmax(0,1fr)]' : 'grid-cols-[auto_minmax(0,1fr)_auto]'} items-stretch gap-2`}>
+            <AssetPicker value={asset} options={options} onChange={edit(setAsset)} />
             <label className="relative block min-w-0">
               <span className="sr-only">Amount in USD</span>
               <span aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-stone">
                 $
               </span>
-              <input className="field pl-7" value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" placeholder="0.00" autoComplete="off" />
+              <input className="field pl-7" value={amount} onChange={(e) => edit(setAmount)(e.target.value)} inputMode="decimal" placeholder="0.00" autoComplete="off" />
             </label>
-            <button type="button" className="chipbtn" onClick={() => setAmount(usdExactInput(s.maxWithdraw))}>
-              Max
-            </button>
+            {tiers ? null : (
+              <button type="button" className="chipbtn" onClick={() => setAmount(usdExactInput(s.maxWithdraw))}>
+                Max
+              </button>
+            )}
           </div>
-          <p className="m-0 text-[0.85rem] text-stone">${usd((s.maxWithdraw / 10_000n) * 10_000n)} available</p>
+          {tiers ? (
+            <div className={`grid gap-2 ${maxes.length > 1 ? 'sm:grid-cols-2' : ''}`} data-testid="withdraw-maxes">
+              {maxes.map((m) => (
+                <button key={m.tier} type="button" className="chipbtn grid! h-auto! justify-items-start gap-[0.15rem] py-2! text-left" onClick={() => edit(setAmount)(usdExactInput(m.amount))} data-testid={`max-${m.tier}`}>
+                  <span>{m.label}</span>
+                  <span className="font-mono text-[0.72rem] font-normal tracking-[0.03em] text-stone normal-case">{m.sub}</span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <p className="m-0 text-[0.85rem] text-stone">${usd((s.maxWithdraw / 10_000n) * 10_000n)} available</p>
+          )}
+          {path ? (
+            <p className="m-0 text-[0.85rem] text-stone" data-testid="withdraw-path" data-tier={path} aria-live="polite">
+              {path === 'savings' ? tierCopy.pathSavings : tierCopy.pathEverything}
+            </p>
+          ) : null}
           {asset !== 'USDC' ? (
             <p className="m-0 flex items-center gap-2 text-[0.88rem]" data-testid="receive-estimate">
               <TokenMark symbol={asset} size={16} />
@@ -1167,12 +1218,19 @@ export function WithdrawDialog({ accountKey, s, open, onClose, initialAmount = '
           ) : null}
           <label className="mt-2 grid gap-[0.35rem] text-[0.88rem]">
             <span>To</span>
-            <input className="field mono" value={to} onChange={(e) => setTo(e.target.value)} placeholder="0x… or name.eth" autoComplete="off" spellCheck={false} autoCapitalize="off" />
+            <input className="field mono" value={to} onChange={(e) => edit(setTo)(e.target.value)} placeholder="0x… or name.eth" autoComplete="off" spellCheck={false} autoCapitalize="off" />
           </label>
           <p className="m-0 min-h-[1.3rem] font-mono text-[0.8rem] text-stone" aria-live="polite">
             {dest.state === 'resolving' ? 'Looking up name' : dest.state === 'ok' && dest.name ? <span title={dest.address}>→ {shortHex(dest.address)}</span> : dest.state === 'invalid' && to.trim().length > 3 ? <span className="text-alert-ink">{dest.message}</span> : null}
           </p>
           {invalid || error ? <p className="err">{invalid ?? error}</p> : null}
+          {short && !invalid ? (
+            <div className="flex justify-start">
+              <button type="button" className="chipbtn" onClick={() => void takeFromEverything()} disabled={flow.busy !== null} data-testid="take-from-everything">
+                {tierCopy.takeFromEverything}
+              </button>
+            </div>
+          ) : null}
           <div className="mt-1 flex justify-end">
             <button type="submit" className="cta" disabled={flow.busy !== null || dest.state === 'resolving'}>
               {flow.busy === 'preparing' ? 'Preparing' : homeCopy.withdraw}
@@ -1781,6 +1839,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // seen at its address on another network, or on its way from there, is money: the read WrongNetwork shows (same query).
   // Base sleeve only: the card, its copy and the reads below are about Base and the chains it watches.
   const depositFirstOn = sessionData?.depositFirst === true && chain.chainId === BASE_SLEEVE.chainId
+  // otto/mamoru#202: two Max options on Withdraw and its progress in the notice area; off, today's screen.
+  const withdrawTiersOn = withdrawTiersFor(sessionData?.withdrawTiers, chain.chainId, BASE_SLEEVE.chainId)
   const otherKey = depositFirstOn && chain.chainId === BASE_SLEEVE.chainId ? accountKey : undefined
   const otherChains = useOtherChains(otherKey)
   const bridgeOut = useBridgeOut(otherKey)
@@ -1951,6 +2011,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     return needsRetry(op) && lastOwn.get(op.kind)?.opId === op.opId && Date.now() - Date.parse(op.updatedAt) < RETRY_NOTE_MS ? [{ r, op }] : []
   })
   const stuck = f?.progress?.bridge && bridgeStuck(f.progress.bridge) ? f.progress.bridge : null
+  // otto/mamoru#202 (withdraw_tiers): the withdrawal the owner signed, in the notice area while it settles.
+  const tierWithdrawal = withdrawTiersOn ? withdrawInFlight(opList) : null
   const note = (key: string, body: ReactNode, testid = 'frame-note') => (
     <div key={key} className="wc-note" data-testid={testid}>
       {body}
@@ -1969,6 +2031,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         </>,
       ),
     ),
+    ...(tierWithdrawal ? [note(`w:${tierWithdrawal.opId}`, <><span className="wc-note-k">{tierCopy.noteKicker(tierWithdrawal.state === 'confirmed')}</span><WithdrawProgress op={tierWithdrawal} /></>, 'withdraw-note')] : []),
     ...(stuck ? [note('stuck', <StuckNote reason={stuck.stuckReason} from={chain.chainId} to={stuck.chainId} burnTx={stuck.burnTx} landed={stuck.state === 'burned'} />)] : []),
     ...(unpricedIdle.length ? [note('unpriced', <span className="text-[0.85rem]">{`${homeCopy.unpricedIdle(unpricedIdle.join(', '))}.`}</span>, 'unpriced-note')] : []),
     // otto/mamoru#516: the note goes only while the band shows the restart, so there is always exactly one restart.
@@ -2136,7 +2199,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
               }}
             />
           </Modal>
-          <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} nothing={noWithdraw} onAdd={addMoney} />
+          <WithdrawDialog key={withdrawSeed} accountKey={accountKey} s={s} open={dialog === 'withdraw'} onClose={() => setDialog(null)} initialAmount={withdrawSeed} deployed={f.deployed} nothing={noWithdraw} onAdd={addMoney} savings={withdrawTiersOn ? savingsMax(f) : null} />
           <StopDialog accountKey={accountKey} s={s} open={dialog === 'stop'} onClose={() => setDialog(null)} />
           <StartDialog accountKey={accountKey} s={s} open={dialog === 'start'} onClose={() => setDialog(null)} />
           {f.approval && f.active && !renewing && !leaveRenews && approvalOpen && (renewAsk || f.approval.renewDue || f.approval.paused || f.approval.expired || (f.approval.missing ?? 0) > 0 || f.approval.usage || f.approval.upgrade || f.approval.capRaise) ? (

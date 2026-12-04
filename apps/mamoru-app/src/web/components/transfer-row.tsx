@@ -14,7 +14,7 @@ import { SafeRef } from './safe-ref.tsx'
 // one line (3 Nov, literal: "X USDC moving from Base to Monad") plus where it is and when it arrives; open, the Safe it
 // goes to, the three steps with their times, and both transactions on their own chain's explorers.
 
-function Ext() {
+export function Ext() {
   return (
     <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
       <path d="M9 2h5v5M14 2 7 9M12 10v4H2V4h4" />
@@ -42,7 +42,7 @@ export function transferSummary(t: Transfer, now: number = Date.now()): string {
   return parts.join(' · ')
 }
 
-function Step({ label, state, at, detail, link }: { label: string; state: 'done' | 'active' | 'pending'; at?: string; detail?: string | null; link?: { href: string; text: string } | null }) {
+export function Step({ label, state, at, detail, link }: { label: string; state: 'done' | 'active' | 'pending'; at?: string; detail?: string | null; link?: { href: string; text: string } | null }) {
   return (
     <li className="grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2" data-state={state} data-testid="transfer-step">
       <span aria-hidden="true" className="pt-[0.3rem]">

@@ -1078,6 +1078,19 @@ function isV4(policy: PolicyVersion): boolean {
 
 type OwnerKind = 'activate' | 'transfer' | 'stop' | 'renew' | 'migrate-v4'
 
+/**
+ * otto/mamoru#202 (withdraw_tiers): what a withdrawal asked with a tier stores on its op for the app's step list: the path,
+ * each pool it unwound and by how much (bps of that position's liquidity), each token swapped back to USDC. History
+ * only, never in the calldata. Stored only when the prepare named a tier, so an app without the flag sees today's op.
+ */
+export function tierMeta(tier: 'savings' | 'all', reduce: readonly { pos: { tokenId: bigint; pool: string }; bps: number }[], swaps: readonly { token: string; pool: string }[]): { tier: 'savings' | 'all'; unwind?: { pool: string; tokenId: string; bps: number }[]; swapBack?: { token: string; pool: string }[] } {
+  return {
+    tier,
+    ...(reduce.length ? { unwind: reduce.map((x) => ({ pool: x.pos.pool, tokenId: x.pos.tokenId.toString(), bps: x.bps })) } : {}),
+    ...(swaps.length ? { swapBack: swaps.map((x) => ({ token: x.token, pool: x.pool })) } : {}),
+  }
+}
+
 type Prepared = {
   prepareId: string
   accountKey: string
@@ -1092,7 +1105,7 @@ type Prepared = {
   extend?: boolean
   base?: Hex[]
   /** transfer: what the history line shows. */
-  meta?: { amountUsdc: string; asset?: string; to: Hex; feeUsdc?: string; feeVaultUsdc?: string; savingsOut?: SavingsOut; vaultOut?: { vault: string; amountUsdc: string }[] }
+  meta?: { amountUsdc: string; asset?: string; to: Hex; feeUsdc?: string; feeVaultUsdc?: string; savingsOut?: SavingsOut; vaultOut?: { vault: string; amountUsdc: string }[] } & Partial<ReturnType<typeof tierMeta>>
   /**
    * transfer (otto/mamoru#155): the price divergence warning this prepare returned, and each diverging swap with the
    * minimum its calldata carries. Submit runs only with this quoteId accepted and no live quote under a minimum.
@@ -5399,6 +5412,10 @@ export class Operator {
       throw new HttpError(400, 'BAD_REQUEST', 'amountUsdc must be an integer string')
     }
     if (amount <= 0n) throw new HttpError(400, 'BAD_REQUEST', 'amountUsdc must be positive')
+    // otto/mamoru#202 (withdraw_tiers): 'savings' pays from the Safe's USDC and its vaults only, never an unwind; absent or
+    // 'all' is the plan as it always was. It only narrows what the batch may hold: it never adds a call.
+    if (req.tier !== undefined && req.tier !== 'savings' && req.tier !== 'all') throw new HttpError(400, 'BAD_REQUEST', "tier must be 'savings' or 'all'")
+    const savingsOnly = req.tier === 'savings'
     const asset: WithdrawAsset = req.asset ?? 'USDC'
     const avail = WITHDRAW_ASSETS.find((a) => a.asset === asset)
     if (!avail) throw new HttpError(400, 'BAD_REQUEST', 'asset must be USDC, EURC, ETH or JPYC')
@@ -5432,6 +5449,9 @@ export class Operator {
         fromVaults = vaultExits.reduce((s, x) => s + x.assets, 0n)
       }
       if (r.usdc + fromVaults < total) {
+        // otto/mamoru#202: the savings path never unwinds a position. Refused with what savings can pay now; with a fee
+        // that does not fit, the retry below takes the fee out of the amount, as for any withdrawal.
+        if (savingsOnly) throw new HttpError(409, 'SAVINGS_SHORT', `savings can pay about ${fmtUsdc(r.usdc + fromVaults)} USDC right now, less than ${fmtUsdc(total)}; nothing is unwound on this path`)
         const plan = await this.reducePlan(acc, live.safe, { ...r, usdc: r.usdc + fromVaults }, total, slip)
         reduce = plan.reduce
         swaps = plan.swaps
@@ -5490,7 +5510,7 @@ export class Operator {
     // otto/mamoru#155: a swap under its pool's TWAP is never refused. The plan (and the minimums the owner signs) stay
     // what they are without it; prepare adds the warning, and submit runs only with it accepted.
     const div = await this.divergenceOf(acc, r, slip, swaps, out ? { ...out, amountIn: pay } : undefined)
-    const ownerTx = await this.hold(acc, live, 'transfer', calls, summary, { meta: { amountUsdc: pay.toString(), ...(asset === 'USDC' ? {} : { asset }), to, ...(fee > 0n ? { feeUsdc: fee.toString(), ...(owed && owed.owedVaultUsdc > 0n ? { feeVaultUsdc: (owed.owedVaultUsdc < fee ? owed.owedVaultUsdc : fee).toString() } : {}) } : {}), ...(savingsOut ? { savingsOut } : {}), ...(vaultExits.length ? { vaultOut: vaultExits.map((x) => ({ vault: x.vault, amountUsdc: x.assets.toString() })) } : {}) }, ...(div ? { divergence: div.warning, accepted: div.accepted } : {}) })
+    const ownerTx = await this.hold(acc, live, 'transfer', calls, summary, { meta: { amountUsdc: pay.toString(), ...(asset === 'USDC' ? {} : { asset }), to, ...(fee > 0n ? { feeUsdc: fee.toString(), ...(owed && owed.owedVaultUsdc > 0n ? { feeVaultUsdc: (owed.owedVaultUsdc < fee ? owed.owedVaultUsdc : fee).toString() } : {}) } : {}), ...(savingsOut ? { savingsOut } : {}), ...(vaultExits.length ? { vaultOut: vaultExits.map((x) => ({ vault: x.vault, amountUsdc: x.assets.toString() })) } : {}), ...(req.tier ? tierMeta(req.tier, reduce, swaps) : {}) }, ...(div ? { divergence: div.warning, accepted: div.accepted } : {}) })
     return {
       ...(div ? { divergence: div.warning } : {}),
       ...(fee > 0n ? { fee: { feeUsdc: fee.toString(), requestedUsdc: amount.toString(), sentUsdc: pay.toString() } } : {}),

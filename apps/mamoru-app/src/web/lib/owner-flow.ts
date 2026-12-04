@@ -82,6 +82,23 @@ export async function recoverFromStaleDivergence(
 }
 
 /**
+ * otto/mamoru#202: which prepare may still set state. Each prepare takes a new id; a reset (an edit of the form, a close)
+ * moves past it, so a reply that lands after it is dropped instead of showing a plan, or an error, for an earlier request.
+ */
+export class RequestGate {
+  private n = 0
+  begin(): number {
+    return ++this.n
+  }
+  cancel(): void {
+    this.n++
+  }
+  current(id: number): boolean {
+    return id === this.n
+  }
+}
+
+/**
  * One owner action: the API prepares a Safe transaction, the passkey signs its safeTxHash, the API submits it.
  * Preparing and signing are two taps, so the passkey prompt always runs inside a user gesture.
  */
@@ -95,10 +112,12 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
   // otto/mamoru#155: kept so a PRICE_DIVERGENCE_STALE on submit can re-prepare with the same inputs and show
   // the fresh warning, instead of just failing. Irrelevant, and never read, for any kind but 'transfer'.
   const lastTransferBody = useRef<TransferRequest | undefined>(undefined)
+  const gate = useRef(new RequestGate())
 
   const prepare = useCallback(
     async (body?: TransferRequest) => {
       if (!accountKey) return null
+      const id = gate.current.begin()
       setError(null)
       setBusy('preparing')
       // otto/mamoru#155: clear whatever was prepared (and so whatever was ticked) before requesting a fresh
@@ -114,13 +133,14 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
         } else {
           p = { tx: kind === 'activate' ? await api.activatePrepare(accountKey) : kind === 'renew' ? await api.renewPrepare(accountKey) : await api.stopPrepare(accountKey) }
         }
+        if (!gate.current.current(id)) return null
         setPrepared(p)
         return p
       } catch (e) {
-        setError(errorText(e))
+        if (gate.current.current(id)) setError(errorText(e))
         return null
       } finally {
-        setBusy(null)
+        if (gate.current.current(id)) setBusy(null)
       }
     },
     [accountKey, api, kind],
@@ -165,6 +185,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
   )
 
   const reset = useCallback(() => {
+    gate.current.cancel()
     setPrepared(null)
     setError(null)
     setResult(null)

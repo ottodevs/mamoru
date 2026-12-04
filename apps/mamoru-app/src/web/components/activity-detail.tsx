@@ -5,6 +5,7 @@ import { feesOf, gasLabel, gasOf, moveLine, moveReason, moveState, rangeLabel, s
 import { opLine } from '../lib/ops.ts'
 import { isVault, pairLabel, vaultName } from '../lib/positions.ts'
 import { localTime } from '../lib/time.ts'
+import { tierCopy, withdrawSteps } from '../lib/withdraw-tiers.ts'
 import { useChain } from '../lib/chain.tsx'
 import { useMaskText } from '../lib/mask.ts'
 import { useScrollLock } from '../lib/scroll-lock.ts'
@@ -154,8 +155,27 @@ export function OpDetail({ op }: { op: OpView }) {
   const gas = gasOf([op])
   const fees = feesOf(op)
   const range = rangeLabel(op.pool, op.tickLower, op.tickUpper)
+  const maskText = useMaskText()
+  // otto/mamoru#202: a withdrawal that named a tier lists its steps first, each with the one transaction they share.
+  const steps = op.kind === 'transfer' && op.tier && op.state !== 'failed' && (op.unwind?.length || op.swapBack?.length) ? withdrawSteps(op) : null
   return (
     <div className="grid gap-5">
+      {steps ? (
+        <section className="grid gap-2" aria-label="Steps">
+          <ol className="m-0 grid list-none gap-0 p-0 move-steps" data-testid="withdraw-steps">
+            {steps.map((x, i) => (
+              <li key={x.text} className="drawer-step">
+                <span className="drawer-step-n">
+                  {i + 1} of {steps.length}
+                </span>
+                <span className={x.state === 'done' ? undefined : 'text-stone'}>{maskText(x.text)}</span>
+                <TxLink op={op} />
+              </li>
+            ))}
+          </ol>
+          <p className="m-0 text-[0.8rem] text-muted">{tierCopy.oneTx}</p>
+        </section>
+      ) : null}
       <dl className="drawer-facts">
         <Fact label="When" value={localTime(op.updatedAt)} />
         <Fact label="Status" value={STATE[op.state]} />

@@ -14,6 +14,7 @@ import { reconciledOwnerSet } from './owner-set.ts'
 import { readStopChain } from './stop-reads.ts'
 import { readMonadSellChain, readReturnHomeChain, sessionSetMismatch } from './return-home-reads.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
+import { accountFlagsFor } from '../ops-flags.ts'
 import { defaultRemoteRegistry, remoteOf, upsertRemoteSleeve, verifyRemote, type RemoteRegistry } from '../remote.ts'
 import { chainFundingResponse, fundingRpcUrls, type ChainFunding } from './chain-funding.ts'
 
@@ -399,7 +400,17 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
   }
 
-  const forwardWith = (opts: { timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
+  /**
+   * The prepare body with `tier` removed unless withdraw_tiers covers this account and it is the Base sleeve. The body is
+   * always parsed (an escaped key such as "ti\u0065r" is `tier` once parsed); the flags are read only when it names one.
+   */
+  const tierGate = async (c: Context<AppEnv>, row: AccountRow, body: string): Promise<string> => {
+    if (!namesTier(body)) return body
+    const flag = row.chain_id === BASE ? (await accountFlagsFor(c.env.DB, ['withdraw_tiers'], { accountKey: row.account_key, address: row.address })).withdraw_tiers === true : false
+    return gateTier(body, tierAllowed(row.chain_id, flag))
+  }
+
+  const forwardWith = (opts: { /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
     const session = await c.var.auth.current(c)
     if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
     const accountKey = c.req.param('accountKey') ?? ''
@@ -418,6 +429,11 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       body = await c.req.text()
       if (new TextEncoder().encode(body).byteLength > MAX_BODY_BYTES) return tooLarge(c)
     }
+
+    // otto/mamoru#202: a withdrawal's path is honoured only for an account withdraw_tiers covers, on Base; otherwise the
+    // Worker drops it and the operator plans as it always did.
+    // Tied to the route, not to the request's spelling of the path.
+    if (opts.tierGate && method !== 'GET') body = await tierGate(c, row, body)
 
     const env = c.env
     const operatorUrl = operatorUrlFor(env, row.chain_id)
@@ -468,14 +484,44 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
   }
 
   const forward = forwardWith()
+  const transferPrepare = forwardWith({ tierGate: true })
   routes.get('/:accountKey/funding', forwardWith(chain ? { timeoutMs: (c, row) => (fundingRpcUrls(c.env, row.chain_id).length > 0 ? FUNDING_TIMEOUT_MS : OPERATOR_TIMEOUT_MS), fallback: (c, row) => chainFundingResponse(c, row, chain) } : {}))
   routes.get('/:accountKey/ops', forward)
   routes.get('/:accountKey/withdraw-assets', forward)
   routes.get('/:accountKey/bridge-out', forward)
   routes.get('/:accountKey/ethereum-sibling', forward)
   for (const action of ['activate', 'transfer', 'stop', 'renew', 'bridge-out', 'eth-convert', 'migrate-v4', 'ethereum-sibling', 'return-home', 'monad-sell']) {
-    routes.post(`/:accountKey/${action}/prepare`, forward)
+    routes.post(`/:accountKey/${action}/prepare`, action === 'transfer' ? transferPrepare : forward)
     routes.post(`/:accountKey/${action}`, forward)
   }
   return routes
+}
+
+/** otto/mamoru#202: a withdrawal's path is honoured on the Base sleeve with withdraw_tiers on for the account, nowhere else. */
+export function tierAllowed(chainId: number, flagOn: boolean): boolean {
+  return chainId === BASE && flagOn
+}
+
+/** otto/mamoru#202: whether the body, once parsed as JSON, is an object with a `tier` key. */
+export function namesTier(body: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(body)
+    return !!parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'tier' in parsed
+  } catch {
+    return false
+  }
+}
+
+/** otto/mamoru#202: the prepare body as forwarded: unchanged when allowed or when it names no tier, else without `tier`. */
+export function gateTier(body: string, allowed: boolean): string {
+  if (allowed) return body
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    return body
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !('tier' in parsed)) return body
+  const { tier: _dropped, ...rest } = parsed as Record<string, unknown>
+  return JSON.stringify(rest)
 }
