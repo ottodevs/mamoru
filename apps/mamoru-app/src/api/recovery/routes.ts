@@ -190,9 +190,15 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     // The new passkey proves it signs: an assertion over this nonce by the key it names. An owner nobody holds is never asked for.
     const xy = { x: toHex(key.x, { size: 32 }), y: toHex(key.y, { size: 32 }) }
     const url = new URL(c.req.url)
-    if (!(await newPasskeyProof((np as { assertion?: unknown }).assertion, xy, { challenge: ch.nonce, origin: url.origin, rpId: url.hostname }))) {
+    // The id the authenticator answered with (rawId of the assertion) is the id named: the passkey that signs here is the one
+    // that will sign in. WebAuthn does not sign the id; the file's holder is the only one who could name a wrong one.
+    const asserted = (np as { assertion?: { credentialId?: unknown } }).assertion?.credentialId
+    if (asserted !== np.credentialId || !(await newPasskeyProof((np as { assertion?: unknown }).assertion, xy, { challenge: ch.nonce, origin: url.origin, rpId: url.hostname }))) {
       return apiError(c, 400, 'The new passkey did not sign this request. Start again.', 'RECOVERY_PASSKEY_REFUSED')
     }
+    // A retry for the same new passkey keeps its credential id: one key, one id.
+    const otherId = await db.prepare('SELECT 1 AS x FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner = ? AND nonce != ? AND credential_id != ? LIMIT 1').bind(row.account_key, newOwner, ch.nonce, np.credentialId).first<{ x: number }>()
+    if (otherId) return apiError(c, 409, 'This passkey was named with another id. Start again with the passkey you created.', 'RECOVERY_PASSKEY_REFUSED')
     // One credential, one account: never an account's own credential, never another account's recovery.
     if (!(await credentialFree(db, row.account_key, np.credentialId, ch.nonce))) return apiError(c, 409, 'This passkey cannot be used for this recovery. Create a new one and start again.', 'RECOVERY_PASSKEY_REFUSED')
     await db

@@ -2359,7 +2359,9 @@ export class Operator {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
     const retry = this.retryableRecovery(acc)
-    if (acc.guardianRecovery && !retry) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
+    // A finished recovery does not block the next one (the new passkey may be lost in turn): the file starts it again.
+    const finished = acc.guardianRecovery?.state === 'done'
+    if (acc.guardianRecovery && !retry && !finished) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
     const gate = this.recoveryGate(acc)
     if (gate) throw new HttpError(409, gate.code, gate.message)
     return this.guardianRecoveryRelay().prepare({ accountKey: ctx.accountKey, safe: live.safe }, body, retry ?? undefined).catch((e) => this.backupRefusal(e))
@@ -2371,7 +2373,9 @@ export class Operator {
     const { acc, live } = this.account(ctx, { readOnly: true })
     // A request still `sending` with no transaction may be sent again (the relay checks its nonce is unspent): its record
     // holds the owner-set lock, so the retry takes the in-flight hold alone.
-    const release = this.retryableRecovery(acc) ? this.recoveryRetryHold(ctx.accountKey) : this.ownerSetLock(ctx.accountKey)
+    // Its own record holds the owner-set lock for a retry and after a finished recovery: those take the in-flight hold alone.
+    const ownRecord = !!this.retryableRecovery(acc) || acc.guardianRecovery?.state === 'done'
+    const release = ownRecord ? this.recoveryRetryHold(ctx.accountKey) : this.ownerSetLock(ctx.accountKey)
     if (!release) throw new HttpError(409, 'RECOVERY_BUSY', 'this account is being updated or a recovery already waits, try again later')
     try {
       const gate = this.recoveryGate(acc)

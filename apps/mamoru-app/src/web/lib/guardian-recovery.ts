@@ -9,7 +9,8 @@ import type { Address } from '@mamoru/domain'
 import { recoveryHash } from '@mamoru/account/guardian'
 import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
 import { parseKeystore, RecoveryFileError, withDecryptedKey, type Progress } from './recovery-file.ts'
-import { base64urlDecode, signOwnerTx } from './passkey-sign.ts'
+import { base64urlDecode } from './passkey-sign.ts'
+import { base64url } from './passkey.ts'
 
 export type NewPasskey = { credentialId: string; x: Hex; y: Hex }
 
@@ -22,17 +23,21 @@ export type RecoveryStarted = { state: 'requested'; chainId: number; safe: Addre
 
 type Post = (path: string, body: unknown) => Promise<unknown>
 
-/** The new passkey's assertion, every field base64url as navigator.credentials.get returns it. */
-export type NewPasskeyAssertion = { authenticatorData: string; clientDataJSON: string; signature: string }
+/** The new passkey's assertion, every field base64url as navigator.credentials.get returns it, with the id it answered with. */
+export type NewPasskeyAssertion = { credentialId: string; authenticatorData: string; clientDataJSON: string; signature: string }
 
 /**
  * The new passkey signs the Worker's nonce (its 32 bytes are the WebAuthn challenge, user verified): the proof that the
- * key just created is held by an authenticator before it is ever made an owner.
+ * key just created is held by an authenticator before it is ever made an owner, and the id that authenticator answers to.
  */
 export async function assertNewPasskey(credentialId: string, nonce: string): Promise<NewPasskeyAssertion> {
-  const hash = `0x${Array.from(base64urlDecode(nonce), (b) => b.toString(16).padStart(2, '0')).join('')}` as Hex
-  const sig = await signOwnerTx({ safe: '0x0000000000000000000000000000000000000000', chainId: 0, safeTxHash: hash, summary: [], expiresAt: new Date(Date.now() + 60_000).toISOString(), prepareId: 'recovery-new-passkey' }, credentialId)
-  return { authenticatorData: sig.authenticatorData, clientDataJSON: sig.clientDataJSON, signature: sig.signature }
+  if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials) throw new RecoveryRequestError('NO_PASSKEYS', 'This browser does not support passkeys.')
+  const got = (await navigator.credentials.get({
+    publicKey: { challenge: base64urlDecode(nonce) as BufferSource, allowCredentials: [{ type: 'public-key', id: base64urlDecode(credentialId) as BufferSource }], userVerification: 'required', rpId: location.hostname, timeout: 60_000 },
+  })) as PublicKeyCredential | null
+  if (!got) throw new RecoveryRequestError('NO_PASSKEY', 'No passkey signature was returned. Try again.')
+  const r = got.response as AuthenticatorAssertionResponse
+  return { credentialId: base64url(got.rawId), authenticatorData: base64url(r.authenticatorData), clientDataJSON: base64url(r.clientDataJSON), signature: base64url(r.signature) }
 }
 
 /** A recovery step the server refused, with its code. */
