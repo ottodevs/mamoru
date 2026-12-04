@@ -124,6 +124,70 @@ describe('report figures (data.ts)', () => {
   })
 })
 
+describe('review findings (#495 r1)', () => {
+  test('money that came home from Monad is placed once: the Monad read kept after Leave Monad does not count it again', async () => {
+    const db = memoryD1()
+    seedReportAccount(db)
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const blk = (chain: number) => (db.raw.query('SELECT block FROM account_snapshot_latest WHERE chain_id = ?').get(chain) as { block: number }).block
+    const before = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+    db.raw.query(`INSERT INTO yield_ledger_bridges (id, direction, account_key, env, amount_usdc, state, burn_block, burn_at, minted_block, minted_at, updated_at) VALUES ('b1', 'home', 'base-u1', 'prod', 160000000, 'minted', ?, '2026-11-29T08:00:00.000Z', ?, '2026-11-29T08:20:00.000Z', 'x')`).run(blk(143) + 1, blk(8453) - 1)
+    const after = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+    const monad = (d: ReportData) => d.placement.filter((p) => p.chain === 'Monad').reduce((n, p) => n + p.cents, 0)
+    expect(monad(before) - monad(after)).toBeGreaterThanOrEqual(15_999)
+    expect(before.placementCents - after.placementCents).toBeGreaterThanOrEqual(15_999)
+    expect(after.notCounted).not.toContain('placement')
+  })
+
+  test('a range whose samples are gone (kept 31 days) says time in range is not measured, never "no position"', async () => {
+    const db = memoryD1()
+    seedReportAccount(db)
+    db.raw.exec('DELETE FROM account_worked_samples')
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+    expect(d.inRangeState).toBe('not-measured')
+    expect(d.inRange).toEqual([])
+  })
+
+  test('savings are a signed net change: a withdrawal from savings shows as negative', async () => {
+    const db = memoryD1()
+    seedReportAccount(db)
+    db.raw.exec("UPDATE account_savings_daily SET basis_usdc = 0 WHERE day = '2026-11-29'")
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+    expect(d.savingsMovedCents).toBe(-60) // 0 at the end against 0.60 on 30 Oct
+  })
+
+  test('operations are counted by transaction, and a collect inside an owner withdrawal is not a range move', async () => {
+    const db = memoryD1()
+    seedReportAccount(db)
+    const t = Date.parse('2026-11-27T11:00:00Z') / 1000
+    for (const log of [3, 4]) db.raw.query(`INSERT INTO yield_ledger_income (event_id, chain_id, account_key, env, source, t_s, from_s, usd, updated_at) VALUES (?, 8453, 'base-u1', 'prod', 're-range', ?, NULL, 1000, 'x')`).run(`0x${'a4'.repeat(32)}:${log}`, t)
+    for (const log of [7, 8]) db.raw.query(`INSERT INTO yield_ledger_income (event_id, chain_id, account_key, env, source, t_s, from_s, usd, updated_at) VALUES (?, 8453, 'base-u1', 'prod', 're-range', ?, NULL, 1000, 'x')`).run(`0x${'e5'.repeat(32)}:${log}`, t)
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+    expect(d.engine.reRanges).toBe(4) // the three of the fixture and one transaction with two collects
+  })
+
+  test('more positions than the card holds: summed in one row, the total always there', async () => {
+    const { d } = await report({ from: '2026-10-31', to: '2026-11-29' })
+    const many: ReportData = { ...d, byPosition: Array.from({ length: 8 }, (_, i) => ({ label: `Pool ${i}`, chain: 'Base', cents: 100 })), byPositionRest: d.rows!.yieldCents - 800 }
+    const text = await pageText(await renderReport(many))
+    expect(text).toContain('more positions')
+    expect(text).toContain('(Total)')
+  })
+})
+
+/** The page's text operators, inflated. */
+async function pageText(bytes: Uint8Array): Promise<string> {
+  const s = Array.from(bytes, (b) => String.fromCharCode(b)).join('')
+  const i = s.indexOf('<< /Filter /FlateDecode /Length ')
+  const len = Number(/\/Length (\d+)/.exec(s.slice(i))![1])
+  const start = s.indexOf('stream\n', i) + 7
+  const z = bytes.slice(start, start + len)
+  return new TextDecoder().decode(await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer())
+}
+
 describe('the PDF (pdf.ts, layout.ts, png.ts)', () => {
   test('a valid one-page PDF: header, xref offsets that point at their objects, trailer', async () => {
     const { d } = await report({ from: '2026-10-31', to: '2026-11-29' })
@@ -187,7 +251,7 @@ describe('GET /api/accounts/:key/report', () => {
 
   test('a range that is not one: 400 (bad day, reversed, after today, too long)', async () => {
     const { h, cookie, key } = await owner()
-    for (const q of ['from=2026-11-31&to=2026-12-01', 'from=2026-11-20&to=2026-11-10', 'from=2026-11-20&to=2026-11-30', 'from=2025-01-01&to=2026-11-29', 'to=2026-11-29']) expect((await h.request(url(key, q), { cookie })).status).toBe(400)
+    for (const q of ['from=2026-13-01&to=2026-11-29', 'from=2026-11-31&to=2026-12-01', 'from=2026-11-20&to=2026-11-10', 'from=2026-11-20&to=2026-11-30', 'from=2025-01-01&to=2026-11-29', 'to=2026-11-29']) expect((await h.request(url(key, q), { cookie })).status).toBe(400)
   })
 
   test('its own rate limit, per account: over it, 429 with Retry-After', async () => {

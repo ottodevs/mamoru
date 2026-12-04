@@ -281,7 +281,10 @@ function perPositionBlock({ p, d }: Ctx, b: Box) {
   const rows = d.byPosition.map((q) => ({ label: `${q.label} · ${q.chain}`, value: `${money(q.cents)} $` }))
   if (Math.abs(d.byPositionRest) >= 1) rows.push({ label: `${copy.perPosition.rest} · ${copy.perPosition.restSub}`, value: `${signed(d.byPositionRest)} $` })
   if (!rows.length) return void p.text(b.x + 9, top + 8, copy.perPosition.none, { font: SERIF, size: 7.4, color: C.muted })
-  tableRows(p, b, top, [...rows.slice(0, 5), { label: copy.perPosition.total, value: `${money(d.rows.yieldCents)} $`, bold: true }])
+  // As many rows as the card holds with the total under them; the rest are summed in one row, never dropped.
+  const fit = Math.max(1, Math.floor((b.y + b.h - 2 - top) / 12) - 1)
+  const shown = rows.length > fit ? [...rows.slice(0, fit - 1), { label: copy.perPosition.other(rows.length - fit + 1), value: `${((v: number) => (v < 0 ? signed(v) : money(v)))(d.byPosition.slice(fit - 1).reduce((n, q) => n + q.cents, 0) + (Math.abs(d.byPositionRest) >= 1 ? d.byPositionRest : 0))} $` }] : rows
+  tableRows(p, b, top, [...shown, { label: copy.perPosition.total, value: `${money(d.rows.yieldCents)} $`, bold: true }])
 }
 
 const PLACE_COLORS = [C.emerald, C.amber, C.blue, '#6f6a5e', '#4f7a6c']
@@ -324,7 +327,7 @@ function engineBlock({ p, d }: Ctx, b: Box) {
   tableRows(p, b, top, [
     { label: copy.engine.collects, value: String(e.collects) },
     { label: copy.engine.reRanges, value: String(e.reRanges) },
-    { label: copy.engine.savings, value: d.savingsMovedCents !== null ? `${money(d.savingsMovedCents)} $` : copy.kpi.na },
+    { label: copy.engine.savings, value: d.savingsMovedCents !== null ? `${signed(d.savingsMovedCents)} $` : copy.kpi.na },
     { label: copy.engine.bridges, value: e.bridges ? `${e.bridges} · ${money(e.bridgedCents)} $` : '0' },
     { label: copy.engine.gas, value: gas },
   ])
@@ -333,7 +336,7 @@ function engineBlock({ p, d }: Ctx, b: Box) {
 function inRangeBlock({ p, d }: Ctx, b: Box) {
   const top = card(p, b, copy.inRange.title, copy.inRange.ex)
   const rows = d.inRange
-  if (!rows.length) return void p.text(b.x + 9, top + 8, copy.inRange.none, { font: SERIF, size: 7.4, color: C.muted })
+  if (!rows.length) return void p.paragraph(b.x + 9, top + 8, d.inRangeState === 'not-measured' ? copy.inRange.notMeasured : copy.inRange.none, b.w - 18, { font: SERIF, size: 7.4, color: C.muted, leading: 9 })
   const shown = rows.slice(0, 4)
   tableRows(p, { ...b, h: top - b.y + shown.length * 12 + 4 }, top, shown.map((r) => ({ label: `${r.label} · ${r.chain}`, value: `${r.pct.toLocaleString('en-US', { maximumFractionDigits: 1 })} %` })))
   const out = rows.filter((r) => r.outHours >= 0.5)

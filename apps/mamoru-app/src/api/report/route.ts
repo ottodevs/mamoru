@@ -15,7 +15,11 @@ import { pngToPdfImage } from './png.ts'
 /** The longest range one report covers (the account's life so far fits in it for a long while). */
 export const REPORT_MAX_DAYS = 400
 const DAY = /^\d{4}-\d{2}-\d{2}$/
-const validDay = (s: string | undefined): s is string => !!s && DAY.test(s) && new Date(`${s}T00:00:00.000Z`).toISOString().slice(0, 10) === s
+const validDay = (s: string | undefined): s is string => {
+  if (!s || !DAY.test(s)) return false
+  const t = Date.parse(`${s}T00:00:00.000Z`)
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === s
+}
 
 /** The app's logo and seal, read once per isolate from the static assets; a miss draws the page without them. */
 let images: Promise<ReportImages> | null = null

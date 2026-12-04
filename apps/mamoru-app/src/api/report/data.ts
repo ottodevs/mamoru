@@ -15,7 +15,8 @@ import type { Db } from '../env.ts'
 import { rangeView, type RowsPoint } from '../../web/lib/period.ts'
 import { loadVsIdle, type NotCounted } from '../accounts/vs-idle.ts'
 import { rowsOf } from '../accounts/pool-earnings.ts'
-import { sampledIntervals } from '../accounts/sampled.ts'
+import { COVERAGE_MIN, coverage, sampledIntervals, sampledShare } from '../accounts/sampled.ts'
+import { bridgeMoves } from '../accounts/value-series.ts'
 import { sleevesOfUser, type AccountRow } from '../accounts/store.ts'
 
 export type Cents = number
@@ -26,13 +27,15 @@ const NATIVE: Record<number, string> = { 8453: 'ETH', 143: 'MON' }
 export type ReportMove = { at: string; kind: 'in' | 'out'; cents: Cents; chain: string; tx: string | null }
 export type ReportPlace = { label: string; chain: string; cents: Cents; pct: number; kind: 'pool' | 'vault' | 'idle'; savingsCents?: Cents }
 export type ReportInRange = { label: string; chain: string; pct: number; outHours: number; backInRange: number; missedCents: Cents | null }
+/** Why time in range has no rows: nothing open, or the samples of the range are not kept any more (31 days) or are too few. */
+export type InRangeState = 'measured' | 'none' | 'not-measured'
 
 export type ReportData = {
   account: { key: string; chains: string[]; preset: string }
   range: { from: string; to: string; days: number; generatedAt: string; asOf: string | null }
   /** 'partial' when vs-idle is (a value carried, flows not vouched, gas unpriced...) or the flows of the range do not add up. */
   status: 'complete' | 'partial'
-  notCounted: (NotCounted | 'moves')[]
+  notCounted: (NotCounted | 'moves' | 'placement')[]
   /** Total value at the close before the range (0: the account started inside it) and at the range's last close. */
   startCents: Cents | null
   endCents: Cents | null
@@ -42,7 +45,7 @@ export type ReportData = {
   rows: { yieldCents: Cents; priceCents: Cents; networkCents: Cents; feeCents: Cents; resultCents: Cents } | null
   /** Result over the average Total value of the range's days, percent (1 decimal); null without rows. */
   resultPct: number | null
-  /** Savings moved in the range (the books' basis), cents; null with no books. */
+  /** Net change of the savings basis in the range (in less out), signed, cents; null with no books. */
   savingsMovedCents: Cents | null
   daily: { day: string; cents: Cents; depCents?: Cents }[]
   yieldByDay: { day: string; cents: Cents }[]
@@ -51,8 +54,10 @@ export type ReportData = {
   byPositionRest: Cents
   placement: ReportPlace[]
   placementCents: Cents
+  /** Operations, each counted once by its transaction. `gas`: what the account's own Safe paid, in native units. */
   engine: { collects: number; reRanges: number; bridges: number; bridgedCents: Cents; gas: { token: string; amount: number }[] }
   inRange: ReportInRange[]
+  inRangeState: InRangeState
   market: { token: string; points: { day: string; usd: number }[] }[]
 }
 
@@ -179,11 +184,27 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
   const byPosition = [...byKey.values()].map((p) => ({ ...p, cents: Math.round(p.cents) })).filter((p) => p.cents !== 0).sort((a, b) => b.cents - a.cents)
   const byPositionRest = rows ? rows.yieldCents - byPosition.reduce((n, p) => n + p.cents, 0) : 0
 
-  // Where the money is now: the latest snapshot per chain.
+  // Where the money is now: the latest snapshot per chain. A transfer between networks that the source's last read still
+  // holds and the destination already holds (Leave Monad: the Monad read is not refreshed after it) is taken out of the
+  // source once, as value-series.ts does for the closes; a transfer in neither read makes the split partial.
+  type Snap = { idle_usdc: number; lp_usdc: number; fees_usdc: number; owed_usdc: number; total_usdc: number; positions_json: string; block: number }
+  const snaps = new Map<number, Snap>()
+  for (const s of sleeves) {
+    const r = await db.prepare('SELECT idle_usdc, lp_usdc, fees_usdc, owed_usdc, total_usdc, positions_json, block FROM account_snapshot_latest WHERE chain_id = ? AND account_key = ?').bind(s.chain_id, s.account_key).first<Snap>()
+    if (r) snaps.set(s.chain_id, r)
+  }
+  const baseKeyP = sleeves.find((s) => s.chain_id === 8453)?.account_key
+  const bridgesP = baseKeyP && snaps.has(143) ? await orEmpty(db.prepare("SELECT direction, amount_usdc, state, burn_block, minted_block FROM yield_ledger_bridges WHERE account_key = ? AND state IN ('sending', 'requested', 'burned', 'minted')").bind(baseKeyP).all<{ direction: string; amount_usdc: number; state: string; burn_block: number | null; minted_block: number | null }>()) : []
+  const closeOf = (id: number) => (snaps.has(id) ? { total: snaps.get(id)!.total_usdc, fees: snaps.get(id)!.fees_usdc, block: snaps.get(id)!.block } : undefined)
+  const moved = bridgeMoves(bridgesP, closeOf(8453), closeOf(143))
+  if (moved.unplaced) notCounted.add('placement')
   const placement: ReportPlace[] = []
   for (const s of sleeves) {
-    const r = await db.prepare('SELECT idle_usdc, lp_usdc, fees_usdc, owed_usdc, total_usdc, positions_json FROM account_snapshot_latest WHERE chain_id = ? AND account_key = ?').bind(s.chain_id, s.account_key).first<{ idle_usdc: number; lp_usdc: number; fees_usdc: number; owed_usdc: number; total_usdc: number; positions_json: string }>()
+    const r = snaps.get(s.chain_id)
     if (!r) continue
+    // What this chain still places once the money already counted on the other is taken out, spread over its parts.
+    const out = moved.out.get(s.chain_id) ?? 0
+    const keep = r.total_usdc > 0 ? Math.max(0, r.total_usdc - out) / r.total_usdc : 0
     const chain = CHAIN_NAME[s.chain_id] ?? String(s.chain_id)
     let positions: { pool?: string; valueUsdc?: string; feesUsdc?: string; owedUsdc?: string }[] = []
     try {
@@ -196,14 +217,14 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
       const v = Number(p.valueUsdc ?? 0) + Number(p.feesUsdc ?? 0) + Number(p.owedUsdc ?? 0)
       if (p.pool && v > 0) pools.set(p.pool, (pools.get(p.pool) ?? 0) + v)
     }
-    for (const [pool, v] of pools) placement.push({ label: placeLabel(pool, s.chain_id), chain, cents: rawToCents(v), pct: 0, kind: 'pool' })
+    for (const [pool, v] of pools) if (v * keep >= 10_000) placement.push({ label: placeLabel(pool, s.chain_id), chain, cents: rawToCents(v * keep), pct: 0, kind: 'pool' })
     // Vaults are USDC vaults: what the row holds beyond idle, positions and their fees (Stats rowExposure).
     const vault = r.total_usdc - r.idle_usdc - r.lp_usdc - r.fees_usdc - r.owed_usdc
-    if (vault >= 10_000) {
+    if (vault * keep >= 10_000) {
       const name = (await db.prepare("SELECT pool FROM account_worked_samples WHERE chain_id = ? AND account_key = ? AND pool LIKE 'vault:%' ORDER BY t_s DESC, value_usd DESC LIMIT 1").bind(s.chain_id, s.account_key).first<{ pool: string }>())?.pool
-      placement.push({ label: name ? placeLabel(name, s.chain_id) : 'Stable vault', chain, cents: rawToCents(vault), pct: 0, kind: 'vault' })
+      placement.push({ label: name ? placeLabel(name, s.chain_id) : 'Stable vault', chain, cents: rawToCents(vault * keep), pct: 0, kind: 'vault' })
     }
-    if (r.idle_usdc >= 10_000) placement.push({ label: 'Not invested', chain, cents: rawToCents(r.idle_usdc), pct: 0, kind: 'idle' })
+    if (r.idle_usdc * keep >= 10_000) placement.push({ label: 'Not invested', chain, cents: rawToCents(r.idle_usdc * keep), pct: 0, kind: 'idle' })
   }
   const placementCents = placement.reduce((n, p) => n + p.cents, 0)
   for (const p of placement) p.pct = placementCents > 0 ? Math.round((p.cents / placementCents) * 1000) / 10 : 0
@@ -211,7 +232,8 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
   const vaultRow = placement.find((p) => p.kind === 'vault')
   if (vaultRow && vs.savingsUsd > 0) vaultRow.savingsCents = cents(vs.savingsUsd)
 
-  // Savings moved in the range: the books' basis at the end less at the close before (each chain's latest row by then).
+  // Savings in the range: the books' basis at the end less at the close before (each chain's latest row by then). The basis
+  // falls with a withdrawal from savings, so this is a signed net change, never "moved to savings" on its own.
   let savingsMovedCents: Cents | null = null
   for (const s of sleeves) {
     const at = async (day: string) => (await orEmpty(db.prepare('SELECT basis_usdc FROM account_savings_daily WHERE chain_id = ? AND account_key = ? AND day <= ? ORDER BY day DESC LIMIT 1').bind(s.chain_id, s.account_key, day).all<{ basis_usdc: number }>()))[0]?.basis_usdc
@@ -226,10 +248,15 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
   let reRanges = 0
   const gas: { token: string; amount: number }[] = []
   for (const s of sleeves) {
-    for (const r of await orEmpty(db.prepare("SELECT source, COUNT(*) AS n FROM yield_ledger_income WHERE chain_id = ? AND account_key = ? AND source IN ('harvest', 're-range') AND t_s >= ? AND t_s <= ? GROUP BY source").bind(s.chain_id, s.account_key, startS, endS).all<{ source: string; n: number }>())) {
-      if (r.source === 'harvest') collects += r.n
-      else reRanges += r.n
+    // One income row per Collect log; an operation is its transaction. A collect in an owner withdrawal is not a range move.
+    const outTx = new Set(flows.filter((f) => f.kind === 'out' && f.chain_id === s.chain_id).map((f) => /^out:(0x[0-9a-f]{64})/i.exec(f.flow_id)?.[1]?.toLowerCase()).filter(Boolean))
+    const txs = { harvest: new Set<string>(), 're-range': new Set<string>() }
+    for (const r of await orEmpty(db.prepare("SELECT source, event_id FROM yield_ledger_income WHERE chain_id = ? AND account_key = ? AND source IN ('harvest', 're-range') AND t_s >= ? AND t_s <= ?").bind(s.chain_id, s.account_key, startS, endS).all<{ source: 'harvest' | 're-range'; event_id: string }>())) {
+      const tx = (/^(0x[0-9a-f]{64})/i.exec(r.event_id)?.[1] ?? r.event_id).toLowerCase()
+      if (!outTx.has(tx)) txs[r.source].add(tx)
     }
+    collects += txs.harvest.size
+    reRanges += txs['re-range'].size
     let wei = 0n
     for (const r of await orEmpty(db.prepare('SELECT gas_paid_wei FROM account_daily WHERE chain_id = ? AND account_key = ? AND day >= ? AND day <= ? AND gas_paid_wei IS NOT NULL').bind(s.chain_id, s.account_key, from, to).all<{ gas_paid_wei: string }>())) {
       if (/^\d+$/.test(r.gas_paid_wei)) wei += BigInt(r.gas_paid_wei)
@@ -240,11 +267,26 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
   const bridgeRows = await orEmpty(db.prepare("SELECT amount_usdc, burn_at FROM yield_ledger_bridges WHERE account_key = ? AND state = 'minted' AND burn_at >= ? AND burn_at <= ?").bind(baseKey, new Date(startS * 1000).toISOString(), new Date(endS * 1000 + 999).toISOString()).all<{ amount_usdc: number; burn_at: string }>())
 
   // Time in range per position: the sampled intervals (worked.ts rules), each standing for the state at its sample.
+  // The samples are kept 31 days: a range they do not cover (COVERAGE_MIN of it, on every chain that held a pool) is
+  // said to be not measured, never "no position", and the fees missed count only the earnings of the sampled intervals.
   const inRangeRows: ReportInRange[] = []
-  const earnedByKey = new Map([...byKey].map(([k, v]) => [k, v.cents]))
+  let inRangeState: InRangeState = 'none'
+  const earnedIn = new Map<string, number>()
+  const clipEnd = Math.min(endS, Math.floor(now.getTime() / 1000))
   for (const s of sleeves) {
-    const iv = await sampledIntervals(db, s.chain_id, s.account_key, startS, endS)
-    if (!iv.length) continue
+    const iv = await sampledIntervals(db, s.chain_id, s.account_key, startS, clipEnd)
+    const heldPool = byKey.size && [...byKey.keys()].some((k) => k.startsWith(`${s.chain_id}:pool:`))
+    if (coverage(iv, startS, clipEnd) < COVERAGE_MIN) {
+      if (heldPool || iv.length) inRangeState = 'not-measured'
+      continue
+    }
+    let rowsS: Awaited<ReturnType<typeof rowsOf>> = []
+    try {
+      rowsS = await rowsOf(db, s.chain_id, s.account_key)
+    } catch (e) {
+      if (!missing(e)) throw e
+    }
+    for (const r of rowsS) if (!r.vault) earnedIn.set(`${s.chain_id}:${r.pool}`, (earnedIn.get(`${s.chain_id}:${r.pool}`) ?? 0) + (r.usd / 10_000) * sampledShare(iv, { kind: 'day', t: r.t }, startS, clipEnd))
     const samples = await orEmpty(db.prepare("SELECT t_s, pool, value_usd, in_range FROM account_worked_samples WHERE chain_id = ? AND account_key = ? AND pool LIKE 'pool:%' AND t_s > ? AND t_s <= ?").bind(s.chain_id, s.account_key, startS, endS).all<{ t_s: number; pool: string; value_usd: number; in_range: number }>())
     const at = new Map<number, Map<string, { v: number; inR: boolean }>>()
     for (const r of samples) {
@@ -271,13 +313,15 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
     }
     for (const [pool, a] of acc) {
       if (!a.held) continue
-      const earned = earnedByKey.get(`${s.chain_id}:${pool}`) ?? 0
+      const earned = earnedIn.get(`${s.chain_id}:${pool}`) ?? 0
       // Fees missed while out: what this position earned per dollar and second in range in the range, over its time out.
       const missedCents = a.outUsdS > 0 ? (a.inUsdS > 0 ? Math.round((earned / a.inUsdS) * a.outUsdS) : null) : 0
       inRangeRows.push({ label: placeLabel(pool, s.chain_id), chain: CHAIN_NAME[s.chain_id] ?? String(s.chain_id), pct: Math.round((a.inS / a.held) * 1000) / 10, outHours: Math.round((a.held - a.inS) / 360) / 10, backInRange: a.back, missedCents })
     }
   }
   inRangeRows.sort((a, b) => a.pct - b.pct)
+  if (inRangeRows.length && inRangeState !== 'not-measured') inRangeState = 'measured'
+  if (inRangeState === 'not-measured') inRangeRows.length = 0
 
   // Market: each volatile token's close by day, read off the account's own positions (their entry amounts revalued at the
   // close: hold_value_usd), where it held one; days without a position in that token have no point.
@@ -336,6 +380,7 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
     placementCents,
     engine: { collects, reRanges, bridges: bridgeRows.length, bridgedCents: rawToCents(bridgeRows.reduce((n, b) => n + b.amount_usdc, 0)), gas },
     inRange: inRangeRows,
+    inRangeState,
     market: marketOut,
   }
 }
