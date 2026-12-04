@@ -185,7 +185,8 @@ describe('the tail on a journal', () => {
     // Two hours later (past the JSON cursor's 30 min): resumed from the journal, the old log still answered.
     const db2 = ChainJournal.open(path, 8453)
     const clock2 = { t: clock.t + 2 * 3_600_000 }
-    c.head += 500n
+    // Within the window of blocks (a stop of hours on a quiet test chain): resumed, the gap read from the cursor.
+    c.head += 40n
     const { tail: t2, src: s2 } = tailOver(c, db2, { now: clock2 })
     for (let i = 0; i < 4; i++) {
       clock2.t += 20_000
@@ -402,5 +403,61 @@ describe('review round 3', () => {
     expect(db2.settled()).toBeNull()
     expect(db2.selections().every((r) => r.since === null && r.live === null && r.archFrom === null)).toBe(true)
     db2.close()
+  })
+})
+
+describe('provenance', () => {
+  test('a log only the archive gave is never served in on mode, even inside a range the tail covers itself', () => {
+    const j = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
+    const c = chain(300n)
+    c.collect(150n, 7)
+    c.collect(160n, 7, 1)
+    const [a, b] = c.entries.map((e) => c.log(e))
+    j.commit({ cursor: { n: 300n, hash: c.hash(300n) }, logs: [a!], archived: [b!] })
+    expect(j.logsIn([NPM], 100n, 200n, true)).toHaveLength(1)
+    expect(j.logsIn([NPM], 100n, 200n)).toHaveLength(2)
+    // Read by the tail itself later: it becomes live; an archive read again never lowers it.
+    j.commit({ cursor: { n: 300n, hash: c.hash(300n) }, logs: [b!] })
+    j.commit({ cursor: { n: 300n, hash: c.hash(300n) }, archived: [a!, b!] })
+    expect(j.logsIn([NPM], 100n, 200n, true)).toHaveLength(2)
+    j.close()
+  })
+})
+
+describe('review round 4', () => {
+  test('a source behind the cursor drops nothing (asked again); a long stop starts at the head and keeps every log', async () => {
+    const path = join(tmp(), 'j.sqlite')
+    const c = chain(1_000n)
+    const db = ChainJournal.open(path, 8453)
+    const { tail, clock } = tailOver(c, db)
+    await tail.tick()
+    tail.learn(history(7), 1_001n)
+    c.collect(1_004n, 7)
+    await run(c, tail, clock, 3)
+    tail.stop()
+    db.close()
+    const saved = c.head
+
+    // Behind: nothing changes in the journal.
+    const db2 = ChainJournal.open(path, 8453)
+    const lagging = source(c)
+    lagging.t.head = async () => c.header(saved - 3n)
+    const { tail: t2 } = tailOver(c, db2, { src: lagging, now: { t: clock.t + 60_000 } })
+    await t2.tick()
+    expect(t2.stats().cursor).toBeNull()
+    expect(db2.cursor()!.n).toBe(saved)
+    expect(db2.logsIn([NPM], 0n, 2_000n)).toHaveLength(1)
+    db2.close()
+
+    // Past the window: at the head, the log still in the journal, the selection filled again from the archive.
+    c.head += 1_000n
+    const db3 = ChainJournal.open(path, 8453)
+    const { tail: t3, clock: k3 } = tailOver(c, db3, { now: { t: clock.t + 120_000 } })
+    await t3.tick()
+    expect(BigInt(t3.stats().cursor!)).toBe(c.head)
+    expect(db3.logsIn([NPM], 0n, 3_000n)).toHaveLength(1)
+    await run(c, t3, k3, 1)
+    expect(db3.selections().some((r) => r.archFrom !== null || r.since !== null)).toBe(true)
+    db3.close()
   })
 })
