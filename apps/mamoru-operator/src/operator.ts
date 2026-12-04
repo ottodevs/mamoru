@@ -1877,21 +1877,25 @@ export class Operator {
   private async remoteGuardianContext(acc: AccountState): Promise<{ ctx: AccountContext; peer: RemoteReadyPeer } | null> {
     const d = this.cfg.oneAuth
     const peer = this.cfg.remotePeers?.[BRIDGE_MONAD_CHAIN_ID]
-    if (!d || !peer || !acc.ctx.guardian || acc.guardian || !this.onV4(acc) || !this.v4PolicyOf(acc).remoteBuckets?.length || acc.oneAuth?.ownerMove) return null
+    if (!d || !peer || !acc.ctx.guardian || acc.guardian || !this.onV4(acc) || !this.v4PolicyOf(acc).remoteBuckets?.length) return null
+    // An owner move takes the guardian to its new remote once V4 registered it (step provisioning); before that, none.
+    const move = acc.oneAuth?.ownerMove
+    if (move && (move.step !== 'provisioning' || !move.to)) return null
+    const owners = move ? move.owners : this.boundOwners(acc)
     const domain = V4_DOMAIN_BY_CHAIN[BRIDGE_MONAD_CHAIN_ID]!
     const reg = await readV4Remote(this.client, d.policy, acc.ctx.address as Address, domain)
     if (!reg) return null
     // Only the remote V4 registered (its session key and C are V4's own): a presign for any other address could never be used.
     if (BigInt(reg.remote) === 0n) return null
-    const target = this.v4RemoteTarget(acc, reg.sessionKey as Address, reg.capUsd)
-    if (!target || target.address.toLowerCase() !== reg.remote.toLowerCase()) return null
-    const accountKey = acc.oneAuth?.remote?.accountKey ?? (this.designC(acc) ? v4RemoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID) : remoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID))
-    return { ctx: this.remoteGuardianCtx(acc, accountKey, target.address, target.spec), peer }
+    const target = this.v4RemoteTarget(acc, reg.sessionKey as Address, reg.capUsd, owners)
+    if (!target || target.address.toLowerCase() !== reg.remote.toLowerCase() || (move && target.address.toLowerCase() !== move.to!.address.toLowerCase())) return null
+    const accountKey = move ? move.to!.accountKey : (acc.oneAuth?.remote?.accountKey ?? (this.designC(acc) ? v4RemoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID) : remoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID)))
+    return { ctx: this.remoteGuardianCtx(acc, accountKey, target.address, target.spec, owners), peer }
   }
 
-  /** The context the remote's operator gets for a V4 remote: the home's keys, the remote's spec and the home's guardian. */
-  private remoteGuardianCtx(acc: AccountState, accountKey: string, address: Address, spec: RemoteSpec): AccountContext {
-    return { accountKey, chainId: BRIDGE_MONAD_CHAIN_ID, address, owners: this.boundOwners(acc), saltNonce: acc.ctx.saltNonce, passkey: acc.ctx.passkey, remote: spec, ...(acc.ctx.guardian ? { guardian: acc.ctx.guardian } : {}) }
+  /** The context the remote's operator gets for a V4 remote: the home's keys (or the owner move's set), the remote's spec, the home's guardian. */
+  private remoteGuardianCtx(acc: AccountState, accountKey: string, address: Address, spec: RemoteSpec, owners: readonly Address[] = this.boundOwners(acc)): AccountContext {
+    return { accountKey, chainId: BRIDGE_MONAD_CHAIN_ID, address, owners: [...owners], saltNonce: acc.ctx.saltNonce, passkey: acc.ctx.passkey, remote: spec, ...(acc.ctx.guardian ? { guardian: acc.ctx.guardian } : {}) }
   }
 
   /** `POST guardian/remote/prepare` (Worker): what the passkey signs for the V4 remote's guardian, with the remote it is for. */
@@ -7446,8 +7450,17 @@ export class Operator {
     if (!acc.ctx.guardian) return true
     const g = acc.oneAuth?.remote?.guardian
     const at = g ? Date.parse(g.at) : NaN
-    return g?.held === true && Number.isFinite(at) && Date.now() - at <= REMOTE_GUARDIAN_READ_MAX_AGE_MS && at <= Date.now() + 60_000
+    const fresh = g?.held === true && Number.isFinite(at) && Date.now() - at <= REMOTE_GUARDIAN_READ_MAX_AGE_MS && at <= Date.now() + 60_000
+    // A held read that aged out (the remote's operator did not answer about it): fail closed, and said once.
+    if (!fresh && g?.held === true && !this.guardianAgedLogged.has(acc.accountKey)) {
+      this.guardianAgedLogged.add(acc.accountKey)
+      logErr(`[alert] ${acc.accountKey} V4 remote guardian not read since ${g.at}: nothing is bridged to it until it is`, undefined)
+    }
+    if (fresh) this.guardianAgedLogged.delete(acc.accountKey)
+    return fresh
   }
+
+  private readonly guardianAgedLogged = new Set<string>()
 
   private remoteOf(acc: AccountState): Pick<EngineConfig, 'remote'> {
     const bridge = this.cfg.bridgeMonad
@@ -8846,8 +8859,8 @@ export class Operator {
       const res = await peer.provision(ctx)
       if (guarded) {
         // Recorded only from an answer about the guardian: a peer that did not answer leaves the last read to age out.
-        if (res.state === 'active') this.recordRemoteGuardian(acc, res.guardian === 'held')
-        else if (res.code.startsWith('REMOTE_GUARDIAN_')) this.recordRemoteGuardian(acc, false)
+        if (res.state === 'active' && (res.guardian === 'held' || res.guardian === 'missing')) this.recordRemoteGuardian(acc, res.guardian === 'held')
+        else if (res.state === 'pending' && ['REMOTE_GUARDIAN_UNSIGNED', 'REMOTE_GUARDIAN_MISSING', 'REMOTE_GUARDIAN_BLOCKED'].includes(res.code)) this.recordRemoteGuardian(acc, false)
       }
       if (res.state !== 'active') {
         const quiet = res.code === 'REMOTE_GUARDIAN_UNSIGNED' && this.unsignedLogged.has(now0.remote.toLowerCase())
@@ -8918,11 +8931,12 @@ export class Operator {
         provision: async (to, sessionKey, cap) => {
           const t = this.v4RemoteTarget(acc, sessionKey, cap, owners)
           if (!t || t.address.toLowerCase() !== to.address.toLowerCase()) return false
-          const res = await peer.provision({ accountKey: to.accountKey, chainId: BRIDGE_MONAD_CHAIN_ID, address: to.address, owners, saltNonce: acc.ctx.saltNonce, passkey: acc.ctx.passkey, remote: t.spec }).catch((e: unknown) => {
+          // otto/mamoru#508: with the home's guardian, so the new remote is created holding it (or refused until presigned).
+          const res = await peer.provision(this.remoteGuardianCtx(acc, to.accountKey, to.address, t.spec, owners)).catch((e: unknown) => {
             logErr(`[v4] ${acc.accountKey} owner move: remote ${to.address} not provisioned yet:`, e)
             return null
           })
-          return res?.state === 'active'
+          return res?.state === 'active' && (!acc.ctx.guardian || res.guardian === 'held')
         },
         now,
       }
@@ -9083,7 +9097,7 @@ export class Operator {
       if (raw !== undefined && (typeof raw !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(raw))) throw new HttpError(400, 'BAD_REQUEST', 'again must be a transaction hash')
       // otto/mamoru#508: a remote of an account with a recovery guardian is proven ready only while it holds it.
       const guarded = this.remoteGuardianTarget(acc.ctx)
-      if (guarded && !(await remoteGuardianHeld(guarded, this.remoteGuardianPorts()))) throw new HttpError(409, 'REMOTE_GUARDIAN_MISSING', 'the remote Safe does not hold the recovery file: it is not announced')
+      if (guarded && (await remoteGuardianHeld(guarded, this.remoteGuardianPorts())) !== 'held') throw new HttpError(409, 'REMOTE_GUARDIAN_MISSING', 'the remote Safe does not hold the recovery file: it is not announced')
       const safe = acc.ctx.address as Address
       const persist = (record: AnnounceRecord | undefined) => {
         if (record) acc.readyAnnounce = record
@@ -9487,7 +9501,7 @@ export class Operator {
    * up its gas reserve, and runs it. Idempotent. Refused: a context without a spec, a spec whose session key is not the
    * one this operator gave, a Safe that does not check out (nothing is run on it).
    */
-  provision(ctx: AccountContext): Promise<{ state: 'active'; address: Address; guardian?: 'held' | 'missing' }> {
+  provision(ctx: AccountContext): Promise<{ state: 'active'; address: Address; guardian?: 'held' | 'missing' | 'unknown' }> {
     return this.lock(ctx.accountKey).run(() => this.provisionNow(ctx))
   }
 
@@ -9496,7 +9510,9 @@ export class Operator {
   /** The V4 remote of a context that carries the home's guardian (`ctx.guardian`), rebuilt from its keys; null otherwise. */
   private remoteGuardianTarget(ctx: AccountContext) {
     const spec = ctx.remote
-    if (!ctx.guardian || !spec || !isV4RemoteSpec(spec) || spec.chainId !== this.cfg.chainId || !this.cfg.oneAuth) return null
+    if (!ctx.guardian || !spec || !isV4RemoteSpec(spec)) return null
+    // A V4 remote context that carries a guardian this operator cannot serve is refused, never run as an unguarded one.
+    if (spec.chainId !== this.cfg.chainId || !this.cfg.oneAuth) throw new HttpError(503, 'CHAIN_UNSUPPORTED', 'the V4 stack is not pinned on this chain')
     const remote = v4RemoteFromSpec({ address: spec.home ?? '0x', owners: ctx.owners, passkey: ctx.passkey }, spec, this.cfg.registry)
     if (remote.address.toLowerCase() !== ctx.address.toLowerCase()) throw safeHttpError(400, 'ACCOUNT_MISMATCH')
     return { remote, owners: ctx.owners as Address[], guardian: getAddress(ctx.guardian), registry: this.cfg.registry }
@@ -9524,11 +9540,19 @@ export class Operator {
     throw e
   }
 
+  /** The remote session key of the context is the one this operator gave (as provisionNow requires). */
+  private ownRemoteKey(ctx: AccountContext): void {
+    const baseKey = baseKeyOf(ctx.accountKey, this.cfg.chainId)
+    const priv = baseKey ? this.store.state.remoteKeys?.[baseKey] : undefined
+    if (!priv || !ctx.remote || privateKeyToAccount(priv).address.toLowerCase() !== ctx.remote.sessionKey.toLowerCase()) throw new HttpError(409, 'REMOTE_KEY_UNKNOWN', 'this Safe names a session key this operator did not give')
+  }
+
   /** `POST remote-guardian/prepare` (from the home's operator): what the passkey signs for this remote's guardian now. */
   prepareRemoteGuardianHere(ctx: AccountContext): Promise<RemoteGuardianView> {
     return this.lock(ctx.accountKey).run(async () => {
       const t = this.remoteGuardianTarget(ctx)
       if (!t) throw new HttpError(400, 'BAD_REQUEST', 'not a V4 remote of an account with a recovery file')
+      this.ownRemoteKey(ctx)
       this.account(ctx, { readOnly: true })
       return prepareRemoteGuardian(t, this.remoteGuardianPorts(), this.keptRemoteGuardian(t.remote.address)).catch((e) => this.remoteGuardianHttp(e))
     })
@@ -9539,6 +9563,7 @@ export class Operator {
     return this.lock(ctx.accountKey).run(async () => {
       const t = this.remoteGuardianTarget(ctx)
       if (!t) throw new HttpError(400, 'BAD_REQUEST', 'not a V4 remote of an account with a recovery file')
+      this.ownRemoteKey(ctx)
       const signature = (body as { signature?: unknown } | null)?.signature
       if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]*$/.test(signature)) throw new HttpError(400, 'BAD_REQUEST', 'signature must be hex')
       const refusal = this.writeRefusal()
@@ -9692,7 +9717,7 @@ export class Operator {
     // provision answers whether it holds it now. A running remote that loses it keeps managing what it holds (stopping it
     // would strand its positions), but the home sends it nothing more and it is not announced again.
     const guarded = this.remoteGuardianTarget(ctx)
-    if (acc.active) return { state: 'active', address: live.safe, ...(guarded ? { guardian: (await remoteGuardianHeld(guarded, this.remoteGuardianPorts())) ? ('held' as const) : ('missing' as const) } : {}) }
+    if (acc.active) return { state: 'active', address: live.safe, ...(guarded ? { guardian: await remoteGuardianHeld(guarded, this.remoteGuardianPorts()) } : {}) }
     const refusal = this.writeRefusal()
     if (refusal) throw new HttpError(503, 'CHAIN_UNSUPPORTED', refusal)
     // otto/mamoru#293: a V4 remote is V4's own derivation over the home's keys (its session committed in MamoruRemoteInit's setup).

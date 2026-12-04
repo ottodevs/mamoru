@@ -101,9 +101,8 @@ describe('second method before the account exists (#495)', () => {
       expect(kit.address).toBe(expected)
       expect(kit.owners).toEqual([SIGNER])
       expect(kit.guardian).toEqual({ module: RECOVERY_MODULE, address: BACKUP.address, threshold: '1' })
-      // otto/mamoru#508: a V4 home from these keys carries the guardian in its setup too, so it is another address than this
-      // plain home: refused for this row.
-      expect(() => liveAccountFromContext({ ...accountContext(row), oneAuth: { sessionKey: OTHER.address, capUsdc: '1' } }, baseRegistry)).toThrow('does not match')
+      // A V4-created Safe from these keys: no path creates it with the guardian yet, refused.
+      expect(() => liveAccountFromContext({ ...accountContext(row), oneAuth: { sessionKey: OTHER.address, capUsdc: '1' } }, baseRegistry)).toThrow('recovery guardian')
     })
 
     test(`flag ${flagOn ? 'on' : 'off'}: passkey, then own wallet; the address exists only once the wallet is proven, owners [passkey, wallet]`, async () => {

@@ -132,9 +132,10 @@ describe('remote guardian, remote side (#508)', () => {
   })
 
   test('held: the bridge rule on a fresh read', async () => {
-    expect(await remoteGuardianHeld(t, ports([held]).p)).toBe(true)
-    expect(await remoteGuardianHeld(t, ports([safe()]).p)).toBe(false)
-    expect(await remoteGuardianHeld(t, ports([{ kind: 'unread', error: 'x' }]).p)).toBe(false)
-    expect(await remoteGuardianHeld(t, ports([{ ...held, owners: [FILE] } as GuardianRead]).p)).toBe(false)
+    expect(await remoteGuardianHeld(t, ports([held]).p)).toBe('held')
+    expect(await remoteGuardianHeld(t, ports([safe()]).p)).toBe('missing')
+    expect(await remoteGuardianHeld(t, ports([{ kind: 'none' }]).p)).toBe('missing')
+    expect(await remoteGuardianHeld(t, ports([{ kind: 'unread', error: 'x' }]).p)).toBe('unknown')
+    expect(await remoteGuardianHeld(t, ports([{ ...held, owners: [FILE] } as GuardianRead]).p)).toBe('missing')
   })
 })

@@ -56,8 +56,9 @@ export type RemoteUpsert = 'inserted' | 'unchanged' | 'kept' | 'withheld'
 export async function upsertRemoteSleeve(db: Db, base: AccountRow, offer: RemoteOffer, now: Date): Promise<RemoteUpsert> {
   if (base.chain_id !== BASE) throw new Error('upsertRemoteSleeve: needs the Base account row')
   // otto/mamoru#512: no remote row for an account with a recovery guardian. otto/mamoru#508: its V4 remote may exist (it
-  // takes the guardian from its presigned transaction, and the home sends it nothing until it holds it), but it gets no
-  // row of its own here (nothing reads it as one of the owner's Safes before then); a design-C remote has no path at all.
+  // takes the guardian from its presigned transaction, and the home sends it nothing until it holds it) but gets no row
+  // here. The funding read offers only a design-C remote today, so no V4 remote of anyone is written by it, and a V4
+  // remote's views and exits go through the home row; this keeps it so if that changes. A design-C remote has no path.
   if (base.guardian) {
     if (isV4RemoteSpec(offer.spec)) return 'withheld'
     throw new Error('upsertRemoteSleeve: an account with a recovery guardian has no design-C remote Safe')

@@ -65,11 +65,11 @@ export function liveAccountFromContext(ctx: AccountContext, registry?: Registry)
   const owners = ctx.owners as Address[]
   const saltNonce = BigInt(ctx.saltNonce)
   const webauthn = webAuthnSigner(hexToBigInt(ctx.passkey.x), hexToBigInt(ctx.passkey.y), reg)
-  // otto/mamoru#512, #508: a recovery guardian is in the setup of a home (plain or V4) and of a design-C remote, so their
-  // addresses commit to it. A V4 remote's address does not (V4's own initializer has no module): it takes the guardian from
-  // its presigned nonce-0 transaction (guardian/remote.ts), and the operator runs nothing on it until it holds it. A
-  // design-C remote with a guardian is still refused here: no operator path carries it yet.
-  if (ctx.guardian && ctx.remote && !isV4RemoteSpec(ctx.remote)) throw new Error('an account with a recovery guardian has no design-C remote Safe')
+  // otto/mamoru#512, #508: a recovery guardian is in the setup of a plain home. A V4 remote's address does not commit to it
+  // (V4's own initializer has no module): it takes the guardian from its presigned nonce-0 transaction (guardian/remote.ts),
+  // and the operators run nothing on it until it holds it. A design-C remote and a V4 home created with the guardian are
+  // still refused here: no path creates them with it yet.
+  if (ctx.guardian && ((ctx.remote && !isV4RemoteSpec(ctx.remote)) || ctx.oneAuth)) throw new Error('an account with a recovery guardian has no design-C remote or V4-created Safe yet')
   // otto/mamoru#293: a V4 remote Safe is MamoruActionPolicyV4's own derivation over the home account's keys.
   if (ctx.remote && isV4RemoteSpec(ctx.remote)) {
     const r = v4RemoteFromSpec({ address: ctx.remote.home ?? '0x', owners, passkey: ctx.passkey }, ctx.remote, reg)
@@ -81,7 +81,7 @@ export function liveAccountFromContext(ctx: AccountContext, registry?: Registry)
     const d = oneAuthV4Deployment(reg)
     if (!d) throw new Error(`a V4 account on ${reg.chain}, where the V4 stack is not pinned`)
     const session = v4HomeSession({ sessionKey: ctx.oneAuth.sessionKey as Address, deployment: d, capUsd: BigInt(ctx.oneAuth.capUsdc), generation: 1n, admit: [], registry: reg })
-    const created = v4CreateSetup(owners, saltNonce, webauthn, session, reg, ctx.guardian as Address | undefined)
+    const created = v4CreateSetup(owners, saltNonce, webauthn, session, reg)
     if (created.address.toLowerCase() !== ctx.address.toLowerCase()) throw new Error(`V4 setup address ${created.address} does not match context ${ctx.address}`)
     return { safe: created.address, chainId: ctx.chainId, owners, saltNonce, webauthn, ...(registry ? { registry } : {}), setup: created.setup }
   }

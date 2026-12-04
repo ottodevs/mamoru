@@ -3,10 +3,13 @@
 import { describe, expect, test } from 'bun:test'
 import { getAddress, toHex, type Hex, type PublicClient } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
-import { address, baseRegistry } from '@mamoru/registry'
-import { POLICIES } from '@mamoru/policy'
+import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
+import { oneAuthV4Deployment, ONE_AUTH_V4_REMOTE, POLICIES } from '@mamoru/policy'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
+import { v4RemoteFromSpec } from '@mamoru/account/remote'
+import { privateKeyToAccount } from 'viem/accounts'
+import { HttpError } from '../src/operator.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import { RemotePeer } from '../src/remote-peer.ts'
@@ -116,5 +119,42 @@ describe('remote guardian, home side (#508)', () => {
     // An account without a guardian is not asked.
     acc.ctx = { ...ctx, guardian: undefined }
     expect((await leg(1n)).ready).toBe(true)
+  })
+
+  test('the owner move context carries the guardian and the move\'s owners', () => {
+    const { acc, i } = operator()
+    const spec = { chainId: 143, policyId: 'one-auth-v4-remote', sessionKey: SESSION, validAfter: 0, validUntil: 0, capUsdc: '1', home: ctx.address as Address, homeDomain: 6 }
+    const other = getAddress('0x00000000000000000000000000000000000ba0c0') as Address
+    expect((i.remoteGuardianCtx as unknown as (...a: unknown[]) => AccountContext)(acc, 'k@143.o1', SESSION, spec, [SIGNER, other])).toMatchObject({ owners: [SIGNER, other], guardian: FILE })
+  })
+})
+
+describe('remote guardian, remote side refusals (#508)', () => {
+  const KEY = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d' as const
+  const sk = privateKeyToAccount(KEY).address
+  const spec = { chainId: 143, policyId: ONE_AUTH_V4_REMOTE, sessionKey: sk, validAfter: 0, validUntil: 0, capUsdc: '1000000000', home: ctx.address as Address, homeDomain: 6 }
+  const remote = v4RemoteFromSpec(ctx, spec, monadRegistry)
+  const rctx: AccountContext = { ...ctx, accountKey: 'k@143', chainId: 143, address: remote.address, remote: spec }
+  function monad(o: { oneAuth?: boolean; key?: boolean } = {}) {
+    const state = { accounts: {} as Record<string, AccountState>, ...(o.key === false ? {} : { remoteKeys: { k: KEY } }) }
+    const store = { state, save: () => {} } as unknown as StateStore
+    const cfg = { chainId: 143, registry: monadRegistry, blockTimeMs: 400, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(o.oneAuth === false ? {} : { oneAuth: oneAuthV4Deployment(monadRegistry)! }) } as OperatorConfig
+    return new Operator(cfg, { readContract: async () => { throw new Error('no chain here') }, getCode: async () => { throw new Error('no chain here') } } as unknown as PublicClient, { address: SIGNER } as unknown as Relayer, store)
+  }
+  const code = (p: Promise<unknown>) => p.then(() => 'OK', (e: HttpError) => e.code)
+
+  test('a session key this operator did not give is refused before any read', async () => {
+    expect(await code(monad({ key: false }).prepareRemoteGuardianHere(rctx))).toBe('REMOTE_KEY_UNKNOWN')
+    expect(await code(monad({ key: false }).submitRemoteGuardianHere(rctx, { signature: '0x' }))).toBe('REMOTE_KEY_UNKNOWN')
+    expect(await code(monad().prepareRemoteGuardianHere({ ...rctx, remote: { ...spec, sessionKey: SESSION } }))).not.toBe('OK')
+  })
+
+  test('a guardian context this operator cannot serve (no V4 stack) is refused, never run unguarded', async () => {
+    expect(await code(monad({ oneAuth: false }).provision(rctx))).toBe('CHAIN_UNSUPPORTED')
+    expect(await code(monad({ oneAuth: false }).prepareRemoteGuardianHere(rctx))).toBe('CHAIN_UNSUPPORTED')
+  })
+
+  test('the chain unread: prepare answers it unreadable (nothing signed)', async () => {
+    expect(await code(monad().prepareRemoteGuardianHere(rctx))).toBe('REMOTE_GUARDIAN_UNREADABLE')
   })
 })

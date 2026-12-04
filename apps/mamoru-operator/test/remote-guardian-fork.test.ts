@@ -102,7 +102,7 @@ describe.skipIf(!RUN)('remote guardian steps on a Monad fork (#508)', () => {
       expect(await pc.getCode({ address: r.address })).toBeUndefined()
       const p = await remoteGuardianAtProvision(t, ports, s.keep)
       expect(p.deployedBy).toBe('guardian-deploy')
-      expect(await remoteGuardianHeld(t, ports)).toBe(true)
+      expect(await remoteGuardianHeld(t, ports)).toBe('held')
       expect((await prepareRemoteGuardian(t, ports)).step).toBe('present')
       const again = sends
       expect(await remoteGuardianAtProvision(t, ports, s.keep)).toEqual({})
@@ -135,7 +135,7 @@ describe.skipIf(!RUN)('remote guardian steps on a Monad fork (#508)', () => {
       const s = await submitRemoteGuardian(t, sign(passkey, r, v), ports)
       expect(s.txHash).toBeDefined()
       expect(s.view.step).toBe('present')
-      expect(await remoteGuardianHeld(t, ports)).toBe(true)
+      expect(await remoteGuardianHeld(t, ports)).toBe('held')
     },
     LONG,
   )
