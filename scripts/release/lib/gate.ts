@@ -39,6 +39,11 @@ export function prodTarget(input: {
   return { ok: true }
 }
 
+/** A production record whose date or hotfix number cannot be read: prodHotfixes could miss a hotfix behind it. */
+export function unreadableProdRecord(records: readonly ReleaseRecord[]): ReleaseRecord | undefined {
+  return records.find((r) => r.env === 'prod' && (!Number.isFinite(Date.parse(r.at)) || (r.hotfixPr !== undefined && !(Number.isInteger(r.hotfixPr) && r.hotfixPr > 0))))
+}
+
 /** Beta only ever runs a commit of main. */
 export function betaTarget(input: { beta: string; betaIsOnMain: boolean; expected?: string }): Verdict {
   if (input.expected && input.expected !== input.beta) return { ok: false, reason: `origin/beta is at ${short(input.beta)}, caller expected ${short(input.expected)}.` }

@@ -12,7 +12,7 @@ import { OP_LOCK, refuseLeftoverWork, requireLease, underFlock } from './lib/lea
 import { $ } from 'bun'
 import { fetchRefs, isAncestor, revParse } from './lib/git.ts'
 import { runCheck } from './lib/check.ts'
-import { nextTag, parseProdArgs, prodTarget, REFUSED_BEFORE_DEPLOY, soakVerdict } from './lib/gate.ts'
+import { nextTag, parseProdArgs, prodTarget, REFUSED_BEFORE_DEPLOY, soakVerdict, unreadableProdRecord } from './lib/gate.ts'
 import { withSnapshot } from './lib/snapshot.ts'
 import { currentVersionId, deploy, describeFailure, rollback as rollbackTo, rollbackCommand } from './lib/wrangler.ts'
 import { smokeTest, printSmoke } from './lib/smoke.ts'
@@ -52,6 +52,9 @@ try {
 const records = await readReleaseLog().catch((err: unknown) => refuse(`could not read the release log: ${err instanceof Error ? err.message : err}`))
 // The hotfixes production carries (otto/mamoru#538): is each pull request's merge commit in what beta runs? A read that
 // fails, or an answer git cannot give, refuses: unknown is never "yes".
+// A production record whose date or hotfix number cannot be read could hide a hotfix from that list: refuse instead.
+const badProd = unreadableProdRecord(records)
+if (badProd) refuse(`the release log has a production record of ${String(badProd.sha).slice(0, 7)} whose date or hotfix number cannot be read. Fix the log before releasing.`)
 const hotfixes = prodHotfixes(records)
 const hotfixesInBeta: Record<number, boolean> = {}
 for (const pr of hotfixes) {

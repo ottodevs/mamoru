@@ -1,6 +1,6 @@
 // The refusals that keep an unwatched commit out of production. Pure: no git, no wrangler, no network.
 import { describe, expect, it } from 'bun:test'
-import { betaTarget, DEFAULT_SOAK_HOURS, nextTag, parseBetaArgs, parseProdArgs, parseSoakOptions, prodTarget, soakVerdict } from './gate.ts'
+import { betaTarget, DEFAULT_SOAK_HOURS, nextTag, parseBetaArgs, parseProdArgs, parseSoakOptions, prodTarget, soakVerdict, unreadableProdRecord } from './gate.ts'
 import type { ReleaseRecord } from './release-log.ts'
 
 const A = 'a'.repeat(40)
@@ -35,6 +35,14 @@ describe('prodTarget', () => {
     const v = prodTarget({ requested: A, beta: A, betaIsOnMain: true, prodHotfixes: [41, 42, 43], hotfixesInBeta: { 41: true, 42: false, 43: false } })
     expect(v.ok ? '' : v.reason).toContain('production runs hotfix #42 #43')
     expect(v.ok ? '' : v.reason).not.toContain('#41')
+  })
+  it('finds a production record whose date or hotfix number cannot be read', () => {
+    const prod = (over: Partial<ReleaseRecord>): ReleaseRecord => ({ env: 'prod', sha: A, versionId: 'v', previousVersionId: 'p', smokeOk: true, at: hoursAgo(1), ...over })
+    expect(unreadableProdRecord([prod({}), prod({ hotfixPr: 41 }), beta(B, 1)])).toBeUndefined()
+    expect(unreadableProdRecord([prod({ at: 'yesterday' })])).toBeDefined()
+    expect(unreadableProdRecord([prod({ hotfixPr: null as unknown as number })])).toBeDefined()
+    expect(unreadableProdRecord([prod({ hotfixPr: '41' as unknown as number })])).toBeDefined()
+    expect(unreadableProdRecord([prod({ hotfixPr: 0 })])).toBeDefined()
   })
   it('refuses when whether beta has a hotfix is not known', () => {
     const v = prodTarget({ requested: A, beta: A, betaIsOnMain: true, prodHotfixes: [41], hotfixesInBeta: {} })
