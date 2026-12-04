@@ -11,8 +11,10 @@
 // - stats_vault_daily rows for every chain from --vault-from to yesterday: shares held at the close × the share-price
 //   change over the day, the vault yield the income ledger did not exist yet to record.
 // - with --base-day D (otto/mamoru#505), only account_daily rows for chain 8453 on day D, a day the live cron missed:
-//   one row per Base Safe the cron wrote on D-1 or D+1 (same account_key and env), open = the close of D-1, close =
-//   the close of D. Nothing else, and no Monad RPC needed.
+//   one row per Base Safe the cron wrote on both D-1 and D+1 (D+1's account_key and env), open = the read at the start
+//   of D, close = the read at the start of D+1 (the same close blocks as above). The cron's own rows keep their first
+//   read of the day as the open, so D+1's row does not cover D; collected and gas are per day (receipts), not per block.
+//   A Safe missing from either read fails the run. Nothing else, and no Monad RPC needed.
 // Today is left to the live cron. RPCs: BASE_RPC_URL and MAMORU_MONAD_RPC_URL from the environment (never printed).
 
 import { spawnSync } from 'node:child_process'
@@ -50,12 +52,12 @@ function d1<T>(sql: string): T[] {
 }
 type AccountRow = { account_key: string; chain_id: number; address: string; env: string }
 const shiftDay = (d: string, n: number) => isoDay(Date.parse(`${d}T00:00:00Z`) / 1000 + n * DAY)
-// --base-day: the Safes the live cron was writing around the gap (it writes every env), D+1's env when both days have one.
+// --base-day: the Safes the live cron was writing on both sides of the gap (it writes every env): none created or
+// stopped during D.
 const accounts = BASE_DAY
   ? d1<AccountRow>(
-      `SELECT account_key, chain_id, address, env FROM account_daily d WHERE chain_id = ${baseRegistry.chainId} AND day = '${shiftDay(BASE_DAY, 1)}'` +
-        ` UNION ALL SELECT account_key, chain_id, address, env FROM account_daily d WHERE chain_id = ${baseRegistry.chainId} AND day = '${shiftDay(BASE_DAY, -1)}'` +
-        ` AND NOT EXISTS (SELECT 1 FROM account_daily n WHERE n.chain_id = d.chain_id AND n.address = d.address AND n.day = '${shiftDay(BASE_DAY, 1)}')`,
+      `SELECT d.account_key, d.chain_id, d.address, d.env FROM account_daily d WHERE d.chain_id = ${baseRegistry.chainId} AND d.day = '${shiftDay(BASE_DAY, 1)}'` +
+        ` AND EXISTS (SELECT 1 FROM account_daily p WHERE p.chain_id = d.chain_id AND p.address = d.address AND p.day = '${shiftDay(BASE_DAY, -1)}')`,
     )
   : d1<AccountRow>(`SELECT account_key, chain_id, address, env FROM accounts WHERE env IN ('prod','beta') AND COALESCE(is_test,0) = 0 AND address IS NOT NULL`)
 
@@ -173,6 +175,10 @@ for (const c of chains) {
   }
 }
 
+if (BASE_DAY && counts.daily !== accounts.length) {
+  console.error(`--base-day ${BASE_DAY}: ${counts.daily} rows for ${accounts.length} Safes`)
+  counts.failedDays++
+}
 writeFileSync(OUT, lines.join('\n') + '\n')
 console.log(JSON.stringify({ out: OUT, ...counts }))
 if (counts.failedDays) process.exitCode = 1
