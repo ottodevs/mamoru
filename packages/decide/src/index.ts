@@ -130,15 +130,12 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     labGuards.push({ bucket: b.id, code: 'RISK_STAGED_EXIT', value: out })
     stagedDrift[b.id] = STAGED_DRIFT_BPS
   }
-  // otto/mamoru#552: under an exposure setting every pool bucket follows its new weight at the staged exit's 1-point
-  // band (the usual 5 points would leave a fifth of a 25 % bucket where it was), and at 0 it is emptied altogether.
-  // Kept apart from `stagedDrift`: that one also holds a pool still for merges, which a standing exposure must not.
-  const exposureDrift: Partial<Record<string, number>> = {}
+  // otto/mamoru#552: an exposure of 0 empties every pool bucket whatever its size (the usual 5-point band would leave a
+  // 25 % bucket's last fifth where it is). Any other share moves a bucket only past that usual band, as a change of
+  // weights always has. Only where the weights were scaled: a policy `weightTargets` leaves alone is left alone here.
   const emptied = new Set<string>()
-  if (given.volatileExposureBps !== undefined) for (const b of given.buckets) {
-    if (b.id === 'stables' || !b.pools[0] || b.preference === 0) continue
-    exposureDrift[b.id] = STAGED_DRIFT_BPS
-    if (given.volatileExposureBps === 0) emptied.add(b.id)
+  if (targets && given.volatileExposureBps === 0) for (const b of given.buckets) {
+    if (b.id !== 'stables' && b.pools[0] && b.preference > 0) emptied.add(b.id)
   }
 
   // Plan §9, step 10 and FR-DEC-009: annotations for every position, harvest only for managed ones.
@@ -290,7 +287,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   } else {
     // Lab (#101 round 3): the depeg exit goes before anything else.
     const exit = depegged ? depegExitOf(obs, policy, depegged) : null
-    const lab = depegged || policy.stagedExit || given.volatileExposureBps !== undefined ? { ...(depegged ? { skip: new Set([depegged.name]) } : {}), driftBps: { ...exposureDrift, ...stagedDrift }, ...(emptied.size > 0 ? { emptied } : {}) } : undefined
+    const lab = depegged || policy.stagedExit || emptied.size > 0 ? { ...(depegged ? { skip: new Set([depegged.name]) } : {}), driftBps: stagedDrift, ...(emptied.size > 0 ? { emptied } : {}) } : undefined
     // otto/mamoru#220: a second position in a pool is folded into the other before fees or weights are looked at.
     // Never in a pool the guards hold still: depegged, frozen by a fall, or under a staged exit.
     const still = new Set([...(depegged ? [depegged.name] : []), ...policy.buckets.filter((b) => frozen.has(b.id) || stagedDrift[b.id] !== undefined).flatMap((b) => b.pools)])
@@ -323,7 +320,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     const idleWhole = exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, keep)
     // otto/mamoru#552: under an exposure setting the token of a cut bucket is sold in slices the pool takes at the depth
     // sizing's impact, as the chain exit sells: a whole bucket never goes in one sale at any price.
-    const idle = given.volatileExposureBps !== undefined ? exposureSlice(obs, policy, idleWhole) : idleWhole
+    const idle = targets && given.volatileExposureBps !== undefined ? exposureSlice(obs, policy, idleWhole) : idleWhole
     // otto/mamoru#278: an open release (the home account wants savings back) is all this Safe does until it is sent.
     // Every pool of a frozen bucket, not only the guard's own, and the depegged one.
     const release = releaseOf(obs, policy, policyPools, new Set([...frozenPools, ...policy.buckets.filter((b) => frozen.has(b.id)).flatMap((b) => b.pools)]))
