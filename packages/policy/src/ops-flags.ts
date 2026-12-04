@@ -11,7 +11,7 @@ type OpsFlagDef = {
   /** Required, no default: honors an account/environment scope in the `accounts` column (true) or is global only (false). */
   scopable: boolean
   /** App flags carried on the session: the SessionView field set when the flag is on for the account. */
-  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu'
+  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers'
 }
 
 export const OPS_FLAGS = {
@@ -255,6 +255,19 @@ export const OPS_FLAGS = {
     label: 'Visitor: four tabs and the example account on request',
     description: 'Without an account: the four tabs, SIGN IN and OPEN ACCOUNT, and "See an example account" (10,000 USDC at Mamoru\'s real rates) behind a fixed notice, only when asked (otto/mamoru#520). Scope by environment: beta, prod or * (both).',
   },
+  /**
+   * otto/mamoru#202, default off, app only (the operator honours the request's `tier` whatever the flag says; it only
+   * narrows a plan, and the app Worker drops `tier` unless this flag covers the account on Base): Withdraw offers Max from
+   * savings (the Safe's USDC and its vaults, no unwind) and Max from everything (today's Max), sends the path with the
+   * prepare, and shows the withdrawal's steps in the notice area while it settles and in its History row after. Off:
+   * today's Withdraw screen. Scopable to accounts (key or Safe address).
+   */
+  withdraw_tiers: {
+    scopable: true,
+    sessionField: 'withdrawTiers',
+    label: 'Withdraw: Max from savings / Max from everything',
+    description: 'Withdraw shows two Max options (savings only, instant; everything, unwinds positions), and the withdrawal\'s steps in the notice area and in History (otto/mamoru#202). Same one signature. Scopable to accounts.',
+  },
 } as const satisfies Record<string, OpsFlagDef>
 
 export type OpsFlagName = keyof typeof OPS_FLAGS
@@ -272,7 +285,7 @@ export const SESSION_FLAG_FIELDS = Object.fromEntries(
     const d: OpsFlagDef = OPS_FLAGS[f]
     return d.sessionField ? [[f, d.sessionField]] : []
   }),
-) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu'>
+) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers'>
 
 /** Every flag off: the value of `readOpsFlags` / the engine settings `flags` with no rows. For defaults and tests. */
 export const allFlagsOff = (): Record<OpsFlagName, boolean> => Object.fromEntries(Object.keys(OPS_FLAGS).map((f) => [f, false])) as Record<OpsFlagName, boolean>

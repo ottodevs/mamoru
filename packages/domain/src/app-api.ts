@@ -43,6 +43,8 @@ export type SessionView = {
   stoppedInBand?: boolean
   /** otto/mamoru#545: the /ops flag settings_menu covers this account: the nav shows SETTINGS (Log out, Lock, Language, Theme, Version) in place of LOG OUT. Absent = off. */
   settingsMenu?: boolean
+  /** otto/mamoru#202: the /ops flag withdraw_tiers covers this account: Withdraw offers Max from savings and Max from everything, with progress. Absent = off. */
+  withdrawTiers?: boolean
   /**
    * otto/mamoru#485: an /ops operator's read-only view of this account, not the owner's session. The SPA shows the
    * owner's screens with a banner and every action disabled; the API refuses anything but reads. Absent = the owner.
@@ -356,7 +358,10 @@ export type OverCap = { code: 'DEPOSIT_OVER_CAP'; usdc: string; capUsdc: string;
 // asset: what the recipient receives. amountUsdc is always the USDC the Safe spends; for EURC/ETH/JPYC
 // the operator swaps it on Uniswap with the recipient as the swap output (ETH is unwrapped from WETH).
 export type WithdrawAsset = 'USDC' | 'EURC' | 'ETH' | 'JPYC'
-export type TransferRequest = { to: Hex0x; amountUsdc: string; asset?: WithdrawAsset }
+// `tier` (otto/mamoru#202, withdraw_tiers): 'savings' pays from the Safe's USDC and its vaults only and is refused with
+// 409 SAVINGS_SHORT rather than unwind a position; 'all' or absent is the plan as before (savings first, then positions).
+export type TransferRequest = { to: Hex0x; amountUsdc: string; asset?: WithdrawAsset; tier?: WithdrawTier }
+export type WithdrawTier = 'savings' | 'all'
 
 // otto/mamoru#155: a withdrawal (the reduce swap-back into USDC, or the payout swap for EURC/ETH/JPYC) that
 // would execute meaningfully below the fair price over the last 30 minutes. Never a refusal: prepare still
@@ -589,6 +594,13 @@ export type OpView = {
   savings?: true
   /** transfer (otto/mamoru#472): what the withdrawal took out of the Stable vaults first, per vault (USDC base units). */
   vaultOut?: { vault: string; amountUsdc: string }[]
+  /**
+   * transfer (otto/mamoru#202), only when the prepare named a tier: the path, each position it unwound (bps of that
+   * position's liquidity) and each token swapped back to USDC. All in the one transaction the owner signed.
+   */
+  tier?: WithdrawTier
+  unwind?: { pool: string; tokenId: string; bps: number }[]
+  swapBack?: { token: string; pool: string }[]
   /** What the receipt says this op paid in gas and collected in fees; `usdc` values once a snapshot priced them. */
   facts?: { at: string; gasWei: string; gasUsdc?: string; fees: { tokenId: string; pool: string; fee0: string; fee1: string; usdc?: string }[] }
 }

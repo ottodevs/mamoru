@@ -1,4 +1,4 @@
-import { overCap, PRODUCTION_BANNER, type AppConfig, type BridgeOutView, type EthereumSiblingView, type FundingView, type Hex0x, type OpView, type OwnerResponse, type OwnerTxToSign, type PriceDivergenceWarning, type SessionView, type SleeveView, type TransferPlan, type WithdrawAsset } from '@mamoru/domain'
+import { overCap, PRODUCTION_BANNER, type AppConfig, type BridgeOutView, type EthereumSiblingView, type FundingView, type Hex0x, type OpView, type OwnerResponse, type OwnerTxToSign, type PriceDivergenceWarning, type SessionView, type SleeveView, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
 import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-account.ts'
 import { poolsResponse } from './pools.ts'
@@ -6,6 +6,8 @@ import { rowanAfterMove } from './rowan-after.ts'
 import { rowanFlight, type FlightStage } from './transfer.ts'
 import { rowanFunding, rowanToday, dashboardV23, v23OlderOps, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
 import { fixtureStats, staleFixtureStats } from './stats.ts'
+import { usd } from '../lib/money.ts'
+import { savingsMax } from '../lib/withdraw-tiers.ts'
 
 // Dev (VITE_FIXTURES=1) and tests only. Never imported by the production build.
 export const fixtureConfig: AppConfig = {
@@ -196,12 +198,16 @@ const sleeveState = { sleeves: monadOn || signTwo ? [sleeveOf(FIXTURE_ACCOUNT_KE
 // beta line on prod, the account and environment in the top bar). With &fresh the sign-in card shows (no owner yet).
 const envHintParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('envhint') : null
 const envHint = envHintParam === 'prod' || envHintParam === 'beta' ? envHintParam : null
+// ?withdrawtiers (dev only, otto/mamoru#202): the withdraw_tiers flag on: Withdraw shows Max from savings and Max from
+// everything, and a signed withdrawal shows its steps in the notice area (12 s in flight), then one History row. Pair it
+// with &dashboard=v7 for a vault and a position, so the two figures differ.
+const withdrawTiers = param('withdrawtiers')
 // ?visitor (dev only, otto/mamoru#520): the visitor_example flag on; with &fresh, the visitor's four tabs (no account).
 const visitorOn = param('visitor')
 // &configdelay=<ms> (dev only, otto/mamoru#520): /api/config answers that late, to watch the session and config race.
 const configDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('configdelay') ?? 0) || 0 : 0
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
-const sessionNow = (): SessionView => ({ ...fixtureSession, ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
 const renewdue = param('renewdue')
@@ -357,6 +363,8 @@ const liveState = {
   owner: !fresh,
   kitSaved: param('kitsaved'),
   transferUsdc: 0n,
+  /** otto/mamoru#202: the last prepare's path and recipient, for the op the fixture submit records. */
+  transferBody: null as TransferRequest | null,
 }
 
 if (historyOn && !historyV2)
@@ -387,6 +395,61 @@ function fixtureTx(summary: string[]): OwnerTxToSign {
     expiresAt: new Date(Date.now() + 600_000).toISOString(),
     prepareId: `prep_fixture_${liveState.n}`,
   }
+}
+
+/**
+ * otto/mamoru#202: a withdrawal sent with a path records what the operator stores on its op (the vault exit, the pool
+ * unwound, the swap back) and stays in flight 12 s, so the notice area can be seen. Null without a path.
+ */
+function tieredTransfer(): OpView | null {
+  const body = liveState.transferBody
+  if (!body?.tier) return null
+  const f = liveState.funding
+  const amount = liveState.transferUsdc
+  const idle = BigInt(f.usdc)
+  const vault = f.positions.find((p) => p.vault)
+  const fromVault = vault && amount > idle ? (amount - idle < BigInt(vault.valueUsdc ?? '0') ? amount - idle : BigInt(vault.valueUsdc ?? '0')) : 0n
+  const lp = f.positions.find((p) => !p.vault)
+  const short = amount - idle - fromVault
+  const lpValue = lp ? BigInt(lp.valueUsdc ?? lp.amountUsdc) : 0n
+  const bps = lp && short > 0n && lpValue > 0n ? Math.min(10_000, Number((short * 10_000n) / lpValue) + 1) : 0
+  const volatile = lp?.amounts?.find((a) => a.token !== 'USDC')?.token
+  liveState.n += 1
+  const op: OpView = {
+    opId: `own-${liveState.n}-transfer`,
+    kind: 'transfer',
+    state: 'submitted',
+    updatedAt: new Date().toISOString(),
+    amountUsdc: amount.toString(),
+    to: body.to,
+    ...(body.asset && body.asset !== 'USDC' ? { asset: body.asset } : {}),
+    tier: body.tier,
+    ...(vault && fromVault > 0n ? { vaultOut: [{ vault: vault.pool, amountUsdc: fromVault.toString() }] } : {}),
+    ...(lp && bps > 0 ? { unwind: [{ pool: lp.pool, tokenId: lp.tokenId, bps }], ...(volatile ? { swapBack: [{ token: volatile, pool: lp.pool }] } : {}) } : {}),
+  }
+  liveState.ops.push(op)
+  setTimeout(() => {
+    op.txHash ??= `0x${String(liveState.n).padStart(64, 'b')}`
+  }, 2000)
+  setTimeout(() => {
+    if (op.state === 'confirmed') return
+    op.state = 'confirmed'
+    op.block = (liveState.funding.block += 3)
+    op.updatedAt = new Date().toISOString()
+    f.usdc = '0'
+    f.positions = f.positions.flatMap((p) => (p === vault ? (BigInt(p.valueUsdc ?? '0') - fromVault > 0n ? [{ ...p, valueUsdc: (BigInt(p.valueUsdc ?? '0') - fromVault).toString(), amountUsdc: (BigInt(p.valueUsdc ?? '0') - fromVault).toString() }] : []) : p === lp && bps >= 10_000 ? [] : [p]))
+  }, 12_000)
+  return op
+}
+
+// &wtop=flight|done (with ?withdrawtiers&dashboard=v7): a 70 USDC withdrawal on the everything path already signed (the
+// passkey cannot sign in a headless browser): in flight (it confirms 12 s in), or confirmed 20 minutes ago (History).
+const wtop = withdrawTiers && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('wtop') : null
+if (wtop === 'flight' || wtop === 'done') {
+  liveState.transferUsdc = 70_000_000n
+  liveState.transferBody = { to: '0x8ba1f109551bD432803012645Ac136ddd64DBA72', amountUsdc: '70000000', tier: 'all' }
+  const op = tieredTransfer()!
+  if (wtop === 'done') Object.assign(op, { state: 'confirmed', txHash: `0x${'b'.repeat(64)}`, updatedAt: new Date(Date.now() - 20 * 60_000).toISOString() })
 }
 
 function fixtureOp(kind: OpView['kind'], after: () => void): OpView {
@@ -600,8 +663,12 @@ export const fixtureClient: ApiClient = {
     }),
   transferPrepare: (_k, body) => {
     liveState.transferUsdc = BigInt(body.amountUsdc)
+    liveState.transferBody = body
+    // otto/mamoru#202: with a path, the savings figure decides (the operator's rule); a savings path never unwinds.
+    const savings = body.tier ? savingsMax(liveState.funding) : BigInt(liveState.funding.usdc)
+    if (body.tier === 'savings' && BigInt(body.amountUsdc) > savings) return Promise.reject(new ApiRequestError(409, { error: `savings can pay about ${usd(savings)} USDC right now, less than ${usd(body.amountUsdc)}; nothing is unwound on this path`, code: 'SAVINGS_SHORT' }))
     return delay({
-      reduce: BigInt(body.amountUsdc) > BigInt(liveState.funding.usdc) ? [{ tokenId: '4242', liquidityBps: 5000 }] : [],
+      reduce: body.tier !== 'savings' && BigInt(body.amountUsdc) > savings ? [{ tokenId: '4242', liquidityBps: 5000 }] : [],
       ...(body.asset && body.asset !== 'USDC' ? { receive: fixtureReceive(body.asset, BigInt(body.amountUsdc)) } : {}),
       ...(divergenceOn ? { divergence: fixtureDivergence(BigInt(body.amountUsdc)) } : {}),
       ownerTx: fixtureTx([
@@ -612,6 +679,7 @@ export const fixtureClient: ApiClient = {
   },
   transfer: () =>
     delay(
+      tieredTransfer() ??
       fixtureOp('transfer', () => {
         const f = liveState.funding
         const left = BigInt(f.usdc) - liveState.transferUsdc

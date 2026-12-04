@@ -6,6 +6,7 @@ import { historyOps, opLine, opTone } from './ops.ts'
 import { moveSteps, pair, stepLabels } from './plan.ts'
 import { chainLabel, pairLabel, poolTokens, vaultName, vaultProtocol } from './positions.ts'
 import { bucketOf } from './rates.ts'
+import { withdrawSteps } from './withdraw-tiers.ts'
 
 // otto/mamoru#472 (spec "Dashboard v2" §6): every history entry as `[bucket] verb + amount + pair/destination`, a detail
 // line, the USDC it moved and its transaction. The panel only lays these out; what each row says is decided here.
@@ -109,6 +110,12 @@ function opRow(op: OpView, all: readonly OpView[], chainName: string): HistoryRo
     // otto/mamoru#486: one line per operation; what the vault paid toward it goes on the line under it.
     const vault = (op.vaultOut ?? []).map((v) => `${op.state === 'confirmed' ? 'took' : 'taking'} ${usd(v.amountUsdc)} USDC out of ${vaultName(v.vault)}`)
     const detail = [fee, ...vault].filter(Boolean).join(' · ') || null
+    // otto/mamoru#202 (withdraw_tiers): a withdrawal that unwound positions is still one row (one transaction); its line
+    // says how many steps, and its sheet lists them, as a finished range move does.
+    if (op.state !== 'failed' && op.tier && (op.unwind?.length || op.swapBack?.length)) {
+      const steps = withdrawSteps(op).map((x, i, all) => `${i + 1} of ${all.length} · ${x.text}`)
+      return { ...row, text: opLine({ ...op, feeUsdc: undefined }), detail: `${steps.length} steps`, steps, usdc: amount(op.amountUsdc && (!op.asset || op.asset === 'USDC') ? op.amountUsdc : undefined, '-') }
+    }
     return { ...row, text: opLine({ ...op, feeUsdc: undefined }), detail: op.state === 'failed' ? null : detail, usdc: op.state === 'failed' ? null : amount(op.amountUsdc && (!op.asset || op.asset === 'USDC') ? op.amountUsdc : undefined, '-') }
   }
   if (op.kind === 'deposit') return { ...row, text: opLine(op), detail: chainName, usdc: amount(op.amountUsdc, '+') }
