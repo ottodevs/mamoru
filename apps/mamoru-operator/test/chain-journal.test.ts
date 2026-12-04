@@ -328,3 +328,53 @@ describe('clamps written with the rows', () => {
     j.close()
   })
 })
+
+describe('review round 1', () => {
+  test('a fill from block zero is written (its progress is block −1 before the first page)', () => {
+    const j = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
+    const c = chain(10n)
+    expect(j.commit({ cursor: { n: 10n, hash: c.hash(10n) }, selections: [{ key: 'z', sel: history(7), since: 5n, through: 10n, askFrom: 0n, archFrom: 0n, archTo: -1n, lastAsked: 1, active: true }] })).toBe(true)
+    expect(j.selection('z')).toMatchObject({ archFrom: 0n, archTo: -1n })
+    j.close()
+  })
+
+  test('the fill reads nothing above the newest block a keyed provider witnessed, whatever finalized says', async () => {
+    const c = chain(5_000n)
+    c.collect(200n, 7)
+    const db = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
+    const src = source(c)
+    let t = 1_000_000
+    const tail = new ChainTail({
+      chainId: 8453,
+      mode: 'on',
+      transport: src.t,
+      windowBlocks: 50n,
+      journal: { db, mode: 'on' },
+      // The keyed providers never confirm the tail's hash: nothing is settled.
+      keyed: { hash: async () => word('f', 1), safe: async () => c.head, finalized: async () => c.head - 10n },
+      now: () => t,
+    })
+    await tail.tick()
+    tail.learn(history(7), 100n)
+    for (let i = 0; i < 3; i++) {
+      c.head += 5n
+      t += 20_000
+      await tail.tick()
+    }
+    expect(src.archives.length).toBe(0)
+    db.close()
+  })
+
+  test('after a failed commit nothing more is staged', async () => {
+    const c = chain(1_000n)
+    const db = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
+    const { tail, clock } = tailOver(c, db)
+    await tail.tick()
+    tail.learn(history(7), 1_001n)
+    db.close()
+    for (let i = 0; i < 3; i++) c.collect(1_002n + BigInt(i), 7)
+    await run(c, tail, clock, 3)
+    expect(tail.stats().journal!.ok).toBe(false)
+    expect((tail as any).pending.logs.length).toBe(0)
+  })
+})

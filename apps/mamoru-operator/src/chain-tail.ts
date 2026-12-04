@@ -851,6 +851,8 @@ export class ChainTail {
   private journalOk = true
   /** The newest block the keyed providers called finalized, as last read (the archive fill reads nothing above it). */
   private finalized: bigint | null = null
+  /** The newest block a keyed provider witnessed with the tail's hash (the tail's chain is canonical up to it). */
+  private witnessedMax: bigint | null = null
   private readonly jst = { archive: { reads: 0, logs: 0, filled: 0, inconsistent: 0 }, served: { requests: 0, logs: 0 }, compare: { match: 0, mismatch: 0 } }
   private readonly st = {
     ticks: 0,
@@ -1209,7 +1211,7 @@ export class ChainTail {
     const room = t.room?.()
     if (room !== undefined && room < 2) return
     const fin = this.o.keyed.finalized ? await this.o.keyed.finalized().catch(() => null) : null
-    if (fin !== null && (this.finalized === null || fin > this.finalized)) this.finalized = fin
+    if (fin !== null) this.settle(fin)
     const final = this.finalized
     if (final === null) return
     const from = pending.reduce((m, l) => (l.archTo! + 1n < m ? l.archTo! + 1n : m), pending[0]!.archTo! + 1n)
@@ -1234,6 +1236,8 @@ export class ChainTail {
     this.keep(read.filter((lg) => this.start !== null && BigInt(lg.blockNumber) >= this.start), new Map(), sels)
     for (const lg of read) if (this.start === null || BigInt(lg.blockNumber) < this.start) this.pending.logs.push(lg)
     this.jst.archive.logs += read.length
+    // The logs and the fill's progress go in before any selection is called covered by them (no await in between).
+    this.flush()
     for (const l of pending) {
       const end = r.to < l.since! - 1n ? r.to : l.since! - 1n
       if (end > l.archTo!) l.archTo = end
@@ -1243,6 +1247,19 @@ export class ChainTail {
         this.jst.archive.filled++
       }
     }
+    this.flush()
+  }
+
+  /**
+   * otto/mamoru#547: the settled block: the keyed providers' finalized block, but never above the newest block a keyed
+   * provider witnessed with the tail's own hash. Below it the tail's source and the keyed providers are on one chain
+   * (the tail reads parent-linked headers up to it), so an archive read of it is of that chain.
+   */
+  private settle(fin: bigint): void {
+    const w = this.witnessedMax
+    if (w === null) return
+    const s = fin < w ? fin : w
+    if (this.finalized === null || s > this.finalized) this.finalized = s
   }
 
   private active(): Learned[] {
@@ -1310,6 +1327,7 @@ export class ChainTail {
         this.st.backfills++
       }
     }
+    this.flush()
   }
 
   /** The first tick that reads a selection: covered from there, or backfilled first when it was asked for earlier blocks the window holds. */
@@ -1394,11 +1412,14 @@ export class ChainTail {
     this.cursor = { n: to, hash: last.hash }
     this.evict()
     this.progressed()
+    // Written before any await: a block the eviction just took from memory is in the journal when a request asks.
+    this.flush()
   }
 
   /** Keeps the logs some selection asks for, and the headers read, by block. */
   private keep(logs: readonly RpcLog[], headers: Map<bigint, Header>, sels: readonly Selection[]): void {
-    const j = !!this.journal
+    // Nothing is staged for a journal that failed a commit (it is written no more until a restart).
+    const j = !!this.journal && this.journalOk
     for (const [n, h] of headers) {
       const k = this.blocks.get(n)
       if (!k) this.blocks.set(n, { hash: h.hash, logs: [], anchor: true })
@@ -1466,6 +1487,7 @@ export class ChainTail {
         }
         this.cursor = { n: m, hash: h.hash }
         this.dropPending(m)
+        this.flush()
         this.emit({ reorg: true })
         const depth = Number(c.n - m)
         if (depth > this.st.reorgDepthMax) this.st.reorgDepthMax = depth
@@ -1480,7 +1502,12 @@ export class ChainTail {
 
   /** otto/mamoru#547: a rollback to `m`: the journal drops what is above it, and nothing read above it is written. */
   private dropPending(m: bigint): void {
-    if (!this.journal) return
+    if (this.witnessedMax !== null && this.witnessedMax > m) {
+      let w: bigint | null = null
+      for (const n of this.witnessed) if (n <= m && (w === null || n > w)) w = n
+      this.witnessedMax = w
+    }
+    if (!this.journal || !this.journalOk) return
     this.pending.dropAbove = this.pending.dropAbove === null || m < this.pending.dropAbove ? m : this.pending.dropAbove
     for (const n of [...this.pending.blocks.keys()]) if (n > m) this.pending.blocks.delete(n)
     this.pending.logs = this.pending.logs.filter((l) => BigInt(l.blockNumber) <= m)
@@ -1525,6 +1552,7 @@ export class ChainTail {
     this.flushDropOnly(cap)
     this.blocks.clear()
     this.witnessed.clear()
+    this.witnessedMax = null
     this.logsKept = 0
     this.cursor = null
     this.start = null
@@ -1578,6 +1606,7 @@ export class ChainTail {
         return
       }
       this.witnessed.add(n)
+      if (this.witnessedMax === null || n > this.witnessedMax) this.witnessedMax = n
       this.witnessedOnce = true
       this.witnessOkAt = now
       this.st.witness.ok++
