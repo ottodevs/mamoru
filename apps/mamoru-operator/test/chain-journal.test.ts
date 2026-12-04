@@ -314,3 +314,17 @@ describe('coverage across a fork', () => {
     j.close()
   })
 })
+
+describe('clamps written with the rows', () => {
+  test('a retired row written in the commit of a rollback is clamped too', () => {
+    const j = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
+    const c = chain(200n)
+    j.commit({
+      cursor: { n: 150n, hash: c.hash(150n) },
+      dropAbove: 150n,
+      selections: [{ key: 'r', sel: history(7), since: 50n, through: 200n, askFrom: 10n, archFrom: null, archTo: null, lastAsked: 1, active: false }],
+    })
+    expect(j.selection('r')).toMatchObject({ since: 50n, through: 150n })
+    j.close()
+  })
+})
