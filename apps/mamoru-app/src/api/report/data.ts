@@ -27,7 +27,7 @@ const NATIVE: Record<number, string> = { 8453: 'ETH', 143: 'MON' }
 export type ReportMove = { at: string; kind: 'in' | 'out'; cents: Cents; chain: string; tx: string | null }
 export type ReportPlace = { label: string; chain: string; cents: Cents; pct: number; kind: 'pool' | 'vault' | 'idle'; savingsCents?: Cents }
 export type ReportInRange = { label: string; chain: string; pct: number; outHours: number; backInRange: number; missedCents: Cents | null }
-/** Why time in range has no rows: nothing open, or the samples of the range are not kept any more (31 days) or are too few. */
+/** 'none': no pool held in the range; 'measured': rows below; 'not-measured': a pool was held but its samples are gone. */
 export type InRangeState = 'measured' | 'none' | 'not-measured'
 
 export type ReportData = {
@@ -58,6 +58,8 @@ export type ReportData = {
   engine: { collects: number; reRanges: number; bridges: number; bridgedCents: Cents; gas: { token: string; amount: number }[] }
   inRange: ReportInRange[]
   inRangeState: InRangeState
+  /** Chains that held a pool in the range whose samples are not kept any more (31 days) or are too few. */
+  inRangeNotMeasured: string[]
   market: { token: string; points: { day: string; usd: number }[] }[]
 }
 
@@ -194,10 +196,11 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
     if (r) snaps.set(s.chain_id, r)
   }
   const baseKeyP = sleeves.find((s) => s.chain_id === 8453)?.account_key
-  const bridgesP = baseKeyP && snaps.has(143) ? await orEmpty(db.prepare("SELECT direction, amount_usdc, state, burn_block, minted_block FROM yield_ledger_bridges WHERE account_key = ? AND state IN ('sending', 'requested', 'burned', 'minted')").bind(baseKeyP).all<{ direction: string; amount_usdc: number; state: string; burn_block: number | null; minted_block: number | null }>()) : []
+  const bridgesP = baseKeyP && sleeves.some((s) => s.chain_id === 143) ? await orEmpty(db.prepare("SELECT direction, amount_usdc, state, burn_block, minted_block FROM yield_ledger_bridges WHERE account_key = ? AND state IN ('sending', 'requested', 'burned', 'minted')").bind(baseKeyP).all<{ direction: string; amount_usdc: number; state: string; burn_block: number | null; minted_block: number | null }>()) : []
   const closeOf = (id: number) => (snaps.has(id) ? { total: snaps.get(id)!.total_usdc, fees: snaps.get(id)!.fees_usdc, block: snaps.get(id)!.block } : undefined)
   const moved = bridgeMoves(bridgesP, closeOf(8453), closeOf(143))
-  if (moved.unplaced) notCounted.add('placement')
+  // A transfer on its way while one side has no read yet is in neither split: say so rather than leave it out silently.
+  if (moved.unplaced || ((!snaps.has(8453) || !snaps.has(143)) && bridgesP.some((b) => b.state !== 'minted'))) notCounted.add('placement')
   const placement: ReportPlace[] = []
   for (const s of sleeves) {
     const r = snaps.get(s.chain_id)
@@ -273,11 +276,17 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
   let inRangeState: InRangeState = 'none'
   const earnedIn = new Map<string, number>()
   const clipEnd = Math.min(endS, Math.floor(now.getTime() / 1000))
+  const inRangeNotMeasured: string[] = []
   for (const s of sleeves) {
+    // Coverage is judged over the days this chain held a pool (its closes with LP value), so an account or a sleeve that
+    // started or ended inside the range is measured over its own days; another chain's gap never hides these rows.
+    const held = await orEmpty(db.prepare('SELECT day FROM account_daily WHERE chain_id = ? AND account_key = ? AND day >= ? AND day <= ? AND lp_close_usdc > 0 ORDER BY day').bind(s.chain_id, s.account_key, from, to).all<{ day: string }>())
+    if (!held.length) continue
+    const a = Math.max(startS, dayStart(held[0]!.day))
+    const z = Math.min(clipEnd, dayEnd(held[held.length - 1]!.day))
     const iv = await sampledIntervals(db, s.chain_id, s.account_key, startS, clipEnd)
-    const heldPool = byKey.size && [...byKey.keys()].some((k) => k.startsWith(`${s.chain_id}:pool:`))
-    if (coverage(iv, startS, clipEnd) < COVERAGE_MIN) {
-      if (heldPool || iv.length) inRangeState = 'not-measured'
+    if (z <= a || coverage(iv, a, z) < COVERAGE_MIN) {
+      inRangeNotMeasured.push(CHAIN_NAME[s.chain_id] ?? String(s.chain_id))
       continue
     }
     let rowsS: Awaited<ReturnType<typeof rowsOf>> = []
@@ -320,8 +329,7 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
     }
   }
   inRangeRows.sort((a, b) => a.pct - b.pct)
-  if (inRangeRows.length && inRangeState !== 'not-measured') inRangeState = 'measured'
-  if (inRangeState === 'not-measured') inRangeRows.length = 0
+  inRangeState = inRangeRows.length ? 'measured' : inRangeNotMeasured.length ? 'not-measured' : 'none'
 
   // Market: each volatile token's close by day, read off the account's own positions (their entry amounts revalued at the
   // close: hold_value_usd), where it held one; days without a position in that token have no point.
@@ -381,6 +389,7 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
     engine: { collects, reRanges, bridges: bridgeRows.length, bridgedCents: rawToCents(bridgeRows.reduce((n, b) => n + b.amount_usdc, 0)), gas },
     inRange: inRangeRows,
     inRangeState,
+    inRangeNotMeasured,
     market: marketOut,
   }
 }
