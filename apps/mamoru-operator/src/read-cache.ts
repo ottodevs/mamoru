@@ -24,6 +24,8 @@
 // see state from before it, and a nonce that a reorg undoes is read again as before. A receipt found drops them too.
 // Nonces, gas prices, estimates, simulations and `pending` reads are never kept.
 
+import { BASE_CHAIN_ID, chainOf, isChainId, MONAD_CHAIN } from '@mamoru/domain'
+
 /**
  * otto/mamoru#499: a block header by number (no transactions) under the finalized block is kept for as long as it stays in
  * the cache, not FINAL_KEEP_MS: its hash is the chain's for good, and the engine's cursors and the deposit and history
@@ -61,9 +63,22 @@ export const READ_CACHE_MAX = 5_000
 /**
  * Blocks under the finalized head a read must be to be kept: a load-balanced provider's node can trail the one that
  * reported finality, and answer a block it does not have yet with "0x" or zero. Larger than any node spread seen
- * (a few blocks on Base, a few dozen on Monad's 0.4 s blocks).
+ * (a few blocks on Base, a few dozen on Monad). The margin of a chain without a time below (Ethereum, a lab fork).
  */
 export const FINAL_MARGIN = 64n
+/**
+ * otto/mamoru#529: the margin is node spread, which is time, not blocks. Base: 128 s, what 64 blocks were at 2 s
+ * (640 blocks at 200 ms since Denim). Monad: 64 of its 300 ms blocks, as before.
+ */
+export const FINAL_MARGIN_MS: Readonly<Record<number, number>> = { [BASE_CHAIN_ID]: 128_000, [MONAD_CHAIN.chainId]: 19_200 }
+
+/** otto/mamoru#529: FINAL_MARGIN_MS of `chainId` in its blocks (rounded up); FINAL_MARGIN for any other chain or none. */
+export function finalMarginBlocks(chainId?: number): bigint {
+  const ms = chainId === undefined ? undefined : FINAL_MARGIN_MS[chainId]
+  if (ms === undefined || !isChainId(chainId!)) return FINAL_MARGIN
+  const block = BigInt(chainOf(chainId!).blockTimeMs)
+  return (BigInt(ms) + block - 1n) / block
+}
 /** How long a kept answer is served. */
 export const FINAL_KEEP_MS = 10 * 60_000
 /** How long a `latest` state read is served again: 5 Base blocks, 3 Monad blocks. */
@@ -147,6 +162,8 @@ export class ReadCache {
     private readonly latestMs = LATEST_KEEP_MS,
     /** The clock every keep, quiet and refresh time is read on (otto/mamoru#526: tests pass a fake one). */
     private readonly now: () => number = Date.now,
+    /** otto/mamoru#529: blocks under the finalized head a kept read must be (finalMarginBlocks of the proxy's chain). */
+    private readonly finalMargin: bigint = FINAL_MARGIN,
   ) {}
 
   /** No latest read is shared or kept before this time (a send went out). */
@@ -278,7 +295,7 @@ export class ReadCache {
   private cacheable(msg: Req): string | null {
     if (this.final === null) return null
     const n = pinnedBlock(msg)
-    return n !== null && n + FINAL_MARGIN <= this.final ? keyOf(msg) : null
+    return n !== null && n + this.finalMargin <= this.final ? keyOf(msg) : null
   }
 
   private keep(k: string, r: unknown): void {
