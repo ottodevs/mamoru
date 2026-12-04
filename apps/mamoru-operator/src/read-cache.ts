@@ -145,6 +145,8 @@ export class ReadCache {
     private readonly refreshMs = FINAL_REFRESH_MS,
     private readonly keepMs = FINAL_KEEP_MS,
     private readonly latestMs = LATEST_KEEP_MS,
+    /** The clock every keep, quiet and refresh time is read on (otto/mamoru#526: tests pass a fake one). */
+    private readonly now: () => number = Date.now,
   ) {}
 
   /** No latest read is shared or kept before this time (a send went out). */
@@ -158,7 +160,7 @@ export class ReadCache {
     this.epoch++
     this.latest.clear()
     this.latestInflight.clear()
-    if (quietMs > 0) this.quietUntil = Math.max(this.quietUntil, Date.now() + quietMs)
+    if (quietMs > 0) this.quietUntil = Math.max(this.quietUntil, this.now() + quietMs)
   }
 
   /** The provider's tip as the proxy last read it. */
@@ -180,11 +182,11 @@ export class ReadCache {
   /** A kept answer for this request, or undefined. */
   hit(msg: Req): unknown {
     if (latestRead(msg)) {
-      if (Date.now() < this.quietUntil) return undefined
+      if (this.now() < this.quietUntil) return undefined
       const k = keyOf(msg)
       const v = this.latest.get(k)
       if (v === undefined) return undefined
-      if (Date.now() - v.at >= this.latestMs) {
+      if (this.now() - v.at >= this.latestMs) {
         this.latest.delete(k)
         return undefined
       }
@@ -195,7 +197,7 @@ export class ReadCache {
     if (k === null) return undefined
     const v = this.kept.get(k)
     if (v === undefined) return undefined
-    if (!forever(msg) && Date.now() - v.at >= this.keepMs) {
+    if (!forever(msg) && this.now() - v.at >= this.keepMs) {
       this.kept.delete(k)
       return undefined
     }
@@ -235,7 +237,7 @@ export class ReadCache {
   }
 
   private async runLatest(msg: Req, ask: () => Promise<any>): Promise<any> {
-    if (Date.now() < this.quietUntil) return ask()
+    if (this.now() < this.quietUntil) return ask()
     const k = keyOf(msg)
     const pending = this.latestInflight.get(k)
     if (pending) {
@@ -243,7 +245,7 @@ export class ReadCache {
       return pending
     }
     const epoch = this.epoch
-    const at = Date.now()
+    const at = this.now()
     const before = this.lastAsked.get(k)
     if (before !== undefined && at - before < REPEAT_WINDOW_MS) this.stats.latestRepeats++
     this.lastAsked.delete(k)
@@ -255,7 +257,7 @@ export class ReadCache {
     this.latestInflight.set(k, p)
     const r = await p
     // Kept from when it was sent, and only if nothing changed meanwhile.
-    if (epoch === this.epoch && Date.now() >= this.quietUntil && r && !r.error && !emptyLooking(r.result)) {
+    if (epoch === this.epoch && this.now() >= this.quietUntil && r && !r.error && !emptyLooking(r.result)) {
       this.latest.delete(k)
       this.latest.set(k, { r, at })
       while (this.latest.size > this.max) this.latest.delete(this.latest.keys().next().value as string)
@@ -281,7 +283,7 @@ export class ReadCache {
 
   private keep(k: string, r: unknown): void {
     this.kept.delete(k)
-    this.kept.set(k, { r, at: Date.now() })
+    this.kept.set(k, { r, at: this.now() })
     while (this.kept.size > this.max) this.kept.delete(this.kept.keys().next().value as string)
   }
 
@@ -293,7 +295,7 @@ export class ReadCache {
     const n = pinnedBlock(msg)
     if (n === null || (this.final !== null && n <= this.final)) return
     if (this.final !== null && this.head !== null && this.headAtFinal !== null && n > this.final + (this.head - this.headAtFinal)) return
-    const now = Date.now()
+    const now = this.now()
     if (now - this.finalAskedAt < this.refreshMs) return
     this.finalAskedAt = now
     void this.askFinalized()
