@@ -3548,7 +3548,8 @@ export class Operator {
       // otto/mamoru#521: the age of this very read (taken when it was made, kept with it), never the state of a deposit
       // scan or of the budget brake: a zero is current only from a full Safe read inside the window. readSafeCached keeps
       // an empty-looking read no longer than that window, so an empty account is answered current without stretching it.
-      stale: Date.now() - readAt > (this.tailKeeps(safe, r) ? FUNDING_TAIL_MS : FUNDING_FRESH_MS),
+      // An empty-looking read gets no tail extension: the tail may miss a transfer just after its last observation.
+      stale: Date.now() - readAt > (!looksEmpty(r, this.cfg.registry) && this.tailKeeps(safe, r) ? FUNDING_TAIL_MS : FUNDING_FRESH_MS),
       gasSymbol: 'ETH',
       reserveTarget: this.policyOf(acc).gasReserveWei.toString(),
       ...(waiting ? { why: { code: waiting.code, ...(engine?.reviewedAt ? { since: engine.reviewedAt } : {}) } } : {}),
@@ -3685,8 +3686,9 @@ export class Operator {
     // longer, and is then reported stale (the app fails closed), never current.
     const keep = (v: SafeRead): number => {
       if (fresh) return maxAge
-      if (watch && this.tailKeeps(safe, v)) return FUNDING_TAIL_MS
-      return looksEmpty(v, this.cfg.registry) && !(this.cfg.rpcBudget?.over(Date.now()) ?? false) ? FUNDING_FRESH_MS : maxAge
+      // Empty-looking: the 15 s cap holds on the tail path too (fail-safe; only the brake may keep it longer, as stale).
+      if (looksEmpty(v, this.cfg.registry)) return (this.cfg.rpcBudget?.over(Date.now()) ?? false) ? maxAge : FUNDING_FRESH_MS
+      return watch && this.tailKeeps(safe, v) ? FUNDING_TAIL_MS : maxAge
     }
     const r = await this.fundingCache.get(fundingCacheKey(acc.accountKey, safe), keep, () => this.readOf(acc, safe, true))
     watch?.watch(acc.accountKey, safe, r.block)
