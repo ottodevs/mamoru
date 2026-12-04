@@ -1443,6 +1443,8 @@ export class Operator {
       ? new ReviewGate({
           slot0: new SharedSlot0((pools) => this.readTicks(pools), Math.max(1_000, Math.floor(cfg.reviewMs / 2))),
           watched: (safe, block, deployed, at) => tailWatch.covers(safe, { block, deployed, at }),
+          // otto/mamoru#541 lets go of a Safe not asked for in WATCHED_SAFE_IDLE_MS: a light period asks for it again.
+          onLight: (key, v) => tailWatch.watch(key, v.safe, v.block),
         })
       : null
     const saved = cfg.guardReadsState

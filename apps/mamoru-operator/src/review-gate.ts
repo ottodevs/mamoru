@@ -97,6 +97,8 @@ export type ReviewGateOptions = {
   slot0: SharedSlot0
   /** Whether the chain tail watches `safe` from `block` on, for a review that started at `at` (FundingTailWatch.covers). */
   watched: (safe: string, block: bigint, deployed: boolean, at: number) => boolean
+  /** A period that ended light (the operator keeps the tail's watch of the Safe asked, so it is not let go as idle). */
+  onLight?: (accountKey: string, view: FullView) => void
   now?: () => number
   maxMs?: number
   bandTicks?: number
@@ -137,7 +139,11 @@ export class ReviewGate {
     if (a.full) {
       this.st.full++
       this.st.byReason[a.reason] = (this.st.byReason[a.reason] ?? 0) + 1
-    } else this.st.light++
+    } else {
+      this.st.light++
+      const v = this.views.get(accountKey)
+      if (v) this.o.onLight?.(accountKey, v)
+    }
     return a
   }
 
