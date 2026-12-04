@@ -11,12 +11,13 @@ import { estimateFees, harvestOf, harvestSaleOf, principalObs } from './harvest/
 import { bucketObs, savingsSweepOf } from './savings/index.ts'
 import { weightTargets } from './rebalance/weights.ts'
 import { releaseOf } from './release/index.ts'
-import { chainExitStep } from './guard/chain-exit.ts'
+import { CHAIN_EXIT_IMPACT_BPS, chainExitStep } from './guard/chain-exit.ts'
+import { depthOf } from './depth/index.ts'
 import { anyKey, convertKey, idleConvertOf, isManaged, mergeOf, ratioConvertOf, reduceOf, rerangeOf } from './rerange/index.ts'
-import type { Decision, GateStep, GuardNote, Observation, Proposal, RerangeProposal, ShadowNote, ShadowRisk, VaultRedeemProposal } from './types.ts'
+import type { Decision, EnterSwapProposal, GateStep, GuardNote, Observation, Proposal, RerangeProposal, ShadowNote, ShadowRisk, VaultRedeemProposal } from './types.ts'
 import { capRoomOf, withinCap } from './cap.ts'
 import { fitOpRoom } from './op-room.ts'
-import { opCostInSavings } from './value.ts'
+import { inSavings, opCostInSavings } from './value.ts'
 import { poolStatsShadowRisk } from './shadow-pool-stats.ts'
 import { poolDepthShadowRisk } from './shadow-pool-depth.ts'
 
@@ -60,6 +61,25 @@ export function canonicalJson(value: unknown): string {
     if (v && typeof v === 'object' && !Array.isArray(v)) return Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]]))
     return v
   })
+}
+
+/**
+ * otto/mamoru#552: `sale` cut to what its pool takes now at the depth sizing's impact, or the chain exit's 30 bps where
+ * the settings carry no depth sizing (`depthOf` sellRoom, as `chainExitStep`): the token of a whole bucket is never
+ * offered in one swap, which the engine's impact gate would refuse review after review. `held`: the pool's TWAP
+ * liquidity was not read, or the slice it takes is not worth its gas; the sale waits and says so
+ * (DECIDE_WAIT_DEPTH on its bucket), it is never sold blind.
+ */
+function exposureSlice(obs: Observation, policy: PolicyVersion, sale: EnterSwapProposal | null): { sale: EnterSwapProposal | null; held: string | null } {
+  if (!sale || sale.tokenOut !== policy.savingsAsset) return { sale, held: null }
+  const pool = obs.pools.find((x) => x.name === sale.pool)
+  if (!pool) return { sale, held: null }
+  const impact = policy.depth?.maxImpactBpsByPool?.[pool.name] ?? policy.depth?.maxImpactBps ?? CHAIN_EXIT_IMPACT_BPS
+  const room = depthOf(obs, { ...policy, depth: { maxImpactBps: impact, maxShareBps: 10_000 } }, pool, policy.range.widthTicksByPool?.[pool.name] ?? policy.range.widthTicks)?.sellRoom ?? 0n
+  if (sale.amountIn <= room) return { sale, held: null }
+  const floor = opCostInSavings(obs, policy.savingsAsset) * BigInt(policy.harvest.costFactorBps)
+  if (inSavings(pool, sale.tokenIn, room, policy.savingsAsset) * 10_000n <= floor) return { sale: null, held: pool.name }
+  return { sale: { ...sale, amountIn: room }, held: null }
 }
 
 function hashOf(value: unknown): Hex {
@@ -111,6 +131,16 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     if (out <= 0) continue
     labGuards.push({ bucket: b.id, code: 'RISK_STAGED_EXIT', value: out })
     stagedDrift[b.id] = STAGED_DRIFT_BPS
+  }
+  // otto/mamoru#552: a pool bucket the exposure leaves with no weight is emptied whatever its size (the usual 5-point
+  // band would leave a 25 % bucket's last fifth where it is, re-ranged by nobody). That is every pool bucket at 0, and
+  // also one a share of a few basis points rounds down to nothing. Any other share moves a bucket only past the usual
+  // band, as a change of weights always has. Only where the weights were scaled: a policy `weightTargets` leaves alone
+  // is left alone here.
+  const emptied = new Set<string>()
+  if (targets && given.volatileExposureBps !== undefined) for (const b of given.buckets) {
+    // By the exposure alone: a bucket another rule of the Lab brings to 0 (a CPPI floor, a staged exit) keeps that rule's band.
+    if (b.id !== 'stables' && b.pools[0] && b.preference > 0 && Number.isInteger(given.volatileExposureBps) && given.volatileExposureBps >= 0 && Math.floor((b.preference * given.volatileExposureBps) / 10_000) === 0) emptied.add(b.id)
   }
 
   // Plan §9, step 10 and FR-DEC-009: annotations for every position, harvest only for managed ones.
@@ -262,7 +292,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   } else {
     // Lab (#101 round 3): the depeg exit goes before anything else.
     const exit = depegged ? depegExitOf(obs, policy, depegged) : null
-    const lab = depegged || policy.stagedExit ? { ...(depegged ? { skip: new Set([depegged.name]) } : {}), driftBps: stagedDrift } : undefined
+    const lab = depegged || policy.stagedExit || emptied.size > 0 ? { ...(depegged ? { skip: new Set([depegged.name]) } : {}), driftBps: stagedDrift, ...(emptied.size > 0 ? { emptied } : {}) } : undefined
     // otto/mamoru#220: a second position in a pool is folded into the other before fees or weights are looked at.
     // Never in a pool the guards hold still: depegged, frozen by a fall, or under a staged exit.
     const still = new Set([...(depegged ? [depegged.name] : []), ...policy.buckets.filter((b) => frozen.has(b.id) || stagedDrift[b.id] !== undefined).flatMap((b) => b.pools)])
@@ -292,7 +322,27 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     if (reduce?.proposal?.kind === 'vault_redeem' && policy.allocation === 'target-weights' && redeemReturns(reduce.proposal)) reduce = { code: null, proposal: null }
     // otto/mamoru#210: a vault that cannot pay out its excess yet says so on its bucket.
     if (reduce?.code === 'DECIDE_WAIT_VAULT_LIQUIDITY') buckets.push({ bucket: 'stables', code: reduce.code })
-    const idle = exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, keep)
+    const idleAt = (kept?: ReadonlySet<string>) => (exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, kept))
+    // otto/mamoru#552: under an exposure setting the token of a cut bucket is sold in slices the pool takes at the depth
+    // sizing's impact, as the chain exit sells: a whole bucket never goes in one swap. A pool that cannot take its slice
+    // now says so on its bucket and is stepped over, so the other bucket's token is not left waiting behind it.
+    let idle = idleAt(keep)
+    if (targets && given.volatileExposureBps !== undefined) {
+      const waits = new Set<string>(keep)
+      let sale: EnterSwapProposal | null = null
+      for (let tries = 0; idle && tries <= obs.pools.length; tries++) {
+        const sliced = exposureSlice(obs, policy, idle)
+        if (!sliced.held) {
+          sale = sliced.sale
+          break
+        }
+        for (const b of policy.buckets) if (b.pools.includes(sliced.held as never)) buckets.push({ bucket: b.id, code: 'DECIDE_WAIT_DEPTH' })
+        waits.add(sliced.held)
+        idle = idleAt(waits)
+      }
+      // Only a sale that went through the slice leaves this block: running out of tries sells nothing.
+      idle = sale
+    }
     // otto/mamoru#278: an open release (the home account wants savings back) is all this Safe does until it is sent.
     // Every pool of a frozen bucket, not only the guard's own, and the depegged one.
     const release = releaseOf(obs, policy, policyPools, new Set([...frozenPools, ...policy.buckets.filter((b) => frozen.has(b.id)).flatMap((b) => b.pools)]))

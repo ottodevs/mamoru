@@ -248,7 +248,7 @@ export function bucketValues(obs: Observation, policy: PolicyVersion, policyPool
  * Safe. The freed savings flow to the under-weight buckets through the
  * normal entries. Below the op cost times the harvest factor it holds.
  */
-export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: ReadonlySet<string>, lab?: { skip?: ReadonlySet<string>; driftBps?: Partial<Record<string, number>> }): { code: ReasonCode | null; proposal: ReduceProposal | VaultRedeemProposal | null } {
+export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: ReadonlySet<string>, lab?: { skip?: ReadonlySet<string>; driftBps?: Partial<Record<string, number>>; emptied?: ReadonlySet<string> }): { code: ReasonCode | null; proposal: ReduceProposal | VaultRedeemProposal | null } {
   if (!hasManageAny(policy)) return { code: null, proposal: null }
   // otto/mamoru#352: a vault of the policy that could not be read leaves the bucket weights unknown: nothing is reduced
   // on them. An unread vault no bucket names is outside the weights (it holds only cap room, capRoomOf).
@@ -285,10 +285,15 @@ export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: R
     const def = policy.buckets.find((x) => x.id === b.bucket)
     const optIn = def?.preference === 0 && def.exitOptIn === true
     if (optIn && obs.exitOptIn !== true) continue
-    const leaving = optIn
+    // otto/mamoru#552: a bucket the exposure setting empties (`lab.emptied`) leaves the same way: whatever its size, and
+    // its dust never holds the other buckets back.
+    const leaving = optIn || lab?.emptied?.has(b.bucket) === true
     if (!b.pool || (leaving ? b.value === 0n : b.value * 10_000n <= b.target * 10_000n + total * drift)) continue
     const pool = obs.pools.find((x) => x.name === b.pool)
-    const p = obs.positions.find((x) => x.pool === b.pool && x.liquidity > 0n && isManaged(x, policy, policyPools))
+    const inPool = obs.positions.filter((x) => x.pool === b.pool && x.liquidity > 0n && isManaged(x, policy, policyPools))
+    // A bucket being left takes its largest position out first: dust in front of it would otherwise be all this ever
+    // looked at, and the bucket would never empty (two positions in a pool are not merged once its weight is 0).
+    const p = leaving && pool ? inPool.reduce<PositionObs | undefined>((best, x) => (!best || positionValue(x, pool, policy.savingsAsset) > positionValue(best, pool, policy.savingsAsset) ? x : best), undefined) : inPool[0]
     if (!pool || !p) continue
     const excess = b.value - b.target
     if (excess * 10_000n <= opCostInSavings(obs, policy.savingsAsset) * BigInt(policy.harvest.costFactorBps)) {
