@@ -40,6 +40,11 @@ export type RemoteSafeInput = {
   validUntil: number
   /** The cap the sessions are sized at, raw USDC: the most the Base approval lets cross (its bridge total). */
   capUsdc: bigint
+  /**
+   * otto/mamoru#508: the home's recovery guardian (#512), set in this Safe's setup like the home's (enableModule through
+   * SafeModuleSetup, then addGuardianWithThreshold(guardian, 1)). The address commits to it. Absent: none.
+   */
+  guardian?: Address
 }
 
 export type RemoteSafe = {
@@ -83,7 +88,7 @@ export function remoteSafe(input: RemoteSafeInput): RemoteSafe {
   })
   const policiesFor = v4PoliciesFor(draft, d, REMOTE_FIRST_GENERATION, v4BudgetCaps(policy, input.capUsdc), {}, registry, { atSetup: true })
   const sessions = draft.map((g, i) => toSmartSession(g, policiesFor(g, i), registry))
-  const setup = accountSetup(input.owners, input.saltNonce, input.webauthn, registry, sessions)
+  const setup = accountSetup(input.owners, input.saltNonce, input.webauthn, registry, sessions, input.guardian)
   const at = counterfactualAddress(setup, registry)
   return { chainId: registry.chainId, address: at, setup, keys, grants: draft.map((g) => ({ ...g, account: at })), sessions, permissionIds: sessions.map(permissionIdOf) }
 }
@@ -141,6 +146,8 @@ export function remotePolicyFor(spec: Pick<RemoteSpec, 'chainId' | 'policyId'>, 
 /** `remoteSafe`'s input from an account context (the Base account's keys) and a remote spec. */
 export function remoteInput(ctx: Pick<AccountContext, 'owners' | 'saltNonce' | 'passkey'> & Pick<Partial<AccountContext>, 'guardian'>, spec: RemoteSpec, registry: Registry = monadRegistry): RemoteSafeInput {
   // otto/mamoru#512: a home with a recovery guardian would get a remote Safe without it (no recovery method there).
+  // otto/mamoru#508: `remoteSafe` can now set it in the remote's setup (`RemoteSafeInput.guardian`); this stays refused
+  // until the operators carry the guardian in the remote's context (the Monad side derives the address from it too).
   if (ctx.guardian) throw new ReasonError('REMOTE_SAFE_MISMATCH', 'an account with a recovery guardian has no remote Safe yet')
   const capUsdc = BigInt(spec.capUsdc)
   return {
@@ -168,6 +175,9 @@ export function isV4RemoteSpec(spec: Pick<RemoteSpec, 'policyId'> | undefined): 
  */
 export function v4RemoteFromSpec(base: Pick<AccountContext, 'address' | 'owners' | 'passkey'> & Pick<Partial<AccountContext>, 'guardian'>, spec: RemoteSpec, registry: Registry, homeChainId = 8453): V4Remote {
   // otto/mamoru#512: a home with a recovery guardian would get a remote Safe without it (no recovery method there).
+  // otto/mamoru#508: V4's own initializer has no place for it; the remote gets it from a presigned nonce-0 transaction
+  // deployed with it (guardian/remote.ts). This stays refused until the operator runs that and bridges only to a remote
+  // that holds the guardian (`remoteHoldsGuardian`).
   if (base.guardian) throw new ReasonError('REMOTE_SAFE_MISMATCH', 'an account with a recovery guardian has no remote Safe yet')
   if (!isV4RemoteSpec(spec)) throw new ReasonError('REMOTE_SAFE_MISMATCH', `${spec.policyId} is not a V4 remote`)
   if (!spec.home || spec.home.toLowerCase() !== String(base.address).toLowerCase()) throw new ReasonError('REMOTE_SAFE_MISMATCH', `V4 remote of ${spec.home}, not of this account`)
