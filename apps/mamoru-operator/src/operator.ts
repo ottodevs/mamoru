@@ -3536,7 +3536,10 @@ export class Operator {
       extraPositions: this.vaultRows(r),
       at: new Date(readAt).toISOString(),
       // otto/mamoru#501: a read the chain tail watches the Safe from is current for FUNDING_TAIL_MS.
-      stale: Date.now() - readAt > (this.tailKeeps(safe, r) ? FUNDING_TAIL_MS : FUNDING_FRESH_MS),
+      // otto/mamoru#521: stale means older than the cache may keep it (readSafeCached's own ages), not a read it was
+      // right to serve: 15 to 60 s old while the deposit look is current is a normal answer, and calling it stale kept an
+      // empty account (a Safe with no code yet is never tail-covered) off its deposit screen three polls out of four.
+      stale: Date.now() - readAt > this.fundingKeepMs(acc, safe, r),
       gasSymbol: 'ETH',
       reserveTarget: this.policyOf(acc).gasReserveWei.toString(),
       ...(waiting ? { why: { code: waiting.code, ...(engine?.reviewedAt ? { since: engine.reviewedAt } : {}) } } : {}),
@@ -3670,6 +3673,12 @@ export class Operator {
     const r = await this.fundingCache.get(fundingCacheKey(acc.accountKey, safe), fresh || !watch ? maxAge : (v) => (this.tailKeeps(safe, v) ? FUNDING_TAIL_MS : maxAge), () => this.readOf(acc, safe, true))
     watch?.watch(acc.accountKey, safe, r.block)
     return r
+  }
+
+  /** How old funding's Safe read may be when served by a poll (not `fresh`): the age readSafeCached keeps it for. */
+  private fundingKeepMs(acc: AccountState, safe: Address, r: SafeRead): number {
+    if (this.tailKeeps(safe, r)) return FUNDING_TAIL_MS
+    return (this.cfg.rpcBudget?.over(Date.now()) ?? false) || this.depositsCurrent(acc, safe) ? FUNDING_STALE_MS : FUNDING_FRESH_MS
   }
 
   /** otto/mamoru#501: whether the chain tail watches `safe` well enough for read `r` to be kept FUNDING_TAIL_MS (funding-tail.ts). */

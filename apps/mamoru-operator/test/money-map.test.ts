@@ -463,6 +463,30 @@ describe('review round 1 (otto/mamoru#269)', () => {
   })
 })
 
+describe('home leg staleness follows the funding cache (otto/mamoru#521)', () => {
+  const look = (s: ReturnType<typeof setup>, okAt: number) =>
+    (s.op as unknown as { depositLooks: Map<string, { at: number; safe?: string; okAt?: number; arriving: unknown[]; moved: Set<string> }> }).depositLooks.set(ctx.accountKey, { at: okAt, safe: ctx.address.toLowerCase(), okAt, arriving: [], moved: new Set() })
+
+  test('a 30 s old read served while the deposit look is current is not stale', async () => {
+    const s = setup()
+    s.home.read = readOf(baseRegistry, 1_020n, BASE_AFTER)
+    ;(s.op as unknown as { homeReadAt: WeakMap<object, number> }).homeReadAt.set(s.home.read, Date.now() - 30_000)
+    look(s, Date.now())
+    const f = await s.fund()
+    expect(baseLeg(f.money!).read.stale).toBe(false)
+  })
+
+  test('the same read without a current deposit look, or past the 60 s the cache keeps it, is stale', async () => {
+    const s = setup()
+    s.home.read = readOf(baseRegistry, 1_020n, BASE_AFTER)
+    ;(s.op as unknown as { homeReadAt: WeakMap<object, number> }).homeReadAt.set(s.home.read, Date.now() - 30_000)
+    expect(baseLeg((await s.fund()).money!).read.stale).toBe(true)
+    ;(s.op as unknown as { homeReadAt: WeakMap<object, number> }).homeReadAt.set(s.home.read, Date.now() - 61_000)
+    look(s, Date.now())
+    expect(baseLeg((await s.fund()).money!).read.stale).toBe(true)
+  })
+})
+
 describe('final review round 1 (otto/mamoru#269)', () => {
   const sleevesOf = (s: ReturnType<typeof setup>) => (s.bridge as unknown as { journal: { sleeves: Record<string, { value: string; block: string; at: string; safe?: string }> } }).journal.sleeves
 
