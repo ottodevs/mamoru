@@ -12,7 +12,7 @@ import { safeTxHashOf } from '../backup-owner/index.ts'
 import { ownerStateOf, v4Remote, type V4Remote } from '../one-auth/index.ts'
 import { remoteSafe } from '../remote/index.ts'
 import { fixtureInput } from '../remote/fixture.ts'
-import { isV4RemoteGuardianCall, planV4RemoteGuardian, remoteHoldsGuardian, v4RemoteGuardianDeploy, v4RemoteGuardianExec, v4RemoteGuardianHash, v4RemoteGuardianTx } from './remote.ts'
+import { isV4RemoteGuardianCall, MAX_REMOTE_GUARDIAN_SIGNATURE_BYTES, planV4RemoteGuardian, remoteHoldsGuardian, v4RemoteGuardianDeploy, v4RemoteGuardianExec, v4RemoteGuardianHash, v4RemoteGuardianTx } from './remote.ts'
 
 const reg = monadRegistry
 const SIGNER = address('SafeWebAuthnSharedSigner', reg)
@@ -55,44 +55,48 @@ describe('V4 remote guardian transaction (#508)', () => {
     expect(packed.toLowerCase().endsWith(add.slice(2).toLowerCase())).toBe(true)
   })
 
-  test('the hash commits to the remote, its chain and nonce 0', () => {
-    expect(v4RemoteGuardianHash(r, tx)).toBe(safeTxHashOf(r.address, 143, tx))
-    expect(v4RemoteGuardianHash({ ...r, chainId: 8453 }, tx)).not.toBe(v4RemoteGuardianHash(r, tx))
+  test('the hash is rebuilt from owners and guardian: it commits to the remote, its chain, nonce 0 and the guardian', () => {
+    expect(v4RemoteGuardianHash(r, [SIGNER], FILE, reg)).toBe(safeTxHashOf(r.address, 143, tx))
+    expect(() => v4RemoteGuardianHash({ ...r, chainId: 8453 }, [SIGNER], FILE, reg)).toThrow('registry of chain 143')
+    expect(v4RemoteGuardianHash(r, [SIGNER], OTHER, reg)).not.toBe(v4RemoteGuardianHash(r, [SIGNER], FILE, reg))
     const other = remoteFor('0x0000000000000000000000000000000000A11CE1')
     expect(other.address).not.toBe(r.address)
-    expect(v4RemoteGuardianHash(other, v4RemoteGuardianTx(other, [SIGNER], FILE, reg))).not.toBe(v4RemoteGuardianHash(r, tx))
-    expect(() => v4RemoteGuardianHash(r, { ...tx, nonce: 1n })).toThrow('nonce 0')
+    expect(v4RemoteGuardianHash(other, [SIGNER], FILE, reg)).not.toBe(v4RemoteGuardianHash(r, [SIGNER], FILE, reg))
   })
 
   test('a guardian the module or the account would refuse is refused', () => {
-    for (const bad of [SIGNER, r.address, RECOVERY_MODULE, '0x0000000000000000000000000000000000000000', '0x0000000000000000000000000000000000000001'] as Address[]) expect(() => v4RemoteGuardianTx(r, [SIGNER], bad, reg)).toThrow()
+    for (const bad of [SIGNER, r.address, RECOVERY_MODULE, '0x0000000000000000000000000000000000000000', '0x0000000000000000000000000000000000000001'] as Address[]) {
+      expect(() => v4RemoteGuardianTx(r, [SIGNER], bad, reg)).toThrow()
+      expect(() => v4RemoteGuardianHash(r, [SIGNER], bad, reg)).toThrow()
+      expect(() => v4RemoteGuardianDeploy(r, [SIGNER], bad, SIG, reg)).toThrow()
+    }
   })
 
   test('deploy: Multicall3.aggregate3 [V4 createCall, execTransaction(tx, signature)], neither may fail', () => {
-    const call = v4RemoteGuardianDeploy(r, tx, SIG, reg)
+    const call = v4RemoteGuardianDeploy(r, [SIGNER], FILE, SIG, reg)
     expect(call.to).toBe(address('Multicall3', reg))
     const [calls] = decodeFunctionData({ abi: aggregate3, data: call.data }).args as unknown as [{ target: Address; allowFailure: boolean; callData: Hex }[]]
     expect(calls).toEqual([
       { target: r.createCall.to, allowFailure: false, callData: r.createCall.data },
       { target: r.address, allowFailure: false, callData: execTransactionData(tx, SIG) },
     ])
-    expect(v4RemoteGuardianExec(r, tx, SIG)).toEqual({ to: r.address, data: execTransactionData(tx, SIG) })
-    for (const bad of [{ ...tx, nonce: 1n }, { ...tx, value: 1n }, { ...tx, refund: { safeTxGas: 1n, baseGas: 0n, gasPrice: 1n, refundReceiver: SIGNER } }] as SafeTx[]) {
-      expect(() => v4RemoteGuardianDeploy(r, bad, SIG, reg)).toThrow()
-      expect(() => v4RemoteGuardianExec(r, bad, SIG)).toThrow()
+    expect(v4RemoteGuardianExec(r, [SIGNER], FILE, SIG, reg)).toEqual({ to: r.address, data: execTransactionData(tx, SIG) })
+    for (const bad of ['0x', '0x1234', `0x${'ab'.repeat(MAX_REMOTE_GUARDIAN_SIGNATURE_BYTES + 1)}`, `0x${'zz'.repeat(65)}`] as Hex[]) {
+      expect(() => v4RemoteGuardianDeploy(r, [SIGNER], FILE, bad, reg)).toThrow()
+      expect(() => v4RemoteGuardianExec(r, [SIGNER], FILE, bad, reg)).toThrow()
     }
   })
 
-  test('relay allowlist: exactly the deploy or the exec for this remote, owners and guardian', () => {
+  test('relay allowlist: exactly the deploy or the exec for this remote, owners and guardian; never throws', () => {
     const ok = (c: { to: Address; data: Hex }) => isV4RemoteGuardianCall(c, r, [SIGNER], FILE, reg)
-    expect(ok(v4RemoteGuardianDeploy(r, tx, SIG, reg))).toBe(true)
-    expect(ok(v4RemoteGuardianExec(r, tx, SIG))).toBe(true)
+    expect(ok(v4RemoteGuardianDeploy(r, [SIGNER], FILE, SIG, reg))).toBe(true)
+    expect(ok(v4RemoteGuardianExec(r, [SIGNER], FILE, SIG, reg))).toBe(true)
     // Another guardian, another remote's createCall, an exec on another Safe.
-    expect(ok(v4RemoteGuardianDeploy(r, v4RemoteGuardianTx(r, [SIGNER], OTHER, reg), SIG, reg))).toBe(false)
+    expect(ok(v4RemoteGuardianDeploy(r, [SIGNER], OTHER, SIG, reg))).toBe(false)
     const other = remoteFor('0x0000000000000000000000000000000000A11CE1')
-    expect(ok(v4RemoteGuardianDeploy({ address: r.address, createCall: other.createCall }, tx, SIG, reg))).toBe(false)
+    expect(ok(v4RemoteGuardianDeploy({ address: r.address, createCall: other.createCall }, [SIGNER], FILE, SIG, reg))).toBe(false)
     expect(ok({ to: other.address, data: execTransactionData(tx, SIG) })).toBe(false)
-    // Any other Safe transaction, an allowFailure entry, a third call.
+    // Any other Safe transaction, an allowFailure entry, a third call, trailing bytes, a signature out of bounds, junk.
     const send1: SafeTx = { to: OTHER, value: 1n, data: '0x', operation: 0, nonce: 0n }
     expect(ok({ to: r.address, data: execTransactionData(send1, SIG) })).toBe(false)
     const enc = (calls: { target: Address; allowFailure: boolean; callData: Hex }[]) => ({ to: address('Multicall3', reg), data: encodeFunctionData({ abi: aggregate3, functionName: 'aggregate3', args: [calls] }) })
@@ -104,13 +108,18 @@ describe('V4 remote guardian transaction (#508)', () => {
     expect(ok(enc([create, exec, exec]))).toBe(false)
     expect(ok(enc([exec]))).toBe(false)
     expect(ok({ to: OTHER, data: enc([create, exec]).data })).toBe(false)
+    expect(ok({ to: r.address, data: `${execTransactionData(tx, SIG)}00` as Hex })).toBe(false)
+    expect(ok({ to: r.address, data: execTransactionData(tx, `0x${'ab'.repeat(MAX_REMOTE_GUARDIAN_SIGNATURE_BYTES + 1)}`) })).toBe(false)
+    expect(ok({ to: r.address, data: execTransactionData(tx, '0x') })).toBe(false)
+    expect(ok({ to: '0x1234' as Address, data: '0x' })).toBe(false)
+    expect(ok({ to: r.address, data: '0xdeadbeef' })).toBe(false)
   })
 })
 
 describe('planV4RemoteGuardian and the bridge rule (#508)', () => {
   test('not deployed: presign the nonce-0 transaction (never a deploy userOp)', () => {
     const step = planV4RemoteGuardian(r, [SIGNER], { kind: 'none' }, FILE, reg)
-    expect(step).toEqual({ kind: 'presign', tx: v4RemoteGuardianTx(r, [SIGNER], FILE, reg), safeTxHash: v4RemoteGuardianHash(r, v4RemoteGuardianTx(r, [SIGNER], FILE, reg)) })
+    expect(step).toEqual({ kind: 'presign', tx: v4RemoteGuardianTx(r, [SIGNER], FILE, reg), safeTxHash: v4RemoteGuardianHash(r, [SIGNER], FILE, reg) })
     expect(() => planV4RemoteGuardian({ ...r, chainId: 8453 }, [SIGNER], { kind: 'none' }, FILE, reg)).toThrow('registry of chain 143')
   })
 
@@ -118,20 +127,25 @@ describe('planV4RemoteGuardian and the bridge rule (#508)', () => {
     const bare = safeRead()
     expect(planV4RemoteGuardian(r, [SIGNER], bare, FILE, reg)).toMatchObject({ kind: 'setup', tx: v4RemoteGuardianTx(r, [SIGNER], FILE, reg) })
     expect(planV4RemoteGuardian(r, [SIGNER], safeRead({ nonce: 3n }), FILE, reg)).toMatchObject({ kind: 'setup', tx: { nonce: 3n } })
-    expect(remoteHoldsGuardian(bare, r, FILE, reg)).toBe(false)
+    expect(remoteHoldsGuardian(bare, r, [SIGNER], FILE, reg)).toBe(false)
     const held = safeRead({ nonce: 1n, modules: [RECOVERY_MODULE, address('Safe7579', reg)], moduleEnabled: true, guardians: [getAddress(FILE)], guardianThreshold: 1n })
     expect(planV4RemoteGuardian(r, [SIGNER], held, FILE, reg)).toMatchObject({ kind: 'present' })
-    expect(remoteHoldsGuardian(held, r, FILE, reg)).toBe(true)
-    expect(remoteHoldsGuardian(held, r, OTHER, reg)).toBe(false)
+    expect(remoteHoldsGuardian(held, r, [SIGNER], FILE, reg)).toBe(true)
+    expect(remoteHoldsGuardian(held, r, [SIGNER], OTHER, reg)).toBe(false)
     const waiting = { ...held, request: { approvals: 1n, newThreshold: 1n, executeAfter: 1n, newOwners: [OTHER] } } as GuardianRead
-    expect(remoteHoldsGuardian(waiting, r, FILE, reg)).toBe(false)
+    expect(remoteHoldsGuardian(waiting, r, [SIGNER], FILE, reg)).toBe(false)
     expect(planV4RemoteGuardian(r, [SIGNER], waiting, FILE, reg)).toMatchObject({ kind: 'blocked', reason: 'RECOVERY_PENDING' })
-    expect(remoteHoldsGuardian({ ...held, moduleEnabled: false } as GuardianRead, r, FILE, reg)).toBe(false)
-    expect(remoteHoldsGuardian({ ...held, guardianThreshold: 2n } as GuardianRead, r, FILE, reg)).toBe(false)
-    expect(remoteHoldsGuardian({ ...held, guardians: [getAddress(FILE), OTHER] } as GuardianRead, r, FILE, reg)).toBe(false)
-    expect(remoteHoldsGuardian({ ...held, modules: [...(held as { modules: Address[] }).modules, OTHER] } as GuardianRead, r, FILE, reg)).toBe(false)
-    expect(remoteHoldsGuardian({ kind: 'none' }, r, FILE, reg)).toBe(false)
-    expect(remoteHoldsGuardian({ kind: 'unread', error: 'x' }, r, FILE, reg)).toBe(false)
+    expect(remoteHoldsGuardian({ ...held, moduleEnabled: false } as GuardianRead, r, [SIGNER], FILE, reg)).toBe(false)
+    expect(remoteHoldsGuardian({ ...held, guardianThreshold: 2n } as GuardianRead, r, [SIGNER], FILE, reg)).toBe(false)
+    expect(remoteHoldsGuardian({ ...held, guardians: [getAddress(FILE), OTHER] } as GuardianRead, r, [SIGNER], FILE, reg)).toBe(false)
+    expect(remoteHoldsGuardian({ ...held, modules: [...(held as { modules: Address[] }).modules, OTHER] } as GuardianRead, r, [SIGNER], FILE, reg)).toBe(false)
+    expect(remoteHoldsGuardian({ kind: 'none' }, r, [SIGNER], FILE, reg)).toBe(false)
+    // A finalized recovery leaves the guardian listed but changes the owners; another chain's registry; threshold 2.
+    expect(remoteHoldsGuardian({ ...held, owners: [OTHER] } as GuardianRead, r, [SIGNER], FILE, reg)).toBe(false)
+    expect(remoteHoldsGuardian(held, r, [SIGNER, OTHER], FILE, reg)).toBe(false)
+    expect(remoteHoldsGuardian({ ...held, owners: [SIGNER, OTHER], threshold: 2n } as GuardianRead, r, [SIGNER, OTHER], FILE, reg)).toBe(false)
+    expect(remoteHoldsGuardian(held, { ...r, chainId: 8453 }, [SIGNER], FILE, reg)).toBe(false)
+    expect(remoteHoldsGuardian({ kind: 'unread', error: 'x' }, r, [SIGNER], FILE, reg)).toBe(false)
     expect(planV4RemoteGuardian(r, [SIGNER], { kind: 'unread', error: 'x' }, FILE, reg)).toMatchObject({ kind: 'blocked', reason: 'NOT_READ' })
   })
 })
