@@ -2,7 +2,8 @@
 -- receipts (apps/mamoru-operator/src/principal.ts), so the app can hold, for the owner's fresh capital, the token amounts
 -- its positions entered with. Additive only; the coordinator numbers it and applies it before the Worker that writes it.
 --
--- yield_ledger_principal: one row per move, never rewritten (ON CONFLICT DO NOTHING). dir 'in' = IncreaseLiquidity (a
+-- yield_ledger_principal: one row per move, never rewritten (ON CONFLICT DO NOTHING). Moves come from finalized history
+-- only (the operator's principal scan), so a reorg never leaves a row behind. dir 'in' = IncreaseLiquidity (a
 -- mint when minted = 1, else a top-up), 'out' = DecreaseLiquidity (principal freed). Amounts are raw token units of the
 -- pool's token0/token1 (registry), decimal strings. event_id = '<txHash>:<logIndex>'.
 CREATE TABLE yield_ledger_principal (
@@ -23,8 +24,8 @@ CREATE TABLE yield_ledger_principal (
 ) WITHOUT ROWID;
 CREATE INDEX yield_ledger_principal_t ON yield_ledger_principal (chain_id, account_key, block, log_index);
 
--- The operator's word on those moves, replaced on every pull: complete = 1 when no op of the account still waits for its
--- reading or is on its way, so the rows are the whole story of the ops the operator holds.
+-- The operator's word on those moves: complete = 1 when its scan started at the Safe's proven first block, reached the
+-- finalized head past every op it holds, and knows every position's pool. Written only when it changes.
 CREATE TABLE yield_ledger_principal_cover (
   chain_id INTEGER NOT NULL,
   account_key TEXT NOT NULL,
@@ -33,7 +34,8 @@ CREATE TABLE yield_ledger_principal_cover (
   PRIMARY KEY (chain_id, account_key)
 ) WITHOUT ROWID;
 
--- What a position's entry baseline is: 'observed' (the amounts the operator first saw, possibly mid-life: positions opened
--- before the operator held their op) until a recorded mint of that token id makes it 'entry'. The reader never treats an
--- observed baseline as an entry.
-ALTER TABLE yield_ledger_position_entry ADD COLUMN baseline TEXT NOT NULL DEFAULT 'observed' CHECK (baseline IN ('observed', 'entry'));
+-- Whether a position's mint is in yield_ledger_principal (1) or not yet (0): its entry_amount0/1 stay the operator's
+-- observed baseline (what hold_value_usd revalues; possibly mid-life for a position opened before it was observed),
+-- never rewritten. "vs. mix" reads the mint's exact amounts from yield_ledger_principal, and only once every position of
+-- the owner has mint_recorded = 1.
+ALTER TABLE yield_ledger_position_entry ADD COLUMN mint_recorded INTEGER NOT NULL DEFAULT 0 CHECK (mint_recorded IN (0, 1));

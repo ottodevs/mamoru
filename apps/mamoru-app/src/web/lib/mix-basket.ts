@@ -38,15 +38,20 @@ function priceOn(prices: Prices, asset: string, day: string): number | null {
   return null
 }
 
-/** Order of events of the same second: deposits, then moves and fees (chain order), then withdrawals. */
-const rank = (e: MixEvent) => (e.kind === 'deposit' ? 0 : e.kind === 'withdrawal' ? 2 : 1)
+/**
+ * Order of events of the same second (review of #538: a total order): deposits, then principal out, fees collected,
+ * principal in, withdrawals; within one kind, chain order (`ord`). A re-range's exit and its fees always reach R before
+ * its entry draws on it.
+ */
+const RANK: Record<MixEvent['kind'], number> = { deposit: 0, out: 1, fee: 2, in: 3, withdrawal: 4 }
+const ordOf = (e: MixEvent) => ('ord' in e ? (e.ord ?? 0) : 0)
 
 /**
  * The basket's value and vs. mix by day, on the days of `values` (Total value by day as the top row shows it), or null
  * when a price it needs is missing. Days before the first event have no point (no baseline).
  */
 export function mixSeries(events: readonly MixEvent[], values: readonly { day: string; usd: number }[], prices: Prices): MixPoint[] | null {
-  const ev = [...events].sort((a, b) => a.t - b.t || rank(a) - rank(b) || ('ord' in a && 'ord' in b ? (a.ord ?? 0) - (b.ord ?? 0) : 0))
+  const ev = [...events].sort((a, b) => a.t - b.t || RANK[a.kind] - RANK[b.kind] || ordOf(a) - ordOf(b))
   const B = new Map<string, number>()
   const R = new Map<string, number>()
   const add = (m: Map<string, number>, k: string, n: number) => m.set(k, (m.get(k) ?? 0) + n)
