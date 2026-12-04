@@ -94,7 +94,7 @@ describe('V4 remote guardian transaction (#508)', () => {
     // Another guardian, another remote's createCall, an exec on another Safe.
     expect(ok(v4RemoteGuardianDeploy(r, [SIGNER], OTHER, SIG, reg))).toBe(false)
     const other = remoteFor('0x0000000000000000000000000000000000A11CE1')
-    expect(ok(v4RemoteGuardianDeploy({ address: r.address, createCall: other.createCall }, [SIGNER], FILE, SIG, reg))).toBe(false)
+    expect(ok(v4RemoteGuardianDeploy({ address: r.address, chainId: 143, createCall: other.createCall }, [SIGNER], FILE, SIG, reg))).toBe(false)
     expect(ok({ to: other.address, data: execTransactionData(tx, SIG) })).toBe(false)
     // Any other Safe transaction, an allowFailure entry, a third call, trailing bytes, a signature out of bounds, junk.
     const send1: SafeTx = { to: OTHER, value: 1n, data: '0x', operation: 0, nonce: 0n }
@@ -113,6 +113,11 @@ describe('V4 remote guardian transaction (#508)', () => {
     expect(ok({ to: r.address, data: execTransactionData(tx, '0x') })).toBe(false)
     expect(ok({ to: '0x1234' as Address, data: '0x' })).toBe(false)
     expect(ok({ to: r.address, data: '0xdeadbeef' })).toBe(false)
+    expect(isV4RemoteGuardianCall({ ...v4RemoteGuardianExec(r, [SIGNER], FILE, SIG, reg), value: 1n }, r, [SIGNER], FILE, reg)).toBe(false)
+    expect(isV4RemoteGuardianCall({ ...v4RemoteGuardianExec(r, [SIGNER], FILE, SIG, reg), value: 0n }, r, [SIGNER], FILE, reg)).toBe(true)
+    expect(isV4RemoteGuardianCall(v4RemoteGuardianExec(r, [SIGNER], FILE, SIG, reg), { ...r, chainId: 8453 }, [SIGNER], FILE, reg)).toBe(false)
+    expect(() => v4RemoteGuardianExec({ ...r, chainId: 8453 }, [SIGNER], FILE, SIG, reg)).toThrow('registry of chain 143')
+    expect(() => v4RemoteGuardianDeploy({ ...r, chainId: 8453 }, [SIGNER], FILE, SIG, reg)).toThrow('registry of chain 143')
   })
 })
 
@@ -145,6 +150,12 @@ describe('planV4RemoteGuardian and the bridge rule (#508)', () => {
     expect(remoteHoldsGuardian(held, r, [SIGNER, OTHER], FILE, reg)).toBe(false)
     expect(remoteHoldsGuardian({ ...held, owners: [SIGNER, OTHER], threshold: 2n } as GuardianRead, r, [SIGNER, OTHER], FILE, reg)).toBe(false)
     expect(remoteHoldsGuardian(held, { ...r, chainId: 8453 }, [SIGNER], FILE, reg)).toBe(false)
+    // The same owners in another order (Safe's addOwner prepends) hold; a duplicate or an empty list never does.
+    const two = { ...held, owners: [OTHER, SIGNER] } as GuardianRead
+    expect(remoteHoldsGuardian(two, r, [SIGNER, OTHER], FILE, reg)).toBe(true)
+    expect(remoteHoldsGuardian(two, r, [SIGNER, SIGNER], FILE, reg)).toBe(false)
+    expect(remoteHoldsGuardian({ ...held, owners: [SIGNER, SIGNER] } as GuardianRead, r, [SIGNER], FILE, reg)).toBe(false)
+    expect(remoteHoldsGuardian(held, r, [], FILE, reg)).toBe(false)
     expect(remoteHoldsGuardian({ kind: 'unread', error: 'x' }, r, [SIGNER], FILE, reg)).toBe(false)
     expect(planV4RemoteGuardian(r, [SIGNER], { kind: 'unread', error: 'x' }, FILE, reg)).toMatchObject({ kind: 'blocked', reason: 'NOT_READ' })
   })
