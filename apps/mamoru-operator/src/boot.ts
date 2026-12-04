@@ -722,14 +722,11 @@ export async function bootOperator(o: BootOptions) {
   if (v8Policy) assertBootPolicies(policy, v8Policy, registry, { live, writes: writes.on })
   if (writes.on) assertWritePolicy(policy, registry, chainId)
   const store = new StateStore(o.stateDir)
-  // otto/mamoru#523 (boot v3): a shadow takes the live state file again whenever it changes or the shadow wrote its own
-  // copy, so it decides on what the live operator has done since the copy (shadow.ts LiveStateFollower). Read only.
+  // otto/mamoru#523 (boot v3): a shadow takes the live state file again every SHADOW_FOLLOW_MS, so it decides on what
+  // the live operator has done since the copy (shadow.ts LiveStateFollower). Read only. One take now: a shadow that
+  // cannot read the live state refuses to boot. The ticks start once boot is done, just before the engines resume.
   const shadowFollow = o.shadow ? new LiveStateFollower(store, liveStateFileOf(process.env, o.stateDir) as string) : null
-  if (shadowFollow) {
-    shadowFollow.tick()
-    setInterval(() => shadowFollow.tick(), SHADOW_FOLLOW_MS)
-    console.log(`[shadow] follows ${shadowFollow.liveFile} every ${SHADOW_FOLLOW_MS / 1000} s (read only)`)
-  }
+  if (shadowFollow && !shadowFollow.tick()) throw new Error(`refusing to boot a shadow operator: cannot read the live state ${shadowFollow.liveFile}: ${shadowFollow.stats.lastError}`)
   // otto/mamoru#433: the vault growth fee starts counting here, once, on a live boot only; flows dated before are never charged.
   stampVaultFeeFrom(store, live)
   // Review round 2: an account already moved to the on-chain action policy needs that policy to resolve after a
@@ -1136,6 +1133,12 @@ export async function bootOperator(o: BootOptions) {
   // endpoint answers (bounded by the pull timeout; on failure the last-known-good or the defaults run, reported).
   await settings?.pull()
   syncYieldLedger()
+  let followTimer: ReturnType<typeof setInterval> | null = null
+  if (shadowFollow) {
+    shadowFollow.tick()
+    followTimer = setInterval(() => shadowFollow.tick(), SHADOW_FOLLOW_MS)
+    console.log(`[shadow] follows ${shadowFollow.liveFile} every ${SHADOW_FOLLOW_MS / 1000} s (read only)`)
+  }
   operator.resume()
   fleetTick?.start()
   settings?.start()
@@ -1143,6 +1146,7 @@ export async function bootOperator(o: BootOptions) {
     operator,
     url: `http://${server.hostname}:${server.port}`,
     stop: () => {
+      if (followTimer) clearInterval(followTimer)
       operator.shutdown()
       snapshot?.stop()
       monadSnapshot?.stop()

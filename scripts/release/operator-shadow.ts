@@ -16,7 +16,7 @@ import { dirname, join, relative } from 'node:path'
 import { metricsSignature } from '../../packages/operator-auth/src/index.ts'
 import { fetchRefs, isAncestor } from './lib/git.ts'
 import { envFileValue, signedOk, unitEnvironment, unitTarget } from './lib/operator.ts'
-import { compareShadow, parseDecisionLog, shadowErrorsIn, type DecisionRecord } from './lib/shadow-compare.ts'
+import { AFTER_LIVE_OP_MS_BY_UNIT, compareShadow, followGap, parseDecisionLog, shadowErrorsIn, type DecisionRecord, type FollowReport } from './lib/shadow-compare.ts'
 import { liveStateDirOf, parseShadowArgs, shadowEnv, shadowNames, shadowStateDirOk, shadowSupported, staleShadowDirs, stateCopyable } from './lib/shadow-run.ts'
 
 const HOME = process.env.HOME!
@@ -177,15 +177,14 @@ function readLog(dir: string): { records: DecisionRecord[]; bad: number; found: 
   return { records: out, bad, found }
 }
 
-type FollowStats = { reloads: number; failures: number; lastAt: string | null; lastError: string | null }
-async function shadowMetrics(): Promise<{ shadow?: boolean; shadowFollow?: FollowStats } | null> {
+async function shadowMetrics(): Promise<{ shadow?: boolean; shadowFollow?: FollowReport } | null> {
   try {
     const secret = envText.match(/^OPERATOR_SECRET=(.*)$/m)?.[1]?.replace(/^["']|["']$/g, '')
     if (!secret) return null
     const s = await metricsSignature(secret, 'GET', '/metrics', Math.floor(Date.now() / 60_000))
     const r = await fetch(`http://127.0.0.1:${names.port}/metrics`, { headers: { 'x-mamoru-sig': s }, signal: AbortSignal.timeout(5_000) })
     if (!r.ok) return null
-    return ((await r.json()) as { operator?: { shadow?: boolean; shadowFollow?: FollowStats } }).operator ?? null
+    return ((await r.json()) as { operator?: { shadow?: boolean; shadowFollow?: FollowReport } }).operator ?? null
   } catch {
     return null
   }
@@ -248,15 +247,15 @@ try {
     }
   }
   const to = Date.now()
-  // Boot v3: how often the shadow took the live state again. None, or failures, and the comparison is on stale state.
+  // Boot v3: how the shadow took the live state. Not said, failing at the end, or stale: no `agree` (followGap).
   const follow = died ? null : ((await shadowMetrics())?.shadowFollow ?? null)
   // The shadow's decision log is read before the unit stops: its ExecStopPost deletes the whole state dir.
   const shadow = readLog(names.stateDir)
   await stopUnit()
   const journal = invocation ? await $`journalctl --user _SYSTEMD_INVOCATION_ID=${invocation} --no-pager -o cat`.quiet().nothrow().text() : ''
   const live = readLog(liveStateDir)
-  const cmp = compareShadow(live.records, shadow.records, { from, to, shadowErrors: shadowErrorsIn(journal) })
-  const notes = [...(died ? ['the shadow stopped before the end of the window'] : []), ...(!died && !follow ? ['the shadow did not say how it followed the live state'] : []), ...(follow && follow.reloads < 2 ? [`the shadow took the live state ${follow.reloads} time(s): the live state did not change, or it could not read it`] : []), ...(follow?.failures ? [`${follow.failures} failed read(s) of the live state (last: ${follow.lastError})`] : []), ...(live.found ? [] : [`${args.unit} writes no decision log (it runs a build from before #523)`]), ...(live.bad + shadow.bad ? [`${live.bad} live and ${shadow.bad} shadow lines not understood`] : [])]
+  const cmp = compareShadow(live.records, shadow.records, { from, to, shadowErrors: shadowErrorsIn(journal), afterLiveOpMs: AFTER_LIVE_OP_MS_BY_UNIT[args.unit], followGap: followGap(follow, to) })
+  const notes = [...(died ? ['the shadow stopped before the end of the window'] : []), ...(follow?.failures ? [`${follow.failures} failed read(s) of the live state over the run (last: ${follow.lastError})`] : []), 'compares decisions on the live state; the build\'s own state writes are replaced every 5 s and not compared', ...(live.found ? [] : [`${args.unit} writes no decision log (it runs a build from before #523)`]), ...(live.bad + shadow.bad ? [`${live.bad} live and ${shadow.bad} shadow lines not understood`] : [])]
   mkdirSync(dirname(names.verdictFile), { recursive: true })
   writeFileSync(names.verdictFile, `${JSON.stringify({ at: new Date().toISOString(), unit: args.unit, sha: args.sha, minutes: args.minutes, notes, follow, ...cmp }, null, 1)}\n`)
   outcome = `${cmp.verdict} (${cmp.why}); pairs ${cmp.pairs}, same ${cmp.sameDecisionPct ?? '-'}%, same input different decision ${cmp.sameInputDifferentDecision}, excluded after a live op ${cmp.excludedAfterLiveOp.live}/${cmp.excludedAfterLiveOp.shadow}, proposals only live ${cmp.proposalOnlyLive.length} / shadow ${cmp.proposalOnlyShadow.length}, shadow errors ${cmp.shadowErrors}${notes.length ? `; ${notes.join('; ')}` : ''}`
