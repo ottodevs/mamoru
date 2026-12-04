@@ -76,17 +76,23 @@ The simulated v8 account that enters on 6 Nov ends at -11.0%; the live accounts 
 
 ## Reading
 
-1. The live rule is the worst of the candidates in every fall but for never re-centring, which is worse still: holding
-   the token after a range exit below lost 14.6% in the month against 11.0%.
-2. Holding less of the volatile buckets is what cuts the fall, on every window: 70/15/15 halves the crash loss and the
-   worst drawdown, for 0.27 points a window in calm and rally.
+1. On the month-long fall the live rule loses more than every candidate but never re-centring (-11.0% against -14.6%;
+   holding the token after a range exit below is worse still), and 2.7 points more than the held mix. It is not the
+   worst in every fall: on feb2026 it is the best of the eight (+0.33%), and on apr2025 it ties `cppi75-m2` (-5.45%).
+   Over the three crash windows its mean (-5.39%) is the worst but for never re-centring (-7.62%).
+2. Holding less of the volatile buckets is what cuts the fall: over the three crash windows 70/15/15 loses 2.93%
+   against 5.39% (a cut of 46%; 48% on `nov2026`), with the worst drawdown a third lower (8.3% against 12.7%), for 0.27
+   points a window in calm and rally. It is not better on every window: on feb2026 it ends 0.07 under the live rule.
 3. On the short windows CPPI 85% x2 is the 70/15/15 control to within 0.2 points: its effect there is its lower
-   exposure. On the month-long fall it adds 1.7 points entering on 6 Nov, 1.4 on 13 Nov, and loses 0.9 on 20 Nov. Fee
-   income of a 2000-tick range depends on being in range in the hours of the highest volume (the control collected 371
-   USDC in the 20 Nov run against 418 for the baseline with 5,000 in the pools), so a gap under a point between two
-   variants on one run is inside that noise. "Equal or a little better than the control" is what the data carries.
-4. The staged exit wins on TRAIN and on this fall and loses on the calm TEST windows (-1.57 on jun2025): the same
-   whipsaw seen in October. Not a candidate.
+   exposure. On the month-long fall it adds 1.7 points entering on 6 Nov, 1.4 on 13 Nov, and loses 0.9 on 20 Nov, and
+   its worst drawdown is 6.9% against 8.3%. Fee income of a 2000-tick range depends on being in range in the hours of
+   the highest volume (the control collected 371 USDC in the 20 Nov run against 418 for the baseline with 5,000 in the
+   pools), so a gap under a point between two variants on one run is inside that noise. "Equal or a little better than
+   the control" is what the data carries.
+4. `staged-3-6-9-ema` is the best on TRAIN (-0.07%) and one of the three best on this fall (second on 6 Nov, first on
+   13 Nov, third on 20 Nov; mean -3.43% against -3.20% for CPPI 85%), and it loses on the calm TEST windows (-1.57% on
+   jun2025, -0.31% mean): the same whipsaw seen in October. The two wider staged exits are no better than the live rule
+   outside this fall (`staged-9-10-11-ema`: TRAIN -0.62% against -0.52%, TEST -2.36% against -2.26%). Not candidates.
 5. No variant turns the fall into a gain: with BTC -37% the best measured is -4%.
 
 ## Not measured
