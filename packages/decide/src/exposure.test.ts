@@ -142,6 +142,22 @@ describe('exposure (otto/mamoru#552)', () => {
     expect(decide(done, at(6000)).proposal).toMatchObject({ kind: 'vault_redeem', bucket: 'stables', assets: 300n * USDC })
   })
 
+  test('with depth sizing on, the sale goes in slices the pool takes; a deep pool takes it whole; an unread pool waits', () => {
+    const sized = withEngineSettings(V8, { ...DEFAULT_ENGINE_SETTINGS, capUsdc: 10_000, depth: { impactBps: 30, shareBps: 500, stablesImpactBps: 5 }, exposure: { volatileBps: 0 } })
+    // 2.5 WETH on the Safe, about 10,000 USDC at the pool price.
+    const weth = 2_500_000_000_000_000_000n
+    const withPool = (twapLiquidity: bigint | undefined) => obs({ balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: weth }, pools: [POOLS[0]!, BTC, { ...WETH, liquidity: twapLiquidity ?? WETH.liquidity, ...(twapLiquidity === undefined ? {} : { twapLiquidity }) }], vaults: vaults(1_000n) })
+    const thin = decide(withPool(10n ** 17n), sized).proposal as { kind: string; amountIn: bigint } | null
+    expect(thin).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC' })
+    expect(thin!.amountIn > 0n && thin!.amountIn < weth).toBe(true)
+    const deep = decide(withPool(10n ** 22n), sized).proposal
+    expect(deep).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC', amountIn: weth })
+    // No TWAP liquidity read: no room is known, so nothing is sold blind.
+    expect(decide(withPool(undefined), sized).proposal).toBeNull()
+    // Depth sizing off: the sale as the idle convert sizes it.
+    expect(decide(withPool(10n ** 17n), at(0)).proposal).toMatchObject({ kind: 'enter_swap', amountIn: weth })
+  })
+
   test('every step it asks for is one the signed sessions of v8 already allow', () => {
     const cases: [Observation, number][] = [
       [balanced(), 6000],
