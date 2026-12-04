@@ -169,6 +169,11 @@ export type AccountState = {
   signedCapUsdc?: string
   accountKey: string
   ctx: AccountContext
+  /**
+   * otto/mamoru#512: the recovery file this operator set as guardian of the home Safe's recovery module (relayed, after
+   * creation). From then on no Safe of the account on another chain is set up (sibling, remote): it would hold no guardian.
+   */
+  guardian?: { address: string; at: string }
   /** Registry trust calls already ran on this Safe (first activation). */
   trusted: boolean
   active: boolean

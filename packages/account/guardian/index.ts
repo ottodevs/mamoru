@@ -464,3 +464,44 @@ export function isCancelRecoveryOnly(tx: SafeTx, registry: Registry = baseRegist
   const want = cancelRecoveryTx(tx.nonce, registry)
   return isAddressEqual(tx.to, want.to) && tx.value === 0n && tx.operation === OPERATION_CALL && tx.refund === undefined && tx.data.toLowerCase() === want.data.toLowerCase()
 }
+
+// ---- the read as plain JSON ----------------------------------------------------------------------------------------------
+
+/** What the app and the operator answer about one Safe's guardian: read from chain, never from a record. */
+export type GuardianStatusJson =
+  | {
+      state: 'deployed'
+      chainId: number
+      safe: string
+      owners: string[]
+      threshold: string
+      moduleEnabled: boolean
+      guardians: string[]
+      guardianThreshold: string
+      recoveryNonce: string
+      /** A recovery under way on this chain: its new owners and the unix second after which anyone can finalize it. */
+      request: { newOwners: string[]; newThreshold: string; approvals: string; executeAfter: string } | null
+      methods: GuardianMethods
+    }
+  | { state: 'not-deployed'; chainId: number; safe: string }
+  | { state: 'not-read'; chainId: number; safe: string }
+
+/** `readGuardian`'s answer as plain JSON (addresses lowercase, integers as decimal strings). */
+export function guardianStatusJson(chainId: number, safe: Address, r: GuardianRead): GuardianStatusJson {
+  const at = { chainId, safe: safe.toLowerCase() }
+  if (r.kind === 'none') return { state: 'not-deployed', ...at }
+  if (r.kind === 'unread') return { state: 'not-read', ...at }
+  const lower = (a: readonly Address[]) => a.map((x) => x.toLowerCase())
+  return {
+    state: 'deployed',
+    ...at,
+    owners: lower(r.owners),
+    threshold: r.threshold.toString(),
+    moduleEnabled: r.moduleEnabled,
+    guardians: lower(r.guardians),
+    guardianThreshold: r.guardianThreshold.toString(),
+    recoveryNonce: r.recoveryNonce.toString(),
+    request: r.request ? { newOwners: lower(r.request.newOwners), newThreshold: r.request.newThreshold.toString(), approvals: r.request.approvals.toString(), executeAfter: r.request.executeAfter.toString() } : null,
+    methods: guardianMethods(r),
+  }
+}

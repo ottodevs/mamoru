@@ -27,6 +27,17 @@ export class RemotePeer {
     private readonly timeoutMs = 30_000,
   ) {}
 
+  /**
+   * otto/mamoru#512: why the account of `accountKey` (its Base key) must get no Safe on this chain, or null. Set by boot to
+   * the Operator's guardianBlocksRemote: a home with a recovery guardian would leave that Safe without one.
+   */
+  guard: ((accountKey: string) => string | null) | null = null
+
+  private refuseGuarded(ctx: AccountContext): void {
+    const why = this.guard?.(ctx.accountKey.split('@')[0]!)
+    if (why) throw new Error(`remote Safe on chain ${this.chainId} refused: ${why}`)
+  }
+
   private async post(ctx: AccountContext, route: string, payload: unknown = {}): Promise<{ status: number; body: unknown }> {
     const path = `/api/accounts/${encodeURIComponent(ctx.accountKey)}/${route}`
     const json = JSON.stringify(payload)
@@ -43,6 +54,7 @@ export class RemotePeer {
 
   /** The remote session key for the Base account of `base`. Throws when the peer does not give one. */
   async key(base: AccountContext): Promise<Address> {
+    this.refuseGuarded(base)
     const { status, body } = await this.post(base, 'remote-key')
     const k = (body as { sessionKey?: unknown } | null)?.sessionKey
     if (status !== 200 || typeof k !== 'string') throw new Error(`remote operator of chain ${this.chainId} gave no session key (${status} ${(body as { code?: string } | null)?.code ?? ''})`)
@@ -51,6 +63,7 @@ export class RemotePeer {
 
   /** Asks the peer to provision the remote Safe of `remote` (its context: chain, address and spec). */
   async provision(remote: AccountContext): Promise<RemoteProvision> {
+    this.refuseGuarded(remote)
     const { status, body } = await this.post(remote, 'provision')
     const b = body as { state?: unknown; address?: unknown; code?: unknown } | null
     if (status === 200 && b?.state === 'active' && typeof b.address === 'string') return { state: 'active', address: getAddress(b.address) }
@@ -76,6 +89,7 @@ export class RemotePeer {
    * `status` ({ done }). An HTTP error is thrown as one with its code, so the app shows it and never retries blindly.
    */
   async migrateV4(remote: AccountContext, phase: 'prepare' | 'submit' | 'status', body: unknown): Promise<unknown> {
+    if (phase !== 'status') this.refuseGuarded(remote)
     const route = phase === 'prepare' ? 'migrate-v4/prepare' : phase === 'submit' ? 'migrate-v4' : 'migrate-v4/status'
     const { status, body: res } = await this.post(remote, route, body)
     if (status !== 200) {

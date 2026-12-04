@@ -81,6 +81,8 @@ import { poolDepthFor, type PoolDepthCache } from './pool-depth.ts'
 import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats.ts'
 import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
 import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody } from './backup-owner.ts'
+import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
+import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
 
@@ -1368,6 +1370,7 @@ export class Operator {
   private backupRelay: BackupOwnerRelay | null = null
   /** otto/mamoru#498: accounts already alerted for a backup add unsettled too long (once per boot). */
   private readonly backupInFlightAlerted = new Set<string>()
+  private guardianRelayHeld: GuardianRelay | null = null
   /** otto/mamoru#507: accounts already alerted for an owner set that changed under a V4 remote registration (once per boot). */
   private readonly ownersChangedAlerted = new Set<string>()
   /**
@@ -1841,7 +1844,18 @@ export class Operator {
   /** #309 / #333: the account may have a V4 sibling on Ethereum: it is in the one-authorization scope (BridgeOut asks). */
   siblingInScope(ctx: AccountContext): boolean {
     const acc = this.store.state.accounts[ctx.accountKey]
-    return !!acc && this.oneAuthOnly(acc)
+    // otto/mamoru#512: no Ethereum sibling for a home with a recovery guardian relayed after creation (it would hold none).
+    return !!acc && this.oneAuthOnly(acc) && !this.guardianBlocksRemote(ctx.accountKey)
+  }
+
+  /**
+   * otto/mamoru#512: why an account must get no Safe on another chain, or null: its home's recovery guardian was set after
+   * creation (not in the setup another chain would copy), so that Safe would have no recovery method. A guardian set in
+   * the setup (`ctx.guardian`) is refused where remotes are derived (remoteInput, v4RemoteFromSpec).
+   */
+  guardianBlocksRemote(accountKey: string): string | null {
+    const acc = this.store.state.accounts[accountKey]
+    return acc?.guardian || acc?.ctx.guardian ? 'the account has a recovery guardian on Base, which a Safe on another network would not hold' : null
   }
 
   /**
@@ -2040,6 +2054,101 @@ export class Operator {
     } finally {
       release()
     }
+  }
+
+  /**
+   * otto/mamoru#512: why this account cannot take the recovery file as guardian through Mamoru now, or null. The guardian
+   * is per Safe and per chain, and only the home Safe on Base is relayed yet: an account with a Safe on another network (or
+   * on its way there) would keep that Safe without a recovery method, so it is refused, fail closed, until that Safe can
+   * take the guardian in the same flow. One owner-side change at a time.
+   */
+  private guardianGate(acc: AccountState): { code: string; message: string } | null {
+    // A guardian set in the Safe's setup at creation: that is the account's recovery file already.
+    if (acc.ctx.guardian) return { code: 'GUARDIAN_PRESENT', message: 'your account already has a recovery file' }
+    if (acc.oneAuth?.ownerMove) return { code: 'GUARDIAN_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
+    if (acc.remote || acc.oneAuth?.remote || this.siblingStarted?.(acc.accountKey) || (this.onV4(acc) ? this.v4PolicyOf(acc) : this.enginePolicyOf(acc)).remoteBuckets?.length) {
+      return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'a recovery file cannot be set up yet for an account with a Safe on another network' }
+    }
+    return null
+  }
+
+  private guardianRelay(): GuardianRelay {
+    this.guardianRelayHeld ??= new GuardianRelay({
+      chainId: this.cfg.chainId,
+      registry: this.cfg.registry,
+      client: this.client,
+      relayer: () => this.relayer.address,
+      send: (tx) => this.relayer.send(tx),
+    })
+    return this.guardianRelayHeld
+  }
+
+  /** otto/mamoru#512: GET guardian. The home Safe's guardian, module and any recovery under way, read from chain now. */
+  async guardianStatus(ctx: AccountContext): Promise<GuardianStatusJson> {
+    const { acc, live } = this.account(ctx, { readOnly: true })
+    const status = await this.guardianRelay().status({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn })
+    // A guardian found on chain that this operator did not record (a lost state, a setup outside Mamoru): recorded now,
+    // so no Safe on another chain is set up without it.
+    const g = status.state === 'deployed' && status.moduleEnabled ? status.guardians[0] : undefined
+    if (g && !acc.guardian && !acc.ctx.guardian) {
+      acc.guardian = { address: getAddress(g), at: new Date().toISOString() }
+      this.store.save()
+    }
+    return status
+  }
+
+  /** otto/mamoru#512: POST guardian/prepare. The Worker checked the file's proof against a nonce it issued and spent. */
+  async prepareGuardian(ctx: AccountContext, body: GuardianPrepareBody): Promise<GuardianToSign> {
+    this.assertLive()
+    const { acc, live } = this.account(ctx, { readOnly: true })
+    if (ctx.remote) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'set up the recovery file from your account on Base')
+    const gate = this.guardianGate(acc)
+    if (gate) throw new HttpError(409, gate.code, gate.message)
+    return this.guardianRelay().prepareSetup({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
+  }
+
+  /** otto/mamoru#512: POST guardian. The passkey's signature over the held setup; the gate is asked again before the send. */
+  async submitGuardian(ctx: AccountContext, body: OwnerSignature): Promise<GuardianDone> {
+    this.assertLive()
+    const { acc, live } = this.account(ctx, { readOnly: true })
+    if (ctx.remote) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'set up the recovery file from your account on Base')
+    // Held from the gate to the confirmed setup: a remote registration or a sibling setup cannot start in between.
+    const release = this.ownerSetLock(ctx.accountKey)
+    if (!release) throw new HttpError(409, 'GUARDIAN_BUSY', 'your account is being updated, try again in a minute')
+    try {
+      const gate = this.guardianGate(acc)
+      if (gate) throw new HttpError(409, gate.code, gate.message)
+      const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn }, 'setup', body).catch((e) => this.backupRefusal(e))
+      // Recorded before anything else can start: from here no Safe of the account on another chain is set up.
+      const g = done.status.state === 'deployed' ? done.status.guardians[0] : undefined
+      if (g) {
+        acc.guardian = { address: getAddress(g), at: new Date().toISOString() }
+        this.store.save()
+      }
+      console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} guardian set${done.txHash ? ` tx ${done.txHash}` : ''}`)
+      return done
+    } finally {
+      release()
+    }
+  }
+
+  /**
+   * otto/mamoru#512: POST guardian/cancel/prepare. The live passkey stops a recovery that waits on this Safe. No gate but
+   * the request itself: an owner can always cancel, whatever else the account holds.
+   */
+  async prepareCancelRecovery(ctx: AccountContext): Promise<GuardianToSign> {
+    this.assertLive()
+    const { live } = this.account(ctx, { readOnly: true })
+    return this.guardianRelay().prepareCancel({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn }).catch((e) => this.backupRefusal(e))
+  }
+
+  /** otto/mamoru#512: POST guardian/cancel. */
+  async submitCancelRecovery(ctx: AccountContext, body: OwnerSignature): Promise<GuardianDone> {
+    this.assertLive()
+    const { live } = this.account(ctx, { readOnly: true })
+    const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn }, 'cancel', body).catch((e) => this.backupRefusal(e))
+    console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} recovery cancelled${done.txHash ? ` tx ${done.txHash}` : ''}`)
+    return done
   }
 
   siblingCapUsd(ctx: AccountContext): bigint | null {

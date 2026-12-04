@@ -118,8 +118,8 @@ describe.skipIf(!RUN)('backup owner through the relay on a Base fork (#507)', ()
       expect(await readSafe(pc as never, safe)).toMatchObject({ kind: 'safe', owners: [SIGNER], threshold: 1n })
 
       // 1. challenge
-      const ch = (await (await post('/challenge', { address: backupKey.address, kind: 'recovery-file' })).json()) as { nonce: string; message: string }
-      const proofBody = { nonce: ch.nonce, proof: { kind: 'recovery-file', address: backupKey.address, message: ch.message, signature: await backupKey.signMessage({ message: ch.message }) } }
+      const ch = (await (await post('/challenge', { address: backupKey.address, kind: 'wallet' })).json()) as { nonce: string; message: string }
+      const proofBody = { nonce: ch.nonce, proof: { kind: 'wallet', address: backupKey.address, message: ch.message, signature: await backupKey.signMessage({ message: ch.message }) } }
       // 2. prepare
       const pRes = await post('/prepare', proofBody)
       expect(pRes.status).toBe(200)
@@ -135,8 +135,8 @@ describe.skipIf(!RUN)('backup owner through the relay on a Base fork (#507)', ()
       expect(await readSafe(pc as never, safe)).toMatchObject({ owners: [SIGNER] })
 
       // the refused submit spent that prepare: prepare again with a fresh challenge
-      const ch2 = (await (await post('/challenge', { address: backupKey.address, kind: 'recovery-file' })).json()) as { nonce: string; message: string }
-      const p2 = (await (await post('/prepare', { nonce: ch2.nonce, proof: { kind: 'recovery-file', address: backupKey.address, message: ch2.message, signature: await backupKey.signMessage({ message: ch2.message }) } })).json()) as { prepareId: string; safeTxHash: Hex }
+      const ch2 = (await (await post('/challenge', { address: backupKey.address, kind: 'wallet' })).json()) as { nonce: string; message: string }
+      const p2 = (await (await post('/prepare', { nonce: ch2.nonce, proof: { kind: 'wallet', address: backupKey.address, message: ch2.message, signature: await backupKey.signMessage({ message: ch2.message }) } })).json()) as { prepareId: string; safeTxHash: Hex }
       // 3. submit: relayed on the fork
       const sig = assertion(passkey, p2.safeTxHash, p2.prepareId)
       const done = await post('', sig)
@@ -145,7 +145,7 @@ describe.skipIf(!RUN)('backup owner through the relay on a Base fork (#507)', ()
       expect(await readSafe(pc as never, safe)).toMatchObject({ kind: 'safe', owners: [backupKey.address, SIGNER], threshold: 1n, guard: zeroAddress })
       const recorded = h.db.raw.query('SELECT owners_json, backup_kind FROM account_owner_sets WHERE account_key = ?').get(accountKey) as { owners_json: string; backup_kind: string }
       expect(JSON.parse(recorded.owners_json)).toEqual([backupKey.address, SIGNER])
-      expect(recorded.backup_kind).toBe('recovery-file')
+      expect(recorded.backup_kind).toBe('wallet')
       // the same signed submit again: the prepare is gone
       expect((await post('', sig)).status).toBe(404)
 

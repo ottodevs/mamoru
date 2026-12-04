@@ -1,0 +1,322 @@
+import { describe, expect, test } from 'bun:test'
+import { decodeFunctionData, encodeFunctionResult, getAddress, pad, toHex, zeroAddress, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
+import type { AccountContext, Address, OwnerSignature } from '@mamoru/domain'
+import { address, baseRegistry, safeAbi } from '@mamoru/registry'
+import { POLICIES } from '@mamoru/policy'
+import { backupOwnerChallenge } from '@mamoru/account/backup-owner'
+import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
+import { webAuthnSigner } from '@mamoru/account/safe'
+import { cancelRecoveryTx, guardianSetupTx, isCancelRecoveryOnly, isGuardianSetupOnly, RECOVERY_MODULE, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
+import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
+import { BackupOwnerRefusal } from '../src/backup-owner.ts'
+import { GUARDIAN_PREPARE_TTL_MS, GuardianRelay, type GuardianAccount } from '../src/guardian.ts'
+import { HttpError, Operator, type OperatorConfig } from '../src/operator.ts'
+import { RemotePeer } from '../src/remote-peer.ts'
+import type { Relayer } from '../src/relayer.ts'
+import type { AccountState, StateStore } from '../src/state.ts'
+
+// otto/mamoru#512: the operator side of the recovery file as guardian on an existing account (setup and the passkey's
+// cancel), on a Safe and a SocialRecoveryModule answered by a fake node, with the software passkey. The same flow against
+// the deployed module on Base and Monad forks is packages/account/guardian/guardian.fork.test.ts (planGuardian, cancel).
+
+const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
+const SAFE7579 = address('Safe7579', baseRegistry)
+const SAFE = getAddress(`0x${'5a'.repeat(20)}`) as Address
+const RELAYER = getAddress(`0x${'ee'.repeat(20)}`) as Address
+const passkey = new SoftwarePasskey(PASSKEY_SCALARS.a1)
+const other = new SoftwarePasskey(PASSKEY_SCALARS.a2)
+const fileKey = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
+const walletKey = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d')
+const T0 = Date.parse('2026-12-04T10:00:00Z')
+
+function der(r: bigint, s: bigint): Uint8Array {
+  const int = (v: bigint) => {
+    let b = Buffer.from(v.toString(16).padStart(64, '0'), 'hex')
+    while (b.length > 1 && b[0] === 0 && !(b[1]! & 0x80)) b = b.subarray(1)
+    if (b[0]! & 0x80) b = Buffer.concat([Buffer.from([0]), b])
+    return Buffer.concat([Buffer.from([0x02, b.length]), b])
+  }
+  const body = Buffer.concat([int(r), int(s)])
+  return Buffer.concat([Buffer.from([0x30, body.length]), body])
+}
+const b64url = (b: Uint8Array | string) => Buffer.from(b).toString('base64url')
+function assertion(key: SoftwarePasskey, safeTxHash: Hex, prepareId: string): OwnerSignature {
+  const a = key.assert(safeTxHash)
+  return { prepareId, authenticatorData: b64url(Buffer.from(a.authenticatorData.slice(2), 'hex')), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(der(a.r, a.s)) }
+}
+
+type Chain = { code: boolean; owners: Address[]; nonce: bigint; modules: Address[]; enabled: boolean; guardians: Address[]; threshold: bigint; request: { newOwners: Address[]; executeAfter: bigint } | null }
+
+/** A Safe and the module on a fake node. `send` runs a setup or a cancel the way the chain would (nonce + 1). */
+function world(o: Partial<Chain> & { sendFails?: 'before' | 'after'; simulate?: boolean; unread?: boolean } = {}) {
+  const chain: Chain = { code: true, owners: [SIGNER], nonce: 3n, modules: [SAFE7579], enabled: false, guardians: [], threshold: 0n, request: null, ...o }
+  let now = T0
+  const sent: Hex[] = []
+  const client = {
+    getCode: async () => (chain.code ? '0x6080' : '0x'),
+    readContract: async ({ functionName }: { functionName: string }) => {
+      if (o.unread) throw new Error('HTTP 429')
+      switch (functionName) {
+        case 'getOwners':
+          return chain.owners
+        case 'getThreshold':
+          return 1n
+        case 'nonce':
+          return functionName === 'nonce' ? chain.nonce : 0n
+        case 'getModulesPaginated':
+          return [chain.modules, '0x0000000000000000000000000000000000000001']
+        case 'getStorageAt':
+          return pad('0x00', { size: 32 })
+        case 'isModuleEnabled':
+          return chain.enabled
+        case 'getGuardians':
+          return chain.guardians
+        case 'threshold':
+          return chain.threshold
+        case 'getRecoveryRequest':
+          return chain.request ? { guardiansApprovalCount: 1n, newThreshold: 1n, executeAfter: chain.request.executeAfter, newOwners: chain.request.newOwners } : { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
+        default:
+          throw new Error(functionName)
+      }
+    },
+    call: async () => ({ data: encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: o.simulate ?? true }) }),
+  } as unknown as PublicClient
+  // The module's nonce read shares the name with the Safe's: the Safe's is what the relay plans with.
+  const run = (data: Hex) => {
+    const exec = decodeFunctionData({ abi: safeAbi, data })
+    const to = getAddress(exec.args![0] as Address)
+    if (to === RECOVERY_MODULE && decodeFunctionData({ abi: socialRecoveryModuleAbi, data: exec.args![2] as Hex }).functionName === 'cancelRecovery') chain.request = null
+    else {
+      chain.enabled = true
+      if (!chain.modules.includes(RECOVERY_MODULE)) chain.modules = [RECOVERY_MODULE, ...chain.modules]
+      chain.guardians = [fileKey.address]
+      chain.threshold = 1n
+    }
+    chain.nonce += 1n
+  }
+  const relay = new GuardianRelay({
+    chainId: 8453,
+    registry: baseRegistry,
+    client,
+    relayer: () => RELAYER,
+    now: () => now,
+    send: async (tx) => {
+      sent.push(tx.data)
+      if (o.sendFails === 'before') throw new Error('provider refused')
+      run(tx.data)
+      if (o.sendFails === 'after') throw new Error('receipt timed out')
+      return { hash: `0x${'ab'.repeat(32)}`, receipt: { status: 'success', logs: [] } as unknown as TransactionReceipt }
+    },
+  })
+  return { chain, relay, sent, tick: (ms: number) => (now += ms) }
+}
+
+const account: GuardianAccount = { accountKey: 'acct-1', safe: SAFE, webauthn: { x: passkey.x, y: passkey.y } }
+
+async function proofFor(key = fileKey, o: { account?: Address; kind?: 'recovery-file' | 'wallet'; issuedAt?: string } = {}) {
+  const nonce = 'nonce-0000000001'
+  const issuedAt = o.issuedAt ?? new Date(T0).toISOString()
+  const message = backupOwnerChallenge({ account: o.account ?? SAFE, backup: key.address, nonce, issuedAt })
+  return { guardian: key.address, nonce, issuedAt, proof: { kind: o.kind ?? 'recovery-file', address: key.address, message, signature: await key.signMessage({ message }) } }
+}
+
+async function refusal(p: Promise<unknown>): Promise<string> {
+  try {
+    await p
+  } catch (e) {
+    if (e instanceof BackupOwnerRefusal || e instanceof HttpError) return e.code
+    throw e
+  }
+  return 'OK'
+}
+
+describe('recovery file as guardian, operator relay (#512)', () => {
+  test('setup: prepares only enableModule + addGuardianWithThreshold(file, 1), sends it with the passkey signature; owners unchanged', async () => {
+    const w = world()
+    const p = await w.relay.prepareSetup(account, await proofFor())
+    expect(p).toMatchObject({ action: 'setup', guardian: fileKey.address, enables: true, chainId: 8453, safe: SAFE })
+    const tx = { ...p.tx, value: 0n, nonce: 3n }
+    expect(tx).toEqual({ ...guardianSetupTx(SAFE, fileKey.address, 3n, { registry: baseRegistry }), value: 0n })
+    expect(isGuardianSetupOnly(tx, SAFE, fileKey.address, baseRegistry)).toBe(true)
+    const done = await w.relay.submit(account, 'setup', assertion(passkey, p.safeTxHash, p.prepareId))
+    expect(done.status).toMatchObject({ state: 'deployed', owners: [SIGNER.toLowerCase()], moduleEnabled: true, guardians: [fileKey.address.toLowerCase()], guardianThreshold: '1', request: null, methods: { signing: 1, recovery: 1, ok: true } })
+    expect(w.sent).toHaveLength(1)
+    expect(w.chain.owners).toEqual([SIGNER])
+  })
+
+  test('setup with the module already on: the add alone', async () => {
+    const w = world({ enabled: true, modules: [RECOVERY_MODULE, SAFE7579] })
+    const p = await w.relay.prepareSetup(account, await proofFor())
+    expect(p.enables).toBe(false)
+    expect(p.tx.to).toBe(RECOVERY_MODULE)
+  })
+
+  test('refused when a guardian already exists, this one or another, or a recovery waits', async () => {
+    expect(await refusal(world({ enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [fileKey.address], threshold: 1n }).relay.prepareSetup(account, await proofFor()))).toBe('GUARDIAN_PRESENT')
+    expect(await refusal(world({ enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [walletKey.address], threshold: 1n }).relay.prepareSetup(account, await proofFor()))).toBe('GUARDIAN_BLOCKED')
+    expect(await refusal(world({ enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [walletKey.address], threshold: 1n, request: { newOwners: [walletKey.address], executeAfter: 9n } }).relay.prepareSetup(account, await proofFor()))).toBe('GUARDIAN_BLOCKED')
+  })
+
+  test('refused: the file is an owner, an unknown module, not deployed, not read', async () => {
+    expect(await refusal(world({ owners: [fileKey.address, SIGNER] }).relay.prepareSetup(account, await proofFor()))).toBe('GUARDIAN_BLOCKED')
+    expect(await refusal(world({ modules: [SAFE7579, walletKey.address] }).relay.prepareSetup(account, await proofFor()))).toBe('GUARDIAN_BLOCKED')
+    expect(await refusal(world({ code: false }).relay.prepareSetup(account, await proofFor()))).toBe('GUARDIAN_SAFE_NOT_DEPLOYED')
+    expect(await refusal(world({ unread: true }).relay.prepareSetup(account, await proofFor()))).toBe('GUARDIAN_READ_UNAVAILABLE')
+  })
+
+  test('the proof: missing, for another address, a wallet, for another account, too old', async () => {
+    const w = world()
+    expect(await refusal(w.relay.prepareSetup(account, { guardian: fileKey.address }))).toBe('GUARDIAN_PROOF_MISSING')
+    expect(await refusal(w.relay.prepareSetup(account, { ...(await proofFor(walletKey)), guardian: fileKey.address }))).toBe('GUARDIAN_PROOF_MISMATCH')
+    expect(await refusal(w.relay.prepareSetup(account, await proofFor(fileKey, { kind: 'wallet' })))).toBe('GUARDIAN_PROOF_MISMATCH')
+    expect(await refusal(w.relay.prepareSetup(account, await proofFor(fileKey, { account: getAddress(`0x${'5b'.repeat(20)}`) })))).toBe('GUARDIAN_PROOF_WRONG_MESSAGE')
+    expect(await refusal(w.relay.prepareSetup(account, await proofFor(fileKey, { issuedAt: new Date(T0 - 11 * 60_000).toISOString() })))).toBe('GUARDIAN_PROOF_EXPIRED')
+    for (const g of [zeroAddress, SAFE, SIGNER, RECOVERY_MODULE]) expect(await refusal(w.relay.prepareSetup(account, { ...(await proofFor()), guardian: g }))).toBe('GUARDIAN_NOT_ALLOWED')
+    expect(w.relay.held()).toBe(0)
+  })
+
+  test('submit: another passkey, single use, expiry, stale nonce, a refusing simulation; nothing sent', async () => {
+    const w = world()
+    const p = await w.relay.prepareSetup(account, await proofFor())
+    expect(await refusal(w.relay.submit(account, 'setup', assertion(other, p.safeTxHash, p.prepareId)))).toBe('BAD_SIGNATURE')
+    expect(await refusal(w.relay.submit(account, 'setup', assertion(passkey, p.safeTxHash, p.prepareId)))).toBe('PREPARE_NOT_FOUND')
+    const p2 = await w.relay.prepareSetup(account, await proofFor())
+    // A setup prepare is not a cancel.
+    expect(await refusal(w.relay.submit(account, 'cancel', assertion(passkey, p2.safeTxHash, p2.prepareId)))).toBe('PREPARE_NOT_FOUND')
+    const p3 = await w.relay.prepareSetup(account, await proofFor())
+    w.tick(GUARDIAN_PREPARE_TTL_MS + 1)
+    expect(await refusal(w.relay.submit(account, 'setup', assertion(passkey, p3.safeTxHash, p3.prepareId)))).toBe('PREPARE_EXPIRED')
+    const p4 = await w.relay.prepareSetup(account, await proofFor(fileKey, { issuedAt: new Date(T0 + GUARDIAN_PREPARE_TTL_MS + 1).toISOString() }))
+    w.chain.nonce = 4n
+    expect(await refusal(w.relay.submit(account, 'setup', assertion(passkey, p4.safeTxHash, p4.prepareId)))).toBe('GUARDIAN_STALE')
+    const s = world({ simulate: false })
+    const p5 = await s.relay.prepareSetup(account, await proofFor())
+    expect(await refusal(s.relay.submit(account, 'setup', assertion(passkey, p5.safeTxHash, p5.prepareId)))).toBe('GUARDIAN_SIMULATION_FAILED')
+    expect(w.sent).toHaveLength(0)
+    expect(s.sent).toHaveLength(0)
+  })
+
+  test('a send that errors but landed is done; one that did not land is a failure', async () => {
+    const after = world({ sendFails: 'after' })
+    const p = await after.relay.prepareSetup(account, await proofFor())
+    expect((await after.relay.submit(account, 'setup', assertion(passkey, p.safeTxHash, p.prepareId))).state).toBe('done')
+    const before = world({ sendFails: 'before' })
+    const q = await before.relay.prepareSetup(account, await proofFor())
+    expect(await refusal(before.relay.submit(account, 'setup', assertion(passkey, q.safeTxHash, q.prepareId)))).toBe('GUARDIAN_SEND_FAILED')
+  })
+
+  test('cancel: only while a recovery waits; exactly cancelRecovery(), signed by the passkey; the request is gone', async () => {
+    const pending = { enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [fileKey.address], threshold: 1n }
+    expect(await refusal(world(pending).relay.prepareCancel(account))).toBe('NO_RECOVERY_PENDING')
+    const w = world({ ...pending, request: { newOwners: [walletKey.address], executeAfter: 9_999n } })
+    const p = await w.relay.prepareCancel(account)
+    expect(p.action).toBe('cancel')
+    const tx = { ...p.tx, value: 0n, nonce: 3n }
+    expect(tx).toEqual({ ...cancelRecoveryTx(3n, baseRegistry), value: 0n })
+    expect(isCancelRecoveryOnly(tx, baseRegistry)).toBe(true)
+    expect(await refusal(w.relay.submit(account, 'cancel', assertion(other, p.safeTxHash, p.prepareId)))).toBe('BAD_SIGNATURE')
+    const q = await w.relay.prepareCancel(account)
+    const done = await w.relay.submit(account, 'cancel', assertion(passkey, q.safeTxHash, q.prepareId))
+    expect(done.status).toMatchObject({ state: 'deployed', request: null })
+    expect(w.sent).toHaveLength(1)
+  })
+
+  test('status is read from chain', async () => {
+    expect(await world({ code: false }).relay.status(account)).toEqual({ state: 'not-deployed', chainId: 8453, safe: SAFE.toLowerCase() })
+    expect(await world({ unread: true }).relay.status(account)).toEqual({ state: 'not-read', chainId: 8453, safe: SAFE.toLowerCase() })
+    expect(await world().relay.status(account)).toMatchObject({ state: 'deployed', moduleEnabled: false, guardians: [], methods: { ok: false } })
+  })
+})
+
+// ---- the gate, the record, and no other-chain Safe after a guardian ------------------------------------------------------
+
+const ctx: AccountContext = {
+  accountKey: 'k',
+  chainId: 8453,
+  address: counterfactualAddress(accountSetup([SIGNER], 7n, webAuthnSigner(passkey.x, passkey.y))),
+  owners: [SIGNER],
+  saltNonce: '7',
+  passkey: { credentialId: 'unit', x: toHex(passkey.x, { size: 32 }), y: toHex(passkey.y, { size: 32 }) },
+}
+
+function operator() {
+  const w = world()
+  const deps = (w.relay as unknown as { deps: { client: PublicClient; send: Relayer['send'] } }).deps
+  // The operator's relayer runs on the same fake chain.
+  const relayer = { address: RELAYER, send: (tx: { to: Address; data: Hex }) => deps.send(tx) } as unknown as Relayer
+  const client = deps.client
+  const state = { accounts: {} as Record<string, AccountState> }
+  const store = { state, save: () => {} } as unknown as StateStore
+  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1 } as OperatorConfig
+  const op = new Operator(cfg, client, relayer, store)
+  const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
+  state.accounts[ctx.accountKey] = acc
+  return { op, acc, w }
+}
+
+async function gateBody() {
+  const nonce = 'gate-nonce-000001'
+  const issuedAt = new Date().toISOString()
+  const message = backupOwnerChallenge({ account: ctx.address as Address, backup: fileKey.address, nonce, issuedAt })
+  return { guardian: fileKey.address, nonce, issuedAt, proof: { kind: 'recovery-file', address: fileKey.address, message, signature: await fileKey.signMessage({ message }) } }
+}
+
+describe('guardian gate and what it blocks after (#512)', () => {
+  test('a Base account with no other Safe is offered the setup', async () => {
+    const { op } = operator()
+    expect((await op.prepareGuardian(ctx, await gateBody())).action).toBe('setup')
+  })
+
+  test('refused: a Safe on another network, a sibling, an owner change running, a guardian set at creation', async () => {
+    const a = operator()
+    a.acc.remote = { chainId: 143, address: getAddress(`0x${'4e'.repeat(20)}`) as Hex, spec: { chainId: 143, policyId: 'x', sessionKey: zeroAddress, validAfter: 0, validUntil: 1, capUsdc: '0' }, permissionIds: [] }
+    expect(await refusal(a.op.prepareGuardian(ctx, await gateBody()))).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
+    const b = operator()
+    b.op.siblingStarted = () => true
+    expect(await refusal(b.op.prepareGuardian(ctx, await gateBody()))).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
+    const c = operator()
+    c.acc.oneAuth = { ownerMove: { owners: [SIGNER], step: 'draining', at: '', updatedAt: '' } } as unknown as AccountState['oneAuth']
+    expect(await refusal(c.op.prepareGuardian(ctx, await gateBody()))).toBe('GUARDIAN_BUSY')
+    const d = operator()
+    d.acc.ctx = { ...ctx, guardian: fileKey.address }
+    expect(await refusal(d.op.prepareGuardian(ctx, await gateBody()))).toBe('GUARDIAN_PRESENT')
+  })
+
+  test('a confirmed setup is recorded; from then on no sibling and no remote Safe is set up', async () => {
+    const { op, acc, w } = operator()
+    expect(op.guardianBlocksRemote(ctx.accountKey)).toBeNull()
+    const p = await op.prepareGuardian(ctx, await gateBody())
+    expect((await op.submitGuardian(ctx, assertion(passkey, p.safeTxHash, p.prepareId))).state).toBe('done')
+    expect(w.sent).toHaveLength(1)
+    expect(acc.guardian?.address).toBe(fileKey.address)
+    expect(op.guardianBlocksRemote(ctx.accountKey)).not.toBeNull()
+    ;(op as unknown as { oneAuthOnly: () => boolean }).oneAuthOnly = () => true
+    expect(op.siblingInScope(ctx)).toBe(false)
+    const peer = new RemotePeer(143, 'http://127.0.0.1:1', 's', async () => {
+      throw new Error('never asked')
+    })
+    peer.guard = (k) => op.guardianBlocksRemote(k)
+    await expect(peer.key(ctx)).rejects.toThrow('recovery guardian')
+    await expect(peer.provision({ ...ctx, accountKey: `${ctx.accountKey}@143` })).rejects.toThrow('recovery guardian')
+    await expect(peer.migrateV4({ ...ctx, accountKey: `${ctx.accountKey}@143` }, 'prepare', {})).rejects.toThrow('recovery guardian')
+    // The guard of another account does not trip.
+    expect(op.guardianBlocksRemote('other')).toBeNull()
+  })
+
+  test('a guardian found on chain but not recorded (lost state) is recorded at the status read', async () => {
+    const { op, acc, w } = operator()
+    Object.assign(w.chain, { enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [fileKey.address], threshold: 1n })
+    expect(acc.guardian).toBeUndefined()
+    await op.guardianStatus(ctx)
+    expect(acc.guardian?.address).toBe(fileKey.address)
+    expect(op.guardianBlocksRemote(ctx.accountKey)).not.toBeNull()
+  })
+
+  test('the cancel has no gate: an account with a remote still cancels', async () => {
+    const { op, acc, w } = operator()
+    acc.remote = { chainId: 143, address: getAddress(`0x${'4e'.repeat(20)}`) as Hex, spec: { chainId: 143, policyId: 'x', sessionKey: zeroAddress, validAfter: 0, validUntil: 1, capUsdc: '0' }, permissionIds: [] }
+    Object.assign(w.chain, { enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [fileKey.address], threshold: 1n, request: { newOwners: [walletKey.address], executeAfter: 9n } })
+    expect((await op.prepareCancelRecovery(ctx)).action).toBe('cancel')
+  })
+})
