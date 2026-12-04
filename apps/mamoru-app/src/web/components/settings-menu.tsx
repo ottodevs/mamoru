@@ -264,7 +264,7 @@ export function LockScreen({ lock }: { lock: LockRecord }) {
   const api = useApi()
   const qc = useQueryClient()
   const navigate = useNavigate()
-  const out = useLogOut()
+  const out = useLogOut({ fromLockedScreen: true })
   const ready = useSignInChallenge(true)
   const [busy, setBusy] = useState(false)
   const [problem, setProblem] = useState<SignInProblem | null>(null)
