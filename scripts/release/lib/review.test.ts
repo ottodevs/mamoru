@@ -1,0 +1,80 @@
+import { describe, expect, it } from 'bun:test'
+import { readSettledPr } from './review.ts'
+
+type Pr = { headRefOid: string; title: string }
+
+/** A fake GitHub whose head answers come from a script, one per `gh` read, in call order. */
+function fakeGh(views: string[], heads: string[], diffs: (string | Error)[] = []) {
+  const calls: string[] = []
+  const slept: number[] = []
+  let v = 0
+  let h = 0
+  let d = 0
+  return {
+    calls,
+    slept,
+    io: {
+      view: async (): Promise<Pr> => {
+        calls.push('view')
+        return { headRefOid: views[v++]!, title: 't' }
+      },
+      diff: async () => {
+        calls.push('diff')
+        const x = diffs[d++] ?? `diff@${views[v - 1]}`
+        if (x instanceof Error) throw x
+        return x
+      },
+      head: async () => {
+        calls.push('head')
+        return `${heads[h++]!}\n`
+      },
+      sleep: async (ms: number) => {
+        slept.push(ms)
+      },
+    },
+  }
+}
+
+describe('readSettledPr (otto/mamoru#509)', () => {
+  it('a head that does not move is read once, with no wait', async () => {
+    const gh = fakeGh(['aaa1111'], ['aaa1111'])
+    const r = await readSettledPr(gh.io)
+    expect(r).toEqual({ pr: { headRefOid: 'aaa1111', title: 't' }, diff: 'diff@aaa1111' })
+    expect(gh.calls).toEqual(['view', 'diff', 'head'])
+    expect(gh.slept).toEqual([])
+  })
+
+  it('right after a push: the head moves between the reads, it waits and pairs the new head with the new diff', async () => {
+    // First view still sees the old head; GitHub moves it before the second read. The next attempt is consistent.
+    const gh = fakeGh(['old0000', 'new1111'], ['new1111', 'new1111'])
+    const r = await readSettledPr(gh.io, { tries: 6, waitMs: 5_000 })
+    expect(r).toEqual({ pr: { headRefOid: 'new1111', title: 't' }, diff: 'diff@new1111' })
+    expect(gh.calls).toEqual(['view', 'diff', 'head', 'view', 'diff', 'head'])
+    expect(gh.slept).toEqual([5_000])
+  })
+
+  it('a gh read that fails is retried the same way', async () => {
+    const gh = fakeGh(['abc1234', 'abc1234'], ['abc1234'], [new Error('HTTP 502\nmore'), 'the diff'])
+    const r = await readSettledPr(gh.io, { tries: 3, waitMs: 10 })
+    expect(r).toEqual({ pr: { headRefOid: 'abc1234', title: 't' }, diff: 'the diff' })
+    expect(gh.slept).toEqual([10])
+  })
+
+  it('a head that keeps moving stops after `tries` reads, with every move in the reason and no wait after the last', async () => {
+    const gh = fakeGh(['a000000', 'b000000', 'c000000'], ['b000000', 'c000000', 'd000000'])
+    const r = await readSettledPr(gh.io, { tries: 3, waitMs: 1 })
+    expect('error' in r).toBe(true)
+    if (!('error' in r)) return
+    expect(r.error).toContain('no stable head after 3 reads')
+    expect(r.error).toContain('a000000 -> b000000')
+    expect(r.error).toContain('c000000 -> d000000')
+    expect(gh.slept).toEqual([1, 1])
+  })
+
+  it('logs each wait so the operator sees why it is slow', async () => {
+    const lines: string[] = []
+    const gh = fakeGh(['old0000', 'new1111'], ['new1111', 'new1111'])
+    await readSettledPr({ ...gh.io, log: (l) => lines.push(l) }, { tries: 2, waitMs: 5_000 })
+    expect(lines).toEqual(['head moved old0000 -> new1111 while reading the PR: waiting 5s for GitHub to settle (1/2)'])
+  })
+})

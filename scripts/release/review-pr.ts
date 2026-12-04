@@ -12,7 +12,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 const EXCL = { flag: 'wx', mode: 0o600 } as const
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { finalMessage, parseVerdict, pickModel, reviewPrompt } from './lib/review.ts'
+import { finalMessage, parseVerdict, pickModel, readSettledPr, reviewPrompt } from './lib/review.ts'
 import { REVIEW_LOCK, underFlock } from './lib/lease.ts'
 
 const HOME = process.env.HOME!
@@ -26,6 +26,8 @@ const opt = (name: string, dflt: string) => {
   return i >= 0 ? (argv[i + 1] ?? dflt) : dflt
 }
 function stop(why: string): never {
+  // On both streams: `git push && bun run review:pr <n>` in one terminal line may show only one of them.
+  console.log(`review:pr: ${why}`)
   console.error(`review:pr: ${why}`)
   process.exit(1)
 }
@@ -70,18 +72,19 @@ const picked = pickModel(opt('model', 'auto'), last, await seatRemaining())
 if ('error' in picked) stop(picked.error)
 const model = picked.model
 
-const pr = JSON.parse(await $`gh pr view ${number} -R ${REPO} --json title,body,headRefOid,state,comments`.text()) as {
-  title: string
-  body: string
-  headRefOid: string
-  state: string
-  comments: { body: string }[]
-}
+type Pr = { title: string; body: string; headRefOid: string; state: string; comments: { body: string }[] }
+// The diff and the checkout must be the same revision: a push in between would review one against the other. Right
+// after a push GitHub's head lags a few seconds, so a moved head is read again before it is an error (otto/mamoru#509).
+const settled = await readSettledPr<Pr>({
+  view: async () => JSON.parse(await $`gh pr view ${number} -R ${REPO} --json title,body,headRefOid,state,comments`.text()) as Pr,
+  diff: () => $`gh pr diff ${number} -R ${REPO}`.text(),
+  head: () => $`gh pr view ${number} -R ${REPO} --json headRefOid -q .headRefOid`.text(),
+  sleep: (ms) => Bun.sleep(ms),
+  log: (line) => console.log(`review:pr #${number}: ${line}`),
+})
+if ('error' in settled) stop(`PR #${number}: ${settled.error}`)
+const { pr, diff } = settled
 if (pr.state !== 'OPEN') stop(`PR #${number} is ${pr.state}`)
-const diff = await $`gh pr diff ${number} -R ${REPO}`.text()
-// The diff and the checkout must be the same revision: a push in between would review one against the other.
-const headAfter = (await $`gh pr view ${number} -R ${REPO} --json headRefOid -q .headRefOid`.text()).trim()
-if (headAfter !== pr.headRefOid) stop(`PR #${number} moved (${pr.headRefOid.slice(0, 7)} -> ${headAfter.slice(0, 7)}) while the review was being prepared: run it again`)
 const previous = pr.comments.map((c) => c.body).filter((b) => /independent review|VERDICT|APTO|NO-GO/i.test(b)).slice(-2).map((b) => b.slice(0, 12_000))
 
 const work = mkdtempSync(join(tmpdir(), `review-${number}-`))

@@ -57,3 +57,37 @@ export function reviewPrompt(p: { number: number; title: string; body: string; d
     .filter((l) => l !== '')
     .join('\n\n')
 }
+
+/** How often and how long `review:pr` waits for GitHub to settle on one head before it gives up. */
+export const SETTLE_TRIES = 6
+export const SETTLE_WAIT_MS = 5_000
+
+/**
+ * The PR, its diff and its head, read so that all three are the same revision. Right after a push GitHub moves
+ * `headRefOid` a few seconds late, so a read of the PR before `gh pr diff` and one after can name different heads
+ * (otto/mamoru#509). When they differ, or a read fails, this waits `waitMs` and reads all three again, up to `tries`
+ * times; only a head that keeps moving (or reads that keep failing) is an error. The diff is never paired with a head read on another attempt.
+ */
+export async function readSettledPr<P extends { headRefOid: string }>(
+  io: { view: () => Promise<P>; diff: () => Promise<string>; head: () => Promise<string>; sleep: (ms: number) => Promise<void>; log?: (line: string) => void },
+  { tries = SETTLE_TRIES, waitMs = SETTLE_WAIT_MS } = {},
+): Promise<{ pr: P; diff: string } | { error: string }> {
+  const seen: string[] = []
+  for (let attempt = 1; attempt <= tries; attempt++) {
+    try {
+      const pr = await io.view()
+      const diff = await io.diff()
+      const after = (await io.head()).trim()
+      if (after === pr.headRefOid) return { pr, diff }
+      seen.push(`head moved ${pr.headRefOid.slice(0, 7)} -> ${after.slice(0, 7)}`)
+    } catch (err) {
+      // A `gh` read that fails (GitHub still computing the new head's diff, a network blip) is read again the same way.
+      seen.push(`read failed: ${(err instanceof Error ? err.message : String(err)).split('\n')[0]!.slice(0, 200)}`)
+    }
+    if (attempt < tries) {
+      io.log?.(`${seen.at(-1)} while reading the PR: waiting ${waitMs / 1000}s for GitHub to settle (${attempt}/${tries})`)
+      await io.sleep(waitMs)
+    }
+  }
+  return { error: `no stable head after ${tries} reads (${seen.join('; ')}): run it again once the pushes stop` }
+}
