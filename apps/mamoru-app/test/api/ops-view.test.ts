@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import type { OwnerResponse, SessionView } from '@mamoru/domain'
 import { LINK_MAX_TTL_SECONDS, OPS_VIEW_COOKIE, VIEW_TTL_SECONDS, viewLinkHash } from '../../src/api/auth/ops-view.ts'
-import { harness, register, sessionCookie, PASSKEY_A, PASSKEY_B } from './helpers.ts'
+import { Hono } from 'hono'
+import { DeviceSessionAuth } from '../../src/api/auth/device-session.ts'
+import type { AppEnv } from '../../src/api/context.ts'
+import { harness, register, sessionCookie, PASSKEY_A, PASSKEY_B, SECRET } from './helpers.ts'
 
 // otto/mamoru#485: /ops opens an account's Home and Portfolio read-only. One link per view, spent once; the view reads
 // what the owner reads and writes nothing.
@@ -21,12 +24,12 @@ async function onboard(h: H, passkey = PASSKEY_A) {
 }
 
 /** What /ops does: a random token, its hash in D1 with the operator who asked. */
-async function issue(h: H, accountKey: string, opts: { created?: number; ttl?: number; viewer?: string } = {}): Promise<string> {
+async function issue(h: H, accountKey: string, opts: { created?: number; ttl?: number; viewer?: string; env?: string } = {}): Promise<string> {
   const token = b64url(crypto.getRandomValues(new Uint8Array(32)))
   const created = opts.created ?? unix(T0)
   h.db.raw
-    .query('INSERT INTO ops_views (token_hash, account_key, viewer, created_at, expires_at) VALUES (?, ?, ?, ?, ?)')
-    .run(await viewLinkHash(token), accountKey, opts.viewer ?? 'ops@example.test', created, created + (opts.ttl ?? 5 * 60))
+    .query('INSERT INTO ops_views (token_hash, account_key, viewer, env, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(await viewLinkHash(token), accountKey, opts.viewer ?? 'ops@example.test', opts.env ?? 'prod', created, created + (opts.ttl ?? 5 * 60))
   return token
 }
 
@@ -175,6 +178,63 @@ describe('ops view link', () => {
       expect((await res.json()) as unknown).toEqual(READ_ONLY)
     }
     for (const path of ['/api/config', '/api/session', `/api/accounts/${owner.accountKey}/dashboard`]) expect((await h.request(path, { cookie: view })).status).toBe(200)
+  })
+
+  test('opens only on the app the link was made for, for an account of that app (prod and beta share D1)', async () => {
+    const h = harness(() => T0)
+    const { owner } = await onboard(h)
+    const betaLink = await open(h, await issue(h, owner.accountKey, { env: 'beta' }))
+    expect(betaLink.status).toBe(404)
+    expect(betaLink.headers.getSetCookie()).toEqual([])
+    // A link made for prod, for an account born on beta: refused too.
+    h.db.raw.query("UPDATE accounts SET env = 'beta' WHERE account_key = ?").run(owner.accountKey)
+    expect((await open(h, await issue(h, owner.accountKey))).status).toBe(404)
+    // The table refuses any other environment.
+    await expect(issue(h, owner.accountKey, { env: 'dev' })).rejects.toThrow()
+  })
+
+  test('the view is validated once: a clock that moves between the guard and the session never lets a write run as the owner', async () => {
+    let calls = 0
+    // Expired at the guard (the request's first look at the clock), valid at any later look.
+    let skew = false
+    const h = harness(() => (skew && calls++ === 0 ? new Date(T0.getTime() + (VIEW_TTL_SECONDS + 1) * 1000) : T0))
+    const { owner } = await onboard(h)
+    const view = await opened(h, owner.accountKey)
+    skew = true
+    calls = 0
+    const res = await h.post('/api/onboarding/recovery-ack', { accountKey: owner.accountKey }, { cookie: view })
+    expect(res.status).toBe(401)
+    expect(h.db.raw.query('SELECT recovery_ack_at FROM accounts WHERE account_key = ?').get(owner.accountKey)).toEqual({ recovery_ack_at: null })
+  })
+
+  test('a view whose owner is gone is no session at all, never the browser session beside it', async () => {
+    const h = harness(() => T0)
+    const a = await onboard(h)
+    const b = await onboard(h, PASSKEY_B)
+    const view = await opened(h, a.owner.accountKey)
+    h.db.raw.exec('PRAGMA foreign_keys = OFF')
+    h.db.raw.query('DELETE FROM users WHERE user_id = (SELECT user_id FROM accounts WHERE account_key = ?)').run(a.owner.accountKey)
+    expect((await h.request('/api/session', { cookie: `${b.cookie}; ${view}` })).status).toBe(401)
+    expect((await h.request(`/api/accounts/${b.owner.accountKey}/dashboard`, { cookie: `${b.cookie}; ${view}` })).status).toBe(403)
+  })
+
+  test('defence in depth: the session itself gives a view nothing outside what a view may send', async () => {
+    const h = harness(() => T0)
+    const { owner } = await onboard(h)
+    const userId = (h.db.raw.query('SELECT user_id FROM accounts WHERE account_key = ?').get(owner.accountKey) as { user_id: string }).user_id
+    const auth = new DeviceSessionAuth(h.db, SECRET, () => T0)
+    const app = new Hono<AppEnv>()
+    app.use('*', async (c, next) => {
+      c.set('opsView', { userId, accountKey: owner.accountKey, issued: Math.floor(T0.getTime() / 1000) })
+      await next()
+    })
+    app.all('*', async (c) => c.json(await auth.current(c)))
+    const ask = async (path: string, method = 'GET') => (await app.request(`https://app.mamoru.lol${path}`, { method })).json()
+    expect(await ask('/api/session')).toEqual({ userId, readOnly: true })
+    expect(await ask(`/api/accounts/${owner.accountKey}/dashboard`)).toEqual({ userId, readOnly: true })
+    expect(await ask('/api/onboarding/recovery-ack', 'POST')).toBeNull()
+    expect(await ask(`/api/onboarding/kit?accountKey=${owner.accountKey}`)).toBeNull()
+    expect(await ask(`/api/accounts/${crypto.randomUUID()}/dashboard`)).toBeNull()
   })
 
   test('the view is not the owner activity, is never renewed, and ends after its time or on request', async () => {

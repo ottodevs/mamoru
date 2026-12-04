@@ -11,6 +11,7 @@ CREATE TABLE ops_views (
   token_hash TEXT PRIMARY KEY CHECK (length(token_hash) = 64),
   account_key TEXT NOT NULL,   -- the account (accounts.account_key) to view; its owner's Home opens
   viewer TEXT NOT NULL,        -- the /ops operator who asked for the view (their allowlisted sign-in)
+  env TEXT NOT NULL CHECK (env IN ('prod', 'beta')), -- the app the view opens on (accounts.env); refused on the other
   created_at INTEGER NOT NULL, -- unix seconds
   expires_at INTEGER NOT NULL, -- unix seconds; at most ten minutes after created_at
   opened_at INTEGER,           -- unix seconds the view was opened; NULL while unused
