@@ -11,7 +11,7 @@ const DAY = 86_400
 const D0 = Date.parse(`${BACKFILL_FROM}T00:00:00Z`) / 1000
 const idx = (s: number) => Math.round((s - D0) / DAY)
 const dayAt = (s: number) => new Date(s * 1000).toISOString().slice(0, 10)
-function llama(opts: { quoteAt?: () => number; skip?: Set<string>; down?: { chart?: boolean; current?: boolean } } = {}) {
+function llama(opts: { quoteAt?: () => number; quoteOf?: (coin: string) => number | undefined; skip?: Set<string>; down?: { chart?: boolean; current?: boolean }; failOn?: Set<string> } = {}) {
   const calls: string[] = []
   const fetcher: Fetcher = async (url) => {
     calls.push(url)
@@ -19,11 +19,14 @@ function llama(opts: { quoteAt?: () => number; skip?: Set<string>; down?: { char
     if (u.pathname.startsWith('/prices/current/')) {
       if (opts.down?.current) return new Response('rate limited', { status: 429 })
       const ts = opts.quoteAt?.() ?? Math.floor(Date.now() / 1000)
-      return Response.json({ coins: { 'coingecko:ethereum': { price: 2500, timestamp: ts }, 'coingecko:bitcoin': { price: 70_000, timestamp: ts } } })
+      const q = (coin: string, price: number) => ({ price, timestamp: opts.quoteOf?.(coin) ?? ts })
+      return Response.json({ coins: { 'coingecko:ethereum': q('coingecko:ethereum', 2500), 'coingecko:bitcoin': q('coingecko:bitcoin', 70_000) } })
     }
     if (opts.down?.chart) return new Response('down', { status: 503 })
     const start = Number(u.searchParams.get('start'))
     const span = Number(u.searchParams.get('span'))
+    // `failOn`: a request covering one of these closed days fails (503).
+    for (let i = 0; i < span; i++) if (opts.failOn?.has(dayAt(start + i * DAY - DAY))) return new Response('down', { status: 503 })
     if (span * 2 > 500) return Response.json({ message: 'too many points' }, { status: 400 })
     const pts = (base: number) =>
       Array.from({ length: span }, (_, i) => start + i * DAY)
@@ -124,7 +127,7 @@ describe('price store (otto/mamoru#519)', () => {
     expect(row(db, 'ETH', '2026-08-12')!.usd).toBe(2500)
   })
 
-  test('a chart failure throws, writes nothing, and is retried at the next tick', async () => {
+  test('a chart failure throws, writes nothing, backs its days off, and they are asked again after it', async () => {
     const db = memoryD1()
     const down = { chart: true }
     const { fetcher, calls } = llama({ down })
@@ -133,18 +136,43 @@ describe('price store (otto/mamoru#519)', () => {
     down.chart = false
     calls.length = 0
     await refreshPrices(db, fetcher, at('2026-08-11T15:10:00Z'))
+    expect(calls.filter((c) => c.includes('/chart/')).length).toBe(0)
+    await refreshPrices(db, fetcher, at('2026-08-11T17:05:00Z'))
     expect(closes(db)).toBe(20)
   })
 
-  test('the cron keeps the store only while vs_benchmarks is on for anyone, from the flags the tick already read', async () => {
+  test('review #530 r3 (3): a failing chunk backs off and the run goes on to older gaps', async () => {
+    const db = memoryD1()
+    // 400 closed days: two chunks, newest first; the newest fails.
+    const { fetcher, calls } = llama({ failOn: new Set([dayAt(D0 + 399 * DAY)]) })
+    await expect(refreshPrices(db, fetcher, new Date((D0 + 400 * DAY + 3600) * 1000))).rejects.toThrow('503')
+    expect(calls.filter((c) => c.includes('/chart/')).length).toBe(2)
+    expect(closes(db)).toBe(2 * (400 - CHART_DAYS_MAX)) // the older chunk, written
+    expect((db.raw.query(`SELECT COUNT(*) AS n FROM price_gap`).get() as { n: number }).n).toBe(CHART_DAYS_MAX) // the failed one, backed off
+  })
+
+  test('review #530 r3 (2): the live quote is tracked per asset: one asset\'s quote does not stand for another\'s', async () => {
+    const db = memoryD1()
+    let btcAt: number | undefined = secs('2026-08-10T23:59:00Z') // BTC's quote still yesterday's: kept off the close
+    const { fetcher, calls } = llama({ quoteAt: () => secs('2026-08-11T00:09:00Z'), quoteOf: (c) => (c === 'coingecko:bitcoin' ? btcAt : undefined) })
+    await refreshPrices(db, fetcher, at('2026-08-11T00:10:00Z'))
+    expect(row(db, 'ETH', '2026-08-11')!.source).toBe('llama:current')
+    expect(row(db, 'BTC', '2026-08-11')).toBeNull()
+    btcAt = secs('2026-08-11T00:19:00Z')
+    calls.length = 0
+    await refreshPrices(db, fetcher, at('2026-08-11T00:20:00Z'))
+    expect(calls.map((c) => new URL(c).pathname.split('/')[1])).toEqual(['prices']) // asked again for BTC
+    expect(row(db, 'BTC', '2026-08-11')).toEqual({ usd: 70_000, source: 'llama:current' })
+    calls.length = 0
+    await refreshPrices(db, fetcher, at('2026-08-11T00:30:00Z'))
+    expect(calls.length).toBe(0) // both done for the hour
+  })
+
+  test('the cron keeps the store only while vs_benchmarks is on for anyone', async () => {
     const db = memoryD1()
     const env = { DB: db } as Env
     const { fetcher, calls } = llama({ quoteAt: () => secs('2026-08-11T14:59:00Z') })
-    const tick = () => {
-      const f = tickFlags(env)
-      void f.read() // what the yield ledger does when an operator is configured
-      return f
-    }
+    const tick = () => tickFlags(env)
     await runPriceStore(env, fetcher, at('2026-08-11T15:00:00Z'), tick())
     expect(calls.length).toBe(0)
     db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('vs_benchmarks', 1, 'ot', 'test', '2026-08-11T00:00:00Z', 'base-u1')`).run()
@@ -152,7 +180,7 @@ describe('price store (otto/mamoru#519)', () => {
     expect(calls.length).toBe(2)
   })
 
-  test('review #530 r2 (3): a tick that read no flags (no operator) adds no read and no fetch', async () => {
+  test('review #530 r3 (1): without an operator the store still runs, on the tick\'s one read of the flags', async () => {
     const db = memoryD1()
     db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('vs_benchmarks', 1, 'ot', 'test', '2026-08-11T00:00:00Z', '*')`).run()
     let flagReads = 0
@@ -163,11 +191,11 @@ describe('price store (otto/mamoru#519)', () => {
     }
     const env = { DB: db } as Env
     const flags = tickFlags(env)
-    const { fetcher, calls } = llama()
-    await runYieldLedger(env, async () => new Response('no', { status: 503 }), flags) // no OPERATOR_URL: skips, reads nothing
+    const { fetcher, calls } = llama({ quoteAt: () => secs('2026-08-11T14:59:00Z') })
+    await runYieldLedger(env, async () => new Response('no', { status: 503 }), flags) // no OPERATOR_URL: the ledger skips
     await runPriceStore(env, fetcher, at('2026-08-11T15:00:00Z'), flags)
-    expect(flagReads).toBe(0)
-    expect(calls.length).toBe(0)
+    expect(flagReads).toBe(1)
+    expect(calls.length).toBe(2)
   })
 
   test('review #530 r2 (1): days upstream never has back off and never take the requests of days it has; newest first', async () => {
@@ -225,6 +253,5 @@ describe('price store (otto/mamoru#519)', () => {
     await runYieldLedger(env, async () => new Response('no', { status: 503 }), flags)
     await runPriceStore(env, llama().fetcher, at('2026-08-11T15:00:00Z'), flags)
     expect(flagReads).toBe(1)
-    expect(flags.peek()).not.toBeNull()
   })
 })

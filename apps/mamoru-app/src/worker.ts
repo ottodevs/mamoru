@@ -17,13 +17,13 @@ const app = createApp()
  * fails the cron. `fetcher` is injectable for tests; the real cron always uses the global fetch.
  */
 /**
- * The flags of one cron tick, read at most once, by the yield ledger (the only reader before otto/mamoru#519). `read()`
- * reads (or reuses) them; `peek()` gives them only if the tick has read them already, never reading on its own.
+ * otto/mamoru#519 (review #530 r3): the flags of one cron tick, read once in one shared place and used by the yield
+ * ledger and the price store alike: one read per tick, never two, whether or not an operator is configured.
  */
-export type TickFlags = { read(): Promise<OpsFlagState>; peek(): Promise<OpsFlagState> | null }
+export type TickFlags = { read(): Promise<OpsFlagState> }
 export const tickFlags = (env: Env): TickFlags => {
   let p: Promise<OpsFlagState> | null = null
-  return { read: () => (p ??= readOpsFlagState(env.DB)), peek: () => p }
+  return { read: () => (p ??= readOpsFlagState(env.DB)) }
 }
 
 export async function runYieldLedger(env: Env, fetcher: OperatorFetch = (input, init) => fetch(input, init), flags: TickFlags = tickFlags(env)): Promise<void> {
@@ -63,14 +63,11 @@ export async function runOperatorMetrics(env: Env, fetcher: OperatorFetch = (inp
 /**
  * otto/mamoru#519: keeps Mamoru's daily price store (prices/store.ts) while the /ops flag vs_benchmarks is on for anyone:
  * a backfill on the first run, then at most once an hour. One fetch for every account. A failure never fails the cron.
- * It never reads the flags itself: it runs after the yield ledger and uses the flags that one read; a tick that read none
- * (no operator configured) keeps no prices. Off, it adds no read and no fetch.
+ * It reads the tick's shared flags (one read per tick, with the yield ledger's); off, it fetches nothing.
  */
 export async function runPriceStore(env: Env, fetcher: PriceFetch = (input, init) => fetch(input, init), now = new Date(), flags: TickFlags = tickFlags(env)): Promise<void> {
   try {
-    const read = flags.peek()
-    if (!read) return
-    const s = await read
+    const s = await flags.read()
     if (!(s.flags.vs_benchmarks || (s.scopedFlags.vs_benchmarks?.length ?? 0) > 0)) return
     await refreshPrices(env.DB, fetcher, now)
   } catch (e) {
@@ -91,7 +88,7 @@ export default {
     const ledger = runYieldLedger(env, undefined, flags)
     ctx.waitUntil(ledger.then(() => refreshStatsView(env.DB, new Date())))
     ctx.waitUntil(runOperatorMetrics(env))
-    ctx.waitUntil(ledger.then(() => runPriceStore(env, undefined, undefined, flags)))
+    ctx.waitUntil(runPriceStore(env, undefined, undefined, flags))
     ctx.waitUntil(runOperatorLinkWatch(env, (input, init) => fetch(input, init), new Date()))
   },
 }
