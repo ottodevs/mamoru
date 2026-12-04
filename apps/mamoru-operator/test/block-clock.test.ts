@@ -136,9 +136,13 @@ describe('the safe and finalized blocks', () => {
     const { proxy, provider: p, send } = proxyOver(c)
     await send('snapshot', 'eth_getBlockByNumber', ['finalized', false])
     expect(proxy.cacheStats()?.finalized).toBe('700')
+    // otto/mamoru#529: on Base a kept read is 640 blocks (128 s) under finalized: 60 is, 600 is not.
+    await send('snapshot', 'eth_getBlockByNumber', [hex(60n), false])
+    await send('engine', 'eth_getBlockByNumber', [hex(60n), false])
+    expect(p.count('eth_getBlockByNumber', hex(60n))).toBe(1)
     await send('snapshot', 'eth_getBlockByNumber', [hex(600n), false])
     await send('engine', 'eth_getBlockByNumber', [hex(600n), false])
-    expect(p.count('eth_getBlockByNumber', hex(600n))).toBe(1)
+    expect(p.count('eth_getBlockByNumber', hex(600n))).toBe(2)
   })
 })
 
