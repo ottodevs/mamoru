@@ -132,12 +132,14 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     labGuards.push({ bucket: b.id, code: 'RISK_STAGED_EXIT', value: out })
     stagedDrift[b.id] = STAGED_DRIFT_BPS
   }
-  // otto/mamoru#552: an exposure of 0 empties every pool bucket whatever its size (the usual 5-point band would leave a
-  // 25 % bucket's last fifth where it is). Any other share moves a bucket only past that usual band, as a change of
-  // weights always has. Only where the weights were scaled: a policy `weightTargets` leaves alone is left alone here.
+  // otto/mamoru#552: a pool bucket the exposure leaves with no weight is emptied whatever its size (the usual 5-point
+  // band would leave a 25 % bucket's last fifth where it is, re-ranged by nobody). That is every pool bucket at 0, and
+  // also one a share of a few basis points rounds down to nothing. Any other share moves a bucket only past the usual
+  // band, as a change of weights always has. Only where the weights were scaled: a policy `weightTargets` leaves alone
+  // is left alone here.
   const emptied = new Set<string>()
-  if (targets && given.volatileExposureBps === 0) for (const b of given.buckets) {
-    if (b.id !== 'stables' && b.pools[0] && b.preference > 0) emptied.add(b.id)
+  if (targets && given.volatileExposureBps !== undefined) for (const b of given.buckets) {
+    if (b.id !== 'stables' && b.pools[0] && b.preference > 0 && targets.find((t) => t.id === b.id)?.preference === 0) emptied.add(b.id)
   }
 
   // Plan §9, step 10 and FR-DEC-009: annotations for every position, harvest only for managed ones.
@@ -319,12 +321,24 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     if (reduce?.proposal?.kind === 'vault_redeem' && policy.allocation === 'target-weights' && redeemReturns(reduce.proposal)) reduce = { code: null, proposal: null }
     // otto/mamoru#210: a vault that cannot pay out its excess yet says so on its bucket.
     if (reduce?.code === 'DECIDE_WAIT_VAULT_LIQUIDITY') buckets.push({ bucket: 'stables', code: reduce.code })
-    const idleWhole = exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, keep)
+    const idleAt = (kept?: ReadonlySet<string>) => (exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, kept))
     // otto/mamoru#552: under an exposure setting the token of a cut bucket is sold in slices the pool takes at the depth
-    // sizing's impact, as the chain exit sells: a whole bucket never goes in one sale at any price.
-    const sliced = targets && given.volatileExposureBps !== undefined ? exposureSlice(obs, policy, idleWhole) : { sale: idleWhole, held: null }
-    const idle = sliced.sale
-    if (sliced.held) for (const b of policy.buckets) if (b.pools.includes(sliced.held as never)) buckets.push({ bucket: b.id, code: 'DECIDE_WAIT_DEPTH' })
+    // sizing's impact, as the chain exit sells: a whole bucket never goes in one swap. A pool that cannot take its slice
+    // now says so on its bucket and is stepped over, so the other bucket's token is not left waiting behind it.
+    let idle = idleAt(keep)
+    if (targets && given.volatileExposureBps !== undefined) {
+      const waits = new Set<string>(keep)
+      for (let tries = 0; idle && tries <= obs.pools.length; tries++) {
+        const sliced = exposureSlice(obs, policy, idle)
+        if (!sliced.held) {
+          idle = sliced.sale
+          break
+        }
+        for (const b of policy.buckets) if (b.pools.includes(sliced.held as never)) buckets.push({ bucket: b.id, code: 'DECIDE_WAIT_DEPTH' })
+        waits.add(sliced.held)
+        idle = idleAt(waits)
+      }
+    }
     // otto/mamoru#278: an open release (the home account wants savings back) is all this Safe does until it is sent.
     // Every pool of a frozen bucket, not only the guard's own, and the depegged one.
     const release = releaseOf(obs, policy, policyPools, new Set([...frozenPools, ...policy.buckets.filter((b) => frozen.has(b.id)).flatMap((b) => b.pools)]))

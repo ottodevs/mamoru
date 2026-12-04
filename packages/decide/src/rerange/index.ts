@@ -290,7 +290,10 @@ export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: R
     const leaving = optIn || lab?.emptied?.has(b.bucket) === true
     if (!b.pool || (leaving ? b.value === 0n : b.value * 10_000n <= b.target * 10_000n + total * drift)) continue
     const pool = obs.pools.find((x) => x.name === b.pool)
-    const p = obs.positions.find((x) => x.pool === b.pool && x.liquidity > 0n && isManaged(x, policy, policyPools))
+    const inPool = obs.positions.filter((x) => x.pool === b.pool && x.liquidity > 0n && isManaged(x, policy, policyPools))
+    // A bucket being left takes its largest position out first: dust in front of it would otherwise be all this ever
+    // looked at, and the bucket would never empty (two positions in a pool are not merged once its weight is 0).
+    const p = leaving && pool ? inPool.reduce<PositionObs | undefined>((best, x) => (!best || positionValue(x, pool, policy.savingsAsset) > positionValue(best, pool, policy.savingsAsset) ? x : best), undefined) : inPool[0]
     if (!pool || !p) continue
     const excess = b.value - b.target
     if (excess * 10_000n <= opCostInSavings(obs, policy.savingsAsset) * BigInt(policy.harvest.costFactorBps)) {

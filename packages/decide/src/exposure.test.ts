@@ -199,6 +199,34 @@ describe('exposure (otto/mamoru#552)', () => {
     expect((d as { why?: string }).why).toBeUndefined()
   })
 
+  test('at 0 dust in front of a funded position in the same pool does not hide it: the funded one goes first', () => {
+    const o = obs({ positions: [position(WETH, 1n, 2_000n), position(WETH, 3n, 250n * USDC, 60), position(BTC, 2n, 250n * USDC)], vaults: vaults(500n) })
+    expect(decide(o, at(0)).proposal).toEqual({ kind: 'reduce', grant: 'manage-any:pool:WETH/USDC/3000', pool: WETH.name, tokenId: 3n, liquidity: o.positions[1]!.liquidity })
+  })
+
+  test('a share so small that a bucket rounds to no weight empties it like 0: no position is left that nobody manages', () => {
+    // 3 of 10000 on a preference of 2500 is 0.
+    expect(Object.fromEntries(weightTargets(balanced(), at(3))!.map((b) => [b.id, b.preference]))).toEqual({ stables: 10_000, risk: 0, 'btc-usdc': 0, 'stables-lp': 0 })
+    // A bucket inside the usual band (40 of 1,000) would stay under a bare weight of 0; here it is taken out whole.
+    const small = obs({ positions: [position(WETH, 1n, 40n * USDC)], vaults: vaults(960n) })
+    expect(decide(small, at(3)).proposal).toEqual({ kind: 'reduce', grant: 'manage-any:pool:WETH/USDC/3000', pool: WETH.name, tokenId: 1n, liquidity: small.positions[0]!.liquidity })
+    expect(decide(small, at(0)).proposal).toEqual(decide(small, at(3)).proposal)
+  })
+
+  test('a pool that cannot take its slice now is stepped over: the other token is sold, and the wait is named', () => {
+    // WETH and cbBTC both on the Safe after the two reduces; the WETH pool's TWAP liquidity was not read.
+    const { twapLiquidity: _drop, ...unread } = WETH
+    const o = obs({ balances: { USDC: 0n, USDT: 0n, cbBTC: 500_000n, WETH: 12_500_000_000_000_000n }, pools: [POOLS[0]!, BTC, unread], vaults: vaults(900n) })
+    const d = decide(o, at(0))
+    expect(d.proposal).toMatchObject({ kind: 'enter_swap', pool: BTC.name, tokenIn: 'cbBTC', tokenOut: 'USDC', amountIn: 500_000n })
+    expect(d.buckets).toContainEqual({ bucket: 'risk', code: 'DECIDE_WAIT_DEPTH' })
+    // The slice is in the token sold, whichever side of the pool it is: cbBTC is token1 of its pool. 5 cbBTC into a thin pool.
+    const thin = obs({ balances: { USDC: 0n, USDT: 0n, cbBTC: 500_000_000n, WETH: 0n }, pools: [POOLS[0]!, { ...BTC, liquidity: 10n ** 13n, twapLiquidity: 10n ** 13n }, WETH], vaults: vaults(900n) })
+    const cut = decide(thin, at(0)).proposal as { tokenIn: string; amountIn: bigint }
+    expect(cut.tokenIn).toBe('cbBTC')
+    expect(cut.amountIn > 0n && cut.amountIn < 500_000_000n).toBe(true)
+  })
+
   test('at 6000, what a reduce left on the Safe is sold and placed: the token first, then the USDC', () => {
     // After the reduce of 100: 0.0125 WETH (about 50 USDC) and 50 USDC on the Safe, 150 still in the position.
     const after = obs({ balances: { USDC: 50n * USDC, USDT: 0n, cbBTC: 0n, WETH: 12_500_000_000_000_000n }, positions: [position(WETH, 1n, 150n * USDC), position(BTC, 2n, 150n * USDC)], vaults: vaults(600n) })
