@@ -63,8 +63,8 @@ const view = (at: number, over: Partial<FullView> = {}): FullView => ({
   safe: SAFE,
   deployed: true,
   pools: [
-    { address: POOL_A, tick: 100 },
-    { address: POOL_B, tick: -5_000 },
+    { address: POOL_A, tick: 100, tickSpacing: 10 },
+    { address: POOL_B, tick: -5_000, tickSpacing: 10 },
   ],
   ranges: [{ address: POOL_A, tickLower: 60, tickUpper: 180 }],
   ...over,
@@ -136,14 +136,35 @@ describe('review gate (otto/mamoru#502)', () => {
     // The position is [60, 180): 180 is out of it, 80 ticks from the full review's 100 but the edge was crossed.
     s.clock.t += 20_000
     s.ticks[POOL_A] = 180
-    s.gate.noteFull('acc1', view(s.clock.t - 20_000, { pools: [{ address: POOL_A, tick: 150 }, { address: POOL_B, tick: -5_000 }] }))
+    s.gate.noteFull('acc1', view(s.clock.t - 20_000, { pools: [{ address: POOL_A, tick: 150, tickSpacing: 10 }, { address: POOL_B, tick: -5_000, tickSpacing: 10 }] }))
     expect((await period(s, 'acc1'))[0]).toBe('full:out-of-band')
   })
 
   test('a position out of its range at the full review (its wait and cooldown run on time): every review full', async () => {
     const s = setup({ [POOL_A]: 300, [POOL_B]: -5_000 })
     await period(s, 'acc1')
-    s.gate.noteFull('acc1', view(s.clock.t, { pools: [{ address: POOL_A, tick: 300 }, { address: POOL_B, tick: -5_000 }] }))
+    s.gate.noteFull('acc1', view(s.clock.t, { pools: [{ address: POOL_A, tick: 300, tickSpacing: 10 }, { address: POOL_B, tick: -5_000, tickSpacing: 10 }] }))
+    s.clock.t += 20_000
+    expect((await period(s, 'acc1'))[0]).toBe('full:out-of-range')
+  })
+
+  test('a stable pool (tick spacing 1): the band is 10 ticks, not 50', async () => {
+    const s = setup()
+    await period(s, 'acc1')
+    s.gate.noteFull('acc1', view(s.clock.t, { pools: [{ address: POOL_A, tick: 100, tickSpacing: 10 }, { address: POOL_B, tick: -5_000, tickSpacing: 1 }] }))
+    s.clock.t += 20_000
+    s.ticks[POOL_B] = -5_010
+    expect(await period(s, 'acc1')).toEqual(['light'])
+    s.gate.noteFull('acc1', view(s.clock.t, { pools: [{ address: POOL_A, tick: 100, tickSpacing: 10 }, { address: POOL_B, tick: -5_000, tickSpacing: 1 }] }))
+    s.clock.t += 20_000
+    s.ticks[POOL_B] = -5_011
+    expect((await period(s, 'acc1'))[0]).toBe('full:out-of-band')
+  })
+
+  test('a range on a pool the full review did not read: full', async () => {
+    const s = setup()
+    await period(s, 'acc1')
+    s.gate.noteFull('acc1', view(s.clock.t, { ranges: [{ address: 'unread:X', tickLower: 0, tickUpper: 1 }] }))
     s.clock.t += 20_000
     expect((await period(s, 'acc1'))[0]).toBe('full:out-of-range')
   })
@@ -200,17 +221,18 @@ describe('review gate (otto/mamoru#502)', () => {
     expect((await s.gate.check('acc1', false))).toEqual({ full: true, reason: 'tail-event' })
   })
 
-  test('fullViewOf: pools and the ranges of positions with liquidity, addresses lowercase', () => {
+  test('fullViewOf: pools and the ranges of positions with liquidity, addresses lowercase; a range on an unread pool', () => {
     const obs = {
       block: { number: 7n, hash: '0x01', timestamp: 0n },
       account: { address: '0x00000000000000000000000000000000000000AA', deployed: true, nonceKey: 0n, nonce: 0n },
-      pools: [{ name: 'WETH_USDC_500', address: '0x000000000000000000000000000000000000A001', tick: 12 }],
+      pools: [{ name: 'WETH_USDC_500', address: '0x000000000000000000000000000000000000A001', tick: 12, tickSpacing: 10 }],
       positions: [
         { pool: 'WETH_USDC_500', tickLower: -10, tickUpper: 30, liquidity: 5n },
         { pool: 'WETH_USDC_500', tickLower: 100, tickUpper: 200, liquidity: 0n },
         { pool: null, tickLower: 0, tickUpper: 1, liquidity: 9n },
+        { pool: 'CBBTC_USDC_500', tickLower: 0, tickUpper: 1, liquidity: 9n },
       ],
     } as unknown as Observation
-    expect(fullViewOf(obs, 42)).toEqual({ at: 42, block: 7n, safe: SAFE, deployed: true, pools: [{ address: POOL_A, tick: 12 }], ranges: [{ address: POOL_A, tickLower: -10, tickUpper: 30 }] })
+    expect(fullViewOf(obs, 42)).toEqual({ at: 42, block: 7n, safe: SAFE, deployed: true, pools: [{ address: POOL_A, tick: 12, tickSpacing: 10 }], ranges: [{ address: POOL_A, tickLower: -10, tickUpper: 30 }, { address: 'unread:CBBTC_USDC_500', tickLower: 0, tickUpper: 1 }] })
   })
 })
