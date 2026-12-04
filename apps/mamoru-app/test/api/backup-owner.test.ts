@@ -6,6 +6,8 @@ import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
 import { multiSendCallOnly } from '@mamoru/account/safe'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { BACKUP_CHALLENGE_TTL_MS, confirmedOwnerSet, preparedMismatch } from '../../src/api/accounts/backup-owner.ts'
+import { reconciledOwnerSet } from '../../src/api/accounts/owner-set.ts'
+import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
 
 // otto/mamoru#507: the Worker side of the backup owner relay. A challenge is single use, bound to one account and one
@@ -50,6 +52,16 @@ function world(built: Built = honest, at = { t: Date.parse('2026-12-03T10:00:00Z
     seen,
     at,
     chain,
+    chainFetch,
+    /** What a sibling's build check reads (operator.ts checkBuilt). */
+    async reconcile(accountKey: string) {
+      const row = h.db.raw.query('SELECT * FROM accounts WHERE account_key = ?').get(accountKey) as AccountRow
+      return reconciledOwnerSet(h.env, chainFetch, row, new Date(at.t).toISOString())
+    },
+    recorded(accountKey: string): Address[] | null {
+      const r = h.db.raw.query('SELECT owners_json FROM account_owner_sets WHERE account_key = ?').get(accountKey) as { owners_json: string | null } | null
+      return r?.owners_json ? (JSON.parse(r.owners_json) as Address[]) : null
+    },
     onSubmit(f: typeof submitAnswer) {
       submitAnswer = f
     },
@@ -256,6 +268,45 @@ describe('backup owner relay, Worker side (#507)', () => {
     w.chain.owners = [backupKey.address, SIGNER]
     expect((await submit()).status).toBe(200)
     expect(JSON.parse((w.h.db.raw.query('SELECT owners_json FROM account_owner_sets WHERE account_key = ?').get(o.accountKey) as { owners_json: string }).owners_json)).toEqual([backupKey.address, SIGNER])
+  })
+
+  test('#498: an add confirmed after the submit answered (BACKUP_PENDING, or a lagging read) is recorded by the next sibling check, from the chain', async () => {
+    const w = world()
+    const o = await w.owner()
+    expect((await o.post('/prepare', await proofBody(await challenge(o)))).status).toBe(200)
+    w.onSubmit(() => ({ status: 503, body: { error: 'x', code: 'BACKUP_PENDING' } }))
+    expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(503)
+    expect(w.recorded(o.accountKey)).toBeNull()
+    // not mined yet: the home still holds the passkey alone, nothing recorded
+    w.chain.owners = [SIGNER]
+    expect(await w.reconcile(o.accountKey)).toBeNull()
+    // an owner the proven backup's add does not give: nothing recorded
+    w.chain.owners = [getAddress(`0x${'99'.repeat(20)}`), SIGNER]
+    expect(await w.reconcile(o.accountKey)).toBeNull()
+    // the add mined: recorded from the Worker's own read, then served without a read
+    w.chain.owners = [backupKey.address, SIGNER]
+    expect(await w.reconcile(o.accountKey)).toEqual([backupKey.address, SIGNER])
+    expect(w.recorded(o.accountKey)).toEqual([backupKey.address, SIGNER])
+    const asked = w.chain.asked
+    expect(await w.reconcile(o.accountKey)).toEqual([backupKey.address, SIGNER])
+    expect(w.chain.asked).toBe(asked)
+  })
+
+  test('#498: a second backup is recorded on top of the first recorded set, in Safe order', async () => {
+    const w = world()
+    const o = await w.owner()
+    expect((await o.post('/prepare', await proofBody(await challenge(o)))).status).toBe(200)
+    expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(200)
+    expect(w.recorded(o.accountKey)).toEqual([backupKey.address, SIGNER])
+    const c2 = await challenge(o, strangerKey.address)
+    expect((await o.post('/prepare', await proofBody(c2, strangerKey))).status).toBe(200)
+    // the prepare names the new backup; the recorded set stays until its add is confirmed
+    expect(w.recorded(o.accountKey)).toEqual([backupKey.address, SIGNER])
+    const after = [strangerKey.address, backupKey.address, SIGNER]
+    w.chain.owners = after
+    w.onSubmit((safe) => ({ status: 200, body: { state: 'done', chainId: 8453, safe, backup: strangerKey.address, owners: after } }))
+    expect((await o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })).status).toBe(200)
+    expect(w.recorded(o.accountKey)).toEqual(after)
   })
 
   test('confirmedOwnerSet: refuses any reported set but the signed one; records only what the chain also shows', () => {
