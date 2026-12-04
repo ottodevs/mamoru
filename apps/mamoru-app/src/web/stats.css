@@ -17,8 +17,9 @@
 .log-out:disabled { opacity: .5; cursor: progress; }
 /* otto/mamoru#531: the signed-in account and its environment, before LOG OUT. */
 .nav-account { font-family: var(--font-mono); font-size: .8125rem; letter-spacing: .08em; color: var(--color-ink); white-space: nowrap; }
-.nav-account[data-env="beta"] span:last-child { color: var(--color-alert); }
+.nav-account[data-env="beta"] .nav-env { color: var(--color-alert); }
 .nav-account + .log-out { white-space: nowrap; }
+.top-nav:has(.nav-account) .brand { flex-shrink: 0; }
 @media (max-width: 640px) {
   .top-nav { gap: 1.5rem; margin-bottom: 1.25rem; }
   .top-nav .brand span { display: none; }
@@ -26,7 +27,8 @@
   .main-tabs { gap: 1.5rem; }
   .main-tabs a { font-size: .8125rem; }
   .log-out { font-size: .6875rem; gap: .375rem; }
-  .nav-account { font-size: .6875rem; letter-spacing: .04em; }
+  .nav-account { font-size: .6875rem; letter-spacing: .04em; display: flex; flex-direction: column; align-items: flex-end; line-height: 1.35; }
+  .nav-account .nav-sep { display: none; }
   /* The sync pill shows on small screens only when the read is down. */
   .top-nav .live:not(.is-down) { display: none; }
 }

@@ -50,7 +50,7 @@ export function challengeUsable(c: SignInChallenge | undefined, now = Date.now()
  * Returning owner: the passkey signs a one-time server challenge and the API binds this device to its account.
  * With no `only`, the browser offers every passkey it has for this site (discoverable credentials).
  */
-export async function signInWithPasskey(api: ApiClient, challenge: SignInChallenge, only: string[] = [], beta = false): Promise<SessionView> {
+export async function signInWithPasskey(api: ApiClient, challenge: SignInChallenge, only: string[] = [], beta: () => boolean = () => false): Promise<SessionView> {
   if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials) throw new PasskeyError(signInCopy.unsupported)
   const assertion = (await navigator.credentials.get({
     publicKey: {
@@ -73,8 +73,8 @@ export async function signInWithPasskey(api: ApiClient, challenge: SignInChallen
   })
   if (session.accountKey) rememberCredential(session.accountKey, credentialId)
   // Accounts made before the label existed are renamed the next time they sign in; the user handle comes with the assertion.
-  // otto/mamoru#531: `beta` (signin_env_hint on beta) adds the environment to the name.
-  if (r.userHandle) labelPasskey(base64url(r.userHandle), session.address, beta)
+  // otto/mamoru#531: `beta` (signin_env_hint on beta) adds the environment to the name; read once signed in, not at the tap.
+  if (r.userHandle) labelPasskey(base64url(r.userHandle), session.address, beta())
   return session
 }
 
