@@ -150,11 +150,17 @@ const diff = (l: DecisionRecord, s: DecisionRecord): ReviewDiff => ({ account: l
 /** A proposal that would have opened an op: one the review did not hold (REVIEW_DEDUPED, RELAYER_NATIVE_LOW). */
 const acting = (r: DecisionRecord): r is DecisionRecord & { proposal: string } => r.proposal !== null && r.held === null
 
+/**
+ * A proposal matches one of the same key on the other side within PROPOSAL_WINDOW_MS, or within one review period when
+ * either log says it is longer: each side reviews an account on its own phase (Base reviews an account every 15 min,
+ * Base shadow of 4 Dec 2026: the shadow proposed a harvest at 09:57, the live one at its next review, 10:05).
+ */
 function unmatched(mine: DecisionRecord[], theirs: DecisionRecord[]): UnmatchedProposal[] {
   const other = theirs.filter(acting)
+  const reach = (p: DecisionRecord, q: DecisionRecord) => Math.max(PROPOSAL_WINDOW_MS, p.reviewMs ?? 0, q.reviewMs ?? 0)
   return mine
     .filter(acting)
-    .filter((p) => !other.some((q) => who(q) === who(p) && q.proposal === p.proposal && Math.abs(t(q) - t(p)) <= PROPOSAL_WINDOW_MS))
+    .filter((p) => !other.some((q) => who(q) === who(p) && q.proposal === p.proposal && Math.abs(t(q) - t(p)) <= reach(p, q)))
     .map((p) => ({ at: p.at, account: p.account, chainId: p.chainId, block: p.block, proposal: p.proposal }))
 }
 
@@ -162,10 +168,12 @@ function unmatched(mine: DecisionRecord[], theirs: DecisionRecord[]): UnmatchedP
  * Compares the live and shadow records inside [from, to] (ms).
  * - Reviews within AFTER_LIVE_OP_MS after a live acting proposal of their account are left out on both sides (counted).
  * - Each remaining live review is paired with the nearest shadow review (any) of the same account and chain within
- *   PAIR_WINDOW_MS, or one review period when the log says it is longer; a pair compares kind, reason and proposal.
+ *   PAIR_WINDOW_MS, or one review period when the log says it is longer, as many pairs as possible (pairOneToOne); a pair
+ *   compares kind, reason and proposal.
  * - Any live and shadow records with the same input hash and another decision, over the whole window (left-out reviews
  *   included), are counted apart: decide is pure, so one is a divergence of the build on its own.
- * - Every acting proposal of either side needs one of the same key on the other within ±PROPOSAL_WINDOW_MS.
+ * - Every acting proposal of either side needs one of the same key on the other within ±PROPOSAL_WINDOW_MS, or one
+ *   review period when that is longer.
  * Agree: at least AGREE_MIN_PAIRS pairs (one to one), at least AGREE_MIN_COVERAGE of the live reviews paired, at least
  * AGREE_MIN_SAME of the pairs the same, no same-input divergence, shadow errors within MAX_SHADOW_ERROR_SHARE of its
  * reviews, no unmatched proposal. A same-input divergence or too many errors: diverge whatever else is seen. Too few
@@ -184,31 +192,21 @@ export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], 
 
   // Candidates include the shadow reviews left out: the live review that opened an op pairs with the shadow review
   // seconds after it, which is inside its own exclusion. Any other live review there is left out itself.
-  // Review of #482, P1 5: one to one. Every candidate pair within reach, nearest first; each review is used once, so a
-  // few shadow reviews cannot stand in for many live ones.
+  // Review of #482, P1 5: one to one; each review is used once, so a few shadow reviews cannot stand in for many live
+  // ones. Per account, the most pairs within reach in time order, then the least total distance (pairOneToOne).
   const byWho = new Map<string, DecisionRecord[]>()
   for (const s of S0) byWho.set(who(s), [...(byWho.get(who(s)) ?? []), s])
-  const candidates: { l: DecisionRecord; s: DecisionRecord; d: number }[] = []
-  for (const l of L) {
-    const reach = Math.max(PAIR_WINDOW_MS, l.reviewMs ?? 0)
-    for (const s of byWho.get(who(l)) ?? []) {
-      const d = Math.abs(t(s) - t(l))
-      if (d <= reach) candidates.push({ l, s, d })
-    }
-  }
-  candidates.sort((a, b) => a.d - b.d)
-  const usedL = new Set<DecisionRecord>()
-  const usedS = new Set<DecisionRecord>()
+  const liveByWho = new Map<string, DecisionRecord[]>()
+  for (const l of L) liveByWho.set(who(l), [...(liveByWho.get(who(l)) ?? []), l])
   let pairs = 0
   let sameCount = 0
   const differing: ReviewDiff[] = []
-  for (const { l, s } of candidates) {
-    if (usedL.has(l) || usedS.has(s)) continue
-    usedL.add(l)
-    usedS.add(s)
-    pairs++
-    if (same(l, s)) sameCount++
-    else if (differing.length < DIFFS_KEPT) differing.push(diff(l, s))
+  for (const [k, ls] of liveByWho) {
+    for (const [l, s] of pairOneToOne(ls, byWho.get(k) ?? [])) {
+      pairs++
+      if (same(l, s)) sameCount++
+      else if (differing.length < DIFFS_KEPT) differing.push(diff(l, s))
+    }
   }
 
   // Review of #482, P1 4: over the whole window, exclusions or not. Decide is pure: an op in flight changes its input,
@@ -295,6 +293,51 @@ export function compareShadow(live: DecisionRecord[], shadow: DecisionRecord[], 
     verdict,
     why,
   }
+}
+
+/**
+ * The pairs of one account's live and shadow reviews: as many as possible, each live review with a shadow review within
+ * its reach (PAIR_WINDOW_MS or one review period), in time order, and among those the least total distance. Nearest
+ * first was not enough: with reviews every 15 min on phases 7 min apart, taking each nearest pair first left one live
+ * review in three without a partner (Base shadow of 4 Dec 2026, 72.5 % paired).
+ */
+export function pairOneToOne(live: readonly DecisionRecord[], shadow: readonly DecisionRecord[]): [DecisionRecord, DecisionRecord][] {
+  const L = [...live].sort((a, b) => t(a) - t(b))
+  const S = [...shadow].sort((a, b) => t(a) - t(b))
+  const n = L.length
+  const m = S.length
+  // best[i][j]: [pairs, total distance] over L[i..] and S[j..].
+  const best: [number, number][][] = Array.from({ length: n + 1 }, () => Array.from({ length: m + 1 }, () => [0, 0] as [number, number]))
+  const better = (a: [number, number], b: [number, number]) => a[0] > b[0] || (a[0] === b[0] && a[1] < b[1])
+  const reach = (l: DecisionRecord) => Math.max(PAIR_WINDOW_MS, l.reviewMs ?? 0)
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      let b = best[i + 1]![j]!
+      if (better(best[i]![j + 1]!, b)) b = best[i]![j + 1]!
+      const d = Math.abs(t(S[j]!) - t(L[i]!))
+      if (d <= reach(L[i]!)) {
+        const rest = best[i + 1]![j + 1]!
+        const take: [number, number] = [rest[0] + 1, rest[1] + d]
+        if (better(take, b)) b = take
+      }
+      best[i]![j] = b
+    }
+  }
+  const out: [DecisionRecord, DecisionRecord][] = []
+  let i = 0
+  let j = 0
+  while (i < n && j < m) {
+    const d = Math.abs(t(S[j]!) - t(L[i]!))
+    const rest = best[i + 1]![j + 1]!
+    const here = best[i]![j]!
+    if (d <= reach(L[i]!) && rest[0] + 1 === here[0] && rest[1] + d === here[1]) {
+      out.push([L[i]!, S[j]!])
+      i++
+      j++
+    } else if (best[i + 1]![j]![0] === here[0] && best[i + 1]![j]![1] === here[1]) i++
+    else j++
+  }
+  return out
 }
 
 /** Engine errors in a shadow's journal: reviews that threw or failed to observe, and ticks that threw. */
