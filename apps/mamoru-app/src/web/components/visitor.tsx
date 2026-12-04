@@ -23,6 +23,7 @@ export const visitorCopy = {
   portfolio: 'No account here yet. Open one with a passkey, or see first how an account looks.',
   positions: 'Your positions show here once your account is open and funded.',
   history: 'Nothing here yet. Every move Mamoru makes with your money will show here, from your first deposit.',
+  stats: 'See how an account would look at these rates.',
 }
 
 /** The Portfolio title by the visitor's local hour: morning until 12, afternoon until 19, evening after. */
@@ -46,8 +47,10 @@ function Pointer({ line, testid, onExample }: { line: string; testid: string; on
  * The visitor's page on one tab. `example` is the AppShell's state (kept across tab switches, never stored), so the
  * example lasts until the visitor leaves it, opens an account or signs in. `hour` is for tests; the page reads the clock.
  */
-export function VisitorView({ tab, example, onExample, onExit, onOpen, onSignIn, hour }: {
+export function VisitorView({ tab, example, onExample, onExit, onOpen, onSignIn, hour, inert = false }: {
   tab: Tab
+  /** A card (create, sign in) is open over the page: nothing behind it can be focused or used. */
+  inert?: boolean
   example: boolean
   onExample: () => void
   onExit: () => void
@@ -69,9 +72,9 @@ export function VisitorView({ tab, example, onExample, onExit, onOpen, onSignIn,
     </div>
   )
   return (
-    <main className="page home enter" data-tab={tab} data-visitor={example ? 'example' : 'empty'}>
+    <main className="page home enter" data-tab={tab} data-visitor={example ? 'example' : 'empty'} inert={inert || undefined}>
       <title>{tab === 'portfolio' ? 'Mamoru' : `Mamoru · ${tabCopy[tab].title}`}</title>
-      <TopNav onSignIn={onSignIn} />
+      <TopNav onSignIn={onSignIn} inert={inert} />
       {example ? (
         <div className="wc-notes frame-notes" data-testid="example-frame">
           <div className="wc-note" data-testid="example-note">
@@ -93,9 +96,12 @@ export function VisitorView({ tab, example, onExample, onExit, onOpen, onSignIn,
           <Pointer line={visitorCopy.history} testid="visitor-history" onExample={show} />
         )
       ) : (
-        <div className="sx">
-          <StatsContent />
-        </div>
+        <>
+          {example ? null : <Pointer line={visitorCopy.stats} testid="visitor-stats" onExample={show} />}
+          <div className="sx">
+            <StatsContent />
+          </div>
+        </>
       )}
       <SiteFooter />
     </main>
