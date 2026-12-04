@@ -8,6 +8,9 @@
 // Builds from an immutable detached-worktree snapshot of that sha, never the live working tree. Logs the
 // release and prints the rollback command even if something fails after the deploy itself. Run by a coordinator, or by
 // the release train (`bun run train`, otto/mamoru#515) with --auto-rollback and --decided-by=<policy or GO>.
+// `--hotfix-pr=<pr> --hotfix="<why>"` (otto/mamoru#533, run by `bun run train hotfix`): the sha is a hotfix build instead
+// of beta's tip: the tip of origin/hotfix/<pr>-<prod7>, on what production runs, with that pull request's change alone
+// (lib/hotfix.ts). Its soak is read from the release log the same way: the hotfix build deployed to beta.
 import { OP_LOCK, refuseLeftoverWork, requireLease, underFlock } from './lib/lease.ts'
 import { $ } from 'bun'
 import { fetchRefs, isAncestor, revParse } from './lib/git.ts'
@@ -17,6 +20,8 @@ import { withSnapshot } from './lib/snapshot.ts'
 import { currentVersionId, deploy, describeFailure, rollback as rollbackTo, rollbackCommand } from './lib/wrangler.ts'
 import { smokeTest, printSmoke } from './lib/smoke.ts'
 import { appendReleaseLog, readReleaseLog } from './lib/release-log.ts'
+import { goodProdRecord, HOTFIX_SOAK_HOURS, hotfixTarget, promisedSoak, readHotfixFacts } from './lib/hotfix.ts'
+import { prodSha } from './lib/train.ts'
 
 const root = new URL('../../', import.meta.url).pathname
 const stableAppDir = `${root}apps/mamoru-app`
@@ -48,13 +53,29 @@ try {
   refuse('could not read origin/main and origin/beta.')
 }
 
-const target = prodTarget({ requested: sha, beta: beta!, betaIsOnMain: beta! === main! || (await isAncestor(root, beta!, main!)) })
+const records = await readReleaseLog()
+// A hotfix's facts come from git and GitHub: a read that fails refuses here, before anything is deployed.
+const hotfixFacts =
+  run.hotfixPr === undefined
+    ? null
+    : await readHotfixFacts(root, { requested: sha, pr: run.hotfixPr, prod: prodSha(records), main: main! }).catch((err: unknown) => refuse(`could not read hotfix #${run.hotfixPr}: ${err instanceof Error ? err.message : err}`))
+if (hotfixFacts) {
+  // A hotfix soaks at least HOTFIX_SOAK_HOURS, and at least what its beta deploy promised; it goes on top of what
+  // production runs now, by Cloudflare, not only by the log.
+  const floor = Math.max(HOTFIX_SOAK_HOURS, promisedSoak(records, sha, run.hotfixPr!))
+  if (soakOptions.minHours < floor) refuse(`hotfix #${run.hotfixPr} soaks at least ${floor} h on beta; asked ${soakOptions.minHours} h.`)
+  const logged = hotfixFacts.prod ? goodProdRecord(records, hotfixFacts.prod)?.versionId : undefined
+  const live = await currentVersionId(stableAppDir, '').catch(() => refuse('could not read the production version Cloudflare runs.'))
+  if (!logged || live !== logged) refuse(`production runs version ${live ?? 'none'}, the release log says ${logged ?? 'none'}: a release or rollback happened outside this log.`)
+}
+const target = hotfixFacts ? hotfixTarget(hotfixFacts) : prodTarget({ requested: sha, beta: beta!, betaIsOnMain: beta! === main! || (await isAncestor(root, beta!, main!)) })
 if (!target.ok) refuse(target.reason)
 
-const soak = soakVerdict(await readReleaseLog(), sha, new Date(), soakOptions)
+const soak = soakVerdict(records, sha, new Date(), soakOptions)
 if (!soak.ok) refuse(soak.reason)
 console.log(`deploying ${sha.slice(0, 7)}: on beta without interruption for ${(Math.floor(soak.hours! * 100) / 100).toFixed(2)} h (asked: ${soakOptions.minHours} h)${soakOptions.hotfix ? `, hotfix: ${soakOptions.hotfix}` : ''}`)
-if (main! !== sha) console.log(`note: origin/main is ahead at ${main!.slice(0, 7)}. Those commits are NOT in this release.`)
+if (run.hotfixPr !== undefined) console.log(`hotfix #${run.hotfixPr}: production's sha plus that pull request alone; beta and main are not in it.`)
+else if (main! !== sha) console.log(`note: origin/main is ahead at ${main!.slice(0, 7)}. Those commits are NOT in this release.`)
 
 let output: string
 let versionId: string | null
@@ -117,6 +138,7 @@ try {
     ...(soakOptions.hotfix ? { hotfix: soakOptions.hotfix } : {}),
     ...(rolledBack ? { rolledBack } : {}),
     ...(run.decidedBy ? { decidedBy: run.decidedBy } : {}),
+    ...(run.hotfixPr !== undefined ? { hotfixPr: run.hotfixPr } : {}),
   })
   console.log(`release logged: ${logPath}`)
 } catch (err) {

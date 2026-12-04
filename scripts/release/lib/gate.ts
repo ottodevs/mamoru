@@ -57,7 +57,9 @@ export function parseSoakOptions(args: readonly string[]): { ok: true; options: 
  * a short sha is refused before git ever sees it: the release is the commit that was written down, not what
  * a name points at when the command runs.
  */
-export type ProdRun = { autoRollback?: true; decidedBy?: string }
+export type ProdRun = { autoRollback?: true; decidedBy?: string; hotfixPr?: number }
+
+const PR = /^[1-9]\d{0,6}$/
 
 export function parseProdArgs(args: readonly string[]): { ok: true; sha: string; options: SoakOptions; run?: ProdRun } | { ok: false; reason: string } {
   // The release train's flags (otto/mamoru#515): roll back by itself when the smoke test fails, and who decided.
@@ -65,11 +67,18 @@ export function parseProdArgs(args: readonly string[]): { ok: true; sha: string;
   const rest: string[] = []
   for (const a of args) {
     const by = /^--decided-by=(.+)$/s.exec(a)
+    const fix = /^--hotfix-pr=(.*)$/s.exec(a)
     if (a === '--auto-rollback') run.autoRollback = true
     else if (by) run.decidedBy = by[1]!.trim()
-    else rest.push(a)
+    else if (fix) {
+      // otto/mamoru#533: a hotfix build, not the tip of beta (lib/hotfix.ts decides whether the sha is one).
+      if (!PR.test(fix[1]!) || run.hotfixPr !== undefined) return { ok: false, reason: `--hotfix-pr takes one pull request number: got '${fix[1]}'.` }
+      run.hotfixPr = Number(fix[1])
+    } else rest.push(a)
   }
   const parsed = parseProdArgsCore(rest)
+  // A hotfix says why in the release log: --hotfix="<what hurts users>" whatever the soak.
+  if (parsed.ok && run.hotfixPr !== undefined && parsed.options.hotfix === undefined) return { ok: false, reason: `--hotfix-pr=${run.hotfixPr} needs --hotfix="<what is broken in production>".` }
   return parsed.ok && Object.keys(run).length > 0 ? { ...parsed, run } : parsed
 }
 
@@ -83,9 +92,19 @@ function parseProdArgsCore(args: readonly string[]): { ok: true; sha: string; op
   return parsed.ok ? { ok: true, sha, options: parsed.options } : parsed
 }
 
-/** deploy:beta takes nothing, or the one full sha a caller expects beta to be at. */
-export function parseBetaArgs(args: readonly string[]): { ok: true; expected?: string } | { ok: false; reason: string } {
+/** deploy:beta takes nothing, or the one full sha a caller expects beta to be at, or a hotfix build: its full sha,
+ * `--hotfix-pr=<pr>` and `--min-soak-hours=<H>`, the soak it promises, written in its record (otto/mamoru#533;
+ * lib/hotfix.ts decides whether the sha is one). */
+export function parseBetaArgs(args: readonly string[]): { ok: true; expected?: string; hotfixPr?: number; soakHours?: number } | { ok: false; reason: string } {
   if (args.length === 0) return { ok: true }
+  const fix = args.map((a) => /^--hotfix-pr=(.*)$/s.exec(a)?.[1]).filter((v) => v !== undefined)
+  if (fix.length > 0) {
+    const soak = args.map((a) => /^--min-soak-hours=(\d+(?:\.\d+)?)$/.exec(a)?.[1]).filter((v) => v !== undefined)
+    const sha = args.filter((a) => !a.startsWith('--hotfix-pr=') && !a.startsWith('--min-soak-hours='))
+    if (fix.length !== 1 || !PR.test(fix[0]!) || soak.length !== 1 || sha.length !== 1 || !SHA.test(sha[0]!) || args.length !== 3)
+      return { ok: false, reason: `a hotfix deploy to beta takes the full 40-character sha of the hotfix build, one --hotfix-pr=<number> and one --min-soak-hours=<H>: got ${args.map((a) => `'${a}'`).join(', ')}.` }
+    return { ok: true, expected: sha[0]!, hotfixPr: Number(fix[0]), soakHours: Number(soak[0]) }
+  }
   if (args.length > 1 || !SHA.test(args[0]!)) return { ok: false, reason: `deploy:beta takes no argument, or the one full 40-character sha origin/beta is expected to be at: got ${args.map((a) => `'${a}'`).join(', ')}.` }
   return { ok: true, expected: args[0]! }
 }

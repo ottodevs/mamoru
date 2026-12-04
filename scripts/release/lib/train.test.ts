@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import type { ReleaseRecord } from './release-log.ts'
-import { appChanges, candidate, decide, inWindow, mayStartDeploy, needsGo, notesAskNothing, openObjections, parseArgs, PROD_WINDOW, prodSha, type TrainInput } from './train.ts'
+import { appChanges, candidate, decide, prodHotfixes, inWindow, mayStartDeploy, needsGo, notesAskNothing, openObjections, parseArgs, PROD_WINDOW, prodSha, type TrainInput } from './train.ts'
 
 const sha = (c: string) => c.repeat(40)
 const P = sha('a') // production
@@ -258,5 +258,61 @@ describe('notesAskNothing is an allowlist', () => {
       'None. Soak on beta: yes. Try LOG OUT, then sign in again.',
       'None. Run bun run backfill on prod after deploy.', 'None. Deploy contracts first.', 'None; apply 0042_x.sql by hand.', 'None. Rotate the KV key.', 'None: no migration. Soak on beta: yes, then run the backfill.'])
       expect(notesAskNothing(b(t))).toBe(false)
+  })
+})
+
+describe('hotfixes (otto/mamoru#533)', () => {
+  const H = sha('d')
+  it('a hotfix build soaking on beta: the train waits instead of asking for beta to be deployed again', () => {
+    const records = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(7)), rec('beta', H, hoursAgo(0.2), { hotfixPr: 540 })]
+    const a = decide(base({ records }))
+    expect(a.kind).toBe('wait')
+    expect(a.reason).toContain('hotfix #540')
+  })
+  it('a hotfix in production with beta still on it: a coordinator puts beta back', () => {
+    const records = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(7)), rec('beta', H, hoursAgo(1), { hotfixPr: 540 }), rec('prod', H, hoursAgo(0.2), { hotfixPr: 540 })]
+    const a = decide(base({ records, prodHotfixesInBeta: { 540: false } }))
+    expect(a.kind).toBe('coordinator')
+    expect(a.reason).toContain('put beta back')
+  })
+  it('a production hotfix recorded in the log is not a release outside the log', () => {
+    const records = [rec('prod', P, hoursAgo(30)), rec('beta', H, hoursAgo(1), { hotfixPr: 540 }), rec('prod', H, hoursAgo(0.5), { hotfixPr: 540 }), rec('beta', B, hoursAgo(0.4))]
+    expect(decide(base({ records, freezes: [], prodHotfixesInBeta: { 540: false } })).reason).not.toContain('outside this log')
+  })
+  it('never promotes a candidate that lacks the hotfix production runs', () => {
+    const records = [rec('prod', P, hoursAgo(30)), rec('beta', H, hoursAgo(9), { hotfixPr: 540 }), rec('prod', H, hoursAgo(8.5), { hotfixPr: 540 }), rec('beta', B, hoursAgo(7))]
+    const without = decide(base({ records, prodHotfixesInBeta: { 540: false } }))
+    expect(without.kind).toBe('coordinator')
+    expect(without.reason).toContain('would undo it')
+    // Unknown is not "in beta" either.
+    expect(decide(base({ records })).kind).toBe('coordinator')
+    expect(decide(base({ records, prodHotfixesInBeta: { 540: true } }))).toMatchObject({ kind: 'promote', sha: B })
+  })
+  it('stacked hotfixes: every one production carries must be in the candidate, not only the newest', () => {
+    const H2 = sha('e')
+    const records = [rec('prod', P, hoursAgo(30)), rec('prod', H, hoursAgo(10), { hotfixPr: 540 }), rec('prod', H2, hoursAgo(9), { hotfixPr: 541 }), rec('beta', B, hoursAgo(7))]
+    expect(prodHotfixes(records)).toEqual([541, 540])
+    const a = decide(base({ records, prodHotfixesInBeta: { 540: false, 541: true } }))
+    expect(a.kind).toBe('coordinator')
+    expect(a.reason).toContain('#540')
+    expect(decide(base({ records, prodHotfixesInBeta: { 540: true, 541: true } }))).toMatchObject({ kind: 'promote' })
+    // A release that is not a hotfix ends the chain: what came before it is in that release.
+    expect(prodHotfixes([...records, rec('prod', B, hoursAgo(1))])).toEqual([])
+    // A rolled-back hotfix is not in production.
+    expect(prodHotfixes([rec('prod', P, hoursAgo(30)), rec('prod', H, hoursAgo(2), { hotfixPr: 540 }), rec('prod', H, hoursAgo(1.9), { hotfixPr: 540, smokeOk: false, rolledBack: true })])).toEqual([])
+  })
+  it('a hotfix stalled on beta goes to a coordinator: failed smoke, failed in production, or left for hours', () => {
+    const failedSmoke = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(7)), rec('beta', H, hoursAgo(0.2), { hotfixPr: 540, smokeOk: false })]
+    expect(decide(base({ records: failedSmoke }))).toMatchObject({ kind: 'coordinator' })
+    const failedProd = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(7)), rec('beta', H, hoursAgo(1), { hotfixPr: 540 }), rec('prod', H, hoursAgo(0.5), { hotfixPr: 540, smokeOk: false, rolledBack: true })]
+    expect(decide(base({ records: failedProd })).reason).toContain('failed in production')
+    const stale = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(10)), rec('beta', H, hoursAgo(7), { hotfixPr: 540 })]
+    expect(decide(base({ records: stale })).reason).toContain('without shipping')
+    // A long soak asked on purpose is not stalled until well past it.
+    const long = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(10)), rec('beta', H, hoursAgo(7), { hotfixPr: 540, soakHours: 8 })]
+    expect(decide(base({ records: long })).kind).toBe('wait')
+    // The promise is the largest any beta deploy of the build asked, not the newest one's.
+    const lowered = [rec('prod', P, hoursAgo(30)), rec('beta', B, hoursAgo(10)), rec('beta', H, hoursAgo(8), { hotfixPr: 540, soakHours: 8 }), rec('beta', H, hoursAgo(7), { hotfixPr: 540, soakHours: 0.5 })]
+    expect(decide(base({ records: lowered })).kind).toBe('wait')
   })
 })
