@@ -40,8 +40,9 @@ function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; mo
   const client = {
     getCode: async () => '0x6080',
     getBlock: async () => ({ timestamp: o.now ?? 1_000n }),
+    getBlockNumber: async () => 12n,
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
-      if (o.receipt === 'reverted') return { status: 'reverted' }
+      if (o.receipt === 'reverted') return { status: 'reverted', blockNumber: 10n }
       if (o.receipt === 'rpc-down') throw new Error('HTTP 429')
       throw new TransactionReceiptNotFoundError({ hash })
     },
@@ -213,5 +214,58 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     moved.acc.guardianRecovery = { ...sending }
     await moved.op.tickGuardianRecoveries()
     expect(moved.acc.guardianRecovery).toBeUndefined()
+  })
+})
+
+describe('the relay after the broadcast (#497)', () => {
+  test('the hash is on disk before the read-back; a read-back that does not confirm is RECOVERY_UNSETTLED, never "nothing was sent"', async () => {
+    const { GuardianRecoveryRelay } = await import('../src/guardian-recovery.ts')
+    const { recoveryRequestMessage } = await import('@mamoru/account/guardian/recovery')
+    const { recoveryTypedData } = await import('@mamoru/account/guardian')
+    let reads = 0
+    const client = {
+      getCode: async () => '0x6080',
+      call: async () => ({ data: '0x' }),
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName === 'getRecoveryRequest') reads++
+        switch (functionName) {
+          case 'getOwners':
+            return owners
+          case 'getThreshold':
+          case 'threshold':
+            return 1n
+          case 'nonce':
+            return 0n
+          case 'getModulesPaginated':
+            return [[], '0x0000000000000000000000000000000000000001']
+          case 'getStorageAt':
+            return pad('0x00', { size: 32 })
+          case 'isModuleEnabled':
+            return true
+          case 'getGuardians':
+            return [file.address]
+          case 'getRecoveryRequest':
+            return none
+          default:
+            throw new Error(functionName)
+        }
+      },
+    } as unknown as PublicClient
+    const relay = new GuardianRecoveryRelay({ chainId: 8453, registry: baseRegistry, client, relayer: () => getAddress(`0x${'7'.repeat(40)}`), send: async () => ({ hash: `0x${'ab'.repeat(32)}` as Hex, receipt: {} as never }) })
+    // The passkey factory's code-hash check needs real code (the fork test runs it); stubbed here.
+    ;(relay as unknown as { factoryReady: () => Promise<boolean> }).factoryReady = async () => true
+    const nonce = 'unit-nonce-497-0000000000'
+    const issuedAt = new Date().toISOString()
+    const message = recoveryRequestMessage({ domain: 'app.mamoru.lol', account: ctx.address as Address, guardian: file.address, newOwner: owner.address, chainIds: [8453], nonce, issuedAt })
+    const t = await relay.prepare({ accountKey: 'k', safe: ctx.address as Address }, { guardian: file.address, newPasskey: { x: record.x, y: record.y }, proof: { message, signature: await file.signMessage({ message }) }, nonce, issuedAt, domain: 'app.mamoru.lol' })
+    const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: ctx.address as Address, newOwners: [owner.address], nonce: 0n }))
+    const persisted: RecoveryRecord[] = []
+    const e = await relay.request({ accountKey: 'k', safe: ctx.address as Address }, { prepareId: t.prepareId, signature }, (r) => void persisted.push({ ...r })).catch((x: unknown) => x as { status: number; code: string })
+    expect(e).toMatchObject({ status: 503, code: 'RECOVERY_UNSETTLED' })
+    expect(persisted.map((r) => [r.state, r.txHash ?? null])).toEqual([
+      ['sending', null],
+      ['sending', `0x${'ab'.repeat(32)}`],
+    ])
+    expect(reads).toBeGreaterThan(1)
   })
 })
