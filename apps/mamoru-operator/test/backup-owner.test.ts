@@ -411,7 +411,8 @@ describe('backup owner relay, operator side (#507)', () => {
     expect(BACKUP_CONFIRM_SECONDS * 1000).toBeLessThanOrEqual(BACKUP_CONFIRM_WAIT_MS - BACKUP_CONFIRM_POLL_MS)
     expect(BACKUP_CONFIRMATIONS).toBe(30n)
     const deps = { registry: baseRegistry, client: {} as PublicClient, relayer: () => RELAYER, send: async () => ({}) as never, inFlight: { get: () => undefined, set: () => {}, clear: () => {} } }
-    expect(() => new BackupOwnerRelay({ ...deps, chainId: 999_999 })).toThrow()
+    // chainOf's own refusal, not any other error of the constructor (ChainDescriptor.blockTimeMs is a required number)
+    expect(() => new BackupOwnerRelay({ ...deps, chainId: 999_999 })).toThrow('chain id 999999 is not in SUPPORTED_CHAINS')
   })
 
   test('executed() wants the Safe and the exact hash in ExecutionSuccess', () => {
