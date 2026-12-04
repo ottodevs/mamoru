@@ -101,8 +101,9 @@ describe('second method before the account exists (#495)', () => {
       expect(kit.address).toBe(expected)
       expect(kit.owners).toEqual([SIGNER])
       expect(kit.guardian).toEqual({ module: RECOVERY_MODULE, address: BACKUP.address, threshold: '1' })
-      // A remote or V4 Safe from these keys would come without the guardian: refused.
-      expect(() => liveAccountFromContext({ ...accountContext(row), oneAuth: { sessionKey: OTHER.address, capUsdc: '1' } }, baseRegistry)).toThrow('recovery guardian')
+      // otto/mamoru#508: a V4 home from these keys carries the guardian in its setup too, so it is another address than this
+      // plain home: refused for this row.
+      expect(() => liveAccountFromContext({ ...accountContext(row), oneAuth: { sessionKey: OTHER.address, capUsdc: '1' } }, baseRegistry)).toThrow('does not match')
     })
 
     test(`flag ${flagOn ? 'on' : 'off'}: passkey, then own wallet; the address exists only once the wallet is proven, owners [passkey, wallet]`, async () => {
@@ -314,18 +315,22 @@ describe('second method before the account exists (#495)', () => {
   })
 })
 
-describe('a guardian account gets no remote Safe without its guardian (#512)', () => {
-  test('the Worker and the operator derivations refuse a design-C or V4 remote for it', async () => {
+describe('a guardian account and its remotes (#512, #508)', () => {
+  test('no design-C remote; its V4 remote is the same Safe as without the guardian (it takes the guardian by its presigned transaction)', async () => {
     const { remoteInput, v4RemoteFromSpec } = await import('@mamoru/account/remote')
     const { verifyRemote } = await import('../../src/api/remote.ts')
     const { monadRegistry } = await import('@mamoru/registry')
+    const { ONE_AUTH_V4_REMOTE } = await import('@mamoru/policy')
     const key = '6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f'
     const a = counterfactualAccount(key, PASSKEY_A, undefined, BACKUP.address)
     const ctx = { accountKey: key, chainId: 8453, address: a.address, owners: a.owners, saltNonce: a.saltNonce.toString(), passkey: PASSKEY_A, guardian: BACKUP.address }
     const spec = { chainId: 143, policyId: 'x', sessionKey: OTHER.address, validAfter: 0, validUntil: 0, capUsdc: '1' }
     expect(() => remoteInput(ctx, spec, monadRegistry)).toThrow('recovery guardian')
-    expect(() => v4RemoteFromSpec(ctx, { ...spec, home: a.address }, monadRegistry)).toThrow('recovery guardian')
     expect(() => verifyRemote(ctx, { chainId: 143, address: a.address, spec })).toThrow('recovery guardian')
-    expect(() => verifyRemote(ctx, { chainId: 143, address: a.address, spec: { ...spec, policyId: 'one-auth-v4-remote', home: a.address } })).toThrow('recovery guardian')
+    const v4 = { chainId: 143, policyId: ONE_AUTH_V4_REMOTE, sessionKey: OTHER.address, validAfter: 0, validUntil: 0, capUsdc: '1000000000', home: a.address, homeDomain: 6 }
+    const { guardian: _g, ...plain } = ctx
+    const r = v4RemoteFromSpec(ctx, v4, monadRegistry)
+    expect(r.address).toBe(v4RemoteFromSpec(plain, v4, monadRegistry).address)
+    expect(() => verifyRemote(ctx, { chainId: 143, address: r.address, spec: v4 })).not.toThrow()
   })
 })

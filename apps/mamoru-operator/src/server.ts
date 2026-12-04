@@ -67,7 +67,7 @@ function decodeContext(header: string): AccountContext {
 // release, release/status, release/cancel (#278, #354): a V4 remote Safe's return home, asked by its home's operator
 // (RemotePeer), signed like every other account route. Before #354 they were dispatched but not listed here, so a
 // return-home release got the generic 404.
-const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner|guardian\/cancel\/prepare|guardian\/cancel|guardian\/prepare|guardian)$/
+const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner|guardian\/cancel\/prepare|guardian\/cancel|guardian\/remote\/prepare|guardian\/remote|guardian\/prepare|guardian|remote-guardian\/prepare|remote-guardian)$/
 
 // Amounts are base-unit strings on the wire; a bigint that slips into a view is sent as its decimal string.
 const wire = (_k: string, v: unknown) => (typeof v === 'bigint' ? v.toString() : v)
@@ -402,6 +402,16 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
           return json(200, await op.prepareCancelRecovery(ctx))
         case 'POST guardian/cancel':
           return json(200, await op.submitCancelRecovery(ctx, parse()))
+        // otto/mamoru#508: the recovery guardian of the account's V4 remote: the Worker asks the home's operator, which asks
+        // the remote's operator (remote-guardian/*) to plan it, keep the passkey's signature for the deploy, or send it.
+        case 'POST guardian/remote/prepare':
+          return json(200, await op.prepareRemoteGuardianFor(ctx))
+        case 'POST guardian/remote':
+          return json(200, await op.submitRemoteGuardianFor(ctx, parse()))
+        case 'POST remote-guardian/prepare':
+          return json(200, await op.prepareRemoteGuardianHere(ctx))
+        case 'POST remote-guardian':
+          return json(200, await op.submitRemoteGuardianHere(ctx, parse()))
         // otto/mamoru#348 (A1): the home's operator asks this one to prove the account's V4 remote Safe here ready to its home.
         case 'POST remote-announce':
           return json(200, await op.announceRemote(ctx, parse()))

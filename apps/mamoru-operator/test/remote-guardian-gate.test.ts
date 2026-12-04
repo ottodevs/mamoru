@@ -1,0 +1,99 @@
+// otto/mamoru#508: the home side of the V4 remote's guardian: which accounts may get a Safe on Monad, the context the
+// remote's operator gets, and the bridge rule (nothing goes to a remote that did not hold the guardian at the last read).
+import { describe, expect, test } from 'bun:test'
+import { getAddress, toHex, type Hex, type PublicClient } from 'viem'
+import type { AccountContext, Address } from '@mamoru/domain'
+import { address, baseRegistry } from '@mamoru/registry'
+import { POLICIES } from '@mamoru/policy'
+import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
+import { webAuthnSigner } from '@mamoru/account/safe'
+import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
+import { Operator, type OperatorConfig } from '../src/operator.ts'
+import { RemotePeer } from '../src/remote-peer.ts'
+import type { Relayer } from '../src/relayer.ts'
+import type { AccountState, StateStore } from '../src/state.ts'
+
+const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
+const passkey = new SoftwarePasskey(PASSKEY_SCALARS.a1)
+const FILE = getAddress('0x00000000000000000000000000000000000f11e0') as Address
+const SESSION = getAddress('0x00000000000000000000000000000000005e55e5') as Address
+const ctx: AccountContext = {
+  accountKey: 'k',
+  chainId: 8453,
+  address: counterfactualAddress(accountSetup([SIGNER], 7n, webAuthnSigner(passkey.x, passkey.y), baseRegistry, [], FILE)),
+  owners: [SIGNER],
+  saltNonce: '7',
+  passkey: { credentialId: 'unit', x: toHex(passkey.x, { size: 32 }), y: toHex(passkey.y, { size: 32 }) },
+  guardian: FILE,
+}
+
+type Internals = {
+  onV4: (acc: AccountState) => boolean
+  enginePolicyOf: (acc: AccountState) => unknown
+  v4RemoteTarget: (acc: AccountState, sessionKey: Address, capUsd: bigint) => { address: Address; spec: AccountContext['remote'] } | null
+  remoteOf: (acc: AccountState) => { remote?: unknown }
+  recordRemoteGuardian: (acc: AccountState, held: boolean) => void
+  remoteGuardianCtx: (acc: AccountState, accountKey: string, address: Address, spec: NonNullable<AccountContext['remote']>) => AccountContext
+  startLoop: (acc: AccountState) => void
+  cfg: OperatorConfig
+}
+
+function operator(onV4 = true) {
+  const state = { accounts: {} as Record<string, AccountState> }
+  const store = { state, save: () => {} } as unknown as StateStore
+  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1 } as OperatorConfig
+  const op = new Operator(cfg, {} as PublicClient, { address: SIGNER } as unknown as Relayer, store)
+  const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
+  state.accounts[ctx.accountKey] = acc
+  const i = op as unknown as Internals
+  i.onV4 = () => onV4
+  const loops: string[] = []
+  i.startLoop = (a) => loops.push(a.accountKey)
+  return { op, acc, i, loops }
+}
+
+describe('remote guardian, home side (#508)', () => {
+  test('a guardian set at creation lets a V4 account get its remote; a relayed one, or a design-C account, still does not', async () => {
+    const v4 = operator(true)
+    expect(v4.op.guardianBlocksRemote(ctx.accountKey)).toBeNull()
+    v4.acc.guardian = { address: FILE, at: '' }
+    expect(v4.op.guardianBlocksRemote(ctx.accountKey)).not.toBeNull()
+    const c = operator(false)
+    expect(c.op.guardianBlocksRemote(ctx.accountKey)).not.toBeNull()
+    const peer = new RemotePeer(143, 'http://127.0.0.1:1', 's', async () => {
+      throw new Error('never asked')
+    })
+    peer.guard = (k) => c.op.guardianBlocksRemote(k)
+    await expect(peer.remoteGuardian({ ...ctx, accountKey: `${ctx.accountKey}@143` }, 'prepare')).rejects.toThrow('recovery guardian')
+  })
+
+  test('the remote context carries the home guardian', () => {
+    const { acc, i } = operator()
+    const spec = { chainId: 143, policyId: 'one-auth-v4-remote', sessionKey: SESSION, validAfter: 0, validUntil: 0, capUsdc: '1', home: ctx.address as Address, homeDomain: 6 }
+    expect(i.remoteGuardianCtx(acc, 'k@143', SESSION, spec)).toMatchObject({ accountKey: 'k@143', chainId: 143, guardian: FILE, remote: spec, owners: [SIGNER] })
+    acc.ctx = { ...ctx, guardian: undefined }
+    expect(i.remoteGuardianCtx(acc, 'k@143', SESSION, spec).guardian).toBeUndefined()
+  })
+
+  test('the bridge goes to a ready remote only while it held the guardian at the last read; a change restarts the loop', () => {
+    const { acc, i, loops } = operator()
+    i.cfg.bridgeMonad = { remote: async () => ({ value: 0n, inFlight: 0n, ready: true }) } as unknown as OperatorConfig['bridgeMonad']
+    i.enginePolicyOf = () => ({ remoteBuckets: [{ chainId: 143 }], execution: { twapWindowSeconds: 60 } })
+    const target = i.v4RemoteTarget(acc, SESSION, 1_000_000_000n)
+    expect(target).not.toBeNull()
+    acc.oneAuth = { remote: { domain: 15, address: target!.address as Hex, sessionKey: SESSION, ready: true, capUsd: '1000000000', accountKey: 'k@143' } }
+    expect(i.remoteOf(acc).remote).toBeUndefined()
+    i.recordRemoteGuardian(acc, true)
+    expect(acc.oneAuth.remote?.guardian?.held).toBe(true)
+    expect(i.remoteOf(acc).remote).toBeDefined()
+    expect(loops).toEqual(['k'])
+    i.recordRemoteGuardian(acc, false)
+    expect(i.remoteOf(acc).remote).toBeUndefined()
+    expect(loops).toEqual(['k', 'k'])
+    i.recordRemoteGuardian(acc, false)
+    expect(loops).toEqual(['k', 'k'])
+    // An account without a guardian is not asked.
+    acc.ctx = { ...ctx, guardian: undefined }
+    expect(i.remoteOf(acc).remote).toBeDefined()
+  })
+})

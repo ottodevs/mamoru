@@ -31,7 +31,18 @@ export type OneAuthState = {
   capUsd?: string
   generation?: string
   /** The home's remote on Monad as V4 registered it (registerRemote), and whether V4 holds it ready (announceReady, A1). */
-  remote?: { domain: number; address: Hex; sessionKey: Hex; ready?: boolean; registeredAt?: string; tx?: Hex; accountKey?: string; capUsd?: string }
+  remote?: {
+    domain: number
+    address: Hex
+    sessionKey: Hex
+    ready?: boolean
+    registeredAt?: string
+    tx?: Hex
+    accountKey?: string
+    capUsd?: string
+    /** otto/mamoru#508: an account with a recovery guardian: the remote held it at the last read (`at`). Nothing is bridged otherwise. */
+    guardian?: { held: boolean; at: string }
+  }
   /** The account's pause from the last read: the V2/V3 guardian's before V4 (V4 has no pause, A1: always false there). */
   paused?: boolean
   /** otto/mamoru#348: the remote's readiness flow under way (readiness.ts), for the remote at `target`. Absent: ready or not started. */
