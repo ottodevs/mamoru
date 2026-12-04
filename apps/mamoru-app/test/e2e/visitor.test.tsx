@@ -174,17 +174,22 @@ describe('review of PR 534', () => {
  * The shell's card as AppShell runs it, render by render: decided once by itself (then frozen), then only the visitor's own
  * actions (`act`) change it. Config and route (`visitor`, `configSettled`, `tab`) only choose the page.
  */
-type World = { visitor: boolean; configSettled: boolean; tab: Tab; returning: boolean; creating: boolean; act?: AuthCard }
+type World = { visitor: boolean; configSettled: boolean; tab: Tab; returning: boolean; creating: boolean; cards: boolean; act?: AuthCard }
 function shell(steps: Partial<World>[]) {
   let decided: AuthCard | undefined
   let choice: AuthCard | undefined
-  let w: World = { visitor: false, configSettled: false, tab: 'portfolio', returning: false, creating: false }
+  let w: World = { visitor: false, configSettled: false, tab: 'portfolio', returning: false, creating: false, cards: true }
   return steps.map((step) => {
     const { act, ...rest } = step
     w = { ...w, ...rest }
     if (act !== undefined) choice = act
-    if (decided === undefined) decided = autoCard({ returning: w.returning, configSettled: w.configSettled, visitor: w.visitor, tab: w.tab })
-    return { page: pageOf({ cards: true, visitor: w.visitor, tab: w.tab }), card: cardOf({ creating: w.creating, choice, decided }) }
+    // As AppShell: leaving the signed-out shell ends the decision in render, and the visitor's choice in an effect after it
+    // (so the render that leaves still sees the old choice: cardOf alone must show no card there).
+    if (!w.cards) decided = undefined
+    if (w.cards && decided === undefined) decided = autoCard({ returning: w.returning || w.tab === 'positions' || w.tab === 'history', configSettled: w.configSettled, visitor: w.visitor, tab: w.tab })
+    const out = { page: pageOf({ cards: w.cards, visitor: w.visitor, tab: w.tab }), card: cardOf({ cards: w.cards, creating: w.creating, choice, decided }) }
+    if (!w.cards) choice = undefined
+    return out
   })
 }
 const cardsOf = (steps: Partial<World>[]) => shell(steps).map((r) => r.card)
@@ -192,7 +197,7 @@ const cardsOf = (steps: Partial<World>[]) => shell(steps).map((r) => r.card)
 describe('review of PR 534, rounds 2-4: one card, changed only by the visitor', () => {
   test('a deep link while the config is read: the sign-in card on that tab, kept when the flag turns out on or off', () => {
     for (const visitor of [true, false]) {
-      const [before, after] = shell([{ tab: 'positions', returning: true }, { configSettled: true, visitor }])
+      const [before, after] = shell([{ tab: 'positions' }, { configSettled: true, visitor }])
       expect(before).toEqual({ page: 'cards', card: 'signin' })
       expect(after).toEqual({ page: visitor ? 'visitor' : 'cards', card: 'signin' })
     }
@@ -219,5 +224,25 @@ describe('review of PR 534, rounds 2-4: one card, changed only by the visitor', 
     const legacy = await app('/positions', 'pending')
     const visitor = await app('/positions', on)
     for (const { html } of [legacy, visitor]) expect(html.indexOf('data-testid="signin"')).toBeGreaterThan(html.lastIndexOf('</main>'))
+  })
+})
+
+describe('review of PR 534, round 5', () => {
+  test('Stats is public: no card opens there by itself, for a returning owner either, flag on or off', () => {
+    for (const visitor of [true, false]) expect(cardsOf([{ tab: 'stats', returning: true, visitor, configSettled: true }])).toEqual([null])
+  })
+  test('the decision on Stats is frozen: going to another tab never opens a card by itself', () => {
+    for (const visitor of [true, false]) {
+      expect(cardsOf([{ tab: 'stats', visitor, configSettled: true }, { tab: 'positions' }, { tab: 'history' }, { tab: 'portfolio', returning: true }])).toEqual([null, null, null, null])
+    }
+  })
+  test('a card opened on Stats is the visitor\'s, and stays until they close it', () => {
+    expect(cardsOf([{ tab: 'stats', configSettled: true }, { act: 'signin' }, { tab: 'portfolio' }, { act: null }])).toEqual([null, 'signin', 'signin', null])
+  })
+  test('no card outside the signed-out shell, and the choice ends with it: a session error, then signed out again', () => {
+    expect(cardsOf([{ visitor: true, configSettled: true }, { act: 'create' }, { cards: false }, { cards: true, returning: true }])).toEqual([null, 'create', null, 'signin'])
+  })
+  test('every card can be closed, in both layouts and on Stats', async () => {
+    for (const [path, config] of [['/positions', on], ['/positions', 'pending'], ['/', fixtureConfig]] as const) expect((await app(path, config)).html).toContain('data-testid="card-close"')
   })
 })

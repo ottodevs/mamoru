@@ -56,7 +56,12 @@ export function AppShell() {
   const [choice, setChoice] = useState<AuthCard | undefined>(undefined)
   if (!cards) decided.current = undefined
   if (cards && decided.current === undefined) decided.current = autoCard({ returning: asked || known || had.current || deep, configSettled: !config.isPending || waited, visitor: visitorOn, tab })
-  const card = cardOf({ creating: boarding && !!accountKey, choice, decided: decided.current })
+  // Any auth transition (signed in, session failed, signed out) ends the visitor's choice with the cards: the next time
+  // they start, they start as new.
+  useEffect(() => {
+    if (!cards) setChoice(undefined)
+  }, [cards])
+  const card = cardOf({ cards, creating: boarding && !!accountKey, choice, decided: decided.current })
   // otto/mamoru#201: one dashboard, no chain switch. The owner never picks a chain: each position names its own.
   // The session's account (Base) is the one on screen; the sleeve plumbing (#67) stays for the automatic split.
   const sleeve = (session.data?.sleeves ?? []).find((s) => s.accountKey === accountKey)
@@ -85,7 +90,7 @@ export function AppShell() {
   }
   const layout = pageOf({ cards, visitor: visitorOn && !session.isError, tab })
   // The page changes with the layout and the route; the card is always the second child, on every route and in both
-  // layouts, so neither ever unmounts it. "Not now" only where the visitor's page is under it (flag off: as before).
+  // layouts, so neither ever unmounts it. Every card can be closed ("Not now"), whatever the page under it.
   const page =
     layout === 'visitor' ? (
       <VisitorView inert={card !== null} tab={tab} example={example} onExample={() => setExample(true)} onExit={() => setExample(false)} onOpen={() => openCard('create')} onSignIn={() => openCard('signin')} />
@@ -124,9 +129,9 @@ export function AppShell() {
     <>
       {page}
       {card === 'signin' ? (
-        <SignIn key="signin" onDone={signedIn} onCreate={() => openCard('create')} onClose={layout === 'visitor' ? close : undefined} />
+        <SignIn key="signin" onDone={signedIn} onCreate={() => openCard('create')} onClose={close} />
       ) : card === 'create' ? (
-        <Onboarding key="create" onSignIn={() => openCard('signin')} onClose={layout === 'visitor' ? close : undefined} />
+        <Onboarding key="create" onSignIn={() => openCard('signin')} onClose={close} />
       ) : null}
     </>
   )
@@ -139,19 +144,22 @@ export type AuthCard = 'signin' | 'create' | null
 
 /**
  * otto/mamoru#520: the card that opens by itself, decided once when the signed-out shell starts and then frozen. A returning
- * owner (?signin=true, a known passkey, a session that ended here, a deep link): the sign-in card at once, in either layout.
- * A new visitor: nothing on Stats (public); else, once the config is read or CONFIG_WAIT_MS passed, the create card when the
+ * Stats: nothing, for anyone. Elsewhere a returning owner (?signin=true, a known passkey, a session that ended here, a deep
+ * link): the sign-in card at once, in either layout. A new visitor: once the config is read or CONFIG_WAIT_MS passed, the create card when the
  * flag is off and none when it is on. `undefined`: not decided yet (asked again next render).
  */
 export function autoCard(i: { returning: boolean; configSettled: boolean; visitor: boolean; tab: Tab }): AuthCard | undefined {
+  // Stats is public: nothing opens there by itself, for anyone, and that decision is frozen like any other, so moving to
+  // another tab later never opens a card by itself either.
+  if (i.tab === 'stats') return null
   if (i.returning) return 'signin'
-  if (i.tab === 'stats') return undefined
   if (!i.configSettled) return undefined
   return i.visitor ? null : 'create'
 }
 
-/** The card on screen: the account being approved keeps its card; else the visitor's last choice; else the one opened by itself. */
-export function cardOf(i: { creating: boolean; choice: AuthCard | undefined; decided: AuthCard | undefined }): AuthCard {
+/** The card on screen: none without the signed-out shell (signed in, session failed); the account being approved keeps its card; else the visitor's last choice; else the one opened by itself. */
+export function cardOf(i: { cards: boolean; creating: boolean; choice: AuthCard | undefined; decided: AuthCard | undefined }): AuthCard {
+  if (!i.cards) return null
   if (i.creating) return 'create'
   if (i.choice !== undefined) return i.choice
   return i.decided ?? null
