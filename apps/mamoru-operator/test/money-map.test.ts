@@ -512,6 +512,35 @@ describe('a zero is current only from a full Safe read inside the window (otto/m
     expect(reads).toBe(2)
   })
 
+  test('4: the chain tail does not extend an empty-looking read: 20 s old and tail-covered is stale; a funded one is not', async () => {
+    const s = setup()
+    ;(s.op as unknown as { tailKeeps: () => boolean }).tailKeeps = () => true
+    zeroRead(s, 20_000)
+    expect(baseLeg((await s.fund()).money!).read.stale).toBe(true)
+    s.home.read = readOf(baseRegistry, 1_021n, BASE_AFTER)
+    op(s).homeReadAt.set(s.home.read, Date.now() - 20_000)
+    expect(baseLeg((await s.fund()).money!).read.stale).toBe(false)
+  })
+
+  test('4: funding re-reads an empty-looking Safe past 15 s even while the tail covers it', async () => {
+    const s = setup()
+    ;(s.op as unknown as { tailWatch: unknown }).tailWatch = { watch: () => {}, covers: () => true }
+    let reads = 0
+    op(s).readOf = async () => {
+      reads++
+      const r = readOf(baseRegistry, 1_020n + BigInt(reads), {})
+      op(s).homeReadAt.set(r, Date.now())
+      return r
+    }
+    const cached = (Operator.prototype as unknown as { readSafeCached: (acc: AccountState, safe: string, fresh: boolean) => Promise<SafeRead> }).readSafeCached
+    const acc = s.op.account(ctx).acc
+    await cached.call(s.op, acc, ctx.address, false)
+    expect(reads).toBe(1)
+    for (const slot of (s.op as unknown as { fundingCache: { slots: Map<string, { entry?: { at: number } }> } }).fundingCache.slots.values()) if (slot.entry) slot.entry.at -= 20_000
+    await cached.call(s.op, acc, ctx.address, false)
+    expect(reads).toBe(2)
+  })
+
   test('3: a scan that turns current while the answer is assembled does not make the read it holds current', async () => {
     const s = setup()
     zeroRead(s, 30_000)
