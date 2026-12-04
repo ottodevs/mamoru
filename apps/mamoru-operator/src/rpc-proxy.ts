@@ -527,7 +527,7 @@ export class OutageWatch {
   }
 }
 
-export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { url: string; stop: () => void; cacheStats: () => (ReadCacheStats & { clock?: ClockStats }) | null; tail: () => TailStats | null } {
+export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { url: string; stop: () => void; handle: (req: Request) => Promise<Response>; cacheStats: () => (ReadCacheStats & { clock?: ClockStats }) | null; tail: () => TailStats | null } {
   const providerTimeoutMs = opts.providerTimeoutMs ?? 30_000
   const rawSend = opts.fetch ?? fetch
   // otto/mamoru#285: with `chainId`, every provider proves its chain before its first use. Another chain shuts it
@@ -1415,6 +1415,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   tail?.run()
   return {
     url: `http://127.0.0.1:${server.port}/`,
+    // otto/mamoru#526: the same handler without the loopback socket, for tests that count requests on a loaded machine.
+    handle: async (req) => (await server.fetch(req)) as Response,
     stop: () => {
       tail?.stop()
       server.stop(true)

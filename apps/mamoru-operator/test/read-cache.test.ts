@@ -1,5 +1,5 @@
 // otto/mamoru#419: the proxy's read cache. Unit rules, then requests per review measured on a fake chain behind the
-// proxy, with and without it: 13 accounts reviewed at staggered heads, as the live engines are.
+// proxy, with and without it: accounts reviewed at staggered heads, as the live engines are.
 import { describe, expect, test } from 'bun:test'
 import { createPublicClient, http } from 'viem'
 import type { Address } from '@mamoru/domain'
@@ -9,6 +9,11 @@ import { ReadCache, latestRead, pinnedBlock } from '../src/read-cache.ts'
 import { startRpcProxy } from '../src/rpc-proxy.ts'
 
 const hex = (n: bigint) => `0x${n.toString(16)}`
+/** otto/mamoru#526: keep and quiet times run on this clock, never the wall's, so a loaded machine cannot expire them early. */
+const fakeClock = () => {
+  let t = 1_000_000
+  return { now: () => t, advance: (ms: number) => void (t += ms) }
+}
 
 describe('latest reads (otto/mamoru#419)', () => {
   const ok = (result: string) => async () => ({ jsonrpc: '2.0', id: 1, result })
@@ -25,16 +30,19 @@ describe('latest reads (otto/mamoru#419)', () => {
   })
 
   test('a latest answer is served again for the keep time only', async () => {
-    const c = new ReadCache(async () => null, 10, 60_000, 60_000, 20)
+    const clock = fakeClock()
+    const c = new ReadCache(async () => null, 10, 60_000, 60_000, 20, clock.now)
     let asked = 0
     const msg = { method: 'eth_getBalance', params: ['0x1', 'latest'] }
     await c.run(msg, async () => (asked++, { jsonrpc: '2.0', id: 1, result: '0x5' }))
     expect(c.hit(msg)).toEqual({ jsonrpc: '2.0', id: 1, result: '0x5' })
-    await Bun.sleep(30)
+    clock.advance(19)
+    expect(c.hit(msg)).toBeDefined()
+    clock.advance(1)
     expect(c.hit(msg)).toBeUndefined()
     await c.run(msg, async () => (asked++, { jsonrpc: '2.0', id: 1, result: '0x5' }))
     expect(asked).toBe(2)
-    expect(c.snapshot()).toMatchObject({ latestHits: 1, latestRepeats: 1 })
+    expect(c.snapshot()).toMatchObject({ latestHits: 2, latestRepeats: 1 })
   })
 
   test('a state change drops every latest answer, and one sent before it is never kept', async () => {
@@ -57,9 +65,12 @@ describe('latest reads (otto/mamoru#419)', () => {
     await Promise.all([c.run(nonce, ask), c.run(nonce, ask)])
     expect(c.hit(nonce)).toBeUndefined()
     expect(asked).toBe(2)
-    const short = new ReadCache(async () => null)
+    const clock = fakeClock()
+    const short = new ReadCache(async () => null, undefined, undefined, undefined, undefined, clock.now)
     short.changed(5)
-    await Bun.sleep(10)
+    await short.run(nonce, ok('0x09'))
+    expect(short.hit(nonce)).toBeUndefined()
+    clock.advance(5)
     await short.run(nonce, ok('0x09'))
     expect(short.hit(nonce)).toBeDefined()
   })
@@ -188,12 +199,14 @@ describe('read cache rules', () => {
   })
 
   test('a kept answer is served for the keep time only', async () => {
-    const c = new ReadCache(async () => null, 10, 60_000, 5)
+    const clock = fakeClock()
+    const c = new ReadCache(async () => null, 10, 60_000, 5, undefined, clock.now)
     c.noteFinal({ number: hex(1000n) })
     const msg = { method: 'eth_call', params: [{ to: '0x1' }, hex(50n)] }
     await c.run(msg, async () => ({ jsonrpc: '2.0', id: 1, result: '0x1' }))
+    clock.advance(4)
     expect(c.hit(msg)).toBeDefined()
-    await Bun.sleep(10)
+    clock.advance(1)
     expect(c.hit(msg)).toBeUndefined()
   })
 
@@ -213,20 +226,44 @@ describe('read cache rules', () => {
 })
 
 /**
- * 13 accounts with code and a USDC balance, reviewed one after another at heads `spacing` blocks apart, `rounds` times.
+ * otto/mamoru#526: how many accounts and counted rounds each measure reviews. Every review is CPU work (viem encoding, the
+ * fake chain's ABI decoding, two loopback hops), about 10 ms each with nothing waiting on a timer; #419 measured 13
+ * accounts over 3 rounds, 104 reviews a case, which took over 5 s on a loaded machine. Two counted rounds still show what
+ * is asked once per account and what every round, at under a third of the work.
+ */
+const ACCOUNTS = 5
+const ROUNDS = 2
+
+/**
+ * ACCOUNTS accounts with code and a USDC balance, reviewed one after another at heads `spacing` blocks apart, `rounds` times.
  * The fake head jumps between reviews made a few milliseconds apart, so the shared head read is off (headTtlMs 0) unless
  * a test sets it: with it, every review in a round would see the round's first head.
  */
 async function measure(opts: { cache: boolean; finalLag: bigint; safeLag: bigint; spacing: bigint; rounds: number; headTtlMs?: number }): Promise<Record<string, number>> {
   const chain = new FakeChain()
-  const accounts = Array.from({ length: 13 }, (_, i) => `0x${(0xa0 + i).toString(16).padStart(40, '0')}` as Address)
+  const accounts = Array.from({ length: ACCOUNTS }, (_, i) => `0x${(0xa0 + i).toString(16).padStart(40, '0')}` as Address)
   for (const a of accounts) {
     chain.code.set(a.toLowerCase(), '0x6001')
     chain.setBalance('USDC', a, 25_000_000n)
   }
-  const up = chain.serve()
-  const proxy = startRpcProxy(up.url, { readCache: opts.cache, headTtlMs: opts.headTtlMs ?? 0, chainId: 8453, fallbacks: [], trusted: [], logRanges: {}, headLag: 0n })
-  const client = createPublicClient({ transport: http(`${proxy.url}c/engine`, { batch: true }) }) as never
+  // otto/mamoru#526: both hops stay in the process (the proxy's own handler, the fake chain's requests), as JSON-RPC
+  // over HTTP semantics but with no loopback socket: on a loaded machine every socket round trip waits for the scheduler.
+  // A loopback url, as before: the proxy treats it as one fork node. Nothing listens there; `fetch` answers for it.
+  const upstream = 'http://127.0.0.1:9/'
+  const answer = async (m: { id: unknown; method: string; params: unknown[] }) => {
+    try {
+      return { jsonrpc: '2.0', id: m.id, result: await chain.client.request({ method: m.method, params: m.params } as never) }
+    } catch (e) {
+      const err = ((e as { cause?: unknown }).cause ?? e) as { code?: number; message: string; data?: unknown }
+      return { jsonrpc: '2.0', id: m.id, error: { code: err.code ?? -32603, message: err.message, data: err.data } }
+    }
+  }
+  const toChain = async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body))
+    return Response.json(Array.isArray(body) ? await Promise.all(body.map(answer)) : await answer(body))
+  }
+  const proxy = startRpcProxy(upstream, { readCache: opts.cache, headTtlMs: opts.headTtlMs ?? 0, chainId: 8453, fallbacks: [], trusted: [], logRanges: {}, headLag: 0n, fetch: toChain })
+  const client = createPublicClient({ transport: http(`${proxy.url}c/engine`, { batch: true, fetchFn: (input, init) => proxy.handle(new Request(input as string, init)) }) }) as never
   const cursors = accounts.map(() => historyCursor())
   const input = (a: Address, i: number): ObserveInput => ({
     chainId: 8453,
@@ -260,35 +297,41 @@ async function measure(opts: { cache: boolean; finalLag: bigint; safeLag: bigint
     return { total: chain.count(), ...chain.byMethod() }
   } finally {
     proxy.stop()
-    up.stop()
   }
 }
 
+/**
+ * otto/mamoru#526: these cases wait on no clock; their counts are the same however slow the machine is. Their duration is
+ * CPU (under a second each on an idle machine) and grows with the machine's load (about 5 s at a load average of 35 on
+ * 8 cores), so each states its own deadline instead of bun's 5 s default.
+ */
+const MEASURE_TIMEOUT_MS = 60_000
+
 describe('requests per review behind the proxy (otto/mamoru#419)', () => {
   test('Base-like: finality ~20 min behind, engines 10 blocks apart', async () => {
-    const off = await measure({ cache: false, finalLag: 600n, safeLag: 100n, spacing: 10n, rounds: 3 })
-    const on = await measure({ cache: true, finalLag: 600n, safeLag: 100n, spacing: 10n, rounds: 3 })
+    const off = await measure({ cache: false, finalLag: 600n, safeLag: 100n, spacing: 10n, rounds: ROUNDS })
+    const on = await measure({ cache: true, finalLag: 600n, safeLag: 100n, spacing: 10n, rounds: ROUNDS })
     console.log(`[measure] base off ${JSON.stringify(off)}`)
     console.log(`[measure] base on  ${JSON.stringify(on)}`)
     expect(on.total!).toBeLessThan(off.total!)
     expect(on.eth_chainId ?? 0).toBe(0)
-  })
+  }, MEASURE_TIMEOUT_MS)
 
   test('engines reviewing at one head share one tip read', async () => {
-    const off = await measure({ cache: true, finalLag: 600n, safeLag: 100n, spacing: 0n, rounds: 3 })
-    const on = await measure({ cache: true, finalLag: 600n, safeLag: 100n, spacing: 0n, rounds: 3, headTtlMs: 60_000 })
+    const off = await measure({ cache: true, finalLag: 600n, safeLag: 100n, spacing: 0n, rounds: ROUNDS })
+    const on = await measure({ cache: true, finalLag: 600n, safeLag: 100n, spacing: 0n, rounds: ROUNDS, headTtlMs: 60_000 })
     console.log(`[measure] one head, no shared tip ${JSON.stringify(off)}`)
     console.log(`[measure] one head, shared tip    ${JSON.stringify(on)}`)
-    expect(off.eth_blockNumber).toBe(39)
+    expect(off.eth_blockNumber).toBe(ACCOUNTS * ROUNDS)
     expect(on.eth_blockNumber ?? 0).toBe(0)
     expect(on.total!).toBeLessThan(off.total!)
-  })
+  }, MEASURE_TIMEOUT_MS)
 
   test('Monad-like: finality two blocks behind the head, engines 50 blocks apart', async () => {
-    const off = await measure({ cache: false, finalLag: 2n, safeLag: 1n, spacing: 50n, rounds: 3 })
-    const on = await measure({ cache: true, finalLag: 2n, safeLag: 1n, spacing: 50n, rounds: 3 })
+    const off = await measure({ cache: false, finalLag: 2n, safeLag: 1n, spacing: 50n, rounds: ROUNDS })
+    const on = await measure({ cache: true, finalLag: 2n, safeLag: 1n, spacing: 50n, rounds: ROUNDS })
     console.log(`[measure] monad off ${JSON.stringify(off)}`)
     console.log(`[measure] monad on  ${JSON.stringify(on)}`)
     expect(on.total!).toBeLessThan(off.total!)
-  })
+  }, MEASURE_TIMEOUT_MS)
 })
