@@ -27,15 +27,21 @@ export const exampleCopy = {
 const usd2 = (v: number) => v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const day = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' }) : null)
 
-/** The frame's notice while the example shows: what it is, the way to deposit, the way out. */
-export function ExampleNotice({ onAdd, onExit, addOff = false }: { onAdd: () => void; onExit: () => void; addOff?: boolean }) {
+/** otto/mamoru#520: the same notice for a visitor without an account: the way in is opening one, not a deposit. */
+export const visitorExampleCopy = {
+  notice: `This is an example account: ${EXAMPLE_USDC.toLocaleString('en-US')} USDC at Mamoru's real rates, not your money. Open an account to see your own.`,
+  add: 'Open account',
+}
+
+/** The frame's notice while the example shows: what it is, the way to deposit (or, for a visitor, to open an account), the way out. */
+export function ExampleNotice({ onAdd, onExit, addOff = false, visitor = false }: { onAdd: () => void; onExit: () => void; addOff?: boolean; visitor?: boolean }) {
   return (
     <span className="ex-note" role="status" data-testid="example-notice">
       <span className="wc-note-k">{exampleCopy.kicker}</span>
-      <span className="ex-note-t">{exampleCopy.notice}</span>
+      <span className="ex-note-t">{visitor ? visitorExampleCopy.notice : exampleCopy.notice}</span>
       <span className="ex-note-acts">
         <button type="button" className="tr-btn dark" onClick={onAdd} disabled={addOff} data-testid="example-add">
-          {exampleCopy.add}
+          {visitor ? visitorExampleCopy.add : exampleCopy.add}
         </button>
         <button type="button" className="chipbtn" onClick={onExit} data-testid="example-exit">
           {exampleCopy.exit}

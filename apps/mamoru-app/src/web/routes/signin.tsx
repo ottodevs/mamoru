@@ -7,7 +7,7 @@ import { BETA_URL, challengeUsable, knownCredentials, signInCopy, signInProblem,
 import { CARD_LINK, CardFrame } from './onboarding.tsx'
 
 /** The returning-owner card, as it paints for a given state. */
-export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, onCreate, betaHint = false }: {
+export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, onCreate, betaHint = false, onClose }: {
   busy: boolean
   problem: SignInProblem | null
   /** This browser knows a credential id: offered after a prompt that found nothing. */
@@ -17,9 +17,11 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
   onCreate: () => void
   /** otto/mamoru#531: production with signin_env_hint on: one line pointing beta owners to beta.mamoru.lol. */
   betaHint?: boolean
+  /** otto/mamoru#520: a visitor's card can go back to the page. */
+  onClose?: () => void
 }) {
   return (
-    <CardFrame label="Sign in to Mamoru" testId="signin">
+    <CardFrame label="Sign in to Mamoru" testId="signin" onClose={busy ? undefined : onClose}>
       <div className="enter">
         <p className="ob-step">{signInCopy.step}</p>
         <h1 className="ob-title">{signInCopy.title}</h1>
@@ -72,7 +74,7 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
 }
 
 /** Signs a returning owner in with the passkey, then hands the session to the app. */
-export function SignIn({ onDone, onCreate }: { onDone: () => void; onCreate: () => void }) {
+export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCreate: () => void; onClose?: () => void }) {
   const api = useApi()
   const qc = useQueryClient()
   const ready = useSignInChallenge(true)
@@ -101,5 +103,5 @@ export function SignIn({ onDone, onCreate }: { onDone: () => void; onCreate: () 
     }
   }
 
-  return <SignInCard busy={busy} problem={problem} remembered={known.length > 0} onSignIn={() => void run([])} onRemembered={() => void run(known)} onCreate={onCreate} betaHint={envHint === 'prod'} />
+  return <SignInCard busy={busy} problem={problem} remembered={known.length > 0} onSignIn={() => void run([])} onRemembered={() => void run(known)} onCreate={onCreate} betaHint={envHint === 'prod'} onClose={onClose} />
 }

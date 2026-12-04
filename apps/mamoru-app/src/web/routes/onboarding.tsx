@@ -13,15 +13,25 @@ import { activateLine, signatureCopy } from '../lib/signature.ts'
 import { challengeUsable, signInCopy } from '../lib/signin.ts'
 
 // A text link on the card: the card is darker than the page, so stone on wash would not read.
+/** otto/mamoru#520: the way back from a visitor's card to the page. */
+export const cardCloseCopy = 'Not now'
+
 export const CARD_LINK = 'text-[0.88rem] text-[color-mix(in_srgb,var(--color-ink)_68%,transparent)] underline decoration-[color-mix(in_srgb,var(--color-ink)_35%,transparent)] underline-offset-4 hover:text-ink'
 
-/** The dimmed backdrop and the card every first-screen step sits in. */
-export function CardFrame({ label, testId, children }: { label: string; testId: string; children: ReactNode }) {
+/** The dimmed backdrop and the card every first-screen step sits in. `onClose` (otto/mamoru#520, a visitor's card): a way back to the page. */
+export function CardFrame({ label, testId, children, onClose }: { label: string; testId: string; children: ReactNode; onClose?: () => void }) {
   useScrollLock(true)
   return (
     <div className="fixed inset-0 z-(--z-dialog) grid place-items-center overflow-y-auto overscroll-contain bg-[color-mix(in_srgb,var(--color-ink)_42%,transparent)] p-4" role="dialog" aria-modal="true" aria-label={label}>
       <div className="w-[min(48rem,100%)] min-[761px]:w-[min(60vw,48rem)]">
         <section className="ob-card rise" aria-live="polite" data-testid={testId}>
+          {onClose ? (
+            <p className="mt-0 mb-3 text-right">
+              <button type="button" className={CARD_LINK} onClick={onClose} data-testid="card-close">
+                {cardCloseCopy}
+              </button>
+            </p>
+          ) : null}
           {children}
         </section>
       </div>
@@ -108,7 +118,7 @@ export function CreateAccount({ phase, error, summary, onStart, onSignIn, kit = 
 }
 
 /** The first screen: the passkey that creates the account, then the approval that lets Mamoru work, from one button. */
-export function Onboarding({ onSignIn }: { onSignIn: () => void }) {
+export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** otto/mamoru#520: a visitor can go back to the page until the passkey prompt starts. */ onClose?: () => void }) {
   const api = useApi()
   const qc = useQueryClient()
   const navigate = useNavigate()
@@ -186,7 +196,7 @@ export function Onboarding({ onSignIn }: { onSignIn: () => void }) {
   const shownError = created ? error : owner.error ? errorText(owner.error) : null
 
   return (
-    <CardFrame label="Create your Mamoru account" testId="onboarding">
+    <CardFrame label="Create your Mamoru account" testId="onboarding" onClose={created || owner.isPending ? undefined : onClose}>
       <CreateAccount phase={phase} error={shownError} summary={prepared?.tx.summary ?? null} onStart={start} onSignIn={onSignIn} kit={created ? { saved: kit.isSuccess, pending: kit.isPending, onSave: () => kit.mutate(created) } : null} />
     </CardFrame>
   )

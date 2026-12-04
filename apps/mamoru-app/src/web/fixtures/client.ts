@@ -196,6 +196,8 @@ const sleeveState = { sleeves: monadOn || signTwo ? [sleeveOf(FIXTURE_ACCOUNT_KE
 // beta line on prod, the account and environment in the top bar). With &fresh the sign-in card shows (no owner yet).
 const envHintParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('envhint') : null
 const envHint = envHintParam === 'prod' || envHintParam === 'beta' ? envHintParam : null
+// ?visitor (dev only, otto/mamoru#520): the visitor_example flag on; with &fresh, the visitor's four tabs (no account).
+const visitorOn = param('visitor')
 const sessionNow = (): SessionView => ({ ...fixtureSession, ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
@@ -443,7 +445,7 @@ export function fixtureDivergence(amountUsdc: bigint): PriceDivergenceWarning {
 }
 
 export const fixtureClient: ApiClient = {
-  config: () => delay(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}) } : fixtureConfig),
+  config: () => delay(liveGate ? { ...fixtureConfig, fundsGate: 'live', dryRun: false, capUsdc: '25000000', ...(envHint ? { envHint } : {}), ...(visitorOn ? { visitorExample: true as const } : {}) } : fixtureConfig),
   session: () => delay(liveState.owner ? sessionNow() : null),
   dashboard: () => delay(emptyAccount),
   pools: () => delay(poolsResponse),
