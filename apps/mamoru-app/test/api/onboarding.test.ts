@@ -87,8 +87,13 @@ describe('config: signin_env_hint (otto/mamoru#531)', () => {
   test('a D1 that throws or hangs answers off', async () => {
     const throwing = { prepare: () => { throw new Error('D1_ERROR: network lost') } } as unknown as Db
     expect(await signinEnvHint(throwing, 'prod')).toBe(false)
-    const hanging = { prepare: () => ({ all: () => new Promise(() => {}) }) } as unknown as Db
-    expect(await signinEnvHint(hanging, 'prod', 20)).toBe(false)
+    let asked = 0
+    const hanging = { prepare: () => ({ all: () => { asked++; return new Promise(() => {}) } }) } as unknown as Db
+    const t0 = Date.now()
+    expect(await signinEnvHint(hanging, 'prod', 50)).toBe(false)
+    // The read was made and the timer ended it, not an error from a stub that did not match the call.
+    expect(asked).toBe(1)
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(45)
   })
 })
 
