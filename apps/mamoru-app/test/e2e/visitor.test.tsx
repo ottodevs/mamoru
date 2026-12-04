@@ -182,6 +182,7 @@ function shell(steps: Partial<World>[]) {
   let auto: AuthCard | undefined
   let choice: AuthCard | undefined
   let prev: { layout: ReturnType<typeof pageOf>; card: AuthCard } | null = null
+  let seen = false
   let w: World = { visitor: false, configSettled: false, tab: 'portfolio', returning: false, creating: false, cards: true }
   return steps.map((step) => {
     const { act, ...rest } = step
@@ -195,8 +196,9 @@ function shell(steps: Partial<World>[]) {
     if (w.cards && opened === null) opened = returning ? 'signin' : 'create'
     if (w.cards && auto === undefined) auto = visitorAutoCard({ returning, tab: w.tab })
     const layout = pageOf({ cards: w.cards, visitor: w.visitor, tab: w.tab })
-    const carried = prev && prev.layout !== layout ? prev.card : null
-    const card = cardOf({ cards: w.cards, creating: w.creating, choice, carried, layout, tab: w.tab, configSettled: w.configSettled, opened, visitorAuto: auto ?? null })
+    const carried = prev && (prev.layout === 'visitor') !== (layout === 'visitor') ? prev.card : null
+    const card = cardOf({ cards: w.cards, creating: w.creating, choice, carried, layout, tab: w.tab, configSettled: w.configSettled, opened, visitorAuto: auto ?? null, visitorSeen: seen || layout === 'visitor' })
+    if (layout === 'visitor') seen = true
     // As AppShell: a carried card becomes the visitor's; leaving the shell ends the choice (an effect, after this render).
     if (carried !== null && choice === undefined && w.cards) choice = carried
     prev = { layout, card }
@@ -250,8 +252,8 @@ describe('review of PR 534, round 5', () => {
     expect(cardsOf([{ tab: 'stats', configSettled: true }, { tab: 'portfolio' }])).toEqual([null, 'create'])
     expect(cardsOf([{ tab: 'stats', configSettled: true, returning: true }, { tab: 'portfolio' }])).toEqual([null, 'signin'])
   })
-  test('a card opened on Stats is the visitor\'s, and stays until they close it', () => {
-    expect(cardsOf([{ tab: 'stats', configSettled: true }, { act: 'signin' }, { tab: 'portfolio' }, { act: null }])).toEqual([null, 'signin', 'signin', null])
+  test('flag on, a card opened on Stats is the visitor\'s, and stays until they close it', () => {
+    expect(cardsOf([{ tab: 'stats', visitor: true, configSettled: true }, { act: 'signin' }, { tab: 'portfolio' }, { act: null }])).toEqual([null, 'signin', 'signin', null])
   })
   test('no card outside the signed-out shell, and the choice ends with it: a session error, then signed out again', () => {
     expect(cardsOf([{ visitor: true, configSettled: true }, { act: 'create' }, { cards: false }, { cards: true, returning: true }])).toEqual([null, 'create', null, 'signin'])
@@ -288,4 +290,23 @@ describe('flag off: the signed-out app as main renders it', () => {
       expect(asMain((await app(path, fixtureConfig)).html)).toBe(golden(`signed-out-${name}.html`))
     })
   }
+})
+
+describe('final review of PR 534: flag off, Back to Stats', () => {
+  test('/stats, then Portfolio (its card), then Back to /stats: no card on Stats', () => {
+    expect(shell([{ tab: 'stats', configSettled: true }, { tab: 'portfolio' }, { tab: 'stats' }])).toEqual([
+      { page: 'stats', card: null },
+      { page: 'cards', card: 'create' },
+      { page: 'stats', card: null },
+    ])
+  })
+  test('/stats, Portfolio, "I already have an account", then Back to /stats: no card on Stats; Portfolio again: the sign-in card', () => {
+    expect(cardsOf([{ tab: 'stats', configSettled: true }, { tab: 'portfolio' }, { act: 'signin' }, { tab: 'stats' }, { tab: 'portfolio' }])).toEqual([null, 'create', 'signin', null, 'signin'])
+  })
+  test('a returning owner, the same way: no card on Stats', () => {
+    expect(cardsOf([{ tab: 'stats', configSettled: true, returning: true }, { tab: 'portfolio' }, { tab: 'stats' }])).toEqual([null, 'signin', null])
+  })
+  test('flag on at some point: a card the visitor opened on Stats stays there when the flag goes off (round 4)', () => {
+    expect(cardsOf([{ tab: 'stats', visitor: true, configSettled: true }, { act: 'create' }, { visitor: false }])).toEqual([null, 'create', 'create'])
+  })
 })
