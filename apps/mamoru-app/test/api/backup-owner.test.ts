@@ -430,17 +430,20 @@ describe('a second passkey as backup owner (#496)', () => {
     const w = world()
     const o = await w.owner(PASSKEY_A)
     const first = new SoftwarePasskey(PASSKEY_SCALARS.a1)
-    const refused = async (body: unknown) => {
+    const refused = async (body: unknown, message?: RegExp) => {
       const res = await o.post('/prepare', body)
       expect(res.status).toBe(400)
-      expect(((await res.json()) as { code: string }).code).toBe('BACKUP_PROOF_REFUSED')
+      const e = (await res.json()) as { code: string; error: string }
+      expect(e.code).toBe('BACKUP_PROOF_REFUSED')
+      if (message) expect(e.error).toMatch(message)
     }
     await refused(passkeyProof(await challenge(o, proxy, 'passkey'), first, second))
     const noKey = passkeyProof(await challenge(o, proxy, 'passkey'), second) as { proof: Record<string, unknown> }
     delete noKey.proof.passkey
     await refused(noKey)
-    // The second key behind the proxy of the first: the proxy is recomputed from the key, which does not match.
-    await refused(passkeyProof(await challenge(o, proxy, 'passkey'), second, first))
+    // Another key (not the account's) behind the second key's proxy: the proxy is recomputed from the key and does not match.
+    const third = new SoftwarePasskey('0x3f3e3d3c3b3a393837363534333231302f2e2d2c2b2a29282726252423222120')
+    await refused(passkeyProof(await challenge(o, proxy, 'passkey'), third), /passkey signature does not check out/)
     // The account's own passkey behind a proxy is the same method twice: not even a challenge is issued for it.
     const own = passkeyOwner(first.x, first.y, baseRegistry).address
     expect((await o.post('/challenge', { address: own, kind: 'passkey' })).status).toBe(400)
@@ -482,6 +485,11 @@ describe('a second passkey as backup owner (#496)', () => {
     db.exec(`INSERT INTO backup_owner_challenges (nonce, account_key, backup, kind, issued_at, expires_at) VALUES ('${'p'.repeat(43)}', 'k2', '${B}', 'passkey', 'i', 5)`)
     expect(() => db.exec(`INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES ('k3', '${B}', 'other', 'v', 'u')`)).toThrow(/CHECK/)
     expect(() => db.exec(`INSERT INTO backup_owner_challenges (nonce, account_key, backup, kind, issued_at, expires_at) VALUES ('short', 'k2', '${B}', 'passkey', 'i', 5)`)).toThrow(/CHECK/)
+    expect(() => db.exec(`INSERT INTO backup_owner_challenges (nonce, account_key, backup, kind, issued_at, expires_at) VALUES ('${'q'.repeat(43)}', 'k2', '0x12', 'passkey', 'i', 5)`)).toThrow(/CHECK/)
+    // The table-level CHECKs, as text: the same as 0037's but for the passkey kind.
+    const checks = (t: string) => ((db.query('SELECT sql FROM sqlite_master WHERE name = ?').get(t) as { sql: string }).sql.match(/CHECK \([^\n]*\)/g) ?? []).map((c) => c.replace(/,?\s*--.*$/, ''))
+    expect(checks('backup_owner_challenges')).toEqual([`CHECK (length(nonce) = 43)`, `CHECK (kind IN ('recovery-file', 'wallet', 'passkey'))`, `CHECK (length(backup) = 42)`])
+    expect(checks('account_owner_sets')).toEqual([`CHECK (backup_kind IN ('recovery-file', 'wallet', 'passkey'))`])
     expect(db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'backup_owner_challenges' AND sql IS NOT NULL").all()).toEqual([{ name: 'backup_owner_challenges_account' }])
     expect(db.query("SELECT name FROM sqlite_master WHERE name LIKE '%_new'").all()).toEqual([])
   })
