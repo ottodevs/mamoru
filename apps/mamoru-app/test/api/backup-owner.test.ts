@@ -352,6 +352,20 @@ describe('backup owner relay, Worker side (#507)', () => {
       throw new TypeError('Network connection lost.')
     })
     expect(((await (await submit()).json()) as { code: string }).code).toBe('BACKUP_PENDING')
+    expect(w.recorded(o.accountKey)).toBeNull()
+    // a gateway in front of the operator that gave up (no operator code in its answer): the same unknown
+    for (const status of [502, 504, 524]) {
+      w.onSubmit(() => ({ status, body: '<html>gateway timeout</html>' }))
+      expect(((await (await submit()).json()) as { code: string }).code).toBe('BACKUP_PENDING')
+    }
+    // the operator's own refusal on a 502 is its answer, passed as it came
+    w.onSubmit(() => ({ status: 502, body: { error: 'x', code: 'BACKUP_SEND_FAILED' } }))
+    expect(((await (await submit()).json()) as { code: string }).code).toBe('BACKUP_SEND_FAILED')
+    // the home cannot be read either: still pending, nothing recorded
+    w.chain.owners = null
+    w.onSubmit(timeout)
+    expect(((await (await submit()).json()) as { code: string }).code).toBe('BACKUP_PENDING')
+    expect(w.recorded(o.accountKey)).toBeNull()
     // the add landed while the Worker waited: still pending to the caller, and the owner set is recorded from the chain
     w.chain.owners = [backupKey.address, SIGNER]
     w.onSubmit(timeout)
