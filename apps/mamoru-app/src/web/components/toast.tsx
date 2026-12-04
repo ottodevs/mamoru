@@ -64,7 +64,7 @@ export function Toast() {
       onBlur={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && hold('focus', false)}
     >
       {msg ? (
-        <div className="fixed inset-x-4 top-9 z-50 mx-auto flex w-fit max-w-[calc(100%-2rem)] flex-wrap items-center gap-x-5 gap-y-1 bg-ink px-5 py-3 text-paper shadow-lg">
+        <div className="fixed inset-x-4 top-9 z-(--z-toast) mx-auto flex w-fit max-w-[calc(100%-2rem)] flex-wrap items-center gap-x-5 gap-y-1 bg-ink px-5 py-3 text-paper shadow-lg">
           <span className="flex items-center gap-3 text-[0.98rem]">
             <span className="h-2 w-2 shrink-0 rounded-full bg-[color-mix(in_srgb,var(--color-emerald)_45%,white)]" aria-hidden="true" />
             {msg.text}

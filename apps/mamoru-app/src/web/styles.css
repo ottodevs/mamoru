@@ -15,6 +15,25 @@
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+/*
+ * otto/mamoru#546: the app shell's depth, front to back, in one place. Every fixed or overlaying layer takes its z-index
+ * from here; small raises inside one component (a chart tip over its plot, 2-5) stay local and below --z-sticky.
+ * Drawers and dialogs are modal <dialog>s: the browser paints them and their ::backdrop in the top layer, above every
+ * z-index, so the bottom tab bar, the banners and the page always sit under them and dimmed. Their tokens still order
+ * any overlay that is not a <dialog> (the first-screen cards). A toast shown while a dialog is open stays under it.
+ */
+:root {
+  --z-base: 0;
+  --z-popover: 20; /* info panels and tooltips anchored to a control */
+  --z-sticky: 25; /* a sticky header (none today) */
+  --z-tabbar: 30; /* the phone's bottom tab bar, portaled into <body> */
+  --z-banner: 35; /* BETA, fixture and /ops view notices, and the pull-to-refresh mark */
+  --z-backdrop: 40;
+  --z-drawer: 41;
+  --z-dialog: 42;
+  --z-toast: 50;
+}
+
 @font-face {
   font-family: "IBM Plex Mono";
   src: url("./fonts/plex-mono-400.woff2") format("woff2");
@@ -264,7 +283,7 @@
     position: absolute;
     top: calc(100% + 0.5rem);
     right: 0;
-    z-index: 20;
+    z-index: var(--z-popover);
     width: min(21rem, 86vw);
     border: 1px solid var(--color-wash);
     background: var(--color-rice);
@@ -461,6 +480,9 @@
     margin: 0;
     padding: 0;
     overflow-y: auto;
+    /* otto/mamoru#546: a scroll that reaches the drawer's end stops there, never carried to the page behind. */
+    overscroll-behavior: contain;
+    z-index: var(--z-drawer);
     border: 0;
     border-left: 1px solid var(--color-wash);
     background: var(--color-rice);
@@ -572,6 +594,8 @@
     max-height: calc(100dvh - 2rem);
     margin: auto;
     overflow: auto;
+    overscroll-behavior: contain;
+    z-index: var(--z-dialog);
     padding: 0;
     border: 1px solid var(--color-wash);
     background: var(--color-paper);
@@ -2408,7 +2432,7 @@ a.wc-link:hover {
   position: fixed;
   top: env(safe-area-inset-top, 0px);
   left: 50%;
-  z-index: 30;
+  z-index: var(--z-banner);
   display: grid;
   place-items: center;
   width: 2.75rem;
