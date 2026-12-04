@@ -75,9 +75,10 @@ describe('same input, different decision', () => {
 
 describe('reviews after a live op', () => {
   test('left out on both sides for AFTER_LIVE_OP_MS and counted apart; the shadow proposal seconds after still matches', () => {
-    // A live entry at 200 s; afterwards the shadow, which sees no op in flight, keeps proposing it for a while.
+    // A live entry at 200 s; the shadow proposes it seconds later and again until it has read the op in flight from
+    // the live state and the chain, inside the exclusion.
     const live = [...holds(60)].map((r) => (r.at === at(200) ? { ...r, ...enter } : r))
-    const shadow = offset(holds(60)).map((r) => (Date.parse(r.at) >= T0 + 207_000 && Date.parse(r.at) <= T0 + 400_000 ? { ...r, ...enter } : r))
+    const shadow = offset(holds(60)).map((r) => (Date.parse(r.at) >= T0 + 207_000 && Date.parse(r.at) <= T0 + 200_000 + AFTER_LIVE_OP_MS / 2 ? { ...r, ...enter } : r))
     const v = compareShadow(live, shadow, window)
     const gone = Math.floor(AFTER_LIVE_OP_MS / 20_000)
     expect(v.excludedAfterLiveOp).toEqual({ live: gone, shadow: gone })
@@ -85,6 +86,14 @@ describe('reviews after a live op', () => {
     expect(v.proposalOnlyLive).toEqual([])
     expect(v.proposalOnlyShadow).toEqual([])
     expect(v.verdict).toBe('agree')
+  })
+
+  test('a shadow still proposing the live op after the exclusion did not follow the live state: diverge', () => {
+    const live = [...holds(60)].map((r) => (r.at === at(200) ? { ...r, ...enter } : r))
+    const shadow = offset(holds(60)).map((r) => (Date.parse(r.at) >= T0 + 207_000 && Date.parse(r.at) <= T0 + 200_000 + AFTER_LIVE_OP_MS + 60_000 ? { ...r, ...enter } : r))
+    const v = compareShadow(live, shadow, window)
+    expect(v.proposalOnlyShadow.length).toBeGreaterThan(0)
+    expect(v.verdict).toBe('diverge')
   })
 
   test('a held live proposal opened no op: nothing is left out', () => {

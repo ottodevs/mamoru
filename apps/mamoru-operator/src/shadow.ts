@@ -1,6 +1,7 @@
-import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
+import { parseState, type OperatorState } from './state.ts'
 
 /**
  * otto/mamoru#523 phase 1: a shadow operator. A new build runs beside the live one on a copy of its state, decides
@@ -127,4 +128,63 @@ export function muteAlerts(c: Pick<Console, 'log' | 'error' | 'warn'> = console)
     const orig = c[k].bind(c)
     c[k] = (...args: unknown[]) => orig(...args.map((a) => (typeof a === 'string' ? a.replaceAll('[alert]', '[shadow-alert]') : a)))
   }
+}
+
+/** How often a shadow looks at the live operator's state file. */
+export const SHADOW_FOLLOW_MS = 5_000
+
+export type FollowStats = { reloads: number; failures: number; lastAt: string | null; lastError: string | null }
+
+/**
+ * otto/mamoru#523, after the first Base run (3 Dec 2026, verdict insufficient): a shadow seeded once from a copy never
+ * saw what the live operator did next. The live one harvested at 20:41; the shadow, still on the positions it was
+ * copied with, kept proposing what the live one had already done, and its own proposals (refused, never sent) left
+ * records the live state never had. So the shadow follows the live state: whenever the live `accounts.json` changes, or
+ * the shadow itself wrote its own copy, it takes the live file as its whole state again. It only ever reads the live
+ * file (stat and read; the live operator writes it by rename, so a read is never half a file). A read or parse that
+ * fails keeps the state it has and tries again on the next tick (counted, shown on /metrics).
+ */
+export class LiveStateFollower {
+  readonly stats: FollowStats = { reloads: 0, failures: 0, lastAt: null, lastError: null }
+  private seen: string | null = null
+  private savesSeen = -1
+
+  constructor(
+    private readonly store: { state: OperatorState; readonly saves: number },
+    readonly liveFile: string,
+    private readonly fs: { statSync: (p: string) => { ino: number | bigint; mtimeMs: number; size: number }; readFileSync: (p: string, enc: 'utf8') => string } = { statSync, readFileSync },
+    private readonly now: () => Date = () => new Date(),
+  ) {}
+
+  /** One look at the live file. True when the state was taken from it again. */
+  tick(): boolean {
+    try {
+      const st = this.fs.statSync(this.liveFile)
+      const sig = `${st.ino}:${st.mtimeMs}:${st.size}`
+      if (sig === this.seen && this.store.saves === this.savesSeen) return false
+      const next = parseState(this.fs.readFileSync(this.liveFile, 'utf8'))
+      if (!next || typeof next !== 'object' || typeof next.accounts !== 'object' || next.accounts === null) throw new Error('no accounts in the live state')
+      this.store.state = next
+      this.seen = sig
+      this.savesSeen = this.store.saves
+      this.stats.reloads++
+      this.stats.lastAt = this.now().toISOString()
+      return true
+    } catch (e) {
+      this.stats.failures++
+      this.stats.lastError = String(e instanceof Error ? e.message : e).slice(0, 200)
+      return false
+    }
+  }
+}
+
+/**
+ * The live state file a shadow follows: `accounts.json` in MAMORU_OPERATOR_LIVE_STATE_DIR, which the runner always
+ * names. Unset, or the shadow's own state dir: refused, a shadow that does not follow the live state proves nothing.
+ */
+export function liveStateFileOf(env: Record<string, string | undefined>, stateDir: string): string | string[] {
+  const dir = env.MAMORU_OPERATOR_LIVE_STATE_DIR
+  if (!dir) return ['MAMORU_OPERATOR_LIVE_STATE_DIR is not set: a shadow follows the live state it was copied from']
+  if (real(dir) === real(stateDir)) return [`MAMORU_OPERATOR_LIVE_STATE_DIR is the shadow's own state dir ${stateDir}`]
+  return join(dir, 'accounts.json')
 }

@@ -183,9 +183,12 @@ of the chain). The runner compares both logs over the window the shadow ran and 
   are listed with both lines. Reviews at the very same block are counted too, as information only.
 - A live and a shadow review with the same `inputHash` and another decision is a divergence on its own, counted over the
   whole window (reviews left out after a live op included): decide is pure.
-- Reviews of an account in the 10 min after the live log shows a proposal that opened an op are left out on both sides
-  and counted apart (`excludedAfterLiveOp`): the live account then has an op in flight and has spent from its hold,
-  which the shadow does not see until the chain does.
+- Reviews of an account in the 2 min after the live log shows a proposal that opened an op are left out on both sides
+  and counted apart (`excludedAfterLiveOp`): the live account then has an op in flight and has spent from its hold. The
+  shadow (boot v3) re-reads the live `accounts.json` every 5 s whenever it changed, or whenever the shadow wrote its own
+  copy, so it sees the op within seconds; the 2 min cover the send landing while the two read blocks apart. The verdict
+  keeps `follow` (reloads, failed reads) and a note when the shadow took the live state fewer than twice or could not
+  read it. Before v3 the shadow ran on a one-time copy and the first Base run (3 Dec 2026) came out insufficient on it.
 - **agree**: at least 30 pairs covering at least 80 % of the live reviews not left out, at least 97 % of the pairs the
   same, no same-input divergence, shadow engine errors (reviews that threw or failed to observe) at most 10 % of its
   reviews, and every proposal that would have opened an op matched by one of the same kind and pool on the other side

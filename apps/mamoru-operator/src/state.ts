@@ -343,15 +343,22 @@ export function ensureDir(dir: string): void {
   chmodSync(dir, 0o700)
 }
 
+/** The text of an `accounts.json` as a state (bigints restored). Throws on anything that is not JSON. */
+export function parseState(text: string): OperatorState {
+  return JSON.parse(text, reviver) as OperatorState
+}
+
 /** JSON state in one 0600 file, written atomically (tmp + rename). */
 export class StateStore {
   readonly file: string
   state: OperatorState
+  /** How many times save() ran: a shadow re-reads the live state after its own writes (shadow.ts LiveStateFollower). */
+  saves = 0
 
   constructor(readonly dir: string) {
     ensureDir(dir)
     this.file = join(dir, 'accounts.json')
-    this.state = existsSync(this.file) ? (JSON.parse(readFileSync(this.file, 'utf8'), reviver) as OperatorState) : { accounts: {} }
+    this.state = existsSync(this.file) ? parseState(readFileSync(this.file, 'utf8')) : { accounts: {} }
   }
 
   save(): void {
@@ -359,6 +366,7 @@ export class StateStore {
     writeFileSync(tmp, JSON.stringify(this.state, replacer, 1), { mode: 0o600 })
     chmodSync(tmp, 0o600)
     renameSync(tmp, this.file)
+    this.saves++
   }
 }
 
