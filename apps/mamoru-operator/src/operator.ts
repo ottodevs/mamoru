@@ -163,6 +163,15 @@ const CHAIN_USAGE_TTL_MS = 60 * 60_000
 /** otto/mamoru#376: the oldest chain read a V3 bridge-out's remaining total is judged on (one missed refresh, then unknown). */
 const BRIDGE_READ_MAX_AGE_MS = CHAIN_USAGE_TTL_MS + 5 * 60_000
 const FUNDING_STALE_MS = 60_000
+/**
+ * otto/mamoru#521: a Safe read with nothing of value in it (no position NFT, no vault shares, every vault read, idle under
+ * POSITION_DUST_USDC): what the app may show as an empty account. Errs towards empty: that only costs a read.
+ */
+export function looksEmpty(r: SafeRead, registry: Registry): boolean {
+  if (r.positions.length > 0 || (r.positionCount ?? 0) > 0 || (r.vaultsUnread?.length ?? 0) > 0) return false
+  if ((r.vaults ?? []).some((v) => v.shares > 0n)) return false
+  return idleTokens(r, registry).reduce((s, t) => s + BigInt(t.valueUsdc), 0n) < POSITION_DUST_USDC
+}
 const FUNDING_FRESH_READ_MS = 2_000
 /**
  * otto/mamoru#340: how often a funding poll also looks for a deposit, and how long the poll waits on that look before
@@ -3536,10 +3545,10 @@ export class Operator {
       extraPositions: this.vaultRows(r),
       at: new Date(readAt).toISOString(),
       // otto/mamoru#501: a read the chain tail watches the Safe from is current for FUNDING_TAIL_MS.
-      // otto/mamoru#521: stale means older than the cache may keep it (readSafeCached's own ages), not a read it was
-      // right to serve: 15 to 60 s old while the deposit look is current is a normal answer, and calling it stale kept an
-      // empty account (a Safe with no code yet is never tail-covered) off its deposit screen three polls out of four.
-      stale: Date.now() - readAt > this.fundingKeepMs(acc, safe, r),
+      // otto/mamoru#521: the age of this very read (taken when it was made, kept with it), never the state of a deposit
+      // scan or of the budget brake: a zero is current only from a full Safe read inside the window. readSafeCached keeps
+      // an empty-looking read no longer than that window, so an empty account is answered current without stretching it.
+      stale: Date.now() - readAt > (this.tailKeeps(safe, r) ? FUNDING_TAIL_MS : FUNDING_FRESH_MS),
       gasSymbol: 'ETH',
       reserveTarget: this.policyOf(acc).gasReserveWei.toString(),
       ...(waiting ? { why: { code: waiting.code, ...(engine?.reviewedAt ? { since: engine.reviewedAt } : {}) } } : {}),
@@ -3670,15 +3679,18 @@ export class Operator {
     const maxAge = fresh ? FUNDING_FRESH_READ_MS : (this.cfg.rpcBudget?.over(Date.now()) ?? false) || this.depositsCurrent(acc, safe) ? FUNDING_STALE_MS : FUNDING_FRESH_MS
     // otto/mamoru#501: a read the chain tail watches the Safe from is kept FUNDING_TAIL_MS (a log of the Safe drops it); `fresh` as before.
     const watch = this.tailWatch
-    const r = await this.fundingCache.get(fundingCacheKey(acc.accountKey, safe), fresh || !watch ? maxAge : (v) => (this.tailKeeps(safe, v) ? FUNDING_TAIL_MS : maxAge), () => this.readOf(acc, safe, true))
+    // otto/mamoru#521: a read that shows nothing of value is the one the app may show as an empty account, and funding calls
+    // it current only up to FUNDING_FRESH_MS of its own age. A USDC-only deposit scan cannot vouch for it (cbBTC or any other
+    // token arrives unseen by that scan), so off the budget brake it is re-read past that age. Under the brake it may be kept
+    // longer, and is then reported stale (the app fails closed), never current.
+    const keep = (v: SafeRead): number => {
+      if (fresh) return maxAge
+      if (watch && this.tailKeeps(safe, v)) return FUNDING_TAIL_MS
+      return looksEmpty(v, this.cfg.registry) && !(this.cfg.rpcBudget?.over(Date.now()) ?? false) ? FUNDING_FRESH_MS : maxAge
+    }
+    const r = await this.fundingCache.get(fundingCacheKey(acc.accountKey, safe), keep, () => this.readOf(acc, safe, true))
     watch?.watch(acc.accountKey, safe, r.block)
     return r
-  }
-
-  /** How old funding's Safe read may be when served by a poll (not `fresh`): the age readSafeCached keeps it for. */
-  private fundingKeepMs(acc: AccountState, safe: Address, r: SafeRead): number {
-    if (this.tailKeeps(safe, r)) return FUNDING_TAIL_MS
-    return (this.cfg.rpcBudget?.over(Date.now()) ?? false) || this.depositsCurrent(acc, safe) ? FUNDING_STALE_MS : FUNDING_FRESH_MS
   }
 
   /** otto/mamoru#501: whether the chain tail watches `safe` well enough for read `r` to be kept FUNDING_TAIL_MS (funding-tail.ts). */
