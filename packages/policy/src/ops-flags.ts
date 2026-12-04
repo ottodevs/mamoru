@@ -188,8 +188,8 @@ export const OPS_FLAGS = {
    * Scopable to accounts (key or Safe address). The operator finalizes only recoveries it relayed.
    */
   guardian_recovery: {
-    label: 'Recovery with the recovery file (7-day guardian)',
-    description: 'Accounts in scope can start a recovery with their recovery file: a new passkey becomes the owner after 7 days unless the current passkey cancels; the app shows the pending recovery and its cancel (otto/mamoru#497). Scopable to accounts.',
+    label: 'Recovery with the recovery file (7-day guardian) — DO NOT ENABLE yet',
+    description: 'Accounts in scope can start a recovery with their recovery file: a new passkey becomes the owner after 7 days unless the current passkey cancels (otto/mamoru#497). Not to be turned on until the checklist on otto/mamoru#497 is closed: owner actions signed by the recovered passkey, the lost passkey and its sessions revoked on finalize, and the pending-recovery alert with its cancel in the app. Scopable to accounts.',
   },
 } as const
 

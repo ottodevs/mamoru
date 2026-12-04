@@ -1,10 +1,11 @@
 import type { Context } from 'hono'
-import { getAddress, isAddressEqual } from 'viem'
+import { decodeFunctionResult, encodeFunctionData, getAddress, isAddressEqual, type Hex } from 'viem'
+import { RECOVERY_MODULE, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import type { Address } from '@mamoru/domain'
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import type { AccountRow } from '../accounts/store.ts'
-import { fundingRpcUrls } from '../accounts/chain-funding.ts'
+import { fundingRpcUrls, rpc } from '../accounts/chain-funding.ts'
 import { readSafeOwners } from '../accounts/owner-set.ts'
 import type { AssertionBody } from '../auth/owner-assertion.ts'
 import { checkClaims, decodeB64url, verifyP256, type Expected } from '../auth/webauthn.ts'
@@ -122,9 +123,39 @@ export async function credentialFree(db: Db, accountKey: string, credentialId: s
   if (await db.prepare('SELECT 1 AS x FROM accounts WHERE passkey_credential_id = ? LIMIT 1').bind(credentialId).first<{ x: number }>()) return false
   if (await db.prepare('SELECT 1 AS x FROM onboarding_pending WHERE passkey_credential_id = ? LIMIT 1').bind(credentialId).first<{ x: number }>()) return false
   const other = await db.prepare('SELECT account_key, bound_at FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL AND nonce != ?').bind(credentialId, nonce).all<{ account_key: string; bound_at: string | null }>()
-  if (other.results.some((r) => r.account_key !== accountKey || r.bound_at)) return false
-  await db.prepare('UPDATE guardian_recovery_challenges SET new_owner = NULL WHERE account_key = ? AND credential_id = ? AND nonce != ? AND bound_at IS NULL').bind(accountKey, credentialId, nonce).run()
-  return true
+  return !other.results.some((r) => r.account_key !== accountKey || r.bound_at)
+}
+
+/**
+ * Names the new passkey on the challenge row the prepare spent, once the operator answered: the account's earlier unbound
+ * rows that named the same credential give the name up first (one row per credential, the partial unique index). False
+ * when another request took it in between (the index refuses).
+ */
+export async function nameNewPasskey(db: Db, accountKey: string, nonce: string, p: { guardian: string; newOwner: string; credentialId: string; x: string; y: string; prepareId: string }): Promise<boolean> {
+  await db.prepare('UPDATE guardian_recovery_challenges SET new_owner = NULL WHERE account_key = ? AND credential_id = ? AND nonce != ? AND bound_at IS NULL').bind(accountKey, p.credentialId, nonce).run()
+  try {
+    await db
+      .prepare('UPDATE guardian_recovery_challenges SET guardian = ?, new_owner = ?, credential_id = ?, passkey_x = ?, passkey_y = ?, prepare_id = ? WHERE nonce = ?')
+      .bind(p.guardian, p.newOwner, p.credentialId, p.x, p.y, p.prepareId, nonce)
+      .run()
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** The recovery module's guardians of the account's Safe, read by the Worker itself; null when no provider answers. */
+export async function readGuardians(c: Context<AppEnv>, row: AccountRow): Promise<Address[] | null> {
+  const data = encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', args: [row.address] })
+  for (const url of fundingRpcUrls(c.env, row.chain_id).slice(0, 3)) {
+    try {
+      const raw = await rpc(c.var.chainFetch, url, 'eth_call', [{ to: RECOVERY_MODULE, data }, 'latest'])
+      return (decodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getGuardians', data: raw as Hex }) as readonly string[]).map((g) => getAddress(g) as Address)
+    } catch {
+      // next provider
+    }
+  }
+  return null
 }
 
 /**

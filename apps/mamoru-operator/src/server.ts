@@ -226,6 +226,25 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         admission.leave('other')
       }
     }
+    if (url.pathname.startsWith('/recovery-release/')) {
+      // otto/mamoru#497: ops releases a recovery record stuck with its owner-set lock. Signed like /metrics (OPERATOR_SECRET,
+      // method POST, this path); body { reason, all? }. Never while a recovery waits on chain.
+      if (req.method !== 'POST') return json(405, { error: 'method not allowed' })
+      if (!(await verifyMetricsSignature(opts.secret, 'POST', url.pathname, req.headers.get('x-mamoru-sig')))) return json(401, { error: 'unauthorized', code: 'OPERATOR_AUTH' })
+      const key = decodeURIComponent(url.pathname.slice('/recovery-release/'.length))
+      let body: { reason?: unknown; all?: unknown } = {}
+      try {
+        body = (await req.json()) as typeof body
+      } catch {
+        return json(400, { error: 'bad body', code: 'BAD_REQUEST' })
+      }
+      try {
+        return json(200, await op.releaseGuardianRecovery(key, typeof body.reason === 'string' ? body.reason : '', body.all === true))
+      } catch (e) {
+        if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code })
+        throw e
+      }
+    }
     const m = ROUTE.exec(url.pathname)
     if (!m) return json(404, { error: 'not found' })
     // otto/mamoru#140 (part2 #7): headers that cannot carry a valid signature are refused before the body is read,

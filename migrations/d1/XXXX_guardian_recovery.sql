@@ -6,7 +6,7 @@
 -- passkey is lost), single use, bound to one account, 10 minutes. The prepare that spends it writes the new passkey it
 -- named (credential id and key) and the operator's prepare id, so the request that follows names that prepare and is
 -- recorded with it; once the home Safe's owners are exactly that passkey's proxy, the passkey signs in to the account
--- (bound_at) and the account's first passkey no longer does. Unspent rows are swept once expired; spent ones are kept (they hold the new passkey even when the
+-- (bound_at) and the account's first passkey no longer does. Rows that never named a passkey are swept once expired; the others are kept (they hold the new passkey even when the
 -- request's answer never arrived).
 CREATE TABLE IF NOT EXISTS guardian_recovery_challenges (
   nonce TEXT PRIMARY KEY CHECK (length(nonce) = 43),
@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS guardian_recovery_challenges (
 CREATE INDEX IF NOT EXISTS guardian_recovery_challenges_account ON guardian_recovery_challenges(account_key, expires_at);
 -- One named passkey, one recovery row: a credential never maps to two accounts.
 CREATE UNIQUE INDEX IF NOT EXISTS guardian_recovery_challenges_credential ON guardian_recovery_challenges(credential_id) WHERE new_owner IS NOT NULL;
-CREATE INDEX IF NOT EXISTS guardian_recovery_challenges_unspent ON guardian_recovery_challenges(expires_at) WHERE used_at IS NULL;
+CREATE INDEX IF NOT EXISTS guardian_recovery_challenges_unnamed ON guardian_recovery_challenges(expires_at) WHERE new_owner IS NULL;
 
 -- guardian_recoveries: each recovery the operator started on chain (a record; the chain is the truth). The new passkey's
 -- credential is kept so the device that asked can sign in once the recovery is final.
