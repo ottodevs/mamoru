@@ -1,6 +1,6 @@
 import type { Context } from 'hono'
 import { decodeFunctionResult, encodeFunctionData, getAddress, isAddressEqual, type Hex } from 'viem'
-import { RECOVERY_MODULE, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
+import { RECOVERY_MODULE, RECOVERY_PERIOD_SECONDS, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
 import type { Address } from '@mamoru/domain'
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
@@ -76,23 +76,25 @@ export async function advanceRecoveredSignCount(db: Db, nonce: string, count: nu
   return r !== null
 }
 
-/** How long a finished recovery whose passkey never signed in blocks the next one, from when it could be finalized. */
+/** How long a finished recovery whose passkey never signed in blocks the next one, after its own 7-day wait. */
 export const UNBOUND_BLOCK_S = 7 * 86_400
 
 /**
- * A finished recovery whose passkey has not signed in yet: a request of this account that started on chain, whose passkey
- * never bound, and whose proxy the home Safe holds as an owner now. While there is one, no new recovery starts (its holder, the real owner, signs in and
+ * A finished recovery whose passkey has not signed in yet: a recovery of this account that named a passkey, never bound,
+ * whose proxy the home Safe holds as an owner now. While there is one, no new recovery starts (its holder, the real owner, signs in and
  * binds first; then it can cancel anything that follows). 'unknown' when there are candidates and the chain cannot say.
  */
 export async function unboundFinishedRecovery(c: Context<AppEnv>, row: AccountRow): Promise<boolean | 'unknown'> {
   const db = c.env.DB
-  // Candidates: requests that started on chain (guardian_recoveries) whose passkey never bound, not lifted by ops, and
-  // whose finalize became possible less than UNBOUND_BLOCK_S ago: a passkey lost before it ever signed in must not lock
-  // the account for good (the next recovery still waits 7 days, which that passkey can cancel if it still exists).
-  const cutoff = Math.floor(c.var.now().getTime() / 1000) - UNBOUND_BLOCK_S
+  // Candidates: every recovery that named a passkey after the operator prepared it (the challenge row; also one whose
+  // request's answer never reached the Worker), never bound, not lifted by ops, and prepared less than
+  // UNBOUND_BLOCK_S after its own 7-day wait: a passkey lost before it ever signed in must not lock the account for
+  // good (the next recovery still waits 7 days, which that passkey can cancel if it still exists). The chain decides
+  // which of them finished: its proxy is an owner now.
+  const cutoff = c.var.now().getTime() - (Number(RECOVERY_PERIOD_SECONDS) + UNBOUND_BLOCK_S) * 1000
   const rows = (
     await db
-      .prepare('SELECT g.new_owner FROM guardian_recoveries g WHERE g.account_key = ? AND g.unblocked_at IS NULL AND g.execute_after > ? AND NOT EXISTS (SELECT 1 FROM guardian_recovery_challenges c WHERE c.credential_id = g.credential_id AND c.bound_at IS NOT NULL)')
+      .prepare('SELECT new_owner FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner IS NOT NULL AND used_at IS NOT NULL AND bound_at IS NULL AND unblocked_at IS NULL AND used_at > ?')
       .bind(row.account_key, cutoff)
       .all<{ new_owner: string }>()
   ).results

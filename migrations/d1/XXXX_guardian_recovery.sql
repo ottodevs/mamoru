@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS guardian_recovery_challenges (
   prepare_id TEXT,                     -- the operator's prepare answered for it: the request must name it
   bound_at TEXT,                       -- set when the new passkey first signs in after the home Safe shows it as the one owner; cleared when a newer recovery of the account binds
   checked_at TEXT,                     -- last read of the home Safe's owners that still showed the new passkey's proxy
-  sign_count INTEGER                   -- the new passkey's WebAuthn signature counter at sign-in (never the lost passkey's)
+  sign_count INTEGER,                  -- the new passkey's WebAuthn signature counter at sign-in (never the lost passkey's)
+  unblocked_at TEXT                    -- ops lifted the block this recovery (finished, never bound) puts on the next one
 );
 CREATE INDEX IF NOT EXISTS guardian_recovery_challenges_account ON guardian_recovery_challenges(account_key, expires_at);
 -- One named passkey, one recovery row: a credential never maps to two accounts.
@@ -43,6 +44,5 @@ CREATE TABLE IF NOT EXISTS guardian_recoveries (
   execute_after INTEGER NOT NULL,      -- unix seconds, from the module
   tx_hash TEXT,
   requested_at TEXT NOT NULL,
-  unblocked_at TEXT,                   -- ops lifted the block this request (finished, never bound) puts on the next recovery
   PRIMARY KEY (account_key, chain_id, execute_after)
 );

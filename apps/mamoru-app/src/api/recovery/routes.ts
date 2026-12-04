@@ -293,7 +293,11 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     if (!safe || reason.length < 8) return apiError(c, 400, 'Name the account and say why.', 'BAD_REQUEST')
     const row = await c.env.DB.prepare('SELECT * FROM accounts WHERE lower(address) = ? AND chain_id = ? AND remote_json IS NULL').bind(safe.toLowerCase(), BASE).first<AccountRow>()
     if (!row) return apiError(c, 404, 'Account not found.')
-    const lifted = (await c.env.DB.prepare('UPDATE guardian_recoveries SET unblocked_at = ? WHERE account_key = ? AND unblocked_at IS NULL RETURNING account_key').bind(c.var.now().toISOString(), row.account_key).all<{ account_key: string }>()).results.length
+    const lifted = (
+      await c.env.DB.prepare('UPDATE guardian_recovery_challenges SET unblocked_at = ? WHERE account_key = ? AND new_owner IS NOT NULL AND bound_at IS NULL AND unblocked_at IS NULL RETURNING nonce')
+        .bind(c.var.now().toISOString(), row.account_key)
+        .all<{ nonce: string }>()
+    ).results.length
     console.warn(`guardian-recovery: ops lifted the unbound-recovery block of ${row.account_key} (${lifted} request(s)): ${reason.slice(0, 200)}`)
     return c.json({ account: getAddress(row.address), lifted }, 200, { 'cache-control': 'no-store' })
   })

@@ -2372,28 +2372,51 @@ export class Operator {
    * otto/mamoru#497: POST guardian-recovery/prepare. No session: the Worker spent a nonce it issued for this account and
    * checked the recovery file's signed request; it is checked again here. Holds the EIP-712 request the file signs.
    */
+  /**
+   * otto/mamoru#497: takes the account's recovery hold first, then decides under it (nothing changes the record between the
+   * check and what follows): free when the account has no recovery record (the owner-set lock itself), or when its record
+   * lets a new request start (a request in doubt pending nowhere, or a finished recovery). Null when it may not.
+   */
+  private async recoveryStartHold(acc: AccountState): Promise<{ release: () => void; retry: { recoveryNonce: string; guardian: string; owner: string } | null } | null> {
+    if (!acc.guardianRecovery && !acc.guardianRecoveryDone) {
+      const release = this.ownerSetLock(acc.accountKey)
+      return release ? { release, retry: null } : null
+    }
+    const release = this.recoveryRetryHold(acc.accountKey)
+    if (!release) return null
+    try {
+      const retry = await this.retryableRecovery(acc)
+      const finished = acc.guardianRecovery?.state === 'done' || (!acc.guardianRecovery && !!acc.guardianRecoveryDone)
+      if (retry || finished) return { release, retry }
+    } catch {
+      // unreadable: not now
+    }
+    release()
+    return null
+  }
+
   async prepareGuardianRecovery(ctx: AccountContext, body: RecoveryPrepareBody): Promise<RecoveryToSign> {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
-    const retry = await this.retryableRecovery(acc)
     // A finished recovery does not block the next one (the new passkey may be lost in turn): the file starts it again.
-    const finished = acc.guardianRecovery?.state === 'done'
-    if (acc.guardianRecovery && !retry && !finished) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account')
-    const gate = this.recoveryGate(acc)
-    if (gate) throw new HttpError(409, gate.code, gate.message)
-    return this.guardianRecoveryRelay().prepare({ accountKey: ctx.accountKey, safe: live.safe }, body, retry ?? undefined).catch((e) => this.backupRefusal(e))
+    const hold = await this.recoveryStartHold(acc)
+    if (!hold) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account, or it is being updated')
+    try {
+      const gate = this.recoveryGate(acc)
+      if (gate) throw new HttpError(409, gate.code, gate.message)
+      return await this.guardianRecoveryRelay().prepare({ accountKey: ctx.accountKey, safe: live.safe }, body, hold.retry ?? undefined).catch((e) => this.backupRefusal(e))
+    } finally {
+      hold.release()
+    }
   }
 
-  /** otto/mamoru#497: POST guardian-recovery. The file's EIP-712 signature; the owner-set lock is held from the gate to the record. */
+  /** otto/mamoru#497: POST guardian-recovery. The file's EIP-712 signature; the recovery hold is taken before any check and kept to the record. */
   async requestGuardianRecovery(ctx: AccountContext, body: { prepareId?: unknown; signature?: unknown }): Promise<RecoveryRequested> {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
-    // A request still `sending` with no transaction may be sent again (the relay checks its nonce is unspent): its record
-    // holds the owner-set lock, so the retry takes the in-flight hold alone.
-    // Its own record holds the owner-set lock for a retry and after a finished recovery: those take the in-flight hold alone.
-    const ownRecord = !!(await this.retryableRecovery(acc)) || acc.guardianRecovery?.state === 'done' || (!acc.guardianRecovery && !!acc.guardianRecoveryDone)
-    const release = ownRecord ? this.recoveryRetryHold(ctx.accountKey) : this.ownerSetLock(ctx.accountKey)
-    if (!release) throw new HttpError(409, 'RECOVERY_BUSY', 'this account is being updated or a recovery already waits, try again later')
+    const hold = await this.recoveryStartHold(acc)
+    if (!hold) throw new HttpError(409, 'RECOVERY_BUSY', 'this account is being updated or a recovery already waits, try again later')
+    const release = hold.release
     try {
       const gate = this.recoveryGate(acc)
       if (gate) throw new HttpError(409, gate.code, gate.message)
@@ -9741,8 +9764,18 @@ export class Operator {
   async provisionRemote(acc: AccountState): Promise<void> {
     const rs = acc.remote
     if (!rs || rs.ready || !acc.active || this.unfundable(acc, rs)) return
-    // otto/mamoru#497: never a Safe on another chain from owners a relayed recovery is changing (or changed).
-    if (acc.guardianRecovery || acc.guardianRecoveryDone) return
+    // otto/mamoru#497: under the owner-set lock, as the sibling and the V4 remote: never a Safe on another chain from
+    // owners a relayed recovery is changing (or changed); the lock refuses while a recovery record exists.
+    const ownerSet = this.ownerSetLock(acc.accountKey)
+    if (!ownerSet) return
+    try {
+      await this.provisionRemoteLocked(acc, rs)
+    } finally {
+      ownerSet()
+    }
+  }
+
+  private async provisionRemoteLocked(acc: AccountState, rs: NonNullable<AccountState['remote']>): Promise<void> {
     const peer = this.cfg.remotePeers?.[rs.chainId]
     if (!peer) return
     const res = await peer.provision(this.remoteContext(acc, rs))
