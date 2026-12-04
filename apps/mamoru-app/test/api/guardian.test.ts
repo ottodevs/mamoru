@@ -1,0 +1,161 @@
+import { describe, expect, test } from 'bun:test'
+import { encodeFunctionData, getAddress, type Hex } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
+import type { Address } from '@mamoru/domain'
+import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
+import { cancelRecoveryTx, guardianSetupTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { address, baseRegistry, safeAbi } from '@mamoru/registry'
+import { preparedGuardianMismatch } from '../../src/api/accounts/guardian.ts'
+import { harness, ORIGIN, PASSKEY_A, register, sessionCookie } from './helpers.ts'
+
+// otto/mamoru#512: the Worker side of the recovery file as guardian on an existing account. A challenge is single use,
+// bound to one account and one file, and short-lived; the file's proof is checked before the operator is asked; what the
+// operator prepares is rebuilt and passed on only when it is the guardian setup (or the passkey's cancel) on the
+// account's own Safe and nothing else. A recovery file is no longer taken as a backup owner.
+
+const OPERATOR_SECRET = 'operator-secret-for-tests-only-0123456789'
+const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
+const fileKey = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
+const strangerKey = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d')
+
+type Built = (safe: Address, guardian: Address | null) => unknown
+const asPrepared = (safe: Address, action: 'setup' | 'cancel', tx: ReturnType<typeof cancelRecoveryTx>, guardian?: Address) => ({
+  prepareId: 'p1',
+  action,
+  safe,
+  chainId: 8453,
+  safeTxHash: safeTxHashOf(safe, 8453, tx),
+  tx: { to: tx.to, value: '0', data: tx.data, operation: tx.operation, nonce: tx.nonce.toString() },
+  ...(guardian ? { guardian, enables: true } : {}),
+  expiresAt: 'x',
+})
+/** What an honest operator answers. */
+const honestSetup: Built = (safe, guardian) => asPrepared(safe, 'setup', guardianSetupTx(safe, guardian!, 0n, { registry: baseRegistry }), guardian!)
+const honestCancel: Built = (safe) => asPrepared(safe, 'cancel', cancelRecoveryTx(5n, baseRegistry))
+
+function world(built: { setup?: Built; cancel?: Built } = {}, at = { t: Date.parse('2026-12-04T10:00:00Z') }) {
+  const seen: { path: string; method: string; body: Record<string, unknown> }[] = []
+  const operatorFetch = async (url: string, init?: RequestInit) => {
+    const path = url.slice(url.indexOf('/api/accounts/'))
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    seen.push({ path, method: String(init?.method), body })
+    const ctx = JSON.parse(Buffer.from(String((init?.headers as Record<string, string>)['x-mamoru-account']), 'base64url').toString()) as { address: Address }
+    if (path.endsWith('/guardian/prepare')) return Response.json((built.setup ?? honestSetup)(ctx.address, getAddress(String(body.guardian))))
+    if (path.endsWith('/guardian/cancel/prepare')) return Response.json((built.cancel ?? honestCancel)(ctx.address, null))
+    if (init?.method === 'GET') return Response.json({ state: 'deployed', safe: ctx.address.toLowerCase(), guardians: [] })
+    return Response.json({ state: 'done', safe: ctx.address })
+  }
+  const h = harness(() => new Date(at.t), { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
+  return {
+    h,
+    seen,
+    at,
+    async owner(passkey = PASSKEY_A) {
+      const res = await register(h, passkey)
+      const cookie = sessionCookie(res)
+      const acc = (await res.json()) as { accountKey: string; address: Address }
+      const req = (method: 'GET' | 'POST', path: string, body?: unknown, base = 'guardian') =>
+        h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}/${base}${path}`, { method, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), headers: { cookie, origin: ORIGIN, 'content-type': 'application/json' } }, h.env)
+      return { ...acc, cookie, post: (p: string, b: unknown = {}) => req('POST', p, b), get: (p = '') => req('GET', p), backupPost: (p: string, b: unknown) => req('POST', p, b, 'backup-owner') }
+    },
+  }
+}
+
+type Challenge = { nonce: string; issuedAt: string; message: string; guardian: Address }
+async function challenge(o: { post: (p: string, b: unknown) => Promise<Response> | Response }, g: Address = fileKey.address): Promise<Challenge> {
+  const res = await o.post('/challenge', { address: g })
+  expect(res.status).toBe(200)
+  return (await res.json()) as Challenge
+}
+async function proofBody(c: Challenge, key = fileKey, kind = 'recovery-file') {
+  return { nonce: c.nonce, proof: { kind, address: c.guardian, message: c.message, signature: await key.signMessage({ message: c.message }) } }
+}
+const code = async (r: Response) => ((await r.json()) as { code?: string }).code
+
+describe('recovery file as guardian, Worker side (#512)', () => {
+  test('challenge names the account and the file; the proof is checked, spent, and passed to the operator; the setup alone passes', async () => {
+    const w = world()
+    const o = await w.owner()
+    const c = await challenge(o)
+    expect(c.message).toContain(`Account: ${getAddress(o.address)}`)
+    expect(c.message).toContain(`Backup: ${fileKey.address}`)
+    const res = await o.post('/prepare', await proofBody(c))
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { action: string }).action).toBe('setup')
+    expect(w.seen).toHaveLength(1)
+    expect(w.seen[0]!.body).toMatchObject({ guardian: fileKey.address, nonce: c.nonce, issuedAt: c.issuedAt, proof: { kind: 'recovery-file', address: fileKey.address } })
+    // Single use.
+    expect(await code(await o.post('/prepare', await proofBody(c)))).toBe('GUARDIAN_CHALLENGE_NOT_FOUND')
+    expect(w.seen).toHaveLength(1)
+  })
+
+  test('refused before the operator: another key signs, a wallet proof, an expired challenge, a reserved address', async () => {
+    const w = world()
+    const o = await w.owner()
+    expect(await code(await o.post('/prepare', await proofBody(await challenge(o), strangerKey)))).toBe('GUARDIAN_PROOF_REFUSED')
+    expect(await code(await o.post('/prepare', await proofBody(await challenge(o), fileKey, 'wallet')))).toBe('GUARDIAN_PROOF_REFUSED')
+    const late = await challenge(o)
+    w.at.t += 11 * 60_000
+    expect(await code(await o.post('/prepare', await proofBody(late)))).toBe('GUARDIAN_CHALLENGE_EXPIRED')
+    for (const a of [SIGNER, RECOVERY_MODULE, o.address, '0x0000000000000000000000000000000000000000', 'nope']) expect((await o.post('/challenge', { address: a })).status).toBe(400)
+    expect(w.seen).toHaveLength(0)
+  })
+
+  test('an operator answer that is not exactly the setup, or the cancel, is refused (BUILD_MISMATCH)', async () => {
+    const wrongTx: Built = (safe, g) => asPrepared(safe, 'setup', addOwnerTx(safe, g!, 0n), g!)
+    const otherGuardian: Built = (safe) => honestSetup(safe, strangerKey.address)
+    const badHash: Built = (safe, g) => ({ ...(honestSetup(safe, g) as object), safeTxHash: `0x${'11'.repeat(32)}` })
+    for (const setup of [wrongTx, otherGuardian, badHash, (s: Address, g: Address | null) => ({ ...(honestSetup(s, g) as object), action: 'cancel' })]) {
+      const w = world({ setup })
+      const o = await w.owner()
+      expect(await code(await o.post('/prepare', await proofBody(await challenge(o))))).toBe('BUILD_MISMATCH')
+    }
+    const w = world({ cancel: (safe, g) => honestSetup(safe, fileKey.address) ?? g })
+    const o = await w.owner()
+    expect(await code(await o.post('/cancel/prepare'))).toBe('BUILD_MISMATCH')
+  })
+
+  test('the cancel and the status are passed through; the submit carries the passkey assertion as sent', async () => {
+    const w = world()
+    const o = await w.owner()
+    const p = await o.post('/cancel/prepare')
+    expect(p.status).toBe(200)
+    expect(((await p.json()) as { tx: { data: Hex } }).tx.data).toBe(cancelRecoveryTx(0n, baseRegistry).data)
+    const sig = { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' }
+    expect((await o.post('/cancel', sig)).status).toBe(200)
+    expect((await o.post('', sig)).status).toBe(200)
+    expect((await o.get()).status).toBe(200)
+    expect(w.seen.map((s) => `${s.method} ${s.path.split('/').slice(4).join('/')}`)).toEqual(['POST guardian/cancel/prepare', 'POST guardian/cancel', 'POST guardian', 'GET guardian'])
+    expect(w.seen[1]!.body).toEqual(sig)
+  })
+
+  test('an account created with its guardian is not offered another; it can still cancel and read its status', async () => {
+    const w = world()
+    const o = await w.owner()
+    w.h.db.raw.query('UPDATE accounts SET guardian = ? WHERE account_key = ?').run(fileKey.address, o.accountKey)
+    expect(await code(await o.post('/challenge', { address: strangerKey.address }))).toBe('GUARDIAN_PRESENT')
+    expect(await code(await o.post('/prepare', { nonce: 'x', proof: {} }))).toBe('GUARDIAN_PRESENT')
+    // (its address no longer rebuilds with the guardian written after the fact; the routes refuse before the operator)
+    expect(w.seen).toHaveLength(0)
+  })
+
+  test('a recovery file is no longer a backup owner: refused at the challenge, and a guardian challenge never adds an owner', async () => {
+    const w = world()
+    const o = await w.owner()
+    expect((await o.backupPost('/challenge', { address: fileKey.address, kind: 'recovery-file' })).status).toBe(400)
+    const c = await challenge(o)
+    const res = await o.backupPost('/prepare', await proofBody(c))
+    expect(res.status).toBe(400)
+    expect(await code(res)).toBe('BACKUP_PROOF_REFUSED')
+    expect(w.seen).toHaveLength(0)
+  })
+
+  test('preparedGuardianMismatch, directly', () => {
+    const safe = getAddress(`0x${'5a'.repeat(20)}`) as Address
+    const row = { address: safe, chain_id: 8453 }
+    expect(preparedGuardianMismatch(row, 'setup', fileKey.address, honestSetup(safe, fileKey.address))).toBeNull()
+    expect(preparedGuardianMismatch(row, 'cancel', null, honestCancel(safe, null))).toBeNull()
+    expect(preparedGuardianMismatch(row, 'cancel', null, { ...(honestCancel(safe, null) as object), tx: { ...(honestCancel(safe, null) as { tx: object }).tx, data: encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [fileKey.address, 1n] }) } })).not.toBeNull()
+    expect(preparedGuardianMismatch({ ...row, chain_id: 143 }, 'setup', fileKey.address, honestSetup(safe, fileKey.address))).toBe('another chain')
+  })
+})

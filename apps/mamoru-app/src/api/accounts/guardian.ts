@@ -1,0 +1,223 @@
+import { Hono, type Context } from 'hono'
+import { getAddress, isAddress, isAddressEqual, zeroAddress, type Hex } from 'viem'
+import type { Address } from '@mamoru/domain'
+import { backupOwnerChallenge, BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
+import { isCancelRecoveryOnly, isGuardianSetupOnly, RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { address, baseRegistry } from '@mamoru/registry'
+import type { AppEnv } from '../context.ts'
+import { liveFunds, operatorUrlFor } from '../env.ts'
+import { accountNotFound, apiError } from '../errors.ts'
+import { SLEEVE_KEY } from '../onboarding/account.ts'
+import { BASE, ownedSleeve } from '../sleeves.ts'
+import type { AccountRow } from './store.ts'
+import { BACKUP_CHALLENGE_TTL_MS, BACKUP_OPEN_CHALLENGES } from './backup-owner.ts'
+import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
+
+// otto/mamoru#512: the recovery file as guardian of the 7-day SocialRecoveryModule on an existing account's Safe, relayed.
+// The same three steps as the backup owner (#507), with the file in place of a backup owner:
+//
+// 1. challenge: the owner names the recovery file's address; the Worker issues a single-use nonce bound to this account
+//    and this address (backup_owner_challenges, kind 'recovery-file', which the backup-owner route no longer takes).
+// 2. prepare: the file's signature over that exact text. The nonce is spent first, then the proof is checked; only then
+//    the operator is asked to build the setup. Its answer is rebuilt here: `enableModule` (when off) and
+//    `addGuardianWithThreshold(file, 1)` from the account's Safe, nothing else, with the hash the passkey will sign.
+// 3. submit: the passkey's assertion, passed to the operator, which sends exactly what it prepared.
+//
+// Plus the passkey's cancel of a recovery that waits (prepare + submit, rebuilt here as `cancelRecovery()` alone), and the
+// status, read from chain by the operator. The owners never change. Base home accounts only; the operator refuses an
+// account with a Safe on another network (that Safe would hold no guardian), and one created with its guardian.
+
+type ChallengeRow = { nonce: string; account_key: string; backup: string; kind: 'recovery-file' | 'wallet'; issued_at: string; expires_at: number; used_at: number | null }
+
+function randomNonce(): string {
+  const b = new Uint8Array(32)
+  crypto.getRandomValues(b)
+  let bin = ''
+  for (const x of b) bin += String.fromCharCode(x)
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+/** A guardian the account may take: a plain address, not reserved, not the account, the module or the passkey signer. */
+function guardianAddress(raw: unknown, safe: Address): Address | null {
+  if (typeof raw !== 'string' || !isAddress(raw, { strict: false })) return null
+  const g = getAddress(raw)
+  if ([zeroAddress, SENTINEL, safe, RECOVERY_MODULE, address('SafeWebAuthnSharedSigner', baseRegistry)].some((x) => isAddressEqual(x as Address, g))) return null
+  return g
+}
+
+type Prepared = { safe?: unknown; chainId?: unknown; safeTxHash?: unknown; action?: unknown; guardian?: unknown; tx?: { to?: unknown; value?: unknown; data?: unknown; operation?: unknown; nonce?: unknown } }
+
+/** What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. */
+export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel', guardian: Address | null, body: unknown): string | null {
+  if (typeof body !== 'object' || body === null) return 'no body'
+  const b = body as Prepared
+  if (typeof b.safe !== 'string' || !isAddress(b.safe, { strict: false }) || !isAddressEqual(b.safe, row.address)) return 'another Safe'
+  if (b.chainId !== row.chain_id) return 'another chain'
+  if (b.action !== action) return 'another action'
+  const t = b.tx
+  if (!t || typeof t.to !== 'string' || !isAddress(t.to, { strict: false }) || t.value !== '0' || (t.operation !== 0 && t.operation !== 1) || typeof t.data !== 'string' || typeof t.nonce !== 'string' || !/^[0-9]{1,30}$/.test(t.nonce)) return 'malformed tx'
+  const tx = { to: getAddress(t.to), value: 0n, data: t.data as Hex, operation: t.operation as 0 | 1, nonce: BigInt(t.nonce) }
+  if (action === 'setup') {
+    if (!guardian || typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
+    if (!isGuardianSetupOnly(tx, row.address, guardian, baseRegistry)) return 'not the guardian setup alone'
+  } else if (!isCancelRecoveryOnly(tx, baseRegistry)) return 'not the cancel alone'
+  if (typeof b.safeTxHash !== 'string' || safeTxHashOf(row.address, row.chain_id, tx).toLowerCase() !== b.safeTxHash.toLowerCase()) return 'safeTxHash'
+  return null
+}
+
+export function guardianRoutes(operatorFetch: OperatorFetch) {
+  const routes = new Hono<AppEnv>()
+
+  /** The signed-in owner's Base home row for the path's key, or a response that says why not. */
+  const homeRow = async (c: Context<AppEnv>): Promise<AccountRow | Response> => {
+    const session = await c.var.auth.current(c)
+    if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
+    const accountKey = c.req.param('accountKey') ?? ''
+    if (!SLEEVE_KEY.test(accountKey)) return accountNotFound(c)
+    const row = await ownedSleeve(c, session.userId, accountKey)
+    if (!row) return accountNotFound(c)
+    c.set('accountKey', row.account_key)
+    if (row.chain_id !== BASE || row.remote_json) return apiError(c, 409, 'Set up the recovery file from your account on Base.', 'GUARDIAN_NOT_OFFERED')
+    return row
+  }
+
+  const readJson = async (c: Context<AppEnv>): Promise<Record<string, unknown> | Response> => {
+    const declared = Number(c.req.header('content-length') ?? '0')
+    if (declared > MAX_BODY_BYTES) return apiError(c, 413, 'Request body too large.', 'BODY_TOO_LARGE')
+    const text = await c.req.text()
+    if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) return apiError(c, 413, 'Request body too large.', 'BODY_TOO_LARGE')
+    try {
+      const v = JSON.parse(text || '{}') as unknown
+      return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    } catch {
+      return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    }
+  }
+
+  /** A signed request of `/api/accounts/<key>/<what>` at the operator of the row's chain. */
+  const operatorCall = async (c: Context<AppEnv>, row: AccountRow, method: 'GET' | 'POST', what: string, body = ''): Promise<{ status: number; text: string; type: string } | Response> => {
+    const env = c.env
+    const operatorUrl = operatorUrlFor(env, row.chain_id)
+    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+    const path = `/api/accounts/${row.account_key}/${what}`
+    const header = base64url(JSON.stringify(accountContext(row)))
+    const ts = Math.floor(Date.now() / 1000).toString()
+    const sig = await operatorSignature(env.OPERATOR_SECRET, method, path, header, body, ts)
+    try {
+      const res = await operatorFetch(operatorUrl + path, {
+        method,
+        headers: { 'x-mamoru-account': header, 'x-mamoru-sig': sig, 'x-mamoru-ts': ts, accept: 'application/json', ...(method === 'POST' ? { 'content-type': 'application/json' } : {}) },
+        ...(method === 'POST' ? { body } : {}),
+        signal: AbortSignal.timeout(OPERATOR_TIMEOUT_MS),
+      })
+      return { status: res.status, text: await res.text(), type: res.headers.get('content-type') ?? 'application/json' }
+    } catch (e) {
+      console.error('operator unreachable', e instanceof Error ? e.message : String(e))
+      return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+    }
+  }
+
+  const pass = (r: { status: number; text: string; type: string }) => new Response(r.text, { status: r.status, headers: { 'content-type': r.type, 'cache-control': 'no-store' } })
+
+  /** A 200 prepare passes only when it is exactly what was asked for. */
+  const checked = (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel', guardian: Address | null, r: { status: number; text: string; type: string }) => {
+    if (r.status !== 200) return pass(r)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(r.text)
+    } catch {
+      parsed = null
+    }
+    const why = preparedGuardianMismatch(row, action, guardian, parsed)
+    if (why) {
+      console.error(`guardian ${action} prepare refused for ${row.account_key}: ${why}`)
+      return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
+    }
+    return pass(r)
+  }
+
+  routes.get('/:accountKey/guardian', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    const r = await operatorCall(c, row, 'GET', 'guardian')
+    return r instanceof Response ? r : pass(r)
+  })
+
+  routes.post('/:accountKey/guardian/challenge', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    if (row.guardian) return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const guardian = guardianAddress(body.address, row.address)
+    if (!guardian) return apiError(c, 400, 'That address cannot be the recovery file of this account.', 'BAD_REQUEST')
+    const now = c.var.now().getTime()
+    const db = c.env.DB
+    await db.prepare('DELETE FROM backup_owner_challenges WHERE account_key = ? AND expires_at < ?').bind(row.account_key, now - BACKUP_CHALLENGE_TTL_MS).run()
+    const open = await db.prepare('SELECT COUNT(*) AS n FROM backup_owner_challenges WHERE account_key = ? AND used_at IS NULL AND expires_at >= ?').bind(row.account_key, now).first<{ n: number }>()
+    if ((open?.n ?? 0) >= BACKUP_OPEN_CHALLENGES) return apiError(c, 429, 'Too many requests waiting to be signed. Wait a few minutes.', 'GUARDIAN_RATE_LIMITED')
+    const nonce = randomNonce()
+    const issuedAt = new Date(now).toISOString()
+    const expiresAt = now + BACKUP_CHALLENGE_TTL_MS
+    await db.prepare("INSERT INTO backup_owner_challenges (nonce, account_key, backup, kind, issued_at, expires_at) VALUES (?, ?, ?, 'recovery-file', ?, ?)").bind(nonce, row.account_key, guardian, issuedAt, expiresAt).run()
+    return c.json({ nonce, issuedAt, expiresAt: new Date(expiresAt).toISOString(), guardian, message: backupOwnerChallenge({ account: row.address, backup: guardian, nonce, issuedAt }) }, 200, { 'cache-control': 'no-store' })
+  })
+
+  routes.post('/:accountKey/guardian/prepare', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    if (row.guardian) return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const nonce = typeof body.nonce === 'string' ? body.nonce : ''
+    const proof = body.proof as BackupProof | undefined
+    if (!nonce || !proof || typeof proof !== 'object') return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    const now = c.var.now().getTime()
+    // Spent before anything else is looked at: one answer per nonce, right or wrong; another account's is not found.
+    const ch = await c.env.DB.prepare('UPDATE backup_owner_challenges SET used_at = ? WHERE nonce = ? AND account_key = ? AND used_at IS NULL RETURNING *')
+      .bind(now, nonce, row.account_key)
+      .first<ChallengeRow>()
+    if (!ch) return apiError(c, 404, 'That request is not known or was already used. Start again.', 'GUARDIAN_CHALLENGE_NOT_FOUND')
+    if (ch.expires_at < now) return apiError(c, 410, 'That request expired. Start again.', 'GUARDIAN_CHALLENGE_EXPIRED')
+    if (ch.kind !== 'recovery-file') return apiError(c, 400, 'That request was not for a recovery file.', 'GUARDIAN_PROOF_REFUSED')
+    const guardian = getAddress(ch.backup)
+    if (proof.kind !== 'recovery-file' || typeof proof.address !== 'string' || !isAddress(proof.address, { strict: false }) || !isAddressEqual(proof.address, guardian)) {
+      return apiError(c, 400, 'The signature is not from the recovery file you named.', 'GUARDIAN_PROOF_REFUSED')
+    }
+    try {
+      await verifyBackupProof(proof, { account: row.address, nonce: ch.nonce, issuedAt: ch.issued_at, now, maxAgeMs: BACKUP_CHALLENGE_TTL_MS })
+    } catch (e) {
+      return apiError(c, 400, e instanceof BackupOwnerError ? e.message : 'The signature does not check out.', 'GUARDIAN_PROOF_REFUSED')
+    }
+    const forwarded = JSON.stringify({ guardian, proof: { kind: 'recovery-file', address: guardian, message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at })
+    const r = await operatorCall(c, row, 'POST', 'guardian/prepare', forwarded)
+    return r instanceof Response ? r : checked(c, row, 'setup', guardian, r)
+  })
+
+  routes.post('/:accountKey/guardian', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const r = await operatorCall(c, row, 'POST', 'guardian', JSON.stringify(body))
+    return r instanceof Response ? r : pass(r)
+  })
+
+  routes.post('/:accountKey/guardian/cancel/prepare', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    const r = await operatorCall(c, row, 'POST', 'guardian/cancel/prepare', '{}')
+    return r instanceof Response ? r : checked(c, row, 'cancel', null, r)
+  })
+
+  routes.post('/:accountKey/guardian/cancel', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const r = await operatorCall(c, row, 'POST', 'guardian/cancel', JSON.stringify(body))
+    return r instanceof Response ? r : pass(r)
+  })
+
+  return routes
+}

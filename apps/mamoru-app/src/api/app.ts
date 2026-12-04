@@ -16,6 +16,7 @@ import { accounts } from './accounts/routes.ts'
 import { pools } from './pools/routes.ts'
 import { operatorRoutes, type OperatorFetch } from './accounts/operator.ts'
 import { backupOwnerRoutes } from './accounts/backup-owner.ts'
+import { guardianRoutes } from './accounts/guardian.ts'
 import { otherChainRoutes, type ChainFetch, type ReadGate } from './accounts/other-chains.ts'
 import { FundingGate } from './accounts/chain-funding.ts'
 import { apyRoutes } from './apy/routes.ts'
@@ -113,6 +114,7 @@ export function createApp(options: AppOptions = {}) {
   const chainFetch: ChainFetch = options.chainFetch ?? ((input, init) => fetch(input, init))
   app.route('/api/accounts', operatorRoutes(operatorFetch, { fetch: chainFetch, gate: options.fundingGate ?? new FundingGate(), capUsdc: LIVE_CAP_USDC }, options.remoteRegistry))
   app.route('/api/accounts', backupOwnerRoutes(operatorFetch, chainFetch))
+  app.route('/api/accounts', guardianRoutes(operatorFetch))
   app.route('/api/accounts', accounts)
   app.route('/api/accounts', otherChainRoutes(chainFetch, options.chainGate))
   app.route('/api/pools', pools)

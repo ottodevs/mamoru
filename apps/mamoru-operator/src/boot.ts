@@ -900,6 +900,8 @@ export async function bootOperator(o: BootOptions) {
     relayer,
     store,
   )
+  // otto/mamoru#512: no Safe on another chain for an account whose home holds a recovery guardian (it would hold none).
+  for (const peer of Object.values(remotePeers)) peer.guard = (accountKey) => operator.guardianBlocksRemote(accountKey)
   // otto/mamoru#251: an account's own Safe on a remote chain is provisioned when its approval lands, and again every
   // minute until its operator reports it running (a deploy that failed, a peer that was down).
   if (Object.keys(remotePeers).length) setInterval(() => void scoped('remotes', () => operator.tickRemotes()), 60_000).unref?.()

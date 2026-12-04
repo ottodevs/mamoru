@@ -1,0 +1,76 @@
+// otto/mamoru#512: the browser side of the recovery file as guardian on an existing account (setup and the passkey's
+// cancel), over the Worker's /api/accounts/<key>/guardian routes. The plan, the checks and the reads are in
+// @mamoru/account/guardian; this file adds the passkey prompt and the recovery file's proof. No UI here: the screen waits
+// for an agreed mockup (the dev bench is lab/guardian-dev.tsx).
+import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
+import { safeTxHashOf, type BackupProof } from '@mamoru/account/backup-owner'
+import { isCancelRecoveryOnly, isGuardianSetupOnly, type GuardianStatusJson } from '@mamoru/account/guardian'
+import { registryFor } from '@mamoru/registry'
+import { recoveryFileProof, type Challenge } from './backup-owner.ts'
+import { signOwnerTx } from './passkey-sign.ts'
+import type { Progress } from './recovery-file.ts'
+
+/** What the Worker answers a guardian or cancel prepare with (the operator's GuardianToSign). */
+export type GuardianToSign = {
+  prepareId: string
+  action: 'setup' | 'cancel'
+  safe: Address
+  chainId: number
+  safeTxHash: Hex
+  tx: { to: Address; value: '0'; data: Hex; operation: 0 | 1; nonce: string }
+  guardian?: Address
+  enables?: boolean
+  expiresAt: string
+}
+
+/**
+ * Checked again in the browser before the passkey is asked: exactly the guardian setup for this file, or exactly the
+ * cancel, on this Safe, with the hash the passkey is about to sign. Throws otherwise.
+ */
+export function checkPrepared(p: GuardianToSign, safe: Address, guardian?: Address): void {
+  const tx = { to: p.tx.to, value: 0n, data: p.tx.data, operation: p.tx.operation, nonce: BigInt(p.tx.nonce) }
+  const registry = registryFor(p.chainId)
+  const only = p.action === 'setup' ? !!guardian && isGuardianSetupOnly(tx, safe, guardian, registry) : isCancelRecoveryOnly(tx, registry)
+  if (!only || p.safe.toLowerCase() !== safe.toLowerCase() || safeTxHashOf(safe, p.chainId, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) {
+    throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
+  }
+}
+
+/** The passkey's assertion over a checked prepare. */
+export function passkeyApprove(p: GuardianToSign, credentialId: string | undefined): Promise<OwnerSignature> {
+  return signOwnerTx({ safe: p.safe, chainId: p.chainId, safeTxHash: p.safeTxHash, summary: [], expiresAt: p.expiresAt, prepareId: p.prepareId }, credentialId)
+}
+
+async function call<T>(method: 'GET' | 'POST', accountKey: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`/api/accounts/${encodeURIComponent(accountKey)}/guardian${path}`, {
+    method,
+    credentials: 'same-origin',
+    headers: { accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  })
+  const json = (await res.json().catch(() => null)) as (T & { message?: string; error?: string }) | null
+  if (!res.ok || !json) throw new Error(json?.message ?? json?.error ?? `HTTP ${res.status}`)
+  return json
+}
+
+/** The guardian state of the account's Safe, read from chain by the operator. */
+export const guardianStatus = (accountKey: string) => call<GuardianStatusJson>('GET', accountKey, '')
+
+/**
+ * The whole setup: the Worker's challenge, the file opened with its password to sign it, the prepare checked here, the
+ * passkey's approval, the send. Returns what the operator answers (the status read after the send).
+ */
+export async function setUpGuardian(accountKey: string, safe: Address, file: unknown, password: string, guardian: Address, credentialId?: string, opts: Progress = {}) {
+  const c = await call<Challenge & { message: string; guardian: Address }>('POST', accountKey, '/challenge', { address: guardian })
+  const proof: BackupProof = await recoveryFileProof(file, password, { account: safe, nonce: c.nonce, issuedAt: c.issuedAt }, opts)
+  const p = await call<GuardianToSign>('POST', accountKey, '/prepare', { nonce: c.nonce, proof })
+  checkPrepared(p, safe, guardian)
+  return call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '', await passkeyApprove(p, credentialId))
+}
+
+/** The live passkey cancels the recovery that waits on the account's Safe. */
+export async function cancelRecovery(accountKey: string, safe: Address, credentialId?: string) {
+  const p = await call<GuardianToSign>('POST', accountKey, '/cancel/prepare', {})
+  checkPrepared(p, safe)
+  return call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '/cancel', await passkeyApprove(p, credentialId))
+}

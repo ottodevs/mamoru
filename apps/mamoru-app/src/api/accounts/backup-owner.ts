@@ -42,7 +42,8 @@ export const BACKUP_OPEN_CHALLENGES = 5
 
 type ChallengeRow = { nonce: string; account_key: string; backup: string; kind: 'recovery-file' | 'wallet'; issued_at: string; expires_at: number; used_at: number | null }
 
-const KINDS = ['recovery-file', 'wallet'] as const
+// otto/mamoru#512: a recovery file is a guardian of the 7-day recovery module (accounts/guardian.ts), never an owner.
+const KINDS = ['wallet'] as const
 
 function randomNonce(): string {
   const b = new Uint8Array(32)
@@ -182,6 +183,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       .first<ChallengeRow>()
     if (!ch) return apiError(c, 404, 'That request is not known or was already used. Start again.', 'BACKUP_CHALLENGE_NOT_FOUND')
     if (ch.expires_at < now) return apiError(c, 410, 'That request expired. Start again.', 'BACKUP_CHALLENGE_EXPIRED')
+    // otto/mamoru#512: a recovery file's challenge (issued for a guardian) never adds an owner.
+    if (ch.kind !== 'wallet') return apiError(c, 400, 'A recovery file is set up as a guardian, not as an owner.', 'BACKUP_PROOF_REFUSED')
     const backup = getAddress(ch.backup)
     if (typeof proof.address !== 'string' || !isAddress(proof.address, { strict: false }) || !isAddressEqual(proof.address, backup) || proof.kind !== ch.kind) {
       return apiError(c, 400, 'The signature is not from the backup you named.', 'BACKUP_PROOF_REFUSED')

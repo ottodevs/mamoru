@@ -43,6 +43,8 @@ export function buildRouter(history?: RouterHistory) {
           createRoute({ getParentRoute: () => rootRoute, path: '/dev/second-method', component: lazyRouteComponent(() => import('./lab/second-method-dev.tsx'), 'SecondMethodDevPage') }),
           // otto/mamoru#496: the second-passkey-owner bench, same rule.
           createRoute({ getParentRoute: () => rootRoute, path: '/dev/second-passkey', component: lazyRouteComponent(() => import('./lab/second-passkey-dev.tsx'), 'SecondPasskeyDevPage') }),
+          // otto/mamoru#512: the recovery file as guardian bench, same rule.
+          createRoute({ getParentRoute: () => rootRoute, path: '/dev/guardian', component: lazyRouteComponent(() => import('./lab/guardian-dev.tsx'), 'GuardianDevPage') }),
         ]
       : []),
     createRoute({ getParentRoute: () => rootRoute, path: '/onboarding', beforeLoad: home }),

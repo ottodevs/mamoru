@@ -67,7 +67,7 @@ function decodeContext(header: string): AccountContext {
 // release, release/status, release/cancel (#278, #354): a V4 remote Safe's return home, asked by its home's operator
 // (RemotePeer), signed like every other account route. Before #354 they were dispatched but not listed here, so a
 // return-home release got the generic 404.
-const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner)$/
+const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner|guardian\/cancel\/prepare|guardian\/cancel|guardian\/prepare|guardian)$/
 
 // Amounts are base-unit strings on the wire; a bigint that slips into a view is sent as its decimal string.
 const wire = (_k: string, v: unknown) => (typeof v === 'bigint' ? v.toString() : v)
@@ -391,6 +391,17 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
           return json(200, await op.prepareBackupOwner(ctx, parse()))
         case 'POST backup-owner':
           return json(200, await op.submitBackupOwner(ctx, parse()))
+        // otto/mamoru#512: the recovery file as guardian of the 7-day SocialRecoveryModule, and the passkey's cancel.
+        case 'GET guardian':
+          return json(200, await op.guardianStatus(ctx))
+        case 'POST guardian/prepare':
+          return json(200, await op.prepareGuardian(ctx, parse()))
+        case 'POST guardian':
+          return json(200, await op.submitGuardian(ctx, parse()))
+        case 'POST guardian/cancel/prepare':
+          return json(200, await op.prepareCancelRecovery(ctx))
+        case 'POST guardian/cancel':
+          return json(200, await op.submitCancelRecovery(ctx, parse()))
         // otto/mamoru#348 (A1): the home's operator asks this one to prove the account's V4 remote Safe here ready to its home.
         case 'POST remote-announce':
           return json(200, await op.announceRemote(ctx, parse()))
