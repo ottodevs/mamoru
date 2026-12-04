@@ -1511,7 +1511,9 @@ export class ChainTail {
    */
   private restartJournal(): void {
     this.st.restarts++
-    const cap = this.finalized ?? 0n
+    // Nothing is known past the settled block, nor past the last block the tail read (a tail behind finalized).
+    const read = this.cursor?.n ?? 0n
+    const cap = this.finalized === null ? 0n : this.finalized < read ? this.finalized : read
     this.dropPending(cap)
     for (const l of this.learned.values()) {
       const since = l.since !== null && l.since <= cap ? l.since : null
