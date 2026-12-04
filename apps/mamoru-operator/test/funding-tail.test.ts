@@ -27,11 +27,14 @@ function fakeTail() {
     learn: (sel: Selection, from: bigint, opts: { evict?: boolean } = {}) => (t.learned.push({ sel, from, evict: opts.evict }), t.room),
     watching: (_sel: Selection, from: bigint) => t.on && from >= 100n && t.cursor !== null && from <= t.cursor,
     reached: () => t.cursor,
+    // What the tail holds: every log it told, answered for [from, to] while it is on and has reached `to`.
+    told: [] as RpcLog[],
+    answer: (sel: Selection, from: bigint, to: bigint, _count?: boolean): RpcLog[] | 'ahead' => (t.on && t.cursor !== null && to <= t.cursor ? t.told.filter((l) => BigInt(l.blockNumber) >= from && BigInt(l.blockNumber) <= to && matches(sel, l)) : 'ahead'),
     onLogs: (fn: (e: TailEvent) => void) => {
       fns.push(fn)
       return () => void fns.splice(fns.indexOf(fn), 1)
     },
-    tell: (e: TailEvent) => fns.forEach((f) => f(e)),
+    tell: (e: TailEvent) => (e.logs && t.told.push(...e.logs), fns.forEach((f) => f(e))),
   }
   return t satisfies TailWatch
 }
@@ -169,7 +172,24 @@ describe('FundingTailWatch.covers', () => {
     t.cursor = 410n
     w.watch('b', SAFE, 400n)
     expect(w.covers(SAFE, read(400n, clock.t))).toBe(false)
+    expect(w.covers(SAFE, read(405n, clock.t))).toBe(true)
     expect(w.covers(SAFE, read(410n, clock.t))).toBe(true)
+  })
+
+  test('the read that starts the watch is covered though the tail is past its block, unless the tail holds a log of the Safe in between', () => {
+    const t = fakeTail()
+    const { w, clock } = watchOver(t)
+    t.cursor = 1_000n
+    // A provider a little behind the tail: the read at 990 enters the watch with the tail at 1000.
+    w.watch('a', SAFE, 990n)
+    expect(w.covers(SAFE, read(990n, clock.t))).toBe(true)
+    t.told.push(log(995n, safe, ['0x01']))
+    expect(w.covers(SAFE, read(990n, clock.t))).toBe(false)
+    expect(w.covers(SAFE, read(995n, clock.t))).toBe(true)
+    // A tail that cannot answer for the gap (not on): not covered.
+    t.told.length = 0
+    t.on = false
+    expect(w.covers(SAFE, read(990n, clock.t))).toBe(false)
   })
 })
 
