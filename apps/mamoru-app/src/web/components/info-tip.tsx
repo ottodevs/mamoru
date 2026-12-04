@@ -18,9 +18,9 @@ import '../info-tip.css'
  */
 export function InfoTip({ label, tone, children, testid }: { label: string; tone?: 'warn'; children: ReactNode; testid?: string }) {
   const [open, setOpen] = useState(false)
-  // Opened by a click or tap: hover leaving does not close it.
-  const pinned = useRef(false)
-  const [pos, setPos] = useState<{ left: number; top: number; arrow: number; above: boolean } | null>(null)
+  // How it opened: hover leaving closes only what hover opened; a click on what hover opened keeps it (pins it).
+  const openedBy = useRef<'hover' | 'focus' | 'click' | null>(null)
+  const [pos, setPos] = useState<{ left: number; top: number; arrow: number; above: boolean; maxHeight?: number } | null>(null)
   const [host, setHost] = useState<Element | null>(null)
   const id = useId()
   const btnRef = useRef<HTMLButtonElement>(null)
@@ -28,6 +28,8 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
   const leaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   // Escape hands focus back to the button; that focus must not open the note again.
   const quietFocus = useRef(false)
+  // A press inside the note (to scroll a capped one) takes focus off the button; that blur must not close it.
+  const inPanel = useRef(false)
 
   const cancelLeave = () => {
     if (leaveTimer.current) clearTimeout(leaveTimer.current)
@@ -35,11 +37,12 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
   }
   const close = useCallback(() => {
     cancelLeave()
-    pinned.current = false
+    openedBy.current = null
     setOpen(false)
   }, [])
-  const show = () => {
+  const show = (by: 'hover' | 'focus' | 'click') => {
     cancelLeave()
+    if (!openedBy.current || by === 'click') openedBy.current = by
     // Inside a modal <dialog> (top layer) the panel must live in it, or the dialog covers it.
     setHost(btnRef.current?.closest('dialog[open]') ?? document.body)
     setOpen(true)
@@ -64,12 +67,20 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
       const edge = 12
       const gap = 8
       const pw = panel.offsetWidth
-      const ph = panel.offsetHeight
+      // Natural height, even while a previous placement capped the note's box: its content plus the frame.
+      const body = panel.firstElementChild as HTMLElement
+      const frame = panel.offsetHeight - body.clientHeight
+      const ph = body.scrollHeight + frame
       const cx = r.left + r.width / 2
       const left = Math.max(edge, Math.min(cx - pw / 2, vw - edge - pw))
-      const below = r.bottom + gap
-      const above = below + ph > vh - edge && r.top - gap - ph >= edge
-      setPos({ left, top: above ? r.top - gap - ph : below, arrow: Math.max(10, Math.min(cx - left, pw - 10)), above })
+      const roomBelow = vh - edge - (r.bottom + gap)
+      const roomAbove = r.top - gap - edge
+      // Below when it fits, above when only that fits; fitting neither (a short or zoomed screen), the larger side,
+      // capped to it and scrollable, so no line is ever cut off.
+      const above = ph > roomBelow && (ph <= roomAbove || roomAbove > roomBelow)
+      const room = above ? roomAbove : roomBelow
+      const h = ph > room ? Math.max(room, frame + 48) : ph
+      setPos({ left, top: above ? r.top - gap - h : r.bottom + gap, arrow: Math.max(10, Math.min(cx - left, pw - 10)), above, maxHeight: ph > room ? h - frame : undefined })
     }
     place()
     window.addEventListener('resize', place)
@@ -104,10 +115,10 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
   useEffect(() => cancelLeave, [])
 
   const hoverIn = (e: ReactPointerEvent) => {
-    if (e.pointerType === 'mouse') show()
+    if (e.pointerType === 'mouse') show('hover')
   }
   const hoverOut = (e: ReactPointerEvent) => {
-    if (e.pointerType !== 'mouse' || pinned.current) return
+    if (e.pointerType !== 'mouse' || openedBy.current !== 'hover') return
     cancelLeave()
     leaveTimer.current = setTimeout(() => setOpen(false), 120)
   }
@@ -125,13 +136,15 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
         onPointerEnter={hoverIn}
         onPointerLeave={hoverOut}
         onFocus={(e) => {
-          if (!quietFocus.current && e.currentTarget.matches(':focus-visible')) show()
+          if (!quietFocus.current && e.currentTarget.matches(':focus-visible')) show('focus')
         }}
-        onBlur={close}
+        onBlur={() => {
+          if (!inPanel.current) close()
+        }}
         onClick={() => {
-          if (open && pinned.current) return close()
-          pinned.current = true
-          show()
+          // Open by hover: the click keeps it. Open any other way (a tap, Enter after focus): it closes.
+          if (open && openedBy.current !== 'hover') return close()
+          show('click')
         }}
       >
         <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -151,9 +164,20 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
               aria-hidden="true"
               style={pos ? { left: pos.left, top: pos.top, ['--arrow' as string]: `${pos.arrow}px` } : { left: 0, top: 0, visibility: 'hidden' }}
               onPointerEnter={(e) => e.pointerType === 'mouse' && cancelLeave()}
+              onPointerDown={() => {
+                inPanel.current = true
+              }}
+              onPointerUp={() => {
+                inPanel.current = false
+              }}
+              onPointerCancel={() => {
+                inPanel.current = false
+              }}
               onPointerLeave={hoverOut}
             >
-              {children}
+              <div className="infotip-body" style={pos?.maxHeight === undefined ? undefined : { maxHeight: pos.maxHeight }}>
+                {children}
+              </div>
             </div>,
             host,
           )
