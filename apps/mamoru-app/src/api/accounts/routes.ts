@@ -76,7 +76,11 @@ accounts.get('/:accountKey/vs-idle', async (c) => {
   const asked = c.req.query('benchmarks') === '1'
   const snapshot: { flows?: Flow[] } = {}
   const view = await loadVsIdle(c.env.DB, session.userId, c.var.now(), undefined, asked ? snapshot : undefined)
-  if (asked) view.benchmarks = await loadBenchmarks(c.env.DB, view, snapshot.flows ?? [])
+  if (asked) {
+    const note: { mixUnavailable?: 'provenance' | 'price' } = {}
+    view.benchmarks = await loadBenchmarks(c.env.DB, view, snapshot.flows ?? [], { userId: session.userId, note })
+    if (note.mixUnavailable) view.mixUnavailable = note.mixUnavailable
+  }
   return c.json(view)
 })
 

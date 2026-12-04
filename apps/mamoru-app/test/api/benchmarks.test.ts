@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { benchFlows, benchmarkSeries, loadBenchmarks, MIX_LISTED, mixDiffers, priceOn, type BenchFlow } from '../../src/api/accounts/benchmarks.ts'
+import { benchFlows, benchmarkSeries, loadBenchmarks, mixDiffers, priceOn, type BenchFlow } from '../../src/api/accounts/benchmarks.ts'
 import type { Flow } from '../../src/api/accounts/value-series.ts'
 import { loadVsIdle } from '../../src/api/accounts/vs-idle.ts'
 import type { OwnerResponse } from '@mamoru/domain'
@@ -140,7 +140,7 @@ describe('loadBenchmarks (otto/mamoru#519)', () => {
     const view = { ...v, netDeposited: { ...v.netDeposited, status: 'complete' as const } }
     expect(view.series.map((p) => p.netUsd)).toEqual([0, 0, 20])
     const b = await loadBenchmarks(db, view, snap.flows!)
-    expect(b.map((x) => x.asset)).toEqual(['ETH', 'BTC']) // the mix is USDC: not listed
+    expect(b.map((x) => x.asset)).toEqual(['ETH', 'BTC']) // the mix is asked for separately (loadBenchmarks' `mix`)
     const btc = b.find((x) => x.asset === 'BTC')!
     expect(btc.series).toEqual([
       { day: '2026-11-01', holdUsd: 600, netUsd: 0 },
@@ -172,8 +172,7 @@ describe('loadBenchmarks (otto/mamoru#519)', () => {
     expect(b.find((x) => x.asset === 'BTC')!.series.at(-1)).toEqual({ day: '2026-11-03', holdUsd: 1050, netUsd: -30 })
   })
 
-  test('review #530 (6): deposits reach the math with their token; the mix stays unlisted until Ot defines it', async () => {
-    expect(MIX_LISTED).toBe(false)
+  test('review #530 (6): deposits reach the math with their token', async () => {
     const recorded: Flow[] = [
       { kind: 'in', t_s: t('2026-11-01'), usd: 100 * U, chain_id: 8453 },
       { kind: 'in', t_s: t('2026-11-02'), usd: 200 * U, chain_id: 8453, token: { asset: 'ETH', amount: 0.1 } },
@@ -220,5 +219,53 @@ describe('GET .../vs-idle behind the /ops flag vs_benchmarks (otto/mamoru#519)',
     // review #530 r2 (3): asked (the session said so), answered with no flag read of the route's own.
     expect((await read('?benchmarks=1')).benchmarks).toEqual([]) // no value yet: nothing to compare
     expect(flagReads).toBe(0)
+  })
+})
+
+describe('vs. mix from recorded provenance (otto/mamoru#519)', () => {
+  const NOW = new Date('2026-11-03T18:00:00.000Z')
+  const POOL = 'pool:WETH/USDC/3000' // token0 WETH (18), token1 USDC (6)
+  const entry = (db: ReturnType<typeof seeded>, baseline: 'observed' | 'entry') =>
+    db.raw.exec(`INSERT INTO yield_ledger_position_entry (chain_id, token_id, account_key, address, env, pool, entry_day, entry_block, entry_amount0, entry_amount1, captured_at, baseline) VALUES (8453, 7, 'base-u1', 'a', 'prod', '${POOL}', '2026-11-01', 10, '100000000000000000', '400000000', 'x', '${baseline}')`)
+  const minted = (db: ReturnType<typeof seeded>) =>
+    db.raw.exec(`INSERT INTO yield_ledger_principal (chain_id, account_key, event_id, t_s, block, log_index, token_id, pool, dir, minted, amount0, amount1, updated_at) VALUES (8453, 'base-u1', '0xm:3', ${t('2026-11-01') + 600}, 10, 3, '7', '${POOL}', 'in', 1, '100000000000000000', '400000000', 'x')`)
+  const cover = (db: ReturnType<typeof seeded>, complete: 0 | 1) => db.raw.exec(`INSERT INTO yield_ledger_principal_cover (chain_id, account_key, complete, updated_at) VALUES (8453, 'base-u1', ${complete}, 'x')`)
+  const run = async (db: ReturnType<typeof seeded>) => {
+    const snap: { flows?: Flow[] } = {}
+    const v = await loadVsIdle(db, 'u1', NOW, true, snap)
+    const note: { mixUnavailable?: 'provenance' | 'price' } = {}
+    const b = await loadBenchmarks(db, { ...v, netDeposited: { ...v.netDeposited, status: 'complete' } }, snap.flows!, { userId: 'u1', note })
+    return { mix: b.find((x) => x.asset === 'mix'), note }
+  }
+
+  test('a position whose baseline is only observed: no mix, and why', async () => {
+    const db = seeded()
+    entry(db, 'observed')
+    cover(db, 1)
+    expect(await run(db)).toEqual({ mix: undefined, note: { mixUnavailable: 'provenance' } })
+  })
+
+  test('a cover not complete: no mix', async () => {
+    const db = seeded()
+    entry(db, 'entry')
+    minted(db)
+    cover(db, 0)
+    expect((await run(db)).note.mixUnavailable).toBe('provenance')
+  })
+
+  test('covered: the position\'s entry amounts held for the fresh capital, idle USDC as USDC, across Base and Monad', async () => {
+    const db = seeded()
+    entry(db, 'entry')
+    minted(db)
+    cover(db, 1)
+    const { mix, note } = await run(db)
+    expect(note).toEqual({})
+    // 11-01: 600 in, position minted with 0.1 ETH + 400 USDC (600 at 2,000), all fresh. 11-02: Monad +400 USDC.
+    // 11-03 at ETH 2,100: 0.1 × 2,100 + 800 = 1,010; Total value 1,020.
+    expect(mix!.series).toEqual([
+      { day: '2026-11-01', holdUsd: 600, netUsd: 0 },
+      { day: '2026-11-02', holdUsd: 1020, netUsd: -20 },
+      { day: '2026-11-03', holdUsd: 1010, netUsd: 10 },
+    ])
   })
 })

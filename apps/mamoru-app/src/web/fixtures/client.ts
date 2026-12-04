@@ -9,6 +9,7 @@ import { fixtureStats, staleFixtureStats } from './stats.ts'
 import { benchmarkSeries, type BenchFlow } from '../lib/benchmark.ts'
 import { usd } from '../lib/money.ts'
 import { savingsMax } from '../lib/withdraw-tiers.ts'
+import { mixSeries, type MixEvent } from '../lib/mix-basket.ts'
 
 // Dev (VITE_FIXTURES=1) and tests only. Never imported by the production build.
 export const fixtureConfig: AppConfig = {
@@ -605,7 +606,7 @@ export const fixtureClient: ApiClient = {
       savingsUsd: rowan === 'v23' ? V23_SAVINGS_USD : 0,
       pools: rowan === 'v23' ? V23_POOLS : [],
       // ?bench (otto/mamoru#519): the /ops flag vs_benchmarks on: the pill's select with ETH, BTC and mix.
-      ...(benchmarks && param('bench') ? { benchmarks: fixtureBenchmarks(vsIdleFixture(param('vsidle') && new URLSearchParams(location.search).get('vsidle') === 'down')) } : {}),
+      ...(benchmarks && param('bench') ? { benchmarks: fixtureBenchmarks(vsIdleFixture(param('vsidle') && new URLSearchParams(location.search).get('vsidle') === 'down')), ...fixtureMixUnavailable() } : {}),
     }),
   yieldLedger: () =>
     delay({
@@ -890,16 +891,32 @@ export function fixtureBenchmarks(v: ReturnType<typeof vsIdleFixture>) {
   const n = days.length - 1
   const path = (start: number, drift: number, wob: number) => new Map(days.map((d, i) => [d, Math.round(start * (1 + (drift * i) / n + wob * Math.sin(i * 0.6)) * 100) / 100]))
   const prices = new Map([['ETH', path(3200, -0.18, 0.02)], ['BTC', path(91_000, 0.09, 0.012)]])
-  const ethOn20 = prices.get('ETH')!.get(days[20]!)!
   const flows: BenchFlow[] = [
     { t_s: noon(0), kind: 'in', usd: 920 },
     { t_s: noon(20), kind: 'in', usd: 150 },
     { t_s: noon(33), kind: 'out', usd: 50 },
   ]
-  const mixFlows: BenchFlow[] = flows.map((f, i) => (i === 1 ? { ...f, token: { asset: 'ETH', amount: 150 / ethOn20 } } : f))
-  // The mix is drawn only with ?benchmix: it is not listed for real accounts until Ot defines it (#519).
-  return (param('benchmix') ? (['ETH', 'BTC', 'mix'] as const) : (['ETH', 'BTC'] as const)).flatMap((asset) => {
-    const series = benchmarkSeries(asset, asset === 'mix' ? mixFlows : flows, v.values, prices)
+  const out: { asset: 'ETH' | 'BTC' | 'mix'; series: { day: string; netUsd: number; holdUsd: number }[] }[] = (['ETH', 'BTC'] as const).flatMap((asset) => {
+    const series = benchmarkSeries(asset, flows, v.values, prices)
     return series ? [{ asset, series }] : []
   })
+  // vs. mix (Revert-style, #519): day 0 a WETH/USDC position entered with 0.12 ETH + 300 USDC from the deposit, day 20 a
+  // re-range funded by its own exit (no change to the basket), day 33 the withdrawal. ?benchmix=na: provenance missing.
+  if (mixParam() === 'na') return out
+  const eth = (i: number) => prices.get('ETH')!.get(days[i]!)!
+  const events: MixEvent[] = [
+    { t: noon(0) - 3600, kind: 'deposit', usd: 920 },
+    { t: noon(0), kind: 'in', tokens: [['ETH', 0.12], ['USDC', 300]] },
+    { t: noon(20) - 3600, kind: 'deposit', usd: 150 },
+    { t: noon(20), ord: 1, kind: 'out', tokens: [['ETH', 0.09], ['USDC', 410]] },
+    { t: noon(20), ord: 2, kind: 'in', tokens: [['ETH', 0.15], ['USDC', 410 - 0.06 * eth(20)]] },
+    { t: noon(33), kind: 'withdrawal', usd: 50 },
+  ]
+  const mix = mixSeries(events, v.values, prices)
+  if (mix) out.push({ asset: 'mix', series: mix })
+  return out
 }
+
+/** ?benchmix=na: the mix's provenance does not cover the history (the select lists it disabled, with why). */
+const mixParam = () => (liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('benchmix') : null)
+export const fixtureMixUnavailable = () => (mixParam() === 'na' ? { mixUnavailable: 'provenance' as const } : {})

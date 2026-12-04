@@ -7,7 +7,7 @@
 -- price of its own. Written only by apps/mamoru-app/src/api/prices/store.ts (DefiLlama coins API, free, no key). USDC
 -- is not stored: it is 1.
 CREATE TABLE price_daily (
-  asset TEXT NOT NULL,            -- 'ETH', 'BTC'
+  asset TEXT NOT NULL,            -- 'ETH', 'BTC', 'MON'
   day TEXT NOT NULL,              -- 'YYYY-MM-DD', UTC
   usd REAL NOT NULL CHECK (usd > 0),
   source TEXT NOT NULL CHECK (source IN ('llama:chart', 'llama:current')),

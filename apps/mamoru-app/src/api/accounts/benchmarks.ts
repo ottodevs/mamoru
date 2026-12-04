@@ -14,7 +14,8 @@ import type { Db } from '../env.ts'
 import { BACKFILL_FROM, readPrices } from '../prices/store.ts'
 import type { Flow } from './value-series.ts'
 import type { VsIdleView } from './vs-idle.ts'
-import { BENCHMARKS, PRICE_LOOKBACK_DAYS, benchFlows, benchmarkSeries, mixDiffers, type BenchmarkView } from '../../web/lib/benchmark.ts'
+import { BENCHMARKS, PRICE_LOOKBACK_DAYS, benchFlows, benchmarkSeries, type BenchmarkView } from '../../web/lib/benchmark.ts'
+import { loadMix, type MixUnavailable } from './mix.ts'
 
 const DAY_S = 86_400
 const dayOf = (s: number) => new Date(s * 1000).toISOString().slice(0, 10)
@@ -22,17 +23,16 @@ const dayOf = (s: number) => new Date(s * 1000).toISOString().slice(0, 10)
 export { BENCHMARKS, PRICE_LOOKBACK_DAYS, benchFlows, benchmarkSeries, mixDiffers, priceOn, type BenchFlow, type BenchPoint, type BenchmarkAsset, type BenchmarkView, type Prices } from '../../web/lib/benchmark.ts'
 
 /**
- * otto/mamoru#519: "vs. mix" waits on Ot's definition (the tokens deposited, or Revert-style each position's entry
- * amounts held). Until then it is never listed; the math and the deposits' tokens are already passed through.
+ * otto/mamoru#519: "vs. mix" is Revert-style (Ot, 4 Dec): each position's recorded entry amounts held, for fresh capital
+ * only (accounts/mix.ts, web/lib/mix-basket.ts). It is listed only when the recorded provenance covers the whole history.
  */
-export const MIX_LISTED = false
 
 /**
  * The benchmarks the owner can be shown, on the days of the vs. idle USDC series (same baseline rule: none while net
  * deposited is not complete), from the very flows that series was built from (`flows`, loadVsIdle's snapshot): a flow
  * recorded between two reads must never be in one and not the other.
  */
-export async function loadBenchmarks(db: Db, v: Pick<VsIdleView, 'netDeposited' | 'series' | 'values'>, recorded: readonly Flow[]): Promise<BenchmarkView[]> {
+export async function loadBenchmarks(db: Db, v: Pick<VsIdleView, 'netDeposited' | 'series' | 'values'>, recorded: readonly Flow[], mix?: { userId: string; note: { mixUnavailable?: MixUnavailable } }): Promise<BenchmarkView[]> {
   if (v.netDeposited.status !== 'complete' || !v.series.length) return []
   const tv = new Map(v.values.map((p) => [p.day, p.usd]))
   const values = v.series.flatMap((p) => (tv.has(p.day) ? [{ day: p.day, usd: tv.get(p.day)! }] : []))
@@ -42,7 +42,13 @@ export async function loadBenchmarks(db: Db, v: Pick<VsIdleView, 'netDeposited' 
   const prices = await readPrices(db, first < BACKFILL_FROM ? first : BACKFILL_FROM)
   const out: BenchmarkView[] = []
   for (const asset of BENCHMARKS) {
-    if (asset === 'mix' && !(MIX_LISTED && mixDiffers(flows))) continue
+    if (asset === 'mix') {
+      if (!mix) continue
+      const r = await loadMix(db, mix.userId, recorded, values, prices)
+      if ('series' in r) out.push({ asset, series: r.series })
+      else mix.note.mixUnavailable = r.unavailable
+      continue
+    }
     const series = benchmarkSeries(asset, flows, values, prices)
     if (series && series.length === values.length) out.push({ asset, series })
   }
