@@ -7,6 +7,7 @@ import { apiError } from '../errors.ts'
 import { SIGNIN_LIMITS, allow, ipKey } from './rate-limit.ts'
 import { readBody } from './owner-assertion.ts'
 import { accountOfUser } from '../accounts/store.ts'
+import { envOfHostname } from '../accounts/env-of-host.ts'
 import { sha256 } from './webauthn.ts'
 
 // otto/mamoru#485: /ops opens an account's Home and Portfolio read-only, as its owner sees them. /ops (behind its own
@@ -71,6 +72,11 @@ export const VIEW_READS = new Set(['/api/config', '/api/session', '/api/pools', 
 export const ACCOUNT_READS = new Set(['dashboard', 'funding', 'other-chains', 'yield', 'value-series', 'vs-idle', 'ops', 'bridge-out', 'ethereum-sibling'])
 const ACCOUNT_PATH = /^\/api\/accounts\/([^/]+)\/([a-z-]+)$/
 
+/** Whether the view may send this request: the guard asks first, the session again before it answers as the owner. */
+export function viewAllowsRequest(c: Context, view: Pick<OpsView, 'accountKey'>): boolean {
+  return viewAllows(c.req.method, c.req.path, new URL(c.req.url).searchParams, view)
+}
+
 /** Whether a view of `view.accountKey` may send this request. */
 export function viewAllows(method: string, path: string, query: URLSearchParams, view: Pick<OpsView, 'accountKey'>): boolean {
   if (VIEW_ROUTES.has(path)) return method === 'POST'
@@ -96,12 +102,13 @@ export function viewAllows(method: string, path: string, query: URLSearchParams,
 export const readOnlyGuard: MiddlewareHandler<AppEnv> = async (c, next) => {
   const view = await opsViewOf(c, c.var.settings.sessionSecret, c.var.now())
   if (!view) return next()
-  c.set('opsView', true)
-  if (viewAllows(c.req.method, c.req.path, new URL(c.req.url).searchParams, view)) return next()
+  // Parsed once, here: the session (device-session.ts) reads this, so both always agree on whether a view is open.
+  c.set('opsView', view)
+  if (viewAllowsRequest(c, view)) return next()
   return apiError(c, 403, 'This is a read-only view from /ops. Nothing can be changed from it.', 'OPS_VIEW_READ_ONLY')
 }
 
-type ViewRow = { token_hash: string; account_key: string; viewer: string; created_at: number; expires_at: number; opened_at: number | null }
+type ViewRow = { token_hash: string; account_key: string; viewer: string; env: string; created_at: number; expires_at: number; opened_at: number | null }
 
 const linkInvalid = (c: Context, why: string) => {
   console.log(`ops view refused: ${why}`)
@@ -134,8 +141,11 @@ opsViewRoutes.post('/', async (c) => {
   if (!row) return linkInvalid(c, 'link unknown')
   if (row.opened_at !== null) return linkInvalid(c, 'link used')
   if (row.expires_at <= unix(now) || row.expires_at - row.created_at > LINK_MAX_TTL_SECONDS || row.created_at > unix(now)) return linkInvalid(c, 'link expired')
-  const linked = await db.prepare('SELECT user_id FROM accounts WHERE account_key = ?').bind(row.account_key).first<{ user_id: string }>()
-  if (!linked || !USER_ID.test(linked.user_id)) return linkInvalid(c, 'link account')
+  // prod and beta share D1: a link opens only on the app it was made for, for an account of that app.
+  const here = envOfHostname(new URL(c.req.url).hostname)
+  if (!here || row.env !== here) return linkInvalid(c, 'link env')
+  const linked = await db.prepare('SELECT user_id, env FROM accounts WHERE account_key = ?').bind(row.account_key).first<{ user_id: string; env: string | null }>()
+  if (!linked || !USER_ID.test(linked.user_id) || (linked.env ?? 'prod') !== here) return linkInvalid(c, 'link account')
   // The view opens on the account the owner's Home opens on (their Base account); a link made from one of the owner's
   // other sleeves opens the same screens. Only that account is readable from the view.
   const home = await accountOfUser(db, linked.user_id)
