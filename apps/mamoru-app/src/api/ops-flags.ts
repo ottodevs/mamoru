@@ -85,11 +85,15 @@ export async function secondMethodRequired(db: Db, env: 'prod' | 'beta'): Promis
 
 /**
  * otto/mamoru#531: whether the sign-in screens of this environment tell production from beta. Scoped by environment like
- * second_method_required. A failed read answers false: the hint is a nicety, never a reason for /api/config to fail.
+ * second_method_required. A failed or slow read answers false: the hint is a nicety, never a reason for /api/config to fail.
  */
-export async function signinEnvHint(db: Db, env: 'prod' | 'beta'): Promise<boolean> {
+export async function signinEnvHint(db: Db, env: 'prod' | 'beta', timeoutMs = 1500): Promise<boolean> {
   try {
-    const state = await readOpsFlagState(db)
+    // A slow D1 must not hold up /api/config (the SPA boots on it): past the timeout the hint is off.
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const late = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), timeoutMs)))
+    const state = await Promise.race([readOpsFlagState(db), late]).finally(() => clearTimeout(timer))
+    if (!state) return false
     if (state.flags.signin_env_hint) return true
     return state.scopedFlags.signin_env_hint?.includes(env) ?? false
   } catch (e) {

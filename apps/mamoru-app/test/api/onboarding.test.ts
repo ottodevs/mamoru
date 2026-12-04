@@ -9,6 +9,8 @@ import { isP256Point } from '../../src/api/onboarding/passkey.ts'
 import { harness, possessionProof, register, registrationProof, PASSKEY_A, PASSKEY_B, sessionCookie, type RegistrationShape } from './helpers.ts'
 import { ONBOARDING_PER_IP } from '../../src/api/auth/rate-limit.ts'
 import { coseKeyMap } from '../../src/api/auth/registration.ts'
+import { signinEnvHint } from '../../src/api/ops-flags.ts'
+import type { Db } from '../../src/api/env.ts'
 
 async function onboard(h: ReturnType<typeof harness>, passkey = PASSKEY_A) {
   const res = await register(h, passkey)
@@ -80,6 +82,13 @@ describe('config: signin_env_hint (otto/mamoru#531)', () => {
     const res = await h.app.request('https://app.mamoru.lol/api/config', {}, h.env)
     expect(res.status).toBe(200)
     expect(((await res.json()) as AppConfig).envHint).toBeUndefined()
+  })
+
+  test('a D1 that throws or hangs answers off', async () => {
+    const throwing = { prepare: () => { throw new Error('D1_ERROR: network lost') } } as unknown as Db
+    expect(await signinEnvHint(throwing, 'prod')).toBe(false)
+    const hanging = { prepare: () => ({ all: () => new Promise(() => {}) }) } as unknown as Db
+    expect(await signinEnvHint(hanging, 'prod', 20)).toBe(false)
   })
 })
 

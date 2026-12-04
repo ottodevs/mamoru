@@ -68,7 +68,9 @@ export function TopNav({ live, dots }: { live?: ReactNode; dots?: TabDots }) {
           {live}
           {envHint && address ? (
             <span className="nav-account" data-testid="nav-account" data-env={envHint}>
-              <span>{shortAddress(address)}</span> · <span>{navCopy.env[envHint]}</span>
+              <span>{shortAddress(address)}</span>
+              <span className="nav-sep"> · </span>
+              <span className="nav-env">{navCopy.env[envHint]}</span>
             </span>
           ) : null}
           {session.data?.accountKey ? <LogOut /> : null}

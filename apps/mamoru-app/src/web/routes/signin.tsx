@@ -1,3 +1,4 @@
+import type { AppConfig } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useApi } from '../api/client.ts'
@@ -86,7 +87,7 @@ export function SignIn({ onDone, onCreate }: { onDone: () => void; onCreate: () 
     try {
       // The challenge is fetched ahead, so the prompt opens inside the tap. A stale one is replaced first.
       const challenge = challengeUsable(ready.data) ? ready.data : await api.signInChallenge()
-      const session = await signInWithPasskey(api, challenge, only, envHint === 'beta')
+      const session = await signInWithPasskey(api, challenge, only, () => qc.getQueryData<AppConfig>(queryKeys.config)?.envHint === 'beta')
       qc.setQueryData(queryKeys.session, session)
       // otto/mamoru#473: the sign-in answer is minimal; the full session view says whether the kit is saved.
       void qc.invalidateQueries({ queryKey: queryKeys.session })
