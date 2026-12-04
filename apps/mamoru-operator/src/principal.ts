@@ -58,25 +58,31 @@ export function principalFromLogs(logs: readonly Log[], safe: Address, registry:
 const erc20Abi = parseAbi(['event Transfer(address indexed from, address indexed to, uint256 value)'])
 /** Safe 1.4.1: the end of one of its executions (by an owner, or by a module). */
 export const SAFE_EXECUTED = [keccak256(toHex('ExecutionSuccess(bytes32,uint256)')), keccak256(toHex('ExecutionFromModuleSuccess(address)'))] as Hex[]
-const SAFE_FAILED = [keccak256(toHex('ExecutionFailure(bytes32,uint256)')), keccak256(toHex('ExecutionFromModuleFailure(address)'))] as Hex[]
 /** EntryPoint v0.7: a UserOperation's end, and the start of a bundle's executions. */
 export const USER_OP_EVENT = keccak256(toHex('UserOperationEvent(bytes32,address,address,uint256,bool,uint256,uint256)'))
 const BEFORE_EXECUTION = keccak256(toHex('BeforeExecution()'))
 
 /**
- * What one mint to the Safe is (security reviews of #538): `null`, not the Safe's (someone else sent it: an airdrop);
- * `''`, sent by the Safe but not verifiable (paid otherwise than exactly to its pool, or a pool the registry does not
- * know): the scan keeps it and the account is not complete (fail closed); a pool name, the Safe's own, verified.
- *
- * Sent by the Safe: the next execution boundary after the mint's IncreaseLiquidity (a UserOperationEvent, a Safe's
- * ExecutionSuccess/Failure/FromModule*, from any address) is the Safe's own successful one: its UserOperationEvent with
- * success, or its own ExecutionSuccess / ExecutionFromModuleSuccess. The execution started after the boundary before it
- * (for a bundle's first UserOperation, the EntryPoint's BeforeExecution).
- * Paid: inside that execution, the ERC-20 Transfers from the Safe to the minted pool after the previous pool Mint of the
- * position manager and before this one (Uniswap v3 pulls the payment in the mint callback, before the pool's Mint event),
- * each Transfer so counted for one mint only, equal to the IncreaseLiquidity amounts, not both zero.
+ * How a transaction is anchored to the Safe (security reviews of #538), decided from the transaction itself (its sender
+ * and recipient, principal-scan.ts) before any of its logs is trusted:
+ * - 'userops': sent by Mamoru's own relayer/bundler to the EntryPoint: the Safe's part is its UserOperation, bounded by
+ *   the EntryPoint's own events (the previous UserOperationEvent or BeforeExecution, and its own UserOperationEvent);
+ * - 'whole': sent by Mamoru's own relayer to anything else, or to the Safe by one of its owners: the transaction is the
+ *   Safe's own, and the mint must precede the Safe's own ExecutionSuccess / ExecutionFromModuleSuccess.
+ * A transaction with no anchor is an outsider's: none of its mints is the Safe's (and none can hold completeness back).
  */
-export function ownMint(logs: readonly Log[], safe: Address, registry: Registry, tokenId: string): string | null {
+export type MintAnchor = 'userops' | 'whole'
+
+/**
+ * What one mint to the Safe in an anchored transaction is: `null`, not the Safe's (outside its execution); `''`, inside
+ * the Safe's execution but not verifiable (paid otherwise than exactly to its pool, or a pool the registry does not know):
+ * kept, the account not complete (fail closed); a pool name, the Safe's own, verified. Only events emitted by the
+ * EntryPoint or by the Safe itself count as boundaries (anyone can emit look-alikes elsewhere). Paid: inside that
+ * execution, the ERC-20 Transfers from the Safe to the minted pool after the pool's previous event (a Swap, a Mint, any)
+ * and before this Mint (Uniswap v3 pulls the payment in the mint callback, before the pool's Mint event), each counted for
+ * one mint only, equal to the IncreaseLiquidity amounts, not both zero.
+ */
+export function ownMint(logs: readonly Log[], safe: Address, registry: Registry, tokenId: string, anchor: MintAnchor): string | null {
   const npm = address('NonfungiblePositionManager', registry)
   const entryPoint = address('EntryPointV07', registry)
   const sorted = [...logs].filter((l) => l.logIndex !== null).sort((a, b) => a.logIndex! - b.logIndex!)
@@ -85,16 +91,24 @@ export function ownMint(logs: readonly Log[], safe: Address, registry: Registry,
   const inc = npmLogs.find((e) => e.eventName === 'IncreaseLiquidity' && (e.args as { tokenId: bigint }).tokenId.toString() === tokenId)
   if (!transfer || !inc) return null
   const topic = (l: Log) => (l.topics[0] ?? '').toLowerCase()
-  const isBoundary = (l: Log) => (isAddressEqual(l.address, entryPoint) && (topic(l) === USER_OP_EVENT || topic(l) === BEFORE_EXECUTION)) || [...SAFE_EXECUTED, ...SAFE_FAILED].includes(topic(l) as Hex)
-  const next = sorted.find((l) => l.logIndex! > inc.logIndex && isBoundary(l))
-  if (!next || topic(next) === BEFORE_EXECUTION) return null
-  let sent = false
-  if (isAddressEqual(next.address, entryPoint) && topic(next) === USER_OP_EVENT) {
+  const fromEntryPoint = (l: Log) => isAddressEqual(l.address, entryPoint) && (topic(l) === USER_OP_EVENT || topic(l) === BEFORE_EXECUTION)
+  let start = -1
+  if (anchor === 'userops') {
+    // The UserOperation that holds the mint: the EntryPoint's next UserOperationEvent, for the Safe, successful; it began
+    // after the EntryPoint's previous event (the previous UserOperationEvent, or BeforeExecution for the first).
+    const next = sorted.find((l) => l.logIndex! > inc.logIndex && fromEntryPoint(l))
+    if (!next || topic(next) !== USER_OP_EVENT) return null
     const ev = parseEventLogs({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', logs: [next] })[0]
-    sent = !!ev && isAddressEqual(ev.args.sender, safe) && ev.args.success
-  } else sent = isAddressEqual(next.address, safe) && SAFE_EXECUTED.includes(topic(next) as Hex)
-  if (!sent) return null
-  const start = [...sorted].reverse().find((l) => l.logIndex! < inc.logIndex && isBoundary(l))?.logIndex ?? -1
+    if (!ev || !isAddressEqual(ev.args.sender, safe) || !ev.args.success) return null
+    const before = [...sorted].reverse().find((l) => l.logIndex! < inc.logIndex && fromEntryPoint(l))
+    if (!before) return null // no positive start marker: not inside a UserOperation the EntryPoint ran
+    start = before.logIndex!
+    // The Safe's own execution ends after the mint and before the UserOperationEvent (a paymaster's postOp runs after it).
+    if (!sorted.some((l) => l.logIndex! > inc.logIndex && l.logIndex! < next.logIndex! && isAddressEqual(l.address, safe) && SAFE_EXECUTED.includes(topic(l) as Hex))) return null
+  } else {
+    // The Safe's own transaction: its own successful execution event after the mint.
+    if (!sorted.some((l) => l.logIndex! > inc.logIndex && isAddressEqual(l.address, safe) && SAFE_EXECUTED.includes(topic(l) as Hex))) return null
+  }
   if (transfer.logIndex <= start) return null
   // From here the Safe sent it: anything that does not check out is '' (kept, not complete), never dropped.
   const move = principalFromLogs(sorted, safe, registry, new Set([tokenId])).find((m) => m.tokenId === tokenId && m.dir === 'in' && m.mint)
@@ -106,7 +120,10 @@ export function ownMint(logs: readonly Log[], safe: Address, registry: Registry,
   const poolMints = parseEventLogs({ abi: poolAbi, logs: sorted.filter((l) => l.logIndex! > start && l.logIndex! < inc.logIndex && !isAddressEqual(l.address, npm)) as Log[] }).filter((e) => e.eventName === 'Mint' && isAddressEqual(e.args.owner, npm))
   const own = poolMints.at(-1)
   if (!own || !isAddressEqual(own.address, pool.address as Address)) return ''
-  const lo = Math.max(start, poolMints.at(-2)?.logIndex ?? -1)
+  // The mint's own pull: after the pool's previous event of any kind (review r3 of #538: a swap on the same pool in the
+  // same execution, the engine's swap-then-mint, pulled its input before its Swap event) and before this Mint.
+  const lastPoolEvent = [...sorted].reverse().find((l) => l.logIndex! < own.logIndex && isAddressEqual(l.address, pool.address as Address))?.logIndex ?? -1
+  const lo = Math.max(start, poolMints.at(-2)?.logIndex ?? -1, lastPoolEvent)
   const paid = (token: string) => {
     let n = 0n
     for (const e of parseEventLogs({ abi: erc20Abi, logs: sorted.filter((l) => isAddressEqual(l.address, token as Address) && l.logIndex! > lo && l.logIndex! < own.logIndex) as Log[] }))
