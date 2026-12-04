@@ -2,6 +2,7 @@ import type { Context } from 'hono'
 import { getSignedCookie, setSignedCookie } from 'hono/cookie'
 import type { Db } from '../env.ts'
 import type { ProductAuthPort, ProductSession } from './port.ts'
+import { opsViewOf } from './ops-view.ts'
 
 // Sprint candidate for ProductAuthPort: an anonymous device session, HMAC-SHA256 signed cookie.
 // Open line 1 (Better Auth) stays open. A lost cookie is recovered by signing in with the owner passkey (auth/routes.ts).
@@ -24,6 +25,12 @@ export class DeviceSessionAuth implements ProductAuthPort {
   ) {}
 
   async current(c: Context): Promise<ProductSession | null> {
+    // otto/mamoru#485: a read-only /ops view, while open, comes before any session this browser has; never renewed.
+    const view = await opsViewOf(c, this.secret, this.now())
+    if (view) {
+      const owner = await this.db.prepare('SELECT user_id FROM users WHERE user_id = ?').bind(view.userId).first<{ user_id: string }>()
+      if (owner) return { userId: owner.user_id, readOnly: true }
+    }
     const raw = await getSignedCookie(c, this.secret, SESSION_COOKIE, COOKIE_PREFIX)
     if (!raw) return null
     const [userId, issued] = raw.split(':')

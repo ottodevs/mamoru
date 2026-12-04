@@ -7,6 +7,7 @@ import { apiError } from './errors.ts'
 import { DeviceSessionAuth } from './auth/device-session.ts'
 import { signIn } from './auth/routes.ts'
 import { supportSignIn } from './auth/support-link.ts'
+import { opsViewRoutes, readOnlyGuard } from './auth/ops-view.ts'
 import { sameOrigin } from './middleware/origin.ts'
 import { accountReadLimit } from './middleware/read-limit.ts'
 import { onboarding } from './onboarding/routes.ts'
@@ -79,10 +80,13 @@ export function createApp(options: AppOptions = {}) {
       // otto/mamoru#504: sliding session, on the final response so a hand-built Response carries it too.
       await c.var.auth.commit(c)
     } finally {
-      if (c.var.accountKey) recordActivity(c, c.var.accountKey)
+      // otto/mamoru#485: an /ops view is not the owner using the app.
+      if (c.var.accountKey && !c.var.opsView) recordActivity(c, c.var.accountKey)
     }
   })
   app.use('/api/*', sameOrigin)
+  // otto/mamoru#485: while an /ops view is open, nothing but reads.
+  app.use('/api/*', readOnlyGuard)
   app.use('/api/accounts/:accountKey/*', accountReadLimit)
 
   app.get('/api/config', async (c) => {
@@ -113,6 +117,8 @@ export function createApp(options: AppOptions = {}) {
   app.route('/api/auth', signIn)
   // otto/mamoru#488: one-time support link that asks for the account's stored credential id.
   app.route('/api/auth/support', supportSignIn)
+  // otto/mamoru#485: the read-only /ops view link.
+  app.route('/api/auth/ops-view', opsViewRoutes)
   app.route('/api/onboarding', onboarding)
   // otto/mamoru#238: the chain read the funding route answers with when the operator cannot (same fetch as other-chains).
   const chainFetch: ChainFetch = options.chainFetch ?? ((input, init) => fetch(input, init))
