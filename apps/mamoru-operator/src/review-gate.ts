@@ -167,7 +167,7 @@ export class ReviewGate {
       const t = ticks.get(p.address)
       if (t === null || t === undefined) return { full: true, reason: 'light-failed' }
       const width = Math.min(band, REVIEW_BAND_SPACINGS * Math.max(1, p.tickSpacing))
-      if (!Number.isFinite(width) || !Number.isFinite(p.tick)) return { full: true, reason: 'light-failed' }
+      if (!Number.isFinite(width) || !Number.isFinite(p.tick) || !Number.isFinite(t)) return { full: true, reason: 'light-failed' }
       if (Math.abs(t - p.tick) > width) return { full: true, reason: 'out-of-band' }
     }
     for (const r of v.ranges) {
