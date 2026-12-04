@@ -153,7 +153,11 @@ export class GuardianRelay {
   }
 
   /** Sends the held transaction of `action` with the passkey's signature over its hash. */
-  async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature): Promise<GuardianDone> {
+  /**
+   * `onSend` runs right before the transaction is broadcast, with the guardian and the Safe nonce it spends: from that
+   * moment the setup may land whatever the send answers, so the caller records it (fail closed) before it can.
+   */
+  async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint }) => void): Promise<GuardianDone> {
     const p = body && typeof body.prepareId === 'string' ? this.prepared.get(body.prepareId) : undefined
     if (!p || p.accountKey !== account.accountKey || p.action !== action || !isAddressEqual(p.safe, account.safe)) refuse(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
     const held = p!
@@ -178,6 +182,7 @@ export class GuardianRelay {
     const exec = execTransactionData(held.tx, signature!)
     await this.simulate(account.safe, exec)
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
+    onSend?.({ guardian: held.guardian, nonce: held.tx.nonce })
     try {
       sent = await this.deps.send({ to: account.safe, data: exec })
     } catch (e) {

@@ -240,8 +240,8 @@ const ctx: AccountContext = {
   passkey: { credentialId: 'unit', x: toHex(passkey.x, { size: 32 }), y: toHex(passkey.y, { size: 32 }) },
 }
 
-function operator() {
-  const w = world()
+function operator(o: Parameters<typeof world>[0] = {}) {
+  const w = world(o)
   const deps = (w.relay as unknown as { deps: { client: PublicClient; send: Relayer['send'] } }).deps
   // The operator's relayer runs on the same fake chain.
   const relayer = { address: RELAYER, send: (tx: { to: Address; data: Hex }) => deps.send(tx) } as unknown as Relayer
@@ -311,6 +311,51 @@ describe('guardian gate and what it blocks after (#512)', () => {
     await op.guardianStatus(ctx)
     expect(acc.guardian?.address).toBe(fileKey.address)
     expect(op.guardianBlocksRemote(ctx.accountKey)).not.toBeNull()
+  })
+
+  test('a send that fails without landing leaves a pending record (fail closed); a status read clears it once the nonce moved on', async () => {
+    const { op, acc, w } = operator({ sendFails: 'before' })
+    const p = await op.prepareGuardian(ctx, await gateBody())
+    const code = await op.submitGuardian(ctx, assertion(passkey, p.safeTxHash, p.prepareId)).then(() => 'OK', (e: HttpError) => e.code)
+    expect(code).toBe('GUARDIAN_SEND_FAILED')
+    expect(acc.guardian).toMatchObject({ address: fileKey.address, pending: { nonce: '3' } })
+    expect(op.guardianBlocksRemote(ctx.accountKey)).not.toBeNull()
+    // Still nonce 3, no guardian: it could still land, the record stays.
+    await op.guardianStatus(ctx)
+    expect(acc.guardian?.pending).toBeDefined()
+    // The Safe spent nonce 3 on something else: it can never land.
+    w.chain.nonce = 4n
+    await op.guardianStatus(ctx)
+    expect(acc.guardian).toBeUndefined()
+    expect(op.guardianBlocksRemote(ctx.accountKey)).toBeNull()
+  })
+
+  test('a pending record that landed late is confirmed by the status read', async () => {
+    const { op, acc, w } = operator({ sendFails: 'before' })
+    const p = await op.prepareGuardian(ctx, await gateBody())
+    await op.submitGuardian(ctx, assertion(passkey, p.safeTxHash, p.prepareId)).catch(() => null)
+    Object.assign(w.chain, { enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [fileKey.address], threshold: 1n, nonce: 4n })
+    await op.guardianStatus(ctx)
+    expect(acc.guardian).toMatchObject({ address: fileKey.address })
+    expect(acc.guardian?.pending).toBeUndefined()
+  })
+
+  test('a guardian found on chain on an account that already runs a Safe elsewhere is not recorded: those Safes keep running', async () => {
+    const { op, acc, w } = operator()
+    acc.remote = { chainId: 143, address: getAddress(`0x${'4e'.repeat(20)}`) as Hex, spec: { chainId: 143, policyId: 'x', sessionKey: zeroAddress, validAfter: 0, validUntil: 1, capUsdc: '0' }, permissionIds: [] }
+    Object.assign(w.chain, { enabled: true, modules: [RECOVERY_MODULE, SAFE7579], guardians: [fileKey.address], threshold: 1n })
+    await op.guardianStatus(ctx)
+    expect(acc.guardian).toBeUndefined()
+    expect(op.guardianBlocksRemote(ctx.accountKey)).toBeNull()
+  })
+
+  test('a guardian set at creation does not block the Ethereum sibling (its setup carries it); a relayed one does', async () => {
+    const { op, acc } = operator()
+    ;(op as unknown as { oneAuthOnly: () => boolean }).oneAuthOnly = () => true
+    acc.ctx = { ...ctx, guardian: fileKey.address }
+    expect(op.siblingInScope(ctx)).toBe(true)
+    acc.guardian = { address: fileKey.address, at: '' }
+    expect(op.siblingInScope(ctx)).toBe(false)
   })
 
   test('the cancel has no gate: an account with a remote still cancels', async () => {

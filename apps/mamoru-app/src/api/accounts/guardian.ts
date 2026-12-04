@@ -81,6 +81,22 @@ export function guardianRoutes(operatorFetch: OperatorFetch) {
     return row
   }
 
+  /**
+   * The cancel and the status: the owner's Base account and nothing else. Never refused for what else the account holds:
+   * a recovery that waits must always be visible and cancellable.
+   */
+  const ownBaseRow = async (c: Context<AppEnv>): Promise<AccountRow | Response> => {
+    const session = await c.var.auth.current(c)
+    if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
+    const accountKey = c.req.param('accountKey') ?? ''
+    if (!SLEEVE_KEY.test(accountKey)) return accountNotFound(c)
+    const row = await ownedSleeve(c, session.userId, accountKey)
+    if (!row) return accountNotFound(c)
+    c.set('accountKey', row.account_key)
+    if (row.chain_id !== BASE) return apiError(c, 409, 'Your recovery file is on your account on Base.', 'GUARDIAN_NOT_OFFERED')
+    return row
+  }
+
   const readJson = async (c: Context<AppEnv>): Promise<Record<string, unknown> | Response> => {
     const declared = Number(c.req.header('content-length') ?? '0')
     if (declared > MAX_BODY_BYTES) return apiError(c, 413, 'Request body too large.', 'BODY_TOO_LARGE')
@@ -95,10 +111,11 @@ export function guardianRoutes(operatorFetch: OperatorFetch) {
   }
 
   /** A signed request of `/api/accounts/<key>/<what>` at the operator of the row's chain. */
-  const operatorCall = async (c: Context<AppEnv>, row: AccountRow, method: 'GET' | 'POST', what: string, body = ''): Promise<{ status: number; text: string; type: string } | Response> => {
+  const operatorCall = async (c: Context<AppEnv>, row: AccountRow, method: 'GET' | 'POST', what: string, body = '', always = false): Promise<{ status: number; text: string; type: string } | Response> => {
     const env = c.env
     const operatorUrl = operatorUrlFor(env, row.chain_id)
-    if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+    // The cancel and the status do not wait for live funds: an owner can always see and stop a recovery.
+    if ((!always && !liveFunds(env)) || !env.OPERATOR_SECRET || !operatorUrl) return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
     const path = `/api/accounts/${row.account_key}/${what}`
     const header = base64url(JSON.stringify(accountContext(row)))
     const ts = Math.floor(Date.now() / 1000).toString()
@@ -137,9 +154,9 @@ export function guardianRoutes(operatorFetch: OperatorFetch) {
   }
 
   routes.get('/:accountKey/guardian', async (c) => {
-    const row = await homeRow(c)
+    const row = await ownBaseRow(c)
     if (row instanceof Response) return row
-    const r = await operatorCall(c, row, 'GET', 'guardian')
+    const r = await operatorCall(c, row, 'GET', 'guardian', '', true)
     return r instanceof Response ? r : pass(r)
   })
 
@@ -204,18 +221,18 @@ export function guardianRoutes(operatorFetch: OperatorFetch) {
   })
 
   routes.post('/:accountKey/guardian/cancel/prepare', async (c) => {
-    const row = await homeRow(c)
+    const row = await ownBaseRow(c)
     if (row instanceof Response) return row
-    const r = await operatorCall(c, row, 'POST', 'guardian/cancel/prepare', '{}')
+    const r = await operatorCall(c, row, 'POST', 'guardian/cancel/prepare', '{}', true)
     return r instanceof Response ? r : checked(c, row, 'cancel', null, r)
   })
 
   routes.post('/:accountKey/guardian/cancel', async (c) => {
-    const row = await homeRow(c)
+    const row = await ownBaseRow(c)
     if (row instanceof Response) return row
     const body = await readJson(c)
     if (body instanceof Response) return body
-    const r = await operatorCall(c, row, 'POST', 'guardian/cancel', JSON.stringify(body))
+    const r = await operatorCall(c, row, 'POST', 'guardian/cancel', JSON.stringify(body), true)
     return r instanceof Response ? r : pass(r)
   })
 

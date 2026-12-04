@@ -29,5 +29,8 @@ describe('guardian prepare, checked in the browser', () => {
     expect(() => checkPrepared(as('setup', guardianSetupTx(SAFE, FILE, 2n, { registry: baseRegistry })), getAddress(`0x${'34'.repeat(20)}`), FILE)).toThrow()
     expect(() => checkPrepared({ ...as('cancel', cancelRecoveryTx(2n, baseRegistry)), safeTxHash: `0x${'00'.repeat(32)}` }, SAFE)).toThrow()
     expect(() => checkPrepared({ ...as('cancel', cancelRecoveryTx(2n, baseRegistry)), action: 'setup' }, SAFE, FILE)).toThrow()
+    // The same Safe address on another chain: refused.
+    const tx = cancelRecoveryTx(2n, baseRegistry)
+    expect(() => checkPrepared({ ...as('cancel', tx), chainId: 143, safeTxHash: safeTxHashOf(SAFE, 143, tx) }, SAFE)).toThrow()
   })
 })
