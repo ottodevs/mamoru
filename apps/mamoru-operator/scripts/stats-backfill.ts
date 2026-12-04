@@ -2,6 +2,7 @@
 // coordinator applies after the migrations (INSERT OR IGNORE: rows the live cron already wrote are never touched).
 //
 //   bun apps/mamoru-operator/scripts/stats-backfill.ts --out backfill.sql [--monad-from 2026-11-01] [--vault-from 2026-10-18]
+//   bun apps/mamoru-operator/scripts/stats-backfill.ts --out base-day.sql --base-day 2026-10-25
 //
 // It reads every account's Safe at each UTC day's close block (archive reads, the operator's own snapshot reader, the
 // same method as scripts/stats-figures.ts) and produces:
@@ -9,6 +10,9 @@
 //   accrued fees) and its open (the previous close); collected fees and gas come from D1's receipts at apply time.
 // - stats_vault_daily rows for every chain from --vault-from to yesterday: shares held at the close × the share-price
 //   change over the day, the vault yield the income ledger did not exist yet to record.
+// - with --base-day D (otto/mamoru#505), only account_daily rows for chain 8453 on day D, a day the live cron missed:
+//   one row per Base Safe the cron wrote on D-1 or D+1 (same account_key and env), open = the close of D-1, close =
+//   the close of D. Nothing else, and no Monad RPC needed.
 // Today is left to the live cron. RPCs: BASE_RPC_URL and MAMORU_MONAD_RPC_URL from the environment (never printed).
 
 import { spawnSync } from 'node:child_process'
@@ -29,7 +33,13 @@ const OUT = arg('--out')
 if (!OUT) throw new Error('--out <file.sql> is required')
 const MONAD_FROM = arg('--monad-from') ?? '2026-11-01'
 const VAULT_FROM = arg('--vault-from') ?? '2026-10-18'
+const BASE_DAY = arg('--base-day')
 const DAY = 86_400
+const isoDay = (t: number) => new Date(t * 1000).toISOString().slice(0, 10)
+const today0 = Math.floor(Date.now() / 1000 / DAY) * DAY
+if (BASE_DAY !== undefined && (!/^\d{4}-\d{2}-\d{2}$/.test(BASE_DAY) || isoDay(Date.parse(`${BASE_DAY}T00:00:00Z`) / 1000) !== BASE_DAY || BASE_DAY >= isoDay(today0))) {
+  throw new Error('--base-day takes a past UTC day, YYYY-MM-DD')
+}
 
 // ---- D1, read-only ----
 const appDir = join(import.meta.dir, '../../mamoru-app')
@@ -39,7 +49,15 @@ function d1<T>(sql: string): T[] {
   return JSON.parse(r.stdout)[0].results as T[]
 }
 type AccountRow = { account_key: string; chain_id: number; address: string; env: string }
-const accounts = d1<AccountRow>(`SELECT account_key, chain_id, address, env FROM accounts WHERE env IN ('prod','beta') AND COALESCE(is_test,0) = 0 AND address IS NOT NULL`)
+const shiftDay = (d: string, n: number) => isoDay(Date.parse(`${d}T00:00:00Z`) / 1000 + n * DAY)
+// --base-day: the Safes the live cron was writing around the gap (it writes every env), D+1's env when both days have one.
+const accounts = BASE_DAY
+  ? d1<AccountRow>(
+      `SELECT account_key, chain_id, address, env FROM account_daily d WHERE chain_id = ${baseRegistry.chainId} AND day = '${shiftDay(BASE_DAY, 1)}'` +
+        ` UNION ALL SELECT account_key, chain_id, address, env FROM account_daily d WHERE chain_id = ${baseRegistry.chainId} AND day = '${shiftDay(BASE_DAY, -1)}'` +
+        ` AND NOT EXISTS (SELECT 1 FROM account_daily n WHERE n.chain_id = d.chain_id AND n.address = d.address AND n.day = '${shiftDay(BASE_DAY, 1)}')`,
+    )
+  : d1<AccountRow>(`SELECT account_key, chain_id, address, env FROM accounts WHERE env IN ('prod','beta') AND COALESCE(is_test,0) = 0 AND address IS NOT NULL`)
 
 // ---- chains ----
 type Chain = { name: string; id: number; registry: Registry; client: PublicClient; mc3: Address; rows: AccountRow[] }
@@ -49,7 +67,9 @@ function chainOf(name: string, registry: Registry, url: string | undefined): Cha
   if (!mc3) throw new Error(`no Multicall3 for ${name}`)
   return { name, id: registry.chainId, registry, client: createPublicClient({ transport: http(url, { batch: true, timeout: 60_000, retryCount: 6, retryDelay: 800 }) }), mc3, rows: accounts.filter((a) => a.chain_id === registry.chainId) }
 }
-const chains = [chainOf('Base', baseRegistry, process.env.BASE_RPC_URL), chainOf('Monad', monadRegistry, process.env.MAMORU_MONAD_RPC_URL)]
+const chains = BASE_DAY
+  ? [chainOf('Base', baseRegistry, process.env.BASE_RPC_URL)]
+  : [chainOf('Base', baseRegistry, process.env.BASE_RPC_URL), chainOf('Monad', monadRegistry, process.env.MAMORU_MONAD_RPC_URL)]
 
 /** The last block with timestamp <= t (interpolation, then bisection). */
 async function blockAt(c: Chain, t: number): Promise<bigint> {
@@ -95,28 +115,29 @@ async function readAt(c: Chain, block: bigint): Promise<{ snap: Snapshot; pps: R
   return { snap, pps }
 }
 
-const isoDay = (t: number) => new Date(t * 1000).toISOString().slice(0, 10)
 const sqlStr = (s: string) => `'${s.replace(/'/g, "''")}'`
-const today0 = Math.floor(Date.now() / 1000 / DAY) * DAY
 const lines: string[] = [
-  `-- Stats backfill (spec 013 A1), generated ${new Date().toISOString()} by apps/mamoru-operator/scripts/stats-backfill.ts.`,
+  `-- Stats backfill (spec 013 A1${BASE_DAY ? `, Base day ${BASE_DAY}: otto/mamoru#505` : ''}), generated ${new Date().toISOString()} by apps/mamoru-operator/scripts/stats-backfill.ts.`,
   '-- Apply after the migrations 0027_stats_vault_daily.sql and the A1 ones. Idempotent: INSERT OR IGNORE only.',
 ]
 const counts = { daily: 0, vault: 0, failedDays: 0 }
 
 for (const c of chains) {
   if (!c.rows.length) continue
-  const from = c.id === monadRegistry.chainId ? MONAD_FROM : VAULT_FROM
+  const from = BASE_DAY ?? (c.id === monadRegistry.chainId ? MONAD_FROM : VAULT_FROM)
   const fromT = Math.floor(Date.parse(`${from}T00:00:00Z`) / 1000)
+  const lastT = BASE_DAY ? fromT + DAY : today0
   let prev: { snap: Snapshot; pps: Record<string, number>; block: bigint } | null = null
   // Close of day d = the start of d + 1. The first read is the open of the first day.
-  for (let t = fromT; t <= today0; t += DAY) {
+  for (let t = fromT; t <= lastT; t += DAY) {
     let cur: { snap: Snapshot; pps: Record<string, number>; block: bigint } | null = null
     try {
       const block = await blockAt(c, t)
       cur = { ...(await readAt(c, block)), block }
     } catch (e) {
       console.error(`${c.name} ${isoDay(t)}: read failed: ${(e as Error).message.slice(0, 160)}`)
+      // --base-day reads two blocks only: either one missing leaves nothing to write, and that is a failure.
+      if (BASE_DAY) counts.failedDays++
     }
     if (prev && cur) {
       const d = isoDay(t - DAY)
@@ -125,7 +146,7 @@ for (const c of chains) {
         const row = c.rows.find((a) => a.address.toLowerCase() === s.safe.toLowerCase())!
         const open = before.get(s.safe.toLowerCase())
         // Every sleeve gets a row, funded or not: Stats needs Monad known on every day from its first account on.
-        if (c.id === monadRegistry.chainId && d >= MONAD_FROM) {
+        if (BASE_DAY ? d === BASE_DAY : c.id === monadRegistry.chainId && d >= MONAD_FROM) {
           const addr = s.safe.toLowerCase()
           lines.push(
             `INSERT OR IGNORE INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc, collected_usdc, gas_paid_wei) VALUES (` +
@@ -140,7 +161,7 @@ for (const c of chains) {
           const p0 = prev.pps[v.name]
           if (p1 && p0) vy += Number(v.shares) * (p1 - p0)
         }
-        if (s.vaults?.length) {
+        if (s.vaults?.length && !BASE_DAY) {
           lines.push(`INSERT OR IGNORE INTO stats_vault_daily (day, chain_id, account_key, usd) VALUES (${sqlStr(d)}, ${c.id}, ${sqlStr(row.account_key)}, ${Math.round(vy)});`)
           counts.vault++
         }
