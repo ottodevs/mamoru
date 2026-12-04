@@ -133,6 +133,28 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     expect(again.acc.guardianRecovery).toEqual(done)
     expect(again.acc.guardianRecoveryDone).toBeUndefined()
     expect(again.op.ownerSetLock(ctx.accountKey)).toBeNull()
+    // done -> a new attempt whose file was revoked (void, lock kept) -> the module nonce moves (cleared): the finished one is back.
+    const voided = world({ guardians: [] })
+    voided.acc.guardianRecoveryDone = done
+    voided.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0' }
+    await voided.op.tickGuardianRecoveries()
+    expect(voided.acc.guardianRecovery).toMatchObject({ state: 'sending', reported: 'void' })
+    expect(voided.acc.guardianRecoveryDone).toEqual(done)
+    const moved = world({ guardians: [], moduleNonce: 1n })
+    moved.acc.guardianRecoveryDone = done
+    moved.acc.guardianRecovery = { ...voided.acc.guardianRecovery! }
+    await moved.op.tickGuardianRecoveries()
+    expect(moved.acc.guardianRecovery).toEqual(done)
+    expect(moved.acc.guardianRecoveryDone).toBeUndefined()
+    expect(moved.op.ownerSetLock(ctx.accountKey)).toBeNull()
+    // done -> a new attempt -> the owners changed to someone else's: `taken` keeps the lock, the finished one is settled.
+    const taken = world({ chainOwners: [getAddress(`0x${'5c'.repeat(20)}`) as Address] })
+    taken.acc.guardianRecoveryDone = done
+    taken.acc.guardianRecovery = { ...record, state: 'waiting' }
+    await taken.op.tickGuardianRecoveries()
+    expect(taken.acc.guardianRecovery?.state).toBe('taken')
+    expect(taken.acc.guardianRecoveryDone).toBeUndefined()
+    expect(taken.op.ownerSetLock(ctx.accountKey)).toBeNull()
     const sent = world()
     sent.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0', txHash: `0x${'ee'.repeat(32)}` }
     expect(await code(sent.op.prepareGuardianRecovery(ctx, {}))).toBe('RECOVERY_PENDING')

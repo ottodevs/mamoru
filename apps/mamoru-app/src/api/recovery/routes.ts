@@ -10,9 +10,10 @@ import { envOfHostname } from '../accounts/env-of-host.ts'
 import type { AccountRow } from '../accounts/store.ts'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from '../accounts/operator.ts'
 import { allow, ipKey, RECOVERY_PER_IP } from '../auth/rate-limit.ts'
+import { site } from '../auth/routes.ts'
 import { guardianRecoveryFor } from '../ops-flags.ts'
 import { BASE } from '../sleeves.ts'
-import { credentialFree, newPasskeyProof } from './binding.ts'
+import { credentialFree, newPasskeyProof, unboundFinishedRecovery } from './binding.ts'
 
 // otto/mamoru#497: a recovery with the recovery file, which is the guardian of the account's 7-day recovery module
 // (otto/mamoru#512): after 7 days a NEW passkey (its SafeWebAuthnSignerProxy, #496) becomes the owner, unless the live
@@ -149,7 +150,8 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const issuedAt = new Date(now).toISOString()
     const expiresAt = now + RECOVERY_CHALLENGE_TTL_MS
     await db.prepare('INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at) VALUES (?, ?, ?, ?)').bind(nonce, a.row.account_key, issuedAt, expiresAt).run()
-    return c.json({ account: getAddress(a.row.address), chainIds: [a.row.chain_id], domain: a.domain, nonce, issuedAt, expiresAt: new Date(expiresAt).toISOString() }, 200, { 'cache-control': 'no-store' })
+    // rpId: the one the new passkey is created and asked with, and the one prepare verifies its assertion against.
+    return c.json({ account: getAddress(a.row.address), chainIds: [a.row.chain_id], domain: a.domain, rpId: site(c).rpId, nonce, issuedAt, expiresAt: new Date(expiresAt).toISOString() }, 200, { 'cache-control': 'no-store' })
   })
 
   routes.post('/prepare', async (c) => {
@@ -189,13 +191,17 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     }
     // The new passkey proves it signs: an assertion over this nonce by the key it names. An owner nobody holds is never asked for.
     const xy = { x: toHex(key.x, { size: 32 }), y: toHex(key.y, { size: 32 }) }
-    const url = new URL(c.req.url)
+    // The RP ID and origin are the sign-in's (auth/routes.ts `site`): the same one the challenge told the browser to use.
+    const { origin, rpId } = site(c)
     // The id the authenticator answered with (rawId of the assertion) is the id named: the passkey that signs here is the one
     // that will sign in. WebAuthn does not sign the id; the file's holder is the only one who could name a wrong one.
     const asserted = (np as { assertion?: { credentialId?: unknown } }).assertion?.credentialId
-    if (asserted !== np.credentialId || !(await newPasskeyProof((np as { assertion?: unknown }).assertion, xy, { challenge: ch.nonce, origin: url.origin, rpId: url.hostname }))) {
+    if (asserted !== np.credentialId || !(await newPasskeyProof((np as { assertion?: unknown }).assertion, xy, { challenge: ch.nonce, origin, rpId }))) {
       return apiError(c, 400, 'The new passkey did not sign this request. Start again.', 'RECOVERY_PASSKEY_REFUSED')
     }
+    // A finished recovery whose passkey never signed in comes first: its holder signs in (and can cancel what follows).
+    const unbound = await unboundFinishedRecovery(c, row)
+    if (unbound) return apiError(c, 409, unbound === 'unknown' ? 'The account could not be read just now. Try again in a minute.' : 'This account was already recovered to a passkey that has not signed in yet. Sign in with it first.', 'RECOVERY_UNBOUND')
     // A retry for the same new passkey keeps its credential id: one key, one id.
     const otherId = await db.prepare('SELECT 1 AS x FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner = ? AND nonce != ? AND credential_id != ? LIMIT 1').bind(row.account_key, newOwner, ch.nonce, np.credentialId).first<{ x: number }>()
     if (otherId) return apiError(c, 409, 'This passkey was named with another id. Start again with the passkey you created.', 'RECOVERY_PASSKEY_REFUSED')
