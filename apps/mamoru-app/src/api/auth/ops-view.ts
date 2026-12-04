@@ -46,18 +46,20 @@ export async function viewLinkHash(token: string): Promise<string> {
 /** The view cookie is signed with its own key, derived from the session secret, so no session cookie verifies as one. */
 const viewKey = (secret: string) => `${secret}\n${LINK_LABEL}`
 
-export type OpsView = { userId: string; accountKey: string; issued: number }
+export type OpsView = { userId: string; accountKey: string; env: 'prod' | 'beta'; issued: number }
 const ACCOUNT_KEY = /^[A-Za-z0-9_-]{1,128}$/
 
 /** The view the request carries: a valid signature, the right shape, issued within VIEW_TTL_SECONDS. No D1 read. */
 export async function opsViewOf(c: Context, secret: string, now: Date): Promise<OpsView | null> {
   const raw = await getSignedCookie(c, viewKey(secret), OPS_VIEW_COOKIE, 'host')
   if (!raw) return null
-  const [tag, userId, accountKey, issued, extra] = raw.split(':')
+  const [tag, userId, accountKey, env, issued, extra] = raw.split(':')
   if (tag !== VALUE_TAG || extra !== undefined || !userId || !USER_ID.test(userId) || !accountKey || !ACCOUNT_KEY.test(accountKey) || !issued || !/^\d+$/.test(issued)) return null
+  // A view opens on one app only (prod and beta share D1 and could share the secret): the one it was issued on.
+  if ((env !== 'prod' && env !== 'beta') || envOfHostname(new URL(c.req.url).hostname) !== env) return null
   const age = unix(now) - Number(issued)
   if (age < 0 || age > VIEW_TTL_SECONDS) return null
-  return { userId, accountKey, issued: Number(issued) }
+  return { userId, accountKey, env, issued: Number(issued) }
 }
 
 const READS = new Set(['GET', 'HEAD'])
@@ -149,7 +151,7 @@ opsViewRoutes.post('/', async (c) => {
   // The view opens on the account the owner's Home opens on (their Base account); a link made from one of the owner's
   // other sleeves opens the same screens. Only that account is readable from the view.
   const home = await accountOfUser(db, linked.user_id)
-  if (!home || !ACCOUNT_KEY.test(home.account_key)) return linkInvalid(c, 'link account')
+  if (!home || !ACCOUNT_KEY.test(home.account_key) || (home.env ?? 'prod') !== here) return linkInvalid(c, 'link account')
   const account = { user_id: linked.user_id, account_key: home.account_key }
   // Spent in one statement: a second request with the same link finds it opened.
   const spent = await db
@@ -157,7 +159,7 @@ opsViewRoutes.post('/', async (c) => {
     .bind(unix(now), hash)
     .first<{ token_hash: string }>()
   if (!spent) return linkInvalid(c, 'link used')
-  await setSignedCookie(c, OPS_VIEW_COOKIE, `${VALUE_TAG}:${account.user_id}:${account.account_key}:${unix(now)}`, viewKey(c.var.settings.sessionSecret), {
+  await setSignedCookie(c, OPS_VIEW_COOKIE, `${VALUE_TAG}:${account.user_id}:${account.account_key}:${here}:${unix(now)}`, viewKey(c.var.settings.sessionSecret), {
     prefix: 'host',
     path: '/',
     httpOnly: true,
