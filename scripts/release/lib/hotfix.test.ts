@@ -1,6 +1,10 @@
 // otto/mamoru#533: the hotfix path's decisions. Pure: no git, no GitHub, no wrangler, and no release log on disk (the
 // records are values here; the real log is never read or written).
+import { $ } from 'bun'
 import { describe, expect, it } from 'bun:test'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { HOTFIX_SOAK_HOURS, hotfixBranch, hotfixStep, hotfixTarget, patchId, type HotfixFacts, type HotfixInput } from './hotfix.ts'
 import type { ReleaseRecord } from './release-log.ts'
 
@@ -119,5 +123,39 @@ describe('patchId', () => {
     expect(await patchId(diff(1))).toBe(await patchId(diff(40)))
     expect(await patchId(diff(1))).not.toBe(await patchId(diff(1).replace('+c', '+e')))
     expect(await patchId('')).toBe('')
+  })
+})
+
+describe('a cherry-pick onto production keeps the patch id of the change on main', () => {
+  it('matches when only the context moved, and not when the change differs', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'hotfix-patch-'))
+    try {
+      const git = (...a: string[]) => $`git -c user.name=t -c user.email=t@t -c commit.gpgsign=false ${a}`.cwd(dir).quiet()
+      const lines = (xs: string[]) => writeFile(join(dir, 'x.ts'), `${xs.join('\n')}\n`)
+      await git('init', '-q', '-b', 'main')
+      await lines(['a', 'b', 'c', 'd', 'e', 'f'])
+      await git('add', '.')
+      await git('commit', '-qm', 'base')
+      const prod = (await git('rev-parse', 'HEAD')).text().trim()
+      // main moves on next to the line the fix changes, then the fix lands.
+      await lines(['a', 'B2', 'c', 'd', 'e', 'f'])
+      await git('commit', '-qam', 'later work')
+      await lines(['a', 'B2', 'c', 'D-fixed', 'e', 'f'])
+      await git('commit', '-qam', 'the fix')
+      const fix = (await git('rev-parse', 'HEAD')).text().trim()
+      await git('checkout', '-q', '--detach', prod)
+      await git('cherry-pick', '-x', fix)
+      const head = (await git('rev-parse', 'HEAD')).text().trim()
+      const reviewed = await patchId((await git('diff', '-U0', `${fix}^`, fix)).text())
+      expect(await patchId((await git('diff', '-U0', prod, head)).text())).toBe(reviewed)
+      // With context the ids differ (b vs B2 around the fix): why the comparison uses -U0.
+      expect(await patchId((await git('diff', prod, head)).text())).not.toBe(await patchId((await git('diff', `${fix}^`, fix)).text()))
+      // Anything more on the build changes the id.
+      await lines(['a', 'b', 'c', 'D-fixed', 'e', 'f', 'extra'])
+      await git('commit', '-qam', 'extra')
+      expect(await patchId((await git('diff', '-U0', prod, 'HEAD')).text())).not.toBe(reviewed)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

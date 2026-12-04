@@ -280,7 +280,8 @@ pull request alone, from what production runs: never the tip of beta, never what
    - **build:** the production sha comes from the release log (`~/.local/state/mamoru-app/releases.jsonl`, the newest
      good production record; refused when Cloudflare runs another version, a release outside the log). The pull
      request's commits on `main` are cherry-picked onto it (`-x`) in a throwaway worktree and pushed as
-     `hotfix/<pr>-<prod7>`. When they do not apply cleanly it stops: a person builds that branch and has it reviewed.
+     `hotfix/<pr>-<prod7>`. When they do not apply cleanly it stops: the fix then needs a pull request whose change applies
+     to production as it is, merged into main like the first.
    - **beta:** `deploy:beta <sha> --hotfix-pr=<pr>` deploys the build to the beta Worker (typecheck, tests, smoke test) and
      writes it to the release log with `hotfixPr`. Beta shares D1 and the operator with production, as always.
    - **soak:** 30 minutes on beta without interruption (`--soak-hours=H` asks more, never less). Try the fix there with a
@@ -292,8 +293,8 @@ pull request alone, from what production runs: never the tip of beta, never what
      did not run it during the hotfix.
 
 `deploy:beta` and `deploy:prod` accept a hotfix sha only when it is the tip of `hotfix/<pr>-<prod7>`, starts from the
-production sha of the log, is not a commit of `main`, and its change from production has the patch id of the pull
-request's diff on GitHub (`scripts/release/lib/hotfix.ts`). One hotfix at a time; one that failed in production is not
+production sha of the log, is not a commit of `main`, and its changed lines from production have the patch id of the
+pull request's commits on `main` (`scripts/release/lib/hotfix.ts`). One hotfix at a time; one that failed in production is not
 tried again (fix forward). The train never promotes a candidate without the hotfix production runs.
 
 ## What CI checks, and what it does not

@@ -47,7 +47,8 @@ export type HotfixFacts = {
   descendsFromProd: boolean
   /** `requested` is a commit of origin/main (then it is main or beta, never a hotfix). */
   onMain: boolean
-  /** The change from prod to `requested` is the pull request's change (same patch id). */
+  /** The change from prod to `requested` is the pull request's change as it landed on main (same patch id of the
+   * changed lines). */
   samePatch: boolean
 }
 
@@ -184,10 +185,12 @@ export async function readHotfixFacts(root: string, input: { requested: string; 
   const known = SHA.test(requested) && (await $`git cat-file -e ${`${requested}^{commit}`}`.cwd(root).quiet().nothrow()).exitCode === 0
   const descendsFromProd = !!prod && known && requested !== prod && (await isAncestor(root, prod, requested))
   const onMain = known && (requested === input.main || (await isAncestor(root, requested, input.main)))
+  // The changed lines only (-U0): context differs between production and main, the change must not.
   let samePatch = false
-  if (prod && known && state.merged) {
-    const ours = await patchId(await $`git diff ${prod} ${requested}`.cwd(root).quiet().text())
-    const reviewed = await patchId(gh(['pr', 'diff', String(pr), '-R', REPO]))
+  const commits = prod && known ? await prCommitsOnMain(root, pr, state) : null
+  if (prod && commits) {
+    const ours = await patchId(await $`git diff -U0 ${prod} ${requested}`.cwd(root).quiet().text())
+    const reviewed = await patchId(await $`git diff -U0 ${`${commits[0]}^`} ${commits.at(-1)!}`.cwd(root).quiet().text())
     samePatch = ours !== '' && ours === reviewed
   }
   return { requested, pr, prMerged: state.merged, prod, branchHead, descendsFromProd, onMain, samePatch }
