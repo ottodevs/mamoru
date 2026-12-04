@@ -16,8 +16,8 @@
   .tab-bar a[aria-current="page"]::after { content: ''; position: absolute; top: -7px; left: 30%; right: 30%; height: 2px; background: var(--color-emerald); }
   .tab-bar a:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: -2px; }
   .tab-bar .tab-dot { top: 2px; right: calc(50% - 18px); }
-  /* The footer stays above the bar. */
-  .page:has(> .tab-bar) { padding-bottom: calc(5.5rem + env(safe-area-inset-bottom)); }
+  /* otto/mamoru#542: the bar lives in <body> (portal), so the page reserves its height whenever the bar is on screen. */
+  .page:has(> .top-nav) { padding-bottom: calc(5.5rem + env(safe-area-inset-bottom)); }
 }
 
 /* The header of every tab: title and line on the left, the actions at the right. One height on every tab, actions or not. */

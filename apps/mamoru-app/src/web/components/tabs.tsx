@@ -3,6 +3,7 @@
 // line, ADD CAPITAL · WITHDRAW at the same place) and the footer; on a phone the tabs are a fixed bar at the bottom.
 import { Link, useRouterState } from '@tanstack/react-router'
 import type { ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { TopActions } from './top-row.tsx'
 import '../tabs.css'
 
@@ -71,8 +72,17 @@ export function MainTabs({ tabs, dots = {} }: { tabs: Tab[]; dots?: TabDots }) {
   )
 }
 
-/** The same tabs as a fixed bar at the bottom of a phone screen: icon and label. */
+/**
+ * The same tabs as a fixed bar at the bottom of a phone screen: icon and label. otto/mamoru#542: it is rendered into
+ * <body>, outside the page, so no ancestor (the page's entrance animation leaves a transform in effect) can become the
+ * containing block of `position: fixed` and carry the bar along with the scroll. No document (static render): in place.
+ */
 export function BottomBar({ tabs, dots = {} }: { tabs: Tab[]; dots?: TabDots }) {
+  const bar = <BottomBarNav tabs={tabs} dots={dots} />
+  return typeof document === 'undefined' ? bar : createPortal(bar, document.body)
+}
+
+function BottomBarNav({ tabs, dots }: { tabs: Tab[]; dots: TabDots }) {
   const here = useTab()
   return (
     <nav className="tab-bar" aria-label="Main" data-testid="tab-bar">

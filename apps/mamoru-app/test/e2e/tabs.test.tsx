@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { FundingView, OpView, SessionView } from '@mamoru/domain'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
@@ -129,6 +131,18 @@ describe('the tabs bar', () => {
     }
     // The phone bar: an icon and the label for each tab.
     expect(between(html, 'class="tab-bar"', '</nav>').match(/<svg/g)?.length).toBe(4)
+  })
+
+  // otto/mamoru#542: the phone bar stays at the bottom of the screen while the page scrolls under it.
+  test('phone bar: fixed to the viewport, above the home indicator, the page padded for it', () => {
+    const web = join(import.meta.dir, '../../src/web')
+    // In <body>, outside the page: the page's entrance animation leaves a transform that would carry a fixed child along.
+    expect(readFileSync(join(web, 'components/tabs.tsx'), 'utf8')).toContain('createPortal(bar, document.body)')
+    // env(safe-area-inset-bottom) is 0 unless the page covers the whole screen.
+    expect(readFileSync(join(import.meta.dir, '../../index.html'), 'utf8')).toMatch(/name="viewport"[^>]*viewport-fit=cover/)
+    const css = readFileSync(join(web, 'tabs.css'), 'utf8')
+    expect(css).toMatch(/\.tab-bar \{[^}]*position: fixed;[^}]*bottom: 0;[^}]*env\(safe-area-inset-bottom\)/)
+    expect(css).toMatch(/\.page:has\(> \.top-nav\) \{ padding-bottom: calc\(5\.5rem \+ env\(safe-area-inset-bottom\)\); \}/)
   })
 
   test('signed out: Portfolio and the public Stats only', async () => {
