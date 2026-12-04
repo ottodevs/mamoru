@@ -198,7 +198,7 @@ export class BackupOwnerRelay {
     if (!p || typeof p !== 'object' || typeof body.nonce !== 'string' || typeof body.issuedAt !== 'string' || typeof p.message !== 'string' || typeof p.signature !== 'string' || typeof p.address !== 'string') {
       refuse(400, 'BACKUP_PROOF_MISSING', 'the backup has no proof')
     }
-    if (!isAddress(p.address, { strict: false }) || !isAddressEqual(getAddress(p.address), backup) || (p.kind !== 'wallet' && p.kind !== 'recovery-file')) refuse(400, 'BACKUP_PROOF_MISMATCH', 'the proof is not for this backup')
+    if (!isAddress(p.address, { strict: false }) || !isAddressEqual(getAddress(p.address), backup) || (p.kind !== 'wallet' && p.kind !== 'recovery-file' && p.kind !== 'passkey')) refuse(400, 'BACKUP_PROOF_MISMATCH', 'the proof is not for this backup')
     try {
       return await verifyBackupProof(p, { account: safe, nonce: body.nonce as string, issuedAt: body.issuedAt as string, now: this.now(), maxAgeMs: BACKUP_PROOF_MAX_AGE_MS })
     } catch (e) {

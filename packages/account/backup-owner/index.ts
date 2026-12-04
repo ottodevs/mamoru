@@ -16,6 +16,7 @@ import { encodeFunctionData, getAddress, hashTypedData, hexToBigInt, isAddressEq
 import type { Address, Hex } from '@mamoru/domain'
 import { baseRegistry, address, safeAbi, type Registry } from '@mamoru/registry'
 import { safeTxTypedData, type SafeTx } from '../safe/index.ts'
+import { verifyPasskeyProof } from '../passkey-owner/index.ts'
 
 /** Safe's linked-list sentinel (OwnerManager / ModuleManager SENTINEL_*). Never an owner. */
 export const SENTINEL = '0x0000000000000000000000000000000000000001' as Address
@@ -222,8 +223,15 @@ export function backupOwnerChallenge(p: { account: Address; backup: Address; non
   return `Mamoru backup owner\nAccount: ${getAddress(p.account)}\nBackup: ${getAddress(p.backup)}\nNonce: ${p.nonce}\nIssued at: ${p.issuedAt}`
 }
 
-/** A signed challenge, from a recovery file (#492 `proveRecoveryFile`) or the owner's own wallet. */
-export type BackupProof = { kind: 'recovery-file' | 'wallet'; address: Address; message: string; signature: Hex }
+/**
+ * A signed challenge, from a recovery file (#492 `proveRecoveryFile`) or the owner's own wallet (EIP-191), or from a
+ * second passkey (#496): `address` is then its SafeWebAuthnSignerProxy, `passkey` the key behind it, and `signature` the
+ * WebAuthn data (`abi.encode(authenticatorData, clientDataFields, r, s)`) over the EIP-191 hash of the text.
+ */
+export type BackupProof = KeyBackupProof | PasskeyBackupProof
+/** A backup with a key of its own (EIP-191 personal_sign). */
+export type KeyBackupProof = { kind: 'recovery-file' | 'wallet'; address: Address; message: string; signature: Hex }
+export type PasskeyBackupProof = { kind: 'passkey'; address: Address; message: string; signature: Hex; passkey: { x: Hex; y: Hex } }
 
 /** A backup whose proof checked out. Only `verifyBackupProof` makes one. */
 export type VerifiedBackup = { readonly kind: BackupProof['kind']; readonly address: Address; readonly verified: true }
@@ -243,7 +251,8 @@ export class BackupOwnerError extends Error {
 /**
  * Checks a proof against the challenge the checker issued: the message is exactly `backupOwnerChallenge` for this account,
  * backup, nonce and time; it is not older than `maxAgeMs`; and the signature recovers to the backup. A contract wallet
- * (ERC-1271) does not pass: only an address with a key can be checked this way.
+ * (ERC-1271) does not pass: only an address with a key can be checked this way, or (#496) a second passkey's proxy,
+ * whose address is computed here from the key the proof carries.
  */
 export async function verifyBackupProof(
   proof: BackupProof,
@@ -257,6 +266,11 @@ export async function verifyBackupProof(
   const issued = Date.parse(expect.issuedAt)
   const now = expect.now ?? Date.now()
   if (!Number.isFinite(issued) || now - issued > (expect.maxAgeMs ?? 10 * 60_000) || issued - now > 60_000) throw new BackupOwnerError('EXPIRED', 'That proof is too old. Sign again.')
+  if (proof.kind === 'passkey') {
+    // #496: the proxy of the key the proof names (the account's verifiers), and that key signed this text.
+    if (!(await verifyPasskeyProof({ ...proof, address: backup }))) throw new BackupOwnerError('BAD_SIGNATURE', 'The passkey signature does not check out.')
+    return { kind: proof.kind, address: backup, verified: true }
+  }
   let signer: Address
   try {
     signer = await recoverMessageAddress({ message: proof.message, signature: proof.signature })
