@@ -1,5 +1,5 @@
 import { Link, Outlet } from '@tanstack/react-router'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { useSession } from '../api/queries.ts'
 import { guardView, opsViewCopy } from '../lib/ops-view.ts'
@@ -34,6 +34,12 @@ function OpsViewBanner() {
   const [ending, setEnding] = useState(false)
   const readOnly = session.data?.readOnly === true
   useEffect(() => (readOnly && typeof document !== 'undefined' ? guardView(document) : undefined), [readOnly])
+  // A view that ends by itself (expired, ended in another tab) reloads: nothing of the owner's stays on screen, cached or live.
+  const was = useRef(false)
+  useEffect(() => {
+    if (readOnly) was.current = true
+    else if (was.current && session.isFetched) location.replace('/')
+  }, [readOnly, session.isFetched])
   if (!readOnly) return null
   const end = () => {
     setEnding(true)
