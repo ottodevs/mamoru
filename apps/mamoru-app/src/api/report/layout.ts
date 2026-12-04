@@ -278,13 +278,16 @@ function tableRows(p: PdfPage, b: Box, y: number, rows: { label: string; sub?: s
 function perPositionBlock({ p, d }: Ctx, b: Box) {
   const top = card(p, b, copy.perPosition.title, copy.perPosition.ex)
   if (!d.rows) return
-  const rows = d.byPosition.map((q) => ({ label: `${q.label} · ${q.chain}`, value: `${money(q.cents)} $` }))
+  const sm = (c: number) => (c < 0 ? signed(c) : money(c))
+  const rows = d.byPosition.map((q) => ({ label: `${q.label} · ${q.chain}`, value: `${sm(q.cents)} $` }))
   if (Math.abs(d.byPositionRest) >= 1) rows.push({ label: `${copy.perPosition.rest} · ${copy.perPosition.restSub}`, value: `${signed(d.byPositionRest)} $` })
   if (!rows.length) return void p.text(b.x + 9, top + 8, copy.perPosition.none, { font: SERIF, size: 7.4, color: C.muted })
   // As many rows as the card holds with the total under them; the rest are summed in one row, never dropped.
   const fit = Math.max(1, Math.floor((b.y + b.h - 2 - top) / 12) - 1)
-  const shown = rows.length > fit ? [...rows.slice(0, fit - 1), { label: copy.perPosition.other(rows.length - fit + 1), value: `${((v: number) => (v < 0 ? signed(v) : money(v)))(d.byPosition.slice(fit - 1).reduce((n, q) => n + q.cents, 0) + (Math.abs(d.byPositionRest) >= 1 ? d.byPositionRest : 0))} $` }] : rows
-  tableRows(p, b, top, [...shown, { label: copy.perPosition.total, value: `${money(d.rows.yieldCents)} $`, bold: true }])
+  const restRow = Math.abs(d.byPositionRest) >= 1
+  const hidden = d.byPosition.slice(fit - 1)
+  const shown = rows.length > fit ? [...rows.slice(0, fit - 1), { label: copy.perPosition.other(hidden.length, restRow), value: `${sm(hidden.reduce((n, q) => n + q.cents, 0) + (restRow ? d.byPositionRest : 0))} $` }] : rows
+  tableRows(p, b, top, [...shown, { label: copy.perPosition.total, value: `${sm(d.rows.yieldCents)} $`, bold: true }])
 }
 
 const PLACE_COLORS = [C.emerald, C.amber, C.blue, '#6f6a5e', '#4f7a6c']
@@ -342,7 +345,9 @@ function inRangeBlock({ p, d }: Ctx, b: Box) {
   const out = rows.filter((r) => r.outHours >= 0.5)
   const missed = out.some((r) => r.missedCents === null) ? null : out.reduce((n, r) => n + (r.missedCents ?? 0), 0)
   const text = out.length ? copy.inRange.out(out, missed, out.reduce((n, r) => n + r.backInRange, 0)) : copy.inRange.allIn
-  p.paragraph(b.x + 9, top + shown.length * 12 + 9, text, b.w - 18, { font: SERIF, size: 6.6, leading: 8 })
+  let y = top + shown.length * 12 + 9
+  if (d.inRangeNotMeasured.length) y = p.paragraph(b.x + 9, y, copy.inRange.notMeasuredOn(d.inRangeNotMeasured), b.w - 18, { font: SERIF, size: 6.4, color: C.muted, leading: 7.8 }) + 2
+  p.paragraph(b.x + 9, y, text, b.w - 18, { font: SERIF, size: 6.6, leading: 8 })
 }
 
 function marketBlock({ p, d }: Ctx, b: Box) {

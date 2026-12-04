@@ -149,6 +149,31 @@ describe('review findings (#495 r1)', () => {
     expect(d.inRange).toEqual([])
   })
 
+  test('round 2: an account younger than the range is measured over its own days; one chain without samples keeps the other rows', async () => {
+    const young = await report({ from: '2026-09-01', to: '2026-11-29' })
+    expect(young.d.inRangeState).toBe('measured')
+    expect(young.d.inRange.map((r) => r.chain).sort()).toEqual(['Base', 'Monad'])
+    const db = memoryD1()
+    seedReportAccount(db)
+    db.raw.exec('DELETE FROM account_worked_samples WHERE chain_id = 143')
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+    expect(d.inRange.map((r) => r.chain)).toEqual(['Base'])
+    expect(d.inRangeNotMeasured).toEqual(['Monad'])
+    expect(d.inRangeState).toBe('measured')
+  })
+
+  test('round 2: a transfer on its way while one side has no read yet makes the split partial', async () => {
+    const db = memoryD1()
+    seedReportAccount(db)
+    db.raw.exec('DELETE FROM account_snapshot_latest WHERE chain_id = 143')
+    db.raw.exec(`INSERT INTO yield_ledger_bridges (id, direction, account_key, env, amount_usdc, state, burn_block, burn_at, minted_block, minted_at, updated_at) VALUES ('b2', 'out', 'base-u1', 'prod', 30000000, 'burned', 5, '2026-11-29T08:00:00.000Z', NULL, NULL, 'x')`)
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+    expect(d.notCounted).toContain('placement')
+    expect(d.status).toBe('partial')
+  })
+
   test('savings are a signed net change: a withdrawal from savings shows as negative', async () => {
     const db = memoryD1()
     seedReportAccount(db)
@@ -173,7 +198,7 @@ describe('review findings (#495 r1)', () => {
     const { d } = await report({ from: '2026-10-31', to: '2026-11-29' })
     const many: ReportData = { ...d, byPosition: Array.from({ length: 8 }, (_, i) => ({ label: `Pool ${i}`, chain: 'Base', cents: 100 })), byPositionRest: d.rows!.yieldCents - 800 }
     const text = await pageText(await renderReport(many))
-    expect(text).toContain('more positions')
+    expect(text).toContain('more positions and fees not collected yet')
     expect(text).toContain('(Total)')
   })
 })

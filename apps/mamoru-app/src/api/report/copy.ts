@@ -70,7 +70,7 @@ export const copy = {
     resultSub: 'what changes your balance',
   },
   perDay: { title: 'Yield per day', ex: 'Fees collected and vault growth, day by day (USDC).' },
-  perPosition: { title: 'Where the yield comes from', ex: 'By position.', other: (n: number) => `${n} more positions`, rest: 'Fees not collected yet', restSub: 'change in the period', total: 'Total', none: 'No yield in this period.' },
+  perPosition: { title: 'Where the yield comes from', ex: 'By position.', other: (n: number, rest: boolean) => `${n} more position${n === 1 ? '' : 's'}${rest ? ' and fees not collected yet' : ''}`, rest: 'Fees not collected yet', restSub: 'change in the period', total: 'Total', none: 'No yield in this period.' },
   money: { title: 'Where your money is today', ex: (total: number) => `How the ${money(total)} USDC is split. Savings sit inside the vault, outside the 50/35/15 split.`, savings: (c: number) => `+${money(c)} savings`, none: 'Nothing invested right now.' },
   engine: {
     title: 'What the engine did',
@@ -87,6 +87,7 @@ export const copy = {
     ex: 'Share of the time each position was earning fees.',
     none: 'No position was open in this period.',
     notMeasured: 'Not measured for this period: the time-in-range samples are kept for 31 days.',
+    notMeasuredOn: (chains: string[]) => `Not measured on ${chains.join(' and ')}: samples are kept for 31 days.`,
     allIn: 'Your positions earned fees the whole time.',
     out: (rows: { label: string; outHours: number }[], missed: number | null, back: number) =>
       `Out of range earns nothing. When the price leaves an LP's range it stops earning fees until Mamoru moves it. ${rows.map((r) => `${r.label} was out ${hours(r.outHours)}`).join(', ')}${missed !== null ? `: you missed about ${money(missed)} USDC (estimated with what each position earned while in range)` : ''}. ${back ? `It came back into range ${back} time${back === 1 ? '' : 's'}.` : ''}`.trim(),
