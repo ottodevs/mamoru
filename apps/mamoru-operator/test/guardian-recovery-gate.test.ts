@@ -35,7 +35,7 @@ const record: RecoveryRecord = { chainId: 8453, safe: ctx.address, guardian: fil
 type Request = { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: Address[] }
 const none: Request = { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
 
-function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean } = {}) {
+function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean; provisioned?: unknown[] } = {}) {
   const sent: unknown[] = []
   const client = {
     getCode: async () => '0x6080',
@@ -85,7 +85,7 @@ function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; mo
   } as unknown as Relayer
   const state = { accounts: {} as Record<string, AccountState> }
   const store = { state, save: () => {} } as unknown as StateStore
-  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, opsFlags: () => ({}), opsScopedFlags: () => (o.flag === false ? {} : { guardian_recovery: [ctx.accountKey] }) } as unknown as OperatorConfig
+  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(o.provisioned ? { remotePeers: { 143: { provision: async (x: unknown) => (o.provisioned!.push(x), { state: 'pending' }) } } } : {}), opsFlags: () => ({}), opsScopedFlags: () => (o.flag === false ? {} : { guardian_recovery: [ctx.accountKey] }) } as unknown as OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
   state.accounts[ctx.accountKey] = acc
@@ -374,5 +374,27 @@ describe('the relay after the broadcast (#497)', () => {
     expect(await code(busy.op.releaseGuardianRecovery(ctx.accountKey, 'looks stuck to me', false))).toBe('RECOVERY_BUSY')
     hold!()
     expect(await busy.op.releaseGuardianRecovery(ctx.accountKey, 'never signed, checked', false)).toEqual({ released: ['sending'], kept: null })
+  })
+
+  test('a recovery start takes the hold before deciding; a design-C remote is never provisioned while a recovery record exists', async () => {
+    const held = world()
+    held.acc.guardianRecovery = { ...record, state: 'sending', executeAfter: '0' }
+    const hold = (held.op as unknown as { recoveryRetryHold: (k: string) => (() => void) | null }).recoveryRetryHold(ctx.accountKey)
+    expect(await code(held.op.prepareGuardianRecovery(ctx, {}))).toBe('RECOVERY_PENDING')
+    expect(await code(held.op.requestGuardianRecovery(ctx, {}))).toBe('RECOVERY_BUSY')
+    hold!()
+    expect(await code(held.op.prepareGuardianRecovery(ctx, {}))).toBe('BAD_REQUEST')
+
+    const provisioned: unknown[] = []
+    const remote = world({ provisioned })
+    remote.acc.active = true
+    remote.acc.remote = { chainId: 143, address: getAddress(`0x${'4e'.repeat(20)}`), spec: { chainId: 143, policyId: 'x', sessionKey: zeroAddress, validAfter: 0, validUntil: 1, capUsdc: 'x' }, permissionIds: [] } as unknown as AccountState['remote']
+    remote.acc.guardianRecovery = { ...record }
+    await remote.op.provisionRemote(remote.acc)
+    expect(provisioned).toHaveLength(0)
+    // The same account with no recovery record is provisioned.
+    delete remote.acc.guardianRecovery
+    await remote.op.provisionRemote(remote.acc).catch(() => undefined)
+    expect(provisioned).toHaveLength(1)
   })
 })

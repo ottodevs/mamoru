@@ -246,6 +246,8 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
 
   test('one credential, one account: an account\'s own credential or another account\'s recovery passkey is refused', async () => {
     const w = await world()
+    // The home Safe still has its first owner: no earlier recovery here finished.
+    w.chain.owners = [getAddress('0x00000000000000000000000000000000000000aa')]
     // Named with a credential id that is an account's own (A's), whatever key comes with it.
     const c = await challenge(w)
     const b = await prepareBody(c, file, { assertion: await newAssertion(c.nonce, {}, PASSKEY_A.credentialId) })
@@ -362,6 +364,20 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect(((await after.json()) as { code: string }).code).not.toBe('RECOVERY_UNBOUND')
   })
 
+  test('a finished recovery whose request answer never reached the Worker blocks the next one too', async () => {
+    const w = await world()
+    const c = await challenge(w)
+    expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
+    w.answers.request = () => {
+      throw new Error('timeout')
+    }
+    expect((await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(504)
+    expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM guardian_recoveries').get()).toEqual({ n: 0 })
+    w.chain.owners = [owner]
+    const blocked = await w.post('/prepare', await prepareBody(await challenge(w)))
+    expect(((await blocked.json()) as { code: string }).code).toBe('RECOVERY_UNBOUND')
+  })
+
   test('the block of a never-bound finished recovery lifts after 7 days, or when ops lifts it (signed over body and time)', async () => {
     const w = await world()
     const c = await challenge(w)
@@ -390,7 +406,8 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     w2.chain.owners = [owner]
     const code2 = async () => ((await (await w2.post('/prepare', await prepareBody(await challenge(w2)))).json()) as { code?: string }).code
     expect(await code2()).toBe('RECOVERY_UNBOUND')
-    w2.at.t = (1796983200 + 7 * 86_400 + 60) * 1000
+    // 14 days after it was prepared (its own 7-day wait, then 7 more): the guardian text and the nonce are new each time.
+    w2.at.t += (14 * 86_400 + 60) * 1000
     expect(await code2()).not.toBe('RECOVERY_UNBOUND')
   })
 
