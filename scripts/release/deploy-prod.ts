@@ -54,10 +54,12 @@ try {
 }
 
 const records = await readReleaseLog()
-const target =
-  run.hotfixPr !== undefined
-    ? hotfixTarget(await readHotfixFacts(root, { requested: sha, pr: run.hotfixPr, prod: prodSha(records), main: main! }))
-    : prodTarget({ requested: sha, beta: beta!, betaIsOnMain: beta! === main! || (await isAncestor(root, beta!, main!)) })
+// A hotfix's facts come from git and GitHub: a read that fails refuses here, before anything is deployed.
+const hotfixFacts =
+  run.hotfixPr === undefined
+    ? null
+    : await readHotfixFacts(root, { requested: sha, pr: run.hotfixPr, prod: prodSha(records), main: main! }).catch((err: unknown) => refuse(`could not read hotfix #${run.hotfixPr}: ${err instanceof Error ? err.message : err}`))
+const target = hotfixFacts ? hotfixTarget(hotfixFacts) : prodTarget({ requested: sha, beta: beta!, betaIsOnMain: beta! === main! || (await isAncestor(root, beta!, main!)) })
 if (!target.ok) refuse(target.reason)
 
 const soak = soakVerdict(records, sha, new Date(), soakOptions)
