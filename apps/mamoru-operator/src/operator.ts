@@ -2132,6 +2132,10 @@ export class Operator {
       // Recorded as pending before the broadcast (fail closed): a send that errors may still land, and from then on no Safe
       // of the account on another chain may be set up. A status read clears it only when it can no longer land.
       const onSend = ({ guardian, nonce }: { guardian: Address | null; nonce: bigint }) => {
+        // Asked again with no await before the record: a remote or sibling that started while the passkey's signature and
+        // the simulation were checked stops the setup here, before anything is broadcast.
+        const again = this.guardianGate(acc)
+        if (again) throw new HttpError(409, again.code, again.message)
         acc.guardian = { address: getAddress(guardian!), at: new Date().toISOString(), pending: { nonce: nonce.toString() } }
         this.store.save()
       }
