@@ -2,7 +2,7 @@
 //   bun packages/backtest/cli/sweep.ts                                   today's live policy on TRAIN
 //   bun packages/backtest/cli/sweep.ts --split all                       TRAIN and TEST, reported apart
 //   bun packages/backtest/cli/sweep.ts --set range.cooldownSeconds=3600 --name cd1h      variant + the unchanged baseline
-//   bun packages/backtest/cli/sweep.ts --variants my-variants.json       [{ "name", "policy", "overrides" }, ...]
+//   bun packages/backtest/cli/sweep.ts --variants my-variants.json       [{ "name", "policy", "overrides", "engine" }, ...] (engine: the /ops engine settings, e.g. rerange maxPerWeek, guard)
 // Options: --policy <id> (conservador-live-v2), --windows a,b, --deposits 1000,100000, --jobs N, --out <dir>,
 // --no-baseline, --start-offset <minutes> (every window starts that much later; its end stays). Tune on TRAIN; run TEST once per candidate, to judge it. Same inputs give the same files.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -35,7 +35,8 @@ function runJob(job: Job): Cell[] {
   // Only the window's own blocks: a dataset can hold a sample of the window next to it.
   const { fromBlock, toBlock } = windowBlocks(w)
   // Start-offset robustness (#101 round 3): the window starts `offsetMinutes` later (Base: one block per 2 s).
-  const from = ds.samples.findIndex((s) => s.block >= fromBlock + job.offsetMinutes * 30)
+  // Blocks a minute: 30 at two seconds a block, 300 at 200 ms (a window with its own `blocks`, otto/mamoru#550).
+  const from = ds.samples.findIndex((s) => s.block >= fromBlock + job.offsetMinutes * (w.blocks ? 300 : 30))
   const to = ds.samples.findLastIndex((s) => s.block <= toBlock)
   if (from < 0 || to < from) throw new Error(`${w.file} has no sample in blocks ${fromBlock}..${toBlock}`)
   // Cut, not just bounded: TWAP and guard history must not read a sample of the window next door.

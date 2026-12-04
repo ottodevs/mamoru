@@ -1,0 +1,407 @@
+[
+ {
+  "name": "v8w-live",
+  "policy": "conservador-live-v2",
+  "overrides": {
+   "buckets": [
+    {
+     "id": "stables",
+     "preference": 5000,
+     "pools": [
+      "pool:USDC/USDT/100"
+     ]
+    },
+    {
+     "id": "btc-usdc",
+     "preference": 2500,
+     "pools": [
+      "pool:USDC/cbBTC/500"
+     ]
+    },
+    {
+     "id": "risk",
+     "preference": 2500,
+     "pools": [
+      "pool:WETH/USDC/3000"
+     ]
+    }
+   ]
+  },
+  "engine": {
+   "depth": {
+    "impactBps": 30,
+    "shareBps": 500,
+    "stablesImpactBps": 5
+   },
+   "capUsdc": 10000,
+   "rerange": {
+    "mode": "lazy",
+    "edgeBufferTicks": 100,
+    "edgeBufferBps": 2500,
+    "minDwellSeconds": 1800,
+    "maxWaitSeconds": 21600,
+    "horizonSeconds": 86400,
+    "lvrWeightBps": 10000,
+    "costTest": "off",
+    "maxPerWeek": 2
+   }
+  }
+ },
+ {
+  "name": "no-recentre",
+  "policy": "conservador-live-v2",
+  "overrides": {
+   "buckets": [
+    {
+     "id": "stables",
+     "preference": 5000,
+     "pools": [
+      "pool:USDC/USDT/100"
+     ]
+    },
+    {
+     "id": "btc-usdc",
+     "preference": 2500,
+     "pools": [
+      "pool:USDC/cbBTC/500"
+     ]
+    },
+    {
+     "id": "risk",
+     "preference": 2500,
+     "pools": [
+      "pool:WETH/USDC/3000"
+     ]
+    }
+   ],
+   "range": {
+    "adjust": "off"
+   }
+  },
+  "engine": {
+   "depth": {
+    "impactBps": 30,
+    "shareBps": 500,
+    "stablesImpactBps": 5
+   },
+   "capUsdc": 10000
+  }
+ },
+ {
+  "name": "staged-3-6-9-ema",
+  "policy": "conservador-live-v2",
+  "overrides": {
+   "buckets": [
+    {
+     "id": "stables",
+     "preference": 5000,
+     "pools": [
+      "pool:USDC/USDT/100"
+     ]
+    },
+    {
+     "id": "btc-usdc",
+     "preference": 2500,
+     "pools": [
+      "pool:USDC/cbBTC/500"
+     ]
+    },
+    {
+     "id": "risk",
+     "preference": 2500,
+     "pools": [
+      "pool:WETH/USDC/3000"
+     ]
+    }
+   ],
+   "stagedExit": {
+    "step1Bps": 300,
+    "step2Bps": 600,
+    "step3Bps": 900,
+    "reentry": "ema",
+    "ladderGapBps": 0
+   }
+  },
+  "engine": {
+   "depth": {
+    "impactBps": 30,
+    "shareBps": 500,
+    "stablesImpactBps": 5
+   },
+   "capUsdc": 10000,
+   "rerange": {
+    "mode": "lazy",
+    "edgeBufferTicks": 100,
+    "edgeBufferBps": 2500,
+    "minDwellSeconds": 1800,
+    "maxWaitSeconds": 21600,
+    "horizonSeconds": 86400,
+    "lvrWeightBps": 10000,
+    "costTest": "off",
+    "maxPerWeek": 2
+   }
+  }
+ },
+ {
+  "name": "staged-5-10-15-ema",
+  "policy": "conservador-live-v2",
+  "overrides": {
+   "buckets": [
+    {
+     "id": "stables",
+     "preference": 5000,
+     "pools": [
+      "pool:USDC/USDT/100"
+     ]
+    },
+    {
+     "id": "btc-usdc",
+     "preference": 2500,
+     "pools": [
+      "pool:USDC/cbBTC/500"
+     ]
+    },
+    {
+     "id": "risk",
+     "preference": 2500,
+     "pools": [
+      "pool:WETH/USDC/3000"
+     ]
+    }
+   ],
+   "stagedExit": {
+    "step1Bps": 500,
+    "step2Bps": 1000,
+    "step3Bps": 1500,
+    "reentry": "ema",
+    "ladderGapBps": 0
+   }
+  },
+  "engine": {
+   "depth": {
+    "impactBps": 30,
+    "shareBps": 500,
+    "stablesImpactBps": 5
+   },
+   "capUsdc": 10000,
+   "rerange": {
+    "mode": "lazy",
+    "edgeBufferTicks": 100,
+    "edgeBufferBps": 2500,
+    "minDwellSeconds": 1800,
+    "maxWaitSeconds": 21600,
+    "horizonSeconds": 86400,
+    "lvrWeightBps": 10000,
+    "costTest": "off",
+    "maxPerWeek": 2
+   }
+  }
+ },
+ {
+  "name": "staged-9-10-11-ema",
+  "policy": "conservador-live-v2",
+  "overrides": {
+   "buckets": [
+    {
+     "id": "stables",
+     "preference": 5000,
+     "pools": [
+      "pool:USDC/USDT/100"
+     ]
+    },
+    {
+     "id": "btc-usdc",
+     "preference": 2500,
+     "pools": [
+      "pool:USDC/cbBTC/500"
+     ]
+    },
+    {
+     "id": "risk",
+     "preference": 2500,
+     "pools": [
+      "pool:WETH/USDC/3000"
+     ]
+    }
+   ],
+   "stagedExit": {
+    "step1Bps": 900,
+    "step2Bps": 1000,
+    "step3Bps": 1100,
+    "reentry": "ema",
+    "ladderGapBps": 0
+   }
+  },
+  "engine": {
+   "depth": {
+    "impactBps": 30,
+    "shareBps": 500,
+    "stablesImpactBps": 5
+   },
+   "capUsdc": 10000,
+   "rerange": {
+    "mode": "lazy",
+    "edgeBufferTicks": 100,
+    "edgeBufferBps": 2500,
+    "minDwellSeconds": 1800,
+    "maxWaitSeconds": 21600,
+    "horizonSeconds": 86400,
+    "lvrWeightBps": 10000,
+    "costTest": "off",
+    "maxPerWeek": 2
+   }
+  }
+ },
+ {
+  "name": "cppi85-m2",
+  "policy": "conservador-live-v2",
+  "overrides": {
+   "buckets": [
+    {
+     "id": "stables",
+     "preference": 5000,
+     "pools": [
+      "pool:USDC/USDT/100"
+     ]
+    },
+    {
+     "id": "btc-usdc",
+     "preference": 2500,
+     "pools": [
+      "pool:USDC/cbBTC/500"
+     ]
+    },
+    {
+     "id": "risk",
+     "preference": 2500,
+     "pools": [
+      "pool:WETH/USDC/3000"
+     ]
+    }
+   ],
+   "cppi": {
+    "floorBps": 8500,
+    "multiplier": 2
+   }
+  },
+  "engine": {
+   "depth": {
+    "impactBps": 30,
+    "shareBps": 500,
+    "stablesImpactBps": 5
+   },
+   "capUsdc": 10000,
+   "rerange": {
+    "mode": "lazy",
+    "edgeBufferTicks": 100,
+    "edgeBufferBps": 2500,
+    "minDwellSeconds": 1800,
+    "maxWaitSeconds": 21600,
+    "horizonSeconds": 86400,
+    "lvrWeightBps": 10000,
+    "costTest": "off",
+    "maxPerWeek": 2
+   }
+  }
+ },
+ {
+  "name": "static-70-15-15",
+  "policy": "conservador-live-v2",
+  "overrides": {
+   "buckets": [
+    {
+     "id": "stables",
+     "preference": 7000,
+     "pools": [
+      "pool:USDC/USDT/100"
+     ]
+    },
+    {
+     "id": "btc-usdc",
+     "preference": 1500,
+     "pools": [
+      "pool:USDC/cbBTC/500"
+     ]
+    },
+    {
+     "id": "risk",
+     "preference": 1500,
+     "pools": [
+      "pool:WETH/USDC/3000"
+     ]
+    }
+   ]
+  },
+  "engine": {
+   "depth": {
+    "impactBps": 30,
+    "shareBps": 500,
+    "stablesImpactBps": 5
+   },
+   "capUsdc": 10000,
+   "rerange": {
+    "mode": "lazy",
+    "edgeBufferTicks": 100,
+    "edgeBufferBps": 2500,
+    "minDwellSeconds": 1800,
+    "maxWaitSeconds": 21600,
+    "horizonSeconds": 86400,
+    "lvrWeightBps": 10000,
+    "costTest": "off",
+    "maxPerWeek": 2
+   }
+  }
+ },
+ {
+  "name": "cppi75-m2",
+  "policy": "conservador-live-v2",
+  "overrides": {
+   "buckets": [
+    {
+     "id": "stables",
+     "preference": 5000,
+     "pools": [
+      "pool:USDC/USDT/100"
+     ]
+    },
+    {
+     "id": "btc-usdc",
+     "preference": 2500,
+     "pools": [
+      "pool:USDC/cbBTC/500"
+     ]
+    },
+    {
+     "id": "risk",
+     "preference": 2500,
+     "pools": [
+      "pool:WETH/USDC/3000"
+     ]
+    }
+   ],
+   "cppi": {
+    "floorBps": 7500,
+    "multiplier": 2
+   }
+  },
+  "engine": {
+   "depth": {
+    "impactBps": 30,
+    "shareBps": 500,
+    "stablesImpactBps": 5
+   },
+   "capUsdc": 10000,
+   "rerange": {
+    "mode": "lazy",
+    "edgeBufferTicks": 100,
+    "edgeBufferBps": 2500,
+    "minDwellSeconds": 1800,
+    "maxWaitSeconds": 21600,
+    "horizonSeconds": 86400,
+    "lvrWeightBps": 10000,
+    "costTest": "off",
+    "maxPerWeek": 2
+   }
+  }
+ }
+]

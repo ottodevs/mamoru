@@ -198,6 +198,16 @@ describe('windows', () => {
     const test = LAB_WINDOWS.filter((w) => w.split === 'test')
     for (const r of ['crash', 'rally', 'calm']) expect(test.some((w) => w.regime === r)).toBe(true)
   })
+  test('a window after Base left two seconds a block carries its own blocks (#550)', () => {
+    const w = LAB_WINDOWS.find((x) => x.id === 'nov2026')!
+    expect(windowBlocks(w)).toEqual({ fromBlock: 53_664_000, toBlock: 66_120_000 })
+    // 10 min at 200 ms a block, and both ends on the sampling grid.
+    expect(w.step).toBe(3000)
+    expect(w.blocks!.from % w.step).toBe(0)
+    expect(w.blocks!.to % w.step).toBe(0)
+    // The two-second rule would put the window 28 days of blocks short of where the chain has it.
+    expect(blockAt(w.to) - blockAt(w.from)).toBeLessThan((w.blocks!.to - w.blocks!.from) / 5)
+  })
   test('no two windows share a sampled block', () => {
     const spans = LAB_WINDOWS.map(windowBlocks).sort((a, b) => a.fromBlock - b.fromBlock)
     for (let i = 1; i < spans.length; i++) expect(spans[i]!.fromBlock).toBeGreaterThan(spans[i - 1]!.toBlock)
