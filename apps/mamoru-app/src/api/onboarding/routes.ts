@@ -16,6 +16,7 @@ import { ONBOARDING_PER_IP, allow, ipKey } from '../auth/rate-limit.ts'
 import { checkPossession, checkRegistration } from '../auth/registration.ts'
 import { backupFlagsOf, decodeB64url } from '../auth/webauthn.ts'
 import { secondMethodRequired } from '../ops-flags.ts'
+import { credentialOnRecovery } from '../recovery/binding.ts'
 import { PENDING_TTL_MS, insertPending, pendingByCredential, pendingOfUser, pendingView, secondMethod } from './second-method.ts'
 
 async function jsonBody(c: Context): Promise<Record<string, unknown> | null> {
@@ -129,6 +130,8 @@ onboarding.post('/owner', async (c) => {
   // One credential id, one account. Checked before a user row or a cookie exists; the unique index settles a race.
   if (await accountByCredential(db, c.var.settings.chainId, passkey.credentialId)) return notRegistered(c, 'credential id already registered')
   if (await pendingByCredential(db, passkey.credentialId)) return notRegistered(c, 'credential id already waiting for a second method')
+  // otto/mamoru#497: a passkey a recovery names belongs to that recovery's account: one credential, one account.
+  if (await credentialOnRecovery(db, passkey.credentialId)) return notRegistered(c, 'credential id named by a recovery')
 
   const session = await c.var.auth.ensure(c)
   const accountKey = crypto.randomUUID()

@@ -7,6 +7,8 @@ import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/gu
 import { encodeFunctionResult } from 'viem'
 import type { SignInChallenge } from '@mamoru/domain'
 import { safeAbi } from '@mamoru/registry'
+import { createPrivateKey } from 'node:crypto'
+import { PASSKEY_SCALARS } from '../../../../packages/scenarios/webauthn/index.ts'
 import { harness, holdKey, ORIGIN, PASSKEY_A, PASSKEY_B, possessionProof, register } from './helpers.ts'
 
 // otto/mamoru#497: the Worker side of a recovery with the recovery file. No session: an account in scope of the /ops flag
@@ -287,6 +289,29 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect((await signIn(C.credentialId, C)).status).toBe(200)
     w.chain.owners = [owner, ownerC]
     expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(401)
+  })
+
+  test('a credential a recovery names cannot open an account, and an account credential also named by a recovery never signs in', async () => {
+    const w = await world()
+    const c = await challenge(w)
+    expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
+    // The test authenticator holds B's key under NEW's id, so a sign-up with it is otherwise complete.
+    const b64 = (h: string) => Buffer.from(h.slice(2).padStart(64, '0'), 'hex').toString('base64url')
+    holdKey({ ...PASSKEY_B, credentialId: NEW.credentialId }, createPrivateKey({ key: { kty: 'EC', crv: 'P-256', d: b64(PASSKEY_SCALARS.a2), x: b64(PASSKEY_B.x), y: b64(PASSKEY_B.y) }, format: 'jwk' }))
+    // Sign-up with the recovery's new credential (B's key, NEW's id): refused before anything is written.
+    const signup = await register(w.h, { ...PASSKEY_B, credentialId: NEW.credentialId }, { ip: '198.51.100.20' })
+    expect(signup.status).toBe(400)
+    // The same sign-up where no recovery names that id goes through: the refusal above is the recovery's.
+    const clean = await world({ flag: 'off' })
+    expect((await register(clean.h, { ...PASSKEY_B, credentialId: NEW.credentialId }, { ip: '198.51.100.21' })).status).toBe(201)
+    expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM accounts WHERE passkey_credential_id = ?').get(NEW.credentialId)).toEqual({ n: 0 })
+    // An account's own credential that a recovery row also names (only possible around the checks): neither signs in.
+    w.h.db.raw.query('DROP INDEX guardian_recovery_challenges_credential').run()
+    w.h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id, passkey_x, passkey_y) VALUES (?, 'another-account', 'x', 0, 1, ?, ?, ?, ?)`).run('w'.repeat(43), owner, PASSKEY_A.credentialId, NEW.x, NEW.y)
+    const ch = (await (await w.h.post('/api/auth/challenge', {})).json()) as SignInChallenge
+    const p = await possessionProof(PASSKEY_A, ch)
+    const res = await w.h.request('/api/auth/signin', { method: 'POST', body: JSON.stringify({ ...p, credentialId: PASSKEY_A.credentialId }), headers: { 'content-type': 'application/json', origin: ORIGIN } })
+    expect(res.status).toBe(401)
   })
 
   test('a credential named by recoveries of two accounts never signs in (refused as ambiguous, even without the index)', async () => {
