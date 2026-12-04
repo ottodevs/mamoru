@@ -1135,7 +1135,7 @@ export async function bootOperator(o: BootOptions) {
   syncYieldLedger()
   let followTimer: ReturnType<typeof setInterval> | null = null
   if (shadowFollow) {
-    shadowFollow.tick()
+    if (!shadowFollow.tick()) console.log(`[shadow] could not take the live state before the engines resume: ${shadowFollow.stats.lastError}`)
     followTimer = setInterval(() => shadowFollow.tick(), SHADOW_FOLLOW_MS)
     console.log(`[shadow] follows ${shadowFollow.liveFile} every ${SHADOW_FOLLOW_MS / 1000} s (read only)`)
   }

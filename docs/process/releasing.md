@@ -192,8 +192,10 @@ of the chain). The runner compares both logs over the window the shadow ran and 
   apart (`excludedAfterLiveOp`): 2 min on Base (the op in flight reaches the shadow within seconds; the 2 min cover the
   send landing while the two read blocks apart), 6 min on Monad (each side reads whether an op landed from its own 5 min
   snapshot loop).
-- The verdict keeps `follow` (/metrics `shadowFollow`). A shadow that did not say how it followed, could not read the
-  live state at the end, or last took it more than 30 s before the end cannot say **agree**: insufficient.
+- The verdict keeps `follow` (/metrics `shadowFollow`). A live state file the new build read and could not parse is
+  **diverge** (that build would not load its own state on a restart). A shadow that did not say how it followed, could
+  not read the live state at the end, last took it more than 30 s before the end, or went more than 60 s without a good
+  take anywhere in the run cannot say **agree**: insufficient.
 - **agree**: at least 30 pairs covering at least 80 % of the live reviews not left out, at least 97 % of the pairs the
   same, no same-input divergence, shadow engine errors (reviews that threw or failed to observe) at most 10 % of its
   reviews, and every proposal that would have opened an op matched by one of the same kind and pool on the other side
