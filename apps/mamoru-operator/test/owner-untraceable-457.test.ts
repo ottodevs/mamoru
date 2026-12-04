@@ -32,6 +32,8 @@ function setup() {
       { opId: 'own-2-exit', kind: 'exit', state: 'failed', code: 'OWNER_TX_ERROR', updatedAt: HOURS(2) },
       // Nothing kept, but under an hour old: a stop among these still counts as in flight, so not yet.
       { opId: 'own-3-exit', kind: 'exit', state: 'failed', code: 'OWNER_TX_ERROR', updatedAt: HOURS(0.5) },
+      // A renewal with nothing kept, two days old: settled, its grants still revoked by a stop.
+      { opId: 'own-5-renew', kind: 'renew', state: 'failed', code: 'OWNER_TX_ERROR', ownerGrants: [{ name: 'enter-swap', permissionId: '0xdd' }], updatedAt: HOURS(48) },
       // Its Safe tx hash and nonce kept: the chain can still answer for it, left to reconciliation as before.
       { opId: 'own-4-renew', kind: 'renew', state: 'failed', code: 'OWNER_TX_ERROR', safeTxHash: SAFE_TX, safeNonce: '3', ownerGrants: [{ name: 'enter-swap', permissionId: '0xcc' }], updatedAt: HOURS(48) },
     ],
@@ -80,6 +82,7 @@ describe('otto/mamoru#457: owner ops with nothing to match on chain', () => {
     expect(code('own-2-exit')).toMatchObject({ state: 'failed', code: OWNER_TX_UNTRACEABLE })
     expect(code('own-3-exit')).toMatchObject({ state: 'failed', code: 'OWNER_TX_ERROR' })
     expect(code('own-4-renew')).toMatchObject({ state: 'failed', code: 'OWNER_TX_ERROR' })
+    expect(code('own-5-renew')).toMatchObject({ state: 'failed', code: OWNER_TX_UNTRACEABLE })
     // A second pass leaves the settled ones alone.
     const before = code('own-1-activate').updatedAt
     await quiet(() => op.reconcileOwner(acc))
@@ -92,5 +95,23 @@ describe('otto/mamoru#457: owner ops with nothing to match on chain', () => {
     const revokes = (op as unknown as { stopRevokes(a: AccountState): string[] }).stopRevokes(acc)
     expect(revokes).toContain('0xbb')
     expect(revokes).toContain('0xcc')
+    expect(revokes).toContain('0xdd')
+  })
+
+  test('a stop with nothing kept still counts as in flight for its hour; settled after it, it no longer does', async () => {
+    const { acc, op } = setup()
+    const inFlight = () => (op as unknown as { stopInFlight(a: AccountState): boolean }).stopInFlight(acc)
+    await quiet(() => op.reconcileOwner(acc))
+    expect(acc.ops.find((o) => o.opId === 'own-3-exit')).toMatchObject({ code: 'OWNER_TX_ERROR' })
+    expect(inFlight()).toBe(true)
+    acc.ops.find((o) => o.opId === 'own-3-exit')!.updatedAt = HOURS(1.5)
+    await quiet(() => op.reconcileOwner(acc))
+    expect(acc.ops.find((o) => o.opId === 'own-3-exit')).toMatchObject({ code: OWNER_TX_UNTRACEABLE })
+    expect(inFlight()).toBe(false)
+  })
+
+  test('a Safe nonce stored as null or empty is nothing kept', () => {
+    expect(untraceable({ opId: 'own-1-exit', kind: 'exit', state: 'failed', updatedAt: '', safeNonce: null } as unknown as StoredOp)).toBe(true)
+    expect(untraceable({ opId: 'own-1-exit', kind: 'exit', state: 'failed', updatedAt: '', safeNonce: '' } as StoredOp)).toBe(true)
   })
 })

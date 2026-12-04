@@ -241,7 +241,7 @@ export const OWNER_TX_UNTRACEABLE = 'OWNER_TX_UNTRACEABLE'
 /** An owner op whose outcome the chain may still hold: an unread receipt, or one settled untraceable (otto/mamoru#457). */
 const unresolvedOwner = (o: OpView): boolean => o.state === 'failed' && (o.code === RECEIPT_UNKNOWN || o.code === OWNER_TX_UNTRACEABLE)
 /** otto/mamoru#457: nothing kept that the chain could answer for (no tx hash, Safe tx hash or Safe nonce). */
-export const untraceable = (o: StoredOp): boolean => !o.txHash && !o.safeTxHash && o.safeNonce === undefined
+export const untraceable = (o: StoredOp): boolean => !o.txHash && !o.safeTxHash && (o.safeNonce == null || o.safeNonce === '')
 /** Armed activations retry this many times across watcher passes before failing visibly. */
 const ARM_MAX_TRIES = 20
 /**
