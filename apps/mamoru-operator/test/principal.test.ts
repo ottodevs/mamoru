@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { encodeAbiParameters, encodeEventTopics, parseAbi, zeroAddress, type Address, type Hex, type Log } from 'viem'
-import { address, baseRegistry } from '@mamoru/registry'
+import { address, baseRegistry, entryPointV07Abi } from '@mamoru/registry'
 import { livePool } from '../src/chain.ts'
-import { principalFromLogs } from '../src/principal.ts'
+import { ownMint, principalFromLogs } from '../src/principal.ts'
 
 // otto/mamoru#519: the principal moves of an op, read from the receipt the operator already reads. Fixtures are the
 // events a real mint, re-range and exit emit: the pool's Mint/Burn (owner = position manager) right before the manager's
@@ -65,5 +65,28 @@ describe('only the Safe\'s own positions (review of #538)', () => {
   test('with `owned`, another position\'s moves in the same transaction are left out', () => {
     const logs = [poolMint(1n, 2n), minted(9n, OTHER), increase(9n, 1n, 2n), poolMint(3n, 4n), increase(7n, 3n, 4n)]
     expect(principalFromLogs(logs, SAFE, baseRegistry, new Set(['7'])).map((m) => m.tokenId)).toEqual(['7'])
+  })
+})
+
+describe('ownMint (security reviews of #538)', () => {
+  const EP = address('EntryPointV07', baseRegistry)
+  const pe = baseRegistry.entries.find((e) => e.name === POOL_NAME) as { token0: string; token1: string }
+  const T0 = address(pe.token0 as never, baseRegistry)
+  const T1 = address(pe.token1 as never, baseRegistry)
+  const erc20 = parseAbi(['event Transfer(address indexed from, address indexed to, uint256 value)'])
+  const pay = (token: Address, from: Address, to: Address, v: bigint) => log(token, encodeEventTopics({ abi: erc20, eventName: 'Transfer', args: { from, to } }) as Hex[], encodeAbiParameters([{ type: 'uint256' }], [v]))
+  const userOp = (sender: Address, success = true) =>
+    log(EP, encodeEventTopics({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', args: { userOpHash: `0x${'ab'.repeat(32)}`, sender, paymaster: zeroAddress } }) as Hex[], encodeAbiParameters([{ type: 'uint256' }, { type: 'bool' }, { type: 'uint256' }, { type: 'uint256' }], [0n, success, 1n, 1n]))
+  const mintBy = (sender: Address, payer: Address, p0: bigint, p1: bigint, success = true) => [poolMint(10n, 20n), pay(T0, payer, POOL, p0), pay(T1, payer, POOL, p1), minted(7n), increase(7n, 10n, 20n), userOp(sender, success)]
+
+  test('the Safe\'s own userOp paying the minted pool exactly: its own, with the pool', () => {
+    expect(ownMint(mintBy(SAFE, SAFE, 10n, 20n), SAFE, baseRegistry, '7')).toBe(POOL_NAME)
+  })
+  test('another sender, a failed userOp, someone else paying, or amounts that do not match: not its own', () => {
+    expect(ownMint(mintBy(OTHER, SAFE, 10n, 20n), SAFE, baseRegistry, '7')).toBeNull()
+    expect(ownMint(mintBy(SAFE, SAFE, 10n, 20n, false), SAFE, baseRegistry, '7')).toBeNull()
+    expect(ownMint(mintBy(SAFE, OTHER, 10n, 20n), SAFE, baseRegistry, '7')).toBeNull()
+    expect(ownMint(mintBy(SAFE, SAFE, 0n, 0n), SAFE, baseRegistry, '7')).toBeNull()
+    expect(ownMint(mintBy(SAFE, SAFE, 10n, 19n), SAFE, baseRegistry, '7')).toBeNull()
   })
 })

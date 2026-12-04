@@ -12,15 +12,16 @@
 // - Resumable: every read of a window is kept on the account (the window in progress), so a run with any budget goes on
 //   where the last one stopped; the cursor moves only with a whole window. A hard cap of reads per run, whatever the Safe
 //   holds, and `hold()` checked before every read.
-// - Only the Safe's own positions: a mint in a transaction where the Safe itself paid tokens. Position NFTs minted to it
-//   by anyone else (airdrops) are never read further and never hold `complete` back (security review of #538).
+// - Only the Safe's own positions (security reviews of #538): a mint the Safe sent and paid, exactly, to the minted pool
+//   (principal.ts ownMint, on the mint's receipt, read only when the Safe paid a non-zero amount in that transaction).
+//   Position NFTs minted to it by anyone else are never read further and never hold `complete` back.
 // - Where the history starts: the Safe's oldest known block (oldest deposit, op or flow cover). A start found earlier than
 //   the one scanned restarts the scan from it (moves are idempotent by `<txHash>:<logIndex>`). Complete only from a
 //   proven start: the flow cover's verified first block (the Safe had no code before it, flow-cover.ts verifyCovers).
 // Logs are read with eth_getLogs through the operator's proxy, which asks HyperSync first and the RPC providers after.
 import { decodeEventLog, keccak256, pad, parseAbi, toHex, type Address, type Hex, type Log } from 'viem'
 import { address, type Registry } from '@mamoru/registry'
-import { principalFromLogs, type PrincipalMove } from './principal.ts'
+import { ownMint, type PrincipalMove } from './principal.ts'
 
 const npmAbi = parseAbi([
   'event IncreaseLiquidity(uint256 indexed tokenId, uint128 liquidity, uint256 amount0, uint256 amount1)',
@@ -51,7 +52,7 @@ export type ScanMove = PrincipalMove & { txHash: string; block: string; t: numbe
  */
 export type ScanWindow = { to: string; head: string; mints?: { id: string; tx: string }[]; paid?: string[]; chunk: number; raw: RawLog[]; times: Record<string, number> }
 /** Kept on the account. `proven`: `from` is the Safe's verified first block. `tokens`: the Safe's own positions only. */
-export type PrincipalScan = { from: string; proven: boolean; through: string | null; caught: boolean; tokens: Record<string, { pool: string | null; mintTx: string }>; moves: ScanMove[]; window?: ScanWindow }
+export type PrincipalScan = { from: string; proven: boolean; through: string | null; caught: boolean; tokens: Record<string, { pool: string | null; mintTx: string }>; moves: ScanMove[]; window?: ScanWindow; /** Token ids minted to the Safe that are not its own (ownMint said no): never read again. */ rejected?: string[] }
 
 export type ScanDeps = {
   logs(filter: { address: Address | Address[]; topics: (Hex | Hex[] | null)[] }, from: bigint, to: bigint): Promise<RawLog[]>
@@ -102,6 +103,7 @@ export async function scanStep(state: PrincipalScan, safe: Address, registry: Re
     budget.left--
   }
   const tokens = { ...state.tokens }
+  let rejectedOut = state.rejected
   const npm = address('NonfungiblePositionManager', registry)
   const from = state.through === null ? BigInt(state.from) : BigInt(state.through) + 1n
   let w: ScanWindow | undefined = state.window ? { ...state.window, raw: [...state.window.raw], times: { ...state.window.times } } : undefined
@@ -119,26 +121,29 @@ export async function scanStep(state: PrincipalScan, safe: Address, registry: Re
       w.mints = (await deps.logs({ address: npm, topics: [TRANSFER, ZERO, pad(safe.toLowerCase() as Hex, { size: 32 })] }, from, to)).map((m) => ({ id: big(m.topics[3]!).toString(), tx: m.transactionHash.toLowerCase() }))
     }
     if (!w.paid) {
-      // The transactions in which the Safe itself paid tokens: its own mints are among them, an airdrop is not.
+      // The transactions in which the Safe paid a non-zero amount of a token: the only ones worth a receipt read (a
+      // zero-value transferFrom anyone can make is not a payment).
       spend()
-      w.paid = [...new Set((await deps.logs({ address: tokenAddresses(registry), topics: [TRANSFER, pad(safe.toLowerCase() as Hex, { size: 32 })] }, from, to)).map((l) => l.transactionHash.toLowerCase()))]
+      w.paid = [...new Set((await deps.logs({ address: tokenAddresses(registry), topics: [TRANSFER, pad(safe.toLowerCase() as Hex, { size: 32 })] }, from, to)).filter((l) => l.data !== '0x' && BigInt(l.data) > 0n).map((l) => l.transactionHash.toLowerCase()))]
     }
     const paid = new Set(w.paid)
-    for (const m of w.mints) if (!tokens[m.id] && paid.has(m.tx)) tokens[m.id] = { pool: null, mintTx: m.tx }
+    const rejected = new Set(state.rejected ?? [])
+    // Each candidate's mint receipt says whether it is the Safe's own (principal.ts ownMint: sent by the Safe, paid by it
+    // to the minted pool exactly). One read each, before any of its moves is read.
+    for (const m of w.mints) {
+      if (tokens[m.id] || rejected.has(m.id) || !paid.has(m.tx)) continue
+      spend()
+      const r = await deps.receipt(m.tx as Hex)
+      if (!r) throw new Error(`mint receipt ${m.tx} not found`)
+      const pool = ownMint(r.logs, safe, registry, m.id)
+      if (pool === null) rejected.add(m.id)
+      else tokens[m.id] = { pool, mintTx: m.tx }
+    }
+    if (rejected.size) rejectedOut = [...rejected]
     const ids = Object.keys(tokens).sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1))
     for (; w.chunk * TOKEN_IDS_PER_READ < ids.length; w.chunk++) {
       spend()
       w.raw.push(...(await deps.logs({ address: npm, topics: [[INCREASE, DECREASE], ids.slice(w.chunk * TOKEN_IDS_PER_READ, (w.chunk + 1) * TOKEN_IDS_PER_READ).map((x) => pad(toHex(BigInt(x)), { size: 32 }))] }, from, to)))
-    }
-    for (const id of new Set(w.raw.map((l) => big(l.topics[1]!).toString()))) {
-      const tk = tokens[id]
-      if (!tk || tk.pool !== null) continue
-      spend()
-      const r = await deps.receipt(tk.mintTx as Hex)
-      if (!r) throw new Error(`mint receipt ${tk.mintTx} not found`)
-      const own = principalFromLogs(r.logs, safe, registry, new Set([id])).find((m) => m.tokenId === id && m.dir === 'in')
-      // A pool not in the registry: its moves cannot be priced; kept as '' (the account is then not complete).
-      tokens[id] = { ...tk, pool: own?.pool ?? '' }
     }
     const moves: ScanMove[] = []
     for (const l of [...w.raw].sort((a, b) => Number(big(a.blockNumber) - big(b.blockNumber)) || Number(big(a.logIndex) - big(b.logIndex)))) {
@@ -163,11 +168,11 @@ export async function scanStep(state: PrincipalScan, safe: Address, registry: Re
     const known = new Set(state.moves.map((m) => `${m.txHash}:${m.logIndex}`))
     const { window: _done, ...rest } = state
     // Caught once a window ends at the head read when it started; the next run asks the head again.
-    return { ...rest, tokens, through: w.to, caught: BigInt(w.to) >= BigInt(w.head), moves: [...state.moves, ...moves.filter((m) => !known.has(`${m.txHash}:${m.logIndex}`))] }
+    return { ...rest, tokens, ...(rejectedOut ? { rejected: rejectedOut } : {}), through: w.to, caught: BigInt(w.to) >= BigInt(w.head), moves: [...state.moves, ...moves.filter((m) => !known.has(`${m.txHash}:${m.logIndex}`))] }
   } catch (e) {
     if (!(e instanceof OutOfBudget)) throw e
     // Keep everything read so far; the next run goes on from here.
-    return { ...state, tokens, ...(w ? { window: w } : {}) }
+    return { ...state, tokens, ...(rejectedOut ? { rejected: rejectedOut } : {}), ...(w ? { window: w } : {}) }
   }
 }
 
