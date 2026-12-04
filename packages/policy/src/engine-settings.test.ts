@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  volatileExposureOf,
   bridgeStuckAfterOf,
   canonicalSettingsJson,
   DEFAULT_BRIDGE_STUCK_AFTER_MIN,
@@ -379,5 +380,40 @@ describe('bridge.stuckAfterMin', () => {
     expect(of({ sending: '40', burned: 40.5 })).toEqual(DEFAULT_BRIDGE_STUCK_AFTER_MIN)
     expect(of(null)).toEqual(DEFAULT_BRIDGE_STUCK_AFTER_MIN)
     expect(of({ sending: 20, burned: 1440 })).toEqual({ sending: 20, burned: 1440 })
+  })
+})
+
+describe('exposure (otto/mamoru#552)', () => {
+  const withX = (x: unknown) => ({ ...DEFAULT_ENGINE_SETTINGS, exposure: x }) as unknown as EngineSettings
+
+  test('a whole number from 0 to 10000 and nothing else', () => {
+    for (const ok of [0, 1, 6000, 10_000]) expect(validateEngineSettings(withX({ volatileBps: ok }))).toEqual([])
+    for (const bad of [-1, 10_001, 6000.5, '6000', null, undefined]) expect(validateEngineSettings(withX({ volatileBps: bad }))).toEqual(['exposure.volatileBps must be a whole number from 0 to 10000'])
+    for (const bad of [null, 6000, [], { volatileBps: 6000, btcBps: 0 }]) expect(validateEngineSettings(withX(bad))).toEqual(['exposure must be { volatileBps }'])
+  })
+
+  test('settings without the key keep their canonical JSON: stored versions keep their hash', () => {
+    expect(canonicalSettingsJson(DEFAULT_ENGINE_SETTINGS)).not.toContain('exposure')
+    expect(validateEngineSettings(DEFAULT_ENGINE_SETTINGS)).toEqual([])
+  })
+
+  test('the policy carries a share under 10000 and nothing otherwise; a damaged value is the whole weight', () => {
+    expect(withEngineSettings(conservadorLiveV2, withX({ volatileBps: 6000 })).volatileExposureBps).toBe(6000)
+    expect(withEngineSettings(conservadorLiveV2, withX({ volatileBps: 0 })).volatileExposureBps).toBe(0)
+    expect(withEngineSettings(conservadorLiveV2, withX({ volatileBps: 10_000 })).volatileExposureBps).toBeUndefined()
+    expect(withEngineSettings(conservadorLiveV2, DEFAULT_ENGINE_SETTINGS).volatileExposureBps).toBeUndefined()
+    // Whatever the settings came from: never a sale from a value the validator would refuse.
+    for (const bad of [-1, 10_001, 0.5, '0', null]) expect(volatileExposureOf(withX({ volatileBps: bad }))).toBe(10_000)
+    expect(volatileExposureOf(withX(null))).toBe(10_000)
+    // The engine policy without the setting is the same object it was before it existed.
+    expect(policyHash(withEngineSettings(conservadorLiveV2, DEFAULT_ENGINE_SETTINGS))).toBe(policyHash(withEngineSettings(conservadorLiveV2, withX({ volatileBps: 10_000 }))))
+  })
+
+  test('the confirm screen says what moves: a cut sells, the brake closes everything, a rise buys back', () => {
+    const cut = riskyChanges(DEFAULT_ENGINE_SETTINGS, withX({ volatileBps: 6000 }))
+    expect(cut).toEqual(['the volatile buckets are cut to 60% of their weight: positions are reduced and the token sold for USDC'])
+    expect(riskyChanges(withX({ volatileBps: 6000 }), withX({ volatileBps: 0 }))).toEqual(['every pool position is closed, its volatile token sold for USDC, and no new money goes into the pools'])
+    expect(riskyChanges(withX({ volatileBps: 0 }), DEFAULT_ENGINE_SETTINGS)).toEqual(['the volatile buckets go back to 100% of their weight: USDC buys the volatile tokens at the current price'])
+    expect(riskyChanges(withX({ volatileBps: 6000 }), withX({ volatileBps: 6000 }))).toEqual([])
   })
 })

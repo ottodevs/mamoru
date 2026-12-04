@@ -112,6 +112,16 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     labGuards.push({ bucket: b.id, code: 'RISK_STAGED_EXIT', value: out })
     stagedDrift[b.id] = STAGED_DRIFT_BPS
   }
+  // otto/mamoru#552: under an exposure setting every pool bucket follows its new weight at the staged exit's 1-point
+  // band (the usual 5 points would leave a fifth of a 25 % bucket where it was), and at 0 it is emptied altogether.
+  // Kept apart from `stagedDrift`: that one also holds a pool still for merges, which a standing exposure must not.
+  const exposureDrift: Partial<Record<string, number>> = {}
+  const emptied = new Set<string>()
+  if (given.volatileExposureBps !== undefined) for (const b of given.buckets) {
+    if (b.id === 'stables' || !b.pools[0] || b.preference === 0) continue
+    exposureDrift[b.id] = STAGED_DRIFT_BPS
+    if (given.volatileExposureBps === 0) emptied.add(b.id)
+  }
 
   // Plan §9, step 10 and FR-DEC-009: annotations for every position, harvest only for managed ones.
   const harvests: Proposal[] = []
@@ -262,7 +272,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   } else {
     // Lab (#101 round 3): the depeg exit goes before anything else.
     const exit = depegged ? depegExitOf(obs, policy, depegged) : null
-    const lab = depegged || policy.stagedExit ? { ...(depegged ? { skip: new Set([depegged.name]) } : {}), driftBps: stagedDrift } : undefined
+    const lab = depegged || policy.stagedExit || given.volatileExposureBps !== undefined ? { ...(depegged ? { skip: new Set([depegged.name]) } : {}), driftBps: { ...exposureDrift, ...stagedDrift }, ...(emptied.size > 0 ? { emptied } : {}) } : undefined
     // otto/mamoru#220: a second position in a pool is folded into the other before fees or weights are looked at.
     // Never in a pool the guards hold still: depegged, frozen by a fall, or under a staged exit.
     const still = new Set([...(depegged ? [depegged.name] : []), ...policy.buckets.filter((b) => frozen.has(b.id) || stagedDrift[b.id] !== undefined).flatMap((b) => b.pools)])

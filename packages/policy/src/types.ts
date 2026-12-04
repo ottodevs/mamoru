@@ -231,6 +231,13 @@ export type PolicyVersion = {
    */
   chainExit?: true
   /**
+   * otto/mamoru#552: the share of every volatile bucket's preference in force, in basis points (the engine settings'
+   * `exposure`, `withEngineSettings`); the rest goes to the Stable bucket (`weightTargets`). 0 leaves the pool buckets:
+   * they are emptied and take no entry. Absent: the preferences as they are. Never part of a grant: it only asks for
+   * less of what the signed policy allows, and like `chainExit` it rides on the policy the engine decides with.
+   */
+  volatileExposureBps?: number
+  /**
    * Lab only (#101, range geometry): where a new range sits around the price and how wide it is. Absent: the
    * centred range of `range.widthTicks` / `widthTicksByPool`, byte for byte. A pool with a `widthTicksByPool` entry
    * (the stables pool) keeps that width and is never skewed.

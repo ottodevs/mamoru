@@ -53,6 +53,14 @@ export type EngineSettings = {
    * end). Monad (143) only. At most one entry per chain. Absent = none, so older versions keep their hash.
    */
   chainExit?: ChainExit[]
+  /**
+   * otto/mamoru#552: how much of the policy's volatile weight is in force, `volatileBps` of 10000. The pool buckets'
+   * preferences are multiplied by it and the difference goes to the Stable bucket: a bucket over its new weight is
+   * reduced, its volatile token sold for the savings asset and the savings placed, all by the ordinary operations and
+   * within the sessions the owner signed. 0 empties the pool buckets and keeps them empty (the brake); 6000 turns
+   * 50/25/25 into 70/15/15. Absent = 10000, so older versions keep their hash.
+   */
+  exposure?: { volatileBps: number }
 }
 
 /** otto/mamoru#415: one chain's pause of new money into its volatile buckets. */
@@ -112,6 +120,8 @@ export const ENGINE_SETTINGS_BOUNDS = {
   // otto/mamoru#415: an end in unix seconds from 2026-01-01 to 2100-01-01 (a value in ms is refused), on at most 4 chains.
   pauseUntil: { min: 1_767_225_600, max: 4_102_444_800 },
   pauseChains: { min: 1, max: 4 },
+  // otto/mamoru#552: a share of the signed volatile weight, never more than it.
+  volatileBps: { min: 0, max: 10_000 },
 } as const
 
 export const DEFAULT_ENGINE_SETTINGS: EngineSettings = {
@@ -181,7 +191,7 @@ export function validateEngineSettings(s: unknown): string[] {
   const errors: string[] = []
   if (!s || typeof s !== 'object' || Array.isArray(s)) return ['settings must be an object']
   const o = s as Record<string, unknown>
-  for (const k of Object.keys(o)) if (!['depth', 'capUsdc', 'guard', 'rerange', 'bridgeOut', 'minEntry', 'bridge', 'entryPause', 'chainExit'].includes(k)) errors.push(`unknown setting ${k}`)
+  for (const k of Object.keys(o)) if (!['depth', 'capUsdc', 'guard', 'rerange', 'bridgeOut', 'minEntry', 'bridge', 'entryPause', 'chainExit', 'exposure'].includes(k)) errors.push(`unknown setting ${k}`)
   if (o.bridgeOut !== undefined) {
     const b = o.bridgeOut as Record<string, unknown> | null
     if (!b || typeof b !== 'object' || Array.isArray(b) || Object.keys(b).some((k) => k !== 'enabled') || typeof b.enabled !== 'boolean') errors.push('bridgeOut must be { enabled: true | false }')
@@ -229,6 +239,11 @@ export function validateEngineSettings(s: unknown): string[] {
         seen.add(r.chainId)
       })
     }
+  }
+  if (o.exposure !== undefined) {
+    const x = o.exposure as Record<string, unknown> | null
+    if (!x || typeof x !== 'object' || Array.isArray(x) || Object.keys(x).some((k) => k !== 'volatileBps')) errors.push('exposure must be { volatileBps }')
+    else inRange(errors, 'exposure.volatileBps', x.volatileBps, B.volatileBps)
   }
   if (o.minEntry !== undefined) {
     const m = o.minEntry as Record<string, unknown> | null
@@ -352,6 +367,11 @@ export function riskyChanges(from: EngineSettings, to: EngineSettings): string[]
   // money back in.
   for (const t of to.chainExit ?? []) if (!(from.chainExit ?? []).some((f) => f.chainId === t.chainId)) out.push(`every pool position on chain ${t.chainId} is closed and its volatile token sold for USDC`)
   for (const f of from.chainExit ?? []) if (!(to.chainExit ?? []).some((t) => t.chainId === f.chainId)) out.push(`new money goes into the pools on chain ${f.chainId} again`)
+  // otto/mamoru#552: less volatile weight sells part of every pool position; more buys it back at today's price.
+  const xf = volatileExposureOf(from)
+  const xt = volatileExposureOf(to)
+  if (xt < xf) out.push(xt === 0 ? 'every pool position is closed, its volatile token sold for USDC, and no new money goes into the pools' : `the volatile buckets are cut to ${xt / 100}% of their weight: positions are reduced and the token sold for USDC`)
+  if (xt > xf) out.push(`the volatile buckets go back to ${xt / 100}% of their weight: USDC buys the volatile tokens at the current price`)
   if (!from.bridgeOut?.enabled && to.bridgeOut?.enabled) out.push('owners can move USDC from Ethereum to Base, and the relayer pays the Ethereum gas')
   if (from.depth && to.depth) {
     if (to.depth.impactBps > from.depth.impactBps) out.push('entries may move the pool price more')
@@ -441,6 +461,10 @@ export function withEngineSettings(p: PolicyVersion, s: EngineSettings): PolicyV
   // otto/mamoru#427: a policy on an exited chain unwinds its pools. Off means off, as above.
   if (chainExitOf(p, s)) out = { ...out, chainExit: true }
   else if (out.chainExit) out = { ...out, chainExit: undefined }
+  // otto/mamoru#552: the whole weight is no rule at all. Off means off, as above.
+  const exposure = volatileExposureOf(s)
+  if (exposure < 10_000) out = { ...out, volatileExposureBps: exposure }
+  else if (out.volatileExposureBps !== undefined) out = { ...out, volatileExposureBps: undefined }
   if (s.guard.enabled) {
     const ids = new Set(p.buckets.map((b) => b.id))
     const byBucket: NonNullable<PolicyVersion['guards']>['byBucket'] = {}
@@ -449,6 +473,17 @@ export function withEngineSettings(p: PolicyVersion, s: EngineSettings): PolicyV
     out = { ...out, guards: { byBucket } }
   }
   return out
+}
+
+/**
+ * otto/mamoru#552: the volatile weight in force under these settings, in basis points of the policy's own. Clamped here
+ * whatever the settings came from (D1, last-known-good, the local file): anything that is not a whole number within
+ * the bounds is the whole weight, so a damaged value never sells anything.
+ */
+export function volatileExposureOf(s: EngineSettings): number {
+  const v = (s.exposure as { volatileBps?: unknown } | undefined)?.volatileBps
+  const { min, max } = ENGINE_SETTINGS_BOUNDS.volatileBps
+  return typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max ? v : max
 }
 
 /** Base (8453): the chain of every policy without `sourceChainId`. */
