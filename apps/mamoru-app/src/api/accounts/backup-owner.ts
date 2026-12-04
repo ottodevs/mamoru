@@ -136,8 +136,12 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     }
   }
 
-  /** A signed POST of `/api/accounts/<key>/<what>` at the operator of the row's chain. */
-  const operatorPost = async (c: Context<AppEnv>, row: AccountRow, what: string, body: string): Promise<{ status: number; text: string; type: string } | Response> => {
+  /**
+   * A signed POST of `/api/accounts/<key>/<what>` at the operator of the row's chain. `lost` answers a call that was
+   * started and got no answer (a timeout, a dropped connection): by then the request may have reached the operator, so
+   * only a call that never started says "Nothing was sent" for the caller.
+   */
+  const operatorPost = async (c: Context<AppEnv>, row: AccountRow, what: string, body: string, lost?: () => Promise<Response>): Promise<{ status: number; text: string; type: string } | Response> => {
     const env = c.env
     const operatorUrl = operatorUrlFor(env, row.chain_id)
     if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
@@ -155,6 +159,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       return { status: res.status, text: await res.text(), type: res.headers.get('content-type') ?? 'application/json' }
     } catch (e) {
       console.error('operator unreachable', e instanceof Error ? e.message : String(e))
+      if (lost) return lost()
       return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
     }
   }
@@ -286,7 +291,22 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     // prepare it refused to name stays held at the operator; its add is not sent. The caller's own field is never trusted.
     const named = await ownerSetRow(c.env.DB, row)
     if (!named) return apiError(c, 409, 'This backup is not the one your account is adding now. Nothing was sent. Start again.', 'BACKUP_NOT_NAMED')
-    const r = await operatorPost(c, row, 'backup-owner', JSON.stringify({ ...body, namedBackup: named.backup }))
+    // otto/mamoru#540: the operator's submit can outlast OPERATOR_TIMEOUT_MS (the relayer's receipt wait, then the
+    // confirmation depth), and the add it sent may land. No answer is not "nothing was sent": it reads as pending, like
+    // the operator's own BACKUP_PENDING. The operator keeps the add in flight and holds owner changes until the chain
+    // settles it (docs/backup-owner-in-flight.md); the home is read here once in case it already landed, and otherwise the
+    // next prepare or sibling build check records it (settleOwnerSet).
+    const lost = async () => {
+      console.error(`[backup-owner] ${row.account_key}: submit of ${named.backup} got no answer from the operator; reported pending`)
+      try {
+        const s = await settleOwnerSet(c.env, chainFetch, row, c.var.now().toISOString())
+        if (s.state === 'unsettled') console.error(`backup-owner owner set not recorded for ${row.account_key}: ${s.why}`)
+      } catch (e) {
+        console.error(`backup-owner owner set not recorded for ${row.account_key}: ${e instanceof Error ? e.message : String(e)}`)
+      }
+      return apiError(c, 503, 'Mamoru did not hear back in time. Adding your backup may have been sent and is not confirmed yet. Nothing else changes on your account until it is; check again in a few minutes.', 'BACKUP_PENDING')
+    }
+    const r = await operatorPost(c, row, 'backup-owner', JSON.stringify({ ...body, namedBackup: named.backup }), lost)
     if (r instanceof Response) return r
     if (r.status === 200) {
       try {

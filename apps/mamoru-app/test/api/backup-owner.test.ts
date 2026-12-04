@@ -330,6 +330,45 @@ describe('backup owner relay, Worker side (#507)', () => {
     expect(w.recorded(o.accountKey)).toEqual(after)
   })
 
+  test('#540: a submit the operator does not answer in time reads as pending, never as "nothing was sent"; an add already on chain is recorded', async () => {
+    const w = world()
+    const o = await w.owner()
+    expect((await o.post('/prepare', await proofBody(await challenge(o)))).status).toBe(200)
+    const timeout = () => {
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    }
+    const submit = () => o.post('', { prepareId: 'p1', authenticatorData: 'a', clientDataJSON: 'b', signature: 'c' })
+    // not mined yet: pending, nothing recorded
+    w.chain.owners = [SIGNER]
+    w.onSubmit(timeout)
+    const res = await submit()
+    expect(res.status).toBe(503)
+    const body = (await res.json()) as { code: string; error: string }
+    expect(body.code).toBe('BACKUP_PENDING')
+    expect(body.error).not.toContain('Nothing was sent')
+    expect(w.recorded(o.accountKey)).toBeNull()
+    // a dropped connection after the call started is the same unknown
+    w.onSubmit(() => {
+      throw new TypeError('Network connection lost.')
+    })
+    expect(((await (await submit()).json()) as { code: string }).code).toBe('BACKUP_PENDING')
+    // the add landed while the Worker waited: still pending to the caller, and the owner set is recorded from the chain
+    w.chain.owners = [backupKey.address, SIGNER]
+    w.onSubmit(timeout)
+    expect(((await (await submit()).json()) as { code: string }).code).toBe('BACKUP_PENDING')
+    expect(w.recorded(o.accountKey)).toEqual([backupKey.address, SIGNER])
+  })
+
+  test('#540: a prepare the operator does not answer still says nothing was sent (a prepare never sends)', async () => {
+    const w = world(() => {
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    })
+    const o = await w.owner()
+    const res = await o.post('/prepare', await proofBody(await challenge(o)))
+    expect(res.status).toBe(503)
+    expect(((await res.json()) as { code: string }).code).toBe('OPERATOR_UNAVAILABLE')
+  })
+
   test("#498: a prepare that does not check out (the operator's answer is not the add) does not name the backup", async () => {
     const w = world((safe) => ({ error: 'busy', code: 'BACKUP_PENDING', safe }))
     const o = await w.owner()
