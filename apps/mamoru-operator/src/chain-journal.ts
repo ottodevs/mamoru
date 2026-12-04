@@ -136,6 +136,8 @@ export class ChainJournal {
       put.run('version', String(SCHEMA_VERSION))
       put.run('chain', String(chainId))
       db.run('COMMIT')
+      // The WAL and its index hold the same rows (the fleet's addresses and tokenIds): the file's mode too.
+      if (path !== ':memory:') for (const f of [`${path}-wal`, `${path}-shm`]) if (existsSync(f)) chmodSync(f, 0o600)
     } catch (e) {
       try {
         db.close()
@@ -217,8 +219,9 @@ export class ChainJournal {
         }
         const block = this.db.query('INSERT INTO blocks (n, hash, anchor) VALUES (?, ?, ?) ON CONFLICT (n) DO UPDATE SET hash = excluded.hash, anchor = MAX(anchor, excluded.anchor)')
         for (const b of c.blocks ?? []) block.run(num(b.n), b.hash.toLowerCase(), b.anchor ? 1 : 0)
-        // A log the tail reads itself after the archive gave it becomes live; an archive read never lowers a live one.
-        const log = this.db.query('INSERT INTO logs (n, idx, address, hash, log, live) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (n, idx) DO UPDATE SET live = MAX(live, excluded.live)')
+        // A log the tail reads itself after the archive gave it becomes live, with the tail's own copy (its block time);
+        // an archive read never lowers or rewrites a live one.
+        const log = this.db.query('INSERT INTO logs (n, idx, address, hash, log, live) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (n, idx) DO UPDATE SET log = CASE WHEN excluded.live = 1 THEN excluded.log ELSE log END, address = CASE WHEN excluded.live = 1 THEN excluded.address ELSE address END, live = MAX(live, excluded.live)')
         const putLog = (l: RpcLog, live: number) => {
           const n = BigInt(l.blockNumber)
           const have = this.db.query<{ hash: string }, [number, number]>('SELECT hash FROM logs WHERE n = ? AND idx = ?').get(num(n), Number(BigInt(l.logIndex)))
