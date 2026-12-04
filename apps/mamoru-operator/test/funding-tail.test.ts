@@ -4,7 +4,7 @@ import { describe, expect, test } from 'bun:test'
 import { address, baseRegistry } from '@mamoru/registry'
 import { ChainTail, matches, type Header, type TailEvent, type TailTransport } from '../src/chain-tail.ts'
 import { safeBalanceContracts, safeTokenNames, usdcVaults } from '../src/chain.ts'
-import { FUNDING_REORG_SETTLE_MS, FUNDING_TAIL_LAG_MS, FundingTailWatch, MAX_WATCHED_SAFES, TRANSFER_TOPIC, addressesOf, safeSelections, type TailWatch } from '../src/funding-tail.ts'
+import { FUNDING_REORG_SETTLE_MS, FUNDING_TAIL_BEHIND_MS, FundingTailWatch, MAX_WATCHED_SAFES, TRANSFER_TOPIC, addressesOf, safeSelections, type TailWatch } from '../src/funding-tail.ts'
 import type { RpcLog, Selection } from '../src/hypersync.ts'
 
 const SAFE = '0x00000000000000000000000000000000000000AA'
@@ -94,13 +94,13 @@ describe('FundingTailWatch.covers', () => {
     t.cursor = 900n
     const at = clock.t
     expect(w.covers(SAFE, read(900n, at))).toBe(true)
-    // Two minutes on, Base made 600 blocks; the tail still at 900 is more than FUNDING_TAIL_LAG_MS behind.
+    // Two minutes on, Base made 600 blocks; the tail still at 900 is more than FUNDING_TAIL_BEHIND_MS behind.
     clock.t += 120_000
     expect(w.covers(SAFE, read(900n, at))).toBe(false)
     // Within the lag (75 s of 120 s = 375 blocks at 200 ms): kept.
     t.cursor = 900n + 375n
     expect(w.covers(SAFE, read(900n, at))).toBe(true)
-    expect(FUNDING_TAIL_LAG_MS).toBe(45_000)
+    expect(FUNDING_TAIL_BEHIND_MS).toBe(45_000)
   })
 
   test('room for at most MAX_WATCHED_SAFES Safes; one more is not watched', () => {
