@@ -68,8 +68,10 @@ export function AppShell() {
   const returning = asked || known || had.current || deep
   if (cards && opened.current === null) opened.current = returning ? 'signin' : 'create'
   if (cards && auto.current === undefined) auto.current = visitorAutoCard({ returning, tab })
-  const carried = prev.current.layout !== layout ? prev.current.card : null
-  const card = cardOf({ cards, creating: boarding && !!accountKey, choice, carried, layout, tab, configSettled, opened: opened.current, visitorAuto: auto.current ?? null })
+  // Carried only across a flip between the visitor's page and the flag-off pages (the config arriving, turning or failing),
+  // never across a route change inside one of them.
+  const carried = (prev.current.layout === 'visitor') !== (layout === 'visitor') ? prev.current.card : null
+  const card = cardOf({ cards, creating: boarding && !!accountKey, choice, carried, layout, tab, configSettled, opened: opened.current, visitorAuto: auto.current ?? null, visitorSeen: visitorSeen.current || layout === 'visitor' })
   if (carried !== null && choice === undefined && cards) setChoice(carried)
   prev.current = { layout, card }
   if (layout === 'visitor') visitorSeen.current = true
@@ -176,7 +178,8 @@ export function visitorAutoCard(i: { returning: boolean; tab: Tab }): AuthCard {
 
 /**
  * The card on screen. None outside the signed-out shell; the account being approved keeps its card; then the visitor's own
- * choice; then a card carried over a layout switch (kept as theirs). Flag on: the frozen visitorAutoCard. Flag off (or the
+ * choice; then a card carried over a switch between the visitor's page and the flag-off pages (kept as theirs). Flag off
+ * throughout, Stats comes first: no card there, ever. Flag on: the frozen visitorAutoCard. Flag off (or the
  * config not read), exactly as before #520: none on Stats, else the card decided when the cards started (`opened`); a new
  * visitor's create card only once the config is read or CONFIG_WAIT_MS passed, so it does not flash before the visitor's page.
  */
@@ -190,8 +193,13 @@ export function cardOf(i: {
   configSettled: boolean
   opened: 'signin' | 'create' | null
   visitorAuto: AuthCard
+  /** The visitor's page has shown in this shell (the flag was on at some point). */
+  visitorSeen: boolean
 }): AuthCard {
   if (!i.cards) return null
+  // Flag off throughout, as before #520: public Stats never has a card, whatever was chosen or open on another tab (Back
+  // from Portfolio to Stats included). With the flag on at some point, a card the visitor opened stays over Stats.
+  if (i.tab === 'stats' && i.layout !== 'visitor' && !i.visitorSeen) return null
   if (i.creating) return 'create'
   if (i.choice !== undefined) return i.choice
   if (i.carried !== null) return i.carried
