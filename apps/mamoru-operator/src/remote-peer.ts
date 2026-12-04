@@ -43,10 +43,11 @@ export class RemotePeer {
    * otto/mamoru#512: why the account of `accountKey` (its Base key) must get no Safe on this chain, or null. Set by boot to
    * the Operator's guardianBlocksRemote: a home with a recovery guardian would leave that Safe without one.
    */
-  guard: ((accountKey: string) => string | null) | null = null
+  guard: ((accountKey: string, ctx: AccountContext) => string | null) | null = null
 
   private refuseGuarded(ctx: AccountContext): void {
-    const why = this.guard?.(ctx.accountKey.split('@')[0]!)
+    // otto/mamoru#508: the context too, so the guard can tell a V4 remote that carries the guardian from any other Safe.
+    const why = this.guard?.(ctx.accountKey.split('@')[0]!, ctx)
     if (why) throw new Error(`remote Safe on chain ${this.chainId} refused: ${why}`)
   }
 

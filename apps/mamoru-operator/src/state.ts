@@ -175,11 +175,6 @@ export type AccountState = {
    * creation). From then on no Safe of the account on another chain is set up (sibling, remote): it would hold no guardian.
    */
   guardian?: { address: string; at: string; pending?: { nonce: string } }
-  /**
-   * otto/mamoru#508, on a V4 remote's chain: the passkey's signature over that remote's nonce-0 guardian transaction, kept
-   * until the remote is deployed with it (remote-guardian.ts).
-   */
-  remoteGuardianSig?: RemoteGuardianSignature
   /** Registry trust calls already ran on this Safe (first activation). */
   trusted: boolean
   active: boolean
@@ -310,6 +305,12 @@ export type OperatorState = {
    * address. Private, 0600 state file only, never logged.
    */
   remoteKeys?: Record<string, Hex>
+  /**
+   * otto/mamoru#508, on a V4 remote's chain: the passkey's signature over a remote's nonce-0 guardian transaction, by the
+   * remote's address (lowercase), kept until the remote is deployed with it (remote-guardian.ts). No account is stored for
+   * it before provisioning.
+   */
+  remoteGuardianSigs?: Record<string, RemoteGuardianSignature>
   /** otto/mamoru#293: the session key of each account created on V4 (setup mode), given before its address exists. 0600 only, never logged. */
   oneAuthKeys?: Record<string, Hex>
   /** otto/mamoru#293: the block each of those keys was given at (the account's deposits are counted from there). */
