@@ -11,7 +11,7 @@ import { estimateFees, harvestOf, harvestSaleOf, principalObs } from './harvest/
 import { bucketObs, savingsSweepOf } from './savings/index.ts'
 import { weightTargets } from './rebalance/weights.ts'
 import { releaseOf } from './release/index.ts'
-import { chainExitStep } from './guard/chain-exit.ts'
+import { CHAIN_EXIT_IMPACT_BPS, chainExitStep } from './guard/chain-exit.ts'
 import { depthOf } from './depth/index.ts'
 import { anyKey, convertKey, idleConvertOf, isManaged, mergeOf, ratioConvertOf, reduceOf, rerangeOf } from './rerange/index.ts'
 import type { Decision, EnterSwapProposal, GateStep, GuardNote, Observation, Proposal, RerangeProposal, ShadowNote, ShadowRisk, VaultRedeemProposal } from './types.ts'
@@ -64,20 +64,22 @@ export function canonicalJson(value: unknown): string {
 }
 
 /**
- * otto/mamoru#552: `sale` cut to what its pool takes now at the depth sizing's impact (`depthOf` sellRoom, as
- * `chainExitStep`). Without depth sizing it is the sale as it is. A slice not worth its gas, or a pool whose TWAP
- * liquidity was not read, waits (null) rather than sell blind or pay for dust.
+ * otto/mamoru#552: `sale` cut to what its pool takes now at the depth sizing's impact, or the chain exit's 30 bps where
+ * the settings carry no depth sizing (`depthOf` sellRoom, as `chainExitStep`): the token of a whole bucket is never
+ * offered in one swap, which the engine's impact gate would refuse review after review. `held`: the pool's TWAP
+ * liquidity was not read, or the slice it takes is not worth its gas; the sale waits and says so
+ * (DECIDE_WAIT_DEPTH on its bucket), it is never sold blind.
  */
-function exposureSlice(obs: Observation, policy: PolicyVersion, sale: EnterSwapProposal | null): EnterSwapProposal | null {
-  if (!sale || !policy.depth || sale.tokenOut !== policy.savingsAsset) return sale
+function exposureSlice(obs: Observation, policy: PolicyVersion, sale: EnterSwapProposal | null): { sale: EnterSwapProposal | null; held: string | null } {
+  if (!sale || sale.tokenOut !== policy.savingsAsset) return { sale, held: null }
   const pool = obs.pools.find((x) => x.name === sale.pool)
-  if (!pool) return sale
-  const impact = policy.depth.maxImpactBpsByPool?.[pool.name] ?? policy.depth.maxImpactBps
+  if (!pool) return { sale, held: null }
+  const impact = policy.depth?.maxImpactBpsByPool?.[pool.name] ?? policy.depth?.maxImpactBps ?? CHAIN_EXIT_IMPACT_BPS
   const room = depthOf(obs, { ...policy, depth: { maxImpactBps: impact, maxShareBps: 10_000 } }, pool, policy.range.widthTicksByPool?.[pool.name] ?? policy.range.widthTicks)?.sellRoom ?? 0n
-  if (sale.amountIn <= room) return sale
+  if (sale.amountIn <= room) return { sale, held: null }
   const floor = opCostInSavings(obs, policy.savingsAsset) * BigInt(policy.harvest.costFactorBps)
-  if (inSavings(pool, sale.tokenIn, room, policy.savingsAsset) * 10_000n <= floor) return null
-  return { ...sale, amountIn: room }
+  if (inSavings(pool, sale.tokenIn, room, policy.savingsAsset) * 10_000n <= floor) return { sale: null, held: pool.name }
+  return { sale: { ...sale, amountIn: room }, held: null }
 }
 
 function hashOf(value: unknown): Hex {
@@ -320,7 +322,9 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     const idleWhole = exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, keep)
     // otto/mamoru#552: under an exposure setting the token of a cut bucket is sold in slices the pool takes at the depth
     // sizing's impact, as the chain exit sells: a whole bucket never goes in one sale at any price.
-    const idle = targets && given.volatileExposureBps !== undefined ? exposureSlice(obs, policy, idleWhole) : idleWhole
+    const sliced = targets && given.volatileExposureBps !== undefined ? exposureSlice(obs, policy, idleWhole) : { sale: idleWhole, held: null }
+    const idle = sliced.sale
+    if (sliced.held) for (const b of policy.buckets) if (b.pools.includes(sliced.held as never)) buckets.push({ bucket: b.id, code: 'DECIDE_WAIT_DEPTH' })
     // otto/mamoru#278: an open release (the home account wants savings back) is all this Safe does until it is sent.
     // Every pool of a frozen bucket, not only the guard's own, and the depegged one.
     const release = releaseOf(obs, policy, policyPools, new Set([...frozenPools, ...policy.buckets.filter((b) => frozen.has(b.id)).flatMap((b) => b.pools)]))
