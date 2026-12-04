@@ -3,10 +3,11 @@
 // web/lib/mix-basket.ts; this file only gathers the events, every chain of the owner, and says whether they cover the
 // whole history. No silent approximation: when they do not, the mix is not offered and the reason is given.
 //
-// Covered when, on every chain where the owner ever held a position (yield_ledger_position_entry):
-// - the operator's cover of its moves is complete (yield_ledger_principal_cover.complete = 1), and
-// - every position's baseline is 'entry' (its mint is recorded): a baseline only observed mid-life is never an entry.
-// Every token of every move must have a price (MIX_PRICE_ASSET and the price store), or no mix.
+// Covered when, on every sleeve of the owner that ever held anything (a value row, a flow or a position):
+// - the operator's cover of its moves is complete (yield_ledger_principal_cover.complete = 1: its scan started at the
+//   Safe's proven first block and reached the finalized head), and
+// - every position's mint is recorded (yield_ledger_position_entry.mint_recorded): an observed baseline is never an entry.
+// Every token of every move, and every collected fee, must have a price, or no mix.
 import { registryFor } from '@mamoru/registry'
 import type { Db } from '../env.ts'
 import { MIX_PRICE_ASSET, mixSeries, type MixEvent, type MixPoint, type Prices } from '../../web/lib/mix-basket.ts'
@@ -44,11 +45,18 @@ export async function loadMix(db: Db, userId: string, flows: readonly Flow[], va
   for (const f of flows) if (f.kind !== 'gap') events.push({ t: f.t_s, kind: f.kind === 'in' ? 'deposit' : 'withdrawal', usd: f.usd / 1e6 })
   try {
     for (const s of await sleevesOfUser(db, userId)) {
-      const entries = (await db.prepare('SELECT baseline FROM yield_ledger_position_entry WHERE chain_id = ? AND account_key = ?').bind(s.chain_id, s.account_key).all<{ baseline: string }>()).results
-      if (entries.length) {
-        const cover = await db.prepare('SELECT complete FROM yield_ledger_principal_cover WHERE chain_id = ? AND account_key = ?').bind(s.chain_id, s.account_key).first<{ complete: number }>()
-        if (cover?.complete !== 1 || entries.some((e) => e.baseline !== 'entry')) return { unavailable: 'provenance' }
-      }
+      // Review of #539: every sleeve that ever held anything (a value row, a flow, a position) needs the operator's complete
+      // cover, positions or not: a sleeve whose scan has not run would otherwise count its capital as idle USDC.
+      const used = await db
+        .prepare(
+          `SELECT (SELECT COUNT(*) FROM account_daily WHERE chain_id = ?1 AND account_key = ?2) + (SELECT COUNT(*) FROM account_flows WHERE chain_id = ?1 AND account_key = ?2) AS rows,
+             (SELECT COUNT(*) FROM yield_ledger_position_entry WHERE chain_id = ?1 AND account_key = ?2) AS positions,
+             (SELECT COUNT(*) FROM yield_ledger_position_entry WHERE chain_id = ?1 AND account_key = ?2 AND mint_recorded = 0) AS unrecorded,
+             (SELECT complete FROM yield_ledger_principal_cover WHERE chain_id = ?1 AND account_key = ?2) AS complete`,
+        )
+        .bind(s.chain_id, s.account_key)
+        .first<{ rows: number; positions: number; unrecorded: number; complete: number | null }>()
+      if ((used?.rows ?? 0) + (used?.positions ?? 0) > 0 && (used?.complete !== 1 || (used?.unrecorded ?? 0) > 0)) return { unavailable: 'provenance' }
       const reg = entriesOf(s.chain_id)
       const moves = (await db.prepare('SELECT t_s, block, log_index, pool, dir, amount0, amount1 FROM yield_ledger_principal WHERE chain_id = ? AND account_key = ? ORDER BY block, log_index').bind(s.chain_id, s.account_key).all<MoveRow>()).results
       for (const m of moves) {
@@ -61,8 +69,10 @@ export async function loadMix(db: Db, userId: string, flows: readonly Flow[], va
         events.push({ t: m.t_s, ord: m.block * 10_000 + m.log_index, kind: m.dir, tokens: [[a0, units(m.amount0, t0.decimals ?? 18)], [a1, units(m.amount1, t1.decimals ?? 18)]] })
       }
       // Collected fees are earned, never fresh capital (vault growth stays in the vault and is not collected).
-      const fees = (await db.prepare("SELECT t_s, usd FROM yield_ledger_income WHERE chain_id = ? AND account_key = ? AND usd IS NOT NULL AND source != 'vault-yield'").bind(s.chain_id, s.account_key).all<{ t_s: number; usd: number }>()).results
-      for (const f of fees) events.push({ t: f.t_s, kind: 'fee', usd: f.usd / 1e6 })
+      // Review of #539: a collected fee not priced yet fails closed (never dropped: it would draw on fresh capital instead).
+      const fees = (await db.prepare("SELECT t_s, usd FROM yield_ledger_income WHERE chain_id = ? AND account_key = ? AND source != 'vault-yield'").bind(s.chain_id, s.account_key).all<{ t_s: number; usd: number | null }>()).results
+      if (fees.some((f) => f.usd === null)) return { unavailable: 'price' }
+      for (const f of fees) events.push({ t: f.t_s, kind: 'fee', usd: f.usd! / 1e6 })
     }
   } catch (e) {
     if (missing(e)) return { unavailable: 'provenance' } // not migrated yet: nothing is recorded

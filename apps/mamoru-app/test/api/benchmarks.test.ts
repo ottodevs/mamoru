@@ -225,11 +225,15 @@ describe('GET .../vs-idle behind the /ops flag vs_benchmarks (otto/mamoru#519)',
 describe('vs. mix from recorded provenance (otto/mamoru#519)', () => {
   const NOW = new Date('2026-11-03T18:00:00.000Z')
   const POOL = 'pool:WETH/USDC/3000' // token0 WETH (18), token1 USDC (6)
-  const entry = (db: ReturnType<typeof seeded>, baseline: 'observed' | 'entry') =>
-    db.raw.exec(`INSERT INTO yield_ledger_position_entry (chain_id, token_id, account_key, address, env, pool, entry_day, entry_block, entry_amount0, entry_amount1, captured_at, baseline) VALUES (8453, 7, 'base-u1', 'a', 'prod', '${POOL}', '2026-11-01', 10, '100000000000000000', '400000000', 'x', '${baseline}')`)
+  const entry = (db: ReturnType<typeof seeded>, recorded: 0 | 1) =>
+    db.raw.exec(`INSERT INTO yield_ledger_position_entry (chain_id, token_id, account_key, address, env, pool, entry_day, entry_block, entry_amount0, entry_amount1, captured_at, mint_recorded) VALUES (8453, 7, 'base-u1', 'a', 'prod', '${POOL}', '2026-11-01', 10, '100000000000000000', '400000000', 'x', ${recorded})`)
   const minted = (db: ReturnType<typeof seeded>) =>
     db.raw.exec(`INSERT INTO yield_ledger_principal (chain_id, account_key, event_id, t_s, block, log_index, token_id, pool, dir, minted, amount0, amount1, updated_at) VALUES (8453, 'base-u1', '0xm:3', ${t('2026-11-01') + 600}, 10, 3, '7', '${POOL}', 'in', 1, '100000000000000000', '400000000', 'x')`)
-  const cover = (db: ReturnType<typeof seeded>, complete: 0 | 1) => db.raw.exec(`INSERT INTO yield_ledger_principal_cover (chain_id, account_key, complete, updated_at) VALUES (8453, 'base-u1', ${complete}, 'x')`)
+  const cover = (db: ReturnType<typeof seeded>, complete: 0 | 1, chain = 8453, key = 'base-u1') => db.raw.exec(`INSERT INTO yield_ledger_principal_cover (chain_id, account_key, complete, updated_at) VALUES (${chain}, '${key}', ${complete}, 'x')`)
+  const covered = (db: ReturnType<typeof seeded>) => {
+    cover(db, 1)
+    cover(db, 1, 143, 'monad-u1')
+  }
   const run = async (db: ReturnType<typeof seeded>) => {
     const snap: { flows?: Flow[] } = {}
     const v = await loadVsIdle(db, 'u1', NOW, true, snap)
@@ -240,24 +244,42 @@ describe('vs. mix from recorded provenance (otto/mamoru#519)', () => {
 
   test('a position whose baseline is only observed: no mix, and why', async () => {
     const db = seeded()
-    entry(db, 'observed')
-    cover(db, 1)
+    entry(db, 0)
+    covered(db)
     expect(await run(db)).toEqual({ mix: undefined, note: { mixUnavailable: 'provenance' } })
   })
 
   test('a cover not complete: no mix', async () => {
     const db = seeded()
-    entry(db, 'entry')
+    entry(db, 1)
     minted(db)
     cover(db, 0)
+    cover(db, 1, 143, 'monad-u1')
     expect((await run(db)).note.mixUnavailable).toBe('provenance')
+  })
+
+  test('review #539 P0: a sleeve with value but no position still needs its complete cover (Monad: none here)', async () => {
+    const db = seeded()
+    entry(db, 1)
+    minted(db)
+    cover(db, 1) // Base only
+    expect(await run(db)).toEqual({ mix: undefined, note: { mixUnavailable: 'provenance' } })
+  })
+
+  test('review #539 P1: a collected fee not priced yet: no mix (never dropped)', async () => {
+    const db = seeded()
+    entry(db, 1)
+    minted(db)
+    covered(db)
+    db.raw.exec(`INSERT INTO yield_ledger_income (event_id, chain_id, account_key, env, source, t_s, from_s, usd, updated_at) VALUES ('0xf:1', 8453, 'base-u1', 'prod', 'harvest', ${t('2026-11-02')}, NULL, NULL, 'x')`)
+    expect(await run(db)).toEqual({ mix: undefined, note: { mixUnavailable: 'price' } })
   })
 
   test('covered: the position\'s entry amounts held for the fresh capital, idle USDC as USDC, across Base and Monad', async () => {
     const db = seeded()
-    entry(db, 'entry')
+    entry(db, 1)
     minted(db)
-    cover(db, 1)
+    covered(db)
     const { mix, note } = await run(db)
     expect(note).toEqual({})
     // 11-01: 600 in, position minted with 0.1 ETH + 400 USDC (600 at 2,000), all fresh. 11-02: Monad +400 USDC.
