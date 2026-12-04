@@ -284,8 +284,9 @@ pull request alone, from what production runs: never the tip of beta, never what
      to production as it is, merged into main like the first.
    - **beta:** `deploy:beta <sha> --hotfix-pr=<pr>` deploys the build to the beta Worker (typecheck, tests, smoke test) and
      writes it to the release log with `hotfixPr`. Beta shares D1 and the operator with production, as always.
-   - **soak:** 30 minutes on beta without interruption (`--soak-hours=H` asks more, never less). Try the fix there with a
-     real passkey.
+   - **soak:** 30 minutes on beta without interruption (`--soak-hours=H` asks more, never less). The soak asked when the
+     build goes to beta is written in its record and binds every later run, `deploy:prod` included. Try the fix there with
+     a real passkey.
    - **prod:** `deploy:prod <sha> --hotfix-pr=<pr> --hotfix="<note>" --auto-rollback`: a failed smoke test puts the
      previous version back at once. The release log records `hotfix`, `hotfixPr` and the soak, so the train reads
      production as a release of the log, not one made outside it. Tag it with the commands it prints.
@@ -294,8 +295,11 @@ pull request alone, from what production runs: never the tip of beta, never what
 
 `deploy:beta` and `deploy:prod` accept a hotfix sha only when it is the tip of `hotfix/<pr>-<prod7>`, starts from the
 production sha of the log, is not a commit of `main`, and its changed lines from production have the patch id of the
-pull request's commits on `main` (`scripts/release/lib/hotfix.ts`). One hotfix at a time; one that failed in production is not
-tried again (fix forward). The train never promotes a candidate without the hotfix production runs.
+pull request's commits on `main` (`git patch-id --verbatim` over `--binary -U0` diffs, `scripts/release/lib/hotfix.ts`); `deploy:prod` also
+refuses when Cloudflare runs another production version than the log. One hotfix at a time; a second one stacks on the
+first (it starts from what production runs). One that failed, on beta or in production, puts beta back and is not tried
+again (fix forward). The train never promotes a candidate that lacks any hotfix production carries (every hotfix since
+the last release that was not one), and asks a coordinator when a hotfix build fails on beta or stays there over 6 h.
 
 ## What CI checks, and what it does not
 

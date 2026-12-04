@@ -107,7 +107,7 @@ for (let i = 0; i < 6; i++) {
   if (!apply || step.kind === 'wait' || step.kind === 'done') process.exit(0)
   if (step.kind === 'build') await build(step.prod)
   else if (step.kind === 'beta') {
-    if (run(['scripts/release/deploy-beta.ts', step.sha, `--hotfix-pr=${pr}`]) !== 0) {
+    if (run(['scripts/release/deploy-beta.ts', step.sha, `--hotfix-pr=${pr}`, `--min-soak-hours=${soakHours}`]) !== 0) {
       note83(`deploy:beta of ${short(step.sha)} failed; beta may need \`bun run deploy:beta\` (its output has the rollback command)`)
       process.exit(1)
     }

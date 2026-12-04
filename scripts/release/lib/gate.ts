@@ -92,16 +92,18 @@ function parseProdArgsCore(args: readonly string[]): { ok: true; sha: string; op
   return parsed.ok ? { ok: true, sha, options: parsed.options } : parsed
 }
 
-/** deploy:beta takes nothing, or the one full sha a caller expects beta to be at, or a hotfix build: its full sha and
- * `--hotfix-pr=<pr>` (otto/mamoru#533; lib/hotfix.ts decides whether the sha is one). */
-export function parseBetaArgs(args: readonly string[]): { ok: true; expected?: string; hotfixPr?: number } | { ok: false; reason: string } {
+/** deploy:beta takes nothing, or the one full sha a caller expects beta to be at, or a hotfix build: its full sha,
+ * `--hotfix-pr=<pr>` and `--min-soak-hours=<H>`, the soak it promises, written in its record (otto/mamoru#533;
+ * lib/hotfix.ts decides whether the sha is one). */
+export function parseBetaArgs(args: readonly string[]): { ok: true; expected?: string; hotfixPr?: number; soakHours?: number } | { ok: false; reason: string } {
   if (args.length === 0) return { ok: true }
   const fix = args.map((a) => /^--hotfix-pr=(.*)$/s.exec(a)?.[1]).filter((v) => v !== undefined)
   if (fix.length > 0) {
-    const sha = args.filter((a) => !a.startsWith('--hotfix-pr='))
-    if (fix.length !== 1 || !PR.test(fix[0]!) || sha.length !== 1 || !SHA.test(sha[0]!))
-      return { ok: false, reason: `a hotfix deploy to beta takes the full 40-character sha of the hotfix build and one --hotfix-pr=<number>: got ${args.map((a) => `'${a}'`).join(', ')}.` }
-    return { ok: true, expected: sha[0]!, hotfixPr: Number(fix[0]) }
+    const soak = args.map((a) => /^--min-soak-hours=(\d+(?:\.\d+)?)$/.exec(a)?.[1]).filter((v) => v !== undefined)
+    const sha = args.filter((a) => !a.startsWith('--hotfix-pr=') && !a.startsWith('--min-soak-hours='))
+    if (fix.length !== 1 || !PR.test(fix[0]!) || soak.length !== 1 || sha.length !== 1 || !SHA.test(sha[0]!) || args.length !== 3)
+      return { ok: false, reason: `a hotfix deploy to beta takes the full 40-character sha of the hotfix build, one --hotfix-pr=<number> and one --min-soak-hours=<H>: got ${args.map((a) => `'${a}'`).join(', ')}.` }
+    return { ok: true, expected: sha[0]!, hotfixPr: Number(fix[0]), soakHours: Number(soak[0]) }
   }
   if (args.length > 1 || !SHA.test(args[0]!)) return { ok: false, reason: `deploy:beta takes no argument, or the one full 40-character sha origin/beta is expected to be at: got ${args.map((a) => `'${a}'`).join(', ')}.` }
   return { ok: true, expected: args[0]! }
