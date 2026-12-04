@@ -38,12 +38,22 @@ mint(100, tx(2), 9n, OTHER, 5n, 5n)
 decrease(200, tx(3), 7n, 1100n, 1900n)
 mint(200, tx(3), 8n, SAFE, 1050n, 1950n)
 decrease(300, tx(4), 8n, 1060n, 1940n)
-// The Safe paid tokens in its own mints (USDC to the pool): that is what makes a mint its own, not an airdrop.
-const USDC = address('USDC', baseRegistry)
+// What makes a mint the Safe's own (security reviews of #538): the Safe executed the transaction (its ExecutionSuccess)
+// and paid the minted pool exactly the IncreaseLiquidity amounts in the pool's two tokens.
+const poolEntry = baseRegistry.entries.find((e) => e.name === POOL_NAME) as { token0: string; token1: string }
+const TOKEN0 = address(poolEntry.token0 as never, baseRegistry)
+const TOKEN1 = address(poolEntry.token1 as never, baseRegistry)
 const erc20 = parseAbi(['event Transfer(address indexed from, address indexed to, uint256 value)'])
-const pay = (block: number, t: Hex) => chain.push({ block, tx: t, idx: chain.length, address: USDC, topics: encodeEventTopics({ abi: erc20, eventName: 'Transfer', args: { from: SAFE, to: POOL } }) as Hex[], data: encodeAbiParameters([{ type: 'uint256' }], [1n]) })
-pay(100, tx(1))
-pay(200, tx(3))
+const safeAbi = parseAbi(['event ExecutionSuccess(bytes32 txHash, uint256 payment)'])
+const erc20Transfer = (block: number, t: Hex, token: Address, from: Address, to: Address, value: bigint): Ev => ({ block, tx: t, idx: chain.length, address: token, topics: encodeEventTopics({ abi: erc20, eventName: 'Transfer', args: { from, to } }) as Hex[], data: encodeAbiParameters([{ type: 'uint256' }], [value]) })
+const executed = (block: number, t: Hex): Ev => ({ block, tx: t, idx: chain.length, address: SAFE, topics: encodeEventTopics({ abi: safeAbi, eventName: 'ExecutionSuccess' }) as Hex[], data: encodeAbiParameters([{ type: 'bytes32' }, { type: 'uint256' }], [pad('0x01', { size: 32 }), 0n]) })
+function ownPay(block: number, t: Hex, a0: bigint, a1: bigint) {
+  chain.push(erc20Transfer(block, t, TOKEN0, SAFE, POOL, a0))
+  chain.push(erc20Transfer(block, t, TOKEN1, SAFE, POOL, a1))
+  chain.push(executed(block, t))
+}
+ownPay(100, tx(1), 1000n, 2000n)
+ownPay(200, tx(3), 1050n, 1950n)
 /** Position NFTs anyone minted to the Safe (it paid nothing), each with its liquidity: `n` of them at block 150. */
 function airdrops(n: number): Ev[] {
   const out: Ev[] = []
@@ -82,7 +92,44 @@ const fresh = (from = 50, proven = true): PrincipalScan => scanFrom(undefined, {
 const summary = (s: PrincipalScan) => s.moves.map((m) => `${m.block}:${m.tokenId}:${m.dir}${m.mint ? ':mint' : ''}:${m.amount0}/${m.amount1}`)
 const ALL = ['100:7:in:mint:1000/2000', '200:7:out:1100/1900', '200:8:in:mint:1050/1950', '300:8:out:1060/1940']
 
+/** One transaction: a zero-value transferFrom(Safe, …, 0) anyone can make, and a mint to the Safe paid by someone else. */
+function spoof(): Ev[] {
+  const t = pad(toHex(20_000), { size: 32 })
+  const id = 60_000n
+  const out: Ev[] = [
+    { ...erc20Transfer(160, t, TOKEN0, SAFE, OTHER, 0n), idx: 3000 },
+    { block: 160, tx: t, idx: 3001, address: POOL, topics: encodeEventTopics({ abi: poolAbi, eventName: 'Mint', args: { owner: NPM, tickLower: -10, tickUpper: 10 } }) as Hex[], data: encodeAbiParameters([{ type: 'address' }, { type: 'uint128' }, { type: 'uint256' }, { type: 'uint256' }], [NPM, 1n, 5n, 5n]) },
+    { ...erc20Transfer(160, t, TOKEN0, OTHER, POOL, 5n), idx: 3002 },
+    { ...erc20Transfer(160, t, TOKEN1, OTHER, POOL, 5n), idx: 3003 },
+    { block: 160, tx: t, idx: 3004, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'Transfer', args: { from: zeroAddress, to: SAFE, tokenId: id } }) as Hex[], data: '0x' },
+    { block: 160, tx: t, idx: 3005, address: NPM, topics: encodeEventTopics({ abi: npmAbi, eventName: 'IncreaseLiquidity', args: { tokenId: id } }) as Hex[], data: amounts(5n, 5n) },
+  ]
+  return out
+}
+
 describe('principal scan (otto/mamoru#519)', () => {
+  test('security review #538: a zero-value transferFrom from the Safe and a mint to it paid by someone else is not the Safe\'s', async () => {
+    const { d, calls } = deps(1_000, { extra: spoof() })
+    let s = fresh()
+    for (let i = 0; i < 10 && !s.caught; i++) s = await scanStep(s, SAFE, baseRegistry, d, { left: SCAN_READS_PER_RUN })
+    expect(Object.keys(s.tokens).sort()).toEqual(['7', '8'])
+    expect(summary(s)).toEqual(ALL)
+    expect(calls.receipts).toBe(2) // the zero-value transfer is no payment: its mint is not even read
+    expect(principalWire(s, [])!.complete).toBe(true)
+  })
+
+  test('security review #538: a non-zero payment from the Safe in the same transaction, but not to the minted pool, or a mint the Safe did not send: not its own', async () => {
+    const t = pad(toHex(21_000), { size: 32 })
+    const sneaky: Ev[] = spoof().map((e) => ({ ...e, tx: t }))
+    sneaky.push({ ...erc20Transfer(160, t, TOKEN0, SAFE, OTHER, 7n), idx: 3010 }) // the Safe paid someone, not the pool; no ExecutionSuccess
+    const { d, calls } = deps(1_000, { extra: sneaky })
+    let s = fresh()
+    for (let i = 0; i < 10 && !s.caught; i++) s = await scanStep(s, SAFE, baseRegistry, d, { left: SCAN_READS_PER_RUN })
+    expect(Object.keys(s.tokens).sort()).toEqual(['7', '8'])
+    expect(s.rejected).toEqual(['60000'])
+    expect(calls.receipts).toBe(3)
+  })
+
   test('reconstructs every move of the Safe\'s positions from finalized history; another Safe\'s are left out', async () => {
     const { d } = deps()
     const s = await scanStep(fresh(), SAFE, baseRegistry, d, { left: 20 })
@@ -115,8 +162,10 @@ describe('principal scan (otto/mamoru#519)', () => {
     const { d } = deps()
     const s = await scanStep(fresh(), SAFE, baseRegistry, d, { left: 4 })
     expect(s.through).toBeNull()
-    expect(s.window).toMatchObject({ to: '1000', chunk: 1 })
+    // Head, mints, payments, then the first mint's receipt: 7 is verified and kept; 8's receipt waits for the next run.
+    expect(s.window).toMatchObject({ to: '1000', chunk: 0 })
     expect(s.window!.mints!.length).toBe(2)
+    expect(Object.keys(s.tokens)).toEqual(['7'])
   })
 
   test('hold() is checked before every read: it stops the run, keeping what was read', async () => {

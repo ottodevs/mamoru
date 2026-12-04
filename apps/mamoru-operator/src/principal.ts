@@ -5,8 +5,8 @@
 //
 // The principal scan (principal-scan.ts) uses this on a mint's receipt to learn the token id's pool; the moves themselves
 // come from the finalized history it reads, so nothing here depends on a receipt that a reorg could replace.
-import { isAddressEqual, parseAbi, parseEventLogs, zeroAddress, type Address, type Log } from 'viem'
-import { address, nameOf, type Registry } from '@mamoru/registry'
+import { isAddressEqual, keccak256, parseAbi, parseEventLogs, toHex, zeroAddress, type Address, type Hex, type Log } from 'viem'
+import { address, entryPointV07Abi, nameOf, type Registry } from '@mamoru/registry'
 
 const npmAbi = parseAbi([
   'event IncreaseLiquidity(uint256 indexed tokenId, uint128 liquidity, uint256 amount0, uint256 amount1)',
@@ -53,4 +53,54 @@ export function principalFromLogs(logs: readonly Log[], safe: Address, registry:
     })
   }
   return out
+}
+
+const erc20Abi = parseAbi(['event Transfer(address indexed from, address indexed to, uint256 value)'])
+const SAFE_EXECUTED = [keccak256(toHex('ExecutionSuccess(bytes32,uint256)')), keccak256(toHex('ExecutionFromModuleSuccess(address)'))]
+
+/**
+ * Security review of #538: whether `tokenId`'s mint in this receipt is the Safe's own, and its pool if so. All of:
+ * - the Safe sent it: the mint sits inside a successful UserOperation of the Safe (EntryPoint UserOperationEvent with
+ *   sender = Safe, the mint's logs between the bundle's previous UserOperationEvent and this one), or the Safe executed
+ *   the transaction itself (its own ExecutionSuccess or ExecutionFromModuleSuccess, which only its owners or enabled
+ *   modules can cause);
+ * - the NFT went to the Safe (ERC-721 Transfer from 0x0) and the position manager's IncreaseLiquidity names it;
+ * - the Safe paid the minted pool exactly the IncreaseLiquidity amounts, non-zero, in the pool's own tokens (ERC-20
+ *   Transfer from the Safe to that pool). A zero-value transferFrom anyone can make, or a mint paid by someone else, is not.
+ */
+export function ownMint(logs: readonly Log[], safe: Address, registry: Registry, tokenId: string): string | null {
+  const npm = address('NonfungiblePositionManager', registry)
+  const entryPoint = address('EntryPointV07', registry)
+  const npmLogs = parseEventLogs({ abi: npmAbi, logs: logs.filter((l) => isAddressEqual(l.address, npm)) as Log[] })
+  const transfer = npmLogs.find((e) => e.eventName === 'Transfer' && isAddressEqual(e.args.from, zeroAddress) && isAddressEqual(e.args.to, safe) && (e.args as { tokenId: bigint }).tokenId.toString() === tokenId)
+  const inc = npmLogs.find((e) => e.eventName === 'IncreaseLiquidity' && (e.args as { tokenId: bigint }).tokenId.toString() === tokenId)
+  if (!transfer || !inc) return null
+  // Sent by the Safe.
+  const ops = parseEventLogs({ abi: entryPointV07Abi, eventName: 'UserOperationEvent', logs: logs.filter((l) => isAddressEqual(l.address, entryPoint)) as Log[] }).sort((a, b) => a.logIndex - b.logIndex)
+  const i = ops.findIndex((o) => o.logIndex > inc.logIndex)
+  const enclosing = i >= 0 ? ops[i]! : undefined
+  const after = i > 0 ? ops[i - 1]!.logIndex : -1
+  const byUserOp = !!enclosing && isAddressEqual(enclosing.args.sender, safe) && enclosing.args.success && transfer.logIndex > after
+  const byExec = !enclosing && logs.some((l) => isAddressEqual(l.address, safe) && SAFE_EXECUTED.includes((l.topics[0] ?? '') as Hex))
+  if (!byUserOp && !byExec) return null
+  // Paid by the Safe to the minted pool, exactly.
+  const move = principalFromLogs(logs, safe, registry, new Set([tokenId])).find((m) => m.tokenId === tokenId && m.dir === 'in' && m.mint)
+  // Sent by the Safe but into a pool the registry does not know: its own, unpriceable ('': the account is not complete).
+  if (!move) return ''
+  const pool = registry.entries.find((e) => e.name === move.pool) as { address: string; token0?: string; token1?: string } | undefined
+  const t0 = registry.entries.find((e) => e.name === pool?.token0)?.address
+  const t1 = registry.entries.find((e) => e.name === pool?.token1)?.address
+  if (!pool || !t0 || !t1) return null
+  const lo = i > 0 && byUserOp ? after : -1
+  const hi = byUserOp ? enclosing!.logIndex : Number.MAX_SAFE_INTEGER
+  const paid = (token: string) => {
+    let n = 0n
+    for (const e of parseEventLogs({ abi: erc20Abi, logs: logs.filter((l) => isAddressEqual(l.address, token as Address) && l.logIndex !== null && l.logIndex > lo && l.logIndex < hi) as Log[] }))
+      if (isAddressEqual(e.args.from, safe) && isAddressEqual(e.args.to, pool.address as Address)) n += e.args.value
+    return n
+  }
+  const a0 = BigInt(move.amount0)
+  const a1 = BigInt(move.amount1)
+  if (a0 + a1 === 0n || paid(t0) !== a0 || paid(t1) !== a1) return null
+  return move.pool
 }
