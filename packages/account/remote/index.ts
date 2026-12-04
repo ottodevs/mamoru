@@ -174,11 +174,9 @@ export function isV4RemoteSpec(spec: Pick<RemoteSpec, 'policyId'> | undefined): 
  * V4 does not use, or when the remote chain's registry does not pin the V4 stack.
  */
 export function v4RemoteFromSpec(base: Pick<AccountContext, 'address' | 'owners' | 'passkey'> & Pick<Partial<AccountContext>, 'guardian'>, spec: RemoteSpec, registry: Registry, homeChainId = 8453): V4Remote {
-  // otto/mamoru#512: a home with a recovery guardian would get a remote Safe without it (no recovery method there).
-  // otto/mamoru#508: V4's own initializer has no place for it; the remote gets it from a presigned nonce-0 transaction
-  // deployed with it (guardian/remote.ts). This stays refused until the operator runs that and bridges only to a remote
-  // that holds the guardian (`remoteHoldsGuardian`).
-  if (base.guardian) throw new ReasonError('REMOTE_SAFE_MISMATCH', 'an account with a recovery guardian has no remote Safe yet')
+  // otto/mamoru#508: a home's recovery guardian is not part of V4's owners hash, so its V4 remote is this same Safe. The
+  // remote takes the guardian from a presigned nonce-0 transaction deployed with it (guardian/remote.ts); the operators
+  // provision, announce and bridge to it only once it holds the guardian (`remoteHoldsGuardian`).
   if (!isV4RemoteSpec(spec)) throw new ReasonError('REMOTE_SAFE_MISMATCH', `${spec.policyId} is not a V4 remote`)
   if (!spec.home || spec.home.toLowerCase() !== String(base.address).toLowerCase()) throw new ReasonError('REMOTE_SAFE_MISMATCH', `V4 remote of ${spec.home}, not of this account`)
   if (!V4_HOME_CHAINS.includes(homeChainId)) throw new ReasonError('REMOTE_SAFE_MISMATCH', `V4 remote with its home on chain ${homeChainId}: not an engine chain`)

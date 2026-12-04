@@ -42,6 +42,11 @@ export type LiveAccount = {
   setup?: SafeSetup
   /** otto/mamoru#293: a V4 remote Safe (MamoruRemoteInit setup): the factory call `deployCall` sends. */
   create?: { to: Address; data: Hex }
+  /**
+   * otto/mamoru#508: a V4 remote of an account with a recovery guardian: never deployed bare (`deployCall` refuses), only
+   * together with its presigned guardian transaction (guardian/remote.ts `v4RemoteGuardianDeploy`).
+   */
+  guardian?: Address
 }
 
 const regOf = (a: { registry?: Registry }): Registry => a.registry ?? baseRegistry
@@ -60,21 +65,23 @@ export function liveAccountFromContext(ctx: AccountContext, registry?: Registry)
   const owners = ctx.owners as Address[]
   const saltNonce = BigInt(ctx.saltNonce)
   const webauthn = webAuthnSigner(hexToBigInt(ctx.passkey.x), hexToBigInt(ctx.passkey.y), reg)
-  // otto/mamoru#512: a guardian is set in the setup of a plain home Safe only. A remote or V4 Safe derived from these keys
-  // would come without it (no recovery method there), so it is refused, fail closed, until its setup carries it.
-  if (ctx.guardian && (ctx.remote || ctx.oneAuth)) throw new Error('an account with a recovery guardian has no remote or V4 Safe yet')
+  // otto/mamoru#512, #508: a recovery guardian is in the setup of a home (plain or V4) and of a design-C remote, so their
+  // addresses commit to it. A V4 remote's address does not (V4's own initializer has no module): it takes the guardian from
+  // its presigned nonce-0 transaction (guardian/remote.ts), and the operator runs nothing on it until it holds it. A
+  // design-C remote with a guardian is still refused here: no operator path carries it yet.
+  if (ctx.guardian && ctx.remote && !isV4RemoteSpec(ctx.remote)) throw new Error('an account with a recovery guardian has no design-C remote Safe')
   // otto/mamoru#293: a V4 remote Safe is MamoruActionPolicyV4's own derivation over the home account's keys.
   if (ctx.remote && isV4RemoteSpec(ctx.remote)) {
     const r = v4RemoteFromSpec({ address: ctx.remote.home ?? '0x', owners, passkey: ctx.passkey }, ctx.remote, reg)
     if (r.address.toLowerCase() !== ctx.address.toLowerCase()) throw new Error(`V4 remote address ${r.address} does not match context ${ctx.address}`)
-    return { safe: r.address, chainId: ctx.chainId, owners, saltNonce, webauthn, ...(registry ? { registry } : {}), create: r.createCall }
+    return { safe: r.address, chainId: ctx.chainId, owners, saltNonce, webauthn, ...(registry ? { registry } : {}), create: r.createCall, ...(ctx.guardian ? { guardian: ctx.guardian as Address } : {}) }
   }
   // otto/mamoru#293: a home account created on V4: its setup enables the V4 session (setup mode).
   if (ctx.oneAuth) {
     const d = oneAuthV4Deployment(reg)
     if (!d) throw new Error(`a V4 account on ${reg.chain}, where the V4 stack is not pinned`)
     const session = v4HomeSession({ sessionKey: ctx.oneAuth.sessionKey as Address, deployment: d, capUsd: BigInt(ctx.oneAuth.capUsdc), generation: 1n, admit: [], registry: reg })
-    const created = v4CreateSetup(owners, saltNonce, webauthn, session, reg)
+    const created = v4CreateSetup(owners, saltNonce, webauthn, session, reg, ctx.guardian as Address | undefined)
     if (created.address.toLowerCase() !== ctx.address.toLowerCase()) throw new Error(`V4 setup address ${created.address} does not match context ${ctx.address}`)
     return { safe: created.address, chainId: ctx.chainId, owners, saltNonce, webauthn, ...(registry ? { registry } : {}), setup: created.setup }
   }
@@ -88,6 +95,7 @@ export function liveAccountFromContext(ctx: AccountContext, registry?: Registry)
 
 /** SafeProxyFactory.createProxyWithNonce for the account. Any EOA can send it. */
 export function deployCall(a: LiveAccount): { to: Address; data: Hex } {
+  if (a.create && a.guardian) throw new Error('a V4 remote with a recovery guardian is deployed only with its guardian transaction')
   if (a.create) return a.create
   const reg = regOf(a)
   return createProxyCall(a.setup ?? accountSetup(a.owners, a.saltNonce, a.webauthn, reg), reg)

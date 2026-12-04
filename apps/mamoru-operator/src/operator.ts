@@ -38,7 +38,7 @@ import { BundlerClient } from '@mamoru/erc4337'
 import type { ReportedRelease, ReturnHome } from './return-home.ts'
 import { beforeSign as releaseBeforeSign, cancelRelease, homeOf as releaseHomeOf, releaseObs, ReleaseRefused, releasesToCount, releaseView, requestRelease, applySettle, nonceUsedAtHead, settleOutcome, unsigned as releaseUnsigned, type ReleaseView } from './release.ts'
 import { baseStepLines, monadStepLines, readEligiblePools, readHeldPools, readPaused, readV4Remote, RegistryPoolsCache, v4StoredGrant, whatsNewOf, type OneAuthState } from './one-auth.ts'
-import type { RemotePeer } from './remote-peer.ts'
+import { RemotePeerError, type RemotePeer } from './remote-peer.ts'
 import { attestationValid, cctpAttestation } from './cctp.ts'
 import { peerAnnounce, readinessMismatch, stepReady, userOpOutcome, type AnnounceAnswer, type AnnouncePorts, type AnnounceRecord, type OnSigned, type ReadyFlow, type OpOutcome, type PeerAnnounceAnswer, type ReadyPorts, type SendAnswer, type SentOp } from './readiness.ts'
 import { draftUserOp, permissionIdOf, revocationCalls, sessionNonceKey, signSessionUserOp, toSmartSession, userOpHash, v4DeploymentOf, v4PoliciesFor, type V4Deployment } from '@mamoru/account/sessions'
@@ -82,7 +82,8 @@ import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats
 import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
 import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody } from './backup-owner.ts'
 import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
-import type { GuardianStatusJson } from '@mamoru/account/guardian'
+import { readGuardian, type GuardianStatusJson } from '@mamoru/account/guardian'
+import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
 
@@ -803,7 +804,7 @@ export type OperatorConfig = {
    * (remote-peer.ts), by chain id. A v6 approval asks the remote one for its session key, commits to the Safe that gives,
    * and once it lands asks it to provision that Safe. Absent for a chain: no v6 approval is built for it.
    */
-  remotePeers?: Partial<Record<number, Pick<RemotePeer, 'key' | 'provision'> & Partial<Pick<RemotePeer, 'migrateV4' | 'release' | 'releaseStatus' | 'announce' | 'returnHomeStatus'>>>>
+  remotePeers?: Partial<Record<number, Pick<RemotePeer, 'key' | 'provision'> & Partial<Pick<RemotePeer, 'migrateV4' | 'release' | 'releaseStatus' | 'announce' | 'returnHomeStatus' | 'remoteGuardian'>>>>
   /**
    * otto/mamoru#401, Base side: MamoruActionPolicyV3's depth (`_depthIn`) of `pool` on `chainId` over `bandTicks`, in its
    * budget token (token1 when `in1`), as the remote Safe's first swap will check it. A new remote Safe's cap is sized so
@@ -1856,7 +1857,62 @@ export class Operator {
    */
   guardianBlocksRemote(accountKey: string): string | null {
     const acc = this.store.state.accounts[accountKey]
-    return acc?.guardian || acc?.ctx.guardian ? 'the account has a recovery guardian on Base, which a Safe on another network would not hold' : null
+    if (acc?.guardian) return 'the account has a recovery guardian on Base, which a Safe on another network would not hold'
+    // otto/mamoru#508: a guardian set in the setup goes to the account's V4 remote too (its presigned transaction, held
+    // before the remote runs, is announced or gets money: remote-guardian.ts). A design-C remote has no path for it yet.
+    if (acc?.ctx.guardian && !this.onV4(acc)) return 'the account has a recovery guardian on Base, which its Safe on another network would not hold yet'
+    return null
+  }
+
+  // ---- otto/mamoru#508: the recovery guardian on the account's V4 remote, home side -------------------------------------
+
+  /** The V4 remote context the home's guardian goes to now: V4's registration, else the one it would register (peer key, C). */
+  private async remoteGuardianContext(acc: AccountState): Promise<{ ctx: AccountContext; peer: RemoteReadyPeer } | null> {
+    const d = this.cfg.oneAuth
+    const peer = this.cfg.remotePeers?.[BRIDGE_MONAD_CHAIN_ID]
+    if (!d || !peer || !acc.ctx.guardian || acc.guardian || !this.onV4(acc) || !this.v4PolicyOf(acc).remoteBuckets?.length || acc.oneAuth?.ownerMove) return null
+    const cfg = await this.client.readContract({ address: d.policy, abi: mamoruActionPolicyV4Abi, functionName: 'configOf', args: [acc.ctx.address as Address] }).catch(() => null)
+    if (!cfg?.set) return null
+    const domain = V4_DOMAIN_BY_CHAIN[BRIDGE_MONAD_CHAIN_ID]!
+    const reg = await readV4Remote(this.client, d.policy, acc.ctx.address as Address, domain)
+    if (!reg) return null
+    const registered = BigInt(reg.remote) !== 0n
+    const sessionKey = registered ? (reg.sessionKey as Address) : await peer.key(acc.ctx)
+    const target = this.v4RemoteTarget(acc, sessionKey, registered ? reg.capUsd : cfg.capUsd)
+    if (!target || (registered && target.address.toLowerCase() !== reg.remote.toLowerCase())) return null
+    const accountKey = acc.oneAuth?.remote?.accountKey ?? (this.designC(acc) ? v4RemoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID) : remoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID))
+    return { ctx: this.remoteGuardianCtx(acc, accountKey, target.address, target.spec), peer }
+  }
+
+  /** The context the remote's operator gets for a V4 remote: the home's keys, the remote's spec and the home's guardian. */
+  private remoteGuardianCtx(acc: AccountState, accountKey: string, address: Address, spec: RemoteSpec): AccountContext {
+    return { accountKey, chainId: BRIDGE_MONAD_CHAIN_ID, address, owners: this.boundOwners(acc), saltNonce: acc.ctx.saltNonce, passkey: acc.ctx.passkey, remote: spec, ...(acc.ctx.guardian ? { guardian: acc.ctx.guardian } : {}) }
+  }
+
+  /** `POST guardian/remote/prepare` (Worker): what the passkey signs for the V4 remote's guardian, with the remote it is for. */
+  async prepareRemoteGuardianFor(ctx: AccountContext): Promise<RemoteGuardianView & { offer: { chainId: number; address: Address; spec: RemoteSpec } }> {
+    const { acc } = this.account(ctx)
+    const t = await this.remoteGuardianContext(acc)
+    if (!t?.peer.remoteGuardian) throw new HttpError(409, 'REMOTE_GUARDIAN_NOT_OFFERED', 'your account has no Safe on another network that takes the recovery file now')
+    const view = (await t.peer.remoteGuardian(t.ctx, 'prepare').catch((e) => this.peerRefusalHttp(e))) as RemoteGuardianView
+    return { ...view, offer: { chainId: t.ctx.chainId, address: t.ctx.address as Address, spec: t.ctx.remote! } }
+  }
+
+  /** `POST guardian/remote` (Worker): the passkey's signature, passed to the remote's operator (kept for the deploy, or sent). */
+  async submitRemoteGuardianFor(ctx: AccountContext, body: unknown): Promise<RemoteGuardianView & { txHash?: Hex }> {
+    const { acc } = this.account(ctx)
+    const signature = (body as { signature?: unknown } | null)?.signature
+    if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]*$/.test(signature)) throw new HttpError(400, 'BAD_REQUEST', 'signature must be hex')
+    const t = await this.remoteGuardianContext(acc)
+    if (!t?.peer.remoteGuardian) throw new HttpError(409, 'REMOTE_GUARDIAN_NOT_OFFERED', 'your account has no Safe on another network that takes the recovery file now')
+    return (await t.peer.remoteGuardian(t.ctx, 'submit', { signature }).catch((e) => this.peerRefusalHttp(e))) as RemoteGuardianView & { txHash?: Hex }
+  }
+
+  /** A remote operator's refusal, passed on with its status and code (its message is that operator's own fixed text). */
+  private peerRefusalHttp(e: unknown): never {
+    if (e instanceof RemotePeerError && e.status >= 400 && e.status < 500) throw new HttpError(e.status, e.code, 'the operator on the other network refused this change: nothing was sent')
+    logErr('[remote-guardian] peer:', e)
+    throw new HttpError(503, 'REMOTE_UNAVAILABLE', 'Mamoru on the other network is not reachable right now: nothing was changed, try again in a few minutes')
   }
 
   /**
@@ -7363,6 +7419,19 @@ export class Operator {
    * (MAMORU_MONAD_RPC_URL): its sleeve there (same Safe address) at the TWAP of the policy's window, plus in flight.
    * Any other account, or no bridge leg: none (a remote bucket then waits, DECIDE_WAIT_BRIDGE).
    */
+  /** otto/mamoru#508: whether the account's V4 remote holds its recovery guardian, from the remote operator's last answer. */
+  private recordRemoteGuardian(acc: AccountState, held: boolean): void {
+    const r = acc.oneAuth?.remote
+    if (!r) return
+    const was = r.guardian?.held === true
+    r.guardian = { held, at: now() }
+    this.store.save()
+    if (was !== held) {
+      if (!held) logErr(`[alert] ${acc.accountKey} V4 remote ${r.address} does not hold the recovery file: nothing is bridged to it`, undefined)
+      if (acc.active) this.startLoop(acc)
+    }
+  }
+
   private remoteOf(acc: AccountState): Pick<EngineConfig, 'remote'> {
     const bridge = this.cfg.bridgeMonad
     const policy = this.enginePolicyOf(acc)
@@ -7382,6 +7451,8 @@ export class Operator {
       }
       const v = acc.oneAuth?.remote
       if (!v?.ready || !v.capUsd) return {}
+      // otto/mamoru#508: an account with a recovery guardian bridges only to a remote that held it at the last read.
+      if (acc.ctx.guardian && v.guardian?.held !== true) return {}
       const t = this.v4RemoteTarget(acc, v.sessionKey as Address, BigInt(v.capUsd))
       if (!t || t.address.toLowerCase() !== v.address.toLowerCase()) return {}
       const ids = [v4RemoteFromSpec(acc.ctx, t.spec, this.remoteRegistryOf(BRIDGE_MONAD_CHAIN_ID)).permissionId]
@@ -8734,7 +8805,7 @@ export class Operator {
     }
     const rec = acc.oneAuth?.remote
     if (!rec || rec.address.toLowerCase() !== now0.remote.toLowerCase() || rec.ready !== now0.ready || rec.capUsd !== now0.capUsd.toString()) {
-      acc.oneAuth = { ...acc.oneAuth, remote: { domain, address: now0.remote, sessionKey: now0.sessionKey, ready: now0.ready, capUsd: now0.capUsd.toString(), registeredAt: rec?.registeredAt ?? now(), accountKey: rec?.accountKey ?? (this.designC(acc) ? v4RemoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID) : remoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID)) } }
+      acc.oneAuth = { ...acc.oneAuth, remote: { domain, address: now0.remote, sessionKey: now0.sessionKey, ready: now0.ready, capUsd: now0.capUsd.toString(), registeredAt: rec?.registeredAt ?? now(), accountKey: rec?.accountKey ?? (this.designC(acc) ? v4RemoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID) : remoteAccountKey(acc.accountKey, BRIDGE_MONAD_CHAIN_ID)), ...(rec?.guardian && rec.address.toLowerCase() === now0.remote.toLowerCase() ? { guardian: rec.guardian } : {}) } }
       this.store.save()
       // The engine's remote leg is fixed when its loop starts (remoteOf): a remote that became ready, or stopped being
       // ready, restarts the loop so the bridge follows V4's readiness.
@@ -8748,12 +8819,16 @@ export class Operator {
     // the remote's session), a CCTP message Circle attests, relayed here by the home's own session (relayMessage). Until
     // Base's V4 holds it ready, nothing is bridged to it (remoteOf reads `ready` from the chain). The step itself runs
     // outside the account lock (review r1 of #253, P2: it calls iris and the peer), from tickOneAuth.
-    if (!now0.ready && peer) {
+    // otto/mamoru#508: a remote of an account with a recovery guardian is asked every pass (ready or not) whether it
+    // holds it; the answer is what the bridge reads (remoteOf), and readiness is not proven without it.
+    const guarded = !!acc.ctx.guardian
+    if ((!now0.ready || guarded) && peer) {
       // Review of #202 (P0-3): with a design-C Safe still under remoteAccountKey there, the V4 remote has a key of its own.
-      const ctx: AccountContext = { accountKey: acc.oneAuth!.remote!.accountKey!, chainId: BRIDGE_MONAD_CHAIN_ID, address: now0.remote, owners: this.boundOwners(acc), saltNonce: acc.ctx.saltNonce, passkey: acc.ctx.passkey, remote: target.spec }
-      const res = await peer.provision(ctx)
+      const ctx = this.remoteGuardianCtx(acc, acc.oneAuth!.remote!.accountKey!, now0.remote, target.spec)
+      const res = await peer.provision(ctx).catch((e: unknown) => ({ state: 'pending' as const, code: e instanceof Error ? e.message.split('\n')[0]! : String(e) }))
+      if (guarded) this.recordRemoteGuardian(acc, res.state === 'active' && res.guardian === 'held')
       if (res.state !== 'active') logErr(`[v4] ${acc.accountKey} remote ${now0.remote} not provisioned yet:`, res.code)
-      else if (this.oneAuthOnly(acc)) return { ctx, peer }
+      else if (!now0.ready && this.oneAuthOnly(acc) && (!guarded || res.guardian === 'held')) return { ctx, peer }
     }
   }
 
@@ -8981,6 +9056,9 @@ export class Operator {
       if (!this.homeInScope(acc, home.home)) throw new HttpError(404, 'NOT_A_REMOTE', 'no running V4 remote Safe of this account here')
       const raw = (body as { again?: unknown } | null)?.again
       if (raw !== undefined && (typeof raw !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(raw))) throw new HttpError(400, 'BAD_REQUEST', 'again must be a transaction hash')
+      // otto/mamoru#508: a remote of an account with a recovery guardian is proven ready only while it holds it.
+      const guarded = this.remoteGuardianTarget(acc.ctx)
+      if (guarded && !(await remoteGuardianHeld(guarded, this.remoteGuardianPorts()))) throw new HttpError(409, 'REMOTE_GUARDIAN_MISSING', 'the remote Safe does not hold the recovery file: it is not announced')
       const safe = acc.ctx.address as Address
       const persist = (record: AnnounceRecord | undefined) => {
         if (record) acc.readyAnnounce = record
@@ -9384,8 +9462,68 @@ export class Operator {
    * up its gas reserve, and runs it. Idempotent. Refused: a context without a spec, a spec whose session key is not the
    * one this operator gave, a Safe that does not check out (nothing is run on it).
    */
-  provision(ctx: AccountContext): Promise<{ state: 'active'; address: Address }> {
+  provision(ctx: AccountContext): Promise<{ state: 'active'; address: Address; guardian?: 'held' | 'missing' }> {
     return this.lock(ctx.accountKey).run(() => this.provisionNow(ctx))
+  }
+
+  // ---- otto/mamoru#508: the recovery guardian on a V4 remote, remote side (remote-guardian.ts) --------------------------
+
+  /** The V4 remote of a context that carries the home's guardian (`ctx.guardian`), rebuilt from its keys; null otherwise. */
+  private remoteGuardianTarget(ctx: AccountContext) {
+    const spec = ctx.remote
+    if (!ctx.guardian || !spec || !isV4RemoteSpec(spec) || spec.chainId !== this.cfg.chainId || !this.cfg.oneAuth) return null
+    const remote = v4RemoteFromSpec({ address: spec.home ?? '0x', owners: ctx.owners, passkey: ctx.passkey }, spec, this.cfg.registry)
+    if (remote.address.toLowerCase() !== ctx.address.toLowerCase()) throw safeHttpError(400, 'ACCOUNT_MISMATCH')
+    return { remote, owners: ctx.owners as Address[], guardian: getAddress(ctx.guardian), registry: this.cfg.registry }
+  }
+
+  private remoteGuardianPorts(): RemoteGuardianPorts {
+    return {
+      read: (safe) => readGuardian(this.client as never, safe, this.cfg.registry),
+      preflight: async (call) => {
+        await this.client.call({ account: this.relayer.address, to: call.to, data: call.data })
+      },
+      send: async (call) => {
+        const { hash, receipt } = await this.relayer.send(call)
+        return { hash, status: receipt.status }
+      },
+    }
+  }
+
+  private remoteGuardianHttp(e: unknown): never {
+    if (e instanceof RemoteGuardianError) throw new HttpError(e.status, e.code, e.message)
+    throw e
+  }
+
+  /** `POST remote-guardian/prepare` (from the home's operator): what the passkey signs for this remote's guardian now. */
+  prepareRemoteGuardianHere(ctx: AccountContext): Promise<RemoteGuardianView> {
+    return this.lock(ctx.accountKey).run(async () => {
+      const t = this.remoteGuardianTarget(ctx)
+      if (!t) throw new HttpError(400, 'BAD_REQUEST', 'not a V4 remote of an account with a recovery file')
+      const { acc } = this.account(ctx, { readOnly: true })
+      return prepareRemoteGuardian(t, this.remoteGuardianPorts(), acc.remoteGuardianSig).catch((e) => this.remoteGuardianHttp(e))
+    })
+  }
+
+  /** `POST remote-guardian` (from the home's operator): the passkey's signature; kept for the deploy, or sent now. */
+  submitRemoteGuardianHere(ctx: AccountContext, body: unknown): Promise<RemoteGuardianView & { txHash?: Hex }> {
+    return this.lock(ctx.accountKey).run(async () => {
+      const t = this.remoteGuardianTarget(ctx)
+      if (!t) throw new HttpError(400, 'BAD_REQUEST', 'not a V4 remote of an account with a recovery file')
+      const signature = (body as { signature?: unknown } | null)?.signature
+      if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]*$/.test(signature)) throw new HttpError(400, 'BAD_REQUEST', 'signature must be hex')
+      const refusal = this.writeRefusal()
+      if (refusal) throw new HttpError(503, 'CHAIN_UNSUPPORTED', refusal)
+      const { acc } = this.account(ctx, { readOnly: true })
+      const r = await submitRemoteGuardian(t, signature as Hex, this.remoteGuardianPorts()).catch((e) => this.remoteGuardianHttp(e))
+      if (r.keep) {
+        const stored = this.persist(acc)
+        stored.remoteGuardianSig = r.keep
+        this.store.save()
+      }
+      console.log(`[remote-guardian] ${ctx.accountKey} ${t.remote.address} ${r.keep ? 'signature kept for the deploy' : `guardian set tx ${r.txHash}`}`)
+      return { ...r.view, ...(r.txHash ? { txHash: r.txHash } : {}) }
+    })
   }
 
   /**
@@ -9522,12 +9660,20 @@ export class Operator {
     const priv = baseKey ? this.store.state.remoteKeys?.[baseKey] : undefined
     if (!priv || privateKeyToAccount(priv).address.toLowerCase() !== spec.sessionKey.toLowerCase()) throw new HttpError(409, 'REMOTE_KEY_UNKNOWN', 'this Safe names a session key this operator did not give')
     const { acc, live } = this.account(ctx, { readOnly: true })
-    if (acc.active) return { state: 'active', address: live.safe }
+    // otto/mamoru#508: the remote of an account with a recovery guardian runs only while it holds it; every provision
+    // answers whether it does (the home bridges to it only then).
+    const guarded = this.remoteGuardianTarget(ctx)
+    if (acc.active) return { state: 'active', address: live.safe, ...(guarded ? { guardian: (await remoteGuardianHeld(guarded, this.remoteGuardianPorts())) ? ('held' as const) : ('missing' as const) } : {}) }
     const refusal = this.writeRefusal()
     if (refusal) throw new HttpError(503, 'CHAIN_UNSUPPORTED', refusal)
     // otto/mamoru#293: a V4 remote is V4's own derivation over the home's keys (its session committed in MamoruRemoteInit's setup).
     const v4 = isV4RemoteSpec(spec)
     if (v4 && !this.cfg.oneAuth) throw new HttpError(503, 'CHAIN_UNSUPPORTED', 'the V4 stack is not pinned on this chain')
+    // otto/mamoru#508: deployed only together with its guardian transaction (or a bare one given it), before anything else.
+    if (guarded) {
+      const g = await remoteGuardianAtProvision(guarded, this.remoteGuardianPorts(), acc.remoteGuardianSig).catch((e) => this.remoteGuardianHttp(e))
+      if (g.txHash) console.log(`[remote-guardian] ${ctx.accountKey} ${live.safe} ${g.deployedBy ? 'deployed with its guardian' : 'guardian set'} tx ${g.txHash}`)
+    }
     const r = v4 ? null : remoteSafe(remoteInput(ctx, spec, this.cfg.registry))
     const r4 = v4 ? v4RemoteFromSpec({ address: spec.home ?? '0x', owners: ctx.owners, passkey: ctx.passkey }, spec, this.cfg.registry) : null
     if ((r?.address ?? r4!.address).toLowerCase() !== live.safe.toLowerCase()) throw safeHttpError(400, 'ACCOUNT_MISMATCH')
@@ -9601,7 +9747,7 @@ export class Operator {
     this.store.save()
     this.startLoop(acc)
     console.log(`[remote] ${ctx.accountKey} ${live.safe} provisioned and running (${stored.length} session${stored.length === 1 ? '' : 's'})`)
-    return { state: 'active', address: live.safe }
+    return { state: 'active', address: live.safe, ...(guarded ? { guardian: 'held' as const } : {}) }
   }
 
   /** otto/mamoru#275: the provider's head once it is at or past `atLeast` (none: the head now), waiting a few blocks; null when it never gets there. */

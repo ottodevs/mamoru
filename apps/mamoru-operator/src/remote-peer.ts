@@ -5,7 +5,7 @@ import type { ReleaseView } from './release.ts'
 import type { PeerAnnounceAnswer } from './readiness.ts'
 
 /** What the remote operator answers a provision with: the Safe runs (`active`), or it is not provisioned yet and why. */
-export type RemoteProvision = { state: 'active'; address: Address } | { state: 'pending'; code: string }
+export type RemoteProvision = { state: 'active'; address: Address; guardian?: 'held' | 'missing' } | { state: 'pending'; code: string }
 
 /**
  * otto/mamoru#251: the Base operator's client of the operator that runs the account's own Safe on another chain (Monad),
@@ -17,6 +17,18 @@ export type RemoteProvision = { state: 'active'; address: Address } | { state: '
  * - `release` / `releaseStatus` (#278): send savings of that Safe home, one request one burn.
  * - `announce` (#348): prove that Safe ready to its home's chain (A1: announceReady from its own session there).
  */
+/** otto/mamoru#508: a peer's refusal, with its status and code, passed on to the Worker as is. */
+export class RemotePeerError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'RemotePeerError'
+  }
+}
+
 export class RemotePeer {
   constructor(
     readonly chainId: number,
@@ -65,9 +77,23 @@ export class RemotePeer {
   async provision(remote: AccountContext): Promise<RemoteProvision> {
     this.refuseGuarded(remote)
     const { status, body } = await this.post(remote, 'provision')
-    const b = body as { state?: unknown; address?: unknown; code?: unknown } | null
-    if (status === 200 && b?.state === 'active' && typeof b.address === 'string') return { state: 'active', address: getAddress(b.address) }
+    const b = body as { state?: unknown; address?: unknown; code?: unknown; guardian?: unknown } | null
+    if (status === 200 && b?.state === 'active' && typeof b.address === 'string') return { state: 'active', address: getAddress(b.address), ...(b.guardian === 'held' || b.guardian === 'missing' ? { guardian: b.guardian } : {}) }
     return { state: 'pending', code: typeof b?.code === 'string' ? b.code : `HTTP_${status}` }
+  }
+
+  /**
+   * otto/mamoru#508: the recovery guardian of the account's V4 remote there: `prepare` (what the passkey signs now) or
+   * `submit` (`{ signature }`: kept for the deploy, or sent). Throws with the peer's code on anything but 200.
+   */
+  async remoteGuardian(remote: AccountContext, phase: 'prepare' | 'submit', payload: unknown = {}): Promise<unknown> {
+    this.refuseGuarded(remote)
+    const { status, body } = await this.post(remote, phase === 'prepare' ? 'remote-guardian/prepare' : 'remote-guardian', payload)
+    if (status !== 200) {
+      const b = body as { code?: unknown; error?: unknown } | null
+      throw new RemotePeerError(status, typeof b?.code === 'string' ? b.code : `HTTP_${status}`, typeof b?.error === 'string' ? b.error : 'the operator on the other network refused')
+    }
+    return body
   }
 
   /**

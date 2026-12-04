@@ -12,6 +12,7 @@ import type { FlowBackfillJob, FlowCover, MintRow } from './flow-cover.ts'
 import type { SponsorEntry } from './sponsorship.ts'
 import type { OpFacts } from './yield-receipts.ts'
 import type { OneAuthState } from './one-auth.ts'
+import type { RemoteGuardianSignature } from './remote-guardian.ts'
 import type { ReleaseState } from './release.ts'
 import type { SavingsCuts, SavingsOut } from './savings.ts'
 import type { AnnounceRecord } from './readiness.ts'
@@ -174,6 +175,11 @@ export type AccountState = {
    * creation). From then on no Safe of the account on another chain is set up (sibling, remote): it would hold no guardian.
    */
   guardian?: { address: string; at: string; pending?: { nonce: string } }
+  /**
+   * otto/mamoru#508, on a V4 remote's chain: the passkey's signature over that remote's nonce-0 guardian transaction, kept
+   * until the remote is deployed with it (remote-guardian.ts).
+   */
+  remoteGuardianSig?: RemoteGuardianSignature
   /** Registry trust calls already ran on this Safe (first activation). */
   trusted: boolean
   active: boolean
