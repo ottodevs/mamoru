@@ -1,5 +1,5 @@
 import "./cf-shim.ts"
-import { consentRequestHash, type AgentCall, type AgentEnv, type AgentPrincipal, type AgentRead, type AgentReadResult, type AgentReadsRpc, type OpenConsentInput, type OpenedConsent, type SpentConsent } from '@mamoru/agent-contract'
+import { consentRequestHash, type AgentRevokeReason, type AgentCall, type AgentEnv, type AgentPrincipal, type AgentRead, type AgentReadResult, type AgentReadsRpc, type OpenConsentInput, type OpenedConsent, type SpentConsent } from '@mamoru/agent-contract'
 import type { Env } from '../src/env.ts'
 import { MemoryRateLimit } from '../src/limits.ts'
 
@@ -86,13 +86,15 @@ export class FakeApp implements AgentReadsRpc {
   aliveCalls = 0
   approval: Omit<SpentConsent, 'scopes' | 'env'> & { env?: AgentEnv } = { grantId: 'grant-1', userId: USER_A, accountKey: ACCOUNT_A }
   bodies: Partial<Record<AgentRead, AgentReadResult>> = {}
+  /** The app's own origin, where its consent screen lives (the harness sets it from APP_ORIGIN). */
+  origin = APP_ORIGIN
   private n = 0
 
   async openConsent(input: OpenConsentInput): Promise<OpenedConsent> {
     const id = `consent${++this.n}xyz`
     const hash = await consentRequestHash(id, input.client, input.scopes, input.env)
     this.consents.set(id, { input, hash, approved: false, spent: false })
-    return { id, requestHash: hash, consentUrl: `${APP_ORIGIN}/connect#${id}`, expiresAt: new Date(Date.now() + 600_000).toISOString() }
+    return { id, requestHash: hash, consentUrl: `${this.origin}/connect#${id}`, expiresAt: new Date(Date.now() + 600_000).toISOString() }
   }
   approve(id: string) {
     this.consents.get(id)!.approved = true
@@ -110,6 +112,10 @@ export class FakeApp implements AgentReadsRpc {
   async read(principal: AgentPrincipal, read: AgentRead, query?: Record<string, string>): Promise<AgentReadResult> {
     this.reads.push({ principal, read, query })
     return this.bodies[read] ?? { status: 200, body: {} }
+  }
+  revoked: { grantId: string; reason: AgentRevokeReason }[] = []
+  async revokeGrant(grantId: string, reason: AgentRevokeReason): Promise<void> {
+    this.revoked.push({ grantId, reason })
   }
   async record(calls: AgentCall[]): Promise<void> {
     this.records.push(...calls)
@@ -138,6 +144,7 @@ export function harness(over: Partial<Env> = {}, shared?: { kv?: MemoryKV; app?:
     REGISTER_LIMIT: new MemoryRateLimit(10),
     ...over,
   }
+  app.origin = env.APP_ORIGIN
   return {
     env,
     app,

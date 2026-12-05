@@ -208,6 +208,7 @@ describe('S5: refresh rotation, reuse revokes the grant', () => {
     const t0 = await connect(h)
     const r1 = await refresh(h, t0.refresh_token)
     expect(r1.status).toBe(200)
+    expect(h.app.revoked).toEqual([])
     const t1 = (await r1.json()) as { access_token: string; refresh_token: string }
     expect(t1.refresh_token).not.toBe(t0.refresh_token)
     expect((await callTool(h, t1.access_token, 'account_summary')).status).toBe(200)
@@ -219,7 +220,9 @@ describe('S5: refresh rotation, reuse revokes the grant', () => {
     expect((await refresh(h, t1.refresh_token)).status).toBe(400)
     expect((await rpc(h, t1.access_token, 'tools/list')).status).toBe(401)
     expect((await rpc(h, t0.access_token, 'tools/list')).status).toBe(401)
-    expect(h.app.records.some((r) => r.tool === 'oauth.refresh_reuse' && r.outcome === 'refused' && r.grantId === 'grant-1')).toBe(true)
+    expect(h.app.records.some((r) => r.tool === 'oauth.refresh_reuse' && r.outcome === 'revoked' && r.grantId === 'grant-1')).toBe(true)
+    // The app's grant is revoked too, once.
+    expect(h.app.revoked).toEqual([{ grantId: 'grant-1', reason: 'refresh reuse' }])
   })
 })
 
@@ -252,6 +255,18 @@ describe('S9: withdraw_link builds a URL and signs nothing', () => {
       ['refused', undefined],
       ['ok', undefined],
     ])
+  })
+})
+
+describe('withdraw_link uses the Worker\'s own APP_ORIGIN', () => {
+  test('beta links to the beta app, prod to the prod app', async () => {
+    const beta = withBodies(harness({ MAMORU_ENV: 'beta', APP_ORIGIN: 'https://beta.mamoru.lol' }))
+    const tb = await connect(beta)
+    const b = await callTool(beta, tb.access_token, 'withdraw_link', { amount: '10' })
+    expect(b.result!.structuredContent.url).toBe('https://beta.mamoru.lol/?withdraw=10')
+    const prod = withBodies(harness({ APP_ORIGIN: 'https://app.mamoru.lol' }))
+    const tp = await connect(prod)
+    expect((await callTool(prod, tp.access_token, 'withdraw_link')).result!.structuredContent.url).toBe('https://app.mamoru.lol/')
   })
 })
 
