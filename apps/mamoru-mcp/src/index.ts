@@ -194,8 +194,12 @@ async function token(request: Request, env: Env, ctx: ExecutionContext, provider
         const g = grants.items.find((x) => x.id === seen.grantId)
         appGrantId = typeof g?.metadata?.appGrantId === 'string' ? g.metadata.appGrantId : ''
       } catch {}
+      // This Worker's grant goes now, before answering; the app's grant (D1) follows in the background.
       await oauth.revokeGrant(seen.grantId, seen.userId)
-      if (appGrantId) recorder(env, ctx)({ grantId: appGrantId, tool: 'oauth.refresh_reuse', outcome: 'refused', latencyMs: 0, at: new Date().toISOString() })
+      if (appGrantId) {
+        ctx.waitUntil(env.APP.revokeGrant(appGrantId, 'refresh reuse').catch((err) => console.error('app revokeGrant failed', err instanceof Error ? err.message : err)))
+        recorder(env, ctx)({ grantId: appGrantId, tool: 'oauth.refresh_reuse', outcome: 'revoked', latencyMs: 0, at: new Date().toISOString() })
+      }
       return tokenError(400, 'invalid_grant', 'Refresh token already used; the grant is revoked.')
     }
   }
