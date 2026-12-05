@@ -1,6 +1,7 @@
 import { AuthorizationError, authorizationErrorRedirect, type AuthRequest, type OAuthHelpers } from '@cloudflare/workers-oauth-provider'
 import { cleanText, consentRequestHash, parseScopes, type AgentCall, type AgentPrincipal, type AgentScope, type ConsentClient } from '@mamoru/agent-contract'
 import { agentEnvOf, mcpEnabled, type Env } from './env.ts'
+import { takeAuthorize } from './limits.ts'
 
 // Spec 015 R1–R5: /authorize validates the OAuth request, opens a consent request on the app (passkey on the app's own
 // RP ID) and sends the browser there. The app sends it back to /authorize/done?c=<id>; the approval is fetched from
@@ -8,6 +9,7 @@ import { agentEnvOf, mcpEnabled, type Env } from './env.ts'
 
 export const CONSENT_TTL_SECONDS = 600
 const CONSENT_ID = /^[A-Za-z0-9_-]{8,128}$/
+const VERIFIER = /^[A-Za-z0-9_-]{43}$/
 const consentKey = (id: string) => `mcp:consent:${id}`
 
 /** What /authorize keeps for /authorize/done, under the consent id, for 10 minutes (R5). */
@@ -76,6 +78,11 @@ export async function authorize(request: Request, env: Env, oauth: OAuthHelpers)
   if (!mcpEnabled(env)) return notAvailable()
   if (request.method !== 'GET') return page(405, 'Method not allowed', 'Use GET.')
   const agentEnv = agentEnvOf(env)
+  if (!(await takeAuthorize(env, request.headers.get('cf-connecting-ip') ?? 'unknown'))) {
+    const r = page(429, 'Too many requests', 'Wait a minute and start again from your AI agent.')
+    r.headers.set('retry-after', '60')
+    return r
+  }
 
   let req: AuthRequest
   try {
@@ -125,47 +132,68 @@ export async function authorizeDone(request: Request, env: Env, oauth: OAuthHelp
   const agentEnv = agentEnvOf(env)
   const expired = () => page(400, 'This link has expired', 'Start again from your AI agent.')
 
-  const id = new URL(request.url).searchParams.get('c') ?? ''
+  const params = new URL(request.url).searchParams
+  const id = params.get('c') ?? ''
   if (!CONSENT_ID.test(id)) return expired()
+  // The app's one-time verifier, given only to the browser that approved (consent phishing: the browser that started
+  // the flow is not enough). Never logged.
+  const verifier = params.get('v') ?? ''
   const raw = await env.OAUTH_KV.get(consentKey(id))
   if (!raw) return expired()
   const stored = JSON.parse(raw) as StoredConsent
-  // Same browser that started it, before anything is spent. A wrong or missing cookie leaves the request in place
-  // (so a stranger holding the id cannot burn the owner's attempt).
+  // Both bindings before anything is spent: the cookie (the browser that started it) and the verifier (the browser
+  // that approved). A wrong or missing one leaves the request in place, so a stranger holding the id cannot burn the
+  // owner's attempt.
   const nonce = readCookie(request, cookieName(id))
-  if (!nonce || !stored.nonceHash || !timingSafeEqual(await sha256Hex(nonce), stored.nonceHash)) {
-    return page(403, 'Wrong browser', 'Open this link in the browser where you started connecting your AI agent.')
+  if (!VERIFIER.test(verifier) || !nonce || !stored.nonceHash || !timingSafeEqual(await sha256Hex(nonce), stored.nonceHash)) {
+    return page(403, 'Wrong browser', 'Approve and finish in the browser where you started connecting your AI agent.')
   }
   // Spent once on this side too: the entry goes before the app is asked, so a second visit finds nothing.
   await env.OAUTH_KV.delete(consentKey(id))
   const clear = `${cookieName(id)}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`
-
-  const hash = await consentRequestHash(id, stored.client, stored.scopes, agentEnv)
-  const spent = await env.APP.spendConsent(id, hash)
-  if (!spent) {
-    const r = page(403, 'Not approved', 'This connection was not approved. Start again from your AI agent.')
+  const refused = (text: string) => {
+    const r = page(403, 'Not approved', text)
     r.headers.set('set-cookie', clear)
     return r
   }
 
+  const hash = await consentRequestHash(id, stored.client, stored.scopes, agentEnv)
+  const spent = await env.APP.spendConsent(id, hash, verifier)
+  if (!spent) return refused('This connection was not approved. Start again from your AI agent.')
+
+  // From here the app holds a live grant: anything that stops the OAuth side ends it too, so no orphan grant is left.
+  const orphan = async (text: string) => {
+    try {
+      await env.APP.revokeGrant(spent.grantId, 'client request')
+    } catch (err) {
+      console.error('revokeGrant after a failed consent failed', err instanceof Error ? err.message : err)
+    }
+    return refused(text)
+  }
   // The app answers for this env and these scopes; anything else is refused rather than trusted (R10, R6).
   const scopes = parseScopes(spent.scopes)
   if (spent.env !== agentEnv || !scopes || !scopes.every((s) => stored.scopes.includes(s)) || !spent.grantId || !spent.userId || !spent.accountKey) {
-    return page(403, 'Not approved', 'This connection cannot be used here. Start again from your AI agent.')
+    return orphan('This connection cannot be used here. Start again from your AI agent.')
   }
 
   const props: AgentPrincipal = { grantId: spent.grantId, userId: spent.userId, accountKey: spent.accountKey, env: spent.env, scopes }
-  const { redirectTo } = await oauth.completeAuthorization({
-    request: stored.request,
-    // The library forbids ':' in a user id; the app's are UUIDs, encoded anyway.
-    userId: encodeURIComponent(spent.userId),
-    metadata: { appGrantId: spent.grantId },
-    scope: scopes,
-    props,
-    // One OAuth grant per app grant: the app owns grants (D1) and revokes them; a second connection of the same
-    // client to another account must not end the first.
-    revokeExistingGrants: false,
-  })
+  let redirectTo: string
+  try {
+    ;({ redirectTo } = await oauth.completeAuthorization({
+      request: stored.request,
+      // The library forbids ':' in a user id; the app's are UUIDs, encoded anyway.
+      userId: encodeURIComponent(spent.userId),
+      metadata: { appGrantId: spent.grantId },
+      scope: scopes,
+      props,
+      // One OAuth grant per app grant: the app owns grants (D1) and revokes them; a second connection of the same
+      // client to another account must not end the first.
+      revokeExistingGrants: false,
+    }))
+  } catch (err) {
+    console.error('completeAuthorization failed', err instanceof Error ? err.message : err)
+    return orphan('This connection could not be finished. Start again from your AI agent.')
+  }
   record({ grantId: spent.grantId, tool: 'oauth.consent', outcome: 'ok', latencyMs: 0, at: new Date().toISOString() })
   return redirectWithCookie(redirectTo, clear)
 }

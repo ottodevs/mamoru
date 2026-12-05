@@ -79,7 +79,7 @@ export const USER_A = '22222222-2222-4222-8222-222222222222'
 
 /** A fake app `AgentReads`: consents the test approves by hand, canned reads, and every call it saw. */
 export class FakeApp implements AgentReadsRpc {
-  consents = new Map<string, { input: OpenConsentInput; hash: string; approved: boolean; spent: boolean }>()
+  consents = new Map<string, { input: OpenConsentInput; hash: string; approved: boolean; spent: boolean; verifier: string | null }>()
   reads: { principal: AgentPrincipal; read: AgentRead; query?: Record<string, string> }[] = []
   records: AgentCall[] = []
   alive = true
@@ -93,15 +93,22 @@ export class FakeApp implements AgentReadsRpc {
   async openConsent(input: OpenConsentInput): Promise<OpenedConsent> {
     const id = `consent${++this.n}xyz`
     const hash = await consentRequestHash(id, input.client, input.scopes, input.env)
-    this.consents.set(id, { input, hash, approved: false, spent: false })
+    this.consents.set(id, { input, hash, approved: false, spent: false, verifier: null })
     return { id, requestHash: hash, consentUrl: `${this.origin}/connect#${id}`, expiresAt: new Date(Date.now() + 600_000).toISOString() }
   }
-  approve(id: string) {
-    this.consents.get(id)!.approved = true
+  /** The owner approves; returns the one-time verifier the app puts in the approving browser's redirect. */
+  approve(id: string): string {
+    const c = this.consents.get(id)!
+    c.approved = true
+    const verifier = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')
+    c.verifier = verifier
+    return verifier
   }
-  async spendConsent(id: string, requestHash: string): Promise<SpentConsent | null> {
+  spendCount = 0
+  async spendConsent(id: string, requestHash: string, verifier: string): Promise<SpentConsent | null> {
     const c = this.consents.get(id)
-    if (!c || !c.approved || c.spent || c.hash !== requestHash) return null
+    if (!c || !c.approved || c.spent || c.hash !== requestHash || c.verifier !== verifier) return null
+    this.spendCount += 1
     c.spent = true
     return { ...this.approval, env: this.approval.env ?? c.input.env, scopes: c.input.scopes }
   }
@@ -154,6 +161,7 @@ export function harness(over: Partial<Env> = {}, shared?: { kv?: MemoryKV; app?:
     GRANT_MINUTE_LIMIT: new MemoryRateLimit(60),
     ACCOUNT_MINUTE_LIMIT: new MemoryRateLimit(120),
     REGISTER_LIMIT: new MemoryRateLimit(10),
+    AUTHORIZE_LIMIT: new MemoryRateLimit(30),
     ...over,
   }
   app.origin = env.APP_ORIGIN
@@ -213,8 +221,8 @@ export async function connect(h: Harness, scope = 'account:read activity:read'):
   if (a.status !== 302) throw new Error(`authorize: ${a.status} ${await a.text()}`)
   const consentUrl = new URL(a.headers.get('location')!)
   const id = consentUrl.hash.slice(1)
-  h.app.approve(id)
-  const done = await h.fetch(`/authorize/done?c=${id}`, { headers: { cookie: consentCookie(a) } })
+  const v = h.app.approve(id)
+  const done = await h.fetch(`/authorize/done?c=${id}&v=${v}`, { headers: { cookie: consentCookie(a) } })
   if (done.status !== 302) throw new Error(`done: ${done.status} ${await done.text()}`)
   const back = new URL(done.headers.get('location')!)
   const code = back.searchParams.get('code')!

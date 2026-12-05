@@ -84,3 +84,12 @@ export async function takeRegistration(env: Env, ip: string): Promise<boolean> {
   const r = await (env.REGISTER_LIMIT ?? fallbackRegister).limit({ key: `register:${ip}` })
   return r.success
 }
+
+/** Authorization requests per IP (each opens a consent request on the app): 30 a minute per address. */
+export const AUTHORIZE_PER_MINUTE = 30
+const fallbackAuthorize = new MemoryRateLimit(AUTHORIZE_PER_MINUTE)
+
+export async function takeAuthorize(env: Env, ip: string): Promise<boolean> {
+  const r = await (env.AUTHORIZE_LIMIT ?? fallbackAuthorize).limit({ key: `authorize:${ip}` })
+  return r.success
+}
