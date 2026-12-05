@@ -196,6 +196,14 @@ export function authorizeUrl(p: { clientId?: string; redirectUri?: string; chall
   return `/authorize?${q}`
 }
 
+/** The `name=value` of the consent cookie an /authorize response set (what the browser sends back to /done). */
+export function consentCookie(res: Response): string {
+  const set = res.headers.get('set-cookie') ?? ''
+  const pair = set.split(';')[0]!
+  if (!pair.startsWith('__Host-mcp-consent-')) throw new Error(`no consent cookie: ${set}`)
+  return pair
+}
+
 export type Tokens = { access_token: string; refresh_token: string; expires_in: number; scope: string; resource?: string }
 
 /** The whole consent flow for a CIMD client: authorize → app approval → done → code exchange. */
@@ -206,7 +214,7 @@ export async function connect(h: Harness, scope = 'account:read activity:read'):
   const consentUrl = new URL(a.headers.get('location')!)
   const id = consentUrl.hash.slice(1)
   h.app.approve(id)
-  const done = await h.fetch(`/authorize/done?c=${id}`)
+  const done = await h.fetch(`/authorize/done?c=${id}`, { headers: { cookie: consentCookie(a) } })
   if (done.status !== 302) throw new Error(`done: ${done.status} ${await done.text()}`)
   const back = new URL(done.headers.get('location')!)
   const code = back.searchParams.get('code')!

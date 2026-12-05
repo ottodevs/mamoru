@@ -10,6 +10,7 @@ import {
   callTool,
   connect,
   harness,
+  consentCookie,
   pkce,
   refresh,
   rpc,
@@ -172,7 +173,7 @@ describe('S2: PKCE S256 only, refused before any consent', () => {
     const a = await h.fetch(authorizeUrl({ challenge, method: 'S256', scope: 'account:read' }))
     const id = new URL(a.headers.get('location')!).hash.slice(1)
     h.app.approve(id)
-    const code = new URL((await h.fetch(`/authorize/done?c=${id}`)).headers.get('location')!).searchParams.get('code')!
+    const code = new URL((await h.fetch(`/authorize/done?c=${id}`, { headers: { cookie: consentCookie(a) } })).headers.get('location')!).searchParams.get('code')!
     const t = await h.fetch('/oauth/token', {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -189,10 +190,39 @@ describe('consent spent once (S4 on this side)', () => {
     const a = await h.fetch(authorizeUrl({ challenge, method: 'S256', scope: 'account:read' }))
     expect(a.headers.get('location')!.startsWith(`${APP_ORIGIN}/connect#`)).toBe(true)
     const id = new URL(a.headers.get('location')!).hash.slice(1)
-    expect((await h.fetch(`/authorize/done?c=${id}`)).status).toBe(403) // not approved: and the entry is gone
+    const cookie = { headers: { cookie: consentCookie(a) } }
+    expect((await h.fetch(`/authorize/done?c=${id}`, cookie)).status).toBe(403) // not approved: and the entry is gone
     h.app.approve(id)
-    expect((await h.fetch(`/authorize/done?c=${id}`)).status).toBe(400)
+    expect((await h.fetch(`/authorize/done?c=${id}`, cookie)).status).toBe(400)
     expect((await h.fetch('/authorize/done?c=../../etc')).status).toBe(400)
+  })
+
+  test('browser binding: done without the cookie, or with another browser\'s, is refused and spends nothing', async () => {
+    const h = harness()
+    const { challenge } = await pkce()
+    const mine = await h.fetch(authorizeUrl({ challenge, method: 'S256', scope: 'account:read' }))
+    const other = await h.fetch(authorizeUrl({ challenge, method: 'S256', scope: 'account:read' }))
+    const setCookie = mine.headers.get('set-cookie')!
+    for (const attr of ['Secure', 'HttpOnly', 'SameSite=Lax', 'Path=/', 'Max-Age=600']) expect(setCookie).toContain(attr)
+    const id = new URL(mine.headers.get('location')!).hash.slice(1)
+    h.app.approve(id)
+    const spend = h.app.spendConsent.bind(h.app)
+    let spends = 0
+    h.app.spendConsent = async (...args) => (spends++, spend(...args))
+    // No cookie; another consent's cookie; this cookie name with another browser's nonce.
+    const otherPair = consentCookie(other)
+    const otherNonce = otherPair.split('=')[1]
+    for (const cookie of [undefined, otherPair, `${consentCookie(mine).split('=')[0]}=${otherNonce}`]) {
+      const r = await h.fetch(`/authorize/done?c=${id}`, cookie ? { headers: { cookie } } : undefined)
+      expect(r.status).toBe(403)
+      expect(await r.text()).toContain('Wrong browser')
+    }
+    expect(spends).toBe(0)
+    // The request is still there for the right browser, which then gets its cookie cleared.
+    const ok = await h.fetch(`/authorize/done?c=${id}`, { headers: { cookie: `a=b; ${consentCookie(mine)}` } })
+    expect(ok.status).toBe(302)
+    expect(ok.headers.get('set-cookie')).toContain('Max-Age=0')
+    expect(spends).toBe(1)
   })
 
   test('an approval the app reports for another env is refused', async () => {
@@ -244,6 +274,21 @@ describe('S5: refresh rotation, reuse revokes the grant', () => {
       expect((await refresh(h, t.refresh_token)).status).toBe(400)
     }
     expect((await rpc(h, t0.access_token, 'tools/list')).status).toBe(401)
+  })
+
+  test('a forged or garbage refresh token for a known grant is refused with no spend', async () => {
+    const h = withBodies(harness())
+    const t0 = await connect(h)
+    const [userId, grantId] = t0.refresh_token.split(':')
+    for (const forged of [`${userId}:${grantId}:${'A'.repeat(32)}`, `${userId}:${grantId}:x`, 'garbage', `${userId}:nogrant:${'B'.repeat(32)}`]) {
+      const r = await refresh(h, forged)
+      expect(r.status).toBe(400)
+      expect(((await r.json()) as { error: string }).error).toBe('invalid_grant')
+    }
+    expect(h.app.spendCalls).toEqual([])
+    // A second forged try did not revoke anything: the real token still works, once.
+    expect((await refresh(h, t0.refresh_token)).status).toBe(200)
+    expect(h.app.spendCalls.map((c) => c.verdict)).toEqual(['fresh'])
   })
 
   test('when the app cannot be asked, the refresh is refused (fail closed)', async () => {
