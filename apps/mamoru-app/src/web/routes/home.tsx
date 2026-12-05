@@ -580,6 +580,7 @@ export function Working({ stuckInFrame = false, f, s, apy, price = null, onStart
   const line = shownLine === null ? null : maskText(shownLine)
   const bridge = f.progress?.bridge
   const order = bySize(rows)
+  const savingsRow = order.find((k) => rows[k]!.bucket === 'Stable' && Boolean(f.positions[k]!.vault))
   // otto/mamoru#486: the APR column's window, and the row whose sheet is open.
   const [aprWindow, setAprWindow] = useState<AprWindow>('30d')
   const [sheet, setSheet] = useState<PositionInfo | null>(null)
@@ -675,7 +676,9 @@ export function Working({ stuckInFrame = false, f, s, apy, price = null, onStart
               const key = p.vault ? p.vault.name : p.pool
               // One figure per pool or vault: a second position of the same one (a re-range in flight) shows none.
               const first = order.findIndex((j) => (f.positions[j]!.vault ? f.positions[j]!.vault!.name : f.positions[j]!.pool) === key) === i
-              const savings = rows[k]!.bucket === 'Stable' && p.vault && savingsUsd > 0 && first ? savingsUsd : 0
+              // otto/mamoru#469: the savings figure is the whole account's (every vault together), so it shows once, on the
+              // largest Stable vault; a second vault (policy v7: Morpho first, Aave as fallback) shows its amount only.
+              const savings = savingsUsd > 0 && k === savingsRow ? savingsUsd : 0
               const earn = pools === null ? undefined : first ? (pools.find((x) => x.pool === key) ?? null) : undefined
               const planAprPct = firstDays && earn && earn.aprPct === null ? (apy?.byPool?.find((b) => b.pool === key)?.monthlyPct ?? null) : null
               return <PositionRow key={`${p.chainId ?? ''}:${p.tokenId}`} p={p} r={rows[k]!} i={i} earn={earn} loaded={pools !== null} savingsUsd={savings} planAprPct={planAprPct} pool24hPct={pool24(key)} aprWindow={aprWindow} onOpen={setSheet} readFromChain={f.source === 'chain'} hold={holdsApply(p, homeChain) ? f.engine?.rangeHolds?.find((h) => h.tokenId === p.tokenId)?.code : undefined} />

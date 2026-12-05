@@ -4,7 +4,7 @@ import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-acco
 import { poolsResponse } from './pools.ts'
 import { rowanAfterMove } from './rowan-after.ts'
 import { rowanFlight, type FlightStage } from './transfer.ts'
-import { rowanFunding, rowanToday, dashboardV23, v23OlderOps, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
+import { rowanFunding, rowanToday, dashboardV23, dashboardV23TwoVaults, v23OlderOps, v23Ops, v23PlanOps, V23_POOLS, V23_TWO_VAULT_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
 import { fixtureStats, staleFixtureStats } from './stats.ts'
 import { benchmarkSeries, type BenchFlow } from '../lib/benchmark.ts'
 import { usd } from '../lib/money.ts'
@@ -244,7 +244,7 @@ const rowanView = (): FundingView | null => {
   // otto/mamoru#264: &stage=sending|burned|attested|minting|minted|late picks where the crossing is (real txs and Safe).
   const stage = new URLSearchParams(location.search).get('stage')
   if (rowan === 'flight' && stage) return rowanFlight(stage as FlightStage)
-  const f = rowan === 'monadonly' ? withMonadOnlyPositions() : rowan === 'stuck' ? withStuckTransfer(new URLSearchParams(location.search).get('reason') ?? 'mint_budget') : rowan === 'mixed' ? withMonadPosition(rowanFunding('minted'), '2000000') : rowan === 'today' ? rowanToday() : rowan === 'v23' ? dashboardV23() : rowanFunding((['before', 'flight', 'minted', 'arriving'].includes(rowan) ? rowan : 'flight') as RowanMoment)
+  const f = rowan === 'monadonly' ? withMonadOnlyPositions() : rowan === 'stuck' ? withStuckTransfer(new URLSearchParams(location.search).get('reason') ?? 'mint_budget') : rowan === 'mixed' ? withMonadPosition(rowanFunding('minted'), '2000000') : rowan === 'today' ? rowanToday() : rowan === 'v23' ? (param('twovaults') ? dashboardV23TwoVaults() : dashboardV23()) : rowanFunding((['before', 'flight', 'minted', 'arriving'].includes(rowan) ? rowan : 'flight') as RowanMoment)
   const g = param('old') ? withoutMoney(f) : param('unread') ? withUnreadMonad(f) : param('stale') ? withStaleMonad(f) : f
   // otto/mamoru#470: &renewdue on any of these accounts shows the signature band above it.
   return renewdue ? { ...g, approval: { ...(g.approval ?? { policyId: 'conservador-live-v7' }), ...dueApproval().approval! } } : g
@@ -604,7 +604,8 @@ export const fixtureClient: ApiClient = {
     delay({
       ...(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'partial' ? vsIdlePartial() : vsIdleFixture(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'down')),
       savingsUsd: rowan === 'v23' ? V23_SAVINGS_USD : 0,
-      pools: rowan === 'v23' ? V23_POOLS : [],
+      // &twovaults (otto/mamoru#469): a second Stable vault (Aave) beside Morpho; the savings figure shows once.
+      pools: rowan === 'v23' ? [...V23_POOLS, ...(param('twovaults') ? V23_TWO_VAULT_POOLS : [])] : [],
       // ?bench (otto/mamoru#519): the /ops flag vs_benchmarks on: the pill's select with ETH, BTC and mix.
       ...(benchmarks && param('bench') ? { benchmarks: fixtureBenchmarks(vsIdleFixture(param('vsidle') && new URLSearchParams(location.search).get('vsidle') === 'down')), ...fixtureMixUnavailable() } : {}),
     }),

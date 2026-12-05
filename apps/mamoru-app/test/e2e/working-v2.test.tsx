@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { dashboardV23, v23PlanOps, V23_POOLS, V23_SAVINGS_USD } from '../../src/web/fixtures/money.ts'
+import { dashboardV23, dashboardV23TwoVaults, v23PlanOps, V23_POOLS, V23_SAVINGS_USD, V23_TWO_VAULT_POOLS } from '../../src/web/fixtures/money.ts'
 import { activePlan } from '../../src/web/lib/plan.ts'
 import { wholeMoney } from '../../src/web/lib/money.ts'
 import { PositionSheet, positionFacts, venueLine } from '../../src/web/components/position-sheet.tsx'
@@ -53,6 +53,21 @@ describe('Working capital v2 (v23)', () => {
     expect(wmon).toContain('96.10 USDC · 1,529 WMON')
     // Mobile: the APR under the amount.
     expect(vault).toContain('5.6% APR')
+  })
+  test('two Stable vaults (Morpho + Aave, policy v7): two distinct rows, the account savings once on the largest (beta 5 Dec)', () => {
+    const { f: w, s } = wholeMoney(dashboardV23TwoVaults(NOW))
+    const { html } = render(<Working f={w} s={s} pools={[...V23_POOLS, ...V23_TWO_VAULT_POOLS]} savingsUsd={V23_SAVINGS_USD} />)
+    const rows = rowsOf(html).map((r) => r.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '))
+    expect(rows.length).toBe(4)
+    const morpho = rows.find((r) => r.includes('Morpho · Base'))!
+    const aave = rows.find((r) => r.includes('Aave · Base'))!
+    expect(morpho).toContain('510.20')
+    expect(morpho).toContain('+6.38 USDC savings')
+    expect(aave).toContain('2.15')
+    expect(aave).not.toContain('savings')
+    expect(html.match(/data-testid="position-savings"/g)?.length).toBe(1)
+    // The Working capital total counts each vault once: 510.20 + 2.15 + the pools, no savings added on top.
+    expect(s.working).toBe(wholeMoney(dashboardV23(NOW)).s.working + 2_150_000n)
   })
   test('the status line and the money moving between networks are inside the panel, the moving one as a note', () => {
     const { f, w, s } = v23()
