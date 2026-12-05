@@ -223,3 +223,25 @@ export function staleFixtureStats(now = Date.now(), hero = false): StatsView {
   if (hero) Object.assign(last, { totalDeposits: { value: totalDeposits!.value, dataAsOf: before }, moneyWorking: { value: moneyWorking!.value, dataAsOf: before } })
   return { ...fixtureStats, dataAsOf: at, snapshots: hero ? rest : { ...rest, totalDeposits, moneyWorking }, last }
 }
+
+/**
+ * &aprgap (dev and screenshots only, otto/mamoru#518): one incomplete day (25 Nov) inside the series, as the API serves
+ * it: no point that day in APR over time or EARNED PER DAY, and no 7-day figure on the 6 days whose window holds it.
+ */
+export function gapFixtureStats(v: StatsView, gap = '2026-11-25'): StatsView {
+  const g = Date.parse(`${gap}T00:00:00Z`)
+  const spans = (day: string) => {
+    const t = Date.parse(`${day}T00:00:00Z`)
+    return t > g && t - g < 7 * 86_400_000
+  }
+  const apr = v.series.apr
+  const strip = (xs: NonNullable<typeof apr>['all']) => xs.filter((p) => p.day !== gap).map((p) => (spans(p.day) ? { day: p.day, apr: p.apr } : p))
+  return {
+    ...v,
+    series: {
+      ...v.series,
+      ...(apr ? { apr: { ...apr, all: strip(apr.all) } } : {}),
+      ...(v.series.earnedPerDay ? { earnedPerDay: v.series.earnedPerDay.filter((p) => p.day !== gap) } : {}),
+    },
+  }
+}

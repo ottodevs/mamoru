@@ -124,18 +124,11 @@ const aprOk = (p: GuardAprDay) => p.complete && finite(p.earned) && finite(p.cap
 export const aprRun = (days: readonly GuardAprDay[]): GuardAprDay[] => validRun(days, aprOk, (p) => !p.complete)
 
 /**
- * The points a chart publishes (Ot, 30 Nov): every closed day that is known, up to the last one. Missing recent days
- * end the chart early (each point carries its day); they never blank the history, and one series failing never takes
- * the others with it.
- */
-export const seriesRun = <T>(points: readonly T[], ok: (p: T) => boolean, incomplete: (p: T) => boolean): T[] => validRun(points, ok, incomplete, Number.POSITIVE_INFINITY)
-
-/**
  * The days a TOTAL VALUE or EARNED PER DAY chart publishes (otto/mamoru#474): from the last day back, every valid day;
  * a day that is not complete (no daily close, a figure not known: 25 Oct 2026) is skipped as a gap and no longer blanks
  * the days before it. A complete day withheld by the owner guard (or not finite) still ends the series there, as
  * before: published days on both sides of it would let Total earned minus the published days give that one day.
- * These charts have no window that spans days, so they need no contiguity; the APR series keep theirs (7-day average).
+ * The APR series use it too (otto/mamoru#518); their 7-day figure is given only where its 7 days are all published.
  */
 export function seriesDays<T>(points: readonly T[], ok: (p: T) => boolean, incomplete: (p: T) => boolean): T[] {
   const out: T[] = []
@@ -148,13 +141,22 @@ export function seriesDays<T>(points: readonly T[], ok: (p: T) => boolean, incom
   return out.reverse()
 }
 
-/** Daily APR (percent) and, once 7 valid days exist, the 7-day figure from 7-day sums (capital-weighted, no compounding). */
+const DAY_MS = 86_400_000
+const dayIndex = (day: string): number => Math.round(Date.parse(`${day}T00:00:00Z`) / DAY_MS)
+
+/**
+ * Daily APR (percent) and, once 7 valid days exist, the 7-day figure from 7-day sums (capital-weighted, no compounding).
+ * otto/mamoru#518 (beta, 5 Dec): an incomplete day (one unpriced vault interval on 3 Dec) is a gap, as in EARNED PER
+ * DAY: that day has no point and the days before it stay. A complete day withheld by the owner guard still ends the
+ * series there (seriesDays). The 7-day figure is given only on a day whose 7 calendar days are all published, so it
+ * never spans a gap.
+ */
 export function guardApr(days: readonly GuardAprDay[] | undefined): StatsAprPoint[] | undefined {
-  const run = seriesRun(days ?? [], aprOk, (p) => !p.complete)
+  const run = seriesDays(days ?? [], aprOk, (p) => !p.complete)
   if (!run.length) return undefined
   return run.map((p, i) => {
     const point: StatsAprPoint = { day: p.day, apr: round((p.earned / p.capital) * 365 * 100, 'pct') }
-    if (i >= 6) {
+    if (i >= 6 && dayIndex(p.day) - dayIndex(run[i - 6]!.day) === 6) {
       const w = run.slice(i - 6, i + 1)
       const owners = new Set(w.flatMap((x) => [...x.owners]))
       if (enoughOwners(owners.size)) point.apr7d = round((w.reduce((a, x) => a + x.earned, 0) / w.reduce((a, x) => a + x.capital, 0)) * 365 * 100, 'pct')

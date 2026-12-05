@@ -286,7 +286,10 @@ function Toggle<T extends string>({ label, value, options, onChange }: { label: 
 /** APR over time (otto/mamoru#435): the total only, with a period selector. */
 function AprBlock({ apr, asOf }: { apr: NonNullable<StatsView['series']['apr']>; asOf: string | null }) {
   const [range, setRange] = useState<number>(0)
-  const rows = range ? apr.all.slice(-range) : apr.all
+  // otto/mamoru#518: a day the API does not publish (incomplete) stays as an empty day, so the points keep their dates.
+  // A gap row has no figure; DayChart draws nothing and gives no tooltip for it.
+  const all = withGaps(apr.all) as typeof apr.all
+  const rows = range ? all.slice(-range) : all
   if (!apr.all.length) return null
   const today = asOf?.slice(0, 10)
   return (
