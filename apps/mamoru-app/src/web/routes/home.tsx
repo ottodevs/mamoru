@@ -22,6 +22,7 @@ import { ReportAction } from '../components/report-dialog.tsx'
 import { downloadJson, downloadText, kitFilename } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
+import { takeWithdrawIntent } from '../lib/withdraw-intent.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Split } from '../lib/money.ts'
 import { activationLive, everStarted, needsRetry, TERMINAL } from '../lib/ops.ts'
 import { BUCKET_LABEL, HISTORY_BUCKETS, historyRows, type HistoryBucket, type HistoryRow } from '../lib/history.ts'
@@ -1893,6 +1894,14 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // Ot, 4 Dec: no Withdraw where it has nothing to act on (hidden, never off), and none before any reading at all; a past
   // reading with money keeps it, off, as before.
   const noWithdraw = (!f && (!past || BigInt(past.totalUsd) < DUST_USDC)) || nothingToWithdraw({ f, live: baseLive, price, otherChainsUsdc: monadForEmpty })
+  // Spec 015 (otto/mamoru#560): a withdraw link (the account MCP's) opens the same dialog as the Withdraw button, with its
+  // amount filled in, once the live read is in and only where the button would act. Taken once; nothing is signed here.
+  useEffect(() => {
+    if (!f || noWithdraw || dialog !== null) return
+    const amount = takeWithdrawIntent()
+    if (amount !== null) withdraw(amount)
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- runs when the read arrives; withdraw is stable in effect
+  }, [f !== undefined, noWithdraw])
   const empty = depositFirstOn ? emptyAccount({ f, live: !liveDown && !past, price, otherChainsUsdc: monadForEmpty, ops: ops.isSuccess ? opList : null, elsewhere }) : null
   // Zero on the poll but the history not read yet: the loading look, never a flash of 0.00 before the deposit card.
   // Only the first load of the history, and only for an account with nothing anywhere (every chain, positions); a failed
