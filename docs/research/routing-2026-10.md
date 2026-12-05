@@ -1,3 +1,5 @@
+> Research note, Oct 2026. Not current behaviour. See the [README](../../README.md) for what runs today.
+
 # Routing layer research — canonical routes, interop, EEZ
 
 otto/mamoru#181. What backs `packages/routing`'s adapters, and what was researched but not built because it

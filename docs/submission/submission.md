@@ -1,3 +1,5 @@
+> Hackathon record, not current behaviour. See the [README](../../README.md) for what runs today.
+
 # ETHGlobal Tokyo 2026: submission text for Mamoru
 
 Text for every field of the project form (rules in `requirements.md`). Voice rules: plain, factual, no em dash, no emoji in prose, no invented numbers, no yield or APY claims, no users, deposits or TVL, no earlier projects. MultiBaas and fork claims follow `specs/001-mamoru-v1/dashboard.md` §12.2 and §12.3. Every link points to `main`.

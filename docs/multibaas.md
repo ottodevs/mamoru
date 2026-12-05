@@ -1,6 +1,8 @@
+> Hackathon record, not current behaviour. See the [README](../README.md) for what runs today.
+
 # MultiBaas in Mamoru
 
-Annex to the README sections "How MultiBaas was used" and "Experience with MultiBaas". The design is in [`specs/001-mamoru-v1/dashboard.md`](../specs/001-mamoru-v1/dashboard.md) §6. Evidence: [`evidence/multibaas/mb-01-deployment.md`](../evidence/multibaas/mb-01-deployment.md) and [`evidence/multibaas/mb-02-04-results.md`](../evidence/multibaas/mb-02-04-results.md).
+Annex to the sections "How MultiBaas was used" and "Experience with MultiBaas" of the [Tokyo submission README](submission/ethglobal-tokyo-readme.md). The design is in [`specs/001-mamoru-v1/dashboard.md`](../specs/001-mamoru-v1/dashboard.md) §6. Evidence: [`evidence/multibaas/mb-01-deployment.md`](../evidence/multibaas/mb-01-deployment.md) and [`evidence/multibaas/mb-02-04-results.md`](../evidence/multibaas/mb-02-04-results.md).
 
 ## Role
 
