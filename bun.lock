@@ -93,6 +93,10 @@
         "viem": "2.56.9",
       },
     },
+    "packages/agent-contract": {
+      "name": "@mamoru/agent-contract",
+      "version": "0.0.0",
+    },
     "packages/backtest": {
       "name": "@mamoru/backtest",
       "version": "0.0.0",
@@ -391,6 +395,8 @@
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
     "@mamoru/account": ["@mamoru/account@workspace:packages/account"],
+
+    "@mamoru/agent-contract": ["@mamoru/agent-contract@workspace:packages/agent-contract"],
 
     "@mamoru/app": ["@mamoru/app@workspace:apps/mamoru-app"],
 
