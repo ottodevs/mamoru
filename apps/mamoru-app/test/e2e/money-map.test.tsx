@@ -168,7 +168,7 @@ describe('Working + Idle + in flight = Total balance', () => {
     const f = rowanFunding('minted', NOW)
     const { f: w, s } = wholeMoney(f)
     // otto/mamoru#486: idle money is one note under Working capital, every chain together.
-    const idle = render(<IdleNote s={s} monad />).text
+    const idle = render(<IdleNote s={s} monad gasWei="0" />).text
     expect(idle).toContain('Idle 3.18 USDC waits for the next move.')
     expect(render(<Working f={w} s={s} />).text).toContain('Uniswap v3 · 0.01% · Base')
   })
@@ -329,11 +329,11 @@ describe('review round 2', () => {
     base.totalUsdc = '0'
     const g: FundingView = { ...f, usdc: '0', idle: [] }
     const { f: w, s } = wholeMoney(g)
-    const text = render(<IdleNote s={s} monad />).text
+    const text = render(<IdleNote s={s} monad gasWei="0" />).text
     expect(text).not.toContain('waiting to be placed')
     expect(text).not.toContain('being placed')
     expect(text).toContain('Idle 2.07 USDC')
-    expect(text).toContain('on Monad your account keeps 2 MON apart for gas')
+    expect(text).toContain('2 MON on Monad. Mamoru refills it.')
   })
 })
 

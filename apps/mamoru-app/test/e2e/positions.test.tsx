@@ -60,10 +60,11 @@ describe('positions of every pool', () => {
     expect(below).toContain('Too small to re-centre at a profit')
     expect(below).not.toContain('put it back to work')
     expect(render(<Working f={held('DECIDE_RANGE_COOLDOWN')} s={split(multi, null)} />).text).toContain('waits a little before re-centring')
-    expect(engineLine({ ...held('DECIDE_RANGE_BELOW_COST'), active: true })).toContain('too small to re-centre at a profit')
-    expect(engineLine({ ...held('DECIDE_RANGE_BELOW_COST'), active: true, engine: { placing: false, nextReviewAt: '2026-10-27T10:00:00.000Z' } })).toContain('Nothing to do right now')
+    expect(engineLine({ ...held('DECIDE_RANGE_BELOW_COST'), active: true, usdc: '0', idle: [] })).toContain('is out of range and too small to move at a profit')
+    // otto/mamoru#549: out of range with no hold code is still not the cruise line.
+    expect(engineLine({ ...held('DECIDE_RANGE_BELOW_COST'), active: true, usdc: '0', idle: [], engine: { placing: false, nextReviewAt: '2026-10-27T10:00:00.000Z' } })).toContain('is out of range. Mamoru will put it back to work soon.')
     // The price came back since the last review: the row is in range, so the status line no longer names the hold.
     const back = held('DECIDE_RANGE_BELOW_COST')
-    expect(engineLine({ ...back, active: true, positions: back.positions.map((p) => ({ ...p, inRange: true })) })).toContain('Nothing to do right now')
+    expect(engineLine({ ...back, active: true, usdc: '0', idle: [], positions: back.positions.map((p) => ({ ...p, inRange: true })) })).toContain('All your money is working')
   })
 })

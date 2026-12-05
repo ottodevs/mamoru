@@ -142,9 +142,9 @@ export function TabSkeleton() {
 }
 
 /** Portfolio's one engine line: the pulsing dot, what Mamoru is doing, and the way to Positions. */
-export function EngineLine({ line }: { line: ReactNode }) {
+export function EngineLine({ line, tier = 'acting' }: { line: ReactNode; /** otto/mamoru#549: the dot pulses only while Mamoru acts. */ tier?: 'acting' | 'waiting' | 'working' }) {
   return (
-    <div className="pf-pulse" data-testid="engine-line" role="status">
+    <div className={`pf-pulse is-${tier}`} data-testid="engine-line" data-tier={tier} role="status">
       <span className="pf-pulse-line">
         <span className="pf-pulse-dot" aria-hidden="true" />
         <span>{line}</span>

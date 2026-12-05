@@ -73,7 +73,7 @@ describe('Working capital v2 (v23)', () => {
     const { f, w, s } = v23()
     const { html, text } = render(<Working f={w} s={s} pools={V23_POOLS} transfers={f.money!.inFlight} />)
     expect(html).toContain('data-testid="progress"')
-    expect(text).toMatch(/Nothing to do right now\. Mamoru looks again at /)
+    expect(text).toMatch(/2\.40 USDC waiting to be placed\. Next try at /)
     expect(html).toContain('class="progress-dot"')
     const note = html.slice(html.indexOf('data-testid="wc-note"'))
     expect(note).toContain('class="wc-note-k">Moving<')
@@ -95,8 +95,8 @@ describe('Working capital v2 (v23)', () => {
   test('otto/mamoru#510: idle under the table in two lines, the fact then the gas-reserve explanation', () => {
     const { w, s } = v23()
     const { html } = render(<Working f={w} s={s} monad />)
-    expect(html).toMatch(/<p class="wc-idle-l1">Idle <span class="fig">2\.40<\/span> USDC waits for the next move\.<\/p><p class="wc-idle-l2">Not a gas reserve: on Monad your account keeps 2 MON apart for gas, and Mamoru refills it\.<\/p>/)
-    expect(render(<Working f={w} s={s} />).html).not.toContain('wc-idle-l2')
+    expect(html).toMatch(/<p class="wc-idle-l1">Idle <span class="fig">2\.40<\/span> USDC waits for the next move\.<\/p><p class="wc-idle-l2" data-testid="gas-reserve">Gas reserve, apart from your money: (?:[\d.]+ ETH on Base · )?2 MON on Monad\. Mamoru refills it\.<\/p>/)
+    expect(render(<Working f={{ ...w, active: false }} s={s} />).html).not.toContain('wc-idle-l2')
   })
   test('the APR column: 30D is the owner\'s own (or the pool\'s in the first 30 days), 24H the pool\'s last day', () => {
     const earn = { pool: 'p', earnedUsd: 1, aprPct: 21.4 }
@@ -120,11 +120,17 @@ describe('Idle note (otto/mamoru#486)', () => {
   test('under the rows: the idle sum and, on an account with Monad, the 2 MON gas reserve; no Idle capital section', () => {
     const { w, s } = v23()
     const { text, html } = render(<Working f={w} s={s} monad />)
-    expect(text).toContain('Idle 2.40 USDC waits for the next move. Not a gas reserve: on Monad your account keeps 2 MON apart for gas, and Mamoru refills it.')
+    expect(text).toContain('Idle 2.40 USDC waits for the next move. Gas reserve, apart from your money: ')
     expect(html.indexOf('data-testid="idle-note"')).toBeGreaterThan(html.lastIndexOf('data-testid="position"'))
     expect(text).not.toContain('Idle capital')
     expect(render(<IdleNote s={s} />).text).toBe('Idle 2.40 USDC waits for the next move.')
+    // otto/mamoru#549: the gas reserve stays in view with nothing idle; with no reserve at all, nothing.
+    expect(render(<IdleNote s={{ ...s, idle: 0n, idleTokens: [] }} monad gasWei="0" />).text).toBe('Gas reserve, apart from your money: 0 ETH on Base · 2 MON on Monad. Mamoru refills it.')
     expect(render(<IdleNote s={{ ...s, idle: 0n, idleTokens: [] }} monad />).html).toBe('')
+    expect(render(<IdleNote s={{ ...s, idle: 0n, idleTokens: [] }} gasWei="312000000000000" />).text).toBe('Gas reserve, apart from your money: 0.000312 ETH on Base. Mamoru refills it.')
+    expect(render(<IdleNote s={{ ...s, idle: 0n, idleTokens: [] }} />).html).toBe('')
+    // A running account whose reserve ran out still shows it, at 0.
+    expect(render(<IdleNote s={{ ...s, idle: 0n, idleTokens: [] }} gasWei="0" />).text).toBe('Gas reserve, apart from your money: 0 ETH on Base. Mamoru refills it.')
   })
 })
 
