@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { InfoTip } from '../../src/web/components/info-tip.tsx'
 import { StatsBody } from '../../src/web/routes/stats.tsx'
-import { fixtureStats } from '../../src/web/fixtures/stats.ts'
+import { fixtureStats, gapFixtureStats } from '../../src/web/fixtures/stats.ts'
 import { count, render } from './render.ts'
 
 describe('InfoTip (otto/mamoru#548)', () => {
@@ -23,5 +23,10 @@ describe('InfoTip (otto/mamoru#548)', () => {
     const { html } = render(<StatsBody v={fixtureStats} />)
     expect(count(html, 'class="infotip"')).toBeGreaterThanOrEqual(8)
     for (const old of ['info-btn', 'info-panel', 'sx-stale-tip', 'rate-info']) expect(html).not.toContain(old)
+  })
+  test('the window note under an average (#518) uses it too', () => {
+    const { html } = render(<StatsBody v={gapFixtureStats(fixtureStats)} />)
+    const note = html.slice(html.indexOf('data-testid="stats-apr30d-window"'))
+    expect(note.slice(0, note.indexOf('</div>'))).toContain('class="infotip"')
   })
 })
