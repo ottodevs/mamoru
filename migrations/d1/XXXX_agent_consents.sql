@@ -2,6 +2,7 @@
 -- agent_consents: a consent request the MCP opened, approved by the owner's passkey on the app, spent once by the MCP.
 --   Only the SHA-256 of the request id is stored (spec 015 R5). Lives at most 10 minutes (CHECK, checked again in code).
 -- agent_grants: one per spent consent; the MCP's OAuth grant points at it. Revoked when the owner set changes (T9).
+-- agent_refresh_spent: each refresh token the MCP presented, spent once (atomic in D1); a second use revokes the grant (R8).
 -- agent_calls: the call log (R16, R17), no arguments beyond the withdraw amount, never a result. Kept 90 days.
 CREATE TABLE IF NOT EXISTS agent_consents (
   id_hash TEXT PRIMARY KEY,
@@ -31,12 +32,23 @@ CREATE TABLE IF NOT EXISTS agent_grants (
   scopes TEXT NOT NULL,
   env TEXT NOT NULL CHECK (env IN ('prod', 'beta')),
   owners_hash TEXT NOT NULL,
+  -- The home Safe's owners as read on-chain (sorted, lowercase JSON), re-read every few minutes (spec 015 R9, T9).
+  owners_onchain TEXT,
+  owners_checked_at INTEGER,
+  owners_read_ok_at INTEGER,
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
   revoked_at INTEGER,
   revoked_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS agent_grants_account ON agent_grants (account_key);
+
+CREATE TABLE IF NOT EXISTS agent_refresh_spent (
+  token_hash TEXT PRIMARY KEY,
+  grant_id TEXT NOT NULL,
+  spent_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agent_refresh_spent_grant ON agent_refresh_spent (grant_id);
 
 CREATE TABLE IF NOT EXISTS agent_calls (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
