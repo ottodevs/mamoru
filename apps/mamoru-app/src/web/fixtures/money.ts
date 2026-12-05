@@ -223,6 +223,23 @@ export function dashboardV23(now: number = Date.now()): FundingView {
   }
 }
 
+/**
+ * otto/mamoru#469 (beta, 5 Dec): the v23 account with a second Stable vault, as policy v7 places it (Morpho first, Aave
+ * waBasUSDC when Morpho does not take a deposit): a small Aave remainder beside the Morpho vault.
+ */
+export function dashboardV23TwoVaults(now: number = Date.now()): FundingView {
+  const f = dashboardV23(now)
+  const aave = {
+    tokenId: 'vault:waBasUSDC', pool: 'vault:waBasUSDC', liquidity: '2000000', inRange: true, amountUsdc: '2150000', amountCbbtc: '0', valueUsdc: '2150000',
+    amounts: [{ token: 'USDC', amount: '2150000', decimals: 6, valueUsdc: '2150000' }],
+    vault: { name: 'vault:waBasUSDC', label: 'Aave · Base USDC', shares: '2000000', withdrawableUsdc: '2150000' },
+  } satisfies FundingView['positions'][number]
+  const chains = f.money!.chains.map((c) => (c.chainId === 8453 ? { ...c, positions: [...c.positions, { ...aave, chainId: 8453 }], totalUsdc: (BigInt(c.totalUsdc) + 2_150_000n).toString() } : c))
+  return { ...f, positions: [...f.positions, aave], money: { ...f.money!, chains, totalUsdc: (BigInt(f.money!.totalUsdc) + 2_150_000n).toString() } }
+}
+
+export const V23_TWO_VAULT_POOLS = [{ pool: 'vault:waBasUSDC', earnedUsd: 0, aprPct: 2.5 }]
+
 /** otto/mamoru#469: the per-pool earnings and savings of the v23 account, as GET .../vs-idle returns them. */
 export const V23_POOLS = [
   { pool: 'vault:gtUSDCp', earnedUsd: 4.12, aprPct: 5.6 },

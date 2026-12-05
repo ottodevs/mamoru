@@ -4,7 +4,7 @@ import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-acco
 import { poolsResponse } from './pools.ts'
 import { braisAfterMove } from './brais-after.ts'
 import { braisFlight, type FlightStage } from './transfer.ts'
-import { braisFunding, braisToday, dashboardV23, v23OlderOps, v23Ops, v23PlanOps, V23_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type BraisMoment } from './money.ts'
+import { braisFunding, braisToday, dashboardV23, dashboardV23TwoVaults, v23OlderOps, v23Ops, v23PlanOps, V23_POOLS, V23_TWO_VAULT_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type BraisMoment } from './money.ts'
 import { fixtureStats, staleFixtureStats } from './stats.ts'
 import { benchmarkSeries, type BenchFlow } from '../lib/benchmark.ts'
 import { usd } from '../lib/money.ts'
@@ -244,7 +244,7 @@ const braisView = (): FundingView | null => {
   // otto/mamoru#264: &stage=sending|burned|attested|minting|minted|late picks where the crossing is (real txs and Safe).
   const stage = new URLSearchParams(location.search).get('stage')
   if (brais === 'flight' && stage) return braisFlight(stage as FlightStage)
-  const f = brais === 'monadonly' ? withMonadOnlyPositions() : brais === 'stuck' ? withStuckTransfer(new URLSearchParams(location.search).get('reason') ?? 'mint_budget') : brais === 'mixed' ? withMonadPosition(braisFunding('minted'), '2000000') : brais === 'today' ? braisToday() : brais === 'v23' ? dashboardV23() : braisFunding((['before', 'flight', 'minted', 'arriving'].includes(brais) ? brais : 'flight') as BraisMoment)
+  const f = brais === 'monadonly' ? withMonadOnlyPositions() : brais === 'stuck' ? withStuckTransfer(new URLSearchParams(location.search).get('reason') ?? 'mint_budget') : brais === 'mixed' ? withMonadPosition(braisFunding('minted'), '2000000') : brais === 'today' ? braisToday() : brais === 'v23' ? (param('twovaults') ? dashboardV23TwoVaults() : dashboardV23()) : braisFunding((['before', 'flight', 'minted', 'arriving'].includes(brais) ? brais : 'flight') as BraisMoment)
   const g = param('old') ? withoutMoney(f) : param('unread') ? withUnreadMonad(f) : param('stale') ? withStaleMonad(f) : f
   // otto/mamoru#470: &renewdue on any of these accounts shows the signature band above it.
   return renewdue ? { ...g, approval: { ...(g.approval ?? { policyId: 'conservador-live-v7' }), ...dueApproval().approval! } } : g
@@ -604,7 +604,8 @@ export const fixtureClient: ApiClient = {
     delay({
       ...(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'partial' ? vsIdlePartial() : vsIdleFixture(liveGate && typeof location !== 'undefined' && new URLSearchParams(location.search).get('vsidle') === 'down')),
       savingsUsd: brais === 'v23' ? V23_SAVINGS_USD : 0,
-      pools: brais === 'v23' ? V23_POOLS : [],
+      // &twovaults (otto/mamoru#469): a second Stable vault (Aave) beside Morpho; the savings figure shows once.
+      pools: brais === 'v23' ? [...V23_POOLS, ...(param('twovaults') ? V23_TWO_VAULT_POOLS : [])] : [],
       // ?bench (otto/mamoru#519): the /ops flag vs_benchmarks on: the pill's select with ETH, BTC and mix.
       ...(benchmarks && param('bench') ? { benchmarks: fixtureBenchmarks(vsIdleFixture(param('vsidle') && new URLSearchParams(location.search).get('vsidle') === 'down')), ...fixtureMixUnavailable() } : {}),
     }),
