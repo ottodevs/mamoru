@@ -4,6 +4,7 @@ import { ActionPlan, PlanSteps } from '../components/action-plan.tsx'
 import { MoveDetail, OpDetail, Sheet } from '../components/activity-detail.tsx'
 import { ApprovalBody, ApprovalDialog } from '../components/approval-dialog.tsx'
 import { AssetPicker } from '../components/asset-picker.tsx'
+import { InfoTip } from '../components/info-tip.tsx'
 import { ConnectWallet } from '../components/connect-wallet.tsx'
 import { DepositFirst, EmptyPointer } from '../components/deposit-first.tsx'
 import { ExampleNotice } from '../components/example-account.tsx'
@@ -132,11 +133,11 @@ function Buttons() {
           ]}
         />
       </Spec>
-      <Spec name="Icon buttons" file=".xfer-close, .info-btn, .tr-x, .tr-eye">
+      <Spec name="Icon buttons" file=".xfer-close, .infotip-btn, .tr-x, .tr-eye">
         <States
           rows={[
             ['xfer-close', <button key="a" type="button" className="xfer-close" aria-label="Close">×</button>],
-            ['info-btn', <button key="b" type="button" className="info-btn" aria-label="About">i</button>],
+            ['infotip-btn', <InfoTip key="b" label="About">The (i) of every note: components/info-tip.tsx.</InfoTip>],
           ]}
         />
       </Spec>

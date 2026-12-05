@@ -6,7 +6,8 @@ import { AreaChart, CATS, DayChart, Donut, EMERALD } from '../components/charts.
 import { Chevron, Fig, Fold, LiveSync, Spark, TweenPct, TweenUsd } from '../components/motion.tsx'
 import { showToast } from '../components/toast.tsx'
 import { TokenMark } from '../components/token-mark.tsx'
-import { AddressBlock, BasescanLink, Brand, Copy, InfoPopover, Modal, Qr, Waiting } from '../components/ui.tsx'
+import { AddressBlock, BasescanLink, Brand, Copy, Modal, Qr, Waiting } from '../components/ui.tsx'
+import { InfoTip } from '../components/info-tip.tsx'
 import { FIXTURE_ADDRESS } from '../fixtures/empty-account.ts'
 import { KitchenComponents } from './kitchen-components.tsx'
 import { Section, Spec, States } from './kitchen-kit.tsx'
@@ -277,11 +278,17 @@ function Basics() {
             <Qr text={FIXTURE_ADDRESS} size={132} />
           </div>
         </Spec>
-        <Spec name="InfoPopover" file="components/ui.tsx">
-          <p className="m-0 flex items-center gap-2">
-            What is APR
-            <InfoPopover label="About APR">The yearly rate your capital would earn if the last 30 days repeated. Not a promise.</InfoPopover>
-          </p>
+        <Spec name="InfoTip (default / warn)" file="components/info-tip.tsx" note="Hover, tap or focus. One panel everywhere: mono 13 px on ink, never clipped, flips and stays inside the screen.">
+          <div className="grid gap-3">
+            <p className="m-0 flex items-center gap-2">
+              What is APR
+              <InfoTip label="About APR">The yearly rate your capital would earn if the last 30 days repeated. Not a promise.</InfoTip>
+            </p>
+            <p className="m-0 flex items-center gap-2">
+              $9,824
+              <InfoTip tone="warn" label="Last published value">Not updated since 2 Dec, 12:38 UTC. This is the last value Mamoru could confirm; it updates by itself when fresh data arrives.</InfoTip>
+            </p>
+          </div>
         </Spec>
         <Spec name="Modal (titled / plain)" file="components/ui.tsx">
           <div className="flex gap-2">

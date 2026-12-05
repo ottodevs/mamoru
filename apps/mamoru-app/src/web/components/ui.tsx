@@ -141,9 +141,6 @@ export function Modal({ open, onClose, title, plain = false, children }: { open:
   )
 }
 
-/** Kept for imports that predate otto/mamoru#548; use `InfoTip`. */
-export { InfoTip as InfoPopover } from './info-tip.tsx'
-
 export function Waiting({ children }: { children: ReactNode }) {
   return (
     <p className="m-0 flex items-center gap-2.5 text-[0.95rem]" role="status">
