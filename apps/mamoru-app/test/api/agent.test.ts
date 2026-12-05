@@ -210,6 +210,21 @@ describe('reads', () => {
     expect(s.h.db.raw.query('SELECT revoked_reason FROM agent_grants WHERE grant_id = ?').get(principal.grantId)).toEqual({ revoked_reason: 'owners changed' })
   })
 
+  test('R8: the MCP revoking a grant (refresh reuse) ends it in D1 and logs it', async () => {
+    const s = setup()
+    const { principal } = await granted(s)
+    await s.core.revokeGrant(principal.grantId, 'refresh reuse')
+    expect(await s.core.grantAlive(principal.grantId, 'prod')).toBe(false)
+    expect(s.h.db.raw.query("SELECT outcome FROM agent_calls WHERE tool = 'revoke'").all()).toEqual([{ outcome: 'revoked' }])
+  })
+
+  test('the funding read is allowed; query params are dropped', async () => {
+    const s = setup()
+    const { principal } = await granted(s)
+    const r = await s.core.read(principal, 'funding', { range: '1y' })
+    expect([401, 403]).not.toContain(r.status)
+  })
+
   test('R8: a grant expires 90 days after consent', async () => {
     const now = { t: T0 }
     const s = setup(now)

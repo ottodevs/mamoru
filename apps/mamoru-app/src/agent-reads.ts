@@ -1,5 +1,5 @@
 import { WorkerEntrypoint } from 'cloudflare:workers'
-import type { AgentCall, AgentEnv, AgentPrincipal, AgentRead, AgentReadResult, OpenConsentInput, OpenedConsent, SpentConsent } from '@mamoru/agent-contract'
+import type { AgentCall, AgentEnv, AgentRevokeReason, AgentPrincipal, AgentRead, AgentReadResult, OpenConsentInput, OpenedConsent, SpentConsent } from '@mamoru/agent-contract'
 import type { Env } from './api/env.ts'
 import { AgentReadsCore, type AppFetch } from './api/agent/rpc.ts'
 
@@ -26,6 +26,9 @@ export class AgentReads extends WorkerEntrypoint<Env> {
   }
   read(principal: AgentPrincipal, read: AgentRead, query?: Record<string, string>): Promise<AgentReadResult> {
     return this.core().read(principal, read, query)
+  }
+  revokeGrant(grantId: string, reason: AgentRevokeReason): Promise<void> {
+    return this.core().revokeGrant(grantId, reason)
   }
   record(calls: AgentCall[]): Promise<void> {
     return this.core().record(calls)
