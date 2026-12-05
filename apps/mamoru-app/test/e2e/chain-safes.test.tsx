@@ -11,7 +11,7 @@ import { render } from './render.ts'
 const NOW = Date.parse('2026-11-01T11:43:00.000Z')
 const views = (f: ReturnType<typeof braisAfterMove>) => {
   const { f: w, s } = wholeMoney(f)
-  return { working: render(<Working f={w} s={s} />), idle: render(<IdleNote s={s} monad />) }
+  return { working: render(<Working f={w} s={s} />), idle: render(<IdleNote s={s} monad gasWei="0" />) }
 }
 
 describe('Brais after the move', () => {

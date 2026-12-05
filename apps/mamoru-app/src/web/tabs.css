@@ -44,6 +44,9 @@
 .pf-pulse-go:hover { color: var(--color-emerald); border-bottom-color: var(--color-emerald); }
 .pf-pulse-go:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
 @media (prefers-reduced-motion: reduce) { .pf-pulse-dot { animation: none; } }
+/* otto/mamoru#549: the dot pulses only while Mamoru acts; steady green when everything works, steady stone while money or a position waits. */
+.pf-pulse.is-working .pf-pulse-dot { animation: none; }
+.pf-pulse.is-waiting .pf-pulse-dot { animation: none; background: var(--color-stone); box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-stone) 18%, transparent); }
 @media (max-width: 759px) {
   .pf-pulse { flex-wrap: wrap; gap: 8px; font-size: 12px; align-items: flex-start; }
   .pf-pulse-line { align-items: flex-start; }
