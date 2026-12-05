@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { memoryD1 } from './d1.ts'
-import { firstVaultIncome, REPAIR_PER_PULL, vaultYield, writeDayBackfill, writeIncome, type VaultFlowWire } from '../../src/api/income-ledger.ts'
+import { chainOrder, firstVaultIncome, REPAIR_PER_PULL, vaultYield, writeDayBackfill, writeIncome, type VaultFlowWire } from '../../src/api/income-ledger.ts'
 import { earnedFrom, loadEarned } from '../../src/api/earned.ts'
 import type { SnapshotWire } from '../../src/api/yield-ledger.ts'
 
@@ -111,6 +111,17 @@ describe('writeIncome and writeDayBackfill', () => {
     expect(income().filter((r) => r.event_id.startsWith('vault:')).map((r) => r.usd)).toEqual([null])
     await writeIncome(db, snap(T0 + 1200, [{ shares: 100n * E18, value: 102_000_000n }], [{ safe: SAFE, days: [], vault: known }], '3000'), new Date(), resolve)
     expect(income().map((r) => [r.source, r.from_s, r.usd])).toEqual([['backfill', null, 0], ['backfill', null, 0], ['vault-yield', T0, 1_000_000], ['vault-yield', T0 + 600, 1_000_000]])
+  })
+
+  test('otto/mamoru#518: chain order is block then log index when blocks are known, time otherwise', () => {
+    // Same second, the later block first in the list; a lower log index in a later block still sorts after.
+    const a = flow('deposit', 1n, 1n, T0, 9, 2001)
+    const b = flow('withdraw', 1n, 1n, T0, 1, 2002)
+    const c = flow('deposit', 1n, 1n, T0 + 1, 5, 2000)
+    expect([b, c, a].sort(chainOrder).map((f) => f.block)).toEqual([2000, 2001, 2002])
+    const x = flow('deposit', 1n, 1n, T0 + 1, 1)
+    const y = flow('deposit', 1n, 1n, T0, 7)
+    expect([x, y].sort(chainOrder).map((f) => f.t)).toEqual([T0, T0 + 1])
   })
 
   test('otto/mamoru#518: without a sample block (rows written before the column) flows are ordered by time', () => {
