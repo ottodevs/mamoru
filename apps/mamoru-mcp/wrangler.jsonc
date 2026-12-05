@@ -1,0 +1,57 @@
+{
+  // mamoru-mcp (spec 015, otto/mamoru#558): the account MCP. OAuth 2.1 in front of /mcp; reads one account through the
+  // app's AgentReads RPC entrypoint (service binding APP). No secrets: it holds nothing that can sign.
+  "name": "mamoru-mcp",
+  "account_id": "ac5100a2c4cec1e240cbd20252ba9213",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-09-26",
+  // global_fetch_strictly_public: required by the OAuth provider for Client ID Metadata Document fetches (SSRF, T7).
+  // No Node compat (plan §19.3): neither the provider nor the MCP SDK's workerd build needs it.
+  "compatibility_flags": ["global_fetch_strictly_public", "no_nodejs_compat", "no_nodejs_compat_v2"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "mcp.mamoru.lol", "custom_domain": true }],
+  // OAuth clients, grants and hashed tokens (library schema), consent requests in flight (10 min), spent refresh
+  // tokens (hashes), per-day call counters. Its own namespace per environment: a beta token is unknown to prod.
+  // TODO(coordinator): create the namespace and put its id here (`wrangler kv namespace create mamoru-mcp-oauth`).
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "TODO-create-mamoru-mcp-oauth-kv" }],
+  // RPC only: the AgentReads entrypoint has no HTTP route (spec 015 T6). Needs #556 deployed first.
+  "services": [{ "binding": "APP", "service": "mamoru-app", "entrypoint": "AgentReads" }],
+  "vars": {
+    "MAMORU_ENV": "prod",
+    "APP_ORIGIN": "https://app.mamoru.lol",
+    "MCP_ORIGIN": "https://mcp.mamoru.lol",
+    // Off until the coordinator turns it on (spec 015 S13). TODO(otto/mamoru#561): the ops flag `agent_mcp`.
+    "AGENT_MCP_ENABLED": "false"
+  },
+  // R15: 60 calls a minute per grant, 120 per account; T8: 10 dynamic registrations a minute per IP.
+  "ratelimits": [
+    { "name": "GRANT_MINUTE_LIMIT", "namespace_id": "558001", "simple": { "limit": 60, "period": 60 } },
+    { "name": "ACCOUNT_MINUTE_LIMIT", "namespace_id": "558002", "simple": { "limit": 120, "period": 60 } },
+    { "name": "REGISTER_LIMIT", "namespace_id": "558003", "simple": { "limit": 10, "period": 60 } }
+  ],
+  "observability": { "enabled": true },
+  "env": {
+    "beta": {
+      "name": "mamoru-mcp-beta",
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [{ "pattern": "mcp-beta.mamoru.lol", "custom_domain": true }],
+      // TODO(coordinator): a separate namespace (`wrangler kv namespace create mamoru-mcp-oauth-beta`).
+      "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "TODO-create-mamoru-mcp-oauth-beta-kv" }],
+      "services": [{ "binding": "APP", "service": "mamoru-app-beta", "entrypoint": "AgentReads" }],
+      "vars": {
+        "MAMORU_ENV": "beta",
+        "APP_ORIGIN": "https://beta.mamoru.lol",
+        "MCP_ORIGIN": "https://mcp-beta.mamoru.lol",
+        "AGENT_MCP_ENABLED": "false"
+      },
+      "ratelimits": [
+        { "name": "GRANT_MINUTE_LIMIT", "namespace_id": "558011", "simple": { "limit": 60, "period": 60 } },
+        { "name": "ACCOUNT_MINUTE_LIMIT", "namespace_id": "558012", "simple": { "limit": 120, "period": 60 } },
+        { "name": "REGISTER_LIMIT", "namespace_id": "558013", "simple": { "limit": 10, "period": 60 } }
+      ],
+      "observability": { "enabled": true }
+    }
+  }
+}
