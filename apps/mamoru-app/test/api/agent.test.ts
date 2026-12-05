@@ -340,6 +340,18 @@ describe('reads', () => {
     expect(await s.core.grantAlive(principal.grantId, 'prod')).toBe(false)
   })
 
+  test('R9: owner sets compare without regard to address case (D1 lowercase vs EIP-55 from the chain)', async () => {
+    const s = setup()
+    const owner = await onboard(s.h)
+    const opened = await s.core.openConsent(input())
+    expect((await approve(s.h, opened.id)).status).toBe(200)
+    const row = s.h.db.raw.query('SELECT owners_json FROM accounts WHERE account_key = ?').get(owner.accountKey) as { owners_json: string }
+    const d1 = JSON.parse(row.owners_json) as string[]
+    chain.followD1 = false
+    chain.owners = [...d1].reverse().map((o) => o.toUpperCase().replace(/^0X/, '0x'))
+    expect(await s.core.spendConsent(opened.id, opened.requestHash)).not.toBeNull()
+  })
+
   test('S5 (R8): a refresh token spends once; its second use revokes the grant', async () => {
     const s = setup()
     const { principal } = await granted(s)
