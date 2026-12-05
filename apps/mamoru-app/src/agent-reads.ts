@@ -17,8 +17,8 @@ export class AgentReads extends WorkerEntrypoint<Env> {
   openConsent(input: OpenConsentInput): Promise<OpenedConsent> {
     return coreOf(this.env, this.ctx).openConsent(input)
   }
-  spendConsent(id: string, requestHash: string): Promise<SpentConsent | null> {
-    return coreOf(this.env, this.ctx).spendConsent(id, requestHash)
+  spendConsent(id: string, requestHash: string, verifier: string): Promise<SpentConsent | null> {
+    return coreOf(this.env, this.ctx).spendConsent(id, requestHash, verifier)
   }
   grantAlive(grantId: string, env: AgentEnv): Promise<boolean> {
     return coreOf(this.env, this.ctx).grantAlive(grantId, env)

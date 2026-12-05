@@ -83,7 +83,9 @@ agentConsentRoutes.post('/approve', async (c) => {
   const recovered = owner && 'recoveryNonce' in owner ? (owner as RecoveredRow).recoveryNonce : null
   const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, owner, recovered ? (n) => advanceRecoveredSignCount(db, recovered, n) : undefined)
   if (why || !account) return refusedOwner(c, why ?? 'credential')
-  if (!(await approveConsent(db, row.id_hash, account.user_id, account.account_key, now))) return invalid(c, 'approve race')
+  const verifier = await approveConsent(db, row.id_hash, account.user_id, account.account_key, now)
+  if (!verifier) return invalid(c, 'approve race')
   console.log(`agent consent approved for account ${account.account_key} (client ${row.client_id_host ?? 'unverified'})`)
-  return c.json({ redirect: `${MCP_ORIGIN[row.env]}/authorize/done?c=${encodeURIComponent(id)}` })
+  // The verifier goes only to this browser, the one that approved (consent phishing: see AgentReadsRpc.spendConsent).
+  return c.json({ redirect: `${MCP_ORIGIN[row.env]}/authorize/done?c=${encodeURIComponent(id)}&v=${verifier}` })
 })
