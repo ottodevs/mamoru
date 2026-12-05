@@ -2,7 +2,7 @@
 
 Ticket: otto/mamoru#555 (milestone "Account MCP v1"). Related: #485 (read-only ops view, the pattern this reuses),
 spec 010 (one authorization: the owner signs to create and to withdraw, nothing else).
-Status: draft r1, 5 Dec 2026.
+Status: draft r2, 5 Dec 2026 (r2: review round 1 on PR #550: atomic refresh, on-chain owner checks, withdraw host per env).
 
 ## Decision (owner, 5 Dec 2026)
 
@@ -53,9 +53,18 @@ through the MCP (the public `/api/stats` already exists); prepare-and-sign flows
 - **R7.** A grant names one user and one account. The account comes from the grant, never from a tool argument.
 - **R8.** Access tokens live 30 minutes. Refresh tokens rotate on every use; reuse of a spent refresh token revokes the
   whole grant. Tokens are stored as hashes only (library default). A grant expires 90 days after consent, used or not.
+  The library alone accepts the previous refresh token until its successor is used, so before every refresh exchange the
+  MCP spends the presented token's SHA-256 in D1 through `spendRefresh` (primary key, `INSERT … ON CONFLICT DO NOTHING
+  RETURNING`): atomic, so two concurrent uses cannot both pass. A second use revokes the D1 grant and the MCP's own grant
+  state, and the exchange is refused. If the RPC fails, the exchange is refused (fail closed).
 - **R9.** The owner can revoke any grant. v1: revocation through support (/ops), and automatically when the account's
-  owners change (backup owner, recovery). The "Connected agents" screen is new UI: it ships only with a mockup agreed
-  by both product owners.
+  owners change. Two sources, because D1 can lag the chain (a recovery completed before its new owner signs in):
+  - D1 (every check): the account's owner records (Base owners, passkey, proven backup set, recoveries requested).
+  - On-chain (every 10 minutes per grant): `getOwners()` of the home Safe, compared with the set read at consent. Any
+    change revokes. A failed read is retried at the next check; with no successful read for 60 minutes the grant answers
+    nothing until one succeeds (fail closed, not revoked). Worst case from an on-chain owner change to refusal: 10 min
+    plus the MCP's 60 s cache.
+  The "Connected agents" screen is new UI: it ships only with a mockup agreed by both product owners.
 - **R10.** One environment per grant: a grant consented on beta is valid only on the beta MCP, and prod only on prod
   (prod and beta share D1).
 
@@ -66,11 +75,11 @@ All tools declare `readOnlyHint: true`, `destructiveHint: false`, `idempotentHin
 
 | Tool | Scope | Returns | Source (existing read) |
 |---|---|---|---|
-| `account_summary` | account:read | balance by chain, engine state (working, waiting and why, paused), last update time | `/api/accounts/:key/dashboard` |
-| `positions` | account:read | each position: pool, range, in or out of range, value, what the engine waits for | `/api/accounts/:key/dashboard`, `sleeves` |
+| `account_summary` | account:read | balance by chain, engine state (working, waiting and why, paused), last update time | `/api/accounts/:key/dashboard`, `funding` |
+| `positions` | account:read | each position: pool, range, in or out of range, value, what the engine waits for | `funding` |
 | `earnings` | account:read | earned (total, 7d, 30d), APR 7d/30d, vs USDC idle | `yield`, `vs-idle`, `value-series` |
 | `activity` | activity:read | recent operations with chain, kind, amount, tx hash, status | `/api/accounts/:key/ops` |
-| `withdraw_link` | account:read | an `https://app.mamoru.lol/?withdraw=<amount>` URL and a sentence saying the owner signs it in the app | none (builds a URL) |
+| `withdraw_link` | account:read | a `<app of the grant's environment>/?withdraw=<amount>` URL (prod `app.mamoru.lol`, beta `beta.mamoru.lol`) and a sentence saying the owner signs it in the app | `funding` (withdrawable check) |
 
 - **R11.** Tools read through the same handlers as Home and Portfolio, under a principal that may read only the
   account reads in `ACCOUNT_READS` (auth/ops-view.ts) for the granted account. A new read added to the app is not
@@ -130,7 +139,7 @@ MCP client ──HTTPS──> mamoru-mcp Worker (mcp.mamoru.lol)
 
 | # | Threat | Mitigation |
 |---|---|---|
-| T1 | Stolen access or refresh token | Read-only; 30-min access; rotating refresh with reuse detection; audience-bound; grant revocable; 90-day grant expiry. DPoP (RFC 9449) when mainstream MCP clients send it. |
+| T1 | Stolen access or refresh token | Read-only; 30-min access; rotating refresh spent once atomically in D1, reuse revokes (R8); audience-bound; grant revocable; 90-day grant expiry. DPoP (RFC 9449) when mainstream MCP clients send it. |
 | T2 | Malicious client posing as a known one | CIMD shows the real `client_id` host; exact `redirect_uri` match; mismatch warning; DCR clients labelled "unverified". |
 | T3 | Consent CSRF or replay | Consent request bound to its hash and spent once; `'mcp-grant'` challenge purpose; 10-min life; the approval is fetched by the MCP over RPC, never trusted from the browser redirect. |
 | T4 | Prompt injection through account data | R14: typed, capped, sanitized fields; no prose from third-party strings; no write tools to hijack. Residual: the client's own agent may combine our data with other tools; the consent screen says the agent can read this account. |
@@ -138,7 +147,7 @@ MCP client ──HTTPS──> mamoru-mcp Worker (mcp.mamoru.lol)
 | T6 | Forged internal principal | RPC entrypoint has no HTTP route; principal passed in per-call env, not a header; S7 sends the header from outside and is refused. |
 | T7 | SSRF through CIMD fetch | Library fetch with `global_fetch_strictly_public`; HTTPS only; size and time caps; cached. |
 | T8 | Abuse and cost | R15 limits; reads from D1 and caches (R12); DCR rate-limited per IP; registrations expire after 30 days unused. |
-| T9 | Owner change (recovery, backup owner) leaves an old grant alive | `grantAlive` compares the owner set at consent time with the current one; any change revokes. |
+| T9 | Owner change (recovery, backup owner) leaves an old grant alive | D1 owner records on every check and the home Safe's on-chain owners every 10 min; any change revokes; no successful on-chain read for 60 min answers nothing (R9). Limit: sleeves on other chains are not read separately; an owner change there alone is caught only through D1. |
 | T10 | Beta grant used on prod | R10: env written into the grant and checked by the RPC. |
 
 ## Scenarios
@@ -155,6 +164,11 @@ MCP client ──HTTPS──> mamoru-mcp Worker (mcp.mamoru.lol)
   no agent principal.
 - **S8** (R9, T9) Given a live grant, when the account adds a backup owner, then the next tool call fails with
   "access revoked" within 60 s.
+- **S8b** (R9, T9) Given a live grant, when a recovery completes on-chain and nothing in D1 records it yet, then the
+  grant is revoked at the next on-chain owner check (at most 10 min) and tool calls fail.
+- **S8c** (R9) Given owner reads failing for 60 minutes, then tool calls fail without revoking, and work again after a
+  successful read.
+- **S5b** (R8) Given two concurrent exchanges of the same refresh token, then at most one succeeds and the grant is revoked.
 - **S9** (R13) Given `withdraw_link` with 200, then it returns `/?withdraw=200` and nothing is signed or queued; with
   more than the withdrawable balance, then a tool error.
 - **S10** (R14) Given a token symbol with bidi and control characters, then the tool returns it stripped and capped.
