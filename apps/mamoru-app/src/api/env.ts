@@ -18,6 +18,8 @@ export type Env = {
   DB: Db
   ASSETS?: { fetch(request: Request): Promise<Response> }
   MODE?: string
+  /** Spec 015 (otto/mamoru#556): which account MCP this Worker answers, 'prod' or 'beta'. Unset: the AgentReads RPC refuses everything. */
+  AGENT_ENV?: string
   CHAIN_ID?: string
   CORE_DRY_RUN?: string
   SESSION_SECRET?: string

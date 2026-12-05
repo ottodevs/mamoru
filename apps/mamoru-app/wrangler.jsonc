@@ -2,7 +2,7 @@
   // mamoru-app (plan §19.1): the SPA assets plus the Hono API. SESSION_SECRET, OPERATOR_URL and OPERATOR_SECRET are secrets (L0 sets them; locally .dev.vars).
   "name": "mamoru-app",
   "account_id": "ac5100a2c4cec1e240cbd20252ba9213",
-  "main": "src/worker.ts",
+  "main": "src/main.ts",
   "compatibility_date": "2026-09-26",
   // Plan §19.3: no Node compat unless a pinned dependency needs it; hono, viem and the account packages do not.
   "compatibility_flags": ["no_nodejs_compat", "no_nodejs_compat_v2"],
@@ -28,6 +28,7 @@
     "CHAIN_ID": "8453",
     "CORE_DRY_RUN": "true",
     "LIVE_FUNDS": "1",
+    "AGENT_ENV": "prod",
     // otto/mamoru#430: a Stop the Safe pays may refund only the operator's relayer on that chain, at no more than this gas
     // price (wei): Base 1 gwei (the operator signs at most 0.1), Monad 1000 gwei (about 10x the floor). Public addresses.
     "STOP_REFUND_POLICY": "8453:0x8F7D5E4F206a91c58132b8f88c629b45d8dcb5A0:1000000000,143:0xE41175b9CEBD25b9F45B745C922002BC052B5C88:1000000000000"
@@ -82,6 +83,7 @@
         "CHAIN_ID": "8453",
         "CORE_DRY_RUN": "true",
         "LIVE_FUNDS": "1",
+        "AGENT_ENV": "beta",
         "STOP_REFUND_POLICY": "8453:0x8F7D5E4F206a91c58132b8f88c629b45d8dcb5A0:1000000000,143:0xE41175b9CEBD25b9F45B745C922002BC052B5C88:1000000000000"
         // Same D1 and operator as prod (see the canary note above): the `yield_ledger` ops flag is one row in the
         // shared D1, so flipping it on from /ops turns the cron on for both envs at once. Both pulling is harmless
