@@ -2,7 +2,7 @@
 
 Ticket: otto/mamoru#555 (milestone "Account MCP v1"). Related: #485 (read-only ops view, the pattern this reuses),
 spec 010 (one authorization: the owner signs to create and to withdraw, nothing else).
-Status: draft r2, 5 Dec 2026 (r2: review round 1 on PR #550: atomic refresh, on-chain owner checks, withdraw host per env).
+Status: draft r3, 5 Dec 2026 (r2: review round 1: atomic refresh, on-chain owner checks, withdraw host per env; r3: round 2: a strict 10-minute owner bound, refresh spent only after the token is verified, undeployed Safe).
 
 ## Decision (owner, 5 Dec 2026)
 
@@ -56,14 +56,20 @@ through the MCP (the public `/api/stats` already exists); prepare-and-sign flows
   The library alone accepts the previous refresh token until its successor is used, so before every refresh exchange the
   MCP spends the presented token's SHA-256 in D1 through `spendRefresh` (primary key, `INSERT … ON CONFLICT DO NOTHING
   RETURNING`): atomic, so two concurrent uses cannot both pass. A second use revokes the D1 grant and the MCP's own grant
-  state, and the exchange is refused. If the RPC fails, the exchange is refused (fail closed).
+  state, and the exchange is refused. If the RPC fails, the exchange is refused (fail closed). Only a token the library
+  would accept is spent: the MCP first compares it (constant time) with the grant's stored refresh-token hashes; a
+  forged or unknown token is refused without touching D1, so nobody can revoke a grant they do not hold a token of.
+  Accepted tradeoff: a refresh that fails after its spend (a lost response) makes the client reconnect.
 - **R9.** The owner can revoke any grant. v1: revocation through support (/ops), and automatically when the account's
   owners change. Two sources, because D1 can lag the chain (a recovery completed before its new owner signs in):
   - D1 (every check): the account's owner records (Base owners, passkey, proven backup set, recoveries requested).
-  - On-chain (every 10 minutes per grant): `getOwners()` of the home Safe, compared with the set read at consent. Any
-    change revokes. A failed read is retried at the next check; with no successful read for 60 minutes the grant answers
-    nothing until one succeeds (fail closed, not revoked). Worst case from an on-chain owner change to refusal: 10 min
-    plus the MCP's 60 s cache.
+  - On-chain: at consent, `getOwners()` of the home Safe must answer and equal the set D1 expects, or no grant is made
+    (the consent stays approved and unspent for a retry). That verified set is the grant's baseline; it is never adopted
+    later from a first read.
+  - Before answering any call whose last successful on-chain read is 10 minutes old or more, the owners are read again,
+    synchronously. A change revokes. A failed read answers nothing (fail closed, not revoked) and is retried after 60 s.
+    Bound: an on-chain owner change stops reads within 10 minutes plus the MCP's 60 s cache, with or without an outage.
+  - A home Safe not deployed yet (no deposit) cannot be read: consent cannot complete until the first deposit deploys it.
   The "Connected agents" screen is new UI: it ships only with a mockup agreed by both product owners.
 - **R10.** One environment per grant: a grant consented on beta is valid only on the beta MCP, and prod only on prod
   (prod and beta share D1).
@@ -141,14 +147,14 @@ MCP client ──HTTPS──> mamoru-mcp Worker (mcp.mamoru.lol)
 |---|---|---|
 | T1 | Stolen access or refresh token | Read-only; 30-min access; rotating refresh spent once atomically in D1, reuse revokes (R8); audience-bound; grant revocable; 90-day grant expiry. DPoP (RFC 9449) when mainstream MCP clients send it. |
 | T2 | Malicious client posing as a known one | CIMD shows the real `client_id` host; exact `redirect_uri` match; mismatch warning; DCR clients labelled "unverified". |
-| T3 | Consent CSRF or replay | Consent request bound to its hash and spent once; `'mcp-grant'` challenge purpose; 10-min life; the approval is fetched by the MCP over RPC, never trusted from the browser redirect. |
+| T3 | Consent CSRF or replay | Consent request bound to its hash and spent once; `'mcp-grant'` challenge purpose; 10-min life; the approval is fetched by the MCP over RPC, never trusted from the browser redirect; `/authorize/done` requires the `__Host-` cookie set by `/authorize` in the same browser. |
 | T4 | Prompt injection through account data | R14: typed, capped, sanitized fields; no prose from third-party strings; no write tools to hijack. Residual: the client's own agent may combine our data with other tools; the consent screen says the agent can read this account. |
 | T5 | Cross-account read | Account from the grant only (R7); the RPC principal checks the path's account key equals the grant's; test S6. |
 | T6 | Forged internal principal | RPC entrypoint has no HTTP route; principal passed in per-call env, not a header; S7 sends the header from outside and is refused. |
 | T7 | SSRF through CIMD fetch | Library fetch with `global_fetch_strictly_public`; HTTPS only; size and time caps; cached. |
 | T8 | Abuse and cost | R15 limits; reads from D1 and caches (R12); DCR rate-limited per IP; registrations expire after 30 days unused. |
 | T9 | Owner change (recovery, backup owner) leaves an old grant alive | D1 owner records on every check and the home Safe's on-chain owners every 10 min; any change revokes; no successful on-chain read for 60 min answers nothing (R9). Limit: sleeves on other chains are not read separately; an owner change there alone is caught only through D1. |
-| T10 | Beta grant used on prod | R10: env written into the grant and checked by the RPC. |
+| T10 | Beta grant used on prod | R10: env written into the grant and checked by the RPC; with D1 shared, every RPC write (spend, refresh, revoke, call log) is limited to grants of the caller's environment. |
 
 ## Scenarios
 
@@ -165,9 +171,14 @@ MCP client ──HTTPS──> mamoru-mcp Worker (mcp.mamoru.lol)
 - **S8** (R9, T9) Given a live grant, when the account adds a backup owner, then the next tool call fails with
   "access revoked" within 60 s.
 - **S8b** (R9, T9) Given a live grant, when a recovery completes on-chain and nothing in D1 records it yet, then the
-  grant is revoked at the next on-chain owner check (at most 10 min) and tool calls fail.
-- **S8c** (R9) Given owner reads failing for 60 minutes, then tool calls fail without revoking, and work again after a
-  successful read.
+  first call 10 minutes or more after the last successful owner read re-reads the owners before answering and the grant
+  is revoked.
+- **S8c** (R9) Given owner reads failing once the last successful read is 10 minutes old, then calls answer nothing at
+  once, without revoking, and work again after a successful read.
+- **S8d** (R9) Given on-chain owners that differ from D1's at consent time, then the consent is not spent.
+- **S5c** (R8) Given a forged refresh token naming a real grant id, then it is refused and the grant is untouched.
+- **S1b** (R2, T3) Given `/authorize/done` opened without the browser cookie set at `/authorize`, then it is refused
+  and the consent is not spent.
 - **S5b** (R8) Given two concurrent exchanges of the same refresh token, then at most one succeeds and the grant is revoked.
 - **S9** (R13) Given `withdraw_link` with 200, then it returns `/?withdraw=200` and nothing is signed or queued; with
   more than the withdrawable balance, then a tool error.
