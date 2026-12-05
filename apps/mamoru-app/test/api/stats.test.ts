@@ -242,9 +242,9 @@ describe('days: T1, T2, T3 and S6 from account_daily', () => {
     const v = guardStats(await statsInput(db, LATER))
     expect(v.series.totalDeposits?.map((p) => p.day)).toEqual(['2026-11-01', '2026-11-02', '2026-11-03', '2026-11-05', '2026-11-06', '2026-11-07', '2026-11-08', '2026-11-09', '2026-11-10', '2026-11-11'])
     const apr = v.series.apr?.all ?? []
-    // 4 Nov has no point (its window holds only 3 published days); from 5 Nov each 7-day figure has at least 4.
+    // 4 Nov has no point (the series does not span 7 days yet); from 7 Nov each 7-day figure has at least 4 days.
     expect(apr.some((p) => p.day === '2026-11-04')).toBe(false)
-    expect(apr.filter((p) => p.apr7d !== undefined).map((p) => p.day)).toEqual(['2026-11-05', '2026-11-06', '2026-11-07', '2026-11-08', '2026-11-09', '2026-11-10', '2026-11-11'])
+    expect(apr.filter((p) => p.apr7d !== undefined).map((p) => p.day)).toEqual(['2026-11-07', '2026-11-08', '2026-11-09', '2026-11-10', '2026-11-11'])
   })
 
   test('#518: S6b over 30 days with one day without rows inside: averaged over 29 days, and the view says so', async () => {

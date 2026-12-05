@@ -173,6 +173,31 @@ describe('#518 APR averages over the days with data points', () => {
     expect(aprWindowFigure(stale, 30)).toMatchObject({ complete: false })
   })
 
+  test('review of 78bc4da: no 7-day figure before the series spans 7 days, even with no gap', () => {
+    const a = guardApr(month(() => false))!
+    expect(a.filter((p) => p.apr7d !== undefined)[0]?.day).toBe(a[6]!.day)
+    expect(guardApr(month(() => false).slice(0, 5))!.every((p) => p.apr7d === undefined)).toBe(true)
+  })
+
+  test('review of 78bc4da: a window goes out only with its published average, or alone as the reason on fresh data', () => {
+    const one = aprWindowFigure(month((i) => i === 12), 30)
+    const stale = '2026-11-06T17:00:00.000Z'
+    // Published: the window goes with it.
+    expect(guardStats({ ...empty(), snapshots: { apr30d: { ...one, dataAsOf: AS_OF } }, aprWindow: { apr30d: one.window! } }).aprWindow).toEqual({ apr30d: { days: 29, of: 30, min: 15 } })
+    // Withheld for staleness or owners: no window beside it.
+    expect(guardStats({ ...empty(), snapshots: { apr30d: { ...one, dataAsOf: stale } }, aprWindow: { apr30d: one.window! } }).aprWindow).toBeUndefined()
+    expect(guardStats({ ...empty(), snapshots: { apr30d: { ...one, owners: users(2), dataAsOf: AS_OF } }, aprWindow: { apr30d: one.window! } }).aprWindow).toBeUndefined()
+    // Too few days: the reason goes out on fresh data, not on stale data.
+    const few = aprWindowFigure(month((i) => i % 2 === 0 || i === 1), 30)
+    const v = guardStats({ ...empty(), snapshots: { apr30d: { ...few, dataAsOf: AS_OF } }, aprWindow: { apr30d: few.window! } })
+    expect(v.aprWindow).toEqual({ apr30d: { days: 14, of: 30, min: 15 } })
+    expect(guardStats({ ...empty(), snapshots: { apr30d: { ...few, dataAsOf: stale } }, aprWindow: { apr30d: few.window! } }).aprWindow).toBeUndefined()
+    // A cached view: the window leaves with its figure once that is stale.
+    const pub = guardStats({ ...empty(), snapshots: { apr30d: { ...one, dataAsOf: AS_OF } }, aprWindow: { apr30d: one.window! } })
+    expect(withoutStale(pub, NOW).aprWindow).toEqual({ apr30d: { days: 29, of: 30, min: 15 } })
+    expect(withoutStale(pub, new Date(NOW.getTime() + 2 * 3_600_000)).aprWindow).toBeUndefined()
+  })
+
   test('a history shorter than the window is withheld as before; malformed windows never leave the guard', () => {
     expect(aprWindowFigure(month(() => false).slice(0, 20), 30)).toMatchObject({ complete: false, note: 'history 20 of 30 days' })
     expect(aprWindowFigure(month(() => false).slice(0, 20), 30).window).toBeUndefined()
