@@ -26,7 +26,7 @@ export const monOn = (i: number) => 0.05 + Math.sin(i / 2) * 0.002
 /** The Monad Safe's gas reserve, native MON: kept for network fees, never money of the account. */
 export const GAS_RESERVE_MON = 2
 
-export function seedReportAccount(db: Db, f: ReportFixture = { userId: 'u1', baseKey: 'base-u1', monadKey: 'mon-u1' }, opts: { complete?: boolean; volatile?: boolean } = {}): ReportFixture {
+export function seedReportAccount(db: Db, f: ReportFixture = { userId: 'u1', baseKey: 'base-u1', monadKey: 'mon-u1' }, opts: { complete?: boolean; volatile?: boolean; coverFrom?: Partial<Record<8453 | 143, number>> } = {}): ReportFixture {
   const q = (sql: string, ...v: (string | number | null)[]) => db.raw.query(sql).run(...v)
   db.raw.exec('BEGIN')
   if (!db.raw.query('SELECT 1 FROM users WHERE user_id = ?').get(f.userId)) q(`INSERT INTO users (user_id, email, created_at) VALUES (?, 'a@b.c', '2026-10-24T00:00:00.000Z')`, f.userId)
@@ -49,11 +49,13 @@ export function seedReportAccount(db: Db, f: ReportFixture = { userId: 'u1', bas
   // Closes: what came in, what was earned (~0.62 a day on Base, 0.24 on Monad from day 3), a price wobble, 0.30 uncollected.
   let block = 1000
   const lastBlock: Record<number, number> = {}
+  const openBlock: Record<number, Record<number, number>> = { 8453: {}, 143: {} }
   const daily = (chain: number, key: string, i: number, total: number) => {
     const day = dayOf(i)
     const open = block
     block += 100
     lastBlock[chain] = block - 1
+    openBlock[chain]![i] = open
     q(
       `INSERT INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc, collected_usdc, gas_paid_wei)
        VALUES (?, ?, ?, ?, 'prod', ?, ?, ?, ?, ?, ?, 300000, 300000, NULL, ?)`,
@@ -144,9 +146,14 @@ export function seedReportAccount(db: Db, f: ReportFixture = { userId: 'u1', bas
     snap(143, f.monadKey, lastMonad.t, 0, {}, [{ pool: 'pool:WMON/USDC/3000', lp: lastMonad.t - 300_000 }])
   }
 
-  // The operator's word that the recorded flows are the whole story on both chains (otto/mamoru#438).
+  // The operator's word that the recorded flows are the whole story on both chains (otto/mamoru#438). `coverFrom` makes
+  // a chain's cover start at that day's first block (the flows before it not vouched: net deposited stays partial);
+  // `complete: false` writes no cover at all.
   if (opts.complete !== false) {
-    for (const [chain, key] of [[8453, f.baseKey], [143, f.monadKey]] as const) q(`INSERT INTO account_flow_cover (chain_id, account_key, from_block, through_block, open_json, mints_json, updated_at) VALUES (?, ?, 0, ?, '[]', '[]', 'x')`, chain, key, lastBlock[chain]!)
+    for (const [chain, key] of [[8453, f.baseKey], [143, f.monadKey]] as const) {
+      const day = opts.coverFrom?.[chain]
+      q(`INSERT INTO account_flow_cover (chain_id, account_key, from_block, through_block, open_json, mints_json, updated_at) VALUES (?, ?, ?, ?, '[]', '[]', 'x')`, chain, key, day === undefined ? 0 : openBlock[chain]![day]!, lastBlock[chain]!)
+    }
   }
   db.raw.exec('COMMIT')
   return f

@@ -38,10 +38,12 @@ export const copy = {
   /** Why the result cannot be given (data.ts Unavailable), in words: never a bare n/a. */
   why: (u: { reason: string; since?: string } | null) =>
     u?.reason === 'before'
-      ? `it needs every deposit on record, and the ones before ${u.since ? dateLabel(u.since) : 'the first recorded one'} are not yet.`
+      ? `it needs every deposit on record, and the ones before ${u.since ? dateLabel(u.since) : 'the first recorded one'} are not confirmed yet.`
       : u?.reason === 'gap'
         ? 'a deposit or withdrawal of this period is not on record yet.'
-        : u?.reason === 'income'
+        : u?.reason === 'unvouched'
+          ? 'the deposits and withdrawals of this period are not confirmed on record yet.'
+          : u?.reason === 'income'
           ? 'the income of one network is not read yet.'
           : u?.reason === 'no-value'
             ? 'no balance was read for these days.'
@@ -55,7 +57,7 @@ export const copy = {
     yield: 'Yield',
     yieldEx: (savings: number | null) => `Pool fees (collected or not yet) and vault growth.${savings !== null && savings > 0 ? ` Savings grew by ${money(savings)}.` : ''}`,
     price: 'Price effect',
-    priceEx: (assets: readonly string[]) => (assets.length ? `What ${andList(assets)} prices did to your positions, each in USDC at its day's close.` : 'Your positions held stablecoins only.'),
+    priceEx: (assets: readonly string[]) => (assets.length ? `What ${andList(assets)} prices did to your positions, each in USDC at its day's close.` : "What token prices did to your money, each in USDC at its day's close."),
     moves: 'Deposits · withdrawals',
     movesEx: 'Your money coming in and going out. Not part of the result.',
     cost: 'Cost to you',
@@ -77,7 +79,7 @@ export const copy = {
     earned: 'Earned',
     earnedSub: 'fees and vault',
     price: 'Price',
-    priceSub: (assets: readonly string[]) => (assets.length ? andList(assets) : 'stablecoins'),
+    priceSub: (assets: readonly string[]) => (assets.length ? andList(assets) : 'token prices'),
     network: 'Network',
     networkSub: 'gas and swap costs',
     fee: 'Mamoru fee',
@@ -87,7 +89,10 @@ export const copy = {
   },
   perDay: { title: 'Yield per day', ex: 'Fees collected and vault growth, day by day.' },
   perPosition: { title: 'Where the yield comes from', ex: 'By position.', other: (n: number, rest: boolean) => `${n} more position${n === 1 ? '' : 's'}${rest ? ' and fees not collected yet' : ''}`, rest: 'Fees not collected yet', restSub: 'change in the period', total: 'Total', none: 'No yield in this period.' },
-  money: { title: 'Where your money is today', ex: (total: number) => `Split of the ${money(total)}. Savings sit inside the vault, outside the 50/35/15 split.`, savings: (c: number) => `+${money(c)} savings`, more: (n: number) => `${n} more place${n === 1 ? '' : 's'}`, none: 'Nothing invested right now.' },
+  money: { title: 'Where your money is today', ex: (total: number, fee: number | null) =>
+      fee
+        ? `Split of the ${money(total)} your account holds; less Mamoru's fee not charged yet (${money(fee)}), that is your balance today, ${money(total - fee)}. Savings sit inside the vault, outside the 50/35/15 split.`
+        : `Split of the ${money(total)}. Savings sit inside the vault, outside the 50/35/15 split.`, savings: (c: number) => `+${money(c)} savings`, more: (n: number) => `${n} more place${n === 1 ? '' : 's'}`, none: 'Nothing invested right now.' },
   engine: {
     title: 'What the engine did',
     ex: 'Automatic moves. You signed nothing.',
@@ -98,6 +103,7 @@ export const copy = {
     gas: 'Gas paid from your account',
     gasOf: (token: string) => `Gas paid, ${token}`,
     none: 'none',
+    notRecorded: 'not recorded',
   },
   inRange: {
     outLead: 'Out of range earns nothing.',
@@ -110,7 +116,7 @@ export const copy = {
     out: (rows: { label: string; outHours: number }[], missed: number | null, back: number) =>
       `When the price leaves a pool's range, the pool stops earning fees until Mamoru moves it. ${rows.map((r) => `${r.label.replace(/ pool$/, '')} was out for ${hours(r.outHours)}`).join(' and ')}${missed !== null ? `: about ${money(missed)} USDC in fees missed (estimated from what each position earned while in range)` : ''}. ${back ? `Back in range ${back} time${back === 1 ? '' : 's'}.` : ''}`.trim(),
   },
-  market: { title: 'Market', ex: (assets: readonly string[]) => (assets.length ? `Daily close of ${andList(assets)} over the period, in USD.` : 'You held stablecoins only in this period.'), none: 'No daily close recorded for this period.', from: (a: string, b: string) => `${a} -> ${b}` },
+  market: { title: 'Market', ex: (assets: readonly string[]) => (assets.length ? `Daily close of ${andList(assets)} over the period, in USD.` : 'Daily close of the tokens in your positions, in USD.'), none: 'No daily close recorded for this period.', from: (a: string, b: string) => `${a} -> ${b}` },
   foot: {
     howTitle: 'How it is computed.',
     how: 'Balance = idle tokens + LP positions + vault (with savings), all in USDC (ETH, BTC and MON at each day\'s close), net of the Mamoru fee not charged yet. The gas reserve (ETH or MON kept for network fees) is not counted. Result = end balance - start balance - deposits + withdrawals. Yield = fees collected and the growth of your vault shares. Price effect is the difference that is left (it includes impermanent loss). Moves between networks are not withdrawals: the money stays in your account.',

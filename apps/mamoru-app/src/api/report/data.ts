@@ -26,6 +26,7 @@ import { rowsOf } from '../accounts/pool-earnings.ts'
 import { COVERAGE_MIN, overlapS, sampledIntervals, sampledShare } from '../accounts/sampled.ts'
 import { bridgeMoves } from '../accounts/value-series.ts'
 import { sleevesOfUser, type AccountRow } from '../accounts/store.ts'
+import { bridgesOf, EMPTY_USDC } from '../flow-cover.ts'
 
 export type Cents = number
 const DAY_S = 86_400
@@ -51,10 +52,11 @@ export type ReportInRange = { label: string; chain: string; pct: number; outHour
  * Why the result (and the price effect, its residual) cannot be given for the range:
  * - 'before': the range starts the account and money came in before the first deposit on record (`since`);
  * - 'gap': a deposit or withdrawal after the range's start is not on record yet (the operator says so);
+ * - 'unvouched': the operator's cover does not vouch that every move of the range is recorded (windowVouched);
  * - 'income': the income of a network is not read yet (yield, costs and the fee are unknown too);
  * - 'no-value': no balance was read for these days.
  */
-export type Unavailable = { reason: 'before' | 'gap' | 'income' | 'no-value'; since?: string }
+export type Unavailable = { reason: 'before' | 'gap' | 'unvouched' | 'income' | 'no-value'; since?: string }
 /** 'none': no pool held in the range; 'measured': rows below; 'not-measured': a pool was held but its samples are gone. */
 export type InRangeState = 'measured' | 'none' | 'not-measured'
 
@@ -92,6 +94,8 @@ export type ReportData = {
   byPositionRest: Cents
   placement: ReportPlace[]
   placementCents: Cents
+  /** Mamoru's fee owed now (not charged yet): placementCents less it is Balance today. Null while the fee is unknown. */
+  placementFeeCents: Cents | null
   /** Operations, each counted once by its transaction. `gas`: what the account's own Safe paid, in native units, and in USDC at each day's close (null: a day without a price). */
   engine: { collects: number; reRanges: number; bridges: number; bridgedCents: Cents; gas: { token: string; amount: number; cents: Cents | null }[] }
   inRange: ReportInRange[]
@@ -135,6 +139,75 @@ export function placeLabel(name: string, chainId: number): string {
   }
   const m = /^pool:([^/]+)\/([^/]+)\//.exec(name)
   return m ? `${m[1]}/${m[2]} pool` : name
+}
+
+type DayRow = { day: string; block_open: number; block_close: number; total_close_usdc: number }
+type CoverRowR = { from_block: number; through_block: number | null; open_json: string; mints_json: string }
+
+/**
+ * Positive evidence that every deposit and withdrawal between the close `baseDay` (null: the account's start) and the
+ * close `endDay` is in account_flows, chain by chain (review of #546: the absence of a gap row proves nothing). For every
+ * chain that held money or moved money in the period, the operator's cover (account_flow_cover, otto/mamoru#438) must:
+ * - start at or before the period's first block on that chain (the block after its base close, or the block its first
+ *   valued day opened at when the chain started inside the period): every incoming USDC transfer from there on is recorded;
+ * - be current (`through_block` set) and reach the period's last close on that chain;
+ * - hold nothing it cannot vouch for (`open_json` empty);
+ * - have every USDC mint into the Safe inside the period matched by a transfer between the owner's own Safes.
+ * Null when vouched; otherwise why not, in the words of Unavailable ('before' when the cover starts after money came in).
+ */
+export async function windowVouched(db: Db, sleeves: { chain_id: number; account_key: string }[], flows: readonly { kind: string; t_s: number; chain_id: number }[], baseDay: string | null, firstDay: string, endDay: string): Promise<Unavailable | null> {
+  const bridges = await bridgesOf(db, sleeves)
+  for (const s of sleeves) {
+    const rows = await orEmpty(db.prepare('SELECT day, block_open, block_close, total_close_usdc FROM account_daily WHERE chain_id = ? AND account_key = ? AND day <= ? ORDER BY day').bind(s.chain_id, s.account_key, endDay).all<DayRow>())
+    const baseRow = baseDay !== null ? rows.filter((r) => r.day <= baseDay).at(-1) : undefined
+    const inside = rows.filter((r) => r.day >= firstDay && r.day <= endDay)
+    const held = (baseRow?.total_close_usdc ?? 0) >= EMPTY_USDC || inside.some((r) => r.total_close_usdc >= EMPTY_USDC)
+    const moved = flows.some((f) => f.chain_id === s.chain_id && f.kind !== 'gap' && utcDayOf(f.t_s) >= firstDay && utcDayOf(f.t_s) <= endDay)
+    if (!held && !moved) continue
+    const endRow = rows.at(-1)
+    // The first block of the period on this chain: after the base close, or where its first valued day opened.
+    const startBlock = baseRow && baseRow.total_close_usdc >= EMPTY_USDC ? baseRow.block_close + 1 : (inside.find((r) => r.total_close_usdc >= EMPTY_USDC) ?? inside[0])?.block_open
+    let cover: CoverRowR | null = null
+    try {
+      cover = await db.prepare('SELECT from_block, through_block, open_json, mints_json FROM account_flow_cover WHERE chain_id = ? AND account_key = ?').bind(s.chain_id, s.account_key).first<CoverRowR>()
+    } catch (e) {
+      if (!missing(e)) throw e
+    }
+    if (!cover || startBlock === undefined || !endRow) return { reason: 'unvouched' }
+    if (cover.from_block > startBlock) {
+      // The day the cover starts: the moves before it are the ones not vouched.
+      const since = rows.find((r) => r.block_close >= cover.from_block)?.day
+      return since ? { reason: 'before', since } : { reason: 'unvouched' }
+    }
+    if (cover.through_block === null || cover.through_block < endRow.block_close) return { reason: 'unvouched' }
+    let open: unknown[] = []
+    let mints: { block: number }[] = []
+    try {
+      open = JSON.parse(cover.open_json) as unknown[]
+      mints = JSON.parse(cover.mints_json) as { block: number }[]
+    } catch {
+      return { reason: 'unvouched' }
+    }
+    if (!Array.isArray(open) || open.length || !Array.isArray(mints)) return { reason: 'unvouched' }
+    const own = (b: number) => (bridges ?? []).some((x) => x.state === 'minted' && x.minted_block === b && (x.direction === 'out' ? 143 : 8453) === s.chain_id)
+    if (mints.some((m) => m.block >= startBlock && m.block <= endRow.block_close && !own(m.block))) return { reason: 'unvouched' }
+  }
+  return null
+}
+
+/** `target` cents shared over `parts` in proportion (largest remainder): the shares add up to `target` exactly. */
+export function shareCents(parts: readonly number[], target: number): number[] {
+  const sum = parts.reduce((n, v) => n + Math.max(0, v), 0)
+  if (!(sum > 0) || target <= 0) return parts.map(() => 0)
+  const exact = parts.map((v) => (Math.max(0, v) / sum) * target)
+  const out = exact.map(Math.floor)
+  let left = target - out.reduce((n, v) => n + v, 0)
+  for (const k of exact.map((v, k) => [v - Math.floor(v), k] as const).sort((a, b) => b[0] - a[0]).map(([, k]) => k)) {
+    if (left <= 0) break
+    out[k]!++
+    left--
+  }
+  return out
 }
 
 /** UTC days from..to inclusive. */
@@ -199,12 +272,11 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
       : null
   if (!rv) {
     const recorded = snapshot.flows ?? []
-    const firstValueDay = vs.values[0]?.day ?? null
     if (endDay === null || endCents === null) unavailable = { reason: 'no-value' }
     else if (!running || !runBase || !runEnd || !known) unavailable = { reason: 'income' }
     else if (recorded.some((f) => f.kind === 'gap' && f.t_s > after)) unavailable = { reason: 'gap' }
-    else if (baseDay === null && (!vs.netDeposited.since || (firstValueDay !== null && firstValueDay < vs.netDeposited.since))) unavailable = vs.netDeposited.since ? { reason: 'before', since: vs.netDeposited.since } : { reason: 'before' }
-    else {
+    else unavailable = await windowVouched(db, sleeves, recorded, baseDay, baseDay ?? from, endDay)
+    if (!unavailable && known && endCents !== null) {
       const resultCents = endCents - (startCents ?? 0) - (depositCents - withdrawalCents)
       rows = { yieldCents: known.yieldCents, priceCents: resultCents - known.yieldCents - known.networkCents - known.feeCents, networkCents: known.networkCents, feeCents: known.feeCents, resultCents }
       rowsBasis = 'recorded'
@@ -299,15 +371,19 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
       const v = Number(p.valueUsdc ?? 0) + Number(p.feesUsdc ?? 0) + Number(p.owedUsdc ?? 0)
       if (p.pool && v > 0) pools.set(p.pool, (pools.get(p.pool) ?? 0) + v)
     }
-    for (const [pool, v] of pools) if (v * keep >= 10_000) placement.push({ label: placeLabel(pool, s.chain_id), chain, cents: rawToCents(v * keep), pct: 0, kind: 'pool' })
+    // This chain's parts in raw USDC; below they are scaled to the chain's placed total and rounded so that the rows add
+    // up to it to the cent (review of #546).
+    const parts: { label: string; kind: ReportPlace['kind']; raw: number }[] = []
+    for (const [pool, v] of pools) parts.push({ label: placeLabel(pool, s.chain_id), kind: 'pool', raw: v })
     // Vaults are USDC vaults: what the row holds beyond idle, positions and their fees (Stats rowExposure).
     const vault = r.total_usdc - r.idle_usdc - r.lp_usdc - r.fees_usdc - r.owed_usdc
-    if (vault * keep >= 10_000) {
+    if (vault > 0) {
       const name = (await db.prepare("SELECT pool FROM account_worked_samples WHERE chain_id = ? AND account_key = ? AND pool LIKE 'vault:%' ORDER BY t_s DESC, value_usd DESC LIMIT 1").bind(s.chain_id, s.account_key).first<{ pool: string }>())?.pool
-      placement.push({ label: name ? placeLabel(name, s.chain_id) : 'Stable USDC vault', chain, cents: rawToCents(vault * keep), pct: 0, kind: 'vault' })
+      parts.push({ label: name ? placeLabel(name, s.chain_id) : 'Stable USDC vault', kind: 'vault', raw: vault })
     }
     // Idle, by the token it is held in (tokens_json: {symbol: raw USDC at the read's prices}, the operator's split of
-    // idle_usdc): idle cbBTC or WMON is not "Idle USDC". The gas reserve is not in idle; a native token listed by
+    // idle_usdc): idle cbBTC or WMON is not "Idle USDC". The split only shares out idle_usdc (scaled to it, so a split
+    // priced at another moment never adds or loses money). The gas reserve is not in idle; a native token listed by
     // mistake is still left out. Without the split (an older read) the row only says idle.
     let byToken: [string, number][] | null = null
     try {
@@ -316,14 +392,12 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
     } catch {
       byToken = null
     }
-    if (byToken && byToken.length) {
-      // What the split does not explain (rounding) stays with the largest token, so the rows add up to idle_usdc.
-      byToken.sort((a, b) => b[1] - a[1])
-      const restRaw = r.idle_usdc - byToken.reduce((n, [, v]) => n + v, 0)
-      if (Math.abs(restRaw) < 10_000) byToken[0]![1] += restRaw
-      else byToken.push(['', restRaw])
-      for (const [tok, v] of byToken) if (v * keep >= 10_000) placement.push({ label: tok ? `Idle ${tok}` : 'Idle', chain, cents: rawToCents(v * keep), pct: 0, kind: 'idle' })
-    } else if (r.idle_usdc * keep >= 10_000) placement.push({ label: byToken ? 'Idle USDC' : 'Idle', chain, cents: rawToCents(r.idle_usdc * keep), pct: 0, kind: 'idle' })
+    const split = byToken?.reduce((n, [, v]) => n + v, 0) ?? 0
+    if (r.idle_usdc > 0) {
+      if (byToken && split > 0) for (const [tok, v] of byToken) parts.push({ label: `Idle ${tok}`, kind: 'idle', raw: (v / split) * r.idle_usdc })
+      else parts.push({ label: byToken ? 'Idle USDC' : 'Idle', kind: 'idle', raw: r.idle_usdc })
+    }
+    for (const [k, c] of shareCents(parts.map((q) => q.raw), rawToCents(r.total_usdc * keep)).entries()) if (c > 0) placement.push({ label: parts[k]!.label, chain, cents: c, pct: 0, kind: parts[k]!.kind })
   }
   const placementCents = placement.reduce((n, p) => n + p.cents, 0)
   for (const p of placement) p.pct = placementCents > 0 ? Math.round((p.cents / placementCents) * 1000) / 10 : 0
@@ -524,6 +598,7 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
     byPositionRest,
     placement,
     placementCents,
+    placementFeeCents: vs.breakdown ? Math.round(-vs.breakdown.mamoruFeeUsd * 100) : null,
     engine: { collects, reRanges, bridges: bridgeRows.length, bridgedCents: rawToCents(bridgeRows.reduce((n, b) => n + b.amount_usdc, 0)), gas },
     inRange: inRangeRows,
     inRangeState,

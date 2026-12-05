@@ -310,7 +310,7 @@ function perPositionBlock({ p, d }: Ctx, b: Box) {
 
 const PLACE_COLORS = [C.emerald, C.amber, C.blue, '#6f6a5e', '#4f7a6c']
 function moneyBlock({ p, d }: Ctx, b: Box) {
-  const top = card(p, b, copy.money.title, copy.money.ex(d.placementCents))
+  const top = card(p, b, copy.money.title, copy.money.ex(d.placementCents, d.placementFeeCents))
   // Idle money is one row however many tokens and networks hold it ("Idle USDC, cbBTC, WMON · Base + Monad"); the card
   // holds five rows, so beyond that the smallest places are summed in one row, never dropped.
   const idle = d.placement.filter((q) => q.kind === 'idle')
@@ -359,7 +359,7 @@ function engineBlock({ p, d }: Ctx, b: Box) {
   tableRows(p, b, top, [
     { label: copy.engine.collects, value: String(e.collects) },
     { label: copy.engine.reRanges, value: String(e.reRanges) },
-    { label: copy.engine.savings, value: d.savingsMovedCents !== null ? `${signed(d.savingsMovedCents)} $` : copy.engine.none },
+    { label: copy.engine.savings, value: d.savingsMovedCents !== null ? `${signed(d.savingsMovedCents)} $` : copy.engine.notRecorded },
     { label: copy.engine.bridges, value: e.bridges ? `${e.bridges} · ${money(e.bridgedCents)} $` : '0' },
     ...gas,
   ])
@@ -389,7 +389,7 @@ function inRangeBlock({ p, d }: Ctx, b: Box) {
 function marketBlock({ p, d }: Ctx, b: Box) {
   const top = card(p, b, copy.market.title, copy.market.ex(d.assets))
   const series = d.market.slice(0, 3)
-  if (!series.length) return void (d.assets.length && p.paragraph(b.x + 9, top + 8, copy.market.none, b.w - 18, { font: SERIF, size: 7.4, color: C.muted }))
+  if (!series.length) return void p.paragraph(b.x + 9, top + 8, copy.market.none, b.w - 18, { font: SERIF, size: 7.4, color: C.muted })
   const h = (b.y + b.h - top - 14) / series.length
   series.forEach((s, k) => {
     const y0 = top + k * h
