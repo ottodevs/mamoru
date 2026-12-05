@@ -54,6 +54,8 @@ export function buildRouter(history?: RouterHistory) {
           createRoute({ getParentRoute: () => rootRoute, path: '/dev/kitchen', component: lazyRouteComponent(() => import('./lab/kitchen.tsx'), 'KitchenPage') }),
           // otto/mamoru#512: the recovery file as guardian bench, same rule.
           createRoute({ getParentRoute: () => rootRoute, path: '/dev/guardian', component: lazyRouteComponent(() => import('./lab/guardian-dev.tsx'), 'GuardianDevPage') }),
+          // Spec 015 (otto/mamoru#559): the account MCP consent screen, a mockup for the product owners, same rule.
+          createRoute({ getParentRoute: () => rootRoute, path: '/dev/agent-consent', component: lazyRouteComponent(() => import('./lab/agent-consent-dev.tsx'), 'AgentConsentDevPage') }),
         ]
       : []),
     createRoute({ getParentRoute: () => rootRoute, path: '/onboarding', beforeLoad: home }),
