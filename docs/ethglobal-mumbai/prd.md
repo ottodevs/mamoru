@@ -1,3 +1,5 @@
+> Hackathon record, not current behaviour. See the [README](../../README.md) for what runs today.
+
 # PRD summary · ETHGlobal Mumbai 2026
 
 Decided by Brais and Otto on 6 Nov 2026. Order of work: cap, harvest, stats.
