@@ -11,7 +11,7 @@ const E18 = 10n ** 18n
 const resolve = async () => ({ accountKey: KEY, env: 'prod' as const })
 const T0 = Date.parse('2026-11-06T12:00:00.000Z') / 1000
 
-const flow = (kind: 'deposit' | 'withdraw', assets: bigint, shares: bigint, t: number, logIndex = 1): VaultFlowWire => ({ vault: 'vault:gtUSDCp', kind, assets: assets.toString(), shares: shares.toString(), logIndex, id: `0x${t}:${logIndex}`, t })
+const flow = (kind: 'deposit' | 'withdraw', assets: bigint, shares: bigint, t: number, logIndex = 1, block?: number): VaultFlowWire => ({ vault: 'vault:gtUSDCp', kind, assets: assets.toString(), shares: shares.toString(), logIndex, id: `0x${t}:${logIndex}`, t, ...(block ? { block } : {}) })
 
 describe('vaultYield (spec 012 HRV-R5): explained shares only, split at every flow', () => {
   test('HRV-S28: 100 explained shares at 1.00, 50 redeemed at 1.01, next sample at 1.02 → 1.5, not 2.0', () => {
@@ -44,8 +44,8 @@ describe('writeIncome and writeDayBackfill', () => {
   beforeEach(() => {
     db = memoryD1()
   })
-  const snap = (t: number, vaults: { shares: bigint; value: bigint }[] | null, receipts: NonNullable<SnapshotWire['receipts']>): SnapshotWire => ({
-    chainId: CHAIN, block: '1', readAt: new Date(t * 1000).toISOString(), pools: {}, calls: 0, lastError: null, receipts,
+  const snap = (t: number, vaults: { shares: bigint; value: bigint }[] | null, receipts: NonNullable<SnapshotWire['receipts']>, block = '1'): SnapshotWire => ({
+    chainId: CHAIN, block, readAt: new Date(t * 1000).toISOString(), pools: {}, calls: 0, lastError: null, receipts,
     safes: [{ accountKey: KEY.slice(0, 8), safe: SAFE, active: true, armed: true, deployed: true, eth: '0', tokens: {}, positions: [], idleUsdc: '0', lpUsdc: '0', feesUsdc: '0', owedUsdc: '0', totalUsdc: '0', ...(vaults ? { vaults: vaults.map((v) => ({ name: 'vault:gtUSDCp', shares: v.shares.toString(), valueUsdc: v.value.toString() })) } : {}) }],
   })
   const income = () => db.raw.query('SELECT event_id, source, t_s, from_s, usd FROM yield_ledger_income ORDER BY event_id').all() as { event_id: string; source: string; t_s: number; from_s: number | null; usd: number | null }[]
@@ -81,6 +81,45 @@ describe('writeIncome and writeDayBackfill', () => {
     expect(income().map((r) => [r.source, r.from_s, r.usd])).toEqual([['backfill', null, 1_000_000], ['backfill', null, 0], ['vault-yield', T0, 500_000], ['vault-yield', T0 + 600, 500_000]])
   })
 
+  // otto/mamoru#518: the snapshot reads at a block fixed when it starts and stamps readAt when it ends. A deposit mined
+  // before the read block and a withdrawal one block after it, both within the second of readAt (3 Dec): by time the
+  // withdrawal looks inside the first sample and both intervals came out not counted.
+  const blockCase = () => {
+    const flows = [
+      flow('deposit', 100_000_000n, 100n * E18, T0 - 3600, 1, 500),
+      flow('deposit', 50_500_000n, 50n * E18, T0 + 599, 1, 1999),
+      flow('withdraw', 50_500_000n, 50n * E18, T0 + 600, 1, 2001),
+    ]
+    const known = { flows, explained: { 'vault:gtUSDCp': (100n * E18).toString() } }
+    return { flows, known }
+  }
+
+  test('otto/mamoru#518: a flow one block after the read block but before readAt is ordered by block: both intervals priced', async () => {
+    const { known } = blockCase()
+    await writeIncome(db, snap(T0, [{ shares: 100n * E18, value: 100_000_000n }], [{ safe: SAFE, days: [], vault: known }], '1000'), new Date(), resolve)
+    await writeIncome(db, snap(T0 + 600, [{ shares: 150n * E18, value: 151_500_000n }], [{ safe: SAFE, days: [], vault: known }], '2000'), new Date(), resolve)
+    await writeIncome(db, snap(T0 + 1200, [{ shares: 100n * E18, value: 102_000_000n }], [{ safe: SAFE, days: [], vault: known }], '3000'), new Date(), resolve)
+    expect(income().map((r) => [r.source, r.from_s, r.usd])).toEqual([['backfill', null, 0], ['vault-yield', T0, 1_000_000], ['vault-yield', T0 + 600, 1_000_000]])
+    expect(db.raw.query('SELECT block FROM yield_ledger_vault_samples ORDER BY t_s').all()).toEqual([{ block: 1000 }, { block: 2000 }, { block: 3000 }])
+  })
+
+  test('otto/mamoru#518: the repair pass orders by the stored sample blocks too', async () => {
+    const { known } = blockCase()
+    const unread = { flows: [], explained: null }
+    await writeIncome(db, snap(T0, [{ shares: 100n * E18, value: 100_000_000n }], [{ safe: SAFE, days: [], vault: unread }], '1000'), new Date(), resolve)
+    await writeIncome(db, snap(T0 + 600, [{ shares: 150n * E18, value: 151_500_000n }], [{ safe: SAFE, days: [], vault: unread }], '2000'), new Date(), resolve)
+    expect(income().filter((r) => r.event_id.startsWith('vault:')).map((r) => r.usd)).toEqual([null])
+    await writeIncome(db, snap(T0 + 1200, [{ shares: 100n * E18, value: 102_000_000n }], [{ safe: SAFE, days: [], vault: known }], '3000'), new Date(), resolve)
+    expect(income().map((r) => [r.source, r.from_s, r.usd])).toEqual([['backfill', null, 0], ['backfill', null, 0], ['vault-yield', T0, 1_000_000], ['vault-yield', T0 + 600, 1_000_000]])
+  })
+
+  test('otto/mamoru#518: without a sample block (rows written before the column) flows are ordered by time', () => {
+    const { flows } = blockCase()
+    // By time the withdrawal at readAt's second is inside the first interval, so its shares do not match: not counted.
+    expect(vaultYield({ t: T0, shares: 100n * E18, value: 100_000_000n, explained: 100n * E18 }, { t: T0 + 600, shares: 150n * E18, value: 151_500_000n, explained: 100n * E18 }, flows)).toBeNull()
+    expect(vaultYield({ t: T0, block: 1000, shares: 100n * E18, value: 100_000_000n, explained: 100n * E18 }, { t: T0 + 600, block: 2000, shares: 150n * E18, value: 151_500_000n, explained: 150n * E18 }, flows)).toBe(1_000_000n)
+  })
+
   test('otto/mamoru#405: explained shares above the held ones count only the held ones', () => {
     // 100 explained by the flows, 50 held (a withdrawal lost with its receipt): yield on 50.
     expect(vaultYield({ t: T0, shares: 50n * E18, value: 50_000_000n, explained: 100n * E18 }, { t: T0 + 600, shares: 50n * E18, value: 51_000_000n, explained: 100n * E18 }, [])).toBe(1_000_000n)
@@ -88,9 +127,9 @@ describe('writeIncome and writeDayBackfill', () => {
 
   test('otto/mamoru#405: a first sample holding fewer shares than the flows explain is not counted', () => {
     const dep = flow('deposit', 100_000_000n, 100n * E18, T0 - 3600)
-    expect(firstVaultIncome(50n * E18, 55_000_000n, 100n * E18, [dep], T0)).toBeNull()
-    expect(firstVaultIncome(0n, 0n, 100n * E18, [dep], T0)).toBeNull()
-    expect(firstVaultIncome(100n * E18, 101_000_000n, 100n * E18, [dep], T0)).toBe(1_000_000n)
+    expect(firstVaultIncome(50n * E18, 55_000_000n, 100n * E18, [dep], { t: T0 })).toBeNull()
+    expect(firstVaultIncome(0n, 0n, 100n * E18, [dep], { t: T0 })).toBeNull()
+    expect(firstVaultIncome(100n * E18, 101_000_000n, 100n * E18, [dep], { t: T0 })).toBe(1_000_000n)
   })
 
   test('otto/mamoru#405: a long unread period is repaired REPAIR_PER_PULL rows per pull', async () => {
