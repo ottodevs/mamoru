@@ -849,6 +849,18 @@ export const ACTION_POLICY_REFUSED = 'ACTION_POLICY_REFUSED'
  * classified (a spot read failed). Neither re-quoted nor a spending limit: settled as before, tried again later.
  */
 export const VALIDATION_REFUSAL_UNCLASSIFIED = 'VALIDATION_REFUSAL_UNCLASSIFIED'
+
+/**
+ * Review of #556 round 3: ops that only take risk off, which a re-quote pin on another nonce key never holds back
+ * (Engine.replacementRefusal): `reduce` (part or all of a position back to the Safe), `rerange` (the whole position
+ * back to the Safe; the re-mint is a later, separate op) and an `enter_swap` that sells into the savings asset.
+ * Everything else, the provides (`enter_mint`, `increase_liquidity`, an `enter_swap` out of savings) first, stays held:
+ * also `harvest`, `vault_deposit`, `vault_redeem` and `bridge_out`, which add or move value without reducing a position.
+ */
+export function isRiskReducing(p: Proposal, savingsAsset: string): boolean {
+  if (p.kind === 'reduce' || p.kind === 'rerange') return true
+  return p.kind === 'enter_swap' && p.tokenOut === savingsAsset && p.tokenIn !== savingsAsset
+}
 /** otto/mamoru#564: a mint or increase refused for its minimums is quoted again by a new op at most this many times in a row. */
 export const PROVIDE_REQUOTES = 2
 /** otto/mamoru#564: blocks back from the latest whose spot is checked against a refused op's minimums (the bundler validates over ~4). */
@@ -1453,7 +1465,7 @@ export class Engine {
       chainNonce: await this.entryPointNonce(now.number),
     })
     if (blocker) return void j.move(op.opId, 'discarded', blocker)
-    const replaced = this.replacementRefusal(nonce, now.timestamp)
+    const replaced = this.replacementRefusal(nonce, now.timestamp, proposal)
     if (replaced) return void j.move(op.opId, 'discarded', 'OP_NONCE_MOVED', {}, replaced)
     const hash = userOpHash(userOp, this.cfg.chainId, this.registry)
     // otto/mamoru#215: a bridge-out is in the operator's bridge journal (on disk, counted in flight) before it is signed;
@@ -1590,7 +1602,8 @@ export class Engine {
    * carried from earlier engines) must agree with it. Null: sign (the pins it replaces are settled). Otherwise why the op
    * about to be signed is dropped. For each pin:
    * - past its expiry its calls revert wherever it lands: settled, no check;
-   * - another nonce key: refused, the pin stays while it can still execute;
+   * - another nonce key: refused, the pin stays while it can still execute, except for an exit (`isRiskReducing`),
+   *   which is signed with the pin left in place;
    * - another nonce (the freed op, or anything else, took it): refused, the pin settled;
    * - the same key and nonce: this op replaces it, settled once the op is cleared to sign.
    * The nonce about to be signed is the EntryPoint's full nonce (key << 64 | sequence) read at the latest block
@@ -1598,7 +1611,8 @@ export class Engine {
    * settlement goes through `journal.settleRequotePin`, so a restart (Engine.carried, the operator's state) never brings a
    * settled pin back.
    */
-  private replacementRefusal(nonce: bigint, nowTimestamp: bigint): string | null {
+  private replacementRefusal(nonce: bigint, nowTimestamp: bigint, p: Proposal): string | null {
+    const exit = isRiskReducing(p, this.cfg.policy.savingsAsset)
     if (nonce >> 64n !== this.nonceKey) return `nonce ${nonce} is not on this engine's key ${this.nonceKey}`
     const refusals: string[] = []
     const replaced: OpRecord[] = []
@@ -1612,6 +1626,10 @@ export class Engine {
         continue
       }
       if (pinned.nonceKey !== this.nonceKey) {
+        // Review of #556 round 3: an exit is never held for hours behind a pin on another key. It is not the decision the
+        // freed op made (so the two cannot be the same entry twice), and it only takes risk off; the pin stays for the
+        // next provide.
+        if (exit) continue
         refusals.push(`${pinned.opId} was freed for a re-quote on nonce key ${pinned.nonceKey}; this op is on ${this.nonceKey}`)
         continue
       }
