@@ -11,7 +11,43 @@ const CONSENT_ID = /^[A-Za-z0-9_-]{8,128}$/
 const consentKey = (id: string) => `mcp:consent:${id}`
 
 /** What /authorize keeps for /authorize/done, under the consent id, for 10 minutes (R5). */
-type StoredConsent = { request: AuthRequest; client: ConsentClient; scopes: AgentScope[] }
+type StoredConsent = { request: AuthRequest; client: ConsentClient; scopes: AgentScope[]; nonceHash: string }
+
+// Browser binding: /authorize sets a cookie holding a random nonce (only its hash is in KV); /authorize/done must be
+// opened in that same browser. The consent id travels in URLs and the request hash is derivable from public data, so
+// without this anyone holding the id could finish an approval in their own browser. One cookie per consent id, so two
+// connections started at once in one browser do not clobber each other.
+const cookieName = (id: string) => `__Host-mcp-consent-${id}`
+
+function randomNonce(): string {
+  const b = crypto.getRandomValues(new Uint8Array(32))
+  return btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+export async function sha256Hex(s: string): Promise<string> {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s))
+  return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+/** Constant-time comparison of two strings (length is not secret: both are fixed-length hex digests here). */
+export function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return diff === 0
+}
+
+function readCookie(request: Request, name: string): string | null {
+  for (const part of (request.headers.get('cookie') ?? '').split(';')) {
+    const i = part.indexOf('=')
+    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim()
+  }
+  return null
+}
+
+function redirectWithCookie(location: string, cookie: string): Response {
+  return new Response(null, { status: 302, headers: { location, 'set-cookie': cookie, 'cache-control': 'no-store' } })
+}
 
 export function page(status: number, title: string, text: string): Response {
   // Plain text only: nothing from the request or the client is echoed into markup.
@@ -74,9 +110,13 @@ export async function authorize(request: Request, env: Env, oauth: OAuthHelpers)
   // Only ever send the browser to the app's own consent screen.
   if (consentUrl.origin !== new URL(env.APP_ORIGIN).origin) throw new Error('openConsent returned a URL off the app origin')
 
-  const stored: StoredConsent = { request: req, client, scopes }
+  const nonce = randomNonce()
+  const stored: StoredConsent = { request: req, client, scopes, nonceHash: await sha256Hex(nonce) }
   await env.OAUTH_KV.put(consentKey(opened.id), JSON.stringify(stored), { expirationTtl: CONSENT_TTL_SECONDS })
-  return Response.redirect(consentUrl.toString(), 302)
+  return redirectWithCookie(
+    consentUrl.toString(),
+    `${cookieName(opened.id)}=${nonce}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=${CONSENT_TTL_SECONDS}`,
+  )
 }
 
 export async function authorizeDone(request: Request, env: Env, oauth: OAuthHelpers, record: (row: AgentCall) => void): Promise<Response> {
@@ -89,13 +129,24 @@ export async function authorizeDone(request: Request, env: Env, oauth: OAuthHelp
   if (!CONSENT_ID.test(id)) return expired()
   const raw = await env.OAUTH_KV.get(consentKey(id))
   if (!raw) return expired()
+  const stored = JSON.parse(raw) as StoredConsent
+  // Same browser that started it, before anything is spent. A wrong or missing cookie leaves the request in place
+  // (so a stranger holding the id cannot burn the owner's attempt).
+  const nonce = readCookie(request, cookieName(id))
+  if (!nonce || !stored.nonceHash || !timingSafeEqual(await sha256Hex(nonce), stored.nonceHash)) {
+    return page(403, 'Wrong browser', 'Open this link in the browser where you started connecting your AI agent.')
+  }
   // Spent once on this side too: the entry goes before the app is asked, so a second visit finds nothing.
   await env.OAUTH_KV.delete(consentKey(id))
-  const stored = JSON.parse(raw) as StoredConsent
+  const clear = `${cookieName(id)}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`
 
   const hash = await consentRequestHash(id, stored.client, stored.scopes, agentEnv)
   const spent = await env.APP.spendConsent(id, hash)
-  if (!spent) return page(403, 'Not approved', 'This connection was not approved. Start again from your AI agent.')
+  if (!spent) {
+    const r = page(403, 'Not approved', 'This connection was not approved. Start again from your AI agent.')
+    r.headers.set('set-cookie', clear)
+    return r
+  }
 
   // The app answers for this env and these scopes; anything else is refused rather than trusted (R10, R6).
   const scopes = parseScopes(spent.scopes)
@@ -116,5 +167,5 @@ export async function authorizeDone(request: Request, env: Env, oauth: OAuthHelp
     revokeExistingGrants: false,
   })
   record({ grantId: spent.grantId, tool: 'oauth.consent', outcome: 'ok', latencyMs: 0, at: new Date().toISOString() })
-  return Response.redirect(redirectTo, 302)
+  return redirectWithCookie(redirectTo, clear)
 }

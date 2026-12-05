@@ -1,7 +1,7 @@
-import { OAuthProvider, getOAuthApi, type GrantSummary, type OAuthProviderOptions, type OAuthResourceAuth } from '@cloudflare/workers-oauth-provider'
+import { OAuthProvider, getOAuthApi, type OAuthProviderOptions, type OAuthResourceAuth } from '@cloudflare/workers-oauth-provider'
 import { createMcpHandler, originValidationResponse } from '@modelcontextprotocol/server'
 import { AGENT_SCOPES, parseScopes, type AgentCall, type AgentPrincipal } from '@mamoru/agent-contract'
-import { authorize, authorizeDone, page } from './authorize.ts'
+import { authorize, authorizeDone, page, sha256Hex, timingSafeEqual } from './authorize.ts'
 import { agentEnvOf, mcpEnabled, type Env } from './env.ts'
 import { takeRegistration } from './limits.ts'
 import { buildServer, type CallSession } from './tools.ts'
@@ -162,56 +162,60 @@ function providerFor(env: Env): OAuthProvider<Env> {
   return p
 }
 
-async function sha256Hex(s: string): Promise<string> {
-  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s))
-  return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, '0')).join('')
-}
-
 const tokenError = (status: number, error: string, description: string) =>
   new Response(JSON.stringify({ error, error_description: description }), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } })
+
+/** The library's grant record (storage-schema.md of the pinned 1.4.0): only the fields read here. */
+type StoredGrant = { clientId?: string; refreshTokenId?: string; previousRefreshTokenId?: string; expiresAt?: number; metadata?: { appGrantId?: unknown } }
 
 /**
  * R8: every refresh token works once. The library keeps the previous refresh token valid until its successor is used
  * (a retry after a lost response); here each refresh token is spent once, atomically, in the app's D1
- * (`spendRefresh`) before the library may issue anything. 'reused' means the app has already revoked its grant: this
- * Worker drops its own grant too, so the thief's and the client's tokens all stop. When the app cannot be asked, the
- * exchange is refused (fail closed). Spent before validation: a refresh the library then rejects for another reason
- * has still used up that token.
+ * (`spendRefresh`) before the library may issue anything. Only a token the library itself would accept is spent: it
+ * must match the grant's current or previous refresh-token hash (constant-time), so a forged or garbage token for a
+ * known grant id is refused with no RPC and cannot make the app revoke someone else's grant. 'reused' means the app has
+ * revoked its grant: this Worker drops its own too. When the app cannot be asked, the exchange is refused (fail closed).
  */
 async function token(request: Request, env: Env, ctx: ExecutionContext, provider: OAuthProvider<Env>): Promise<Response> {
   let presented: string | null = null
+  let formClientId: string | null = null
   // The same media-type test as the provider's, so any body it would parse is checked here first.
   if ((request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase() === 'application/x-www-form-urlencoded') {
     const form = new URLSearchParams(await request.clone().text())
-    if (form.get('grant_type') === 'refresh_token') presented = form.get('refresh_token')
+    if (form.get('grant_type') === 'refresh_token') {
+      presented = form.get('refresh_token') ?? ''
+      formClientId = form.get('client_id')
+    }
   }
-  const parts = presented ? tokenParts(presented) : null
-  if (presented && parts) {
-    const oauth = getOAuthApi(optionsFor(env), env)
-    let grant: GrantSummary | undefined
-    try {
-      grant = (await oauth.listUserGrants(parts.userId)).items.find((g) => g.id === parts.grantId)
-    } catch {
-      return tokenError(503, 'temporarily_unavailable', 'Try again in a minute.')
-    }
-    // No grant here: nothing to spend, and the library refuses the token itself.
-    if (grant) {
-      const appGrantId = typeof grant.metadata?.appGrantId === 'string' ? grant.metadata.appGrantId : ''
-      if (!appGrantId) return tokenError(400, 'invalid_grant', 'This grant cannot be refreshed.')
-      let verdict: 'fresh' | 'reused'
-      try {
-        verdict = await env.APP.spendRefresh(appGrantId, await sha256Hex(presented))
-      } catch (err) {
-        console.error('spendRefresh failed', err instanceof Error ? err.message : err)
-        return tokenError(503, 'temporarily_unavailable', 'Try again in a minute.')
-      }
-      if (verdict !== 'fresh') {
-        // The app revoked its grant (D1) when it answered 'reused'; this Worker's grant goes before answering.
-        await oauth.revokeGrant(parts.grantId, parts.userId)
-        recorder(env, ctx)({ grantId: appGrantId, tool: 'oauth.refresh_reuse', outcome: 'revoked', latencyMs: 0, at: new Date().toISOString() })
-        return tokenError(400, 'invalid_grant', 'Refresh token already used; the grant is revoked.')
-      }
-    }
+  if (presented === null) return provider.fetch(request, env, ctx)
+
+  const invalid = () => tokenError(400, 'invalid_grant', 'Invalid refresh token.')
+  const parts = tokenParts(presented)
+  if (!parts) return invalid()
+  const grant = await env.OAUTH_KV.get<StoredGrant>(`grant:${parts.userId}:${parts.grantId}`, 'json')
+  if (!grant) return invalid()
+  const hash = await sha256Hex(presented)
+  const current = typeof grant.refreshTokenId === 'string' && timingSafeEqual(hash, grant.refreshTokenId)
+  const previous = typeof grant.previousRefreshTokenId === 'string' && timingSafeEqual(hash, grant.previousRefreshTokenId)
+  if (!current && !previous) return invalid()
+  // A public client names itself in the form; another client's token is the library's to refuse, not ours to spend.
+  if (formClientId !== null && formClientId !== grant.clientId) return invalid()
+  if (grant.expiresAt !== undefined && grant.expiresAt <= Math.floor(Date.now() / 1000)) return invalid()
+  const appGrantId = typeof grant.metadata?.appGrantId === 'string' ? grant.metadata.appGrantId : ''
+  if (!appGrantId) return tokenError(400, 'invalid_grant', 'This grant cannot be refreshed.')
+
+  let verdict: 'fresh' | 'reused'
+  try {
+    verdict = await env.APP.spendRefresh(appGrantId, hash)
+  } catch (err) {
+    console.error('spendRefresh failed', err instanceof Error ? err.message : err)
+    return tokenError(503, 'temporarily_unavailable', 'Try again in a minute.')
+  }
+  if (verdict !== 'fresh') {
+    // The app revoked its grant (D1) when it answered 'reused'; this Worker's grant goes before answering.
+    await getOAuthApi(optionsFor(env), env).revokeGrant(parts.grantId, parts.userId)
+    recorder(env, ctx)({ grantId: appGrantId, tool: 'oauth.refresh_reuse', outcome: 'revoked', latencyMs: 0, at: new Date().toISOString() })
+    return tokenError(400, 'invalid_grant', 'Refresh token already used; the grant is revoked.')
   }
   return provider.fetch(request, env, ctx)
 }
