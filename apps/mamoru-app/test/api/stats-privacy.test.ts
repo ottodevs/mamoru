@@ -93,6 +93,19 @@ describe('series', () => {
     expect(published.some((p) => p.day < '2026-10-21')).toBe(false)
   })
 
+  test('#518: an incomplete day inside the APR series is a gap: the days before it stay, and no 7-day figure spans it', () => {
+    // Beta, 5 Dec: one unpriced vault interval made 3 Dec incomplete, and APR over time kept only 4 Dec.
+    const days = [...Array.from({ length: 9 }, (_, i) => day(i + 1, 0.1, 365)), day(10, 1, 100, 5, false), ...Array.from({ length: 7 }, (_, i) => day(i + 11, 0.2, 365))]
+    const a = guardApr(days)!
+    expect(a.map((p) => p.day)).toEqual(days.filter((d) => d.complete).map((d) => d.day))
+    expect(a.find((p) => p.day === '2026-11-09')).toEqual({ day: '2026-11-09', apr: 10, apr7d: 10 })
+    // 11 to 16 Nov: their 7 days include the 10 Nov gap, so no 7-day figure; 17 Nov has 7 clean days again.
+    for (const d of ['2026-11-11', '2026-11-16']) expect(a.find((p) => p.day === d)?.apr7d).toBeUndefined()
+    expect(a.find((p) => p.day === '2026-11-17')).toEqual({ day: '2026-11-17', apr: 20, apr7d: 20 })
+    // A complete day the owner guard withholds still ends the series (no differencing around it).
+    expect(guardApr([day(1, 1, 100), day(2, 1, 100, 2), day(3, 1, 100, 5, false), day(4, 1, 100)])?.map((p) => p.day)).toEqual(['2026-11-04'])
+  })
+
   test('validRun drops up to 3 invalid trailing points, then keeps the run; a hole inside cuts the run; a longer tail is stale', () => {
     const ok = (x: number) => x > 0
     expect(validRun([1, 1, 0, 1, 1, 0], ok)).toEqual([1, 1])
