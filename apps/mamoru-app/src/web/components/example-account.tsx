@@ -2,7 +2,9 @@
 // default). The amount is made up; every rate and share is Mamoru's own, from the public Stats payload (GET /api/stats,
 // aggregates of every account), never a curve drawn for the example. Nothing here reads or writes the owner's account,
 // and no action (add, withdraw, report) works on it: the frame's notice is the way to deposit or to leave.
-import type { StatsSlice, StatsView } from '@mamoru/domain'
+import type { StatsSlice, StatsView, StatsWindow } from '@mamoru/domain'
+import { windowState } from '../lib/apr-window.ts'
+import { InfoPopover } from './ui.tsx'
 import '../deposit-first.css'
 import '../top-row.css'
 
@@ -66,12 +68,15 @@ function Places({ slices }: { slices: StatsSlice[] | undefined }) {
   )
 }
 
-function Rate({ pct, what }: { pct: number | undefined; what: string }) {
+/** otto/mamoru#518: an average whose window had a day with no data points says so in its ⓘ. */
+function Rate({ pct, what, window }: { pct: number | undefined; what: string; window?: StatsWindow }) {
+  const note = windowState(window, pct !== undefined)
   return (
     <div className="tr-apr">
       <p className={`n${pct === undefined ? ' na' : ''}`}>{pct === undefined ? exampleCopy.na : `${pct.toFixed(1)}%`}</p>
       <p className="c">
         <b>APR</b> · {what.toUpperCase()}
+        {note ? <InfoPopover label={`About "${note.text}"`}>{`${note.text}. ${note.tip}`}</InfoPopover> : null}
       </p>
     </div>
   )
@@ -101,8 +106,8 @@ export function ExampleAccount({ stats, view }: { stats: StatsView | undefined; 
             </p>
           </div>
           <div className="tr-aprs">
-            <Rate pct={stats?.snapshots.apr30d?.value} what={exampleCopy.apr30} />
-            <Rate pct={stats?.snapshots.apr7d?.value} what={exampleCopy.apr7} />
+            <Rate pct={stats?.snapshots.apr30d?.value} what={exampleCopy.apr30} window={stats?.aprWindow?.apr30d} />
+            <Rate pct={stats?.snapshots.apr7d?.value} what={exampleCopy.apr7} window={stats?.aprWindow?.apr7d} />
           </div>
         </div>
         <div>

@@ -226,22 +226,28 @@ export function staleFixtureStats(now = Date.now(), hero = false): StatsView {
 
 /**
  * &aprgap (dev and screenshots only, otto/mamoru#518): one incomplete day (25 Nov) inside the series, as the API serves
- * it: no point that day in APR over time or EARNED PER DAY, and no 7-day figure on the 6 days whose window holds it.
+ * it (Ot, 5 Dec): that day has no daily point and no EARNED PER DAY bar, only its 7-day figure from the days around it;
+ * the 30-day and 7-day averages count 29 of 30 and 6 of 7 days.
  */
 export function gapFixtureStats(v: StatsView, gap = '2026-11-25'): StatsView {
-  const g = Date.parse(`${gap}T00:00:00Z`)
-  const spans = (day: string) => {
-    const t = Date.parse(`${day}T00:00:00Z`)
-    return t > g && t - g < 7 * 86_400_000
-  }
   const apr = v.series.apr
-  const strip = (xs: NonNullable<typeof apr>['all']) => xs.filter((p) => p.day !== gap).map((p) => (spans(p.day) ? { day: p.day, apr: p.apr } : p))
+  const strip = (xs: NonNullable<typeof apr>['all']) => xs.map((p) => (p.day === gap ? { day: p.day, ...(p.apr7d !== undefined ? { apr7d: p.apr7d } : {}) } : p))
   return {
     ...v,
+    aprWindow: { apr7d: { days: 6, of: 7, min: 4 }, apr30d: { days: 29, of: 30, min: 15 } },
     series: {
       ...v.series,
       ...(apr ? { apr: { ...apr, all: strip(apr.all) } } : {}),
       ...(v.series.earnedPerDay ? { earnedPerDay: v.series.earnedPerDay.filter((p) => p.day !== gap) } : {}),
     },
   }
+}
+
+/**
+ * &aprshort (dev and screenshots only, otto/mamoru#518): only 12 of the last 30 days have data points, under the 15 an
+ * average needs, so the API withholds the 30-day APR and says how many days it had.
+ */
+export function shortFixtureStats(v: StatsView): StatsView {
+  const { apr30d: _withheld, ...snapshots } = v.snapshots
+  return { ...v, snapshots, aprWindow: { apr30d: { days: 12, of: 30, min: 15 } } }
 }
