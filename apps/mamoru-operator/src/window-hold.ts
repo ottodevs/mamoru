@@ -5,7 +5,7 @@
 // bridges are not spends here and are never held. No UI message (Ot and Rowan, 6 Nov): the operator log says it once.
 import { toFunctionSelector } from 'viem'
 import type { Proposal } from '@mamoru/decide'
-import { ACTION_POLICY_REFUSED, PROVIDE_MINIMUMS_REFUSED } from '@mamoru/scenarios/driver/engine.ts'
+import { ACTION_POLICY_REFUSED, PROVIDE_MINIMUMS_REFUSED, VALIDATION_REFUSAL_UNCLASSIFIED } from '@mamoru/scenarios/driver/engine.ts'
 
 export const SPEND_HOLD_PROBE_MS = 6 * 3600_000
 
@@ -23,12 +23,13 @@ const DENIALS: Record<string, string> = Object.fromEntries(
 /**
  * The limit a failure text names (by selector in its revert data, or by name), or null. otto/mamoru#564: never a
  * refusal the engine tagged as its MamoruActionPolicy's (PROVIDE_MINIMUMS_REFUSED: a mint or increase's minimums the
- * price moved past; ACTION_POLICY_REFUSED: that policy's PolicyViolation, which names no limit), though the bundler's
+ * price moved past; ACTION_POLICY_REFUSED: that policy's PolicyViolation, which names no limit;
+ * VALIDATION_REFUSAL_UNCLASSIFIED: one the engine could not classify, never read as a limit), though the bundler's
  * reason now carries the PolicyViolation: holding spends 6 h for a price move would leave the money idle.
  */
 export function spendDenialOf(text: string | undefined): string | null {
   if (!text) return null
-  if (text.includes(PROVIDE_MINIMUMS_REFUSED) || text.includes(ACTION_POLICY_REFUSED)) return null
+  if (text.includes(PROVIDE_MINIMUMS_REFUSED) || text.includes(ACTION_POLICY_REFUSED) || text.includes(VALIDATION_REFUSAL_UNCLASSIFIED)) return null
   const t = text.toLowerCase()
   for (const [sel, name] of Object.entries(DENIALS)) if (t.includes(sel) || t.includes(name.toLowerCase())) return name
   return null
