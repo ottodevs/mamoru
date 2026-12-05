@@ -23,17 +23,27 @@ const ONE = 10n ** 18n
 /** Assets per share, scaled by 1e18. Null when there are no shares to divide by. */
 const ppsOf = (assets: bigint, shares: bigint): bigint | null => (shares > 0n ? (assets * ONE) / shares : null)
 
-export type VaultPoint = { t: number; shares: bigint; value: bigint; explained: bigint | null }
+/**
+ * Where a sample sits on the chain: its time and, when known, the block its state was read at. The snapshot reads at a
+ * block fixed when it starts and stamps its time when it ends, so a flow mined in between can have a time at or before
+ * the sample's and still not be in its state (Base makes several blocks a second; otto/mamoru#518).
+ */
+export type SampleAt = { t: number; block?: number | null }
+
+/** The flow is in the sample's state: by block when both blocks are known, by time otherwise. */
+export const flowUpTo = (f: VaultFlowWire, s: SampleAt): boolean => (f.block && s.block ? f.block <= s.block : f.t <= s.t)
+
+export type VaultPoint = SampleAt & { shares: bigint; value: bigint; explained: bigint | null }
 
 /**
- * What the explained shares earned over (prev.t, now.t]: the interval is split at each flow of this vault inside it,
+ * What the explained shares earned between the two samples (flows in now's state and not in prev's): the interval is split at each flow of this vault inside it,
  * each flow giving its own assets per share, and every segment counts the explained shares held during it times the
  * change in assets per share. Shares outside the explained ones never enter. Null when the previous sample's explained
  * shares are unknown. Raw USDC, may be negative (a share price that fell).
  */
 export function vaultYield(prev: VaultPoint, now: VaultPoint, flows: readonly VaultFlowWire[]): bigint | null {
   if (prev.explained === null) return null
-  const inside = flows.filter((f) => f.t > prev.t && f.t <= now.t).sort(chainOrder)
+  const inside = flows.filter((f) => !flowUpTo(f, prev) && flowUpTo(f, now)).sort(chainOrder)
   // The holding must move exactly as the flows say: a change no flow explains (a receipt not read yet, shares from
   // outside) leaves the interval not counted (null) instead of measuring it against a missing price.
   const moved = inside.reduce((n, f) => n + (f.kind === 'deposit' ? BigInt(f.shares) : -BigInt(f.shares)), 0n)
@@ -57,25 +67,25 @@ export function vaultYield(prev: VaultPoint, now: VaultPoint, flows: readonly Va
   return usd
 }
 
-/** Shares a vault's own flows explain at time t (deposits − withdraws up to it), never below 0. */
-export function explainedAt(flows: readonly VaultFlowWire[], t: number): bigint {
-  const n = flows.filter((f) => f.t <= t).reduce((m, f) => m + (f.kind === 'deposit' ? BigInt(f.shares) : -BigInt(f.shares)), 0n)
+/** Shares a vault's own flows explain at a sample (deposits − withdraws in its state), never below 0. */
+export function explainedAt(flows: readonly VaultFlowWire[], s: SampleAt): bigint {
+  const n = flows.filter((f) => flowUpTo(f, s)).reduce((m, f) => m + (f.kind === 'deposit' ? BigInt(f.shares) : -BigInt(f.shares)), 0n)
   return n < 0n ? 0n : n
 }
 
-/** What the flows put in up to t, net of what came out (assets). */
-const netIn = (flows: readonly VaultFlowWire[], t: number): bigint => flows.filter((f) => f.t <= t).reduce((n, f) => n + (f.kind === 'deposit' ? BigInt(f.assets) : -BigInt(f.assets)), 0n)
+/** What the flows put in up to a sample, net of what came out (assets). */
+const netIn = (flows: readonly VaultFlowWire[], s: SampleAt): bigint => flows.filter((f) => flowUpTo(f, s)).reduce((n, f) => n + (f.kind === 'deposit' ? BigInt(f.assets) : -BigInt(f.assets)), 0n)
 
 /**
  * A vault's first sample: the explained shares' value now minus what the flows put in (net of what came out). A vault
  * left before any sample (0 shares now) earned what came out above what went in. Null when explained is unknown, or
  * above the shares held (otto/mamoru#405: a flow lost with its receipt took some out, so the principal is not known).
  */
-export function firstVaultIncome(shares: bigint, value: bigint, e: bigint | null, flows: readonly VaultFlowWire[], t: number): bigint | null {
+export function firstVaultIncome(shares: bigint, value: bigint, e: bigint | null, flows: readonly VaultFlowWire[], s: SampleAt): bigint | null {
   if (e === null || e - shares > 1n) return null
-  if (shares === 0n) return flows.length ? -netIn(flows, t) : null
+  if (shares === 0n) return flows.length ? -netIn(flows, s) : null
   if (e === 0n) return null
-  return (e * ppsOf(value, shares)!) / ONE - netIn(flows, t)
+  return (e * ppsOf(value, shares)!) / ONE - netIn(flows, s)
 }
 
 /** Explained shares cover the whole holding, to the wei. */
@@ -83,7 +93,7 @@ export const isExplained = (shares: bigint, explained: bigint | null): boolean =
 
 type Account = { accountKey: string; env: 'prod' | 'beta' | 'test' | 'unknown' }
 type Resolve = (chainId: number, address: string) => Promise<Account | null>
-type SampleRow = { vault: string; t_s: number; shares: string; value_usdc: number; explained_shares: string | null }
+type SampleRow = { vault: string; t_s: number; block: number | null; shares: string; value_usdc: number; explained_shares: string | null }
 
 const UPSERT_EVENT = `INSERT INTO yield_ledger_income (event_id, chain_id, account_key, env, source, t_s, from_s, usd, updated_at)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -97,6 +107,8 @@ const UPSERT_EVENT = `INSERT INTO yield_ledger_income (event_id, chain_id, accou
 export async function writeIncome(db: Db, snapshot: SnapshotWire & { receipts?: { safe: string; events?: IncomeEventWire[]; vault?: AccountVaultWire }[] }, now: Date, resolve: Resolve): Promise<{ events: number; samples: number }> {
   const t = Math.floor(Date.parse(snapshot.readAt) / 1000)
   if (!Number.isFinite(t)) return { events: 0, samples: 0 }
+  const readBlock = Number(snapshot.block)
+  const here: SampleAt = { t, block: Number.isSafeInteger(readBlock) && readBlock > 0 ? readBlock : null }
   const chainId = snapshot.chainId
   const at = now.toISOString()
   const known = new Set(
@@ -121,7 +133,7 @@ export async function writeIncome(db: Db, snapshot: SnapshotWire & { receipts?: 
       const prevRows = (
         await db
           .prepare(
-            `SELECT s.vault, s.t_s, s.shares, s.value_usdc, s.explained_shares FROM yield_ledger_vault_samples s
+            `SELECT s.vault, s.t_s, s.block, s.shares, s.value_usdc, s.explained_shares FROM yield_ledger_vault_samples s
              WHERE s.chain_id = ? AND s.account_key = ? AND s.t_s = (SELECT MAX(x.t_s) FROM yield_ledger_vault_samples x WHERE x.chain_id = s.chain_id AND x.account_key = s.account_key AND x.vault = s.vault)`,
           )
           .bind(chainId, account.accountKey)
@@ -139,19 +151,20 @@ export async function writeIncome(db: Db, snapshot: SnapshotWire & { receipts?: 
         const shares = BigInt(cur?.shares ?? '0')
         const value = BigInt(cur?.valueUsdc ?? '0')
         const flows = (allFlows ?? r?.vault?.flows ?? []).filter((f) => f.vault === vault)
-        const e = allFlows === null ? null : explainedAt(flows, t)
+        const e = allFlows === null ? null : explainedAt(flows, here)
         stmts.push(
           db
-            .prepare('INSERT INTO yield_ledger_vault_samples (chain_id, account_key, vault, t_s, shares, value_usdc, explained_shares, explained) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING')
-            .bind(chainId, account.accountKey, vault, t, shares.toString(), Number(value), e === null ? null : e.toString(), isExplained(shares, e) && !r?.vault?.incomplete ? 1 : 0),
+            .prepare('INSERT INTO yield_ledger_vault_samples (chain_id, account_key, vault, t_s, block, shares, value_usdc, explained_shares, explained) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING')
+            .bind(chainId, account.accountKey, vault, t, here.block ?? null, shares.toString(), Number(value), e === null ? null : e.toString(), isExplained(shares, e) && !r?.vault?.incomplete ? 1 : 0),
         )
         samples++
         if (prev) {
-          const ePrev = allFlows === null ? (prev.explained_shares === null ? null : BigInt(prev.explained_shares)) : explainedAt(flows, prev.t_s)
-          const usd = vaultYield({ t: prev.t_s, shares: BigInt(prev.shares), value: BigInt(prev.value_usdc), explained: ePrev }, { t, shares, value, explained: e }, flows)
+          const prevAt: SampleAt = { t: prev.t_s, block: prev.block }
+          const ePrev = allFlows === null ? (prev.explained_shares === null ? null : BigInt(prev.explained_shares)) : explainedAt(flows, prevAt)
+          const usd = vaultYield({ ...prevAt, shares: BigInt(prev.shares), value: BigInt(prev.value_usdc), explained: ePrev }, { ...here, shares, value, explained: e }, flows)
           stmts.push(db.prepare(UPSERT_EVENT).bind(`vault:${chainId}:${account.accountKey}:${vault}:${t}`, chainId, account.accountKey, account.env, 'vault-yield', t, prev.t_s, usd === null ? null : Number(usd), at))
         } else {
-          const usd = firstVaultIncome(shares, value, e, flows, t)
+          const usd = firstVaultIncome(shares, value, e, flows, here)
           if (shares > 0n || flows.length) stmts.push(db.prepare(UPSERT_EVENT).bind(`vault-backfill:${chainId}:${account.accountKey}:${vault}`, chainId, account.accountKey, account.env, 'backfill', t, null, usd === null ? null : Number(usd), at))
         }
       }
@@ -198,16 +211,19 @@ async function repairVaultRows(db: Db, chainId: number, accountKey: string, flow
   for (const row of nulls) {
     const vault = row.event_id.startsWith('vault-backfill:') ? row.event_id.slice(`vault-backfill:${chainId}:${accountKey}:`.length) : row.event_id.slice(`vault:${chainId}:${accountKey}:`.length, row.event_id.lastIndexOf(':'))
     const vf = flows.filter((f) => f.vault === vault)
-    const sample = (t: number) => db.prepare('SELECT shares, value_usdc FROM yield_ledger_vault_samples WHERE chain_id = ? AND account_key = ? AND vault = ? AND t_s = ?').bind(chainId, accountKey, vault, t).first<{ shares: string; value_usdc: number }>()
+    const sample = (t: number) => db.prepare('SELECT block, shares, value_usdc FROM yield_ledger_vault_samples WHERE chain_id = ? AND account_key = ? AND vault = ? AND t_s = ?').bind(chainId, accountKey, vault, t).first<{ block: number | null; shares: string; value_usdc: number }>()
     const nowS = await sample(row.t_s)
     if (!nowS) continue
     let usd: bigint | null
     if (row.source === 'vault-yield' && row.from_s !== null) {
       const prevS = await sample(row.from_s)
       if (!prevS) continue
-      usd = vaultYield({ t: row.from_s, shares: BigInt(prevS.shares), value: BigInt(prevS.value_usdc), explained: explainedAt(vf, row.from_s) }, { t: row.t_s, shares: BigInt(nowS.shares), value: BigInt(nowS.value_usdc), explained: explainedAt(vf, row.t_s) }, vf)
+      const prevAt: SampleAt = { t: row.from_s, block: prevS.block }
+      const nowAt: SampleAt = { t: row.t_s, block: nowS.block }
+      usd = vaultYield({ ...prevAt, shares: BigInt(prevS.shares), value: BigInt(prevS.value_usdc), explained: explainedAt(vf, prevAt) }, { ...nowAt, shares: BigInt(nowS.shares), value: BigInt(nowS.value_usdc), explained: explainedAt(vf, nowAt) }, vf)
     } else {
-      usd = firstVaultIncome(BigInt(nowS.shares), BigInt(nowS.value_usdc), explainedAt(vf, row.t_s), vf, row.t_s)
+      const nowAt: SampleAt = { t: row.t_s, block: nowS.block }
+      usd = firstVaultIncome(BigInt(nowS.shares), BigInt(nowS.value_usdc), explainedAt(vf, nowAt), vf, nowAt)
     }
     if (usd !== null) out.push(db.prepare('UPDATE yield_ledger_income SET usd = ?, updated_at = ? WHERE event_id = ? AND usd IS NULL').bind(Number(usd), at, row.event_id))
   }
