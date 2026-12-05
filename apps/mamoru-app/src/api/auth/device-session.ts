@@ -4,6 +4,7 @@ import type { Db } from '../env.ts'
 import type { ProductAuthPort, ProductSession } from './port.ts'
 import { viewAllowsRequest } from './ops-view.ts'
 import type { AppEnv } from '../context.ts'
+import { agentAllowsRequest } from '../agent/view.ts'
 
 // Sprint candidate for ProductAuthPort: an anonymous device session, HMAC-SHA256 signed cookie.
 // Open line 1 (Better Auth) stays open. A lost cookie is recovered by signing in with the owner passkey (auth/routes.ts).
@@ -29,6 +30,14 @@ export class DeviceSessionAuth implements ProductAuthPort {
     // otto/mamoru#485: a read-only /ops view, while open, is the only session of the request: never the browser's own
     // cookie, never renewed. It was validated once by readOnlyGuard; this reads that result and never parses again.
     // Defence in depth: a request outside what a view may send gets no session at all.
+    // Spec 015 (otto/mamoru#556): an account MCP read is the only session of the request, read-only, never renewed,
+    // and only inside its allowlist (checked again here, defence in depth). Never a cookie.
+    const agent = (c as Context<AppEnv>).var.agentView
+    if (agent) {
+      if (!agentAllowsRequest(c, agent)) return null
+      const owner = await this.db.prepare('SELECT user_id FROM users WHERE user_id = ?').bind(agent.userId).first<{ user_id: string }>()
+      return owner ? { userId: owner.user_id, readOnly: true } : null
+    }
     const view = (c as Context<AppEnv>).var.opsView
     if (view) {
       if (!viewAllowsRequest(c, view)) return null

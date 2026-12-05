@@ -1,5 +1,5 @@
 {
   // Typecheck of the mamoru-app Worker API and its tests (L3). Run: bunx tsc -p apps/mamoru-app/test/api
   "extends": "../../../../tsconfig.base.json",
-  "include": ["../../src/worker.ts", "../../src/api/**/*.ts", "./**/*.ts"]
+  "include": ["../../src/worker.ts", "../../src/main.ts", "../../src/agent-reads.ts", "../../src/cloudflare-workers.d.ts", "../../src/api/**/*.ts", "./**/*.ts"]
 }
