@@ -276,6 +276,26 @@ describe('reads', () => {
     expect(await s.core.grantAlive(principal.grantId, 'prod')).toBe(true)
   })
 
+  test('R9: no on-chain owner read at consent gives no grant; the consent can be spent once a read answers', async () => {
+    const s = setup()
+    await onboard(s.h)
+    const opened = await s.core.openConsent(input())
+    expect((await approve(s.h, opened.id)).status).toBe(200)
+    chain.owners = null
+    expect(await s.core.spendConsent(opened.id, opened.requestHash)).toBeNull()
+    chain.owners = SAFE_OWNERS
+    expect(await s.core.spendConsent(opened.id, opened.requestHash)).not.toBeNull()
+  })
+
+  test('R9: a grant row without an on-chain baseline never answers', async () => {
+    const now = { t: T0 }
+    const s = setup(now)
+    const { principal } = await granted(s)
+    s.h.db.raw.query('UPDATE agent_grants SET owners_onchain = NULL WHERE grant_id = ?').run(principal.grantId)
+    later(now, OWNER_CHECK_SECONDS + 1)
+    expect(await s.core.grantAlive(principal.grantId, 'prod')).toBe(false)
+  })
+
   test('S5 (R8): a refresh token spends once; its second use revokes the grant', async () => {
     const s = setup()
     const { principal } = await granted(s)

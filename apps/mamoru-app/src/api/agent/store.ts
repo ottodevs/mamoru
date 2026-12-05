@@ -141,7 +141,10 @@ export async function spendConsent(db: Db, id: string, requestHash: string, now:
   if (!owners) return null
   const home = await db.prepare('SELECT chain_id, address FROM accounts WHERE account_key = ?').bind(row.approved_account_key).first<{ chain_id: number; address: string }>()
   if (!home) return null
+  // R9: the on-chain baseline is read now, at consent. No answer: no grant (fail closed; the consent stays approved and
+  // unspent, so the MCP can retry within its ten minutes). Never adopted later from a first read.
   const onchain = readOwners ? await readOwners(home.chain_id, home.address).catch(() => null) : null
+  if (readOwners && !onchain) return null
   const grantId = crypto.randomUUID()
   const t = unix(now)
   const claimed = await db
@@ -211,6 +214,8 @@ export async function liveGrant(db: Db, grantId: string, env: AgentEnv, now: Dat
  */
 async function onchainOwnersStillSame(db: Db, g: GrantRow, now: Date, readOwners: OwnerReader): Promise<GrantRow | null> {
   const t = unix(now)
+  // A grant without an on-chain baseline is never completed by a later read (that read could follow an owner change).
+  if (g.owners_onchain === null) return null
   const lastOk = g.owners_read_ok_at ?? g.created_at
   if (g.owners_checked_at !== null && t - g.owners_checked_at < OWNER_CHECK_SECONDS) return t - lastOk > OWNER_READ_MAX_AGE_SECONDS ? null : g
   const home = await db.prepare('SELECT chain_id, address FROM accounts WHERE account_key = ?').bind(g.account_key).first<{ chain_id: number; address: string }>()
@@ -220,7 +225,7 @@ async function onchainOwnersStillSame(db: Db, g: GrantRow, now: Date, readOwners
     return t - lastOk > OWNER_READ_MAX_AGE_SECONDS ? null : g
   }
   const key = ownersKey(owners)
-  if (g.owners_onchain !== null && g.owners_onchain !== key) {
+  if (g.owners_onchain !== key) {
     await revokeGrant(db, g.grant_id, 'owners changed onchain', now)
     return null
   }
