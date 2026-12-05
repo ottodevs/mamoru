@@ -2,7 +2,7 @@
 
 Ticket: otto/mamoru#555 (milestone "Account MCP v1"). Related: #485 (read-only ops view, the pattern this reuses),
 spec 010 (one authorization: the owner signs to create and to withdraw, nothing else).
-Status: draft r3, 5 Dec 2026 (r2: review round 1: atomic refresh, on-chain owner checks, withdraw host per env; r3: round 2: a strict 10-minute owner bound, refresh spent only after the token is verified, undeployed Safe).
+Status: draft r4, 5 Dec 2026 (r4: approval verifier against consent phishing, fail-closed token parsing, limits before checks) (r2: review round 1: atomic refresh, on-chain owner checks, withdraw host per env; r3: round 2: a strict 10-minute owner bound, refresh spent only after the token is verified, undeployed Safe).
 
 ## Decision (owner, 5 Dec 2026)
 
@@ -148,6 +148,7 @@ MCP client ──HTTPS──> mamoru-mcp Worker (mcp.mamoru.lol)
 | T1 | Stolen access or refresh token | Read-only; 30-min access; rotating refresh spent once atomically in D1, reuse revokes (R8); audience-bound; grant revocable; 90-day grant expiry. DPoP (RFC 9449) when mainstream MCP clients send it. |
 | T2 | Malicious client posing as a known one | CIMD shows the real `client_id` host; exact `redirect_uri` match; mismatch warning; DCR clients labelled "unverified". |
 | T3 | Consent CSRF or replay | Consent request bound to its hash and spent once; `'mcp-grant'` challenge purpose; 10-min life; the approval is fetched by the MCP over RPC, never trusted from the browser redirect; `/authorize/done` requires the `__Host-` cookie set by `/authorize` in the same browser. |
+| T3b | Consent phishing: the attacker starts the flow and sends the consent link to the victim, who approves with their passkey | On approval the app sends a one-time verifier only to the approving browser (`/authorize/done?c=<id>&v=<verifier>`, hash stored); `spendConsent` needs it, and `/authorize/done` also needs the starter's cookie: one browser must both start and approve. |
 | T4 | Prompt injection through account data | R14: typed, capped, sanitized fields; no prose from third-party strings; no write tools to hijack. Residual: the client's own agent may combine our data with other tools; the consent screen says the agent can read this account. |
 | T5 | Cross-account read | Account from the grant only (R7); the RPC principal checks the path's account key equals the grant's; test S6. |
 | T6 | Forged internal principal | RPC entrypoint has no HTTP route; principal passed in per-call env, not a header; S7 sends the header from outside and is refused. |
@@ -177,6 +178,9 @@ MCP client ──HTTPS──> mamoru-mcp Worker (mcp.mamoru.lol)
   once, without revoking, and work again after a successful read.
 - **S8d** (R9) Given on-chain owners that differ from D1's at consent time, then the consent is not spent.
 - **S5c** (R8) Given a forged refresh token naming a real grant id, then it is refused and the grant is untouched.
+- **S1c** (T3b) Given a consent approved in browser B, when browser A (which started it) opens `/authorize/done` without B's verifier, then nothing is spent.
+- **S11b** (R15) Given calls refused for scope or arguments, then they count against the limits.
+- **S2b** (R8) Given a token request with a repeated parameter or a media type other than `application/x-www-form-urlencoded`, then 400 and nothing is exchanged or spent.
 - **S1b** (R2, T3) Given `/authorize/done` opened without the browser cookie set at `/authorize`, then it is refused
   and the consent is not spent.
 - **S5b** (R8) Given two concurrent exchanges of the same refresh token, then at most one succeeds and the grant is revoked.
