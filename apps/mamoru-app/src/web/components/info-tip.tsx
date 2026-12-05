@@ -88,9 +88,14 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
     place()
     window.addEventListener('resize', place)
     window.addEventListener('scroll', onScroll, true)
+    // The note's text can change while it is open (a live figure): measure again when its content resizes.
+    const body = panelRef.current?.firstElementChild
+    const ro = typeof ResizeObserver === 'undefined' || !body ? null : new ResizeObserver(() => place())
+    if (ro && body) ro.observe(body)
     return () => {
       window.removeEventListener('resize', place)
       window.removeEventListener('scroll', onScroll, true)
+      ro?.disconnect()
     }
   }, [open, host, close])
 
@@ -161,6 +166,9 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
           // Open by hover: the click keeps it. Open any other way (a tap, Enter after focus): it closes.
           if (open && openedBy.current !== 'hover') return close()
           show('click')
+          // Safari and Firefox on macOS do not focus a button on click; without focus, Tab (blur) and Escape
+          // would not reach it. A mouse-given focus shows no ring, so it does not reopen anything on its own.
+          btnRef.current?.focus({ preventScroll: true, focusVisible: false } as FocusOptions)
         }}
       >
         <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -183,6 +191,7 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
               style={pos ? { left: pos.left, top: pos.top, ['--arrow' as string]: `${pos.arrow}px` } : { left: 0, top: 0, visibility: 'hidden' }}
               onPointerEnter={(e) => e.pointerType === 'mouse' && cancelLeave()}
               // A press inside the note (to scroll a capped one) keeps focus on the button, so its blur stays meaningful.
+              // The note is read-only text; mouse selection inside it is given up for that.
               onMouseDown={(e) => e.preventDefault()}
               onPointerLeave={hoverOut}
             >
