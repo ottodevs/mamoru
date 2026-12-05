@@ -1,0 +1,177 @@
+# 015: Account MCP: the owner's own AI agent reads their account
+
+Ticket: otto/mamoru#555 (milestone "Account MCP v1"). Related: #485 (read-only ops view, the pattern this reuses),
+spec 010 (one authorization: the owner signs to create and to withdraw, nothing else).
+Status: draft r1, 5 Dec 2026.
+
+## Decision (owner, 5 Dec 2026)
+
+- A remote MCP server lets the owner connect their own AI agent (Claude, ChatGPT, Cursor, any MCP client) to their
+  Mamoru account.
+- It runs as its own Worker, `apps/mamoru-mcp`, not as a route of `mamoru-app`.
+- v1 reads one account and offers a withdraw link. The link opens the app, where the owner's passkey signs as today.
+  **The MCP never signs, never moves funds, never changes owners, settings or the engine.**
+- It is built in parallel to the open milestones: it touches no operator code and no hot file.
+
+## Goals and non-goals
+
+Goals: an owner asks their agent "how is my Mamoru doing, why is it waiting, what did I earn this week, take out 200"
+and gets an answer from their own account, with their consent, revocable at any time.
+
+Non-goals (v1): any write; any tool that takes an account as a parameter; reading another account; public stats
+through the MCP (the public `/api/stats` already exists); prepare-and-sign flows (a later spec, if ever).
+
+## Standards
+
+| Area | Choice | Reference |
+|---|---|---|
+| Protocol | MCP spec 2026-07-28, Streamable HTTP transport, single endpoint `/mcp` | modelcontextprotocol.io/specification/2026-07-28 |
+| Authorization | OAuth 2.1, authorization code + PKCE S256 only; no implicit, no password grant | MCP authorization 2026-07-28 |
+| Discovery | Protected Resource Metadata at `/.well-known/oauth-protected-resource` (RFC 9728); AS metadata at `/.well-known/oauth-authorization-server` (RFC 8414); `WWW-Authenticate` with `resource_metadata` on 401 | RFC 9728, RFC 8414 |
+| Client registration | Client ID Metadata Documents (CIMD) by default (`client_id_metadata_document_supported: true`); Dynamic Client Registration kept for compatibility, rate-limited, registrations expire | MCP client-registration 2026-07-28, draft-ietf-oauth-client-id-metadata-document |
+| Audience | Resource indicators (RFC 8707): a token is minted for `https://mcp.mamoru.lol/mcp` and refused anywhere else; no token passthrough | RFC 8707 |
+| Library | `@cloudflare/workers-oauth-provider` (CIMD behind its explicit option, needs `global_fetch_strictly_public`) + MCP server from the Agents SDK | github.com/cloudflare/workers-oauth-provider |
+
+## Requirements
+
+### Consent and grants
+
+- **R1.** An MCP client is admitted only through the OAuth 2.1 code flow with PKCE S256. Requests without
+  `code_challenge`, with `plain`, or with a `redirect_uri` that does not match the client's metadata exactly are refused.
+- **R2.** Consent needs the owner's passkey. The consent screen lives on the app's own host (`app.mamoru.lol`,
+  `beta.mamoru.lol`), because passkeys are scoped to that RP ID (AGENTS.md: do not change the RP ID). The MCP never
+  sees the passkey or the assertion.
+- **R3.** The WebAuthn challenge for consent has its own purpose, `'mcp-grant'`, bound to the consent request id and to
+  the SHA-256 of (client_id, redirect_uri, scopes). A sign-in challenge cannot approve a grant, and a grant challenge
+  cannot sign in or approve a different request.
+- **R4.** The consent screen shows: the client's name and the host of its `client_id` (from CIMD) or "unverified client"
+  (DCR), the redirect host, the scopes in plain words, and that the agent can read and cannot move money. A client whose
+  `redirect_uri` host differs from its `client_id` host is shown with a warning.
+- **R5.** A consent request lives at most 10 minutes and is spent once. Only its hash is stored.
+- **R6.** Scopes v1: `account:read` (summary, positions, earnings), `activity:read` (activity). `withdraw:link` is part of
+  `account:read` (it only builds a URL). Unknown scopes are refused, not ignored.
+- **R7.** A grant names one user and one account. The account comes from the grant, never from a tool argument.
+- **R8.** Access tokens live 30 minutes. Refresh tokens rotate on every use; reuse of a spent refresh token revokes the
+  whole grant. Tokens are stored as hashes only (library default). A grant expires 90 days after consent, used or not.
+- **R9.** The owner can revoke any grant. v1: revocation through support (/ops), and automatically when the account's
+  owners change (backup owner, recovery). The "Connected agents" screen is new UI: it ships only with a mockup agreed
+  by both product owners.
+- **R10.** One environment per grant: a grant consented on beta is valid only on the beta MCP, and prod only on prod
+  (prod and beta share D1).
+
+### Tools
+
+All tools declare `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, an
+`outputSchema`, and return `structuredContent` plus a short text rendering.
+
+| Tool | Scope | Returns | Source (existing read) |
+|---|---|---|---|
+| `account_summary` | account:read | balance by chain, engine state (working, waiting and why, paused), last update time | `/api/accounts/:key/dashboard` |
+| `positions` | account:read | each position: pool, range, in or out of range, value, what the engine waits for | `/api/accounts/:key/dashboard`, `sleeves` |
+| `earnings` | account:read | earned (total, 7d, 30d), APR 7d/30d, vs USDC idle | `yield`, `vs-idle`, `value-series` |
+| `activity` | activity:read | recent operations with chain, kind, amount, tx hash, status | `/api/accounts/:key/ops` |
+| `withdraw_link` | account:read | an `https://app.mamoru.lol/?withdraw=<amount>` URL and a sentence saying the owner signs it in the app | none (builds a URL) |
+
+- **R11.** Tools read through the same handlers as Home and Portfolio, under a principal that may read only the
+  account reads in `ACCOUNT_READS` (auth/ops-view.ts) for the granted account. A new read added to the app is not
+  exposed to the MCP until it is added to the MCP's own allowlist.
+- **R12.** Reads are served from D1 and the app's caches. A tool call never triggers an uncached RPC read on its own
+  (rate limits below).
+- **R13.** `withdraw_link` takes an optional amount (decimal string, USDC, > 0, at most the withdrawable balance it just
+  read, max 2 decimals). It never pre-confirms anything: the link opens the existing withdraw dialog on Home with the
+  amount filled in; the owner reviews and signs with the passkey as today. Without a session the app asks to sign in
+  first, then opens the dialog.
+- **R14.** Every string that originates on-chain or from a third party (token symbols, pool names, ENS names) is
+  passed as a typed field, length-capped, with control and bidi characters stripped. No tool returns free prose built
+  from such strings.
+
+### Limits and audit
+
+- **R15.** Per grant: 60 tool calls per minute, 2,000 per day. Per account across grants: 120 per minute. Over the limit:
+  a tool error with `retry_after`, no partial data.
+- **R16.** Every tool call is recorded: grant id, tool, time, outcome (ok, refused, limited, error), latency. No
+  arguments beyond the withdraw amount, no results. Kept 90 days.
+- **R17.** Consent, refresh reuse, revocation and expiry are recorded the same way.
+
+## Architecture
+
+```
+MCP client ──HTTPS──> mamoru-mcp Worker (mcp.mamoru.lol)
+                         │  OAuthProvider: /authorize /token /register, PRM + AS metadata, CIMD fetch
+                         │  /mcp: McpAgent tools (bearer checked by the provider, audience = /mcp)
+                         │
+                         ├─ consent: 302 → app.mamoru.lol/connect#<request>  (passkey on the app's RP ID)
+                         │            app records the approval (D1) → 302 → mcp.mamoru.lol/authorize/done?c=<id>
+                         │
+                         └─ service binding (RPC entrypoint, not reachable over HTTP) → mamoru-app `AgentReads`
+                                 spendConsent(id, requestHash) → { userId, accountKey, env, scopes }
+                                 read(grant, read, query)      → same Hono handler as Home, agent principal
+                                 grantAlive(grant)             → owners unchanged, not revoked
+```
+
+- **RPC entrypoint, not a header.** `mamoru-app` exports a `WorkerEntrypoint` named `AgentReads`. The MCP's service
+  binding names that entrypoint. It has no HTTP route, so nothing on the public internet can reach it or forge its
+  principal. Inside, it calls the app's Hono `fetch` with an agent principal passed in the per-call `env` object
+  (`AGENT_VIEW`), a key a public request never carries. `DeviceSessionAuth.current()` returns
+  `{ userId, readOnly: true }` for it after the same `viewAllowsRequest`-style allowlist check as the ops view.
+- **State.** OAuth clients, grants and tokens live in the MCP's own KV (`OAUTH_KV`, library schema, hashed tokens).
+  Consent requests and approvals live in D1 (`agent_consents`, additive migration), because the app writes them. The
+  grant id is written into the approval so the app can revoke it later (`agent_grants` row: user, account, client,
+  scopes, env, created, revoked_at).
+- **Revocation path.** The MCP checks `grantAlive` (D1, one indexed read, cached 60 s in the isolate) before each tool
+  call. Revoking in D1 cuts every token of that grant within a minute; the MCP also deletes the grant in KV when it sees
+  it revoked.
+- **Hosts.** Prod: `mcp.mamoru.lol` → consent on `app.mamoru.lol`. Beta: `mcp-beta.mamoru.lol` → consent on
+  `beta.mamoru.lol`. The environment is fixed per Worker by a var, not derived from the request.
+- **Flag.** Off by default behind the ops flag `agent_mcp` (global and per account). With the flag off, `/authorize`
+  returns a plain "not available yet" and `/mcp` answers 404 for every token.
+
+## Threats
+
+| # | Threat | Mitigation |
+|---|---|---|
+| T1 | Stolen access or refresh token | Read-only; 30-min access; rotating refresh with reuse detection; audience-bound; grant revocable; 90-day grant expiry. DPoP (RFC 9449) when mainstream MCP clients send it. |
+| T2 | Malicious client posing as a known one | CIMD shows the real `client_id` host; exact `redirect_uri` match; mismatch warning; DCR clients labelled "unverified". |
+| T3 | Consent CSRF or replay | Consent request bound to its hash and spent once; `'mcp-grant'` challenge purpose; 10-min life; the approval is fetched by the MCP over RPC, never trusted from the browser redirect. |
+| T4 | Prompt injection through account data | R14: typed, capped, sanitized fields; no prose from third-party strings; no write tools to hijack. Residual: the client's own agent may combine our data with other tools; the consent screen says the agent can read this account. |
+| T5 | Cross-account read | Account from the grant only (R7); the RPC principal checks the path's account key equals the grant's; test S6. |
+| T6 | Forged internal principal | RPC entrypoint has no HTTP route; principal passed in per-call env, not a header; S7 sends the header from outside and is refused. |
+| T7 | SSRF through CIMD fetch | Library fetch with `global_fetch_strictly_public`; HTTPS only; size and time caps; cached. |
+| T8 | Abuse and cost | R15 limits; reads from D1 and caches (R12); DCR rate-limited per IP; registrations expire after 30 days unused. |
+| T9 | Owner change (recovery, backup owner) leaves an old grant alive | `grantAlive` compares the owner set at consent time with the current one; any change revokes. |
+| T10 | Beta grant used on prod | R10: env written into the grant and checked by the RPC. |
+
+## Scenarios
+
+- **S1** (R1, R2, R3, R8) Given a CIMD client, when the owner consents with their passkey, then the client gets a token
+  whose audience is `/mcp` and `account_summary` answers for that account.
+- **S2** (R1) Given an authorize request without PKCE or with `plain`, then it is refused before any consent screen.
+- **S3** (R3) Given a sign-in challenge, when it is used on the consent endpoint, then it is refused.
+- **S4** (R5, T3) Given a spent consent, when its id is presented again, then `spendConsent` returns nothing.
+- **S5** (R8) Given a refresh token already used, when it is used again, then the grant is revoked and both tokens fail.
+- **S6** (R7, T5) Given a grant for account A, when the RPC is asked for a read of account B, then it is refused and
+  recorded.
+- **S7** (T6) Given a public request to `app.mamoru.lol` carrying any `AGENT_VIEW`-like header or cookie, then it gets
+  no agent principal.
+- **S8** (R9, T9) Given a live grant, when the account adds a backup owner, then the next tool call fails with
+  "access revoked" within 60 s.
+- **S9** (R13) Given `withdraw_link` with 200, then it returns `/?withdraw=200` and nothing is signed or queued; with
+  more than the withdrawable balance, then a tool error.
+- **S10** (R14) Given a token symbol with bidi and control characters, then the tool returns it stripped and capped.
+- **S11** (R15) Given 61 calls in a minute on one grant, then the 61st is limited with `retry_after`.
+- **S12** (R10) Given a beta grant, when its token is presented to the prod MCP, then 401.
+- **S13** (flag) Given `agent_mcp` off, then `/authorize` says not available and `/mcp` answers 404.
+
+## Tasks
+
+| Task | What | Files | Accepts | Must not |
+|---|---|---|---|---|
+| T1 | App: `AgentReads` RPC entrypoint, agent principal in `DeviceSessionAuth`, allowlist shared with the ops view | `apps/mamoru-app/src/worker.ts`, `src/api/auth/agent-view.ts`, `src/api/auth/device-session.ts`, tests | S6, S7 | touch the operator or any POST route |
+| T2 | App: consent store and `'mcp-grant'` challenge purpose; `spendConsent`, `grantAlive`, revocation on owner change | `migrations/d1/XXXX_agent_consents.sql`, `src/api/auth/agent-consent.ts`, `src/api/auth/challenge.ts`, tests | S3, S4, S8, S12 | change sign-in or onboarding behaviour |
+| T3 | MCP Worker: OAuthProvider (CIMD on, DCR limited), PRM, flag gate, tools, limits, audit | `apps/mamoru-mcp/*` | S1, S2, S5, S9, S10, S11, S13 | call any app route over HTTP; hold any secret that can sign |
+| T4 | Consent screen: mockup in the lab (`web/lab/agent-consent-dev.tsx`) for both product owners; the real `/connect` route only after their OK | `apps/mamoru-app/src/web/lab/*` | mockup agreed | ship a route or copy without that OK |
+| T5 | Home: `?withdraw=<amount>` opens the existing withdraw dialog with the amount filled in | `src/web/routes/home.tsx` | S9 (app side) | add any element or text |
+| T6 | Deploy: Worker, KV, custom domains, service binding, flag; beta first; deploy notes for the coordinator | `apps/mamoru-mcp/wrangler.jsonc`, `docs/process/` | S1 on beta with a test account | deploy prod outside the weekly train |
+
+Order: T1 and T2 (app, one PR each) → T3 (stacked on neither; uses a stub binding in tests) → T5 → T4 mockup in
+parallel → T6 after T1–T3 are on beta.
