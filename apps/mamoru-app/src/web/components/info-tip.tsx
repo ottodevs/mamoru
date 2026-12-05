@@ -27,10 +27,6 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
   const btnRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const leaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // A press inside the note (to scroll a capped one) takes focus off the button; that blur must not close it.
-  const inPanel = useRef(false)
-  // Escape hands focus back to the button; that focus must not open the note again.
-  const quietFocus = useRef(false)
 
   const cancelLeave = () => {
     if (leaveTimer.current) clearTimeout(leaveTimer.current)
@@ -39,7 +35,6 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
   const close = useCallback(() => {
     cancelLeave()
     openedBy.current = null
-    inPanel.current = false
     setOpen(false)
   }, [])
   const show = (by: 'hover' | 'focus' | 'click') => {
@@ -101,27 +96,20 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
 
   useEffect(() => {
     if (!open) return
+    // Focus elsewhere (a note opened by hover): Escape closes it too, but stays the page's; whatever else listens
+    // for it (an open card, a dialog) still gets it. With focus on the button, the button's own handler takes it.
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
-      // Only the note closes, never the dialog it sits in.
-      e.preventDefault()
-      e.stopPropagation()
-      const hoverOnly = openedBy.current === 'hover' && document.activeElement !== btnRef.current
+      if (e.key !== 'Escape' || document.activeElement === btnRef.current) return
       close()
-      // Focus goes back to the button only when it was there; a note opened by hover leaves focus where it is.
-      if (hoverOnly) return
-      quietFocus.current = true
-      btnRef.current?.focus()
-      quietFocus.current = false
     }
     const onDown = (e: PointerEvent) => {
       const t = e.target as Node
       if (!btnRef.current?.contains(t) && !panelRef.current?.contains(t)) close()
     }
-    document.addEventListener('keydown', onKey, true)
+    document.addEventListener('keydown', onKey)
     document.addEventListener('pointerdown', onDown)
     return () => {
-      document.removeEventListener('keydown', onKey, true)
+      document.removeEventListener('keydown', onKey)
       document.removeEventListener('pointerdown', onDown)
     }
   }, [open, close])
@@ -150,9 +138,16 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
         onPointerEnter={hoverIn}
         onPointerLeave={hoverOut}
         onFocus={(e) => {
-          if (!quietFocus.current && e.currentTarget.matches(':focus-visible')) show('focus')
+          if (e.currentTarget.matches(':focus-visible')) show('focus')
         }}
         onKeyDown={(e) => {
+          if (e.key === 'Escape' && open) {
+            // Only the note closes, never a dialog or card around it; focus stays on the button.
+            e.preventDefault()
+            e.stopPropagation()
+            close()
+            return
+          }
           // A note capped on a short or zoomed screen scrolls from the button: arrows and Page keys, focus stays put.
           const body = panelRef.current?.firstElementChild as HTMLElement | undefined
           if (!open || !body || body.scrollHeight <= body.clientHeight) return
@@ -161,9 +156,7 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
           e.preventDefault()
           body.scrollBy({ top: step })
         }}
-        onBlur={() => {
-          if (!inPanel.current) close()
-        }}
+        onBlur={close}
         onClick={() => {
           // Open by hover: the click keeps it. Open any other way (a tap, Enter after focus): it closes.
           if (open && openedBy.current !== 'hover') return close()
@@ -189,17 +182,8 @@ export function InfoTip({ label, tone, children, testid }: { label: string; tone
               aria-hidden="true"
               style={pos ? { left: pos.left, top: pos.top, ['--arrow' as string]: `${pos.arrow}px` } : { left: 0, top: 0, visibility: 'hidden' }}
               onPointerEnter={(e) => e.pointerType === 'mouse' && cancelLeave()}
-              onPointerDown={() => {
-                inPanel.current = true
-                // Released anywhere (also outside the note): the next blur closes again.
-                const release = () => {
-                  inPanel.current = false
-                  window.removeEventListener('pointerup', release, true)
-                  window.removeEventListener('pointercancel', release, true)
-                }
-                window.addEventListener('pointerup', release, true)
-                window.addEventListener('pointercancel', release, true)
-              }}
+              // A press inside the note (to scroll a capped one) keeps focus on the button, so its blur stays meaningful.
+              onMouseDown={(e) => e.preventDefault()}
               onPointerLeave={hoverOut}
             >
               <div className="infotip-body" style={pos?.maxHeight === undefined ? undefined : { maxHeight: pos.maxHeight }}>
