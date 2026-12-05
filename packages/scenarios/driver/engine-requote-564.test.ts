@@ -5,7 +5,7 @@ import { describe, expect, test } from 'bun:test'
 import type { Decision } from '@mamoru/decide'
 import { baseRegistry } from '@mamoru/registry'
 import { quoteMint, sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { ACTION_POLICY_REFUSED, Engine, PROVIDE_MINIMUMS_REFUSED, PROVIDE_REQUOTES, VALIDATION_REFUSAL_UNCLASSIFIED } from './engine.ts'
+import { ACTION_POLICY_REFUSED, Engine, isRiskReducing, PROVIDE_MINIMUMS_REFUSED, PROVIDE_REQUOTES, VALIDATION_REFUSAL_UNCLASSIFIED } from './engine.ts'
 import { MemoryJournal, type OpRecord } from './journal.ts'
 
 const pin = (opId: string, key: bigint, expiresAt: bigint, seq = 108n): OpRecord => ({ opId, nonceKey: key, nonce: (key << 64n) | seq, expiresAt, requotePending: true }) as OpRecord
@@ -56,7 +56,7 @@ function setup(spot: number | ((block: bigint) => number), slot0?: () => readonl
     journal,
     client,
     registry: baseRegistry,
-    cfg: { mode: 'live', policy: { actionPolicy: { address: V3 } } },
+    cfg: { mode: 'live', policy: { actionPolicy: { address: V3 }, savingsAsset: 'USDC' } },
     nonceKey: NONCE_KEY,
     released: [] as OpRecord[],
     requotes: new Map<string, number>(),
@@ -73,9 +73,9 @@ function setup(spot: number | ((block: bigint) => number), slot0?: () => readonl
     return journal.op(op.opId)
   }
   const released = () => (engine as unknown as { released: OpRecord[] }).released
-  const replacement = (nonce: bigint, now = 1_000n, key = NONCE_KEY) => {
+  const replacement = (nonce: bigint, now = 1_000n, key = NONCE_KEY, p: unknown = proposal) => {
     Object.assign(engine, { nonceKey: key })
-    return (engine as unknown as { replacementRefusal: (n: bigint, t: bigint) => string | null }).replacementRefusal(nonce, now)
+    return (engine as unknown as { replacementRefusal: (n: bigint, t: bigint, p: unknown) => string | null }).replacementRefusal(nonce, now, p)
   }
   return { journal, settled, review, released, replacement }
 }
@@ -241,5 +241,36 @@ describe('review of #556 round 2: every pin binds, every settlement is kept', ()
     expect(settled).toEqual([op.opId])
     expect(released()).toEqual([])
     expect(journal.transitions.find((t) => t.code === 'BUNDLER_REJECTED')?.detail).toStartWith(`${VALIDATION_REFUSAL_UNCLASSIFIED} refused by ${V3}; spot not read`)
+  })
+})
+
+describe('review of #556 round 3: an exit is never held behind a pin on another key', () => {
+  const reduce = { kind: 'reduce', grant: 'manage-any', pool: 'pool:USDC/cbBTC/500', tokenId: 6792366n, liquidity: 10n }
+  const rerange = { kind: 'rerange', grant: 'manage-any', pool: 'pool:USDC/cbBTC/500', tokenId: 6792366n, liquidity: 10n }
+  const sell = { kind: 'enter_swap', grant: 'convert-any', pool: 'pool:USDC/cbBTC/500', tokenIn: 'cbBTC', tokenOut: 'USDC', fee: 500, amountIn: 1n }
+  const buy = { ...sell, grant: 'enter-swap', tokenIn: 'USDC', tokenOut: 'cbBTC' }
+  const mint = { kind: 'enter_mint', grant: 'manage-any', pool: 'pool:USDC/cbBTC/500', tickLower: -61320, tickUpper: -59310, amount0Desired: 1n, amount1Desired: 1n }
+
+  test('which kinds take risk off', () => {
+    for (const p of [reduce, rerange, sell]) expect(isRiskReducing(p as never, 'USDC')).toBe(true)
+    for (const p of [buy, mint, proposal, { kind: 'harvest' }, { kind: 'vault_deposit' }, { kind: 'vault_redeem' }, { kind: 'bridge_out' }]) expect(isRiskReducing(p as never, 'USDC')).toBe(false)
+  })
+
+  test('a live pin on another key: an exit is signed and the pin stays; a provide is still refused', () => {
+    const { released, replacement } = setup(-60982)
+    released().push(pin('op-a', NONCE_KEY + 1n, 5_000n))
+    for (const exit of [reduce, rerange, sell]) {
+      expect(replacement(NONCE, 1_000n, NONCE_KEY, exit)).toBeNull()
+      expect(released()[0]!.requotePending).toBe(true)
+    }
+    for (const provide of [proposal, mint, buy]) expect(replacement(NONCE, 1_000n, NONCE_KEY, provide)).toContain('op-a was freed for a re-quote on nonce key')
+    expect(released()[0]!.requotePending).toBe(true)
+  })
+
+  test("an exit still gets the nonce-key guard and a moved nonce's refusal", () => {
+    const { released, replacement } = setup(-60982)
+    expect(replacement(108n, 1_000n, NONCE_KEY, reduce)).toContain("is not on this engine's key")
+    released().push(pin('op-a', NONCE_KEY, 5_000n))
+    expect(replacement(NONCE + 1n, 1_000n, NONCE_KEY, reduce)).toContain('the account is at')
   })
 })
