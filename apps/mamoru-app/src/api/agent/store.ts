@@ -13,8 +13,8 @@ export const GRANT_TTL_SECONDS = 90 * 24 * 60 * 60
 export const CALL_LOG_DAYS = 90
 /** R9: the home Safe's owners are read on-chain again when the last read is older than this. */
 export const OWNER_CHECK_SECONDS = 10 * 60
-/** R9: with no successful on-chain read for this long, the grant answers nothing (fail closed, not revoked). */
-export const OWNER_READ_MAX_AGE_SECONDS = 60 * 60
+/** R9: after a failed on-chain read, the next attempt waits this long (the grant answers nothing meanwhile). */
+export const OWNER_RETRY_SECONDS = 60
 
 /** The owners of a Safe as read on-chain, or null when no provider answered. */
 export type OwnerReader = (chainId: number, safe: string) => Promise<readonly string[] | null>
@@ -117,6 +117,24 @@ export async function ownersHash(db: Db, accountKey: string): Promise<string | n
   return hex(await sha256(text))
 }
 
+/**
+ * The home Safe's owner set D1 expects (R9): the recorded set after a proven backup, else the set the account was created
+ * with. Null when D1 does not know it (a backup proven but its set not yet recorded): consent then refuses.
+ */
+export async function expectedOwners(db: Db, accountKey: string): Promise<string | null> {
+  const acc = await db.prepare('SELECT owners_json FROM accounts WHERE account_key = ?').bind(accountKey).first<{ owners_json: string }>()
+  if (!acc) return null
+  const set = await db.prepare('SELECT owners_json FROM account_owner_sets WHERE account_key = ?').bind(accountKey).first<{ owners_json: string | null }>()
+  const json = set ? set.owners_json : acc.owners_json
+  if (!json) return null
+  try {
+    const owners = JSON.parse(json) as unknown
+    return Array.isArray(owners) && owners.length && owners.every((o) => typeof o === 'string') ? ownersKey(owners as string[]) : null
+  } catch {
+    return null
+  }
+}
+
 /** The owner approved the request with their passkey (agent/routes.ts checked the assertion). One approval per request. */
 export async function approveConsent(db: Db, idHash: string, userId: string, accountKey: string, now: Date): Promise<boolean> {
   // RETURNING, not a change count: D1 and the test stand-in agree on it.
@@ -131,9 +149,10 @@ export async function approveConsent(db: Db, idHash: string, userId: string, acc
  * Spends an approved consent once, for the MCP that holds its id and request hash, and creates its grant (R5, T3).
  * Anything else (unknown, expired, not approved, spent, other hash) gives null and spends nothing.
  */
-export async function spendConsent(db: Db, id: string, requestHash: string, now: Date, readOwners?: OwnerReader): Promise<SpentConsent | null> {
+export async function spendConsent(db: Db, id: string, requestHash: string, now: Date, env: AgentEnv, readOwners: OwnerReader): Promise<SpentConsent | null> {
   const row = await openConsentRow(db, id, now)
-  if (!row || row.approved_at === null || !row.approved_user_id || !row.approved_account_key) return null
+  // The environment is checked before anything is spent: a beta MCP never consumes a prod consent (shared D1).
+  if (!row || row.env !== env || row.approved_at === null || !row.approved_user_id || !row.approved_account_key) return null
   if (typeof requestHash !== 'string' || !/^[0-9a-f]{64}$/.test(requestHash) || requestHash !== row.request_hash) return null
   const scopes = parseScopes(row.scopes.split(' '))
   if (!scopes) return null
@@ -141,21 +160,28 @@ export async function spendConsent(db: Db, id: string, requestHash: string, now:
   if (!owners) return null
   const home = await db.prepare('SELECT chain_id, address FROM accounts WHERE account_key = ?').bind(row.approved_account_key).first<{ chain_id: number; address: string }>()
   if (!home) return null
-  // R9: the on-chain baseline is read now, at consent. No answer: no grant (fail closed; the consent stays approved and
-  // unspent, so the MCP can retry within its ten minutes). Never adopted later from a first read.
-  const onchain = readOwners ? await readOwners(home.chain_id, home.address).catch(() => null) : null
-  if (readOwners && !onchain) return null
+  // R9: the on-chain baseline is read now and must equal the set D1 expects. No answer, an unknown expected set or a
+  // difference (a recovery done on-chain that D1 has not seen yet): no grant. The consent stays approved and unspent, so
+  // the MCP can retry within its ten minutes. A baseline is never adopted later from a first read.
+  const expected = await expectedOwners(db, row.approved_account_key)
+  const onchain = await readOwners(home.chain_id, home.address).catch(() => null)
+  if (!expected || !onchain || ownersKey(onchain) !== expected) {
+    console.log(`agent consent not spent: owners ${!expected ? 'unknown in D1' : !onchain ? 'unread' : 'differ on-chain'} for ${row.approved_account_key}`)
+    return null
+  }
   const grantId = crypto.randomUUID()
   const t = unix(now)
-  const claimed = await db
-    .prepare('UPDATE agent_consents SET spent_at = ?, grant_id = ? WHERE id_hash = ? AND spent_at IS NULL RETURNING id_hash')
-    .bind(t, grantId, row.id_hash)
-    .first<{ id_hash: string }>()
-  if (!claimed) return null
-  await db
-    .prepare('INSERT INTO agent_grants (grant_id, user_id, account_key, client_id, client_name, scopes, env, owners_hash, owners_onchain, owners_checked_at, owners_read_ok_at, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-    .bind(grantId, row.approved_user_id, row.approved_account_key, row.client_id, row.client_name, scopes.join(' '), row.env, owners, onchain ? ownersKey(onchain) : null, onchain ? t : null, onchain ? t : null, t, t + GRANT_TTL_SECONDS)
-    .run()
+  // One transaction: the claim, and the grant only if this call's claim took (the INSERT selects the row it just marked).
+  await db.batch([
+    db.prepare('UPDATE agent_consents SET spent_at = ?, grant_id = ? WHERE id_hash = ? AND spent_at IS NULL').bind(t, grantId, row.id_hash),
+    db
+      .prepare(
+        'INSERT INTO agent_grants (grant_id, user_id, account_key, client_id, client_name, scopes, env, owners_hash, owners_onchain, owners_checked_at, owners_read_ok_at, created_at, expires_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM agent_consents WHERE id_hash = ? AND grant_id = ?',
+      )
+      .bind(grantId, row.approved_user_id, row.approved_account_key, row.client_id, row.client_name, scopes.join(' '), row.env, owners, expected, t, t, t, t + GRANT_TTL_SECONDS, row.id_hash, grantId),
+  ])
+  const made = await db.prepare('SELECT grant_id FROM agent_grants WHERE grant_id = ?').bind(grantId).first<{ grant_id: string }>()
+  if (!made) return null
   await recordCalls(db, [{ grantId, tool: 'consent', outcome: 'ok', latencyMs: 0, at: now.toISOString() }], 'consent')
   return { grantId, userId: row.approved_user_id, accountKey: row.approved_account_key, env: row.env, scopes }
 }
@@ -178,6 +204,11 @@ export type GrantRow = {
   revoked_reason: string | null
 }
 
+/** revokeGrant limited to grants of one environment (the MCP's RPC: a beta MCP never revokes a prod grant). */
+export async function revokeGrantIn(db: Db, grantId: string, env: AgentEnv, reason: string, now: Date): Promise<void> {
+  await db.prepare('UPDATE agent_grants SET revoked_at = ?, revoked_reason = ? WHERE grant_id = ? AND env = ? AND revoked_at IS NULL').bind(unix(now), reason.slice(0, 64), grantId, env).run()
+}
+
 export async function revokeGrant(db: Db, grantId: string, reason: string, now: Date): Promise<void> {
   await db.prepare('UPDATE agent_grants SET revoked_at = ?, revoked_reason = ? WHERE grant_id = ? AND revoked_at IS NULL').bind(unix(now), reason.slice(0, 64), grantId).run()
 }
@@ -186,7 +217,7 @@ export async function revokeGrant(db: Db, grantId: string, reason: string, now: 
  * The grant when it is still good for `env`: not revoked, not expired, the user still owns the account, and the owner
  * set unchanged. A change of owners revokes it here, so the next check fails fast too.
  */
-export async function liveGrant(db: Db, grantId: string, env: AgentEnv, now: Date, readOwners?: OwnerReader): Promise<GrantRow | null> {
+export async function liveGrant(db: Db, grantId: string, env: AgentEnv, now: Date, readOwners: OwnerReader): Promise<GrantRow | null> {
   if (typeof grantId !== 'string' || !/^[0-9a-f-]{36}$/.test(grantId)) return null
   const g = await db.prepare('SELECT * FROM agent_grants WHERE grant_id = ?').bind(grantId).first<GrantRow>()
   if (!g || g.revoked_at !== null || g.env !== env) return null
@@ -203,42 +234,47 @@ export async function liveGrant(db: Db, grantId: string, env: AgentEnv, now: Dat
     await revokeGrant(db, g.grant_id, 'owners changed', now)
     return null
   }
-  return readOwners ? onchainOwnersStillSame(db, g, now, readOwners) : g
+  return onchainOwnersStillSame(db, g, now, readOwners)
 }
 
 /**
- * R9, T9: the D1 records can lag the chain (a recovery completed before its new owner signs in). Every
- * OWNER_CHECK_SECONDS the home Safe's owners are read on-chain and compared with the set read at consent: any change
- * revokes. A failed read is retried at the next check; with no successful read for OWNER_READ_MAX_AGE_SECONDS the grant
- * answers nothing until one succeeds (fail closed, never revoked for an outage).
+ * R9, T9: the D1 records can lag the chain (a recovery completed before its new owner signs in). Before answering, when
+ * the last successful on-chain read is OWNER_CHECK_SECONDS old or more, the home Safe's owners are read again and
+ * compared with the baseline verified at consent: a change revokes; a failed read answers nothing (not revoked) and is
+ * retried after OWNER_RETRY_SECONDS. So an on-chain owner change stops reads within OWNER_CHECK_SECONDS, outage or not.
  */
 async function onchainOwnersStillSame(db: Db, g: GrantRow, now: Date, readOwners: OwnerReader): Promise<GrantRow | null> {
   const t = unix(now)
-  // A grant without an on-chain baseline is never completed by a later read (that read could follow an owner change).
-  if (g.owners_onchain === null) return null
-  const lastOk = g.owners_read_ok_at ?? g.created_at
-  if (g.owners_checked_at !== null && t - g.owners_checked_at < OWNER_CHECK_SECONDS) return t - lastOk > OWNER_READ_MAX_AGE_SECONDS ? null : g
+  // A grant without a verified baseline is never completed by a later read (that read could follow an owner change).
+  if (g.owners_onchain === null || g.owners_read_ok_at === null) return null
+  if (t - g.owners_read_ok_at < OWNER_CHECK_SECONDS) return g
+  const failedRecently = g.owners_checked_at !== null && g.owners_checked_at > g.owners_read_ok_at && t - g.owners_checked_at < OWNER_RETRY_SECONDS
+  if (failedRecently) return null
   const home = await db.prepare('SELECT chain_id, address FROM accounts WHERE account_key = ?').bind(g.account_key).first<{ chain_id: number; address: string }>()
   const owners = home ? await readOwners(home.chain_id, home.address).catch(() => null) : null
   if (!owners) {
     await db.prepare('UPDATE agent_grants SET owners_checked_at = ? WHERE grant_id = ?').bind(t, g.grant_id).run()
-    return t - lastOk > OWNER_READ_MAX_AGE_SECONDS ? null : g
+    return null
   }
   const key = ownersKey(owners)
   if (g.owners_onchain !== key) {
     await revokeGrant(db, g.grant_id, 'owners changed onchain', now)
     return null
   }
-  await db.prepare('UPDATE agent_grants SET owners_onchain = ?, owners_checked_at = ?, owners_read_ok_at = ? WHERE grant_id = ?').bind(key, t, t, g.grant_id).run()
-  return { ...g, owners_onchain: key, owners_checked_at: t, owners_read_ok_at: t }
+  await db.prepare('UPDATE agent_grants SET owners_checked_at = ?, owners_read_ok_at = ? WHERE grant_id = ?').bind(t, t, g.grant_id).run()
+  return { ...g, owners_checked_at: t, owners_read_ok_at: t }
 }
 
 /**
  * R8: a refresh token the MCP is about to exchange, spent once. Atomic in D1 (the primary key), so two concurrent uses
  * of one token cannot both pass. A second use revokes the whole grant and answers 'reused'.
  */
-export async function spendRefresh(db: Db, grantId: string, tokenHash: string, now: Date): Promise<'fresh' | 'reused'> {
+export async function spendRefresh(db: Db, grantId: string, tokenHash: string, now: Date, env: AgentEnv): Promise<'fresh' | 'reused'> {
   if (!/^[0-9a-f]{64}$/.test(tokenHash) || !/^[0-9a-f-]{36}$/.test(grantId)) return 'reused'
+  // Only a live grant of this environment can be refreshed; anything else answers 'reused' (refuse) and writes nothing.
+  const g = await db.prepare('SELECT env, revoked_at, expires_at FROM agent_grants WHERE grant_id = ?').bind(grantId).first<{ env: string; revoked_at: number | null; expires_at: number }>()
+  if (!g || g.env !== env || g.revoked_at !== null || unix(now) > g.expires_at) return 'reused'
+  if (Math.random() < 0.01) await db.prepare('DELETE FROM agent_refresh_spent WHERE spent_at < ?').bind(unix(now) - GRANT_TTL_SECONDS - 86400).run()
   const fresh = await db
     .prepare('INSERT INTO agent_refresh_spent (token_hash, grant_id, spent_at) VALUES (?, ?, ?) ON CONFLICT(token_hash) DO NOTHING RETURNING token_hash')
     .bind(tokenHash, grantId, unix(now))
@@ -252,8 +288,15 @@ const OUTCOMES = new Set(['ok', 'refused', 'limited', 'error', 'consent', 'revok
 const TOOL = /^[a-z_]{1,40}$/
 
 /** R16, R17: writes call rows (at most 50 per call), dropping malformed ones; trims rows older than CALL_LOG_DAYS now and then. */
-export async function recordCalls(db: Db, calls: readonly AgentCall[], forceOutcome?: 'consent'): Promise<number> {
-  const rows = calls.slice(0, 50).filter((c) => /^[0-9a-f-]{36}$/.test(c.grantId) && TOOL.test(c.tool) && OUTCOMES.has(forceOutcome ?? c.outcome) && Number.isFinite(Date.parse(c.at)))
+export async function recordCalls(db: Db, calls: readonly AgentCall[], forceOutcome?: 'consent', env?: AgentEnv): Promise<number> {
+  let rows = calls.slice(0, 50).filter((c) => /^[0-9a-f-]{36}$/.test(c.grantId) && TOOL.test(c.tool) && OUTCOMES.has(forceOutcome ?? c.outcome) && Number.isFinite(Date.parse(c.at)))
+  if (env && rows.length) {
+    // The MCP's rows: only for grants of its own environment (shared D1).
+    const ids = [...new Set(rows.map((c) => c.grantId))]
+    const ok = new Set<string>()
+    for (const id of ids) if (await db.prepare('SELECT 1 AS x FROM agent_grants WHERE grant_id = ? AND env = ?').bind(id, env).first()) ok.add(id)
+    rows = rows.filter((c) => ok.has(c.grantId))
+  }
   if (!rows.length) return 0
   await db.batch(
     rows.map((c) =>

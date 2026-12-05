@@ -1,6 +1,6 @@
 import { isAgentRead, AGENT_READ_QUERY, type AgentCall, type AgentEnv, type AgentPrincipal, type AgentRead, type AgentReadResult, type AgentReadsRpc, type AgentRevokeReason, type OpenConsentInput, type OpenedConsent, type SpentConsent } from '@mamoru/agent-contract'
 import type { Env } from '../env.ts'
-import { APP_ORIGIN, ConsentInputError, liveGrant, openConsent, recordCalls, revokeGrant, spendConsent, spendRefresh, type OwnerReader } from './store.ts'
+import { APP_ORIGIN, ConsentInputError, liveGrant, openConsent, recordCalls, revokeGrantIn, spendConsent, spendRefresh, type OwnerReader } from './store.ts'
 import { readSafeOwners } from '../accounts/owner-set.ts'
 import { fundingRpcUrls } from '../accounts/chain-funding.ts'
 import type { ChainFetch } from '../accounts/other-chains.ts'
@@ -17,12 +17,15 @@ import { AGENT_VIEW } from './view.ts'
 // read() trusts nothing in the principal but the grant id: user, account and scopes come from the grant row in D1, which
 // must still be live (not revoked or expired, same owners) and match what the MCP sent. A mismatch is refused (S6).
 
-export type AppFetch = (request: Request, env: Env & { [AGENT_VIEW]?: AgentPrincipal }) => Promise<Response> | Response
+/** The app's own fetch. `ctx` is the entrypoint's ExecutionContext, so routes that call waitUntil work on agent reads too. */
+export type AppFetch = (request: Request, env: Env & { [AGENT_VIEW]?: AgentPrincipal }, ctx: AppCtx) => Promise<Response> | Response
+export type AppCtx = { waitUntil(p: Promise<unknown>): void; passThroughOnException(): void }
 
 export class AgentReadsCore implements AgentReadsRpc {
   constructor(
     private readonly env: Env,
     private readonly appFetch: AppFetch,
+    private readonly ctx: AppCtx,
     private readonly now: () => Date = () => new Date(),
     chainFetch: ChainFetch = (input, init) => fetch(input, init),
     ownerReader?: OwnerReader,
@@ -59,9 +62,9 @@ export class AgentReadsCore implements AgentReadsRpc {
   }
 
   async spendConsent(id: string, requestHash: string): Promise<SpentConsent | null> {
-    if (!this.ownEnv()) return null
-    const spent = await spendConsent(this.env.DB, id, requestHash, this.now(), this.readOwners)
-    return spent && this.sameEnv(spent.env) ? spent : null
+    const env = this.ownEnv()
+    if (!env) return null
+    return spendConsent(this.env.DB, id, requestHash, this.now(), env, this.readOwners)
   }
 
   async grantAlive(grantId: string, env: AgentEnv): Promise<boolean> {
@@ -85,7 +88,7 @@ export class AgentReadsCore implements AgentReadsRpc {
       const v = query?.[name]
       if (typeof v === 'string' && v.length <= 32) url.searchParams.set(name, v)
     }
-    const res = await this.appFetch(new Request(url.toString(), { method: 'GET' }), { ...this.env, [AGENT_VIEW]: view })
+    const res = await this.appFetch(new Request(url.toString(), { method: 'GET' }), { ...this.env, [AGENT_VIEW]: view }, this.ctx)
     let body: unknown = null
     try {
       body = await res.json()
@@ -96,21 +99,24 @@ export class AgentReadsCore implements AgentReadsRpc {
   }
 
   async spendRefresh(grantId: string, refreshTokenHash: string): Promise<'fresh' | 'reused'> {
-    if (!this.ownEnv()) return 'reused'
-    const r = await spendRefresh(this.env.DB, grantId, refreshTokenHash, this.now())
-    if (r === 'reused') await recordCalls(this.env.DB, [{ grantId, tool: 'refresh', outcome: 'revoked', latencyMs: 0, at: this.now().toISOString() }])
+    const env = this.ownEnv()
+    if (!env) return 'reused'
+    const r = await spendRefresh(this.env.DB, grantId, refreshTokenHash, this.now(), env)
+    if (r === 'reused') await recordCalls(this.env.DB, [{ grantId, tool: 'refresh', outcome: 'revoked', latencyMs: 0, at: this.now().toISOString() }], undefined, env)
     return r
   }
 
   async revokeGrant(grantId: string, reason: AgentRevokeReason): Promise<void> {
-    if (!this.ownEnv() || typeof grantId !== 'string' || !/^[0-9a-f-]{36}$/.test(grantId)) return
+    const env = this.ownEnv()
+    if (!env || typeof grantId !== 'string' || !/^[0-9a-f-]{36}$/.test(grantId)) return
     if (reason !== 'refresh reuse' && reason !== 'client request') return
-    await revokeGrant(this.env.DB, grantId, reason, this.now())
-    await recordCalls(this.env.DB, [{ grantId, tool: 'revoke', outcome: 'revoked', latencyMs: 0, at: this.now().toISOString() }])
+    await revokeGrantIn(this.env.DB, grantId, env, reason, this.now())
+    await recordCalls(this.env.DB, [{ grantId, tool: 'revoke', outcome: 'revoked', latencyMs: 0, at: this.now().toISOString() }], undefined, env)
   }
 
   async record(calls: AgentCall[]): Promise<void> {
-    if (!this.ownEnv() || !Array.isArray(calls)) return
-    await recordCalls(this.env.DB, calls)
+    const env = this.ownEnv()
+    if (!env || !Array.isArray(calls)) return
+    await recordCalls(this.env.DB, calls, undefined, env)
   }
 }
