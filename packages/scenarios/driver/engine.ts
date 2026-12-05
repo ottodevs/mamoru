@@ -844,6 +844,11 @@ export const VAULT_PREVIEW_TOLERANCE_BPS = 1n
  */
 export const PROVIDE_MINIMUMS_REFUSED = 'PROVIDE_MINIMUMS_REFUSED'
 export const ACTION_POLICY_REFUSED = 'ACTION_POLICY_REFUSED'
+/**
+ * Review of #556 (P1): a PolicyViolation by the account's MamoruActionPolicy on a mint or increase that could not be
+ * classified (a spot read failed). Neither re-quoted nor a spending limit: settled as before, tried again later.
+ */
+export const VALIDATION_REFUSAL_UNCLASSIFIED = 'VALIDATION_REFUSAL_UNCLASSIFIED'
 /** otto/mamoru#564: a mint or increase refused for its minimums is quoted again by a new op at most this many times in a row. */
 export const PROVIDE_REQUOTES = 2
 /** otto/mamoru#564: blocks back from the latest whose spot is checked against a refused op's minimums (the bundler validates over ~4). */
@@ -1448,6 +1453,8 @@ export class Engine {
       chainNonce: await this.entryPointNonce(now.number),
     })
     if (blocker) return void j.move(op.opId, 'discarded', blocker)
+    const replaced = this.replacementRefusal(nonce, now.timestamp)
+    if (replaced) return void j.move(op.opId, 'discarded', 'OP_NONCE_MOVED', {}, replaced)
     const hash = userOpHash(userOp, this.cfg.chainId, this.registry)
     // otto/mamoru#215: a bridge-out is in the operator's bridge journal (on disk, counted in flight) before it is signed;
     // without the journal it is never signed.
@@ -1514,8 +1521,9 @@ export class Engine {
   private async bundlerRejected(op: OpRecord, proposal: Proposal, prepared: Prepared, message: string): Promise<void> {
     const refusal = await this.validationRefusal(proposal, prepared, message)
     this.journal.move(op.opId, 'pending_reconciliation', 'BUNDLER_REJECTED', {}, refusal ? `${refusal.tag} ${refusal.detail}: ${message}` : message)
-    // otto/mamoru#564: minimums the price moved past at validation are quoted again by a new op, never re-sent.
-    if (refusal?.tag === PROVIDE_MINIMUMS_REFUSED && this.cfg.mode === 'live' && this.requoteRefused(this.journal.op(op.opId))) return
+    // otto/mamoru#564: minimums the price moved past at validation are quoted again by a new op, never re-sent. Review
+    // of #556 (P1): only when the latest block still refuses them (`confirmed`), not on a dip that may already be over.
+    if (refusal?.tag === PROVIDE_MINIMUMS_REFUSED && refusal.confirmed && this.cfg.mode === 'live' && this.requoteRefused(this.journal.op(op.opId))) return
     // Live (otto/mamoru#140): a rejection is not a cancellation. The signed bytes may still land while the nonce is
     // unused; the op is settled from the chain (nonce, expiry, permission) now and at every later review.
     if (this.cfg.mode === 'live') await this.settlePending(this.journal.op(op.opId))
@@ -1526,48 +1534,72 @@ export class Engine {
    * account's own MamoruActionPolicy (`entryPointReason` in the operator's bundler). For a mint or increase, a refusal
    * is a minimum refusal (PROVIDE_MINIMUMS_REFUSED) when what the position takes at the spot of one of the last
    * PROVIDE_REFUSAL_BLOCKS blocks (the bundler's validation window) is under the op's minimums: `_checkProvide`'s own
-   * arithmetic (`providedAt`). Any other refusal by that policy is ACTION_POLICY_REFUSED. Null otherwise, and when the
-   * spot cannot be read: the op is then settled as before.
+   * arithmetic (`providedAt`); `confirmed` when the latest of them still is. Any other refusal by that policy is
+   * ACTION_POLICY_REFUSED. Review of #556 (P1): a spot that cannot be read leaves it VALIDATION_REFUSAL_UNCLASSIFIED,
+   * never untagged (an untagged PolicyViolation is a spending limit to the spend hold). Null when the reason names no
+   * PolicyViolation by that policy: the op is then journaled and settled as before.
    */
-  private async validationRefusal(p: Proposal, prepared: Prepared, message: string): Promise<{ tag: typeof PROVIDE_MINIMUMS_REFUSED | typeof ACTION_POLICY_REFUSED; detail: string } | null> {
+  private async validationRefusal(p: Proposal, prepared: Prepared, message: string): Promise<{ tag: typeof PROVIDE_MINIMUMS_REFUSED | typeof ACTION_POLICY_REFUSED | typeof VALIDATION_REFUSAL_UNCLASSIFIED; detail: string; confirmed?: boolean } | null> {
     const policy = this.cfg.policy.actionPolicy?.address
     const named = /PolicyViolation\(0x[0-9a-fA-F]{64}, (0x[0-9a-fA-F]{40})\)/.exec(message)?.[1]
     if (!policy || !named || !isAddressEqual(named as Address, policy)) return null
     const other = { tag: ACTION_POLICY_REFUSED, detail: `refused by ${policy}` } as const
     if ((p.kind !== 'enter_mint' && p.kind !== 'increase_liquidity') || !prepared.provide) return other
     const mins = prepared.provide
+    let blocks: bigint[]
+    let slots: (readonly [bigint, number, ...unknown[]])[]
     try {
       const latest = await this.client.getBlockNumber()
       const pool = entry(p.pool, this.registry).address
-      const blocks = Array.from({ length: PROVIDE_REFUSAL_BLOCKS }, (_, i) => latest - BigInt(i)).filter((b) => b >= 0n)
-      const slots = await Promise.all(blocks.map((blockNumber) => this.client.readContract({ address: pool, abi: uniswapV3PoolAbi, functionName: 'slot0', blockNumber })))
-      for (const [i, [sqrtPriceX96, tick]] of slots.entries()) {
-        const took = providedAt(sqrtPriceX96, p.tickLower, p.tickUpper, p.amount0Desired, p.amount1Desired)
-        if (took.amount0 < mins.amount0Min || took.amount1 < mins.amount1Min) {
-          return { tag: PROVIDE_MINIMUMS_REFUSED, detail: `block ${blocks[i]} tick ${tick}: takes ${took.amount0}/${took.amount1}, minimums ${mins.amount0Min}/${mins.amount1Min}` }
-        }
-      }
-    } catch {
-      return null
+      blocks = Array.from({ length: PROVIDE_REFUSAL_BLOCKS }, (_, i) => latest - BigInt(i)).filter((b) => b >= 0n)
+      slots = await Promise.all(blocks.map((blockNumber) => this.client.readContract({ address: pool, abi: uniswapV3PoolAbi, functionName: 'slot0', blockNumber })))
+    } catch (e) {
+      return { tag: VALIDATION_REFUSAL_UNCLASSIFIED, detail: `refused by ${policy}; spot not read: ${thrownSummary(e)}` }
     }
-    return other
+    const under = slots.map(([sqrtPriceX96]) => {
+      const took = providedAt(sqrtPriceX96, p.tickLower, p.tickUpper, p.amount0Desired, p.amount1Desired)
+      return { took, under: took.amount0 < mins.amount0Min || took.amount1 < mins.amount1Min }
+    })
+    const i = under.findIndex((u) => u.under)
+    if (i < 0) return other
+    const { took } = under[i]!
+    return { tag: PROVIDE_MINIMUMS_REFUSED, confirmed: under[0]!.under, detail: `block ${blocks[i]} tick ${slots[i]![1]}: takes ${took.amount0}/${took.amount1}, minimums ${mins.amount0Min}/${mins.amount1Min}${under[0]!.under ? '' : '; the latest block takes them again'}` }
   }
 
   /**
    * otto/mamoru#564: a mint or increase refused at validation for its minimums is freed now (RECON_UNINCLUDABLE, watched
-   * in `released` like any freed op) so the next review decides and quotes it again at its own block and signs a new op
-   * on the same nonce: at most one of the two can ever land. At most PROVIDE_REQUOTES in a row for one kind and pool;
-   * past that the op is settled as before (it holds the slot until its expiry, then backs off). The count restarts when
-   * one lands or after that backoff. False when it is not freed here.
+   * in `released` like any freed op) so the next review decides and quotes it again at its own block and signs a new op.
+   * Review of #556 (P1): the freed op stays pinned (`requotePending`) until the next op is about to be signed, which
+   * must use exactly its nonce key and nonce (`replacementRefusal`), so at most one of the two can ever land. At most
+   * PROVIDE_REQUOTES in a row for one kind and pool; past that the op is settled as before (it holds the slot until its
+   * expiry, then backs off). The count restarts when one lands or after that backoff. False when it is not freed here.
    */
   private requoteRefused(op: OpRecord): boolean {
     const key = proposalKey(op.intent)
     const n = this.requotes.get(key) ?? 0
-    if (n >= PROVIDE_REQUOTES) return false
+    if (n >= PROVIDE_REQUOTES || op.nonce === undefined || op.nonceKey === undefined) return false
     this.requotes.set(key, n + 1)
-    this.journal.move(op.opId, 'failed', 'RECON_UNINCLUDABLE', {}, `minimums refused at validation; quoted again by a new op (${n + 1} of ${PROVIDE_REQUOTES})`)
-    this.released.push(op)
+    this.journal.move(op.opId, 'failed', 'RECON_UNINCLUDABLE', { requotePending: true }, `minimums refused at validation; quoted again by a new op on nonce ${op.nonce} (${n + 1} of ${PROVIDE_REQUOTES})`)
+    this.released.push(this.journal.op(op.opId))
     return true
+  }
+
+  /**
+   * Review of #556 (P1): before any op is signed, the op freed for a re-quote (`requotePending`, also when carried from
+   * an earlier engine) must be replaced on its own nonce. Null: sign (the pin is settled). Otherwise why the op about to
+   * be signed is dropped: another nonce key (the pin stays while the freed op can still execute), or the nonce moved
+   * (the freed op, or anything else, took it: the pin is settled and the next review decides from the chain). Past the
+   * freed op's expiry its calls revert wherever it lands, so the pin is settled without a check. The nonce about to be
+   * signed equals the chain's at the latest block (`signBlocker`), so the same nonce also means the freed op has not landed.
+   */
+  private replacementRefusal(nonce: bigint, nowTimestamp: bigint): string | null {
+    const pinned = this.released.find((o) => o.requotePending)
+    if (!pinned) return null
+    const expired = pinned.expiresAt !== undefined && pinned.expiresAt !== null && nowTimestamp > pinned.expiresAt
+    if (!expired && pinned.nonceKey !== this.nonceKey) return `${pinned.opId} was freed for a re-quote on nonce key ${pinned.nonceKey}; this op is on ${this.nonceKey}`
+    pinned.requotePending = false
+    if (!expired && pinned.nonce !== nonce) return `${pinned.opId} was freed for a re-quote on nonce ${pinned.nonce}; the account is at ${nonce}`
+    return null
   }
 
   /** otto/mamoru#564: minimum refusals re-quoted in a row, by kind and pool (`requoteRefused`). */

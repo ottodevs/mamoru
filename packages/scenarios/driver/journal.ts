@@ -48,6 +48,11 @@ export type OpRecord = {
   included?: Inclusion
   /** otto/mamoru#140: the op was settled `failed` (RECON_UNINCLUDABLE) and its signed bytes were included later; `included` says where. */
   lateIncluded?: boolean
+  /**
+   * otto/mamoru#564 (review of #556): freed for a re-quote while its signed bytes could still execute; the next op
+   * signed must use its nonce key and nonce (Engine.replacementRefusal), then this is false.
+   */
+  requotePending?: boolean
   /** A late landing's effects were applied (watchReleased): a retry only stores it. */
   lateApplied?: boolean
   /** Its session use is in the ledger: counted once, whatever is retried after. */

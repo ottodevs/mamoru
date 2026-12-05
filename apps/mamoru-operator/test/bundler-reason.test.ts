@@ -84,6 +84,9 @@ describe('spendDenialOf after the decode (otto/mamoru#564)', () => {
   test("any other refusal by the account's MamoruActionPolicy is not one either, as before the decode", () => {
     expect(spendDenialOf(`ACTION_POLICY_REFUSED refused by ${V3}: ${reason}`)).toBeNull()
   })
+  test('review of #556: a refusal the engine could not classify (a spot read failed) is not one either', () => {
+    expect(spendDenialOf(`VALIDATION_REFUSAL_UNCLASSIFIED refused by ${V3}; spot not read: 429: ${reason}`)).toBeNull()
+  })
   test('an untagged PolicyViolation (a V3 session UniActionPolicy cap) still is', () => {
     expect(spendDenialOf(reason)).toBe('PolicyViolation')
   })
