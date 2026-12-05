@@ -153,7 +153,7 @@ MCP client ──HTTPS──> mamoru-mcp Worker (mcp.mamoru.lol)
 | T6 | Forged internal principal | RPC entrypoint has no HTTP route; principal passed in per-call env, not a header; S7 sends the header from outside and is refused. |
 | T7 | SSRF through CIMD fetch | Library fetch with `global_fetch_strictly_public`; HTTPS only; size and time caps; cached. |
 | T8 | Abuse and cost | R15 limits; reads from D1 and caches (R12); DCR rate-limited per IP; registrations expire after 30 days unused. |
-| T9 | Owner change (recovery, backup owner) leaves an old grant alive | D1 owner records on every check and the home Safe's on-chain owners every 10 min; any change revokes; no successful on-chain read for 60 min answers nothing (R9). Limit: sleeves on other chains are not read separately; an owner change there alone is caught only through D1. |
+| T9 | Owner change (recovery, backup owner) leaves an old grant alive | D1 owner records on every check; at consent the on-chain owners must equal D1's; before answering, the home Safe's on-chain owners are re-read whenever the last successful read is 10 min old or more, a change revokes and a failed read answers nothing (R9). Bound: 10 min plus the MCP's 60 s cache. Limit: sleeves on other chains are not read separately; an owner change there alone is caught only through D1. |
 | T10 | Beta grant used on prod | R10: env written into the grant and checked by the RPC; with D1 shared, every RPC write (spend, refresh, revoke, call log) is limited to grants of the caller's environment. |
 
 ## Scenarios
