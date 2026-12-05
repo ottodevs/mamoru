@@ -221,8 +221,40 @@ describe('S5: refresh rotation, reuse revokes the grant', () => {
     expect((await rpc(h, t1.access_token, 'tools/list')).status).toBe(401)
     expect((await rpc(h, t0.access_token, 'tools/list')).status).toBe(401)
     expect(h.app.records.some((r) => r.tool === 'oauth.refresh_reuse' && r.outcome === 'revoked' && r.grantId === 'grant-1')).toBe(true)
-    // The app's grant is revoked too, once.
-    expect(h.app.revoked).toEqual([{ grantId: 'grant-1', reason: 'refresh reuse' }])
+    // Spent in the app (SHA-256 hex of the token, under the app's grant id); the app revokes its own grant on
+    // 'reused', so the MCP does not also call revokeGrant.
+    expect(h.app.spendCalls.map((c) => c.verdict)).toEqual(['fresh', 'reused'])
+    expect(h.app.spendCalls[0]!.grantId).toBe('grant-1')
+    expect(h.app.spendCalls[0]!.hash).toMatch(/^[0-9a-f]{64}$/)
+    expect(h.app.revoked).toEqual([])
+  })
+
+  test('two exchanges of the same refresh token at once: one at most succeeds, and the grant is revoked', async () => {
+    const h = withBodies(harness())
+    const t0 = await connect(h)
+    const results = await Promise.all([refresh(h, t0.refresh_token), refresh(h, t0.refresh_token)])
+    const statuses = results.map((r) => r.status).sort()
+    expect(statuses.filter((s) => s === 200).length).toBeLessThanOrEqual(1)
+    expect(statuses).toContain(400)
+    expect(h.app.spendCalls.map((c) => c.verdict).sort()).toEqual(['fresh', 'reused'])
+    for (const r of results) {
+      if (r.status !== 200) continue
+      const t = (await r.json()) as { access_token: string; refresh_token: string }
+      expect((await rpc(h, t.access_token, 'tools/list')).status).toBe(401)
+      expect((await refresh(h, t.refresh_token)).status).toBe(400)
+    }
+    expect((await rpc(h, t0.access_token, 'tools/list')).status).toBe(401)
+  })
+
+  test('when the app cannot be asked, the refresh is refused (fail closed)', async () => {
+    const h = withBodies(harness())
+    const t0 = await connect(h)
+    h.app.spendFails = true
+    const r = await refresh(h, t0.refresh_token)
+    expect(r.status).toBe(503)
+    expect(((await r.json()) as { error: string }).error).toBe('temporarily_unavailable')
+    h.app.spendFails = false
+    expect((await refresh(h, t0.refresh_token)).status).toBe(200)
   })
 })
 
