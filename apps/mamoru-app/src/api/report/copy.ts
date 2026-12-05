@@ -12,6 +12,8 @@ export const dayLabel = (day: string) => `${Number(day.slice(8, 10))} ${MONTHS[N
 /** "30 Oct 2026". */
 export const dateLabel = (day: string) => `${dayLabel(day)} ${day.slice(0, 4)}`
 const pct = (n: number) => `${n.toLocaleString('en-US', { maximumFractionDigits: 1 })}%`
+/** "ETH", "BTC and MON", "ETH, BTC and MON". */
+export const andList = (xs: readonly string[]) => (xs.length <= 1 ? (xs[0] ?? '') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`)
 const hours = (h: number) => (h >= 72 ? `${(Math.round(h / 2.4) / 10).toLocaleString('en-US')} days` : `${Math.round(h)} h`)
 
 export const copy = {
@@ -31,7 +33,19 @@ export const copy = {
     }
     return parts.join(' ')
   },
-  leadNoRows: 'The result needs everything you deposited and withdrew to be on record, and it is not yet for this account: the balance and your moves are below; the rest will follow.',
+  leadNoRows: (why: string) => `No result for this period yet: ${why} The balance and your moves are below.`,
+  leadRecorded: 'Counted from the deposits and withdrawals on record for this period; the full record is not confirmed yet.',
+  /** Why the result cannot be given (data.ts Unavailable), in words: never a bare n/a. */
+  why: (u: { reason: string; since?: string } | null) =>
+    u?.reason === 'before'
+      ? `it needs every deposit on record, and the ones before ${u.since ? dateLabel(u.since) : 'the first recorded one'} are not yet.`
+      : u?.reason === 'gap'
+        ? 'a deposit or withdrawal of this period is not on record yet.'
+        : u?.reason === 'income'
+          ? 'the income of one network is not read yet.'
+          : u?.reason === 'no-value'
+            ? 'no balance was read for these days.'
+            : 'it is not on record yet.',
 
   kpi: {
     balance: (today: boolean, to: string) => (today ? 'Balance today' : `Balance ${dayLabel(to)}`),
@@ -41,12 +55,14 @@ export const copy = {
     yield: 'Yield',
     yieldEx: (savings: number | null) => `Pool fees (collected or not yet) and vault growth.${savings !== null && savings > 0 ? ` Savings grew by ${money(savings)}.` : ''}`,
     price: 'Price effect',
-    priceEx: 'What ETH and MON prices did to your positions.',
+    priceEx: (assets: readonly string[]) => (assets.length ? `What ${andList(assets)} prices did to your positions, each in USDC at its day's close.` : 'Your positions held stablecoins only.'),
     moves: 'Deposits · withdrawals',
     movesEx: 'Your money coming in and going out. Not part of the result.',
     cost: 'Cost to you',
     costEx: (network: number) => `Mamoru's 10% fee (taken at withdrawal). Mamoru pays the gas.${network ? ` Network costs ${money(network)}.` : ''}`,
-    na: 'n/a',
+    /** In place of a figure that is not known; the line under it says why. */
+    pending: 'not yet',
+    noRead: 'not read',
   },
 
   daily: { title: 'Daily balance', ex: "Total value at each day's close (UTC). The dashed line is what you put in, net: it steps up with a deposit and down with a withdrawal. The gap between the lines is your result.", deposit: 'deposit', withdrawal: 'withdrawal', netIn: 'put in, net' },
@@ -61,7 +77,7 @@ export const copy = {
     earned: 'Earned',
     earnedSub: 'fees and vault',
     price: 'Price',
-    priceSub: 'ETH and MON',
+    priceSub: (assets: readonly string[]) => (assets.length ? andList(assets) : 'stablecoins'),
     network: 'Network',
     networkSub: 'gas and swap costs',
     fee: 'Mamoru fee',
@@ -71,7 +87,7 @@ export const copy = {
   },
   perDay: { title: 'Yield per day', ex: 'Fees collected and vault growth, day by day.' },
   perPosition: { title: 'Where the yield comes from', ex: 'By position.', other: (n: number, rest: boolean) => `${n} more position${n === 1 ? '' : 's'}${rest ? ' and fees not collected yet' : ''}`, rest: 'Fees not collected yet', restSub: 'change in the period', total: 'Total', none: 'No yield in this period.' },
-  money: { title: 'Where your money is today', ex: (total: number) => `Split of the ${money(total)}. Savings sit inside the vault, outside the 50/35/15 split.`, savings: (c: number) => `+${money(c)} savings`, none: 'Nothing invested right now.' },
+  money: { title: 'Where your money is today', ex: (total: number) => `Split of the ${money(total)}. Savings sit inside the vault, outside the 50/35/15 split.`, savings: (c: number) => `+${money(c)} savings`, more: (n: number) => `${n} more place${n === 1 ? '' : 's'}`, none: 'Nothing invested right now.' },
   engine: {
     title: 'What the engine did',
     ex: 'Automatic moves. You signed nothing.',
@@ -80,6 +96,7 @@ export const copy = {
     savings: 'Savings, net change',
     bridges: 'Moves between networks',
     gas: 'Gas paid from your account',
+    gasOf: (token: string) => `Gas paid, ${token}`,
     none: 'none',
   },
   inRange: {
@@ -93,13 +110,13 @@ export const copy = {
     out: (rows: { label: string; outHours: number }[], missed: number | null, back: number) =>
       `When the price leaves a pool's range, the pool stops earning fees until Mamoru moves it. ${rows.map((r) => `${r.label.replace(/ pool$/, '')} was out for ${hours(r.outHours)}`).join(' and ')}${missed !== null ? `: about ${money(missed)} USDC in fees missed (estimated from what each position earned while in range)` : ''}. ${back ? `Back in range ${back} time${back === 1 ? '' : 's'}.` : ''}`.trim(),
   },
-  market: { title: 'Market', ex: 'Daily close of ETH and MON over the period.', none: 'No daily close recorded for this period.', from: (a: string, b: string) => `${a} -> ${b}` },
+  market: { title: 'Market', ex: (assets: readonly string[]) => (assets.length ? `Daily close of ${andList(assets)} over the period, in USD.` : 'You held stablecoins only in this period.'), none: 'No daily close recorded for this period.', from: (a: string, b: string) => `${a} -> ${b}` },
   foot: {
     howTitle: 'How it is computed.',
-    how: 'Balance = idle USDC + LP positions + vault (with savings), all in USDC, net of the Mamoru fee not charged yet. Result = end balance - start balance - deposits + withdrawals. Yield = fees collected and the growth of your vault shares. Price effect is the difference that is left (it includes impermanent loss). Moves between networks are not withdrawals: the money stays in your account.',
+    how: 'Balance = idle tokens + LP positions + vault (with savings), all in USDC (ETH, BTC and MON at each day\'s close), net of the Mamoru fee not charged yet. The gas reserve (ETH or MON kept for network fees) is not counted. Result = end balance - start balance - deposits + withdrawals. Yield = fees collected and the growth of your vault shares. Price effect is the difference that is left (it includes impermanent loss). Moves between networks are not withdrawals: the money stays in your account.',
     srcTitle: 'Sources.',
     src: (generated: string) => `Our own figures, read from the blockchain: fees collected, vault growth, deposits and withdrawals, each with its transaction. Made on ${generated}, for this account only.`,
     partial: (what: string[]) => `Not complete yet: ${what.join(', ')}.`,
-    notCounted: { flows: 'deposits and withdrawals before the first recorded one', fees: 'fees of a network not read yet', 'vault-yield': 'vault growth not read yet', history: 'older days', costs: 'gas not priced yet', value: 'a balance not read recently', moves: 'deposits and withdrawals of the period', placement: 'a transfer between networks not placed yet' } as Record<string, string>,
+    notCounted: { flows: 'deposits and withdrawals before the first recorded one', fees: 'fees of a network not read yet', 'vault-yield': 'vault growth not read yet', history: 'older days', costs: 'gas not priced yet', value: 'a balance not read recently', moves: 'deposits and withdrawals of the period', recorded: 'the full record of deposits and withdrawals (the result counts the ones on record)', placement: 'a transfer between networks not placed yet' } as Record<string, string>,
   },
 }
