@@ -147,26 +147,31 @@ type CoverRowR = { from_block: number; through_block: number | null; open_json: 
 /**
  * Positive evidence that every deposit and withdrawal between the close `baseDay` (null: the account's start) and the
  * close `endDay` is in account_flows, chain by chain (review of #546: the absence of a gap row proves nothing). For every
- * chain that held money or moved money in the period, the operator's cover (account_flow_cover, otto/mamoru#438) must:
- * - start at or before the period's first block on that chain (the block after its base close, or the block its first
- *   valued day opened at when the chain started inside the period): every incoming USDC transfer from there on is recorded;
+ * chain in play in the period, the operator's cover (account_flow_cover, otto/mamoru#438) must:
+ * - start at or before the period's first block on that chain (the block after its base close, whatever that close
+ *   held, or the block its first row of the period opened at): every incoming USDC transfer from there on is recorded;
  * - be current (`through_block` set) and reach the period's last close on that chain;
  * - hold nothing it cannot vouch for (`open_json` empty);
- * - have every USDC mint into the Safe inside the period matched by a transfer between the owner's own Safes.
- * Null when vouched; otherwise why not, in the words of Unavailable ('before' when the cover starts after money came in).
+ * - have every USDC mint into the Safe inside the period matched, by block and amount, by a transfer between the owner's
+ *   own Safes (each transfer used once, as flow-cover.ts coverComplete matches them).
+ * A chain is in play when it has a close in the period (even a dust one: money can pass through an empty chain), a
+ * recorded move in it, or a transfer between networks burned in it. Fails closed: a chain in play without a cover or
+ * without closes is not vouched. Null when vouched; otherwise why not ('before' with the day the cover starts).
  */
-export async function windowVouched(db: Db, sleeves: { chain_id: number; account_key: string }[], flows: readonly { kind: string; t_s: number; chain_id: number }[], baseDay: string | null, firstDay: string, endDay: string): Promise<Unavailable | null> {
+export async function windowVouched(db: Db, sleeves: { chain_id: number; account_key: string }[], flows: readonly { kind: string; t_s: number; chain_id: number }[], baseDay: string | null, from: string, endDay: string): Promise<Unavailable | null> {
   const bridges = await bridgesOf(db, sleeves)
+  const inPeriod = (day: string) => (baseDay !== null ? day > baseDay : day >= from) && day <= endDay
+  const used = new Set<object>()
   for (const s of sleeves) {
     const rows = await orEmpty(db.prepare('SELECT day, block_open, block_close, total_close_usdc FROM account_daily WHERE chain_id = ? AND account_key = ? AND day <= ? ORDER BY day').bind(s.chain_id, s.account_key, endDay).all<DayRow>())
     const baseRow = baseDay !== null ? rows.filter((r) => r.day <= baseDay).at(-1) : undefined
-    const inside = rows.filter((r) => r.day >= firstDay && r.day <= endDay)
-    const held = (baseRow?.total_close_usdc ?? 0) >= EMPTY_USDC || inside.some((r) => r.total_close_usdc >= EMPTY_USDC)
-    const moved = flows.some((f) => f.chain_id === s.chain_id && f.kind !== 'gap' && utcDayOf(f.t_s) >= firstDay && utcDayOf(f.t_s) <= endDay)
-    if (!held && !moved) continue
+    const inside = rows.filter((r) => inPeriod(r.day))
+    const moved = flows.some((f) => f.chain_id === s.chain_id && f.kind !== 'gap' && inPeriod(utcDayOf(f.t_s)))
+    const bridged = (bridges ?? []).some((b) => b.burn_at !== null && inPeriod(b.burn_at.slice(0, 10)))
+    if (!inside.length && !moved && !bridged) continue
+    if (bridges === null) return { reason: 'unvouched' }
     const endRow = rows.at(-1)
-    // The first block of the period on this chain: after the base close, or where its first valued day opened.
-    const startBlock = baseRow && baseRow.total_close_usdc >= EMPTY_USDC ? baseRow.block_close + 1 : (inside.find((r) => r.total_close_usdc >= EMPTY_USDC) ?? inside[0])?.block_open
+    const startBlock = baseRow ? baseRow.block_close + 1 : inside[0]?.block_open
     let cover: CoverRowR | null = null
     try {
       cover = await db.prepare('SELECT from_block, through_block, open_json, mints_json FROM account_flow_cover WHERE chain_id = ? AND account_key = ?').bind(s.chain_id, s.account_key).first<CoverRowR>()
@@ -181,16 +186,21 @@ export async function windowVouched(db: Db, sleeves: { chain_id: number; account
     }
     if (cover.through_block === null || cover.through_block < endRow.block_close) return { reason: 'unvouched' }
     let open: unknown[] = []
-    let mints: { block: number }[] = []
+    let mints: { block: number; usdc: string }[] = []
     try {
       open = JSON.parse(cover.open_json) as unknown[]
-      mints = JSON.parse(cover.mints_json) as { block: number }[]
+      mints = JSON.parse(cover.mints_json) as { block: number; usdc: string }[]
     } catch {
       return { reason: 'unvouched' }
     }
     if (!Array.isArray(open) || open.length || !Array.isArray(mints)) return { reason: 'unvouched' }
-    const own = (b: number) => (bridges ?? []).some((x) => x.state === 'minted' && x.minted_block === b && (x.direction === 'out' ? 143 : 8453) === s.chain_id)
-    if (mints.some((m) => m.block >= startBlock && m.block <= endRow.block_close && !own(m.block))) return { reason: 'unvouched' }
+    for (const m of mints) {
+      if (!(m.block >= startBlock && m.block <= endRow.block_close)) continue
+      const amount = Number(m.usdc)
+      const b = (bridges ?? []).find((x) => !used.has(x) && x.state === 'minted' && x.minted_block === m.block && (x.direction === 'out' ? 143 : 8453) === s.chain_id && amount <= x.amount_usdc && amount >= x.amount_usdc - Math.floor(x.amount_usdc / 100))
+      if (!b) return { reason: 'unvouched' }
+      used.add(b)
+    }
   }
   return null
 }
@@ -270,12 +280,20 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
     : runBase && runEnd
       ? (({ yield: y, network, fee }) => ({ yieldCents: y, networkCents: network, feeCents: fee }))(rowsBetween({ ...runBase, netUsd: 0 }, { ...runEnd, netUsd: 0 }, from))
       : null
-  if (!rv) {
+  // Fail closed (review of #546): even with net deposited vouched for the whole history, the period's own cover is checked.
+  if (rv) {
+    const why = await windowVouched(db, sleeves, snapshot.flows ?? [], baseDay, from, rv.end.day)
+    if (why) {
+      rows = null
+      rowsBasis = null
+      unavailable = why
+    }
+  } else {
     const recorded = snapshot.flows ?? []
     if (endDay === null || endCents === null) unavailable = { reason: 'no-value' }
     else if (!running || !runBase || !runEnd || !known) unavailable = { reason: 'income' }
     else if (recorded.some((f) => f.kind === 'gap' && f.t_s > after)) unavailable = { reason: 'gap' }
-    else unavailable = await windowVouched(db, sleeves, recorded, baseDay, baseDay ?? from, endDay)
+    else unavailable = await windowVouched(db, sleeves, recorded, baseDay, from, endDay)
     if (!unavailable && known && endCents !== null) {
       const resultCents = endCents - (startCents ?? 0) - (depositCents - withdrawalCents)
       rows = { yieldCents: known.yieldCents, priceCents: resultCents - known.yieldCents - known.networkCents - known.feeCents, networkCents: known.networkCents, feeCents: known.feeCents, resultCents }
@@ -353,6 +371,11 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
   const dst = (b: { direction: string }) => (b.direction === 'out' ? 143 : 8453)
   if (moved.unplaced || ((!snaps.has(8453) || !snaps.has(143)) && bridgesP.some((b) => b.state !== 'minted' || !snaps.has(dst(b))))) notCounted.add('placement')
   const placement: ReportPlace[] = []
+  // Every part of every chain in raw USDC, each chain's parts scaled to what it places (its total less money already
+  // counted on the other chain). They are rounded to cents once, together, against the rounding of their sum: the same
+  // single rounding Total value gets (value-series.ts), so the split equals the gross close to the cent (review of #546).
+  const allParts: { label: string; kind: ReportPlace['kind']; chain: string; raw: number }[] = []
+  let grossRaw = 0
   for (const s of sleeves) {
     const r = snaps.get(s.chain_id)
     if (!r) continue
@@ -397,9 +420,19 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
       if (byToken && split > 0) for (const [tok, v] of byToken) parts.push({ label: `Idle ${tok}`, kind: 'idle', raw: (v / split) * r.idle_usdc })
       else parts.push({ label: byToken ? 'Idle USDC' : 'Idle', kind: 'idle', raw: r.idle_usdc })
     }
-    for (const [k, c] of shareCents(parts.map((q) => q.raw), rawToCents(r.total_usdc * keep)).entries()) if (c > 0) placement.push({ label: parts[k]!.label, chain, cents: c, pct: 0, kind: parts[k]!.kind })
+    const placed = r.total_usdc * keep
+    const partsRaw = parts.reduce((n, q) => n + Math.max(0, q.raw), 0)
+    grossRaw += placed
+    if (partsRaw > 0) for (const q of parts) allParts.push({ ...q, chain, raw: (Math.max(0, q.raw) / partsRaw) * placed })
   }
+  const grossCents = rawToCents(grossRaw)
+  for (const [k, c] of shareCents(allParts.map((q) => q.raw), grossCents).entries()) if (c > 0) placement.push({ label: allParts[k]!.label, chain: allParts[k]!.chain, cents: c, pct: 0, kind: allParts[k]!.kind })
   const placementCents = placement.reduce((n, p) => n + p.cents, 0)
+  // Split less the Mamoru fee owed = Balance today, said on the page only when it holds to the cent: the range ends on the
+  // latest close, the fee is known, and the latest reads are that close (otherwise the split is shown on its own).
+  const feeOwedCents = vs.breakdown ? Math.round(-vs.breakdown.mamoruFeeUsd * 100) : null
+  const latestDay = vs.values.at(-1)?.day ?? null
+  const placementFeeCents = feeOwedCents !== null && endDay !== null && endDay === latestDay && endCents !== null && placementCents - feeOwedCents === endCents ? feeOwedCents : null
   for (const p of placement) p.pct = placementCents > 0 ? Math.round((p.cents / placementCents) * 1000) / 10 : 0
   placement.sort((a, b) => (a.kind === 'idle' ? 1 : 0) - (b.kind === 'idle' ? 1 : 0) || b.cents - a.cents)
   const vaultRow = placement.find((p) => p.kind === 'vault')
@@ -598,7 +631,7 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
     byPositionRest,
     placement,
     placementCents,
-    placementFeeCents: vs.breakdown ? Math.round(-vs.breakdown.mamoruFeeUsd * 100) : null,
+    placementFeeCents,
     engine: { collects, reRanges, bridges: bridgeRows.length, bridgedCents: rawToCents(bridgeRows.reduce((n, b) => n + b.amount_usdc, 0)), gas },
     inRange: inRangeRows,
     inRangeState,
