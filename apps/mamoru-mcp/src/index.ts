@@ -1,4 +1,4 @@
-import { OAuthProvider, getOAuthApi, type OAuthProviderOptions, type OAuthResourceAuth } from '@cloudflare/workers-oauth-provider'
+import { OAuthProvider, getOAuthApi, type GrantSummary, type OAuthProviderOptions, type OAuthResourceAuth } from '@cloudflare/workers-oauth-provider'
 import { createMcpHandler, originValidationResponse } from '@modelcontextprotocol/server'
 import { AGENT_SCOPES, parseScopes, type AgentCall, type AgentPrincipal } from '@mamoru/agent-contract'
 import { authorize, authorizeDone, page } from './authorize.ts'
@@ -172,9 +172,11 @@ const tokenError = (status: number, error: string, description: string) =>
 
 /**
  * R8: every refresh token works once. The library keeps the previous refresh token valid until its successor is used
- * (a retry after a lost response); here a refresh token that already succeeded once is reuse, and reuse revokes the
- * whole grant, so the thief's and the client's tokens both stop. Spent tokens are kept as SHA-256 hashes for the
- * grant's lifetime. Residual: two uses racing within KV's propagation window can both pass.
+ * (a retry after a lost response); here each refresh token is spent once, atomically, in the app's D1
+ * (`spendRefresh`) before the library may issue anything. 'reused' means the app has already revoked its grant: this
+ * Worker drops its own grant too, so the thief's and the client's tokens all stop. When the app cannot be asked, the
+ * exchange is refused (fail closed). Spent before validation: a refresh the library then rejects for another reason
+ * has still used up that token.
  */
 async function token(request: Request, env: Env, ctx: ExecutionContext, provider: OAuthProvider<Env>): Promise<Response> {
   let presented: string | null = null
@@ -183,32 +185,35 @@ async function token(request: Request, env: Env, ctx: ExecutionContext, provider
     const form = new URLSearchParams(await request.clone().text())
     if (form.get('grant_type') === 'refresh_token') presented = form.get('refresh_token')
   }
-  const spentKey = presented ? `mcp:rt-spent:${await sha256Hex(presented)}` : null
-  if (spentKey) {
-    const seen = await env.OAUTH_KV.get<{ userId: string; grantId: string }>(spentKey, 'json')
-    if (seen) {
-      const oauth = getOAuthApi(optionsFor(env), env)
-      let appGrantId = ''
+  const parts = presented ? tokenParts(presented) : null
+  if (presented && parts) {
+    const oauth = getOAuthApi(optionsFor(env), env)
+    let grant: GrantSummary | undefined
+    try {
+      grant = (await oauth.listUserGrants(parts.userId)).items.find((g) => g.id === parts.grantId)
+    } catch {
+      return tokenError(503, 'temporarily_unavailable', 'Try again in a minute.')
+    }
+    // No grant here: nothing to spend, and the library refuses the token itself.
+    if (grant) {
+      const appGrantId = typeof grant.metadata?.appGrantId === 'string' ? grant.metadata.appGrantId : ''
+      if (!appGrantId) return tokenError(400, 'invalid_grant', 'This grant cannot be refreshed.')
+      let verdict: 'fresh' | 'reused'
       try {
-        const grants = await oauth.listUserGrants(seen.userId)
-        const g = grants.items.find((x) => x.id === seen.grantId)
-        appGrantId = typeof g?.metadata?.appGrantId === 'string' ? g.metadata.appGrantId : ''
-      } catch {}
-      // This Worker's grant goes now, before answering; the app's grant (D1) follows in the background.
-      await oauth.revokeGrant(seen.grantId, seen.userId)
-      if (appGrantId) {
-        ctx.waitUntil(env.APP.revokeGrant(appGrantId, 'refresh reuse').catch((err) => console.error('app revokeGrant failed', err instanceof Error ? err.message : err)))
-        recorder(env, ctx)({ grantId: appGrantId, tool: 'oauth.refresh_reuse', outcome: 'revoked', latencyMs: 0, at: new Date().toISOString() })
+        verdict = await env.APP.spendRefresh(appGrantId, await sha256Hex(presented))
+      } catch (err) {
+        console.error('spendRefresh failed', err instanceof Error ? err.message : err)
+        return tokenError(503, 'temporarily_unavailable', 'Try again in a minute.')
       }
-      return tokenError(400, 'invalid_grant', 'Refresh token already used; the grant is revoked.')
+      if (verdict !== 'fresh') {
+        // The app revoked its grant (D1) when it answered 'reused'; this Worker's grant goes before answering.
+        await oauth.revokeGrant(parts.grantId, parts.userId)
+        recorder(env, ctx)({ grantId: appGrantId, tool: 'oauth.refresh_reuse', outcome: 'revoked', latencyMs: 0, at: new Date().toISOString() })
+        return tokenError(400, 'invalid_grant', 'Refresh token already used; the grant is revoked.')
+      }
     }
   }
-  const res = await provider.fetch(request, env, ctx)
-  if (spentKey && presented && res.status === 200) {
-    const parts = tokenParts(presented)
-    if (parts) await env.OAUTH_KV.put(spentKey, JSON.stringify(parts), { expirationTtl: GRANT_TTL })
-  }
-  return res
+  return provider.fetch(request, env, ctx)
 }
 
 export default {

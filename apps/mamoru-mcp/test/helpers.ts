@@ -114,6 +114,18 @@ export class FakeApp implements AgentReadsRpc {
     return this.bodies[read] ?? { status: 200, body: {} }
   }
   revoked: { grantId: string; reason: AgentRevokeReason }[] = []
+  spentRefresh = new Set<string>()
+  spendCalls: { grantId: string; hash: string; verdict: 'fresh' | 'reused' }[] = []
+  spendFails = false
+  /** Atomic like the D1 insert: the first spend of a hash is fresh, every later one reused (and the grant revoked). */
+  async spendRefresh(grantId: string, refreshTokenHash: string): Promise<'fresh' | 'reused'> {
+    if (this.spendFails) throw new Error('D1 unavailable')
+    const key = `${grantId}:${refreshTokenHash}`
+    const verdict = this.spentRefresh.has(key) ? 'reused' : 'fresh'
+    this.spentRefresh.add(key)
+    this.spendCalls.push({ grantId, hash: refreshTokenHash, verdict })
+    return verdict
+  }
   async revokeGrant(grantId: string, reason: AgentRevokeReason): Promise<void> {
     this.revoked.push({ grantId, reason })
   }

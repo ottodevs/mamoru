@@ -11,8 +11,8 @@
   "workers_dev": false,
   "preview_urls": false,
   "routes": [{ "pattern": "mcp.mamoru.lol", "custom_domain": true }],
-  // OAuth clients, grants and hashed tokens (library schema), consent requests in flight (10 min), spent refresh
-  // tokens (hashes), per-day call counters. Its own namespace per environment: a beta token is unknown to prod.
+  // OAuth clients, grants and hashed tokens (library schema), consent requests in flight (10 min), per-day call
+  // counters (spent refresh tokens live in the app's D1). Its own namespace per environment: a beta token is unknown to prod.
   // TODO(coordinator): create the namespace and put its id here (`wrangler kv namespace create mamoru-mcp-oauth`).
   "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "TODO-create-mamoru-mcp-oauth-kv" }],
   // RPC only: the AgentReads entrypoint has no HTTP route (spec 015 T6). Needs #556 deployed first.
