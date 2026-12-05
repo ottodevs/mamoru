@@ -494,24 +494,61 @@ describe('every period with cbBTC and MON (data.ts, layout.ts)', () => {
     expect(idle.reduce((n, p) => n + p.cents, 0)).toBe(240)
   })
 
-  test('review #546 r2: split less the fee owed is Balance today to the cent, with a fee owed and totals that round awkwardly', async () => {
+  test('review #546 r3: each chain rounded on its own; split less the fee owed is Balance today only when it holds to the cent', async () => {
     for (const variant of ['plain', 'volatile', 'half-cents'] as const) {
       const db = memoryD1()
       seedReportAccount(db, undefined, { volatile: variant !== 'plain' })
       if (variant === 'half-cents') {
-        // Both chains end on x.xx5: rounded per chain they would add up a cent above the rounded sum.
-        db.raw.exec("UPDATE account_snapshot_latest SET total_usdc = total_usdc + 5000, idle_usdc = idle_usdc + 5000")
-        db.raw.exec("UPDATE account_daily SET total_close_usdc = total_close_usdc + 5000 WHERE day = '2026-11-29'")
+        // Both chains end on x.xx5: rounded per chain they add up a cent above the rounded Total value.
+        db.raw.exec('UPDATE account_snapshot_latest SET idle_usdc = idle_usdc + ((total_usdc / 10000) * 10000 + 5000 - total_usdc), total_usdc = (total_usdc / 10000) * 10000 + 5000')
+        db.raw.exec("UPDATE account_daily SET total_close_usdc = (SELECT s.total_usdc FROM account_snapshot_latest s WHERE s.chain_id = account_daily.chain_id) WHERE day = '2026-11-29'")
       }
       const acct = (await sleevesOfUser(db, 'u1'))[0]!
       const d = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
-      expect(d.placementFeeCents).toBeGreaterThan(0)
-      expect(d.placementCents - d.placementFeeCents!).toBe(d.endCents!)
+      // Every chain's lines add up to its own total, to the cent; the split is their sum.
+      for (const chain of [8453, 143]) {
+        const t = (db.raw.query('SELECT total_usdc AS t FROM account_snapshot_latest WHERE chain_id = ?').get(chain) as { t: number }).t
+        expect(d.placement.filter((p) => p.chain === (chain === 8453 ? 'Base' : 'Monad')).reduce((n, p) => n + p.cents, 0)).toBe(Math.round(t / 10_000))
+      }
       expect(d.placement.reduce((n, p) => n + p.cents, 0)).toBe(d.placementCents)
       const text = await noNa(d)
-      expect(text).toContain(`balance today, ${money(d.endCents!)}`)
-      expect(text).toContain(`not charged yet \\(${money(d.placementFeeCents!)}\\)`)
+      if (variant === 'half-cents') {
+        expect(d.placementFeeCents).toBeNull()
+        expect(text).not.toContain('balance today,')
+      } else {
+        expect(d.placementFeeCents).toBeGreaterThan(0)
+        expect(d.placementCents - d.placementFeeCents!).toBe(d.endCents!)
+        expect(text).toContain(`balance today, ${money(d.endCents!)}`)
+        expect(text).toContain(`not charged yet \\(${money(d.placementFeeCents!)}\\)`)
+      }
     }
+  })
+
+  test('review #546 r3: money on a chain that no part explains is not put on the other chain\'s lines', async () => {
+    const db = memoryD1()
+    seedReportAccount(db, undefined, { volatile: true })
+    db.raw.exec("UPDATE account_snapshot_latest SET positions_json = '[]', idle_usdc = 0, tokens_json = '{}', lp_usdc = total_usdc - 300000 WHERE chain_id = 143")
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+    const baseTotal = (db.raw.query('SELECT total_usdc AS t FROM account_snapshot_latest WHERE chain_id = 8453').get() as { t: number }).t
+    expect(d.placement.filter((p) => p.chain === 'Monad')).toEqual([])
+    expect(d.placementCents).toBe(Math.round(baseTotal / 10_000))
+    expect(d.notCounted).toContain('placement')
+    expect(d.placementFeeCents).toBeNull()
+  })
+
+  test('review #546 r3: a chain in play with no close in the period is not vouched', async () => {
+    // Base closes stop on 22 Nov (writer lag) while a move is recorded there on 25 Nov: no result, said in words.
+    const db = memoryD1()
+    seedReportAccount(db, undefined, { volatile: true })
+    db.raw.exec("DELETE FROM account_daily WHERE chain_id = 8453 AND day > '2026-11-22'")
+    db.raw.query("INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (8453, 'base-u1', ?, 'in', ?, 5000000, 'x')").run(`in:0x${'a9'.repeat(32)}:0`, Date.parse('2026-11-25T10:00:00Z') / 1000)
+    const sleeves = await sleevesOfUser(db, 'u1')
+    expect(await windowVouched(db, sleeves, [{ kind: 'in', t_s: Date.parse('2026-11-25T10:00:00Z') / 1000, chain_id: 8453 }], '2026-11-22', '2026-11-23', '2026-11-29')).toEqual({ reason: 'unvouched' })
+    const d = await loadReport(db, 'u1', sleeves[0]!, { from: '2026-11-23', to: '2026-11-29' }, REPORT_NOW)
+    expect(d.rows).toBeNull()
+    expect(d.unavailable).toEqual({ reason: 'unvouched' })
+    await noNa(d)
   })
 
   test('review #546 r2: when the latest read is not the close, the page does not claim split less fee is the balance', async () => {
