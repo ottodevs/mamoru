@@ -61,10 +61,10 @@ export class AgentReadsCore implements AgentReadsRpc {
     }
   }
 
-  async spendConsent(id: string, requestHash: string): Promise<SpentConsent | null> {
+  async spendConsent(id: string, requestHash: string, verifier: string): Promise<SpentConsent | null> {
     const env = this.ownEnv()
     if (!env) return null
-    return spendConsent(this.env.DB, id, requestHash, this.now(), env, this.readOwners)
+    return spendConsent(this.env.DB, id, requestHash, verifier, this.now(), env, this.readOwners)
   }
 
   async grantAlive(grantId: string, env: AgentEnv): Promise<boolean> {

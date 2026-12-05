@@ -87,8 +87,13 @@ export type AgentCall = { grantId: string; tool: string; outcome: CallOutcome; l
 /** The RPC surface of the app's `AgentReads` entrypoint. */
 export interface AgentReadsRpc {
   openConsent(input: OpenConsentInput): Promise<OpenedConsent>
-  /** Returns the consent once, after the owner approved it with their passkey, and only for the matching hash. */
-  spendConsent(id: string, requestHash: string): Promise<SpentConsent | null>
+  /**
+   * Returns the consent once, after the owner approved it with their passkey, and only for the matching hash and the
+   * one-time verifier the app gave the approving browser in its redirect (`/authorize/done?c=<id>&v=<verifier>`). The
+   * verifier ties the grant to the browser that approved: a consent link sent to someone else cannot be spent by the
+   * browser that started it (consent phishing).
+   */
+  spendConsent(id: string, requestHash: string, verifier: string): Promise<SpentConsent | null>
   /** False once revoked, expired (90 days), the owner set changed, or the env differs. */
   grantAlive(grantId: string, env: AgentEnv): Promise<boolean>
   /**

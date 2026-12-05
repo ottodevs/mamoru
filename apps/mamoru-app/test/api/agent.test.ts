@@ -53,8 +53,16 @@ async function onboard(h: H, passkey = PASSKEY_A): Promise<OwnerResponse> {
 async function approve(h: H, id: string, passkey = PASSKEY_A, opts: { challenge?: SignInChallenge } = {}) {
   const c = opts.challenge ?? ((await (await h.post('/api/agent/consent/challenge', { id })).json()) as SignInChallenge)
   const proof = await possessionProof(passkey, c)
-  return h.post('/api/agent/consent/approve', { id, credentialId: passkey.credentialId, ...proof })
+  const res = await h.post('/api/agent/consent/approve', { id, credentialId: passkey.credentialId, ...proof })
+  if (res.status === 200) {
+    const redirect = ((await res.clone().json()) as { redirect: string }).redirect
+    verifiers.set(id, new URL(redirect).searchParams.get('v') ?? '')
+  }
+  return res
 }
+/** The verifier each approval sent to its browser, by consent id ('' when none was approved). */
+const verifiers = new Map<string, string>()
+const V = (id: string) => verifiers.get(id) ?? ''
 
 /** Consent opened by the MCP, approved by the owner, spent by the MCP: the grant. */
 async function granted(s: ReturnType<typeof setup>, passkey = PASSKEY_A) {
@@ -62,7 +70,7 @@ async function granted(s: ReturnType<typeof setup>, passkey = PASSKEY_A) {
   const opened = await s.core.openConsent(input())
   const res = await approve(s.h, opened.id, passkey)
   expect(res.status).toBe(200)
-  const spent = await s.core.spendConsent(opened.id, opened.requestHash)
+  const spent = await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id))
   expect(spent).not.toBeNull()
   const principal: AgentPrincipal = { grantId: spent!.grantId, userId: spent!.userId, accountKey: spent!.accountKey, env: 'prod', scopes: spent!.scopes }
   return { owner, opened, principal }
@@ -81,8 +89,9 @@ describe('consent', () => {
     expect(v.scopes).toEqual(['account:read', 'activity:read'])
     const res = await approve(s.h, opened.id)
     expect(res.status).toBe(200)
-    expect(((await res.json()) as { redirect: string }).redirect).toBe(`https://mcp.mamoru.lol/authorize/done?c=${opened.id}`)
-    const spent = await s.core.spendConsent(opened.id, opened.requestHash)
+    expect(((await res.json()) as { redirect: string }).redirect).toBe(`https://mcp.mamoru.lol/authorize/done?c=${opened.id}&v=${V(opened.id)}`)
+    expect(V(opened.id)).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    const spent = await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id))
     expect(spent).toMatchObject({ accountKey: owner.accountKey, env: 'prod', scopes: ['account:read', 'activity:read'] })
     expect(await s.core.grantAlive(spent!.grantId, 'prod')).toBe(true)
     // The id is not stored, only its hash.
@@ -110,7 +119,7 @@ describe('consent', () => {
     const signinChallenge = (await (await s.h.post('/api/auth/challenge', {})).json()) as SignInChallenge
     const res = await approve(s.h, opened.id, PASSKEY_A, { challenge: signinChallenge })
     expect(res.status).toBe(401)
-    expect(await s.core.spendConsent(opened.id, opened.requestHash)).toBeNull()
+    expect(await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id))).toBeNull()
   })
 
   test("S3: one request's challenge cannot approve another", async () => {
@@ -126,12 +135,23 @@ describe('consent', () => {
     const s = setup()
     await onboard(s.h)
     const opened = await s.core.openConsent(input())
-    expect(await s.core.spendConsent(opened.id, opened.requestHash)).toBeNull()
+    expect(await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id))).toBeNull()
     expect((await approve(s.h, opened.id)).status).toBe(200)
-    expect(await s.core.spendConsent(opened.id, '0'.repeat(64))).toBeNull()
-    expect(await s.core.spendConsent(opened.id, opened.requestHash)).not.toBeNull()
-    expect(await s.core.spendConsent(opened.id, opened.requestHash)).toBeNull()
+    expect(await s.core.spendConsent(opened.id, '0'.repeat(64), V(opened.id))).toBeNull()
+    expect(await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id))).not.toBeNull()
+    expect(await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id))).toBeNull()
     expect((await s.h.post('/api/agent/consent/view', { id: opened.id })).status).toBe(404)
+  })
+
+  test('consent phishing: the browser that started the flow cannot spend an approval made in another browser', async () => {
+    const s = setup()
+    await onboard(s.h)
+    const opened = await s.core.openConsent(input())
+    expect((await approve(s.h, opened.id)).status).toBe(200)
+    // The starter knows the id and the request hash, never the verifier the approving browser received.
+    expect(await s.core.spendConsent(opened.id, opened.requestHash, '')).toBeNull()
+    expect(await s.core.spendConsent(opened.id, opened.requestHash, 'A'.repeat(43))).toBeNull()
+    expect(await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id))).not.toBeNull()
   })
 
   test('R5: a request expires after ten minutes', async () => {
@@ -161,7 +181,7 @@ describe('consent', () => {
     const b = await onboard(s.h, PASSKEY_B)
     const opened = await s.core.openConsent(input())
     expect((await approve(s.h, opened.id, PASSKEY_B)).status).toBe(200)
-    const spent = await s.core.spendConsent(opened.id, opened.requestHash)
+    const spent = await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id))
     expect(spent!.accountKey).toBe(b.accountKey)
     expect(spent!.accountKey).not.toBe(a.accountKey)
   })
@@ -189,7 +209,7 @@ describe('reads', () => {
     await onboard(s.h)
     const opened = await s.core.openConsent(input({ scopes: ['account:read'] }))
     expect((await approve(s.h, opened.id)).status).toBe(200)
-    const spent = (await s.core.spendConsent(opened.id, opened.requestHash))!
+    const spent = (await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id)))!
     const r = await s.core.read({ grantId: spent.grantId, userId: spent.userId, accountKey: spent.accountKey, env: 'prod', scopes: ['account:read', 'activity:read'] }, 'ops')
     expect(r.status).toBe(403)
   })
@@ -293,7 +313,7 @@ describe('reads', () => {
     expect((await approve(s.h, opened.id)).status).toBe(200)
     chain.followD1 = false
     chain.owners = ['0x00000000000000000000000000000000000000Bb']
-    expect(await s.core.spendConsent(opened.id, opened.requestHash)).toBeNull()
+    expect(await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id))).toBeNull()
   })
 
   test('shared D1: a beta core neither spends a prod consent nor revokes a prod grant', async () => {
@@ -303,8 +323,8 @@ describe('reads', () => {
     expect((await approve(s.h, opened.id)).status).toBe(200)
     const ctx = { waitUntil: () => {}, passThroughOnException: () => {} }
     const beta = new AgentReadsCore({ ...s.h.env, AGENT_ENV: 'beta' }, (req, env, c) => s.h.app.fetch(req, env, c as never), ctx, () => T0, undefined, reader)
-    expect(await beta.spendConsent(opened.id, opened.requestHash)).toBeNull()
-    expect(await s.core.spendConsent(opened.id, opened.requestHash)).not.toBeNull()
+    expect(await beta.spendConsent(opened.id, opened.requestHash, V(opened.id))).toBeNull()
+    expect(await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id))).not.toBeNull()
     await beta.revokeGrant(principal.grantId, 'client request')
     expect(await beta.spendRefresh(principal.grantId, 'ef'.repeat(32))).toBe('reused')
     expect(await s.core.grantAlive(principal.grantId, 'prod')).toBe(true)
@@ -326,9 +346,9 @@ describe('reads', () => {
     expect((await approve(s.h, opened.id)).status).toBe(200)
     chain.followD1 = false
     chain.owners = null
-    expect(await s.core.spendConsent(opened.id, opened.requestHash)).toBeNull()
+    expect(await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id))).toBeNull()
     chain.followD1 = true
-    expect(await s.core.spendConsent(opened.id, opened.requestHash)).not.toBeNull()
+    expect(await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id))).not.toBeNull()
   })
 
   test('R9: a grant row without an on-chain baseline never answers', async () => {
@@ -349,7 +369,7 @@ describe('reads', () => {
     const d1 = JSON.parse(row.owners_json) as string[]
     chain.followD1 = false
     chain.owners = [...d1].reverse().map((o) => o.toUpperCase().replace(/^0X/, '0x'))
-    expect(await s.core.spendConsent(opened.id, opened.requestHash)).not.toBeNull()
+    expect(await s.core.spendConsent(opened.id, opened.requestHash, V(opened.id))).not.toBeNull()
   })
 
   test('S5 (R8): a refresh token spends once; its second use revokes the grant', async () => {

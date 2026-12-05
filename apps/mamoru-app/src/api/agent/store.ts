@@ -79,6 +79,7 @@ export type ConsentRow = {
   approved_user_id: string | null
   approved_account_key: string | null
   approved_at: number | null
+  verifier_hash: string | null
   spent_at: number | null
   grant_id: string | null
 }
@@ -135,25 +136,33 @@ export async function expectedOwners(db: Db, accountKey: string): Promise<string
   }
 }
 
-/** The owner approved the request with their passkey (agent/routes.ts checked the assertion). One approval per request. */
-export async function approveConsent(db: Db, idHash: string, userId: string, accountKey: string, now: Date): Promise<boolean> {
+export const verifierHash = async (v: string) => hex(await sha256(`mamoru:agent-consent-verifier:v1\n${v}`))
+const VERIFIER = /^[A-Za-z0-9_-]{43}$/
+
+/**
+ * The owner approved the request with their passkey (agent/routes.ts checked the assertion). One approval per request.
+ * Returns the one-time verifier for the approving browser's redirect only (its hash is stored), or null.
+ */
+export async function approveConsent(db: Db, idHash: string, userId: string, accountKey: string, now: Date): Promise<string | null> {
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)))
   // RETURNING, not a change count: D1 and the test stand-in agree on it.
   const r = await db
-    .prepare('UPDATE agent_consents SET approved_user_id = ?, approved_account_key = ?, approved_at = ? WHERE id_hash = ? AND approved_at IS NULL AND spent_at IS NULL AND expires_at >= ? RETURNING id_hash')
-    .bind(userId, accountKey, unix(now), idHash, unix(now))
+    .prepare('UPDATE agent_consents SET approved_user_id = ?, approved_account_key = ?, approved_at = ?, verifier_hash = ? WHERE id_hash = ? AND approved_at IS NULL AND spent_at IS NULL AND expires_at >= ? RETURNING id_hash')
+    .bind(userId, accountKey, unix(now), await verifierHash(verifier), idHash, unix(now))
     .first<{ id_hash: string }>()
-  return r !== null
+  return r ? verifier : null
 }
 
 /**
  * Spends an approved consent once, for the MCP that holds its id and request hash, and creates its grant (R5, T3).
  * Anything else (unknown, expired, not approved, spent, other hash) gives null and spends nothing.
  */
-export async function spendConsent(db: Db, id: string, requestHash: string, now: Date, env: AgentEnv, readOwners: OwnerReader): Promise<SpentConsent | null> {
+export async function spendConsent(db: Db, id: string, requestHash: string, verifier: string, now: Date, env: AgentEnv, readOwners: OwnerReader): Promise<SpentConsent | null> {
   const row = await openConsentRow(db, id, now)
   // The environment is checked before anything is spent: a beta MCP never consumes a prod consent (shared D1).
   if (!row || row.env !== env || row.approved_at === null || !row.approved_user_id || !row.approved_account_key) return null
   if (typeof requestHash !== 'string' || !/^[0-9a-f]{64}$/.test(requestHash) || requestHash !== row.request_hash) return null
+  if (typeof verifier !== 'string' || !VERIFIER.test(verifier) || !row.verifier_hash || (await verifierHash(verifier)) !== row.verifier_hash) return null
   const scopes = parseScopes(row.scopes.split(' '))
   if (!scopes) return null
   const owners = await ownersHash(db, row.approved_account_key)

@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS agent_consents (
   approved_user_id TEXT,
   approved_account_key TEXT,
   approved_at INTEGER,
+  -- SHA-256 of the one-time verifier sent only to the browser that approved (spec 015 R3, consent phishing).
+  verifier_hash TEXT,
   spent_at INTEGER,
   grant_id TEXT
 );
