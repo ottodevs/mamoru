@@ -14,7 +14,8 @@ import { periodView } from '../../src/web/lib/period.ts'
 // otto/mamoru#476: the one-page account report: its figures are the Portfolio's, deposits and withdrawals are their own
 // category, the equation adds up to the cent, out-of-range time is explained, and only the owner gets it.
 
-async function report(range: { from: string; to: string }, opts: { complete?: boolean; volatile?: boolean } = {}) {
+type Opts = Parameters<typeof seedReportAccount>[2]
+async function report(range: { from: string; to: string }, opts: Opts = {}) {
   const db = memoryD1()
   seedReportAccount(db, undefined, opts)
   const acct = (await sleevesOfUser(db, 'u1'))[0]!
@@ -113,8 +114,9 @@ describe('report figures (data.ts)', () => {
     expect(eth.points[0]!.usd).toBeCloseTo(3120 - 6 * 1.2 + Math.sin(2) * 40, 1)
   })
 
-  test('without a vouched baseline: the range is computed from its own closes and recorded moves, and it says so', async () => {
-    const { d } = await report({ from: '2026-10-31', to: '2026-11-29' }, { complete: false })
+  test('net deposited not vouched, the period vouched by the cover: computed from its own closes and recorded moves, and it says so', async () => {
+    // The cover starts on day 2 (the first deposit, day 0, is before it): net deposited is partial, the last 30 days are vouched.
+    const { d } = await report({ from: '2026-10-31', to: '2026-11-29' }, { coverFrom: { 8453: 2, 143: 3 } })
     const { d: full } = await report({ from: '2026-10-31', to: '2026-11-29' })
     expect(d.rows).toEqual(full.rows)
     expect(d.rowsBasis).toBe('recorded')
@@ -122,11 +124,22 @@ describe('report figures (data.ts)', () => {
     expect(d.status).toBe('partial')
     expect(d.notCounted).toContain('recorded')
     expect(d.notCounted).not.toContain('flows')
-    expect(d.endCents).not.toBeNull()
     expect(d.moves.depositCents).toBe(12_000)
     expect(equation(d)).toBe(d.endCents!)
     const text = await pageText(await renderReport(d))
     expect(text).toContain('the full record is not confirmed yet')
+    expect(text).not.toContain('n/a')
+  })
+
+  test('no cover at all: no result, said in words; yield and costs are still given', async () => {
+    const { d } = await report({ from: '2026-10-31', to: '2026-11-29' }, { complete: false })
+    expect(d.rows).toBeNull()
+    expect(d.unavailable).toEqual({ reason: 'unvouched' })
+    expect(d.known).not.toBeNull()
+    expect(d.endCents).not.toBeNull()
+    expect(d.moves.depositCents).toBe(12_000)
+    const text = await pageText(await renderReport(d))
+    expect(text).toContain('not confirmed on record yet')
     expect(text).not.toContain('n/a')
   })
 })
@@ -352,7 +365,7 @@ describe('GET /api/accounts/:key/report', () => {
 // otto/mamoru#476 (Rowan on beta, 5 Dec): 30 days was right; since start was confused by cbBTC (Base) and MON (Monad), and
 // last 7 days showed n/a. Every period, with a USDC/cbBTC position, idle cbBTC and WMON, and the 2 MON gas reserve.
 describe('every period with cbBTC and MON (data.ts, layout.ts)', () => {
-  const vol = (range: { from: string; to: string }, complete = true) => report(range, { volatile: true, complete })
+  const vol = (range: { from: string; to: string }, more: Opts = {}) => report(range, { volatile: true, ...more })
   const dayOf = (i: number) => new Date(Date.parse(`${FIRST_DAY}T00:00:00Z`) + i * 86_400_000).toISOString().slice(0, 10)
   const noNa = async (d: ReportData) => {
     const text = await pageText(await renderReport(d))
@@ -371,8 +384,8 @@ describe('every period with cbBTC and MON (data.ts, layout.ts)', () => {
     await noNa(d)
   })
 
-  test('last 7 days without a vouched baseline: the same figures from the week\'s own moves, never n/a', async () => {
-    const { d } = await vol({ from: '2026-11-23', to: '2026-11-29' }, false)
+  test('last 7 days without a vouched net deposited: the same figures from the week\'s own moves, never n/a', async () => {
+    const { d } = await vol({ from: '2026-11-23', to: '2026-11-29' }, { coverFrom: { 8453: 20, 143: 20 } })
     const { d: full } = await vol({ from: '2026-11-23', to: '2026-11-29' })
     expect(d.rows).toEqual(full.rows)
     expect(d.rowsBasis).toBe('recorded')
@@ -432,25 +445,61 @@ describe('every period with cbBTC and MON (data.ts, layout.ts)', () => {
     await noNa(d)
   })
 
-  test('since start when money came in before the first recorded deposit: no result, and the page says why in words', async () => {
+  test('since start when money came in before the cover: no result, the page says why in words; a later month is still vouched', async () => {
     const db = memoryD1()
-    seedReportAccount(db, undefined, { volatile: true, complete: false })
-    db.raw.exec("DELETE FROM account_flows WHERE flow_id LIKE 'in:0xa1a1%'")
+    seedReportAccount(db, undefined, { volatile: true, coverFrom: { 8453: 2 } })
     const acct = (await sleevesOfUser(db, 'u1'))[0]!
     const d = await loadReport(db, 'u1', acct, { from: FIRST_DAY, to: '2026-11-29' }, REPORT_NOW)
     expect(d.rows).toBeNull()
-    expect(d.unavailable).toEqual({ reason: 'before', since: dayOf(3) })
+    expect(d.unavailable).toEqual({ reason: 'before', since: dayOf(2) })
     expect(d.known).not.toBeNull()
-    const text = await noNa(d)
-    expect(text).toContain('not yet')
-    // The last 30 days start after the first recorded deposit: they are still computed.
+    expect(await noNa(d)).toContain('not confirmed yet')
     const month = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
     expect(month.rowsBasis).toBe('recorded')
   })
 
+  test('review #546: a range that starts after a close but before the cover never counts an unrecorded deposit as result', async () => {
+    // The cover starts on day 18 (the 120 deposit): a range from day 10 is not vouched, even though a close precedes it.
+    const db = memoryD1()
+    seedReportAccount(db, undefined, { volatile: true, coverFrom: { 8453: 18 } })
+    db.raw.exec("DELETE FROM account_flows WHERE flow_id LIKE 'in:0xa3a3%'")
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: dayOf(10), to: '2026-11-29' }, REPORT_NOW)
+    expect(d.rows).toBeNull()
+    expect(d.unavailable?.reason).toBe('before')
+    await noNa(d)
+  })
+
+  test('review #546: the cover is judged per chain: Monad funded before its cover makes since start not vouched', async () => {
+    const { d } = await vol({ from: FIRST_DAY, to: '2026-11-29' }, { coverFrom: { 143: 10 } })
+    expect(d.rows).toBeNull()
+    expect(d.unavailable).toEqual({ reason: 'before', since: dayOf(10) })
+    // A week after both covers started is vouched.
+    const week = await vol({ from: '2026-11-23', to: '2026-11-29' }, { coverFrom: { 143: 10 } })
+    expect(week.d.rowsBasis).toBe('recorded')
+  })
+
+  test('review #546: a split priced apart from idle (summing to more) never adds money: rows add up to each chain total exactly', async () => {
+    const db = memoryD1()
+    seedReportAccount(db, undefined, { volatile: true })
+    db.raw.exec(`UPDATE account_snapshot_latest SET tokens_json = '{"USDC":"2400000","cbBTC":"1400000"}' WHERE chain_id = 8453`)
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+    for (const chain of [8453, 143]) {
+      const t = (db.raw.query('SELECT total_usdc AS t FROM account_snapshot_latest WHERE chain_id = ?').get(chain) as { t: number }).t
+      expect(d.placement.filter((p) => p.chain === (chain === 8453 ? 'Base' : 'Monad')).reduce((n, p) => n + p.cents, 0)).toBe(Math.round(t / 10_000))
+    }
+    const idle = d.placement.filter((p) => p.chain === 'Base' && p.kind === 'idle')
+    expect(idle.reduce((n, p) => n + p.cents, 0)).toBe(240)
+    // The split less the Mamoru fee not charged yet is Balance today, and the page says both.
+    expect(d.placementCents - d.placementFeeCents!).toBe(d.endCents!)
+    const text = await noNa(d)
+    expect(text).toContain("fee not charged yet")
+  })
+
   test('a move of the period the operator cannot vouch for: no result, said in words', async () => {
     const db = memoryD1()
-    seedReportAccount(db, undefined, { volatile: true, complete: false })
+    seedReportAccount(db, undefined, { volatile: true, coverFrom: { 8453: 2, 143: 3 } })
     db.raw.query("INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (8453, 'base-u1', 'gap:own-1', 'gap', ?, 0, 'x')").run(Date.parse('2026-11-26T10:00:00Z') / 1000)
     const acct = (await sleevesOfUser(db, 'u1'))[0]!
     const d = await loadReport(db, 'u1', acct, { from: '2026-11-23', to: '2026-11-29' }, REPORT_NOW)
