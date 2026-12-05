@@ -4,6 +4,12 @@ import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { encodeErrorResult, parseAbi, type Hex, type PublicClient } from 'viem'
 import { entryPointV07Abi, smartSessionErrorsAbi } from '@mamoru/registry'
 import { entryPointReason, innerError, shortHex, startLiveBundler } from '../src/bundler.ts'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
+import { carriedKey } from '../src/operator.ts'
+import { StateStore } from '../src/state.ts'
 import { spendDenialOf } from '../src/window-hold.ts'
 
 // The refusal of op 0x287073d0 (909fa964, block 66519336 + 3): the EntryPoint's FailedOpWithRevert around Smart
@@ -89,5 +95,32 @@ describe('spendDenialOf after the decode (otto/mamoru#564)', () => {
   })
   test('an untagged PolicyViolation (a V3 session UniActionPolicy cap) still is', () => {
     expect(spendDenialOf(reason)).toBe('PolicyViolation')
+  })
+})
+
+describe('review of #556 round 2: a carried re-quote pin survives the state file, and settling it is saved', () => {
+  test('nonce, nonceKey and expiresAt come back as bigints; requotePending as saved', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mamoru-564-'))
+    try {
+      const op = { opId: 'op-1', storedId: 'eng-1-1-op-1-increase_liquidity', state: 'failed', nonceKey: 7n, nonce: (7n << 64n) | 108n, expiresAt: 2_000_000_000n, requotePending: true }
+      const store = new StateStore(dir)
+      store.state.accounts.a = { carried: [op] } as never
+      store.save()
+      const back = (new StateStore(dir).state.accounts.a as unknown as { carried: typeof op[] }).carried[0]!
+      expect(typeof back.nonce).toBe('bigint')
+      expect(back.nonce).toBe(op.nonce)
+      expect(back.nonceKey).toBe(7n)
+      expect(back.expiresAt).toBe(2_000_000_000n)
+      expect(back.requotePending).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('settling a pin changes the carried key, so the operator saves it', () => {
+    const op = { storedId: 's', state: 'failed', nonce: 1n, requotePending: true } as unknown as OpRecord
+    const before = carriedKey([op])
+    op.requotePending = false
+    expect(carriedKey([op])).not.toBe(before)
   })
 })

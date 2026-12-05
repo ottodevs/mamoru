@@ -1546,24 +1546,24 @@ export class Engine {
     const other = { tag: ACTION_POLICY_REFUSED, detail: `refused by ${policy}` } as const
     if ((p.kind !== 'enter_mint' && p.kind !== 'increase_liquidity') || !prepared.provide) return other
     const mins = prepared.provide
-    let blocks: bigint[]
-    let slots: (readonly [bigint, number, ...unknown[]])[]
     try {
       const latest = await this.client.getBlockNumber()
       const pool = entry(p.pool, this.registry).address
-      blocks = Array.from({ length: PROVIDE_REFUSAL_BLOCKS }, (_, i) => latest - BigInt(i)).filter((b) => b >= 0n)
-      slots = await Promise.all(blocks.map((blockNumber) => this.client.readContract({ address: pool, abi: uniswapV3PoolAbi, functionName: 'slot0', blockNumber })))
+      const blocks = Array.from({ length: PROVIDE_REFUSAL_BLOCKS }, (_, i) => latest - BigInt(i)).filter((b) => b >= 0n)
+      const slots = await Promise.all(blocks.map((blockNumber) => this.client.readContract({ address: pool, abi: uniswapV3PoolAbi, functionName: 'slot0', blockNumber })))
+      const read = slots.map(([sqrtPriceX96, tick]) => {
+        const took = providedAt(sqrtPriceX96, p.tickLower, p.tickUpper, p.amount0Desired, p.amount1Desired)
+        return { tick, took, under: took.amount0 < mins.amount0Min || took.amount1 < mins.amount1Min }
+      })
+      const i = read.findIndex((r) => r.under)
+      if (i < 0) return other
+      const { tick, took } = read[i]!
+      const confirmed = read[0]!.under
+      return { tag: PROVIDE_MINIMUMS_REFUSED, confirmed, detail: `block ${blocks[i]} tick ${tick}: takes ${took.amount0}/${took.amount1}, minimums ${mins.amount0Min}/${mins.amount1Min}${confirmed ? '' : '; the latest block takes them again'}` }
     } catch (e) {
+      // A read or the arithmetic on what it returned failed: unclassified, never untagged.
       return { tag: VALIDATION_REFUSAL_UNCLASSIFIED, detail: `refused by ${policy}; spot not read: ${thrownSummary(e)}` }
     }
-    const under = slots.map(([sqrtPriceX96]) => {
-      const took = providedAt(sqrtPriceX96, p.tickLower, p.tickUpper, p.amount0Desired, p.amount1Desired)
-      return { took, under: took.amount0 < mins.amount0Min || took.amount1 < mins.amount1Min }
-    })
-    const i = under.findIndex((u) => u.under)
-    if (i < 0) return other
-    const { took } = under[i]!
-    return { tag: PROVIDE_MINIMUMS_REFUSED, confirmed: under[0]!.under, detail: `block ${blocks[i]} tick ${slots[i]![1]}: takes ${took.amount0}/${took.amount1}, minimums ${mins.amount0Min}/${mins.amount1Min}${under[0]!.under ? '' : '; the latest block takes them again'}` }
   }
 
   /**
@@ -1577,7 +1577,8 @@ export class Engine {
   private requoteRefused(op: OpRecord): boolean {
     const key = proposalKey(op.intent)
     const n = this.requotes.get(key) ?? 0
-    if (n >= PROVIDE_REQUOTES || op.nonce === undefined || op.nonceKey === undefined) return false
+    // Review of #556 round 2: an op without an on-chain expiry would pin every later op on another key for ever.
+    if (n >= PROVIDE_REQUOTES || op.nonce === undefined || op.nonceKey === undefined || op.expiresAt === undefined || op.expiresAt === null) return false
     this.requotes.set(key, n + 1)
     this.journal.move(op.opId, 'failed', 'RECON_UNINCLUDABLE', { requotePending: true }, `minimums refused at validation; quoted again by a new op on nonce ${op.nonce} (${n + 1} of ${PROVIDE_REQUOTES})`)
     this.released.push(this.journal.op(op.opId))
@@ -1585,20 +1586,44 @@ export class Engine {
   }
 
   /**
-   * Review of #556 (P1): before any op is signed, the op freed for a re-quote (`requotePending`, also when carried from
-   * an earlier engine) must be replaced on its own nonce. Null: sign (the pin is settled). Otherwise why the op about to
-   * be signed is dropped: another nonce key (the pin stays while the freed op can still execute), or the nonce moved
-   * (the freed op, or anything else, took it: the pin is settled and the next review decides from the chain). Past the
-   * freed op's expiry its calls revert wherever it lands, so the pin is settled without a check. The nonce about to be
-   * signed equals the chain's at the latest block (`signBlocker`), so the same nonce also means the freed op has not landed.
+   * Review of #556 (P1, round 2): before any op is signed, every op freed for a re-quote (`requotePending`, also those
+   * carried from earlier engines) must agree with it. Null: sign (the pins it replaces are settled). Otherwise why the op
+   * about to be signed is dropped. For each pin:
+   * - past its expiry its calls revert wherever it lands: settled, no check;
+   * - another nonce key: refused, the pin stays while it can still execute;
+   * - another nonce (the freed op, or anything else, took it): refused, the pin settled;
+   * - the same key and nonce: this op replaces it, settled once the op is cleared to sign.
+   * The nonce about to be signed is the EntryPoint's full nonce (key << 64 | sequence) read at the latest block
+   * (`signBlocker`), as journaled on the freed op; one whose key is not the engine's is refused outright. Every
+   * settlement goes through `journal.settleRequotePin`, so a restart (Engine.carried, the operator's state) never brings a
+   * settled pin back.
    */
   private replacementRefusal(nonce: bigint, nowTimestamp: bigint): string | null {
-    const pinned = this.released.find((o) => o.requotePending)
-    if (!pinned) return null
-    const expired = pinned.expiresAt !== undefined && pinned.expiresAt !== null && nowTimestamp > pinned.expiresAt
-    if (!expired && pinned.nonceKey !== this.nonceKey) return `${pinned.opId} was freed for a re-quote on nonce key ${pinned.nonceKey}; this op is on ${this.nonceKey}`
-    pinned.requotePending = false
-    if (!expired && pinned.nonce !== nonce) return `${pinned.opId} was freed for a re-quote on nonce ${pinned.nonce}; the account is at ${nonce}`
+    if (nonce >> 64n !== this.nonceKey) return `nonce ${nonce} is not on this engine's key ${this.nonceKey}`
+    const refusals: string[] = []
+    const replaced: OpRecord[] = []
+    for (const pinned of this.released.filter((o) => o.requotePending)) {
+      if (pinned.expiresAt === undefined || pinned.expiresAt === null || pinned.nonce === undefined || pinned.nonceKey === undefined) {
+        refusals.push(`${pinned.opId} was freed for a re-quote without a nonce or expiry`)
+        continue
+      }
+      if (nowTimestamp > pinned.expiresAt) {
+        this.journal.settleRequotePin(pinned)
+        continue
+      }
+      if (pinned.nonceKey !== this.nonceKey) {
+        refusals.push(`${pinned.opId} was freed for a re-quote on nonce key ${pinned.nonceKey}; this op is on ${this.nonceKey}`)
+        continue
+      }
+      if (pinned.nonce !== nonce) {
+        this.journal.settleRequotePin(pinned)
+        refusals.push(`${pinned.opId} was freed for a re-quote on nonce ${pinned.nonce}; the account is at ${nonce}`)
+        continue
+      }
+      replaced.push(pinned)
+    }
+    if (refusals.length) return refusals.join('; ')
+    for (const pinned of replaced) this.journal.settleRequotePin(pinned)
     return null
   }
 

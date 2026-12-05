@@ -10991,13 +10991,20 @@ export class Operator {
       }
       return o
     })
-    const key = (ops: readonly OpRecord[] | undefined) => (ops ?? []).map((o) => `${o.storedId}|${o.state}|${o.nonce}`).join(',')
-    if (key(carried) !== key(acc.carried)) {
+    if (carriedKey(carried) !== carriedKey(acc.carried)) {
       acc.carried = carried.length ? carried.map((o) => ({ ...o })) : undefined
       changed = true
     }
     if (changed) this.store.save()
   }
+}
+
+/**
+ * What of the carried ops is saved: a change of it saves them. otto/mamoru#564 (review of #556 round 2): includes the
+ * re-quote pin, so a pin settled since the last save is saved and a restart never brings it back.
+ */
+export function carriedKey(ops: readonly OpRecord[] | undefined): string {
+  return (ops ?? []).map((o) => `${o.storedId}|${o.state}|${o.nonce}|${o.requotePending === true ? 'pin' : ''}`).join(',')
 }
 
 /** GET /ops: failed engine ops with the same kind and code collapse into the newest one, with the summed count. */

@@ -8,6 +8,8 @@ import { quoteMint, sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { ACTION_POLICY_REFUSED, Engine, PROVIDE_MINIMUMS_REFUSED, PROVIDE_REQUOTES, VALIDATION_REFUSAL_UNCLASSIFIED } from './engine.ts'
 import { MemoryJournal, type OpRecord } from './journal.ts'
 
+const pin = (opId: string, key: bigint, expiresAt: bigint, seq = 108n): OpRecord => ({ opId, nonceKey: key, nonce: (key << 64n) | seq, expiresAt, requotePending: true }) as OpRecord
+
 const V3 = '0xDD2E387B748420C6501EC96Ec48F87cDEdf16749'
 const OTHER_POLICY = '0x1111111111111111111111111111111111111111'
 const PERMISSION_ID = `0x${'ab'.repeat(32)}`
@@ -33,16 +35,19 @@ const decision = () => ({ decisionId: `0xd${++seq}`, premiseHash: '0x01', reason
 
 const LATEST = 66519345n
 const NONCE_KEY = 7n
-const NONCE = 108n
+/** The EntryPoint's full nonce: key << 64 | sequence, as getNonce returns it and the engine journals it. */
+const NONCE = (NONCE_KEY << 64n) | 108n
+const onKey = (key: bigint, seq = 108n) => (key << 64n) | seq
 
 /** `spot`: one tick for every block, or the tick at a block, or a read that throws. */
-function setup(spot: number | ((block: bigint) => number)) {
+function setup(spot: number | ((block: bigint) => number), slot0?: () => readonly [bigint, number]) {
   const journal = new MemoryJournal()
   const settled: string[] = []
   const tickAt = typeof spot === 'number' ? () => spot : spot
   const client = {
     getBlockNumber: async () => LATEST,
     readContract: async ({ blockNumber }: { blockNumber: bigint }) => {
+      if (slot0) return slot0()
       const t = tickAt(blockNumber)
       return [sqrtRatioAtTick(t), t]
     },
@@ -58,11 +63,11 @@ function setup(spot: number | ((block: bigint) => number)) {
     settlePending: async (o: OpRecord) => void settled.push(o.opId),
   })
   /** One review's op, taken to `signed` and refused by the bundler with `message`. */
-  const review = async (message: string) => {
+  const review = async (message: string, signedWith: Partial<OpRecord> = { nonceKey: NONCE_KEY, nonce: NONCE, expiresAt: prepared.expiresAt }) => {
     const d = decision()
     const op = journal.propose(journal.recordDecision(d), 'positions')
     journal.move(op.opId, 'prepared', 'EHG_OK')
-    journal.move(op.opId, 'simulated', 'EHG_OK', { nonceKey: NONCE_KEY, nonce: NONCE, expiresAt: prepared.expiresAt })
+    journal.move(op.opId, 'simulated', 'EHG_OK', signedWith)
     journal.move(op.opId, 'signed', 'OP_SIGNED', { userOpHash: `0x${op.opId.replace('op-', '').padStart(64, '0')}` })
     await (engine as unknown as { bundlerRejected: (o: OpRecord, p: unknown, pr: unknown, m: string) => Promise<void> }).bundlerRejected(op, proposal, prepared, message)
     return journal.op(op.opId)
@@ -170,10 +175,10 @@ describe('review of #556: the op signed after a re-quote reuses the freed op\'s 
   test('another nonce key: dropped while the freed op can still execute; past its expiry the pin is settled', async () => {
     const { review, released, replacement } = setup(-60982)
     await review(refusedBy(V3))
-    expect(replacement(0n, 1_000n, NONCE_KEY + 1n)).toContain(`nonce key ${NONCE_KEY}`)
-    expect(replacement(0n, 1_000n, NONCE_KEY + 1n)).toContain(`nonce key ${NONCE_KEY}`)
+    expect(replacement(onKey(NONCE_KEY + 1n), 1_000n, NONCE_KEY + 1n)).toContain(`nonce key ${NONCE_KEY}`)
+    expect(replacement(onKey(NONCE_KEY + 1n), 1_000n, NONCE_KEY + 1n)).toContain(`nonce key ${NONCE_KEY}`)
     expect(released()[0]!.requotePending).toBe(true)
-    expect(replacement(0n, prepared.expiresAt + 1n, NONCE_KEY + 1n)).toBeNull()
+    expect(replacement(onKey(NONCE_KEY + 1n), prepared.expiresAt + 1n, NONCE_KEY + 1n)).toBeNull()
     expect(released()[0]!.requotePending).toBe(false)
   })
 
@@ -181,5 +186,60 @@ describe('review of #556: the op signed after a re-quote reuses the freed op\'s 
     const { released, replacement } = setup(-60982)
     released().push({ opId: 'op-9', nonce: NONCE, nonceKey: NONCE_KEY, expiresAt: prepared.expiresAt, requotePending: true } as OpRecord)
     expect(replacement(NONCE + 3n)).toContain('op-9 was freed for a re-quote')
+  })
+})
+
+describe('review of #556 round 2: every pin binds, every settlement is kept', () => {
+  test('two pins, the first expired: it is settled and the second, live on another key, still refuses', () => {
+    const { released, replacement } = setup(-60982)
+    released().push(pin('op-a', NONCE_KEY + 1n, 500n), pin('op-b', NONCE_KEY + 2n, 5_000n))
+    expect(replacement(NONCE, 1_000n)).toContain('op-b was freed for a re-quote on nonce key')
+    expect(released().map((o) => o.requotePending)).toEqual([false, true])
+  })
+
+  test('a replacement on the nonce of one pin is refused while another pin is live, and settles nothing it did not replace', () => {
+    const { released, replacement } = setup(-60982)
+    released().push(pin('op-a', NONCE_KEY, 5_000n), pin('op-b', NONCE_KEY + 1n, 5_000n))
+    expect(replacement(NONCE, 1_000n)).toContain('op-b')
+    expect(released().map((o) => o.requotePending)).toEqual([true, true])
+    expect(replacement(NONCE, 6_000n)).toBeNull()
+    expect(released().map((o) => o.requotePending)).toEqual([false, false])
+  })
+
+  test('a settled pin stays settled across a restart (the carried op as the operator saves and loads it)', async () => {
+    const first = setup(-60982)
+    await first.review(refusedBy(V3))
+    expect(first.replacement(NONCE)).toBeNull()
+    // The restart: the carried op through the state file's JSON (bigints kept), into a new engine.
+    const carried = JSON.parse(JSON.stringify(first.released(), (_k, v) => (typeof v === 'bigint' ? { $big: v.toString() } : v)), (_k, v) => (v && typeof v === 'object' && typeof v.$big === 'string' ? BigInt(v.$big) : v)) as OpRecord[]
+    const second = setup(-60982)
+    second.released().push(...carried)
+    expect(second.released()[0]!.requotePending).toBe(false)
+    expect(second.replacement(onKey(NONCE_KEY, 200n))).toBeNull()
+  })
+
+  test("a nonce not on the engine's key is refused (the full EntryPoint nonce, never a bare sequence)", () => {
+    const { released, replacement } = setup(-60982)
+    expect(replacement(108n)).toContain("is not on this engine's key")
+    released().push(pin('op-a', NONCE_KEY, 5_000n))
+    expect(replacement(onKey(NONCE_KEY))).toBeNull()
+  })
+
+  test('an op without an on-chain expiry is never freed for a re-quote (it would pin other keys for ever)', async () => {
+    const { settled, review, released } = setup(-60982)
+    const op = await review(refusedBy(V3), { nonceKey: NONCE_KEY, nonce: NONCE })
+    expect(op.expiresAt).toBeUndefined()
+    expect(op.state).toBe('pending_reconciliation')
+    expect(settled).toEqual([op.opId])
+    expect(released()).toEqual([])
+  })
+
+  test('a malformed slot0 answer (the arithmetic on it throws) leaves the refusal unclassified, not untagged', async () => {
+    const { journal, settled, review, released } = setup(0, () => undefined as never)
+    const op = await review(refusedBy(V3))
+    expect(op.state).toBe('pending_reconciliation')
+    expect(settled).toEqual([op.opId])
+    expect(released()).toEqual([])
+    expect(journal.transitions.find((t) => t.code === 'BUNDLER_REJECTED')?.detail).toStartWith(`${VALIDATION_REFUSAL_UNCLASSIFIED} refused by ${V3}; spot not read`)
   })
 })

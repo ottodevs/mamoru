@@ -131,6 +131,16 @@ export class MemoryJournal {
     return op
   }
 
+  /**
+   * otto/mamoru#564 (review of #556 round 2): an op freed for a re-quote no longer binds the next op (replaced on its
+   * nonce, its nonce taken, or expired). Kept on the record itself, which is what this journal holds, what
+   * Engine.carried hands on and what the operator stores (its carried key includes the flag), so a restart never brings
+   * the pin back. Its state does not change (it is terminal).
+   */
+  settleRequotePin(op: OpRecord): void {
+    op.requotePending = false
+  }
+
   move(opId: string, to: OpState, code: ReasonCode, patch: Partial<OpRecord> = {}, detail?: string): OpRecord {
     const op = this.op(opId)
     const check = checkTransition(op.state, to, code)
