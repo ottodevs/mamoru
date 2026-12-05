@@ -198,7 +198,8 @@ export function guardApr(days: readonly GuardAprDay[] | undefined): StatsAprPoin
     if (p) point.apr = round((p.earned / p.capital) * 365 * 100, 'pct')
     const w: GuardAprDay[] = []
     for (let j = i - 6; j <= i; j++) if (byIndex.has(j)) w.push(byIndex.get(j)!)
-    if (w.length >= minWindowDays(7) && enoughOwners(new Set(w.flatMap((x) => [...x.owners])).size)) point.apr7d = round(aprOf(w), 'pct')
+    // Only once the series spans 7 calendar days, as the snapshot figure (aprWindowFigure: a shorter history is withheld).
+    if (i >= first + 6 && w.length >= minWindowDays(7) && enoughOwners(new Set(w.flatMap((x) => [...x.owners])).size)) point.apr7d = round(aprOf(w), 'pct')
     // A gap day with no 7-day figure either carries nothing: it is left to the page's empty slot.
     if (point.apr !== undefined || point.apr7d !== undefined) out.push(point)
   }
@@ -234,9 +235,11 @@ export function guardStats(input: GuardInput): StatsView {
   if (earnedPerDay.length) series.earnedPerDay = earnedPerDay
   if (totalDeposits.length) series.totalDeposits = totalDeposits
   const aprWindow: NonNullable<StatsView['aprWindow']> = {}
+  // A window goes out with its published average, or alone as the reason the average is withheld (too few days, on
+  // fresh data); never beside an average withheld for another reason (review of 78bc4da).
   for (const key of ['apr7d', 'apr30d'] as const) {
     const w = input.aprWindow?.[key]
-    if (isWindow(w)) aprWindow[key] = { days: w.days, of: w.of, min: w.min }
+    if (isWindow(w) && (snapshots[key] || (w.days < w.min && fresh(input.snapshots[key]?.dataAsOf ?? null, now)))) aprWindow[key] = { days: w.days, of: w.of, min: w.min }
   }
   // The view's time is its oldest chain read; the accounts count is read at request time and does not set it.
   const since = snapshots.totalEarned && input.since && /^\d{4}-\d{2}-\d{2}$/.test(input.since) ? input.since : undefined
@@ -251,8 +254,14 @@ export function guardStats(input: GuardInput): StatsView {
 export function withoutStale(view: StatsView, now: Date): StatsView {
   const ok = (at: string | null) => at !== null && now.getTime() - Date.parse(at) <= STALE_MS
   const snapshots = Object.fromEntries(Object.entries(view.snapshots).filter(([k, f]) => k === 'totalAccounts' || ok(f.dataAsOf))) as StatsView['snapshots']
-  const { since, ...rest } = view
-  return { ...rest, ...(since && snapshots.totalEarned ? { since } : {}), snapshots, distributions: ok(view.dataAsOf) ? view.distributions : {} }
+  const { since, aprWindow, ...rest } = view
+  // otto/mamoru#518: an average's window leaves with its figure, or with the view's data when it is the reason alone.
+  const windows: NonNullable<StatsView['aprWindow']> = {}
+  for (const key of ['apr7d', 'apr30d'] as const) {
+    const w = aprWindow?.[key]
+    if (w && (snapshots[key] || (w.days < w.min && ok(view.dataAsOf)))) windows[key] = w
+  }
+  return { ...rest, ...(since && snapshots.totalEarned ? { since } : {}), snapshots, ...(Object.keys(windows).length ? { aprWindow: windows } : {}), distributions: ok(view.dataAsOf) ? view.distributions : {} }
 }
 
 const published = (f: unknown): f is StatsFigure =>

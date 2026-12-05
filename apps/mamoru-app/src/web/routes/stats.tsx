@@ -82,6 +82,8 @@ export const statsCopy = {
   ...windowCopy,
   gapApr: 'No data points on this date. The 7-day average here comes from the days around it.',
   gapDay: 'No data points on this date.',
+  /** otto/mamoru#518 (review of 78bc4da): a gap day with too few days around it for a 7-day figure either. */
+  gapAprNone: 'No data points on this date, and too few days around it for a 7-day average.',
   failed: 'Stats did not load.',
   retry: 'Try again',
   source: (at: string) =>
@@ -351,7 +353,7 @@ function AprBlock({ apr, asOf }: { apr: NonNullable<StatsView['series']['apr']>;
                   {pct(r.apr7d)} <span className="sx-tip-sub">7-day average</span>
                 </b>
               ) : null}
-              {r.apr !== undefined ? `${pct(r.apr)} that day` : <span className="sx-tip-gap">{statsCopy.gapApr}</span>}
+              {r.apr !== undefined ? `${pct(r.apr)} that day` : <span className="sx-tip-gap">{r.apr7d !== undefined ? statsCopy.gapApr : statsCopy.gapAprNone}</span>}
             </>
           )}
         />
