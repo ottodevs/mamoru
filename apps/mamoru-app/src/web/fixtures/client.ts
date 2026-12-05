@@ -5,7 +5,7 @@ import { poolsResponse } from './pools.ts'
 import { rowanAfterMove } from './rowan-after.ts'
 import { rowanFlight, type FlightStage } from './transfer.ts'
 import { rowanFunding, rowanToday, dashboardV23, dashboardV23TwoVaults, v23OlderOps, v23Ops, v23PlanOps, V23_POOLS, V23_TWO_VAULT_POOLS, V23_SAVINGS_USD, withMonadOnlyPositions, withMonadPosition, withoutMoney, withStaleMonad, withStuckTransfer, withUnreadMonad, type RowanMoment } from './money.ts'
-import { fixtureStats, gapFixtureStats, staleFixtureStats } from './stats.ts'
+import { fixtureStats, gapFixtureStats, shortFixtureStats, staleFixtureStats } from './stats.ts'
 import { benchmarkSeries, type BenchFlow } from '../lib/benchmark.ts'
 import { usd } from '../lib/money.ts'
 import { savingsMax } from '../lib/withdraw-tiers.ts'
@@ -581,8 +581,8 @@ export const fixtureClient: ApiClient = {
     }),
   // otto/mamoru#129: a few cents of uncollected fees, nothing collected yet (true of every live account on 15 Oct).
   // ?stalestats (otto/mamoru#518): the 30-day APR withheld now, its last published value from yesterday.
-  // &aprgap (otto/mamoru#518): one incomplete day inside the series.
-  stats: () => delay(((v) => (param('aprgap') ? gapFixtureStats(v) : v))(param('stalestats') ? staleFixtureStats(Date.now(), param('stalehero')) : fixtureStats)),
+  // &aprgap (otto/mamoru#518): one incomplete day inside the series; &aprshort: too few days for the 30-day APR.
+  stats: () => delay(((v) => (param('aprshort') ? shortFixtureStats(v) : param('aprgap') ? gapFixtureStats(v) : v))(param('stalestats') ? staleFixtureStats(Date.now(), param('stalehero')) : fixtureStats)),
   // Spec 013: a month of closes, deposits on three days and a slow rise from fees and vault yield.
   valueSeries: () => {
     const start = Date.UTC(2026, 9, 12)

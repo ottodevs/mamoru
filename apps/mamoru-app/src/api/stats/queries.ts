@@ -8,7 +8,7 @@
 import type { Db } from '../env.ts'
 import { loadEarned } from '../earned.ts'
 import { loadValueSeries } from '../accounts/value-series.ts'
-import { aprRun } from './privacy.ts'
+import { aprWindowFigure } from './privacy.ts'
 import type { GuardAprDay, GuardDepositsDay, GuardEarnedDay, GuardFigure, GuardInput, GuardSlice, GuardSplit } from './privacy.ts'
 
 const USD = 1_000_000
@@ -424,17 +424,11 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   }
   const allDays = dayList(perChainDays(null), allKnownFrom, [...chainsWithAccounts])
   const aprAll = aprDays(null)
-  // S6: the 7-day figure of the last day, from the same series privacy.ts guards.
-  // An incomplete trailing day is skipped (as the series do), so one unpriced day does not withhold the figure.
-  const last7 = aprRun(aprAll).slice(-7)
-  const s6Complete = last7.length === 7
-  const s6 = s6Complete ? (last7.reduce((a, d) => a + d.earned, 0) / last7.reduce((a, d) => a + d.capital, 0)) * 365 * 100 : Number.NaN
-  const s6Owners = new Set(last7.flatMap((d) => [...d.owners]))
-  // S6b: the same rate over 30 days (the Portfolio's window); withheld until 30 contiguous valid days exist.
-  const last30 = aprRun(aprAll).slice(-30)
-  const s6bComplete = last30.length === 30
-  const s6b = s6bComplete ? (last30.reduce((a, d) => a + d.earned, 0) / last30.reduce((a, d) => a + d.capital, 0)) * 365 * 100 : Number.NaN
-  const s6bOwners = new Set(last30.flatMap((d) => [...d.owners]))
+  // S6 and S6b: the APR over the last 7 and 30 closed days, from the same series privacy.ts guards. otto/mamoru#518
+  // (Ot, 5 Dec): over the days of the window that have data points; a day without them is left out (and counted in
+  // aprWindow), and the figure is withheld only under half the window.
+  const s6 = aprWindowFigure(aprAll, 7)
+  const s6b = aprWindowFigure(aprAll, 30)
 
   return {
     now,
@@ -446,8 +440,8 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
       idleCapital: fig(s3.total / USD, s3.owners(FUNDED), snapshotComplete),
       earned24h: fig(last24 / USD, dayOwners.owners(EARNED_FLOOR), dayComplete, earnedAsOf),
       totalEarned: fig(total / USD, totalOwners.owners(EARNED_FLOOR), totalComplete, earnedAsOf),
-      apr7d: fig(s6, s6Owners, s6Complete, dataAsOf, s6Complete ? undefined : `run ${last7.length} of 7 days`),
-      apr30d: fig(s6b, s6bOwners, s6bComplete, dataAsOf, s6bComplete ? undefined : `run ${last30.length} of 30 days`),
+      apr7d: fig(s6.value, s6.owners, s6.complete, dataAsOf, s6.note),
+      apr30d: fig(s6b.value, s6b.owners, s6b.complete, dataAsOf, s6b.note),
       // A count from the accounts table, read now: its time is the request's.
       totalAccounts: fig(totalAccounts.size, totalAccounts, true, now.toISOString()),
       averageAccount: fig(funded.length ? s1.total / USD / funded.length : Number.NaN, fundedOwners, snapshotComplete),
@@ -466,6 +460,7 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
     },
     earnedPerDay: allDays.map((d): GuardEarnedDay => ({ day: d.day, usd: d.earned.total / USD, collectedUsd: d.collected.total / USD, owners: d.earned.owners(EARNED_FLOOR), collectors: d.collected.owners(EARNED_FLOOR), complete: d.complete })),
     since: allKnownFrom,
+    aprWindow: { ...(s6.window ? { apr7d: s6.window } : {}), ...(s6b.window ? { apr30d: s6b.window } : {}) },
     totalDeposits: allDays.map((d): GuardDepositsDay => ({ day: d.day, usd: d.deposits.total / USD, owners: d.deposits.owners(FUNDED), complete: d.complete })),
   }
 }

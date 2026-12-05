@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { guardApr, guardSplit, aprRun, guardStats, validRun, validSuffix, withoutStale, type GuardAprDay, type GuardInput } from '../../src/api/stats/privacy.ts'
+import { aprWindowFigure, guardApr, guardSplit, aprRun, guardStats, minWindowDays, validRun, validSuffix, withoutStale, type GuardAprDay, type GuardInput } from '../../src/api/stats/privacy.ts'
 
 // Spec 013 STATS-R9 with amendment A1: k >= 3 allow-if; withheld = absent; slices below k merged into "Other".
 
@@ -93,17 +93,28 @@ describe('series', () => {
     expect(published.some((p) => p.day < '2026-10-21')).toBe(false)
   })
 
-  test('#518: an incomplete day inside the APR series is a gap: the days before it stay, and no 7-day figure spans it', () => {
+  test('#518: an incomplete day inside the APR series is a gap: the days before it stay, and the 7-day figure averages the days around it', () => {
     // Beta, 5 Dec: one unpriced vault interval made 3 Dec incomplete, and APR over time kept only 4 Dec.
     const days = [...Array.from({ length: 9 }, (_, i) => day(i + 1, 0.1, 365)), day(10, 1, 100, 5, false), ...Array.from({ length: 7 }, (_, i) => day(i + 11, 0.2, 365))]
     const a = guardApr(days)!
-    expect(a.map((p) => p.day)).toEqual(days.filter((d) => d.complete).map((d) => d.day))
+    expect(a.map((p) => p.day)).toEqual(days.map((d) => d.day))
     expect(a.find((p) => p.day === '2026-11-09')).toEqual({ day: '2026-11-09', apr: 10, apr7d: 10 })
-    // 11 to 16 Nov: their 7 days include the 10 Nov gap, so no 7-day figure; 17 Nov has 7 clean days again.
-    for (const d of ['2026-11-11', '2026-11-16']) expect(a.find((p) => p.day === d)?.apr7d).toBeUndefined()
+    // 10 Nov has no data points: no daily point, its 7-day figure from 4 to 9 Nov (6 of 7 days).
+    expect(a.find((p) => p.day === '2026-11-10')).toEqual({ day: '2026-11-10', apr7d: 10 })
+    // 11 Nov: 5 to 11 Nov without 10 Nov, capital-weighted: (5 x 0.1 + 0.2) / (6 x 365) a year.
+    expect(a.find((p) => p.day === '2026-11-11')).toEqual({ day: '2026-11-11', apr: 20, apr7d: 11.7 })
     expect(a.find((p) => p.day === '2026-11-17')).toEqual({ day: '2026-11-17', apr: 20, apr7d: 20 })
     // A complete day the owner guard withholds still ends the series (no differencing around it).
     expect(guardApr([day(1, 1, 100), day(2, 1, 100, 2), day(3, 1, 100, 5, false), day(4, 1, 100)])?.map((p) => p.day)).toEqual(['2026-11-04'])
+  })
+
+  test('#518: the 7-day figure needs 4 of its 7 days; a gap day with neither figure is left to the page', () => {
+    // 1 to 3 Nov, then 4 to 7 Nov missing, then 8 Nov: 8 Nov's window (2 to 8 Nov) holds 3 published days.
+    const days = [day(1, 0.1, 365), day(2, 0.1, 365), day(3, 0.1, 365), ...[4, 5, 6, 7].map((d) => day(d, 0, 0, 0, false)), day(8, 0.1, 365)]
+    const a = guardApr(days)!
+    expect(minWindowDays(7)).toBe(4)
+    expect(a.map((p) => p.day)).toEqual(['2026-11-01', '2026-11-02', '2026-11-03', '2026-11-08'])
+    expect(a.every((p) => p.apr7d === undefined)).toBe(true)
   })
 
   test('validRun drops up to 3 invalid trailing points, then keeps the run; a hole inside cuts the run; a longer tail is stale', () => {
@@ -113,5 +124,59 @@ describe('series', () => {
     expect(validRun([1, 1, 1, 0, 0, 0, 0], ok)).toEqual([])
     expect(validRun([1, 1], ok)).toEqual([1, 1])
     expect(guardApr([day(1, 1, 100), day(2, 1, 100, 5, false)])?.map((p) => p.day)).toEqual(['2026-11-01'])
+  })
+})
+
+describe('#518 APR averages over the days with data points', () => {
+  const day = (d: number, earned: number, capital: number, n = 5, complete = true): GuardAprDay => ({ day: new Date(Date.UTC(2026, 9, 31 + d)).toISOString().slice(0, 10), earned, capital, owners: users(n), complete })
+  const month = (bad: (i: number) => boolean) => Array.from({ length: 30 }, (_, i) => (bad(i) ? day(i + 1, 5, 100, 0, false) : day(i + 1, 0.1, 365)))
+
+  test('full window: every day counts, no window note', () => {
+    const f = aprWindowFigure(month(() => false), 30)
+    expect(f.complete).toBe(true)
+    expect(f.value).toBeCloseTo(10, 9)
+    expect(f.window).toBeUndefined()
+    const v = guardStats({ ...empty(), snapshots: { apr30d: { ...f, dataAsOf: AS_OF } }, aprWindow: {} })
+    expect(v.snapshots.apr30d).toEqual({ value: 10, dataAsOf: AS_OF })
+    expect(v.aprWindow).toBeUndefined()
+  })
+
+  test('one gap: the average is over the other 29 days and says so', () => {
+    const f = aprWindowFigure(month((i) => i === 12), 30)
+    // The incomplete day (5 on 100, 1825%) is left out, not averaged in.
+    expect(f).toMatchObject({ complete: true, window: { days: 29, of: 30, min: 15 } })
+    expect(f.value).toBeCloseTo(10, 9)
+    const v = guardStats({ ...empty(), snapshots: { apr30d: { ...f, dataAsOf: AS_OF } }, aprWindow: { apr30d: f.window! } })
+    expect(v.snapshots.apr30d).toEqual({ value: 10, dataAsOf: AS_OF })
+    expect(v.aprWindow).toEqual({ apr30d: { days: 29, of: 30, min: 15 } })
+    // A day the owner guard withholds is left out the same way.
+    expect(aprWindowFigure([...month(() => false).slice(0, 29), day(30, 1, 100, 2)], 30)).toMatchObject({ complete: true, window: { days: 29 } })
+  })
+
+  test('many gaps below the minimum: withheld, with the count of days as the reason', () => {
+    const f = aprWindowFigure(month((i) => i % 2 === 0 || i === 1), 30)
+    expect(f.complete).toBe(false)
+    expect(f.note).toBe('days 14 of 30')
+    expect(f.window).toEqual({ days: 14, of: 30, min: 15 })
+    const v = guardStats({ ...empty(), snapshots: { apr30d: { ...f, dataAsOf: AS_OF } }, aprWindow: { apr30d: f.window! } })
+    expect(v.snapshots.apr30d).toBeUndefined()
+    expect(v.aprWindow).toEqual({ apr30d: { days: 14, of: 30, min: 15 } })
+    // Exactly half the window is enough.
+    expect(aprWindowFigure(month((i) => i % 2 === 0), 30)).toMatchObject({ complete: true, window: { days: 15 } })
+  })
+
+  test('a late daily close (up to 3 incomplete days at the end) moves the window back; more than 3 is stale, withheld', () => {
+    const late = [day(0, 0.1, 365), ...month(() => false), day(31, 0, 0, 0, false)]
+    expect(aprWindowFigure(late, 30)).toMatchObject({ complete: true })
+    expect(aprWindowFigure(late, 30).window).toBeUndefined()
+    const stale = [...month(() => false), ...[31, 32, 33, 34].map((d) => day(d, 0, 0, 0, false))]
+    expect(aprWindowFigure(stale, 30)).toMatchObject({ complete: false })
+  })
+
+  test('a history shorter than the window is withheld as before; malformed windows never leave the guard', () => {
+    expect(aprWindowFigure(month(() => false).slice(0, 20), 30)).toMatchObject({ complete: false, note: 'history 20 of 30 days' })
+    expect(aprWindowFigure(month(() => false).slice(0, 20), 30).window).toBeUndefined()
+    const bad = guardStats({ ...empty(), aprWindow: { apr30d: { days: 30, of: 30, min: 15 }, apr7d: { days: 2.5, of: 7, min: 4 } } })
+    expect(bad.aprWindow).toBeUndefined()
   })
 })

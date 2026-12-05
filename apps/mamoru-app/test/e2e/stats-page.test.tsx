@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { StatsView } from '@mamoru/domain'
-import { fixtureStats } from '../../src/web/fixtures/stats.ts'
-import { StatsBody, withGaps } from '../../src/web/routes/stats.tsx'
+import { fixtureStats, gapFixtureStats, shortFixtureStats } from '../../src/web/fixtures/stats.ts'
+import { StatsBody, statsCopy, withGaps } from '../../src/web/routes/stats.tsx'
 import { render } from './render.ts'
 
 // Stats v4 (otto/mamoru#474, with #435 and #455): the approved order, and nothing the API did not send.
@@ -64,5 +64,26 @@ describe('Stats page', () => {
     const { text } = render(<StatsBody v={v} />)
     expect(text).toContain('By chain Base $9,431 96%')
     expect(text).not.toContain('By asset')
+  })
+  test('#518 (Ot, 5 Dec): every day complete, the APR card has no window note', () => {
+    const { html, text } = render(<StatsBody v={fixtureStats} />)
+    expect(text).toContain('APR · 30-day avg')
+    expect(html).not.toContain('stats-apr30d-window')
+    expect(text).not.toMatch(/of 30 days/)
+  })
+  test('#518: one day without data points, the 30-day APR shows, with how many days it averages', () => {
+    const { html, text } = render(<StatsBody v={gapFixtureStats(fixtureStats)} />)
+    expect(text).toContain('44.6%')
+    expect(html).toContain('data-testid="stats-apr30d-window"')
+    expect(text).toContain('Average of 29 of 30 days')
+    expect(statsCopy.windowNoteTip({ days: 29, of: 30, min: 15 })).toBe('1 date in the last 30 days had no data points, so this average uses the 29 days that do. That date leaves the average once it is more than 30 days old.')
+    expect(text).not.toContain('n/a')
+  })
+  test('#518: under half the window with data points, the card keeps n/a and says why', () => {
+    const { text } = render(<StatsBody v={shortFixtureStats(fixtureStats)} />)
+    expect(text).toContain('APR · 30-day avg')
+    expect(text).toContain('n/a')
+    expect(text).toContain('12 of 30 days with data')
+    expect(statsCopy.windowShortTip({ days: 12, of: 30, min: 15 })).toBe('Only 12 of the last 30 days have data points, too few for a fair average. It comes back by itself once 15 days do.')
   })
 })

@@ -9,7 +9,17 @@ export type StatsFigure = { value: number; dataAsOf: string }
 /** One slice of a distribution: USD (whole dollars) and its share of the whole, in percent (one decimal). */
 export type StatsSlice = { key: string; usd: number; pct: number }
 
-export type StatsAprPoint = { day: string; apr: number; apr7d?: number }
+/**
+ * One day of APR over time. otto/mamoru#518: `apr` is absent on a day inside the series that has no data points (its
+ * figures are not all known); such a day carries only `apr7d`, averaged from the published days around it.
+ */
+export type StatsAprPoint = { day: string; apr?: number; apr7d?: number }
+
+/**
+ * otto/mamoru#518: how many days of an average's window had data points (`days` of `of`). Sent only when some day was
+ * missing. The average is published only with at least `min` days; below that the figure is withheld and this says why.
+ */
+export type StatsWindow = { days: number; of: number; min: number }
 
 export type StatsSnapshots = {
   /** S1: idle + positions + vaults + uncollected fees + USDC in flight, every chain. */
@@ -49,6 +59,8 @@ export type StatsView = {
    * Absent when every figure is published, or none was ever.
    */
   last?: StatsSnapshots
+  /** otto/mamoru#518: the APR averages whose window was missing a day: the days counted (counts only, no amount). */
+  aprWindow?: { apr7d?: StatsWindow; apr30d?: StatsWindow }
   /** D1 by token, D2 by chain, D3 by place. Slices backed by < 3 owners are merged into "Other". */
   distributions: { byToken?: StatsSlice[]; byChain?: StatsSlice[]; byPlace?: StatsSlice[] }
   series: {

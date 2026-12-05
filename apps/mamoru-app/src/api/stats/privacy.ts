@@ -5,10 +5,10 @@
 // "not counted" state. Distributions merge slices below k into "Other"; while "Other" is itself below k, the smallest
 // shown slice joins it (so a hidden slice can never be read as the total minus the rest); if no slice is left to join,
 // the whole split is withheld.
-// APR series keep their longest run of valid days ending at the last one; the Total value and Earned per day series
-// skip incomplete days as gaps but still end at a day the owner guard withholds (otto/mamoru#474). Accepted on purpose (owners' decisions): the
+// The APR, Total value and Earned per day series skip incomplete days as gaps but still end at a day the owner guard
+// withholds (otto/mamoru#474, #518); APR averages count the days of their window that have data points (#518). Accepted on purpose (owners' decisions): the
 // largest account's value (S9) and the accounts count (S7) are exact, and two readings can be subtracted (plan §3.7).
-import type { StatsAprPoint, StatsFigure, StatsSlice, StatsSnapshots, StatsView } from '@mamoru/domain'
+import type { StatsAprPoint, StatsFigure, StatsSlice, StatsSnapshots, StatsView, StatsWindow } from '@mamoru/domain'
 
 export const MIN_OWNERS = 3
 export const STALE_MS = 60 * 60 * 1000
@@ -41,6 +41,8 @@ export type GuardInput = {
   totalDeposits: GuardDepositsDay[]
   /** The first day of the daily history (the earned figures count from it). */
   since?: string | null
+  /** otto/mamoru#518: the APR averages' windows, from aprWindowFigure (published only when a day was missing). */
+  aprWindow?: Partial<Record<'apr7d' | 'apr30d', StatsWindow>>
 }
 
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
@@ -145,25 +147,66 @@ const DAY_MS = 86_400_000
 const dayIndex = (day: string): number => Math.round(Date.parse(`${day}T00:00:00Z`) / DAY_MS)
 
 /**
- * Daily APR (percent) and, once 7 valid days exist, the 7-day figure from 7-day sums (capital-weighted, no compounding).
+ * otto/mamoru#518 (Ot, 5 Dec): the fewest days with data points an average over `of` days needs: half the window,
+ * rounded up (4 of 7, 15 of 30). Below it the average is withheld, with the reason.
+ */
+export const minWindowDays = (of: number): number => Math.ceil(of / 2)
+
+const aprOf = (w: readonly GuardAprDay[]): number => (w.reduce((a, x) => a + x.earned, 0) / w.reduce((a, x) => a + x.capital, 0)) * 365 * 100
+
+/**
+ * otto/mamoru#518 (Ot, 5 Dec): an APR snapshot figure over the last `of` closed days (S6: 7, S6b: 30), capital-weighted.
+ * It is computed over the days of that window that have data points (complete and backed by 3 owners); a day without
+ * them is left out, not a reason to withhold the whole figure. `window` says how many days it covers when one was
+ * missing. Under minWindowDays, or with a history shorter than the window, it is not complete and the note says why.
+ * As before, up to MAX_TRAILING_GAP incomplete days at the end (a daily close not written yet) move the window back
+ * instead of counting as missing, so a late close does not put a note on the card every night.
+ */
+export function aprWindowFigure(days: readonly GuardAprDay[], of: number): { value: number; owners: Set<string>; complete: boolean; note?: string; window?: StatsWindow } {
+  let end = days.length
+  while (end > 0 && days.length - end < MAX_TRAILING_GAP && !days[end - 1]!.complete) end--
+  const span = days.slice(0, end).slice(-of)
+  const valid = span.filter(aprOk)
+  const owners = new Set(valid.flatMap((d) => [...d.owners]))
+  const min = minWindowDays(of)
+  // More incomplete days at the end than that: the data is stale, not a gap; the figure for now is withheld.
+  if (end > 0 && !days[end - 1]!.complete) return { value: Number.NaN, owners, complete: false, note: `stale: over ${MAX_TRAILING_GAP} trailing days incomplete` }
+  if (span.length < of) return { value: Number.NaN, owners, complete: false, note: `history ${span.length} of ${of} days` }
+  const window = valid.length < of ? { days: valid.length, of, min } : undefined
+  if (valid.length < min) return { value: Number.NaN, owners, complete: false, note: `days ${valid.length} of ${of}`, window }
+  return { value: aprOf(valid), owners, complete: true, ...(window ? { window } : {}) }
+}
+
+/**
+ * Daily APR (percent) and its 7-day figure from 7-day sums (capital-weighted, no compounding).
  * otto/mamoru#518 (beta, 5 Dec): an incomplete day (one unpriced vault interval on 3 Dec) is a gap, as in EARNED PER
- * DAY: that day has no point and the days before it stay. A complete day withheld by the owner guard still ends the
- * series there (seriesDays). The 7-day figure is given only on a day whose 7 calendar days are all published, so it
- * never spans a gap.
+ * DAY: that day has no daily point and the days before it stay. A complete day withheld by the owner guard still ends
+ * the series there (seriesDays). Ot, 5 Dec: the 7-day figure averages the published days of its 7 calendar days, given
+ * only with at least minWindowDays(7) of them; a gap day inside the series gets a point with that figure alone
+ * (averaged from the days around it), so the line keeps going and the page can mark the date.
  */
 export function guardApr(days: readonly GuardAprDay[] | undefined): StatsAprPoint[] | undefined {
   const run = seriesDays(days ?? [], aprOk, (p) => !p.complete)
   if (!run.length) return undefined
-  return run.map((p, i) => {
-    const point: StatsAprPoint = { day: p.day, apr: round((p.earned / p.capital) * 365 * 100, 'pct') }
-    if (i >= 6 && dayIndex(p.day) - dayIndex(run[i - 6]!.day) === 6) {
-      const w = run.slice(i - 6, i + 1)
-      const owners = new Set(w.flatMap((x) => [...x.owners]))
-      if (enoughOwners(owners.size)) point.apr7d = round((w.reduce((a, x) => a + x.earned, 0) / w.reduce((a, x) => a + x.capital, 0)) * 365 * 100, 'pct')
-    }
-    return point
-  })
+  const byIndex = new Map(run.map((p) => [dayIndex(p.day), p]))
+  const first = dayIndex(run[0]!.day)
+  const last = dayIndex(run[run.length - 1]!.day)
+  const out: StatsAprPoint[] = []
+  for (let i = first; i <= last; i++) {
+    const p = byIndex.get(i)
+    const point: StatsAprPoint = { day: new Date(i * DAY_MS).toISOString().slice(0, 10) }
+    if (p) point.apr = round((p.earned / p.capital) * 365 * 100, 'pct')
+    const w: GuardAprDay[] = []
+    for (let j = i - 6; j <= i; j++) if (byIndex.has(j)) w.push(byIndex.get(j)!)
+    if (w.length >= minWindowDays(7) && enoughOwners(new Set(w.flatMap((x) => [...x.owners])).size)) point.apr7d = round(aprOf(w), 'pct')
+    // A gap day with no 7-day figure either carries nothing: it is left to the page's empty slot.
+    if (point.apr !== undefined || point.apr7d !== undefined) out.push(point)
+  }
+  return out
 }
+
+const isWindow = (w: unknown): w is StatsWindow =>
+  typeof w === 'object' && w !== null && [w as StatsWindow].every((x) => Number.isInteger(x.days) && Number.isInteger(x.of) && Number.isInteger(x.min) && x.days >= 0 && x.days < x.of && x.min > 0 && x.min <= x.of)
 
 export function guardStats(input: GuardInput): StatsView {
   const now = input.now
@@ -190,10 +233,15 @@ export function guardStats(input: GuardInput): StatsView {
   if (all) series.apr = { all, ...(base ? { base } : {}), ...(monad ? { monad } : {}) }
   if (earnedPerDay.length) series.earnedPerDay = earnedPerDay
   if (totalDeposits.length) series.totalDeposits = totalDeposits
+  const aprWindow: NonNullable<StatsView['aprWindow']> = {}
+  for (const key of ['apr7d', 'apr30d'] as const) {
+    const w = input.aprWindow?.[key]
+    if (isWindow(w)) aprWindow[key] = { days: w.days, of: w.of, min: w.min }
+  }
   // The view's time is its oldest chain read; the accounts count is read at request time and does not set it.
   const since = snapshots.totalEarned && input.since && /^\d{4}-\d{2}-\d{2}$/.test(input.since) ? input.since : undefined
   const times = Object.entries(snapshots).filter(([k]) => k !== 'totalAccounts').map(([, f]) => f.dataAsOf).sort()
-  return { dataAsOf: times[0] ?? null, ...(since ? { since } : {}), snapshots, distributions, series }
+  return { dataAsOf: times[0] ?? null, ...(since ? { since } : {}), snapshots, ...(Object.keys(aprWindow).length ? { aprWindow } : {}), distributions, series }
 }
 
 /**

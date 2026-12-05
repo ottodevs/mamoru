@@ -2,7 +2,7 @@
 // Mamoru account added up, public, no session. Total value and where it sits, what it earns, whether the return holds,
 // then the accounts. A block whose figures the API did not send (incomplete, stale or backed by fewer than 3 accounts)
 // is not drawn.
-import type { StatsFigure, StatsSlice, StatsView } from '@mamoru/domain'
+import type { StatsFigure, StatsSlice, StatsView, StatsWindow } from '@mamoru/domain'
 import { Link } from '@tanstack/react-router'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useSession, useStats } from '../api/queries.ts'
@@ -11,6 +11,7 @@ import { TopNav } from '../components/nav.tsx'
 import { SiteFooter } from '../components/site-footer.tsx'
 import { TabHead, TabSkeleton } from '../components/tabs.tsx'
 import { InfoPopover } from '../components/ui.tsx'
+import { windowCopy, windowState } from '../lib/apr-window.ts'
 import '../stats.css'
 
 const usd = (v: number) => (Math.abs(v) >= 100 ? `$${Math.round(v).toLocaleString('en-US')}` : `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
@@ -77,6 +78,10 @@ export const statsCopy = {
   /** otto/mamoru#518 (prototype v26e): a card showing its last value because the figure is withheld now. */
   staleLabel: 'Not updated',
   stale: (at: string) => `Not updated since ${at}. This is the last value Mamoru could confirm; it updates by itself when fresh data arrives.`,
+  /** otto/mamoru#518 (Ot, 5 Dec): an average over the days of its window that have data points. */
+  ...windowCopy,
+  gapApr: 'No data points on this date. The 7-day average here comes from the days around it.',
+  gapDay: 'No data points on this date.',
   failed: 'Stats did not load.',
   retry: 'Try again',
   source: (at: string) =>
@@ -214,6 +219,20 @@ type FigureItem = {
   fmt: (v: number) => string
   /** otto/mamoru#518: never dropped; withheld with no value ever published, it says n/a. */
   keep?: boolean
+  /** otto/mamoru#518: an average's window when a day had no data points: how many days it covers, or why it is withheld. */
+  window?: StatsWindow
+}
+
+/** otto/mamoru#518: the faint line under an average: the days it covers when one was missing, or why it is not shown. */
+function WindowNote({ w, published, id }: { w?: StatsWindow; published: boolean; id: string }) {
+  const note = windowState(w, published)
+  if (!note) return null
+  return (
+    <div className="sx-asof sx-win" data-testid={`stats-${id}-window`}>
+      {note.text}
+      <InfoPopover label={`About "${note.text}"`}>{note.tip}</InfoPopover>
+    </div>
+  )
 }
 
 function Figures({ items, label }: { items: FigureItem[]; label: string }) {
@@ -235,6 +254,7 @@ function Figures({ items, label }: { items: FigureItem[]; label: string }) {
                 {asOfLabel(f.dataAsOf)}
               </div>
             ) : null}
+            <WindowNote w={x.window} published={!!x.fig} id={x.id} />
           </div>
         )
       })}
@@ -286,8 +306,8 @@ function Toggle<T extends string>({ label, value, options, onChange }: { label: 
 /** APR over time (otto/mamoru#435): the total only, with a period selector. */
 function AprBlock({ apr, asOf }: { apr: NonNullable<StatsView['series']['apr']>; asOf: string | null }) {
   const [range, setRange] = useState<number>(0)
-  // otto/mamoru#518: a day the API does not publish (incomplete) stays as an empty day, so the points keep their dates.
-  // A gap row has no figure; DayChart draws nothing and gives no tooltip for it.
+  // otto/mamoru#518: a day with no data points has no daily dot; the API gives it the 7-day figure from the days around
+  // it, and any other day it does not send stays as an empty day, so the points keep their dates. Both are marked.
   const all = withGaps(apr.all) as typeof apr.all
   const rows = range ? all.slice(-range) : all
   if (!apr.all.length) return null
@@ -321,6 +341,7 @@ function AprBlock({ apr, asOf }: { apr: NonNullable<StatsView['series']['apr']>;
             { key: 'apr', kind: 'dots' },
             { key: 'apr7d', kind: 'line' },
           ]}
+          mark={(r) => r.apr === undefined}
           tip={(r) => (
             <>
               {dayLabel(r.day)}
@@ -330,7 +351,7 @@ function AprBlock({ apr, asOf }: { apr: NonNullable<StatsView['series']['apr']>;
                   {pct(r.apr7d)} <span className="sx-tip-sub">7-day average</span>
                 </b>
               ) : null}
-              {pct(r.apr)} that day
+              {r.apr !== undefined ? `${pct(r.apr)} that day` : <span className="sx-tip-gap">{statsCopy.gapApr}</span>}
             </>
           )}
         />
@@ -376,7 +397,7 @@ export function StatsBody({ v }: { v: StatsView }) {
           { id: 'total-earned', name: statsCopy.totalEarned, tip: statsCopy.totalEarnedTip, fig: s.totalEarned, last: last.totalEarned, fmt: usdCents },
           // otto/mamoru#518: the APR card stays when the figure is withheld (fewer than 30 clean days, a late reading, an
           // older build's view): its last published value with the amber ⓘ, or n/a if none was ever published.
-          { id: 'apr30d', name: statsCopy.apr30d, tip: statsCopy.apr30dTip, fig: s.apr30d, last: last.apr30d, fmt: (v) => pct(v), keep: true },
+          { id: 'apr30d', name: statsCopy.apr30d, tip: statsCopy.apr30dTip, fig: s.apr30d, last: last.apr30d, fmt: (v) => pct(v), keep: true, window: v.aprWindow?.apr30d },
         ]}
       />
       {tvl?.length || perDay?.length ? (
@@ -395,10 +416,12 @@ export function StatsBody({ v }: { v: StatsView }) {
                 label="Earned per day, USD"
                 fmtAxis={axisUsd}
                 series={[{ key: 'usd', kind: 'bars' }]}
+                mark={(r) => !('usd' in r)}
                 tip={(r) => (
                   <>
                     {'usd' in r ? <b>{usd(r.usd)}</b> : null}
                     {dayLabel(r.day)}
+                    {'usd' in r ? null : <span className="sx-tip-gap">{statsCopy.gapDay}</span>}
                   </>
                 )}
               />

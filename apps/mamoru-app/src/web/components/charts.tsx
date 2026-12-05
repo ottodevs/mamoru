@@ -219,7 +219,11 @@ export type DaySeries = { key: string; kind: 'line' | 'dots' | 'bars' }
  * opt-in): no axis column, grid labels small above their line (or none with `ends === 'bare'`), the first and last day
  * under the plot, bars and dots in a lighter emerald.
  */
-export function DayChart<Row extends { day: string }>({ rows, h, series, label, fmtAxis, tip, ends }: { rows: Row[]; h: number; series: DaySeries[]; label: string; fmtAxis: (v: number) => string; tip: (r: Row) => ReactNode; ends?: 'labels' | 'bare' }) {
+/**
+ * `mark`: otto/mamoru#518, a day with no data points the chart marks faintly (a dotted rule, and an open ring where the
+ * line passes that day) and still gives a tooltip, so the page can say why it is empty.
+ */
+export function DayChart<Row extends { day: string }>({ rows, h, series, label, fmtAxis, tip, ends, mark }: { rows: Row[]; h: number; series: DaySeries[]; label: string; fmtAxis: (v: number) => string; tip: (r: Row) => ReactNode; ends?: 'labels' | 'bare'; mark?: (r: Row) => boolean }) {
   const [box, W] = useWidth<HTMLDivElement>()
   const [hover, setHover] = useState<number | null>(null)
   const L = ends ? 0 : 44
@@ -293,11 +297,24 @@ export function DayChart<Row extends { day: string }>({ rows, h, series, label, 
                   })
                 : null,
           )}
+          {mark
+            ? rows.map((r, i) =>
+                mark(r) ? (
+                  <line key={`gap${r.day}`} x1={x(i)} x2={x(i)} y1={T} y2={y(0)} className="cx-gap" data-testid="chart-gap" />
+                ) : null,
+              )
+            : null}
           {lineSeries ? <path ref={lineRef} d={d} fill="none" stroke={EMERALD} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" className="cx-draw" /> : null}
+          {mark && lineSeries
+            ? rows.map((r, i) => {
+                const v = get(r, lineSeries.key)
+                return mark(r) && typeof v === 'number' ? <circle key={`gapr${r.day}`} cx={x(i)} cy={y(v)} r={3.5} className="cx-gap-ring" /> : null
+              })
+            : null}
           {hover !== null ? <line x1={x(hover)} x2={x(hover)} y1={T} y2={h - B} className="hair" /> : null}
-          {/* A day with no value (a gap the page fills in) has no tooltip. */}
+          {/* A day with no value (a gap the page fills in) has no tooltip, unless the page marks it. */}
           {rows.map((r, i) =>
-            series.every((s) => typeof get(r, s.key) !== 'number') ? null : (
+            series.every((s) => typeof get(r, s.key) !== 'number') && !mark?.(r) ? null : (
             <rect key={`hit${r.day}`} x={L + band * i} y={T} width={band} height={h - T - B} fill="transparent" onPointerEnter={() => setHover(i)} onPointerDown={() => setHover(i)} />
             ),
           )}

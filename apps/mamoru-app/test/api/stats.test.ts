@@ -237,12 +237,29 @@ describe('days: T1, T2, T3 and S6 from account_daily', () => {
     expect(v.series.apr?.all.at(-1)?.apr7d).toBeDefined()
   })
 
-  test('a day with no rows inside the history is left out alone (#474: the days before it stay), and the 7-day APR is not taken across it', async () => {
+  test('a day with no rows inside the history is left out alone (#474: the days before it stay); the 7-day APR averages the days around it (#518)', async () => {
     const db = history(11, { gap: 4 })
     const v = guardStats(await statsInput(db, LATER))
     expect(v.series.totalDeposits?.map((p) => p.day)).toEqual(['2026-11-01', '2026-11-02', '2026-11-03', '2026-11-05', '2026-11-06', '2026-11-07', '2026-11-08', '2026-11-09', '2026-11-10', '2026-11-11'])
     const apr = v.series.apr?.all ?? []
-    expect(apr.filter((p) => p.apr7d !== undefined).map((p) => p.day)).toEqual(['2026-11-11'])
+    // 4 Nov has no point (its window holds only 3 published days); from 5 Nov each 7-day figure has at least 4.
+    expect(apr.some((p) => p.day === '2026-11-04')).toBe(false)
+    expect(apr.filter((p) => p.apr7d !== undefined).map((p) => p.day)).toEqual(['2026-11-05', '2026-11-06', '2026-11-07', '2026-11-08', '2026-11-09', '2026-11-10', '2026-11-11'])
+  })
+
+  test('#518: S6b over 30 days with one day without rows inside: averaged over 29 days, and the view says so', async () => {
+    const db = platform(5)
+    for (let d = 0; d < 31; d++) {
+      if (d === 10) continue
+      const day = new Date(Date.parse('2026-10-14T00:00:00.000Z') + d * 86_400_000).toISOString().slice(0, 10)
+      for (let i = 1; i <= 5; i++) daily(db, day, 8453, `key-${i}`, { total: 300 * USDC, idle: 100 * USDC, lp: 200 * USDC, feesOpen: 0, feesClose: 0.05 * USDC })
+      for (let i = 1; i <= 3; i++) daily(db, day, 143, `mon-${i}`, { total: 50 * USDC, idle: 50 * USDC, lp: 0 })
+    }
+    const input = await statsInput(db, LATER)
+    expect(input.snapshots.apr30d?.complete).toBe(true)
+    expect(input.snapshots.apr30d?.value).toBeCloseTo(9.1, 0)
+    expect(input.aprWindow).toEqual({ apr30d: { days: 29, of: 30, min: 15 } })
+    expect(input.snapshots.apr7d?.complete).toBe(true)
   })
 
   test('S6b: the 30-day APR needs 30 valid days; "since" is the first day of the history', async () => {
