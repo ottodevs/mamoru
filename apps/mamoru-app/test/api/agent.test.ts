@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import type { OwnerResponse, SignInChallenge } from '@mamoru/domain'
 import type { AgentPrincipal, OpenConsentInput } from '@mamoru/agent-contract'
 import { AgentReadsCore } from '../../src/api/agent/rpc.ts'
-import { CONSENT_TTL_SECONDS, GRANT_TTL_SECONDS, OWNER_CHECK_SECONDS, OWNER_READ_MAX_AGE_SECONDS, type OwnerReader } from '../../src/api/agent/store.ts'
+import { CONSENT_TTL_SECONDS, GRANT_TTL_SECONDS, OWNER_CHECK_SECONDS, OWNER_RETRY_SECONDS, type OwnerReader } from '../../src/api/agent/store.ts'
 import { AGENT_VIEW } from '../../src/api/agent/view.ts'
 import { harness, possessionProof, register, PASSKEY_A, PASSKEY_B } from './helpers.ts'
 
@@ -19,19 +19,25 @@ const input = (over: Partial<OpenConsentInput> = {}): OpenConsentInput => ({
   ...over,
 })
 
-const SAFE_OWNERS = ['0x00000000000000000000000000000000000000Aa']
-/** The chain as the owner reader sees it: owners per call, or null for a provider that does not answer. */
-const chain = { owners: SAFE_OWNERS as readonly string[] | null, reads: 0 }
-const reader: OwnerReader = async () => {
+/** The chain as the owner reader sees it: by default the set D1 recorded for the account; null = no provider answered. */
+const chain = { owners: null as readonly string[] | null, reads: 0, followD1: true, db: null as null | { raw: { query(sql: string): { get(...a: unknown[]): unknown } } } }
+const reader: OwnerReader = async (_chainId, safe) => {
   chain.reads++
+  if (chain.followD1 && chain.db) {
+    const row = chain.db.raw.query('SELECT owners_json FROM accounts WHERE address = ?').get(safe) as { owners_json: string } | null
+    return row ? (JSON.parse(row.owners_json) as string[]) : null
+  }
   return chain.owners
 }
 
 function setup(now: { t: Date } = { t: T0 }, agentEnv: string | null = 'prod') {
-  chain.owners = SAFE_OWNERS
+  chain.owners = null
   chain.reads = 0
+  chain.followD1 = true
   const h = harness(() => now.t, { env: agentEnv ? { AGENT_ENV: agentEnv } : {} })
-  const core = new AgentReadsCore(h.env, (req, env) => h.app.fetch(req, env), () => now.t, undefined, reader)
+  chain.db = h.db
+  const ctx = { waitUntil: (p: Promise<unknown>) => void p.catch(() => {}), passThroughOnException: () => {} }
+  const core = new AgentReadsCore(h.env, (req, env, c) => h.app.fetch(req, env, c as never), ctx, () => now.t, undefined, reader)
   return { h, core, now }
 }
 const later = (now: { t: Date }, seconds: number) => {
@@ -166,7 +172,8 @@ describe('reads', () => {
     const s = setup()
     const { principal } = await granted(s)
     const r = await s.core.read(principal, 'yield')
-    expect([401, 403]).not.toContain(r.status)
+    expect(r.status).toBe(200)
+    expect(r.body).toBeObject()
   })
 
   test("S6: a principal naming another account than its grant's is refused", async () => {
@@ -242,6 +249,7 @@ describe('reads', () => {
     const now = { t: T0 }
     const s = setup(now)
     const { principal } = await granted(s)
+    chain.followD1 = false
     chain.owners = ['0x00000000000000000000000000000000000000Bb']
     expect(await s.core.grantAlive(principal.grantId, 'prod')).toBe(true) // inside the check window: not read again
     later(now, OWNER_CHECK_SECONDS + 1)
@@ -261,19 +269,54 @@ describe('reads', () => {
     expect(chain.reads).toBe(after + 1)
   })
 
-  test('R9: no successful owner read for an hour answers nothing, without revoking; a read brings it back', async () => {
+  test('R9: a failed owner read past the check window answers nothing at once, without revoking; retried after a minute', async () => {
     const now = { t: T0 }
     const s = setup(now)
     const { principal } = await granted(s)
+    chain.followD1 = false
     chain.owners = null
     later(now, OWNER_CHECK_SECONDS + 1)
-    expect(await s.core.grantAlive(principal.grantId, 'prod')).toBe(true)
-    later(now, OWNER_READ_MAX_AGE_SECONDS)
     expect(await s.core.grantAlive(principal.grantId, 'prod')).toBe(false)
+    const reads = chain.reads
+    expect(await s.core.grantAlive(principal.grantId, 'prod')).toBe(false)
+    expect(chain.reads).toBe(reads) // retry throttled
     expect(s.h.db.raw.query('SELECT revoked_at FROM agent_grants WHERE grant_id = ?').get(principal.grantId)).toEqual({ revoked_at: null })
-    chain.owners = SAFE_OWNERS
-    later(now, OWNER_CHECK_SECONDS + 1)
+    chain.followD1 = true
+    later(now, OWNER_RETRY_SECONDS + 1)
     expect(await s.core.grantAlive(principal.grantId, 'prod')).toBe(true)
+  })
+
+  test('R9: consent is not spent when the chain already shows other owners than D1 (recovery not seen yet)', async () => {
+    const s = setup()
+    await onboard(s.h)
+    const opened = await s.core.openConsent(input())
+    expect((await approve(s.h, opened.id)).status).toBe(200)
+    chain.followD1 = false
+    chain.owners = ['0x00000000000000000000000000000000000000Bb']
+    expect(await s.core.spendConsent(opened.id, opened.requestHash)).toBeNull()
+  })
+
+  test('shared D1: a beta core neither spends a prod consent nor revokes a prod grant', async () => {
+    const s = setup()
+    const { principal } = await granted(s)
+    const opened = await s.core.openConsent(input())
+    expect((await approve(s.h, opened.id)).status).toBe(200)
+    const ctx = { waitUntil: () => {}, passThroughOnException: () => {} }
+    const beta = new AgentReadsCore({ ...s.h.env, AGENT_ENV: 'beta' }, (req, env, c) => s.h.app.fetch(req, env, c as never), ctx, () => T0, undefined, reader)
+    expect(await beta.spendConsent(opened.id, opened.requestHash)).toBeNull()
+    expect(await s.core.spendConsent(opened.id, opened.requestHash)).not.toBeNull()
+    await beta.revokeGrant(principal.grantId, 'client request')
+    expect(await beta.spendRefresh(principal.grantId, 'ef'.repeat(32))).toBe('reused')
+    expect(await s.core.grantAlive(principal.grantId, 'prod')).toBe(true)
+  })
+
+  test('spendRefresh refuses a revoked or unknown grant and writes nothing', async () => {
+    const s = setup()
+    const { principal } = await granted(s)
+    expect(await s.core.spendRefresh('00000000-0000-4000-8000-000000000000', 'ab'.repeat(32))).toBe('reused')
+    await s.core.revokeGrant(principal.grantId, 'client request')
+    expect(await s.core.spendRefresh(principal.grantId, 'ab'.repeat(32))).toBe('reused')
+    expect(s.h.db.raw.query('SELECT COUNT(*) AS n FROM agent_refresh_spent').get()).toEqual({ n: 0 })
   })
 
   test('R9: no on-chain owner read at consent gives no grant; the consent can be spent once a read answers', async () => {
@@ -281,9 +324,10 @@ describe('reads', () => {
     await onboard(s.h)
     const opened = await s.core.openConsent(input())
     expect((await approve(s.h, opened.id)).status).toBe(200)
+    chain.followD1 = false
     chain.owners = null
     expect(await s.core.spendConsent(opened.id, opened.requestHash)).toBeNull()
-    chain.owners = SAFE_OWNERS
+    chain.followD1 = true
     expect(await s.core.spendConsent(opened.id, opened.requestHash)).not.toBeNull()
   })
 
