@@ -167,9 +167,12 @@ export async function windowVouched(db: Db, sleeves: { chain_id: number; account
     const baseRow = baseDay !== null ? rows.filter((r) => r.day <= baseDay).at(-1) : undefined
     const inside = rows.filter((r) => inPeriod(r.day))
     const moved = flows.some((f) => f.chain_id === s.chain_id && f.kind !== 'gap' && inPeriod(utcDayOf(f.t_s)))
-    const bridged = (bridges ?? []).some((b) => b.burn_at !== null && inPeriod(b.burn_at.slice(0, 10)))
+    // A transfer between networks burned in the period puts both its legs in play (its source and its destination).
+    const bridged = (bridges ?? []).some((b) => b.burn_at !== null && inPeriod(b.burn_at.slice(0, 10)) && (s.chain_id === 8453 || s.chain_id === 143))
     if (!inside.length && !moved && !bridged) continue
     if (bridges === null) return { reason: 'unvouched' }
+    // In play without a close in the period: nothing to hold the cover against (review of #546 r3). Not vouched.
+    if (!inside.length) return { reason: 'unvouched' }
     const endRow = rows.at(-1)
     const startBlock = baseRow ? baseRow.block_close + 1 : inside[0]?.block_open
     let cover: CoverRowR | null = null
@@ -371,11 +374,9 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
   const dst = (b: { direction: string }) => (b.direction === 'out' ? 143 : 8453)
   if (moved.unplaced || ((!snaps.has(8453) || !snaps.has(143)) && bridgesP.some((b) => b.state !== 'minted' || !snaps.has(dst(b))))) notCounted.add('placement')
   const placement: ReportPlace[] = []
-  // Every part of every chain in raw USDC, each chain's parts scaled to what it places (its total less money already
-  // counted on the other chain). They are rounded to cents once, together, against the rounding of their sum: the same
-  // single rounding Total value gets (value-series.ts), so the split equals the gross close to the cent (review of #546).
-  const allParts: { label: string; kind: ReportPlace['kind']; chain: string; raw: number }[] = []
-  let grossRaw = 0
+  // Each chain's parts in raw USDC, scaled to what the chain places (its total less money already counted on the other
+  // chain) and rounded to cents within that chain (largest remainder), so a chain's lines add up to its own total and
+  // never carry another chain's cents (review of #546 r3). The split total is the sum of the chains.
   for (const s of sleeves) {
     const r = snaps.get(s.chain_id)
     if (!r) continue
@@ -420,19 +421,21 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
       if (byToken && split > 0) for (const [tok, v] of byToken) parts.push({ label: `Idle ${tok}`, kind: 'idle', raw: (v / split) * r.idle_usdc })
       else parts.push({ label: byToken ? 'Idle USDC' : 'Idle', kind: 'idle', raw: r.idle_usdc })
     }
-    const placed = r.total_usdc * keep
+    const placedCents = rawToCents(r.total_usdc * keep)
     const partsRaw = parts.reduce((n, q) => n + Math.max(0, q.raw), 0)
-    grossRaw += placed
-    if (partsRaw > 0) for (const q of parts) allParts.push({ ...q, chain, raw: (Math.max(0, q.raw) / partsRaw) * placed })
+    if (partsRaw <= 0) {
+      // Money on the chain that no part explains: left out of the split, and the split says it is not complete.
+      if (placedCents > 0) notCounted.add('placement')
+      continue
+    }
+    for (const [k, c] of shareCents(parts.map((q) => q.raw), placedCents).entries()) if (c > 0) placement.push({ label: parts[k]!.label, chain, cents: c, pct: 0, kind: parts[k]!.kind })
   }
-  const grossCents = rawToCents(grossRaw)
-  for (const [k, c] of shareCents(allParts.map((q) => q.raw), grossCents).entries()) if (c > 0) placement.push({ label: allParts[k]!.label, chain: allParts[k]!.chain, cents: c, pct: 0, kind: allParts[k]!.kind })
   const placementCents = placement.reduce((n, p) => n + p.cents, 0)
   // Split less the Mamoru fee owed = Balance today, said on the page only when it holds to the cent: the range ends on the
   // latest close, the fee is known, and the latest reads are that close (otherwise the split is shown on its own).
   const feeOwedCents = vs.breakdown ? Math.round(-vs.breakdown.mamoruFeeUsd * 100) : null
   const latestDay = vs.values.at(-1)?.day ?? null
-  const placementFeeCents = feeOwedCents !== null && endDay !== null && endDay === latestDay && endCents !== null && placementCents - feeOwedCents === endCents ? feeOwedCents : null
+  const placementFeeCents = feeOwedCents !== null && !notCounted.has('placement') && endDay !== null && endDay === latestDay && endCents !== null && placementCents - feeOwedCents === endCents ? feeOwedCents : null
   for (const p of placement) p.pct = placementCents > 0 ? Math.round((p.cents / placementCents) * 1000) / 10 : 0
   placement.sort((a, b) => (a.kind === 'idle' ? 1 : 0) - (b.kind === 'idle' ? 1 : 0) || b.cents - a.cents)
   const vaultRow = placement.find((p) => p.kind === 'vault')
