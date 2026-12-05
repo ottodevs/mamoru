@@ -3,7 +3,8 @@ import type { OwnerResponse } from '@mamoru/domain'
 import { memoryD1 } from './d1.ts'
 import { harness, register, sessionCookie, PASSKEY_A, PASSKEY_B } from './helpers.ts'
 import { FIRST_DAY, GAS_RESERVE_MON, REPORT_NOW, btcOn, ethOn, monOn, seedReportAccount } from './report-fixture.ts'
-import { loadReport, type ReportData } from '../../src/api/report/data.ts'
+import { loadReport, windowVouched, type ReportData } from '../../src/api/report/data.ts'
+import { money } from '../../src/api/report/copy.ts'
 import { renderReport } from '../../src/api/report/layout.ts'
 import { pngToPdfImage } from '../../src/api/report/png.ts'
 import { textWidth, winAnsi, wrap } from '../../src/api/report/pdf.ts'
@@ -491,10 +492,78 @@ describe('every period with cbBTC and MON (data.ts, layout.ts)', () => {
     }
     const idle = d.placement.filter((p) => p.chain === 'Base' && p.kind === 'idle')
     expect(idle.reduce((n, p) => n + p.cents, 0)).toBe(240)
-    // The split less the Mamoru fee not charged yet is Balance today, and the page says both.
-    expect(d.placementCents - d.placementFeeCents!).toBe(d.endCents!)
-    const text = await noNa(d)
-    expect(text).toContain("fee not charged yet")
+  })
+
+  test('review #546 r2: split less the fee owed is Balance today to the cent, with a fee owed and totals that round awkwardly', async () => {
+    for (const variant of ['plain', 'volatile', 'half-cents'] as const) {
+      const db = memoryD1()
+      seedReportAccount(db, undefined, { volatile: variant !== 'plain' })
+      if (variant === 'half-cents') {
+        // Both chains end on x.xx5: rounded per chain they would add up a cent above the rounded sum.
+        db.raw.exec("UPDATE account_snapshot_latest SET total_usdc = total_usdc + 5000, idle_usdc = idle_usdc + 5000")
+        db.raw.exec("UPDATE account_daily SET total_close_usdc = total_close_usdc + 5000 WHERE day = '2026-11-29'")
+      }
+      const acct = (await sleevesOfUser(db, 'u1'))[0]!
+      const d = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+      expect(d.placementFeeCents).toBeGreaterThan(0)
+      expect(d.placementCents - d.placementFeeCents!).toBe(d.endCents!)
+      expect(d.placement.reduce((n, p) => n + p.cents, 0)).toBe(d.placementCents)
+      const text = await noNa(d)
+      expect(text).toContain(`balance today, ${money(d.endCents!)}`)
+      expect(text).toContain(`not charged yet \\(${money(d.placementFeeCents!)}\\)`)
+    }
+  })
+
+  test('review #546 r2: when the latest read is not the close, the page does not claim split less fee is the balance', async () => {
+    const db = memoryD1()
+    seedReportAccount(db, undefined, { volatile: true })
+    db.raw.exec('UPDATE account_snapshot_latest SET total_usdc = total_usdc + 30000, idle_usdc = idle_usdc + 30000 WHERE chain_id = 8453')
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+    expect(d.placementFeeCents).toBeNull()
+    expect(await noNa(d)).not.toContain('balance today,')
+  })
+
+  test('review #546 r2: money passing through an otherwise empty chain is checked against that chain\'s cover', async () => {
+    // Base holds dust through the week, records no move in it, and its cover starts mid-week: an unrecorded deposit
+    // could have landed there and been sent on. The week is not vouched (before: each chain with a close is in play).
+    const db = memoryD1()
+    seedReportAccount(db, undefined, { volatile: true, coverFrom: { 8453: 31 } })
+    db.raw.exec("UPDATE account_daily SET total_close_usdc = 5000 WHERE chain_id = 8453 AND day >= '2026-11-20'")
+    db.raw.exec("DELETE FROM account_flows WHERE flow_id LIKE 'out:%'")
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: '2026-11-23', to: '2026-11-29' }, REPORT_NOW)
+    expect(d.rows).toBeNull()
+    expect(d.unavailable).toEqual({ reason: 'before', since: dayOf(31) })
+    await noNa(d)
+  })
+
+  test('review #546 r2: a dust base close still starts the period there; a mint is matched by block and amount', async () => {
+    const db = memoryD1()
+    seedReportAccount(db, undefined, { volatile: true, coverFrom: { 8453: 31 } })
+    db.raw.exec("UPDATE account_daily SET total_close_usdc = 5000 WHERE chain_id = 8453 AND day >= '2026-11-20'")
+    const sleeves = await sleevesOfUser(db, 'u1')
+    // Base close on 22 Nov is dust: the period starts after it, before the cover (day 31 = 25 Nov).
+    expect(await windowVouched(db, sleeves, [], '2026-11-22', '2026-11-23', '2026-11-29')).toEqual({ reason: 'before', since: dayOf(31) })
+    // A mint into Monad with a transfer of another amount in the same block is not the owner's own.
+    const db2 = memoryD1()
+    seedReportAccount(db2, undefined, { volatile: true })
+    const blk = (db2.raw.query("SELECT block_close AS b FROM account_daily WHERE chain_id = 143 AND day = '2026-11-25'").get() as { b: number }).b
+    db2.raw.query(`UPDATE account_flow_cover SET mints_json = ? WHERE chain_id = 143`).run(JSON.stringify([{ block: blk, t: 1, usdc: '50000000' }]))
+    db2.raw.query(`INSERT INTO yield_ledger_bridges (id, direction, account_key, env, amount_usdc, state, burn_block, burn_at, minted_block, minted_at, updated_at) VALUES ('bx', 'out', 'base-u1', 'prod', 20000000, 'minted', 1, '2026-11-25T08:00:00.000Z', ?, '2026-11-25T08:20:00.000Z', 'x')`).run(blk)
+    const s2 = await sleevesOfUser(db2, 'u1')
+    expect(await windowVouched(db2, s2, [], '2026-11-22', '2026-11-23', '2026-11-29')).toEqual({ reason: 'unvouched' })
+    db2.raw.exec("UPDATE yield_ledger_bridges SET amount_usdc = 50000000 WHERE id = 'bx'")
+    expect(await windowVouched(db2, s2, [], '2026-11-22', '2026-11-23', '2026-11-29')).toBeNull()
+  })
+
+  test('review #546 r2: with net deposited complete the period\'s own cover is still checked (fail closed)', async () => {
+    const db = memoryD1()
+    seedReportAccount(db, undefined, { volatile: true })
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const ok = await loadReport(db, 'u1', acct, { from: '2026-11-23', to: '2026-11-29' }, REPORT_NOW)
+    expect(ok.rowsBasis).toBe('complete')
+    expect(await windowVouched(db, await sleevesOfUser(db, 'u1'), [], '2026-11-22', '2026-11-23', '2026-11-29')).toBeNull()
   })
 
   test('a move of the period the operator cannot vouch for: no result, said in words', async () => {
