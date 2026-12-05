@@ -13,8 +13,10 @@ const LABEL = 'mamoru:signin:challenge:v1'
  * the challenge is good for that one link only.
  * 'backup' (otto/mamoru#495): the nonce a new account's second method (recovery file or own wallet) signs before the
  * account exists.
+ * 'mcp-grant' (spec 015, otto/mamoru#557): the owner approving an account MCP connection; its host argument also carries
+ * the consent request's hash, so the challenge approves that one request only.
  */
-export type ChallengePurpose = 'signin' | 'register' | 'possess' | 'support' | 'backup'
+export type ChallengePurpose = 'signin' | 'register' | 'possess' | 'support' | 'backup' | 'mcp-grant'
 const enc = new TextEncoder()
 
 function b64url(bytes: Uint8Array): string {

@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@mamoru/domain": "workspace:*",
+    "@mamoru/agent-contract": "workspace:*",
     "@mamoru/account": "workspace:*",
     "@mamoru/registry": "workspace:*",
     "@mamoru/policy": "workspace:*",

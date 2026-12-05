@@ -10,6 +10,8 @@ import { signIn } from './auth/routes.ts'
 import { supportSignIn } from './auth/support-link.ts'
 import { opsViewRoutes, readOnlyGuard } from './auth/ops-view.ts'
 import { sameOrigin } from './middleware/origin.ts'
+import { agentGuard } from './agent/view.ts'
+import { agentConsentRoutes } from './agent/routes.ts'
 import { accountReadLimit } from './middleware/read-limit.ts'
 import { onboarding } from './onboarding/routes.ts'
 import { accountOfUser, passkeyFlagsView } from './accounts/store.ts'
@@ -85,9 +87,12 @@ export function createApp(options: AppOptions = {}) {
       await c.var.auth.commit(c)
     } finally {
       // otto/mamoru#485: an /ops view is not the owner using the app.
-      if (c.var.accountKey && !c.var.opsView) recordActivity(c, c.var.accountKey)
+      // Spec 015: neither is an MCP read.
+      if (c.var.accountKey && !c.var.opsView && !c.var.agentView) recordActivity(c, c.var.accountKey)
     }
   })
+  // Spec 015 (otto/mamoru#556): an account MCP read (RPC entrypoint only) may read its own account and nothing else.
+  app.use('/api/*', agentGuard)
   app.use('/api/*', sameOrigin)
   // otto/mamoru#485: while an /ops view is open, nothing but reads.
   app.use('/api/*', readOnlyGuard)
@@ -128,6 +133,8 @@ export function createApp(options: AppOptions = {}) {
   // otto/mamoru#485: the read-only /ops view link.
   app.route('/api/auth/ops-view', opsViewRoutes)
   app.route('/api/onboarding', onboarding)
+  // Spec 015 (otto/mamoru#557): the consent screen's reads and the owner's passkey approval.
+  app.route('/api/agent/consent', agentConsentRoutes)
   // otto/mamoru#238: the chain read the funding route answers with when the operator cannot (same fetch as other-chains).
   const chainFetch: ChainFetch = options.chainFetch ?? ((input, init) => fetch(input, init))
   app.route('/api/accounts', operatorRoutes(operatorFetch, { fetch: chainFetch, gate: options.fundingGate ?? new FundingGate(), capUsdc: LIVE_CAP_USDC }, options.remoteRegistry))
