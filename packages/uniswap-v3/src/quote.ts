@@ -197,3 +197,74 @@ export function rangeAround(tick: number, widthTicks: number, spacing: number): 
   const base = Math.floor(tick / spacing) * spacing
   return { tickLower: base - half, tickUpper: base + half + spacing }
 }
+
+/**
+ * otto/mamoru#564: what the position manager takes for `amount0Desired`/`amount1Desired` over [tickLower, tickUpper] at
+ * `sqrtPriceX96`: LiquidityAmounts.getLiquidityForAmounts then getAmountsForLiquidity, the arithmetic
+ * MamoruActionPolicy's `_checkProvide` runs at validation against the op's minimums.
+ */
+export function providedAt(sqrtPriceX96: bigint, tickLower: number, tickUpper: number, amount0Desired: bigint, amount1Desired: bigint): { amount0: bigint; amount1: bigint } {
+  const a = sqrtRatioAtTick(tickLower)
+  const b = sqrtRatioAtTick(tickUpper)
+  const s = sqrtPriceX96
+  if (s <= a) return { amount0: amount0Of(a, b, liquidity0(a, b, amount0Desired)), amount1: 0n }
+  if (s >= b) return { amount0: 0n, amount1: amount1Of(a, b, liquidity1(a, b, amount1Desired)) }
+  const l0 = liquidity0(s, b, amount0Desired)
+  const l1 = liquidity1(a, s, amount1Desired)
+  const l = l0 < l1 ? l0 : l1
+  return { amount0: amount0Of(s, b, l), amount1: amount1Of(a, s, l) }
+}
+
+/**
+ * otto/mamoru#564: ticks of price movement a mint or increase's minimums tolerate around the tick they are quoted at,
+ * on top of `slippageBps`. An op is validated over ~4 blocks after its prepare block and lands by ~6. Measured on Base
+ * USDC/cbBTC/500 (the pool of the refusals; 400 random blocks over the 7 days to 5 Dec 2026), the largest move within 6
+ * blocks was ≤ 3 ticks (about what 50 bps alone tolerated near an edge) 86.5% of the time, ≤ 10 ticks 96.3%, ≤ 20
+ * ticks 99.8%. 10 lets ~96% of entries validate at the first try; a refused one is quoted again (Engine, PROVIDE_REQUOTES).
+ * What a deposit can lose inside the band is second order in the move (~0.04 bps of its value at 12 ticks). Override
+ * per policy with `execution.provideToleranceTicks`.
+ */
+export const PROVIDE_TOLERANCE_TICKS = 10
+/** The largest tolerance a policy may set: beyond it the minimums stop meaning much (one tick is ~1 bp of price). */
+export const MAX_PROVIDE_TOLERANCE_TICKS = 50
+
+/**
+ * otto/mamoru#564: `quoteMint` with minimums that survive `toleranceTicks` of price movement from `tick` (the tick of
+ * `sqrtPriceX96`). Validation (MamoruActionPolicy `_checkProvide`) and execution (the position manager) both recompute
+ * what the position takes at their own spot. With the desired amounts fixed, what it takes of token0 never rises with
+ * the price and what it takes of token1 never falls, so the least each side can take with the spot anywhere in
+ * [tick − K, tick + K] is token0 at the top of that band and token1 at its bottom. Each minimum is that amount less
+ * `slippageBps`. The band stays strictly inside the position (outside it one side is zero); a side whose band minimum
+ * rounds to zero keeps the at-spot minimum. A spot outside the position is refused as `quoteMint` refuses it. Every
+ * minimum is positive or the quote is refused (EHG_QUOTE_UNAVAILABLE), and none is above `quoteMint`'s.
+ */
+export function quoteProvide(p: {
+  sqrtPriceX96: bigint
+  tick: number
+  tickLower: number
+  tickUpper: number
+  amount0Desired: bigint
+  amount1Desired: bigint
+  slippageBps: number
+  toleranceTicks: number
+}): MintQuote {
+  const k = p.toleranceTicks
+  if (!Number.isInteger(k) || k < 0 || k > MAX_PROVIDE_TOLERANCE_TICKS) throw new ReasonError('EHG_QUOTE_UNAVAILABLE', `provide tolerance ${k} ticks is not an integer in [0, ${MAX_PROVIDE_TOLERANCE_TICKS}]`)
+  const spot = quoteMint(p)
+  const a = sqrtRatioAtTick(p.tickLower)
+  const b = sqrtRatioAtTick(p.tickUpper)
+  const s = p.sqrtPriceX96
+  if (k === 0 || s <= a || s >= b) return spot
+  // The band in sqrt prices: ticks tick − K .. tick + K (the top of tick + K is tick + K + 1), clipped one tick inside
+  // the position, and never narrower than the spot itself.
+  const lowTick = Math.max(p.tick - k, p.tickLower + 1)
+  const highTick = Math.min(p.tick + k + 1, p.tickUpper - 1)
+  const lo = sqrtRatioAtTick(lowTick) < s ? sqrtRatioAtTick(lowTick) : s
+  const hi = sqrtRatioAtTick(highTick) > s ? sqrtRatioAtTick(highTick) : s
+  const keep = BigInt(10_000 - p.slippageBps)
+  const band0 = (providedAt(hi, p.tickLower, p.tickUpper, p.amount0Desired, p.amount1Desired).amount0 * keep) / 10_000n
+  const band1 = (providedAt(lo, p.tickLower, p.tickUpper, p.amount0Desired, p.amount1Desired).amount1 * keep) / 10_000n
+  const amount0Min = band0 > 0n && band0 < spot.amount0Min ? band0 : spot.amount0Min
+  const amount1Min = band1 > 0n && band1 < spot.amount1Min ? band1 : spot.amount1Min
+  return { ...spot, amount0Min, amount1Min }
+}

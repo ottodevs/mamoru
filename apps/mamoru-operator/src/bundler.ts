@@ -1,7 +1,7 @@
 import type { Server } from 'bun'
-import { decodeErrorResult, parseEventLogs, toHex, zeroAddress, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
+import { decodeErrorResult, parseAbi, parseEventLogs, toHex, zeroAddress, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import type { UserOperation } from 'viem/account-abstraction'
-import { baseRegistry, address, entryPointV07Abi, type Registry } from '@mamoru/registry'
+import { baseRegistry, address, entryPointV07Abi, smartSessionErrorsAbi, type Registry } from '@mamoru/registry'
 import { handleOpsData, userOpHash } from '@mamoru/account/sessions'
 import { fromRpcUserOp, toRpcUserOp, type RpcUserOperation } from '@mamoru/erc4337'
 import { logErr } from './metrics.ts'
@@ -84,8 +84,13 @@ export function startLiveBundler(client: PublicClient, relayer: Pick<Relayer, 'a
         break
       } catch (e) {
         const reason = entryPointReason(revertData(e)) ?? 'validation reverted'
-        if (attempt >= 3) throw new RpcFailure(-32500, reason)
-        logErr(`[${tag}] ${hash.slice(0, 10)} validation, retry ${attempt + 1}:`, reason)
+        // otto/mamoru#564: the reason names the account's own revert; logged with its long hex shortened, which the log
+        // redaction would otherwise blank out as opaque.
+        if (attempt >= 3) {
+          logErr(`[${tag}] ${hash.slice(0, 10)} validation refused: ${shortHex(reason)}`, '')
+          throw new RpcFailure(-32500, reason)
+        }
+        logErr(`[${tag}] ${hash.slice(0, 10)} validation, retry ${attempt + 1}: ${shortHex(reason)}`, '')
         await Bun.sleep(2_500)
       }
     }
@@ -204,13 +209,53 @@ export function startLiveBundler(client: PublicClient, relayer: Pick<Relayer, 'a
   return { url: `http://127.0.0.1:${server.port}/`, stop: () => server.stop(true) }
 }
 
-function entryPointReason(data: Hex | undefined): string | undefined {
+/**
+ * otto/mamoru#564: errors an account's validation can revert with, under FailedOpWithRevert's `inner`: Smart Sessions'
+ * (PolicyViolation(permissionId, policy) when an action policy refuses), MamoruActionPolicyV4's spending limits, and
+ * Solidity's own.
+ */
+const innerErrorsAbi = [
+  ...smartSessionErrorsAbi,
+  ...parseAbi([
+    'error BudgetExceeded(address key, uint256 value)',
+    'error Cap24hExceeded(uint256 spent, uint256 value)',
+    'error Cap30Exceeded(uint256 spent, uint256 value)',
+    'error Error(string message)',
+    'error Panic(uint256 code)',
+  ]),
+] as const
+
+/**
+ * The EntryPoint's reason for a failed validation. FailedOpWithRevert also names the account's own revert
+ * (otto/mamoru#564: `AA23 reverted: PolicyViolation(0x…, 0xDD2E…)`, not just `AA23 reverted`); revert data no ABI here
+ * knows is shown as its first bytes.
+ */
+export function entryPointReason(data: Hex | undefined): string | undefined {
   if (!data || data === '0x') return undefined
+  let d
   try {
-    const d = decodeErrorResult({ abi: entryPointV07Abi, data })
-    return String(d.args?.[1] ?? d.errorName)
+    d = decodeErrorResult({ abi: entryPointV07Abi, data })
   } catch {
     return undefined
+  }
+  const reason = String(d.args?.[1] ?? d.errorName)
+  if (d.errorName !== 'FailedOpWithRevert') return reason
+  const inner = d.args?.[2] as Hex | undefined
+  return inner && inner !== '0x' ? `${reason}: ${innerError(inner)}` : reason
+}
+
+/** Every hex word of 20 bytes or more as its first and last 4 digits: `0xDD2E…6749`. */
+export function shortHex(text: string): string {
+  return text.replace(/0x([0-9a-fA-F]{4})[0-9a-fA-F]{32,}([0-9a-fA-F]{4})\b/g, '0x$1…$2')
+}
+
+/** One revert's error by name and arguments, or its first 68 bytes when no ABI here knows it. */
+export function innerError(data: Hex): string {
+  try {
+    const e = decodeErrorResult({ abi: innerErrorsAbi, data })
+    return `${e.errorName}(${(e.args ?? []).map((a) => String(a)).join(', ')})`
+  } catch {
+    return `revert ${data.length > 138 ? `${data.slice(0, 138)}…` : data}`
   }
 }
 

@@ -198,7 +198,17 @@ export type PolicyVersion = {
    * with DECIDE_WAIT_DEPTH. Absent: entries are sized as before.
    */
   depth?: { maxImpactBps: number; maxShareBps: number; maxImpactBpsByPool?: Record<string, number> }
-  execution: { slippageBps: number; maxTwapDeviationTicks: number; twapWindowSeconds: number; observationTtlSeconds: number }
+  execution: {
+    slippageBps: number
+    maxTwapDeviationTicks: number
+    twapWindowSeconds: number
+    observationTtlSeconds: number
+    /**
+     * otto/mamoru#564: ticks of price movement a mint or increase's minimums tolerate (`quoteProvide`), on top of
+     * `slippageBps`. Absent: PROVIDE_TOLERANCE_TICKS (@mamoru/uniswap-v3/quote) = 10.
+     */
+    provideToleranceTicks?: number
+  }
   session: {
     validitySeconds: number
     renewalWindowSeconds: number

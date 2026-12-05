@@ -38,7 +38,7 @@ import { draftUserOp, executeCallData, handleOpsData, sessionNonceKey, signSessi
 import type { Execution } from '@mamoru/account/safe'
 import { A1BatchError, a1ExpiresAt, buildA1Batch, type A1Intent } from '@mamoru/account/one-auth'
 import { policyIncrease, uniswapV3, type UniswapV3, type V3Call } from '@mamoru/uniswap-v3'
-import { minOut, quoteMint } from '@mamoru/uniswap-v3/quote'
+import { minOut, PROVIDE_TOLERANCE_TICKS, providedAt, quoteProvide } from '@mamoru/uniswap-v3/quote'
 import { diverges, swapMinimum, twapFloor as deviationFloor, twapTickAt } from '@mamoru/uniswap-v3/twap'
 import { DEFAULT_BAND_FACTOR_BPS, decreaseMinsInRange, exitRange as v4ExitRange, oracleFromObserve, priceRange, swapBoundsInRange, type OracleRead, type PriceAnchor, type PriceRange } from '@mamoru/uniswap-v3/policy-bounds'
 import { applyPrincipal, harvestRow, ledgerTotal, positionEvents, type Pair, type SavingsLogRow } from '@mamoru/projector'
@@ -762,6 +762,8 @@ export type ReviewResult =
 type Prepared = {
   calls: Execution[]
   quote?: OpRecord['quote']
+  /** otto/mamoru#564: a mint or increase's minimums, read back when validation refuses it. */
+  provide?: { amount0Min: bigint; amount1Min: bigint }
   /** Harvest: principal owed for the tokenId at the prepare block. */
   owed?: Pair
   /** See OpRecord.expiresAt. */
@@ -834,6 +836,18 @@ function exec(c: V3Call): Execution {
  * rounding vault pays a wei less); 1 bp is weeks of a stable vault's interest and bounds what the check lets through.
  */
 export const VAULT_PREVIEW_TOLERANCE_BPS = 1n
+
+/**
+ * otto/mamoru#564: tags on a BUNDLER_REJECTED op's detail. A PolicyViolation by the account's MamoruActionPolicy at
+ * validation is not a spending limit for the operator's spend hold (`spendDenialOf`): that policy refuses a price band,
+ * a minimum and a budget alike with it, and the engine checks the budget before signing (precheck).
+ */
+export const PROVIDE_MINIMUMS_REFUSED = 'PROVIDE_MINIMUMS_REFUSED'
+export const ACTION_POLICY_REFUSED = 'ACTION_POLICY_REFUSED'
+/** otto/mamoru#564: a mint or increase refused for its minimums is quoted again by a new op at most this many times in a row. */
+export const PROVIDE_REQUOTES = 2
+/** otto/mamoru#564: blocks back from the latest whose spot is checked against a refused op's minimums (the bundler validates over ~4). */
+export const PROVIDE_REFUSAL_BLOCKS = 5
 
 /** The least a vault op's simulation must return against the vault's `preview` (VAULT_PREVIEW_TOLERANCE_BPS below it). */
 export const vaultMinimumOf = (preview: bigint): bigint => preview - (preview * VAULT_PREVIEW_TOLERANCE_BPS) / 10_000n
@@ -1449,13 +1463,7 @@ export class Engine {
       const accepted = await this.bundler.sendUserOperation(signed)
       if (accepted.toLowerCase() !== hash.toLowerCase()) throw new Error(`bundler answered hash ${accepted}, journal has ${hash}`)
     } catch (e) {
-      if (e instanceof BundlerRpcError) {
-        j.move(op.opId, 'pending_reconciliation', 'BUNDLER_REJECTED', {}, e.message)
-        // Live (otto/mamoru#140): a rejection is not a cancellation. The signed bytes may still land while the nonce is
-        // unused; the op is settled from the chain (nonce, expiry, permission) now and at every later review.
-        if (this.cfg.mode === 'live') await this.settlePending(this.journal.op(op.opId))
-        return
-      }
+      if (e instanceof BundlerRpcError) return void (await this.bundlerRejected(op, proposal, prepared, e.message))
       if (e instanceof ReasonError && e.code === 'BUNDLER_UNAVAILABLE') return void j.move(op.opId, 'pending_reconciliation', 'BUNDLER_UNAVAILABLE', {}, e.detail)
       throw e
     }
@@ -1474,6 +1482,7 @@ export class Engine {
     const receiptCheck = reconcileReceipt({ userOpHash: hash, sender: this.cfg.account, nonce }, ev, receipt)
     if (ev.sender.toLowerCase() !== this.cfg.account.toLowerCase() || ev.nonce !== nonce) throw new Error(`${op.opId}: UserOperationEvent of ${ev.sender} nonce ${ev.nonce} for our hash`)
     this.rejections.delete(proposalKey(op.intent))
+    this.requotes.delete(proposalKey(op.intent))
     j.move(
       op.opId,
       'included',
@@ -1500,6 +1509,69 @@ export class Engine {
     }
     // Still above `safe`: stays `included`; the next review holds on the busy slot.
   }
+
+  /** A signed op the bundler refused (BUNDLER_REJECTED). */
+  private async bundlerRejected(op: OpRecord, proposal: Proposal, prepared: Prepared, message: string): Promise<void> {
+    const refusal = await this.validationRefusal(proposal, prepared, message)
+    this.journal.move(op.opId, 'pending_reconciliation', 'BUNDLER_REJECTED', {}, refusal ? `${refusal.tag} ${refusal.detail}: ${message}` : message)
+    // otto/mamoru#564: minimums the price moved past at validation are quoted again by a new op, never re-sent.
+    if (refusal?.tag === PROVIDE_MINIMUMS_REFUSED && this.cfg.mode === 'live' && this.requoteRefused(this.journal.op(op.opId))) return
+    // Live (otto/mamoru#140): a rejection is not a cancellation. The signed bytes may still land while the nonce is
+    // unused; the op is settled from the chain (nonce, expiry, permission) now and at every later review.
+    if (this.cfg.mode === 'live') await this.settlePending(this.journal.op(op.opId))
+  }
+
+  /**
+   * otto/mamoru#564: what a validation refusal of this op was, when the bundler's reason names a PolicyViolation by the
+   * account's own MamoruActionPolicy (`entryPointReason` in the operator's bundler). For a mint or increase, a refusal
+   * is a minimum refusal (PROVIDE_MINIMUMS_REFUSED) when what the position takes at the spot of one of the last
+   * PROVIDE_REFUSAL_BLOCKS blocks (the bundler's validation window) is under the op's minimums: `_checkProvide`'s own
+   * arithmetic (`providedAt`). Any other refusal by that policy is ACTION_POLICY_REFUSED. Null otherwise, and when the
+   * spot cannot be read: the op is then settled as before.
+   */
+  private async validationRefusal(p: Proposal, prepared: Prepared, message: string): Promise<{ tag: typeof PROVIDE_MINIMUMS_REFUSED | typeof ACTION_POLICY_REFUSED; detail: string } | null> {
+    const policy = this.cfg.policy.actionPolicy?.address
+    const named = /PolicyViolation\(0x[0-9a-fA-F]{64}, (0x[0-9a-fA-F]{40})\)/.exec(message)?.[1]
+    if (!policy || !named || !isAddressEqual(named as Address, policy)) return null
+    const other = { tag: ACTION_POLICY_REFUSED, detail: `refused by ${policy}` } as const
+    if ((p.kind !== 'enter_mint' && p.kind !== 'increase_liquidity') || !prepared.provide) return other
+    const mins = prepared.provide
+    try {
+      const latest = await this.client.getBlockNumber()
+      const pool = entry(p.pool, this.registry).address
+      const blocks = Array.from({ length: PROVIDE_REFUSAL_BLOCKS }, (_, i) => latest - BigInt(i)).filter((b) => b >= 0n)
+      const slots = await Promise.all(blocks.map((blockNumber) => this.client.readContract({ address: pool, abi: uniswapV3PoolAbi, functionName: 'slot0', blockNumber })))
+      for (const [i, [sqrtPriceX96, tick]] of slots.entries()) {
+        const took = providedAt(sqrtPriceX96, p.tickLower, p.tickUpper, p.amount0Desired, p.amount1Desired)
+        if (took.amount0 < mins.amount0Min || took.amount1 < mins.amount1Min) {
+          return { tag: PROVIDE_MINIMUMS_REFUSED, detail: `block ${blocks[i]} tick ${tick}: takes ${took.amount0}/${took.amount1}, minimums ${mins.amount0Min}/${mins.amount1Min}` }
+        }
+      }
+    } catch {
+      return null
+    }
+    return other
+  }
+
+  /**
+   * otto/mamoru#564: a mint or increase refused at validation for its minimums is freed now (RECON_UNINCLUDABLE, watched
+   * in `released` like any freed op) so the next review decides and quotes it again at its own block and signs a new op
+   * on the same nonce: at most one of the two can ever land. At most PROVIDE_REQUOTES in a row for one kind and pool;
+   * past that the op is settled as before (it holds the slot until its expiry, then backs off). The count restarts when
+   * one lands or after that backoff. False when it is not freed here.
+   */
+  private requoteRefused(op: OpRecord): boolean {
+    const key = proposalKey(op.intent)
+    const n = this.requotes.get(key) ?? 0
+    if (n >= PROVIDE_REQUOTES) return false
+    this.requotes.set(key, n + 1)
+    this.journal.move(op.opId, 'failed', 'RECON_UNINCLUDABLE', {}, `minimums refused at validation; quoted again by a new op (${n + 1} of ${PROVIDE_REQUOTES})`)
+    this.released.push(op)
+    return true
+  }
+
+  /** otto/mamoru#564: minimum refusals re-quoted in a row, by kind and pool (`requoteRefused`). */
+  private readonly requotes = new Map<string, number>()
 
   /** Signs the userOp; a bridge-out whose signing fails is handed back to the journal as never signed (review of #144). */
   private async signUserOp(proposal: Proposal, userOp: Parameters<typeof signSessionUserOp>[0], hash: Hex, permissionId: Hex): ReturnType<typeof signSessionUserOp> {
@@ -1563,6 +1635,7 @@ export class Engine {
     if (verdict.to === 'included') {
       if (ev!.sender.toLowerCase() !== this.cfg.account.toLowerCase() || ev!.nonce !== op.nonce) throw new Error(`${op.opId}: UserOperationEvent of ${ev!.sender} nonce ${ev!.nonce} for our hash`)
       this.rejections.delete(proposalKey(op.intent))
+      this.requotes.delete(proposalKey(op.intent))
       return void this.journal.move(op.opId, 'included', 'OP_INCLUDED', { included: { blockNumber: ev!.blockNumber, blockHash: ev!.blockHash, txHash: ev!.txHash, success: ev!.success, actualGasCost: ev!.actualGasCost } }, 'found on chain after the bundler did not report it')
     }
     this.journal.move(op.opId, 'failed', verdict.code, {}, verdict.detail)
@@ -1571,6 +1644,7 @@ export class Engine {
       const key = proposalKey(op.intent)
       const n = rejected ? (this.rejections.get(key) ?? 0) + 1 : 1
       if (rejected) this.rejections.set(key, n)
+      this.requotes.delete(key)
       this.backoff.push({ premiseHash: op.premiseHash, key, until: safe.timestamp + unincludableBackoff(n) })
       // Its bytes can still be included (past the expiry they revert, but they spend the nonce): watched until then.
       this.released.push(op)
@@ -2052,6 +2126,16 @@ export class Engine {
   }
 
   /**
+   * otto/mamoru#564: a mint or increase's minimums, tolerant of `execution.provideToleranceTicks` of price movement from
+   * the prepare block's tick (`quoteProvide`), then `slippageBps`. At-spot minimums with 50 bps were refused at
+   * validation after 2 to 3 ticks near a position's edge, and the bundler cannot re-validate a signed op into passing.
+   */
+  private provideQuote(p: { tickLower: number; tickUpper: number; amount0Desired: bigint; amount1Desired: bigint }, sqrtPriceX96: bigint, tick: number) {
+    const { slippageBps, provideToleranceTicks } = this.cfg.policy.execution
+    return quoteProvide({ sqrtPriceX96, tick, tickLower: p.tickLower, tickUpper: p.tickUpper, amount0Desired: p.amount0Desired, amount1Desired: p.amount1Desired, slippageBps, toleranceTicks: provideToleranceTicks ?? PROVIDE_TOLERANCE_TICKS })
+  }
+
+  /**
    * otto/mamoru#171: an entry added to a held position, only through MamoruActionPolicyV2.increase (`policyIncrease`):
    * approvals of the policy for the desired amounts (it pulls exactly them and refunds the rest, like its mint), then the
    * policy's increase. Re-read at the prepare block: the policy admitted the tokenId for this pool and the account still
@@ -2077,13 +2161,14 @@ export class Engine {
       throw new ReasonError('OP_DECISION_STALE', `position ${p.tokenId} is not ${p.pool} [${p.tickLower}, ${p.tickUpper}]`)
     }
     if (!(p.tickLower < tick && tick < p.tickUpper)) throw new ReasonError('OP_DECISION_STALE', `${p.pool}: tick ${tick} is not inside [${p.tickLower}, ${p.tickUpper}]`)
-    const q = quoteMint({ sqrtPriceX96, tickLower: p.tickLower, tickUpper: p.tickUpper, amount0Desired: p.amount0Desired, amount1Desired: p.amount1Desired, slippageBps: this.cfg.policy.execution.slippageBps })
+    const q = this.provideQuote(p, sqrtPriceX96, tick)
     if (isV4Policy(this.cfg.policy.actionPolicy)) {
       const params = { tokenId: p.tokenId, amount0Desired: p.amount0Desired, amount1Desired: p.amount1Desired, amount0Min: q.amount0Min, amount1Min: q.amount1Min, deadline }
-      return { expiresAt: deadline, calls: this.a1([{ kind: 'increase', token0: address(pool.token0!, this.registry), token1: address(pool.token1!, this.registry), params }], timestamp) }
+      return { expiresAt: deadline, provide: q, calls: this.a1([{ kind: 'increase', token0: address(pool.token0!, this.registry), token1: address(pool.token1!, this.registry), params }], timestamp) }
     }
     return {
       expiresAt: deadline,
+      provide: q,
       calls: [
         this.v3.approveTo(pool.token0!, v4.address, p.amount0Desired),
         this.v3.approveTo(pool.token1!, v4.address, p.amount1Desired),
@@ -2315,12 +2400,13 @@ export class Engine {
     if (p.kind === 'enter_mint') {
       await this.priceGuard(p.pool, blockNumber)
       const pool = entry(p.pool, this.registry)
-      const [sqrtPriceX96] = await this.client.readContract({ address: pool.address, abi: uniswapV3PoolAbi, functionName: 'slot0', blockNumber })
-      const q = quoteMint({ sqrtPriceX96, tickLower: p.tickLower, tickUpper: p.tickUpper, amount0Desired: p.amount0Desired, amount1Desired: p.amount1Desired, slippageBps: slippage })
+      const [sqrtPriceX96, tick] = await this.client.readContract({ address: pool.address, abi: uniswapV3PoolAbi, functionName: 'slot0', blockNumber })
+      const q = this.provideQuote(p, sqrtPriceX96, tick)
       const v4 = this.v4PoolConfig(p.pool)
       if (!v4) {
         return {
           expiresAt: deadline,
+          provide: q,
           calls: [
             this.v3.approve(pool.token0!, 'NonfungiblePositionManager', p.amount0Desired),
             this.v3.approve(pool.token1!, 'NonfungiblePositionManager', p.amount1Desired),
@@ -2347,7 +2433,7 @@ export class Engine {
         recipient: acct,
         deadline,
       }
-      if (isV4Policy(this.cfg.policy.actionPolicy)) return { expiresAt: deadline, calls: this.a1([{ kind: 'mint', params: mintParams }], timestamp) }
+      if (isV4Policy(this.cfg.policy.actionPolicy)) return { expiresAt: deadline, provide: q, calls: this.a1([{ kind: 'mint', params: mintParams }], timestamp) }
       const approveToPolicy = (tokenName: RegistryName, amount: bigint): Execution => ({
         target: address(tokenName, this.registry),
         value: 0n,
@@ -2355,6 +2441,7 @@ export class Engine {
       })
       return {
         expiresAt: deadline,
+        provide: q,
         calls: [
           approveToPolicy(pool.token0!, p.amount0Desired),
           approveToPolicy(pool.token1!, p.amount1Desired),
