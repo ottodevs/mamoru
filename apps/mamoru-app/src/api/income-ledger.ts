@@ -15,8 +15,8 @@ export type VaultFlowWire = { vault: string; kind: 'deposit' | 'withdraw'; asset
 /** `incomplete`: the operator gave up on a receipt, so explained shares may be short: every vault of the account is partial. */
 export type AccountVaultWire = { flows: VaultFlowWire[]; explained: Record<string, string> | null; incomplete?: true }
 
-/** Chain order: time, then block (several blocks share a second on Monad), then log index. */
-const chainOrder = (a: VaultFlowWire, b: VaultFlowWire) => a.t - b.t || (a.block ?? 0) - (b.block ?? 0) || a.logIndex - b.logIndex
+/** Chain order: block then log index when both blocks are known (several blocks share a second on Base and Monad), time then log index otherwise. */
+export const chainOrder = (a: VaultFlowWire, b: VaultFlowWire) => (a.block && b.block ? a.block - b.block : a.t - b.t) || a.logIndex - b.logIndex
 
 const ONE = 10n ** 18n
 

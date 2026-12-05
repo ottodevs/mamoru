@@ -223,7 +223,8 @@ describe('withReceipts', () => {
     const out = await withReceipts(snapshot(), one(ops, () => void saves++), readReceipt, async () => T, SAFE_BLOCK, tried)
     expect(reads).toEqual(['0x01', '0x02'])
     expect(saves).toBe(1)
-    expect(ops[0]!.facts).toMatchObject({ txHash: '0x01', gasWei: '4' })
+    // otto/mamoru#518: the receipt's block is kept on the facts, so vault flows can be ordered by block.
+    expect(ops[0]!.facts).toMatchObject({ txHash: '0x01', gasWei: '4', block: '9' })
     expect(ops[1]!.facts).toBeUndefined()
     // eng-2 still waits for its receipt: the vault wire says the explained shares are unknown, not zero.
     expect(out.receipts).toEqual([{ safe: SAFE, days: [{ day: '2026-10-22', gasWei: '4', collectedUsdc: '0', positions: [] }], vault: { flows: [], explained: null } }])
@@ -408,6 +409,9 @@ describe('spec 012 HRV-R5: income events and vault flows (HT6)', () => {
     const d = op('eng-1', { txHash: '0xaa', at: '2026-10-22T00:00:00.000Z', gasWei: '1', fees: [], v: FACTS_VERSION, vaultFlows: [{ vault: 'vault:gtUSDCp', kind: 'deposit', assets: '100', shares: '90', logIndex: 1 }] })
     const w = op('own-2', { txHash: '0xbb', at: '2026-10-23T00:00:00.000Z', gasWei: '1', fees: [], v: FACTS_VERSION, vaultFlows: [{ vault: 'vault:gtUSDCp', kind: 'withdraw', assets: '60', shares: '50', logIndex: 1 }] }, '0xbb')
     expect(vaultWire([w, d])).toMatchObject({ explained: { 'vault:gtUSDCp': '40' }, flows: [{ kind: 'deposit', id: '0xaa:1' }, { kind: 'withdraw', id: '0xbb:1' }] })
+    // otto/mamoru#518: each flow carries its receipt's block.
+    const db = op('eng-6', { txHash: '0xdd', at: '2026-10-22T00:00:00.000Z', gasWei: '1', fees: [], v: FACTS_VERSION, block: '41234567', vaultFlows: [{ vault: 'vault:gtUSDCp', kind: 'deposit', assets: '1', shares: '1', logIndex: 3 }] })
+    expect(vaultWire([db])?.flows[0]?.block).toBe(41234567)
     expect(vaultWire([d, w, op('eng-3')])?.explained).toBeNull()
     expect(vaultWire([op('eng-4', { txHash: '0xaa', at: '2026-10-22T00:00:00.000Z', gasWei: '1', fees: [], v: FACTS_VERSION })])).toBeUndefined()
     expect(vaultWire([op('eng-5')])).toEqual({ flows: [], explained: null })
