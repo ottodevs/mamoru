@@ -91,6 +91,11 @@ export interface AgentReadsRpc {
   spendConsent(id: string, requestHash: string): Promise<SpentConsent | null>
   /** False once revoked, expired (90 days), the owner set changed, or the env differs. */
   grantAlive(grantId: string, env: AgentEnv): Promise<boolean>
+  /**
+   * Spends a refresh token once, atomically in D1, before the MCP exchanges it (R8). 'reused': it was spent before, and
+   * the grant is now revoked; the MCP must refuse the exchange and drop its own grant state.
+   */
+  spendRefresh(grantId: string, refreshTokenHash: string): Promise<'fresh' | 'reused'>
   /** Ends a grant in D1 (the MCP saw a refresh token reused, R8). Idempotent; unknown ids are ignored. */
   revokeGrant(grantId: string, reason: AgentRevokeReason): Promise<void>
   read(principal: AgentPrincipal, read: AgentRead, query?: Record<string, string>): Promise<AgentReadResult>

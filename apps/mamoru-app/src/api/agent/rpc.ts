@@ -1,6 +1,10 @@
 import { isAgentRead, AGENT_READ_QUERY, type AgentCall, type AgentEnv, type AgentPrincipal, type AgentRead, type AgentReadResult, type AgentReadsRpc, type AgentRevokeReason, type OpenConsentInput, type OpenedConsent, type SpentConsent } from '@mamoru/agent-contract'
 import type { Env } from '../env.ts'
-import { APP_ORIGIN, ConsentInputError, liveGrant, openConsent, recordCalls, revokeGrant, spendConsent } from './store.ts'
+import { APP_ORIGIN, ConsentInputError, liveGrant, openConsent, recordCalls, revokeGrant, spendConsent, spendRefresh, type OwnerReader } from './store.ts'
+import { readSafeOwners } from '../accounts/owner-set.ts'
+import { fundingRpcUrls } from '../accounts/chain-funding.ts'
+import type { ChainFetch } from '../accounts/other-chains.ts'
+import type { Address } from '@mamoru/domain'
 import { AGENT_VIEW } from './view.ts'
 
 // Spec 015 (otto/mamoru#556, #557): what the AgentReads RPC entrypoint does (src/agent-reads.ts is the thin
@@ -20,7 +24,19 @@ export class AgentReadsCore implements AgentReadsRpc {
     private readonly env: Env,
     private readonly appFetch: AppFetch,
     private readonly now: () => Date = () => new Date(),
-  ) {}
+    chainFetch: ChainFetch = (input, init) => fetch(input, init),
+    ownerReader?: OwnerReader,
+  ) {
+    // R9: the home Safe's owners, read through the same providers as the funding read (tests pass their own reader).
+    this.readOwners =
+      ownerReader ??
+      (async (chainId, safe) => {
+        const urls = fundingRpcUrls(this.env, chainId)
+        return urls.length ? readSafeOwners(chainFetch, urls, safe as Address) : null
+      })
+  }
+
+  private readonly readOwners: OwnerReader
 
   private ownEnv(): AgentEnv | null {
     const e = this.env.AGENT_ENV
@@ -44,19 +60,19 @@ export class AgentReadsCore implements AgentReadsRpc {
 
   async spendConsent(id: string, requestHash: string): Promise<SpentConsent | null> {
     if (!this.ownEnv()) return null
-    const spent = await spendConsent(this.env.DB, id, requestHash, this.now())
+    const spent = await spendConsent(this.env.DB, id, requestHash, this.now(), this.readOwners)
     return spent && this.sameEnv(spent.env) ? spent : null
   }
 
   async grantAlive(grantId: string, env: AgentEnv): Promise<boolean> {
     if (!this.sameEnv(env)) return false
-    return (await liveGrant(this.env.DB, grantId, env, this.now())) !== null
+    return (await liveGrant(this.env.DB, grantId, env, this.now(), this.readOwners)) !== null
   }
 
   async read(principal: AgentPrincipal, read: AgentRead, query: Record<string, string> = {}): Promise<AgentReadResult> {
     const env = principal?.env
     if (!this.sameEnv(env) || typeof read !== 'string' || !isAgentRead(read)) return { status: 403, body: { error: 'Refused.', code: 'AGENT_READ_ONLY' } }
-    const grant = await liveGrant(this.env.DB, principal.grantId, env, this.now())
+    const grant = await liveGrant(this.env.DB, principal.grantId, env, this.now(), this.readOwners)
     if (!grant) return { status: 401, body: { error: 'Access revoked.', code: 'AGENT_CONSENT_INVALID' } }
     if (grant.user_id !== principal.userId || grant.account_key !== principal.accountKey) {
       console.warn(`agent read refused: principal does not match grant ${grant.grant_id}`)
@@ -77,6 +93,13 @@ export class AgentReadsCore implements AgentReadsRpc {
       body = null
     }
     return { status: res.status, body }
+  }
+
+  async spendRefresh(grantId: string, refreshTokenHash: string): Promise<'fresh' | 'reused'> {
+    if (!this.ownEnv()) return 'reused'
+    const r = await spendRefresh(this.env.DB, grantId, refreshTokenHash, this.now())
+    if (r === 'reused') await recordCalls(this.env.DB, [{ grantId, tool: 'refresh', outcome: 'revoked', latencyMs: 0, at: this.now().toISOString() }])
+    return r
   }
 
   async revokeGrant(grantId: string, reason: AgentRevokeReason): Promise<void> {

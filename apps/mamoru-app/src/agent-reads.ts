@@ -27,6 +27,9 @@ export class AgentReads extends WorkerEntrypoint<Env> {
   read(principal: AgentPrincipal, read: AgentRead, query?: Record<string, string>): Promise<AgentReadResult> {
     return this.core().read(principal, read, query)
   }
+  spendRefresh(grantId: string, refreshTokenHash: string): Promise<'fresh' | 'reused'> {
+    return this.core().spendRefresh(grantId, refreshTokenHash)
+  }
   revokeGrant(grantId: string, reason: AgentRevokeReason): Promise<void> {
     return this.core().revokeGrant(grantId, reason)
   }
