@@ -127,8 +127,15 @@ const usd = (c: number) => c / 100
  */
 const isComplete = (nd: { status: string }) => nd.status === 'complete'
 
-/** `snapshot`, when given, receives the flows this view was built from (otto/mamoru#519: the benchmarks use the same ones). */
-export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComplete?: boolean, snapshot?: { flows?: Flow[] }): Promise<VsIdleView> {
+/** Rows up to a day's end that need no baseline (yield, costs ≤ 0, Mamoru fee ≤ 0), on every day of `values`. */
+export type RunningPoint = { day: string; yieldUsd: number; costsUsd: number; feeUsd: number }
+
+/**
+ * `snapshot`, when given, receives the flows this view was built from (otto/mamoru#519: the benchmarks use the same ones)
+ * and, otto/mamoru#476, `running`: the rows that need no baseline by day, also while net deposited is not complete (the
+ * report computes a period from them and the period's own recorded moves). Absent while the income cannot be read.
+ */
+export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComplete?: boolean, snapshot?: { flows?: Flow[]; running?: RunningPoint[] }): Promise<VsIdleView> {
   const { view, pending, flows } = await loadValueSeriesDetail(db, userId, now)
   if (snapshot) snapshot.flows = flows
   const complete = baselineComplete ?? isComplete(view.netDeposited)
@@ -202,9 +209,6 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
   const valueAt = (day: string, total: number) => usd(cents(total) - feeAt(day))
   const valueUsd = valueAt(last.day, last.usd)
   out.values = view.points.map((p) => ({ day: p.day, usd: valueAt(p.day, p.usd) }))
-  if (!complete) return { ...out, valueUsd, breakdown: { feesUsd: usd(fees), priceMoveUsd: null, costsUsd: usd(-costs), mamoruFeeUsd: usd(-fee), netUsd: null } }
-  // Rows up to a day's end: the realized total less the income booked after that day (up to the read, as realized is
-  // cut) plus that day's uncollected fees, the costs (gas and slippage) of the days up to it, the fee on the income up to it.
   const readCut = Number.isFinite(readS) ? readS : Number.MAX_SAFE_INTEGER
   const yieldAt = (day: string) => {
     const end = dayEnd(day)
@@ -213,6 +217,11 @@ export async function loadVsIdle(db: Db, userId: string, now: Date, baselineComp
     return toCents(realized - later) + pendingAt(day)
   }
   const costsAt = (day: string) => toCents(costByDay.reduce((n, g) => (g.day <= day ? n + g.usdc : n), 0n))
+  if (snapshot) snapshot.running = view.points.map((p) => (p.day === last.day ? { day: p.day, yieldUsd: usd(fees), costsUsd: usd(-costs) || 0, feeUsd: usd(-fee) || 0 } : { day: p.day, yieldUsd: usd(yieldAt(p.day)), costsUsd: usd(-costsAt(p.day)) || 0, feeUsd: usd(-feeAt(p.day)) || 0 }))
+  if (!complete) return { ...out, valueUsd, breakdown: { feesUsd: usd(fees), priceMoveUsd: null, costsUsd: usd(-costs), mamoruFeeUsd: usd(-fee), netUsd: null } }
+  // Rows up to a day's end (yieldAt, costsAt, feeAt above): the realized total less the income booked after that day (up
+  // to the read, as realized is cut) plus that day's uncollected fees, the costs (gas and slippage) of the days up to it,
+  // the fee on the income up to it.
   const series: SeriesPoint[] = view.points.filter((p) => p.deposited !== undefined).map((p) => ({ day: p.day, netUsd: usd(netAt(p.day, p.usd, p.deposited!)), yieldUsd: usd(yieldAt(p.day)), costsUsd: usd(-costsAt(p.day)) || 0, feeUsd: usd(-feeAt(p.day)) || 0 }))
   // The last point is today's running read: the figure shown now is that point, and the rows add up to it.
   const net = netAt(last.day, last.usd, last.deposited ?? view.netDeposited.usd)

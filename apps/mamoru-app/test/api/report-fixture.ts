@@ -1,6 +1,8 @@
 // otto/mamoru#476: a fixture account for the report: a Base account and its Monad sleeve, 36 days of closes, a deposit on
 // each chain, a second deposit and a withdrawal inside the last 30 days, daily fee collections and vault growth, a few
-// re-ranges, ten-minute worked samples with each pool out of range once, and the snapshot of today. Figures are made up.
+// re-ranges, ten-minute worked samples with each pool out of range once, the snapshot of today and Mamoru's daily price
+// history (price_daily: ETH, BTC, MON). `volatile` (otto/mamoru#476, Brais on beta, 5 Dec) adds a USDC/cbBTC position on
+// Base, idle cbBTC and WMON, and the Monad Safe's 2 MON gas reserve (native, not money: never in a total). Figures are made up.
 import type { memoryD1 } from './d1.ts'
 
 type Db = ReturnType<typeof memoryD1>
@@ -17,8 +19,14 @@ const OUT_BASE: [number, number] = [21 * 24 + 6, 21 * 24 + 32] // 15-16 Nov, 26 
 const OUT_MONAD: [number, number] = [26 * 24, 26 * 24 + 60] // 20-22 Nov, 60 h
 
 export type ReportFixture = { userId: string; baseKey: string; monadKey: string }
+/** Mamoru's closes of day i from FIRST_DAY (negative: before it). */
+export const ethOn = (i: number) => 3120 - i * 1.2 + Math.sin(i / 3) * 40
+export const btcOn = (i: number) => 91_000 + i * 150 + Math.sin(i / 5) * 900
+export const monOn = (i: number) => 0.05 + Math.sin(i / 2) * 0.002
+/** The Monad Safe's gas reserve, native MON: kept for network fees, never money of the account. */
+export const GAS_RESERVE_MON = 2
 
-export function seedReportAccount(db: Db, f: ReportFixture = { userId: 'u1', baseKey: 'base-u1', monadKey: 'mon-u1' }, opts: { complete?: boolean } = {}): ReportFixture {
+export function seedReportAccount(db: Db, f: ReportFixture = { userId: 'u1', baseKey: 'base-u1', monadKey: 'mon-u1' }, opts: { complete?: boolean; volatile?: boolean } = {}): ReportFixture {
   const q = (sql: string, ...v: (string | number | null)[]) => db.raw.query(sql).run(...v)
   db.raw.exec('BEGIN')
   if (!db.raw.query('SELECT 1 FROM users WHERE user_id = ?').get(f.userId)) q(`INSERT INTO users (user_id, email, created_at) VALUES (?, 'a@b.c', '2026-10-24T00:00:00.000Z')`, f.userId)
@@ -59,6 +67,11 @@ export function seedReportAccount(db: Db, f: ReportFixture = { userId: 'u1', bas
     if (i >= 3) daily(143, f.monadKey, i, 160 + 0.24 * (i - 3) + wobble / 3 + 0.3)
   }
 
+  // Mamoru's price history from a week before the first day to today (price_daily, prices/store.ts).
+  for (let i = -7; i < DAYS; i++) {
+    for (const [asset, usd] of [['ETH', ethOn(i)], ['BTC', btcOn(i)], ['MON', monOn(i)]] as const) q(`INSERT OR REPLACE INTO price_daily (asset, day, usd, source, price_at, updated_at) VALUES (?, ?, ?, 'llama:chart', ?, 'x')`, asset, dayOf(i), usd, at(i + 1, 0))
+  }
+
   // Income: a collect a day per pool (and its collected row), vault growth a day, three re-ranges.
   q(`INSERT INTO yield_ledger_position_entry (chain_id, token_id, account_key, address, env, pool, entry_day, entry_block, entry_amount0, entry_amount1, captured_at) VALUES (8453, 1, ?, 'b', 'prod', 'pool:WETH/USDC/3000', ?, 1000, '86840392450649228', '147153330', 'x')`, f.baseKey, FIRST_DAY)
   q(`INSERT INTO yield_ledger_position_entry (chain_id, token_id, account_key, address, env, pool, entry_day, entry_block, entry_amount0, entry_amount1, captured_at) VALUES (143, 2, ?, 'm', 'prod', 'pool:WMON/USDC/3000', ?, 1000, '1600000000000000000000', '80000000', 'x')`, f.monadKey, dayOf(3))
@@ -80,6 +93,19 @@ export function seedReportAccount(db: Db, f: ReportFixture = { userId: 'u1', bas
     )
     q(`INSERT INTO account_savings_daily (day, chain_id, account_key, env, usdc, basis_usdc, pending_usdc, status, vaults_json, block, read_at, updated_at) VALUES (?, 8453, ?, 'prod', ?, ?, 0, 'counted', ?, 1, ?, 'x')`, day, f.baseKey, Math.round(0.11 * (i + 1) * U), Math.round(0.1 * (i + 1) * U), JSON.stringify([{ vault: 'vault:gtUSDCp', shares: '1', usdc: String(Math.round(0.11 * (i + 1) * U)), basisUsdc: String(Math.round(0.1 * (i + 1) * U)) }]), `${day}T23:00:00.000Z`)
   }
+  if (opts.volatile) {
+    // A USDC/cbBTC position on Base from day 10: 100 USDC + 0.0011 cbBTC at entry, a collect a day.
+    q(`INSERT INTO yield_ledger_position_entry (chain_id, token_id, account_key, address, env, pool, entry_day, entry_block, entry_amount0, entry_amount1, captured_at) VALUES (8453, 3, ?, 'b', 'prod', 'pool:USDC/cbBTC/500', ?, 1000, '100000000', '110000', 'x')`, f.baseKey, dayOf(10))
+    for (let i = 10; i < DAYS; i++) {
+      q(`INSERT INTO yield_ledger_income (event_id, chain_id, account_key, env, source, t_s, from_s, usd, updated_at) VALUES (?, 8453, ?, 'prod', 'harvest', ?, NULL, ?, 'x')`, `0x${String(i).padStart(64, 'f')}:1`, f.baseKey, at(i, 13), 0.15 * U)
+      q(`INSERT INTO yield_ledger_position_collected (day, chain_id, token_id, account_key, address, env, collected0, collected1, collected_usd, updated_at) VALUES (?, 8453, 3, ?, 'b', 'prod', '1', '1', ?, 'x')`, dayOf(i), f.baseKey, 0.15 * U)
+      q(
+        `INSERT INTO yield_ledger_position_daily (day, chain_id, token_id, account_key, address, env, pool, block_open, block_close, accrued0_open, accrued1_open, accrued_usd_open, accrued0_close, accrued1_close, accrued_usd_close, value_usd, hold_value_usd, updated_at)
+         VALUES (?, 8453, 3, ?, 'b', 'prod', 'pool:USDC/cbBTC/500', 1, 2, '0', '0', 0, '0', '0', 0, 0, ?, 'x')`,
+        dayOf(i), f.baseKey, Math.round((100 + 0.0011 * btcOn(i)) * U),
+      )
+    }
+  }
   for (const [i, chain, key] of [[14, 8453, f.baseKey], [22, 8453, f.baseKey], [28, 143, f.monadKey]] as const) q(`INSERT INTO yield_ledger_income (event_id, chain_id, account_key, env, source, t_s, from_s, usd, updated_at) VALUES (?, ?, ?, 'prod', 're-range', ?, NULL, 50000, 'x')`, `0x${String(i).padStart(64, 'd')}:2`, chain, key, at(i, 16))
 
   // Worked samples every ten minutes: the pools (each out of range once), the vault, idle.
@@ -92,20 +118,31 @@ export function seedReportAccount(db: Db, f: ReportFixture = { userId: 'u1', bas
     sample.run(8453, f.baseKey, iso, t, 'vault:gtUSDCp', 516 * U, 1)
     sample.run(8453, f.baseKey, iso, t, 'idle', 2.4 * U, 0)
     if (t >= at(3, 10)) sample.run(143, f.monadKey, iso, t, 'pool:WMON/USDC/3000', 160 * U, h >= OUT_MONAD[0] && h < OUT_MONAD[1] ? 0 : 1)
+    if (opts.volatile && t >= at(10, 0)) sample.run(8453, f.baseKey, iso, t, 'pool:USDC/cbBTC/500', 200 * U, 1)
   }
 
   // Today's snapshots: Base holds the WETH pool, the vault (the rest of the total) and 2.40 idle; Monad the WMON pool.
   const lastBase = db.raw.query('SELECT total_close_usdc AS t FROM account_daily WHERE chain_id = 8453 ORDER BY day DESC LIMIT 1').get() as { t: number }
   const lastMonad = db.raw.query('SELECT total_close_usdc AS t FROM account_daily WHERE chain_id = 143 ORDER BY day DESC LIMIT 1').get() as { t: number }
   const readAt = new Date(end * 1000).toISOString()
-  const snap = (chain: number, key: string, total: number, lp: number, pool: string) =>
+  // Idle by token, raw USDC at the read's prices (tokens_json). With `volatile`: 1.00 USDC + 1.40 cbBTC idle on Base, 0.50
+  // USDC + 1.50 WMON on Monad, and the 2 MON gas reserve listed as if a writer had put it there: it must stay out.
+  const today = DAYS - 1
+  const snap = (chain: number, key: string, total: number, idle: number, tokens: Record<string, number>, positions: { pool: string; lp: number }[]) =>
     q(
-      `INSERT INTO account_snapshot_latest (chain_id, address, account_key, env, block, read_at, deployed, idle_usdc, lp_usdc, fees_usdc, owed_usdc, total_usdc, positions_json, updated_at)
-       VALUES (?, ?, ?, 'prod', ?, ?, 1, ?, ?, 300000, 0, ?, ?, ?)`,
-      chain, `${chain}`, key, lastBlock[chain]!, readAt, chain === 8453 ? 2.4 * U : 0, lp, total, JSON.stringify([{ tokenId: '1', pool, inRange: true, valueUsdc: String(lp), feesUsdc: '300000', owedUsdc: '0' }]), readAt,
+      `INSERT INTO account_snapshot_latest (chain_id, address, account_key, env, block, read_at, deployed, idle_usdc, lp_usdc, fees_usdc, owed_usdc, total_usdc, positions_json, updated_at, tokens_json)
+       VALUES (?, ?, ?, 'prod', ?, ?, 1, ?, ?, 300000, 0, ?, ?, ?, ?)`,
+      chain, `${chain}`, key, lastBlock[chain]!, readAt, idle, positions.reduce((n, p) => n + p.lp, 0), total,
+      JSON.stringify(positions.map((p, i) => ({ tokenId: String(i + 1), pool: p.pool, inRange: true, valueUsdc: String(p.lp), feesUsdc: i === 0 ? '300000' : '0', owedUsdc: '0' }))), readAt,
+      JSON.stringify(Object.fromEntries(Object.entries(tokens).map(([k, v]) => [k, String(Math.round(v))]))),
     )
-  snap(8453, f.baseKey, lastBase.t, 355_280_000, 'pool:WETH/USDC/3000')
-  snap(143, f.monadKey, lastMonad.t, lastMonad.t - 300_000, 'pool:WMON/USDC/3000')
+  if (opts.volatile) {
+    snap(8453, f.baseKey, lastBase.t, 2.4 * U, { USDC: 1.0 * U, cbBTC: 1.4 * U }, [{ pool: 'pool:WETH/USDC/3000', lp: 355_280_000 }, { pool: 'pool:USDC/cbBTC/500', lp: 200 * U }])
+    snap(143, f.monadKey, lastMonad.t, 2.0 * U, { USDC: 0.5 * U, WMON: 1.5 * U, MON: GAS_RESERVE_MON * monOn(today) * U }, [{ pool: 'pool:WMON/USDC/3000', lp: lastMonad.t - 300_000 - 2.0 * U }])
+  } else {
+    snap(8453, f.baseKey, lastBase.t, 2.4 * U, { USDC: 2.4 * U }, [{ pool: 'pool:WETH/USDC/3000', lp: 355_280_000 }])
+    snap(143, f.monadKey, lastMonad.t, 0, {}, [{ pool: 'pool:WMON/USDC/3000', lp: lastMonad.t - 300_000 }])
+  }
 
   // The operator's word that the recorded flows are the whole story on both chains (otto/mamoru#438).
   if (opts.complete !== false) {

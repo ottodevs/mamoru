@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import type { OwnerResponse } from '@mamoru/domain'
 import { memoryD1 } from './d1.ts'
 import { harness, register, sessionCookie, PASSKEY_A, PASSKEY_B } from './helpers.ts'
-import { REPORT_NOW, seedReportAccount } from './report-fixture.ts'
+import { FIRST_DAY, GAS_RESERVE_MON, REPORT_NOW, btcOn, ethOn, monOn, seedReportAccount } from './report-fixture.ts'
 import { loadReport, type ReportData } from '../../src/api/report/data.ts'
 import { renderReport } from '../../src/api/report/layout.ts'
 import { pngToPdfImage } from '../../src/api/report/png.ts'
@@ -14,7 +14,7 @@ import { periodView } from '../../src/web/lib/period.ts'
 // otto/mamoru#476: the one-page account report: its figures are the Portfolio's, deposits and withdrawals are their own
 // category, the equation adds up to the cent, out-of-range time is explained, and only the owner gets it.
 
-async function report(range: { from: string; to: string }, opts: { complete?: boolean } = {}) {
+async function report(range: { from: string; to: string }, opts: { complete?: boolean; volatile?: boolean } = {}) {
   const db = memoryD1()
   seedReportAccount(db, undefined, opts)
   const acct = (await sleevesOfUser(db, 'u1'))[0]!
@@ -113,14 +113,21 @@ describe('report figures (data.ts)', () => {
     expect(eth.points[0]!.usd).toBeCloseTo(3120 - 6 * 1.2 + Math.sin(2) * 40, 1)
   })
 
-  test('without a vouched baseline: no result, no rows, the moves and balance still there, and it says so', async () => {
+  test('without a vouched baseline: the range is computed from its own closes and recorded moves, and it says so', async () => {
     const { d } = await report({ from: '2026-10-31', to: '2026-11-29' }, { complete: false })
-    expect(d.rows).toBeNull()
+    const { d: full } = await report({ from: '2026-10-31', to: '2026-11-29' })
+    expect(d.rows).toEqual(full.rows)
+    expect(d.rowsBasis).toBe('recorded')
+    expect(full.rowsBasis).toBe('complete')
     expect(d.status).toBe('partial')
-    expect(d.notCounted).toContain('flows')
+    expect(d.notCounted).toContain('recorded')
+    expect(d.notCounted).not.toContain('flows')
     expect(d.endCents).not.toBeNull()
     expect(d.moves.depositCents).toBe(12_000)
-    expect((await renderReport(d)).length).toBeGreaterThan(1000)
+    expect(equation(d)).toBe(d.endCents!)
+    const text = await pageText(await renderReport(d))
+    expect(text).toContain('the full record is not confirmed yet')
+    expect(text).not.toContain('n/a')
   })
 })
 
@@ -339,5 +346,116 @@ describe('GET /api/accounts/:key/report', () => {
     expect(res.status).toBe(429)
     expect(res.headers.get('retry-after')).toBe('60')
     expect(keys).toEqual([`report:${key}`, `report:${key}`])
+  })
+})
+
+// otto/mamoru#476 (Brais on beta, 5 Dec): 30 days was right; since start was confused by cbBTC (Base) and MON (Monad), and
+// last 7 days showed n/a. Every period, with a USDC/cbBTC position, idle cbBTC and WMON, and the 2 MON gas reserve.
+describe('every period with cbBTC and MON (data.ts, layout.ts)', () => {
+  const vol = (range: { from: string; to: string }, complete = true) => report(range, { volatile: true, complete })
+  const dayOf = (i: number) => new Date(Date.parse(`${FIRST_DAY}T00:00:00Z`) + i * 86_400_000).toISOString().slice(0, 10)
+  const noNa = async (d: ReportData) => {
+    const text = await pageText(await renderReport(d))
+    expect(text).not.toContain('n/a')
+    return text
+  }
+
+  test('last 7 days: the top row 1W rows, the equation closes, no n/a', async () => {
+    const { db, d } = await vol({ from: '2026-11-23', to: '2026-11-29' })
+    const top = periodView(await loadVsIdle(db, 'u1', REPORT_NOW), '1W')!
+    expect(d.rows).toEqual({ yieldCents: top.yield, priceCents: top.price, networkCents: top.network, feeCents: top.fee, resultCents: top.net })
+    expect(d.rowsBasis).toBe('complete')
+    expect(equation(d)).toBe(d.endCents!)
+    expect(d.yieldByDay).toHaveLength(7)
+    expect(d.yieldByDay.reduce((n, x) => n + x.cents, 0)).toBe(d.rows!.yieldCents)
+    await noNa(d)
+  })
+
+  test('last 7 days without a vouched baseline: the same figures from the week\'s own moves, never n/a', async () => {
+    const { d } = await vol({ from: '2026-11-23', to: '2026-11-29' }, false)
+    const { d: full } = await vol({ from: '2026-11-23', to: '2026-11-29' })
+    expect(d.rows).toEqual(full.rows)
+    expect(d.rowsBasis).toBe('recorded')
+    expect(d.yieldByDay).toEqual(full.yieldByDay)
+    await noNa(d)
+  })
+
+  test('last 30 days: the top row 1M rows; idle by token, the gas reserve left out, gas in USDC at each day\'s close', async () => {
+    const { db, d } = await vol({ from: '2026-10-31', to: '2026-11-29' })
+    const top = periodView(await loadVsIdle(db, 'u1', REPORT_NOW), '1M')!
+    expect(d.rows!.resultCents).toBe(top.net)
+    expect(equation(d)).toBe(d.endCents!)
+    const labels = d.placement.map((p) => `${p.label} · ${p.chain}`)
+    expect(labels).toContain('USDC/cbBTC pool · Base')
+    expect(labels).toContain('Idle cbBTC · Base')
+    expect(labels).toContain('Idle USDC · Base')
+    expect(labels).toContain('Idle WMON · Monad')
+    expect(labels.some((l) => /Idle MON|Idle ETH/.test(l))).toBe(false)
+    // The Monad split is the Monad total: the 2 MON reserve is in no row.
+    const monadTotal = (db.raw.query('SELECT total_usdc AS t FROM account_snapshot_latest WHERE chain_id = 143').get() as { t: number }).t
+    expect(d.placement.filter((p) => p.chain === 'Monad').reduce((n, p) => n + p.cents, 0)).toBe(Math.round(monadTotal / 10_000))
+    expect(GAS_RESERVE_MON).toBe(2)
+    // 0.31 MON and 0.00003 ETH a day, each at its own day's close.
+    const days = Array.from({ length: 30 }, (_, i) => i + 6)
+    const mon = d.engine.gas.find((g) => g.token === 'MON')!
+    const eth = d.engine.gas.find((g) => g.token === 'ETH')!
+    expect(mon.amount).toBeCloseTo(9.3, 6)
+    expect(mon.cents).toBe(Math.round(days.reduce((n, i) => n + 0.31 * monOn(i), 0) * 100))
+    expect(eth.cents).toBe(Math.round(days.reduce((n, i) => n + 0.00003 * ethOn(i), 0) * 100))
+    await noNa(d)
+  })
+
+  test('since start: start 0, the top row ALL rows, the tokens named as held (ETH, BTC, MON), the market from the price history', async () => {
+    const { db, d } = await vol({ from: FIRST_DAY, to: '2026-11-29' })
+    const top = periodView(await loadVsIdle(db, 'u1', REPORT_NOW), 'ALL')!
+    expect(d.startCents).toBe(0)
+    expect(d.rows).toEqual({ yieldCents: top.yield, priceCents: top.price, networkCents: top.network, feeCents: top.fee, resultCents: top.net })
+    expect(equation(d)).toBe(d.endCents!)
+    expect(d.assets).toEqual(['ETH', 'BTC', 'MON'])
+    expect(d.byPosition.map((p) => p.label)).toContain('USDC/cbBTC pool')
+    expect(d.market.map((m) => m.token)).toEqual(['ETH', 'BTC', 'MON'])
+    const btc = d.market.find((m) => m.token === 'BTC')!
+    expect(btc.points).toHaveLength(36)
+    expect(btc.points.map((p) => p.usd)).toEqual(Array.from({ length: 36 }, (_, i) => btcOn(i)))
+    const text = await noNa(d)
+    expect(text).toContain('ETH, BTC and MON')
+  })
+
+  test('custom: the equation closes on the range, and only what was held in it is named', async () => {
+    const { d } = await vol({ from: '2026-11-10', to: '2026-11-20' })
+    expect(equation(d)).toBe(d.endCents!)
+    expect(d.assets).toEqual(['ETH', 'BTC', 'MON'])
+    expect(d.market.find((m) => m.token === 'MON')!.points.map((p) => p.day)).toEqual(Array.from({ length: 11 }, (_, i) => `2026-11-${String(10 + i).padStart(2, '0')}`))
+    // Before the cbBTC position opened (day 10), BTC is not named.
+    const early = await vol({ from: dayOf(4), to: dayOf(8) })
+    expect(early.d.assets).toEqual(['ETH', 'MON'])
+    await noNa(d)
+  })
+
+  test('since start when money came in before the first recorded deposit: no result, and the page says why in words', async () => {
+    const db = memoryD1()
+    seedReportAccount(db, undefined, { volatile: true, complete: false })
+    db.raw.exec("DELETE FROM account_flows WHERE flow_id LIKE 'in:0xa1a1%'")
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: FIRST_DAY, to: '2026-11-29' }, REPORT_NOW)
+    expect(d.rows).toBeNull()
+    expect(d.unavailable).toEqual({ reason: 'before', since: dayOf(3) })
+    expect(d.known).not.toBeNull()
+    const text = await noNa(d)
+    expect(text).toContain('not yet')
+    // The last 30 days start after the first recorded deposit: they are still computed.
+    const month = await loadReport(db, 'u1', acct, { from: '2026-10-31', to: '2026-11-29' }, REPORT_NOW)
+    expect(month.rowsBasis).toBe('recorded')
+  })
+
+  test('a move of the period the operator cannot vouch for: no result, said in words', async () => {
+    const db = memoryD1()
+    seedReportAccount(db, undefined, { volatile: true, complete: false })
+    db.raw.query("INSERT INTO account_flows (chain_id, account_key, flow_id, kind, t_s, usd, updated_at) VALUES (8453, 'base-u1', 'gap:own-1', 'gap', ?, 0, 'x')").run(Date.parse('2026-11-26T10:00:00Z') / 1000)
+    const acct = (await sleevesOfUser(db, 'u1'))[0]!
+    const d = await loadReport(db, 'u1', acct, { from: '2026-11-23', to: '2026-11-29' }, REPORT_NOW)
+    expect(d.rows).toBeNull()
+    expect(d.unavailable).toEqual({ reason: 'gap' })
+    expect(await noNa(d)).toContain('not on record yet')
   })
 })

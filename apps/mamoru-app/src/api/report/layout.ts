@@ -72,7 +72,9 @@ function header({ p, d }: Ctx, b: Box, images: ReportImages, preset: ReportPrese
 }
 
 function lead({ p, d }: Ctx, b: Box): number {
-  const text = d.rows ? copy.lead({ yieldC: d.rows.yieldCents, priceC: d.rows.priceCents, feeC: -d.rows.feeCents, networkC: -d.rows.networkCents, resultC: d.rows.resultCents, resultPct: d.resultPct, depC: d.moves.depositCents, wdC: d.moves.withdrawalCents }) : copy.leadNoRows
+  const text = d.rows
+    ? `${copy.lead({ yieldC: d.rows.yieldCents, priceC: d.rows.priceCents, feeC: -d.rows.feeCents, networkC: -d.rows.networkCents, resultC: d.rows.resultCents, resultPct: d.resultPct, depC: d.moves.depositCents, wdC: d.moves.withdrawalCents })}${d.rowsBasis === 'recorded' ? ` ${copy.leadRecorded}` : ''}`
+    : copy.leadNoRows(copy.why(d.unavailable))
   return p.paragraph(b.x, b.y + 11, text, b.w, { font: SERIF, size: 9.6, leading: 12.5 })
 }
 
@@ -82,14 +84,17 @@ const whole = (c: number) => (c % 100 === 0 ? money(c).replace(/\.00$/, '') : mo
 function kpis({ p, d }: Ctx, b: Box) {
   const today = d.range.to === d.range.generatedAt.slice(0, 10)
   const r = d.rows
-  const na = copy.kpi.na
+  // A figure that is not known says so in words, and the line under it says why (never a bare n/a).
+  const k = r ?? d.known
+  const why = copy.why(d.unavailable)
+  const Why = why.charAt(0).toUpperCase() + why.slice(1)
   const cards: { label: string; value: string; ex: string; tint?: Color }[] = [
-    { label: copy.kpi.balance(today, d.range.to), value: d.endCents !== null ? money(d.endCents) : na, ex: copy.kpi.balanceEx(d.startCents ?? 0) },
-    { label: copy.kpi.result, value: r ? signed(r.resultCents) : na, ex: copy.kpi.resultEx(d.resultPct) },
-    { label: copy.kpi.yield, value: r ? signed(r.yieldCents) : na, ex: copy.kpi.yieldEx(d.savingsMovedCents) },
-    { label: copy.kpi.price, value: r ? signed(r.priceCents) : na, ex: copy.kpi.priceEx },
+    { label: copy.kpi.balance(today, d.range.to), value: d.endCents !== null ? money(d.endCents) : copy.kpi.noRead, ex: d.endCents !== null ? copy.kpi.balanceEx(d.startCents ?? 0) : copy.why({ reason: 'no-value' }).replace(/^n/, 'N') },
+    { label: copy.kpi.result, value: r ? signed(r.resultCents) : copy.kpi.pending, ex: r ? copy.kpi.resultEx(d.resultPct) : Why },
+    { label: copy.kpi.yield, value: k ? signed(k.yieldCents) : copy.kpi.pending, ex: k ? copy.kpi.yieldEx(d.savingsMovedCents) : Why },
+    { label: copy.kpi.price, value: r ? signed(r.priceCents) : copy.kpi.pending, ex: r ? copy.kpi.priceEx(d.assets) : 'What is left of the result once yield and costs are counted: it needs the result.' },
     { label: copy.kpi.moves, value: `+${whole(d.moves.depositCents)} / –${whole(d.moves.withdrawalCents)}`, ex: copy.kpi.movesEx, tint: C.moveTint },
-    { label: copy.kpi.cost, value: r ? money(-r.feeCents) : na, ex: copy.kpi.costEx(r ? -r.networkCents : 0) },
+    { label: copy.kpi.cost, value: k ? money(-k.feeCents) : copy.kpi.pending, ex: k ? copy.kpi.costEx(-k.networkCents) : Why },
   ]
   const g = 6
   const w = (b.w - g * (cards.length - 1)) / cards.length
@@ -136,12 +141,19 @@ function dailyBlock({ p, d }: Ctx, b: Box) {
     const day = m.at.slice(0, 10)
     byDay.set(day, (byDay.get(day) ?? 0) + (m.kind === 'in' ? m.cents : -m.cents))
   }
+  // Labels of moves a few days apart would overlap: the next one goes a line lower.
+  let lastRight = -Infinity
+  let row = 0
   for (const [day, c] of byDay) {
     const i = pts.findIndex((q) => q.day === day)
     if (i < 0 || !c) continue
     p.line(X(i), plot.y, X(i), plot.y + plot.h, { stroke: C.blue, width: 0.6, dash: [1.2, 1.6] })
     const label = `${signed(c).replace('.00', '')} ${c > 0 ? copy.daily.deposit : copy.daily.withdrawal}`
-    p.text(Math.min(X(i), plot.x + plot.w - textWidth(label, MONO_B, 5.5) / 2), plot.y - 2, label, { font: MONO_B, size: 5.5, color: C.blue, align: 'center' })
+    const w = textWidth(label, MONO_B, 5.5)
+    const cx = Math.max(plot.x + w / 2, Math.min(X(i), plot.x + plot.w - w / 2))
+    row = cx - w / 2 < lastRight + 3 ? row + 1 : 0
+    if (!row) lastRight = cx + w / 2
+    p.text(cx, plot.y - 2 + row * 7, label, { font: MONO_B, size: 5.5, color: C.blue, align: 'center' })
   }
   const dep = pts.map((q, i) => [X(i), q.depCents] as const).filter((q): q is readonly [number, number] => q[1] !== undefined)
   if (dep.length > 1) {
@@ -203,7 +215,7 @@ function howBlock({ p, d }: Ctx, b: Box) {
   if (r) {
     bars.push({ group: copy.how.money })
     bars.push({ label: copy.how.earned, sub: copy.how.earnedSub, c: r.yieldCents, color: r.yieldCents < 0 ? C.alert : C.emerald })
-    bars.push({ label: copy.how.price, sub: copy.how.priceSub, c: r.priceCents, color: C.amber })
+    bars.push({ label: copy.how.price, sub: copy.how.priceSub(d.assets), c: r.priceCents, color: C.amber })
     if (r.networkCents) bars.push({ label: copy.how.network, sub: copy.how.networkSub, c: r.networkCents, color: C.alert })
     bars.push({ label: copy.how.fee, sub: copy.how.feeSub, c: r.feeCents, color: C.stone })
     bars.push({ label: copy.how.result, sub: copy.how.resultSub, c: r.resultCents, color: C.ink })
@@ -236,6 +248,8 @@ function howBlock({ p, d }: Ctx, b: Box) {
     y += rowH
   }
   p.line(zero, zeroTop, zero, y - rowH + 6, { stroke: C.ink, width: 0.6 })
+  // Without the result, the space of its bars says why, in words.
+  if (!r) p.paragraph(b.x + 9, y + 6, copy.leadNoRows(copy.why(d.unavailable)).split(' The balance')[0]!, b.w - 18, { font: SERIF, size: 6.8, color: C.muted, leading: 8.4 })
 }
 
 function perDayBlock({ p, d }: Ctx, b: Box) {
@@ -280,7 +294,8 @@ function tableRows(p: PdfPage, b: Box, y: number, rows: { label: string; sub?: s
 
 function perPositionBlock({ p, d }: Ctx, b: Box) {
   const top = card(p, b, copy.perPosition.title, copy.perPosition.ex)
-  if (!d.rows) return
+  const k = d.rows ?? d.known
+  if (!k) return
   const sm = (c: number) => (c < 0 ? signed(c) : money(c))
   const rows = d.byPosition.map((q) => ({ label: `${q.label} · ${q.chain}`, value: `${sm(q.cents)} $` }))
   if (Math.abs(d.byPositionRest) >= 1) rows.push({ label: `${copy.perPosition.rest} · ${copy.perPosition.restSub}`, value: `${signed(d.byPositionRest)} $` })
@@ -290,13 +305,23 @@ function perPositionBlock({ p, d }: Ctx, b: Box) {
   const restRow = Math.abs(d.byPositionRest) >= 1
   const hidden = d.byPosition.slice(fit - 1)
   const shown = rows.length > fit ? [...rows.slice(0, fit - 1), { label: copy.perPosition.other(hidden.length, restRow), value: `${sm(hidden.reduce((n, q) => n + q.cents, 0) + (restRow ? d.byPositionRest : 0))} $` }] : rows
-  tableRows(p, b, top, [...shown, { label: copy.perPosition.total, value: `${sm(d.rows.yieldCents)} $`, bold: true }])
+  tableRows(p, b, top, [...shown, { label: copy.perPosition.total, value: `${sm(k.yieldCents)} $`, bold: true }])
 }
 
 const PLACE_COLORS = [C.emerald, C.amber, C.blue, '#6f6a5e', '#4f7a6c']
 function moneyBlock({ p, d }: Ctx, b: Box) {
   const top = card(p, b, copy.money.title, copy.money.ex(d.placementCents))
-  const places = d.placement
+  // Idle money is one row however many tokens and networks hold it ("Idle USDC, cbBTC, WMON · Base + Monad"); the card
+  // holds five rows, so beyond that the smallest places are summed in one row, never dropped.
+  const idle = d.placement.filter((q) => q.kind === 'idle')
+  const placed = d.placement.filter((q) => q.kind !== 'idle')
+  const toks = [...new Set(idle.map((q) => q.label.replace(/^Idle ?/, '')).filter(Boolean))].sort((a, b) => (a === 'USDC' ? -1 : b === 'USDC' ? 1 : 0))
+  const chains = [...new Set(idle.map((q) => q.chain))].sort((a, b) => (a === 'Base' ? -1 : b === 'Base' ? 1 : 0))
+  const idleRow = idle.length ? [{ label: toks.length ? `Idle ${toks.join(', ')}` : 'Idle', chain: chains.join(' + '), cents: idle.reduce((n, q) => n + q.cents, 0), pct: Math.round(idle.reduce((n, q) => n + q.pct, 0) * 10) / 10, kind: 'idle' as const }] : []
+  const MAX = 5
+  const room = MAX - idleRow.length
+  const rest = placed.slice(room - 1)
+  const places = [...(placed.length > room ? [...placed.slice(0, room - 1), { label: copy.money.more(rest.length), chain: [...new Set(rest.map((q) => q.chain))].join(' + '), cents: rest.reduce((n, q) => n + q.cents, 0), pct: Math.round(rest.reduce((n, q) => n + q.pct, 0) * 10) / 10, kind: 'pool' as const }] : placed), ...idleRow]
   if (!places.length) return void p.text(b.x + 9, top + 8, copy.money.none, { font: SERIF, size: 7.4, color: C.muted })
   const colorOf = (i: number) => (places[i]!.kind === 'idle' ? C.wash : PLACE_COLORS[i % PLACE_COLORS.length]!)
   let x = b.x + 9
@@ -313,7 +338,7 @@ function moneyBlock({ p, d }: Ctx, b: Box) {
   places.forEach((q, i) => {
     p.rect(b.x + 9, y + 1.5, 5, 5, { fill: colorOf(i), radius: 1 })
     const lw = p.text(b.x + 19, y + 6.5, `${q.label} · ${q.chain}`, { font: SERIF, size: 7.4 })
-    if (q.savingsCents) {
+    if ('savingsCents' in q && q.savingsCents) {
       const s = copy.money.savings(q.savingsCents)
       const sw = textWidth(s, MONO, 5.8) + 8
       p.rect(b.x + 25 + lw, y - 0.5, sw, 8.6, { stroke: C.emerald, fill: '#e3ebe6', width: 0.5, radius: 4 })
@@ -329,13 +354,14 @@ function moneyBlock({ p, d }: Ctx, b: Box) {
 function engineBlock({ p, d }: Ctx, b: Box) {
   const top = card(p, b, copy.engine.title, copy.engine.ex)
   const e = d.engine
-  const gas = e.gas.length ? e.gas.map((g) => `${g.amount.toLocaleString('en-US', { maximumSignificantDigits: 2 })} ${g.token}`).join(' + ') : copy.engine.none
+  // One row per gas token: its amount and, at each day's close, what it was worth in USDC.
+  const gas = e.gas.length ? e.gas.map((g) => ({ label: copy.engine.gasOf(g.token), value: `${g.amount.toLocaleString('en-US', { maximumSignificantDigits: 2 })}${g.cents !== null ? ` · ${money(g.cents)} $` : ''}` })) : [{ label: copy.engine.gas, value: copy.engine.none }]
   tableRows(p, b, top, [
     { label: copy.engine.collects, value: String(e.collects) },
     { label: copy.engine.reRanges, value: String(e.reRanges) },
-    { label: copy.engine.savings, value: d.savingsMovedCents !== null ? `${signed(d.savingsMovedCents)} $` : copy.kpi.na },
+    { label: copy.engine.savings, value: d.savingsMovedCents !== null ? `${signed(d.savingsMovedCents)} $` : copy.engine.none },
     { label: copy.engine.bridges, value: e.bridges ? `${e.bridges} · ${money(e.bridgedCents)} $` : '0' },
-    { label: copy.engine.gas, value: gas },
+    ...gas,
   ])
 }
 
@@ -361,9 +387,9 @@ function inRangeBlock({ p, d }: Ctx, b: Box) {
 }
 
 function marketBlock({ p, d }: Ctx, b: Box) {
-  const top = card(p, b, copy.market.title, copy.market.ex)
-  const series = d.market.slice(0, 2)
-  if (!series.length) return void p.paragraph(b.x + 9, top + 8, copy.market.none, b.w - 18, { font: SERIF, size: 7.4, color: C.muted })
+  const top = card(p, b, copy.market.title, copy.market.ex(d.assets))
+  const series = d.market.slice(0, 3)
+  if (!series.length) return void (d.assets.length && p.paragraph(b.x + 9, top + 8, copy.market.none, b.w - 18, { font: SERIF, size: 7.4, color: C.muted }))
   const h = (b.y + b.h - top - 14) / series.length
   series.forEach((s, k) => {
     const y0 = top + k * h
