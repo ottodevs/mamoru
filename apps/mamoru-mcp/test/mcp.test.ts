@@ -172,8 +172,8 @@ describe('S2: PKCE S256 only, refused before any consent', () => {
     const { challenge } = await pkce()
     const a = await h.fetch(authorizeUrl({ challenge, method: 'S256', scope: 'account:read' }))
     const id = new URL(a.headers.get('location')!).hash.slice(1)
-    h.app.approve(id)
-    const code = new URL((await h.fetch(`/authorize/done?c=${id}`, { headers: { cookie: consentCookie(a) } })).headers.get('location')!).searchParams.get('code')!
+    const v = h.app.approve(id)
+    const code = new URL((await h.fetch(`/authorize/done?c=${id}&v=${v}`, { headers: { cookie: consentCookie(a) } })).headers.get('location')!).searchParams.get('code')!
     const t = await h.fetch('/oauth/token', {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -191,9 +191,9 @@ describe('consent spent once (S4 on this side)', () => {
     expect(a.headers.get('location')!.startsWith(`${APP_ORIGIN}/connect#`)).toBe(true)
     const id = new URL(a.headers.get('location')!).hash.slice(1)
     const cookie = { headers: { cookie: consentCookie(a) } }
-    expect((await h.fetch(`/authorize/done?c=${id}`, cookie)).status).toBe(403) // not approved: and the entry is gone
-    h.app.approve(id)
-    expect((await h.fetch(`/authorize/done?c=${id}`, cookie)).status).toBe(400)
+    expect((await h.fetch(`/authorize/done?c=${id}&v=${'x'.repeat(43)}`, cookie)).status).toBe(403) // not approved: and the entry is gone
+    const v = h.app.approve(id)
+    expect((await h.fetch(`/authorize/done?c=${id}&v=${v}`, cookie)).status).toBe(400)
     expect((await h.fetch('/authorize/done?c=../../etc')).status).toBe(400)
   })
 
@@ -205,30 +205,58 @@ describe('consent spent once (S4 on this side)', () => {
     const setCookie = mine.headers.get('set-cookie')!
     for (const attr of ['Secure', 'HttpOnly', 'SameSite=Lax', 'Path=/', 'Max-Age=600']) expect(setCookie).toContain(attr)
     const id = new URL(mine.headers.get('location')!).hash.slice(1)
-    h.app.approve(id)
-    const spend = h.app.spendConsent.bind(h.app)
-    let spends = 0
-    h.app.spendConsent = async (...args) => (spends++, spend(...args))
-    // No cookie; another consent's cookie; this cookie name with another browser's nonce.
+    const v = h.app.approve(id)
+    // No cookie; another consent's cookie; this cookie name with another browser's nonce (all with the right v).
     const otherPair = consentCookie(other)
     const otherNonce = otherPair.split('=')[1]
     for (const cookie of [undefined, otherPair, `${consentCookie(mine).split('=')[0]}=${otherNonce}`]) {
-      const r = await h.fetch(`/authorize/done?c=${id}`, cookie ? { headers: { cookie } } : undefined)
+      const r = await h.fetch(`/authorize/done?c=${id}&v=${v}`, cookie ? { headers: { cookie } } : undefined)
       expect(r.status).toBe(403)
       expect(await r.text()).toContain('Wrong browser')
     }
-    expect(spends).toBe(0)
-    // The request is still there for the right browser, which then gets its cookie cleared.
-    const ok = await h.fetch(`/authorize/done?c=${id}`, { headers: { cookie: `a=b; ${consentCookie(mine)}` } })
+    // Consent phishing: the starting browser (right cookie) without the approving browser's verifier, or a malformed one.
+    for (const q of ['', '&v=', '&v=short', `&v=${v}x`]) {
+      const r = await h.fetch(`/authorize/done?c=${id}${q}`, { headers: { cookie: consentCookie(mine) } })
+      expect(r.status).toBe(403)
+    }
+    expect(h.app.spendCount).toBe(0)
+    // The request is still there for the browser with both, which then gets its cookie cleared.
+    const ok = await h.fetch(`/authorize/done?c=${id}&v=${v}`, { headers: { cookie: `a=b; ${consentCookie(mine)}` } })
     expect(ok.status).toBe(302)
     expect(ok.headers.get('set-cookie')).toContain('Max-Age=0')
-    expect(spends).toBe(1)
+    expect(h.app.spendCount).toBe(1)
+  })
+
+  test('a well-formed but wrong verifier spends nothing at the app', async () => {
+    const h = harness()
+    const { challenge } = await pkce()
+    const a = await h.fetch(authorizeUrl({ challenge, method: 'S256', scope: 'account:read' }))
+    const id = new URL(a.headers.get('location')!).hash.slice(1)
+    h.app.approve(id)
+    const wrong = Buffer.from(new Uint8Array(32)).toString('base64url')
+    const r = await h.fetch(`/authorize/done?c=${id}&v=${wrong}`, { headers: { cookie: consentCookie(a) } })
+    expect(r.status).toBe(403)
+    expect(h.app.spendCount).toBe(0)
+    expect(h.app.consents.get(id)!.spent).toBe(false)
+  })
+
+  test('/authorize is limited per IP', async () => {
+    const h = harness({ AUTHORIZE_LIMIT: new MemoryRateLimit(2) })
+    const { challenge } = await pkce()
+    const go = () => h.fetch(authorizeUrl({ challenge, method: 'S256', scope: 'account:read' }), { headers: { 'cf-connecting-ip': '203.0.113.9' } })
+    expect((await go()).status).toBe(302)
+    expect((await go()).status).toBe(302)
+    const r = await go()
+    expect(r.status).toBe(429)
+    expect(h.app.consents.size).toBe(2)
   })
 
   test('an approval the app reports for another env is refused', async () => {
     const h = harness()
     h.app.approval = { ...h.app.approval, env: 'beta' }
     await expect(connect(h)).rejects.toThrow('done: 403')
+    // The grant the app opened is ended, so none is left orphaned.
+    expect(h.app.revoked).toEqual([{ grantId: 'grant-1', reason: 'client request' }])
   })
 })
 
@@ -289,6 +317,26 @@ describe('S5: refresh rotation, reuse revokes the grant', () => {
     // A second forged try did not revoke anything: the real token still works, once.
     expect((await refresh(h, t0.refresh_token)).status).toBe(200)
     expect(h.app.spendCalls.map((c) => c.verdict)).toEqual(['fresh'])
+  })
+
+  test('the token endpoint fails closed: odd media types and repeated parameters are refused before any spend', async () => {
+    const h = withBodies(harness())
+    const t0 = await connect(h)
+    const body = `grant_type=refresh_token&refresh_token=${encodeURIComponent(t0.refresh_token)}&client_id=${encodeURIComponent(CIMD_ID)}`
+    const post = (headers: Record<string, string>, b: string) => h.fetch('/oauth/token', { method: 'POST', headers, body: b })
+    for (const ct of ['application/json', 'text/plain', 'multipart/form-data; boundary=x', 'application/x-www-form-urlencoded-x']) {
+      const r = await post({ 'content-type': ct }, body)
+      expect(r.status).toBe(400)
+      expect(((await r.json()) as { error: string }).error).toBe('invalid_request')
+    }
+    expect((await post({}, body)).status).toBe(400)
+    for (const dup of [`${body}&grant_type=refresh_token`, `${body}&refresh_token=x`, `grant_type=authorization_code&${body}`]) {
+      const r = await post({ 'content-type': 'application/x-www-form-urlencoded' }, dup)
+      expect(r.status).toBe(400)
+      expect(((await r.json()) as { error: string }).error).toBe('invalid_request')
+    }
+    expect(h.app.spendCalls).toEqual([])
+    expect((await refresh(h, t0.refresh_token)).status).toBe(200)
   })
 
   test('when the app cannot be asked, the refresh is refused (fail closed)', async () => {
@@ -379,6 +427,17 @@ describe('S11: limits', () => {
     expect(h.app.records.filter((r) => r.outcome === 'limited')).toHaveLength(1)
   })
 
+  test('refused calls count too: 60 refusals, then the next call is limited', async () => {
+    const h = withBodies(harness())
+    const t = await connect(h)
+    for (let i = 0; i < 30; i++) expect((await callTool(h, t.access_token, 'account_summary', { accountKey: 'other' })).result!.isError).toBe(true)
+    for (let i = 0; i < 30; i++) expect((await callTool(h, t.access_token, 'withdraw_link', { amount: '1.234' })).result!.isError).toBe(true)
+    const c = await callTool(h, t.access_token, 'withdraw_link')
+    expect(c.result!.structuredContent.error).toBe('rate_limited')
+    expect(h.app.reads).toHaveLength(0)
+    expect(h.app.records.filter((r) => r.outcome === 'refused')).toHaveLength(60)
+  })
+
   test('per account across grants, and per grant per day', async () => {
     const h = withBodies(harness({ ACCOUNT_MINUTE_LIMIT: new MemoryRateLimit(2) }))
     const t = await connect(h)
@@ -434,6 +493,13 @@ describe('S13: flag off', () => {
     expect((await rpc(off, t.access_token, 'tools/list')).status).toBe(404)
     expect((await rpc(off, null, 'tools/list')).status).toBe(404)
     expect((await off.fetch('/authorize/done?c=consent1xyz')).status).toBe(503)
+    expect((await refresh(off, t.refresh_token)).status).toBe(404)
+    const reg = await off.fetch('/oauth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: ['https://dcr.example/cb'], client_name: 'x', token_endpoint_auth_method: 'none' }),
+    })
+    expect(reg.status).toBe(404)
   })
 })
 

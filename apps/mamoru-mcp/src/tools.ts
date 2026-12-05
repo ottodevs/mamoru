@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/server'
 import type { CallToolResult } from '@modelcontextprotocol/server'
 import { z } from 'zod'
-import { AGENT_READS, parseWithdrawAmount, type AgentCall, type AgentPrincipal, type AgentRead, type AgentScope, type CallOutcome } from '@mamoru/agent-contract'
+import { AGENT_READS, cleanText, parseWithdrawAmount, type AgentCall, type AgentPrincipal, type AgentRead, type AgentScope, type CallOutcome } from '@mamoru/agent-contract'
 import type { Env } from './env.ts'
 import { takeCall } from './limits.ts'
 import { mapActivity, mapEarnings, mapPositions, mapSummary, units, withdrawableUnits } from './map.ts'
@@ -71,15 +71,15 @@ async function run<T extends Record<string, unknown>>(
   s: CallSession,
   tool: string,
   scope: AgentScope,
+  args: Record<string, unknown>,
+  allowed: readonly string[],
   body: () => Promise<Ok<T>>,
   amount?: string,
 ): Promise<CallToolResult> {
   const t0 = Date.now()
   let outcome: CallOutcome = 'error'
   try {
-    if (!s.principal.scopes.includes(scope) || !s.tokenScopes.includes(scope)) {
-      throw new ToolRefusal('refused', `This connection was not given the ${scope} permission.`)
-    }
+    // Limits first (R15): every call counts, refusals included, so a refused call cannot be repeated for free.
     const verdict = await takeCall(s.env, s.principal)
     if (!verdict.ok) {
       throw new ToolRefusal('limited', `Too many requests (${verdict.limit}). retry_after=${verdict.retryAfter}s`, {
@@ -87,6 +87,12 @@ async function run<T extends Record<string, unknown>>(
         limit: verdict.limit,
         retry_after: verdict.retryAfter,
       })
+    }
+    // R7: no tool takes an account (or anything else it does not list): refused, not ignored.
+    const unknown = Object.keys(args).filter((k) => !allowed.includes(k))
+    if (unknown.length) throw new ToolRefusal('refused', `This tool takes no argument named ${unknown.map((k) => JSON.stringify(cleanText(k, 32))).join(', ')}.`)
+    if (!s.principal.scopes.includes(scope) || !s.tokenScopes.includes(scope)) {
+      throw new ToolRefusal('refused', `This connection was not given the ${scope} permission.`)
     }
     if (!(await grantAlive(s))) {
       s.waitUntil(s.forget().catch(() => {}))
@@ -213,8 +219,12 @@ const withdrawOut = z.object({
   note: z.string(),
 })
 
-/** No tool takes an account: the account is the grant's (R7). Unknown arguments are refused, not ignored. */
-const noArgs = z.object({}).strict()
+/**
+ * No tool takes an account: the account is the grant's (R7). The schemas let unknown keys through to the handler
+ * (`loose`), which refuses them inside `run`, after the limits, so a refused call still counts. A field of the wrong
+ * type is still refused by the SDK before the handler runs.
+ */
+const noArgs = z.object({}).loose()
 
 /** A parseWithdrawAmount string ("150.5") in USDC base units. */
 function usdcOf(amount: string): bigint {
@@ -238,8 +248,8 @@ export function buildServer(s: CallSession): McpServer {
       outputSchema: summaryOut,
       annotations: READ_ONLY,
     },
-    () =>
-      run(s, 'account_summary', AGENT_READS.funding, async () => {
+    (args) =>
+      run(s, 'account_summary', AGENT_READS.funding, args, [], async () => {
         const v = mapSummary(await read(s, 'funding'))
         const total = v.totalUsdc === null ? 'unknown' : `${v.totalUsdc} USDC`
         return {
@@ -258,8 +268,8 @@ export function buildServer(s: CallSession): McpServer {
       outputSchema: positionsOut,
       annotations: READ_ONLY,
     },
-    () =>
-      run(s, 'positions', AGENT_READS.funding, async () => {
+    (args) =>
+      run(s, 'positions', AGENT_READS.funding, args, [], async () => {
         const v = mapPositions(await read(s, 'funding'))
         const inRange = v.positions.filter((p) => p.inRange === true).length
         const lp = v.positions.filter((p) => p.kind === 'lp').length
@@ -276,8 +286,8 @@ export function buildServer(s: CallSession): McpServer {
       outputSchema: earningsOut,
       annotations: READ_ONLY,
     },
-    () =>
-      run(s, 'earnings', AGENT_READS.yield, async () => {
+    (args) =>
+      run(s, 'earnings', AGENT_READS.yield, args, [], async () => {
         const [y, v] = await Promise.all([read(s, 'yield'), read(s, 'vs-idle')])
         const e = mapEarnings(y, v)
         const earned = e.earnedSoFarUsdc === null ? 'not measured yet' : `${e.earnedSoFarUsdc} USDC`
@@ -291,13 +301,13 @@ export function buildServer(s: CallSession): McpServer {
     {
       title: 'Activity',
       description: 'Recent operations of this Mamoru account, newest first: kind, amount, transaction hash and status.',
-      inputSchema: z.object({ limit: z.number().int().min(1).max(50).optional().describe('How many operations, 1 to 50 (default 20)') }).strict(),
+      inputSchema: z.object({ limit: z.number().int().min(1).max(50).optional().describe('How many operations, 1 to 50 (default 20)') }).loose(),
       outputSchema: activityOut,
       annotations: READ_ONLY,
     },
-    ({ limit }) =>
-      run(s, 'activity', AGENT_READS.ops, async () => {
-        const a = mapActivity(await read(s, 'ops'), limit ?? 20)
+    (args) =>
+      run(s, 'activity', AGENT_READS.ops, args, ['limit'], async () => {
+        const a = mapActivity(await read(s, 'ops'), args.limit ?? 20)
         return { structured: a, text: `${a.ops.length} recent operation(s).` }
       }),
   )
@@ -310,22 +320,25 @@ export function buildServer(s: CallSession): McpServer {
         'A link to the withdraw dialog of the Mamoru app, optionally with an amount in USDC filled in. It never withdraws: the owner reviews and signs in the app with their passkey.',
       inputSchema: z
         .object({ amount: z.string().max(16).optional().describe('USDC amount, more than 0, at most 2 decimals, e.g. "200" or "150.50"') })
-        .strict(),
+        .loose(),
       outputSchema: withdrawOut,
       annotations: READ_ONLY,
     },
-    ({ amount }) => {
+    (args) => {
+      const amount = args.amount
       const parsed = amount === undefined ? null : parseWithdrawAmount(amount)
-      if (amount !== undefined && parsed === null) {
-        s.record({ grantId: s.principal.grantId, tool: 'withdraw_link', outcome: 'refused', latencyMs: 0, at: new Date().toISOString() })
-        return errorResult('The amount must be a USDC amount above 0 with at most 2 decimals, e.g. "200" or "150.50".')
-      }
       return run(
         s,
         'withdraw_link',
         // R6: withdraw:link is part of account:read (it only builds a URL).
         'account:read',
+        args,
+        ['amount'],
         async () => {
+          // Validated inside run, after the limits (a malformed amount still counts as a call).
+          if (amount !== undefined && parsed === null) {
+            throw new ToolRefusal('refused', 'The amount must be a USDC amount above 0 with at most 2 decimals, e.g. "200" or "150.50".')
+          }
           if (parsed !== null) {
             // The check reads `funding`, not `dashboard`: the dashboard has no withdrawable field. It bounds the amount
             // by the money on the account's chains (withdrawableUnits); the app's withdraw dialog applies the exact

@@ -177,17 +177,17 @@ type StoredGrant = { clientId?: string; refreshTokenId?: string; previousRefresh
  * revoked its grant: this Worker drops its own too. When the app cannot be asked, the exchange is refused (fail closed).
  */
 async function token(request: Request, env: Env, ctx: ExecutionContext, provider: OAuthProvider<Env>): Promise<Response> {
-  let presented: string | null = null
-  let formClientId: string | null = null
-  // The same media-type test as the provider's, so any body it would parse is checked here first.
-  if ((request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase() === 'application/x-www-form-urlencoded') {
-    const form = new URLSearchParams(await request.clone().text())
-    if (form.get('grant_type') === 'refresh_token') {
-      presented = form.get('refresh_token') ?? ''
-      formClientId = form.get('client_id')
-    }
-  }
-  if (presented === null) return provider.fetch(request, env, ctx)
+  // Fail closed (RFC 6749 §3.2): a POST here is read only as exact application/x-www-form-urlencoded with no
+  // repeated parameter, so nothing the provider could parse differently slips past the refresh check below.
+  if (request.method !== 'POST') return provider.fetch(request, env, ctx)
+  const mediaType = (request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
+  if (mediaType !== 'application/x-www-form-urlencoded') return tokenError(400, 'invalid_request', 'Content-Type must be application/x-www-form-urlencoded.')
+  const form = new URLSearchParams(await request.clone().text())
+  const names = [...form.keys()]
+  if (new Set(names).size !== names.length) return tokenError(400, 'invalid_request', 'A parameter is repeated.')
+  if (form.get('grant_type') !== 'refresh_token') return provider.fetch(request, env, ctx)
+  const presented = form.get('refresh_token') ?? ''
+  const formClientId = form.get('client_id')
 
   const invalid = () => tokenError(400, 'invalid_grant', 'Invalid refresh token.')
   const parts = tokenParts(presented)
@@ -223,8 +223,11 @@ async function token(request: Request, env: Env, ctx: ExecutionContext, provider
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
-    // S13: with the flag off, /mcp is 404 for every token (and without one), before the provider sees it.
-    if ((url.pathname === '/mcp' || url.pathname.startsWith('/mcp/')) && !mcpEnabled(env)) return new Response('Not found', { status: 404 })
+    // S13: with the flag off, /mcp is 404 for every token (and without one), before the provider sees it; so are
+    // registration and the token endpoint (no new clients, no refreshes while it is off).
+    if (!mcpEnabled(env) && (url.pathname === '/mcp' || url.pathname.startsWith('/mcp/') || url.pathname === REGISTER_PATH || url.pathname === TOKEN_PATH)) {
+      return new Response('Not found', { status: 404 })
+    }
     const provider = providerFor(env)
     if (url.pathname === REGISTER_PATH && request.method === 'POST') {
       const ip = request.headers.get('cf-connecting-ip') ?? 'unknown'

@@ -29,6 +29,8 @@ export interface Env {
   ACCOUNT_MINUTE_LIMIT?: RateLimitBinding
   /** Dynamic client registrations per IP per minute (T8). */
   REGISTER_LIMIT?: RateLimitBinding
+  /** /authorize requests per IP per minute (each opens a consent request on the app). */
+  AUTHORIZE_LIMIT?: RateLimitBinding
   /** Injected by OAuthProvider into the default handler. */
   OAUTH_PROVIDER?: OAuthHelpers
 }
