@@ -1,6 +1,6 @@
-import { isAgentRead, AGENT_READ_QUERY, type AgentCall, type AgentEnv, type AgentPrincipal, type AgentRead, type AgentReadResult, type AgentReadsRpc, type OpenConsentInput, type OpenedConsent, type SpentConsent } from '@mamoru/agent-contract'
+import { isAgentRead, AGENT_READ_QUERY, type AgentCall, type AgentEnv, type AgentPrincipal, type AgentRead, type AgentReadResult, type AgentReadsRpc, type AgentRevokeReason, type OpenConsentInput, type OpenedConsent, type SpentConsent } from '@mamoru/agent-contract'
 import type { Env } from '../env.ts'
-import { APP_ORIGIN, ConsentInputError, liveGrant, openConsent, recordCalls, spendConsent } from './store.ts'
+import { APP_ORIGIN, ConsentInputError, liveGrant, openConsent, recordCalls, revokeGrant, spendConsent } from './store.ts'
 import { AGENT_VIEW } from './view.ts'
 
 // Spec 015 (otto/mamoru#556, #557): what the AgentReads RPC entrypoint does (src/agent-reads.ts is the thin
@@ -77,6 +77,13 @@ export class AgentReadsCore implements AgentReadsRpc {
       body = null
     }
     return { status: res.status, body }
+  }
+
+  async revokeGrant(grantId: string, reason: AgentRevokeReason): Promise<void> {
+    if (!this.ownEnv() || typeof grantId !== 'string' || !/^[0-9a-f-]{36}$/.test(grantId)) return
+    if (reason !== 'refresh reuse' && reason !== 'client request') return
+    await revokeGrant(this.env.DB, grantId, reason, this.now())
+    await recordCalls(this.env.DB, [{ grantId, tool: 'revoke', outcome: 'revoked', latencyMs: 0, at: this.now().toISOString() }])
   }
 
   async record(calls: AgentCall[]): Promise<void> {

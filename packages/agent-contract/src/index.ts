@@ -27,6 +27,9 @@ export function parseScopes(raw: readonly string[]): AgentScope[] | null {
  */
 export const AGENT_READS = {
   dashboard: 'account:read',
+  // Engine state, positions and per-chain balances (account_summary, positions, withdraw_link): the dashboard carries
+  // them only as not-observed stubs. Forwarded to the operator like the SPA's own poll; the MCP's limits bound it.
+  funding: 'account:read',
   yield: 'account:read',
   'value-series': 'account:read',
   'vs-idle': 'account:read',
@@ -39,10 +42,7 @@ export function isAgentRead(r: string): r is AgentRead {
 }
 
 /** Query parameters an agent read may carry (anything else is dropped before the app sees it). */
-export const AGENT_READ_QUERY: Partial<Record<AgentRead, readonly string[]>> = {
-  'value-series': ['range'],
-  'vs-idle': ['range'],
-}
+export const AGENT_READ_QUERY: Partial<Record<AgentRead, readonly string[]>> = {}
 
 /** What the MCP knows about the client asking for consent (spec 015 R4). */
 export type ConsentClient = {
@@ -77,7 +77,10 @@ export type AgentPrincipal = { grantId: string; userId: string; accountKey: stri
 
 export type AgentReadResult = { status: number; body: unknown }
 
-export type CallOutcome = 'ok' | 'refused' | 'limited' | 'error'
+/** Why the MCP ends a grant. */
+export type AgentRevokeReason = 'refresh reuse' | 'client request'
+
+export type CallOutcome = 'ok' | 'refused' | 'limited' | 'error' | 'revoked'
 /** One audit row (spec 015 R16): no arguments beyond the withdraw amount, never a result. */
 export type AgentCall = { grantId: string; tool: string; outcome: CallOutcome; latencyMs: number; amount?: string; at: string }
 
@@ -88,6 +91,8 @@ export interface AgentReadsRpc {
   spendConsent(id: string, requestHash: string): Promise<SpentConsent | null>
   /** False once revoked, expired (90 days), the owner set changed, or the env differs. */
   grantAlive(grantId: string, env: AgentEnv): Promise<boolean>
+  /** Ends a grant in D1 (the MCP saw a refresh token reused, R8). Idempotent; unknown ids are ignored. */
+  revokeGrant(grantId: string, reason: AgentRevokeReason): Promise<void>
   read(principal: AgentPrincipal, read: AgentRead, query?: Record<string, string>): Promise<AgentReadResult>
   record(calls: AgentCall[]): Promise<void>
 }
