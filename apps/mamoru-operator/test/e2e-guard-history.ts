@@ -6,9 +6,9 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createPublicClient, custom, type PublicClient } from 'viem'
+import { createPublicClient, custom, parseAbi, type PublicClient } from 'viem'
 import { baseRegistry, entry } from '@mamoru/registry'
-import { MULTICALL3, observeGuardHistory, type PoolGuardTarget } from '@mamoru/rpc'
+import { guardSecondsAgos, MULTICALL3, observeGuardHistory, type PoolGuardTarget } from '@mamoru/rpc'
 import { assertNoKeyInArgv, sanitizedEnv } from '../../../packages/scenarios/fork/anvil.ts'
 import { startForkProxy } from '../../../packages/scenarios/proxy/index.ts'
 import { GuardHistoryStore } from '../src/guard-history-state.ts'
@@ -88,15 +88,36 @@ try {
   if (first.total() !== 1) throw new Error(`the guard-history batch made ${first.total()} requests, expected exactly 1 (one Multicall3 aggregate3 call)`)
   log('ok  one Multicall3 request covers every live pool')
 
-  const stable = 'pool:USDC/USDT/100'
-  if (!r1.onChain.has(stable)) throw new Error(`${stable} was expected to answer its own 24.5 h on-chain history (it did on 2026-10-16: oldest observation ~27 days old)`)
-  if (r1.pools[stable]?.twap24hAgoTick == null || r1.pools[stable]?.realizedVol24hBps == null) throw new Error(`${stable} answered on-chain but marketOf still abstained`)
-  log(`ok  ${stable} resolves from its own oracle, no fallback needed`)
-
-  for (const name of ['pool:USDC/cbBTC/500', 'pool:WETH/USDC/3000'] as const) {
-    if (r1.onChain.has(name)) log(`note: ${name} now answers its own 24.5 h on-chain history (cardinality/age grew past the earlier LC-T6 measurement) — not a failure, the fallback is simply unused this run`)
-    else if (r1.pools[name]?.twap24hAgoTick !== null) throw new Error(`${name} fell back but a cold (one-point) series should still abstain`)
-    else log(`ok  ${name} falls back and a cold series correctly abstains (RISK_DATA_INSUFFICIENT upstream, fail safe)`)
+  // Whether a pool's own oracle covers the 24.5 h window is market state, not code: cardinality 2000 lasted ~27 days
+  // for USDC/USDT/100 on 2026-10-16 and ~25-29 h in December. So read the oldest observation at the fork block and
+  // hold each pool to the path that age implies: covered -> answered on chain and marketOf resolves; not covered ->
+  // the fallback, where a cold (one-point) series abstains. Within a minute of the edge either answer is accepted.
+  const maxAgo = Math.max(...guardSecondsAgos(WINDOW_SECONDS))
+  const oracleAbi = parseAbi([
+    'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16 observationIndex, uint16 observationCardinality, uint16 observationCardinalityNext, uint8 feeProtocol, bool unlocked)',
+    'function observations(uint256) view returns (uint32 blockTimestamp, int56 tickCumulative, uint160 secondsPerLiquidityCumulativeX128, bool initialized)',
+  ])
+  const oldestAge = async (address: `0x${string}`): Promise<number> => {
+    const s0 = await setup.readContract({ address, abi: oracleAbi, functionName: 'slot0', blockNumber: block.number })
+    const next = await setup.readContract({ address, abi: oracleAbi, functionName: 'observations', args: [BigInt((s0[2] + 1) % s0[3])], blockNumber: block.number })
+    const oldest = next[3] ? next : await setup.readContract({ address, abi: oracleAbi, functionName: 'observations', args: [0n], blockNumber: block.number })
+    return Number(block.timestamp) - oldest[0]
+  }
+  for (const t of targets) {
+    const age = await oldestAge(t.address)
+    const p = r1.pools[t.name]
+    const hours = (age / 3600).toFixed(1)
+    if (Math.abs(age - maxAgo) < 60) {
+      log(`note: ${t.name} oldest observation ${hours} h old, at the ${maxAgo / 3600} h edge: either path is right this run (onChain=${r1.onChain.has(t.name)})`)
+    } else if (age > maxAgo) {
+      if (!r1.onChain.has(t.name)) throw new Error(`${t.name}: its oracle covers ${hours} h (>= ${maxAgo / 3600} h) but the observation fell back`)
+      if (p?.twap24hAgoTick == null || p?.realizedVol24hBps == null) throw new Error(`${t.name} answered on-chain but marketOf still abstained`)
+      log(`ok  ${t.name} resolves from its own oracle (${hours} h of history), no fallback needed`)
+    } else {
+      if (r1.onChain.has(t.name)) throw new Error(`${t.name}: its oracle covers only ${hours} h but the observation claims on-chain history`)
+      if (p?.twap24hAgoTick != null) throw new Error(`${t.name} fell back but a cold (one-point) series should still abstain`)
+      log(`ok  ${t.name} (${hours} h of oracle history) falls back and a cold series correctly abstains (RISK_DATA_INSUFFICIENT upstream, fail safe)`)
+    }
   }
 
   // Restart persistence: the series this review produced survives a store round-trip (a fresh store over the same dir, as a restarted operator would construct).
