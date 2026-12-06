@@ -8,7 +8,7 @@ import { decodeFunctionData, getAddress, pad, parseAbi, slice, type Hex } from '
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address as registryAddress, baseRegistry, smartSessionAbi } from '@mamoru/registry'
-import { V4_TX_GAS_TARGET, conservadorLiveV5, conservadorLiveV6, grantKey, orderV4Keys, splitV4Keys } from '@mamoru/policy'
+import { ONE_AUTH_V4_REMOTE, V4_TX_GAS_TARGET, conservadorLiveV5, conservadorLiveV6, grantKey, orderV4Keys, splitV4Keys } from '@mamoru/policy'
 import { remoteInput, remoteSafe } from '@mamoru/account/remote'
 import { resolveV4Policy, resolveV5Policy, resolveV6Policy } from '../src/boot.ts'
 import { HttpError, upgradeSplitOf, type Operator, type OperatorConfig } from '../src/operator.ts'
@@ -709,6 +709,22 @@ describe('after a confirmed v6 approval the account\'s own Safe on Monad is prov
       await w.op.tickRemotes()
       expect(p.provisioned).toHaveLength(3)
       expect(acc.remote).toMatchObject({ ready: true, lastCode: undefined })
+    })
+  })
+
+  test('otto/mamoru#335: with v6 off, a leftover design-C remote is not provisioned again; a V4 remote still is', async () => {
+    const { w, p, t } = await started({ provision: { state: 'pending', code: 'REMOTE_SAFE_UNVERIFIED' } })
+    await quiet(async () => {
+      await confirm(w, t)
+      expect(p.provisioned).toHaveLength(1)
+      const acc = w.state.accounts.k!
+      ;(w.op as unknown as { cfg: OperatorConfig }).cfg.v6Policy = undefined
+      await w.op.tickRemotes()
+      expect(p.provisioned).toHaveLength(1)
+      // The first V4 remote (home migrating) goes through the same peer.
+      acc.remote!.spec = { ...acc.remote!.spec, policyId: ONE_AUTH_V4_REMOTE }
+      await w.op.tickRemotes()
+      expect(p.provisioned).toHaveLength(2)
     })
   })
 
