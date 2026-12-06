@@ -4,6 +4,7 @@ import { useNavigate } from '@tanstack/react-router'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { downloadJson, kitFilename } from '../lib/download.ts'
+import { useKitCopy } from '../lib/kit-copy.ts'
 import { queryKeys, useConfig, usePossessionChallenge, useRegistrationChallenge } from '../api/queries.ts'
 import { errorText, useOwnerAction } from '../lib/owner-flow.ts'
 import { createOwnerPasskey, labelPasskey, proveOwnerPasskey } from '../lib/passkey.ts'
@@ -57,7 +58,7 @@ function KeyMark() {
  * otto/mamoru#294 (Brais, v4): the only account-creation screen. One button runs both ceremonies, the passkey and then
  * the authorization, with the progress said in place. The signed lines stay behind "What you sign" (#41).
  */
-export function CreateAccount({ phase, error, summary, onStart, onSignIn, kit = null }: { phase: CreatePhase; error: string | null; summary: string[] | null; onStart: () => void; onSignIn: () => void; kit?: { saved: boolean; pending: boolean; onSave: () => void } | null }) {
+export function CreateAccount({ phase, error, summary, onStart, onSignIn, kit = null, kitNote = '' }: { phase: CreatePhase; error: string | null; summary: string[] | null; onStart: () => void; onSignIn: () => void; kit?: { saved: boolean; pending: boolean; onSave: () => void } | null; /** otto/mamoru#490 (recovery_kit_copy): what the kit is and is not, under its link. */ kitNote?: string }) {
   const copy = signatureCopy.create
   const busy = phase === 'creating' || phase === 'authorizing'
   const label = phase === 'creating' ? copy.creating : phase === 'authorizing' ? copy.authorizing : phase === 'retry' ? copy.retry : copy.action
@@ -103,6 +104,11 @@ export function CreateAccount({ phase, error, summary, onStart, onSignIn, kit = 
           {kit.saved ? 'Recovery kit saved' : 'Save recovery kit'}
         </button>
       ) : null}
+      {kit && kitNote ? (
+        <p className="mt-2 mb-0 text-[0.88rem] leading-[1.45] text-[color-mix(in_srgb,var(--color-ink)_60%,transparent)]" data-testid="kit-note">
+          {kitNote}
+        </p>
+      ) : null}
       <div className="mt-[1.6rem] flex items-center justify-between gap-4">
         {phase === 'idle' ? (
           <button type="button" className={`${CARD_LINK} min-w-0 flex-1 text-left`} onClick={onSignIn}>
@@ -120,6 +126,7 @@ export function CreateAccount({ phase, error, summary, onStart, onSignIn, kit = 
 /** The first screen: the passkey that creates the account, then the approval that lets Mamoru work, from one button. */
 export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** otto/mamoru#520: a visitor can go back to the page until the passkey prompt starts. */ onClose?: () => void }) {
   const api = useApi()
+  const kitCopy = useKitCopy()
   const qc = useQueryClient()
   const navigate = useNavigate()
   const [go, setGo] = useState(false)
@@ -197,7 +204,7 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
 
   return (
     <CardFrame label="Create your Mamoru account" testId="onboarding" onClose={created || owner.isPending ? undefined : onClose}>
-      <CreateAccount phase={phase} error={shownError} summary={prepared?.tx.summary ?? null} onStart={start} onSignIn={onSignIn} kit={created ? { saved: kit.isSuccess, pending: kit.isPending, onSave: () => kit.mutate(created) } : null} />
+      <CreateAccount phase={phase} error={shownError} summary={prepared?.tx.summary ?? null} onStart={start} kitNote={kitCopy.note} onSignIn={onSignIn} kit={created ? { saved: kit.isSuccess, pending: kit.isPending, onSave: () => kit.mutate(created) } : null} />
     </CardFrame>
   )
 }

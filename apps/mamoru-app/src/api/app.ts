@@ -53,7 +53,7 @@ export type AppOptions = {
 export const LIVE_CAP_USDC = '100000000'
 
 /** otto/mamoru#521, #475, #516, #545, #493: the account-scoped /ops flags the session carries, from one read; the account is the Base one. */
-async function sessionFlags(db: Db, account: { account_key: string; address: string }): Promise<Pick<SessionView, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity'>> {
+async function sessionFlags(db: Db, account: { account_key: string; address: string }): Promise<Pick<SessionView, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy'>> {
   const names = Object.keys(SESSION_FLAG_FIELDS) as OpsFlagName[]
   const f = await accountFlagsFor(db, names, { accountKey: account.account_key, address: account.address })
   return Object.fromEntries(names.filter((n) => f[n]).map((n) => [SESSION_FLAG_FIELDS[n], true]))
@@ -106,9 +106,10 @@ export function createApp(options: AppOptions = {}) {
     // otto/mamoru#531, #520: only on app.mamoru.lol and beta.mamoru.lol (any other host fails closed), when the flag covers it.
     const env = envOfHostname(new URL(c.req.url).hostname)
     if (env) {
-      const f = await envFlagsFor(c.env.DB, ['signin_env_hint', 'visitor_example'], env)
+      const f = await envFlagsFor(c.env.DB, ['signin_env_hint', 'visitor_example', 'recovery_kit_copy'], env)
       if (f.signin_env_hint) config.envHint = env
       if (f.visitor_example) config.visitorExample = true
+      if (f.recovery_kit_copy) config.recoveryKitCopy = true
     }
     return c.json(config)
   })

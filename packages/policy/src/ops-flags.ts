@@ -11,7 +11,7 @@ type OpsFlagDef = {
   /** Required, no default: honors an account/environment scope in the `accounts` column (true) or is global only (false). */
   scopable: boolean
   /** App flags carried on the session: the SessionView field set when the flag is on for the account. */
-  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity'
+  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy'
 }
 
 export const OPS_FLAGS = {
@@ -293,6 +293,19 @@ export const OPS_FLAGS = {
     label: 'Account security level and panel',
     description: 'Shows how secure and recoverable the account is (at risk, basic, protected, fortified), a notice while it is at risk or basic, and a panel to add a signer (own wallet or second passkey) or save the recovery kit; Settings gets Security (otto/mamoru#493). Scopable to accounts.',
   },
+  /**
+   * otto/mamoru#490, default off, app only (the operator ignores it): the texts about the recovery kit say what it is (the
+   * account address, its chains and how to find the account again) and what it is not (it cannot sign and cannot restore
+   * access without the passkey, a wallet or the recovery file): onboarding, sign-in, the kit band on Home, How Mamoru works
+   * and the security panel. Off, the old texts. Scopable like signin_env_hint where there is no account yet (onboarding,
+   * sign-in: scope by environment, beta, prod or *) and like account flags once signed in (account key or Safe address).
+   */
+  recovery_kit_copy: {
+    scopable: true,
+    sessionField: 'recoveryKitCopy',
+    label: 'Recovery kit texts: what it is and what it is not',
+    description: 'Onboarding, sign-in, Home, How Mamoru works and the security panel say the recovery kit holds the account address, chains and how to find the account again, and that it cannot sign or restore access (otto/mamoru#490). Scope by environment (beta, prod, *) for the screens before an account, by account key or Safe address once signed in.',
+  },
 } as const satisfies Record<string, OpsFlagDef>
 
 export type OpsFlagName = keyof typeof OPS_FLAGS
@@ -310,7 +323,7 @@ export const SESSION_FLAG_FIELDS = Object.fromEntries(
     const d: OpsFlagDef = OPS_FLAGS[f]
     return d.sessionField ? [[f, d.sessionField]] : []
   }),
-) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity'>
+) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy'>
 
 /** Every flag off: the value of `readOpsFlags` / the engine settings `flags` with no rows. For defaults and tests. */
 export const allFlagsOff = (): Record<OpsFlagName, boolean> => Object.fromEntries(Object.keys(OPS_FLAGS).map((f) => [f, false])) as Record<OpsFlagName, boolean>

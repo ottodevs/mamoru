@@ -38,10 +38,10 @@ export const kitBandCopy = {
 }
 
 /** Thin washed-green band at the very top of Portfolio until the kit is saved. No "Later": it goes when the kit is saved. */
-export function KitBand({ onSave, busy, disabled, error }: { onSave: () => void; busy: boolean; disabled: boolean; error: string | null }) {
+export function KitBand({ onSave, busy, disabled, error, lead = kitBandCopy.lead }: { onSave: () => void; busy: boolean; disabled: boolean; error: string | null; /** otto/mamoru#490 (recovery_kit_copy): the band's sentence. */ lead?: string }) {
   return (
     <aside className="kit-band" aria-label="Recovery kit" data-testid="kit-band">
-      <span>{kitBandCopy.lead}</span>
+      <span>{lead}</span>
       <button type="button" className="kit-band-save" onClick={onSave} disabled={disabled || busy} aria-busy={busy || undefined}>
         {busy ? kitBandCopy.saving : kitBandCopy.save}
       </button>
