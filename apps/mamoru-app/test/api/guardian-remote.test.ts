@@ -35,7 +35,7 @@ const row = {
   guardian: FILE,
 } as unknown as AccountRow
 const spec = { chainId: 143, policyId: ONE_AUTH_V4_REMOTE, sessionKey: getAddress('0x00000000000000000000000000000000005e55e5'), validAfter: 0, validUntil: 0, capUsdc: '1000000000', home, homeDomain: 6 }
-const remote = v4RemoteFromSpec({ address: home, owners: [SIGNER], passkey: { credentialId: 'unit', x: row.passkey_x, y: row.passkey_y } }, spec, monadRegistry).address
+const remote = v4RemoteFromSpec({ address: home, owners: [SIGNER], passkey: { credentialId: 'unit', x: row.passkey_x, y: row.passkey_y } }, spec, monadRegistry, 8453).address
 const txJson = (t: { to: Address; data: Hex; operation: 0 | 1; nonce: bigint }) => ({ to: t.to, value: '0', data: t.data, operation: t.operation, nonce: t.nonce.toString() })
 const presign = () => {
   const tx = v4RemoteGuardianTx({ address: remote }, [SIGNER], FILE, monadRegistry)
@@ -89,7 +89,7 @@ describe('the remote guardian prepare after a confirmed owner change (#508)', ()
       if (!url.endsWith('/guardian/remote/prepare')) return Response.json({ step: 'present' })
       const set = owners(ctx.address, ctx.owners)
       const sp = { ...spec, home: ctx.address }
-      const r = v4RemoteFromSpec({ address: ctx.address, owners: set, passkey: ctx.passkey }, sp, monadRegistry).address
+      const r = v4RemoteFromSpec({ address: ctx.address, owners: set, passkey: ctx.passkey }, sp, monadRegistry, 8453).address
       const tx = v4RemoteGuardianTx({ address: r }, set, FILE, monadRegistry)
       return Response.json({ chainId: 143, remote: r, guardian: FILE, step: 'presign', tx: txJson(tx), safeTxHash: v4RemoteGuardianHash({ address: r, chainId: 143 }, set, FILE, monadRegistry), offer: { chainId: 143, address: r, spec: sp } })
     }

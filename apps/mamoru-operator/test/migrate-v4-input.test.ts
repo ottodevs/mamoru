@@ -72,7 +72,7 @@ describe('the migrate-v4 prepare is exactly buildMigrateV4(input), and input is 
     const monad = pinned(monadRegistry)
     const sessionKey = privateKeyToAccount(KEY).address
     const spec = { chainId: 143, policyId: ONE_AUTH_V4_REMOTE, sessionKey, validAfter: 0, validUntil: 0, capUsdc: '2550000000', home: ctx.address, homeDomain: 6 }
-    const target = v4RemoteFromSpec(ctx, spec, monad)
+    const target = v4RemoteFromSpec(ctx, spec, monad, 8453)
     const old = '0x0000000000000000000000000000000000000ce1' as const
     const ids = [`0x${'01'.padStart(64, '0')}`] as Hex[]
     const input: MigrateV4Input = { chainId: 143, safe: old, safeNonce: '0', step: 1, capUsdc: '1', sessionKey, generation: '1', admit: [], oldPermissionIds: ids, removeIds: ids, noncesBefore: ['0'], home: ctx.address, homeDomain: 6, moveTo: target.address, transfers: [{ token: '0x754704Bc059F8C67012fEd69BC8A327a5aafb603', amount: '5' }] }
