@@ -204,7 +204,7 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
 
   return (
     <CardFrame label="Create your Mamoru account" testId="onboarding" onClose={created || owner.isPending ? undefined : onClose}>
-      <CreateAccount phase={phase} error={shownError} summary={prepared?.tx.summary ?? null} onStart={start} kitNote={kitCopy.note} onSignIn={onSignIn} kit={created ? { saved: kit.isSuccess, pending: kit.isPending, onSave: () => kit.mutate(created) } : null} />
+      <CreateAccount phase={phase} error={shownError} summary={prepared?.tx.summary ?? null} onStart={start} kitNote={kitCopy.note ?? ''} onSignIn={onSignIn} kit={created ? { saved: kit.isSuccess, pending: kit.isPending, onSave: () => kit.mutate(created) } : null} />
     </CardFrame>
   )
 }

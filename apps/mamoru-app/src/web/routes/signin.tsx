@@ -5,10 +5,10 @@ import { useApi } from '../api/client.ts'
 import { queryKeys, useConfig, useSignInChallenge } from '../api/queries.ts'
 import { BETA_URL, challengeUsable, knownCredentials, signInCopy, signInProblem, signInWithPasskey, WALKAWAY_URL, type SignInProblem } from '../lib/signin.ts'
 import { CARD_LINK, CardFrame } from './onboarding.tsx'
-import { kitCopyOld, useKitCopy, type KitCopy } from '../lib/kit-copy.ts'
+import { useKitCopy, type KitCopyView } from '../lib/kit-copy.ts'
 
 /** The returning-owner card, as it paints for a given state. */
-export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, onCreate, betaHint = false, onClose, kitCopy = kitCopyOld }: {
+export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, onCreate, betaHint = false, onClose, kitCopy = {} }: {
   busy: boolean
   problem: SignInProblem | null
   /** This browser knows a credential id: offered after a prompt that found nothing. */
@@ -21,7 +21,7 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
   /** otto/mamoru#520: a visitor's card can go back to the page. */
   onClose?: () => void
   /** otto/mamoru#490: the recovery kit texts (recovery_kit_copy); default the old ones. */
-  kitCopy?: KitCopy
+  kitCopy?: KitCopyView
 }) {
   return (
     <CardFrame label="Sign in to Mamoru" testId="signin" onClose={busy ? undefined : onClose}>
@@ -36,9 +36,9 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
         ) : null}
         {problem?.kind === 'refused' ? (
           <p className="mt-2 mb-0 text-[0.88rem] leading-[1.45]" data-testid="signin-funds">
-            {kitCopy.signInRefusedFunds}{' '}
+            {kitCopy.signInRefusedFunds ?? signInCopy.refusedFunds}{' '}
             <a className={CARD_LINK} href={WALKAWAY_URL} target="_blank" rel="noreferrer">
-              {kitCopy.signInRefusedLink}
+              {kitCopy.signInRefusedLink ?? signInCopy.refusedLink}
             </a>
           </p>
         ) : null}
@@ -58,9 +58,9 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
           </button>
         </div>
         <p className="mt-6 mb-0 border-t border-[color-mix(in_srgb,var(--color-ink)_22%,transparent)] pt-4 text-[0.95rem] leading-[1.45]" data-testid="signin-help">
-          {kitCopy.signInHelpTitle}{' '}
+          {kitCopy.signInHelpTitle ?? signInCopy.helpTitle}{' '}
           <a className={CARD_LINK} href={WALKAWAY_URL} target="_blank" rel="noreferrer">
-            {kitCopy.signInKitLink}
+            {kitCopy.signInKitLink ?? signInCopy.kitLink}
           </a>
         </p>
         {betaHint ? (

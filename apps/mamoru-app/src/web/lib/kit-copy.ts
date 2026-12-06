@@ -1,5 +1,5 @@
 // otto/mamoru#490 (behind the /ops flag recovery_kit_copy): the recovery kit holds public data only, so no text may read as
-// if it recovered anything. `old` is what the app said before; `next` is the same places with what the kit is (the account
+// if it recovered anything. `kitCopyNew` is the same places as before with what the kit is (the account
 // address, its chains, how to find the account again) and what it is not (it cannot sign, and it cannot restore access
 // without the passkey, a wallet or the recovery file). Every pair is listed in the pull request for review.
 import { useConfig, useSession } from '../api/queries.ts'
@@ -22,19 +22,6 @@ export type KitCopy = {
   secKitDone: string
 }
 
-export const kitCopyOld: KitCopy = {
-  bandLead: 'Keep a copy of your account.',
-  note: '',
-  signInRefusedFunds: 'Your funds are not affected. They are in your account on Base, and your passkey with your recovery kit can withdraw them without Mamoru.',
-  signInRefusedLink: 'How to withdraw with the recovery kit',
-  signInHelpTitle: 'No passkey on this device?',
-  signInKitLink: 'How the recovery kit works',
-  howLeave: 'Withdraw or stop with your passkey at any time. Stop closes every position and swaps what they held back to USDC, which stays in your account. The recovery kit lets you reach your account without Mamoru.',
-  secNoKit: 'Two ways to sign and a recovery file. Save the recovery kit too.',
-  secKitMissing: 'Lets you reach your account without Mamoru.',
-  secKitDone: 'Saved.',
-}
-
 export const kitCopyNew: KitCopy = {
   bandLead: 'Save your account details. The kit cannot sign or restore access.',
   note: 'The recovery kit holds your account address, its chains and how to find the account again. It cannot sign or restore access.',
@@ -48,18 +35,20 @@ export const kitCopyNew: KitCopy = {
   secKitDone: 'Saved. It cannot sign or restore access.',
 }
 
-export const kitCopyOf = (on: boolean): KitCopy => (on ? kitCopyNew : kitCopyOld)
+/** Flag off: nothing overrides, each screen keeps its own constant (the old text, unduplicated). */
+export type KitCopyView = Partial<KitCopy>
+export const kitCopyOf = (on: boolean): KitCopyView => (on ? kitCopyNew : {})
 
-/** The flag as the config (environment scope: before an account) or the session (account scope) says it. */
-export function useKitCopy(): KitCopy {
-  const config = useConfig().data
-  const session = useSession().data
-  return kitCopyOf(config?.recoveryKitCopy === true || session?.recoveryKitCopy === true)
+/**
+ * Whether the flag is on, from data the screen already has: signed in, only the session (account scope, or on for all)
+ * decides; with no account, the config (environment scope). Reads the caches only, never starts a session request.
+ */
+export function kitCopyOn(config: { recoveryKitCopy?: boolean } | null | undefined, session: { accountKey?: string; recoveryKitCopy?: boolean } | null | undefined): boolean {
+  return session?.accountKey ? session.recoveryKitCopy === true : config?.recoveryKitCopy === true
 }
 
-/** For components under a provider that must not start a session read: the session cache only. */
-export function useKitCopyCached(): KitCopy {
+export function useKitCopy(): KitCopyView {
   const config = useConfig().data
   const session = useSession(false).data
-  return kitCopyOf(config?.recoveryKitCopy === true || session?.recoveryKitCopy === true)
+  return kitCopyOf(kitCopyOn(config, session))
 }

@@ -298,13 +298,14 @@ export const OPS_FLAGS = {
    * account address, its chains and how to find the account again) and what it is not (it cannot sign and cannot restore
    * access without the passkey, a wallet or the recovery file): onboarding, sign-in, the kit band on Home, How Mamoru works
    * and the security panel. Off, the old texts. Scopable like signin_env_hint where there is no account yet (onboarding,
-   * sign-in: scope by environment, beta, prod or *) and like account flags once signed in (account key or Safe address).
+   * sign-in: scope by environment, beta, prod or *); once signed in only the account scope (key or Safe address) or no
+   * scope at all decides, an environment scope never turns it on for a signed-in account.
    */
   recovery_kit_copy: {
     scopable: true,
     sessionField: 'recoveryKitCopy',
     label: 'Recovery kit texts: what it is and what it is not',
-    description: 'Onboarding, sign-in, Home, How Mamoru works and the security panel say the recovery kit holds the account address, chains and how to find the account again, and that it cannot sign or restore access (otto/mamoru#490). Scope by environment (beta, prod, *) for the screens before an account, by account key or Safe address once signed in.',
+    description: 'Onboarding, sign-in, Home, How Mamoru works and the security panel say the recovery kit holds the account address, chains and how to find the account again, and that it cannot sign or restore access (otto/mamoru#490). Scope by environment (beta, prod, *) for the screens before an account; once signed in only an account key or Safe address (or no scope) decides.',
   },
 } as const satisfies Record<string, OpsFlagDef>
 
