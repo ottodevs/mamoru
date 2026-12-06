@@ -99,7 +99,16 @@ describe('invisible characters and extra names', () => {
   })
   it('google, llm and ai match as words only', () => {
     expect(redactNames("Google's model, an LLM, the AI.")).toBe("reviewer's model, an reviewer, the reviewer.")
-    for (const ok of ['said', 'maintain', 'fail', 'tail', 'solution', 'neonatal', 'llms are', 'paid']) expect(namesModel(ok)).toBe(ok === 'llms are' ? false : false)
+    for (const bad of ['AI', 'LLMs', 'AIs', 'an llm.']) expect(namesModel(bad)).toBe(true)
+    for (const ok of ['said', 'maintain', 'fail', 'solution', 'neonatal', 'paid', 'https://googleapis.com/x']) expect(namesModel(ok)).toBe(false)
+  })
+  it('non-ASCII text is published as written; only the name is cut', () => {
+    expect(redactNames('año revisión ガ パ 1️⃣ and Claúde')).toBe('año revisión ガ パ 1️⃣ and reviewer')
+    expect(redactNames('a\u2028b\u2029 Cla\u200Bude c')).toBe('a\u2028b\u2029 reviewer c')
+  })
+  it('dotless i is read as i for detection', () => {
+    expect(namesModel('Gemını')).toBe(true)
+    expect(namesModel('Cla\u0131\u0131')).toBe(false)
   })
   it('newlines survive redaction', () => {
     expect(redactNames('a\nClaude\n\nb')).toBe('a\nreviewer\n\nb')
