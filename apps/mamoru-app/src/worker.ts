@@ -5,6 +5,7 @@ import { readOpsFlagState, type OpsFlagState } from './api/ops-flags.ts'
 import { refreshPrices, type Fetcher as PriceFetch } from './api/prices/store.ts'
 import { pullOperatorMetrics } from './api/operator-metrics.ts'
 import { runOperatorLinkWatch } from './api/operator-link-watch.ts'
+import { runRecoveryWatch } from './api/recovery-watch.ts'
 import { refreshStatsView } from './api/stats/routes.ts'
 import { pullWorkedSamples, pullYieldLedger, type OperatorFetch } from './api/yield-ledger.ts'
 
@@ -90,5 +91,7 @@ export default {
     ctx.waitUntil(runOperatorMetrics(env))
     ctx.waitUntil(runPriceStore(env, undefined, undefined, flags))
     ctx.waitUntil(runOperatorLinkWatch(env, (input, init) => fetch(input, init), new Date()))
+    // otto/mamoru#512: recovery requests on the accounts' Safes, from each operator's watch: stored, alerted once each.
+    ctx.waitUntil(runRecoveryWatch(env, (input, init) => fetch(input, init), new Date()))
   },
 }

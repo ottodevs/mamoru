@@ -991,6 +991,16 @@ export async function bootOperator(o: BootOptions) {
     recoveryTick = true
     void scoped('recovery', () => operator.tickGuardianRecoveries()).finally(() => (recoveryTick = false))
   }, 60_000).unref?.()
+  // otto/mamoru#512: recovery requests on every Safe this operator holds (relayed by Mamoru or not), for the ops alert and
+  // the owner's banner (GET /recoveries). Read only, every account; five minutes against a seven-day wait.
+  let watchTick = false
+  const runWatch = () => {
+    if (watchTick) return
+    watchTick = true
+    void scoped('recovery', () => operator.tickRecoveryWatch()).finally(() => (watchTick = false))
+  }
+  setTimeout(runWatch, 30_000).unref?.()
+  setInterval(runWatch, 5 * 60_000).unref?.()
   // otto/mamoru#367: held-position history read between reviews (only engines with a history step: Monad).
   let heldTick = false
   setInterval(() => {

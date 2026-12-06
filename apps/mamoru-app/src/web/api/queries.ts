@@ -23,6 +23,7 @@ export const queryKeys = {
   ops: (accountKey: string) => ['ops', accountKey] as const,
   withdrawAssets: (accountKey: string) => ['withdraw-assets', accountKey] as const,
   guardianStatus: (accountKey: string) => ['guardian-status', accountKey] as const,
+  recoveryRequests: (accountKey: string) => ['recovery-requests', accountKey] as const,
 }
 
 const TERMINAL = new Set(['confirmed', 'failed'])

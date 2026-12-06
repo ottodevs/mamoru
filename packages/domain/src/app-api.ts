@@ -53,12 +53,22 @@ export type SessionView = {
   accountSecurity?: boolean
   /** otto/mamoru#490: the /ops flag recovery_kit_copy covers this account: the recovery kit texts say what the kit is and is not. Absent = off. */
   recoveryKitCopy?: boolean
+  /** otto/mamoru#512: the /ops flag recovery_alert_banner covers this account: Home shows a note for each recovery request pending on its Safes. Absent = off. */
+  recoveryAlertBanner?: boolean
   /**
    * otto/mamoru#485: an /ops operator's read-only view of this account, not the owner's session. The SPA shows the
    * owner's screens with a banner and every action disabled; the API refuses anything but reads. Absent = the owner.
    */
   readOnly?: true
 }
+
+/**
+ * otto/mamoru#512: a recovery request pending on one of the owner's Safes (the 7-day recovery module, the recovery file as
+ * guardian), as the operator's watch last read it. GET /api/accounts/<key>/recovery-requests, behind recovery_alert_banner.
+ * `startedAt` and `executeAfter` are ISO times; from `executeAfter` on anyone can finalize it.
+ */
+export type RecoveryRequestView = { chainId: number; chain: string; safe: string; startedAt: string; executeAfter: string; ours: boolean }
+export type RecoveryRequestsView = { requests: RecoveryRequestView[] }
 
 /** otto/mamoru#489: backupEligible false = device-bound (lost with the device); true + backedUp = synced by a password manager or platform. */
 export type PasskeyFlagsView = { backupEligible: boolean; backedUp: boolean; transports: string[] }

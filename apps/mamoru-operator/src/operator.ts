@@ -84,7 +84,8 @@ import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats
 import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
 import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody, type BackupSubmitBody } from './backup-owner.ts'
 import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
-import { readGuardian, type GuardianStatusJson } from '@mamoru/account/guardian'
+import { readGuardian, RECOVERY_MODULE_CHAINS, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
+import { requestWaits, stepWatch, type RecoveriesView } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
 import { GuardianRecoveryRelay, RECOVERY_UNSETTLED_MS, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryToSign, type TxStatus } from './guardian-recovery.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
@@ -2608,6 +2609,76 @@ export class Operator {
         logErr(`[guardian-recovery] ${tag}:`, e)
       }
     }
+  }
+
+  /** otto/mamoru#512: when the recovery watch last read every Safe it holds without a failure (GET /recoveries). */
+  private recoveryWatchPassAt: string | null = null
+  /** otto/mamoru#512: per account, the last full read of its Safe that succeeded (kept in memory; GET /recoveries `checkedAt`). */
+  private readonly recoveryWatchChecked = new Map<string, string>()
+
+  /** otto/mamoru#512: the request on chain is the one this operator relayed for the account (its record names it). */
+  private relayedRecovery(acc: AccountState, r: RecoveryRequest): boolean {
+    if (r.newOwners.length !== 1) return false
+    return [acc.guardianRecovery, acc.guardianRecoveryDone].some(
+      (rec) =>
+        !!rec &&
+        rec.chainId === this.cfg.chainId &&
+        isAddressEqual(getAddress(rec.safe), getAddress(acc.ctx.address)) &&
+        isAddressEqual(r.newOwners[0]!, getAddress(rec.owner)) &&
+        (rec.executeAfter === r.executeAfter.toString() || rec.state === 'sending'),
+    )
+  }
+
+  /**
+   * otto/mamoru#512: every few minutes, each Safe this operator holds on its chain: does the 7-day recovery module hold a
+   * request for it? Relayed by Mamoru or started straight on chain by whoever holds the recovery file, it is recorded
+   * (recovery-watch.ts: first seen, then cancelled or finalized as the chain shows) and served to the Worker (GET
+   * /recoveries), which alerts ops and shows the owner the banner with the cancel. Read only, and for every account
+   * whatever its /ops flags: a request is a threat whether or not the account may start one in the app. One call per Safe
+   * with nothing pending; the full read only while a request waits or one was pending. A failed read changes nothing.
+   */
+  async tickRecoveryWatch(now: () => number = Date.now): Promise<void> {
+    if (!RECOVERY_MODULE_CHAINS.includes(this.cfg.chainId)) return
+    let complete = true
+    for (const acc of Object.values(this.store.state.accounts)) {
+      if (acc.ctx.chainId !== this.cfg.chainId) continue
+      const safe = getAddress(acc.ctx.address) as Address
+      const tag = `${acc.accountKey.slice(0, 8)} ${safe}`
+      const prev = acc.recoveryWatch ?? []
+      try {
+        const pendingHere = prev.some((e) => e.status === 'pending')
+        let read: GuardianRead
+        if (pendingHere || (await requestWaits(this.client, safe, this.cfg.registry))) {
+          read = await readGuardian(this.client as unknown as GuardianClient, safe, this.cfg.registry)
+          if (read.kind === 'unread') complete = false
+          else this.recoveryWatchChecked.set(acc.accountKey, new Date(now()).toISOString())
+        } else if (prev.length) {
+          // Nothing waits and nothing was pending: only ended entries old enough are dropped.
+          read = { kind: 'none' }
+        } else continue
+        const step = stepWatch(prev, read, { chainId: this.cfg.chainId, safe, nowMs: now(), ours: (r) => this.relayedRecovery(acc, r) })
+        if (!step.changed) continue
+        if (step.next.length) acc.recoveryWatch = step.next
+        else delete acc.recoveryWatch
+        this.store.save()
+        for (const ev of step.events) {
+          const e = ev.entry
+          const when = (s: string) => new Date(Number(s) * 1000).toISOString()
+          if (ev.kind === 'started') logErr('[alert]', `recovery request on ${tag} chain ${e.chainId}${e.ours ? ' (relayed by Mamoru)' : ' (NOT relayed by Mamoru)'}: new owners ${e.newOwners.join(',')} after ${when(e.executeAfter)}; the live passkey can cancel until then`)
+          else logErr('[alert]', `recovery request on ${tag} chain ${e.chainId} (due ${when(e.executeAfter)}) ${ev.kind}`)
+        }
+      } catch (e) {
+        complete = false
+        logErr(`[recovery-watch] ${tag}:`, e)
+      }
+    }
+    if (complete) this.recoveryWatchPassAt = new Date(now()).toISOString()
+  }
+
+  /** otto/mamoru#512: GET /recoveries. Every request the watch holds (pending and recently ended), with its account. */
+  recoveriesView(now: () => number = Date.now): RecoveriesView {
+    const requests = Object.values(this.store.state.accounts).flatMap((acc) => (acc.recoveryWatch ?? []).map((e) => ({ ...e, accountKey: acc.accountKey, checkedAt: this.recoveryWatchChecked.get(acc.accountKey) ?? null })))
+    return { chainId: this.cfg.chainId, generatedAt: new Date(now()).toISOString(), passAt: this.recoveryWatchPassAt, requests }
   }
 
   siblingCapUsd(ctx: AccountContext): bigint | null {

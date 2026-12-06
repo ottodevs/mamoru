@@ -8,6 +8,7 @@ import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx
 import { WithdrawReview } from '../components/withdraw-review.tsx'
 import { WithdrawProgress } from '../components/withdraw-progress.tsx'
 import { openSecurityPanel, SecurityNotice, useAccountSecurity } from '../components/account-security.tsx'
+import { RecoveryNotice, useRecoveryRequests } from '../components/recovery-notice.tsx'
 import { securityNotice } from '@mamoru/account/security'
 import { maxOptions, pickTier, savingsMax, savingsShortMessage, tierCopy, withdrawInFlight, withdrawRequest, withdrawTiersFor } from '../lib/withdraw-tiers.ts'
 import { TokenMark } from '../components/token-mark.tsx'
@@ -1818,6 +1819,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#493, behind the /ops flag account_security: the account's security level, read only while the flag covers
   // it (the session's account is the Base one). Off: nothing is read and no note shows.
   const security = useAccountSecurity(sessionData?.accountSecurity === true ? sessionData.accountKey : undefined, sessionData?.recoverySaved, sessionData?.address)
+  // otto/mamoru#512, behind the /ops flag recovery_alert_banner: recovery requests pending on the owner's Safes (every chain).
+  const recoveries = useRecoveryRequests(sessionData?.recoveryAlertBanner === true ? sessionData.accountKey : undefined)
   const [dialog, setDialog] = useState<null | 'add' | 'withdraw' | 'stop' | 'start'>(null)
   const [renewAsked, setRenewAsked] = useState(false)
   // Amount the withdraw form opens with; a new value remounts the dialog.
@@ -2169,6 +2172,13 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     </div>
   )
   const frameNotes: ReactNode[] = [
+    // otto/mamoru#512: a recovery someone started on the account comes before everything else; the Base one has its cancel.
+    // Only while the flag covers the account: a read cached before it went off shows nothing.
+    ...(sessionData?.accountKey && sessionData.recoveryAlertBanner === true
+      ? (recoveries.data?.requests ?? []).map((r) =>
+          note(`recovery:${r.chainId}:${r.safe}:${r.executeAfter}`, <RecoveryNotice request={r} accountKey={sessionData.accountKey!} cancelOn={sessionData.readOnly ? null : ((sessionData.address as Hex0x | undefined) ?? null)} />, 'recovery-frame-note'),
+        )
+      : []),
     // otto/mamoru#493: first in the frame, at level 0 (urgent) and 1; it opens the security panel.
     ...(securityNotice(security.sec) ? [note('security', <SecurityNotice sec={security.sec} onOpen={openSecurityPanel} />, 'security-note')] : []),
     ...(noReading ? [note('no-reading', noReading)] : []),
