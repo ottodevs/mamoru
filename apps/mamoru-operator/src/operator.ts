@@ -3209,13 +3209,17 @@ export class Operator {
    */
   /**
    * otto/mamoru#217: whether a scopable ops flag is offered to this account. Only the explicit signal of the scoped-flags
-   * field counts: null = everyone (and the boolean agrees); a list = only those accounts (key or Safe address);
+   * field counts: null = everyone (and the boolean agrees); a list = only those accounts (key or Safe address, a remote account counting as its home key);
    * malformed reached us as [] = nobody; missing (an older Worker) = nobody.
    */
   private inScope(acc: AccountState, flag: 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery'): boolean {
     const scope = this.cfg.opsScopedFlags?.()[flag]
     if (scope === null) return this.cfg.opsFlags?.()[flag] === true
-    return Array.isArray(scope) && (scope.includes(acc.accountKey.toLowerCase()) || scope.includes(String(acc.ctx.address).toLowerCase()))
+    if (!Array.isArray(scope)) return false
+    // otto/mamoru#426: a remote account's key is `<home key>@<chain>[.v4|.o<hash>]`; a list naming the home account covers its remotes.
+    const key = acc.accountKey.toLowerCase()
+    const home = key.split('@')[0]!
+    return scope.includes(key) || scope.includes(home) || scope.includes(String(acc.ctx.address).toLowerCase())
   }
 
   private vaultFeeSkipLogged = new Map<string, number>()

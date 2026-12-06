@@ -189,6 +189,18 @@ describe('the real wiring (otto/mamoru#371): Operator.yieldFeeScope and op stamp
   })
 })
 
+describe('scoped lists cover remote account keys (otto/mamoru#426)', () => {
+  test('a yield_fee list naming the home key matches <home>@143, <home>@143.v4 and not another account', () => {
+    const w = world(5_000_000n, { opsFlags: () => ({ yield_fee: true }), opsScopedFlags: () => ({ yield_fee: ['0xaaaa'] }) })
+    const inScope = (accountKey: string) => (w.op as unknown as { inScope: (a: unknown, f: string) => boolean }).inScope({ accountKey, ctx: { address: '0x0000000000000000000000000000000000000001' } }, 'yield_fee')
+    expect(inScope('0xAAAA')).toBe(true)
+    expect(inScope('0xaaaa@143')).toBe(true)
+    expect(inScope('0xaaaa@143.v4')).toBe(true)
+    expect(inScope('0xbbbb@143')).toBe(false)
+    expect(inScope('0xbbbb')).toBe(false)
+  })
+})
+
 describe('vault growth in the fee (otto/mamoru#433)', () => {
   const V = 'vault:gtUSDCp'
   const FROM = '2026-11-23T00:00:00.000Z'
