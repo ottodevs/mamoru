@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { namesModel, readSettledPr, reviewComment, verdictComment } from './review.ts'
+import { namesModel, readSettledPr, redactNames, reviewComment, verdictComment } from './review.ts'
 
 type Pr = { headRefOid: string; title: string }
 
@@ -81,6 +81,28 @@ describe('readSettledPr (otto/mamoru#509)', () => {
     const gh = fakeGh(['old0000', 'new1111'], ['new1111', 'new1111'])
     await readSettledPr({ ...gh.io, log: (l) => lines.push(l) }, { tries: 2, waitMs: 5_000 })
     expect(lines).toEqual(['head moved old0000 -> new1111 while reading the PR: waiting 5s for GitHub to settle (1/2)'])
+  })
+})
+
+describe('invisible characters and extra names', () => {
+  const classes: Record<string, string> = { zwsp: '\u200B', cgj: '\u034F', vs: '\uFE0F', vs2: '\u{E0100}', fillerHangul: '\u3164', fillerFFA0: '\uFFA0', softHyphen: '\u00AD', ctrl: '\u0007', combining: '\u0301', zwj: '\u200D', bidi: '\u202E' }
+  for (const [name, ch] of Object.entries(classes)) {
+    it(`a name split by ${name} is caught and redacted`, () => {
+      const t = `Clau${ch}de and gem${ch}ini`
+      expect(namesModel(t)).toBe(true)
+      expect(namesModel(redactNames(t))).toBe(false)
+    })
+  }
+  it('a name split by an odd space is caught', () => {
+    expect(namesModel('Claude\u1680x')).toBe(true)
+    expect(namesModel('Cla\u2060ude')).toBe(true)
+  })
+  it('google, llm and ai match as words only', () => {
+    expect(redactNames("Google's model, an LLM, the AI.")).toBe("reviewer's model, an reviewer, the reviewer.")
+    for (const ok of ['said', 'maintain', 'fail', 'tail', 'solution', 'neonatal', 'llms are', 'paid']) expect(namesModel(ok)).toBe(ok === 'llms are' ? false : false)
+  })
+  it('newlines survive redaction', () => {
+    expect(redactNames('a\nClaude\n\nb')).toBe('a\nreviewer\n\nb')
   })
 })
 
