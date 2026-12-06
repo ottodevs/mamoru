@@ -12,7 +12,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 const EXCL = { flag: 'wx', mode: 0o600 } as const
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { finalMessage, reviewComment, parseVerdict, pickModel, readSettledPr, reviewPrompt } from './lib/review.ts'
+import { finalMessage, namesModel, reviewComment, parseVerdict, pickModel, readSettledPr, reviewPrompt } from './lib/review.ts'
 import { REVIEW_LOCK, underFlock } from './lib/lease.ts'
 
 const HOME = process.env.HOME!
@@ -108,6 +108,7 @@ writeFileSync(join(work, 'codex-output.txt'), out, EXCL)
 if (!verdict) stop(`no verdict line from ${model} (exit ${run.exitCode}): nothing posted; output kept in ${join(work, 'codex-output.txt')}`)
 
 const comment = reviewComment(verdict, pr.headRefOid, message)
+if (namesModel(message)) console.log('names redacted from the posted text; full output kept locally')
 const file = join(work, 'comment.md')
 writeFileSync(file, comment, EXCL)
 await $`gh pr comment ${number} -R ${REPO} -F ${file}`.quiet()

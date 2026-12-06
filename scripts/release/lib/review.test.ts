@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { PUBLIC_FORBIDDEN, readSettledPr, reviewComment, verdictComment } from './review.ts'
+import { namesModel, readSettledPr, reviewComment, verdictComment } from './review.ts'
 
 type Pr = { headRefOid: string; title: string }
 
@@ -88,14 +88,19 @@ describe('public verdict text', () => {
   const sha = 'a'.repeat(40)
   it('review:pr and verdict comments name no model, vendor or tool', () => {
     for (const v of ['APTO', 'NO-GO'] as const) {
-      expect(reviewComment(v, sha, 'Findings: none.\n\nVERDICT: APTO').split('\n\n')[0]).not.toMatch(PUBLIC_FORBIDDEN)
-      expect(verdictComment(v, 'peer gate', sha, '2', 'one line')).not.toMatch(PUBLIC_FORBIDDEN)
+      expect(namesModel(reviewComment(v, sha, 'Findings: none.'))).toBe(false)
+      expect(namesModel(verdictComment(v, 'peer gate', sha, '2', 'one line'))).toBe(false)
     }
   })
-  it('verdict refuses a model, vendor or tool name in --via or --note', () => {
-    for (const bad of ['Codex gpt-6-sol', 'Claude Opus', 'gemini neon', 'peer gate: opus + argon', 'cursor']) {
-      expect(() => verdictComment('APTO', bad, sha)).toThrow()
-      expect(() => verdictComment('APTO', 'peer gate', sha, undefined, bad)).toThrow()
-    }
+  it('the full review body is redacted, the verdict kept', () => {
+    const c = reviewComment('NO-GO', sha, 'Codex said gpt-6-sol, ChatGPT, opus4.5, claude_code, Clau\u200Bde, ｇｅｍｉｎｉ, o4-mini, deepseek.\n\nVERDICT: NO-GO')
+    expect(namesModel(c)).toBe(false)
+    expect(c).toContain('**Independent review: NO-GO**')
+    expect(c).toContain('VERDICT: NO-GO')
+  })
+  it('--via is an allowlist; --note and --round are guarded', () => {
+    for (const bad of ['Codex gpt-6-sol', 'peer gate: opus', 'merge gate, at `' + sha + '`', 'cursor', '']) expect(() => verdictComment('APTO', bad, sha)).toThrow()
+    for (const bad of ['Claude4', 'ChatGPT', 'o3', 'a\nb']) expect(() => verdictComment('APTO', 'peer gate', sha, undefined, bad)).toThrow()
+    for (const bad of ['2 (Claude Opus)', 'x', '']) expect(() => verdictComment('APTO', 'peer gate', sha, bad || 'x')).toThrow()
   })
 })
