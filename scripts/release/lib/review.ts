@@ -95,19 +95,39 @@ export async function readSettledPr<P extends { headRefOid: string }>(
   return { error: `no stable head after ${tries} reads (${seen.join('; ')}): run it again once the pushes stop` }
 }
 
-/** Words that must never reach a public pull request: a reviewer's model, vendor, agent or tool. */
-export const PUBLIC_FORBIDDEN = /\b(codex|claude|gpt[-\w.]*|gemini|opus|sonnet|haiku|fable|anthropic|openai|google|astra|sol|argon|neon|cursor|grok|copilot|llm|ai)\b/i
+/** Names that must never reach a public pull request: a reviewer's model, vendor, agent or tool. Matched on
+ * normalised text, with no trailing boundary (so `opus4.5`, `ChatGPT`, `claude_code` are caught). */
+const NAMES = String.raw`codex|claude|gpt|gemini|opus|sonnet|haiku|fable|anthropic|openai|chatgpt|llama|mistral|deepseek|qwen|kimi|windsurf|aider|devin|copilot|cursor|grok|\bo[134](?:-mini)?|\b(?:sol|astra|argon|neon)\b`
+export const PUBLIC_FORBIDDEN = new RegExp(NAMES, 'i')
 
-/** The comment review:pr posts on a public pull request. Names no model: the model stays in local logs. */
-export function reviewComment(verdict: 'APTO' | 'NO-GO', sha: string, message: string): string {
-  return `**Independent review: ${verdict}** (merge gate, at \`${sha}\`). Advisory: the coordinator reads the findings and decides the merge.\n\n${message.slice(0, 60_000)}`
+/** NFKC-normalised, with zero-width and other format characters removed, so a name cannot hide inside one. */
+export function normalizePublic(text: string): string {
+  return text.normalize('NFKC').replace(/\p{Cf}/gu, '')
 }
 
-/** The comment `bun run verdict` posts. `via` is a neutral label (merge gate, peer gate), never a model name. */
+/** True when the text names a model, vendor, agent or tool. */
+export function namesModel(text: string): boolean {
+  return PUBLIC_FORBIDDEN.test(normalizePublic(text))
+}
+
+/** The text with every such name replaced by "reviewer". */
+export function redactNames(text: string): string {
+  return normalizePublic(text).replace(new RegExp(NAMES, 'gi'), 'reviewer')
+}
+
+/** The comment review:pr posts on a public pull request. The whole body is redacted, never dropped; the model and the
+ * full text stay in the local log. */
+export function reviewComment(verdict: 'APTO' | 'NO-GO', sha: string, message: string): string {
+  return redactNames(`**Independent review: ${verdict}** (merge gate, at \`${sha}\`). Advisory: the coordinator reads the findings and decides the merge.\n\n${message.slice(0, 60_000)}`)
+}
+
+/** `--via` values the verdict CLI may post. Neither can imitate the gate header (`(merge gate, at \`sha\`)`). */
+export const VIA_ALLOWED = ['merge gate', 'peer gate'] as const
+
+/** The comment `bun run verdict` posts. `via` is one of VIA_ALLOWED; `note` may not name a model, vendor or tool. */
 export function verdictComment(verdict: 'APTO' | 'NO-GO', via: string, sha: string, round?: string, note?: string): string {
-  for (const [what, text] of [['--via', via], ['--note', note ?? '']] as const) {
-    const hit = PUBLIC_FORBIDDEN.exec(text)
-    if (hit) throw new Error(`${what} is public text and must not name a model, vendor or tool (${hit[0]}): use "merge gate" or "peer gate"`)
-  }
+  if (!(VIA_ALLOWED as readonly string[]).includes(via)) throw new Error(`--via is one of: ${VIA_ALLOWED.join(' | ')}`)
+  if (round !== undefined && !/^\d+$/.test(round)) throw new Error(`--round wants a number, got ${round}`)
+  if (note !== undefined && (/[\r\n]/.test(note) || namesModel(note))) throw new Error('--note is one line and must not name a model, vendor or tool')
   return `**Independent review: ${verdict}** (${via}) at \`${sha}\`${round ? `, round ${round}` : ''}.${note ? `\n\n${note}` : ''}`
 }

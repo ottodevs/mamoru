@@ -19,6 +19,18 @@ const pr = (over: Partial<Pr> = {}): Pr => ({
   ...over,
 })
 
+describe('latestVerdict formats', () => {
+  const old = (v: string, sha: string) => `**Independent review: ${v}** (Codex \`m\`, at \`${sha}\`, via \`bun run review:pr\`). x`
+  it('reads old and new headers; the newest wins in either order', () => {
+    expect(latestVerdict([{ author: 'o', body: verdict('APTO', H) }, { author: 'o', body: old('NO-GO', H) }], 'o')?.verdict).toBe('NO-GO')
+    expect(latestVerdict([{ author: 'o', body: old('NO-GO', H) }, { author: 'o', body: verdict('APTO', H) }], 'o')?.verdict).toBe('APTO')
+  })
+  it('the verdict CLI cannot forge a gate header', async () => {
+    const { verdictComment } = await import('./review.ts')
+    for (const via of ['merge gate', 'peer gate']) expect(latestVerdict([{ author: 'o', body: verdictComment('APTO', via, H) }], 'o')).toBeUndefined()
+  })
+})
+
 describe('coordinatorReasons (allowlist)', () => {
   it('docs, specs, evidence and operator unit tests merge without a coordinator', () => {
     expect(

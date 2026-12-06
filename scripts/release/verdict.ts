@@ -20,7 +20,6 @@ if (!prArg || !/^\d+$/.test(prArg) || (verdict !== 'APTO' && verdict !== 'NO-GO'
   process.exit(2)
 }
 if (!/^[0-9a-f]{40}$/.test(reviewed)) throw new Error(`--sha wants the full 40-character sha the reviewers saw, got ${reviewed}`)
-if (!/^[\w .,+:/()-]{1,120}$/.test(via) || /review:pr/i.test(via)) throw new Error('--via is plain text (letters, digits, spaces, . , + : / ( ) -), at most 120 characters, and never names review:pr')
 if (note !== undefined && /[\r\n]/.test(note)) throw new Error('--note is one line')
 if (round !== undefined && !/^\d+$/.test(round)) throw new Error(`--round wants a number, got ${round}`)
 const view = Bun.spawnSync(['gh', 'pr', 'view', prArg, '-R', repo, '--json', 'headRefOid,state', '-q', '"\\(.headRefOid) \\(.state)"'], { stdout: 'pipe', stderr: 'pipe' })
