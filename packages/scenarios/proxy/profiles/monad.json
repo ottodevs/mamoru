@@ -1,6 +1,6 @@
 {
   "chain": "monad",
-  "recordedAt": "2026-11-22",
+  "recordedAt": "2026-12-06",
   "endpoints": {
     "rpc.monad.xyz": {
       "refusedMethods": {
@@ -47,15 +47,26 @@
       }
     },
     "rpc3.monad.xyz": {
-      "refusedMethods": {
-        "eth_simulateV1": {
-          "code": -32601,
-          "message": "Method not found"
+      "refusedMethods": {},
+      "refusedParams": [
+        {
+          "method": "eth_simulateV1",
+          "path": [
+            0,
+            "validation"
+          ],
+          "equals": false,
+          "error": {
+            "code": -32000,
+            "message": "`\"validation\": false` is not supported yet"
+          }
         }
+      ],
+      "simulateGasUsedIsLimit": true,
+      "simulateSenderNotEoa": {
+        "code": -32000,
+        "message": "sender not eoa"
       },
-      "refusedParams": [],
-      "simulateGasUsedIsLimit": false,
-      "simulateSenderNotEoa": null,
       "getLogs": {
         "maxSpan": 500,
         "error": {
@@ -93,8 +104,8 @@
     "drpc": {
       "refusedMethods": {
         "eth_simulateV1": {
-          "code": 35,
-          "message": "method is not available on free plan, please upgrade to paid plan"
+          "code": -32601,
+          "message": "method is not available"
         }
       },
       "refusedParams": [],
@@ -109,7 +120,7 @@
       },
       "unknownBlock": {
         "code": -32000,
-        "message": "unsupported block number"
+        "message": "header not found"
       }
     }
   }

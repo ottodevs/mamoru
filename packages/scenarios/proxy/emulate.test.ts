@@ -170,10 +170,17 @@ describe('#273 recorded profile', () => {
     const p = loadProfile('monad')
     expect(Object.keys(p.endpoints).sort()).toEqual(['drpc', 'monadinfra', 'rpc.monad.xyz', 'rpc1.monad.xyz', 'rpc3.monad.xyz'])
     expect(Date.parse(p.recordedAt)).toBeGreaterThan(0)
-    // Recorded 22 Nov: rpc.monad.xyz stopped serving eth_simulateV1 (it took it with validation on until then), so no
-    // public Monad endpoint simulates; each one caps eth_getLogs at 100 blocks or fewer.
-    for (const k of Object.keys(p.endpoints)) expect(p.endpoints[k]!.refusedMethods.eth_simulateV1).toBeDefined()
-    expect(p.endpoints['rpc.monad.xyz']!.getLogs?.maxSpan).toBe(100)
+    // Recorded 6 Dec: rpc3.monad.xyz serves eth_simulateV1 again, with validation on only, and caps eth_getLogs at 500
+    // blocks; the other public Monad endpoints do not simulate and cap eth_getLogs at 100 blocks.
+    for (const k of Object.keys(p.endpoints)) {
+      if (k === 'rpc3.monad.xyz') continue
+      expect(p.endpoints[k]!.refusedMethods.eth_simulateV1).toBeDefined()
+      expect(p.endpoints[k]!.getLogs?.maxSpan).toBe(100)
+    }
+    const rpc3 = p.endpoints['rpc3.monad.xyz']!
+    expect(rpc3.refusedMethods.eth_simulateV1).toBeUndefined()
+    expect(rpc3.refusedParams.some((r) => r.method === 'eth_simulateV1' && r.path.join('.') === '0.validation' && r.equals === false)).toBe(true)
+    expect(rpc3.getLogs?.maxSpan).toBe(500)
   })
 
   test('staleness: fresh within 7 days, refused after with the refresh command', () => {
