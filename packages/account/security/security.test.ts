@@ -79,6 +79,11 @@ describe('account security level', () => {
     expect([r.secondSigner, r.level]).toEqual([false, 0])
   })
 
+  test('an owner Mamoru cannot sign with (a second passkey without a kept key) is no signing method', () => {
+    const r = level(status({ owners: [WALLET, SIGNER], unusableOwners: [WALLET.toUpperCase().replace('0X', '0x')] } as never))
+    expect([r.signing, r.secondSigner, r.level]).toEqual([1, false, 0])
+  })
+
   test('the operator saying the rule fails wins over our own count', () => {
     expect(level(status({ owners: [WALLET, SIGNER], methods: { signing: 2, recovery: 0, ok: false } })).level).toBe(0)
   })

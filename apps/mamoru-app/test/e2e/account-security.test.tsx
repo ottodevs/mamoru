@@ -3,7 +3,7 @@ import type { SessionView } from '@mamoru/domain'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { accountSecurity, type AccountSecurity } from '@mamoru/account/security'
 import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
-import { cancelRecoveryTx } from '@mamoru/account/guardian'
+import { cancelRecoveryTx, guardianSetupTx } from '@mamoru/account/guardian'
 import { baseRegistry } from '@mamoru/registry'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router'
@@ -16,7 +16,7 @@ import { TopNav } from '../../src/web/components/nav.tsx'
 import { SettingsCard } from '../../src/web/components/settings-menu.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
-import { checkBackupPrepared, NOT_CONFIRMED, prepareCancel, type BackupToSign } from '../../src/web/lib/account-security.ts'
+import { approveAdd, approveCancel, checkBackupPrepared, checkCancelPrepared, expired, EXPIRED, NO_CREDENTIAL, NOT_CONFIRMED, prepareCancel, type BackupToSign } from '../../src/web/lib/account-security.ts'
 import type { GuardianToSign } from '../../src/web/lib/guardian.ts'
 import { render } from './render.ts'
 
@@ -93,8 +93,10 @@ describe('the panel', () => {
     expect(text).toContain(securityCopy.levels[0])
     expect(text).toContain(securityCopy.why['single-method'])
     expect(html).toContain('aria-valuenow="1"')
-    expect(html).toContain('data-testid="security-add-passkey"')
+    expect(html).not.toContain('security-add-passkey')
     expect(html).toContain('data-testid="security-add-wallet"')
+    // No credential of the account's passkey on this device (none in a test): said, and nothing that signs starts.
+    expect(text).toContain(securityCopy.noCredential)
     expect(text).toContain(securityCopy.noWallet)
     expect(html).toContain('data-testid="security-file-off"')
     expect(text).toContain(securityCopy.fileOff)
@@ -116,8 +118,16 @@ describe('the panel', () => {
   })
   test('an /ops view: every action off', () => {
     const { html } = body(accountSecurity(status(0), false), false)
-    expect(html).toMatch(/disabled=""[^>]*data-testid="security-add-passkey"/)
+    expect(html).toMatch(/disabled=""[^>]*data-testid="security-add-wallet"/)
     expect(html).toMatch(/disabled=""[^>]*data-testid="security-save-kit"/)
+    expect(html).not.toContain('security-no-credential')
+  })
+  test('a Safe that needs 2 signatures is never offered an add (it would lower the threshold to 1)', () => {
+    const s2 = { ...status(1), threshold: '2', methods: { signing: 2, recovery: 0, ok: false } }
+    const { html, text } = body(accountSecurity(s2, false))
+    expect(html).toContain('data-testid="security-threshold-off"')
+    expect(text).toContain(securityCopy.thresholdOff)
+    expect(html).not.toContain('security-add-wallet')
   })
 })
 
@@ -141,9 +151,9 @@ describe('flag on and off', () => {
     expect(html).toContain('<dialog')
   })
   test('Settings: a Security entry only with the flag', async () => {
-    const card = async (security?: { address: `0x${string}`; kitSaved: boolean }) => {
+    const card = async (security?: { address: `0x${string}` | undefined; kitSaved: boolean }, st: GuardianStatusJson = status(0)) => {
       const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
-      qc.setQueryData(queryKeys.guardianStatus(FIXTURE_ACCOUNT_KEY), status(0))
+      qc.setQueryData(queryKeys.guardianStatus(FIXTURE_ACCOUNT_KEY), st)
       const router = createRouter({ routeTree: createRootRoute({ component: () => <SettingsCard id="s" accountKey={FIXTURE_ACCOUNT_KEY} canLock onClose={() => {}} {...(security ? { security } : {})} /> }), history: createMemoryHistory({ initialEntries: ['/'] }) })
       await router.load()
       return providers(<RouterProvider router={router} />, qc)
@@ -154,6 +164,10 @@ describe('flag on and off', () => {
     expect(on.html).toContain('data-testid="settings-security-section"')
     expect(on.html).toContain('data-testid="settings-security"')
     expect(on.text).toContain(securityCopy.levels[0])
+    // A status of another chain or another Safe, or a session without its address: no level at all.
+    for (const [addr, st] of [[SAFE, { ...status(0), chainId: 143 }], [WALLET, status(0)], [undefined, status(0)]] as const) {
+      expect((await card({ address: addr, kitSaved: false }, st)).html).not.toContain('security-gauge')
+    }
   })
 })
 
@@ -192,9 +206,34 @@ describe('a prepared add, checked in the browser before the passkey signs', () =
   })
   test('a cancel prepare is checked to be the cancel alone', async () => {
     const c = cancelRecoveryTx(7n, baseRegistry)
-    const ok: GuardianToSign = { prepareId: 'c', action: 'cancel', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, c), tx: { to: c.to, value: '0', data: c.data, operation: c.operation, nonce: '7' }, expiresAt: 'x' }
+    const ok: GuardianToSign = { prepareId: 'c', action: 'cancel', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, c), tx: { to: c.to, value: '0', data: c.data, operation: c.operation, nonce: '7' }, expiresAt: new Date(Date.now() + 60_000).toISOString() }
     expect(await prepareCancel({ guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE)).toEqual(ok)
     const add: GuardianToSign = { ...ok, tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, safeTxHash: safeTxHashOf(SAFE, 8453, tx) }
-    await expect(prepareCancel({ guardianCancelPrepare: async () => add }, FIXTURE_ACCOUNT_KEY, SAFE)).rejects.toThrow()
+    await expect(prepareCancel({ guardianCancelPrepare: async () => add }, FIXTURE_ACCOUNT_KEY, SAFE)).rejects.toThrow(NOT_CONFIRMED)
+    // A valid guardian setup (enable the module, add a guardian), honestly hashed, sent as the answer to a cancel prepare:
+    // refused whether it says 'setup' or poses as 'cancel'.
+    const g = guardianSetupTx(SAFE, getAddress(FILE), 7n, { registry: baseRegistry })
+    const setup: GuardianToSign = { ...ok, action: 'setup', guardian: getAddress(FILE), tx: { to: g.to, value: '0', data: g.data, operation: g.operation, nonce: '7' }, safeTxHash: safeTxHashOf(SAFE, 8453, g) }
+    for (const p of [setup, { ...setup, action: 'cancel' as const }]) {
+      await expect(prepareCancel({ guardianCancelPrepare: async () => p }, FIXTURE_ACCOUNT_KEY, SAFE)).rejects.toThrow(NOT_CONFIRMED)
+    }
+    // The cancel itself, but labelled otherwise, on another chain or Safe, with another hash, or as a delegatecall.
+    for (const p of [{ ...ok, action: 'setup' as const }, { ...ok, chainId: 143 }, { ...ok, safe: WALLET }, { ...ok, safeTxHash: `0x${'00'.repeat(32)}` as `0x${string}` }, { ...ok, tx: { ...ok.tx, operation: 1 as const } }]) {
+      expect(() => checkCancelPrepared(p, SAFE)).toThrow(NOT_CONFIRMED)
+    }
+    // approveCancel checks again and refuses without the account's credential before any prompt.
+    await expect(approveCancel({ guardianCancel: async () => ({ state: 'done', status: status(0) }) }, FIXTURE_ACCOUNT_KEY, SAFE, setup, 'cred')).rejects.toThrow(NOT_CONFIRMED)
+    await expect(approveCancel({ guardianCancel: async () => ({ state: 'done', status: status(0) }) }, FIXTURE_ACCOUNT_KEY, SAFE, ok, undefined)).rejects.toThrow(NO_CREDENTIAL)
+  })
+  test('approving an add: never without the account credential, never past an expiry, never on an unreadable expiry', async () => {
+    let sent = 0
+    const api = { backupOwner: async () => (sent++, { state: 'done' as const, chainId: 8453, safe: SAFE, backup: WALLET, owners: [] }) }
+    const ready = { kind: 'wallet' as const, backup: WALLET, prepared: prepared() }
+    await expect(approveAdd(api, FIXTURE_ACCOUNT_KEY, SAFE, ready, undefined)).rejects.toThrow(NO_CREDENTIAL)
+    await expect(approveAdd(api, FIXTURE_ACCOUNT_KEY, SAFE, { ...ready, prepared: prepared({ expiresAt: 'not a date' }) }, 'cred')).rejects.toThrow(EXPIRED)
+    await expect(approveAdd(api, FIXTURE_ACCOUNT_KEY, SAFE, { ...ready, prepared: prepared({ expiresAt: new Date(Date.now() - 1).toISOString() }) }, 'cred')).rejects.toThrow(EXPIRED)
+    await expect(approveAdd(api, FIXTURE_ACCOUNT_KEY, SAFE, { ...ready, prepared: prepared({ safeTxHash: `0x${'00'.repeat(32)}` }) }, 'cred')).rejects.toThrow(NOT_CONFIRMED)
+    expect(sent).toBe(0)
+    expect([expired('x'), expired(''), expired(new Date(Date.now() + 60_000).toISOString())]).toEqual([true, true, false])
   })
 })
