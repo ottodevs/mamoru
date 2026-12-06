@@ -8,7 +8,7 @@ import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardi
 import type { RemoteSpec } from '@mamoru/domain'
 import { verifyRemote, type RemoteRegistry, defaultRemoteRegistry } from '../remote.ts'
 import type { AppEnv } from '../context.ts'
-import { liveFunds, operatorUrlFor } from '../env.ts'
+import { liveFunds, operatorUrlFor, type Db } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
@@ -113,6 +113,27 @@ export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' |
   return null
 }
 
+/**
+ * otto/mamoru#493: a deployed status gets `unusableOwners`: owners of the Safe Mamoru cannot sign with, so the app never
+ * counts them as a signing method. Today that is a second passkey named as the account's backup (#496): only its proxy
+ * address and kind are kept (account_owner_sets), not its public key or credential, so nothing can deploy or use it.
+ * account_owner_sets keeps the last named backup only; an earlier passkey backup replaced by a later one is not listed.
+ * Anything that does not parse passes through untouched.
+ */
+export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_key'>, r: { status: number; text: string; type: string }): Promise<{ status: number; text: string; type: string }> {
+  if (r.status !== 200) return r
+  let body: unknown
+  try {
+    body = JSON.parse(r.text)
+  } catch {
+    return r
+  }
+  if (typeof body !== 'object' || body === null || (body as { state?: unknown }).state !== 'deployed') return r
+  const set = await db.prepare("SELECT backup FROM account_owner_sets WHERE account_key = ? AND backup_kind = 'passkey'").bind(row.account_key).first<{ backup: string }>()
+  const unusableOwners = set && isAddress(set.backup, { strict: false }) ? [set.backup.toLowerCase()] : []
+  return { ...r, text: JSON.stringify({ ...(body as Record<string, unknown>), unusableOwners }) }
+}
+
 export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: RemoteRegistry = defaultRemoteRegistry) {
   const routes = new Hono<AppEnv>()
 
@@ -205,7 +226,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const row = await ownBaseRow(c)
     if (row instanceof Response) return row
     const r = await operatorCall(c, row, 'GET', 'guardian', '', true)
-    return r instanceof Response ? r : pass(r)
+    if (r instanceof Response) return r
+    return pass(await withUnusableOwners(c.env.DB, row, r))
   })
 
   routes.post('/:accountKey/guardian/challenge', async (c) => {

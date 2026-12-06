@@ -18,6 +18,12 @@
 // - 3 fortified: level 2 and the recovery kit saved.
 import type { GuardianStatusJson } from '../guardian/index.ts'
 
+/**
+ * The status as the Worker answers it: the operator's chain read, plus `unusableOwners`, owners Mamoru has no way to sign
+ * with (a second passkey whose public key it never kept). They are on the Safe but never count as a signing method.
+ */
+export type SecurityStatus = GuardianStatusJson & { unusableOwners?: string[] }
+
 export type SecurityLevel = 0 | 1 | 2 | 3
 
 /** Why the account is at its level: the first thing missing, or 'complete'. */
@@ -32,7 +38,7 @@ export type AccountSecurity =
       known: true
       level: SecurityLevel
       reason: SecurityReason
-      /** The Safe's owners. */
+      /** The Safe's owners Mamoru can sign with (unusable ones left out). */
       signing: number
       threshold: number
       /** One owner can be lost and the rest still reach the threshold. */
@@ -54,11 +60,13 @@ const int = (s: string): bigint | null => (/^[0-9]{1,78}$/.test(s) ? BigInt(s) :
  * is only ever given for what was seen. Anything the status does not state well (an integer it cannot read, a threshold
  * above the owners) reads as the weaker case, never the stronger one.
  */
-export function accountSecurity(status: GuardianStatusJson, kitSaved: boolean | undefined): AccountSecurity {
+export function accountSecurity(status: SecurityStatus, kitSaved: boolean | undefined): AccountSecurity {
   if (status.state !== 'deployed') return { known: false, why: status.state }
   const owners = status.owners.map((o) => o.toLowerCase())
   const threshold = int(status.threshold)
-  const signing = owners.length
+  const unusable = new Set((status.unusableOwners ?? []).map((o) => o.toLowerCase()))
+  // Signing methods: owners Mamoru can sign with. An unusable owner still holds a seat but signs nothing.
+  const signing = owners.filter((o) => !unusable.has(o)).length
   const secondSigner = threshold !== null && threshold >= 1n && BigInt(signing) - threshold >= 1n
   const guardianThreshold = int(status.guardianThreshold)
   const independent = status.guardians.filter((g) => !owners.includes(g.toLowerCase())).length

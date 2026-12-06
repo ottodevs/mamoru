@@ -15,13 +15,14 @@ import type { GuardianToSign } from '../lib/guardian.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { shortAddress } from '../lib/passkey.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
-import type { SecondPasskey } from '../lib/second-passkey.ts'
 import { useInjectedWallets, type InjectedWallet } from '../lib/wallets.ts'
 import { Modal, Waiting } from './ui.tsx'
 import '../security.css'
 
-// The actions' code (viem, the Safe and passkey-owner builders) loads on first use, so none of it is in the first paint.
-const lib = () => import('../lib/account-security.ts')
+// The actions' code (viem, the Safe builders) loads when the panel opens, so none of it is in the first paint; the buttons
+// wait for it, so a tap calls it with no await before the passkey prompt (WebKit's user activation).
+type Lib = typeof import('../lib/account-security.ts')
+const lib = (): Promise<Lib> => import('../lib/account-security.ts')
 
 export const securityCopy = {
   title: 'Security',
@@ -50,11 +51,13 @@ export const securityCopy = {
   passkeySub: 'Signs in and approves.',
   signer: 'Second signer',
   signerDone: 'Another signer is on your account.',
-  signerMissing: 'Your own wallet or a second passkey, so losing one still leaves a way to sign.',
+  signerMissing: 'Your own wallet, so losing your passkey still leaves a way to sign.',
+  thresholdOff: 'Not offered here: your account needs more than one signature to approve.',
+  // Same text as lib/account-security.ts NO_CREDENTIAL (kept apart so this file does not load that one).
+  noCredential: 'This device does not know your account passkey. Sign in with it on this device first.',
   addWallet: 'Add a wallet',
   addWalletNamed: (name: string) => `Add ${name}`,
   noWallet: 'No browser wallet found.',
-  addPasskey: 'Add a second passkey',
   file: 'Recovery file',
   fileDone: 'Can recover your account after a 7-day wait.',
   fileMissing: 'Recovers your account after a 7-day wait that your passkey can cancel.',
@@ -73,9 +76,6 @@ export const securityCopy = {
   // Steps.
   readingAccount: 'Reading your account',
   waitingWallet: 'Waiting for your wallet',
-  creatingPasskey: 'Waiting for the new passkey',
-  created: 'New passkey created. Confirm it once to add it.',
-  confirmPasskey: 'Confirm new passkey',
   preparing: 'Preparing',
   approveAdd: (who: string) => `Approve adding ${who} as a signer.`,
   approveCancel: 'Approve cancelling the recovery.',
@@ -122,7 +122,8 @@ export function useAccountSecurity(accountKey: string | undefined, kitSaved: boo
   const q = useQuery({ queryKey: queryKeys.guardianStatus(accountKey ?? ''), queryFn: () => api.guardianStatus(accountKey!), enabled: !!accountKey, staleTime: 60_000, retry: 1 })
   const sec = useMemo<AccountSecurity | undefined>(() => {
     if (!accountKey || !q.data || q.isError) return undefined
-    if (q.data.state === 'deployed' && address && q.data.safe.toLowerCase() !== address.toLowerCase()) return { known: false, why: 'not-read' }
+    // A status about another chain or another Safe than the session's (or a session without its address) says nothing.
+    if (q.data.chainId !== 8453 || !address || q.data.safe.toLowerCase() !== address.toLowerCase()) return { known: false, why: 'not-read' }
     return accountSecurity(q.data, kitSaved)
   }, [accountKey, q.data, q.isError, kitSaved, address])
   return { sec, failed: q.isError, pending: !!accountKey && q.isPending, refetch: q.refetch }
@@ -175,7 +176,6 @@ export function SecurityNotice({ sec, onOpen }: { sec: AccountSecurity | undefin
 type Flow =
   | { kind: 'idle' }
   | { kind: 'busy'; what: string }
-  | { kind: 'created'; second: SecondPasskey }
   | { kind: 'ready'; ready: ReadyAdd }
   | { kind: 'cancel-ready'; prepared: GuardianToSign }
   | { kind: 'done'; text: string }
@@ -226,22 +226,31 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
   const qc = useQueryClient()
   const [run, setRun] = useState<Run | null>(null)
   const gate = useRef(0)
+  const [mod, setMod] = useState<Lib | null>(null)
   useEffect(() => {
-    // Loaded as the panel opens, so a tap's passkey prompt does not wait on the network (and keeps its user activation).
-    void lib().catch(() => undefined)
+    let live = true
+    lib().then(
+      (m) => live && setMod(m),
+      () => undefined,
+    )
     return () => {
+      live = false
       gate.current++
     }
   }, [])
   const busy = run?.flow.kind === 'busy'
-  const can = act && !!address && !busy
   const credential = storedCredential(accountKey)
+  const can = act && !!address && !busy
+  // Every action but the kit is approved by the account's passkey: without its credential on this device, none starts.
+  const canSign = can && !!mod && !!credential
+  const oneSignature = sec.threshold === 1
 
   /** One step; a result that lands after the panel closed (or a newer step) is dropped. */
   const step = async (item: Run['item'], what: string, fn: () => Promise<Flow>, err: (e: unknown) => string = errorText) => {
     const id = ++gate.current
     setRun({ item, flow: { kind: 'busy', what } })
     try {
+      // fn runs synchronously up to its first await: a passkey prompt inside it starts straight from the tap.
       const next = await fn()
       if (gate.current === id) setRun({ item, flow: next })
     } catch (e) {
@@ -253,12 +262,12 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
     return { kind: 'done', text }
   }
 
-  const addWallet = (w: InjectedWallet) => address && step('signer', securityCopy.waitingWallet, async () => ({ kind: 'ready', ready: await (await lib()).prepareWalletAdd(api, accountKey, address, w.provider) }), walletError)
-  const newPasskey = () => step('signer', securityCopy.creatingPasskey, async () => ({ kind: 'created', second: await (await lib()).createSecondPasskey(address) }))
-  const confirmPasskey = (second: SecondPasskey) => address && step('signer', securityCopy.preparing, async () => ({ kind: 'ready', ready: await (await lib()).prepareSecondPasskeyAdd(api, accountKey, address, second) }))
+  const addWallet = (w: InjectedWallet) => mod && address && step('signer', securityCopy.waitingWallet, async () => ({ kind: 'ready', ready: await mod.prepareWalletAdd(api, accountKey, address, w.provider) }), walletError)
   const approve = (ready: ReadyAdd) =>
+    mod &&
+    address &&
     step('signer', securityCopy.waitingPasskey, async () => {
-      await (await lib()).approveAdd(api, accountKey, ready, credential)
+      await mod.approveAdd(api, accountKey, address, ready, credential)
       return finished(securityCopy.added)
     })
   const saveKit = () =>
@@ -274,10 +283,12 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
       },
       () => securityCopy.kitFailed,
     )
-  const cancel = () => address && step('cancel', securityCopy.preparing, async () => ({ kind: 'cancel-ready', prepared: await (await lib()).prepareCancel(api, accountKey, address) }))
+  const cancel = () => mod && address && step('cancel', securityCopy.preparing, async () => ({ kind: 'cancel-ready', prepared: await mod.prepareCancel(api, accountKey, address) }))
   const approveTheCancel = (prepared: GuardianToSign) =>
+    mod &&
+    address &&
     step('cancel', securityCopy.waitingPasskey, async () => {
-      await (await lib()).approveCancel(api, accountKey, prepared, credential)
+      await mod.approveCancel(api, accountKey, address, prepared, credential)
       return finished(securityCopy.cancelled)
     })
 
@@ -290,6 +301,11 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
   return (
     <div data-testid="security-panel" data-level={sec.level}>
       <SecurityGauge sec={sec} />
+      {act && !credential ? (
+        <p className="sec-off mt-3" data-testid="security-no-credential">
+          {securityCopy.noCredential}
+        </p>
+      ) : null}
       <ul className="sec-list">
         {sec.recoveryWaiting ? (
           <Item id="recovery-waiting" title={securityCopy.waiting} done={false} alert sub={securityCopy.waitingSub(whenOf(sec.recoveryWaiting.executeAfter))}>
@@ -298,14 +314,14 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
                 <>
                   <p className="m-0">{securityCopy.approveCancel}</p>
                   <div>
-                    <button type="button" className="act" disabled={!act} onClick={() => void approveTheCancel(cancelFlow.prepared)} data-testid="security-cancel-approve">
+                    <button type="button" className="act" disabled={!canSign} onClick={() => void approveTheCancel(cancelFlow.prepared)} data-testid="security-cancel-approve">
                       {securityCopy.approve}
                     </button>
                   </div>
                 </>
               ) : cancelFlow.kind === 'done' ? null : (
                 <div>
-                  <button type="button" className="act" disabled={!can} onClick={() => void cancel()} data-testid="security-cancel">
+                  <button type="button" className="act" disabled={!canSign} onClick={() => void cancel()} data-testid="security-cancel">
                     {securityCopy.cancelRecovery}
                   </button>
                 </div>
@@ -318,20 +334,15 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
         <Item id="second-signer" title={securityCopy.signer} done={sec.secondSigner} sub={sec.secondSigner ? securityCopy.signerDone : securityCopy.signerMissing}>
           {sec.secondSigner ? null : (
             <div className="sec-flow">
-              {signerFlow.kind === 'created' ? (
-                <>
-                  <p className="m-0">{securityCopy.created}</p>
-                  <div>
-                    <button type="button" className="act" disabled={!can} onClick={() => void confirmPasskey(signerFlow.second)} data-testid="security-confirm-passkey">
-                      {securityCopy.confirmPasskey}
-                    </button>
-                  </div>
-                </>
+              {!oneSignature ? (
+                <p className="sec-off" data-testid="security-threshold-off">
+                  {securityCopy.thresholdOff}
+                </p>
               ) : signerFlow.kind === 'ready' ? (
                 <>
                   <p className="m-0">{securityCopy.approveAdd(shortAddress(signerFlow.ready.backup))}</p>
                   <div>
-                    <button type="button" className="act" disabled={!act} onClick={() => void approve(signerFlow.ready)} data-testid="security-approve">
+                    <button type="button" className="act" disabled={!canSign} onClick={() => void approve(signerFlow.ready)} data-testid="security-approve">
                       {securityCopy.approve}
                     </button>
                   </div>
@@ -344,17 +355,14 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
                     </button>
                   ) : (
                     wallets.map((w) => (
-                      <button key={w.id} type="button" className="chipbtn" disabled={!can} onClick={() => void addWallet(w)} data-testid="security-add-wallet">
+                      <button key={w.id} type="button" className="chipbtn" disabled={!canSign} onClick={() => void addWallet(w)} data-testid="security-add-wallet">
                         {wallets.length === 1 ? securityCopy.addWallet : securityCopy.addWalletNamed(w.name)}
                       </button>
                     ))
                   )}
-                  <button type="button" className="chipbtn" disabled={!can} onClick={() => void newPasskey()} data-testid="security-add-passkey">
-                    {securityCopy.addPasskey}
-                  </button>
                 </div>
               )}
-              {wallets.length === 0 && signerFlow.kind === 'idle' ? <p className="sec-off">{securityCopy.noWallet}</p> : null}
+              {oneSignature && wallets.length === 0 && signerFlow.kind === 'idle' ? <p className="sec-off">{securityCopy.noWallet}</p> : null}
               <FlowLine flow={signerFlow} />
             </div>
           )}
@@ -392,6 +400,8 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
 export function SecurityPanelHost({ accountKey, address, kitSaved, readOnly }: { accountKey: string; address: Address | undefined; kitSaved: boolean | undefined; readOnly: boolean }) {
   const open = usePanelOpen()
   const qc = useQueryClient()
+  // Log out unmounts this (no account), another account remounts it: either way the panel starts closed.
+  useEffect(() => () => closeSecurityPanel(), [accountKey])
   const wallets = useInjectedWallets()
   const read = useAccountSecurity(open ? accountKey : undefined, kitSaved, address)
   const sec = read.sec

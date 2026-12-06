@@ -129,6 +129,18 @@ describe('recovery file as guardian, Worker side (#512)', () => {
     expect(w.seen[1]!.body).toEqual(sig)
   })
 
+  test('otto/mamoru#493: the status names a second passkey backup as unusable (no key kept); a wallet backup is not', async () => {
+    const w = world()
+    const o = await w.owner()
+    const read = async () => ((await (await o.get()).json()) as { unusableOwners?: string[] }).unusableOwners
+    expect(await read()).toEqual([])
+    const proxy = getAddress(`0x${'ab'.repeat(20)}`)
+    w.h.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES (?, ?, 'passkey', 'x', 'x')").run(o.accountKey, proxy)
+    expect(await read()).toEqual([proxy.toLowerCase()])
+    w.h.db.raw.query("UPDATE account_owner_sets SET backup_kind = 'wallet' WHERE account_key = ?").run(o.accountKey)
+    expect(await read()).toEqual([])
+  })
+
   test('an account created with its guardian is not offered another; it can still cancel and read its status', async () => {
     const w = world()
     const o = await w.owner()
