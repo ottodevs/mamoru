@@ -97,17 +97,17 @@ export async function readSettledPr<P extends { headRefOid: string }>(
 
 /** Names that must never reach a public pull request: a reviewer's model, vendor, agent or tool. Matched on
  * normalised text, with no trailing boundary (so `opus4.5`, `ChatGPT`, `claude_code` are caught). */
-const NAMES = String.raw`codex|claude|gpt|gemini|opus|sonnet|haiku|fable|anthropic|openai|chatgpt|llama|mistral|deepseek|qwen|kimi|windsurf|aider|devin|copilot|cursor|grok|google\b|\bo[134](?:-mini)?|\b(?:sol|astra|argon|neon|llms?|ais?)\b`
+const NAMES = String.raw`codex|claude|gpt|gemini|opus|sonnet|haiku|fable|anthropic|openai|chatgpt|llama|mistral|deepseek|qwen|kimi|windsurf|aider|devin|copilot|cursor|grok|(?<![/.])google(?!apis\.|\.com|usercontent)|\bo[134](?:-mini)?|\b(?:sol|astra|argon|neon|llms?|ais?)\b`
 export const PUBLIC_FORBIDDEN = new RegExp(NAMES, 'i')
 
 /** Every character that shows nothing: default-ignorable (soft hyphen, variation selectors, fillers, joiners), format,
  * combining marks, line/paragraph separators and control characters other than tab, CR and LF. */
-const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Mn}\p{Me}\p{Zl}\p{Zp}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/gu
+const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Mn}\p{Me}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/gu
 
 /** One code point in the form used for matching: NFKD, invisible characters removed, NFKC, space-like separators
  * as a plain space, dotless i as i. It is for detection only; published text is never this form. */
 function matchForm(cp: string): string {
-  return cp.normalize('NFKD').replace(INVISIBLE, '').normalize('NFKC').replace(/\p{Zs}/gu, ' ').replace(/ı/g, 'i')
+  return cp.normalize('NFKD').replace(INVISIBLE, '').normalize('NFKC').replace(/[\p{Zs}\p{Zl}\p{Zp}]/gu, ' ').replace(/ı/g, 'i')
 }
 
 /** The matching form of a whole text, with for each of its characters the span of the original code point it came from. */
