@@ -42,7 +42,7 @@ import { Lab } from '../../../packages/scenarios/fixtures/lab.ts'
 import { WHALE } from '../../../packages/scenarios/fixtures/world.ts'
 import { engineGas } from '../../../packages/scenarios/driver/engine.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
-import { harness, ORIGIN, register, sessionCookie } from '../../mamoru-app/test/api/helpers.ts'
+import { harness, holdKey, ORIGIN, register, scalarKey, sessionCookie } from '../../mamoru-app/test/api/helpers.ts'
 import { accountContext } from '../../mamoru-app/src/api/accounts/operator.ts'
 import type { AccountRow } from '../../mamoru-app/src/api/accounts/store.ts'
 import { verifyRemote, type RemoteOffer } from '../../mamoru-app/src/api/remote.ts'
@@ -222,7 +222,10 @@ try {
     env: { LIVE_FUNDS: '1', OPERATOR_URL, OPERATOR_SECRET: secret },
     operatorFetch: (url: string, init: RequestInit) => realFetch(url.replace(OPERATOR_URL, baseOpUrl), init),
   })
-  const reg = await register(h, { credentialId: 'ZTJlLXR3by1jaGFpbg', x: toHex(passkey.x, { size: 32 }), y: toHex(passkey.y, { size: 32 }) })
+  const ownerPasskey = { credentialId: 'ZTJlLXR3by1jaGFpbg', x: toHex(passkey.x, { size: 32 }), y: toHex(passkey.y, { size: 32 }) }
+  // Onboarding asks the new passkey to sign a possession challenge before the account exists (otto/mamoru#462).
+  holdKey(ownerPasskey, scalarKey(PASSKEY_SCALARS.a1))
+  const reg = await register(h, ownerPasskey)
   check(reg.status === 200 || reg.status === 201, 'Worker: onboarding registers the passkey owner', String(reg.status))
   const cookie = sessionCookie(reg)
   const { accountKey } = (await reg.json()) as { accountKey: string }
