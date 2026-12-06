@@ -27,7 +27,7 @@ const priv = (op: Operator) => op as unknown as Priv
 
 function onV4(w: ReturnType<typeof world>, extra: Partial<AccountState> = {}): AccountState {
   const g = v4StoredGrant({ account: ctx.address, chainId: 8453, sessionKey: privateKeyToAccount(KEY).address, permissionId: `0x${'ee'.repeat(32)}`, salt: `0x${'00'.repeat(32)}`, deployment: D, registry: baseRegistry })
-  const acc = { accountKey: 'k', ctx, active: true, trusted: true, policyId: ONE_AUTH_V4, sessionKey: KEY, grants: [{ name: 'one-auth-v4', grant: g, permissionId: `0x${'ee'.repeat(32)}` }], ops: [{ opId: 'own-1-migrate-v4', kind: 'migrate-v4', state: 'confirmed', updatedAt: '', migrateStep: 0 }], revoked: [], managedTokenIds: [], depositsAfter: '1', historyFromBlock: '1', epoch: 1, seq: 1, ...extra } as unknown as AccountState
+  const acc = { accountKey: 'k', ctx, active: true, trusted: true, policyId: ONE_AUTH_V4, sessionKey: KEY, grants: [{ name: 'one-auth-v4', grant: g, permissionId: `0x${'ee'.repeat(32)}`, remote: null }], ops: [{ opId: 'own-1-migrate-v4', kind: 'migrate-v4', state: 'confirmed', updatedAt: '', migrateStep: 0 }], revoked: [], managedTokenIds: [], depositsAfter: '1', historyFromBlock: '1', epoch: 1, seq: 1, ...extra } as unknown as AccountState
   w.state.accounts.k = acc
   return acc
 }
@@ -237,6 +237,63 @@ describe('#356: the remote a V4 session may register is fixed with its key', () 
     const created = v4CreateSetup(ctx.owners as Address[], BigInt(ctx.saltNonce), webAuthnSigner(passkey.x, passkey.y, base), session, base)
     const c2: AccountContext = { ...ctx, address: created.address, oneAuth: { sessionKey: key.sessionKey, capUsdc: key.capUsdc } }
     await expect(w.op.startOneAuth(c2)).rejects.toMatchObject({ code: 'ONE_AUTH_LEGACY_SESSION' })
+  })
+
+  // Review of #356 (P1): the attack is a V4 home session with the fallback alone (no pinned registerRemote action), so a
+  // leaked session key can call V4.registerRemote with a remote session key of its own and bridge the balance there.
+  // An account ALREADY running such a session (activated before the pin) must not keep running: not answered `active`
+  // by a Start, no engine loop at boot, no remote work on the minute tick; its grant waits for the owner's stop.
+  test('review P1: an account already active on a home session with no pinned remote is retired, never run, never answered active', async () => {
+    let asked = 0
+    const peer = { key: async () => (asked++, REMOTE), provision: async () => (asked++, { state: 'pending' as const, code: 'TEST' }) }
+    const w = world(0n, { ...scoped, registry: base, remotePeers: { 143: peer } })
+    const sk = privateKeyToAccount(KEY).address
+    const capUsdc = v4CapUsdOf(100_000_000n).toString()
+    const legacySession = v4HomeSession({ sessionKey: sk, deployment: D, capUsd: BigInt(capUsdc), generation: 1n, admit: [], remote: undefined, registry: base })
+    const created = v4CreateSetup(ctx.owners as Address[], BigInt(ctx.saltNonce), webAuthnSigner(passkey.x, passkey.y, base), legacySession, base)
+    const c2: AccountContext = { ...ctx, address: created.address, oneAuth: { sessionKey: sk, capUsdc } }
+    const legacyPid = `0x${'ee'.repeat(32)}` as Hex
+    // activated before the pin: a V4 home grant (home salt) with no `remote`, the account active and trusted
+    const legacy = (a: AccountState) => (delete (a.grants[0] as { remote?: unknown }).remote, a)
+    const acc = legacy(onV4(w, { ctx: c2 }))
+    // the operator gave that key in setup mode before the pin: no remote entry with it
+    ;(w.state as unknown as { oneAuthKeys?: Record<string, Hex> }).oneAuthKeys = { k: KEY }
+    expect('remote' in acc.grants[0]!).toBe(false)
+    const r = priv(w.op) as unknown as { runners: Map<string, unknown> }
+
+    // 1. Start: refused with the legacy code (before the fix: `{ state: 'active' }` and the account kept running)
+    await expect(w.op.startOneAuth(c2)).rejects.toMatchObject({ code: 'ONE_AUTH_LEGACY_SESSION' })
+    expect(acc.active).toBe(false)
+    expect(acc.deactivated?.code).toBe('ONE_AUTH_LEGACY_SESSION')
+    expect(acc.grants).toEqual([])
+    // the grant is still enabled on the Safe: kept for the owner's next stop to revoke (Start waits for it)
+    expect(acc.superseded).toEqual([legacyPid])
+    expect(r.runners.has('k')).toBe(false)
+    // and again: still refused, never `active`
+    await expect(w.op.startOneAuth(c2)).rejects.toMatchObject({ code: 'ONE_AUTH_LEGACY_SESSION' })
+
+    // 2. boot: an active legacy account (state written by an operator before this fix) gets no engine loop
+    const w2 = world(0n, { ...scoped, registry: base, remotePeers: { 143: peer } })
+    const acc2 = legacy(onV4(w2, { ctx: c2 }))
+    w2.op.resume()
+    expect((priv(w2.op) as unknown as { runners: Map<string, unknown> }).runners.has('k')).toBe(false)
+    expect([acc2.active, acc2.deactivated?.code, acc2.superseded]).toEqual([false, 'ONE_AUTH_LEGACY_SESSION', [legacyPid]])
+
+    // 3. the minute tick: an active legacy home gets no remote work (no peer key, no provisioning) and is retired
+    const w3 = world(0n, { ...scoped, registry: base, remotePeers: { 143: peer } })
+    const acc3 = legacy(onV4(w3, { ctx: c2 }))
+    await priv(w3.op).tickOneAuth()
+    expect(asked).toBe(0)
+    expect([acc3.active, acc3.deactivated?.code]).toEqual([false, 'ONE_AUTH_LEGACY_SESSION'])
+
+    // the same account on a pinned grant (remote: null or a binding) is not touched
+    for (const remote of [null, { domain: 15, sessionKey: REMOTE }]) {
+      const w4 = world(0n, { ...scoped, registry: base })
+      const acc4 = onV4(w4)
+      acc4.grants = [{ ...acc4.grants[0]!, remote }]
+      expect((priv(w4.op) as unknown as { retireUnpinnedV4Home(a: AccountState): boolean }).retireUnpinnedV4Home(acc4)).toBe(false)
+      expect([acc4.active, acc4.deactivated, acc4.grants.length]).toEqual([true, undefined, 1])
+    }
   })
 
   test('a first key request whose remote cannot be resolved gives no key; the retry gives the key with its remote', async () => {

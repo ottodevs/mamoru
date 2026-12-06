@@ -5302,7 +5302,7 @@ export class Operator {
     const { nonce: safeNonce } = await readSafeNonce(this.client, live.safe)
     const input: MigrateV4Input = { remote, chainId: this.cfg.chainId, safe: live.safe, safeNonce: safeNonce.toString(), step: 0, capUsdc: v4Cap.toString(), sessionKey, generation: '1', admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [], home: '0x0000000000000000000000000000000000000000', homeDomain: 0 }
     const tx = buildMigrateV4(input, this.cfg.registry)
-    const stored: StoredGrant = { name: 'one-auth-v4', grant: v4StoredGrant({ account: live.safe, chainId: this.cfg.chainId, sessionKey, permissionId: tx.permissionId, salt: v4HomeSessionSalt(1n), deployment: d, registry: this.cfg.registry }), permissionId: tx.permissionId }
+    const stored: StoredGrant = { name: 'one-auth-v4', grant: v4StoredGrant({ account: live.safe, chainId: this.cfg.chainId, sessionKey, permissionId: tx.permissionId, salt: v4HomeSessionSalt(1n), deployment: d, registry: this.cfg.registry }), permissionId: tx.permissionId, remote }
     const remoteChain = this.v4PolicyOf(acc).remoteBuckets?.length ? 'Monad' : undefined
     const summary = [
       `${r.deployed ? 'Use' : 'Create'} your Safe ${live.safe} on ${this.chainName()}`,
@@ -8536,6 +8536,10 @@ export class Operator {
     const d = this.cfg.oneAuth
     if (!d || !ctx.oneAuth) this.refuseMigrate('ONE_AUTH_NOT_OFFERED', 'this account is not an account on one approval')
     const { acc, live } = this.account(ctx, { readOnly: true })
+    // Review of #356 (P1): an account already running a session that predates the pinned remote is retired here too,
+    // never answered `active`: the refusal comes before that return.
+    const legacy = () => new HttpError(409, 'ONE_AUTH_LEGACY_SESSION', "this Safe's approval lets its session key register any Safe on another chain: Mamoru does not run it, and your funds stay in your Safe")
+    if (this.retireUnpinnedV4Home(acc)) throw legacy()
     if (acc.active) return { state: 'active' }
     if (!this.inScope(acc, 'one_auth_v4')) this.refuseMigrate('ONE_AUTH_NOT_OFFERED', 'accounts on one approval are not offered for this account')
     const priv = this.store.state.oneAuthKeys?.[ctx.accountKey]
@@ -8543,7 +8547,7 @@ export class Operator {
     // #356: and the remote its session may register is the one this operator fixed with that key. A Safe whose session
     // predates that (no remote: any key the session gives could be registered) is never run; its owner keeps it.
     const named = oneAuthRemoteOf(ctx.oneAuth)
-    if (named === undefined) throw new HttpError(409, 'ONE_AUTH_LEGACY_SESSION', "this Safe's approval lets its session key register any Safe on another chain: Mamoru does not run it, and your funds stay in your Safe")
+    if (named === undefined) throw legacy()
     const remotes = this.store.state.oneAuthRemotes ?? {}
     const given = remotes[ctx.accountKey]
     if (!(ctx.accountKey in remotes) || (given?.domain ?? null) !== (named?.domain ?? null) || (given?.sessionKey ?? '').toLowerCase() !== (named?.sessionKey ?? '').toLowerCase()) {
@@ -8563,7 +8567,7 @@ export class Operator {
       console.log(`[v4] deploy ${live.safe} tx ${hash} ${receipt.status}`)
       if (receipt.status !== 'success') throw new HttpError(502, 'DEPLOY_FAILED', 'the Safe could not be created just now: it is retried')
     }
-    const session = v4HomeSession({ sessionKey: ctx.oneAuth.sessionKey as Address, deployment: d, capUsd: cap, generation: 1n, admit: [], remote: oneAuthRemoteOf(ctx.oneAuth), registry: this.cfg.registry })
+    const session = v4HomeSession({ sessionKey: ctx.oneAuth.sessionKey as Address, deployment: d, capUsd: cap, generation: 1n, admit: [], remote: named, registry: this.cfg.registry })
     const pid = permissionIdOf(session)
     const block = await this.client.getBlockNumber()
     const [on, cfg] = await Promise.all([
@@ -8581,7 +8585,7 @@ export class Operator {
       if (receipt.status !== 'success') throw new HttpError(502, 'GAS_TOPUP_FAILED', 'the Safe could not be funded for gas just now: it is retried')
     }
     const real = this.persist(acc)
-    const stored: StoredGrant = { name: 'one-auth-v4', grant: v4StoredGrant({ account: live.safe, chainId: this.cfg.chainId, sessionKey: ctx.oneAuth.sessionKey as Address, permissionId: pid, salt: session.salt, deployment: d, registry: this.cfg.registry, policyId: this.v4PolicyOf({ policyId: ONE_AUTH_V4 }).policyId }), permissionId: pid }
+    const stored: StoredGrant = { name: 'one-auth-v4', grant: v4StoredGrant({ account: live.safe, chainId: this.cfg.chainId, sessionKey: ctx.oneAuth.sessionKey as Address, permissionId: pid, salt: session.salt, deployment: d, registry: this.cfg.registry, policyId: this.v4PolicyOf({ policyId: ONE_AUTH_V4 }).policyId }), permissionId: pid, remote: named }
     Object.assign(real, { trusted: true, active: true, deactivated: undefined, sessionKey: priv, grants: [stored], policyId: stored.grant.policyId, signedCapUsdc: this.capFor(acc).toString(), managedTokenIds: [], admittedTokenIds: real.admittedTokenIds ?? [], depositsAfter: this.store.state.oneAuthKeyBlocks?.[ctx.accountKey] ?? block.toString(), historyFromBlock: block.toString(), epoch: real.epoch + 1, gen: (real.gen ?? 0) + 1, oneAuth: { ...real.oneAuth, capUsd: cap.toString(), generation: '1' } })
     this.store.save()
     this.startLoop(real)
@@ -8764,6 +8768,28 @@ export class Operator {
     }
   }
 
+  /**
+   * Review of #356 (P1): an account whose V4 home grant carries no pinned remote (StoredGrant.remote absent: built
+   * before #356, a fallback-only session whose key may call V4.registerRemote with any remote session key) is never
+   * run: its loop stops, it goes inactive (ONE_AUTH_LEGACY_SESSION) and the grant, still enabled on the Safe, moves to
+   * `superseded`, so the owner's next stop revokes it and a new Start waits for that stop (STOP_FIRST). Funds stay in
+   * the owner's Safe. True when the account holds such a grant (then retired, if it was active). A shadow only refuses to run it.
+   */
+  private retireUnpinnedV4Home(acc: AccountState): boolean {
+    const unpinned = acc.grants.filter((g) => g.name === 'one-auth-v4' && g.grant.salt.toLowerCase() !== V4_REMOTE_SESSION_SALT.toLowerCase() && g.remote === undefined)
+    if (!unpinned.length) return false
+    this.stopLoop(acc.accountKey)
+    if (this.cfg.shadow || !acc.active) return true
+    logErr('[alert]', `[v4] ${acc.accountKey} ${acc.ctx.address}: its V4 home session predates the pinned remote (#356): not run; the owner's next stop revokes ${unpinned.map((g) => g.permissionId).join(', ')}`)
+    acc.deactivated = { code: 'ONE_AUTH_LEGACY_SESSION', block: acc.grantsFromBlock ?? acc.historyFromBlock, at: now() }
+    acc.active = false
+    acc.superseded = unrevoked(acc, [])
+    acc.grants = []
+    acc.managedTokenIds = []
+    this.store.save()
+    return true
+  }
+
   private async planMigration(ctx: AccountContext): Promise<OwnerTxToSign> {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
@@ -8784,7 +8810,7 @@ export class Operator {
     // The one builder the Worker rebuilds with (packages/account/one-auth buildMigrateV4): explicit inputs only.
     const input: MigrateV4Input = { remote, chainId: this.cfg.chainId, safe: live.safe, safeNonce: safeNonce.toString(), step: 0, capUsdc: cap.toString(), sessionKey: privateKeyToAccount(acc.sessionKey).address, generation: '1', admit: admit.map(String), oldPermissionIds: inv.revoke, removeIds: inv.remove, noncesBefore: nonces.map(String), home: '0x0000000000000000000000000000000000000000', homeDomain: 0 }
     const tx = buildMigrateV4(input, this.cfg.registry)
-    const stored: StoredGrant = { name: 'one-auth-v4', grant: v4StoredGrant({ account: live.safe, chainId: this.cfg.chainId, sessionKey: privateKeyToAccount(acc.sessionKey).address, permissionId: tx.permissionId, salt: v4HomeSessionSalt(1n), deployment: d, registry: this.cfg.registry }), permissionId: tx.permissionId, ...(admit.length ? { admit: admit.map(String) } : {}) }
+    const stored: StoredGrant = { name: 'one-auth-v4', grant: v4StoredGrant({ account: live.safe, chainId: this.cfg.chainId, sessionKey: privateKeyToAccount(acc.sessionKey).address, permissionId: tx.permissionId, salt: v4HomeSessionSalt(1n), deployment: d, registry: this.cfg.registry }), permissionId: tx.permissionId, remote, ...(admit.length ? { admit: admit.map(String) } : {}) }
     const summary = baseStepLines({ remove: inv.remove.length, revoke: inv.revoke.length, capUsd: cap, admitted: admit.length, ...(this.v4PolicyOf(acc).remoteBuckets?.length ? { remoteChain: 'Monad' } : {}) })
     return this.hold(acc, live, 'migrate-v4', tx.calls, summary, { step: 0, grants: [stored], revokes: inv.revoke, removes: inv.remove, capUsdc: this.signedCapOf(acc).toString(), v4CapUsd: cap.toString(), built: { input, safeTxHash: tx.safeTxHash } })
   }
@@ -9307,6 +9333,8 @@ export class Operator {
     const at = Date.now()
     for (const acc of Object.values(this.store.state.accounts)) {
       if (!acc.active || !this.onV4(acc) || acc.policyId === ONE_AUTH_V4_REMOTE) continue
+      // Review of #356 (P1): a home on a session that predates the pinned remote gets no remote work; it is retired.
+      if (await this.lock(acc.accountKey).run(async () => this.retireUnpinnedV4Home(acc))) continue
       if (!this.oneAuthDue(acc, at)) continue
       this.oneAuthAt.set(acc.accountKey, at)
       const job = await this.lock(acc.accountKey)
@@ -10430,6 +10458,9 @@ export class Operator {
     const refusal = this.writeRefusal()
     if (refusal) throw new ReasonError('CHAIN_UNSUPPORTED', `${acc.accountKey} engine not started: ${refusal}`)
     this.stopLoop(acc.accountKey)
+    // Review of #356 (P1): every engine start (boot, activation, migration, armed approval) passes here: a V4 home grant
+    // that predates the pinned remote is never run.
+    if (this.retireUnpinnedV4Home(acc)) return
     if (!acc.sessionKey) throw new Error(`${acc.accountKey} has no session key`)
     // otto/mamoru#358: the last held-history read error logged per position (an unchanged one waits HELD_HISTORY_ERROR_LOG_MS).
     const heldErrors = new Map<string, { msg: string; at: number }>()

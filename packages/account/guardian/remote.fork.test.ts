@@ -256,7 +256,7 @@ describe.skipIf(!RUN)('a V4 home created with the guardian, Base fork (#508)', (
     '6. the guardian is in the V4 home setup; V4 reads the same owners hash, and its Monad remote is the presigned one',
     async () => {
       const webauthn = webAuthnSigner(passkey.x, passkey.y, reg)
-      const session = v4HomeSession({ sessionKey: SESSION_KEY, deployment: D, capUsd: CAP_USD, generation: 1n, admit: [], registry: reg })
+      const session = v4HomeSession({ sessionKey: SESSION_KEY, deployment: D, capUsd: CAP_USD, generation: 1n, admit: [], remote: null, registry: reg })
       const created = v4CreateSetup([SIGNER], 0x508bn, webauthn, session, reg, file.address)
       expect(created.address).not.toBe(v4CreateSetup([SIGNER], 0x508bn, webauthn, session, reg).address)
       expect(counterfactualAddress(created.setup, reg)).toBe(created.address)

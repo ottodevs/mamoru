@@ -70,7 +70,7 @@ function setup() {
   const bridgeMonad = { remote: async (_k: string, safe: Address) => (reads.push(safe), { value: sleeve.value + sleeve.inFlight, inFlight: sleeve.inFlight, ready: true }) }
   const w = world(0n, { oneAuth: D, opsFlags: () => ({}), opsScopedFlags: () => ({ one_auth_v4: ['k'] }), remoteRegistry: () => pinned(monadRegistry), remotePeers: { 143: peer }, returnHome: returnHome as unknown as OperatorConfig['returnHome'], bridgeMonad: bridgeMonad as unknown as OperatorConfig['bridgeMonad'] })
   const g = v4StoredGrant({ account: ctx.address, chainId: 8453, sessionKey: SK, permissionId: `0x${'ee'.repeat(32)}`, salt: `0x${'00'.repeat(32)}`, deployment: D, registry: baseRegistry })
-  const acc = { accountKey: 'k', ctx, active: true, trusted: true, policyId: ONE_AUTH_V4, sessionKey: KEY, grants: [{ name: 'one-auth-v4', grant: g, permissionId: `0x${'ee'.repeat(32)}` }], ops: [{ opId: 'own-1-migrate-v4', kind: 'migrate-v4', state: 'confirmed', updatedAt: '', migrateStep: 0 }], revoked: [], managedTokenIds: [], depositsAfter: '1', historyFromBlock: '1', epoch: 1, seq: 1 } as unknown as AccountState
+  const acc = { accountKey: 'k', ctx, active: true, trusted: true, policyId: ONE_AUTH_V4, sessionKey: KEY, grants: [{ name: 'one-auth-v4', grant: g, permissionId: `0x${'ee'.repeat(32)}`, remote: null }], ops: [{ opId: 'own-1-migrate-v4', kind: 'migrate-v4', state: 'confirmed', updatedAt: '', migrateStep: 0 }], revoked: [], managedTokenIds: [], depositsAfter: '1', historyFromBlock: '1', epoch: 1, seq: 1 } as unknown as AccountState
   w.state.accounts.k = acc
   const op = priv(w.op)
   const old = op.v4RemoteTarget(acc, SK, CAP)!
