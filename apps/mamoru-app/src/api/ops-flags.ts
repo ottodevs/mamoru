@@ -140,7 +140,7 @@ export async function accountFlagsFor<F extends OpsFlagName>(db: Db, flags: read
   return Object.fromEntries(flags.map((f) => [f, scopedOn(state, f, account)])) as Partial<Record<F, boolean>>
 }
 
-function scopedOn(state: OpsFlagState, flag: OpsFlagName, account: { accountKey: string; address?: string | null }): boolean {
+export function scopedOn(state: OpsFlagState, flag: OpsFlagName, account: { accountKey: string; address?: string | null }): boolean {
   if (state.flags[flag]) return true
   const scope = state.scopedFlags[flag]
   if (!scope) return false
