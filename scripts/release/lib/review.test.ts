@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { readSettledPr } from './review.ts'
+import { PUBLIC_FORBIDDEN, readSettledPr, reviewComment, verdictComment } from './review.ts'
 
 type Pr = { headRefOid: string; title: string }
 
@@ -81,5 +81,21 @@ describe('readSettledPr (otto/mamoru#509)', () => {
     const gh = fakeGh(['old0000', 'new1111'], ['new1111', 'new1111'])
     await readSettledPr({ ...gh.io, log: (l) => lines.push(l) }, { tries: 2, waitMs: 5_000 })
     expect(lines).toEqual(['head moved old0000 -> new1111 while reading the PR: waiting 5s for GitHub to settle (1/2)'])
+  })
+})
+
+describe('public verdict text', () => {
+  const sha = 'a'.repeat(40)
+  it('review:pr and verdict comments name no model, vendor or tool', () => {
+    for (const v of ['APTO', 'NO-GO'] as const) {
+      expect(reviewComment(v, sha, 'Findings: none.\n\nVERDICT: APTO').split('\n\n')[0]).not.toMatch(PUBLIC_FORBIDDEN)
+      expect(verdictComment(v, 'peer gate', sha, '2', 'one line')).not.toMatch(PUBLIC_FORBIDDEN)
+    }
+  })
+  it('verdict refuses a model, vendor or tool name in --via or --note', () => {
+    for (const bad of ['Codex gpt-6-sol', 'Claude Opus', 'gemini neon', 'peer gate: opus + argon', 'cursor']) {
+      expect(() => verdictComment('APTO', bad, sha)).toThrow()
+      expect(() => verdictComment('APTO', 'peer gate', sha, undefined, bad)).toThrow()
+    }
   })
 })

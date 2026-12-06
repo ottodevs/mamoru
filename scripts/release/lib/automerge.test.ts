@@ -3,7 +3,7 @@ import { blockers, coordinatorReasons, deployNotesNone, diffPaths, latestVerdict
 
 const H = 'abcdef0123456789abcdef0123456789abcdef01'
 const verdict = (v: 'APTO' | 'NO-GO', sha: string) =>
-  `**Independent review: ${v}** (Codex \`gpt-6-sol\`, at \`${sha}\`, via \`bun run review:pr\`). Advisory: the coordinator reads the findings and decides the merge.\n\nVERDICT: ${v}`
+  `**Independent review: ${v}** (merge gate, at \`${sha}\`). Advisory: the coordinator reads the findings and decides the merge.\n\nVERDICT: ${v}`
 const body = (notes: string) => `Ticket: x\n\n## What\n\nx\n\n## Risk\n\nlow\n\n## Deploy notes\n\n<!-- D1 migration ... -->\n${notes}\n`
 const pr = (over: Partial<Pr> = {}): Pr => ({
   number: 1,

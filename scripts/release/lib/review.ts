@@ -94,3 +94,20 @@ export async function readSettledPr<P extends { headRefOid: string }>(
   }
   return { error: `no stable head after ${tries} reads (${seen.join('; ')}): run it again once the pushes stop` }
 }
+
+/** Words that must never reach a public pull request: a reviewer's model, vendor, agent or tool. */
+export const PUBLIC_FORBIDDEN = /\b(codex|claude|gpt[-\w.]*|gemini|opus|sonnet|haiku|fable|anthropic|openai|google|astra|sol|argon|neon|cursor|grok|copilot|llm|ai)\b/i
+
+/** The comment review:pr posts on a public pull request. Names no model: the model stays in local logs. */
+export function reviewComment(verdict: 'APTO' | 'NO-GO', sha: string, message: string): string {
+  return `**Independent review: ${verdict}** (merge gate, at \`${sha}\`). Advisory: the coordinator reads the findings and decides the merge.\n\n${message.slice(0, 60_000)}`
+}
+
+/** The comment `bun run verdict` posts. `via` is a neutral label (merge gate, peer gate), never a model name. */
+export function verdictComment(verdict: 'APTO' | 'NO-GO', via: string, sha: string, round?: string, note?: string): string {
+  for (const [what, text] of [['--via', via], ['--note', note ?? '']] as const) {
+    const hit = PUBLIC_FORBIDDEN.exec(text)
+    if (hit) throw new Error(`${what} is public text and must not name a model, vendor or tool (${hit[0]}): use "merge gate" or "peer gate"`)
+  }
+  return `**Independent review: ${verdict}** (${via}) at \`${sha}\`${round ? `, round ${round}` : ''}.${note ? `\n\n${note}` : ''}`
+}
