@@ -106,6 +106,16 @@ describe('invisible characters and extra names', () => {
     expect(redactNames('año revisión ガ パ 1️⃣ and Claúde')).toBe('año revisión ガ パ 1️⃣ and reviewer')
     expect(redactNames('a\u2028b\u2029 Cla\u200Bude c')).toBe('a\u2028b\u2029 reviewer c')
   })
+  it('line and paragraph separators are spaces, so words never merge', () => {
+    expect(namesModel('x\u2028AI')).toBe(true)
+    expect(namesModel('x\u2029ai\u2028')).toBe(true)
+    expect(namesModel('m\u2028ai\u2029n')).toBe(true)
+    expect(namesModel('m\u2028ain')).toBe(false)
+  })
+  it('google is caught inside identifiers, never in URLs or hostnames', () => {
+    for (const bad of ['google_x', 'googleGemini', "Google's", 'ask google']) expect(namesModel(bad)).toBe(true)
+    for (const ok of ['https://google.com/x', 'www.google.com', 'https://storage.googleapis.com/b', 'lh3.googleusercontent.com', 'https://accounts.google.com']) expect(redactNames(ok)).toBe(ok)
+  })
   it('dotless i is read as i for detection', () => {
     expect(namesModel('Gemını')).toBe(true)
     expect(namesModel('Cla\u0131\u0131')).toBe(false)
