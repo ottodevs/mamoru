@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# OnFailure of mamoru-standby-push / -fence (otto/mamoru#237): say so in ops-mamoru as mamorusan, since a push that
-# keeps failing leaves the VPS with an old state and nothing else would notice. A fixed message (no log text), and
-# the token goes to curl through a descriptor, never on its command line. At most one post per unit per 6 h
-# (otto/mamoru#525): a timestamp file under ~/.local/state/mamoru-standby/ says when the last one went out.
+# OnFailure of mamoru-standby-push / -fence (otto/mamoru#237): say so in ops-mamoru as mamorusan, since a push or a
+# fence watch that keeps failing goes unnoticed otherwise. The token goes to curl through a descriptor, never on its
+# command line; no log text is posted.
+#
+# Repeats (otto/mamoru#525): the same failure of the same unit is posted at most once per 6 h. "Same" = the same
+# signature of its last journal lines (digits blanked). A different failure always posts, and a run of the unit that
+# succeeds removes the stamp (ExecStartPost in its .service), so a failure after a fix always posts too.
 set -euo pipefail
 export PATH="$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin:$PATH"
 unit="${1:?unit}"
@@ -12,18 +15,32 @@ mkdir -p "$state"
 stamp="$state/alert-$unit.last"
 window=$((6 * 3600))
 now="$(date +%s)"
-last="$(cat "$stamp" 2>/dev/null || echo 0)"
-[[ $last =~ ^[0-9]+$ ]] || last=0
-(( now - last >= window )) || exit 0
+# Signature of this failure: the unit's last non-empty journal lines, digits blanked (times, pids, sizes).
+sig="$( { journalctl --user -u "$unit" -n 5 -o cat --no-pager 2>/dev/null || true; } | grep -v '^[[:space:]]*$' | tr -d '0-9' | sha256sum | cut -c1-16)"
+read -r last last_sig <"$stamp" 2>/dev/null || { last=0; last_sig=""; }
+[[ ${last:-} =~ ^[0-9]+$ ]] || last=0
+if [[ ${last_sig:-} == "$sig" ]] && (( now - last < window )); then
+  echo "mamoru-standby-alert: $unit failed again with the same failure; posted $(( (now - last) / 60 )) min ago" >&2
+  exit 0
+fi
 f="$HOME/.config/mamoru-app/mattermost.env"
 url="$(sed -n 's/^MATTERMOST_URL=//p' "$f")"
 chan="$(cat "$HOME/.config/mamoru-standby/alert-channel")"
-msg="$(printf '%s\n' \
-  "#### 🔴 Standby sin actualizar · $unit" \
-  "El standby del VPS conserva un estado antiguo mientras \`$unit\` falle en $(hostname)." \
-  "**Qué necesito de ti:** Ot, en lady: \`journalctl --user -u $unit -n 20\`")"
+host="$(hostname)"
+case "$unit" in
+  mamoru-standby-push)
+    msg="$(printf '%s\n' \
+      "#### 🔴 Standby sin actualizar · $unit" \
+      "El VPS de standby se queda con un estado antiguo de los operadores mientras el envío falle en $host." \
+      "**Qué necesito de ti:** @otto, en lady: \`journalctl --user -u $unit -n 20\`")" ;;
+  mamoru-standby-fence)
+    msg="$(printf '%s\n' \
+      "#### 🔴 Vigilancia del fence fallando · $unit" \
+      "$host no puede comprobar el fence del VPS: si el VPS toma el control, los operadores de lady podrían no pararse, y uno que no arrancó por VPS inalcanzable no vuelve solo." \
+      "**Qué necesito de ti:** @otto, en lady: \`journalctl --user -u $unit -n 20\`")" ;;
+esac
 jq -n --arg c "$chan" --arg m "$msg" '{channel_id: $c, message: $m}' \
   | curl -fsS --max-time 10 -X POST -H @<(printf 'Authorization: Bearer %s\n' "$(sed -n 's/^MATTERMOST_BOT_TOKEN=//p' "$f")") \
       -H 'content-type: application/json' "$url/api/v4/posts" -d @- >/dev/null
 # Only a post that went out starts the window: a failed one is tried again on the next failure.
-printf '%s\n' "$now" >"$stamp"
+printf '%s %s\n' "$now" "$sig" >"$stamp"
