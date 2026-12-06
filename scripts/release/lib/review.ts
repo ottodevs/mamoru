@@ -97,12 +97,17 @@ export async function readSettledPr<P extends { headRefOid: string }>(
 
 /** Names that must never reach a public pull request: a reviewer's model, vendor, agent or tool. Matched on
  * normalised text, with no trailing boundary (so `opus4.5`, `ChatGPT`, `claude_code` are caught). */
-const NAMES = String.raw`codex|claude|gpt|gemini|opus|sonnet|haiku|fable|anthropic|openai|chatgpt|llama|mistral|deepseek|qwen|kimi|windsurf|aider|devin|copilot|cursor|grok|\bo[134](?:-mini)?|\b(?:sol|astra|argon|neon)\b`
+const NAMES = String.raw`codex|claude|gpt|gemini|opus|sonnet|haiku|fable|anthropic|openai|chatgpt|llama|mistral|deepseek|qwen|kimi|windsurf|aider|devin|copilot|cursor|grok|google|\bo[134](?:-mini)?|\b(?:sol|astra|argon|neon|llm|ai)\b`
 export const PUBLIC_FORBIDDEN = new RegExp(NAMES, 'i')
 
-/** NFKC-normalised, with zero-width and other format characters removed, so a name cannot hide inside one. */
+/** Every character that shows nothing: default-ignorable (soft hyphen, variation selectors, fillers, joiners), format,
+ * combining marks, line/paragraph separators and control characters other than tab, CR and LF. */
+const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Mn}\p{Me}\p{Zl}\p{Zp}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/gu
+
+/** NFKC-normalised, invisible characters removed, every space-like separator turned into a plain space, so a name
+ * cannot hide inside one. */
 export function normalizePublic(text: string): string {
-  return text.normalize('NFKC').replace(/\p{Cf}/gu, '')
+  return text.normalize('NFKD').replace(INVISIBLE, '').normalize('NFKC').replace(/\p{Zs}/gu, ' ')
 }
 
 /** True when the text names a model, vendor, agent or tool. */
