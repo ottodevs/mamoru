@@ -15,7 +15,7 @@ import { reconciledOwnerSet } from './owner-set.ts'
 import { readStopChain } from './stop-reads.ts'
 import { readMonadSellChain, readReturnHomeChain, sessionSetMismatch } from './return-home-reads.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
-import { accountFlagsFor } from '../ops-flags.ts'
+import { accountFlagsFor, readOpsFlagState, scopedOn } from '../ops-flags.ts'
 import { defaultRemoteRegistry, remoteOf, upsertRemoteSleeve, verifyRemote, type RemoteRegistry } from '../remote.ts'
 import { chainFundingResponse, fundingRpcUrls, type ChainFunding } from './chain-funding.ts'
 
@@ -144,8 +144,11 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
    * - the Safe is the row's own Safe on the row's chain; through a Base account, step 1 is its own Safe on the other
    *   chain (re-derived from its keys) with this account as home; the Ethereum sibling's Safe and home are both this Base
    *   account's own address.
-   * Anything else: 502 BUILD_MISMATCH, nothing signed. A prepare of these routes without the builder's input passes as
-   * before (an old activation; the operator's own check refuses a migration without it).
+   * Anything else: 502 BUILD_MISMATCH, nothing signed. A migration or a sibling without the builder's input is refused.
+   * An activation without it (the old v1-v6 Start) is refused too for an account the Worker's own flags put in the
+   * one-authorization scope (otto/mamoru#356, review r3 P1): there a Start is a V4 session, whose pinned remote only
+   * the rebuild checks, so a Base operator leaving `input` out could otherwise skip that check. Flags unreadable:
+   * refused (never decided blind). Outside the scope an activation without input passes as before.
    */
   /**
    * otto/mamoru#356 (review P1-2): the remote session key the Monad operator gave for this Base account (`POST
@@ -186,8 +189,18 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     }
     const input = sibling ? body.built?.input : body.input
     // Review r1 of #239: a migration and the sibling are always the builder's (an activation without input is the old
-    // v1-v6 Start, which #333 retires).
-    if (!input) return sibling || migrate ? refusedBuild(c, row, 'no input') : null
+    // v1-v6 Start, which #333 retires). #356 review r3: in the one-authorization scope an activation is too.
+    if (!input) {
+      if (sibling || migrate) return refusedBuild(c, row, 'no input')
+      let v4: boolean
+      try {
+        v4 = scopedOn(await readOpsFlagState(c.env.DB), 'one_auth_v4', { accountKey: row.account_key, address: row.address })
+      } catch (e) {
+        console.error('ops flags read failed', e instanceof Error ? e.message : String(e))
+        return refusedBuild(c, row, 'no input, scope unreadable')
+      }
+      return v4 ? refusedBuild(c, row, 'no input in the one-authorization scope') : null
+    }
     const me = row.address.toLowerCase()
     // Through a Base account, step 1 runs on its own Safe on the other chain: the remote row the Worker stored for it
     // (review r1 of #239: its spec lives on that row), re-derived from the keys.

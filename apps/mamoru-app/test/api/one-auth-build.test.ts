@@ -33,7 +33,7 @@ const SPEC: RemoteSpec = { chainId: 143, policyId: liveWmonUsdcMonadV6.policyId,
 // #356 review P1-2: the remote session key the Monad operator gives for the account (`POST remote-key` there).
 const MONAD_PIN = '0x000000000000000000000000000000000000f00d'
 
-async function world(prepare: (b: AccountRow) => unknown, opts: { sleeve?: boolean; pin?: string | null } = {}) {
+async function world(prepare: (b: AccountRow) => unknown, opts: { sleeve?: boolean; pin?: string | null; scope?: 'mine' | 'other' } = {}) {
   let base!: AccountRow
   const seen: string[] = []
   const operatorFetch = async (url: string, init: RequestInit) => {
@@ -54,6 +54,10 @@ async function world(prepare: (b: AccountRow) => unknown, opts: { sleeve?: boole
   const cookie = sessionCookie(res)
   const { accountKey } = (await res.json()) as { accountKey: string }
   base = h.db.raw.query('SELECT * FROM accounts WHERE account_key = ?').get(accountKey) as AccountRow
+  if (opts.scope)
+    h.db.raw
+      .query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('one_auth_v4', 1, 'ot', 'test', '2026-12-06T00:00:00Z', ?)`)
+      .run(JSON.stringify([opts.scope === 'mine' ? accountKey : 'acct_someone_else']))
   if (opts.sleeve) await upsertRemoteSleeve(h.db, base, { chainId: 143, address: remoteSafe(remoteInput(accountContext(base), SPEC, withPinnedV3())).address as `0x${string}`, spec: SPEC }, new Date())
   const sleeveAddress = () => (h.db.raw.query('SELECT address FROM accounts WHERE chain_id = 143').get() as { address: `0x${string}` } | null)?.address
   const call = (path: string, init: RequestInit = {}) => {
@@ -155,9 +159,28 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
     expect(res.status).toBe(502)
   })
 
-  test('activate/prepare without input (an old activation) passes as before', async () => {
+  test('activate/prepare without input (an old activation) passes as before, outside the one-authorization scope', async () => {
+    const old = () => ({ safe: '0x1', chainId: 8453, safeTxHash: '0x2', summary: [], expiresAt: 'x', prepareId: 'p1' })
+    expect((await (await world(old)).call('/activate/prepare', { method: 'POST', body: '{}' })).status).toBe(200)
+    expect((await (await world(old, { scope: 'other' })).call('/activate/prepare', { method: 'POST', body: '{}' })).status).toBe(200)
+  })
+
+  // #356 review r3 (P1): in the scope a Start is a V4 session; leaving `input` out would skip the rebuild and the pin check.
+  test('activate/prepare without input for an account in the one-authorization scope is refused, nothing to sign', async () => {
+    const t = await world(() => ({ safe: '0x1', chainId: 8453, safeTxHash: '0x2', summary: [], expiresAt: 'x', prepareId: 'p1' }), { scope: 'mine' })
+    const res = await t.call('/activate/prepare', { method: 'POST', body: '{}' })
+    expect(res.status).toBe(502)
+    expect(((await res.json()) as { code: string }).code).toBe('BUILD_MISMATCH')
+    expect(t.seen.some((x) => x.endsWith('/remote-key'))).toBe(false)
+    // with its input it passes, the pin checked against the Monad operator
+    const ok = await world((b) => offer(home(b)), { scope: 'mine' })
+    expect((await ok.call('/activate/prepare', { method: 'POST', body: '{}' })).status).toBe(200)
+    expect(ok.seen.some((x) => x.startsWith('POST monad.test/') && x.endsWith('/remote-key'))).toBe(true)
+  })
+
+  test('migrate-v4/prepare without input is refused (as before), whatever the scope', async () => {
     const t = await world(() => ({ safe: '0x1', chainId: 8453, safeTxHash: '0x2', summary: [], expiresAt: 'x', prepareId: 'p1' }))
-    expect((await t.call('/activate/prepare', { method: 'POST', body: '{}' })).status).toBe(200)
+    expect((await t.call('/migrate-v4/prepare', { method: 'POST', body: '{}' })).status).toBe(502)
   })
 
   test('ethereum-sibling: forwarded (prepare, submit, status); its Safe and home must be this account on Ethereum', async () => {
