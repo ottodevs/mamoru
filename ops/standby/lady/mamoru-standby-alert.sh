@@ -4,7 +4,7 @@
 # command line; no log text is posted.
 #
 # Repeats (otto/mamoru#525): the same failure of the same unit is posted at most once per 6 h. "Same" = the same
-# signature of its last journal lines (digits blanked). A different failure always posts, and a run of the unit that
+# signature of the last lines its own process wrote (digits blanked); no such lines = never the same. A different failure always posts, and a run of the unit that
 # succeeds removes the stamp (ExecStartPost in its .service), so a failure after a fix always posts too.
 set -euo pipefail
 export PATH="$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin:$PATH"
@@ -15,8 +15,15 @@ mkdir -p "$state"
 stamp="$state/alert-$unit.last"
 window=$((6 * 3600))
 now="$(date +%s)"
-# Signature of this failure: the unit's last non-empty journal lines, digits blanked (times, pids, sizes).
-sig="$( { journalctl --user -u "$unit" -n 5 -o cat --no-pager 2>/dev/null || true; } | grep -v '^[[:space:]]*$' | tr -d '0-9' | sha256sum | cut -c1-16)"
+# Signature of this failure: the last lines the unit's own process wrote (not the manager's "Failed with result…",
+# which is the same for every failure), digits blanked (times, pids, sizes). This script must fail open: no step of the
+# signature may abort it, and without any line of the unit's own there is nothing to compare, so it always posts.
+own="$( { journalctl --user _SYSTEMD_USER_UNIT="$unit.service" -n 5 -o cat --no-pager 2>/dev/null || true; } | { grep -v -e '^[[:space:]]*$' -e '^-- No entries --$' || true; } )"
+if [[ -n $own ]]; then
+  sig="$(printf '%s\n' "$own" | tr -d '0-9' | sha256sum | cut -c1-16)"
+else
+  sig="nolog-$now"
+fi
 read -r last last_sig <"$stamp" 2>/dev/null || { last=0; last_sig=""; }
 [[ ${last:-} =~ ^[0-9]+$ ]] || last=0
 if [[ ${last_sig:-} == "$sig" ]] && (( now - last < window )); then

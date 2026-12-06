@@ -104,10 +104,19 @@ export function notifier(env: Env, fetcher: OperatorFetch): Notify {
       }
       if (edit === 'ok' || edit === 'unknown') {
         postId = editPostId ?? null
-        if (edit === 'ok') delivered = true
-        // The reminder's ping: a reply in the card's thread. It is what notifies, so it alone counts as delivered
-        // when the edit's outcome is unknown.
-        if (nudge && (await post(nudge, editPostId ?? undefined)) !== false) delivered = true
+        if (!nudge) {
+          if (edit === 'ok') delivered = true
+        } else if ((await post(nudge, editPostId ?? undefined)) !== false) {
+          // The reminder's ping, a reply in the card's thread, is what notifies: it alone makes a reminder delivered.
+          delivered = true
+        } else {
+          // The ping failed: when in doubt, post. A new card carries the mention (a duplicate beats a silent outage).
+          const id = await post(`${REMINDER_MENTION}\n${chat}`)
+          if (id !== false) {
+            delivered = true
+            postId = id
+          }
+        }
       } else {
         // No post to edit, or the edit was refused: a new card, with the mention in it when this is a reminder.
         const id = await post(nudge ? `${REMINDER_MENTION}\n${chat}` : chat)
