@@ -296,13 +296,14 @@ describe('review round 1 of the alert edits (otto/mamoru#525)', () => {
 })
 
 describe('runOperatorLinkWatch (otto/mamoru#207)', () => {
-  function world(opts: { patchStatus?: number; patchThrows?: boolean } = {}) {
+  function world(opts: { patchStatus?: number; patchThrows?: boolean; replyStatus?: number } = {}) {
     const db = memoryD1()
     let baseUp = false
     const posts: { method: string; url: string; body: string }[] = []
     const fetcher: OperatorFetch = async (url, init) => {
       if (url.endsWith('/health')) return !baseUp && url.startsWith('https://base-op') ? new Response('', { status: 530 }) : new Response(JSON.stringify({ ok: true, chainId: url.startsWith('https://base-op') ? 8453 : 143 }))
       posts.push({ method: String(init.method), url, body: String(init.body) })
+      if (init.method === 'POST' && opts.replyStatus && String(init.body).includes('"root_id"')) return new Response('{}', { status: opts.replyStatus })
       if (init.method === 'PUT' && opts.patchThrows) throw new DOMException('timed out', 'TimeoutError')
       if (init.method === 'PUT' && opts.patchStatus) return new Response('{}', { status: opts.patchStatus })
       return new Response('{"id":"p1","ok":true}', { status: 200 })
@@ -389,5 +390,29 @@ describe('runOperatorLinkWatch (otto/mamoru#207)', () => {
     const card = JSON.parse(posts[1]!.body) as { root_id?: string; message: string }
     expect(card.root_id).toBeUndefined()
     expect(card.message).toStartWith('@otto @rowan\n#### 🔴 Operador de Base inalcanzable')
+  })
+
+  test('a reminder whose ping fails is not silent: a new card with the mention goes out', async () => {
+    const { posts, env, fetcher } = world({ replyStatus: 503 })
+    env.TELEGRAM_BOT_TOKEN = undefined as unknown as string
+    await runOperatorLinkWatch(env, fetcher, at(0))
+    await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS))
+    posts.length = 0
+    await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS + REMIND_EVERY_MS))
+    expect(posts.map((p) => p.method)).toEqual(['PUT', 'POST', 'POST'])
+    const card = JSON.parse(posts[2]!.body) as { root_id?: string; message: string }
+    expect(card.root_id).toBeUndefined()
+    expect(card.message).toStartWith('@otto @rowan\n#### 🔴')
+  })
+
+  test('a reminder whose ping and fallback card both fail is not delivered and is retried next tick', async () => {
+    const db = memoryD1()
+    const r = recorder()
+    await watchOne(db, 8453, DOWN, r.notify, at(0))
+    await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS))
+    const failing = recorder(false)
+    await watchOne(db, 8453, DOWN, failing.notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS))
+    await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS + 60_000))
+    expect(r.nudges.filter(Boolean)).toHaveLength(1)
   })
 })
