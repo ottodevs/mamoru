@@ -1,5 +1,9 @@
 import { createContext, useContext } from 'react'
 import { isValidPriceDivergence } from '../lib/price-divergence.ts'
+import type { GuardianStatusJson } from '@mamoru/account/guardian'
+import type { BackupProof } from '@mamoru/account/backup-owner'
+import type { BackupChallenge, BackupDone, BackupToSign } from '../lib/account-security.ts'
+import type { GuardianToSign } from '../lib/guardian.ts'
 import type {
   ApiError,
   ApyView,
@@ -145,6 +149,15 @@ export type ApiClient = {
   ethereumSibling(accountKey: string, sig: OwnerSignature): Promise<EthereumSiblingView>
   /** Works with or without a session. */
   feedback(body: FeedbackRequest): Promise<FeedbackResponse>
+  /** otto/mamoru#493 (account_security): the Base Safe's owners, recovery module and guardians, read from chain (#512). */
+  guardianStatus(accountKey: string): Promise<GuardianStatusJson>
+  /** otto/mamoru#507: a backup owner (own wallet or second passkey) on the Base Safe: challenge, prepare, the passkey's submit. */
+  backupOwnerChallenge(accountKey: string, body: { address: string; kind: 'wallet' | 'passkey' }): Promise<BackupChallenge>
+  backupOwnerPrepare(accountKey: string, body: { nonce: string; proof: BackupProof }): Promise<BackupToSign>
+  backupOwner(accountKey: string, sig: OwnerSignature): Promise<BackupDone>
+  /** otto/mamoru#512: the passkey cancels a recovery that waits. */
+  guardianCancelPrepare(accountKey: string): Promise<GuardianToSign>
+  guardianCancel(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
 }
 
 export class ApiRequestError extends Error {
@@ -251,6 +264,12 @@ export const httpClient: ApiClient = {
   ethereumSiblingStatus: (k) => request<EthereumSiblingView>(acct(k, 'ethereum-sibling')),
   ethereumSiblingPrepare: (k) => post<EthereumSiblingToSign>(acct(k, 'ethereum-sibling/prepare')),
   ethereumSibling: (k, sig) => post<EthereumSiblingView>(acct(k, 'ethereum-sibling'), sig),
+  guardianStatus: (k) => request<GuardianStatusJson>(acct(k, 'guardian')),
+  backupOwnerChallenge: (k, body) => post<BackupChallenge>(acct(k, 'backup-owner/challenge'), body),
+  backupOwnerPrepare: (k, body) => post<BackupToSign>(acct(k, 'backup-owner/prepare'), body),
+  backupOwner: (k, sig) => post<BackupDone>(acct(k, 'backup-owner'), sig),
+  guardianCancelPrepare: (k) => post<GuardianToSign>(acct(k, 'guardian/cancel/prepare')),
+  guardianCancel: (k, sig) => post<{ state: 'done'; status: GuardianStatusJson }>(acct(k, 'guardian/cancel'), sig),
   feedback: (body) => post<FeedbackResponse>('/api/feedback', body),
 }
 

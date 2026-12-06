@@ -22,6 +22,7 @@ export const queryKeys = {
   vsIdle: (accountKey: string) => ['vs-idle', accountKey] as const,
   ops: (accountKey: string) => ['ops', accountKey] as const,
   withdrawAssets: (accountKey: string) => ['withdraw-assets', accountKey] as const,
+  guardianStatus: (accountKey: string) => ['guardian-status', accountKey] as const,
 }
 
 const TERMINAL = new Set(['confirmed', 'failed'])

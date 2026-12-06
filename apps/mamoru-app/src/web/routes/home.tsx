@@ -7,6 +7,8 @@ import { AssetPicker } from '../components/asset-picker.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
 import { WithdrawProgress } from '../components/withdraw-progress.tsx'
+import { openSecurityPanel, SecurityNotice, useAccountSecurity } from '../components/account-security.tsx'
+import { securityNotice } from '@mamoru/account/security'
 import { maxOptions, pickTier, savingsMax, savingsShortMessage, tierCopy, withdrawInFlight, withdrawRequest, withdrawTiersFor } from '../lib/withdraw-tiers.ts'
 import { TokenMark } from '../components/token-mark.tsx'
 import { PositionSheet, venueLine, type PositionInfo } from '../components/position-sheet.tsx'
@@ -1812,6 +1814,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const monadSleeve = (sessionData?.sleeves ?? []).find((x) => x.chainId === 143 && x.accountKey !== accountKey)
   // With the operator's money map Monad is read once, there; the sleeve's own read is for an operator without it.
   const monadFunding = useFunding(monadSleeve?.accountKey, !!monadSleeve && funding.data !== undefined && !funding.data.money, 60_000)
+  // otto/mamoru#493, behind the /ops flag account_security: the account's security level, read only while the flag covers
+  // it (the session's account is the Base one). Off: nothing is read and no note shows.
+  const security = useAccountSecurity(sessionData?.accountSecurity === true ? sessionData.accountKey : undefined, sessionData?.recoverySaved, sessionData?.address)
   const [dialog, setDialog] = useState<null | 'add' | 'withdraw' | 'stop' | 'start'>(null)
   const [renewAsked, setRenewAsked] = useState(false)
   // Amount the withdraw form opens with; a new value remounts the dialog.
@@ -2162,6 +2167,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     </div>
   )
   const frameNotes: ReactNode[] = [
+    // otto/mamoru#493: first in the frame, at level 0 (urgent) and 1; it opens the security panel.
+    ...(securityNotice(security.sec) ? [note('security', <SecurityNotice sec={security.sec} onOpen={openSecurityPanel} />, 'security-note')] : []),
     ...(noReading ? [note('no-reading', noReading)] : []),
     ...(readingNotes ? [note('reading', readingNotes)] : []),
     ...(capNotes ? [note('cap', capNotes)] : []),

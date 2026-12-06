@@ -19,7 +19,8 @@
     "./guardian": "./guardian/index.ts",
     "./guardian/remote": "./guardian/remote.ts",
     "./guardian/recovery": "./guardian/recovery.ts",
-    "./passkey-owner": "./passkey-owner/index.ts"
+    "./passkey-owner": "./passkey-owner/index.ts",
+    "./security": "./security/index.ts"
   },
   "dependencies": {
     "@mamoru/domain": "workspace:*",
