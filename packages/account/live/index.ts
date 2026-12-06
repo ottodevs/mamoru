@@ -1,5 +1,5 @@
 import { concat, decodeAbiParameters, encodeAbiParameters, encodeFunctionData, hashTypedData, hexToBigInt, hexToBytes, numberToHex, pad, size, toHex, type PublicClient } from 'viem'
-import { chainOf, type AccountContext, type Address, type Hex, type OwnerSignature } from '@mamoru/domain'
+import { BASE_CHAIN_ID, chainOf, type AccountContext, type Address, type Hex, type OwnerSignature } from '@mamoru/domain'
 import { baseRegistry, address, erc20Abi, safeAbi, type Registry } from '@mamoru/registry'
 import type { SessionGrant } from '@mamoru/policy'
 import { uniswapV3 } from '@mamoru/uniswap-v3'
@@ -72,7 +72,7 @@ export function liveAccountFromContext(ctx: AccountContext, registry?: Registry)
   if (ctx.guardian && ((ctx.remote && !isV4RemoteSpec(ctx.remote)) || ctx.oneAuth)) throw new Error('an account with a recovery guardian has no design-C remote or V4-created Safe yet')
   // otto/mamoru#293: a V4 remote Safe is MamoruActionPolicyV4's own derivation over the home account's keys.
   if (ctx.remote && isV4RemoteSpec(ctx.remote)) {
-    const r = v4RemoteFromSpec({ address: ctx.remote.home ?? '0x', owners, passkey: ctx.passkey }, ctx.remote, reg)
+    const r = v4RemoteFromSpec({ address: ctx.remote.home ?? '0x', owners, passkey: ctx.passkey }, ctx.remote, reg, BASE_CHAIN_ID)
     if (r.address.toLowerCase() !== ctx.address.toLowerCase()) throw new Error(`V4 remote address ${r.address} does not match context ${ctx.address}`)
     return { safe: r.address, chainId: ctx.chainId, owners, saltNonce, webauthn, ...(registry ? { registry } : {}), create: r.createCall, ...(ctx.guardian ? { guardian: ctx.guardian as Address } : {}) }
   }

@@ -328,8 +328,8 @@ describe('a guardian account and its remotes (#512, #508)', () => {
     expect(() => verifyRemote(ctx, { chainId: 143, address: a.address, spec })).toThrow('recovery guardian')
     const v4 = { chainId: 143, policyId: ONE_AUTH_V4_REMOTE, sessionKey: OTHER.address, validAfter: 0, validUntil: 0, capUsdc: '1000000000', home: a.address, homeDomain: 6 }
     const { guardian: _g, ...plain } = ctx
-    const r = v4RemoteFromSpec(ctx, v4, monadRegistry)
-    expect(r.address).toBe(v4RemoteFromSpec(plain, v4, monadRegistry).address)
+    const r = v4RemoteFromSpec(ctx, v4, monadRegistry, 8453)
+    expect(r.address).toBe(v4RemoteFromSpec(plain, v4, monadRegistry, 8453).address)
     expect(() => verifyRemote(ctx, { chainId: 143, address: r.address, spec: v4 })).not.toThrow()
   })
 })

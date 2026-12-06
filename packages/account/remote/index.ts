@@ -173,7 +173,9 @@ export function isV4RemoteSpec(spec: Pick<RemoteSpec, 'policyId'> | undefined): 
  * C, home = the account itself. Refused (REMOTE_SAFE_MISMATCH) when the spec names another home, a domain or validity
  * V4 does not use, or when the remote chain's registry does not pin the V4 stack.
  */
-export function v4RemoteFromSpec(base: Pick<AccountContext, 'address' | 'owners' | 'passkey'> & Pick<Partial<AccountContext>, 'guardian'>, spec: RemoteSpec, registry: Registry, homeChainId = 8453): V4Remote {
+// otto/mamoru#342: `homeChainId` is the chain the home account lives on, passed by the caller (no default: a Monad-home spec
+// is not silently judged as a Base one).
+export function v4RemoteFromSpec(base: Pick<AccountContext, 'address' | 'owners' | 'passkey'> & Pick<Partial<AccountContext>, 'guardian'>, spec: RemoteSpec, registry: Registry, homeChainId: number): V4Remote {
   // otto/mamoru#508: a home's recovery guardian is not part of V4's owners hash, so its V4 remote is this same Safe. The
   // remote takes the guardian from a presigned nonce-0 transaction deployed with it (guardian/remote.ts); the operators
   // provision, announce and bridge to it only once it holds the guardian (`remoteHoldsGuardian`).

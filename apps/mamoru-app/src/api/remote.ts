@@ -1,4 +1,4 @@
-import { ReasonError, type AccountContext, type Address, type Hex0x, type RemoteSpec } from '@mamoru/domain'
+import { BASE_CHAIN_ID, ReasonError, type AccountContext, type Address, type Hex0x, type RemoteSpec } from '@mamoru/domain'
 import { registryFor, type Registry } from '@mamoru/registry'
 import { assertRemoteSafe, isV4RemoteSpec, remoteAccountKey, remoteInput, v4RemoteFromSpec } from '@mamoru/account/remote'
 import type { Db } from './env.ts'
@@ -28,7 +28,7 @@ export function verifyRemote(base: Pick<AccountContext, 'address' | 'owners' | '
   // otto/mamoru#293: a V4 remote (the new Safe of a migrated account, or a migration step's destination): MamoruActionPolicyV4's
   // own derivation over the row's keys, home = this very account.
   if (isV4RemoteSpec(spec)) {
-    const r = v4RemoteFromSpec(base, spec, registryOf(offer.chainId))
+    const r = v4RemoteFromSpec(base, spec, registryOf(offer.chainId), BASE_CHAIN_ID)
     if (r.address.toLowerCase() !== String(offer.address).toLowerCase()) throw new ReasonError('REMOTE_SAFE_MISMATCH', `V4 remote Safe ${offer.address} is not the one these keys give (${r.address})`)
     return
   }

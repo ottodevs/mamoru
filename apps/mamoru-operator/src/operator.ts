@@ -7911,7 +7911,7 @@ export class Operator {
       if (!v?.ready || !v.capUsd) return {}
       const t = this.v4RemoteTarget(acc, v.sessionKey as Address, BigInt(v.capUsd))
       if (!t || t.address.toLowerCase() !== v.address.toLowerCase()) return {}
-      const ids = [v4RemoteFromSpec(acc.ctx, t.spec, this.remoteRegistryOf(BRIDGE_MONAD_CHAIN_ID)).permissionId]
+      const ids = [v4RemoteFromSpec(acc.ctx, t.spec, this.remoteRegistryOf(BRIDGE_MONAD_CHAIN_ID), BASE_CHAIN_ID).permissionId]
       // Review of #202 r2 (Argon 2): the new V4 Safe (its own journal key) and, while the account has one, its retired
       // design-C Safe there (what it still holds counts toward the cap; nothing is bridged to it).
       const old = this.designC(acc)
@@ -8368,7 +8368,7 @@ export class Operator {
     const reg = this.remoteRegistryOf(BRIDGE_MONAD_CHAIN_ID)
     const spec: RemoteSpec = { chainId: BRIDGE_MONAD_CHAIN_ID, policyId: ONE_AUTH_V4_REMOTE, sessionKey, validAfter: 0, validUntil: 0, capUsdc: capUsd.toString(), home: acc.ctx.address as Address, homeDomain: V4_DOMAIN_BY_CHAIN[BASE_CHAIN_ID]! }
     try {
-      const r = v4RemoteFromSpec({ ...acc.ctx, owners: [...owners] }, spec, reg)
+      const r = v4RemoteFromSpec({ ...acc.ctx, owners: [...owners] }, spec, reg, BASE_CHAIN_ID)
       return { address: r.address, spec, ownersHash: r.ownersHash }
     } catch {
       return null
@@ -8709,7 +8709,7 @@ export class Operator {
     if (!priv) throw new HttpError(409, 'REMOTE_KEY_UNKNOWN', 'this Safe names a session key this operator did not give')
     const sessionKey = privateKeyToAccount(priv).address
     const v4spec: RemoteSpec = { chainId: this.cfg.chainId, policyId: ONE_AUTH_V4_REMOTE, sessionKey, validAfter: 0, validUntil: 0, capUsdc: homeCfg.capUsd.toString(), home, homeDomain: V4_DOMAIN_BY_CHAIN[BASE_CHAIN_ID]! }
-    const target = v4RemoteFromSpec({ address: home, owners: ctx.owners, passkey: ctx.passkey }, v4spec, this.cfg.registry)
+    const target = v4RemoteFromSpec({ address: home, owners: ctx.owners, passkey: ctx.passkey }, v4spec, this.cfg.registry, BASE_CHAIN_ID)
     if (target.address.toLowerCase() !== String(body.moveTo).toLowerCase()) throw new HttpError(409, 'REMOTE_SAFE_MISMATCH', 'the destination is not your new Safe on Monad: nothing was prepared')
     const registered = await this.cfg.homeClient.readContract({ address: d.policy, abi: mamoruActionPolicyV4Abi, functionName: 'remoteOf', args: [home, V4_DOMAIN_BY_CHAIN[this.cfg.chainId]!] }).catch(() => null)
     if (registered && BigInt(registered.remote) !== 0n && registered.remote.toLowerCase() !== target.address.toLowerCase()) throw new HttpError(409, 'REMOTE_SAFE_MISMATCH', 'V4 on Base registered another Safe here: nothing was prepared')
@@ -9955,7 +9955,7 @@ export class Operator {
     if (!ctx.guardian || !spec || !isV4RemoteSpec(spec)) return null
     // A V4 remote context that carries a guardian this operator cannot serve is refused, never run as an unguarded one.
     if (spec.chainId !== this.cfg.chainId || !this.cfg.oneAuth) throw new HttpError(503, 'CHAIN_UNSUPPORTED', 'the V4 stack is not pinned on this chain')
-    const remote = v4RemoteFromSpec({ address: spec.home ?? '0x', owners: ctx.owners, passkey: ctx.passkey }, spec, this.cfg.registry)
+    const remote = v4RemoteFromSpec({ address: spec.home ?? '0x', owners: ctx.owners, passkey: ctx.passkey }, spec, this.cfg.registry, BASE_CHAIN_ID)
     if (remote.address.toLowerCase() !== ctx.address.toLowerCase()) throw safeHttpError(400, 'ACCOUNT_MISMATCH')
     return { remote, owners: ctx.owners as Address[], guardian: getAddress(ctx.guardian), registry: this.cfg.registry }
   }
@@ -10166,7 +10166,7 @@ export class Operator {
     const v4 = isV4RemoteSpec(spec)
     if (v4 && !this.cfg.oneAuth) throw new HttpError(503, 'CHAIN_UNSUPPORTED', 'the V4 stack is not pinned on this chain')
     const r = v4 ? null : remoteSafe(remoteInput(ctx, spec, this.cfg.registry))
-    const r4 = v4 ? v4RemoteFromSpec({ address: spec.home ?? '0x', owners: ctx.owners, passkey: ctx.passkey }, spec, this.cfg.registry) : null
+    const r4 = v4 ? v4RemoteFromSpec({ address: spec.home ?? '0x', owners: ctx.owners, passkey: ctx.passkey }, spec, this.cfg.registry, BASE_CHAIN_ID) : null
     if ((r?.address ?? r4!.address).toLowerCase() !== live.safe.toLowerCase()) throw safeHttpError(400, 'ACCOUNT_MISMATCH')
     // otto/mamoru#508: deployed only together with its guardian transaction (or a bare one given it), after every check
     // that needs no chain and before anything else is sent.

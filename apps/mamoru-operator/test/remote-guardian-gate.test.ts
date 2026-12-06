@@ -141,7 +141,7 @@ describe('remote guardian, remote side refusals (#508)', () => {
   const KEY = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d' as const
   const sk = privateKeyToAccount(KEY).address
   const spec = { chainId: 143, policyId: ONE_AUTH_V4_REMOTE, sessionKey: sk, validAfter: 0, validUntil: 0, capUsdc: '1000000000', home: ctx.address as Address, homeDomain: 6 }
-  const remote = v4RemoteFromSpec(ctx, spec, monadRegistry)
+  const remote = v4RemoteFromSpec(ctx, spec, monadRegistry, 8453)
   const rctx: AccountContext = { ...ctx, accountKey: 'k@143', chainId: 143, address: remote.address, remote: spec }
   function monad(o: { oneAuth?: boolean; key?: boolean } = {}) {
     const state = { accounts: {} as Record<string, AccountState>, ...(o.key === false ? {} : { remoteKeys: { k: KEY } }) }
