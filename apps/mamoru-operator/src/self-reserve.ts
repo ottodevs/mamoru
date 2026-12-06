@@ -81,10 +81,10 @@ export function selfReserveConfirmed(minOut: bigint, quoted: bigint): boolean {
  * A head that far behind the host (a stalled node) prices from a stale market and gives a swap born near or past its
  * deadline: no swap is planned, the relayer tops the Safe up as for any other start.
  */
-export const SELF_RESERVE_MAX_HEAD_LAG_SECONDS = 300n
+export const SELF_RESERVE_STALE_HEAD_SECONDS = 300n
 
 export function headTooOld(blockSeconds: bigint, wallSeconds: bigint): boolean {
-  return wallSeconds - blockSeconds > SELF_RESERVE_MAX_HEAD_LAG_SECONDS
+  return wallSeconds - blockSeconds > SELF_RESERVE_STALE_HEAD_SECONDS
 }
 
 /** Whether a swap with this deadline can no longer be simulated or sent: within the margin of it, or past it. */
