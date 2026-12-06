@@ -4,7 +4,7 @@
 // (softer), the security panel (the app's Modal: gauge, checklist, an action per missing item) and Settings > Security.
 // The panel is mounted once, in the top bar; anything opens it with openSecurityPanel().
 import type { Address } from '@mamoru/domain'
-import { useKitCopyCached } from '../lib/kit-copy.ts'
+import { useKitCopy } from '../lib/kit-copy.ts'
 import { accountSecurity, securityNotice, type AccountSecurity, type SecurityReason } from '@mamoru/account/security'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
@@ -133,7 +133,7 @@ export function useAccountSecurity(accountKey: string | undefined, kitSaved: boo
 // ---- the gauge -------------------------------------------------------------------------------------------------------
 
 export function SecurityGauge({ sec, compact = false }: { sec: Extract<AccountSecurity, { known: true }>; compact?: boolean }) {
-  const kitCopy = useKitCopyCached()
+  const kitCopy = useKitCopy()
   const name = securityCopy.levels[sec.level]
   return (
     <div className={`sec-gauge${compact ? ' compact' : ''}`} data-level={sec.level} data-testid="security-gauge">
@@ -148,7 +148,7 @@ export function SecurityGauge({ sec, compact = false }: { sec: Extract<AccountSe
           <span key={i} className={`sec-seg${i <= sec.level ? ' on' : ''}`} />
         ))}
       </div>
-      <p className="sec-why">{sec.reason === 'no-kit' ? kitCopy.secNoKit : securityCopy.why[sec.reason]}</p>
+      <p className="sec-why">{sec.reason === 'no-kit' ? (kitCopy.secNoKit ?? securityCopy.why[sec.reason]) : securityCopy.why[sec.reason]}</p>
     </div>
   )
 }
@@ -225,7 +225,7 @@ function FlowLine({ flow }: { flow: Flow }) {
 /** The panel's body for a known account. `act` false (an /ops view, no Safe address): every action is off. */
 export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onChanged }: { sec: Extract<AccountSecurity, { known: true }>; accountKey: string; address: Address | undefined; act: boolean; wallets: InjectedWallet[]; onChanged: () => void }) {
   const api = useApi()
-  const kitCopy = useKitCopyCached()
+  const kitCopy = useKitCopy()
   const qc = useQueryClient()
   const [run, setRun] = useState<Run | null>(null)
   const gate = useRef(0)
@@ -379,7 +379,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
             </div>
           )}
         </Item>
-        <Item id="kit" title={securityCopy.kit} done={sec.kitSaved} sub={sec.kitSaved ? kitCopy.secKitDone : kitCopy.secKitMissing}>
+        <Item id="kit" title={securityCopy.kit} done={sec.kitSaved} sub={sec.kitSaved ? (kitCopy.secKitDone ?? securityCopy.kitDone) : (kitCopy.secKitMissing ?? securityCopy.kitMissing)}>
           {sec.kitSaved ? null : (
             <div className="sec-flow">
               {kitFlow.kind === 'done' ? null : (

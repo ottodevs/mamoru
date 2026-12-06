@@ -32,7 +32,7 @@ export function HowItWorks() {
             </span>
             <span>
               <span className="how-title">{s.title}</span>
-              <span className="how-body">{s.body === howCopy.steps[3]!.body ? kitCopy.howLeave : s.body}</span>
+              <span className="how-body">{i === 3 ? (kitCopy.howLeave ?? s.body) : s.body}</span>
             </span>
           </li>
         ))}

@@ -614,8 +614,9 @@ describe('signout and recoverySaved', () => {
 })
 
 describe('config: recovery_kit_copy (otto/mamoru#490)', () => {
+  let t = 0
   const flag = (h: ReturnType<typeof harness>, enabled: 0 | 1, accounts: string | null) =>
-    h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('recovery_kit_copy', ?, 'ot', 'test', ?, ?)`).run(enabled, '2026-12-06T00:00:00Z', accounts)
+    h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('recovery_kit_copy', ?, 'ot', 'test', ?, ?)`).run(enabled, `2026-12-06T00:00:${String(t++ % 60).padStart(2, '0')}Z`, accounts)
   const on = async (h: ReturnType<typeof harness>, host: string) => ((await (await h.app.request(`https://${host}/api/config`, {}, h.env)).json()) as AppConfig).recoveryKitCopy
 
   test('off by default; scoped by environment', async () => {
@@ -624,5 +625,22 @@ describe('config: recovery_kit_copy (otto/mamoru#490)', () => {
     flag(h, 1, 'beta')
     expect(await on(h, 'app.mamoru.lol')).toBeUndefined()
     expect(await on(h, 'beta.mamoru.lol')).toBe(true)
+  })
+
+  test('the session: an environment scope does not reach any account; its key, or no scope, does', async () => {
+    const h = harness()
+    const res = await register(h, PASSKEY_A)
+    const cookie = sessionCookie(res)
+    const key = ((await res.json()) as OwnerResponse).accountKey
+    const seen = async () => ((await (await h.request('/api/session', { cookie })).json()) as { recoveryKitCopy?: boolean }).recoveryKitCopy
+    expect(await seen()).toBeUndefined()
+    flag(h, 1, 'beta')
+    expect(await seen()).toBeUndefined()
+    flag(h, 1, 'acct_someone_else')
+    expect(await seen()).toBeUndefined()
+    flag(h, 1, key)
+    expect(await seen()).toBe(true)
+    flag(h, 1, null)
+    expect(await seen()).toBe(true)
   })
 })
