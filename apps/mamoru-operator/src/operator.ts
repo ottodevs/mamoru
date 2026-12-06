@@ -9840,6 +9840,9 @@ export class Operator {
   async provisionRemote(acc: AccountState): Promise<void> {
     const rs = acc.remote
     if (!rs || rs.ready || !acc.active || this.unfundable(acc, rs)) return
+    // otto/mamoru#335: the Monad peer is kept for V4 (migrateV4, provision), so a design-C remote left over from a v6 that is
+    // off now must not be provisioned there: only a V4 remote, or a chain that v6 still has a bucket on.
+    if (!isV4RemoteSpec(rs.spec) && !(this.cfg.v6Policy?.remoteBuckets ?? []).some((b) => b.chainId === rs.chainId)) return
     // otto/mamoru#497: under the owner-set lock, as the sibling and the V4 remote: never a Safe on another chain from
     // owners a relayed recovery is changing (or changed); the lock refuses while a recovery record exists.
     const ownerSet = this.ownerSetLock(acc.accountKey)
