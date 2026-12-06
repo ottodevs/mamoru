@@ -150,6 +150,12 @@ export type V4SessionInput = {
    * helper builds a remote's session on chain (MamoruV4Helper.sessions; a remote cannot register remotes, BadBridge(4)).
    */
   registerRemote?: V4RemoteBinding
+  /**
+   * Review of #356 (P1-3): a home session (Init.home = 0) without `registerRemote` is refused unless this is set: it is
+   * only the rebuild of a setup-mode Safe created before #356 (v4LegacyHomeSession, liveAccountFromContext), never a
+   * session prepared anew. A home session can then never be built unpinned by mistake.
+   */
+  legacyUnpinned?: true
 }
 
 /**
@@ -187,6 +193,9 @@ export function v4RegisterRemoteAction(binding: V4RemoteBinding, init: InitV4, d
 export function v4Session(input: V4SessionInput): SmartSessionStruct {
   const caps = input.gasCaps ?? GAS_CAPS_V2_BY_CHAIN[input.registry.chainId]
   if (!caps) throw new Error(`v4Session: no MamoruGasPolicyV2 caps for chain ${input.registry.chainId}`)
+  const home = BigInt(input.init.home) === 0n
+  if (home && input.registerRemote === undefined && !input.legacyUnpinned) throw new Error('v4Session: a home session names the remote its key may register (null: none) (#356)')
+  if (input.legacyUnpinned && (!home || input.registerRemote !== undefined)) throw new Error('v4Session: only a legacy home session is rebuilt unpinned (#356)')
   return {
     sessionValidator: address('OwnableValidator', input.registry),
     sessionValidatorInitData: ownableValidatorInitData(input.sessionKey),
@@ -211,12 +220,20 @@ export function oneAuthRemoteOf(o: { remote?: { domain: number; sessionKey: stri
   return o.remote ? { domain: o.remote.domain, sessionKey: getAddress(o.remote.sessionKey) } : null
 }
 
+type V4HomeSessionInput = { sessionKey: Address; deployment: Pick<OneAuthV4Deployment, 'policy' | 'gasPolicy'>; capUsd: bigint; generation: bigint; admit: readonly bigint[]; registry: Registry }
+
+/** The home account's session at `generation` (home = 0: this IS the home), with the one remote it may register (#356). */
+export function v4HomeSession(p: V4HomeSessionInput & { remote: V4RemoteBinding }): SmartSessionStruct {
+  if (p.remote === undefined) throw new Error('v4HomeSession: the remote the session may register is required (null: none) (#356)')
+  return v4Session({ sessionKey: p.sessionKey, deployment: p.deployment, init: { capUsd: p.capUsd, generation: p.generation, home: zeroAddress, homeDomain: 0, admit: p.admit }, salt: v4HomeSessionSalt(p.generation), registry: p.registry, registerRemote: p.remote })
+}
+
 /**
- * The home account's session at `generation` (home = 0: this IS the home), with the one remote it may register (#356).
- * `remote: undefined` rebuilds the fallback-only session of a setup-mode key given before #356 (never prepared anew).
+ * #356: the fallback-only home session of a setup-mode key given before the pin, rebuilt ONLY to find that Safe's address
+ * (liveAccountFromContext); the operator never runs it (startOneAuth, ONE_AUTH_LEGACY_SESSION). Never prepare one anew.
  */
-export function v4HomeSession(p: { sessionKey: Address; deployment: Pick<OneAuthV4Deployment, 'policy' | 'gasPolicy'>; capUsd: bigint; generation: bigint; admit: readonly bigint[]; remote: V4RemoteBinding | undefined; registry: Registry }): SmartSessionStruct {
-  return v4Session({ sessionKey: p.sessionKey, deployment: p.deployment, init: { capUsd: p.capUsd, generation: p.generation, home: zeroAddress, homeDomain: 0, admit: p.admit }, salt: v4HomeSessionSalt(p.generation), registry: p.registry, ...(p.remote !== undefined ? { registerRemote: p.remote } : {}) })
+export function v4LegacyHomeSession(p: V4HomeSessionInput): SmartSessionStruct {
+  return v4Session({ sessionKey: p.sessionKey, deployment: p.deployment, init: { capUsd: p.capUsd, generation: p.generation, home: zeroAddress, homeDomain: 0, admit: p.admit }, salt: v4HomeSessionSalt(p.generation), registry: p.registry, legacyUnpinned: true })
 }
 
 /**

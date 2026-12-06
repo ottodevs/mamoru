@@ -6,7 +6,7 @@ import { decodeGasCapsV2, decodeInitV4, GAS_CAPS_V2_BY_CHAIN, ONE_AUTH_V4_CONTRA
 import { permissionIdOf } from '../sessions/index.ts'
 import { webAuthnSigner } from '../safe/index.ts'
 import { FIXTURE_PATH, fixtureJson } from './fixture.ts'
-import { buildMigrateV4, FALLBACK_SELECTOR, FALLBACK_TARGET, inventoryOf, oneAuthRemoteOf, REGISTER_REMOTE_SELECTOR, v4RegisterRemoteAction, v4RemoteSession, v4Session, migrationCalls, migrationCheckAbi, migrationTx, ownerStateOf, smartSessionV4Abi, v4Children, v4CreateSetup, v4HomeSession, V4_REMOTE_SESSION_SALT } from './index.ts'
+import { buildMigrateV4, FALLBACK_SELECTOR, FALLBACK_TARGET, inventoryOf, oneAuthRemoteOf, REGISTER_REMOTE_SELECTOR, v4RegisterRemoteAction, v4RemoteSession, v4Session, migrationCalls, migrationCheckAbi, migrationTx, ownerStateOf, smartSessionV4Abi, v4Children, v4CreateSetup, v4HomeSession, v4LegacyHomeSession, V4_REMOTE_SESSION_SALT } from './index.ts'
 
 const D = { table: '0x00000000000000000000000000000000000000a1', policy: '0x00000000000000000000000000000000000000a2', gasPolicy: '0x00000000000000000000000000000000000000a3', migrationCheck: '0x00000000000000000000000000000000000000a4' } as const
 const KEY = '0x00000000000000000000000000000000005e55e5' as const
@@ -166,12 +166,24 @@ describe('otto/mamoru#356: a home session registers only the remote the owner si
 
   test("a remote's session stays the fallback alone (MamoruV4Helper.sessions builds it on chain)", () => {
     expect(v4RemoteSession({ home: SAFE, homeDomain: 6, sessionKey: KEY, capUsd: 1n, deployment: D, registry: monadRegistry, chainId: 143 }).actions).toHaveLength(1)
-    expect(v4Session({ sessionKey: KEY, deployment: D, init, salt: id(1), registry: baseRegistry }).actions).toHaveLength(1)
+  })
+
+  test('review P1-3: no builder makes an unpinned home session by leaving the remote out', () => {
+    // v4Session itself: a home Init with no registerRemote is refused; only the explicit legacy rebuild passes
+    expect(() => v4Session({ sessionKey: KEY, deployment: D, init, salt: id(1), registry: baseRegistry })).toThrow('names the remote')
+    expect(v4Session({ sessionKey: KEY, deployment: D, init, salt: id(1), registry: baseRegistry, legacyUnpinned: true }).actions).toHaveLength(1)
+    // the legacy flag never drops a pin, nor applies to a remote's session
+    expect(() => v4Session({ sessionKey: KEY, deployment: D, init, salt: id(1), registry: baseRegistry, legacyUnpinned: true, registerRemote: null })).toThrow('only a legacy home')
+    expect(() => v4Session({ sessionKey: KEY, deployment: D, init: { ...init, home: SAFE, homeDomain: 6 }, salt: id(1), registry: monadRegistry, legacyUnpinned: true })).toThrow('only a legacy home')
+    // v4HomeSession: a remote left out at run time (an untyped caller) is refused, not built as the legacy session
+    expect(() => v4HomeSession({ sessionKey: KEY, deployment: D, capUsd: 1n, generation: 1n, admit: [], registry: baseRegistry } as never)).toThrow('required')
+    // a renewal (generation 2) is pinned the same way
+    expect(v4HomeSession({ sessionKey: KEY, deployment: D, capUsd: 1n, generation: 2n, admit: [], remote: null, registry: baseRegistry }).actions).toHaveLength(2)
   })
 
   test('a setup-mode context: null registers none; absent is a key given before #356, the fallback-only session', () => {
     expect(oneAuthRemoteOf({})).toBeUndefined()
-    expect(v4HomeSession({ sessionKey: KEY, deployment: D, capUsd: 1n, generation: 1n, admit: [], remote: undefined, registry: baseRegistry }).actions).toHaveLength(1)
+    expect(v4LegacyHomeSession({ sessionKey: KEY, deployment: D, capUsd: 1n, generation: 1n, admit: [], registry: baseRegistry }).actions).toHaveLength(1)
     expect(oneAuthRemoteOf({ remote: null })).toBeNull()
     expect(oneAuthRemoteOf({ remote: { domain: 15, sessionKey: REMOTE_KEY.toUpperCase().replace('0X', '0x') } })).toEqual({ domain: 15, sessionKey: getAddress(REMOTE_KEY) })
   })

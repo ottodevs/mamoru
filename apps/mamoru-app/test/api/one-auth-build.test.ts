@@ -21,7 +21,7 @@ const KEY = '0x000000000000000000000000000000000000dEaD' as const
 
 // #356: step 0 pins the one remote its session may register; a remote's step names none.
 const homeOf = (b: AccountRow): MigrateV4Input => ({ chainId: 8453, safe: b.address as `0x${string}`, safeNonce: '0', step: 0, capUsdc: '1000000000', sessionKey: KEY, generation: '1', admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [], home: ZERO, homeDomain: 0 })
-const home = (b: AccountRow): MigrateV4Input => ({ ...homeOf(b), remote: { domain: 15, sessionKey: '0x000000000000000000000000000000000000f00d' } })
+const home = (b: AccountRow): MigrateV4Input => ({ ...homeOf(b), remote: { domain: 15, sessionKey: '0x000000000000000000000000000000000000f00d' } }) // MONAD_PIN
 const sibling = (b: AccountRow): MigrateV4Input => ({ ...homeOf(b), chainId: 1, step: 1, home: b.address as `0x${string}`, homeDomain: 6 })
 const offer = (input: MigrateV4Input, tamper: Partial<{ safeTxHash: string }> = {}) => {
   const built = buildMigrateV4(input, registryFor(input.chainId))
@@ -30,19 +30,26 @@ const offer = (input: MigrateV4Input, tamper: Partial<{ safeTxHash: string }> = 
 
 const SPEC: RemoteSpec = { chainId: 143, policyId: liveWmonUsdcMonadV6.policyId, sessionKey: KEY, validAfter: 1_790_000_000, validUntil: 1_821_536_000, capUsdc: '1000000000' }
 
-async function world(prepare: (b: AccountRow) => unknown, opts: { sleeve?: boolean } = {}) {
+// #356 review P1-2: the remote session key the Monad operator gives for the account (`POST remote-key` there).
+const MONAD_PIN = '0x000000000000000000000000000000000000f00d'
+
+async function world(prepare: (b: AccountRow) => unknown, opts: { sleeve?: boolean; pin?: string | null } = {}) {
   let base!: AccountRow
   const seen: string[] = []
   const operatorFetch = async (url: string, init: RequestInit) => {
-    seen.push(`${init.method} ${new URL(url).pathname}`)
+    seen.push(`${init.method} ${new URL(url).host}${new URL(url).pathname}`)
     const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } })
+    if (init.method === 'POST' && url.startsWith('https://monad.test/') && url.endsWith('/remote-key')) {
+      const pin = opts.pin === undefined ? MONAD_PIN : opts.pin
+      return pin === null ? new Response('{}', { status: 503 }) : json({ sessionKey: pin })
+    }
     if (init.method === 'POST' && url.endsWith('/prepare')) {
       const out = prepare(base)
       return out instanceof Response ? out : json(out)
     }
     return json({ state: 'none' })
   }
-  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch, remoteRegistry: () => withPinnedV3() })
+  const h = harness(undefined, { env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_URL_143: 'https://monad.test', OPERATOR_SECRET }, operatorFetch, remoteRegistry: () => withPinnedV3() })
   const res = await register(h, PASSKEY_A)
   const cookie = sessionCookie(res)
   const { accountKey } = (await res.json()) as { accountKey: string }
@@ -101,6 +108,44 @@ describe('one-authorization prepares are rebuilt by the Worker (#311)', () => {
     test(`${route}/prepare: another Safe than this account is refused`, async () => {
       const t = await world((b) => offer({ ...home(b), safe: '0x00000000000000000000000000000000000b0b00' }))
       expect((await t.call(`/${route}/prepare`, { method: 'POST', body: '{}' })).status).toBe(502)
+    })
+  }
+
+  // #356 review P1-2: the pin is checked against the Monad operator, never taken from the Base operator alone.
+  for (const route of ['activate', 'migrate-v4']) {
+    test(`${route}/prepare: the pinned remote is the Monad operator's key for this account (asked by the Worker)`, async () => {
+      const t = await world((b) => offer(home(b)))
+      expect((await t.call(`/${route}/prepare`, { method: 'POST', body: '{}' })).status).toBe(200)
+      expect(t.seen.some((x) => x.startsWith('POST monad.test/') && x.endsWith('/remote-key'))).toBe(true)
+    })
+
+    test(`${route}/prepare: a Base operator pinning a key of its own is refused, nothing to sign`, async () => {
+      const own = '0x000000000000000000000000000000000000bad0'
+      const t = await world((b) => offer({ ...home(b), remote: { domain: 15, sessionKey: own } }))
+      const res = await t.call(`/${route}/prepare`, { method: 'POST', body: '{}' })
+      expect(res.status).toBe(502)
+      expect(((await res.json()) as { code: string }).code).toBe('BUILD_MISMATCH')
+      // the hash matches the operator's input: only the Worker's own ask of the Monad operator catches it
+      const w2 = await world((b) => offer({ ...home(b), remote: { domain: 15, sessionKey: own } }), { pin: own })
+      expect((await w2.call(`/${route}/prepare`, { method: 'POST', body: '{}' })).status).toBe(200)
+    })
+
+    test(`${route}/prepare: the Monad key on another domain is refused`, async () => {
+      const t = await world((b) => offer({ ...home(b), remote: { domain: 0, sessionKey: MONAD_PIN } }))
+      expect((await t.call(`/${route}/prepare`, { method: 'POST', body: '{}' })).status).toBe(502)
+    })
+
+    test(`${route}/prepare: the Monad operator unreachable: 503 REMOTE_PIN_UNAVAILABLE, nothing to sign`, async () => {
+      const t = await world((b) => offer(home(b)), { pin: null })
+      const res = await t.call(`/${route}/prepare`, { method: 'POST', body: '{}' })
+      expect(res.status).toBe(503)
+      expect(((await res.json()) as { code: string }).code).toBe('REMOTE_PIN_UNAVAILABLE')
+    })
+
+    test(`${route}/prepare: no remote pinned (null) needs no Monad answer`, async () => {
+      const t = await world((b) => offer({ ...home(b), remote: null }), { pin: null })
+      expect((await t.call(`/${route}/prepare`, { method: 'POST', body: '{}' })).status).toBe(200)
+      expect(t.seen.some((x) => x.endsWith('/remote-key'))).toBe(false)
     })
   }
 
