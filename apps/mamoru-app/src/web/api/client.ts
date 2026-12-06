@@ -24,6 +24,7 @@ import type {
   OwnerTxToSign,
   OwnerResponse,
   PoolsResponse,
+  RecoveryRequestsView,
   SessionView,
   SignInChallenge,
   SignInRequest,
@@ -158,6 +159,8 @@ export type ApiClient = {
   /** otto/mamoru#512: the passkey cancels a recovery that waits. */
   guardianCancelPrepare(accountKey: string): Promise<GuardianToSign>
   guardianCancel(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
+  /** otto/mamoru#512 (guardian_recovery): recovery requests pending on the owner's Safes, every chain. */
+  recoveryRequests(accountKey: string): Promise<RecoveryRequestsView>
 }
 
 export class ApiRequestError extends Error {
@@ -270,6 +273,7 @@ export const httpClient: ApiClient = {
   backupOwner: (k, sig) => post<BackupDone>(acct(k, 'backup-owner'), sig),
   guardianCancelPrepare: (k) => post<GuardianToSign>(acct(k, 'guardian/cancel/prepare')),
   guardianCancel: (k, sig) => post<{ state: 'done'; status: GuardianStatusJson }>(acct(k, 'guardian/cancel'), sig),
+  recoveryRequests: (k) => request<RecoveryRequestsView>(acct(k, 'recovery-requests')),
   feedback: (body) => post<FeedbackResponse>('/api/feedback', body),
 }
 

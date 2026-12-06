@@ -153,8 +153,8 @@ type WatchRow = { down_since: string | null; last_alert_at: string | null; alert
 
 const NO_COLUMN = /no such column/i
 
-/** The chat card of an alert: heading, one line, facts, what is needed. */
-const card = (icon: string, title: string, summary: string, facts: string[], ask: string) =>
+/** The chat card of an alert: heading, one line, facts, what is needed. Shared by the recovery watch (otto/mamoru#512). */
+export const card = (icon: string, title: string, summary: string, facts: string[], ask: string) =>
   [`#### ${icon} ${title} · app`, summary, ...facts.map((f) => `- ${f}`), `**Qué necesito de ti:** ${ask}`].join('\n')
 
 // A "recovered" waits this long at most for an in-flight "down" before it treats that send's run as dead. A send makes

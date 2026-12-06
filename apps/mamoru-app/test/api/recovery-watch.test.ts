@@ -1,0 +1,353 @@
+import { describe, expect, test } from 'bun:test'
+import type { Address } from '@mamoru/domain'
+import { memoryD1 } from './d1.ts'
+import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
+import { INFLIGHT_MAX_MS, type Alert, type Delivery } from '../../src/api/operator-link-watch.ts'
+import { alertPending, answerHealth, BLIND_AFTER_MS, claimCancelFromStatus, parseRecoveries, parseRecoveriesAnswer, runRecoveryWatch, storeRecoveries, watchHealth } from '../../src/api/recovery-watch.ts'
+import type { Env } from '../../src/api/env.ts'
+import type { OperatorFetch } from '../../src/api/yield-ledger.ts'
+
+// otto/mamoru#512: the Worker side of the recovery watch. The operator's list is checked field by field; one row per
+// request whose status only moves forward; one ops card per request, edited in place when it ends, sent once across the
+// two Workers that share D1; the owner's Home reads the pending ones of their own Safes only, behind guardian_recovery.
+
+const T0 = new Date('2026-12-06T10:00:00.000Z')
+const at = (ms: number) => new Date(T0.getTime() + ms)
+const SAFE = '0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a'
+const NEW = '0x0202020202020202020202020202020202020202'
+const DUE = 1_765_620_000
+const START = DUE - 604_800
+
+const entry = (o: Partial<Record<string, unknown>> = {}) => ({
+  accountKey: 'acct-1',
+  chainId: 8453,
+  safe: SAFE,
+  newOwners: [NEW],
+  newThreshold: '1',
+  executeAfter: String(DUE),
+  startedAt: String(START),
+  recoveryNonce: '1',
+  firstSeenAt: '2026-12-06T09:55:00.000Z',
+  status: 'pending',
+  ours: false,
+  ...o,
+})
+const parsed = (o: Partial<Record<string, unknown>> = {}) => parseRecoveries({ chainId: 8453, requests: [entry(o)] }, 8453)!
+
+/** Records each alert; delivers with post id `p<n>` unless it edited one. */
+function recorder(deliver = true) {
+  const sent: Alert[] = []
+  const notify = async (a: Alert): Promise<Delivery> => (sent.push(a), { delivered: deliver, postId: deliver ? (a.editPostId ?? `p${sent.length}`) : null })
+  return { sent, notify }
+}
+
+const row = (db: ReturnType<typeof memoryD1>) => db.raw.query('SELECT status, ended_at, ours, alert_state, alert_post_id, alert_inflight FROM recovery_requests').all()
+
+describe('parseRecoveries (#512)', () => {
+  test('a well-formed answer for this chain is kept, addresses lowercased', () => {
+    expect(parsed({ safe: SAFE.toUpperCase().replace('0X', '0x') })).toEqual([
+      { accountKey: 'acct-1', chainId: 8453, safe: SAFE, newOwners: [NEW], executeAfter: DUE, startedAt: START, status: 'pending', firstSeenAt: '2026-12-06T09:55:00.000Z', endedAt: null, ours: false, checkedAt: null },
+    ])
+  })
+  test('another chain, a non-list or a body that is not an object is no answer', () => {
+    expect(parseRecoveries({ chainId: 143, requests: [] }, 8453)).toBeNull()
+    expect(parseRecoveries({ chainId: 8453, requests: 'x' }, 8453)).toBeNull()
+    expect(parseRecoveries(null, 8453)).toBeNull()
+  })
+  test('an entry with any field off is dropped, the others kept', () => {
+    const bad = [
+      { safe: 'not-an-address' },
+      { newOwners: [] },
+      { newOwners: ['0x12'] },
+      { executeAfter: '-1' },
+      { executeAfter: '0' },
+      { startedAt: String(DUE + 1) },
+      { status: 'done' },
+      { status: 'cancelled' }, // ended with no endedAt
+      { firstSeenAt: 'yesterday' },
+      { ours: 'yes' },
+      { chainId: 143 },
+      { accountKey: '' },
+    ]
+    const out = parseRecoveries({ chainId: 8453, requests: [...bad.map((b) => entry(b)), entry()] }, 8453)
+    expect(out).toHaveLength(1)
+  })
+})
+
+describe('storeRecoveries + alertPending (#512)', () => {
+  test('one card when a request starts, mentioning who must act; nothing more while it waits', async () => {
+    const db = memoryD1()
+    const r = recorder()
+    await storeRecoveries(db, parsed(), at(0))
+    await alertPending(db, r.notify, at(0))
+    expect(r.sent).toHaveLength(1)
+    expect(r.sent[0]!.editPostId ?? null).toBeNull()
+    expect(r.sent[0]!.chat).toContain('@otto @brais')
+    expect(r.sent[0]!.chat).toContain('Recuperación NO pedida a Mamoru')
+    expect(r.sent[0]!.chat).toContain(`${new Date(DUE * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC`)
+    expect(r.sent[0]!.chat).toContain(`\`${SAFE}\``)
+    expect(row(db)).toEqual([{ status: 'pending', ended_at: null, ours: 0, alert_state: 'pending', alert_post_id: 'p1', alert_inflight: null }])
+    // The same request reported again, run after run: no second card.
+    for (let i = 1; i <= 3; i++) {
+      await storeRecoveries(db, parsed(), at(i * 600_000))
+      await alertPending(db, r.notify, at(i * 600_000))
+    }
+    expect(r.sent).toHaveLength(1)
+  })
+
+  test('cancelled: the same card is edited, once; finalized likewise', async () => {
+    for (const end of ['cancelled', 'finalized'] as const) {
+      const db = memoryD1()
+      const r = recorder()
+      await storeRecoveries(db, parsed(), at(0))
+      await alertPending(db, r.notify, at(0))
+      await storeRecoveries(db, parsed({ status: end, endedAt: '2026-12-07T10:00:00.000Z' }), at(600_000))
+      await alertPending(db, r.notify, at(600_000))
+      await alertPending(db, r.notify, at(1_200_000))
+      expect(r.sent).toHaveLength(2)
+      expect(r.sent[1]!.editPostId).toBe('p1')
+      expect(r.sent[1]!.chat).not.toContain('@otto')
+      expect(r.sent[1]!.chat).toContain(end === 'cancelled' ? 'Recuperación cancelada' : 'Recuperación completada')
+      expect(row(db)).toEqual([{ status: end, ended_at: '2026-12-07T10:00:00.000Z', ours: 0, alert_state: end, alert_post_id: 'p1', alert_inflight: null }])
+    }
+  })
+
+  test('a status never moves back to pending, and ours only goes from 0 to 1', async () => {
+    const db = memoryD1()
+    await storeRecoveries(db, parsed({ ours: true }), at(0))
+    await storeRecoveries(db, parsed({ status: 'cancelled', endedAt: '2026-12-07T10:00:00.000Z' }), at(1))
+    await storeRecoveries(db, parsed({ ours: false }), at(2))
+    expect(db.raw.query('SELECT status, ended_at, ours FROM recovery_requests').get()).toEqual({ status: 'cancelled', ended_at: '2026-12-07T10:00:00.000Z', ours: 1 })
+  })
+
+  test('a request that ended before any card was delivered gets one card in its end state', async () => {
+    const db = memoryD1()
+    const r = recorder()
+    await storeRecoveries(db, parsed({ status: 'cancelled', endedAt: '2026-12-06T09:59:00.000Z' }), at(0))
+    await alertPending(db, r.notify, at(0))
+    await alertPending(db, r.notify, at(600_000))
+    expect(r.sent).toHaveLength(1)
+    expect(r.sent[0]!.editPostId ?? null).toBeNull()
+    expect(r.sent[0]!.chat).toContain('Recuperación cancelada')
+  })
+
+  test('two Workers on the same tick send one card', async () => {
+    const db = memoryD1()
+    const r = recorder()
+    await storeRecoveries(db, parsed(), at(0))
+    await Promise.all([alertPending(db, r.notify, at(0)), alertPending(db, r.notify, at(0))])
+    expect(r.sent).toHaveLength(1)
+  })
+
+  test('nothing delivered: the claim is handed back and the next run sends it; a dead claim is taken over only once stale', async () => {
+    const db = memoryD1()
+    await storeRecoveries(db, parsed(), at(0))
+    const failing = recorder(false)
+    await alertPending(db, failing.notify, at(0))
+    expect(row(db)).toEqual([expect.objectContaining({ alert_state: null, alert_inflight: null })])
+    // A run that died mid-send leaves its claim: the next run waits for it to go stale, then sends.
+    db.raw.query('UPDATE recovery_requests SET alert_inflight = ?').run(at(600_000).toISOString())
+    const ok = recorder()
+    await alertPending(db, ok.notify, at(600_000 + 1_000))
+    expect(ok.sent).toHaveLength(0)
+    await alertPending(db, ok.notify, at(600_000 + INFLIGHT_MAX_MS + 1))
+    expect(ok.sent).toHaveLength(1)
+    expect(row(db)).toEqual([expect.objectContaining({ alert_state: 'pending', alert_post_id: 'p1' })])
+  })
+
+  test('a card relayed by Mamoru says so', async () => {
+    const db = memoryD1()
+    const r = recorder()
+    await storeRecoveries(db, parsed({ ours: true }), at(0))
+    await alertPending(db, r.notify, at(0))
+    expect(r.sent[0]!.chat).toContain('Recuperación iniciada en una cuenta')
+    expect(r.sent[0]!.chat).toContain('La pidió el archivo de recuperación desde la app')
+  })
+})
+
+describe('runRecoveryWatch (#512)', () => {
+  test('pulls each configured operator with a signature and alerts; an operator that fails is skipped', async () => {
+    const db = memoryD1()
+    const calls: { url: string; sig: string | null }[] = []
+    const posts: string[] = []
+    const fetcher: OperatorFetch = async (url, init) => {
+      const u = String(url)
+      if (u.startsWith('https://mm.test')) {
+        posts.push(String(init?.body))
+        return Response.json({ id: `post${posts.length}` })
+      }
+      calls.push({ url: u, sig: new Headers(init?.headers).get('x-mamoru-sig') })
+      if (u.startsWith('https://op143.test')) return new Response('down', { status: 530 })
+      return Response.json({ chainId: 8453, generatedAt: T0.toISOString(), passAt: T0.toISOString(), requests: [entry()] })
+    }
+    const env = { DB: db, OPERATOR_URL: 'https://op8453.test', OPERATOR_URL_143: 'https://op143.test', OPERATOR_SECRET: 's'.repeat(40), MATTERMOST_URL: 'https://mm.test', MATTERMOST_BOT_TOKEN: 't', MATTERMOST_OPS_CHANNEL_ID: 'c' } as unknown as Env
+    await runRecoveryWatch(env, fetcher, T0)
+    expect(calls.map((c) => c.url)).toEqual(['https://op8453.test/recoveries', 'https://op143.test/recoveries'])
+    expect(calls.every((c) => typeof c.sig === 'string' && c.sig.length > 0)).toBe(true)
+    expect(posts).toHaveLength(1)
+    await runRecoveryWatch(env, fetcher, at(600_000))
+    expect(posts).toHaveLength(1)
+  })
+
+  test('no secret: nothing is pulled', async () => {
+    let n = 0
+    await runRecoveryWatch({ DB: memoryD1(), OPERATOR_URL: 'https://op.test' } as unknown as Env, async () => (n++, new Response('')), T0)
+    expect(n).toBe(0)
+  })
+})
+
+describe('claimCancelFromStatus: the cancel only hides, the chain decides (#512)', () => {
+  const deployed = (o: Record<string, unknown> = {}) => ({ state: 'deployed', chainId: 8453, safe: SAFE, owners: ['0x0101010101010101010101010101010101010101'], request: null, ...o })
+  const statusOf = (db: ReturnType<typeof memoryD1>) => db.raw.query('SELECT status, cancel_claimed_at FROM recovery_requests').get()
+  test('the row stays pending (never ended by the write-back); only the claim is set', async () => {
+    const db = memoryD1()
+    await storeRecoveries(db, parsed({ checkedAt: at(-60_000).toISOString() }), at(0))
+    expect(await claimCancelFromStatus(db, deployed(), { chainId: 8453, safe: SAFE }, at(1))).toBe(1)
+    expect(statusOf(db)).toEqual({ status: 'pending', cancel_claimed_at: at(1).toISOString() })
+    // The watch's next read still sees it pending: checked_at moves past the claim (Home shows it again); an older read never moves it back.
+    await storeRecoveries(db, parsed({ checkedAt: at(300_000).toISOString() }), at(300_000))
+    await storeRecoveries(db, parsed({ checkedAt: at(-120_000).toISOString() }), at(300_001))
+    expect(db.raw.query('SELECT checked_at FROM recovery_requests').get()).toEqual({ checked_at: at(300_000).toISOString() })
+    // Even a later "pending" report keeps it pending, and a "cancelled" from the watch ends it.
+    await storeRecoveries(db, parsed({ status: 'cancelled', endedAt: at(2).toISOString() }), at(2))
+    expect(statusOf(db)).toEqual({ status: 'cancelled', cancel_claimed_at: at(1).toISOString() })
+  })
+  test('a request still shown, another Safe, another chain or a read that is not deployed claims nothing', async () => {
+    const db = memoryD1()
+    await storeRecoveries(db, parsed(), at(0))
+    expect(await claimCancelFromStatus(db, deployed({ request: { executeAfter: String(DUE) } }), { chainId: 8453, safe: SAFE }, at(1))).toBe(0)
+    expect(await claimCancelFromStatus(db, deployed({ safe: NEW }), { chainId: 8453, safe: SAFE }, at(1))).toBe(0)
+    expect(await claimCancelFromStatus(db, deployed({ chainId: 143 }), { chainId: 8453, safe: SAFE }, at(1))).toBe(0)
+    expect(await claimCancelFromStatus(db, { state: 'not-read', chainId: 8453, safe: SAFE }, { chainId: 8453, safe: SAFE }, at(1))).toBe(0)
+    expect(statusOf(db)).toEqual({ status: 'pending', cancel_claimed_at: null })
+  })
+  test('the ops card is not edited by the claim: it waits for the chain', async () => {
+    const db = memoryD1()
+    const r = recorder()
+    await storeRecoveries(db, parsed(), at(0))
+    await alertPending(db, r.notify, at(0))
+    await claimCancelFromStatus(db, deployed(), { chainId: 8453, safe: SAFE }, at(1))
+    await alertPending(db, r.notify, at(2))
+    expect(r.sent).toHaveLength(1)
+  })
+})
+
+describe('watch health: a blind detector is alerted, once per outage, edited when it sees again (#512)', () => {
+  const ok = { requests: [], dropped: 0, passAt: T0.toISOString() }
+  test('answerHealth: no answer, dropped entries, no complete pass, or a stale one is unhealthy', () => {
+    expect(answerHealth(ok, at(60_000))).toEqual({ ok: true })
+    expect(answerHealth(null, T0).ok).toBe(false)
+    expect(answerHealth({ ...ok, dropped: 1 }, T0)).toEqual({ ok: false, reason: '1 entries did not parse' })
+    expect(answerHealth({ ...ok, passAt: null }, T0).ok).toBe(false)
+    expect(answerHealth(ok, at(BLIND_AFTER_MS + 1)).ok).toBe(false)
+  })
+  test('parseRecoveriesAnswer counts what it drops and reads passAt', () => {
+    expect(parseRecoveriesAnswer({ chainId: 8453, passAt: T0.toISOString(), requests: [entry(), entry({ safe: 'x' })] }, 8453)).toMatchObject({ dropped: 1, passAt: T0.toISOString() })
+  })
+  test('unhealthy for less than BLIND_AFTER_MS: nothing; past it: one card (with the mention); then nothing more; healthy: the same card edited', async () => {
+    const db = memoryD1()
+    const r = recorder()
+    const bad = { ok: false as const, reason: 'no complete pass yet' }
+    await watchHealth(db, 143, bad, r.notify, at(0))
+    await watchHealth(db, 143, bad, r.notify, at(BLIND_AFTER_MS - 1))
+    expect(r.sent).toHaveLength(0)
+    await watchHealth(db, 143, bad, r.notify, at(BLIND_AFTER_MS))
+    await watchHealth(db, 143, bad, r.notify, at(BLIND_AFTER_MS + 600_000))
+    expect(r.sent).toHaveLength(1)
+    expect(r.sent[0]!.chat).toContain('Vigilancia de recuperaciones ciega en Monad')
+    expect(r.sent[0]!.chat).toContain('@otto @brais')
+    expect(r.sent[0]!.editPostId ?? null).toBeNull()
+    await watchHealth(db, 143, { ok: true }, r.notify, at(BLIND_AFTER_MS + 1_200_000))
+    await watchHealth(db, 143, { ok: true }, r.notify, at(BLIND_AFTER_MS + 1_800_000))
+    expect(r.sent).toHaveLength(2)
+    expect(r.sent[1]!.editPostId).toBe('p1')
+    expect(r.sent[1]!.chat).toContain('recuperada')
+    // A new outage gets a new card.
+    await watchHealth(db, 143, bad, r.notify, at(10 * BLIND_AFTER_MS))
+    await watchHealth(db, 143, bad, r.notify, at(11 * BLIND_AFTER_MS))
+    expect(r.sent).toHaveLength(3)
+    expect(r.sent[2]!.editPostId ?? null).toBeNull()
+  })
+  test('a short blip says nothing; two Workers send one card; a failed send is retried', async () => {
+    const db = memoryD1()
+    const r = recorder()
+    await watchHealth(db, 8453, { ok: false, reason: 'x' }, r.notify, at(0))
+    await watchHealth(db, 8453, { ok: true }, r.notify, at(60_000))
+    expect(r.sent).toHaveLength(0)
+    const db2 = memoryD1()
+    await watchHealth(db2, 8453, { ok: false, reason: 'x' }, r.notify, at(0))
+    const failing = recorder(false)
+    await watchHealth(db2, 8453, { ok: false, reason: 'x' }, failing.notify, at(BLIND_AFTER_MS))
+    expect(failing.sent).toHaveLength(1)
+    await Promise.all([watchHealth(db2, 8453, { ok: false, reason: 'x' }, r.notify, at(BLIND_AFTER_MS + 1)), watchHealth(db2, 8453, { ok: false, reason: 'x' }, r.notify, at(BLIND_AFTER_MS + 1))])
+    expect(r.sent).toHaveLength(1)
+  })
+  test('runRecoveryWatch: an operator that never answers goes blind and is alerted', async () => {
+    const db = memoryD1()
+    const posts: string[] = []
+    const fetcher: OperatorFetch = async (url, init) => {
+      if (String(url).startsWith('https://mm.test')) return (posts.push(String(init?.body)), Response.json({ id: `post${posts.length}` }))
+      return new Response('down', { status: 530 })
+    }
+    const env = { DB: db, OPERATOR_URL: 'https://op8453.test', OPERATOR_SECRET: 's'.repeat(40), MATTERMOST_URL: 'https://mm.test', MATTERMOST_BOT_TOKEN: 't', MATTERMOST_OPS_CHANNEL_ID: 'c' } as unknown as Env
+    await runRecoveryWatch(env, fetcher, T0)
+    await runRecoveryWatch(env, fetcher, at(BLIND_AFTER_MS))
+    expect(posts).toHaveLength(1)
+    expect(posts[0]).toContain('ciega en Base')
+  })
+})
+
+describe('GET /api/accounts/<key>/recovery-requests (#512)', () => {
+  async function setup(flag: 'off' | 'scoped' | 'everyone', name = 'recovery_alert_banner') {
+    const h = harness(() => T0)
+    const res = await register(h, PASSKEY_A)
+    const cookie = sessionCookie(res)
+    const acc = (await res.json()) as { accountKey: string; address: Address }
+    if (flag !== 'off') h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, 1, 'ot', 'test', '2026-12-04T00:00:00Z', ?)`).run(name, flag === 'everyone' ? '*' : acc.address.toLowerCase())
+    const get = () => h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}/recovery-requests`, { headers: { cookie, origin: ORIGIN } }, h.env)
+    return { h, acc, get, cookie }
+  }
+  const file = (h: ReturnType<typeof harness>, o: { accountKey: string; safe: string; status?: string; chainId?: number; due?: number }) =>
+    h.db.raw
+      .query(`INSERT INTO recovery_requests (chain_id, safe, execute_after, account_key, started_at, new_owners, ours, status, first_seen_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'x', 'x')`)
+      .run(o.chainId ?? 8453, o.safe.toLowerCase(), o.due ?? DUE, o.accountKey, START, JSON.stringify([NEW]), o.status ?? 'pending')
+
+  test('flag off: not offered, nothing read; guardian_recovery (starting a recovery) does not turn it on', async () => {
+    const s = await setup('off')
+    const r = await s.get()
+    expect(r.status).toBe(404)
+    expect(((await r.json()) as { code: string }).code).toBe('RECOVERY_NOT_OFFERED')
+    expect((await (await setup('everyone', 'guardian_recovery')).get()).status).toBe(404)
+  })
+
+  test('a row hidden by a cancel claim shows again once a later read of the chain still sees it pending', async () => {
+    const s = await setup('everyone')
+    file(s.h, { accountKey: s.acc.accountKey, safe: s.acc.address })
+    s.h.db.raw.query(`UPDATE recovery_requests SET checked_at = '2026-12-06T09:00:00.000Z', cancel_claimed_at = '2026-12-06T09:30:00.000Z'`).run()
+    expect(((await (await s.get()).json()) as { requests: unknown[] }).requests).toHaveLength(0)
+    s.h.db.raw.query(`UPDATE recovery_requests SET checked_at = '2026-12-06T09:35:00.000Z'`).run()
+    expect(((await (await s.get()).json()) as { requests: unknown[] }).requests).toHaveLength(1)
+  })
+
+  test('flag on: the pending request on the owner\'s own Safe, with its dates; ended ones and others\' are not listed', async () => {
+    const s = await setup('scoped')
+    file(s.h, { accountKey: s.acc.accountKey, safe: s.acc.address })
+    file(s.h, { accountKey: s.acc.accountKey, safe: s.acc.address, status: 'cancelled', due: DUE - 3600 })
+    // Another user's account, and a row filed under this account's key but for another Safe: never shown.
+    const other = await register(s.h, PASSKEY_B)
+    const o = (await other.json()) as { accountKey: string; address: Address }
+    file(s.h, { accountKey: o.accountKey, safe: o.address })
+    file(s.h, { accountKey: s.acc.accountKey, safe: NEW })
+    const r = await s.get()
+    expect(r.status).toBe(200)
+    expect(await r.json()).toEqual({
+      requests: [{ chainId: 8453, chain: 'Base', safe: s.acc.address.toLowerCase(), startedAt: new Date(START * 1000).toISOString(), executeAfter: new Date(DUE * 1000).toISOString(), ours: false }],
+    })
+  })
+
+  test('signed out: refused', async () => {
+    const s = await setup('everyone')
+    const r = await s.h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(s.acc.accountKey)}/recovery-requests`, { headers: { origin: ORIGIN } }, s.h.env)
+    expect(r.status).toBe(401)
+  })
+})

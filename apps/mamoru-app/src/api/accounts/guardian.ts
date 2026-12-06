@@ -15,6 +15,8 @@ import { BASE, ownedSleeve } from '../sleeves.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { ownerSetRow } from './owner-set.ts'
 import { BACKUP_CHALLENGE_TTL_MS, BACKUP_OPEN_CHALLENGES } from './backup-owner.ts'
+import { accountFlagsFor } from '../ops-flags.ts'
+import { claimCancelFromStatus, pendingRecoveriesOfUser } from '../recovery-watch.ts'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
 // otto/mamoru#512: the recovery file as guardian of the 7-day SocialRecoveryModule on an existing account's Safe, relayed.
@@ -230,6 +232,27 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     return pass(await withUnusableOwners(c.env.DB, row, r))
   })
 
+  // otto/mamoru#512, behind the /ops flag recovery_alert_banner (not guardian_recovery: the warning never waits for the flag
+  // that lets an account start a recovery): the recovery requests pending on the Safes of the signed-in
+  // owner's accounts (every chain), as the operators' watch reported them (recovery-watch.ts). Home shows a banner for each.
+  routes.get('/:accountKey/recovery-requests', async (c) => {
+    const session = await c.var.auth.current(c)
+    if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
+    const accountKey = c.req.param('accountKey') ?? ''
+    if (!SLEEVE_KEY.test(accountKey)) return accountNotFound(c)
+    const row = await ownedSleeve(c, session.userId, accountKey)
+    if (!row) return accountNotFound(c)
+    c.set('accountKey', row.account_key)
+    const flags = await accountFlagsFor(c.env.DB, ['recovery_alert_banner'], { accountKey: row.account_key, address: row.address })
+    if (!flags.recovery_alert_banner) return apiError(c, 404, 'Not found.', 'RECOVERY_NOT_OFFERED')
+    try {
+      return c.json({ requests: await pendingRecoveriesOfUser(c.env.DB, session.userId) }, 200, { 'cache-control': 'no-store' })
+    } catch (e) {
+      console.error('recovery requests read failed', e instanceof Error ? e.message : String(e))
+      return apiError(c, 503, 'Could not read your account just now.', 'RECOVERY_REQUESTS_UNAVAILABLE')
+    }
+  })
+
   routes.post('/:accountKey/guardian/challenge', async (c) => {
     const row = await homeRow(c)
     if (row instanceof Response) return row
@@ -338,7 +361,17 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const body = await readJson(c)
     if (body instanceof Response) return body
     const r = await operatorCall(c, row, 'POST', 'guardian/cancel', JSON.stringify(body), true)
-    return r instanceof Response ? r : pass(r)
+    if (r instanceof Response) return r
+    // otto/mamoru#512: the Safe as the operator read it after the cancel hides the pending requests it no longer shows from
+    // Home at once. Advisory: only the watch's next read of the chain ends them, or shows them again if still pending.
+    if (r.status === 200) {
+      try {
+        await claimCancelFromStatus(c.env.DB, (JSON.parse(r.text) as { status?: unknown }).status, { chainId: row.chain_id, safe: row.address }, c.var.now())
+      } catch (e) {
+        console.error('recovery requests not updated after the cancel', e instanceof Error ? e.message : String(e))
+      }
+    }
+    return pass(r)
   })
 
   return routes

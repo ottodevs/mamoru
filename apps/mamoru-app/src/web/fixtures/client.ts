@@ -1,4 +1,4 @@
-import { overCap, PRODUCTION_BANNER, type AppConfig, type BridgeOutView, type EthereumSiblingView, type FundingView, type Hex0x, type OpView, type OwnerResponse, type OwnerTxToSign, type PriceDivergenceWarning, type SessionView, type SleeveView, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
+import { overCap, PRODUCTION_BANNER, type AppConfig, type BridgeOutView, type EthereumSiblingView, type FundingView, type Hex0x, type OpView, type OwnerResponse, type OwnerTxToSign, type PriceDivergenceWarning, type RecoveryRequestsView, type SessionView, type SleeveView, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
 import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-account.ts'
@@ -212,7 +212,7 @@ const kitCopyOn = param('kitcopy')
 // &configdelay=<ms> (dev only, otto/mamoru#520): /api/config answers that late, to watch the session and config race.
 const configDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('configdelay') ?? 0) || 0 : 0
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
-const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: FIXTURE_ADDRESS } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(kitCopyOn ? { recoveryKitCopy: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: FIXTURE_ADDRESS } : {}), ...(recoveryFixture ? { recoveryAlertBanner: true, address: FIXTURE_ADDRESS } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
 const renewdue = param('renewdue')
@@ -307,6 +307,17 @@ const settingsMenu = param('settings')
 // file (pair with &kitsaved for l3, or use l3); waiting: a recovery started on it; unread / undeployed: no level.
 const securityParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('security') : null
 const securityFixture = securityParam && ['l0', 'l1', 'l2', 'l3', 'waiting', 'unread', 'undeployed'].includes(securityParam) ? securityParam : null
+// ?recovery=base|monad|both (dev only, otto/mamoru#512): the recovery_alert_banner flag on, and a recovery request pending on
+// the Base Safe (cancellable from Home), on the Monad one, or on both, started a day ago.
+const recoveryParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('recovery') : null
+const recoveryFixture = recoveryParam && ['base', 'monad', 'both'].includes(recoveryParam) ? recoveryParam : null
+function recoveryRequestsFixture(): RecoveryRequestsView {
+  const started = Date.now() - 86_400_000
+  const one = (chainId: number, chain: string, safe: string) => ({ chainId, chain, safe, startedAt: new Date(started).toISOString(), executeAfter: new Date(started + 7 * 86_400_000).toISOString(), ours: false })
+  const base = one(8453, 'Base', FIXTURE_ADDRESS.toLowerCase())
+  const monad = one(143, 'Monad', '0x4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e')
+  return { requests: recoveryFixture === 'base' ? [base] : recoveryFixture === 'monad' ? [monad] : recoveryFixture === 'both' ? [base, monad] : [] }
+}
 const FIXTURE_SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
 const FIXTURE_WALLET = '0x70997970c51812dc3a010c7d01b50e0d17dc79c8'
 const FIXTURE_FILE = '0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc'
@@ -843,6 +854,7 @@ export const fixtureClient: ApiClient = {
   backupOwner: noSend,
   guardianCancelPrepare: noSend,
   guardianCancel: noSend,
+  recoveryRequests: () => delay(recoveryRequestsFixture()),
 
 }
 

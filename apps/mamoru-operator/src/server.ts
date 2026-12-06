@@ -208,6 +208,13 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
       if (!snap) return json(503, { error: 'no snapshot yet', lastError: opts.snapshot.lastError })
       return json(200, { ...snap, safes: snap.safes.map((x) => ({ ...x, accountKey: x.accountKey.slice(0, 8) })), lastError: opts.snapshot.lastError })
     }
+    if (url.pathname === '/recoveries') {
+      // otto/mamoru#512: the recovery requests the watch holds (pending and recently ended), for the Worker's ops alert and
+      // the owner's banner. Signed like /metrics; full account keys (the Worker joins them to its accounts), read only.
+      if (req.method !== 'GET') return json(405, { error: 'method not allowed' })
+      if (!(await verifyMetricsSignature(opts.secret, 'GET', '/recoveries', req.headers.get('x-mamoru-sig')))) return json(401, { error: 'unauthorized', code: 'OPERATOR_AUTH' })
+      return json(200, op.recoveriesView())
+    }
     if (url.pathname.startsWith(EXPOSURE_PATH)) {
       // otto/mamoru#212: a peer operator reads what this chain holds for one Safe, to hold the account's cap across
       // chains. Read only, signed like /metrics (same OPERATOR_SECRET on every operator).

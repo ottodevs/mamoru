@@ -11,7 +11,7 @@ type OpsFlagDef = {
   /** Required, no default: honors an account/environment scope in the `accounts` column (true) or is global only (false). */
   scopable: boolean
   /** App flags carried on the session: the SessionView field set when the flag is on for the account. */
-  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy'
+  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner'
 }
 
 export const OPS_FLAGS = {
@@ -307,6 +307,18 @@ export const OPS_FLAGS = {
     label: 'Recovery kit texts: what it is and what it is not',
     description: 'Onboarding, sign-in, Home, How Mamoru works and the security panel say the recovery kit holds the account address, chains and how to find the account again, and that it cannot sign or restore access (otto/mamoru#490). Scope by environment (beta, prod, *) for the screens before an account; once signed in only an account key or Safe address (or no scope) decides.',
   },
+  /**
+   * otto/mamoru#512, default off, app only: Home shows a note for each recovery request pending on the owner's Safes (seen
+   * by the operators' watch, relayed by Mamoru or started on chain with the recovery file), with the passkey's cancel on
+   * the Base Safe. Independent of guardian_recovery (which lets an account start a recovery): the warning can be on for
+   * everyone while starting stays off. The watch and its ops alert run whatever this flag says. Scopable to accounts.
+   */
+  recovery_alert_banner: {
+    scopable: true,
+    sessionField: 'recoveryAlertBanner',
+    label: 'Home: warning for a pending recovery of the account',
+    description: 'Home shows a note for each recovery request pending on the owner\'s Safes ("A recovery was started for this account on …; it completes on …. If it was not you, cancel it."), with the passkey cancel on Base (otto/mamoru#512). The detection and the ops alert run without it. Scopable to accounts.',
+  },
 } as const satisfies Record<string, OpsFlagDef>
 
 export type OpsFlagName = keyof typeof OPS_FLAGS
@@ -324,7 +336,7 @@ export const SESSION_FLAG_FIELDS = Object.fromEntries(
     const d: OpsFlagDef = OPS_FLAGS[f]
     return d.sessionField ? [[f, d.sessionField]] : []
   }),
-) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy'>
+) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner'>
 
 /** Every flag off: the value of `readOpsFlags` / the engine settings `flags` with no rows. For defaults and tests. */
 export const allFlagsOff = (): Record<OpsFlagName, boolean> => Object.fromEntries(Object.keys(OPS_FLAGS).map((f) => [f, false])) as Record<OpsFlagName, boolean>

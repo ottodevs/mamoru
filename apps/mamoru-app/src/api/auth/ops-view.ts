@@ -71,7 +71,7 @@ export const VIEW_READS = new Set(['/api/config', '/api/session', '/api/pools', 
  * Reads of the account that Home and Portfolio make, as /api/accounts/<key>/<read>. Left out on purpose: the recovery
  * kit, the report, the withdraw assets and the guardian and backup routes (an owner's flows, not the screens).
  */
-export const ACCOUNT_READS = new Set(['dashboard', 'funding', 'other-chains', 'yield', 'value-series', 'vs-idle', 'ops', 'bridge-out', 'ethereum-sibling'])
+export const ACCOUNT_READS = new Set(['dashboard', 'funding', 'other-chains', 'yield', 'value-series', 'vs-idle', 'ops', 'bridge-out', 'ethereum-sibling', 'recovery-requests'])
 const ACCOUNT_PATH = /^\/api\/accounts\/([^/]+)\/([a-z-]+)$/
 
 /** Whether the view may send this request: the guard asks first, the session again before it answers as the owner. */
