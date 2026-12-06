@@ -24,7 +24,11 @@ const anvilBin = Bun.which('anvil') ?? join(homedir(), '.foundry/bin/anvil')
 const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
 const port = probe.port as number
 probe.stop(true)
-const argv = ['--fork-url', proxy.url, '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--no-request-size-limit']
+// Pinned so the oracle history is deterministic: at 66916884 (6 Dec 2026, 16:15 UTC) USDC/USDT/100's oldest observation
+// is 29.4 h old (covered), USDC/cbBTC/500 3.1 h and WETH/USDC/3000 7.5 h (not covered), so both paths run every time.
+// E2E_FORK_BLOCK picks another block; the run then fails if no pool there covers the window.
+const forkBlock = process.env.E2E_FORK_BLOCK ?? '66916884'
+const argv = ['--fork-url', proxy.url, '--fork-block-number', forkBlock, '--chain-id', '8453', '--host', '127.0.0.1', '--port', String(port), '--slots-in-an-epoch', '1', '--no-request-size-limit']
 assertNoKeyInArgv(argv, ['RPC_URL', 'BASE_RPC_URL'])
 const dir = mkdtempSync(join(tmpdir(), 'mamoru-guard-history-e2e-'))
 const anvil = Bun.spawn([anvilBin, ...argv], { stdout: Bun.file(join(dir, 'anvil.log')), stderr: Bun.file(join(dir, 'anvil.log')), env: sanitizedEnv() })
@@ -93,6 +97,10 @@ try {
   // hold each pool to the path that age implies: covered -> answered on chain and marketOf resolves; not covered ->
   // the fallback, where a cold (one-point) series abstains. Within a minute of the edge either answer is accepted.
   const maxAgo = Math.max(...guardSecondsAgos(WINDOW_SECONDS))
+  // The window comes from the code under test; pin it here so a shrunken window fails instead of being followed.
+  if (maxAgo !== 88_200) throw new Error(`the guard's long window is ${maxAgo} s, expected 88200 s (24.5 h)`)
+  let covered = 0
+  let uncovered = 0
   const oracleAbi = parseAbi([
     'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16 observationIndex, uint16 observationCardinality, uint16 observationCardinalityNext, uint8 feeProtocol, bool unlocked)',
     'function observations(uint256) view returns (uint32 blockTimestamp, int56 tickCumulative, uint160 secondsPerLiquidityCumulativeX128, bool initialized)',
@@ -113,12 +121,18 @@ try {
       if (!r1.onChain.has(t.name)) throw new Error(`${t.name}: its oracle covers ${hours} h (>= ${maxAgo / 3600} h) but the observation fell back`)
       if (p?.twap24hAgoTick == null || p?.realizedVol24hBps == null) throw new Error(`${t.name} answered on-chain but marketOf still abstained`)
       log(`ok  ${t.name} resolves from its own oracle (${hours} h of history), no fallback needed`)
+      covered++
     } else {
       if (r1.onChain.has(t.name)) throw new Error(`${t.name}: its oracle covers only ${hours} h but the observation claims on-chain history`)
       if (p?.twap24hAgoTick != null) throw new Error(`${t.name} fell back but a cold (one-point) series should still abstain`)
       log(`ok  ${t.name} (${hours} h of oracle history) falls back and a cold series correctly abstains (RISK_DATA_INSUFFICIENT upstream, fail safe)`)
+      uncovered++
     }
   }
+  // Not vacuous: an always-fallback regression must not pass because the market left no pool covered.
+  if (covered + uncovered === 0) throw new Error('no pool was decided: every pool sat at the 24.5 h edge, or there were no targets')
+  if (covered === 0) throw new Error(`on-chain path untested at fork block ${block.number}: no pool's oracle covers 24.5 h there; pick a block where one does (E2E_FORK_BLOCK)`)
+  log(`ok  ${covered} pool(s) checked on the on-chain path, ${uncovered} on the fallback path`)
 
   // Restart persistence: the series this review produced survives a store round-trip (a fresh store over the same dir, as a restarted operator would construct).
   const stateDir = mkdtempSync(join(tmpdir(), 'mamoru-guard-history-state-'))
