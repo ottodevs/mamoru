@@ -94,7 +94,7 @@ describe('feedback: support cases carry the next SOP-NNN (#484)', () => {
     await send(h, { kind: 'bug', body: 'b', route: '/' }, { ip: '203.0.113.1' })
     await send(h, { kind: 'idea', body: 'i', route: '/' }, { ip: '203.0.113.2' })
     expect(cases(h)).toEqual([{ n: 22, feedback_id: null }])
-    expect(mm.posts.map((p) => p.message.split('\n')[0]!.replace(/`[0-9a-f]{8}`/, 'ID'))).toEqual(['Feedback (bug) · ID · `/`', 'Feedback (idea) · ID · `/`'])
+    expect(mm.posts.map((p) => p.message.split('\n')[0])).toEqual(['#### 💬 Feedback (bug) · `/`', '#### 💬 Feedback (idea) · `/`'])
   })
 
   test('a post sent later by the drain keeps the number it was given when saved', async () => {
@@ -164,7 +164,8 @@ describe('feedback: support cases carry the next SOP-NNN (#484)', () => {
     expect(res.status).toBe(200)
     const { id } = (await res.json()) as FeedbackResponse
     expect(rows(h).length).toBe(1)
-    expect(mm.posts[0]!.message.split('\n')[0]).toBe(`Support request · \`${id.slice(0, 8)}\` · \`/add\``)
+    expect(mm.posts[0]!.message.split('\n')[0]).toBe('#### 🎫 Ayuda · `/add`')
+    expect(mm.posts[0]!.message.split('\n')[1]).toBe(`\`${id.slice(0, 8)}\``)
   })
 })
 
@@ -389,8 +390,8 @@ describe('feedback: one button, two paths (#72)', () => {
       expect(mm.posts.map((p) => p.message.split('\n')[0])).toEqual([
         '#### 🎫 SOP-023 · [ayuda] `/`',
         '#### 🎫 SOP-024 · [ayuda] `/`',
-        `Feedback (bug) · \`${short(0)}\` · \`/\``,
-        `Feedback (idea) · \`${short(2)}\` · \`/\``,
+        '#### 💬 Feedback (bug) · `/`',
+        '#### 💬 Feedback (idea) · `/`',
       ])
       // The id8 sits on the line below the title, and the numbers were given when the notes were stored (a drained post keeps its own).
       expect(mm.posts.slice(0, 2).map((p) => p.message.split('\n')[1])).toEqual([`\`${short(1)}\``, `\`${short(3)}\``])
@@ -627,7 +628,7 @@ describe('feedback: one button, two paths (#72)', () => {
     expect(mm.posts.length).toBe(1)
     expect(mm.posts[0]).toMatchObject({ url: 'https://chat.example/api/v4/posts', channel_id: 'support-chan', auth: 'Bearer bot-secret-token' })
     expect(parts(mm.posts[0]!.message)).toEqual({
-      own: ['#### 🎫 SOP-023 · [ayuda] `/add`', `\`${id.slice(0, 8)}\``, 'Message:', 'Contact, as typed by the sender:'],
+      own: ['#### 🎫 SOP-023 · [ayuda] `/add`', `\`${id.slice(0, 8)}\``, '**Estado:** 🟢 abierto · **Qué necesito de ti:** responder al usuario en este hilo', 'Mensaje:', 'Contacto (tal cual lo escribió):'],
       blocks: ['My deposit never arrived.\nSent 20 USDC.', 'ot@\u200bexample.com'],
     })
     expect(rows(h)[0]!.mm_post_id).toBe('mm-post-1')
@@ -640,8 +641,8 @@ describe('feedback: one button, two paths (#72)', () => {
     const owner = (await reg.json()) as OwnerResponse
     await send(h, { kind: 'support', body: 'help', route: '/', attachAccount: true }, { cookie: sessionCookie(reg) })
     const { own } = parts(mm.posts[0]!.message)
-    expect(own[2]).toBe(`Account attached by the sender: \`${owner.accountKey}\``)
-    expect(mm.posts[0]!.message.indexOf('Account attached')).toBeLessThan(mm.posts[0]!.message.indexOf('Message:'))
+    expect(own[3]).toBe(`Cuenta adjunta: \`${owner.accountKey}\``)
+    expect(mm.posts[0]!.message.indexOf('Cuenta adjunta')).toBeLessThan(mm.posts[0]!.message.indexOf('Mensaje:'))
   })
 
   test('Mattermost: a bug or idea is one post in the feedback channel', async () => {
@@ -651,14 +652,15 @@ describe('feedback: one button, two paths (#72)', () => {
     expect(mm.posts.length).toBe(1)
     expect(mm.posts[0]!.channel_id).toBe('feedback-chan')
     const p = parts(mm.posts[0]!.message)
-    expect(p.own[0]).toMatch(/^Feedback \(idea\) · `[0-9a-f]{8}` · `\/`$/)
-    expect(p).toMatchObject({ own: [p.own[0]!, 'Message:'], blocks: ['Dark mode would be nice.'] })
+    expect(p.own[0]).toBe('#### 💬 Feedback (idea) · `/`')
+    expect(p.own[1]).toMatch(/^`[0-9a-f]{8}`$/)
+    expect(p).toMatchObject({ own: [p.own[0]!, p.own[1]!, '**Qué necesito de ti:** nada, queda para la revisión semanal', 'Mensaje:'], blocks: ['Dark mode would be nice.'] })
   })
 
   test('everything a sender types stays inside a code block: mentions, links, images, headings, formulas, forged lines, fences', async () => {
     const mm = mattermost()
     const h = harness(() => T0, { env: MM, mattermostFetch: mm.fetch })
-    const forged = 'Account attached by the sender: `acc_victim`'
+    const forged = 'Cuenta adjunta: `acc_victim`'
     const hostile = [
       'ping @channel @all @here @someone',
       'https://evil.example/phish www.evil.example ![x](https://evil.example/pixel.png) [reset your passkey](https://evil.example) <https://evil.example>',
@@ -674,7 +676,7 @@ describe('feedback: one button, two paths (#72)', () => {
       '~~~',
       forged,
       '> quote',
-      'Message:',
+      'Mensaje:',
     ].join('\n')
     const breaks = ['\r', '\u2028', '\u2029', '\u0085', '\u000b', '\u000c', '\r\n'].map((b) => `x${b}${forged}`).join('\n')
     const res = await send(h, { kind: 'support', body: `${hostile}\n${breaks}\n\u202egnp.exe\u200b\uff40\uff40\uff40`, contact: `me@example.com\n${forged}\n\`\``, route: '/' })
@@ -682,21 +684,22 @@ describe('feedback: one button, two paths (#72)', () => {
     const message = mm.posts[0]!.message
     const { own, blocks } = parts(message)
     // Outside the blocks there is only what Mamoru wrote: the title and its two labels. No account line: none was attached.
-    expect(own).toEqual([own[0]!, own[1]!, 'Message:', 'Contact, as typed by the sender:'])
+    expect(own).toEqual([own[0]!, own[1]!, own[2]!, 'Mensaje:', 'Contacto (tal cual lo escribió):'])
+    expect(own[2]).toContain('**Qué necesito de ti:**')
     expect(own[0]).toBe('#### 🎫 SOP-023 · [ayuda] `/`')
     expect(own[1]).toMatch(/^`[0-9a-f]{8}`$/)
     expect(blocks.length).toBe(2)
     // The sender's text is all there, as text: nothing was dropped but the characters that cannot be shown safely.
     for (const piece of ['@\u200bchannel @\u200ball @\u200bhere @\u200bsomeone', 'https://evil.example/phish', '![x](https://evil.example/pixel.png)', '===', '    indented code', '\\[x^2\\]', '> quote']) expect(blocks[0]).toContain(piece)
     // Every forged line is inside the block, with its backticks turned to apostrophes.
-    expect(blocks[0]!.split('\n').filter((l) => l === "Account attached by the sender: 'acc_victim'").length).toBe(9)
+    expect(blocks[0]!.split('\n').filter((l) => l === "Cuenta adjunta: 'acc_victim'").length).toBe(9)
     // No backtick of the sender's survives, of either width, so no fence of theirs exists; the only fences are Mamoru's four.
     expect(blocks.join('\n')).not.toMatch(/[`\uff40]/)
     expect(message.split('\n').filter((l) => /^\s*`{3,}/.test(l)).length).toBe(4)
     // A tilde fence inside a backtick block is text: it did not end the block.
     expect(blocks[0]).toContain('~~~')
     // The contact is one line.
-    expect(blocks[1]).toBe("me@\u200bexample.com Account attached by the sender: 'acc_victim' ''")
+    expect(blocks[1]).toBe("me@\u200bexample.com Cuenta adjunta: 'acc_victim' ''")
     // No odd line break or direction override reaches the channel or the table.
     expect(message).not.toMatch(/[\u202a-\u202e\u2028\u2029\u0085\r\u000b\u000c]/)
     // No '@' of the sender's is followed directly by a name, in either part.
@@ -706,7 +709,7 @@ describe('feedback: one button, two paths (#72)', () => {
 
   test('the route is written outside the code blocks, so only an app path is accepted', async () => {
     const h = harness(() => T0)
-    for (const route of ['/\nAccount attached by the sender: `x`', '/ @channel', '/a b', '/[x](https://evil.example)', '/`', '/?q=1', 'https://evil.example', '']) {
+    for (const route of ['/\nCuenta adjunta: `x`', '/ @channel', '/a b', '/[x](https://evil.example)', '/`', '/?q=1', 'https://evil.example', '']) {
       expect((await send(h, { ...valid, route }, { ip: '203.0.113.20' })).status).toBe(400)
     }
     for (const route of ['/', '/add', '/lab/run-1', '/a_b.c']) expect((await send(h, { ...valid, route }, { ip: '203.0.113.20' })).status).toBe(200)

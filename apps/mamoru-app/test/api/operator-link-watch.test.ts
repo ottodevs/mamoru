@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { memoryD1 } from './d1.ts'
-import { DOWN_AFTER_MS, REMIND_EVERY_MS, probeOperator, runOperatorLinkWatch, watchOne } from '../../src/api/operator-link-watch.ts'
+import { type Alert, type Delivery, DOWN_AFTER_MS, REMIND_EVERY_MS, probeOperator, runOperatorLinkWatch, watchOne } from '../../src/api/operator-link-watch.ts'
 import type { Env } from '../../src/api/env.ts'
 import type { OperatorFetch } from '../../src/api/yield-ledger.ts'
 
@@ -9,9 +9,12 @@ const at = (ms: number) => new Date(T0.getTime() + ms)
 const DOWN = { up: false as const, reason: 'timeout' }
 const UP = { up: true as const }
 
+/** `sent` holds the chat text; `edits` the post id each alert asked to rewrite (null = a new post); a delivered alert gets the post id `p<n>` unless it edited one. */
 function recorder(deliver = true) {
   const sent: string[] = []
-  return { sent, notify: async (t: string) => (sent.push(t), deliver) }
+  const edits: (string | null)[] = []
+  const notify = async (a: Alert): Promise<Delivery> => (sent.push(a.chat), edits.push(a.editPostId ?? null), { delivered: deliver, postId: deliver ? (a.editPostId ?? `p${sent.length}`) : null })
+  return { sent, edits, notify }
 }
 
 describe('probeOperator (otto/mamoru#207)', () => {
@@ -46,13 +49,14 @@ describe('watchOne (otto/mamoru#207)', () => {
     await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS))
     await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS + 10 * 60_000))
     expect(r.sent).toHaveLength(1)
-    expect(r.sent[0]).toContain('Base operator for 15 min')
+    expect(r.sent[0]).toContain('Operador de Base inalcanzable')
+    expect(r.sent[0]).toContain('desde hace 15 min')
     await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS))
     expect(r.sent).toHaveLength(2)
     await watchOne(db, 8453, UP, r.notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS + 60_000))
     await watchOne(db, 8453, UP, r.notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS + 120_000))
     expect(r.sent).toHaveLength(3)
-    expect(r.sent[2]).toContain('reaches the Base operator again')
+    expect(r.sent[2]).toContain('Operador de Base recuperado')
   })
 
   test('two runs on the same tick (prod and beta) post each transition once', async () => {
@@ -61,7 +65,7 @@ describe('watchOne (otto/mamoru#207)', () => {
     await watchOne(db, 143, DOWN, r.notify, at(0))
     await Promise.all([watchOne(db, 143, DOWN, r.notify, at(DOWN_AFTER_MS)), watchOne(db, 143, DOWN, r.notify, at(DOWN_AFTER_MS))])
     expect(r.sent).toHaveLength(1)
-    expect(r.sent[0]).toContain('Monad operator')
+    expect(r.sent[0]).toContain('Operador de Monad')
     await Promise.all([watchOne(db, 143, UP, r.notify, at(DOWN_AFTER_MS + 60_000)), watchOne(db, 143, UP, r.notify, at(DOWN_AFTER_MS + 60_000))])
     expect(r.sent).toHaveLength(2)
   })
@@ -90,7 +94,7 @@ describe('watchOne delivery failures (review of PR #132)', () => {
     await watchOne(db, 8453, UP, ok.notify, at(DOWN_AFTER_MS + 120_000))
     await watchOne(db, 8453, UP, ok.notify, at(DOWN_AFTER_MS + 180_000))
     expect(ok.sent).toHaveLength(2)
-    expect(ok.sent[1]).toContain('reaches the Base operator again')
+    expect(ok.sent[1]).toContain('Operador de Base recuperado')
   })
 
   test('a failed reminder keeps the first delivery: the recovery is still sent and the reminder retried', async () => {
@@ -105,7 +109,7 @@ describe('watchOne delivery failures (review of PR #132)', () => {
     expect(ok.sent).toHaveLength(2)
     await watchOne(db, 8453, UP, ok.notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS + 20 * 60_000))
     expect(ok.sent).toHaveLength(3)
-    expect(ok.sent[2]).toContain('again')
+    expect(ok.sent[2]).toContain('recuperado')
   })
 
   test('a failed reminder followed by recovery still sends the recovery', async () => {
@@ -116,7 +120,7 @@ describe('watchOne delivery failures (review of PR #132)', () => {
     await watchOne(db, 8453, DOWN, recorder(false).notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS))
     await watchOne(db, 8453, UP, ok.notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS + 60_000))
     expect(ok.sent).toHaveLength(2)
-    expect(ok.sent[1]).toContain('again')
+    expect(ok.sent[1]).toContain('recuperado')
   })
 })
 
@@ -129,7 +133,7 @@ describe('watchOne races (review round 2 of PR #132)', () => {
     let release!: () => void
     const gate = new Promise<void>((r) => (release = r))
     // The "down" counts as delivered only when its send returns, so the order in `sent` is the order users see.
-    const slow = async (t: string) => (await gate, ok.sent.push(t), true)
+    const slow = async (a: Alert): Promise<Delivery> => (await gate, ok.sent.push(a.chat), { delivered: true, postId: 'slow1' })
     const a = watchOne(db, 8453, DOWN, slow, at(DOWN_AFTER_MS))
     await new Promise((r) => setTimeout(r, 0))
     await watchOne(db, 8453, UP, ok.notify, at(DOWN_AFTER_MS + 1))
@@ -138,21 +142,21 @@ describe('watchOne races (review round 2 of PR #132)', () => {
     await a
     await watchOne(db, 8453, UP, ok.notify, at(DOWN_AFTER_MS + 10 * 60_000))
     expect(ok.sent).toHaveLength(2)
-    expect(ok.sent[0]).toContain('cannot reach')
-    expect(ok.sent[1]).toContain('again')
+    expect(ok.sent[0]).toContain('inalcanzable')
+    expect(ok.sent[1]).toContain('recuperado')
   })
 
   test('a "down" whose run died mid-send holds a "recovered" back for at most INFLIGHT_MAX_MS', async () => {
     const db = memoryD1()
     const ok = recorder()
     await watchOne(db, 8453, DOWN, ok.notify, at(0))
-    void watchOne(db, 8453, DOWN, () => new Promise<boolean>(() => {}), at(DOWN_AFTER_MS))
+    void watchOne(db, 8453, DOWN, () => new Promise<Delivery>(() => {}), at(DOWN_AFTER_MS))
     await new Promise((r) => setTimeout(r, 0))
     await watchOne(db, 8453, UP, ok.notify, at(DOWN_AFTER_MS + 1))
     expect(ok.sent).toEqual([])
     await watchOne(db, 8453, UP, ok.notify, at(DOWN_AFTER_MS + 10 * 60_000))
     expect(ok.sent).toHaveLength(1)
-    expect(ok.sent[0]).toContain('again')
+    expect(ok.sent[0]).toContain('recuperado')
   })
 
   test('a later outage does not replace an undelivered recovery', async () => {
@@ -168,9 +172,9 @@ describe('watchOne races (review round 2 of PR #132)', () => {
     await watchOne(db, 8453, UP, ok.notify, at(t1 + DOWN_AFTER_MS + 60_000))
     const pending = db.raw.query('SELECT recovery_pending FROM operator_link_watch WHERE chain_id = 8453').get() as { recovery_pending: string | null }
     expect(pending.recovery_pending).toBeNull()
-    const recovered = ok.sent.filter((t) => t.includes('again'))
+    const recovered = ok.sent.filter((t) => t.includes('recuperado'))
     expect(recovered).toHaveLength(1)
-    expect(recovered[0]).toContain('began 33 min ago')
+    expect(recovered[0]).toContain('empezó hace 33 min')
   })
 })
 
@@ -179,11 +183,11 @@ describe('watchOne lost sends (review round 4 of PR #132)', () => {
     const db = memoryD1()
     const ok = recorder()
     await watchOne(db, 8453, DOWN, ok.notify, at(0))
-    void watchOne(db, 8453, DOWN, () => new Promise<boolean>(() => {}), at(DOWN_AFTER_MS))
+    void watchOne(db, 8453, DOWN, () => new Promise<Delivery>(() => {}), at(DOWN_AFTER_MS))
     await new Promise((r) => setTimeout(r, 0))
     await watchOne(db, 8453, DOWN, ok.notify, at(DOWN_AFTER_MS + 10 * 60_000))
     expect(ok.sent).toHaveLength(1)
-    expect(ok.sent[0]).toContain('cannot reach')
+    expect(ok.sent[0]).toContain('inalcanzable')
   })
 
   test('no "recovered" when the only "down" in flight during the recovery was not delivered', async () => {
@@ -192,7 +196,7 @@ describe('watchOne lost sends (review round 4 of PR #132)', () => {
     await watchOne(db, 8453, DOWN, ok.notify, at(0))
     let release!: () => void
     const gate = new Promise<void>((r) => (release = r))
-    const a = watchOne(db, 8453, DOWN, async () => (await gate, false), at(DOWN_AFTER_MS))
+    const a = watchOne(db, 8453, DOWN, async (): Promise<Delivery> => (await gate, { delivered: false }), at(DOWN_AFTER_MS))
     await new Promise((r) => setTimeout(r, 0))
     await watchOne(db, 8453, UP, ok.notify, at(DOWN_AFTER_MS + 1))
     release()
@@ -202,13 +206,66 @@ describe('watchOne lost sends (review round 4 of PR #132)', () => {
   })
 })
 
-describe('runOperatorLinkWatch (otto/mamoru#207)', () => {
-  test('probes each configured chain and posts to Mattermost and Telegram without leaking the operator URL', async () => {
+describe('alert edits instead of new posts (otto/mamoru#525)', () => {
+  test('the reminder and the recovery rewrite the first alert; only the first is a new post', async () => {
     const db = memoryD1()
-    const posts: { url: string; body: string }[] = []
+    const r = recorder()
+    await watchOne(db, 8453, DOWN, r.notify, at(0))
+    await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS))
+    await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS))
+    await watchOne(db, 8453, UP, r.notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS + 60_000))
+    expect(r.edits).toEqual([null, 'p1', 'p1'])
+    expect(r.sent[1]).toContain('desde hace 6.3 h')
+    expect(r.sent[2]).toStartWith('#### ✅ Operador de Base recuperado')
+    const row = db.raw.query('SELECT alert_post_id FROM operator_link_watch WHERE chain_id = 8453').get() as { alert_post_id: string | null }
+    expect(row.alert_post_id).toBeNull()
+  })
+
+  test('a new outage after a recovery starts a new post', async () => {
+    const db = memoryD1()
+    const r = recorder()
+    await watchOne(db, 8453, DOWN, r.notify, at(0))
+    await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS))
+    await watchOne(db, 8453, UP, r.notify, at(DOWN_AFTER_MS + 60_000))
+    const t1 = DOWN_AFTER_MS + 2 * 60_000
+    await watchOne(db, 8453, DOWN, r.notify, at(t1))
+    await watchOne(db, 8453, DOWN, r.notify, at(t1 + DOWN_AFTER_MS))
+    expect(r.edits).toEqual([null, 'p1', null])
+  })
+
+  test('the card is compact: at most 8 lines, the ask is last, the heading carries the icon', async () => {
+    const db = memoryD1()
+    const r = recorder()
+    await watchOne(db, 8453, DOWN, r.notify, at(0))
+    await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS))
+    const lines = r.sent[0]!.split('\n')
+    expect(lines.length).toBeLessThanOrEqual(8)
+    expect(lines[0]).toBe('#### 🔴 Operador de Base inalcanzable · app')
+    expect(lines.at(-1)).toStartWith('**Qué necesito de ti:**')
+  })
+
+  test('without the alert_post_id column it behaves as before: every alert is a new post', async () => {
+    const db = memoryD1()
+    db.raw.exec('ALTER TABLE operator_link_watch DROP COLUMN alert_post_id')
+    const r = recorder()
+    await watchOne(db, 8453, DOWN, r.notify, at(0))
+    await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS))
+    await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS))
+    await watchOne(db, 8453, UP, r.notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS + 60_000))
+    expect(r.sent).toHaveLength(3)
+    expect(r.edits).toEqual([null, null, null])
+  })
+})
+
+describe('runOperatorLinkWatch (otto/mamoru#207)', () => {
+  function world(opts: { patchStatus?: number } = {}) {
+    const db = memoryD1()
+    let baseUp = false
+    const posts: { method: string; url: string; body: string }[] = []
     const fetcher: OperatorFetch = async (url, init) => {
-      if (url.endsWith('/health')) return url.startsWith('https://base-op') ? new Response('', { status: 530 }) : new Response(JSON.stringify({ ok: true, chainId: 143 }))
-      posts.push({ url, body: String(init.body) })
+      if (url.endsWith('/health')) return !baseUp && url.startsWith('https://base-op') ? new Response('', { status: 530 }) : new Response(JSON.stringify({ ok: true, chainId: url.startsWith('https://base-op') ? 8453 : 143 }))
+      posts.push({ method: String(init.method), url, body: String(init.body) })
+      if (init.method === 'PUT' && opts.patchStatus) return new Response('{}', { status: opts.patchStatus })
       return new Response('{"id":"p1","ok":true}', { status: 200 })
     }
     const env = {
@@ -221,14 +278,43 @@ describe('runOperatorLinkWatch (otto/mamoru#207)', () => {
       TELEGRAM_BOT_TOKEN: 'tg',
       TELEGRAM_ALERT_CHAT_ID: '42',
     } as Env
+    return { db, posts, env, fetcher, up: () => (baseUp = true) }
+  }
+
+  test('probes each configured chain and posts to Mattermost and Telegram without leaking the operator URL', async () => {
+    const { db, posts, env, fetcher } = world()
     await runOperatorLinkWatch(env, fetcher, at(0))
     await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS))
     expect(posts.map((p) => p.url)).toEqual(['https://mm.example/api/v4/posts', 'https://api.telegram.org/bottg/sendMessage'])
     for (const p of posts) {
-      expect(p.body).toContain('Base operator')
+      expect(p.body).toContain('Base')
       expect(p.body).not.toContain('trycloudflare')
     }
-    const rows = db.raw.query('SELECT chain_id, down_since FROM operator_link_watch ORDER BY chain_id').all()
-    expect(rows).toEqual([{ chain_id: 143, down_since: null }, { chain_id: 8453, down_since: T0.toISOString() }])
+    expect(posts[0]!.body).toContain('Operador de Base inalcanzable')
+    expect(posts[1]!.body).toContain('cannot reach the Base operator')
+    const rows = db.raw.query('SELECT chain_id, down_since, alert_post_id FROM operator_link_watch ORDER BY chain_id').all()
+    expect(rows).toEqual([{ chain_id: 143, down_since: null, alert_post_id: null }, { chain_id: 8453, down_since: T0.toISOString(), alert_post_id: 'p1' }])
+  })
+
+  test('the recovery is a PUT on the first post in the chat and a separate message on Telegram', async () => {
+    const { posts, env, fetcher, up } = world()
+    await runOperatorLinkWatch(env, fetcher, at(0))
+    await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS))
+    posts.length = 0
+    up()
+    await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS + 60_000))
+    expect(posts.map((p) => `${p.method} ${p.url}`)).toEqual(['PUT https://mm.example/api/v4/posts/p1/patch', 'POST https://api.telegram.org/bottg/sendMessage'])
+    expect(posts[0]!.body).toContain('✅ Operador de Base recuperado')
+    expect(posts[1]!.body).toContain('reaches the Base operator again')
+  })
+
+  test('an edit Mattermost refuses (post gone) falls back to a new post', async () => {
+    const { posts, env, fetcher, up } = world({ patchStatus: 404 })
+    await runOperatorLinkWatch(env, fetcher, at(0))
+    await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS))
+    posts.length = 0
+    up()
+    await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS + 60_000))
+    expect(posts.map((p) => `${p.method} ${p.url}`)).toEqual(['PUT https://mm.example/api/v4/posts/p1/patch', 'POST https://mm.example/api/v4/posts', 'POST https://api.telegram.org/bottg/sendMessage'])
   })
 })

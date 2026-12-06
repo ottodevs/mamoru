@@ -90,20 +90,24 @@ async function caseOf(db: Db, feedbackId: string): Promise<number | null> {
   }
 }
 
-/** Mamoru's own lines first, then what the sender typed, each part under a label Mamoru wrote and inside a code block. */
-function message(title: string, n: Note): string {
-  const lines = [title]
-  if (n.accountKey) lines.push(`Account attached by the sender: \`${n.accountKey}\``)
-  lines.push('Message:', block(n.body))
-  if (n.contact) lines.push('Contact, as typed by the sender:', block(n.contact.replace(/\s+/g, ' ')))
+/**
+ * Mamoru's own lines first (heading, short id, what is needed from staff, account), then what the sender typed,
+ * each part under a label Mamoru wrote and inside a code block.
+ */
+function message(heading: string, ask: string, n: Note): string {
+  const lines = [`${heading}\n\`${n.id.slice(0, 8)}\``, ask]
+  if (n.accountKey) lines.push(`Cuenta adjunta: \`${n.accountKey}\``)
+  lines.push('Mensaje:', block(n.body))
+  if (n.contact) lines.push('Contacto (tal cual lo escribió):', block(n.contact.replace(/\s+/g, ' ')))
   return lines.join('\n')
 }
 
+const SUPPORT_ASK = '**Estado:** 🟢 abierto · **Qué necesito de ti:** responder al usuario en este hilo'
+const FEEDBACK_ASK = '**Qué necesito de ti:** nada, queda para la revisión semanal'
+
 const supportMessage = (n: Note) =>
-  typeof n.caseNo === 'number'
-    ? message(`#### 🎫 ${caseId(n.caseNo)} · [ayuda] \`${n.route}\`\n\`${n.id.slice(0, 8)}\``, n)
-    : message(`Support request · \`${n.id.slice(0, 8)}\` · \`${n.route}\``, n)
-const feedbackMessage = (n: Note) => message(`Feedback (${n.kind}) · \`${n.id.slice(0, 8)}\` · \`${n.route}\``, n)
+  message(typeof n.caseNo === 'number' ? `#### 🎫 ${caseId(n.caseNo)} · [ayuda] \`${n.route}\`` : `#### 🎫 Ayuda · \`${n.route}\``, SUPPORT_ASK, n)
+const feedbackMessage = (n: Note) => message(`#### 💬 Feedback (${n.kind}) · \`${n.route}\``, FEEDBACK_ASK, n)
 
 export const MATTERMOST_TIMEOUT_MS = 5_000
 /** Notes posted after each accepted one, and by each run of the cron. */

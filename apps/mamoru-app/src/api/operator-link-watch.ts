@@ -9,9 +9,14 @@
 // REMIND_EVERY_MS while it lasts, and one "recovered" message when a probe answers again (only if a "down" was
 // delivered; a blip shorter than DOWN_AFTER_MS says nothing). Channels: Mattermost #mamoru-ops and, if set,
 // Telegram — Mattermost itself runs on lady, so Telegram is the path that survives a lady outage. Never throws.
+//
+// Chat text (otto/mamoru#525): a compact Markdown card (heading with icon, one summary line, at most 3 facts, what
+// is needed from whom). The id of the "down" post is kept in operator_link_watch.alert_post_id; a reminder and the
+// "recovered" EDIT that post (PUT /api/v4/posts/{id}/patch) instead of adding new ones. No id (column not migrated
+// yet, post gone, edit refused): a new post, as before. Telegram has no edit here and keeps its own plain messages.
 
 import { BASE_CHAIN, MONAD_CHAIN, SUPPORTED_CHAINS } from '@mamoru/domain'
-import type { Db, Env } from './env.ts'
+import type { Db, DbValue, Env } from './env.ts'
 import type { OperatorFetch } from './yield-ledger.ts'
 
 export const DOWN_AFTER_MS = 15 * 60_000
@@ -47,24 +52,41 @@ export async function probeOperator(url: string, chainId: number, fetcher: Opera
   }
 }
 
-type Notify = (text: string) => Promise<boolean>
+/** What one alert says on each channel. `editPostId` is the chat post to rewrite instead of adding a new one. */
+export type Alert = { chat: string; telegram: string; editPostId?: string | null }
+export type Delivery = { delivered: boolean; postId?: string | null }
+type Notify = (alert: Alert) => Promise<Delivery>
 
-/** Posts to every configured channel; true when at least one took it. Tokens never reach the log. */
+/** Posts to every configured channel; delivered when at least one took it. Tokens never reach the log. */
 export function notifier(env: Env, fetcher: OperatorFetch): Notify {
-  return async (text) => {
+  return async ({ chat, telegram, editPostId }) => {
     let delivered = false
+    let postId: string | null = null
     if (env.MATTERMOST_URL && env.MATTERMOST_BOT_TOKEN && env.MATTERMOST_OPS_CHANNEL_ID) {
-      try {
-        const res = await fetcher(`${env.MATTERMOST_URL.replace(/\/+$/, '')}/api/v4/posts`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', accept: 'application/json', authorization: `Bearer ${env.MATTERMOST_BOT_TOKEN}` },
-          body: JSON.stringify({ channel_id: env.MATTERMOST_OPS_CHANNEL_ID, message: text }),
-          signal: AbortSignal.timeout(POST_TIMEOUT_MS),
-        })
-        if (res.ok) delivered = true
-        else console.error('operator-link-watch: mattermost http', res.status)
-      } catch {
-        console.error('operator-link-watch: mattermost post failed')
+      const base = `${env.MATTERMOST_URL.replace(/\/+$/, '')}/api/v4/posts`
+      const headers = { 'content-type': 'application/json', accept: 'application/json', authorization: `Bearer ${env.MATTERMOST_BOT_TOKEN}` }
+      if (editPostId) {
+        try {
+          const res = await fetcher(`${base}/${encodeURIComponent(editPostId)}/patch`, { method: 'PUT', headers, body: JSON.stringify({ message: chat }), signal: AbortSignal.timeout(POST_TIMEOUT_MS) })
+          if (res.ok) {
+            delivered = true
+            postId = editPostId
+          } else console.error('operator-link-watch: mattermost edit http', res.status)
+        } catch {
+          console.error('operator-link-watch: mattermost edit failed')
+        }
+      }
+      if (!delivered) {
+        try {
+          const res = await fetcher(base, { method: 'POST', headers, body: JSON.stringify({ channel_id: env.MATTERMOST_OPS_CHANNEL_ID, message: chat }), signal: AbortSignal.timeout(POST_TIMEOUT_MS) })
+          if (res.ok) {
+            delivered = true
+            const data = (await res.json().catch(() => null)) as { id?: unknown } | null
+            postId = typeof data?.id === 'string' && data.id !== '' ? data.id : null
+          } else console.error('operator-link-watch: mattermost http', res.status)
+        } catch {
+          console.error('operator-link-watch: mattermost post failed')
+        }
       }
     }
     if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_ALERT_CHAT_ID) {
@@ -72,7 +94,7 @@ export function notifier(env: Env, fetcher: OperatorFetch): Notify {
         const res = await fetcher(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ chat_id: env.TELEGRAM_ALERT_CHAT_ID, text, disable_web_page_preview: true }),
+          body: JSON.stringify({ chat_id: env.TELEGRAM_ALERT_CHAT_ID, text: telegram, disable_web_page_preview: true }),
           signal: AbortSignal.timeout(POST_TIMEOUT_MS),
         })
         if (res.ok) delivered = true
@@ -81,7 +103,7 @@ export function notifier(env: Env, fetcher: OperatorFetch): Notify {
         console.error('operator-link-watch: telegram post failed')
       }
     }
-    return delivered
+    return { delivered, postId }
   }
 }
 
@@ -90,7 +112,13 @@ function minutes(ms: number): string {
   return m < 120 ? `${m} min` : `${(m / 60).toFixed(1)} h`
 }
 
-type WatchRow = { down_since: string | null; last_alert_at: string | null; alerted: number; alert_inflight: string | null; recovery_pending: string | null }
+type WatchRow = { down_since: string | null; last_alert_at: string | null; alerted: number; alert_inflight: string | null; recovery_pending: string | null; alert_post_id?: string | null }
+
+const NO_COLUMN = /no such column/i
+
+/** The chat card of an alert: heading, one line, facts, what is needed. */
+const card = (icon: string, title: string, summary: string, facts: string[], ask: string) =>
+  [`#### ${icon} ${title} · app`, summary, ...facts.map((f) => `- ${f}`), `**Qué necesito de ti:** ${ask}`].join('\n')
 
 // A "recovered" waits this long at most for an in-flight "down" (POST_TIMEOUT_MS per channel, two channels) before
 // it treats that send's run as dead.
@@ -106,7 +134,29 @@ export async function watchOne(db: Db, chainId: number, probe: { up: true } | { 
   const name = chainName(chainId)
   const at = now.toISOString()
   await db.prepare(`INSERT INTO operator_link_watch (chain_id, checked_at) VALUES (?, ?) ON CONFLICT(chain_id) DO UPDATE SET checked_at = excluded.checked_at`).bind(chainId, at).run()
-  const read = () => db.prepare(`SELECT down_since, last_alert_at, alerted, alert_inflight, recovery_pending FROM operator_link_watch WHERE chain_id = ?`).bind(chainId).first<WatchRow>()
+  // alert_post_id (otto/mamoru#525) may not be migrated yet: then it is simply never known and every alert is a new post.
+  let postIdColumn = true
+  const read = async () => {
+    if (postIdColumn) {
+      try {
+        return await db.prepare(`SELECT down_since, last_alert_at, alerted, alert_inflight, recovery_pending, alert_post_id FROM operator_link_watch WHERE chain_id = ?`).bind(chainId).first<WatchRow>()
+      } catch (e) {
+        if (!NO_COLUMN.test(e instanceof Error ? e.message : String(e))) throw e
+        postIdColumn = false
+      }
+    }
+    return db.prepare(`SELECT down_since, last_alert_at, alerted, alert_inflight, recovery_pending FROM operator_link_watch WHERE chain_id = ?`).bind(chainId).first<WatchRow>()
+  }
+  /** Never throws: a lost post id only costs a new post instead of an edit. */
+  const setPostId = async (sql: string, ...binds: DbValue[]) => {
+    if (!postIdColumn) return
+    try {
+      await db.prepare(sql).bind(...binds).run()
+    } catch (e) {
+      if (NO_COLUMN.test(e instanceof Error ? e.message : String(e))) postIdColumn = false
+      else console.error('operator-link-watch: could not keep the alert post id')
+    }
+  }
 
   if (probe.up) {
     let row = await read()
@@ -132,8 +182,15 @@ export async function watchOne(db: Db, chainId: number, probe: { up: true } | { 
       .bind(chainId, pending, new Date(now.getTime() - INFLIGHT_MAX_MS).toISOString())
       .first()
     if (!claimed) return
-    const sent = await notify(`:white_check_mark: Mamoru: the Worker reaches the ${name} operator again (the outage began ${minutes(now.getTime() - Date.parse(pending))} ago).`)
-    if (!sent) await db.prepare(`UPDATE operator_link_watch SET recovery_pending = ? WHERE chain_id = ? AND recovery_pending IS NULL`).bind(pending, chainId).run()
+    const editPostId = row?.alert_post_id ?? null
+    const ago = minutes(now.getTime() - Date.parse(pending))
+    const sent = await notify({
+      chat: card('✅', `Operador de ${name} recuperado`, `El Worker vuelve a alcanzar al operador; la caída empezó hace ${ago}.`, [], 'nada, se vigila solo'),
+      telegram: `:white_check_mark: Mamoru: the Worker reaches the ${name} operator again (the outage began ${ago} ago).`,
+      editPostId,
+    })
+    if (!sent.delivered) await db.prepare(`UPDATE operator_link_watch SET recovery_pending = ? WHERE chain_id = ? AND recovery_pending IS NULL`).bind(pending, chainId).run()
+    else if (editPostId) await setPostId(`UPDATE operator_link_watch SET alert_post_id = NULL WHERE chain_id = ? AND alert_post_id = ? AND down_since IS NULL`, chainId, editPostId)
     return
   }
 
@@ -154,10 +211,26 @@ export async function watchOne(db: Db, chainId: number, probe: { up: true } | { 
     .bind(at, at, chainId, row.down_since, row.last_alert_at)
     .first()
   if (!claimed) return
-  const text =
-    `:rotating_light: Mamoru: the Worker cannot reach the ${name} operator for ${minutes(now.getTime() - Date.parse(row.down_since))} ` +
-    `(last probe: ${probe.reason}). Users see "Could not load your balance". Check the operator tunnel on lady (otto/mamoru#205).`
-  const delivered = await notify(text)
+  const for_ = minutes(now.getTime() - Date.parse(row.down_since))
+  const sent = await notify({
+    chat: card(
+      '🔴',
+      `Operador de ${name} inalcanzable`,
+      `El Worker no alcanza al operador desde hace ${for_}; los usuarios ven «No se pudo cargar tu saldo».`,
+      [`Último sondeo: ${probe.reason}`, 'Este mismo aviso se actualiza mientras dure'],
+      'Ot, revisar el túnel del operador en lady (otto/mamoru#205)',
+    ),
+    telegram:
+      `:rotating_light: Mamoru: the Worker cannot reach the ${name} operator for ${for_} ` +
+      `(last probe: ${probe.reason}). Users see "Could not load your balance". Check the operator tunnel on lady (otto/mamoru#205).`,
+    // The reminder rewrites the first alert of this outage; the first alert has no post to rewrite.
+    editPostId: row.alerted === 1 ? row.alert_post_id ?? null : null,
+  })
+  const delivered = sent.delivered
+  // Kept only while no recovery is pending: a pending "recovered" of an older outage still owns the id it was claimed with.
+  if (delivered && sent.postId && sent.postId !== row.alert_post_id) {
+    await setPostId(`UPDATE operator_link_watch SET alert_post_id = ? WHERE chain_id = ? AND down_since = ? AND recovery_pending IS NULL`, sent.postId, chainId, row.down_since)
+  }
   await db.prepare(`UPDATE operator_link_watch SET alert_inflight = NULL WHERE chain_id = ? AND alert_inflight = ?`).bind(chainId, at).run()
   if (delivered) {
     await db.prepare(`UPDATE operator_link_watch SET alerted = 1 WHERE chain_id = ? AND down_since = ?`).bind(chainId, row.down_since).run()
