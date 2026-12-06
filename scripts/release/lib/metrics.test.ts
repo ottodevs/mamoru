@@ -13,6 +13,7 @@ describe('verdictsOf', () => {
         c('2026-12-03T11:00:00Z', '**Independent review: NO-GO** (Codex `gpt`, at `abc1234`, via `bun run review:pr`)'),
         c('2026-12-03T12:00:00Z', '**Independent review: APTO** (peer gate: two reviewers, both APTO) at `516eb07`'),
         c('2026-12-03T12:30:00Z', '**Independent review: APTO**', 'someone'),
+        c('2026-12-03T12:35:00Z', '**Independent review: APTO** (merge gate, at `abc1234`).'),
         c('2026-12-03T12:40:00Z', 'Peer gate NO APTO on round 2'),
         c('2026-12-03T12:50:00Z', 'Independent review round 3: NO APTO (opus), APTO (argon)'),
       ],
@@ -21,6 +22,7 @@ describe('verdictsOf', () => {
     expect(v).toEqual([
       { at: '2026-12-03T11:00:00Z', apto: false },
       { at: '2026-12-03T12:00:00Z', apto: true },
+      { at: '2026-12-03T12:35:00Z', apto: true },
       { at: '2026-12-03T12:50:00Z', apto: false },
       { at: '2026-12-03T13:00:00Z', apto: true },
     ])

@@ -23,7 +23,7 @@ export function latestVerdict(comments: Comment[], owner: string): { verdict: 'A
   for (let i = comments.length - 1; i >= 0; i--) {
     const c = comments[i]!
     if (c.author !== owner) continue
-    const m = /^\*\*Independent review: (APTO|NO-GO)\*\* \(Codex `[^`]+`, at `([0-9a-f]{7,40})`, via `bun run review:pr`\)/.exec(c.body)
+    const m = /^\*\*Independent review: (APTO|NO-GO)\*\* \(merge gate, at `([0-9a-f]{7,40})`\)/.exec(c.body)
     if (m) return { verdict: m[1] as 'APTO' | 'NO-GO', sha: m[2]!, ...(c.at ? { at: c.at } : {}) }
   }
   return undefined

@@ -3,7 +3,8 @@
 // reviewers saw; the verdict is refused when the pull request's head is another one, so an APTO never lands on a commit
 // pushed after the review. It never makes a pull request eligible for the automerge: that reads only review:pr's own
 // format, and `--via` cannot reproduce it (no backticks, no "review:pr").
-// Usage: bun run verdict <pr> APTO|NO-GO --sha <40-char reviewed sha> --via "<who reviewed>" [--round N] [--note "<one line>"]
+// Usage: bun run verdict <pr> APTO|NO-GO --sha <40-char reviewed sha> --via "<merge gate|peer gate>" [--round N] [--note "<one line>"]
+import { verdictComment } from './lib/review.ts'
 const repo = 'ottodevs/mamoru'
 const [prArg, verdict] = process.argv.slice(2)
 const flag = (name: string) => {
@@ -15,7 +16,7 @@ const reviewed = flag('sha')
 const round = flag('round')
 const note = flag('note')
 if (!prArg || !/^\d+$/.test(prArg) || (verdict !== 'APTO' && verdict !== 'NO-GO') || !via || !reviewed) {
-  console.error('usage: bun run verdict <pr> APTO|NO-GO --sha <40-char reviewed sha> --via "<who reviewed>" [--round N] [--note "<one line>"]')
+  console.error('usage: bun run verdict <pr> APTO|NO-GO --sha <40-char reviewed sha> --via "<merge gate|peer gate>" [--round N] [--note "<one line>"]')
   process.exit(2)
 }
 if (!/^[0-9a-f]{40}$/.test(reviewed)) throw new Error(`--sha wants the full 40-character sha the reviewers saw, got ${reviewed}`)
@@ -28,7 +29,7 @@ const [sha, state] = view.stdout.toString().trim().split(' ')
 if (!sha || !/^[0-9a-f]{40}$/.test(sha)) throw new Error(`unexpected head sha: ${sha}`)
 if (state !== 'OPEN') throw new Error(`#${prArg} is ${state}`)
 if (sha !== reviewed) throw new Error(`#${prArg} head is ${sha.slice(0, 12)}, the review saw ${reviewed.slice(0, 12)}: review the new head, then post`)
-const body = `**Independent review: ${verdict}** (${via}) at \`${sha}\`${round ? `, round ${round}` : ''}.${note ? `\n\n${note}` : ''}`
+const body = verdictComment(verdict, via, sha, round, note)
 const post = Bun.spawnSync(['gh', 'pr', 'comment', prArg, '-R', repo, '--body', body], { stdout: 'pipe', stderr: 'pipe' })
 if (post.exitCode !== 0) throw new Error(`gh pr comment failed: ${post.stderr.toString().trim()}`)
 console.log(post.stdout.toString().trim())
