@@ -196,14 +196,6 @@ describe('ERC-4626 vaults of the stables bucket (otto/mamoru#186, #210)', () => 
   })
 })
 
-describe('base defaults', () => {
-  test('entry(), address() and nameOf() without a registry still resolve Base', () => {
-    expect(address('USDC')).toBe(address('USDC', baseRegistry))
-    expect(entry('EntryPointV07')).toBe(entry('EntryPointV07', baseRegistry))
-    expect(nameOf(address('USDC', baseRegistry))).toBe('USDC')
-  })
-})
-
 describe('ethereum registry (#307)', () => {
   test("V4's stack sits at the same addresses as Base", () => {
     for (const name of V4_ONLY_STACK) expect(address(name, ethereumRegistry), name).toBe(address(name, baseRegistry))

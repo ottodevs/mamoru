@@ -42,7 +42,7 @@ import {
 } from '@1inch/swap-vm-sdk'
 import { BaseError, createPublicClient, decodeFunctionResult, encodeFunctionData, getAddress, http, keccak256, parseAbi, parseEventLogs } from 'viem'
 import type { Address, Hex } from '@mamoru/domain'
-import { address, erc20Abi, nonfungiblePositionManagerAbi, uniswapV3PoolAbi } from '@mamoru/registry'
+import { address, baseRegistry, erc20Abi, nonfungiblePositionManagerAbi, uniswapV3PoolAbi } from '@mamoru/registry'
 import { approve as v3Approve, burn as v3Burn, collect, decreaseLiquidity, mint as v3Mint } from '@mamoru/uniswap-v3'
 import { conservadorLabV1 } from '@mamoru/policy'
 import { anvilBinary, assertNoKeyInArgv, sanitizedEnv } from '../fork/anvil.ts'
@@ -202,8 +202,8 @@ try {
 
   // Fund the Safe with WETH too. Deposit() on the canonical WETH9 predeploy, from a plain dev EOA, then an
   // ordinary ERC-20 transfer to the Safe: no whale address to trust, no Safe value-call plumbing to add.
-  const WETH = address('WETH')
-  const USDC = address('USDC')
+  const WETH = address('WETH', baseRegistry)
+  const USDC = address('USDC', baseRegistry)
   const depositAbi = parseAbi(['function deposit() payable'])
   const funder = devAccount(3)
   const wethAmount = 5n * ONE_E18
@@ -213,7 +213,7 @@ try {
   note('maker Safe funded with WETH', (await lab.balanceOf('WETH', safe)) === wethAmount, `${wethAmount} wei (5 WETH), via WETH9.deposit() + transfer, no whale impersonation`)
 
   // --- 4. Spot price from the same Base state the fork carries (Uniswap v3 WETH/USDC 0.05%, token0=WETH) ------
-  const pool = address('pool:WETH/USDC/500')
+  const pool = address('pool:WETH/USDC/500', baseRegistry)
   const slot0 = await lab.client.readContract({ address: pool, abi: uniswapV3PoolAbi, functionName: 'slot0' })
   const sqrtPriceX96 = slot0[0]
   // P = tokenGt/tokenLt (Aqua's convention, business.1inch.com/.../strategy) where tokenGt is the numerically
@@ -527,7 +527,7 @@ try {
   if (!batched.ok) exitCode = 1
 
   // --- 12. The same Safe's Uniswap v3 cycle on the same fork, for the gas comparison --------------------------
-  const v3Pool = address('pool:WETH/USDC/500')
+  const v3Pool = address('pool:WETH/USDC/500', baseRegistry)
   const v3Slot0 = await lab.client.readContract({ address: v3Pool, abi: uniswapV3PoolAbi, functionName: 'slot0' })
   const tick = v3Slot0[1]
   const spacing = 10
@@ -551,7 +551,7 @@ try {
   let v3RebalanceGas = 0n
   if (mintedId !== undefined) {
     const posAbi = parseAbi(['function positions(uint256) view returns (uint96 nonce, address operator, address token0, address token1, uint24 fee, int24 tickLower, int24 tickUpper, uint128 liquidity, uint256 feeGrowthInside0LastX128, uint256 feeGrowthInside1LastX128, uint128 tokensOwed0, uint128 tokensOwed1)'])
-    const pos = await lab.client.readContract({ address: address('NonfungiblePositionManager'), abi: posAbi, functionName: 'positions', args: [mintedId] })
+    const pos = await lab.client.readContract({ address: address('NonfungiblePositionManager', baseRegistry), abi: posAbi, functionName: 'positions', args: [mintedId] })
     const liquidity = pos[7]
     // decrease + collect + burn + approve*2 + mint: exactly the action set of this repo's own `manage-any`
     // session grant (packages/policy/src/grants.ts) for re-ranging a position, not an ad-hoc cycle invented for
