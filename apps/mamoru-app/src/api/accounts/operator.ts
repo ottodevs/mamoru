@@ -5,6 +5,7 @@ import { ownerAddsFor } from '@mamoru/account/backup-owner'
 import { buildMonadSell, buildReturnHome, monadSellDeadlineMismatch, monadSellLines, monadSellPrice, RETURN_HOME_WMON_DUST, returnHomeLines, summaryMismatch } from '@mamoru/account/return-home'
 import { buildStop, parseRefundPolicy, quoteFloorMismatch, refundMismatch, stopQuotes, stopSummaryMismatch, uncoveredSessions } from '@mamoru/account/stop'
 import { registryFor, type Registry } from '@mamoru/registry'
+import { V4_DOMAIN_BY_CHAIN } from '@mamoru/policy'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
@@ -146,6 +147,30 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
    * Anything else: 502 BUILD_MISMATCH, nothing signed. A prepare of these routes without the builder's input passes as
    * before (an old activation; the operator's own check refuses a migration without it).
    */
+  /**
+   * otto/mamoru#356 (review P1-2): the remote session key the Monad operator gave for this Base account (`POST
+   * remote-key`, signed like every operator call), asked by the Worker itself so that the remote a V4 home session pins
+   * is never the Base operator's word alone. 'unavailable': the Monad operator is unset or did not answer it.
+   */
+  const remotePin = async (c: Context<AppEnv>, row: AccountRow): Promise<string | 'unavailable'> => {
+    const env = c.env
+    const url = operatorUrlFor(env, 143)
+    if (!env.OPERATOR_SECRET || !url) return 'unavailable'
+    const path = `/api/accounts/${encodeURIComponent(row.account_key)}/remote-key`
+    const header = base64url(JSON.stringify(accountContext(row)))
+    const ts = Math.floor(Date.now() / 1000).toString()
+    const body = '{}'
+    try {
+      const sig = await operatorSignature(env.OPERATOR_SECRET, 'POST', path, header, body, ts)
+      const res = await operatorFetch(url + path, { method: 'POST', body, headers: { 'x-mamoru-account': header, 'x-mamoru-sig': sig, 'x-mamoru-ts': ts, 'content-type': 'application/json' }, signal: AbortSignal.timeout(OPERATOR_TIMEOUT_MS) })
+      const k = res.ok ? ((await res.json()) as { sessionKey?: unknown } | null)?.sessionKey : undefined
+      return typeof k === 'string' && /^0x[0-9a-fA-F]{40}$/.test(k) && BigInt(k) !== 0n ? k : 'unavailable'
+    } catch (e) {
+      console.error('remote operator unreachable', e instanceof Error ? e.message : String(e))
+      return 'unavailable'
+    }
+  }
+
   const checkBuilt = async (c: Context<AppEnv>, row: AccountRow, path: string, text: string, registryOf: (chainId: number) => Registry = registryFor): Promise<Response | null> => {
     if (path.endsWith('/return-home/prepare')) return checkReturnHome(c, row, text, registryOf)
     if (path.endsWith('/monad-sell/prepare')) return checkMonadSell(c, row, text, registryOf)
@@ -173,6 +198,14 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     // confirmed on its Safe on Base), in that order; with no set recorded, it adds none. Nothing else adds owners.
     // otto/mamoru#498: a set the backup submit could not record (confirmed later, a lagging read) is recorded here once
     // the Worker's own read of the home Safe shows the one the proven backup's add gives.
+    // otto/mamoru#356 (review P1-2): a home's step 0 pins the one remote its session may register. A pinned remote must be
+    // the Monad operator's own key for this account, asked here (a Base operator alone cannot pin a key it holds); null
+    // pins none and needs no check (the session then registers no remote at all).
+    if (!sibling && BigInt(input.home) === 0n && input.step === 0 && input.remote) {
+      const pin = await remotePin(c, row)
+      if (pin === 'unavailable') return apiError(c, 503, 'Mamoru on Monad could not be reached to confirm this approval. Nothing was signed. Try again in a few minutes.', 'REMOTE_PIN_UNAVAILABLE')
+      if (input.remote.domain !== V4_DOMAIN_BY_CHAIN[143] || pin.toLowerCase() !== String(input.remote.sessionKey).toLowerCase()) return refusedBuild(c, row, 'remote pin')
+    }
     let ownerSet: Address[] | null = null
     if (sibling || input.addOwners?.length) {
       try {

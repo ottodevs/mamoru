@@ -8496,7 +8496,16 @@ export class Operator {
    * account in the flag's scope where V4 is pinned. Generated once per account and kept (0600 state): the Safe's address
    * commits to it, so it never changes afterwards.
    */
-  async oneAuthKey(ctx: AccountContext): Promise<{ sessionKey: Address; capUsdc: string; remote?: { domain: number; sessionKey: Address } | null }> {
+  /**
+   * Review of #356 (P1-5): under the account lock from the first read to the write. The remote is resolved with network
+   * calls in between, so two requests at once (a retry while the Monad operator is slow) would otherwise both find no key
+   * and the second would replace the key the first answered, leaving a Safe built from it that no Start accepts.
+   */
+  oneAuthKey(ctx: AccountContext): Promise<{ sessionKey: Address; capUsdc: string; remote?: { domain: number; sessionKey: Address } | null }> {
+    return this.lock(ctx.accountKey).run(() => this.oneAuthKeyNow(ctx))
+  }
+
+  private async oneAuthKeyNow(ctx: AccountContext): Promise<{ sessionKey: Address; capUsdc: string; remote?: { domain: number; sessionKey: Address } | null }> {
     if (!this.cfg.oneAuth || this.cfg.chainId !== BASE_CHAIN_ID && this.cfg.policy.chain !== 'fork') this.refuseMigrate('ONE_AUTH_NOT_OFFERED', 'accounts on one approval are not offered here')
     const view = this.store.state.accounts[ctx.accountKey] ?? ({ accountKey: ctx.accountKey, ctx } as AccountState)
     if (!this.inScope(view, 'one_auth_v4')) this.refuseMigrate('ONE_AUTH_NOT_OFFERED', 'accounts on one approval are not offered for this account')
@@ -8538,7 +8547,7 @@ export class Operator {
     const { acc, live } = this.account(ctx, { readOnly: true })
     // Review of #356 (P1): an account already running a session that predates the pinned remote is retired here too,
     // never answered `active`: the refusal comes before that return.
-    const legacy = () => new HttpError(409, 'ONE_AUTH_LEGACY_SESSION', "this Safe's approval lets its session key register any Safe on another chain: Mamoru does not run it, and your funds stay in your Safe")
+    const legacy = () => new HttpError(409, 'ONE_AUTH_LEGACY_SESSION', "this Safe's approval lets its session key register any Safe on another chain: Mamoru does not run it. Your funds stay in your Safe: Stop to revoke that approval and close your positions")
     if (this.retireUnpinnedV4Home(acc)) throw legacy()
     if (acc.active) return { state: 'active' }
     if (!this.inScope(acc, 'one_auth_v4')) this.refuseMigrate('ONE_AUTH_NOT_OFFERED', 'accounts on one approval are not offered for this account')
@@ -8760,7 +8769,10 @@ export class Operator {
       return null
     }
     try {
-      return { domain: V4_DOMAIN_BY_CHAIN[BRIDGE_MONAD_CHAIN_ID]!, sessionKey: await peer.key(acc.ctx) }
+      const key = getAddress(await peer.key(acc.ctx))
+      // A zero key would be pinned for good (V4 refuses it: BadBridge(5)); it counts as no answer.
+      if (BigInt(key) === 0n) throw new Error('the remote operator gave the zero address as session key')
+      return { domain: V4_DOMAIN_BY_CHAIN[BRIDGE_MONAD_CHAIN_ID]!, sessionKey: key }
     } catch (e) {
       logErr(`[v4] ${acc.accountKey} remote key${needed ? '' : ' (no remote bucket: the session registers none)'}:`, e)
       if (needed) throw unreachable()
@@ -8771,9 +8783,13 @@ export class Operator {
   /**
    * Review of #356 (P1): an account whose V4 home grant carries no pinned remote (StoredGrant.remote absent: built
    * before #356, a fallback-only session whose key may call V4.registerRemote with any remote session key) is never
-   * run: its loop stops, it goes inactive (ONE_AUTH_LEGACY_SESSION) and the grant, still enabled on the Safe, moves to
-   * `superseded`, so the owner's next stop revokes it and a new Start waits for that stop (STOP_FIRST). Funds stay in
-   * the owner's Safe. True when the account holds such a grant (then retired, if it was active). A shadow only refuses to run it.
+   * run. It winds down: its engine loop stops and no new remote work is done for it (no new risk), it goes inactive
+   * (ONE_AUTH_LEGACY_SESSION), and the grant, still enabled on the Safe, moves to `superseded`, so the owner's next Stop
+   * revokes it and a new Start waits for that Stop (STOP_FIRST). Unwinding stays open (review P1-4): what the account
+   * holds is left as recorded (managed and admitted positions, its remote on Monad), the owner's Stop closes the open
+   * positions from the chain as for any account, and a return of the Monad balance home goes on (tickReturns does not
+   * need the home active). True when the account holds such a grant (then retired, if it was active). A shadow only
+   * refuses to run it.
    */
   private retireUnpinnedV4Home(acc: AccountState): boolean {
     const unpinned = acc.grants.filter((g) => g.name === 'one-auth-v4' && g.grant.salt.toLowerCase() !== V4_REMOTE_SESSION_SALT.toLowerCase() && g.remote === undefined)
@@ -8783,9 +8799,9 @@ export class Operator {
     logErr('[alert]', `[v4] ${acc.accountKey} ${acc.ctx.address}: its V4 home session predates the pinned remote (#356): not run; the owner's next stop revokes ${unpinned.map((g) => g.permissionId).join(', ')}`)
     acc.deactivated = { code: 'ONE_AUTH_LEGACY_SESSION', block: acc.grantsFromBlock ?? acc.historyFromBlock, at: now() }
     acc.active = false
+    // unrevoked keeps every id already in `superseded` (a GRANTS_PARTLY_REVOKED leftover included) and adds these.
     acc.superseded = unrevoked(acc, [])
     acc.grants = []
-    acc.managedTokenIds = []
     this.store.save()
     return true
   }

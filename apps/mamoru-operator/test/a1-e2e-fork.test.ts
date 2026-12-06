@@ -534,6 +534,49 @@ describe.skipIf(!RUN)('#348 A1 end to end on Base and Monad forks (gate of T8)',
     expect(await bal(lab, BASE_CBBTC, live.safe)).toBeGreaterThanOrEqual(swap.kind === 'swap' ? swap.params.amountOutMinimum : 0n)
   }, LONG)
 
+  // otto/mamoru#356 (review P1-1): the sign-up Safe with a PINNED remote. Its setup enables the home session with two
+  // actions where V4 is the action policy of both (the fallback's Init, and the registerRemote action's Init with no
+  // admit) plus UniActionPolicy: the deploy must not revert (a counterfactual Safe holding USDC would be stranded), V4
+  // reads generation 1 once, and through SmartSession and EntryPoint the session key registers only the pinned key.
+  test('3b. #356: a sign-up Safe whose session pins its remote deploys; its key registers the pinned remote and no other', async () => {
+    const lab = base.lab
+    const owners = [address('SafeWebAuthnSharedSigner', baseReg), owner.address]
+    const passkey = webAuthnSigner(PASSKEY.x, PASSKEY.y, baseReg)
+    const sk = privateKeyToAccount(SIGNUP_SESSION_KEY).address
+    const pinnedKey = privateKeyToAccount(REMOTE_SESSION_KEY).address
+    const attacker = privateKeyToAccount(key('attacker')).address
+    const remote = { domain: DOMAIN_MONAD, sessionKey: pinnedKey }
+    const session = v4HomeSession({ sessionKey: sk, deployment: D, capUsd: C, generation: 1n, admit: [], remote, registry: baseReg })
+    expect(session.actions).toHaveLength(2)
+    const created = v4CreateSetup(owners, 356n, passkey, session, baseReg)
+    const ctx: AccountContext = { accountKey: 'signup-356', chainId: 8453, address: created.address, owners, saltNonce: '356', passkey: { credentialId: 'a1-e2e-356', x: toHex(PASSKEY.x, { size: 32 }), y: toHex(PASSKEY.y, { size: 32 }) }, oneAuth: { sessionKey: sk, capUsdc: C.toString(), remote } }
+    const live = liveAccountFromContext(ctx, baseReg)
+    expect(live.safe).toBe(created.address)
+    // funded before it exists, as a sign-up is
+    await setUsdc(lab, live.safe, 100_000_000n)
+    const create = deployCall(live)
+    expect((await lab.send(devAccount(3), create.to, create.data, 0n, 5_000_000n)).ok).toBe(true)
+    const pid = permissionIdOf(session)
+    expect(await lab.client.readContract({ address: address('SmartSession', baseReg), abi: smartSessionV4Abi, functionName: 'isPermissionEnabled', args: [pid, live.safe] })).toBe(true)
+    expect(await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'generationOf', args: [live.safe] })).toBe(1n)
+    const cfg = await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'configOf', args: [live.safe] })
+    expect([cfg.capUsd, cfg.generation, cfg.home]).toEqual([C, 1n, zeroAddress])
+    await lab.setBalance(live.safe, 10n ** 18n)
+    // the attack: the session key registers a remote for a key of its own: refused at validation, nothing registered
+    const bad = await engineOp(lab, baseBundler, live.safe, pid, SIGNUP_SESSION_KEY, 'registerRemote', [{ kind: 'registerRemote', domain: DOMAIN_MONAD, sessionKey: attacker }])
+    expect(bad.included).toBe(false)
+    expect(bad.failedOp).not.toBeNull()
+    expect((await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'remoteOf', args: [live.safe, DOMAIN_MONAD] })).remote).toBe(zeroAddress)
+    // the pinned key registers
+    const good = await engineOp(lab, baseBundler, live.safe, pid, SIGNUP_SESSION_KEY, 'registerRemote', [{ kind: 'registerRemote', domain: DOMAIN_MONAD, sessionKey: pinnedKey }])
+    expect(good.included && good.success).toBe(true)
+    expect((await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'remoteOf', args: [live.safe, DOMAIN_MONAD] })).sessionKey).toBe(pinnedKey)
+    // and the fallback still serves the engine: a swap through V4 alone
+    const swap = await swapIntent(10_000_000n)
+    const r = await engineOp(lab, baseBundler, live.safe, pid, SIGNUP_SESSION_KEY, 'swap', [swap])
+    expect(r.included && r.success).toBe(true)
+  }, LONG)
+
   test('4. engine swap and mint, each at its V4_OP_GAS limits through the real gas policy', async () => {
     const lab = base.lab
     const swap = await swapIntent(100_000_000n)
