@@ -7,3 +7,5 @@ OnFailure=mamoru-standby-alert@%N.service
 Type=oneshot
 TimeoutStartSec=180
 ExecStart=%h/.local/share/mamoru-standby/fence-watch.sh watch
+# otto/mamoru#525: a run that succeeds clears the alert stamp, so the next failure always posts.
+ExecStartPost=-/bin/sh -c 'rm -f %h/.local/state/mamoru-standby/alert-%N.last'

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { memoryD1 } from './d1.ts'
-import { type Alert, type Delivery, DOWN_AFTER_MS, REMIND_EVERY_MS, probeOperator, runOperatorLinkWatch, watchOne } from '../../src/api/operator-link-watch.ts'
+import { type Alert, type Delivery, DOWN_AFTER_MS, INFLIGHT_MAX_MS, REMIND_EVERY_MS, probeOperator, runOperatorLinkWatch, watchOne } from '../../src/api/operator-link-watch.ts'
 import type { Env } from '../../src/api/env.ts'
 import type { OperatorFetch } from '../../src/api/yield-ledger.ts'
 
@@ -13,8 +13,9 @@ const UP = { up: true as const }
 function recorder(deliver = true) {
   const sent: string[] = []
   const edits: (string | null)[] = []
-  const notify = async (a: Alert): Promise<Delivery> => (sent.push(a.chat), edits.push(a.editPostId ?? null), { delivered: deliver, postId: deliver ? (a.editPostId ?? `p${sent.length}`) : null })
-  return { sent, edits, notify }
+  const nudges: (string | null)[] = []
+  const notify = async (a: Alert): Promise<Delivery> => (sent.push(a.chat), edits.push(a.editPostId ?? null), nudges.push(a.nudge ?? null), { delivered: deliver, postId: deliver ? (a.editPostId ?? `p${sent.length}`) : null })
+  return { sent, edits, nudges, notify }
 }
 
 describe('probeOperator (otto/mamoru#207)', () => {
@@ -247,6 +248,7 @@ describe('alert edits instead of new posts (otto/mamoru#525)', () => {
   test('without the alert_post_id column it behaves as before: every alert is a new post', async () => {
     const db = memoryD1()
     db.raw.exec('ALTER TABLE operator_link_watch DROP COLUMN alert_post_id')
+    db.raw.exec('ALTER TABLE operator_link_watch DROP COLUMN alert_post_outage')
     const r = recorder()
     await watchOne(db, 8453, DOWN, r.notify, at(0))
     await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS))
@@ -257,14 +259,51 @@ describe('alert edits instead of new posts (otto/mamoru#525)', () => {
   })
 })
 
+describe('review round 1 of the alert edits (otto/mamoru#525)', () => {
+  test('a card belongs to its outage: a new outage with an older recovery pending never edits the older card', async () => {
+    const db = memoryD1()
+    const ok = recorder()
+    const failing = recorder(false)
+    await watchOne(db, 8453, DOWN, ok.notify, at(0))
+    await watchOne(db, 8453, DOWN, ok.notify, at(DOWN_AFTER_MS)) // outage A: card p1
+    await watchOne(db, 8453, UP, failing.notify, at(DOWN_AFTER_MS + 60_000)) // A's "recovered" lost: pending
+    const t1 = DOWN_AFTER_MS + 2 * 60_000
+    await watchOne(db, 8453, DOWN, ok.notify, at(t1))
+    await watchOne(db, 8453, DOWN, ok.notify, at(t1 + DOWN_AFTER_MS)) // outage B: a new card p2
+    await watchOne(db, 8453, DOWN, ok.notify, at(t1 + DOWN_AFTER_MS + REMIND_EVERY_MS)) // B's reminder
+    await watchOne(db, 8453, UP, ok.notify, at(t1 + DOWN_AFTER_MS + REMIND_EVERY_MS + 60_000))
+    expect(ok.edits).toEqual([null, null, 'p2', 'p2'])
+    expect(ok.sent[3]).toContain('recuperado')
+    const row = db.raw.query('SELECT alert_post_id, alert_post_outage FROM operator_link_watch WHERE chain_id = 8453').get()
+    expect(row).toEqual({ alert_post_id: null, alert_post_outage: null })
+  })
+
+  test('the reminder pings: it carries a mention reply; the first alert and the recovery do not', async () => {
+    const db = memoryD1()
+    const r = recorder()
+    await watchOne(db, 8453, DOWN, r.notify, at(0))
+    await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS))
+    await watchOne(db, 8453, DOWN, r.notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS))
+    await watchOne(db, 8453, UP, r.notify, at(DOWN_AFTER_MS + REMIND_EVERY_MS + 60_000))
+    expect(r.nudges[0]).toBeNull()
+    expect(r.nudges[1]).toStartWith('@otto @rowan 🔴 El operador de Base sigue inalcanzable')
+    expect(r.nudges[2]).toBeNull()
+  })
+
+  test('INFLIGHT_MAX_MS covers every call a send can make', () => {
+    expect(INFLIGHT_MAX_MS).toBeGreaterThanOrEqual(4 * 8_000 + 60_000)
+  })
+})
+
 describe('runOperatorLinkWatch (otto/mamoru#207)', () => {
-  function world(opts: { patchStatus?: number } = {}) {
+  function world(opts: { patchStatus?: number; patchThrows?: boolean } = {}) {
     const db = memoryD1()
     let baseUp = false
     const posts: { method: string; url: string; body: string }[] = []
     const fetcher: OperatorFetch = async (url, init) => {
       if (url.endsWith('/health')) return !baseUp && url.startsWith('https://base-op') ? new Response('', { status: 530 }) : new Response(JSON.stringify({ ok: true, chainId: url.startsWith('https://base-op') ? 8453 : 143 }))
       posts.push({ method: String(init.method), url, body: String(init.body) })
+      if (init.method === 'PUT' && opts.patchThrows) throw new DOMException('timed out', 'TimeoutError')
       if (init.method === 'PUT' && opts.patchStatus) return new Response('{}', { status: opts.patchStatus })
       return new Response('{"id":"p1","ok":true}', { status: 200 })
     }
@@ -316,5 +355,39 @@ describe('runOperatorLinkWatch (otto/mamoru#207)', () => {
     up()
     await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS + 60_000))
     expect(posts.map((p) => `${p.method} ${p.url}`)).toEqual(['PUT https://mm.example/api/v4/posts/p1/patch', 'POST https://mm.example/api/v4/posts', 'POST https://api.telegram.org/bottg/sendMessage'])
+  })
+
+  test('the reminder edits the card and replies in its thread with the mention', async () => {
+    const { posts, env, fetcher } = world()
+    await runOperatorLinkWatch(env, fetcher, at(0))
+    await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS))
+    posts.length = 0
+    await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS + REMIND_EVERY_MS))
+    expect(posts.map((p) => `${p.method} ${p.url}`)).toEqual(['PUT https://mm.example/api/v4/posts/p1/patch', 'POST https://mm.example/api/v4/posts', 'POST https://api.telegram.org/bottg/sendMessage'])
+    const reply = JSON.parse(posts[1]!.body) as { root_id?: string; message: string }
+    expect(reply.root_id).toBe('p1')
+    expect(reply.message).toStartWith('@otto @rowan')
+  })
+
+  test('an edit that timed out (it may have landed) adds no second card; the reminder ping still goes', async () => {
+    const { posts, env, fetcher } = world({ patchThrows: true })
+    await runOperatorLinkWatch(env, fetcher, at(0))
+    await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS))
+    posts.length = 0
+    await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS + REMIND_EVERY_MS))
+    const chat = posts.filter((p) => p.url.startsWith('https://mm.example'))
+    expect(chat.map((p) => p.method)).toEqual(['PUT', 'POST'])
+    expect((JSON.parse(chat[1]!.body) as { root_id?: string }).root_id).toBe('p1')
+  })
+
+  test('a reminder with its card gone posts a new card that carries the mention', async () => {
+    const { posts, env, fetcher } = world({ patchStatus: 404 })
+    await runOperatorLinkWatch(env, fetcher, at(0))
+    await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS))
+    posts.length = 0
+    await runOperatorLinkWatch(env, fetcher, at(DOWN_AFTER_MS + REMIND_EVERY_MS))
+    const card = JSON.parse(posts[1]!.body) as { root_id?: string; message: string }
+    expect(card.root_id).toBeUndefined()
+    expect(card.message).toStartWith('@otto @rowan\n#### 🔴 Operador de Base inalcanzable')
   })
 })
