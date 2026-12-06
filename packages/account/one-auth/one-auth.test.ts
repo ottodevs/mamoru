@@ -200,7 +200,7 @@ describe('buildMigrateV4 (the builder the operator prepares with and the Worker 
 
   test("#508: the Ethereum sibling adds its home's extra owners (addOwnerWithThreshold(o, 1), from the Safe to itself), and nothing else may", () => {
     const pinnedEth = { ...ethereumRegistry, undeployed: [], entries: [...ethereumRegistry.entries.filter((e) => !(ONE_AUTH_V4_CONTRACTS as readonly string[]).includes(e.name)), ...ONE_AUTH_V4_CONTRACTS.map((name) => ({ name, kind: 'smart-sessions-policy', role: 'test', address: at[name], codeHash: null }) as never)] }
-    const sibling = { ...input, chainId: 1, step: 1 as const, home: SAFE, homeDomain: 6, admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [] }
+    const sibling = { ...input, remote: undefined, chainId: 1, step: 1 as const, home: SAFE, homeDomain: 6, admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [] }
     const B1 = getAddress(`0x${'b1'.repeat(20)}`)
     const B2 = getAddress(`0x${'b2'.repeat(20)}`)
     const plain = buildMigrateV4(sibling, pinnedEth)

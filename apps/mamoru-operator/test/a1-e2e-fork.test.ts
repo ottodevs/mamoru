@@ -332,9 +332,10 @@ function operatorOn(lab: Lab, registry: Registry, d: OneAuthV4Deployment, bundle
 }
 
 /** The operator's record of an account on its V4 session (what `afterMigration` / sign-up store). */
-function v4Account(accountKey: string, account: Address, chainId: number, sessionKey: Hex, permissionId: Hex, salt: Hex, d: OneAuthV4Deployment, registry: Registry): AccountState {
+// #356: `remote`, a home grant's pinned remote (as the operator stores it); remote grants carry none.
+function v4Account(accountKey: string, account: Address, chainId: number, sessionKey: Hex, permissionId: Hex, salt: Hex, d: OneAuthV4Deployment, registry: Registry, remote?: { domain: number; sessionKey: Address } | null): AccountState {
   const grant = v4StoredGrant({ account, chainId, sessionKey: privateKeyToAccount(sessionKey).address, permissionId, salt, deployment: d, registry })
-  return { accountKey, ctx: { accountKey, chainId, address: account }, active: true, trusted: true, policyId: ONE_AUTH_V4, sessionKey, grants: [{ name: 'one-auth-v4', grant, permissionId }], ops: [], revoked: [], managedTokenIds: [], depositsAfter: '1', historyFromBlock: '1', epoch: 1, seq: 1 } as unknown as AccountState
+  return { accountKey, ctx: { accountKey, chainId, address: account }, active: true, trusted: true, policyId: ONE_AUTH_V4, sessionKey, grants: [{ name: 'one-auth-v4', grant, permissionId, ...(remote !== undefined ? { remote } : {}) }], ops: [], revoked: [], managedTokenIds: [], depositsAfter: '1', historyFromBlock: '1', epoch: 1, seq: 1 } as unknown as AccountState
 }
 
 // ---- helpers ----------------------------------------------------------------------------------------------------------
@@ -494,7 +495,8 @@ describe.skipIf(!RUN)('#348 A1 end to end on Base and Monad forks (gate of T8)',
     await lab.setBalance(home, 10n ** 18n) // the account pays its own prefund
     await setUsdc(lab, home, 20_000_000_000n)
     // the owner's one signature (spec 010: "Create + authorize" for a Safe set up before V4, #309)
-    const m = buildMigrateV4({ chainId: 8453, safe: home, safeNonce: '0', step: 0, capUsdc: C.toString(), sessionKey: privateKeyToAccount(SESSION_KEY).address, generation: '1', admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [], home: zeroAddress, homeDomain: 0 }, baseReg)
+    // #356: the one remote this session may register, the Monad remote step 7 registers
+    const m = buildMigrateV4({ remote: { domain: DOMAIN_MONAD, sessionKey: privateKeyToAccount(REMOTE_SESSION_KEY).address }, chainId: 8453, safe: home, safeNonce: '0', step: 0, capUsdc: C.toString(), sessionKey: privateKeyToAccount(SESSION_KEY).address, generation: '1', admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [], home: zeroAddress, homeDomain: 0 }, baseReg)
     const sig = await ecdsa(m.safeTxHash, OWNER_KEY)
     const tx = execTransactionData({ to: m.safeTx.to, value: 0n, data: m.safeTx.data, operation: m.safeTx.operation, nonce: 0n }, sig)
     expect((await lab.send(devAccount(3), home, tx, 0n, 5_000_000n)).ok).toBe(true) // relayed: anyone may send it
@@ -505,7 +507,7 @@ describe.skipIf(!RUN)('#348 A1 end to end on Base and Monad forks (gate of T8)',
     const cfg = await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'configOf', args: [home] })
     expect(cfg.capUsd).toBe(C)
     expect(cfg.home).toBe(zeroAddress)
-    homeAcc = v4Account('home', home, 8453, SESSION_KEY, homePid, v4HomeSessionSalt(1n), D, baseReg)
+    homeAcc = v4Account('home', home, 8453, SESSION_KEY, homePid, v4HomeSessionSalt(1n), D, baseReg, { domain: DOMAIN_MONAD, sessionKey: privateKeyToAccount(REMOTE_SESSION_KEY).address })
   }, LONG)
 
   test('3. the one-screen sign-up: the Safe setup enables the V4 session (liveAccountFromContext + deployCall), and it trades', async () => {

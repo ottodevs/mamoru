@@ -128,6 +128,12 @@ export type StoredGrant = {
   permissionId: Hex
   /** Spec 007 T7: tokenIds this session's owner-signed `Init.admit` admitted at enable (v4 only), for the engine's precheck mirror. */
   admit?: string[]
+  /**
+   * otto/mamoru#356: on a V4 home grant (one-auth-v4, home salt), the one remote its session may register, as the owner
+   * signed it (null: none). Absent on a V4 home grant: built before #356, a fallback-only session whose key may register
+   * any remote (Operator.retireUnpinnedV4Home never runs it). Remote grants never carry it.
+   */
+  remote?: { domain: number; sessionKey: Hex } | null
 }
 
 /** An activation the owner signed before any USDC arrived; the operator executes it when the deposit lands. */
@@ -213,9 +219,12 @@ export type AccountState = {
    * Operator.enforceGrants): one block showed engine grants disabled by a transaction not proven to be ours.
    * GRANTS_PARTLY_REVOKED: some of them (the ones still enabled are kept in `superseded` for the next stop);
    * GRANTS_REVOKED_ELSEWHERE: all of them. `opId`: the owner op of unknown outcome pending then, left unconfirmed.
+   * ONE_AUTH_LEGACY_SESSION (otto/mamoru#356): its V4 home grant predates the pinned remote (any key could be registered
+   * with it): never run; the grant, still enabled, waits in `superseded` for the owner's next stop. `block`: the grants'
+   * block (no chain read).
    * Cleared by an activation, or when that op is proven.
    */
-  deactivated?: { code: 'GRANTS_REVOKED_ELSEWHERE' | 'GRANTS_PARTLY_REVOKED'; opId?: string; block: string; at: string }
+  deactivated?: { code: 'GRANTS_REVOKED_ELSEWHERE' | 'GRANTS_PARTLY_REVOKED' | 'ONE_AUTH_LEGACY_SESSION'; opId?: string; block: string; at: string }
   managedTokenIds: string[]
   depositsAfter: string
   historyFromBlock: string
@@ -344,7 +353,7 @@ export type OperatorState = {
   /** otto/mamoru#438: the log backfill of the Safes' incoming USDC in progress (flow-cover.ts). */
   flowBackfill?: FlowBackfillJob
   /**
-   * otto/mamoru#356: the remote each of those sessions may register (null: none), fixed with the key: the Safe's address
+   * otto/mamoru#356: the remote each setup-mode session (oneAuthKeys) may register (null: none), fixed with the key: the Safe's address
    * commits to it, so it never changes afterwards. Public data (a domain and an address).
    */
   oneAuthRemotes?: Record<string, { domain: number; sessionKey: Hex } | null>
