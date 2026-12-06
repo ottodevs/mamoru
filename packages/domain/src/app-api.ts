@@ -14,6 +14,8 @@ export type AppConfig = {
   envHint?: 'prod' | 'beta'
   /** otto/mamoru#520: the /ops flag visitor_example covers this host's environment: four tabs and the example on request without an account. Absent = off. */
   visitorExample?: true
+  /** otto/mamoru#490: the /ops flag recovery_kit_copy covers this host's environment: the screens before an account use the new recovery kit texts. Absent = off. */
+  recoveryKitCopy?: true
 }
 
 // GET /api/session -> 200 SessionView | 401
@@ -49,6 +51,8 @@ export type SessionView = {
   vsBenchmarks?: boolean
   /** otto/mamoru#493: the /ops flag account_security covers this account: the security level, its notice and the Security panel. Absent = off. */
   accountSecurity?: boolean
+  /** otto/mamoru#490: the /ops flag recovery_kit_copy covers this account: the recovery kit texts say what the kit is and is not. Absent = off. */
+  recoveryKitCopy?: boolean
   /**
    * otto/mamoru#485: an /ops operator's read-only view of this account, not the owner's session. The SPA shows the
    * owner's screens with a banner and every action disabled; the API refuses anything but reads. Absent = the owner.

@@ -1,4 +1,5 @@
 import { signatureCopy } from '../lib/signature.ts'
+import { useKitCopy } from '../lib/kit-copy.ts'
 
 export const howCopy = {
   trigger: 'How Mamoru works',
@@ -20,6 +21,7 @@ export const howCopy = {
 /** #226: the explanation lives in the app; the repository and the networks are one tap further, never the first stop.
  * otto/mamoru#473: its own page, from the footer link. */
 export function HowItWorks() {
+  const kitCopy = useKitCopy()
   return (
     <>
       <ol className="how-steps">
@@ -30,7 +32,7 @@ export function HowItWorks() {
             </span>
             <span>
               <span className="how-title">{s.title}</span>
-              <span className="how-body">{s.body}</span>
+              <span className="how-body">{s.body === howCopy.steps[3]!.body ? kitCopy.howLeave : s.body}</span>
             </span>
           </li>
         ))}

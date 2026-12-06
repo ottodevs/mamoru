@@ -612,3 +612,17 @@ describe('signout and recoverySaved', () => {
     expect(after.recoverySaved).toBe(true)
   })
 })
+
+describe('config: recovery_kit_copy (otto/mamoru#490)', () => {
+  const flag = (h: ReturnType<typeof harness>, enabled: 0 | 1, accounts: string | null) =>
+    h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('recovery_kit_copy', ?, 'ot', 'test', ?, ?)`).run(enabled, '2026-12-06T00:00:00Z', accounts)
+  const on = async (h: ReturnType<typeof harness>, host: string) => ((await (await h.app.request(`https://${host}/api/config`, {}, h.env)).json()) as AppConfig).recoveryKitCopy
+
+  test('off by default; scoped by environment', async () => {
+    const h = harness()
+    expect(await on(h, 'app.mamoru.lol')).toBeUndefined()
+    flag(h, 1, 'beta')
+    expect(await on(h, 'app.mamoru.lol')).toBeUndefined()
+    expect(await on(h, 'beta.mamoru.lol')).toBe(true)
+  })
+})

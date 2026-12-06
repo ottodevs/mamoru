@@ -5,9 +5,10 @@ import { useApi } from '../api/client.ts'
 import { queryKeys, useConfig, useSignInChallenge } from '../api/queries.ts'
 import { BETA_URL, challengeUsable, knownCredentials, signInCopy, signInProblem, signInWithPasskey, WALKAWAY_URL, type SignInProblem } from '../lib/signin.ts'
 import { CARD_LINK, CardFrame } from './onboarding.tsx'
+import { kitCopyOld, useKitCopy, type KitCopy } from '../lib/kit-copy.ts'
 
 /** The returning-owner card, as it paints for a given state. */
-export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, onCreate, betaHint = false, onClose }: {
+export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, onCreate, betaHint = false, onClose, kitCopy = kitCopyOld }: {
   busy: boolean
   problem: SignInProblem | null
   /** This browser knows a credential id: offered after a prompt that found nothing. */
@@ -19,6 +20,8 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
   betaHint?: boolean
   /** otto/mamoru#520: a visitor's card can go back to the page. */
   onClose?: () => void
+  /** otto/mamoru#490: the recovery kit texts (recovery_kit_copy); default the old ones. */
+  kitCopy?: KitCopy
 }) {
   return (
     <CardFrame label="Sign in to Mamoru" testId="signin" onClose={busy ? undefined : onClose}>
@@ -33,9 +36,9 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
         ) : null}
         {problem?.kind === 'refused' ? (
           <p className="mt-2 mb-0 text-[0.88rem] leading-[1.45]" data-testid="signin-funds">
-            {signInCopy.refusedFunds}{' '}
+            {kitCopy.signInRefusedFunds}{' '}
             <a className={CARD_LINK} href={WALKAWAY_URL} target="_blank" rel="noreferrer">
-              {signInCopy.refusedLink}
+              {kitCopy.signInRefusedLink}
             </a>
           </p>
         ) : null}
@@ -55,9 +58,9 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
           </button>
         </div>
         <p className="mt-6 mb-0 border-t border-[color-mix(in_srgb,var(--color-ink)_22%,transparent)] pt-4 text-[0.95rem] leading-[1.45]" data-testid="signin-help">
-          {signInCopy.helpTitle}{' '}
+          {kitCopy.signInHelpTitle}{' '}
           <a className={CARD_LINK} href={WALKAWAY_URL} target="_blank" rel="noreferrer">
-            {signInCopy.kitLink}
+            {kitCopy.signInKitLink}
           </a>
         </p>
         {betaHint ? (
@@ -79,6 +82,7 @@ export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCr
   const qc = useQueryClient()
   const ready = useSignInChallenge(true)
   const envHint = useConfig().data?.envHint
+  const kitCopy = useKitCopy()
   const [busy, setBusy] = useState(false)
   const [problem, setProblem] = useState<SignInProblem | null>(null)
   const [known] = useState(() => knownCredentials())
@@ -103,5 +107,5 @@ export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCr
     }
   }
 
-  return <SignInCard busy={busy} problem={problem} remembered={known.length > 0} onSignIn={() => void run([])} onRemembered={() => void run(known)} onCreate={onCreate} betaHint={envHint === 'prod'} onClose={onClose} />
+  return <SignInCard busy={busy} problem={problem} remembered={known.length > 0} onSignIn={() => void run([])} onRemembered={() => void run(known)} onCreate={onCreate} betaHint={envHint === 'prod'} kitCopy={kitCopy} onClose={onClose} />
 }

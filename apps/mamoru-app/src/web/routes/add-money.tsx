@@ -4,6 +4,7 @@ import { useNavigate } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { useFunding, useSession } from '../api/queries.ts'
+import { useKitCopy } from '../lib/kit-copy.ts'
 import { ConnectWallet } from '../components/connect-wallet.tsx'
 import { WrongNetwork } from '../components/other-chain-notice.tsx'
 import { AddressBlock, Brand, Copy, Qr, Waiting } from '../components/ui.tsx'
@@ -94,6 +95,7 @@ export function AddMoneyPage() {
   const [leaving, setLeaving] = useState(false)
   // otto/mamoru#294: the onboarding is one tap now, so the recovery kit is offered here too, before any deposit.
   const api = useApi()
+  const kitCopy = useKitCopy()
   const kit = useMutation({
     mutationFn: async () => {
       if (!accountKey || !f) return
@@ -160,6 +162,11 @@ export function AddMoneyPage() {
             {kit.isSuccess ? 'Recovery kit saved' : 'Save recovery kit'}
           </button>
         </p>
+        {kitCopy.note ? (
+          <p className="m-0 max-w-[34rem] text-[0.88rem] leading-[1.45] text-stone" data-testid="kit-note">
+            {kitCopy.note}
+          </p>
+        ) : null}
       </section>
     </main>
   )

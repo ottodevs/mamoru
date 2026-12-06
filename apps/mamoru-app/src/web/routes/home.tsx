@@ -55,6 +55,7 @@ import { LeaveMonadCard } from '../components/leave-monad.tsx'
 import { leaveSteps } from '../lib/leave-monad.ts'
 import { isVaultTarget } from '../lib/policies.ts'
 import { ApprovalBody, ApprovalDialog } from '../components/approval-dialog.tsx'
+import { useKitCopy } from '../lib/kit-copy.ts'
 import { moneyCopy, StuckNote, totalScopeNote, unreadChains } from '../components/money-map.tsx'
 import { TransferRow } from '../components/transfer-row.tsx'
 
@@ -1980,6 +1981,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
     onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.session }),
   })
   // otto/mamoru#473: the kit band stays until the kit of this account is saved (recovery-ack, kept by the server).
+  const kitCopy = useKitCopy()
   const kitBand = sessionData?.recoverySaved === false && !kit.isSuccess
 
   // otto/mamoru#521, behind the /ops flag deposit_first_empty: an account with nothing in it opens on the deposit. Money
@@ -2244,7 +2246,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
 
   return (
     <>
-      {kitBand && !example ? <KitBand onSave={() => kit.mutate()} busy={kit.isPending} disabled={!cached} error={kit.isError ? homeCopy.kitFailed : null} /> : null}
+      {kitBand && !example ? <KitBand lead={kitCopy.bandLead} onSave={() => kit.mutate()} busy={kit.isPending} disabled={!cached} error={kit.isError ? homeCopy.kitFailed : null} /> : null}
     <main className="page home enter" data-tab={tab}>
       <title>{tab === 'portfolio' ? 'Mamoru' : `Mamoru · ${tabCopy[tab].title}`}</title>
       <PullToRefresh onRefresh={() => manual.run({ note: false })} />
