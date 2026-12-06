@@ -399,6 +399,8 @@ describe('the relay after the broadcast (#497)', () => {
 
     const provisioned: unknown[] = []
     const remote = world({ provisioned })
+    // otto/mamoru#335: a design-C remote is provisioned only where v6 has a bucket; give it one, so what stops it here is the recovery hold.
+    ;(remote.op as unknown as { cfg: { v6Policy: unknown } }).cfg.v6Policy = { remoteBuckets: [{ chainId: 143 }] }
     remote.acc.active = true
     remote.acc.remote = { chainId: 143, address: getAddress(`0x${'4e'.repeat(20)}`), spec: { chainId: 143, policyId: 'x', sessionKey: zeroAddress, validAfter: 0, validUntil: 1, capUsdc: 'x' }, permissionIds: [] } as unknown as AccountState['remote']
     remote.acc.guardianRecovery = { ...record }
