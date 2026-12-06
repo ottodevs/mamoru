@@ -11,7 +11,7 @@ type OpsFlagDef = {
   /** Required, no default: honors an account/environment scope in the `accounts` column (true) or is global only (false). */
   scopable: boolean
   /** App flags carried on the session: the SessionView field set when the flag is on for the account. */
-  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks'
+  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity'
 }
 
 export const OPS_FLAGS = {
@@ -280,6 +280,19 @@ export const OPS_FLAGS = {
     label: 'Withdraw: Max from savings / Max from everything',
     description: 'Withdraw shows two Max options (savings only, instant; everything, unwinds positions), and the withdrawal\'s steps in the notice area and in History (otto/mamoru#202). Same one signature. Scopable to accounts.',
   },
+  /**
+   * otto/mamoru#493, default off, app only (the operator ignores it): the account's security level (at risk, basic,
+   * protected, fortified) from what its Safe on Base holds (owners, the 7-day recovery file) and whether its recovery kit
+   * was saved. At risk and basic show a notice in the frame that opens the security panel (level, checklist, an action per
+   * missing item: add a wallet or a second passkey as signer, save the recovery kit, cancel a recovery that waits);
+   * Settings gets a Security entry to the same panel. Off, the app is what it was. Scopable to accounts (key or Safe address).
+   */
+  account_security: {
+    scopable: true,
+    sessionField: 'accountSecurity',
+    label: 'Account security level and panel',
+    description: 'Shows how secure and recoverable the account is (at risk, basic, protected, fortified), a notice while it is at risk or basic, and a panel to add a signer (own wallet or second passkey) or save the recovery kit; Settings gets Security (otto/mamoru#493). Scopable to accounts.',
+  },
 } as const satisfies Record<string, OpsFlagDef>
 
 export type OpsFlagName = keyof typeof OPS_FLAGS
@@ -297,7 +310,7 @@ export const SESSION_FLAG_FIELDS = Object.fromEntries(
     const d: OpsFlagDef = OPS_FLAGS[f]
     return d.sessionField ? [[f, d.sessionField]] : []
   }),
-) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks'>
+) as Record<string, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity'>
 
 /** Every flag off: the value of `readOpsFlags` / the engine settings `flags` with no rows. For defaults and tests. */
 export const allFlagsOff = (): Record<OpsFlagName, boolean> => Object.fromEntries(Object.keys(OPS_FLAGS).map((f) => [f, false])) as Record<OpsFlagName, boolean>

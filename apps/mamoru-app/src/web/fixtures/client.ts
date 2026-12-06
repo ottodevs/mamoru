@@ -1,4 +1,5 @@
 import { overCap, PRODUCTION_BANNER, type AppConfig, type BridgeOutView, type EthereumSiblingView, type FundingView, type Hex0x, type OpView, type OwnerResponse, type OwnerTxToSign, type PriceDivergenceWarning, type SessionView, type SleeveView, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
+import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
 import { emptyAccount, FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from './empty-account.ts'
 import { poolsResponse } from './pools.ts'
@@ -209,7 +210,7 @@ const visitorOn = param('visitor')
 // &configdelay=<ms> (dev only, otto/mamoru#520): /api/config answers that late, to watch the session and config race.
 const configDelayMs = liveGate && typeof location !== 'undefined' ? Number(new URLSearchParams(location.search).get('configdelay') ?? 0) || 0 : 0
 const later = <T>(value: T, ms: number): Promise<T> => (ms > 0 ? new Promise((resolve) => setTimeout(() => resolve(value), ms)).then(() => delay(value)) : delay(value))
-const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
+const sessionNow = (): SessionView => ({ ...fixtureSession, ...(withdrawTiers ? { withdrawTiers: true } : {}), ...(param('bench') ? { vsBenchmarks: true } : {}), ...(envHint ? { address: FIXTURE_ADDRESS } : {}), recoverySaved: liveState.kitSaved, ...(depositFirst ? { depositFirst: true } : {}), ...(userReport ? { userReport: true } : {}), ...(stoppedBand ? { stoppedInBand: true } : {}), ...(settingsMenu ? { settingsMenu: true } : {}), ...(securityFixture ? { accountSecurity: true, address: FIXTURE_ADDRESS } : {}), ...(sleeveState.sleeves ? { sleeves: sleeveState.sleeves } : {}) })
 const isMonad = (k: string | undefined) => k === MONAD_FIXTURE_KEY
 // ?renewdue (dev only): a running account whose approval ends in 10 days. Home asks for the renewal on arrival (#148).
 const renewdue = param('renewdue')
@@ -299,6 +300,36 @@ const movedRange = (): OpView[] => {
 const userReport = param('report')
 // ?settings (dev only, otto/mamoru#545): the settings_menu flag on: SETTINGS in place of LOG OUT, with Lock.
 const settingsMenu = param('settings')
+// ?security=l0|l1|l2|l3|waiting|unread|undeployed (dev only, otto/mamoru#493): the account_security flag on, and the Base
+// Safe's guardian status as the operator reads it: l0 the passkey alone; l1 a wallet added; l2 a wallet and the recovery
+// file (pair with &kitsaved for l3, or use l3); waiting: a recovery started on it; unread / undeployed: no level.
+const securityParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('security') : null
+const securityFixture = securityParam && ['l0', 'l1', 'l2', 'l3', 'waiting', 'unread', 'undeployed'].includes(securityParam) ? securityParam : null
+const FIXTURE_SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
+const FIXTURE_WALLET = '0x70997970c51812dc3a010c7d01b50e0d17dc79c8'
+const FIXTURE_FILE = '0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc'
+function securityStatus(): GuardianStatusJson {
+  const at = { chainId: 8453, safe: FIXTURE_ADDRESS.toLowerCase() }
+  if (securityFixture === 'unread') return { state: 'not-read', ...at }
+  if (securityFixture === 'undeployed') return { state: 'not-deployed', ...at }
+  const wallet = securityFixture !== 'l0'
+  const file = securityFixture === 'l2' || securityFixture === 'l3' || securityFixture === 'waiting'
+  const owners = wallet ? [FIXTURE_WALLET, FIXTURE_SIGNER] : [FIXTURE_SIGNER]
+  return {
+    state: 'deployed',
+    ...at,
+    owners,
+    threshold: '1',
+    nonce: '7',
+    moduleEnabled: file,
+    guardians: file ? [FIXTURE_FILE] : [],
+    guardianThreshold: file ? '1' : '0',
+    recoveryNonce: '0',
+    request: securityFixture === 'waiting' ? { newOwners: ['0x90f79bf6eb2c4f870365e785982e1f101e93b906'], newThreshold: '1', approvals: '1', executeAfter: String(Math.floor(Date.now() / 1000) + 6 * 86_400) } : null,
+    methods: { signing: owners.length, recovery: file ? 1 : 0, ok: wallet || file },
+  }
+}
+const noSend = () => Promise.reject(new ApiRequestError(503, { error: 'Fixture data: nothing is sent.', code: 'FIXTURE' }))
 const reportFail = userReport && param('reportfail')
 // ?depositfirst (dev only, otto/mamoru#521): a signed-in account with 0 USDC and the deposit_first_empty flag on.
 // &withdrawn: it had money, all withdrawn (History keeps the rows). &inflight: Base is at 0 but USDC is on its way from
@@ -363,7 +394,7 @@ const liveState = {
   // ?sibling (dev only, #311): Mamoru can take over what is on Ethereum with one approval (with ?wrongchaineth for the ETH).
   sibling: { state: 'none', offered: param('sibling') } as EthereumSiblingView,
   owner: !fresh,
-  kitSaved: param('kitsaved'),
+  kitSaved: param('kitsaved') || securityFixture === 'l3',
   transferUsdc: 0n,
   /** otto/mamoru#202: the last prepare's path and recipient, for the op the fixture submit records. */
   transferBody: null as TransferRequest | null,
@@ -804,6 +835,12 @@ export const fixtureClient: ApiClient = {
   monadSellPrepare: () => delay(fixtureTx(['Sell 120 WMON in your Safe on Monad for at least 3.58 USDC, so all of it can come home'])),
   monadSell: () => delay(fixtureOp('reduce', () => {})),
   feedback: () => delay({ id: `fixture_fb_${liveState.n++}`, received: true as const }),
+  guardianStatus: () => delay(securityStatus()),
+  backupOwnerChallenge: noSend,
+  backupOwnerPrepare: noSend,
+  backupOwner: noSend,
+  guardianCancelPrepare: noSend,
+  guardianCancel: noSend,
 
 }
 

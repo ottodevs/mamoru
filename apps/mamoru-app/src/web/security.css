@@ -1,0 +1,34 @@
+/* otto/mamoru#493 (account_security): the security gauge, its notice and the panel's checklist. Existing tokens only (ink,
+   wash, stone, muted, alert); the panel is the app's Modal (.xfer), the notice a frame note (.wc-note), the buttons .act
+   and .chipbtn. No green here: on these screens it means a gain. */
+.sec-gauge { display: grid; gap: 8px; }
+.sec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.sec-name { margin: 0; font-family: var(--font-serif); font-size: 1.35rem; line-height: 1.2; }
+.sec-step { font-family: var(--font-mono); font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-muted); white-space: nowrap; }
+.sec-bar { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+.sec-seg { height: 6px; background: var(--color-wash); }
+.sec-seg.on { background: var(--color-ink); }
+.sec-gauge[data-level='0'] .sec-seg.on { background: var(--color-alert); }
+.sec-gauge[data-level='0'] .sec-name { color: var(--color-alert-ink); }
+.sec-why { margin: 0; font-size: .9rem; line-height: 1.45; color: var(--color-muted); }
+.sec-gauge.compact .sec-name { font-size: 1.05rem; }
+.sec-gauge.compact .sec-why { font-size: 12px; }
+
+.wc-note-k.sec-k-urgent { border-color: var(--color-alert); background: color-mix(in srgb, var(--color-alert) 10%, var(--color-rice)); color: var(--color-alert-ink); }
+.sec-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.sec-note-text { font-size: .85rem; }
+
+.sec-list { margin: 18px 0 0; padding: 0; list-style: none; border-top: 1px solid var(--color-wash); }
+.sec-item { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; padding: 14px 0; border-bottom: 1px solid var(--color-wash); }
+.sec-mark { grid-row: span 2; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; margin-top: 1px; border: 1.5px solid var(--color-ink); font-family: var(--font-mono); font-size: 12px; line-height: 1; }
+.sec-item[data-done='false'] .sec-mark { border-color: var(--color-stone); border-style: dashed; color: transparent; }
+.sec-item[data-alert] .sec-mark { border: 1.5px solid var(--color-alert); color: var(--color-alert-ink); }
+.sec-title { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; font-size: 1rem; }
+.sec-state { font-family: var(--font-mono); font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-muted); }
+.sec-sub { margin: 0; font-size: .85rem; line-height: 1.45; color: var(--color-muted); }
+.sec-acts { grid-column: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.sec-off { margin: 0; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45; color: var(--color-muted); }
+.sec-flow { grid-column: 2; display: grid; gap: 8px; margin-top: 8px; font-size: .9rem; }
+.sec-foot { margin: 14px 0 0; font-family: var(--font-mono); font-size: 11px; letter-spacing: .04em; color: var(--color-muted); }
+
+.set-sec .sec-open { margin-top: 10px; }

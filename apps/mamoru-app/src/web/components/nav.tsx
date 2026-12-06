@@ -8,6 +8,7 @@ import { useConfig, useSession, visitorExampleOn } from '../api/queries.ts'
 import { shortAddress } from '../lib/passkey.ts'
 import { logOutCopy, useLogOut } from '../lib/use-log-out.ts'
 import { LogOutIcon, SettingsMenu } from './settings-menu.tsx'
+import { SecurityPanelHost } from './account-security.tsx'
 import { BottomBar, MainTabs, tabsFor, type TabDots } from './tabs.tsx'
 import { Brand } from './ui.tsx'
 import '../stats.css'
@@ -48,6 +49,8 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
   const envHint = config?.envHint
   const address = session.data?.accountKey ? session.data.address : undefined
   const accountKey = session.data?.accountKey
+  // otto/mamoru#493, behind the /ops flag account_security: the security panel, mounted once here (every tab has this bar).
+  const security = !!accountKey && session.data?.accountSecurity === true
   return (
     <>
       <header className="top-nav">
@@ -62,7 +65,7 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
               <span className="nav-env">{navCopy.env[envHint]}</span>
             </span>
           ) : null}
-          {accountKey ? session.data?.settingsMenu ? <SettingsMenu accountKey={accountKey} canLock={session.data.readOnly !== true} /> : <LogOut /> : null}
+          {accountKey ? session.data?.settingsMenu ? <SettingsMenu accountKey={accountKey} canLock={session.data.readOnly !== true} {...(security ? { security: { address: session.data.address, kitSaved: session.data.recoverySaved } } : {})} /> : <LogOut /> : null}
           {visitor ? (
             onSignIn ? (
               <button type="button" className="log-out" onClick={onSignIn} data-testid="nav-signin">
@@ -77,6 +80,7 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
         </div>
       </header>
       <BottomBar tabs={tabs} dots={dots} inert={inert} />
+      {security && accountKey ? <SecurityPanelHost accountKey={accountKey} address={session.data?.address} kitSaved={session.data?.recoverySaved} readOnly={session.data?.readOnly === true} /> : null}
     </>
   )
 }

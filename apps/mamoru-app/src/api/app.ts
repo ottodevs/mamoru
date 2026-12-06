@@ -52,8 +52,8 @@ export type AppOptions = {
 /** Hard cap per account in live mode, USDC base units (100 USDC). */
 export const LIVE_CAP_USDC = '100000000'
 
-/** otto/mamoru#521, #475, #516, #545: the account-scoped /ops flags the session carries, from one read; the account is the Base one. */
-async function sessionFlags(db: Db, account: { account_key: string; address: string }): Promise<Pick<SessionView, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks'>> {
+/** otto/mamoru#521, #475, #516, #545, #493: the account-scoped /ops flags the session carries, from one read; the account is the Base one. */
+async function sessionFlags(db: Db, account: { account_key: string; address: string }): Promise<Pick<SessionView, 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity'>> {
   const names = Object.keys(SESSION_FLAG_FIELDS) as OpsFlagName[]
   const f = await accountFlagsFor(db, names, { accountKey: account.account_key, address: account.address })
   return Object.fromEntries(names.filter((n) => f[n]).map((n) => [SESSION_FLAG_FIELDS[n], true]))

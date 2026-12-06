@@ -2,7 +2,7 @@
 // phone the bottom bar holds the four sections (navigation) and the top bar's right end holds what acts on the account,
 // as LOG OUT did; Settings stays there, so it is in the same place on every width and the bottom bar keeps four tabs.
 // It opens a card anchored under the button, in the floating-card look of REPORT and the breakdown (.tr-card).
-import type { AppConfig, SessionView } from '@mamoru/domain'
+import type { AppConfig, Hex0x, SessionView } from '@mamoru/domain'
 import { useNavigate } from '@tanstack/react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useId, useRef, useState, type ComponentType } from 'react'
@@ -14,6 +14,7 @@ import { buildInfo, LANGUAGES, setPreference, THEMES, usePreferences } from '../
 import { challengeUsable, CredentialRefused, signInProblem, signInWithPasskey, type SignInProblem } from '../lib/signin.ts'
 import { afterSignOut, logOutCopy, useLogOut } from '../lib/use-log-out.ts'
 import { showToast } from './toast.tsx'
+import { openSecurityPanel, securityCopy, SecuritySetting } from './account-security.tsx'
 import { Brand } from './ui.tsx'
 import '../settings.css'
 
@@ -119,7 +120,10 @@ function useLockNow(accountKey: string, done: () => void) {
   }
 }
 
-export function SettingsCard({ id, accountKey, canLock, onClose }: { id: string; accountKey: string; canLock: boolean; onClose: () => void }) {
+/** otto/mamoru#493 (account_security): what Settings > Security needs; absent, the card has no Security entry. */
+export type SecurityEntry = { address: Hex0x | undefined; kitSaved: boolean | undefined }
+
+export function SettingsCard({ id, accountKey, canLock, onClose, security }: { id: string; accountKey: string; canLock: boolean; onClose: () => void; security?: SecurityEntry }) {
   const out = useLogOut()
   const lock = useLockNow(accountKey, onClose)
   const first = useRef<HTMLButtonElement>(null)
@@ -132,6 +136,20 @@ export function SettingsCard({ id, accountKey, canLock, onClose }: { id: string;
           ×
         </button>
       </div>
+      {security ? (
+        <section className="set-sec" data-testid="settings-security-section">
+          <p className="rep-lbl">{securityCopy.title}</p>
+          <SecuritySetting
+            accountKey={accountKey}
+            address={security.address}
+            kitSaved={security.kitSaved}
+            onOpen={() => {
+              onClose()
+              openSecurityPanel()
+            }}
+          />
+        </section>
+      ) : null}
       {SETTINGS_SECTIONS.map(({ id: sid, label, Control }) => (
         <section key={sid} className="set-sec" data-testid={`settings-${sid}-section`}>
           <p className="rep-lbl" id={`${id}-${sid}`}>
@@ -157,7 +175,7 @@ export function SettingsCard({ id, accountKey, canLock, onClose }: { id: string;
 }
 
 /** SETTINGS in the top bar and, open, its card. */
-export function SettingsMenu({ accountKey, canLock }: { accountKey: string; canLock: boolean }) {
+export function SettingsMenu({ accountKey, canLock, security }: { accountKey: string; canLock: boolean; security?: SecurityEntry }) {
   const [open, setOpen] = useState(false)
   const wrap = useRef<HTMLSpanElement>(null)
   const id = useId()
@@ -182,7 +200,7 @@ export function SettingsMenu({ accountKey, canLock }: { accountKey: string; canL
         <GearIcon />
         {settingsCopy.button}
       </button>
-      {open ? <SettingsCard id={id} accountKey={accountKey} canLock={canLock} onClose={() => setOpen(false)} /> : null}
+      {open ? <SettingsCard id={id} accountKey={accountKey} canLock={canLock} onClose={() => setOpen(false)} {...(security ? { security } : {})} /> : null}
     </span>
   )
 }

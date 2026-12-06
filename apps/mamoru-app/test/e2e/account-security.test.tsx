@@ -1,0 +1,200 @@
+import { describe, expect, test } from 'bun:test'
+import type { SessionView } from '@mamoru/domain'
+import type { GuardianStatusJson } from '@mamoru/account/guardian'
+import { accountSecurity, type AccountSecurity } from '@mamoru/account/security'
+import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
+import { cancelRecoveryTx } from '@mamoru/account/guardian'
+import { baseRegistry } from '@mamoru/registry'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router'
+import type { ReactElement } from 'react'
+import { getAddress } from 'viem'
+import { ApiContext } from '../../src/web/api/client.ts'
+import { queryKeys } from '../../src/web/api/queries.ts'
+import { SecurityNotice, SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
+import { TopNav } from '../../src/web/components/nav.tsx'
+import { SettingsCard } from '../../src/web/components/settings-menu.tsx'
+import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
+import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
+import { checkBackupPrepared, NOT_CONFIRMED, prepareCancel, type BackupToSign } from '../../src/web/lib/account-security.ts'
+import type { GuardianToSign } from '../../src/web/lib/guardian.ts'
+import { render } from './render.ts'
+
+// otto/mamoru#493, behind the /ops flag account_security: the notice, the panel, Settings > Security, and the checks the
+// browser runs on a prepared add before the passkey signs it.
+
+const SAFE = getAddress(FIXTURE_ADDRESS)
+const SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
+const WALLET = getAddress('0x70997970c51812dc3a010c7d01b50e0d17dc79c8')
+const FILE = '0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc'
+
+function status(level: 0 | 1 | 2 | 'waiting'): GuardianStatusJson {
+  const wallet = level !== 0
+  const file = level === 2 || level === 'waiting'
+  const owners = wallet ? [WALLET.toLowerCase(), SIGNER] : [SIGNER]
+  return {
+    state: 'deployed',
+    chainId: 8453,
+    safe: SAFE.toLowerCase(),
+    owners,
+    threshold: '1',
+    nonce: '7',
+    moduleEnabled: file,
+    guardians: file ? [FILE] : [],
+    guardianThreshold: file ? '1' : '0',
+    recoveryNonce: '0',
+    request: level === 'waiting' ? { newOwners: [WALLET.toLowerCase()], newThreshold: '1', approvals: '1', executeAfter: '1765000000' } : null,
+    methods: { signing: owners.length, recovery: file ? 1 : 0, ok: wallet || file },
+  }
+}
+const known = (s: AccountSecurity) => {
+  if (!s.known) throw new Error('unknown')
+  return s
+}
+
+function providers(el: ReactElement, qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })) {
+  return render(
+    <ApiContext.Provider value={fixtureClient}>
+      <QueryClientProvider client={qc}>{el}</QueryClientProvider>
+    </ApiContext.Provider>,
+  )
+}
+
+describe('the frame note', () => {
+  test('L0: urgent, says the account has one way to sign, opens the panel', () => {
+    const { html, text } = providers(<SecurityNotice sec={accountSecurity(status(0), true)} onOpen={() => {}} />)
+    expect(html).toContain('data-notice="urgent"')
+    expect(text).toContain(securityCopy.noteUrgentKicker)
+    expect(text).toContain(securityCopy.noteUrgent)
+    expect(html).toContain('data-testid="security-review"')
+  })
+  test('L1: the softer note', () => {
+    const { html, text } = providers(<SecurityNotice sec={accountSecurity(status(1), false)} onOpen={() => {}} />)
+    expect(html).toContain('data-notice="soft"')
+    expect(text).toContain(securityCopy.noteSoft)
+  })
+  test('a recovery that waits: urgent, and says so', () => {
+    const { text } = providers(<SecurityNotice sec={accountSecurity(status('waiting'), true)} onOpen={() => {}} />)
+    expect(text).toContain(securityCopy.noteWaiting)
+  })
+  test('L2, L3, unknown or not read yet: nothing', () => {
+    for (const sec of [accountSecurity(status(2), false), accountSecurity(status(2), true), accountSecurity({ state: 'not-read', chainId: 8453, safe: SAFE }, true), undefined]) {
+      expect(providers(<SecurityNotice sec={sec} onOpen={() => {}} />).html).toBe('')
+    }
+  })
+})
+
+describe('the panel', () => {
+  const body = (sec: AccountSecurity, act = true) => providers(<SecurityPanelBody sec={known(sec)} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={act} wallets={[]} onChanged={() => {}} />)
+
+  test('L0: the gauge, a checklist with what is missing and an action each; the recovery file is off with its reason', () => {
+    const { html, text } = body(accountSecurity(status(0), false))
+    expect(html).toContain('data-level="0"')
+    expect(text).toContain(securityCopy.levels[0])
+    expect(text).toContain(securityCopy.why['single-method'])
+    expect(html).toContain('aria-valuenow="1"')
+    expect(html).toContain('data-testid="security-add-passkey"')
+    expect(html).toContain('data-testid="security-add-wallet"')
+    expect(text).toContain(securityCopy.noWallet)
+    expect(html).toContain('data-testid="security-file-off"')
+    expect(text).toContain(securityCopy.fileOff)
+    expect(html).toContain('data-testid="security-save-kit"')
+    expect(html).not.toContain('security-cancel')
+  })
+  test('L3: everything set, no action at all', () => {
+    const { html, text } = body(accountSecurity(status(2), true))
+    expect(text).toContain(securityCopy.levels[3])
+    expect(html).toContain('aria-valuenow="4"')
+    for (const id of ['security-add-passkey', 'security-add-wallet', 'security-file-off', 'security-save-kit', 'security-cancel']) expect(html).not.toContain(id)
+    expect(html.match(/data-done="true"/g)?.length).toBe(4)
+  })
+  test('a recovery that waits: its row and the cancel', () => {
+    const { html, text } = body(accountSecurity(status('waiting'), true))
+    expect(html).toContain('data-testid="security-item-recovery-waiting"')
+    expect(html).toContain('data-testid="security-cancel"')
+    expect(text).toContain(securityCopy.cancelRecovery)
+  })
+  test('an /ops view: every action off', () => {
+    const { html } = body(accountSecurity(status(0), false), false)
+    expect(html).toMatch(/disabled=""[^>]*data-testid="security-add-passkey"/)
+    expect(html).toMatch(/disabled=""[^>]*data-testid="security-save-kit"/)
+  })
+})
+
+async function nav(session: SessionView) {
+  const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+  qc.setQueryData(queryKeys.config, fixtureConfig)
+  qc.setQueryData(queryKeys.session, session)
+  const router = createRouter({ routeTree: createRootRoute({ component: () => <TopNav /> }), history: createMemoryHistory({ initialEntries: ['/'] }) })
+  await router.load()
+  return providers(<RouterProvider router={router} />, qc)
+}
+
+describe('flag on and off', () => {
+  test('off: the top bar has no security panel, and is the same markup as without the field', async () => {
+    const off = await nav({ ...fixtureSession, settingsMenu: true })
+    expect(off.html).not.toContain('security')
+    expect((await nav({ ...fixtureSession, settingsMenu: true, accountSecurity: false })).html).toBe(off.html)
+  })
+  test('on: the panel is mounted (closed) in the top bar', async () => {
+    const { html } = await nav({ ...fixtureSession, settingsMenu: true, accountSecurity: true, address: SAFE })
+    expect(html).toContain('<dialog')
+  })
+  test('Settings: a Security entry only with the flag', async () => {
+    const card = async (security?: { address: `0x${string}`; kitSaved: boolean }) => {
+      const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+      qc.setQueryData(queryKeys.guardianStatus(FIXTURE_ACCOUNT_KEY), status(0))
+      const router = createRouter({ routeTree: createRootRoute({ component: () => <SettingsCard id="s" accountKey={FIXTURE_ACCOUNT_KEY} canLock onClose={() => {}} {...(security ? { security } : {})} /> }), history: createMemoryHistory({ initialEntries: ['/'] }) })
+      await router.load()
+      return providers(<RouterProvider router={router} />, qc)
+    }
+    const off = await card()
+    expect(off.html).not.toContain('settings-security')
+    const on = await card({ address: SAFE, kitSaved: false })
+    expect(on.html).toContain('data-testid="settings-security-section"')
+    expect(on.html).toContain('data-testid="settings-security"')
+    expect(on.text).toContain(securityCopy.levels[0])
+  })
+})
+
+describe('a prepared add, checked in the browser before the passkey signs', () => {
+  const tx = addOwnerTx(SAFE, WALLET, 7n)
+  const prepared = (over: Partial<BackupToSign> = {}): BackupToSign => ({
+    prepareId: 'p',
+    safe: SAFE,
+    chainId: 8453,
+    safeTxHash: safeTxHashOf(SAFE, 8453, tx),
+    tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' },
+    backup: WALLET,
+    owners: [getAddress(SIGNER)],
+    expectedOwners: [WALLET, getAddress(SIGNER)],
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    ...over,
+  })
+  test('exactly the add of this backup on this Safe on Base', () => {
+    expect(() => checkBackupPrepared(prepared(), SAFE, WALLET)).not.toThrow()
+  })
+  test('anything else is refused, nothing signed', () => {
+    const other = getAddress(`0x${'12'.repeat(20)}`)
+    const otherTx = addOwnerTx(SAFE, other, 7n)
+    const cases: BackupToSign[] = [
+      prepared({ chainId: 143 }),
+      prepared({ safe: other }),
+      prepared({ backup: other }),
+      prepared({ tx: { to: otherTx.to, value: '0', data: otherTx.data, operation: 0, nonce: '7' }, safeTxHash: safeTxHashOf(SAFE, 8453, otherTx) }),
+      prepared({ safeTxHash: `0x${'00'.repeat(32)}` }),
+      prepared({ tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '8' } }),
+      prepared({ expectedOwners: [getAddress(SIGNER), WALLET] }),
+      prepared({ tx: { ...prepared().tx, operation: 1 as 0 } }),
+    ]
+    for (const p of cases) expect(() => checkBackupPrepared(p, SAFE, WALLET)).toThrow(NOT_CONFIRMED)
+    expect(() => checkBackupPrepared(prepared(), SAFE, other)).toThrow(NOT_CONFIRMED)
+  })
+  test('a cancel prepare is checked to be the cancel alone', async () => {
+    const c = cancelRecoveryTx(7n, baseRegistry)
+    const ok: GuardianToSign = { prepareId: 'c', action: 'cancel', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, c), tx: { to: c.to, value: '0', data: c.data, operation: c.operation, nonce: '7' }, expiresAt: 'x' }
+    expect(await prepareCancel({ guardianCancelPrepare: async () => ok }, FIXTURE_ACCOUNT_KEY, SAFE)).toEqual(ok)
+    const add: GuardianToSign = { ...ok, tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, safeTxHash: safeTxHashOf(SAFE, 8453, tx) }
+    await expect(prepareCancel({ guardianCancelPrepare: async () => add }, FIXTURE_ACCOUNT_KEY, SAFE)).rejects.toThrow()
+  })
+})

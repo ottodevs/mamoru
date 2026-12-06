@@ -47,6 +47,8 @@ export type SessionView = {
   withdrawTiers?: boolean
   /** otto/mamoru#519: the /ops flag vs_benchmarks covers this account: Portfolio asks GET .../vs-idle?benchmarks=1 and shows the select. Absent = off. */
   vsBenchmarks?: boolean
+  /** otto/mamoru#493: the /ops flag account_security covers this account: the security level, its notice and the Security panel. Absent = off. */
+  accountSecurity?: boolean
   /**
    * otto/mamoru#485: an /ops operator's read-only view of this account, not the owner's session. The SPA shows the
    * owner's screens with a banner and every action disabled; the API refuses anything but reads. Absent = the owner.
