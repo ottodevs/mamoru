@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { decodeEventLog, decodeFunctionData, toEventSelector, type Hex } from 'viem'
-import { address, erc20Abi, safeAbi, swapRouter02Abi } from '@mamoru/registry'
+import { address, baseRegistry, erc20Abi, safeAbi, swapRouter02Abi } from '@mamoru/registry'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { activationBatch, gasReserveCalls } from '@mamoru/account/live'
@@ -111,7 +111,7 @@ describe('self-funded reserve or the relayer top-up', () => {
 
 describe('the activation batch with the reserve swap', () => {
   const p = new SoftwarePasskey(PASSKEY_SCALARS.a1)
-  const owners = [address('SafeWebAuthnSharedSigner')]
+  const owners = [address('SafeWebAuthnSharedSigner', baseRegistry)]
   const webauthn = webAuthnSigner(p.x, p.y)
   const safe = counterfactualAddress(accountSetup(owners, 42n, webauthn))
   const live = { safe, chainId: 8453, owners, saltNonce: 42n, webauthn }
@@ -124,10 +124,10 @@ describe('the activation batch with the reserve swap', () => {
     expect(withReserve.calls.slice(0, plain.calls.length)).toEqual(plain.calls)
     const [approveIn, swap, approveZero] = withReserve.calls.slice(plain.calls.length)
     expect(withReserve.calls).toHaveLength(plain.calls.length + 3)
-    for (const c of [approveIn!, approveZero!]) expect(c.to).toBe(address('USDC'))
-    expect(decodeFunctionData({ abi: erc20Abi, data: approveIn!.data }).args).toEqual([address('SwapRouter02'), reserve.amountIn])
-    expect(decodeFunctionData({ abi: erc20Abi, data: approveZero!.data }).args).toEqual([address('SwapRouter02'), 0n])
-    expect(swap!.to).toBe(address('SwapRouter02'))
+    for (const c of [approveIn!, approveZero!]) expect(c.to).toBe(address('USDC', baseRegistry))
+    expect(decodeFunctionData({ abi: erc20Abi, data: approveIn!.data }).args).toEqual([address('SwapRouter02', baseRegistry), reserve.amountIn])
+    expect(decodeFunctionData({ abi: erc20Abi, data: approveZero!.data }).args).toEqual([address('SwapRouter02', baseRegistry), 0n])
+    expect(swap!.to).toBe(address('SwapRouter02', baseRegistry))
     expect(swap!.value).toBe(0n)
     const multicall = decodeFunctionData({ abi: swapRouter02Abi, data: swap!.data })
     expect(multicall.functionName).toBe('multicall')
@@ -137,7 +137,7 @@ describe('the activation batch with the reserve swap', () => {
     expect(deadline).toBe(reserve.deadline)
     const exact = decodeFunctionData({ abi: swapRouter02Abi, data: inner[0]! })
     expect(exact.functionName).toBe('exactInputSingle')
-    expect(exact.args[0]).toMatchObject({ tokenIn: address('USDC'), tokenOut: address('WETH'), fee: 500, amountIn: reserve.amountIn, amountOutMinimum: T })
+    expect(exact.args[0]).toMatchObject({ tokenIn: address('USDC', baseRegistry), tokenOut: address('WETH', baseRegistry), fee: 500, amountIn: reserve.amountIn, amountOutMinimum: T })
     const unwrap = decodeFunctionData({ abi: swapRouter02Abi, data: inner[1]! })
     expect(unwrap.functionName).toBe('unwrapWETH9')
     // The ETH goes to the Safe and nowhere else, at no less than the reserve it lacks.
@@ -145,7 +145,7 @@ describe('the activation batch with the reserve swap', () => {
   })
 
   test('no reserve, no swap; a zero amount is refused', () => {
-    expect(activationBatch(live, [], [], { trust: false }).calls.some((c) => c.to === address('SwapRouter02'))).toBe(false)
+    expect(activationBatch(live, [], [], { trust: false }).calls.some((c) => c.to === address('SwapRouter02', baseRegistry))).toBe(false)
     expect(() => gasReserveCalls(safe, { ...reserve, amountIn: 0n })).toThrow()
     expect(() => gasReserveCalls(safe, { ...reserve, amountOutMinimum: 0n })).toThrow()
   })

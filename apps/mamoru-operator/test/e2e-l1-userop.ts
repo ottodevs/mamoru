@@ -377,7 +377,7 @@ try {
   // other contracts. Which contracts outside the account had storage written by this bundle (the execution phase only
   // writes USDC and the SpokePool):
   const diff = await lab.rpc<{ post: Record<string, { storage?: Record<string, string> }> }>('debug_traceTransaction', [ev.tx.transactionHash, { tracer: 'prestateTracer', tracerConfig: { diffMode: true } }])
-  const named: Record<string, string> = Object.fromEntries((['Safe7579', 'ModuleRegistry', 'SmartSession', 'SafeWebAuthnSharedSigner', 'EntryPointV07'] as const).flatMap((n) => { try { return [[address(n).toLowerCase(), n]] } catch { return [] } }))
+  const named: Record<string, string> = Object.fromEntries((['Safe7579', 'ModuleRegistry', 'SmartSession', 'SafeWebAuthnSharedSigner', 'EntryPointV07'] as const).flatMap((n) => { try { return [[address(n, baseRegistry).toLowerCase(), n]] } catch { return [] } }))
   const touched = Object.entries(diff.post).filter(([a, v]) => v.storage && Object.keys(v.storage).length > 0).map(([a, v]) => `${named[a.toLowerCase()] ?? a}(${Object.keys(v.storage!).length})`)
   console.log(`  storage written by the bundle: ${touched.join(', ')}`)
 

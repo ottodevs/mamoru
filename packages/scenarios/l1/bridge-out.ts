@@ -19,7 +19,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createPublicClient, encodeFunctionData, getAddress, http, parseAbi, parseEventLogs } from 'viem'
 import type { Address, Hex } from '@mamoru/domain'
-import { address, erc20Abi } from '@mamoru/registry'
+import { address, baseRegistry, erc20Abi } from '@mamoru/registry'
 import { anvilBinary, assertNoKeyInArgv, sanitizedEnv } from '../fork/anvil.ts'
 import { startForkProxy } from '../proxy/index.ts'
 import { Lab, devAccount } from '../fixtures/lab.ts'
@@ -139,7 +139,7 @@ try {
   const { SoftwarePasskey, PASSKEY_SCALARS } = await import('../webauthn/index.ts')
   const relayer = devAccount(0)
   const passkey = new SoftwarePasskey(PASSKEY_SCALARS.a1)
-  const setup = accountSetup([address('SafeWebAuthnSharedSigner')], 3n, webAuthnSigner(passkey.x, passkey.y))
+  const setup = accountSetup([address('SafeWebAuthnSharedSigner', baseRegistry)], 3n, webAuthnSigner(passkey.x, passkey.y))
   const safe = counterfactualAddress(setup)
 
   // The USDC arrives before the account exists, as it did for the user of #117.

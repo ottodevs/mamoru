@@ -113,14 +113,8 @@ export function assertRegistryChain(registry: Registry, sourceChainId: number): 
 
 export type RegistryName = string
 
-// The registry argument keeps a `baseRegistry` default while callers move to passing the registry of their
-// chain. Omitting it is deprecated on every lookup below; the default is retired once no caller relies on it.
-
 /** The entry named `name` in `registry`, or POLICY_TARGET_NOT_IN_REGISTRY. */
-export function entry(name: RegistryName, registry: Registry): RegistryEntry
-/** @deprecated Omitting `registry` binds the lookup to `baseRegistry`. Pass the registry of the chain. */
-export function entry(name: RegistryName): RegistryEntry
-export function entry(name: RegistryName, registry: Registry = baseRegistry): RegistryEntry {
+export function entry(name: RegistryName, registry: Registry): RegistryEntry {
   const found = registry.entries.find((e) => e.name === name)
   if (!found) throw new ReasonError('POLICY_TARGET_NOT_IN_REGISTRY', registry.undeployed?.includes(name) ? `${name} is not deployed on ${registry.chain}` : name)
   return found
@@ -132,18 +126,12 @@ export function isDeployed(name: RegistryName, registry: Registry): boolean {
 }
 
 /** The address of the entry named `name` in `registry`. */
-export function address(name: RegistryName, registry: Registry): Address
-/** @deprecated Omitting `registry` binds the lookup to `baseRegistry`. Pass the registry of the chain. */
-export function address(name: RegistryName): Address
-export function address(name: RegistryName, registry: Registry = baseRegistry): Address {
+export function address(name: RegistryName, registry: Registry): Address {
   return entry(name, registry).address
 }
 
 /** The name of the entry at `addr` in `registry`, or undefined. */
-export function nameOf(addr: Address, registry: Registry): RegistryName | undefined
-/** @deprecated Omitting `registry` binds the lookup to `baseRegistry`. Pass the registry of the chain. */
-export function nameOf(addr: Address): RegistryName | undefined
-export function nameOf(addr: Address, registry: Registry = baseRegistry): RegistryName | undefined {
+export function nameOf(addr: Address, registry: Registry): RegistryName | undefined {
   const a = addr.toLowerCase()
   return registry.entries.find((e) => e.address.toLowerCase() === a)?.name
 }
@@ -199,12 +187,9 @@ export async function assertPinnedCode(client: PublicClient, registry: Registry,
 }
 
 /** LAB-05: every registry entry must carry a pinned code hash and match it on the connected chain. */
-export function checkCodeHashes(client: PublicClient, registry: Registry): Promise<CodeHashCheck[]>
-/** @deprecated Omitting `registry` checks `baseRegistry`. Pass the registry of the chain. */
-export function checkCodeHashes(client: PublicClient): Promise<CodeHashCheck[]>
 export async function checkCodeHashes(
   client: PublicClient,
-  registry: Registry = baseRegistry,
+  registry: Registry,
 ): Promise<CodeHashCheck[]> {
   const checks = await Promise.all(
     registry.entries.map(async (e) => {
@@ -217,10 +202,7 @@ export async function checkCodeHashes(
 }
 
 /** `checkCodeHashes`, throwing LAB_REGISTRY_CODE_MISMATCH with the names that fail. */
-export function assertCodeHashes(client: PublicClient, registry: Registry): Promise<CodeHashCheck[]>
-/** @deprecated Omitting `registry` checks `baseRegistry`. Pass the registry of the chain. */
-export function assertCodeHashes(client: PublicClient): Promise<CodeHashCheck[]>
-export async function assertCodeHashes(client: PublicClient, registry: Registry = baseRegistry): Promise<CodeHashCheck[]> {
+export async function assertCodeHashes(client: PublicClient, registry: Registry): Promise<CodeHashCheck[]> {
   const checks = await checkCodeHashes(client, registry)
   const bad = checks.filter((c) => !c.ok)
   if (bad.length > 0) {
