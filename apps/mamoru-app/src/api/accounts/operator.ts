@@ -5,6 +5,7 @@ import { ownerAddsFor } from '@mamoru/account/backup-owner'
 import { buildMonadSell, buildReturnHome, monadSellDeadlineMismatch, monadSellLines, monadSellPrice, RETURN_HOME_WMON_DUST, returnHomeLines, summaryMismatch } from '@mamoru/account/return-home'
 import { buildStop, parseRefundPolicy, quoteFloorMismatch, refundMismatch, stopQuotes, stopSummaryMismatch, uncoveredSessions } from '@mamoru/account/stop'
 import { registryFor, type Registry } from '@mamoru/registry'
+import { V4_DOMAIN_BY_CHAIN } from '@mamoru/policy'
 import type { AppEnv } from '../context.ts'
 import { liveFunds, operatorUrlFor } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
@@ -14,7 +15,7 @@ import { reconciledOwnerSet } from './owner-set.ts'
 import { readStopChain } from './stop-reads.ts'
 import { readMonadSellChain, readReturnHomeChain, sessionSetMismatch } from './return-home-reads.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
-import { accountFlagsFor } from '../ops-flags.ts'
+import { accountFlagsFor, readOpsFlagState, scopedOn } from '../ops-flags.ts'
 import { defaultRemoteRegistry, remoteOf, upsertRemoteSleeve, verifyRemote, type RemoteRegistry } from '../remote.ts'
 import { chainFundingResponse, fundingRpcUrls, type ChainFunding } from './chain-funding.ts'
 
@@ -143,9 +144,36 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
    * - the Safe is the row's own Safe on the row's chain; through a Base account, step 1 is its own Safe on the other
    *   chain (re-derived from its keys) with this account as home; the Ethereum sibling's Safe and home are both this Base
    *   account's own address.
-   * Anything else: 502 BUILD_MISMATCH, nothing signed. A prepare of these routes without the builder's input passes as
-   * before (an old activation; the operator's own check refuses a migration without it).
+   * Anything else: 502 BUILD_MISMATCH, nothing signed. A migration or a sibling without the builder's input is refused.
+   * An activation without it (the old v1-v6 Start) is refused too for an account the Worker's own flags put in the
+   * one-authorization scope (otto/mamoru#356, review r3 P1): there a Start is a V4 session, whose pinned remote only
+   * the rebuild checks, so a Base operator leaving `input` out could otherwise skip that check. Flags unreadable:
+   * refused (never decided blind). Outside the scope an activation without input passes as before.
    */
+  /**
+   * otto/mamoru#356 (review P1-2): the remote session key the Monad operator gave for this Base account (`POST
+   * remote-key`, signed like every operator call), asked by the Worker itself so that the remote a V4 home session pins
+   * is never the Base operator's word alone. 'unavailable': the Monad operator is unset or did not answer it.
+   */
+  const remotePin = async (c: Context<AppEnv>, row: AccountRow): Promise<string | 'unavailable'> => {
+    const env = c.env
+    const url = operatorUrlFor(env, 143)
+    if (!env.OPERATOR_SECRET || !url) return 'unavailable'
+    const path = `/api/accounts/${encodeURIComponent(row.account_key)}/remote-key`
+    const header = base64url(JSON.stringify(accountContext(row)))
+    const ts = Math.floor(Date.now() / 1000).toString()
+    const body = '{}'
+    try {
+      const sig = await operatorSignature(env.OPERATOR_SECRET, 'POST', path, header, body, ts)
+      const res = await operatorFetch(url + path, { method: 'POST', body, headers: { 'x-mamoru-account': header, 'x-mamoru-sig': sig, 'x-mamoru-ts': ts, 'content-type': 'application/json' }, signal: AbortSignal.timeout(OPERATOR_TIMEOUT_MS) })
+      const k = res.ok ? ((await res.json()) as { sessionKey?: unknown } | null)?.sessionKey : undefined
+      return typeof k === 'string' && /^0x[0-9a-fA-F]{40}$/.test(k) && BigInt(k) !== 0n ? k : 'unavailable'
+    } catch (e) {
+      console.error('remote operator unreachable', e instanceof Error ? e.message : String(e))
+      return 'unavailable'
+    }
+  }
+
   const checkBuilt = async (c: Context<AppEnv>, row: AccountRow, path: string, text: string, registryOf: (chainId: number) => Registry = registryFor): Promise<Response | null> => {
     if (path.endsWith('/return-home/prepare')) return checkReturnHome(c, row, text, registryOf)
     if (path.endsWith('/monad-sell/prepare')) return checkMonadSell(c, row, text, registryOf)
@@ -161,8 +189,18 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     }
     const input = sibling ? body.built?.input : body.input
     // Review r1 of #239: a migration and the sibling are always the builder's (an activation without input is the old
-    // v1-v6 Start, which #333 retires).
-    if (!input) return sibling || migrate ? refusedBuild(c, row, 'no input') : null
+    // v1-v6 Start, which #333 retires). #356 review r3: in the one-authorization scope an activation is too.
+    if (!input) {
+      if (sibling || migrate) return refusedBuild(c, row, 'no input')
+      let v4: boolean
+      try {
+        v4 = scopedOn(await readOpsFlagState(c.env.DB), 'one_auth_v4', { accountKey: row.account_key, address: row.address })
+      } catch (e) {
+        console.error('ops flags read failed', e instanceof Error ? e.message : String(e))
+        return refusedBuild(c, row, 'no input, scope unreadable')
+      }
+      return v4 ? refusedBuild(c, row, 'no input in the one-authorization scope') : null
+    }
     const me = row.address.toLowerCase()
     // Through a Base account, step 1 runs on its own Safe on the other chain: the remote row the Worker stored for it
     // (review r1 of #239: its spec lives on that row), re-derived from the keys.
@@ -173,6 +211,14 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     // confirmed on its Safe on Base), in that order; with no set recorded, it adds none. Nothing else adds owners.
     // otto/mamoru#498: a set the backup submit could not record (confirmed later, a lagging read) is recorded here once
     // the Worker's own read of the home Safe shows the one the proven backup's add gives.
+    // otto/mamoru#356 (review P1-2): a home's step 0 pins the one remote its session may register. A pinned remote must be
+    // the Monad operator's own key for this account, asked here (a Base operator alone cannot pin a key it holds); null
+    // pins none and needs no check (the session then registers no remote at all).
+    if (!sibling && BigInt(input.home) === 0n && input.step === 0 && input.remote) {
+      const pin = await remotePin(c, row)
+      if (pin === 'unavailable') return apiError(c, 503, 'Mamoru on Monad could not be reached to confirm this approval. Nothing was signed. Try again in a few minutes.', 'REMOTE_PIN_UNAVAILABLE')
+      if (input.remote.domain !== V4_DOMAIN_BY_CHAIN[143] || pin.toLowerCase() !== String(input.remote.sessionKey).toLowerCase()) return refusedBuild(c, row, 'remote pin')
+    }
     let ownerSet: Address[] | null = null
     if (sibling || input.addOwners?.length) {
       try {

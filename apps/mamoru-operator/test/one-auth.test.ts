@@ -133,7 +133,7 @@ describe('a V4 account stops renewing', () => {
     const acc = running(w)
     const g = v4StoredGrant({ account: ctx.address, chainId: 8453, sessionKey: privateKeyToAccount(KEY).address, permissionId: `0x${'ee'.repeat(32)}`, salt: `0x${'00'.repeat(32)}`, deployment: D, registry: baseRegistry })
     acc.policyId = ONE_AUTH_V4
-    acc.grants = [{ name: 'one-auth-v4', grant: g, permissionId: `0x${'ee'.repeat(32)}` }]
+    acc.grants = [{ name: 'one-auth-v4', grant: g, permissionId: `0x${'ee'.repeat(32)}`, remote: null }]
     acc.ops = [{ opId: 'own-1-migrate-v4', kind: 'migrate-v4', state: 'confirmed', updatedAt: '', migrateStep: 0 } as never]
     return acc
   }

@@ -33,7 +33,7 @@ import { multiSendCallOnly } from '@mamoru/account/safe'
 import { baseKeyOf, isV4RemoteSpec, ownerSetRemoteAccountKey, remoteAccountKey, remoteInput, remoteSafe, v4RemoteAccountKey, v4RemoteFromSpec } from '@mamoru/account/remote'
 import { buildStop, stopCalls } from '@mamoru/account/stop'
 import { buildMonadSell, MONAD_SELL_LIFETIME_SECONDS, MONAD_SELL_POOL, MONAD_SELL_TWAP_WINDOW_SECONDS, monadSellLines, monadSellMinOut, monadSellPrice, monadSellTwapValue, returnHomeLines, RETURN_HOME_WMON_DUST, buildReturnHome, RETURN_HOME_DOMAIN, RETURN_HOME_FINALITY, returnReleaseId, TOKEN_MESSENGER_V2 as RETURN_TOKEN_MESSENGER } from '@mamoru/account/return-home'
-import { a1ExpiresAt, buildA1CallData, buildMigrateV4, inventoryOf, mamoruActionPolicyV4Abi, mamoruV4HelperAbi, smartSessionV4Abi, v4Children, readSessionState, sessionCreatedIds, v4HomeSession, v4HomeSessionSalt, V4_REMOTE_SESSION_SALT, type A1Intent, type MigrateV4Input } from '@mamoru/account/one-auth'
+import { a1ExpiresAt, buildA1CallData, buildMigrateV4, inventoryOf, mamoruActionPolicyV4Abi, mamoruV4HelperAbi, smartSessionV4Abi, v4Children, readSessionState, sessionCreatedIds, oneAuthRemoteOf, v4HomeSession, v4HomeSessionSalt, V4_REMOTE_SESSION_SALT, type A1Intent, type MigrateV4Input } from '@mamoru/account/one-auth'
 import { BundlerClient } from '@mamoru/erc4337'
 import type { ReportedRelease, ReturnHome } from './return-home.ts'
 import { beforeSign as releaseBeforeSign, cancelRelease, homeOf as releaseHomeOf, releaseObs, ReleaseRefused, releasesToCount, releaseView, requestRelease, applySettle, nonceUsedAtHead, settleOutcome, unsigned as releaseUnsigned, type ReleaseView } from './release.ts'
@@ -5298,10 +5298,11 @@ export class Operator {
     const newKey = acc.sessionKey ? undefined : generatePrivateKey()
     const sessionKey = privateKeyToAccount((acc.sessionKey ?? newKey)!).address
     const v4Cap = v4CapUsdOf(cap)
+    const remote = await this.v4RemoteBinding(acc)
     const { nonce: safeNonce } = await readSafeNonce(this.client, live.safe)
-    const input: MigrateV4Input = { chainId: this.cfg.chainId, safe: live.safe, safeNonce: safeNonce.toString(), step: 0, capUsdc: v4Cap.toString(), sessionKey, generation: '1', admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [], home: '0x0000000000000000000000000000000000000000', homeDomain: 0 }
+    const input: MigrateV4Input = { remote, chainId: this.cfg.chainId, safe: live.safe, safeNonce: safeNonce.toString(), step: 0, capUsdc: v4Cap.toString(), sessionKey, generation: '1', admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [], home: '0x0000000000000000000000000000000000000000', homeDomain: 0 }
     const tx = buildMigrateV4(input, this.cfg.registry)
-    const stored: StoredGrant = { name: 'one-auth-v4', grant: v4StoredGrant({ account: live.safe, chainId: this.cfg.chainId, sessionKey, permissionId: tx.permissionId, salt: v4HomeSessionSalt(1n), deployment: d, registry: this.cfg.registry }), permissionId: tx.permissionId }
+    const stored: StoredGrant = { name: 'one-auth-v4', grant: v4StoredGrant({ account: live.safe, chainId: this.cfg.chainId, sessionKey, permissionId: tx.permissionId, salt: v4HomeSessionSalt(1n), deployment: d, registry: this.cfg.registry }), permissionId: tx.permissionId, remote }
     const remoteChain = this.v4PolicyOf(acc).remoteBuckets?.length ? 'Monad' : undefined
     const summary = [
       `${r.deployed ? 'Use' : 'Create'} your Safe ${live.safe} on ${this.chainName()}`,
@@ -8495,20 +8496,39 @@ export class Operator {
    * account in the flag's scope where V4 is pinned. Generated once per account and kept (0600 state): the Safe's address
    * commits to it, so it never changes afterwards.
    */
-  async oneAuthKey(ctx: AccountContext): Promise<{ sessionKey: Address; capUsdc: string }> {
+  /**
+   * Review of #356 (P1-5): under the account lock from the first read to the write. The remote is resolved with network
+   * calls in between, so two requests at once (a retry while the Monad operator is slow) would otherwise both find no key
+   * and the second would replace the key the first answered, leaving a Safe built from it that no Start accepts.
+   */
+  oneAuthKey(ctx: AccountContext): Promise<{ sessionKey: Address; capUsdc: string; remote?: { domain: number; sessionKey: Address } | null }> {
+    return this.lock(ctx.accountKey).run(() => this.oneAuthKeyNow(ctx))
+  }
+
+  private async oneAuthKeyNow(ctx: AccountContext): Promise<{ sessionKey: Address; capUsdc: string; remote?: { domain: number; sessionKey: Address } | null }> {
     if (!this.cfg.oneAuth || this.cfg.chainId !== BASE_CHAIN_ID && this.cfg.policy.chain !== 'fork') this.refuseMigrate('ONE_AUTH_NOT_OFFERED', 'accounts on one approval are not offered here')
     const view = this.store.state.accounts[ctx.accountKey] ?? ({ accountKey: ctx.accountKey, ctx } as AccountState)
     if (!this.inScope(view, 'one_auth_v4')) this.refuseMigrate('ONE_AUTH_NOT_OFFERED', 'accounts on one approval are not offered for this account')
     const keys = (this.store.state.oneAuthKeys ??= {})
+    const remotes = (this.store.state.oneAuthRemotes ??= {})
     if (!keys[ctx.accountKey]) {
+      // #356: the remote the session may register is part of the setup, so of the address. It is resolved first and saved
+      // with the key in one write: a failed resolution gives no key, and a key is never saved without its remote.
+      const remote = await this.v4RemoteBinding(view, { policyId: ONE_AUTH_V4 })
       // Review of #202 (P1-9): the head when the key is given; the Safe's address (and so any deposit to it) comes after,
       // so a Start counts deposits from here on (depositsAfter), the first one included.
       const block = await this.client.getBlockNumber()
       keys[ctx.accountKey] = generatePrivateKey()
       ;(this.store.state.oneAuthKeyBlocks ??= {})[ctx.accountKey] = block.toString()
+      remotes[ctx.accountKey] = remote
       this.store.save()
     }
-    return { sessionKey: privateKeyToAccount(keys[ctx.accountKey]!).address, capUsdc: v4CapUsdOf(this.capFor(view)).toString() }
+    const answer = { sessionKey: privateKeyToAccount(keys[ctx.accountKey]!).address, capUsdc: v4CapUsdOf(this.capFor(view)).toString() }
+    // #356: so a key with no remote entry was given before the remote was fixed with it: it keeps the session its Safe may
+    // already commit to (no remote in the answer, as then), and startOneAuth never runs that session.
+    if (!(ctx.accountKey in remotes)) return answer
+    const remote = remotes[ctx.accountKey]!
+    return { ...answer, remote: remote ? { domain: remote.domain, sessionKey: getAddress(remote.sessionKey) } : null }
   }
 
   /**
@@ -8525,10 +8545,23 @@ export class Operator {
     const d = this.cfg.oneAuth
     if (!d || !ctx.oneAuth) this.refuseMigrate('ONE_AUTH_NOT_OFFERED', 'this account is not an account on one approval')
     const { acc, live } = this.account(ctx, { readOnly: true })
+    // Review of #356 (P1): an account already running a session that predates the pinned remote is retired here too,
+    // never answered `active`: the refusal comes before that return.
+    const legacy = () => new HttpError(409, 'ONE_AUTH_LEGACY_SESSION', "this Safe's approval lets its session key register any Safe on another chain: Mamoru does not run it. Your funds stay in your Safe: Stop to revoke that approval and close your positions")
+    if (this.retireUnpinnedV4Home(acc)) throw legacy()
     if (acc.active) return { state: 'active' }
     if (!this.inScope(acc, 'one_auth_v4')) this.refuseMigrate('ONE_AUTH_NOT_OFFERED', 'accounts on one approval are not offered for this account')
     const priv = this.store.state.oneAuthKeys?.[ctx.accountKey]
     if (!priv || privateKeyToAccount(priv).address.toLowerCase() !== ctx.oneAuth.sessionKey.toLowerCase()) throw new HttpError(409, 'REMOTE_KEY_UNKNOWN', 'this Safe names a session key this operator did not give')
+    // #356: and the remote its session may register is the one this operator fixed with that key. A Safe whose session
+    // predates that (no remote: any key the session gives could be registered) is never run; its owner keeps it.
+    const named = oneAuthRemoteOf(ctx.oneAuth)
+    if (named === undefined) throw legacy()
+    const remotes = this.store.state.oneAuthRemotes ?? {}
+    const given = remotes[ctx.accountKey]
+    if (!(ctx.accountKey in remotes) || (given?.domain ?? null) !== (named?.domain ?? null) || (given?.sessionKey ?? '').toLowerCase() !== (named?.sessionKey ?? '').toLowerCase()) {
+      throw new HttpError(409, 'REMOTE_KEY_UNKNOWN', 'this Safe names a remote session key this operator did not give')
+    }
     const cap = BigInt(ctx.oneAuth.capUsdc)
     if (cap !== v4CapUsdOf(this.capFor(acc))) throw new HttpError(409, 'REMOTE_SAFE_MISMATCH', "this Safe's approval names another limit than this account's: nothing runs on it")
     const refusal = this.writeRefusal()
@@ -8543,7 +8576,7 @@ export class Operator {
       console.log(`[v4] deploy ${live.safe} tx ${hash} ${receipt.status}`)
       if (receipt.status !== 'success') throw new HttpError(502, 'DEPLOY_FAILED', 'the Safe could not be created just now: it is retried')
     }
-    const session = v4HomeSession({ sessionKey: ctx.oneAuth.sessionKey as Address, deployment: d, capUsd: cap, generation: 1n, admit: [], registry: this.cfg.registry })
+    const session = v4HomeSession({ sessionKey: ctx.oneAuth.sessionKey as Address, deployment: d, capUsd: cap, generation: 1n, admit: [], remote: named, registry: this.cfg.registry })
     const pid = permissionIdOf(session)
     const block = await this.client.getBlockNumber()
     const [on, cfg] = await Promise.all([
@@ -8561,7 +8594,7 @@ export class Operator {
       if (receipt.status !== 'success') throw new HttpError(502, 'GAS_TOPUP_FAILED', 'the Safe could not be funded for gas just now: it is retried')
     }
     const real = this.persist(acc)
-    const stored: StoredGrant = { name: 'one-auth-v4', grant: v4StoredGrant({ account: live.safe, chainId: this.cfg.chainId, sessionKey: ctx.oneAuth.sessionKey as Address, permissionId: pid, salt: session.salt, deployment: d, registry: this.cfg.registry, policyId: this.v4PolicyOf({ policyId: ONE_AUTH_V4 }).policyId }), permissionId: pid }
+    const stored: StoredGrant = { name: 'one-auth-v4', grant: v4StoredGrant({ account: live.safe, chainId: this.cfg.chainId, sessionKey: ctx.oneAuth.sessionKey as Address, permissionId: pid, salt: session.salt, deployment: d, registry: this.cfg.registry, policyId: this.v4PolicyOf({ policyId: ONE_AUTH_V4 }).policyId }), permissionId: pid, remote: named }
     Object.assign(real, { trusted: true, active: true, deactivated: undefined, sessionKey: priv, grants: [stored], policyId: stored.grant.policyId, signedCapUsdc: this.capFor(acc).toString(), managedTokenIds: [], admittedTokenIds: real.admittedTokenIds ?? [], depositsAfter: this.store.state.oneAuthKeyBlocks?.[ctx.accountKey] ?? block.toString(), historyFromBlock: block.toString(), epoch: real.epoch + 1, gen: (real.gen ?? 0) + 1, oneAuth: { ...real.oneAuth, capUsd: cap.toString(), generation: '1' } })
     this.store.save()
     this.startLoop(real)
@@ -8715,6 +8748,64 @@ export class Operator {
     if (p) this.refuseMigrate('ONE_AUTH_PAUSED', 'Mamoru is paused on your Safe: the update waits until the pause ends')
   }
 
+  /**
+   * otto/mamoru#356 (R7): the one remote the account's V4 session may register, pinned in the session the owner signs:
+   * the Monad operator's remote session key for this account (stable: that operator keeps the key it gave, `remoteKey`).
+   * A leaked session key can then register no remote of its own (V4.registerRemote derives the remote from the key it is
+   * given). An account whose policy has a remote bucket waits for it (503 while that operator does not answer: signing
+   * without it would leave the bucket unusable until another signature). Any other account gets it when that operator
+   * answers, so a remote bucket added later needs no new signature, and none when it does not (logged): a Base-only
+   * Start never waits on Monad.
+   */
+  private async v4RemoteBinding(acc: AccountState, policyOf: Pick<AccountState, 'policyId'> = acc): Promise<{ domain: number; sessionKey: Address } | null> {
+    const peer = this.cfg.remotePeers?.[BRIDGE_MONAD_CHAIN_ID]
+    let needed = true
+    try {
+      needed = !!this.v4PolicyOf(policyOf).remoteBuckets?.length
+    } catch {}
+    const unreachable = () => new HttpError(503, 'REMOTE_UNAVAILABLE', 'Mamoru on Monad is not reachable right now: nothing was changed, try again in a few minutes')
+    if (!peer) {
+      if (needed) throw unreachable()
+      return null
+    }
+    try {
+      const key = getAddress(await peer.key(acc.ctx))
+      // A zero key would be pinned for good (V4 refuses it: BadBridge(5)); it counts as no answer.
+      if (BigInt(key) === 0n) throw new Error('the remote operator gave the zero address as session key')
+      return { domain: V4_DOMAIN_BY_CHAIN[BRIDGE_MONAD_CHAIN_ID]!, sessionKey: key }
+    } catch (e) {
+      logErr(`[v4] ${acc.accountKey} remote key${needed ? '' : ' (no remote bucket: the session registers none)'}:`, e)
+      if (needed) throw unreachable()
+      return null
+    }
+  }
+
+  /**
+   * Review of #356 (P1): an account whose V4 home grant carries no pinned remote (StoredGrant.remote absent: built
+   * before #356, a fallback-only session whose key may call V4.registerRemote with any remote session key) is never
+   * run. It winds down: its engine loop stops and no new remote work is done for it (no new risk), it goes inactive
+   * (ONE_AUTH_LEGACY_SESSION), and the grant, still enabled on the Safe, moves to `superseded`, so the owner's next Stop
+   * revokes it and a new Start waits for that Stop (STOP_FIRST). Unwinding stays open (review P1-4): what the account
+   * holds is left as recorded (managed and admitted positions, its remote on Monad), the owner's Stop closes the open
+   * positions from the chain as for any account, and a return of the Monad balance home goes on (tickReturns does not
+   * need the home active). True when the account holds such a grant (then retired, if it was active). A shadow only
+   * refuses to run it.
+   */
+  private retireUnpinnedV4Home(acc: AccountState): boolean {
+    const unpinned = acc.grants.filter((g) => g.name === 'one-auth-v4' && g.grant.salt.toLowerCase() !== V4_REMOTE_SESSION_SALT.toLowerCase() && g.remote === undefined)
+    if (!unpinned.length) return false
+    this.stopLoop(acc.accountKey)
+    if (this.cfg.shadow || !acc.active) return true
+    logErr('[alert]', `[v4] ${acc.accountKey} ${acc.ctx.address}: its V4 home session predates the pinned remote (#356): not run; the owner's next stop revokes ${unpinned.map((g) => g.permissionId).join(', ')}`)
+    acc.deactivated = { code: 'ONE_AUTH_LEGACY_SESSION', block: acc.grantsFromBlock ?? acc.historyFromBlock, at: now() }
+    acc.active = false
+    // unrevoked keeps every id already in `superseded` (a GRANTS_PARTLY_REVOKED leftover included) and adds these.
+    acc.superseded = unrevoked(acc, [])
+    acc.grants = []
+    this.store.save()
+    return true
+  }
+
   private async planMigration(ctx: AccountContext): Promise<OwnerTxToSign> {
     this.assertLive()
     const { acc, live } = this.account(ctx, { readOnly: true })
@@ -8730,11 +8821,12 @@ export class Operator {
     const admit = this.sizingPositions(acc, r).map((p) => p.tokenId).slice(0, V4_MAX_ADMIT)
     const cap = v4CapUsdOf(this.capFor(acc)) // the cap D1 holds for the account: the Worker derives the same C (review of #202)
     const { nonces } = await readSessionState(this.client, this.cfg.registry, live.safe, inv.revoke, r.block)
+    const remote = await this.v4RemoteBinding(acc)
     const { nonce: safeNonce } = await readSafeNonce(this.client, live.safe)
     // The one builder the Worker rebuilds with (packages/account/one-auth buildMigrateV4): explicit inputs only.
-    const input: MigrateV4Input = { chainId: this.cfg.chainId, safe: live.safe, safeNonce: safeNonce.toString(), step: 0, capUsdc: cap.toString(), sessionKey: privateKeyToAccount(acc.sessionKey).address, generation: '1', admit: admit.map(String), oldPermissionIds: inv.revoke, removeIds: inv.remove, noncesBefore: nonces.map(String), home: '0x0000000000000000000000000000000000000000', homeDomain: 0 }
+    const input: MigrateV4Input = { remote, chainId: this.cfg.chainId, safe: live.safe, safeNonce: safeNonce.toString(), step: 0, capUsdc: cap.toString(), sessionKey: privateKeyToAccount(acc.sessionKey).address, generation: '1', admit: admit.map(String), oldPermissionIds: inv.revoke, removeIds: inv.remove, noncesBefore: nonces.map(String), home: '0x0000000000000000000000000000000000000000', homeDomain: 0 }
     const tx = buildMigrateV4(input, this.cfg.registry)
-    const stored: StoredGrant = { name: 'one-auth-v4', grant: v4StoredGrant({ account: live.safe, chainId: this.cfg.chainId, sessionKey: privateKeyToAccount(acc.sessionKey).address, permissionId: tx.permissionId, salt: v4HomeSessionSalt(1n), deployment: d, registry: this.cfg.registry }), permissionId: tx.permissionId, ...(admit.length ? { admit: admit.map(String) } : {}) }
+    const stored: StoredGrant = { name: 'one-auth-v4', grant: v4StoredGrant({ account: live.safe, chainId: this.cfg.chainId, sessionKey: privateKeyToAccount(acc.sessionKey).address, permissionId: tx.permissionId, salt: v4HomeSessionSalt(1n), deployment: d, registry: this.cfg.registry }), permissionId: tx.permissionId, remote, ...(admit.length ? { admit: admit.map(String) } : {}) }
     const summary = baseStepLines({ remove: inv.remove.length, revoke: inv.revoke.length, capUsd: cap, admitted: admit.length, ...(this.v4PolicyOf(acc).remoteBuckets?.length ? { remoteChain: 'Monad' } : {}) })
     return this.hold(acc, live, 'migrate-v4', tx.calls, summary, { step: 0, grants: [stored], revokes: inv.revoke, removes: inv.remove, capUsdc: this.signedCapOf(acc).toString(), v4CapUsd: cap.toString(), built: { input, safeTxHash: tx.safeTxHash } })
   }
@@ -9257,6 +9349,8 @@ export class Operator {
     const at = Date.now()
     for (const acc of Object.values(this.store.state.accounts)) {
       if (!acc.active || !this.onV4(acc) || acc.policyId === ONE_AUTH_V4_REMOTE) continue
+      // Review of #356 (P1): a home on a session that predates the pinned remote gets no remote work; it is retired.
+      if (await this.lock(acc.accountKey).run(async () => this.retireUnpinnedV4Home(acc))) continue
       if (!this.oneAuthDue(acc, at)) continue
       this.oneAuthAt.set(acc.accountKey, at)
       const job = await this.lock(acc.accountKey)
@@ -10380,6 +10474,9 @@ export class Operator {
     const refusal = this.writeRefusal()
     if (refusal) throw new ReasonError('CHAIN_UNSUPPORTED', `${acc.accountKey} engine not started: ${refusal}`)
     this.stopLoop(acc.accountKey)
+    // Review of #356 (P1): every engine start (boot, activation, migration, armed approval) passes here: a V4 home grant
+    // that predates the pinned remote is never run.
+    if (this.retireUnpinnedV4Home(acc)) return
     if (!acc.sessionKey) throw new Error(`${acc.accountKey} has no session key`)
     // otto/mamoru#358: the last held-history read error logged per position (an unchanged one waits HELD_HISTORY_ERROR_LOG_MS).
     const heldErrors = new Map<string, { msg: string; at: number }>()

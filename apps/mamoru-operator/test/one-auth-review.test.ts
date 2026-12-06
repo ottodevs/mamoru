@@ -1,17 +1,21 @@
 // otto/mamoru#293, the fixes of the high-stakes review of PR #202 (Opus + Argon NO APTO), one test each.
 import { describe, expect, test } from 'bun:test'
-import { encodeAbiParameters, encodeFunctionResult, parseAbi, type Hex } from 'viem'
+import { encodeAbiParameters, getAddress, encodeFunctionResult, parseAbi, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address, OpView } from '@mamoru/domain'
 import { baseRegistry, monadRegistry, type Registry } from '@mamoru/registry'
 import { grantKey, ONE_AUTH_V4, oneAuthV4Live, staticPool, v4CapUsdOf, v4ChainShareBps, V4_CAP_MULTIPLE_BPS, type OneAuthV4Deployment, type RegistryPool } from '@mamoru/policy'
 import { baseKeyOf, remoteAccountKey, v4RemoteAccountKey } from '@mamoru/account/remote'
 import { webAuthnSigner } from '@mamoru/account/safe'
-import { v4CreateSetup, v4HomeSession } from '@mamoru/account/one-auth'
+import { v4CreateSetup, v4HomeSession, v4LegacyHomeSession } from '@mamoru/account/one-auth'
 import { HttpError, type Operator } from '../src/operator.ts'
+import { startServer } from '../src/server.ts'
+// the Worker's own encoding and signing of an operator call (what the app sends)
+import { accountContext, base64url, operatorSignature as workerSignature } from '../../mamoru-app/src/api/accounts/operator.ts'
+import type { AccountRow } from '../../mamoru-app/src/api/accounts/store.ts'
 import { baseStepLines, v4StoredGrant } from '../src/one-auth.ts'
 import type { AccountState } from '../src/state.ts'
-import { ctx, passkey, world } from './owner-world.ts'
+import { ctx, passkey, quiet, sign, world } from './owner-world.ts'
 
 const D: OneAuthV4Deployment = { table: '0x00000000000000000000000000000000000000a1', policy: '0x00000000000000000000000000000000000000a2', gasPolicy: '0x00000000000000000000000000000000000000a3', migrationCheck: '0x00000000000000000000000000000000000000a4' }
 const KEY = `0x${'5'.repeat(64)}` as Hex
@@ -27,7 +31,7 @@ const priv = (op: Operator) => op as unknown as Priv
 
 function onV4(w: ReturnType<typeof world>, extra: Partial<AccountState> = {}): AccountState {
   const g = v4StoredGrant({ account: ctx.address, chainId: 8453, sessionKey: privateKeyToAccount(KEY).address, permissionId: `0x${'ee'.repeat(32)}`, salt: `0x${'00'.repeat(32)}`, deployment: D, registry: baseRegistry })
-  const acc = { accountKey: 'k', ctx, active: true, trusted: true, policyId: ONE_AUTH_V4, sessionKey: KEY, grants: [{ name: 'one-auth-v4', grant: g, permissionId: `0x${'ee'.repeat(32)}` }], ops: [{ opId: 'own-1-migrate-v4', kind: 'migrate-v4', state: 'confirmed', updatedAt: '', migrateStep: 0 }], revoked: [], managedTokenIds: [], depositsAfter: '1', historyFromBlock: '1', epoch: 1, seq: 1, ...extra } as unknown as AccountState
+  const acc = { accountKey: 'k', ctx, active: true, trusted: true, policyId: ONE_AUTH_V4, sessionKey: KEY, grants: [{ name: 'one-auth-v4', grant: g, permissionId: `0x${'ee'.repeat(32)}`, remote: null }], ops: [{ opId: 'own-1-migrate-v4', kind: 'migrate-v4', state: 'confirmed', updatedAt: '', migrateStep: 0 }], revoked: [], managedTokenIds: [], depositsAfter: '1', historyFromBlock: '1', epoch: 1, seq: 1, ...extra } as unknown as AccountState
   w.state.accounts.k = acc
   return acc
 }
@@ -192,17 +196,225 @@ describe('otto/mamoru#461: a prepare finishes the scan when it is under 8,000 s 
   }
 })
 
+// #356: the Monad operator's remote session key for the account (stable per account, as `remoteKey` keeps it).
+const REMOTE: Address = getAddress('0x000000000000000000000000000000000000f00d')
+const keyPeer = (key: () => Promise<Address>) => ({ 143: { key, provision: async () => ({ state: 'pending' as const, code: 'TEST' }) } })
+
 describe('P1-9: an account created on V4 counts its first deposit and needs the minimum', () => {
   test('deployed with no USDC: waits (BELOW_DEPLOY_MINIMUM); deposits are counted from the block the key was given', async () => {
-    const w = world(0n, { ...scoped, registry: base })
+    const w = world(0n, { ...scoped, registry: base, remotePeers: keyPeer(async () => REMOTE) })
     const key = await w.op.oneAuthKey({ ...ctx, accountKey: 'k' })
-    const session = v4HomeSession({ sessionKey: key.sessionKey, deployment: D, capUsd: BigInt(key.capUsdc), generation: 1n, admit: [], registry: base })
+    expect(key.remote).toEqual({ domain: 15, sessionKey: REMOTE })
+    const session = v4HomeSession({ sessionKey: key.sessionKey, deployment: D, capUsd: BigInt(key.capUsdc), generation: 1n, admit: [], remote: key.remote!, registry: base })
     const created = v4CreateSetup(ctx.owners as Address[], BigInt(ctx.saltNonce), webAuthnSigner(passkey.x, passkey.y, base), session, base)
-    const c2: AccountContext = { ...ctx, address: created.address, oneAuth: { sessionKey: key.sessionKey, capUsdc: key.capUsdc } }
+    const c2: AccountContext = { ...ctx, address: created.address, oneAuth: { sessionKey: key.sessionKey, capUsdc: key.capUsdc, remote: key.remote } }
     w.chain.deployed = true
     const r = await w.op.startOneAuth(c2)
     expect(r).toEqual({ state: 'waiting', code: 'BELOW_DEPLOY_MINIMUM' })
     expect((w.state as unknown as { oneAuthKeyBlocks?: Record<string, string> }).oneAuthKeyBlocks?.k).toBeDefined()
+  })
+})
+
+describe('#356: the remote a V4 session may register is fixed with its key', () => {
+  test('setup mode: the remote is given once with the key and never changes; a Safe naming another is refused', async () => {
+    let k: Address = REMOTE
+    const w = world(0n, { ...scoped, registry: base, remotePeers: keyPeer(async () => k) })
+    const first = await w.op.oneAuthKey({ ...ctx, accountKey: 'k' })
+    k = getAddress('0x000000000000000000000000000000000000beef')
+    expect((await w.op.oneAuthKey({ ...ctx, accountKey: 'k' })).remote).toEqual(first.remote)
+    const other = { domain: 15, sessionKey: k }
+    const session = v4HomeSession({ sessionKey: first.sessionKey, deployment: D, capUsd: BigInt(first.capUsdc), generation: 1n, admit: [], remote: other, registry: base })
+    const created = v4CreateSetup(ctx.owners as Address[], BigInt(ctx.saltNonce), webAuthnSigner(passkey.x, passkey.y, base), session, base)
+    const c2: AccountContext = { ...ctx, address: created.address, oneAuth: { sessionKey: first.sessionKey, capUsdc: first.capUsdc, remote: other } }
+    await expect(w.op.startOneAuth(c2)).rejects.toMatchObject({ code: 'REMOTE_KEY_UNKNOWN' })
+  })
+
+  test('a key given before #356 keeps its session (no remote in the answer, no peer call); that Safe is never run', async () => {
+    let asked = 0
+    const w = world(0n, { ...scoped, registry: base, remotePeers: keyPeer(async () => (asked++, REMOTE)) })
+    const st = w.state as unknown as { oneAuthKeys?: Record<string, Hex> }
+    st.oneAuthKeys = { k: '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d' }
+    const key = await w.op.oneAuthKey({ ...ctx, accountKey: 'k' })
+    expect('remote' in key).toBe(false)
+    expect(asked).toBe(0)
+    const session = v4LegacyHomeSession({ sessionKey: key.sessionKey, deployment: D, capUsd: BigInt(key.capUsdc), generation: 1n, admit: [], registry: base })
+    const created = v4CreateSetup(ctx.owners as Address[], BigInt(ctx.saltNonce), webAuthnSigner(passkey.x, passkey.y, base), session, base)
+    const c2: AccountContext = { ...ctx, address: created.address, oneAuth: { sessionKey: key.sessionKey, capUsdc: key.capUsdc } }
+    await expect(w.op.startOneAuth(c2)).rejects.toMatchObject({ code: 'ONE_AUTH_LEGACY_SESSION' })
+  })
+
+  // Review of #356 (P1): the attack is a V4 home session with the fallback alone (no pinned registerRemote action), so a
+  // leaked session key can call V4.registerRemote with a remote session key of its own and bridge the balance there.
+  // An account ALREADY running such a session (activated before the pin) must not keep running: not answered `active`
+  // by a Start, no engine loop at boot, no remote work on the minute tick; its grant waits for the owner's stop.
+  test('review P1: an account already active on a home session with no pinned remote is retired, never run, never answered active', async () => {
+    let asked = 0
+    const peer = { key: async () => (asked++, REMOTE), provision: async () => (asked++, { state: 'pending' as const, code: 'TEST' }) }
+    const w = world(0n, { ...scoped, registry: base, remotePeers: { 143: peer } })
+    const sk = privateKeyToAccount(KEY).address
+    const capUsdc = v4CapUsdOf(100_000_000n).toString()
+    const legacySession = v4LegacyHomeSession({ sessionKey: sk, deployment: D, capUsd: BigInt(capUsdc), generation: 1n, admit: [], registry: base })
+    const created = v4CreateSetup(ctx.owners as Address[], BigInt(ctx.saltNonce), webAuthnSigner(passkey.x, passkey.y, base), legacySession, base)
+    const c2: AccountContext = { ...ctx, address: created.address, oneAuth: { sessionKey: sk, capUsdc } }
+    const legacyPid = `0x${'ee'.repeat(32)}` as Hex
+    // activated before the pin: a V4 home grant (home salt) with no `remote`, the account active and trusted
+    const legacy = (a: AccountState) => (delete (a.grants[0] as { remote?: unknown }).remote, a)
+    const acc = legacy(onV4(w, { ctx: c2 }))
+    // the operator gave that key in setup mode before the pin: no remote entry with it
+    ;(w.state as unknown as { oneAuthKeys?: Record<string, Hex> }).oneAuthKeys = { k: KEY }
+    expect('remote' in acc.grants[0]!).toBe(false)
+    const r = priv(w.op) as unknown as { runners: Map<string, unknown> }
+
+    // 1. Start: refused with the legacy code (before the fix: `{ state: 'active' }` and the account kept running)
+    await expect(w.op.startOneAuth(c2)).rejects.toMatchObject({ code: 'ONE_AUTH_LEGACY_SESSION' })
+    expect(acc.active).toBe(false)
+    expect(acc.deactivated?.code).toBe('ONE_AUTH_LEGACY_SESSION')
+    expect(acc.grants).toEqual([])
+    // the grant is still enabled on the Safe: kept for the owner's next stop to revoke (Start waits for it)
+    expect(acc.superseded).toEqual([legacyPid])
+    expect(r.runners.has('k')).toBe(false)
+    // and again: still refused, never `active`
+    await expect(w.op.startOneAuth(c2)).rejects.toMatchObject({ code: 'ONE_AUTH_LEGACY_SESSION' })
+
+    // 2. boot: an active legacy account (state written by an operator before this fix) gets no engine loop
+    const w2 = world(0n, { ...scoped, registry: base, remotePeers: { 143: peer } })
+    const acc2 = legacy(onV4(w2, { ctx: c2 }))
+    w2.op.resume()
+    expect((priv(w2.op) as unknown as { runners: Map<string, unknown> }).runners.has('k')).toBe(false)
+    expect([acc2.active, acc2.deactivated?.code, acc2.superseded]).toEqual([false, 'ONE_AUTH_LEGACY_SESSION', [legacyPid]])
+
+    // 3. the minute tick: an active legacy home gets no remote work (no peer key, no provisioning) and is retired
+    const w3 = world(0n, { ...scoped, registry: base, remotePeers: { 143: peer } })
+    const acc3 = legacy(onV4(w3, { ctx: c2 }))
+    await priv(w3.op).tickOneAuth()
+    expect(asked).toBe(0)
+    expect([acc3.active, acc3.deactivated?.code]).toEqual([false, 'ONE_AUTH_LEGACY_SESSION'])
+
+    // the same account on a pinned grant (remote: null or a binding) is not touched
+    for (const remote of [null, { domain: 15, sessionKey: REMOTE }]) {
+      const w4 = world(0n, { ...scoped, registry: base })
+      const acc4 = onV4(w4)
+      acc4.grants = [{ ...acc4.grants[0]!, remote }]
+      expect((priv(w4.op) as unknown as { retireUnpinnedV4Home(a: AccountState): boolean }).retireUnpinnedV4Home(acc4)).toBe(false)
+      expect([acc4.active, acc4.deactivated, acc4.grants.length]).toEqual([true, undefined, 1])
+    }
+  })
+
+  // Review of #356 (P1-4): retiring winds the account down; it never strands what it holds or blocks the owner's exit.
+  test('review P1-4: a retired account with an open position and a Monad balance: Stop closes and revokes, the return home goes on', async () => {
+    const remoteKey = privateKeyToAccount(KEY).address
+    const peer = { key: async () => remoteKey, provision: async () => ({ state: 'pending' as const, code: 'TEST' }), release: async () => ({}), releaseStatus: async () => ({}) }
+    let resolved: unknown = 'not asked'
+    const returnHome = { tick: async (of: (k: string) => unknown) => void (resolved = of('k')) }
+    const w = world(5_000_000n, { ...scoped, remoteRegistry: () => pinned(monadRegistry), remotePeers: { 143: peer as never }, returnHome: returnHome as never })
+    w.chain.deployed = true
+    w.chain.positions = [{ tokenId: 7n, liquidity: 1_000_000_000n }]
+    const legacyPid = `0x${'ee'.repeat(32)}` as Hex
+    const acc = onV4(w, { managedTokenIds: ['7'], admittedTokenIds: ['7'] })
+    delete (acc.grants[0] as { remote?: unknown }).remote
+    // its V4 remote on Monad, ready, holding the balance a return brings home
+    const cap = v4CapUsdOf(100_000_000n)
+    const target = (w.op as unknown as { v4RemoteTarget(a: AccountState, k: Address, c: bigint): { address: Address } }).v4RemoteTarget(acc, remoteKey, cap)
+    acc.oneAuth = { capUsd: cap.toString(), remote: { ready: true, capUsd: cap.toString(), accountKey: v4RemoteAccountKey('k', 143), sessionKey: remoteKey, address: target.address } } as never
+    const op = w.op as unknown as { startLoop(a: AccountState): void; tickReturns(): Promise<void>; runners: Map<string, unknown> }
+    op.startLoop(acc) // boot
+    expect([acc.active, acc.deactivated?.code, op.runners.has('k')]).toEqual([false, 'ONE_AUTH_LEGACY_SESSION', false])
+    // wound down, not wiped: what it holds stays recorded
+    expect([acc.managedTokenIds, acc.admittedTokenIds, (acc.oneAuth as { remote?: { address: string } } | undefined)?.remote?.address]).toEqual([['7'], ['7'], target.address])
+    // the Monad balance: the return home still finds the remote for this home
+    await op.tickReturns()
+    expect((resolved as { remote: AccountContext } | null)?.remote.address).toBe(target.address)
+    // the owner's Stop: the legacy grant is revoked and the open position closed, to USDC in the owner's Safe
+    const tx = await w.op.prepareStop(ctx)
+    expect(tx.stop!.revokes).toContain(legacyPid)
+    expect(tx.stop!.positions.map((p) => p.tokenId)).toEqual(['7'])
+    expect((await quiet(() => w.op.submit(ctx, 'stop', sign(tx)))).out).toMatchObject({ kind: 'exit', state: 'confirmed' })
+    expect(acc.revoked).toContain(legacyPid)
+    expect(acc.superseded ?? []).not.toContain(legacyPid)
+  })
+
+  test('review P1-5: two key requests at once (a retry while the Monad operator is slow) get the same key and remote', async () => {
+    let release!: () => void
+    const slow = new Promise<void>((r) => (release = r))
+    let asked = 0
+    const w = world(0n, { ...scoped, registry: base, remotePeers: keyPeer(async () => (asked++, await slow, REMOTE)) })
+    const a = w.op.oneAuthKey({ ...ctx, accountKey: 'k' })
+    const b = w.op.oneAuthKey({ ...ctx, accountKey: 'k' })
+    await Bun.sleep(5)
+    release()
+    const [ka, kb] = await Promise.all([a, b])
+    expect(kb).toEqual(ka)
+    expect(asked).toBe(1) // the second waited for the first and found its key
+    const st = w.state as unknown as { oneAuthKeys: Record<string, Hex> }
+    expect(privateKeyToAccount(st.oneAuthKeys.k!).address).toBe(ka.sessionKey)
+  })
+
+  test('review note: a zero key from the Monad operator is never pinned', async () => {
+    const w = world(0n, { ...scoped, registry: base, remotePeers: keyPeer(async () => '0x0000000000000000000000000000000000000000' as Address) })
+    await expect(w.op.oneAuthKey({ ...ctx, accountKey: 'k' })).rejects.toMatchObject({ code: 'REMOTE_UNAVAILABLE' })
+    expect((w.state as unknown as { oneAuthKeys?: Record<string, Hex> }).oneAuthKeys?.k).toBeUndefined()
+  })
+
+  // Review of #356 (P1-6): AccountContext.oneAuth.remote crosses the Worker -> operator hop intact. The Worker encodes
+  // the context (base64url JSON, signed); the operator decodes it with no schema that could drop a field. Dropping it
+  // anyway is loud: the address no longer matches (the legacy session is another Safe), never a silent legacy Safe.
+  test('review P1-6: a context carrying oneAuth.remote round-trips the Worker encoding and the operator server intact', async () => {
+    const SECRET = 'worker-operator-secret-for-tests'
+    const w = world(0n, { ...scoped, registry: base, remotePeers: keyPeer(async () => REMOTE) })
+    const server = startServer(w.op, { secret: SECRET, hostname: '127.0.0.1', port: 0, rpcMetrics: { snapshot: () => ({}) } as never, gitSha: 'abc', bootedAt: Date.now() })
+    try {
+      const call = async (c: AccountContext, route: string) => {
+        const path = `/api/accounts/${c.accountKey}/${route}`
+        const header = base64url(JSON.stringify(c))
+        const ts = Math.floor(Date.now() / 1000).toString()
+        const res = await fetch(`http://127.0.0.1:${server.port}${path}`, { method: 'POST', body: '{}', headers: { 'x-mamoru-account': header, 'x-mamoru-ts': ts, 'x-mamoru-sig': await workerSignature(SECRET, 'POST', path, header, '{}', ts) } })
+        return { status: res.status, body: (await res.json()) as Record<string, unknown> }
+      }
+      const k = await call({ ...ctx, accountKey: 'k' }, 'one-auth-key')
+      expect(k.status).toBe(200)
+      const key = k.body as unknown as { sessionKey: Address; capUsdc: string; remote: { domain: number; sessionKey: Address } }
+      expect(key.remote).toEqual({ domain: 15, sessionKey: REMOTE })
+      const session = v4HomeSession({ sessionKey: key.sessionKey, deployment: D, capUsd: BigInt(key.capUsdc), generation: 1n, admit: [], remote: key.remote, registry: base })
+      const created = v4CreateSetup(ctx.owners as Address[], BigInt(ctx.saltNonce), webAuthnSigner(passkey.x, passkey.y, base), session, base)
+      const c2: AccountContext = { ...ctx, accountKey: 'k', address: created.address, oneAuth: { sessionKey: key.sessionKey, capUsdc: key.capUsdc, remote: key.remote } }
+      expect(JSON.parse(Buffer.from(base64url(JSON.stringify(c2)), 'base64url').toString('utf8'))).toEqual(c2)
+      // reaches the Start with its remote: the Safe is found (no ACCOUNT_MISMATCH) and waits for its first deposit
+      w.chain.deployed = true
+      const started = await call(c2, 'one-auth-start')
+      expect([started.status, started.body.state, started.body.code]).toEqual([200, 'waiting', 'BELOW_DEPLOY_MINIMUM'])
+      // the same context with `remote` stripped is refused (another address), never run as a legacy Safe
+      const { remote: _r, ...stripped } = c2.oneAuth!
+      const bad = await call({ ...c2, oneAuth: stripped }, 'one-auth-start')
+      expect(bad.status).toBe(400)
+      expect(bad.body.code).toBe('ACCOUNT_MISMATCH')
+    } finally {
+      server.stop(true)
+    }
+    // Today the Worker builds no setup-mode context (no D1 column for it): accountContext(row) never carries oneAuth,
+    // so a sign-up on V4 cannot reach the operator through the app until that path is built (with `remote`).
+    const row = { account_key: 'k', chain_id: 8453, address: ctx.address, owners_json: JSON.stringify(ctx.owners), salt_nonce: ctx.saltNonce, passkey_credential_id: 'c', passkey_x: passkey.x, passkey_y: passkey.y } as unknown as AccountRow
+    expect('oneAuth' in accountContext(row)).toBe(false)
+  })
+
+  test('a first key request whose remote cannot be resolved gives no key; the retry gives the key with its remote', async () => {
+    let up = false
+    const w = world(0n, { ...scoped, registry: base, remotePeers: keyPeer(async () => (up ? REMOTE : Promise.reject(new Error('down')))) })
+    await expect(w.op.oneAuthKey({ ...ctx, accountKey: 'k' })).rejects.toMatchObject({ code: 'REMOTE_UNAVAILABLE' })
+    const st = w.state as unknown as { oneAuthKeys?: Record<string, Hex>; oneAuthRemotes?: Record<string, unknown> }
+    expect(st.oneAuthKeys?.k).toBeUndefined()
+    expect(st.oneAuthRemotes?.k).toBeUndefined()
+    up = true
+    const key = await w.op.oneAuthKey({ ...ctx, accountKey: 'k' })
+    expect(key.remote).toEqual({ domain: 15, sessionKey: REMOTE })
+  })
+
+  test('the Monad operator down: an account with a remote bucket waits (503); a Base-only one pins none and goes on', async () => {
+    const w = world(0n, { ...scoped, registry: base, remotePeers: keyPeer(async () => Promise.reject(new Error('down'))) })
+    const p = w.op as unknown as { v4RemoteBinding: (a: AccountState) => Promise<unknown>; v4PolicyOf: (a: unknown) => unknown }
+    const acc = { accountKey: 'k', ctx, policyId: ONE_AUTH_V4 } as unknown as AccountState
+    await expect(p.v4RemoteBinding(acc)).rejects.toMatchObject({ code: 'REMOTE_UNAVAILABLE' })
+    p.v4PolicyOf = () => ({ ...oneAuthV4Live, remoteBuckets: [] })
+    expect(await p.v4RemoteBinding(acc)).toBeNull()
   })
 })
 

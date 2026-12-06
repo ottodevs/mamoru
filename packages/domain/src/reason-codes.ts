@@ -47,6 +47,8 @@ export const REASON_CODES = [
   // otto/mamoru#428 (spec 014, RH-03): the Worker could not read the remote chain to check a return home (the Safe's USDC, its
   // sessions, the sale's quote); nothing signed, retryable.
   'RETURN_HOME_CHECK_UNAVAILABLE',
+  // otto/mamoru#356 review: the Worker could not ask the Monad operator for the remote key a V4 home session pins; nothing signed, retryable.
+  'REMOTE_PIN_UNAVAILABLE',
   // T7: basefee leaves no room under a v4 session's MamoruGasPolicy maxFeePerGas cap; the engine waits.
   'GAS_PRICE_OVER_CAP',
   // Pre-chequeo de política en el motor

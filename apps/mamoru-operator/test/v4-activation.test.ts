@@ -2,6 +2,7 @@
 // gets ONE V4 Safe tx as its Start (buildMigrateV4 step 0, empty inventory), never a v1-v6 grant set; and its Base Safe
 // is deployed even with no USDC there when its funds sit at its own address on Ethereum (the sibling, #307).
 import { describe, expect, test } from 'bun:test'
+import { getAddress } from 'viem'
 import { buildMigrateV4 } from '@mamoru/account/one-auth'
 import { baseRegistry, type Registry } from '@mamoru/registry'
 import { ONE_AUTH_V4, type OneAuthV4Deployment } from '@mamoru/policy'
@@ -15,7 +16,10 @@ const pinned = (r: Registry): Registry => {
   return { ...r, undeployed: [], entries: [...r.entries.filter((e) => !(names as readonly string[]).includes(e.name)), ...names.map((name, i) => ({ name, kind: 'smart-sessions-policy', role: 'test', address: at[i]!, codeHash: null }) as never)] }
 }
 const base = pinned(baseRegistry)
-const scoped = { oneAuth: D, registry: base, opsFlags: () => ({}), opsScopedFlags: () => ({ one_auth_v4: ['k'] }) }
+// #356: the Monad operator gives the remote session key the V4 session is pinned to register.
+const REMOTE = getAddress('0x000000000000000000000000000000000000f00d')
+const remotePeers = { 143: { key: async () => REMOTE, provision: async () => ({ state: 'pending' as const, code: 'TEST' }) } }
+const scoped = { oneAuth: D, registry: base, opsFlags: () => ({}), opsScopedFlags: () => ({ one_auth_v4: ['k'] }), remotePeers }
 
 function inactive(w: ReturnType<typeof world>) {
   w.state.accounts.k = { accountKey: 'k', ctx, active: false, trusted: false, grants: [], ops: [], revoked: [] } as unknown as AccountState
@@ -68,6 +72,25 @@ describe('V4 activation of a never-activated account (#309 a)', () => {
       expect(acc.oneAuth?.generation).toBe('1')
       expect(acc.oneAuth?.capUsd).toBeDefined()
     }
+  })
+
+  test('review of #356 (P1-3): the confirmed grant keeps the remote it pins, through the store, so it is never retired', async () => {
+    const w = world(5_000_000n, scoped)
+    inactive(w)
+    let started = 0
+    const op = w.op as unknown as { startLoop(a: AccountState): void; retireUnpinnedV4Home(a: AccountState): boolean }
+    op.startLoop = () => void started++
+    const t = await w.op.prepareActivate(ctx)
+    expect((t as unknown as { input: { remote: unknown } }).input.remote).toEqual({ domain: 15, sessionKey: REMOTE })
+    await quiet(() => w.op.submit(ctx, 'activate', sign(t)))
+    const acc = w.state.accounts.k!
+    expect([acc.active, acc.policyId, started]).toEqual([true, ONE_AUTH_V4, 1])
+    expect(acc.grants.map((g) => g.remote)).toEqual([{ domain: 15, sessionKey: REMOTE }])
+    // what the operator writes to disk and reads back at boot
+    const back = JSON.parse(JSON.stringify(acc)) as AccountState
+    expect(back.grants[0]!.remote).toEqual({ domain: 15, sessionKey: REMOTE })
+    expect(op.retireUnpinnedV4Home(back)).toBe(false)
+    expect(op.retireUnpinnedV4Home(acc)).toBe(false)
   })
 
   test('review r1 of #235: funds on Ethereum count toward the cap (no deploy for an over-cap account)', async () => {

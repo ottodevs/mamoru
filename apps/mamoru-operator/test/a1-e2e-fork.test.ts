@@ -332,9 +332,10 @@ function operatorOn(lab: Lab, registry: Registry, d: OneAuthV4Deployment, bundle
 }
 
 /** The operator's record of an account on its V4 session (what `afterMigration` / sign-up store). */
-function v4Account(accountKey: string, account: Address, chainId: number, sessionKey: Hex, permissionId: Hex, salt: Hex, d: OneAuthV4Deployment, registry: Registry): AccountState {
+// #356: `remote`, a home grant's pinned remote (as the operator stores it); remote grants carry none.
+function v4Account(accountKey: string, account: Address, chainId: number, sessionKey: Hex, permissionId: Hex, salt: Hex, d: OneAuthV4Deployment, registry: Registry, remote?: { domain: number; sessionKey: Address } | null): AccountState {
   const grant = v4StoredGrant({ account, chainId, sessionKey: privateKeyToAccount(sessionKey).address, permissionId, salt, deployment: d, registry })
-  return { accountKey, ctx: { accountKey, chainId, address: account }, active: true, trusted: true, policyId: ONE_AUTH_V4, sessionKey, grants: [{ name: 'one-auth-v4', grant, permissionId }], ops: [], revoked: [], managedTokenIds: [], depositsAfter: '1', historyFromBlock: '1', epoch: 1, seq: 1 } as unknown as AccountState
+  return { accountKey, ctx: { accountKey, chainId, address: account }, active: true, trusted: true, policyId: ONE_AUTH_V4, sessionKey, grants: [{ name: 'one-auth-v4', grant, permissionId, ...(remote !== undefined ? { remote } : {}) }], ops: [], revoked: [], managedTokenIds: [], depositsAfter: '1', historyFromBlock: '1', epoch: 1, seq: 1 } as unknown as AccountState
 }
 
 // ---- helpers ----------------------------------------------------------------------------------------------------------
@@ -494,7 +495,8 @@ describe.skipIf(!RUN)('#348 A1 end to end on Base and Monad forks (gate of T8)',
     await lab.setBalance(home, 10n ** 18n) // the account pays its own prefund
     await setUsdc(lab, home, 20_000_000_000n)
     // the owner's one signature (spec 010: "Create + authorize" for a Safe set up before V4, #309)
-    const m = buildMigrateV4({ chainId: 8453, safe: home, safeNonce: '0', step: 0, capUsdc: C.toString(), sessionKey: privateKeyToAccount(SESSION_KEY).address, generation: '1', admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [], home: zeroAddress, homeDomain: 0 }, baseReg)
+    // #356: the one remote this session may register, the Monad remote step 7 registers
+    const m = buildMigrateV4({ remote: { domain: DOMAIN_MONAD, sessionKey: privateKeyToAccount(REMOTE_SESSION_KEY).address }, chainId: 8453, safe: home, safeNonce: '0', step: 0, capUsdc: C.toString(), sessionKey: privateKeyToAccount(SESSION_KEY).address, generation: '1', admit: [], oldPermissionIds: [], removeIds: [], noncesBefore: [], home: zeroAddress, homeDomain: 0 }, baseReg)
     const sig = await ecdsa(m.safeTxHash, OWNER_KEY)
     const tx = execTransactionData({ to: m.safeTx.to, value: 0n, data: m.safeTx.data, operation: m.safeTx.operation, nonce: 0n }, sig)
     expect((await lab.send(devAccount(3), home, tx, 0n, 5_000_000n)).ok).toBe(true) // relayed: anyone may send it
@@ -505,7 +507,7 @@ describe.skipIf(!RUN)('#348 A1 end to end on Base and Monad forks (gate of T8)',
     const cfg = await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'configOf', args: [home] })
     expect(cfg.capUsd).toBe(C)
     expect(cfg.home).toBe(zeroAddress)
-    homeAcc = v4Account('home', home, 8453, SESSION_KEY, homePid, v4HomeSessionSalt(1n), D, baseReg)
+    homeAcc = v4Account('home', home, 8453, SESSION_KEY, homePid, v4HomeSessionSalt(1n), D, baseReg, { domain: DOMAIN_MONAD, sessionKey: privateKeyToAccount(REMOTE_SESSION_KEY).address })
   }, LONG)
 
   test('3. the one-screen sign-up: the Safe setup enables the V4 session (liveAccountFromContext + deployCall), and it trades', async () => {
@@ -513,9 +515,9 @@ describe.skipIf(!RUN)('#348 A1 end to end on Base and Monad forks (gate of T8)',
     const owners = [address('SafeWebAuthnSharedSigner', baseReg), owner.address]
     const passkey = webAuthnSigner(PASSKEY.x, PASSKEY.y, baseReg)
     const sk = privateKeyToAccount(SIGNUP_SESSION_KEY).address
-    const session = v4HomeSession({ sessionKey: sk, deployment: D, capUsd: C, generation: 1n, admit: [], registry: baseReg })
+    const session = v4HomeSession({ sessionKey: sk, deployment: D, capUsd: C, generation: 1n, admit: [], remote: null, registry: baseReg })
     const created = v4CreateSetup(owners, 349n, passkey, session, baseReg)
-    const ctx: AccountContext = { accountKey: 'signup', chainId: 8453, address: created.address, owners, saltNonce: '349', passkey: { credentialId: 'a1-e2e', x: toHex(PASSKEY.x, { size: 32 }), y: toHex(PASSKEY.y, { size: 32 }) }, oneAuth: { sessionKey: sk, capUsdc: C.toString() } }
+    const ctx: AccountContext = { accountKey: 'signup', chainId: 8453, address: created.address, owners, saltNonce: '349', passkey: { credentialId: 'a1-e2e', x: toHex(PASSKEY.x, { size: 32 }), y: toHex(PASSKEY.y, { size: 32 }) }, oneAuth: { sessionKey: sk, capUsdc: C.toString(), remote: null } }
     const live = liveAccountFromContext(ctx, baseReg)
     expect(live.safe).toBe(created.address)
     const create = deployCall(live)
@@ -530,6 +532,49 @@ describe.skipIf(!RUN)('#348 A1 end to end on Base and Monad forks (gate of T8)',
     const r = await engineOp(lab, baseBundler, live.safe, pid, SIGNUP_SESSION_KEY, 'swap', [swap])
     expect(r.included && r.success).toBe(true)
     expect(await bal(lab, BASE_CBBTC, live.safe)).toBeGreaterThanOrEqual(swap.kind === 'swap' ? swap.params.amountOutMinimum : 0n)
+  }, LONG)
+
+  // otto/mamoru#356 (review P1-1): the sign-up Safe with a PINNED remote. Its setup enables the home session with two
+  // actions where V4 is the action policy of both (the fallback's Init, and the registerRemote action's Init with no
+  // admit) plus UniActionPolicy: the deploy must not revert (a counterfactual Safe holding USDC would be stranded), V4
+  // reads generation 1 once, and through SmartSession and EntryPoint the session key registers only the pinned key.
+  test('3b. #356: a sign-up Safe whose session pins its remote deploys; its key registers the pinned remote and no other', async () => {
+    const lab = base.lab
+    const owners = [address('SafeWebAuthnSharedSigner', baseReg), owner.address]
+    const passkey = webAuthnSigner(PASSKEY.x, PASSKEY.y, baseReg)
+    const sk = privateKeyToAccount(SIGNUP_SESSION_KEY).address
+    const pinnedKey = privateKeyToAccount(REMOTE_SESSION_KEY).address
+    const attacker = privateKeyToAccount(key('attacker')).address
+    const remote = { domain: DOMAIN_MONAD, sessionKey: pinnedKey }
+    const session = v4HomeSession({ sessionKey: sk, deployment: D, capUsd: C, generation: 1n, admit: [], remote, registry: baseReg })
+    expect(session.actions).toHaveLength(2)
+    const created = v4CreateSetup(owners, 356n, passkey, session, baseReg)
+    const ctx: AccountContext = { accountKey: 'signup-356', chainId: 8453, address: created.address, owners, saltNonce: '356', passkey: { credentialId: 'a1-e2e-356', x: toHex(PASSKEY.x, { size: 32 }), y: toHex(PASSKEY.y, { size: 32 }) }, oneAuth: { sessionKey: sk, capUsdc: C.toString(), remote } }
+    const live = liveAccountFromContext(ctx, baseReg)
+    expect(live.safe).toBe(created.address)
+    // funded before it exists, as a sign-up is
+    await setUsdc(lab, live.safe, 100_000_000n)
+    const create = deployCall(live)
+    expect((await lab.send(devAccount(3), create.to, create.data, 0n, 5_000_000n)).ok).toBe(true)
+    const pid = permissionIdOf(session)
+    expect(await lab.client.readContract({ address: address('SmartSession', baseReg), abi: smartSessionV4Abi, functionName: 'isPermissionEnabled', args: [pid, live.safe] })).toBe(true)
+    expect(await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'generationOf', args: [live.safe] })).toBe(1n)
+    const cfg = await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'configOf', args: [live.safe] })
+    expect([cfg.capUsd, cfg.generation, cfg.home]).toEqual([C, 1n, zeroAddress])
+    await lab.setBalance(live.safe, 10n ** 18n)
+    // the attack: the session key registers a remote for a key of its own: refused at validation, nothing registered
+    const bad = await engineOp(lab, baseBundler, live.safe, pid, SIGNUP_SESSION_KEY, 'registerRemote', [{ kind: 'registerRemote', domain: DOMAIN_MONAD, sessionKey: attacker }])
+    expect(bad.included).toBe(false)
+    expect(bad.failedOp).not.toBeNull()
+    expect((await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'remoteOf', args: [live.safe, DOMAIN_MONAD] })).remote).toBe(zeroAddress)
+    // the pinned key registers
+    const good = await engineOp(lab, baseBundler, live.safe, pid, SIGNUP_SESSION_KEY, 'registerRemote', [{ kind: 'registerRemote', domain: DOMAIN_MONAD, sessionKey: pinnedKey }])
+    expect(good.included && good.success).toBe(true)
+    expect((await lab.client.readContract({ address: D.policy, abi: mamoruActionPolicyV4Abi, functionName: 'remoteOf', args: [live.safe, DOMAIN_MONAD] })).sessionKey).toBe(pinnedKey)
+    // and the fallback still serves the engine: a swap through V4 alone
+    const swap = await swapIntent(10_000_000n)
+    const r = await engineOp(lab, baseBundler, live.safe, pid, SIGNUP_SESSION_KEY, 'swap', [swap])
+    expect(r.included && r.success).toBe(true)
   }, LONG)
 
   test('4. engine swap and mint, each at its V4_OP_GAS limits through the real gas policy', async () => {
