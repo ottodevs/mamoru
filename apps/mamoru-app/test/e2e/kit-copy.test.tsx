@@ -13,7 +13,8 @@ import { HowItWorks, howCopy } from '../../src/web/components/how-it-works.tsx'
 import { KitBand, kitBandCopy } from '../../src/web/components/site-footer.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
-import { kitCopyNew, kitCopyOn, kitCopyOf } from '../../src/web/lib/kit-copy.ts'
+import { afterSignOut } from '../../src/web/lib/use-log-out.ts'
+import { kitCopyNew, kitCopyOn, kitCopyOf, useKitCopy } from '../../src/web/lib/kit-copy.ts'
 import { signInCopy } from '../../src/web/lib/signin.ts'
 import { AddMoneyPage } from '../../src/web/routes/add-money.tsx'
 import { CreateAccount } from '../../src/web/routes/onboarding.tsx'
@@ -91,7 +92,8 @@ describe('flag OFF: the old constants on every surface', () => {
   test('sign-in: refused line, link, help line, link', () => {
     const { text } = render(<SignInCard busy={false} problem={{ kind: 'refused', message: 'x' }} remembered={false} onSignIn={noop} onRemembered={noop} onCreate={noop} kitCopy={OFF} />)
     for (const s of [signInCopy.refusedFunds, signInCopy.refusedLink, signInCopy.helpTitle, signInCopy.kitLink]) expect(text).toContain(s)
-    expect(text).toBe(render(<SignInCard busy={false} problem={{ kind: 'refused', message: 'x' }} remembered={false} onSignIn={noop} onRemembered={noop} onCreate={noop} />).text)
+    expect(text).not.toContain(kitCopyNew.signInRefusedFunds!)
+    expect(text).not.toContain(kitCopyNew.signInHelpTitle!)
   })
   test('How Mamoru works: step 4 as written', async () => {
     expect((await app(<HowItWorks />, cfg(false), null)).text).toContain(howCopy.steps[3]!.body)
@@ -107,6 +109,28 @@ describe('flag OFF: the old constants on every surface', () => {
   })
   test('security gauge: summary as written', async () => {
     expect((await app(<SecurityGauge sec={level2(false)} />, cfg(false), ses(false))).text).toContain(securityCopy.why['no-kit'])
+  })
+})
+
+describe('after sign-out', () => {
+  function Card() {
+    const kitCopy = useKitCopy()
+    return <SignInCard busy={false} problem={{ kind: 'refused', message: 'x' }} remembered={false} onSignIn={noop} onRemembered={noop} onCreate={noop} kitCopy={kitCopy} />
+  }
+  test('an account with the flag ON signs out: the sign-in card shows the old text', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+    qc.setQueryData(queryKeys.config, cfg(false))
+    qc.setQueryData(queryKeys.session, ses(true))
+    const paint = () => render(<ApiContext.Provider value={fixtureClient}><QueryClientProvider client={qc}><Card /></QueryClientProvider></ApiContext.Provider>).text
+    expect(paint()).toContain(kitCopyNew.signInRefusedFunds!)
+    let to = false
+    await afterSignOut(qc, async () => void (to = true), () => {})
+    expect(to).toBe(true)
+    expect(qc.getQueryData(queryKeys.session)).toBeNull()
+    const after = paint()
+    expect(after).toContain(signInCopy.refusedFunds)
+    expect(after).toContain(signInCopy.helpTitle)
+    expect(after).not.toContain(kitCopyNew.signInRefusedFunds!)
   })
 })
 
