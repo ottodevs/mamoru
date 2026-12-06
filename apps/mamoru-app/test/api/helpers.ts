@@ -88,7 +88,8 @@ export function holdKey(passkey: PasskeyOwner, key: KeyObject | CryptoKey): void
   SIGNERS.set(passkey.credentialId, key)
 }
 
-function scalarKey(scalar: `0x${string}`): KeyObject {
+/** The P-256 private key of a test passkey scalar, for `holdKey`. */
+export function scalarKey(scalar: `0x${string}`): KeyObject {
   const { x, y } = passkeyPublicKey(scalar)
   const b64 = (v: bigint) => Buffer.from(v.toString(16).padStart(64, '0'), 'hex').toString('base64url')
   return createPrivateKey({ key: { kty: 'EC', crv: 'P-256', d: Buffer.from(scalar.slice(2), 'hex').toString('base64url'), x: b64(x), y: b64(y) }, format: 'jwk' })
