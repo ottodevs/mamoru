@@ -1,0 +1,116 @@
+import { describe, expect, test } from 'bun:test'
+import { QueryClient, QueryObserver } from '@tanstack/react-query'
+import { ApiRequestError } from '../../src/web/api/client.ts'
+import { vsIdleQuery } from '../../src/web/api/queries.ts'
+import { TopRow } from '../../src/web/components/top-row.tsx'
+import { vsIdleFixture } from '../../src/web/fixtures/client.ts'
+import { render } from './render.ts'
+
+// otto/mamoru#519 (review round 2, Ot on beta): the first load after a reload showed n/a in the pill until two more
+// reloads, and n/a everywhere while the figures loaded.
+
+const v = vsIdleFixture()
+const fast = (o: ReturnType<typeof vsIdleQuery>) => ({ ...o, retryDelay: () => 1 })
+
+/** Follows the query as the Portfolio does, until `done` or 2 s. */
+async function watch(qc: QueryClient, opts: ReturnType<typeof vsIdleQuery>, done: (r: { status: string; data?: unknown }) => boolean) {
+  const obs = new QueryObserver(qc, opts as never)
+  return await new Promise<{ status: string; data?: unknown; failureCount: number }>((resolve, reject) => {
+    const t = setTimeout(() => (unsub(), reject(new Error(`stuck at ${obs.getCurrentResult().status}`))), 2_000)
+    const unsub = obs.subscribe((r) => {
+      if (done(r)) {
+        clearTimeout(t)
+        unsub()
+        resolve(r)
+      }
+    })
+  })
+}
+
+describe('vs. idle on the first load after a reload (#519 round 2)', () => {
+  test('the first read fails (the heavy first load), the next answers: the pill gets its figure without a reload', async () => {
+    let calls = 0
+    const api = { vsIdle: async () => (++calls === 1 ? Promise.reject(new ApiRequestError(503, null)) : v) }
+    const qc = new QueryClient()
+    const r = await watch(qc, fast(vsIdleQuery(api as never, 'k', true)), (x) => x.status !== 'pending')
+    expect(r.status).toBe('success')
+    expect(r.data).toEqual(v)
+    expect(calls).toBe(2)
+    qc.clear()
+  })
+
+  test('a 404 is not asked again (it answers the same), so it ends at n/a at once', async () => {
+    let calls = 0
+    const api = { vsIdle: async () => (++calls, Promise.reject(new ApiRequestError(404, null))) }
+    const qc = new QueryClient()
+    const r = await watch(qc, fast(vsIdleQuery(api as never, 'k')), (x) => x.status !== 'pending')
+    expect(r.status).toBe('error')
+    expect(calls).toBe(1)
+    qc.clear()
+  })
+
+  test('the benchmarks flag arriving keeps the answer on screen while the new read loads (no n/a flash)', async () => {
+    let second = false
+    const api = { vsIdle: (_k: string, b?: boolean) => (b ? ((second = true), new Promise(() => {})) : Promise.resolve(v)) }
+    const qc = new QueryClient()
+    const obs = new QueryObserver(qc, vsIdleQuery(api as never, 'k', false) as never)
+    const unsub = obs.subscribe(() => {})
+    while (obs.getCurrentResult().status !== 'success') await new Promise((r) => setTimeout(r, 5))
+    obs.setOptions(vsIdleQuery(api as never, 'k', true) as never)
+    await new Promise((r) => setTimeout(r, 10))
+    const r = obs.getCurrentResult()
+    expect(second).toBe(true)
+    expect(r.data).toEqual(v)
+    expect(r.isPlaceholderData).toBe(true)
+    unsub()
+    qc.clear()
+  })
+})
+
+describe('the top row before its figures (#519 round 2)', () => {
+  test('loading with no answer yet: skeletons in the pill and both APRs, no n/a', () => {
+    const { html, text } = render(<TopRow v={null} loading total="1,039.16" mamoruAprPct={null} />)
+    expect(text).not.toContain('n/a')
+    expect(html.split('data-testid="fig-skeleton"').length - 1).toBe(3)
+    expect(html).toContain('class="tab-skel-fig tr-sk-pill"')
+  })
+
+  test('loaded without the figures: n/a, as /stats says it, and no skeleton', () => {
+    const { html, text } = render(<TopRow v={null} total="1,039.16" mamoruAprPct={null} />)
+    expect(text.match(/n\/a/g)?.length).toBe(3)
+    expect(html).not.toContain('fig-skeleton')
+  })
+
+  test('an answer in hand: the figures, never a skeleton, even while it is read again', () => {
+    const { html } = render(<TopRow v={v} loading total="1,039.16" mamoruAprPct={null} />)
+    expect(html).not.toContain('fig-skeleton')
+    expect(html).toContain('data-testid="vs-idle-toggle"')
+  })
+})
+
+describe('switching the benchmark token (#519 round 2, Ot)', () => {
+  test('one vs-idle answer carries every token\'s figures: switching only picks one, never reads again', async () => {
+    const { fixtureBenchmarks } = await import('../../src/web/fixtures/client.ts')
+    const { benchView, periodView } = await import('../../src/web/components/top-row.tsx')
+    const answer = { ...v, benchmarks: fixtureBenchmarks(v) }
+    let reads = 0
+    const api = { vsIdle: async () => (reads++, answer) }
+    const qc = new QueryClient()
+    const opts = vsIdleQuery(api as never, 'k', true)
+    // The key and the read take no token: the token is the top row's own state, outside the query.
+    expect(opts.queryKey).toEqual(['vs-idle', 'k', 'benchmarks'])
+    await qc.fetchQuery(opts as never)
+    expect(reads).toBe(1)
+    const got = qc.getQueryData(opts.queryKey) as typeof answer
+    expect(got.benchmarks!.map((b) => b.asset).sort()).toEqual(['BTC', 'ETH', 'mix'])
+    // Every token's pill comes from that one answer.
+    const p = periodView(got, 'ALL')!
+    for (const b of got.benchmarks!) expect(benchView(got, b, p, 'ALL')).not.toBeNull()
+    // The top row paints from the answer in hand: no skeleton, no n/a, even while it is read again.
+    const { html, text } = render(<TopRow v={got} loading total="1,039.16" mamoruAprPct={null} />)
+    expect(html).not.toContain('fig-skeleton')
+    expect(text).not.toContain('n/a')
+    expect(reads).toBe(1)
+    qc.clear()
+  })
+})

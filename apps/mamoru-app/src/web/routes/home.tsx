@@ -273,6 +273,7 @@ export function Balance({
   actions = true,
   s,
   vsIdle = null,
+  vsIdleLoading = false,
   mamoruAprPct = null,
   onAdd,
   onWithdraw,
@@ -288,6 +289,8 @@ export function Balance({
   s: Split | null
   /** otto/mamoru#380: the net against idle USDC, its rows and series (GET .../vs-idle); null while it loads or fails (n/a). */
   vsIdle?: VsIdleView | null
+  /** otto/mamoru#519: the vs-idle read has no answer yet (first read, retries included): skeletons instead of n/a. */
+  vsIdleLoading?: boolean
   /** The Mamoru average the APR shows during the account's first 30 days. */
   mamoruAprPct?: number | null
   onAdd: () => void
@@ -339,7 +342,7 @@ export function Balance({
   return (
     <section className="tr" aria-labelledby="total-title">
       {actions ? <TopActions onAdd={onAdd} onWithdraw={onWithdraw} addOff={down || !!shownPast || !!chain} withdrawOff={!s || down || !!shownPast || !!chain} /> : null}
-      <TopRow v={vsIdle} total={shownTotal} totalPast={!!shownPast} under={under} mamoruAprPct={mamoruAprPct} />
+      <TopRow v={vsIdle} loading={vsIdleLoading && !shownPast} total={shownTotal} totalPast={!!shownPast} under={under} mamoruAprPct={mamoruAprPct} />
     </section>
   )
 }
@@ -2311,6 +2314,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
             actions={false}
             s={s}
             vsIdle={vsIdle.isError || past ? null : (vsIdle.data ?? null)}
+            vsIdleLoading={!past && vsIdle.isPending}
             mamoruAprPct={apy.data?.monthlyPct ?? null}
             onAdd={addMoney}
             onWithdraw={() => withdraw()}

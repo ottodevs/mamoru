@@ -86,7 +86,10 @@
 /* otto/mamoru#517 (6, mock v26): one loading look on every tab, the same skeleton and shimmer; the content then fades in
    the same way on each (Stats' .sx-body included). */
 .tab-skel { display: flow-root; margin-top: 22px; }
-.tab-skel i { display: block; height: 16px; margin: 14px 0; border-radius: 4px; background: linear-gradient(90deg, color-mix(in srgb, var(--color-wash) 75%, transparent) 0%, color-mix(in srgb, var(--color-wash) 35%, transparent) 50%, color-mix(in srgb, var(--color-wash) 75%, transparent) 100%); background-size: 200% 100%; animation: tab-shimmer 1.3s ease-in-out infinite; }
+.tab-skel i { display: block; height: 16px; margin: 14px 0; }
+/* otto/mamoru#519: one figure not read yet (FigSkeleton) takes the same shimmer; its slot sets the size. */
+.tab-skel-fig { display: inline-block; vertical-align: middle; width: 4.5em; height: .8em; }
+.tab-skel i, .tab-skel-fig { border-radius: 4px; background: linear-gradient(90deg, color-mix(in srgb, var(--color-wash) 75%, transparent) 0%, color-mix(in srgb, var(--color-wash) 35%, transparent) 50%, color-mix(in srgb, var(--color-wash) 75%, transparent) 100%); background-size: 200% 100%; animation: tab-shimmer 1.3s ease-in-out infinite; }
 .tab-skel i:nth-child(1) { width: 38%; }
 .tab-skel i:nth-child(2) { width: 72%; }
 .tab-skel i:nth-child(3) { width: 56%; }
@@ -95,5 +98,5 @@
 @keyframes tab-in { from { opacity: 0; } to { opacity: 1; } }
 .home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body { animation: tab-in .35s ease both; }
 @media (prefers-reduced-motion: reduce) {
-  .tab-skel i, .home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body { animation: none; }
+  .tab-skel i, .tab-skel-fig, .home > .tr, .home > .wc-panel, .tab-history > .history-panel, .sx-body { animation: none; }
 }
