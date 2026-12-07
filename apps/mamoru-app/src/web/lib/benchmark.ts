@@ -2,7 +2,13 @@
 // here and the dev fixtures draw theirs with it. The definition is on the ticket and in api/accounts/benchmarks.ts.
 // Every flow changes the hold by exactly its value at its day's prices (a deposit adds, a withdrawal takes away).
 export type BenchmarkAsset = 'ETH' | 'BTC' | 'mix'
-export const BENCHMARKS: readonly BenchmarkAsset[] = ['ETH', 'BTC', 'mix']
+/**
+ * otto/mamoru#519: "vs. mix" is parked (Ot, 7 Dec: only while its data is valid). On 7 Dec no account's recorded provenance
+ * covered its history, so it was offered to nobody. The code (mix-basket.ts, accounts/mix.ts, the picker's label) stays;
+ * set MIX_LISTED to true to offer it again, once real accounts have a complete cover and recorded mints.
+ */
+export const MIX_LISTED = false
+export const BENCHMARKS: readonly BenchmarkAsset[] = MIX_LISTED ? ['ETH', 'BTC', 'mix'] : ['ETH', 'BTC']
 export const PRICE_LOOKBACK_DAYS = 3
 
 /** One flow in USD (positive), its direction, and for a deposit the token it brought (USDC when absent). */

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { benchFlows, benchmarkSeries, loadBenchmarks, mixDiffers, priceOn, type BenchFlow } from '../../src/api/accounts/benchmarks.ts'
+import { MIX_LISTED } from '../../src/web/lib/benchmark.ts'
 import type { Flow } from '../../src/api/accounts/value-series.ts'
 import { loadVsIdle } from '../../src/api/accounts/vs-idle.ts'
 import type { OwnerResponse } from '@mamoru/domain'
@@ -222,7 +223,8 @@ describe('GET .../vs-idle behind the /ops flag vs_benchmarks (otto/mamoru#519)',
   })
 })
 
-describe('vs. mix from recorded provenance (otto/mamoru#519)', () => {
+// vs. mix is parked (MIX_LISTED false): these run again when it is listed.
+describe.skipIf(!MIX_LISTED)('vs. mix from recorded provenance (otto/mamoru#519)', () => {
   const NOW = new Date('2026-11-03T18:00:00.000Z')
   const POOL = 'pool:WETH/USDC/3000' // token0 WETH (18), token1 USDC (6)
   const entry = (db: ReturnType<typeof seeded>, recorded: 0 | 1) =>
@@ -289,5 +291,18 @@ describe('vs. mix from recorded provenance (otto/mamoru#519)', () => {
       { day: '2026-11-02', holdUsd: 1020, netUsd: -20 },
       { day: '2026-11-03', holdUsd: 1010, netUsd: 10 },
     ])
+  })
+})
+
+describe('vs. mix parked (otto/mamoru#519)', () => {
+  test('not listed, no note, and no provenance read, whatever the account has recorded', async () => {
+    const db = seeded()
+    const snap: { flows?: Flow[] } = {}
+    const v = await loadVsIdle(db, 'u1', new Date('2026-11-03T18:00:00.000Z'), true, snap)
+    const note: { mixUnavailable?: 'provenance' | 'price' } = {}
+    const b = await loadBenchmarks(db, { ...v, netDeposited: { ...v.netDeposited, status: 'complete' } }, snap.flows!, { userId: 'u1', note })
+    expect(MIX_LISTED).toBe(false)
+    expect(b.map((x) => x.asset)).toEqual(['ETH', 'BTC'])
+    expect(note).toEqual({})
   })
 })
