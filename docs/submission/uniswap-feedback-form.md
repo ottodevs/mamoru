@@ -1,3 +1,5 @@
+> Hackathon record, not current behaviour. See the [README](../../README.md) for what runs today.
+
 # Uniswap Developer Feedback Form: prepared answers
 
 Form: https://developers.uniswap.org/hackathon-feedback (read 2026-09-26, about 20:20 CEST). L0 submits it; this lane did not. The Uniswap prize requires that the submission includes the link to our FEEDBACK.md. The form has no field for it, so the link goes in "What did you build?" and again in "Any additional feedback?".
