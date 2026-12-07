@@ -1,8 +1,8 @@
 // otto/mamoru#520, behind the /ops flag visitor_example: the app for a visitor without an account. The four tabs, SIGN IN
 // in the top bar, OPEN ACCOUNT where an owner has ADD CAPITAL · WITHDRAW. Never an example by default: the visitor asks
 // for it ("See an example account"). Then the visitor sees, read-only, the screens an account gets after its deposit
-// (visitor-example.tsx, Ot 7 Dec), with the example's notice under the header and the same one OPEN ACCOUNT; Stats stays
-// the public Stats, without the notice. Nothing here reads or writes an account.
+// (visitor-example.tsx, Ot 7 and 8 Dec) under the example's banner, its one OPEN ACCOUNT. Stats is the public Stats,
+// the same for everyone. Nothing here reads or writes an account.
 import { lazy, Suspense, useState, type ReactNode } from 'react'
 import { StatsContent } from '../routes/stats.tsx'
 import { TopNav } from './nav.tsx'
@@ -24,7 +24,6 @@ export const visitorCopy = {
   portfolio: 'No account here yet. Open one with a passkey, or see first how an account looks.',
   positions: 'Your positions show here once your account is open and funded.',
   history: 'Nothing here yet. Every move Mamoru makes with your money will show here, from your first deposit.',
-  stats: 'See how an account would look at these rates.',
 }
 
 /** The Portfolio title by the visitor's local hour: morning until 12, afternoon until 19, evening after. */
@@ -64,8 +63,12 @@ export function VisitorView({ tab, example, onExample, onExit, onOpen, onSignIn,
     onExample()
     window.scrollTo({ top: 0 })
   }
-  // One OPEN ACCOUNT per tab, in the header, with or without the example.
-  const head = (t: Tab) => (
+  // One OPEN ACCOUNT per tab, in the header. Stats (Ot, 8 Dec) is the same page for everyone: no action, no notice. The
+  // example has its own banner with OPEN ACCOUNT, and no greeting.
+  const head = (t: Tab) =>
+    t === 'stats' ? (
+      <TabHead tab={t} />
+    ) : (
     <TabHead
       tab={t}
       title={t === 'portfolio' ? greeting(h) : undefined}
@@ -78,20 +81,20 @@ export function VisitorView({ tab, example, onExample, onExit, onOpen, onSignIn,
         </div>
       }
     />
-  )
-  const page = (body: ReactNode) => (
+    )
+  const page = (body: ReactNode, header: ReactNode = head(tab)) => (
     <main className="page home enter" data-tab={tab} data-visitor={example ? 'example' : 'empty'} inert={inert || undefined}>
       <title>{tab === 'portfolio' ? 'Mamoru' : `Mamoru · ${tabCopy[tab].title}`}</title>
       <TopNav onSignIn={onSignIn} inert={inert} />
-      {head(tab)}
+      {header}
       {body}
       <SiteFooter />
     </main>
   )
   if (example && tab !== 'stats')
     return (
-      <Suspense fallback={page(<TabSkeleton />)}>
-        <VisitorExample tab={tab} head={head} onExit={onExit} onSignIn={onSignIn} inert={inert} />
+      <Suspense fallback={page(<TabSkeleton />, <TabHead tab={tab} />)}>
+        <VisitorExample tab={tab} onOpen={onOpen} onExit={onExit} onSignIn={onSignIn} inert={inert} />
       </Suspense>
     )
   return page(
@@ -102,12 +105,9 @@ export function VisitorView({ tab, example, onExample, onExit, onOpen, onSignIn,
     ) : tab === 'history' ? (
       <Pointer line={visitorCopy.history} testid="visitor-history" onExample={show} />
     ) : (
-      <>
-        {example ? null : <Pointer line={visitorCopy.stats} testid="visitor-stats" onExample={show} />}
-        <div className="sx">
-          <StatsContent />
-        </div>
-      </>
+      <div className="sx">
+        <StatsContent />
+      </div>
     ),
   )
 }

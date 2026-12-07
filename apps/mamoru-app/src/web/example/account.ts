@@ -1,13 +1,14 @@
 // otto/mamoru#520 (Ot, 3 and 7 Dec): the visitor's example account. A visitor sees, read-only, the same screens an
 // account gets after its deposit, on a Lab replay frozen in sep2026-10530.json (scripts/example-account.ts): 10,530 USDC
-// run by the production engine over a real month of Base (2026-09-01..10-01, policy conservador-live-v2). Every figure
+// run by the production engine over a real month of Base (2026-09-01..10-01) on the policy a new account gets today
+// (conservador-live-v8: Stable in the Morpho vault, WETH/USDC, USDC/cbBTC). Every figure
 // here is that replay's, turned into the payloads the API returns for an account; nothing is drawn for the example.
 //
 // The month is moved so that it ends now: the replay's last sample is "now" and the account opened 30 days ago. The
 // amounts, prices, ranges and the order of every operation stay what the replay recorded. Mamoru's fee (10 % of the
-// fees collected, as vs-idle.ts charges it) is taken off as for any account; the replay itself does not charge it.
+// income: fees collected and vault yield, as vs-idle.ts charges it) is taken off as for any account; the replay does not.
 import type { ApyView, FundingView, Hex0x, OpView, YieldLedgerView } from '@mamoru/domain'
-import { conservadorLiveV2 } from '@mamoru/policy'
+import { conservadorLiveV8 } from '@mamoru/policy'
 import type { ValueSeriesView, VsIdleView } from '../api/client.ts'
 import replay from './sep2026-10530.json'
 
@@ -20,8 +21,8 @@ export const EXAMPLE_KEY = 'example'
 const NO_SAFE = '0x0000000000000000000000000000000000000000' as Hex0x
 /** apps/mamoru-app/src/api/accounts/vs-idle.ts MAMORU_FEE_BPS (test/web/example-account.test.ts checks they agree). */
 export const EXAMPLE_FEE_BPS = 1_000n
-/** The policy's buckets (packages/policy conservadorLiveV2), weights in basis points. */
-const WEIGHTS: Record<string, number> = { 'pool:USDC/USDT/100': 5000, 'pool:USDC/cbBTC/500': 4000, 'pool:WETH/USDC/3000': 1000 }
+/** The policy's buckets (packages/policy conservadorLiveV8), weights in basis points: the vault first, as Working capital orders them. */
+const WEIGHTS: Record<string, number> = { [replay.vault.pool]: 5000, 'pool:WETH/USDC/3000': 2500, 'pool:USDC/cbBTC/500': 2500 }
 const DAY_S = 86_400
 const YEAR_S = 365 * DAY_S
 
@@ -45,9 +46,13 @@ export function exampleAccount(now: number = Date.now()) {
   // The fees each operation collected, and what Mamoru charges on them, up to a time.
   const collectedUntil = (t: number) => replay.ops.reduce((n, o) => (collects(o) && o.t <= t ? n + BigInt(o.fees) : n), 0n)
   const gasUntil = (t: number) => replay.ops.reduce((n, o) => (o.t <= t ? n + BigInt(o.gas) : n), 0n)
+  // The vault's growth up to a time (its yield), and the income Mamoru's fee is charged on: fees collected and that yield.
+  const vaultYieldAt = (t: number) => BigInt(replay.vault.yield.findLast((y) => y.t <= t)?.usdc ?? '0')
+  const incomeUntil = (t: number) => collectedUntil(t) + vaultYieldAt(t)
   const end = replay.source.to
   const collected = collectedUntil(end)
-  const feeOwed = fee(collected)
+  const income = incomeUntil(end)
+  const feeOwed = fee(income)
   const endValue = BigInt(replay.metrics.end) - feeOwed
 
   // Positions at the last sample. What the value has beyond them is the fees not collected yet and the idle USDC.
@@ -57,6 +62,9 @@ export function exampleAccount(now: number = Date.now()) {
     const cbbtc = p.amounts.find((a) => a.token === 'cbBTC')?.amount ?? '0'
     return { tokenId: `example-${i + 1}`, pool: p.pool, liquidity: p.liquidity, inRange: p.tick >= p.tickLower && p.tick < p.tickUpper, amountUsdc: usdc, amountCbbtc: cbbtc, valueUsdc: value.toString(), range: { lower: p.tickLower, upper: p.tickUpper, tick: p.tick }, amounts: p.amounts }
   })
+  // The Stable half: the Morpho vault, worth its deposit grown by the vault's share price.
+  const vaultValue = replay.vault.valueUsdc
+  positions.unshift({ tokenId: replay.vault.pool, pool: replay.vault.pool, liquidity: (BigInt(replay.vault.depositUsdc) * 10n ** 12n).toString(), inRange: true, amountUsdc: vaultValue, amountCbbtc: '0', valueUsdc: vaultValue, amounts: [{ token: 'USDC', amount: vaultValue, decimals: 6, valueUsdc: vaultValue }], vault: { name: replay.vault.pool, label: 'Morpho · Gauntlet USDC Prime', shares: (BigInt(replay.vault.depositUsdc) * 10n ** 12n).toString(), withdrawableUsdc: vaultValue } })
   const placed = positions.reduce((n, p) => n + BigInt(p.valueUsdc!), 0n)
   const accrued = BigInt(replay.metrics.fees) - collected
   const idle = BigInt(replay.metrics.end) - placed - accrued
@@ -70,10 +78,10 @@ export function exampleAccount(now: number = Date.now()) {
     block: 0,
     usdc: (idle > 0n ? idle : 0n).toString(),
     // The gas reserve the policy keeps on the Safe (Mamoru tops it up), apart from the money.
-    eth: conservadorLiveV2.gasReserveWei.toString(),
+    eth: conservadorLiveV8.gasReserveWei.toString(),
     capUsdc: (deposit * 10n).toString(),
     cbbtc: '0',
-    gasReserveWei: conservadorLiveV2.gasReserveWei.toString(),
+    gasReserveWei: conservadorLiveV8.gasReserveWei.toString(),
     active: true,
     idle: idleRows,
     positions,
@@ -83,7 +91,7 @@ export function exampleAccount(now: number = Date.now()) {
       totalUsdc: total.toString(),
       complete: true,
       inFlight: [],
-      chains: [{ chainId: 8453, safe: NO_SAFE, explorerUrl: '', read: { block: 0, at: readAt, stale: false }, idle: idleRows, positions: positions.map((p) => ({ ...p, chainId: 8453 })), gas: { symbol: 'ETH', amount: conservadorLiveV2.gasReserveWei.toString() }, totalUsdc: total.toString() }],
+      chains: [{ chainId: 8453, safe: NO_SAFE, explorerUrl: '', read: { block: 0, at: readAt, stale: false }, idle: idleRows, positions: positions.map((p) => ({ ...p, chainId: 8453 })), gas: { symbol: 'ETH', amount: conservadorLiveV8.gasReserveWei.toString() }, totalUsdc: total.toString() }],
     },
   }
 
@@ -91,7 +99,7 @@ export function exampleAccount(now: number = Date.now()) {
   const closes = new Map<string, { t: number; value: number }>()
   for (const h of replay.hourly) closes.set(dayOf(at(h.t)), { t: h.t, value: h.value })
   const days = [...closes].map(([day, c]) => {
-    const value = BigInt(Math.round(c.value * 100)) * 10_000n - fee(collectedUntil(c.t))
+    const value = BigInt(Math.round(c.value * 100)) * 10_000n - fee(incomeUntil(c.t))
     return { day, t: c.t, value }
   })
   const since = days[0]!.day
@@ -100,7 +108,8 @@ export function exampleAccount(now: number = Date.now()) {
 
   // Capital that worked per pool (USDC x seconds), over the month and the last 24 h, from the replay.
   const workedOf = (rows: { pool: string; usdSeconds: number }[]) => rows.reduce((n, r) => n + r.usdSeconds, 0) / 1e6
-  const poolFees = (pool: string, from: number) => replay.ops.reduce((n, o) => (collects(o) && o.pool === pool && o.t > from ? n + Number(o.fees) : n), 0) / 1e6
+  const poolFees = (pool: string, from: number) =>
+    pool === replay.vault.pool ? Number(vaultYieldAt(end) - vaultYieldAt(from)) / 1e6 : replay.ops.reduce((n, o) => (collects(o) && o.pool === pool && o.t > from ? n + Number(o.fees) : n), 0) / 1e6
   const aprOf = (fees: number, usdSeconds: number) => (usdSeconds > 0 ? Math.round((fees / usdSeconds) * YEAR_S * 1000) / 10 : null)
   const net = 1 - Number(EXAMPLE_FEE_BPS) / 10_000
   const pools = Object.keys(WEIGHTS).map((pool) => {
@@ -108,8 +117,8 @@ export function exampleAccount(now: number = Date.now()) {
     const fees = poolFees(pool, 0)
     return { pool, earnedUsd: Math.round(fees * net * 100) / 100, aprPct: aprOf(fees * net, month) }
   })
-  const apr30 = aprOf((Number(collected) / 1e6) * net, workedOf(replay.worked.month))
-  const last24 = replay.ops.reduce((n, o) => (collects(o) && o.t > end - DAY_S ? n + Number(o.fees) : n), 0) / 1e6
+  const apr30 = aprOf((Number(income) / 1e6) * net, workedOf(replay.worked.month))
+  const last24 = Object.keys(WEIGHTS).reduce((n, pool) => n + poolFees(pool, end - DAY_S), 0)
   const apr24 = aprOf(last24 * net, workedOf(replay.worked.day))
 
   const gas = gasUntil(end)
@@ -120,7 +129,7 @@ export function exampleAccount(now: number = Date.now()) {
     valueUsd: usd(endValue),
     netDeposited,
     since,
-    breakdown: { feesUsd: usd(BigInt(replay.metrics.fees)), priceMoveUsd: usd(netUsd - BigInt(replay.metrics.fees) + feeOwed + gas), costsUsd: -usd(gas), mamoruFeeUsd: -usd(feeOwed), netUsd: usd(netUsd) },
+    breakdown: { feesUsd: usd(BigInt(replay.metrics.fees) + vaultYieldAt(end)), priceMoveUsd: Math.round((usd(netUsd) - usd(BigInt(replay.metrics.fees) + vaultYieldAt(end)) + usd(feeOwed) + usd(gas)) * 100) / 100, costsUsd: -usd(gas), mamoruFeeUsd: -usd(feeOwed), netUsd: usd(netUsd) },
     pendingUsd: 0,
     pools,
     savingsUsd: 0,
@@ -128,20 +137,21 @@ export function exampleAccount(now: number = Date.now()) {
     apr24h: { pct: apr24, reason: null },
     status: 'complete',
     notCounted: [],
-    series: days.map((d) => ({ day: d.day, netUsd: usd(d.value - deposit), yieldUsd: usd(collectedUntil(d.t)), costsUsd: -usd(gasUntil(d.t)), feeUsd: -usd(fee(collectedUntil(d.t))) })),
+    // The last day is the figure above it, as vs-idle.ts sets it.
+    series: days.map((d, k) => ({ day: d.day, netUsd: k === days.length - 1 ? usd(netUsd) : usd(d.value - deposit), yieldUsd: usd(incomeUntil(d.t)), costsUsd: -usd(gasUntil(d.t)), feeUsd: -usd(fee(incomeUntil(d.t))) })),
     values: days.map((d) => ({ day: d.day, usd: usd(d.value) })),
   }
 
   const yieldLedger: YieldLedgerView = {
     asOf: readAt,
     accruedUsd: accrued.toString(),
-    collectedUsd: collected.toString(),
-    earnedSoFarUsd: (collected + accrued - feeOwed).toString(),
+    collectedUsd: income.toString(),
+    earnedSoFarUsd: (income + accrued - feeOwed).toString(),
     gasPaidWei: null,
     // The value against holding the first entry mix, from the replay's own hold series.
     valueVsHoldUsd: (BigInt(Math.round(replay.hourly.at(-1)!.value * 100)) * 10_000n - BigInt(Math.round(replay.hourly.at(-1)!.hodl * 100)) * 10_000n).toString(),
     feeAccruedUsd: feeOwed.toString(),
-    earnedDaily: days.map((d) => ({ day: d.day, earnedUsd: (collectedUntil(d.t) - fee(collectedUntil(d.t))).toString() })),
+    earnedDaily: days.map((d) => ({ day: d.day, earnedUsd: (incomeUntil(d.t) - fee(incomeUntil(d.t))).toString() })),
     lastBalance: { totalUsd: total.toString(), readAt },
     worked: { asOf: readAt, day: replay.worked.day, month: replay.worked.month },
     earnedStatus: 'complete',
@@ -153,7 +163,7 @@ export function exampleAccount(now: number = Date.now()) {
     currentPct: aprOf(last24, workedOf(replay.worked.day)),
     currentWindow: '24h',
     currentSource: 'Example account: the fees its pools paid in the replay',
-    monthlyPct: aprOf(Number(collected) / 1e6, workedOf(replay.worked.month)),
+    monthlyPct: aprOf(Number(income) / 1e6, workedOf(replay.worked.month)),
     monthlySource: 'Example account: the fees its pools paid in the replay',
     asOf: readAt,
     byPool: Object.entries(WEIGHTS).map(([pool, weight]) => ({
@@ -167,6 +177,7 @@ export function exampleAccount(now: number = Date.now()) {
   // History: the deposit and the start, then every operation the engine made, as the operator's journal names them.
   const engine: OpView[] = replay.ops.map((o, k) => {
     const id = `eng-example-${k}-${o.kind}`
+    if (o.kind === 'vault_deposit') return { opId: id, kind: 'enter', state: 'confirmed', step: 'vault_deposit', pool: o.pool, tokenIn: 'USDC', tokenOut: o.pool, amountIn: o.spend?.[0]?.amount, block: o.block, updatedAt: iso(o.t), code: o.code }
     const base = { opId: id, kind: o.kind === 'enter_swap' || o.kind === 'enter_mint' || o.kind === 'increase_liquidity' ? ('enter' as const) : ('reduce' as const), state: 'confirmed' as const, step: o.kind as OpView['step'], pool: o.pool, block: o.block, updatedAt: iso(o.t), code: o.code }
     if (o.kind === 'harvest') return { ...base, facts: { at: iso(o.t), gasWei: '0', gasUsdc: o.gas, fees: [{ tokenId: '', pool: o.pool, fee0: '0', fee1: '0', usdc: o.fees }] } }
     if (o.kind === 'enter_swap' && 'spend' in o && o.spend?.[0]) {

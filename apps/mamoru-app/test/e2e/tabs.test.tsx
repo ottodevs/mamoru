@@ -156,7 +156,7 @@ describe('the tabs bar', () => {
 })
 
 describe('the same frame on every tab', () => {
-  for (const path of ['/', '/positions', '/history', '/stats'])
+  for (const path of ['/', '/positions', '/history'])
     test(`${path}: kit band, NEEDS YOUR SIGNATURE, LOG OUT, header with ADD CAPITAL · WITHDRAW, footer, in that order`, async () => {
       const { html } = await page(path, unsaved, { ...still(), approval: dueApproval })
       const at = (s: string) => html.indexOf(s)
@@ -172,6 +172,18 @@ describe('the same frame on every tab', () => {
       expect(at('<footer class="foot">')).toBeGreaterThan(at('data-testid="tab-head"'))
       expect(html).toContain(kitBandCopy.save)
     })
+
+  // otto/mamoru#520 (Ot, 8 Dec): Stats is one page, the same for everyone: no band, no signature, no actions.
+  test('/stats signed in: LOG OUT and the footer, but no kit band, no signature on screen and no actions in the header', async () => {
+    const { html } = await page('/stats', unsaved, { ...still(), approval: dueApproval })
+    expect(html).toContain('data-testid="log-out"')
+    expect(html).not.toContain('data-testid="kit-band"')
+    // The signature stays mounted, hidden, so a prepared step survives the visit.
+    expect(html).toMatch(/<div class="frame-wrap" inert="" hidden="">[\s\S]*data-testid="renew"/)
+    const head = between(html, 'data-testid="tab-head"', '</header>')
+    expect(head).not.toContain('Add capital')
+    expect(head).not.toContain('data-testid="withdraw-button"')
+  })
 
   test('the actions are only in the header: not a second time in the Portfolio top row', async () => {
     const { html } = await page('/')

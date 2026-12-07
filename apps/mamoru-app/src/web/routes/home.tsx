@@ -2144,7 +2144,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   const shownActions = headActions({ tab, example, empty, noWithdraw })
   // otto/mamoru#520: the visitor's example account is this page with the visitor's header (the greeting, OPEN ACCOUNT).
   const exampleFrame = useExampleFrame()
-  const head = exampleFrame ? exampleFrame.head(tab) : <TabHead tab={tab} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
+  // otto/mamoru#520 (Ot, 8 Dec): Stats is one page, the same for everyone: no actions, banners, notices or signatures.
+  const quiet = tab === 'stats' || !!exampleFrame
+  const head = exampleFrame || tab === 'stats' ? <TabHead tab={tab} /> : <TabHead tab={tab} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
   const engineStatusShown = whole ? shownStatus(plan, whole.f, rejoin) : null
   const engineShown = engineStatusShown?.line ?? null
   // No live read and no past one: said in the frame. Waiting for the first read: a placeholder in the tab.
@@ -2262,17 +2264,27 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
 
   return (
     <>
-      {kitBand && !example ? <KitBand lead={kitCopy.bandLead} onSave={() => kit.mutate()} busy={kit.isPending} disabled={!cached} error={kit.isError ? homeCopy.kitFailed : null} /> : null}
+      {kitBand && !example && !quiet ? <KitBand lead={kitCopy.bandLead} onSave={() => kit.mutate()} busy={kit.isPending} disabled={!cached} error={kit.isError ? homeCopy.kitFailed : null} /> : null}
     <main className="page home enter" data-tab={tab}>
       <title>{tab === 'portfolio' ? 'Mamoru' : `Mamoru · ${tabCopy[tab].title}`}</title>
       <PullToRefresh onRefresh={() => manual.run({ note: false })} />
       <TopNav dots={dots} live={<LiveSync chain={fromChain} updatedAt={funding.dataUpdatedAt} intervalMs={fundingInterval(funding.data, inFlight, FUNDING_IDLE_MS)} fetching={funding.isFetching} down={liveDown} note={manual.note} onRefresh={() => void manual.run()} />} />
-      {exampleNote}
+      {quiet ? null : exampleNote}
+      {/* otto/mamoru#520: the visitor's example account: its one banner, with OPEN ACCOUNT, where a signature would be. */}
+      {exampleFrame && tab !== 'stats' ? exampleFrame.banner : null}
       {/* otto/mamoru#521 (Ot, 4 Dec): while the example shows, the deposit is its one action: the frame's notices and
           their buttons (signature, Start, restart, Leave Monad, retry) are hidden, kept mounted so a prepared step is not
           lost, and come back as they were when the example closes. Flag off: no wrapper, the page is what it was. */}
       {depositFirstOn ? (
-        <div className="frame-wrap" inert={example} hidden={example} data-example={example || undefined}>
+        <div className="frame-wrap" inert={example || quiet} hidden={example || quiet} data-example={example || undefined}>
+          {signBanner}
+          {startRow}
+          {leaveCard}
+          {frame}
+        </div>
+      ) : quiet ? (
+        // Kept mounted, hidden, so a prepared step is not lost on the way through Stats.
+        <div className="frame-wrap" inert hidden>
           {signBanner}
           {startRow}
           {leaveCard}
@@ -2287,7 +2299,6 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         </>
       )}
       {head}
-      {exampleFrame && tab !== 'stats' ? exampleFrame.notice : null}
       {tab === 'portfolio' ? (
         skeleton && !past ? (
           skeleton

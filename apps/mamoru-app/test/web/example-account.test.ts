@@ -10,9 +10,9 @@ const NOW = Date.UTC(2026, 11, 7, 12, 0)
 const a = exampleAccount(NOW)
 
 describe('the example account', () => {
-  test('is the replay posted on the ticket: 10,530 USDC, sep2026, conservador-live-v2', () => {
-    expect(replay.source.resultHash).toBe('0xc04f99f0e22ecf46e5ca009ef299fe9bd27f977f2b47611aaf52d5350ad4f963')
-    expect(replay.source.policyId).toBe('conservador-live-v2')
+  test('is the replay of the live policy: 10,530 USDC, sep2026, conservador-live-v8', () => {
+    expect(replay.source.resultHash).toBe('0x434cc2c2b70cc6d251f7a0202520be6ad1a845d160e5502b6b07bf3641369104')
+    expect(replay.source.policyId).toBe('conservador-live-v8')
     expect(EXAMPLE_DEPOSIT).toBe(10_530)
   })
   test('charges the fee every account pays', () => expect(EXAMPLE_FEE_BPS).toBe(MAMORU_FEE_BPS))
@@ -22,10 +22,14 @@ describe('the example account', () => {
     expect(Math.round((NOW - a.openedAt) / 86_400_000)).toBe(30)
   })
   test('value: the replay\'s end less the fee; vs. idle adds up', () => {
-    expect(a.vsIdle.valueUsd).toBe(10_772.82)
+    expect(a.vsIdle.valueUsd).toBe(10_754.58)
     const b = a.vsIdle.breakdown!
     expect(Math.round((b.feesUsd + b.priceMoveUsd! + b.costsUsd + b.mamoruFeeUsd) * 100) / 100).toBe(b.netUsd!)
     expect(b.netUsd).toBe(Math.round((a.vsIdle.valueUsd! - EXAMPLE_DEPOSIT) * 100) / 100)
+  })
+  test('three positions, one per bucket of the live policy: the Morpho vault, WETH/USDC, USDC/cbBTC', () => {
+    expect(a.funding.positions.map((p) => p.pool)).toEqual(['vault:gtUSDCp', 'pool:WETH/USDC/3000', 'pool:USDC/cbBTC/500'])
+    expect(a.apy.byPool!.map((b) => b.weight)).toEqual([5000, 2500, 2500])
   })
   test('positions and idle are the money map\'s total', () => {
     const placed = a.funding.positions.reduce((n, p) => n + BigInt(p.valueUsdc!), 0n)

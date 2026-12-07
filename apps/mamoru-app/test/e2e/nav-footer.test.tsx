@@ -94,8 +94,9 @@ describe('recovery kit band (#473)', () => {
   })
 
   // otto/mamoru#510 (Rowan, 3 Dec): Stats keeps the frame of every tab, the band included; the public page has none.
-  test('/stats signed in shows the band like every tab; the public /stats never does', async () => {
-    expect((await page('/stats', unsaved)).html).toContain('data-testid="kit-band"')
+  // otto/mamoru#520 (Ot, 8 Dec): Stats is the same page for everyone, without the band.
+  test('/stats never shows the band, signed in or not', async () => {
+    expect((await page('/stats', unsaved)).html).not.toContain('data-testid="kit-band"')
     expect((await page('/stats', null)).html).not.toContain('data-testid="kit-band"')
   })
 })

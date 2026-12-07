@@ -18,9 +18,9 @@ export const signBannerCopy = {
 
 export type BannerPos = { i: number; n: number }
 
-export function SignBanner({ sentence, sub, onSign, busy = null, disabled = false, pos, testid, btnTestid, btnPart, approval, children }: { sentence: ReactNode; btnTestid?: string; btnPart?: string; /** Which flow it is (`one`: Start as the one approval). */ approval?: string; sub?: ReactNode; onSign?: () => void; /** The button's label while it works ("Preparing", "Waiting for passkey"). */ busy?: string | null; disabled?: boolean; pos?: BannerPos | null; testid?: string; /** What the case shows once prepared: the scope line, the parts, an error. */ children?: ReactNode }) {
+export function SignBanner({ sentence, sub, onSign, busy = null, disabled = false, pos, testid, btnTestid, btnPart, approval, children, kicker = signBannerCopy.kicker, label = signBannerCopy.sign }: { /** otto/mamoru#520: the example account's banner names itself and its action. */ kicker?: string; label?: string; sentence: ReactNode; btnTestid?: string; btnPart?: string; /** Which flow it is (`one`: Start as the one approval). */ approval?: string; sub?: ReactNode; onSign?: () => void; /** The button's label while it works ("Preparing", "Waiting for passkey"). */ busy?: string | null; disabled?: boolean; pos?: BannerPos | null; testid?: string; /** What the case shows once prepared: the scope line, the parts, an error. */ children?: ReactNode }) {
   return (
-    <section className="sign-band" data-testid={testid ?? 'sign-banner'} data-approval={approval} role="region" aria-label={signBannerCopy.kicker}>
+    <section className="sign-band" data-testid={testid ?? 'sign-banner'} data-approval={approval} role="region" aria-label={kicker}>
       <span className="sign-lock" aria-hidden="true">
         <svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" strokeWidth="1.6">
           <rect x="5" y="10" width="12" height="9" rx="1.5" />
@@ -29,7 +29,7 @@ export function SignBanner({ sentence, sub, onSign, busy = null, disabled = fals
       </span>
       <div className="sign-text">
         <p className="sign-kicker">
-          <span>{signBannerCopy.kicker}</span>
+          <span>{kicker}</span>
           {pos && pos.n > 1 ? (
             <span className="sign-of" data-testid="sign-of">
               {signBannerCopy.of(pos.i, pos.n)}
@@ -42,7 +42,7 @@ export function SignBanner({ sentence, sub, onSign, busy = null, disabled = fals
       </div>
       {onSign ? (
         <button type="button" className="sign-btn" onClick={onSign} disabled={disabled || busy !== null} data-testid={btnTestid ?? 'sign-button'} data-part={btnPart}>
-          {busy ?? signBannerCopy.sign}
+          {busy ?? label}
         </button>
       ) : null}
     </section>

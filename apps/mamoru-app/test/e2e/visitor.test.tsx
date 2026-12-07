@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, setSystemTime, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AppConfig } from '@mamoru/domain'
@@ -96,10 +96,29 @@ describe('flag on: the visitor\'s four tabs', () => {
     expect(html).toContain('data-testid="signin"')
     expect(html).toContain('data-testid="card-close"')
   })
-  test('Stats is the public Stats, with OPEN ACCOUNT in the header', async () => {
-    const { html } = await app('/stats', on)
-    expect(html).toContain('data-testid="visitor-open"')
-    expect(html).toContain('class="sx"')
+  test('Stats is the public Stats, the same for everyone: no action, banner, notice or example', async () => {
+    for (const example of [false, true]) {
+      const { html } = await view('stats', example)
+      expect(html).toContain('class="sx"')
+      for (const id of ['visitor-open', 'visitor-example', 'example-banner', 'sign-banner']) expect(html).not.toContain(`data-testid="${id}"`)
+    }
+  })
+  test('the greeting reads the browser\'s local clock (mocked clocks)', async () => {
+    for (const [h, g] of [[8, 'Good morning!'], [12, 'Good afternoon!'], [18, 'Good afternoon!'], [19, 'Good evening!'], [23, 'Good evening!']] as const) {
+      setSystemTime(new Date(2026, 11, 8, h, 30))
+      const qc = client(on)
+      const router = createRouter({ routeTree: createRootRoute({ component: () => <VisitorView tab="portfolio" example={false} onExample={() => {}} onExit={() => {}} onOpen={() => {}} onSignIn={() => {}} /> }), history: createMemoryHistory({ initialEntries: ['/'] }) })
+      await router.load()
+      const { text } = render(
+        <ApiContext.Provider value={fixtureClient}>
+          <QueryClientProvider client={qc}>
+            <RouterProvider router={router} />
+          </QueryClientProvider>
+        </ApiContext.Provider>,
+      )
+      expect(text).toContain(g)
+    }
+    setSystemTime()
   })
   test('the greeting follows the local hour', () => {
     expect(greeting(9)).toBe('Good morning!')
@@ -118,15 +137,11 @@ describe('the example, only when asked for, always under its notice', () => {
       expect(html).not.toContain('10,000.00')
     }
   })
-  test('asked: the example\'s own screens (loaded on demand); Stats stays the public Stats, without the notice', async () => {
-    const stats = await view('stats', true)
-    expect(stats.html).not.toContain('data-testid="example-notice"')
-    expect(stats.html).not.toContain('data-testid="visitor-example"')
-    expect(count(stats.html, 'data-testid="visitor-open"')).toBe(1)
-    // The account screens load on demand: their loading look under the visitor's header, one OPEN ACCOUNT.
-    const portfolio = await view('portfolio', true)
+  test('asked: the example\'s own screens load on demand, with no greeting and no OPEN ACCOUNT of the visitor\'s', async () => {
+    const portfolio = await view('portfolio', true, 9)
     expect(portfolio.html).toContain('data-testid="tab-skeleton"')
-    expect(count(portfolio.html, 'data-testid="visitor-open"')).toBe(1)
+    expect(portfolio.text).not.toContain('Good morning!')
+    expect(portfolio.html).not.toContain('data-testid="visitor-open"')
   })
 })
 
@@ -134,8 +149,7 @@ describe('the example, only when asked for, always under its notice', () => {
 const NOW = Date.UTC(2026, 11, 7, 12, 0)
 async function example(tab: Tab, inert = false) {
   const qc = client(on)
-  const head = (t: Tab) => <TabHead tab={t} title={t === 'portfolio' ? greeting(9) : undefined} end={<button type="button" className="tr-btn dark" data-testid="visitor-open" data-example-allow="">Open account</button>} />
-  const router = createRouter({ routeTree: createRootRoute({ component: () => <VisitorExample tab={tab} head={head} onExit={() => {}} onSignIn={() => {}} now={NOW} inert={inert} /> }), history: createMemoryHistory({ initialEntries: ['/'] }) })
+  const router = createRouter({ routeTree: createRootRoute({ component: () => <VisitorExample tab={tab} onOpen={() => {}} onExit={() => {}} onSignIn={() => {}} now={NOW} inert={inert} /> }), history: createMemoryHistory({ initialEntries: ['/'] }) })
   await router.load()
   return render(
     <ApiContext.Provider value={fixtureClient}>
@@ -147,32 +161,37 @@ async function example(tab: Tab, inert = false) {
 }
 
 describe('the example account: the real screens, read-only', () => {
-  test('every account tab: the visitor\'s header with one OPEN ACCOUNT, the notice under it, SIGN IN, no owner action', async () => {
+  test('every account tab: the sign banner with the example and its one action, OPEN ACCOUNT; no greeting, no owner action', async () => {
     for (const t of ['portfolio', 'positions', 'history'] as const) {
       const { html, text } = await example(t)
-      expect(count(html, 'data-testid="example-notice"')).toBe(1)
-      expect(text).toContain('Example account · opened 7 Nov 2026 · 10,530 USDC')
+      expect(count(html, 'data-testid="example-banner"')).toBe(1)
+      expect(html).toMatch(/<section class="sign-band" data-testid="example-banner"/)
+      expect(text).toContain('Example account')
+      expect(text).toContain('This is an example account: 10,530 USDC opened 7 Nov 2026, read-only.')
       expect(text).toContain('Exit example')
       expect(count(html, 'data-testid="visitor-open"')).toBe(1)
+      expect(html).not.toContain('ex-tag')
+      expect(text).not.toMatch(/Good (morning|afternoon|evening)|Ready to put your money/)
       expect(html).toContain('data-testid="nav-signin"')
       expect(html).not.toContain('data-testid="log-out"')
-      expect(text).not.toMatch(/Add capital|Withdraw/i)
-      expect(html).not.toContain('data-testid="example-add"')
-      // The notice sits under the header, before the tab's content.
-      expect(html.indexOf('data-testid="tab-head"')).toBeLessThan(html.indexOf('example-notice'))
+      expect(text).not.toMatch(/\b(Add capital|Withdraw|Deposit)\b/i)
+      // The banner comes before the tab's header, where a signature would be.
+      expect(html.indexOf('example-banner')).toBeLessThan(html.indexOf('data-testid="tab-head"'))
     }
   })
-  test('Portfolio: the replay\'s value, vs. idle and APRs, never a round 10,000', async () => {
+  test('Portfolio: the replay\'s value, never a round 10,000', async () => {
     const { text } = await example('portfolio')
-    expect(text).toContain('10,772.82')
+    expect(text).toContain('10,754.58')
     expect(text).toContain('10,530.00')
     expect(text).not.toContain('10,000')
   })
-  test('Positions: the five positions the replay holds at its end, with Working capital', async () => {
+  test('Positions: the three of the live policy, one per bucket (Morpho vault, WETH/USDC, USDC/cbBTC), and nothing else', async () => {
     const { html, text } = await example('positions')
-    expect(count(html, 'data-testid="position"')).toBe(5)
+    expect(count(html, 'data-testid="position"')).toBe(3)
     expect(text).toContain('USDC / cbBTC pool')
-    expect(text).toContain('10,754.12')
+    expect(text).toContain('WETH / USDC pool')
+    expect(text).toContain('Morpho')
+    expect(text).not.toContain('USDT')
   })
   test('a card open over the example: the example is inert', async () => {
     expect((await example('portfolio', true)).html).toMatch(/data-testid="example-account" inert=""/)
@@ -198,12 +217,6 @@ describe('review of PR 534', () => {
     expect(html).not.toContain('data-tab="positions"')
     expect(html).not.toContain('nav-signin')
     expect(html).not.toContain('visitor-')
-  })
-  test('Stats offers the example too; once asked, Stats has no notice (it is every account, not the example)', async () => {
-    expect((await view('stats', false)).html).toContain('data-testid="visitor-example"')
-    const asked = await view('stats', true)
-    expect(asked.html).not.toContain('data-testid="example-notice"')
-    expect(asked.html).not.toContain('data-testid="visitor-example"')
   })
   test('a card open: the page and the bottom bar behind it are inert; no card: nothing inert', async () => {
     const { html } = await app('/positions', on)
