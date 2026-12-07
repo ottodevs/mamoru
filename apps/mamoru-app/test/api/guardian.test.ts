@@ -46,6 +46,8 @@ function world(built: { setup?: Built; cancel?: Built } = {}, at = { t: Date.par
     return Response.json({ state: 'done', safe: ctx.address })
   }
   const h = harness(() => new Date(at.t), { env: { ...(liveFunds ? { LIVE_FUNDS: '1' } : {}), OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
+  // #512 review: the setup is offered only with guardian_recovery and recovery_alert_banner covering the account.
+  for (const f of ['guardian_recovery', 'recovery_alert_banner']) h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, 1, 't', 't', '2026-09-01T00:00:00Z', '*')").run(f)
   return {
     h,
     seen,
@@ -179,5 +181,20 @@ describe('recovery file as guardian, Worker side (#512)', () => {
     expect(preparedGuardianMismatch(row, 'cancel', null, honestCancel(safe, null))).toBeNull()
     expect(preparedGuardianMismatch(row, 'cancel', null, { ...(honestCancel(safe, null) as object), tx: { ...(honestCancel(safe, null) as { tx: object }).tx, data: encodeFunctionData({ abi: safeAbi, functionName: 'addOwnerWithThreshold', args: [fileKey.address, 1n] }) } })).not.toBeNull()
     expect(preparedGuardianMismatch({ ...row, chain_id: 143 }, 'setup', fileKey.address, honestSetup(safe, fileKey.address))).toBe('another chain')
+  })
+})
+
+describe('a recovery file is offered only where Mamoru runs its recovery and warns of one (#512 review)', () => {
+  test('without guardian_recovery or recovery_alert_banner covering the account, the challenge is refused', async () => {
+    for (const keep of ['guardian_recovery', 'recovery_alert_banner']) {
+      const h = harness()
+      h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, 1, 't', 't', '2026-09-01T00:00:00Z', '*')").run(keep)
+      const res = await register(h, PASSKEY_A)
+      const cookie = sessionCookie(res)
+      const acc = (await res.json()) as { accountKey: string }
+      const r = await h.app.request(`${ORIGIN}/api/accounts/${acc.accountKey}/guardian/challenge`, { method: 'POST', body: JSON.stringify({ address: '0x5a7e000000000000000000000000000000000001' }), headers: { cookie, origin: ORIGIN, 'content-type': 'application/json' } }, h.env)
+      expect(r.status).toBe(409)
+      expect(((await r.json()) as { code: string }).code).toBe('GUARDIAN_NOT_OFFERED')
+    }
   })
 })

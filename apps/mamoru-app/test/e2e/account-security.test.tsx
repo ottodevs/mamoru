@@ -98,17 +98,25 @@ describe('the panel', () => {
     // No credential of the account's passkey on this device (none in a test): said, and nothing that signs starts.
     expect(text).toContain(securityCopy.noCredential)
     expect(text).toContain(securityCopy.noWallet)
-    // otto/mamoru#512: the recovery file is set up here (the steps of a new account); off without the account's passkey.
-    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="security-set-up-file"/)
-    expect(text).toContain(securityCopy.setUpFile)
+    // otto/mamoru#512: offered only where the session says Mamoru runs the recovery and warns of one; otherwise said so.
+    expect(html).toContain('data-testid="security-file-off"')
+    expect(text).toContain(securityCopy.fileOff)
     expect(html).toContain('data-testid="security-save-kit"')
     expect(html).not.toContain('security-cancel')
+  })
+  test('#512: with guardian recovery and the alert banner on the session, the recovery file can be set up (off without the account passkey)', () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+    qc.setQueryData(queryKeys.session, { ...fixtureSession, guardianRecovery: true, recoveryAlertBanner: true } satisfies SessionView)
+    const { html, text } = providers(<SecurityPanelBody sec={known(accountSecurity(status(0), false))} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={true} wallets={[]} onChanged={() => {}} />, qc)
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="security-set-up-file"/)
+    expect(text).toContain(securityCopy.setUpFile)
+    expect(html).not.toContain('security-file-off')
   })
   test('L3: everything set, no action at all', () => {
     const { html, text } = body(accountSecurity(status(2), true))
     expect(text).toContain(securityCopy.levels[3])
     expect(html).toContain('aria-valuenow="4"')
-    for (const id of ['security-add-passkey', 'security-add-wallet', 'security-set-up-file', 'security-save-kit', 'security-cancel']) expect(html).not.toContain(id)
+    for (const id of ['security-add-passkey', 'security-add-wallet', 'security-set-up-file', 'security-file-off', 'security-save-kit', 'security-cancel']) expect(html).not.toContain(id)
     expect(html.match(/data-done="true"/g)?.length).toBe(4)
   })
   test('a recovery that waits: its row and the cancel', () => {
