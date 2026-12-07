@@ -4,6 +4,10 @@ Public product repo. GitHub `ottodevs/mamoru` is the only push remote. Forgejo i
 
 The closed architecture is `inputs/mamoru-spec-v1.md`. Do not reopen it. Accepted work lands on `main` by fast-forward. A branch exists only for the open slice, then it is deleted.
 
+## No user data in the repo
+
+This repo is public. Never write a real account key (full or its 8-hex short form), Safe or wallet address of a user, user id, passkey material, email, or the name of a real person next to an account, balance or support case: not in code, tests, fixtures, specs, docs, commit messages, pull request or issue texts, or review comments (GitHub or Forgejo). Use synthetic values instead (keys and addresses starting `5a7e`, emails `@example.com`, made-up names). Real cases are described by ticket number and behaviour only. The internal account register and support cases live outside the repo. CI fails on any value of the private denylist (`scripts/ci/pii-check.ts`, secret `PII_DENYLIST`). Reviewers treat a real identifier as NO-GO.
+
 ## Operating flow
 
 Several agents and sessions work on this repo at once. The rules below keep them from overlapping. They replace the earlier "no pull request, fast-forward yourself" flow.

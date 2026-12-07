@@ -24,6 +24,10 @@ jobs:
         with:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
+      # No real user identifiers in a public repo: the list comes from a secret, never from the repo (AGENTS.md).
+      - run: bun scripts/ci/pii-check.ts
+        env:
+          PII_DENYLIST: ${{ secrets.PII_DENYLIST }}
       # typecheck, the tests that need only the checkout, and the production build: the gate the deploy scripts run.
       - run: bun run release:check
       # otto/mamoru#365: the e2e that runs offline (anvil on the committed MONAD-01 prestate, ~15 s). Unrun for 12 days,
