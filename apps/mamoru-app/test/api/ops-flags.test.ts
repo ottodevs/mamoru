@@ -159,8 +159,10 @@ describe('environment scope of the recovery flags (otto/mamoru#493)', () => {
     expect(await guardianRecoveryFor(db, prod)).toBe(false)
   })
 
-  test('an account without its environment, or a flag that moves funds, never widens by environment', async () => {
+  test('an account without its environment, `prod`, or a flag that moves funds, never widens by environment', async () => {
     const db = memoryD1()
+    scoped(db, 'account_security', 'prod')
+    expect((await accountFlagsFor(db, ['account_security'], prod)).account_security).toBe(false)
     scoped(db, 'guardian_recovery', 'beta')
     scoped(db, 'withdraw_tiers', 'beta')
     expect(await guardianRecoveryFor(db, { accountKey: beta.accountKey, address: beta.address })).toBe(false)

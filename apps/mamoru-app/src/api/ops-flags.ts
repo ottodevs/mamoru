@@ -148,8 +148,9 @@ export function scopedOn(state: OpsFlagState, flag: OpsFlagName, account: Accoun
   const scope = state.scopedFlags[flag]
   if (!scope) return false
   if (scope.includes(account.accountKey.toLowerCase()) || (!!account.address && scope.includes(account.address.toLowerCase()))) return true
-  // otto/mamoru#493: `beta` (or `prod`) in the scope of a recovery flag covers every account of that environment.
-  return ENV_SCOPED_ACCOUNT_FLAGS.includes(flag) && (account.env === 'beta' || account.env === 'prod') && scope.includes(account.env)
+  // otto/mamoru#493: `beta` in the scope of a recovery flag covers every beta account. Only `beta`, as in the operator: a
+  // `prod` the Worker honored and the operator did not would open a route the operator then refuses.
+  return ENV_SCOPED_ACCOUNT_FLAGS.includes(flag) && account.env === 'beta' && scope.includes('beta')
 }
 
 /**
