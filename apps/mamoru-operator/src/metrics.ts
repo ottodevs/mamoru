@@ -99,7 +99,7 @@ export function redactSecrets(message: unknown): string {
  * (persistence, load, metrics recording) can use the low-level redactor directly instead of calling
  * `logErr` — those paths run precisely when something already went wrong, so they must not depend
  * on any more machinery than `safeStringify`/`redactSecrets` themselves. */
-function redactedLine(v: unknown): string {
+export function redactedLine(v: unknown): string {
   return redactSecrets(safeStringify(v).split('\n')[0]?.trim() ?? '')
 }
 
@@ -582,7 +582,7 @@ export function classifyEngineError(code: string | null, detail?: unknown): Engi
   }
   if (!safeCode) return 'internal'
   if (safeCode.startsWith('BUNDLER_')) return 'bundler_rejected'
-  if (safeCode.startsWith('EHG_SIM') || safeCode === 'EXEC_INNER_REVERT' || safeCode === 'CHAIN_REVERTED_EXECUTION') return 'simulation_reverted'
+  if (safeCode.startsWith('EHG_SIM') || safeCode === 'EHG_COLLECT_DIVERGENCE' || safeCode === 'EXEC_INNER_REVERT' || safeCode === 'CHAIN_REVERTED_EXECUTION') return 'simulation_reverted'
   if (safeCode.startsWith('OBS_') || safeCode.startsWith('RECON_') || safeCode.startsWith('CHAIN_')) return 'observation_inconsistent'
   return 'internal'
 }
@@ -605,7 +605,17 @@ export type EngineHealthSnapshot = {
    */
   waitCode: string | null
   waitSince: string | null
+  /** otto/mamoru#569 (spec 016 OBK-V2): engine ops discarded (never sent) in the current hour. */
+  discardsLastHour: number
+  /** otto/mamoru#569 (spec 016 OBK-V2): the candidate keys with an open failure episode, as the engine's registry holds them. */
+  backoff: BackoffView[]
 }
+
+/**
+ * otto/mamoru#569 (spec 016 OBK-V2): one key of the engine's backoff registry. `cls` safety is never held (an exit, a
+ * release); `nextAt` is when it is offered again; `detail` is redacted to one line.
+ */
+export type BackoffView = { key: string; cls: 'safety' | 'routine'; count: number; code: string; since: string; nextAt: string; paged: boolean; detail: string }
 
 /** otto/mamoru#277: a slot held this long (an op neither sent nor settled) pages ops once; #357 held one 13 h unseen. */
 export const SLOT_BUSY_ALERT_MS = 30 * 60_000
@@ -667,6 +677,21 @@ export class EngineHealthTracker {
   private busy = new Map<string, { since: number; paged: boolean }>()
   /** otto/mamoru#525: each account's current hold reason and since when it holds it. */
   private waits = new Map<string, { code: string; since: number }>()
+  /** otto/mamoru#569: each account's backoff registry after its last review, and its discards in the current hour. */
+  private backoffs = new Map<string, BackoffView[]>()
+  private discards = new Map<string, { hourStart: number; n: number }>()
+
+  /** otto/mamoru#569 (OBK-V2): the engine's registry after a decided review. */
+  backoff(accountKey: string, list: readonly BackoffView[]): void {
+    this.backoffs.set(accountKey, [...list])
+  }
+
+  /** otto/mamoru#569 (OBK-V2): an engine op ended discarded. */
+  discarded(accountKey: string, now: number = Date.now()): void {
+    const hourStart = Math.floor(now / HOUR_MS) * HOUR_MS
+    const cur = this.discards.get(accountKey)
+    this.discards.set(accountKey, cur && cur.hourStart === hourStart ? { hourStart, n: cur.n + 1 } : { hourStart, n: 1 })
+  }
 
   /** otto/mamoru#525: a decided review's hold reason (`Decision.reason` on a hold), or null when it proposed an op. */
   wait(accountKey: string, code: string | null, now: number = Date.now()): void {
@@ -729,6 +754,11 @@ export class EngineHealthTracker {
       slotBusyForS: Math.max(0, Math.floor((now - (this.busy.get(accountKey)?.since ?? now)) / 1000)),
       waitCode: w?.code ?? null,
       waitSince: w ? new Date(w.since).toISOString() : null,
+      discardsLastHour: (() => {
+        const d = this.discards.get(accountKey)
+        return d && now - d.hourStart < HOUR_MS ? d.n : 0
+      })(),
+      backoff: this.backoffs.get(accountKey) ?? [],
     }
   }
 }

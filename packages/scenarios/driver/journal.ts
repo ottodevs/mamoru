@@ -1,7 +1,7 @@
 import type { Hex } from 'viem'
 import type { UserOperation } from 'viem/account-abstraction'
 import { ReasonError, type ReasonCode } from '@mamoru/domain'
-import type { Decision, GateStep, Proposal } from '@mamoru/decide'
+import type { Decision, GateStep, Origin, Proposal } from '@mamoru/decide'
 import { checkTransition, isTerminal, type OpKind, type OpState } from '@mamoru/journal'
 import type { Simulation } from '@mamoru/rpc'
 import type { Execution } from '@mamoru/account/safe'
@@ -61,6 +61,9 @@ export type OpRecord = {
   storedId?: string
   confirmedSafeBlock?: bigint
   mintedTokenId?: bigint
+  /** otto/mamoru#569 (spec 016 OBK-O1): the candidate key and origin of the decision that opened it, for the backoff registry. */
+  backoffKey?: string
+  backoffOrigin?: Origin
 }
 
 export type TransitionRecord = { opId: string; seq: number; from: OpState | null; to: OpState; code: ReasonCode; actor: 'workflow'; detail?: string }
@@ -123,6 +126,7 @@ export class MemoryJournal {
       stateCode: d.reason,
       grantName,
       ehg: [],
+      ...(d.candidateKey && d.origin ? { backoffKey: d.candidateKey, backoffOrigin: d.origin } : {}),
     }
     this.ops.push(op)
     record.opId = op.opId

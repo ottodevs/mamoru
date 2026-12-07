@@ -1,7 +1,7 @@
 import { encodeFunctionData, getAddress, isAddressEqual, pad, parseAbi, parseEventLogs, toFunctionSelector, toHex, zeroHash, type Hex, type Log, type PublicClient } from 'viem'
 import type { LocalAccount } from 'viem/accounts'
 import { ReasonError, type Address, type ReasonCode } from '@mamoru/domain'
-import { amountsOf, decide, outOfRangeSinceOf, placedOf, safeSavings, twapFloor, withOutOfRangeSince, type Decision, type Observation, type Proposal, type SessionObs, type BridgeLimit } from '@mamoru/decide'
+import { amountsOf, decide, keyPool, outOfRangeSinceOf, placedOf, safeSavings, twapFloor, withOutOfRangeSince, type Decision, type Observation, type Proposal, type SessionObs, type BridgeLimit } from '@mamoru/decide'
 import { signBlocker } from '@mamoru/journal'
 import { hasIncrease, hasManageAny, TWAP_SHORT_WINDOW_SECONDS, type GasCaps, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import { assertPinnedCode, baseRegistry, address, entry, entryPointV07Abi, erc20Abi, erc4626Abi, isDeployed, mamoruActionPolicyV2Abi, nonfungiblePositionManagerAbi, smartSessionAbi, tokenMessengerV2Abi, uniswapV3PoolAbi, type Registry, type RegistryName } from '@mamoru/registry'
@@ -43,6 +43,7 @@ import { diverges, swapMinimum, twapFloor as deviationFloor, twapTickAt } from '
 import { DEFAULT_BAND_FACTOR_BPS, decreaseMinsInRange, exitRange as v4ExitRange, oracleFromObserve, priceRange, swapBoundsInRange, type OracleRead, type PriceAnchor, type PriceRange } from '@mamoru/uniswap-v3/policy-bounds'
 import { applyPrincipal, harvestRow, ledgerTotal, positionEvents, type Pair, type SavingsLogRow } from '@mamoru/projector'
 import { MemoryJournal, type DecisionRecord, type OpRecord } from './journal.ts'
+import { BackoffRegistry, fingerprintOf, type BackoffEntry, type BackoffEvent } from './op-backoff.ts'
 
 /** Spec 007 (#151) T4: the two MamoruActionPolicy views precheck's mirror needs that are not already read for T3's
  * bounds (`swapBounds`/`decreaseMins`, which the engine never calls directly — see `@mamoru/uniswap-v3/policy-bounds`'s
@@ -908,6 +909,11 @@ export class Engine {
   private readonly heldHistory = new Map<string, HeldHistory & { checked: boolean }>()
   depositsAfter: bigint
   lastObservation?: Observation
+  /**
+   * otto/mamoru#569 (spec 016): every candidate key with an open failure episode, its schedule and its page. PR A:
+   * observed and paged only; what decide is offered does not read it yet.
+   */
+  private readonly backoffReg = new BackoffRegistry()
   /** Live: premises the bundler rejected as unincludable, held back until `until` (block timestamp, seconds). */
   private readonly backoff: { premiseHash: string; key: string; until: bigint }[] = []
   /** otto/mamoru#401: bundler rejections in a row per kind and pool (`proposalKey`), for the doubling backoff. */
@@ -1259,6 +1265,9 @@ export class Engine {
   }
 
   private async decideAndRun(obs: Observation): Promise<ReviewResult> {
+    // otto/mamoru#569 (spec 016 OBK-O1, OBK-R1/R3): ops that ended since the last review (a settlement), then re-arm.
+    this.noteBackoff(obs)
+    this.backoffReg.rearm(obs.block.timestamp, (e) => this.backoffFingerprint(obs, e), new Set(obs.positions.map((p) => p.tokenId.toString())))
     const decision = decide(obs, this.cfg.policy)
     // #101: report only when the set of rules that would fire changes, not on every review.
     const shadowSig = (decision.shadowRisk ?? []).map((r) => `${r.code}:${r.pool}:${r.window ?? ''}`).join(',')
@@ -1283,8 +1292,46 @@ export class Engine {
       await this.runOp(op, obs, decision)
     } finally {
       this.reportBridgeFailures()
+      this.noteBackoff(obs)
     }
     return { kind: 'decided', observation: obs, record, op }
+  }
+
+  /** otto/mamoru#569 (spec 016 OBK-V2): the keys with an open failure episode, for /metrics. */
+  backoffEntries(): BackoffEntry[] {
+    return this.backoffReg.entries()
+  }
+
+  /** otto/mamoru#569 (spec 016 OBK-E2/E3): pages and resolves since the last call, for the operator's alert path. */
+  takeBackoffEvents(): BackoffEvent[] {
+    return this.backoffReg.takeEvents()
+  }
+
+  private backoffFingerprint(obs: Observation, e: Pick<BackoffEntry, 'pool' | 'grant' | 'origin'>): string {
+    return fingerprintOf({ policy: this.cfg.policy, positions: obs.positions, sessions: obs.sessions, release: obs.release ? { chainId: obs.release.chainId, amount: obs.release.amount } : null }, e)
+  }
+
+  /**
+   * otto/mamoru#569 (spec 016 OBK-O1): each op of this process that carries a candidate key and reached a terminal state
+   * (discarded, failed, confirmed) is told to the registry once; then quiet episodes close and old ones page (OBK-E1/E2).
+   * Never throws into a review.
+   */
+  private noteBackoff(obs: Observation): void {
+    try {
+      const now = obs.block.timestamp
+      for (const o of this.journal.ops) {
+        if (!o.backoffKey || !o.backoffOrigin || (o.state !== 'discarded' && o.state !== 'failed' && o.state !== 'confirmed')) continue
+        const p = o.intent
+        const pool = keyPool(p)
+        const tokenId = 'tokenId' in p && typeof p.tokenId === 'bigint' ? p.tokenId.toString() : null
+        const base = { opId: o.opId, key: o.backoffKey, origin: o.backoffOrigin, pool, tokenId, grant: o.grantName }
+        const detail = this.journal.transitions.filter((t) => t.opId === o.opId).at(-1)?.detail ?? ''
+        this.backoffReg.note(o.state === 'confirmed' ? { ...base, success: true } : { ...base, success: false, code: o.stateCode, detail }, now, this.backoffFingerprint(obs, { pool, grant: o.grantName, origin: o.backoffOrigin }))
+      }
+      this.backoffReg.sweep(now)
+    } catch (e) {
+      console.error(`[engine] ${this.cfg.account}: backoff bookkeeping failed: ${thrownSummary(e)}`)
+    }
   }
 
   /**
