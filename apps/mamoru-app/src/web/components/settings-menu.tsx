@@ -104,10 +104,16 @@ function VersionSetting() {
  * it. Account actions (Lock, Log out) close the card below these.
  */
 export type SettingsSection = { id: string; label: string; Control: ComponentType<{ labelId: string }> }
-export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
+export const SETTINGS_SECTIONS: readonly SettingsSection[] = [{ id: 'version', label: settingsCopy.version, Control: VersionSetting }]
+
+/**
+ * otto/mamoru#545 (Ot and Rowan, 7 Dec): Language and Theme are hidden until they work. English is the only language and
+ * Light the only theme, so each was a control with one choice that changed nothing. Their controls and the stored
+ * preferences stay; each comes back into SETTINGS_SECTIONS, before Version, once a second option really exists.
+ */
+export const HIDDEN_SETTINGS_SECTIONS: readonly SettingsSection[] = [
   { id: 'language', label: settingsCopy.language, Control: LanguageSetting },
   { id: 'theme', label: settingsCopy.theme, Control: ThemeSetting },
-  { id: 'version', label: settingsCopy.version, Control: VersionSetting },
 ]
 
 /** Locks this device for the account: the lock first, then every cached read of the account goes (the session stays). */

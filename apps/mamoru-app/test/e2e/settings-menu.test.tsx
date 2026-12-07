@@ -5,7 +5,7 @@ import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } fr
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
 import { TopNav } from '../../src/web/components/nav.tsx'
-import { LockedCard, runUnlock, SettingsCard, SETTINGS_SECTIONS, settingsCopy } from '../../src/web/components/settings-menu.tsx'
+import { LockedCard, runUnlock, HIDDEN_SETTINGS_SECTIONS, SettingsCard, SETTINGS_SECTIONS, settingsCopy } from '../../src/web/components/settings-menu.tsx'
 import { fixtureClient, fixtureConfig, fixtureFunding, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
 import { poolsResponse } from '../../src/web/fixtures/pools.ts'
@@ -19,7 +19,7 @@ import { ApiRequestError } from '../../src/web/api/client.ts'
 import { buildRouter } from '../../src/web/router.tsx'
 import { render } from './render.ts'
 
-// otto/mamoru#545: SETTINGS in place of LOG OUT behind the /ops flag settings_menu; Lock, Language, Theme, Version.
+// otto/mamoru#545: SETTINGS in place of LOG OUT behind the /ops flag settings_menu; Lock and Version (Language and Theme hidden until they work).
 
 /** A Storage over a Map: what a page reload reads back is what was written before it. */
 function memoryStore(backing = new Map<string, string>()): LockStore & { backing: Map<string, string> } {
@@ -345,13 +345,15 @@ async function card(canLock: boolean) {
 }
 
 describe('settings card', () => {
-  test('Language, Theme, Version from one list, then Lock and Log out', async () => {
-    expect(SETTINGS_SECTIONS.map((s) => s.id)).toEqual(['language', 'theme', 'version'])
+  test('Version from one list, then Lock and Log out; Language and Theme hidden until they work (Ot and Rowan, 7 Dec)', async () => {
+    expect(SETTINGS_SECTIONS.map((s) => s.id)).toEqual(['version'])
+    expect(HIDDEN_SETTINGS_SECTIONS.map((s) => s.id)).toEqual(['language', 'theme'])
     const { html, text } = await card(true)
-    for (const id of ['language', 'theme', 'version']) expect(html).toContain(`settings-${id}-section`)
-    expect(html).toContain('data-testid="settings-language-en"')
-    expect(html).toContain('data-testid="settings-theme-light"')
-    expect(text).toContain(settingsCopy.themeNote)
+    expect(html).toContain('settings-version-section')
+    for (const id of ['language', 'theme']) expect(html).not.toContain(`settings-${id}`)
+    expect(text).not.toContain(settingsCopy.language)
+    expect(text).not.toContain(settingsCopy.theme)
+    expect(text).not.toContain(settingsCopy.themeNote)
     expect(html).toContain('data-testid="settings-version"')
     expect(text).toContain('dev')
     expect(html).toContain('data-testid="settings-lock"')
