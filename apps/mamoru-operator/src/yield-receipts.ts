@@ -191,15 +191,17 @@ export function factsFromLogs(logs: Log[], safe: Address, blockTime: bigint, use
     }
     const after = prevCollect
     prevCollect = e.logIndex
+    // Principal by what the manager asked (its own tokensOwed bookkeeping), whoever the collect pays: the manager repays
+    // it out of tokensOwed either way (review of #574: a collect to another recipient left it owed here).
+    const a = [e.args.amount0, e.args.amount1] as const
+    const principal = [a[0] < owed[0] ? a[0] : owed[0], a[1] < owed[1] ? a[1] : owed[1]] as const
+    freed.set(e.args.tokenId, [owed[0] - principal[0], owed[1] - principal[1]])
     if (!isAddressEqual(e.args.recipient, safe)) continue
     const paidBy = poolCollects.filter((p) => p.logIndex < e.logIndex && p.logIndex > after).at(-1)
     const pool = paidBy ? nameOf(paidBy.pool, registry) : undefined
     if (!paidBy || !pool) continue
-    // Principal by what the manager asked (its own tokensOwed bookkeeping), fees by what the pool paid above it.
-    const a = [e.args.amount0, e.args.amount1] as const
-    const principal = [a[0] < owed[0] ? a[0] : owed[0], a[1] < owed[1] ? a[1] : owed[1]] as const
+    // Fees: what the pool paid above that principal.
     const f = [paidBy.paid[0] > principal[0] ? paidBy.paid[0] - principal[0] : 0n, paidBy.paid[1] > principal[1] ? paidBy.paid[1] - principal[1] : 0n] as const
-    freed.set(e.args.tokenId, [owed[0] - principal[0], owed[1] - principal[1]])
     if (f[0] === 0n && f[1] === 0n) continue
     fees.push({ tokenId: e.args.tokenId.toString(), pool, fee0: f[0].toString(), fee1: f[1].toString(), logIndex: e.logIndex })
   }

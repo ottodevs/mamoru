@@ -162,6 +162,8 @@ export function harvestRow(h: HarvestProjection): SavingsLogRow {
   if (pairs.length !== 1) throw new Error(`${pairs.length} Collect events for tokenId ${h.tokenId} in ${h.opId}`)
   const { manager: collect, pool: paid } = pairs[0]!
   if (!paid) throw new Error(`${h.opId}: no pool Collect paid the Collect of tokenId ${h.tokenId}`)
+  // Review of #574: only a collect that paid this account is its income.
+  if (!isAddressEqual(collect.recipient, h.account) || !isAddressEqual(paid.recipient, h.account)) throw new Error(`${h.opId}: the Collect of tokenId ${h.tokenId} paid ${paid.recipient}, not the account`)
   const split = splitPaidCollect(h.pendingBefore, collect.amounts, paid.amounts)
   // Only a swap of the volatile token into the savings asset, paid to the account, is this harvest's conversion.
   // Volatile in means token1 in (zeroForOne false) when savings is token0, and token0 in otherwise.

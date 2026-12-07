@@ -15,8 +15,8 @@ const npmCollectLog = (tokenId: bigint, a0: bigint, a1: bigint, i: number, npm: 
   log(npm, encodeEventTopics({ abi: positionEventsAbi, eventName: 'Collect', args: { tokenId } }) as `0x${string}`[], encodeAbiParameters([{ type: 'address' }, { type: 'uint256' }, { type: 'uint256' }], [ACCOUNT, a0, a1]), i)
 
 /** UniswapV3Pool's Collect: what it paid, owner = the position manager. */
-const poolCollectLog = (a0: bigint, a1: bigint, i: number, pool: `0x${string}` = POOL, owner: `0x${string}` = NPM) =>
-  log(pool, encodeEventTopics({ abi: poolCollectAbi, eventName: 'Collect', args: { owner, tickLower: -62_830, tickUpper: -60_820 } }) as `0x${string}`[], encodeAbiParameters([{ type: 'address' }, { type: 'uint128' }, { type: 'uint128' }], [ACCOUNT, a0, a1]), i)
+const poolCollectLog = (a0: bigint, a1: bigint, i: number, pool: `0x${string}` = POOL, owner: `0x${string}` = NPM, recipient: `0x${string}` = ACCOUNT) =>
+  log(pool, encodeEventTopics({ abi: poolCollectAbi, eventName: 'Collect', args: { owner, tickLower: -62_830, tickUpper: -60_820 } }) as `0x${string}`[], encodeAbiParameters([{ type: 'address' }, { type: 'uint128' }, { type: 'uint128' }], [recipient, a0, a1]), i)
 
 /** A collect as a receipt has it: the pool's Collect (paid) at `i`, the manager's (asked) at `i + 1`. Paid defaults to asked. */
 const collectLog = (tokenId: bigint, a0: bigint, a1: bigint, i: number, paid: readonly [bigint, bigint] = [a0, a1]) => [poolCollectLog(paid[0], paid[1], i), npmCollectLog(tokenId, a0, a1, i + 1)]
@@ -156,6 +156,11 @@ describe('what the pool paid (otto/mamoru#569)', () => {
     expect(collectPairs(logs.filter((l) => l.logIndex !== 2), baseRegistry, 6_767_647n, POOL)[0]!.pool).toBeNull()
     // A pool Collect of another owner is not the manager's.
     expect(collectPairs([poolCollectLog(1n, 0n, 0, POOL, OTHER), npmCollectLog(6_767_647n, 1n, 0n, 1)], baseRegistry, 6_767_647n, POOL)[0]!.pool).toBeNull()
+  })
+
+  test('review of #574: a collect that paid another address is never this account\'s income', () => {
+    const elsewhere = [poolCollectLog(941_657n, 1_990n, 0, POOL, NPM, OTHER), npmCollectLog(6_767_647n, 941_659n, 1_990n, 1)]
+    expect(() => harvestRow({ ...base, logs: elsewhere, pendingBefore: [0n, 0n], converted: false })).toThrow(/not the account/)
   })
 
   test('a harvest without the pool Collect is refused', () => {

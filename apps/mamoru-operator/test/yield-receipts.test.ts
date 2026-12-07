@@ -87,6 +87,12 @@ describe('factsFromLogs records what the pool paid (otto/mamoru#569)', () => {
     expect(f.fees).toEqual([{ tokenId: '7', pool: LIVE_POOL, fee0: '1', fee1: '0', logIndex: expect.any(Number) }])
   })
 
+  test('review of #574: a collect to another recipient still repays the principal the manager freed', () => {
+    // Decrease frees 100; a capped collect of it goes elsewhere; a later collect of 50 fees reaches the Safe.
+    const f = factsFromLogs([userOp(SAFE, 1n), decrease(7n, 100n, 0n), poolCollect(100n, 0n), npmCollect(7n, OTHER, 100n, 0n), poolCollect(50n, 0n), npmCollect(7n, SAFE, 50n, 0n)], SAFE, T)
+    expect(f.fees).toEqual([{ tokenId: '7', pool: LIVE_POOL, fee0: '50', fee1: '0', logIndex: expect.any(Number) }])
+  })
+
   test('a pool Collect already consumed by an earlier manager Collect never pays a later one', () => {
     const f = factsFromLogs([userOp(SAFE, 1n), poolCollect(5n, 0n), npmCollect(1n, SAFE, 5n, 0n), npmCollect(2n, SAFE, 9n, 0n)], SAFE, T)
     expect(f.fees.map((x) => x.tokenId)).toEqual(['1'])
