@@ -64,6 +64,8 @@ export type OpRecord = {
   /** otto/mamoru#569 (spec 016 OBK-O1): the candidate key and origin of the decision that opened it, for the backoff registry. */
   backoffKey?: string
   backoffOrigin?: Origin
+  /** otto/mamoru#569 (spec 016 OBK-R1): the key's fingerprint on the observation the op was decided on. */
+  backoffFingerprint?: string
 }
 
 export type TransitionRecord = { opId: string; seq: number; from: OpState | null; to: OpState; code: ReasonCode; actor: 'workflow'; detail?: string }

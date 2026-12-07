@@ -305,7 +305,10 @@ export function allocate(obs: Observation, policy: PolicyVersion, unsafeDeposit:
         const fits = bucketVaults(obs, r.b).filter((v) => v.maxDeposit >= vaultMin)
         // otto/mamoru#569: a vault whose deposit waits out its backoff is stepped over for the next one of the bucket.
         const open = fits.filter((x) => admit({ kind: 'vault_deposit', grant: grantKeyFor(policy, 'vault-supply', x.name) as `vault-supply:${string}`, bucket: r.b.id, pool: x.name, vault: x.name, assets: 0n }))
-        const v = open.find((x) => liveSession(obs, grantKeyFor(policy, 'vault-supply', x.name))) ?? open[0]
+        const live = (x: { name: string }) => liveSession(obs, grantKeyFor(policy, 'vault-supply', x.name))
+        // A vault with a live session that waits out its backoff never hands the choice to one without a session: the
+        // gate would hold that one and take the review from the buckets after this one.
+        const v = open.find(live) ?? (fits.some(live) ? undefined : open[0])
         if (!v) {
           if (fits.length > 0) {
             if (row) row.code = 'REVIEW_BACKOFF'
@@ -387,10 +390,13 @@ export function allocate(obs: Observation, policy: PolicyVersion, unsafeDeposit:
         }
         // What it already holds of the volatile token is part of that mint: it is not idle capital to sell meanwhile.
         const buyGrant = grantKeyFor(policy, 'enter-swap', pool.name) as `enter-swap:${string}`
-        if (r.idleVolatile > 0n) pendingMint.push({ pool: pool.name, grant: buyGrant })
+        const buy: Proposal = { kind: 'enter_swap', grant: buyGrant, pool: pool.name, tokenIn: savings, tokenOut: volatile, fee: pool.fee, amountIn }
+        // otto/mamoru#569 (spec 016 OBK-G1): an entry waiting out its backoff keeps nothing for itself: its pool's idle
+        // token is not held back for a mint that cannot come now, and the next bucket is looked at.
+        const buyOk = admit(buy)
+        if (buyOk && r.idleVolatile > 0n) pendingMint.push({ pool: pool.name, grant: buyGrant })
         if (row) {
-          const buy: Proposal = { kind: 'enter_swap', grant: buyGrant, pool: pool.name, tokenIn: savings, tokenOut: volatile, fee: pool.fee, amountIn }
-          if (!admit(buy)) {
+          if (!buyOk) {
             row.code = 'REVIEW_BACKOFF'
             continue
           }
@@ -424,9 +430,10 @@ export function allocate(obs: Observation, policy: PolicyVersion, unsafeDeposit:
         }
         // The rest of the idle token is the volatile side of the mint that follows.
         const sellGrant = convertKey(policy, pool.name)
-        pendingMint.push({ pool: pool.name, grant: sellGrant })
         const sale: Proposal = { kind: 'enter_swap', grant: sellGrant, pool: pool.name, tokenIn: volatile, tokenOut: savings, fee: pool.fee, amountIn: sell }
-        if (!admit(sale)) {
+        const saleOk = admit(sale)
+        if (saleOk) pendingMint.push({ pool: pool.name, grant: sellGrant })
+        if (!saleOk) {
           if (row) row.code = 'REVIEW_BACKOFF'
           continue
         }
@@ -453,14 +460,15 @@ export function allocate(obs: Observation, policy: PolicyVersion, unsafeDeposit:
         continue
       }
       const mintGrant = reuse ? (grantKeyFor(policy, 'manage-any', pool.name) as `manage-any:${string}`) : (grantKeyFor(policy, 'enter-mint', pool.name) as `enter-mint:${string}`)
-      pendingMint.push({ pool: pool.name, grant: mintGrant })
-      if (!row) continue
       const savingsIs0 = pool.token0 === savings
       const amounts = { amount0Desired: savingsIs0 ? savingsIn : volatileIn, amount1Desired: savingsIs0 ? volatileIn : savingsIn }
       const mint: Proposal = reuse
         ? { kind: 'increase_liquidity', grant: mintGrant as `manage-any:${string}`, pool: pool.name, tokenId: reuse.tokenId, ...range, ...amounts }
         : { kind: 'enter_mint', grant: mintGrant as `enter-mint:${string}`, pool: pool.name, ...range, ...amounts }
-      if (!admit(mint)) {
+      const mintOk = admit(mint)
+      if (mintOk) pendingMint.push({ pool: pool.name, grant: mintGrant })
+      if (!row) continue
+      if (!mintOk) {
         row.code = 'REVIEW_BACKOFF'
         continue
       }
@@ -572,8 +580,11 @@ export function allocate(obs: Observation, policy: PolicyVersion, unsafeDeposit:
         const ratioRoom = obs.budget?.vaultRoom
         const byRatio = ratioRoom !== undefined && ratioRoom < amount
         if (byRatio) amount = ratioRoom
-        const open = bucketVaults(obs, r.b).filter((v) => v.maxDeposit >= vaultMin && admit({ kind: 'vault_deposit', grant: grantKeyFor(policy, 'vault-supply', v.name) as `vault-supply:${string}`, bucket: r.b.id, pool: v.name, vault: v.name, assets: 0n }))
-        const v = open.find((x) => liveSession(obs, grantKeyFor(policy, 'vault-supply', x.name))) ?? open[0]
+        const fits = bucketVaults(obs, r.b).filter((v) => v.maxDeposit >= vaultMin)
+        const open = fits.filter((v) => admit({ kind: 'vault_deposit', grant: grantKeyFor(policy, 'vault-supply', v.name) as `vault-supply:${string}`, bucket: r.b.id, pool: v.name, vault: v.name, assets: 0n }))
+        const live = (x: { name: string }) => liveSession(obs, grantKeyFor(policy, 'vault-supply', x.name))
+        // otto/mamoru#569: a live vault waiting out its backoff never hands the sweep to one without a session.
+        const v = open.find(live) ?? (fits.some(live) ? undefined : open[0])
         if (v && amount > v.maxDeposit) amount = v.maxDeposit
         if (byRatio && amount < vaultMin) waiting.push({ bucket: r.b.id, code: 'DECIDE_WAIT_BUDGET', amount: spare })
         else if (v && amount >= vaultMin) {

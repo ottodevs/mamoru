@@ -128,6 +128,9 @@ describe('T-SIM: decide and the backoff registry over 7 days of reviews', () => 
             }
             if (!d.proposal) continue
             const key = d.candidateKey!
+            // I1 between real tries (review of the final round): the top candidate of the order, when it is a safety one, is
+            // simulated again within its cap plus one review period (15 + 15 min), whatever the bursts in between.
+            if (key === keys[0] && classOf(d.origin!) === 'safety' && lastTry.has(key)) expect(t - lastTry.get(key)! <= SAFETY_MAX_S + 900n + 40n).toBe(true)
             lastTry.set(key, t)
             const beh = behaviour.get(key)!
             let success: boolean

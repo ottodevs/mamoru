@@ -10,8 +10,11 @@ export const ROUTINE_MAX_S = 6n * 3_600n
 /** OBK-S2: counted failures in a row of a safety key retried at the next review, with no wait. */
 export const SAFETY_FREE_TRIES = 2
 export const SAFETY_BASE_S = 300n
-/** OBK-S2: the most a safety key waits between two tries (spec 016 I1). */
-export const SAFETY_MAX_S = 1_800n
+/**
+ * OBK-S2: the most a safety key waits before it is offered again. A try only runs inside a review, so the time between
+ * two tries is at most this plus one review period: 15 + 15 = 30 min at the live period (spec 016 I1).
+ */
+export const SAFETY_MAX_S = 900n
 /** OBK-E2: counted verdict failures that page, per class. */
 export const PAGE_AFTER: Record<BackoffClass, number> = { routine: 3, safety: 2 }
 /** OBK-E2: an episode this old pages whatever its codes (a wait that never ends). */
@@ -104,6 +107,10 @@ export function stableJson(v: unknown): string {
 export class BackoffRegistry {
   private readonly map = new Map<string, BackoffEntry>()
   private readonly noted = new Set<string>()
+  /** Ops counted as a failure: a later success of the same op (a late inclusion) still closes its episode. */
+  private readonly failedOps = new Set<string>()
+  /** The first time this registry was asked anything: a quiet day is never counted from before this process. */
+  private firstNow: bigint | null = null
   private events: BackoffEvent[] = []
 
   /** OBK-R2: seeded entries (from before a restart) keep their count, episode and paged flag, and are due now. */
@@ -122,6 +129,7 @@ export class BackoffRegistry {
 
   /** OBK-S3: the keys waiting out their backoff at `now`. */
   blocked(now: bigint): Set<string> {
+    this.firstNow ??= now
     return new Set([...this.map.values()].filter((e) => e.nextAt > now).map((e) => e.key))
   }
 
@@ -136,6 +144,7 @@ export class BackoffRegistry {
    * fingerprint changed is due now, its count kept. Returns whether anything changed.
    */
   rearm(now: bigint, fingerprint: (e: BackoffEntry) => string, heldTokenIds: ReadonlySet<string>): boolean {
+    this.firstNow ??= now
     let changed = false
     for (const [key, e] of this.map) {
       if (e.tokenId !== null && !heldTokenIds.has(e.tokenId)) {
@@ -157,9 +166,12 @@ export class BackoffRegistry {
    * Returns whether anything changed.
    */
   sweep(now: bigint): boolean {
+    this.firstNow ??= now
     let changed = false
     for (const [key, e] of this.map) {
-      const dueSince = e.nextAt > e.lastTry ? e.nextAt : e.lastTry
+      // Due since the end of its wait or its last try, and never before this process started (a seed is due at once).
+      let dueSince = e.nextAt > e.lastTry ? e.nextAt : e.lastTry
+      if (dueSince < this.firstNow) dueSince = this.firstNow
       if (now - dueSince >= QUIET_S) {
         this.close(key, 'cleared', 'quiet')
         changed = true
@@ -184,7 +196,19 @@ export class BackoffRegistry {
     return this.noted.has(opId)
   }
 
+  /**
+   * An op counted as a failure that was included after all (a late inclusion, #140): its episode closes as a success.
+   * Once per op.
+   */
+  lateSuccess(opId: string, key: string): boolean {
+    if (!this.failedOps.delete(opId)) return false
+    if (!this.map.has(key)) return false
+    this.close(key, 'recovered')
+    return true
+  }
+
   note(o: Outcome, now: bigint, fingerprint: string): boolean {
+    this.firstNow ??= now
     if (this.noted.has(o.opId)) return false
     this.noted.add(o.opId)
     if (o.success) {
@@ -193,7 +217,13 @@ export class BackoffRegistry {
       return true
     }
     const k = outcomeClassOf(o.code)
-    if (k === 'transport') return false
+    if (k === 'transport') {
+      // Neither success nor failure, but a try: the key is not quiet (OBK-E1).
+      const cur = this.map.get(o.key)
+      if (cur && now > cur.lastTry) cur.lastTry = now
+      return false
+    }
+    this.failedOps.add(o.opId)
     const cls = classOf(o.origin)
     const prev = this.map.get(o.key)
     const e: BackoffEntry = prev ?? { key: o.key, origin: o.origin, cls, pool: o.pool, tokenId: o.tokenId, grant: o.grant, count: 0, verdicts: 0, code: o.code, detail: o.detail, since: now, lastTry: now, nextAt: now, fingerprint, paged: false }

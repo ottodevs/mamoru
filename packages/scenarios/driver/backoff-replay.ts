@@ -24,7 +24,16 @@ function replayReviver(_k: string, v: unknown): unknown {
   return v
 }
 
-const EXCLUSIVE: Partial<Record<string, Origin>> = { DECIDE_RELEASE: 'release', DECIDE_RELEASE_EMPTY: 'release', DECIDE_CHAIN_EXIT: 'chain-exit' }
+/**
+ * The exclusive mode of an observation, read from the observation and the policy, not from a decision: an open release
+ * (beyond the dust a release ignores), or a chain being left. A depeg exit outranks both (the existing rule of #278,
+ * #427); a release whose missing amount is dust and nothing free is no release in effect (release/index.ts).
+ */
+function modeOf(obs: Observation, policy: PolicyVersion): Origin | null {
+  if (obs.release && obs.release.amount > 0n) return 'release'
+  if (policy.chainExit) return 'chain-exit'
+  return null
+}
 
 export type ChainReport = { origins: Origin[]; end: string; problems: string[] }
 
@@ -33,7 +42,10 @@ export function candidateChain(obs: Observation, policy: PolicyVersion, max = 40
   const blocked = new Set<string>()
   const origins: Origin[] = []
   const problems: string[] = []
-  let mode: Origin | null = null
+  const mode = modeOf(obs, policy)
+  // A release that is dust with nothing free is no release (its first decision says so: not DECIDE_RELEASE*).
+  const first = decide(obs, policy)
+  const inMode = mode === 'release' ? first.reason.startsWith('DECIDE_RELEASE') || first.origin === 'release' : mode !== null
   for (let i = 0; i < max; i++) {
     const d: Decision = decide(obs, policy, { blocked })
     if (!d.proposal) return { origins, end: d.reason, problems }
@@ -42,9 +54,7 @@ export function candidateChain(obs: Observation, policy: PolicyVersion, max = 40
       return { origins, end: 'no-key', problems }
     }
     if (blocked.has(d.candidateKey)) problems.push(`blocked key offered again: ${d.candidateKey}`)
-    const m = EXCLUSIVE[d.reason] ?? null
-    if (i === 0) mode = m
-    else if (mode && d.origin !== mode && d.origin !== 'depeg-exit') problems.push(`left ${mode} mode for ${d.origin}`)
+    if (inMode && mode && d.origin !== mode && d.origin !== 'depeg-exit') problems.push(`${mode} mode offered ${d.origin}`)
     origins.push(d.origin)
     blocked.add(d.candidateKey)
   }
@@ -87,7 +97,9 @@ if (import.meta.main) {
     }
     checked++
     accounts.add(line.account)
-    const plain = decide(line.obs, policy)
+    // The keys the live review stepped over (absent before spec 016): the same input gives the same decision.
+    const logged = (line as { blocked?: unknown }).blocked
+    const plain = decide(line.obs, policy, Array.isArray(logged) && logged.length ? { blocked: new Set(logged.filter((k): k is string => typeof k === 'string')) } : undefined)
     if (plain.premiseHash === line.decision.premiseHash) same++
     else differs++
     const c = candidateChain(line.obs, policy)

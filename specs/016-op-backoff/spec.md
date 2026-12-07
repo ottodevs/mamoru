@@ -4,7 +4,7 @@
   and 2 (exact harvest accounting) shipped in #574 and are unchanged.
 - Related: #401 (bundler rejection backoff, folded in here), #392 (provider discards never deduped), #278 (release),
   #427 (chain exit), #525 (wait codes in /ops), #277 (one page per busy slot).
-- Status: r1, 7 Dec 2026.
+- Status: r2, 7 Dec 2026. r2 answers the first merge-gate round on the implementation (section at the end).
 - Delivery: PR A = observability only (OBK-O*, OBK-E*, OBK-V*): no change to what the engine chooses. PR B = the
   backoff inside the choice (OBK-K*, OBK-C*, OBK-S*, OBK-G*, OBK-R*, OBK-P*), stacked on A.
 
@@ -108,7 +108,8 @@ position or a vault (reduce, rerange, vault_redeem) come only from these origins
 exit's own sales and bridge.
 
 - **Schedule.** A failing safety candidate is retried at the next review for its first two failures in a row. Then the
-  wait is 5, 10, 20 min, capped at 30 min (OBK-S2).
+  wait is 5, 10 min, capped at 15 min (OBK-S2): a try runs inside a review, so two tries are at most 15 min plus one
+  review period apart, 30 min at the live period.
 - **Always a fresh simulation.** It never reaches a state where it is not simulated again.
 - **Paging.** It pages at its second counted failure (OBK-E2).
 - **Never blocks anything.** While it waits out its short backoff, the choice moves to the next candidate (OBK-G).
@@ -207,7 +208,7 @@ persists the registry.
 - **OBK-S1. Routine.** Wait after the n-th counted failure in an episode:
   `min(10 min × 2^(n−1), 6 h)`. `EHG_COLLECT_DIVERGENCE` jumps to the cap at once (spec 015 HEA-R3: it halts that
   harvest).
-- **OBK-S2. Safety.** Wait after the n-th counted failure: 0 for n ≤ 2, then `min(5 min × 2^(n−3), 30 min)`.
+- **OBK-S2. Safety.** Wait after the n-th counted failure: 0 for n ≤ 2, then `min(5 min × 2^(n−3), 15 min)`.
 - **OBK-S3. Clock.** The observation's block timestamp. `blocked` = the keys whose `nextAt > now`. No jitter: a probe
   only runs inside the account's own review, whose timer already spreads the accounts.
 
@@ -323,7 +324,7 @@ persists the registry.
 | R4-1 a stuck proposal starves healthy positions | Harvest of position 7 backs off; position 8's harvest is due | The harvest list is filtered at collection (OBK-G1); position 8 is chosen in the same review | T-G1, T-SIM |
 | R4-2 a new failure streak goes unpaged | Three reverts, a gas wait, three more reverts | No streak reset: the gas wait is a counted wait inside the same episode, which paged at its second (safety) or third (routine) verdict and stays open until a success (OBK-E1) | T-E2 |
 | R7 an unchanged premise strands both harvests and the page | Quiet pool, harvest of 7 discarded, premise unchanged | No premise dedupe (OBK-G4). Harvest 7 is simulated, then waits its backoff, and harvest 8 is chosen meanwhile. Every try counts, so the third pages | T-G1, T-E1 |
-| R9-1 an exit stops after one simulation | Reduce discarded once with `EHG_SIM_REVERT`, premise unchanged | No premise dedupe; a safety key is retried at the next review for its first two failures, then at most every 30 min (OBK-S2) | T-S2, T-SIM I1 |
+| R9-1 an exit stops after one simulation | Reduce discarded once with `EHG_SIM_REVERT`, premise unchanged | No premise dedupe; a safety key is retried at the next review for its first two failures, then within 15 min plus one review period (OBK-S2) | T-S2, T-SIM I1 |
 | R9-2 a stuck routine sale blocks a release | Routine WMON sale backing off; the home Safe asks for USDC back | The release's sale has its own key (origin `release`) and class; if it fails too, the release steps to the next pool, then to a position's reduce, then to bridging what is free (OBK-K2, OBK-C1, OBK-G3) | T-G2, T-SIM I2 |
 | R9-3 a re-armed harvest is held again without a simulation | Another position's liquidity changes; the harvest's premise does not | A re-arm makes the key due and offered; it is counted again only after an op of it ran (OBK-O1, OBK-R1) | T-O1, T-R2 |
 | R9-4 a stuck allocation starves other buckets | Empty Base account; the Stable vault deposit backs off | The allocator checks each bucket's candidate in its order and steps to the next bucket (OBK-G1); WETH and cbBTC entries are offered | T-G4, T-REPLAY |
@@ -331,7 +332,7 @@ persists the registry.
 ## Invariants
 
 - **I1 (exits move).** For every safety key K that the choice would take if K were not blocked, K is simulated again
-  within `max(30 min, one review period)` of its last try. Any review held by the slot, a pause or the relayer is
+  within 15 min plus one review period (30 min at the live 15-min period) of its last try. Any review held by the slot, a pause or the relayer is
   excluded.
 - **I2 (releases move or page).** While a release is open, each review either tries one release step that is not
   blocked, or holds `REVIEW_BACKOFF` because every release step is blocked. A release step that fails twice in a row
@@ -353,7 +354,7 @@ persists the registry.
 ### Unit, registry (`packages/scenarios/driver/op-backoff.test.ts`, PR A)
 
 - **T-S1.** The routine schedule is 10, 20, 40, 80, 160, 320, 360 min. A divergence goes to 360 min at once.
-- **T-S2.** The safety schedule is 0, 0, 5, 10, 20, 30, 30 min.
+- **T-S2.** The safety schedule is 0, 0, 5, 10, 15, 15 min.
 - **T-O1.** Transport codes change nothing. A wait code counts but does not page before its age. A verdict counts.
   The same opId noted twice counts once.
 - **T-E1.** A routine key pages at the third verdict and never again in the episode. A safety key pages at the
@@ -368,7 +369,7 @@ persists the registry.
 - **T-P1 (property, seeded PRNG, 2,000 sequences of 200 events each).** Random keys of both classes, random outcomes
   (each code class), random re-arms and random gaps. Asserts:
   - I4 and I5;
-  - `nextAt − lastTry ≤ 30 min` for safety and `≤ 6 h` for routine (I6);
+  - `nextAt − lastTry ≤ 15 min` for safety and `≤ 6 h` for routine (I6);
   - a transport outcome never changes count or `nextAt`.
 
 ### Unit, choice (`packages/decide/src/backoff.test.ts`, PR B)
@@ -443,7 +444,26 @@ Operator only for both:
 
 ## Open questions for the owner
 
-1. **Schedules.** Routine 10 min doubling to 6 h; safety at once twice, then 5 min doubling to 30 min. Accept?
+1. **Schedules.** Routine 10 min doubling to 6 h; safety at once twice, then 5 min doubling to 15 min. Accept?
 2. **Safety pages.** Safety pages at the second failure in a row. Is that early enough for an exit, or too noisy?
 3. **Wait codes.** Wait codes (gas over cap, session missing, price divergence) page only by age: 24 h routine, 2 h
    safety. Accept?
+
+## r2: first merge-gate round on the implementation
+
+| # | Finding | Decision and fix | Test |
+|---|---|---|---|
+| 1 | A depeg exit can be offered during a release or chain exit; a release of dust with nothing free lets normal work run | Both are existing rules, kept: the depeg exit is itself a safety exit and outranks every mode (#278, #427); a release whose missing amount is under one op's worth, with nothing free, is no release in effect. I2 reads: a release tries a release step or a depeg exit, or holds `REVIEW_BACKOFF`. The replay checker now reads the mode from the observation, not from the first decision | T-REPLAY |
+| 2 | A blocked mint kept its pool's idle token from the idle sale; a live vault in backoff could hand the choice to a vault with no session | An entry waiting out its backoff keeps nothing for itself (`pendingMint` only for an admitted candidate). A vault with a live session that waits never hands the choice to one without a session: the bucket says `REVIEW_BACKOFF` and the next bucket is looked at (deposit and sweep) | T-G4, T-G7, T-SIM |
+| 3 | A blocked entry could veto a vault redeem through `redeemReturns`, unrecorded, so a replay decided otherwise | `redeemReturns` asks the allocation without the backoff: what freed savings are for does not depend on which entry waits now. The replay line keeps the keys a review stepped over (`blocked` = `Decision.skipped`), and deciding with exactly those gives the same decision | backoff.test "replay" |
+| 4 | A 30-min cap let two tries of an exit be 45 min apart at the 15-min period | The safety cap is 15 min; I1 is cap plus one review period. The simulation checks the time between real tries of the top safety candidate | T-S2, T-SIM |
+| 5 | A failure settling after a renewal or position change was stamped with the new state, consuming the re-arm | Each op carries the fingerprint of the observation it was decided on; its failure is stamped with that one, so a change made while it was pending re-arms the key | engine bookkeeping |
+| 6 | Discards before the simulation count; a counted unincludable op included later never resolved | A try is an op opened from a decision and run through the engine's pipeline against the current state. A discard before the simulation (a missing session, gas over cap, a moved nonce) is that pipeline's own verdict and counts; the wait codes among them page only by age. A failure whose op is included later (#140) closes the episode as recovered; a mint freed for a re-quote (#564) is not counted | op-backoff "late inclusion", engine "#564" |
+| 7 | A seeded episode could close as quiet before the new process tried it; transport-ending tries did not keep it alive | Quiet is counted from the latest of the end of the wait, the last try and the start of this process; a try ending in a transport fault is a try | op-backoff "seeded", "transport" |
+| 8 | A page could be stored as sent while the review threw before the operator read it | The operator drains pages and counts discards on the error path too (`takeDiscards`, `takeBackoffEvents`) | — |
+| 9 | A failed store of the registry was never retried | The engine marks a hand-over done only when it returned; the operator restores the old value when its save fails | — |
+| 10 | The hold reason hid a blocked depeg exit, and reported a blocked drain under its cost floor | A blocked depeg exit holds `REVIEW_BACKOFF`. The drain asks about a reduce only after its floor and with liquidity to take, so a reduce that would not be proposed is never reported as waiting | backoff.test, T-G7 |
+
+Byte identity with the code before this change, on real data: T-REPLAY decides each logged review again with what it
+stepped over. 3,705 Base and 3,013 Monad reviews give the premise hash the live operator logged, every one.
+

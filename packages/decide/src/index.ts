@@ -461,7 +461,9 @@ export function decide(obs: Observation, given: PolicyVersion, backoff?: Backoff
     const savings = policy.savingsAsset
     const vaults = held.vaults?.map((v) => (v.name !== p.vault ? v : { ...v, shares: v.shares - p.shares, assets: v.assets - p.assets, maxWithdraw: v.maxWithdraw > p.assets ? v.maxWithdraw - p.assets : 0n, maxRedeem: v.maxRedeem > p.shares ? v.maxRedeem - p.shares : 0n }))
     const after: Observation = { ...held, balances: { ...held.balances, [savings]: (held.balances[savings] ?? 0n) + p.assets }, vaults }
-    const next = allocate(after, policy, unsafeDeposit, frozen, room, (p) => !blocked || !blocked.has(candidateKey(p, 'entry'))).proposal
+    // otto/mamoru#569: asked without the backoff. What the savings are for does not depend on which entry waits now, and a
+    // blocked key read here would not be in `skipped`, so a replay could not decide the same.
+    const next = allocate(after, policy, unsafeDeposit, frozen, room).proposal
     if (!next || next.kind === 'vault_deposit') return true
     // An entry the preliminary gate would hold (no live session, an unknown pool) leaves the savings idle just the same.
     const pool = poolless(next) ? null : obs.pools.find((x) => x.name === next.pool)
@@ -476,8 +478,10 @@ export function decide(obs: Observation, given: PolicyVersion, backoff?: Backoff
 
   function holdReason(): ReasonCode {
     if (unsafeDeposit) return 'OBS_DEPOSIT_UNSAFE'
+    // otto/mamoru#569 (OBK-G3): a candidate was there and waits out its backoff: that is why nothing acts. Before the
+    // depeg code when the depeg exit itself is the one waiting.
+    if (skipped.some((k) => k.startsWith('depeg-exit|'))) return 'REVIEW_BACKOFF'
     if (depegged) return 'RISK_DEPEG_PAIRED'
-    // otto/mamoru#569 (OBK-G3): a candidate was there and waits out its backoff: that is why nothing acts.
     if (skipped.length > 0) return 'REVIEW_BACKOFF'
     if (managedOutOfRange > 0) return rangeHold ?? 'OBS_POSITION_OUT_OF_RANGE'
     // Spec 004: the app and /ops show that money waits because of a fall, not that nothing is to do.

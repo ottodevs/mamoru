@@ -18,8 +18,8 @@ describe('schedule (OBK-S1, OBK-S2)', () => {
     expect([1, 2, 3, 4, 5, 6, 7, 30].map((n) => waitAfter('routine', n) / MIN)).toEqual([10n, 20n, 40n, 80n, 160n, 320n, 360n, 360n])
     expect(waitAfter('routine', 1, true)).toBe(ROUTINE_MAX_S)
   })
-  test('T-S2 safety: at once twice, then 5, 10, 20, 30, 30 min', () => {
-    expect([1, 2, 3, 4, 5, 6, 7, 40].map((n) => waitAfter('safety', n) / MIN)).toEqual([0n, 0n, 5n, 10n, 20n, 30n, 30n, 30n])
+  test('T-S2 safety: at once twice, then 5, 10, 15, 15 min (a try runs in a review: at most 15 + one 15-min period apart)', () => {
+    expect([1, 2, 3, 4, 5, 6, 40].map((n) => waitAfter('safety', n) / MIN)).toEqual([0n, 0n, 5n, 10n, 15n, 15n, 15n])
   })
 })
 
@@ -107,6 +107,39 @@ describe('episodes and pages (OBK-E1..E3)', () => {
     expect(r.takeEvents().map((e) => e.type)).toEqual(['page'])
     r.sweep(T0 + PAGE_AGE_S.safety + 60n)
     expect(r.takeEvents()).toEqual([])
+  })
+})
+
+describe('review of the final round (spec 016 r2)', () => {
+  test('a failure counted for an op that is included later closes its episode as recovered', () => {
+    const r = new BackoffRegistry()
+    const ops = [fail(HARVEST, 'harvest', 'RECON_UNINCLUDABLE'), fail(HARVEST, 'harvest', 'RECON_UNINCLUDABLE'), fail(HARVEST, 'harvest', 'RECON_UNINCLUDABLE')]
+    for (const o of ops) r.note(o, T0, 'fp')
+    expect(r.takeEvents().map((e) => e.type)).toEqual(['page'])
+    expect(r.lateSuccess(ops[2]!.opId, HARVEST)).toBe(true)
+    expect(r.takeEvents().map((e) => e.type)).toEqual(['recovered'])
+    expect(r.lateSuccess(ops[2]!.opId, HARVEST)).toBe(false)
+  })
+
+  test('a seeded episode is never closed as quiet before the new process has had a day to try it', () => {
+    const r = new BackoffRegistry()
+    for (let i = 0; i < 3; i++) r.note(fail(HARVEST, 'harvest', 'EHG_SIM_REVERT'), T0, 'fp')
+    const seeded = new BackoffRegistry(r.entries(), 0n)
+    const boot = T0 + 25n * 3_600n
+    seeded.sweep(boot)
+    expect(seeded.get(HARVEST)).toBeDefined()
+    seeded.sweep(boot + QUIET_S)
+    expect(seeded.get(HARVEST)).toBeUndefined()
+  })
+
+  test('tries that end in a transport fault keep the episode from going quiet', () => {
+    const r = new BackoffRegistry()
+    r.note(fail(REDUCE, 'drain', 'EHG_SIM_REVERT'), T0, 'fp')
+    for (let h = 1n; h <= 30n; h++) {
+      r.note(fail(REDUCE, 'drain', 'OBS_RPC_UNAVAILABLE'), T0 + h * 3_600n, 'fp')
+      r.sweep(T0 + h * 3_600n)
+    }
+    expect(r.get(REDUCE)).toMatchObject({ count: 1 })
   })
 })
 
@@ -205,8 +238,9 @@ describe('T-P1 property: random sequences of outcomes, re-arms and gaps', () => 
           const changed = r.note(fail(key, origin, code, key.includes('#') ? key.split('#')[1]! : null), now, 'fp')
           const after = r.get(key)
           if (outcomeClassOf(code) === 'transport') {
+            // A transport fault is a try (lastTry moves) and nothing else.
             expect(changed).toBe(false)
-            expect(after).toEqual(before)
+            expect(after === undefined ? undefined : { ...after, lastTry: before!.lastTry }).toEqual(before)
           } else {
             const m = model.get(key) ?? { pages: 0, verdicts: 0, counted: 0, since: now }
             m.counted++

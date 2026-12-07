@@ -1535,8 +1535,8 @@ export class Operator {
    * health tracker (/metrics) and its events to the alert path: a page once per failure episode of a candidate key, and
    * a resolve when a paged episode closes. The detail is redacted to one line.
    */
-  private noteBackoff(acc: AccountState, engine: Engine, op: OpRecord | null): void {
-    if (op?.state === 'discarded') this.engineHealth.discarded(acc.accountKey)
+  private noteBackoff(acc: AccountState, engine: Engine): void {
+    for (let n = engine.takeDiscards(); n > 0; n--) this.engineHealth.discarded(acc.accountKey)
     const iso = (t: bigint) => new Date(Number(t) * 1000).toISOString()
     this.engineHealth.backoff(acc.accountKey, engine.backoffEntries().map((e) => ({ key: e.key, cls: e.cls, count: e.count, code: e.code, since: iso(e.since), nextAt: iso(e.nextAt), paged: e.paged, detail: redactedLine(e.detail) })))
     const tag = `engine ${acc.accountKey.slice(0, 8)}@${this.cfg.chainId}`
@@ -10620,8 +10620,15 @@ export class Operator {
         onBackoff: (entries) => {
           const stored = storedBackoffOf(entries)
           if (JSON.stringify(stored) === JSON.stringify(acc.backoff ?? [])) return
+          const before = acc.backoff
           acc.backoff = stored.length ? stored : undefined
-          this.store.save()
+          try {
+            this.store.save()
+          } catch (e) {
+            // Not saved: put the old value back, so the next hand-over sees a difference and writes it again.
+            acc.backoff = before
+            throw e
+          }
         },
         // Live wait rule: the out-of-range clock survives a restart (the engine drops it after a long gap).
         onOutOfRange: (since, seenAt) => {
@@ -10846,7 +10853,7 @@ export class Operator {
             })
             // otto/mamoru#569 (spec 016 OBK-E2/E3, OBK-V2): discards counted; the engine's backoff registry for /metrics;
             // one page per failure episode of a candidate key, and one line when a paged episode closes.
-            safeMetrics(() => this.noteBackoff(acc, engine, o))
+            safeMetrics(() => this.noteBackoff(acc, engine))
             // otto/mamoru#278: Growth above its target and band on the remote Safe: ask it for the excess.
             safeMetrics(() => this.noteReturnBlocked(acc, d.returnDue))
             // otto/mamoru#523: asking the remote for money and refilling a reserve both send: never from a shadow.
@@ -10874,6 +10881,8 @@ export class Operator {
           // `e` goes to the classifier as it is: reading or coercing an odd thrown value here could itself throw.
           // otto/mamoru#358: with the JSON-RPC methods of a request that failed (a Monad harvest timed out on an unknown read).
           logErr(`[engine ${acc.accountKey}] review error:`, thrownSummary(e))
+          // otto/mamoru#569 (spec 016 OBK-E2): a review that threw after its op ended still pages and counts it.
+          safeMetrics(() => this.noteBackoff(acc, runner.engine))
           safeMetrics(() => this.engineHealth.record(acc.accountKey, false, 'REVIEW_ERROR', classifyEngineError('REVIEW_ERROR', e)))
           // otto/mamoru#454: a provider's transient error gets one quick follow-up (FOLLOW_UP_MS) instead of a whole review
           // period (5 min on Monad, past the redeploy's 4 min watch). Once per streak: a provider that keeps failing goes

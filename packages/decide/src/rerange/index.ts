@@ -293,22 +293,26 @@ export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: R
     if (!b.pool || (leaving ? b.value === 0n : b.value * 10_000n <= b.target * 10_000n + total * drift)) continue
     const pool = obs.pools.find((x) => x.name === b.pool)
     const inPool = obs.positions.filter((x) => x.pool === b.pool && x.liquidity > 0n && isManaged(x, policy, policyPools))
-    // A bucket being left takes its largest position out first: dust in front of it would otherwise be all this ever
-    // looked at, and the bucket would never empty (two positions in a pool are not merged once its weight is 0).
-    // otto/mamoru#569: the largest (or first) position whose reduce does not wait out its backoff.
-    const free = pool ? inPool.filter((x) => admit({ kind: 'reduce', grant: anyKey(policy, 'manage-any', pool.name), pool: pool.name, tokenId: x.tokenId, liquidity: 0n })) : []
-    const p = leaving && pool ? free.reduce<PositionObs | undefined>((best, x) => (!best || positionValue(x, pool, policy.savingsAsset) > positionValue(best, pool, policy.savingsAsset) ? x : best), undefined) : free[0]
-    if (!pool || !p) continue
+    if (!pool || inPool.length === 0) continue
     const excess = b.value - b.target
     if (excess * 10_000n <= opCostInSavings(obs, policy.savingsAsset) * BigInt(policy.harvest.costFactorBps)) {
       // Dust left in a pool being left is not worth its op, and must not hold the other buckets back (review of #153).
       if (leaving) continue
       return { code: 'DECIDE_HARVEST_BELOW_COST', proposal: null }
     }
-    const pv = positionValue(p, pool, policy.savingsAsset)
-    const liquidity = pv === 0n ? 0n : (p.liquidity * (excess < pv ? excess : pv)) / pv
-    if (liquidity === 0n) continue
-    return { code: 'STRATEGY_PREFERENCE_DEVIATION', proposal: { kind: 'reduce', grant: anyKey(policy, 'manage-any', pool.name), pool: pool.name, tokenId: p.tokenId, liquidity } }
+    // A bucket being left takes its largest position out first: dust in front of it would otherwise be all this ever
+    // looked at, and the bucket would never empty (two positions in a pool are not merged once its weight is 0). The
+    // sort is stable, so the first of equal positions goes first, as before.
+    const order = leaving ? [...inPool].sort((x, y) => { const vx = positionValue(x, pool, policy.savingsAsset); const vy = positionValue(y, pool, policy.savingsAsset); return vx === vy ? 0 : vy > vx ? 1 : -1 }) : inPool
+    // otto/mamoru#569 (spec 016 OBK-G1): a reduce waiting out its backoff gives way to the next position, then the next
+    // bucket. Only a reduce that would be proposed is asked about (never one below the floor or of no liquidity).
+    for (const p of order) {
+      const pv = positionValue(p, pool, policy.savingsAsset)
+      const liquidity = pv === 0n ? 0n : (p.liquidity * (excess < pv ? excess : pv)) / pv
+      if (liquidity === 0n) break
+      const cut: ReduceProposal = { kind: 'reduce', grant: anyKey(policy, 'manage-any', pool.name), pool: pool.name, tokenId: p.tokenId, liquidity }
+      if (admit(cut)) return { code: 'STRATEGY_PREFERENCE_DEVIATION', proposal: cut }
+    }
   }
   return { code: vaultCode, proposal: null }
 }

@@ -898,6 +898,7 @@ export class Engine {
    */
   private readonly backoffReg: BackoffRegistry
   private backoffSaved = ''
+  private discardsNoted = 0
   /** Block timestamp of the last confirmed re-range, for the policy cooldown. */
   lastRerangeAt: bigint | null = null
   /** otto/mamoru#218: confirmed re-ranges (seeded, then appended on inclusion); handed to `decide` only when not empty. */
@@ -1264,6 +1265,9 @@ export class Engine {
     const record = this.journal.recordDecision(decision, held)
     if (!decision.proposal || held || this.cfg.decideOnly) return { kind: 'decided', observation: obs, record, op: null }
     const op = this.journal.propose(record, decision.proposal.grant)
+    // otto/mamoru#569 (spec 016 OBK-R1): the state this try runs on. A failure that settles later is stamped with it, so a
+    // change made while the op was pending (a renewal, a position, a retune) still re-arms the key.
+    if (op.backoffKey && op.backoffOrigin) op.backoffFingerprint = this.backoffFingerprint(obs, { pool: keyPool(decision.proposal), grant: decision.proposal.grant, origin: op.backoffOrigin })
     const p = decision.proposal
     this.capFreeing = p.kind === 'rerange' || p.kind === 'reduce' || p.kind === 'harvest' || (p.kind === 'enter_swap' && p.tokenIn !== this.cfg.policy.savingsAsset)
     this.capSpending = !this.capFreeing
@@ -1284,6 +1288,13 @@ export class Engine {
     return this.backoffReg.entries()
   }
 
+  /** otto/mamoru#569 (spec 016 OBK-V2): discarded ops told to the registry since the last call (any review, thrown or not). */
+  takeDiscards(): number {
+    const n = this.discardsNoted
+    this.discardsNoted = 0
+    return n
+  }
+
   /** otto/mamoru#569 (spec 016 OBK-E2/E3): pages and resolves since the last call, for the operator's alert path. */
   takeBackoffEvents(): BackoffEvent[] {
     return this.backoffReg.takeEvents()
@@ -1295,9 +1306,10 @@ export class Engine {
     const entries = this.backoffReg.entries()
     const sig = JSON.stringify(entries, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v))
     if (sig === this.backoffSaved) return
-    this.backoffSaved = sig
     try {
       this.hooks.onBackoff(entries)
+      // Only once it was handed over: a failed store is tried again at the next review.
+      this.backoffSaved = sig
     } catch (e) {
       console.error(`[engine] ${this.cfg.account}: backoff not handed over: ${thrownSummary(e)}`)
     }
@@ -1316,7 +1328,11 @@ export class Engine {
     try {
       const now = obs.block.timestamp
       for (const o of this.journal.ops) {
-        if (!o.backoffKey || !o.backoffOrigin || (o.state !== 'discarded' && o.state !== 'failed' && o.state !== 'confirmed') || this.backoffReg.seen(o.opId)) continue
+        if (!o.backoffKey || !o.backoffOrigin) continue
+        // #140: an op settled unincludable whose bytes were included later: a success after all (once per op).
+        if (o.lateIncluded && o.included?.success !== false) this.backoffReg.lateSuccess(o.opId, o.backoffKey)
+        if ((o.state !== 'discarded' && o.state !== 'failed' && o.state !== 'confirmed') || this.backoffReg.seen(o.opId)) continue
+        if (o.state === 'discarded') this.discardsNoted++
         // otto/mamoru#564: a mint freed for a re-quote is not a failure of its candidate: the re-quote is the next try.
         // `requotePending` is set (true, then false once the pin settles) only on such an op.
         if (o.requotePending !== undefined && o.stateCode === 'RECON_UNINCLUDABLE') continue
@@ -1325,7 +1341,7 @@ export class Engine {
         const tokenId = 'tokenId' in p && typeof p.tokenId === 'bigint' ? p.tokenId.toString() : null
         const base = { opId: o.opId, key: o.backoffKey, origin: o.backoffOrigin, pool, tokenId, grant: o.grantName }
         const detail = this.journal.transitions.filter((t) => t.opId === o.opId).at(-1)?.detail ?? ''
-        this.backoffReg.note(o.state === 'confirmed' ? { ...base, success: true } : { ...base, success: false, code: o.stateCode, detail }, now, this.backoffFingerprint(obs, { pool, grant: o.grantName, origin: o.backoffOrigin }))
+        this.backoffReg.note(o.state === 'confirmed' ? { ...base, success: true } : { ...base, success: false, code: o.stateCode, detail }, now, o.backoffFingerprint ?? this.backoffFingerprint(obs, { pool, grant: o.grantName, origin: o.backoffOrigin }))
       }
       this.backoffReg.sweep(now)
     } catch (e) {
