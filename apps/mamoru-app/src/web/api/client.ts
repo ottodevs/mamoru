@@ -19,7 +19,11 @@ import type {
   FundingView,
   OpView,
   OtherChainsView,
+  OwnerPending,
   OwnerRequest,
+  SecondMethodChallenge,
+  SecondMethodKind,
+  SecondMethodRequest,
   OwnerSignature,
   OwnerTxToSign,
   OwnerResponse,
@@ -89,7 +93,13 @@ export type ApiClient = {
   registrationChallenge(): Promise<SignInChallenge>
   /** otto/mamoru#462: the challenge the new passkey signs after create(); createOwner sends that assertion as `possession`. */
   possessionChallenge(): Promise<SignInChallenge>
-  createOwner(body: OwnerRequest): Promise<OwnerResponse>
+  /** otto/mamoru#495: with `secondMethod: true` the answer is OwnerPending (202): no account and no address until the second way in. */
+  createOwner(body: OwnerRequest): Promise<OwnerResponse | OwnerPending>
+  /** otto/mamoru#495: the session's passkey waiting for its second way in, or null. */
+  secondMethodPending(): Promise<OwnerPending | null>
+  secondMethodChallenge(body: { address: string; kind: SecondMethodKind }): Promise<SecondMethodChallenge>
+  /** Creates the account (201) with its second way in, bound by the registered passkey, the terms accepted. */
+  secondMethod(body: SecondMethodRequest): Promise<OwnerResponse>
   /** Returning owner: a one-time challenge, then the passkey assertion over it. signIn sets the session cookie. */
   signInChallenge(): Promise<SignInChallenge>
   signIn(body: SignInRequest): Promise<SessionView>
@@ -221,7 +231,17 @@ export const httpClient: ApiClient = {
   apy: () => request<ApyView>('/api/apy'),
   registrationChallenge: () => post<SignInChallenge>('/api/onboarding/challenge'),
   possessionChallenge: () => post<SignInChallenge>('/api/onboarding/possession-challenge'),
-  createOwner: (body) => request<OwnerResponse>('/api/onboarding/owner', { method: 'POST', body: JSON.stringify(body) }),
+  createOwner: (body) => request<OwnerResponse | OwnerPending>('/api/onboarding/owner', { method: 'POST', body: JSON.stringify(body) }),
+  secondMethodPending: async () => {
+    try {
+      return await request<OwnerPending>('/api/onboarding/second-method')
+    } catch (e) {
+      if (e instanceof ApiRequestError && (e.status === 401 || e.status === 404 || e.status === 410)) return null
+      throw e
+    }
+  },
+  secondMethodChallenge: (body) => post<SecondMethodChallenge>('/api/onboarding/second-method/challenge', body),
+  secondMethod: (body) => post<OwnerResponse>('/api/onboarding/second-method', body),
   signInChallenge: () => post<SignInChallenge>('/api/auth/challenge'),
   signIn: (body) => post<SessionView>('/api/auth/signin', body),
   supportChallenge: (link) => post<SupportSignInChallenge>('/api/auth/support/challenge', { link }),

@@ -14,6 +14,7 @@ import { createPublicClient, createWalletClient, getAddress, http, parseEventLog
 import { privateKeyToAccount } from 'viem/accounts'
 import { base } from 'viem/chains'
 import type { Address, OwnerResponse, SecondMethodChallenge } from '@mamoru/domain'
+import { TERMS_VERSION } from '@mamoru/domain'
 import { address, baseRegistry, safeAbi, safeProxyFactoryAbi } from '@mamoru/registry'
 import { browserOwnerSignature, deployCall, liveAccountFromContext, verifyOwnerSignature } from '@mamoru/account/live'
 import { execTransactionData, signSafeTx, type SafeTx } from '@mamoru/account/safe'
@@ -88,7 +89,7 @@ describe.skipIf(!RUN)('a new account created with two owners on a Base fork (#49
       expect(first.status).toBe(202)
       const cookie = sessionCookie(first)
       const ch = (await (await h.post('/api/onboarding/second-method/challenge', { address: backupKey.address, kind: 'wallet' }, { cookie })).json()) as SecondMethodChallenge
-      const created = await h.post('/api/onboarding/second-method', { token: ch.token, proof: { kind: 'wallet', address: backupKey.address, message: ch.message, signature: await backupKey.signMessage({ message: ch.message }) } }, { cookie })
+      const created = await h.post('/api/onboarding/second-method', { acceptedTerms: TERMS_VERSION, token: ch.token, proof: { kind: 'wallet', address: backupKey.address, message: ch.message, signature: await backupKey.signMessage({ message: ch.message }) } }, { cookie })
       expect(created.status).toBe(201)
       const owner = (await created.json()) as OwnerResponse
       const safe = getAddress(owner.address)

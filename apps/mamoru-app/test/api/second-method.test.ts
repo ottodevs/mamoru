@@ -2,11 +2,12 @@
 // registered passkey signs that choice (#498 audit). A wallet makes owners [passkey signer, wallet]; a recovery file
 // (otto/mamoru#512) is the guardian of the 7-day recovery module set in the Safe's setup, owners [passkey signer].
 // No address is answered before the second method is proven. The /ops flag second_method_required (D1, scoped by env)
-// cannot refuse a signup client that does not offer the second step (the signup screen today).
+// refuses a signup that skips the second step (owner's rule, 7 Dec); the terms and risks are accepted in the same step.
 import { describe, expect, test } from 'bun:test'
 import { getAddress, hexToBigInt } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { OwnerPending, OwnerResponse, SecondMethodChallenge, SessionView, SignInChallenge } from '@mamoru/domain'
+import { TERMS_VERSION } from '@mamoru/domain'
 import { address, baseRegistry } from '@mamoru/registry'
 import { accountSetup, counterfactualAddress, type RecoveryKit } from '@mamoru/account/recovery'
 import { liveAccountFromContext } from '@mamoru/account/live'
@@ -54,22 +55,49 @@ async function prove(h: H, cookie: string, signer = BACKUP, kind = 'recovery-fil
   const ch = (await (await challenge(h, cookie, signer.address, kind)).json()) as SecondMethodChallenge
   const signature = await signer.signMessage({ message: ch.message })
   const { token: _t, ...passkey } = await bind(ch)
-  return { ch, res: await h.post('/api/onboarding/second-method', { token: ch.token, proof: { kind, address: signer.address, message: ch.message, signature }, passkey }, { cookie }) }
+  return { ch, res: await h.post('/api/onboarding/second-method', { acceptedTerms: TERMS_VERSION, token: ch.token, proof: { kind, address: signer.address, message: ch.message, signature }, passkey }, { cookie }) }
 }
 
 describe('second method before the account exists (#495)', () => {
-  // #498 audit P1: the signup screen never sends secondMethod; the flag on must not refuse it.
+  // #498 audit P1-2, owner's rule of 7 Dec: with the flag on, a signup that skips the second way in is refused, nothing written.
   for (const scope of ['*', 'prod']) {
-    test(`flag on (${scope}): the signup screen as it is (no second step) still creates its account`, async () => {
+    test(`flag on (${scope}): a signup without the second step is refused before anything is written`, async () => {
       const h = harness()
       flag(h, true, scope)
       const res = await register(h, PASSKEY_A)
-      expect(res.status).toBe(201)
-      expect(((await res.json()) as OwnerResponse).owners).toEqual([SIGNER])
-      expect(count(h, 'accounts')).toBe(1)
+      expect(res.status).toBe(400)
+      expect(await code(res)).toBe('ONB_SECOND_METHOD_REQUIRED')
+      expect(count(h, 'accounts')).toBe(0)
       expect(count(h, 'onboarding_pending')).toBe(0)
+      expect(count(h, 'users')).toBe(0)
     })
   }
+
+  test('the terms and risks are accepted in the same step: without the current version no account; with it, recorded', async () => {
+    const h = on()
+    const cookie = sessionCookie(await pending(h))
+    const ch = (await (await challenge(h, cookie)).json()) as SecondMethodChallenge
+    const signature = await BACKUP.signMessage({ message: ch.message })
+    const { token: _t, ...passkey } = await bind(ch)
+    const body = { token: ch.token, proof: { kind: 'wallet', address: BACKUP.address, message: ch.message, signature }, passkey }
+    for (const acceptedTerms of [undefined, '2020-01-01']) {
+      const res = await h.post('/api/onboarding/second-method', { ...body, ...(acceptedTerms ? { acceptedTerms } : {}) }, { cookie })
+      expect(res.status).toBe(400)
+      expect(await code(res)).toBe('ONB_TERMS_REQUIRED')
+    }
+    expect(count(h, 'accounts')).toBe(0)
+    const res = await h.post('/api/onboarding/second-method', { ...body, acceptedTerms: TERMS_VERSION }, { cookie })
+    expect(res.status).toBe(201)
+    const made = (await res.json()) as OwnerResponse
+    expect(h.db.raw.query('SELECT account_key, terms_version FROM terms_acceptances').all()).toEqual([{ account_key: made.accountKey, terms_version: TERMS_VERSION }])
+  })
+
+  test('the pending answer names the registered passkey, so a reloaded tab can bind the second method with it', async () => {
+    const h = on()
+    const res = await pending(h)
+    expect(res.status).toBe(202)
+    expect(((await res.json()) as OwnerPending).credentialId).toBe(PASSKEY_A.credentialId)
+  })
 
   for (const flagOn of [true, false]) {
     test(`flag ${flagOn ? 'on' : 'off'}: passkey, then a recovery file; the address exists only once it is proven; owners [passkey], the file is the guardian`, async () => {
@@ -110,7 +138,7 @@ describe('second method before the account exists (#495)', () => {
       const first = await pending(h)
       expect(first.status).toBe(202)
       const body = (await first.json()) as OwnerPending & { address?: string }
-      expect(body).toEqual({ pending: true, expiresAt: '2026-09-27T18:00:00.000Z' })
+      expect(body).toEqual({ pending: true, expiresAt: '2026-09-27T18:00:00.000Z', credentialId: PASSKEY_A.credentialId })
       const cookie = sessionCookie(first)
       expect(count(h, 'accounts')).toBe(0)
       // The session exists but names no account and no address.
@@ -199,7 +227,7 @@ describe('second method before the account exists (#495)', () => {
     const cookie = sessionCookie(await pending(h))
     // Whoever holds the cookie asks for their own address and signs with it, but has no passkey assertion over it.
     const send = async (ch: SecondMethodChallenge, passkey?: unknown) =>
-      h.post('/api/onboarding/second-method', { token: ch.token, proof: { kind: 'wallet', address: OTHER.address, message: ch.message, signature: await OTHER.signMessage({ message: ch.message }) }, ...(passkey ? { passkey } : {}) }, { cookie })
+      h.post('/api/onboarding/second-method', { acceptedTerms: TERMS_VERSION, token: ch.token, proof: { kind: 'wallet', address: OTHER.address, message: ch.message, signature: await OTHER.signMessage({ message: ch.message }) }, ...(passkey ? { passkey } : {}) }, { cookie })
     const ch1 = (await (await challenge(h, cookie, OTHER.address)).json()) as SecondMethodChallenge
     expect(await code(await send(ch1))).toBe('ONB_SECOND_METHOD_REFUSED')
     // Another passkey's assertion over the right binding.
@@ -224,15 +252,15 @@ describe('second method before the account exists (#495)', () => {
 
     // Signed by another key than the one named.
     const ch = (await (await challenge(h, cookie)).json()) as SecondMethodChallenge
-    const forged = await h.post('/api/onboarding/second-method', { token: ch.token, proof: { kind: 'wallet', address: BACKUP.address, message: ch.message, signature: await OTHER.signMessage({ message: ch.message }) } }, { cookie })
+    const forged = await h.post('/api/onboarding/second-method', { acceptedTerms: TERMS_VERSION, token: ch.token, proof: { kind: 'wallet', address: BACKUP.address, message: ch.message, signature: await OTHER.signMessage({ message: ch.message }) } }, { cookie })
     expect(forged.status).toBe(400)
     expect(await code(forged)).toBe('ONB_SECOND_METHOD_REFUSED')
     // That token is spent, even with the right signature now.
-    const replay = await h.post('/api/onboarding/second-method', { token: ch.token, proof: { kind: 'wallet', address: BACKUP.address, message: ch.message, signature: await BACKUP.signMessage({ message: ch.message }) } }, { cookie })
+    const replay = await h.post('/api/onboarding/second-method', { acceptedTerms: TERMS_VERSION, token: ch.token, proof: { kind: 'wallet', address: BACKUP.address, message: ch.message, signature: await BACKUP.signMessage({ message: ch.message }) } }, { cookie })
     expect(replay.status).toBe(400)
     // A text for another Safe (another backup named in it) does not pass for this backup.
     const chOther = (await (await challenge(h, cookie, OTHER.address)).json()) as SecondMethodChallenge
-    const swapped = await h.post('/api/onboarding/second-method', { token: chOther.token, proof: { kind: 'wallet', address: BACKUP.address, message: chOther.message, signature: await BACKUP.signMessage({ message: chOther.message }) } }, { cookie })
+    const swapped = await h.post('/api/onboarding/second-method', { acceptedTerms: TERMS_VERSION, token: chOther.token, proof: { kind: 'wallet', address: BACKUP.address, message: chOther.message, signature: await BACKUP.signMessage({ message: chOther.message }) } }, { cookie })
     expect(swapped.status).toBe(400)
     expect(count(h, 'accounts')).toBe(0)
 
@@ -272,7 +300,7 @@ describe('second method before the account exists (#495)', () => {
     expect(count(h, 'accounts')).toBe(0)
   })
 
-  test('scoped by env: beta on does not refuse the signup screen there either; prod onboards as before', async () => {
+  test('scoped by env: beta on refuses a signup without the second step there; prod onboards as before', async () => {
     const h = harness()
     flag(h, true, 'beta')
     const BETA = 'https://beta.mamoru.lol'
@@ -283,7 +311,9 @@ describe('second method before the account exists (#495)', () => {
       const possession = await possessionProof(PASSKEY_A, (await (await postBeta('/api/onboarding/possession-challenge', {})).json()) as SignInChallenge, site)
       return postBeta('/api/onboarding/owner', { passkey: PASSKEY_A, proof, possession })
     }
-    expect((await registerOnBeta()).status).toBe(201)
+    const beta = await registerOnBeta()
+    expect(beta.status).toBe(400)
+    expect(await code(beta)).toBe('ONB_SECOND_METHOD_REQUIRED')
     const prod = await register(h, PASSKEY_B)
     expect(prod.status).toBe(201)
     expect(((await prod.json()) as OwnerResponse).owners).toEqual([SIGNER])

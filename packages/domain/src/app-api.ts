@@ -16,6 +16,8 @@ export type AppConfig = {
   visitorExample?: true
   /** otto/mamoru#490: the /ops flag recovery_kit_copy covers this host's environment: the screens before an account use the new recovery kit texts. Absent = off. */
   recoveryKitCopy?: true
+  /** otto/mamoru#495: the /ops flag second_method_required covers this host's environment: a new account proves a second way in before its address exists. Absent = off. */
+  secondMethodRequired?: true
 }
 
 // GET /api/session -> 200 SessionView | 401
@@ -112,7 +114,8 @@ export type PossessionProof = { token: string; authenticatorData: string; client
 // secondMethod (otto/mamoru#495): the client will prove a second method before the account exists. The answer is then
 // 202 OwnerPending (no address); with the /ops flag second_method_required on for this env, a request without it is 400 ONB_SECOND_METHOD_REQUIRED.
 export type OwnerRequest = { passkey: PasskeyOwner; proof: RegistrationProof; possession: PossessionProof; backupOwner?: Hex0x; transports?: string[]; secondMethod?: true }
-export type OwnerPending = { pending: true; expiresAt: string }
+// credentialId: the registered passkey, so a reloaded tab can ask it to bind the second method (it is the session's own; never a secret).
+export type OwnerPending = { pending: true; expiresAt: string; credentialId: string }
 
 // otto/mamoru#495: the second method of a new account, after a 202 OwnerPending (session required).
 // GET  /api/onboarding/second-method -> OwnerPending | 404
@@ -123,7 +126,7 @@ export type OwnerPending = { pending: true; expiresAt: string }
 //   that second method to itself: it commits to the account, the kind, the address and the nonce, so a session cookie
 //   alone can never choose the second method.
 // POST /api/onboarding/second-method  body: SecondMethodRequest -> 201 OwnerResponse
-//   | 400 ONB_SECOND_METHOD_REFUSED | 404 | 410 ONB_SECOND_METHOD_EXPIRED
+//   | 400 ONB_SECOND_METHOD_REFUSED | 400 ONB_TERMS_REQUIRED | 404 | 410 ONB_SECOND_METHOD_EXPIRED
 export type SecondMethodKind = 'recovery-file' | 'wallet'
 export type SecondMethodChallenge = { token: string; account: Hex0x; nonce: string; issuedAt: string; expiresAt: string; message: string; passkeyChallenge: string }
 export type SecondMethodRequest = {
@@ -131,7 +134,14 @@ export type SecondMethodRequest = {
   proof: { kind: SecondMethodKind; address: Hex0x; message: string; signature: Hex0x }
   /** The registered passkey's assertion over `passkeyChallenge` (base64url fields, as navigator.credentials.get returns them). */
   passkey: { authenticatorData: string; clientDataJSON: string; signature: string }
+  /** otto/mamoru#495: the version of the landing's terms and risks the owner accepted in the same step (TERMS_VERSION). Recorded with the account. */
+  acceptedTerms: string
 }
+
+/** otto/mamoru#495: the landing's terms and risks a new account accepts, and the version shown ("Last updated" on both pages). */
+export const TERMS_VERSION = '2026-11-02'
+export const TERMS_URL = 'https://mamoru.lol/terms/'
+export const RISKS_URL = 'https://mamoru.lol/risks/'
 export type OwnerResponse = {
   accountKey: string
   chainId: number

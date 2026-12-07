@@ -90,12 +90,11 @@ onboarding.post('/owner', async (c) => {
   // pass that check against itself).
   const env = envOfHostname(url.hostname)
   if (!env) return notRegistered(c, 'unrecognized host')
-  // otto/mamoru#495: the /ops flag second_method_required asks new accounts for a second method. The signup screen does
-  // not offer one yet (it never sends secondMethod), so refusing here would refuse every signup (#498 audit, P1): until
-  // that screen ships, a client that does not ask for the second-method path is answered as before, and the flag is
-  // only logged. The screen's change turns this back into a refusal, with its test.
+  // otto/mamoru#495: with the /ops flag second_method_required on for this environment, no account exists without a second
+  // way in (owner's rule, 7 Dec): the signup screen asks for it (config.secondMethodRequired) and sends secondMethod; a
+  // client that does not is refused before anything is written (#498 audit P1-2, closed with the screen).
   if (!wantsSecond && (await secondMethodRequired(db, env))) {
-    console.log('second_method_required is on but this signup client offers no second method: created as before')
+    return apiError(c, 400, 'This account needs a second way in. Reload the page and start again.', 'ONB_SECOND_METHOD_REQUIRED')
   }
 
   // Anonymous from here: bounded per client IP, and nothing is written before the registration data checks out.

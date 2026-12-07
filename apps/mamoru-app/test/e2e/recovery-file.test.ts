@@ -200,11 +200,11 @@ describe('recovery file: create, then prove possession', () => {
     expect(await verifyPossessionProof({ ...proof, signature: '0x00' })).toBe(false)
   })
   test('wrong password, another file, or a short password does not count', async () => {
-    const a = await createRecoveryFile('first password ok', FAST)
-    const b = await createRecoveryFile('second password ok', FAST)
+    const a = await createRecoveryFile('first river candle ok', FAST)
+    const b = await createRecoveryFile('second river candle ok', FAST)
     const msg = recoveryChallenge(a.address, 'n', 't')
-    expect(await code(proveRecoveryFile(a.keystore, 'first password OK', a.address, msg))).toBe('wrong-password')
-    expect(await code(proveRecoveryFile(b.keystore, 'second password ok', a.address, msg))).toBe('address-mismatch')
+    expect(await code(proveRecoveryFile(a.keystore, 'first river candle OK', a.address, msg))).toBe('wrong-password')
+    expect(await code(proveRecoveryFile(b.keystore, 'second river candle ok', a.address, msg))).toBe('address-mismatch')
     expect(await code(createRecoveryFile('x'.repeat(MIN_PASSWORD_LENGTH - 1), FAST))).toBe('weak-password')
   })
   test('the key is wiped after use, also when use throws', async () => {

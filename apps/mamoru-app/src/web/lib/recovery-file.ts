@@ -52,6 +52,42 @@ export interface Pbkdf2Params {
 export const NEW_FILE_SCRYPT = { n: 2 ** 17, r: 8, p: 1 } as const
 export const MIN_PASSWORD_LENGTH = 12
 
+/** otto/mamoru#498 (audit P2): the estimated strength a new recovery file's password needs, in bits. */
+export const MIN_PASSWORD_BITS = 60
+
+export type PasswordStrength = { bits: number; level: 0 | 1 | 2 | 3; label: 'Too short' | 'Weak' | 'Fair' | 'Strong'; ok: boolean }
+
+const SEQUENCES = ['abcdefghijklmnopqrstuvwxyz', '0123456789', 'qwertyuiopasdfghjklzxcvbnm']
+const COMMON = ['password', 'passw0rd', 'mamoru', 'qwerty', 'letmein', 'welcome', 'iloveyou', 'admin', 'monkey', 'dragon', 'bitcoin', 'ethereum', 'wallet', 'secret', 'recovery']
+
+/**
+ * A conservative estimate of a password's strength, for a file that is kept in mail or a cloud drive and can be attacked
+ * offline: length times the bits of the character classes used, after removing what an attacker tries first (repeats,
+ * runs like "abcd" or "1234", common words). Not a guarantee; it refuses the obvious, and the file's scrypt cost does the rest.
+ */
+export function passwordStrength(password: string): PasswordStrength {
+  const pw = password.normalize('NFKC')
+  if (pw.length < MIN_PASSWORD_LENGTH) return { bits: 0, level: 0, label: 'Too short', ok: false }
+  let pool = 0
+  if (/[a-z]/.test(pw)) pool += 26
+  if (/[A-Z]/.test(pw)) pool += 26
+  if (/[0-9]/.test(pw)) pool += 10
+  if (/[^a-zA-Z0-9]/.test(pw)) pool += 33
+  const lower = pw.toLowerCase()
+  let effective = 0
+  for (let i = 0; i < lower.length; i++) {
+    const c = lower[i]!
+    const prev = lower[i - 1]
+    // A repeat, or the next character of a known run (forwards or backwards), adds almost nothing.
+    const run = prev !== undefined && SEQUENCES.some((q) => { const a = q.indexOf(prev); const b = q.indexOf(c); return a >= 0 && b >= 0 && Math.abs(a - b) === 1 })
+    effective += c === prev || run ? 0.25 : 1
+  }
+  for (const w of COMMON) if (lower.includes(w)) effective -= w.length - 1
+  const bits = Math.max(0, Math.round(Math.max(effective, 0) * Math.log2(Math.max(pool, 1))))
+  const ok = bits >= MIN_PASSWORD_BITS
+  return { bits, level: ok ? 3 : bits >= 45 ? 2 : 1, label: ok ? 'Strong' : bits >= 45 ? 'Fair' : 'Weak', ok }
+}
+
 // Ceilings for files read from outside: enough for Geth's standard parameters (N = 2^18, r = 8) and the spec's vectors, low
 // enough that a crafted file cannot ask the tab for gigabytes or minutes.
 // Every factor is capped on its own (a product check alone lets n = 2, r = 2^20 through, and the library allocates p * r
@@ -231,6 +267,9 @@ export async function createRecoveryFile(password: string, opts: Progress & { n?
   // open in one and not the other, so it is refused here rather than discovered on the day the file is needed.
   if (password.normalize('NFKC') !== password) {
     throw new RecoveryFileError('password-not-portable', 'This password has characters other wallets read differently. Use plain letters, digits and symbols.')
+  }
+  if (!passwordStrength(password).ok) {
+    throw new RecoveryFileError('weak-password', 'This password is easy to guess. Make it longer, or mix words, digits and symbols.')
   }
   const key = secp256k1.utils.randomPrivateKey()
   try {

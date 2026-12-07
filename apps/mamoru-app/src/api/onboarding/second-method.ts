@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono'
 import { getAddress, isAddress, isHex } from 'viem'
-import type { Hex0x, OwnerPending, OwnerResponse, SecondMethodChallenge } from '@mamoru/domain'
+import { TERMS_VERSION, type Hex0x, type OwnerPending, type OwnerResponse, type SecondMethodChallenge } from '@mamoru/domain'
 import { conservadorV1 } from '@mamoru/policy'
 import { backupOwnerChallenge, BackupOwnerError, verifyBackupProof, type KeyBackupProof } from '@mamoru/account/backup-owner'
 import type { AppEnv } from '../context.ts'
@@ -61,7 +61,7 @@ export async function insertPending(db: Db, row: PendingRow): Promise<boolean> {
   return r !== null
 }
 
-export const pendingView = (row: PendingRow): OwnerPending => ({ pending: true, expiresAt: row.expires_at })
+export const pendingView = (row: PendingRow): OwnerPending => ({ pending: true, expiresAt: row.expires_at, credentialId: row.passkey_credential_id })
 
 const expired = (row: PendingRow, now: Date) => Date.parse(row.expires_at) <= now.getTime()
 
@@ -172,6 +172,8 @@ secondMethod.post('/', async (c) => {
     clientDataJSON: decodeB64url(pk?.clientDataJSON, 4096),
     signature: decodeB64url(pk?.signature, 256),
   }
+  // otto/mamoru#495: the landing's terms and risks are accepted in this same step; no account without it.
+  if (body?.acceptedTerms !== TERMS_VERSION) return apiError(c, 400, 'Accept the terms and the risks to open the account.', 'ONB_TERMS_REQUIRED')
   if (!assertion.authenticatorData || !assertion.clientDataJSON || !assertion.signature) return refused(c, 'no passkey assertion over the second method')
   if (!proof || !kind || !named || typeof proof.message !== 'string' || proof.message.length > 1024 || typeof proof.signature !== 'string' || !isHex(proof.signature) || proof.signature.length > 300) {
     return refused(c, 'malformed proof')
@@ -229,6 +231,12 @@ secondMethod.post('/', async (c) => {
       transports = undefined
     }
     await recordPasskeyFlags(db, row.passkey_credential_id, { backupEligible: row.passkey_backup_eligible === 1, backedUp: row.passkey_backed_up === 1 }, transports)
+  }
+  // otto/mamoru#495: the acceptance, recorded with the account. The account exists already: a failed write is logged, never undone.
+  try {
+    await db.prepare('INSERT INTO terms_acceptances (account_key, user_id, terms_version, accepted_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING').bind(row.account_key, row.user_id, TERMS_VERSION, now.toISOString()).run()
+  } catch (e) {
+    console.error(`terms acceptance not recorded for ${row.account_key}: ${e instanceof Error ? e.message : String(e)}`)
   }
   // The backup and the owner set the account holds from creation, in getOwners order (the table #507 reads).
   // A record, not a gate: the owners are in accounts.owners_json, which derives the address. A guardian is no owner: it

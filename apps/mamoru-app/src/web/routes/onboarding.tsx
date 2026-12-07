@@ -1,5 +1,5 @@
-import type { AppConfig } from '@mamoru/domain'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import type { AppConfig, OwnerResponse } from '@mamoru/domain'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
@@ -10,6 +10,8 @@ import { errorText, useOwnerAction } from '../lib/owner-flow.ts'
 import { createOwnerPasskey, labelPasskey, proveOwnerPasskey } from '../lib/passkey.ts'
 import { rememberCredential } from '../lib/passkey-sign.ts'
 import { useScrollLock } from '../lib/scroll-lock.ts'
+import { isPending } from '../lib/second-method.ts'
+import { SecondWayIn } from './second-way-in.tsx'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
 import { challengeUsable, signInCopy } from '../lib/signin.ts'
 
@@ -131,7 +133,12 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
   const navigate = useNavigate()
   const [go, setGo] = useState(false)
   // otto/mamoru#531: keeps the config read alive here; the passkey name reads it from the cache after the prompts.
-  useConfig()
+  const config = useConfig()
+  // otto/mamoru#495: with second_method_required on for this environment, the passkey waits for a second way in before
+  // the account (and its deposit address) exists. A tab reloaded during that step finds the waiting passkey again.
+  const needsSecond = config.data?.secondMethodRequired === true
+  const waiting = useQuery({ queryKey: ['onboarding', 'second-method'], queryFn: () => api.secondMethodPending(), enabled: needsSecond, staleTime: Infinity, retry: false })
+  const [withSecond, setWithSecond] = useState<OwnerResponse | null>(null)
   const owner = useMutation({
     mutationFn: async () => {
       // Fetched ahead while the screen is up; a stale one is replaced first. One challenge is one attempt.
@@ -143,7 +150,9 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
         const { userId, ...made } = await createOwnerPasskey(challenge)
         // otto/mamoru#462: the new passkey signs once before the account (and its deposit address) exists.
         const possession = await proveOwnerPasskey(possess, made.passkey.credentialId, signatureCopy.create.notSaved)
-        const created = await api.createOwner({ ...made, possession })
+        const second = qc.getQueryData<AppConfig>(queryKeys.config)?.secondMethodRequired === true
+        const created = await api.createOwner({ ...made, possession, ...(second ? { secondMethod: true as const } : {}) })
+        if (isPending(created)) return { pending: created, userId }
         rememberCredential(created.accountKey, made.passkey.credentialId)
         // otto/mamoru#531: the config as it is now, after the prompts, not as it was at the tap.
         labelPasskey(userId, created.address, qc.getQueryData<AppConfig>(queryKeys.config)?.envHint === 'beta')
@@ -159,7 +168,17 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
   })
   const ready = useRegistrationChallenge(!owner.data)
   const readyProof = usePossessionChallenge(!owner.data)
-  const created = owner.data
+  // The passkey waiting for its second way in: just made here, or found again after a reload.
+  const pendingCred = owner.data && 'pending' in owner.data ? owner.data.pending.credentialId : waiting.data?.credentialId ?? null
+  const created: OwnerResponse | undefined = withSecond ?? (owner.data && !('pending' in owner.data) ? owner.data : undefined)
+  const secondDone = (o: OwnerResponse) => {
+    if (pendingCred) rememberCredential(o.accountKey, pendingCred)
+    const userId = owner.data && 'pending' in owner.data ? owner.data.userId : null
+    if (userId) labelPasskey(userId, o.address, qc.getQueryData<AppConfig>(queryKeys.config)?.envHint === 'beta')
+    setWithSecond(o)
+    setGo(true)
+    void qc.invalidateQueries({ queryKey: queryKeys.session })
+  }
   const act = useOwnerAction(created?.accountKey, 'activate')
   const { prepare, approve, prepared, busy, error, result } = act
   // Once the account exists, the authorization follows on its own: prepare it, then the passkey signs it. A failed or
@@ -201,6 +220,14 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
     },
   })
   const shownError = created ? error : owner.error ? errorText(owner.error) : null
+
+  if (!created && pendingCred) {
+    return (
+      <CardFrame label="Add a second way in" testId="onboarding">
+        <SecondWayIn credentialId={pendingCred} onCreated={secondDone} />
+      </CardFrame>
+    )
+  }
 
   return (
     <CardFrame label="Create your Mamoru account" testId="onboarding" onClose={created || owner.isPending ? undefined : onClose}>

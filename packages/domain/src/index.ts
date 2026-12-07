@@ -13,6 +13,7 @@ export const BASE_SEPOLIA_CHAIN_ID = 84532
 export type * from './dashboard-payload.ts'
 export { PRODUCTION_BANNER, LIVE_BANNER } from './dashboard-payload.ts'
 export type * from './app-api.ts'
+export { RISKS_URL, TERMS_URL, TERMS_VERSION } from './app-api.ts'
 export { overCap } from './funding.ts'
 export type * from './scenario-tape.ts'
 export type * from './stats.ts'

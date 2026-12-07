@@ -592,6 +592,13 @@ export const fixtureClient: ApiClient = {
     liveState.owner = true
     return delay(fixtureOwner)
   },
+  // otto/mamoru#495: fixtures create the account in one step (no second way in to prove offline).
+  secondMethodPending: () => delay(null),
+  secondMethodChallenge: () => Promise.reject(new Error('fixtures: no second method')),
+  secondMethod: () => {
+    liveState.owner = true
+    return delay(fixtureOwner)
+  },
   signInChallenge: () => delay({ challenge: 'Zml4dHVyZS1jaGFsbGVuZ2UtMzItYnl0ZXMtbG9uZy0wMDE', token: 'fixture', rpId: 'localhost', expiresAt: new Date(Date.now() + 300_000).toISOString() }),
   signIn: () => {
     liveState.owner = true

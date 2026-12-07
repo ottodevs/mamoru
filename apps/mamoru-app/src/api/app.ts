@@ -111,10 +111,11 @@ export function createApp(options: AppOptions = {}) {
     // otto/mamoru#531, #520: only on app.mamoru.lol and beta.mamoru.lol (any other host fails closed), when the flag covers it.
     const env = envOfHostname(new URL(c.req.url).hostname)
     if (env) {
-      const f = await envFlagsFor(c.env.DB, ['signin_env_hint', 'visitor_example', 'recovery_kit_copy'], env)
+      const f = await envFlagsFor(c.env.DB, ['signin_env_hint', 'visitor_example', 'recovery_kit_copy', 'second_method_required'], env)
       if (f.signin_env_hint) config.envHint = env
       if (f.visitor_example) config.visitorExample = true
       if (f.recovery_kit_copy) config.recoveryKitCopy = true
+      if (f.second_method_required) config.secondMethodRequired = true
     }
     return c.json(config)
   })
