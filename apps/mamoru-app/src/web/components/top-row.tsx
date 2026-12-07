@@ -14,6 +14,8 @@ import { Fig, MaskText, TweenPct, TweenUsd } from './motion.tsx'
 import { dayLabel, EMERALD } from './charts.tsx'
 import { PERIOD_DAYS, PERIODS, periodView, type Period, type PeriodView } from '../lib/period.ts'
 import '../top-row.css'
+// otto/mamoru#519: the figures' skeleton is the tabs' loading look (TabSkeleton, /stats), same shimmer.
+import '../tabs.css'
 
 export const topRowCopy = {
   add: 'Add capital',
@@ -202,7 +204,8 @@ export function BreakdownCard({ p, deposited, onClose, bench = 'USDC' }: { p: Pe
 }
 
 /** The pill: ▲ +19.16 USDC with the chevron that opens the breakdown; red and ▼ below the baseline. */
-function Pill({ p, open, onToggle, cardId }: { p: PeriodView | null; open: boolean; onToggle: () => void; cardId: string }) {
+function Pill({ p, loading, open, onToggle, cardId }: { p: PeriodView | null; loading: boolean; open: boolean; onToggle: () => void; cardId: string }) {
+  if (!p && loading) return <span className="tr-pill na" data-testid="vs-idle-net"><FigSkeleton className="tr-sk-pill" /></span>
   if (!p) return <span className="tr-pill na" data-testid="vs-idle-net">{topRowCopy.na}</span>
   const down = p.net < 0
   return (
@@ -226,17 +229,25 @@ function Pill({ p, open, onToggle, cardId }: { p: PeriodView | null; open: boole
   )
 }
 
-function Apr({ pct, what, info, testid }: { pct: number | null; what: string; info?: ReactNode; testid: string }) {
+function Apr({ pct, loading, what, info, testid }: { pct: number | null; loading: boolean; what: string; info?: ReactNode; testid: string }) {
   return (
     <div className="tr-apr">
       <p className={`n${pct === null ? ' na' : ''}`} data-testid={testid}>
-        {pct === null ? topRowCopy.na : <TweenPct value={pct} countUp />}
+        {pct !== null ? <TweenPct value={pct} countUp /> : loading ? <FigSkeleton className="tr-sk-apr" /> : topRowCopy.na}
       </p>
       <p className="c">
         <b>APR</b> · {what} {info}
       </p>
     </div>
   )
+}
+
+/**
+ * otto/mamoru#519 (Ot, 7 Dec): a figure not read yet, in the tabs' loading look (TabSkeleton's shimmer, as on /stats).
+ * Only before the first answer: n/a is for a read that came back without the figure.
+ */
+export function FigSkeleton({ className = '' }: { className?: string }) {
+  return <span className={`tab-skel-fig${className ? ` ${className}` : ''}`} aria-busy="true" aria-label="Loading" data-testid="fig-skeleton" />
 }
 
 const EYE = 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z'
@@ -376,11 +387,12 @@ export function BenchPicker({ value: asked, options, onPick }: { value: Bench; o
  * Total value, vs. idle USDC with its breakdown, the two APRs, and the chart; `total` is what Total value shows (the
  * caller picks the figure), `under` what goes under the deposited line (past reading, transfers, scope notes).
  */
-export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v: VsIdleView | null | undefined; total: ReactNode; totalPast?: boolean; under?: ReactNode; mamoruAprPct: number | null }) {
+export function TopRow({ v, loading = false, total, totalPast = false, under, mamoruAprPct }: { v: VsIdleView | null | undefined; /** otto/mamoru#519: the vs-idle read has no answer yet: skeletons, not n/a. */ loading?: boolean; total: ReactNode; totalPast?: boolean; under?: ReactNode; mamoruAprPct: number | null }) {
   const [period, setPeriod] = useState<Period>('ALL')
   const [open, setOpen] = useState(false)
   const [bench, setBench] = useState<Bench>('USDC')
   const hidden = useAmountsHidden()
+  const waiting = loading && !v
   const cardId = useId()
   const wrap = useRef<HTMLDivElement>(null)
   const pUsdc = v && v.breakdown?.netUsd != null ? periodView(v, period) : null
@@ -432,7 +444,7 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
             <p className="tr-lbl sm">{topRowCopy.vsIdle}</p>
           )}
           <div className="tr-pw" ref={wrap}>
-            <Pill p={p} open={open} onToggle={() => setOpen((o) => !o)} cardId={cardId} />
+            <Pill p={p} loading={waiting} open={open} onToggle={() => setOpen((o) => !o)} cardId={cardId} />
             {open && p ? (
               <div id={cardId}>
                 <BreakdownCard p={p} deposited={v!.netDeposited.usd} onClose={() => setOpen(false)} bench={sel} />
@@ -446,8 +458,8 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
           ) : null}
         </div>
         <div className="tr-aprs">
-          <Apr pct={apr30} what={topRowCopy.apr30.toUpperCase()} testid="vs-idle-apr" info={<InfoTip label={`About "APR · ${topRowCopy.apr30}"`}>{topRowCopy.aprTip}</InfoTip>} />
-          <Apr pct={apr24} what={topRowCopy.apr24.toUpperCase()} testid="vs-idle-apr24" />
+          <Apr pct={apr30} loading={waiting} what={topRowCopy.apr30.toUpperCase()} testid="vs-idle-apr" info={<InfoTip label={`About "APR · ${topRowCopy.apr30}"`}>{topRowCopy.aprTip}</InfoTip>} />
+          <Apr pct={apr24} loading={waiting} what={topRowCopy.apr24.toUpperCase()} testid="vs-idle-apr24" />
         </div>
       </div>
       <div className="tr-right">

@@ -62,8 +62,11 @@
 .tr-bmenu button { all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: center; gap: 8px; padding: 9px 14px 9px 10px; font-family: var(--font-mono); font-size: 12px; font-weight: 400; letter-spacing: .12em; text-transform: uppercase; color: var(--color-muted); }
 .tr-bmenu button .ck { flex: none; width: 12px; color: var(--color-ink); }
 .tr-bmenu button[aria-checked="true"] { font-weight: 700; color: var(--color-ink); }
-@media (hover: hover) and (pointer: fine) { .tr-bmenu button:hover { color: var(--color-ink); text-decoration: underline; text-underline-offset: 4px; } }
-.tr-bmenu button:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: -2px; }
+/* otto/mamoru#519 (Ot, 7 Dec, round 2): no underline in the list (the dashed one is the token word's alone); hover and
+   focus tint the row with the palette's wash; the ✓ marks only the chosen row. */
+.tr-bmenu button { text-decoration: none; }
+@media (hover: hover) and (pointer: fine) { .tr-bmenu button:hover { color: var(--color-ink); background: color-mix(in srgb, var(--color-wash) 55%, transparent); } }
+.tr-bmenu button:focus-visible { outline: none; color: var(--color-ink); background: color-mix(in srgb, var(--color-wash) 55%, transparent); }
 .tr-pw { position: relative; display: inline-block; margin-top: 8px; }
 .tr-pill { all: unset; box-sizing: border-box; cursor: pointer; display: inline-flex; align-items: center; gap: 14px; padding: 10px 14px 10px 24px; border-radius: 40px; font-family: var(--font-serif); font-size: 46px; line-height: 1.1; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .tr-pill .u { font-family: var(--font-mono); font-size: 17px; letter-spacing: .12em; }
@@ -81,6 +84,9 @@
 .tr-pill .chev.is-open svg { transform: rotate(180deg); }
 @media (prefers-reduced-motion: reduce) { .tr-pill .chev, .tr-pill .chev svg { transition: none; } }
 .tr-pill.na { cursor: default; padding: 10px 0; font-size: 40px; color: var(--color-muted); }
+/* otto/mamoru#519: the figures' skeletons (FigSkeleton), each the size of the figure it stands for. */
+.tr-sk-pill { width: 4.2em; height: .9em; }
+.tr-sk-apr { width: 2.6em; height: .8em; }
 .tr-cap { margin: 12px 0 0; font-size: 13.5px; color: var(--color-stone); }
 
 /* The breakdown card (v32), to the right of the pill on desktop, under it on a phone. One size for every row. */

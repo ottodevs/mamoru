@@ -1,7 +1,7 @@
 import type { AppConfig, FundingView, OpView, StatsView } from '@mamoru/domain'
-import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect } from 'react'
-import { useApi, type ApiClient } from './client.ts'
+import { ApiRequestError, useApi, type ApiClient } from './client.ts'
 
 export const queryKeys = {
   config: ['config'] as const,
@@ -219,11 +219,33 @@ export function useValueSeries(accountKey: string | undefined) {
   return useQuery({ queryKey: queryKeys.valueSeries(accountKey ?? ''), queryFn: () => api.valueSeries(accountKey as string), enabled: accountKey !== undefined, retry: false, refetchInterval: 10 * 60_000 })
 }
 
-/** otto/mamoru#380: the Portfolio's net against idle USDC, its rows, series and APR. No retry: a failure shows n/a. */
+/** otto/mamoru#519: a vs-idle read that failed is asked again this soon (not at the 5-minute poll). */
+export const VS_IDLE_RETRY_MS = 15_000
+
+/**
+ * otto/mamoru#380: the Portfolio's net against idle USDC, its rows, series and APR.
+ * otto/mamoru#519 (review round 2): the first read after a reload is the heaviest (every account read at once), and it
+ * used to have no retry: one failed answer left the pill and both APRs at n/a until the 5-minute poll, so only a reload
+ * brought them back. Now a failure is asked again twice at once (not a 401/403/404: those answer the same again), then
+ * every VS_IDLE_RETRY_MS until an answer; n/a shows only once an answer lacks the figure, or every retry failed.
+ * The flag `benchmarks` is part of the key: when it changes, the previous answer stays on screen while the new one loads.
+ */
+export function vsIdleQuery(api: Pick<ApiClient, 'vsIdle'>, accountKey: string | undefined, benchmarks = false) {
+  return {
+    queryKey: [...queryKeys.vsIdle(accountKey ?? ''), benchmarks ? 'benchmarks' : 'usdc'] as const,
+    queryFn: () => api.vsIdle(accountKey as string, benchmarks),
+    enabled: accountKey !== undefined,
+    retry: (n: number, e: unknown) => n < 2 && !(e instanceof ApiRequestError && [401, 403, 404].includes(e.status)),
+    retryDelay: (n: number) => 1_000 * 2 ** n,
+    refetchInterval: (q: { state: { status: string } }) => (q.state.status === 'error' ? VS_IDLE_RETRY_MS : 5 * 60_000),
+    placeholderData: keepPreviousData,
+  }
+}
+
 export function useVsIdle(accountKey: string | undefined, benchmarks = false) {
   const api = useApi()
   // otto/mamoru#519: `benchmarks` only while the session says the /ops flag vs_benchmarks covers the account.
-  return useQuery({ queryKey: [...queryKeys.vsIdle(accountKey ?? ''), benchmarks ? 'benchmarks' : 'usdc'], queryFn: () => api.vsIdle(accountKey as string, benchmarks), enabled: accountKey !== undefined, retry: false, refetchInterval: 5 * 60_000 })
+  return useQuery(vsIdleQuery(api, accountKey, benchmarks))
 }
 
 /** The account address on chains Mamoru does not run on (a transfer sent on the wrong network). Slow poll, no retry: a failure shows nothing. */
