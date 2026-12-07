@@ -6,7 +6,7 @@
 // otto/mamoru#486 (mockup v32): v23 proportions a step smaller, buttons with a key edge (v28), the breakdown without a
 // Costs row (Network and Mamoru fee rows), tap the total to mask the money, and the chart is Total value by day against
 // the net deposited by day (a step on each deposit or withdrawal), not the period's net.
-import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import type { VsIdleView } from '../api/client.ts'
 import { setAmountsHidden, useAmountsHidden } from '../lib/mask.ts'
 import { InfoTip } from './info-tip.tsx'
@@ -39,8 +39,9 @@ export const topRowCopy = {
   na: 'n/a',
   // otto/mamoru#519: the pill's benchmarks (behind the /ops flag vs_benchmarks).
   benchLabel: 'Compare with',
-  // otto/mamoru#519: vs. mix needs the recorded history of every position; until then it is listed, disabled, with why.
-  mixUnavailable: { provenance: 'vs. mix (needs your positions\' full history)', price: 'vs. mix (a token has no price)' } as Record<'provenance' | 'price', string>,
+  // otto/mamoru#519 (Ot, 7 Dec): one line, "vs. idle USDC", where only the token word opens the list of benchmarks.
+  benchPrefix: 'vs. idle',
+  benchToken: { USDC: 'USDC', ETH: 'ETH', BTC: 'BTC', mix: 'mix' } as Record<Bench, string>,
   bench: { USDC: 'vs. idle USDC', ETH: 'vs. idle ETH', BTC: 'vs. idle BTC', mix: 'vs. mix' } as Record<Bench, string>,
   benchBase: { USDC: 'deposited', ETH: 'held as ETH', BTC: 'held as BTC', mix: 'held as entered' } as Record<Bench, string>,
   benchDiff: { USDC: '', ETH: 'USDC vs. ETH', BTC: 'USDC vs. BTC', mix: 'USDC vs. mix' } as Record<Bench, string>,
@@ -255,6 +256,105 @@ function PrivacyToggle({ hidden }: { hidden: boolean }) {
 }
 
 /**
+ * otto/mamoru#519 (Ot, 7 Dec; mockup B without the chip): the label reads as one line, "vs. idle USDC". Only the token
+ * word is a control: a button that opens a short list anchored under it (arrow keys, Home/End, Escape, focus back on the
+ * token). The token's box is as wide as the longest token (every token stacked in one grid cell, only the chosen one
+ * visible), so switching never moves anything. A benchmark the API did not send is not listed.
+ */
+export function BenchPicker({ value, options, onPick }: { value: Bench; options: readonly Bench[]; onPick: (b: Bench) => void }) {
+  const [open, setOpen] = useState(false)
+  const listId = useId()
+  const wrap = useRef<HTMLSpanElement>(null)
+  const btn = useRef<HTMLButtonElement>(null)
+  const items = useRef<(HTMLButtonElement | null)[]>([])
+  const focusAt = (i: number) => items.current[(i + options.length) % options.length]?.focus()
+  const close = (refocus: boolean) => {
+    setOpen(false)
+    if (refocus) btn.current?.focus()
+  }
+  // Opened, the chosen benchmark takes the focus (the list is short: no search, no typeahead).
+  useEffect(() => {
+    if (open) focusAt(Math.max(0, options.indexOf(value)))
+  }, [open])
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e: MouseEvent) => wrap.current && !wrap.current.contains(e.target as Node) && setOpen(false)
+    window.addEventListener('mousedown', onDown)
+    return () => window.removeEventListener('mousedown', onDown)
+  }, [open])
+  const onListKey = (e: ReactKeyboardEvent) => {
+    const at = items.current.findIndex((el) => el === document.activeElement)
+    if (e.key === 'ArrowDown') focusAt(at + 1)
+    else if (e.key === 'ArrowUp') focusAt(at - 1)
+    else if (e.key === 'Home') focusAt(0)
+    else if (e.key === 'End') focusAt(options.length - 1)
+    else if (e.key === 'Escape') close(true)
+    else if (e.key === 'Tab') return setOpen(false)
+    else return
+    e.preventDefault()
+    e.stopPropagation()
+  }
+  return (
+    <p className="tr-lbl sm tr-bench" data-testid="vs-bench-line">
+      <span className="pre">{topRowCopy.benchPrefix}</span>{' '}
+      <span className="tr-bw" ref={wrap}>
+        <button
+          ref={btn}
+          type="button"
+          className="tok"
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-controls={open ? listId : undefined}
+          aria-label={`${topRowCopy.benchLabel}: ${topRowCopy.bench[value]}`}
+          onClick={() => setOpen((o) => !o)}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault()
+              setOpen(true)
+            }
+          }}
+          data-testid="vs-bench"
+          data-value={value}
+        >
+          {/* Every token in one cell: the box takes the widest, the chosen one shows. */}
+          {options.map((b) => (
+            <span key={b} className={b === value ? 'on' : undefined} aria-hidden="true">
+              {topRowCopy.benchToken[b]}
+            </span>
+          ))}
+        </button>
+        {open ? (
+          <span className="tr-bmenu" id={listId} role="menu" aria-label={topRowCopy.benchLabel} onKeyDown={onListKey} data-testid="vs-bench-menu">
+            {options.map((b, i) => (
+              <button
+                key={b}
+                ref={(el) => {
+                  items.current[i] = el
+                }}
+                type="button"
+                role="menuitemradio"
+                aria-checked={b === value}
+                tabIndex={-1}
+                onClick={() => {
+                  onPick(b)
+                  close(true)
+                }}
+                data-testid={`vs-bench-${b}`}
+              >
+                <span className="ck" aria-hidden="true">
+                  {b === value ? '✓' : ''}
+                </span>
+                {topRowCopy.bench[b]}
+              </button>
+            ))}
+          </span>
+        ) : null}
+      </span>
+    </p>
+  )
+}
+
+/**
  * Total value, vs. idle USDC with its breakdown, the two APRs, and the chart; `total` is what Total value shows (the
  * caller picks the figure), `under` what goes under the deposited line (past reading, transfers, scope notes).
  */
@@ -309,23 +409,7 @@ export function TopRow({ v, total, totalPast = false, under, mamoruAprPct }: { v
         </div>
         <div className="tr-blk" data-testid="vs-idle">
           {benches.length ? (
-            <label className="tr-lbl sm tr-sel">
-              <select aria-label={topRowCopy.benchLabel} value={sel} onChange={(e) => setBench(e.target.value as Bench)} data-testid="vs-bench">
-                {(['USDC', ...benches.map((b) => b.asset)] as Bench[]).map((b) => (
-                  <option key={b} value={b}>
-                    {topRowCopy.bench[b]}
-                  </option>
-                ))}
-                {v?.mixUnavailable && !benches.some((b) => b.asset === 'mix') ? (
-                  <option value="mix-na" disabled data-testid="vs-bench-mix-na">
-                    {topRowCopy.mixUnavailable[v.mixUnavailable]}
-                  </option>
-                ) : null}
-              </select>
-              <svg viewBox="0 0 12 8" aria-hidden="true">
-                <path d="M1.5 1.5 6 6l4.5-4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </label>
+            <BenchPicker value={sel} options={['USDC', ...benches.map((b) => b.asset)] as Bench[]} onPick={setBench} />
           ) : (
             <p className="tr-lbl sm">{topRowCopy.vsIdle}</p>
           )}
