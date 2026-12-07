@@ -335,6 +335,23 @@ describe('the repair pass prices a block-less sample through the resolver (otto/
     expect(alerts).toHaveLength(1)
   })
 
+  test('a disagreement rechecked after a day by a run that cannot decide stays unverified and is not used', async () => {
+    putRef('unverified', '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z')
+    // One company of providers: the recheck ends insufficient.
+    await writeIncome(db, snap(), new Date('2026-12-09T00:10:00Z'), resolve, blocks([realChain('alchemy.com'), realChain('alchemy.com')]))
+    expect(ref().map((r) => r.status)).toEqual(['unverified'])
+    expect(row().usd).toBeNull()
+    expect((db.raw.query('SELECT resolved_at FROM yield_ledger_vault_price_refs').get() as { resolved_at: string }).resolved_at).toBe('2026-12-09T00:10:00.000Z')
+    // Even an insufficient upsert straight to D1 cannot clear it.
+    const b = blocks([realChain('alchemy.com'), realChain('alchemy.com')])
+    expect(await b.blockFor(db, new Map(), { chainId: 8453, accountKey: REAL.key, vault: REAL.vault, t: REAL.before.t }, REAL.safe, stored, [earlier, depositFlow], '2026-12-11T00:00:00Z')).toBeNull()
+    expect(ref().map((r) => r.status)).toEqual(['unverified'])
+    // A verified recheck a day later does replace it.
+    await writeIncome(db, snap(), new Date('2026-12-11T00:10:00Z'), resolve, blocks(two()))
+    expect(ref().map((r) => r.status)).toEqual(['verified'])
+    expect(row().usd).toBe(393)
+  })
+
   test('a resolver for another chain is never asked about this one', async () => {
     let asked = 0
     const chain = { ...realChain('alchemy.com'), head: async () => (asked++, 0) }

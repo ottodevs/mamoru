@@ -243,8 +243,14 @@ async function repairVaultRows(db: Db, chainId: number, accountKey: string, flow
     // A block-less sample whose reading is on record as disagreeing is never used, by time or by block.
     const rejectedAt = [nowS.block === null && VaultSampleBlocks.rejected(refs, vault, row.t_s) ? row.t_s : null, prevS && prevS.block === null && VaultSampleBlocks.rejected(refs, vault, row.from_s!) ? row.from_s! : null].filter((x): x is number => x !== null)
     if (rejectedAt.length) {
-      for (const t of rejectedAt) await chain?.blocks.remind(db, refs, { chainId, accountKey, vault, t })
-      continue
+      // Reminded until its alert is delivered, and rechecked once a day: only a verified recheck lets it be used.
+      if (!chain) continue
+      for (const t of rejectedAt) {
+        await chain.blocks.remind(db, refs, { chainId, accountKey, vault, t })
+        const s = t === row.t_s ? nowS : prevS!
+        await chain.blocks.blockFor(db, refs, { chainId, accountKey, vault, t }, chain.safe, { shares: BigInt(s.shares), value: BigInt(s.value_usdc) }, vf, at)
+      }
+      if (rejectedAt.some((t) => VaultSampleBlocks.verified(refs, vault, t) === null)) continue
     }
     let usd = measure(prevS ? (prevS.block ?? VaultSampleBlocks.verified(refs, vault, row.from_s!)) : null, nowS.block ?? VaultSampleBlocks.verified(refs, vault, row.t_s))
     if (usd === null && chain && (nowS.block === null || (prevS && prevS.block === null))) {

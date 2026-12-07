@@ -350,15 +350,17 @@ export async function loadRefs(db: Db, chainId: number, accountKey: string): Pro
 }
 
 // One row per sample. An 'unverified' result always replaces (a fresh disagreement demotes); anything replaces an
-// 'insufficient' one; a verified reading replaces an 'unverified' one only once it is a day old.
+// 'insufficient' one; only a verified reading replaces an 'unverified' one, and only once it is a day old. An
+// 'insufficient' recheck never clears a disagreement on record (it only moves its recheck time: RECHECKED_REF).
 const UPSERT_REF = `INSERT INTO yield_ledger_vault_price_refs (chain_id, account_key, vault, t_s, block, method, status, price_assets, price_shares, sources_json, reason, resolved_at, alerted_at)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
   ON CONFLICT(chain_id, account_key, vault, t_s) DO UPDATE SET block = excluded.block, method = excluded.method, status = excluded.status,
     price_assets = excluded.price_assets, price_shares = excluded.price_shares, sources_json = excluded.sources_json, reason = excluded.reason,
     resolved_at = excluded.resolved_at, alerted_at = CASE WHEN excluded.status = 'unverified' THEN NULL ELSE yield_ledger_vault_price_refs.alerted_at END
   WHERE excluded.status = 'unverified' OR yield_ledger_vault_price_refs.status = 'insufficient'
-    OR (yield_ledger_vault_price_refs.status = 'unverified' AND yield_ledger_vault_price_refs.resolved_at <= ?)
+    OR (yield_ledger_vault_price_refs.status = 'unverified' AND excluded.status = 'verified' AND yield_ledger_vault_price_refs.resolved_at <= ?)
   RETURNING status`
+const RECHECKED_REF = "UPDATE yield_ledger_vault_price_refs SET resolved_at = ? WHERE chain_id = ? AND account_key = ? AND vault = ? AND t_s = ? AND status = 'unverified'"
 
 type Outcome = { block: number | null; method: string | null; check: PriceCheck }
 
@@ -424,6 +426,12 @@ export class VaultSampleBlocks {
       const outcome = await this.resolve(meta, safe, key.t, sample, flows)
       if (!outcome) return null
       const { check } = outcome
+      if (ref?.status === 'unverified' && check.status === 'insufficient') {
+        // A recheck that could not decide keeps the disagreement; it only waits another day.
+        await db.prepare(RECHECKED_REF).bind(at, key.chainId, key.accountKey, key.vault, key.t).run()
+        ref.resolved_at = at
+        return null
+      }
       const cutoff = new Date(Date.parse(at) - RECHECK_UNVERIFIED_MS).toISOString()
       const sources = JSON.stringify({
         readings: check.sources.map((s) => ({ source: s.source, assets: s.price.assets.toString(), shares: s.price.shares.toString(), at: s.at, diff: s.diff, tol: s.tol, ok: s.ok, independent: s.independent })),
