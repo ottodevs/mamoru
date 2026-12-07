@@ -16,7 +16,12 @@ import { e2eBaseEnv } from './e2e-env.ts'
 e2eBaseEnv()
 /** Requests of one batched review, steady state (packages/rpc/test/observe-batch.test.ts). */
 const MAX_BATCHED = 12
-const HISTORY_BLOCKS = 1_500n
+/**
+ * Blocks of deposit and position history each observation scans. The fork forwards those eth_getLogs ranges to the
+ * upstream; the public Base node refuses a range over 200 blocks (-32614, HTTP 413), so the scan stays under it. The
+ * request count does not depend on the range: one eth_getLogs per kind of log either way.
+ */
+const HISTORY_BLOCKS = 199n
 const log = (m: string) => console.log(`[rpc-count] ${m}`)
 
 const proxy = startForkProxy('RPC_URL')
