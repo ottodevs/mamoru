@@ -11,13 +11,25 @@ ticket ─► branch + worktree ─► pull request ─► CI + independent revi
           author               author           CI, another model        coordinator, each arrow
 ```
 
-| Stage | What it is | Who moves it | How |
-|---|---|---|---|
-| Pull request | One unit of work on `<type>/<ticket>-<slug>` | Author | `gh pr create -R ottodevs/mamoru --base main` |
-| Review | CI green and an `APTO` verdict from a model that did not write the code | Reviewer | Verdict as a pull request comment |
-| `main` | Reviewed and merged. **Not yet released** | Coordinator | "Rebase and merge" |
-| `beta` | The sha of `main` now running on https://beta.mamoru.lol | Coordinator | `git push origin <sha>:beta`, then `bun run deploy:beta` |
-| Production | Thursday's frozen sha, on https://app.mamoru.lol | The release train in Friday's window; a coordinator only when the train asks | `bun run train --apply` / `bun run deploy:prod <sha>` |
+| Stage | What it is | Who moves it | How | Ticket status |
+|---|---|---|---|---|
+| Pull request | One unit of work on `<type>/<ticket>-<slug>` | Author | `gh pr create -R ottodevs/mamoru --base main` | `review` (the author sets it) |
+| Review | CI green and an `APTO` verdict from a model that did not write the code | Reviewer | Verdict as a pull request comment | `review` |
+| `main` | Reviewed and merged. **Not yet released** | Coordinator | "Rebase and merge" | `merged` |
+| `beta` | The sha of `main` now running on https://beta.mamoru.lol | Coordinator | `git push origin <sha>:beta`, then `bun run deploy:beta` | `beta` |
+| Production | Thursday's frozen sha, on https://app.mamoru.lol | The release train in Friday's window; a coordinator only when the train asks | `bun run train --apply` / `bun run deploy:prod <sha>` | `done`, closed |
+
+### Ticket status follows the code
+
+Every ticket's status says where its code is, so nobody has to remember to move it. After the author sets `review`
+(pull request open), `tk ship sync` moves it: `merged` when the pull request is on `main`, `beta` when the release log
+says beta runs a sha that contains it, `done` with a closing comment (where and when it went live, the release tag)
+when production runs it and that release has stood 60 minutes without a rollback. It reads the merge commits on
+GitHub and `~/.local/state/mamoru-app/releases.jsonl` (rollbacks included: a beta rollback moves tickets back to
+`merged`), and moves the tickets named on the pull request's `Ticket:`, `Closes` or `Fixes` line. `merge-pr.sh` and
+`deploy:beta` ask it to run right away; it also runs every 15 minutes and once a day on the release machine. It never
+moves a ticket in `doing`, `open` or `blocked` (work may remain) and never reopens a closed one; those it lists for a
+person. A production rollback after a ticket closed is listed too: reopen it by hand, with a comment.
 
 ## Branches
 
@@ -266,7 +278,8 @@ beta on `main` today, so until it can ship a hotfix branch a coordinator does it
    next free `N` of the day). Run them, writing the one line that says what changes for a user. Check the
    tag push succeeded before `gh release create`: `--verify-tag` refuses to invent a missing tag.
 4. Announce in `#rep-partes` with the link to the release.
-5. Move the tickets to `done`. A ticket is done when its change is live, not when it merged.
+5. Nothing to do for the tickets: they close on their own once the release has stood an hour ("Ticket status follows
+   the code"). A rollback in that hour keeps them open.
 
 The soak is read from the release log of the machine that ran `deploy:beta`
 (`~/.local/state/mamoru-app/releases.jsonl`). Releases are cut from one machine; a beta deployed from

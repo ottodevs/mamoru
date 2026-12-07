@@ -144,6 +144,12 @@ for _ in $(seq 1 12); do
 done
 echo "PR #$pr: $(gh pr view "$pr" -R "$repo" --json state -q .state)"
 
+# The ticket named on the pull request's Ticket: line moves from review to merged (lib/tickets.ts says how). Detached
+# and best-effort: the merge is done whatever happens here.
+if [ "${MAMORU_TICKET_SYNC:-}" != off ] && command -v tk >/dev/null 2>&1; then
+  (TK_CLOCK=off setsid tk ship sync mamoru --days 14 </dev/null >/dev/null 2>&1 &) && echo "tickets: status sync started"
+fi
+
 # The rebase re-signed every commit, so a stacked pull request still carries the old ones and conflicts with main.
 # A plain rebase onto main drops them (same patches) and keeps the author's own. Main is merged by now: a failed
 # comment is reported, not fatal.
