@@ -521,4 +521,6 @@ export type Decision = {
    */
   candidateKey?: string
   origin?: Origin
+  /** otto/mamoru#569 (spec 016 OBK-G1): candidate keys stepped over this review because they wait out their backoff. */
+  skipped?: string[]
 }

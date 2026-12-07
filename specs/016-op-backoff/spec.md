@@ -392,13 +392,14 @@ persists the registry.
 
 - **T-SIM.** `decide` plus the registry in a loop: 7 days of reviews every 15 min (and bursts of follow-ups 10 s
   apart).
-  - Observations: fixtures with a release, a chain exit, out-of-range positions, two harvests, idle volatile and free
-    USDC.
+  - Observations: fixtures with a release, a chain exit, harvests, drains, idle volatile and free USDC.
   - A seeded oracle gives each key a behaviour: always fails (verdict, wait or divergence), fails k times then
-    succeeds, transient, or succeeds. A success applies the op's effect to the observation.
-  - Asserts I1, I2, I3, I4 and I6 on every review, over 500 seeds.
+    succeeds, flaky (transport or revert), or succeeds. The observation does not change on a success, so every
+    candidate stays wanted for the whole week: the hardest case for starvation, since a healthy key above another
+    takes every review it is offered.
+  - Asserts I1, I2, I3, I4 and I6 on every review, over 30 seeds per fixture in CI (`BACKOFF_SIM_SEEDS` for longer runs by hand).
 
-### Real states (`scripts/release/backoff-replay.ts`, PR B, run by hand; results in `results/`)
+### Real states (`packages/scenarios/driver/backoff-replay.ts`, PR B, run by hand; results in `results/`)
 
 - **T-REPLAY.** Run over the live replay logs (`replay.log` of the Base and Monad operators, real accounts' observation
   and policy at each review). For each line:
@@ -409,14 +410,13 @@ persists the registry.
 
 ### Fork (PR B)
 
-- **T-FORK.** On an anvil Base fork at a recent block, the engine runs against a real account's Safe (read only, no
-  signing):
-  - The simulation path discards a forced failure (a test hook that turns one key's simulation into a revert).
-  - The engine then takes the next candidate in the next review.
-  - `/metrics.backoff` lists the key.
-
-  Where a real account cannot be driven without its session key, the e2e smoke set covers the operator path on its
-  forks.
+- **T-FORK.** The engine cannot run a real account's Safe on a fork without that account's session key, and a forced
+  failure would need a test hook in the simulation path. The work is covered from both sides instead:
+  - T-REPLAY runs `decide` with the backoff on the real accounts' observed states (results:
+    [`results/replay-2026-12-07.md`](results/replay-2026-12-07.md)).
+  - The operator's e2e smoke set (`cd apps/mamoru-operator && bun run e2e:smoke --policy`) runs the engine end to end
+    on anvil Base forks with lab accounts: observe, decide, simulate, send, settle and the bundler rejection path of
+    e2e-v5.
 
 ## Delivery
 

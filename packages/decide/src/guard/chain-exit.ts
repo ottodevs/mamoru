@@ -19,7 +19,10 @@ export const CHAIN_EXIT_IMPACT_BPS = 30
  * over several reviews instead of one sale at any price. Without a manage-any session nothing can be taken out: that
  * says so (DECIDE_WAIT_RENEWAL), never that the exit is done. Null when the chain is not being left.
  */
-export function chainExitStep(obs: Observation, policy: PolicyVersion, policyPools: ReadonlySet<string>): { code: ReasonCode; proposal: ReduceProposal | EnterSwapProposal | null } | null {
+export function chainExitStep(obs: Observation, policy: PolicyVersion, policyPools: ReadonlySet<string>, admit: (p: ReduceProposal | EnterSwapProposal) => boolean = () => true): { code: ReasonCode; proposal: ReduceProposal | EnterSwapProposal | null } | null {
+  // `admit` (otto/mamoru#569, spec 016 OBK-G1/G3): a step waiting out its backoff is stepped over for the next position or
+  // sale; when every step waits, the exit holds with REVIEW_BACKOFF, never with another kind of op.
+  let waited = false
   if (!policy.chainExit) return null
   if (!hasManageAny(policy)) return { code: 'DECIDE_WAIT_RENEWAL', proposal: null }
   const savings = policy.savingsAsset
@@ -32,7 +35,9 @@ export function chainExitStep(obs: Observation, policy: PolicyVersion, policyPoo
       const owed = inSavings(pool, pool.token0, p.collectable0, savings) + inSavings(pool, pool.token1, p.collectable1, savings)
       if (owed * 10_000n <= floor) continue
     }
-    return { code: 'DECIDE_CHAIN_EXIT', proposal: { kind: 'reduce', grant: anyKey(policy, 'manage-any', pool.name), pool: pool.name, tokenId: p.tokenId, liquidity: p.liquidity, burn: true } }
+    const out: ReduceProposal = { kind: 'reduce', grant: anyKey(policy, 'manage-any', pool.name), pool: pool.name, tokenId: p.tokenId, liquidity: p.liquidity, burn: true }
+    if (admit(out)) return { code: 'DECIDE_CHAIN_EXIT', proposal: out }
+    waited = true
   }
   const depthHeld = new Set((obs.depthShort ?? []).map((d) => d.pool))
   let held: ReasonCode | null = null
@@ -53,7 +58,9 @@ export function chainExitStep(obs: Observation, policy: PolicyVersion, policyPoo
       held ??= 'DECIDE_WAIT_DEPTH'
       continue
     }
-    return { code: 'DECIDE_CHAIN_EXIT', proposal: { kind: 'enter_swap', grant: convertKey(policy, pool.name), pool: pool.name, tokenIn: volatile, tokenOut: savings, fee: pool.fee, amountIn } }
+    const sale: EnterSwapProposal = { kind: 'enter_swap', grant: convertKey(policy, pool.name), pool: pool.name, tokenIn: volatile, tokenOut: savings, fee: pool.fee, amountIn }
+    if (admit(sale)) return { code: 'DECIDE_CHAIN_EXIT', proposal: sale }
+    waited = true
   }
-  return { code: held ?? 'DECIDE_CHAIN_EXIT_DONE', proposal: null }
+  return { code: waited ? 'REVIEW_BACKOFF' : (held ?? 'DECIDE_CHAIN_EXIT_DONE'), proposal: null }
 }

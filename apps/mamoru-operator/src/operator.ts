@@ -46,14 +46,15 @@ import { minOut, sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { twapTickAt } from '@mamoru/uniswap-v3/twap'
 import { SELF_RESERVE_DEADLINE_SECONDS, SELF_RESERVE_PROBE_USDC, SELF_RESERVE_TWAP_SECONDS, headTooOld, reserveExpired, selfReserveConfirmed, selfReservePlan, usdcForWeiAtTick } from './self-reserve.ts'
 import { Engine, engineGas, isTransportError, LAB_GAS_LIMITS, proposalKey, TIGHT_CALL_GAS, thrownSummary, v4EngineGas, type BridgeSigning, type EngineConfig, type EngineSession, type HeldHistory } from '@mamoru/scenarios/driver/engine.ts'
+import type { BackoffEntry } from '@mamoru/scenarios/driver/op-backoff.ts'
 import type { EngineSettingsSource } from './engine-settings.ts'
 import type { FleetTick } from './fleet-tick.ts'
 import { BRIDGE_MONAD_CHAIN_ID, type MonadBridge } from './bridge-monad.ts'
 import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from './money-map.ts'
 import type { GuardReadsState } from './guard-reads-state.ts'
 import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
-import type { BridgeLimit, Decision, Observation, PeerPositionObs, Proposal } from '@mamoru/decide'
-import { bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, RETURN_IDLE_BPS } from '@mamoru/decide'
+import type { BridgeLimit, Decision, Observation, Origin, PeerPositionObs, Proposal } from '@mamoru/decide'
+import { bucketValues, capRoomOf, classOf, DEFAULT_MIN_ENTRY, RETURN_IDLE_BPS } from '@mamoru/decide'
 import { isTerminal } from '@mamoru/journal'
 import type { RpcBudget } from './budget.ts'
 import { MAX_INVENTORY, POSITION_DUST_USDC, amountsForLiquidity, idleTokens, inUsdc, livePool, nativePricePool, positionUsdc, positionView, priceOf, readSafe, safeBalanceContracts, usdcPools, writeRefusal, type PoolPosition, type SafeRead } from './chain.ts'
@@ -78,7 +79,7 @@ import { SpendHold, SPEND_HOLD_PROBE_MS, isSpend, spendDenialOf } from './window
 import { clampHarvested, harvestedOf } from './harvested.ts'
 import { clampSavings, clipBooks, SAVINGS_ASSET, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsOut, type VaultRead } from './savings.ts'
 import { DEFAULT_SPONSOR, RESERVE_REFILLS_PER_DAY, SPONSOR_WINDOW_MS, activationRefusal, refillRefusal, monadSponsor, boundedSponsor, recentSponsored, sponsorRefusal, type SponsoredKind, type SponsorEntry, type SponsorPolicy } from './sponsorship.ts'
-import type { AccountState, ArmedActivation, RemoteSafeRecord, StateStore, StoredGrant, StoredOp } from './state.ts'
+import type { AccountState, ArmedActivation, RemoteSafeRecord, StateStore, StoredBackoff, StoredGrant, StoredOp } from './state.ts'
 import { poolDepthFor, type PoolDepthCache } from './pool-depth.ts'
 import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats.ts'
 import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
@@ -579,6 +580,27 @@ export function heldHistorySeedOf(o: AccountState['heldHistory']): EngineConfig[
 }
 
 /** Live wait rule: the stored out-of-range clock as the engine's seed; undefined when there is none or it does not parse. */
+/** otto/mamoru#569 (spec 016 OBK-P1): the registry as stored: bigints as decimal strings. */
+export function storedBackoffOf(entries: readonly BackoffEntry[]): StoredBackoff[] {
+  return entries.map((e) => ({ ...e, since: e.since.toString(), lastTry: e.lastTry.toString(), nextAt: e.nextAt.toString() }))
+}
+
+const ORIGINS: ReadonlySet<string> = new Set<Origin>(['depeg-exit', 'release', 'chain-exit', 'rerange', 'merge', 'drain', 'harvest', 'harvest-sale', 'sweep', 'idle-sale', 'entry'])
+
+/** otto/mamoru#569 (spec 016 OBK-P1): the stored registry back as the engine's seed; a malformed entry is dropped. */
+export function backoffSeedOf(stored: AccountState['backoff']): BackoffEntry[] {
+  if (!Array.isArray(stored)) return []
+  return stored.flatMap((e): BackoffEntry[] => {
+    try {
+      if (!e || typeof e.key !== 'string' || !ORIGINS.has(e.origin) || typeof e.pool !== 'string' || typeof e.grant !== 'string' || typeof e.count !== 'number' || typeof e.paged !== 'boolean') return []
+      const origin = e.origin as Origin
+      return [{ key: e.key, origin, cls: classOf(origin), pool: e.pool, tokenId: typeof e.tokenId === 'string' ? e.tokenId : null, grant: e.grant, count: e.count, verdicts: typeof e.verdicts === 'number' ? e.verdicts : 0, code: String(e.code ?? ''), detail: String(e.detail ?? ''), since: BigInt(e.since), lastTry: BigInt(e.lastTry), nextAt: BigInt(e.nextAt), fingerprint: String(e.fingerprint ?? ''), paged: e.paged }]
+    } catch {
+      return []
+    }
+  })
+}
+
 export function outOfRangeSeedOf(o: AccountState['outOfRange']): EngineConfig['outOfRangeSeed'] {
   if (!o || typeof o !== 'object' || typeof o.seenAt !== 'string' || !o.since || typeof o.since !== 'object') return undefined
   try {
@@ -10582,6 +10604,8 @@ export class Operator {
         rerangeHistory: rerangeHistoryOf(acc.ops, Math.floor(Date.now() / 1000)),
         ...(outOfRangeSeedOf(acc.outOfRange) ? { outOfRangeSeed: outOfRangeSeedOf(acc.outOfRange)! } : {}),
         ...(heldHistorySeedOf(acc.heldHistory) ? { heldHistorySeed: heldHistorySeedOf(acc.heldHistory)! } : {}),
+        // otto/mamoru#569 (spec 016 OBK-P1/R2): open failure episodes survive a restart; every key is due again at once.
+        ...(backoffSeedOf(acc.backoff).length ? { backoffSeed: backoffSeedOf(acc.backoff) } : {}),
       },
       {
         waitBlock: () => Bun.sleep(this.cfg.waitBlockMs),
@@ -10590,6 +10614,13 @@ export class Operator {
           if (!acc.managedTokenIds.includes(tokenId.toString())) acc.managedTokenIds.push(tokenId.toString())
           this.store.save()
           return this.manageSession(acc, tokenId, pool)
+        },
+        // otto/mamoru#569 (spec 016 OBK-P1): the backoff registry, stored when it changes.
+        onBackoff: (entries) => {
+          const stored = storedBackoffOf(entries)
+          if (JSON.stringify(stored) === JSON.stringify(acc.backoff ?? [])) return
+          acc.backoff = stored.length ? stored : undefined
+          this.store.save()
         },
         // Live wait rule: the out-of-range clock survives a restart (the engine drops it after a long gap).
         onOutOfRange: (since, seenAt) => {
