@@ -59,7 +59,8 @@ export type EngineSettings = {
    * otto/mamoru#552: how much of the policy's volatile weight is in force, `volatileBps` of 10000. The pool buckets'
    * preferences are multiplied by it and the difference goes to the Stable bucket: a bucket over its new weight is
    * reduced, its volatile token sold for the savings asset and the savings placed, all by the ordinary operations and
-   * within the sessions the owner signed. 0 empties the pool buckets and keeps them empty (the brake); 6000 turns
+   * within the sessions the owner signed. 0 empties the pool buckets other than the Stable bucket (whose own pool, where
+   * it has one, takes the freed weight) and keeps them empty (the brake); 6000 turns
    * 50/25/25 into 70/15/15. A bucket is reduced only past the usual 5-point drift band, so on v8 a share over 8000
    * sells nothing by itself: it only makes later entries smaller. A policy without a Stable bucket (a remote sleeve:
    * EXPOSURE_NOT_COVERED, the Monad WMON/USDC Safe) is not scaled at any share, and a Base account's remote bucket keeps
@@ -376,7 +377,9 @@ export function riskyChanges(from: EngineSettings, to: EngineSettings): string[]
   const xf = volatileExposureOf(from)
   const xt = volatileExposureOf(to)
   // It scales only policies with a Stable bucket (`weightTargets`): the confirm screen names what it leaves as it is.
-  if (xt < xf) out.push(xt === 0 ? 'on every policy with a Stable bucket (the Base accounts) every pool position is closed, its volatile token sold for USDC, and no new money goes into those pools' : `on every policy with a Stable bucket (the Base accounts) the volatile buckets are cut to ${xt / 100}% of their weight: positions are reduced and the token sold for USDC`)
+  // A bucket moves only past the 5-point drift band (DRIFT_BPS in @mamoru/decide) unless its new weight is 0, and a pool the
+  // Stable bucket itself holds is never scaled: it takes the freed weight.
+  if (xt < xf) out.push(xt === 0 ? 'on every policy with a Stable bucket (the Base accounts) every pool position outside the Stable bucket is closed, its other token sold for USDC, and no new money goes into those pools; a pool the Stable bucket itself holds (USDC/USDT, where the policy puts one there) is not closed and takes the freed weight' : `on every policy with a Stable bucket (the Base accounts) the targets of the pool buckets outside the Stable bucket are cut to ${xt / 100}% of their weight; a bucket is reduced and its token sold for USDC only once it is more than 5 points over its new target (or its new weight is 0), so a small cut may sell nothing now and only makes later entries smaller`)
   if (xt > xf) out.push(`on every policy with a Stable bucket (the Base accounts) the volatile buckets go back to ${xt / 100}% of their weight: USDC buys the volatile tokens at the current price`)
   if (xt !== xf) out.push(exposureNotCoveredLine())
   if (!from.bridgeOut?.enabled && to.bridgeOut?.enabled) out.push('owners can move USDC from Ethereum to Base, and the relayer pays the Ethereum gas')

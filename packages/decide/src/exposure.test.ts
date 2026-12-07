@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { conservadorLiveV7, conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, EXPOSURE_NOT_COVERED, exposureCovers, grantKey, riskyChanges, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
+import { conservadorLiveV5, conservadorLiveV7, conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, EXPOSURE_NOT_COVERED, exposureCovers, grantKey, riskyChanges, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
 import { address, baseRegistry, entry, monadRegistry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { decide, positionValue, weightTargets, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
@@ -117,6 +117,18 @@ describe('exposure (otto/mamoru#552)', () => {
     expect(d.proposal).toBeNull()
     // 7000 puts them 7.5 points over: reduced to the new target.
     expect(decide(balanced(), at(7000)).proposal).toMatchObject({ kind: 'reduce', pool: WETH.name })
+    // The confirm screen says as much: a small cut may sell nothing now.
+    expect(riskyChanges(DEFAULT_ENGINE_SETTINGS, { ...DEFAULT_ENGINE_SETTINGS, exposure: { volatileBps: 9000 } })[0]).toContain('only once it is more than 5 points over its new target')
+  })
+
+  test('a pool the Stable bucket holds is not scaled at 0: it takes the freed weight, and the confirm screen says so', () => {
+    const p = withEngineSettings(conservadorLiveV5, { ...DEFAULT_ENGINE_SETTINGS, exposure: { volatileBps: 0 } })
+    const stables = conservadorLiveV5.buckets.find((b) => b.id === 'stables')!
+    expect(stables.pools.length).toBeGreaterThan(0)
+    const t = weightTargets(balanced(), p)!
+    expect(t.find((b) => b.id === 'stables')).toEqual({ ...stables, preference: 10_000 })
+    for (const b of t) if (b.id !== 'stables') expect(b.preference).toBe(0)
+    expect(riskyChanges(DEFAULT_ENGINE_SETTINGS, { ...DEFAULT_ENGINE_SETTINGS, exposure: { volatileBps: 0 } })[0]).toContain('a pool the Stable bucket itself holds (USDC/USDT, where the policy puts one there) is not closed and takes the freed weight')
   })
 
   test('a policy with no Stable bucket (a remote sleeve) is not scaled and decides as before, at any share', () => {
