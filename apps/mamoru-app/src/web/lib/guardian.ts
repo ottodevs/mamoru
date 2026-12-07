@@ -3,12 +3,13 @@
 // @mamoru/account/guardian; this file adds the passkey prompt and the recovery file's proof. No UI here: the screen waits
 // for an agreed mockup (the dev bench is lab/guardian-dev.tsx).
 import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
+import { getAddress } from 'viem'
 import { safeTxHashOf, type BackupProof } from '@mamoru/account/backup-owner'
 import { isCancelRecoveryOnly, isGuardianSetupOnly, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import { recoveryFileProof, type Challenge } from './backup-owner.ts'
 import { signOwnerTx } from './passkey-sign.ts'
-import type { Progress } from './recovery-file.ts'
+import { parseKeystore, type Progress } from './recovery-file.ts'
 
 /** What the Worker answers a guardian or cancel prepare with (the operator's GuardianToSign). */
 export type GuardianToSign = {
@@ -68,6 +69,27 @@ export async function setUpGuardian(accountKey: string, safe: Address, file: unk
   const p = await call<GuardianToSign>('POST', accountKey, '/prepare', { nonce: c.nonce, proof })
   checkPrepared(p, safe, guardian)
   return call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '', await passkeyApprove(p, credentialId))
+}
+
+/**
+ * otto/mamoru#512, the Security panel: the setup in two parts, so the passkey prompt runs from the owner's tap (WebKit),
+ * not after the file's decryption. `prepareGuardianSetup` gets the Worker's challenge, opens the file to sign it, and
+ * checks the prepared setup here; `approveGuardianSetup` asks the account's passkey and sends.
+ */
+export async function prepareGuardianSetup(accountKey: string, safe: Address, file: unknown, password: string, opts: Progress = {}): Promise<{ guardian: Address; prepared: GuardianToSign }> {
+  const ks = parseKeystore(file)
+  if (!ks.address) throw new Error('This file does not name its address. Pick the recovery file Mamoru made.')
+  const guardian = getAddress(`0x${ks.address.replace(/^0x/i, '')}`)
+  const c = await call<Challenge & { message: string; guardian: Address }>('POST', accountKey, '/challenge', { address: guardian })
+  const proof: BackupProof = await recoveryFileProof(file, password, { account: safe, nonce: c.nonce, issuedAt: c.issuedAt }, opts)
+  const prepared = await call<GuardianToSign>('POST', accountKey, '/prepare', { nonce: c.nonce, proof })
+  checkPrepared(prepared, safe, guardian)
+  return { guardian, prepared }
+}
+
+export async function approveGuardianSetup(accountKey: string, safe: Address, ready: { guardian: Address; prepared: GuardianToSign }, credentialId: string | undefined) {
+  checkPrepared(ready.prepared, safe, ready.guardian)
+  return call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '', await passkeyApprove(ready.prepared, credentialId))
 }
 
 /** The live passkey cancels the recovery that waits on the account's Safe. */

@@ -18,6 +18,7 @@ import { shortAddress } from '../lib/passkey.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import { useInjectedWallets, type InjectedWallet } from '../lib/wallets.ts'
 import { Modal, Waiting } from './ui.tsx'
+import { SecondWayIn } from '../routes/second-way-in.tsx'
 import '../security.css'
 
 // The actions' code (viem, the Safe builders) loads when the panel opens, so none of it is in the first paint; the buttons
@@ -62,7 +63,9 @@ export const securityCopy = {
   file: 'Recovery file',
   fileDone: 'Can recover your account after a 7-day wait.',
   fileMissing: 'Recovers your account after a 7-day wait that your passkey can cancel.',
-  fileOff: 'Coming soon. It needs recovery alerts first.',
+  setUpFile: 'Set up recovery file',
+  fileApprove: 'Last step: your passkey approves adding this recovery file to your account. Withdrawals keep working meanwhile.',
+  fileAdded: 'Recovery file added.',
   kit: 'Recovery kit',
   kitDone: 'Saved.',
   kitMissing: 'Lets you reach your account without Mamoru.',
@@ -182,7 +185,7 @@ type Flow =
   | { kind: 'cancel-ready'; prepared: GuardianToSign }
   | { kind: 'done'; text: string }
   | { kind: 'error'; text: string }
-type Run = { item: 'signer' | 'kit' | 'cancel'; flow: Flow }
+type Run = { item: 'signer' | 'kit' | 'cancel' | 'file'; flow: Flow }
 
 const walletError = (e: unknown) => {
   const err = e as { code?: number; cause?: { code?: number } }
@@ -228,6 +231,8 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
   const kitCopy = useKitCopy()
   const qc = useQueryClient()
   const [run, setRun] = useState<Run | null>(null)
+  // otto/mamoru#512: the recovery file steps (A2-A4 of the mock, as for a new account), shown in place of the checklist.
+  const [fileSetup, setFileSetup] = useState(false)
   const gate = useRef(0)
   const [mod, setMod] = useState<Lib | null>(null)
   useEffect(() => {
@@ -296,10 +301,39 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
     })
 
   const flowOf = (item: Run['item']): Flow => (run?.item === item ? run.flow : { kind: 'idle' })
+  const fileFlow = flowOf('file')
   const signerFlow = flowOf('signer')
   const cancelFlow = flowOf('cancel')
   const kitFlow = flowOf('kit')
   const item = (id: string) => sec.items.find((i) => i.id === id)?.done === true
+
+  if (fileSetup && address && credential) {
+    const safe = address
+    return (
+      <div data-testid="security-file-setup">
+        <SecondWayIn
+          credentialId={credential}
+          onCreated={() => undefined}
+          existing={{
+            approveBody: securityCopy.fileApprove,
+            onBack: () => setFileSetup(false),
+            prepare: async (file, password) => {
+              const g = await import('../lib/guardian.ts')
+              const ready = await g.prepareGuardianSetup(accountKey, safe, file, password)
+              return {
+                expiresAt: ready.prepared.expiresAt,
+                approve: async () => {
+                  await g.approveGuardianSetup(accountKey, safe, ready, credential)
+                  setFileSetup(false)
+                  setRun({ item: 'file', flow: finished(securityCopy.fileAdded) })
+                },
+              }
+            },
+          }}
+        />
+      </div>
+    )
+  }
 
   return (
     <div data-testid="security-panel" data-level={sec.level}>
@@ -373,9 +407,10 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
         <Item id="recovery-file" title={securityCopy.file} done={sec.recoveryFile} sub={sec.recoveryFile ? securityCopy.fileDone : securityCopy.fileMissing}>
           {sec.recoveryFile ? null : (
             <div className="sec-acts">
-              <p className="sec-off" data-testid="security-file-off">
-                {securityCopy.fileOff}
-              </p>
+              <button type="button" className="chipbtn" disabled={!canSign} onClick={() => setFileSetup(true)} data-testid="security-set-up-file">
+                {securityCopy.setUpFile}
+              </button>
+              {fileFlow.kind === 'done' ? <p className="sec-off">{fileFlow.text}</p> : null}
             </div>
           )}
         </Item>

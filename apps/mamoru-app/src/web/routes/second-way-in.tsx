@@ -109,12 +109,20 @@ function Option({ id, selected, onSelect, title, tag, sub, note }: { id: Choice;
 const errOf = (e: unknown) => (e instanceof RecoveryFileError || e instanceof SecondMethodError ? e.message : errorText(e))
 
 /** The second-way-in step. `credentialId`: the passkey just registered (it binds the choice). `onCreated`: the account exists. */
-export function SecondWayIn({ credentialId, onCreated, onRestart }: { credentialId: string; onCreated: (o: OwnerResponse) => void; /** The passkey that waits is gone from this device: start again with a new one. */ onRestart?: () => void | Promise<void> }) {
+/**
+ * otto/mamoru#512 (mock B2: "the recovery file steps are the same as for a new account, A2 to A4"): an existing account
+ * runs the same file steps. `prepare` checks the picked file and readies what the passkey approves; the returned function
+ * is that approval, run from the owner's tap. No step header, no terms (accepted when the account was made).
+ */
+export type ExistingFileFlow = { prepare: (file: unknown, password: string) => Promise<{ expiresAt: string; approve: () => Promise<void> }>; onBack: () => void; approveBody: string }
+
+export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { credentialId: string; onCreated: (o: OwnerResponse) => void; /** The passkey that waits is gone from this device: start again with a new one. */ onRestart?: () => void | Promise<void>; existing?: ExistingFileFlow }) {
   const api = useApi()
   const wallets = useInjectedWallets()
   const [choice, setChoice] = useState<Choice>('file')
   const [accepted, setAccepted] = useState(false)
-  const [step, setStep] = useState<Step>({ at: 'choose' })
+  const [step, setStep] = useState<Step>(existing ? { at: 'password' } : { at: 'choose' })
+  const [readyExisting, setReadyExisting] = useState<{ expiresAt: string; approve: () => Promise<void> } | null>(null)
   const [pw, setPw] = useState('')
   const [again, setAgain] = useState('')
   const [show, setShow] = useState(false)
@@ -159,13 +167,13 @@ export function SecondWayIn({ credentialId, onCreated, onRestart }: { credential
     </div>
   )
   const backTo = (s: Step) => (
-    <button type="button" className={CARD_LINK} onClick={() => (setError(null), setReady(null), setStep(s))} disabled={busy !== null}>
+    <button type="button" className={CARD_LINK} onClick={() => (setError(null), setReady(null), setReadyExisting(null), existing && s.at === 'choose' ? existing.onBack() : setStep(s))} disabled={busy !== null}>
       {secondWayCopy.back}
     </button>
   )
   const frame = (eyebrow: string | null, title: string, body: string, children: ReactNode) => (
     <div className="enter" data-testid={`second-way-${step.at}`}>
-      <Steps />
+      {existing ? null : <Steps />}
       {eyebrow ? <p className="ob-step uppercase">{eyebrow}</p> : null}
       <h1 className="ob-title">{title}</h1>
       <p className="ob-body">{body}</p>
@@ -175,7 +183,31 @@ export function SecondWayIn({ credentialId, onCreated, onRestart }: { credential
   )
 
   // The method is proven: the passkey's tap binds it and creates the account.
-  const approve = ready ? (
+  const approveExisting = existing && readyExisting ? (
+    <div className="mt-5 grid gap-3" data-testid="second-way-approve">
+      <p className="m-0 text-[0.95rem] leading-snug">{existing.approveBody}</p>
+      <div>
+        <button
+          type="button"
+          className="ob-btn solid"
+          disabled={busy !== null}
+          data-testid="second-way-approve-button"
+          onClick={() => {
+            if (Date.parse(readyExisting.expiresAt) - 15_000 <= Date.now()) {
+              setReadyExisting(null)
+              setError(secondWayCopy.expired)
+              return
+            }
+            // No await before the prompt: it starts from this tap.
+            void run(secondWayCopy.approving, readyExisting.approve)
+          }}
+        >
+          {secondWayCopy.approve}
+        </button>
+      </div>
+    </div>
+  ) : null
+  const approve = existing ? approveExisting : ready ? (
     <div className="mt-5 grid gap-3" data-testid="second-way-approve">
       <p className="m-0 text-[0.95rem] leading-snug">{secondWayCopy.approveBody}</p>
       <div>
@@ -344,16 +376,17 @@ export function SecondWayIn({ credentialId, onCreated, onRestart }: { credential
           void run(secondWayCopy.opening, async () => {
             // Proven from the file picked again, never the copy made a moment ago (#498 audit P2).
             const seq = pickSeq.current
-            let r: ReadySecondMethod
+            let r: ReadySecondMethod | { expiresAt: string; approve: () => Promise<void> }
             try {
-              r = await prepareWithFile(api, picked.json, checkPw)
+              r = existing ? await existing.prepare(picked.json, checkPw) : await prepareWithFile(api, picked.json, checkPw)
             } catch (e) {
               // An error for a file no longer on screen is not shown.
               if (seq !== pickSeq.current) return
               throw e
             }
             if (seq !== pickSeq.current) return
-            setReady(r)
+            if ('approve' in r) setReadyExisting(r)
+            else setReady(r)
             setCheckPw('')
           })
         }}
@@ -372,6 +405,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart }: { credential
               setError(null)
               // A new pick drops what the previous file proved: the passkey binds only the file on screen.
               setReady(null)
+              setReadyExisting(null)
               setPicked(null)
               if (!f) return
               try {
@@ -398,7 +432,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart }: { credential
           <input className="field" type="password" autoComplete="current-password" value={checkPw} onChange={(e) => setCheckPw(e.target.value)} disabled={busy !== null} data-testid="file-check-password" />
         </label>
         <div className="flex items-center gap-4">
-          <button type="submit" className="ob-btn solid" disabled={!picked || !checkPw || busy !== null || ready !== null} data-testid="file-check">
+          <button type="submit" className="ob-btn solid" disabled={!picked || !checkPw || busy !== null || ready !== null || readyExisting !== null} data-testid="file-check">
             {secondWayCopy.continue}
           </button>
           {step.made ? backTo({ at: 'save', file: step.made }) : backTo({ at: 'choose' })}

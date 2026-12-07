@@ -87,7 +87,7 @@ describe('the frame note', () => {
 describe('the panel', () => {
   const body = (sec: AccountSecurity, act = true) => providers(<SecurityPanelBody sec={known(sec)} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={act} wallets={[]} onChanged={() => {}} />)
 
-  test('L0: the gauge, a checklist with what is missing and an action each; the recovery file is off with its reason', () => {
+  test('L0: the gauge, a checklist with what is missing and an action each; the recovery file can be set up (#512)', () => {
     const { html, text } = body(accountSecurity(status(0), false))
     expect(html).toContain('data-level="0"')
     expect(text).toContain(securityCopy.levels[0])
@@ -98,8 +98,9 @@ describe('the panel', () => {
     // No credential of the account's passkey on this device (none in a test): said, and nothing that signs starts.
     expect(text).toContain(securityCopy.noCredential)
     expect(text).toContain(securityCopy.noWallet)
-    expect(html).toContain('data-testid="security-file-off"')
-    expect(text).toContain(securityCopy.fileOff)
+    // otto/mamoru#512: the recovery file is set up here (the steps of a new account); off without the account's passkey.
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="security-set-up-file"/)
+    expect(text).toContain(securityCopy.setUpFile)
     expect(html).toContain('data-testid="security-save-kit"')
     expect(html).not.toContain('security-cancel')
   })
@@ -107,7 +108,7 @@ describe('the panel', () => {
     const { html, text } = body(accountSecurity(status(2), true))
     expect(text).toContain(securityCopy.levels[3])
     expect(html).toContain('aria-valuenow="4"')
-    for (const id of ['security-add-passkey', 'security-add-wallet', 'security-file-off', 'security-save-kit', 'security-cancel']) expect(html).not.toContain(id)
+    for (const id of ['security-add-passkey', 'security-add-wallet', 'security-set-up-file', 'security-save-kit', 'security-cancel']) expect(html).not.toContain(id)
     expect(html.match(/data-done="true"/g)?.length).toBe(4)
   })
   test('a recovery that waits: its row and the cancel', () => {

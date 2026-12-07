@@ -34,3 +34,31 @@ describe('guardian prepare, checked in the browser', () => {
     expect(() => checkPrepared({ ...as('cancel', tx), chainId: 143, safeTxHash: safeTxHashOf(SAFE, 143, tx) }, SAFE)).toThrow()
   })
 })
+
+describe('the Security panel sets up the recovery file in two parts (#512)', () => {
+  test('prepare opens the picked file and checks the setup; the setup for another file is refused before the passkey', async () => {
+    const { createRecoveryFile } = await import('../../src/web/lib/recovery-file.ts')
+    const { prepareGuardianSetup } = await import('../../src/web/lib/guardian.ts')
+    const file = await createRecoveryFile('blue-river-candle-42-agent', { n: 2 ** 10 })
+    const other = getAddress(`0x${'12'.repeat(20)}`)
+    const answer = (guardian: string) => async (url: string | URL | Request, init?: RequestInit) => {
+      const path = String(url)
+      const body = path.endsWith('/challenge')
+        ? { nonce: 'nonce-0001-test', issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(), guardian: file.address, message: '' }
+        : as('setup', guardianSetupTx(SAFE, getAddress(guardian), 2n, { registry: baseRegistry }))
+      void init
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const real = globalThis.fetch
+    try {
+      globalThis.fetch = answer(file.address) as typeof fetch
+      const ready = await prepareGuardianSetup('k', SAFE, JSON.parse(JSON.stringify(file.keystore)), 'blue-river-candle-42-agent')
+      expect(ready.guardian).toBe(getAddress(file.address))
+      globalThis.fetch = answer(other) as typeof fetch
+      await expect(prepareGuardianSetup('k', SAFE, file.keystore, 'blue-river-candle-42-agent')).rejects.toThrow('could not confirm')
+      await expect(prepareGuardianSetup('k', SAFE, file.keystore, 'wrong-password-12345')).rejects.toThrow()
+    } finally {
+      globalThis.fetch = real
+    }
+  })
+})
