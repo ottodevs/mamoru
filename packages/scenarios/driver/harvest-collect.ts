@@ -7,9 +7,11 @@
 // NFT, each NFT once per poke of that NFT. So the pool can pay a few units less than the manager says (c9d4179b, op-149:
 // asked 941659 USDC units, paid 941657). The pool's Collect is the contracts' own answer to "what was paid", so the
 // harvest is checked exactly against it; the gap to the manager's number is checked apart, as a divergence.
-import { isAddressEqual, parseAbi, parseEventLogs, type Log } from 'viem'
-import type { Address } from '@mamoru/domain'
-import { address, type Registry } from '@mamoru/registry'
+import { isAddressEqual } from 'viem'
+import type { Address, ReasonCode } from '@mamoru/domain'
+import type { ManagerCollect, PoolCollect } from '@mamoru/projector'
+
+export { collectPairs } from '@mamoru/projector'
 
 /**
  * HEA-R3: the most the pool may pay below what the manager asked, per token and per collect, before the harvest halts as
@@ -19,14 +21,6 @@ import { address, type Registry } from '@mamoru/registry'
  * 16 sats of cbBTC). Anything above it is not rounding: a bug in the manager, the pool or our reading of them.
  */
 export const HARVEST_COLLECT_GAP_MAX = 16n
-
-export const poolCollectAbi = parseAbi(['event Collect(address indexed owner, address recipient, int24 indexed tickLower, int24 indexed tickUpper, uint128 amount0, uint128 amount1)'])
-const managerCollectAbi = parseAbi(['event Collect(uint256 indexed tokenId, address recipient, uint256 amount0, uint256 amount1)'])
-
-type Pair = readonly [bigint, bigint]
-
-export type ManagerCollect = { tokenId: bigint; recipient: Address; amounts: Pair; logIndex?: number }
-export type PoolCollect = { owner: Address; recipient: Address; tickLower: number; tickUpper: number; amounts: Pair; logIndex?: number }
 
 export type HarvestCollectEvidence = {
   /** The pool's token0 and token1, by registry name. */
@@ -45,7 +39,7 @@ export type HarvestCollectEvidence = {
   moved: Readonly<Record<string, bigint>>
 }
 
-export type HarvestCollectVerdict = { code: 'EHG_SIM_DELTA_MISMATCH' | 'EHG_COLLECT_DIVERGENCE'; detail: string }
+export type HarvestCollectVerdict = { code: Extract<ReasonCode, 'EHG_SIM_DELTA_MISMATCH' | 'EHG_COLLECT_DIVERGENCE'>; detail: string }
 
 /**
  * HEA-R1..R3, in this order:
@@ -76,32 +70,4 @@ export function checkHarvestCollect(e: HarvestCollectEvidence): HarvestCollectVe
   }
   for (const [t, v] of Object.entries(e.moved)) if (t !== e.tokens[0] && t !== e.tokens[1] && v !== 0n) return mismatch(`${t} moved ${v} in a harvest`)
   return null
-}
-
-export type CollectPair = { manager: ManagerCollect; pool: PoolCollect }
-
-/**
- * Every Collect of the position manager for `tokenId` in these logs, each with the pool Collect that paid it: the
- * nearest earlier Collect of `pool` whose owner is the manager (UniswapV3Pool.collect emits before the manager does).
- * `pool: null` when no such Collect precedes it.
- */
-export function collectPairs(logs: readonly Log[], registry: Registry, tokenId: bigint, pool: Address): { manager: ManagerCollect; pool: PoolCollect | null }[] {
-  const npm = address('NonfungiblePositionManager', registry)
-  const ordered = [...logs].sort((a, b) => (a.logIndex ?? 0) - (b.logIndex ?? 0))
-  const out: { manager: ManagerCollect; pool: PoolCollect | null }[] = []
-  let last: PoolCollect | null = null
-  for (const l of ordered) {
-    if (isAddressEqual(l.address, pool)) {
-      const [ev] = parseEventLogs({ abi: poolCollectAbi, logs: [l], strict: true })
-      if (ev && isAddressEqual(ev.args.owner, npm)) last = { owner: ev.args.owner, recipient: ev.args.recipient, tickLower: ev.args.tickLower, tickUpper: ev.args.tickUpper, amounts: [ev.args.amount0, ev.args.amount1], logIndex: l.logIndex ?? undefined }
-      continue
-    }
-    if (!isAddressEqual(l.address, npm)) continue
-    const [ev] = parseEventLogs({ abi: managerCollectAbi, logs: [l], strict: true })
-    if (!ev) continue
-    // A manager Collect consumes the pool Collect before it, whichever NFT it is for.
-    if (ev.args.tokenId === tokenId) out.push({ manager: { tokenId, recipient: ev.args.recipient, amounts: [ev.args.amount0, ev.args.amount1], logIndex: l.logIndex ?? undefined }, pool: last })
-    last = null
-  }
-  return out
 }

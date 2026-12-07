@@ -75,6 +75,24 @@ describe('factsFromLogs (otto/mamoru#129)', () => {
   })
 })
 
+describe('factsFromLogs records what the pool paid (otto/mamoru#569)', () => {
+  // c9d4179b's harvest at Base block 67,315,592 (spec 015 fork evidence): the manager asked 941,659 / 1,990, the pool paid 941,657 / 1,990.
+  test("a fee is the pool's Collect, not the manager's", () => {
+    const f = factsFromLogs([userOp(SAFE, 1n), poolCollect(941_657n, 1_990n), npmCollect(6_767_647n, SAFE, 941_659n, 1_990n)], SAFE, T)
+    expect(f.fees).toEqual([{ tokenId: '6767647', pool: LIVE_POOL, fee0: '941657', fee1: '1990', logIndex: expect.any(Number) }])
+  })
+
+  test('after a decrease, principal follows the manager and the shortfall comes out of the fee', () => {
+    const f = factsFromLogs([userOp(SAFE, 1n), decrease(7n, 100n, 200n), poolCollect(101n, 200n), npmCollect(7n, SAFE, 103n, 200n)], SAFE, T)
+    expect(f.fees).toEqual([{ tokenId: '7', pool: LIVE_POOL, fee0: '1', fee1: '0', logIndex: expect.any(Number) }])
+  })
+
+  test('a pool Collect already consumed by an earlier manager Collect never pays a later one', () => {
+    const f = factsFromLogs([userOp(SAFE, 1n), poolCollect(5n, 0n), npmCollect(1n, SAFE, 5n, 0n), npmCollect(2n, SAFE, 9n, 0n)], SAFE, T)
+    expect(f.fees.map((x) => x.tokenId)).toEqual(['1'])
+  })
+})
+
 describe('dayReceipts gas in USDC (otto/mamoru#380)', () => {
   const at = '2026-11-15T10:00:00.000Z'
   const one = (id: string, tx: string, gasWei: string, gasUsdc?: string): StoredOp => ({ opId: id, kind: 'enter', state: 'confirmed', updatedAt: at, txHash: tx as `0x${string}`, userOpHash: `0x${id}` as `0x${string}`, facts: { txHash: tx, at, gasWei, ...(gasUsdc === undefined ? {} : { gasUsdc }), fees: [], v: FACTS_VERSION } }) as StoredOp
