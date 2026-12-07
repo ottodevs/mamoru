@@ -260,19 +260,34 @@ export function lostSubmit(op: StoredOp, ops: readonly StoredOp[]): boolean {
 }
 
 /**
- * An engine or owner op on its way (no receipt read can exist yet): what it moves is not in any flow until it lands.
- * An engine proposal never sent is dropped by the next engine tick, which proposes a new op: once a later op of the
- * account has landed, the old proposal is not on its way. Kept unknown forever it held one beta account's vault yield
- * unpriced from 6 Nov, which withheld every Stats series.
+ * otto/mamoru#567: how long a stored engine row may stay `proposed` and still be on its way. The engine prepares,
+ * simulates, signs and sends an op within one review (seconds), and the stored row moves to `submitted` at signing. A
+ * discarded op is never mirrored to its row (ENGINE_STATE.discarded is null in operator.ts), so a row still `proposed`
+ * past this was dropped: an account whose harvest failed its simulation every 15 min kept a fresh proposal at all
+ * times, and its vault yield unpriced from 5 Dec, which withheld every Stats series.
  */
-const inFlight = (op: StoredOp, ops: readonly StoredOp[]): boolean => {
+export const PROPOSAL_STALE_MS = 5 * 60_000
+
+/**
+ * An engine or owner op on its way (no receipt read can exist yet): what it moves is not in any flow until it lands.
+ * An engine proposal never sent is dropped by the engine (discarded, or not carried past a restart): it is not on its
+ * way once a later op of the account has landed (6 Nov), once a later engine op of the account exists (the engine
+ * works one op of an account at a time, so the earlier one was settled before it), or once PROPOSAL_STALE_MS has
+ * passed since its last move (otto/mamoru#567). Kept unknown forever it held one beta account's vault yield unpriced
+ * from 6 Nov, and one production account's from 5 Dec, which withheld every Stats series.
+ */
+const inFlight = (op: StoredOp, ops: readonly StoredOp[], now: number = Date.now()): boolean => {
   if (!(op.opId.startsWith('eng-') || op.opId.startsWith('own-')) || op.txHash) return false
   if (lostSubmit(op, ops)) return false
   if (op.state === 'submitted') return true
   if (op.state !== 'proposed') return false
+  if (!op.opId.startsWith('eng-')) return true
   // Times compared as instants: stored ops mix second and millisecond precision, so their strings do not sort.
   const at = Date.parse(op.updatedAt)
-  return !(op.opId.startsWith('eng-') && Number.isFinite(at) && ops.some((o) => o.state === 'confirmed' && Date.parse(o.updatedAt) > at))
+  // A time that cannot be read cannot be ordered: still on its way, as before.
+  if (!Number.isFinite(at)) return true
+  if (now - at >= PROPOSAL_STALE_MS) return false
+  return !ops.some((o) => o !== op && (o.state === 'confirmed' || o.opId.startsWith('eng-')) && Date.parse(o.updatedAt) > at)
 }
 
 /**
