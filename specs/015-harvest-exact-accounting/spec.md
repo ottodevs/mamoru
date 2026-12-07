@@ -53,7 +53,7 @@ what the pool pays, since a larger gap would mean a bug in a contract or in our 
 - **HEA-R1. What was paid.** For a harvest, "paid" is the pool's `Collect(owner, recipient, tickLower, tickUpper,
   amount0, amount1)` that the manager's `Collect` of the proposal's tokenId consumed: the nearest earlier `Collect` of
   the proposal's pool whose owner is the manager, with no other manager `Collect` between them
-  (`packages/scenarios/driver/harvest-collect.ts` `collectPairs`). Exactly one manager Collect for the tokenId, and it
+  (`@mamoru/projector` `collectPairs`; the check is `packages/scenarios/driver/harvest-collect.ts`). Exactly one manager Collect for the tokenId, and it
   must have its pool Collect; otherwise `EHG_SIM_DELTA_MISMATCH`, as today.
 - **HEA-R2. Exact check.** Per token, the Safe's simulated `balanceOf` delta equals the pool's paid amount exactly. No
   other registry token moves; no position is created or burned. The pool Collect is the manager's (owner), pays the
@@ -102,7 +102,9 @@ the registry needs this table reviewed.
   `fees = max(paid - principal, 0)` per token. `credited` and the conversion bound use those fees.
 - **HEA-I2. Fee facts.** `factsFromLogs` (operator `yield-receipts.ts`) records `fee0/fee1` from the paired pool
   Collect's amounts, with the same principal rule; principal still freed and repaid by the manager's amounts.
-  `FACTS_VERSION` goes 2 → 3 so stored facts are read again.
+  `FACTS_VERSION` stays 2: a bump re-reads every stored receipt, and the older-layout merge (`keepPrices`) keeps the
+  stored per-position totals anyway, so history would not change. Facts already stored keep the manager's amounts; the
+  gap only arises on a short pool, so at most a few units on a few past collects.
 - **HEA-I3. Principal history.** `applyPrincipal` keeps the manager's amounts: it mirrors the manager's `tokensOwed`,
   which is what the manager pays principal from. Unchanged, with a test saying why.
 

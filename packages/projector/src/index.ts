@@ -51,6 +51,50 @@ export function applyPrincipal(owed: ReadonlyMap<bigint, Pair>, events: Position
   return next
 }
 
+/** otto/mamoru#569: the pool's Collect, which carries what the pool PAID (the manager's carries what it asked for). */
+export const poolCollectAbi = parseAbi(['event Collect(address indexed owner, address recipient, int24 indexed tickLower, int24 indexed tickUpper, uint128 amount0, uint128 amount1)'])
+const managerCollectAbi = parseAbi(['event Collect(uint256 indexed tokenId, address recipient, uint256 amount0, uint256 amount1)'])
+
+export type ManagerCollect = { tokenId: bigint; recipient: Address; amounts: Pair; logIndex?: number }
+export type PoolCollect = { owner: Address; recipient: Address; tickLower: number; tickUpper: number; amounts: Pair; logIndex?: number }
+
+/**
+ * Every Collect of the position manager for `tokenId` in these logs, each with the pool Collect that paid it: the
+ * nearest earlier Collect of `pool` whose owner is the manager (UniswapV3Pool.collect emits before the manager does).
+ * `pool: null` when no such Collect precedes it.
+ */
+export function collectPairs(logs: readonly Log[], registry: Registry, tokenId: bigint, pool: Address): { manager: ManagerCollect; pool: PoolCollect | null }[] {
+  const npm = address('NonfungiblePositionManager', registry)
+  const ordered = [...logs].sort((a, b) => (a.logIndex ?? 0) - (b.logIndex ?? 0))
+  const out: { manager: ManagerCollect; pool: PoolCollect | null }[] = []
+  let last: PoolCollect | null = null
+  for (const l of ordered) {
+    if (isAddressEqual(l.address, pool)) {
+      const [ev] = parseEventLogs({ abi: poolCollectAbi, logs: [l], strict: true })
+      if (ev && isAddressEqual(ev.args.owner, npm)) last = { owner: ev.args.owner, recipient: ev.args.recipient, tickLower: ev.args.tickLower, tickUpper: ev.args.tickUpper, amounts: [ev.args.amount0, ev.args.amount1], logIndex: l.logIndex ?? undefined }
+      continue
+    }
+    if (!isAddressEqual(l.address, npm)) continue
+    const [ev] = parseEventLogs({ abi: managerCollectAbi, logs: [l], strict: true })
+    if (!ev) continue
+    // A manager Collect consumes the pool Collect before it, whichever NFT it is for.
+    if (ev.args.tokenId === tokenId) out.push({ manager: { tokenId, recipient: ev.args.recipient, amounts: [ev.args.amount0, ev.args.amount1], logIndex: l.logIndex ?? undefined }, pool: last })
+    last = null
+  }
+  return out
+}
+
+/**
+ * otto/mamoru#569, spec 015 HEA-I1/I2: a collect's principal and fees when the pool paid `paid` against the manager's
+ * `asked`. Principal follows the manager's own bookkeeping (it repays principal out of its tokensOwed first, by what it
+ * asked); fees are what was really received above that principal, never below zero.
+ */
+export function splitPaidCollect(pending: Pair, asked: Pair, paid: Pair): CollectSplit {
+  const s = splitCollect(pending, asked)
+  const fee = (i: 0 | 1) => (paid[i] > s.principal[i] ? paid[i] - s.principal[i] : 0n)
+  return { principal: s.principal, fees: [fee(0), fee(1)], pendingAfter: s.pendingAfter }
+}
+
 export type SwapFill = { pool: Address; recipient: Address; zeroForOne: boolean; amountIn: bigint; amountOut: bigint; tick: number; logIndex: number }
 
 /** Swap events of `pool` in these logs, as positive in and out amounts with their direction and recipient. */
@@ -113,10 +157,12 @@ export type HarvestProjection = {
  * from the Swap event, and only fees in the savings asset are credited.
  */
 export function harvestRow(h: HarvestProjection): SavingsLogRow {
-  const collects = positionEvents(h.logs, h.registry).filter((e) => e.kind === 'collect' && e.tokenId === h.tokenId)
-  if (collects.length !== 1) throw new Error(`${collects.length} Collect events for tokenId ${h.tokenId} in ${h.opId}`)
-  const collect = collects[0]!
-  const split = splitCollect(h.pendingBefore, [collect.amount0, collect.amount1])
+  // otto/mamoru#569 (spec 015 HEA-I1): fees from what the pool paid; the manager's Collect says what it asked for.
+  const pairs = collectPairs(h.logs, h.registry ?? baseRegistry, h.tokenId, h.pool)
+  if (pairs.length !== 1) throw new Error(`${pairs.length} Collect events for tokenId ${h.tokenId} in ${h.opId}`)
+  const { manager: collect, pool: paid } = pairs[0]!
+  if (!paid) throw new Error(`${h.opId}: no pool Collect paid the Collect of tokenId ${h.tokenId}`)
+  const split = splitPaidCollect(h.pendingBefore, collect.amounts, paid.amounts)
   // Only a swap of the volatile token into the savings asset, paid to the account, is this harvest's conversion.
   // Volatile in means token1 in (zeroForOne false) when savings is token0, and token0 in otherwise.
   const volatileToSavings = !h.savingsIsToken0
@@ -140,7 +186,7 @@ export function harvestRow(h: HarvestProjection): SavingsLogRow {
     block: h.block,
     blockHash: h.blockHash,
     txHash: h.txHash,
-    logIndex: collect.logIndex,
+    logIndex: collect.logIndex ?? -1,
     at: h.at,
     principal: split.principal,
     fees: split.fees,

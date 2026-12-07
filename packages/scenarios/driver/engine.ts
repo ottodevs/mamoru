@@ -59,6 +59,7 @@ const mamoruActionPolicyReadAbi = parseAbi([
  * liquidity) does not return — `poolOracle` below needs both windows' harmonic-mean liquidity. */
 const observeAbi = parseAbi(['function observe(uint32[] secondsAgos) view returns (int56[] tickCumulatives, uint160[] secondsPerLiquidityCumulativeX128s)'])
 import { reconcileReceipt } from './receipt.ts'
+import { checkHarvestCollect, collectPairs, type HarvestCollectVerdict } from './harvest-collect.ts'
 
 
 /** Monad: no reachable provider serves eth_simulateV1 since 20 Nov 2026 (otto/mamoru#429). */
@@ -1438,6 +1439,12 @@ export class Engine {
     if (sim.logsRead === false && !READER_SAFE_KINDS.has(proposal.kind)) {
       return void j.move(op.opId, 'discarded', 'EHG_SIM_UNAVAILABLE', {}, `a ${proposal.kind} is checked against its events, and no provider served eth_simulateV1`)
     }
+    // otto/mamoru#569, spec 015 HEA-R3: a harvest whose pool pays far from what the position manager reports halts with its
+    // own code (EHG_COLLECT_DIVERGENCE), never as an ordinary mismatch.
+    if (proposal.kind === 'harvest') {
+      const v = this.harvestVerdict(proposal, sim, obs.positions.find((x) => x.tokenId === proposal.tokenId))
+      if (v) return void j.move(op.opId, 'discarded', v.code, { simulation: sim }, v.detail)
+    }
     const mismatch = this.deltaMismatch(proposal, prepared, sim)
     if (mismatch) return void j.move(op.opId, 'discarded', 'EHG_SIM_DELTA_MISMATCH', { simulation: sim }, mismatch)
     // otto/mamoru#61: a chain that charges the gas limit gets limits sized from this simulation (tightUserOpGas).
@@ -2711,12 +2718,15 @@ export class Engine {
     return applyPrincipal(new Map(), history.filter((e) => e.blockNumber < at.block || e.logIndex < at.logIndex))
   }
 
-  /** The harvest's simulated Collect pays more than the principal owed on at least one side. */
+  /**
+   * The harvest's simulated collect pays more than the principal owed on at least one side. otto/mamoru#569 (HEA-R5):
+   * what the pool paid, not what the position manager asked.
+   */
   private harvestCollectsFees(p: Extract<Proposal, { kind: 'harvest' }>, prepared: Prepared, sim: Simulation): boolean {
-    const c = positionEvents(sim.logs, this.registry).find((e) => e.kind === 'collect' && e.tokenId === p.tokenId)
-    if (!c) return false
+    const pair = collectPairs(sim.logs, this.registry, p.tokenId, entry(p.pool, this.registry).address as Address)[0]
+    if (!pair?.pool) return false
     const [owed0, owed1] = prepared.owed ?? [0n, 0n]
-    return c.amount0 > owed0 || c.amount1 > owed1
+    return pair.pool.amounts[0] > owed0 || pair.pool.amounts[1] > owed1
   }
 
   /**
@@ -2800,15 +2810,31 @@ export class Engine {
     if (p.kind === 'bridge_out') return this.bridgeMismatch(p, sim)
     if (p.kind === 'vault_deposit' || p.kind === 'vault_redeem') return this.vaultMismatch(p, prepared, sim)
     if (sim.nftDelta !== 0n) return `positions changed by ${sim.nftDelta}`
-    // FR-UNI-005, otto/mamoru#140: a harvest only collects to the account; nothing else moves.
+    // FR-UNI-005, otto/mamoru#140: a harvest only collects to the account; nothing else moves. otto/mamoru#569: exactly
+    // what the pool paid (harvestVerdict).
+    return this.harvestVerdict(p, sim)?.detail ?? null
+  }
+
+  /**
+   * otto/mamoru#569, spec 015 HEA-R1..R3: the harvest's one position-manager Collect, the pool Collect that paid it, and
+   * the account's deltas checked against what the pool paid (checkHarvestCollect). `position` adds its ticks to the check.
+   */
+  private harvestVerdict(p: Extract<Proposal, { kind: 'harvest' }>, sim: Simulation, position?: { tickLower: number; tickUpper: number }): HarvestCollectVerdict | null {
     const pool = entry(p.pool, this.registry)
-    const collects = positionEvents(sim.logs, this.registry).filter((e) => e.kind === 'collect' && e.tokenId === p.tokenId)
-    if (collects.length !== 1) return `${collects.length} Collect events for ${p.tokenId}`
-    const c = collects[0]!
-    if (d(pool.token0!) !== c.amount0) return `${pool.token0} moved ${d(pool.token0!)}, the Collect paid ${c.amount0}`
-    if (d(pool.token1!) !== c.amount1) return `${pool.token1} moved ${d(pool.token1!)}, the Collect paid ${c.amount1}`
-    for (const [t, v] of Object.entries(sim.deltas)) if (t !== pool.token0 && t !== pool.token1 && v !== 0n) return `${t} moved ${v} in a harvest`
-    return null
+    const pairs = collectPairs(sim.logs, this.registry, p.tokenId, pool.address as Address)
+    if (pairs.length !== 1) return { code: 'EHG_SIM_DELTA_MISMATCH', detail: `${pairs.length} Collect events for ${p.tokenId}` }
+    const { manager, pool: paid } = pairs[0]!
+    if (!paid) return { code: 'EHG_SIM_DELTA_MISMATCH', detail: `no pool Collect paid the Collect of ${p.tokenId}` }
+    return checkHarvestCollect({
+      tokens: [pool.token0!, pool.token1!],
+      account: this.cfg.account,
+      pool: pool.address as Address,
+      manager: address('NonfungiblePositionManager', this.registry),
+      ...(position ? { ticks: [position.tickLower, position.tickUpper] as const } : {}),
+      managerCollect: manager,
+      paid,
+      moved: sim.deltas,
+    })
   }
 }
 

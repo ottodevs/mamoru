@@ -171,28 +171,35 @@ export function factsFromLogs(logs: Log[], safe: Address, blockTime: bigint, use
   }
 
   // The pool emits its Collect right before the manager's: the nearest one earlier in the log names the pool.
+  // otto/mamoru#569 (spec 015 HEA-I2): its amounts are what the pool PAID; the manager's Collect says what it asked for.
   const poolCollects = parseEventLogs({ abi: poolCollectAbi, logs: logs.filter((l) => !isAddressEqual(l.address, npm)) })
     .filter((e) => isAddressEqual(e.args.owner, npm))
-    .map((e) => ({ logIndex: e.logIndex, pool: e.address }))
+    .map((e) => ({ logIndex: e.logIndex, pool: e.address, paid: [e.args.amount0, e.args.amount1] as const }))
   // packages/projector's splitCollect: a collect pays the principal a decrease freed first, never below zero. Decreases
   // and collects are taken together in log order, so principal counts only from the decrease that frees it on, and each
   // collect is its own fee (spec 012: one income event per Collect log).
   const freed = new Map<bigint, [bigint, bigint]>()
   const fees: FeeFact[] = []
   const npmLogs = parseEventLogs({ abi: npmEventsAbi, logs: logs.filter((l) => isAddressEqual(l.address, npm)) }).sort((a, b) => a.logIndex - b.logIndex)
+  // The pool Collect a manager Collect consumed: the nearest earlier one after the previous manager Collect.
+  let prevCollect = -1
   for (const e of npmLogs) {
     const owed = freed.get(e.args.tokenId) ?? [0n, 0n]
     if (e.eventName === 'DecreaseLiquidity') {
       freed.set(e.args.tokenId, [owed[0] + e.args.amount0, owed[1] + e.args.amount1])
       continue
     }
+    const after = prevCollect
+    prevCollect = e.logIndex
     if (!isAddressEqual(e.args.recipient, safe)) continue
-    const poolAddr = poolCollects.filter((p) => p.logIndex < e.logIndex).at(-1)?.pool
-    const pool = poolAddr ? nameOf(poolAddr, registry) : undefined
-    if (!pool) continue
+    const paidBy = poolCollects.filter((p) => p.logIndex < e.logIndex && p.logIndex > after).at(-1)
+    const pool = paidBy ? nameOf(paidBy.pool, registry) : undefined
+    if (!paidBy || !pool) continue
+    // Principal by what the manager asked (its own tokensOwed bookkeeping), fees by what the pool paid above it.
     const a = [e.args.amount0, e.args.amount1] as const
-    const f = [a[0] > owed[0] ? a[0] - owed[0] : 0n, a[1] > owed[1] ? a[1] - owed[1] : 0n] as const
-    freed.set(e.args.tokenId, [owed[0] > a[0] ? owed[0] - a[0] : 0n, owed[1] > a[1] ? owed[1] - a[1] : 0n])
+    const principal = [a[0] < owed[0] ? a[0] : owed[0], a[1] < owed[1] ? a[1] : owed[1]] as const
+    const f = [paidBy.paid[0] > principal[0] ? paidBy.paid[0] - principal[0] : 0n, paidBy.paid[1] > principal[1] ? paidBy.paid[1] - principal[1] : 0n] as const
+    freed.set(e.args.tokenId, [owed[0] - principal[0], owed[1] - principal[1]])
     if (f[0] === 0n && f[1] === 0n) continue
     fees.push({ tokenId: e.args.tokenId.toString(), pool, fee0: f[0].toString(), fee1: f[1].toString(), logIndex: e.logIndex })
   }
