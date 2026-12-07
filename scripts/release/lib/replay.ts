@@ -10,7 +10,7 @@ export const REPLAY_VERSIONS: readonly number[] = [1]
 const DIFFS_KEPT = 20
 
 export type ReplayDecision = { kind: string; reason: string; code: string; premiseHash: string; proposal: string | null }
-export type ReplayRecord = { v: number; at: string; chainId: number; account: string; block: string; policyHash: string; decision: ReplayDecision; obs: unknown }
+export type ReplayRecord = { v: number; at: string; chainId: number; account: string; block: string; policyHash: string; decision: ReplayDecision; obs: unknown; /** otto/mamoru#569: keys the review stepped over (spec 016); passed back to decide. */ blocked?: string[] }
 export type ReplayPolicy = { v: number; policyHash: string; policy: unknown }
 
 const BIG = '$big'

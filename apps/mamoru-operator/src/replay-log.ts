@@ -38,6 +38,11 @@ export type ReplayLine = {
   policyHash: string
   decision: ReplayDecision
   obs: Observation
+  /**
+   * otto/mamoru#569 (spec 016): the candidate keys the review stepped over because they waited out their backoff
+   * (`Decision.skipped`). `decide(obs, policy, { blocked })` with exactly these gives the same decision. Absent: none.
+   */
+  blocked?: string[]
 }
 
 export type ReplayPolicyLine = { v: number; policyHash: string; policy: PolicyVersion }
@@ -105,12 +110,12 @@ export class ReplayLog {
     this.policiesWritten.add(hash)
   }
 
-  append(o: { at: string; chainId: number; account: string; obs: Observation; policy: PolicyVersion; decision: ReplayDecision }): void {
+  append(o: { at: string; chainId: number; account: string; obs: Observation; policy: PolicyVersion; decision: ReplayDecision; blocked?: string[] }): void {
     try {
       const hash = policyHash(o.policy)
       // The policy goes to its file before the line that names it: a reader that has a line can find its policy.
       if (!this.policiesWritten.has(hash)) this.writePolicy(hash, o.policy)
-      const line: ReplayLine = { v: REPLAY_VERSION, at: o.at, chainId: o.chainId, account: o.account, block: o.obs.block.number.toString(), policyHash: hash, decision: o.decision, obs: o.obs }
+      const line: ReplayLine = { v: REPLAY_VERSION, at: o.at, chainId: o.chainId, account: o.account, block: o.obs.block.number.toString(), policyHash: hash, decision: o.decision, obs: o.obs, ...(o.blocked?.length ? { blocked: o.blocked } : {}) }
       const text = `${JSON.stringify(line, replayReplacer)}\n`
       if (this.size === null) {
         try {

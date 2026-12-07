@@ -160,6 +160,16 @@ describe('backoff inside the choice (spec 016 OBK-G)', () => {
     expect(c.end.reason).toBe('REVIEW_BACKOFF')
   })
 
+  test('replay: deciding again with only the keys a review stepped over (Decision.skipped) gives the same decision', () => {
+    const o = base(conservadorLiveV6, baseRegistry, BASE_POOLS, { balances: { USDC: 3_000n * USDC, cbBTC: 10n ** 6n }, positions: [btcPosition(7n, { collectable0: 200n * USDC }), btcPosition(9n, { tickLower: BTC_TICK + 2_000, tickUpper: BTC_TICK + 4_000 })] })
+    const keys = chain(o, conservadorLiveV6).decisions.map((d) => d.candidateKey!)
+    for (let mask = 1; mask < 1 << keys.length; mask++) {
+      const blocked = new Set([...keys.filter((_, i) => mask & (1 << i)), 'harvest|harvest|pool:USDC/cbBTC/500#999'])
+      const d = decide(o, conservadorLiveV6, { blocked })
+      expect(decide(o, conservadorLiveV6, { blocked: new Set(d.skipped ?? []) })).toEqual(d)
+    }
+  })
+
   test('T-G7 / I3: every subset of each fixture\'s candidates blocked chooses the first candidate of the chain not blocked', () => {
     const fixtures: [Observation, PolicyVersion][] = [
       [twoHarvests(), conservadorLiveV6],

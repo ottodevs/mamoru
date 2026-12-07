@@ -10836,6 +10836,7 @@ export class Operator {
                 obs: r.observation,
                 policy: engine.cfg.policy,
                 decision: { kind: d.kind, reason: d.reason, code: d.code, premiseHash: d.premiseHash, proposal: d.proposal ? proposalKey(d.proposal) : null },
+                ...(d.skipped?.length ? { blocked: d.skipped } : {}),
               }),
             )
             // otto/mamoru#277: an op that holds the slot for long (neither sent nor settled) pages ops once.
