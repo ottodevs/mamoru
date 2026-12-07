@@ -24,9 +24,13 @@ ticket ─► branch + worktree ─► pull request ─► CI + independent revi
 Every ticket's status says where its code is, so nobody has to remember to move it. After the author sets `review`
 (pull request open), `tk ship sync` moves it: `merged` when the pull request is on `main`, `beta` when the release log
 says beta runs a sha that contains it, `done` with a closing comment (where and when it went live, the release tag)
-when production runs it and that release has stood 60 minutes without a rollback. It reads the merge commits on
-GitHub and `~/.local/state/mamoru-app/releases.jsonl` (rollbacks included: a beta rollback moves tickets back to
-`merged`), and moves the tickets named on the pull request's `Ticket:`, `Closes` or `Fixes` line. `merge-pr.sh` and
+when everything the pull request touches runs it. What "runs it" means depends on the files: the app
+(`apps/mamoru-app/`, `packages/`, `bun.lock`) when production runs it and that release has stood 60 minutes without
+a rollback (`~/.local/state/mamoru-app/releases.jsonl`, rollbacks included: a beta rollback moves tickets back to
+`merged`); the operator (`apps/mamoru-operator/`, `packages/`, `bun.lock`) after `operator:deploy`
+(`~/.local/state/mamoru-operator/deploys.jsonl`); release scripts, docs and tests at merge, since they run from
+`main`. The engine and the lab runner have no deploy record: their tickets stay `merged` and are listed for a person
+to close. It moves the tickets named on the pull request's `Ticket:`, `Closes` or `Fixes` line. `merge-pr.sh` and
 `deploy:beta` ask it to run right away; it also runs every 15 minutes and once a day on the release machine. It never
 moves a ticket in `doing`, `open` or `blocked` (work may remain) and never reopens a closed one; those it lists for a
 person. A production rollback after a ticket closed is listed too: reopen it by hand, with a comment.
