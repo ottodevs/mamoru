@@ -130,8 +130,8 @@ which grow every block, so the same failing harvest is proposed and simulated ev
   (`EHG_SIM_UNAVAILABLE`, `OBS_RPC_UNAVAILABLE`) never count. The detail text is not compared (its numbers move with
   the fees).
 - **HEA-B2. Stuck.** After `SIM_DISCARD_STUCK_AFTER = 3` identical discards in a row of a key (about 45 min at one
-  review per 15 min), the key is stuck: the engine records the decision as held with the new code `REVIEW_STUCK` and
-  does not prepare or simulate it. `EHG_COLLECT_DIVERGENCE` makes it stuck at the first discard. Any other outcome of that
+  review per 15 min), the key is stuck: `decide` leaves it out of the candidates (its `skip` argument), so the next
+  candidate (another position's harvest, an entry) is planned in its place and nothing starves behind it. `EHG_COLLECT_DIVERGENCE` makes it stuck at the first discard. Any other outcome of that
   key (inclusion, another code) resets the count. An exit (`reduce`, `rerange`, `vault_redeem`) is counted, reported
   and paged the same way but never held: it keeps being tried every review, since holding money in a position on a
   simulation verdict is worse than one more simulation.
@@ -140,7 +140,10 @@ which grow every block, so the same failing harvest is proposed and simulated ev
   as tokenId, ticks and liquidity), or a new engine process (a deploy or restart: the state is in memory, and a deploy is
   how a fix arrives). Fees, prices and block numbers are not part of the fingerprint. Every review checks every stuck
   key, proposed or not, so a key whose position is gone (a re-range minted another) does not stay stuck. An inclusion
-  of the key clears it. On re-arm the count starts at zero. An exit that keeps failing stays one episode (its `since`
+  of the key clears it. On re-arm the count starts at zero. Because fees and prices are outside the fingerprint, a held
+  key is still probed once after 30 min, then after twice as long per probe that fails the same way, at most every 6 h; a
+  failed probe stays in the episode. Any outcome that ends the streak (another code, a non-verdict discard, an op that
+  was sent) ends the episode too, so a new streak opens a new episode with its own `since` and pages again. An exit that keeps failing stays one episode (its `since`
   does not move), so it pages once.
 - **HEA-B4. Persisted as discarded.** The operator maps the engine's `discarded` to a stored `discarded` state (today
   `ENGINE_STATE.discarded = null`, so the row stays `proposed`), with its code. `OpView.state` gains `discarded`.
@@ -193,5 +196,4 @@ check its receipt for 2 units below the manager's Collect.
 1. HEA-R3's bound of 16 units per token: accept, or prefer a smaller number with more halts on busy ranges?
 2. Monad harvests cannot be simulated today (#429, no logs). With HEA-R4's predictor in the engine (six state reads per
    harvest), a harvest could be checked without logs. Worth a follow-up ticket?
-3. HEA-B3 re-arms only on a state change or a deploy. Should a stuck key also retry once every 6 h, to recover from a
-   cause outside the fingerprint?
+3. HEA-B3 probes a held key after 30 min, doubling up to 6 h. Are those intervals right?

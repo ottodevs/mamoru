@@ -118,6 +118,20 @@ describe('decide', () => {
     expect(d.positions[0]!.codes).toEqual(['OBS_FEES_ABOVE_COST', 'DECIDE_HARVEST'])
   })
 
+  test('otto/mamoru#569: a harvest the caller holds (stuck) gives way to the next harvestable position, never starving it', () => {
+    const grants = [7n, 8n].map((t) => ({ grant: `manage:${t}`, permissionId: `0x${'03'.repeat(32)}` as const, tokenId: t, validUntil: 10_000, active: true }))
+    const o = obs({ sessions: grants, positions: [position({ collectable0: 5_000_000n, collectable1: 9_000n }), position({ tokenId: 8n, collectable0: 4_000_000n, collectable1: 8_000n })] })
+    const first = decide(o, conservadorLabV1)
+    expect(first.proposal).toMatchObject({ kind: 'harvest' })
+    const a = (first.proposal as { tokenId: bigint }).tokenId
+    const held = (p: { kind: string }) => p.kind === 'harvest' && (p as unknown as { tokenId: bigint }).tokenId === a
+    const next = decide(o, conservadorLabV1, held)
+    expect(next.proposal).toMatchObject({ kind: 'harvest', tokenId: a === 7n ? 8n : 7n })
+    // Both held: no harvest is proposed; without `skip` the choice is what it was.
+    expect(decide(o, conservadorLabV1, (p) => p.kind === 'harvest').proposal?.kind).not.toBe('harvest')
+    expect(decide(o, conservadorLabV1).proposal).toEqual(first.proposal)
+  })
+
   test('an unmanaged position never gets a proposal', () => {
     const d = decide(obs({ positions: [position({ managed: false, collectable0: 5_000_000n })] }), conservadorLabV1)
     expect(d.proposal).toBeNull()

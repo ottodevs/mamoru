@@ -94,7 +94,13 @@ function inRange(tick: number, lower: number, upper: number): boolean {
  * FR-DEC-001: pure and deterministic. The same observation and policy give
  * the same decision, codes and trail, byte for byte.
  */
-export function decide(obs: Observation, given: PolicyVersion): Decision {
+/**
+ * `skip` (otto/mamoru#569, spec 015 HEA-B2): candidates the caller holds back (the engine's stuck proposals). They are
+ * left out before the choice, so the next candidate is planned in their place; a hold the engine keeps never starves
+ * another position. Absent: every candidate, as before.
+ */
+export function decide(obs: Observation, given: PolicyVersion, skip?: (p: Proposal) => boolean): Decision {
+  const live = <T extends Proposal | null | undefined>(p: T): T | null => (p && skip?.(p) ? null : p)
   // otto/mamoru#212, #353: the cap limits only the new savings an entry places. Under target weights allocate takes the
   // room and reads everything else (total, targets, sales, returns) from the observation as it is; the fixed-weight
   // entries size from `entryObs`. Re-range, harvest, reduce, merges and idle sales read the observation as it is.
@@ -181,6 +187,8 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     }
     positions.push({ tokenId: p.tokenId, codes })
   }
+  // otto/mamoru#569: a held harvest gives way to the next harvestable position.
+  if (skip) for (let k = harvests.length - 1; k >= 0; k--) if (skip(harvests[k]!)) harvests.splice(k, 1)
 
   // Spec 004 (#101): buckets frozen by a fast fall get no entry this review.
   const guards: GuardNote[] = policy.guards ? fallFreezeOf(obs, policy) : []
@@ -308,11 +316,11 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     // never through a pool the guards hold still.
     const sale = exit || reranges.length || harvests.length || !obs.harvested ? null : harvestSaleOf(obs, policy, new Set([...frozenPools, ...policy.buckets.filter((b) => frozen.has(b.id)).flatMap((b) => b.pools)]))
     if (sale) for (const w of sale.waits) buckets.push(w)
-    const sold = sale?.proposal ?? null
+    const sold = live(sale?.proposal ?? null)
     // otto/mamoru#413 (SAV-R2): pending savings go into the Stable vault, tagged savings, right after the harvest sale.
     const sweep = exit || reranges.length || harvests.length || sold ? null : savingsSweepOf(obs, policy, frozen)
     if (sweep?.wait) buckets.push(sweep.wait)
-    const swept = sweep?.proposal ?? null
+    const swept = live(sweep?.proposal ?? null)
     // SAV-R4: the drain band reads the bucket books only, so it never redeems savings back to the pools.
     let reduce = exit || reranges.length || harvests.length || sold || swept ? null : reduceOf(bucketObs(obs, given), policy, policyPools, lab)
     // otto/mamoru#400: the sweep fills the vault to just under the drain line, so its own interest (or a fall in the
@@ -358,7 +366,8 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
       proposal = exit ?? leaving.proposal
       reason = exit ? PROPOSAL_CODE[exit.kind] : leaving.code
     } else {
-      proposal = exit ?? reranges[0] ?? harvests[0] ?? sold ?? swept ?? reduce?.proposal ?? idle ?? entries[0] ?? null
+      // otto/mamoru#569: held entries, idle sales and reduces give way to the next candidate (exits are never held).
+      proposal = exit ?? reranges[0] ?? harvests[0] ?? sold ?? swept ?? live(reduce?.proposal) ?? live(idle) ?? entries.find((e) => !skip?.(e)) ?? null
       reason = proposal === sold && sold ? 'DECIDE_HARVEST' : proposal ? PROPOSAL_CODE[proposal.kind] : holdReason()
     }
   }
