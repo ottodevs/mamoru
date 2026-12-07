@@ -66,6 +66,7 @@ export const secondWayCopy = {
   expired: 'That took too long. Do this step again.',
   otherFile: 'This is a different recovery file. Pick the one you just saved.',
   restart: 'Start again with a new passkey',
+  restarting: 'Starting again',
   // wallet
   walletTitle: 'Add your wallet',
   walletBody: 'Your wallet signs once to show it is yours, then your passkey approves it.',
@@ -145,7 +146,13 @@ export function SecondWayIn({ credentialId, onCreated, onRestart }: { credential
       {busy ? <p className="mt-3 mb-0 text-[0.95rem] text-emerald">{busy}…</p> : null}
       {error ? <p className="err mt-3" data-testid="second-way-error">{error}</p> : null}
       {lost && onRestart ? (
-        <button type="button" className={`${CARD_LINK} mt-2`} onClick={() => void onRestart()} data-testid="second-way-restart">
+        <button
+          type="button"
+          className={`${CARD_LINK} mt-2`}
+          disabled={busy !== null}
+          onClick={() => void run(secondWayCopy.restarting, async () => void (await onRestart()))}
+          data-testid="second-way-restart"
+        >
           {secondWayCopy.restart}
         </button>
       ) : null}
@@ -337,7 +344,14 @@ export function SecondWayIn({ credentialId, onCreated, onRestart }: { credential
           void run(secondWayCopy.opening, async () => {
             // Proven from the file picked again, never the copy made a moment ago (#498 audit P2).
             const seq = pickSeq.current
-            const r = await prepareWithFile(api, picked.json, checkPw)
+            let r: ReadySecondMethod
+            try {
+              r = await prepareWithFile(api, picked.json, checkPw)
+            } catch (e) {
+              // An error for a file no longer on screen is not shown.
+              if (seq !== pickSeq.current) return
+              throw e
+            }
             if (seq !== pickSeq.current) return
             setReady(r)
             setCheckPw('')

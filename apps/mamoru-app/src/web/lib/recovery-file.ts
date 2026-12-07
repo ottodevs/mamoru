@@ -57,70 +57,78 @@ export const MIN_PASSWORD_BITS = 55
 
 export type PasswordStrength = { bits: number; level: 0 | 1 | 2 | 3; label: 'Too short' | 'Weak' | 'Fair' | 'Strong'; ok: boolean }
 
-const SEQUENCES = ['abcdefghijklmnopqrstuvwxyz', '0123456789', 'qwertyuiopasdfghjklzxcvbnm']
-const COMMON = ['password', 'passw0rd', 'mamoru', 'qwerty', 'letmein', 'welcome', 'iloveyou', 'admin', 'monkey', 'dragon', 'sunshine', 'princess', 'football', 'baseball', 'shadow', 'master', 'bitcoin', 'ethereum', 'wallet', 'secret', 'recovery']
-
-/** The shortest chunk the text is made of by repetition ("abcabc" -> "abc"); the text itself when it is not. */
-function unrepeated(t: string): string {
-  for (let n = 1; n <= t.length / 2; n++) if (t.length % n === 0 && t.slice(0, n).repeat(t.length / n) === t) return t.slice(0, n)
-  return t
-}
-
+const SEQUENCES = ['abcdefghijklmnopqrstuvwxyz', '0123456789', 'qwertyuiopasdfghjklzxcvbnm', 'zyxwvutsrqponmlkjihgfedcba', '9876543210', 'mnbvcxzlkjhgfdsapoiuytrewq']
+const COMMON = ['password', 'mamoru', 'qwerty', 'letmein', 'welcome', 'iloveyou', 'admin', 'monkey', 'dragon', 'sunshine', 'princess', 'football', 'baseball', 'shadow', 'master', 'bitcoin', 'ethereum', 'wallet', 'secret', 'recovery']
 const LEET: Record<string, string> = { '@': 'a', '4': 'a', '0': 'o', '1': 'i', '!': 'i', '3': 'e', '$': 's', '5': 's', '7': 't', '+': 't' }
-/** Lowercase with look-alike digits and symbols read as letters, same length as the input. */
-const deleet = (t: string) => [...t.toLowerCase()].map((c) => LEET[c] ?? c).join('')
-
-/** Any chunk of 3 or more characters seen before in the password is kept once: "Aa1!Aa1!x" -> "Aa1!x". */
-function withoutRepeats(t: string): string {
-  let out = ''
-  for (let i = 0; i < t.length; ) {
-    let n = 0
-    for (let len = Math.min(t.length - i, i); len >= 3; len--) {
-      if (out.toLowerCase().includes(t.slice(i, i + len).toLowerCase())) {
-        n = len
-        break
-      }
-    }
-    if (n > 0) i += n
-    else out += t[i++]
-  }
-  return out
-}
-
-const classOf = (c: string) => (/[a-z]/.test(c) ? 'l' : /[A-Z]/.test(c) ? 'u' : /[0-9]/.test(c) ? 'd' : /[\s\-_.]/.test(c) ? 's' : 'y')
 
 /**
  * A conservative estimate of a password's strength, for a file that is kept in mail or a cloud drive and can be attacked
- * offline. Letters in runs of four or more read as words (2.5 bits each), shorter runs as random (5.2); digits 3.3;
- * separators (space, - _ .) 2.5; other symbols 5. A repeated chunk counts once; runs like "abcd" or "1234" and common words
- * add almost nothing, also with look-alike characters (P@ssw0rd), and a chunk seen before counts once. Not a guarantee: it refuses the obvious, and the file's scrypt cost does the rest.
+ * offline. The password is read one code point at a time, each folded to lowercase with look-alike digits and symbols as
+ * letters; a common word there (any spelling: P@ssw0rd, PASSWORD) becomes one token, and a run like "abcd" or "4321" one
+ * token. A stretch of 3 or more tokens seen earlier anywhere costs 4 bits (LZ77), so a pattern repeated anywhere earns
+ * credit once. Any other token is worth the bits of the character classes the password
+ * uses for a symbol, the letters' pool for a letter in a short run, 3.3 for a digit, and 2.5 for a separator or a letter
+ * inside a word-like run (4+ letters). Not a guarantee: it refuses the
+ * obvious and the repeated, and the file's scrypt cost does the rest.
  */
 export function passwordStrength(password: string): PasswordStrength {
-  const pw = password.normalize('NFKC')
-  if (pw.length < MIN_PASSWORD_LENGTH) return { bits: 0, level: 0, label: 'Too short', ok: false }
-  let t = withoutRepeats(unrepeated(pw))
-  // Common words count once, also spelt with look-alike digits and symbols (P@ssw0rd).
-  const plain = deleet(t)
-  for (const w of COMMON) {
-    for (let at = plain.indexOf(w); at >= 0; at = deleet(t).indexOf(w)) t = t.slice(0, at) + t[at]! + t.slice(at + w.length)
-  }
-  const runs = t.match(/[a-z]+|[A-Z]+|[0-9]+|[\s\-_.]+|[^a-zA-Z0-9\s\-_.]+/g) ?? []
-  let bits = 0
-  for (const run of runs) {
-    const k = classOf(run[0]!)
-    const lower = run.toLowerCase()
-    let len = 0
-    for (let i = 0; i < lower.length; i++) {
-      const c = lower[i]!
-      const prev = lower[i - 1]
-      const seq = prev !== undefined && SEQUENCES.some((q) => {
-        const a = q.indexOf(prev)
-        const b = q.indexOf(c)
-        return a >= 0 && b >= 0 && Math.abs(a - b) === 1
-      })
-      len += c === prev || seq ? 0.25 : 1
+  const chars = [...password.normalize('NFKC')]
+  if (chars.length < MIN_PASSWORD_LENGTH) return { bits: 0, level: 0, label: 'Too short', ok: false }
+  const raw = chars.map((c) => c.toLowerCase().charAt(0))
+  const fold = chars.map((c, i) => LEET[c] ?? raw[i]!)
+  let pool = 0
+  if (chars.some((c) => /[a-z]/.test(c))) pool += 26
+  if (chars.some((c) => /[A-Z]/.test(c))) pool += 26
+  if (chars.some((c) => /[0-9]/.test(c))) pool += 10
+  if (chars.some((c) => /[^a-zA-Z0-9]/.test(c))) pool += 33
+  const perChar = Math.log2(Math.max(pool, 2))
+  const letters = Math.max((chars.some((c) => /[a-z]/.test(c)) ? 26 : 0) + (chars.some((c) => /[A-Z]/.test(c)) ? 26 : 0), 26)
+  // Tokens over the folded text; each records whether it is a letter inside a word-like run in the password as typed.
+  const letter = (i: number) => /\p{L}/u.test(chars[i]!)
+  const wordy = chars.map((_, i) => {
+    let lo = i
+    let hi = i
+    while (lo > 0 && letter(lo - 1)) lo--
+    while (hi < chars.length - 1 && letter(hi + 1)) hi++
+    return letter(i) && hi - lo + 1 >= 4
+  })
+  const tokens: { key: string; bits: number }[] = []
+  for (let i = 0; i < fold.length; ) {
+    const w = COMMON.find((x) => fold.slice(i, i + x.length).join('') === x)
+    if (w) {
+      tokens.push({ key: `#${w}`, bits: 2.5 })
+      i += w.length
+      continue
     }
-    bits += len * (k === 'l' || k === 'u' ? (run.length >= 4 ? 2.5 : 5.2) : k === 'd' ? 3.3 : k === 's' ? 2.5 : 5)
+    let j = i + 1
+    while (j < raw.length && SEQUENCES.some((q) => q.includes(raw[j - 1]! + raw[j]!))) j++
+    if (j - i >= 3) {
+      tokens.push({ key: `~${raw[i]}${j - i}`, bits: 2.5 })
+      i = j
+      continue
+    }
+    const c = chars[i]!
+    // Per character: a letter in a word-like run 2.5; a separator 2.5; a digit 3.3; another letter the letters' pool; a symbol the whole pool.
+    const cost = wordy[i] || /[\s\-_.]/.test(c) ? 2.5 : /[0-9]/.test(c) ? Math.log2(10) : /\p{L}/u.test(c) ? Math.min(perChar, Math.log2(letters)) : perChar
+    tokens.push({ key: fold[i]!, bits: cost })
+    i++
+  }
+  // LZ77 over the tokens: a stretch of 3+ tokens already seen earlier costs 4 bits (where it was copied from), not its length.
+  let bits = 0
+  for (let i = 0; i < tokens.length; ) {
+    let best = 0
+    for (let start = 0; start < i; start++) {
+      let k = 0
+      while (i + k < tokens.length && tokens[start + k]!.key === tokens[i + k]!.key) k++
+      if (k > best) best = k
+    }
+    if (best >= 3) {
+      bits += 4
+      i += best
+      continue
+    }
+    bits += tokens[i]!.bits
+    i++
   }
   bits = Math.round(bits)
   const ok = bits >= MIN_PASSWORD_BITS

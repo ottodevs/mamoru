@@ -166,6 +166,7 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
     },
     onSuccess: (o) => {
       // The waiting passkey is this one from now on: the cached lookup never points back to an older one.
+      void qc.cancelQueries({ queryKey: ['onboarding', 'second-method'] })
       qc.setQueryData(['onboarding', 'second-method'], 'pending' in o ? o.pending : null)
       return qc.invalidateQueries({ queryKey: queryKeys.session })
     },
@@ -235,8 +236,10 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
           onCreated={secondDone}
           onRestart={async () => {
             // The waiting passkey is gone from this device: this session ends (its pending passkey expires on its own,
-            // nothing was created for it) and a new one starts with a new passkey.
-            await api.signOut().catch(() => undefined)
+            // nothing was created for it) and a new one starts with a new passkey. A failed sign-out stops here with its
+            // error (the old session would refuse the new passkey).
+            await api.signOut()
+            await qc.cancelQueries({ queryKey: ['onboarding', 'second-method'] })
             qc.setQueryData(['onboarding', 'second-method'], null)
             setRestarted(true)
             setGo(false)
