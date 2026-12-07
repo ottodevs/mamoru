@@ -261,35 +261,51 @@ function PrivacyToggle({ hidden }: { hidden: boolean }) {
  * token). The token's box is as wide as the longest token (every token stacked in one grid cell, only the chosen one
  * visible), so switching never moves anything. A benchmark the API did not send is not listed.
  */
-export function BenchPicker({ value, options, onPick }: { value: Bench; options: readonly Bench[]; onPick: (b: Bench) => void }) {
+export function BenchPicker({ value: asked, options, onPick }: { value: Bench; options: readonly Bench[]; onPick: (b: Bench) => void }) {
+  // A choice the API stopped sending falls back to the first one listed (USDC), never to an empty token box.
+  const value = options.includes(asked) ? asked : (options[0] ?? 'USDC')
   const [open, setOpen] = useState(false)
   const listId = useId()
   const wrap = useRef<HTMLSpanElement>(null)
   const btn = useRef<HTMLButtonElement>(null)
   const items = useRef<(HTMLButtonElement | null)[]>([])
+  items.current.length = options.length
   const focusAt = (i: number) => items.current[(i + options.length) % options.length]?.focus()
+  const focusChosen = () => focusAt(Math.max(0, options.indexOf(value)))
   const close = (refocus: boolean) => {
     setOpen(false)
     if (refocus) btn.current?.focus()
   }
   // Opened, the chosen benchmark takes the focus (the list is short: no search, no typeahead).
   useEffect(() => {
-    if (open) focusAt(Math.max(0, options.indexOf(value)))
+    if (open) focusChosen()
   }, [open])
+  // While open: a press anywhere outside closes it without picking (pointerdown in the capture phase, so a tap on a
+  // phone and a control that stops propagation both count), and Escape closes it wherever the focus is.
   useEffect(() => {
     if (!open) return
-    const onDown = (e: MouseEvent) => wrap.current && !wrap.current.contains(e.target as Node) && setOpen(false)
-    window.addEventListener('mousedown', onDown)
-    return () => window.removeEventListener('mousedown', onDown)
+    const onDown = (e: PointerEvent) => wrap.current && !wrap.current.contains(e.target as Node) && setOpen(false)
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopPropagation()
+      close(true)
+    }
+    window.addEventListener('pointerdown', onDown, true)
+    window.addEventListener('keydown', onEsc, true)
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true)
+      window.removeEventListener('keydown', onEsc, true)
+    }
   }, [open])
   const onListKey = (e: ReactKeyboardEvent) => {
     const at = items.current.findIndex((el) => el === document.activeElement)
-    if (e.key === 'ArrowDown') focusAt(at + 1)
-    else if (e.key === 'ArrowUp') focusAt(at - 1)
+    if (e.key === 'ArrowDown') focusAt(at < 0 ? 0 : at + 1)
+    else if (e.key === 'ArrowUp') focusAt(at < 0 ? options.length - 1 : at - 1)
     else if (e.key === 'Home') focusAt(0)
     else if (e.key === 'End') focusAt(options.length - 1)
-    else if (e.key === 'Escape') close(true)
-    else if (e.key === 'Tab') return setOpen(false)
+    // Tab leaves from the token: the focus goes back to it first, then the browser moves on from there.
+    else if (e.key === 'Tab') return close(true)
     else return
     e.preventDefault()
     e.stopPropagation()
@@ -305,12 +321,13 @@ export function BenchPicker({ value, options, onPick }: { value: Bench; options:
           aria-haspopup="menu"
           aria-expanded={open}
           aria-controls={open ? listId : undefined}
-          aria-label={`${topRowCopy.benchLabel}: ${topRowCopy.bench[value]}`}
+          aria-label={`${topRowCopy.benchLabel}: ${topRowCopy.benchPrefix} ${topRowCopy.benchToken[value]}`}
           onClick={() => setOpen((o) => !o)}
           onKeyDown={(e) => {
             if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
               e.preventDefault()
-              setOpen(true)
+              if (open) focusChosen()
+              else setOpen(true)
             }
           }}
           data-testid="vs-bench"
@@ -344,7 +361,8 @@ export function BenchPicker({ value, options, onPick }: { value: Bench; options:
                 <span className="ck" aria-hidden="true">
                   {b === value ? '✓' : ''}
                 </span>
-                {topRowCopy.bench[b]}
+                {/* The row says what the line will say once picked. */}
+                {topRowCopy.benchPrefix} {topRowCopy.benchToken[b]}
               </button>
             ))}
           </span>

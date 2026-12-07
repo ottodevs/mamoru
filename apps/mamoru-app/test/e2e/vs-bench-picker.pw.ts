@@ -35,12 +35,20 @@ test('the token picker: one width for every token, keyboard and focus', async ({
     expect(b.page).toBe(false)
     widths.push(b.w)
     ys.push(await pillY())
+    // Open: the list stays inside the viewport and the line does not move.
+    await token.click()
+    const menu = await page.getByTestId('vs-bench-menu').evaluate((el) => {
+      const r = el.getBoundingClientRect()
+      return r.left >= 0 && r.right <= innerWidth && document.documentElement.scrollWidth <= innerWidth
+    })
+    expect(menu).toBe(true)
+    expect((await box()).w).toBe(b.w)
     if (SHOTS) {
       await mkdir(SHOTS, { recursive: true })
-      await token.click()
       await page.screenshot({ path: join(SHOTS, `${test.info().project.name}-${t}-open.png`) })
-      await page.keyboard.press('Escape')
     }
+    await page.keyboard.press('Escape')
+    await expect(token).toBeFocused()
   }
   expect(new Set(widths).size).toBe(1)
   expect(ys, JSON.stringify({ widths, ys })).toEqual([ys[0]!, ys[0]!, ys[0]!])
@@ -58,6 +66,25 @@ test('the token picker: one width for every token, keyboard and focus', async ({
   await expect(page.getByTestId('vs-bench-menu')).toHaveCount(0)
   await expect(token).toBeFocused()
   await expect(token).toHaveAttribute('data-value', 'BTC')
+
+  // End, then Enter picks; Tab from inside the list closes it and moves on from the token, not from the page top.
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('End')
+  await page.keyboard.press('Enter')
+  const last = await token.getAttribute('data-value')
+  expect(last).not.toBe('BTC')
+  await token.focus()
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Tab')
+  await expect(page.getByTestId('vs-bench-menu')).toHaveCount(0)
+  const after = await page.evaluate(() => {
+    const a = document.activeElement
+    const t = document.querySelector('[data-testid="vs-bench"]')!
+    return !!a && a !== document.body && !!(t.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING)
+  })
+  expect(after).toBe(true)
+  await token.click()
+  await page.getByTestId('vs-bench-BTC').click()
 
   // A click outside closes it without picking.
   await token.click()
