@@ -20,6 +20,8 @@ export const CONTROLS = 'button, input, select, textarea, [role="button"], a[hre
 export const VIEW_CONTROLS = [
   '[data-ops-view-end]',
   '[aria-expanded]',
+  // otto/mamoru#520: a toggle of what is shown (hide amounts, a period, an APR window).
+  '[aria-pressed]',
   'summary',
   '.chipbtn',
   '.row-open',
@@ -57,13 +59,16 @@ export function blockedInView(el: ElementLike, origin: string): boolean {
 
 /**
  * Disables every blocked control under `root` now and as the screen changes, and refuses any press or submit that gets
- * through anyway. Returns the function that undoes it.
+ * through anyway. Returns the function that undoes it. otto/mamoru#520: `within` keeps it to one part of the page (the
+ * visitor's example account), and controls inside `allow` stay usable there (the visitor's own ways out).
  */
-export function guardView(root: Document): () => void {
+export function guardView(root: Document, opts: { within?: HTMLElement; allow?: string } = {}): () => void {
   const origin = root.location?.origin ?? ''
+  const scope: ParentNode = opts.within ?? root
+  const blocked = (el: HTMLElement) => (!opts.within || opts.within.contains(el)) && !(opts.allow && el.closest(opts.allow)) && blockedInView(el, origin)
   const disable = () => {
-    for (const el of Array.from(root.querySelectorAll<HTMLElement>(CONTROLS))) {
-      if (!blockedInView(el, origin)) continue
+    for (const el of Array.from(scope.querySelectorAll<HTMLElement>(CONTROLS))) {
+      if (!blocked(el)) continue
       if ('disabled' in el && !(el as HTMLButtonElement).disabled) (el as HTMLButtonElement).disabled = true
       if (el.getAttribute('aria-disabled') !== 'true') el.setAttribute('aria-disabled', 'true')
       if (el.tagName === 'A' && el.getAttribute('tabindex') !== '-1') el.setAttribute('tabindex', '-1')
@@ -71,20 +76,21 @@ export function guardView(root: Document): () => void {
   }
   const refuse = (e: Event) => {
     const t = e.target as HTMLElement | null
-    if (t && typeof t.closest === 'function' && blockedInView(t, origin)) {
+    if (t && typeof t.closest === 'function' && blocked(t)) {
       e.preventDefault()
       e.stopPropagation()
     }
   }
   const observer = new MutationObserver(disable)
-  observer.observe(root.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['disabled', 'href'] })
+  observer.observe(opts.within ?? root.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['disabled', 'href'] })
   disable()
   const events = ['click', 'submit', 'keydown', 'beforeinput', 'pointerdown'] as const
   for (const e of events) root.addEventListener(e, refuse, true)
-  root.documentElement.dataset.readOnly = 'true'
+  const marked = opts.within ?? root.documentElement
+  marked.dataset.readOnly = 'true'
   return () => {
     observer.disconnect()
     for (const e of events) root.removeEventListener(e, refuse, true)
-    delete root.documentElement.dataset.readOnly
+    delete marked.dataset.readOnly
   }
 }

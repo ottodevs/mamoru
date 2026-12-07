@@ -46,6 +46,7 @@ import { DepositDetails, hasMoney } from './add-money.tsx'
 import { fundsElsewhere, WrongNetwork } from '../components/other-chain-notice.tsx'
 import { DepositFirst, depositFirstCopy, EmptyPointer } from '../components/deposit-first.tsx'
 import { emptyAccount, nothingToWithdraw, opOnItsWay, type EmptyAccount } from '../lib/empty-account.ts'
+import { useExampleFrame } from '../lib/example-frame.ts'
 import { ExampleAccount, exampleCopy, ExampleNotice } from '../components/example-account.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
 import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
@@ -2138,7 +2139,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#475: REPORT and its period card on Portfolio, while the /ops flag user_report covers the account.
   const report = tab === 'portfolio' && sessionData?.userReport === true && chain.chainId === BASE_SLEEVE.chainId ? <ReportAction key={accountKey} accountKey={accountKey} since={vsIdle.data?.since ?? null} /> : undefined
   const shownActions = headActions({ tab, example, empty, noWithdraw })
-  const head = <TabHead tab={tab} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
+  // otto/mamoru#520: the visitor's example account is this page with the visitor's header (the greeting, OPEN ACCOUNT).
+  const exampleFrame = useExampleFrame()
+  const head = exampleFrame ? exampleFrame.head(tab) : <TabHead tab={tab} actions={shownActions === 'none' ? null : { onAdd: addMoney, onWithdraw: shownActions === 'both' ? () => withdraw() : null, ...actionsOff, report }} />
   const engineStatusShown = whole ? shownStatus(plan, whole.f, rejoin) : null
   const engineShown = engineStatusShown?.line ?? null
   // No live read and no past one: said in the frame. Waiting for the first read: a placeholder in the tab.
@@ -2281,6 +2284,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         </>
       )}
       {head}
+      {exampleFrame && tab !== 'stats' ? exampleFrame.notice : null}
       {tab === 'portfolio' ? (
         skeleton && !past ? (
           skeleton

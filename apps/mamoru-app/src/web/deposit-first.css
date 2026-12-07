@@ -56,6 +56,22 @@
 .frame-wrap { display: contents; }
 .frame-wrap[data-example] > * { opacity: .55; }
 
+/* otto/mamoru#520 (Brais's mockup of 3 Dec, v27): the example account's notice is one line in a yellow tag, flat, right
+   above the tab's content; the button that opens the example wears the same tag. */
+.ex-tag { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 2px; width: fit-content; max-width: 100%; box-sizing: border-box; margin: 28px 0 14px; padding: 4px 10px; border: 1px solid #e3c98f; background: #f5e8cc; font-family: var(--font-mono); font-size: 11px; line-height: 1.5; letter-spacing: .16em; text-transform: uppercase; color: #8a5a14; }
+.ex-tag-exit { all: unset; cursor: pointer; text-decoration: underline; text-decoration-color: #e3c98f; text-underline-offset: 3px; }
+.ex-tag-exit:hover { text-decoration-color: currentColor; }
+.ex-tag-exit:focus-visible, .ex-ask:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
+.ex-ask { all: unset; box-sizing: border-box; cursor: pointer; flex: 0 0 auto; padding: 10px 16px; border: 1px solid #e3c98f; background: #f5e8cc; font-family: var(--font-mono); font-size: 12px; letter-spacing: .16em; text-transform: uppercase; color: #8a5a14; text-align: center; }
+.ex-ask:hover { border-color: #8a5a14; }
+.ex-tag + .panel-v2, .ex-tag ~ .tab-history > .panel-v2 { margin-top: 0; padding-top: 0; border-top: 0; }
+@media (max-width: 760px) {
+  .ex-tag { margin-top: 24px; font-size: 10px; letter-spacing: .12em; }
+  .ex-tag-sep { display: none; }
+  .ex-tag-exit { flex-basis: 100%; margin-top: 2px; }
+  .df-pointer .ex-ask { flex: 1 1 100%; }
+}
+
 /* otto/mamoru#520: the visitor's tabs keep the gap a tab's content has under its header. */
 [data-visitor] .tab-head + .ex, [data-visitor] .tab-head + .df-pointer { margin-top: 28px; }
 @media (max-width: 760px) { [data-visitor] .tab-head + .ex, [data-visitor] .tab-head + .df-pointer { margin-top: 24px; } }

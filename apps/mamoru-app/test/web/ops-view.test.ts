@@ -61,6 +61,8 @@ describe('read-only view guard', () => {
       el('button', { 'aria-expanded': 'false' }),
       el('button', { class: 'row-open', 'aria-haspopup': 'dialog' }),
       el('button', { class: 'chipbtn' }),
+      // otto/mamoru#520: a toggle of what is shown (hide amounts, a period, an APR window).
+      el('button', { 'aria-pressed': 'false' }),
       el('button', { 'aria-label': 'Close' }),
       el('button', { 'data-ops-view-end': '' }),
       el('summary'),

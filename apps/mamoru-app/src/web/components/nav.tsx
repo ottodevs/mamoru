@@ -5,6 +5,7 @@
 import { Link } from '@tanstack/react-router'
 import type { ReactNode } from 'react'
 import { useConfig, useSession, visitorExampleOn } from '../api/queries.ts'
+import { useExampleFrame } from '../lib/example-frame.ts'
 import { shortAddress } from '../lib/passkey.ts'
 import { logOutCopy, useLogOut } from '../lib/use-log-out.ts'
 import { LogOutIcon, SettingsMenu } from './settings-menu.tsx'
@@ -43,12 +44,18 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
   const session = useSession()
   const configRead = useConfig()
   const config = configRead.data
-  const visitor = visitorExampleOn(configRead) && session.isSuccess && !session.data?.accountKey
-  const tabs = tabsFor(!!session.data?.accountKey, visitor)
+  // otto/mamoru#520: the visitor's example account has the account's screens and the visitor's top bar (SIGN IN).
+  const example = useExampleFrame()
+  const accountKey = example ? undefined : session.data?.accountKey
+  const visitor = !!example || (visitorExampleOn(configRead) && session.isSuccess && !accountKey)
+  const tabs = tabsFor(!!accountKey, visitor)
+  if (example) {
+    live = undefined
+    onSignIn = example.onSignIn
+  }
   // otto/mamoru#531: with signin_env_hint on for this host, the signed-in account and its environment, before LOG OUT.
   const envHint = config?.envHint
-  const address = session.data?.accountKey ? session.data.address : undefined
-  const accountKey = session.data?.accountKey
+  const address = accountKey ? session.data?.address : undefined
   // otto/mamoru#493, behind the /ops flag account_security: the security panel, mounted once here (every tab has this bar).
   const security = !!accountKey && session.data?.accountSecurity === true
   return (
@@ -68,7 +75,7 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
           {accountKey ? session.data?.settingsMenu ? <SettingsMenu accountKey={accountKey} canLock={session.data.readOnly !== true} {...(security ? { security: { address: session.data.address, kitSaved: session.data.recoverySaved } } : {})} /> : <LogOut /> : null}
           {visitor ? (
             onSignIn ? (
-              <button type="button" className="log-out" onClick={onSignIn} data-testid="nav-signin">
+              <button type="button" className="log-out" onClick={onSignIn} data-testid="nav-signin" data-example-allow="">
                 {navCopy.signIn}
               </button>
             ) : (

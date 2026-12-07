@@ -6,13 +6,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { tabsFor, type Tab } from '../../src/web/components/tabs.tsx'
+import { TabHead, tabsFor, type Tab } from '../../src/web/components/tabs.tsx'
 import { greeting, VisitorView } from '../../src/web/components/visitor.tsx'
+import VisitorExample from '../../src/web/components/visitor-example.tsx'
 import { fixtureClient, fixtureConfig } from '../../src/web/fixtures/client.ts'
 import { fixtureStats } from '../../src/web/fixtures/stats.ts'
 import { buildRouter } from '../../src/web/router.tsx'
 import { cardOf, pageOf, visitorAutoCard, type AuthCard } from '../../src/web/routes/index.tsx'
-import { render } from './render.ts'
+import { count, render } from './render.ts'
 
 // otto/mamoru#520: a visitor without an account, behind the /ops flag visitor_example (AppConfig.visitorExample).
 
@@ -117,27 +118,65 @@ describe('the example, only when asked for, always under its notice', () => {
       expect(html).not.toContain('10,000.00')
     }
   })
-  test('asked: the notice on every tab, with the way to open an account and the way out', async () => {
-    for (const t of ['portfolio', 'positions', 'history', 'stats'] as const) {
-      const { html, text } = await view(t, true)
-      expect(html).toContain('data-testid="example-notice"')
-      expect(text).toContain('This is an example account: 10,000 USDC at Mamoru\'s real rates, not your money.')
-      expect(text).toContain('Open account')
+  test('asked: the example\'s own screens (loaded on demand); Stats stays the public Stats, without the notice', async () => {
+    const stats = await view('stats', true)
+    expect(stats.html).not.toContain('data-testid="example-notice"')
+    expect(stats.html).not.toContain('data-testid="visitor-example"')
+    expect(count(stats.html, 'data-testid="visitor-open"')).toBe(1)
+    // The account screens load on demand: their loading look under the visitor's header, one OPEN ACCOUNT.
+    const portfolio = await view('portfolio', true)
+    expect(portfolio.html).toContain('data-testid="tab-skeleton"')
+    expect(count(portfolio.html, 'data-testid="visitor-open"')).toBe(1)
+  })
+})
+
+// otto/mamoru#520 (Ot, 7 Dec): the example is the account's real screens on the Lab replay, read-only.
+const NOW = Date.UTC(2026, 11, 7, 12, 0)
+async function example(tab: Tab) {
+  const qc = client(on)
+  const head = (t: Tab) => <TabHead tab={t} title={t === 'portfolio' ? greeting(9) : undefined} end={<button type="button" className="tr-btn dark" data-testid="visitor-open" data-example-allow="">Open account</button>} />
+  const router = createRouter({ routeTree: createRootRoute({ component: () => <VisitorExample tab={tab} head={head} onExit={() => {}} onSignIn={() => {}} now={NOW} /> }), history: createMemoryHistory({ initialEntries: ['/'] }) })
+  await router.load()
+  return render(
+    <ApiContext.Provider value={fixtureClient}>
+      <QueryClientProvider client={qc}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    </ApiContext.Provider>,
+  )
+}
+
+describe('the example account: the real screens, read-only', () => {
+  test('every account tab: the visitor\'s header with one OPEN ACCOUNT, the notice under it, SIGN IN, no owner action', async () => {
+    for (const t of ['portfolio', 'positions', 'history'] as const) {
+      const { html, text } = await example(t)
+      expect(count(html, 'data-testid="example-notice"')).toBe(1)
+      expect(text).toContain('Example account · opened 7 Nov 2026 · 10,530 USDC')
       expect(text).toContain('Exit example')
-      // The notice comes before anything on the tab.
-      expect(html.indexOf('example-notice')).toBeLessThan(html.indexOf('data-testid="tab-head"'))
+      expect(count(html, 'data-testid="visitor-open"')).toBe(1)
+      expect(html).toContain('data-testid="nav-signin"')
+      expect(html).not.toContain('data-testid="log-out"')
+      expect(text).not.toMatch(/Add capital|Withdraw/i)
+      expect(html).not.toContain('data-testid="example-add"')
+      // The notice sits under the header, before the tab's content.
+      expect(html.indexOf('data-testid="tab-head"')).toBeLessThan(html.indexOf('example-notice'))
     }
   })
-  test('Portfolio: value, APR and where the money sits, from Stats', async () => {
-    const { html, text } = await view('portfolio', true)
-    expect(html).toContain('data-testid="example-account"')
-    expect(text).toContain('10,000.00 USDC')
-    expect(text).toContain(`${fixtureStats.snapshots.apr30d!.value.toFixed(1)}%`)
-    expect(text).toContain('Good morning!')
+  test('Portfolio: the replay\'s value, vs. idle and APRs, never a round 10,000', async () => {
+    const { text } = await example('portfolio')
+    expect(text).toContain('10,772.82')
+    expect(text).toContain('10,530.00')
+    expect(text).not.toContain('10,000')
   })
-  test('Positions: the shares applied to the example; History: no history', async () => {
-    expect((await view('positions', true)).html).toContain('data-testid="example-places"')
-    expect((await view('history', true)).text).toContain('An example account has no history.')
+  test('Positions: the five positions the replay holds at its end, with Working capital', async () => {
+    const { html, text } = await example('positions')
+    expect(count(html, 'data-testid="position"')).toBe(5)
+    expect(text).toContain('USDC / cbBTC pool')
+    expect(text).toContain('10,754.12')
+  })
+  test('History: the replay\'s operations, newest first', async () => {
+    const { text } = await example('history')
+    expect(text).toContain('Collected fees from USDC/cbBTC')
   })
 })
 
@@ -156,10 +195,10 @@ describe('review of PR 534', () => {
     expect(html).not.toContain('nav-signin')
     expect(html).not.toContain('visitor-')
   })
-  test('Stats offers the example too, and shows the notice once asked', async () => {
+  test('Stats offers the example too; once asked, Stats has no notice (it is every account, not the example)', async () => {
     expect((await view('stats', false)).html).toContain('data-testid="visitor-example"')
     const asked = await view('stats', true)
-    expect(asked.html).toContain('data-testid="example-notice"')
+    expect(asked.html).not.toContain('data-testid="example-notice"')
     expect(asked.html).not.toContain('data-testid="visitor-example"')
   })
   test('a card open: the page and the bottom bar behind it are inert; no card: nothing inert', async () => {
