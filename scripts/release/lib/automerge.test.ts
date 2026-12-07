@@ -16,6 +16,7 @@ const pr = (over: Partial<Pr> = {}): Pr => ({
   body: body('None'),
   files: ['docs/process/releasing.md', 'apps/mamoru-operator/test/state.test.ts'],
   comments: [{ author: 'ottodevs', body: verdict('APTO', H) }],
+  otGate: [],
   ...over,
 })
 

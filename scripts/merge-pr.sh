@@ -136,6 +136,9 @@ if [ -n "${MAMORU_PREPUSH_CHECK:-}" ]; then
     || { echo "refusing: PR #$pr is no longer eligible for automerge" >&2; exit 1; }
 fi
 
+# Ot's OK again right before main moves (mamorusan-bridge#12): an approval removed or a needs-ot added while CI ran stops it.
+bun "$root/scripts/release/ot-gate.ts" "$pr" || { echo "refusing: PR #$pr waits for Ot's OK (bun run ot-gate $pr)" >&2; exit 1; }
+
 # Not forced: if main moved since the fetch above (another machine merged), this push is not a fast-forward and git
 # refuses it, so nothing lands on a main the overlap check did not see.
 git -C "$tmp" push -q origin "$new_head:refs/heads/main"

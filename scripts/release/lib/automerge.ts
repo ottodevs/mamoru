@@ -50,7 +50,7 @@ export type Pr = {
   files: string[]
   comments: Comment[]
   /** Reasons from lib/ot-gate.ts (Ot's OK on work someone else asked for); filled by the caller that read Forgejo. */
-  otGate?: string[]
+  otGate: string[]
 }
 
 /** Why this pull request cannot merge without a coordinator; empty when it can. `closed` is the queue's state. */
@@ -72,7 +72,7 @@ export function blockers(pr: Pr, owner: string, closed?: Closed): string[] {
   if (!deployNotesNone(pr.body)) out.push('deploy notes are not "None"')
   if (pr.files.length === 0) out.push('no files')
   out.push(...coordinatorReasons(pr.files))
-  out.push(...(pr.otGate ?? []))
+  out.push(...pr.otGate)
   return out
 }
 
