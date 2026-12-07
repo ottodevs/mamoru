@@ -322,10 +322,11 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   routes.post('/:accountKey/guardian', async (c) => {
     const row = await homeRow(c)
     if (row instanceof Response) return row
-    // Checked again at the send: the flags may have been withdrawn since the challenge (#512 review round 2).
-    if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
     const body = await readJson(c)
     if (body instanceof Response) return body
+    // Checked again at the send, after the body has arrived: the flags may have been withdrawn since the challenge, or
+    // while the request was uploading (#512 review rounds 2 and 3).
+    if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
     const r = await operatorCall(c, row, 'POST', 'guardian', JSON.stringify(body))
     return r instanceof Response ? r : pass(r)
   })
