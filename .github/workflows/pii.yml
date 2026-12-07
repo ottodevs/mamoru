@@ -13,6 +13,9 @@ permissions:
 
 jobs:
   pii:
+    # Membership oracle: an untrusted author could probe which values are on the list through the findings. PRs from
+    # anyone but the owner, members and collaborators are not checked here; the push check on main/beta still covers them.
+    if: github.event_name == 'push' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
