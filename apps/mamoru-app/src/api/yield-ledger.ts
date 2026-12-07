@@ -5,6 +5,7 @@
 import { metricsSignature } from '@mamoru/operator-auth'
 import type { Db, DbValue } from './env.ts'
 import { writeIncome, type AccountVaultWire, type IncomeEventWire } from './income-ledger.ts'
+import type { VaultSampleBlocks } from './vault-price.ts'
 import { writeSavings } from './savings-ledger.ts'
 import type { AccountSavings } from '@mamoru/domain'
 import { writeFlows, type FlowWire } from './flows-ledger.ts'
@@ -468,15 +469,18 @@ export async function writeReceipts(db: Db, snapshot: SnapshotWire, now: Date): 
   }
 }
 
-/** One cron tick: pull the operator's snapshot and write everything it can. No-op, never throws, when the operator answers nothing (loop off, not reachable, or no read yet). */
-export async function pullYieldLedger(db: Db, operatorUrl: string, operatorSecret: string, fetcher: OperatorFetch, now: Date): Promise<{ accounts: number; positions: number } | null> {
+/**
+ * One cron tick: pull the operator's snapshot and write everything it can. No-op, never throws, when the operator answers nothing (loop off, not reachable, or no read yet).
+ * `blocks` (otto/mamoru#577): the vault price resolver the repair pass uses for block-less samples; absent, they stay as they are.
+ */
+export async function pullYieldLedger(db: Db, operatorUrl: string, operatorSecret: string, fetcher: OperatorFetch, now: Date, blocks?: VaultSampleBlocks): Promise<{ accounts: number; positions: number } | null> {
   const snapshot = await fetchSnapshot(operatorUrl, operatorSecret, fetcher)
   if (!snapshot) return null
   const accounts = await writeAccountSnapshot(db, snapshot, now)
   const positions = await writeYieldLedger(db, snapshot, now)
   await writeWorkedSamples(db, snapshot, now)
   await writeReceipts(db, snapshot, now)
-  await writeIncomeSafely(db, snapshot, now)
+  await writeIncomeSafely(db, snapshot, now, blocks)
   await writeFlowsSafely(db, snapshot, now)
   await writePrincipalSafely(db, snapshot, now)
   await writeStatsFactsSafely(db, snapshot, now)
@@ -506,9 +510,9 @@ async function writeSavingsSafely(db: Db, snapshot: SnapshotWire, now: Date): Pr
  * spec 012 HRV-R5: income events and vault samples (income-ledger.ts), after the receipts its day backfill reads. A
  * failure (the tables not migrated yet) is logged and leaves every other table of the pull written.
  */
-async function writeIncomeSafely(db: Db, snapshot: SnapshotWire, now: Date): Promise<void> {
+async function writeIncomeSafely(db: Db, snapshot: SnapshotWire, now: Date, blocks?: VaultSampleBlocks): Promise<void> {
   try {
-    await writeIncome(db, snapshot, now, (chainId, address) => resolveAccount(db, chainId, address))
+    await writeIncome(db, snapshot, now, (chainId, address) => resolveAccount(db, chainId, address), blocks)
   } catch (e) {
     console.error('yield-ledger: income not written', e instanceof Error ? e.message : String(e))
   }

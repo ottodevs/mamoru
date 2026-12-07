@@ -8,6 +8,7 @@ import { runOperatorLinkWatch } from './api/operator-link-watch.ts'
 import { runRecoveryWatch } from './api/recovery-watch.ts'
 import { refreshStatsView } from './api/stats/routes.ts'
 import { pullWorkedSamples, pullYieldLedger, type OperatorFetch } from './api/yield-ledger.ts'
+import { vaultSampleBlocksFromEnv } from './api/vault-price.ts'
 
 // mamoru-app Worker (plan §19.1): /api/* runs here first; everything else is the SPA from ASSETS.
 const app = createApp()
@@ -32,7 +33,8 @@ export async function runYieldLedger(env: Env, fetcher: OperatorFetch = (input, 
   try {
     // Inside the try: a D1 read that fails skips this run like any other error, it never fails the cron.
     if (!(await flags.read()).flags.yield_ledger) return
-    await pullYieldLedger(env.DB, env.OPERATOR_URL, env.OPERATOR_SECRET, fetcher, new Date())
+    // otto/mamoru#577: block-less vault samples get their block and a cross-checked price in the repair pass.
+    await pullYieldLedger(env.DB, env.OPERATOR_URL, env.OPERATOR_SECRET, fetcher, new Date(), vaultSampleBlocksFromEnv(env, fetcher) ?? undefined)
   } catch (e) {
     console.error('yield-ledger: cron run failed', e instanceof Error ? e.message : String(e))
   }

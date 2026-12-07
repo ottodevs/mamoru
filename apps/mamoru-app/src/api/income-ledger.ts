@@ -9,6 +9,7 @@
 //   shrinks to 0 once the operator has re-read that day's receipts), and the first sample of a vault.
 import type { Db } from './env.ts'
 import type { SnapshotWire } from './yield-ledger.ts'
+import type { VaultSampleBlocks } from './vault-price.ts'
 
 export type IncomeEventWire = { id: string; t: number; source: 'harvest' | 're-range'; usdc?: string }
 export type VaultFlowWire = { vault: string; kind: 'deposit' | 'withdraw'; assets: string; shares: string; logIndex: number; id: string; t: number; block?: number }
@@ -104,7 +105,17 @@ const UPSERT_EVENT = `INSERT INTO yield_ledger_income (event_id, chain_id, accou
  * writes only what is new or newly priced. Vault samples are written for safes this snapshot read; a vault the
  * previous sample held and this one does not gets a zero sample, so the yield up to its last withdrawal is counted.
  */
-export async function writeIncome(db: Db, snapshot: SnapshotWire & { receipts?: { safe: string; events?: IncomeEventWire[]; vault?: AccountVaultWire }[] }, now: Date, resolve: Resolve): Promise<{ events: number; samples: number }> {
+/**
+ * `blocks` (otto/mamoru#577): gives a block-less sample the block its state was read at, proven on chain with its
+ * price cross-checked (vault-price.ts), for rows the repair pass cannot measure by time. Absent: those rows stay null.
+ */
+export async function writeIncome(
+  db: Db,
+  snapshot: SnapshotWire & { receipts?: { safe: string; events?: IncomeEventWire[]; vault?: AccountVaultWire }[] },
+  now: Date,
+  resolve: Resolve,
+  blocks?: VaultSampleBlocks,
+): Promise<{ events: number; samples: number }> {
   const t = Math.floor(Date.parse(snapshot.readAt) / 1000)
   if (!Number.isFinite(t)) return { events: 0, samples: 0 }
   const readBlock = Number(snapshot.block)
@@ -169,7 +180,7 @@ export async function writeIncome(db: Db, snapshot: SnapshotWire & { receipts?: 
         }
       }
       // Rows left not counted while a receipt was unread are measured again once every flow is known.
-      if (allFlows !== null && allFlows.length) stmts.push(...(await repairVaultRows(db, chainId, account.accountKey, allFlows, at)))
+      if (allFlows !== null && allFlows.length) stmts.push(...(await repairVaultRows(db, chainId, account.accountKey, allFlows, at, blocks && { blocks, safe: address })))
       // While a receipt is unread, a vault this pull cannot see (left before any sample) may have earned: one not-counted
       // row says so until the flows are known, then it is closed at 0 (the vaults themselves are counted above).
       const pending = `vault-pending:${chainId}:${account.accountKey}`
@@ -199,8 +210,10 @@ export const REPAIR_PER_PULL = 100
  * account is known: an interval from its two samples, a first sample from its own. Rows that stay unmeasurable stay null.
  * REPAIR_PER_PULL at a time, picked at random so rows that stay unmeasurable never hold the rest back: a long unread
  * period (1,183 rows for one account) drains over a few pulls.
+ * otto/mamoru#577: a row still not measurable whose samples lack a block gets their blocks from `chain` (proven on
+ * chain, price cross-checked; null when not verified) and is measured again with them.
  */
-async function repairVaultRows(db: Db, chainId: number, accountKey: string, flows: readonly VaultFlowWire[], at: string) {
+async function repairVaultRows(db: Db, chainId: number, accountKey: string, flows: readonly VaultFlowWire[], at: string, chain?: { blocks: VaultSampleBlocks; safe: string }) {
   const nulls = (
     await db
       .prepare("SELECT event_id, source, t_s, from_s FROM yield_ledger_income WHERE chain_id = ? AND account_key = ? AND usd IS NULL AND (event_id LIKE 'vault:%' OR event_id LIKE 'vault-backfill:%') ORDER BY RANDOM() LIMIT ?")
@@ -214,16 +227,22 @@ async function repairVaultRows(db: Db, chainId: number, accountKey: string, flow
     const sample = (t: number) => db.prepare('SELECT block, shares, value_usdc FROM yield_ledger_vault_samples WHERE chain_id = ? AND account_key = ? AND vault = ? AND t_s = ?').bind(chainId, accountKey, vault, t).first<{ block: number | null; shares: string; value_usdc: number }>()
     const nowS = await sample(row.t_s)
     if (!nowS) continue
-    let usd: bigint | null
-    if (row.source === 'vault-yield' && row.from_s !== null) {
-      const prevS = await sample(row.from_s)
-      if (!prevS) continue
-      const prevAt: SampleAt = { t: row.from_s, block: prevS.block }
-      const nowAt: SampleAt = { t: row.t_s, block: nowS.block }
-      usd = vaultYield({ ...prevAt, shares: BigInt(prevS.shares), value: BigInt(prevS.value_usdc), explained: explainedAt(vf, prevAt) }, { ...nowAt, shares: BigInt(nowS.shares), value: BigInt(nowS.value_usdc), explained: explainedAt(vf, nowAt) }, vf)
-    } else {
-      const nowAt: SampleAt = { t: row.t_s, block: nowS.block }
-      usd = firstVaultIncome(BigInt(nowS.shares), BigInt(nowS.value_usdc), explainedAt(vf, nowAt), vf, nowAt)
+    const prevS = row.source === 'vault-yield' && row.from_s !== null ? await sample(row.from_s) : null
+    if (row.source === 'vault-yield' && !prevS) continue
+    const measure = (prevBlock: number | null, nowBlock: number | null): bigint | null => {
+      const nowAt: SampleAt = { t: row.t_s, block: nowBlock }
+      if (!prevS) return firstVaultIncome(BigInt(nowS.shares), BigInt(nowS.value_usdc), explainedAt(vf, nowAt), vf, nowAt)
+      const prevAt: SampleAt = { t: row.from_s!, block: prevBlock }
+      return vaultYield({ ...prevAt, shares: BigInt(prevS.shares), value: BigInt(prevS.value_usdc), explained: explainedAt(vf, prevAt) }, { ...nowAt, shares: BigInt(nowS.shares), value: BigInt(nowS.value_usdc), explained: explainedAt(vf, nowAt) }, vf)
+    }
+    let usd = measure(prevS?.block ?? null, nowS.block)
+    if (usd === null && chain && (nowS.block === null || (prevS && prevS.block === null))) {
+      const blockOf = async (t: number, s: { block: number | null; shares: string; value_usdc: number }) =>
+        s.block ?? (await chain.blocks.blockFor(db, { chainId, accountKey, vault, t }, chain.safe, { shares: BigInt(s.shares), value: BigInt(s.value_usdc) }, vf, at))
+      const nowBlock = await blockOf(row.t_s, nowS)
+      const prevBlock = prevS ? await blockOf(row.from_s!, prevS) : null
+      // Only a sample proven on chain gets a block: one left without keeps the row not counted.
+      if (nowBlock !== null && (!prevS || prevBlock !== null)) usd = measure(prevBlock, nowBlock)
     }
     if (usd !== null) out.push(db.prepare('UPDATE yield_ledger_income SET usd = ?, updated_at = ? WHERE event_id = ? AND usd IS NULL').bind(Number(usd), at, row.event_id))
   }

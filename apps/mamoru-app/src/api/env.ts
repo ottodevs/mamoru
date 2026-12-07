@@ -37,8 +37,11 @@ export type Env = {
   // separated by commas, tried in order (docs/process/rpc-providers.md). Unset: nothing is read.
   ETHEREUM_RPC_URLS?: string
   // Secrets, optional (otto/mamoru#238): read-only RPC pools of Base and Monad, same format as ETHEREUM_RPC_URLS (https
-  // URLs separated by commas or spaces, at most three, tried in order). Used only for the balance read the funding route
+  // URLs separated by commas or spaces, at most three, tried in order). Used for the balance read the funding route
   // answers with while the operator is unreachable (accounts/chain-funding.ts). Unset: that route answers as before.
+  // otto/mamoru#577: BASE_RPC_URLS also serves the vault price resolver (vault-price.ts), which reads past blocks: its
+  // providers must keep archive state. Every provider it holds is one cross-check of the price; unset, block-less vault
+  // samples stay as they are.
   BASE_RPC_URLS?: string
   MONAD_RPC_URLS?: string
   // Rate Limiting binding for those reads, per account (wrangler.jsonc `ratelimits`). Absent in tests and local runs.

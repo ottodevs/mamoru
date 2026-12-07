@@ -84,8 +84,10 @@
         "LIVE_FUNDS": "1",
         "STOP_REFUND_POLICY": "8453:0x8F7D5E4F206a91c58132b8f88c629b45d8dcb5A0:1000000000,143:0xE41175b9CEBD25b9F45B745C922002BC052B5C88:1000000000000"
         // Same D1 and operator as prod (see the canary note above): the `yield_ledger` ops flag is one row in the
-        // shared D1, so flipping it on from /ops turns the cron on for both envs at once. Both pulling is harmless
-        // (the writer upserts, it does not duplicate rows), it only doubles the read.
+        // shared D1, so flipping it on from /ops turns the cron on for both envs at once. Both pulling doubles the read
+        // and does not duplicate rows (the writer upserts), but whichever Worker pulls first writes a vault sample, so
+        // while the two run different ledger code the older one's rows win: a production Worker older than #518 wrote
+        // samples without their block (otto/mamoru#577). The repair pass gives such samples their block on chain.
       },
       "triggers": { "crons": ["*/10 * * * *"] },
       "ratelimits": [

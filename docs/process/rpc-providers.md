@@ -7,6 +7,7 @@ token is ever written in this repository, in a ticket or in a log.
 |---|---|---|---|
 | Operator | Base (8453) | `RPC_URL`, `MAMORU_RPC_FALLBACKS`, `MAMORU_RPC_TRUSTED` in the operator env file | Alchemy, then QuickNode, then public nodes (never for decision reads) |
 | App Worker (`mamoru-app`, `mamoru-app-beta`) | Ethereum (1), read-only, wrong-network notice | secret `ETHEREUM_RPC_URLS` | Alchemy, then QuickNode |
+| App Worker (`mamoru-app`, `mamoru-app-beta`) | Base (8453), read-only: funding balance while the operator is down; vault share price at a past block for block-less ledger samples (otto/mamoru#577) | secret `BASE_RPC_URLS` | Keyed archive providers only. Each one is a cross-check of the price: two of them make the reading independent of one provider |
 
 ## Operator: quotas, budgets and the read spread
 
