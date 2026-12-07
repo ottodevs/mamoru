@@ -138,7 +138,10 @@ which grow every block, so the same failing harvest is proposed and simulated ev
 - **HEA-B3. Re-arm.** A stuck key is proposed again only after a state change: a different fingerprint of (the whole
   policy, hashed with every setting, so a retune under the same policy id counts; the account's positions on that pool
   as tokenId, ticks and liquidity), or a new engine process (a deploy or restart: the state is in memory, and a deploy is
-  how a fix arrives). Fees, prices and block numbers are not part of the fingerprint. On re-arm the count starts at zero.
+  how a fix arrives). Fees, prices and block numbers are not part of the fingerprint. Every review checks every stuck
+  key, proposed or not, so a key whose position is gone (a re-range minted another) does not stay stuck. An inclusion
+  of the key clears it. On re-arm the count starts at zero. An exit that keeps failing stays one episode (its `since`
+  does not move), so it pages once.
 - **HEA-B4. Persisted as discarded.** The operator maps the engine's `discarded` to a stored `discarded` state (today
   `ENGINE_STATE.discarded = null`, so the row stays `proposed`), with its code. `OpView.state` gains `discarded`.
   A discard identical to the row right before it (same kind, step, pool and code) folds into that row's `count`, as
@@ -147,7 +150,7 @@ which grow every block, so the same failing harvest is proposed and simulated ev
   carries them, so `/ops` lists them with their code.
 - **HEA-B5. Visible in /ops.** While any key is held as stuck, the account's engine health snapshot carries
   `waitCode = REVIEW_STUCK` and `waitSince`, whatever the latest review decided, which already reach `/ops` (D1 `operator_metrics_latest`). The operator's `/metrics` also carries
-  `stuck: [{ key, code, count, since, detail }]` and `simDiscardsLastHour`; the app stores only the fields it parses
+  `stuck: [{ key, code, count, since, detail, holds }]` and `simDiscardsLastHour`; the app stores only the fields it parses
   today, so showing those two in the `/ops` console is a follow-up in the app, not needed for this ticket.
 
 ## Part 4. One alert per stuck account (PR B)

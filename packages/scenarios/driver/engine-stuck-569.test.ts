@@ -16,7 +16,8 @@ const obs = (over: Partial<typeof position> = {}, ts = 1_796_000_000n) => ({ pos
 
 type Internals = {
   noteOutcome: (op: OpRecord, o: Observation) => void
-  stuckHolds: (p: Proposal, o: Observation) => boolean
+  stuckHolds: (p: Proposal) => boolean
+  pruneStuck: (o: Observation) => void
   includedAgain: (op: OpRecord) => void
 }
 
@@ -48,7 +49,8 @@ function setup() {
     i.noteOutcome(op, o)
     return op
   }
-  const held = (o = obs(), p: Proposal = harvest) => i.stuckHolds(p, o)
+  /** What decideAndRun asks at the start of a review: prune on this observation, then is this proposal held. */
+  const held = (o = obs(), p: Proposal = harvest) => (i.pruneStuck(o), i.stuckHolds(p))
   return { engine, i, review, held }
 }
 
@@ -141,6 +143,25 @@ describe('repeated identical simulation discards (otto/mamoru#569)', () => {
     for (let k = 0; k < SIM_DISCARD_STUCK_AFTER; k++) review('EHG_SIM_REVERT', obs(), 'discarded', reduce)
     expect(engine.stuck()).toEqual([expect.objectContaining({ key: stuckKeyOf(reduce), holds: false })])
     expect(held(obs(), reduce)).toBe(false)
+    // It keeps failing every review: one episode, its start unchanged, so the operator pages once (review of #575, round 2).
+    review('EHG_SIM_REVERT', obs({}, 1_796_009_000n), 'discarded', reduce)
+    review('EHG_SIM_REVERT', obs({}, 1_796_018_000n), 'discarded', reduce)
+    expect(engine.stuck()).toEqual([expect.objectContaining({ count: SIM_DISCARD_STUCK_AFTER + 2, since: 1_796_000_000n })])
+    // It lands: no longer stuck.
+    review(null, obs(), 'confirmed', reduce)
+    ;(engine as unknown as Internals).includedAgain(engine.journal.ops.at(-1)!)
+    expect(engine.stuck()).toEqual([])
+  })
+
+  test('a stuck key whose position is gone (a re-range minted another) is re-armed on the next review, proposed or not (review of #575, round 2)', () => {
+    const { engine, review } = setup()
+    const i = engine as unknown as Internals
+    for (let k = 0; k < SIM_DISCARD_STUCK_AFTER; k++) review('EHG_SIM_DELTA_MISMATCH')
+    expect(engine.stuck()).toHaveLength(1)
+    i.pruneStuck(obs())
+    expect(engine.stuck()).toHaveLength(1)
+    i.pruneStuck(obs({ tokenId: 6_800_000n }))
+    expect(engine.stuck()).toEqual([])
   })
 
   test('a re-armed key whose op is included again is reported recovered once', () => {

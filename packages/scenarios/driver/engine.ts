@@ -426,7 +426,7 @@ const PROVIDER_FAULT_CODES: ReadonlySet<ReasonCode> = new Set<ReasonCode>(['EHG_
  * otto/mamoru#569 (HEA-B2): a proposal the engine stopped proposing after identical simulation discards. `holds` false:
  * an exit (reduce, re-range, vault redeem) is counted and paged but never held: it keeps being tried.
  */
-export type StuckKey = { key: string; code: ReasonCode; count: number; since: bigint; detail: string; fingerprint: string; holds: boolean }
+export type StuckKey = { key: string; pool: string; code: ReasonCode; count: number; since: bigint; detail: string; fingerprint: string; holds: boolean }
 
 /** HEA-B2: kinds that take money out of a position or vault: never held by a stuck key (review of #575, P1). */
 const NEVER_HELD: ReadonlySet<Proposal['kind']> = new Set<Proposal['kind']>(['reduce', 'rerange', 'vault_redeem'])
@@ -436,7 +436,16 @@ export function stuckKeyOf(p: Proposal): string {
   return 'tokenId' in p && typeof p.tokenId === 'bigint' ? `${proposalKey(p)}|${p.tokenId}` : proposalKey(p)
 }
 
-const stableJson = (v: unknown): string => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? x.toString() : x))
+/** Canonical JSON: object keys sorted, bigints as strings, Maps and Sets as sorted entries (the policy is plain today). */
+function stableJson(v: unknown): string {
+  return JSON.stringify(v, (_k, x: unknown) => {
+    if (typeof x === 'bigint') return x.toString()
+    if (x instanceof Map) return [...x.entries()].map(([k, y]) => [String(k), y]).sort((a, b) => (a[0]! < b[0]! ? -1 : 1))
+    if (x instanceof Set) return [...x].map((y) => stableJson(y)).sort()
+    if (x && typeof x === 'object' && !Array.isArray(x)) return Object.fromEntries(Object.entries(x as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : 1)))
+    return x
+  })
+}
 
 /**
  * otto/mamoru#569 (HEA-B3): the state a stuck key waits on to change: the whole policy (its id and every setting, so a
@@ -1313,7 +1322,8 @@ export class Engine {
     const backedOff = !!decision.proposal && this.backoff.some((b) => b.until > obs.block.timestamp && (b.premiseHash === decision.premiseHash || b.key === key))
     const repeated = (!!decision.proposal && repeatsDiscard(this.journal.lastDiscarded(), decision.premiseHash)) || backedOff
     // otto/mamoru#569 (HEA-B2): a stuck kind and pool is not prepared or simulated again until its state changes.
-    const stuck = !!decision.proposal && this.stuckHolds(decision.proposal, obs)
+    this.pruneStuck(obs)
+    const stuck = !!decision.proposal && this.stuckHolds(decision.proposal)
     const held = stuck ? 'REVIEW_STUCK' : await heldBy(decision.proposal, repeated, this.cfg)
     const record = this.journal.recordDecision(decision, held)
     if (!decision.proposal || held || this.cfg.decideOnly) return { kind: 'decided', observation: obs, record, op: null }
@@ -1344,23 +1354,31 @@ export class Engine {
     return out
   }
 
-  /** otto/mamoru#569 (HEA-A2): an op was included: a key that was stuck and re-armed has landed again. */
+  /** otto/mamoru#569 (HEA-A2): an op was included: it is not stuck any more, and a re-armed key has landed again. */
   private includedAgain(op: OpRecord): void {
     const key = stuckKeyOf(op.intent)
     this.simDiscards.delete(key)
+    this.stuckKeys.delete(key)
     if (this.rearmed.delete(key)) this.recoveredKeys.push(key)
   }
 
-  /** HEA-B3: still stuck on the same state; a changed fingerprint re-arms the key (counted from zero). */
-  private stuckHolds(p: Proposal, obs: Observation): boolean {
-    const key = stuckKeyOf(p)
-    const s = this.stuckKeys.get(key)
-    if (!s) return false
-    if (stuckFingerprint(obs, this.cfg.policy, p.pool) === s.fingerprint) return s.holds
-    this.stuckKeys.delete(key)
-    this.simDiscards.delete(key)
-    this.rearmed.add(key)
-    return false
+  /**
+   * HEA-B3, every review: a stuck key whose state changed (the policy, or the positions on its pool, a re-range that
+   * replaced its tokenId included) is re-armed, counted from zero, whether or not it is proposed again. Review of #575:
+   * a key that never came back stayed stuck, and /ops kept showing REVIEW_STUCK.
+   */
+  private pruneStuck(obs: Observation): void {
+    for (const [key, s] of this.stuckKeys) {
+      if (stuckFingerprint(obs, this.cfg.policy, s.pool) === s.fingerprint) continue
+      this.stuckKeys.delete(key)
+      this.simDiscards.delete(key)
+      this.rearmed.add(key)
+    }
+  }
+
+  /** HEA-B2: held while stuck on the same state (pruneStuck ran first this review); an exit never is. */
+  private stuckHolds(p: Proposal): boolean {
+    return this.stuckKeys.get(stuckKeyOf(p))?.holds === true
   }
 
   /** HEA-B1/B2: counts this review's op outcome against its kind and pool. */
@@ -1377,7 +1395,10 @@ export class Engine {
     this.simDiscards.set(key, { code: op.stateCode, count })
     if (count < SIM_DISCARD_STUCK_AFTER && op.stateCode !== 'EHG_COLLECT_DIVERGENCE') return
     const detail = this.journal.transitions.filter((t) => t.opId === op.opId).at(-1)?.detail ?? ''
-    this.stuckKeys.set(key, { key, code: op.stateCode, count, since: obs.block.timestamp, detail, fingerprint: stuckFingerprint(obs, this.cfg.policy, op.intent.pool), holds: !NEVER_HELD.has(op.intent.kind) })
+    // Review of #575: an exit keeps failing every review; its episode keeps its start, so it pages once, not each time.
+    const cur = this.stuckKeys.get(key)
+    const since = cur && cur.code === op.stateCode ? cur.since : obs.block.timestamp
+    this.stuckKeys.set(key, { key, pool: op.intent.pool, code: op.stateCode, count, since, detail, fingerprint: stuckFingerprint(obs, this.cfg.policy, op.intent.pool), holds: !NEVER_HELD.has(op.intent.kind) })
     this.rearmed.delete(key)
   }
 
