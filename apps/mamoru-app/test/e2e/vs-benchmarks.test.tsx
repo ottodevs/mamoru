@@ -26,13 +26,21 @@ describe('vs. benchmarks in the top row (#519)', () => {
     expect(btn).toContain('aria-expanded="false"')
     expect(btn).toContain('aria-label="Compare with: vs. idle USDC"')
     expect(line).not.toContain('vs-bench-menu')
-    expect(text).toContain('vs. idle USDC')
+    // The one token painted is the chosen one.
+    expect(line).toContain('<span class="on" aria-hidden="true">USDC</span>')
+    expect(text).toContain('vs. idle')
   })
 
   test('no layout shift: every token the API sent sits in the token box, only the chosen one visible', () => {
     const { html } = render(<BenchPicker value="ETH" options={['USDC', 'ETH', 'BTC', 'mix']} onPick={() => {}} />)
     const tok = html.match(/<button[^>]*class="tok"[^>]*>([\s\S]*?)<\/button>/)![1]!
     expect([...tok.matchAll(/<span( class="on")? aria-hidden="true">([^<]+)<\/span>/g)].map((m) => `${m[2]}${m[1] ? '*' : ''}`)).toEqual(['USDC', 'ETH*', 'BTC', 'mix'])
+  })
+
+  test('a choice the API no longer sends falls back to the first token, never an empty box', () => {
+    const { html } = render(<BenchPicker value="mix" options={['USDC', 'ETH', 'BTC']} onPick={() => {}} />)
+    expect(html).toContain('<span class="on" aria-hidden="true">USDC</span>')
+    expect(html).toContain('data-value="USDC"')
   })
 
   test('vs. mix without full provenance: not listed (a benchmark with no figure is not offered)', () => {
