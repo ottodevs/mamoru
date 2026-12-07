@@ -40,7 +40,7 @@ export function ExampleTag({ opened, onExit }: { opened: number; onExit: () => v
   )
 }
 
-export default function VisitorExample({ tab, head, onExit, onSignIn, now }: { tab: Tab; head: (tab: Tab) => ReactNode; onExit: () => void; onSignIn: () => void; /** Tests: the example's clock. */ now?: number }) {
+export default function VisitorExample({ tab, head, onExit, onSignIn, now, inert = false }: { tab: Tab; head: (tab: Tab) => ReactNode; onExit: () => void; onSignIn: () => void; /** Tests: the example's clock. */ now?: number; /** A card is open over the page: nothing of the example can be focused or used. */ inert?: boolean }) {
   const live = useApi()
   // Opened once: the example's clock, its client and its cache stay for as long as the visitor looks at it.
   const [x] = useState(() => {
@@ -58,7 +58,7 @@ export default function VisitorExample({ tab, head, onExit, onSignIn, now }: { t
       <QueryClientProvider client={x.qc}>
         <ExampleFrameContext.Provider value={frame}>
           <ChainProvider chainId={8453}>
-            <div ref={root} className="contents" data-testid="example-account">
+            <div ref={root} className="contents" data-testid="example-account" inert={inert || undefined}>
               <HomeView key={EXAMPLE_KEY} accountKey={EXAMPLE_KEY} tab={tab} />
             </div>
           </ChainProvider>

@@ -91,7 +91,7 @@ export function VisitorView({ tab, example, onExample, onExit, onOpen, onSignIn,
   if (example && tab !== 'stats')
     return (
       <Suspense fallback={page(<TabSkeleton />)}>
-        <VisitorExample tab={tab} head={head} onExit={onExit} onSignIn={onSignIn} />
+        <VisitorExample tab={tab} head={head} onExit={onExit} onSignIn={onSignIn} inert={inert} />
       </Suspense>
     )
   return page(
