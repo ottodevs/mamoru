@@ -36,6 +36,48 @@ export const flowUpTo = (f: VaultFlowWire, s: SampleAt): boolean => (f.block && 
 export type VaultPoint = SampleAt & { shares: bigint; value: bigint; explained: bigint | null }
 
 /**
+ * otto/mamoru#577: how long before its time stamp a snapshot can have pinned its block. A flow mined earlier than this
+ * is in the sample's state, one mined after the stamp is not; only flows in between need the sample's block to place.
+ */
+export const SAMPLE_READ_WINDOW_S = 600
+
+/** The blocks a sample can have been read at: its own, or one per cut among the flows mined inside its read window. */
+function blocksOf(s: SampleAt, flows: readonly VaultFlowWire[]): (number | null)[] | null {
+  if (s.block) return [s.block]
+  const inWindow = flows.filter((f) => f.t <= s.t && f.t > s.t - SAMPLE_READ_WINDOW_S)
+  if (!inWindow.length) return [null] // time places every flow right
+  if (inWindow.some((f) => !f.block)) return null // a flow with no block cannot be placed against a block
+  const blocks = [...new Set(inWindow.map((f) => f.block!))].sort((a, b) => a - b)
+  // Before each flow's block (that flow and the later ones not in the state), or after the last one.
+  return [...blocks.map((b) => b - 1), blocks.at(-1)!]
+}
+
+/**
+ * otto/mamoru#577: where two samples sit among the vault's flows when either was stored without its block (written by
+ * a Worker older than #518). The share balance decides: of the blocks each sample can have been read at, exactly one
+ * pair must leave the interval's shares moving as its flows say. Samples with a block, or with no flow to place, come
+ * back as they are. Null when the flows cannot be placed or several pairs fit (a flow and its reverse): not counted.
+ */
+export function placeSamples<P extends SampleAt & { shares: bigint }>(prev: P, now: P, flows: readonly VaultFlowWire[]): [P, P] | null {
+  if (prev.block && now.block) return [prev, now]
+  const ps = blocksOf(prev, flows)
+  const ns = blocksOf(now, flows)
+  if (!ps || !ns) return null
+  if (ps.length === 1 && ns.length === 1) return [prev, now]
+  const fits: [P, P][] = []
+  for (const pb of ps)
+    for (const nb of ns) {
+      const p = { ...prev, block: pb }
+      const n = { ...now, block: nb }
+      if (pb && nb && pb >= nb) continue
+      const moved = flows.filter((f) => !flowUpTo(f, p) && flowUpTo(f, n)).reduce((m, f) => m + (f.kind === 'deposit' ? BigInt(f.shares) : -BigInt(f.shares)), 0n)
+      const gap = p.shares + moved - n.shares
+      if (gap <= 1n && gap >= -1n) fits.push([p, n])
+    }
+  return fits.length === 1 ? fits[0]! : null
+}
+
+/**
  * What the explained shares earned between the two samples (flows in now's state and not in prev's): the interval is split at each flow of this vault inside it,
  * each flow giving its own assets per share, and every segment counts the explained shares held during it times the
  * change in assets per share. Shares outside the explained ones never enter. Null when the previous sample's explained
@@ -159,9 +201,13 @@ export async function writeIncome(db: Db, snapshot: SnapshotWire & { receipts?: 
         )
         samples++
         if (prev) {
-          const prevAt: SampleAt = { t: prev.t_s, block: prev.block }
-          const ePrev = allFlows === null ? (prev.explained_shares === null ? null : BigInt(prev.explained_shares)) : explainedAt(flows, prevAt)
-          const usd = vaultYield({ ...prevAt, shares: BigInt(prev.shares), value: BigInt(prev.value_usdc), explained: ePrev }, { ...here, shares, value, explained: e }, flows)
+          const placed = placeSamples({ t: prev.t_s, block: prev.block, shares: BigInt(prev.shares) }, { ...here, shares }, flows)
+          let usd: bigint | null = null
+          if (placed) {
+            const [prevAt, nowAt] = placed
+            const ePrev = allFlows === null ? (prev.explained_shares === null ? null : BigInt(prev.explained_shares)) : explainedAt(flows, prevAt)
+            usd = vaultYield({ ...prevAt, value: BigInt(prev.value_usdc), explained: ePrev }, { ...nowAt, value, explained: e }, flows)
+          }
           stmts.push(db.prepare(UPSERT_EVENT).bind(`vault:${chainId}:${account.accountKey}:${vault}:${t}`, chainId, account.accountKey, account.env, 'vault-yield', t, prev.t_s, usd === null ? null : Number(usd), at))
         } else {
           const usd = firstVaultIncome(shares, value, e, flows, here)
@@ -218,9 +264,10 @@ async function repairVaultRows(db: Db, chainId: number, accountKey: string, flow
     if (row.source === 'vault-yield' && row.from_s !== null) {
       const prevS = await sample(row.from_s)
       if (!prevS) continue
-      const prevAt: SampleAt = { t: row.from_s, block: prevS.block }
-      const nowAt: SampleAt = { t: row.t_s, block: nowS.block }
-      usd = vaultYield({ ...prevAt, shares: BigInt(prevS.shares), value: BigInt(prevS.value_usdc), explained: explainedAt(vf, prevAt) }, { ...nowAt, shares: BigInt(nowS.shares), value: BigInt(nowS.value_usdc), explained: explainedAt(vf, nowAt) }, vf)
+      const placed = placeSamples({ t: row.from_s, block: prevS.block, shares: BigInt(prevS.shares) }, { t: row.t_s, block: nowS.block, shares: BigInt(nowS.shares) }, vf)
+      if (!placed) continue
+      const [prevAt, nowAt] = placed
+      usd = vaultYield({ ...prevAt, value: BigInt(prevS.value_usdc), explained: explainedAt(vf, prevAt) }, { ...nowAt, value: BigInt(nowS.value_usdc), explained: explainedAt(vf, nowAt) }, vf)
     } else {
       const nowAt: SampleAt = { t: row.t_s, block: nowS.block }
       usd = firstVaultIncome(BigInt(nowS.shares), BigInt(nowS.value_usdc), explainedAt(vf, nowAt), vf, nowAt)

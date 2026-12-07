@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
 import { memoryD1 } from './d1.ts'
-import { chainOrder, firstVaultIncome, REPAIR_PER_PULL, vaultYield, writeDayBackfill, writeIncome, type VaultFlowWire } from '../../src/api/income-ledger.ts'
+import { chainOrder, firstVaultIncome, placeSamples, REPAIR_PER_PULL, vaultYield, writeDayBackfill, writeIncome, type VaultFlowWire } from '../../src/api/income-ledger.ts'
 import { earnedFrom, loadEarned } from '../../src/api/earned.ts'
 import type { SnapshotWire } from '../../src/api/yield-ledger.ts'
 
@@ -191,6 +191,66 @@ describe('writeIncome and writeDayBackfill', () => {
     db.raw.exec(`UPDATE yield_ledger_income SET usd = 100 WHERE event_id = '0xbb:1'`)
     await writeDayBackfill(db, CHAIN, 'now')
     expect(income().find((r) => r.source === 'backfill')!.usd).toBe(0)
+  })
+
+  // otto/mamoru#577: the earlier sample was stored without its block (a Worker older than #518 wrote it) and the
+  // account's deposit was mined 2 s before its time stamp, after the block it was read at. By time the deposit looks
+  // inside that sample and the interval was never counted; the share balance places it.
+  const blockless = () => {
+    const flows = [flow('deposit', 439_040_000n, 392n * E18, T0 - 3600, 1, 500), flow('deposit', 1_120_000n, E18, T0 - 2, 1, 1001)]
+    const prev = { t: T0, block: null as number | null, shares: 392n * E18 }
+    const now = { t: T0 + 600, block: 1300 as number | null, shares: 393n * E18 }
+    return { flows, prev, now, known: { flows, explained: { 'vault:gtUSDCp': (393n * E18).toString() } } }
+  }
+  const PREV_VALUE = 439_040_000n // 392 shares at 1.12
+  const NOW_VALUE = 440_199_300n // 393 shares at 1.1201: 393 × 0.0001 = 39,300 raw earned after the deposit
+
+  test('otto/mamoru#577: a block-less sample is placed by its shares: just below the deposit it does not hold', () => {
+    const { flows, prev, now } = blockless()
+    const placed = placeSamples(prev, now, flows)
+    expect(placed?.map((s) => s.block)).toEqual([1000, 1300])
+    const [p, n] = placed!
+    const usd = vaultYield({ ...p, value: PREV_VALUE, explained: 392n * E18 }, { ...n, value: NOW_VALUE, explained: 393n * E18 }, flows)
+    expect(usd).toBe(39_300n)
+    // The time rule alone leaves it not counted.
+    expect(vaultYield({ ...prev, value: PREV_VALUE, explained: 393n * E18 }, { ...now, value: NOW_VALUE, explained: 393n * E18 }, flows)).toBeNull()
+  })
+
+  test('otto/mamoru#577: samples with their block, or with no flow near a block-less one, are left as they are', () => {
+    const { flows, now } = blockless()
+    const withBlock = { t: T0, block: 999 as number | null, shares: 392n * E18 }
+    expect(placeSamples(withBlock, now, flows)).toEqual([withBlock, now])
+    const far = { t: T0 - 1200, block: null as number | null, shares: 392n * E18 }
+    expect(placeSamples(far, now, flows)).toEqual([far, now])
+  })
+
+  test('otto/mamoru#577: a deposit and its reverse near a block-less sample fit two places: not counted', () => {
+    const flows = [flow('deposit', 439_040_000n, 392n * E18, T0 - 3600, 1, 500), flow('deposit', 1_120_000n, E18, T0 - 5, 1, 1001), flow('withdraw', 1_120_000n, E18, T0 - 2, 1, 1002)]
+    expect(placeSamples({ t: T0, block: null as number | null, shares: 392n * E18 }, { t: T0 + 600, block: 1300, shares: 392n * E18 }, flows)).toBeNull()
+  })
+
+  test('otto/mamoru#577: a flow with no block near a block-less sample cannot be placed: not counted', () => {
+    const flows = [flow('deposit', 439_040_000n, 392n * E18, T0 - 3600, 1, 500), flow('deposit', 1_120_000n, E18, T0 - 2, 1)]
+    expect(placeSamples({ t: T0, block: null as number | null, shares: 392n * E18 }, { t: T0 + 600, block: 1300, shares: 393n * E18 }, flows)).toBeNull()
+  })
+
+  test('otto/mamoru#577: both samples block-less, each with a flow near it: the one pair that fits', () => {
+    const { flows: base, prev } = blockless()
+    const flows = [...base, flow('withdraw', 1_120_100n, E18, T0 + 598, 1, 1250)]
+    const now = { t: T0 + 600, block: null as number | null, shares: 393n * E18 } // read before the withdrawal
+    expect(placeSamples(prev, now, flows)?.map((s) => s.block)).toEqual([1000, 1249])
+  })
+
+  test('otto/mamoru#577: the pull and the repair pass both count the interval after a block-less sample', async () => {
+    const { known } = blockless()
+    await writeIncome(db, snap(T0, [{ shares: 392n * E18, value: PREV_VALUE }], [{ safe: SAFE, days: [], vault: known }], '0'), new Date(), resolve)
+    expect(db.raw.query('SELECT block FROM yield_ledger_vault_samples').get()).toEqual({ block: null })
+    await writeIncome(db, snap(T0 + 600, [{ shares: 393n * E18, value: NOW_VALUE }], [{ safe: SAFE, days: [], vault: known }], '1300'), new Date(), resolve)
+    expect(income().find((r) => r.source === 'vault-yield')).toMatchObject({ from_s: T0, usd: 39_300 })
+    // The row left null by an older pull (as on 6 Dec) is priced by the next pull's repair pass.
+    db.raw.exec(`UPDATE yield_ledger_income SET usd = NULL WHERE source = 'vault-yield'`)
+    await writeIncome(db, snap(T0 + 1200, [{ shares: 393n * E18, value: NOW_VALUE }], [{ safe: SAFE, days: [], vault: known }], '1600'), new Date(), resolve)
+    expect(income().filter((r) => r.source === 'vault-yield').map((r) => [r.from_s, r.usd])).toEqual([[T0, 39_300], [T0 + 600, 0]])
   })
 })
 
