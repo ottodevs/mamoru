@@ -426,20 +426,7 @@ const PROVIDER_FAULT_CODES: ReadonlySet<ReasonCode> = new Set<ReasonCode>(['EHG_
  * otto/mamoru#569 (HEA-B2): a proposal the engine stopped proposing after identical simulation discards. `holds` false:
  * an exit (reduce, re-range, vault redeem) is counted and paged but never held: it keeps being tried.
  */
-export type StuckKey = { key: string; pool: string; code: ReasonCode; count: number; since: bigint; detail: string; fingerprint: string; holds: boolean; /** Block time from which one probe runs again (HEA-B3). */ probeAt: bigint; probes: number }
-
-/**
- * otto/mamoru#569 (HEA-B3, review of #575 round 4): a held key is still tried once in a while, since an input the
- * fingerprint leaves out (fees, prices) can change what the simulation says: after STUCK_PROBE_SECONDS, then doubling per
- * probe that fails the same way, up to STUCK_PROBE_MAX_SECONDS. A probe that fails the same way stays in the episode
- * (no new page); one that lands clears it.
- */
-export const STUCK_PROBE_SECONDS = 1_800n
-export const STUCK_PROBE_MAX_SECONDS = 6n * 3_600n
-export function stuckProbeAfter(probes: number): bigint {
-  const wait = STUCK_PROBE_SECONDS * 2n ** BigInt(Math.min(Math.max(probes, 0), 16))
-  return wait > STUCK_PROBE_MAX_SECONDS ? STUCK_PROBE_MAX_SECONDS : wait
-}
+export type StuckKey = { key: string; pool: string; code: ReasonCode; count: number; since: bigint; detail: string; fingerprint: string; holds: boolean }
 
 /** HEA-B2: kinds that take money out of a position or vault: never held by a stuck key (review of #575, P1). */
 const NEVER_HELD: ReadonlySet<Proposal['kind']> = new Set<Proposal['kind']>(['reduce', 'rerange', 'vault_redeem'])
@@ -1326,7 +1313,7 @@ export class Engine {
     // otto/mamoru#569 (HEA-B2, review of #575 round 4): stuck proposals are left out before the choice, so another
     // position's harvest (or the next candidate) is planned in their place instead of the review holding.
     this.pruneStuck(obs)
-    const decision = decide(obs, this.cfg.policy, (p) => this.stuckHolds(p, obs.block.timestamp))
+    const decision = decide(obs, this.cfg.policy, (p) => this.stuckHolds(p))
     // #101: report only when the set of rules that would fire changes, not on every review.
     const shadowSig = (decision.shadowRisk ?? []).map((r) => `${r.code}:${r.pool}:${r.window ?? ''}`).join(',')
     if (shadowSig !== this.shadowSig) {
@@ -1338,7 +1325,7 @@ export class Engine {
     const backedOff = !!decision.proposal && this.backoff.some((b) => b.until > obs.block.timestamp && (b.premiseHash === decision.premiseHash || b.key === key))
     const repeated = (!!decision.proposal && repeatsDiscard(this.journal.lastDiscarded(), decision.premiseHash)) || backedOff
     // otto/mamoru#569 (HEA-B2): belt and braces: decide already left stuck proposals out.
-    const stuck = !!decision.proposal && this.stuckHolds(decision.proposal, obs.block.timestamp)
+    const stuck = !!decision.proposal && this.stuckHolds(decision.proposal)
     const held = stuck ? 'REVIEW_STUCK' : await heldBy(decision.proposal, repeated, this.cfg)
     const record = this.journal.recordDecision(decision, held)
     if (!decision.proposal || held || this.cfg.decideOnly) return { kind: 'decided', observation: obs, record, op: null }
@@ -1373,8 +1360,9 @@ export class Engine {
   private includedAgain(op: OpRecord): void {
     const key = stuckKeyOf(op.intent)
     this.simDiscards.delete(key)
-    this.stuckKeys.delete(key)
-    if (this.rearmed.delete(key)) this.recoveredKeys.push(key)
+    // A stuck exit (never held) or a re-armed key that lands has recovered (review of #575 round 5).
+    const wasStuck = this.stuckKeys.delete(key)
+    if (this.rearmed.delete(key) || wasStuck) this.recoveredKeys.push(key)
   }
 
   /**
@@ -1391,10 +1379,9 @@ export class Engine {
     }
   }
 
-  /** HEA-B2: held while stuck on the same state (pruneStuck ran first this review) until its next probe; an exit never is. */
-  private stuckHolds(p: Proposal, now: bigint): boolean {
-    const s = this.stuckKeys.get(stuckKeyOf(p))
-    return !!s && s.holds && now < s.probeAt
+  /** HEA-B2: held while stuck on the same state (pruneStuck ran first this review); an exit never is. */
+  private stuckHolds(p: Proposal): boolean {
+    return this.stuckKeys.get(stuckKeyOf(p))?.holds === true
   }
 
   /** HEA-B1/B2: counts this review's op outcome against its kind and pool. */
@@ -1406,7 +1393,11 @@ export class Engine {
       this.stuckKeys.delete(key)
     }
     if (op.state !== 'discarded') {
-      if (op.state !== 'proposed' && op.state !== 'prepared' && op.state !== 'simulated') end()
+      if (op.state === 'proposed' || op.state === 'prepared' || op.state === 'simulated') return
+      // Landed while still listed stuck (includedAgain did not see it first): recovered all the same.
+      const landed = this.stuckKeys.has(key) && (op.state === 'included' || op.state === 'confirmed')
+      end()
+      if (landed && !this.recoveredKeys.includes(key)) this.recoveredKeys.push(key)
       return
     }
     if (PROVIDER_FAULT_CODES.has(op.stateCode)) return
@@ -1417,12 +1408,10 @@ export class Engine {
     this.simDiscards.set(key, { code: op.stateCode, count })
     if (count < SIM_DISCARD_STUCK_AFTER && op.stateCode !== 'EHG_COLLECT_DIVERGENCE') return
     const detail = this.journal.transitions.filter((t) => t.opId === op.opId).at(-1)?.detail ?? ''
-    // The same streak goes on (an exit tried every review, or a probe that failed the same way): same episode, same
-    // `since`, so it pages once; the next probe waits twice as long.
+    // The same streak goes on (an exit, tried every review): same episode, same `since`, so it pages once.
     const cur = this.stuckKeys.get(key)
     const since = cur ? cur.since : obs.block.timestamp
-    const probes = cur ? cur.probes + 1 : 0
-    this.stuckKeys.set(key, { key, pool: op.intent.pool, code: op.stateCode, count, since, detail, fingerprint: stuckFingerprint(obs, this.cfg.policy, op.intent.pool), holds: !NEVER_HELD.has(op.intent.kind), probeAt: obs.block.timestamp + stuckProbeAfter(probes), probes })
+    this.stuckKeys.set(key, { key, pool: op.intent.pool, code: op.stateCode, count, since, detail, fingerprint: stuckFingerprint(obs, this.cfg.policy, op.intent.pool), holds: !NEVER_HELD.has(op.intent.kind) })
     this.rearmed.delete(key)
   }
 

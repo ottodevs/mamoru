@@ -5,7 +5,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { Decision, Observation, Proposal } from '@mamoru/decide'
 import type { ReasonCode } from '@mamoru/domain'
-import { Engine, SIM_DISCARD_STUCK_AFTER, STUCK_PROBE_MAX_SECONDS, STUCK_PROBE_SECONDS, stuckFingerprint, stuckKeyOf, stuckProbeAfter, type StuckKey } from './engine.ts'
+import { Engine, SIM_DISCARD_STUCK_AFTER, stuckFingerprint, stuckKeyOf, type StuckKey } from './engine.ts'
 import { MemoryJournal, type OpRecord } from './journal.ts'
 
 const POOL = 'pool:USDC/cbBTC/500'
@@ -16,7 +16,7 @@ const obs = (over: Partial<typeof position> = {}, ts = 1_796_000_000n) => ({ pos
 
 type Internals = {
   noteOutcome: (op: OpRecord, o: Observation) => void
-  stuckHolds: (p: Proposal, now: bigint) => boolean
+  stuckHolds: (p: Proposal) => boolean
   pruneStuck: (o: Observation) => void
   includedAgain: (op: OpRecord) => void
 }
@@ -50,7 +50,7 @@ function setup() {
     return op
   }
   /** What decideAndRun asks at the start of a review: prune on this observation, then is this proposal held. */
-  const held = (o = obs(), p: Proposal = harvest) => (i.pruneStuck(o), i.stuckHolds(p, (o as unknown as { block: { timestamp: bigint } }).block.timestamp))
+  const held = (o = obs(), p: Proposal = harvest) => (i.pruneStuck(o), i.stuckHolds(p))
   return { engine, i, review, held }
 }
 
@@ -147,10 +147,11 @@ describe('repeated identical simulation discards (otto/mamoru#569)', () => {
     review('EHG_SIM_REVERT', obs({}, 1_796_009_000n), 'discarded', reduce)
     review('EHG_SIM_REVERT', obs({}, 1_796_018_000n), 'discarded', reduce)
     expect(engine.stuck()).toEqual([expect.objectContaining({ count: SIM_DISCARD_STUCK_AFTER + 2, since: 1_796_000_000n })])
-    // It lands: no longer stuck.
+    // It lands: no longer stuck, and reported recovered once (review of #575 round 5).
     review(null, obs(), 'confirmed', reduce)
     ;(engine as unknown as Internals).includedAgain(engine.journal.ops.at(-1)!)
     expect(engine.stuck()).toEqual([])
+    expect(engine.takeRecovered()).toEqual([stuckKeyOf(reduce)])
   })
 
   test('a stuck key whose position is gone (a re-range minted another) is re-armed on the next review, proposed or not (review of #575, round 2)', () => {
@@ -175,20 +176,6 @@ describe('repeated identical simulation discards (otto/mamoru#569)', () => {
     expect(engine.takeRecovered()).toEqual([])
     i.includedAgain(review(null, obs({ liquidity: 1n }), 'confirmed'))
     expect(engine.takeRecovered()).toEqual([])
-  })
-
-  test('review of #575 round 4: a held key is probed after STUCK_PROBE_SECONDS, doubling per failed probe, without a new episode', () => {
-    const { engine, review, held } = setup()
-    const T = 1_796_000_000n
-    for (let k = 0; k < SIM_DISCARD_STUCK_AFTER; k++) review('EHG_SIM_DELTA_MISMATCH', obs({}, T))
-    expect(held(obs({}, T + STUCK_PROBE_SECONDS - 1n))).toBe(true)
-    // The probe is due: not held, so decide may plan it (fees may have changed what the simulation says).
-    expect(held(obs({}, T + STUCK_PROBE_SECONDS))).toBe(false)
-    review('EHG_SIM_DELTA_MISMATCH', obs({}, T + STUCK_PROBE_SECONDS))
-    expect(engine.stuck()[0]).toMatchObject({ since: T, probes: 1, probeAt: T + STUCK_PROBE_SECONDS + 2n * STUCK_PROBE_SECONDS })
-    expect(held(obs({}, T + 2n * STUCK_PROBE_SECONDS))).toBe(true)
-    expect(stuckProbeAfter(0)).toBe(STUCK_PROBE_SECONDS)
-    expect(stuckProbeAfter(10)).toBe(STUCK_PROBE_MAX_SECONDS)
   })
 
   test('review of #575 round 4: an exit that reverts 3x, then is discarded GAS_PRICE_OVER_CAP, then reverts 3x again opens a new episode', () => {

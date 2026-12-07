@@ -140,9 +140,8 @@ which grow every block, so the same failing harvest is proposed and simulated ev
   as tokenId, ticks and liquidity), or a new engine process (a deploy or restart: the state is in memory, and a deploy is
   how a fix arrives). Fees, prices and block numbers are not part of the fingerprint. Every review checks every stuck
   key, proposed or not, so a key whose position is gone (a re-range minted another) does not stay stuck. An inclusion
-  of the key clears it. On re-arm the count starts at zero. Because fees and prices are outside the fingerprint, a held
-  key is still probed once after 30 min, then after twice as long per probe that fails the same way, at most every 6 h; a
-  failed probe stays in the episode. Any outcome that ends the streak (another code, a non-verdict discard, an op that
+  of the key clears it. On re-arm the count starts at zero. A periodic re-arm for causes outside the fingerprint (fees,
+  prices) is sprint 2 (owner, 7 Dec; its own ticket). Any outcome that ends the streak (another code, a non-verdict discard, an op that
   was sent) ends the episode too, so a new streak opens a new episode with its own `since` and pages again. An exit that keeps failing stays one episode (its `since`
   does not move), so it pages once.
 - **HEA-B4. Persisted as discarded.** The operator maps the engine's `discarded` to a stored `discarded` state (today
@@ -196,4 +195,4 @@ check its receipt for 2 units below the manager's Collect.
 1. HEA-R3's bound of 16 units per token: accept, or prefer a smaller number with more halts on busy ranges?
 2. Monad harvests cannot be simulated today (#429, no logs). With HEA-R4's predictor in the engine (six state reads per
    harvest), a harvest could be checked without logs. Worth a follow-up ticket?
-3. HEA-B3 probes a held key after 30 min, doubling up to 6 h. Are those intervals right?
+3. Decided (owner, 7 Dec): a 6-hour re-arm of stuck keys goes to sprint 2.
