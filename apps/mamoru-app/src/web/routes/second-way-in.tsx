@@ -1,5 +1,5 @@
 import { RISKS_URL, TERMS_URL, type OwnerResponse } from '@mamoru/domain'
-import { useState, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { useApi } from '../api/client.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { createRecoveryFile, MIN_PASSWORD_LENGTH, passwordStrength, RecoveryFileError, saveRecoveryFile, type RecoveryFile } from '../lib/recovery-file.ts'
@@ -108,7 +108,7 @@ function Option({ id, selected, onSelect, title, tag, sub, note }: { id: Choice;
 const errOf = (e: unknown) => (e instanceof RecoveryFileError || e instanceof SecondMethodError ? e.message : errorText(e))
 
 /** The second-way-in step. `credentialId`: the passkey just registered (it binds the choice). `onCreated`: the account exists. */
-export function SecondWayIn({ credentialId, onCreated, onRestart }: { credentialId: string; onCreated: (o: OwnerResponse) => void; /** The passkey that waits is gone from this device: start again with a new one. */ onRestart?: () => void }) {
+export function SecondWayIn({ credentialId, onCreated, onRestart }: { credentialId: string; onCreated: (o: OwnerResponse) => void; /** The passkey that waits is gone from this device: start again with a new one. */ onRestart?: () => void | Promise<void> }) {
   const api = useApi()
   const wallets = useInjectedWallets()
   const [choice, setChoice] = useState<Choice>('file')
@@ -120,6 +120,8 @@ export function SecondWayIn({ credentialId, onCreated, onRestart }: { credential
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [lost, setLost] = useState(false)
+  // Each pick gets a number; a read that finishes after a newer pick is dropped (reads can end out of order).
+  const pickSeq = useRef(0)
   const [picked, setPicked] = useState<{ name: string; json: unknown } | null>(null)
   const [checkPw, setCheckPw] = useState('')
   const [ready, setReady] = useState<ReadySecondMethod | null>(null)
@@ -143,7 +145,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart }: { credential
       {busy ? <p className="mt-3 mb-0 text-[0.95rem] text-emerald">{busy}…</p> : null}
       {error ? <p className="err mt-3" data-testid="second-way-error">{error}</p> : null}
       {lost && onRestart ? (
-        <button type="button" className={`${CARD_LINK} mt-2`} onClick={onRestart} data-testid="second-way-restart">
+        <button type="button" className={`${CARD_LINK} mt-2`} onClick={() => void onRestart()} data-testid="second-way-restart">
           {secondWayCopy.restart}
         </button>
       ) : null}
@@ -334,7 +336,10 @@ export function SecondWayIn({ credentialId, onCreated, onRestart }: { credential
           if (!picked || !checkPw) return
           void run(secondWayCopy.opening, async () => {
             // Proven from the file picked again, never the copy made a moment ago (#498 audit P2).
-            setReady(await prepareWithFile(api, picked.json, checkPw))
+            const seq = pickSeq.current
+            const r = await prepareWithFile(api, picked.json, checkPw)
+            if (seq !== pickSeq.current) return
+            setReady(r)
             setCheckPw('')
           })
         }}
@@ -349,12 +354,16 @@ export function SecondWayIn({ credentialId, onCreated, onRestart }: { credential
             disabled={busy !== null}
             onChange={async (e) => {
               const f = e.target.files?.[0]
-              if (!f) return
+              const seq = ++pickSeq.current
               setError(null)
               // A new pick drops what the previous file proved: the passkey binds only the file on screen.
               setReady(null)
+              setPicked(null)
+              if (!f) return
               try {
-                const json = JSON.parse(await f.text()) as unknown
+                const text = await f.text()
+                if (seq !== pickSeq.current) return
+                const json = JSON.parse(text) as unknown
                 // The file made at step 1 is the one to keep: another file is refused here, before anything is signed.
                 if (step.made && fileAddress(json).toLowerCase() !== step.made.address.toLowerCase()) {
                   setPicked(null)
@@ -363,6 +372,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart }: { credential
                 }
                 setPicked({ name: f.name, json })
               } catch {
+                if (seq !== pickSeq.current) return
                 setPicked(null)
                 setError('This is not a recovery file. Pick the file Mamoru made.')
               }

@@ -138,7 +138,6 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
   // the account (and its deposit address) exists. A tab reloaded during that step finds the waiting passkey again.
   // Read whatever the flag says now: a passkey that waits keeps its step even if the flag was turned off since.
   const [restarted, setRestarted] = useState(false)
-  const restartedRef = useRef(false)
   const waiting = useQuery({ queryKey: ['onboarding', 'second-method'], queryFn: () => api.secondMethodPending(), enabled: !restarted, staleTime: Infinity, retry: false })
   const [withSecond, setWithSecond] = useState<OwnerResponse | null>(null)
   const owner = useMutation({
@@ -152,8 +151,7 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
         const { userId, ...made } = await createOwnerPasskey(challenge)
         // otto/mamoru#462: the new passkey signs once before the account (and its deposit address) exists.
         const possession = await proveOwnerPasskey(possess, made.passkey.credentialId, signatureCopy.create.notSaved)
-        // A passkey that replaces a lost one in a waiting session always takes the second way in.
-        const second = qc.getQueryData<AppConfig>(queryKeys.config)?.secondMethodRequired === true || restartedRef.current
+        const second = qc.getQueryData<AppConfig>(queryKeys.config)?.secondMethodRequired === true
         const created = await api.createOwner({ ...made, possession, ...(second ? { secondMethod: true as const } : {}) })
         if (isPending(created)) return { pending: created, userId }
         rememberCredential(created.accountKey, made.passkey.credentialId)
@@ -166,7 +164,11 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
         throw e
       }
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.session }),
+    onSuccess: (o) => {
+      // The waiting passkey is this one from now on: the cached lookup never points back to an older one.
+      qc.setQueryData(['onboarding', 'second-method'], 'pending' in o ? o.pending : null)
+      return qc.invalidateQueries({ queryKey: queryKeys.session })
+    },
     onError: () => setGo(false),
   })
   const ready = useRegistrationChallenge(!owner.data)
@@ -231,11 +233,15 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
           key={pendingCred}
           credentialId={pendingCred}
           onCreated={secondDone}
-          onRestart={() => {
-            restartedRef.current = true
+          onRestart={async () => {
+            // The waiting passkey is gone from this device: this session ends (its pending passkey expires on its own,
+            // nothing was created for it) and a new one starts with a new passkey.
+            await api.signOut().catch(() => undefined)
+            qc.setQueryData(['onboarding', 'second-method'], null)
             setRestarted(true)
             setGo(false)
             owner.reset()
+            void qc.invalidateQueries({ queryKey: queryKeys.session })
           }}
         />
       </CardFrame>

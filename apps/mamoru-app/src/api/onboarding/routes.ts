@@ -79,10 +79,9 @@ onboarding.post('/owner', async (c) => {
   }
   const waiting = current ? await pendingOfUser(db, current.userId) : null
   if (waiting && waiting.passkey_credential_id === passkey.credentialId) return c.json(pendingView(waiting), 202)
-  // otto/mamoru#495: another passkey in a session whose passkey still waits for its second way in (the first one was lost
-  // or dropped by its manager): no account and no address exist yet, so once this one proves itself it takes the place.
-  const replacing = waiting !== null && wantsSecond
-  if (waiting && !replacing) return apiError(c, 409, 'This session already has an account with another passkey.', 'INTENT_REJECTED_STATE')
+  // otto/mamoru#495: a session whose passkey waits for its second way in keeps that passkey. One that was lost is left to
+  // expire; the app signs out and starts a new session instead (no account and no address existed for it).
+  if (waiting) return apiError(c, 409, 'This session already has an account with another passkey.', 'INTENT_REJECTED_STATE')
 
   // Fail-closed (otto/mamoru#130): a host that is neither app.mamoru.lol nor beta.mamoru.lol is refused
   // before anything is written. There is no default env to fall back to, and the origin middleware alone
@@ -150,7 +149,6 @@ onboarding.post('/owner', async (c) => {
       verified_at: now.toISOString(),
       expires_at: new Date(now.getTime() + PENDING_TTL_MS).toISOString(),
     }
-    if (replacing && waiting) await db.prepare('DELETE FROM onboarding_pending WHERE user_id = ? AND passkey_credential_id = ?').bind(session.userId, waiting.passkey_credential_id).run()
     if (!(await insertPending(db, pending))) {
       if (!current) {
         await db.prepare('DELETE FROM users WHERE user_id = ?').bind(session.userId).run()

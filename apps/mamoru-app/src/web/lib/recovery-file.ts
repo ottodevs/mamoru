@@ -66,19 +66,44 @@ function unrepeated(t: string): string {
   return t
 }
 
+const LEET: Record<string, string> = { '@': 'a', '4': 'a', '0': 'o', '1': 'i', '!': 'i', '3': 'e', '$': 's', '5': 's', '7': 't', '+': 't' }
+/** Lowercase with look-alike digits and symbols read as letters, same length as the input. */
+const deleet = (t: string) => [...t.toLowerCase()].map((c) => LEET[c] ?? c).join('')
+
+/** Any chunk of 3 or more characters seen before in the password is kept once: "Aa1!Aa1!x" -> "Aa1!x". */
+function withoutRepeats(t: string): string {
+  let out = ''
+  for (let i = 0; i < t.length; ) {
+    let n = 0
+    for (let len = Math.min(t.length - i, i); len >= 3; len--) {
+      if (out.toLowerCase().includes(t.slice(i, i + len).toLowerCase())) {
+        n = len
+        break
+      }
+    }
+    if (n > 0) i += n
+    else out += t[i++]
+  }
+  return out
+}
+
 const classOf = (c: string) => (/[a-z]/.test(c) ? 'l' : /[A-Z]/.test(c) ? 'u' : /[0-9]/.test(c) ? 'd' : /[\s\-_.]/.test(c) ? 's' : 'y')
 
 /**
  * A conservative estimate of a password's strength, for a file that is kept in mail or a cloud drive and can be attacked
  * offline. Letters in runs of four or more read as words (2.5 bits each), shorter runs as random (5.2); digits 3.3;
  * separators (space, - _ .) 2.5; other symbols 5. A repeated chunk counts once; runs like "abcd" or "1234" and common words
- * add almost nothing. Not a guarantee: it refuses the obvious, and the file's scrypt cost does the rest.
+ * add almost nothing, also with look-alike characters (P@ssw0rd), and a chunk seen before counts once. Not a guarantee: it refuses the obvious, and the file's scrypt cost does the rest.
  */
 export function passwordStrength(password: string): PasswordStrength {
   const pw = password.normalize('NFKC')
   if (pw.length < MIN_PASSWORD_LENGTH) return { bits: 0, level: 0, label: 'Too short', ok: false }
-  let t = unrepeated(pw)
-  for (const w of COMMON) t = t.replace(new RegExp(w, 'gi'), w[0]!)
+  let t = withoutRepeats(unrepeated(pw))
+  // Common words count once, also spelt with look-alike digits and symbols (P@ssw0rd).
+  const plain = deleet(t)
+  for (const w of COMMON) {
+    for (let at = plain.indexOf(w); at >= 0; at = deleet(t).indexOf(w)) t = t.slice(0, at) + t[at]! + t.slice(at + w.length)
+  }
   const runs = t.match(/[a-z]+|[A-Z]+|[0-9]+|[\s\-_.]+|[^a-zA-Z0-9\s\-_.]+/g) ?? []
   let bits = 0
   for (const run of runs) {

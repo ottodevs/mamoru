@@ -275,9 +275,8 @@ describe('second method before the account exists (#495)', () => {
     const plain = await register(other, PASSKEY_B)
     expect((await other.request('/api/onboarding/second-method', { cookie: sessionCookie(plain) })).status).toBe(404)
 
-    // The session waiting for a second method cannot start another passkey without the second step (a lost one is
-    // replaced only through the second step: see "a waiting passkey that is lost").
-    expect((await register(h, PASSKEY_B, { cookie })).status).toBe(409)
+    // The session waiting for a second method cannot start another passkey (a lost one expires; the app starts a new session).
+    expect((await register(h, PASSKEY_B, { cookie, body: (b) => ({ ...b, secondMethod: true }) })).status).toBe(409)
     // The same passkey again is the same pending state.
     expect((await pending(h, PASSKEY_A, cookie)).status).toBe(202)
 
@@ -365,18 +364,3 @@ describe('a guardian account and its remotes (#512, #508)', () => {
   })
 })
 
-describe('a waiting passkey that is lost (#495 review round 1)', () => {
-  test('another passkey in the same session takes its place when it asks for the second way in; without it, still refused', async () => {
-    const h = harness()
-    h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('second_method_required', 1, 'test', 'test', '2026-09-26T00:00:00Z', '*')").run()
-    const first = await register(h, PASSKEY_A, { body: (b) => ({ ...b, secondMethod: true }) })
-    const cookie = sessionCookie(first)
-    const plain = await register(h, PASSKEY_B, { cookie })
-    expect(plain.status).toBe(409)
-    const again = await register(h, PASSKEY_B, { cookie, body: (b) => ({ ...b, secondMethod: true }) })
-    expect(again.status).toBe(202)
-    expect(((await again.json()) as OwnerPending).credentialId).toBe(PASSKEY_B.credentialId)
-    expect(h.db.raw.query('SELECT passkey_credential_id AS id FROM onboarding_pending').all()).toEqual([{ id: PASSKEY_B.credentialId }])
-    expect(count(h, 'accounts')).toBe(0)
-  })
-})
