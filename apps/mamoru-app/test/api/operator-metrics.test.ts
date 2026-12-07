@@ -28,7 +28,7 @@ function rawMetrics(over: Partial<OperatorMetricsWire> = {}): OperatorMetricsWir
       byComponent: { cumulative: { engine: { eth_call: { requests: 100, cuEstimate: 2600 } } }, last48h: [] },
       note: "cuEstimate is a static per-method estimate (see metrics.ts CU_TABLE), not Alchemy's billed figure",
     },
-    engines: [{ account: '3f9a7c21', lastReviewAt: '2026-10-18T08:59:00.000Z', lastDecisionCode: 'DECIDE_HOLD', consecutiveErrors: 0, lastErrorClass: null, lastErrorAt: null, reviewsLastHour: 58, errorsLastHour: 0, waitCode: 'DECIDE_IN_RANGE', waitSince: '2026-10-18T08:00:00.000Z' }],
+    engines: [{ account: '3f9a7c21', lastReviewAt: '2026-10-18T08:59:00.000Z', lastDecisionCode: 'DECIDE_HOLD', consecutiveErrors: 0, lastErrorClass: null, lastErrorAt: null, reviewsLastHour: 58, errorsLastHour: 0, waitCode: 'DECIDE_IN_RANGE', waitSince: '2026-10-18T08:00:00.000Z', discardsLastHour: 0, backoff: [] }],
     opsRecent: [{ accountKey: '3f9a7c21', kind: 'enter', state: 'confirmed', at: '2026-10-18T08:58:00.000Z', code: null, step: 'enter_mint', reason: 'DECIDE_ENTER' }],
     authorizations: [AUTH],
     ...over,
@@ -126,6 +126,23 @@ describe('toStoredMetrics never spreads the input (code-review finding, PR #92)'
     expect(stored.opsRecent).toEqual([{ accountKey: '9b0e41aa', kind: 'renew', state: 'confirmed', at: '2026-10-18T08:00:00.000Z', code: null, step: null, reason: null }])
   })
 
+  test('otto/mamoru#569 (spec 016 OBK-V2): engines keep their backoff list field by field; a malformed entry is dropped; an older operator gives []', () => {
+    const bad = rawMetrics()
+    const backoff = [
+      { key: 'harvest|harvest|pool:A/B/500#7', cls: 'routine', count: 3, code: 'EHG_SIM_REVERT', since: '2026-12-07T10:00:00.000Z', nextAt: '2026-12-07T11:00:00.000Z', paged: true, detail: 'reverted', extra: 'dropped' },
+      { cls: 'safety' },
+      { key: 'drain|reduce|pool:A/B/500#8', cls: 'weird', count: 'x', code: 5, since: 'never', nextAt: null, paged: 'yes', detail: null },
+    ]
+    const stored = toStoredMetrics({ ...bad, engines: [{ ...bad.engines[0]!, discardsLastHour: 4, backoff: backoff as never }] }).engines[0]!
+    expect(stored.discardsLastHour).toBe(4)
+    expect(stored.backoff).toEqual([
+      { key: 'harvest|harvest|pool:A/B/500#7', cls: 'routine', count: 3, code: 'EHG_SIM_REVERT', since: '2026-12-07T10:00:00.000Z', nextAt: '2026-12-07T11:00:00.000Z', paged: true, detail: 'reverted' },
+      { key: 'drain|reduce|pool:A/B/500#8', cls: 'routine', count: 0, code: '', since: null, nextAt: null, paged: false, detail: '' },
+    ])
+    const { backoff: _b, discardsLastHour: _d, ...older } = bad.engines[0]!
+    expect(toStoredMetrics({ ...bad, engines: [older as never] }).engines[0]).toMatchObject({ discardsLastHour: 0, backoff: [] })
+  })
+
   test('otto/mamoru#525: opsRecent keeps step and reason, engines keep waitCode/waitSince; a non-string becomes null', () => {
     const stored = toStoredMetrics(
       rawMetrics({
@@ -133,7 +150,7 @@ describe('toStoredMetrics never spreads the input (code-review finding, PR #92)'
           { accountKey: '3f9a7c21', kind: 'reduce', state: 'confirmed', at: '2026-12-03T10:00:00.000Z', code: null, step: 'rerange', reason: 'DECIDE_RANGE_ADJUST' },
           { accountKey: '9b0e41aa', kind: 'reduce', state: 'confirmed', at: '2026-12-03T09:00:00.000Z', code: null, step: 7 as never, reason: {} as never },
         ],
-        engines: [{ account: '3f9a7c21', lastReviewAt: null, lastDecisionCode: 'DECIDE_HOLD', consecutiveErrors: 0, lastErrorClass: null, lastErrorAt: null, reviewsLastHour: 1, errorsLastHour: 0, waitCode: 'DECIDE_ENTRY_PAUSED_FALL', waitSince: '2026-12-03T10:05:00.000Z' }],
+        engines: [{ account: '3f9a7c21', lastReviewAt: null, lastDecisionCode: 'DECIDE_HOLD', consecutiveErrors: 0, lastErrorClass: null, lastErrorAt: null, reviewsLastHour: 1, errorsLastHour: 0, waitCode: 'DECIDE_ENTRY_PAUSED_FALL', waitSince: '2026-12-03T10:05:00.000Z', discardsLastHour: 0, backoff: [] }],
       }),
     )
     expect(stored.opsRecent.map((o) => [o.step, o.reason])).toEqual([

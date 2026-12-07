@@ -558,7 +558,8 @@ export type OpView = {
   opId: string
   /** otto/mamoru#340: 'deposit' is USDC sent to the Safe from outside Mamoru (opId `dep-<tx>-<logIndex>`, always confirmed). */
   kind: 'activate' | 'enter' | 'reduce' | 'transfer' | 'exit' | 'renew' | 'migrate-v4' | 'deposit'
-  state: 'proposed' | 'submitted' | 'confirmed' | 'failed'
+  /** otto/mamoru#569 (spec 016 OBK-V1): `discarded` is an engine op never sent; the operator keeps it for /ops and never serves it to the owner. */
+  state: 'proposed' | 'submitted' | 'confirmed' | 'failed' | 'discarded'
   code?: string
   txHash?: Hex0x
   block?: number

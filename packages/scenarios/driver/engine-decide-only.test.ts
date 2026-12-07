@@ -7,6 +7,7 @@ import { address, baseRegistry, entry } from '@mamoru/registry'
 import { ReasonError } from '@mamoru/domain'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { Engine, proposalKey, type ReviewResult } from './engine.ts'
+import { BackoffRegistry } from './op-backoff.ts'
 import { MemoryJournal } from './journal.ts'
 
 const POOL = 'pool:USDC/cbBTC/500'
@@ -46,6 +47,8 @@ function engine(decideOnly: boolean) {
     journal,
     hooks: {},
     backoff: [],
+    // otto/mamoru#569 (spec 016): the backoff registry the constructor sets up.
+    backoffReg: new BackoffRegistry(),
     released: [],
     shadowSig: '',
     depositsAfter: 0n,

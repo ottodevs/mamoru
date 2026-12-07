@@ -16,12 +16,14 @@ import { depthOf } from './depth/index.ts'
 import { anyKey, convertKey, idleConvertOf, isManaged, mergeOf, ratioConvertOf, reduceOf, rerangeOf } from './rerange/index.ts'
 import type { Decision, EnterSwapProposal, GateStep, GuardNote, Observation, Proposal, RerangeProposal, ShadowNote, ShadowRisk, VaultRedeemProposal } from './types.ts'
 import { capRoomOf, withinCap } from './cap.ts'
+import { candidateKey, type Origin } from './backoff.ts'
 import { fitOpRoom } from './op-room.ts'
 import { inSavings, opCostInSavings } from './value.ts'
 import { poolStatsShadowRisk } from './shadow-pool-stats.ts'
 import { poolDepthShadowRisk } from './shadow-pool-depth.ts'
 
 export type * from './types.ts'
+export { candidateKey, classOf, keyPool, SAFETY_ORIGINS, type Backoff, type BackoffClass, type Origin } from './backoff.ts'
 export { capRoomOf, placedOf, withinCap } from './cap.ts'
 export { estimateFees, harvestSaleOf, principalObs, reinvestFits, reinvestRoomOf, HARVEST_SALE_AGE_SECONDS, REINVEST_RESERVE_BPS } from './harvest/index.ts'
 export { bucketObs, savingsPending, savingsSweepOf, sweepFloorOf, SWEEP_FLOOR_BPS } from './savings/index.ts'
@@ -285,6 +287,8 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   let proposal: Proposal | null = null
   let reason: ReasonCode
   let releasing = false
+  // otto/mamoru#569 (spec 016 OBK-K2): the rule the chosen proposal came from.
+  let origin: Origin | null = null
   if (obs.slot) {
     reason = 'DECIDE_SLOT_BUSY'
   } else if (obs.intents.paused) {
@@ -352,14 +356,17 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
       releasing = true
       proposal = exit ?? release.proposal
       reason = exit ? PROPOSAL_CODE[exit.kind] : release.code
+      origin = exit ? 'depeg-exit' : 'release'
     } else if (leaving) {
       // The guard's own exit (depeg) still goes first, as it does over a release.
       releasing = true
       proposal = exit ?? leaving.proposal
       reason = exit ? PROPOSAL_CODE[exit.kind] : leaving.code
+      origin = exit ? 'depeg-exit' : 'chain-exit'
     } else {
       proposal = exit ?? reranges[0] ?? harvests[0] ?? sold ?? swept ?? reduce?.proposal ?? idle ?? entries[0] ?? null
       reason = proposal === sold && sold ? 'DECIDE_HARVEST' : proposal ? PROPOSAL_CODE[proposal.kind] : holdReason()
+      origin = !proposal ? null : proposal === exit ? 'depeg-exit' : proposal === reranges[0] ? (proposal.kind === 'rerange' && proposal.why === 'merge' ? 'merge' : 'rerange') : proposal === harvests[0] ? 'harvest' : proposal === sold ? 'harvest-sale' : proposal === swept ? 'sweep' : proposal === reduce?.proposal ? 'drain' : proposal === idle ? 'idle-sale' : 'entry'
     }
   }
 
@@ -385,6 +392,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     const instead = gate.verdict !== 'GO' && proposal.kind === 'bridge_out' && displaced && !releasing ? fitted(displaced) : undefined
     if (instead !== undefined) {
       proposal = instead
+      origin = 'entry'
       if (!proposal) reason = 'DECIDE_WAIT_DEPTH'
       else {
         reason = PROPOSAL_CODE[proposal.kind]
@@ -443,7 +451,9 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   // otto/mamoru#219: a rerange's `why` and old range are for the owner's history only; the premise stays today's.
   const premiseHash = hashOf(proposal?.kind === 'rerange' ? { ...body, proposal: premiseOf(proposal) } : body)
   // `waiting` moves with every price, so it is reported beside the decision and never part of its premise or id.
-  return { decisionId: hashOf({ observationRef, premiseHash }), premiseHash, observationRef, ...body, ...(waiting.length ? { waiting } : {}), ...(returnDue ? { returnDue } : {}), ...(shadowRisk.length ? { shadowRisk } : {}) } as Decision
+  // otto/mamoru#569 (spec 016 OBK-K1): beside the decision, never in its premise or id.
+  const chosen = proposal && origin ? { candidateKey: candidateKey(proposal, origin), origin } : {}
+  return { decisionId: hashOf({ observationRef, premiseHash }), premiseHash, observationRef, ...body, ...(waiting.length ? { waiting } : {}), ...(returnDue ? { returnDue } : {}), ...(shadowRisk.length ? { shadowRisk } : {}), ...chosen } as Decision
 }
 
 /** otto/mamoru#223: the re-range codes that say why an out-of-range position waits. */
