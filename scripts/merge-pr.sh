@@ -53,6 +53,9 @@ read -r pr_state base head cross <<<"$state"
 [ "$base" = "main" ] || { echo "PR #$pr targets $base, not main" >&2; exit 1; }
 [ "$cross" = "false" ] || { echo "PR #$pr comes from a fork; merge it by hand" >&2; exit 1; }
 [ "$(git config --get commit.gpgsign)" = "true" ] || { echo "commit.gpgsign is not true: the rebase would drop signatures" >&2; exit 1; }
+# Ot's OK (mamorusan-bridge#12): a pull request whose ticket is a proposal someone other than Ot asked for (needs-ot)
+# merges only once Ot has added ot-approved to that ticket. Coordinator and merge queue alike.
+bun "$root/scripts/release/ot-gate.ts" "$pr" || { echo "refusing: PR #$pr waits for Ot's OK (bun run ot-gate $pr)" >&2; exit 1; }
 
 # One merge at a time on this machine: two sessions merging at once each rebase onto a main the other is moving.
 # Never a shared /tmp: anyone could hold or plant the lock there.

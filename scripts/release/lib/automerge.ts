@@ -4,8 +4,8 @@
 // release script, the UI consent of Ot and Rowan); a pull request that needs none of that only needs the merge.
 //
 // Eligible: open, base main, not a draft, title not WIP, no `hold` label, the latest `bun run review:pr` verdict is
-// APTO on the current head and was posted by the repository owner, its deploy notes say "None", and every file it
-// changes is T1 (lib/risk-tier.ts). merge-pr.sh still does the rest: rebase, overlap check, signatures, the e2e rule
+// APTO on the current head and was posted by the repository owner, its deploy notes say "None", every file it
+// changes is T1 (lib/risk-tier.ts), and no ticket it names waits for Ot's OK (lib/ot-gate.ts). merge-pr.sh still does the rest: rebase, overlap check, signatures, the e2e rule
 // and CI on the rebased sha.
 import { tierOf } from './risk-tier.ts'
 import { closedReason, type Closed } from './queue.ts'
@@ -49,6 +49,8 @@ export type Pr = {
   body: string
   files: string[]
   comments: Comment[]
+  /** Reasons from lib/ot-gate.ts (Ot's OK on work someone else asked for); filled by the caller that read Forgejo. */
+  otGate?: string[]
 }
 
 /** Why this pull request cannot merge without a coordinator; empty when it can. `closed` is the queue's state. */
@@ -70,6 +72,7 @@ export function blockers(pr: Pr, owner: string, closed?: Closed): string[] {
   if (!deployNotesNone(pr.body)) out.push('deploy notes are not "None"')
   if (pr.files.length === 0) out.push('no files')
   out.push(...coordinatorReasons(pr.files))
+  out.push(...(pr.otGate ?? []))
   return out
 }
 

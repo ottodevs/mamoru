@@ -11,6 +11,8 @@ import { homedir } from 'node:os'
 import { blockers, diffPaths, latestVerdict, type Pr } from './lib/automerge.ts'
 import { capLeft, closedFromApi, DAILY_CAP, order, priorityOf, takeable, TREE_CLOSED_VAR } from './lib/queue.ts'
 import { tierOfAll } from './lib/risk-tier.ts'
+import { prBlockers, ticketRefs } from './lib/ot-gate.ts'
+import { readTicket } from './lib/ot-gate-forgejo.ts'
 
 const repo = 'ottodevs/mamoru'
 const owner = 'ottodevs'
@@ -91,7 +93,9 @@ function files(r: Raw): string[] {
   return list.flatMap((f) => (f.previous_filename ? [f.previous_filename, f.filename] : [f.filename]))
 }
 
-const full = (r: Raw): Pr => ({ ...r, labels: r.labels.map((l) => l.name), files: files(r), comments: comments(r.number) })
+// Ot's OK (lib/ot-gate.ts): read from Forgejo for the tickets the body names; an unreadable ticket blocks.
+const otGate = async (r: Raw) => prBlockers(r.labels.map((l) => l.name), await Promise.all(ticketRefs(r.body ?? '').map(readTicket)))
+const full = async (r: Raw): Promise<Pr> => ({ ...r, labels: r.labels.map((l) => l.name), files: files(r), comments: comments(r.number), otGate: await otGate(r) })
 // --recheck <pr> <reviewed sha> <sha about to land> <diff file>: merge-pr.sh calls it right before pushing main. The
 // files are the ones in the rebased diff that is about to land (no API cap), the branch must still point at what
 // merge-pr.sh rebased and pushed, the pull request must be open, and the APTO must be on the reviewed sha.
@@ -101,15 +105,15 @@ if (recheckAt >= 0) {
   if (!n || !/^\d+$/.test(n) || !reviewed || !sha.test(reviewed) || !landing || !sha.test(landing) || !diffFile)
     throw new Error('usage: automerge.ts --recheck <pr> <reviewed-sha> <landing-sha> <diff-file>')
   const pr = JSON.parse(gh(['pr', 'view', n, '-R', repo, '--json', fields])) as Raw
-  const now: Pr = { ...pr, labels: pr.labels.map((l) => l.name), files: diffPaths(readFileSync(diffFile, 'utf8')), comments: comments(pr.number) }
+  const now: Pr = { ...pr, labels: pr.labels.map((l) => l.name), files: diffPaths(readFileSync(diffFile, 'utf8')), comments: comments(pr.number), otGate: await otGate(pr) }
   const why = blockers({ ...now, headRefOid: reviewed }, owner, readClosed())
   if (now.headRefOid !== landing) why.push(`branch head is ${now.headRefOid.slice(0, 7)}, not ${landing.slice(0, 7)} that would land`)
   for (const w of why) console.error(`#${n}: ${w}`)
   process.exit(why.length === 0 ? 0 : 1)
 }
-const prs: Pr[] = raw.map(full)
+const prs: Pr[] = await Promise.all(raw.map(full))
 // Read one pull request again right before its merge: a hold label, a push or a NO-GO since the listing counts.
-const fresh = (n: number): Pr => full(JSON.parse(gh(['pr', 'view', String(n), '-R', repo, '--json', fields])) as Raw)
+const fresh = (n: number): Promise<Pr> => full(JSON.parse(gh(['pr', 'view', String(n), '-R', repo, '--json', fields])) as Raw)
 // In the queue: an APTO on the current head. The rest is listed after it, still waiting for a review.
 const apto = (p: Pr) => {
   const v = latestVerdict(p.comments, owner)
@@ -163,7 +167,7 @@ const merged: number[] = []
 try {
   for (const p of batch) {
     console.log(`\n== merging #${p.number}`)
-    const now = fresh(p.number)
+    const now = await fresh(p.number)
     const why = blockers(now, owner, readClosed())
     if (why.length > 0) {
       console.log(`#${p.number} no longer eligible: ${why.join('; ')}`)
