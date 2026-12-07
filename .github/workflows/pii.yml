@@ -30,11 +30,16 @@ jobs:
         if: github.event_name == 'pull_request_target'
         env:
           PR: ${{ github.event.pull_request.number }}
-        run: git fetch --no-tags origin "+refs/pull/${PR}/head:refs/pii/head"
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # The check is pinned to the event's head sha, never to the moving refs/pull/N/head.
+        run: |
+          git fetch --no-tags origin "+refs/pull/${PR}/head:refs/pii/head"
+          git cat-file -e "${HEAD_SHA}^{commit}" || git fetch --no-tags origin "${HEAD_SHA}"
+          git cat-file -e "${HEAD_SHA}^{commit}"
       - name: Check
         run: bun scripts/ci/pii-check.ts
         env:
           PII_DENYLIST: ${{ secrets.PII_DENYLIST }}
           PII_BASE: ${{ github.event.pull_request.base.sha }}
-          PII_HEAD: ${{ github.event_name == 'pull_request_target' && 'refs/pii/head' || '' }}
+          PII_HEAD: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || '' }}
           PII_ACTOR: ${{ github.actor }}

@@ -11,7 +11,7 @@ import { $ } from 'bun'
 
 const raw = process.env.PII_DENYLIST ?? ''
 if (!raw.trim()) {
-  if ((process.env.PII_ACTOR ?? '').endsWith('[bot]')) {
+  if (process.env.PII_HEAD && (process.env.PII_ACTOR ?? '').endsWith('[bot]')) {
     console.log('pii-check: skipped for a bot actor without the secret')
     process.exit(0)
   }
@@ -55,13 +55,16 @@ const paths = process.env.PII_HEAD
   : (await $`git ls-tree -r -z --name-only ${head}`.text()).split('\0').filter(Boolean)
 
 const found: string[] = []
+// A path can itself hold a value: it is printed with every match replaced by its kind.
+const safePath = (path: string) => JSON.stringify(path.replace(rx, (m) => `<${kinds.get(m.toLowerCase()) ?? 'identifier'}>`))
 const report = (path: string, line: number, value: string) =>
-  found.push(`${JSON.stringify(path)}:${line}: real ${kinds.get(value.toLowerCase()) ?? 'identifier'} (use a synthetic value)`)
+  found.push(`${safePath(path)}:${line}: real ${kinds.get(value.toLowerCase()) ?? 'identifier'} (use a synthetic value)`)
 // One `git cat-file --batch` for every blob: object ids from ls-tree, contents streamed back in order.
 const ids = new Map<string, string>()
-for (const chunk of [paths.slice()]) {
-  if (!chunk.length) break
-  const listing = await $`git ls-tree -z ${head} -- ${chunk}`.text()
+{
+  const listing = process.env.PII_HEAD
+    ? paths.length ? await $`git ls-tree -z ${head} -- ${paths}`.env({ ...process.env, GIT_LITERAL_PATHSPECS: '1' }).text() : ''
+    : await $`git ls-tree -r -z ${head}`.text()
   for (const entry of listing.split('\0').filter(Boolean)) {
     const [meta, path] = [entry.slice(0, entry.indexOf('\t')), entry.slice(entry.indexOf('\t') + 1)]
     const [, type, id] = meta.split(' ')
@@ -69,15 +72,29 @@ for (const chunk of [paths.slice()]) {
   }
 }
 const order = [...ids.entries()]
-const proc = Bun.spawn(['git', 'cat-file', '--batch'], { stdin: new Blob([order.map(([, id]) => id).join('\n') + '\n']), stdout: 'pipe' })
-const all = new Uint8Array(await new Response(proc.stdout).arrayBuffer())
+const proc = order.length
+  ? Bun.spawn(['git', 'cat-file', '--batch'], { stdin: new Blob([order.map(([, id]) => id).join('\n') + '\n']), stdout: 'pipe' })
+  : null
+const all = proc ? new Uint8Array(await new Response(proc.stdout).arrayBuffer()) : new Uint8Array()
+if (proc && (await proc.exited) !== 0) {
+  console.error('pii-check: git cat-file --batch failed')
+  process.exit(1)
+}
 let at = 0
 const contents = new Map<string, Uint8Array>()
 for (const [path] of order) {
   const nl = all.indexOf(10, at)
   const size = Number(new TextDecoder().decode(all.subarray(at, nl)).split(' ')[2])
+  if (nl < 0 || !Number.isFinite(size)) {
+    console.error('pii-check: unreadable git cat-file output')
+    process.exit(1)
+  }
   contents.set(path, all.subarray(nl + 1, nl + 1 + size))
   at = nl + 1 + size + 1
+}
+if (at !== all.length) {
+  console.error('pii-check: git cat-file output did not match the objects asked for')
+  process.exit(1)
 }
 for (const path of paths) {
   for (const m of path.matchAll(rx)) report(path, 0, m[1]!)
