@@ -27,6 +27,8 @@ export {
   entryPauseFor,
   chainExitOf,
   volatileExposureOf,
+  exposureCovers,
+  EXPOSURE_NOT_COVERED,
   lazyOf,
   parseEngineSettings,
   riskyChanges,

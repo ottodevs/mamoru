@@ -8,6 +8,8 @@ import {
   DEFAULT_ENGINE_SETTINGS,
   ENGINE_SETTINGS_BOUNDS,
   ENGINE_SETTINGS_TEMPLATES,
+  EXPOSURE_NOT_COVERED,
+  exposureCovers,
   lazyOf,
   parseEngineSettings,
   riskyChanges,
@@ -21,7 +23,12 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { policyHash } from './instantiate.ts'
 import { conservadorLiveV2, POLICIES } from './policies.ts'
-import { conservadorLabV4, conservadorLiveV4 } from './policies-v4.ts'
+import { conservadorLabV4, conservadorLiveV4, conservadorLiveV5 } from './policies-v4.ts'
+import { conservadorLiveV6 } from './policies-v6.ts'
+import { conservadorLiveV7 } from './policies-v7.ts'
+import { conservadorLiveV8 } from './policies-v8.ts'
+import { liveWmonUsdcMonadV6 } from './policies-monad.ts'
+import { oneAuthV4Live, oneAuthV4RemoteMonad } from './one-auth-v4.ts'
 import { V4_GAS_CAPS, V4_POOLS, withActionPolicy } from './v4-grants.ts'
 import type { PolicyVersion } from './types.ts'
 
@@ -411,11 +418,20 @@ describe('exposure (otto/mamoru#552)', () => {
     expect(policyHash(withEngineSettings(conservadorLiveV2, DEFAULT_ENGINE_SETTINGS))).toBe(policyHash(withEngineSettings(conservadorLiveV2, withX({ volatileBps: 10_000 }))))
   })
 
-  test('the confirm screen says what moves: a cut sells, the brake closes everything, a rise buys back', () => {
+  test('the confirm screen says what moves and what does not: a cut sells, the brake closes the Base pools, a rise buys back', () => {
+    const notCovered = 'not covered: the Monad WMON/USDC sleeves (live-wmon-usdc-monad-v6, one-auth-v4-remote) have no Stable bucket and keep their whole WMON exposure, and a Base account\'s Monad bucket keeps its weight, so USDC can still be bridged to it; to leave Monad, exit chain 143'
     const cut = riskyChanges(DEFAULT_ENGINE_SETTINGS, withX({ volatileBps: 6000 }))
-    expect(cut).toEqual(['the volatile buckets are cut to 60% of their weight: positions are reduced and the token sold for USDC'])
-    expect(riskyChanges(withX({ volatileBps: 6000 }), withX({ volatileBps: 0 }))).toEqual(['every pool position is closed, its volatile token sold for USDC, and no new money goes into the pools'])
-    expect(riskyChanges(withX({ volatileBps: 0 }), DEFAULT_ENGINE_SETTINGS)).toEqual(['the volatile buckets go back to 100% of their weight: USDC buys the volatile tokens at the current price'])
+    expect(cut).toEqual(['on every policy with a Stable bucket (the Base accounts) the volatile buckets are cut to 60% of their weight: positions are reduced and the token sold for USDC', notCovered])
+    expect(riskyChanges(withX({ volatileBps: 6000 }), withX({ volatileBps: 0 }))).toEqual(['on every policy with a Stable bucket (the Base accounts) every pool position is closed, its volatile token sold for USDC, and no new money goes into those pools', notCovered])
+    expect(riskyChanges(withX({ volatileBps: 0 }), DEFAULT_ENGINE_SETTINGS)).toEqual(['on every policy with a Stable bucket (the Base accounts) the volatile buckets go back to 100% of their weight: USDC buys the volatile tokens at the current price', notCovered])
     expect(riskyChanges(withX({ volatileBps: 6000 }), withX({ volatileBps: 6000 }))).toEqual([])
+  })
+
+  test('the exception list is every live policy without a Stable bucket, and only those', () => {
+    const live = [...Object.values(POLICIES), conservadorLiveV4, conservadorLiveV5, conservadorLiveV6, conservadorLiveV7, conservadorLiveV8, liveWmonUsdcMonadV6, oneAuthV4Live, oneAuthV4RemoteMonad].filter((p) => p.chain !== 'fork')
+    expect([...EXPOSURE_NOT_COVERED].sort()).toEqual(live.filter((p) => !exposureCovers(p)).map((p) => p.policyId).sort())
+    expect(EXPOSURE_NOT_COVERED).toContain(liveWmonUsdcMonadV6.policyId)
+    // Every Base policy has one: the confirm screen's "the Base accounts" holds.
+    for (const p of live) if (p.chain === 'base') expect(exposureCovers(p)).toBe(true)
   })
 })
