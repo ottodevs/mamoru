@@ -5,18 +5,18 @@
 import { describe, expect, test } from 'bun:test'
 import type { Decision, Observation, Proposal } from '@mamoru/decide'
 import type { ReasonCode } from '@mamoru/domain'
-import { Engine, proposalKey, SIM_DISCARD_STUCK_AFTER, stuckFingerprint, type StuckKey } from './engine.ts'
+import { Engine, SIM_DISCARD_STUCK_AFTER, stuckFingerprint, stuckKeyOf, type StuckKey } from './engine.ts'
 import { MemoryJournal, type OpRecord } from './journal.ts'
 
 const POOL = 'pool:USDC/cbBTC/500'
 const harvest = { kind: 'harvest', grant: 'manage-any', pool: POOL, tokenId: 6_767_647n, fees0: 1_004_276n, fees1: 0n, convert: null } as unknown as Proposal
-const KEY = proposalKey(harvest)
+const KEY = stuckKeyOf(harvest)
 const position = { tokenId: 6_767_647n, pool: POOL, tickLower: -62_830, tickUpper: -60_820, liquidity: 117_729_662n }
 const obs = (over: Partial<typeof position> = {}, ts = 1_796_000_000n) => ({ positions: [{ ...position, ...over }], block: { number: 1n, timestamp: ts } }) as unknown as Observation
 
 type Internals = {
   noteOutcome: (op: OpRecord, o: Observation) => void
-  stuckHolds: (key: string, p: Proposal, o: Observation) => boolean
+  stuckHolds: (p: Proposal, o: Observation) => boolean
   includedAgain: (op: OpRecord) => void
 }
 
@@ -24,7 +24,7 @@ function setup() {
   const journal = new MemoryJournal()
   const engine: Engine = Object.assign(Object.create(Engine.prototype) as object, {
     journal,
-    cfg: { policy: { policyId: 'conservador-live-v8' } },
+    cfg: { policy: { policyId: 'conservador-live-v8', harvest: { minUsdc: 1_000_000n } } },
     simDiscards: new Map(),
     stuckKeys: new Map(),
     rearmed: new Set(),
@@ -33,8 +33,8 @@ function setup() {
   const i = engine as unknown as Internals & { rearmed: Set<string>; recoveredKeys: string[] }
   let n = 0
   /** One review's op of this harvest: discarded with `code`, or (any other `state`) sent, included and confirmed. */
-  const review = (code: ReasonCode | null, o = obs(), state: OpRecord['state'] = 'discarded') => {
-    const d = { decisionId: `0x${(++n).toString(16)}`, premiseHash: `0x${n.toString(16)}`, reason: 'DECIDE_HARVEST', proposal: harvest, observationRef: { block: 1n, hash: '0x02' }, policyRef: { version: 'v' } } as unknown as Decision
+  const review = (code: ReasonCode | null, o = obs(), state: OpRecord['state'] = 'discarded', proposal: Proposal = harvest) => {
+    const d = { decisionId: `0x${(++n).toString(16)}`, premiseHash: `0x${n.toString(16)}`, reason: 'DECIDE_HARVEST', proposal, observationRef: { block: 1n, hash: '0x02' }, policyRef: { version: 'v' } } as unknown as Decision
     const op = journal.propose(journal.recordDecision(d), 'manage-any')
     if (state === 'discarded') journal.move(op.opId, 'discarded', code!, {}, `USDC moved ${1_004_274 + n}, the Collect paid ${1_004_276 + n}`)
     else {
@@ -48,7 +48,7 @@ function setup() {
     i.noteOutcome(op, o)
     return op
   }
-  const held = (o = obs()) => i.stuckHolds(KEY, harvest, o)
+  const held = (o = obs(), p: Proposal = harvest) => i.stuckHolds(p, o)
   return { engine, i, review, held }
 }
 
@@ -112,10 +112,35 @@ describe('repeated identical simulation discards (otto/mamoru#569)', () => {
     expect(held()).toBe(false)
   })
 
-  test('the fingerprint is the policy and the positions on that pool only', () => {
-    const a = stuckFingerprint(obs(), 'p1', POOL)
-    expect(stuckFingerprint(obs(), 'p2', POOL)).not.toBe(a)
-    expect(stuckFingerprint({ positions: [...obs().positions, { ...position, tokenId: 1n, pool: 'pool:WETH/USDC/500' }] } as unknown as Observation, 'p1', POOL)).toBe(a)
+  test('the fingerprint is the whole policy (a retune with the same id counts) and the positions on that pool only', () => {
+    const policy = { policyId: 'p1', harvest: { minUsdc: 1_000_000n } }
+    const a = stuckFingerprint(obs(), policy, POOL)
+    expect(stuckFingerprint(obs(), { ...policy, policyId: 'p2' }, POOL)).not.toBe(a)
+    expect(stuckFingerprint(obs(), { ...policy, harvest: { minUsdc: 2_000_000n } }, POOL)).not.toBe(a)
+    expect(stuckFingerprint({ positions: [...obs().positions, { ...position, tokenId: 1n, pool: 'pool:WETH/USDC/500' }] } as unknown as Observation, policy, POOL)).toBe(a)
+  })
+
+  test('a retune of the running policy re-arms a stuck key (review of #575)', () => {
+    const { engine, review, held } = setup()
+    for (let k = 0; k < SIM_DISCARD_STUCK_AFTER; k++) review('EHG_SIM_DELTA_MISMATCH')
+    expect(held()).toBe(true)
+    ;(engine as unknown as { cfg: { policy: unknown } }).cfg.policy = { policyId: 'conservador-live-v8', harvest: { minUsdc: 2_000_000n } }
+    expect(held()).toBe(false)
+  })
+
+  test('another position of the same kind and pool is never held by a stuck one (review of #575)', () => {
+    const { review, held } = setup()
+    for (let k = 0; k < SIM_DISCARD_STUCK_AFTER; k++) review('EHG_SIM_DELTA_MISMATCH')
+    expect(held()).toBe(true)
+    expect(held(obs(), { ...harvest, tokenId: 1n } as Proposal)).toBe(false)
+  })
+
+  test('an exit is counted and reported stuck but never held: it keeps being tried (review of #575)', () => {
+    const { engine, review, held } = setup()
+    const reduce = { kind: 'reduce', grant: 'manage-any', pool: POOL, tokenId: 6_767_647n, liquidity: 1n, why: 'chain_exit' } as unknown as Proposal
+    for (let k = 0; k < SIM_DISCARD_STUCK_AFTER; k++) review('EHG_SIM_REVERT', obs(), 'discarded', reduce)
+    expect(engine.stuck()).toEqual([expect.objectContaining({ key: stuckKeyOf(reduce), holds: false })])
+    expect(held(obs(), reduce)).toBe(false)
   })
 
   test('a re-armed key whose op is included again is reported recovered once', () => {

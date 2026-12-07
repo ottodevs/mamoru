@@ -124,26 +124,29 @@ Tests (PR A), each with the real numbers of op-149 and op-153:
 Today the engine's dedupe (`repeatsDiscard`) keys on the premise hash. A harvest's premise holds its accrued fees,
 which grow every block, so the same failing harvest is proposed and simulated every review.
 
-- **HEA-B1. Identity.** Two discards are identical when they have the same `proposalKey` (kind and pool) and the same
-  code, and the code is a simulation verdict: `EHG_SIM_REVERT`, `EHG_SIM_DELTA_MISMATCH`, `EHG_COLLECT_DIVERGENCE`.
-  Provider faults (`EHG_SIM_UNAVAILABLE`, `OBS_RPC_UNAVAILABLE`) never count. The detail text is not compared (its
-  numbers move with the fees).
+- **HEA-B1. Identity.** Two discards are identical when they are of the same proposal (`proposalKey`, kind and
+  pool, plus its tokenId when it has one, so one position never holds another) and have the same code, and the code is
+  a simulation verdict: `EHG_SIM_REVERT`, `EHG_SIM_DELTA_MISMATCH`, `EHG_COLLECT_DIVERGENCE`. Provider faults
+  (`EHG_SIM_UNAVAILABLE`, `OBS_RPC_UNAVAILABLE`) never count. The detail text is not compared (its numbers move with
+  the fees).
 - **HEA-B2. Stuck.** After `SIM_DISCARD_STUCK_AFTER = 3` identical discards in a row of a key (about 45 min at one
   review per 15 min), the key is stuck: the engine records the decision as held with the new code `REVIEW_STUCK` and
   does not prepare or simulate it. `EHG_COLLECT_DIVERGENCE` makes it stuck at the first discard. Any other outcome of that
-  key (inclusion, another code) resets the count. Exits (`reduce`, `rerange`) of other keys are never held by it.
-- **HEA-B3. Re-arm.** A stuck key is proposed again only after a state change: a different fingerprint of
-  (policy id, the account's positions on that pool as tokenId, ticks and liquidity), or a new engine process (a deploy
-  or restart: the state is in memory, and a deploy is how a fix arrives). Fees, prices and block numbers are not part of
-  the fingerprint. On re-arm the count starts at zero.
+  key (inclusion, another code) resets the count. An exit (`reduce`, `rerange`, `vault_redeem`) is counted, reported
+  and paged the same way but never held: it keeps being tried every review, since holding money in a position on a
+  simulation verdict is worse than one more simulation.
+- **HEA-B3. Re-arm.** A stuck key is proposed again only after a state change: a different fingerprint of (the whole
+  policy, hashed with every setting, so a retune under the same policy id counts; the account's positions on that pool
+  as tokenId, ticks and liquidity), or a new engine process (a deploy or restart: the state is in memory, and a deploy is
+  how a fix arrives). Fees, prices and block numbers are not part of the fingerprint. On re-arm the count starts at zero.
 - **HEA-B4. Persisted as discarded.** The operator maps the engine's `discarded` to a stored `discarded` state (today
   `ENGINE_STATE.discarded = null`, so the row stays `proposed`), with its code. `OpView.state` gains `discarded`.
   A discard identical to the row right before it (same kind, step, pool and code) folds into that row's `count`, as
   `failed` rows do. `discarded` is never in flight (`inFlight` only holds `proposed`), and GET /ops leaves discarded
   engine rows out of the owner's history (only the debugging view, `all`, shows them). `opsRecent` in `/metrics`
   carries them, so `/ops` lists them with their code.
-- **HEA-B5. Visible in /ops.** While stuck, the account's engine health snapshot carries `waitCode = REVIEW_STUCK` and
-  `waitSince`, which already reach `/ops` (D1 `operator_metrics_latest`). The operator's `/metrics` also carries
+- **HEA-B5. Visible in /ops.** While any key is held as stuck, the account's engine health snapshot carries
+  `waitCode = REVIEW_STUCK` and `waitSince`, whatever the latest review decided, which already reach `/ops` (D1 `operator_metrics_latest`). The operator's `/metrics` also carries
   `stuck: [{ key, code, count, since, detail }]` and `simDiscardsLastHour`; the app stores only the fields it parses
   today, so showing those two in the `/ops` console is a follow-up in the app, not needed for this ticket.
 

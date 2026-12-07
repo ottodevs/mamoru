@@ -10758,8 +10758,9 @@ export class Operator {
             safeMetrics(() => this.engineHealth.record(acc.accountKey, true, d.code, undefined))
             // otto/mamoru#525: why the engine holds (DECIDE_RANGE_COOLDOWN, DECIDE_ENTRY_PAUSED_FALL, EHG_PRICE_DIVERGENCE,
             // DECIDE_WAIT_DEPTH, ...), so an idle-money alert tells a known wait from stuck money; null once it acts.
-            // otto/mamoru#569 (HEA-B5): a kind and pool held as stuck is a wait too, shown in /ops.
-            safeMetrics(() => this.engineHealth.wait(acc.accountKey, r.record.code === 'REVIEW_STUCK' ? 'REVIEW_STUCK' : d.kind === 'hold' ? d.reason : null))
+            // otto/mamoru#569 (HEA-B5): while any proposal is held as stuck, /ops shows REVIEW_STUCK, whatever this review
+            // decided (review of #575: a later review proposing something else must not hide it).
+            safeMetrics(() => this.engineHealth.wait(acc.accountKey, r.record.code === 'REVIEW_STUCK' || engine.stuck().some((s) => s.holds) ? 'REVIEW_STUCK' : d.kind === 'hold' ? d.reason : null))
             // otto/mamoru#523: the review's decision, for comparing a shadow build with the live one. Never breaks the review.
             safeMetrics(() =>
               this.cfg.decisionLog?.append({
@@ -10796,9 +10797,10 @@ export class Operator {
             // proposing after identical discards pages once per episode (a divergence at once); its recovery is logged.
             safeMetrics(() => {
               if (o?.state === 'discarded') this.engineHealth.discarded(acc.accountKey, o.stateCode)
-              const views = engine.stuck().map((s) => ({ key: s.key, code: s.code, count: s.count, since: new Date(Number(s.since) * 1000).toISOString(), detail: redactedLine(s.detail) }))
+              const views = engine.stuck().map((s) => ({ key: s.key, code: s.code, count: s.count, since: new Date(Number(s.since) * 1000).toISOString(), detail: redactedLine(s.detail), holds: s.holds }))
               for (const s of this.engineHealth.stuck(acc.accountKey, views)) {
-                logErr('[alert]', `engine ${acc.accountKey.slice(0, 8)}@${this.cfg.chainId}: ${s.key} stopped after ${s.count} identical ${s.code} simulation discard${s.count === 1 ? '' : 's'} (${s.detail}); held until its positions or policy change, or a deploy`)
+                const what = s.holds ? 'held until its positions or policy change, or a deploy' : 'an exit: still tried every review'
+                logErr('[alert]', `engine ${acc.accountKey.slice(0, 8)}@${this.cfg.chainId}: ${s.key} refused by its simulation ${s.count} time${s.count === 1 ? '' : 's'} in a row with ${s.code} (${s.detail}); ${what}`)
               }
               for (const k of engine.takeRecovered()) console.log(`[engine ${acc.accountKey}] ${k} recovered: an op of it was included again after it was stuck`)
             })

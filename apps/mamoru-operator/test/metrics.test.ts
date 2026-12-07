@@ -709,7 +709,7 @@ describe('classifyEngineError with the thrown value itself', () => {
 })
 
 describe('EngineHealthTracker stuck and simulation discards (otto/mamoru#569)', () => {
-  const stuck = { key: 'harvest|pool:USDC/cbBTC/500', code: 'EHG_SIM_DELTA_MISMATCH', count: 3, since: '2026-12-05T18:09:00.000Z', detail: 'USDC moved 1004274, the pool paid 1004276' }
+  const stuck = { key: 'harvest|pool:USDC/cbBTC/500|6767647', code: 'EHG_SIM_DELTA_MISMATCH', count: 3, since: '2026-12-05T18:09:00.000Z', detail: 'USDC moved 1004274, the pool paid 1004276', holds: true }
 
   test('a stuck episode pages once, shows in the snapshot, and a new episode pages again', () => {
     const t = new EngineHealthTracker()
@@ -722,7 +722,7 @@ describe('EngineHealthTracker stuck and simulation discards (otto/mamoru#569)', 
     const again = { ...stuck, since: '2026-12-08T10:00:00.000Z' }
     expect(t.stuck('acc-1', [again])).toEqual([again])
     // A divergence on the same key is its own episode.
-    expect(t.stuck('acc-1', [again, { ...again, key: 'harvest|pool:WETH/USDC/500', code: 'EHG_COLLECT_DIVERGENCE', count: 1 }])).toHaveLength(1)
+    expect(t.stuck('acc-1', [again, { ...again, key: 'harvest|pool:WETH/USDC/500|1', code: 'EHG_COLLECT_DIVERGENCE', count: 1 }])).toHaveLength(1)
     expect(t.stuck('acc-2', [stuck])).toEqual([stuck])
   })
 

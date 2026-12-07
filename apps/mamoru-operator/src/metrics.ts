@@ -612,7 +612,7 @@ export type EngineHealthSnapshot = {
 }
 
 /** otto/mamoru#569 (HEA-B5): one stuck kind and pool as /metrics shows it. `detail` is redacted to one line. */
-export type StuckView = { key: string; code: string; count: number; since: string; detail: string }
+export type StuckView = { key: string; code: string; count: number; since: string; detail: string; /** false: an exit, counted and paged but never held. */ holds: boolean }
 
 /** otto/mamoru#277: a slot held this long (an op neither sent nor settled) pages ops once; #357 held one 13 h unseen. */
 export const SLOT_BUSY_ALERT_MS = 30 * 60_000
