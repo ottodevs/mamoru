@@ -1,30 +1,45 @@
 import { describe, expect, test } from 'bun:test'
 import { fixtureBenchmarks, vsIdleFixture } from '../../src/web/fixtures/client.ts'
-import { BreakdownCard, benchView, chartRows, periodView, TopRow } from '../../src/web/components/top-row.tsx'
+import { BenchPicker, BreakdownCard, benchView, chartRows, periodView, TopRow } from '../../src/web/components/top-row.tsx'
 import { render } from './render.ts'
 
-// otto/mamoru#519: the vs. idle pill as a select, behind the /ops flag vs_benchmarks (the API sends `benchmarks` only then).
+// otto/mamoru#519: the vs. idle pill's benchmark picker (one line, the token word opens the list), behind the /ops flag vs_benchmarks (the API sends `benchmarks` only then).
 
 const v = vsIdleFixture()
 const benchmarks = fixtureBenchmarks(v)
 
 describe('vs. benchmarks in the top row (#519)', () => {
-  test('without benchmarks (flag off) the top row is today\'s: the label, no select', () => {
+  test('without benchmarks (flag off) the top row is today\'s: the label, no picker', () => {
     const { html } = render(<TopRow v={v} total="1,039.16" mamoruAprPct={null} />)
     expect(html).toContain('<p class="tr-lbl sm">vs. idle USDC</p>')
     expect(html).not.toContain('data-testid="vs-bench"')
   })
 
-  test('with benchmarks: a select of USDC first, then each benchmark the API sent (mix only when sent)', () => {
-    const { html } = render(<TopRow v={{ ...v, benchmarks }} total="1,039.16" mamoruAprPct={null} />)
-    expect(html).toContain('data-testid="vs-bench"')
-    expect([...html.matchAll(/<option value="([^"]+)"[^>]*>([^<]+)<\/option>/g)].map((m) => `${m[1]}:${m[2]}`)).toEqual(['USDC:vs. idle USDC', 'ETH:vs. idle ETH', 'BTC:vs. idle BTC', 'mix:vs. mix'])
+  test('with benchmarks: one line "vs. idle USDC" where only the token is a button (Ot, 7 Dec); no native select', () => {
+    const { html, text } = render(<TopRow v={{ ...v, benchmarks }} total="1,039.16" mamoruAprPct={null} />)
+    expect(html).not.toContain('<select')
+    const line = html.match(/<p class="tr-lbl sm tr-bench"[^>]*>([\s\S]*?)<\/p>/)![1]!
+    expect(line).toMatch(/^<span class="pre">vs\. idle<\/span> <span class="tr-bw">/)
+    // The button holds only the token word, closed by default, and says what it opens.
+    const btn = line.match(/<button[^>]*data-testid="vs-bench"[^>]*>/)![0]
+    expect(btn).toContain('aria-haspopup="menu"')
+    expect(btn).toContain('aria-expanded="false"')
+    expect(btn).toContain('aria-label="Compare with: vs. idle USDC"')
+    expect(line).not.toContain('vs-bench-menu')
+    expect(text).toContain('vs. idle USDC')
   })
 
-  test('vs. mix without full provenance: listed disabled, with why; never a figure', () => {
+  test('no layout shift: every token the API sent sits in the token box, only the chosen one visible', () => {
+    const { html } = render(<BenchPicker value="ETH" options={['USDC', 'ETH', 'BTC', 'mix']} onPick={() => {}} />)
+    const tok = html.match(/<button[^>]*class="tok"[^>]*>([\s\S]*?)<\/button>/)![1]!
+    expect([...tok.matchAll(/<span( class="on")? aria-hidden="true">([^<]+)<\/span>/g)].map((m) => `${m[2]}${m[1] ? '*' : ''}`)).toEqual(['USDC', 'ETH*', 'BTC', 'mix'])
+  })
+
+  test('vs. mix without full provenance: not listed (a benchmark with no figure is not offered)', () => {
     const { html } = render(<TopRow v={{ ...v, benchmarks: benchmarks.filter((b) => b.asset !== 'mix'), mixUnavailable: 'provenance' }} total="1,039.16" mamoruAprPct={null} />)
-    expect(html).toMatch(/<option value="mix-na" disabled="" data-testid="vs-bench-mix-na">vs\. mix \(needs your positions(&#x27;|')? full history\)<\/option>/)
-    expect(html).not.toContain('<option value="mix">')
+    expect(html).toContain('data-testid="vs-bench"')
+    expect(html).not.toContain('>mix<')
+    expect(html).not.toContain('mix-na')
   })
 
   test('the fixture\'s mix: a re-range funded by its own exit leaves the basket as it was (no step on day 20)', () => {

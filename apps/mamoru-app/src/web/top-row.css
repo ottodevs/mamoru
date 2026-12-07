@@ -40,11 +40,28 @@
 .tr-dep { margin: 12px 0 0; font-size: 13.5px; color: var(--color-stone); }
 .tr-dep b { color: var(--color-ink); font-weight: 400; }
 
-/* otto/mamoru#519: the label above the pill as a select (vs. idle USDC · ETH · BTC · mix): the same type, a caret after it. */
-.tr-sel { position: relative; display: flex; width: fit-content; gap: 6px; cursor: pointer; }
-.tr-sel select { all: unset; cursor: pointer; font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit; padding: 2px 16px 2px 0; border-bottom: 1.5px solid var(--color-ink); }
-.tr-sel svg { position: absolute; right: 0; top: 50%; width: 10px; height: 7px; transform: translateY(-50%); pointer-events: none; }
-.tr-sel select:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
+/* otto/mamoru#519 (Ot, 7 Dec): "vs. idle USDC" on one line; only the token word opens the benchmarks. The token is told
+   apart by a darker tone, the heavier weight and a dashed underline, nothing else: no chip, no caret, no fill. Plex Mono
+   ships 400 and 700, so "vs. idle" is 400 and the token 700. */
+.tr-bench { display: block; width: fit-content; font-weight: 400; color: var(--color-muted); white-space: nowrap; }
+.tr-bw { position: relative; display: inline-block; }
+.tr-bench .tok { all: unset; box-sizing: border-box; position: relative; display: inline-grid; cursor: pointer; font-weight: 700; color: #2b2925; letter-spacing: inherit; }
+/* Every token in one cell: the box is as wide as the longest, only the chosen one paints, so a switch moves nothing. */
+.tr-bench .tok > span { grid-area: 1 / 1; visibility: hidden; text-decoration: underline dashed 1px; text-decoration-color: #8a8578; text-underline-offset: 4px; }
+.tr-bench .tok > span.on { visibility: visible; }
+/* A finger-sized hit area around the word, without moving the line. */
+.tr-bench .tok::after { content: ''; position: absolute; inset: -12px 0; }
+@media (hover: hover) and (pointer: fine) { .tr-bench .tok:hover > span { text-decoration-color: var(--color-ink); } }
+.tr-bench .tok:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 3px; }
+/* The list: the floating-card look of the breakdown and Settings (.tr-card), square, under the token. */
+.tr-bmenu { position: absolute; left: -12px; top: calc(100% + 10px); z-index: var(--z-popover); display: flex; flex-direction: column; min-width: 172px; padding: 6px 0; background: #f6f3ec; border: 1px solid #c9c1af; box-shadow: 0 14px 34px -18px rgba(15, 15, 14, .45); transform-origin: 12px 0; transition: opacity .15s cubic-bezier(.23, 1, .32, 1), transform .15s cubic-bezier(.23, 1, .32, 1); }
+@starting-style { .tr-bmenu { opacity: 0; transform: translateY(-4px); } }
+@media (prefers-reduced-motion: reduce) { .tr-bmenu { transition: none; } }
+.tr-bmenu button { all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: center; gap: 8px; padding: 9px 14px 9px 10px; font-family: var(--font-mono); font-size: 12px; font-weight: 400; letter-spacing: .12em; text-transform: uppercase; color: var(--color-muted); }
+.tr-bmenu button .ck { flex: none; width: 12px; color: var(--color-ink); }
+.tr-bmenu button[aria-checked="true"] { font-weight: 700; color: var(--color-ink); }
+@media (hover: hover) and (pointer: fine) { .tr-bmenu button:hover { color: var(--color-ink); text-decoration: underline; text-underline-offset: 4px; } }
+.tr-bmenu button:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: -2px; }
 .tr-pw { position: relative; display: inline-block; margin-top: 8px; }
 .tr-pill { all: unset; box-sizing: border-box; cursor: pointer; display: inline-flex; align-items: center; gap: 14px; padding: 10px 14px 10px 24px; border-radius: 40px; font-family: var(--font-serif); font-size: 46px; line-height: 1.1; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .tr-pill .u { font-family: var(--font-mono); font-size: 17px; letter-spacing: .12em; }
