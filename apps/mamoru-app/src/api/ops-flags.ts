@@ -1,4 +1,4 @@
-import { allFlagsOff, OPS_FLAGS, SCOPABLE_FLAGS, type OpsFlagName } from '@mamoru/policy'
+import { allFlagsOff, ENV_SCOPED_ACCOUNT_FLAGS, OPS_FLAGS, SCOPABLE_FLAGS, type OpsFlagName } from '@mamoru/policy'
 import type { Db } from './env.ts'
 
 /**
@@ -16,6 +16,9 @@ export { SCOPABLE_FLAGS }
 
 /** Column value meaning "everyone", explicit. NULL means "carry the previous row's scope" (see effectiveScope). */
 export const SCOPE_EVERYONE = '*'
+
+/** The account a scoped flag is asked for: its key, its Safe and, for the recovery flags, its environment (accounts.env). */
+export type AccountScopeRef = { accountKey: string; address?: string | null; env?: string | null }
 
 /** Scope of an enabled scopable flag: null = everyone, a list = only those accounts (empty = nobody). */
 export type FlagScope = string[] | null
@@ -114,22 +117,22 @@ export async function envFlagsFor<F extends OpsFlagName>(db: Db, flags: readonly
  * account's key or Safe address in its scope. A failed read answers false: the screen it gates is a nicety, never a reason
  * for /api/session to fail.
  */
-export async function depositFirstFor(db: Db, account: { accountKey: string; address?: string | null }): Promise<boolean> {
+export async function depositFirstFor(db: Db, account: AccountScopeRef): Promise<boolean> {
   return accountFlagFor(db, 'deposit_first_empty', account)
 }
 
 /** otto/mamoru#475: whether this account gets the REPORT action and its PDF. Same rule as depositFirstFor. */
-export async function userReportFor(db: Db, account: { accountKey: string; address?: string | null }): Promise<boolean> {
+export async function userReportFor(db: Db, account: AccountScopeRef): Promise<boolean> {
   return accountFlagFor(db, 'user_report', account)
 }
 
 /** An account-scoped app flag: on for everyone, or on with the account's key or Safe address in its scope; a failed read is off. */
-async function accountFlagFor(db: Db, flag: OpsFlagName, account: { accountKey: string; address?: string | null }): Promise<boolean> {
+async function accountFlagFor(db: Db, flag: OpsFlagName, account: AccountScopeRef): Promise<boolean> {
   return (await accountFlagsFor(db, [flag], account))[flag] ?? false
 }
 
 /** Several account-scoped app flags from one read of the flags table (the session asks for two). */
-export async function accountFlagsFor<F extends OpsFlagName>(db: Db, flags: readonly F[], account: { accountKey: string; address?: string | null }): Promise<Partial<Record<F, boolean>>> {
+export async function accountFlagsFor<F extends OpsFlagName>(db: Db, flags: readonly F[], account: AccountScopeRef): Promise<Partial<Record<F, boolean>>> {
   let state: OpsFlagState
   try {
     state = await readOpsFlagState(db)
@@ -140,18 +143,20 @@ export async function accountFlagsFor<F extends OpsFlagName>(db: Db, flags: read
   return Object.fromEntries(flags.map((f) => [f, scopedOn(state, f, account)])) as Partial<Record<F, boolean>>
 }
 
-export function scopedOn(state: OpsFlagState, flag: OpsFlagName, account: { accountKey: string; address?: string | null }): boolean {
+export function scopedOn(state: OpsFlagState, flag: OpsFlagName, account: AccountScopeRef): boolean {
   if (state.flags[flag]) return true
   const scope = state.scopedFlags[flag]
   if (!scope) return false
-  return scope.includes(account.accountKey.toLowerCase()) || (!!account.address && scope.includes(account.address.toLowerCase()))
+  if (scope.includes(account.accountKey.toLowerCase()) || (!!account.address && scope.includes(account.address.toLowerCase()))) return true
+  // otto/mamoru#493: `beta` (or `prod`) in the scope of a recovery flag covers every account of that environment.
+  return ENV_SCOPED_ACCOUNT_FLAGS.includes(flag) && (account.env === 'beta' || account.env === 'prod') && scope.includes(account.env)
 }
 
 /**
  * otto/mamoru#497: whether this account may start (and see) a recovery with its recovery file. On for everyone, or on with
  * the account's key or Safe address in its scope. A failed read answers false: closed.
  */
-export async function guardianRecoveryFor(db: Db, account: { accountKey: string; address?: string | null }): Promise<boolean> {
+export async function guardianRecoveryFor(db: Db, account: AccountScopeRef): Promise<boolean> {
   let state: OpsFlagState
   try {
     state = await readOpsFlagState(db)
@@ -159,10 +164,7 @@ export async function guardianRecoveryFor(db: Db, account: { accountKey: string;
     console.error('ops flags read failed', e instanceof Error ? e.message : String(e))
     return false
   }
-  if (state.flags.guardian_recovery) return true
-  const scope = state.scopedFlags.guardian_recovery
-  if (!scope) return false
-  return scope.includes(account.accountKey.toLowerCase()) || (!!account.address && scope.includes(account.address.toLowerCase()))
+  return scopedOn(state, 'guardian_recovery', account)
 }
 
 export async function readOpsFlags(db: Db): Promise<Record<OpsFlagName, boolean>> {

@@ -331,6 +331,14 @@ export type OpsFlagName = keyof typeof OPS_FLAGS
 export const SCOPABLE_FLAGS: readonly OpsFlagName[] = (Object.keys(OPS_FLAGS) as OpsFlagName[]).filter((f) => OPS_FLAGS[f].scopable)
 
 /** Session fields (SessionView) the app carries for account-scoped app flags: flag name -> field. Derived from `sessionField`. */
+/**
+ * otto/mamoru#493 (agent test round 1, 7 Dec): account-scoped flags where an environment name in the scope (`beta`,
+ * `prod`) covers every account of that environment, not only the accounts listed by key or Safe. Only the recovery
+ * screens and routes: a flag that moves funds never widens this way. The operator honors `beta` only (it knows beta
+ * accounts from the settings pull; an account it cannot place is never counted as prod).
+ */
+export const ENV_SCOPED_ACCOUNT_FLAGS: readonly OpsFlagName[] = ['account_security', 'recovery_alert_banner', 'recovery_kit_copy', 'guardian_recovery']
+
 export const SESSION_FLAG_FIELDS = Object.fromEntries(
   (Object.keys(OPS_FLAGS) as OpsFlagName[]).flatMap((f) => {
     const d: OpsFlagDef = OPS_FLAGS[f]

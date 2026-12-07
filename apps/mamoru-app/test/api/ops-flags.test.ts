@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { depositFirstFor, parseScope, readOpsFlagState, readOpsFlags } from '../../src/api/ops-flags.ts'
+import { accountFlagsFor, depositFirstFor, guardianRecoveryFor, parseScope, readOpsFlagState, readOpsFlags } from '../../src/api/ops-flags.ts'
 import { allFlagsOff } from '@mamoru/policy'
 import { memoryD1 } from './d1.ts'
 
@@ -141,5 +141,36 @@ describe('deposit_first_empty (otto/mamoru#521)', () => {
     db.raw.exec('DROP TABLE ops_flag_changes')
     db.raw.exec('CREATE TABLE ops_flag_changes (id INTEGER)')
     expect(await depositFirstFor(db, acct)).toBe(false)
+  })
+})
+
+describe('environment scope of the recovery flags (otto/mamoru#493)', () => {
+  const scoped = (db: ReturnType<typeof memoryD1>, flag: string, accounts: string) =>
+    db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, 1, 'ot', 'test', '2026-12-07T00:00:00Z', ?)`).run(flag, accounts)
+  const beta = { accountKey: '11111111-1111-4111-8111-111111111111', address: '0x1111111111111111111111111111111111111111', env: 'beta' }
+  const prod = { accountKey: '22222222-2222-4222-8222-222222222222', address: '0x2222222222222222222222222222222222222222', env: 'prod' }
+
+  test('`beta` in the scope covers every beta account, not a production one', async () => {
+    const db = memoryD1()
+    for (const f of ['account_security', 'recovery_alert_banner', 'recovery_kit_copy', 'guardian_recovery']) scoped(db, f, 'beta')
+    expect(await accountFlagsFor(db, ['account_security', 'recovery_alert_banner', 'recovery_kit_copy'], beta)).toEqual({ account_security: true, recovery_alert_banner: true, recovery_kit_copy: true })
+    expect(await accountFlagsFor(db, ['account_security', 'recovery_alert_banner', 'recovery_kit_copy'], prod)).toEqual({ account_security: false, recovery_alert_banner: false, recovery_kit_copy: false })
+    expect(await guardianRecoveryFor(db, beta)).toBe(true)
+    expect(await guardianRecoveryFor(db, prod)).toBe(false)
+  })
+
+  test('an account without its environment, or a flag that moves funds, never widens by environment', async () => {
+    const db = memoryD1()
+    scoped(db, 'guardian_recovery', 'beta')
+    scoped(db, 'withdraw_tiers', 'beta')
+    expect(await guardianRecoveryFor(db, { accountKey: beta.accountKey, address: beta.address })).toBe(false)
+    expect((await accountFlagsFor(db, ['withdraw_tiers'], beta)).withdraw_tiers).toBe(false)
+  })
+
+  test('listed accounts still count alongside an environment', async () => {
+    const db = memoryD1()
+    scoped(db, 'account_security', `beta,${prod.accountKey}`)
+    expect((await accountFlagsFor(db, ['account_security'], prod)).account_security).toBe(true)
+    expect((await accountFlagsFor(db, ['account_security'], { ...prod, accountKey: '33333333-3333-4333-8333-333333333333', address: null })).account_security).toBe(false)
   })
 })

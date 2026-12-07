@@ -6,7 +6,7 @@ import { address, baseRegistry, uniswapV3PoolAbi, tokenMessengerV2Abi, entry, en
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
 import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, readUserOpEvent, restoreHistoryCursor, senderNotEoa, type HistoryCursor, type ObserveInput, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
-import { MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
+import { ENV_SCOPED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import {
   LIVE_CAP_USDC,
   activationBatch,
@@ -829,6 +829,8 @@ export type OperatorConfig = {
    * (lowercase keys / Safe addresses). `multichain_v6` is offered ONLY through this: no entry (flag off, an older Worker
    * that sends none, or no source wired) offers nobody v6. */
   opsScopedFlags?: () => Partial<Record<OpsFlagName, string[] | null>>
+  /** otto/mamoru#493: the beta accounts of the settings pull (lowercase keys). A recovery flag scoped to `beta` covers them. Absent: none. */
+  opsBetaAccounts?: () => readonly string[]
   /** otto/mamoru#172: where the shared guard reads' fee history and fallback series survive a restart (`GuardReadsState`). Absent: memory only. */
   guardReadsState?: Pick<GuardReadsState, 'load' | 'update'>
   /** otto/mamoru#101 (shadow): file for the pool stats cache and its own 31-day TVL series. Absent: memory only. */
@@ -3290,7 +3292,10 @@ export class Operator {
     // otto/mamoru#426: a remote account's key is `<home key>@<chain>[.v4|.o<hash>]`; a list naming the home account covers its remotes.
     const key = acc.accountKey.toLowerCase()
     const home = key.split('@')[0]!
-    return scope.includes(key) || scope.includes(home) || scope.includes(String(acc.ctx.address).toLowerCase())
+    if (scope.includes(key) || scope.includes(home) || scope.includes(String(acc.ctx.address).toLowerCase())) return true
+    // otto/mamoru#493: `beta` in a recovery flag's scope covers every beta account (ENV_SCOPED_ACCOUNT_FLAGS). Only beta:
+    // an account this operator cannot place (no pull yet) is never counted as prod.
+    return ENV_SCOPED_ACCOUNT_FLAGS.includes(flag) && scope.includes('beta') && (this.cfg.opsBetaAccounts?.() ?? []).includes(home)
   }
 
   private vaultFeeSkipLogged = new Map<string, number>()

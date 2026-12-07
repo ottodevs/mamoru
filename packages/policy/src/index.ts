@@ -42,7 +42,7 @@ export {
   type ChainExit,
   type RerangeSetting,
 } from './engine-settings.ts'
-export { allFlagsOff, OPS_FLAGS, SCOPABLE_FLAGS, SESSION_FLAG_FIELDS, type OpsFlagName } from './ops-flags.ts'
+export { allFlagsOff, ENV_SCOPED_ACCOUNT_FLAGS, OPS_FLAGS, SCOPABLE_FLAGS, SESSION_FLAG_FIELDS, type OpsFlagName } from './ops-flags.ts'
 export {
   decodeGasCapsV2,
   decodeInitV4,

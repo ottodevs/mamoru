@@ -105,7 +105,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const safe = addressOrNull(body.account)
     if (!safe) return apiError(c, 400, 'Name the account by its address.', 'BAD_REQUEST')
     const row = await db.prepare('SELECT * FROM accounts WHERE lower(address) = ? AND chain_id = ? AND remote_json IS NULL').bind(safe.toLowerCase(), BASE).first<AccountRow>()
-    if (!row || !(await guardianRecoveryFor(db, { accountKey: row.account_key, address: row.address }))) return notOffered(c)
+    if (!row || !(await guardianRecoveryFor(db, { accountKey: row.account_key, address: row.address, env: row.env }))) return notOffered(c)
     c.set('accountKey', row.account_key)
     return { row, domain: host }
   }

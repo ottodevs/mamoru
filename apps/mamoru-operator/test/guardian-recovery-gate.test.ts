@@ -35,7 +35,7 @@ const record: RecoveryRecord = { chainId: 8453, safe: ctx.address, guardian: fil
 type Request = { guardiansApprovalCount: bigint; newThreshold: bigint; executeAfter: bigint; newOwners: Address[] }
 const none: Request = { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
 
-function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean; provisioned?: unknown[]; landsAfter?: number; noCode?: boolean; txSeq?: Array<'landed' | 'reverted' | 'pending' | 'absent' | 'error'> } = {}) {
+function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; moduleNonce?: bigint; flag?: boolean; scope?: string[]; beta?: string[]; receipt?: 'reverted' | 'rpc-down'; guardians?: Address[]; pendingTx?: boolean; provisioned?: unknown[]; landsAfter?: number; noCode?: boolean; txSeq?: Array<'landed' | 'reverted' | 'pending' | 'absent' | 'error'> } = {}) {
   const sent: unknown[] = []
   let receipts = 0
   const client = {
@@ -97,7 +97,7 @@ function world(o: { request?: Request; chainOwners?: Address[]; now?: bigint; mo
   } as unknown as Relayer
   const state = { accounts: {} as Record<string, AccountState> }
   const store = { state, save: () => {} } as unknown as StateStore
-  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(o.provisioned ? { remotePeers: { 143: { provision: async (x: unknown) => (o.provisioned!.push(x), { state: 'pending' }) } } } : {}), opsFlags: () => ({}), opsScopedFlags: () => (o.flag === false ? {} : { guardian_recovery: [ctx.accountKey] }) } as unknown as OperatorConfig
+  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(o.provisioned ? { remotePeers: { 143: { provision: async (x: unknown) => (o.provisioned!.push(x), { state: 'pending' }) } } } : {}), opsFlags: () => ({}), opsScopedFlags: () => (o.flag === false ? {} : { guardian_recovery: o.scope ?? [ctx.accountKey] }), ...(o.beta ? { opsBetaAccounts: () => o.beta } : {}) } as unknown as OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
   const acc: AccountState = { accountKey: ctx.accountKey, ctx, trusted: true, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
   state.accounts[ctx.accountKey] = acc
@@ -125,6 +125,14 @@ describe('recovery with the recovery file: gate, lock, tick (#497)', () => {
     expect(await code(sibling.op.requestGuardianRecovery(ctx, {}))).toBe('RECOVERY_NOT_OFFERED_MULTICHAIN')
     // A Base account with no other Safe reaches the relay, which wants the file's request.
     expect(await code(world().op.prepareGuardianRecovery(ctx, {}))).toBe('BAD_REQUEST')
+  })
+
+  test('#493: `beta` in the scope covers a beta account; never an account the pull does not list as beta, and never `prod`', async () => {
+    const key = ctx.accountKey.toLowerCase()
+    expect(await code(world({ scope: ['beta'], beta: [key] }).op.prepareGuardianRecovery(ctx, {}))).toBe('BAD_REQUEST')
+    expect(await code(world({ scope: ['beta'], beta: [] }).op.prepareGuardianRecovery(ctx, {}))).toBe('RECOVERY_NOT_OFFERED')
+    expect(await code(world({ scope: ['beta'] }).op.prepareGuardianRecovery(ctx, {}))).toBe('RECOVERY_NOT_OFFERED')
+    expect(await code(world({ scope: ['prod'], beta: [] }).op.prepareGuardianRecovery(ctx, {}))).toBe('RECOVERY_NOT_OFFERED')
   })
 
   test('a request still sending with no transaction may be retried with the file; one with a transaction may not', async () => {

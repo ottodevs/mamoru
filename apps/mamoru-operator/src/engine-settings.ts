@@ -336,6 +336,11 @@ export class EngineSettingsSource {
     return this.payload?.scopedFlags ?? {}
   }
 
+  /** otto/mamoru#493: the beta accounts of the latest applied pull (lowercase keys); none before a pull. */
+  betaAccounts(): readonly string[] {
+    return this.payload?.betaAccounts ?? []
+  }
+
   forAccount(accountKey: string): ResolvedSettings {
     if (this.local) return { settings: this.local, versionId: null, source: 'local', override: [], accountCapUsdc: null }
     const r = resolveFor(this.payload, accountKey)

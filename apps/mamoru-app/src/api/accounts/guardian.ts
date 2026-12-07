@@ -243,7 +243,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const row = await ownedSleeve(c, session.userId, accountKey)
     if (!row) return accountNotFound(c)
     c.set('accountKey', row.account_key)
-    const flags = await accountFlagsFor(c.env.DB, ['recovery_alert_banner'], { accountKey: row.account_key, address: row.address })
+    const flags = await accountFlagsFor(c.env.DB, ['recovery_alert_banner'], { accountKey: row.account_key, address: row.address, env: row.env })
     if (!flags.recovery_alert_banner) return apiError(c, 404, 'Not found.', 'RECOVERY_NOT_OFFERED')
     try {
       return c.json({ requests: await pendingRecoveriesOfUser(c.env.DB, session.userId) }, 200, { 'cache-control': 'no-store' })
