@@ -53,39 +53,53 @@ export const NEW_FILE_SCRYPT = { n: 2 ** 17, r: 8, p: 1 } as const
 export const MIN_PASSWORD_LENGTH = 12
 
 /** otto/mamoru#498 (audit P2): the estimated strength a new recovery file's password needs, in bits. */
-export const MIN_PASSWORD_BITS = 60
+export const MIN_PASSWORD_BITS = 55
 
 export type PasswordStrength = { bits: number; level: 0 | 1 | 2 | 3; label: 'Too short' | 'Weak' | 'Fair' | 'Strong'; ok: boolean }
 
 const SEQUENCES = ['abcdefghijklmnopqrstuvwxyz', '0123456789', 'qwertyuiopasdfghjklzxcvbnm']
-const COMMON = ['password', 'passw0rd', 'mamoru', 'qwerty', 'letmein', 'welcome', 'iloveyou', 'admin', 'monkey', 'dragon', 'bitcoin', 'ethereum', 'wallet', 'secret', 'recovery']
+const COMMON = ['password', 'passw0rd', 'mamoru', 'qwerty', 'letmein', 'welcome', 'iloveyou', 'admin', 'monkey', 'dragon', 'sunshine', 'princess', 'football', 'baseball', 'shadow', 'master', 'bitcoin', 'ethereum', 'wallet', 'secret', 'recovery']
+
+/** The shortest chunk the text is made of by repetition ("abcabc" -> "abc"); the text itself when it is not. */
+function unrepeated(t: string): string {
+  for (let n = 1; n <= t.length / 2; n++) if (t.length % n === 0 && t.slice(0, n).repeat(t.length / n) === t) return t.slice(0, n)
+  return t
+}
+
+const classOf = (c: string) => (/[a-z]/.test(c) ? 'l' : /[A-Z]/.test(c) ? 'u' : /[0-9]/.test(c) ? 'd' : /[\s\-_.]/.test(c) ? 's' : 'y')
 
 /**
  * A conservative estimate of a password's strength, for a file that is kept in mail or a cloud drive and can be attacked
- * offline: length times the bits of the character classes used, after removing what an attacker tries first (repeats,
- * runs like "abcd" or "1234", common words). Not a guarantee; it refuses the obvious, and the file's scrypt cost does the rest.
+ * offline. Letters in runs of four or more read as words (2.5 bits each), shorter runs as random (5.2); digits 3.3;
+ * separators (space, - _ .) 2.5; other symbols 5. A repeated chunk counts once; runs like "abcd" or "1234" and common words
+ * add almost nothing. Not a guarantee: it refuses the obvious, and the file's scrypt cost does the rest.
  */
 export function passwordStrength(password: string): PasswordStrength {
   const pw = password.normalize('NFKC')
   if (pw.length < MIN_PASSWORD_LENGTH) return { bits: 0, level: 0, label: 'Too short', ok: false }
-  let pool = 0
-  if (/[a-z]/.test(pw)) pool += 26
-  if (/[A-Z]/.test(pw)) pool += 26
-  if (/[0-9]/.test(pw)) pool += 10
-  if (/[^a-zA-Z0-9]/.test(pw)) pool += 33
-  const lower = pw.toLowerCase()
-  let effective = 0
-  for (let i = 0; i < lower.length; i++) {
-    const c = lower[i]!
-    const prev = lower[i - 1]
-    // A repeat, or the next character of a known run (forwards or backwards), adds almost nothing.
-    const run = prev !== undefined && SEQUENCES.some((q) => { const a = q.indexOf(prev); const b = q.indexOf(c); return a >= 0 && b >= 0 && Math.abs(a - b) === 1 })
-    effective += c === prev || run ? 0.25 : 1
+  let t = unrepeated(pw)
+  for (const w of COMMON) t = t.replace(new RegExp(w, 'gi'), w[0]!)
+  const runs = t.match(/[a-z]+|[A-Z]+|[0-9]+|[\s\-_.]+|[^a-zA-Z0-9\s\-_.]+/g) ?? []
+  let bits = 0
+  for (const run of runs) {
+    const k = classOf(run[0]!)
+    const lower = run.toLowerCase()
+    let len = 0
+    for (let i = 0; i < lower.length; i++) {
+      const c = lower[i]!
+      const prev = lower[i - 1]
+      const seq = prev !== undefined && SEQUENCES.some((q) => {
+        const a = q.indexOf(prev)
+        const b = q.indexOf(c)
+        return a >= 0 && b >= 0 && Math.abs(a - b) === 1
+      })
+      len += c === prev || seq ? 0.25 : 1
+    }
+    bits += len * (k === 'l' || k === 'u' ? (run.length >= 4 ? 2.5 : 5.2) : k === 'd' ? 3.3 : k === 's' ? 2.5 : 5)
   }
-  for (const w of COMMON) if (lower.includes(w)) effective -= w.length - 1
-  const bits = Math.max(0, Math.round(Math.max(effective, 0) * Math.log2(Math.max(pool, 1))))
+  bits = Math.round(bits)
   const ok = bits >= MIN_PASSWORD_BITS
-  return { bits, level: ok ? 3 : bits >= 45 ? 2 : 1, label: ok ? 'Strong' : bits >= 45 ? 'Fair' : 'Weak', ok }
+  return { bits, level: ok ? 3 : bits >= 40 ? 2 : 1, label: ok ? 'Strong' : bits >= 40 ? 'Fair' : 'Weak', ok }
 }
 
 // Ceilings for files read from outside: enough for Geth's standard parameters (N = 2^18, r = 8) and the spec's vectors, low

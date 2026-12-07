@@ -171,9 +171,9 @@ describe('non-ASCII passwords', () => {
   test('a new recovery file refuses a password other wallets would read differently, accepts one they read the same', async () => {
     expect(await code(createRecoveryFile('recovery-①-password', FAST))).toBe('password-not-portable')
     expect(await code(createRecoveryFile('ﬁle-password-long', FAST))).toBe('password-not-portable') // ligature
-    const ok = await createRecoveryFile('contraseña-segura-ü', FAST) // precomposed accents are NFKC-stable
+    const ok = await createRecoveryFile('contraseña-segura-ü-7391', FAST) // precomposed accents are NFKC-stable
     const msg = recoveryChallenge(ok.address, 'n', 't')
-    expect((await proveRecoveryFile(ok.keystore, 'contraseña-segura-ü', ok.address, msg)).address).toBe(ok.address)
+    expect((await proveRecoveryFile(ok.keystore, 'contraseña-segura-ü-7391', ok.address, msg)).address).toBe(ok.address)
   })
   test('a file written from the NFKC form (ethers) still opens with the password as typed', async () => {
     const ks = await encryptKeystore(key, 'recovery-①-password'.normalize('NFKC'), FAST)
@@ -184,7 +184,7 @@ describe('non-ASCII passwords', () => {
 
 describe('recovery file: create, then prove possession', () => {
   test('round trip: the file opens with the password, signs the challenge, the proof verifies', async () => {
-    const pw = 'correct horse battery'
+    const pw = 'correct horse battery staple'
     const file = await createRecoveryFile(pw, FAST)
     expect(file.filename).toBe(`mamoru-recovery-file-${file.address.toLowerCase()}.json`)
     // What gets saved: standard fields, no key, no password.
@@ -200,17 +200,17 @@ describe('recovery file: create, then prove possession', () => {
     expect(await verifyPossessionProof({ ...proof, signature: '0x00' })).toBe(false)
   })
   test('wrong password, another file, or a short password does not count', async () => {
-    const a = await createRecoveryFile('first river candle ok', FAST)
-    const b = await createRecoveryFile('second river candle ok', FAST)
+    const a = await createRecoveryFile('first river candle ok 7391', FAST)
+    const b = await createRecoveryFile('second river candle ok 7391', FAST)
     const msg = recoveryChallenge(a.address, 'n', 't')
-    expect(await code(proveRecoveryFile(a.keystore, 'first river candle OK', a.address, msg))).toBe('wrong-password')
-    expect(await code(proveRecoveryFile(b.keystore, 'second river candle ok', a.address, msg))).toBe('address-mismatch')
+    expect(await code(proveRecoveryFile(a.keystore, 'first river candle OK 7391', a.address, msg))).toBe('wrong-password')
+    expect(await code(proveRecoveryFile(b.keystore, 'second river candle ok 7391', a.address, msg))).toBe('address-mismatch')
     expect(await code(createRecoveryFile('x'.repeat(MIN_PASSWORD_LENGTH - 1), FAST))).toBe('weak-password')
   })
   test('the key is wiped after use, also when use throws', async () => {
-    const file = await createRecoveryFile('wipe me after use', FAST)
+    const file = await createRecoveryFile('wipe me after use 7391', FAST)
     let seen: Uint8Array | undefined
-    await withDecryptedKey(file.keystore, 'wipe me after use', (k) => {
+    await withDecryptedKey(file.keystore, 'wipe me after use 7391', (k) => {
       seen = k
       expect(k.some((x) => x !== 0)).toBe(true)
     })
@@ -218,7 +218,7 @@ describe('recovery file: create, then prove possession', () => {
     seen = undefined
     expect(
       await code(
-        withDecryptedKey(file.keystore, 'wipe me after use', (k) => {
+        withDecryptedKey(file.keystore, 'wipe me after use 7391', (k) => {
           seen = k
           throw new Error('boom')
         }),
@@ -229,7 +229,7 @@ describe('recovery file: create, then prove possession', () => {
   test(
     'a new file uses the production cost (N = 2^17, r = 8, p = 1) and the vector address format',
     async () => {
-      const file = await createRecoveryFile('production cost check')
+      const file = await createRecoveryFile('production cost check 7391')
       const kp = (file.keystore as KeystoreV3).crypto.kdfparams
       expect(kp).toMatchObject({ dklen: 32, n: NEW_FILE_SCRYPT.n, r: NEW_FILE_SCRYPT.r, p: NEW_FILE_SCRYPT.p })
       expect(file.keystore.address).toMatch(/^[0-9a-f]{40}$/)

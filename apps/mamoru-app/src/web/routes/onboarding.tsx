@@ -136,8 +136,10 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
   const config = useConfig()
   // otto/mamoru#495: with second_method_required on for this environment, the passkey waits for a second way in before
   // the account (and its deposit address) exists. A tab reloaded during that step finds the waiting passkey again.
-  const needsSecond = config.data?.secondMethodRequired === true
-  const waiting = useQuery({ queryKey: ['onboarding', 'second-method'], queryFn: () => api.secondMethodPending(), enabled: needsSecond, staleTime: Infinity, retry: false })
+  // Read whatever the flag says now: a passkey that waits keeps its step even if the flag was turned off since.
+  const [restarted, setRestarted] = useState(false)
+  const restartedRef = useRef(false)
+  const waiting = useQuery({ queryKey: ['onboarding', 'second-method'], queryFn: () => api.secondMethodPending(), enabled: !restarted, staleTime: Infinity, retry: false })
   const [withSecond, setWithSecond] = useState<OwnerResponse | null>(null)
   const owner = useMutation({
     mutationFn: async () => {
@@ -150,7 +152,8 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
         const { userId, ...made } = await createOwnerPasskey(challenge)
         // otto/mamoru#462: the new passkey signs once before the account (and its deposit address) exists.
         const possession = await proveOwnerPasskey(possess, made.passkey.credentialId, signatureCopy.create.notSaved)
-        const second = qc.getQueryData<AppConfig>(queryKeys.config)?.secondMethodRequired === true
+        // A passkey that replaces a lost one in a waiting session always takes the second way in.
+        const second = qc.getQueryData<AppConfig>(queryKeys.config)?.secondMethodRequired === true || restartedRef.current
         const created = await api.createOwner({ ...made, possession, ...(second ? { secondMethod: true as const } : {}) })
         if (isPending(created)) return { pending: created, userId }
         rememberCredential(created.accountKey, made.passkey.credentialId)
@@ -169,7 +172,7 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
   const ready = useRegistrationChallenge(!owner.data)
   const readyProof = usePossessionChallenge(!owner.data)
   // The passkey waiting for its second way in: just made here, or found again after a reload.
-  const pendingCred = owner.data && 'pending' in owner.data ? owner.data.pending.credentialId : waiting.data?.credentialId ?? null
+  const pendingCred = owner.data && 'pending' in owner.data ? owner.data.pending.credentialId : restarted ? null : (waiting.data?.credentialId ?? null)
   const created: OwnerResponse | undefined = withSecond ?? (owner.data && !('pending' in owner.data) ? owner.data : undefined)
   const secondDone = (o: OwnerResponse) => {
     if (pendingCred) rememberCredential(o.accountKey, pendingCred)
@@ -224,7 +227,17 @@ export function Onboarding({ onSignIn, onClose }: { onSignIn: () => void; /** ot
   if (!created && pendingCred) {
     return (
       <CardFrame label="Add a second way in" testId="onboarding">
-        <SecondWayIn credentialId={pendingCred} onCreated={secondDone} />
+        <SecondWayIn
+          key={pendingCred}
+          credentialId={pendingCred}
+          onCreated={secondDone}
+          onRestart={() => {
+            restartedRef.current = true
+            setRestarted(true)
+            setGo(false)
+            owner.reset()
+          }}
+        />
       </CardFrame>
     )
   }

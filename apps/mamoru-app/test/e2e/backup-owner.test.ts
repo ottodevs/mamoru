@@ -11,8 +11,8 @@ const challenge = { account, nonce: 'bench-nonce-0001', issuedAt: new Date().toI
 
 describe('backup proofs from the browser', () => {
   test('a new recovery file, opened with its password, signs this account’s challenge', async () => {
-    const f = await createRecoveryFile('correct horse battery', { n: 2 ** 10 })
-    const proof = await recoveryFileProof(f.keystore, 'correct horse battery', challenge)
+    const f = await createRecoveryFile('correct horse battery staple', { n: 2 ** 10 })
+    const proof = await recoveryFileProof(f.keystore, 'correct horse battery staple', challenge)
     expect(proof).toMatchObject({ kind: 'recovery-file', address: f.address })
     expect(await verifyBackupProof(proof, challenge)).toEqual({ kind: 'recovery-file', address: f.address, verified: true })
     // The same proof does not pass for another account.
@@ -21,7 +21,7 @@ describe('backup proofs from the browser', () => {
   })
 
   test('a wrong password signs nothing', async () => {
-    const f = await createRecoveryFile('correct horse battery', { n: 2 ** 10 })
+    const f = await createRecoveryFile('correct horse battery staple', { n: 2 ** 10 })
     await expect(recoveryFileProof(f.keystore, 'wrong horse battery', challenge)).rejects.toThrow()
   })
 

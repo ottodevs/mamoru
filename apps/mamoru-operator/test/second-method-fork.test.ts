@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { createPublicClient, createWalletClient, getAddress, http, parseEventLogs, zeroAddress, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { base } from 'viem/chains'
-import type { Address, OwnerResponse, SecondMethodChallenge } from '@mamoru/domain'
+import type { Address, OwnerResponse, SecondMethodChallenge, SignInChallenge } from '@mamoru/domain'
 import { TERMS_VERSION } from '@mamoru/domain'
 import { address, baseRegistry, safeAbi, safeProxyFactoryAbi } from '@mamoru/registry'
 import { browserOwnerSignature, deployCall, liveAccountFromContext, verifyOwnerSignature } from '@mamoru/account/live'
@@ -22,7 +22,7 @@ import { GUARD_STORAGE_SLOT, ownerReport, readSafe } from '@mamoru/account/backu
 import { startForkProxy, type ForkProxy } from '../../../packages/scenarios/proxy/index.ts'
 import { assertNoKeyInArgv, sanitizedEnv } from '../../../packages/scenarios/fork/anvil.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
-import { harness, PASSKEY_A, register, sessionCookie } from '../../mamoru-app/test/api/helpers.ts'
+import { harness, PASSKEY_A, possessionProof, register, sessionCookie } from '../../mamoru-app/test/api/helpers.ts'
 import { accountContext } from '../../mamoru-app/src/api/accounts/operator.ts'
 import type { AccountRow } from '../../mamoru-app/src/api/accounts/store.ts'
 import { Relayer } from '../src/relayer.ts'
@@ -89,7 +89,9 @@ describe.skipIf(!RUN)('a new account created with two owners on a Base fork (#49
       expect(first.status).toBe(202)
       const cookie = sessionCookie(first)
       const ch = (await (await h.post('/api/onboarding/second-method/challenge', { address: backupKey.address, kind: 'wallet' }, { cookie })).json()) as SecondMethodChallenge
-      const created = await h.post('/api/onboarding/second-method', { acceptedTerms: TERMS_VERSION, token: ch.token, proof: { kind: 'wallet', address: backupKey.address, message: ch.message, signature: await backupKey.signMessage({ message: ch.message }) } }, { cookie })
+      // #498 audit P1-1: the registered passkey binds the second method.
+      const { token: _t, ...binding } = await possessionProof(PASSKEY_A, { challenge: ch.passkeyChallenge, token: '' } as unknown as SignInChallenge)
+      const created = await h.post('/api/onboarding/second-method', { acceptedTerms: TERMS_VERSION, token: ch.token, proof: { kind: 'wallet', address: backupKey.address, message: ch.message, signature: await backupKey.signMessage({ message: ch.message }) }, passkey: binding }, { cookie })
       expect(created.status).toBe(201)
       const owner = (await created.json()) as OwnerResponse
       const safe = getAddress(owner.address)

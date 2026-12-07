@@ -16,7 +16,7 @@ import { harness, PASSKEY_A, PASSKEY_B, possessionProof, register, sessionCookie
 import { render } from './render.ts'
 
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
-const PASSWORD = 'blue-river-candle-42'
+const PASSWORD = 'blue-river-candle-42-agent'
 const WALLET = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
 
 /** A Worker harness with second_method_required on, a passkey registered and waiting, and the web client's calls over it. */
@@ -97,8 +97,8 @@ describe('second way in, browser side against the Worker (#495)', () => {
 
 describe('recovery file password strength (#498 audit P2)', () => {
   test('obvious passwords are refused even at 12 characters; long or mixed ones pass', async () => {
-    for (const p of ['aaaaaaaaaaaa', 'abcdefghijkl', '123456789012', 'password1234', 'Password1234!']) expect(passwordStrength(p).ok).toBe(false)
-    for (const p of [PASSWORD, 'tR7#qL9!mZ2@', 'correct horse battery']) expect(passwordStrength(p).ok).toBe(true)
+    for (const p of ['aaaaaaaaaaaa', 'abcdefghijkl', '123456789012', 'password1234', 'Password1234!', 'sunshinesunshine', 'blue-river-candle-42']) expect(passwordStrength(p).ok).toBe(false)
+    for (const p of [PASSWORD, 'tR7#qL9!mZ2@', 'correct horse battery staple']) expect(passwordStrength(p).ok).toBe(true)
     await expect(createRecoveryFile('Password1234!', { n: 2 ** 10 })).rejects.toMatchObject({ code: 'weak-password' })
   })
 })

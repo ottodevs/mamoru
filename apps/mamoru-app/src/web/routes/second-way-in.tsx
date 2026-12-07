@@ -3,7 +3,7 @@ import { useState, type ReactNode } from 'react'
 import { useApi } from '../api/client.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { createRecoveryFile, MIN_PASSWORD_LENGTH, passwordStrength, RecoveryFileError, saveRecoveryFile, type RecoveryFile } from '../lib/recovery-file.ts'
-import { completeSecondMethod, prepareWithFile, prepareWithWallet, readyExpired, SecondMethodError, type ReadySecondMethod } from '../lib/second-method.ts'
+import { completeSecondMethod, fileAddress, prepareWithFile, prepareWithWallet, readyExpired, SecondMethodError, type ReadySecondMethod } from '../lib/second-method.ts'
 import { useInjectedWallets, type InjectedWallet } from '../lib/wallets.ts'
 import { CARD_LINK } from './onboarding.tsx'
 
@@ -64,6 +64,8 @@ export const secondWayCopy = {
   approveBody: 'Last step: your passkey approves this second way in. Then your account and its deposit address are made.',
   approving: 'Waiting for passkey',
   expired: 'That took too long. Do this step again.',
+  otherFile: 'This is a different recovery file. Pick the one you just saved.',
+  restart: 'Start again with a new passkey',
   // wallet
   walletTitle: 'Add your wallet',
   walletBody: 'Your wallet signs once to show it is yours, then your passkey approves it.',
@@ -106,7 +108,7 @@ function Option({ id, selected, onSelect, title, tag, sub, note }: { id: Choice;
 const errOf = (e: unknown) => (e instanceof RecoveryFileError || e instanceof SecondMethodError ? e.message : errorText(e))
 
 /** The second-way-in step. `credentialId`: the passkey just registered (it binds the choice). `onCreated`: the account exists. */
-export function SecondWayIn({ credentialId, onCreated }: { credentialId: string; onCreated: (o: OwnerResponse) => void }) {
+export function SecondWayIn({ credentialId, onCreated, onRestart }: { credentialId: string; onCreated: (o: OwnerResponse) => void; /** The passkey that waits is gone from this device: start again with a new one. */ onRestart?: () => void }) {
   const api = useApi()
   const wallets = useInjectedWallets()
   const [choice, setChoice] = useState<Choice>('file')
@@ -117,6 +119,7 @@ export function SecondWayIn({ credentialId, onCreated }: { credentialId: string;
   const [show, setShow] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [lost, setLost] = useState(false)
   const [picked, setPicked] = useState<{ name: string; json: unknown } | null>(null)
   const [checkPw, setCheckPw] = useState('')
   const [ready, setReady] = useState<ReadySecondMethod | null>(null)
@@ -128,6 +131,8 @@ export function SecondWayIn({ credentialId, onCreated }: { credentialId: string;
       await fn()
     } catch (e) {
       setError(errOf(e))
+      // A passkey prompt that fails (cancelled, or the passkey is gone from this device) may need a new passkey.
+      if (e instanceof SecondMethodError && (e.code === 'PASSKEY_MISSING' || e.code === 'PASSKEY_CANCELLED')) setLost(true)
     } finally {
       setBusy(null)
     }
@@ -137,6 +142,11 @@ export function SecondWayIn({ credentialId, onCreated }: { credentialId: string;
     <div role="status" aria-live="polite">
       {busy ? <p className="mt-3 mb-0 text-[0.95rem] text-emerald">{busy}…</p> : null}
       {error ? <p className="err mt-3" data-testid="second-way-error">{error}</p> : null}
+      {lost && onRestart ? (
+        <button type="button" className={`${CARD_LINK} mt-2`} onClick={onRestart} data-testid="second-way-restart">
+          {secondWayCopy.restart}
+        </button>
+      ) : null}
     </div>
   )
   const backTo = (s: Step) => (
@@ -341,8 +351,17 @@ export function SecondWayIn({ credentialId, onCreated }: { credentialId: string;
               const f = e.target.files?.[0]
               if (!f) return
               setError(null)
+              // A new pick drops what the previous file proved: the passkey binds only the file on screen.
+              setReady(null)
               try {
-                setPicked({ name: f.name, json: JSON.parse(await f.text()) as unknown })
+                const json = JSON.parse(await f.text()) as unknown
+                // The file made at step 1 is the one to keep: another file is refused here, before anything is signed.
+                if (step.made && fileAddress(json).toLowerCase() !== step.made.address.toLowerCase()) {
+                  setPicked(null)
+                  setError(secondWayCopy.otherFile)
+                  return
+                }
+                setPicked({ name: f.name, json })
               } catch {
                 setPicked(null)
                 setError('This is not a recovery file. Pick the file Mamoru made.')

@@ -221,6 +221,14 @@ secondMethod.post('/', async (c) => {
   }
   // otto/mamoru#497: named by a recovery since the sign-up started: one credential, one account.
   if (await credentialOnRecovery(db, row.passkey_credential_id)) return refused(c, 'credential id named by a recovery', 'This passkey cannot open an account. Create a new one and start again.')
+  // otto/mamoru#495: the acceptance is written before the account, so no account exists without it. A failed write
+  // refuses (nothing created, the owner tries again); a row left by an account insert that then loses is harmless.
+  try {
+    await db.prepare('INSERT INTO terms_acceptances (account_key, user_id, terms_version, accepted_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING').bind(row.account_key, row.user_id, TERMS_VERSION, now.toISOString()).run()
+  } catch (e) {
+    console.error(`terms acceptance not recorded: ${e instanceof Error ? e.message : String(e)}`)
+    return apiError(c, 503, 'Your account could not be opened right now. Try again in a minute.', 'ONB_TERMS_REQUIRED')
+  }
   if (!(await insertAccount(db, accountRow))) return refused(c, 'credential id already registered', 'This passkey already has an account. Sign in with it.')
   await db.prepare('DELETE FROM onboarding_pending WHERE user_id = ?').bind(row.user_id).run()
   if (row.passkey_backup_eligible !== null && row.passkey_backed_up !== null) {
@@ -231,12 +239,6 @@ secondMethod.post('/', async (c) => {
       transports = undefined
     }
     await recordPasskeyFlags(db, row.passkey_credential_id, { backupEligible: row.passkey_backup_eligible === 1, backedUp: row.passkey_backed_up === 1 }, transports)
-  }
-  // otto/mamoru#495: the acceptance, recorded with the account. The account exists already: a failed write is logged, never undone.
-  try {
-    await db.prepare('INSERT INTO terms_acceptances (account_key, user_id, terms_version, accepted_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING').bind(row.account_key, row.user_id, TERMS_VERSION, now.toISOString()).run()
-  } catch (e) {
-    console.error(`terms acceptance not recorded for ${row.account_key}: ${e instanceof Error ? e.message : String(e)}`)
   }
   // The backup and the owner set the account holds from creation, in getOwners order (the table #507 reads).
   // A record, not a gate: the owners are in accounts.owners_json, which derives the address. A guardian is no owner: it
