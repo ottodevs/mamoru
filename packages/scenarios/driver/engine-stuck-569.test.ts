@@ -1,0 +1,133 @@
+// otto/mamoru#569, spec 015 part 3: a kind and pool whose simulation refuses it the same way SIM_DISCARD_STUCK_AFTER
+// times in a row stops being prepared and simulated (REVIEW_STUCK) until its state changes. Since 1 Dec one harvest was
+// simulated and discarded 157 times ("USDC moved 1004274, the Collect paid 1004276"): its premise holds the accrued
+// fees, which grow every block, so the premise dedupe never held it. Private methods are reached with a cast.
+import { describe, expect, test } from 'bun:test'
+import type { Decision, Observation, Proposal } from '@mamoru/decide'
+import type { ReasonCode } from '@mamoru/domain'
+import { Engine, proposalKey, SIM_DISCARD_STUCK_AFTER, stuckFingerprint, type StuckKey } from './engine.ts'
+import { MemoryJournal, type OpRecord } from './journal.ts'
+
+const POOL = 'pool:USDC/cbBTC/500'
+const harvest = { kind: 'harvest', grant: 'manage-any', pool: POOL, tokenId: 6_767_647n, fees0: 1_004_276n, fees1: 0n, convert: null } as unknown as Proposal
+const KEY = proposalKey(harvest)
+const position = { tokenId: 6_767_647n, pool: POOL, tickLower: -62_830, tickUpper: -60_820, liquidity: 117_729_662n }
+const obs = (over: Partial<typeof position> = {}, ts = 1_796_000_000n) => ({ positions: [{ ...position, ...over }], block: { number: 1n, timestamp: ts } }) as unknown as Observation
+
+type Internals = {
+  noteOutcome: (op: OpRecord, o: Observation) => void
+  stuckHolds: (key: string, p: Proposal, o: Observation) => boolean
+  includedAgain: (op: OpRecord) => void
+}
+
+function setup() {
+  const journal = new MemoryJournal()
+  const engine: Engine = Object.assign(Object.create(Engine.prototype) as object, {
+    journal,
+    cfg: { policy: { policyId: 'conservador-live-v8' } },
+    simDiscards: new Map(),
+    stuckKeys: new Map(),
+    rearmed: new Set(),
+    recoveredKeys: [],
+  }) as unknown as Engine
+  const i = engine as unknown as Internals & { rearmed: Set<string>; recoveredKeys: string[] }
+  let n = 0
+  /** One review's op of this harvest: discarded with `code`, or (any other `state`) sent, included and confirmed. */
+  const review = (code: ReasonCode | null, o = obs(), state: OpRecord['state'] = 'discarded') => {
+    const d = { decisionId: `0x${(++n).toString(16)}`, premiseHash: `0x${n.toString(16)}`, reason: 'DECIDE_HARVEST', proposal: harvest, observationRef: { block: 1n, hash: '0x02' }, policyRef: { version: 'v' } } as unknown as Decision
+    const op = journal.propose(journal.recordDecision(d), 'manage-any')
+    if (state === 'discarded') journal.move(op.opId, 'discarded', code!, {}, `USDC moved ${1_004_274 + n}, the Collect paid ${1_004_276 + n}`)
+    else {
+      journal.move(op.opId, 'prepared', 'EHG_OK')
+      journal.move(op.opId, 'simulated', 'EHG_OK')
+      journal.move(op.opId, 'signed', 'OP_SIGNED')
+      journal.move(op.opId, 'submitted', 'BUNDLER_ACCEPTED')
+      journal.move(op.opId, 'included', 'OP_INCLUDED')
+      journal.move(op.opId, 'confirmed', 'EXEC_OK')
+    }
+    i.noteOutcome(op, o)
+    return op
+  }
+  const held = (o = obs()) => i.stuckHolds(KEY, harvest, o)
+  return { engine, i, review, held }
+}
+
+describe('repeated identical simulation discards (otto/mamoru#569)', () => {
+  test(`${SIM_DISCARD_STUCK_AFTER} identical discards in a row stick the kind and pool; the next review does not simulate it`, () => {
+    const { engine, review, held } = setup()
+    for (let k = 1; k < SIM_DISCARD_STUCK_AFTER; k++) {
+      review('EHG_SIM_DELTA_MISMATCH')
+      expect(held()).toBe(false)
+    }
+    review('EHG_SIM_DELTA_MISMATCH')
+    expect(held()).toBe(true)
+    const s = engine.stuck()
+    expect(s).toHaveLength(1)
+    expect(s[0]).toMatchObject({ key: KEY, code: 'EHG_SIM_DELTA_MISMATCH', count: SIM_DISCARD_STUCK_AFTER, since: 1_796_000_000n } satisfies Partial<StuckKey>)
+    expect(s[0]!.detail).toContain('the Collect paid')
+  })
+
+  test('a divergence sticks at the first discard', () => {
+    const { engine, review, held } = setup()
+    review('EHG_COLLECT_DIVERGENCE')
+    expect(held()).toBe(true)
+    expect(engine.stuck()[0]).toMatchObject({ code: 'EHG_COLLECT_DIVERGENCE', count: 1 })
+  })
+
+  test('another code restarts the count; a provider fault neither counts nor restarts it', () => {
+    const { review, held } = setup()
+    review('EHG_SIM_DELTA_MISMATCH')
+    review('EHG_SIM_REVERT')
+    review('EHG_SIM_DELTA_MISMATCH')
+    expect(held()).toBe(false)
+    review('EHG_SIM_UNAVAILABLE')
+    review('OBS_RPC_UNAVAILABLE')
+    review('EHG_SIM_DELTA_MISMATCH')
+    expect(held()).toBe(false)
+    review('EHG_SIM_DELTA_MISMATCH')
+    expect(held()).toBe(true)
+  })
+
+  test('a discard that is not a simulation verdict, or an op that reached signing, restarts the count', () => {
+    const { review, held } = setup()
+    review('EHG_SIM_DELTA_MISMATCH')
+    review('EHG_SIM_DELTA_MISMATCH')
+    review('GAS_PRICE_OVER_CAP')
+    review('EHG_SIM_DELTA_MISMATCH')
+    review('EHG_SIM_DELTA_MISMATCH')
+    expect(held()).toBe(false)
+    review(null, obs(), 'confirmed')
+    review('EHG_SIM_DELTA_MISMATCH')
+    review('EHG_SIM_DELTA_MISMATCH')
+    expect(held()).toBe(false)
+  })
+
+  test('fees, prices and blocks do not re-arm it; a change of its positions or policy does, counted from zero', () => {
+    const { engine, review, held } = setup()
+    for (let k = 0; k < SIM_DISCARD_STUCK_AFTER; k++) review('EHG_SIM_DELTA_MISMATCH')
+    expect(held(obs({}, 1_796_009_000n))).toBe(true)
+    expect(held(obs({ liquidity: position.liquidity + 1n }))).toBe(false)
+    expect(engine.stuck()).toEqual([])
+    review('EHG_SIM_DELTA_MISMATCH')
+    expect(held()).toBe(false)
+  })
+
+  test('the fingerprint is the policy and the positions on that pool only', () => {
+    const a = stuckFingerprint(obs(), 'p1', POOL)
+    expect(stuckFingerprint(obs(), 'p2', POOL)).not.toBe(a)
+    expect(stuckFingerprint({ positions: [...obs().positions, { ...position, tokenId: 1n, pool: 'pool:WETH/USDC/500' }] } as unknown as Observation, 'p1', POOL)).toBe(a)
+  })
+
+  test('a re-armed key whose op is included again is reported recovered once', () => {
+    const { engine, i, review, held } = setup()
+    for (let k = 0; k < SIM_DISCARD_STUCK_AFTER; k++) review('EHG_SIM_DELTA_MISMATCH')
+    expect(held(obs({ liquidity: 1n }))).toBe(false)
+    expect(i.rearmed.has(KEY)).toBe(true)
+    expect(engine.takeRecovered()).toEqual([])
+    i.includedAgain(review(null, obs({ liquidity: 1n }), 'confirmed'))
+    expect(engine.takeRecovered()).toEqual([KEY])
+    expect(engine.takeRecovered()).toEqual([])
+    i.includedAgain(review(null, obs({ liquidity: 1n }), 'confirmed'))
+    expect(engine.takeRecovered()).toEqual([])
+  })
+})

@@ -88,7 +88,8 @@ function TxLink({ op }: { op: OpView }) {
   )
 }
 
-const STATE: Record<OpView['state'], string> = { proposed: 'Prepared', submitted: 'Sent', confirmed: 'Done', failed: 'Did not go through' }
+// otto/mamoru#569: `discarded` is never served to the owner (GET /ops leaves it out); it reads as a failure if it ever is.
+const STATE: Record<OpView['state'], string> = { proposed: 'Prepared', submitted: 'Sent', confirmed: 'Done', failed: 'Did not go through', discarded: 'Did not go through' }
 
 /** A range move: why, what it cost, what the closed range earned, old → new range, and each transaction. */
 export function MoveDetail({ move }: { move: Move }) {

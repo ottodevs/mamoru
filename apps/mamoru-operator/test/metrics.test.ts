@@ -708,6 +708,43 @@ describe('classifyEngineError with the thrown value itself', () => {
   })
 })
 
+describe('EngineHealthTracker stuck and simulation discards (otto/mamoru#569)', () => {
+  const stuck = { key: 'harvest|pool:USDC/cbBTC/500', code: 'EHG_SIM_DELTA_MISMATCH', count: 3, since: '2026-12-05T18:09:00.000Z', detail: 'USDC moved 1004274, the pool paid 1004276' }
+
+  test('a stuck episode pages once, shows in the snapshot, and a new episode pages again', () => {
+    const t = new EngineHealthTracker()
+    expect(t.stuck('acc-1', [stuck])).toEqual([stuck])
+    expect(t.stuck('acc-1', [stuck])).toEqual([])
+    expect(t.stuck('acc-1', [{ ...stuck, count: 4 }])).toEqual([])
+    expect(t.snapshot('acc-1').stuck).toEqual([{ ...stuck, count: 4 }])
+    expect(t.stuck('acc-1', [])).toEqual([])
+    expect(t.snapshot('acc-1').stuck).toEqual([])
+    const again = { ...stuck, since: '2026-12-08T10:00:00.000Z' }
+    expect(t.stuck('acc-1', [again])).toEqual([again])
+    // A divergence on the same key is its own episode.
+    expect(t.stuck('acc-1', [again, { ...again, key: 'harvest|pool:WETH/USDC/500', code: 'EHG_COLLECT_DIVERGENCE', count: 1 }])).toHaveLength(1)
+    expect(t.stuck('acc-2', [stuck])).toEqual([stuck])
+  })
+
+  test('simulation discards are counted per hour (classifyEngineError simulation_reverted); others are not', () => {
+    const t = new EngineHealthTracker()
+    const h = 3_600_000 * 500
+    t.discarded('acc-1', 'EHG_SIM_DELTA_MISMATCH', h)
+    t.discarded('acc-1', 'EHG_COLLECT_DIVERGENCE', h + 1)
+    t.discarded('acc-1', 'EHG_SIM_REVERT', h + 2)
+    t.discarded('acc-1', 'GAS_PRICE_OVER_CAP', h + 3)
+    expect(classifyEngineError('EHG_COLLECT_DIVERGENCE')).toBe('simulation_reverted')
+    expect(t.snapshot('acc-1', h + 10).simDiscardsLastHour).toBe(3)
+    expect(t.snapshot('acc-1', h + 3_600_000).simDiscardsLastHour).toBe(0)
+  })
+
+  test('REVIEW_STUCK is a wait code like any hold', () => {
+    const t = new EngineHealthTracker()
+    t.wait('acc-1', 'REVIEW_STUCK', 1_000)
+    expect(t.snapshot('acc-1', 2_000)).toMatchObject({ waitCode: 'REVIEW_STUCK', waitSince: new Date(1_000).toISOString() })
+  })
+})
+
 describe('EngineHealthTracker.slot (otto/mamoru#277)', () => {
   test('a slot held SLOT_BUSY_ALERT_MS pages once; slotBusyForS counts it; a free review resets', () => {
     const t = new EngineHealthTracker()

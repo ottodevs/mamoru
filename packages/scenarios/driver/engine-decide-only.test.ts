@@ -46,6 +46,11 @@ function engine(decideOnly: boolean) {
     journal,
     hooks: {},
     backoff: [],
+    // otto/mamoru#569: the stuck bookkeeping the constructor sets up.
+    simDiscards: new Map(),
+    stuckKeys: new Map(),
+    rearmed: new Set(),
+    recoveredKeys: [],
     released: [],
     shadowSig: '',
     depositsAfter: 0n,

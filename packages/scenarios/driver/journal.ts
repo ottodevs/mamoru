@@ -65,7 +65,7 @@ export type OpRecord = {
 
 export type TransitionRecord = { opId: string; seq: number; from: OpState | null; to: OpState; code: ReasonCode; actor: 'workflow'; detail?: string }
 
-export type DecisionRecord = { decision: Decision; opId: string | null; code?: 'REVIEW_DEDUPED' | 'RELAYER_NATIVE_LOW' }
+export type DecisionRecord = { decision: Decision; opId: string | null; code?: 'REVIEW_DEDUPED' | 'RELAYER_NATIVE_LOW' | 'REVIEW_STUCK' }
 
 /**
  * The diary of one account in one process: decisions, operations and an

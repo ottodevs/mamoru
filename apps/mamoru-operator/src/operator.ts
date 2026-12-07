@@ -67,7 +67,7 @@ import { closeCalls, planReduce, planVaultExit, routeOf, swapBackCalls, vaultExi
 import { accepts, divergenceLeg, divergenceWarning, judgeSwap, staleAcceptance, type AcceptedSwap } from './divergence.ts'
 import { ONE_ACTION_GAS_UNITS, gasReserveAlertOverrideFromEnv, gasReserveAlertWei, reserveRefillWei } from './gas-reserve.ts'
 import { Lock } from './lock.ts'
-import { classifyEngineError, EngineHealthTracker, GasReserveTracker, logErr, RELAYER_READ_MS, RelayerWatch, safeMetrics, SLOT_BUSY_ALERT_MS, type EngineHealthSnapshot, type GasReserveSnapshot, type RelayerBalance } from './metrics.ts'
+import { classifyEngineError, EngineHealthTracker, GasReserveTracker, logErr, redactedLine, RELAYER_READ_MS, RelayerWatch, safeMetrics, SLOT_BUSY_ALERT_MS, type EngineHealthSnapshot, type GasReserveSnapshot, type RelayerBalance } from './metrics.ts'
 import type { Relayer } from './relayer.ts'
 import { yieldFee, YIELD_FEE_BPS, YIELD_FEE_FROM } from './yield-fee.ts'
 import { revertData } from './bundler.ts'
@@ -1181,7 +1181,8 @@ const ENGINE_STATE: Record<OpRecord['state'], OpView['state'] | null> = {
   pending_reconciliation: 'submitted',
   confirmed: 'confirmed',
   failed: 'failed',
-  discarded: null,
+  // otto/mamoru#569 (spec 015 HEA-B4): kept as discarded (it stayed `proposed` before), for /ops; never served to the owner.
+  discarded: 'discarded',
 }
 
 function engineKind(k: OpRecord['kind']): OpView['kind'] {
@@ -4017,7 +4018,8 @@ export class Operator {
     // call just built in memory, which always starts with ops: []) — but it is never run against one that is not
     // the store's own record, so it can never schedule work against an object a mutating call will later replace.
     if (this.store.state.accounts[acc.accountKey] === acc) this.reconcileSoon(acc)
-    const kept = collapseFailed(includeFailedEngine ? acc.ops : acc.ops.filter((o) => !(o.opId.startsWith('eng-') && o.state === 'failed')))
+    // otto/mamoru#569: a discarded engine op never reached the chain; it is /ops material only, never the owner's history.
+    const kept = collapseFailed(includeFailedEngine ? acc.ops : acc.ops.filter((o) => !(o.opId.startsWith('eng-') && (o.state === 'failed' || o.state === 'discarded'))))
     // otto/mamoru#215: a bridge row shows where its burn is now (burned on Base, minted on Monad), from the bridge journal.
     const all: OpView[] = kept.map((o) => {
       const b = o.bridge && this.cfg.bridgeMonad?.view((o as { userOpHash?: Hex }).userOpHash)
@@ -10750,13 +10752,14 @@ export class Operator {
             // otto/mamoru#384: a hold for want of capital says what the cap left, so a cap hold reads without a replay.
             const cap = d.reason === 'DECIDE_NO_CAPITAL' ? r.observation.cap : undefined
             const capNote = cap ? ` (cap ${fmtUsdc(cap.capUsdc)}, elsewhere ${cap.elsewhereUsdc === null ? 'unread' : fmtUsdc(cap.elsewhereUsdc)}${cap.chainCapUsdc !== undefined ? `, this Safe ${fmtUsdc(cap.chainCapUsdc)}` : ''}, room ${fmtUsdc(capRoomOf(r.observation, this.enginePolicyOf(acc)) ?? 0n)})` : ''
-            const prefix = `[engine ${acc.accountKey}] block ${d.observationRef.block} ${d.kind} ${d.reason}${capNote}${o ? ` -> ${o.opId} ${o.state} ${o.stateCode}` : r.record.code === 'RELAYER_NATIVE_LOW' ? ' -> held RELAYER_NATIVE_LOW' : ''}`
+            const prefix = `[engine ${acc.accountKey}] block ${d.observationRef.block} ${d.kind} ${d.reason}${capNote}${o ? ` -> ${o.opId} ${o.state} ${o.stateCode}` : r.record.code === 'RELAYER_NATIVE_LOW' || r.record.code === 'REVIEW_STUCK' ? ` -> held ${r.record.code}` : ''}`
             if (last?.detail) logErr(prefix, last.detail)
             else console.log(prefix)
             safeMetrics(() => this.engineHealth.record(acc.accountKey, true, d.code, undefined))
             // otto/mamoru#525: why the engine holds (DECIDE_RANGE_COOLDOWN, DECIDE_ENTRY_PAUSED_FALL, EHG_PRICE_DIVERGENCE,
             // DECIDE_WAIT_DEPTH, ...), so an idle-money alert tells a known wait from stuck money; null once it acts.
-            safeMetrics(() => this.engineHealth.wait(acc.accountKey, d.kind === 'hold' ? d.reason : null))
+            // otto/mamoru#569 (HEA-B5): a kind and pool held as stuck is a wait too, shown in /ops.
+            safeMetrics(() => this.engineHealth.wait(acc.accountKey, r.record.code === 'REVIEW_STUCK' ? 'REVIEW_STUCK' : d.kind === 'hold' ? d.reason : null))
             // otto/mamoru#523: the review's decision, for comparing a shadow build with the live one. Never breaks the review.
             safeMetrics(() =>
               this.cfg.decisionLog?.append({
@@ -10788,6 +10791,16 @@ export class Operator {
             // otto/mamoru#277: an op that holds the slot for long (neither sent nor settled) pages ops once.
             safeMetrics(() => {
               if (this.engineHealth.slot(acc.accountKey, d.reason === 'DECIDE_SLOT_BUSY')) logErr('[alert]', `engine ${acc.accountKey.slice(0, 8)}@${this.cfg.chainId} has held DECIDE_SLOT_BUSY for over ${SLOT_BUSY_ALERT_MS / 60_000} min: an op is neither sent nor settled (live op ${engine.journal.live ? `${engine.journal.live.opId} ${engine.journal.live.state}` : 'unknown'}); nothing else runs for this account until it clears`)
+            })
+            // otto/mamoru#569 (spec 015 HEA-A1..A4): simulation discards are counted, and a kind and pool the engine stopped
+            // proposing after identical discards pages once per episode (a divergence at once); its recovery is logged.
+            safeMetrics(() => {
+              if (o?.state === 'discarded') this.engineHealth.discarded(acc.accountKey, o.stateCode)
+              const views = engine.stuck().map((s) => ({ key: s.key, code: s.code, count: s.count, since: new Date(Number(s.since) * 1000).toISOString(), detail: redactedLine(s.detail) }))
+              for (const s of this.engineHealth.stuck(acc.accountKey, views)) {
+                logErr('[alert]', `engine ${acc.accountKey.slice(0, 8)}@${this.cfg.chainId}: ${s.key} stopped after ${s.count} identical ${s.code} simulation discard${s.count === 1 ? '' : 's'} (${s.detail}); held until its positions or policy change, or a deploy`)
+              }
+              for (const k of engine.takeRecovered()) console.log(`[engine ${acc.accountKey}] ${k} recovered: an op of it was included again after it was stuck`)
             })
             // otto/mamoru#278: Growth above its target and band on the remote Safe: ask it for the excess.
             safeMetrics(() => this.noteReturnBlocked(acc, d.returnDue))
@@ -11158,8 +11171,23 @@ export class Operator {
       runner.seen.set(own, sig)
       const existing = acc.ops.find((x) => x.opId === opId)
       if (existing) {
+        // otto/mamoru#569 (HEA-B4): a discard identical to the row right before it (same kind, step, pool and code) folds
+        // into that row's count; 157 discards of one harvest were 157 rows.
+        const i = view.state === 'discarded' ? acc.ops.indexOf(existing) : -1
+        const prev = i > 0 ? acc.ops[i - 1]! : undefined
+        if (prev && sameDiscard(prev, view)) {
+          acc.ops.splice(i, 1)
+          runner.alias.set(own, prev.opId)
+          Object.assign(prev, { updatedAt: view.updatedAt, count: (prev.count ?? 1) + 1 })
+          changed = true
+          continue
+        }
         // #218: the timestamp is stored by `onReranged`; a later sync of the same row must not drop it.
         Object.assign(existing, view)
+      } else if (view.state === 'discarded' && acc.ops.at(-1) && sameDiscard(acc.ops.at(-1)!, view)) {
+        const last = acc.ops.at(-1)!
+        runner.alias.set(own, last.opId)
+        Object.assign(last, { updatedAt: view.updatedAt, count: (last.count ?? 1) + 1 })
       } else {
         // An identical failure right after the last one (same kind and code, nothing in between) bumps its count instead of a new row.
         const last = acc.ops.at(-1)
@@ -11192,6 +11220,11 @@ export class Operator {
  */
 export function carriedKey(ops: readonly OpRecord[] | undefined): string {
   return (ops ?? []).map((o) => `${o.storedId}|${o.state}|${o.nonce}|${o.requotePending === true ? 'pin' : ''}`).join(',')
+}
+
+/** otto/mamoru#569 (HEA-B4): two stored engine discards of the same kind, step, pool and code. */
+function sameDiscard(a: StoredOp, b: StoredOp): boolean {
+  return a.opId.startsWith('eng-') && a.state === 'discarded' && b.state === 'discarded' && a.kind === b.kind && a.step === b.step && a.pool === b.pool && a.code === b.code
 }
 
 /** GET /ops: failed engine ops with the same kind and code collapse into the newest one, with the summed count. */

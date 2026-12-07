@@ -60,7 +60,7 @@ what the pool pays, since a larger gap would mean a bug in a contract or in our 
   Safe, and is of the position's ticks when the engine knows them; the manager's Collect is to the Safe. Any miss:
   `EHG_SIM_DELTA_MISMATCH` with the numbers.
 - **HEA-R3. Divergence guard.** Per token, `paid <= asked`, and `asked - paid <= HARVEST_COLLECT_GAP_MAX = 16` base
-  units. Otherwise the op is discarded with the new code `EHG_COLLECT_DIVERGENCE`, which halts that harvest (HEA-B4) and
+  units. Otherwise the op is discarded with the new code `EHG_COLLECT_DIVERGENCE`, which halts that harvest (HEA-B2) and
   pages at once (HEA-A2). It runs before HEA-R2's delta check, so a divergence is never reported as a mismatch.
   - `paid > asked` cannot happen in UniswapV3Pool.collect (it pays `min(requested, owed)`); seeing it means the events
     are not what we think they are.
@@ -137,26 +137,30 @@ which grow every block, so the same failing harvest is proposed and simulated ev
   or restart: the state is in memory, and a deploy is how a fix arrives). Fees, prices and block numbers are not part of
   the fingerprint. On re-arm the count starts at zero.
 - **HEA-B4. Persisted as discarded.** The operator maps the engine's `discarded` to a stored `discarded` state (today
-  `ENGINE_STATE.discarded = null`, so the row stays `proposed`), with its code and detail. Consecutive identical
-  discards of one key collapse into one row with a `count`, as `failed` rows do. `discarded` is never in flight
-  (`inFlight`), never in the owner's history (`OpView.state` is unchanged; the owner view filters it out), and is shown
-  in `/ops` `opsRecent`.
-- **HEA-B5. Visible in /ops.** While stuck, the account's engine health snapshot carries `waitCode = REVIEW_STUCK`,
-  `waitSince`, and `stuck = { key, code, count, since, detail }`. `waitCode` already reaches `/ops` (D1
-  `operator_metrics_latest`); `stuck` rides the same JSON and is ignored by an app that does not read it.
+  `ENGINE_STATE.discarded = null`, so the row stays `proposed`), with its code. `OpView.state` gains `discarded`.
+  A discard identical to the row right before it (same kind, step, pool and code) folds into that row's `count`, as
+  `failed` rows do. `discarded` is never in flight (`inFlight` only holds `proposed`), and GET /ops leaves discarded
+  engine rows out of the owner's history (only the debugging view, `all`, shows them). `opsRecent` in `/metrics`
+  carries them, so `/ops` lists them with their code.
+- **HEA-B5. Visible in /ops.** While stuck, the account's engine health snapshot carries `waitCode = REVIEW_STUCK` and
+  `waitSince`, which already reach `/ops` (D1 `operator_metrics_latest`). The operator's `/metrics` also carries
+  `stuck: [{ key, code, count, since, detail }]` and `simDiscardsLastHour`; the app stores only the fields it parses
+  today, so showing those two in the `/ops` console is a follow-up in the app, not needed for this ticket.
 
 ## Part 4. One alert per stuck account (PR B)
 
 - **HEA-A1. Path.** The operator's existing alert path: a `[alert]` line on stderr (`logErr('[alert]', …)`), forwarded
   to Mattermost by the ops alert forwarder. No new secret, no new channel.
-- **HEA-A2. When.** Once when a key becomes stuck (HEA-B2), and at once on `EHG_COLLECT_DIVERGENCE`. One line, plain:
-  account (8 chars), key, code, count, the last detail, and "held until a state change or a deploy". Nothing while it
-  stays stuck. One line when it re-arms and the next op of that key is included ("recovered").
-- **HEA-A3. No noise.** At most one alert per (account, key, code) per stuck episode; dedupe in memory like the busy-slot
-  page. A restart may page again only after the condition recurs N times. The forwarder's own rate limit is not relied
-  on.
-- **HEA-A4. Counted.** Each simulation discard is classified with `classifyEngineError` and counted per account in the
-  engine health tracker, so `simulation_reverted` is read (it is written nowhere today).
+- **HEA-A2. When.** Once when a key becomes stuck (HEA-B2), which for `EHG_COLLECT_DIVERGENCE` is its first discard.
+  One line: account (8 chars) and chain, key, code, count, the last detail (redacted), and "held until its positions
+  or policy change, or a deploy". Nothing while it stays stuck. When a re-armed key has an op included again, one
+  plain `[engine …] … recovered` log line, not forwarded (as a relayer's recovery is logged today).
+- **HEA-A3. No noise.** At most one alert per (account, key, code, since) while the process lives: the stuck state and
+  its page are both in memory, so after a restart the key must fail N times again before it pages. The forwarder's
+  own rate limit is not relied on.
+- **HEA-A4. Counted.** `classifyEngineError` maps `EHG_COLLECT_DIVERGENCE` to `simulation_reverted` too, and each
+  simulation discard is counted per account in the engine health tracker (`simDiscardsLastHour`), so
+  `simulation_reverted` is finally read.
 
 Tests (PR B): three identical discards stick a harvest and a fourth review does not simulate; a divergence sticks at
 once; a different code or an inclusion resets; a new position fingerprint re-arms; `discarded` rows persist with

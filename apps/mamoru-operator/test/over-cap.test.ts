@@ -3057,6 +3057,35 @@ describe('renewing the approval of a running account', () => {
     expect(acc.ops.find((o) => o.opId === storedId)).toMatchObject({ state: 'confirmed', code: 'EXEC_OK', lateIncluded: true, block: 160 })
   })
 
+  test('otto/mamoru#569: a discarded engine op is stored as discarded (not proposed), identical ones fold into one row, and the owner never sees them', async () => {
+    const { w, acc } = await running()
+    type Sync = { syncEngineOps(a: AccountState, r: unknown, moved?: unknown): void }
+    const ops: Record<string, unknown>[] = []
+    const runner = { engine: { journal: { ops }, carried: () => [] }, epoch: acc.epoch, run: 7, seen: new Map(), alias: new Map() }
+    const sync = () => (w.op as unknown as Sync).syncEngineOps(acc, runner)
+    const intent = { kind: 'harvest', grant: 'manage-any', pool: 'pool:USDC/cbBTC/500', tokenId: 6_767_647n, fees0: 1n, fees1: 0n, convert: null }
+    const before = acc.ops.length
+    // Three reviews, each: the op prepared (a `proposed` row), then discarded by its simulation.
+    for (const n of [1, 2, 3]) {
+      const o: Record<string, unknown> = { opId: `op-${n}`, kind: 'harvest', intent, state: 'prepared', stateCode: 'EHG_OK' }
+      ops.push(o)
+      sync()
+      Object.assign(o, { state: 'discarded', stateCode: 'EHG_SIM_DELTA_MISMATCH' })
+      sync()
+    }
+    const rows = acc.ops.slice(before)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ opId: `eng-${acc.epoch}-7-op-1-harvest`, state: 'discarded', code: 'EHG_SIM_DELTA_MISMATCH', step: 'harvest', count: 3 })
+    // Another code is its own row.
+    ops.push({ opId: 'op-4', kind: 'harvest', intent, state: 'discarded', stateCode: 'EHG_COLLECT_DIVERGENCE' })
+    sync()
+    expect(acc.ops.slice(before).map((o) => [o.state, o.code, o.count ?? 1])).toEqual([['discarded', 'EHG_SIM_DELTA_MISMATCH', 3], ['discarded', 'EHG_COLLECT_DIVERGENCE', 1]])
+    // GET /ops (the owner's history) leaves them out; the debugging view and /metrics opsRecent keep them.
+    expect((await w.op.ops(ctx, null)).ops.some((o) => o.state === 'discarded')).toBe(false)
+    expect((await w.op.ops(ctx, null, true)).ops.filter((o) => o.state === 'discarded')).toHaveLength(2)
+    expect(w.op.recentOps(50).filter((o) => o.state === 'discarded').map((o) => o.code).sort()).toEqual(['EHG_COLLECT_DIVERGENCE', 'EHG_SIM_DELTA_MISMATCH'])
+  })
+
   test('session uses replay for every permission the new engine signs with, from any epoch (Sol review round 3 of #64)', () => {
     const kept = `0x${'aa'.repeat(32)}` as Hex
     const gone = `0x${'bb'.repeat(32)}` as Hex

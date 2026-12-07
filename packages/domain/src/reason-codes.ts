@@ -170,6 +170,7 @@ export const REASON_CODES = [
   // Operación, envío y reconciliación
   'OP_SLOT_BUSY',
   'REVIEW_DEDUPED',
+  'REVIEW_STUCK',
   'OP_PREEMPTED_BY_EXIT',
   'OP_OWNER_MISMATCH',
   'OP_DECISION_STALE',

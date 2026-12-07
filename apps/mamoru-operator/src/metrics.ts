@@ -99,7 +99,7 @@ export function redactSecrets(message: unknown): string {
  * (persistence, load, metrics recording) can use the low-level redactor directly instead of calling
  * `logErr` — those paths run precisely when something already went wrong, so they must not depend
  * on any more machinery than `safeStringify`/`redactSecrets` themselves. */
-function redactedLine(v: unknown): string {
+export function redactedLine(v: unknown): string {
   return redactSecrets(safeStringify(v).split('\n')[0]?.trim() ?? '')
 }
 
@@ -582,7 +582,7 @@ export function classifyEngineError(code: string | null, detail?: unknown): Engi
   }
   if (!safeCode) return 'internal'
   if (safeCode.startsWith('BUNDLER_')) return 'bundler_rejected'
-  if (safeCode.startsWith('EHG_SIM') || safeCode === 'EXEC_INNER_REVERT' || safeCode === 'CHAIN_REVERTED_EXECUTION') return 'simulation_reverted'
+  if (safeCode.startsWith('EHG_SIM') || safeCode === 'EHG_COLLECT_DIVERGENCE' || safeCode === 'EXEC_INNER_REVERT' || safeCode === 'CHAIN_REVERTED_EXECUTION') return 'simulation_reverted'
   if (safeCode.startsWith('OBS_') || safeCode.startsWith('RECON_') || safeCode.startsWith('CHAIN_')) return 'observation_inconsistent'
   return 'internal'
 }
@@ -605,7 +605,14 @@ export type EngineHealthSnapshot = {
    */
   waitCode: string | null
   waitSince: string | null
+  /** otto/mamoru#569 (spec 015 HEA-A4): ops this account's simulation refused in the current hour (`simulation_reverted`). */
+  simDiscardsLastHour: number
+  /** otto/mamoru#569 (HEA-B5): kinds and pools the engine stopped proposing after identical simulation discards. */
+  stuck: StuckView[]
 }
+
+/** otto/mamoru#569 (HEA-B5): one stuck kind and pool as /metrics shows it. `detail` is redacted to one line. */
+export type StuckView = { key: string; code: string; count: number; since: string; detail: string }
 
 /** otto/mamoru#277: a slot held this long (an op neither sent nor settled) pages ops once; #357 held one 13 h unseen. */
 export const SLOT_BUSY_ALERT_MS = 30 * 60_000
@@ -667,6 +674,35 @@ export class EngineHealthTracker {
   private busy = new Map<string, { since: number; paged: boolean }>()
   /** otto/mamoru#525: each account's current hold reason and since when it holds it. */
   private waits = new Map<string, { code: string; since: number }>()
+  /** otto/mamoru#569: each account's stuck keys, and which stuck episodes (key, code, since) were already paged. */
+  private stuckBy = new Map<string, StuckView[]>()
+  private stuckPaged = new Map<string, Set<string>>()
+  /** otto/mamoru#569 (HEA-A4): simulation discards per account in the current hour. */
+  private simDiscards = new Map<string, { hourStart: number; n: number }>()
+
+  /** HEA-A4: an engine op discarded by its simulation (classifyEngineError = simulation_reverted). */
+  discarded(accountKey: string, code: string, now: number = Date.now()): void {
+    if (classifyEngineError(code) !== 'simulation_reverted') return
+    const hourStart = Math.floor(now / HOUR_MS) * HOUR_MS
+    const cur = this.simDiscards.get(accountKey)
+    this.simDiscards.set(accountKey, cur && cur.hourStart === hourStart ? { hourStart, n: cur.n + 1 } : { hourStart, n: 1 })
+  }
+
+  /**
+   * otto/mamoru#569 (HEA-A2/A3): the engine's stuck keys after a review. Returns the ones to page now: each stuck episode
+   * (key, code, since) exactly once while this process lives. A key no longer stuck forgets its page, so a new episode
+   * pages again.
+   */
+  stuck(accountKey: string, list: readonly StuckView[]): StuckView[] {
+    this.stuckBy.set(accountKey, [...list])
+    const paged = this.stuckPaged.get(accountKey) ?? new Set<string>()
+    const ids = new Set(list.map((s) => `${s.key}|${s.code}|${s.since}`))
+    for (const id of paged) if (!ids.has(id)) paged.delete(id)
+    const fresh = list.filter((s) => !paged.has(`${s.key}|${s.code}|${s.since}`))
+    for (const s of fresh) paged.add(`${s.key}|${s.code}|${s.since}`)
+    this.stuckPaged.set(accountKey, paged)
+    return fresh
+  }
 
   /** otto/mamoru#525: a decided review's hold reason (`Decision.reason` on a hold), or null when it proposed an op. */
   wait(accountKey: string, code: string | null, now: number = Date.now()): void {
@@ -729,6 +765,11 @@ export class EngineHealthTracker {
       slotBusyForS: Math.max(0, Math.floor((now - (this.busy.get(accountKey)?.since ?? now)) / 1000)),
       waitCode: w?.code ?? null,
       waitSince: w ? new Date(w.since).toISOString() : null,
+      simDiscardsLastHour: (() => {
+        const d = this.simDiscards.get(accountKey)
+        return d && now - d.hourStart < HOUR_MS ? d.n : 0
+      })(),
+      stuck: this.stuckBy.get(accountKey) ?? [],
     }
   }
 }

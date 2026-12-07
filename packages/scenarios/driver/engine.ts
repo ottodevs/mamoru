@@ -413,6 +413,27 @@ export function unincludableBackoff(n: number): bigint {
   return wait > UNINCLUDABLE_BACKOFF_MAX_SECONDS ? UNINCLUDABLE_BACKOFF_MAX_SECONDS : wait
 }
 
+/** otto/mamoru#569 (spec 015 HEA-B2): identical simulation discards of one kind and pool in a row before it is stuck. */
+export const SIM_DISCARD_STUCK_AFTER = 3
+/**
+ * otto/mamoru#569 (HEA-B1): the discards that are the simulation's verdict on the op itself. Provider faults
+ * (EHG_SIM_UNAVAILABLE, OBS_RPC_UNAVAILABLE) neither count nor reset.
+ */
+export const SIM_VERDICT_CODES: ReadonlySet<ReasonCode> = new Set<ReasonCode>(['EHG_SIM_REVERT', 'EHG_SIM_DELTA_MISMATCH', 'EHG_COLLECT_DIVERGENCE'])
+const PROVIDER_FAULT_CODES: ReadonlySet<ReasonCode> = new Set<ReasonCode>(['EHG_SIM_UNAVAILABLE', 'OBS_RPC_UNAVAILABLE'])
+
+/** otto/mamoru#569 (HEA-B2): a kind and pool (`proposalKey`) the engine stopped proposing after identical simulation discards. */
+export type StuckKey = { key: string; code: ReasonCode; count: number; since: bigint; detail: string; fingerprint: string }
+
+/**
+ * otto/mamoru#569 (HEA-B3): the state a stuck key waits on to change: the policy and the account's positions on that
+ * pool (tokenId, ticks, liquidity). Fees, prices and blocks are left out: they move every review.
+ */
+export function stuckFingerprint(obs: Pick<Observation, 'positions'>, policyId: string, pool: string): string {
+  const ps = obs.positions.filter((p) => p.pool === pool).map((p) => `${p.tokenId}:${p.tickLower}:${p.tickUpper}:${p.liquidity}`)
+  return `${policyId}|${ps.sort().join(',')}`
+}
+
 export type EngineSession = {
   name: string
   grant: SessionGrant
@@ -912,6 +933,13 @@ export class Engine {
   private readonly backoff: { premiseHash: string; key: string; until: bigint }[] = []
   /** otto/mamoru#401: bundler rejections in a row per kind and pool (`proposalKey`), for the doubling backoff. */
   private readonly rejections = new Map<string, number>()
+  /** otto/mamoru#569 (HEA-B1): the current run of identical simulation discards per kind and pool. */
+  private readonly simDiscards = new Map<string, { code: ReasonCode; count: number }>()
+  /** otto/mamoru#569 (HEA-B2): kinds and pools held until their state changes (HEA-B3) or the process restarts. */
+  private readonly stuckKeys = new Map<string, StuckKey>()
+  /** otto/mamoru#569 (HEA-A2): keys re-armed after being stuck, until an op of theirs is included; then `recovered`. */
+  private readonly rearmed = new Set<string>()
+  private recoveredKeys: string[] = []
   /** Block timestamp of the last confirmed re-range, for the policy cooldown. */
   lastRerangeAt: bigint | null = null
   /** otto/mamoru#218: confirmed re-ranges (seeded, then appended on inclusion); handed to `decide` only when not empty. */
@@ -1270,7 +1298,9 @@ export class Engine {
     const key = decision.proposal ? proposalKey(decision.proposal) : ''
     const backedOff = !!decision.proposal && this.backoff.some((b) => b.until > obs.block.timestamp && (b.premiseHash === decision.premiseHash || b.key === key))
     const repeated = (!!decision.proposal && repeatsDiscard(this.journal.lastDiscarded(), decision.premiseHash)) || backedOff
-    const held = await heldBy(decision.proposal, repeated, this.cfg)
+    // otto/mamoru#569 (HEA-B2): a stuck kind and pool is not prepared or simulated again until its state changes.
+    const stuck = !!decision.proposal && this.stuckHolds(key, decision.proposal, obs)
+    const held = stuck ? 'REVIEW_STUCK' : await heldBy(decision.proposal, repeated, this.cfg)
     const record = this.journal.recordDecision(decision, held)
     if (!decision.proposal || held || this.cfg.decideOnly) return { kind: 'decided', observation: obs, record, op: null }
     const op = this.journal.propose(record, decision.proposal.grant)
@@ -1281,10 +1311,59 @@ export class Engine {
     // An op settled RECON_UNINCLUDABLE is backed off where it is settled (`settlePending`).
     try {
       await this.runOp(op, obs, decision)
+      this.noteOutcome(op, obs)
     } finally {
       this.reportBridgeFailures()
     }
     return { kind: 'decided', observation: obs, record, op }
+  }
+
+  /** otto/mamoru#569 (HEA-B2): the kinds and pools stuck now, for the operator's health snapshot and its one alert. */
+  stuck(): StuckKey[] {
+    return [...this.stuckKeys.values()]
+  }
+
+  /** otto/mamoru#569 (HEA-A2): keys that were stuck, re-armed, and had an op included since the last call. */
+  takeRecovered(): string[] {
+    const out = this.recoveredKeys
+    this.recoveredKeys = []
+    return out
+  }
+
+  /** otto/mamoru#569 (HEA-A2): an op was included: a key that was stuck and re-armed has landed again. */
+  private includedAgain(op: OpRecord): void {
+    const key = proposalKey(op.intent)
+    this.simDiscards.delete(key)
+    if (this.rearmed.delete(key)) this.recoveredKeys.push(key)
+  }
+
+  /** HEA-B3: still stuck on the same state; a changed fingerprint re-arms the key (counted from zero). */
+  private stuckHolds(key: string, p: Proposal, obs: Observation): boolean {
+    const s = this.stuckKeys.get(key)
+    if (!s) return false
+    if (stuckFingerprint(obs, this.cfg.policy.policyId, p.pool) === s.fingerprint) return true
+    this.stuckKeys.delete(key)
+    this.simDiscards.delete(key)
+    this.rearmed.add(key)
+    return false
+  }
+
+  /** HEA-B1/B2: counts this review's op outcome against its kind and pool. */
+  private noteOutcome(op: OpRecord, obs: Observation): void {
+    const key = proposalKey(op.intent)
+    if (op.state !== 'discarded') {
+      if (op.state !== 'proposed' && op.state !== 'prepared' && op.state !== 'simulated') this.simDiscards.delete(key)
+      return
+    }
+    if (PROVIDER_FAULT_CODES.has(op.stateCode)) return
+    if (!SIM_VERDICT_CODES.has(op.stateCode)) return void this.simDiscards.delete(key)
+    const prev = this.simDiscards.get(key)
+    const count = prev?.code === op.stateCode ? prev.count + 1 : 1
+    this.simDiscards.set(key, { code: op.stateCode, count })
+    if (count < SIM_DISCARD_STUCK_AFTER && op.stateCode !== 'EHG_COLLECT_DIVERGENCE') return
+    const detail = this.journal.transitions.filter((t) => t.opId === op.opId).at(-1)?.detail ?? ''
+    this.stuckKeys.set(key, { key, code: op.stateCode, count, since: obs.block.timestamp, detail, fingerprint: stuckFingerprint(obs, this.cfg.policy.policyId, op.intent.pool) })
+    this.rearmed.delete(key)
   }
 
   /**
@@ -1509,6 +1588,7 @@ export class Engine {
     if (ev.sender.toLowerCase() !== this.cfg.account.toLowerCase() || ev.nonce !== nonce) throw new Error(`${op.opId}: UserOperationEvent of ${ev.sender} nonce ${ev.nonce} for our hash`)
     this.rejections.delete(proposalKey(op.intent))
     this.requotes.delete(proposalKey(op.intent))
+    this.includedAgain(op)
     j.move(
       op.opId,
       'included',

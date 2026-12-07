@@ -230,8 +230,8 @@ describe('otto/mamoru#530: a carried op the engine drops (nonce spent, no event)
     const sync = (r: unknown, m: unknown = moved) => (w.op as unknown as Sync).syncEngineOps(w.acc, r, m)
     sync(runner([moved]))
     expect(w.row(REJECTED).state).toBe('submitted')
-    // An op of this engine's own journal (its row is synced from the journal), here one the sync skips.
-    const own = { ...moved, state: 'discarded' }
+    // An op of this engine's own journal (its row is synced from the journal; a discarded one is stored as such since #569).
+    const own = { ...moved, kind: 'harvest', state: 'discarded', stateCode: 'EHG_SIM_DELTA_MISMATCH', intent: { kind: 'harvest', grant: 'manage-any', pool: 'pool:USDC/cbBTC/500', tokenId: 1n, fees0: 1n, fees1: 0n, convert: null } }
     sync(runner([], [own]), own)
     expect(w.row(REJECTED).state).toBe('submitted')
     sync(runner([]))
