@@ -5,7 +5,7 @@ import { livePool } from '../src/chain.ts'
 import type { StoredOp } from '../src/state.ts'
 import type { Snapshot } from '../src/snapshot.ts'
 import { yieldFee } from '../src/yield-fee.ts'
-import { dayReceipts, factsFromLogs, FACTS_PER_TICK, FACTS_VERSION, incomeEvents, keepPrices, needsFacts, priceFees, swapQuoteOf, vaultWire, withReceipts, type OpFacts } from '../src/yield-receipts.ts'
+import { dayReceipts, factsFromLogs, FACTS_PER_TICK, FACTS_VERSION, incomeEvents, keepPrices, needsFacts, priceFees, PROPOSAL_STALE_MS, swapQuoteOf, vaultWire, withReceipts, type OpFacts } from '../src/yield-receipts.ts'
 
 const SAFE = '0x1111111111111111111111111111111111111111' as Address
 const OTHER = '0x2222222222222222222222222222222222222222' as Address
@@ -423,15 +423,42 @@ describe('spec 012 HRV-R5: income events and vault flows (HT6)', () => {
     const landed = { ...d, updatedAt: '2026-11-07T00:38:36Z' } as StoredOp
     const recent = new Date(Date.now() - 60_000).toISOString()
     expect(vaultWire([landed, proposal('eng-2', '2026-11-02T18:53:33Z')])?.explained).toEqual({ 'vault:gtUSDCp': '90' })
-    // The newest proposal, a submitted op and an owner proposal (it may still be signed) are still on their way.
-    expect(vaultWire([landed, proposal('eng-3', '2026-11-08T00:00:00Z')])?.explained).toBeNull()
+    // The newest proposal (moved within PROPOSAL_STALE_MS), a submitted op and an owner proposal (it may still be signed) are still on their way.
+    expect(vaultWire([landed, proposal('eng-3', recent)])?.explained).toBeNull()
     expect(vaultWire([{ ...landed, updatedAt: new Date().toISOString() } as StoredOp, proposal('eng-4', recent, 'submitted')])?.explained).toBeNull()
     expect(vaultWire([landed, proposal('own-5', recent)])?.explained).toBeNull()
     // An owner op signed a day ago that never got its transaction: partial, not unknown (#405).
     expect(vaultWire([landed, proposal('own-5', '2026-11-02T18:53:33Z')])).toMatchObject({ explained: { 'vault:gtUSDCp': '90' }, incomplete: true })
     // Mixed precision: a proposal half a second after the landed op is still on its way, whatever the string order.
-    expect(vaultWire([landed, proposal('eng-6', '2026-11-07T00:38:36.500Z')])?.explained).toBeNull()
+    const sec = new Date(Math.floor((Date.now() - 60_000) / 1000) * 1000).toISOString().replace('.000Z', 'Z')
+    const half = new Date(Date.parse(sec) + 500).toISOString()
+    expect(vaultWire([{ ...landed, updatedAt: sec } as StoredOp, proposal('eng-6', half)])?.explained).toBeNull()
     expect(vaultWire([landed, proposal('eng-7', 'not a time')])?.explained).toBeNull()
+  })
+
+  test('otto/mamoru#567: an engine proposal superseded by a later engine proposal, or older than PROPOSAL_STALE_MS, is not on its way', () => {
+    const d = op('eng-1', { txHash: '0xaa', at: '2026-12-05T18:05:00.000Z', gasWei: '1', fees: [], v: FACTS_VERSION, vaultFlows: [{ vault: 'vault:gtUSDCp', kind: 'deposit', assets: '100', shares: '90', logIndex: 1 }] })
+    // The last landed op: a harvest confirmed on 5 Dec 18:05; no op has landed since.
+    const landed = { ...d, updatedAt: '2026-12-05T18:05:30Z' } as StoredOp
+    const harvest = (opId: string, updatedAt: string) => ({ opId, kind: 'reduce', state: 'proposed', code: 'EHG_OK', step: 'harvest', updatedAt }) as StoredOp
+    const ago = (ms: number) => new Date(Date.now() - ms).toISOString()
+    // 5a7e0026: a harvest proposed every 15 min, each discarded by its simulation, the rows left `proposed`.
+    const older = harvest('eng-1-1-op-152-harvest', ago(16 * 60_000))
+    const newest = harvest('eng-1-1-op-153-harvest', ago(60_000))
+    // Before: the newest proposal is young, so the vault state is still unknown, but the older one no longer counts.
+    expect(vaultWire([landed, older, newest])?.explained).toBeNull()
+    // The older one, younger than PROPOSAL_STALE_MS but superseded by a later engine proposal, is not on its way.
+    const young = harvest('eng-1-1-op-152-harvest', ago(3 * 60_000))
+    expect(vaultWire([landed, young])?.explained).toBeNull()
+    expect(vaultWire([landed, young, { ...newest, state: 'failed' } as StoredOp])?.explained).toEqual({ 'vault:gtUSDCp': '90' })
+    // Once the newest is past PROPOSAL_STALE_MS without being sent, nothing holds the vault state: priced, not partial.
+    const stale = harvest('eng-1-1-op-153-harvest', ago(PROPOSAL_STALE_MS + 1_000))
+    expect(vaultWire([landed, older, stale])).toEqual({ flows: expect.any(Array), explained: { 'vault:gtUSDCp': '90' } })
+    // Many such rows (134 in production), none landed since 18:05: still priced.
+    const rows = Array.from({ length: 134 }, (_, i) => harvest(`eng-1-1-op-${i + 20}-harvest`, ago((134 - i) * 15 * 60_000)))
+    expect(vaultWire([landed, ...rows])?.explained).toEqual({ 'vault:gtUSDCp': '90' })
+    // An owner proposal is not timed out this way: the owner may still sign it.
+    expect(vaultWire([landed, { ...stale, opId: 'own-7' } as StoredOp])?.explained).toBeNull()
   })
 
   test('otto/mamoru#405: a submit never given its transaction, a day old with a later op landed, makes the vault partial instead of unknown', () => {
