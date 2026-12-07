@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { conservadorLiveV7, conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, grantKey, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
+import { conservadorLiveV7, conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, EXPOSURE_NOT_COVERED, exposureCovers, grantKey, riskyChanges, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
 import { address, baseRegistry, entry, monadRegistry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { decide, positionValue, weightTargets, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
@@ -135,6 +135,10 @@ describe('exposure (otto/mamoru#552)', () => {
       expect(d.reason).toBe(plain.reason)
       expect(d.buckets).toEqual(plain.buckets)
     }
+    // The confirm screen does not promise otherwise: the sleeve is named as not covered when the brake is set.
+    expect(exposureCovers(sleeve)).toBe(false)
+    expect(EXPOSURE_NOT_COVERED).toContain(liveWmonUsdcMonadV6.policyId)
+    expect(riskyChanges(DEFAULT_ENGINE_SETTINGS, { ...DEFAULT_ENGINE_SETTINGS, exposure: { volatileBps: 0 } }).join('\n')).toContain(`keep their whole WMON exposure`)
   })
 
   test('at 0 a position is taken out whole, in range or not, and never re-ranged', () => {
