@@ -54,6 +54,17 @@ function guardianAddress(raw: unknown, safe: Address): Address | null {
 type Prepared = { safe?: unknown; chainId?: unknown; safeTxHash?: unknown; action?: unknown; guardian?: unknown; tx?: { to?: unknown; value?: unknown; data?: unknown; operation?: unknown; nonce?: unknown } }
 
 /** What the operator's prepare must be, rebuilt here. Null when it is exactly that; otherwise why not. */
+
+/**
+ * otto/mamoru#512 (review): a recovery file is set up only where Mamoru runs its recovery (guardian_recovery) and warns
+ * the owner of one in the app (recovery_alert_banner); otherwise the file would be a promise Mamoru cannot keep. Checked
+ * at the challenge, the prepare and the send.
+ */
+async function fileOffered(db: Parameters<typeof accountFlagsFor>[0], row: { account_key: string; address: string; env?: string | null }): Promise<boolean> {
+  const f = await accountFlagsFor(db, ['guardian_recovery', 'recovery_alert_banner'], { accountKey: row.account_key, address: row.address, env: row.env })
+  return f.guardian_recovery === true && f.recovery_alert_banner === true
+}
+
 export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel', guardian: Address | null, body: unknown): string | null {
   if (typeof body !== 'object' || body === null) return 'no body'
   const b = body as Prepared
@@ -259,8 +270,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (row.guardian) return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
     // otto/mamoru#512 (review): a recovery file is set up only where Mamoru can run its recovery (guardian_recovery) and
     // warns the owner of one in the app (recovery_alert_banner); otherwise the file would be a promise Mamoru cannot keep.
-    const offered = await accountFlagsFor(c.env.DB, ['guardian_recovery', 'recovery_alert_banner'], { accountKey: row.account_key, address: row.address, env: row.env })
-    if (!offered.guardian_recovery || !offered.recovery_alert_banner) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
+    if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
     const body = await readJson(c)
     if (body instanceof Response) return body
     const guardian = guardianAddress(body.address, row.address)
@@ -281,6 +291,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const row = await homeRow(c)
     if (row instanceof Response) return row
     if (row.guardian) return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
+    if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
     const body = await readJson(c)
     if (body instanceof Response) return body
     const nonce = typeof body.nonce === 'string' ? body.nonce : ''
@@ -311,6 +322,8 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   routes.post('/:accountKey/guardian', async (c) => {
     const row = await homeRow(c)
     if (row instanceof Response) return row
+    // Checked again at the send: the flags may have been withdrawn since the challenge (#512 review round 2).
+    if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
     const body = await readJson(c)
     if (body instanceof Response) return body
     const r = await operatorCall(c, row, 'POST', 'guardian', JSON.stringify(body))
