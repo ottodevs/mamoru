@@ -1,5 +1,5 @@
 import type { AppConfig, FundingView, OpView, StatsView } from '@mamoru/domain'
-import { keepPreviousData, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from './client.ts'
 
@@ -230,15 +230,19 @@ export const VS_IDLE_RETRY_MS = 15_000
  * every VS_IDLE_RETRY_MS until an answer; n/a shows only once an answer lacks the figure, or every retry failed.
  * The flag `benchmarks` is part of the key: when it changes, the previous answer stays on screen while the new one loads.
  */
+/** A vs-idle failure that answers the same when asked again: not retried, and polled at the normal pace. */
+const vsIdleFinal = (e: unknown) => e instanceof ApiRequestError && [401, 403, 404].includes(e.status)
+
 export function vsIdleQuery(api: Pick<ApiClient, 'vsIdle'>, accountKey: string | undefined, benchmarks = false) {
   return {
     queryKey: [...queryKeys.vsIdle(accountKey ?? ''), benchmarks ? 'benchmarks' : 'usdc'] as const,
     queryFn: () => api.vsIdle(accountKey as string, benchmarks),
     enabled: accountKey !== undefined,
-    retry: (n: number, e: unknown) => n < 2 && !(e instanceof ApiRequestError && [401, 403, 404].includes(e.status)),
+    retry: (n: number, e: unknown) => n < 2 && !vsIdleFinal(e),
     retryDelay: (n: number) => 1_000 * 2 ** n,
-    refetchInterval: (q: { state: { status: string } }) => (q.state.status === 'error' ? VS_IDLE_RETRY_MS : 5 * 60_000),
-    placeholderData: keepPreviousData,
+    refetchInterval: (q: { state: { status: string; error: unknown } }) => (q.state.status === 'error' && !vsIdleFinal(q.state.error) ? VS_IDLE_RETRY_MS : 5 * 60_000),
+    // Only the same account's answer stands in (the benchmarks flag changed); another account's figures never do.
+    placeholderData: <T,>(prev: T | undefined, prevQuery?: { queryKey: readonly unknown[] }) => (accountKey !== undefined && prevQuery?.queryKey[1] === accountKey ? prev : undefined),
   }
 }
 

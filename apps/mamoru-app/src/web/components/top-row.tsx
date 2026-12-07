@@ -247,7 +247,7 @@ function Apr({ pct, loading, what, info, testid }: { pct: number | null; loading
  * Only before the first answer: n/a is for a read that came back without the figure.
  */
 export function FigSkeleton({ className = '' }: { className?: string }) {
-  return <span className={`tab-skel-fig${className ? ` ${className}` : ''}`} aria-busy="true" aria-label="Loading" data-testid="fig-skeleton" />
+  return <span className={`tab-skel-fig${className ? ` ${className}` : ''}`} role="status" aria-busy="true" aria-label="Loading" data-testid="fig-skeleton" />
 }
 
 const EYE = 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z'

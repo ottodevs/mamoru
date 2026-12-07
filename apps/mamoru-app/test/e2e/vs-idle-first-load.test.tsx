@@ -114,3 +114,20 @@ describe('switching the benchmark token (#519 round 2, Ot)', () => {
     qc.clear()
   })
 })
+
+describe('vs-idle query edges (#519 round 2 review)', () => {
+  test('a 401/403/404 is polled at the normal pace, not every 15 s; another failure every 15 s', () => {
+    const o = vsIdleQuery({ vsIdle: async () => v } as never, 'k')
+    const at = (error: unknown) => o.refetchInterval({ state: { status: 'error', error } })
+    expect(at(new ApiRequestError(404, null))).toBe(5 * 60_000)
+    expect(at(new ApiRequestError(401, null))).toBe(5 * 60_000)
+    expect(at(new ApiRequestError(503, null))).toBe(15_000)
+    expect(o.refetchInterval({ state: { status: 'success', error: null } })).toBe(5 * 60_000)
+  })
+
+  test('another account\'s answer never stands in; the same account\'s does', () => {
+    const o = vsIdleQuery({ vsIdle: async () => v } as never, 'k2', true)
+    expect(o.placeholderData(v, { queryKey: ['vs-idle', 'k1', 'benchmarks'] })).toBeUndefined()
+    expect(o.placeholderData(v, { queryKey: ['vs-idle', 'k2', 'usdc'] })).toBe(v)
+  })
+})
