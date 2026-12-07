@@ -19,7 +19,7 @@ if (args[0] === '--ticket') {
   labels = pr.labels.map((l) => l.name)
   refs = ticketRefs(pr.body ?? '')
 }
-const why = prBlockers(labels, await Promise.all(refs.map(readTicket)))
+const why = prBlockers(labels, await Promise.all(refs.map((n) => readTicket(n))))
 for (const w of why) console.error(w)
 if (why.length === 0) console.log(`cleared: ${refs.length ? refs.map((n) => `otto/mamoru#${n}`).join(' ') : 'no otto/mamoru ticket named'}`)
 process.exit(why.length === 0 ? 0 : 1)

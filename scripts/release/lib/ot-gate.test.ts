@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import { approvedByOt, prBlockers, ticketBlocker, ticketRefs, type LabelEvent } from './ot-gate.ts'
+import { MAX_PAGES, PAGE, readTicket, ticketFromPages } from './ot-gate-forgejo.ts'
 
 const add = (label: string, by: string): LabelEvent => ({ label, added: true, by })
 const del = (label: string, by: string): LabelEvent => ({ label, added: false, by })
@@ -50,5 +51,34 @@ describe('prBlockers', () => {
   })
   it('nothing to say when every ticket is cleared', () => {
     expect(prBlockers(['p1'], [{ number: 9, labels: [], events: [] }])).toEqual([])
+  })
+})
+
+describe('readTicket (fail closed)', () => {
+  const ev = (label: string, added: boolean, by: string) => ({ type: 'label', body: added ? '1' : '', user: { login: by }, label: { name: label } })
+  const noise = (k: number) => Array.from({ length: k }, () => ({ type: 'comment', body: 'x', user: { login: 'otto' } }))
+
+  it('reads every page until a short one', async () => {
+    const pages = [[ev('needs-ot', true, 'mamorusan'), ...noise(PAGE - 1)], [ev('ot-approved', true, 'otto')]]
+    const t = await readTicket(1, async (p) => (p.includes('/timeline') ? pages[Number(/page=(\d+)/.exec(p)![1]) - 1] ?? [] : { labels: [{ name: 'needs-ot' }, { name: 'ot-approved' }] }))
+    expect(prBlockers([], [t])).toEqual([])
+  })
+  it('a truncated timeline (last page still full at the cap) is blocked', async () => {
+    const t = await readTicket(2, async (p) => (p.includes('/timeline') ? noise(PAGE) : { labels: [{ name: 'ot-approved' }] }))
+    expect('error' in t && t.error).toContain('not read to its end')
+    expect(prBlockers([], [t])[0]).toContain('cannot read otto/mamoru#2')
+    expect(MAX_PAGES * PAGE).toBeGreaterThanOrEqual(1000)
+  })
+  it('an API error is blocked', async () => {
+    const t = await readTicket(3, async () => {
+      throw new Error('HTTP 502 on /issues/3')
+    })
+    expect(prBlockers([], [t])).toEqual(['cannot read otto/mamoru#3 to check Ot\'s OK: HTTP 502 on /issues/3'])
+  })
+  it('an unexpected shape is blocked', () => {
+    expect('error' in ticketFromPages(4, { labels: 'needs-ot' }, [[]])).toBe(true)
+    expect('error' in ticketFromPages(4, { labels: [] }, [{ not: 'a list' }])).toBe(true)
+    expect('error' in ticketFromPages(4, { labels: [] }, [[{ type: 'label', body: '1', user: {}, label: { name: 'needs-ot' } }]])).toBe(true)
+    expect('error' in ticketFromPages(4, { labels: [] }, [])).toBe(true)
   })
 })

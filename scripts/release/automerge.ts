@@ -94,7 +94,7 @@ function files(r: Raw): string[] {
 }
 
 // Ot's OK (lib/ot-gate.ts): read from Forgejo for the tickets the body names; an unreadable ticket blocks.
-const otGate = async (r: Raw) => prBlockers(r.labels.map((l) => l.name), await Promise.all(ticketRefs(r.body ?? '').map(readTicket)))
+const otGate = async (r: Raw) => prBlockers(r.labels.map((l) => l.name), await Promise.all(ticketRefs(r.body ?? '').map((n) => readTicket(n))))
 const full = async (r: Raw): Promise<Pr> => ({ ...r, labels: r.labels.map((l) => l.name), files: files(r), comments: comments(r.number), otGate: await otGate(r) })
 // --recheck <pr> <reviewed sha> <sha about to land> <diff file>: merge-pr.sh calls it right before pushing main. The
 // files are the ones in the rebased diff that is about to land (no API cap), the branch must still point at what
