@@ -490,3 +490,30 @@ stepped over. 3,790 Base and 3,073 Monad reviews give the premise hash the live 
 
 I1 restated: a safety candidate is tried again within its time wait (at most 15 min) plus k + 2 reviews, k being the other candidates failing at the same time: 30 to 45 min at the 15-min period with one, 25 min at the 5-min period. Byte identity (I7) is unchanged: 3,790 Base and 3,073 Monad logged reviews decide the same.
 
+## r5: fourth gate round
+
+The yield of r4 did not hold: when every candidate was failing or yielding it fell back to the plain order (the top
+failing key every review), it dropped a gated answer, and it settled yields before the op's outcome. r5 replaces it with
+turns, in `chooseWithBackoff` (`packages/scenarios/driver/op-backoff.ts`):
+
+- **No clock wait for safety keys.** A failing safety key is always due. Its turn comes 25 min after its last try
+  (`SAFETY_RETRY_S`). Routine keys keep their clock (10 min doubling to 6 h).
+- **Failing keys and other work alternate.** Right after a review that went to a failing key, the next review goes to
+  work that is not failing, whenever there is some. A failing key never takes two reviews in a row from other work, at
+  any review period.
+- **On a failing turn,** the failing key whose turn has come and that was tried least recently goes first. With only
+  failing keys, they are tried least recently tried first: none starved; with k of them, each is tried at least every
+  k reviews.
+- **A candidate held by decide's own gate** (`gated`) counts as an answer like a proposal: it is returned, and the
+  engine counts it.
+- **Account-level codes** (`ACCT_*`) are never a verdict on a candidate.
+
+I1 (r5): a failing safety candidate is tried again within 25 min plus two reviews per failing key. At the 15-min period
+with one failing exit and other work, that is every other review: 30 min. Healthy work runs at least every other review
+while it exists.
+
+Tests: op-backoff "P0" (one failing exit and a healthy candidate, at 15 and 5 min); "two failing exits and a healthy
+one"; "only failing safety keys, least recently tried first"; "a gated answer is returned". T-SIM at both periods checks
+that no failing key takes two reviews in a row from healthy work, that the healthy work chosen is the first in the order,
+that a key waiting on its clock is never chosen, and the I1 gap.
+

@@ -7,14 +7,16 @@ import { classOf, type BackoffClass, type Origin } from '@mamoru/decide'
 export const ROUTINE_BASE_S = 600n
 /** OBK-S1: the most a routine key waits: the periodic half-open probe (spec 016 (b)). */
 export const ROUTINE_MAX_S = 6n * 3_600n
-/** OBK-S2: counted failures in a row of a safety key retried at the next review, with no wait. */
-export const SAFETY_FREE_TRIES = 2
-export const SAFETY_BASE_S = 300n
 /**
- * OBK-S2: the most a safety key waits before it is offered again. A try only runs inside a review, so the time between
- * two tries is at most this plus one review period: 15 + 15 = 30 min at the live period (spec 016 I1).
+ * OBK-S2 (r5): a failing safety key never waits on a clock: it is always due, and it is offered in the normal order once
+ * this long has passed since its last try ("overdue"). Before that it stands aside for any other candidate and is offered
+ * only when nothing else can act. At the 15-min review period that is every other review at most; at the 5-min one,
+ * every fifth. Under one review period of time, two periods of reviews: a failing exit never takes two reviews in a row
+ * from other work.
  */
-export const SAFETY_MAX_S = 900n
+export const SAFETY_RETRY_S = 1_500n
+/** Kept for the bounds in tests and docs: the most a failing safety key goes without a try while it would be chosen. */
+export const SAFETY_MAX_S = SAFETY_RETRY_S
 /** OBK-E2: counted verdict failures that page, per class. */
 export const PAGE_AFTER: Record<BackoffClass, number> = { routine: 3, safety: 2 }
 /** OBK-E2: an episode this old pages whatever its codes (a wait that never ends). */
@@ -32,7 +34,7 @@ const WAIT: ReadonlySet<string> = new Set(['OP_NONCE_MOVED', 'GAS_PRICE_OVER_CAP
 
 /** OBK-O2. Any code not named, an unknown one included, is a verdict on the op: it fails loud. */
 export function outcomeClassOf(code: string): OutcomeClass {
-  if (TRANSPORT.has(code)) return 'transport'
+  if (TRANSPORT.has(code) || code.startsWith('ACCT_')) return 'transport'
   if (code === 'EHG_COLLECT_DIVERGENCE') return 'divergence'
   if (WAIT.has(code) || code.startsWith('SESSION_')) return 'wait'
   return 'verdict'
@@ -45,9 +47,8 @@ export function waitAfter(cls: BackoffClass, n: number, divergence = false): big
     const w = ROUTINE_BASE_S * 2n ** BigInt(Math.min(Math.max(n, 1) - 1, 16))
     return w > ROUTINE_MAX_S ? ROUTINE_MAX_S : w
   }
-  if (n <= SAFETY_FREE_TRIES) return 0n
-  const w = SAFETY_BASE_S * 2n ** BigInt(Math.min(n - SAFETY_FREE_TRIES - 1, 16))
-  return w > SAFETY_MAX_S ? SAFETY_MAX_S : w
+  // r5: a safety key has no clock wait; its pace is set by `chooseWithBackoff` (overdue after SAFETY_RETRY_S).
+  return 0n
 }
 
 /** One key with an open failure episode. Times are block timestamps (seconds). */
@@ -75,11 +76,6 @@ export type BackoffEntry = {
    * between deciding a page and sending it pages again after the restart instead of never.
    */
   pageSent?: boolean
-  /**
-   * Spec 016 r4 (fairness): after each counted failure the key yields once: in the next review where another candidate
-   * that is not failing can act, that one goes first. A failing key never takes two reviews in a row from a healthy one.
-   */
-  owesYield?: boolean
 }
 
 export type BackoffEvent = { type: 'page' | 'recovered' | 'cleared'; entry: BackoffEntry; why?: 'subject-gone' | 'quiet' }
@@ -126,6 +122,15 @@ export class BackoffRegistry {
   /** The first time this registry was asked anything: a quiet day is never counted from before this process. */
   private firstNow: bigint | null = null
   private events: BackoffEvent[] = []
+  /** r5: the last review's op was a try of a failing key (the next one goes to other work when there is some). */
+  lastWentToFailing = false
+
+  /** r5: records whether the choice went to a failing key, and returns it. */
+  chose<D extends { candidateKey?: string; gated?: { key: string } }>(d: D): D {
+    const k = d.candidateKey ?? d.gated?.key
+    this.lastWentToFailing = k !== undefined && this.map.has(k)
+    return d
+  }
 
   /** OBK-R2: seeded entries (from before a restart) keep their count, episode and paged flag, and are due now. */
   constructor(seed: readonly BackoffEntry[] = [], now?: bigint) {
@@ -160,19 +165,6 @@ export class BackoffRegistry {
     return new Set([...this.map.values()].filter((e) => e.nextAt > now).map((e) => e.key))
   }
 
-  /** Spec 016 r4: keys due now that still owe a yield (asked first without them, see `chooseWithBackoff`). */
-  yielding(now: bigint): Set<string> {
-    return new Set([...this.map.values()].filter((e) => e.nextAt <= now && e.owesYield === true).map((e) => e.key))
-  }
-
-  /** Spec 016 r4: a review went to a candidate that is not failing: every key that stood aside for it has paid. */
-  paid(keys: Iterable<string>): void {
-    for (const k of keys) {
-      const e = this.map.get(k)
-      if (e) e.owesYield = false
-    }
-  }
-
   takeEvents(): BackoffEvent[] {
     const out = this.events
     this.events = []
@@ -200,8 +192,6 @@ export class BackoffRegistry {
       if (fp === e.fingerprint) continue
       e.fingerprint = fp
       if (e.nextAt > now) e.nextAt = now
-      // A change of its state is a reason to try it now, ahead of anything.
-      e.owesYield = false
       changed = true
     }
     return changed
@@ -283,7 +273,6 @@ export class BackoffRegistry {
     e.grant = o.grant
     e.fingerprint = fingerprint
     e.nextAt = tried + waitAfter(cls, e.count, k === 'divergence')
-    e.owesYield = true
     this.map.set(o.key, e)
     if (!e.paged && (k === 'divergence' || e.verdicts >= PAGE_AFTER[cls] || now - e.since >= PAGE_AGE_S[cls])) {
       e.paged = true
@@ -301,21 +290,35 @@ export class BackoffRegistry {
 }
 
 /**
- * Spec 016 r4, the choice with the backoff, as the engine makes it: first without the keys that wait (`blocked`) and
- * those that owe a yield; when that offers something, it goes and the yielding keys have paid. Only when nothing else can
- * act are the yielding keys offered (in the choice order). A yield is paid only to a candidate that is not failing, so
- * with k failing keys a healthy one runs at least every k + 1 reviews and each failing one is tried within k + 1 too.
+ * Spec 016 r5, the choice with the backoff, as the engine makes it.
+ * - A key waiting on its clock (routine) is never offered.
+ * - Failing keys and the rest take turns: right after a review that went to a failing key, the next review goes to
+ *   work that is not failing whenever there is some. A failing key never takes two reviews in a row from other work.
+ * - On a failing turn, the failing key whose turn has come and that was tried least recently goes first (routine: its
+ *   wait is over; safety: SAFETY_RETRY_S since its last try). k failing keys are each tried within about 2k reviews.
+ * - Nothing else can act: the failing keys are offered, least recently tried first.
+ * - A candidate held by decide's own gate (`gated`) is an answer like a proposal: the engine counts it.
  */
-export function chooseWithBackoff<D extends { proposal: unknown | null; candidateKey?: string }>(registry: BackoffRegistry, now: bigint, decideWith: (blocked: ReadonlySet<string>) => D): D {
+export function chooseWithBackoff<D extends { proposal: unknown | null; candidateKey?: string; gated?: { key: string } }>(registry: BackoffRegistry, now: bigint, decideWith: (blocked: ReadonlySet<string>) => D): D {
   const hard = registry.blocked(now)
-  const soft = registry.yielding(now)
-  if (soft.size === 0) return decideWith(hard)
-  const first = decideWith(new Set([...hard, ...soft]))
-  if (first.proposal) {
-    // Paid only to a candidate that is not failing itself: two failing keys never take turns past a healthy one.
-    if (!first.candidateKey || !registry.get(first.candidateKey)) registry.paid(soft)
-    return first
+  const due = registry.entries().filter((e) => e.nextAt <= now)
+  if (due.length === 0) return registry.chose(decideWith(hard))
+  const lru = (a: BackoffEntry, b: BackoffEntry) => (a.lastTry === b.lastTry ? (a.key < b.key ? -1 : 1) : a.lastTry < b.lastTry ? -1 : 1)
+  const dueKeys = due.map((e) => e.key)
+  const keyOf = (d: D) => d.candidateKey ?? d.gated?.key
+  const without = (k: string) => new Set([...hard, ...dueKeys.filter((x) => x !== k)])
+  if (!registry.lastWentToFailing) {
+    const turn = due.filter((e) => e.cls === 'routine' || now - e.lastTry >= SAFETY_RETRY_S).sort(lru)
+    for (const e of turn) {
+      const d = decideWith(without(e.key))
+      if (keyOf(d) === e.key) return registry.chose(d)
+    }
   }
-  return decideWith(hard)
+  const healthy = decideWith(new Set([...hard, ...dueKeys]))
+  if (keyOf(healthy) !== undefined) return registry.chose(healthy)
+  for (const e of [...due].sort(lru)) {
+    const d = decideWith(without(e.key))
+    if (keyOf(d) !== undefined) return registry.chose(d)
+  }
+  return registry.chose(decideWith(hard))
 }
-

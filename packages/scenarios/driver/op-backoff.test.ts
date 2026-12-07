@@ -18,8 +18,8 @@ describe('schedule (OBK-S1, OBK-S2)', () => {
     expect([1, 2, 3, 4, 5, 6, 7, 30].map((n) => waitAfter('routine', n) / MIN)).toEqual([10n, 20n, 40n, 80n, 160n, 320n, 360n, 360n])
     expect(waitAfter('routine', 1, true)).toBe(ROUTINE_MAX_S)
   })
-  test('T-S2 safety: at once twice, then 5, 10, 15, 15 min (a try runs in a review: at most 15 + one 15-min period apart)', () => {
-    expect([1, 2, 3, 4, 5, 6, 40].map((n) => waitAfter('safety', n) / MIN)).toEqual([0n, 0n, 5n, 10n, 15n, 15n, 15n])
+  test('T-S2 (r5) safety: no clock wait; its pace is the 25-min turn of chooseWithBackoff', () => {
+    expect([1, 2, 3, 7, 40].map((n) => waitAfter('safety', n))).toEqual([0n, 0n, 0n, 0n, 0n])
   })
 })
 
@@ -160,11 +160,11 @@ describe('review of the second gate round (spec 016 r3)', () => {
 
   test('a failure seen at a later review waits from when its op was tried', () => {
     const r = new BackoffRegistry()
-    const o = { ...fail(REDUCE, 'drain', 'EHG_SIM_REVERT'), triedAt: T0 }
-    for (let i = 0; i < 3; i++) r.note({ ...o, opId: `late-${i}` }, T0 + 30n * MIN, 'fp')
-    // Third safety failure: 5 min from the try, so already due at the review that saw it.
-    expect(r.get(REDUCE)!.nextAt).toBe(T0 + 5n * MIN)
-    expect(r.blocked(T0 + 30n * MIN).has(REDUCE)).toBe(false)
+    const o = { ...fail(HARVEST, 'harvest', 'EHG_SIM_REVERT'), triedAt: T0 }
+    r.note({ ...o, opId: 'late-0' }, T0 + 30n * MIN, 'fp')
+    // First routine failure: 10 min from the try, so already due at the review (30 min later) that saw it.
+    expect(r.get(HARVEST)!.nextAt).toBe(T0 + 10n * MIN)
+    expect(r.blocked(T0 + 30n * MIN).has(HARVEST)).toBe(false)
   })
 
   test('a page is stored as sent only once handed over; one decided and not sent is sent again after a restart', () => {
@@ -183,7 +183,8 @@ describe('review of the second gate round (spec 016 r3)', () => {
 describe('gate round 3 (spec 016 r4)', () => {
   /** A choice over a fixed order [exit, harvest]: the first key not excluded, as decide does. */
   const ORDER = [REDUCE, HARVEST]
-  const choose = (r: BackoffRegistry, t: bigint) => chooseWithBackoff(r, t, (bl) => { const k = ORDER.find((x) => !bl.has(x)) ?? null; return { proposal: k, ...(k ? { candidateKey: k } : {}) } })
+  const pick = (order: string[], bl: ReadonlySet<string>) => { const k = order.find((x) => !bl.has(x)); return k ? { proposal: k, candidateKey: k } : { proposal: null } }
+  const choose = (r: BackoffRegistry, t: bigint) => chooseWithBackoff(r, t, (bl) => pick(ORDER, bl))
 
   for (const period of [900n, 300n]) {
     test(`P0: a failing exit never takes two reviews in a row from a healthy candidate, and is tried at least every other review (every ${period / 60n} min)`, () => {
@@ -197,9 +198,9 @@ describe('gate round 3 (spec 016 r4)', () => {
         r.note(key === REDUCE ? { ...fail(REDUCE, 'drain', 'EHG_SIM_REVERT') } : ok(HARVEST, 'harvest'), t, 'fp')
       }
       for (let i = 1; i < taken.length; i++) expect(taken[i] === REDUCE && taken[i - 1] === REDUCE).toBe(false)
-      // Tried again within its time cap plus one yield.
+      // Tried again within its 25-min turn plus one review.
       const tries = taken.flatMap((k, i) => (k === REDUCE ? [BigInt(i) * period] : []))
-      for (let i = 1; i < tries.length; i++) expect(tries[i]! - tries[i - 1]! <= SAFETY_MAX_S + 2n * period).toBe(true)
+      for (let i = 1; i < tries.length; i++) expect(tries[i]! - tries[i - 1]! <= SAFETY_MAX_S + period).toBe(true)
       expect(taken.filter((k) => k === HARVEST).length).toBeGreaterThan(10)
     })
   }
@@ -212,16 +213,43 @@ describe('gate round 3 (spec 016 r4)', () => {
     const taken: string[] = []
     for (let i = 0n; i < 30n; i++) {
       const t = T0 + i * 900n
-      const key = chooseWithBackoff(r, t, (bl) => { const k = [A, B, C].find((x) => !bl.has(x)) ?? null; return { proposal: k, ...(k ? { candidateKey: k } : {}) } }).proposal!
+      const key = chooseWithBackoff(r, t, (bl) => pick([A, B, C], bl)).proposal!
       taken.push(key)
       r.note(key === C ? ok(C, 'chain-exit') : fail(key, 'chain-exit', 'EHG_SIM_REVERT'), t, 'fp')
     }
     expect(taken.filter((k) => k === C).length).toBeGreaterThan(5)
     for (const k of [A, B]) {
       const at = taken.flatMap((x, i) => (x === k ? [i] : []))
-      // Its wait (at most one 15-min period here) plus the other failing key's turn and the healthy one's: 4 reviews.
+      // Failing turns alternate with the healthy one, least recently tried first: each failing one every 4 reviews.
       for (let i = 1; i < at.length; i++) expect(at[i]! - at[i - 1]!).toBeLessThanOrEqual(4)
     }
+  })
+
+  test('round 4: with only failing safety keys, they are tried least recently tried first, none starved', () => {
+    const keys = ['chain-exit|reduce|p#1', 'chain-exit|reduce|p#2', 'chain-exit|reduce|p#3', 'chain-exit|reduce|p#4']
+    for (const period of [900n, 300n]) {
+      const r = new BackoffRegistry()
+      const at = new Map<string, number[]>()
+      for (let i = 0; i < 60; i++) {
+        const t = T0 + BigInt(i) * period
+        const k = chooseWithBackoff(r, t, (bl) => pick(keys, bl)).proposal!
+        at.set(k, [...(at.get(k) ?? []), i])
+        r.note(fail(k, 'chain-exit', 'EHG_SIM_REVERT'), t, 'fp')
+      }
+      for (const k of keys) {
+        const xs = at.get(k)!
+        for (let i = 1; i < xs.length; i++) expect(xs[i]! - xs[i - 1]!).toBeLessThanOrEqual(keys.length)
+      }
+    }
+  })
+
+  test('round 4: a candidate held by the gate is an answer: it is returned (and counted by the engine), not passed over', () => {
+    const r = new BackoffRegistry()
+    r.note(fail(REDUCE, 'drain', 'EHG_SIM_REVERT'), T0, 'fp')
+    // Review 2: REDUCE stands aside; the next candidate is held by the gate: that decision is what comes back.
+    r.chose({ candidateKey: REDUCE })
+    const d = chooseWithBackoff(r, T0 + 900n, (bl) => (bl.has(REDUCE) ? { proposal: null, gated: { key: HARVEST } } : { proposal: REDUCE, candidateKey: REDUCE }))
+    expect(d).toEqual({ proposal: null, gated: { key: HARVEST } })
   })
 
   test('P1: a dormant episode (one failure, never tried again) never pages by age; it closes as quiet', () => {

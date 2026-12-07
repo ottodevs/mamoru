@@ -9,7 +9,7 @@ import { conservadorLiveV6, DEFAULT_ENGINE_SETTINGS, grantKey, liveWmonUsdcMonad
 import { address, baseRegistry, entry, monadRegistry, type Registry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { classOf, decide, keyPool, type Observation, type PoolObs, type PositionObs } from '@mamoru/decide'
-import { BackoffRegistry, chooseWithBackoff, PAGE_AFTER, PAGE_AGE_S, ROUTINE_MAX_S, SAFETY_MAX_S } from './op-backoff.ts'
+import { BackoffRegistry, chooseWithBackoff, PAGE_AFTER, PAGE_AGE_S, ROUTINE_MAX_S, SAFETY_MAX_S, SAFETY_RETRY_S } from './op-backoff.ts'
 
 const USDC = 1_000_000n
 const T0 = 1_800_000_000n
@@ -111,14 +111,15 @@ describe('T-SIM: decide and the backoff registry over 7 days of reviews', () => 
             const obs = { ...f.obs, block: { ...f.obs.block, timestamp: t } }
             reg.rearm(t, () => 'fp', new Set(obs.positions.map((p) => p.tokenId.toString())))
             const blocked = reg.blocked(t)
-            const soft = reg.yielding(t)
+            const failingBefore = new Set(reg.entries().map((e) => e.key))
             const d = chooseWithBackoff(reg, t, (bl) => decide(obs, f.policy, { blocked: bl }))
-            // I3 (r4): the first key of the order neither waiting nor yielding; only when there is none, the first not waiting.
-            const firstFree = keys.find((k) => !blocked.has(k) && !soft.has(k))
-            expect(d.candidateKey).toBe(firstFree ?? keys.find((k) => !blocked.has(k)))
-            // Fairness (round 3, P0): a key that failed its last try never takes two reviews in a row while a candidate
-            // that is not failing could act.
-            if (d.candidateKey && d.candidateKey === prevFailingKey) expect(firstFree).toBeUndefined()
+            // Never a key waiting on its clock.
+            if (d.candidateKey) expect(blocked.has(d.candidateKey)).toBe(false)
+            // Healthy work, when chosen, is the first in the order (I3 for work that is not failing).
+            const firstHealthy = keys.find((k) => !blocked.has(k) && !failingBefore.has(k))
+            if (d.candidateKey && !failingBefore.has(d.candidateKey)) expect(d.candidateKey as string | undefined).toBe(firstHealthy)
+            // Fairness (round 3, P0): failing keys never take two reviews in a row while healthy work could act.
+            if (d.candidateKey && failingBefore.has(d.candidateKey) && prevFailingKey !== null) expect(firstHealthy).toBeUndefined()
             // I2: an open release tries a release step, or holds because every one waits.
             if (f.release) {
               if (d.proposal) expect(d.origin).toBe('release')
@@ -139,7 +140,8 @@ describe('T-SIM: decide and the backoff registry over 7 days of reviews', () => 
             // simulated again within its cap plus one review period (15 + 15 min), whatever the bursts in between.
             // I1 (r4): the top safety candidate is tried again within its time wait plus k + 2 reviews, k the other candidates
             // that can be failing at once (each takes at most one turn, then one healthy review, then the grid).
-            if (key === keys[0] && classOf(d.origin!) === 'safety' && lastTry.has(key)) expect(t - lastTry.get(key)! <= SAFETY_MAX_S + BigInt(keys.length + 1) * period + 40n).toBe(true)
+            // I1 (r5): the top safety candidate, failing, is tried again within its turn plus two reviews per failing key.
+            if (key === keys[0] && classOf(d.origin!) === 'safety' && failingBefore.has(key) && lastTry.has(key)) expect(t - lastTry.get(key)! <= SAFETY_RETRY_S + BigInt(2 * keys.length + 1) * period + 40n).toBe(true)
             lastTry.set(key, t)
             const beh = behaviour.get(key)!
             let success: boolean
@@ -157,7 +159,7 @@ describe('T-SIM: decide and the backoff registry over 7 days of reviews', () => 
             const tokenId = 'tokenId' in p && typeof p.tokenId === 'bigint' ? p.tokenId.toString() : null
             const o = { opId: `op-${++opId}`, key, origin: d.origin!, pool: keyPool(p), tokenId, grant: p.grant }
             reg.note(success ? { ...o, success: true } : { ...o, success: false, code, detail: code }, t, 'fp')
-            prevFailingKey = reg.get(key)?.owesYield ? key : null
+            prevFailingKey = failingBefore.has(key) ? key : null
             reg.sweep(t)
             for (const ev of reg.takeEvents()) {
               if (ev.type === 'page') {
