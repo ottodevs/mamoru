@@ -1316,7 +1316,10 @@ export class Engine {
     try {
       const now = obs.block.timestamp
       for (const o of this.journal.ops) {
-        if (!o.backoffKey || !o.backoffOrigin || (o.state !== 'discarded' && o.state !== 'failed' && o.state !== 'confirmed')) continue
+        if (!o.backoffKey || !o.backoffOrigin || (o.state !== 'discarded' && o.state !== 'failed' && o.state !== 'confirmed') || this.backoffReg.seen(o.opId)) continue
+        // otto/mamoru#564: a mint freed for a re-quote is not a failure of its candidate: the re-quote is the next try.
+        // `requotePending` is set (true, then false once the pin settles) only on such an op.
+        if (o.requotePending !== undefined && o.stateCode === 'RECON_UNINCLUDABLE') continue
         const p = o.intent
         const pool = keyPool(p)
         const tokenId = 'tokenId' in p && typeof p.tokenId === 'bigint' ? p.tokenId.toString() : null

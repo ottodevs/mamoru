@@ -264,8 +264,8 @@ persists the registry.
 
   | Class | Codes | Effect |
   |---|---|---|
-  | transport | `OBS_RPC_UNAVAILABLE`, `OBS_BLOCK_INCONSISTENT`, `EHG_OBSERVATION_STALE`, `RECON_NONCE_CONSUMED_BY_OTHER`, `OP_NONCE_MOVED` | Neither success nor failure: nothing changes; the key is due at the next review if it was due |
-  | wait | `GAS_PRICE_OVER_CAP`, `SESSION_*`, `INVENTORY_FULL`, `EHG_PRICE_DIVERGENCE`, `EHG_SWAP_IMPACT_OVER_LIMIT`, `EHG_TWAP_UNAVAILABLE`, `EHG_SIM_UNAVAILABLE`, `OP_DECISION_STALE`, `POLICY_PAUSED` | Counted for the schedule; pages only by age (OBK-E2) |
+  | transport | `OBS_RPC_UNAVAILABLE`, `OBS_BLOCK_INCONSISTENT`, `EHG_OBSERVATION_STALE`, `EHG_OBSERVATION_REORGED`, `RECON_NONCE_CONSUMED_BY_OTHER`, `BRIDGE_JOURNAL_UNAVAILABLE`; a mint freed for a re-quote (#564) is not counted either | Neither success nor failure: nothing changes; the key is due at the next review if it was due |
+  | wait | `OP_NONCE_MOVED`, `GAS_PRICE_OVER_CAP`, `SESSION_*`, `INVENTORY_FULL`, `EHG_PRICE_DIVERGENCE`, `EHG_SWAP_IMPACT_OVER_LIMIT`, `EHG_TWAP_UNAVAILABLE`, `EHG_SIM_UNAVAILABLE`, `OP_DECISION_STALE`, `POLICY_PAUSED` | Counted for the schedule; pages only by age (OBK-E2) |
   | divergence | `EHG_COLLECT_DIVERGENCE` | Counted; pages at once; routine wait jumps to the cap |
   | verdict | every other code, unknown codes included: `EHG_SIM_REVERT`, `EHG_SIM_DELTA_MISMATCH`, `AA_GAS_MARGIN_EXCEEDED`, `POLICY_DENIED_*`, `POLICY_NOT_ADMITTED`, `POLICY_PRICE_BAND`, `RECON_UNINCLUDABLE`, `EXEC_INNER_REVERT`, `CHAIN_REVERTED_EXECUTION`, … | Counted; pages at the class threshold |
 

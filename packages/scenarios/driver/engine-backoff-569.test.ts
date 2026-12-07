@@ -48,4 +48,14 @@ describe('engine backoff bookkeeping (spec 016 PR A)', () => {
     note(obs(1_000n))
     expect(engine.backoffEntries()).toEqual([])
   })
+
+  test('#564: a mint freed for a re-quote is not counted (the re-quote is its next try)', () => {
+    const { engine, note, op } = setup()
+    op(true, 'discarded')
+    const j = (engine as unknown as { journal: import('./journal.ts').MemoryJournal }).journal
+    const o = j.ops.at(-1)!
+    Object.assign(o, { state: 'failed', stateCode: 'RECON_UNINCLUDABLE', requotePending: true })
+    note(obs(1_000n))
+    expect(engine.backoffEntries()).toEqual([])
+  })
 })

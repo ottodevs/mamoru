@@ -476,9 +476,9 @@ export function decide(obs: Observation, given: PolicyVersion, backoff?: Backoff
 
   function holdReason(): ReasonCode {
     if (unsafeDeposit) return 'OBS_DEPOSIT_UNSAFE'
+    if (depegged) return 'RISK_DEPEG_PAIRED'
     // otto/mamoru#569 (OBK-G3): a candidate was there and waits out its backoff: that is why nothing acts.
     if (skipped.length > 0) return 'REVIEW_BACKOFF'
-    if (depegged) return 'RISK_DEPEG_PAIRED'
     if (managedOutOfRange > 0) return rangeHold ?? 'OBS_POSITION_OUT_OF_RANGE'
     // Spec 004: the app and /ops show that money waits because of a fall, not that nothing is to do.
     if (frozen.size > 0) return 'DECIDE_ENTRY_PAUSED_FALL'

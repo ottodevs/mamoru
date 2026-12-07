@@ -582,7 +582,8 @@ export function heldHistorySeedOf(o: AccountState['heldHistory']): EngineConfig[
 /** Live wait rule: the stored out-of-range clock as the engine's seed; undefined when there is none or it does not parse. */
 /** otto/mamoru#569 (spec 016 OBK-P1): the registry as stored: bigints as decimal strings. */
 export function storedBackoffOf(entries: readonly BackoffEntry[]): StoredBackoff[] {
-  return entries.map((e) => ({ ...e, since: e.since.toString(), lastTry: e.lastTry.toString(), nextAt: e.nextAt.toString() }))
+  // The detail is free text from a simulation or a provider: stored redacted to one line, as /metrics serves it.
+  return entries.map((e) => ({ ...e, detail: redactedLine(e.detail), since: e.since.toString(), lastTry: e.lastTry.toString(), nextAt: e.nextAt.toString() }))
 }
 
 const ORIGINS: ReadonlySet<string> = new Set<Origin>(['depeg-exit', 'release', 'chain-exit', 'rerange', 'merge', 'drain', 'harvest', 'harvest-sale', 'sweep', 'idle-sale', 'entry'])

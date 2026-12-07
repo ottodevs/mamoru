@@ -22,8 +22,9 @@ export const QUIET_S = 86_400n
 /** OBK-O2: what an op's terminal code says about the op. */
 export type OutcomeClass = 'transport' | 'wait' | 'divergence' | 'verdict'
 
-const TRANSPORT: ReadonlySet<string> = new Set(['OBS_RPC_UNAVAILABLE', 'OBS_BLOCK_INCONSISTENT', 'EHG_OBSERVATION_STALE', 'RECON_NONCE_CONSUMED_BY_OTHER', 'OP_NONCE_MOVED'])
-const WAIT: ReadonlySet<string> = new Set(['GAS_PRICE_OVER_CAP', 'INVENTORY_FULL', 'EHG_PRICE_DIVERGENCE', 'EHG_SWAP_IMPACT_OVER_LIMIT', 'EHG_TWAP_UNAVAILABLE', 'EHG_SIM_UNAVAILABLE', 'OP_DECISION_STALE', 'POLICY_PAUSED'])
+const TRANSPORT: ReadonlySet<string> = new Set(['OBS_RPC_UNAVAILABLE', 'OBS_BLOCK_INCONSISTENT', 'EHG_OBSERVATION_STALE', 'EHG_OBSERVATION_REORGED', 'RECON_NONCE_CONSUMED_BY_OTHER', 'BRIDGE_JOURNAL_UNAVAILABLE'])
+// OP_NONCE_MOVED: another op holds the nonce (a re-quote pin, #564): it ends by itself, so it waits rather than retry every review.
+const WAIT: ReadonlySet<string> = new Set(['OP_NONCE_MOVED', 'GAS_PRICE_OVER_CAP', 'INVENTORY_FULL', 'EHG_PRICE_DIVERGENCE', 'EHG_SWAP_IMPACT_OVER_LIMIT', 'EHG_TWAP_UNAVAILABLE', 'EHG_SIM_UNAVAILABLE', 'OP_DECISION_STALE', 'POLICY_PAUSED'])
 
 /** OBK-O2. Any code not named, an unknown one included, is a verdict on the op: it fails loud. */
 export function outcomeClassOf(code: string): OutcomeClass {
@@ -178,6 +179,11 @@ export class BackoffRegistry {
    * nothing; any other code is a counted failure that sets the next try (OBK-S1/S2) and may page (OBK-E2).
    * Returns whether anything changed.
    */
+  /** Whether this op was already told (the caller skips building its outcome). */
+  seen(opId: string): boolean {
+    return this.noted.has(opId)
+  }
+
   note(o: Outcome, now: bigint, fingerprint: string): boolean {
     if (this.noted.has(o.opId)) return false
     this.noted.add(o.opId)
