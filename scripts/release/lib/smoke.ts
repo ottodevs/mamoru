@@ -25,8 +25,19 @@ export async function smokeTest(baseUrl: string, opts: { expectBetaBadge?: boole
     const type = asset.headers.get('content-type') ?? ''
     checks.push({ name: 'referenced asset resolves as JavaScript (hash matches deployed assets)', ok: asset.status === 200 && /javascript/i.test(type), detail: `${assetPath} -> ${asset.status} ${type}` })
     if (opts.expectBetaBadge) {
+      // The badge sits in the root route, which the bundler may split out of the entry chunk (it did once /kitchen
+      // became a beta-only route, otto/mamoru#544): look in the entry and in the chunks it imports, one level deep.
       const js = await asset.text()
-      checks.push({ name: 'bundle contains the BETA badge', ok: js.includes('BETA'), detail: js.includes('BETA') ? 'present' : 'missing' })
+      let where = js.includes('BETA') ? assetPath : ''
+      if (!where) {
+        const chunks = [...new Set([...js.matchAll(/(?:\/|\.\/)?(?:assets\/)?([\w.-]+\.js)/g)].map((m) => `/assets/${m[1]}`))]
+          .filter((p) => p !== assetPath).slice(0, 60)
+        for (const p of chunks) {
+          const c = await get(`${base}${p}`)
+          if (c.status === 200 && /javascript/i.test(c.headers.get('content-type') ?? '') && (await c.text()).includes('BETA')) { where = p; break }
+        }
+      }
+      checks.push({ name: 'bundle contains the BETA badge', ok: !!where, detail: where ? `present in ${where}` : 'missing' })
     }
   }
 

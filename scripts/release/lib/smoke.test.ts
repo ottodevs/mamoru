@@ -18,6 +18,22 @@ describe('smokeTest', () => {
     const r = await smokeTest('https://x', { get: site(res(html, 'text/html'), res('{}', 'application/json')) })
     expect(r.ok).toBe(false)
   })
+  it('finds the BETA badge in a chunk the entry imports', async () => {
+    const get = async (url: string) =>
+      url.endsWith('/assets/index-abc.js') ? res('import("./root-xyz.js")', 'text/javascript')
+      : url.endsWith('/assets/root-xyz.js') ? res('"BETA · real funds"', 'text/javascript')
+      : url.endsWith('/api/config') ? res('{}', 'application/json') : res(html, 'text/html')
+    const r = await smokeTest('https://x', { expectBetaBadge: true, get })
+    expect(r.ok).toBe(true)
+  })
+  it('fails when no chunk carries the BETA badge', async () => {
+    const get = async (url: string) =>
+      url.endsWith('/assets/index-abc.js') ? res('import("./root-xyz.js")', 'text/javascript')
+      : url.endsWith('.js') ? res('console.log(1)', 'text/javascript')
+      : url.endsWith('/api/config') ? res('{}', 'application/json') : res(html, 'text/html')
+    const r = await smokeTest('https://x', { expectBetaBadge: true, get })
+    expect(r.ok).toBe(false)
+  })
   it('fails when the config route is the HTML fallback', async () => {
     const r = await smokeTest('https://x', { get: site(res('console.log(1)', 'text/javascript'), res(html, 'text/html')) })
     expect(r.ok).toBe(false)
