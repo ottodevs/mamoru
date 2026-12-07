@@ -138,7 +138,8 @@ export function exampleAccount(now: number = Date.now()) {
     collectedUsd: collected.toString(),
     earnedSoFarUsd: (collected + accrued - feeOwed).toString(),
     gasPaidWei: null,
-    valueVsHoldUsd: null,
+    // The value against holding the first entry mix, from the replay's own hold series.
+    valueVsHoldUsd: (BigInt(Math.round(replay.hourly.at(-1)!.value * 100)) * 10_000n - BigInt(Math.round(replay.hourly.at(-1)!.hodl * 100)) * 10_000n).toString(),
     feeAccruedUsd: feeOwed.toString(),
     earnedDaily: days.map((d) => ({ day: d.day, earnedUsd: (collectedUntil(d.t) - fee(collectedUntil(d.t))).toString() })),
     lastBalance: { totalUsd: total.toString(), readAt },
@@ -146,13 +147,13 @@ export function exampleAccount(now: number = Date.now()) {
     earnedStatus: 'complete',
   }
 
-  // The pools' own fee rates over the month and its last day, gross, as the public APY read gives them.
+  // The pools' own fee rates over the month and its last day, gross (before Mamoru's fee), as the public APY read gives them.
   const apy: ApyView = {
     pool: replay.source.policyId,
-    currentPct: apr24,
+    currentPct: aprOf(last24, workedOf(replay.worked.day)),
     currentWindow: '24h',
     currentSource: 'Example account: the fees its pools paid in the replay',
-    monthlyPct: apr30,
+    monthlyPct: aprOf(Number(collected) / 1e6, workedOf(replay.worked.month)),
     monthlySource: 'Example account: the fees its pools paid in the replay',
     asOf: readAt,
     byPool: Object.entries(WEIGHTS).map(([pool, weight]) => ({

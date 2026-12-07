@@ -132,10 +132,10 @@ describe('the example, only when asked for, always under its notice', () => {
 
 // otto/mamoru#520 (Ot, 7 Dec): the example is the account's real screens on the Lab replay, read-only.
 const NOW = Date.UTC(2026, 11, 7, 12, 0)
-async function example(tab: Tab) {
+async function example(tab: Tab, inert = false) {
   const qc = client(on)
   const head = (t: Tab) => <TabHead tab={t} title={t === 'portfolio' ? greeting(9) : undefined} end={<button type="button" className="tr-btn dark" data-testid="visitor-open" data-example-allow="">Open account</button>} />
-  const router = createRouter({ routeTree: createRootRoute({ component: () => <VisitorExample tab={tab} head={head} onExit={() => {}} onSignIn={() => {}} now={NOW} /> }), history: createMemoryHistory({ initialEntries: ['/'] }) })
+  const router = createRouter({ routeTree: createRootRoute({ component: () => <VisitorExample tab={tab} head={head} onExit={() => {}} onSignIn={() => {}} now={NOW} inert={inert} /> }), history: createMemoryHistory({ initialEntries: ['/'] }) })
   await router.load()
   return render(
     <ApiContext.Provider value={fixtureClient}>
@@ -173,6 +173,10 @@ describe('the example account: the real screens, read-only', () => {
     expect(count(html, 'data-testid="position"')).toBe(5)
     expect(text).toContain('USDC / cbBTC pool')
     expect(text).toContain('10,754.12')
+  })
+  test('a card open over the example: the example is inert', async () => {
+    expect((await example('portfolio', true)).html).toMatch(/data-testid="example-account" inert=""/)
+    expect((await example('portfolio')).html).not.toMatch(/data-testid="example-account" inert/)
   })
   test('History: the replay\'s operations, newest first', async () => {
     const { text } = await example('history')
