@@ -26,7 +26,7 @@ const flows: VaultFlowWire[] = args
   })
 const meta = vaultMeta(chainId, vault)
 if (!meta) throw new Error(`${vault} is not a vault of chain ${chainId}`)
-const chains = providerUrls(process.env.BASE_RPC_URLS).map((u) => jsonRpcReader(u, fetch))
+const chains = providerUrls(process.env.BASE_RPC_URLS).map((u) => jsonRpcReader(u, fetch, chainId))
 if (!chains.length) throw new Error('BASE_RPC_URLS has no https URL')
 const sample = { t: Number(one('t')), shares: BigInt(one('shares')), value: BigInt(one('value')) }
 

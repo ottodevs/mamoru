@@ -9,7 +9,7 @@
 //   shrinks to 0 once the operator has re-read that day's receipts), and the first sample of a vault.
 import type { Db } from './env.ts'
 import type { SnapshotWire } from './yield-ledger.ts'
-import type { VaultSampleBlocks } from './vault-price.ts'
+import { loadRefs, VaultSampleBlocks, type Refs } from './vault-price.ts'
 
 export type IncomeEventWire = { id: string; t: number; source: 'harvest' | 're-range'; usdc?: string }
 export type VaultFlowWire = { vault: string; kind: 'deposit' | 'withdraw'; assets: string; shares: string; logIndex: number; id: string; t: number; block?: number }
@@ -151,6 +151,8 @@ export async function writeIncome(
           .all<SampleRow>()
       ).results
       const held = new Map((safe.vaults ?? []).map((v) => [v.name, v]))
+      // otto/mamoru#577: the account's price references, one read (null without a resolver or before the migration).
+      const refs = blocks ? await loadRefs(db, chainId, account.accountKey) : null
       // Every flow of the account is on the wire (stored ops are kept whole); `explained` null: a receipt is unread.
       const allFlows = r?.vault ? (r.vault.explained === null ? null : r.vault.flows) : []
       const flowVaults = (allFlows ?? []).map((f) => f.vault)
@@ -170,9 +172,11 @@ export async function writeIncome(
         )
         samples++
         if (prev) {
-          const prevAt: SampleAt = { t: prev.t_s, block: prev.block }
+          // A block-less previous sample takes its verified block; one whose reading is on record as disagreeing is never used.
+          const prevAt: SampleAt = { t: prev.t_s, block: prev.block ?? VaultSampleBlocks.verified(refs, vault, prev.t_s) }
+          const rejected = prev.block === null && VaultSampleBlocks.rejected(refs, vault, prev.t_s)
           const ePrev = allFlows === null ? (prev.explained_shares === null ? null : BigInt(prev.explained_shares)) : explainedAt(flows, prevAt)
-          const usd = vaultYield({ ...prevAt, shares: BigInt(prev.shares), value: BigInt(prev.value_usdc), explained: ePrev }, { ...here, shares, value, explained: e }, flows)
+          const usd = rejected ? null : vaultYield({ ...prevAt, shares: BigInt(prev.shares), value: BigInt(prev.value_usdc), explained: ePrev }, { ...here, shares, value, explained: e }, flows)
           stmts.push(db.prepare(UPSERT_EVENT).bind(`vault:${chainId}:${account.accountKey}:${vault}:${t}`, chainId, account.accountKey, account.env, 'vault-yield', t, prev.t_s, usd === null ? null : Number(usd), at))
         } else {
           const usd = firstVaultIncome(shares, value, e, flows, here)
@@ -180,7 +184,7 @@ export async function writeIncome(
         }
       }
       // Rows left not counted while a receipt was unread are measured again once every flow is known.
-      if (allFlows !== null && allFlows.length) stmts.push(...(await repairVaultRows(db, chainId, account.accountKey, allFlows, at, blocks && { blocks, safe: address })))
+      if (allFlows !== null && allFlows.length) stmts.push(...(await repairVaultRows(db, chainId, account.accountKey, allFlows, at, blocks && { blocks, refs, safe: address })))
       // While a receipt is unread, a vault this pull cannot see (left before any sample) may have earned: one not-counted
       // row says so until the flows are known, then it is closed at 0 (the vaults themselves are counted above).
       const pending = `vault-pending:${chainId}:${account.accountKey}`
@@ -213,7 +217,7 @@ export const REPAIR_PER_PULL = 100
  * otto/mamoru#577: a row still not measurable whose samples lack a block gets their blocks from `chain` (proven on
  * chain, price cross-checked; null when not verified) and is measured again with them.
  */
-async function repairVaultRows(db: Db, chainId: number, accountKey: string, flows: readonly VaultFlowWire[], at: string, chain?: { blocks: VaultSampleBlocks; safe: string }) {
+async function repairVaultRows(db: Db, chainId: number, accountKey: string, flows: readonly VaultFlowWire[], at: string, chain?: { blocks: VaultSampleBlocks; refs: Refs | null; safe: string }) {
   const nulls = (
     await db
       .prepare("SELECT event_id, source, t_s, from_s FROM yield_ledger_income WHERE chain_id = ? AND account_key = ? AND usd IS NULL AND (event_id LIKE 'vault:%' OR event_id LIKE 'vault-backfill:%') ORDER BY RANDOM() LIMIT ?")
@@ -235,10 +239,17 @@ async function repairVaultRows(db: Db, chainId: number, accountKey: string, flow
       const prevAt: SampleAt = { t: row.from_s!, block: prevBlock }
       return vaultYield({ ...prevAt, shares: BigInt(prevS.shares), value: BigInt(prevS.value_usdc), explained: explainedAt(vf, prevAt) }, { ...nowAt, shares: BigInt(nowS.shares), value: BigInt(nowS.value_usdc), explained: explainedAt(vf, nowAt) }, vf)
     }
-    let usd = measure(prevS?.block ?? null, nowS.block)
+    const refs = chain?.refs ?? null
+    // A block-less sample whose reading is on record as disagreeing is never used, by time or by block.
+    const rejectedAt = [nowS.block === null && VaultSampleBlocks.rejected(refs, vault, row.t_s) ? row.t_s : null, prevS && prevS.block === null && VaultSampleBlocks.rejected(refs, vault, row.from_s!) ? row.from_s! : null].filter((x): x is number => x !== null)
+    if (rejectedAt.length) {
+      for (const t of rejectedAt) await chain?.blocks.remind(db, refs, { chainId, accountKey, vault, t })
+      continue
+    }
+    let usd = measure(prevS ? (prevS.block ?? VaultSampleBlocks.verified(refs, vault, row.from_s!)) : null, nowS.block ?? VaultSampleBlocks.verified(refs, vault, row.t_s))
     if (usd === null && chain && (nowS.block === null || (prevS && prevS.block === null))) {
       const blockOf = async (t: number, s: { block: number | null; shares: string; value_usdc: number }) =>
-        s.block ?? (await chain.blocks.blockFor(db, { chainId, accountKey, vault, t }, chain.safe, { shares: BigInt(s.shares), value: BigInt(s.value_usdc) }, vf, at))
+        s.block ?? (await chain.blocks.blockFor(db, refs, { chainId, accountKey, vault, t }, chain.safe, { shares: BigInt(s.shares), value: BigInt(s.value_usdc) }, vf, at))
       const nowBlock = await blockOf(row.t_s, nowS)
       const prevBlock = prevS ? await blockOf(row.from_s!, prevS) : null
       // Only a sample proven on chain gets a block: one left without keeps the row not counted.

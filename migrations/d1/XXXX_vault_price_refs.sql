@@ -4,11 +4,13 @@
 -- Deposit/Withdraw events, Morpho's index for a Morpho vault, the sample's stored value). One row per sample, written
 -- once by the Worker's repair pass (vault-price.ts), never by hand.
 -- status 'verified': every source agreed within its tolerance; the repair pass measures the sample's interval at `block`.
--- status 'unverified': a source disagreed, or no block holds the sample's shares; an alert went out and the interval
--- stays not counted until someone checks it (fail-closed). Nothing is interpolated.
--- status 'insufficient': the chain answered but no independent source could vouch for the price; asked again after 6 h
--- (the only status a later attempt replaces).
--- sources_json: [{source, assets, shares, at, diff, tol, ok, independent}], diff and tol in parts per 1e12 of the first provider's price.
+-- status 'unverified': a source disagreed, the providers disagree on the block, or no single block holds the sample's
+-- shares; an alert goes out (alerted_at once delivered) and every interval of that sample stays not counted
+-- (fail-closed). Checked again after 24 h; within that day no other run's verified reading replaces it. Nothing is
+-- interpolated.
+-- status 'insufficient': no independent source could vouch, or the providers did not answer; asked again after 6 h.
+-- sources_json: {readings: [{source, assets, shares, at, diff, tol, ok, independent}], missing: [source]}, diff and tol
+-- in parts per 1e12 of the first provider's price.
 CREATE TABLE IF NOT EXISTS yield_ledger_vault_price_refs (
   chain_id INTEGER NOT NULL,
   account_key TEXT NOT NULL,
@@ -22,5 +24,6 @@ CREATE TABLE IF NOT EXISTS yield_ledger_vault_price_refs (
   sources_json TEXT NOT NULL,
   reason TEXT,
   resolved_at TEXT NOT NULL,
+  alerted_at TEXT,
   PRIMARY KEY (chain_id, account_key, vault, t_s)
 );
