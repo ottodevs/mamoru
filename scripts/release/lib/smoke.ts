@@ -30,7 +30,7 @@ export async function smokeTest(baseUrl: string, opts: { expectBetaBadge?: boole
       const js = await asset.text()
       let where = js.includes('BETA') ? assetPath : ''
       if (!where) {
-        const chunks = [...new Set([...js.matchAll(/(?:\/|\.\/)?(?:assets\/)?([\w.-]+\.js)/g)].map((m) => `/assets/${m[1]}`))]
+        const chunks = [...new Set([...js.matchAll(/["'`](?:\.\/|\/?assets\/)([\w.-]+\.js)["'`]/g)].map((m) => `/assets/${m[1]}`))]
           .filter((p) => p !== assetPath).slice(0, 60)
         for (const p of chunks) {
           const c = await get(`${base}${p}`)

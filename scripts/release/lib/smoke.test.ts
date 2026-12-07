@@ -34,6 +34,18 @@ describe('smokeTest', () => {
     const r = await smokeTest('https://x', { expectBetaBadge: true, get })
     expect(r.ok).toBe(false)
   })
+  it('only follows quoted chunk paths, not code like res.json() or e.jsx()', async () => {
+    const seen: string[] = []
+    const get = async (url: string) => {
+      seen.push(url)
+      return url.endsWith('/assets/index-abc.js') ? res('r.json();e.jsx(a);"manifest.json";import("./root-xyz.js")', 'text/javascript')
+        : url.endsWith('/assets/root-xyz.js') ? res('"BETA"', 'text/javascript')
+        : url.endsWith('/api/config') ? res('{}', 'application/json') : res(html, 'text/html')
+    }
+    const r = await smokeTest('https://x', { expectBetaBadge: true, get })
+    expect(r.ok).toBe(true)
+    expect(seen.filter((u) => u.includes('/assets/') && !u.endsWith('index-abc.js'))).toEqual(['https://x/assets/root-xyz.js'])
+  })
   it('fails when the config route is the HTML fallback', async () => {
     const r = await smokeTest('https://x', { get: site(res('console.log(1)', 'text/javascript'), res(html, 'text/html')) })
     expect(r.ok).toBe(false)
