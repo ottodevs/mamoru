@@ -39,7 +39,7 @@ describe('buildReturnHome (otto/mamoru#428, spec 014 step 1)', () => {
   test('deterministic: same input, same hash; any field changes it', () => {
     const a = buildReturnHome(input(), monadRegistry)
     expect(buildReturnHome(input(), monadRegistry).safeTxHash).toBe(a.safeTxHash)
-    for (const o of [{ safeNonce: '4' }, { home: SAFE.replace('1D', '2D') }, { amountUsdc: '28850001' }, { removeIds: ids.slice(1) }]) {
+    for (const o of [{ safeNonce: '4' }, { home: SAFE.replace(/51$/, '52') }, { amountUsdc: '28850001' }, { removeIds: ids.slice(1) }]) {
       expect(buildReturnHome(input(o as Partial<ReturnHomeInput>), monadRegistry).safeTxHash).not.toBe(a.safeTxHash)
     }
     expect(a.safeTx).toMatchObject({ value: '0', safeTxGas: '0', baseGas: '0', gasPrice: '0', nonce: '3', operation: 1 })
