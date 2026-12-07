@@ -11,7 +11,7 @@ type OpsFlagDef = {
   /** Required, no default: honors an account/environment scope in the `accounts` column (true) or is global only (false). */
   scopable: boolean
   /** App flags carried on the session: the SessionView field set when the flag is on for the account. */
-  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner'
+  sessionField?: 'depositFirst' | 'userReport' | 'kitchenSink' | 'stoppedInBand' | 'settingsMenu' | 'withdrawTiers' | 'vsBenchmarks' | 'accountSecurity' | 'recoveryKitCopy' | 'recoveryAlertBanner' | 'guardianRecovery'
 }
 
 export const OPS_FLAGS = {
@@ -253,6 +253,7 @@ export const OPS_FLAGS = {
    */
   guardian_recovery: {
     scopable: true,
+    sessionField: 'guardianRecovery',
     label: 'Recovery with the recovery file (7-day guardian) — DO NOT ENABLE yet',
     description: 'Accounts in scope can start a recovery with their recovery file: a new passkey becomes the owner after 7 days unless the current passkey cancels (otto/mamoru#497). Not to be turned on until the checklist on otto/mamoru#497 is closed: owner actions signed by the recovered passkey, the lost passkey and its sessions revoked on finalize, and the pending-recovery alert with its cancel in the app. Scopable to accounts.',
   },

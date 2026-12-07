@@ -57,6 +57,8 @@ export type SessionView = {
   recoveryKitCopy?: boolean
   /** otto/mamoru#512: the /ops flag recovery_alert_banner covers this account: Home shows a note for each recovery request pending on its Safes. Absent = off. */
   recoveryAlertBanner?: boolean
+  /** otto/mamoru#512: guardian_recovery covers this account: Mamoru can run a recovery with its recovery file. */
+  guardianRecovery?: boolean
   /**
    * otto/mamoru#485: an /ops operator's read-only view of this account, not the owner's session. The SPA shows the
    * owner's screens with a banner and every action disabled; the API refuses anything but reads. Absent = the owner.

@@ -83,11 +83,14 @@ export async function prepareGuardianSetup(accountKey: string, safe: Address, fi
   const c = await call<Challenge & { message: string; guardian: Address }>('POST', accountKey, '/challenge', { address: guardian })
   const proof: BackupProof = await recoveryFileProof(file, password, { account: safe, nonce: c.nonce, issuedAt: c.issuedAt }, opts)
   const prepared = await call<GuardianToSign>('POST', accountKey, '/prepare', { nonce: c.nonce, proof })
+  // The setup and nothing else: the answer never chooses which action is checked (review of #512).
+  if (prepared.action !== 'setup') throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
   checkPrepared(prepared, safe, guardian)
   return { guardian, prepared }
 }
 
 export async function approveGuardianSetup(accountKey: string, safe: Address, ready: { guardian: Address; prepared: GuardianToSign }, credentialId: string | undefined) {
+  if (ready.prepared.action !== 'setup') throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
   checkPrepared(ready.prepared, safe, ready.guardian)
   return call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '', await passkeyApprove(ready.prepared, credentialId))
 }

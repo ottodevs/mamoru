@@ -3,6 +3,7 @@
 // and the session's recoverySaved; nothing else is assumed. Three places show it: a frame note at level 0 (urgent) and 1
 // (softer), the security panel (the app's Modal: gauge, checklist, an action per missing item) and Settings > Security.
 // The panel is mounted once, in the top bar; anything opens it with openSecurityPanel().
+import type { SessionView } from '@mamoru/domain'
 import type { Address } from '@mamoru/domain'
 import { useKitCopy } from '../lib/kit-copy.ts'
 import { accountSecurity, securityNotice, type AccountSecurity, type SecurityReason } from '@mamoru/account/security'
@@ -64,6 +65,7 @@ export const securityCopy = {
   fileDone: 'Can recover your account after a 7-day wait.',
   fileMissing: 'Recovers your account after a 7-day wait that your passkey can cancel.',
   setUpFile: 'Set up recovery file',
+  fileOff: 'Not offered for this account yet.',
   fileApprove: 'Last step: your passkey approves adding this recovery file to your account. Withdrawals keep working meanwhile.',
   fileAdded: 'Recovery file added.',
   kit: 'Recovery kit',
@@ -233,6 +235,9 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
   const [run, setRun] = useState<Run | null>(null)
   // otto/mamoru#512: the recovery file steps (A2-A4 of the mock, as for a new account), shown in place of the checklist.
   const [fileSetup, setFileSetup] = useState(false)
+  // Offered only where Mamoru runs the recovery and warns of one in the app (the Worker refuses otherwise too).
+  const session = qc.getQueryData<SessionView>(queryKeys.session)
+  const fileOffered = session?.guardianRecovery === true && session?.recoveryAlertBanner === true
   const gate = useRef(0)
   const [mod, setMod] = useState<Lib | null>(null)
   useEffect(() => {
@@ -407,9 +412,15 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
         <Item id="recovery-file" title={securityCopy.file} done={sec.recoveryFile} sub={sec.recoveryFile ? securityCopy.fileDone : securityCopy.fileMissing}>
           {sec.recoveryFile ? null : (
             <div className="sec-acts">
-              <button type="button" className="chipbtn" disabled={!canSign} onClick={() => setFileSetup(true)} data-testid="security-set-up-file">
-                {securityCopy.setUpFile}
-              </button>
+              {fileOffered ? (
+                <button type="button" className="chipbtn" disabled={!canSign} onClick={() => setFileSetup(true)} data-testid="security-set-up-file">
+                  {securityCopy.setUpFile}
+                </button>
+              ) : (
+                <p className="sec-off" data-testid="security-file-off">
+                  {securityCopy.fileOff}
+                </p>
+              )}
               {fileFlow.kind === 'done' ? <p className="sec-off">{fileFlow.text}</p> : null}
             </div>
           )}

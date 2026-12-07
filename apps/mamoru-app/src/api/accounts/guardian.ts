@@ -257,6 +257,10 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const row = await homeRow(c)
     if (row instanceof Response) return row
     if (row.guardian) return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
+    // otto/mamoru#512 (review): a recovery file is set up only where Mamoru can run its recovery (guardian_recovery) and
+    // warns the owner of one in the app (recovery_alert_banner); otherwise the file would be a promise Mamoru cannot keep.
+    const offered = await accountFlagsFor(c.env.DB, ['guardian_recovery', 'recovery_alert_banner'], { accountKey: row.account_key, address: row.address, env: row.env })
+    if (!offered.guardian_recovery || !offered.recovery_alert_banner) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
     const body = await readJson(c)
     if (body instanceof Response) return body
     const guardian = guardianAddress(body.address, row.address)
