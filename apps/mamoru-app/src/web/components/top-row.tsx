@@ -361,8 +361,8 @@ export function BenchPicker({ value: asked, options, onPick }: { value: Bench; o
                 <span className="ck" aria-hidden="true">
                   {b === value ? '✓' : ''}
                 </span>
-                {/* The row says what the line will say once picked. */}
-                {topRowCopy.benchPrefix} {topRowCopy.benchToken[b]}
+                {/* The list belongs to the token: each row is the token alone, under the token word. */}
+                {topRowCopy.benchToken[b]}
               </button>
             ))}
           </span>
