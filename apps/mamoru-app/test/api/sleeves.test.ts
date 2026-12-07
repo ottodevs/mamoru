@@ -326,10 +326,27 @@ describe('the kitchen_sink flag on the session (otto/mamoru#544)', () => {
   test('off: no kitchenSink field; scoped to another account: absent; scoped to this one: true', async () => {
     const h = harness()
     const { cookie, base } = await owner(h)
-    expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).kitchenSink).toBeUndefined()
+    expect(((await (await at(h, BETA, '/api/session', cookie)).json()) as SessionView).kitchenSink).toBeUndefined()
     on(h, 'someone_else')
-    expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).kitchenSink).toBeUndefined()
+    expect(((await (await at(h, BETA, '/api/session', cookie)).json()) as SessionView).kitchenSink).toBeUndefined()
     on(h, base.accountKey)
-    expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).kitchenSink).toBe(true)
+    expect(((await (await at(h, BETA, '/api/session', cookie)).json()) as SessionView).kitchenSink).toBe(true)
+  })
+
+  test('beta only: production and any other host never carry the field, even with the flag at * (every account)', async () => {
+    const h = harness()
+    const { cookie, base } = await owner(h)
+    on(h, null)
+    expect(((await (await at(h, BETA, '/api/session', cookie)).json()) as SessionView).kitchenSink).toBe(true)
+    for (const origin of [ORIGIN, PREVIEW]) expect(((await (await at(h, origin, '/api/session', cookie)).json()) as SessionView).kitchenSink).toBeUndefined()
+    on(h, base.accountKey)
+    expect(((await (await at(h, ORIGIN, '/api/session', cookie)).json()) as SessionView).kitchenSink).toBeUndefined()
+  })
+
+  test('/kitchen on the Worker: 404 on production and any other host with the flag at *; the page only on beta', async () => {
+    const h = harness(undefined, { env: { ASSETS: { fetch: async () => new Response('<html>spa</html>') } } })
+    on(h, null)
+    for (const origin of [ORIGIN, PREVIEW]) for (const path of ['/kitchen', '/kitchen/', '/kitchen/x']) expect((await h.app.request(`${origin}${path}`, {}, h.env)).status).toBe(404)
+    expect((await h.app.request(`${BETA}/kitchen`, {}, h.env)).status).toBe(200)
   })
 })

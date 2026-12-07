@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import type { SessionView } from '@mamoru/domain'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router'
@@ -24,7 +24,21 @@ async function at(session: SessionView) {
   )
 }
 
+const BETA_BEFORE = process.env.VITE_BETA
+beforeAll(() => void (process.env.VITE_BETA = '1')) // the beta build; the production build has no such route (test below)
+afterAll(() => (BETA_BEFORE === undefined ? delete process.env.VITE_BETA : (process.env.VITE_BETA = BETA_BEFORE)))
+
 describe('/kitchen behind the kitchen_sink flag', () => {
+  test('production build (no VITE_BETA): no /kitchen route at all, even for a session that carries the flag', async () => {
+    delete process.env.VITE_BETA
+    try {
+      const { text } = await at({ ...fixtureSession, kitchenSink: true })
+      expect(text).toContain('Page not found')
+      expect(text).not.toContain('Component catalogue')
+    } finally {
+      process.env.VITE_BETA = '1'
+    }
+  })
   test('flag off: an unknown page, no catalogue', async () => {
     const { text } = await at(fixtureSession)
     expect(text).toContain('Page not found')

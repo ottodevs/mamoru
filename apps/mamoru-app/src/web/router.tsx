@@ -4,7 +4,6 @@ import { AddMoneyPage } from './routes/add-money.tsx'
 import { HelpPage, HowItWorksPage, SendFeedbackPage } from './routes/footer-pages.tsx'
 import { AppShell } from './routes/index.tsx'
 import { NotFound, RootLayout } from './routes/root.tsx'
-import { KitchenRoute } from './routes/kitchen.tsx'
 import { OpsViewPage } from './routes/ops-view.tsx'
 import { SupportSignInPage } from './routes/support-signin.tsx'
 
@@ -37,8 +36,12 @@ export function buildRouter(history?: RouterHistory) {
     createRoute({ getParentRoute: () => rootRoute, path: '/support-signin', component: SupportSignInPage }),
     // otto/mamoru#485: read-only /ops view link, /ops-view#<token>.
     createRoute({ getParentRoute: () => rootRoute, path: '/ops-view', component: OpsViewPage }),
-    // otto/mamoru#544: the component catalogue, behind the /ops flag kitchen_sink (the route itself checks the session).
-    createRoute({ getParentRoute: () => rootRoute, path: '/kitchen', component: KitchenRoute }),
+    // otto/mamoru#544: the component catalogue, beta only by owner decision (7 Dec 2026): the route and its chunk exist only in
+    // the beta build (VITE_BETA=1, statically false in the production build, so the chunk is never emitted). Inside beta it
+    // is still behind the /ops flag kitchen_sink (the route itself checks the session), and the API refuses the field off beta.
+    ...(import.meta.env.VITE_BETA === '1'
+      ? [createRoute({ getParentRoute: () => rootRoute, path: '/kitchen', component: lazyRouteComponent(() => import('./routes/kitchen.tsx'), 'KitchenRoute') })]
+      : []),
     createRoute({ getParentRoute: () => rootRoute, path: '/lab', component: lazyRouteComponent(() => import('./lab/page.tsx'), 'LabPage') }),
     // otto/mamoru#492: the recovery-file bench, fixtures mode only (statically false in a build, so the chunk is never emitted).
     ...(import.meta.env.VITE_FIXTURES === '1'

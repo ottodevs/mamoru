@@ -1,4 +1,4 @@
-import { Hono } from 'hono'
+import { Hono, type Handler } from 'hono'
 import { PRODUCTION_BANNER, LIVE_BANNER, type AppConfig, type Hex0x, type SessionView } from '@mamoru/domain'
 import { SESSION_FLAG_FIELDS, type OpsFlagName } from '@mamoru/policy'
 import type { AppEnv } from './context.ts'
@@ -57,6 +57,11 @@ async function sessionFlags(db: Db, account: { account_key: string; address: str
   const names = Object.keys(SESSION_FLAG_FIELDS) as OpsFlagName[]
   const f = await accountFlagsFor(db, names, { accountKey: account.account_key, address: account.address, env: account.env })
   return Object.fromEntries(names.filter((n) => f[n]).map((n) => [SESSION_FLAG_FIELDS[n], true]))
+}
+
+const kitchenOnBeta: Handler<AppEnv> = (c) => {
+  if (envOfHostname(new URL(c.req.url).hostname) !== 'beta' || !c.env.ASSETS) return c.text('Not found', 404, { 'cache-control': 'no-store' })
+  return c.env.ASSETS.fetch(c.req.raw)
 }
 
 export function createApp(options: AppOptions = {}) {
@@ -120,6 +125,8 @@ export function createApp(options: AppOptions = {}) {
     const account = await accountOfUser(c.env.DB, session.userId)
     if (account) c.set('accountKey', account.account_key)
     const view: SessionView = { ...session, ...(account ? { accountKey: account.account_key, recoverySaved: account.recovery_ack_at !== null, address: account.address as Hex0x, ...(passkeyFlagsView(account) ? { passkey: passkeyFlagsView(account) } : {}), ...(await sessionSleeves(c, c.env.DB, session.userId)), ...(await sessionFlags(c.env.DB, account)) } : {}) }
+    // otto/mamoru#544: the component catalogue is beta only, whatever the flag scope says. Fail-closed: only the exact beta host.
+    if (envOfHostname(new URL(c.req.url).hostname) !== 'beta') delete view.kitchenSink
     return c.json(view)
   })
 
@@ -147,6 +154,10 @@ export function createApp(options: AppOptions = {}) {
   app.route('/', engineSettingsRoutes(now))
 
   app.all('/api/*', (c) => apiError(c, 404, 'No such API route.'))
+  // otto/mamoru#544: /kitchen is beta only (owner decision, 7 Dec 2026). wrangler.jsonc runs the Worker first for this path;
+  // off the exact beta host it is a plain 404, and the production build has no such page either. Fail-closed on the host.
+  app.all('/kitchen/*', kitchenOnBeta)
+  app.all('/kitchen', kitchenOnBeta)
   app.onError((err, c) => {
     console.error('api error', err instanceof Error ? err.message : String(err))
     return apiError(c, 500, 'Something failed on our side. Try again.')

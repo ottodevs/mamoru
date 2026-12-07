@@ -180,13 +180,13 @@ export const OPS_FLAGS = {
   /**
    * otto/mamoru#544, default off, app only (the operator ignores it): /kitchen, the component catalogue: every UI component
    * with its variants and states, drawn from fixture data (never the account's own). Scopable to accounts (key or Safe
-   * address); off, the route answers as an unknown page and its code is never fetched.
+   * address); off, the route answers as an unknown page and its code is never fetched. Beta only by owner decision: the production Worker answers 404 and its build ships no catalogue.
    */
   kitchen_sink: {
     scopable: true,
     sessionField: 'kitchenSink',
     label: 'Component catalogue (/kitchen)',
-    description: 'Opens /kitchen for the covered accounts: every component, variant and state of the app on one page, with fixture data only (otto/mamoru#544). Scopable to accounts.',
+    description: 'Opens /kitchen for the covered accounts, on beta only (never on production, whatever the scope): every component, variant and state of the app on one page, with fixture data only (otto/mamoru#544). Scopable to accounts.',
   },
   /**
    * otto/mamoru#516, default off, app only (the operator ignores it): a stopped account (Stop sent, or Mamoru's
