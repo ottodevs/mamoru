@@ -413,7 +413,7 @@ export function unincludableBackoff(n: number): bigint {
   return wait > UNINCLUDABLE_BACKOFF_MAX_SECONDS ? UNINCLUDABLE_BACKOFF_MAX_SECONDS : wait
 }
 
-/** otto/mamoru#569 (spec 015 HEA-B2): identical simulation discards of one kind and pool in a row before it is stuck. */
+/** otto/mamoru#569 (spec 015 HEA-B2): identical simulation discards of one proposal (stuckKeyOf: kind, pool and position) in a row before it is stuck. */
 export const SIM_DISCARD_STUCK_AFTER = 3
 /**
  * otto/mamoru#569 (HEA-B1): the discards that are the simulation's verdict on the op itself. Provider faults
@@ -956,9 +956,9 @@ export class Engine {
   private readonly backoff: { premiseHash: string; key: string; until: bigint }[] = []
   /** otto/mamoru#401: bundler rejections in a row per kind and pool (`proposalKey`), for the doubling backoff. */
   private readonly rejections = new Map<string, number>()
-  /** otto/mamoru#569 (HEA-B1): the current run of identical simulation discards per kind and pool. */
+  /** otto/mamoru#569 (HEA-B1): the current run of identical simulation discards per proposal (stuckKeyOf: kind, pool and position). */
   private readonly simDiscards = new Map<string, { code: ReasonCode; count: number }>()
-  /** otto/mamoru#569 (HEA-B2): kinds and pools held until their state changes (HEA-B3) or the process restarts. */
+  /** otto/mamoru#569 (HEA-B2): proposals (stuckKeyOf) held until their state changes (HEA-B3) or the process restarts. */
   private readonly stuckKeys = new Map<string, StuckKey>()
   /** otto/mamoru#569 (HEA-A2): keys re-armed after being stuck, until an op of theirs is included; then `recovered`. */
   private readonly rearmed = new Set<string>()
@@ -1384,7 +1384,7 @@ export class Engine {
     return this.stuckKeys.get(stuckKeyOf(p))?.holds === true
   }
 
-  /** HEA-B1/B2: counts this review's op outcome against its kind and pool. */
+  /** HEA-B1/B2: counts this review's op outcome against its proposal (stuckKeyOf: kind, pool and position). */
   private noteOutcome(op: OpRecord, obs: Observation): void {
     const key = stuckKeyOf(op.intent)
     // Review of #575 round 4: a streak that ends ends its episode too, so a new streak opens a new one (and pages).

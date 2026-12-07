@@ -107,7 +107,7 @@ describe('repeated identical simulation discards (otto/mamoru#569)', () => {
   test('fees, prices and blocks do not re-arm it; a change of its positions or policy does, counted from zero', () => {
     const { engine, review, held } = setup()
     for (let k = 0; k < SIM_DISCARD_STUCK_AFTER; k++) review('EHG_SIM_DELTA_MISMATCH')
-    expect(held(obs({}, 1_796_000_900n))).toBe(true)
+    expect(held(obs({}, 1_796_009_000n))).toBe(true)
     expect(held(obs({ liquidity: position.liquidity + 1n }))).toBe(false)
     expect(engine.stuck()).toEqual([])
     review('EHG_SIM_DELTA_MISMATCH')

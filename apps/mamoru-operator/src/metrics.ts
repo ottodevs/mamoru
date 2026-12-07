@@ -607,7 +607,7 @@ export type EngineHealthSnapshot = {
   waitSince: string | null
   /** otto/mamoru#569 (spec 015 HEA-A4): ops this account's simulation refused in the current hour (`simulation_reverted`). */
   simDiscardsLastHour: number
-  /** otto/mamoru#569 (HEA-B5): kinds and pools the engine stopped proposing after identical simulation discards. */
+  /** otto/mamoru#569 (HEA-B5): proposals (kind, pool and position) the engine stopped proposing after identical simulation discards. */
   stuck: StuckView[]
 }
 
