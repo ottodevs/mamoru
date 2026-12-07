@@ -17,6 +17,7 @@
 // stored value agrees): the sample gets the block and its row is measured as usual. Any disagreement: the reference is
 // stored as unverified, an alert goes out, and the row stays not counted (fail-closed). No source answered: nothing is
 // stored and a later pull asks again. Nothing here interpolates a price.
+import { BASE_CHAIN_ID } from '@mamoru/domain'
 import { entry, registryFor } from '@mamoru/registry'
 import { providerUrls } from './accounts/other-chains.ts'
 import type { Db, Env } from './env.ts'
@@ -61,9 +62,10 @@ export const MORPHO_SPAN_S = 3_600
 const SCALE = 10n ** 12n
 const word = (n: bigint) => n.toString(16).padStart(64, '0')
 const abs = (n: bigint) => (n < 0n ? -n : n)
+/** One ABI word, exactly: an empty answer (`0x`, no code at that block) is an error, never a zero. */
 const toBig = (hex: string): bigint => {
-  if (!/^0x[0-9a-f]*$/i.test(hex) || hex.length > 66) throw new Error('not a uint256 word')
-  return hex === '0x' ? 0n : BigInt(hex)
+  if (!/^0x[0-9a-f]{64}$/i.test(hex)) throw new Error('not a uint256 word')
+  return BigInt(hex)
 }
 
 /** |a − b| / b in parts per 1e12. */
@@ -134,9 +136,9 @@ export type BlockFind = { block: number; blockT: number; method: 'block-at-time'
 export async function findSampleBlock(chain: ChainReader, vault: string, safe: string, sample: { t: number; shares: bigint }, flows: readonly VaultFlowWire[]): Promise<BlockFind> {
   const atT = await blockAtTime(chain, sample.t)
   if ((await balanceAt(chain, vault, safe, atT)) === sample.shares) return { block: atT, blockT: await chain.blockTime(atT), method: 'block-at-time' }
-  const inWindow = flows.filter((f) => f.block && f.block <= atT && f.t >= sample.t - READ_WINDOW_S).sort((a, b) => b.block! - a.block!)
-  for (const f of inWindow) {
-    const b = f.block! - 1
+  const inWindow = [...new Set(flows.filter((f) => f.block && f.block <= atT && f.t >= sample.t - READ_WINDOW_S).map((f) => f.block!))].sort((a, b) => b - a)
+  for (const fb of inWindow) {
+    const b = fb - 1
     const bT = await chain.blockTime(b)
     if (bT < sample.t - READ_WINDOW_S) break
     if ((await balanceAt(chain, vault, safe, b)) === sample.shares) return { block: b, blockT: bT, method: 'block-before-flow' }
@@ -144,7 +146,9 @@ export async function findSampleBlock(chain: ChainReader, vault: string, safe: s
   return { block: null, reason: 'no block in the read window holds the sample shares' }
 }
 
-export type SourceReading = { source: string; price: Price; at: number; tol: string; diff: string; ok: boolean }
+/** A cross-check. `independent`: it does not come from the first provider (a second provider, Morpho, another provider's logs). */
+export type Reading = { source: string; price: Price; at: number; independent: boolean }
+export type SourceReading = { source: string; price: Price; at: number; tol: string; diff: string; ok: boolean; independent: boolean }
 export type PriceCheck = {
   status: 'verified' | 'unverified' | 'insufficient'
   price: Price | null
@@ -153,31 +157,45 @@ export type PriceCheck = {
 }
 
 const rounding = (assets: bigint) => (assets > 0n ? SCALE / assets + 1n : SCALE)
+/** A reading whose amounts round by more than this (10 ppm) is too coarse to vouch for the price: listed, never counted. */
+export const MAX_ROUNDING = 10_000_000n
 
-/** Tolerance between two readings `dt` seconds apart whose amounts round to one unit of each one's assets. */
-export const toleranceOf = (a: bigint, b: bigint, dt: number): bigint => BASE_TOL + rounding(a) + rounding(b) + BigInt(Math.ceil(Math.abs(dt))) * DRIFT_PER_S
+/**
+ * Tolerance of a reading of `shares` against the primary price, `dt` seconds apart: the rounding of the amount the
+ * primary price expects for those shares (never of the reading's own amount, so a zeroed or dust value cannot widen
+ * its own tolerance), the primary's rounding, and the yield allowance.
+ */
+export const toleranceOf = (expected: bigint, primaryAssets: bigint, dt: number): bigint => BASE_TOL + rounding(expected) + rounding(primaryAssets) + BigInt(Math.ceil(Math.abs(dt))) * DRIFT_PER_S
+const expectedFor = (primary: Price, shares: bigint) => (primary.assets * shares) / primary.shares
 
 /**
  * The agreement rule. `primary` is the first provider's reading at the block; `others` are the cross-checks, each
  * with its own time. Verified only when the primary exists, at least one independent source answered, and every
  * reading (the stored sample's too) is within its tolerance of the primary.
  */
-export function agree(primary: { source: string; price: Price; at: number } | null, others: { source: string; price: Price; at: number }[], stored: { price: Price; dt: number } | null): PriceCheck {
+export function agree(primary: { source: string; price: Price; at: number } | null, others: Reading[], stored: { price: Price; dt: number } | null): PriceCheck {
   if (!primary) return { status: 'insufficient', price: null, sources: [], reason: 'the chain did not answer' }
-  const rows: SourceReading[] = [{ ...primary, tol: '0', diff: '0', ok: true }]
+  const rows: SourceReading[] = [{ ...primary, tol: '0', diff: '0', ok: true, independent: false }]
+  let vouching = 0
   for (const o of others) {
+    const expected = expectedFor(primary.price, o.price.shares)
     const diff = relDiff(o.price, primary.price)
-    const tol = toleranceOf(o.price.assets, primary.price.assets, o.at - primary.at)
-    rows.push({ ...o, tol: tol.toString(), diff: diff.toString(), ok: diff <= tol })
+    const tol = toleranceOf(expected, primary.price.assets, o.at - primary.at)
+    const ok = diff <= tol
+    if (ok && o.independent && rounding(expected) <= MAX_ROUNDING) vouching++
+    rows.push({ ...o, tol: tol.toString(), diff: diff.toString(), ok })
   }
   if (stored) {
-    const diff = relDiff(stored.price, primary.price)
-    const tol = toleranceOf(stored.price.assets, primary.price.assets, stored.dt)
-    rows.push({ source: 'sample', price: stored.price, at: primary.at, tol: tol.toString(), diff: diff.toString(), ok: diff <= tol })
+    // Shares 0 with a value, or a value for shares the price says are worth something else: the stored row is wrong.
+    const expected = expectedFor(primary.price, stored.price.shares)
+    const empty = stored.price.shares === 0n
+    const diff = empty ? (stored.price.assets === 0n ? 0n : SCALE) : relDiff(stored.price, primary.price)
+    const tol = empty ? 0n : toleranceOf(expected, primary.price.assets, stored.dt)
+    rows.push({ source: 'sample', price: stored.price, at: primary.at, tol: tol.toString(), diff: diff.toString(), ok: diff <= tol, independent: false })
   }
   const bad = rows.filter((r) => !r.ok)
   if (bad.length) return { status: 'unverified', price: primary.price, sources: rows, reason: `${bad.map((r) => r.source).join(', ')} disagree` }
-  if (!others.length) return { status: 'insufficient', price: primary.price, sources: rows, reason: 'no independent source answered' }
+  if (!vouching) return { status: 'insufficient', price: primary.price, sources: rows, reason: 'no independent source answered' }
   return { status: 'verified', price: primary.price, sources: rows }
 }
 
@@ -198,7 +216,7 @@ export function vaultMeta(chainId: number, name: string): VaultMeta | null {
 
 const decodeEvent = (log: ChainLog): Price | null => {
   const d = log.data.replace(/^0x/, '')
-  if (d.length < 128) return null
+  if (d.length < 128 || !/^[0-9a-f]+$/i.test(d)) return null
   // Deposit: data = assets, shares. Withdraw: data = assets, shares (owner is indexed).
   const assets = BigInt(`0x${d.slice(0, 64)}`)
   const shares = BigInt(`0x${d.slice(64, 128)}`)
@@ -223,30 +241,38 @@ export async function priceAt(
   const data = `${SEL.convertToAssets}${word(one)}`
   const reads = await Promise.all(chains.map(async (c) => ({ c, v: await callUint(c, meta.address, data, block).catch(() => null) })))
   const answered = reads.filter((r) => r.v !== null && r.v > 0n)
-  const primary = answered[0] ? { source: `rpc:${answered[0].c.label}`, price: { assets: answered[0].v!, shares: one }, at: blockT } : null
-  const others: { source: string; price: Price; at: number }[] = answered.slice(1).map((r) => ({ source: `rpc:${r.c.label}`, price: { assets: r.v!, shares: one }, at: blockT }))
-  // The vault's own events: the largest one within EVENT_SPAN_S of the block (the smallest rounding), any owner.
-  const rate = await blockRate(answered[0]?.c ?? chains[0], block, blockT).catch(() => null)
-  if (rate) {
+  const first = answered[0]
+  const primary = first ? { source: `rpc:${first.c.label}`, price: { assets: first.v!, shares: one }, at: blockT } : null
+  const others: Reading[] = answered.slice(1).map((r) => ({ source: `rpc:${r.c.label}`, price: { assets: r.v!, shares: one }, at: blockT, independent: true }))
+  // The vault's own events: the largest one within EVENT_SPAN_S of the block (the smallest rounding), any owner. Asked
+  // of another provider than the first when there is one: from the first, they are listed but vouch for nothing.
+  const rate = await blockRate(first?.c ?? chains[0], block, blockT).catch(() => null)
+  if (rate && first) {
     const span = Math.ceil(EVENT_SPAN_S * rate)
-    for (const r of answered.length ? answered : reads) {
-      const logs = await r.c.logs(meta.address, [TOPIC.deposit, TOPIC.withdraw], Math.max(0, block - span), block + span).catch(() => null)
+    for (const c of [...chains.filter((x) => x !== first.c), first.c]) {
+      const logs = await c.logs(meta.address, [TOPIC.deposit, TOPIC.withdraw], Math.max(0, block - span), block + span).catch(() => null)
       if (!logs) continue
-      const best = logs.map((l) => ({ l, p: decodeEvent(l) })).filter((x) => x.p !== null).sort((a, b) => (b.p!.assets > a.p!.assets ? 1 : b.p!.assets < a.p!.assets ? -1 : 0))[0]
+      const best = logs
+        .filter((l) => l.blockNumber >= block - span && l.blockNumber <= block + span)
+        .map((l) => ({ l, p: decodeEvent(l) }))
+        .filter((x) => x.p !== null)
+        .sort((a, b) => (b.p!.assets > a.p!.assets ? 1 : b.p!.assets < a.p!.assets ? -1 : 0))[0]
       if (best) {
-        const at = await r.c.blockTime(best.l.blockNumber).catch(() => null)
-        if (at !== null) others.push({ source: `events:${best.l.blockNumber}`, price: best.p!, at })
+        const at = await c.blockTime(best.l.blockNumber).catch(() => null)
+        if (at !== null && Math.abs(at - blockT) <= EVENT_SPAN_S * 2) others.push({ source: `events:${best.l.blockNumber}@${c.label}`, price: best.p!, at, independent: c !== first.c && c.label !== first.c.label })
       }
       break
     }
   }
   if (meta.morpho && morpho) {
     const points = await morpho(chainId, meta.address, blockT - MORPHO_SPAN_S, blockT + MORPHO_SPAN_S).catch(() => [])
-    const near = points.filter((p) => Number.isFinite(p.perShare) && p.perShare > 0).sort((a, b) => Math.abs(a.t - blockT) - Math.abs(b.t - blockT))[0]
+    const near = points
+      .filter((p) => Number.isFinite(p.perShare) && p.perShare > 1e-6 && p.perShare < 1e6 && Math.abs(p.t - blockT) <= MORPHO_SPAN_S)
+      .sort((a, b) => Math.abs(a.t - blockT) - Math.abs(b.t - blockT))[0]
     // perShare (whole assets per whole share) is a decimal with ~15 significant digits: kept as assets per 1e12 whole shares.
-    if (near) others.push({ source: `morpho:${near.t}`, price: { assets: BigInt(Math.round(near.perShare * 1e12)) * 10n ** BigInt(meta.assetDecimals), shares: SCALE * 10n ** BigInt(meta.shareDecimals) }, at: near.t })
+    if (near) others.push({ source: `morpho:${near.t}`, price: { assets: BigInt(Math.round(near.perShare * 1e12)) * 10n ** BigInt(meta.assetDecimals), shares: SCALE * 10n ** BigInt(meta.shareDecimals) }, at: near.t, independent: true })
   }
-  const storedPrice = stored && stored.shares > 0n ? { price: { assets: stored.value, shares: stored.shares }, dt: READ_WINDOW_S } : null
+  const storedPrice = stored ? { price: { assets: stored.value, shares: stored.shares }, dt: READ_WINDOW_S } : null
   return agree(primary, others, storedPrice)
 }
 
@@ -260,80 +286,98 @@ async function blockRate(chain: ChainReader | undefined, block: number, blockT: 
 // ---- references stored in D1 (migrations/d1/XXXX_vault_price_refs.sql)
 
 export type SampleKey = { chainId: number; accountKey: string; vault: string; t: number }
-type RefRow = { block: number | null; status: string }
+type RefRow = { block: number | null; status: string; resolved_at: string }
 
 /** Samples resolved per Worker run at most: each costs some 25 to 40 RPC reads. */
 export const RESOLVE_PER_RUN = 3
+/** A sample no independent source could vouch for is asked again after this long, not on every run. */
+export const RETRY_INSUFFICIENT_MS = 6 * 3_600_000
+
+const SELECT_REF = 'SELECT block, status, resolved_at FROM yield_ledger_vault_price_refs WHERE chain_id = ? AND account_key = ? AND vault = ? AND t_s = ?'
+// One row per sample. Only an 'insufficient' row is ever replaced (by a later attempt); a verified or unverified one stays.
+const UPSERT_REF = `INSERT INTO yield_ledger_vault_price_refs (chain_id, account_key, vault, t_s, block, method, status, price_assets, price_shares, sources_json, reason, resolved_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(chain_id, account_key, vault, t_s) DO UPDATE SET block = excluded.block, method = excluded.method, status = excluded.status,
+    price_assets = excluded.price_assets, price_shares = excluded.price_shares, sources_json = excluded.sources_json, reason = excluded.reason, resolved_at = excluded.resolved_at
+  WHERE yield_ledger_vault_price_refs.status = 'insufficient'
+  RETURNING status`
 
 /**
- * Gives block-less samples their block through the references. One instance per cron run (its budget is per run).
- * `blockFor` answers a verified block, or null: not resolvable now, disagreeing sources (stored, alerted), or the
- * run's budget spent.
+ * Gives block-less samples of one chain their block through the references. One instance per cron run (its budget is
+ * per run). `blockFor` answers a verified block, or null: another chain, not resolvable now, disagreeing sources
+ * (stored, alerted once), or the run's budget spent. It never throws: a failure leaves the row as it was.
  */
 export class VaultSampleBlocks {
   private left = RESOLVE_PER_RUN
   constructor(
+    readonly chainId: number,
     private readonly chains: readonly ChainReader[],
     private readonly alert: (text: string) => Promise<void>,
     private readonly morpho?: MorphoHistory,
   ) {}
 
   async blockFor(db: Db, key: SampleKey, safe: string, sample: { shares: bigint; value: bigint }, flows: readonly VaultFlowWire[], at: string): Promise<number | null> {
+    if (key.chainId !== this.chainId || !this.chains.length) return null
+    const read = () => db.prepare(SELECT_REF).bind(key.chainId, key.accountKey, key.vault, key.t).first<RefRow>()
     let ref: RefRow | null
     try {
-      ref = await db
-        .prepare('SELECT block, status FROM yield_ledger_vault_price_refs WHERE chain_id = ? AND account_key = ? AND vault = ? AND t_s = ?')
-        .bind(key.chainId, key.accountKey, key.vault, key.t)
-        .first<RefRow>()
+      ref = await read()
     } catch {
       // The table is not migrated yet: nothing is resolved, and the rest of the pull is written as before.
       return null
     }
-    if (ref) return ref.status === 'verified' ? ref.block : null
-    if (this.left <= 0 || !this.chains.length) return null
+    if (ref && ref.status !== 'insufficient') return ref.status === 'verified' ? ref.block : null
+    if (ref && Date.parse(at) - Date.parse(ref.resolved_at) < RETRY_INSUFFICIENT_MS) return null
+    if (this.left <= 0) return null
     const meta = vaultMeta(key.chainId, key.vault)
     if (!meta) return null
     this.left--
-    let found: BlockFind
     try {
-      found = await findSampleBlock(this.chains[0]!, meta.address, safe, { t: key.t, shares: sample.shares }, flows)
+      const found = await this.findBlock(meta, safe, key.t, sample.shares, flows)
+      if (!found) return null
+      const check: PriceCheck =
+        found.block === null
+          ? { status: 'unverified', price: null, sources: [], reason: found.reason }
+          : await priceAt(this.chains, key.chainId, meta, found.block, found.blockT, { value: sample.value, shares: sample.shares }, this.morpho)
+      const written = await db
+        .prepare(UPSERT_REF)
+        .bind(
+          key.chainId,
+          key.accountKey,
+          key.vault,
+          key.t,
+          found.block,
+          found.block === null ? null : found.method,
+          check.status,
+          check.price?.assets.toString() ?? null,
+          check.price?.shares.toString() ?? null,
+          JSON.stringify(check.sources.map((s) => ({ source: s.source, assets: s.price.assets.toString(), shares: s.price.shares.toString(), at: s.at, diff: s.diff, tol: s.tol, ok: s.ok, independent: s.independent }))),
+          check.reason ?? null,
+          at,
+        )
+        .first<{ status: string }>()
+      if (check.status === 'insufficient') console.error('vault-price: not verified yet', check.reason)
+      if (written?.status === 'unverified') await this.alert(alertText(key, found, check)).catch(() => console.error('vault-price: alert not delivered'))
+      // What D1 holds decides, not this run's reading: another Worker may have stored its own result first.
+      if (written) return written.status === 'verified' ? found.block : null
+      const stored = await read()
+      return stored?.status === 'verified' ? stored.block : null
     } catch (e) {
-      console.error('vault-price: block not found', e instanceof Error ? e.message : 'error')
+      console.error('vault-price: not resolved', e instanceof Error ? e.message : 'error')
       return null
     }
-    const check: PriceCheck =
-      found.block === null
-        ? { status: 'unverified', price: null, sources: [], reason: found.reason }
-        : await priceAt(this.chains, key.chainId, meta, found.block, found.blockT, { value: sample.value, shares: sample.shares }, this.morpho)
-    if (check.status === 'insufficient') {
-      console.error('vault-price: not verified yet', check.reason)
-      return null
+  }
+
+  /** findSampleBlock on the first provider that answers; null when none does. */
+  private async findBlock(meta: VaultMeta, safe: string, t: number, shares: bigint, flows: readonly VaultFlowWire[]): Promise<BlockFind | null> {
+    for (const c of this.chains) {
+      try {
+        return await findSampleBlock(c, meta.address, safe, { t, shares }, flows)
+      } catch (e) {
+        console.error('vault-price: block not found', e instanceof Error ? e.message : 'error')
+      }
     }
-    const inserted = await db
-      .prepare(
-        `INSERT INTO yield_ledger_vault_price_refs (chain_id, account_key, vault, t_s, block, method, status, price_assets, price_shares, sources_json, reason, resolved_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING status`,
-      )
-      .bind(
-        key.chainId,
-        key.accountKey,
-        key.vault,
-        key.t,
-        found.block,
-        found.block === null ? null : found.method,
-        check.status,
-        check.price?.assets.toString() ?? null,
-        check.price?.shares.toString() ?? null,
-        JSON.stringify(check.sources.map((s) => ({ source: s.source, assets: s.price.assets.toString(), shares: s.price.shares.toString(), at: s.at, diff: s.diff, tol: s.tol, ok: s.ok }))),
-        check.reason ?? null,
-        at,
-      )
-      .first<{ status: string }>()
-    if (check.status === 'unverified') {
-      if (inserted) await this.alert(alertText(key, found, check)).catch(() => console.error('vault-price: alert not delivered'))
-      return null
-    }
-    return found.block
+    return null
   }
 }
 
@@ -414,5 +458,5 @@ export function vaultSampleBlocksFromEnv(env: Env, fetcher: Fetch): VaultSampleB
     const { delivered } = await notify({ chat: card('🔴', 'Vault price not verified', title!, facts, 'compare the sources above; the row stays not counted until then.'), telegram: text })
     if (!delivered) console.error('vault-price: alert not delivered')
   }
-  return new VaultSampleBlocks(chains, alert, morphoHistory(fetcher))
+  return new VaultSampleBlocks(BASE_CHAIN_ID, chains, alert, morphoHistory(fetcher))
 }

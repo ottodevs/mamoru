@@ -53,22 +53,36 @@ describe('agree: the cross-check (otto/mamoru#577)', () => {
   const primary = { source: 'rpc:a', price: p(1_123_017_760_679n), at: 1000 }
 
   test('every source within its tolerance and one independent: verified', () => {
-    const r = agree(primary, [{ source: 'rpc:b', price: p(1_123_017_760_679n), at: 1000 }, { source: 'morpho:1165', price: { assets: 1_123_017_971_645_000_000n, shares: 10n ** 30n }, at: 1165 }], { price: { assets: 440_552_615n, shares: 392_293_545_631_705_692_309n }, dt: 120 })
+    const r = agree(primary, [{ source: 'rpc:b', price: p(1_123_017_760_679n), at: 1000, independent: true }, { source: 'morpho:1165', price: { assets: 1_123_017_971_645_000_000n, shares: 10n ** 30n }, at: 1165, independent: true }], { price: { assets: 440_552_615n, shares: 392_293_545_631_705_692_309n }, dt: 120 })
     expect(r.status).toBe('verified')
     expect(r.sources.every((s) => s.ok)).toBe(true)
   })
 
   test('a source off by more than its tolerance: unverified, with the disagreeing source named (fail-closed)', () => {
     // 10 ppm off at the same block: no rounding or yield explains it.
-    const r = agree(primary, [{ source: 'rpc:b', price: p(1_123_028_991_000n), at: 1000 }], null)
+    const r = agree(primary, [{ source: 'rpc:b', price: p(1_123_028_991_000n), at: 1000, independent: true }], null)
     expect(r.status).toBe('unverified')
     expect(r.reason).toBe('rpc:b disagree')
   })
 
   test('the stored sample off: unverified even when the sources agree', () => {
-    const r = agree(primary, [{ source: 'rpc:b', price: p(1_123_017_760_679n), at: 1000 }], { price: { assets: 441_000_000n, shares: 392_293_545_631_705_692_309n }, dt: 120 })
+    const r = agree(primary, [{ source: 'rpc:b', price: p(1_123_017_760_679n), at: 1000, independent: true }], { price: { assets: 441_000_000n, shares: 392_293_545_631_705_692_309n }, dt: 120 })
     expect(r.status).toBe('unverified')
     expect(r.reason).toBe('sample disagree')
+  })
+
+  test('a zeroed or dust stored value cannot widen its own tolerance: unverified', () => {
+    const shares = 392_293_545_631_705_692_309n
+    for (const assets of [0n, 1n]) expect(agree(primary, [{ source: 'rpc:b', price: p(1_123_017_760_679n), at: 1000, independent: true }], { price: { assets, shares }, dt: 120 }).status).toBe('unverified')
+    // Shares 0 with a value: wrong; shares 0 with value 0: a closed position, fine.
+    expect(agree(primary, [{ source: 'rpc:b', price: p(1_123_017_760_679n), at: 1000, independent: true }], { price: { assets: 5n, shares: 0n }, dt: 120 }).status).toBe('unverified')
+    expect(agree(primary, [{ source: 'rpc:b', price: p(1_123_017_760_679n), at: 1000, independent: true }], { price: { assets: 0n, shares: 0n }, dt: 120 }).status).toBe('verified')
+  })
+
+  test('a dust event agrees trivially but vouches for nothing; a reading from the first provider vouches for nothing', () => {
+    const dust = { source: 'events:dust', price: { assets: 1n, shares: 890_000_000_000n }, at: 1000, independent: true }
+    expect(agree(primary, [dust], null).status).toBe('insufficient')
+    expect(agree(primary, [{ source: 'events:same', price: p(1_123_017_760_679n), at: 1000, independent: false }], null).status).toBe('insufficient')
   })
 
   test('only the first provider answered: insufficient, never verified on one source', () => {
@@ -79,8 +93,8 @@ describe('agree: the cross-check (otto/mamoru#577)', () => {
   test('the yield allowance grows with time apart: 1 ppm is fine 15 min away, not at the same block', () => {
     const off = p(1_123_018_883_697n) // +1 ppm
     expect(relDiff(off, primary.price)).toBeGreaterThan(999_000n)
-    expect(agree(primary, [{ source: 'events:x', price: off, at: 1000 + 900 }], null).status).toBe('verified')
-    expect(agree(primary, [{ source: 'events:x', price: off, at: 1000 }], null).status).toBe('unverified')
+    expect(agree(primary, [{ source: 'events:x', price: off, at: 1000 + 900, independent: true }], null).status).toBe('verified')
+    expect(agree(primary, [{ source: 'events:x', price: off, at: 1000, independent: true }], null).status).toBe('unverified')
   })
 })
 
@@ -138,6 +152,11 @@ describe('the real 6 Dec reading (otto/mamoru#577)', () => {
     expect(found).toEqual({ block: D.block - 1, blockT: D.t, method: 'block-before-flow' })
   })
 
+  test('an empty eth_call answer (no code at that block) is an error, never a zero balance', async () => {
+    const empty = { ...realChain('alchemy.com'), call: async () => '0x' }
+    await expect(findSampleBlock(empty, vaultMeta(8453, REAL.vault)!.address, REAL.safe, { t: REAL.before.t, shares: 0n }, [])).rejects.toThrow('not a uint256 word')
+  })
+
   test('both providers, the vault event, Morpho and the stored value agree: verified', async () => {
     const meta = vaultMeta(8453, REAL.vault)!
     const r = await priceAt([realChain('alchemy.com'), realChain('quiknode.pro')], 8453, meta, D.block - 1, D.t, { value: REAL.before.value, shares: REAL.before.shares }, realMorpho)
@@ -145,7 +164,7 @@ describe('the real 6 Dec reading (otto/mamoru#577)', () => {
     expect(r.sources.map((s) => [s.source, s.ok])).toEqual([
       ['rpc:alchemy.com', true],
       ['rpc:quiknode.pro', true],
-      [`events:${REAL.event.block}`, true],
+      [`events:${REAL.event.block}@quiknode.pro`, true],
       [`morpho:${REAL.morpho.t}`, true],
       ['sample', true],
     ])
@@ -192,19 +211,19 @@ describe('the repair pass prices a block-less sample through the resolver (otto/
 
   test('with it: the row is priced at 393 (0.000393 USDC over 10 min on 441 USDC), and where the price came from is stored', async () => {
     const alerts: string[] = []
-    const blocks = new VaultSampleBlocks([realChain('alchemy.com'), realChain('quiknode.pro')], async (t) => void alerts.push(t), realMorpho)
+    const blocks = new VaultSampleBlocks(8453, [realChain('alchemy.com'), realChain('quiknode.pro')], async (t) => void alerts.push(t), realMorpho)
     await writeIncome(db, snap(), new Date('2026-12-08T00:00:00Z'), resolve, blocks)
     expect(row().usd).toBe(393)
     expect(alerts).toEqual([])
     const [r] = ref()
     expect(r).toMatchObject({ block: D.block - 1, method: 'block-before-flow', status: 'verified', price_assets: REAL.c2a.toString(), price_shares: (10n ** 24n).toString() })
-    expect((JSON.parse(r!.sources_json) as { source: string }[]).map((s) => s.source)).toEqual(['rpc:alchemy.com', 'rpc:quiknode.pro', `events:${REAL.event.block}`, `morpho:${REAL.morpho.t}`, 'sample'])
+    expect((JSON.parse(r!.sources_json) as { source: string }[]).map((s) => s.source)).toEqual(['rpc:alchemy.com', 'rpc:quiknode.pro', `events:${REAL.event.block}@quiknode.pro`, `morpho:${REAL.morpho.t}`, 'sample'])
   })
 
   test('sources that disagree: the reference is stored unverified, one alert goes out, the row stays not counted', async () => {
     const alerts: string[] = []
     const chain = realChain('alchemy.com', { eventPrice: { assets: 9_960_000_000n, shares: REAL.event.shares } })
-    const blocks = () => new VaultSampleBlocks([chain], async (t) => void alerts.push(t), async () => [])
+    const blocks = () => new VaultSampleBlocks(8453, [chain], async (t) => void alerts.push(t), async () => [])
     await writeIncome(db, snap(), new Date(), resolve, blocks())
     await writeIncome(db, snap(), new Date(), resolve, blocks())
     expect(row().usd).toBeNull()
@@ -214,14 +233,38 @@ describe('the repair pass prices a block-less sample through the resolver (otto/
     expect(alerts[0]).toContain('(disagrees)')
   })
 
-  test('no independent source answers: nothing stored, nothing priced, asked again on a later pull', async () => {
+  test('no independent source answers: stored as insufficient, nothing priced, asked again only after 6 h', async () => {
     const chain = realChain('alchemy.com')
     const silent = { ...chain, logs: async () => Promise.reject(new Error('down')) }
-    await writeIncome(db, snap(), new Date(), resolve, new VaultSampleBlocks([silent], async () => {}, async () => []))
+    let asked = 0
+    const counting = { ...realChain('alchemy.com'), head: async () => (asked++, D.block + 2_000_000) }
+    await writeIncome(db, snap(), new Date('2026-12-08T00:00:00Z'), resolve, new VaultSampleBlocks(8453, [silent], async () => {}, async () => []))
     expect(row().usd).toBeNull()
-    expect(ref()).toEqual([])
-    await writeIncome(db, snap(), new Date(), resolve, new VaultSampleBlocks([realChain('alchemy.com'), realChain('quiknode.pro')], async () => {}, realMorpho))
+    expect(ref().map((r) => r.status)).toEqual(['insufficient'])
+    await writeIncome(db, snap(), new Date('2026-12-08T05:00:00Z'), resolve, new VaultSampleBlocks(8453, [counting, realChain('quiknode.pro')], async () => {}, realMorpho))
+    expect(asked).toBe(0)
+    expect(row().usd).toBeNull()
+    await writeIncome(db, snap(), new Date('2026-12-08T06:30:00Z'), resolve, new VaultSampleBlocks(8453, [realChain('alchemy.com'), realChain('quiknode.pro')], async () => {}, realMorpho))
     expect(row().usd).toBe(393)
+    expect(ref().map((r) => r.status)).toEqual(['verified'])
+  })
+
+  test('another Worker stored unverified first: this run does not price the row even if its own reading agreed', async () => {
+    db.raw
+      .query("INSERT INTO yield_ledger_vault_price_refs (chain_id, account_key, vault, t_s, block, method, status, sources_json, resolved_at) VALUES (8453, ?, ?, ?, NULL, NULL, 'unverified', '[]', '2026-12-08T00:00:00Z')")
+      .run(REAL.key, REAL.vault, REAL.before.t)
+    const alerts: string[] = []
+    await writeIncome(db, snap(), new Date('2026-12-08T00:00:01Z'), resolve, new VaultSampleBlocks(8453, [realChain('alchemy.com'), realChain('quiknode.pro')], async (t) => void alerts.push(t), realMorpho))
+    expect(row().usd).toBeNull()
+    expect(alerts).toEqual([])
+  })
+
+  test('a resolver for another chain is never asked about this one', async () => {
+    let asked = 0
+    const chain = { ...realChain('alchemy.com'), head: async () => (asked++, 0) }
+    await writeIncome(db, snap(), new Date(), resolve, new VaultSampleBlocks(143, [chain], async () => {}, realMorpho))
+    expect(asked).toBe(0)
+    expect(row().usd).toBeNull()
   })
 
   test('the alert names the sample, the block and every source', () => {

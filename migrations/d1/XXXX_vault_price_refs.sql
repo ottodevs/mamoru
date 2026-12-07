@@ -6,7 +6,9 @@
 -- status 'verified': every source agreed within its tolerance; the repair pass measures the sample's interval at `block`.
 -- status 'unverified': a source disagreed, or no block holds the sample's shares; an alert went out and the interval
 -- stays not counted until someone checks it (fail-closed). Nothing is interpolated.
--- sources_json: [{source, assets, shares, at, diff, tol, ok}], diff and tol in parts per 1e12 of the first provider's price.
+-- status 'insufficient': the chain answered but no independent source could vouch for the price; asked again after 6 h
+-- (the only status a later attempt replaces).
+-- sources_json: [{source, assets, shares, at, diff, tol, ok, independent}], diff and tol in parts per 1e12 of the first provider's price.
 CREATE TABLE IF NOT EXISTS yield_ledger_vault_price_refs (
   chain_id INTEGER NOT NULL,
   account_key TEXT NOT NULL,
@@ -14,7 +16,7 @@ CREATE TABLE IF NOT EXISTS yield_ledger_vault_price_refs (
   t_s INTEGER NOT NULL,
   block INTEGER,
   method TEXT CHECK (method IN ('block-at-time', 'block-before-flow')),
-  status TEXT NOT NULL CHECK (status IN ('verified', 'unverified')),
+  status TEXT NOT NULL CHECK (status IN ('verified', 'unverified', 'insufficient')),
   price_assets TEXT,
   price_shares TEXT,
   sources_json TEXT NOT NULL,
