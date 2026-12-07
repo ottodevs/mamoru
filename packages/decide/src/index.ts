@@ -16,7 +16,7 @@ import { depthOf } from './depth/index.ts'
 import { anyKey, convertKey, idleConvertOf, isManaged, mergeOf, ratioConvertOf, reduceOf, rerangeOf } from './rerange/index.ts'
 import type { Decision, EnterSwapProposal, GateStep, GuardNote, Observation, Proposal, RerangeProposal, ShadowNote, ShadowRisk, VaultRedeemProposal } from './types.ts'
 import { capRoomOf, withinCap } from './cap.ts'
-import { candidateKey, type Backoff, type Origin } from './backoff.ts'
+import { candidateKey, keyPool, type Backoff, type Origin } from './backoff.ts'
 import { fitOpRoom } from './op-room.ts'
 import { inSavings, opCostInSavings } from './value.ts'
 import { poolStatsShadowRisk } from './shadow-pool-stats.ts'
@@ -334,6 +334,8 @@ export function decide(obs: Observation, given: PolicyVersion, backoff?: Backoff
   let releasing = false
   // otto/mamoru#569 (spec 016 OBK-K2): the rule the chosen proposal came from.
   let origin: Origin | null = null
+  /** Spec 016 r4: the candidate the preliminary gate held, reported beside the decision. */
+  let gatedOut: Decision['gated']
   if (obs.slot) {
     reason = 'DECIDE_SLOT_BUSY'
   } else if (obs.intents.paused) {
@@ -450,6 +452,7 @@ export function decide(obs: Observation, given: PolicyVersion, backoff?: Backoff
       }
     }
     if (proposal && gate.verdict !== 'GO') {
+      if (origin) gatedOut = { key: candidateKey(proposal, origin), origin, code: gate.reason, pool: keyPool(proposal), tokenId: 'tokenId' in proposal && typeof proposal.tokenId === 'bigint' ? proposal.tokenId.toString() : null, grant: proposal.grant }
       proposal = null
       reason = gate.reason
     }
@@ -507,7 +510,7 @@ export function decide(obs: Observation, given: PolicyVersion, backoff?: Backoff
   const premiseHash = hashOf(proposal?.kind === 'rerange' ? { ...body, proposal: premiseOf(proposal) } : body)
   // `waiting` moves with every price, so it is reported beside the decision and never part of its premise or id.
   // otto/mamoru#569 (spec 016 OBK-K1): beside the decision, never in its premise or id.
-  const chosen = { ...(proposal && origin ? { candidateKey: candidateKey(proposal, origin), origin } : {}), ...(skipped.length ? { skipped } : {}) }
+  const chosen = { ...(proposal && origin ? { candidateKey: candidateKey(proposal, origin), origin } : {}), ...(skipped.length ? { skipped } : {}), ...(gatedOut ? { gated: gatedOut } : {}) }
   return { decisionId: hashOf({ observationRef, premiseHash }), premiseHash, observationRef, ...body, ...(waiting.length ? { waiting } : {}), ...(returnDue ? { returnDue } : {}), ...(shadowRisk.length ? { shadowRisk } : {}), ...chosen } as Decision
 }
 

@@ -43,7 +43,7 @@ import { diverges, swapMinimum, twapFloor as deviationFloor, twapTickAt } from '
 import { DEFAULT_BAND_FACTOR_BPS, decreaseMinsInRange, exitRange as v4ExitRange, oracleFromObserve, priceRange, swapBoundsInRange, type OracleRead, type PriceAnchor, type PriceRange } from '@mamoru/uniswap-v3/policy-bounds'
 import { applyPrincipal, harvestRow, ledgerTotal, positionEvents, type Pair, type SavingsLogRow } from '@mamoru/projector'
 import { MemoryJournal, type DecisionRecord, type OpRecord } from './journal.ts'
-import { BackoffRegistry, fingerprintOf, type BackoffEntry, type BackoffEvent } from './op-backoff.ts'
+import { BackoffRegistry, chooseWithBackoff, fingerprintOf, type BackoffEntry, type BackoffEvent } from './op-backoff.ts'
 
 /** Spec 007 (#151) T4: the two MamoruActionPolicy views precheck's mirror needs that are not already read for T3's
  * bounds (`swapBounds`/`decreaseMins`, which the engine never calls directly — see `@mamoru/uniswap-v3/policy-bounds`'s
@@ -1253,7 +1253,14 @@ export class Engine {
     this.backoffReg.rearm(obs.block.timestamp, (e) => this.backoffFingerprint(obs, e), new Set(obs.positions.map((p) => p.tokenId.toString())))
     // otto/mamoru#569 (spec 016 OBK-G): the keys waiting out their backoff are stepped over inside the choice; nothing is
     // held after it (the premise dedupe and #401's post-choice backoff are gone: their cases are counted outcomes).
-    const decision = decide(obs, this.cfg.policy, { blocked: this.backoffReg.blocked(obs.block.timestamp) })
+    // Spec 016 r4: a key that just failed yields once to any other candidate (chooseWithBackoff).
+    const decision = chooseWithBackoff(this.backoffReg, obs.block.timestamp, (blocked) => decide(obs, this.cfg.policy, { blocked }))
+    // Review round 3 (P1-1): a candidate the preliminary gate holds is a try that did not pass: counted (its code's class)
+    // so it waits its backoff and the next candidate is offered, instead of the same one being chosen every review.
+    if (decision.gated) {
+      const g = decision.gated
+      this.backoffReg.note({ opId: `gate-${decision.decisionId}`, key: g.key, origin: g.origin, pool: g.pool, tokenId: g.tokenId, grant: g.grant, triedAt: obs.block.timestamp, success: false, code: g.code, detail: 'held by the preliminary gate' }, obs.block.timestamp, this.backoffFingerprint(obs, { pool: g.pool, grant: g.grant, origin: g.origin }))
+    }
     this.saveBackoff()
     // #101: report only when the set of rules that would fire changes, not on every review.
     const shadowSig = (decision.shadowRisk ?? []).map((r) => `${r.code}:${r.pool}:${r.window ?? ''}`).join(',')

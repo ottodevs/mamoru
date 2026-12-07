@@ -2,7 +2,7 @@
 // and a property test over random sequences (T-P1: invariants I4, I5, I6).
 import { describe, expect, test } from 'bun:test'
 import type { Origin } from '@mamoru/decide'
-import { BackoffRegistry, fingerprintOf, outcomeClassOf, PAGE_AFTER, PAGE_AGE_S, QUIET_S, ROUTINE_MAX_S, SAFETY_MAX_S, waitAfter, type BackoffEvent, type Outcome } from './op-backoff.ts'
+import { BackoffRegistry, chooseWithBackoff, fingerprintOf, outcomeClassOf, PAGE_AFTER, PAGE_AGE_S, QUIET_S, ROUTINE_MAX_S, SAFETY_MAX_S, waitAfter, type BackoffEvent, type Outcome } from './op-backoff.ts'
 
 const MIN = 60n
 const T0 = 1_800_000_000n
@@ -177,6 +177,58 @@ describe('review of the second gate round (spec 016 r3)', () => {
     r.takeEvents()
     expect(r.persistable()[0]!.paged).toBe(true)
     expect(new BackoffRegistry(r.persistable(), T0 + MIN).takeEvents()).toEqual([])
+  })
+})
+
+describe('gate round 3 (spec 016 r4)', () => {
+  /** A choice over a fixed order [exit, harvest]: the first key not excluded, as decide does. */
+  const ORDER = [REDUCE, HARVEST]
+  const choose = (r: BackoffRegistry, t: bigint) => chooseWithBackoff(r, t, (bl) => { const k = ORDER.find((x) => !bl.has(x)) ?? null; return { proposal: k, ...(k ? { candidateKey: k } : {}) } })
+
+  for (const period of [900n, 300n]) {
+    test(`P0: a failing exit never takes two reviews in a row from a healthy candidate, and is tried at least every other review (every ${period / 60n} min)`, () => {
+      const r = new BackoffRegistry()
+      const taken: string[] = []
+      for (let i = 0n; i < 40n; i++) {
+        const t = T0 + i * period
+        r.rearm(t, () => 'fp', new Set(['7']))
+        const key = choose(r, t).proposal!
+        taken.push(key)
+        r.note(key === REDUCE ? { ...fail(REDUCE, 'drain', 'EHG_SIM_REVERT') } : ok(HARVEST, 'harvest'), t, 'fp')
+      }
+      for (let i = 1; i < taken.length; i++) expect(taken[i] === REDUCE && taken[i - 1] === REDUCE).toBe(false)
+      // Tried again within its time cap plus one yield.
+      const tries = taken.flatMap((k, i) => (k === REDUCE ? [BigInt(i) * period] : []))
+      for (let i = 1; i < tries.length; i++) expect(tries[i]! - tries[i - 1]! <= SAFETY_MAX_S + 2n * period).toBe(true)
+      expect(taken.filter((k) => k === HARVEST).length).toBeGreaterThan(10)
+    })
+  }
+
+  test('P0: two failing exits and a healthy one behind: each failing one is tried again within its wait plus k + 2 reviews, the healthy one runs', () => {
+    const A = 'chain-exit|reduce|pool:A/B/500#7'
+    const B = 'chain-exit|reduce|pool:A/B/500#8'
+    const C = 'chain-exit|enter_swap|pool:A/B/500:B>A'
+    const r = new BackoffRegistry()
+    const taken: string[] = []
+    for (let i = 0n; i < 30n; i++) {
+      const t = T0 + i * 900n
+      const key = chooseWithBackoff(r, t, (bl) => { const k = [A, B, C].find((x) => !bl.has(x)) ?? null; return { proposal: k, ...(k ? { candidateKey: k } : {}) } }).proposal!
+      taken.push(key)
+      r.note(key === C ? ok(C, 'chain-exit') : fail(key, 'chain-exit', 'EHG_SIM_REVERT'), t, 'fp')
+    }
+    expect(taken.filter((k) => k === C).length).toBeGreaterThan(5)
+    for (const k of [A, B]) {
+      const at = taken.flatMap((x, i) => (x === k ? [i] : []))
+      // Its wait (at most one 15-min period here) plus the other failing key's turn and the healthy one's: 4 reviews.
+      for (let i = 1; i < at.length; i++) expect(at[i]! - at[i - 1]!).toBeLessThanOrEqual(4)
+    }
+  })
+
+  test('P1: a dormant episode (one failure, never tried again) never pages by age; it closes as quiet', () => {
+    const r = new BackoffRegistry()
+    r.note(fail(HARVEST, 'harvest', 'GAS_PRICE_OVER_CAP'), T0, 'fp')
+    for (let h = 1n; h <= 30n; h++) r.sweep(T0 + h * 3_600n)
+    expect(r.takeEvents()).toEqual([])
   })
 })
 

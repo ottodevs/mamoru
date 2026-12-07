@@ -25,7 +25,8 @@ export const QUIET_S = 86_400n
 /** OBK-O2: what an op's terminal code says about the op. */
 export type OutcomeClass = 'transport' | 'wait' | 'divergence' | 'verdict'
 
-const TRANSPORT: ReadonlySet<string> = new Set(['OBS_RPC_UNAVAILABLE', 'OBS_BLOCK_INCONSISTENT', 'EHG_OBSERVATION_STALE', 'EHG_OBSERVATION_REORGED', 'RECON_NONCE_CONSUMED_BY_OTHER', 'BRIDGE_JOURNAL_UNAVAILABLE'])
+// ACCT_*: the account itself (its gas reserve) holds every candidate alike: not a verdict on any one of them.
+const TRANSPORT: ReadonlySet<string> = new Set(['ACCT_GAS_RESERVE_LOW', 'OBS_RPC_UNAVAILABLE', 'OBS_BLOCK_INCONSISTENT', 'EHG_OBSERVATION_STALE', 'EHG_OBSERVATION_REORGED', 'RECON_NONCE_CONSUMED_BY_OTHER', 'BRIDGE_JOURNAL_UNAVAILABLE'])
 // OP_NONCE_MOVED: another op holds the nonce (a re-quote pin, #564): it ends by itself, so it waits rather than retry every review.
 const WAIT: ReadonlySet<string> = new Set(['OP_NONCE_MOVED', 'GAS_PRICE_OVER_CAP', 'INVENTORY_FULL', 'EHG_PRICE_DIVERGENCE', 'EHG_SWAP_IMPACT_OVER_LIMIT', 'EHG_TWAP_UNAVAILABLE', 'EHG_SIM_UNAVAILABLE', 'OP_DECISION_STALE', 'POLICY_PAUSED'])
 
@@ -74,6 +75,11 @@ export type BackoffEntry = {
    * between deciding a page and sending it pages again after the restart instead of never.
    */
   pageSent?: boolean
+  /**
+   * Spec 016 r4 (fairness): after each counted failure the key yields once: in the next review where another candidate
+   * that is not failing can act, that one goes first. A failing key never takes two reviews in a row from a healthy one.
+   */
+  owesYield?: boolean
 }
 
 export type BackoffEvent = { type: 'page' | 'recovered' | 'cleared'; entry: BackoffEntry; why?: 'subject-gone' | 'quiet' }
@@ -154,6 +160,19 @@ export class BackoffRegistry {
     return new Set([...this.map.values()].filter((e) => e.nextAt > now).map((e) => e.key))
   }
 
+  /** Spec 016 r4: keys due now that still owe a yield (asked first without them, see `chooseWithBackoff`). */
+  yielding(now: bigint): Set<string> {
+    return new Set([...this.map.values()].filter((e) => e.nextAt <= now && e.owesYield === true).map((e) => e.key))
+  }
+
+  /** Spec 016 r4: a review went to a candidate that is not failing: every key that stood aside for it has paid. */
+  paid(keys: Iterable<string>): void {
+    for (const k of keys) {
+      const e = this.map.get(k)
+      if (e) e.owesYield = false
+    }
+  }
+
   takeEvents(): BackoffEvent[] {
     const out = this.events
     this.events = []
@@ -181,6 +200,8 @@ export class BackoffRegistry {
       if (fp === e.fingerprint) continue
       e.fingerprint = fp
       if (e.nextAt > now) e.nextAt = now
+      // A change of its state is a reason to try it now, ahead of anything.
+      e.owesYield = false
       changed = true
     }
     return changed
@@ -202,11 +223,8 @@ export class BackoffRegistry {
         changed = true
         continue
       }
-      if (!e.paged && now - e.since >= PAGE_AGE_S[e.cls]) {
-        e.paged = true
-        this.events.push({ type: 'page', entry: { ...e } })
-        changed = true
-      }
+      // Review round 3: no page by age here. An episode that is only old (one failure, never tried again) is dormant, not
+      // failing; it pages by age only when it fails again (note), and closes as quiet otherwise.
     }
     return changed
   }
@@ -265,6 +283,7 @@ export class BackoffRegistry {
     e.grant = o.grant
     e.fingerprint = fingerprint
     e.nextAt = tried + waitAfter(cls, e.count, k === 'divergence')
+    e.owesYield = true
     this.map.set(o.key, e)
     if (!e.paged && (k === 'divergence' || e.verdicts >= PAGE_AFTER[cls] || now - e.since >= PAGE_AGE_S[cls])) {
       e.paged = true
@@ -280,3 +299,23 @@ export class BackoffRegistry {
     if (e.paged) this.events.push({ type, entry: { ...e }, ...(why ? { why } : {}) })
   }
 }
+
+/**
+ * Spec 016 r4, the choice with the backoff, as the engine makes it: first without the keys that wait (`blocked`) and
+ * those that owe a yield; when that offers something, it goes and the yielding keys have paid. Only when nothing else can
+ * act are the yielding keys offered (in the choice order). A yield is paid only to a candidate that is not failing, so
+ * with k failing keys a healthy one runs at least every k + 1 reviews and each failing one is tried within k + 1 too.
+ */
+export function chooseWithBackoff<D extends { proposal: unknown | null; candidateKey?: string }>(registry: BackoffRegistry, now: bigint, decideWith: (blocked: ReadonlySet<string>) => D): D {
+  const hard = registry.blocked(now)
+  const soft = registry.yielding(now)
+  if (soft.size === 0) return decideWith(hard)
+  const first = decideWith(new Set([...hard, ...soft]))
+  if (first.proposal) {
+    // Paid only to a candidate that is not failing itself: two failing keys never take turns past a healthy one.
+    if (!first.candidateKey || !registry.get(first.candidateKey)) registry.paid(soft)
+    return first
+  }
+  return decideWith(hard)
+}
+

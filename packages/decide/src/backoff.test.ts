@@ -179,6 +179,22 @@ describe('backoff inside the choice (spec 016 OBK-G)', () => {
     expect(reduceOf(o, conservadorLiveV6, pools, undefined, () => false, () => true).proposal).toBeNull()
   })
 
+  test('round 3 (P1-1): a candidate the preliminary gate holds is reported (key, code), so the engine can back it off; blocked, the next candidate is offered', () => {
+    const o0 = base(M, monadRegistry, [MONAD], { balances: { USDC: 0n, WMON: 10n ** 21n }, positions: [monPosition(50n)], release: { amount: 100n * USDC, chainId: 8453 } })
+    const sale = decide(o0, M)
+    expect(sale.origin).toBe('release')
+    // The sale's session gone: the gate holds the release's sale, every review, as before this change.
+    const o: Observation = { ...o0, sessions: o0.sessions.filter((x) => x.grant !== (sale.proposal as { grant: string }).grant) }
+    const held = decide(o, M)
+    expect(held.proposal).toBeNull()
+    expect(held.gated).toMatchObject({ key: sale.candidateKey, origin: 'release', code: 'SESSION_MISSING' })
+    // Without a backoff the decision is what it was (I7): only `gated` is reported beside it.
+    expect(held.reason).toBe('SESSION_MISSING')
+    // Once the engine backs that key off, the release takes its next step (here the reduce, under its own session).
+    const next = decide(o, M, { blocked: new Set([held.gated!.key]) })
+    expect(next.gated?.key ?? next.candidateKey).not.toBe(held.gated!.key)
+  })
+
   test('T-G7 / I3: every subset of each fixture\'s candidates blocked chooses the first candidate of the chain not blocked', () => {
     const fixtures: [Observation, PolicyVersion][] = [
       [twoHarvests(), conservadorLiveV6],

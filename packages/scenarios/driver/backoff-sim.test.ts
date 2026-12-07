@@ -9,7 +9,7 @@ import { conservadorLiveV6, DEFAULT_ENGINE_SETTINGS, grantKey, liveWmonUsdcMonad
 import { address, baseRegistry, entry, monadRegistry, type Registry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { classOf, decide, keyPool, type Observation, type PoolObs, type PositionObs } from '@mamoru/decide'
-import { BackoffRegistry, PAGE_AFTER, PAGE_AGE_S, ROUTINE_MAX_S, SAFETY_MAX_S } from './op-backoff.ts'
+import { BackoffRegistry, chooseWithBackoff, PAGE_AFTER, PAGE_AGE_S, ROUTINE_MAX_S, SAFETY_MAX_S } from './op-backoff.ts'
 
 const USDC = 1_000_000n
 const T0 = 1_800_000_000n
@@ -82,11 +82,11 @@ function order(obs: Observation, policy: PolicyVersion): string[] {
 }
 
 /** Seeds per fixture (each a week of reviews); BACKOFF_SIM_SEEDS raises it for a longer run by hand. */
-const SEEDS = Number(process.env.BACKOFF_SIM_SEEDS ?? 30)
+const SEEDS = Number(process.env.BACKOFF_SIM_SEEDS ?? 20)
 
 describe('T-SIM: decide and the backoff registry over 7 days of reviews', () => {
-  for (const f of FIXTURES) {
-    test(f.name, () => {
+  for (const f of FIXTURES) for (const period of [900n, 300n]) {
+    test(`${f.name}, reviews every ${period / 60n} min`, () => {
       const keys = order(f.obs, f.policy)
       expect(keys.length).toBeGreaterThan(1)
       for (let seed = 1; seed <= SEEDS; seed++) {
@@ -98,6 +98,8 @@ describe('T-SIM: decide and the backoff registry over 7 days of reviews', () => 
         }
         const reg = new BackoffRegistry()
         const lastTry = new Map<string, bigint>()
+        /** Per key: reviews in a row it took while failing and a candidate that was not failing could act. */
+        let prevFailingKey: string | null = null
         const pages = new Map<string, number>()
         let now = T0
         let opId = 0
@@ -109,10 +111,14 @@ describe('T-SIM: decide and the backoff registry over 7 days of reviews', () => 
             const obs = { ...f.obs, block: { ...f.obs.block, timestamp: t } }
             reg.rearm(t, () => 'fp', new Set(obs.positions.map((p) => p.tokenId.toString())))
             const blocked = reg.blocked(t)
-            const d = decide(obs, f.policy, { blocked })
-            // I3: the first key of the order that is not blocked, or a hold when every one is.
-            const first = keys.find((k) => !blocked.has(k))
-            expect(d.candidateKey).toBe(first)
+            const soft = reg.yielding(t)
+            const d = chooseWithBackoff(reg, t, (bl) => decide(obs, f.policy, { blocked: bl }))
+            // I3 (r4): the first key of the order neither waiting nor yielding; only when there is none, the first not waiting.
+            const firstFree = keys.find((k) => !blocked.has(k) && !soft.has(k))
+            expect(d.candidateKey).toBe(firstFree ?? keys.find((k) => !blocked.has(k)))
+            // Fairness (round 3, P0): a key that failed its last try never takes two reviews in a row while a candidate
+            // that is not failing could act.
+            if (d.candidateKey && d.candidateKey === prevFailingKey) expect(firstFree).toBeUndefined()
             // I2: an open release tries a release step, or holds because every one waits.
             if (f.release) {
               if (d.proposal) expect(d.origin).toBe('release')
@@ -126,11 +132,14 @@ describe('T-SIM: decide and the backoff registry over 7 days of reviews', () => 
               const cap = reg.get(k)!.cls === 'safety' ? SAFETY_MAX_S : ROUTINE_MAX_S
               expect(t - lastTry.get(k)! <= cap).toBe(true)
             }
+            if (!d.proposal) prevFailingKey = null
             if (!d.proposal) continue
-            const key = d.candidateKey!
+            const key: string = d.candidateKey!
             // I1 between real tries (review of the final round): the top candidate of the order, when it is a safety one, is
             // simulated again within its cap plus one review period (15 + 15 min), whatever the bursts in between.
-            if (key === keys[0] && classOf(d.origin!) === 'safety' && lastTry.has(key)) expect(t - lastTry.get(key)! <= SAFETY_MAX_S + 900n + 40n).toBe(true)
+            // I1 (r4): the top safety candidate is tried again within its time wait plus k + 2 reviews, k the other candidates
+            // that can be failing at once (each takes at most one turn, then one healthy review, then the grid).
+            if (key === keys[0] && classOf(d.origin!) === 'safety' && lastTry.has(key)) expect(t - lastTry.get(key)! <= SAFETY_MAX_S + BigInt(keys.length + 1) * period + 40n).toBe(true)
             lastTry.set(key, t)
             const beh = behaviour.get(key)!
             let success: boolean
@@ -148,6 +157,7 @@ describe('T-SIM: decide and the backoff registry over 7 days of reviews', () => 
             const tokenId = 'tokenId' in p && typeof p.tokenId === 'bigint' ? p.tokenId.toString() : null
             const o = { opId: `op-${++opId}`, key, origin: d.origin!, pool: keyPool(p), tokenId, grant: p.grant }
             reg.note(success ? { ...o, success: true } : { ...o, success: false, code, detail: code }, t, 'fp')
+            prevFailingKey = reg.get(key)?.owesYield ? key : null
             reg.sweep(t)
             for (const ev of reg.takeEvents()) {
               if (ev.type === 'page') {
@@ -155,6 +165,8 @@ describe('T-SIM: decide and the backoff registry over 7 days of reviews', () => 
                 // I4: a page only once its threshold is met, once per episode.
                 expect(ev.entry.paged).toBe(true)
                 expect(ev.entry.verdicts >= PAGE_AFTER[classOf(ev.entry.origin)] || ev.entry.code === 'EHG_COLLECT_DIVERGENCE' || t - ev.entry.since >= PAGE_AGE_S[classOf(ev.entry.origin)]).toBe(true)
+                // Round 3 (P1): a page only on a try (note), never from a dormant episode in the sweep.
+                expect(ev.entry.lastTry).toBe(t)
               } else {
                 expect(pages.get(ev.entry.key) ?? 0).toBeGreaterThan(0)
                 pages.set(ev.entry.key, (pages.get(ev.entry.key) ?? 0) - 1)
@@ -162,7 +174,7 @@ describe('T-SIM: decide and the backoff registry over 7 days of reviews', () => 
               expect(pages.get(ev.entry.key)! <= 1).toBe(true)
             }
           }
-          now += 900n
+          now += period
         }
         // Every open episode at its verdict threshold has paged.
         for (const e of reg.entries()) if (e.verdicts >= PAGE_AFTER[e.cls]) expect(e.paged).toBe(true)

@@ -465,7 +465,7 @@ Operator only for both:
 | 10 | The hold reason hid a blocked depeg exit, and reported a blocked drain under its cost floor | A blocked depeg exit holds `REVIEW_BACKOFF`. The drain asks about a reduce only after its floor and with liquidity to take, so a reduce that would not be proposed is never reported as waiting | backoff.test, T-G7 |
 
 Byte identity with the code before this change, on real data: T-REPLAY decides each logged review again with what it
-stepped over. 3,705 Base and 3,021 Monad reviews give the premise hash the live operator logged, every one.
+stepped over. 3,790 Base and 3,073 Monad reviews give the premise hash the live operator logged, every one.
 
 ## r3: second merge-gate round
 
@@ -479,4 +479,14 @@ stepped over. 3,705 Base and 3,021 Monad reviews give the premise hash the live 
 | A late inclusion of an old op could resolve a newer episode of the same key | A failed op remembers the episode it failed in; only that episode is resolved | op-backoff "late inclusion" |
 | A discard could be counted twice in `discardsLastHour` | Counted once per op | engine bookkeeping |
 | Kept by design: a bucket over its band whose excess is under the op cost stops the drain with `DECIDE_HARVEST_BELOW_COST`, blocked or not | That is the rule without any backoff (I7). A blocked candidate never changes it: the same review without the backoff would stop there too | — |
+
+## r4: third merge-gate round
+
+| Finding | Fix | Test |
+|---|---|---|
+| P0: with waits at or under one review period, a failing safety candidate was due at every review and took every review from everything behind it, other exits included | Fairness by yield: after each counted failure a key yields once. The engine asks the choice first without the keys that wait and those that owe a yield (`chooseWithBackoff`); when that offers a candidate that is not failing, it goes and the yields are paid. Only when nothing else can act is a yielding key offered. A failing key never takes two reviews in a row from a healthy one; with k keys failing at once, each is tried again within its time wait plus k + 2 reviews, and a healthy one runs at least every k + 1 | op-backoff "P0" at 15 and 5 min; T-SIM at both periods |
+| P1: the sweep paged dormant episodes by age (one failure, never tried again) | No page in the sweep. An old episode pages by age only when it fails again; a dormant one closes as quiet | op-backoff "dormant"; T-SIM (every page is on a try) |
+| P1-1: a candidate held by decide's own gate (a session missing, a price divergence) was never counted and never stepped over; in release mode the same step was chosen forever | `decide` reports the held candidate beside the decision (`gated`: key, origin, code). The engine counts it as a try that did not pass (its code's class), so it waits its backoff and the next candidate, or the release's next step, is offered. Account-level gate codes (`ACCT_*`) are not counted: they hold every candidate alike | backoff.test "gate holds" |
+
+I1 restated: a safety candidate is tried again within its time wait (at most 15 min) plus k + 2 reviews, k being the other candidates failing at the same time: 30 to 45 min at the 15-min period with one, 25 min at the 5-min period. Byte identity (I7) is unchanged: 3,790 Base and 3,073 Monad logged reviews decide the same.
 
