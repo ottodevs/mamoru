@@ -249,10 +249,11 @@ describe('review of PR 479', () => {
     expect(shown(monad.html)).not.toContain('data-testid="tab-skeleton"')
     expect(monad.html).toContain('Total value')
   })
-  test('flag off: no wrapper, no card, no example, no loading look while history loads', async () => {
+  test('flag off: nothing hidden in the frame, no card, no example, no loading look while history loads', async () => {
     for (const ops of [undefined, 'pending', 'error'] as const) {
       const { html } = await renderTab('/', fixtureSession, zero, [], { ops })
-      expect(html).not.toContain('frame-wrap')
+      // otto/mamoru#520: one wrapper on every tab (so Stats never remounts the frame); off, it hides nothing.
+      expect(html).toContain('<div class="frame-wrap">')
       expect(html).not.toContain('data-testid="deposit-first"')
       expect(shown(html)).not.toContain('data-testid="tab-skeleton"')
       expect(html).toContain('Total value')

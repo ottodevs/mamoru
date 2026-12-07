@@ -2274,30 +2274,14 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
       {exampleFrame && tab !== 'stats' ? exampleFrame.banner : null}
       {/* otto/mamoru#521 (Ot, 4 Dec): while the example shows, the deposit is its one action: the frame's notices and
           their buttons (signature, Start, restart, Leave Monad, retry) are hidden, kept mounted so a prepared step is not
-          lost, and come back as they were when the example closes. Flag off: no wrapper, the page is what it was. */}
-      {depositFirstOn ? (
-        <div className="frame-wrap" inert={example || quiet} hidden={example || quiet} data-example={example || undefined}>
-          {signBanner}
-          {startRow}
-          {leaveCard}
-          {frame}
-        </div>
-      ) : quiet ? (
-        // Kept mounted, hidden, so a prepared step is not lost on the way through Stats.
-        <div className="frame-wrap" inert hidden>
-          {signBanner}
-          {startRow}
-          {leaveCard}
-          {frame}
-        </div>
-      ) : (
-        <>
-          {signBanner}
-          {startRow}
-          {leaveCard}
-          {frame}
-        </>
-      )}
+          lost, and come back as they were when the example closes. otto/mamoru#520: the same on Stats, for everyone. One
+          wrapper on every tab, so switching to Stats (or the example opening) never remounts what it holds. */}
+      <div className="frame-wrap" inert={(depositFirstOn && example) || quiet} hidden={(depositFirstOn && example) || quiet} data-example={(depositFirstOn && example) || undefined}>
+        {signBanner}
+        {startRow}
+        {leaveCard}
+        {frame}
+      </div>
       {head}
       {tab === 'portfolio' ? (
         skeleton && !past ? (

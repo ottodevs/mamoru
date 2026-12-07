@@ -54,6 +54,7 @@
 
 /* The frame's notices keep their place; with the example open they are inert and read as paused. */
 .frame-wrap { display: contents; }
+.frame-wrap[hidden] { display: none; }
 .frame-wrap[data-example] > * { opacity: .55; }
 
 /* otto/mamoru#520: "See an example account" (flat, no 3D). The example's notice is the sign banner (sign-banner.css);
