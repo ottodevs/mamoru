@@ -43,7 +43,7 @@ import { diverges, swapMinimum, twapFloor as deviationFloor, twapTickAt } from '
 import { DEFAULT_BAND_FACTOR_BPS, decreaseMinsInRange, exitRange as v4ExitRange, oracleFromObserve, priceRange, swapBoundsInRange, type OracleRead, type PriceAnchor, type PriceRange } from '@mamoru/uniswap-v3/policy-bounds'
 import { applyPrincipal, harvestRow, ledgerTotal, positionEvents, type Pair, type SavingsLogRow } from '@mamoru/projector'
 import { MemoryJournal, type DecisionRecord, type OpRecord } from './journal.ts'
-import { BackoffRegistry, fingerprintOf, type BackoffEntry, type BackoffEvent } from './op-backoff.ts'
+import { BackoffRegistry, chooseWithBackoff, fingerprintOf, type BackoffEntry, type BackoffEvent } from './op-backoff.ts'
 
 /** Spec 007 (#151) T4: the two MamoruActionPolicy views precheck's mirror needs that are not already read for T3's
  * bounds (`swapBounds`/`decreaseMins`, which the engine never calls directly — see `@mamoru/uniswap-v3/policy-bounds`'s
@@ -147,16 +147,6 @@ function revertIn(chain: unknown[]): boolean {
     if (typeof data === 'object' && data !== null && typeof (data as { data?: unknown }).data === 'string' && ((data as { data: string }).data.length > 2)) return true
     return /revert/i.test(String(details ?? '')) || /revert/i.test(String(message ?? ''))
   })
-}
-
-/**
- * Whether a proposal repeats the last discarded op (same premise): it is not proposed again until the premise changes.
- * otto/mamoru#392: not after a discard the provider caused (OBS_RPC_UNAVAILABLE, #357): that op was freed to be retried,
- * and a harvest's premise does not change between reviews. Live 12 Nov on Base: six accounts decided DECIDE_HARVEST on
- * every review with no op after one such discard.
- */
-export function repeatsDiscard(last: Pick<OpRecord, 'premiseHash' | 'stateCode'> | undefined, premiseHash: string): boolean {
-  return !!last && last.premiseHash === premiseHash && last.stateCode !== 'OBS_RPC_UNAVAILABLE'
 }
 
 /**
@@ -399,21 +389,6 @@ const MAX_WAIT_BLOCKS = 32
  * of the upstream's 10,000-block log range.
  */
 export const HISTORY_IDLE_BLOCKS = 9_000n
-/** Live: after a bundler rejection that left the nonce unmoved, the same premise or kind+pool is not proposed again for this long. */
-export const UNINCLUDABLE_BACKOFF_SECONDS = 600n
-/**
- * otto/mamoru#401: the most a premise the bundler keeps rejecting is held back. Each rejection in a row of the same kind
- * and pool doubles the hold from UNINCLUDABLE_BACKOFF_SECONDS (10, 20, 40 min ...) up to this; an inclusion of that kind
- * and pool resets it. A Monad sleeve's swap refused at validation (AA23) was sent every ~15 minutes for days.
- */
-export const UNINCLUDABLE_BACKOFF_MAX_SECONDS = 6n * 3_600n
-
-/** otto/mamoru#401: the hold after the `n`th rejection in a row (n >= 1) of one kind and pool. */
-export function unincludableBackoff(n: number): bigint {
-  const wait = UNINCLUDABLE_BACKOFF_SECONDS * 2n ** BigInt(Math.min(Math.max(n, 1) - 1, 16))
-  return wait > UNINCLUDABLE_BACKOFF_MAX_SECONDS ? UNINCLUDABLE_BACKOFF_MAX_SECONDS : wait
-}
-
 export type EngineSession = {
   name: string
   grant: SessionGrant
@@ -632,6 +607,12 @@ export type EngineConfig = {
    */
   outOfRangeSeed?: { since: ReadonlyMap<bigint, bigint>; seenAt: bigint }
   /**
+   * otto/mamoru#569 (spec 016 OBK-P1/R2): the backoff registry as `onBackoff` last handed it over. Each key keeps its count,
+   * episode and paged flag and is due at `backoffSeedAt` (the first review's time is not known yet: 0 makes it due at once).
+   */
+  backoffSeed?: BackoffEntry[]
+  backoffSeedAt?: bigint
+  /**
    * otto/mamoru#358: each held position's history as read before a restart (`onHeldHistory`), by tokenId. A harvest
    * folds an entry only once a review found its last block still canonical; one that is not starts over. Absent: none.
    */
@@ -676,6 +657,8 @@ export function outOfRangeFromSeed(seed: NonNullable<EngineConfig['outOfRangeSee
 const CARRIED_STATES = new Set<OpRecord['state']>(['signed', 'submitted', 'included', 'pending_reconciliation'])
 
 export type EngineHooks = {
+  /** otto/mamoru#569 (spec 016 OBK-P1): the backoff registry changed; the operator stores it for the next process. */
+  onBackoff?: (entries: BackoffEntry[]) => void
   /** Lets one block pass on the fork. The engine itself never calls anvil methods. */
   waitBlock: () => Promise<void>
   /**
@@ -910,14 +893,13 @@ export class Engine {
   depositsAfter: bigint
   lastObservation?: Observation
   /**
-   * otto/mamoru#569 (spec 016): every candidate key with an open failure episode, its schedule and its page. PR A:
-   * observed and paged only; what decide is offered does not read it yet.
+   * otto/mamoru#569 (spec 016): every candidate key with an open failure episode, its schedule and its page. Seeded from
+   * before a restart with every key due (OBK-R2); handed to `onBackoff` when it changes (OBK-P1).
    */
-  private readonly backoffReg = new BackoffRegistry()
-  /** Live: premises the bundler rejected as unincludable, held back until `until` (block timestamp, seconds). */
-  private readonly backoff: { premiseHash: string; key: string; until: bigint }[] = []
-  /** otto/mamoru#401: bundler rejections in a row per kind and pool (`proposalKey`), for the doubling backoff. */
-  private readonly rejections = new Map<string, number>()
+  private readonly backoffReg: BackoffRegistry
+  private backoffSaved = ''
+  private discardsNoted = 0
+  private readonly discardsCounted = new Set<string>()
   /** Block timestamp of the last confirmed re-range, for the policy cooldown. */
   lastRerangeAt: bigint | null = null
   /** otto/mamoru#218: confirmed re-ranges (seeded, then appended on inclusion); handed to `decide` only when not empty. */
@@ -975,6 +957,7 @@ export class Engine {
     for (const op of cfg.carried ?? []) if (op.userOpHash && op.nonce !== undefined && op.prepareBlock !== undefined) this.released.push(op)
     for (const [name, series] of cfg.guardHistory?.series ?? []) this.guardSeries.set(name, series)
     this.outOfRangeSeed = cfg.outOfRangeSeed
+    this.backoffReg = new BackoffRegistry(cfg.backoffSeed ?? [], cfg.backoffSeed?.length ? cfg.backoffSeedAt ?? 0n : undefined)
     for (const [id, h] of heldHistoryFromSeed(cfg.heldHistorySeed, this.historyFromBlock)) this.heldHistory.set(id, h)
     // #218: a restart keeps the cooldown and the weekly count.
     for (const r of cfg.rerangeHistory ?? []) {
@@ -1268,7 +1251,17 @@ export class Engine {
     // otto/mamoru#569 (spec 016 OBK-O1, OBK-R1/R3): ops that ended since the last review (a settlement), then re-arm.
     this.noteBackoff(obs)
     this.backoffReg.rearm(obs.block.timestamp, (e) => this.backoffFingerprint(obs, e), new Set(obs.positions.map((p) => p.tokenId.toString())))
-    const decision = decide(obs, this.cfg.policy)
+    // otto/mamoru#569 (spec 016 OBK-G): the keys waiting out their backoff are stepped over inside the choice; nothing is
+    // held after it (the premise dedupe and #401's post-choice backoff are gone: their cases are counted outcomes).
+    // Spec 016 r4: a key that just failed yields once to any other candidate (chooseWithBackoff).
+    const decision = chooseWithBackoff(this.backoffReg, obs.block.timestamp, (blocked) => decide(obs, this.cfg.policy, { blocked }))
+    // Review round 3 (P1-1): a candidate the preliminary gate holds is a try that did not pass: counted (its code's class)
+    // so it waits its backoff and the next candidate is offered, instead of the same one being chosen every review.
+    if (decision.gated) {
+      const g = decision.gated
+      this.backoffReg.note({ opId: `gate-${decision.decisionId}`, key: g.key, origin: g.origin, pool: g.pool, tokenId: g.tokenId, grant: g.grant, triedAt: obs.block.timestamp, success: false, code: g.code, detail: 'held by the preliminary gate' }, obs.block.timestamp, this.backoffFingerprint(obs, { pool: g.pool, grant: g.grant, origin: g.origin }))
+    }
+    this.saveBackoff()
     // #101: report only when the set of rules that would fire changes, not on every review.
     const shadowSig = (decision.shadowRisk ?? []).map((r) => `${r.code}:${r.pool}:${r.window ?? ''}`).join(',')
     if (shadowSig !== this.shadowSig) {
@@ -1276,13 +1269,16 @@ export class Engine {
       this.hooks.onShadowRisk?.(decision.shadowRisk ?? [])
     }
     this.depositsAfter = obs.safeBlock.number > this.depositsAfter ? obs.safeBlock.number : this.depositsAfter
-    const key = decision.proposal ? proposalKey(decision.proposal) : ''
-    const backedOff = !!decision.proposal && this.backoff.some((b) => b.until > obs.block.timestamp && (b.premiseHash === decision.premiseHash || b.key === key))
-    const repeated = (!!decision.proposal && repeatsDiscard(this.journal.lastDiscarded(), decision.premiseHash)) || backedOff
-    const held = await heldBy(decision.proposal, repeated, this.cfg)
+    const held = await heldBy(decision.proposal, false, this.cfg)
     const record = this.journal.recordDecision(decision, held)
     if (!decision.proposal || held || this.cfg.decideOnly) return { kind: 'decided', observation: obs, record, op: null }
     const op = this.journal.propose(record, decision.proposal.grant)
+    // otto/mamoru#569 (spec 016 OBK-R1): the state this try runs on. A failure that settles later is stamped with it, so a
+    // change made while the op was pending (a renewal, a position, a retune) still re-arms the key.
+    if (op.backoffKey && op.backoffOrigin) {
+      op.backoffFingerprint = this.backoffFingerprint(obs, { pool: keyPool(decision.proposal), grant: decision.proposal.grant, origin: op.backoffOrigin })
+      op.backoffTriedAt = obs.block.timestamp
+    }
     const p = decision.proposal
     this.capFreeing = p.kind === 'rerange' || p.kind === 'reduce' || p.kind === 'harvest' || (p.kind === 'enter_swap' && p.tokenIn !== this.cfg.policy.savingsAsset)
     this.capSpending = !this.capFreeing
@@ -1293,6 +1289,7 @@ export class Engine {
     } finally {
       this.reportBridgeFailures()
       this.noteBackoff(obs)
+      this.saveBackoff()
     }
     return { kind: 'decided', observation: obs, record, op }
   }
@@ -1302,9 +1299,36 @@ export class Engine {
     return this.backoffReg.entries()
   }
 
+  /** otto/mamoru#569 (spec 016 OBK-V2): discarded ops told to the registry since the last call (any review, thrown or not). */
+  takeDiscards(): number {
+    const n = this.discardsNoted
+    this.discardsNoted = 0
+    return n
+  }
+
   /** otto/mamoru#569 (spec 016 OBK-E2/E3): pages and resolves since the last call, for the operator's alert path. */
   takeBackoffEvents(): BackoffEvent[] {
     return this.backoffReg.takeEvents()
+  }
+
+  /** OBK-P1: the registry to the operator when it changed since the last hand-over. A hook error never breaks a review. */
+  /** OBK-P1: hands the registry over now; the operator calls it right after it sent the pages (`takeBackoffEvents`). */
+  persistBackoff(): void {
+    this.saveBackoff()
+  }
+
+  private saveBackoff(): void {
+    if (!this.hooks.onBackoff) return
+    const entries = this.backoffReg.persistable()
+    const sig = JSON.stringify(entries, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v))
+    if (sig === this.backoffSaved) return
+    try {
+      this.hooks.onBackoff(entries)
+      // Only once it was handed over: a failed store is tried again at the next review.
+      this.backoffSaved = sig
+    } catch (e) {
+      console.error(`[engine] ${this.cfg.account}: backoff not handed over: ${thrownSummary(e)}`)
+    }
   }
 
   private backoffFingerprint(obs: Observation, e: Pick<BackoffEntry, 'pool' | 'grant' | 'origin'>): string {
@@ -1320,13 +1344,23 @@ export class Engine {
     try {
       const now = obs.block.timestamp
       for (const o of this.journal.ops) {
-        if (!o.backoffKey || !o.backoffOrigin || (o.state !== 'discarded' && o.state !== 'failed' && o.state !== 'confirmed')) continue
+        if (!o.backoffKey || !o.backoffOrigin) continue
+        // #140: an op settled unincludable whose bytes were included later: a success after all (once per op).
+        if (o.lateIncluded && o.included?.success !== false) this.backoffReg.lateSuccess(o.opId, o.backoffKey)
+        if ((o.state !== 'discarded' && o.state !== 'failed' && o.state !== 'confirmed') || this.backoffReg.seen(o.opId)) continue
+        if (o.state === 'discarded' && !this.discardsCounted.has(o.opId)) {
+          this.discardsCounted.add(o.opId)
+          this.discardsNoted++
+        }
+        // otto/mamoru#564: a mint freed for a re-quote is not a failure of its candidate: the re-quote is the next try.
+        // `requotePending` is set (true, then false once the pin settles) only on such an op.
+        if (o.requotePending !== undefined && o.stateCode === 'RECON_UNINCLUDABLE') continue
         const p = o.intent
         const pool = keyPool(p)
         const tokenId = 'tokenId' in p && typeof p.tokenId === 'bigint' ? p.tokenId.toString() : null
-        const base = { opId: o.opId, key: o.backoffKey, origin: o.backoffOrigin, pool, tokenId, grant: o.grantName }
+        const base = { opId: o.opId, key: o.backoffKey, origin: o.backoffOrigin, pool, tokenId, grant: o.grantName, ...(o.backoffTriedAt !== undefined ? { triedAt: o.backoffTriedAt } : {}) }
         const detail = this.journal.transitions.filter((t) => t.opId === o.opId).at(-1)?.detail ?? ''
-        this.backoffReg.note(o.state === 'confirmed' ? { ...base, success: true } : { ...base, success: false, code: o.stateCode, detail }, now, this.backoffFingerprint(obs, { pool, grant: o.grantName, origin: o.backoffOrigin }))
+        this.backoffReg.note(o.state === 'confirmed' ? { ...base, success: true } : { ...base, success: false, code: o.stateCode, detail }, now, o.backoffFingerprint ?? this.backoffFingerprint(obs, { pool, grant: o.grantName, origin: o.backoffOrigin }))
       }
       this.backoffReg.sweep(now)
     } catch (e) {
@@ -1554,7 +1588,6 @@ export class Engine {
     const receipt = await this.bundler.getUserOperationReceipt(hash)
     const receiptCheck = reconcileReceipt({ userOpHash: hash, sender: this.cfg.account, nonce }, ev, receipt)
     if (ev.sender.toLowerCase() !== this.cfg.account.toLowerCase() || ev.nonce !== nonce) throw new Error(`${op.opId}: UserOperationEvent of ${ev.sender} nonce ${ev.nonce} for our hash`)
-    this.rejections.delete(proposalKey(op.intent))
     this.requotes.delete(proposalKey(op.intent))
     j.move(
       op.opId,
@@ -1763,18 +1796,14 @@ export class Engine {
     if (!verdict) return
     if (verdict.to === 'included') {
       if (ev!.sender.toLowerCase() !== this.cfg.account.toLowerCase() || ev!.nonce !== op.nonce) throw new Error(`${op.opId}: UserOperationEvent of ${ev!.sender} nonce ${ev!.nonce} for our hash`)
-      this.rejections.delete(proposalKey(op.intent))
       this.requotes.delete(proposalKey(op.intent))
       return void this.journal.move(op.opId, 'included', 'OP_INCLUDED', { included: { blockNumber: ev!.blockNumber, blockHash: ev!.blockHash, txHash: ev!.txHash, success: ev!.success, actualGasCost: ev!.actualGasCost } }, 'found on chain after the bundler did not report it')
     }
     this.journal.move(op.opId, 'failed', verdict.code, {}, verdict.detail)
     if (verdict.code === 'RECON_UNINCLUDABLE') {
-      // otto/mamoru#401: the same kind and pool rejected again waits twice as long (up to UNINCLUDABLE_BACKOFF_MAX_SECONDS).
-      const key = proposalKey(op.intent)
-      const n = rejected ? (this.rejections.get(key) ?? 0) + 1 : 1
-      if (rejected) this.rejections.set(key, n)
-      this.requotes.delete(key)
-      this.backoff.push({ premiseHash: op.premiseHash, key, until: safe.timestamp + unincludableBackoff(n) })
+      // otto/mamoru#401, #569 (spec 016 OBK-O2): a rejected op is a counted failure of its candidate key; the backoff
+      // registry sets when it is offered again (noteBackoff at the next review).
+      this.requotes.delete(proposalKey(op.intent))
       // Its bytes can still be included (past the expiry they revert, but they spend the nonce): watched until then.
       this.released.push(op)
     }

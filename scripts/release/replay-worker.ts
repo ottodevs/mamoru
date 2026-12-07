@@ -22,7 +22,7 @@ const read = (f: string) => {
     return null
   }
 }
-type DecideMod = { decide: (obs: unknown, policy: unknown) => { kind: string; reason: string; code: string; proposal?: unknown } }
+type DecideMod = { decide: (obs: unknown, policy: unknown, backoff?: { blocked: ReadonlySet<string> }) => { kind: string; reason: string; code: string; proposal?: unknown } }
 type KeyMod = { proposalKey: (p: unknown) => string }
 const { decide } = (await import(join(candidate, 'packages/decide/src/index.ts'))) as DecideMod
 const { proposalKey } = (await import(join(candidate, 'packages/scenarios/driver/engine.ts'))) as KeyMod
@@ -71,7 +71,8 @@ for (const record of records) {
     continue
   }
   try {
-    const d = decide(record.obs, policy)
+    // otto/mamoru#569 (spec 016): the keys the live review stepped over, so the same choice is asked of the candidate.
+    const d = decide(record.obs, policy, Array.isArray(record.blocked) && record.blocked.length ? { blocked: new Set(record.blocked.filter((k) => typeof k === 'string')) } : undefined)
     results.push({ record, got: { kind: d.kind, reason: d.reason, code: d.code, proposal: d.proposal ? proposalKey(d.proposal) : null } })
   } catch (e) {
     results.push({ record, got: { error: String(e instanceof Error ? e.message : e).slice(0, 300) } })

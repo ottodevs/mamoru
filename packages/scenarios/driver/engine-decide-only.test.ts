@@ -49,6 +49,8 @@ function engine(decideOnly: boolean) {
     backoff: [],
     // otto/mamoru#569 (spec 016): the backoff registry the constructor sets up.
     backoffReg: new BackoffRegistry(),
+    discardsCounted: new Set(),
+    discardsNoted: 0,
     released: [],
     shadowSig: '',
     depositsAfter: 0n,

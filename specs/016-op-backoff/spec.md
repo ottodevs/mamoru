@@ -4,7 +4,7 @@
   and 2 (exact harvest accounting) shipped in #574 and are unchanged.
 - Related: #401 (bundler rejection backoff, folded in here), #392 (provider discards never deduped), #278 (release),
   #427 (chain exit), #525 (wait codes in /ops), #277 (one page per busy slot).
-- Status: r1, 7 Dec 2026.
+- Status: r2, 7 Dec 2026. r2 answers the first merge-gate round on the implementation (section at the end).
 - Delivery: PR A = observability only (OBK-O*, OBK-E*, OBK-V*): no change to what the engine chooses. PR B = the
   backoff inside the choice (OBK-K*, OBK-C*, OBK-S*, OBK-G*, OBK-R*, OBK-P*), stacked on A.
 
@@ -108,7 +108,8 @@ position or a vault (reduce, rerange, vault_redeem) come only from these origins
 exit's own sales and bridge.
 
 - **Schedule.** A failing safety candidate is retried at the next review for its first two failures in a row. Then the
-  wait is 5, 10, 20 min, capped at 30 min (OBK-S2).
+  wait is 5, 10 min, capped at 15 min (OBK-S2): a try runs inside a review, so two tries are at most 15 min plus one
+  review period apart, 30 min at the live period.
 - **Always a fresh simulation.** It never reaches a state where it is not simulated again.
 - **Paging.** It pages at its second counted failure (OBK-E2).
 - **Never blocks anything.** While it waits out its short backoff, the choice moves to the next candidate (OBK-G).
@@ -207,7 +208,7 @@ persists the registry.
 - **OBK-S1. Routine.** Wait after the n-th counted failure in an episode:
   `min(10 min × 2^(n−1), 6 h)`. `EHG_COLLECT_DIVERGENCE` jumps to the cap at once (spec 015 HEA-R3: it halts that
   harvest).
-- **OBK-S2. Safety.** Wait after the n-th counted failure: 0 for n ≤ 2, then `min(5 min × 2^(n−3), 30 min)`.
+- **OBK-S2. Safety.** Wait after the n-th counted failure: 0 for n ≤ 2, then `min(5 min × 2^(n−3), 15 min)`.
 - **OBK-S3. Clock.** The observation's block timestamp. `blocked` = the keys whose `nextAt > now`. No jitter: a probe
   only runs inside the account's own review, whose timer already spreads the accounts.
 
@@ -264,8 +265,8 @@ persists the registry.
 
   | Class | Codes | Effect |
   |---|---|---|
-  | transport | `OBS_RPC_UNAVAILABLE`, `OBS_BLOCK_INCONSISTENT`, `EHG_OBSERVATION_STALE`, `RECON_NONCE_CONSUMED_BY_OTHER`, `OP_NONCE_MOVED` | Neither success nor failure: nothing changes; the key is due at the next review if it was due |
-  | wait | `GAS_PRICE_OVER_CAP`, `SESSION_*`, `INVENTORY_FULL`, `EHG_PRICE_DIVERGENCE`, `EHG_SWAP_IMPACT_OVER_LIMIT`, `EHG_TWAP_UNAVAILABLE`, `EHG_SIM_UNAVAILABLE`, `OP_DECISION_STALE`, `POLICY_PAUSED` | Counted for the schedule; pages only by age (OBK-E2) |
+  | transport | `OBS_RPC_UNAVAILABLE`, `OBS_BLOCK_INCONSISTENT`, `EHG_OBSERVATION_STALE`, `EHG_OBSERVATION_REORGED`, `RECON_NONCE_CONSUMED_BY_OTHER`, `BRIDGE_JOURNAL_UNAVAILABLE`; a mint freed for a re-quote (#564) is not counted either | Neither success nor failure: nothing changes; the key is due at the next review if it was due |
+  | wait | `OP_NONCE_MOVED`, `GAS_PRICE_OVER_CAP`, `SESSION_*`, `INVENTORY_FULL`, `EHG_PRICE_DIVERGENCE`, `EHG_SWAP_IMPACT_OVER_LIMIT`, `EHG_TWAP_UNAVAILABLE`, `EHG_SIM_UNAVAILABLE`, `OP_DECISION_STALE`, `POLICY_PAUSED` | Counted for the schedule; pages only by age (OBK-E2) |
   | divergence | `EHG_COLLECT_DIVERGENCE` | Counted; pages at once; routine wait jumps to the cap |
   | verdict | every other code, unknown codes included: `EHG_SIM_REVERT`, `EHG_SIM_DELTA_MISMATCH`, `AA_GAS_MARGIN_EXCEEDED`, `POLICY_DENIED_*`, `POLICY_NOT_ADMITTED`, `POLICY_PRICE_BAND`, `RECON_UNINCLUDABLE`, `EXEC_INNER_REVERT`, `CHAIN_REVERTED_EXECUTION`, … | Counted; pages at the class threshold |
 
@@ -323,7 +324,7 @@ persists the registry.
 | R4-1 a stuck proposal starves healthy positions | Harvest of position 7 backs off; position 8's harvest is due | The harvest list is filtered at collection (OBK-G1); position 8 is chosen in the same review | T-G1, T-SIM |
 | R4-2 a new failure streak goes unpaged | Three reverts, a gas wait, three more reverts | No streak reset: the gas wait is a counted wait inside the same episode, which paged at its second (safety) or third (routine) verdict and stays open until a success (OBK-E1) | T-E2 |
 | R7 an unchanged premise strands both harvests and the page | Quiet pool, harvest of 7 discarded, premise unchanged | No premise dedupe (OBK-G4). Harvest 7 is simulated, then waits its backoff, and harvest 8 is chosen meanwhile. Every try counts, so the third pages | T-G1, T-E1 |
-| R9-1 an exit stops after one simulation | Reduce discarded once with `EHG_SIM_REVERT`, premise unchanged | No premise dedupe; a safety key is retried at the next review for its first two failures, then at most every 30 min (OBK-S2) | T-S2, T-SIM I1 |
+| R9-1 an exit stops after one simulation | Reduce discarded once with `EHG_SIM_REVERT`, premise unchanged | No premise dedupe; a safety key is retried at the next review for its first two failures, then within 15 min plus one review period (OBK-S2) | T-S2, T-SIM I1 |
 | R9-2 a stuck routine sale blocks a release | Routine WMON sale backing off; the home Safe asks for USDC back | The release's sale has its own key (origin `release`) and class; if it fails too, the release steps to the next pool, then to a position's reduce, then to bridging what is free (OBK-K2, OBK-C1, OBK-G3) | T-G2, T-SIM I2 |
 | R9-3 a re-armed harvest is held again without a simulation | Another position's liquidity changes; the harvest's premise does not | A re-arm makes the key due and offered; it is counted again only after an op of it ran (OBK-O1, OBK-R1) | T-O1, T-R2 |
 | R9-4 a stuck allocation starves other buckets | Empty Base account; the Stable vault deposit backs off | The allocator checks each bucket's candidate in its order and steps to the next bucket (OBK-G1); WETH and cbBTC entries are offered | T-G4, T-REPLAY |
@@ -331,7 +332,7 @@ persists the registry.
 ## Invariants
 
 - **I1 (exits move).** For every safety key K that the choice would take if K were not blocked, K is simulated again
-  within `max(30 min, one review period)` of its last try. Any review held by the slot, a pause or the relayer is
+  within 15 min plus one review period (30 min at the live 15-min period) of its last try. Any review held by the slot, a pause or the relayer is
   excluded.
 - **I2 (releases move or page).** While a release is open, each review either tries one release step that is not
   blocked, or holds `REVIEW_BACKOFF` because every release step is blocked. A release step that fails twice in a row
@@ -353,7 +354,7 @@ persists the registry.
 ### Unit, registry (`packages/scenarios/driver/op-backoff.test.ts`, PR A)
 
 - **T-S1.** The routine schedule is 10, 20, 40, 80, 160, 320, 360 min. A divergence goes to 360 min at once.
-- **T-S2.** The safety schedule is 0, 0, 5, 10, 20, 30, 30 min.
+- **T-S2.** The safety schedule is 0, 0, 5, 10, 15, 15 min.
 - **T-O1.** Transport codes change nothing. A wait code counts but does not page before its age. A verdict counts.
   The same opId noted twice counts once.
 - **T-E1.** A routine key pages at the third verdict and never again in the episode. A safety key pages at the
@@ -368,7 +369,7 @@ persists the registry.
 - **T-P1 (property, seeded PRNG, 2,000 sequences of 200 events each).** Random keys of both classes, random outcomes
   (each code class), random re-arms and random gaps. Asserts:
   - I4 and I5;
-  - `nextAt − lastTry ≤ 30 min` for safety and `≤ 6 h` for routine (I6);
+  - `nextAt − lastTry ≤ 15 min` for safety and `≤ 6 h` for routine (I6);
   - a transport outcome never changes count or `nextAt`.
 
 ### Unit, choice (`packages/decide/src/backoff.test.ts`, PR B)
@@ -392,13 +393,14 @@ persists the registry.
 
 - **T-SIM.** `decide` plus the registry in a loop: 7 days of reviews every 15 min (and bursts of follow-ups 10 s
   apart).
-  - Observations: fixtures with a release, a chain exit, out-of-range positions, two harvests, idle volatile and free
-    USDC.
+  - Observations: fixtures with a release, a chain exit, harvests, drains, idle volatile and free USDC.
   - A seeded oracle gives each key a behaviour: always fails (verdict, wait or divergence), fails k times then
-    succeeds, transient, or succeeds. A success applies the op's effect to the observation.
-  - Asserts I1, I2, I3, I4 and I6 on every review, over 500 seeds.
+    succeeds, flaky (transport or revert), or succeeds. The observation does not change on a success, so every
+    candidate stays wanted for the whole week: the hardest case for starvation, since a healthy key above another
+    takes every review it is offered.
+  - Asserts I1, I2, I3, I4 and I6 on every review, over 30 seeds per fixture in CI (`BACKOFF_SIM_SEEDS` for longer runs by hand).
 
-### Real states (`scripts/release/backoff-replay.ts`, PR B, run by hand; results in `results/`)
+### Real states (`packages/scenarios/driver/backoff-replay.ts`, PR B, run by hand; results in `results/`)
 
 - **T-REPLAY.** Run over the live replay logs (`replay.log` of the Base and Monad operators, real accounts' observation
   and policy at each review). For each line:
@@ -409,14 +411,13 @@ persists the registry.
 
 ### Fork (PR B)
 
-- **T-FORK.** On an anvil Base fork at a recent block, the engine runs against a real account's Safe (read only, no
-  signing):
-  - The simulation path discards a forced failure (a test hook that turns one key's simulation into a revert).
-  - The engine then takes the next candidate in the next review.
-  - `/metrics.backoff` lists the key.
-
-  Where a real account cannot be driven without its session key, the e2e smoke set covers the operator path on its
-  forks.
+- **T-FORK.** The engine cannot run a real account's Safe on a fork without that account's session key, and a forced
+  failure would need a test hook in the simulation path. The work is covered from both sides instead:
+  - T-REPLAY runs `decide` with the backoff on the real accounts' observed states (results:
+    [`results/replay-2026-12-07.md`](results/replay-2026-12-07.md)).
+  - The operator's e2e smoke set (`cd apps/mamoru-operator && bun run e2e:smoke --policy`) runs the engine end to end
+    on anvil Base forks with lab accounts: observe, decide, simulate, send, settle and the bundler rejection path of
+    e2e-v5.
 
 ## Delivery
 
@@ -443,7 +444,76 @@ Operator only for both:
 
 ## Open questions for the owner
 
-1. **Schedules.** Routine 10 min doubling to 6 h; safety at once twice, then 5 min doubling to 30 min. Accept?
+1. **Schedules.** Routine 10 min doubling to 6 h; safety at once twice, then 5 min doubling to 15 min. Accept?
 2. **Safety pages.** Safety pages at the second failure in a row. Is that early enough for an exit, or too noisy?
 3. **Wait codes.** Wait codes (gas over cap, session missing, price divergence) page only by age: 24 h routine, 2 h
    safety. Accept?
+
+## r2: first merge-gate round on the implementation
+
+| # | Finding | Decision and fix | Test |
+|---|---|---|---|
+| 1 | A depeg exit can be offered during a release or chain exit; a release of dust with nothing free lets normal work run | Both are existing rules, kept: the depeg exit is itself a safety exit and outranks every mode (#278, #427); a release whose missing amount is under one op's worth, with nothing free, is no release in effect. I2 reads: a release tries a release step or a depeg exit, or holds `REVIEW_BACKOFF`. The replay checker now reads the mode from the observation, not from the first decision | T-REPLAY |
+| 2 | A blocked mint kept its pool's idle token from the idle sale; a live vault in backoff could hand the choice to a vault with no session | An entry waiting out its backoff keeps nothing for itself (`pendingMint` only for an admitted candidate). A vault with a live session that waits never hands the choice to one without a session: the bucket says `REVIEW_BACKOFF` and the next bucket is looked at (deposit and sweep) | T-G4, T-G7, T-SIM |
+| 3 | A blocked entry could veto a vault redeem through `redeemReturns`, unrecorded, so a replay decided otherwise | `redeemReturns` asks the allocation without the backoff: what freed savings are for does not depend on which entry waits now. The replay line keeps the keys a review stepped over (`blocked` = `Decision.skipped`), and deciding with exactly those gives the same decision | backoff.test "replay" |
+| 4 | A 30-min cap let two tries of an exit be 45 min apart at the 15-min period | The safety cap is 15 min; I1 is cap plus one review period. The simulation checks the time between real tries of the top safety candidate | T-S2, T-SIM |
+| 5 | A failure settling after a renewal or position change was stamped with the new state, consuming the re-arm | Each op carries the fingerprint of the observation it was decided on; its failure is stamped with that one, so a change made while it was pending re-arms the key | engine bookkeeping |
+| 6 | Discards before the simulation count; a counted unincludable op included later never resolved | A try is an op opened from a decision and run through the engine's pipeline against the current state. A discard before the simulation (a missing session, gas over cap, a moved nonce) is that pipeline's own verdict and counts; the wait codes among them page only by age. A failure whose op is included later (#140) closes the episode as recovered; a mint freed for a re-quote (#564) is not counted | op-backoff "late inclusion", engine "#564" |
+| 7 | A seeded episode could close as quiet before the new process tried it; transport-ending tries did not keep it alive | Quiet is counted from the latest of the end of the wait, the last try and the start of this process; a try ending in a transport fault is a try | op-backoff "seeded", "transport" |
+| 8 | A page could be stored as sent while the review threw before the operator read it | The operator drains pages and counts discards on the error path too (`takeDiscards`, `takeBackoffEvents`) | — |
+| 9 | A failed store of the registry was never retried | The engine marks a hand-over done only when it returned; the operator restores the old value when its save fails | — |
+| 10 | The hold reason hid a blocked depeg exit, and reported a blocked drain under its cost floor | A blocked depeg exit holds `REVIEW_BACKOFF`. The drain asks about a reduce only after its floor and with liquidity to take, so a reduce that would not be proposed is never reported as waiting | backoff.test, T-G7 |
+
+Byte identity with the code before this change, on real data: T-REPLAY decides each logged review again with what it
+stepped over. 3,790 Base and 3,073 Monad reviews give the premise hash the live operator logged, every one.
+
+## r3: second merge-gate round
+
+| Finding | Fix | Test |
+|---|---|---|
+| The replay checker read the release mode from the first decision (a depeg exit first hid it) | The mode is read from the observation: `releaseOf` (now exported) says whether a release is in effect, so a dust release with nothing free is not one | T-REPLAY |
+| The replay checker passed with decisions that differ from the logged ones | It fails on any premise that differs, unless `--allow-drift` says the build is known to differ | T-REPLAY |
+| A safety op that settled at a later review waited from that review, not from its try | Each op carries its try time (the decision's block time); the next wait runs from it, so a late-settled failure is due at once when its wait has passed | op-backoff "later review" |
+| A page decided but not yet sent could be stored as sent and lost on a restart | A page is stored as sent only after the operator took it (`persistable`, `persistBackoff` right after the alert lines); a seed with an unsent page past its threshold pages at start (a repeat is preferred to a loss) | op-backoff "stored as sent" |
+| A blocked first position whose cut was nothing stopped the pool's scan | A waiting position is as if absent (`waits`, asked without noting it); the first position that does not wait is the one the rule looks at, as before | backoff.test "drain" |
+| A late inclusion of an old op could resolve a newer episode of the same key | A failed op remembers the episode it failed in; only that episode is resolved | op-backoff "late inclusion" |
+| A discard could be counted twice in `discardsLastHour` | Counted once per op | engine bookkeeping |
+| Kept by design: a bucket over its band whose excess is under the op cost stops the drain with `DECIDE_HARVEST_BELOW_COST`, blocked or not | That is the rule without any backoff (I7). A blocked candidate never changes it: the same review without the backoff would stop there too | — |
+
+## r4: third merge-gate round
+
+| Finding | Fix | Test |
+|---|---|---|
+| P0: with waits at or under one review period, a failing safety candidate was due at every review and took every review from everything behind it, other exits included | Fairness by yield: after each counted failure a key yields once. The engine asks the choice first without the keys that wait and those that owe a yield (`chooseWithBackoff`); when that offers a candidate that is not failing, it goes and the yields are paid. Only when nothing else can act is a yielding key offered. A failing key never takes two reviews in a row from a healthy one; with k keys failing at once, each is tried again within its time wait plus k + 2 reviews, and a healthy one runs at least every k + 1 | op-backoff "P0" at 15 and 5 min; T-SIM at both periods |
+| P1: the sweep paged dormant episodes by age (one failure, never tried again) | No page in the sweep. An old episode pages by age only when it fails again; a dormant one closes as quiet | op-backoff "dormant"; T-SIM (every page is on a try) |
+| P1-1: a candidate held by decide's own gate (a session missing, a price divergence) was never counted and never stepped over; in release mode the same step was chosen forever | `decide` reports the held candidate beside the decision (`gated`: key, origin, code). The engine counts it as a try that did not pass (its code's class), so it waits its backoff and the next candidate, or the release's next step, is offered. Account-level gate codes (`ACCT_*`) are not counted: they hold every candidate alike | backoff.test "gate holds" |
+
+I1 restated: a safety candidate is tried again within its time wait (at most 15 min) plus k + 2 reviews, k being the other candidates failing at the same time: 30 to 45 min at the 15-min period with one, 25 min at the 5-min period. Byte identity (I7) is unchanged: 3,790 Base and 3,073 Monad logged reviews decide the same.
+
+## r5: fourth gate round
+
+The yield of r4 did not hold: when every candidate was failing or yielding it fell back to the plain order (the top
+failing key every review), it dropped a gated answer, and it settled yields before the op's outcome. r5 replaces it with
+turns, in `chooseWithBackoff` (`packages/scenarios/driver/op-backoff.ts`):
+
+- **No clock wait for safety keys.** A failing safety key is always due. Its turn comes 25 min after its last try
+  (`SAFETY_RETRY_S`). Routine keys keep their clock (10 min doubling to 6 h).
+- **Failing keys and other work alternate.** Right after a review that went to a failing key, the next review goes to
+  work that is not failing, whenever there is some. A failing key never takes two reviews in a row from other work, at
+  any review period.
+- **On a failing turn,** the failing key whose turn has come and that was tried least recently goes first. With only
+  failing keys, they are tried least recently tried first: none starved; with k of them, each is tried at least every
+  k reviews.
+- **A candidate held by decide's own gate** (`gated`) counts as an answer like a proposal: it is returned, and the
+  engine counts it.
+- **Account-level codes** (`ACCT_*`) are never a verdict on a candidate.
+
+I1 (r5): a failing safety candidate is tried again within 25 min plus two reviews per failing key. At the 15-min period
+with one failing exit and other work, that is every other review: 30 min. Healthy work runs at least every other review
+while it exists.
+
+Tests: op-backoff "P0" (one failing exit and a healthy candidate, at 15 and 5 min); "two failing exits and a healthy
+one"; "only failing safety keys, least recently tried first"; "a gated answer is returned". T-SIM at both periods checks
+that no failing key takes two reviews in a row from healthy work, that the healthy work chosen is the first in the order,
+that a key waiting on its clock is never chosen, and the I1 gap.
+

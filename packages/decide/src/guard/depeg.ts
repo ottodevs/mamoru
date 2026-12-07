@@ -45,12 +45,16 @@ export function depeggedPool(obs: Observation, policy: PolicyVersion): PoolObs |
  * then sell its non-savings token to savings, each sale no larger than `exitImpactBps` of impact allows. Null when
  * nothing is left to do, or the rest is under the op cost times the harvest factor.
  */
-export function depegExitOf(obs: Observation, policy: PolicyVersion, pool: PoolObs): ReduceProposal | EnterSwapProposal | null {
+export function depegExitOf(obs: Observation, policy: PolicyVersion, pool: PoolObs, admit: (p: ReduceProposal | EnterSwapProposal) => boolean = () => true): ReduceProposal | EnterSwapProposal | null {
   const rule = policy.depegGuard
   if (!rule || rule.action !== 'exit') return null
   const policyPools = new Set(policy.buckets.flatMap((b) => b.pools))
-  const p = obs.positions.find((x) => x.pool === pool.name && x.liquidity > 0n && isManaged(x, policy, policyPools))
-  if (p) return { kind: 'reduce', grant: anyKey(policy, 'manage-any', pool.name), pool: pool.name, tokenId: p.tokenId, liquidity: p.liquidity }
+  // otto/mamoru#569 (spec 016 OBK-G1): a position whose exit waits out its backoff leaves the next one to go, then the sale.
+  for (const p of obs.positions) {
+    if (p.pool !== pool.name || p.liquidity === 0n || !isManaged(p, policy, policyPools)) continue
+    const r: ReduceProposal = { kind: 'reduce', grant: anyKey(policy, 'manage-any', pool.name), pool: pool.name, tokenId: p.tokenId, liquidity: p.liquidity }
+    if (admit(r)) return r
+  }
   const savings = policy.savingsAsset
   const token = volatileOf(pool, savings)
   const held = obs.balances[token] ?? 0n
@@ -59,5 +63,6 @@ export function depegExitOf(obs: Observation, policy: PolicyVersion, pool: PoolO
   const room = depthOf(obs, { ...policy, depth: { maxImpactBps: rule.exitImpactBps, maxShareBps: 10_000 } }, pool, policy.range.widthTicksByPool?.[pool.name] ?? policy.range.widthTicks)?.sellRoom ?? 0n
   const amountIn = held < room ? held : room
   if (amountIn === 0n) return null
-  return { kind: 'enter_swap', grant: convertKey(policy, pool.name), pool: pool.name, tokenIn: token, tokenOut: savings, fee: pool.fee, amountIn }
+  const sale: EnterSwapProposal = { kind: 'enter_swap', grant: convertKey(policy, pool.name), pool: pool.name, tokenIn: token, tokenOut: savings, fee: pool.fee, amountIn }
+  return admit(sale) ? sale : null
 }

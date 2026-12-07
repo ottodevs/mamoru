@@ -7,11 +7,16 @@ import { classOf, type BackoffClass, type Origin } from '@mamoru/decide'
 export const ROUTINE_BASE_S = 600n
 /** OBK-S1: the most a routine key waits: the periodic half-open probe (spec 016 (b)). */
 export const ROUTINE_MAX_S = 6n * 3_600n
-/** OBK-S2: counted failures in a row of a safety key retried at the next review, with no wait. */
-export const SAFETY_FREE_TRIES = 2
-export const SAFETY_BASE_S = 300n
-/** OBK-S2: the most a safety key waits between two tries (spec 016 I1). */
-export const SAFETY_MAX_S = 1_800n
+/**
+ * OBK-S2 (r5): a failing safety key never waits on a clock: it is always due, and it is offered in the normal order once
+ * this long has passed since its last try ("overdue"). Before that it stands aside for any other candidate and is offered
+ * only when nothing else can act. At the 15-min review period that is every other review at most; at the 5-min one,
+ * every fifth. Under one review period of time, two periods of reviews: a failing exit never takes two reviews in a row
+ * from other work.
+ */
+export const SAFETY_RETRY_S = 1_500n
+/** Kept for the bounds in tests and docs: the most a failing safety key goes without a try while it would be chosen. */
+export const SAFETY_MAX_S = SAFETY_RETRY_S
 /** OBK-E2: counted verdict failures that page, per class. */
 export const PAGE_AFTER: Record<BackoffClass, number> = { routine: 3, safety: 2 }
 /** OBK-E2: an episode this old pages whatever its codes (a wait that never ends). */
@@ -22,12 +27,14 @@ export const QUIET_S = 86_400n
 /** OBK-O2: what an op's terminal code says about the op. */
 export type OutcomeClass = 'transport' | 'wait' | 'divergence' | 'verdict'
 
-const TRANSPORT: ReadonlySet<string> = new Set(['OBS_RPC_UNAVAILABLE', 'OBS_BLOCK_INCONSISTENT', 'EHG_OBSERVATION_STALE', 'RECON_NONCE_CONSUMED_BY_OTHER', 'OP_NONCE_MOVED'])
-const WAIT: ReadonlySet<string> = new Set(['GAS_PRICE_OVER_CAP', 'INVENTORY_FULL', 'EHG_PRICE_DIVERGENCE', 'EHG_SWAP_IMPACT_OVER_LIMIT', 'EHG_TWAP_UNAVAILABLE', 'EHG_SIM_UNAVAILABLE', 'OP_DECISION_STALE', 'POLICY_PAUSED'])
+// ACCT_*: the account itself (its gas reserve) holds every candidate alike: not a verdict on any one of them.
+const TRANSPORT: ReadonlySet<string> = new Set(['ACCT_GAS_RESERVE_LOW', 'OBS_RPC_UNAVAILABLE', 'OBS_BLOCK_INCONSISTENT', 'EHG_OBSERVATION_STALE', 'EHG_OBSERVATION_REORGED', 'RECON_NONCE_CONSUMED_BY_OTHER', 'BRIDGE_JOURNAL_UNAVAILABLE'])
+// OP_NONCE_MOVED: another op holds the nonce (a re-quote pin, #564): it ends by itself, so it waits rather than retry every review.
+const WAIT: ReadonlySet<string> = new Set(['OP_NONCE_MOVED', 'GAS_PRICE_OVER_CAP', 'INVENTORY_FULL', 'EHG_PRICE_DIVERGENCE', 'EHG_SWAP_IMPACT_OVER_LIMIT', 'EHG_TWAP_UNAVAILABLE', 'EHG_SIM_UNAVAILABLE', 'OP_DECISION_STALE', 'POLICY_PAUSED'])
 
 /** OBK-O2. Any code not named, an unknown one included, is a verdict on the op: it fails loud. */
 export function outcomeClassOf(code: string): OutcomeClass {
-  if (TRANSPORT.has(code)) return 'transport'
+  if (TRANSPORT.has(code) || code.startsWith('ACCT_')) return 'transport'
   if (code === 'EHG_COLLECT_DIVERGENCE') return 'divergence'
   if (WAIT.has(code) || code.startsWith('SESSION_')) return 'wait'
   return 'verdict'
@@ -40,9 +47,8 @@ export function waitAfter(cls: BackoffClass, n: number, divergence = false): big
     const w = ROUTINE_BASE_S * 2n ** BigInt(Math.min(Math.max(n, 1) - 1, 16))
     return w > ROUTINE_MAX_S ? ROUTINE_MAX_S : w
   }
-  if (n <= SAFETY_FREE_TRIES) return 0n
-  const w = SAFETY_BASE_S * 2n ** BigInt(Math.min(n - SAFETY_FREE_TRIES - 1, 16))
-  return w > SAFETY_MAX_S ? SAFETY_MAX_S : w
+  // r5: a safety key has no clock wait; its pace is set by `chooseWithBackoff` (overdue after SAFETY_RETRY_S).
+  return 0n
 }
 
 /** One key with an open failure episode. Times are block timestamps (seconds). */
@@ -65,12 +71,20 @@ export type BackoffEntry = {
   nextAt: bigint
   fingerprint: string
   paged: boolean
+  /**
+   * The page has been handed to the alert path (`takeEvents`). Stored as `paged` only once true, so a process stopped
+   * between deciding a page and sending it pages again after the restart instead of never.
+   */
+  pageSent?: boolean
 }
 
 export type BackoffEvent = { type: 'page' | 'recovered' | 'cleared'; entry: BackoffEntry; why?: 'subject-gone' | 'quiet' }
 
-/** A terminal op of a key: what `note` is told. `success` is a confirmed op (OBK-O1). */
-export type Outcome = { opId: string; key: string; origin: Origin; pool: string; tokenId: string | null; grant: string } & ({ success: true } | { success: false; code: string; detail: string })
+/**
+ * A terminal op of a key: what `note` is told. `success` is a confirmed op (OBK-O1). `triedAt`: when the op was tried
+ * (its decision's block time); the next wait runs from it, not from when its end was seen (a late settlement).
+ */
+export type Outcome = { opId: string; key: string; origin: Origin; pool: string; tokenId: string | null; grant: string; triedAt?: bigint } & ({ success: true } | { success: false; code: string; detail: string })
 
 /**
  * OBK-R1: what a key waits on to change, as a hash: the whole policy (canonical JSON, so a retune under the same id
@@ -103,15 +117,41 @@ export function stableJson(v: unknown): string {
 export class BackoffRegistry {
   private readonly map = new Map<string, BackoffEntry>()
   private readonly noted = new Set<string>()
+  /** Ops counted as a failure, with their key's episode: a late inclusion of one closes that episode only. */
+  private readonly failedOps = new Map<string, bigint>()
+  /** The first time this registry was asked anything: a quiet day is never counted from before this process. */
+  private firstNow: bigint | null = null
   private events: BackoffEvent[] = []
+  /** r5: the last review's op was a try of a failing key (the next one goes to other work when there is some). */
+  lastWentToFailing = false
+
+  /** r5: records whether the choice went to a failing key, and returns it. */
+  chose<D extends { candidateKey?: string; gated?: { key: string } }>(d: D): D {
+    const k = d.candidateKey ?? d.gated?.key
+    this.lastWentToFailing = k !== undefined && this.map.has(k)
+    return d
+  }
 
   /** OBK-R2: seeded entries (from before a restart) keep their count, episode and paged flag, and are due now. */
   constructor(seed: readonly BackoffEntry[] = [], now?: bigint) {
-    for (const e of seed) this.map.set(e.key, { ...e, ...(now !== undefined ? { nextAt: now } : {}) })
+    for (const e of seed) {
+      const entry: BackoffEntry = { ...e, ...(now !== undefined ? { nextAt: now } : {}), pageSent: e.paged }
+      this.map.set(e.key, entry)
+      // A page decided but not sent before the restart (stored unpaged): sent now if its threshold was met.
+      if (!entry.paged && (entry.verdicts >= PAGE_AFTER[entry.cls] || entry.code === 'EHG_COLLECT_DIVERGENCE')) {
+        entry.paged = true
+        this.events.push({ type: 'page', entry: { ...entry } })
+      }
+    }
   }
 
   entries(): BackoffEntry[] {
     return [...this.map.values()].map((e) => ({ ...e }))
+  }
+
+  /** What is stored for a restart (OBK-P1): `paged` only for a page already handed to the alert path. */
+  persistable(): BackoffEntry[] {
+    return [...this.map.values()].map(({ pageSent, ...e }) => ({ ...e, paged: e.paged && pageSent === true }))
   }
 
   get(key: string): BackoffEntry | undefined {
@@ -121,12 +161,17 @@ export class BackoffRegistry {
 
   /** OBK-S3: the keys waiting out their backoff at `now`. */
   blocked(now: bigint): Set<string> {
+    this.firstNow ??= now
     return new Set([...this.map.values()].filter((e) => e.nextAt > now).map((e) => e.key))
   }
 
   takeEvents(): BackoffEvent[] {
     const out = this.events
     this.events = []
+    for (const ev of out) {
+      const e = ev.type === 'page' ? this.map.get(ev.entry.key) : undefined
+      if (e && e.since === ev.entry.since) e.pageSent = true
+    }
     return out
   }
 
@@ -135,6 +180,7 @@ export class BackoffRegistry {
    * fingerprint changed is due now, its count kept. Returns whether anything changed.
    */
   rearm(now: bigint, fingerprint: (e: BackoffEntry) => string, heldTokenIds: ReadonlySet<string>): boolean {
+    this.firstNow ??= now
     let changed = false
     for (const [key, e] of this.map) {
       if (e.tokenId !== null && !heldTokenIds.has(e.tokenId)) {
@@ -156,19 +202,19 @@ export class BackoffRegistry {
    * Returns whether anything changed.
    */
   sweep(now: bigint): boolean {
+    this.firstNow ??= now
     let changed = false
     for (const [key, e] of this.map) {
-      const dueSince = e.nextAt > e.lastTry ? e.nextAt : e.lastTry
+      // Due since the end of its wait or its last try, and never before this process started (a seed is due at once).
+      let dueSince = e.nextAt > e.lastTry ? e.nextAt : e.lastTry
+      if (dueSince < this.firstNow) dueSince = this.firstNow
       if (now - dueSince >= QUIET_S) {
         this.close(key, 'cleared', 'quiet')
         changed = true
         continue
       }
-      if (!e.paged && now - e.since >= PAGE_AGE_S[e.cls]) {
-        e.paged = true
-        this.events.push({ type: 'page', entry: { ...e } })
-        changed = true
-      }
+      // Review round 3: no page by age here. An episode that is only old (one failure, never tried again) is dormant, not
+      // failing; it pages by age only when it fails again (note), and closes as quiet otherwise.
     }
     return changed
   }
@@ -178,7 +224,27 @@ export class BackoffRegistry {
    * nothing; any other code is a counted failure that sets the next try (OBK-S1/S2) and may page (OBK-E2).
    * Returns whether anything changed.
    */
+  /** Whether this op was already told (the caller skips building its outcome). */
+  seen(opId: string): boolean {
+    return this.noted.has(opId)
+  }
+
+  /**
+   * An op counted as a failure that was included after all (a late inclusion, #140): its episode closes as a success.
+   * Once per op.
+   */
+  lateSuccess(opId: string, key: string): boolean {
+    const since = this.failedOps.get(opId)
+    if (since === undefined) return false
+    this.failedOps.delete(opId)
+    // Only the episode that op failed in: a newer one of the same key is not resolved by an old op.
+    if (this.map.get(key)?.since !== since) return false
+    this.close(key, 'recovered')
+    return true
+  }
+
   note(o: Outcome, now: bigint, fingerprint: string): boolean {
+    this.firstNow ??= now
     if (this.noted.has(o.opId)) return false
     this.noted.add(o.opId)
     if (o.success) {
@@ -187,18 +253,26 @@ export class BackoffRegistry {
       return true
     }
     const k = outcomeClassOf(o.code)
-    if (k === 'transport') return false
+    if (k === 'transport') {
+      // Neither success nor failure, but a try: the key is not quiet (OBK-E1).
+      const cur = this.map.get(o.key)
+      if (cur && now > cur.lastTry) cur.lastTry = now
+      return false
+    }
     const cls = classOf(o.origin)
     const prev = this.map.get(o.key)
-    const e: BackoffEntry = prev ?? { key: o.key, origin: o.origin, cls, pool: o.pool, tokenId: o.tokenId, grant: o.grant, count: 0, verdicts: 0, code: o.code, detail: o.detail, since: now, lastTry: now, nextAt: now, fingerprint, paged: false }
+    // The try's own time (never later than now): a failure seen at a later review still waits from when it was tried.
+    const tried = o.triedAt !== undefined && o.triedAt < now ? o.triedAt : now
+    const e: BackoffEntry = prev ?? { key: o.key, origin: o.origin, cls, pool: o.pool, tokenId: o.tokenId, grant: o.grant, count: 0, verdicts: 0, code: o.code, detail: o.detail, since: tried, lastTry: tried, nextAt: tried, fingerprint, paged: false }
+    this.failedOps.set(o.opId, e.since)
     e.count += 1
     if (k !== 'wait') e.verdicts += 1
     e.code = o.code
     e.detail = o.detail
-    e.lastTry = now
+    if (tried > e.lastTry) e.lastTry = tried
     e.grant = o.grant
     e.fingerprint = fingerprint
-    e.nextAt = now + waitAfter(cls, e.count, k === 'divergence')
+    e.nextAt = tried + waitAfter(cls, e.count, k === 'divergence')
     this.map.set(o.key, e)
     if (!e.paged && (k === 'divergence' || e.verdicts >= PAGE_AFTER[cls] || now - e.since >= PAGE_AGE_S[cls])) {
       e.paged = true
@@ -213,4 +287,38 @@ export class BackoffRegistry {
     this.map.delete(key)
     if (e.paged) this.events.push({ type, entry: { ...e }, ...(why ? { why } : {}) })
   }
+}
+
+/**
+ * Spec 016 r5, the choice with the backoff, as the engine makes it.
+ * - A key waiting on its clock (routine) is never offered.
+ * - Failing keys and the rest take turns: right after a review that went to a failing key, the next review goes to
+ *   work that is not failing whenever there is some. A failing key never takes two reviews in a row from other work.
+ * - On a failing turn, the failing key whose turn has come and that was tried least recently goes first (routine: its
+ *   wait is over; safety: SAFETY_RETRY_S since its last try). k failing keys are each tried within about 2k reviews.
+ * - Nothing else can act: the failing keys are offered, least recently tried first.
+ * - A candidate held by decide's own gate (`gated`) is an answer like a proposal: the engine counts it.
+ */
+export function chooseWithBackoff<D extends { proposal: unknown | null; candidateKey?: string; gated?: { key: string } }>(registry: BackoffRegistry, now: bigint, decideWith: (blocked: ReadonlySet<string>) => D): D {
+  const hard = registry.blocked(now)
+  const due = registry.entries().filter((e) => e.nextAt <= now)
+  if (due.length === 0) return registry.chose(decideWith(hard))
+  const lru = (a: BackoffEntry, b: BackoffEntry) => (a.lastTry === b.lastTry ? (a.key < b.key ? -1 : 1) : a.lastTry < b.lastTry ? -1 : 1)
+  const dueKeys = due.map((e) => e.key)
+  const keyOf = (d: D) => d.candidateKey ?? d.gated?.key
+  const without = (k: string) => new Set([...hard, ...dueKeys.filter((x) => x !== k)])
+  if (!registry.lastWentToFailing) {
+    const turn = due.filter((e) => e.cls === 'routine' || now - e.lastTry >= SAFETY_RETRY_S).sort(lru)
+    for (const e of turn) {
+      const d = decideWith(without(e.key))
+      if (keyOf(d) === e.key) return registry.chose(d)
+    }
+  }
+  const healthy = decideWith(new Set([...hard, ...dueKeys]))
+  if (keyOf(healthy) !== undefined) return registry.chose(healthy)
+  for (const e of [...due].sort(lru)) {
+    const d = decideWith(without(e.key))
+    if (keyOf(d) !== undefined) return registry.chose(d)
+  }
+  return registry.chose(decideWith(hard))
 }

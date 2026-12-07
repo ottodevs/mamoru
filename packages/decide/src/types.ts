@@ -521,4 +521,11 @@ export type Decision = {
    */
   candidateKey?: string
   origin?: Origin
+  /** otto/mamoru#569 (spec 016 OBK-G1): candidate keys stepped over this review because they wait out their backoff. */
+  skipped?: string[]
+  /**
+   * Spec 016 r4: the candidate the preliminary gate held (no op opened), with the gate's code, for the engine's backoff.
+   * Outside the premise hash and the id. Absent when nothing was held, or when the displaced entry went instead.
+   */
+  gated?: { key: string; origin: Origin; code: ReasonCode; pool: string; tokenId: string | null; grant: string }
 }

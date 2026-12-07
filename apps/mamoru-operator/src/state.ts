@@ -286,6 +286,12 @@ export type AccountState = {
    */
   outOfRange?: { since: Record<string, string>; seenAt: string }
   /**
+   * otto/mamoru#569 (spec 016 OBK-P1): the engine's backoff registry (candidate keys with an open failure episode), so a
+   * restart keeps each key's count, episode and paged flag (a deploy does not page an open episode again). Times as
+   * decimal strings (block timestamps). Every key is due again in the new process (OBK-R2).
+   */
+  backoff?: StoredBackoff[]
+  /**
    * otto/mamoru#358: each held position's history as the engine read it (EngineConfig.heldHistorySeed), by tokenId, so a
    * restart does not read a Monad position's history from activation again. Amounts and blocks as decimal strings.
    */
@@ -425,3 +431,6 @@ export function stampVaultFeeFrom(store: Pick<StateStore, 'state' | 'save'>, liv
   store.save()
   return true
 }
+
+/** otto/mamoru#569 (spec 016 OBK-P1): one key of the engine's backoff registry as stored; bigints as decimal strings. */
+export type StoredBackoff = { key: string; origin: string; cls: string; pool: string; tokenId: string | null; grant: string; count: number; verdicts: number; code: string; detail: string; since: string; lastTry: string; nextAt: string; fingerprint: string; paged: boolean }

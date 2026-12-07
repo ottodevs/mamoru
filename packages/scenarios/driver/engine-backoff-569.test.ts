@@ -13,7 +13,7 @@ const obs = (ts: bigint, liquidity = 5n) => ({ positions: [{ tokenId: 7n, pool: 
 
 function setup() {
   const journal = new MemoryJournal()
-  const engine = Object.assign(Object.create(Engine.prototype) as object, { journal, cfg: { account: '0x00', policy: { policyId: 'p' } }, backoffReg: new BackoffRegistry() }) as unknown as Engine
+  const engine = Object.assign(Object.create(Engine.prototype) as object, { journal, cfg: { account: '0x00', policy: { policyId: 'p' } }, backoffReg: new BackoffRegistry(), discardsCounted: new Set(), discardsNoted: 0 }) as unknown as Engine
   const note = (o: Observation) => (engine as unknown as { noteBackoff: (o: Observation) => void }).noteBackoff(o)
   let n = 0
   const op = (keyed: boolean, end: 'discarded' | 'confirmed', code = 'EHG_SIM_DELTA_MISMATCH') => {
@@ -45,6 +45,16 @@ describe('engine backoff bookkeeping (spec 016 PR A)', () => {
     const { engine, note, op } = setup()
     op(false, 'discarded')
     op(true, 'discarded', 'OBS_RPC_UNAVAILABLE')
+    note(obs(1_000n))
+    expect(engine.backoffEntries()).toEqual([])
+  })
+
+  test('#564: a mint freed for a re-quote is not counted (the re-quote is its next try)', () => {
+    const { engine, note, op } = setup()
+    op(true, 'discarded')
+    const j = (engine as unknown as { journal: import('./journal.ts').MemoryJournal }).journal
+    const o = j.ops.at(-1)!
+    Object.assign(o, { state: 'failed', stateCode: 'RECON_UNINCLUDABLE', requotePending: true })
     note(obs(1_000n))
     expect(engine.backoffEntries()).toEqual([])
   })

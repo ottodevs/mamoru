@@ -248,7 +248,9 @@ export function bucketValues(obs: Observation, policy: PolicyVersion, policyPool
  * Safe. The freed savings flow to the under-weight buckets through the
  * normal entries. Below the op cost times the harvest factor it holds.
  */
-export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: ReadonlySet<string>, lab?: { skip?: ReadonlySet<string>; driftBps?: Partial<Record<string, number>>; emptied?: ReadonlySet<string> }): { code: ReasonCode | null; proposal: ReduceProposal | VaultRedeemProposal | null } {
+export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: ReadonlySet<string>, lab?: { skip?: ReadonlySet<string>; driftBps?: Partial<Record<string, number>>; emptied?: ReadonlySet<string> }, admit: (p: ReduceProposal | VaultRedeemProposal) => boolean = () => true, waits: (p: ReduceProposal) => boolean = () => false): { code: ReasonCode | null; proposal: ReduceProposal | VaultRedeemProposal | null } {
+  // `admit` (otto/mamoru#569, spec 016 OBK-G1): false for a candidate waiting out its backoff (and noted as stepped over);
+  // the next vault, position or bucket over its band is looked at instead. `waits` asks the same without noting it.
   if (!hasManageAny(policy)) return { code: null, proposal: null }
   // otto/mamoru#352: a vault of the policy that could not be read leaves the bucket weights unknown: nothing is reduced
   // on them. An unread vault no bucket names is outside the weights (it holds only cap room, capRoomOf).
@@ -271,7 +273,7 @@ export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: R
       const stable = b.value + credit
       if (stable * 10_000n <= b.target * 10_000n + total * drift) continue
       const over = stable - b.target
-      const r = vaultRedeemOf(obs, policy, b.bucket, over < b.value ? over : b.value)
+      const r = vaultRedeemOf(obs, policy, b.bucket, over < b.value ? over : b.value, admit)
       if (r.proposal) return r
       vaultCode ??= r.code
       continue
@@ -291,20 +293,31 @@ export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: R
     if (!b.pool || (leaving ? b.value === 0n : b.value * 10_000n <= b.target * 10_000n + total * drift)) continue
     const pool = obs.pools.find((x) => x.name === b.pool)
     const inPool = obs.positions.filter((x) => x.pool === b.pool && x.liquidity > 0n && isManaged(x, policy, policyPools))
-    // A bucket being left takes its largest position out first: dust in front of it would otherwise be all this ever
-    // looked at, and the bucket would never empty (two positions in a pool are not merged once its weight is 0).
-    const p = leaving && pool ? inPool.reduce<PositionObs | undefined>((best, x) => (!best || positionValue(x, pool, policy.savingsAsset) > positionValue(best, pool, policy.savingsAsset) ? x : best), undefined) : inPool[0]
-    if (!pool || !p) continue
+    if (!pool || inPool.length === 0) continue
     const excess = b.value - b.target
     if (excess * 10_000n <= opCostInSavings(obs, policy.savingsAsset) * BigInt(policy.harvest.costFactorBps)) {
       // Dust left in a pool being left is not worth its op, and must not hold the other buckets back (review of #153).
       if (leaving) continue
       return { code: 'DECIDE_HARVEST_BELOW_COST', proposal: null }
     }
-    const pv = positionValue(p, pool, policy.savingsAsset)
-    const liquidity = pv === 0n ? 0n : (p.liquidity * (excess < pv ? excess : pv)) / pv
-    if (liquidity === 0n) continue
-    return { code: 'STRATEGY_PREFERENCE_DEVIATION', proposal: { kind: 'reduce', grant: anyKey(policy, 'manage-any', pool.name), pool: pool.name, tokenId: p.tokenId, liquidity } }
+    // A bucket being left takes its largest position out first: dust in front of it would otherwise be all this ever
+    // looked at, and the bucket would never empty (two positions in a pool are not merged once its weight is 0). The
+    // sort is stable, so the first of equal positions goes first, as before.
+    const order = leaving ? [...inPool].sort((x, y) => { const vx = positionValue(x, pool, policy.savingsAsset); const vy = positionValue(y, pool, policy.savingsAsset); return vx === vy ? 0 : vy > vx ? 1 : -1 }) : inPool
+    // otto/mamoru#569 (spec 016 OBK-G1): a reduce waiting out its backoff gives way to the next position, then the next
+    // bucket. Only a reduce that would be proposed is asked about (never one below the floor or of no liquidity).
+    // A waiting position is as if absent: the first one that does not wait is the one the rule looks at, as before
+    // (a cut of nothing from it leaves this bucket, as it did).
+    for (const p of order) {
+      const pv = positionValue(p, pool, policy.savingsAsset)
+      const liquidity = pv === 0n ? 0n : (p.liquidity * (excess < pv ? excess : pv)) / pv
+      const cut: ReduceProposal = { kind: 'reduce', grant: anyKey(policy, 'manage-any', pool.name), pool: pool.name, tokenId: p.tokenId, liquidity }
+      if (liquidity === 0n) {
+        if (waits(cut)) continue
+        break
+      }
+      if (admit(cut)) return { code: 'STRATEGY_PREFERENCE_DEVIATION', proposal: cut }
+    }
   }
   return { code: vaultCode, proposal: null }
 }
@@ -316,7 +329,7 @@ export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: R
  * op cost times the harvest factor it holds, like a reduce. The redeem amount is in shares: the excess at the vault's
  * own rate, or every share when the excess is the whole holding.
  */
-export function vaultRedeemOf(obs: Observation, policy: PolicyVersion, bucket: string, excess: bigint): { code: ReasonCode | null; proposal: VaultRedeemProposal | null } {
+export function vaultRedeemOf(obs: Observation, policy: PolicyVersion, bucket: string, excess: bigint, admit: (p: VaultRedeemProposal) => boolean = () => true): { code: ReasonCode | null; proposal: VaultRedeemProposal | null } {
   const b = policy.buckets.find((x) => x.id === bucket)
   if (!b) return { code: null, proposal: null }
   const floor = opCostInSavings(obs, policy.savingsAsset) * BigInt(policy.harvest.costFactorBps)
@@ -335,7 +348,10 @@ export function vaultRedeemOf(obs: Observation, policy: PolicyVersion, bucket: s
     const cap = v.maxRedeem >= v.shares ? v.shares : (v.maxRedeem * 9_900n) / 10_000n
     const shares = sized < cap ? sized : cap
     if (shares === 0n) continue
-    return { code: 'STRATEGY_PREFERENCE_DEVIATION', proposal: { kind: 'vault_redeem', grant: grantKeyFor(policy, 'vault-supply', v.name) as `vault-supply:${string}`, bucket, pool: v.name, vault: v.name, shares, assets } }
+    const redeem: VaultRedeemProposal = { kind: 'vault_redeem', grant: grantKeyFor(policy, 'vault-supply', v.name) as `vault-supply:${string}`, bucket, pool: v.name, vault: v.name, shares, assets }
+    // otto/mamoru#569 (spec 016 OBK-G1): a vault whose redeem waits out its backoff leaves the next vault to pay.
+    if (!admit(redeem)) continue
+    return { code: 'STRATEGY_PREFERENCE_DEVIATION', proposal: redeem }
   }
   return { code: short ? 'DECIDE_WAIT_VAULT_LIQUIDITY' : null, proposal: null }
 }

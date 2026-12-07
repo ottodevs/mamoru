@@ -46,14 +46,15 @@ import { minOut, sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { twapTickAt } from '@mamoru/uniswap-v3/twap'
 import { SELF_RESERVE_DEADLINE_SECONDS, SELF_RESERVE_PROBE_USDC, SELF_RESERVE_TWAP_SECONDS, headTooOld, reserveExpired, selfReserveConfirmed, selfReservePlan, usdcForWeiAtTick } from './self-reserve.ts'
 import { Engine, engineGas, isTransportError, LAB_GAS_LIMITS, proposalKey, TIGHT_CALL_GAS, thrownSummary, v4EngineGas, type BridgeSigning, type EngineConfig, type EngineSession, type HeldHistory } from '@mamoru/scenarios/driver/engine.ts'
+import type { BackoffEntry } from '@mamoru/scenarios/driver/op-backoff.ts'
 import type { EngineSettingsSource } from './engine-settings.ts'
 import type { FleetTick } from './fleet-tick.ts'
 import { BRIDGE_MONAD_CHAIN_ID, type MonadBridge } from './bridge-monad.ts'
 import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from './money-map.ts'
 import type { GuardReadsState } from './guard-reads-state.ts'
 import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
-import type { BridgeLimit, Decision, Observation, PeerPositionObs, Proposal } from '@mamoru/decide'
-import { bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, RETURN_IDLE_BPS } from '@mamoru/decide'
+import type { BridgeLimit, Decision, Observation, Origin, PeerPositionObs, Proposal } from '@mamoru/decide'
+import { bucketValues, capRoomOf, classOf, DEFAULT_MIN_ENTRY, RETURN_IDLE_BPS } from '@mamoru/decide'
 import { isTerminal } from '@mamoru/journal'
 import type { RpcBudget } from './budget.ts'
 import { MAX_INVENTORY, POSITION_DUST_USDC, amountsForLiquidity, idleTokens, inUsdc, livePool, nativePricePool, positionUsdc, positionView, priceOf, readSafe, safeBalanceContracts, usdcPools, writeRefusal, type PoolPosition, type SafeRead } from './chain.ts'
@@ -78,7 +79,7 @@ import { SpendHold, SPEND_HOLD_PROBE_MS, isSpend, spendDenialOf } from './window
 import { clampHarvested, harvestedOf } from './harvested.ts'
 import { clampSavings, clipBooks, SAVINGS_ASSET, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsOut, type VaultRead } from './savings.ts'
 import { DEFAULT_SPONSOR, RESERVE_REFILLS_PER_DAY, SPONSOR_WINDOW_MS, activationRefusal, refillRefusal, monadSponsor, boundedSponsor, recentSponsored, sponsorRefusal, type SponsoredKind, type SponsorEntry, type SponsorPolicy } from './sponsorship.ts'
-import type { AccountState, ArmedActivation, RemoteSafeRecord, StateStore, StoredGrant, StoredOp } from './state.ts'
+import type { AccountState, ArmedActivation, RemoteSafeRecord, StateStore, StoredBackoff, StoredGrant, StoredOp } from './state.ts'
 import { poolDepthFor, type PoolDepthCache } from './pool-depth.ts'
 import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats.ts'
 import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
@@ -579,6 +580,28 @@ export function heldHistorySeedOf(o: AccountState['heldHistory']): EngineConfig[
 }
 
 /** Live wait rule: the stored out-of-range clock as the engine's seed; undefined when there is none or it does not parse. */
+/** otto/mamoru#569 (spec 016 OBK-P1): the registry as stored: bigints as decimal strings. */
+export function storedBackoffOf(entries: readonly BackoffEntry[]): StoredBackoff[] {
+  // The detail is free text from a simulation or a provider: stored redacted to one line, as /metrics serves it.
+  return entries.map((e) => ({ ...e, detail: redactedLine(e.detail), since: e.since.toString(), lastTry: e.lastTry.toString(), nextAt: e.nextAt.toString() }))
+}
+
+const ORIGINS: ReadonlySet<string> = new Set<Origin>(['depeg-exit', 'release', 'chain-exit', 'rerange', 'merge', 'drain', 'harvest', 'harvest-sale', 'sweep', 'idle-sale', 'entry'])
+
+/** otto/mamoru#569 (spec 016 OBK-P1): the stored registry back as the engine's seed; a malformed entry is dropped. */
+export function backoffSeedOf(stored: AccountState['backoff']): BackoffEntry[] {
+  if (!Array.isArray(stored)) return []
+  return stored.flatMap((e): BackoffEntry[] => {
+    try {
+      if (!e || typeof e.key !== 'string' || !ORIGINS.has(e.origin) || typeof e.pool !== 'string' || typeof e.grant !== 'string' || typeof e.count !== 'number' || typeof e.paged !== 'boolean') return []
+      const origin = e.origin as Origin
+      return [{ key: e.key, origin, cls: classOf(origin), pool: e.pool, tokenId: typeof e.tokenId === 'string' ? e.tokenId : null, grant: e.grant, count: e.count, verdicts: typeof e.verdicts === 'number' ? e.verdicts : 0, code: String(e.code ?? ''), detail: String(e.detail ?? ''), since: BigInt(e.since), lastTry: BigInt(e.lastTry), nextAt: BigInt(e.nextAt), fingerprint: String(e.fingerprint ?? ''), paged: e.paged }]
+    } catch {
+      return []
+    }
+  })
+}
+
 export function outOfRangeSeedOf(o: AccountState['outOfRange']): EngineConfig['outOfRangeSeed'] {
   if (!o || typeof o !== 'object' || typeof o.seenAt !== 'string' || !o.since || typeof o.since !== 'object') return undefined
   try {
@@ -1512,8 +1535,8 @@ export class Operator {
    * health tracker (/metrics) and its events to the alert path: a page once per failure episode of a candidate key, and
    * a resolve when a paged episode closes. The detail is redacted to one line.
    */
-  private noteBackoff(acc: AccountState, engine: Engine, op: OpRecord | null): void {
-    if (op?.state === 'discarded') this.engineHealth.discarded(acc.accountKey)
+  private noteBackoff(acc: AccountState, engine: Engine): void {
+    for (let n = engine.takeDiscards(); n > 0; n--) this.engineHealth.discarded(acc.accountKey)
     const iso = (t: bigint) => new Date(Number(t) * 1000).toISOString()
     this.engineHealth.backoff(acc.accountKey, engine.backoffEntries().map((e) => ({ key: e.key, cls: e.cls, count: e.count, code: e.code, since: iso(e.since), nextAt: iso(e.nextAt), paged: e.paged, detail: redactedLine(e.detail) })))
     const tag = `engine ${acc.accountKey.slice(0, 8)}@${this.cfg.chainId}`
@@ -1525,6 +1548,8 @@ export class Operator {
       } else if (ev.type === 'recovered') logErr('[alert]', `${tag}: ${e.key} recovered: an op of it went through after ${e.count} failure${e.count === 1 ? '' : 's'}`)
       else logErr('[alert]', `${tag}: ${e.key} cleared (${ev.why === 'quiet' ? 'not tried for a day' : 'its position is gone'}) after ${e.count} failure${e.count === 1 ? '' : 's'}`)
     }
+    // OBK-P1: the pages just sent are stored as sent; one decided and not sent is sent again after a restart.
+    engine.persistBackoff()
   }
 
   /** GET /metrics `opsRecent` (otto/mamoru#129): the newest `limit` ops across every account, newest first,
@@ -10582,6 +10607,8 @@ export class Operator {
         rerangeHistory: rerangeHistoryOf(acc.ops, Math.floor(Date.now() / 1000)),
         ...(outOfRangeSeedOf(acc.outOfRange) ? { outOfRangeSeed: outOfRangeSeedOf(acc.outOfRange)! } : {}),
         ...(heldHistorySeedOf(acc.heldHistory) ? { heldHistorySeed: heldHistorySeedOf(acc.heldHistory)! } : {}),
+        // otto/mamoru#569 (spec 016 OBK-P1/R2): open failure episodes survive a restart; every key is due again at once.
+        ...(backoffSeedOf(acc.backoff).length ? { backoffSeed: backoffSeedOf(acc.backoff) } : {}),
       },
       {
         waitBlock: () => Bun.sleep(this.cfg.waitBlockMs),
@@ -10590,6 +10617,20 @@ export class Operator {
           if (!acc.managedTokenIds.includes(tokenId.toString())) acc.managedTokenIds.push(tokenId.toString())
           this.store.save()
           return this.manageSession(acc, tokenId, pool)
+        },
+        // otto/mamoru#569 (spec 016 OBK-P1): the backoff registry, stored when it changes.
+        onBackoff: (entries) => {
+          const stored = storedBackoffOf(entries)
+          if (JSON.stringify(stored) === JSON.stringify(acc.backoff ?? [])) return
+          const before = acc.backoff
+          acc.backoff = stored.length ? stored : undefined
+          try {
+            this.store.save()
+          } catch (e) {
+            // Not saved: put the old value back, so the next hand-over sees a difference and writes it again.
+            acc.backoff = before
+            throw e
+          }
         },
         // Live wait rule: the out-of-range clock survives a restart (the engine drops it after a long gap).
         onOutOfRange: (since, seenAt) => {
@@ -10805,6 +10846,7 @@ export class Operator {
                 obs: r.observation,
                 policy: engine.cfg.policy,
                 decision: { kind: d.kind, reason: d.reason, code: d.code, premiseHash: d.premiseHash, proposal: d.proposal ? proposalKey(d.proposal) : null },
+                ...(d.skipped?.length ? { blocked: d.skipped } : {}),
               }),
             )
             // otto/mamoru#277: an op that holds the slot for long (neither sent nor settled) pages ops once.
@@ -10813,7 +10855,7 @@ export class Operator {
             })
             // otto/mamoru#569 (spec 016 OBK-E2/E3, OBK-V2): discards counted; the engine's backoff registry for /metrics;
             // one page per failure episode of a candidate key, and one line when a paged episode closes.
-            safeMetrics(() => this.noteBackoff(acc, engine, o))
+            safeMetrics(() => this.noteBackoff(acc, engine))
             // otto/mamoru#278: Growth above its target and band on the remote Safe: ask it for the excess.
             safeMetrics(() => this.noteReturnBlocked(acc, d.returnDue))
             // otto/mamoru#523: asking the remote for money and refilling a reserve both send: never from a shadow.
@@ -10841,6 +10883,8 @@ export class Operator {
           // `e` goes to the classifier as it is: reading or coercing an odd thrown value here could itself throw.
           // otto/mamoru#358: with the JSON-RPC methods of a request that failed (a Monad harvest timed out on an unknown read).
           logErr(`[engine ${acc.accountKey}] review error:`, thrownSummary(e))
+          // otto/mamoru#569 (spec 016 OBK-E2): a review that threw after its op ended still pages and counts it.
+          safeMetrics(() => this.noteBackoff(acc, runner.engine))
           safeMetrics(() => this.engineHealth.record(acc.accountKey, false, 'REVIEW_ERROR', classifyEngineError('REVIEW_ERROR', e)))
           // otto/mamoru#454: a provider's transient error gets one quick follow-up (FOLLOW_UP_MS) instead of a whole review
           // period (5 min on Monad, past the redeploy's 4 min watch). Once per streak: a provider that keeps failing goes

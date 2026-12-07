@@ -8,7 +8,8 @@ import { baseRegistry, address, swapRouter02Abi } from '@mamoru/registry'
 import { precheck, SessionLedger } from '@mamoru/account/precheck'
 import { executeCallData, permissionIdOf, toSmartSession, useModeSignature } from '@mamoru/account/sessions'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { Engine, grantHasSwapDeadline, settleUnincluded, unincludableBackoff, type EngineSession } from './engine.ts'
+import { Engine, grantHasSwapDeadline, settleUnincluded, type EngineSession } from './engine.ts'
+import { candidateKey } from '@mamoru/decide'
 import type { OpRecord } from './journal.ts'
 
 const ACCOUNT = '0x00000000000000000000000000000000000000aa' as Address
@@ -210,7 +211,7 @@ describe('a rejected or unseen userOp is settled from the chain only (otto/mamor
 
   /** A live op of `e` in pending_reconciliation after a bundler rejection, signed with nonce 5. */
   function rejectedOp(e: Engine, expiresAt: bigint | null): OpRecord {
-    const decision = { decisionId: `0x${'aa'.repeat(32)}`, premiseHash: `0x${'bb'.repeat(32)}`, reason: 'DECIDE_ENTER_SWAP', proposal: enterSwap, observationRef: { block: 90n, hash: `0x${'cc'.repeat(32)}` }, policyRef: { version: policy.policyId } } as unknown as Decision
+    const decision = { decisionId: `0x${'aa'.repeat(32)}`, premiseHash: `0x${'bb'.repeat(32)}`, reason: 'DECIDE_ENTER_SWAP', proposal: enterSwap, observationRef: { block: 90n, hash: `0x${'cc'.repeat(32)}` }, policyRef: { version: policy.policyId }, candidateKey: candidateKey(enterSwap, 'entry'), origin: 'entry' } as unknown as Decision
     const op = e.journal.propose(e.journal.recordDecision(decision), enterSwap.grant)
     e.journal.move(op.opId, 'prepared', 'EHG_OK', { prepareBlock: 95n, permissionId: `0x${'dd'.repeat(32)}`, nonce: 5n, expiresAt })
     e.journal.move(op.opId, 'simulated', 'EHG_OK')
@@ -236,18 +237,24 @@ describe('a rejected or unseen userOp is settled from the chain only (otto/mamor
     await w.priv.resumePending()
     expect(w.engine.journal.op(op.opId)).toMatchObject({ state: 'failed', stateCode: 'RECON_UNINCLUDABLE' })
     expect(w.engine.journal.live).toBeNull()
-    expect((w.engine as unknown as { backoff: { premiseHash: string }[] }).backoff.map((b) => b.premiseHash)).toEqual([`0x${'bb'.repeat(32)}`])
+    // otto/mamoru#569 (spec 016 OBK-O2): a counted failure of its candidate key, told to the backoff registry at the next review.
+    noteAt(w.engine, 1_121n)
+    expect(w.engine.backoffEntries()).toMatchObject([{ key: candidateKey(enterSwap, 'entry'), count: 1, code: 'RECON_UNINCLUDABLE', nextAt: 1_121n + 600n }])
     expect(w.priv.released.map((o) => o.opId)).toEqual([op.opId])
   })
 
-  test('otto/mamoru#401: the same kind and pool rejected again waits twice as long, up to 6 h', async () => {
-    expect([1, 2, 3, 4, 5, 6, 7, 99].map(unincludableBackoff)).toEqual([600n, 1_200n, 2_400n, 4_800n, 9_600n, 19_200n, 21_600n, 21_600n])
+  /** What the engine does at the start of a review: the ops that ended are told to the backoff registry. */
+  function noteAt(e: Engine, timestamp: bigint): void {
+    ;(e as unknown as { noteBackoff: (o: unknown) => void }).noteBackoff({ positions: [], sessions: [], block: { number: 1n, timestamp } })
+  }
+
+  test('otto/mamoru#401, #569: the same candidate rejected again waits twice as long (spec 016 OBK-S1, up to 6 h)', async () => {
     const w = engineAt({ timestamp: 1_121n })
-    const until = () => (w.engine as unknown as { backoff: { until: bigint }[] }).backoff.map((b) => b.until)
     await (rejectedOp(w.engine, 1_120n), w.priv.resumePending())
-    expect(until()).toEqual([1_121n + 600n])
+    noteAt(w.engine, 1_121n)
     await (rejectedOp(w.engine, 1_120n), w.priv.resumePending())
-    expect(until()).toEqual([1_121n + 600n, 1_121n + 1_200n])
+    noteAt(w.engine, 1_121n)
+    expect(w.engine.backoffEntries()).toMatchObject([{ count: 2, nextAt: 1_121n + 1_200n }])
   })
 
   /** A UserOperationEvent log of `op`, in block 160 (at or below a safe head of 160). */

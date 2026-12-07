@@ -2,7 +2,7 @@
 // and a property test over random sequences (T-P1: invariants I4, I5, I6).
 import { describe, expect, test } from 'bun:test'
 import type { Origin } from '@mamoru/decide'
-import { BackoffRegistry, fingerprintOf, outcomeClassOf, PAGE_AFTER, PAGE_AGE_S, QUIET_S, ROUTINE_MAX_S, SAFETY_MAX_S, waitAfter, type BackoffEvent, type Outcome } from './op-backoff.ts'
+import { BackoffRegistry, chooseWithBackoff, fingerprintOf, outcomeClassOf, PAGE_AFTER, PAGE_AGE_S, QUIET_S, ROUTINE_MAX_S, SAFETY_MAX_S, waitAfter, type BackoffEvent, type Outcome } from './op-backoff.ts'
 
 const MIN = 60n
 const T0 = 1_800_000_000n
@@ -18,8 +18,8 @@ describe('schedule (OBK-S1, OBK-S2)', () => {
     expect([1, 2, 3, 4, 5, 6, 7, 30].map((n) => waitAfter('routine', n) / MIN)).toEqual([10n, 20n, 40n, 80n, 160n, 320n, 360n, 360n])
     expect(waitAfter('routine', 1, true)).toBe(ROUTINE_MAX_S)
   })
-  test('T-S2 safety: at once twice, then 5, 10, 20, 30, 30 min', () => {
-    expect([1, 2, 3, 4, 5, 6, 7, 40].map((n) => waitAfter('safety', n) / MIN)).toEqual([0n, 0n, 5n, 10n, 20n, 30n, 30n, 30n])
+  test('T-S2 (r5) safety: no clock wait; its pace is the 25-min turn of chooseWithBackoff', () => {
+    expect([1, 2, 3, 7, 40].map((n) => waitAfter('safety', n))).toEqual([0n, 0n, 0n, 0n, 0n])
   })
 })
 
@@ -106,6 +106,156 @@ describe('episodes and pages (OBK-E1..E3)', () => {
     r.note(fail(REDUCE, 'drain', 'GAS_PRICE_OVER_CAP'), T0 + PAGE_AGE_S.safety, 'fp')
     expect(r.takeEvents().map((e) => e.type)).toEqual(['page'])
     r.sweep(T0 + PAGE_AGE_S.safety + 60n)
+    expect(r.takeEvents()).toEqual([])
+  })
+})
+
+describe('review of the final round (spec 016 r2)', () => {
+  test('a failure counted for an op that is included later closes its episode as recovered', () => {
+    const r = new BackoffRegistry()
+    const ops = [fail(HARVEST, 'harvest', 'RECON_UNINCLUDABLE'), fail(HARVEST, 'harvest', 'RECON_UNINCLUDABLE'), fail(HARVEST, 'harvest', 'RECON_UNINCLUDABLE')]
+    for (const o of ops) r.note(o, T0, 'fp')
+    expect(r.takeEvents().map((e) => e.type)).toEqual(['page'])
+    expect(r.lateSuccess(ops[2]!.opId, HARVEST)).toBe(true)
+    expect(r.takeEvents().map((e) => e.type)).toEqual(['recovered'])
+    expect(r.lateSuccess(ops[2]!.opId, HARVEST)).toBe(false)
+  })
+
+  test('a seeded episode is never closed as quiet before the new process has had a day to try it', () => {
+    const r = new BackoffRegistry()
+    for (let i = 0; i < 3; i++) r.note(fail(HARVEST, 'harvest', 'EHG_SIM_REVERT'), T0, 'fp')
+    const seeded = new BackoffRegistry(r.entries(), 0n)
+    const boot = T0 + 25n * 3_600n
+    seeded.sweep(boot)
+    expect(seeded.get(HARVEST)).toBeDefined()
+    seeded.sweep(boot + QUIET_S)
+    expect(seeded.get(HARVEST)).toBeUndefined()
+  })
+
+  test('tries that end in a transport fault keep the episode from going quiet', () => {
+    const r = new BackoffRegistry()
+    r.note(fail(REDUCE, 'drain', 'EHG_SIM_REVERT'), T0, 'fp')
+    for (let h = 1n; h <= 30n; h++) {
+      r.note(fail(REDUCE, 'drain', 'OBS_RPC_UNAVAILABLE'), T0 + h * 3_600n, 'fp')
+      r.sweep(T0 + h * 3_600n)
+    }
+    expect(r.get(REDUCE)).toMatchObject({ count: 1 })
+  })
+})
+
+describe('review of the second gate round (spec 016 r3)', () => {
+  test('a late inclusion resolves only the episode its op failed in, never a newer one of the same key', () => {
+    const r = new BackoffRegistry()
+    const old = fail(HARVEST, 'harvest', 'RECON_UNINCLUDABLE')
+    r.note(old, T0, 'fp')
+    r.sweep(T0 + 10n * MIN + QUIET_S)
+    expect(r.get(HARVEST)).toBeUndefined()
+    const t1 = T0 + 2n * QUIET_S
+    for (let i = 0n; i < 3n; i++) r.note(fail(HARVEST, 'harvest', 'EHG_SIM_REVERT'), t1 + i * 3_600n, 'fp')
+    r.takeEvents()
+    expect(r.lateSuccess(old.opId, HARVEST)).toBe(false)
+    expect(r.get(HARVEST)).toMatchObject({ count: 3, paged: true })
+    expect(r.takeEvents()).toEqual([])
+  })
+
+  test('a failure seen at a later review waits from when its op was tried', () => {
+    const r = new BackoffRegistry()
+    const o = { ...fail(HARVEST, 'harvest', 'EHG_SIM_REVERT'), triedAt: T0 }
+    r.note({ ...o, opId: 'late-0' }, T0 + 30n * MIN, 'fp')
+    // First routine failure: 10 min from the try, so already due at the review (30 min later) that saw it.
+    expect(r.get(HARVEST)!.nextAt).toBe(T0 + 10n * MIN)
+    expect(r.blocked(T0 + 30n * MIN).has(HARVEST)).toBe(false)
+  })
+
+  test('a page is stored as sent only once handed over; one decided and not sent is sent again after a restart', () => {
+    const r = new BackoffRegistry()
+    for (let i = 0; i < 3; i++) r.note(fail(HARVEST, 'harvest', 'EHG_SIM_REVERT'), T0, 'fp')
+    expect(r.persistable()[0]!.paged).toBe(false)
+    const lost = new BackoffRegistry(r.persistable(), T0 + MIN)
+    expect(lost.takeEvents().map((e) => e.type)).toEqual(['page'])
+    expect(lost.persistable()[0]!.paged).toBe(true)
+    r.takeEvents()
+    expect(r.persistable()[0]!.paged).toBe(true)
+    expect(new BackoffRegistry(r.persistable(), T0 + MIN).takeEvents()).toEqual([])
+  })
+})
+
+describe('gate round 3 (spec 016 r4)', () => {
+  /** A choice over a fixed order [exit, harvest]: the first key not excluded, as decide does. */
+  const ORDER = [REDUCE, HARVEST]
+  const pick = (order: string[], bl: ReadonlySet<string>) => { const k = order.find((x) => !bl.has(x)); return k ? { proposal: k, candidateKey: k } : { proposal: null } }
+  const choose = (r: BackoffRegistry, t: bigint) => chooseWithBackoff(r, t, (bl) => pick(ORDER, bl))
+
+  for (const period of [900n, 300n]) {
+    test(`P0: a failing exit never takes two reviews in a row from a healthy candidate, and is tried at least every other review (every ${period / 60n} min)`, () => {
+      const r = new BackoffRegistry()
+      const taken: string[] = []
+      for (let i = 0n; i < 40n; i++) {
+        const t = T0 + i * period
+        r.rearm(t, () => 'fp', new Set(['7']))
+        const key = choose(r, t).proposal!
+        taken.push(key)
+        r.note(key === REDUCE ? { ...fail(REDUCE, 'drain', 'EHG_SIM_REVERT') } : ok(HARVEST, 'harvest'), t, 'fp')
+      }
+      for (let i = 1; i < taken.length; i++) expect(taken[i] === REDUCE && taken[i - 1] === REDUCE).toBe(false)
+      // Tried again within its 25-min turn plus one review.
+      const tries = taken.flatMap((k, i) => (k === REDUCE ? [BigInt(i) * period] : []))
+      for (let i = 1; i < tries.length; i++) expect(tries[i]! - tries[i - 1]! <= SAFETY_MAX_S + period).toBe(true)
+      expect(taken.filter((k) => k === HARVEST).length).toBeGreaterThan(10)
+    })
+  }
+
+  test('P0: two failing exits and a healthy one behind: each failing one is tried again within its wait plus k + 2 reviews, the healthy one runs', () => {
+    const A = 'chain-exit|reduce|pool:A/B/500#7'
+    const B = 'chain-exit|reduce|pool:A/B/500#8'
+    const C = 'chain-exit|enter_swap|pool:A/B/500:B>A'
+    const r = new BackoffRegistry()
+    const taken: string[] = []
+    for (let i = 0n; i < 30n; i++) {
+      const t = T0 + i * 900n
+      const key = chooseWithBackoff(r, t, (bl) => pick([A, B, C], bl)).proposal!
+      taken.push(key)
+      r.note(key === C ? ok(C, 'chain-exit') : fail(key, 'chain-exit', 'EHG_SIM_REVERT'), t, 'fp')
+    }
+    expect(taken.filter((k) => k === C).length).toBeGreaterThan(5)
+    for (const k of [A, B]) {
+      const at = taken.flatMap((x, i) => (x === k ? [i] : []))
+      // Failing turns alternate with the healthy one, least recently tried first: each failing one every 4 reviews.
+      for (let i = 1; i < at.length; i++) expect(at[i]! - at[i - 1]!).toBeLessThanOrEqual(4)
+    }
+  })
+
+  test('round 4: with only failing safety keys, they are tried least recently tried first, none starved', () => {
+    const keys = ['chain-exit|reduce|p#1', 'chain-exit|reduce|p#2', 'chain-exit|reduce|p#3', 'chain-exit|reduce|p#4']
+    for (const period of [900n, 300n]) {
+      const r = new BackoffRegistry()
+      const at = new Map<string, number[]>()
+      for (let i = 0; i < 60; i++) {
+        const t = T0 + BigInt(i) * period
+        const k = chooseWithBackoff(r, t, (bl) => pick(keys, bl)).proposal!
+        at.set(k, [...(at.get(k) ?? []), i])
+        r.note(fail(k, 'chain-exit', 'EHG_SIM_REVERT'), t, 'fp')
+      }
+      for (const k of keys) {
+        const xs = at.get(k)!
+        for (let i = 1; i < xs.length; i++) expect(xs[i]! - xs[i - 1]!).toBeLessThanOrEqual(keys.length)
+      }
+    }
+  })
+
+  test('round 4: a candidate held by the gate is an answer: it is returned (and counted by the engine), not passed over', () => {
+    const r = new BackoffRegistry()
+    r.note(fail(REDUCE, 'drain', 'EHG_SIM_REVERT'), T0, 'fp')
+    // Review 2: REDUCE stands aside; the next candidate is held by the gate: that decision is what comes back.
+    r.chose({ candidateKey: REDUCE })
+    const d = chooseWithBackoff(r, T0 + 900n, (bl) => (bl.has(REDUCE) ? { proposal: null, gated: { key: HARVEST } } : { proposal: REDUCE, candidateKey: REDUCE }))
+    expect(d).toEqual({ proposal: null, gated: { key: HARVEST } })
+  })
+
+  test('P1: a dormant episode (one failure, never tried again) never pages by age; it closes as quiet', () => {
+    const r = new BackoffRegistry()
+    r.note(fail(HARVEST, 'harvest', 'GAS_PRICE_OVER_CAP'), T0, 'fp')
+    for (let h = 1n; h <= 30n; h++) r.sweep(T0 + h * 3_600n)
     expect(r.takeEvents()).toEqual([])
   })
 })
@@ -205,8 +355,9 @@ describe('T-P1 property: random sequences of outcomes, re-arms and gaps', () => 
           const changed = r.note(fail(key, origin, code, key.includes('#') ? key.split('#')[1]! : null), now, 'fp')
           const after = r.get(key)
           if (outcomeClassOf(code) === 'transport') {
+            // A transport fault is a try (lastTry moves) and nothing else.
             expect(changed).toBe(false)
-            expect(after).toEqual(before)
+            expect(after === undefined ? undefined : { ...after, lastTry: before!.lastTry }).toEqual(before)
           } else {
             const m = model.get(key) ?? { pages: 0, verdicts: 0, counted: 0, since: now }
             m.counted++

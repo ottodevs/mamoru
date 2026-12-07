@@ -16,13 +16,14 @@ import { depthOf } from './depth/index.ts'
 import { anyKey, convertKey, idleConvertOf, isManaged, mergeOf, ratioConvertOf, reduceOf, rerangeOf } from './rerange/index.ts'
 import type { Decision, EnterSwapProposal, GateStep, GuardNote, Observation, Proposal, RerangeProposal, ShadowNote, ShadowRisk, VaultRedeemProposal } from './types.ts'
 import { capRoomOf, withinCap } from './cap.ts'
-import { candidateKey, type Origin } from './backoff.ts'
+import { candidateKey, keyPool, type Backoff, type Origin } from './backoff.ts'
 import { fitOpRoom } from './op-room.ts'
 import { inSavings, opCostInSavings } from './value.ts'
 import { poolStatsShadowRisk } from './shadow-pool-stats.ts'
 import { poolDepthShadowRisk } from './shadow-pool-depth.ts'
 
 export type * from './types.ts'
+export { releaseOf } from './release/index.ts'
 export { candidateKey, classOf, keyPool, SAFETY_ORIGINS, type Backoff, type BackoffClass, type Origin } from './backoff.ts'
 export { capRoomOf, placedOf, withinCap } from './cap.ts'
 export { estimateFees, harvestSaleOf, principalObs, reinvestFits, reinvestRoomOf, HARVEST_SALE_AGE_SECONDS, REINVEST_RESERVE_BPS } from './harvest/index.ts'
@@ -96,7 +97,38 @@ function inRange(tick: number, lower: number, upper: number): boolean {
  * FR-DEC-001: pure and deterministic. The same observation and policy give
  * the same decision, codes and trail, byte for byte.
  */
-export function decide(obs: Observation, given: PolicyVersion): Decision {
+/**
+ * `backoff` (otto/mamoru#569, spec 016 OBK-G): candidate keys that wait out their backoff this review. Every source of
+ * candidates steps over a blocked one and offers its next, before the choice; the choice order is unchanged and nothing
+ * is held after it. Absent or empty: the decision is byte for byte what it was (I7).
+ */
+export function decide(obs: Observation, given: PolicyVersion, backoff?: Backoff): Decision {
+  const blocked = backoff?.blocked.size ? backoff.blocked : null
+  /** Keys stepped over this review, reported beside the decision (never in its premise). */
+  const skipped: string[] = []
+  /** OBK-G1: true when `p` may be offered; a blocked one is noted and stepped over. */
+  const admit = (p: Proposal, origin: Origin): boolean => {
+    if (!blocked) return true
+    const key = candidateKey(p, origin)
+    if (!blocked.has(key)) return true
+    if (!skipped.includes(key)) skipped.push(key)
+    return false
+  }
+  /** One candidate: itself when admitted, else null. */
+  const offer = <T extends Proposal>(p: T | null | undefined, origin: Origin): T | null => (p && admit(p, origin) ? p : null)
+  /**
+   * A source that takes a set of pools to leave out: asked again without each pool whose candidate is blocked, so the
+   * next pool's candidate is offered (merge, harvest sale, idle sale).
+   */
+  const nextPool = <T extends Proposal>(ask: (skip: ReadonlySet<string>) => T | null, origin: Origin, base: ReadonlySet<string> = new Set()): T | null => {
+    const skip = new Set(base)
+    for (let tries = 0; tries <= obs.pools.length + 1; tries++) {
+      const p = ask(skip)
+      if (!p || admit(p, origin)) return p
+      skip.add(p.pool)
+    }
+    return null
+  }
   // otto/mamoru#212, #353: the cap limits only the new savings an entry places. Under target weights allocate takes the
   // room and reads everything else (total, targets, sales, returns) from the observation as it is; the fixed-weight
   // entries size from `entryObs`. Re-range, harvest, reduce, merges and idle sales read the observation as it is.
@@ -175,10 +207,18 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
         const r = rerangeOf(obs, policy, p, pool)
         if (r.code) codes.push(r.code)
         if (!within && !r.proposal && !rangeHold && r.code && RANGE_HOLD_CODES.has(r.code)) rangeHold = r.code
-        if (r.proposal) reranges.push(r.proposal)
+        // otto/mamoru#569 (OBK-G1): a re-range or a harvest waiting out its backoff says so and the next position's goes.
+        if (r.proposal) {
+          if (admit(r.proposal, 'rerange')) reranges.push(r.proposal)
+          else codes.push('REVIEW_BACKOFF')
+        }
         const h = harvestOf(p, pool, policy, est)
         codes.push(h.code)
-        if (h.proposal) harvests.push(manageAny ? { ...h.proposal, grant: convertKey(policy, pool.name) } : h.proposal)
+        const hp = h.proposal && manageAny ? { ...h.proposal, grant: convertKey(policy, pool.name) } : h.proposal
+        if (hp) {
+          if (admit(hp, 'harvest')) harvests.push(hp)
+          else codes.push('REVIEW_BACKOFF')
+        }
       }
     }
     positions.push({ tokenId: p.tokenId, codes })
@@ -205,7 +245,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   // otto/mamoru#215: the local entry a bridge took the review from, used when the bridge cannot go.
   let displaced: Proposal | undefined
   if (policy.allocation === 'target-weights') {
-    const a = allocate(held, policy, unsafeDeposit, frozen, room)
+    const a = allocate(held, policy, unsafeDeposit, frozen, room, (p) => admit(p, 'entry'))
     // Only where the next step has a live session: without one it never goes and the token would wait for ever.
     // A mint after a re-range runs under manage-any, as below.
     const live = (grant: string) => obs.sessions.some((s) => s.grant === grant && s.active && BigInt(s.validUntil) > obs.block.timestamp && (s.usesLeft ?? 1) > 0)
@@ -265,6 +305,11 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     const convert = ratioConvertOf(held, policy, b.preference, pool, safeSavings(held, policy))
     const e = convert ? { code: 'DECIDE_CONVERT' as const, proposal: convert } : enterBucket(entryObs, policy, b.preference, pool)
     if (remint && e.proposal?.kind === 'enter_mint') e.proposal = { ...e.proposal, grant: anyKey(policy, 'manage-any', pool.name) }
+    // otto/mamoru#569 (OBK-G1): an entry waiting out its backoff leaves the next bucket to enter.
+    if (e.proposal && !admit(e.proposal, 'entry')) {
+      buckets.push({ bucket: b.id, code: 'REVIEW_BACKOFF' })
+      continue
+    }
     buckets.push({ bucket: b.id, code: e.code })
     if (e.proposal) {
       enterEvaluated = true
@@ -289,18 +334,20 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   let releasing = false
   // otto/mamoru#569 (spec 016 OBK-K2): the rule the chosen proposal came from.
   let origin: Origin | null = null
+  /** Spec 016 r4: the candidate the preliminary gate held, reported beside the decision. */
+  let gatedOut: Decision['gated']
   if (obs.slot) {
     reason = 'DECIDE_SLOT_BUSY'
   } else if (obs.intents.paused) {
     reason = 'DECIDE_PAUSED'
   } else {
     // Lab (#101 round 3): the depeg exit goes before anything else.
-    const exit = depegged ? depegExitOf(obs, policy, depegged) : null
+    const exit = depegged ? depegExitOf(obs, policy, depegged, (p) => admit(p, 'depeg-exit')) : null
     const lab = depegged || policy.stagedExit || emptied.size > 0 ? { ...(depegged ? { skip: new Set([depegged.name]) } : {}), driftBps: stagedDrift, ...(emptied.size > 0 ? { emptied } : {}) } : undefined
     // otto/mamoru#220: a second position in a pool is folded into the other before fees or weights are looked at.
     // Never in a pool the guards hold still: depegged, frozen by a fall, or under a staged exit.
     const still = new Set([...(depegged ? [depegged.name] : []), ...policy.buckets.filter((b) => frozen.has(b.id) || stagedDrift[b.id] !== undefined).flatMap((b) => b.pools)])
-    const merge = exit || reranges.length ? null : mergeOf(obs, policy, policyPools, still)
+    const merge = exit || reranges.length ? null : nextPool((skip) => mergeOf(obs, policy, policyPools, skip), 'merge', still)
     if (merge) reranges.push(merge)
     // A frozen bucket's idle token waits where it is: the guard never turns a pause into a sell-back.
     const frozenPools = guards.filter((g) => frozen.has(g.bucket)).map((g) => g.pool)
@@ -310,15 +357,17 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     const keep = frozenPools.length ? new Set([...(pendingMint ?? []), ...frozenPools]) : pendingMint
     // otto/mamoru#107: the sale of harvested volatile goes right after the harvests, before reduce, idle sales and entries,
     // never through a pool the guards hold still.
-    const sale = exit || reranges.length || harvests.length || !obs.harvested ? null : harvestSaleOf(obs, policy, new Set([...frozenPools, ...policy.buckets.filter((b) => frozen.has(b.id)).flatMap((b) => b.pools)]))
+    const saleStill = new Set([...frozenPools, ...policy.buckets.filter((b) => frozen.has(b.id)).flatMap((b) => b.pools)])
+    const sale = exit || reranges.length || harvests.length || !obs.harvested ? null : harvestSaleOf(obs, policy, saleStill)
     if (sale) for (const w of sale.waits) buckets.push(w)
-    const sold = sale?.proposal ?? null
+    // otto/mamoru#569 (OBK-G1): a sale waiting out its backoff leaves the next pool's harvested token to be sold.
+    const sold = sale?.proposal ? nextPool((skip) => harvestSaleOf(obs, policy, skip).proposal, 'harvest-sale', saleStill) : null
     // otto/mamoru#413 (SAV-R2): pending savings go into the Stable vault, tagged savings, right after the harvest sale.
     const sweep = exit || reranges.length || harvests.length || sold ? null : savingsSweepOf(obs, policy, frozen)
     if (sweep?.wait) buckets.push(sweep.wait)
-    const swept = sweep?.proposal ?? null
+    const swept = offer(sweep?.proposal, 'sweep')
     // SAV-R4: the drain band reads the bucket books only, so it never redeems savings back to the pools.
-    let reduce = exit || reranges.length || harvests.length || sold || swept ? null : reduceOf(bucketObs(obs, given), policy, policyPools, lab)
+    let reduce = exit || reranges.length || harvests.length || sold || swept ? null : reduceOf(bucketObs(obs, given), policy, policyPools, lab, (p) => admit(p, 'drain'), (p) => !!blocked?.has(candidateKey(p, 'drain')))
     // otto/mamoru#400: the sweep fills the vault to just under the drain line, so its own interest (or a fall in the
     // other buckets) crosses it within minutes. A redeem whose savings the next allocation would only put back in a vault,
     // or leave idle, is not made: it would undo the sweep every review (5a7e0033, 13 Nov: 72 vault ops in a day). A
@@ -326,7 +375,8 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     if (reduce?.proposal?.kind === 'vault_redeem' && policy.allocation === 'target-weights' && redeemReturns(reduce.proposal)) reduce = { code: null, proposal: null }
     // otto/mamoru#210: a vault that cannot pay out its excess yet says so on its bucket.
     if (reduce?.code === 'DECIDE_WAIT_VAULT_LIQUIDITY') buckets.push({ bucket: 'stables', code: reduce.code })
-    const idleAt = (kept?: ReadonlySet<string>) => (exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, kept))
+    // otto/mamoru#569 (OBK-G1): an idle sale waiting out its backoff leaves the next pool's idle token to be sold.
+    const idleAt = (kept?: ReadonlySet<string>) => (exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : nextPool((skip) => idleConvertOf(held, policy, policyPools, skip), 'idle-sale', kept ?? new Set()))
     // otto/mamoru#552: under an exposure setting the token of a cut bucket is sold in slices the pool takes at the depth
     // sizing's impact, as the chain exit sells: a whole bucket never goes in one swap. A pool that cannot take its slice
     // now says so on its bucket and is stepped over, so the other bucket's token is not left waiting behind it.
@@ -349,9 +399,9 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     }
     // otto/mamoru#278: an open release (the home account wants savings back) is all this Safe does until it is sent.
     // Every pool of a frozen bucket, not only the guard's own, and the depegged one.
-    const release = releaseOf(obs, policy, policyPools, new Set([...frozenPools, ...policy.buckets.filter((b) => frozen.has(b.id)).flatMap((b) => b.pools)]))
+    const release = releaseOf(obs, policy, policyPools, new Set([...frozenPools, ...policy.buckets.filter((b) => frozen.has(b.id)).flatMap((b) => b.pools)]), (p) => admit(p, 'release'))
     // otto/mamoru#427: a chain being left does nothing but leave, after an open release (which sends savings home).
-    const leaving = release ? null : chainExitStep(obs, policy, policyPools)
+    const leaving = release ? null : chainExitStep(obs, policy, policyPools, (p) => admit(p, 'chain-exit'))
     if (release) {
       releasing = true
       proposal = exit ?? release.proposal
@@ -365,6 +415,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
       origin = exit ? 'depeg-exit' : 'chain-exit'
     } else {
       proposal = exit ?? reranges[0] ?? harvests[0] ?? sold ?? swept ?? reduce?.proposal ?? idle ?? entries[0] ?? null
+      // otto/mamoru#569 (OBK-G3): nothing to act on because every candidate waits out its backoff.
       reason = proposal === sold && sold ? 'DECIDE_HARVEST' : proposal ? PROPOSAL_CODE[proposal.kind] : holdReason()
       origin = !proposal ? null : proposal === exit ? 'depeg-exit' : proposal === reranges[0] ? (proposal.kind === 'rerange' && proposal.why === 'merge' ? 'merge' : 'rerange') : proposal === harvests[0] ? 'harvest' : proposal === sold ? 'harvest-sale' : proposal === swept ? 'sweep' : proposal === reduce?.proposal ? 'drain' : proposal === idle ? 'idle-sale' : 'entry'
     }
@@ -389,7 +440,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     trail.push(gate)
     // otto/mamoru#215: a bridge that cannot go now never starves the Base buckets: the entry it displaced goes instead.
     // otto/mamoru#410: that entry is cut to its pool's per-op room too, before its own gate.
-    const instead = gate.verdict !== 'GO' && proposal.kind === 'bridge_out' && displaced && !releasing ? fitted(displaced) : undefined
+    const instead = gate.verdict !== 'GO' && proposal.kind === 'bridge_out' && displaced && !releasing && admit(displaced, 'entry') ? fitted(displaced) : undefined
     if (instead !== undefined) {
       proposal = instead
       origin = 'entry'
@@ -401,6 +452,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
       }
     }
     if (proposal && gate.verdict !== 'GO') {
+      if (origin) gatedOut = { key: candidateKey(proposal, origin), origin, code: gate.reason, pool: keyPool(proposal), tokenId: 'tokenId' in proposal && typeof proposal.tokenId === 'bigint' ? proposal.tokenId.toString() : null, grant: proposal.grant }
       proposal = null
       reason = gate.reason
     }
@@ -413,6 +465,8 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     const savings = policy.savingsAsset
     const vaults = held.vaults?.map((v) => (v.name !== p.vault ? v : { ...v, shares: v.shares - p.shares, assets: v.assets - p.assets, maxWithdraw: v.maxWithdraw > p.assets ? v.maxWithdraw - p.assets : 0n, maxRedeem: v.maxRedeem > p.shares ? v.maxRedeem - p.shares : 0n }))
     const after: Observation = { ...held, balances: { ...held.balances, [savings]: (held.balances[savings] ?? 0n) + p.assets }, vaults }
+    // otto/mamoru#569: asked without the backoff. What the savings are for does not depend on which entry waits now, and a
+    // blocked key read here would not be in `skipped`, so a replay could not decide the same.
     const next = allocate(after, policy, unsafeDeposit, frozen, room).proposal
     if (!next || next.kind === 'vault_deposit') return true
     // An entry the preliminary gate would hold (no live session, an unknown pool) leaves the savings idle just the same.
@@ -428,7 +482,11 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
 
   function holdReason(): ReasonCode {
     if (unsafeDeposit) return 'OBS_DEPOSIT_UNSAFE'
+    // otto/mamoru#569 (OBK-G3): a candidate was there and waits out its backoff: that is why nothing acts. Before the
+    // depeg code when the depeg exit itself is the one waiting.
+    if (skipped.some((k) => k.startsWith('depeg-exit|'))) return 'REVIEW_BACKOFF'
     if (depegged) return 'RISK_DEPEG_PAIRED'
+    if (skipped.length > 0) return 'REVIEW_BACKOFF'
     if (managedOutOfRange > 0) return rangeHold ?? 'OBS_POSITION_OUT_OF_RANGE'
     // Spec 004: the app and /ops show that money waits because of a fall, not that nothing is to do.
     if (frozen.size > 0) return 'DECIDE_ENTRY_PAUSED_FALL'
@@ -452,7 +510,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   const premiseHash = hashOf(proposal?.kind === 'rerange' ? { ...body, proposal: premiseOf(proposal) } : body)
   // `waiting` moves with every price, so it is reported beside the decision and never part of its premise or id.
   // otto/mamoru#569 (spec 016 OBK-K1): beside the decision, never in its premise or id.
-  const chosen = proposal && origin ? { candidateKey: candidateKey(proposal, origin), origin } : {}
+  const chosen = { ...(proposal && origin ? { candidateKey: candidateKey(proposal, origin), origin } : {}), ...(skipped.length ? { skipped } : {}), ...(gatedOut ? { gated: gatedOut } : {}) }
   return { decisionId: hashOf({ observationRef, premiseHash }), premiseHash, observationRef, ...body, ...(waiting.length ? { waiting } : {}), ...(returnDue ? { returnDue } : {}), ...(shadowRisk.length ? { shadowRisk } : {}), ...chosen } as Decision
 }
 
