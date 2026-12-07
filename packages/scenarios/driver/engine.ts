@@ -1313,7 +1313,13 @@ export class Engine {
     // otto/mamoru#569 (HEA-B2, review of #575 round 4): stuck proposals are left out before the choice, so another
     // position's harvest (or the next candidate) is planned in their place instead of the review holding.
     this.pruneStuck(obs)
-    const decision = decide(obs, this.cfg.policy, (p) => this.stuckHolds(p))
+    const skip = (p: Proposal) => this.stuckHolds(p)
+    let decision = decide(obs, this.cfg.policy, skip)
+    // Merge gate, round 7: a proposal whose premise is the one its simulation just refused is not simulated again (the
+    // premise dedupe), so it never reached noteOutcome and its streak stayed at one: on a quiet pool it was held for good
+    // and starved the next position. Such a repeat counts as the same refusal once more; once it is stuck, the choice is
+    // made again without it.
+    if (this.countRepeat(decision, obs)) decision = decide(obs, this.cfg.policy, skip)
     // #101: report only when the set of rules that would fire changes, not on every review.
     const shadowSig = (decision.shadowRisk ?? []).map((r) => `${r.code}:${r.pool}:${r.window ?? ''}`).join(',')
     if (shadowSig !== this.shadowSig) {
@@ -1382,6 +1388,20 @@ export class Engine {
   /** HEA-B2: held while stuck on the same state (pruneStuck ran first this review); an exit never is. */
   private stuckHolds(p: Proposal): boolean {
     return this.stuckKeys.get(stuckKeyOf(p))?.holds === true
+  }
+
+  /**
+   * Merge gate, round 7: a decision that repeats the premise of the last discarded op, refused by a simulation verdict
+   * for the same proposal, is that refusal once more (nothing it was decided on changed). Counted like a new discard;
+   * true when that made the proposal stuck now, so the caller decides again without it.
+   */
+  private countRepeat(decision: Decision, obs: Observation): boolean {
+    const last = this.journal.lastDiscarded()
+    const p = decision.proposal
+    if (!p || !last || !repeatsDiscard(last, decision.premiseHash) || !SIM_VERDICT_CODES.has(last.stateCode) || stuckKeyOf(last.intent) !== stuckKeyOf(p)) return false
+    if (this.stuckHolds(p)) return false
+    this.noteOutcome(last, obs)
+    return this.stuckHolds(p)
   }
 
   /** HEA-B1/B2: counts this review's op outcome against its proposal (stuckKeyOf: kind, pool and position). */
