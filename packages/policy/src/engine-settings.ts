@@ -1,5 +1,7 @@
 import { isChainId } from '@mamoru/domain'
+import { oneAuthV4RemoteMonad } from './one-auth-v4.ts'
 import { FALL_FREEZE_DEFAULTS } from './policies.ts'
+import { liveWmonUsdcMonadV6 } from './policies-monad.ts'
 import type { LazyRerange, PolicyVersion } from './types.ts'
 
 /**
@@ -59,8 +61,9 @@ export type EngineSettings = {
    * reduced, its volatile token sold for the savings asset and the savings placed, all by the ordinary operations and
    * within the sessions the owner signed. 0 empties the pool buckets and keeps them empty (the brake); 6000 turns
    * 50/25/25 into 70/15/15. A bucket is reduced only past the usual 5-point drift band, so on v8 a share over 8000
-   * sells nothing by itself: it only makes later entries smaller. A policy without a Stable bucket (a remote sleeve)
-   * is not scaled. Absent = 10000, so older versions keep their hash.
+   * sells nothing by itself: it only makes later entries smaller. A policy without a Stable bucket (a remote sleeve:
+   * EXPOSURE_NOT_COVERED, the Monad WMON/USDC Safe) is not scaled at any share, and a Base account's remote bucket keeps
+   * its weight; `chainExit` is what exits Monad. Absent = 10000, so older versions keep their hash.
    */
   exposure?: { volatileBps: number }
 }
@@ -372,8 +375,10 @@ export function riskyChanges(from: EngineSettings, to: EngineSettings): string[]
   // otto/mamoru#552: less volatile weight sells part of every pool position; more buys it back at today's price.
   const xf = volatileExposureOf(from)
   const xt = volatileExposureOf(to)
-  if (xt < xf) out.push(xt === 0 ? 'every pool position is closed, its volatile token sold for USDC, and no new money goes into the pools' : `the volatile buckets are cut to ${xt / 100}% of their weight: positions are reduced and the token sold for USDC`)
-  if (xt > xf) out.push(`the volatile buckets go back to ${xt / 100}% of their weight: USDC buys the volatile tokens at the current price`)
+  // It scales only policies with a Stable bucket (`weightTargets`): the confirm screen names what it leaves as it is.
+  if (xt < xf) out.push(xt === 0 ? 'on every policy with a Stable bucket (the Base accounts) every pool position is closed, its volatile token sold for USDC, and no new money goes into those pools' : `on every policy with a Stable bucket (the Base accounts) the volatile buckets are cut to ${xt / 100}% of their weight: positions are reduced and the token sold for USDC`)
+  if (xt > xf) out.push(`on every policy with a Stable bucket (the Base accounts) the volatile buckets go back to ${xt / 100}% of their weight: USDC buys the volatile tokens at the current price`)
+  if (xt !== xf) out.push(exposureNotCoveredLine())
   if (!from.bridgeOut?.enabled && to.bridgeOut?.enabled) out.push('owners can move USDC from Ethereum to Base, and the relayer pays the Ethereum gas')
   if (from.depth && to.depth) {
     if (to.depth.impactBps > from.depth.impactBps) out.push('entries may move the pool price more')
@@ -487,6 +492,22 @@ export function volatileExposureOf(s: EngineSettings): number {
   const v = (s.exposure as { volatileBps?: unknown } | undefined)?.volatileBps
   const { min, max } = ENGINE_SETTINGS_BOUNDS.volatileBps
   return typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max ? v : max
+}
+
+/**
+ * otto/mamoru#552: whether `exposure` scales this policy. `weightTargets` gives the weight it frees to the Stable bucket,
+ * so a policy without one keeps its whole volatile weight at any share, 0 included.
+ */
+export function exposureCovers(p: Pick<PolicyVersion, 'buckets'>): boolean {
+  return p.buckets.some((b) => b.id === 'stables')
+}
+
+/** otto/mamoru#552: the live policies `exposure` does not reach (no Stable bucket): their Safes keep their volatile exposure. */
+export const EXPOSURE_NOT_COVERED: readonly string[] = [liveWmonUsdcMonadV6, oneAuthV4RemoteMonad].filter((p) => !exposureCovers(p)).map((p) => p.policyId)
+
+/** The confirm screen's line for what an exposure change leaves as it is. */
+function exposureNotCoveredLine(): string {
+  return `not covered: the Monad WMON/USDC sleeves (${EXPOSURE_NOT_COVERED.join(', ')}) have no Stable bucket and keep their whole WMON exposure, and a Base account's Monad bucket keeps its weight, so USDC can still be bridged to it; to leave Monad, exit chain 143`
 }
 
 /** Base (8453): the chain of every policy without `sourceChainId`. */
