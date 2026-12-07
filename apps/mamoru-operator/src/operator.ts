@@ -1548,6 +1548,8 @@ export class Operator {
       } else if (ev.type === 'recovered') logErr('[alert]', `${tag}: ${e.key} recovered: an op of it went through after ${e.count} failure${e.count === 1 ? '' : 's'}`)
       else logErr('[alert]', `${tag}: ${e.key} cleared (${ev.why === 'quiet' ? 'not tried for a day' : 'its position is gone'}) after ${e.count} failure${e.count === 1 ? '' : 's'}`)
     }
+    // OBK-P1: the pages just sent are stored as sent; one decided and not sent is sent again after a restart.
+    engine.persistBackoff()
   }
 
   /** GET /metrics `opsRecent` (otto/mamoru#129): the newest `limit` ops across every account, newest first,

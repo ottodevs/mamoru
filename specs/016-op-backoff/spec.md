@@ -465,5 +465,18 @@ Operator only for both:
 | 10 | The hold reason hid a blocked depeg exit, and reported a blocked drain under its cost floor | A blocked depeg exit holds `REVIEW_BACKOFF`. The drain asks about a reduce only after its floor and with liquidity to take, so a reduce that would not be proposed is never reported as waiting | backoff.test, T-G7 |
 
 Byte identity with the code before this change, on real data: T-REPLAY decides each logged review again with what it
-stepped over. 3,705 Base and 3,013 Monad reviews give the premise hash the live operator logged, every one.
+stepped over. 3,705 Base and 3,021 Monad reviews give the premise hash the live operator logged, every one.
+
+## r3: second merge-gate round
+
+| Finding | Fix | Test |
+|---|---|---|
+| The replay checker read the release mode from the first decision (a depeg exit first hid it) | The mode is read from the observation: `releaseOf` (now exported) says whether a release is in effect, so a dust release with nothing free is not one | T-REPLAY |
+| The replay checker passed with decisions that differ from the logged ones | It fails on any premise that differs, unless `--allow-drift` says the build is known to differ | T-REPLAY |
+| A safety op that settled at a later review waited from that review, not from its try | Each op carries its try time (the decision's block time); the next wait runs from it, so a late-settled failure is due at once when its wait has passed | op-backoff "later review" |
+| A page decided but not yet sent could be stored as sent and lost on a restart | A page is stored as sent only after the operator took it (`persistable`, `persistBackoff` right after the alert lines); a seed with an unsent page past its threshold pages at start (a repeat is preferred to a loss) | op-backoff "stored as sent" |
+| A blocked first position whose cut was nothing stopped the pool's scan | A waiting position is as if absent (`waits`, asked without noting it); the first position that does not wait is the one the rule looks at, as before | backoff.test "drain" |
+| A late inclusion of an old op could resolve a newer episode of the same key | A failed op remembers the episode it failed in; only that episode is resolved | op-backoff "late inclusion" |
+| A discard could be counted twice in `discardsLastHour` | Counted once per op | engine bookkeeping |
+| Kept by design: a bucket over its band whose excess is under the op cost stops the drain with `DECIDE_HARVEST_BELOW_COST`, blocked or not | That is the rule without any backoff (I7). A blocked candidate never changes it: the same review without the backoff would stop there too | — |
 

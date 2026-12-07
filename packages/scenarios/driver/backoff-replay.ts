@@ -10,7 +10,7 @@
 import { createReadStream, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { classOf, decide, type Decision, type Observation, type Origin } from '@mamoru/decide'
+import { classOf, decide, releaseOf, type Decision, type Observation, type Origin } from '@mamoru/decide'
 import type { PolicyVersion } from '@mamoru/policy'
 
 /** apps/mamoru-operator/src/replay-log.ts: one review's input, bigints as `{"$big": "…"}`. */
@@ -43,9 +43,10 @@ export function candidateChain(obs: Observation, policy: PolicyVersion, max = 40
   const origins: Origin[] = []
   const problems: string[] = []
   const mode = modeOf(obs, policy)
-  // A release that is dust with nothing free is no release (its first decision says so: not DECIDE_RELEASE*).
-  const first = decide(obs, policy)
-  const inMode = mode === 'release' ? first.reason.startsWith('DECIDE_RELEASE') || first.origin === 'release' : mode !== null
+  // A release that is dust with nothing free is no release in effect: the release planner itself says so (null), read
+  // from the observation, never from a decision (a depeg exit may come first).
+  const pools = new Set(policy.buckets.flatMap((b) => b.pools as readonly string[]))
+  const inMode = mode === 'release' ? releaseOf(obs, policy, pools) !== null : mode !== null
   for (let i = 0; i < max; i++) {
     const d: Decision = decide(obs, policy, { blocked })
     if (!d.proposal) return { origins, end: d.reason, problems }
@@ -115,5 +116,8 @@ if (import.meta.main) {
   console.log(`end of chains with a candidate: ${sorted(ends).map(([k, v]) => `${k}:${v}`).join(' ')}`)
   console.log(`candidates offered by origin: ${sorted(byOrigin).map(([k, v]) => `${k} ${v}`).join(', ')}`)
   console.log(`problems: ${problems.size === 0 ? 'none' : sorted(problems).map(([k, v]) => `${k} x${v}`).join('; ')}`)
-  process.exit(problems.size === 0 ? 0 : 1)
+  // A decision that differs from the logged one fails the check unless the build is known to differ (--allow-drift).
+  const drift = differs > 0 && !process.argv.includes('--allow-drift')
+  if (drift) console.log(`premise differs on ${differs} review(s): a change of the decision, or a build other than the one that logged them (--allow-drift)`)
+  process.exit(problems.size === 0 && !drift ? 0 : 1)
 }

@@ -143,6 +143,43 @@ describe('review of the final round (spec 016 r2)', () => {
   })
 })
 
+describe('review of the second gate round (spec 016 r3)', () => {
+  test('a late inclusion resolves only the episode its op failed in, never a newer one of the same key', () => {
+    const r = new BackoffRegistry()
+    const old = fail(HARVEST, 'harvest', 'RECON_UNINCLUDABLE')
+    r.note(old, T0, 'fp')
+    r.sweep(T0 + 10n * MIN + QUIET_S)
+    expect(r.get(HARVEST)).toBeUndefined()
+    const t1 = T0 + 2n * QUIET_S
+    for (let i = 0n; i < 3n; i++) r.note(fail(HARVEST, 'harvest', 'EHG_SIM_REVERT'), t1 + i * 3_600n, 'fp')
+    r.takeEvents()
+    expect(r.lateSuccess(old.opId, HARVEST)).toBe(false)
+    expect(r.get(HARVEST)).toMatchObject({ count: 3, paged: true })
+    expect(r.takeEvents()).toEqual([])
+  })
+
+  test('a failure seen at a later review waits from when its op was tried', () => {
+    const r = new BackoffRegistry()
+    const o = { ...fail(REDUCE, 'drain', 'EHG_SIM_REVERT'), triedAt: T0 }
+    for (let i = 0; i < 3; i++) r.note({ ...o, opId: `late-${i}` }, T0 + 30n * MIN, 'fp')
+    // Third safety failure: 5 min from the try, so already due at the review that saw it.
+    expect(r.get(REDUCE)!.nextAt).toBe(T0 + 5n * MIN)
+    expect(r.blocked(T0 + 30n * MIN).has(REDUCE)).toBe(false)
+  })
+
+  test('a page is stored as sent only once handed over; one decided and not sent is sent again after a restart', () => {
+    const r = new BackoffRegistry()
+    for (let i = 0; i < 3; i++) r.note(fail(HARVEST, 'harvest', 'EHG_SIM_REVERT'), T0, 'fp')
+    expect(r.persistable()[0]!.paged).toBe(false)
+    const lost = new BackoffRegistry(r.persistable(), T0 + MIN)
+    expect(lost.takeEvents().map((e) => e.type)).toEqual(['page'])
+    expect(lost.persistable()[0]!.paged).toBe(true)
+    r.takeEvents()
+    expect(r.persistable()[0]!.paged).toBe(true)
+    expect(new BackoffRegistry(r.persistable(), T0 + MIN).takeEvents()).toEqual([])
+  })
+})
+
 describe('re-arm (OBK-R1..R3)', () => {
   const policy = { policyId: 'p', harvest: { minUsdc: 1n } }
   const positions = [{ tokenId: 7n, pool: 'pool:A/B/500', tickLower: -10, tickUpper: 10, liquidity: 5n }]

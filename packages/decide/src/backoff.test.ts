@@ -5,7 +5,7 @@ import { describe, expect, test } from 'bun:test'
 import { conservadorLiveV6, DEFAULT_ENGINE_SETTINGS, grantKey, liveWmonUsdcMonadV6, sleeveEnginePolicy, withEngineSettings, type PolicyVersion } from '@mamoru/policy'
 import { address, baseRegistry, entry, monadRegistry, type Registry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { candidateKey, classOf, decide, type Decision, type Observation, type PoolObs, type PositionObs } from './index.ts'
+import { candidateKey, classOf, decide, reduceOf, type Decision, type Observation, type PoolObs, type PositionObs } from './index.ts'
 
 const USDC = 1_000_000n
 const NOW = 1_800_000_000n
@@ -168,6 +168,15 @@ describe('backoff inside the choice (spec 016 OBK-G)', () => {
       const d = decide(o, conservadorLiveV6, { blocked })
       expect(decide(o, conservadorLiveV6, { blocked: new Set(d.skipped ?? []) })).toEqual(d)
     }
+  })
+
+  test('drain: a waiting position is as if absent; the next position of the pool is reduced in its place (r3)', () => {
+    const o = base(conservadorLiveV6, baseRegistry, BASE_POOLS, { positions: [btcPosition(7n), btcPosition(8n)] })
+    const pools = new Set(conservadorLiveV6.buckets.flatMap((b) => b.pools as readonly string[]))
+    expect(reduceOf(o, conservadorLiveV6, pools).proposal).toMatchObject({ kind: 'reduce', tokenId: 7n })
+    const blocked = (p: { kind: string; tokenId?: bigint }) => p.kind === 'reduce' && p.tokenId === 7n
+    expect(reduceOf(o, conservadorLiveV6, pools, undefined, (p) => !blocked(p), blocked).proposal).toMatchObject({ kind: 'reduce', tokenId: 8n })
+    expect(reduceOf(o, conservadorLiveV6, pools, undefined, () => false, () => true).proposal).toBeNull()
   })
 
   test('T-G7 / I3: every subset of each fixture\'s candidates blocked chooses the first candidate of the chain not blocked', () => {

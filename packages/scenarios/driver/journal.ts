@@ -66,6 +66,8 @@ export type OpRecord = {
   backoffOrigin?: Origin
   /** otto/mamoru#569 (spec 016 OBK-R1): the key's fingerprint on the observation the op was decided on. */
   backoffFingerprint?: string
+  /** otto/mamoru#569 (spec 016 OBK-S3): the block time of the decision that opened it: its next wait runs from this. */
+  backoffTriedAt?: bigint
 }
 
 export type TransitionRecord = { opId: string; seq: number; from: OpState | null; to: OpState; code: ReasonCode; actor: 'workflow'; detail?: string }

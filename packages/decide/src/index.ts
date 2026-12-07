@@ -23,6 +23,7 @@ import { poolStatsShadowRisk } from './shadow-pool-stats.ts'
 import { poolDepthShadowRisk } from './shadow-pool-depth.ts'
 
 export type * from './types.ts'
+export { releaseOf } from './release/index.ts'
 export { candidateKey, classOf, keyPool, SAFETY_ORIGINS, type Backoff, type BackoffClass, type Origin } from './backoff.ts'
 export { capRoomOf, placedOf, withinCap } from './cap.ts'
 export { estimateFees, harvestSaleOf, principalObs, reinvestFits, reinvestRoomOf, HARVEST_SALE_AGE_SECONDS, REINVEST_RESERVE_BPS } from './harvest/index.ts'
@@ -364,7 +365,7 @@ export function decide(obs: Observation, given: PolicyVersion, backoff?: Backoff
     if (sweep?.wait) buckets.push(sweep.wait)
     const swept = offer(sweep?.proposal, 'sweep')
     // SAV-R4: the drain band reads the bucket books only, so it never redeems savings back to the pools.
-    let reduce = exit || reranges.length || harvests.length || sold || swept ? null : reduceOf(bucketObs(obs, given), policy, policyPools, lab, (p) => admit(p, 'drain'))
+    let reduce = exit || reranges.length || harvests.length || sold || swept ? null : reduceOf(bucketObs(obs, given), policy, policyPools, lab, (p) => admit(p, 'drain'), (p) => !!blocked?.has(candidateKey(p, 'drain')))
     // otto/mamoru#400: the sweep fills the vault to just under the drain line, so its own interest (or a fall in the
     // other buckets) crosses it within minutes. A redeem whose savings the next allocation would only put back in a vault,
     // or leave idle, is not made: it would undo the sweep every review (5a7e0033, 13 Nov: 72 vault ops in a day). A

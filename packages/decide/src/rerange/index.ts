@@ -248,9 +248,9 @@ export function bucketValues(obs: Observation, policy: PolicyVersion, policyPool
  * Safe. The freed savings flow to the under-weight buckets through the
  * normal entries. Below the op cost times the harvest factor it holds.
  */
-export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: ReadonlySet<string>, lab?: { skip?: ReadonlySet<string>; driftBps?: Partial<Record<string, number>>; emptied?: ReadonlySet<string> }, admit: (p: ReduceProposal | VaultRedeemProposal) => boolean = () => true): { code: ReasonCode | null; proposal: ReduceProposal | VaultRedeemProposal | null } {
-  // `admit` (otto/mamoru#569, spec 016 OBK-G1): false for a candidate waiting out its backoff; the next vault, position or
-  // bucket over its band is looked at instead.
+export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: ReadonlySet<string>, lab?: { skip?: ReadonlySet<string>; driftBps?: Partial<Record<string, number>>; emptied?: ReadonlySet<string> }, admit: (p: ReduceProposal | VaultRedeemProposal) => boolean = () => true, waits: (p: ReduceProposal) => boolean = () => false): { code: ReasonCode | null; proposal: ReduceProposal | VaultRedeemProposal | null } {
+  // `admit` (otto/mamoru#569, spec 016 OBK-G1): false for a candidate waiting out its backoff (and noted as stepped over);
+  // the next vault, position or bucket over its band is looked at instead. `waits` asks the same without noting it.
   if (!hasManageAny(policy)) return { code: null, proposal: null }
   // otto/mamoru#352: a vault of the policy that could not be read leaves the bucket weights unknown: nothing is reduced
   // on them. An unread vault no bucket names is outside the weights (it holds only cap room, capRoomOf).
@@ -306,11 +306,16 @@ export function reduceOf(obs: Observation, policy: PolicyVersion, policyPools: R
     const order = leaving ? [...inPool].sort((x, y) => { const vx = positionValue(x, pool, policy.savingsAsset); const vy = positionValue(y, pool, policy.savingsAsset); return vx === vy ? 0 : vy > vx ? 1 : -1 }) : inPool
     // otto/mamoru#569 (spec 016 OBK-G1): a reduce waiting out its backoff gives way to the next position, then the next
     // bucket. Only a reduce that would be proposed is asked about (never one below the floor or of no liquidity).
+    // A waiting position is as if absent: the first one that does not wait is the one the rule looks at, as before
+    // (a cut of nothing from it leaves this bucket, as it did).
     for (const p of order) {
       const pv = positionValue(p, pool, policy.savingsAsset)
       const liquidity = pv === 0n ? 0n : (p.liquidity * (excess < pv ? excess : pv)) / pv
-      if (liquidity === 0n) break
       const cut: ReduceProposal = { kind: 'reduce', grant: anyKey(policy, 'manage-any', pool.name), pool: pool.name, tokenId: p.tokenId, liquidity }
+      if (liquidity === 0n) {
+        if (waits(cut)) continue
+        break
+      }
       if (admit(cut)) return { code: 'STRATEGY_PREFERENCE_DEVIATION', proposal: cut }
     }
   }

@@ -69,12 +69,20 @@ export type BackoffEntry = {
   nextAt: bigint
   fingerprint: string
   paged: boolean
+  /**
+   * The page has been handed to the alert path (`takeEvents`). Stored as `paged` only once true, so a process stopped
+   * between deciding a page and sending it pages again after the restart instead of never.
+   */
+  pageSent?: boolean
 }
 
 export type BackoffEvent = { type: 'page' | 'recovered' | 'cleared'; entry: BackoffEntry; why?: 'subject-gone' | 'quiet' }
 
-/** A terminal op of a key: what `note` is told. `success` is a confirmed op (OBK-O1). */
-export type Outcome = { opId: string; key: string; origin: Origin; pool: string; tokenId: string | null; grant: string } & ({ success: true } | { success: false; code: string; detail: string })
+/**
+ * A terminal op of a key: what `note` is told. `success` is a confirmed op (OBK-O1). `triedAt`: when the op was tried
+ * (its decision's block time); the next wait runs from it, not from when its end was seen (a late settlement).
+ */
+export type Outcome = { opId: string; key: string; origin: Origin; pool: string; tokenId: string | null; grant: string; triedAt?: bigint } & ({ success: true } | { success: false; code: string; detail: string })
 
 /**
  * OBK-R1: what a key waits on to change, as a hash: the whole policy (canonical JSON, so a retune under the same id
@@ -107,19 +115,32 @@ export function stableJson(v: unknown): string {
 export class BackoffRegistry {
   private readonly map = new Map<string, BackoffEntry>()
   private readonly noted = new Set<string>()
-  /** Ops counted as a failure: a later success of the same op (a late inclusion) still closes its episode. */
-  private readonly failedOps = new Set<string>()
+  /** Ops counted as a failure, with their key's episode: a late inclusion of one closes that episode only. */
+  private readonly failedOps = new Map<string, bigint>()
   /** The first time this registry was asked anything: a quiet day is never counted from before this process. */
   private firstNow: bigint | null = null
   private events: BackoffEvent[] = []
 
   /** OBK-R2: seeded entries (from before a restart) keep their count, episode and paged flag, and are due now. */
   constructor(seed: readonly BackoffEntry[] = [], now?: bigint) {
-    for (const e of seed) this.map.set(e.key, { ...e, ...(now !== undefined ? { nextAt: now } : {}) })
+    for (const e of seed) {
+      const entry: BackoffEntry = { ...e, ...(now !== undefined ? { nextAt: now } : {}), pageSent: e.paged }
+      this.map.set(e.key, entry)
+      // A page decided but not sent before the restart (stored unpaged): sent now if its threshold was met.
+      if (!entry.paged && (entry.verdicts >= PAGE_AFTER[entry.cls] || entry.code === 'EHG_COLLECT_DIVERGENCE')) {
+        entry.paged = true
+        this.events.push({ type: 'page', entry: { ...entry } })
+      }
+    }
   }
 
   entries(): BackoffEntry[] {
     return [...this.map.values()].map((e) => ({ ...e }))
+  }
+
+  /** What is stored for a restart (OBK-P1): `paged` only for a page already handed to the alert path. */
+  persistable(): BackoffEntry[] {
+    return [...this.map.values()].map(({ pageSent, ...e }) => ({ ...e, paged: e.paged && pageSent === true }))
   }
 
   get(key: string): BackoffEntry | undefined {
@@ -136,6 +157,10 @@ export class BackoffRegistry {
   takeEvents(): BackoffEvent[] {
     const out = this.events
     this.events = []
+    for (const ev of out) {
+      const e = ev.type === 'page' ? this.map.get(ev.entry.key) : undefined
+      if (e && e.since === ev.entry.since) e.pageSent = true
+    }
     return out
   }
 
@@ -201,8 +226,11 @@ export class BackoffRegistry {
    * Once per op.
    */
   lateSuccess(opId: string, key: string): boolean {
-    if (!this.failedOps.delete(opId)) return false
-    if (!this.map.has(key)) return false
+    const since = this.failedOps.get(opId)
+    if (since === undefined) return false
+    this.failedOps.delete(opId)
+    // Only the episode that op failed in: a newer one of the same key is not resolved by an old op.
+    if (this.map.get(key)?.since !== since) return false
     this.close(key, 'recovered')
     return true
   }
@@ -223,18 +251,20 @@ export class BackoffRegistry {
       if (cur && now > cur.lastTry) cur.lastTry = now
       return false
     }
-    this.failedOps.add(o.opId)
     const cls = classOf(o.origin)
     const prev = this.map.get(o.key)
-    const e: BackoffEntry = prev ?? { key: o.key, origin: o.origin, cls, pool: o.pool, tokenId: o.tokenId, grant: o.grant, count: 0, verdicts: 0, code: o.code, detail: o.detail, since: now, lastTry: now, nextAt: now, fingerprint, paged: false }
+    // The try's own time (never later than now): a failure seen at a later review still waits from when it was tried.
+    const tried = o.triedAt !== undefined && o.triedAt < now ? o.triedAt : now
+    const e: BackoffEntry = prev ?? { key: o.key, origin: o.origin, cls, pool: o.pool, tokenId: o.tokenId, grant: o.grant, count: 0, verdicts: 0, code: o.code, detail: o.detail, since: tried, lastTry: tried, nextAt: tried, fingerprint, paged: false }
+    this.failedOps.set(o.opId, e.since)
     e.count += 1
     if (k !== 'wait') e.verdicts += 1
     e.code = o.code
     e.detail = o.detail
-    e.lastTry = now
+    if (tried > e.lastTry) e.lastTry = tried
     e.grant = o.grant
     e.fingerprint = fingerprint
-    e.nextAt = now + waitAfter(cls, e.count, k === 'divergence')
+    e.nextAt = tried + waitAfter(cls, e.count, k === 'divergence')
     this.map.set(o.key, e)
     if (!e.paged && (k === 'divergence' || e.verdicts >= PAGE_AFTER[cls] || now - e.since >= PAGE_AGE_S[cls])) {
       e.paged = true

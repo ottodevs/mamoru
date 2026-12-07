@@ -13,7 +13,7 @@ const obs = (ts: bigint, liquidity = 5n) => ({ positions: [{ tokenId: 7n, pool: 
 
 function setup() {
   const journal = new MemoryJournal()
-  const engine = Object.assign(Object.create(Engine.prototype) as object, { journal, cfg: { account: '0x00', policy: { policyId: 'p' } }, backoffReg: new BackoffRegistry() }) as unknown as Engine
+  const engine = Object.assign(Object.create(Engine.prototype) as object, { journal, cfg: { account: '0x00', policy: { policyId: 'p' } }, backoffReg: new BackoffRegistry(), discardsCounted: new Set(), discardsNoted: 0 }) as unknown as Engine
   const note = (o: Observation) => (engine as unknown as { noteBackoff: (o: Observation) => void }).noteBackoff(o)
   let n = 0
   const op = (keyed: boolean, end: 'discarded' | 'confirmed', code = 'EHG_SIM_DELTA_MISMATCH') => {
