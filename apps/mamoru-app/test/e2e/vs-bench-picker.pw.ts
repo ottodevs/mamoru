@@ -39,7 +39,14 @@ test('the token picker: one width for every token, keyboard and focus', async ({
     await token.click()
     const menu = await page.getByTestId('vs-bench-menu').evaluate((el) => {
       const r = el.getBoundingClientRect()
-      return r.left >= 0 && r.right <= innerWidth && document.documentElement.scrollWidth <= innerWidth
+      // The chosen row's token text starts where the token word does; rows are the token alone.
+      const chosen = el.querySelector('[aria-checked="true"]')!
+      const range = document.createRange()
+      range.selectNodeContents(chosen)
+      const textX = [...range.getClientRects()].filter((x) => x.width > 0).at(-1)!.x
+      const tokX = document.querySelector('.tr-bench .tok')!.getBoundingClientRect().x
+      const labels = [...el.querySelectorAll('[role="menuitemradio"]')].map((b) => (b as HTMLElement).innerText.replace('✓', '').trim())
+      return r.left >= 0 && r.right <= innerWidth && document.documentElement.scrollWidth <= innerWidth && Math.abs(textX - tokX) < 0.5 && labels.every((l) => /^(USDC|ETH|BTC|MIX)$/.test(l))
     })
     expect(menu).toBe(true)
     expect((await box()).w).toBe(b.w)
