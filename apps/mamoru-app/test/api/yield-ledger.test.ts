@@ -106,6 +106,20 @@ describe('writeAccountSnapshot (otto/mamoru#129, phase 2 of #136)', () => {
     seedAccount(db)
   })
 
+  test('one account whose write fails does not stop the others: their daily rows are still written (otto/mamoru#589)', async () => {
+    const other = '0x5a7e000000000000000000000000000000005a7e'
+    db.raw.exec(
+      `INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at)
+       VALUES ('5a7e-acct-2', 'u1', ${CHAIN_ID}, '${other}', '[]', 'cred2', '0x1', '0x2', '2', 'v1', '2026-10-01T00:00:00.000Z')`,
+    )
+    // The first safe is malformed (no positions list): its write throws; the second is written anyway.
+    const broken = safe({ safe: other, positions: null as unknown as PositionWire[] })
+    const res = await writeAccountSnapshot(db, snapshot({ safes: [broken, safe()] }), new Date('2026-10-16T09:00:05Z'))
+    expect(res).toEqual({ written: 1, unmatched: 0, failed: 1 })
+    const days = db.raw.query('SELECT account_key FROM account_daily WHERE day = ?').all('2026-10-16') as { account_key: string }[]
+    expect(days.map((d) => d.account_key)).toEqual([ACCOUNT_KEY])
+  })
+
   test('resolves account_key by address and writes account_snapshot_latest', async () => {
     const { written, unmatched } = await writeAccountSnapshot(db, snapshot(), new Date('2026-10-16T09:00:05Z'))
     expect(written).toBe(1)

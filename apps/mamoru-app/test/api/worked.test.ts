@@ -59,7 +59,7 @@ describe('writeWorkedSamples', () => {
     await writeWorkedSamples(db, s(630), NOW) // 12:10:30, the other, which never saw 12:10
     expect((await loadWorked(db, CHAIN, KEY))?.day).toEqual([{ pool: 'pool:A', usdSeconds: USDC * 630 }])
   })
-  test('a batch that fails leaves nothing; the retry writes every pool', async () => {
+  test('a batch that fails leaves nothing (with every account failing, the pull fails); the retry writes every pool', async () => {
     const db = seed()
     const s = snap(at(0), [safe([pos('1', 'pool:A', USDC), pos('2', 'pool:B', 2 * USDC)])])
     let fail = true
@@ -77,6 +77,18 @@ describe('writeWorkedSamples', () => {
     expect(rowsOf(db)).toHaveLength(0)
     await writeWorkedSamples(flaky, s, NOW)
     expect(rowsOf(db).map((r) => r.pool)).toEqual(['pool:A', 'pool:B'])
+  })
+  test('one account whose samples fail is skipped; the other accounts are still written (otto/mamoru#589)', async () => {
+    const db = seed()
+    const other = '0x5a7e000000000000000000000000000000005a7e'
+    db.raw.exec(
+      `INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at)
+       VALUES ('5a7e-acct-2', 'u1', ${CHAIN}, '${other}', '[]', 'cred2', '0x1', '0x2', '2', 'v1', '2026-10-01T00:00:00.000Z')`,
+    )
+    // The first safe carries a malformed liquidity (BigInt throws); the second is written anyway.
+    const broken = { ...safe([pos('1', 'pool:A', USDC, { liquidity: 'x' })]), safe: other }
+    expect(await writeWorkedSamples(db, snap(at(0), [broken, safe([pos('2', 'pool:B', USDC)])]), NOW)).toEqual({ accounts: 1, rows: 1, failed: 1 })
+    expect(rowsOf(db).map((r) => r.pool)).toEqual(['pool:B'])
   })
   test('a 26-minute gap counts nothing, and the next snapshot counts again', async () => {
     const db = seed()

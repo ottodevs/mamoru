@@ -375,13 +375,56 @@ describe('review fixes', () => {
     expect(v.series.totalDeposits?.at(-1)?.day).toBe('2026-11-03')
   })
 
-  test('a gap in an account\'s daily rows leaves that day incomplete', async () => {
+  // otto/mamoru#589: one account without a row on a day never drops that day from the global series.
+  const DAYS = ['2026-11-03', '2026-11-04', '2026-11-05']
+  function fiveDays(skip: (i: number, day: string) => boolean = () => false) {
     const db = platform(5)
-    for (const day of ['2026-11-03', '2026-11-04', '2026-11-05']) {
-      for (let i = 1; i <= 5; i++) if (!(i === 2 && day === '2026-11-04')) daily(db, day, 8453, `key-${i}`, { total: 300 * USDC, idle: 100 * USDC, lp: 200 * USDC, feesClose: 0.05 * USDC })
+    for (const day of DAYS) {
+      for (let i = 1; i <= 5; i++) if (!skip(i, day)) daily(db, day, 8453, `key-${i}`, { total: (300 + i) * USDC, idle: (100 + i) * USDC, lp: 200 * USDC, feesClose: 0.05 * USDC })
       for (let i = 1; i <= 3; i++) daily(db, day, 143, `mon-${i}`, { total: 50 * USDC, idle: 50 * USDC, lp: 0 })
     }
-    expect(guardStats(await statsInput(db, NOW)).series.totalDeposits?.map((p) => p.day)).toEqual(['2026-11-03', '2026-11-05'])
+    return db
+  }
+
+  test('all accounts present: every day is drawn from every account', async () => {
+    const input = await statsInput(fiveDays(), NOW)
+    const v = guardStats(input)
+    expect(v.series.totalDeposits?.map((p) => [p.day, p.usd])).toEqual(DAYS.map((d) => [d, 1665]))
+    expect(v.series.earnedPerDay?.map((p) => [p.day, p.usd])).toEqual(DAYS.map((d) => [d, 0.25]))
+    expect(v.series.apr?.all.map((p) => p.day)).toEqual(DAYS)
+  })
+
+  test('one account missing a day: the day is still drawn, its last close carried into Total value, its earnings left out', async () => {
+    const input = await statsInput(fiveDays((i, day) => i === 2 && day === '2026-11-04'), NOW)
+    const v = guardStats(input)
+    // Total value: key-2 carries its 3 Nov close (302) into 4 Nov, so the line has no hole and no dip.
+    expect(v.series.totalDeposits?.map((p) => [p.day, p.usd])).toEqual(DAYS.map((d) => [d, 1665]))
+    // Earned per day and APR on 4 Nov come from the four accounts that reported.
+    expect(v.series.earnedPerDay?.map((p) => [p.day, p.usd])).toEqual([['2026-11-03', 0.25], ['2026-11-04', 0.2], ['2026-11-05', 0.25]])
+    expect(v.series.apr?.all.map((p) => p.day)).toEqual(DAYS)
+    const day4 = input.apr.all.find((d) => d.day === '2026-11-04')!
+    expect(day4.complete).toBe(true)
+    expect(day4.owners.size).toBe(4)
+  })
+
+  test('a carried day is published only an hour after it closed (a late write could still fill it)', async () => {
+    const db = fiveDays((i, day) => i === 2 && day === '2026-11-05')
+    const early = guardStats(await statsInput(db, new Date('2026-11-06T00:30:00.000Z')))
+    expect(early.series.totalDeposits?.map((p) => p.day)).toEqual(['2026-11-03', '2026-11-04'])
+    const later = guardStats(await statsInput(db, new Date('2026-11-06T01:00:00.000Z')))
+    expect(later.series.totalDeposits?.map((p) => p.day)).toEqual(DAYS)
+  })
+
+  test('an account that starts later is not expected before its first row, and is counted from it', async () => {
+    const input = await statsInput(fiveDays((i, day) => i === 5 && day < '2026-11-05'), NOW)
+    const v = guardStats(input)
+    expect(v.series.totalDeposits?.map((p) => [p.day, p.usd])).toEqual([['2026-11-03', 1360], ['2026-11-04', 1360], ['2026-11-05', 1665]])
+    expect(v.series.earnedPerDay?.map((p) => p.usd)).toEqual([0.2, 0.2, 0.25])
+  })
+
+  test('an account still holding money whose rows stopped: its last close is carried through the last closed day', async () => {
+    const input = await statsInput(fiveDays((i, day) => i === 3 && day > '2026-11-03'), NOW)
+    expect(guardStats(input).series.totalDeposits?.map((p) => [p.day, p.usd])).toEqual(DAYS.map((d) => [d, 1665]))
   })
 
   test('earned figures are raw USDC from earned.ts: $1.50 of income and $0.30 accrued per account', async () => {

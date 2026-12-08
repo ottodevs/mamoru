@@ -178,16 +178,30 @@ export type AccountReceipt = { collectedUsd?: number; gasWei?: string }
  * fills those columns with writeReceipts instead, from the operator's per-day totals on the snapshot.
  * Returns how many safes were written and how many had no matching account (not written, not an error).
  */
-export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: Date, receipts: Map<string, AccountReceipt> = new Map()): Promise<{ written: number; unmatched: number }> {
+export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: Date, receipts: Map<string, AccountReceipt> = new Map()): Promise<{ written: number; unmatched: number; failed: number }> {
   const day = dayOf(snapshot.readAt)
   let written = 0
   let unmatched = 0
+  let failed = 0
+  let lastError: unknown
   for (const safe of snapshot.safes) {
-    const account = await resolveAccount(db, snapshot.chainId, safe.safe)
-    if (!account) {
-      unmatched++
-      continue
+    // otto/mamoru#589: one account whose write fails is logged and skipped; it never stops the others' rows for the day.
+    try {
+      if (await writeSafeSnapshot(safe)) written++
+      else unmatched++
+    } catch (e) {
+      failed++
+      lastError = e
+      console.error('yield-ledger: account snapshot not written', JSON.stringify({ chainId: snapshot.chainId, error: e instanceof Error ? e.message : String(e) }))
     }
+  }
+  // Every account failed (D1 down, a schema change): the pull fails as before, so the cron reports it.
+  if (failed > 0 && written === 0) throw lastError
+  return { written, unmatched, failed }
+
+  async function writeSafeSnapshot(safe: SnapshotWire['safes'][number]): Promise<boolean> {
+    const account = await resolveAccount(db, snapshot.chainId, safe.safe)
+    if (!account) return false
     const { accountKey, env } = account
     const address = safe.safe.toLowerCase()
     // Spec 013 A1-D2: each position's tokens, amounts and legs in USD too, so Stats splits value by token exactly.
@@ -229,9 +243,8 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
       )
       .bind(day, snapshot.chainId, address, accountKey, env, Number(snapshot.block), Number(snapshot.block), Number(safe.totalUsdc), Number(safe.totalUsdc), Number(safe.idleUsdc), Number(safe.lpUsdc), Number(safe.feesUsdc), Number(safe.feesUsdc), receipt?.collectedUsd ?? null, day, snapshot.chainId, address, receipt?.gasWei ?? null, day, snapshot.chainId, address)
       .run()
-    written++
+    return true
   }
-  return { written, unmatched }
 }
 
 /** 10% of collected_usd, readiness for otto/mamoru#108: stored so it can decide with real numbers, never charged by this writer or anything that reads it. */
@@ -329,50 +342,61 @@ const WORKED_KEEP_MS = 31 * 86_400_000
  * interval is computed here: the reader derives it from the stored times (accounts/worked.ts). Rows older than
  * 31 days are deleted.
  */
-export async function writeWorkedSamples(db: Db, snapshot: SnapshotWire, now: Date): Promise<{ accounts: number; rows: number }> {
+export async function writeWorkedSamples(db: Db, snapshot: SnapshotWire, now: Date): Promise<{ accounts: number; rows: number; failed: number }> {
   let accounts = 0
   let rows = 0
+  let failed = 0
+  let lastError: unknown
   const at = Date.parse(snapshot.readAt)
-  if (!Number.isFinite(at)) return { accounts, rows }
+  if (!Number.isFinite(at)) return { accounts, rows, failed }
   // Spec 013 B5: with the accrued fees of each pool row. A Worker deployed before its migration writes without them.
   let withFees = true
   const insert = (fees: boolean) => fees
     ? 'INSERT INTO account_worked_samples (chain_id, account_key, read_at, t_s, pool, value_usd, in_range, fees_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING'
     : 'INSERT INTO account_worked_samples (chain_id, account_key, read_at, t_s, pool, value_usd, in_range) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING'
   for (const safe of snapshot.safes) {
-    const account = await resolveAccount(db, snapshot.chainId, safe.safe)
-    if (!account) continue
-    const by = new Map<string, { inV: number; outV: number; fees: number | null }>()
-    const add = (pool: string, value: bigint, inRange: boolean, fees: number | null) => {
-      if (value <= 0n) return
-      const cur = by.get(pool) ?? { inV: 0, outV: 0, fees: null }
-      if (inRange) cur.inV += Number(value)
-      else cur.outV += Number(value)
-      if (fees !== null) cur.fees = (cur.fees ?? 0) + fees
-      by.set(pool, cur)
-    }
-    // A missing or malformed feesUsdc (an older operator) is stored as NULL, never NaN (D1 refuses NaN).
-    const feesOf = (v: string | undefined) => (v !== undefined && Number.isFinite(Number(v)) ? Number(v) : null)
-    for (const p of safe.positions) if (BigInt(p.liquidity) > 0n) add(p.pool, BigInt(p.valueUsdc), p.inRange, feesOf(p.feesUsdc))
-    for (const v of safe.vaults ?? []) add(v.name, BigInt(v.valueUsdc), true, null)
-    const idle = Number(safe.idleUsdc)
-    if (!by.size) by.set('idle', { inV: 0, outV: Number.isFinite(idle) ? idle : 0, fees: null })
-    const statements = (fees: boolean) => [...by].map(([pool, { inV, outV, fees: f }]) => {
-      const values = [snapshot.chainId, account.accountKey, snapshot.readAt, Math.floor(at / 1000), pool, inV > 0 ? inV : outV, inV > 0 ? 1 : 0]
-      return db.prepare(insert(fees)).bind(...(fees ? [...values, f] : values))
-    })
+    // otto/mamoru#589: one account whose samples fail is logged and skipped; the others' samples are still written.
     try {
-      await db.batch(statements(withFees))
+      const account = await resolveAccount(db, snapshot.chainId, safe.safe)
+      if (!account) continue
+      const by = new Map<string, { inV: number; outV: number; fees: number | null }>()
+      const add = (pool: string, value: bigint, inRange: boolean, fees: number | null) => {
+        if (value <= 0n) return
+        const cur = by.get(pool) ?? { inV: 0, outV: 0, fees: null }
+        if (inRange) cur.inV += Number(value)
+        else cur.outV += Number(value)
+        if (fees !== null) cur.fees = (cur.fees ?? 0) + fees
+        by.set(pool, cur)
+      }
+      // A missing or malformed feesUsdc (an older operator) is stored as NULL, never NaN (D1 refuses NaN).
+      const feesOf = (v: string | undefined) => (v !== undefined && Number.isFinite(Number(v)) ? Number(v) : null)
+      for (const p of safe.positions) if (BigInt(p.liquidity) > 0n) add(p.pool, BigInt(p.valueUsdc), p.inRange, feesOf(p.feesUsdc))
+      for (const v of safe.vaults ?? []) add(v.name, BigInt(v.valueUsdc), true, null)
+      const idle = Number(safe.idleUsdc)
+      if (!by.size) by.set('idle', { inV: 0, outV: Number.isFinite(idle) ? idle : 0, fees: null })
+      const statements = (fees: boolean) => [...by].map(([pool, { inV, outV, fees: f }]) => {
+        const values = [snapshot.chainId, account.accountKey, snapshot.readAt, Math.floor(at / 1000), pool, inV > 0 ? inV : outV, inV > 0 ? 1 : 0]
+        return db.prepare(insert(fees)).bind(...(fees ? [...values, f] : values))
+      })
+      try {
+        await db.batch(statements(withFees))
+      } catch (e) {
+        if (!withFees || !/no such column|has no column/i.test(e instanceof Error ? e.message : String(e))) throw e
+        withFees = false
+        await db.batch(statements(false))
+      }
+      rows += by.size
+      accounts++
     } catch (e) {
-      if (!withFees || !/no such column|has no column/i.test(e instanceof Error ? e.message : String(e))) throw e
-      withFees = false
-      await db.batch(statements(false))
+      failed++
+      lastError = e
+      console.error('yield-ledger: worked samples not written', JSON.stringify({ chainId: snapshot.chainId, error: e instanceof Error ? e.message : String(e) }))
     }
-    rows += by.size
-    accounts++
   }
+  // Every account failed: the pull fails as before, so the cron reports it.
+  if (failed > 0 && accounts === 0) throw lastError
   await db.prepare('DELETE FROM account_worked_samples WHERE read_at < ?').bind(new Date(now.getTime() - WORKED_KEEP_MS).toISOString()).run()
-  return { accounts, rows }
+  return { accounts, rows, failed }
 }
 
 async function digestOf(day: DayReceiptWire): Promise<string> {

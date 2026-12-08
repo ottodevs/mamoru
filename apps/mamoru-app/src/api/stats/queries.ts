@@ -359,61 +359,85 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   const chainsKnownOn = (day: string, chains: readonly number[]) => chains.every((c) => (createdByChain.get(c) ?? '9999') > day || (firstByChain.get(c) ?? '9999') <= day)
   const allKnownFrom = firstByChain.size ? [...firstByChain.values()].sort()[0]! : null
   const today = now.toISOString().slice(0, 10)
-  type DayAcc = { earned: Contrib; collected: Contrib; capital: Contrib; deposits: Contrib; rows: Set<string>; complete: boolean }
-  const newDay = (): DayAcc => ({ earned: new Contrib(), collected: new Contrib(), capital: new Contrib(), deposits: new Contrib(), rows: new Set(), complete: true })
-  const perChainDays = (chain: number | null) => {
-    const days = new Map<string, DayAcc>()
-    const prevWorking = new Map<string, number>()
-    for (const r of daily) {
-      if (chain !== null && r.chain_id !== chain) continue
-      const user = userOfKey(r.chain_id, r.account_key)!
-      const acc = days.get(r.day) ?? days.set(r.day, newDay()).get(r.day)!
-      const k = `${r.day}:${r.chain_id}:${r.account_key}`
-      acc.rows.add(`${r.chain_id}:${r.account_key}`)
-      const working = r.total_close_usdc - r.idle_close_usdc - r.fees_close_usdc
-      const vaultClose = working - r.lp_close_usdc
-      // The open of a day is the previous close (0 before the account's first row), as the chain script does.
-      const prev = prevWorking.get(`${r.chain_id}:${r.account_key}`) ?? 0
-      prevWorking.set(`${r.chain_id}:${r.account_key}`, working)
-      const collected = r.collected_usdc ?? 0
-      if (unpriced.has(k)) acc.complete = false
-      // Vault money that day needs its yield (backfilled for the past, the ledger after); without it the day is short.
-      let vy = 0
-      const backfilled = vaultDaily.get(k)
-      if (backfilled !== undefined) vy = backfilled
-      else if (vaultClose > FUNDED) {
-        const v = vaultYield.get(k)
-        if (!incomeKnown || v === undefined || Number.isNaN(v)) acc.complete = false
-        else vy = v
-      }
-      acc.earned.add(user, r.fees_close_usdc - r.fees_open_usdc + collected + vy)
-      acc.collected.add(user, collected)
-      acc.capital.add(user, (prev + working) / 2)
-      acc.deposits.add(user, r.total_close_usdc)
-    }
-    return days
-  }
-  // No silent gaps (review P1): an account the cron writes (it has daily rows) must have one on every day from its
-  // first row on, through its last row, or through today while its latest read still holds money.
+  type DayAcc = { earned: Contrib; collected: Contrib; capital: Contrib; deposits: Contrib; rows: Set<string>; carried: number; complete: boolean }
+  const newDay = (): DayAcc => ({ earned: new Contrib(), collected: new Contrib(), capital: new Contrib(), deposits: new Contrib(), rows: new Set(), carried: 0, complete: true })
+  // An account the cron writes (it has daily rows) is expected on every day from its first row on, through its last
+  // row, or through today while its latest read still holds money.
   const span = new Map<string, { first: string; last: string }>()
   for (const r of daily) {
     const k = `${r.chain_id}:${r.account_key}`
     const x = span.get(k)
     span.set(k, x ? { first: x.first < r.day ? x.first : r.day, last: x.last > r.day ? x.last : r.day } : { first: r.day, last: r.day })
   }
-  const rowsComplete = (day: string, d: DayAcc, chains: readonly number[]) =>
-    [...span.entries()].every(([k, x]) => {
-      if (!chains.includes(Number(k.split(':')[0]))) return true
-      const live = (latest.get(k)?.total_usdc ?? 0) > FUNDED
-      return day < x.first || (day > x.last && !live) || d.rows.has(k)
-    })
+  const expectedOn = (k: string, day: string) => {
+    const x = span.get(k)!
+    return day >= x.first && (day <= x.last || (latest.get(k)?.total_usdc ?? 0) > FUNDED)
+  }
+  const perChainDays = (chain: number | null) => {
+    const byDay = new Map<string, Daily[]>()
+    for (const r of daily) if (chain === null || r.chain_id === chain) (byDay.get(r.day) ?? byDay.set(r.day, []).get(r.day)!).push(r)
+    const days = new Map<string, DayAcc>()
+    const prevWorking = new Map<string, number>()
+    const lastClose = new Map<string, number>()
+    const first = [...byDay.keys()].sort()[0]
+    if (first === undefined) return days
+    // Closed days only (dayList stops before today too).
+    for (let day = first; day < today; day = dayAfter(day)) {
+      const rows = byDay.get(day)
+      // No account reported that day at all: nothing is known, the day stays a gap (nothing is carried into it).
+      if (!rows) continue
+      const acc = newDay()
+      days.set(day, acc)
+      for (const r of rows) {
+        const user = userOfKey(r.chain_id, r.account_key)!
+        const k = `${r.day}:${r.chain_id}:${r.account_key}`
+        acc.rows.add(`${r.chain_id}:${r.account_key}`)
+        const working = r.total_close_usdc - r.idle_close_usdc - r.fees_close_usdc
+        const vaultClose = working - r.lp_close_usdc
+        // The open of a day is the previous close (0 before the account's first row), as the chain script does.
+        const prev = prevWorking.get(`${r.chain_id}:${r.account_key}`) ?? 0
+        prevWorking.set(`${r.chain_id}:${r.account_key}`, working)
+        lastClose.set(`${r.chain_id}:${r.account_key}`, r.total_close_usdc)
+        const collected = r.collected_usdc ?? 0
+        if (unpriced.has(k)) acc.complete = false
+        // Vault money that day needs its yield (backfilled for the past, the ledger after); without it the day is short.
+        let vy = 0
+        const backfilled = vaultDaily.get(k)
+        if (backfilled !== undefined) vy = backfilled
+        else if (vaultClose > FUNDED) {
+          const v = vaultYield.get(k)
+          if (!incomeKnown || v === undefined || Number.isNaN(v)) acc.complete = false
+          else vy = v
+        }
+        acc.earned.add(user, r.fees_close_usdc - r.fees_open_usdc + collected + vy)
+        acc.collected.add(user, collected)
+        acc.capital.add(user, (prev + working) / 2)
+        acc.deposits.add(user, r.total_close_usdc)
+      }
+      // otto/mamoru#589: an account expected that day without a row (its read or write failed) never drops the day for
+      // everyone. Its last close is carried into Total value; its earnings and capital are left out of that day, so the
+      // day's earnings and APR come from the accounts that reported.
+      for (const k of span.keys()) {
+        if (acc.rows.has(k) || (chain !== null && Number(k.split(':')[0]) !== chain) || !expectedOn(k, day)) continue
+        const close = lastClose.get(k)
+        if (close === undefined) continue
+        acc.deposits.add(userOf.get(k)!, close)
+        acc.carried++
+      }
+    }
+    return days
+  }
+  // A day drawn with a carried account is published only an hour after it closed: a read taken just before midnight
+  // and pulled just after it can still write that day's row, and a figure must not be published once without an owner
+  // and again with them (the difference would be theirs). No writer fills a closed day's row later than that.
+  const settled = (day: string) => nowMs - Date.parse(`${dayAfter(day)}T00:00:00.000Z`) >= STALE_READ_MS
   const dayList = (days: Map<string, DayAcc>, from: string | null, chains: readonly number[]) => {
     if (from === null) return []
     const out: (DayAcc & { day: string })[] = []
     // Closed days only: today has no close yet (S1 and S4 are the figures for now).
     for (let day = from; day < today; day = dayAfter(day)) {
       const d = days.get(day) ?? { ...newDay(), complete: false }
-      out.push({ day, ...d, complete: d.complete && chainsKnownOn(day, chains) && rowsComplete(day, d, chains) })
+      out.push({ day, ...d, complete: d.complete && chainsKnownOn(day, chains) && (d.carried === 0 || settled(day)) })
     }
     return out
   }
@@ -424,6 +448,9 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   }
   const allDays = dayList(perChainDays(null), allKnownFrom, [...chainsWithAccounts])
   const aprAll = aprDays(null)
+  const carried = allDays.filter((d) => d.carried > 0)
+  // Counts only: which days drew an account's last close because its row was missing (otto/mamoru#589).
+  if (carried.length) console.warn('stats: days with a carried account', JSON.stringify({ days: carried.length, rows: carried.reduce((n, d) => n + d.carried, 0), last: carried.at(-1)!.day }))
   // S6 and S6b: the APR over the last 7 and 30 closed days, from the same series privacy.ts guards. otto/mamoru#518
   // (Ot, 5 Dec): over the days of the window that have data points; a day without them is left out (and counted in
   // aprWindow), and the figure is withheld only under half the window.
