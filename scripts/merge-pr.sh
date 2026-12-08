@@ -126,6 +126,20 @@ for _ in $(seq 1 90); do
 done
 [ "$conclusion" = "success" ] || { echo "CI on $new_head did not finish in 15 minutes ($conclusion)" >&2; exit 1; }
 
+# No real user identifiers (AGENTS.md "No user data in the repo", otto/mamoru#582): the maintainer host checks every PR
+# head and posts the commit status "pii". The newest one on exactly this sha must be a success from the maintainer
+# account; a failure or error refuses, and a missing one is waited for (the host runs every 5 minutes).
+for _ in $(seq 1 60); do
+  pii="$(gh api "repos/$repo/commits/$new_head/statuses?per_page=100" \
+    -q '[.[] | select(.context == "pii")][0] | "\(.state // "none") \(.creator.login // "")"')"
+  case "$pii" in
+    "success ottodevs") break ;;
+    failure*|error*) echo "refusing: pii on $new_head is $pii (real user identifiers or check not run)" >&2; exit 1 ;;
+  esac
+  sleep 10
+done
+[ "$pii" = "success ottodevs" ] || { echo "refusing: no pii success on $new_head after 10 minutes ($pii)" >&2; exit 1; }
+
 # Pull requests stacked on this branch, read before main moves (GitHub retargets them to main when it deletes the branch).
 children="$(gh pr list -R "$repo" --base "$head" --state open --json number -q '.[].number')"
 
