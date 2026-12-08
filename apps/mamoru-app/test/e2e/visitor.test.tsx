@@ -167,7 +167,11 @@ describe('the example account: the real screens, read-only', () => {
       expect(count(html, 'data-testid="example-banner"')).toBe(1)
       expect(html).toMatch(/<section class="sign-band" data-testid="example-banner"/)
       expect(text).toContain('Example account')
-      expect(text).toContain('This is an example account: 10,530 USDC opened 7 Nov 2026, read-only.')
+      expect(text).toContain('This is an example account with 10,530 USDC, read-only.')
+      expect(text).toContain('Illustrative figures that show how the app looks. Not your money, not a forecast, and no returns are guaranteed.')
+      // otto/mamoru#520 r3: no calendar date anywhere in the example; its days read as the example's day of life
+      // ("17.6% APR" is the rate, so an upper-case APR is not read as April).
+      expect(text.match(/\b\d{1,2}\s(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|JAN|FEB|MAR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\b|\b20\d\d\b/)?.[0] ?? null).toBe(null)
       expect(text).toContain('Exit example')
       expect(count(html, 'data-testid="visitor-open"')).toBe(1)
       expect(html).not.toContain('ex-tag')
@@ -178,6 +182,16 @@ describe('the example account: the real screens, read-only', () => {
       // The banner comes before the tab's header, where a signature would be.
       expect(html.indexOf('example-banner')).toBeLessThan(html.indexOf('data-testid="tab-head"'))
     }
+  })
+  test('it opens with a card that says its figures are illustrative and guarantee no returns', async () => {
+    const { text } = await example('portfolio')
+    expect(text).toContain('An example, not a promise')
+    expect(text).toContain('Mamoru does not guarantee returns.')
+    expect(text).toContain('Show the example')
+  })
+  test('Portfolio: since the opening and the chart in the example\'s days, never a date', async () => {
+    const { html } = await example('portfolio')
+    expect(html).toMatch(/data-testid="vs-idle-since"[^>]*>since (opening|Day \d+)/)
   })
   test('Portfolio: the replay\'s value, never a round 10,000', async () => {
     const { text } = await example('portfolio')

@@ -12,6 +12,7 @@ import { setAmountsHidden, useAmountsHidden } from '../lib/mask.ts'
 import { InfoTip } from './info-tip.tsx'
 import { Fig, MaskText, TweenPct, TweenUsd } from './motion.tsx'
 import { dayLabel, EMERALD } from './charts.tsx'
+import { useDayLabel, useSinceLabel } from '../lib/example-frame.ts'
 import { PERIOD_DAYS, PERIODS, periodView, type Period, type PeriodView } from '../lib/period.ts'
 import '../top-row.css'
 // otto/mamoru#519: the figures' skeleton is the tabs' loading look (TabSkeleton, /stats), same shimmer.
@@ -152,6 +153,7 @@ export function TopActions({ onAdd, onWithdraw, addOff, withdrawOff, report }: {
  * Mamoru fee: label in ink, figure in red. The rows add up to the total.
  */
 export function BreakdownCard({ p, deposited, onClose, bench = 'USDC' }: { p: PeriodView & { usdc?: number; diff?: number }; deposited: number; onClose?: () => void; bench?: Bench }) {
+  const since = useSinceLabel()
   const row = (id: string, label: string, cents: number, cls: string) => (
     <tr data-testid={id}>
       <td>{label}</td>
@@ -161,10 +163,10 @@ export function BreakdownCard({ p, deposited, onClose, bench = 'USDC' }: { p: Pe
     </tr>
   )
   return (
-    <div className="tr-card" role="dialog" aria-label={`${topRowCopy.breakdown} · ${topRowCopy.since} ${dayLabel(p.since)}`} data-testid="breakdown">
+    <div className="tr-card" role="dialog" aria-label={`${topRowCopy.breakdown} · ${topRowCopy.since} ${since(p.since, dayLabel(p.since))}`} data-testid="breakdown">
       <div className="tr-ph">
         <span>
-          {topRowCopy.breakdown} · {topRowCopy.since} {dayLabel(p.since)}
+          {topRowCopy.breakdown} · {topRowCopy.since} {since(p.since, dayLabel(p.since))}
         </span>
         {onClose ? (
           <button type="button" className="tr-x" aria-label={topRowCopy.close} onClick={onClose}>
@@ -388,6 +390,7 @@ export function BenchPicker({ value: asked, options, onPick }: { value: Bench; o
  * caller picks the figure), `under` what goes under the deposited line (past reading, transfers, scope notes).
  */
 export function TopRow({ v, loading = false, total, totalPast = false, under, mamoruAprPct }: { v: VsIdleView | null | undefined; /** otto/mamoru#519: the vs-idle read has no answer yet: skeletons, not n/a. */ loading?: boolean; total: ReactNode; totalPast?: boolean; under?: ReactNode; mamoruAprPct: number | null }) {
+  const sinceLabel = useSinceLabel()
   const [period, setPeriod] = useState<Period>('ALL')
   const [open, setOpen] = useState(false)
   const [bench, setBench] = useState<Bench>('USDC')
@@ -453,7 +456,7 @@ export function TopRow({ v, loading = false, total, totalPast = false, under, ma
           </div>
           {p ? (
             <p className="tr-cap" data-testid="vs-idle-since">
-              {topRowCopy.since} {dayLabel(p.since)}
+              {topRowCopy.since} {sinceLabel(p.since, dayLabel(p.since))}
             </p>
           ) : null}
         </div>
@@ -528,6 +531,7 @@ export function chartScale(rows: ChartRow[], period: Period): { lo: number; hi: 
  * otto/mamoru#519: with a benchmark the dashed line is its hold by day, `baseLabel` names it, and it is drawn day to day (`stepped` off).
  */
 export function ValueChart({ rows, period, baseLabel = topRowCopy.deposited, stepped = true }: { rows: ChartRow[]; period: Period; baseLabel?: string; stepped?: boolean }) {
+  const day = useDayLabel()
   const { ref, w, h: H } = useBox()
   const gid = useId().replace(/:/g, '')
   const [hover, setAt] = useState<number | null>(null)
@@ -633,7 +637,7 @@ export function ValueChart({ rows, period, baseLabel = topRowCopy.deposited, ste
         ) : null}
         {at !== null && w > 0 ? (
           <span className="tr-tip" data-testid="chart-tip" style={{ left: Math.max(70, Math.min(w - 70, pts[at]![0])) }}>
-            {dayLabel(rows[at]!.day)} · <b>
+            {day(rows[at]!.day, dayLabel(rows[at]!.day))} · <b>
               <Fig text={num(rows[at]!.usd)} />
             </b> USDC
           </span>
@@ -641,7 +645,7 @@ export function ValueChart({ rows, period, baseLabel = topRowCopy.deposited, ste
       </div>
       <div className="tr-ax">
         {ax.map((i) => (
-          <span key={i}>{dayLabel(rows[i]!.day).toUpperCase()}</span>
+          <span key={i}>{day(rows[i]!.day, dayLabel(rows[i]!.day)).toUpperCase()}</span>
         ))}
       </div>
     </>

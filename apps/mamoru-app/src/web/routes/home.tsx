@@ -46,7 +46,7 @@ import { DepositDetails, hasMoney } from './add-money.tsx'
 import { fundsElsewhere, WrongNetwork } from '../components/other-chain-notice.tsx'
 import { DepositFirst, depositFirstCopy, EmptyPointer } from '../components/deposit-first.tsx'
 import { emptyAccount, nothingToWithdraw, opOnItsWay, type EmptyAccount } from '../lib/empty-account.ts'
-import { useExampleFrame } from '../lib/example-frame.ts'
+import { useDayLabel, useExampleFrame } from '../lib/example-frame.ts'
 import { ExampleAccount, exampleCopy, ExampleNotice } from '../components/example-account.tsx'
 import { OneApprovalStart } from '../components/one-approval.tsx'
 import { useOneApproval, type OneApproval } from '../lib/one-approval.ts'
@@ -961,6 +961,7 @@ function DownloadMark() {
  * lib/history.ts's (otto/mamoru#472).
  */
 export function History({ ops, onRetry, loaded = true, pending = false, live = null }: { ops: OpView[]; onRetry?: (kind: OpView['kind']) => void; loaded?: boolean; /** otto/mamoru#517 (6): the first read is on its way: the tabs' one loading look. */ pending?: boolean; /** otto/mamoru#486: the move shown as a plan in Working capital, left out here until done. */ live?: string | null }) {
+  const when = useDayLabel()
   const chain = useChain()
   // otto/mamoru#219: a range move is one entry, and any entry opens its detail (reason, cost, range, transactions).
   // otto/mamoru#472: each row says its bucket, what happened and a detail line; internal steps are hidden.
@@ -1056,7 +1057,7 @@ export function History({ ops, onRetry, loaded = true, pending = false, live = n
                 className={`op-row hist-row${fresh.has(r.id) ? ' is-new' : ''}`}
               >
                 <time className="hist-when" dateTime={r.at}>
-                  {historyWhen(r.at)}
+                  {when(r.at, historyWhen(r.at))}
                 </time>
                 <span className="hist-bucket">
                   <span className="sr-only">{homeCopy.colBucket} </span>
