@@ -862,10 +862,15 @@ describe('funds by token and what Mamoru is doing', () => {
     // 95% with no fees: 0.60 idle next to 10 placed (94.3%) is not working.
     expect(engineStatus({ ...midEntry, positions: [tiny], usdc: '600000', idle: [], engine: { placing: false, nextReviewAt: at } })!.tier).toBe('waiting')
     // Money in flight counts in the whole: 50 placed, 0.60 fees, 20 on its way is 70% placed.
-    const flying = { ...midEntry, positions: [placedPos], usdc: '600000', idle: [], money: { totalUsdc: '70600000', complete: true, chains: [], inFlight: [] }, engine: { placing: false, nextReviewAt: at, savingsWait: { pendingUsdc: '600000', floorUsdc: '1000000' } } } as unknown as FundingView
+    const hop = { id: 'b1', kind: 'bridge', from: 1, to: 8453, recipient: '0x0', amountUsdc: '20000000', stage: 'sending' }
+    const flying = { ...midEntry, positions: [placedPos], usdc: '600000', idle: [], money: { totalUsdc: '70600000', complete: true, chains: [], inFlight: [hop] }, engine: { placing: false, nextReviewAt: at, savingsWait: { pendingUsdc: '600000', floorUsdc: '1000000' } } } as unknown as FundingView
     const fl = engineStatus(flying)!
     expect(fl.tier).toBe('waiting')
     expect(fl.line).toContain('20.00 USDC waiting to move to your other network.')
+    // A gap the map lists no transfer for is not called one.
+    const gap = engineStatus({ ...flying, money: { ...flying.money!, inFlight: [] } } as FundingView)!
+    expect(gap.tier).toBe('waiting')
+    expect(gap.line).not.toContain('other network')
     // Over the cap: the fees are named after the cap line.
     expect(engineLine({ ...midEntry, positions: [placedPos], usdc: '7400000', idle: [], exposure: { overUsdc: '5000000', capUsdc: '50000000' }, engine: { placing: false, nextReviewAt: at, savingsWait: sw } } as unknown as FundingView)!).toContain('2.40 USDC of collected fees')
     expect(engineLine({ ...midEntry, positions: [placedPos], usdc: '500000', idle: [], engine: { placing: false, nextReviewAt: at } })!).toStartWith('All your money is working.')

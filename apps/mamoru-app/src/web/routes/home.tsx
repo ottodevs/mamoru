@@ -886,8 +886,9 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
     if (!savLine) return { line: next ? homeCopy.allWorking(next) : homeCopy.allWorkingNow, tier: 'working' }
     return { line: homeCopy.mostlyWorking + savLine + nextAt, tier: 'working' }
   }
-  // Under 95%: what is apart is the line. Idle beyond the fees first, then the fees; what is left is on its way.
-  const moving = apart > idleAll ? apart - idleAll : 0n
+  // Under 95%: what is apart is the line. Idle beyond the fees first, then the fees, then what the map lists in flight
+  // (only its rows; a gap the map does not explain is not called a transfer). Nothing of that named: the whole gap waits.
+  const moving = (f.money?.inFlight ?? []).filter((t) => t.stage !== 'failed' && t.stage !== 'minted' && /^\d+$/.test(t.amountUsdc)).reduce((a, t) => a + BigInt(t.amountUsdc), 0n)
   const parts = [idle >= DUST_USDC ? homeCopy.waitIdle(usd(idle)) : '', savLine.trimStart(), moving >= DUST_USDC ? homeCopy.waitBridge(usd(moving)) : ''].filter(Boolean)
   return { line: (parts.length ? parts.join(' ') : homeCopy.waitIdle(usd(apart))) + checkAt, tier: 'waiting' }
 }
