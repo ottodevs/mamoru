@@ -4,7 +4,7 @@ import { useApi } from '../api/client.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { createRecoveryFile, MIN_PASSWORD_LENGTH, passwordStrength, RecoveryFileError, saveRecoveryFile, type RecoveryFile } from '../lib/recovery-file.ts'
 import { completeSecondMethod, fileAddress, prepareWithFile, prepareWithWallet, readyExpired, SecondMethodError, type ReadySecondMethod } from '../lib/second-method.ts'
-import { useInjectedWallets, type InjectedWallet } from '../lib/wallets.ts'
+import { connectWithWalletConnect, useInjectedWallets, useWalletConnectId, walletChoices, type InjectedWallet } from '../lib/wallets.ts'
 import { CARD_LINK } from './onboarding.tsx'
 
 // otto/mamoru#495: "Add a second way in", the step between the passkey and the deposit address (owner's rule, 7 Dec 2026).
@@ -73,6 +73,9 @@ export const secondWayCopy = {
   useWallet: (name: string) => `Use ${name}`,
   noWallet: 'No browser wallet found. Open this page in a browser with your wallet, or use a recovery file.',
   waitingWallet: 'Waiting for your wallet',
+  // otto/mamoru#593: no browser wallet (a phone): pick one over WalletConnect.
+  chooseWallet: 'Choose your wallet',
+  waitingWalletApp: 'Approve in your wallet app',
 }
 
 type Choice = 'file' | 'wallet'
@@ -118,7 +121,8 @@ export type ExistingFileFlow = { prepare: (file: unknown, password: string) => P
 
 export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { credentialId: string; onCreated: (o: OwnerResponse) => void; /** The passkey that waits is gone from this device: start again with a new one. */ onRestart?: () => void | Promise<void>; existing?: ExistingFileFlow }) {
   const api = useApi()
-  const wallets = useInjectedWallets()
+  // otto/mamoru#593: injected wallets as before; with none (a phone), WalletConnect when the app has a project id.
+  const wallets = walletChoices(useInjectedWallets(), useWalletConnectId())
   const [choice, setChoice] = useState<Choice>('file')
   const [accepted, setAccepted] = useState(false)
   const [step, setStep] = useState<Step>(existing ? { at: 'password' } : { at: 'choose' })
@@ -444,6 +448,7 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
 
   // wallet
   const use = (w: InjectedWallet) => void run(secondWayCopy.waitingWallet, async () => setReady(await prepareWithWallet(api, w.provider)))
+  const pickWalletConnect = (projectId: string) => void run(secondWayCopy.waitingWalletApp, async () => setReady(await prepareWithWallet(api, await connectWithWalletConnect(projectId))))
   return frame(
     null,
     secondWayCopy.walletTitle,
@@ -455,11 +460,17 @@ export function SecondWayIn({ credentialId, onCreated, onRestart, existing }: { 
             {secondWayCopy.noWallet}
           </p>
         ) : (
-          wallets.map((w) => (
-            <button key={w.id} type="button" className="ob-btn solid" disabled={busy !== null || ready !== null} onClick={() => use(w)} data-testid="wallet-use">
-              {secondWayCopy.useWallet(w.name)}
-            </button>
-          ))
+          wallets.map((c) =>
+            c.kind === 'walletconnect' ? (
+              <button key="walletconnect" type="button" className="ob-btn solid" disabled={busy !== null || ready !== null} onClick={() => pickWalletConnect(c.projectId)} data-testid="wallet-use">
+                {secondWayCopy.chooseWallet}
+              </button>
+            ) : (
+              <button key={c.wallet.id} type="button" className="ob-btn solid" disabled={busy !== null || ready !== null} onClick={() => use(c.wallet)} data-testid="wallet-use">
+                {secondWayCopy.useWallet(c.wallet.name)}
+              </button>
+            ),
+          )
         )}
       </div>
       {approve}

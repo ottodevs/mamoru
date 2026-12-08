@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useConfig } from '../api/queries.ts'
 import type { EIP1193Provider } from 'viem'
 
 // EIP-6963 discovery of injected wallets, with window.ethereum as the fallback. No viem at runtime here.
@@ -64,4 +65,30 @@ export function walletConnectId(fromConfig: string | undefined, fromBuild: strin
 export function walletChoices(injected: InjectedWallet[], projectId: string | undefined): WalletChoice[] {
   if (injected.length > 0) return injected.map((wallet) => ({ kind: 'injected', wallet }))
   return projectId ? [{ kind: 'walletconnect', projectId }] : []
+}
+
+/** The project id this app has: /api/config, else the build's. */
+export function useWalletConnectId(): string | undefined {
+  return walletConnectId(useConfig().data?.walletConnectProjectId, import.meta.env.VITE_WALLETCONNECT_PROJECT_ID)
+}
+
+/**
+ * The WalletConnect code. In a build it is its own bundle (vite.config.ts walletConnectBundle), outside the app's chunks, and
+ * its entry keeps one name across releases (its chunks are hashed): the build's commit keeps an older cached copy out. The dev
+ * server serves the module itself.
+ */
+type WalletConnectLib = typeof import('./wallet-connect.ts')
+const WALLET_CONNECT_URL = `/wc/wallet-connect.js?v=${import.meta.env.VITE_APP_COMMIT ?? ''}`
+const loadWalletConnect = (): Promise<WalletConnectLib> => (import.meta.env.DEV ? import('./wallet-connect.ts') : import(/* @vite-ignore */ WALLET_CONNECT_URL))
+
+export const NO_WALLET_CONNECTED = 'No wallet connected.'
+
+/** Opens the WalletConnect picker (its code loads now) and resolves with the connected wallet; the picker closed: NO_WALLET_CONNECTED. */
+export async function connectWithWalletConnect(projectId: string): Promise<EIP1193Provider> {
+  const wc = await loadWalletConnect()
+  try {
+    return await wc.connectWalletConnect(projectId)
+  } catch (e) {
+    throw wc.isPickerClosed(e) ? new Error(NO_WALLET_CONNECTED) : e
+  }
 }

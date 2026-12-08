@@ -32,4 +32,43 @@ test('no injected wallet: Add a wallet opens the WalletConnect picker', async ({
     await mkdir(SHOTS, { recursive: true })
     await page.screenshot({ path: join(SHOTS, `${test.info().project.name}-walletconnect-picker.png`) })
   }
+
+  // Esc closes the picker only: the Security panel stays open, and says no wallet was connected.
+  await page.keyboard.press('Escape')
+  await expect(page.locator('w3m-modal [data-testid="w3m-modal-card"]')).toBeHidden()
+  await expect(page.locator('dialog[open]')).toHaveCount(1)
+  await expect(panel).toContainText('No wallet connected.')
+})
+
+test('onboarding, second way in: no injected wallet, Choose your wallet opens the WalletConnect picker', async ({ page }) => {
+  await page.addInitScript(() => {
+    delete (window as { ethereum?: unknown }).ethereum
+  })
+  await page.goto('/?security=l0')
+  // The step itself, mounted on its own (the onboarding route reaches it only after a real passkey is made).
+  await page.waitForLoadState('networkidle')
+  await page.evaluate(async () => {
+    // The exact URLs the app loaded its dependencies from (with the dev server's ?v=), so React is the same instance.
+    const dep = (name: string) => performance.getEntriesByType('resource').map((r) => r.name).find((n) => n.includes(`/node_modules/.vite/deps/${name}.js`)) as string
+    const [react, reactDom, rq, { ApiContext }, { fixtureClient }, { SecondWayIn }] = await Promise.all([
+      import(dep('react')),
+      import(dep('react-dom_client')),
+      import(dep('@tanstack_react-query')),
+      import('/src/web/api/client.ts' as string),
+      import('/src/web/fixtures/client.ts' as string),
+      import('/src/web/routes/second-way-in.tsx' as string),
+    ])
+    const h = react.createElement ?? react.default.createElement
+    const createRoot = reactDom.createRoot ?? reactDom.default.createRoot
+    document.body.innerHTML = '<div id="swi"></div>'
+    const qc = new rq.QueryClient()
+    createRoot(document.getElementById('swi')).render(h(ApiContext.Provider, { value: fixtureClient }, h(rq.QueryClientProvider, { client: qc }, h(SecondWayIn, { credentialId: 'Y3JlZA', onCreated: () => {} }))))
+  })
+  await page.getByText('A wallet you already have').click()
+  await page.getByTestId('second-way-terms').locator('input').check()
+  await page.getByTestId('second-way-continue').click()
+  await expect(page.getByTestId('wallet-none')).toHaveCount(0)
+  await page.getByTestId('wallet-use').click()
+  await expect(page.locator('body > w3m-modal [data-testid="w3m-modal-card"]')).toBeVisible({ timeout: 30_000 })
+  if (SHOTS) await page.screenshot({ path: join(SHOTS, `${test.info().project.name}-second-way-in-picker.png`) })
 })

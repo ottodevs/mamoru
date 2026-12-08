@@ -13,11 +13,16 @@ let shared: { projectId: string; provider: Promise<Wc> } | null = null
  * The Security panel is a modal <dialog> (top layer, the rest of the page inert): the picker element is placed inside the
  * open dialog, or it would sit behind it and take no taps. The picker looks for an existing `w3m-modal` before making its own.
  */
-function hostPicker(): void {
-  const host = document.querySelector('dialog[open]') ?? document.body
+function hostPicker(): HTMLDialogElement | null {
+  const dialog = document.querySelector<HTMLDialogElement>('dialog[open]')
+  const host = dialog ?? document.body
   const el = document.querySelector('w3m-modal') ?? document.createElement('w3m-modal')
   if (el.parentElement !== host) host.appendChild(el)
+  return dialog
 }
+
+/** Esc closes the picker (it listens for it itself) and not the dialog around it: the dialog's cancel is held while it is open. */
+const holdCancel = (e: Event) => e.preventDefault()
 
 function providerFor(projectId: string): Promise<Wc> {
   if (shared?.projectId === projectId) return shared.provider
@@ -58,8 +63,15 @@ export async function connectWalletConnect(projectId: string): Promise<EIP1193Pr
       throw new Error('Could not reset the wallet connection. Try again.')
     }
   }
-  hostPicker()
-  await p.connect()
+  const dialog = hostPicker()
+  dialog?.addEventListener('cancel', holdCancel)
+  try {
+    await p.connect()
+  } finally {
+    // Esc reaches the picker (its keydown handler closes it, which ends connect()) before the browser sends the dialog its
+    // cancel: the hold is dropped a task later, after that cancel.
+    setTimeout(() => dialog?.removeEventListener('cancel', holdCancel), 0)
+  }
   return p as unknown as EIP1193Provider
 }
 
