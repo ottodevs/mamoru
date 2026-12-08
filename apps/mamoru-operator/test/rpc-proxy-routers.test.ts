@@ -68,63 +68,32 @@ describe('MAMORU_RPC_ROUTERS (otto/mamoru#590)', () => {
     expect(w.of(ROUTER).length).toBe(0)
   })
 
-  test('a log range goes to the other providers first, though the router would take it in fewer requests', async () => {
+  test('a router never serves a log range, even when it would take it in one request and every other provider is down', async () => {
     const w = world()
     const proxy = proxyOf(w, {})
     try {
-      // 15,000 blocks: two requests on dRPC (10,000 each), one on the router (no known limit).
+      // 15,000 blocks: two requests on dRPC (10,000 each); the router has no known limit.
       const r = await rpc(proxy.url, 'eth_getLogs', [{ address: '0x01', fromBlock: hex(50_000), toBlock: hex(64_999) }])
       expect(r.result?.length).toBe(15_000)
     } finally {
       proxy.stop()
     }
     expect(w.of(ROUTER).length).toBe(0)
-  })
 
-  test('the router serves a log range once every other provider failed, witnessed by a provider that is not a router', async () => {
-    const w = world([UPSTREAM, TRUSTED, DRPC])
-    const proxy = proxyOf(w, {})
-    try {
-      const r = await rpc(proxy.url, 'eth_getLogs', [{ address: '0x01', fromBlock: hex(9_000), toBlock: hex(9_149) }])
-      // Every witness is down: the router's range is not accepted on its own word.
-      expect(r.result).toBeUndefined()
-      expect(r.error?.message).toMatch(/witness/)
-    } finally {
-      proxy.stop()
-    }
-    expect(w.of(ROUTER, 'eth_getLogs').length).toBeGreaterThan(0)
-
-    const v = world([UPSTREAM, DRPC])
+    const v = world([UPSTREAM, TRUSTED, DRPC])
     const p2 = proxyOf(v, {})
     try {
-      const r = await rpc(p2.url, 'eth_getLogs', [{ address: '0x01', fromBlock: hex(9_000), toBlock: hex(9_149) }])
-      expect(r.result?.length).toBe(150)
+      const r = await rpc(p2.url, 'eth_getLogs', [{ address: '0x01', fromBlock: hex(9_000), toBlock: hex(9_049) }])
+      expect(r.result).toBeUndefined()
     } finally {
       p2.stop()
     }
-    expect(v.of(ROUTER, 'eth_getLogs').length).toBe(1)
-    // The trusted provider witnessed the range's last block.
-    expect(v.of(TRUSTED, 'eth_getBlockByNumber').some((c) => c.block === 9_149)).toBe(true)
+    expect(v.of(ROUTER).length).toBe(0)
   })
 
-  test('a router is never a witness: with every other witness down, the upstream range is not vouched for by it', async () => {
+  test('a router is never a witness: with every other witness down, the upstream range is refused', async () => {
     const w = world([TRUSTED, DRPC])
     const proxy = proxyOf(w, {})
-    try {
-      // The upstream's range finds no witness; the router then serves it, witnessed by the upstream.
-      const r = await rpc(proxy.url, 'eth_getLogs', [{ address: '0x01', fromBlock: hex(9_000), toBlock: hex(9_049) }])
-      expect(r.result?.length).toBe(50)
-    } finally {
-      proxy.stop()
-    }
-    // The router was first asked to serve, never to witness the upstream's range.
-    expect(w.of(ROUTER)[0]?.method).toBe('eth_getLogs')
-    expect(w.of(UPSTREAM, 'eth_getBlockByNumber').some((c) => c.block === 9_049)).toBe(true)
-  })
-
-  test('a router is never a witness: logs with only a router beside the upstream are refused', async () => {
-    const w = world()
-    const proxy = proxyOf(w, { trusted: [], fallbacks: [] })
     try {
       const r = await rpc(proxy.url, 'eth_getLogs', [{ address: '0x01', fromBlock: hex(9_000), toBlock: hex(9_049) }])
       expect(r.result).toBeUndefined()
@@ -132,7 +101,34 @@ describe('MAMORU_RPC_ROUTERS (otto/mamoru#590)', () => {
     } finally {
       proxy.stop()
     }
-    expect(w.of(ROUTER, 'eth_getBlockByNumber').length).toBe(0)
+    expect(w.of(ROUTER).length).toBe(0)
+  })
+
+  test('a router listed as a fallback too is only a router; with only a router beside the upstream no log range is read', async () => {
+    const w = world()
+    const proxy = proxyOf(w, { trusted: [], fallbacks: [ROUTER] })
+    try {
+      const r = await rpc(proxy.url, 'eth_getLogs', [{ address: '0x01', fromBlock: hex(9_000), toBlock: hex(9_049) }])
+      expect(r.result).toBeUndefined()
+      expect(r.error?.message).toMatch(/witness/)
+    } finally {
+      proxy.stop()
+    }
+    expect(w.of(ROUTER).length).toBe(0)
+  })
+
+  test('a router named as the upstream refuses the proxy; another spelling of it in the trusted list is dropped from it', async () => {
+    const w = world()
+    expect(() => startRpcProxy(UPSTREAM, { fetch: w.fetch, chainId: 143, trusted: [], fallbacks: [], routers: ['https://RPC2.monad.xyz:443/'], hypersync: null })).toThrow(/upstream/)
+    const v = world([UPSTREAM])
+    const proxy = proxyOf(v, { trusted: ['http://127.0.0.1:4743/rpc/profile/test/priority/monad/'], routers: ['http://LOCALHOST:4743/x', ROUTER] })
+    try {
+      const r = await rpc(proxy.url, 'eth_call', [{ to: '0x0000000000000000000000000000000000000001', data: '0x' }, 'latest'])
+      expect(r.result).toBeUndefined()
+    } finally {
+      proxy.stop()
+    }
+    expect(v.of(ROUTER).length).toBe(0)
   })
 
   test('a send reaches the router only after every other provider failed', async () => {
