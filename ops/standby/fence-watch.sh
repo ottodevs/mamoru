@@ -18,7 +18,9 @@ set -euo pipefail
 export PATH="$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin:$PATH"
 
 st="$HOME/.local/state/mamoru-standby"
-host="${MAMORU_STANDBY_HOST:-mamoru-standby@23.94.151.198}"
+# The standby address is local config, not in this public repo (#579): one line `mamoru-standby@<address>`.
+host="${MAMORU_STANDBY_HOST:-$(cat "$HOME/.config/mamoru-standby/host" 2>/dev/null || true)}"
+[ -n "$host" ] || { echo "no standby host: set MAMORU_STANDBY_HOST or write ~/.config/mamoru-standby/host" >&2; exit 2; }
 key="${MAMORU_STANDBY_KEY:-$HOME/.ssh/mamoru-standby}"
 units=(mamoru-operator mamoru-operator-monad)
 mkdir -p "$st"
@@ -92,7 +94,7 @@ case "${1:-}" in
     stop_all
     flock -u 9
     MAMORU_STANDBY_FINAL=1 "$(dirname "$(readlink -f "$0")")/push-bundle.sh"
-    echo "stood down: $(tr '\n' ' ' <"$st/fenced")— last bundle sent. On ghost3: ssh root@23.94.151.198 mamoru-failover activate < ~/.config/mamoru-standby/identity"
+    echo "stood down: $(tr '\n' ' ' <"$st/fenced")— last bundle sent. On ghost3: ssh root@${host#*@} mamoru-failover activate < ~/.config/mamoru-standby/identity"
     ;;
   resume)
     s="$(vps_status)"

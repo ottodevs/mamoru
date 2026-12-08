@@ -1,7 +1,7 @@
 # ops/standby — cold standby operator on the edge VPS
 
 otto/mamoru#237, after incident #205. lady is the only host of both operators. This keeps an encrypted copy of
-everything they need on the edge VPS (`23.94.151.198`), at most 5 minutes old, and a fenced, manual failover to it.
+everything they need on the edge VPS (`<standby-vps>`), at most 5 minutes old, and a fenced, manual failover to it.
 It is a bridge: the way out of a single operator host is #239 (no privileged key to guard).
 
 ## What protects what
@@ -42,6 +42,7 @@ install -Dm644 ops/standby/lady/mamoru-standby-{push,fence}.{service,timer} ops/
 ssh-keygen -t ed25519 -N '' -C mamoru-standby-upload -f ~/.ssh/mamoru-standby                 # once
 ssh-keygen -t ed25519 -N '' -C mamoru-standby-sign -f ~/.config/mamoru-standby/sign           # once
 echo <ops-mamoru channel id> > ~/.config/mamoru-standby/alert-channel
+echo mamoru-standby@<standby-vps> > ~/.config/mamoru-standby/host                                # once, 0600
 age-keygen -o ~/.config/mamoru-standby/identity && age-keygen -y ~/.config/mamoru-standby/identity > ~/.config/mamoru-standby/recipient   # once
 scp ~/.config/mamoru-standby/identity ghost3.local:.config/mamoru-standby/identity            # 0600 there
 systemctl --user daemon-reload && systemctl --user enable --now mamoru-standby-push.timer
@@ -60,19 +61,19 @@ The drop-in takes effect at the operators' next start; it does not restart them.
 
 ## Drill (monthly, and after an install)
 
-From ghost3: `ssh root@23.94.151.198 mamoru-failover drill < ~/.config/mamoru-standby/identity`
+From ghost3: `ssh root@<standby-vps> mamoru-failover drill < ~/.config/mamoru-standby/identity`
 
 It decrypts the newest bundle, checks every unit has env, a non-empty state and parseable JSON, installs the code of
 each sha (`bun install --frozen-lockfile`, cached per sha), starts nothing and shreds the decrypted state.
 
 ## Failover
 
-1. Look first: the link alert (#207, Telegram and `ops-mamoru`), `ssh root@23.94.151.198 mamoru-failover status`.
+1. Look first: the link alert (#207, Telegram and `ops-mamoru`), `ssh root@<standby-vps> mamoru-failover status`.
    If only the tunnel is down and lady is fine, fix the tunnel on lady instead.
 2. lady reachable: on lady `~/.local/share/mamoru-standby/fence-watch.sh standdown` (it also covers an operator
    that is crash-looping: it stands down every enabled unit).
    lady unreachable: make sure its operators are not running (power, console, the host is down).
-3. From ghost3: `ssh root@23.94.151.198 mamoru-failover activate < ~/.config/mamoru-standby/identity`
+3. From ghost3: `ssh root@<standby-vps> mamoru-failover activate < ~/.config/mamoru-standby/identity`
    (add `--confirm-lady-down` only in the second case of step 2).
 4. It prints each operator's health and quick tunnel URL. The named tunnel (#206: `op.mamoru.lol`,
    `op-monad.mamoru.lol`) ends on lady and its credentials never leave it, so point the Worker at the quick tunnels
@@ -89,10 +90,10 @@ each sha (`bun install --frozen-lockfile`, cached per sha), starts nothing and s
 
 ## Hand back
 
-1. VPS: `ssh root@23.94.151.198 mamoru-failover handback` stops the operators there and seals their state for lady.
+1. VPS: `ssh root@<standby-vps> mamoru-failover handback` stops the operators there and seals their state for lady.
 2. lady (its operators stay down: local fence):
    ```sh
-   scp root@23.94.151.198:"$(ssh root@23.94.151.198 cat /var/lib/mamoru-failover/handback/LATEST)" /tmp/handback.age
+   scp root@<standby-vps>:"$(ssh root@<standby-vps> cat /var/lib/mamoru-failover/handback/LATEST)" /tmp/handback.age
    mkdir -m 700 /tmp/handback && age -d -i ~/.config/mamoru-standby/identity /tmp/handback.age | zstd -d | tar -x -C /tmp/handback
    for u in mamoru-operator mamoru-operator-monad; do        # each unit's MAMORU_OPERATOR_STATE_DIR
      d=~/.local/state/$u; [ -d /tmp/handback/$u/state ] || continue
@@ -108,7 +109,7 @@ each sha (`bun install --frozen-lockfile`, cached per sha), starts nothing and s
      find "$p" -maxdepth 1 -type f \( -name '*.bak*' -o -name '*.log' \) -exec cp -an {} "$d"/ \;
    done
    ```
-3. `ssh root@23.94.151.198 mamoru-failover clear`, then on lady `~/.local/share/mamoru-standby/fence-watch.sh resume`
+3. `ssh root@<standby-vps> mamoru-failover clear`, then on lady `~/.local/share/mamoru-standby/fence-watch.sh resume`
    (it first pushes a bundle saying lady runs again, so an old "stood down" bundle can never start the VPS).
    Put the Worker back on lady's named tunnel with the `w` of Failover step 4 (`OPERATOR_URL=https://op.mamoru.lol`
    on prod and beta, `OPERATOR_URL_143=https://op-monad.mamoru.lol` on beta). Shred `/tmp/handback*` (`find /tmp/handback -type f -exec
