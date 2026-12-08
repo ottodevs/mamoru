@@ -407,12 +407,13 @@ describe('review fixes', () => {
     expect(day4.owners.size).toBe(4)
   })
 
-  test('a carried day is published only an hour after it closed (a late write could still fill it)', async () => {
-    const db = fiveDays((i, day) => i === 2 && day === '2026-11-05')
+  test('a closed day is published only an hour after it closed, carried account or not (a late write could still fill it)', async () => {
+    for (const db of [fiveDays(), fiveDays((i, day) => i === 2 && day === '2026-11-05')]) {
     const early = guardStats(await statsInput(db, new Date('2026-11-06T00:30:00.000Z')))
     expect(early.series.totalDeposits?.map((p) => p.day)).toEqual(['2026-11-03', '2026-11-04'])
     const later = guardStats(await statsInput(db, new Date('2026-11-06T01:00:00.000Z')))
     expect(later.series.totalDeposits?.map((p) => p.day)).toEqual(DAYS)
+    }
   })
 
   test('an account that starts later is not expected before its first row, and is counted from it', async () => {
@@ -422,9 +423,31 @@ describe('review fixes', () => {
     expect(v.series.earnedPerDay?.map((p) => p.usd)).toEqual([0.2, 0.2, 0.25])
   })
 
-  test('an account still holding money whose rows stopped: its last close is carried through the last closed day', async () => {
-    const input = await statsInput(fiveDays((i, day) => i === 3 && day > '2026-11-03'), NOW)
-    expect(guardStats(input).series.totalDeposits?.map((p) => [p.day, p.usd])).toEqual(DAYS.map((d) => [d, 1665]))
+  test('an account whose rows stopped with money in its last close is carried; the latest read does not change a settled day', async () => {
+    const db = fiveDays((i, day) => i === 3 && day > '2026-11-03')
+    const before = guardStats(await statsInput(db, NOW)).series.totalDeposits?.map((p) => [p.day, p.usd])
+    expect(before).toEqual(DAYS.map((d) => [d, 1665]))
+    // Its balance read now drops to nothing: the days already settled keep the carried close.
+    db.raw.exec(`UPDATE account_snapshot_latest SET idle_usdc = 0, lp_usdc = 0, total_usdc = 0, positions_json = '[]', tokens_json = '{}' WHERE account_key = 'key-3'`)
+    expect(guardStats(await statsInput(db, NOW)).series.totalDeposits?.map((p) => [p.day, p.usd])).toEqual(before)
+  })
+
+  test('an account whose rows stopped at a close under $1 is not carried', async () => {
+    const db = fiveDays((i, day) => i === 3 && day > '2026-11-03')
+    db.raw.exec(`UPDATE account_daily SET total_close_usdc = ${0.5 * USDC}, idle_close_usdc = ${0.5 * USDC}, lp_close_usdc = 0, fees_close_usdc = 0 WHERE account_key = 'key-3'`)
+    expect(guardStats(await statsInput(db, NOW)).series.totalDeposits?.map((p) => [p.day, p.usd])).toEqual([['2026-11-03', 1363], ['2026-11-04', 1362], ['2026-11-05', 1362]])
+  })
+
+  test('a Monad sleeve whose money went home is carried until the return is minted, then no longer (no double count on Base)', async () => {
+    const db = platform(5)
+    for (const day of DAYS) {
+      for (let i = 1; i <= 5; i++) daily(db, day, 8453, `key-${i}`, { total: (300 + i) * USDC, idle: (100 + i) * USDC, lp: 200 * USDC, feesClose: 0.05 * USDC })
+      for (let i = 1; i <= 3; i++) if (i !== 1 || day === '2026-11-03') daily(db, day, 143, `mon-${i}`, { total: 50 * USDC, idle: 50 * USDC, lp: 0 })
+    }
+    const bridge = (mintedAt: string) => db.raw.exec(`INSERT INTO yield_ledger_bridges (id, direction, account_key, env, amount_usdc, state, burn_block, burn_at, minted_block, minted_at, updated_at) VALUES ('home-1', 'home', 'key-1', 'prod', ${50 * USDC}, 'minted', 90, '${mintedAt}', 100, '${mintedAt}', '${mintedAt}')`)
+    bridge('2026-11-05T10:00:00.000Z')
+    // In flight on 4 Nov (carried), home on 5 Nov (not carried).
+    expect(guardStats(await statsInput(db, NOW)).series.totalDeposits?.map((p) => [p.day, p.usd])).toEqual([['2026-11-03', 1665], ['2026-11-04', 1665], ['2026-11-05', 1615]])
   })
 
   test('earned figures are raw USDC from earned.ts: $1.50 of income and $0.30 accrued per account', async () => {

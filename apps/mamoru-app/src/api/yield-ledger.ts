@@ -192,9 +192,6 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
   let unmatched = 0
   let failed = 0
   let lastError: unknown
-  // A late snapshot of a settled day still refreshes the latest read; its daily row is not written (DAILY_SETTLE_MS).
-  const writeDaily = dailyOpen(day, now)
-  if (!writeDaily) console.error('yield-ledger: daily rows of a settled day not written', JSON.stringify({ chainId: snapshot.chainId, day }))
   for (const safe of snapshot.safes) {
     // otto/mamoru#589: one account whose write fails is logged and skipped; it never stops the others' rows for the day.
     try {
@@ -237,23 +234,24 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
       await db.prepare(latestSql(false)).bind(...latestValues).run()
     }
 
-    if (!writeDaily) return true
     const receipt = receipts.get(accountKey)
     // collected/gas fall back to yield_ledger_account_receipts: a row created after that day's receipt was delivered
     // (an account stopped, then restarted the same day) still carries it; writeReceipts skips an unchanged day.
     await db
       .prepare(
         `INSERT INTO account_daily (day, chain_id, address, account_key, env, block_open, block_close, total_open_usdc, total_close_usdc, idle_close_usdc, lp_close_usdc, fees_open_usdc, fees_close_usdc, collected_usdc, gas_paid_wei)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
            COALESCE(?, (SELECT r.collected_usdc FROM yield_ledger_account_receipts r WHERE r.day = ? AND r.chain_id = ? AND r.address = ?)),
-           COALESCE(?, (SELECT r.gas_paid_wei FROM yield_ledger_account_receipts r WHERE r.day = ? AND r.chain_id = ? AND r.address = ?)))
+           COALESCE(?, (SELECT r.gas_paid_wei FROM yield_ledger_account_receipts r WHERE r.day = ? AND r.chain_id = ? AND r.address = ?))
+         -- otto/mamoru#589: a settled day (closed DAILY_SETTLE_MS ago, by the clock when the statement runs) gets no row.
+         WHERE ? > (julianday('now') - 2440587.5) * 86400000.0 - ${DAILY_SETTLE_MS}
          ON CONFLICT(day, chain_id, address) DO UPDATE SET
            env = excluded.env, block_close = excluded.block_close, total_close_usdc = excluded.total_close_usdc, idle_close_usdc = excluded.idle_close_usdc,
            lp_close_usdc = excluded.lp_close_usdc, fees_close_usdc = excluded.fees_close_usdc,
            collected_usdc = COALESCE(excluded.collected_usdc, account_daily.collected_usdc),
            gas_paid_wei = COALESCE(excluded.gas_paid_wei, account_daily.gas_paid_wei)`,
       )
-      .bind(day, snapshot.chainId, address, accountKey, env, Number(snapshot.block), Number(snapshot.block), Number(safe.totalUsdc), Number(safe.totalUsdc), Number(safe.idleUsdc), Number(safe.lpUsdc), Number(safe.feesUsdc), Number(safe.feesUsdc), receipt?.collectedUsd ?? null, day, snapshot.chainId, address, receipt?.gasWei ?? null, day, snapshot.chainId, address)
+      .bind(day, snapshot.chainId, address, accountKey, env, Number(snapshot.block), Number(snapshot.block), Number(safe.totalUsdc), Number(safe.totalUsdc), Number(safe.idleUsdc), Number(safe.lpUsdc), Number(safe.feesUsdc), Number(safe.feesUsdc), receipt?.collectedUsd ?? null, day, snapshot.chainId, address, receipt?.gasWei ?? null, day, snapshot.chainId, address, Date.parse(`${day}T00:00:00.000Z`) + 86_400_000)
       .run()
     return true
   }

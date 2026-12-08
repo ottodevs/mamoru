@@ -20,6 +20,8 @@ import {
 } from '../../src/api/yield-ledger.ts'
 
 const CHAIN_ID = 8453
+/** otto/mamoru#589: account_daily refuses a settled day by the real clock, so the fixtures' day is today (UTC). */
+const D = new Date().toISOString().slice(0, 10)
 const SAFE = '0xAbCdEf0000000000000000000000000000001234'
 const ACCOUNT_KEY = 'acct-yield-1'
 
@@ -62,7 +64,7 @@ function position(over: Partial<PositionWire> = {}): PositionWire {
     entryAmount0: '5000000',
     entryAmount1: '0',
     entryBlock: 1000,
-    entryDay: '2026-10-16',
+    entryDay: `${D}`,
     ...over,
   }
 }
@@ -90,7 +92,7 @@ function snapshot(over: Partial<SnapshotWire> = {}): SnapshotWire {
   return {
     chainId: CHAIN_ID,
     block: '1000',
-    readAt: '2026-10-16T09:00:00.000Z',
+    readAt: `${D}T09:00:00.000Z`,
     pools: { 'pool:USDC/cbBTC/500': { sqrtPriceX96: (1n << 96n).toString(), tick: 0, feeGrowthGlobal0X128: '0', feeGrowthGlobal1X128: '0' } },
     safes: [safe()],
     calls: 6,
@@ -114,24 +116,26 @@ describe('writeAccountSnapshot (otto/mamoru#129, phase 2 of #136)', () => {
     )
     // The first safe is malformed (no positions list): its write throws; the second is written anyway.
     const broken = safe({ safe: other, positions: null as unknown as PositionWire[] })
-    const res = await writeAccountSnapshot(db, snapshot({ safes: [broken, safe()] }), new Date('2026-10-16T09:00:05Z'))
+    const res = await writeAccountSnapshot(db, snapshot({ safes: [broken, safe()] }), new Date(`${D}T09:00:05Z`))
     expect(res).toEqual({ written: 1, unmatched: 0, failed: 1 })
-    const days = db.raw.query('SELECT account_key FROM account_daily WHERE day = ?').all('2026-10-16') as { account_key: string }[]
+    const days = db.raw.query('SELECT account_key FROM account_daily WHERE day = ?').all(`${D}`) as { account_key: string }[]
     expect(days.map((d) => d.account_key)).toEqual([ACCOUNT_KEY])
   })
 
-  test('a settled day (closed over an hour ago) gets no daily row from a late snapshot; the latest read is still written (otto/mamoru#589)', async () => {
-    const late = snapshot({ readAt: '2026-10-16T23:59:00.000Z' })
-    expect((await writeAccountSnapshot(db, late, new Date('2026-10-17T01:00:00.000Z'))).written).toBe(1)
+  test('a settled day (closed over an hour ago, by the clock when the row is written) gets no daily row; the latest read is still written (otto/mamoru#589)', async () => {
+    const old = new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10)
+    const late = snapshot({ readAt: `${old}T23:59:00.000Z` })
+    // The `now` the caller passes does not open the day: the cutoff is taken inside the statement.
+    expect((await writeAccountSnapshot(db, late, new Date(`${old}T23:59:05.000Z`))).written).toBe(1)
     expect(db.raw.query('SELECT COUNT(*) AS n FROM account_daily').get()).toEqual({ n: 0 })
-    expect((db.raw.query('SELECT read_at FROM account_snapshot_latest').get() as { read_at: string }).read_at).toBe('2026-10-16T23:59:00.000Z')
-    // Within the hour after midnight the day's row is still written.
-    await writeAccountSnapshot(db, late, new Date('2026-10-17T00:59:00.000Z'))
-    expect(db.raw.query('SELECT day FROM account_daily').all()).toEqual([{ day: '2026-10-16' }])
+    expect((db.raw.query('SELECT read_at FROM account_snapshot_latest').get() as { read_at: string }).read_at).toBe(`${old}T23:59:00.000Z`)
+    // A snapshot of the open day is written.
+    await writeAccountSnapshot(db, snapshot(), new Date())
+    expect(db.raw.query('SELECT day FROM account_daily').all()).toEqual([{ day: D }])
   })
 
   test('resolves account_key by address and writes account_snapshot_latest', async () => {
-    const { written, unmatched } = await writeAccountSnapshot(db, snapshot(), new Date('2026-10-16T09:00:05Z'))
+    const { written, unmatched } = await writeAccountSnapshot(db, snapshot(), new Date(`${D}T09:00:05Z`))
     expect(written).toBe(1)
     expect(unmatched).toBe(0)
     const row = db.raw.query('SELECT * FROM account_snapshot_latest WHERE chain_id = ? AND address = ?').get(CHAIN_ID, SAFE.toLowerCase()) as Record<string, unknown>
@@ -142,22 +146,22 @@ describe('writeAccountSnapshot (otto/mamoru#129, phase 2 of #136)', () => {
 
   test('rows carry the account environment (#130): beta stays beta, a test account is test', async () => {
     db.raw.exec(`UPDATE accounts SET env = 'beta' WHERE account_key = '${ACCOUNT_KEY}'`)
-    await writeAccountSnapshot(db, snapshot(), new Date('2026-10-16T09:00:05Z'))
+    await writeAccountSnapshot(db, snapshot(), new Date(`${D}T09:00:05Z`))
     const latest = () => db.raw.query('SELECT env FROM account_snapshot_latest WHERE address = ?').get(SAFE.toLowerCase()) as { env: string }
     const daily = () => db.raw.query('SELECT env FROM account_daily WHERE address = ?').get(SAFE.toLowerCase()) as { env: string }
     expect(latest().env).toBe('beta')
     expect(daily().env).toBe('beta')
     db.raw.exec(`UPDATE accounts SET is_test = 1 WHERE account_key = '${ACCOUNT_KEY}'`)
-    await writeAccountSnapshot(db, snapshot(), new Date('2026-10-16T09:10:05Z'))
+    await writeAccountSnapshot(db, snapshot(), new Date(`${D}T09:10:05Z`))
     expect(latest().env).toBe('test')
     expect(daily().env).toBe('test')
   })
 
   test('a row written as unknown before the account had an environment is corrected on the next pull', async () => {
-    await writeAccountSnapshot(db, snapshot(), new Date('2026-10-16T09:00:05Z'))
+    await writeAccountSnapshot(db, snapshot(), new Date(`${D}T09:00:05Z`))
     db.raw.exec(`UPDATE account_snapshot_latest SET env = 'unknown'`)
     db.raw.exec(`UPDATE account_daily SET env = 'unknown'`)
-    await writeAccountSnapshot(db, snapshot(), new Date('2026-10-16T09:10:05Z'))
+    await writeAccountSnapshot(db, snapshot(), new Date(`${D}T09:10:05Z`))
     expect((db.raw.query('SELECT env FROM account_snapshot_latest').get() as { env: string }).env).toBe('prod')
     expect((db.raw.query('SELECT env FROM account_daily').get() as { env: string }).env).toBe('prod')
   })
@@ -169,9 +173,9 @@ describe('writeAccountSnapshot (otto/mamoru#129, phase 2 of #136)', () => {
   })
 
   test('account_daily: first call of the day opens; a later call the same day only moves the close columns', async () => {
-    await writeAccountSnapshot(db, snapshot({ readAt: '2026-10-16T09:00:00.000Z', block: '1000' }), new Date('2026-10-16T09:00:05Z'))
-    await writeAccountSnapshot(db, snapshot({ readAt: '2026-10-16T18:00:00.000Z', block: '1500', safes: [safe({ totalUsdc: '7000000' })] }), new Date('2026-10-16T18:00:05Z'))
-    const row = db.raw.query('SELECT * FROM account_daily WHERE day = ? AND chain_id = ? AND address = ?').get('2026-10-16', CHAIN_ID, SAFE.toLowerCase()) as Record<string, unknown>
+    await writeAccountSnapshot(db, snapshot({ readAt: `${D}T09:00:00.000Z`, block: '1000' }), new Date(`${D}T09:00:05Z`))
+    await writeAccountSnapshot(db, snapshot({ readAt: `${D}T18:00:00.000Z`, block: '1500', safes: [safe({ totalUsdc: '7000000' })] }), new Date(`${D}T18:00:05Z`))
+    const row = db.raw.query('SELECT * FROM account_daily WHERE day = ? AND chain_id = ? AND address = ?').get(`${D}`, CHAIN_ID, SAFE.toLowerCase()) as Record<string, unknown>
     expect(row.block_open).toBe(1000)
     expect(row.block_close).toBe(1500)
     expect(row.total_open_usdc).toBe(6_000_000)
@@ -179,20 +183,20 @@ describe('writeAccountSnapshot (otto/mamoru#129, phase 2 of #136)', () => {
   })
 
   test('collected_usdc and gas_paid_wei stay null until a receipt carries them, and a later call without one does not erase them', async () => {
-    const now = new Date('2026-10-16T09:00:05Z')
+    const now = new Date(`${D}T09:00:05Z`)
     await writeAccountSnapshot(db, snapshot(), now)
-    let row = db.raw.query('SELECT collected_usdc, gas_paid_wei FROM account_daily WHERE day = ?').get('2026-10-16') as Record<string, unknown>
+    let row = db.raw.query('SELECT collected_usdc, gas_paid_wei FROM account_daily WHERE day = ?').get(`${D}`) as Record<string, unknown>
     expect(row.collected_usdc).toBeNull()
     expect(row.gas_paid_wei).toBeNull()
 
     const receipts = new Map([[ACCOUNT_KEY, { collectedUsd: 42, gasWei: '12345' }]])
     await writeAccountSnapshot(db, snapshot(), now, receipts)
-    row = db.raw.query('SELECT collected_usdc, gas_paid_wei FROM account_daily WHERE day = ?').get('2026-10-16') as Record<string, unknown>
+    row = db.raw.query('SELECT collected_usdc, gas_paid_wei FROM account_daily WHERE day = ?').get(`${D}`) as Record<string, unknown>
     expect(row.collected_usdc).toBe(42)
     expect(row.gas_paid_wei).toBe('12345')
 
     await writeAccountSnapshot(db, snapshot(), now)
-    row = db.raw.query('SELECT collected_usdc, gas_paid_wei FROM account_daily WHERE day = ?').get('2026-10-16') as Record<string, unknown>
+    row = db.raw.query('SELECT collected_usdc, gas_paid_wei FROM account_daily WHERE day = ?').get(`${D}`) as Record<string, unknown>
     expect(row.collected_usdc).toBe(42)
     expect(row.gas_paid_wei).toBe('12345')
   })
@@ -206,10 +210,10 @@ describe('writeYieldLedger (otto/mamoru#129): reconciliation against the fee mat
   })
 
   test('accrued0_close/accrued1_close/accrued_usd_close match packages/uniswap-v3/src/fees.ts exactly', async () => {
-    const { written, skipped } = await writeYieldLedger(db, snapshot(), new Date('2026-10-16T09:00:05Z'))
+    const { written, skipped } = await writeYieldLedger(db, snapshot(), new Date(`${D}T09:00:05Z`))
     expect(written).toBe(1)
     expect(skipped).toBe(0)
-    const row = db.raw.query('SELECT * FROM yield_ledger_position_daily WHERE day = ? AND token_id = ?').get('2026-10-16', 42) as Record<string, unknown>
+    const row = db.raw.query('SELECT * FROM yield_ledger_position_daily WHERE day = ? AND token_id = ?').get(`${D}`, 42) as Record<string, unknown>
     expect(row.env).toBe('prod')
     expect(BigInt(row.accrued0_close as string)).toBe(fees.accrued0)
     expect(BigInt(row.accrued1_close as string)).toBe(fees.accrued1)
@@ -229,8 +233,8 @@ describe('writeYieldLedger (otto/mamoru#129): reconciliation against the fee mat
   })
 
   test('the entry baseline is captured once and never moved by a later read with different amounts', async () => {
-    await writeYieldLedger(db, snapshot(), new Date('2026-10-16T09:00:00Z'))
-    await writeYieldLedger(db, snapshot({ readAt: '2026-10-16T18:00:00Z', safes: [safe({ positions: [position({ amount0: '9999999' })] })] }), new Date('2026-10-16T18:00:00Z'))
+    await writeYieldLedger(db, snapshot(), new Date(`${D}T09:00:00Z`))
+    await writeYieldLedger(db, snapshot({ readAt: `${D}T18:00:00Z`, safes: [safe({ positions: [position({ amount0: '9999999' })] })] }), new Date(`${D}T18:00:00Z`))
     const entry = db.raw.query('SELECT * FROM yield_ledger_position_entry WHERE token_id = 42').get() as Record<string, unknown>
     expect(entry.entry_amount0).toBe('5000000')
     expect(entry.env).toBe('prod')
@@ -253,14 +257,14 @@ describe('writeYieldLedger (otto/mamoru#129): reconciliation against the fee mat
 
   test('fee readiness: collected_usd from a receipt sets fee_accrued_usd to 10%, stored, and survives a later call without one', async () => {
     const receipts = new Map([['42', { collectedUsd: 100, collected0: '100000000', collected1: '0' }]])
-    await writeYieldLedger(db, snapshot(), new Date('2026-10-16T09:00:00Z'), receipts)
+    await writeYieldLedger(db, snapshot(), new Date(`${D}T09:00:00Z`), receipts)
     let row = db.raw.query('SELECT collected_usd, fee_accrued_usd FROM yield_ledger_position_daily WHERE token_id = 42').get() as Record<string, unknown>
     expect(row.collected_usd).toBe(100)
     expect(row.fee_accrued_usd).toBe(10)
     expect(feeReadinessUsd(100)).toBe(10)
     expect(feeReadinessUsd(null)).toBeNull()
 
-    await writeYieldLedger(db, snapshot({ readAt: '2026-10-16T18:00:00Z' }), new Date('2026-10-16T18:00:00Z'))
+    await writeYieldLedger(db, snapshot({ readAt: `${D}T18:00:00Z` }), new Date(`${D}T18:00:00Z`))
     row = db.raw.query('SELECT collected_usd, fee_accrued_usd FROM yield_ledger_position_daily WHERE token_id = 42').get() as Record<string, unknown>
     expect(row.collected_usd).toBe(100)
     expect(row.fee_accrued_usd).toBe(10)
@@ -273,8 +277,8 @@ describe('writeReceipts (otto/mamoru#129): the operator\'s per-day gas and colle
     db = memoryD1()
     seedAccount(db)
   })
-  const day = '2026-10-16'
-  const now = new Date('2026-10-16T09:00:05Z')
+  const day = `${D}`
+  const now = new Date(`${D}T09:00:05Z`)
   const withReceipts = (days: DayReceiptWire[], safeAddr: string = SAFE) => snapshot({ receipts: [{ safe: safeAddr, days }] })
   const accountRow = () => db.raw.query('SELECT collected_usdc, gas_paid_wei FROM account_daily WHERE day = ?').get(day) as Record<string, unknown>
   const positionRow = () => db.raw.query('SELECT collected0, collected1, collected_usd, fee_accrued_usd FROM yield_ledger_position_daily WHERE day = ? AND token_id = 42').get(day) as Record<string, unknown>
@@ -364,7 +368,7 @@ describe('writeReceipts (otto/mamoru#129): the operator\'s per-day gas and colle
     await writeYieldLedger(db, snapshot(), now)
     expect(accountRow()).toEqual({ collected_usdc: 95, gas_paid_wei: '5' })
     expect(positionRow()).toEqual({ collected0: '95', collected1: '0', collected_usd: 95, fee_accrued_usd: 10 })
-    await writeAccountSnapshot(db, snapshot({ readAt: '2026-10-16T18:00:00.000Z' }), now)
+    await writeAccountSnapshot(db, snapshot({ readAt: `${D}T18:00:00.000Z` }), now)
     expect(accountRow()).toEqual({ collected_usdc: 95, gas_paid_wei: '5' })
   })
 
@@ -379,7 +383,7 @@ describe('writeReceipts (otto/mamoru#129): the operator\'s per-day gas and colle
 
 describe('dayOf', () => {
   test('is the UTC date of an ISO timestamp', () => {
-    expect(dayOf('2026-10-16T23:59:59.999Z')).toBe('2026-10-16')
+    expect(dayOf(`${D}T23:59:59.999Z`)).toBe(`${D}`)
   })
 })
 
@@ -446,11 +450,11 @@ describe('pullWorkedSamples, spec 013 B1: Monad daily totals', () => {
     const base = snapshot()
     const monadSafe = { ...base.safes[0]!, idleUsdc: '7000000', lpUsdc: '30000000', feesUsdc: '10000', owedUsdc: '0', totalUsdc: '37010000' }
     const monad = snapshot({ chainId: 143, safes: [monadSafe] })
-    await pullWorkedSamples(db, 143, 'http://op', 'secret', fetcher(200, monad), new Date('2026-10-16T09:00:05Z'))
+    await pullWorkedSamples(db, 143, 'http://op', 'secret', fetcher(200, monad), new Date(`${D}T09:00:05Z`))
     expect(db.raw.query('SELECT chain_id, account_key, total_usdc FROM account_snapshot_latest').all()).toEqual([{ chain_id: 143, account_key: `${ACCOUNT_KEY}-monad`, total_usdc: 37010000 }])
     expect(db.raw.query('SELECT chain_id, account_key, total_close_usdc FROM account_daily').all()).toEqual([{ chain_id: 143, account_key: `${ACCOUNT_KEY}-monad`, total_close_usdc: 37010000 }])
     // A Base pull afterwards keeps the Monad rows and adds its own under chain 8453.
-    await pullYieldLedger(db, 'http://op', 'secret', fetcher(200, base), new Date('2026-10-16T09:00:05Z'))
+    await pullYieldLedger(db, 'http://op', 'secret', fetcher(200, base), new Date(`${D}T09:00:05Z`))
     expect((db.raw.query('SELECT chain_id FROM account_daily ORDER BY chain_id').all() as { chain_id: number }[]).map((r) => r.chain_id)).toEqual([143, 8453])
   })
 })

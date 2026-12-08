@@ -28,7 +28,7 @@ const FUNDED = 1 * USD
 type Account = { account_key: string; user_id: string; chain_id: number; created_day: string }
 type Latest = { account_key: string; chain_id: number; total_usdc: number; idle_usdc: number; lp_usdc: number; fees_usdc: number; owed_usdc: number; read_at: string; block: number; positions_json: string; tokens_json: string | null }
 type Position = { pool?: string; token0?: string; token1?: string; valueUsdc?: string; value0Usdc?: string; value1Usdc?: string; feesUsdc?: string; owedUsdc?: string }
-type Bridge = { id: string; direction: string; account_key: string; amount_usdc: number; state: string; burn_block: number | null; minted_block: number | null }
+type Bridge = { id: string; direction: string; account_key: string; amount_usdc: number; state: string; burn_block: number | null; minted_block: number | null; minted_at?: string | null }
 type Daily = { day: string; account_key: string; chain_id: number; total_close_usdc: number; idle_close_usdc: number; lp_close_usdc: number; fees_open_usdc: number; fees_close_usdc: number; collected_usdc: number | null }
 
 /** A read older than this makes the snapshot figures incomplete (A1: stale reads hide the figure). */
@@ -177,7 +177,7 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   let bridges: Bridge[] = []
   let bridgesKnown = true
   try {
-    bridges = (await db.prepare("SELECT id, direction, account_key, amount_usdc, state, burn_block, minted_block FROM yield_ledger_bridges WHERE state IN ('sending', 'requested', 'burned', 'minted')").all<Bridge>()).results.filter((b) => baseUserOf.has(b.account_key))
+    bridges = (await db.prepare("SELECT id, direction, account_key, amount_usdc, state, burn_block, minted_block, minted_at FROM yield_ledger_bridges WHERE state IN ('sending', 'requested', 'burned', 'minted')").all<Bridge>()).results.filter((b) => baseUserOf.has(b.account_key))
   } catch {
     bridgesKnown = false
   }
@@ -362,17 +362,34 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   const today = now.toISOString().slice(0, 10)
   type DayAcc = { earned: Contrib; collected: Contrib; capital: Contrib; deposits: Contrib; rows: Set<string>; carried: number; complete: boolean }
   const newDay = (): DayAcc => ({ earned: new Contrib(), collected: new Contrib(), capital: new Contrib(), deposits: new Contrib(), rows: new Set(), carried: 0, complete: true })
-  // An account the cron writes (it has daily rows) is expected on every day from its first row on, through its last
-  // row, or through today while its latest read still holds money.
+  // An account the cron writes (it has daily rows) is expected on every day from its first row on: through its last row,
+  // and after it while its last daily close held money. Decided from frozen facts only (daily rows, minted transfers),
+  // never the latest read, so a settled day's Total cannot move when a balance changes.
   const span = new Map<string, { first: string; last: string }>()
   for (const r of daily) {
     const k = `${r.chain_id}:${r.account_key}`
     const x = span.get(k)
     span.set(k, x ? { first: x.first < r.day ? x.first : r.day, last: x.last > r.day ? x.last : r.day } : { first: r.day, last: r.day })
   }
-  const expectedOn = (k: string, day: string) => {
+  // A Monad sleeve whose money went home (Monad takes no new money since 24 Nov): its rows stop, and once the minted
+  // returns (by the day they were minted) cover its last close, that money is on Base and the sleeve is not carried.
+  const homeMints = new Map<string, { day: string; amount: number }[]>()
+  for (const b of bridges) {
+    if (b.direction !== 'home' || b.state !== 'minted' || !b.minted_at) continue
+    const sleeve = sleeveByUser.get(baseUserOf.get(b.account_key) ?? '')
+    if (sleeve) (homeMints.get(sleeve) ?? homeMints.set(sleeve, []).get(sleeve)!).push({ day: b.minted_at.slice(0, 10), amount: b.amount_usdc })
+  }
+  const returnedBy = (sleeve: string, day: string) => (homeMints.get(sleeve) ?? []).reduce((n, m) => (m.day <= day ? n + m.amount : n), 0)
+  /** 'carry', 'skip', or 'unknown' (a sleeve after its last row while the transfers could not be read). */
+  const carryOn = (k: string, day: string, close: number): 'carry' | 'skip' | 'unknown' => {
     const x = span.get(k)!
-    return day >= x.first && (day <= x.last || (latest.get(k)?.total_usdc ?? 0) > FUNDED)
+    if (day < x.first) return 'skip'
+    if (day <= x.last) return 'carry'
+    if (close <= FUNDED) return 'skip'
+    const [chain, key] = [Number(k.split(':')[0]), k.slice(k.indexOf(':') + 1)]
+    if (chain !== MONAD) return 'carry'
+    if (!bridgesKnown) return 'unknown'
+    return close - returnedBy(key, day) <= FUNDED ? 'skip' : 'carry'
   }
   const perChainDays = (chain: number | null) => {
     const byDay = new Map<string, Daily[]>()
@@ -419,19 +436,22 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
       // everyone. Its last close is carried into Total value; its earnings and capital are left out of that day, so the
       // day's earnings and APR come from the accounts that reported.
       for (const k of span.keys()) {
-        if (acc.rows.has(k) || (chain !== null && Number(k.split(':')[0]) !== chain) || !expectedOn(k, day)) continue
+        if (acc.rows.has(k) || (chain !== null && Number(k.split(':')[0]) !== chain)) continue
         const close = lastClose.get(k)
         if (close === undefined) continue
+        const c = carryOn(k, day, close)
+        if (c === 'unknown') acc.complete = false
+        if (c !== 'carry') continue
         acc.deposits.add(userOf.get(k)!, close)
         acc.carried++
       }
     }
     return days
   }
-  // A day drawn with a carried account is published only once its rows are settled: a read taken just before midnight
-  // and pulled just after it can still write that day's row, and a figure must not be published once without an owner
-  // and again with them (the difference would be theirs). The writer refuses a settled day's rows (yield-ledger
-  // dailyOpen), so a published carried day cannot change afterwards.
+  // A closed day is published only once its rows are settled (an hour after it closed): a read taken just before
+  // midnight and pulled just after it can still write that day's row, and a day must not be published once without an
+  // owner and again with them (the difference would be theirs). The writer refuses a settled day's rows (yield-ledger,
+  // inside the statement), so a published day cannot change afterwards.
   const settled = (day: string) => !dailyOpen(day, now)
   const dayList = (days: Map<string, DayAcc>, from: string | null, chains: readonly number[]) => {
     if (from === null) return []
@@ -439,7 +459,7 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
     // Closed days only: today has no close yet (S1 and S4 are the figures for now).
     for (let day = from; day < today; day = dayAfter(day)) {
       const d = days.get(day) ?? { ...newDay(), complete: false }
-      out.push({ day, ...d, complete: d.complete && chainsKnownOn(day, chains) && (d.carried === 0 || settled(day)) })
+      out.push({ day, ...d, complete: d.complete && chainsKnownOn(day, chains) && settled(day) })
     }
     return out
   }
