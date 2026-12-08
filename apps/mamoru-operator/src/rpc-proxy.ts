@@ -149,6 +149,17 @@ export function trustedFromEnv(env: Env = process.env): string[] {
 }
 
 /**
+ * otto/mamoru#590: MAMORU_RPC_ROUTERS (comma separated): multi-provider routers (Lasso RPC) asked after every other
+ * provider. One URL hides several upstreams, possibly the same nodes as the upstream or another fallback, so a router
+ * is no independent opinion: never trusted, never a witness of a log range, never a decision read. It carries what a
+ * public fallback carries (sends, witnessed log ranges), and only once the others failed. Read when the proxy starts;
+ * unset, none (Base unchanged).
+ */
+export function routersFromEnv(env: Env = process.env): string[] {
+  return urlsFromEnv('MAMORU_RPC_ROUTERS', '', env)
+}
+
+/**
  * otto/mamoru#420: MAMORU_RPC_WEIGHTS="quiknode.pro=3,alchemy.com=1": the share of reads each trusted provider starts,
  * by host-free label (`alchemy.com#2`) or provider domain (`alchemy.com`). A provider not named weighs 1; 0 keeps it
  * out of the spread (it is still a fallback). Read when the proxy starts.
@@ -357,6 +368,11 @@ export type RpcProxyOptions = {
   logRanges?: Record<string, number>
   /** Keyed fallbacks trusted like the upstream; default MAMORU_RPC_TRUSTED, read now. */
   trusted?: string[]
+  /**
+   * otto/mamoru#590: multi-provider routers (routersFromEnv), asked after every other provider, never trusted and never a
+   * witness. Default none: the boot passes MAMORU_RPC_ROUTERS to the main proxy only.
+   */
+  routers?: string[]
   /** Split eth_getLogs into maxLogRange chunks on the upstream; default: Alchemy upstream or MAMORU_LOG_RANGE set (a Base setting). */
   chunkLogs?: boolean
   /**
@@ -641,14 +657,17 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   const local = isLoopback(upstream)
   // Chunk getLogs for Alchemy (free tier: 10 blocks) or when MAMORU_LOG_RANGE is set; otherwise the range goes as is.
   const chunkLogs = opts.chunkLogs ?? (/alchemy/i.test(new URL(upstream).hostname) || !!process.env.MAMORU_LOG_RANGE)
-  const trustedFallbacks = (opts.trusted ?? trustedFromEnv()).filter((t) => t !== upstream)
+  // otto/mamoru#590: a URL listed as a router is only that, wherever else it is listed too.
+  const routerSet = new Set((opts.routers ?? []).filter((r) => r !== upstream))
+  const isRouter = (url: string) => routerSet.has(url)
+  const trustedFallbacks = (opts.trusted ?? trustedFromEnv()).filter((t) => t !== upstream && !isRouter(t))
   /** The upstream and the trusted keyed providers: the only ones a decision read may come from. */
   const trusted = local ? [upstream] : [upstream, ...trustedFallbacks]
   /**
    * Every provider, trusted first: eth_getLogs over a range (witnessed) and sends may use any of them. Trusted first
-   * also means a trusted provider wins a tie between log providers and is asked first as a witness.
+   * also means a trusted provider wins a tie between log providers and is asked first as a witness. Routers last.
    */
-  const providers = local ? [upstream] : [...trusted, ...fallbacks.filter((f) => !trusted.includes(f))]
+  const providers = local ? [upstream] : [...trusted, ...fallbacks.filter((f) => !trusted.includes(f) && !isRouter(f)), ...routerSet]
   const labels = labelProviders(providers)
   const labelOf = (url: string) => labels.get(url) ?? registrableDomain(new URL(url).hostname)
   for (const url of providers) quota.register(url, labelOf(url), proxyName)
@@ -957,7 +976,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       seen.set(String(n), { url: vouched.url, hash: vouched.hash })
       return vouched.hash
     }
-    for (const w of live(logProviders.filter((x) => !sameOperator(x.url, p.url)), (x) => x.url)) {
+    // otto/mamoru#590: a router may be answering from `p`'s own nodes: never a witness.
+    for (const w of live(logProviders.filter((x) => !sameOperator(x.url, p.url) && !isRouter(x.url)), (x) => x.url)) {
       const hash = await blockHash(w.url, n, deadline).catch(() => null)
       if (!hash) continue
       seen.set(String(n), { url: w.url, hash })
@@ -994,7 +1014,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     // Logs of one block by hash: from a trusted provider only, which needs no witness (a public node could leave rows out).
     if (filter.blockHash) return one('eth_getLogs', [filter])
     // A remote upstream alone could only witness itself: no logs are read at all.
-    if (!local && !logProviders.some((w) => !sameOperator(w.url, upstream))) {
+    if (!local && !logProviders.some((w) => !sameOperator(w.url, upstream) && !isRouter(w.url))) {
       if (metrics) safeMetrics(() => metrics.recordLogRange(labelOf(upstream), 'no_witness'))
       throw fail('eth_getLogs needs a provider from another operator to witness the range: set MAMORU_RPC_FALLBACKS', 'no_witness')
     }
@@ -1148,7 +1168,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     const retryWindow = retryUntil < deadline ? retryUntil : deadline
     const span = to - from + 1n
     const requests = (p: LogProvider) => (Number.isFinite(p.logRange) ? (span + BigInt(p.logRange) - 1n) / BigInt(p.logRange) : 1n)
-    const tier = (p: LogProvider, n: bigint) => (trusted.includes(p.url) && n <= TRUSTED_LOG_MAX_REQUESTS ? 0 : 1)
+    // otto/mamoru#590: a router serves a range only after every other provider, whatever its range (it splits its own).
+    const tier = (p: LogProvider, n: bigint) => (isRouter(p.url) ? 2 : trusted.includes(p.url) && n <= TRUSTED_LOG_MAX_REQUESTS ? 0 : 1)
     const allowed = logProviders
       .filter((p) => !opts.trustedLogsOnly || trusted.includes(p.url))
       .map((p, i) => { const n = requests(p); return { p, i, n, t: tier(p, n) } })

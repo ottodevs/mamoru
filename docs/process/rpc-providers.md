@@ -18,6 +18,7 @@ Set in the operator env file, read at boot. Labels are host-free: the provider's
 | `MAMORU_RPC_WEIGHTS` | 1 each | `quiknode.pro=3,alchemy.com=1`: the share of pinned reads (and heads) each trusted provider starts, by label or domain. 0 keeps a provider out of the spread; it stays a fallback. |
 | `MAMORU_RPC_MONTHLY_BUDGET` | `alchemy.com=30000000,quiknode.pro=80000000` | Units per quota cycle by domain: Alchemy CU, QuickNode credits, requests for any other. Merged over the defaults; 0 turns one off. |
 | `MAMORU_RPC_QUOTA_RESET_DAY` | 1 | `quiknode.pro=14`: the day of the month (UTC, 1 to 28) a provider's quota resets on, its billing cycle. |
+| `MAMORU_RPC_ROUTERS` | none | Multi-provider routers (a Lasso RPC URL), comma separated, for the operator's own chain only. Asked after every other provider for sends and `eth_getLogs` ranges (witnessed as any range); never trusted, never a witness, never a decision read. Each must answer the chain id first. Set on the Monad unit (otto/mamoru#590); unset on Base. |
 
 - **Spent quota.** An answer that says the plan is spent (Alchemy's 429 "Monthly capacity limit exceeded", a 402,
   "insufficient credits", "quota exceeded") parks that provider until its reset: the time the answer gives (a
