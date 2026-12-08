@@ -3,8 +3,11 @@
 -- word; it raises the top security level and never counts as a signing or recovery method. One row while ticked.
 -- Additive only. Apply before the Worker that reads it (the session reads it as not ticked while the table is missing):
 -- bunx wrangler d1 execute mamoru --remote --file migrations/d1/XXXX_passkey_backup_and_second_passkeys.sql
+-- Bound to the account's passkey as it was when ticked (accounts.passkey_credential_id): a new passkey (after a recovery)
+-- reads as not backed up until it is ticked again.
 CREATE TABLE IF NOT EXISTS passkey_backup_acks (
   account_key TEXT PRIMARY KEY,
+  credential_id TEXT NOT NULL,
   acked_at TEXT NOT NULL
 );
 

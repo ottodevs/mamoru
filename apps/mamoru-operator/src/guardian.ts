@@ -79,7 +79,7 @@ export type GuardianToSign = {
 
 export type GuardianDone = { state: 'done'; action: GuardianAction; chainId: number; safe: Address; status: GuardianStatusJson; txHash?: Hex }
 
-type Prepared = { prepareId: string; action: GuardianAction; accountKey: string; safe: Address; guardian: Address | null; tx: SafeTx; safeTxHash: Hex; expires: number }
+type Prepared = { prepareId: string; action: GuardianAction; accountKey: string; safe: Address; guardian: Address | null; tx: SafeTx; safeTxHash: Hex; expires: number; /** A trusted Safe, checked again right before the send. */ safeGuardian?: boolean }
 
 export type GuardianRelayDeps = {
   chainId: number
@@ -121,7 +121,28 @@ export class GuardianRelay {
 
   /** The guardian state of the account's Safe on this chain, read now. */
   async status(account: GuardianAccount): Promise<GuardianStatusJson> {
-    return guardianStatusJson(this.deps.chainId, account.safe, await this.read(account.safe))
+    const read = await this.read(account.safe)
+    const json = guardianStatusJson(this.deps.chainId, account.safe, read)
+    if (json.state !== 'deployed' || read.kind !== 'safe') return json
+    return { ...json, guardiansIndependent: await this.guardiansIndependent(account.safe, read.guardians, read.owners) }
+  }
+
+  /**
+   * Security panel round 2: every guardian checked live now. A plain address (the recovery file's key) is independent;
+   * a contract only when it passes the trusted Safe checks against the account's owners as they are now. Any read that
+   * fails says no: the gauge never counts a recovery it could not check.
+   */
+  private async guardiansIndependent(safe: Address, guardians: readonly Address[], owners: readonly Address[]): Promise<boolean> {
+    for (const g of guardians) {
+      try {
+        const code = await this.deps.client.getCode({ address: g })
+        if (!code || code === '0x') continue
+        await this.checkSafeGuardian(safe, g, owners)
+      } catch {
+        return false
+      }
+    }
+    return true
   }
 
   async prepareSetup(account: GuardianAccount, body: GuardianPrepareBody): Promise<GuardianToSign> {
@@ -137,7 +158,8 @@ export class GuardianRelay {
     if (step!.kind !== 'setup') refuse(409, 'GUARDIAN_BLOCKED', 'nothing can be set up here')
     const setup = step as Extract<typeof step, { kind: 'setup' }>
     if (!isGuardianSetupOnly(setup.tx, account.safe, guardian, this.deps.registry)) throw new Error('guardian: the planned transaction is not the setup alone')
-    return this.hold(account, 'setup', guardian, setup.tx, setup.safeTxHash, { guardian, enables: setup.enables })
+    const safeGuardian = (body?.proof as { kind?: unknown } | undefined)?.kind === 'safe'
+    return this.hold(account, 'setup', guardian, setup.tx, setup.safeTxHash, { guardian, enables: setup.enables }, safeGuardian)
   }
 
   async prepareCancel(account: GuardianAccount): Promise<GuardianToSign> {
@@ -149,14 +171,14 @@ export class GuardianRelay {
     return this.hold(account, 'cancel', null, tx, safeTxHashOf(account.safe, this.deps.chainId, tx), {})
   }
 
-  private hold(account: GuardianAccount, action: GuardianAction, guardian: Address | null, tx: SafeTx, safeTxHash: Hex, extra: Pick<GuardianToSign, 'guardian' | 'enables'>): GuardianToSign {
+  private hold(account: GuardianAccount, action: GuardianAction, guardian: Address | null, tx: SafeTx, safeTxHash: Hex, extra: Pick<GuardianToSign, 'guardian' | 'enables'>, safeGuardian = false): GuardianToSign {
     this.sweep()
     if (this.prepared.size >= GUARDIAN_MAX_PREPARED) refuse(503, 'GUARDIAN_BUSY', 'too many approvals are waiting, try again in a minute')
     // One open prepare per account: a new one replaces the old (same Safe nonce, the old signature would be stale anyway).
     for (const [id, p] of this.prepared) if (p.accountKey === account.accountKey) this.prepared.delete(id)
     const prepareId = toHex(randomBytes(16)).slice(2)
     const expires = this.now() + GUARDIAN_PREPARE_TTL_MS
-    this.prepared.set(prepareId, { prepareId, action, accountKey: account.accountKey, safe: account.safe, guardian, tx, safeTxHash, expires })
+    this.prepared.set(prepareId, { prepareId, action, accountKey: account.accountKey, safe: account.safe, guardian, tx, safeTxHash, expires, ...(safeGuardian ? { safeGuardian } : {}) })
     return {
       prepareId,
       action,
@@ -196,6 +218,8 @@ export class GuardianRelay {
     if (action === 'setup' && setupHolds(before!, held.guardian!)) return this.done(action, account, before!)
     if (action === 'cancel' && !before!.request) return this.done(action, account, before!)
     if (before!.nonce !== held.tx.nonce) refuse(409, 'GUARDIAN_STALE', 'your Safe changed since this was prepared, tap again')
+    // A trusted Safe is read again right before the send: its owners or modules may have changed since the prepare.
+    if (action === 'setup' && held.safeGuardian) await this.checkSafeGuardian(account.safe, held.guardian!, before!.owners)
     const exec = execTransactionData(held.tx, signature!)
     await this.simulate(account.safe, exec)
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
@@ -228,7 +252,8 @@ export class GuardianRelay {
    *   the module checks a contract guardian's signature with OpenZeppelin SignatureChecker);
    * - it answers getOwners/getThreshold (threshold at least 1, at most its owners);
    * - none of its owners is the account itself or an owner of the account: a guardian that the account's own signers
-   *   control is lost with them, so it would add no way back.
+   *   control is lost with them, so it would add no way back;
+   * - its owners are plain addresses (no Safe inside a Safe) and it has no module enabled (a module approves without the owners).
    */
   private async checkSafeGuardian(safe: Address, guardian: Address, accountOwners: readonly Address[]): Promise<void> {
     const client = this.deps.client
@@ -259,6 +284,21 @@ export class GuardianRelay {
     if (owners!.some((o) => isAddressEqual(o, safe) || accountOwners.some((a) => isAddressEqual(a, o)))) {
       refuse(400, 'GUARDIAN_NOT_INDEPENDENT', 'that Safe is controlled by your own account or one of its signers: pick a Safe of other people')
     }
+    // Its owners are people's own keys: no Safe or other contract among them, so no chain of Safes can lead back to the
+    // account's signers.
+    let ownerCodes: (Hex | undefined)[]
+    let modules: readonly Address[]
+    try {
+      ;[ownerCodes, modules] = await Promise.all([
+        Promise.all(owners!.map((o) => client.getCode({ address: o }))),
+        (client.readContract({ address: guardian, abi: safeAbi, functionName: 'getModulesPaginated', args: [SENTINEL, 10n] }) as Promise<readonly [readonly Address[], Address]>).then((r) => r[0]),
+      ])
+    } catch {
+      refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'that Safe could not be read just now: nothing was prepared, try again in a minute')
+    }
+    if (ownerCodes!.some((c) => !!c && c !== '0x')) refuse(400, 'GUARDIAN_NOT_INDEPENDENT', 'one owner of that Safe is a contract: use a Safe whose owners are people\'s own wallets')
+    // No module: a module could approve for the Safe without its owners.
+    if (modules!.length > 0) refuse(400, 'GUARDIAN_HAS_MODULES', 'that Safe has modules enabled, which could approve without its owners: use a Safe without modules')
   }
 
   /** The file's proof again: the exact challenge for this Safe, recent, signed by the file's key. A wallet is an owner, never this. */

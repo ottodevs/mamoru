@@ -123,6 +123,7 @@ export type CreatedPasskey = { second: SecondPasskey; issued: BackupChallenge }
 export async function createSecondPasskey(api: Pick<ApiClient, 'backupOwnerChallenge'>, accountKey: string, safe: Address, beta = false): Promise<CreatedPasskey> {
   const c = await createOwnerPasskey({ challenge: base64url(crypto.getRandomValues(new Uint8Array(32))), token: 'second-passkey', rpId: location.hostname, expiresAt: new Date(Date.now() + 300_000).toISOString() })
   const second = secondPasskey(c.passkey.credentialId, c.passkey.x, c.passkey.y)
+  keepPending(accountKey, { credentialId: second.credentialId, x: second.x, y: second.y, proxy: second.owner.address })
   labelPasskey(c.userId, safe, beta)
   if (isAddressEqual(second.owner.address, safe)) throw new Error(NOT_CONFIRMED)
   const issued = checkChallenge(await api.backupOwnerChallenge(accountKey, { address: second.owner.address, kind: 'passkey' }), second.owner.address)
@@ -136,9 +137,40 @@ export async function prepareSecondPasskeyAdd(api: Pick<ApiClient, 'backupOwnerP
   return { ...ready, second: created.second }
 }
 
+/**
+ * Security panel round 2 (review): the new passkey's public data stays on this device from its creation until the Worker
+ * has recorded it, so a reload or a failed write never strands it: the panel offers to finish while the Safe holds it.
+ * Public data only (credential id, key, proxy address); no secret.
+ */
+export type PendingPasskey = { credentialId: string; x: Hex; y: Hex; proxy: Address }
+const PENDING = 'mamoru.secondPasskey.pending.'
+export function pendingPasskey(accountKey: string): PendingPasskey | null {
+  try {
+    const v = JSON.parse(localStorage.getItem(PENDING + accountKey) ?? 'null') as PendingPasskey | null
+    return v && typeof v.credentialId === 'string' && typeof v.x === 'string' && typeof v.y === 'string' && typeof v.proxy === 'string' ? v : null
+  } catch {
+    return null
+  }
+}
+function keepPending(accountKey: string, p: PendingPasskey): void {
+  try {
+    localStorage.setItem(PENDING + accountKey, JSON.stringify(p))
+  } catch {
+    // Storage off: the panel still finishes while it stays open.
+  }
+}
+function dropPending(accountKey: string): void {
+  try {
+    localStorage.removeItem(PENDING + accountKey)
+  } catch {
+    // Nothing kept.
+  }
+}
+
 /** After the Safe confirmed the second passkey: its key and credential id go to the Worker, so Mamoru knows that signer. */
-export async function recordSecondPasskey(api: Pick<ApiClient, 'recordSecondPasskey'>, accountKey: string, second: SecondPasskey): Promise<void> {
+export async function recordSecondPasskey(api: Pick<ApiClient, 'recordSecondPasskey'>, accountKey: string, second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>): Promise<void> {
   await api.recordSecondPasskey(accountKey, { credentialId: second.credentialId, x: second.x, y: second.y })
+  dropPending(accountKey)
 }
 
 /**

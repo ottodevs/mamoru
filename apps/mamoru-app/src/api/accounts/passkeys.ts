@@ -1,7 +1,4 @@
 import { Hono, type Context } from 'hono'
-import { isAddress, isAddressEqual } from 'viem'
-import { passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
-import { baseRegistry } from '@mamoru/registry'
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
@@ -11,7 +8,7 @@ import type { AccountRow } from './store.ts'
 
 // Security panel round 2 (otto/mamoru#512, #496), two small records per account, both public data:
 //
-// - the passkey backup tick: the owner says their passkey is backed up (synced by iCloud Keychain or Google Password
+// - the passkey backup tick, bound to the account's current passkey credential: the owner says their passkey is backed up (synced by iCloud Keychain or Google Password
 //   Manager, or kept in a password manager). Mamoru cannot check it: it is the owner's word, kept per account
 //   (passkey_backup_acks), and only ever adds the top level of the security gauge. The owner can untick it.
 // - a second passkey's key: after the Safe confirmed a second passkey as owner (its SafeWebAuthnSignerProxy, recorded as
@@ -20,10 +17,13 @@ import type { AccountRow } from './store.ts'
 //   approval support that comes next; until the app can approve with it, it is not counted as a signing method
 //   (accounts/guardian.ts withUnusableOwners).
 
-/** Whether the account's owner ticked the passkey backup. A missing table (migration not applied yet) reads as not ticked. */
-export async function passkeyBackupTicked(db: Db, accountKey: string): Promise<boolean> {
+/**
+ * Whether the account's owner ticked the passkey backup for the passkey the account has now (a tick made for an earlier
+ * credential does not carry over). A missing table (migration not applied yet) reads as not ticked.
+ */
+export async function passkeyBackupTicked(db: Db, accountKey: string, credentialId: string): Promise<boolean> {
   try {
-    return (await db.prepare('SELECT 1 AS ok FROM passkey_backup_acks WHERE account_key = ?').bind(accountKey).first<{ ok: number }>()) !== null
+    return (await db.prepare('SELECT 1 AS ok FROM passkey_backup_acks WHERE account_key = ? AND credential_id = ?').bind(accountKey, credentialId).first<{ ok: number }>()) !== null
   } catch (e) {
     console.error('passkey backup read failed', e instanceof Error ? e.message : String(e))
     return false
@@ -41,7 +41,7 @@ export async function knownSecondPasskeys(db: Db, accountKey: string): Promise<S
   }
 }
 
-const CREDENTIAL_ID = /^[A-Za-z0-9_-]{16,1366}$/
+export const CREDENTIAL_ID = /^[A-Za-z0-9_-]{16,1366}$/
 
 export function passkeyRoutes() {
   const routes = new Hono<AppEnv>()
@@ -72,36 +72,9 @@ export function passkeyRoutes() {
     const done = (await body(c))?.done
     if (typeof done !== 'boolean') return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
     const db = c.env.DB
-    if (done) await db.prepare('INSERT INTO passkey_backup_acks (account_key, acked_at) VALUES (?, ?) ON CONFLICT(account_key) DO NOTHING').bind(row.account_key, c.var.now().toISOString()).run()
+    if (done) await db.prepare('INSERT INTO passkey_backup_acks (account_key, credential_id, acked_at) VALUES (?, ?, ?) ON CONFLICT(account_key) DO UPDATE SET credential_id = excluded.credential_id, acked_at = excluded.acked_at').bind(row.account_key, row.passkey_credential_id, c.var.now().toISOString()).run()
     else await db.prepare('DELETE FROM passkey_backup_acks WHERE account_key = ?').bind(row.account_key).run()
     return c.json({ done }, 200, { 'cache-control': 'no-store' })
-  })
-
-  routes.post('/:accountKey/second-passkey', async (c) => {
-    const row = await ownRow(c)
-    if (row instanceof Response) return row
-    const b = await body(c)
-    const key = proofKey({ x: b?.x, y: b?.y })
-    const credentialId = b?.credentialId
-    if (!key || typeof credentialId !== 'string' || !CREDENTIAL_ID.test(credentialId)) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
-    let proxy: `0x${string}`
-    try {
-      proxy = passkeyOwner(key.x, key.y, baseRegistry).address
-    } catch {
-      return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
-    }
-    const db = c.env.DB
-    // Only the passkey backup the Safe confirmed (account_owner_sets is written once the add is read back from chain).
-    const set = await db.prepare("SELECT backup FROM account_owner_sets WHERE account_key = ? AND backup_kind = 'passkey'").bind(row.account_key).first<{ backup: string }>()
-    if (!set || !isAddress(set.backup, { strict: false }) || !isAddressEqual(set.backup as `0x${string}`, proxy)) return apiError(c, 409, 'That passkey is not a confirmed signer of this account.', 'SECOND_PASSKEY_NOT_CONFIRMED')
-    // The key is bound to the confirmed proxy; the credential id is only the browser's handle for it, so a later call by
-    // the owner replaces a wrong one.
-    const hex = (v: bigint) => `0x${v.toString(16).padStart(64, '0')}`
-    await db
-      .prepare('INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(account_key, proxy) DO UPDATE SET credential_id = excluded.credential_id')
-      .bind(row.account_key, proxy.toLowerCase(), credentialId, hex(key.x), hex(key.y), c.var.now().toISOString())
-      .run()
-    return c.json({ ok: true as const, proxy }, 200, { 'cache-control': 'no-store' })
   })
 
   return routes

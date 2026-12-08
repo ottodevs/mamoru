@@ -45,6 +45,7 @@ function status(level: 0 | 1 | 2 | 'waiting'): GuardianStatusJson {
     recoveryNonce: '0',
     request: level === 'waiting' ? { newOwners: [WALLET.toLowerCase()], newThreshold: '1', approvals: '1', executeAfter: '1765000000' } : null,
     methods: { signing: owners.length, recovery: file ? 1 : 0, ok: wallet || file },
+    guardiansIndependent: true,
   }
 }
 const known = (s: AccountSecurity) => {
@@ -284,5 +285,28 @@ describe('round 2: passkey backup help and the passkey dialog', () => {
     expect(passkeyProblemOf(new DOMException('x', 'AbortError'))).toEqual({ kind: 'cancelled' })
     expect(passkeyProblemOf(new DOMException('bad', 'InvalidStateError'))).toEqual({ kind: 'failed', message: 'bad' })
     expect(passkeyProblemOf(new Error('Mamoru did not answer.'))).toBeNull()
+  })
+})
+
+describe('round 2: a new passkey stays on this device until the Worker records it', () => {
+  test('kept from creation, dropped only after the record succeeds', async () => {
+    const store = new Map<string, string>()
+    const ls = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) }
+    const g = globalThis as unknown as { localStorage?: unknown }
+    const prev = g.localStorage
+    g.localStorage = ls
+    try {
+      const m = await import('../../src/web/lib/account-security.ts')
+      const p = { credentialId: 'Y3JlZGVudGlhbC0wMDAx', x: `0x${'11'.repeat(32)}`, y: `0x${'22'.repeat(32)}`, proxy: '0x5a7e00000000000000000000000000000000aaaa' } as const
+      ls.setItem('mamoru.secondPasskey.pending.acct-1', JSON.stringify(p))
+      expect(m.pendingPasskey('acct-1')).toEqual(p)
+      // A failed record keeps it.
+      await expect(m.recordSecondPasskey({ recordSecondPasskey: () => Promise.reject(new Error('D1 down')) }, 'acct-1', p)).rejects.toThrow('D1 down')
+      expect(m.pendingPasskey('acct-1')).toEqual(p)
+      await m.recordSecondPasskey({ recordSecondPasskey: () => Promise.resolve({ ok: true as const, proxy: p.proxy }) }, 'acct-1', p)
+      expect(m.pendingPasskey('acct-1')).toBeNull()
+    } finally {
+      g.localStorage = prev
+    }
   })
 })

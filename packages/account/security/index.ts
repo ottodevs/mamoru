@@ -44,6 +44,8 @@ export type AccountSecurity =
       signing: number
       /** Owners on the Safe that Mamoru cannot approve with yet (a second passkey): shown, never counted. */
       unusable: number
+      /** Those owners' addresses, lowercase. */
+      unusableOwners: string[]
       threshold: number
       /** One owner can be lost and the rest still reach the threshold. */
       secondSigner: boolean
@@ -76,7 +78,8 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
   const secondSigner = threshold !== null && threshold >= 1n && BigInt(signing) - threshold >= 1n
   const guardianThreshold = int(status.guardianThreshold)
   const independent = status.guardians.filter((g) => !owners.includes(g.toLowerCase())).length
-  const recoveryFile = status.moduleEnabled && guardianThreshold !== null && guardianThreshold >= 1n && BigInt(independent) >= guardianThreshold
+  // The guardians' independence is only taken from the operator's live check (owners outside the account, read now).
+  const recoveryFile = status.moduleEnabled && status.guardiansIndependent === true && guardianThreshold !== null && guardianThreshold >= 1n && BigInt(independent) >= guardianThreshold
   const canSign = threshold !== null && threshold >= 1n && BigInt(signing) >= threshold
   // The operator's own count by the same rule must agree: either one saying no is no.
   const invariant = canSign && (secondSigner || recoveryFile) && status.methods.ok
@@ -97,6 +100,7 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
     reason,
     signing,
     unusable: unusableOnSafe,
+    unusableOwners: owners.filter((o) => unusable.has(o)),
     threshold: threshold === null ? 0 : Number(threshold),
     secondSigner,
     recoveryFile,

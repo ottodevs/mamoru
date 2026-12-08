@@ -27,6 +27,7 @@ function status(over: Partial<Deployed> = {}): Deployed {
     recoveryNonce: '0',
     request: null,
     methods: { signing: owners.length, recovery: file ? 1 : 0, ok: second || file },
+    guardiansIndependent: true,
     ...over,
   }
 }
@@ -126,4 +127,15 @@ test('round 2: an owner Mamoru cannot approve with is shown (unusable) and never
   const r = accountSecurity({ ...status(), owners: [W, S], unusableOwners: [W] } as never, false)
   if (!r.known) throw new Error('unknown')
   expect([r.signing, r.unusable, r.secondSigner]).toEqual([1, 1, false])
+})
+
+test('round 2: a guardian counts only when the operator checked it live as independent', () => {
+  const base = status({ guardians: [FILE], moduleEnabled: true, guardianThreshold: '1', owners: [WALLET, SIGNER], methods: { signing: 2, recovery: 1, ok: true } })
+  for (const g of [false, undefined]) {
+    const r = accountSecurity({ ...base, guardiansIndependent: g } as never, true)
+    if (!r.known) throw new Error('unknown')
+    expect(r.recoveryFile).toBe(false)
+  }
+  const ok = accountSecurity({ ...base, guardiansIndependent: true } as never, true)
+  expect(ok.known && ok.recoveryFile).toBe(true)
 })

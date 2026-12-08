@@ -72,7 +72,7 @@ export const securityCopy = {
   passkeyAdded: 'Passkey added. Mamoru cannot approve with it yet.',
   passkeyPending: 'Second passkey',
   passkeyPendingState: "Added · can't approve in Mamoru yet",
-  passkeyNotKept: 'The new passkey is on your account. One more step so Mamoru knows it: keep this panel open and tap below.',
+  passkeyNotKept: 'The new passkey is on your account. One more step so Mamoru keeps its details: tap below.',
   finishPasskey: 'Finish adding passkey',
   recovery: 'Recovery',
   recoveryDone: 'A guardian can recover your account after a 7-day wait that your passkey can cancel.',
@@ -205,7 +205,7 @@ type Flow =
   | { kind: 'created'; created: CreatedPasskey }
   | { kind: 'cancel-ready'; prepared: GuardianToSign }
   | { kind: 'guardian-ready'; ready: { guardian: Address; prepared: GuardianToSign } }
-  | { kind: 'unrecorded'; second: SecondPasskey }
+  | { kind: 'unrecorded'; second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>; error?: string }
   | { kind: 'done'; text: string }
   | { kind: 'error'; text: string }
 type Run = { item: 'signer' | 'backup' | 'cancel' | 'file' | 'safe'; flow: Flow }
@@ -351,12 +351,17 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
       () => approve(ready),
       { kind: 'ready', ready },
     )
-  const record = (second: SecondPasskey): unknown =>
+  const record = (second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>): unknown =>
     mod &&
     step('signer', securityCopy.preparing, async () => {
-      await mod.recordSecondPasskey(api, accountKey, second)
+      try {
+        await mod.recordSecondPasskey(api, accountKey, second)
+      } catch (e) {
+        // Still on the Safe and still kept on this device: the button stays, with what went wrong.
+        return { kind: 'unrecorded', second, error: errorText(e) }
+      }
       return finished(securityCopy.passkeyAdded)
-    }, errorText, undefined, { kind: 'unrecorded', second })
+    })
   const setBackup = async (done: boolean) => {
     setBackupBusy(true)
     setBackupError(false)
@@ -412,7 +417,11 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
       { kind: 'guardian-ready', ready },
     )
 
-  const flowOf = (item: Run['item']): Flow => (run?.item === item ? run.flow : { kind: 'idle' })
+  // A new passkey created on this device, on the Safe now, that the Worker has not recorded (a write that failed, then a
+  // reload): the panel offers to finish it.
+  const pending = mod?.pendingPasskey(accountKey) ?? null
+  const stranded: Flow | null = pending && sec.unusableOwners.includes(pending.proxy.toLowerCase()) ? { kind: 'unrecorded', second: pending } : null
+  const flowOf = (item: Run['item']): Flow => (run?.item === item ? run.flow : item === 'signer' && stranded ? stranded : { kind: 'idle' })
   const fileFlow = flowOf('file')
   const safeFlow = flowOf('safe')
   const signerFlow = flowOf('signer')
@@ -505,6 +514,11 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
               ) : signerFlow.kind === 'unrecorded' ? (
                 <>
                   <p className="m-0">{securityCopy.passkeyNotKept}</p>
+                  {signerFlow.error ? (
+                    <p className="err" role="alert">
+                      {signerFlow.error}
+                    </p>
+                  ) : null}
                   <div>
                     <button type="button" className="act" disabled={!can || !mod} onClick={() => void record(signerFlow.second)} data-testid="security-record-passkey">
                       {securityCopy.finishPasskey}

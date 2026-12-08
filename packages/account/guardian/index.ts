@@ -473,6 +473,11 @@ export type GuardianStatusJson =
       /** A recovery under way on this chain: its new owners and the unix second after which anyone can finalize it. */
       request: { newOwners: string[]; newThreshold: string; approvals: string; executeAfter: string } | null
       methods: GuardianMethods
+      /**
+       * Security panel round 2, the operator's live check now: every guardian is the recovery file's plain key or a trusted
+       * Safe that still passes its checks (owners outside the account, no contract owner, no module). Absent: not checked.
+       */
+      guardiansIndependent?: boolean
     }
   | { state: 'not-deployed'; chainId: number; safe: string }
   | { state: 'not-read'; chainId: number; safe: string }

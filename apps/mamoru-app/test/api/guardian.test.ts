@@ -263,11 +263,15 @@ describe('security panel round 2, Worker side', () => {
     expect((await call(w, o, 'PUT', 'passkey-backup', { done: true })).status).toBe(200)
     expect((await call(w, o, 'PUT', 'passkey-backup', { done: false })).status).toBe(200)
     expect((await session(w, o.cookie)).passkeyBackup).toBeUndefined()
+    expect((await call(w, o, 'PUT', 'passkey-backup', { done: true })).status).toBe(200)
+    // A new passkey on the account (after a recovery) is not the one that was ticked.
+    w.h.db.raw.query('UPDATE accounts SET passkey_credential_id = ? WHERE account_key = ?').run('bmV3LWNyZWRlbnRpYWwtMDE', o.accountKey)
+    expect((await session(w, o.cookie)).passkeyBackup).toBeUndefined()
     expect((await call(w, o, 'PUT', 'passkey-backup', { done: 'yes' })).status).toBe(400)
     expect((await call(w, o, 'PUT', 'passkey-backup', { done: true }, '')).status).toBe(401)
   })
 
-  test("a second passkey is never counted yet: unusable from its challenge on (no moment of overcount), and still after its key is kept", async () => {
+  test("an owner Mamoru does not know is never counted; a second passkey's key is kept once it is on the Safe, recorded or read from chain", async () => {
     const w = world()
     const o = await w.owner()
     const proxy = passkeyOwner(BigInt(PASSKEY_B.x), BigInt(PASSKEY_B.y)).address
@@ -276,25 +280,37 @@ describe('security panel round 2, Worker side', () => {
       w.statusOwners = owners
       return ((await (await o.get('')).json()) as { unusableOwners?: string[] }).unusableOwners
     }
-    expect(await unusable([SIGNER, proxy])).toEqual([])
-    // Nothing confirmed yet: the key is not kept.
-    expect(await code(await call(w, o, 'POST', 'second-passkey', body))).toBe('SECOND_PASSKEY_NOT_CONFIRMED')
-    // The challenge for its proxy is enough: the add may land before the Worker records the backup.
-    expect((await o.backupPost('/challenge', { address: proxy, kind: 'passkey' })).status).toBe(200)
+    // Fail closed: an untracked owner on the Safe (a WebAuthn owner added outside Mamoru, or one not recorded yet).
     expect(await unusable([SIGNER, proxy])).toEqual([proxy.toLowerCase()])
-    w.h.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES (?, ?, 'passkey', 't', 't')").run(o.accountKey, proxy)
-    // Another key (its proxy is another address) is refused.
-    expect(await code(await call(w, o, 'POST', 'second-passkey', { ...body, x: PASSKEY_A.x, y: PASSKEY_A.y }))).toBe('SECOND_PASSKEY_NOT_CONFIRMED')
-    expect((await call(w, o, 'POST', 'second-passkey', { ...body, credentialId: 'no spaces allowed' })).status).toBe(400)
+    expect(await unusable([SIGNER])).toEqual([])
+    // Not on the Safe and not recorded: refused.
+    expect(await code(await call(w, o, 'POST', 'second-passkey', body))).toBe('SECOND_PASSKEY_NOT_CONFIRMED')
+    // On the Safe (read from chain) though the owner-set row is missing: kept.
+    w.statusOwners = [SIGNER, proxy]
     expect((await call(w, o, 'POST', 'second-passkey', body)).status).toBe(200)
     expect(w.h.db.raw.query('SELECT proxy, credential_id FROM second_passkeys WHERE account_key = ?').get(o.accountKey)).toEqual({ proxy: proxy.toLowerCase(), credential_id: PASSKEY_B.credentialId })
     // Kept, and still not counted: the app cannot approve with it yet.
     expect(await unusable([SIGNER, proxy])).toEqual([proxy.toLowerCase()])
-    // Only owners on the Safe are listed.
-    expect(await unusable([SIGNER])).toEqual([])
-    // A wrong credential id sent first is replaced by the owner's next call (the key is what binds the proxy).
-    expect((await call(w, o, 'POST', 'second-passkey', { ...body, credentialId: 'b3RoZXItY3JlZGVudGlhbC0x' })).status).toBe(200)
+    // Another key (its proxy is not on the Safe) is refused; a malformed id too.
+    w.statusOwners = [SIGNER, proxy]
+    expect(await code(await call(w, o, 'POST', 'second-passkey', { ...body, x: PASSKEY_A.x, y: PASSKEY_A.y }))).toBe('SECOND_PASSKEY_NOT_CONFIRMED')
+    expect((await call(w, o, 'POST', 'second-passkey', { ...body, credentialId: 'no spaces allowed' })).status).toBe(400)
+    // While it cannot approve in Mamoru, the owner can correct the credential id; the change is logged.
+    const logs: string[] = []
+    const log = console.log
+    console.log = (...a: unknown[]) => void logs.push(a.join(' '))
+    try {
+      expect((await call(w, o, 'POST', 'second-passkey', { ...body, credentialId: 'b3RoZXItY3JlZGVudGlhbC0x' })).status).toBe(200)
+    } finally {
+      console.log = log
+    }
+    expect(logs.some((l) => l.includes('credential id replaced'))).toBe(true)
     expect(w.h.db.raw.query('SELECT credential_id FROM second_passkeys WHERE account_key = ?').get(o.accountKey)).toEqual({ credential_id: 'b3RoZXItY3JlZGVudGlhbC0x' })
+    // A recorded wallet backup is a known owner.
+    const wallet = getAddress('0x5a7e00000000000000000000000000000000beef')
+    w.h.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES (?, ?, 'wallet', 't', 't')").run(o.accountKey, wallet)
+    expect(await unusable([SIGNER, wallet])).toEqual([])
   })
+
 
 })

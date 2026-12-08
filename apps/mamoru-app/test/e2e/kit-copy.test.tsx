@@ -50,7 +50,7 @@ async function app(el: ReactElement, config: AppConfig, session: SessionView | n
 
 const status = (): GuardianStatusJson => ({
   state: 'deployed', chainId: 8453, safe: SAFE.toLowerCase(), owners: ['0x70997970c51812dc3a010c7d01b50e0d17dc79c8', '0x94a4f6affbd8975951142c3999aeab7ecee555c2'], threshold: '1', nonce: '7',
-  moduleEnabled: true, guardians: ['0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc'], guardianThreshold: '1', recoveryNonce: '0', request: null, methods: { signing: 2, recovery: 1, ok: true },
+  moduleEnabled: true, guardians: ['0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc'], guardianThreshold: '1', recoveryNonce: '0', request: null, guardiansIndependent: true, methods: { signing: 2, recovery: 1, ok: true },
 })
 const level2 = (kit: boolean) => {
   const s = accountSecurity(status(), kit)

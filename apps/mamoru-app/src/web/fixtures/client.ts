@@ -349,6 +349,7 @@ function securityStatus(): GuardianStatusJson {
     recoveryNonce: '0',
     request: securityFixture === 'waiting' ? { newOwners: ['0x90f79bf6eb2c4f870365e785982e1f101e93b906'], newThreshold: '1', approvals: '1', executeAfter: String(Math.floor(Date.now() / 1000) + 6 * 86_400) } : null,
     methods: { signing: owners.length, recovery: file ? 1 : 0, ok: wallet || file },
+    guardiansIndependent: true,
     // &pkpending: the second owner is a passkey Mamoru cannot approve with yet (shown, not counted).
     ...(param('pkpending') && wallet ? { unusableOwners: [FIXTURE_WALLET.toLowerCase()] } : {}),
   } as GuardianStatusJson

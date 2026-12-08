@@ -14,7 +14,11 @@ import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { ownerSetRow } from './owner-set.ts'
-import { knownSecondPasskeys } from './passkeys.ts'
+import { CREDENTIAL_ID } from './passkeys.ts'
+import { passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
+
+/** Whether Mamoru can approve with a second passkey yet. False until sign-in and signing support it (#496). */
+export const SECOND_PASSKEY_APPROVES = false
 import { BACKUP_CHALLENGE_TTL_MS, BACKUP_OPEN_CHALLENGES } from './backup-owner.ts'
 import { accountFlagsFor } from '../ops-flags.ts'
 import { claimCancelFromStatus, pendingRecoveriesOfUser } from '../recovery-watch.ts'
@@ -127,12 +131,23 @@ export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' |
   return null
 }
 
+/** The owners the account was created with, or none when the stored list does not parse. */
+function knownOwners(row: Pick<AccountRow, 'owners_json'>): string[] {
+  try {
+    const v = JSON.parse(row.owners_json) as unknown
+    return Array.isArray(v) ? v.filter((o): o is string => typeof o === 'string' && isAddress(o, { strict: false })) : []
+  } catch {
+    return []
+  }
+}
+
 /**
  * otto/mamoru#493: a deployed status gets `unusableOwners`: owners of the Safe Mamoru cannot sign with, so the app never
- * counts them as a signing method. Today that is a second passkey (#496): the app cannot approve with it yet.
+ * counts them as a signing method: any owner Mamoru does not know how to sign with (a second passkey, #496, until the app
+ * can approve with it).
  * Anything that does not parse passes through untouched.
  */
-export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_key'>, r: { status: number; text: string; type: string }): Promise<{ status: number; text: string; type: string }> {
+export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_key' | 'owners_json'>, r: { status: number; text: string; type: string }): Promise<{ status: number; text: string; type: string }> {
   if (r.status !== 200) return r
   let body: unknown
   try {
@@ -141,17 +156,14 @@ export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_
     return r
   }
   if (typeof body !== 'object' || body === null || (body as { state?: unknown }).state !== 'deployed') return r
-  // Every second passkey this account named, at any stage: the confirmed backup (account_owner_sets), a key kept after
-  // the add (second_passkeys) and any passkey challenge issued (backup_owner_challenges, written before the add can land,
-  // so a passkey on the Safe is never counted in the moment before the Worker records it). Security panel round 2
-  // (coordinator, 8 Dec): a second passkey counts as a signing method only once the app can approve with it; until then
-  // it is listed here, and the panel shows it as added but not usable in Mamoru yet.
-  const set = await db.prepare("SELECT backup FROM account_owner_sets WHERE account_key = ? AND backup_kind = 'passkey'").bind(row.account_key).first<{ backup: string }>()
-  const named = await db.prepare("SELECT DISTINCT backup FROM backup_owner_challenges WHERE account_key = ? AND kind = 'passkey'").bind(row.account_key).all<{ backup: string }>()
-  const kept = await knownSecondPasskeys(db, row.account_key)
-  const all = new Set<string>([...(set ? [set.backup] : []), ...(named.results ?? []).map((x) => x.backup), ...kept].filter((a) => isAddress(a, { strict: false })).map((a) => a.toLowerCase()))
+  // Fail closed (Security panel round 2, review): an owner on the Safe counts as a signing method only when Mamoru knows
+  // how it signs: the account's passkey (the shared WebAuthn signer), an owner the account was created with, or the
+  // wallet recorded as its backup. Anything else on chain (a second passkey, which the app cannot approve with yet, or a
+  // WebAuthn owner added outside Mamoru) is listed as unusable: shown, never counted.
+  const set = await db.prepare('SELECT backup, backup_kind FROM account_owner_sets WHERE account_key = ?').bind(row.account_key).first<{ backup: string; backup_kind: string }>()
+  const known = new Set<string>([address('SafeWebAuthnSharedSigner', baseRegistry), ...knownOwners(row), ...(set && set.backup_kind === 'wallet' ? [set.backup] : [])].map((a) => a.toLowerCase()))
   const owners = Array.isArray((body as { owners?: unknown }).owners) ? ((body as { owners: unknown[] }).owners.filter((o) => typeof o === 'string') as string[]).map((o) => o.toLowerCase()) : []
-  const unusableOwners = owners.filter((o) => all.has(o))
+  const unusableOwners = owners.filter((o) => !known.has(o))
   return { ...r, text: JSON.stringify({ ...(body as Record<string, unknown>), unusableOwners }) }
 }
 
@@ -242,6 +254,53 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     }
     return pass(r)
   }
+
+  // Security panel round 2 (#496): the key and credential id of a second passkey on the account's Safe, kept for the sign-in
+  // and approval support that comes next (until then it is never counted: withUnusableOwners). Bound by the key alone:
+  // its proxy address must be the account's confirmed passkey backup, or, when that record is missing (its write failed
+  // after the add landed), an owner of the Safe as read from chain now. The credential id is only the browser's handle;
+  // while the passkey cannot approve in Mamoru, a later call replaces it, and the change is logged.
+  routes.post('/:accountKey/second-passkey', async (c) => {
+    const row = await ownBaseRow(c)
+    if (row instanceof Response) return row
+    const b = await readJson(c)
+    if (b instanceof Response) return b
+    const key = proofKey({ x: b.x, y: b.y })
+    const credentialId = b.credentialId
+    if (!key || typeof credentialId !== 'string' || !CREDENTIAL_ID.test(credentialId)) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    let proxy: Address
+    try {
+      proxy = passkeyOwner(key.x, key.y, baseRegistry).address
+    } catch {
+      return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    }
+    const db = c.env.DB
+    const set = await db.prepare("SELECT backup FROM account_owner_sets WHERE account_key = ? AND backup_kind = 'passkey'").bind(row.account_key).first<{ backup: string }>()
+    let bound = !!set && isAddress(set.backup, { strict: false }) && isAddressEqual(set.backup as Address, proxy)
+    if (!bound) {
+      const r = await operatorCall(c, row, 'GET', 'guardian', '', true)
+      if (r instanceof Response) return r
+      try {
+        const st = JSON.parse(r.text) as { state?: unknown; owners?: unknown }
+        bound = r.status === 200 && st.state === 'deployed' && Array.isArray(st.owners) && st.owners.some((o) => typeof o === 'string' && o.toLowerCase() === proxy.toLowerCase())
+      } catch {
+        bound = false
+      }
+    }
+    if (!bound) return apiError(c, 409, 'That passkey is not a signer of this account.', 'SECOND_PASSKEY_NOT_CONFIRMED')
+    const before = await db.prepare('SELECT credential_id FROM second_passkeys WHERE account_key = ? AND proxy = ?').bind(row.account_key, proxy.toLowerCase()).first<{ credential_id: string }>()
+    if (before && before.credential_id !== credentialId) {
+      // Allowed only while it cannot approve in Mamoru (always, for now: SECOND_PASSKEY_APPROVES is false).
+      if (SECOND_PASSKEY_APPROVES) return apiError(c, 409, 'That passkey is already recorded.', 'SECOND_PASSKEY_NOT_CONFIRMED')
+      console.log(`second passkey ${row.account_key.slice(0, 8)} ${proxy}: credential id replaced`)
+    }
+    const hex = (v: bigint) => `0x${v.toString(16).padStart(64, '0')}`
+    await db
+      .prepare('INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(account_key, proxy) DO UPDATE SET credential_id = excluded.credential_id')
+      .bind(row.account_key, proxy.toLowerCase(), credentialId, hex(key.x), hex(key.y), c.var.now().toISOString())
+      .run()
+    return c.json({ ok: true as const, proxy }, 200, { 'cache-control': 'no-store' })
+  })
 
   routes.get('/:accountKey/guardian', async (c) => {
     const row = await ownBaseRow(c)

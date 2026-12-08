@@ -399,25 +399,27 @@ describe('a trusted Safe as guardian, operator relay', () => {
   const PROXY_141: Hex = '0x608060405273ffffffffffffffffffffffffffffffffffffffff600054167fa619486e0000000000000000000000000000000000000000000000000000000060003514156050578060005260206000f35b3660008037600080366000845af43d6000803e60008114156070573d6000fd5b3d6000f3fea264697066735822122003d1488ee65e08fa41e58e888a9865554c535f2c77126a82cb4c0f917f31441364736f6c63430007060033'
   const SINGLETON_141 = '0x29fcB43b46531BcA003ddC8FCB67FFE91900C762' as Address
   const HANDLER_141 = '0xfd0732Dc9E303f09fCEf3a7388Ad10A83459Ec99' as Address
-  type Guard = { code?: Hex; singleton?: Address; handler?: Address | null; safe?: boolean; owners?: Address[]; threshold?: bigint; unread?: boolean }
+  type Guard = { code?: Hex; singleton?: Address; handler?: Address | null; safe?: boolean; owners?: Address[]; threshold?: bigint; unread?: boolean; modules?: Address[]; contractOwner?: Address }
   function withTrusted(g: Guard = {}) {
     const w = world({ owners: [SIGNER, walletKey.address] })
     const deps = (w.relay as unknown as { deps: { client: PublicClient } }).deps
     const base = deps.client as unknown as { getCode: (a: { address: Address }) => Promise<Hex>; readContract: (a: { address: Address; functionName: string }) => Promise<unknown> }
-    const owners = g.owners ?? [getAddress(`0x5a7e${'01'.repeat(18)}`), getAddress(`0x5a7e${'02'.repeat(18)}`)]
+    const owners = () => g.owners ?? [getAddress(`0x5a7e${'01'.repeat(18)}`), getAddress(`0x5a7e${'02'.repeat(18)}`)]
     deps.client = {
       ...base,
-      getCode: async (a: { address: Address }) => (a.address === TRUSTED ? (g.unread ? Promise.reject(new Error('HTTP 429')) : (g.code ?? PROXY_141)) : base.getCode(a)),
+      getCode: async (a: { address: Address }) =>
+        a.address === TRUSTED ? (g.unread ? Promise.reject(new Error('HTTP 429')) : (g.code ?? PROXY_141)) : a.address === SAFE ? base.getCode(a) : g.contractOwner && a.address === g.contractOwner ? '0x6080' : '0x',
       getStorageAt: async ({ slot }: { slot: Hex }) => (BigInt(slot) === 0n ? pad(g.singleton ?? SINGLETON_141, { size: 32 }) : g.handler === null ? pad('0x00', { size: 32 }) : pad(g.handler ?? HANDLER_141, { size: 32 })),
       readContract: async (a: { address: Address; functionName: string }) => {
         if (a.address !== TRUSTED) return base.readContract(a)
         if (g.safe === false) throw new Error('execution reverted')
-        if (a.functionName === 'getOwners') return owners
+        if (a.functionName === 'getOwners') return owners()
         if (a.functionName === 'getThreshold') return g.threshold ?? 2n
+        if (a.functionName === 'getModulesPaginated') return [g.modules ?? [], '0x0000000000000000000000000000000000000001']
         throw new Error(a.functionName)
       },
     } as unknown as PublicClient
-    return w
+    return { ...w, guard: g }
   }
   const body = { guardian: TRUSTED, proof: { kind: 'safe' } }
 
@@ -443,6 +445,37 @@ describe('a trusted Safe as guardian, operator relay', () => {
     const no = async (g: Guard) => refusal(withTrusted(g).relay.prepareSetup(account, body))
     expect(await no({ owners: [SAFE, getAddress(`0x5a7e${'02'.repeat(18)}`)] })).toBe('GUARDIAN_NOT_INDEPENDENT')
     expect(await no({ owners: [walletKey.address], threshold: 1n })).toBe('GUARDIAN_NOT_INDEPENDENT')
+  })
+  test('refused: a module enabled on that Safe, or a contract (another Safe) among its owners', async () => {
+    const no = async (g: Guard) => refusal(withTrusted(g).relay.prepareSetup(account, body))
+    expect(await no({ modules: [getAddress(`0x5a7e${'77'.repeat(18)}`)] })).toBe('GUARDIAN_HAS_MODULES')
+    const nested = getAddress(`0x5a7e${'01'.repeat(18)}`)
+    expect(await no({ contractOwner: nested })).toBe('GUARDIAN_NOT_INDEPENDENT')
+  })
+  test('checked again right before the send: a Safe that changed after the prepare is refused, nothing is sent', async () => {
+    const w = withTrusted()
+    const p = await w.relay.prepareSetup(account, body)
+    w.guard.modules = [getAddress(`0x5a7e${'77'.repeat(18)}`)]
+    expect(await refusal(w.relay.submit(account, 'setup', assertion(passkey, p.safeTxHash, p.prepareId)))).toBe('GUARDIAN_HAS_MODULES')
+    expect(w.sent).toHaveLength(0)
+  })
+  test('the status says whether the guardians are independent, read live', async () => {
+    const w = withTrusted()
+    w.chain.enabled = true
+    w.chain.guardians = [TRUSTED]
+    w.chain.threshold = 1n
+    expect((await w.relay.status(account)) as { guardiansIndependent?: boolean }).toMatchObject({ guardiansIndependent: true })
+    w.guard.owners = [walletKey.address]
+    expect((await w.relay.status(account)) as { guardiansIndependent?: boolean }).toMatchObject({ guardiansIndependent: false })
+    const f = world()
+    // This fake node answers code for any address: only the account's Safe has code here, the file's key none.
+    const fd = (f.relay as unknown as { deps: { client: { getCode: (a: { address: Address }) => Promise<Hex> } } }).deps.client
+    const code0 = fd.getCode.bind(fd)
+    fd.getCode = async (a) => (a.address === SAFE ? code0(a) : '0x')
+    f.chain.enabled = true
+    f.chain.guardians = [fileKey.address]
+    f.chain.threshold = 1n
+    expect((await f.relay.status(account)) as { guardiansIndependent?: boolean }).toMatchObject({ guardiansIndependent: true })
   })
   test('a recovery-file proof without its signature never passes as a Safe', async () => {
     const w = withTrusted()
