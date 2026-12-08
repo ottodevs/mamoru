@@ -438,16 +438,24 @@ describe('review fixes', () => {
     expect(guardStats(await statsInput(db, NOW)).series.totalDeposits?.map((p) => [p.day, p.usd])).toEqual([['2026-11-03', 1363], ['2026-11-04', 1362], ['2026-11-05', 1362]])
   })
 
-  test('a Monad sleeve whose money went home is carried until the return is minted, then no longer (no double count on Base)', async () => {
+  test('a Monad sleeve missing a day is not carried (its money usually went home)', async () => {
     const db = platform(5)
     for (const day of DAYS) {
       for (let i = 1; i <= 5; i++) daily(db, day, 8453, `key-${i}`, { total: (300 + i) * USDC, idle: (100 + i) * USDC, lp: 200 * USDC, feesClose: 0.05 * USDC })
-      for (let i = 1; i <= 3; i++) if (i !== 1 || day === '2026-11-03') daily(db, day, 143, `mon-${i}`, { total: 50 * USDC, idle: 50 * USDC, lp: 0 })
+      for (let i = 1; i <= 3; i++) if (i !== 1 || day !== '2026-11-04') daily(db, day, 143, `mon-${i}`, { total: 50 * USDC, idle: 50 * USDC, lp: 0 })
     }
-    const bridge = (mintedAt: string) => db.raw.exec(`INSERT INTO yield_ledger_bridges (id, direction, account_key, env, amount_usdc, state, burn_block, burn_at, minted_block, minted_at, updated_at) VALUES ('home-1', 'home', 'key-1', 'prod', ${50 * USDC}, 'minted', 90, '${mintedAt}', 100, '${mintedAt}', '${mintedAt}')`)
-    bridge('2026-11-05T10:00:00.000Z')
-    // In flight on 4 Nov (carried), home on 5 Nov (not carried).
-    expect(guardStats(await statsInput(db, NOW)).series.totalDeposits?.map((p) => [p.day, p.usd])).toEqual([['2026-11-03', 1665], ['2026-11-04', 1665], ['2026-11-05', 1615]])
+    expect(guardStats(await statsInput(db, NOW)).series.totalDeposits?.map((p) => [p.day, p.usd])).toEqual([['2026-11-03', 1665], ['2026-11-04', 1615], ['2026-11-05', 1665]])
+  })
+
+  test('a Base account is carried at most 2 days after its last row: missing 1 or 2 days carried, the 3rd not', async () => {
+    const db = platform(5)
+    for (const day of ['2026-11-01', '2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05']) {
+      for (let i = 1; i <= 5; i++) if (i !== 3 || day === '2026-11-01') daily(db, day, 8453, `key-${i}`, { total: (300 + i) * USDC, idle: (100 + i) * USDC, lp: 200 * USDC, feesClose: 0.05 * USDC })
+      for (let i = 1; i <= 3; i++) daily(db, day, 143, `mon-${i}`, { total: 50 * USDC, idle: 50 * USDC, lp: 0 })
+    }
+    expect(guardStats(await statsInput(db, NOW)).series.totalDeposits?.map((p) => [p.day, p.usd])).toEqual([
+      ['2026-11-01', 1665], ['2026-11-02', 1665], ['2026-11-03', 1665], ['2026-11-04', 1362], ['2026-11-05', 1362],
+    ])
   })
 
   test('earned figures are raw USDC from earned.ts: $1.50 of income and $0.30 accrued per account', async () => {

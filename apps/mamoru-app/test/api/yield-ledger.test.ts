@@ -10,6 +10,9 @@ import {
   pullWorkedSamples,
   pullYieldLedger,
   writeAccountSnapshot,
+  DAILY_OPEN_SQL,
+  DAILY_SETTLE_MS,
+  dailyOpen,
   writeYieldLedger,
   writeBridges,
   writeWorkedSamples,
@@ -132,6 +135,26 @@ describe('writeAccountSnapshot (otto/mamoru#129, phase 2 of #136)', () => {
     // A snapshot of the open day is written.
     await writeAccountSnapshot(db, snapshot(), new Date())
     expect(db.raw.query('SELECT day FROM account_daily').all()).toEqual([{ day: D }])
+  })
+
+  test('the writer cutoff in SQL has the reader boundary exactly: open below DAILY_SETTLE_MS after the close, refused at it', async () => {
+    const open = (closeMs: number) => (db.raw.query(`SELECT ${DAILY_OPEN_SQL} AS ok`).get(closeMs) as { ok: number }).ok === 1
+    const nowSec = () => (db.raw.query("SELECT CAST(strftime('%s', 'now') AS INTEGER) AS s").get() as { s: number }).s
+    // Retry when the clock ticks a second between reading it and the checks.
+    for (;;) {
+      const t = nowSec() * 1000
+      const atBoundary = open(t - DAILY_SETTLE_MS)
+      const justBefore = open(t - DAILY_SETTLE_MS + 1000)
+      if (nowSec() * 1000 !== t) continue
+      expect(atBoundary).toBe(false)
+      expect(justBefore).toBe(true)
+      // The reader agrees at the same instants.
+      const day = (closeMs: number) => new Date(closeMs - 86_400_000).toISOString().slice(0, 10)
+      const close = Date.parse(`${D}T00:00:00.000Z`)
+      expect(dailyOpen(day(close), new Date(close + DAILY_SETTLE_MS))).toBe(false)
+      expect(dailyOpen(day(close), new Date(close + DAILY_SETTLE_MS - 1))).toBe(true)
+      break
+    }
   })
 
   test('resolves account_key by address and writes account_snapshot_latest', async () => {

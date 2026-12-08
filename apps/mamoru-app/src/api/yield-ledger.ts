@@ -149,6 +149,11 @@ export const dayOf = (iso: string): string => iso.slice(0, 10)
 export const DAILY_SETTLE_MS = 60 * 60 * 1000
 /** Whether `day`'s account_daily rows may still be written at `now`. */
 export const dailyOpen = (day: string, now: Date): boolean => now.getTime() - (Date.parse(`${day}T00:00:00.000Z`) + 86_400_000) < DAILY_SETTLE_MS
+/**
+ * dailyOpen inside SQL, with the clock read when the statement runs (integer ms, whole seconds): true while the bound
+ * day close (ms) is less than DAILY_SETTLE_MS before now. The same boundary as dailyOpen: refused at now - close >= it.
+ */
+export const DAILY_OPEN_SQL = `? + ${DAILY_SETTLE_MS} > CAST(strftime('%s', 'now') AS INTEGER) * 1000`
 
 /** The account_key of (chainId, address) from this Worker's own accounts table, or null if none owns it. */
 type LedgerEnv = 'prod' | 'beta' | 'test' | 'unknown'
@@ -244,7 +249,7 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
            COALESCE(?, (SELECT r.collected_usdc FROM yield_ledger_account_receipts r WHERE r.day = ? AND r.chain_id = ? AND r.address = ?)),
            COALESCE(?, (SELECT r.gas_paid_wei FROM yield_ledger_account_receipts r WHERE r.day = ? AND r.chain_id = ? AND r.address = ?))
          -- otto/mamoru#589: a settled day (closed DAILY_SETTLE_MS ago, by the clock when the statement runs) gets no row.
-         WHERE ? > (julianday('now') - 2440587.5) * 86400000.0 - ${DAILY_SETTLE_MS}
+         WHERE ${DAILY_OPEN_SQL}
          ON CONFLICT(day, chain_id, address) DO UPDATE SET
            env = excluded.env, block_close = excluded.block_close, total_close_usdc = excluded.total_close_usdc, idle_close_usdc = excluded.idle_close_usdc,
            lp_close_usdc = excluded.lp_close_usdc, fees_close_usdc = excluded.fees_close_usdc,
