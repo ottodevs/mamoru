@@ -9,6 +9,7 @@ import type { Db } from '../env.ts'
 import { loadEarned } from '../earned.ts'
 import { loadValueSeries } from '../accounts/value-series.ts'
 import { aprWindowFigure } from './privacy.ts'
+import { dailyOpen } from '../yield-ledger.ts'
 import type { GuardAprDay, GuardDepositsDay, GuardEarnedDay, GuardFigure, GuardInput, GuardSlice, GuardSplit } from './privacy.ts'
 
 const USD = 1_000_000
@@ -427,10 +428,11 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
     }
     return days
   }
-  // A day drawn with a carried account is published only an hour after it closed: a read taken just before midnight
+  // A day drawn with a carried account is published only once its rows are settled: a read taken just before midnight
   // and pulled just after it can still write that day's row, and a figure must not be published once without an owner
-  // and again with them (the difference would be theirs). No writer fills a closed day's row later than that.
-  const settled = (day: string) => nowMs - Date.parse(`${dayAfter(day)}T00:00:00.000Z`) >= STALE_READ_MS
+  // and again with them (the difference would be theirs). The writer refuses a settled day's rows (yield-ledger
+  // dailyOpen), so a published carried day cannot change afterwards.
+  const settled = (day: string) => !dailyOpen(day, now)
   const dayList = (days: Map<string, DayAcc>, from: string | null, chains: readonly number[]) => {
     if (from === null) return []
     const out: (DayAcc & { day: string })[] = []

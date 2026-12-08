@@ -141,6 +141,14 @@ export async function fetchSnapshot(operatorUrl: string, operatorSecret: string,
 }
 
 export const dayOf = (iso: string): string => iso.slice(0, 10)
+/**
+ * otto/mamoru#589: a day's account_daily rows are written only until this long after the day closed (UTC midnight).
+ * Stats publishes a closed day drawn with a carried account once this has passed; a row that arrived later would change
+ * a published figure by one account's value, so it is refused.
+ */
+export const DAILY_SETTLE_MS = 60 * 60 * 1000
+/** Whether `day`'s account_daily rows may still be written at `now`. */
+export const dailyOpen = (day: string, now: Date): boolean => now.getTime() - (Date.parse(`${day}T00:00:00.000Z`) + 86_400_000) < DAILY_SETTLE_MS
 
 /** The account_key of (chainId, address) from this Worker's own accounts table, or null if none owns it. */
 type LedgerEnv = 'prod' | 'beta' | 'test' | 'unknown'
@@ -184,6 +192,9 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
   let unmatched = 0
   let failed = 0
   let lastError: unknown
+  // A late snapshot of a settled day still refreshes the latest read; its daily row is not written (DAILY_SETTLE_MS).
+  const writeDaily = dailyOpen(day, now)
+  if (!writeDaily) console.error('yield-ledger: daily rows of a settled day not written', JSON.stringify({ chainId: snapshot.chainId, day }))
   for (const safe of snapshot.safes) {
     // otto/mamoru#589: one account whose write fails is logged and skipped; it never stops the others' rows for the day.
     try {
@@ -226,6 +237,7 @@ export async function writeAccountSnapshot(db: Db, snapshot: SnapshotWire, now: 
       await db.prepare(latestSql(false)).bind(...latestValues).run()
     }
 
+    if (!writeDaily) return true
     const receipt = receipts.get(accountKey)
     // collected/gas fall back to yield_ledger_account_receipts: a row created after that day's receipt was delivered
     // (an account stopped, then restarted the same day) still carries it; writeReceipts skips an unchanged day.

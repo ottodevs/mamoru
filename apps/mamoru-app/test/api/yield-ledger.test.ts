@@ -120,6 +120,16 @@ describe('writeAccountSnapshot (otto/mamoru#129, phase 2 of #136)', () => {
     expect(days.map((d) => d.account_key)).toEqual([ACCOUNT_KEY])
   })
 
+  test('a settled day (closed over an hour ago) gets no daily row from a late snapshot; the latest read is still written (otto/mamoru#589)', async () => {
+    const late = snapshot({ readAt: '2026-10-16T23:59:00.000Z' })
+    expect((await writeAccountSnapshot(db, late, new Date('2026-10-17T01:00:00.000Z'))).written).toBe(1)
+    expect(db.raw.query('SELECT COUNT(*) AS n FROM account_daily').get()).toEqual({ n: 0 })
+    expect((db.raw.query('SELECT read_at FROM account_snapshot_latest').get() as { read_at: string }).read_at).toBe('2026-10-16T23:59:00.000Z')
+    // Within the hour after midnight the day's row is still written.
+    await writeAccountSnapshot(db, late, new Date('2026-10-17T00:59:00.000Z'))
+    expect(db.raw.query('SELECT day FROM account_daily').all()).toEqual([{ day: '2026-10-16' }])
+  })
+
   test('resolves account_key by address and writes account_snapshot_latest', async () => {
     const { written, unmatched } = await writeAccountSnapshot(db, snapshot(), new Date('2026-10-16T09:00:05Z'))
     expect(written).toBe(1)
@@ -436,11 +446,11 @@ describe('pullWorkedSamples, spec 013 B1: Monad daily totals', () => {
     const base = snapshot()
     const monadSafe = { ...base.safes[0]!, idleUsdc: '7000000', lpUsdc: '30000000', feesUsdc: '10000', owedUsdc: '0', totalUsdc: '37010000' }
     const monad = snapshot({ chainId: 143, safes: [monadSafe] })
-    await pullWorkedSamples(db, 143, 'http://op', 'secret', fetcher(200, monad), new Date())
+    await pullWorkedSamples(db, 143, 'http://op', 'secret', fetcher(200, monad), new Date('2026-10-16T09:00:05Z'))
     expect(db.raw.query('SELECT chain_id, account_key, total_usdc FROM account_snapshot_latest').all()).toEqual([{ chain_id: 143, account_key: `${ACCOUNT_KEY}-monad`, total_usdc: 37010000 }])
     expect(db.raw.query('SELECT chain_id, account_key, total_close_usdc FROM account_daily').all()).toEqual([{ chain_id: 143, account_key: `${ACCOUNT_KEY}-monad`, total_close_usdc: 37010000 }])
     // A Base pull afterwards keeps the Monad rows and adds its own under chain 8453.
-    await pullYieldLedger(db, 'http://op', 'secret', fetcher(200, base), new Date())
+    await pullYieldLedger(db, 'http://op', 'secret', fetcher(200, base), new Date('2026-10-16T09:00:05Z'))
     expect((db.raw.query('SELECT chain_id FROM account_daily ORDER BY chain_id').all() as { chain_id: number }[]).map((r) => r.chain_id)).toEqual([143, 8453])
   })
 })
