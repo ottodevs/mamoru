@@ -9,7 +9,7 @@
 /* Actions: REPORT · ADD CAPITAL · WITHDRAW in one row (v28 buttons: a 4 px ink key edge at rest, the edge sinks to 2 px
    on press, the ink rises from the bottom on hover; ADD CAPITAL rises emerald). No hard offset shadow: that is for notices. */
 .tr-acts { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: 0; }
-.tr-btn { all: unset; box-sizing: border-box; cursor: pointer; user-select: none; display: inline-flex; align-items: center; justify-content: center; gap: 10px; flex: 0 0 190px; height: 44px; padding: 0 16px; border: 1.5px solid var(--color-ink); border-bottom-width: 4px; background-color: #e6dfd0; background-image: linear-gradient(var(--color-ink), var(--color-ink)); background-repeat: no-repeat; background-position: bottom; background-size: 100% 0; font-family: var(--font-mono); font-size: 13px; letter-spacing: .16em; text-transform: uppercase; color: var(--color-ink); transition: background-size .28s cubic-bezier(.22, 1, .36, 1), color .2s, transform .12s, border-bottom-width .12s; }
+.tr-btn { all: unset; box-sizing: border-box; cursor: pointer; user-select: none; display: inline-flex; align-items: center; justify-content: center; gap: 10px; flex: 0 0 190px; min-width: max-content; height: 44px; padding: 0 16px; border: 1.5px solid var(--color-ink); border-bottom-width: 4px; background-color: #e6dfd0; background-image: linear-gradient(var(--color-ink), var(--color-ink)); background-repeat: no-repeat; background-position: bottom; background-size: 100% 0; font-family: var(--font-mono); font-size: 13px; letter-spacing: .16em; text-transform: uppercase; color: var(--color-ink); transition: background-size .28s cubic-bezier(.22, 1, .36, 1), color .2s, transform .12s, border-bottom-width .12s; }
 .tr-btn .ic { flex: none; transition: transform .25s cubic-bezier(.22, 1, .36, 1); }
 .tr-btn.dark { background-color: #1d1c1a; background-image: linear-gradient(var(--color-emerald), var(--color-emerald)); border-bottom-color: #000; color: var(--color-paper); }
 .tr-btn:not(:disabled):hover { background-size: 100% 100%; color: var(--color-paper); }
@@ -163,4 +163,15 @@
   .tr-right { margin-top: 14px; }
   .tr-tabs { gap: 20px; }
   .tr-chart { flex: none; height: 140px; min-height: 0; }
+}
+
+/* Narrow phones: the two APRs share the row; their captions wrap inside their half instead of running into the other. */
+@media (max-width: 759px) {
+  .tr-aprs { gap: 24px; }
+  .tr-apr { flex: 1 1 0; min-width: 0; }
+  .tr-apr .c { flex-wrap: wrap; row-gap: 2px; white-space: normal; letter-spacing: .1em; }
+}
+/* The smallest phones (320-379 px): ADD CAPITAL and WITHDRAW keep their icon and their words inside the key. */
+@media (max-width: 379px) {
+  .tr-btn { gap: 6px; padding: 0 6px; font-size: 12px; letter-spacing: .1em; }
 }

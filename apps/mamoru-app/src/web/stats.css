@@ -33,6 +33,23 @@
   .top-nav .live:not(.is-down) { display: none; }
 }
 
+/* Between phone and wide desktop (760-1179 px, e.g. half a laptop screen): the bar keeps the mark, the four tabs and
+   SETTINGS on one line. Gaps follow the width; the wordmark and the account line give way before anything is cut. */
+@media (min-width: 760px) and (max-width: 1179px) {
+  .top-nav { gap: clamp(1.25rem, 3vw, 2.5rem); }
+  .main-tabs { gap: clamp(1.25rem, 3.2vw, 2.75rem); }
+  .top-nav-end { gap: 1rem; }
+  .nav-account { font-size: .6875rem; letter-spacing: .04em; display: flex; flex-direction: column; align-items: flex-end; line-height: 1.35; }
+  .nav-account .nav-sep { display: none; }
+}
+@media (min-width: 760px) and (max-width: 959px) {
+  .top-nav .brand span { display: none; }
+  .top-nav .brand img { width: 40px; height: 40px; }
+}
+@media (min-width: 760px) and (max-width: 1179px) {
+  .top-nav:has(.nav-account) .brand span { display: none; }
+}
+
 /* Charts */
 .cx-plot { position: relative; margin-top: .6rem; }
 .cx-plot svg { display: block; width: 100%; overflow: visible; touch-action: pan-y; }
