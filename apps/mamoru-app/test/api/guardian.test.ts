@@ -276,5 +276,8 @@ describe('security panel round 2, Worker side', () => {
     expect(ok.status).toBe(200)
     expect(w.h.db.raw.query('SELECT proxy, credential_id FROM second_passkeys WHERE account_key = ?').get(o.accountKey)).toEqual({ proxy: proxy.toLowerCase(), credential_id: PASSKEY_B.credentialId })
     expect(await unusable()).toEqual([])
+    // A wrong credential id sent first is replaced by the owner's next call (the key is what binds the proxy).
+    expect((await call(w, o, 'POST', 'second-passkey', { ...body, credentialId: 'b3RoZXItY3JlZGVudGlhbC0x' })).status).toBe(200)
+    expect(w.h.db.raw.query('SELECT credential_id FROM second_passkeys WHERE account_key = ?').get(o.accountKey)).toEqual({ credential_id: 'b3RoZXItY3JlZGVudGlhbC0x' })
   })
 })

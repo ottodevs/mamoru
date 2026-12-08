@@ -10,7 +10,7 @@
 // builds the one transaction, holds it for a few minutes under a prepare id, and on submit sends exactly that with the
 // passkey's signature over its hash. Every answer about the guardian is read from chain.
 import { randomBytes } from 'node:crypto'
-import { decodeFunctionResult, getAddress, isAddress, isAddressEqual, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
+import { decodeFunctionResult, getAddress, isAddress, isAddressEqual, keccak256, pad, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import type { Address, OwnerSignature } from '@mamoru/domain'
 import { address, safeAbi, type Registry } from '@mamoru/registry'
 import { browserOwnerSignature, verifyOwnerSignature } from '@mamoru/account/live'
@@ -32,6 +32,20 @@ import { BackupOwnerRefusal, executed } from './backup-owner.ts'
 
 /** keccak256("fallback_manager.handler.address"): where a Safe keeps its fallback handler. */
 export const SAFE_FALLBACK_HANDLER_SLOT = '0x6c9a6c4a39284e37ed1cf53d337577d14212a4870fb976a4366c693b939918d5' as Hex
+
+/** keccak256 of SafeProxy runtime code: 1.4.1, and 1.3.0 (both its factories), read from the factories on Base. */
+export const SAFE_PROXY_CODEHASHES: readonly Hex[] = ['0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c', '0xb89c1b3bdf2cf8827818646bce9a8f6e372885f8c55e5c07acbd307cb133b000']
+/** Safe singletons (L2 and L1) of 1.4.1 and 1.3.0 (canonical and EIP-155 deployments), with code on Base. */
+export const SAFE_SINGLETONS: readonly Address[] = [
+  '0x29fcB43b46531BcA003ddC8FCB67FFE91900C762',
+  '0x41675C099F32341bf84BFc5382aF534df5C7461a',
+  '0x3E5c63644E683549055b9Be8653de26E0B4CD36E',
+  '0xfb1bffC9d739B8D520DaF37dF666da4C687191EA',
+  '0xd9Db270c1B5E3Bd161E8c8503c55cEABeE709552',
+  '0x69f4D1788e39c87893C980c06EdF4b7f686e2938',
+]
+/** CompatibilityFallbackHandler 1.4.1 and 1.3.0 (canonical and EIP-155), with code on Base. */
+export const COMPAT_FALLBACK_HANDLERS: readonly Address[] = ['0xfd0732Dc9E303f09fCEf3a7388Ad10A83459Ec99', '0xf48f2B2d2a534e402487b3ee7C18c33Aec0Fe5e4', '0x017062a1dE2FE6b99BE3d9d37841FeD19F573804']
 
 /** How long a prepared guardian setup or cancel can be signed. */
 export const GUARDIAN_PREPARE_TTL_MS = 5 * 60_000
@@ -115,7 +129,7 @@ export class GuardianRelay {
     const read = await this.read(account.safe)
     if (read.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
     if (read.kind === 'none') refuse(409, 'GUARDIAN_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
-    await this.checkProof(account.safe, guardian, body)
+    await this.checkProof(account.safe, guardian, body, read.kind === 'safe' ? read.owners : [])
     const target: SafeTarget = { chainId: this.deps.chainId, safe: account.safe, role: 'home' }
     const [step] = planGuardian([target], [read], guardian, this.deps.registry)
     if (!step || step.kind === 'present') refuse(409, 'GUARDIAN_PRESENT', 'this recovery file is already the guardian here')
@@ -208,23 +222,31 @@ export class GuardianRelay {
   }
 
   /**
-   * A Safe guardian, read from chain here: it has code, answers getOwners/getThreshold as a Safe (threshold at least 1,
-   * at most its owners), the account's own Safe is not one of its owners (the account would guard itself), and a fallback
-   * handler is set (Safe v1.3+ answers ERC-1271 `isValidSignature` only through its CompatibilityFallbackHandler; the
-   * module checks a contract guardian's signature with OpenZeppelin SignatureChecker, which needs it).
+   * A Safe guardian, read from chain here. Only a genuine Safe is taken, so its signature is checked by its owners:
+   * - its runtime code is a SafeProxy (1.3.0 or 1.4.1) and its singleton (slot 0) a Safe singleton of those versions;
+   * - its fallback handler is a CompatibilityFallbackHandler (Safe answers ERC-1271 `isValidSignature` only through it;
+   *   the module checks a contract guardian's signature with OpenZeppelin SignatureChecker);
+   * - it answers getOwners/getThreshold (threshold at least 1, at most its owners);
+   * - none of its owners is the account itself or an owner of the account: a guardian that the account's own signers
+   *   control is lost with them, so it would add no way back.
    */
-  private async checkSafeGuardian(safe: Address, guardian: Address): Promise<void> {
+  private async checkSafeGuardian(safe: Address, guardian: Address, accountOwners: readonly Address[]): Promise<void> {
     const client = this.deps.client
     let code: Hex | undefined
-    let owners: readonly Address[]
-    let threshold: bigint
+    let singleton: Hex | undefined
     let handler: Hex | undefined
     try {
-      code = await client.getCode({ address: guardian })
+      ;[code, singleton, handler] = await Promise.all([client.getCode({ address: guardian }), client.getStorageAt({ address: guardian, slot: pad('0x00', { size: 32 }) }), client.getStorageAt({ address: guardian, slot: SAFE_FALLBACK_HANDLER_SLOT })])
     } catch {
       refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'that address could not be read just now: nothing was prepared, try again in a minute')
     }
     if (!code || code === '0x') refuse(400, 'GUARDIAN_NOT_A_SAFE', 'that address is not a Safe on Base: there is no contract there')
+    // A storage word holds an address in its low 20 bytes.
+    const word = (w: Hex | undefined) => getAddress(`0x${(w ?? '0x').slice(2).padStart(64, '0').slice(-40)}`)
+    if (!SAFE_PROXY_CODEHASHES.includes(keccak256(code!)) || !SAFE_SINGLETONS.some((a) => isAddressEqual(a, word(singleton)))) refuse(400, 'GUARDIAN_NOT_A_SAFE', 'that address is not a Safe (1.3.0 or 1.4.1) on Base')
+    if (!COMPAT_FALLBACK_HANDLERS.some((a) => isAddressEqual(a, word(handler)))) refuse(400, 'GUARDIAN_NO_ERC1271', 'that Safe cannot confirm signatures (no standard fallback handler): set the default one in the Safe, or use another Safe')
+    let owners: readonly Address[]
+    let threshold: bigint
     try {
       ;[owners, threshold] = await Promise.all([
         client.readContract({ address: guardian, abi: safeAbi, functionName: 'getOwners' }) as Promise<readonly Address[]>,
@@ -234,21 +256,17 @@ export class GuardianRelay {
       refuse(400, 'GUARDIAN_NOT_A_SAFE', 'that address is not a Safe on Base: it does not answer as one')
     }
     if (owners!.length === 0 || threshold! < 1n || threshold! > BigInt(owners!.length)) refuse(400, 'GUARDIAN_NOT_A_SAFE', 'that Safe has no usable owners and threshold')
-    if (owners!.some((o) => isAddressEqual(o, safe))) refuse(400, 'GUARDIAN_NOT_ALLOWED', 'your own account cannot sign for its guardian')
-    try {
-      handler = await client.getStorageAt({ address: guardian, slot: SAFE_FALLBACK_HANDLER_SLOT })
-    } catch {
-      refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'that address could not be read just now: nothing was prepared, try again in a minute')
+    if (owners!.some((o) => isAddressEqual(o, safe) || accountOwners.some((a) => isAddressEqual(a, o)))) {
+      refuse(400, 'GUARDIAN_NOT_INDEPENDENT', 'that Safe is controlled by your own account or one of its signers: pick a Safe of other people')
     }
-    if (!handler || BigInt(handler) === 0n) refuse(400, 'GUARDIAN_NO_ERC1271', 'that Safe cannot confirm signatures (no fallback handler): set one in the Safe, or use another Safe')
   }
 
   /** The file's proof again: the exact challenge for this Safe, recent, signed by the file's key. A wallet is an owner, never this. */
-  private async checkProof(safe: Address, guardian: Address, body: GuardianPrepareBody): Promise<void> {
+  private async checkProof(safe: Address, guardian: Address, body: GuardianPrepareBody, accountOwners: readonly Address[] = []): Promise<void> {
     const p = body?.proof as BackupProof | { kind?: unknown } | undefined
     // Security panel round 2: a Safe the owner trusts (a multisig of people they choose) as guardian. It cannot sign a
     // challenge in minutes, so instead its contract is checked on this chain: a Safe that can answer ERC-1271.
-    if (p && typeof p === 'object' && p.kind === 'safe') return this.checkSafeGuardian(safe, guardian)
+    if (p && typeof p === 'object' && p.kind === 'safe') return this.checkSafeGuardian(safe, guardian, accountOwners)
     if (!p || typeof p !== 'object' || !('message' in p) || typeof body.nonce !== 'string' || typeof body.issuedAt !== 'string' || typeof p.message !== 'string' || typeof p.signature !== 'string' || typeof p.address !== 'string') {
       refuse(400, 'GUARDIAN_PROOF_MISSING', 'the recovery file has no proof')
     }

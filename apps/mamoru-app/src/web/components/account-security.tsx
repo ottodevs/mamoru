@@ -12,6 +12,7 @@ import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import type { CreatedPasskey, ReadyAdd } from '../lib/account-security.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
+import type { SecondPasskey } from '../lib/second-passkey.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { shortAddress } from '../lib/passkey.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
@@ -68,7 +69,8 @@ export const securityCopy = {
   confirmPasskeyBody: 'New passkey created. Confirm it once, then your current passkey approves adding it.',
   approvePasskey: 'Approve adding the new passkey as a signer.',
   passkeyAdded: 'Passkey added as a signer.',
-  passkeyNotKept: 'The passkey is on your account, but Mamoru could not keep its details. Close and open Security to try again.',
+  passkeyNotKept: 'The new passkey is on your account. One more step so Mamoru knows it: keep this panel open and tap below.',
+  finishPasskey: 'Finish adding passkey',
   recovery: 'Recovery',
   recoveryDone: 'A guardian can recover your account after a 7-day wait that your passkey can cancel.',
   recoveryMissing: 'A way back if you lose every way to sign: a recovery file, or a Safe of people you trust. Either needs a 7-day wait that your passkey can cancel.',
@@ -200,6 +202,7 @@ type Flow =
   | { kind: 'created'; created: CreatedPasskey }
   | { kind: 'cancel-ready'; prepared: GuardianToSign }
   | { kind: 'guardian-ready'; ready: { guardian: Address; prepared: GuardianToSign } }
+  | { kind: 'unrecorded'; second: SecondPasskey }
   | { kind: 'done'; text: string }
   | { kind: 'error'; text: string }
 type Run = { item: 'signer' | 'backup' | 'cancel' | 'file' | 'safe'; flow: Flow }
@@ -266,10 +269,16 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
   const fileOffered = session?.guardianRecovery === true && session?.recoveryAlertBanner === true
   const gate = useRef(0)
   const [mod, setMod] = useState<Lib | null>(null)
+  // The guardian steps' code too, loaded before any tap: no await may sit between a tap and its passkey prompt (WebKit).
+  const [glib, setGlib] = useState<typeof import('../lib/guardian.ts') | null>(null)
   useEffect(() => {
     let live = true
     lib().then(
       (m) => live && setMod(m),
+      () => undefined,
+    )
+    import('../lib/guardian.ts').then(
+      (m) => live && setGlib(m),
       () => undefined,
     )
     return () => {
@@ -281,7 +290,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
   const credential = storedCredential(accountKey)
   const can = act && !!address && !busy
   // Every action but the backup tick is approved by the account's passkey: without its credential on this device, none starts.
-  const canSign = can && !!mod && !!credential
+  const canSign = can && !!mod && !!glib && !!credential
   const oneSignature = sec.threshold === 1
 
   /**
@@ -328,7 +337,8 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
           try {
             await mod.recordSecondPasskey(api, accountKey, ready.second)
           } catch {
-            return finished(securityCopy.passkeyNotKept)
+            // On the Safe already: kept in this panel so the owner can finish with one tap (it counts once recorded).
+            return { kind: 'unrecorded', second: ready.second }
           }
           return finished(securityCopy.passkeyAdded)
         }
@@ -338,6 +348,12 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
       () => approve(ready),
       { kind: 'ready', ready },
     )
+  const record = (second: SecondPasskey): unknown =>
+    mod &&
+    step('signer', securityCopy.preparing, async () => {
+      await mod.recordSecondPasskey(api, accountKey, second)
+      return finished(securityCopy.passkeyAdded)
+    }, errorText, undefined, { kind: 'unrecorded', second })
   const setBackup = async (done: boolean) => {
     setBackupBusy(true)
     setBackupError(false)
@@ -379,12 +395,12 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
   const approveSafe = (ready: { guardian: Address; prepared: GuardianToSign }): unknown =>
     address &&
     credential &&
+    glib &&
     step(
       'safe',
       securityCopy.waitingPasskey,
       async () => {
-        const g = await import('../lib/guardian.ts')
-        await g.approveGuardianSetup(accountKey, address, ready, credential)
+        await glib.approveGuardianSetup(accountKey, address, ready, credential)
         setSafeOpen(false)
         return finished(securityCopy.safeAdded)
       },
@@ -475,6 +491,15 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
                   <div>
                     <button type="button" className="act" disabled={!canSign} onClick={() => void approve(signerFlow.ready)} data-testid="security-approve">
                       {securityCopy.approve}
+                    </button>
+                  </div>
+                </>
+              ) : signerFlow.kind === 'unrecorded' ? (
+                <>
+                  <p className="m-0">{securityCopy.passkeyNotKept}</p>
+                  <div>
+                    <button type="button" className="act" disabled={!can || !mod} onClick={() => void record(signerFlow.second)} data-testid="security-record-passkey">
+                      {securityCopy.finishPasskey}
                     </button>
                   </div>
                 </>

@@ -93,9 +93,11 @@ export function passkeyRoutes() {
     // Only the passkey backup the Safe confirmed (account_owner_sets is written once the add is read back from chain).
     const set = await db.prepare("SELECT backup FROM account_owner_sets WHERE account_key = ? AND backup_kind = 'passkey'").bind(row.account_key).first<{ backup: string }>()
     if (!set || !isAddress(set.backup, { strict: false }) || !isAddressEqual(set.backup as `0x${string}`, proxy)) return apiError(c, 409, 'That passkey is not a confirmed signer of this account.', 'SECOND_PASSKEY_NOT_CONFIRMED')
+    // The key is bound to the confirmed proxy; the credential id is only the browser's handle for it, so a later call by
+    // the owner replaces a wrong one.
     const hex = (v: bigint) => `0x${v.toString(16).padStart(64, '0')}`
     await db
-      .prepare('INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(account_key, proxy) DO NOTHING')
+      .prepare('INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(account_key, proxy) DO UPDATE SET credential_id = excluded.credential_id')
       .bind(row.account_key, proxy.toLowerCase(), credentialId, hex(key.x), hex(key.y), c.var.now().toISOString())
       .run()
     return c.json({ ok: true as const, proxy }, 200, { 'cache-control': 'no-store' })
