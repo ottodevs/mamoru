@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { GuardianStatusJson } from '../guardian/index.ts'
-import { accountSecurity, securityNotice } from './index.ts'
+import { accountSecurity, removalVerdict, securityNotice, signersOf } from './index.ts'
 
 // otto/mamoru#493: the account's security level, from the guardian status read from chain and the kit flag only.
 const SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
@@ -138,4 +138,56 @@ test('round 2: a guardian counts only when the operator checked it live as indep
   }
   const ok = accountSecurity({ ...base, guardiansIndependent: true } as never, true)
   expect(ok.known && ok.recoveryFile).toBe(true)
+})
+
+// otto/mamoru#594: a signer is removed only while the account rule still holds after it.
+describe('signer removal verdict', () => {
+  const PASSKEY2 = '0x90f79bf6eb2c4f870365e785982e1f101e93b906'
+  const code = (v: ReturnType<typeof removalVerdict>) => (v.ok ? 'ok' : v.code)
+
+  test('the primary passkey never removes itself', () => {
+    expect(code(removalVerdict(status({ owners: [WALLET, SIGNER], guardians: [FILE] }), SIGNER, { kind: 'owner', address: SIGNER }, false))).toBe('SIGNER_REMOVE_SELF')
+  })
+
+  test('refused when it would leave one way in: the only second signer without a file, the only file without a second signer', () => {
+    expect(code(removalVerdict(status({ owners: [WALLET, SIGNER] }), SIGNER, { kind: 'owner', address: WALLET }, false))).toBe('SIGNER_LAST_METHOD')
+    expect(code(removalVerdict(status({ guardians: [FILE] }), SIGNER, { kind: 'recovery-file', address: FILE }, false))).toBe('SIGNER_LAST_METHOD')
+  })
+
+  test('an unusable owner (a second passkey Mamoru cannot sign with) does not count as the second signer', () => {
+    const s = { ...status({ owners: [PASSKEY2, WALLET, SIGNER] }), unusableOwners: [PASSKEY2] }
+    expect(code(removalVerdict(s, SIGNER, { kind: 'owner', address: WALLET }, false))).toBe('SIGNER_LAST_METHOD')
+    // The unusable one can go: the wallet still signs.
+    expect(code(removalVerdict(s, SIGNER, { kind: 'owner', address: PASSKEY2 }, false))).toBe('ok')
+  })
+
+  test('allowed when the rule still holds: the wallet with a file on, the file with a wallet on', () => {
+    const both = status({ owners: [WALLET, SIGNER], guardians: [FILE] })
+    const w = removalVerdict(both, SIGNER, { kind: 'owner', address: WALLET }, false)
+    expect(w.ok && [w.after.secondSigner, w.after.recoveryFile, w.after.invariant]).toEqual([false, true, true])
+    const f = removalVerdict(both, SIGNER, { kind: 'recovery-file', address: FILE }, false)
+    expect(f.ok && [f.after.secondSigner, f.after.recoveryFile, f.after.level]).toEqual([true, false, 1])
+  })
+
+  test('an account with Safes on other networks keeps two signers there: the file alone does not cover them', () => {
+    const both = status({ owners: [WALLET, SIGNER], guardians: [FILE] })
+    expect(code(removalVerdict(both, SIGNER, { kind: 'owner', address: WALLET }, true))).toBe('SIGNER_OTHER_NETWORKS')
+    expect(code(removalVerdict(status({ owners: [PASSKEY2, WALLET, SIGNER] }), SIGNER, { kind: 'owner', address: WALLET }, true))).toBe('ok')
+  })
+
+  test('nothing is removed while a recovery waits, or a signer the account does not have', () => {
+    const waiting = status({ owners: [WALLET, SIGNER], guardians: [FILE], request: { newOwners: [WALLET], newThreshold: '1', approvals: '1', executeAfter: '1' } })
+    expect(code(removalVerdict(waiting, SIGNER, { kind: 'recovery-file', address: FILE }, false))).toBe('RECOVERY_PENDING')
+    expect(code(removalVerdict(status({ owners: [WALLET, SIGNER] }), SIGNER, { kind: 'owner', address: PASSKEY2 }, false))).toBe('SIGNER_ABSENT')
+  })
+
+  test('the list: the primary passkey first, the others with their kind, then the recovery file', () => {
+    const s = { ...status({ owners: [PASSKEY2, WALLET, SIGNER], guardians: [FILE] }), unusableOwners: [PASSKEY2] }
+    expect(signersOf(s, SIGNER, { [WALLET]: 'wallet' })).toEqual([
+      { kind: 'passkey', address: SIGNER, primary: true },
+      { kind: 'signer', address: PASSKEY2, primary: false, usable: false },
+      { kind: 'wallet', address: WALLET, primary: false, usable: true },
+      { kind: 'recovery-file', address: FILE },
+    ])
+  })
 })

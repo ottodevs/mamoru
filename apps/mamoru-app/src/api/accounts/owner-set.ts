@@ -6,6 +6,7 @@ import type { Env } from '../env.ts'
 import { fundingRpcUrls, rpc } from './chain-funding.ts'
 import { MAX_PROVIDERS, type ChainFetch } from './other-chains.ts'
 import { ownersOf, type AccountRow } from './store.ts'
+import { settleRemoval } from './owner-removal.ts'
 
 // otto/mamoru#498: the account's owner set (account_owner_sets.owners_json), recorded only as the set its proven backup's
 // add gives, and only once the Worker's own read of the home Safe shows it. Written by the backup submit and, when that
@@ -57,6 +58,10 @@ export type SettledOwnerSet = { state: 'settled'; owners: Address[] | null; back
  * refuses, so nothing is built on a set the home may no longer hold.
  */
 export async function settleOwnerSet(env: Env, fetcher: ChainFetch | undefined, row: AccountRow, at: string): Promise<SettledOwnerSet> {
+  // otto/mamoru#594: a removal named and not settled is settled first (it may have run): nothing builds on a set the home
+  // may no longer hold.
+  const removal = await settleRemoval(env, fetcher, row, at)
+  if (removal.state === 'unsettled') return { state: 'unsettled', why: `owner removal: ${removal.why}` }
   const set = await ownerSetRow(env.DB, row)
   if (!set) return { state: 'settled', owners: null, backup: null }
   if (set.recorded && sameOwners(set.recorded, set.signed)) return { state: 'settled', owners: set.recorded, backup: set.backup }

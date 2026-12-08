@@ -123,3 +123,66 @@ export function securityNotice(s: AccountSecurity | null | undefined): 'urgent' 
   if (s.level === 1) return 'soft'
   return null
 }
+
+// ---- otto/mamoru#594: the signers of the account, and whether one can be removed --------------------------------------
+
+/** One signer as the security panel lists it. `primary`: the passkey that signs in (SafeWebAuthnSharedSigner). */
+export type Signer =
+  | { kind: 'passkey'; address: string; primary: true }
+  | { kind: 'passkey' | 'wallet' | 'signer'; address: string; primary: false; usable: boolean }
+  /** A guardian of the 7-day recovery module: the recovery file, or a Safe the owner trusts. */
+  | { kind: 'recovery-file'; address: string }
+
+/**
+ * The account's signers on its Base Safe: every owner (the passkey signer first, then the others as Safe lists them) and
+ * the recovery file (each guardian of the module). `kinds`: what Mamoru knows of an owner it added (a wallet, a second
+ * passkey); an owner it does not know is a plain 'signer'.
+ */
+export function signersOf(status: SecurityStatus, passkeySigner: string, kinds: Record<string, 'wallet' | 'passkey'> = {}): Signer[] {
+  if (status.state !== 'deployed') return []
+  const unusable = new Set((status.unusableOwners ?? []).map((o) => o.toLowerCase()))
+  const me = passkeySigner.toLowerCase()
+  const lowerKinds = Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k.toLowerCase(), v]))
+  const owners = status.owners.map((o) => o.toLowerCase())
+  const out: Signer[] = []
+  if (owners.includes(me)) out.push({ kind: 'passkey', address: me, primary: true })
+  for (const o of owners) {
+    if (o === me) continue
+    out.push({ kind: lowerKinds[o] ?? 'signer', address: o, primary: false, usable: !unusable.has(o) })
+  }
+  if (status.moduleEnabled) for (const g of status.guardians) out.push({ kind: 'recovery-file', address: g.toLowerCase() })
+  return out
+}
+
+export type RemovalVerdict =
+  | { ok: true; after: Extract<AccountSecurity, { known: true }> }
+  | { ok: false; code: 'SIGNER_REMOVE_SELF' | 'SIGNER_ABSENT' | 'SIGNER_LAST_METHOD' | 'SIGNER_OTHER_NETWORKS' | 'RECOVERY_PENDING' | 'SIGNER_NOT_READ'; message: string }
+
+/**
+ * Whether `target` can go, and the account's security after it. The account rule must still hold after the removal
+ * (two signing methods, or one and the recovery file), the primary passkey never removes itself, and nothing goes while
+ * a recovery waits. `otherSafes`: the account has (or may have) a Safe on another network; those follow the owners but
+ * not the recovery file, so an owner removal there must leave two signers Mamoru can sign with.
+ */
+export function removalVerdict(status: SecurityStatus, passkeySigner: string, target: { kind: 'owner' | 'recovery-file'; address: string }, otherSafes: boolean): RemovalVerdict {
+  if (status.state !== 'deployed') return { ok: false, code: 'SIGNER_NOT_READ', message: 'Mamoru could not read your account just now. Try again.' }
+  const t = target.address.toLowerCase()
+  if (status.request) return { ok: false, code: 'RECOVERY_PENDING', message: 'A recovery of your account is waiting. Cancel it before you change your signers.' }
+  let after: SecurityStatus
+  if (target.kind === 'owner') {
+    if (t === passkeySigner.toLowerCase()) return { ok: false, code: 'SIGNER_REMOVE_SELF', message: 'The passkey you sign in with cannot remove itself.' }
+    if (!status.owners.some((o) => o.toLowerCase() === t)) return { ok: false, code: 'SIGNER_ABSENT', message: 'That signer is not on your account.' }
+    const owners = status.owners.filter((o) => o.toLowerCase() !== t)
+    after = { ...status, owners, methods: { ...status.methods, signing: owners.length, ok: true } }
+  } else {
+    if (!status.guardians.some((g) => g.toLowerCase() === t)) return { ok: false, code: 'SIGNER_ABSENT', message: 'That recovery file is not on your account.' }
+    const guardians = status.guardians.filter((g) => g.toLowerCase() !== t)
+    after = { ...status, guardians, guardianThreshold: guardians.length ? '1' : '0', methods: { ...status.methods, recovery: guardians.length ? 1 : 0, ok: true } }
+  }
+  const sec = accountSecurity(after, false)
+  if (!sec.known) return { ok: false, code: 'SIGNER_NOT_READ', message: 'Mamoru could not read your account just now. Try again.' }
+  // methods.ok is the operator's count; recomputed here from the same rule on the set after the removal.
+  if (!(sec.items.find((i) => i.id === 'passkey')?.done === true && (sec.secondSigner || sec.recoveryFile))) return { ok: false, code: 'SIGNER_LAST_METHOD', message: 'Your account would be left with one way in. Add another signer first, then remove this one.' }
+  if (target.kind === 'owner' && otherSafes && !sec.secondSigner) return { ok: false, code: 'SIGNER_OTHER_NETWORKS', message: 'Your account on other networks would keep one signer and no recovery file. Add another signer first, then remove this one.' }
+  return { ok: true, after: sec }
+}

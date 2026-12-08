@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono'
 import { getAddress, isAddress, isAddressEqual, zeroAddress, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { backupOwnerChallenge, BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type BackupProof } from '@mamoru/account/backup-owner'
-import { isCancelRecoveryOnly, isGuardianSetupOnly, RECOVERY_MODULE } from '@mamoru/account/guardian'
+import { isCancelRecoveryOnly, isGuardianSetupOnly, isRevokeGuardianOnly, prevGuardianOf, RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { address, baseRegistry, monadRegistry } from '@mamoru/registry'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
 import type { RemoteSpec } from '@mamoru/domain'
@@ -14,13 +14,14 @@ import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { ownerSetRow } from './owner-set.ts'
-import { CREDENTIAL_ID } from './passkeys.ts'
+import { CREDENTIAL_ID, knownSecondPasskeys } from './passkeys.ts'
 import { passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
 
 /** Whether Mamoru can approve with a second passkey yet. False until sign-in and signing support it (#496). */
 export const SECOND_PASSKEY_APPROVES = false
 import { BACKUP_CHALLENGE_TTL_MS, BACKUP_OPEN_CHALLENGES } from './backup-owner.ts'
 import { accountFlagsFor } from '../ops-flags.ts'
+import { removalVerdict, type SecurityStatus } from '@mamoru/account/security'
 import { claimCancelFromStatus, pendingRecoveriesOfUser } from '../recovery-watch.ts'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
@@ -70,7 +71,7 @@ async function fileOffered(db: Parameters<typeof accountFlagsFor>[0], row: { acc
   return f.guardian_recovery === true && f.recovery_alert_banner === true
 }
 
-export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel', guardian: Address | null, body: unknown): string | null {
+export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chain_id'>, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, body: unknown, guardians: readonly Address[] = []): string | null {
   if (typeof body !== 'object' || body === null) return 'no body'
   const b = body as Prepared
   if (typeof b.safe !== 'string' || !isAddress(b.safe, { strict: false }) || !isAddressEqual(b.safe, row.address)) return 'another Safe'
@@ -82,6 +83,12 @@ export function preparedGuardianMismatch(row: Pick<AccountRow, 'address' | 'chai
   if (action === 'setup') {
     if (!guardian || typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
     if (!isGuardianSetupOnly(tx, row.address, guardian, baseRegistry)) return 'not the guardian setup alone'
+  } else if (action === 'remove') {
+    // otto/mamoru#594: exactly the revoke of this guardian, after the one before it in the list the status read.
+    if (!guardian || typeof b.guardian !== 'string' || !isAddress(b.guardian, { strict: false }) || !isAddressEqual(b.guardian, guardian)) return 'another guardian'
+    const prev = prevGuardianOf(guardians, guardian)
+    if (!prev) return 'not a guardian'
+    if (tx.operation !== 0 || !isRevokeGuardianOnly(tx, prev, guardian, BigInt(guardians.length - 1), baseRegistry)) return 'not the removal alone'
   } else if (!isCancelRecoveryOnly(tx, baseRegistry)) return 'not the cancel alone'
   if (typeof b.safeTxHash !== 'string' || safeTxHashOf(row.address, row.chain_id, tx).toLowerCase() !== b.safeTxHash.toLowerCase()) return 'safeTxHash'
   return null
@@ -164,7 +171,11 @@ export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_
   const known = new Set<string>([address('SafeWebAuthnSharedSigner', baseRegistry), ...knownOwners(row), ...(set && set.backup_kind === 'wallet' ? [set.backup] : [])].map((a) => a.toLowerCase()))
   const owners = Array.isArray((body as { owners?: unknown }).owners) ? ((body as { owners: unknown[] }).owners.filter((o) => typeof o === 'string') as string[]).map((o) => o.toLowerCase()) : []
   const unusableOwners = owners.filter((o) => !known.has(o))
-  return { ...r, text: JSON.stringify({ ...(body as Record<string, unknown>), unusableOwners }) }
+  // otto/mamoru#594: what Mamoru knows of each owner it added, for the signers list (labels only, never a count).
+  const ownerKinds: Record<string, 'wallet' | 'passkey'> = {}
+  if (set && (set.backup_kind === 'wallet' || set.backup_kind === 'passkey') && owners.includes(set.backup.toLowerCase())) ownerKinds[set.backup.toLowerCase()] = set.backup_kind
+  for (const p of await knownSecondPasskeys(db, row.account_key)) if (owners.includes(p)) ownerKinds[p] = 'passkey'
+  return { ...r, text: JSON.stringify({ ...(body as Record<string, unknown>), unusableOwners, ownerKinds }) }
 }
 
 export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: RemoteRegistry = defaultRemoteRegistry) {
@@ -239,7 +250,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   const pass = (r: { status: number; text: string; type: string }) => new Response(r.text, { status: r.status, headers: { 'content-type': r.type, 'cache-control': 'no-store' } })
 
   /** A 200 prepare passes only when it is exactly what was asked for. */
-  const checked = (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel', guardian: Address | null, r: { status: number; text: string; type: string }) => {
+  const checked = (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, r: { status: number; text: string; type: string }, guardians: readonly Address[] = []) => {
     if (r.status !== 200) return pass(r)
     let parsed: unknown
     try {
@@ -247,7 +258,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     } catch {
       parsed = null
     }
-    const why = preparedGuardianMismatch(row, action, guardian, parsed)
+    const why = preparedGuardianMismatch(row, action, guardian, parsed, guardians)
     if (why) {
       console.error(`guardian ${action} prepare refused for ${row.account_key}: ${why}`)
       return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
@@ -475,6 +486,44 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       }
     }
     return pass(r)
+  })
+
+  /**
+   * otto/mamoru#594: the passkey removes the recovery file (or a trusted Safe) from the module on the Base home. Refused,
+   * with the reason, when the account rule would not hold without it (removalVerdict over the operator's chain read),
+   * while a recovery waits, and (at the operator) on an account with a Safe on another network.
+   */
+  routes.post('/:accountKey/guardian/remove/prepare', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    if (typeof body.guardian !== 'string' || !isAddress(body.guardian, { strict: false })) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    const guardian = getAddress(body.guardian) as Address
+    const st = await operatorCall(c, row, 'GET', 'guardian', '', true)
+    if (st instanceof Response) return st
+    let status: SecurityStatus | null = null
+    try {
+      status = st.status === 200 ? (JSON.parse((await withUnusableOwners(c.env.DB, row, st)).text) as SecurityStatus) : null
+    } catch {
+      status = null
+    }
+    if (!status || status.state !== 'deployed') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'SIGNER_NOT_READ')
+    const verdict = removalVerdict(status, address('SafeWebAuthnSharedSigner', baseRegistry), { kind: 'recovery-file', address: guardian }, false)
+    if (!verdict.ok) return apiError(c, 409, verdict.message, verdict.code)
+    const r = await operatorCall(c, row, 'POST', 'guardian/remove/prepare', JSON.stringify({ guardian }))
+    if (r instanceof Response) return r
+    return checked(c, row, 'remove', guardian, r, status.guardians.map((g) => getAddress(g) as Address))
+  })
+
+  routes.post('/:accountKey/guardian/remove', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const { prepareId, authenticatorData, clientDataJSON, signature } = body
+    const r = await operatorCall(c, row, 'POST', 'guardian/remove', JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature }))
+    return r instanceof Response ? r : pass(r)
   })
 
   return routes

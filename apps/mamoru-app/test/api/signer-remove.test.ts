@@ -1,0 +1,295 @@
+import { describe, expect, test } from 'bun:test'
+import { decodeFunctionData, encodeFunctionResult, getAddress, type Hex } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
+import type { Address } from '@mamoru/domain'
+import { ownersAfterRemove, prevOwnerOf, removeOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
+import { revokeGuardianTx } from '@mamoru/account/guardian'
+import { remoteAccountKey } from '@mamoru/account/remote'
+import { liveWmonUsdcMonadV6 } from '@mamoru/policy'
+import { address, baseRegistry, safeAbi } from '@mamoru/registry'
+import { resetOperatorHealth } from '../../src/api/sleeves.ts'
+import { harness, ORIGIN, PASSKEY_A, register, sessionCookie } from './helpers.ts'
+
+// otto/mamoru#594: a signer removed from the account. The Worker refuses a removal that would leave the account with
+// one way in (removalVerdict over the operator's chain read), names the removal (account_owner_removals), passes the
+// passkey's approval on for exactly that owner, records the new owner set once its own read of the home shows it, then
+// brings the account's other Safes (Monad design C, Ethereum) to the same set by the same removal, under the follower
+// holds an add uses. The recovery file goes through the module's revoke.
+
+const OPERATOR_SECRET = 'operator-secret-for-tests-only-0123456789'
+const MONAD_OPERATOR = 'https://operator-monad.test'
+const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
+const SLEEVE = getAddress(`0x5a7e${'77'.repeat(18)}`) as Address
+const wallet = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba').address
+const wallet2 = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d').address
+const FILE = getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address
+const OWNERS_SEL = '0xa0e67e2b'
+
+type Safe = { owners: Address[]; nonce: bigint } | null
+
+function removalPrepared(safe: Address, chainId: number, owner: Address, owners: Address[], nonce: bigint, prepareId: string) {
+  const prev = prevOwnerOf(owners, owner)!
+  const tx = removeOwnerTx(safe, prev, owner, nonce)
+  return { prepareId, op: 'remove', prev, safe, chainId, safeTxHash: safeTxHashOf(safe, chainId, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: nonce.toString() }, backup: owner, owners, expectedOwners: ownersAfterRemove(owners, owner), expiresAt: 'x' }
+}
+
+function world() {
+  resetOperatorHealth()
+  const chain: { base: Safe & {}; guardians: Address[]; request: boolean; monad: Safe; ethereum: Safe } = {
+    base: { owners: [wallet, SIGNER], nonce: 3n },
+    guardians: [],
+    request: false,
+    monad: null,
+    ethereum: { owners: [], nonce: 0n },
+  }
+  const seen: { who: 'base' | 'monad'; path: string; body: Record<string, unknown> }[] = []
+  let prepares = 0
+  let answer: ((call: (typeof seen)[number]) => { status: number; body: unknown } | null) | null = null
+  const lands = { now: true }
+  const status = () => ({
+    state: 'deployed',
+    chainId: 8453,
+    safe: '',
+    owners: chain.base.owners.map((o) => o.toLowerCase()),
+    threshold: '1',
+    nonce: chain.base.nonce.toString(),
+    moduleEnabled: chain.guardians.length > 0,
+    guardians: chain.guardians.map((g) => g.toLowerCase()),
+    guardianThreshold: chain.guardians.length ? '1' : '0',
+    guardiansIndependent: true,
+    recoveryNonce: '0',
+    request: chain.request ? { newOwners: [], newThreshold: '1', approvals: '1', executeAfter: '1' } : null,
+    methods: { signing: chain.base.owners.length, recovery: chain.guardians.length ? 1 : 0, ok: true },
+  })
+  const operatorFetch = async (url: string, init?: RequestInit) => {
+    const who = url.startsWith(MONAD_OPERATOR) ? 'monad' : 'base'
+    if (url.endsWith('/health')) return Response.json({ ok: true, chainId: who === 'monad' ? 143 : 8453 })
+    const path = url.replace(/^https:\/\/[^/]+\/api\/accounts\/[^/]+/, '')
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+    const ctx = JSON.parse(Buffer.from(String((init?.headers as Record<string, string>)['x-mamoru-account']), 'base64url').toString()) as { address: Address }
+    const safe = getAddress(ctx.address) as Address
+    const call = { who, path, body } as const
+    seen.push(call)
+    const over = answer?.(call)
+    if (over) return Response.json(over.body, { status: over.status })
+    if (path === '/guardian') return Response.json({ ...status(), safe: safe.toLowerCase() })
+    const chainId = who === 'monad' ? 143 : body.chainId === 1 ? 1 : 8453
+    const s = chainId === 143 ? chain.monad! : chainId === 1 ? chain.ethereum! : chain.base
+    if (path === '/backup-owner/prepare') return Response.json(removalPrepared(safe, chainId, getAddress(String(body.remove)) as Address, s.owners, s.nonce, `p${++prepares}`))
+    if (path === '/backup-owner') {
+      const owner = getAddress(String(body.namedRemove)) as Address
+      const next = { owners: ownersAfterRemove(s.owners, owner), nonce: s.nonce + 1n }
+      if (lands.now) {
+        if (chainId === 143) chain.monad = next
+        else if (chainId === 1) chain.ethereum = next
+        else chain.base = next
+      }
+      return Response.json({ state: 'done', op: 'remove', chainId, safe, backup: owner, owners: next.owners, txHash: `0x${'ab'.repeat(32)}` })
+    }
+    if (path === '/guardian/remove/prepare') {
+      const g = getAddress(String(body.guardian)) as Address
+      const tx = revokeGuardianTx('0x0000000000000000000000000000000000000001', g, 0n, chain.base.nonce)
+      return Response.json({ prepareId: 'g1', action: 'remove', safe, chainId: 8453, safeTxHash: safeTxHashOf(safe, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: tx.nonce.toString() }, guardian: g, expiresAt: 'x' })
+    }
+    if (path === '/guardian/remove') {
+      chain.guardians = []
+      return Response.json({ state: 'done', action: 'remove', chainId: 8453, safe, status: status() })
+    }
+    return new Response('not found', { status: 404 })
+  }
+  const chainFetch = async (url: string, init: RequestInit) => {
+    const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ data?: Hex } | string, string?] }
+    const ok = (result: unknown) => Response.json({ jsonrpc: '2.0', id: req.id, result })
+    const isMonad = url.includes('monad')
+    const isEth = url.includes('eth-rpc')
+    if (req.method === 'eth_chainId') return ok(`0x${(isMonad ? 143 : isEth ? 1 : 8453).toString(16).padStart(4, '0')}`)
+    if (!isEth && !isMonad) {
+      if (req.method !== 'eth_call') return new Response('down', { status: 503 })
+      return ok(encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.base.owners }))
+    }
+    if (req.method === 'eth_blockNumber') return ok('0x64')
+    if (req.method === 'eth_getBlockByNumber') return isMonad ? Response.json({ jsonrpc: '2.0', id: req.id, error: { code: -32602, message: 'unsupported tag' } }) : ok({ number: '0x5a' })
+    const s = isMonad ? chain.monad : chain.ethereum
+    if (!s) return ok('0x')
+    if (req.method === 'eth_getCode') return ok(s.owners.length ? '0x6080' : '0x')
+    const data = (req.params[0] as { data: Hex }).data
+    if (data.startsWith(OWNERS_SEL)) return ok(encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: s.owners }))
+    decodeFunctionData({ abi: safeAbi, data })
+    return ok(encodeFunctionResult({ abi: safeAbi, functionName: 'nonce', result: s.nonce }))
+  }
+  const h = harness(() => new Date('2026-12-08T10:00:00Z'), {
+    env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET, OPERATOR_URL_143: MONAD_OPERATOR, BASE_RPC_URLS: 'https://base-rpc.test', MONAD_RPC_URLS: 'https://monad-rpc.test,https://monad-rpc2.test', ETH_RPC_URL: 'https://eth-rpc.test,https://eth-rpc2.test' },
+    operatorFetch,
+    chainFetch,
+  })
+  h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) VALUES ('monad_sleeves', 1, 'ot', 'test', '2026-10-23T00:00:00Z')`).run()
+  return {
+    h,
+    chain,
+    seen,
+    lands,
+    answer(f: typeof answer) {
+      answer = f
+    },
+    holds: () => h.db.raw.query('SELECT chain_id, safe_nonce, backup, state FROM backup_follow_holds ORDER BY chain_id').all(),
+    removal: () => h.db.raw.query('SELECT owner, state FROM account_owner_removals').all(),
+    ownerSet: () => h.db.raw.query('SELECT backup, owners_json FROM account_owner_sets').all(),
+    async owner(o: { monad?: boolean; recorded?: Address[] } = {}) {
+      const res = await register(h, PASSKEY_A)
+      const cookie = sessionCookie(res)
+      const acc = (await res.json()) as { accountKey: string; address: Address }
+      if (o.monad) {
+        const spec = JSON.stringify({ chainId: 143, policyId: liveWmonUsdcMonadV6.policyId, sessionKey: `0x${'11'.repeat(20)}`, validAfter: 0, validUntil: 1, capUsdc: '1' })
+        h.db.raw
+          .query(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test, remote_json)
+            SELECT ?, user_id, 143, ?, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test, ? FROM accounts WHERE account_key = ?`)
+          .run(remoteAccountKey(acc.accountKey, 143), SLEEVE, spec, acc.accountKey)
+      }
+      const recorded = o.recorded ?? chain.base.owners
+      h.db.raw.query(`INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at, owners_json) VALUES (?, ?, 'wallet', 'x', 'x', ?)`).run(acc.accountKey, recorded[0]!, JSON.stringify(recorded))
+      const post = (path: string, body: unknown) => h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(acc.accountKey)}${path}`, { method: 'POST', body: JSON.stringify(body), headers: { cookie, origin: ORIGIN, 'content-type': 'application/json' } }, h.env)
+      return { ...acc, post }
+    },
+  }
+}
+
+const sig = (prepareId: string) => ({ prepareId, authenticatorData: 'AA', clientDataJSON: 'AA', signature: 'AA' })
+const json = async (r: Response) => (await r.json()) as Record<string, unknown>
+const code = async (r: Response) => [r.status, (await json(r)).code]
+
+describe('#594: removing a signer (Worker)', () => {
+  test('refused when the account would be left with one way in; nothing reaches the operator', async () => {
+    const w = world()
+    const o = await w.owner()
+    expect(await code(await o.post('/signers/remove/prepare', { owner: wallet }))).toEqual([409, 'SIGNER_LAST_METHOD'])
+    expect(w.seen.map((s) => s.path)).toEqual(['/guardian'])
+    expect(w.removal()).toEqual([])
+  })
+
+  test('the passkey that signs cannot remove itself', async () => {
+    const w = world()
+    const o = await w.owner()
+    expect(await code(await o.post('/signers/remove/prepare', { owner: SIGNER }))).toEqual([409, 'SIGNER_REMOVE_SELF'])
+    expect(w.seen).toEqual([])
+  })
+
+  test('nothing is removed while a recovery waits', async () => {
+    const w = world()
+    w.chain.guardians = [FILE]
+    w.chain.request = true
+    const o = await w.owner()
+    expect(await code(await o.post('/signers/remove/prepare', { owner: wallet }))).toEqual([409, 'RECOVERY_PENDING'])
+  })
+
+  test('Base only, with the recovery file: prepared, named, sent for that owner only, recorded once read on chain', async () => {
+    const w = world()
+    w.chain.guardians = [FILE]
+    w.chain.ethereum = { owners: [], nonce: 0n }
+    const o = await w.owner()
+    const p = await o.post('/signers/remove/prepare', { owner: wallet })
+    expect(p.status).toBe(200)
+    expect(await json(p)).toMatchObject({ op: 'remove', backup: wallet, expectedOwners: [SIGNER] })
+    expect(w.seen.at(-1)).toMatchObject({ path: '/backup-owner/prepare', body: { remove: wallet } })
+    expect(w.removal()).toEqual([{ owner: wallet, state: 'named' }])
+    // the caller's own namedRemove or namedBackup is never passed on
+    const s = await o.post('/signers/remove', { ...sig('p1'), namedRemove: SIGNER, namedBackup: SIGNER })
+    expect(s.status).toBe(200)
+    expect(w.seen.at(-1)).toMatchObject({ path: '/backup-owner', body: { namedRemove: wallet } })
+    expect(w.seen.at(-1)!.body.namedBackup).toBeUndefined()
+    expect(w.removal()).toEqual([{ owner: wallet, state: 'done' }])
+    // the account is back to the set it was created with: its owner-set row goes
+    expect(w.ownerSet()).toEqual([])
+  })
+
+  test('a prepare the operator built for another owner, or another Safe set, is refused before anything is signed', async () => {
+    const w = world()
+    w.chain.guardians = [FILE]
+    const o = await w.owner()
+    w.answer((c) => (c.path === '/backup-owner/prepare' ? { status: 200, body: removalPrepared(o.address, 8453, SIGNER, [wallet, SIGNER], 3n, 'evil') } : null))
+    expect(await code(await o.post('/signers/remove/prepare', { owner: wallet }))).toEqual([502, 'BUILD_MISMATCH'])
+    expect(w.removal()).toEqual([])
+  })
+
+  test('a submit with no named removal sends nothing', async () => {
+    const w = world()
+    const o = await w.owner()
+    expect(await code(await o.post('/signers/remove', sig('p1')))).toEqual([409, 'BACKUP_NOT_NAMED'])
+    expect(w.seen).toEqual([])
+  })
+
+  test('Base + Monad: the home removes, then the Monad Safe follows by the same removal under a hold; Base waits for it', async () => {
+    const w = world()
+    w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
+    w.chain.monad = { owners: [wallet2, wallet, SIGNER], nonce: 7n }
+    const o = await w.owner({ monad: true })
+    expect((await o.post('/signers/remove/prepare', { owner: wallet })).status).toBe(200)
+    expect((await o.post('/signers/remove', sig('p1'))).status).toBe(200)
+    expect(w.chain.base.owners).toEqual([wallet2, SIGNER])
+    expect(w.ownerSet()).toEqual([{ backup: wallet2, owners_json: JSON.stringify([wallet2, SIGNER]) }])
+    // Base takes no other change while Monad is behind
+    expect(await code(await o.post('/signers/remove/prepare', { owner: wallet2 }))).toEqual([409, 'BACKUP_FOLLOWERS_BEHIND'])
+    const f = await o.post('/backup-owner/follow', { chainId: 143 })
+    expect(f.status).toBe(200)
+    const fb = (await json(f)) as { state: string; prepared: { prepareId: string; tx: { nonce: string }; expectedOwners: string[] } }
+    expect(fb).toMatchObject({ state: 'sign', chainId: 143, prepared: { op: 'remove', backup: wallet, expectedOwners: [wallet2, SIGNER], tx: { nonce: '7' } } })
+    expect(w.seen.at(-1)).toMatchObject({ who: 'monad', path: '/backup-owner/prepare', body: { remove: wallet, intendedOwners: [wallet2, SIGNER] } })
+    expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', backup: wallet, state: 'prepared' }])
+    const s = await o.post('/backup-owner/follow/submit', { chainId: 143, ...sig(fb.prepared.prepareId) })
+    expect(await json(s)).toMatchObject({ state: 'done', chainId: 143, owners: [wallet2, SIGNER] })
+    expect(w.seen.at(-1)).toMatchObject({ who: 'monad', path: '/backup-owner', body: { namedRemove: wallet } })
+    expect(w.holds()).toEqual([{ chain_id: 143, safe_nonce: '7', backup: wallet, state: 'released' }])
+    expect(await json(await o.post('/backup-owner/follow', { chainId: 143 }))).toEqual({ state: 'in-sync', chainId: 143 })
+  })
+
+  test('Base + Ethereum: the Safe on Ethereum follows through the Base operator (chainId 1)', async () => {
+    const w = world()
+    w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
+    w.chain.ethereum = { owners: [wallet2, wallet, SIGNER], nonce: 2n }
+    const o = await w.owner()
+    expect((await o.post('/signers/remove/prepare', { owner: wallet })).status).toBe(200)
+    expect((await o.post('/signers/remove', sig('p1'))).status).toBe(200)
+    const f = (await json(await o.post('/backup-owner/follow', { chainId: 1 }))) as { prepared: { prepareId: string } }
+    expect(f).toMatchObject({ state: 'sign', chainId: 1, prepared: { safe: o.address, op: 'remove', backup: wallet, tx: { nonce: '2' } } })
+    expect(w.seen.at(-1)).toMatchObject({ who: 'base', path: '/backup-owner/prepare', body: { remove: wallet, chainId: 1 } })
+    const s = await o.post('/backup-owner/follow/submit', { chainId: 1, ...sig(f.prepared.prepareId) })
+    expect(await json(s)).toMatchObject({ state: 'done', chainId: 1, owners: [wallet2, SIGNER] })
+    expect(w.chain.ethereum).toEqual({ owners: [wallet2, SIGNER], nonce: 3n })
+  })
+
+  test('an owner the account was created with is not removed while it has Safes on other networks; with two left the file alone is not enough there', async () => {
+    const w = world()
+    w.chain.guardians = [FILE]
+    w.chain.monad = { owners: [wallet, SIGNER], nonce: 1n }
+    const o = await w.owner({ monad: true })
+    expect(await code(await o.post('/signers/remove/prepare', { owner: wallet }))).toEqual([409, 'SIGNER_OTHER_NETWORKS'])
+  })
+
+  test('a removal sent and not confirmed: the next prepare settles it from the home Safe and records it', async () => {
+    const w = world()
+    w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
+    const o = await w.owner()
+    expect((await o.post('/signers/remove/prepare', { owner: wallet })).status).toBe(200)
+    w.answer((c) => (c.path === '/backup-owner' ? { status: 503, body: { error: 'pending', code: 'BACKUP_PENDING' } } : null))
+    expect(await code(await o.post('/signers/remove', sig('p1')))).toEqual([503, 'BACKUP_PENDING'])
+    expect(w.removal()).toEqual([{ owner: wallet, state: 'named' }])
+    // it lands later
+    w.chain.base = { owners: [wallet2, SIGNER], nonce: 4n }
+    w.answer(null)
+    expect(await code(await o.post('/signers/remove/prepare', { owner: wallet2 }))).toEqual([409, 'SIGNER_LAST_METHOD'])
+    expect(w.removal()).toEqual([{ owner: wallet, state: 'done' }])
+  })
+
+  test('the recovery file: refused while it is the only way back; removed once a second signer is on', async () => {
+    const w = world()
+    w.chain.base = { owners: [SIGNER], nonce: 3n }
+    w.chain.guardians = [FILE]
+    const o = await w.owner({ recorded: [wallet, SIGNER] })
+    expect(await code(await o.post('/guardian/remove/prepare', { guardian: FILE }))).toEqual([409, 'SIGNER_LAST_METHOD'])
+    w.chain.base = { owners: [wallet, SIGNER], nonce: 3n }
+    const p = await o.post('/guardian/remove/prepare', { guardian: FILE })
+    expect(p.status).toBe(200)
+    expect(await json(p)).toMatchObject({ action: 'remove', guardian: FILE })
+    const s = await o.post('/guardian/remove', sig('g1'))
+    expect(await json(s)).toMatchObject({ state: 'done', action: 'remove', status: { guardians: [] } })
+  })
+})

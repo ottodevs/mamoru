@@ -14,6 +14,9 @@ import { FUNDING_RPC_TIMEOUT_MS, fundingRpcUrls, rpc } from './chain-funding.ts'
 import { MAX_PROVIDERS, providerUrls, type ChainFetch } from './other-chains.ts'
 import { ownerSetRow, readSafeOwners, settleOwnerSet } from './owner-set.ts'
 import { ownersOf, type AccountRow } from './store.ts'
+import { preparedRemoveMismatch, recordRemoval, removalOf, settleRemoval } from './owner-removal.ts'
+import { withUnusableOwners } from './guardian.ts'
+import { removalVerdict, type SecurityStatus } from '@mamoru/account/security'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
 // otto/mamoru#507: a backup owner on the account's Safe (#493), relayed.
@@ -370,6 +373,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     for (const f of await followers(c, home, owners)) {
       if (f.state.state === 'in-sync' || f.state.state === 'not-deployed') continue
       if (f.state.state === 'behind') return apiError(c, 409, `Finish adding your last signer on ${NETWORK[f.chainId]} first.`, 'BACKUP_FOLLOWERS_BEHIND')
+      if (f.state.state === 'behind-remove') return apiError(c, 409, `Finish removing your last signer on ${NETWORK[f.chainId]} first.`, 'BACKUP_FOLLOWERS_BEHIND')
       if (f.state.state === 'diverged') {
         console.error(`[alert] backup-owner ${home.account_key}: the Safe on ${NETWORK[f.chainId]} holds owners the home does not follow`)
         return apiError(c, 409, `Your Safe on ${NETWORK[f.chainId]} has other signers than your Safe on Base. Nothing was prepared. Contact support.`, 'BACKUP_FOLLOWER_DIVERGED')
@@ -554,7 +558,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       }
       return apiError(c, 503, 'Mamoru did not hear back in time. Adding your backup may have been sent and is not confirmed yet. Nothing else changes on your account until it is; check again in a few minutes.', 'BACKUP_PENDING')
     }
-    const r = await operatorPost(c, row, 'backup-owner', JSON.stringify({ ...body, namedBackup: named.backup }), lost)
+    const r = await operatorPost(c, row, 'backup-owner', JSON.stringify({ ...body, namedRemove: undefined, namedBackup: named.backup }), lost)
     if (r instanceof Response) return r
     if (r.status === 200) {
       try {
@@ -604,6 +608,9 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (body instanceof Response) return body
     const chainId = followChain(body.chainId)
     if (!chainId) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    // otto/mamoru#594: a removal done on Base that this Safe has not followed yet.
+    const removing = await removalFollow(c, row, chainId)
+    if (removing) return removing
     const set = await followedSet(c, row)
     if (set instanceof Response) return set
     const answer = (state: 'none' | 'in-sync' | 'pending') => c.json({ state, chainId }, 200, { 'cache-control': 'no-store' })
@@ -678,6 +685,10 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (body instanceof Response) return body
     const chainId = followChain(body.chainId)
     if (!chainId) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    // otto/mamoru#594: the approval of a follower removal (its hold names the owner of the account's done removal).
+    const removal = await removalOf(c.env.DB, row.account_key)
+    const held = await holdOf(c, row, chainId)
+    if (removal?.state === 'done' && held && isAddressEqual(held.backup as Address, removal.owner)) return removalFollowSubmit(c, row, chainId, body, removal.owner)
     const named = await ownerSetRow(c.env.DB, row)
     if (!named?.recorded || !sameOwners(named.recorded, named.signed)) return apiError(c, 409, 'This backup is not the one your account is adding now. Nothing was sent. Start again.', 'BACKUP_NOT_NAMED')
     // The home must still hold that set now: a signer removed on Base since the prepare is not added anywhere else.
@@ -693,8 +704,16 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (!f || f.state.state === 'not-deployed') return apiError(c, 409, 'There is nothing to add on that network. Nothing was sent.', 'BACKUP_NOT_NAMED')
     if (f.state.state === 'diverged' || f.state.state === 'unread' || f.read.kind !== 'safe') return followRefusal(c, chainId, f.state)
     if (f.read.nonce !== BigInt(hold.safe_nonce)) return apiError(c, 409, 'Your Safe on that network changed. Nothing was sent. Start again.', 'BACKUP_NOT_NAMED')
-    const target = f.row
     const forwarded = JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature, namedBackup: named.backup, ...(chainId === ETHEREUM ? { chainId } : {}) })
+    return sendFollow(c, row, chainId, hold, f.row, forwarded, named.recorded, named.backup)
+  })
+
+  /**
+   * otto/mamoru#508, #594: sends a follower's approved owner change (the hold taken at its prepare) through that chain's
+   * operator. Done only by the Worker's own final read: that Safe's nonce past the hold, and the home's set there, in order.
+   */
+  const sendFollow = async (c: Context<AppEnv>, row: AccountRow, chainId: number, hold: FollowHold, target: AccountRow, forwarded: string, want: readonly Address[], owner: Address): Promise<Response> => {
+    const { prepareId } = JSON.parse(forwarded) as { prepareId: string }
     // From here on it may land: the hold stays until the nonce moves, whatever the operator answers. Taken atomically: of
     // two submits of one approval, only one goes on.
     const took = await c.env.DB.prepare("UPDATE backup_follow_holds SET state = 'sent', updated_at = ? WHERE account_key = ? AND chain_id = ? AND safe_nonce = ? AND prepare_id = ? AND state = 'prepared' RETURNING state")
@@ -708,7 +727,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     }
     const r = await operatorPost(c, target, 'backup-owner', forwarded, lost)
     if (r instanceof Response) return r
-    // An operator refusal (4xx) came before anything was sent: the same add may be prepared again (same nonce, same
+    // An operator refusal (4xx) came before anything was sent: the same change may be prepared again (same nonce, same
     // transaction); the hold stays.
     if (r.status >= 400 && r.status < 500) {
       await c.env.DB.prepare("UPDATE backup_follow_holds SET state = 'prepared', updated_at = ? WHERE account_key = ? AND chain_id = ? AND safe_nonce = ? AND state = 'sent'").bind(c.var.now().toISOString(), row.account_key, chainId, hold.safe_nonce).run()
@@ -718,16 +737,227 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       if (r.status < 400) console.error(`[alert] backup-owner ${row.account_key}: follow submit on ${chainId} answered ${r.status}`)
       return r.status < 400 ? apiError(c, 502, 'Mamoru could not confirm what happened. Check again in a few minutes.', 'BUILD_MISMATCH') : pending()
     }
-    // Done only by the Worker's own read: that Safe's nonce past the hold, and the home's set there, in order.
     const after = await readFollower(c, row, chainId, target.address as Address, true)
     if (after.kind !== 'safe' || after.nonce <= BigInt(hold.safe_nonce)) return pending()
     await releaseHold(c, row, hold)
-    if (!sameOwners(after.owners, named.recorded)) {
-      console.error(`[alert] backup-owner ${row.account_key}: the Safe on ${chainId} moved past the add without the home's set: ${after.owners.join(',')}`)
+    if (!sameOwners(after.owners, want)) {
+      console.error(`[alert] backup-owner ${row.account_key}: the Safe on ${chainId} moved past the change without the home's set: ${after.owners.join(',')}`)
       return apiError(c, 502, 'Mamoru could not confirm the signers of your account after this change. Contact support before you change anything else.', 'BACKUP_OWNERS_MISMATCH')
     }
-    return c.json({ state: 'done', chainId, safe: target.address, backup: named.backup, owners: after.owners }, 200, { 'cache-control': 'no-store' })
+    return c.json({ state: 'done', chainId, safe: target.address, backup: owner, owners: after.owners }, 200, { 'cache-control': 'no-store' })
+  }
+
+  // ---- otto/mamoru#594: removing a signer ------------------------------------------------------------------------------
+
+  /** A signed GET of `/api/accounts/<key>/<what>` at the operator of the row's chain. */
+  const operatorGet = async (c: Context<AppEnv>, row: AccountRow, what: string): Promise<{ status: number; text: string; type: string } | Response> => {
+    const env = c.env
+    const operatorUrl = operatorUrlFor(env, row.chain_id)
+    if (!env.OPERATOR_SECRET || !operatorUrl) return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+    const path = `/api/accounts/${row.account_key}/${what}`
+    const header = base64url(JSON.stringify(accountContext(row)))
+    const ts = Math.floor(Date.now() / 1000).toString()
+    const sig = await operatorSignature(env.OPERATOR_SECRET, 'GET', path, header, '', ts)
+    try {
+      const res = await operatorFetch(operatorUrl + path, { method: 'GET', headers: { 'x-mamoru-account': header, 'x-mamoru-sig': sig, 'x-mamoru-ts': ts, accept: 'application/json' }, signal: AbortSignal.timeout(OPERATOR_TIMEOUT_MS) })
+      return { status: res.status, text: await res.text(), type: res.headers.get('content-type') ?? 'application/json' }
+    } catch (e) {
+      console.error('operator unreachable', e instanceof Error ? e.message : String(e))
+      return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
+    }
+  }
+
+  /** The home's owner set now: settled in D1 (a pending add or removal settled first) and the Worker's own read agreeing. */
+  const homeSet = async (c: Context<AppEnv>, row: AccountRow): Promise<Address[] | Response> => {
+    const settled = await settleOwnerSet(c.env, chainFetch, row, c.var.now().toISOString())
+    const unsettled = () => apiError(c, 503, 'Mamoru could not confirm the signers of your account just now. Nothing was prepared. Try again in a minute.', 'BACKUP_OWNERS_UNSETTLED')
+    if (settled.state === 'unsettled') {
+      console.error(`signer removal for ${row.account_key} held: ${settled.why}`)
+      return unsettled()
+    }
+    const owners = settled.owners ?? ownersOf(row)
+    const chain = await readSafeOwners(chainFetch, fundingRpcUrls(c.env, row.chain_id), row.address as Address)
+    if (!chain || !sameOwners(chain, owners)) {
+      console.error(`signer removal for ${row.account_key} held: the home holds ${chain?.join(',') ?? 'no answer'}`)
+      return unsettled()
+    }
+    return owners.map((o) => getAddress(o) as Address)
+  }
+
+  /** The account has, or may have, a Safe on another network: a Monad row of its own, or a Safe at its address on Ethereum. */
+  const hasOtherSafes = async (c: Context<AppEnv>, row: AccountRow, owners: readonly Address[]): Promise<boolean> => {
+    const remote = await c.env.DB.prepare('SELECT 1 AS k FROM accounts WHERE account_key = ? AND user_id = ?').bind(remoteAccountKey(row.account_key, MONAD), row.user_id).first<{ k: number }>()
+    if (remote) return true
+    return (await followers(c, row, owners)).some((f) => f.read.kind !== 'none')
+  }
+
+  /**
+   * otto/mamoru#594: the passkey removes a signer from the Base home. Refused, with the reason, when the account rule would
+   * not hold after it (removalVerdict over the operator's chain read), for the passkey that signs, while another owner
+   * change is on its way anywhere, and for an owner the account was created with while it has Safes on other networks
+   * (those are checked against the set they were created with). The operator builds `removeOwner(prev, owner, 1)` and
+   * checks the Safe's own rule again; its answer is rebuilt here; the owner is named (account_owner_removals) only then.
+   */
+  routes.post('/:accountKey/signers/remove/prepare', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    if (typeof body.owner !== 'string' || !isAddress(body.owner, { strict: false })) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    const owner = getAddress(body.owner) as Address
+    const signer = address('SafeWebAuthnSharedSigner', baseRegistry)
+    if (isAddressEqual(owner, signer)) return apiError(c, 409, 'The passkey you sign in with cannot remove itself.', 'SIGNER_REMOVE_SELF')
+    const base = await homeSet(c, row)
+    if (base instanceof Response) return base
+    const behind = await followersBlock(c, row, base)
+    if (behind) return behind
+    const st = await operatorGet(c, row, 'guardian')
+    if (st instanceof Response) return st
+    let status: SecurityStatus | null = null
+    try {
+      status = st.status === 200 ? (JSON.parse((await withUnusableOwners(c.env.DB, row, st)).text) as SecurityStatus) : null
+    } catch {
+      status = null
+    }
+    if (!status || status.state !== 'deployed' || !sameOwners(status.owners.map((o) => getAddress(o)), base)) return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'BACKUP_OWNERS_UNSETTLED')
+    const others = await hasOtherSafes(c, row, base)
+    const verdict = removalVerdict(status, signer, { kind: 'owner', address: owner }, others)
+    if (!verdict.ok) return apiError(c, 409, verdict.message, verdict.code)
+    if (others && ownersOf(row).some((o) => isAddressEqual(o, owner))) return apiError(c, 409, 'This signer was set up with your account, which has Safes on other networks. It cannot be removed here yet.', 'SIGNER_OTHER_NETWORKS')
+    const r = await operatorPost(c, row, 'backup-owner/prepare', JSON.stringify({ remove: owner }))
+    if (r instanceof Response) return r
+    if (r.status !== 200) return pass(r)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(r.text)
+    } catch {
+      parsed = null
+    }
+    const why = preparedRemoveMismatch(row, owner, parsed) ?? (sameOwners(((parsed as { owners: string[] }).owners ?? []).map((o) => getAddress(o)), base) ? null : 'not the settled set')
+    if (why) {
+      console.error(`signer removal prepare refused for ${row.account_key}: ${why}`)
+      return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
+    }
+    const at = c.var.now().toISOString()
+    await c.env.DB.prepare(
+      `INSERT INTO account_owner_removals (account_key, owner, owners_before, state, named_at, updated_at) VALUES (?, ?, ?, 'named', ?, ?)
+       ON CONFLICT(account_key) DO UPDATE SET owner = excluded.owner, owners_before = excluded.owners_before, state = 'named', home_tx = NULL, named_at = excluded.named_at, updated_at = excluded.updated_at`,
+    )
+      .bind(row.account_key, owner, JSON.stringify(base), at, at)
+      .run()
+    return pass(r)
   })
+
+  /** otto/mamoru#594: the passkey's approval of the named removal; recorded once the Worker's own read of the home shows it. */
+  routes.post('/:accountKey/signers/remove', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const named = await removalOf(c.env.DB, row.account_key)
+    if (!named || named.state !== 'named') return apiError(c, 409, 'This removal is not the one your account is making now. Nothing was sent. Start again.', 'BACKUP_NOT_NAMED')
+    const behind = await followersBlock(c, row, named.before)
+    if (behind) return behind
+    const lost = async () => {
+      console.error(`[signer-remove] ${row.account_key}: submit got no answer from the operator; reported pending`)
+      await settleRemoval(c.env, chainFetch, row, c.var.now().toISOString()).catch(() => undefined)
+      return apiError(c, 503, 'Mamoru did not hear back in time. Removing your signer may have been sent and is not confirmed yet. Nothing else changes on your account until it is; check again in a few minutes.', 'BACKUP_PENDING')
+    }
+    const { prepareId, authenticatorData, clientDataJSON, signature } = body
+    const r = await operatorPost(c, row, 'backup-owner', JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature, namedRemove: named.owner }), lost)
+    if (r instanceof Response) return r
+    if (r.status === 200) {
+      const chain = await readSafeOwners(chainFetch, fundingRpcUrls(c.env, row.chain_id), row.address as Address)
+      if (chain && sameOwners(chain, named.after)) {
+        let txHash: string | null = null
+        try {
+          const d = JSON.parse(r.text) as { txHash?: unknown }
+          txHash = typeof d.txHash === 'string' ? d.txHash : null
+        } catch {
+          txHash = null
+        }
+        await recordRemoval(c.env.DB, row, named.owner, named.after, c.var.now().toISOString(), txHash)
+      } else console.error(`signer removal of ${row.account_key} not recorded yet: the home holds ${chain?.join(',') ?? 'no answer'}`)
+    }
+    return pass(r)
+  })
+
+  /**
+   * otto/mamoru#594: one of the account's other Safes still holds the owner the home removed (the account's done
+   * removal): the same removal prepared there, checked here like a follower add, under the same hold. Null when there is
+   * no such removal to follow on that chain (the add path answers then).
+   */
+  const removalFollow = async (c: Context<AppEnv>, row: AccountRow, chainId: number): Promise<Response | null> => {
+    const removal = await removalOf(c.env.DB, row.account_key)
+    if (!removal || removal.state !== 'done') return null
+    const home = await homeSet(c, row)
+    if (home instanceof Response) return home
+    const f = await followerOn(c, row, chainId, home)
+    if (!f || f.state.state !== 'behind-remove') return null
+    if (!isAddressEqual(f.state.remove, removal.owner) || f.read.kind !== 'safe') return followRefusal(c, chainId, { state: 'diverged' })
+    const answer = (state: 'pending') => c.json({ state, chainId }, 200, { 'cache-control': 'no-store' })
+    let hold = await holdOf(c, row, chainId)
+    if (hold && hold.state !== 'released' && f.read.nonce > BigInt(hold.safe_nonce)) {
+      const fin = await readFollower(c, row, chainId, f.row.address as Address, true)
+      if (fin.kind === 'safe' && fin.nonce > BigInt(hold.safe_nonce)) {
+        await releaseHold(c, row, hold)
+        hold = null
+      }
+    }
+    const active = hold && hold.state !== 'released' ? hold : null
+    if (active?.state === 'sent') return answer('pending')
+    if (active && (BigInt(active.safe_nonce) !== f.read.nonce || !isAddressEqual(active.backup as Address, removal.owner))) return answer('pending')
+    const forwarded = JSON.stringify({ remove: removal.owner, intendedOwners: home, ...(chainId === ETHEREUM ? { chainId } : {}) })
+    const r = await operatorPost(c, f.row, 'backup-owner/prepare', forwarded)
+    if (r instanceof Response) return r
+    if (r.status !== 200) return r.status >= 400 ? pass(r) : apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(r.text)
+    } catch {
+      parsed = null
+    }
+    const list = (v: unknown) => (Array.isArray(v) && v.every((o) => typeof o === 'string' && isAddress(o, { strict: false })) ? (v as string[]).map((o) => getAddress(o)) : null)
+    const p = parsed as { owners?: unknown; expectedOwners?: unknown; prepareId?: unknown; tx?: { nonce?: unknown } } | null
+    const why =
+      preparedRemoveMismatch({ address: f.row.address, chain_id: chainId }, removal.owner, parsed) ??
+      (sameOwners(list(p?.expectedOwners) ?? [], home) ? null : 'not the home set') ??
+      (sameOwners(list(p?.owners) ?? [], f.read.owners) ? null : `the operator started from ${String(p?.owners)}, the chain holds ${f.read.owners.join(',')}`) ??
+      (p?.tx?.nonce === f.read.nonce.toString() ? null : `the operator prepared nonce ${String(p?.tx?.nonce)}, the chain is at ${f.read.nonce}`) ??
+      (typeof p?.prepareId === 'string' && p.prepareId.length > 0 && p.prepareId.length <= 64 ? null : 'no prepare id')
+    if (why) {
+      console.error(`signer removal follow on ${chainId} refused for ${row.account_key}: ${why}`)
+      return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
+    }
+    const at = c.var.now().toISOString()
+    const took = await c.env.DB.prepare(
+      `INSERT INTO backup_follow_holds (account_key, chain_id, safe_nonce, backup, prepare_id, state, updated_at) VALUES (?, ?, ?, ?, ?, 'prepared', ?)
+       ON CONFLICT(account_key, chain_id) DO UPDATE SET safe_nonce = excluded.safe_nonce, backup = excluded.backup, prepare_id = excluded.prepare_id, state = 'prepared', updated_at = excluded.updated_at
+       WHERE backup_follow_holds.state = 'released' OR (backup_follow_holds.state = 'prepared' AND backup_follow_holds.safe_nonce = excluded.safe_nonce AND lower(backup_follow_holds.backup) = lower(excluded.backup))
+       RETURNING prepare_id`,
+    )
+      .bind(row.account_key, chainId, f.read.nonce.toString(), removal.owner, p!.prepareId as string, at)
+      .first<{ prepare_id: string }>()
+    if (!took) return answer('pending')
+    return c.json({ state: 'sign', chainId, network: NETWORK[chainId], prepared: parsed }, 200, { 'cache-control': 'no-store' })
+  }
+
+  /** otto/mamoru#594: the approval of a follower removal, for the hold taken at its prepare. */
+  const removalFollowSubmit = async (c: Context<AppEnv>, row: AccountRow, chainId: number, body: Record<string, unknown>, owner: Address): Promise<Response> => {
+    const home = await homeSet(c, row)
+    if (home instanceof Response) return home
+    const { prepareId, authenticatorData, clientDataJSON, signature } = body
+    const hold = await holdOf(c, row, chainId)
+    if (!hold || hold.state !== 'prepared' || typeof prepareId !== 'string' || hold.prepare_id !== prepareId || !isAddressEqual(hold.backup as Address, owner)) {
+      return apiError(c, 409, 'That approval is not known. Nothing was sent. Start again.', 'BACKUP_NOT_NAMED')
+    }
+    const f = await followerOn(c, row, chainId, home)
+    if (!f || f.state.state === 'not-deployed') return apiError(c, 409, 'There is nothing to remove on that network. Nothing was sent.', 'BACKUP_NOT_NAMED')
+    if (f.state.state !== 'behind-remove' || !isAddressEqual(f.state.remove, owner) || f.read.kind !== 'safe') return followRefusal(c, chainId, f.state.state === 'unread' ? f.state : { state: 'diverged' })
+    if (f.read.nonce !== BigInt(hold.safe_nonce)) return apiError(c, 409, 'Your Safe on that network changed. Nothing was sent. Start again.', 'BACKUP_NOT_NAMED')
+    const forwarded = JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature, namedRemove: owner, ...(chainId === ETHEREUM ? { chainId } : {}) })
+    return sendFollow(c, row, chainId, hold, f.row, forwarded, home, owner)
+  }
 
   return routes
 }
