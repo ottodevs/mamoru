@@ -19,8 +19,12 @@ import { BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type Backu
 import {
   cancelRecoveryTx,
   guardianStatusJson,
+  guardianMethods,
   isCancelRecoveryOnly,
   isGuardianSetupOnly,
+  isRevokeGuardianOnly,
+  prevGuardianOf,
+  revokeGuardianTx,
   planGuardian,
   readGuardian,
   recoveryModule,
@@ -58,7 +62,8 @@ function refuse(status: number, code: string, message: string): never {
   throw new BackupOwnerRefusal(status, code, message)
 }
 
-export type GuardianAction = 'setup' | 'cancel'
+/** otto/mamoru#594: 'remove' revokes the recovery file on the module, signed by the passkey. */
+export type GuardianAction = 'setup' | 'cancel' | 'remove'
 
 /** A setup prepare body (from the Worker): the file's address, its signed challenge, the nonce and time the Worker issued. */
 export type GuardianPrepareBody = { guardian?: unknown; proof?: unknown; nonce?: unknown; issuedAt?: unknown }
@@ -74,12 +79,15 @@ export type GuardianToSign = {
   /** setup only: the file's address, and whether the transaction also enables the module. */
   guardian?: Address
   enables?: boolean
+  /** remove only: the guardian before it in the module's list, and how many guardians stay. */
+  prev?: Address
+  remaining?: string
   expiresAt: string
 }
 
 export type GuardianDone = { state: 'done'; action: GuardianAction; chainId: number; safe: Address; status: GuardianStatusJson; txHash?: Hex }
 
-type Prepared = { prepareId: string; action: GuardianAction; accountKey: string; safe: Address; guardian: Address | null; tx: SafeTx; safeTxHash: Hex; expires: number; /** A trusted Safe, checked again right before the send. */ safeGuardian?: boolean }
+type Prepared = { prepareId: string; action: GuardianAction; accountKey: string; safe: Address; guardian: Address | null; tx: SafeTx; safeTxHash: Hex; expires: number; /** A trusted Safe, checked again right before the send. */ safeGuardian?: boolean; /** remove only. */ prev?: Address; remaining?: bigint }
 
 export type GuardianRelayDeps = {
   chainId: number
@@ -171,14 +179,37 @@ export class GuardianRelay {
     return this.hold(account, 'cancel', null, tx, safeTxHashOf(account.safe, this.deps.chainId, tx), {})
   }
 
-  private hold(account: GuardianAccount, action: GuardianAction, guardian: Address | null, tx: SafeTx, safeTxHash: Hex, extra: Pick<GuardianToSign, 'guardian' | 'enables'>, safeGuardian = false): GuardianToSign {
+  /**
+   * otto/mamoru#594: the passkey removes the recovery file: `revokeGuardianWithThreshold(prev, file, 0)` on the module, from
+   * the Safe. Refused while a recovery waits (cancel it first: a request that waits does not end with its guardian) and
+   * when the Safe would be left with one way to sign and none to recover (guardianMethods after the removal).
+   */
+  async prepareRemove(account: GuardianAccount, body: { guardian?: unknown }): Promise<GuardianToSign> {
+    if (typeof body?.guardian !== 'string' || !isAddress(body.guardian, { strict: false })) refuse(400, 'BAD_REQUEST', 'the recovery file is not an address')
+    const guardian = getAddress(body.guardian as string)
+    const read = await this.read(account.safe)
+    if (read.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
+    const r = safeOf(read)
+    if (!r) refuse(409, 'GUARDIAN_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
+    const prev = prevGuardianOf(r!.guardians, guardian)
+    if (!prev) refuse(409, 'GUARDIAN_ABSENT', 'this recovery file is not on your account')
+    if (r!.request) refuse(409, 'RECOVERY_PENDING', 'a recovery is waiting on this account: cancel it first')
+    const rest = r!.guardians.filter((g) => !isAddressEqual(g, guardian))
+    const remaining = BigInt(rest.length)
+    if (!guardianMethods({ ...r!, guardians: rest, guardianThreshold: remaining > 0n ? 1n : 0n }).ok) refuse(409, 'GUARDIAN_LAST_METHOD', 'removing the recovery file would leave one way to sign and no way to recover: add another signer first')
+    const tx = revokeGuardianTx(prev!, guardian, remaining, r!.nonce, this.deps.registry)
+    if (!isRevokeGuardianOnly(tx, prev!, guardian, remaining, this.deps.registry)) throw new Error('guardian: the planned transaction is not the removal alone')
+    return this.hold(account, 'remove', guardian, tx, safeTxHashOf(account.safe, this.deps.chainId, tx), { guardian, prev: prev!, remaining: remaining.toString() })
+  }
+
+  private hold(account: GuardianAccount, action: GuardianAction, guardian: Address | null, tx: SafeTx, safeTxHash: Hex, extra: Pick<GuardianToSign, 'guardian' | 'enables' | 'prev' | 'remaining'>, safeGuardian = false): GuardianToSign {
     this.sweep()
     if (this.prepared.size >= GUARDIAN_MAX_PREPARED) refuse(503, 'GUARDIAN_BUSY', 'too many approvals are waiting, try again in a minute')
     // One open prepare per account: a new one replaces the old (same Safe nonce, the old signature would be stale anyway).
     for (const [id, p] of this.prepared) if (p.accountKey === account.accountKey) this.prepared.delete(id)
     const prepareId = toHex(randomBytes(16)).slice(2)
     const expires = this.now() + GUARDIAN_PREPARE_TTL_MS
-    this.prepared.set(prepareId, { prepareId, action, accountKey: account.accountKey, safe: account.safe, guardian, tx, safeTxHash, expires, ...(safeGuardian ? { safeGuardian } : {}) })
+    this.prepared.set(prepareId, { prepareId, action, accountKey: account.accountKey, safe: account.safe, guardian, tx, safeTxHash, expires, ...(safeGuardian ? { safeGuardian } : {}), ...(extra.prev ? { prev: extra.prev, remaining: BigInt(extra.remaining ?? '0') } : {}) })
     return {
       prepareId,
       action,
@@ -203,7 +234,12 @@ export class GuardianRelay {
     // Single use: whatever happens next, this prepare is gone.
     this.prepared.delete(held.prepareId)
     if (held.expires < this.now()) refuse(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
-    const same = action === 'setup' ? isGuardianSetupOnly(held.tx, account.safe, held.guardian!, this.deps.registry) : isCancelRecoveryOnly(held.tx, this.deps.registry)
+    const same =
+      action === 'setup'
+        ? isGuardianSetupOnly(held.tx, account.safe, held.guardian!, this.deps.registry)
+        : action === 'remove'
+          ? !!held.prev && held.remaining !== undefined && isRevokeGuardianOnly(held.tx, held.prev, held.guardian!, held.remaining, this.deps.registry)
+          : isCancelRecoveryOnly(held.tx, this.deps.registry)
     if (!same || safeTxHashOf(account.safe, this.deps.chainId, held.tx) !== held.safeTxHash) throw new Error('guardian: the held transaction changed')
     let signature: Hex
     try {
@@ -217,6 +253,9 @@ export class GuardianRelay {
     if (!before) refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was sent, try again in a minute')
     if (action === 'setup' && setupHolds(before!, held.guardian!)) return this.done(action, account, before!)
     if (action === 'cancel' && !before!.request) return this.done(action, account, before!)
+    const gone = (x: Extract<GuardianRead, { kind: 'safe' }>) => !x.guardians.some((g) => isAddressEqual(g, held.guardian!))
+    if (action === 'remove' && gone(before!)) return this.done(action, account, before!)
+    if (action === 'remove' && before!.request) refuse(409, 'RECOVERY_PENDING', 'a recovery is waiting on this account: cancel it first')
     if (before!.nonce !== held.tx.nonce) refuse(409, 'GUARDIAN_STALE', 'your Safe changed since this was prepared, tap again')
     // A trusted Safe is read again right before the send: its owners or modules may have changed since the prepare.
     if (action === 'setup' && held.safeGuardian) await this.checkSafeGuardian(account.safe, held.guardian!, before!.owners)
@@ -235,8 +274,8 @@ export class GuardianRelay {
     // A cancel landed when no request waits, or when its receipt shows the Safe ran this exact hash (a new request may have
     // started right after it: that one is the next to cancel, and the status below shows it).
     const ran = !!sent && executed(sent.receipt, account.safe, held.safeTxHash)
-    const landed = !!r && (action === 'setup' ? setupHolds(r, held.guardian!) : !r.request || ran)
-    if (!landed) refuse(502, 'GUARDIAN_SEND_FAILED', action === 'setup' ? 'setting up your recovery file did not go through; nothing changed, try again' : 'the cancel did not go through; the recovery still waits, try again now')
+    const landed = !!r && (action === 'setup' ? setupHolds(r, held.guardian!) : action === 'remove' ? gone(r) : !r.request || ran)
+    if (!landed) refuse(502, 'GUARDIAN_SEND_FAILED', action === 'setup' ? 'setting up your recovery file did not go through; nothing changed, try again' : action === 'remove' ? 'removing your recovery file did not go through; nothing changed, try again' : 'the cancel did not go through; the recovery still waits, try again now')
     if (sent && !ran) console.error(`[guardian] ${account.accountKey.slice(0, 8)} ${action} state on chain but no ExecutionSuccess for ${held.safeTxHash} in ${sent.hash}`)
     return this.done(action, account, r!, sent?.hash)
   }

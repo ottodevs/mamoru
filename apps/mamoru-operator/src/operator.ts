@@ -2137,6 +2137,7 @@ export class Operator {
     const f = followerState(await readOwners(port.client as unknown as OwnerClient, acc.ctx.address as Address), home)
     if (f.state === 'in-sync' || f.state === 'not-deployed') return null
     if (f.state === 'behind') return { code: 'BACKUP_FOLLOWERS_BEHIND', message: 'finish adding your last signer on Ethereum first' }
+    if (f.state === 'behind-remove') return { code: 'BACKUP_FOLLOWERS_BEHIND', message: 'finish removing your last signer on Ethereum first' }
     if (f.state === 'unread') return { code: 'BACKUP_READ_UNAVAILABLE', message: 'your Safe on Ethereum could not be read just now: nothing was prepared, try again in a minute' }
     logErr(`[alert] backup-owner ${acc.accountKey.slice(0, 8)}: the Safe on Ethereum holds owners the home does not follow`, undefined)
     return { code: 'BACKUP_FOLLOWER_DIVERGED', message: 'your Safe on Ethereum has other owners than your Safe on Base: nothing was prepared, and the team was alerted' }
@@ -2334,6 +2335,19 @@ export class Operator {
     }
   }
 
+  /**
+   * otto/mamoru#594: a removal on the home of an account with a Safe on another network (or on its way there) must leave
+   * the home with two owners: those Safes follow the home's owners but not its recovery file, so one owner and the file
+   * on Base would be one owner and nothing on the others, and their removal would be refused (one owner change at a
+   * time: the account would be stuck behind it). The relay checks each Safe's own rule; this is the account's.
+   */
+  private async removalGate(acc: AccountState): Promise<void> {
+    if (!this.otherChainSafe(acc)) return
+    const home = await this.homeOwnersOnChain(acc.ctx)
+    if (!home) throw new HttpError(503, 'BACKUP_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
+    if (home.length < 3) throw new HttpError(409, 'SIGNER_LAST_METHOD', 'your Safes on other networks would keep one way to sign: add another signer first')
+  }
+
   private relayFor(target: 'home' | 'remote' | 'sibling'): BackupOwnerRelay {
     return target === 'sibling' ? this.siblingOwnerRelay() : this.backupOwnerRelay()
   }
@@ -2357,6 +2371,7 @@ export class Operator {
       if (target !== 'home' && !intended) throw new HttpError(409, 'BACKUP_HOME_FIRST', 'add the backup on Base first')
       const gate = target === 'home' ? await this.backupGate(acc) : await this.followGate(acc, ctx, target, intended)
       if (gate) throw new HttpError(gate.code === 'BACKUP_READ_UNAVAILABLE' ? 503 : 409, gate.code, gate.message)
+      if (target === 'home' && body?.remove !== undefined) await this.removalGate(acc)
       return await this.relayFor(target).prepare({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
     } finally {
       release()
@@ -2379,6 +2394,7 @@ export class Operator {
       if (target !== 'home' && !expected) throw new HttpError(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
       const gate = target === 'home' ? await this.backupGate(acc) : await this.followGate(acc, ctx, target, expected)
       if (gate) throw new HttpError(gate.code === 'BACKUP_READ_UNAVAILABLE' ? 503 : 409, gate.code, gate.message)
+      if (target === 'home' && body?.namedRemove !== undefined) await this.removalGate(acc)
       // otto/mamoru#508: the home's owners on Base once more, right before the send: a signer removed there since is not sent.
       // Accepted (narrowed, not closed): a removal on Base between this read and the broadcast, by the owner while their
       // own approval is being sent elsewhere (docs/backup-owner-in-flight.md).
@@ -2488,6 +2504,50 @@ export class Operator {
         this.store.save()
       }
       console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} guardian set${done.txHash ? ` tx ${done.txHash}` : ''}`)
+      return done
+    } finally {
+      release()
+    }
+  }
+
+  /**
+   * otto/mamoru#594: why the recovery file cannot be removed through Mamoru now, or null. Only from the home on Base, and
+   * only on an account whose one Safe is that home: a Safe on another network may hold the same file (created with it, or
+   * a V4 remote that took it) and would keep it, so it is refused, fail closed, until those are relayed too.
+   */
+  private guardianRemoveGate(acc: AccountState): { code: string; message: string } | null {
+    if (acc.oneAuth?.ownerMove) return { code: 'GUARDIAN_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
+    if (this.otherChainSafe(acc)) return { code: 'GUARDIAN_NOT_OFFERED_REMOTE', message: 'the recovery file cannot be removed yet from an account with a Safe on another network' }
+    return null
+  }
+
+  /** otto/mamoru#594: POST guardian/remove/prepare. The passkey removes the recovery file from the home Safe's module. */
+  async prepareGuardianRemove(ctx: AccountContext, body: { guardian?: unknown }): Promise<GuardianToSign> {
+    this.assertLive()
+    const { acc, live } = this.account(ctx, { readOnly: true })
+    if (ctx.remote) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'remove the recovery file from your account on Base')
+    const gate = this.guardianRemoveGate(acc)
+    if (gate) throw new HttpError(409, gate.code, gate.message)
+    return this.guardianRelay().prepareRemove({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
+  }
+
+  /** otto/mamoru#594: POST guardian/remove. Under the owner-set lock, the gate asked again before the send. */
+  async submitGuardianRemove(ctx: AccountContext, body: OwnerSignature): Promise<GuardianDone> {
+    this.assertLive()
+    const { acc, live } = this.account(ctx, { readOnly: true })
+    if (ctx.remote) throw new HttpError(409, 'GUARDIAN_NOT_OFFERED_REMOTE', 'remove the recovery file from your account on Base')
+    const release = this.ownerSetLock(ctx.accountKey)
+    if (!release) throw new HttpError(409, 'GUARDIAN_BUSY', 'your account is being updated, try again in a minute')
+    try {
+      const gate = this.guardianRemoveGate(acc)
+      if (gate) throw new HttpError(409, gate.code, gate.message)
+      const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn }, 'remove', body).catch((e) => this.backupRefusal(e))
+      // The record follows the chain: no guardian left there, none recorded here.
+      if (done.status.state === 'deployed' && !done.status.guardians.length && acc.guardian) {
+        delete acc.guardian
+        this.store.save()
+      }
+      console.log(`[guardian] ${ctx.accountKey.slice(0, 8)} ${live.safe} recovery file removed${done.txHash ? ` tx ${done.txHash}` : ''}`)
       return done
     } finally {
       release()

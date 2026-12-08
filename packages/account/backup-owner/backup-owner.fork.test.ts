@@ -23,7 +23,7 @@ import { PASSKEY_SCALARS, SoftwarePasskey } from '../../scenarios/webauthn/index
 import { browserOwnerSignature, verifyOwnerSignature } from '../live/index.ts'
 import { accountSetup, counterfactualAddress } from '../recovery/index.ts'
 import { createProxyCall, execTransactionData, signSafeTx, webAuthnSigner, type SafeTx } from '../safe/index.ts'
-import { backupOwnerChallenge, GUARD_STORAGE_SLOT, ownerReport, planBackupOwner, readSafe, runBackupPlan, verifyBackupProof, type BackupDeps, type SafeTarget } from './index.ts'
+import { backupOwnerChallenge, followerState, GUARD_STORAGE_SLOT, isRemoveOwnerOnly, ownerReport, planBackupOwner, planRemoveOwner, readSafe, runBackupPlan, verifyBackupProof, type BackupDeps, type SafeTarget } from './index.ts'
 
 const RUN = process.env.MAMORU_BACKUP_OWNER_FORK === '1'
 const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
@@ -158,6 +158,42 @@ describe.skipIf(!RUN)('backup owner on a Base fork (#493)', () => {
       const h2 = await wc.sendTransaction({ to: home, data: execTransactionData(byPasskey, browserOwnerSignature(browserAssertion(passkey, hash), hash)), account: relayer!, chain: base })
       expect((await pc.waitForTransactionReceipt({ hash: h2 })).status).toBe('success')
       expect(await pc.getBalance({ address: home })).toBe(14n)
+    },
+    LONG,
+  )
+
+  test(
+    'otto/mamoru#594: the passkey removes the backup on the home, the other Safe follows by the same removal; the passkey cannot remove itself',
+    async () => {
+      const [home, other] = targets as [SafeTarget, SafeTarget]
+      const r0 = await readSafe(pc as never, home.safe)
+      if (r0.kind !== 'safe') throw new Error('no home')
+      expect(r0.owners).toEqual([backupKey.address, SIGNER])
+      expect(planRemoveOwner(home, r0, SIGNER)).toMatchObject({ kind: 'blocked', reason: 'PASSKEY_SIGNER' })
+      const removeOn = async (t: SafeTarget) => {
+        const r = await readSafe(pc as never, t.safe)
+        const step = planRemoveOwner(t, r, backupKey.address)
+        if (step.kind !== 'remove') throw new Error(`expected a removal, got ${JSON.stringify(step)}`)
+        expect(isRemoveOwnerOnly(step.tx, t.safe, step.prev, backupKey.address)).toBe(true)
+        const sig = browserOwnerSignature(browserAssertion(passkey, step.safeTxHash), step.safeTxHash)
+        expect(await verifyOwnerSignature(sig, step.safeTxHash, passkey)).toBe(true)
+        const hash = await wc.sendTransaction({ to: t.safe, data: execTransactionData(step.tx, sig), account: relayer!, chain: base })
+        expect((await pc.waitForTransactionReceipt({ hash })).status).toBe('success')
+        return step.expectedOwners
+      }
+      expect(await removeOn(home)).toEqual([SIGNER])
+      const h1 = await readSafe(pc as never, home.safe)
+      if (h1.kind !== 'safe') throw new Error('no home')
+      expect(h1.owners).toEqual([SIGNER])
+      // The other Safe is one removal behind the home: exactly that one.
+      expect(followerState(await readSafe(pc as never, other.safe), h1.owners)).toEqual({ state: 'behind-remove', remove: backupKey.address })
+      expect(await removeOn(other)).toEqual([SIGNER])
+      expect(followerState(await readSafe(pc as never, other.safe), h1.owners)).toEqual({ state: 'in-sync' })
+      // The removed key no longer signs.
+      await pc.request({ method: 'anvil_setBalance', params: [home.safe, '0x10'] } as never)
+      const n = (h1 as { nonce: bigint }).nonce
+      const out: SafeTx = { to: relayer!, value: 1n, data: '0x', operation: 0, nonce: n }
+      await expect(pc.call({ account: relayer!, to: home.safe, data: execTransactionData(out, await signSafeTx(backupKey, home.safe, 8453, out)) })).rejects.toThrow()
     },
     LONG,
   )

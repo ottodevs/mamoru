@@ -454,6 +454,31 @@ export function isCancelRecoveryOnly(tx: SafeTx, registry: Registry = baseRegist
   return isAddressEqual(tx.to, want.to) && tx.value === 0n && tx.operation === OPERATION_CALL && tx.refund === undefined && tx.data.toLowerCase() === want.data.toLowerCase()
 }
 
+// ---- otto/mamoru#594: the owner removes the recovery file ----------------------------------------------------------------
+
+/**
+ * The owner Safe transaction that revokes `guardian` on the module (msg.sender is the Safe), keeping the guardian
+ * threshold at the guardians left (0 when none is: the module then holds no way to recover). `prev` is the guardian before
+ * it in the module's list (SENTINEL for the first). The module stays enabled: only the guardian goes.
+ */
+export function revokeGuardianTx(prev: Address, guardian: Address, remaining: bigint, nonce: bigint, registry: Registry = baseRegistry): SafeTx {
+  const threshold = remaining > 0n ? 1n : 0n
+  return { to: recoveryModule(registry), value: 0n, data: encodeFunctionData({ abi: socialRecoveryModuleAbi, functionName: 'revokeGuardianWithThreshold', args: [getAddress(prev), getAddress(guardian), threshold] }), operation: OPERATION_CALL, nonce }
+}
+
+/** The relay's allowlist for the removal: exactly `revokeGuardianTx`, a plain call with no value and no refund. */
+export function isRevokeGuardianOnly(tx: SafeTx, prev: Address, guardian: Address, remaining: bigint, registry: Registry = baseRegistry): boolean {
+  const want = revokeGuardianTx(prev, guardian, remaining, tx.nonce, registry)
+  return isAddressEqual(tx.to, want.to) && tx.value === 0n && tx.operation === OPERATION_CALL && tx.refund === undefined && tx.data.toLowerCase() === want.data.toLowerCase()
+}
+
+/** The guardian before `guardian` in the module's list (`getGuardians` order): SENTINEL for the first; null when it is not one. */
+export function prevGuardianOf(guardians: readonly Address[], guardian: Address): Address | null {
+  const i = guardians.findIndex((g) => isAddressEqual(g, guardian))
+  if (i < 0) return null
+  return i === 0 ? SENTINEL : getAddress(guardians[i - 1]!)
+}
+
 // ---- the read as plain JSON ----------------------------------------------------------------------------------------------
 
 /** What the app and the operator answer about one Safe's guardian: read from chain, never from a record. */

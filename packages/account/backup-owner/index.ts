@@ -343,14 +343,108 @@ export function ownerAddsFor(target: readonly Address[], current: readonly Addre
  * owner change at a time: a Safe further behind, or holding owners the home does not, is `diverged` and nothing is
  * relayed to it (fail closed).
  */
-export type FollowerState = { state: 'in-sync' } | { state: 'behind'; add: Address } | { state: 'diverged' } | { state: 'not-deployed' } | { state: 'unread'; error: string }
+export type FollowerState =
+  | { state: 'in-sync' }
+  | { state: 'behind'; add: Address }
+  /** otto/mamoru#594: exactly one owner more than the home, and the rest in the home's order: one removal brings it in line. */
+  | { state: 'behind-remove'; remove: Address }
+  | { state: 'diverged' }
+  | { state: 'not-deployed' }
+  | { state: 'unread'; error: string }
 
 export function followerState(read: SafeRead, home: readonly Address[]): FollowerState {
   if (read.kind === 'none') return { state: 'not-deployed' }
   if (read.kind === 'unread') return { state: 'unread', error: read.error }
   if (same(read.owners, home)) return { state: 'in-sync' }
   const adds = ownerAddsFor(home, read.owners)
-  return adds?.length === 1 ? { state: 'behind', add: adds[0]! } : { state: 'diverged' }
+  if (adds?.length === 1) return { state: 'behind', add: adds[0]! }
+  const removes = ownerRemovalFor(home, read.owners)
+  return removes ? { state: 'behind-remove', remove: removes } : { state: 'diverged' }
+}
+
+// ---- otto/mamoru#594: removing an owner --------------------------------------------------------------------------------
+
+/**
+ * The owner whose removal turns `current` into `target` (same order), or null when one removal does not. Safe's
+ * `removeOwner` unlinks the owner and keeps the others' order, so `current` minus that owner must equal `target`.
+ */
+export function ownerRemovalFor(target: readonly Address[], current: readonly Address[]): Address | null {
+  if (current.length !== target.length + 1) return null
+  for (let i = 0; i < current.length; i++) {
+    if (same([...current.slice(0, i), ...current.slice(i + 1)], target)) return getAddress(current[i]!) as Address
+  }
+  return null
+}
+
+/** The owner before `owner` in Safe's linked list (`removeOwner`'s `prevOwner`): SENTINEL for the first. Null: not an owner. */
+export function prevOwnerOf(owners: readonly Address[], owner: Address): Address | null {
+  const i = owners.findIndex((o) => isAddressEqual(o, owner))
+  if (i < 0) return null
+  return i === 0 ? SENTINEL : (getAddress(owners[i - 1]!) as Address)
+}
+
+/** The owner set a removal gives: the same owners in the same order, without it. */
+export function ownersAfterRemove(owners: readonly Address[], owner: Address): Address[] {
+  return owners.filter((o) => !isAddressEqual(o, owner)).map((o) => getAddress(o) as Address)
+}
+
+/** The Safe transaction that removes `owner` (after `prev` in the list) and keeps the threshold at 1. A plain call from the Safe to itself. */
+export function removeOwnerTx(safe: Address, prev: Address, owner: Address, nonce: bigint): SafeTx {
+  return { to: safe, value: 0n, data: encodeFunctionData({ abi: safeAbi, functionName: 'removeOwner', args: [getAddress(prev), getAddress(owner), 1n] }), operation: 0, nonce }
+}
+
+/**
+ * otto/mamoru#594: true only for the Safe transaction `removeOwner(prev, owner, 1)` from `safe` to itself: a plain call,
+ * no value, no refund, exactly that calldata. The relay's allowlist for a removal, as `isAddOwnerOnly` is for an add.
+ */
+export function isRemoveOwnerOnly(tx: SafeTx, safe: Address, prev: Address, owner: Address): boolean {
+  if (!isAddressEqual(tx.to, safe) || tx.value !== 0n || tx.operation !== 0 || tx.refund !== undefined) return false
+  const want = encodeFunctionData({ abi: safeAbi, functionName: 'removeOwner', args: [getAddress(prev), getAddress(owner), 1n] })
+  return tx.data.toLowerCase() === want.toLowerCase()
+}
+
+/** One owner change: an add (Safe puts the owner first) or a removal (after `prev` in the list). */
+export type OwnerChange = { op: 'add'; owner: Address } | { op: 'remove'; owner: Address; prev: Address }
+
+/** The relay's allowlist for either change. */
+export function isOwnerChangeOnly(tx: SafeTx, safe: Address, change: OwnerChange): boolean {
+  return change.op === 'add' ? isAddOwnerOnly(tx, safe, change.owner) : isRemoveOwnerOnly(tx, safe, change.prev, change.owner)
+}
+
+/** The owner set a change gives on a Safe holding `owners`. */
+export function ownersAfterChange(owners: readonly Address[], change: Pick<OwnerChange, 'op' | 'owner'>): Address[] {
+  return change.op === 'add' ? ownersAfterAdd(owners, change.owner) : ownersAfterRemove(owners, change.owner)
+}
+
+/** The change has run on a Safe holding `owners`: the owner is there after an add, gone after a removal. */
+export function changeLanded(owners: readonly Address[], change: Pick<OwnerChange, 'op' | 'owner'>): boolean {
+  const has = owners.some((o) => isAddressEqual(o, change.owner))
+  return change.op === 'add' ? has : !has
+}
+
+export type RemoveStep =
+  | { kind: 'remove'; target: SafeTarget; tx: SafeTx; safeTxHash: Hex; prev: Address; expectedOwners: Address[] }
+  | { kind: 'absent'; target: SafeTarget }
+  | { kind: 'blocked'; target: SafeTarget; reason: 'NOT_READ' | 'NOT_DEPLOYED' | 'GUARD_SET' | 'THRESHOLD_NOT_ONE' | 'NO_PASSKEY_OWNER' | 'PASSKEY_SIGNER' | 'LAST_OWNER' }
+
+/**
+ * otto/mamoru#594: the removal of `owner` on one Safe, from a fresh read. Never the passkey signer (the passkey that signs
+ * cannot remove itself), never the last owner, only at threshold 1 and with the passkey still an owner after it. Whether
+ * the account keeps two methods is the caller's question (it knows the guardian and the other Safes); this is the Safe.
+ */
+export function planRemoveOwner(target: SafeTarget, read: SafeRead, owner: Address, registry: Registry = baseRegistry): RemoveStep {
+  const signer = address('SafeWebAuthnSharedSigner', registry)
+  if (isAddressEqual(owner, signer)) return { kind: 'blocked', target, reason: 'PASSKEY_SIGNER' }
+  if (read.kind === 'unread') return { kind: 'blocked', target, reason: 'NOT_READ' }
+  if (read.kind === 'none') return { kind: 'blocked', target, reason: 'NOT_DEPLOYED' }
+  const prev = prevOwnerOf(read.owners, owner)
+  if (!prev) return { kind: 'absent', target }
+  if (!isAddressEqual(read.guard, zeroAddress)) return { kind: 'blocked', target, reason: 'GUARD_SET' }
+  if (read.threshold !== 1n) return { kind: 'blocked', target, reason: 'THRESHOLD_NOT_ONE' }
+  if (!read.owners.some((o) => isAddressEqual(o, signer))) return { kind: 'blocked', target, reason: 'NO_PASSKEY_OWNER' }
+  if (read.owners.length < 2) return { kind: 'blocked', target, reason: 'LAST_OWNER' }
+  const tx = removeOwnerTx(target.safe, prev, owner, read.nonce)
+  return { kind: 'remove', target, tx, safeTxHash: safeTxHashOf(target.safe, target.chainId, tx), prev, expectedOwners: ownersAfterRemove(read.owners, owner) }
 }
 
 /**

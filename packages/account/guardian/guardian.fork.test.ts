@@ -26,6 +26,7 @@ import { assertLabChainId, assertNoKeyInArgv, sanitizedEnv } from '../../scenari
 import { PASSKEY_SCALARS, SoftwarePasskey, signSafeTxWithPasskey } from '../../scenarios/webauthn/index.ts'
 import { encodeWebAuthnSignature, safeContractSignature, type LiveAccount } from '../live/index.ts'
 import { accountSetup, counterfactualAddress } from '../recovery/index.ts'
+import { addOwnerTx } from '../backup-owner/index.ts'
 import { handleOpsData, userOpHash } from '../sessions/index.ts'
 import { createProxyCall, execTransactionData, SAFE_MODULE_SETUP, SAFE_MODULE_SETUP_CODEHASH, signSafeTx, webAuthnSigner, type SafeTx } from '../safe/index.ts'
 import { ownerUserOp, ownerUserOpSignature, safeOpHash, userOpLogs } from '../userop/index.ts'
@@ -42,7 +43,9 @@ import {
   RECOVERY_MODULE,
   RECOVERY_MODULE_CODEHASH,
   planGuardian,
+  prevGuardianOf,
   readGuardian,
+  revokeGuardianTx,
   recoveryHash,
   recoveryRequestCall,
   RECOVERY_PERIOD_SECONDS,
@@ -138,6 +141,35 @@ for (const chain of CHAINS) {
       // Safe's SafeModuleSetup, which enables the module inside a new account's setup.
       expect(keccak256((await pc.getCode({ address: SAFE_MODULE_SETUP }))!)).toBe(SAFE_MODULE_SETUP_CODEHASH)
     })
+
+    test(
+      'otto/mamoru#594: the passkey removes the recovery file (revokeGuardianWithThreshold) once a second signer is on; the file can no longer start a recovery',
+      async () => {
+        const setup = accountSetup([SIGNER], 0x594an, webAuthnSigner(passkey.x, passkey.y, reg), reg, [], file.address)
+        const call = createProxyCall(setup, reg)
+        const created = parseEventLogs({ abi: safeProxyFactoryAbi, logs: (await send(call.to, call.data)).logs, eventName: 'ProxyCreation' })
+        const safe = getAddress(created[0]!.args.proxy) as Address
+        // A second signer first (the account rule: without it, the file is the only way back).
+        const wallet = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
+        const add = addOwnerTx(safe, wallet.address, await nonceOf(safe))
+        await exec(safe, add, signSafeTxWithPasskey(passkey, safe, chainId, add))
+        const before = safeOf(await read(safe))
+        expect(before).toMatchObject({ owners: [wallet.address, SIGNER], guardians: [file.address], guardianThreshold: 1n })
+        const prev = prevGuardianOf(before.guardians, file.address)!
+        const revoke = revokeGuardianTx(prev, file.address, 0n, before.nonce, reg)
+        await exec(safe, revoke, signSafeTxWithPasskey(passkey, safe, chainId, revoke))
+        const after = safeOf(await read(safe))
+        expect(after).toMatchObject({ owners: [wallet.address, SIGNER], guardians: [], guardianThreshold: 0n, request: null })
+        // Two signers still: the rule holds without the file.
+        expect(guardianMethods(after)).toEqual({ signing: 2, recovery: 0, ok: true })
+        // The file's signed request no longer counts.
+        const owner = deriveRecoveryOwner(FILE_KEY, safe)
+        const p = { chainId, safe, newOwners: [owner.address], nonce: after.recoveryNonce, registry: reg }
+        const c = recoveryRequestCall({ ...p, guardian: file.address, signature: await signRecoveryRequest(file, p), guardians: [file.address] })
+        await expect(pc.call({ account: relayer, to: c.to, data: c.data })).rejects.toThrow()
+      },
+      LONG,
+    )
 
     test(
       'new account: the deploy userOp enables the module and adds the file as guardian',
