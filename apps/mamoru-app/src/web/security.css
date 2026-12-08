@@ -58,3 +58,71 @@
 .sec-end { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: 14px; }
 .sec-end .sec-foot { margin: 0; }
 .sec-pending { grid-column: 2; margin-top: 6px; }
+
+/* otto/mamoru responsive sprint (Ot, 8 Dec): the notice, the panel and Settings > Security at every width. Layout and
+   look only; same tokens. Kept as its own block so the panel's behaviour above stays untouched. */
+
+/* -- The notice on Home: kicker, sentence, REVIEW on one line; on a phone, stacked with a full-width REVIEW. */
+.wc-note:has(> .sec-note) { align-items: center; }
+.wc-note:has(> .sec-note[data-notice='urgent']) { border-color: color-mix(in srgb, var(--color-alert) 40%, #c9c1af); background: color-mix(in srgb, var(--color-alert) 4%, var(--color-rice)); }
+.sec-note { flex-wrap: nowrap; gap: 12px 20px; }
+.sec-note-text { flex: 1 1 auto; min-width: 0; line-height: 1.45; text-wrap: pretty; }
+.chipbtn.sec-review { flex: none; display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 18px; border: 1.5px solid var(--color-ink); background: transparent; color: var(--color-ink); font-size: 11.5px; line-height: 1; letter-spacing: .16em; white-space: nowrap; transition: background-color .15s, color .15s; }
+.sec-note[data-notice='urgent'] .chipbtn.sec-review { background: var(--color-ink); color: var(--color-paper); }
+@media (hover: hover) and (pointer: fine) {
+  .chipbtn.sec-review:hover { background: var(--color-ink); color: var(--color-paper); }
+  .sec-note[data-notice='urgent'] .chipbtn.sec-review:hover { background: var(--color-alert-ink); border-color: var(--color-alert-ink); }
+}
+.chipbtn.sec-review:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
+@media (max-width: 759px) {
+  .wc-note:has(> .sec-note) { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 10px; padding: 14px 16px 16px; }
+  .sec-note { width: 100%; flex-direction: column; align-items: stretch; gap: 14px; }
+  .sec-note-text { font-size: .875rem; }
+  .chipbtn.sec-review { width: 100%; min-height: 44px; }
+}
+
+/* -- Settings > Security: the gauge, then REVIEW as a real button across the card. */
+.set-sec .chipbtn.sec-open { width: 100%; margin-top: 12px; }
+.set-sec .sec-gauge.compact .sec-why { font-size: 12px; line-height: 1.5; }
+
+/* -- The panel: four steps on a rail. Done is an ink disc with a drawn tick, missing an open dashed ring, a recovery
+   waiting an alert disc; the rail joins them so the order reads as a path, not a form. */
+.sec-panel .sec-bar { gap: 5px; }
+.sec-panel .sec-seg { height: 8px; }
+.sec-panel .sec-list { margin-top: 20px; padding-top: 4px; }
+.sec-panel .sec-item { position: relative; grid-template-columns: 28px minmax(0, 1fr); column-gap: 16px; row-gap: 4px; padding: 16px 0 18px; border-bottom: 0; }
+.sec-panel .sec-item:not(:last-child)::before { content: ''; position: absolute; left: 13.25px; top: 50px; bottom: -14px; width: 1.5px; background: var(--color-wash); }
+.sec-panel .sec-item[data-done='true']:not(:last-child)::before { background: var(--color-ink); opacity: .55; }
+.sec-panel .sec-mark { position: relative; z-index: 1; width: 28px; height: 28px; margin-top: 0; border: 1.5px solid var(--color-ink); border-radius: 50%; background: var(--color-ink); color: var(--color-paper); }
+.sec-panel .sec-mark svg { display: block; }
+.sec-panel .sec-item[data-done='false'] .sec-mark { border: 1.5px dashed var(--color-stone); background: var(--color-paper); color: transparent; }
+.sec-panel .sec-item[data-alert] .sec-mark { border: 1.5px solid var(--color-alert); background: var(--color-alert); color: var(--color-paper); }
+.sec-panel .sec-title { align-items: center; min-height: 28px; font-size: 1.05rem; line-height: 1.25; }
+.sec-panel .sec-state:empty { display: none; }
+.sec-panel .sec-item[data-done='false']:not([data-alert]) .sec-state { padding: 3px 7px; border: 1px solid #c9c1af; line-height: 1; }
+.sec-panel .sec-sub { max-width: 60ch; }
+.sec-panel .sec-flow, .sec-panel .sec-acts { margin-top: 12px; }
+/* Actions in the panel: real buttons, text centred, a finger's height. */
+.sec-panel :is(.chipbtn, .act) { display: inline-flex; align-items: center; justify-content: center; min-height: 40px; padding: 0 16px; font-size: 11.5px; line-height: 1.2; letter-spacing: .12em; text-align: center; }
+.sec-panel .chipbtn { border: 1.5px solid var(--color-ink); }
+.sec-panel .chipbtn:disabled { border-color: #c9c1af; }
+.sec-panel .chipbtn.sec-quiet { border-color: #c9c1af; }
+.sec-panel .sec-tick { gap: 10px; min-height: 40px; }
+.sec-panel .sec-tick input { width: 20px; height: 20px; margin: 0; flex: none; }
+.sec-panel .sec-end { margin-top: 8px; padding-top: 14px; border-top: 1px solid var(--color-wash); }
+.sec-panel .sec-safe-field input { min-height: 40px; }
+
+@media (max-width: 759px) {
+  /* A bottom sheet on a phone, like the activity drawer: the whole width, the thumb's end of the screen. */
+  .xfer:has(.sec-panel) { width: 100%; max-width: none; margin: auto 0 0; max-height: 92dvh; border: 0; border-top: 1px solid var(--color-wash); }
+  .xfer:has(.sec-panel)[open] { animation: sheet-up 280ms cubic-bezier(.2, .8, .2, 1); }
+  .xfer:has(.sec-panel) > div { padding-bottom: calc(1.4rem + env(safe-area-inset-bottom, 0px)); }
+  .sec-panel .sec-name { font-size: 1.2rem; }
+  .sec-panel .sec-item { column-gap: 12px; }
+  .sec-panel .sec-flow .flex > :is(.chipbtn, .act), .sec-panel .sec-flow > div > .act { flex: 1 1 auto; }
+  .sec-panel .sec-flow > div:has(> .act:only-child) > .act { width: 100%; }
+  .sec-panel .sec-end { flex-direction: column-reverse; align-items: stretch; }
+  .sec-panel .sec-end .chipbtn { width: 100%; min-height: 44px; }
+  .sec-panel .sec-backup { align-items: flex-start; }
+  .sec-panel .sec-safe-field input { font-size: 16px; }
+}

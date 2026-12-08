@@ -19,7 +19,8 @@
 .lock-card { max-width: 36rem; margin: 12vh auto 0; }
 
 @media (max-width: 640px) {
-  .tr-card.set-card { right: -4px; width: min(340px, calc(100vw - 2rem)); }
+  /* The page's own gutters (1.25rem each side): the card never runs past the content's right edge. */
+  .tr-card.set-card { right: 0; width: min(340px, calc(100vw - 2.5rem)); padding: 18px 18px 14px; }
   .set-card::before { right: 22px; }
   .lock-card { margin-top: 6vh; }
 }

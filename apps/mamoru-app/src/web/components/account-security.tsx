@@ -193,7 +193,7 @@ export function SecurityNotice({ sec, onOpen }: { sec: AccountSecurity | undefin
       <span className={`wc-note-k${urgent ? ' sec-k-urgent' : ''}`}>{urgent ? securityCopy.noteUrgentKicker : securityCopy.noteSoftKicker}</span>
       <span className="sec-note" data-notice={kind}>
         <span className="sec-note-text">{sec.recoveryWaiting ? securityCopy.noteWaiting : urgent ? securityCopy.noteUrgent : securityCopy.noteSoft}</span>
-        <button type="button" className="chipbtn" onClick={onOpen} data-testid="security-review">
+        <button type="button" className="chipbtn sec-review" onClick={onOpen} data-testid="security-review">
           {securityCopy.review}
         </button>
       </span>
@@ -229,11 +229,23 @@ const whenOf = (unixSeconds: string) => {
 /** An operator refusal starts lowercase ("that address is not a Safe…"): shown as a sentence. */
 const sentence = (t: string) => (t ? t.charAt(0).toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? '' : '.') : t)
 
+// Drawn marks, one stroke weight, so the step's state reads the same in every font (the ✓ glyph did not).
+const CheckMark = () => (
+  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M3.5 8.5 6.5 11.5 12.5 4.5" />
+  </svg>
+)
+const AlertMark = () => (
+  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+    <path d="M8 3.5v5.5M8 12.25v.25" />
+  </svg>
+)
+
 function Item({ id, title, done, sub, alert = false, children }: { id: string; title: string; done: boolean; sub: string; alert?: boolean; children?: ReactNode }) {
   return (
     <li className="sec-item" data-done={done} data-alert={alert || undefined} data-testid={`security-item-${id}`}>
       <span className="sec-mark" aria-hidden="true">
-        {alert ? '!' : '✓'}
+        {alert ? <AlertMark /> : done ? <CheckMark /> : null}
       </span>
       <p className="sec-title">
         <span>{title}</span>
@@ -500,7 +512,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
   }
 
   return (
-    <div data-testid="security-panel" data-level={sec.level}>
+    <div className="sec-panel" data-testid="security-panel" data-level={sec.level}>
       <SecurityGauge sec={sec} />
       {act && !credential ? (
         <p className="sec-off mt-3" data-testid="security-no-credential">
@@ -712,7 +724,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
       <div className="sec-end">
         <p className="sec-foot">{securityCopy.foot}</p>
         {onClose ? (
-          <button type="button" className="chipbtn" onClick={onClose} data-testid="security-not-now">
+          <button type="button" className="chipbtn sec-quiet" onClick={onClose} data-testid="security-not-now">
             {securityCopy.notNow}
           </button>
         ) : null}
@@ -763,7 +775,7 @@ export function SecuritySetting({ accountKey, address, passkeyBackup, onOpen }: 
   return (
     <>
       {sec?.known ? <SecurityGauge sec={sec} compact /> : null}
-      <button type="button" className="chipbtn sec-open" onClick={onOpen} data-testid="settings-security">
+      <button type="button" className="chipbtn sec-review sec-open" onClick={onOpen} data-testid="settings-security">
         {securityCopy.review}
       </button>
     </>
