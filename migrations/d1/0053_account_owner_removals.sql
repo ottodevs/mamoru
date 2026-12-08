@@ -6,7 +6,7 @@
 -- brought to the same set by the same removal (backup_follow_holds, as for an add); the Worker relays a removal there only
 -- for the owner of a 'done' row. One row per account: a new removal replaces it once the last one is settled.
 -- Apply before the Worker that writes it:
--- bunx wrangler d1 execute mamoru --remote --file migrations/d1/XXXX_account_owner_removals.sql
+-- bunx wrangler d1 execute mamoru --remote --file migrations/d1/0053_account_owner_removals.sql
 CREATE TABLE IF NOT EXISTS account_owner_removals (
   account_key TEXT PRIMARY KEY,        -- the Base account
   owner TEXT NOT NULL,                 -- the owner removed, checksummed
