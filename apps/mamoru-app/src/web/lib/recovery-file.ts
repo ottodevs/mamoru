@@ -57,15 +57,16 @@ export const MIN_PASSWORD_BITS = 55
 
 export type PasswordStrength = { bits: number; level: 0 | 1 | 2 | 3; label: 'Too short' | 'Weak' | 'Fair' | 'Strong'; ok: boolean }
 
-const SEQUENCES = ['abcdefghijklmnopqrstuvwxyz', '0123456789', 'qwertyuiopasdfghjklzxcvbnm', 'zyxwvutsrqponmlkjihgfedcba', '9876543210', 'mnbvcxzlkjhgfdsapoiuytrewq']
+// The shifted number row ('!@#$%^&*()') counts as a run like the digits under it.
+const SEQUENCES = ['abcdefghijklmnopqrstuvwxyz', '0123456789', 'qwertyuiopasdfghjklzxcvbnm', 'zyxwvutsrqponmlkjihgfedcba', '9876543210', 'mnbvcxzlkjhgfdsapoiuytrewq', '!@#$%^&*()', ')(*&^%$#@!']
 const COMMON = ['password', 'mamoru', 'qwerty', 'letmein', 'welcome', 'iloveyou', 'admin', 'monkey', 'dragon', 'sunshine', 'princess', 'football', 'baseball', 'shadow', 'master', 'bitcoin', 'ethereum', 'wallet', 'secret', 'recovery']
 const LEET: Record<string, string> = { '@': 'a', '4': 'a', '0': 'o', '1': 'i', '!': 'i', '3': 'e', '$': 's', '5': 's', '7': 't', '+': 't' }
 
 /**
  * A conservative estimate of a password's strength, for a file that is kept in mail or a cloud drive and can be attacked
  * offline. The password is read one code point at a time, each folded to lowercase with look-alike digits and symbols as
- * letters; a common word there (any spelling: P@ssw0rd, PASSWORD) becomes one token, and a run like "abcd" or "4321" one
- * token. A stretch of 3 or more tokens seen earlier anywhere costs 4 bits (LZ77), so a pattern repeated anywhere earns
+ * letters; a common word there (any spelling: P@ssw0rd, PASSWORD) becomes one token, and a run like "abcd", "4321", "!@#$" or
+ * "112233" one token (a run stops where a common word starts). A stretch of 3 or more tokens seen earlier anywhere costs 4 bits (LZ77), so a pattern repeated anywhere earns
  * credit once. Any other token is worth the bits of the character classes the password
  * uses for a symbol, the letters' pool for a letter in a short run, 3.3 for a digit, and 2.5 for a separator or a letter
  * inside a word-like run (4+ letters). Not a guarantee: it refuses the
@@ -74,7 +75,8 @@ const LEET: Record<string, string> = { '@': 'a', '4': 'a', '0': 'o', '1': 'i', '
 export function passwordStrength(password: string): PasswordStrength {
   const chars = [...password.normalize('NFKC')]
   if (chars.length < MIN_PASSWORD_LENGTH) return { bits: 0, level: 0, label: 'Too short', ok: false }
-  const raw = chars.map((c) => c.toLowerCase().charAt(0))
+  // One code point per character (an emoji is one character, never its first UTF-16 half).
+  const raw = chars.map((c) => [...c.toLowerCase()][0] ?? c)
   const fold = chars.map((c, i) => LEET[c] ?? raw[i]!)
   let pool = 0
   if (chars.some((c) => /[a-z]/.test(c))) pool += 26
@@ -100,9 +102,16 @@ export function passwordStrength(password: string): PasswordStrength {
       i += w.length
       continue
     }
+    // A run: each step goes on along a sequence or repeats the character before it ("112233" is "123" typed twice), and
+    // it stops where a common word starts, so the word is still read as a word ("opassword" is "op" + password).
+    const wordAt = (k: number) => COMMON.some((x) => fold.slice(k, k + x.length).join('') === x)
     let j = i + 1
-    while (j < raw.length && SEQUENCES.some((q) => q.includes(raw[j - 1]! + raw[j]!))) j++
-    if (j - i >= 3) {
+    let steps = 0
+    while (j < raw.length && !wordAt(j) && (raw[j] === raw[j - 1] || SEQUENCES.some((q) => q.includes(raw[j - 1]! + raw[j]!)))) {
+      if (raw[j] !== raw[j - 1]) steps++
+      j++
+    }
+    if (j - i >= 3 && steps >= 2) {
       tokens.push({ key: `~${raw[i]}${j - i}`, bits: 2.5 })
       i = j
       continue

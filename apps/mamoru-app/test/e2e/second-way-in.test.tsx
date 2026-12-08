@@ -97,8 +97,10 @@ describe('second way in, browser side against the Worker (#495)', () => {
 
 describe('recovery file password strength (#498 audit P2)', () => {
   test('obvious passwords are refused even at 12 characters; long or mixed ones pass', async () => {
-    for (const p of ['aaaaaaaaaaaa', 'abcdefghijkl', '123456789012', 'password1234', 'Password1234!', 'sunshinesunshine', 'blue-river-candle-42', 'P@ssw0rdP@ssw0rd!', 'Aa1!Aa1!Aa1!?', 'Sunsh1neSunsh1ne99', 'Aa1!#Aa1!X7Aa1!X7', 'P@ssw0rdP4sswOrd!p455W0rDp4$$w0rD@P@55wOrD', 'İaİbİcİdİeİfİgİhP@ssw0rdX', '123456789012', 'zyxwvutsrqpo']) expect(passwordStrength(p).ok).toBe(false)
-    for (const p of [PASSWORD, 'tR7#qL9!mZ2@', 'correct horse battery staple']) expect(passwordStrength(p).ok).toBe(true)
+    for (const p of ['aaaaaaaaaaaa', 'abcdefghijkl', '123456789012', 'password1234', 'Password1234!', 'sunshinesunshine', 'blue-river-candle-42', 'P@ssw0rdP@ssw0rd!', 'Aa1!Aa1!Aa1!?', 'Sunsh1neSunsh1ne99', 'Aa1!#Aa1!X7Aa1!X7', 'P@ssw0rdP4sswOrd!p455W0rDp4$$w0rD@P@55wOrD', 'İaİbİcİdİeİfİgİhP@ssw0rdX', '123456789012', 'zyxwvutsrqpo', '11223344556677889900', 'opassword-jkletmein-yuiloveyou', 'password!@#$%^&*(']) expect(passwordStrength(p).ok).toBe(false)
+    for (const p of [PASSWORD, 'tR7#qL9!mZ2@', 'correct horse battery staple', '😀🚀🐘📚🔥💎🕹🔑🙈🐙💡🚲']) expect(passwordStrength(p).ok).toBe(true)
+    // Each emoji is one character: more of them, more strength (never collapsed to one token).
+    expect(passwordStrength('😀🚀🐘📚🔥💎🕹🔑🙈🐙💡🚲🌵').bits).toBeGreaterThan(passwordStrength('😀🚀🐘📚🔥💎🕹🔑🙈🐙💡🚲').bits)
     await expect(createRecoveryFile('Password1234!', { n: 2 ** 10 })).rejects.toMatchObject({ code: 'weak-password' })
   })
 })
