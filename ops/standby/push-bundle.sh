@@ -15,7 +15,8 @@ umask 077
 conf="$HOME/.config/mamoru-standby"
 st="$HOME/.local/state/mamoru-standby"
 # The standby address is local config, not in this public repo (#579): one line `mamoru-standby@<address>`.
-host="${MAMORU_STANDBY_HOST:-$(cat "$HOME/.config/mamoru-standby/host" 2>/dev/null || true)}"
+host="${MAMORU_STANDBY_HOST:-$({ tr -d ' \t\r\n' < "$HOME/.config/mamoru-standby/host"; } 2>/dev/null || true)}"
+[[ "$host" =~ ^[a-z_][a-z0-9_-]*@[A-Za-z0-9.:-]+$ ]] || host=""
 [ -n "$host" ] || { echo "no standby host: set MAMORU_STANDBY_HOST or write ~/.config/mamoru-standby/host" >&2; exit 2; }
 key="${MAMORU_STANDBY_KEY:-$HOME/.ssh/mamoru-standby}"
 units=(mamoru-operator mamoru-operator-monad)

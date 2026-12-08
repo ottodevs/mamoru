@@ -19,13 +19,16 @@ export PATH="$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/curren
 
 st="$HOME/.local/state/mamoru-standby"
 # The standby address is local config, not in this public repo (#579): one line `mamoru-standby@<address>`.
-host="${MAMORU_STANDBY_HOST:-$(cat "$HOME/.config/mamoru-standby/host" 2>/dev/null || true)}"
-[ -n "$host" ] || { echo "no standby host: set MAMORU_STANDBY_HOST or write ~/.config/mamoru-standby/host" >&2; exit 2; }
+host="${MAMORU_STANDBY_HOST:-$({ tr -d ' \t\r\n' < "$HOME/.config/mamoru-standby/host"; } 2>/dev/null || true)}"
+[[ "$host" =~ ^[a-z_][a-z0-9_-]*@[A-Za-z0-9.:-]+$ ]] || host=""
+# No valid host = the VPS counts as unreachable (pre refuses, watch starts nothing); standdown refuses up front.
+[ -n "$host" ] && export MAMORU_STANDBY_HOST="$host"
 key="${MAMORU_STANDBY_KEY:-$HOME/.ssh/mamoru-standby}"
 units=(mamoru-operator mamoru-operator-monad)
 mkdir -p "$st"
 
 vps_status() {
+  [ -n "$host" ] || { echo "unreachable"; return 0; }
   timeout 20 ssh -i "$key" -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
     -o IdentitiesOnly=yes "$host" status 2>/dev/null || echo "unreachable"
 }
@@ -82,6 +85,7 @@ case "${1:-}" in
     esac
     ;;
   standdown)
+    [ -n "$host" ] || { echo "refusing to stand down: no valid standby host, the last bundle could not be sent" >&2; exit 2; }
     s="$(vps_status)"
     [ "$s" = "fence none" ] || { echo "the VPS says '$s'; standdown is for a VPS that is not running yet" >&2; exit 1; }
     exec 9>"$st/push.lock"; flock -w 300 9 || { echo "a push holds the lock" >&2; exit 1; }
@@ -97,6 +101,7 @@ case "${1:-}" in
     echo "stood down: $(tr '\n' ' ' <"$st/fenced")— last bundle sent. On ghost3: ssh root@${host#*@} mamoru-failover activate < ~/.config/mamoru-standby/identity"
     ;;
   resume)
+    [ -n "$host" ] || { echo "refusing to resume: no valid standby host" >&2; exit 2; }
     s="$(vps_status)"
     [ "$s" = "fence none" ] || { echo "the VPS says '$s'; hand back and clear there first" >&2; exit 1; }
     [ -f "$st/fenced" ] || { echo "no local fence" >&2; exit 1; }
