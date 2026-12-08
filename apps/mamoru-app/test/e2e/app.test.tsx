@@ -851,7 +851,23 @@ describe('funds by token and what Mamoru is doing', () => {
     // Idle money beyond the fees keeps its own line, with the fees named after it.
     const both = engineLine({ ...midEntry, positions: [placedPos], usdc: '7400000', idle: [], engine: { placing: false, nextReviewAt: at, savingsWait: sw } })!
     expect(both).toStartWith('5.00 USDC waiting to be placed. 2.40 USDC of collected fees waits to reach 5.00 USDC, then goes to savings.')
-    // No savings wait from the engine: as before.
+    // Round 2 review: the last review's fees never count more than the USDC held now (a withdrawal spent them).
+    expect(engineStatus({ ...midEntry, positions: [placedPos], usdc: '0', idle: [], engine: { placing: false, nextReviewAt: at, savingsWait: sw } })!.line).toStartWith('All your money is working.')
+    // A follow-up step puts to work only what is not fees.
+    expect(engineLine({ ...midEntry, positions: [placedPos], usdc: '2400000', idle: [], engine: { placing: true, nextReviewAt: at, savingsWait: sw } })).toBe('Placing your money. The next step starts in a few seconds.')
+    // A range move rejoins only what is not fees.
+    const home = { chainId: 8453, idle: [{ token: 'USDC', amount: '7400000', decimals: 6, valueUsdc: '7400000' }] }
+    const withMap = { ...midEntry, positions: [placedPos], usdc: '7400000', idle: [], money: { totalUsdc: '57400000', complete: true, chains: [home], inFlight: [] }, engine: { placing: false, nextReviewAt: at, savingsWait: sw } } as unknown as FundingView
+    expect(engineLine(withMap, 'pool:USDC/cbBTC/500')!).toStartWith('5.00 USDC waiting to rejoin USDC/cbBTC. 2.40 USDC of collected fees')
+    // 95% with no fees: 0.60 idle next to 10 placed (94.3%) is not working.
+    expect(engineStatus({ ...midEntry, positions: [tiny], usdc: '600000', idle: [], engine: { placing: false, nextReviewAt: at } })!.tier).toBe('waiting')
+    // Money in flight counts in the whole: 50 placed, 0.60 fees, 20 on its way is 70% placed.
+    const flying = { ...midEntry, positions: [placedPos], usdc: '600000', idle: [], money: { totalUsdc: '70600000', complete: true, chains: [], inFlight: [] }, engine: { placing: false, nextReviewAt: at, savingsWait: { pendingUsdc: '600000', floorUsdc: '1000000' } } } as unknown as FundingView
+    const fl = engineStatus(flying)!
+    expect(fl.tier).toBe('waiting')
+    expect(fl.line).toContain('20.00 USDC waiting to move to your other network.')
+    // Over the cap: the fees are named after the cap line.
+    expect(engineLine({ ...midEntry, positions: [placedPos], usdc: '7400000', idle: [], exposure: { overUsdc: '5000000', capUsdc: '50000000' }, engine: { placing: false, nextReviewAt: at, savingsWait: sw } } as unknown as FundingView)!).toContain('2.40 USDC of collected fees')
     expect(engineLine({ ...midEntry, positions: [placedPos], usdc: '500000', idle: [], engine: { placing: false, nextReviewAt: at } })!).toStartWith('All your money is working.')
   })
   test('between operations a running account says when Mamoru looks again; a stopped one says nothing', () => {

@@ -10755,7 +10755,9 @@ export class Operator {
             const pendingSav = savingsPending(r.observation, policy)
             const floorSav = pendingSav > 0n ? sweepFloorOf(r.observation, policy) : 0n
             const savingsWait = pendingSav > 0n && pendingSav < floorSav ? { pendingUsdc: pendingSav.toString(), floorUsdc: floorSav.toString() } : null
-            if (JSON.stringify(savingsWait) !== JSON.stringify(runner.savingsWait ?? null)) this.fundingMoved(acc)
+            // Only a new pending amount is news for /funding: the floor follows the account's value every review, and a
+            // move recorded here would make the review gate run full reviews on a quiet account (RPC budget).
+            if ((savingsWait?.pendingUsdc ?? null) !== (runner.savingsWait?.pendingUsdc ?? null)) this.fundingMoved(acc)
             runner.savingsWait = savingsWait
             const o = r.op ? engine.journal.op(r.op.opId) : null
             const last = o ? engine.journal.transitions.filter((t) => t.opId === o.opId).at(-1) : null

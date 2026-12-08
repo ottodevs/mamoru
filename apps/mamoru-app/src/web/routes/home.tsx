@@ -809,20 +809,24 @@ function idleValue(f: FundingView): bigint {
 export function engineStatus(f: FundingView, rejoin: string | null = null): EngineStatus | null {
   if (!f.active || !f.engine) return null
   // Under the smallest entry (10 cents) a remainder is rounding, never named as money on its way (otto/mamoru#194).
-  if (f.engine.placing) return { line: BigInt(f.usdc) >= MIN_ENTRY_USDC ? homeCopy.putting(usd(f.usdc)) : homeCopy.placing, tier: 'acting' }
+  // otto/mamoru#549 r2: harvested USDC under the savings deposit's floor waits for the next harvests on purpose. It is
+  // named with the floor it needs, apart from the rest of the idle money, which keeps its own reasons below. The amount is
+  // the last review's, so it never counts more than the USDC the Safe holds now (a withdrawal may have spent it since).
+  const sw = f.engine.savingsWait
+  const usdcNow = BigInt(f.usdc)
+  const savRead = sw && /^\d+$/.test(sw.pendingUsdc) ? BigInt(sw.pendingUsdc) : 0n
+  const sav = savRead < usdcNow ? savRead : usdcNow
+  const savLine = sav >= DUST_USDC && sw ? ` ${homeCopy.savingsWait(usd(sav), usd(BigInt(sw.floorUsdc)))}` : ''
+  const putting = usdcNow - sav
+  if (f.engine.placing) return { line: putting >= MIN_ENTRY_USDC ? homeCopy.putting(usd(putting)) : homeCopy.placing, tier: 'acting' }
   // otto/mamoru#212: past the cap (counted across networks) new money stays idle; gains on what is placed are kept.
   if (f.exposure?.peerUnavailable) return { line: homeCopy.peerUnread, tier: 'waiting' }
   if (f.exposure?.vaultUnavailable) return { line: homeCopy.vaultUnread, tier: 'waiting' }
-  // otto/mamoru#549 r2: harvested USDC under the savings deposit's floor waits for the next harvests on purpose. It is
-  // named with the floor it needs, apart from the rest of the idle money, which keeps its own reasons below.
-  const sw = f.engine.savingsWait
-  const sav = sw && /^\d+$/.test(sw.pendingUsdc) ? BigInt(sw.pendingUsdc) : 0n
   const idleAll = idleValue(f)
   const idle = idleAll > sav ? idleAll - sav : 0n
-  const savLine = sav >= DUST_USDC && sw ? ` ${homeCopy.savingsWait(usd(sav), usd(BigInt(sw.floorUsdc)))}` : ''
   const over = BigInt(f.exposure?.overUsdc ?? '0')
   const held = over < idle ? over : idle
-  if (held >= MIN_ENTRY_USDC) return { line: homeCopy.overLimit(usd(held), usdPlain(f.exposure!.capUsdc)), tier: 'waiting' }
+  if (held >= MIN_ENTRY_USDC) return { line: homeCopy.overLimit(usd(held), usdPlain(f.exposure!.capUsdc)) + savLine, tier: 'waiting' }
   const next = f.engine.nextReviewAt ? hhmm(f.engine.nextReviewAt) : null
   const checkAt = next ? homeCopy.nextCheck(next) : f.engine.reviewedAt ? ` Checked at ${hhmm(f.engine.reviewedAt)}.` : ''
   // otto/mamoru#128, #549: money held back on purpose says why, so a still account never looks stopped.
@@ -835,7 +839,7 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
     if (waits.length > 1 && waits.every((w) => kind(w.code) !== null)) {
       const kinds = new Set(waits.map((w) => kind(w.code)))
       const why = kinds.size > 1 ? homeCopy.whyBoth : kinds.has('depth') ? homeCopy.whyDepth : homeCopy.whyFall
-      return { line: homeCopy.waitMany(sum, waits.length, why) + checkAt, tier: 'waiting' }
+      return { line: homeCopy.waitMany(sum, waits.length, why) + savLine + checkAt, tier: 'waiting' }
     }
     // Several reasons: the largest amount names it, the sum is what waits.
     const w = [...waits].sort((x, y) => (BigInt(y.amountUsdc) > BigInt(x.amountUsdc) ? 1 : -1))[0]!
@@ -849,7 +853,9 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
     // The move is the account's own chain's (one sleeve's ops): it names the idle money only when that is where it sits.
     // No money map (an older operator): the view is the home chain's alone. A map without the home chain: nothing there.
     const home = f.money?.chains.find((c) => c.chainId === BASE_SLEEVE.chainId)
-    const homeIdle = f.money ? (home ? home.idle.reduce((a, t) => a + BigInt(t.valueUsdc), 0n) : 0n) : idle
+    // The fees waiting for savings sit on the home chain: they never rejoin a pool.
+    const homeAll = f.money ? (home ? home.idle.reduce((a, t) => a + BigInt(t.valueUsdc), 0n) : 0n) : idle + sav
+    const homeIdle = homeAll > sav ? homeAll - sav : 0n
     const rejoins = rejoin !== null && homeIdle >= MIN_ENTRY_USDC && idle - homeIdle < SWEEP_DUST_USDC
     const line = rejoins ? homeCopy.rejoin(usd(homeIdle), pairOf(rejoin)) : homeCopy.waitIdle(usd(idle))
     return { line: line + savLine + tryAt, tier: 'waiting' }
@@ -869,12 +875,21 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   if (f.positions.length === 0) return null
   // An older view lists no idle tokens and values no cbBTC here: cbBTC outside a position is not called all working.
   if (!f.idle && BigInt(f.cbbtc) > 0n) return null
-  if (!savLine) return { line: next ? homeCopy.allWorking(next) : homeCopy.allWorkingNow, tier: 'working' }
-  // otto/mamoru#549 r2 (Ot, 8 Dec): working only with at least 95% of the money placed; under that, what waits is the line.
+  // otto/mamoru#549 r2 (Ot, 8 Dec): working only with at least 95% of the money placed. The whole is the money map's
+  // total when the operator sends one (every network and what is in flight between them), else placed + idle.
   const placed = f.positions.reduce((a, p) => a + (p.valueUsdc !== undefined ? BigInt(p.valueUsdc) : BigInt(p.amountUsdc)), 0n)
-  const total = placed + idleAll
-  if (total > 0n && idleAll * 100n <= total * 5n) return { line: homeCopy.mostlyWorking + savLine + (next ? ` Next check at ${next}.` : ''), tier: 'working' }
-  return { line: savLine.trimStart() + checkAt, tier: 'waiting' }
+  const mapTotal = f.money && /^\d+$/.test(f.money.totalUsdc) ? BigInt(f.money.totalUsdc) : 0n
+  const total = mapTotal > placed + idleAll ? mapTotal : placed + idleAll
+  const apart = total - placed
+  const nextAt = next ? ` Next check at ${next}.` : ''
+  if (apart * 100n <= total * 5n) {
+    if (!savLine) return { line: next ? homeCopy.allWorking(next) : homeCopy.allWorkingNow, tier: 'working' }
+    return { line: homeCopy.mostlyWorking + savLine + nextAt, tier: 'working' }
+  }
+  // Under 95%: what is apart is the line. Idle beyond the fees first, then the fees; what is left is on its way.
+  const moving = apart > idleAll ? apart - idleAll : 0n
+  const parts = [idle >= DUST_USDC ? homeCopy.waitIdle(usd(idle)) : '', savLine.trimStart(), moving >= DUST_USDC ? homeCopy.waitBridge(usd(moving)) : ''].filter(Boolean)
+  return { line: (parts.length ? parts.join(' ') : homeCopy.waitIdle(usd(apart))) + checkAt, tier: 'waiting' }
 }
 
 /** otto/mamoru#549: the line Working capital and Portfolio show: the plan or step in flight, else the engine's. */
@@ -902,8 +917,10 @@ export function IdleNote({ s, monad = false, gasWei, savingsWait }: { s: Split; 
   const gas = gasWei !== undefined && /^\d+$/.test(gasWei) ? formatUnits(gasWei, 'ETH') : null
   const gasLine = gasWei !== undefined ? homeCopy.gasReserve(gas, monad) : null
   // An unpriced token is named even when nothing priced is idle: it is money, just not counted yet.
-  const sav = savingsWait && /^\d+$/.test(savingsWait.pendingUsdc) ? BigInt(savingsWait.pendingUsdc) : 0n
-  const savShown = sav >= DUST_USDC && sav <= s.idle
+  // The last review's amount, never more than the USDC held now (the status line counts it the same way).
+  const savRead = savingsWait && /^\d+$/.test(savingsWait.pendingUsdc) ? BigInt(savingsWait.pendingUsdc) : 0n
+  const sav = savRead < s.idleUsdc ? savRead : s.idleUsdc
+  const savShown = sav >= DUST_USDC
   const rest = savShown ? s.idle - sav : s.idle
   const idleShown = rest >= DUST_USDC || unpriced.length > 0
   if (!idleShown && !gasLine && !savShown) return null
