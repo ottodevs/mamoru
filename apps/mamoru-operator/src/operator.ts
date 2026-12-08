@@ -53,7 +53,7 @@ import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from
 import type { GuardReadsState } from './guard-reads-state.ts'
 import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
 import type { BridgeLimit, Decision, Observation, PeerPositionObs, Proposal } from '@mamoru/decide'
-import { bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, RETURN_IDLE_BPS } from '@mamoru/decide'
+import { bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, RETURN_IDLE_BPS, savingsPending, sweepFloorOf } from '@mamoru/decide'
 import { isTerminal } from '@mamoru/journal'
 import type { RpcBudget } from './budget.ts'
 import { MAX_INVENTORY, POSITION_DUST_USDC, amountsForLiquidity, idleTokens, inUsdc, livePool, nativePricePool, positionUsdc, positionView, priceOf, readSafe, safeBalanceContracts, usdcPools, writeRefusal, type PoolPosition, type SafeRead } from './chain.ts'
@@ -1171,7 +1171,7 @@ type Prepared = {
 /** otto/mamoru#430: the part of a Stop's builder input its plan chooses. */
 type StopPlan = Pick<StopInput, 'revokes' | 'positions' | 'deadline' | 'vaultExits' | 'swaps'>
 
-type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** otto/mamoru#534: a review is running (from its timer or a fleet tick's kick). */ reviewing?: boolean; /** otto/mamoru#502: the last review asked for another at once: the next one is full, whatever the gate knows. */ wantFull?: boolean; /** otto/mamoru#534: starts the review now, in place of the timer. */ kick?: () => void; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** otto/mamoru#530: when (ms) the restart floor this loop set is past, until a review decides; the quick reviews it took, and the delay of the next one. */ floorAt?: number; floorRetries?: number; floorRetryMs?: number; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
+type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** otto/mamoru#534: a review is running (from its timer or a fleet tick's kick). */ reviewing?: boolean; /** otto/mamoru#502: the last review asked for another at once: the next one is full, whatever the gate knows. */ wantFull?: boolean; /** otto/mamoru#534: starts the review now, in place of the timer. */ kick?: () => void; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** otto/mamoru#530: when (ms) the restart floor this loop set is past, until a review decides; the quick reviews it took, and the delay of the next one. */ floorAt?: number; floorRetries?: number; floorRetryMs?: number; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** otto/mamoru#549: harvested USDC waiting to reach the savings deposit's floor, from the last review. */ savingsWait?: { pendingUsdc: string; floorUsdc: string } | null; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
 
 const ENGINE_STATE: Record<OpRecord['state'], OpView['state'] | null> = {
   proposed: 'proposed',
@@ -3979,7 +3979,8 @@ export class Operator {
     if (!runner || runner.stopped) return null
     const waiting = runner.waiting?.length ? { waiting: runner.waiting, reviewedAt: runner.reviewedAt === undefined ? null : new Date(runner.reviewedAt).toISOString() } : {}
     const holds = runner.rangeHolds?.length ? { rangeHolds: runner.rangeHolds } : {}
-    return { placing: (runner.followUps ?? 0) > 0, nextReviewAt: runner.nextAt === undefined ? null : new Date(runner.nextAt).toISOString(), ...holds, ...waiting }
+    const savings = runner.savingsWait ? { savingsWait: runner.savingsWait } : {}
+    return { placing: (runner.followUps ?? 0) > 0, nextReviewAt: runner.nextAt === undefined ? null : new Date(runner.nextAt).toISOString(), ...holds, ...waiting, ...savings }
   }
 
   /** What is in flight for this account: an owner transaction the operator is executing, else a live engine op. */
@@ -10748,6 +10749,14 @@ export class Operator {
             const rangeHolds = d.positions.flatMap((x) => (x.codes.includes('OBS_POSITION_OUT_OF_RANGE') ? x.codes.filter((c) => c === 'DECIDE_RANGE_COOLDOWN' || c === 'DECIDE_RANGE_WAIT' || c === 'DECIDE_RANGE_WEEKLY_CAP' || c === 'DECIDE_RANGE_EXIT_ONLY' || c === 'DECIDE_RANGE_BELOW_COST' || c === 'DECIDE_RANGE_NO_FEE_HISTORY').map((code) => ({ tokenId: x.tokenId.toString(), code })) : []))
             if (JSON.stringify(rangeHolds) !== JSON.stringify(runner.rangeHolds ?? [])) this.fundingMoved(acc)
             runner.rangeHolds = rangeHolds
+            // otto/mamoru#549: harvested USDC under the savings deposit's floor waits for the next harvests on purpose; the
+            // app names it with the floor it needs, never as money idle for no reason. Off this review's own observation.
+            const policy = this.enginePolicyOf(acc)
+            const pendingSav = savingsPending(r.observation, policy)
+            const floorSav = pendingSav > 0n ? sweepFloorOf(r.observation, policy) : 0n
+            const savingsWait = pendingSav > 0n && pendingSav < floorSav ? { pendingUsdc: pendingSav.toString(), floorUsdc: floorSav.toString() } : null
+            if (JSON.stringify(savingsWait) !== JSON.stringify(runner.savingsWait ?? null)) this.fundingMoved(acc)
+            runner.savingsWait = savingsWait
             const o = r.op ? engine.journal.op(r.op.opId) : null
             const last = o ? engine.journal.transitions.filter((t) => t.opId === o.opId).at(-1) : null
             safeMetrics(() => this.watchSpendHold(acc, engine))

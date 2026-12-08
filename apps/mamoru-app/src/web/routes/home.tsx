@@ -164,6 +164,10 @@ export const homeCopy = {
   // apart, which is not idle money): the cruise line. Any idle money from the smallest entry up: a waiting line, never this.
   allWorking: (time: string) => `All your money is working. Next check at ${time}.`,
   allWorkingNow: 'All your money is working.',
+  // otto/mamoru#549 r2 (Ot, 8 Dec): working is at least 95% of the money placed; a small remainder that waits on purpose
+  // (collected fees on their way to savings) is named after it, never hidden and never called idle.
+  mostlyWorking: 'Your money is working.',
+  savingsWait: (amount: string, floor: string) => `${amount} USDC of collected fees waits to reach ${floor} USDC, then goes to savings.`,
   // otto/mamoru#549: out-of-range lines name the pair; the per-row notes keep their own wording (#223, #402).
   heldLine: (pair: string, code: string | undefined) =>
     code === 'DECIDE_RANGE_BELOW_COST'
@@ -715,7 +719,7 @@ export function Working({ stuckInFrame = false, rejoin = null, f, s, apy, price 
           </ul>
         </>
       )}
-      <IdleNote s={s} monad={monad} gasWei={f.active ? f.eth : undefined} />
+      <IdleNote s={s} monad={monad} gasWei={f.active ? f.eth : undefined} savingsWait={f.engine?.savingsWait} />
       {onStart ? (
         <div className="flex justify-end pt-4">
           <button type="button" className="act" onClick={() => onStart()}>
@@ -809,7 +813,13 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   // otto/mamoru#212: past the cap (counted across networks) new money stays idle; gains on what is placed are kept.
   if (f.exposure?.peerUnavailable) return { line: homeCopy.peerUnread, tier: 'waiting' }
   if (f.exposure?.vaultUnavailable) return { line: homeCopy.vaultUnread, tier: 'waiting' }
-  const idle = idleValue(f)
+  // otto/mamoru#549 r2: harvested USDC under the savings deposit's floor waits for the next harvests on purpose. It is
+  // named with the floor it needs, apart from the rest of the idle money, which keeps its own reasons below.
+  const sw = f.engine.savingsWait
+  const sav = sw && /^\d+$/.test(sw.pendingUsdc) ? BigInt(sw.pendingUsdc) : 0n
+  const idleAll = idleValue(f)
+  const idle = idleAll > sav ? idleAll - sav : 0n
+  const savLine = sav >= DUST_USDC && sw ? ` ${homeCopy.savingsWait(usd(sav), usd(BigInt(sw.floorUsdc)))}` : ''
   const over = BigInt(f.exposure?.overUsdc ?? '0')
   const held = over < idle ? over : idle
   if (held >= MIN_ENTRY_USDC) return { line: homeCopy.overLimit(usd(held), usdPlain(f.exposure!.capUsdc)), tier: 'waiting' }
@@ -829,7 +839,7 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
     }
     // Several reasons: the largest amount names it, the sum is what waits.
     const w = [...waits].sort((x, y) => (BigInt(y.amountUsdc) > BigInt(x.amountUsdc) ? 1 : -1))[0]!
-    return { line: waitSentence(w.code, sum, w.pool) + checkAt, tier: 'waiting' }
+    return { line: waitSentence(w.code, sum, w.pool) + savLine + checkAt, tier: 'waiting' }
   }
   // otto/mamoru#549: idle money with no reason from the engine (what a range move left out of its new range, a block the
   // engine does not report) still waits, and says so. Under the vault floor it is dust the savings sweep takes with the
@@ -842,7 +852,7 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
     const homeIdle = f.money ? (home ? home.idle.reduce((a, t) => a + BigInt(t.valueUsdc), 0n) : 0n) : idle
     const rejoins = rejoin !== null && homeIdle >= MIN_ENTRY_USDC && idle - homeIdle < SWEEP_DUST_USDC
     const line = rejoins ? homeCopy.rejoin(usd(homeIdle), pairOf(rejoin)) : homeCopy.waitIdle(usd(idle))
-    return { line: line + tryAt, tier: 'waiting' }
+    return { line: line + savLine + tryAt, tier: 'waiting' }
   }
   // Only a position still out of range now: the price may have come back since the last review. otto/mamoru#402: the
   // precise codes DECIDE_RANGE_WAIT / _WEEKLY_CAP / _EXIT_ONLY read as the generic line, as on the position's row.
@@ -852,14 +862,19 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
     const code = holdsApply(out as { chainId?: number }, BASE_SLEEVE.chainId) ? f.engine.rangeHolds?.find((h) => h.tokenId === out.tokenId)?.code : undefined
     // EXIT_ONLY is named too: the generic line would promise a re-entry that is not planned.
     const shown = code && (RANGE_HOLD_COPY_CODES.has(code) || code === 'DECIDE_RANGE_EXIT_ONLY') ? code : undefined
-    return { line: homeCopy.heldLine(pairOf(out.pool, out.amounts), shown) + checkAt, tier: 'waiting' }
+    return { line: homeCopy.heldLine(pairOf(out.pool, out.amounts), shown) + savLine + checkAt, tier: 'waiting' }
   }
   // Nothing placed is no cruise: the panel says so on its own (nothingPlaced). A token without a price is a notice in the
   // tabs' frame; a few wei of a priced token value at 0 and are rounding, so value 0 alone is not read as unpriced here.
   if (f.positions.length === 0) return null
   // An older view lists no idle tokens and values no cbBTC here: cbBTC outside a position is not called all working.
   if (!f.idle && BigInt(f.cbbtc) > 0n) return null
-  return { line: next ? homeCopy.allWorking(next) : homeCopy.allWorkingNow, tier: 'working' }
+  if (!savLine) return { line: next ? homeCopy.allWorking(next) : homeCopy.allWorkingNow, tier: 'working' }
+  // otto/mamoru#549 r2 (Ot, 8 Dec): working only with at least 95% of the money placed; under that, what waits is the line.
+  const placed = f.positions.reduce((a, p) => a + (p.valueUsdc !== undefined ? BigInt(p.valueUsdc) : BigInt(p.amountUsdc)), 0n)
+  const total = placed + idleAll
+  if (total > 0n && idleAll * 100n <= total * 5n) return { line: homeCopy.mostlyWorking + savLine + (next ? ` Next check at ${next}.` : ''), tier: 'working' }
+  return { line: savLine.trimStart() + checkAt, tier: 'waiting' }
 }
 
 /** otto/mamoru#549: the line Working capital and Portfolio show: the plan or step in flight, else the engine's. */
@@ -880,21 +895,29 @@ export function engineLine(f: FundingView, rejoin: string | null = null): string
  * that runs on Monad, the explanation smaller in stone (not a gas reserve: the Monad Safe keeps 2 MON apart for gas).
  * A token not priced yet is a notice in the tabs' frame (it changes what the total means). Nothing under dust is named.
  */
-export function IdleNote({ s, monad = false, gasWei }: { s: Split; monad?: boolean; /** otto/mamoru#549: the Base Safe's ETH, its gas reserve, on a running account; absent otherwise. */ gasWei?: string }) {
+export function IdleNote({ s, monad = false, gasWei, savingsWait }: { s: Split; monad?: boolean; /** otto/mamoru#549: the Base Safe's ETH, its gas reserve, on a running account; absent otherwise. */ gasWei?: string; /** otto/mamoru#549 r2: collected fees waiting for the savings deposit's floor (engine view); named apart, never as idle. */ savingsWait?: { pendingUsdc: string; floorUsdc: string } }) {
   const unpriced = s.idleTokens.filter((t) => t.unpriced).map((t) => t.token)
   // otto/mamoru#549: the gas reserve is always in view on a running account (full transparency), empty included, apart
   // from the money and never called idle. `gasWei` absent: the account does not run yet, no reserve to speak of.
   const gas = gasWei !== undefined && /^\d+$/.test(gasWei) ? formatUnits(gasWei, 'ETH') : null
   const gasLine = gasWei !== undefined ? homeCopy.gasReserve(gas, monad) : null
   // An unpriced token is named even when nothing priced is idle: it is money, just not counted yet.
-  const idleShown = s.idle >= DUST_USDC || unpriced.length > 0
-  if (!idleShown && !gasLine) return null
+  const sav = savingsWait && /^\d+$/.test(savingsWait.pendingUsdc) ? BigInt(savingsWait.pendingUsdc) : 0n
+  const savShown = sav >= DUST_USDC && sav <= s.idle
+  const rest = savShown ? s.idle - sav : s.idle
+  const idleShown = rest >= DUST_USDC || unpriced.length > 0
+  if (!idleShown && !gasLine && !savShown) return null
   return (
     <div className="wc-idle" data-testid="idle-note">
       {idleShown ? (
         <p className="wc-idle-l1">
-          <MaskText text={homeCopy.idleNote(usd(s.idle))} amount={usd(s.idle)} />
+          <MaskText text={homeCopy.idleNote(usd(rest))} amount={usd(rest)} />
           {homeCopy.idleWaits}
+        </p>
+      ) : null}
+      {savShown ? (
+        <p className="wc-idle-l1" data-testid="savings-wait">
+          <MaskText text={homeCopy.savingsWait(usd(sav), usd(BigInt(savingsWait!.floorUsdc)))} amount={usd(sav)} />
         </p>
       ) : null}
       {gasLine ? (
@@ -2322,7 +2345,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
             transfers={[]}
           />
           {/* No positions: what is idle, under the total (with positions it is under the table, on Positions). */}
-          {f && noPositions ? <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} /> : null}
+          {f && noPositions ? <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} savingsWait={f.engine?.savingsWait} /> : null}
           {engineShown ? <EngineLine line={maskText(engineShown)} tier={engineStatusShown!.tier} /> : null}
         </>
         )
@@ -2335,7 +2358,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
         ) : empty ? (
           <EmptyPointer line={empty === 'never' ? depositFirstCopy.positionsNever : depositFirstCopy.positionsWithdrawn} testid="positions-empty" />
         ) : noPositions ? (
-          <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} />
+          <IdleNote s={whole!.s} monad={hasMonad} gasWei={f.active ? f.eth : undefined} savingsWait={f.engine?.savingsWait} />
         ) : (
           <Working plan={plan} rejoin={rejoin} f={whole!.f} poolReads={pools.data} monad={hasMonad} s={whole!.s} apy={apy.data} pools={vsIdle.isError ? null : (vsIdle.data?.pools ?? null)} savingsUsd={vsIdle.isError ? 0 : (vsIdle.data?.savingsUsd ?? 0)} firstDays={!vsIdle.isError && vsIdle.data?.apr.reason === 'first-30-days'} price={price} otherChainsUsdc={otherChainsUsdc} stuckInFrame onStart={null} />
         )

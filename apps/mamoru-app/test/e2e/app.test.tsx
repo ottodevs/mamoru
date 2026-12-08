@@ -17,7 +17,7 @@ import { isAddress, parseUsdc } from '../../src/web/lib/owner-flow.ts'
 import { encodeQr } from '../../src/web/lib/qr.ts'
 import { localTime } from '../../src/web/lib/time.ts'
 import { ApprovalBody, Emph, signedFacts } from '../../src/web/components/approval-dialog.tsx'
-import { approvalDay, approvalHeading, approvalRowKey, approvalTitle, askedBefore, preparedFitsRow, engineLine, shownStatus, History, renewAskFor } from '../../src/web/routes/home.tsx'
+import { approvalDay, approvalHeading, approvalRowKey, approvalTitle, askedBefore, preparedFitsRow, engineLine, engineStatus, shownStatus, History, renewAskFor } from '../../src/web/routes/home.tsx'
 import { buildRouter } from '../../src/web/router.tsx'
 import { render } from './render.ts'
 
@@ -835,6 +835,25 @@ describe('funds by token and what Mamoru is doing', () => {
 
   // otto/mamoru#549: the cruise line needs something placed.
   const placedPos: FundingView['positions'][number] = { tokenId: '9', pool: 'pool:USDC/cbBTC/500', liquidity: '1', inRange: true, amountUsdc: '50000000', amountCbbtc: '0' }
+  // otto/mamoru#549 r2 (Ot, 8 Dec): collected fees under the savings floor wait on purpose, named with the floor they need.
+  test('collected fees waiting for the savings floor are named, never idle money; working needs 95% placed', () => {
+    const at = new Date('2026-10-11T21:30:00Z').toISOString()
+    const sw = { pendingUsdc: '2400000', floorUsdc: '5000000' }
+    // 2.40 of 52.40 waits (under 5%): still working, and the fees are named.
+    const small = engineStatus({ ...midEntry, positions: [placedPos], usdc: '2400000', idle: [], engine: { placing: false, nextReviewAt: at, savingsWait: sw } })!
+    expect(small.tier).toBe('working')
+    expect(small.line).toStartWith('Your money is working. 2.40 USDC of collected fees waits to reach 5.00 USDC, then goes to savings. Next check at ')
+    // The same fees on a 10 USDC position (over 5% waiting): not working; the line is what waits.
+    const tiny = { ...placedPos, amountUsdc: '10000000' }
+    const big = engineStatus({ ...midEntry, positions: [tiny], usdc: '2400000', idle: [], engine: { placing: false, nextReviewAt: at, savingsWait: sw } })!
+    expect(big.tier).toBe('waiting')
+    expect(big.line).toStartWith('2.40 USDC of collected fees waits to reach 5.00 USDC, then goes to savings.')
+    // Idle money beyond the fees keeps its own line, with the fees named after it.
+    const both = engineLine({ ...midEntry, positions: [placedPos], usdc: '7400000', idle: [], engine: { placing: false, nextReviewAt: at, savingsWait: sw } })!
+    expect(both).toStartWith('5.00 USDC waiting to be placed. 2.40 USDC of collected fees waits to reach 5.00 USDC, then goes to savings.')
+    // No savings wait from the engine: as before.
+    expect(engineLine({ ...midEntry, positions: [placedPos], usdc: '500000', idle: [], engine: { placing: false, nextReviewAt: at } })!).toStartWith('All your money is working.')
+  })
   test('between operations a running account says when Mamoru looks again; a stopped one says nothing', () => {
     const at = new Date('2026-10-11T21:30:00Z').toISOString()
     // otto/mamoru#549: all placed is the cruise line; idle money from the smallest entry up is never called that.
