@@ -42,8 +42,6 @@ export const SAMPLE_READ_WINDOW_S = 600
 
 export type VaultSample = SampleAt & { shares: bigint; value: bigint }
 
-const net = (flows: readonly VaultFlowWire[]) => flows.reduce((m, f) => m + (f.kind === 'deposit' ? BigInt(f.shares) : -BigInt(f.shares)), 0n)
-
 /**
  * The places a sample can hold among the flows: its own block, or, stored without one (a Worker older than #518 wrote
  * it), one block per gap between the flows mined in its read window. Each place is a block the sample's state ends at.
@@ -60,25 +58,16 @@ function placesOf(s: SampleAt, flows: readonly VaultFlowWire[]): SampleAt[] | nu
 
 /**
  * otto/mamoru#577: what the explained shares earned between two samples when either was stored without its block.
- * Every place each sample can hold is tried, and kept only when:
- * - the sample's own shares are what the flows up to it explain, when any of its places has them (an account whose
- *   shares all come from its flows; otherwise every place stays);
- * - the earlier one does not end after the later one (compared by the flows each holds, not by the block number);
- * - the shares move between them exactly as the flows in between say (vaultYield's own check).
- * The result counts only when every pair kept gives the same amount; none, or two that differ (a flow and its reverse):
- * null, not counted. Two samples with their blocks give exactly vaultYield.
+ * Every pair of places the two samples can hold is tried, and kept only when the earlier one holds no flow the later
+ * one does not (compared by the flows each holds, not by block number) and the shares move between them exactly as the
+ * flows in between say (vaultYield's own check). A sample's own shares never pick its place: shares that came from
+ * outside the account's flows would make a wrong place look right. The result counts only when every pair kept gives
+ * the same amount; none, or two that differ (a flow and its reverse; two block-less samples both near one flow): null,
+ * not counted. Two samples with their blocks give exactly vaultYield.
  */
 export function measureInterval(prev: VaultSample, now: VaultSample, flows: readonly VaultFlowWire[]): bigint | null {
-  const own = (places: SampleAt[] | null, s: VaultSample) => {
-    if (!places) return null
-    const held = places.filter((p) => {
-      const d = net(flows.filter((f) => flowUpTo(f, p))) - s.shares
-      return d <= 1n && d >= -1n
-    })
-    return held.length ? held : places
-  }
-  const ps = own(placesOf(prev, flows), prev)
-  const ns = own(placesOf(now, flows), now)
+  const ps = placesOf(prev, flows)
+  const ns = placesOf(now, flows)
   if (!ps || !ns) return null
   const amounts = new Set<bigint>()
   for (const p of ps)

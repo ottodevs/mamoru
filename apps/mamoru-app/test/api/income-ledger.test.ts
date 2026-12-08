@@ -226,12 +226,20 @@ describe('writeIncome and writeDayBackfill', () => {
   test('otto/mamoru#577: the same gap between flows for both samples is one place, whatever their blocks', () => {
     const flows = [...base, flow('deposit', 1_120_000n, E18, T0 - 10, 1, 1001)]
     const end = 393n * 1_120_100n // 393 shares at 1.1201
-    // Both block-less, both after the deposit.
-    expect(measureInterval(at(T0, null, 393n, 440_160_000n), at(T0 + 300, null, 393n, end), flows)).toBe(39_300n)
+    // Both block-less, both near the deposit: before it (392 explained) or after it (393) fit alike, so not counted.
+    expect(measureInterval(at(T0, null, 393n, 440_160_000n), at(T0 + 300, null, 393n, end), flows)).toBeNull()
     // The earlier with a block after the deposit, the later block-less near it.
     expect(measureInterval(at(T0, 1005, 393n, 440_160_000n), at(T0 + 300, null, 393n, end), flows)).toBe(39_300n)
     // The earlier block-less, the later at the deposit's own block.
     expect(measureInterval(at(T0 - 1, null, 393n, 440_160_000n), at(T0 + 5, 1001, 393n, end), flows)).toBe(39_300n)
+  })
+
+  test('otto/mamoru#577: shares from outside the flows never pick a place (100 transferred in, 100 withdrawn)', () => {
+    const flows = [flow('deposit', 224_000_000n, 200n * E18, T0 - 3600, 1, 500), flow('withdraw', 112_000_000n, 100n * E18, T0 - 10, 1, 1001)]
+    // Before the withdrawal the flows explain 200 = the shares held; after it 100 of 200. Both fit: not counted.
+    expect(measureInterval(at(T0, null, 200n, 224_000_000n), at(T0 + 300, null, 200n, 224_200_000n), flows)).toBeNull()
+    // The earlier sample's block says it holds the withdrawal: 100 explained shares earned.
+    expect(measureInterval(at(T0, 1005, 200n, 224_000_000n), at(T0 + 300, null, 200n, 224_200_000n), flows)).toBe(100_000n)
   })
 
   test('otto/mamoru#577: a flow with no block near a block-less sample cannot be placed: not counted', () => {
