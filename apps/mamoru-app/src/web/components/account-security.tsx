@@ -63,12 +63,15 @@ export const securityCopy = {
   addWallet: 'Add a wallet',
   addWalletNamed: (name: string) => `Add ${name}`,
   noWallet: 'No browser wallet found. You can add a passkey instead.',
+  noWalletOnly: 'No browser wallet found.',
   addPasskey: 'Add passkey',
   creatingPasskey: 'Creating a new passkey',
   confirmPasskey: 'Confirm new passkey',
   confirmPasskeyBody: 'New passkey created. Confirm it once, then your current passkey approves adding it.',
   approvePasskey: 'Approve adding the new passkey as a signer.',
-  passkeyAdded: 'Passkey added as a signer.',
+  passkeyAdded: 'Passkey added. Mamoru cannot approve with it yet.',
+  passkeyPending: 'Second passkey',
+  passkeyPendingState: "Added · can't approve in Mamoru yet",
   passkeyNotKept: 'The new passkey is on your account. One more step so Mamoru knows it: keep this panel open and tap below.',
   finishPasskey: 'Finish adding passkey',
   recovery: 'Recovery',
@@ -479,6 +482,11 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
         ) : null}
         <Item id="passkey" title={securityCopy.passkey} done={item('passkey')} sub={securityCopy.passkeySub} />
         <Item id="second-signer" title={securityCopy.signer} done={sec.secondSigner} sub={sec.secondSigner ? securityCopy.signerDone : securityCopy.signerMissing}>
+          {!sec.secondSigner && sec.unusable > 0 ? (
+            <p className="sec-off sec-pending" data-testid="security-passkey-pending">
+              {securityCopy.passkeyPending}: {securityCopy.passkeyPendingState}
+            </p>
+          ) : null}
           {sec.secondSigner ? null : (
             <div className="sec-flow">
               {!oneSignature ? (
@@ -525,12 +533,14 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
                       </button>
                     ))
                   )}
-                  <button type="button" className="chipbtn" disabled={!canSign} onClick={() => void addPasskey()} data-testid="security-add-passkey">
-                    {securityCopy.addPasskey}
-                  </button>
+                  {sec.unusable > 0 ? null : (
+                    <button type="button" className="chipbtn" disabled={!canSign} onClick={() => void addPasskey()} data-testid="security-add-passkey">
+                      {securityCopy.addPasskey}
+                    </button>
+                  )}
                 </div>
               )}
-              {oneSignature && wallets.length === 0 && signerFlow.kind === 'idle' ? <p className="sec-off">{securityCopy.noWallet}</p> : null}
+              {oneSignature && wallets.length === 0 && signerFlow.kind === 'idle' ? <p className="sec-off">{sec.unusable > 0 ? securityCopy.noWalletOnly : securityCopy.noWallet}</p> : null}
               <FlowLine flow={signerFlow} />
             </div>
           )}

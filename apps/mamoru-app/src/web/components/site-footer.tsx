@@ -37,6 +37,24 @@ export const kitBandCopy = {
   saving: 'Saving recovery kit',
 }
 
+/** Security panel round 2 (coordinator, 8 Dec): the band that replaced the recovery kit's on Home. */
+export const securityBandCopy = {
+  lead: 'Back up your passkey so losing this device does not lock you out.',
+  open: 'Open Security',
+}
+
+/** Same band as the kit's, at the top of Portfolio until the owner ticks the passkey backup; it opens Settings > Security. */
+export function SecurityBand({ onOpen }: { onOpen: () => void }) {
+  return (
+    <aside className="kit-band" aria-label="Passkey backup" data-testid="security-band">
+      <span>{securityBandCopy.lead}</span>
+      <button type="button" className="kit-band-save" onClick={onOpen}>
+        {securityBandCopy.open}
+      </button>
+    </aside>
+  )
+}
+
 /** Thin washed-green band at the very top of Portfolio until the kit is saved. No "Later": it goes when the kit is saved. */
 export function KitBand({ onSave, busy, disabled, error, lead = kitBandCopy.lead }: { onSave: () => void; busy: boolean; disabled: boolean; error: string | null; /** otto/mamoru#490 (recovery_kit_copy): the band's sentence. */ lead?: string }) {
   return (

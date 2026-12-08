@@ -129,9 +129,7 @@ export function preparedRemoteGuardianMismatch(row: Pick<AccountRow, 'address' |
 
 /**
  * otto/mamoru#493: a deployed status gets `unusableOwners`: owners of the Safe Mamoru cannot sign with, so the app never
- * counts them as a signing method. Today that is a second passkey named as the account's backup (#496): only its proxy
- * address and kind are kept (account_owner_sets), not its public key or credential, so nothing can deploy or use it.
- * account_owner_sets keeps the last named backup only; an earlier passkey backup replaced by a later one is not listed.
+ * counts them as a signing method. Today that is a second passkey (#496): the app cannot approve with it yet.
  * Anything that does not parse passes through untouched.
  */
 export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_key'>, r: { status: number; text: string; type: string }): Promise<{ status: number; text: string; type: string }> {
@@ -143,11 +141,17 @@ export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_
     return r
   }
   if (typeof body !== 'object' || body === null || (body as { state?: unknown }).state !== 'deployed') return r
+  // Every second passkey this account named, at any stage: the confirmed backup (account_owner_sets), a key kept after
+  // the add (second_passkeys) and any passkey challenge issued (backup_owner_challenges, written before the add can land,
+  // so a passkey on the Safe is never counted in the moment before the Worker records it). Security panel round 2
+  // (coordinator, 8 Dec): a second passkey counts as a signing method only once the app can approve with it; until then
+  // it is listed here, and the panel shows it as added but not usable in Mamoru yet.
   const set = await db.prepare("SELECT backup FROM account_owner_sets WHERE account_key = ? AND backup_kind = 'passkey'").bind(row.account_key).first<{ backup: string }>()
-  // Security panel round 2: a second passkey whose key the browser handed over once the Safe confirmed it (passkeys.ts)
-  // is a signer Mamoru knows.
-  const known = set ? await knownSecondPasskeys(db, row.account_key) : new Set<string>()
-  const unusableOwners = set && isAddress(set.backup, { strict: false }) && !known.has(set.backup.toLowerCase()) ? [set.backup.toLowerCase()] : []
+  const named = await db.prepare("SELECT DISTINCT backup FROM backup_owner_challenges WHERE account_key = ? AND kind = 'passkey'").bind(row.account_key).all<{ backup: string }>()
+  const kept = await knownSecondPasskeys(db, row.account_key)
+  const all = new Set<string>([...(set ? [set.backup] : []), ...(named.results ?? []).map((x) => x.backup), ...kept].filter((a) => isAddress(a, { strict: false })).map((a) => a.toLowerCase()))
+  const owners = Array.isArray((body as { owners?: unknown }).owners) ? ((body as { owners: unknown[] }).owners.filter((o) => typeof o === 'string') as string[]).map((o) => o.toLowerCase()) : []
+  const unusableOwners = owners.filter((o) => all.has(o))
   return { ...r, text: JSON.stringify({ ...(body as Record<string, unknown>), unusableOwners }) }
 }
 

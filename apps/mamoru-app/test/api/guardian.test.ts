@@ -36,6 +36,7 @@ const honestCancel: Built = (safe) => asPrepared(safe, 'cancel', cancelRecoveryT
 
 function world(built: { setup?: Built; cancel?: Built } = {}, at = { t: Date.parse('2026-12-04T10:00:00Z') }, liveFunds = true) {
   const seen: { path: string; method: string; body: Record<string, unknown> }[] = []
+  const state: { statusOwners: string[] } = { statusOwners: [] }
   const operatorFetch = async (url: string, init?: RequestInit) => {
     const path = url.slice(url.indexOf('/api/accounts/'))
     const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
@@ -43,7 +44,7 @@ function world(built: { setup?: Built; cancel?: Built } = {}, at = { t: Date.par
     const ctx = JSON.parse(Buffer.from(String((init?.headers as Record<string, string>)['x-mamoru-account']), 'base64url').toString()) as { address: Address }
     if (path.endsWith('/guardian/prepare')) return Response.json((built.setup ?? honestSetup)(ctx.address, getAddress(String(body.guardian))))
     if (path.endsWith('/guardian/cancel/prepare')) return Response.json((built.cancel ?? honestCancel)(ctx.address, null))
-    if (init?.method === 'GET') return Response.json({ state: 'deployed', safe: ctx.address.toLowerCase(), guardians: [] })
+    if (init?.method === 'GET') return Response.json({ state: 'deployed', safe: ctx.address.toLowerCase(), guardians: [], owners: state.statusOwners })
     return Response.json({ state: 'done', safe: ctx.address })
   }
   const h = harness(() => new Date(at.t), { env: { ...(liveFunds ? { LIVE_FUNDS: '1' } : {}), OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
@@ -53,6 +54,12 @@ function world(built: { setup?: Built; cancel?: Built } = {}, at = { t: Date.par
     h,
     seen,
     at,
+    get statusOwners() {
+      return state.statusOwners
+    },
+    set statusOwners(v: string[]) {
+      state.statusOwners = v
+    },
     async owner(passkey = PASSKEY_A) {
       const res = await register(h, passkey)
       const cookie = sessionCookie(res)
@@ -138,6 +145,7 @@ describe('recovery file as guardian, Worker side (#512)', () => {
     const read = async () => ((await (await o.get()).json()) as { unusableOwners?: string[] }).unusableOwners
     expect(await read()).toEqual([])
     const proxy = getAddress(`0x${'ab'.repeat(20)}`)
+    w.statusOwners = [SIGNER, proxy]
     w.h.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES (?, ?, 'passkey', 'x', 'x')").run(o.accountKey, proxy)
     expect(await read()).toEqual([proxy.toLowerCase()])
     w.h.db.raw.query("UPDATE account_owner_sets SET backup_kind = 'wallet' WHERE account_key = ?").run(o.accountKey)
@@ -259,25 +267,34 @@ describe('security panel round 2, Worker side', () => {
     expect((await call(w, o, 'PUT', 'passkey-backup', { done: true }, '')).status).toBe(401)
   })
 
-  test("a second passkey's key is kept only for the confirmed passkey backup; then it is no longer an unusable owner", async () => {
+  test("a second passkey is never counted yet: unusable from its challenge on (no moment of overcount), and still after its key is kept", async () => {
     const w = world()
     const o = await w.owner()
     const proxy = passkeyOwner(BigInt(PASSKEY_B.x), BigInt(PASSKEY_B.y)).address
     const body = { credentialId: PASSKEY_B.credentialId, x: PASSKEY_B.x, y: PASSKEY_B.y }
-    // Nothing confirmed yet.
+    const unusable = async (owners: string[]) => {
+      w.statusOwners = owners
+      return ((await (await o.get('')).json()) as { unusableOwners?: string[] }).unusableOwners
+    }
+    expect(await unusable([SIGNER, proxy])).toEqual([])
+    // Nothing confirmed yet: the key is not kept.
     expect(await code(await call(w, o, 'POST', 'second-passkey', body))).toBe('SECOND_PASSKEY_NOT_CONFIRMED')
+    // The challenge for its proxy is enough: the add may land before the Worker records the backup.
+    expect((await o.backupPost('/challenge', { address: proxy, kind: 'passkey' })).status).toBe(200)
+    expect(await unusable([SIGNER, proxy])).toEqual([proxy.toLowerCase()])
     w.h.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES (?, ?, 'passkey', 't', 't')").run(o.accountKey, proxy)
-    const unusable = async () => ((await (await o.get('')).json()) as { unusableOwners?: string[] }).unusableOwners
-    expect(await unusable()).toEqual([proxy.toLowerCase()])
     // Another key (its proxy is another address) is refused.
     expect(await code(await call(w, o, 'POST', 'second-passkey', { ...body, x: PASSKEY_A.x, y: PASSKEY_A.y }))).toBe('SECOND_PASSKEY_NOT_CONFIRMED')
     expect((await call(w, o, 'POST', 'second-passkey', { ...body, credentialId: 'no spaces allowed' })).status).toBe(400)
-    const ok = await call(w, o, 'POST', 'second-passkey', body)
-    expect(ok.status).toBe(200)
+    expect((await call(w, o, 'POST', 'second-passkey', body)).status).toBe(200)
     expect(w.h.db.raw.query('SELECT proxy, credential_id FROM second_passkeys WHERE account_key = ?').get(o.accountKey)).toEqual({ proxy: proxy.toLowerCase(), credential_id: PASSKEY_B.credentialId })
-    expect(await unusable()).toEqual([])
+    // Kept, and still not counted: the app cannot approve with it yet.
+    expect(await unusable([SIGNER, proxy])).toEqual([proxy.toLowerCase()])
+    // Only owners on the Safe are listed.
+    expect(await unusable([SIGNER])).toEqual([])
     // A wrong credential id sent first is replaced by the owner's next call (the key is what binds the proxy).
     expect((await call(w, o, 'POST', 'second-passkey', { ...body, credentialId: 'b3RoZXItY3JlZGVudGlhbC0x' })).status).toBe(200)
     expect(w.h.db.raw.query('SELECT credential_id FROM second_passkeys WHERE account_key = ?').get(o.accountKey)).toEqual({ credential_id: 'b3RoZXItY3JlZGVudGlhbC0x' })
   })
+
 })

@@ -19,11 +19,11 @@ import { AreaChart, dayLabel } from '../components/charts.tsx'
 import { TopNav } from '../components/nav.tsx'
 import { EngineLine, historyDot, readHistorySeen, TabHead, tabCopy, TabSkeleton, writeHistorySeen, type Tab } from '../components/tabs.tsx'
 import { StatsContent } from './stats.tsx'
-import { KitBand, SiteFooter } from '../components/site-footer.tsx'
+import { SecurityBand, SiteFooter } from '../components/site-footer.tsx'
 import type { VsIdleView } from '../api/client.ts'
 import { TopActions, TopRow } from '../components/top-row.tsx'
 import { ReportAction } from '../components/report-dialog.tsx'
-import { downloadJson, downloadText, kitFilename } from '../lib/download.ts'
+import { downloadText } from '../lib/download.ts'
 import { useDestination } from '../lib/ens.ts'
 import { decimalsOf, formatUnits, shortHex } from '../lib/format.ts'
 import { belowMinimumOf, cbbtcPrice, ceilCents, DUST_USDC, humanMessage, MIN_ENTRY_USDC, moneyTotal, overCapOf, wholeMoney, split, usd, usdExactInput, usdInput, usdPlain, type Split } from '../lib/money.ts'
@@ -57,12 +57,10 @@ import { LeaveMonadCard } from '../components/leave-monad.tsx'
 import { leaveSteps } from '../lib/leave-monad.ts'
 import { isVaultTarget } from '../lib/policies.ts'
 import { ApprovalBody, ApprovalDialog } from '../components/approval-dialog.tsx'
-import { useKitCopy } from '../lib/kit-copy.ts'
 import { moneyCopy, StuckNote, totalScopeNote, unreadChains } from '../components/money-map.tsx'
 import { TransferRow } from '../components/transfer-row.tsx'
 
 export const homeCopy = {
-  kitFailed: 'Could not save the recovery kit. Try again.',
   total: 'Total value',
   totalTip: 'Everything your account holds on Base and Monad: positions, vault, uncollected fees and money not placed yet.',
   // otto/mamoru#208: the live read failed (the operator unreachable, incident #205); the last snapshot stands in.
@@ -2017,21 +2015,9 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   )
   // #255: through the throttle; a refused one reads nothing and says "Up to date".
   const manual = useThrottledRefresh(refreshAll, funding.dataUpdatedAt)
-  const kit = useMutation({
-    mutationFn: async () => {
-      // The kit is built from stored account data, not the operator (review round 3 of #133): any read of the
-      // address will do, so it stays available while the live read is down.
-      if (!cached) return
-      downloadJson(kitFilename(cached.address), await api.recoveryKit(accountKey))
-      // otto/mamoru#473: the band goes only once the server has the kit as saved; a failed ack keeps it, with the error.
-      await api.ackRecovery(accountKey)
-    },
-    // otto/mamoru#473: the band goes once the server has the kit as saved.
-    onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.session }),
-  })
-  // otto/mamoru#473: the kit band stays until the kit of this account is saved (recovery-ack, kept by the server).
-  const kitCopy = useKitCopy()
-  const kitBand = sessionData?.recoverySaved === false && !kit.isSuccess
+  // Security panel round 2 (coordinator, 8 Dec): the recovery kit band is gone (the kit holds public data only). In its
+  // place, the same band points to Settings > Security until the owner ticks the passkey backup; only where the panel exists.
+  const securityBand = sessionData?.accountSecurity === true && sessionData.passkeyBackup !== true
 
   // otto/mamoru#521, behind the /ops flag deposit_first_empty: an account with nothing in it opens on the deposit. Money
   // seen at its address on another network, or on its way from there, is money: the read WrongNetwork shows (same query).
@@ -2306,7 +2292,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
 
   return (
     <>
-      {kitBand && !example && !quiet ? <KitBand lead={kitCopy.bandLead} onSave={() => kit.mutate()} busy={kit.isPending} disabled={!cached} error={kit.isError ? homeCopy.kitFailed : null} /> : null}
+      {securityBand && !example && !quiet ? <SecurityBand onOpen={openSecurityPanel} /> : null}
     <main className="page home enter" data-tab={tab}>
       <title>{tab === 'portfolio' ? 'Mamoru' : `Mamoru · ${tabCopy[tab].title}`}</title>
       <PullToRefresh onRefresh={() => manual.run({ note: false })} />

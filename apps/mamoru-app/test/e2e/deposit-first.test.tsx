@@ -420,7 +420,7 @@ describe('no Withdraw on an empty account', () => {
       expect(html).toMatch(/class="tr-btn dark"[^>]*data-testid="example-add"/)
       // The header carries no actions in the example.
       expect(head(html)).not.toContain('<button')
-      expect(html).not.toContain('data-testid="kit-band"')
+      expect(html).not.toContain('data-testid="security-band"')
       // The frame's notices (the pending Start's signature among them) stay mounted, hidden and inert; History's table
       // (and its Download) stays mounted hidden, as on every tab.
       expect(html).toMatch(/class="frame-wrap"[^>]*inert=""[^>]*hidden=""/)

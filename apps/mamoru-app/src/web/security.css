@@ -57,3 +57,4 @@
 .sec-help-body ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
 .sec-end { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: 14px; }
 .sec-end .sec-foot { margin: 0; }
+.sec-pending { grid-column: 2; margin-top: 6px; }

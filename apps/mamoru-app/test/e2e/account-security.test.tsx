@@ -142,6 +142,15 @@ describe('the panel', () => {
     expect(html).toMatch(/disabled=""[^>]*data-testid="security-backup-tick"/)
     expect(html).not.toContain('security-no-credential')
   })
+  test('round 2: a second passkey on the Safe that Mamoru cannot approve with yet: shown as added, not counted, not offered again', () => {
+    const st = { ...status(1), unusableOwners: [WALLET.toLowerCase()] }
+    const { html, text } = body(accountSecurity(st, false))
+    expect(html).toContain('data-level="0"')
+    expect(html).toContain('data-testid="security-passkey-pending"')
+    expect(text).toContain(securityCopy.passkeyPendingState)
+    expect(html).not.toContain('security-add-passkey')
+    expect(html).toContain('data-testid="security-add-wallet"')
+  })
   test('a Safe that needs 2 signatures is never offered an add (it would lower the threshold to 1)', () => {
     const s2 = { ...status(1), threshold: '2', methods: { signing: 2, recovery: 0, ok: false } }
     const { html, text } = body(accountSecurity(s2, false))

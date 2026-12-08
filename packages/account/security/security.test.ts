@@ -119,3 +119,11 @@ describe('security notice', () => {
     expect(securityNotice(undefined)).toBeNull()
   })
 })
+
+test('round 2: an owner Mamoru cannot approve with is shown (unusable) and never counted', () => {
+  const W = '0x5a7e000000000000000000000000000000000001'
+  const S = '0x5a7e000000000000000000000000000000000002'
+  const r = accountSecurity({ ...status(), owners: [W, S], unusableOwners: [W] } as never, false)
+  if (!r.known) throw new Error('unknown')
+  expect([r.signing, r.unusable, r.secondSigner]).toEqual([1, 1, false])
+})

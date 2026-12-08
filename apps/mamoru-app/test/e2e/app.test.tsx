@@ -1013,11 +1013,11 @@ describe('live balance down', () => {
     expect(text).not.toContain('0.00 USDC')
     expect(html).toMatch(/<button type="button" class="tr-btn dark" disabled/)
   })
-  test('loaded, then down: Save recovery kit stays available (it does not need the operator)', async () => {
-    // otto/mamoru#473: the kit is the band at the top, shown while it is not saved.
-    const { html } = await renderRoute('/', { ...fixtureSession, recoverySaved: false }, funded, { fundingDown: true, lastBalance })
-    expect(html).not.toMatch(/disabled[^>]*>Save recovery kit/)
-    expect(html).toContain('Save recovery kit')
+  test('loaded, then down: the band to Security stays available (it does not need the operator)', async () => {
+    // Security panel round 2: the recovery kit band became the band to Settings > Security, shown until the backup tick.
+    const { html } = await renderRoute('/', { ...fixtureSession, recoverySaved: false, accountSecurity: true }, funded, { fundingDown: true, lastBalance })
+    expect(html).toContain('data-testid="security-band"')
+    expect(html).not.toMatch(/disabled[^>]*>Open Security/)
   })
   test('never loaded and no snapshot: the error says the money stays on-chain', async () => {
     const { text, html } = await renderHome(fixtureSession, undefined, { fundingDown: true })

@@ -42,6 +42,8 @@ export type AccountSecurity =
       reason: SecurityReason
       /** The Safe's owners Mamoru can sign with (unusable ones left out). */
       signing: number
+      /** Owners on the Safe that Mamoru cannot approve with yet (a second passkey): shown, never counted. */
+      unusable: number
       threshold: number
       /** One owner can be lost and the rest still reach the threshold. */
       secondSigner: boolean
@@ -70,6 +72,7 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
   const unusable = new Set((status.unusableOwners ?? []).map((o) => o.toLowerCase()))
   // Signing methods: owners Mamoru can sign with. An unusable owner still holds a seat but signs nothing.
   const signing = owners.filter((o) => !unusable.has(o)).length
+  const unusableOnSafe = owners.length - signing
   const secondSigner = threshold !== null && threshold >= 1n && BigInt(signing) - threshold >= 1n
   const guardianThreshold = int(status.guardianThreshold)
   const independent = status.guardians.filter((g) => !owners.includes(g.toLowerCase())).length
@@ -93,6 +96,7 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
     level,
     reason,
     signing,
+    unusable: unusableOnSafe,
     threshold: threshold === null ? 0 : Number(threshold),
     secondSigner,
     recoveryFile,
