@@ -19,8 +19,10 @@ export PATH="$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/curren
 
 st="$HOME/.local/state/mamoru-standby"
 # The standby address is local config, not in this public repo (#579): one line `mamoru-standby@<address>`.
-host="${MAMORU_STANDBY_HOST:-$({ tr -d ' \t\r\n' < "$HOME/.config/mamoru-standby/host"; } 2>/dev/null || true)}"
-[[ "$host" =~ ^[a-z_][a-z0-9_-]*@[A-Za-z0-9.:-]+$ ]] || host=""
+# First line only, trailing CR/blanks trimmed; user@host where host may be an ssh_config alias.
+host="${MAMORU_STANDBY_HOST:-$({ head -n1 "$HOME/.config/mamoru-standby/host" | tr -d '\r'; } 2>/dev/null || true)}"
+host="${host%"${host##*[![:space:]]}"}"
+[[ "$host" =~ ^[a-z_][a-z0-9_-]*@[A-Za-z0-9._:-]+$ ]] || host=""
 # No valid host = the VPS counts as unreachable (pre refuses, watch starts nothing); standdown refuses up front.
 [ -n "$host" ] && export MAMORU_STANDBY_HOST="$host"
 key="${MAMORU_STANDBY_KEY:-$HOME/.ssh/mamoru-standby}"
