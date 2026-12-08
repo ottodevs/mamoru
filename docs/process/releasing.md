@@ -36,6 +36,12 @@ ticket ─► branch + worktree ─► pull request ─► CI + independent revi
 | Deploys | the tip of `origin/beta` | the sha that soaked on beta |
 | D1 and operator | **shared with production: real funds** | |
 | Accounts | its own: cookies and the passkey RP ID are scoped to the hostname | |
+| Scheduled jobs (cron) | none | all of them |
+
+Scheduled jobs (the yield ledger pull, stats view, feedback drain, watches) run only in production
+(otto/mamoru#577). Two Workers with different code writing the same D1 tables left rows written by the older code
+and ran every job twice. A change to a scheduled job reaches live data with the production release; it is proven
+before that by tests on D1 fixtures, not by beta writing live rows.
 
 Beta is a canary, not a sandbox. A change that can lose or misstate money is proven on a fork and in tests
 before it reaches beta, not on beta.
