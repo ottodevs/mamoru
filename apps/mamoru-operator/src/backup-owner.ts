@@ -235,6 +235,8 @@ export class BackupOwnerRelay {
     if (g.kind === 'unread') refuse(503, 'BACKUP_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
     if (g.kind === 'none') refuse(409, 'BACKUP_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
     const read = g as Extract<typeof g, { kind: 'safe' }>
+    // A recovery that waits ends with its own owners: nothing is removed under it (the passkey cancels it first).
+    if (read.request) refuse(409, 'RECOVERY_PENDING', 'a recovery is waiting on this account: cancel it first')
     const target: SafeTarget = { chainId: this.deps.chainId, safe: account.safe, role: account.role }
     const step = planRemoveOwner(target, read, owner, this.deps.registry)
     if (step.kind === 'absent') refuse(409, 'SIGNER_ABSENT', 'this signer is not on this Safe')

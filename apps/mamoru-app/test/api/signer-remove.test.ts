@@ -292,4 +292,18 @@ describe('#594: removing a signer (Worker)', () => {
     const s = await o.post('/guardian/remove', sig('g1'))
     expect(await json(s)).toMatchObject({ state: 'done', action: 'remove', status: { guardians: [] } })
   })
+
+  test('an abandoned removal never blocks the account: another owner change spends its nonce, the row is dropped', async () => {
+    const w = world()
+    w.chain.base = { owners: [wallet2, wallet, SIGNER], nonce: 3n }
+    const o = await w.owner()
+    expect((await o.post('/signers/remove/prepare', { owner: wallet })).status).toBe(200)
+    expect(w.removal()).toEqual([{ owner: wallet, state: 'named' }])
+    // never approved; the home changes some other way (an add landed meanwhile)
+    w.chain.base = { owners: [FILE, wallet2, wallet, SIGNER], nonce: 4n }
+    w.h.db.raw.query('UPDATE account_owner_sets SET owners_json = ?').run(JSON.stringify(w.chain.base.owners))
+    w.h.db.raw.query('UPDATE account_owner_sets SET backup = ?').run(FILE)
+    expect((await o.post('/signers/remove/prepare', { owner: wallet2 })).status).toBe(200)
+    expect(w.removal()).toEqual([{ owner: wallet2, state: 'named' }])
+  })
 })

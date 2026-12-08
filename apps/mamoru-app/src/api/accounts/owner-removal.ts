@@ -60,8 +60,8 @@ export async function recordRemoval(db: Db, row: AccountRow, owner: Address, aft
 
 /**
  * A named removal settled against the home Safe, read by the Worker: holding the set without the owner, it ran and is
- * recorded ('done'); holding the set it was named on, it has not run (yet): 'named'. Anything else, or no answer,
- * 'unsettled': nothing may build on the account's owners until it is.
+ * recorded ('done'); holding the set it was named on, it has not run (yet): 'named'. A home that moved otherwise settles
+ * it too (below). No answer: 'unsettled', and nothing may build on the account's owners until it is.
  */
 export async function settleRemoval(env: Env, fetcher: ChainFetch | undefined, row: AccountRow, at: string): Promise<{ state: 'none' | 'done' | 'named' } | { state: 'unsettled'; why: string }> {
   const r = await removalOf(env.DB, row.account_key)
@@ -76,7 +76,17 @@ export async function settleRemoval(env: Env, fetcher: ChainFetch | undefined, r
     return { state: 'done' }
   }
   if (sameOwners(chain, r.before)) return { state: 'named' }
-  return { state: 'unsettled', why: `the home Safe holds ${chain.join(',')}` }
+  // The home moved some other way. The owner gone: the removal ran (with something else since, which the owner-set
+  // settle judges on its own). The owner still there: the Safe's nonce moved past the one the removal was prepared at
+  // (any owner change spends it), so that approval can never run: the row is dropped and nothing waits on it.
+  if (!chain.some((o) => isAddressEqual(o, r.owner))) {
+    await recordRemoval(env.DB, row, r.owner, r.after, at)
+    console.error(`owner removal of ${row.account_key} recorded, the home Safe holds ${chain.join(',')}`)
+    return { state: 'done' }
+  }
+  await env.DB.prepare("DELETE FROM account_owner_removals WHERE account_key = ? AND state = 'named' AND lower(owner) = ?").bind(row.account_key, r.owner.toLowerCase()).run()
+  console.error(`owner removal of ${row.account_key} dropped: it can no longer run, the home Safe holds ${chain.join(',')}`)
+  return { state: 'none' }
 }
 
 /**
