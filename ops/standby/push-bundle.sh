@@ -16,8 +16,8 @@ conf="$HOME/.config/mamoru-standby"
 st="$HOME/.local/state/mamoru-standby"
 # The standby address is local config, not in this public repo (#579): one line `mamoru-standby@<address>`.
 # First line only, trailing CR/blanks trimmed; user@host where host may be an ssh_config alias.
-host="${MAMORU_STANDBY_HOST:-$({ head -n1 "$HOME/.config/mamoru-standby/host" | tr -d '\r'; } 2>/dev/null || true)}"
-host="${host%"${host##*[![:space:]]}"}"
+host="${MAMORU_STANDBY_HOST:-$(head -n1 "$HOME/.config/mamoru-standby/host" 2>/dev/null || true)}"
+host="${host%"${host##*[![:space:]]}"}"   # trailing blanks and a final CR only; an inner CR fails the check below
 [[ "$host" =~ ^[a-z_][a-z0-9_-]*@[A-Za-z0-9._:-]+$ ]] || host=""
 [ -n "$host" ] || { echo "no standby host: set MAMORU_STANDBY_HOST or write ~/.config/mamoru-standby/host" >&2; exit 2; }
 key="${MAMORU_STANDBY_KEY:-$HOME/.ssh/mamoru-standby}"
