@@ -2,7 +2,7 @@ import { createContext, useContext } from 'react'
 import { isValidPriceDivergence } from '../lib/price-divergence.ts'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import type { BackupProof } from '@mamoru/account/backup-owner'
-import type { BackupChallenge, BackupDone, BackupToSign } from '../lib/account-security.ts'
+import type { BackupChallenge, BackupDone, BackupToSign, FollowAnswer, FollowDone } from '../lib/account-security.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
 import type {
   ApiError,
@@ -166,6 +166,9 @@ export type ApiClient = {
   backupOwnerChallenge(accountKey: string, body: { address: string; kind: 'wallet' | 'passkey' }): Promise<BackupChallenge>
   backupOwnerPrepare(accountKey: string, body: { nonce: string; proof: BackupProof }): Promise<BackupToSign>
   backupOwner(accountKey: string, sig: OwnerSignature): Promise<BackupDone>
+  /** otto/mamoru#508: the same add on the account's other Safes (Monad design C, Ethereum), once Base has it. */
+  backupOwnerFollow(accountKey: string, body: { chainId: number }): Promise<FollowAnswer>
+  backupOwnerFollowSubmit(accountKey: string, body: OwnerSignature & { chainId: number }): Promise<FollowDone>
   /** otto/mamoru#512: the passkey cancels a recovery that waits. */
   guardianCancelPrepare(accountKey: string): Promise<GuardianToSign>
   guardianCancel(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
@@ -295,6 +298,8 @@ export const httpClient: ApiClient = {
   backupOwnerChallenge: (k, body) => post<BackupChallenge>(acct(k, 'backup-owner/challenge'), body),
   backupOwnerPrepare: (k, body) => post<BackupToSign>(acct(k, 'backup-owner/prepare'), body),
   backupOwner: (k, sig) => post<BackupDone>(acct(k, 'backup-owner'), sig),
+  backupOwnerFollow: (k, body) => post<FollowAnswer>(acct(k, 'backup-owner/follow'), body),
+  backupOwnerFollowSubmit: (k, body) => post<FollowDone>(acct(k, 'backup-owner/follow/submit'), body),
   guardianCancelPrepare: (k) => post<GuardianToSign>(acct(k, 'guardian/cancel/prepare')),
   guardianCancel: (k, sig) => post<{ state: 'done'; status: GuardianStatusJson }>(acct(k, 'guardian/cancel'), sig),
   recoveryRequests: (k) => request<RecoveryRequestsView>(acct(k, 'recovery-requests')),

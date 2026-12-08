@@ -51,6 +51,8 @@ function world(built: Built = honest, at = { t: Date.parse('2026-12-03T10:00:00Z
   const chainFetch = async (_url: string, init: RequestInit) => {
     chain.asked += 1
     const req = JSON.parse(String(init.body)) as { id: number; method: string }
+    // otto/mamoru#508: the Worker's own read of the account's Safe on Ethereum (ETH_RPC_DEFAULT): none there.
+    if (!_url.includes('base-rpc')) return Response.json({ jsonrpc: '2.0', id: req.id, result: req.method === 'eth_chainId' ? '0x01' : req.method === 'eth_blockNumber' ? '0x64' : '0x' })
     if (!chain.owners || req.method !== 'eth_call') return new Response('down', { status: 503 })
     return Response.json({ jsonrpc: '2.0', id: req.id, result: encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.owners }) })
   }

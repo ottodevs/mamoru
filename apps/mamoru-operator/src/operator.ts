@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { concat, decodeErrorResult, decodeFunctionData, decodeFunctionResult, encodeAbiParameters, encodeFunctionData, pad, parseAbi, parseAbiItem, parseEventLogs, getAddress, isAddress, isAddressEqual, keccak256, stringToHex, toFunctionSelector, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { BASE_CHAIN_ID, chainOf, isChainId, overCap, ReasonError, type AccountContext, type AccountSavings, type Address, type MonadSellInput, type RemoteSpec, type ReturnHomeInput, type ReturnHomeStatus, type StopInput, type WhatsNew, type FundingView, type MoneyChain, type MoneyInFlight, type MoneyMap, type OpView, type OwnerSignature, type OwnerTxToSign, type PriceDivergenceLeg, type PriceDivergenceWarning, type TransferPlan, type TransferRequest, type WithdrawAsset } from '@mamoru/domain'
-import { address, baseRegistry, uniswapV3PoolAbi, tokenMessengerV2Abi, entry, entryPointV07Abi, isDeployed, erc20Abi, mamoruActionPolicyV2Abi, monadRegistry, moduleRegistryAbi, nonfungiblePositionManagerAbi, registryFor, safeAbi, safe7579Abi, smartSessionAbi, type Registry, type RegistryName } from '@mamoru/registry'
+import { address, baseRegistry, ethereumRegistry, uniswapV3PoolAbi, tokenMessengerV2Abi, entry, entryPointV07Abi, isDeployed, erc20Abi, mamoruActionPolicyV2Abi, monadRegistry, moduleRegistryAbi, nonfungiblePositionManagerAbi, registryFor, safeAbi, safe7579Abi, smartSessionAbi, type Registry, type RegistryName } from '@mamoru/registry'
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
 import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, readUserOpEvent, restoreHistoryCursor, senderNotEoa, type HistoryCursor, type ObserveInput, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
@@ -82,7 +82,10 @@ import type { AccountState, ArmedActivation, RemoteSafeRecord, StateStore, Store
 import { poolDepthFor, type PoolDepthCache } from './pool-depth.ts'
 import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats.ts'
 import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
-import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody, type BackupSubmitBody } from './backup-owner.ts'
+import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody, type BackupRelayDeps, type BackupSubmitBody } from './backup-owner.ts'
+import { followerState, ownerAddsFor, readSafe as readOwners, type OwnerClient } from '@mamoru/account/backup-owner'
+import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
+import { webAuthnSigner } from '@mamoru/account/safe'
 import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
 import { readGuardian, RECOVERY_MODULE_CHAINS, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
 import { requestWaits, stepWatch, type RecoveriesView } from './recovery-watch.ts'
@@ -505,6 +508,15 @@ const RELAYABLE_KINDS = new Set<string>(['activate', 'renew', 'migrate-v4'])
 const REREGISTER_MS = 600_000
 /** otto/mamoru#348: Ethereum, the chain of a V4 home's sibling (CCTP domain 0). */
 const ETHEREUM_CHAIN_ID = 1
+
+/** otto/mamoru#508: what the operator needs of BridgeOut to add an owner on the account's Safe on Ethereum. */
+export type SiblingBackupPort = {
+  client: PublicClient
+  relayer: () => Address
+  send: BackupRelayDeps['send']
+  /** An owner transaction of the account's Safe on Ethereum may be signed or on its way. */
+  busy(accountKey: string): Promise<boolean>
+}
 /** otto/mamoru#348: what the readiness step asks of the Monad operator. */
 type RemoteReadyPeer = NonNullable<NonNullable<OperatorConfig['remotePeers']>[number]>
 /**
@@ -1434,12 +1446,20 @@ export class Operator {
   /** otto/mamoru#212: USDC on its way to an account's Safe from Ethereum (bridge-out), counted in its exposure. Set at boot. */
   bridgeInFlight: ((accountKey: string) => bigint) | null = null
   /**
-   * otto/mamoru#507: the account has a V4 sibling on Ethereum set up or on its way (BridgeOut's journal). Set at boot. Its
-   * owners would have to change in the same order as the home's, which this operator does not relay yet: no backup then.
+   * otto/mamoru#507: the account has a V4 sibling on Ethereum set up or on its way (BridgeOut's journal). Set at boot.
+   * otto/mamoru#508: its owners follow the home's through `siblingBackup`; without that port a sibling still refuses a backup.
    */
   siblingStarted: ((accountKey: string) => boolean) | null = null
+  /**
+   * otto/mamoru#508: the account's Safe on Ethereum (the home's address there: a V4 sibling, or the Safe a move from
+   * Ethereum deployed), as BridgeOut sees it. Set at boot where BridgeOut runs. `busy`: an owner transaction of that Safe
+   * may be signed or on its way (a sibling setup, a conversion, a move), so no owner add is prepared beside it.
+   */
+  siblingBackup: SiblingBackupPort | null = null
   /** otto/mamoru#507: the backup owner relay on this chain, made on first use. */
   private backupRelay: BackupOwnerRelay | null = null
+  /** otto/mamoru#508: the relay of the same add on the account's Safe on Ethereum, made on first use. */
+  private siblingRelay: BackupOwnerRelay | null = null
   /** otto/mamoru#498: accounts already alerted for a backup add unsettled too long (once per boot). */
   private readonly backupInFlightAlerted = new Set<string>()
   private guardianRelayHeld: GuardianRelay | null = null
@@ -2050,7 +2070,8 @@ export class Operator {
    * persisted) holds it too, across restarts, until tickBackupInFlight or the next backup request settles it.
    */
   ownerSetLock(accountKey: string): (() => void) | null {
-    if (this.ownerSetHeld.has(accountKey) || this.store.state.accounts[accountKey]?.backupInFlight) return null
+    const acc = this.store.state.accounts[accountKey]
+    if (this.ownerSetHeld.has(accountKey) || acc?.backupInFlight || acc?.siblingBackupInFlight) return null
     // otto/mamoru#497: a relayed recovery changes the owners after its wait: nothing else changes them, or sets up a Safe
     // on another chain from the old set, until the chain shows it done or cancelled (tickGuardianRecoveries).
     const held = this.store.state.accounts[accountKey]
@@ -2071,11 +2092,20 @@ export class Operator {
   private async backupGate(acc: AccountState): Promise<{ code: string; message: string } | null> {
     // otto/mamoru#508: one owner change at a time: the remote's move to the last one finishes first.
     if (acc.oneAuth?.ownerMove) return { code: 'BACKUP_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
-    if (acc.remote) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with a Safe on another network' }
-    if (this.siblingStarted?.(acc.accountKey)) return { code: 'BACKUP_NOT_OFFERED_SIBLING', message: 'a backup cannot be added yet to an account with its Safe on Ethereum set up' }
+    if (acc.remote) {
+      // otto/mamoru#508: a design-C Safe on Monad follows the home with the same add, relayed by the Monad operator once
+      // the home has it (the Worker refuses a new add on Base while that Safe is behind). Only once it runs: a Safe still
+      // being set up is checked against the owners it was created with.
+      if (isV4RemoteSpec(acc.remote.spec)) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with a Safe on another network' }
+      if (!acc.remote.ready) return { code: 'BACKUP_BUSY', message: 'your Safe on another network is still being set up: try again later' }
+    }
+    // otto/mamoru#508: the account's Safe on Ethereum follows the home too (followerBackup); never beside an owner
+    // transaction of its own, and never while it is behind the home (one owner change at a time).
+    const sibling = await this.siblingFollowGate(acc)
+    if (sibling) return sibling
     if (!this.onV4(acc)) {
       // Design C provisions a remote with the owners recorded at approval: not before that path follows a changed set.
-      if (this.enginePolicyOf(acc).remoteBuckets?.length) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with savings on another network' }
+      if (this.enginePolicyOf(acc).remoteBuckets?.length && !acc.remote?.ready) return { code: 'BACKUP_NOT_OFFERED_REMOTE', message: 'a backup cannot be added yet to an account with savings on another network' }
       return null
     }
     // otto/mamoru#508: a V4 account's remote on Monad follows the new owners (owner-move.ts): its funds come home, V4
@@ -2088,6 +2118,28 @@ export class Operator {
     // Its remote's readiness flow or a return home on its way: one thing at a time.
     if (this.readyBusy.has(acc.accountKey) || acc.oneAuth?.remoteReady || this.cfg.returnHome!.busy(acc.accountKey)) return { code: 'BACKUP_BUSY', message: 'Mamoru is moving funds between your Safes right now: try again in a few minutes' }
     return null
+  }
+
+  /**
+   * otto/mamoru#508: why the home cannot take a new owner because of its Safe on Ethereum, or null. A sibling journal row
+   * without BridgeOut here (it cannot be followed), an owner transaction there on its way, a Safe there behind the home
+   * or holding other owners, or one that cannot be read: refused, fail closed. Not deployed there: its setup adds the
+   * home's owners itself (bridge-out.ts siblingAdds).
+   */
+  private async siblingFollowGate(acc: AccountState): Promise<{ code: string; message: string } | null> {
+    const port = this.siblingBackup
+    // Without BridgeOut here the Safe on Ethereum cannot be read: an account that has one, or may (in the sibling's scope),
+    // takes no new owner on Base (fail closed).
+    if (!port) return this.siblingStarted?.(acc.accountKey) || (this.cfg.chainId === BASE_CHAIN_ID && this.siblingInScope(acc.ctx)) ? { code: 'BACKUP_NOT_OFFERED_SIBLING', message: 'your Safe on Ethereum cannot be checked right now: no signer was added' } : null
+    if (await port.busy(acc.accountKey)) return { code: 'BACKUP_BUSY', message: 'your Safe on Ethereum is being updated right now: try again in a few minutes' }
+    const home = await this.homeOwnersOnChain(acc.ctx)
+    if (!home) return { code: 'BACKUP_READ_UNAVAILABLE', message: 'your Safe could not be read just now: nothing was prepared, try again in a minute' }
+    const f = followerState(await readOwners(port.client as unknown as OwnerClient, acc.ctx.address as Address), home)
+    if (f.state === 'in-sync' || f.state === 'not-deployed') return null
+    if (f.state === 'behind') return { code: 'BACKUP_FOLLOWERS_BEHIND', message: 'finish adding your last signer on Ethereum first' }
+    if (f.state === 'unread') return { code: 'BACKUP_READ_UNAVAILABLE', message: 'your Safe on Ethereum could not be read just now: nothing was prepared, try again in a minute' }
+    logErr(`[alert] backup-owner ${acc.accountKey.slice(0, 8)}: the Safe on Ethereum holds owners the home does not follow`, undefined)
+    return { code: 'BACKUP_FOLLOWER_DIVERGED', message: 'your Safe on Ethereum has other owners than your Safe on Base: nothing was prepared, and the team was alerted' }
   }
 
   private backupOwnerRelay(): BackupOwnerRelay {
@@ -2125,6 +2177,44 @@ export class Operator {
     return this.backupRelay
   }
 
+  /** otto/mamoru#508: the relay of the add on the account's Safe on Ethereum (BridgeOut's client and relayer). */
+  private siblingOwnerRelay(): BackupOwnerRelay {
+    const port = this.siblingBackup
+    if (!port) throw new HttpError(409, 'BACKUP_NOT_OFFERED_SIBLING', 'your Safe on Ethereum cannot take a signer through Mamoru yet')
+    this.siblingRelay ??= new BackupOwnerRelay({
+      chainId: ETHEREUM_CHAIN_ID,
+      registry: ethereumRegistry,
+      // Two Ethereum blocks (12 s each) under the head, as BACKUP_CONFIRM_SECONDS is a few blocks on Base.
+      confirmations: 2n,
+      client: port.client,
+      relayer: port.relayer,
+      send: port.send,
+      inFlight: {
+        get: (k) => this.store.state.accounts[k]?.siblingBackupInFlight,
+        set: (k, rec) => {
+          const acc = this.store.state.accounts[k]
+          if (!acc) throw new Error(`backup-owner: no account ${k.slice(0, 8)} to record the add in flight on`)
+          const before = acc.siblingBackupInFlight
+          acc.siblingBackupInFlight = rec
+          try {
+            this.store.save()
+          } catch (e) {
+            if (before) acc.siblingBackupInFlight = before
+            else delete acc.siblingBackupInFlight
+            throw e
+          }
+        },
+        clear: (k) => {
+          const acc = this.store.state.accounts[k]
+          if (!acc?.siblingBackupInFlight) return
+          delete acc.siblingBackupInFlight
+          this.store.save()
+        },
+      },
+    })
+    return this.siblingRelay
+  }
+
   /**
    * otto/mamoru#508: after a backup landed on the home, V4 no longer holds the remote ready (the home's owners hash
    * changed): the engine stops bridging to it now, and the remote's move to the new owners starts at the next pass of
@@ -2144,10 +2234,15 @@ export class Operator {
    * Landed: the same follow-up as a confirmed submit. Still pending: refused.
    */
   private async settleBackupInFlight(acc: AccountState): Promise<void> {
-    if (!acc.backupInFlight) return
-    const out = await this.backupOwnerRelay().resolveInFlight(acc.accountKey)
-    if (out?.kind === 'landed') this.backupLanded(acc)
-    if (out?.kind === 'pending') throw new HttpError(409, 'BACKUP_PENDING', 'your last backup add is not confirmed yet: try again in a few minutes')
+    if (acc.backupInFlight) {
+      const out = await this.backupOwnerRelay().resolveInFlight(acc.accountKey)
+      if (out?.kind === 'landed') this.backupLanded(acc)
+      if (out?.kind === 'pending') throw new HttpError(409, 'BACKUP_PENDING', 'your last backup add is not confirmed yet: try again in a few minutes')
+    }
+    if (acc.siblingBackupInFlight && this.siblingBackup) {
+      const out = await this.siblingOwnerRelay().resolveInFlight(acc.accountKey)
+      if (out?.kind === 'pending') throw new HttpError(409, 'BACKUP_PENDING', 'your last signer add on Ethereum is not confirmed yet: try again in a few minutes')
+    }
   }
 
   /**
@@ -2168,6 +2263,18 @@ export class Operator {
         logErr(`[alert] backup-owner ${acc.accountKey.slice(0, 8)}: add ${rec.safeTxHash} (tx ${rec.hash}, relayer nonce ${rec.relayerNonce}) unsettled since ${rec.at}; owner changes held (${out.why})`, undefined)
       }
     }
+    // otto/mamoru#508: the same for an add on the account's Safe on Ethereum.
+    if (!this.siblingBackup) return
+    for (const acc of Object.values(this.store.state.accounts)) {
+      const rec = acc.siblingBackupInFlight
+      if (!rec) continue
+      const out = await this.siblingOwnerRelay().settleInFlight(acc.accountKey).catch((e: unknown) => ({ kind: 'pending' as const, why: e instanceof Error ? e.message : String(e) }))
+      if (out?.kind === 'landed') console.log(`[backup-owner] ${acc.accountKey.slice(0, 8)} ${rec.safe} on Ethereum add ${rec.safeTxHash} confirmed later: owners now ${out.owners.length}`)
+      else if ((out?.kind === 'exhausted' || (out?.kind === 'pending' && Date.now() - Date.parse(rec.at) > BACKUP_IN_FLIGHT_ALERT_MS)) && !this.backupInFlightAlerted.has(`1:${acc.accountKey}`)) {
+        this.backupInFlightAlerted.add(`1:${acc.accountKey}`)
+        logErr(`[alert] backup-owner ${acc.accountKey.slice(0, 8)}: add on Ethereum ${rec.safeTxHash} (tx ${rec.hash}, relayer nonce ${rec.relayerNonce}) unsettled since ${rec.at}; owner changes held (${out.why})`, undefined)
+      }
+    }
   }
 
   private backupRefusal(e: unknown): never {
@@ -2176,23 +2283,81 @@ export class Operator {
   }
 
   /**
+   * otto/mamoru#508: which Safe of the account a backup request is about. The home on Base (its own proof checked by the
+   * relay); the account's design-C Safe on Monad, asked of the Monad operator under its own remote context; or the
+   * account's Safe on Ethereum (`chainId: 1` on a Base home), relayed here through BridgeOut. A following Safe only ever
+   * adds the home's newest owner so that it ends with the home's set (the relay checks `intendedOwners`).
+   */
+  private backupTarget(ctx: AccountContext, chainId: unknown): 'home' | 'remote' | 'sibling' {
+    if (ctx.remote) {
+      if (isV4RemoteSpec(ctx.remote)) throw new HttpError(409, 'BACKUP_NOT_OFFERED_REMOTE', 'add the backup from your account on Base')
+      return 'remote'
+    }
+    if (chainId === undefined || chainId === null || chainId === this.cfg.chainId) return 'home'
+    if (chainId === ETHEREUM_CHAIN_ID && this.cfg.chainId === BASE_CHAIN_ID) return 'sibling'
+    throw new HttpError(400, 'BAD_REQUEST', 'that network is not one of your Safes')
+  }
+
+  /**
+   * otto/mamoru#508: why a following Safe cannot take the add now, or null (the relay plans the rest from chain reads).
+   * `owners`: the set the add would leave it with (the prepare's intendedOwners, the held prepare's expected set at the
+   * submit). It must be the home's set on Base now, read here, never taken from the request: a signer Base does not hold
+   * (never added, or removed since) is not added anywhere else.
+   */
+  private async followGate(acc: AccountState, ctx: AccountContext, target: 'remote' | 'sibling', owners: Address[] | null): Promise<{ code: string; message: string } | null> {
+    if (acc.oneAuth?.ownerMove) return { code: 'BACKUP_BUSY', message: 'your account is still being updated after its last owner change: try again later' }
+    if (target === 'sibling') {
+      if (!this.siblingBackup) return { code: 'BACKUP_NOT_OFFERED_SIBLING', message: 'your Safe on Ethereum cannot take a signer through Mamoru yet' }
+      if (await this.siblingBackup.busy(acc.accountKey)) return { code: 'BACKUP_BUSY', message: 'your Safe on Ethereum is being updated right now: try again in a few minutes' }
+    }
+    if (!owners) return null
+    const home = target === 'sibling' ? await this.homeOwnersOnChain(acc.ctx) : await this.designCHomeOwners(ctx)
+    if (!home) return { code: 'BACKUP_READ_UNAVAILABLE', message: 'your Safe on Base could not be read just now: nothing was changed, try again in a minute' }
+    if (!sameOwnerList(home, owners)) return { code: 'BACKUP_ORDER_MISMATCH', message: 'this Safe would not end with the same owners, in the same order, as your Safe on Base: nothing was changed' }
+    return null
+  }
+
+  /**
+   * otto/mamoru#508, on the remote's chain: the owners of a design-C account's home on Base now. The home is the plain
+   * Safe of the same keys (a design-C account has no guardian and was not created on V4), read through the home client;
+   * null when this operator has none or the read fails (the add is then refused).
+   */
+  private async designCHomeOwners(ctx: AccountContext): Promise<Address[] | null> {
+    const client = this.cfg.homeClient
+    if (!client || ctx.guardian) return null
+    try {
+      const home = counterfactualAddress(accountSetup(ctx.owners as Address[], BigInt(ctx.saltNonce), webAuthnSigner(BigInt(ctx.passkey.x), BigInt(ctx.passkey.y), baseRegistry)), baseRegistry)
+      const owners = (await client.readContract({ address: home, abi: safeAbi, functionName: 'getOwners' })) as Address[]
+      return owners.length ? owners.map((o) => getAddress(o)) : null
+    } catch {
+      return null
+    }
+  }
+
+  private relayFor(target: 'home' | 'remote' | 'sibling'): BackupOwnerRelay {
+    return target === 'sibling' ? this.siblingOwnerRelay() : this.backupOwnerRelay()
+  }
+
+  /**
    * otto/mamoru#507: POST backup-owner/prepare. The Worker checked the backup's proof against a nonce it issued and
-   * consumed; here the Safe is read and the one transaction a backup needs is built and held. Home Safes only for now
-   * (a remote or sibling is refused by the gate above, before any of its owners could differ from the home's).
+   * consumed; here the Safe is read and the one transaction a backup needs is built and held. otto/mamoru#508: also the
+   * same add on a Safe of the account on another chain (backupTarget), once the home has it.
    */
   async prepareBackupOwner(ctx: AccountContext, body: BackupPrepareBody): Promise<BackupOwnerToSign> {
     this.assertLive()
+    const target = this.backupTarget(ctx, body?.chainId)
     const { acc, live } = this.account(ctx, { readOnly: true })
-    if (ctx.remote) throw new HttpError(409, 'BACKUP_NOT_OFFERED_REMOTE', 'add the backup from your account on Base')
     await this.settleBackupInFlight(acc)
     // otto/mamoru#539: held for the prepare too. A prepare that read the Safe while a submit was between its reads and its
     // send would build on owners about to change, and the Worker would name its backup over the one being sent.
     const release = this.ownerSetLock(ctx.accountKey)
     if (!release) throw new HttpError(409, 'BACKUP_BUSY', 'your account is being updated, try again in a minute')
     try {
-      const gate = await this.backupGate(acc)
-      if (gate) throw new HttpError(409, gate.code, gate.message)
-      return await this.backupOwnerRelay().prepare({ accountKey: ctx.accountKey, safe: live.safe, role: 'home', webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
+      const intended = Array.isArray(body?.intendedOwners) && body.intendedOwners.every((o) => typeof o === 'string' && isAddress(o, { strict: false })) ? (body.intendedOwners as string[]).map((o) => getAddress(o) as Address) : null
+      if (target !== 'home' && !intended) throw new HttpError(409, 'BACKUP_HOME_FIRST', 'add the backup on Base first')
+      const gate = target === 'home' ? await this.backupGate(acc) : await this.followGate(acc, ctx, target, intended)
+      if (gate) throw new HttpError(gate.code === 'BACKUP_READ_UNAVAILABLE' ? 503 : 409, gate.code, gate.message)
+      return await this.relayFor(target).prepare({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
     } finally {
       release()
     }
@@ -2201,19 +2366,33 @@ export class Operator {
   /** otto/mamoru#507: POST backup-owner. The passkey's signature over the held add; the gate is asked again before the send. */
   async submitBackupOwner(ctx: AccountContext, body: BackupSubmitBody): Promise<BackupOwnerDone> {
     this.assertLive()
+    const target = this.backupTarget(ctx, body?.chainId)
     const { acc, live } = this.account(ctx, { readOnly: true })
-    if (ctx.remote) throw new HttpError(409, 'BACKUP_NOT_OFFERED_REMOTE', 'add the backup from your account on Base')
     await this.settleBackupInFlight(acc)
     // Held from the gate to the confirmed add (or, sent and unconfirmed, until the chain settles it: backupInFlight): a
     // remote registration or a sibling setup cannot start in between.
     const release = this.ownerSetLock(ctx.accountKey)
     if (!release) throw new HttpError(409, 'BACKUP_BUSY', 'your account is being updated, try again in a minute')
     try {
-      const gate = await this.backupGate(acc)
-      if (gate) throw new HttpError(409, gate.code, gate.message)
-      const done = await this.backupOwnerRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, role: 'home', webauthn: live.webauthn }, body).catch((e) => this.backupRefusal(e))
-      console.log(`[backup-owner] ${ctx.accountKey.slice(0, 8)} ${live.safe} owners now ${done.owners.length}${done.txHash ? ` tx ${done.txHash}` : ''}`)
-      this.backupLanded(acc)
+      // otto/mamoru#508: a follower's held add is checked against the home's set on Base once more, right before the send.
+      const expected = target === 'home' ? null : this.relayFor(target).expectedOf(ctx.accountKey, body?.prepareId)
+      if (target !== 'home' && !expected) throw new HttpError(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
+      const gate = target === 'home' ? await this.backupGate(acc) : await this.followGate(acc, ctx, target, expected)
+      if (gate) throw new HttpError(gate.code === 'BACKUP_READ_UNAVAILABLE' ? 503 : 409, gate.code, gate.message)
+      // otto/mamoru#508: the home's owners on Base once more, right before the send: a signer removed there since is not sent.
+      // Accepted (narrowed, not closed): a removal on Base between this read and the broadcast, by the owner while their
+      // own approval is being sent elsewhere (docs/backup-owner-in-flight.md).
+      const beforeSend =
+        target === 'home'
+          ? undefined
+          : async (want: Address[]) => {
+              const home = target === 'sibling' ? await this.homeOwnersOnChain(acc.ctx) : await this.designCHomeOwners(ctx)
+              if (!home) throw new BackupOwnerRefusal(503, 'BACKUP_READ_UNAVAILABLE', 'your Safe on Base could not be read just now: nothing was sent, try again in a minute')
+              if (!sameOwnerList(home, want)) throw new BackupOwnerRefusal(409, 'BACKUP_ORDER_MISMATCH', 'your Safe on Base changed: nothing was sent')
+            }
+      const done = await this.relayFor(target).submit({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn, ...(beforeSend ? { beforeSend } : {}) }, body).catch((e) => this.backupRefusal(e))
+      console.log(`[backup-owner] ${ctx.accountKey.slice(0, 8)} ${live.safe} on ${done.chainId} owners now ${done.owners.length}${done.txHash ? ` tx ${done.txHash}` : ''}`)
+      if (target === 'home') this.backupLanded(acc)
       return done
     } finally {
       release()
@@ -10393,7 +10572,10 @@ export class Operator {
     if (block === null) throw new HttpError(503, 'DEPLOY_PENDING_VISIBILITY', 'the Safe was created; the chain does not show it yet: it is retried')
     let checked: string | null
     try {
-      checked = await this.remoteChecks(live.safe, ctx.owners as Address[], r ? r.permissionIds : [r4!.permissionId], block)
+      // otto/mamoru#508: a design-C Safe that followed its home's owner adds also passes, checked against Base's owners
+      // read live here (nothing persisted for it); never with an owner Base does not hold now.
+      const home = v4 ? null : await this.designCHomeOwners(ctx)
+      checked = await this.remoteChecks(live.safe, ctx.owners as Address[], r ? r.permissionIds : [r4!.permissionId], block, home)
     } catch (e) {
       // Only a read the provider could not answer (no data yet, a node behind the block, a timeout, a failed exchange) is
       // retried; anything else (a revert, a decode error) fails as before.
@@ -10450,11 +10632,18 @@ export class Operator {
   }
 
   /** Why `safe` is not the committed Safe at `block`, or null: owners, threshold 1, SmartSession, every session enabled. */
-  private async remoteChecks(safe: Address, owners: Address[], permissionIds: readonly Hex[], block: bigint): Promise<string | null> {
+  /**
+   * `home`: otto/mamoru#508, the design-C account's home owners on Base read live now. The Safe passes with the owners it
+   * was created with, or with owners added in front of them (Safe puts a new owner first) when every one of them is an
+   * owner on Base now: the live Base set itself, or an earlier one on the way to it.
+   */
+  private async remoteChecks(safe: Address, owners: Address[], permissionIds: readonly Hex[], block: bigint, home: Address[] | null = null): Promise<string | null> {
     const read = <T,>(args: Parameters<PublicClient['readContract']>[0]) => this.client.readContract({ ...args, blockNumber: block } as never) as Promise<T>
     const got = await read<Address[]>({ address: safe, abi: safeAbi, functionName: 'getOwners' })
     const want = new Set(owners.map((o) => o.toLowerCase()))
-    if (got.length !== want.size || !got.every((o) => want.has(o.toLowerCase()))) return `owners ${got.join(',')}`
+    const asCreated = got.length === want.size && got.every((o) => want.has(o.toLowerCase()))
+    const followed = !!home && got.length > owners.length && ownerAddsFor(got, owners) !== null && got.every((o) => home.some((h) => isAddressEqual(h, o)))
+    if (!asCreated && !followed) return `owners ${got.join(',')}`
     if ((await read<bigint>({ address: safe, abi: safeAbi, functionName: 'getThreshold' })) !== 1n) return 'threshold'
     if (!(await read<boolean>({ address: safe, abi: safe7579Abi, functionName: 'isModuleInstalled', args: [1n, address('SmartSession', this.cfg.registry), '0x'] }))) return 'SmartSession not installed'
     for (const id of permissionIds) {

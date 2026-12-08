@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, getAddress, pad, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { secondsToBlocks, type Address } from '@mamoru/domain'
-import { address, baseRegistry, safeAbi } from '@mamoru/registry'
+import { address, baseRegistry, ethereumRegistry, monadRegistry, safeAbi, type Registry } from '@mamoru/registry'
 import { backupOwnerChallenge, isAddOwnerOnly } from '@mamoru/account/backup-owner'
 import { encodeWebAuthnSignature } from '@mamoru/account/live'
 import { passkeyOwner, passkeyProofChallenge } from '@mamoru/account/passkey-owner'
@@ -48,7 +48,7 @@ function assertion(key: SoftwarePasskey, safeTxHash: Hex, prepareId: string, nam
  * sendFails: 'before' nothing is signed; 'after' the add lands and the receipt wait fails; 'unmined' it is signed and
  * broadcast, the receipt wait fails and nothing is mined yet (`mine()` lands it later, `useRelayerNonce()` drops it).
  */
-function world(o: { owners?: Address[]; threshold?: bigint; code?: boolean; simulate?: boolean; sendFails?: 'before' | 'after' | 'unmined'; unreadable?: boolean } = {}) {
+function world(o: { owners?: Address[]; threshold?: bigint; code?: boolean; simulate?: boolean; sendFails?: 'before' | 'after' | 'unmined'; unreadable?: boolean; chainId?: number; registry?: Registry } = {}) {
   const safe = { owners: o.owners ?? [SIGNER], threshold: o.threshold ?? 1n, nonce: 3n, code: o.code ?? true }
   /** `gate`: the next head read waits on it (a read that answers late); `stalled`: no block is produced while a submit waits; `readAt`: the blocks the in-flight reads asked for. */
   const chain = { block: 100n, relayerNonce: 7, unreadable: o.unreadable ?? false, gate: null as Promise<void> | null, stalled: false, slept: 0, readAt: [] as bigint[] }
@@ -97,8 +97,10 @@ function world(o: { owners?: Address[]; threshold?: bigint; code?: boolean; simu
     safe.nonce += 1n
   }
   const relay = new BackupOwnerRelay({
-    chainId: 8453,
-    registry: baseRegistry,
+    chainId: o.chainId ?? 8453,
+    registry: o.registry ?? baseRegistry,
+    // otto/mamoru#508: another chain's depth in blocks differs; these tests mine past it at once.
+    ...(o.chainId && o.chainId !== 8453 ? { confirmations: 0n } : {}),
     client,
     relayer: () => RELAYER,
     now: () => now,
@@ -249,6 +251,34 @@ describe('backup owner relay, operator side (#507)', () => {
     expect(await refusal(world().relay.prepare(remote, { ...(await proofFor()), intendedOwners: [SIGNER, backupKey.address] }))).toBe('BACKUP_ORDER_MISMATCH')
     const ok = await world().relay.prepare(remote, { ...(await proofFor()), intendedOwners: [backupKey.address, SIGNER] })
     expect(ok.expectedOwners).toEqual([backupKey.address, SIGNER])
+  })
+
+  test('#508: a following Safe (Monad design C, Ethereum) adds the home\'s newest owner with no proof of its own, the passkey signing that chain\'s hash', async () => {
+    for (const [chainId, registry, role] of [[143, monadRegistry, 'remote'], [1, ethereumRegistry, 'sibling']] as const) {
+      const w = world({ chainId, registry })
+      const follower: BackupAccount = { ...account, role }
+      const p = await w.relay.prepare(follower, { backup: backupKey.address, intendedOwners: [backupKey.address, SIGNER] })
+      expect(p.chainId).toBe(chainId)
+      expect(p.expectedOwners).toEqual([backupKey.address, SIGNER])
+      // the same tx on Base hashes differently: a Base signature does not pass here
+      const base = await world().relay.prepare(account, await proofFor())
+      expect(base.safeTxHash).not.toBe(p.safeTxHash)
+      expect(await refusal(w.relay.submit(follower, assertion(passkey, base.safeTxHash, p.prepareId)))).toBe('BAD_SIGNATURE')
+      const q = await w.relay.prepare(follower, { backup: backupKey.address, intendedOwners: [backupKey.address, SIGNER] })
+      const done = await w.relay.submit(follower, assertion(passkey, q.safeTxHash, q.prepareId))
+      expect(done).toMatchObject({ state: 'done', chainId, owners: [backupKey.address, SIGNER] })
+      // in sync now: nothing more to add
+      expect(await refusal(w.relay.prepare(follower, { backup: backupKey.address, intendedOwners: [backupKey.address, SIGNER] }))).toBe('BACKUP_PRESENT')
+    }
+  })
+
+  test('#508: a following Safe adds nothing but the home\'s newest owner: another backup, a set two adds away, a reserved address', async () => {
+    const remote: BackupAccount = { ...account, role: 'remote' }
+    const w = world({ chainId: 143, registry: monadRegistry })
+    expect(await refusal(w.relay.prepare(remote, { backup: strangerKey.address, intendedOwners: [backupKey.address, SIGNER] }))).toBe('BACKUP_ORDER_MISMATCH')
+    expect(await refusal(w.relay.prepare(remote, { backup: backupKey.address, intendedOwners: [backupKey.address, strangerKey.address, SIGNER] }))).toBe('BACKUP_ORDER_MISMATCH')
+    expect(await refusal(w.relay.prepare(remote, { backup: SIGNER, intendedOwners: [SIGNER, SIGNER] }))).toBe('BACKUP_NOT_ALLOWED')
+    expect(w.relay.held()).toBe(0)
   })
 
   test('a Safe that moved since the prepare is not sent to; a simulation that fails sends nothing', async () => {

@@ -295,6 +295,8 @@ export type AccountState = {
    * BackupInFlight). While set, the account's owner-set lock is held.
    */
   backupInFlight?: BackupInFlight
+  /** otto/mamoru#508: the same, for the add on the account's Safe on Ethereum (Operator.siblingOwnerRelay). Holds the lock too. */
+  siblingBackupInFlight?: BackupInFlight
   /** otto/mamoru#140 (part2 #6): owner transactions of this account the relayer paid for, last 24 h (sponsorship limits). */
   sponsored?: SponsorEntry[]
   /**

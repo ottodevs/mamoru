@@ -45,18 +45,69 @@ export const NOT_CONFIRMED = 'Mamoru could not confirm what you are about to app
 export const NO_CREDENTIAL = 'This device does not know your account passkey. Sign in with it on this device first.'
 export const EXPIRED = 'That approval expired. Start again.'
 
-/** Throws unless `p` is exactly the add of `backup` on `safe` on Base, with the hash the passkey is about to sign. */
-export function checkBackupPrepared(p: BackupToSign, safe: Address, backup: Address): void {
+/**
+ * Throws unless `p` is exactly the add of `backup` on `safe` on `chainId` (Base by default), with the hash the passkey is
+ * about to sign recomputed here for that Safe and chain.
+ */
+export function checkBackupPrepared(p: BackupToSign, safe: Address, backup: Address, chainId = BASE): void {
   try {
-    if (p.chainId !== BASE || !isAddressEqual(p.safe, safe) || !isAddressEqual(p.backup, backup)) throw new Error()
+    if (p.chainId !== chainId || !isAddressEqual(p.safe, safe) || !isAddressEqual(p.backup, backup)) throw new Error()
     if (p.tx.value !== '0' || p.tx.operation !== 0 || !/^[0-9]{1,30}$/.test(p.tx.nonce)) throw new Error()
     const tx = { to: getAddress(p.tx.to), value: 0n, data: p.tx.data, operation: 0 as const, nonce: BigInt(p.tx.nonce) }
     if (!isAddOwnerOnly(tx, safe, backup)) throw new Error()
-    if (safeTxHashOf(safe, BASE, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) throw new Error()
+    if (safeTxHashOf(safe, chainId, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) throw new Error()
     if (!sameOwners(p.expectedOwners, ownersAfterAdd(p.owners, backup))) throw new Error()
   } catch {
     throw new Error(NOT_CONFIRMED)
   }
+}
+
+// ---- otto/mamoru#508: the same signer on the account's other Safes --------------------------------------------------
+
+/** The networks a signer added on Base follows to, in the order they are asked. */
+export const FOLLOW_CHAINS = [143, 1] as const
+const ETHEREUM = 1
+
+/** What the Worker answers for one of the account's other Safes. */
+export type FollowAnswer = { state: 'none' | 'in-sync' | 'pending'; chainId: number } | { state: 'sign'; chainId: number; network: string; prepared: BackupToSign }
+
+/** An add on another network was sent and the chain has not run it yet. */
+export const FOLLOW_PENDING = 'Adding your signer on another network is not confirmed yet. Check again in a few minutes.'
+/** What the Worker answers an approved follow add: done only once it read it on chain. */
+export type FollowDone = BackupDone | { state: 'pending'; chainId: number }
+
+/** An add on another network, prepared and checked, ready for the account's passkey. */
+export type ReadyFollow = { chainId: number; network: string; prepared: BackupToSign }
+
+/**
+ * Throws unless `p` is the add on `chainId` of the signer Base has first (`p.backup` is the Worker's recorded one), on
+ * the Safe the account has there: on Ethereum the same address as on Base; on Monad the account's own Safe there, which
+ * the Worker matched to its row (the browser has no other record of it).
+ */
+export function checkFollowPrepared(p: BackupToSign, home: Address, chainId: number): void {
+  if (chainId === ETHEREUM && !isAddressEqual(p.safe, home)) throw new Error(NOT_CONFIRMED)
+  if (isAddressEqual(p.backup, home)) throw new Error(NOT_CONFIRMED)
+  checkBackupPrepared(p, p.safe, p.backup, chainId)
+}
+
+/** The next of the account's other Safes still without the signer Base has, prepared and checked; null when none is left. */
+export async function nextFollow(api: Pick<ApiClient, 'backupOwnerFollow'>, accountKey: string, home: Address): Promise<ReadyFollow | null> {
+  for (const chainId of FOLLOW_CHAINS) {
+    const a = await api.backupOwnerFollow(accountKey, { chainId })
+    if (a.state === 'pending') throw new Error(FOLLOW_PENDING)
+    if (a.state !== 'sign') continue
+    if (a.chainId !== chainId) throw new Error(NOT_CONFIRMED)
+    checkFollowPrepared(a.prepared, home, chainId)
+    return { chainId, network: a.network, prepared: a.prepared }
+  }
+  return null
+}
+
+/** The account's passkey approves the add on that network (checked again), and it is sent there. */
+export async function approveFollow(api: Pick<ApiClient, 'backupOwnerFollowSubmit'>, accountKey: string, home: Address, f: ReadyFollow, credentialId: string | undefined, now = Date.now()): Promise<FollowDone> {
+  checkFollowPrepared(f.prepared, home, f.chainId)
+  const sig = await signWithAccountPasskey(f.prepared, credentialId, now)
+  return api.backupOwnerFollowSubmit(accountKey, { ...sig, chainId: f.chainId })
 }
 
 /**

@@ -16,7 +16,7 @@ import { TopNav } from '../../src/web/components/nav.tsx'
 import { SettingsCard } from '../../src/web/components/settings-menu.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
-import { approveAdd, approveCancel, checkBackupPrepared, checkCancelPrepared, expired, EXPIRED, NO_CREDENTIAL, NOT_CONFIRMED, prepareCancel, type BackupToSign } from '../../src/web/lib/account-security.ts'
+import { approveAdd, approveCancel, approveFollow, checkBackupPrepared, checkCancelPrepared, expired, EXPIRED, FOLLOW_PENDING, nextFollow, NO_CREDENTIAL, NOT_CONFIRMED, prepareCancel, type BackupToSign, type FollowAnswer } from '../../src/web/lib/account-security.ts'
 import type { GuardianToSign } from '../../src/web/lib/guardian.ts'
 import { render } from './render.ts'
 
@@ -255,6 +255,35 @@ describe('a prepared add, checked in the browser before the passkey signs', () =
     await expect(approveCancel({ guardianCancel: async () => ({ state: 'done', status: status(0) }) }, FIXTURE_ACCOUNT_KEY, SAFE, setup, 'cred')).rejects.toThrow(NOT_CONFIRMED)
     await expect(approveCancel({ guardianCancel: async () => ({ state: 'done', status: status(0) }) }, FIXTURE_ACCOUNT_KEY, SAFE, ok, undefined)).rejects.toThrow(NO_CREDENTIAL)
   })
+  test('#508: the add on Monad and on Ethereum is checked for that chain and Safe before the passkey is asked; in-sync networks are skipped', async () => {
+    const MONAD_SAFE = getAddress(`0x5a7e${'66'.repeat(18)}`)
+    const on = (safe: typeof SAFE, chainId: number): BackupToSign => {
+      const t = addOwnerTx(safe, WALLET, 7n)
+      return prepared({ safe, chainId, tx: { to: t.to, value: '0', data: t.data, operation: 0, nonce: '7' }, safeTxHash: safeTxHashOf(safe, chainId, t) })
+    }
+    const answers = (m: Record<number, FollowAnswer>) => ({ backupOwnerFollow: async (_k: string, b: { chainId: number }) => m[b.chainId]! })
+    const monad = await nextFollow(answers({ 143: { state: 'sign', chainId: 143, network: 'Monad', prepared: on(MONAD_SAFE, 143) }, 1: { state: 'none', chainId: 1 } }), FIXTURE_ACCOUNT_KEY, SAFE)
+    expect(monad).toMatchObject({ chainId: 143, network: 'Monad' })
+    const eth = await nextFollow(answers({ 143: { state: 'in-sync', chainId: 143 }, 1: { state: 'sign', chainId: 1, network: 'Ethereum', prepared: on(SAFE, 1) } }), FIXTURE_ACCOUNT_KEY, SAFE)
+    expect(eth).toMatchObject({ chainId: 1, network: 'Ethereum' })
+    expect(await nextFollow(answers({ 143: { state: 'in-sync', chainId: 143 }, 1: { state: 'none', chainId: 1 } }), FIXTURE_ACCOUNT_KEY, SAFE)).toBeNull()
+    // an add sent on a network and not run yet: said so, nothing to approve
+    await expect(nextFollow(answers({ 143: { state: 'pending', chainId: 143 }, 1: { state: 'none', chainId: 1 } }), FIXTURE_ACCOUNT_KEY, SAFE)).rejects.toThrow(FOLLOW_PENDING)
+    // a Base hash offered as Monad's, an Ethereum Safe that is not the home's address, a chain that does not match the question
+    for (const bad of [
+      { 143: { state: 'sign', chainId: 143, network: 'Monad', prepared: { ...on(MONAD_SAFE, 143), safeTxHash: on(MONAD_SAFE, 8453).safeTxHash } }, 1: { state: 'none', chainId: 1 } },
+      { 143: { state: 'none', chainId: 143 }, 1: { state: 'sign', chainId: 1, network: 'Ethereum', prepared: on(MONAD_SAFE, 1) } },
+      { 143: { state: 'sign', chainId: 1, network: 'Monad', prepared: on(MONAD_SAFE, 1) }, 1: { state: 'none', chainId: 1 } },
+    ] as Record<number, FollowAnswer>[]) {
+      await expect(nextFollow(answers(bad), FIXTURE_ACCOUNT_KEY, SAFE)).rejects.toThrow(NOT_CONFIRMED)
+    }
+    let sent = 0
+    const submit = { backupOwnerFollowSubmit: async () => (sent++, { state: 'done' as const, chainId: 143, safe: MONAD_SAFE, backup: WALLET, owners: [] }) }
+    await expect(approveFollow(submit, FIXTURE_ACCOUNT_KEY, SAFE, monad!, undefined)).rejects.toThrow(NO_CREDENTIAL)
+    await expect(approveFollow(submit, FIXTURE_ACCOUNT_KEY, SAFE, { ...monad!, chainId: 1 }, 'cred')).rejects.toThrow(NOT_CONFIRMED)
+    expect(sent).toBe(0)
+  })
+
   test('approving an add: never without the account credential, never past an expiry, never on an unreadable expiry', async () => {
     let sent = 0
     const api = { backupOwner: async () => (sent++, { state: 'done' as const, chainId: 8453, safe: SAFE, backup: WALLET, owners: [] }) }

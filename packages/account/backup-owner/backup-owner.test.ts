@@ -5,6 +5,8 @@ import type { Address, Hex } from '@mamoru/domain'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { safeTxTypedData } from '../safe/index.ts'
 import {
+  followerBackup,
+  followerState,
   ownerAddsFor,
   backupOwnerChallenge,
   BackupOwnerError,
@@ -387,4 +389,25 @@ describe('owner adds for a Safe deployed with fewer owners (#508)', () => {
     expect(ownerAddsFor([S], [B1, S])).toBeNull()
   })
 
+})
+
+describe('#508: a Safe on another chain follows the home', () => {
+  const home = [BACKUP, SIGNER]
+  test('in sync, one add behind (the home\'s newest owner), further behind or other owners, not deployed, not read', () => {
+    expect(followerState(safeRead([BACKUP, SIGNER]), home)).toEqual({ state: 'in-sync' })
+    expect(followerState(safeRead([SIGNER]), home)).toEqual({ state: 'behind', add: BACKUP })
+    expect(followerState(safeRead([SIGNER]), [OTHER, BACKUP, SIGNER])).toEqual({ state: 'diverged' })
+    expect(followerState(safeRead([OTHER, SIGNER]), home)).toEqual({ state: 'diverged' })
+    expect(followerState(safeRead([SIGNER, BACKUP]), home)).toEqual({ state: 'diverged' })
+    expect(followerState({ kind: 'none' }, home)).toEqual({ state: 'not-deployed' })
+    expect(followerState({ kind: 'unread', error: 'x' }, home)).toEqual({ state: 'unread', error: 'x' })
+  })
+  test('the follower\'s backup is the first of the home set; the plan then adds it alone', () => {
+    const b = followerBackup(home)
+    expect(b).toEqual({ kind: 'follow', address: BACKUP, verified: true })
+    expect(() => followerBackup([SIGNER])).toThrow(BackupOwnerError)
+    expect(() => followerBackup([SENTINEL, SIGNER])).toThrow(BackupOwnerError)
+    const [step] = planBackupOwner([{ chainId: 143, safe: REMOTE, role: 'remote' }], [safeRead([SIGNER])], b).steps
+    expect(step).toMatchObject({ kind: 'add', expectedOwners: home })
+  })
 })

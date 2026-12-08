@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import { decodeFunctionData, encodeFunctionResult, getAddress, pad, toHex, zeroAddress, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import type { AccountContext, Address } from '@mamoru/domain'
-import { address, baseRegistry, safeAbi } from '@mamoru/registry'
-import { POLICIES, ONE_AUTH_V4, oneAuthV4Deployment } from '@mamoru/policy'
+import type { AccountContext, Address, RemoteSpec } from '@mamoru/domain'
+import { address, baseRegistry, monadRegistry, safeAbi } from '@mamoru/registry'
+import { POLICIES, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, liveWmonUsdcMonadV6, oneAuthV4Deployment } from '@mamoru/policy'
+import { remoteInput, remoteSafe } from '@mamoru/account/remote'
 import { backupOwnerChallenge } from '@mamoru/account/backup-owner'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
@@ -28,6 +29,10 @@ const ctx: AccountContext = {
   passkey: { credentialId: 'unit', x: toHex(passkey.x, { size: 32 }), y: toHex(passkey.y, { size: 32 }) },
 }
 const REMOTE = getAddress(`0x${'4e'.repeat(20)}`)
+const strangerAddr = getAddress(`0x5a7e${'3c'.repeat(18)}`)
+/** otto/mamoru#508: the account's design-C Safe on Monad, as the Worker's signed context names it to the Monad operator. */
+const DESIGN_C: RemoteSpec = { chainId: 143, policyId: liveWmonUsdcMonadV6.policyId, sessionKey: `0x${'11'.repeat(20)}`, validAfter: 1_790_000_000, validUntil: 1_821_536_000, capUsdc: '50000000' }
+const monadCtx: AccountContext = { ...ctx, accountKey: 'k@143', chainId: 143, address: remoteSafe(remoteInput(ctx, DESIGN_C, monadRegistry)).address, remote: DESIGN_C }
 
 /**
  * otto/mamoru#498: `chain` is the Safe and the relayer as the fake node holds them (shared across operators built on the
@@ -36,7 +41,7 @@ const REMOTE = getAddress(`0x${'4e'.repeat(20)}`)
 type Chain = { owners: Address[]; nonce: bigint; block: bigint; relayerNonce: number }
 type Send = (tx: { to: Address; data?: Hex }, onSent?: unknown, onSending?: unknown, onSigned?: (hash: Hex, nonce: number) => void) => Promise<never>
 
-function world(o: { remoteOnChain?: Address | null; chainOwners?: Address[] | null; v4?: boolean; leg?: { busy?: boolean }; chain?: Chain; send?: Send; state?: { accounts: Record<string, AccountState> } } = {}) {
+function world(o: { remoteOnChain?: Address | null; chainOwners?: Address[] | null; v4?: boolean; leg?: { busy?: boolean }; chain?: Chain; send?: Send; state?: { accounts: Record<string, AccountState> }; monad?: boolean; home?: Chain; homeReads?: () => Address[] } = {}) {
   const chain = o.chain
   const client = {
     getCode: async () => '0x6080',
@@ -61,6 +66,9 @@ function world(o: { remoteOnChain?: Address | null; chainOwners?: Address[] | nu
           return { remote: o.remoteOnChain ?? zeroAddress, capUsd: 0n, ownersHash: `0x${'00'.repeat(32)}`, sessionKey: zeroAddress }
         case 'isReady':
           return false
+        case 'isModuleInstalled':
+        case 'isPermissionEnabled':
+          return true
         default:
           throw new Error(functionName)
       }
@@ -68,6 +76,7 @@ function world(o: { remoteOnChain?: Address | null; chainOwners?: Address[] | nu
   } as unknown as PublicClient
   const relayer = { address: `0x${'7'.repeat(40)}`, send: o.send ?? (async () => { throw new Error('nothing is sent in these tests') }) } as unknown as Relayer
   const state = o.state ?? { accounts: {} as Record<string, AccountState> }
+  const c0 = o.monad ? monadCtx : ctx
   const saved = !!o.state
   const store = { state, save: () => {} } as unknown as StateStore
   const d = oneAuthV4Deployment(baseRegistry)
@@ -79,10 +88,10 @@ function world(o: { remoteOnChain?: Address | null; chainOwners?: Address[] | nu
         bridgeMonad: {} as unknown as OperatorConfig['bridgeMonad'],
       }
     : {}
-  const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(d ? { oneAuth: d } : {}), ...leg } as OperatorConfig
+  const cfg = { chainId: o.monad ? 143 : 8453, registry: o.monad ? monadRegistry : baseRegistry, ...(o.monad ? { chainWrites: [143] } : {}), ...(o.home ? { homeClient: { readContract: async () => (o.homeReads ? o.homeReads() : o.home!.owners) } as unknown as PublicClient } : {}), blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...(d ? { oneAuth: d } : {}), ...leg } as OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
-  const acc: AccountState = saved && state.accounts[ctx.accountKey] ? state.accounts[ctx.accountKey]! : { accountKey: ctx.accountKey, ctx, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0, ...(o.v4 ? { policyId: ONE_AUTH_V4 } : {}) }
-  state.accounts[ctx.accountKey] = acc
+  const acc: AccountState = saved && state.accounts[c0.accountKey] ? state.accounts[c0.accountKey]! : { accountKey: c0.accountKey, ctx: c0, trusted: true, active: true, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0, ...(o.v4 ? { policyId: ONE_AUTH_V4 } : {}) }
+  state.accounts[c0.accountKey] = acc
   return { op, acc, state }
 }
 
@@ -126,10 +135,10 @@ describe('backup owner gate (#507)', () => {
     expect(p.expectedOwners).toEqual([backupKey.address, SIGNER])
   })
 
-  test('refused: a design-C Safe on another network', async () => {
+  test('#508: a design-C Safe on another network still being set up: not yet (it would be checked against the owners it was created with)', async () => {
     const { op, acc } = world()
     acc.remote = { chainId: 143, address: REMOTE as Hex, spec: { chainId: 143, policyId: 'x', sessionKey: zeroAddress, validAfter: 0, validUntil: 1, capUsdc: '0' }, permissionIds: [] }
-    expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_NOT_OFFERED_REMOTE')
+    expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_BUSY')
   })
 
   test('refused: a V4 account with a remote, where this operator does not run the Monad leg its owner move needs', async () => {
@@ -287,5 +296,199 @@ describe('backup owner gate (#507)', () => {
     expect(await world({ chainOwners: [backupKey.address, SIGNER] }).op.ownersChanged(ctx)).toBe(true)
     expect(await world({ chainOwners: [backupKey.address, SIGNER] }).op.ownersChanged({ ...ctx, owners: [SIGNER, backupKey.address] })).toBe(true)
     expect(await world({ chainOwners: null }).op.ownersChanged(ctx)).toBeNull()
+  })
+})
+
+/** otto/mamoru#508: a relayer whose send lands at once (Safe puts the new owner first), mined deep enough to settle. */
+function landing(chain: Chain): Send {
+  return (async (tx: { to: Address; data?: Hex }, _a: unknown, _b: unknown, onSigned?: (hash: Hex, nonce: number) => void) => {
+    onSigned!(`0x${'ab'.repeat(32)}`, chain.relayerNonce)
+    const exec = decodeFunctionData({ abi: safeAbi, data: tx.data! })
+    const inner = decodeFunctionData({ abi: safeAbi, data: exec.args![2] as Hex })
+    chain.owners = [getAddress(inner.args![0] as Address), ...chain.owners]
+    chain.nonce += 1n
+    chain.relayerNonce += 1
+    const mined = chain.block + 1n
+    chain.block += 1_000n
+    return { hash: `0x${'ab'.repeat(32)}`, receipt: { status: 'success', logs: [], blockNumber: mined } }
+  }) as unknown as Send
+}
+
+/** otto/mamoru#508: the account's Safe on Ethereum as BridgeOut would hand it to the operator. */
+function ethereum(chain: Chain, o: { busy?: boolean } = {}): NonNullable<Operator['siblingBackup']> {
+  const client = {
+    getCode: async () => (chain.owners.length ? '0x6080' : '0x'),
+    getBlockNumber: async () => chain.block,
+    getTransactionCount: async () => chain.relayerNonce,
+    call: async () => ({ data: encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: true }) }),
+    readContract: async ({ functionName }: { functionName: string }) => {
+      switch (functionName) {
+        case 'getOwners':
+          return chain.owners
+        case 'getThreshold':
+          return 1n
+        case 'nonce':
+          return chain.nonce
+        case 'getModulesPaginated':
+          return [[], '0x0000000000000000000000000000000000000001']
+        case 'getStorageAt':
+          return pad('0x00', { size: 32 })
+        default:
+          throw new Error(functionName)
+      }
+    },
+  } as unknown as PublicClient
+  const send = landing(chain)
+  return { client, relayer: () => `0x${'8'.repeat(40)}` as Address, send: (tx, onSigned) => send(tx, undefined, undefined, onSigned) as never, busy: async () => o.busy === true }
+}
+
+describe('#508: a second signer on every Safe of the account', () => {
+  test('Base + Monad (design C): offered once the Monad Safe runs; the Monad operator then adds the same owner there, same order', async () => {
+    const home: Chain = { owners: [SIGNER], nonce: 4n, block: 50n, relayerNonce: 1 }
+    const base = world({ chain: home, send: landing(home) })
+    base.acc.remote = { chainId: 143, address: REMOTE as Hex, spec: DESIGN_C, permissionIds: [] }
+    expect(await code(base.op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_BUSY')
+    base.acc.remote.ready = true
+    const p = await base.op.prepareBackupOwner(ctx, await body())
+    const done = await base.op.submitBackupOwner(ctx, assertion(p.safeTxHash, p.prepareId))
+    expect(done.owners).toEqual([backupKey.address, SIGNER])
+
+    // The Monad operator, asked by the Worker under the remote's own context, with the home's set as it now is.
+    const remote: Chain = { owners: [SIGNER], nonce: 9n, block: 70n, relayerNonce: 3 }
+    const monad = world({ monad: true, chain: remote, send: landing(remote), home })
+    expect(await code(monad.op.prepareBackupOwner(monadCtx, { backup: backupKey.address }))).toBe('BACKUP_HOME_FIRST')
+    // a signer Base does not hold is never added on Monad, whatever the request says
+    expect(await code(monad.op.prepareBackupOwner(monadCtx, { backup: REMOTE, intendedOwners: [REMOTE, SIGNER] }))).toBe('BACKUP_ORDER_MISMATCH')
+    // without a way to read Base, nothing is prepared
+    expect(await code(world({ monad: true, chain: remote }).op.prepareBackupOwner(monadCtx, { backup: backupKey.address, intendedOwners: done.owners }))).toBe('BACKUP_READ_UNAVAILABLE')
+    const q = await monad.op.prepareBackupOwner(monadCtx, { backup: backupKey.address, intendedOwners: done.owners })
+    expect(q.chainId).toBe(143)
+    expect(q.safeTxHash).not.toBe(p.safeTxHash)
+    const followed = await monad.op.submitBackupOwner(monadCtx, { ...assertion(q.safeTxHash, q.prepareId) })
+    expect(followed).toMatchObject({ chainId: 143, owners: done.owners })
+    expect(remote.owners).toEqual(home.owners)
+    expect(monad.state.accounts[monadCtx.accountKey]!.backupInFlight).toBeUndefined()
+  })
+
+  test('round 2 #4: the home on Base is read again right before the send; a signer removed there in between is not sent', async () => {
+    const home: Chain = { owners: [backupKey.address, SIGNER], nonce: 5n, block: 50n, relayerNonce: 1 }
+    const remote: Chain = { owners: [SIGNER], nonce: 9n, block: 70n, relayerNonce: 3 }
+    let reads = 0
+    let sent = 0
+    const send = landing(remote)
+    // the gate's read at the submit still sees the backup; the read right before the send does not
+    const monad = world({ monad: true, chain: remote, send: (async (...a: Parameters<Send>) => (sent++, send(...a))) as Send, home, homeReads: () => (++reads >= 3 ? [SIGNER] : home.owners) })
+    const q = await monad.op.prepareBackupOwner(monadCtx, { backup: backupKey.address, intendedOwners: home.owners })
+    expect(await code(monad.op.submitBackupOwner(monadCtx, assertion(q.safeTxHash, q.prepareId)))).toBe('BACKUP_ORDER_MISMATCH')
+    expect(reads).toBe(3)
+    expect(sent).toBe(0)
+    expect(remote.owners).toEqual([SIGNER])
+  })
+
+  test('round 3: the remote checks pass the created owners, or owners added in front of them that Base holds now (read live), nothing else', async () => {
+    const remote: Chain = { owners: [SIGNER], nonce: 1n, block: 10n, relayerNonce: 0 }
+    const monad = world({ monad: true, chain: remote })
+    const checks = (home: Address[] | null) => (monad.op as unknown as { remoteChecks: (s: Address, o: Address[], p: Hex[], b: bigint, h: Address[] | null) => Promise<string | null> }).remoteChecks(REMOTE, [SIGNER], [], 10n, home)
+    expect(await checks(null)).toBeNull()
+    expect(await checks([backupKey.address, SIGNER])).toBeNull()
+    remote.owners = [backupKey.address, SIGNER]
+    // Base not read: only the created owners
+    expect(await checks(null)).not.toBeNull()
+    // exactly the live Base set
+    expect(await checks([backupKey.address, SIGNER])).toBeNull()
+    // an earlier Base set on the way to the live one (Base added C since, Monad not yet)
+    expect(await checks([REMOTE, backupKey.address, SIGNER])).toBeNull()
+    // Base no longer holds the backup: refused
+    expect(await checks([SIGNER])).not.toBeNull()
+    // an owner Base never had
+    remote.owners = [strangerAddr, SIGNER]
+    expect(await checks([backupKey.address, SIGNER])).not.toBeNull()
+    // the created owners not at the end (not reached by adds)
+    remote.owners = [SIGNER, backupKey.address]
+    expect(await checks([backupKey.address, SIGNER])).not.toBeNull()
+  })
+
+  test('Base + Monad: a V4 remote context is never a follower (its owner move redeploys it), and a design-C remote that is V4 is refused at home', async () => {
+    const monad = world({ monad: true })
+    expect(await code(monad.op.prepareBackupOwner({ ...monadCtx, remote: { ...DESIGN_C, policyId: ONE_AUTH_V4_REMOTE } }, { backup: backupKey.address, intendedOwners: [backupKey.address, SIGNER] }))).toBe('BACKUP_NOT_OFFERED_REMOTE')
+    const base = world()
+    base.acc.remote = { chainId: 143, address: REMOTE as Hex, spec: { ...DESIGN_C, policyId: ONE_AUTH_V4_REMOTE }, permissionIds: [], ready: true }
+    expect(await code(base.op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_NOT_OFFERED_REMOTE')
+  })
+
+  test('Base + Ethereum sibling: the home add waits for an Ethereum Safe in sync; then the same owner is added there, by the Base operator', async () => {
+    const home: Chain = { owners: [SIGNER], nonce: 4n, block: 50n, relayerNonce: 1 }
+    const eth: Chain = { owners: [SIGNER], nonce: 2n, block: 900n, relayerNonce: 5 }
+    const { op, state } = world({ chain: home, send: landing(home) })
+    op.siblingStarted = () => true
+    op.siblingBackup = ethereum(eth, { busy: true })
+    expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_BUSY')
+    op.siblingBackup = ethereum(eth)
+    const p = await op.prepareBackupOwner(ctx, await body())
+    const done = await op.submitBackupOwner(ctx, assertion(p.safeTxHash, p.prepareId))
+    expect(done.owners).toEqual([backupKey.address, SIGNER])
+    // one owner change at a time: no second add on Base while Ethereum is behind
+    expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_FOLLOWERS_BEHIND')
+    expect(await code(op.prepareBackupOwner(ctx, { backup: REMOTE, intendedOwners: [REMOTE, SIGNER], chainId: 1 }))).toBe('BACKUP_ORDER_MISMATCH')
+    const q = await op.prepareBackupOwner(ctx, { backup: backupKey.address, intendedOwners: done.owners, chainId: 1 })
+    expect(q.chainId).toBe(1)
+    // the signer removed on Base between the prepare and the approval: nothing is sent on Ethereum
+    const before = home.owners
+    home.owners = [SIGNER]
+    expect(await code(op.submitBackupOwner(ctx, { ...assertion(q.safeTxHash, q.prepareId), chainId: 1 }))).toBe('BACKUP_ORDER_MISMATCH')
+    expect(eth.owners).toEqual([SIGNER])
+    home.owners = before
+    expect(q.safeTxHash).not.toBe(p.safeTxHash)
+    const followed = await op.submitBackupOwner(ctx, { ...assertion(q.safeTxHash, q.prepareId), chainId: 1 })
+    expect(followed).toMatchObject({ chainId: 1, owners: done.owners })
+    expect(eth.owners).toEqual(home.owners)
+    expect(state.accounts[ctx.accountKey]!.siblingBackupInFlight).toBeUndefined()
+    // in sync on both: a further add is offered again (refused here only because this backup is already an owner)
+    expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_PRESENT')
+  })
+
+  test('Base + Ethereum: an Ethereum add sent and not confirmed holds every owner change (lock), across a restart; a dropped add frees it, and Base takes no new owner while Ethereum is behind', async () => {
+    const home: Chain = { owners: [backupKey.address, SIGNER], nonce: 5n, block: 50n, relayerNonce: 1 }
+    const eth: Chain = { owners: [SIGNER], nonce: 2n, block: 900n, relayerNonce: 5 }
+    const { op, state } = world({ chain: home })
+    const port = ethereum(eth)
+    op.siblingBackup = { ...port, send: async (_tx, onSigned) => (onSigned(`0x${'cd'.repeat(32)}`, eth.relayerNonce), Promise.reject(new Error('timed out while waiting for the receipt'))) }
+    const q = await op.prepareBackupOwner(ctx, { backup: backupKey.address, intendedOwners: home.owners, chainId: 1 })
+    expect(await code(op.submitBackupOwner(ctx, { ...assertion(q.safeTxHash, q.prepareId), chainId: 1 }))).toBe('BACKUP_PENDING')
+    expect(state.accounts[ctx.accountKey]!.siblingBackupInFlight).toMatchObject({ backup: backupKey.address, safeTxHash: q.safeTxHash })
+    expect(op.ownerSetLock(ctx.accountKey)).toBeNull()
+    // the Base gate refuses a new add while that Ethereum add is pending
+    expect(await code(op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_PENDING')
+    const again = world({ chain: home, state })
+    again.op.siblingBackup = port
+    expect(again.op.ownerSetLock(ctx.accountKey)).toBeNull()
+    // the Safe's nonce moved past it without the add: dropped, the lock is free, Ethereum is still behind and says so
+    eth.nonce += 1n
+    eth.block += 1_000n
+    await again.op.tickBackupInFlight()
+    expect(state.accounts[ctx.accountKey]!.siblingBackupInFlight).toBeUndefined()
+    expect(await code(again.op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_FOLLOWERS_BEHIND')
+    const r = await again.op.prepareBackupOwner(ctx, { backup: backupKey.address, intendedOwners: home.owners, chainId: 1 })
+    expect(r.owners).toEqual([SIGNER])
+  })
+
+  test('without BridgeOut on Base, an account that has or may have a Safe on Ethereum takes no new owner (fail closed)', async () => {
+    const started = world()
+    started.op.siblingStarted = () => true
+    expect(await code(started.op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_NOT_OFFERED_SIBLING')
+    const scoped = world()
+    scoped.op.siblingInScope = () => true
+    expect(await code(scoped.op.prepareBackupOwner(ctx, await body()))).toBe('BACKUP_NOT_OFFERED_SIBLING')
+    // the same account with BridgeOut here and no Safe on Ethereum: offered
+    scoped.op.siblingBackup = ethereum({ owners: [], nonce: 0n, block: 1n, relayerNonce: 0 })
+    expect((await scoped.op.prepareBackupOwner(ctx, await body())).expectedOwners).toEqual([backupKey.address, SIGNER])
+  })
+
+  test('Ethereum: refused without BridgeOut here, and a Safe there holding owners the home does not is never written to', async () => {
+    expect(await code(world().op.prepareBackupOwner(ctx, { backup: backupKey.address, intendedOwners: [backupKey.address, SIGNER], chainId: 1 }))).toBe('BACKUP_NOT_OFFERED_SIBLING')
+    const { op } = world({ chainOwners: [backupKey.address, SIGNER] })
+    op.siblingBackup = ethereum({ owners: [REMOTE, SIGNER], nonce: 1n, block: 10n, relayerNonce: 0 })
+    expect(await code(op.prepareBackupOwner(ctx, { backup: backupKey.address, intendedOwners: [backupKey.address, SIGNER], chainId: 1 }))).toBe('BACKUP_ORDER_MISMATCH')
+    expect(await code(op.prepareBackupOwner(ctx, { backup: backupKey.address, intendedOwners: [backupKey.address, SIGNER], chainId: 10 }))).toBe('BAD_REQUEST')
   })
 })

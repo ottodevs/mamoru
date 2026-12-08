@@ -14,7 +14,7 @@ import { secondsToBlocks, type Address, type OwnerSignature } from '@mamoru/doma
 import { address, safeAbi, type Registry } from '@mamoru/registry'
 import { browserOwnerSignature, verifyOwnerSignature } from '@mamoru/account/live'
 import { execTransactionData, type SafeTx } from '@mamoru/account/safe'
-import { BackupOwnerError, isAddOwnerOnly, planBackupOwner, readSafe, safeTxHashOf, sameOwners, SENTINEL, verifyBackupProof, type BackupProof, type OwnerClient, type SafeTarget, type VerifiedBackup } from '@mamoru/account/backup-owner'
+import { BackupOwnerError, followerBackup, isAddOwnerOnly, planBackupOwner, readSafe, safeTxHashOf, sameOwners, SENTINEL, verifyBackupProof, type BackupProof, type OwnerClient, type FollowerBackup, type SafeTarget, type VerifiedBackup } from '@mamoru/account/backup-owner'
 
 /** How long a prepared backup add can be signed. */
 export const BACKUP_PREPARE_TTL_MS = 5 * 60_000
@@ -48,7 +48,7 @@ export const BACKUP_PROOF_MAX_AGE_MS = 10 * 60_000
  * request that did not come with a proof for this account adds nothing. `intendedOwners`: the account's owner set once
  * the backup is added, in order; required for every Safe but the home.
  */
-export type BackupPrepareBody = { backup?: unknown; intendedOwners?: unknown; proof?: unknown; nonce?: unknown; issuedAt?: unknown }
+export type BackupPrepareBody = { backup?: unknown; intendedOwners?: unknown; proof?: unknown; nonce?: unknown; issuedAt?: unknown; chainId?: unknown }
 
 export type BackupOwnerToSign = {
   prepareId: string
@@ -64,7 +64,7 @@ export type BackupOwnerToSign = {
 }
 
 /** A submit as the Worker forwards it: the passkey's assertion and the backup the Worker named (#539). */
-export type BackupSubmitBody = OwnerSignature & { namedBackup?: unknown }
+export type BackupSubmitBody = OwnerSignature & { namedBackup?: unknown; chainId?: unknown }
 
 export type BackupOwnerDone = { state: 'done'; chainId: number; safe: Address; backup: Address; owners: Address[]; txHash?: Hex }
 
@@ -128,7 +128,17 @@ export type BackupRelayDeps = {
 }
 
 /** The account a request is about, as the operator rebuilt it from the signed context. */
-export type BackupAccount = { accountKey: string; safe: Address; role: SafeTarget['role']; webauthn: { x: bigint; y: bigint } }
+export type BackupAccount = {
+  accountKey: string
+  safe: Address
+  role: SafeTarget['role']
+  webauthn: { x: bigint; y: bigint }
+  /**
+   * otto/mamoru#508: runs right before the send, after the simulation: a following Safe's operator reads the home's owners
+   * on Base again and throws (a BackupOwnerRefusal) when they are not the set this add ends with. Nothing is sent then.
+   */
+  beforeSend?: (expectedOwners: Address[]) => Promise<void>
+}
 
 /** Parses the backup address of a prepare: a plain address, not a reserved one, not the passkey signer, not the Safe itself. */
 export function parseBackup(raw: unknown, safe: Address, registry: Registry): Address {
@@ -179,8 +189,14 @@ export class BackupOwnerRelay {
     const read = await readSafe(this.ownerClient, account.safe)
     if (read.kind === 'unread') refuse(503, 'BACKUP_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
     if (read.kind === 'none') refuse(409, 'BACKUP_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
-    const verified = await this.checkProof(account.safe, backup, body)
+    // otto/mamoru#508: a Safe that follows the home adds the home's newest owner, already proven when the home took it:
+    // only that owner, and only so this Safe ends with the home's set in the home's order (checked below).
+    const verified = account.role === 'home' ? await this.checkProof(account.safe, backup, body) : this.follower(backup, intended!)
     const target: SafeTarget = { chainId: this.deps.chainId, safe: account.safe, role: account.role }
+    // otto/mamoru#508: a follower that already holds the backup is in sync only with the home's set in the home's order.
+    if (intended && read.owners.some((o) => isAddressEqual(o, backup)) && !sameOwners(read.owners, intended)) {
+      refuse(409, 'BACKUP_ORDER_MISMATCH', 'this Safe does not hold the same owners, in the same order, as your Safe on Base: nothing was prepared')
+    }
     const [step] = planBackupOwner([target], [read], verified, this.deps.registry).steps
     if (!step || step.kind === 'present') refuse(409, 'BACKUP_PRESENT', 'this backup is already an owner here')
     if (step!.kind === 'blocked') refuse(409, 'BACKUP_BLOCKED', `nothing can be added here (${step!.reason})`)
@@ -241,6 +257,7 @@ export class BackupOwnerRelay {
     if (cur.nonce !== held.tx.nonce || !sameOwners(cur.owners, held.owners)) refuse(409, 'BACKUP_STALE', 'your Safe changed since this was prepared, tap again')
     const exec = execTransactionData(held.tx, signature!)
     await this.simulate(account.safe, exec)
+    if (account.beforeSend) await account.beforeSend(held.expectedOwners)
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
     let signed = false
     this.sending.add(account.accountKey)
@@ -367,6 +384,16 @@ export class BackupOwnerRelay {
     }
   }
 
+  /** otto/mamoru#508: the backup of a following Safe: the first owner of the home's set, nothing else. */
+  private follower(backup: Address, intended: Address[]): FollowerBackup {
+    if (!isAddressEqual(intended[0]!, backup)) refuse(409, 'BACKUP_ORDER_MISMATCH', 'this Safe would not end with the same owners, in the same order, as your Safe on Base: nothing was prepared')
+    try {
+      return followerBackup(intended)
+    } catch {
+      refuse(400, 'BACKUP_NOT_ALLOWED', 'this address cannot be an owner of the account')
+    }
+  }
+
   /** The backup's proof again: the exact challenge for this Safe, recent, signed by the backup's key. */
   private async checkProof(safe: Address, backup: Address, body: BackupPrepareBody): Promise<VerifiedBackup> {
     const p = body?.proof as BackupProof | undefined
@@ -397,6 +424,12 @@ export class BackupOwnerRelay {
   private sweep(): void {
     const t = this.now()
     for (const [id, p] of this.prepared) if (p.expires < t) this.prepared.delete(id)
+  }
+
+  /** otto/mamoru#508: the owner set a held prepare ends with, for the caller to check against the home again before the send. */
+  expectedOf(accountKey: string, prepareId: unknown): Address[] | null {
+    const p = typeof prepareId === 'string' ? this.prepared.get(prepareId) : undefined
+    return p && p.accountKey === accountKey ? p.expectedOwners : null
   }
 
   /** Test hook: how many prepares are held. */

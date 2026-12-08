@@ -872,6 +872,8 @@ export const fixtureClient: ApiClient = {
   backupOwnerChallenge: noSend,
   backupOwnerPrepare: noSend,
   backupOwner: noSend,
+  backupOwnerFollow: noSend,
+  backupOwnerFollowSubmit: noSend,
   guardianCancelPrepare: noSend,
   guardianCancel: noSend,
   recoveryRequests: () => delay(recoveryRequestsFixture()),

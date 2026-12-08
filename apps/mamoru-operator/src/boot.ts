@@ -1192,6 +1192,8 @@ export async function bootOperator(o: BootOptions) {
     bo.siblingHomeOwners = (ctx) => operator.homeOwnersOnChain(ctx)
     operator.siblingStarted = (accountKey) => bo.siblingStarted(accountKey)
     bo.ownerSetLock = (accountKey) => operator.ownerSetLock(accountKey)
+    // otto/mamoru#508: the add of a backup owner follows the home to the account's Safe on Ethereum, through BridgeOut.
+    if (chainId === BASE_CHAIN_ID) operator.siblingBackup = bo.backupPort()
     bo.siblingInScope = (ctx) => operator.siblingInScope(ctx)
     operator.siblingHoldingsUsdc = (ctx) => bo.siblingHoldingsUsdc(ctx)
     // otto/mamoru#348 (A1): the home's announceReady to its sibling goes from its own session on Base (lane 1), and is read back there.

@@ -86,6 +86,8 @@ export const CONVERT_GAS = 300_000n
 // day's budget like a conversion. From then on Mamoru wraps, swaps and bridges home under V4 with no signature (#309 c).
 /** Ceiling of the sibling's owner transaction (fork: trust + attest + enable ~1.5M on Ethereum); the limit sent is the estimate plus 30 %. */
 export const SIBLING_ENABLE_GAS = 2_500_000n
+/** otto/mamoru#508: most an owner add on the account's Safe on Ethereum may take (addOwnerWithThreshold is ~60k). */
+export const OWNER_ADD_GAS = 300_000n
 /** Below these the sibling is not offered: nothing for it to do. */
 export const SIBLING_MIN_WEI = MIN_CONVERT_WEI
 /** A dropped or reverted enable is resent with the same signature at most this many times, then alerted (fail closed). */
@@ -1539,6 +1541,51 @@ export class BridgeOut {
 
   /** otto/mamoru#507: set at boot (Operator.ownerSetLock): the account's owner-set lock, held from a sibling's owner check to its journal row. */
   ownerSetLock: ((accountKey: string) => (() => void) | null) | null = null
+
+  /**
+   * otto/mamoru#508: what the Base operator needs to add an owner on the account's Safe on Ethereum (the home's address
+   * there): this client, this relayer (each send charged to the day like any other), and whether an owner transaction of
+   * that Safe may be signed or on its way (a sibling setup or its prepare, a conversion, a move on the relayer path): its
+   * Safe nonce is the one such an add would sign.
+   */
+  backupPort(): { client: PublicClient; relayer: () => Address; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean> } {
+    return {
+      client: this.l1,
+      relayer: () => this.relayer.address,
+      send: (tx, onSigned) => this.exclusive(() => this.sendOwnerAdd(tx, onSigned)),
+      busy: async (accountKey) => {
+        const c = this.journal.siblings?.[accountKey]
+        if (c && (c.state === 'sending' || c.state === 'unconfirmed')) return true
+        if (this.siblingStarted(accountKey) && !c) return true
+        if (this.siblingInFlight(accountKey) || this.convertBlocking(accountKey)) return true
+        return this.blocking(this.journal.routes[accountKey])
+      },
+    }
+  }
+
+  /** otto/mamoru#508: one owner add on Ethereum from the relayer, charged to the day; `onSigned` runs before the broadcast. */
+  private async sendOwnerAdd(tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
+    this.wantRelayer()
+    const est = await this.l1.estimateGas({ account: this.relayer.address, to: tx.to, data: tx.data })
+    const gas = (est * 13n) / 10n
+    if (gas > OWNER_ADD_GAS) throw new Error(`owner add would take ${est} gas`)
+    const bound = await this.affordable(gas)
+    this.spend(bound)
+    let signed = false
+    let r: { hash: Hex; receipt: TransactionReceipt }
+    try {
+      r = await this.relayer.send({ ...tx, gas }, undefined, undefined, (h, n) => {
+        onSigned(h, n)
+        signed = true
+      })
+    } catch (e) {
+      if (!signed) this.spend(-bound)
+      throw e
+    }
+    const cost = r.receipt.gasUsed * r.receipt.effectiveGasPrice
+    if (cost < bound) this.spend(cost - bound)
+    return r
+  }
 
   /** otto/mamoru#507: the account has a sibling row on Ethereum in any state (set up, on its way, failed after a deploy), or a sibling approval waiting to be signed. */
   siblingStarted(accountKey: string): boolean {

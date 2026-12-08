@@ -10,7 +10,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import type { CreatedPasskey, ReadyAdd } from '../lib/account-security.ts'
+import type { CreatedPasskey, ReadyAdd, ReadyFollow } from '../lib/account-security.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
 import type { SecondPasskey } from '../lib/second-passkey.ts'
 import { errorText } from '../lib/owner-flow.ts'
@@ -103,6 +103,11 @@ export const securityCopy = {
   waitingWallet: 'Waiting for your wallet',
   preparing: 'Preparing',
   approveAdd: (who: string) => `Approve adding ${who} as a signer.`,
+  // otto/mamoru#508: the same signer on the account's Safes on other networks, one approval each.
+  approveFollow: (who: string, network: string) => `Approve adding ${who} as a signer on ${network} too.`,
+  followFailed: 'Signer added on Base. Mamoru could not check your other networks just now. Try again.',
+  // Same text as lib/account-security.ts FOLLOW_PENDING (kept apart so this file does not load that one).
+  followPending: 'Adding your signer on another network is not confirmed yet. Check again in a few minutes.',
   approveCancel: 'Approve cancelling the recovery.',
   approve: 'Approve with passkey',
   waitingPasskey: 'Waiting for passkey',
@@ -202,6 +207,7 @@ type Flow =
   | { kind: 'idle' }
   | { kind: 'busy'; what: string }
   | { kind: 'ready'; ready: ReadyAdd }
+  | { kind: 'follow-ready'; follow: ReadyFollow }
   | { kind: 'created'; created: CreatedPasskey }
   | { kind: 'cancel-ready'; prepared: GuardianToSign }
   | { kind: 'guardian-ready'; ready: { guardian: Address; prepared: GuardianToSign } }
@@ -343,14 +349,50 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
             // On the Safe already: kept in this panel so the owner can finish with one tap (it counts once recorded).
             return { kind: 'unrecorded', second: ready.second }
           }
-          return finished(securityCopy.passkeyAdded)
+          return followOrDone(mod, address, securityCopy.passkeyAdded)
         }
-        return finished(securityCopy.added)
+        return followOrDone(mod, address, securityCopy.added)
       },
       errorText,
       () => approve(ready),
       { kind: 'ready', ready },
     )
+  /**
+   * otto/mamoru#508: after Base, the same signer on each other Safe of the account (one passkey approval each, its own
+   * tap). Done only when none is left; a network that fails says so and keeps a way to try again.
+   */
+  const followOrDone = async (m: Lib, home: Address, doneText: string = securityCopy.added): Promise<Flow> => {
+    let next: ReadyFollow | null
+    try {
+      next = await m.nextFollow(api, accountKey, home)
+    } catch (e) {
+      onChanged()
+      return { kind: 'error', text: e instanceof Error && e.message === securityCopy.followPending ? securityCopy.followPending : securityCopy.followFailed }
+    }
+    return next ? { kind: 'follow-ready', follow: next } : finished(doneText)
+  }
+  const approveTheFollow = (f: ReadyFollow) =>
+    mod &&
+    address &&
+    step('signer', securityCopy.waitingPasskey, async () => {
+      await mod.approveFollow(api, accountKey, address, f, credential)
+      return followOrDone(mod, address)
+    })
+  const checkFollow = () => mod && address && step('signer', securityCopy.preparing, () => followOrDone(mod, address))
+  // otto/mamoru#508: an account whose signer is on Base and not yet on another network (an approval left, a network that
+  // failed) sees that approval when the panel opens. Asked once per open; a failed look shows nothing.
+  const looked = useRef(false)
+  useEffect(() => {
+    if (looked.current || !sec.secondSigner || !mod || !address || !act || !credential || run) return
+    looked.current = true
+    const id = gate.current
+    mod.nextFollow(api, accountKey, address).then(
+      (next) => {
+        if (next && gate.current === id) setRun({ item: 'signer', flow: { kind: 'follow-ready', follow: next } })
+      },
+      () => undefined,
+    )
+  }, [sec.secondSigner, mod, address, act, credential, run, api, accountKey])
   const record = (second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>): unknown =>
     mod &&
     step('signer', securityCopy.preparing, async () => {
@@ -496,7 +538,29 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
               {securityCopy.passkeyPending}: {securityCopy.passkeyPendingState}
             </p>
           ) : null}
-          {sec.secondSigner ? null : (
+          {sec.secondSigner ? (
+            signerFlow.kind === 'follow-ready' || signerFlow.kind === 'error' || signerFlow.kind === 'busy' || signerFlow.kind === 'done' ? (
+              <div className="sec-flow">
+                {signerFlow.kind === 'follow-ready' ? (
+                  <>
+                    <p className="m-0">{securityCopy.approveFollow(shortAddress(signerFlow.follow.prepared.backup), signerFlow.follow.network)}</p>
+                    <div>
+                      <button type="button" className="act" disabled={!canSign} onClick={() => void approveTheFollow(signerFlow.follow)} data-testid="security-follow-approve">
+                        {securityCopy.approve}
+                      </button>
+                    </div>
+                  </>
+                ) : signerFlow.kind === 'error' ? (
+                  <div>
+                    <button type="button" className="chipbtn" disabled={!canSign} onClick={() => void checkFollow()} data-testid="security-follow-retry">
+                      {securityCopy.retry}
+                    </button>
+                  </div>
+                ) : null}
+                <FlowLine flow={signerFlow} />
+              </div>
+            ) : null
+          ) : (
             <div className="sec-flow">
               {!oneSignature ? (
                 <p className="sec-off" data-testid="security-threshold-off">
@@ -507,6 +571,15 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
                   <p className="m-0">{signerFlow.ready.kind === 'passkey' ? securityCopy.approvePasskey : securityCopy.approveAdd(shortAddress(signerFlow.ready.backup))}</p>
                   <div>
                     <button type="button" className="act" disabled={!canSign} onClick={() => void approve(signerFlow.ready)} data-testid="security-approve">
+                      {securityCopy.approve}
+                    </button>
+                  </div>
+                </>
+              ) : signerFlow.kind === 'follow-ready' ? (
+                <>
+                  <p className="m-0">{securityCopy.approveFollow(shortAddress(signerFlow.follow.prepared.backup), signerFlow.follow.network)}</p>
+                  <div>
+                    <button type="button" className="act" disabled={!canSign} onClick={() => void approveTheFollow(signerFlow.follow)} data-testid="security-follow-approve">
                       {securityCopy.approve}
                     </button>
                   </div>

@@ -235,6 +235,8 @@ export type PasskeyBackupProof = { kind: 'passkey'; address: Address; message: s
 
 /** A backup whose proof checked out. Only `verifyBackupProof` makes one. */
 export type VerifiedBackup = { readonly kind: BackupProof['kind']; readonly address: Address; readonly verified: true }
+/** #508: the backup a Safe on another chain adds to follow the home; its proof was checked when the home took it. Only `followerBackup` makes one. */
+export type FollowerBackup = { readonly kind: 'follow'; readonly address: Address; readonly verified: true }
 
 export type BackupRefusal = 'BAD_SIGNATURE' | 'WRONG_MESSAGE' | 'EXPIRED' | 'NOT_AN_OWNER_ADDRESS'
 
@@ -299,7 +301,7 @@ export type BackupStep =
   /** Nothing is sent here, and why. */
   | { kind: 'blocked'; target: SafeTarget; reason: 'NOT_READ' | 'GUARD_SET' | 'NO_PASSKEY_OWNER' | 'THRESHOLD_NOT_ONE' | 'BACKUP_IS_THIS_SAFE' }
 
-export type BackupPlan = { backup: VerifiedBackup; steps: BackupStep[] }
+export type BackupPlan = { backup: VerifiedBackup | FollowerBackup; steps: BackupStep[] }
 
 /** The Safe transaction that adds `backup` as an owner and keeps the threshold at 1. A plain call from the Safe to itself. */
 export function addOwnerTx(safe: Address, backup: Address, nonce: bigint): SafeTx {
@@ -333,6 +335,36 @@ export function ownerAddsFor(target: readonly Address[], current: readonly Addre
   return target.slice(0, extra).map((o) => getAddress(o) as Address).reverse()
 }
 
+// ---- #508: the account's other Safes follow the home ------------------------------------------------------------------
+
+/**
+ * Where a Safe of the account on another chain stands against the home's owners now (`home`, in `getOwners` order).
+ * `behind`: exactly one owner add (`adds[0]`, the home's newest owner) gives it the home's set in the home's order. One
+ * owner change at a time: a Safe further behind, or holding owners the home does not, is `diverged` and nothing is
+ * relayed to it (fail closed).
+ */
+export type FollowerState = { state: 'in-sync' } | { state: 'behind'; add: Address } | { state: 'diverged' } | { state: 'not-deployed' } | { state: 'unread'; error: string }
+
+export function followerState(read: SafeRead, home: readonly Address[]): FollowerState {
+  if (read.kind === 'none') return { state: 'not-deployed' }
+  if (read.kind === 'unread') return { state: 'unread', error: read.error }
+  if (same(read.owners, home)) return { state: 'in-sync' }
+  const adds = ownerAddsFor(home, read.owners)
+  return adds?.length === 1 ? { state: 'behind', add: adds[0]! } : { state: 'diverged' }
+}
+
+/**
+ * #508: the backup a following Safe adds: the first owner of `intendedOwners` (the home's set once it took the backup,
+ * Safe puts a new owner first). Its proof of possession was checked when the home took it; what a follower may add is
+ * bounded by the plan (`expectedOwners` must equal `intendedOwners`), never by a proof of its own.
+ */
+export function followerBackup(intendedOwners: readonly Address[]): FollowerBackup {
+  if (intendedOwners.length < 2) throw new BackupOwnerError('PLAN_REFUSED', 'a following Safe needs the home owner set with its backup')
+  const backup = getAddress(intendedOwners[0]!) as Address
+  if (isReserved(backup)) throw new BackupOwnerError('PLAN_REFUSED', 'the backup cannot be a reserved address')
+  return { kind: 'follow', address: backup, verified: true }
+}
+
 /** Same owners in the same order (Safe `getOwners` order). */
 export function sameOwners(a: readonly Address[], b: readonly Address[]): boolean {
   return same(a, b)
@@ -346,7 +378,7 @@ export function safeTxHashOf(safe: Address, chainId: number, tx: SafeTx): Hex {
  * One step per target. A chain the reads could not answer is `blocked` (planned again later), never guessed. Refuses the
  * whole plan only for a backup that is one of the account's own Safes or the passkey signer itself.
  */
-export function planBackupOwner(targets: readonly SafeTarget[], reads: readonly SafeRead[], backup: VerifiedBackup, registry: Registry = baseRegistry): BackupPlan {
+export function planBackupOwner(targets: readonly SafeTarget[], reads: readonly SafeRead[], backup: VerifiedBackup | FollowerBackup, registry: Registry = baseRegistry): BackupPlan {
   if (!backup.verified) throw new BackupOwnerError('PLAN_REFUSED', 'the backup has no checked proof')
   if (targets.length !== reads.length) throw new Error('planBackupOwner: one read per target')
   const signer = address('SafeWebAuthnSharedSigner', registry)

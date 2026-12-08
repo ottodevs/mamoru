@@ -36,6 +36,9 @@ export type Env = {
   // Secret. Read-only Ethereum Mainnet RPC pool for the wrong-network notice (accounts/other-chains.ts): https URLs
   // separated by commas, tried in order (docs/process/rpc-providers.md). Unset: nothing is read.
   ETHEREUM_RPC_URLS?: string
+  // Var (otto/mamoru#508): public Ethereum RPCs (comma separated) the Worker reads a Safe's owners from, besides
+  // ETHEREUM_RPC_URLS; at least two must agree (accounts/backup-owner.ts). Default ETH_RPC_DEFAULT there.
+  ETH_RPC_URL?: string
   // Secrets, optional (otto/mamoru#238): read-only RPC pools of Base and Monad, same format as ETHEREUM_RPC_URLS (https
   // URLs separated by commas or spaces, at most three, tried in order). Used only for the balance read the funding route
   // answers with while the operator is unreachable (accounts/chain-funding.ts). Unset: that route answers as before.
