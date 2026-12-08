@@ -160,11 +160,16 @@ export function routersFromEnv(env: Env = process.env): string[] {
   return urlsFromEnv('MAMORU_RPC_ROUTERS', '', env)
 }
 
-/** otto/mamoru#590: one key per endpoint, whatever its spelling (host case, default port, trailing dot or slash). */
+/**
+ * otto/mamoru#590: one key per HTTP endpoint, whatever its spelling (host case, default port, trailing dot, a fragment,
+ * which never reaches the server, a trailing slash on the path only: a query is kept exactly as written).
+ */
 function sameUrlKey(raw: string): string {
   const u = new URL(raw)
   u.hostname = u.hostname.toLowerCase().replace(/\.+$/, '')
-  return u.href.replace(/\/+$/, '')
+  u.hash = ''
+  u.pathname = u.pathname.replace(/\/+$/, '') || '/'
+  return u.href
 }
 
 /**
@@ -666,10 +671,13 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   // Chunk getLogs for Alchemy (free tier: 10 blocks) or when MAMORU_LOG_RANGE is set; otherwise the range goes as is.
   const chunkLogs = opts.chunkLogs ?? (/alchemy/i.test(new URL(upstream).hostname) || !!process.env.MAMORU_LOG_RANGE)
   // otto/mamoru#590: a URL listed as a router is only that, wherever else it is listed too, in any spelling of it.
-  const routers = local ? [] : (opts.routers ?? [])
-  const routerSet = new Set(routers.map(sameUrlKey))
+  // The collision check runs on the configured list, before a loopback upstream drops the routers: a router named as the
+  // upstream refuses to start whatever the upstream is.
+  const configuredRouters = opts.routers ?? []
+  const routerSet = new Set(configuredRouters.map(sameUrlKey))
   const isRouter = (url: string) => routerSet.has(sameUrlKey(url))
   if (isRouter(upstream)) throw new Error('MAMORU_RPC_ROUTERS names the upstream RPC: a router is never trusted')
+  const routers = local ? [] : configuredRouters
   const trustedFallbacks = (opts.trusted ?? trustedFromEnv()).filter((t) => t !== upstream && !isRouter(t))
   /** The upstream and the trusted keyed providers: the only ones a decision read may come from. */
   const trusted = local ? [upstream] : [upstream, ...trustedFallbacks]

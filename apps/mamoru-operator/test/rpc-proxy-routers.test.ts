@@ -131,6 +131,16 @@ describe('MAMORU_RPC_ROUTERS (otto/mamoru#590)', () => {
     expect(v.of(ROUTER).length).toBe(0)
   })
 
+  test('a loopback upstream named as a router refuses too; a fragment is the same endpoint; a query is kept exactly', () => {
+    const w = world()
+    const LOOP = 'http://127.0.0.1:4743/rpc/profile/test/priority/monad'
+    expect(() => startRpcProxy(LOOP, { fetch: w.fetch, chainId: 143, trusted: [], fallbacks: [], routers: [LOOP], hypersync: null })).toThrow(/upstream/)
+    expect(() => startRpcProxy(UPSTREAM, { fetch: w.fetch, chainId: 143, trusted: [], fallbacks: [], routers: [`${UPSTREAM}#send`], hypersync: null })).toThrow(/upstream/)
+    const q = 'https://gw.example/rpc?route=direct'
+    const p = startRpcProxy(q, { fetch: w.fetch, chainId: 143, trusted: [], fallbacks: [], routers: [`${q}/`], hypersync: null })
+    p.stop()
+  })
+
   test('a send reaches the router only after every other provider failed', async () => {
     const w = world([UPSTREAM, TRUSTED, DRPC])
     const proxy = proxyOf(w, { fallbacks: [ROUTER, DRPC] })
