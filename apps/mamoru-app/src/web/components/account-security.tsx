@@ -9,14 +9,14 @@ import { accountSecurity, securityNotice, type AccountSecurity, type SecurityRea
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { useApi } from '../api/client.ts'
-import { queryKeys } from '../api/queries.ts'
+import { queryKeys, useConfig } from '../api/queries.ts'
 import type { CreatedPasskey, ReadyAdd, ReadyFollow } from '../lib/account-security.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
 import type { SecondPasskey } from '../lib/second-passkey.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { shortAddress } from '../lib/passkey.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
-import { useInjectedWallets, type InjectedWallet } from '../lib/wallets.ts'
+import { useInjectedWallets, walletChoices, walletConnectId, type InjectedWallet } from '../lib/wallets.ts'
 import { Modal, Waiting } from './ui.tsx'
 import { PasskeyProblemDialog, passkeyProblemOf, type PasskeyProblem } from './passkey-problem.tsx'
 import { PasskeyBackupHelp } from './passkey-backup-help.tsx'
@@ -101,6 +101,9 @@ export const securityCopy = {
   // Steps.
   readingAccount: 'Reading your account',
   waitingWallet: 'Waiting for your wallet',
+  // otto/mamoru#593: a wallet connected over WalletConnect (a phone) signs in its own app.
+  waitingWalletApp: 'Approve in your wallet app',
+  noWalletConnected: 'No wallet connected.',
   preparing: 'Preparing',
   approveAdd: (who: string) => `Approve adding ${who} as a signer.`,
   // otto/mamoru#508: the same signer on the account's Safes on other networks, one approval each.
@@ -217,9 +220,20 @@ type Flow =
 type Run = { item: 'signer' | 'backup' | 'cancel' | 'file' | 'safe'; flow: Flow }
 
 const walletError = (e: unknown) => {
-  const err = e as { code?: number; cause?: { code?: number } }
-  return err?.code === 4001 || err?.cause?.code === 4001 ? securityCopy.walletCancelled : errorText(e)
+  const err = e as { code?: number; cause?: { code?: number }; message?: string }
+  // WalletConnect wallets answer a refusal with their own code (5000 "User rejected"), not EIP-1193's 4001.
+  const refused = err?.code === 4001 || err?.cause?.code === 4001 || err?.code === 5000 || /user rejected/i.test(err?.message ?? '')
+  return refused ? securityCopy.walletCancelled : errorText(e)
 }
+
+/**
+ * otto/mamoru#593: the WalletConnect code. In a build it is its own bundle (vite.config.ts walletConnectBundle), outside the
+ * app's chunks; the dev server serves the module itself.
+ */
+type WalletConnectLib = typeof import('../lib/wallet-connect.ts')
+// Its entry keeps one name across releases (its chunks are hashed): the build's commit keeps a cached copy from an older release out.
+const WALLET_CONNECT_URL = `/wc/wallet-connect.js?v=${import.meta.env.VITE_APP_COMMIT ?? ''}`
+const loadWalletConnect = (): Promise<WalletConnectLib> => (import.meta.env.DEV ? import('../lib/wallet-connect.ts') : import(/* @vite-ignore */ WALLET_CONNECT_URL))
 
 const whenOf = (unixSeconds: string) => {
   const ms = Number(unixSeconds) * 1000
@@ -272,7 +286,12 @@ function FlowLine({ flow }: { flow: Flow }) {
 const onBeta = () => typeof location !== 'undefined' && location.hostname === 'beta.mamoru.lol'
 
 /** The panel's body for a known account. `act` false (an /ops view, no Safe address): every action is off. */
-export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onChanged, onClose }: { sec: Extract<AccountSecurity, { known: true }>; accountKey: string; address: Address | undefined; act: boolean; wallets: InjectedWallet[]; onChanged: () => void; onClose?: () => void }) {
+/**
+ * `walletConnect`: the WalletConnect project id (otto/mamoru#593). With no injected wallet, "Add a wallet" opens the WalletConnect
+ * picker with it (its code loads on that tap only); without it, the button stays off as before.
+ */
+export function SecurityPanelBody({ sec, accountKey, address, act, wallets: injected, walletConnect, onChanged, onClose }: { sec: Extract<AccountSecurity, { known: true }>; accountKey: string; address: Address | undefined; act: boolean; wallets: InjectedWallet[]; walletConnect?: string; onChanged: () => void; onClose?: () => void }) {
+  const wallets = walletChoices(injected, walletConnect)
   const api = useApi()
   const qc = useQueryClient()
   const [run, setRun] = useState<Run | null>(null)
@@ -340,6 +359,25 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
   }
 
   const addWallet = (w: InjectedWallet) => mod && address && step('signer', securityCopy.waitingWallet, async () => ({ kind: 'ready', ready: await mod.prepareWalletAdd(api, accountKey, address, w.provider) }), walletError)
+  // otto/mamoru#593: no injected wallet (a phone): the WalletConnect picker, then the same challenge and add as above.
+  const addWalletConnect = (projectId: string) =>
+    mod &&
+    address &&
+    step(
+      'signer',
+      securityCopy.waitingWalletApp,
+      async () => {
+        const wc = await loadWalletConnect()
+        let provider
+        try {
+          provider = await wc.connectWalletConnect(projectId)
+        } catch (e) {
+          throw wc.isPickerClosed(e) ? new Error(securityCopy.noWalletConnected) : e
+        }
+        return { kind: 'ready', ready: await mod.prepareWalletAdd(api, accountKey, address, provider) }
+      },
+      walletError,
+    )
   const addPasskey = (): unknown =>
     mod && address && step('signer', securityCopy.creatingPasskey, async () => ({ kind: 'created', created: await mod.createSecondPasskey(api, accountKey, address, onBeta()) }), errorText, addPasskey)
   const confirmPasskey = (created: CreatedPasskey): unknown =>
@@ -626,11 +664,17 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
                       {securityCopy.addWallet}
                     </button>
                   ) : (
-                    wallets.map((w) => (
-                      <button key={w.id} type="button" className="chipbtn" disabled={!canSign} onClick={() => void addWallet(w)} data-testid="security-add-wallet">
-                        {wallets.length === 1 ? securityCopy.addWallet : securityCopy.addWalletNamed(w.name)}
-                      </button>
-                    ))
+                    wallets.map((c) =>
+                      c.kind === 'walletconnect' ? (
+                        <button key="walletconnect" type="button" className="chipbtn" disabled={!canSign} onClick={() => void addWalletConnect(c.projectId)} data-testid="security-add-wallet">
+                          {securityCopy.addWallet}
+                        </button>
+                      ) : (
+                        <button key={c.wallet.id} type="button" className="chipbtn" disabled={!canSign} onClick={() => void addWallet(c.wallet)} data-testid="security-add-wallet">
+                          {wallets.length === 1 ? securityCopy.addWallet : securityCopy.addWalletNamed(c.wallet.name)}
+                        </button>
+                      ),
+                    )
                   )}
                   {sec.unusable > 0 ? null : (
                     <button type="button" className="chipbtn" disabled={!canSign} onClick={() => void addPasskey()} data-testid="security-add-passkey">
@@ -741,6 +785,7 @@ export function SecurityPanelHost({ accountKey, address, passkeyBackup, readOnly
   // Log out unmounts this (no account), another account remounts it: either way the panel starts closed.
   useEffect(() => () => closeSecurityPanel(), [accountKey])
   const wallets = useInjectedWallets()
+  const walletConnect = walletConnectId(useConfig().data?.walletConnectProjectId, import.meta.env.VITE_WALLETCONNECT_PROJECT_ID)
   const read = useAccountSecurity(open ? accountKey : undefined, passkeyBackup, address)
   const sec = read.sec
   const changed = () => {
@@ -750,7 +795,7 @@ export function SecurityPanelHost({ accountKey, address, passkeyBackup, readOnly
   return (
     <Modal open={open} onClose={closeSecurityPanel} title={securityCopy.title}>
       {sec?.known ? (
-        <SecurityPanelBody sec={sec} accountKey={accountKey} address={address} act={!readOnly} wallets={wallets} onChanged={changed} onClose={closeSecurityPanel} />
+        <SecurityPanelBody sec={sec} accountKey={accountKey} address={address} act={!readOnly} wallets={wallets} walletConnect={walletConnect} onChanged={changed} onClose={closeSecurityPanel} />
       ) : read.pending ? (
         <Waiting>{securityCopy.readingAccount}</Waiting>
       ) : (

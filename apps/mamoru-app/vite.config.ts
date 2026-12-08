@@ -1,4 +1,4 @@
-import { defineConfig, loadEnv } from 'vite'
+import { build as viteBuild, defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { execFileSync } from 'node:child_process'
@@ -30,6 +30,29 @@ const replay = (): Plugin => ({
   },
 })
 
+// otto/mamoru#593: the WalletConnect picker (Reown AppKit) is built on its own into dist/wc/, after the app. Inside the app's
+// build its modules (and the viem it shares with the app) reshaped the app's chunks and added about 57 kB gzipped to the
+// first load; on its own it adds nothing there and loads only when "Add a wallet" opens it (WALLET_CONNECT_URL).
+const walletConnectBundle = (): Plugin => ({
+  name: 'mamoru-walletconnect-bundle',
+  apply: 'build',
+  async closeBundle() {
+    await viteBuild({
+      configFile: false,
+      publicDir: false,
+      logLevel: 'warn',
+      define: { 'process.env.NODE_ENV': JSON.stringify('production') },
+      build: {
+        outDir: 'dist/wc',
+        emptyOutDir: true,
+        sourcemap: false,
+        minify: true,
+        lib: { entry: 'src/web/lib/wallet-connect.ts', formats: ['es'], fileName: () => 'wallet-connect.js' },
+      },
+    })
+  },
+})
+
 // otto/mamoru#545: the commit this build is made from, shown in Settings → Version. The release scripts build inside a git
 // worktree of the sha they deploy (scripts/release/lib/snapshot.ts), so this is that sha. `dev` when git cannot answer.
 function buildCommit(): string {
@@ -51,7 +74,7 @@ export default defineConfig(({ command, mode }) => {
   }
   return {
     define: { 'import.meta.env.VITE_APP_COMMIT': JSON.stringify(buildCommit()) },
-    plugins: [react(), tailwindcss(), ...(command === 'serve' && env.VITE_FIXTURES === '1' ? [replay()] : [])],
+    plugins: [react(), tailwindcss(), walletConnectBundle(), ...(command === 'serve' && env.VITE_FIXTURES === '1' ? [replay()] : [])],
     build: { outDir: 'dist', emptyOutDir: true, sourcemap: false },
     server: {
       // The API refuses POSTs from a foreign Origin, so the proxy presents the API's own origin.

@@ -69,6 +69,15 @@ export type Env = {
   MATTERMOST_OPS_CHANNEL_ID?: string
   TELEGRAM_BOT_TOKEN?: string
   TELEGRAM_ALERT_CHAT_ID?: string
+  // Var or secret, optional (otto/mamoru#593): the WalletConnect (Reown) project id, public by design (it ships to every
+  // browser in /api/config). Unset, or not 32 hex characters: the Security panel offers injected wallets only.
+  WALLETCONNECT_PROJECT_ID?: string
+}
+
+/** otto/mamoru#593: the project id /api/config hands the SPA, only when it has the shape of one. */
+export function walletConnectProjectId(env: Pick<Env, 'WALLETCONNECT_PROJECT_ID'>): string | undefined {
+  const id = env.WALLETCONNECT_PROJECT_ID?.trim()
+  return id && /^[0-9a-f]{32}$/i.test(id) ? id : undefined
 }
 
 /** The part of the Workers Rate Limiting binding the app uses. */

@@ -18,6 +18,8 @@ export type AppConfig = {
   recoveryKitCopy?: true
   /** otto/mamoru#495: the /ops flag second_method_required covers this host's environment: a new account proves a second way in before its address exists. Absent = off. */
   secondMethodRequired?: true
+  /** otto/mamoru#593: the public WalletConnect (Reown) project id, for a wallet on a phone. Absent = only injected wallets. */
+  walletConnectProjectId?: string
 }
 
 // GET /api/session -> 200 SessionView | 401

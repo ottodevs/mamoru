@@ -3,7 +3,7 @@ import { PRODUCTION_BANNER, LIVE_BANNER, type AppConfig, type Hex0x, type Sessio
 import { SESSION_FLAG_FIELDS, type OpsFlagName } from '@mamoru/policy'
 import type { AppEnv } from './context.ts'
 import type { Db } from './env.ts'
-import { ConfigError, liveFunds, readSettings } from './env.ts'
+import { ConfigError, liveFunds, readSettings, walletConnectProjectId } from './env.ts'
 import { apiError } from './errors.ts'
 import { DeviceSessionAuth } from './auth/device-session.ts'
 import { signIn } from './auth/routes.ts'
@@ -118,6 +118,8 @@ export function createApp(options: AppOptions = {}) {
       if (f.recovery_kit_copy) config.recoveryKitCopy = true
       if (f.second_method_required) config.secondMethodRequired = true
     }
+    const wc = walletConnectProjectId(c.env)
+    if (wc) config.walletConnectProjectId = wc
     return c.json(config)
   })
 

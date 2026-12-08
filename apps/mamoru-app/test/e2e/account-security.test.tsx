@@ -136,6 +136,14 @@ describe('the panel', () => {
     expect(html).toContain('data-testid="security-cancel"')
     expect(text).toContain(securityCopy.cancelRecovery)
   })
+  test('otto/mamoru#593: no injected wallet but a WalletConnect id: "Add a wallet" is offered, no "no browser wallet" line', () => {
+    const { html, text } = providers(<SecurityPanelBody sec={known(accountSecurity(status(0), false))} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act wallets={[]} walletConnect={'5a7e'.padEnd(32, '0')} onChanged={() => {}} />)
+    expect(html).toContain('data-testid="security-add-wallet"')
+    expect(html).not.toContain(`title="${securityCopy.noWallet}"`)
+    expect(text).not.toContain(securityCopy.noWallet)
+    // Without one, as before: off, and the line says why.
+    expect(body(accountSecurity(status(0), false)).text).toContain(securityCopy.noWallet)
+  })
   test('an /ops view: every action off', () => {
     const { html } = body(accountSecurity(status(0), false), false)
     expect(html).toMatch(/disabled=""[^>]*data-testid="security-add-wallet"/)

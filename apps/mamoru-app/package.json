@@ -13,18 +13,19 @@
     "deploy": "vite build && wrangler deploy"
   },
   "dependencies": {
-    "@mamoru/domain": "workspace:*",
     "@mamoru/account": "workspace:*",
-    "@mamoru/registry": "workspace:*",
-    "@mamoru/policy": "workspace:*",
+    "@mamoru/domain": "workspace:*",
     "@mamoru/operator-auth": "workspace:*",
-    "hono": "4.13.9",
-    "react": "19.2.7",
-    "react-dom": "19.2.7",
+    "@mamoru/policy": "workspace:*",
+    "@mamoru/registry": "workspace:*",
     "@noble/curves": "1.9.1",
     "@noble/hashes": "1.8.0",
     "@tanstack/react-query": "5.101.2",
     "@tanstack/react-router": "1.170.39",
+    "@walletconnect/ethereum-provider": "2.26.0",
+    "hono": "4.13.9",
+    "react": "19.2.7",
+    "react-dom": "19.2.7",
     "viem": "2.56.9"
   },
   "devDependencies": {
