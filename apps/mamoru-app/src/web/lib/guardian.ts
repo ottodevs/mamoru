@@ -3,7 +3,7 @@
 // @mamoru/account/guardian; this file adds the passkey prompt and the recovery file's proof. No UI here: the screen waits
 // for an agreed mockup (the dev bench is lab/guardian-dev.tsx).
 import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
-import { getAddress } from 'viem'
+import { getAddress, isAddress } from 'viem'
 import { safeTxHashOf, type BackupProof } from '@mamoru/account/backup-owner'
 import { isCancelRecoveryOnly, isGuardianSetupOnly, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
@@ -93,6 +93,21 @@ export async function approveGuardianSetup(accountKey: string, safe: Address, re
   if (ready.prepared.action !== 'setup') throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
   checkPrepared(ready.prepared, safe, ready.guardian)
   return call<{ state: 'done'; status: GuardianStatusJson }>('POST', accountKey, '', await passkeyApprove(ready.prepared, credentialId))
+}
+
+/**
+ * Security panel round 2: a Safe the owner trusts as guardian (for instance a 2-of-2 of two people). No proof to sign: the
+ * operator reads the address on chain (a Safe with ERC-1271 through its fallback handler) before preparing the setup,
+ * which is checked here as for the file. `approveGuardianSetup` then asks the account's passkey.
+ */
+export async function prepareSafeGuardian(accountKey: string, safe: Address, raw: string): Promise<{ guardian: Address; prepared: GuardianToSign }> {
+  if (!isAddress(raw.trim(), { strict: false })) throw new Error('That is not an address. Paste the Safe address, starting with 0x.')
+  const guardian = getAddress(raw.trim())
+  if (guardian.toLowerCase() === safe.toLowerCase()) throw new Error('That is your Mamoru account. Use the Safe of the people you trust.')
+  const prepared = await call<GuardianToSign>('POST', accountKey, '/safe/prepare', { address: guardian })
+  if (prepared.action !== 'setup') throw new Error('Mamoru could not confirm what you are about to approve. Nothing was signed.')
+  checkPrepared(prepared, safe, guardian)
+  return { guardian, prepared }
 }
 
 /** The live passkey cancels the recovery that waits on the account's Safe. */

@@ -4,8 +4,10 @@
 // signed, or exactly `cancelRecovery()` on the recovery module. The passkey asked is the account's own (the credential
 // this device signed in with), never "any passkey of this site".
 //
-// A second passkey is not offered: Mamoru keeps no record of its public key or credential (account_owner_sets holds the
-// proxy address and kind only), so nothing could deploy or use it yet, and sign-in would not know it.
+// Security panel round 2 (#496): a second passkey as signer. It is created here (a new credential, its own user handle, so
+// it never replaces the first), proves itself over the Worker's challenge, and the account's passkey approves adding its
+// SafeWebAuthnSignerProxy as owner. Once the Safe confirms it, its key and credential id are handed to the Worker
+// (second_passkeys), so Mamoru knows that signer.
 import type { EIP1193Provider } from 'viem'
 import { getAddress, isAddressEqual } from 'viem'
 import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
@@ -16,6 +18,8 @@ import type { ApiClient } from '../api/client.ts'
 import { walletProof, type Challenge } from './backup-owner.ts'
 import type { GuardianToSign } from './guardian.ts'
 import { signOwnerTx } from './passkey-sign.ts'
+import { base64url, createOwnerPasskey, labelPasskey } from './passkey.ts'
+import { secondPasskey, secondPasskeyProof, type SecondPasskey } from './second-passkey.ts'
 
 const BASE = 8453
 
@@ -84,16 +88,20 @@ function checkChallenge(c: BackupChallenge, backup: Address): BackupChallenge {
 }
 
 /** A prepared add, ready for the account's passkey. */
-export type ReadyAdd = { kind: 'wallet'; backup: Address; prepared: BackupToSign }
+export type ReadyAdd = { kind: 'wallet' | 'passkey'; backup: Address; prepared: BackupToSign; second?: SecondPasskey }
 
 async function prepareAdd(api: Pick<ApiClient, 'backupOwnerChallenge' | 'backupOwnerPrepare'>, accountKey: string, safe: Address, backup: Address, prove: (c: Challenge) => Promise<BackupProof>): Promise<ReadyAdd> {
   const issued = checkChallenge(await api.backupOwnerChallenge(accountKey, { address: backup, kind: 'wallet' }), backup)
+  return proveAndPrepare(api, accountKey, safe, backup, issued, prove, 'wallet')
+}
+
+async function proveAndPrepare(api: Pick<ApiClient, 'backupOwnerPrepare'>, accountKey: string, safe: Address, backup: Address, issued: BackupChallenge, prove: (c: Challenge) => Promise<BackupProof>, kind: ReadyAdd['kind']): Promise<ReadyAdd> {
   const proof = await prove({ account: safe, nonce: issued.nonce, issuedAt: issued.issuedAt })
   // The proof signs the text this browser built from the challenge; it must be the one the Worker will check.
   if (proof.message !== issued.message || !isAddressEqual(proof.address, backup)) throw new Error(NOT_CONFIRMED)
   const prepared = await api.backupOwnerPrepare(accountKey, { nonce: issued.nonce, proof })
   checkBackupPrepared(prepared, safe, backup)
-  return { kind: 'wallet', backup, prepared }
+  return { kind, backup, prepared }
 }
 
 /** The owner's own wallet as signer: the wallet shares its address, signs the account's challenge, the add is prepared. */
@@ -103,6 +111,34 @@ export async function prepareWalletAdd(api: Pick<ApiClient, 'backupOwnerChalleng
   const backup = getAddress(first)
   if (isAddressEqual(backup, safe)) throw new Error('That address is your Mamoru account. Use another wallet.')
   return prepareAdd(api, accountKey, safe, backup, (c) => walletProof(provider, c))
+}
+
+/** A second passkey, created and waiting for its proof: the challenge is fetched before the owner's next tap. */
+export type CreatedPasskey = { second: SecondPasskey; issued: BackupChallenge }
+
+/**
+ * Tap 1: the browser creates a new passkey for this site (its own random user handle, so it is a second credential, never a
+ * replacement of the first), labelled with the account's short address; then the Worker's challenge for its proxy address.
+ */
+export async function createSecondPasskey(api: Pick<ApiClient, 'backupOwnerChallenge'>, accountKey: string, safe: Address, beta = false): Promise<CreatedPasskey> {
+  const c = await createOwnerPasskey({ challenge: base64url(crypto.getRandomValues(new Uint8Array(32))), token: 'second-passkey', rpId: location.hostname, expiresAt: new Date(Date.now() + 300_000).toISOString() })
+  const second = secondPasskey(c.passkey.credentialId, c.passkey.x, c.passkey.y)
+  labelPasskey(c.userId, safe, beta)
+  if (isAddressEqual(second.owner.address, safe)) throw new Error(NOT_CONFIRMED)
+  const issued = checkChallenge(await api.backupOwnerChallenge(accountKey, { address: second.owner.address, kind: 'passkey' }), second.owner.address)
+  return { second, issued }
+}
+
+/** Tap 2: the new passkey signs the challenge (its prompt starts straight from the tap), and the add is prepared and checked. */
+export async function prepareSecondPasskeyAdd(api: Pick<ApiClient, 'backupOwnerPrepare'>, accountKey: string, safe: Address, created: CreatedPasskey): Promise<ReadyAdd> {
+  if (expired(created.issued.expiresAt)) throw new Error(EXPIRED)
+  const ready = await proveAndPrepare(api, accountKey, safe, created.second.owner.address, created.issued, (c) => secondPasskeyProof(created.second, c), 'passkey')
+  return { ...ready, second: created.second }
+}
+
+/** After the Safe confirmed the second passkey: its key and credential id go to the Worker, so Mamoru knows that signer. */
+export async function recordSecondPasskey(api: Pick<ApiClient, 'recordSecondPasskey'>, accountKey: string, second: SecondPasskey): Promise<void> {
+  await api.recordSecondPasskey(accountKey, { credentialId: second.credentialId, x: second.x, y: second.y })
 }
 
 /**

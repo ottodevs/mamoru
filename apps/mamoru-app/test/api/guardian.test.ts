@@ -6,7 +6,8 @@ import { addOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
 import { cancelRecoveryTx, guardianSetupTx, RECOVERY_MODULE } from '@mamoru/account/guardian'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { preparedGuardianMismatch } from '../../src/api/accounts/guardian.ts'
-import { harness, ORIGIN, PASSKEY_A, register, sessionCookie } from './helpers.ts'
+import { passkeyOwner } from '@mamoru/account/passkey-owner'
+import { harness, ORIGIN, PASSKEY_A, PASSKEY_B, register, sessionCookie } from './helpers.ts'
 
 // otto/mamoru#512: the Worker side of the recovery file as guardian on an existing account. A challenge is single use,
 // bound to one account and one file, and short-lived; the file's proof is checked before the operator is asked; what the
@@ -212,5 +213,68 @@ describe('a recovery file is offered only where Mamoru runs its recovery and war
       expect(r.status).toBe(409)
       expect(((await r.json()) as { code: string }).code).toBe('GUARDIAN_NOT_OFFERED')
     }
+  })
+})
+
+// Security panel round 2: a trusted Safe as guardian (no proof to sign; the operator reads it on chain), the owner's own
+// passkey-backup tick, and a second passkey's key kept once the Safe confirmed it.
+describe('security panel round 2, Worker side', () => {
+  const trusted = getAddress('0x5a7e00000000000000000000000000000000c0de')
+  test('a trusted Safe: forwarded with proof kind "safe" and checked like the file setup; reserved addresses and owners refused before the operator', async () => {
+    const w = world()
+    const o = await w.owner()
+    const res = await o.post('/safe/prepare', { address: trusted })
+    expect(res.status).toBe(200)
+    expect(w.seen).toHaveLength(1)
+    expect(w.seen[0]!.path.endsWith('/guardian/prepare')).toBe(true)
+    expect(w.seen[0]!.body).toEqual({ guardian: trusted, proof: { kind: 'safe' } })
+    for (const a of [SIGNER, RECOVERY_MODULE, o.address, 'nope']) expect((await o.post('/safe/prepare', { address: a })).status).toBe(400)
+    expect(w.seen).toHaveLength(1)
+    const bad = world({ setup: (safe) => honestSetup(safe, strangerKey.address) })
+    const ob = await bad.owner()
+    expect(await code(await ob.post('/safe/prepare', { address: trusted }))).toBe('BUILD_MISMATCH')
+  })
+  test('a trusted Safe is offered only with the same flags as the file', async () => {
+    const w = world()
+    w.h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('recovery_alert_banner', 0, 't', 't', '2026-09-02T00:00:00Z', '*')").run()
+    const o = await w.owner()
+    expect(await code(await o.post('/safe/prepare', { address: trusted }))).toBe('GUARDIAN_NOT_OFFERED')
+    expect(w.seen).toHaveLength(0)
+  })
+
+  const call = (w: ReturnType<typeof world>, o: { accountKey: string; cookie: string }, method: string, path: string, body?: unknown, cookie = o.cookie) =>
+    w.h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(o.accountKey)}/${path}`, { method, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), headers: { cookie, origin: ORIGIN, 'content-type': 'application/json' } }, w.h.env)
+  const session = async (w: ReturnType<typeof world>, cookie: string) => (await (await w.h.app.request(`${ORIGIN}/api/session`, { headers: { cookie, origin: ORIGIN } }, w.h.env)).json()) as { passkeyBackup?: boolean }
+
+  test('the passkey backup tick: set, read in the session, taken back; signed-in owner only', async () => {
+    const w = world()
+    const o = await w.owner()
+    expect((await session(w, o.cookie)).passkeyBackup).toBeUndefined()
+    expect((await call(w, o, 'PUT', 'passkey-backup', { done: true })).status).toBe(200)
+    expect((await session(w, o.cookie)).passkeyBackup).toBe(true)
+    expect((await call(w, o, 'PUT', 'passkey-backup', { done: true })).status).toBe(200)
+    expect((await call(w, o, 'PUT', 'passkey-backup', { done: false })).status).toBe(200)
+    expect((await session(w, o.cookie)).passkeyBackup).toBeUndefined()
+    expect((await call(w, o, 'PUT', 'passkey-backup', { done: 'yes' })).status).toBe(400)
+    expect((await call(w, o, 'PUT', 'passkey-backup', { done: true }, '')).status).toBe(401)
+  })
+
+  test("a second passkey's key is kept only for the confirmed passkey backup; then it is no longer an unusable owner", async () => {
+    const w = world()
+    const o = await w.owner()
+    const proxy = passkeyOwner(BigInt(PASSKEY_B.x), BigInt(PASSKEY_B.y)).address
+    const body = { credentialId: PASSKEY_B.credentialId, x: PASSKEY_B.x, y: PASSKEY_B.y }
+    // Nothing confirmed yet.
+    expect(await code(await call(w, o, 'POST', 'second-passkey', body))).toBe('SECOND_PASSKEY_NOT_CONFIRMED')
+    w.h.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at) VALUES (?, ?, 'passkey', 't', 't')").run(o.accountKey, proxy)
+    const unusable = async () => ((await (await o.get('')).json()) as { unusableOwners?: string[] }).unusableOwners
+    expect(await unusable()).toEqual([proxy.toLowerCase()])
+    // Another key (its proxy is another address) is refused.
+    expect(await code(await call(w, o, 'POST', 'second-passkey', { ...body, x: PASSKEY_A.x, y: PASSKEY_A.y }))).toBe('SECOND_PASSKEY_NOT_CONFIRMED')
+    expect((await call(w, o, 'POST', 'second-passkey', { ...body, credentialId: 'no spaces allowed' })).status).toBe(400)
+    const ok = await call(w, o, 'POST', 'second-passkey', body)
+    expect(ok.status).toBe(200)
+    expect(w.h.db.raw.query('SELECT proxy, credential_id FROM second_passkeys WHERE account_key = ?').get(o.accountKey)).toEqual({ proxy: proxy.toLowerCase(), credential_id: PASSKEY_B.credentialId })
+    expect(await unusable()).toEqual([])
   })
 })

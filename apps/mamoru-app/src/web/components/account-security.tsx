@@ -1,24 +1,24 @@
 // otto/mamoru#493, behind the /ops flag account_security: how secure and recoverable the account is, and the way to fix it.
 // The level comes from @mamoru/account/security over the Base Safe's guardian status (read from chain by the operator)
-// and the session's recoverySaved; nothing else is assumed. Three places show it: a frame note at level 0 (urgent) and 1
+// and the session's passkeyBackup (the owner's own tick); nothing else is assumed. Three places show it: a frame note at level 0 (urgent) and 1
 // (softer), the security panel (the app's Modal: gauge, checklist, an action per missing item) and Settings > Security.
 // The panel is mounted once, in the top bar; anything opens it with openSecurityPanel().
 import type { SessionView } from '@mamoru/domain'
 import type { Address } from '@mamoru/domain'
-import { useKitCopy } from '../lib/kit-copy.ts'
 import { accountSecurity, securityNotice, type AccountSecurity, type SecurityReason } from '@mamoru/account/security'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
-import type { ReadyAdd } from '../lib/account-security.ts'
-import { downloadJson, kitFilename } from '../lib/download.ts'
+import type { CreatedPasskey, ReadyAdd } from '../lib/account-security.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
 import { errorText } from '../lib/owner-flow.ts'
 import { shortAddress } from '../lib/passkey.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import { useInjectedWallets, type InjectedWallet } from '../lib/wallets.ts'
 import { Modal, Waiting } from './ui.tsx'
+import { PasskeyProblemDialog, passkeyProblemOf, type PasskeyProblem } from './passkey-problem.tsx'
+import { PasskeyBackupHelp } from './passkey-backup-help.tsx'
 import { SecondWayIn } from '../routes/second-way-in.tsx'
 import '../security.css'
 
@@ -35,10 +35,10 @@ export const securityCopy = {
   why: {
     'recovery-waiting': 'Someone started a recovery of your account. If it was not you, cancel it.',
     'single-method': 'Only your passkey can sign, and nothing can recover the account if it is lost.',
-    'no-second-signer': 'Your recovery file can recover the account. Add a second signer too.',
-    'no-recovery-file': 'Two ways to sign. A recovery file would add a way back if both are lost.',
-    'no-kit': 'Two ways to sign and a recovery file. Save the recovery kit too.',
-    complete: 'Two ways to sign, a recovery file, and the recovery kit saved.',
+    'no-second-signer': 'Your account can be recovered. Add a second signer too.',
+    'no-recovery-file': 'Two ways to sign. Add a recovery method in case both are lost.',
+    'no-passkey-backup': 'Two ways to sign and a recovery method. Back up your passkey to finish.',
+    complete: 'Two ways to sign, a recovery method, and your passkey backed up.',
   } satisfies Record<SecurityReason, string>,
   // The frame note.
   noteUrgentKicker: 'At risk',
@@ -47,6 +47,7 @@ export const securityCopy = {
   noteWaiting: 'A recovery of your account is waiting. If you did not start it, cancel it.',
   noteSoft: 'Add one more method to protect your account.',
   review: 'Review',
+  notNow: 'Not now',
   // The checklist.
   set: 'Set',
   missing: 'Missing',
@@ -54,27 +55,40 @@ export const securityCopy = {
   passkeySub: 'Signs in and approves.',
   signer: 'Second signer',
   signerDone: 'Another signer is on your account.',
-  signerMissing: 'Your own wallet, so losing your passkey still leaves a way to sign.',
+  signerMissing: 'Your own wallet or a second passkey, so losing your passkey still leaves a way to sign.',
   thresholdOff: 'Not offered here: your account needs more than one signature to approve.',
   // Same text as lib/account-security.ts NO_CREDENTIAL (kept apart so this file does not load that one).
   noCredential: 'This device does not know your account passkey. Sign in with it on this device first.',
   addWallet: 'Add a wallet',
   addWalletNamed: (name: string) => `Add ${name}`,
-  noWallet: 'No browser wallet found.',
-  file: 'Recovery file',
-  fileDone: 'Can recover your account after a 7-day wait.',
-  fileMissing: 'Recovers your account after a 7-day wait that your passkey can cancel.',
-  setUpFile: 'Set up recovery file',
+  noWallet: 'No browser wallet found. You can add a passkey instead.',
+  addPasskey: 'Add passkey',
+  creatingPasskey: 'Creating a new passkey',
+  confirmPasskey: 'Confirm new passkey',
+  confirmPasskeyBody: 'New passkey created. Confirm it once, then your current passkey approves adding it.',
+  approvePasskey: 'Approve adding the new passkey as a signer.',
+  passkeyAdded: 'Passkey added as a signer.',
+  passkeyNotKept: 'The passkey is on your account, but Mamoru could not keep its details. Close and open Security to try again.',
+  recovery: 'Recovery',
+  recoveryDone: 'A guardian can recover your account after a 7-day wait that your passkey can cancel.',
+  recoveryMissing: 'A way back if you lose every way to sign: a recovery file, or a Safe of people you trust. Either needs a 7-day wait that your passkey can cancel.',
+  setUpFile: 'Recovery file',
+  useSafe: 'Trusted Safe',
+  safeIntro: 'A Safe of people you trust, for example a 2-of-2 of two friends. Together they can start a recovery from their Safe. Paste its address on Base.',
+  safeLabel: 'Safe address on Base',
+  safeCheck: 'Check and add',
+  checkingSafe: 'Checking the Safe on Base',
+  approveSafe: (who: string) => `Approve adding the Safe ${who} as your guardian.`,
+  safeAdded: 'Trusted Safe added as your guardian.',
   fileOff: 'Not offered for this account yet.',
   fileApprove: 'Last step: your passkey approves adding this recovery file to your account. Withdrawals keep working meanwhile.',
   fileAdded: 'Recovery file added.',
-  kit: 'Recovery kit',
-  kitDone: 'Saved.',
-  kitMissing: 'Lets you reach your account without Mamoru.',
-  saveKit: 'Save recovery kit',
-  savingKit: 'Saving recovery kit',
-  kitSaved: 'Recovery kit saved.',
-  kitFailed: 'Could not save the recovery kit. Try again.',
+  backup: 'Passkey backup',
+  backupSub: 'Make sure your passkey is saved somewhere that survives losing this device. Mamoru cannot see this, so you tick it.',
+  backupDone: 'You said your passkey is backed up.',
+  backupTick: 'My passkey is backed up',
+  backupFailed: 'Could not save that. Try again.',
+  help: 'How?',
   waiting: 'Recovery waiting',
   waitingSub: (when: string) => `It can finish after ${when}. Your passkey can cancel it until then.`,
   cancelRecovery: 'Cancel recovery',
@@ -123,22 +137,21 @@ function usePanelOpen(): boolean {
  * The account's security, or undefined while it is not known (flag off, not read yet, a failed read even with an older
  * answer beside it, a status about another Safe than the session's). `accountKey` undefined: nothing is read.
  */
-export function useAccountSecurity(accountKey: string | undefined, kitSaved: boolean | undefined, address: string | undefined) {
+export function useAccountSecurity(accountKey: string | undefined, passkeyBackup: boolean | undefined, address: string | undefined) {
   const api = useApi()
   const q = useQuery({ queryKey: queryKeys.guardianStatus(accountKey ?? ''), queryFn: () => api.guardianStatus(accountKey!), enabled: !!accountKey, staleTime: 60_000, retry: 1 })
   const sec = useMemo<AccountSecurity | undefined>(() => {
     if (!accountKey || !q.data || q.isError) return undefined
     // A status about another chain or another Safe than the session's (or a session without its address) says nothing.
     if (q.data.chainId !== 8453 || !address || q.data.safe.toLowerCase() !== address.toLowerCase()) return { known: false, why: 'not-read' }
-    return accountSecurity(q.data, kitSaved)
-  }, [accountKey, q.data, q.isError, kitSaved, address])
+    return accountSecurity(q.data, passkeyBackup)
+  }, [accountKey, q.data, q.isError, passkeyBackup, address])
   return { sec, failed: q.isError, pending: !!accountKey && q.isPending, refetch: q.refetch }
 }
 
 // ---- the gauge -------------------------------------------------------------------------------------------------------
 
 export function SecurityGauge({ sec, compact = false }: { sec: Extract<AccountSecurity, { known: true }>; compact?: boolean }) {
-  const kitCopy = useKitCopy()
   const name = securityCopy.levels[sec.level]
   return (
     <div className={`sec-gauge${compact ? ' compact' : ''}`} data-level={sec.level} data-testid="security-gauge">
@@ -153,7 +166,7 @@ export function SecurityGauge({ sec, compact = false }: { sec: Extract<AccountSe
           <span key={i} className={`sec-seg${i <= sec.level ? ' on' : ''}`} />
         ))}
       </div>
-      <p className="sec-why">{sec.reason === 'no-kit' ? (kitCopy.secNoKit ?? securityCopy.why[sec.reason]) : securityCopy.why[sec.reason]}</p>
+      <p className="sec-why">{securityCopy.why[sec.reason]}</p>
     </div>
   )
 }
@@ -184,10 +197,12 @@ type Flow =
   | { kind: 'idle' }
   | { kind: 'busy'; what: string }
   | { kind: 'ready'; ready: ReadyAdd }
+  | { kind: 'created'; created: CreatedPasskey }
   | { kind: 'cancel-ready'; prepared: GuardianToSign }
+  | { kind: 'guardian-ready'; ready: { guardian: Address; prepared: GuardianToSign } }
   | { kind: 'done'; text: string }
   | { kind: 'error'; text: string }
-type Run = { item: 'signer' | 'kit' | 'cancel' | 'file'; flow: Flow }
+type Run = { item: 'signer' | 'backup' | 'cancel' | 'file' | 'safe'; flow: Flow }
 
 const walletError = (e: unknown) => {
   const err = e as { code?: number; cause?: { code?: number } }
@@ -198,6 +213,9 @@ const whenOf = (unixSeconds: string) => {
   const ms = Number(unixSeconds) * 1000
   return Number.isFinite(ms) ? new Date(ms).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : unixSeconds
 }
+
+/** An operator refusal starts lowercase ("that address is not a Safe…"): shown as a sentence. */
+const sentence = (t: string) => (t ? t.charAt(0).toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? '' : '.') : t)
 
 function Item({ id, title, done, sub, alert = false, children }: { id: string; title: string; done: boolean; sub: string; alert?: boolean; children?: ReactNode }) {
   return (
@@ -227,14 +245,22 @@ function FlowLine({ flow }: { flow: Flow }) {
   return null
 }
 
+const onBeta = () => typeof location !== 'undefined' && location.hostname === 'beta.mamoru.lol'
+
 /** The panel's body for a known account. `act` false (an /ops view, no Safe address): every action is off. */
-export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onChanged }: { sec: Extract<AccountSecurity, { known: true }>; accountKey: string; address: Address | undefined; act: boolean; wallets: InjectedWallet[]; onChanged: () => void }) {
+export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onChanged, onClose }: { sec: Extract<AccountSecurity, { known: true }>; accountKey: string; address: Address | undefined; act: boolean; wallets: InjectedWallet[]; onChanged: () => void; onClose?: () => void }) {
   const api = useApi()
-  const kitCopy = useKitCopy()
   const qc = useQueryClient()
   const [run, setRun] = useState<Run | null>(null)
   // otto/mamoru#512: the recovery file steps (A2-A4 of the mock, as for a new account), shown in place of the checklist.
   const [fileSetup, setFileSetup] = useState(false)
+  // The trusted Safe's address field, open once the owner picks that option.
+  const [safeOpen, setSafeOpen] = useState(false)
+  const [safeInput, setSafeInput] = useState('')
+  // otto/mamoru#587: a closed or failed passkey prompt, shown in a dialog with a retry of the step it stopped.
+  const [problem, setProblem] = useState<{ problem: PasskeyProblem; retry?: () => void } | null>(null)
+  const [backupBusy, setBackupBusy] = useState(false)
+  const [backupError, setBackupError] = useState(false)
   // Offered only where Mamoru runs the recovery and warns of one in the app (the Worker refuses otherwise too).
   const session = qc.getQueryData<SessionView>(queryKeys.session)
   const fileOffered = session?.guardianRecovery === true && session?.recoveryAlertBanner === true
@@ -254,12 +280,15 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
   const busy = run?.flow.kind === 'busy'
   const credential = storedCredential(accountKey)
   const can = act && !!address && !busy
-  // Every action but the kit is approved by the account's passkey: without its credential on this device, none starts.
+  // Every action but the backup tick is approved by the account's passkey: without its credential on this device, none starts.
   const canSign = can && !!mod && !!credential
   const oneSignature = sec.threshold === 1
 
-  /** One step; a result that lands after the panel closed (or a newer step) is dropped. */
-  const step = async (item: Run['item'], what: string, fn: () => Promise<Flow>, err: (e: unknown) => string = errorText) => {
+  /**
+   * One step; a result that lands after the panel closed (or a newer step) is dropped. A passkey prompt that was closed or
+   * failed opens the passkey dialog (with `retry`, the same step again from its tap) and leaves the item as it was.
+   */
+  const step = async (item: Run['item'], what: string, fn: () => Promise<Flow>, err: (e: unknown) => string = errorText, retry?: () => void, back: Flow = { kind: 'idle' }) => {
     const id = ++gate.current
     setRun({ item, flow: { kind: 'busy', what } })
     try {
@@ -267,7 +296,12 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
       const next = await fn()
       if (gate.current === id) setRun({ item, flow: next })
     } catch (e) {
-      if (gate.current === id) setRun({ item, flow: { kind: 'error', text: err(e) } })
+      if (gate.current !== id) return
+      const p = passkeyProblemOf(e)
+      if (p) {
+        setRun({ item, flow: back })
+        setProblem({ problem: p, ...(retry ? { retry } : {}) })
+      } else setRun({ item, flow: { kind: 'error', text: err(e) } })
     }
   }
   const finished = (text: string): Flow => {
@@ -276,41 +310,96 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
   }
 
   const addWallet = (w: InjectedWallet) => mod && address && step('signer', securityCopy.waitingWallet, async () => ({ kind: 'ready', ready: await mod.prepareWalletAdd(api, accountKey, address, w.provider) }), walletError)
-  const approve = (ready: ReadyAdd) =>
+  const addPasskey = (): unknown =>
+    mod && address && step('signer', securityCopy.creatingPasskey, async () => ({ kind: 'created', created: await mod.createSecondPasskey(api, accountKey, address, onBeta()) }), errorText, addPasskey)
+  const confirmPasskey = (created: CreatedPasskey): unknown =>
     mod &&
     address &&
-    step('signer', securityCopy.waitingPasskey, async () => {
-      await mod.approveAdd(api, accountKey, address, ready, credential)
-      return finished(securityCopy.added)
-    })
-  const saveKit = () =>
+    step('signer', securityCopy.waitingPasskey, async () => ({ kind: 'ready', ready: await mod.prepareSecondPasskeyAdd(api, accountKey, address, created) }), errorText, () => confirmPasskey(created), { kind: 'created', created })
+  const approve = (ready: ReadyAdd): unknown =>
+    mod &&
+    address &&
     step(
-      'kit',
-      securityCopy.savingKit,
+      'signer',
+      securityCopy.waitingPasskey,
       async () => {
-        if (!address) throw new Error(securityCopy.kitFailed)
-        downloadJson(kitFilename(address), await api.recoveryKit(accountKey))
-        await api.ackRecovery(accountKey)
-        await qc.invalidateQueries({ queryKey: queryKeys.session })
-        return { kind: 'done', text: securityCopy.kitSaved }
+        await mod.approveAdd(api, accountKey, address, ready, credential)
+        if (ready.kind === 'passkey' && ready.second) {
+          try {
+            await mod.recordSecondPasskey(api, accountKey, ready.second)
+          } catch {
+            return finished(securityCopy.passkeyNotKept)
+          }
+          return finished(securityCopy.passkeyAdded)
+        }
+        return finished(securityCopy.added)
       },
-      () => securityCopy.kitFailed,
+      errorText,
+      () => approve(ready),
+      { kind: 'ready', ready },
     )
+  const setBackup = async (done: boolean) => {
+    setBackupBusy(true)
+    setBackupError(false)
+    try {
+      await api.setPasskeyBackup(accountKey, done)
+      await qc.invalidateQueries({ queryKey: queryKeys.session })
+    } catch {
+      setBackupError(true)
+    } finally {
+      setBackupBusy(false)
+    }
+  }
   const cancel = () => mod && address && step('cancel', securityCopy.preparing, async () => ({ kind: 'cancel-ready', prepared: await mod.prepareCancel(api, accountKey, address) }))
-  const approveTheCancel = (prepared: GuardianToSign) =>
+  const approveTheCancel = (prepared: GuardianToSign): unknown =>
     mod &&
     address &&
-    step('cancel', securityCopy.waitingPasskey, async () => {
-      await mod.approveCancel(api, accountKey, address, prepared, credential)
-      return finished(securityCopy.cancelled)
-    })
+    step(
+      'cancel',
+      securityCopy.waitingPasskey,
+      async () => {
+        await mod.approveCancel(api, accountKey, address, prepared, credential)
+        return finished(securityCopy.cancelled)
+      },
+      errorText,
+      () => approveTheCancel(prepared),
+      { kind: 'cancel-ready', prepared },
+    )
+  const checkSafe = () =>
+    address &&
+    step(
+      'safe',
+      securityCopy.checkingSafe,
+      async () => {
+        const g = await import('../lib/guardian.ts')
+        return { kind: 'guardian-ready', ready: await g.prepareSafeGuardian(accountKey, address, safeInput) }
+      },
+      (e) => sentence(errorText(e)),
+    )
+  const approveSafe = (ready: { guardian: Address; prepared: GuardianToSign }): unknown =>
+    address &&
+    credential &&
+    step(
+      'safe',
+      securityCopy.waitingPasskey,
+      async () => {
+        const g = await import('../lib/guardian.ts')
+        await g.approveGuardianSetup(accountKey, address, ready, credential)
+        setSafeOpen(false)
+        return finished(securityCopy.safeAdded)
+      },
+      (e) => sentence(errorText(e)),
+      () => approveSafe(ready),
+      { kind: 'guardian-ready', ready },
+    )
 
   const flowOf = (item: Run['item']): Flow => (run?.item === item ? run.flow : { kind: 'idle' })
   const fileFlow = flowOf('file')
+  const safeFlow = flowOf('safe')
   const signerFlow = flowOf('signer')
   const cancelFlow = flowOf('cancel')
-  const kitFlow = flowOf('kit')
   const item = (id: string) => sec.items.find((i) => i.id === id)?.done === true
+  const dialog = <PasskeyProblemDialog problem={problem?.problem ?? null} onClose={() => setProblem(null)} {...(problem?.retry ? { onRetry: problem.retry } : {})} />
 
   if (fileSetup && address && credential) {
     const safe = address
@@ -382,14 +471,23 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
                 </p>
               ) : signerFlow.kind === 'ready' ? (
                 <>
-                  <p className="m-0">{securityCopy.approveAdd(shortAddress(signerFlow.ready.backup))}</p>
+                  <p className="m-0">{signerFlow.ready.kind === 'passkey' ? securityCopy.approvePasskey : securityCopy.approveAdd(shortAddress(signerFlow.ready.backup))}</p>
                   <div>
                     <button type="button" className="act" disabled={!canSign} onClick={() => void approve(signerFlow.ready)} data-testid="security-approve">
                       {securityCopy.approve}
                     </button>
                   </div>
                 </>
-              ) : signerFlow.kind === 'done' ? null : (
+              ) : signerFlow.kind === 'created' ? (
+                <>
+                  <p className="m-0">{securityCopy.confirmPasskeyBody}</p>
+                  <div>
+                    <button type="button" className="act" disabled={!canSign} onClick={() => void confirmPasskey(signerFlow.created)} data-testid="security-confirm-passkey">
+                      {securityCopy.confirmPasskey}
+                    </button>
+                  </div>
+                </>
+              ) : signerFlow.kind === 'done' || signerFlow.kind === 'busy' ? null : (
                 <div className="flex flex-wrap items-center gap-2">
                   {wallets.length === 0 ? (
                     <button type="button" className="chipbtn" disabled title={securityCopy.noWallet} data-testid="security-add-wallet">
@@ -402,6 +500,9 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
                       </button>
                     ))
                   )}
+                  <button type="button" className="chipbtn" disabled={!canSign} onClick={() => void addPasskey()} data-testid="security-add-passkey">
+                    {securityCopy.addPasskey}
+                  </button>
                 </div>
               )}
               {oneSignature && wallets.length === 0 && signerFlow.kind === 'idle' ? <p className="sec-off">{securityCopy.noWallet}</p> : null}
@@ -409,50 +510,104 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets, onCh
             </div>
           )}
         </Item>
-        <Item id="recovery-file" title={securityCopy.file} done={sec.recoveryFile} sub={sec.recoveryFile ? securityCopy.fileDone : securityCopy.fileMissing}>
-          {sec.recoveryFile ? null : (
+        <Item id="recovery-file" title={securityCopy.recovery} done={sec.recoveryFile} sub={sec.recoveryFile ? securityCopy.recoveryDone : securityCopy.recoveryMissing}>
+          {sec.recoveryFile ? (
+            fileFlow.kind === 'done' || safeFlow.kind === 'done' ? (
+              <div className="sec-acts">
+                <p className="sec-off" role="status">{fileFlow.kind === 'done' ? fileFlow.text : safeFlow.kind === 'done' ? safeFlow.text : ''}</p>
+              </div>
+            ) : null
+          ) : !fileOffered ? (
             <div className="sec-acts">
-              {fileOffered ? (
-                <button type="button" className="chipbtn" disabled={!canSign} onClick={() => setFileSetup(true)} data-testid="security-set-up-file">
-                  {securityCopy.setUpFile}
-                </button>
-              ) : (
-                <p className="sec-off" data-testid="security-file-off">
-                  {securityCopy.fileOff}
-                </p>
+              <p className="sec-off" data-testid="security-file-off">
+                {securityCopy.fileOff}
+              </p>
+            </div>
+          ) : (
+            <div className="sec-flow">
+              {safeFlow.kind === 'guardian-ready' ? (
+                <>
+                  <p className="m-0">{securityCopy.approveSafe(shortAddress(safeFlow.ready.guardian))}</p>
+                  <div>
+                    <button type="button" className="act" disabled={!canSign} onClick={() => void approveSafe(safeFlow.ready)} data-testid="security-safe-approve">
+                      {securityCopy.approve}
+                    </button>
+                  </div>
+                </>
+              ) : safeFlow.kind === 'done' || safeFlow.kind === 'busy' ? null : (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" className="chipbtn" disabled={!canSign} onClick={() => setFileSetup(true)} data-testid="security-set-up-file">
+                      {securityCopy.setUpFile}
+                    </button>
+                    <button type="button" className="chipbtn" disabled={!canSign} aria-expanded={safeOpen} onClick={() => setSafeOpen((o) => !o)} data-testid="security-use-safe">
+                      {securityCopy.useSafe}
+                    </button>
+                  </div>
+                  {safeOpen ? (
+                    <form
+                      className="sec-safe"
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        void checkSafe()
+                      }}
+                    >
+                      <p className="sec-sub">{securityCopy.safeIntro}</p>
+                      <label className="sec-safe-field">
+                        <span className="sec-off">{securityCopy.safeLabel}</span>
+                        <input type="text" inputMode="text" autoComplete="off" spellCheck={false} placeholder="0x…" value={safeInput} onChange={(e) => setSafeInput(e.target.value)} data-testid="security-safe-input" />
+                      </label>
+                      <div>
+                        <button type="submit" className="act" disabled={!canSign || safeInput.trim().length < 42} data-testid="security-safe-check">
+                          {securityCopy.safeCheck}
+                        </button>
+                      </div>
+                    </form>
+                  ) : null}
+                </>
               )}
-              {fileFlow.kind === 'done' ? <p className="sec-off">{fileFlow.text}</p> : null}
+              <FlowLine flow={safeFlow} />
             </div>
           )}
         </Item>
-        <Item id="kit" title={securityCopy.kit} done={sec.kitSaved} sub={sec.kitSaved ? (kitCopy.secKitDone ?? securityCopy.kitDone) : (kitCopy.secKitMissing ?? securityCopy.kitMissing)}>
-          {sec.kitSaved ? null : (
-            <div className="sec-flow">
-              {kitFlow.kind === 'done' ? null : (
-                <div>
-                  <button type="button" className="chipbtn" disabled={!can} onClick={() => void saveKit()} data-testid="security-save-kit">
-                    {securityCopy.saveKit}
-                  </button>
-                </div>
-              )}
-              <FlowLine flow={kitFlow} />
+        <Item id="passkey-backup" title={securityCopy.backup} done={sec.passkeyBackup} sub={sec.passkeyBackup ? securityCopy.backupDone : securityCopy.backupSub}>
+          <div className="sec-flow">
+            <div className="sec-backup">
+              <label className="sec-tick">
+                <input type="checkbox" checked={sec.passkeyBackup} disabled={!act || backupBusy} onChange={(e) => void setBackup(e.target.checked)} data-testid="security-backup-tick" />
+                <span>{securityCopy.backupTick}</span>
+              </label>
+              <PasskeyBackupHelp label={securityCopy.help} />
             </div>
-          )}
+            {backupError ? (
+              <p className="err" role="alert">
+                {securityCopy.backupFailed}
+              </p>
+            ) : null}
+          </div>
         </Item>
       </ul>
-      <p className="sec-foot">{securityCopy.foot}</p>
+      <div className="sec-end">
+        <p className="sec-foot">{securityCopy.foot}</p>
+        {onClose ? (
+          <button type="button" className="chipbtn" onClick={onClose} data-testid="security-not-now">
+            {securityCopy.notNow}
+          </button>
+        ) : null}
+      </div>
+      {dialog}
     </div>
   )
 }
 
 /** The panel in the app's Modal, mounted once (top bar). Reads only while it is open or the note needs it (shared query). */
-export function SecurityPanelHost({ accountKey, address, kitSaved, readOnly }: { accountKey: string; address: Address | undefined; kitSaved: boolean | undefined; readOnly: boolean }) {
+export function SecurityPanelHost({ accountKey, address, passkeyBackup, readOnly }: { accountKey: string; address: Address | undefined; passkeyBackup: boolean | undefined; readOnly: boolean }) {
   const open = usePanelOpen()
   const qc = useQueryClient()
   // Log out unmounts this (no account), another account remounts it: either way the panel starts closed.
   useEffect(() => () => closeSecurityPanel(), [accountKey])
   const wallets = useInjectedWallets()
-  const read = useAccountSecurity(open ? accountKey : undefined, kitSaved, address)
+  const read = useAccountSecurity(open ? accountKey : undefined, passkeyBackup, address)
   const sec = read.sec
   const changed = () => {
     void qc.invalidateQueries({ queryKey: queryKeys.guardianStatus(accountKey) })
@@ -461,7 +616,7 @@ export function SecurityPanelHost({ accountKey, address, kitSaved, readOnly }: {
   return (
     <Modal open={open} onClose={closeSecurityPanel} title={securityCopy.title}>
       {sec?.known ? (
-        <SecurityPanelBody sec={sec} accountKey={accountKey} address={address} act={!readOnly} wallets={wallets} onChanged={changed} />
+        <SecurityPanelBody sec={sec} accountKey={accountKey} address={address} act={!readOnly} wallets={wallets} onChanged={changed} onClose={closeSecurityPanel} />
       ) : read.pending ? (
         <Waiting>{securityCopy.readingAccount}</Waiting>
       ) : (
@@ -481,8 +636,8 @@ export function SecurityPanelHost({ accountKey, address, kitSaved, readOnly }: {
 }
 
 /** Settings > Security: the level in one line and the way into the panel. */
-export function SecuritySetting({ accountKey, address, kitSaved, onOpen }: { accountKey: string; address: Address | undefined; kitSaved: boolean | undefined; onOpen: () => void }) {
-  const { sec } = useAccountSecurity(accountKey, kitSaved, address)
+export function SecuritySetting({ accountKey, address, passkeyBackup, onOpen }: { accountKey: string; address: Address | undefined; passkeyBackup: boolean | undefined; onOpen: () => void }) {
+  const { sec } = useAccountSecurity(accountKey, passkeyBackup, address)
   return (
     <>
       {sec?.known ? <SecurityGauge sec={sec} compact /> : null}

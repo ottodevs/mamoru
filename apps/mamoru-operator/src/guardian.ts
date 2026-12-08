@@ -30,6 +30,9 @@ import {
 } from '@mamoru/account/guardian'
 import { BackupOwnerRefusal, executed } from './backup-owner.ts'
 
+/** keccak256("fallback_manager.handler.address"): where a Safe keeps its fallback handler. */
+export const SAFE_FALLBACK_HANDLER_SLOT = '0x6c9a6c4a39284e37ed1cf53d337577d14212a4870fb976a4366c693b939918d5' as Hex
+
 /** How long a prepared guardian setup or cancel can be signed. */
 export const GUARDIAN_PREPARE_TTL_MS = 5 * 60_000
 /** Prepared transactions held at once, across accounts. */
@@ -204,10 +207,49 @@ export class GuardianRelay {
     return { state: 'done', action, chainId: this.deps.chainId, safe: account.safe, status: guardianStatusJson(this.deps.chainId, account.safe, r), ...(txHash ? { txHash } : {}) }
   }
 
+  /**
+   * A Safe guardian, read from chain here: it has code, answers getOwners/getThreshold as a Safe (threshold at least 1,
+   * at most its owners), the account's own Safe is not one of its owners (the account would guard itself), and a fallback
+   * handler is set (Safe v1.3+ answers ERC-1271 `isValidSignature` only through its CompatibilityFallbackHandler; the
+   * module checks a contract guardian's signature with OpenZeppelin SignatureChecker, which needs it).
+   */
+  private async checkSafeGuardian(safe: Address, guardian: Address): Promise<void> {
+    const client = this.deps.client
+    let code: Hex | undefined
+    let owners: readonly Address[]
+    let threshold: bigint
+    let handler: Hex | undefined
+    try {
+      code = await client.getCode({ address: guardian })
+    } catch {
+      refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'that address could not be read just now: nothing was prepared, try again in a minute')
+    }
+    if (!code || code === '0x') refuse(400, 'GUARDIAN_NOT_A_SAFE', 'that address is not a Safe on Base: there is no contract there')
+    try {
+      ;[owners, threshold] = await Promise.all([
+        client.readContract({ address: guardian, abi: safeAbi, functionName: 'getOwners' }) as Promise<readonly Address[]>,
+        client.readContract({ address: guardian, abi: safeAbi, functionName: 'getThreshold' }) as Promise<bigint>,
+      ])
+    } catch {
+      refuse(400, 'GUARDIAN_NOT_A_SAFE', 'that address is not a Safe on Base: it does not answer as one')
+    }
+    if (owners!.length === 0 || threshold! < 1n || threshold! > BigInt(owners!.length)) refuse(400, 'GUARDIAN_NOT_A_SAFE', 'that Safe has no usable owners and threshold')
+    if (owners!.some((o) => isAddressEqual(o, safe))) refuse(400, 'GUARDIAN_NOT_ALLOWED', 'your own account cannot sign for its guardian')
+    try {
+      handler = await client.getStorageAt({ address: guardian, slot: SAFE_FALLBACK_HANDLER_SLOT })
+    } catch {
+      refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'that address could not be read just now: nothing was prepared, try again in a minute')
+    }
+    if (!handler || BigInt(handler) === 0n) refuse(400, 'GUARDIAN_NO_ERC1271', 'that Safe cannot confirm signatures (no fallback handler): set one in the Safe, or use another Safe')
+  }
+
   /** The file's proof again: the exact challenge for this Safe, recent, signed by the file's key. A wallet is an owner, never this. */
   private async checkProof(safe: Address, guardian: Address, body: GuardianPrepareBody): Promise<void> {
-    const p = body?.proof as BackupProof | undefined
-    if (!p || typeof p !== 'object' || typeof body.nonce !== 'string' || typeof body.issuedAt !== 'string' || typeof p.message !== 'string' || typeof p.signature !== 'string' || typeof p.address !== 'string') {
+    const p = body?.proof as BackupProof | { kind?: unknown } | undefined
+    // Security panel round 2: a Safe the owner trusts (a multisig of people they choose) as guardian. It cannot sign a
+    // challenge in minutes, so instead its contract is checked on this chain: a Safe that can answer ERC-1271.
+    if (p && typeof p === 'object' && p.kind === 'safe') return this.checkSafeGuardian(safe, guardian)
+    if (!p || typeof p !== 'object' || !('message' in p) || typeof body.nonce !== 'string' || typeof body.issuedAt !== 'string' || typeof p.message !== 'string' || typeof p.signature !== 'string' || typeof p.address !== 'string') {
       refuse(400, 'GUARDIAN_PROOF_MISSING', 'the recovery file has no proof')
     }
     if (!isAddress(p.address, { strict: false }) || !isAddressEqual(getAddress(p.address), guardian) || p.kind !== 'recovery-file') refuse(400, 'GUARDIAN_PROOF_MISMATCH', 'the proof is not for this recovery file')

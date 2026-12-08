@@ -93,7 +93,9 @@ describe('the panel', () => {
     expect(text).toContain(securityCopy.levels[0])
     expect(text).toContain(securityCopy.why['single-method'])
     expect(html).toContain('aria-valuenow="1"')
-    expect(html).not.toContain('security-add-passkey')
+    // Round 2: a second passkey is offered beside the wallet (off here: no account passkey on this device).
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="security-add-passkey"/)
+    expect(text).toContain(securityCopy.addPasskey)
     expect(html).toContain('data-testid="security-add-wallet"')
     // No credential of the account's passkey on this device (none in a test): said, and nothing that signs starts.
     expect(text).toContain(securityCopy.noCredential)
@@ -101,7 +103,10 @@ describe('the panel', () => {
     // otto/mamoru#512: offered only where the session says Mamoru runs the recovery and warns of one; otherwise said so.
     expect(html).toContain('data-testid="security-file-off"')
     expect(text).toContain(securityCopy.fileOff)
-    expect(html).toContain('data-testid="security-save-kit"')
+    // Round 2: the passkey backup tick (with its help) replaced the recovery kit.
+    expect(html).toContain('data-testid="security-backup-tick"')
+    expect(html).toContain('data-testid="security-backup-help"')
+    expect(html).not.toContain('security-save-kit')
     expect(html).not.toContain('security-cancel')
   })
   test('#512: with guardian recovery and the alert banner on the session, the recovery file can be set up (off without the account passkey)', () => {
@@ -110,14 +115,19 @@ describe('the panel', () => {
     const { html, text } = providers(<SecurityPanelBody sec={known(accountSecurity(status(0), false))} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={true} wallets={[]} onChanged={() => {}} />, qc)
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="security-set-up-file"/)
     expect(text).toContain(securityCopy.setUpFile)
+    // Round 2: a trusted Safe is the other recovery option.
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="security-use-safe"/)
+    expect(text).toContain(securityCopy.useSafe)
     expect(html).not.toContain('security-file-off')
   })
   test('L3: everything set, no action at all', () => {
     const { html, text } = body(accountSecurity(status(2), true))
     expect(text).toContain(securityCopy.levels[3])
     expect(html).toContain('aria-valuenow="4"')
-    for (const id of ['security-add-passkey', 'security-add-wallet', 'security-set-up-file', 'security-file-off', 'security-save-kit', 'security-cancel']) expect(html).not.toContain(id)
+    for (const id of ['security-add-passkey', 'security-add-wallet', 'security-set-up-file', 'security-use-safe', 'security-file-off', 'security-cancel']) expect(html).not.toContain(id)
     expect(html.match(/data-done="true"/g)?.length).toBe(4)
+    // The tick stays, checked, so the owner can take it back.
+    expect(html).toMatch(/data-testid="security-backup-tick" checked=""/)
   })
   test('a recovery that waits: its row and the cancel', () => {
     const { html, text } = body(accountSecurity(status('waiting'), true))
@@ -128,7 +138,8 @@ describe('the panel', () => {
   test('an /ops view: every action off', () => {
     const { html } = body(accountSecurity(status(0), false), false)
     expect(html).toMatch(/disabled=""[^>]*data-testid="security-add-wallet"/)
-    expect(html).toMatch(/disabled=""[^>]*data-testid="security-save-kit"/)
+    expect(html).toMatch(/disabled=""[^>]*data-testid="security-add-passkey"/)
+    expect(html).toMatch(/disabled=""[^>]*data-testid="security-backup-tick"/)
     expect(html).not.toContain('security-no-credential')
   })
   test('a Safe that needs 2 signatures is never offered an add (it would lower the threshold to 1)', () => {
@@ -160,7 +171,7 @@ describe('flag on and off', () => {
     expect(html).toContain('<dialog')
   })
   test('Settings: a Security entry only with the flag', async () => {
-    const card = async (security?: { address: `0x${string}` | undefined; kitSaved: boolean }, st: GuardianStatusJson = status(0)) => {
+    const card = async (security?: { address: `0x${string}` | undefined; passkeyBackup: boolean }, st: GuardianStatusJson = status(0)) => {
       const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
       qc.setQueryData(queryKeys.guardianStatus(FIXTURE_ACCOUNT_KEY), st)
       const router = createRouter({ routeTree: createRootRoute({ component: () => <SettingsCard id="s" accountKey={FIXTURE_ACCOUNT_KEY} canLock onClose={() => {}} {...(security ? { security } : {})} /> }), history: createMemoryHistory({ initialEntries: ['/'] }) })
@@ -169,13 +180,13 @@ describe('flag on and off', () => {
     }
     const off = await card()
     expect(off.html).not.toContain('settings-security')
-    const on = await card({ address: SAFE, kitSaved: false })
+    const on = await card({ address: SAFE, passkeyBackup: false })
     expect(on.html).toContain('data-testid="settings-security-section"')
     expect(on.html).toContain('data-testid="settings-security"')
     expect(on.text).toContain(securityCopy.levels[0])
     // A status of another chain or another Safe, or a session without its address: no level at all.
     for (const [addr, st] of [[SAFE, { ...status(0), chainId: 143 }], [WALLET, status(0)], [undefined, status(0)]] as const) {
-      expect((await card({ address: addr, kitSaved: false }, st)).html).not.toContain('security-gauge')
+      expect((await card({ address: addr, passkeyBackup: false }, st)).html).not.toContain('security-gauge')
     }
   })
 })
@@ -244,5 +255,25 @@ describe('a prepared add, checked in the browser before the passkey signs', () =
     await expect(approveAdd(api, FIXTURE_ACCOUNT_KEY, SAFE, { ...ready, prepared: prepared({ safeTxHash: `0x${'00'.repeat(32)}` }) }, 'cred')).rejects.toThrow(NOT_CONFIRMED)
     expect(sent).toBe(0)
     expect([expired('x'), expired(''), expired(new Date(Date.now() + 60_000).toISOString())]).toEqual([true, true, false])
+  })
+})
+
+describe('round 2: passkey backup help and the passkey dialog', () => {
+  test('the platform from the user agent leads the help; none detected, password managers lead; every line stays', async () => {
+    const { platformOf, platformOrder } = await import('../../src/web/components/passkey-backup-help.tsx')
+    expect(platformOf('Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X)')).toBe('apple')
+    expect(platformOf('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')).toBe('apple')
+    expect(platformOf('Mozilla/5.0 (Linux; Android 15; Pixel 9)')).toBe('google')
+    expect(platformOf('Mozilla/5.0 (Windows NT 10.0; Win64; x64)')).toBe('windows')
+    expect(platformOf('Mozilla/5.0 (X11; Linux x86_64)')).toBeNull()
+    expect(platformOrder('windows')).toEqual(['windows', 'apple', 'google', 'manager'])
+    expect(platformOrder(null)).toEqual(['manager', 'apple', 'google', 'windows'])
+  })
+  test('a closed prompt and a failed one are passkey problems; anything else is not', async () => {
+    const { passkeyProblemOf } = await import('../../src/web/components/passkey-problem.tsx')
+    expect(passkeyProblemOf(new DOMException('x', 'NotAllowedError'))).toEqual({ kind: 'cancelled' })
+    expect(passkeyProblemOf(new DOMException('x', 'AbortError'))).toEqual({ kind: 'cancelled' })
+    expect(passkeyProblemOf(new DOMException('bad', 'InvalidStateError'))).toEqual({ kind: 'failed', message: 'bad' })
+    expect(passkeyProblemOf(new Error('Mamoru did not answer.'))).toBeNull()
   })
 })

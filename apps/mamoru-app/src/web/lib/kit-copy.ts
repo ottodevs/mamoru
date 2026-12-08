@@ -16,10 +16,6 @@ export type KitCopy = {
   signInKitLink: string
   /** How Mamoru works, step 4. */
   howLeave: string
-  /** Security panel. */
-  secNoKit: string
-  secKitMissing: string
-  secKitDone: string
 }
 
 export const kitCopyNew: KitCopy = {
@@ -30,9 +26,6 @@ export const kitCopyNew: KitCopy = {
   signInHelpTitle: 'No passkey on this device? The recovery kit cannot open your account.',
   signInKitLink: 'What the recovery kit is, and what it is not',
   howLeave: 'Withdraw or stop with your passkey at any time. Stop closes every position and swaps what they held back to USDC, which stays in your account. The recovery kit holds your account address and chains, so you can find the account without Mamoru. It cannot sign: you also need your passkey, a wallet or the recovery file.',
-  secNoKit: 'Two ways to sign and a recovery file. Save the recovery kit too, to find the account again.',
-  secKitMissing: 'Your account address, its chains and how to find it again. It cannot sign or restore access.',
-  secKitDone: 'Saved. It cannot sign or restore access.',
 }
 
 /** Flag off: nothing overrides, each screen keeps its own constant (the old text, unduplicated). */

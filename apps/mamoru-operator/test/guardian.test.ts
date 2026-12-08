@@ -391,3 +391,49 @@ describe('guardian gate and what it blocks after (#512)', () => {
     expect((await op.prepareCancelRecovery(ctx)).action).toBe('cancel')
   })
 })
+
+// Security panel round 2: a trusted Safe as guardian. No proof is signed; the relay reads the address on chain first.
+describe('a trusted Safe as guardian, operator relay', () => {
+  const TRUSTED = getAddress(`0x5a7e${'c0'.repeat(18)}`) as Address
+  type Guard = { code?: boolean; safe?: boolean; owners?: Address[]; threshold?: bigint; handler?: boolean; unread?: boolean }
+  function withTrusted(g: Guard = {}) {
+    const w = world()
+    const deps = (w.relay as unknown as { deps: { client: PublicClient } }).deps
+    const base = deps.client as unknown as { getCode: (a: { address: Address }) => Promise<Hex>; readContract: (a: { address: Address; functionName: string }) => Promise<unknown> }
+    const owners = g.owners ?? [getAddress(`0x5a7e${'01'.repeat(18)}`), getAddress(`0x5a7e${'02'.repeat(18)}`)]
+    deps.client = {
+      ...base,
+      getCode: async (a: { address: Address }) => (a.address === TRUSTED ? (g.unread ? Promise.reject(new Error('HTTP 429')) : g.code === false ? '0x' : '0x6080') : base.getCode(a)),
+      readContract: async (a: { address: Address; functionName: string }) => {
+        if (a.address !== TRUSTED) return base.readContract(a)
+        if (g.safe === false) throw new Error('execution reverted')
+        if (a.functionName === 'getOwners') return owners
+        if (a.functionName === 'getThreshold') return g.threshold ?? 2n
+        throw new Error(a.functionName)
+      },
+      getStorageAt: async () => (g.handler === false ? pad('0x00', { size: 32 }) : pad('0xfd0732dc9e303f09fcef3a7388ad10a83459ec99', { size: 32 })),
+    } as unknown as PublicClient
+    return w
+  }
+  const body = { guardian: TRUSTED, proof: { kind: 'safe' } }
+
+  test('a Safe with owners, a threshold and a fallback handler: the setup is prepared for it', async () => {
+    const w = withTrusted()
+    const p = await w.relay.prepareSetup(account, body)
+    expect(p).toMatchObject({ action: 'setup', guardian: TRUSTED, enables: true })
+    expect(isGuardianSetupOnly({ ...p.tx, value: 0n, nonce: BigInt(p.tx.nonce) }, SAFE, TRUSTED, baseRegistry)).toBe(true)
+  })
+  test('refused: no code, not a Safe, no usable threshold, no fallback handler (no ERC-1271), the account among its owners, unreadable', async () => {
+    expect(await refusal(withTrusted({ code: false }).relay.prepareSetup(account, body))).toBe('GUARDIAN_NOT_A_SAFE')
+    expect(await refusal(withTrusted({ safe: false }).relay.prepareSetup(account, body))).toBe('GUARDIAN_NOT_A_SAFE')
+    expect(await refusal(withTrusted({ threshold: 0n }).relay.prepareSetup(account, body))).toBe('GUARDIAN_NOT_A_SAFE')
+    expect(await refusal(withTrusted({ threshold: 3n }).relay.prepareSetup(account, body))).toBe('GUARDIAN_NOT_A_SAFE')
+    expect(await refusal(withTrusted({ handler: false }).relay.prepareSetup(account, body))).toBe('GUARDIAN_NO_ERC1271')
+    expect(await refusal(withTrusted({ owners: [SAFE, getAddress(`0x5a7e${'02'.repeat(18)}`)] }).relay.prepareSetup(account, body))).toBe('GUARDIAN_NOT_ALLOWED')
+    expect(await refusal(withTrusted({ unread: true }).relay.prepareSetup(account, body))).toBe('GUARDIAN_READ_UNAVAILABLE')
+  })
+  test('a recovery-file proof without its signature never passes as a Safe', async () => {
+    const w = withTrusted()
+    expect(await refusal(w.relay.prepareSetup(account, { guardian: TRUSTED, proof: { kind: 'recovery-file' } }))).toBe('GUARDIAN_PROOF_MISSING')
+  })
+})

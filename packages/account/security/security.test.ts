@@ -54,7 +54,7 @@ describe('account security level', () => {
 
   test('L2: a second signer and the recovery file, kit not saved', () => {
     const r = level(status({ owners: [WALLET, SIGNER], guardians: [FILE] }), false)
-    expect([r.level, r.reason]).toEqual([2, 'no-kit'])
+    expect([r.level, r.reason]).toEqual([2, 'no-passkey-backup'])
   })
 
   test('L3: L2 and the recovery kit saved; a kit flag not seen never counts as saved', () => {
@@ -103,7 +103,7 @@ describe('account security level', () => {
       { id: 'passkey', done: true },
       { id: 'second-signer', done: true },
       { id: 'recovery-file', done: false },
-      { id: 'kit', done: true },
+      { id: 'passkey-backup', done: true },
     ])
   })
 })

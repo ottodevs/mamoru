@@ -19,6 +19,7 @@ import { pools } from './pools/routes.ts'
 import { operatorRoutes, type OperatorFetch } from './accounts/operator.ts'
 import { backupOwnerRoutes } from './accounts/backup-owner.ts'
 import { guardianRoutes } from './accounts/guardian.ts'
+import { passkeyRoutes, passkeyBackupTicked } from './accounts/passkeys.ts'
 import { recoveryRoutes } from './recovery/routes.ts'
 import { otherChainRoutes, type ChainFetch, type ReadGate } from './accounts/other-chains.ts'
 import { FundingGate } from './accounts/chain-funding.ts'
@@ -125,7 +126,7 @@ export function createApp(options: AppOptions = {}) {
     if (!session) return apiError(c, 401, 'No session yet. It starts with onboarding.', 'AUTH_REQUIRED')
     const account = await accountOfUser(c.env.DB, session.userId)
     if (account) c.set('accountKey', account.account_key)
-    const view: SessionView = { ...session, ...(account ? { accountKey: account.account_key, recoverySaved: account.recovery_ack_at !== null, address: account.address as Hex0x, ...(passkeyFlagsView(account) ? { passkey: passkeyFlagsView(account) } : {}), ...(await sessionSleeves(c, c.env.DB, session.userId)), ...(await sessionFlags(c.env.DB, account)) } : {}) }
+    const view: SessionView = { ...session, ...(account ? { accountKey: account.account_key, recoverySaved: account.recovery_ack_at !== null, ...((await passkeyBackupTicked(c.env.DB, account.account_key)) ? { passkeyBackup: true } : {}), address: account.address as Hex0x, ...(passkeyFlagsView(account) ? { passkey: passkeyFlagsView(account) } : {}), ...(await sessionSleeves(c, c.env.DB, session.userId)), ...(await sessionFlags(c.env.DB, account)) } : {}) }
     // otto/mamoru#544: the component catalogue is beta only, whatever the flag scope says. Fail-closed: only the exact beta host.
     if (envOfHostname(new URL(c.req.url).hostname) !== 'beta') delete view.kitchenSink
     return c.json(view)
@@ -142,6 +143,7 @@ export function createApp(options: AppOptions = {}) {
   app.route('/api/accounts', operatorRoutes(operatorFetch, { fetch: chainFetch, gate: options.fundingGate ?? new FundingGate(), capUsdc: LIVE_CAP_USDC }, options.remoteRegistry))
   app.route('/api/accounts', backupOwnerRoutes(operatorFetch, chainFetch))
   app.route('/api/accounts', guardianRoutes(operatorFetch))
+  app.route('/api/accounts', passkeyRoutes())
   // otto/mamoru#497: a recovery with the recovery file; no session (the passkey is lost), behind /ops guardian_recovery.
   app.route('/api/recovery', recoveryRoutes(operatorFetch))
   app.route('/api/accounts', accounts)

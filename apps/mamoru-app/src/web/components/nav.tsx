@@ -72,7 +72,7 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
               <span className="nav-env">{navCopy.env[envHint]}</span>
             </span>
           ) : null}
-          {accountKey ? session.data?.settingsMenu ? <SettingsMenu accountKey={accountKey} canLock={session.data.readOnly !== true} {...(security ? { security: { address: session.data.address, kitSaved: session.data.recoverySaved } } : {})} /> : <LogOut /> : null}
+          {accountKey ? session.data?.settingsMenu ? <SettingsMenu accountKey={accountKey} canLock={session.data.readOnly !== true} {...(security ? { security: { address: session.data.address, passkeyBackup: session.data.passkeyBackup } } : {})} /> : <LogOut /> : null}
           {visitor ? (
             onSignIn ? (
               <button type="button" className="log-out" onClick={onSignIn} data-testid="nav-signin" data-example-allow="">
@@ -87,7 +87,7 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
         </div>
       </header>
       <BottomBar tabs={tabs} dots={dots} inert={inert} />
-      {security && accountKey ? <SecurityPanelHost accountKey={accountKey} address={session.data?.address} kitSaved={session.data?.recoverySaved} readOnly={session.data?.readOnly === true} /> : null}
+      {security && accountKey ? <SecurityPanelHost accountKey={accountKey} address={session.data?.address} passkeyBackup={session.data?.passkeyBackup} readOnly={session.data?.readOnly === true} /> : null}
     </>
   )
 }

@@ -8,7 +8,7 @@ import type { ReactElement } from 'react'
 import { getAddress } from 'viem'
 import { ApiContext } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { SecurityGauge, SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
+import { SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
 import { HowItWorks, howCopy } from '../../src/web/components/how-it-works.tsx'
 import { KitBand, kitBandCopy } from '../../src/web/components/site-footer.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
@@ -101,15 +101,6 @@ describe('flag OFF: the old constants on every surface', () => {
   test('Add capital: no kit note', async () => {
     expect((await app(<AddMoneyPage />, cfg(false), ses(false))).html).not.toContain('kit-note')
   })
-  test('security panel: kit row and summary as written', async () => {
-    const missing = (await app(panel(false), cfg(false), ses(false))).text
-    expect(missing).toContain(securityCopy.kitMissing)
-    expect(missing).toContain(securityCopy.why['no-kit'])
-    expect((await app(panel(true), cfg(false), ses(false))).text).toContain(securityCopy.kitDone)
-  })
-  test('security gauge: summary as written', async () => {
-    expect((await app(<SecurityGauge sec={level2(false)} />, cfg(false), ses(false))).text).toContain(securityCopy.why['no-kit'])
-  })
 })
 
 describe('after sign-out', () => {
@@ -155,12 +146,10 @@ describe('flag ON: the new texts on every surface', () => {
   test('Add capital (account scope)', async () => {
     expect((await app(<AddMoneyPage />, cfg(false), ses(true))).text).toContain(kitCopyNew.note)
   })
-  test('security panel and gauge', async () => {
-    const missing = (await app(panel(false), cfg(false), ses(true))).text
-    expect(missing).toContain(kitCopyNew.secKitMissing!)
-    expect(missing).toContain(kitCopyNew.secNoKit!)
-    expect((await app(panel(true), cfg(false), ses(true))).text).toContain(kitCopyNew.secKitDone!)
-    expect((await app(<SecurityGauge sec={level2(false)} />, cfg(false), ses(true))).text).toContain(kitCopyNew.secNoKit!)
+  test('the security panel no longer shows the kit: the passkey backup took its place', async () => {
+    const text = (await app(panel(false), cfg(false), ses(true))).text
+    expect(text).not.toContain('Recovery kit')
+    expect(text).toContain(securityCopy.backupTick)
   })
   test('no new text names a recovery it does not give', () => {
     for (const s of Object.values(kitCopyNew)) expect(s).not.toMatch(/recovers? your account|restores? your account/i)

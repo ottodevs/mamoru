@@ -127,7 +127,7 @@ function useLockNow(accountKey: string, done: () => void) {
 }
 
 /** otto/mamoru#493 (account_security): what Settings > Security needs; absent, the card has no Security entry. */
-export type SecurityEntry = { address: Hex0x | undefined; kitSaved: boolean | undefined }
+export type SecurityEntry = { address: Hex0x | undefined; passkeyBackup: boolean | undefined }
 
 export function SettingsCard({ id, accountKey, canLock, onClose, security }: { id: string; accountKey: string; canLock: boolean; onClose: () => void; security?: SecurityEntry }) {
   const out = useLogOut()
@@ -148,7 +148,7 @@ export function SettingsCard({ id, accountKey, canLock, onClose, security }: { i
           <SecuritySetting
             accountKey={accountKey}
             address={security.address}
-            kitSaved={security.kitSaved}
+            passkeyBackup={security.passkeyBackup}
             onOpen={() => {
               onClose()
               openSecurityPanel()

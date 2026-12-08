@@ -1,6 +1,6 @@
 /* otto/mamoru#493 (account_security): the security gauge, its notice and the panel's checklist. Existing tokens only (ink,
    wash, stone, muted, alert); the panel is the app's Modal (.xfer), the notice a frame note (.wc-note), the buttons .act
-   and .chipbtn. No green here: on these screens it means a gain. */
+   and .chipbtn. Green only on the fortified gauge (traffic light, below). */
 .sec-gauge { display: grid; gap: 8px; }
 .sec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .sec-name { margin: 0; font-family: var(--font-serif); font-size: 1.35rem; line-height: 1.2; }
@@ -32,3 +32,28 @@
 .sec-foot { margin: 14px 0 0; font-family: var(--font-mono); font-size: 11px; letter-spacing: .04em; color: var(--color-muted); }
 
 .set-sec .sec-open { margin-top: 10px; }
+
+/* Security panel round 2: a traffic light over the four steps (Ot, 8 Dec): red at risk, amber basic, ochre protected,
+   green fortified. The gauge is the only place these colours are used. */
+.sec-gauge { --sec-l0: var(--color-alert); --sec-l1: #b45309; --sec-l2: #8a6d0b; --sec-l3: var(--color-emerald); }
+.sec-gauge[data-level='1'] .sec-seg.on { background: var(--sec-l1); }
+.sec-gauge[data-level='1'] .sec-name { color: var(--sec-l1); }
+.sec-gauge[data-level='2'] .sec-seg.on { background: var(--sec-l2); }
+.sec-gauge[data-level='2'] .sec-name { color: var(--sec-l2); }
+.sec-gauge[data-level='3'] .sec-seg.on { background: var(--sec-l3); }
+.sec-gauge[data-level='3'] .sec-name { color: var(--sec-l3); }
+
+.sec-safe { display: grid; gap: 8px; }
+.sec-safe-field { display: grid; gap: 4px; }
+.sec-safe-field input { width: 100%; min-width: 0; box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--color-stone); background: var(--color-rice); font-family: var(--font-mono); font-size: 13px; color: var(--color-ink); }
+.sec-safe-field input:focus { outline: 2px solid var(--color-ink); outline-offset: 1px; }
+.sec-backup { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.sec-tick { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.sec-tick input { width: 18px; height: 18px; accent-color: var(--color-ink); }
+.sec-help { display: inline-flex; align-items: center; gap: 6px; padding: 2px 0; border: 0; background: none; font-family: var(--font-mono); font-size: 11.5px; letter-spacing: .04em; color: var(--color-muted); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.sec-help > span { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; border: 1px solid currentColor; border-radius: 50%; text-decoration: none; font-size: 10px; }
+.sec-help-body { padding: 10px 12px; border: 1px solid var(--color-wash); background: var(--color-rice); font-size: .85rem; line-height: 1.45; }
+.sec-help-title { margin: 0 0 6px; font-family: var(--font-mono); font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--color-muted); }
+.sec-help-body ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; }
+.sec-end { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: 14px; }
+.sec-end .sec-foot { margin: 0; }

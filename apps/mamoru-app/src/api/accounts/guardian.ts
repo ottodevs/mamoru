@@ -14,6 +14,7 @@ import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, ownedSleeve } from '../sleeves.ts'
 import { ownersOf, type AccountRow } from './store.ts'
 import { ownerSetRow } from './owner-set.ts'
+import { knownSecondPasskeys } from './passkeys.ts'
 import { BACKUP_CHALLENGE_TTL_MS, BACKUP_OPEN_CHALLENGES } from './backup-owner.ts'
 import { accountFlagsFor } from '../ops-flags.ts'
 import { claimCancelFromStatus, pendingRecoveriesOfUser } from '../recovery-watch.ts'
@@ -143,7 +144,10 @@ export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_
   }
   if (typeof body !== 'object' || body === null || (body as { state?: unknown }).state !== 'deployed') return r
   const set = await db.prepare("SELECT backup FROM account_owner_sets WHERE account_key = ? AND backup_kind = 'passkey'").bind(row.account_key).first<{ backup: string }>()
-  const unusableOwners = set && isAddress(set.backup, { strict: false }) ? [set.backup.toLowerCase()] : []
+  // Security panel round 2: a second passkey whose key the browser handed over once the Safe confirmed it (passkeys.ts)
+  // is a signer Mamoru knows.
+  const known = set ? await knownSecondPasskeys(db, row.account_key) : new Set<string>()
+  const unusableOwners = set && isAddress(set.backup, { strict: false }) && !known.has(set.backup.toLowerCase()) ? [set.backup.toLowerCase()] : []
   return { ...r, text: JSON.stringify({ ...(body as Record<string, unknown>), unusableOwners }) }
 }
 
@@ -316,6 +320,24 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     }
     const forwarded = JSON.stringify({ guardian, proof: { kind: 'recovery-file', address: guardian, message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at })
     const r = await operatorCall(c, row, 'POST', 'guardian/prepare', forwarded)
+    return r instanceof Response ? r : checked(c, row, 'setup', guardian, r)
+  })
+
+  // Security panel round 2: a Safe the owner trusts (for instance a 2-of-2 of two people they choose) as the guardian, in
+  // place of the recovery file. Its guardians confirm a recovery from their own Safe (the module checks a contract
+  // guardian by ERC-1271). No challenge: a multisig cannot sign one in minutes. The operator reads the address on chain
+  // before it prepares anything (a Safe, with the fallback handler ERC-1271 needs, the account not among its owners).
+  // Same offer gate as the file; the send is the same POST /guardian, which sends only what was prepared.
+  routes.post('/:accountKey/guardian/safe/prepare', async (c) => {
+    const row = await homeRow(c)
+    if (row instanceof Response) return row
+    if (row.guardian) return apiError(c, 409, 'Your account already has a recovery file.', 'GUARDIAN_PRESENT')
+    if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'Recovery cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
+    const body = await readJson(c)
+    if (body instanceof Response) return body
+    const guardian = guardianAddress(body.address, row.address)
+    if (!guardian || ownersOf(row).some((o) => isAddressEqual(o as Address, guardian))) return apiError(c, 400, 'That address cannot guard this account.', 'BAD_REQUEST')
+    const r = await operatorCall(c, row, 'POST', 'guardian/prepare', JSON.stringify({ guardian, proof: { kind: 'safe' } }))
     return r instanceof Response ? r : checked(c, row, 'setup', guardian, r)
   })
 
