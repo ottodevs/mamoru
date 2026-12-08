@@ -7,21 +7,32 @@ import { expect, test, type Page } from '@playwright/test'
 // `MAMORU_FIXTURE_SERVER=1 MAMORU_BASE_URL=http://localhost:<p> bun run e2e responsive --project desktop`.
 test.skip(process.env.MAMORU_FIXTURE_SERVER !== '1', 'needs the fixture dev server (see the comment at the top)')
 
-const WIDTHS = [320, 360, 390, 430, 600, 768, 900, 1024, 1180, 1280, 1440, 1920]
+// Ot's widths, plus each side of the app's breakpoints (640 the floating cards, 759/760 phone to desktop).
+const WIDTHS = [320, 360, 390, 430, 600, 640, 759, 760, 768, 900, 1024, 1180, 1280, 1440, 1920]
 const OWNER = 'braismoney=v23&settings&history=v2'
 
 type Screen = { name: string; url: string; open?: (page: Page) => Promise<void> }
 const SCREENS: Screen[] = [
   { name: 'home with the security notice', url: `/?${OWNER}&security=l0` },
-  { name: 'settings', url: `/?${OWNER}&security=l0`, open: (p) => p.getByTestId('settings-button').click() },
-  { name: 'security panel', url: `/?${OWNER}&security=l0`, open: (p) => p.getByTestId('security-review').click() },
-  { name: 'security panel, recovery waiting', url: `/?${OWNER}&security=waiting`, open: (p) => p.getByTestId('security-review').click() },
+  { name: 'settings', url: `/?${OWNER}&security=l0`, open: (p) => opens(p, 'settings-button', 'settings-card') },
+  { name: 'security panel', url: `/?${OWNER}&security=l0`, open: (p) => opens(p, 'security-review', 'security-panel') },
+  { name: 'security panel, recovery waiting', url: `/?${OWNER}&security=waiting`, open: (p) => opens(p, 'security-review', 'security-panel') },
   { name: 'positions', url: `/positions?${OWNER}` },
   { name: 'history', url: `/history?${OWNER}` },
   { name: 'stats', url: `/stats?${OWNER}` },
   { name: 'onboarding', url: '/?fresh' },
-  { name: 'example account', url: '/?visitor&fresh', open: (p) => p.getByTestId('visitor-example').click() },
+  { name: 'example account', url: '/?visitor&fresh', open: (p) => opens(p, 'visitor-example', 'example-intro') },
 ]
+
+/** Clicks `button` and waits until `shows` is on screen and every one-off animation (a dialog's rise) has ended, so the
+ * check measures the opened surface at rest, never the page under it or a frame of its entrance. */
+async function opens(page: Page, button: string, shows: string): Promise<void> {
+  await page.getByTestId(button).first().click()
+  const surface = page.getByTestId(shows).first()
+  await expect(surface).toBeVisible()
+  // The surface's own entrance, or that of the dialog that holds it (the rise, the phone sheet).
+  await surface.evaluate((el) => Promise.all((el.closest('dialog') ?? el).getAnimations({ subtree: true }).filter((a) => a.effect?.getTiming().iterations !== Infinity).map((a) => a.finished)))
+}
 
 /** What does not fit, as readable lines; empty when the screen fits. Runs in the page. */
 function misfits(): string[] {
@@ -87,10 +98,7 @@ for (const screen of SCREENS) {
       // fixture client's short answer delay.
       await page.locator('.top-nav, .ob-card').first().waitFor()
       await page.waitForTimeout(1200)
-      if (screen.open) {
-        await screen.open(page)
-        await page.waitForTimeout(400) // the dialog's rise
-      }
+      if (screen.open) await screen.open(page)
       for (const line of await page.evaluate(misfits)) found.push(`${width}px: ${line}`)
       await context.close()
     }
