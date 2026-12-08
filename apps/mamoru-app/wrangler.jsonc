@@ -83,11 +83,12 @@
         "CORE_DRY_RUN": "true",
         "LIVE_FUNDS": "1",
         "STOP_REFUND_POLICY": "8453:0x8F7D5E4F206a91c58132b8f88c629b45d8dcb5A0:1000000000,143:0xE41175b9CEBD25b9F45B745C922002BC052B5C88:1000000000000"
-        // Same D1 and operator as prod (see the canary note above): the `yield_ledger` ops flag is one row in the
-        // shared D1, so flipping it on from /ops turns the cron on for both envs at once. Both pulling is harmless
-        // (the writer upserts, it does not duplicate rows), it only doubles the read.
       },
-      "triggers": { "crons": ["*/10 * * * *"] },
+      // otto/mamoru#577: no cron on beta. Beta shares D1 and the operator with production and runs newer code, so two
+      // Workers writing the same tables from different code left samples written by the older one (no block) and
+      // doubled every scheduled job. Scheduled work runs only in production; beta serves requests. An empty list
+      // removes the schedule on deploy (an absent key would inherit production's).
+      "triggers": { "crons": [] },
       "ratelimits": [
         { "name": "OTHER_CHAINS_LIMIT", "namespace_id": "117002", "simple": { "limit": 6, "period": 60 } },
         { "name": "FUNDING_CHAIN_LIMIT", "namespace_id": "238002", "simple": { "limit": 6, "period": 60 } },
