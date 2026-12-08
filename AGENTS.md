@@ -6,7 +6,7 @@ The closed architecture is `inputs/mamoru-spec-v1.md`. Do not reopen it. Accepte
 
 ## No user data in the repo
 
-This repo is public. Never write a real account key (full or its 8-hex short form), Safe or wallet address of a user, user id, passkey material, email, or the name of a real person next to an account, balance or support case: not in code, tests, fixtures, specs, docs, commit messages, pull request or issue texts, or review comments (GitHub or Forgejo). Use synthetic values instead (keys and addresses starting `5a7e`, emails `@example.com`, made-up names). Real cases are described by ticket number and behaviour only. The internal account register and support cases live outside the repo. CI fails on any value of the private denylist (`scripts/ci/pii-check.ts`, secret `PII_DENYLIST`). Reviewers treat a real identifier as NO-GO.
+This repo is public. Never write a real account key (full or its 8-hex short form), Safe or wallet address of a user, user id, passkey material, email, or the name of a real person next to an account, balance or support case: not in code, tests, fixtures, specs, docs, commit messages, pull request or issue texts, or review comments (GitHub or Forgejo). Use synthetic values instead (keys and addresses starting `5a7e`, emails `@example.com`, made-up names). Real cases are described by ticket number and behaviour only. The internal account register and support cases live outside the repo. A push to main/beta fails the `PII` workflow on any value of the private denylist (`scripts/ci/pii-check.ts`, secret `PII_DENYLIST`); every open pull request gets the commit status `pii` from the maintainer host, run with the same script from main. Reviewers treat a real identifier as NO-GO.
 
 ## Operating flow
 

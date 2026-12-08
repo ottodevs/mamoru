@@ -1,10 +1,11 @@
 name: PII
 
 # No real user identifiers in a public repo (AGENTS.md "No user data in the repo", otto/mamoru#582).
-# pull_request_target runs THIS file and the checker from the base branch, with the secret; the PR head is fetched as
-# data and read with git cat-file, never checked out, installed or executed. A push to main/beta checks the whole tree.
+# Push to main/beta: the whole tree, with the private denylist from the PII_DENYLIST secret.
+# Pull requests are NOT checked here: GitHub blocks pull_request_target in public repos since 2 Dec 2026, and a PR must
+# never run with the secret. The maintainer host checks every open PR of a trusted author with this same script taken
+# from main and posts the commit status "pii" (success, or failure with a count only).
 on:
-  pull_request_target:
   push:
     branches: [main, beta]
 
@@ -13,9 +14,6 @@ permissions:
 
 jobs:
   pii:
-    # Membership oracle: an untrusted author could probe which values are on the list through the findings. PRs from
-    # anyone but the owner, members and collaborators are not checked here; the push check on main/beta still covers them.
-    if: github.event_name == 'push' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -26,20 +24,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: package.json
-      - name: Fetch the PR head as data
-        if: github.event_name == 'pull_request_target'
-        env:
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        # The check is pinned to the event's head sha, never to the moving refs/pull/N/head.
-        run: |
-          git fetch --no-tags origin "+refs/pull/${PR}/head:refs/pii/head"
-          git cat-file -e "${HEAD_SHA}^{commit}" || git fetch --no-tags origin "${HEAD_SHA}"
-          git cat-file -e "${HEAD_SHA}^{commit}"
       - name: Check
         run: bun scripts/ci/pii-check.ts
         env:
           PII_DENYLIST: ${{ secrets.PII_DENYLIST }}
-          PII_BASE: ${{ github.event.pull_request.base.sha }}
-          PII_HEAD: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || '' }}
-          PII_ACTOR: ${{ github.actor }}
