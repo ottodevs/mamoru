@@ -15,6 +15,7 @@ import { challengeUsable, CredentialRefused, signInProblem, signInWithPasskey, t
 import { afterSignOut, logOutCopy, useLogOut } from '../lib/use-log-out.ts'
 import { showToast } from './toast.tsx'
 import { openSecurityPanel, securityCopy, SecuritySetting } from './account-security.tsx'
+import { SignersSetting } from './signers.tsx'
 import { Brand } from './ui.tsx'
 import '../settings.css'
 
@@ -154,6 +155,7 @@ export function SettingsCard({ id, accountKey, canLock, onClose, security }: { i
               openSecurityPanel()
             }}
           />
+          <SignersSetting accountKey={accountKey} address={security.address} />
         </section>
       ) : null}
       {SETTINGS_SECTIONS.map(({ id: sid, label, Control }) => (

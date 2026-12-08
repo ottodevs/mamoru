@@ -1,0 +1,113 @@
+import { describe, expect, test } from 'bun:test'
+import type { GuardianStatusJson } from '@mamoru/account/guardian'
+import { ownersAfterRemove, removeOwnerTx, safeTxHashOf, addOwnerTx, SENTINEL } from '@mamoru/account/backup-owner'
+import { revokeGuardianTx } from '@mamoru/account/guardian'
+import { address, baseRegistry } from '@mamoru/registry'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { getAddress } from 'viem'
+import type { Address } from '@mamoru/domain'
+import { ApiContext } from '../../src/web/api/client.ts'
+import { PASSKEY_SIGNER, SignersList, signersCopy } from '../../src/web/components/signers.tsx'
+import { fixtureClient } from '../../src/web/fixtures/client.ts'
+import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
+import { checkFollowPrepared, checkRemovePrepared, NOT_CONFIRMED, type BackupToSign } from '../../src/web/lib/account-security.ts'
+import { checkGuardianRemovePrepared } from '../../src/web/lib/signers.ts'
+import type { GuardianToSign } from '../../src/web/lib/guardian.ts'
+import { render } from './render.ts'
+
+// otto/mamoru#594: Settings > Security > Signers, and the checks the browser runs on a prepared removal before the
+// passkey signs it. The dialog's steps (refused, typed confirmation) are driven in a browser: signers.pw.ts.
+
+const SAFE = getAddress(FIXTURE_ADDRESS) as Address
+const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
+const WALLET = getAddress('0x70997970c51812dc3a010c7d01b50e0d17dc79c8') as Address
+const FILE = getAddress('0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc') as Address
+
+function status(owners: Address[], guardians: Address[] = []): GuardianStatusJson & { ownerKinds?: Record<string, 'wallet' | 'passkey'> } {
+  return {
+    state: 'deployed',
+    chainId: 8453,
+    safe: SAFE.toLowerCase(),
+    owners: owners.map((o) => o.toLowerCase()),
+    threshold: '1',
+    nonce: '7',
+    moduleEnabled: guardians.length > 0,
+    guardians: guardians.map((g) => g.toLowerCase()),
+    guardianThreshold: guardians.length ? '1' : '0',
+    recoveryNonce: '0',
+    request: null,
+    methods: { signing: owners.length, recovery: guardians.length ? 1 : 0, ok: true },
+    guardiansIndependent: true,
+    ownerKinds: { [WALLET.toLowerCase()]: 'wallet' },
+  }
+}
+
+const view = (s: ReturnType<typeof status>) =>
+  render(
+    <ApiContext.Provider value={fixtureClient}>
+      <QueryClientProvider client={new QueryClient()}>
+        <SignersList accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} status={s} act onChanged={() => undefined} />
+      </QueryClientProvider>
+    </ApiContext.Provider>,
+  )
+
+function removal(owners: Address[], owner: Address, over: Partial<BackupToSign> = {}): BackupToSign {
+  const prev = owners.findIndex((o) => o === owner) === 0 ? SENTINEL : owners[owners.indexOf(owner) - 1]!
+  const tx = removeOwnerTx(SAFE, prev, owner, 7n)
+  return { prepareId: 'p', op: 'remove', prev, safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, backup: owner, owners, expectedOwners: ownersAfterRemove(owners, owner), expiresAt: 'x', ...over }
+}
+
+describe('#594: the signers list', () => {
+  test('the passkey address the list treats as primary is the registry one', () => {
+    expect(PASSKEY_SIGNER).toBe(SIGNER.toLowerCase())
+  })
+
+  test('every signer, the primary passkey without a Remove, the others with one', () => {
+    const { html, text } = view(status([WALLET, SIGNER], [FILE]))
+    expect(text).toContain(signersCopy.primary)
+    expect(text).toContain(signersCopy.wallet)
+    expect(text).toContain(signersCopy.file)
+    expect(html.split('data-testid="signer-remove"').length - 1).toBe(2)
+    expect(html).toContain('data-primary="true"')
+  })
+
+  test('a second passkey Mamoru cannot approve with is listed and says so', () => {
+    const s = { ...status([WALLET, SIGNER]), unusableOwners: [WALLET.toLowerCase()], ownerKinds: { [WALLET.toLowerCase()]: 'passkey' as const } }
+    const { text } = view(s)
+    expect(text).toContain(signersCopy.passkey)
+    expect(text).toContain(signersCopy.unusable)
+  })
+})
+
+describe('#594: the browser checks a prepared removal again', () => {
+  test('exactly removeOwner(prev, owner, 1) on this Safe passes', () => {
+    expect(() => checkRemovePrepared(removal([WALLET, SIGNER], WALLET), SAFE, WALLET)).not.toThrow()
+  })
+
+  test('another owner, the passkey signer, a wrong prev, an add, or another hash is refused', () => {
+    const ok = removal([WALLET, SIGNER], WALLET)
+    expect(() => checkRemovePrepared(ok, SAFE, SIGNER)).toThrow(NOT_CONFIRMED)
+    expect(() => checkRemovePrepared(removal([WALLET, SIGNER], SIGNER), SAFE, SIGNER)).toThrow(NOT_CONFIRMED)
+    expect(() => checkRemovePrepared({ ...ok, prev: SIGNER }, SAFE, WALLET)).toThrow(NOT_CONFIRMED)
+    const add = addOwnerTx(SAFE, WALLET, 7n)
+    expect(() => checkRemovePrepared({ ...ok, tx: { ...ok.tx, data: add.data } }, SAFE, WALLET)).toThrow(NOT_CONFIRMED)
+    expect(() => checkRemovePrepared({ ...ok, safeTxHash: `0x${'00'.repeat(32)}` }, SAFE, WALLET)).toThrow(NOT_CONFIRMED)
+    expect(() => checkRemovePrepared({ ...ok, expectedOwners: [WALLET] }, SAFE, WALLET)).toThrow(NOT_CONFIRMED)
+  })
+
+  test('a follower removal is checked as a removal on that network', () => {
+    const tx = removeOwnerTx(SAFE, SENTINEL, WALLET, 2n)
+    const p = { ...removal([WALLET, SIGNER], WALLET), chainId: 1, safeTxHash: safeTxHashOf(SAFE, 1, tx), tx: { to: tx.to, value: '0' as const, data: tx.data, operation: 0 as const, nonce: '2' } }
+    expect(() => checkFollowPrepared(p, SAFE, 1)).not.toThrow()
+    expect(() => checkFollowPrepared({ ...p, chainId: 8453 }, SAFE, 1)).toThrow(NOT_CONFIRMED)
+  })
+
+  test('the recovery file: exactly the revoke of this guardian', () => {
+    const tx = revokeGuardianTx(SENTINEL, FILE, 0n, 7n)
+    const p: GuardianToSign = { prepareId: 'g', action: 'remove', safe: SAFE, chainId: 8453, safeTxHash: safeTxHashOf(SAFE, 8453, tx), tx: { to: tx.to, value: '0', data: tx.data, operation: 0, nonce: '7' }, guardian: FILE, expiresAt: 'x' }
+    expect(() => checkGuardianRemovePrepared(p, SAFE, FILE, [FILE])).not.toThrow()
+    expect(() => checkGuardianRemovePrepared({ ...p, guardian: WALLET }, SAFE, FILE, [FILE])).toThrow(NOT_CONFIRMED)
+    expect(() => checkGuardianRemovePrepared({ ...p, action: 'cancel' }, SAFE, FILE, [FILE])).toThrow(NOT_CONFIRMED)
+    expect(() => checkGuardianRemovePrepared(p, SAFE, FILE, [WALLET, FILE])).toThrow(NOT_CONFIRMED)
+  })
+})

@@ -352,6 +352,8 @@ function securityStatus(): GuardianStatusJson {
     guardiansIndependent: true,
     // &pkpending: the second owner is a passkey Mamoru cannot approve with yet (shown, not counted).
     ...(param('pkpending') && wallet ? { unusableOwners: [FIXTURE_WALLET.toLowerCase()] } : {}),
+    // otto/mamoru#594: what the Worker knows of the owners it added (the signers list labels).
+    ...(wallet ? { ownerKinds: { [FIXTURE_WALLET.toLowerCase()]: param('pkpending') ? 'passkey' : 'wallet' } } : {}),
   } as GuardianStatusJson
 }
 const noSend = () => Promise.reject(new ApiRequestError(503, { error: 'Fixture data: nothing is sent.', code: 'FIXTURE' }))
@@ -874,6 +876,10 @@ export const fixtureClient: ApiClient = {
   backupOwner: noSend,
   backupOwnerFollow: noSend,
   backupOwnerFollowSubmit: noSend,
+  signerRemovePrepare: noSend,
+  signerRemove: noSend,
+  guardianRemovePrepare: noSend,
+  guardianRemove: noSend,
   guardianCancelPrepare: noSend,
   guardianCancel: noSend,
   recoveryRequests: () => delay(recoveryRequestsFixture()),

@@ -492,3 +492,18 @@ describe('#508: a second signer on every Safe of the account', () => {
     expect(await code(op.prepareBackupOwner(ctx, { backup: backupKey.address, intendedOwners: [backupKey.address, SIGNER], chainId: 10 }))).toBe('BAD_REQUEST')
   })
 })
+
+describe('#594: removing a signer, the account gate', () => {
+  test('an account with a Safe on another network keeps two owners on the home: a removal to one owner is refused before anything is built', async () => {
+    const home: Chain = { owners: [backupKey.address, SIGNER], nonce: 4n, block: 50n, relayerNonce: 1 }
+    const base = world({ chain: home })
+    base.acc.remote = { chainId: 143, address: REMOTE as Hex, spec: DESIGN_C, permissionIds: [], ready: true }
+    expect(await code(base.op.prepareBackupOwner(ctx, { remove: backupKey.address }))).toBe('SIGNER_LAST_METHOD')
+  })
+
+  test('the recovery file is not removed through Mamoru from an account with a Safe on another network', async () => {
+    const base = world({ chain: { owners: [backupKey.address, SIGNER], nonce: 4n, block: 50n, relayerNonce: 1 } })
+    base.acc.remote = { chainId: 143, address: REMOTE as Hex, spec: DESIGN_C, permissionIds: [], ready: true }
+    expect(await code(base.op.prepareGuardianRemove(ctx, { guardian: strangerAddr }))).toBe('GUARDIAN_NOT_OFFERED_REMOTE')
+  })
+})

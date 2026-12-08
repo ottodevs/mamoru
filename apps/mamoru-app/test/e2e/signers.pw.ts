@@ -1,0 +1,76 @@
+import { mkdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import { expect, test, type Page } from '@playwright/test'
+
+// otto/mamoru#594: Settings > Security > Signers, in a browser at 390 and 1280 px. A removal the account rule refuses
+// says why and offers to add a signer first; an allowed one warns what changes, and its Continue stays off until the
+// owner types REMOVE. Runs against the fixture dev server (nothing is sent: the fixture refuses every send):
+// `VITE_FIXTURES=1 VITE_FIXTURE_GATE=live vite --port <p>`, then
+// `MAMORU_FIXTURE_SERVER=1 MAMORU_BASE_URL=http://localhost:<p> bun run e2e signers --project desktop`.
+const SHOTS = process.env.MAMORU_SHOTS_DIR
+
+test.skip(process.env.MAMORU_FIXTURE_SERVER !== '1', 'needs the fixture dev server (see the comment at the top)')
+
+async function openSigners(page: Page, security: string, width: number) {
+  await page.setViewportSize({ width, height: width < 500 ? 844 : 900 })
+  // The account's passkey is known on this device (the dialog's approve needs it).
+  await page.addInitScript(() => localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', 'fixture-credential'))
+  await page.goto(`/?settings&security=${security}`)
+  await page.getByTestId('settings-button').click()
+  await expect(page.getByTestId('signers')).toBeVisible()
+}
+
+async function shot(page: Page, name: string) {
+  if (!SHOTS) return
+  // The dialog's open transition settles first.
+  await page.waitForTimeout(400)
+  await mkdir(SHOTS, { recursive: true })
+  await page.screenshot({ path: join(SHOTS, `${name}.png`), fullPage: false })
+}
+
+async function noOverflow(page: Page) {
+  const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+  expect(over).toBeLessThanOrEqual(0)
+}
+
+for (const width of [390, 1280]) {
+  test(`signers at ${width}: the list, a refused removal, a removal that needs REMOVE typed`, async ({ page }) => {
+    // l1: the passkey and a wallet, no recovery file: removing the wallet would leave one way in.
+    await openSigners(page, 'l1', width)
+    await expect(page.getByTestId('signer-passkey')).toHaveCount(1)
+    await expect(page.locator('[data-primary] [data-testid="signer-remove"]')).toHaveCount(0)
+    await noOverflow(page)
+    await shot(page, `${width}-list`)
+    await page.getByTestId('signer-wallet').getByTestId('signer-remove').click()
+    const dialog = page.getByTestId('signer-dialog')
+    await expect(dialog).toHaveAttribute('data-step', 'refused')
+    await expect(dialog).toContainText('Add another signer first')
+    await expect(page.getByTestId('signer-add-first')).toBeVisible()
+    await noOverflow(page)
+    await shot(page, `${width}-refused`)
+
+    // l2: a wallet and the recovery file: the wallet can go, after the warning and REMOVE typed.
+    await openSigners(page, 'l2', width)
+    await expect(page.getByTestId('signer-recovery-file')).toHaveCount(1)
+    await page.getByTestId('signer-wallet').getByTestId('signer-remove').click()
+    await expect(dialog).toHaveAttribute('data-step', 'confirm')
+    await expect(dialog).toContainText('will no longer be able to approve anything')
+    await expect(dialog).toContainText('keeps one way to sign and a recovery file')
+    const go = page.getByTestId('signer-confirm')
+    await expect(go).toBeDisabled()
+    await page.getByTestId('signer-confirm-input').fill('remov')
+    await expect(go).toBeDisabled()
+    await shot(page, `${width}-confirm`)
+    await page.getByTestId('signer-confirm-input').fill('REMOVE')
+    await expect(go).toBeEnabled()
+    await noOverflow(page)
+    await shot(page, `${width}-confirm-typed`)
+    // The fixture sends nothing: the prepare is refused and the dialog says so.
+    await go.click()
+    await expect(dialog).toHaveAttribute('data-step', 'error')
+    await shot(page, `${width}-error`)
+    // Keep it: nothing changed, the list is as it was.
+    await page.keyboard.press('Escape')
+    await expect(page.getByTestId('signer-dialog')).toHaveCount(0)
+  })
+}

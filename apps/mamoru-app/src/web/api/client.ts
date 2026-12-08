@@ -170,6 +170,11 @@ export type ApiClient = {
   backupOwnerFollow(accountKey: string, body: { chainId: number }): Promise<FollowAnswer>
   backupOwnerFollowSubmit(accountKey: string, body: OwnerSignature & { chainId: number }): Promise<FollowDone>
   /** otto/mamoru#512: the passkey cancels a recovery that waits. */
+  /** otto/mamoru#594: remove a signer from the account (Base home first; the other Safes follow through backupOwnerFollow). */
+  signerRemovePrepare(accountKey: string, body: { owner: string }): Promise<BackupToSign>
+  signerRemove(accountKey: string, sig: OwnerSignature): Promise<BackupDone>
+  guardianRemovePrepare(accountKey: string, body: { guardian: string }): Promise<GuardianToSign>
+  guardianRemove(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
   guardianCancelPrepare(accountKey: string): Promise<GuardianToSign>
   guardianCancel(accountKey: string, sig: OwnerSignature): Promise<{ state: 'done'; status: GuardianStatusJson }>
   /** otto/mamoru#512 (guardian_recovery): recovery requests pending on the owner's Safes, every chain. */
@@ -300,6 +305,10 @@ export const httpClient: ApiClient = {
   backupOwner: (k, sig) => post<BackupDone>(acct(k, 'backup-owner'), sig),
   backupOwnerFollow: (k, body) => post<FollowAnswer>(acct(k, 'backup-owner/follow'), body),
   backupOwnerFollowSubmit: (k, body) => post<FollowDone>(acct(k, 'backup-owner/follow/submit'), body),
+  signerRemovePrepare: (k, body) => post<BackupToSign>(acct(k, 'signers/remove/prepare'), body),
+  signerRemove: (k, sig) => post<BackupDone>(acct(k, 'signers/remove'), sig),
+  guardianRemovePrepare: (k, body) => post<GuardianToSign>(acct(k, 'guardian/remove/prepare'), body),
+  guardianRemove: (k, sig) => post<{ state: 'done'; status: GuardianStatusJson }>(acct(k, 'guardian/remove'), sig),
   guardianCancelPrepare: (k) => post<GuardianToSign>(acct(k, 'guardian/cancel/prepare')),
   guardianCancel: (k, sig) => post<{ state: 'done'; status: GuardianStatusJson }>(acct(k, 'guardian/cancel'), sig),
   recoveryRequests: (k) => request<RecoveryRequestsView>(acct(k, 'recovery-requests')),

@@ -1,0 +1,54 @@
+// otto/mamoru#594: the browser side of removing a signer. Whatever the Worker prepares is checked again here before the
+// account's passkey signs it: exactly `removeOwner(prev, owner, 1)` on this Safe on Base (then the same removal on the
+// account's other Safes, one approval each: lib/account-security.ts nextFollow), or exactly the recovery module's
+// `revokeGuardianWithThreshold(prev, file, n)` for the recovery file. The passkey asked is the account's own.
+import { isAddressEqual } from 'viem'
+import type { Address } from '@mamoru/domain'
+import { safeTxHashOf } from '@mamoru/account/backup-owner'
+import { isRevokeGuardianOnly, prevGuardianOf } from '@mamoru/account/guardian'
+import { baseRegistry } from '@mamoru/registry'
+import type { ApiClient } from '../api/client.ts'
+import { checkRemovePrepared, NOT_CONFIRMED, signWithAccountPasskey, type BackupDone, type BackupToSign } from './account-security.ts'
+import type { GuardianToSign } from './guardian.ts'
+
+const BASE = 8453
+
+/** A removal prepared and checked, ready for the account's passkey. */
+export type ReadyRemoval = { kind: 'owner'; owner: Address; prepared: BackupToSign } | { kind: 'recovery-file'; guardian: Address; guardians: Address[]; prepared: GuardianToSign }
+
+/** Throws unless `p` is exactly the revoke of `guardian` on the Base home, with the hash recomputed here. */
+export function checkGuardianRemovePrepared(p: GuardianToSign, safe: Address, guardian: Address, guardians: readonly Address[]): void {
+  try {
+    if (p.action !== 'remove' || p.chainId !== BASE || !isAddressEqual(p.safe, safe) || !p.guardian || !isAddressEqual(p.guardian, guardian)) throw new Error()
+    if (p.tx.value !== '0' || p.tx.operation !== 0 || !/^[0-9]{1,30}$/.test(p.tx.nonce)) throw new Error()
+    const prev = prevGuardianOf(guardians, guardian)
+    if (!prev) throw new Error()
+    const tx = { to: p.tx.to, value: 0n, data: p.tx.data, operation: 0 as const, nonce: BigInt(p.tx.nonce) }
+    if (!isRevokeGuardianOnly(tx, prev, guardian, BigInt(guardians.length - 1), baseRegistry)) throw new Error()
+    if (safeTxHashOf(safe, BASE, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) throw new Error()
+  } catch {
+    throw new Error(NOT_CONFIRMED)
+  }
+}
+
+export async function prepareOwnerRemoval(api: Pick<ApiClient, 'signerRemovePrepare'>, accountKey: string, safe: Address, owner: Address): Promise<ReadyRemoval> {
+  const prepared = await api.signerRemovePrepare(accountKey, { owner })
+  checkRemovePrepared(prepared, safe, owner)
+  return { kind: 'owner', owner, prepared }
+}
+
+export async function prepareFileRemoval(api: Pick<ApiClient, 'guardianRemovePrepare'>, accountKey: string, safe: Address, guardian: Address, guardians: Address[]): Promise<ReadyRemoval> {
+  const prepared = await api.guardianRemovePrepare(accountKey, { guardian })
+  checkGuardianRemovePrepared(prepared, safe, guardian, guardians)
+  return { kind: 'recovery-file', guardian, guardians, prepared }
+}
+
+/** The last tap: the account's passkey approves the checked removal (checked again), and it is sent. */
+export async function approveRemoval(api: Pick<ApiClient, 'signerRemove' | 'guardianRemove'>, accountKey: string, safe: Address, ready: ReadyRemoval, credentialId: string | undefined, now = Date.now()): Promise<BackupDone | { state: 'done' }> {
+  if (ready.kind === 'owner') {
+    checkRemovePrepared(ready.prepared, safe, ready.owner)
+    return api.signerRemove(accountKey, await signWithAccountPasskey(ready.prepared, credentialId, now))
+  }
+  checkGuardianRemovePrepared(ready.prepared, safe, ready.guardian, ready.guardians)
+  return api.guardianRemove(accountKey, await signWithAccountPasskey(ready.prepared, credentialId, now))
+}

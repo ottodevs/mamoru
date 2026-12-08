@@ -11,9 +11,9 @@
 import type { EIP1193Provider } from 'viem'
 import { getAddress, isAddressEqual } from 'viem'
 import type { Address, Hex, OwnerSignature } from '@mamoru/domain'
-import { isAddOwnerOnly, ownersAfterAdd, safeTxHashOf, sameOwners, type BackupProof } from '@mamoru/account/backup-owner'
+import { isAddOwnerOnly, isRemoveOwnerOnly, ownersAfterAdd, ownersAfterRemove, prevOwnerOf, safeTxHashOf, sameOwners, type BackupProof } from '@mamoru/account/backup-owner'
 import { cancelRecoveryTx } from '@mamoru/account/guardian'
-import { baseRegistry } from '@mamoru/registry'
+import { address, baseRegistry } from '@mamoru/registry'
 import type { ApiClient } from '../api/client.ts'
 import { walletProof, type Challenge } from './backup-owner.ts'
 import type { GuardianToSign } from './guardian.ts'
@@ -37,6 +37,9 @@ export type BackupToSign = {
   owners: Address[]
   expectedOwners: Address[]
   expiresAt: string
+  /** otto/mamoru#594: a removal of `backup` (`removeOwner(prev, backup, 1)`); absent for an add. */
+  op?: 'remove'
+  prev?: Address
 }
 
 export type BackupDone = { state: 'done'; chainId: number; safe: Address; backup: Address; owners: Address[]; txHash?: Hex }
@@ -87,7 +90,30 @@ export type ReadyFollow = { chainId: number; network: string; prepared: BackupTo
 export function checkFollowPrepared(p: BackupToSign, home: Address, chainId: number): void {
   if (chainId === ETHEREUM && !isAddressEqual(p.safe, home)) throw new Error(NOT_CONFIRMED)
   if (isAddressEqual(p.backup, home)) throw new Error(NOT_CONFIRMED)
-  checkBackupPrepared(p, p.safe, p.backup, chainId)
+  // otto/mamoru#594: the same removal the home made, on that network's Safe.
+  if (p.op === 'remove') checkRemovePrepared(p, p.safe, p.backup, chainId)
+  else checkBackupPrepared(p, p.safe, p.backup, chainId)
+}
+
+/**
+ * otto/mamoru#594: throws unless `p` is exactly the removal of `owner` on `safe` on `chainId` (Base by default):
+ * `removeOwner(prev, owner, 1)` with `prev` the owner before it in the owners the operator read, the hash recomputed
+ * here, and never the passkey signer.
+ */
+export function checkRemovePrepared(p: BackupToSign, safe: Address, owner: Address, chainId = BASE): void {
+  try {
+    if (p.op !== 'remove' || p.chainId !== chainId || !isAddressEqual(p.safe, safe) || !isAddressEqual(p.backup, owner)) throw new Error()
+    if (isAddressEqual(owner, address('SafeWebAuthnSharedSigner', baseRegistry))) throw new Error()
+    if (p.tx.value !== '0' || p.tx.operation !== 0 || !/^[0-9]{1,30}$/.test(p.tx.nonce)) throw new Error()
+    const prev = prevOwnerOf(p.owners, owner)
+    if (!prev || !p.prev || !isAddressEqual(prev, p.prev)) throw new Error()
+    const tx = { to: getAddress(p.tx.to), value: 0n, data: p.tx.data, operation: 0 as const, nonce: BigInt(p.tx.nonce) }
+    if (!isRemoveOwnerOnly(tx, safe, prev, owner)) throw new Error()
+    if (safeTxHashOf(safe, chainId, tx).toLowerCase() !== p.safeTxHash.toLowerCase()) throw new Error()
+    if (!sameOwners(p.expectedOwners, ownersAfterRemove(p.owners, owner))) throw new Error()
+  } catch {
+    throw new Error(NOT_CONFIRMED)
+  }
 }
 
 /** The next of the account's other Safes still without the signer Base has, prepared and checked; null when none is left. */
@@ -228,7 +254,7 @@ export async function recordSecondPasskey(api: Pick<ApiClient, 'recordSecondPass
  * The account's passkey approves a checked prepare. Restricted to `credentialId` (the credential this device signed in
  * with); without it nothing is asked. Synchronous up to navigator.credentials.get, so the prompt runs straight from the tap.
  */
-function signWithAccountPasskey(p: { safe: Address; chainId: number; safeTxHash: Hex; expiresAt: string; prepareId: string }, credentialId: string | undefined, now: number): Promise<OwnerSignature> {
+export function signWithAccountPasskey(p: { safe: Address; chainId: number; safeTxHash: Hex; expiresAt: string; prepareId: string }, credentialId: string | undefined, now: number): Promise<OwnerSignature> {
   if (!credentialId) return Promise.reject(new Error(NO_CREDENTIAL))
   if (expired(p.expiresAt, now)) return Promise.reject(new Error(EXPIRED))
   return signOwnerTx({ safe: p.safe, chainId: p.chainId, safeTxHash: p.safeTxHash, summary: [], expiresAt: p.expiresAt, prepareId: p.prepareId }, credentialId)

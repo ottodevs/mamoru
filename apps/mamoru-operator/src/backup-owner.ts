@@ -335,7 +335,7 @@ export class BackupOwnerRelay {
       refuse(503, 'BACKUP_PENDING', 'this signer change was sent and is not confirmed yet. Nothing else changes on your account until it is; check again in a few minutes')
     }
     const owners = (out as Extract<InFlightOutcome, { kind: 'landed' }>).owners
-    if (sent && !executed(sent.receipt, account.safe, held.safeTxHash)) console.error(`[backup-owner] ${account.accountKey.slice(0, 8)} owner present but no ExecutionSuccess for ${held.safeTxHash} in ${sent.hash}`)
+    if (sent && !executed(sent.receipt, account.safe, held.safeTxHash)) console.error(`[backup-owner] ${account.accountKey.slice(0, 8)} change on chain but no ExecutionSuccess for ${held.safeTxHash} in ${sent.hash}`)
     if (!sameOwners(owners, held.expectedOwners)) console.error(`[alert] backup-owner ${account.accountKey.slice(0, 8)}: owners on chain ${owners.join(',')} are not the expected ${held.expectedOwners.join(',')}`)
     return { state: 'done', chainId: this.deps.chainId, safe: account.safe, backup: held.backup, owners, ...(sent ? { txHash: sent.hash } : {}), ...op }
   }

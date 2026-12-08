@@ -1,0 +1,13 @@
+/* otto/mamoru#594: Settings > Security > Signers. Existing tokens only (ink, wash, muted, alert); the dialog is the app's
+   Modal (.xfer), the buttons .act and .chipbtn. */
+.sgn { display: grid; gap: 6px; margin-top: 14px; }
+.sgn-list { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--color-wash); }
+.sgn-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--color-wash); min-width: 0; }
+.sgn-main { min-width: 0; }
+.sgn-name { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; font-size: .95rem; }
+.sgn-addr { font-family: var(--font-mono); font-size: 11px; letter-spacing: .04em; color: var(--color-muted); }
+.sgn-sub { margin: 2px 0 0; font-size: .8rem; line-height: 1.4; color: var(--color-muted); }
+.sgn-rm { flex: none; }
+.sgn-warn { padding: 10px 12px; border-left: 3px solid var(--color-alert); background: color-mix(in srgb, var(--color-alert) 8%, var(--color-rice)); color: var(--color-alert-ink); line-height: 1.45; }
+.sgn-type { display: grid; gap: 6px; font-family: var(--font-mono); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--color-muted); }
+.sgn-type input { font: inherit; font-size: 15px; letter-spacing: .12em; padding: 10px 12px; border: 1.5px solid var(--color-ink); background: var(--color-rice); color: var(--color-ink); min-width: 0; }

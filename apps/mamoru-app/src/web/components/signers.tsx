@@ -1,0 +1,322 @@
+// otto/mamoru#594: Settings > Security > Signers. Every signer of the account (the passkey that signs in, a second
+// passkey, a wallet, the recovery file) read from the Base Safe, and the way to remove one. Nothing sensitive happens in
+// one tap: a removal the account rule would not allow is refused here with the reason and a way to add a signer first;
+// an allowed one opens a dialog that says what changes and what the account keeps, and goes on only once the owner types
+// REMOVE. Then the account's passkey approves it on Base and, one approval each, on the account's other networks.
+import type { Address } from '@mamoru/domain'
+import { removalVerdict, signersOf, type SecurityStatus, type Signer } from '@mamoru/account/security'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useRef, useState } from 'react'
+import { useApi } from '../api/client.ts'
+import { queryKeys } from '../api/queries.ts'
+import type { ReadyFollow } from '../lib/account-security.ts'
+import { errorText } from '../lib/owner-flow.ts'
+import { shortAddress } from '../lib/passkey.ts'
+import { storedCredential } from '../lib/passkey-sign.ts'
+import type { ReadyRemoval } from '../lib/signers.ts'
+import { passkeyProblemCopy, passkeyProblemOf } from './passkey-problem.tsx'
+import { openSecurityPanel } from './account-security.tsx'
+import { Modal, Waiting } from './ui.tsx'
+import '../signers.css'
+
+type Lib = typeof import('../lib/signers.ts') & Pick<typeof import('../lib/account-security.ts'), 'nextFollow' | 'approveFollow'>
+const lib = async (): Promise<Lib> => {
+  const [s, a] = await Promise.all([import('../lib/signers.ts'), import('../lib/account-security.ts')])
+  return { ...s, nextFollow: a.nextFollow, approveFollow: a.approveFollow }
+}
+
+/** SafeWebAuthnSharedSigner (the same address on every chain): the owner that is the account's passkey. */
+export const PASSKEY_SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
+/** The word the owner types to confirm a removal. */
+export const REMOVE_WORD = 'REMOVE'
+
+export const signersCopy = {
+  title: 'Signers',
+  primary: 'Your passkey',
+  primarySub: 'Signs in and approves. It cannot remove itself.',
+  passkey: 'Second passkey',
+  wallet: 'Wallet',
+  signer: 'Other signer',
+  file: 'Recovery file',
+  fileSub: 'Can recover your account after a 7-day wait.',
+  signerSub: 'Can approve on its own.',
+  unusable: 'Cannot approve in Mamoru yet.',
+  remove: 'Remove',
+  loading: 'Reading your signers',
+  notRead: 'Could not read your signers just now.',
+  retry: 'Try again',
+  // Refused.
+  refusedTitle: 'Add another signer first',
+  addSigner: 'Add a signer',
+  close: 'Close',
+  // Confirm.
+  confirmTitle: (what: string) => `Remove ${what}?`,
+  consequenceOwner: (who: string) => `${who} will no longer be able to approve anything on your account, on every network your account uses.`,
+  consequenceFile: 'This recovery file will no longer be able to recover your account. Anyone who copied it can no longer use it either.',
+  keeps: (signers: number, file: boolean) => `After this, your account keeps ${signers === 1 ? 'one way' : `${signers} ways`} to sign${file ? ' and a recovery file' : ''}.`,
+  undo: 'To undo it, you add the signer again.',
+  typeLabel: `Type ${REMOVE_WORD} to confirm`,
+  keep: 'Keep it',
+  next: 'Continue',
+  // Steps.
+  preparing: 'Preparing',
+  waitingPasskey: 'Waiting for passkey',
+  approveOwner: (who: string) => `Approve removing ${who} with your passkey.`,
+  approveFile: 'Approve removing the recovery file with your passkey.',
+  approve: 'Approve with passkey',
+  approveFollow: (network: string) => `Removed on Base. Approve removing it on ${network} too.`,
+  removed: 'Signer removed.',
+  fileRemoved: 'Recovery file removed.',
+  followFailed: 'Removed on Base. Mamoru could not finish your other networks just now. Try again.',
+  noCredential: 'This device does not know your account passkey. Sign in with it on this device first.',
+}
+
+const labelOf = (s: Signer) => (s.kind === 'recovery-file' ? signersCopy.file : s.primary ? signersCopy.primary : s.kind === 'passkey' ? signersCopy.passkey : s.kind === 'wallet' ? signersCopy.wallet : signersCopy.signer)
+const subOf = (s: Signer) => (s.kind === 'recovery-file' ? signersCopy.fileSub : s.primary ? signersCopy.primarySub : s.usable ? signersCopy.signerSub : signersCopy.unusable)
+const whoOf = (s: Signer) => (s.kind === 'recovery-file' ? 'the recovery file' : `${labelOf(s).toLowerCase()} ${shortAddress(s.address)}`)
+
+type Flow =
+  | { kind: 'refused'; text: string }
+  | { kind: 'confirm'; typed: string }
+  | { kind: 'busy'; what: string }
+  | { kind: 'ready'; ready: ReadyRemoval }
+  | { kind: 'follow'; follow: ReadyFollow }
+  | { kind: 'done'; text: string }
+  | { kind: 'error'; text: string; follow?: boolean }
+
+/** The list and its removal dialog. `status`: the Base Safe's guardian status (with unusableOwners and ownerKinds). */
+export function SignersList({ accountKey, address, status, act, onChanged }: { accountKey: string; address: Address | undefined; status: SecurityStatus & { ownerKinds?: Record<string, 'wallet' | 'passkey'> }; act: boolean; onChanged: () => void }) {
+  const api = useApi()
+  const [target, setTarget] = useState<Signer | null>(null)
+  const [flow, setFlow] = useState<Flow | null>(null)
+  const [mod, setMod] = useState<Lib | null>(null)
+  const gate = useRef(0)
+  useEffect(() => {
+    let live = true
+    lib().then(
+      (m) => live && setMod(m),
+      () => undefined,
+    )
+    return () => {
+      live = false
+      gate.current++
+    }
+  }, [])
+  const signers = signersOf(status, PASSKEY_SIGNER, status.ownerKinds ?? {})
+  const credential = storedCredential(accountKey)
+  const close = () => {
+    gate.current++
+    setTarget(null)
+    setFlow(null)
+  }
+  const step = async (what: string, fn: () => Promise<Flow>, follow = false) => {
+    const id = ++gate.current
+    setFlow({ kind: 'busy', what })
+    try {
+      const next = await fn()
+      if (gate.current === id) setFlow(next)
+    } catch (e) {
+      const p = passkeyProblemOf(e)
+      if (gate.current === id) setFlow({ kind: 'error', text: p ? (p.kind === 'cancelled' ? passkeyProblemCopy.cancelled : passkeyProblemCopy.failedHint) : errorText(e), follow })
+    }
+  }
+  const finished = (text: string): Flow => {
+    onChanged()
+    return { kind: 'done', text }
+  }
+  /** After Base: the same removal on each other Safe of the account, one approval each; done when none is left. */
+  const followOrDone = async (m: Lib, home: Address, text: string): Promise<Flow> => {
+    let next: ReadyFollow | null
+    try {
+      next = await m.nextFollow(api, accountKey, home)
+    } catch {
+      onChanged()
+      return { kind: 'error', text: signersCopy.followFailed, follow: true }
+    }
+    return next ? { kind: 'follow', follow: next } : finished(text)
+  }
+  const start = (s: Signer) => {
+    setTarget(s)
+    const v = removalVerdict(status, PASSKEY_SIGNER, { kind: s.kind === 'recovery-file' ? 'recovery-file' : 'owner', address: s.address }, false)
+    setFlow(v.ok ? { kind: 'confirm', typed: '' } : { kind: 'refused', text: v.message })
+  }
+  const prepare = (s: Signer) =>
+    mod &&
+    address &&
+    step(signersCopy.preparing, async () => {
+      const ready =
+        s.kind === 'recovery-file'
+          ? await mod.prepareFileRemoval(api, accountKey, address, s.address as Address, status.state === 'deployed' ? (status.guardians as Address[]) : [])
+          : await mod.prepareOwnerRemoval(api, accountKey, address, s.address as Address)
+      return { kind: 'ready', ready }
+    })
+  const approve = (ready: ReadyRemoval) =>
+    mod &&
+    address &&
+    step(signersCopy.waitingPasskey, async () => {
+      await mod.approveRemoval(api, accountKey, address, ready, credential)
+      return ready.kind === 'owner' ? followOrDone(mod, address, signersCopy.removed) : finished(signersCopy.fileRemoved)
+    })
+  const approveFollow = (f: ReadyFollow) =>
+    mod &&
+    address &&
+    step(
+      signersCopy.waitingPasskey,
+      async () => {
+        await mod.approveFollow(api, accountKey, address, f, credential)
+        return followOrDone(mod, address, signersCopy.removed)
+      },
+      true,
+    )
+  const retryFollow = () => mod && address && step(signersCopy.preparing, () => followOrDone(mod, address, signersCopy.removed), true)
+
+  const after = target && flow?.kind === 'confirm' ? removalVerdict(status, PASSKEY_SIGNER, { kind: target.kind === 'recovery-file' ? 'recovery-file' : 'owner', address: target.address }, false) : null
+  const canSign = act && !!address && !!mod && !!credential
+
+  return (
+    <div className="sgn" data-testid="signers">
+      <p className="rep-lbl">{signersCopy.title}</p>
+      <ul className="sgn-list">
+        {signers.map((s) => (
+          <li key={`${s.kind}-${s.address}`} className="sgn-row" data-testid={`signer-${s.kind}`} data-primary={s.kind !== 'recovery-file' && s.primary ? true : undefined}>
+            <div className="sgn-main">
+              <p className="sgn-name">
+                <span>{labelOf(s)}</span>
+                <span className="sgn-addr">{shortAddress(s.address)}</span>
+              </p>
+              <p className="sgn-sub">{subOf(s)}</p>
+            </div>
+            {s.kind !== 'recovery-file' && s.primary ? null : (
+              <button type="button" className="chipbtn sgn-rm" disabled={!act || !address} onClick={() => start(s)} data-testid="signer-remove">
+                {signersCopy.remove}
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+      <Modal open={!!target && !!flow} onClose={close} title={flow?.kind === 'refused' ? signersCopy.refusedTitle : target ? signersCopy.confirmTitle(whoOf(target)) : signersCopy.title}>
+        {target && flow ? (
+          <div className="grid gap-3" data-testid="signer-dialog" data-step={flow.kind}>
+            {flow.kind === 'refused' ? (
+              <>
+                <p className="m-0" role="alert">
+                  {flow.text}
+                </p>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    className="act"
+                    onClick={() => {
+                      close()
+                      openSecurityPanel()
+                    }}
+                    data-testid="signer-add-first"
+                  >
+                    {signersCopy.addSigner}
+                  </button>
+                  <button type="button" className="chipbtn" onClick={close}>
+                    {signersCopy.close}
+                  </button>
+                </div>
+              </>
+            ) : flow.kind === 'confirm' ? (
+              <>
+                <p className="m-0 sgn-warn" role="alert">
+                  {target.kind === 'recovery-file' ? signersCopy.consequenceFile : signersCopy.consequenceOwner(whoOf(target).replace(/^./, (c) => c.toUpperCase()))}
+                </p>
+                {after?.ok ? <p className="m-0">{signersCopy.keeps(after.after.signing, after.after.recoveryFile)}</p> : null}
+                <p className="m-0 text-[0.85rem] text-muted">{signersCopy.undo}</p>
+                {!credential ? <p className="sec-off">{signersCopy.noCredential}</p> : null}
+                <label className="sgn-type">
+                  <span>{signersCopy.typeLabel}</span>
+                  <input type="text" autoComplete="off" autoCapitalize="characters" spellCheck={false} value={flow.typed} onChange={(e) => setFlow({ kind: 'confirm', typed: e.target.value })} data-testid="signer-confirm-input" />
+                </label>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button type="button" className="act" disabled={flow.typed.trim().toUpperCase() !== REMOVE_WORD || !canSign} onClick={() => void prepare(target)} data-testid="signer-confirm">
+                    {signersCopy.next}
+                  </button>
+                  <button type="button" className="chipbtn" onClick={close} data-testid="signer-keep">
+                    {signersCopy.keep}
+                  </button>
+                </div>
+              </>
+            ) : flow.kind === 'busy' ? (
+              <Waiting>{flow.what}</Waiting>
+            ) : flow.kind === 'ready' ? (
+              <>
+                <p className="m-0">{flow.ready.kind === 'owner' ? signersCopy.approveOwner(whoOf(target)) : signersCopy.approveFile}</p>
+                <div>
+                  <button type="button" className="act" disabled={!canSign} onClick={() => void approve(flow.ready)} data-testid="signer-approve">
+                    {signersCopy.approve}
+                  </button>
+                </div>
+              </>
+            ) : flow.kind === 'follow' ? (
+              <>
+                <p className="m-0">{signersCopy.approveFollow(flow.follow.network)}</p>
+                <div>
+                  <button type="button" className="act" disabled={!canSign} onClick={() => void approveFollow(flow.follow)} data-testid="signer-follow-approve">
+                    {signersCopy.approve}
+                  </button>
+                </div>
+              </>
+            ) : flow.kind === 'done' ? (
+              <>
+                <p className="m-0" role="status">
+                  {flow.text}
+                </p>
+                <div>
+                  <button type="button" className="chipbtn" onClick={close} data-testid="signer-done">
+                    {signersCopy.close}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="err" role="alert">
+                  {flow.text}
+                </p>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {flow.follow ? (
+                    <button type="button" className="act" disabled={!canSign} onClick={() => void retryFollow()} data-testid="signer-follow-retry">
+                      {signersCopy.retry}
+                    </button>
+                  ) : null}
+                  <button type="button" className="chipbtn" onClick={close}>
+                    {signersCopy.close}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        ) : null}
+      </Modal>
+    </div>
+  )
+}
+
+/** Settings > Security: reads the Base Safe (the same query as the gauge) and lists its signers. */
+export function SignersSetting({ accountKey, address, act = true }: { accountKey: string; address: Address | undefined; act?: boolean }) {
+  const api = useApi()
+  const qc = useQueryClient()
+  const q = useQuery({ queryKey: queryKeys.guardianStatus(accountKey), queryFn: () => api.guardianStatus(accountKey), staleTime: 60_000, retry: 1 })
+  const changed = () => {
+    void qc.invalidateQueries({ queryKey: queryKeys.guardianStatus(accountKey) })
+    void qc.invalidateQueries({ queryKey: queryKeys.session })
+  }
+  if (q.isPending) return <Waiting>{signersCopy.loading}</Waiting>
+  const status = q.data as (SecurityStatus & { ownerKinds?: Record<string, 'wallet' | 'passkey'> }) | undefined
+  // A status about another Safe than the session's says nothing.
+  if (q.isError || !status || status.state !== 'deployed' || !address || status.safe.toLowerCase() !== address.toLowerCase()) {
+    if (status?.state === 'not-deployed') return null
+    return (
+      <div className="sgn" data-testid="signers-unknown">
+        <p className="sec-off">{signersCopy.notRead}</p>
+        <button type="button" className="chipbtn" onClick={() => void q.refetch()}>
+          {signersCopy.retry}
+        </button>
+      </div>
+    )
+  }
+  return <SignersList accountKey={accountKey} address={address} status={status} act={act} onChanged={changed} />
+}

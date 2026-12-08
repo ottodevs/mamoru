@@ -4,6 +4,8 @@ For the coordinator. It covers the add of a backup owner (`addOwnerWithThreshold
 
 ## What holds and why
 
+A signer removal (`removeOwner(prev, owner, 1)`, otto/mamoru#594) goes through the same relay and the same record, with `op: 'remove'`: it has **landed** once the owner is no longer an owner, and everything below applies to it the same way. The Worker's side of a removal is `account_owner_removals` (`named` until its own read of the home shows the owner gone, then `done`).
+
 When the relayer signs the add, the operator writes it to the account in `accounts.json` (`backupInFlight`: Safe, backup, `safeTxHash`, Safe nonce, relayer tx hash and nonce, the signed `exec` calldata, `resends`). While that record exists, the account's owner-set lock is held. Every backup prepare or submit, remote registration and sibling setup of that account is refused (`BACKUP_PENDING` / `BACKUP_BUSY`). Funds are not affected: the threshold stays 1 and the passkey still signs everything.
 
 The tick reads the chain every minute, `BACKUP_CONFIRM_SECONDS` under the head (30 blocks on Base):

@@ -14,13 +14,16 @@ import { parseKeystore, type Progress } from './recovery-file.ts'
 /** What the Worker answers a guardian or cancel prepare with (the operator's GuardianToSign). */
 export type GuardianToSign = {
   prepareId: string
-  action: 'setup' | 'cancel'
+  action: 'setup' | 'cancel' | 'remove'
   safe: Address
   chainId: number
   safeTxHash: Hex
   tx: { to: Address; value: '0'; data: Hex; operation: 0 | 1; nonce: string }
   guardian?: Address
   enables?: boolean
+  /** otto/mamoru#594, remove only. */
+  prev?: Address
+  remaining?: string
   expiresAt: string
 }
 

@@ -1,0 +1,150 @@
+import { describe, expect, test } from 'bun:test'
+import { decodeFunctionData, encodeFunctionResult, getAddress, pad, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
+import type { Address } from '@mamoru/domain'
+import { address, baseRegistry, safeAbi } from '@mamoru/registry'
+import { isRemoveOwnerOnly, ownersAfterRemove } from '@mamoru/account/backup-owner'
+import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
+import { BackupOwnerRefusal, BackupOwnerRelay, type BackupAccount, type BackupInFlight, type BackupSubmitBody } from '../src/backup-owner.ts'
+
+// otto/mamoru#594: the relay's other owner change: `removeOwner(prev, owner, 1)`, built from a fresh read, never for the
+// passkey signer, never one that leaves this Safe without two methods (two owners, or one and a guardian here), sent only
+// for the owner the Worker named, and settled in flight by the owner's absence.
+
+const SIGNER = address('SafeWebAuthnSharedSigner', baseRegistry)
+const SAFE = getAddress(`0x${'5a'.repeat(20)}`) as Address
+const RELAYER = getAddress(`0x${'ee'.repeat(20)}`) as Address
+const FILE = getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address
+const passkey = new SoftwarePasskey(PASSKEY_SCALARS.a1)
+const wallet = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba').address
+const wallet2 = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d').address
+
+function der(r: bigint, s: bigint): Uint8Array {
+  const int = (v: bigint) => {
+    let b = Buffer.from(v.toString(16).padStart(64, '0'), 'hex')
+    while (b.length > 1 && b[0] === 0 && !(b[1]! & 0x80)) b = b.subarray(1)
+    if (b[0]! & 0x80) b = Buffer.concat([Buffer.from([0]), b])
+    return Buffer.concat([Buffer.from([0x02, b.length]), b])
+  }
+  const body = Buffer.concat([int(r), int(s)])
+  return Buffer.concat([Buffer.from([0x30, body.length]), body])
+}
+const b64url = (b: Uint8Array | string) => Buffer.from(b).toString('base64url')
+function assertion(safeTxHash: Hex, prepareId: string, named: Partial<Pick<BackupSubmitBody, 'namedRemove' | 'namedBackup'>>): BackupSubmitBody {
+  const a = passkey.assert(safeTxHash)
+  return { prepareId, ...named, authenticatorData: b64url(Buffer.from(a.authenticatorData.slice(2), 'hex')), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(der(a.r, a.s)) }
+}
+
+function world(o: { owners?: Address[]; guardians?: Address[] } = {}) {
+  const safe = { owners: o.owners ?? [wallet, SIGNER], nonce: 3n, guardians: o.guardians ?? [] }
+  const chain = { block: 100n, relayerNonce: 7 }
+  const records = new Map<string, BackupInFlight>()
+  const sent: Hex[] = []
+  const client = {
+    getBlockNumber: async () => chain.block,
+    getTransactionCount: async () => chain.relayerNonce,
+    getCode: async () => '0x6080',
+    readContract: async ({ functionName }: { functionName: string }) => {
+      switch (functionName) {
+        case 'getOwners':
+          return safe.owners
+        case 'getThreshold':
+          return 1n
+        case 'nonce':
+          return safe.nonce
+        case 'getModulesPaginated':
+          return [[], '0x0000000000000000000000000000000000000001']
+        case 'getStorageAt':
+          return pad('0x00', { size: 32 })
+        case 'isModuleEnabled':
+          return safe.guardians.length > 0
+        case 'getGuardians':
+          return safe.guardians
+        case 'threshold':
+          return safe.guardians.length ? 1n : 0n
+        case 'getRecoveryRequest':
+          return { guardiansApprovalCount: 0n, newThreshold: 0n, executeAfter: 0n, newOwners: [] }
+        default:
+          throw new Error(functionName)
+      }
+    },
+    call: async () => ({ data: encodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', result: true }) }),
+  } as unknown as PublicClient
+  const relay = new BackupOwnerRelay({
+    chainId: 8453,
+    registry: baseRegistry,
+    confirmations: 0n,
+    client,
+    relayer: () => RELAYER,
+    inFlight: { get: (k) => records.get(k), set: (k, r) => void records.set(k, r), clear: (k) => void records.delete(k) },
+    send: async (tx, onSigned) => {
+      sent.push(tx.data)
+      onSigned(`0x${'ab'.repeat(32)}`, chain.relayerNonce)
+      const exec = decodeFunctionData({ abi: safeAbi, data: tx.data })
+      const inner = decodeFunctionData({ abi: safeAbi, data: exec.args![2] as Hex })
+      expect(inner.functionName).toBe('removeOwner')
+      safe.owners = ownersAfterRemove(safe.owners, getAddress(inner.args![1] as Address))
+      safe.nonce += 1n
+      chain.relayerNonce += 1
+      chain.block += 1n
+      return { hash: `0x${'ab'.repeat(32)}`, receipt: { status: 'success', blockNumber: chain.block - 1n, logs: [] } as unknown as TransactionReceipt }
+    },
+  })
+  const account: BackupAccount = { accountKey: 'acct-5a7e', safe: SAFE, role: 'home', webauthn: passkey }
+  return { safe, relay, account, sent, records }
+}
+
+const refusal = async (p: Promise<unknown>) => {
+  try {
+    await p
+  } catch (e) {
+    if (e instanceof BackupOwnerRefusal) return e.code
+    throw e
+  }
+  return 'none'
+}
+
+describe('#594: the relay removes an owner', () => {
+  test('prepares exactly removeOwner(prev, owner, 1) from a fresh read, with the set it leaves', async () => {
+    const w = world({ owners: [wallet2, wallet, SIGNER] })
+    const p = await w.relay.prepare(w.account, { remove: wallet })
+    expect(p).toMatchObject({ op: 'remove', prev: wallet2, backup: wallet, owners: [wallet2, wallet, SIGNER], expectedOwners: [wallet2, SIGNER], tx: { nonce: '3' } })
+    expect(isRemoveOwnerOnly({ to: p.tx.to, value: 0n, data: p.tx.data, operation: 0, nonce: 3n }, SAFE, wallet2, wallet)).toBe(true)
+  })
+
+  test('never the passkey signer, never an owner it does not have', async () => {
+    const w = world()
+    expect(await refusal(w.relay.prepare(w.account, { remove: SIGNER }))).toBe('SIGNER_REMOVE_SELF')
+    expect(await refusal(w.relay.prepare(w.account, { remove: wallet2 }))).toBe('SIGNER_ABSENT')
+  })
+
+  test("this Safe's own rule: the last second signer goes only while a guardian is here", async () => {
+    expect(await refusal(world().relay.prepare(world().account, { remove: wallet }))).toBe('SIGNER_LAST_METHOD')
+    const w = world({ guardians: [FILE] })
+    expect((await w.relay.prepare(w.account, { remove: wallet })).expectedOwners).toEqual([SIGNER])
+  })
+
+  test('a follower must end with the home set it was given', async () => {
+    const w = world({ owners: [wallet2, wallet, SIGNER] })
+    const follower = { ...w.account, role: 'remote' as const }
+    expect(await refusal(w.relay.prepare(follower, { remove: wallet }))).toBe('BACKUP_HOME_FIRST')
+    expect(await refusal(w.relay.prepare(follower, { remove: wallet, intendedOwners: [wallet, SIGNER] }))).toBe('BACKUP_ORDER_MISMATCH')
+    expect((await w.relay.prepare(follower, { remove: wallet, intendedOwners: [wallet2, SIGNER] })).expectedOwners).toEqual([wallet2, SIGNER])
+  })
+
+  test('sent only for the owner the Worker named; settled by its absence; a second submit of the same approval is refused', async () => {
+    const w = world({ owners: [wallet2, wallet, SIGNER] })
+    const p = await w.relay.prepare(w.account, { remove: wallet })
+    // the add's name does not send a removal, nor another owner's
+    expect(await refusal(w.relay.submit(w.account, assertion(p.safeTxHash, p.prepareId, { namedBackup: wallet })))).toBe('BACKUP_NOT_NAMED')
+    const p2 = await w.relay.prepare(w.account, { remove: wallet })
+    expect(await refusal(w.relay.submit(w.account, assertion(p2.safeTxHash, p2.prepareId, { namedRemove: wallet2 })))).toBe('BACKUP_NOT_NAMED')
+    expect(w.sent).toEqual([])
+    const p3 = await w.relay.prepare(w.account, { remove: wallet })
+    const done = await w.relay.submit(w.account, assertion(p3.safeTxHash, p3.prepareId, { namedRemove: wallet }))
+    expect(done).toMatchObject({ state: 'done', op: 'remove', backup: wallet, owners: [wallet2, SIGNER] })
+    expect(w.sent.length).toBe(1)
+    expect(w.records.size).toBe(0)
+    expect(await refusal(w.relay.submit(w.account, assertion(p3.safeTxHash, p3.prepareId, { namedRemove: wallet })))).toBe('PREPARE_NOT_FOUND')
+  })
+})
