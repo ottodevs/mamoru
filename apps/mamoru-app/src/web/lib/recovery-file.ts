@@ -62,21 +62,54 @@ const SEQUENCES = ['abcdefghijklmnopqrstuvwxyz', '0123456789', 'qwertyuiopasdfgh
 const COMMON = ['password', 'mamoru', 'qwerty', 'letmein', 'welcome', 'iloveyou', 'admin', 'monkey', 'dragon', 'sunshine', 'princess', 'football', 'baseball', 'shadow', 'master', 'bitcoin', 'ethereum', 'wallet', 'secret', 'recovery']
 const LEET: Record<string, string> = { '@': 'a', '4': 'a', '0': 'o', '1': 'i', '!': 'i', '3': 'e', '$': 's', '5': 's', '7': 't', '+': 't' }
 
+/** Shifted number-row keys, read as the digits under them when looking for runs. */
+const SHIFTED: Record<string, string> = { '!': '1', '@': '2', '#': '3', $: '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0' }
+
+/** User-perceived characters (grapheme clusters); code points where Intl.Segmenter is missing. */
+function graphemes(s: string): string[] {
+  const Seg = (Intl as unknown as { Segmenter?: new (l?: string, o?: { granularity: 'grapheme' }) => { segment(t: string): Iterable<{ segment: string }> } }).Segmenter
+  return Seg ? [...new Seg(undefined, { granularity: 'grapheme' }).segment(s)].map((x) => x.segment) : [...s]
+}
+
+/** Two ASCII characters next to each other in a known sequence (alphabet, digits, keyboard rows, either way). */
+function isAsciiStep(a: string, b: string): boolean {
+  return SEQUENCES.some((q) => q.includes(a + b))
+}
+
+/**
+ * One step of a run, or 0: an ASCII sequence step (direction 1), or, between two non-ASCII characters (emoji, flags, any
+ * script), the next one in code-point order (1 up, -1 down): flags or emoji typed in order are a run, not independent picks.
+ */
+function runStep(a: string, b: string): number {
+  if (isAsciiStep(a, b)) return 1
+  const ascii = (c: string) => /^[\x00-\x7f]$/.test(c)
+  if (ascii(a) || ascii(b)) return 0
+  const ka = [...a].map((c) => c.codePointAt(0)!)
+  const kb = [...b].map((c) => c.codePointAt(0)!)
+  if (ka.length !== kb.length) return 0
+  // Exactly one code point moves, by at most 3 (AD to AE to AF, or 😀 to 😁): the next key of an ordered list.
+  const moved = ka.map((c, k) => kb[k]! - c).filter((d) => d !== 0)
+  return moved.length === 1 && Math.abs(moved[0]!) <= 3 ? Math.sign(moved[0]!) : 0
+}
+
 /**
  * A conservative estimate of a password's strength, for a file that is kept in mail or a cloud drive and can be attacked
  * offline. The password is read one code point at a time, each folded to lowercase with look-alike digits and symbols as
- * letters; a common word there (any spelling: P@ssw0rd, PASSWORD) becomes one token, and a run like "abcd", "4321", "!@#$" or
- * "112233" one token (a run stops where a common word starts). A stretch of 3 or more tokens seen earlier anywhere costs 4 bits (LZ77), so a pattern repeated anywhere earns
+ * letters; a common word there (any spelling: P@ssw0rd, PASSWORD) becomes one token, and a run like "abcd", "4321", "!@#$", "1@3$",
+ * "112233", "0011-2233" or flags and emoji typed in code-point order one token (a run stops where a common word starts).
+ * Characters are graphemes: a flag or an emoji with its modifiers is one character. A stretch of 3 or more tokens seen earlier anywhere costs 4 bits (LZ77), so a pattern repeated anywhere earns
  * credit once. Any other token is worth the bits of the character classes the password
  * uses for a symbol, the letters' pool for a letter in a short run, 3.3 for a digit, and 2.5 for a separator or a letter
  * inside a word-like run (4+ letters). Not a guarantee: it refuses the
  * obvious and the repeated, and the file's scrypt cost does the rest.
  */
 export function passwordStrength(password: string): PasswordStrength {
-  const chars = [...password.normalize('NFKC')]
+  const chars = graphemes(password.normalize('NFKC'))
   if (chars.length < MIN_PASSWORD_LENGTH) return { bits: 0, level: 0, label: 'Too short', ok: false }
-  // One code point per character (an emoji is one character, never its first UTF-16 half).
-  const raw = chars.map((c) => [...c.toLowerCase()][0] ?? c)
+  // One visible character each (a flag or an emoji with its modifiers is one character, never its halves).
+  const raw = chars.map((c) => c.toLowerCase())
+  // For runs only: a shifted number-row key reads as its digit ("1@3$" walks the row like "1234").
+  const run = raw.map((c) => SHIFTED[c] ?? c)
   const fold = chars.map((c, i) => LEET[c] ?? raw[i]!)
   let pool = 0
   if (chars.some((c) => /[a-z]/.test(c))) pool += 26
@@ -105,14 +138,27 @@ export function passwordStrength(password: string): PasswordStrength {
     // A run: each step goes on along a sequence or repeats the character before it ("112233" is "123" typed twice), and
     // it stops where a common word starts, so the word is still read as a word ("opassword" is "op" + password).
     const wordAt = (k: number) => COMMON.some((x) => fold.slice(k, k + x.length).join('') === x)
+    // A separator inside a run does not end it ("0011-2233" is still 0123 counted in pairs).
     let j = i + 1
     let steps = 0
-    while (j < raw.length && !wordAt(j) && (raw[j] === raw[j - 1] || SEQUENCES.some((q) => q.includes(raw[j - 1]! + raw[j]!)))) {
-      if (raw[j] !== raw[j - 1]) steps++
-      j++
+    let dir = 0
+    while (j < run.length && !wordAt(j)) {
+      const sep = /^[\s\-_.]$/.test(run[j]!) && j + 1 < run.length && !wordAt(j + 1)
+      const next = sep ? j + 1 : j
+      const prev = run[j - 1]!
+      const cur = run[next]!
+      if (cur === prev) {
+        j = next + 1
+        continue
+      }
+      const d = runStep(prev, cur)
+      if (d === 0 || (dir !== 0 && d !== dir && !isAsciiStep(prev, cur))) break
+      if (!isAsciiStep(prev, cur)) dir = d
+      steps++
+      j = next + 1
     }
     if (j - i >= 3 && steps >= 2) {
-      tokens.push({ key: `~${raw[i]}${j - i}`, bits: 2.5 })
+      tokens.push({ key: `~${run[i]}${j - i}`, bits: 2.5 })
       i = j
       continue
     }

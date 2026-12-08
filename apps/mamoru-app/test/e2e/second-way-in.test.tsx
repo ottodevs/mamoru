@@ -105,6 +105,23 @@ describe('recovery file password strength (#498 audit P2)', () => {
   })
 })
 
+describe('password strength, round 5 cases', () => {
+  test('a flag or an emoji with modifiers is one character: six flags are too short', () => {
+    expect(passwordStrength('🇦🇩🇦🇪🇦🇫🇦🇬🇦🇮🇦🇱').label).toBe('Too short')
+  })
+  test('flags or emoji typed in code-point order are a run; picked ones are not', () => {
+    expect(passwordStrength('🇦🇩🇦🇪🇦🇫🇦🇬🇦🇮🇦🇱🇦🇲🇦🇴🇦🇶🇦🇷🇦🇸🇦🇹').ok).toBe(false)
+    expect(passwordStrength('😀😁😂🤣😃😄😅😆😉😊😋😎').ok).toBe(false)
+    expect(passwordStrength('🇯🇵🇧🇷🇰🇪🇳🇴🇦🇺🇨🇦🇲🇽🇮🇳🇫🇷🇿🇦🇰🇷🇪🇸').ok).toBe(true)
+  })
+  test('digits counted in pairs across separators are one run', () => {
+    expect(passwordStrength('0011-2233-4455-6677-8899').ok).toBe(false)
+  })
+  test('the number row walked with Shift on and off is a run', () => {
+    expect(passwordStrength('1@3$5^7*9)!2#4%6&8(0').ok).toBe(false)
+  })
+})
+
 describe('the first screen (A1)', () => {
   const html = () =>
     render(
