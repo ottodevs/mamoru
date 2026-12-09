@@ -68,6 +68,8 @@ describe('distributions (otto/mamoru#455: named up to 3, USDC and WETH always na
     expect(guardSplit({ complete: false, dataAsOf: AS_OF, slices: [slice('A', 10, 5)] }, NOW)).toBeUndefined()
     expect(guardSplit({ complete: true, dataAsOf: AS_OF, slices: [slice('A', 10, 5), slice('B', -1, 5)] }, NOW)).toBeUndefined()
     expect(guardSplit({ complete: true, dataAsOf: AS_OF, slices: [slice('A', 0.2, 5)] }, NOW)).toBeUndefined()
+    // S17: three owners behind what is published, not behind dust that is left out.
+    expect(guardSplit({ complete: true, dataAsOf: AS_OF, slices: [slice('A', 5000, 1), slice('B', 0.2, 1, 1), slice('C', 0.3, 1, 2)] }, NOW)).toBeUndefined()
     expect(guardSplit({ complete: true, dataAsOf: '2026-01-01T00:00:00Z', slices: [slice('A', 10, 5)] }, NOW)).toBeUndefined()
   })
 })

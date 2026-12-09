@@ -2,8 +2,8 @@
 // queries build a GuardInput (every figure with the set of owners behind it and whether it is complete); the route
 // sends only what `guardStats` returns. A figure is published only if it is complete, finite, fresh (data at most 1 h
 // old) and backed by at least 3 distinct owners (allow-if: anything else withholds). Withheld means absent: A1 has no
-// "not counted" state. Distributions (by asset, chain, place) are not under the owner guard since otto/mamoru#455
-// (Ot, 9 Dec): see guardSplit.
+// "not counted" state. Distributions (by asset, chain, place): since otto/mamoru#455 (Ot, 9 Dec) a slice is named
+// whatever its owners; the whole split still needs 3 (see guardSplit).
 // The APR, Total value and Earned per day series skip incomplete days as gaps but still end at a day the owner guard
 // withholds (otto/mamoru#474, #518); APR averages count the days of their window that have data points (#518). Accepted on purpose (owners' decisions): the
 // largest account's value (S9) and the accounts count (S7) are exact, and two readings can be subtracted (plan §3.7).
@@ -94,12 +94,11 @@ export const PINNED_SLICES: Partial<Record<keyof StatsView['distributions'], rea
 export function guardSplit(s: GuardSplit | undefined, now: Date, pinned: readonly string[] = []): StatsSlice[] | undefined {
   if (!s || !s.complete || !fresh(s.dataAsOf, now)) return undefined
   if (s.slices.some((x) => !finite(x.usd) || x.usd < 0)) return undefined
-  // S17 stays: the slices add up to the platform's total, so they go out only with 3 owners behind the whole split.
-  if (!enoughOwners(new Set(s.slices.flatMap((x) => [...x.owners])).size)) return undefined
   const byUsd = (a: GuardSlice, b: GuardSlice) => b.usd - a.usd || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
   // A slice that rounds to $0 says nothing (dust): left out, also from Other's parts.
   const slices = s.slices.filter((x) => round(x.usd, 'dollars') > 0).sort(byUsd)
-  if (!slices.length) return undefined
+  // S17 stays: the slices add up to the platform's total, so they go out only with 3 owners behind what is published.
+  if (!slices.length || !enoughOwners(new Set(slices.flatMap((x) => [...x.owners])).size)) return undefined
   let named = slices
   let rest: GuardSlice[] = []
   if (slices.length > MAX_NAMED_SLICES) {
