@@ -7,7 +7,13 @@
 export type StatsFigure = { value: number; dataAsOf: string }
 
 /** One slice of a distribution: USD (whole dollars) and its share of the whole, in percent (one decimal). */
-export type StatsSlice = { key: string; usd: number; pct: number }
+export type StatsSlice = {
+  key: string
+  usd: number
+  pct: number
+  /** Only on "Other" (otto/mamoru#455): the NAMES of the slices merged into it, alphabetical. Never an amount or a share. */
+  parts?: string[]
+}
 
 /**
  * One day of APR over time. otto/mamoru#518: `apr` is absent on a day inside the series that has no data points (its

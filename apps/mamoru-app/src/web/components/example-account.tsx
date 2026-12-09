@@ -4,6 +4,7 @@
 // and no action (add, withdraw, report) works on it: the frame's notice is the way to deposit or to leave.
 import type { StatsSlice, StatsView, StatsWindow } from '@mamoru/domain'
 import { windowState } from '../lib/apr-window.ts'
+import { OtherTip } from './other-tip.tsx'
 import { InfoTip } from './info-tip.tsx'
 import '../deposit-first.css'
 import '../top-row.css'
@@ -53,7 +54,10 @@ function Places({ slices }: { slices: StatsSlice[] | undefined }) {
     <ul className="ex-places" data-testid="example-places">
       {slices.map((s) => (
         <li key={s.key}>
-          <span className="ex-k">{s.key}</span>
+          <span className="ex-k">
+            {s.key}
+            <OtherTip slice={s} />
+          </span>
           <span className="ex-pct">{s.pct.toFixed(1)}%</span>
           <span className="ex-amt">{usd2((EXAMPLE_USDC * s.pct) / 100)} USDC</span>
         </li>

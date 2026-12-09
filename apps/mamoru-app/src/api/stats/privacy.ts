@@ -90,12 +90,13 @@ export function guardSplit(s: GuardSplit | undefined, now: Date): StatsSlice[] |
   const ownersOf = (xs: readonly GuardSlice[]) => new Set(xs.flatMap((x) => [...x.owners])).size
   while (hidden.length && !enoughOwners(ownersOf(hidden)) && shown.length) hidden.push(shown.pop()!)
   if (hidden.length && !enoughOwners(ownersOf(hidden))) return undefined
-  const out = shown.map((x) => ({ key: x.key, usd: x.usd }))
-  if (hidden.length) out.push({ key: 'Other', usd: hidden.reduce((a, x) => a + x.usd, 0) })
+  const out: { key: string; usd: number; parts?: string[] }[] = shown.map((x) => ({ key: x.key, usd: x.usd }))
+  // otto/mamoru#455: Other names what it holds, alphabetical (never by size), no amount or share per part.
+  if (hidden.length) out.push({ key: 'Other', usd: hidden.reduce((a, x) => a + x.usd, 0), parts: hidden.map((x) => x.key).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) })
   // Everything merged: a split of one slice says nothing; it is withheld.
   if (!shown.length) return undefined
   const total = out.reduce((a, x) => a + x.usd, 0)
-  return out.sort((a, b) => (a.key === 'Other' ? 1 : b.key === 'Other' ? -1 : b.usd - a.usd)).map((x) => ({ key: x.key, usd: round(x.usd, 'dollars'), pct: round((x.usd / total) * 100, 'pct') }))
+  return out.sort((a, b) => (a.key === 'Other' ? 1 : b.key === 'Other' ? -1 : b.usd - a.usd)).map((x) => ({ key: x.key, usd: round(x.usd, 'dollars'), pct: round((x.usd / total) * 100, 'pct'), ...(x.parts ? { parts: x.parts } : {}) }))
 }
 
 /** The longest run of valid points that ends at the last point; nothing if the last point is not valid. */

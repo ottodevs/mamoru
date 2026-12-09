@@ -25,7 +25,7 @@ export const fixtureStats: StatsView = {
     byToken: [
       { key: 'USDC', usd: 7723, pct: 78.6 },
       { key: 'WETH', usd: 1299, pct: 13.2 },
-      { key: 'Other', usd: 801, pct: 8.2 },
+      { key: 'Other', usd: 801, pct: 8.2, parts: ['USDT', 'WMON', 'cbBTC'] },
     ],
     byChain: [
       { key: 'Base', usd: 9431, pct: 96 },
@@ -34,7 +34,7 @@ export const fixtureStats: StatsView = {
     byPlace: [
       { key: 'Stable vaults', usd: 5010, pct: 51 },
       { key: 'Volatile pairs', usd: 4352, pct: 44.3 },
-      { key: 'Other', usd: 461, pct: 4.7 },
+      { key: 'Other', usd: 461, pct: 4.7, parts: ['Idle', 'Stable pairs'] },
     ],
   },
   series: {

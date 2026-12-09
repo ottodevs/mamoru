@@ -6,6 +6,15 @@ import { render } from './render.ts'
 
 // Stats v4 (otto/mamoru#474, with #435 and #455): the approved order, and nothing the API did not send.
 describe('Stats page', () => {
+  test('Other carries an (i) naming its parts (otto/mamoru#455); none without parts', () => {
+    const { html, text } = render(<StatsBody v={fixtureStats} />)
+    expect(html).toContain('aria-label="What is in Other"')
+    expect(html).toContain('Includes USDT, WMON, cbBTC. Each holds too few accounts to show on its own.')
+    expect(text).not.toContain('Includes')
+    const bare = structuredClone(fixtureStats)
+    for (const s of bare.distributions.byToken!) delete s.parts
+    expect(render(<StatsBody v={bare} />).html).not.toContain('What is in Other')
+  })
   test('#474 (point 14): under Total value, neither deposited nor earned since a day', () => {
     const v: StatsView = { ...fixtureStats, snapshots: { ...fixtureStats.snapshots, netDeposited: { value: 9600, dataAsOf: fixtureStats.dataAsOf! } } }
     for (const view of [fixtureStats, v]) {

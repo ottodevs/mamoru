@@ -11,6 +11,7 @@ import { TopNav } from '../components/nav.tsx'
 import { SiteFooter } from '../components/site-footer.tsx'
 import { TabHead, TabSkeleton } from '../components/tabs.tsx'
 import { InfoTip } from '../components/info-tip.tsx'
+import { OtherTip } from '../components/other-tip.tsx'
 import { windowCopy, windowState } from '../lib/apr-window.ts'
 import '../stats.css'
 
@@ -129,6 +130,7 @@ function SplitBar({ byToken, byChain }: { byToken?: StatsSlice[]; byChain?: Stat
             <span className="n">
               <span className="sw" style={{ background: colourOf(mode, p.key, i) }} />
               {p.key}
+              <OtherTip slice={p} />
             </span>
             <span className="v">
               {usd(p.usd)}
