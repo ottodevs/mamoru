@@ -90,13 +90,19 @@ export function guardSplit(s: GuardSplit | undefined, now: Date): StatsSlice[] |
   const ownersOf = (xs: readonly GuardSlice[]) => new Set(xs.flatMap((x) => [...x.owners])).size
   while (hidden.length && !enoughOwners(ownersOf(hidden)) && shown.length) hidden.push(shown.pop()!)
   if (hidden.length && !enoughOwners(ownersOf(hidden))) return undefined
-  const out: { key: string; usd: number; parts?: string[] }[] = shown.map((x) => ({ key: x.key, usd: x.usd }))
-  // otto/mamoru#455: Other names what it holds, alphabetical (never by size), no amount or share per part.
-  if (hidden.length) out.push({ key: 'Other', usd: hidden.reduce((a, x) => a + x.usd, 0), parts: hidden.map((x) => x.key).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) })
+  const out: { key: string; usd: number; parts?: readonly GuardSlice[] }[] = shown.map((x) => ({ key: x.key, usd: x.usd }))
+  if (hidden.length) out.push({ key: 'Other', usd: hidden.reduce((a, x) => a + x.usd, 0), parts: hidden })
   // Everything merged: a split of one slice says nothing; it is withheld.
   if (!shown.length) return undefined
   const total = out.reduce((a, x) => a + x.usd, 0)
-  return out.sort((a, b) => (a.key === 'Other' ? 1 : b.key === 'Other' ? -1 : b.usd - a.usd)).map((x) => ({ key: x.key, usd: round(x.usd, 'dollars'), pct: round((x.usd / total) * 100, 'pct'), ...(x.parts ? { parts: x.parts } : {}) }))
+  const share = (usd: number) => round((usd / total) * 100, 'pct')
+  // otto/mamoru#455 (Ot, 9 Dec): Other lists what it holds with each part's amount and share of the whole, largest first
+  // (ties by name, so the order is stable).
+  const partsOf = (xs: readonly GuardSlice[]) =>
+    [...xs].sort((a, b) => b.usd - a.usd || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)).map((x) => ({ key: x.key, usd: round(x.usd, 'dollars'), pct: share(x.usd) }))
+  return out
+    .sort((a, b) => (a.key === 'Other' ? 1 : b.key === 'Other' ? -1 : b.usd - a.usd))
+    .map((x) => ({ key: x.key, usd: round(x.usd, 'dollars'), pct: share(x.usd), ...(x.parts ? { parts: partsOf(x.parts) } : {}) }))
 }
 
 /** The longest run of valid points that ends at the last point; nothing if the last point is not valid. */

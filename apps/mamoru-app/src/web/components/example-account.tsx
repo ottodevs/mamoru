@@ -56,7 +56,7 @@ function Places({ slices }: { slices: StatsSlice[] | undefined }) {
         <li key={s.key}>
           <span className="ex-k">
             {s.key}
-            <OtherTip slice={s} />
+            <OtherTip slice={s} amount={(x) => `${usd2((EXAMPLE_USDC * x.pct) / 100)} USDC`} />
           </span>
           <span className="ex-pct">{s.pct.toFixed(1)}%</span>
           <span className="ex-amt">{usd2((EXAMPLE_USDC * s.pct) / 100)} USDC</span>

@@ -11,9 +11,16 @@ export type StatsSlice = {
   key: string
   usd: number
   pct: number
-  /** Only on "Other" (otto/mamoru#455): the NAMES of the slices merged into it, alphabetical. Never an amount or a share. */
-  parts?: string[]
+  /**
+   * Only on "Other" (otto/mamoru#455): the slices merged into it, largest first, each with its USD (whole dollars) and
+   * its share of the whole (Ot, 9 Dec: Stats shows aggregates only and the same figures are on chain). Views stored
+   * before that carry the names alone (`string`), alphabetical; readers accept both.
+   */
+  parts?: (StatsOtherPart | string)[]
 }
+
+/** One slice inside "Other": its name, USD (whole dollars) and share of the whole distribution, in percent (one decimal). */
+export type StatsOtherPart = { key: string; usd: number; pct: number }
 
 /**
  * One day of APR over time. otto/mamoru#518: `apr` is absent on a day inside the series that has no data points (its

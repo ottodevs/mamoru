@@ -130,7 +130,7 @@ function SplitBar({ byToken, byChain }: { byToken?: StatsSlice[]; byChain?: Stat
             <span className="n">
               <span className="sw" style={{ background: colourOf(mode, p.key, i) }} />
               {p.key}
-              <OtherTip slice={p} />
+              <OtherTip slice={p} amount={(x) => usd(x.usd)} />
             </span>
             <span className="v">
               {usd(p.usd)}

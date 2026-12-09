@@ -40,13 +40,13 @@ describe('distributions (complementary rule)', () => {
   const slice = (key: string, usd: number, n: number, offset = 0) => ({ key, usd, owners: new Set(Array.from({ length: n }, (_, i) => `u${i + offset}`)) })
   test('small slices merge into Other when Other itself has 3 owners', () => {
     const d = guardSplit({ complete: true, dataAsOf: AS_OF, slices: [slice('USDC', 3452.97, 15), slice('WETH', 740.2, 6), slice('cbBTC', 100, 1, 20), slice('USDT', 50, 1, 21), slice('WMON', 20.17, 1, 22)] }, NOW)
-    expect(d).toEqual([{ key: 'USDC', usd: 3453, pct: 79.1 }, { key: 'WETH', usd: 740, pct: 17 }, { key: 'Other', usd: 170, pct: 3.9, parts: ['USDT', 'WMON', 'cbBTC'] }])
+    expect(d).toEqual([{ key: 'USDC', usd: 3453, pct: 79.1 }, { key: 'WETH', usd: 740, pct: 17 }, { key: 'Other', usd: 170, pct: 3.9, parts: [{ key: 'cbBTC', usd: 100, pct: 2.3 }, { key: 'USDT', usd: 50, pct: 1.1 }, { key: 'WMON', usd: 20, pct: 0.5 }] }])
   })
   test('an Other under 3 owners takes the smallest shown slice; with none left the whole split is withheld', () => {
     // Monad hidden alone would be Base's complement: Base joins it, and a split of one slice is withheld.
     expect(guardSplit({ complete: true, dataAsOf: AS_OF, slices: [slice('Base', 3972.86, 14), slice('Monad', 390.48, 2)] }, NOW)).toBeUndefined()
     expect(guardSplit({ complete: true, dataAsOf: AS_OF, slices: [slice('Idle', 1468, 15), slice('Vaults', 1626, 7, 20), slice('Volatile', 1268, 12, 30), slice('Stable pairs', 0.4, 1, 50)] }, NOW)).toEqual([
-      { key: 'Vaults', usd: 1626, pct: 37.3 }, { key: 'Idle', usd: 1468, pct: 33.7 }, { key: 'Other', usd: 1268, pct: 29.1, parts: ['Stable pairs', 'Volatile'] },
+      { key: 'Vaults', usd: 1626, pct: 37.3 }, { key: 'Idle', usd: 1468, pct: 33.7 }, { key: 'Other', usd: 1268, pct: 29.1, parts: [{ key: 'Volatile', usd: 1268, pct: 29.1 }, { key: 'Stable pairs', usd: 0, pct: 0 }] },
     ])
     expect(guardSplit({ complete: true, dataAsOf: AS_OF, slices: [slice('B', 1, 1, 9), slice('C', 1, 1, 9)] }, NOW)).toBeUndefined()
     expect(guardSplit({ complete: false, dataAsOf: AS_OF, slices: [slice('A', 10, 5)] }, NOW)).toBeUndefined()
@@ -55,13 +55,13 @@ describe('distributions (complementary rule)', () => {
 
 describe('Other parts (otto/mamoru#455)', () => {
   const slice = (key: string, usd: number, n: number, offset = 0) => ({ key, usd, owners: new Set(Array.from({ length: n }, (_, i) => `u${i + offset}`)) })
-  test('names only, alphabetical not by size, no amount or share per part', () => {
-    const d = guardSplit({ complete: true, dataAsOf: AS_OF, slices: [slice('USDC', 3000, 15), slice('Zed', 900, 1, 20), slice('Alpha', 10, 1, 21), slice('Mid', 400, 1, 22)] }, NOW)!
+  test('Ot, 9 Dec: each part with its amount (whole dollars) and share of the whole, largest first, ties by name', () => {
+    const d = guardSplit({ complete: true, dataAsOf: AS_OF, slices: [slice('USDC', 3000, 15), slice('Zed', 400.4, 1, 20), slice('Alpha', 10.6, 1, 21), slice('Mid', 400.4, 1, 22)] }, NOW)!
     const other = d.find((x) => x.key === 'Other')!
-    expect(other.parts).toEqual(['Alpha', 'Mid', 'Zed'])
-    expect(Object.keys(other).sort()).toEqual(['key', 'parts', 'pct', 'usd'])
+    expect(other).toEqual({ key: 'Other', usd: 811, pct: 21.3, parts: [{ key: 'Mid', usd: 400, pct: 10.5 }, { key: 'Zed', usd: 400, pct: 10.5 }, { key: 'Alpha', usd: 11, pct: 0.3 }] })
     expect(d.filter((x) => x.key !== 'Other').every((x) => x.parts === undefined)).toBe(true)
-    expect(JSON.stringify(d)).not.toMatch(/"(Alpha|Mid|Zed)"\s*:/)
+    // No owner count, owner or address leaves with a part.
+    expect(JSON.stringify(other.parts)).not.toMatch(/owner|u\d/)
   })
   test('no Other, no parts', () => {
     const d = guardSplit({ complete: true, dataAsOf: AS_OF, slices: [slice('A', 10, 5), slice('B', 5, 4, 10)] }, NOW)!

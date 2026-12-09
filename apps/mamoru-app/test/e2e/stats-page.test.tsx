@@ -6,14 +6,24 @@ import { render } from './render.ts'
 
 // Stats v4 (otto/mamoru#474, with #435 and #455): the approved order, and nothing the API did not send.
 describe('Stats page', () => {
-  test('Other carries an (i) naming its parts (otto/mamoru#455); none without parts', () => {
+  test('Other carries an (i) listing its parts with amount and share (otto/mamoru#455, Ot 9 Dec); none without parts', () => {
     const { html, text } = render(<StatsBody v={fixtureStats} />)
     expect(html).toContain('aria-label="What is in Other"')
-    expect(html).toContain('Includes USDT, WMON, cbBTC. Each holds too few accounts to show on its own.')
-    expect(text).not.toContain('Includes')
+    expect(html).toContain('<span class="ot-k">USDT</span> <span class="ot-v">$412 <small>4.2%</small></span>')
+    expect(html.indexOf('>USDT<')).toBeLessThan(html.indexOf('>WMON<'))
+    expect(html.indexOf('>WMON<')).toBeLessThan(html.indexOf('>cbBTC<'))
+    expect(html).not.toContain('too few accounts')
+    expect(text).not.toContain('WMON')
     const bare = structuredClone(fixtureStats)
     for (const s of bare.distributions.byToken!) delete s.parts
     expect(render(<StatsBody v={bare} />).html).not.toContain('What is in Other')
+  })
+  test('a view stored before 9 Dec (parts as names only) still lists them, without amounts', () => {
+    const old = structuredClone(fixtureStats)
+    old.distributions.byToken![2]!.parts = ['USDT', 'WMON', 'cbBTC']
+    const { html } = render(<StatsBody v={old} />)
+    expect(html).toContain('<span class="ot-row"><span class="ot-k">USDT</span>')
+    expect(html).not.toContain('ot-v')
   })
   test('#474 (point 14): under Total value, neither deposited nor earned since a day', () => {
     const v: StatsView = { ...fixtureStats, snapshots: { ...fixtureStats.snapshots, netDeposited: { value: 9600, dataAsOf: fixtureStats.dataAsOf! } } }
