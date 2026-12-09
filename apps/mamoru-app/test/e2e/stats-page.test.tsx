@@ -29,10 +29,21 @@ describe('Stats page', () => {
     const v: StatsView = { ...fixtureStats, snapshots: { ...fixtureStats.snapshots, netDeposited: { value: 9600, dataAsOf: fixtureStats.dataAsOf! } } }
     for (const view of [fixtureStats, v]) {
       const { text } = render(<StatsBody v={view} />)
-      // otto/mamoru#518 (v26e): each hero figure has its time under it, and nothing else.
-      expect(text).toContain('Total value $9,824 1 Dec, 09:07 UTC Money working 95% 1 Dec, 09:07 UTC By asset')
+      // otto/mamoru#474 (Ot, 9 Dec): the page has one time, under the title; the hero figures have none of their own.
+      expect(text).toContain('Updated 1 Dec, 09:07 UTC Total value $9,824 Money working 95% By asset')
       for (const s of ['deposited', 'since', '$9,600', 'n/a']) expect(text).not.toContain(s)
     }
+  })
+  test('#474 (Ot, 9 Dec): one "Updated" for the page; no figure published now shows its own time, Total accounts included', () => {
+    const { html, text } = render(<StatsBody v={fixtureStats} />)
+    expect(html.match(/data-testid="stats-updated"/g)?.length).toBe(1)
+    expect(text.match(/UTC/g)?.length).toBe(1)
+    // Total accounts is read live (09:12): it follows the page's time, the view's oldest chain read (09:07).
+    expect(text).toContain('Total accounts 75 Average account')
+    expect(text).not.toContain('09:12')
+    expect(html).not.toMatch(/-asof"/)
+    // No time, no line.
+    expect(render(<StatsBody v={{ ...fixtureStats, dataAsOf: null }} />).html).not.toContain('stats-updated')
   })
   test('#474: Earned per day keeps the dates of the days it has, a day the API left out stays an empty day', () => {
     expect(withGaps([{ day: '2026-10-24', usd: 1 }, { day: '2026-10-26', usd: 2 }, { day: '2026-10-27', usd: 3 }])).toEqual([{ day: '2026-10-24', usd: 1 }, { day: '2026-10-25' }, { day: '2026-10-26', usd: 2 }, { day: '2026-10-27', usd: 3 }])

@@ -92,18 +92,21 @@
 
 /* Stats page (v4, otto/mamoru#474: mockups stats-v4 at 1280 and 390 px) */
 .page.sx { width: min(75rem, calc(100% - 5rem)); }
-.sx { font-feature-settings: "tnum" 1, "lnum" 1; }
+/* otto/mamoru#474 polish: one gap between the page's sections (figures, charts, APR, accounts). */
+.sx { font-feature-settings: "tnum" 1, "lnum" 1; --sx-section: 2.5rem; }
 .sx-signin { font-family: var(--font-mono); font-size: .75rem; letter-spacing: .06em; text-transform: uppercase; text-decoration: underline; text-underline-offset: 3px; color: var(--color-muted); }
 .sx-head { padding: 2.5rem 0 0; }
 .sx-head h1 { font-weight: 400; font-size: 2.75rem; line-height: 1.05; margin: 0 0 .25rem; letter-spacing: -.01em; }
 .sx-head p { margin: 0; color: var(--color-muted); font-family: var(--font-mono); font-size: .875rem; }
-.sx-lab { font-family: var(--font-mono); font-size: .8125rem; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: var(--color-ink); display: inline-flex; align-items: center; gap: .4rem; line-height: 1; }
+.sx-lab { display: block; font-family: var(--font-mono); font-size: .8125rem; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: var(--color-ink); line-height: 1.35; }
+/* Every label's and block title's ⓘ: right after the last word, never alone on a line or pushed to the far edge. */
+.sx-tend { white-space: nowrap; }
+.sx-tend .infotip { margin-left: .4rem; }
 .sx-lab .infotip-btn, .sx-bh .infotip-btn { color: var(--color-ink); }
 .sx-lab .infotip-btn:hover, .sx-bh .infotip-btn:hover, .sx-lab .infotip-btn[aria-expanded="true"], .sx-bh .infotip-btn[aria-expanded="true"] { color: var(--color-emerald); }
 .sx-hero { display: flex; justify-content: space-between; align-items: flex-end; gap: 2rem; margin-top: 2.5rem; padding-bottom: 2rem; border-bottom: 1px solid var(--color-wash); }
 .sx-big { font-size: 6.5rem; line-height: 1; margin-top: .875rem; letter-spacing: -.02em; }
 .sx-working { text-align: right; }
-.sx-working .sx-lab { justify-content: flex-end; }
 .sx-wv { margin-top: .75rem; font-size: 4rem; line-height: 1; }
 .sx-split { margin-top: 1.75rem; }
 .sx-tg { display: inline-flex; border: 1px solid var(--color-wash); }
@@ -115,30 +118,36 @@
 .sx-alloc-keys li { display: grid; }
 .sx-alloc-keys .n { display: inline-flex; align-items: center; gap: .5rem; font-family: var(--font-mono); font-size: .75rem; letter-spacing: .12em; text-transform: uppercase; }
 .sx-alloc-keys .sw { width: 12px; height: 12px; border-radius: 2px; }
+.sx-alloc-keys .n .infotip { margin-left: -.1rem; }
 .sx-alloc-keys .v { font-size: 1.25rem; margin-top: .375rem; padding-left: 1.25rem; }
 .sx-alloc-keys .v small { font-family: var(--font-mono); font-size: .6875rem; color: var(--color-stone); margin-left: .375rem; }
-.sx-figs { display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid var(--color-wash); border-bottom: 1px solid var(--color-wash); margin-top: 2rem; }
-.sx-figs.n2 { grid-template-columns: repeat(2, 1fr); }
+.sx-figs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-top: 1px solid var(--color-wash); border-bottom: 1px solid var(--color-wash); margin-top: var(--sx-section); }
+.sx-figs.n2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .sx-figs.n1 { grid-template-columns: 1fr; }
 .sx-fig { padding: 1.75rem 0 1.75rem 2rem; border-left: 1px solid var(--color-wash); min-width: 0; }
 .sx-fig:first-child { border-left: 0; padding-left: 0; }
-.sx-fig .sx-lab { display: flex; line-height: 1.35; }
+/* The cards of a row share their rows (label, value, date, note): a label that wraps to two lines does not push its
+   value below its neighbours'. */
+.sx-fig { display: grid; grid-row: span 4; grid-template-rows: subgrid; align-content: start; }
 .sx-val { font-size: 2.75rem; line-height: 1.1; margin-top: .75rem; white-space: nowrap; }
 .sx-block { min-width: 0; }
 .sx-bh { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; min-height: 2rem; margin-bottom: 1rem; }
-.sx-bh h2 { font-family: var(--font-mono); font-weight: 700; font-size: .875rem; letter-spacing: .14em; text-transform: uppercase; margin: 0; display: inline-flex; align-items: center; gap: .45rem; }
+.sx-bh h2 { font-family: var(--font-mono); font-weight: 700; font-size: .875rem; letter-spacing: .14em; text-transform: uppercase; margin: 0; line-height: 1.35; }
 .sx-seg { display: flex; gap: 1.5rem; }
 .sx-seg button { all: unset; cursor: pointer; font-family: var(--font-mono); font-size: .8125rem; letter-spacing: .08em; color: var(--color-stone); padding: .25rem 0; border-bottom: 2px solid transparent; }
 .sx-seg button[aria-pressed="true"] { color: var(--color-ink); border-bottom-color: var(--color-emerald); }
 .sx-seg button:focus-visible, .sx-tg button:focus-visible { outline: 2px solid var(--color-emerald); outline-offset: 2px; }
-.sx-two { display: grid; grid-template-columns: 1fr 1fr; gap: 3.5rem; margin-top: 2.5rem; }
-.sx-apr { margin-top: 3rem; }
-.sx-apr + .sx-figs { margin-top: 3rem; }
+.sx-seg button, .sx-tg button { transition: color .16s ease, background-color .16s ease, border-color .16s ease; }
+.sx-seg button:hover, .sx-tg button[aria-pressed="false"]:hover { color: var(--color-ink); }
+/* A finger needs more than the text: the period tabs grow to 44 px tall on touch screens without moving the row. */
+@media (pointer: coarse) { .sx-seg button { padding: .75rem 0; margin: -.5rem 0; } }
+.sx-two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 3.5rem; margin-top: var(--sx-section); }
+.sx-apr { margin-top: var(--sx-section); }
 .sx-key { margin: .625rem 0 0; font-family: var(--font-mono); font-size: .75rem; color: var(--color-stone); display: flex; align-items: center; gap: .625rem; }
 .sx-key .k-line { width: 22px; height: 2px; background: var(--color-emerald); border-radius: 1px; }
 .sx-key .k-dot { width: 7px; height: 7px; border-radius: 50%; background: color-mix(in srgb, var(--color-emerald) 45%, transparent); margin-left: .875rem; }
 .sx-tip-sub { font-size: .75rem; opacity: .7; }
-.sx-src { margin-top: 1.75rem; font-family: var(--font-mono); font-size: .75rem; color: var(--color-stone); line-height: 1.7; }
+.sx-src { margin-top: 1.5rem; font-family: var(--font-mono); font-size: .75rem; color: var(--color-stone); line-height: 1.7; }
 .sx-body { animation: cx-fade .35s ease both; }
 .sx-skel .sk { display: block; border-radius: 3px; background: linear-gradient(90deg, color-mix(in srgb, var(--color-wash) 75%, transparent) 0%, color-mix(in srgb, var(--color-wash) 35%, transparent) 50%, color-mix(in srgb, var(--color-wash) 75%, transparent) 100%); background-size: 200% 100%; animation: sx-shimmer 1.3s ease-in-out infinite; }
 .sx-skel .sk-lab { width: 8.5rem; height: .8rem; }
@@ -187,7 +196,8 @@
   .sx-figs, .sx-figs.n2 { grid-template-columns: 1fr; border-bottom: 0; }
   .sx-fig, .sx-fig:first-child { padding: 1.25rem 0; border-left: 0; border-bottom: 1px solid var(--color-wash); }
   .sx-val { font-size: 2.25rem; }
-  .sx-two { grid-template-columns: 1fr; gap: 2.5rem; }
+  .sx { --sx-section: 2rem; }
+  .sx-two { grid-template-columns: minmax(0, 1fr); gap: var(--sx-section); }
   .sx-bh { flex-direction: column; align-items: flex-start; gap: .625rem; }
   .cx-donut { grid-template-columns: 1fr; gap: 1rem; justify-items: center; }
   .cx-donut .cx-legend { width: 100%; }
@@ -255,8 +265,10 @@
 
 /* otto/mamoru#518 (prototype v26e): each card's time under its value; a withheld figure keeps its last value with an
    amber ⓘ that says since when (hover, focus or tap). */
-.sx-asof { margin-top: .5rem; font-family: var(--font-mono); font-size: 12px; letter-spacing: .02em; color: var(--color-stone); }
+.sx-asof, .sx-updated { margin-top: .5rem; font-family: var(--font-mono); font-size: 12px; letter-spacing: .02em; color: var(--color-stone); }
+/* otto/mamoru#474 (Ot, 9 Dec): the page's one time, under the title. */
+.sx-updated { margin-bottom: 0; }
 /* otto/mamoru#518: under an average whose window missed a day, how many days it covers; faint, with the usual ⓘ. */
-.sx-win { margin-top: .25rem; display: inline-flex; align-items: center; gap: .35rem; }
+.sx-win { margin-top: .25rem; display: inline-flex; align-items: center; gap: .4rem; }
 .cx-tip .sx-tip-gap { display: block; white-space: normal; width: 13.5rem; margin-top: .2rem; color: #c9c1af; }
 .sx-stale { display: inline-flex; vertical-align: super; margin-left: 12px; }

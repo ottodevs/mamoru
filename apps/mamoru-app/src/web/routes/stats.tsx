@@ -87,15 +87,29 @@ export const statsCopy = {
   gapAprNone: 'No data points on this date, and too few days around it for a 7-day average.',
   failed: 'Stats did not load.',
   retry: 'Try again',
-  source: (at: string) =>
-    `Read from Base and Monad at ${new Date(at).toISOString().slice(11, 16)} UTC, ${dayLabel(at.slice(0, 10))} ${at.slice(0, 4)}. Accounts are added up; any group of fewer than 3 accounts is shown inside a larger one.`,
+  /** otto/mamoru#474 (Ot, 9 Dec): one time for the page, near the title; a figure shows its own only when it is older. */
+  updated: (label: string) => `Updated ${label}`,
+  source: 'Read from Base and Monad. Accounts are added up; any group of fewer than 3 accounts is shown inside a larger one.',
 }
 
-function Lab({ children, tip }: { children: ReactNode; tip: string }) {
+/** A label and its ⓘ: the ⓘ stays with the last word wherever the label wraps, the same on every card and block. */
+function Titled({ text, tipLabel, tip }: { text: string; tipLabel: string; tip: ReactNode }) {
+  const cut = text.lastIndexOf(' ')
+  return (
+    <>
+      {cut === -1 ? null : text.slice(0, cut + 1)}
+      <span className="sx-tend">
+        {text.slice(cut + 1)}
+        <InfoTip label={tipLabel}>{tip}</InfoTip>
+      </span>
+    </>
+  )
+}
+
+function Lab({ children, tip }: { children: string; tip: string }) {
   return (
     <span className="sx-lab">
-      {children}
-      <InfoTip label={`How "${String(children)}" is computed`}>{tip}</InfoTip>
+      <Titled text={children} tipLabel={`How "${children}" is computed`} tip={tip} />
     </span>
   )
 }
@@ -144,9 +158,9 @@ function SplitBar({ byToken, byChain }: { byToken?: StatsSlice[]; byChain?: Stat
 }
 
 /**
- * otto/mamoru#518 (prototype v26e, review of 80225a1): the hero figures behave as the cards. Each shows its time; a figure
- * withheld now keeps its last published value with its date and the amber ⓘ, so Total value never drops the section and
- * Money working, a share of two figures, shows only while both are published now.
+ * otto/mamoru#518 (prototype v26e, review of 80225a1): the hero figures behave as the cards. A figure withheld now keeps
+ * its last published value with its date and the amber ⓘ, so Total value never drops the section and Money working, a
+ * share of two figures, shows only while both are published now.
  */
 function Hero({ v }: { v: StatsView }) {
   const last = v.last ?? {}
@@ -156,40 +170,55 @@ function Hero({ v }: { v: StatsView }) {
   // is never divided by any Total value (equal timestamps do not prove the same read), so it could show a share that
   // was never true; withheld, it is left out until it is published again.
   const work = v.snapshots.moneyWorking && v.snapshots.totalDeposits ? v.snapshots.moneyWorking : undefined
-  const workStale = false
   if (!dep) return null
-  const workAt = work ? [work.dataAsOf, dep.dataAsOf].sort()[0]! : null
   return (
     <section className="sx-hero" aria-labelledby="sx-dep">
-      <div>
-        <div id="sx-dep">
-          <Lab tip={statsCopy.depositsTip}>{statsCopy.value}</Lab>
-        </div>
-        <div className="sx-big" data-testid="stats-deposits" data-stale={depStale ? 'true' : undefined}>
-          <Num value={dep.value} fmt={usd} />
-          {depStale ? <StaleMark at={dep.dataAsOf} /> : null}
-        </div>
-        <div className="sx-asof" data-testid="stats-deposits-asof">
-          {asOfLabel(dep.dataAsOf)}
-        </div>
-      </div>
-      {work && workAt && dep.value > 0 ? (
-        <div className="sx-working">
-          <Lab tip={statsCopy.workingTip}>{statsCopy.working}</Lab>
-          <div className="sx-wv" data-testid="stats-working" data-stale={workStale ? 'true' : undefined}>
-            <Num value={(work.value / dep.value) * 100} fmt={(v) => `${Math.round(v)}%`} />
-            {workStale ? <StaleMark at={workAt} /> : null}
-          </div>
-          <div className="sx-asof" data-testid="stats-working-asof">
-            {asOfLabel(workAt)}
-          </div>
-        </div>
+      <Stat size="big" id="deposits" labelId="sx-dep" name={statsCopy.value} tip={statsCopy.depositsTip} shown={dep} stale={depStale} fmt={usd} />
+      {work && dep.value > 0 ? (
+        <Stat size="wv" id="working" name={statsCopy.working} tip={statsCopy.workingTip} shown={{ value: (work.value / dep.value) * 100, dataAsOf: dep.dataAsOf }} stale={false} fmt={(v) => `${Math.round(v)}%`} className="sx-working" />
       ) : null}
     </section>
   )
 }
 
-/** A figure's time under its card (prototype v26e): "Today, 14:31 UTC", or "3 Dec, 12:38 UTC" on another UTC day. */
+/**
+ * otto/mamoru#474 (Ot, 9 Dec): the one figure of the page, from the hero to the cards. Label and ⓘ, the value (easing to
+ * a new read), and under it nothing: the page says when it was updated. Only a value kept from an earlier read (the amber
+ * ⓘ, #518) carries its own date. With no value ever published, n/a.
+ */
+function Stat({ size, id, labelId, name, tip, shown, stale, fmt, window, className }: {
+  size: 'big' | 'wv' | 'val'
+  id: string
+  labelId?: string
+  name: string
+  tip: string
+  shown: StatsFigure | undefined
+  stale: boolean
+  fmt: (v: number) => string
+  window?: { w?: StatsWindow; published: boolean }
+  className?: string
+}) {
+  const valueClass = { big: 'sx-big', wv: 'sx-wv', val: 'sx-val' }[size]
+  return (
+    <div className={`sx-stat${className ? ` ${className}` : ''}`}>
+      <div id={labelId}>
+        <Lab tip={tip}>{name}</Lab>
+      </div>
+      <div className={`${valueClass}${shown ? '' : ' sx-na'}`} data-testid={`stats-${id}`} data-stale={stale ? 'true' : undefined}>
+        {shown ? <Num value={shown.value} fmt={fmt} /> : statsCopy.na}
+        {shown && stale ? <StaleMark at={shown.dataAsOf} /> : null}
+      </div>
+      {shown && stale ? (
+        <div className="sx-asof" data-testid={`stats-${id}-asof`}>
+          {asOfLabel(shown.dataAsOf)}
+        </div>
+      ) : null}
+      {window ? <WindowNote w={window.w} published={window.published} id={id} /> : null}
+    </div>
+  )
+}
+
+/** A time as the page writes it (prototype v26e): "Today, 14:31 UTC", or "3 Dec, 12:38 UTC" on another UTC day. */
 export function asOfLabel(at: string, now = Date.now()): string {
   const day = at.slice(0, 10)
   const time = `${new Date(at).toISOString().slice(11, 16)} UTC`
@@ -240,24 +269,9 @@ function Figures({ items, label }: { items: FigureItem[]; label: string }) {
   if (!shown.length) return null
   return (
     <section className={`sx-figs n${shown.length}`} aria-label={label}>
-      {shown.map((x) => {
-        const f = x.fig ?? x.last
-        return (
-          <div className="sx-fig" key={x.id}>
-            <Lab tip={x.tip}>{x.name}</Lab>
-            <div className={`sx-val${f ? '' : ' sx-na'}`} data-testid={`stats-${x.id}`} data-stale={!x.fig && x.last ? 'true' : undefined}>
-              {f ? <Num value={f.value} fmt={x.fmt} /> : statsCopy.na}
-              {!x.fig && x.last ? <StaleMark at={x.last.dataAsOf} /> : null}
-            </div>
-            {f ? (
-              <div className="sx-asof" data-testid={`stats-${x.id}-asof`}>
-                {asOfLabel(f.dataAsOf)}
-              </div>
-            ) : null}
-            <WindowNote w={x.window} published={!!x.fig} id={x.id} />
-          </div>
-        )
-      })}
+      {shown.map((x) => (
+        <Stat key={x.id} size="val" id={x.id} name={x.name} tip={x.tip} shown={x.fig ?? x.last} stale={!x.fig && !!x.last} fmt={x.fmt} window={{ w: x.window, published: !!x.fig }} className="sx-fig" />
+      ))}
     </section>
   )
 }
@@ -267,8 +281,7 @@ function Block({ id, title, tip, side, children }: { id: string; title: string; 
     <div className="sx-block" aria-labelledby={id}>
       <header className="sx-bh">
         <h2 id={id}>
-          {title}
-          <InfoTip label={`About "${title}"`}>{tip}</InfoTip>
+          <Titled text={title} tipLabel={`About "${title}"`} tip={tip} />
         </h2>
         {side}
       </header>
@@ -388,6 +401,11 @@ export function StatsBody({ v }: { v: StatsView }) {
   const perDay = series.earnedPerDay ? withGaps(series.earnedPerDay) : undefined
   return (
     <>
+      {v.dataAsOf ? (
+        <p className="sx-updated" data-testid="stats-updated">
+          {statsCopy.updated(asOfLabel(v.dataAsOf).replace(/^Today/, 'today'))}
+        </p>
+      ) : null}
       <Hero v={v} />
       <SplitBar byToken={d.byToken} byChain={d.byChain} />
       <Figures
@@ -441,7 +459,7 @@ export function StatsBody({ v }: { v: StatsView }) {
       {v.dataAsOf ? (
         <p className="sx-src">
           <span className="ok" />
-          {statsCopy.source(v.dataAsOf)}
+          {statsCopy.source}
         </p>
       ) : null}
     </>

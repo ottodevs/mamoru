@@ -122,7 +122,7 @@ describe('/stats APR card (#518)', () => {
     // Same three cards in the row either way.
     expect(a.html.match(/class="sx-figs n3"/g)?.length).toBe(b.html.match(/class="sx-figs n3"/g)?.length)
   })
-  test('v26e: every card shows its time; withheld, the last published value stays with its date and the amber note', () => {
+  test('v26e and #474 (Ot, 9 Dec): the page shows one time; withheld, the last published value keeps its own date and the amber note', () => {
     const now = Date.parse('2026-12-03T14:40:00.000Z')
     // StatsBody labels a time against the wall clock (Today vs a date): pin the clock to the fixture's now.
     setSystemTime(new Date(now))
@@ -138,8 +138,9 @@ describe('/stats APR card (#518)', () => {
     // The note is the amber InfoTip's (otto/mamoru#548), not text painted on the card.
     expect(html).toContain('class="infotip is-warn"')
     expect(html).toContain('data-testid="stats-apr30d-asof">2 Dec, 12:40 UTC')
-    // A figure published now: its time, no note.
-    expect(html).toMatch(/data-testid="stats-earned24h">[^]*?data-testid="stats-earned24h-asof">\S+, \d{2}:\d{2} UTC/)
+    // A figure published now: no time of its own (the page's "Updated" line has it), no note.
+    expect(html).toContain('data-testid="stats-updated">Updated today, 14:39 UTC')
+    expect(html).not.toContain('stats-earned24h-asof')
     expect(html).not.toMatch(/data-testid="stats-earned24h" data-stale/)
   })
   test('the hero too: Total value and Money working withheld keep their last value, date and the amber note', () => {
@@ -147,10 +148,9 @@ describe('/stats APR card (#518)', () => {
     // StatsBody labels a time against the wall clock (Today vs a date): pin the clock to the fixture's now.
     setSystemTime(new Date(now))
     const fresh = staleFixtureStats(now)
-    // Published now: both figures with their time, no note.
+    // Published now: both figures follow the page's time, no date of their own, no note.
     const a = render(<StatsBody v={fresh} />)
-    expect(a.html).toMatch(/data-testid="stats-deposits-asof">\S+, \d{2}:\d{2} UTC/)
-    expect(a.html).toMatch(/data-testid="stats-working-asof">\S+, \d{2}:\d{2} UTC/)
+    expect(a.html).not.toMatch(/data-testid="stats-(deposits|working)-asof"/)
     expect(a.html).not.toMatch(/data-testid="stats-(deposits|working)" data-stale/)
     // Withheld now: the section stays, at the last values, dated, with the note.
     const { totalDeposits, moneyWorking, ...rest } = fresh.snapshots
