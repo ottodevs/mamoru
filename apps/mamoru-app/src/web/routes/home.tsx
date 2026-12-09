@@ -18,7 +18,7 @@ import { InfoTip } from '../components/info-tip.tsx'
 import { AreaChart, dayLabel } from '../components/charts.tsx'
 import { TopNav } from '../components/nav.tsx'
 import { EngineLine, historyDot, readHistorySeen, TabHead, tabCopy, TabSkeleton, writeHistorySeen, type Tab } from '../components/tabs.tsx'
-import { StatsContent } from './stats.tsx'
+import { StatsContent, statsDrawnBefore } from './stats.tsx'
 import { SecurityBand, SiteFooter } from '../components/site-footer.tsx'
 import type { VsIdleView } from '../api/client.ts'
 import { TopActions, TopRow } from '../components/top-row.tsx'
@@ -1838,6 +1838,8 @@ const RETRY_NOTE_MS = 7 * 86_400_000
  * frame (kit band, signature band, header with ADD CAPITAL · WITHDRAW, footer) around its own content.
  */
 export function HomeView({ accountKey, tab = 'portfolio', initialExample = false }: { accountKey: string; tab?: Tab; /** Opens on the example (tests and screenshots); it still shows only while the account is empty. */ initialExample?: boolean }) {
+  // otto/mamoru#595: decided once, at mount: a frame that takes over Stats already drawn does not fade in again.
+  const [enters] = useState(() => !(tab === 'stats' && statsDrawnBefore()))
   const api = useApi()
   const chain = useChain()
   const maskText = useMaskText()
@@ -2295,7 +2297,7 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   return (
     <>
       {securityBand && !example && !quiet ? <SecurityBand onOpen={openSecurityPanel} /> : null}
-    <main className="page home enter" data-tab={tab}>
+    <main className={enters ? 'page home enter' : 'page home'} data-tab={tab}>
       <title>{tab === 'portfolio' ? 'Mamoru' : `Mamoru · ${tabCopy[tab].title}`}</title>
       <PullToRefresh onRefresh={() => manual.run({ note: false })} />
       <TopNav dots={dots} live={<LiveSync chain={fromChain} updatedAt={funding.dataUpdatedAt} intervalMs={fundingInterval(funding.data, inFlight, FUNDING_IDLE_MS)} fetching={funding.isFetching} down={liveDown} note={manual.note} onRefresh={() => void manual.run()} />} />

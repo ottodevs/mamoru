@@ -467,10 +467,23 @@ export function StatsBody({ v }: { v: StatsView }) {
 }
 
 /** The figures, or their skeleton on a first visit, or the failure with a retry. Public page and the signed-in Stats tab. */
+/**
+ * otto/mamoru#595 (Ot, 9 Dec: a reload drew Stats three times): Stats is drawn by three frames, the public page while the
+ * session is read, then the visitor's page or Home once it is known, and each swap mounts it again. Only the first draw
+ * in this document animates in; later mounts (a frame swap, coming back to the tab) show the figures as they are.
+ */
+let statsDrawn = false
+export const statsDrawnBefore = () => statsDrawn
+
 export function StatsContent() {
   const stats = useStats()
+  const [still] = useState(statsDrawnBefore)
+  const shown = !!stats.data
+  useEffect(() => {
+    if (shown) statsDrawn = true
+  }, [shown])
   return stats.data ? (
-    <div className="sx-body">
+    <div className="sx-body" data-still={still || undefined}>
       <StatsBody v={stats.data} />
     </div>
   ) : stats.isError ? (

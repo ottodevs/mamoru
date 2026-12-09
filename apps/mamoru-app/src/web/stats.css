@@ -149,6 +149,8 @@
 .sx-tip-sub { font-size: .75rem; opacity: .7; }
 .sx-src { margin-top: 1.5rem; font-family: var(--font-mono); font-size: .75rem; color: var(--color-stone); line-height: 1.7; }
 .sx-body { animation: cx-fade .35s ease both; }
+/* otto/mamoru#595: a later mount of Stats (another frame, the tab again) draws nothing in; the live dot keeps pulsing. */
+.sx-body[data-still], .sx-body[data-still] :not(.cx-pulse) { animation: none; }
 .sx-skel .sk { display: block; border-radius: 3px; background: linear-gradient(90deg, color-mix(in srgb, var(--color-wash) 75%, transparent) 0%, color-mix(in srgb, var(--color-wash) 35%, transparent) 50%, color-mix(in srgb, var(--color-wash) 75%, transparent) 100%); background-size: 200% 100%; animation: sx-shimmer 1.3s ease-in-out infinite; }
 .sx-skel .sk-lab { width: 8.5rem; height: .8rem; }
 .sx-skel .sk-big { width: 22rem; max-width: 60vw; height: 6.5rem; margin-top: .875rem; }

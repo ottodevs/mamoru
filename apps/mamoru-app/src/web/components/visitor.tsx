@@ -4,7 +4,7 @@
 // (visitor-example.tsx, Ot 7 and 8 Dec) under the example's banner, its one OPEN ACCOUNT. Stats is the public Stats,
 // the same for everyone. Nothing here reads or writes an account.
 import { lazy, Suspense, useState, type ReactNode } from 'react'
-import { StatsContent } from '../routes/stats.tsx'
+import { StatsContent, statsDrawnBefore } from '../routes/stats.tsx'
 import { TopNav } from './nav.tsx'
 import { SiteFooter } from './site-footer.tsx'
 import { TabHead, TabSkeleton, tabCopy, type Tab } from './tabs.tsx'
@@ -59,6 +59,8 @@ export function VisitorView({ tab, example, onExample, onExit, onOpen, onSignIn,
   hour?: number
 }) {
   const [h] = useState(() => hour ?? new Date().getHours())
+  // otto/mamoru#595: decided once, at mount: a frame that takes over Stats already drawn does not fade in again.
+  const [enters] = useState(() => !(tab === 'stats' && statsDrawnBefore()))
   const show = () => {
     onExample()
     window.scrollTo({ top: 0 })
@@ -83,7 +85,7 @@ export function VisitorView({ tab, example, onExample, onExit, onOpen, onSignIn,
     />
     )
   const page = (body: ReactNode, header: ReactNode = head(tab)) => (
-    <main className="page home enter" data-tab={tab} data-visitor={example ? 'example' : 'empty'} inert={inert || undefined}>
+    <main className={enters ? 'page home enter' : 'page home'} data-tab={tab} data-visitor={example ? 'example' : 'empty'} inert={inert || undefined}>
       <title>{tab === 'portfolio' ? 'Mamoru' : `Mamoru · ${tabCopy[tab].title}`}</title>
       <TopNav onSignIn={onSignIn} inert={inert} />
       {header}
