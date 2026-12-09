@@ -557,7 +557,7 @@ describe('GET /api/stats reads the view the cron stored', () => {
       if (sql.startsWith('SELECT view_json') && ++reads === 1) {
         const stmt = prepare(sql)
         // The read binds the build's shape: the hook sits on the bound statement's first().
-        return { ...stmt, bind: (...args: unknown[]) => { const bound = stmt.bind(...args); return { ...bound, first: async () => {
+        return { ...stmt, bind: (...args: Parameters<typeof stmt.bind>) => { const bound = stmt.bind(...args); return { ...bound, first: async () => {
           const row = await bound.first()
           db.raw.exec(`INSERT INTO stats_views (shape, view_json, built_ms) VALUES ('${STATS_VIEW_SHAPE}', '{"dataAsOf":null,"snapshots":{},"distributions":{},"series":{},"shape":"${STATS_VIEW_SHAPE}"}', ${NOW.getTime() + 1000}) ON CONFLICT (shape) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms`)
           return row
@@ -697,7 +697,7 @@ describe('storing the view: two builds that read the same row (#518, review r1)'
       const stmt = prepare(sql)
       if (!hooked && sql.startsWith('SELECT view_json, built_ms')) {
         hooked = true
-        return { ...stmt, bind: (...args: unknown[]) => { const bound = stmt.bind(...args); return { ...bound, first: async () => {
+        return { ...stmt, bind: (...args: Parameters<typeof stmt.bind>) => { const bound = stmt.bind(...args); return { ...bound, first: async () => {
           const row = await bound.first()
           db.prepare = prepare
           await storeStatsView(db, A, NOW.getTime() - 1000)
