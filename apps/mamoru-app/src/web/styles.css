@@ -50,9 +50,10 @@
   font-display: swap;
 }
 
+/* Latin subset (U+0000-00FF, punctuation, euro, arrows) as woff2: 14 KB instead of the 434 KB TTF (otto/mamoru#595). */
 @font-face {
   font-family: "Noto Serif";
-  src: url("/fonts/NotoSerif-400.ttf") format("truetype");
+  src: url("/fonts/NotoSerif-400.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
   font-display: optional;
