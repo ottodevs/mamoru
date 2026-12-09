@@ -1,7 +1,7 @@
 // Spec 013 §4 with amendment A1: GET /api/stats, public (no session; it never sets c.var.accountKey, so no activity is
 // recorded). One payload (snapshots, distributions, series), built from D1 only and passed through the k >= 3 guard
 // before it is cached or sent.
-// The cron builds the view after each yield-ledger pull and stores it in D1 (stats_view), so a request reads one row
+// The cron builds the view after each yield-ledger pull and stores it in D1 (stats_views, one row per build shape), so a request reads one row
 // instead of building it from every table: the edge cache is per data center and was cold for most visitors.
 // Cached at the edge 300 s; rate-limited per hashed client address (STATS_READ_LIMIT); a D1 failure serves the cached
 // copy with its own dataAsOf, else 503 STATS_UNAVAILABLE.
@@ -49,7 +49,9 @@ export async function buildStatsView(db: Db, now: Date): Promise<StatsView> {
  * snapshot figures it computes), and a Worker serves only a view of its own shape; another one is built again on the
  * request. Never served: the shape is not part of the public view.
  */
-export const STATS_VIEW_SHAPE = Object.keys(ROUNDING).sort().join(',')
+// otto/mamoru#595: `distributions:v2` marks the Other slice's parts with amounts (otto/mamoru#455); the shape is also the
+// key of this build's row in stats_views, so a build never reads or overwrites another build's view.
+export const STATS_VIEW_SHAPE = `${Object.keys(ROUNDING).sort().join(',')};distributions:v2`
 /** A short tag of the shape for the edge cache key: beta and production are one zone, so they share caches.default. */
 const shapeTag = (shape: string): string => {
   let h = 5381
@@ -73,7 +75,7 @@ export async function storeStatsView(db: Db, view: StatsView, builtMs: number): 
     let before: Partial<StatsView> | null = null
     let beforeMs = -1
     try {
-      const row = await db.prepare('SELECT view_json, built_ms FROM stats_view WHERE id = 1').first<{ view_json: string; built_ms: number }>()
+      const row = await db.prepare('SELECT view_json, built_ms FROM stats_views WHERE shape = ?').bind(STATS_VIEW_SHAPE).first<{ view_json: string; built_ms: number }>()
       if (row) {
         beforeMs = row.built_ms
         if (beforeMs >= builtMs) return
@@ -98,10 +100,10 @@ export async function storeStatsView(db: Db, view: StatsView, builtMs: number): 
     const last = lastPublished(same ? before?.last : undefined, same ? before?.snapshots : undefined, view.last, view.snapshots)
     const json = JSON.stringify({ ...view, last, shape: STATS_VIEW_SHAPE })
     await db
-      .prepare('INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms WHERE excluded.built_ms > stats_view.built_ms AND stats_view.built_ms = ?')
-      .bind(json, builtMs, beforeMs)
+      .prepare('INSERT INTO stats_views (shape, view_json, built_ms) VALUES (?, ?, ?) ON CONFLICT (shape) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms WHERE excluded.built_ms > stats_views.built_ms AND stats_views.built_ms = ?')
+      .bind(STATS_VIEW_SHAPE, json, builtMs, beforeMs)
       .run()
-    const now = await db.prepare('SELECT built_ms FROM stats_view WHERE id = 1').first<{ built_ms: number }>()
+    const now = await db.prepare('SELECT built_ms FROM stats_views WHERE shape = ?').bind(STATS_VIEW_SHAPE).first<{ built_ms: number }>()
     if (!now || now.built_ms >= builtMs) return
   }
   console.log('stats: view not stored, the row kept changing')
@@ -109,7 +111,7 @@ export async function storeStatsView(db: Db, view: StatsView, builtMs: number): 
 
 async function storedStatsView(db: Db): Promise<{ view: StatsView; builtMs: number } | null> {
   try {
-    const row = await db.prepare('SELECT view_json, built_ms FROM stats_view WHERE id = 1').first<{ view_json: string; built_ms: number }>()
+    const row = await db.prepare('SELECT view_json, built_ms FROM stats_views WHERE shape = ?').bind(STATS_VIEW_SHAPE).first<{ view_json: string; built_ms: number }>()
     if (!row) return null
     const { shape, ...view } = JSON.parse(row.view_json) as StatsView & { shape?: string }
     if (shape !== STATS_VIEW_SHAPE) {

@@ -502,7 +502,7 @@ describe('GET /api/stats reads the view the cron stored', () => {
     expect(first.headers.get('cache-control')).toBe('no-store')
     expect(statsRebuild()).not.toBeNull()
     await statsRebuild()
-    const row = db.raw.query('SELECT built_ms FROM stats_view WHERE id = 1').get() as { built_ms: number }
+    const row = db.raw.query('SELECT built_ms FROM stats_views WHERE shape = ?').get(STATS_VIEW_SHAPE) as { built_ms: number }
     expect(row.built_ms).toBe(NOW.getTime())
     // The next request reads the view built in the background.
     const v = (await (await h.request('/api/stats')).json()) as StatsView
@@ -532,7 +532,7 @@ describe('GET /api/stats reads the view the cron stored', () => {
     const v = (await (await h.request('/api/stats')).json()) as StatsView
     expect(v.snapshots.totalDeposits?.value).toBe(3750)
     expect(statsRebuild()).toBeNull()
-    const row = db.raw.query('SELECT built_ms FROM stats_view WHERE id = 1').get() as { built_ms: number }
+    const row = db.raw.query('SELECT built_ms FROM stats_views WHERE shape = ?').get(STATS_VIEW_SHAPE) as { built_ms: number }
     expect(row.built_ms).toBe(NOW.getTime())
   })
 
@@ -540,7 +540,7 @@ describe('GET /api/stats reads the view the cron stored', () => {
     const db = platform(5)
     await refreshStatsView(db, NOW)
     await refreshStatsView(db, new Date(NOW.getTime() - 60_000))
-    const row = db.raw.query('SELECT built_ms FROM stats_view WHERE id = 1').get() as { built_ms: number }
+    const row = db.raw.query('SELECT built_ms FROM stats_views WHERE shape = ?').get(STATS_VIEW_SHAPE) as { built_ms: number }
     expect(row.built_ms).toBe(NOW.getTime())
   })
 
@@ -556,11 +556,12 @@ describe('GET /api/stats reads the view the cron stored', () => {
     db.prepare = ((sql: string) => {
       if (sql.startsWith('SELECT view_json') && ++reads === 1) {
         const stmt = prepare(sql)
-        return { ...stmt, bind: stmt.bind.bind(stmt), first: async () => {
-          const row = await stmt.first()
-          db.raw.exec(`INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, '{"dataAsOf":null,"snapshots":{},"distributions":{},"series":{},"shape":"${STATS_VIEW_SHAPE}"}', ${NOW.getTime() + 1000}) ON CONFLICT (id) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms`)
+        // The read binds the build's shape: the hook sits on the bound statement's first().
+        return { ...stmt, bind: (...args: unknown[]) => { const bound = stmt.bind(...args); return { ...bound, first: async () => {
+          const row = await bound.first()
+          db.raw.exec(`INSERT INTO stats_views (shape, view_json, built_ms) VALUES ('${STATS_VIEW_SHAPE}', '{"dataAsOf":null,"snapshots":{},"distributions":{},"series":{},"shape":"${STATS_VIEW_SHAPE}"}', ${NOW.getTime() + 1000}) ON CONFLICT (shape) DO UPDATE SET view_json = excluded.view_json, built_ms = excluded.built_ms`)
           return row
-        } }
+        } } } }
       }
       return prepare(sql)
     }) as typeof db.prepare
@@ -578,12 +579,12 @@ describe('GET /api/stats: a view another build stored (#518)', () => {
     h.env.DB = db
     // What the older build's cron stored a minute ago: no shape, no apr30d, its own total.
     const older = { dataAsOf: READ, snapshots: { totalDeposits: { value: 1, dataAsOf: READ } }, distributions: {}, series: {} }
-    db.raw.exec(`INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, '${JSON.stringify(older)}', ${NOW.getTime() - 60_000})`)
+    db.raw.exec(`INSERT INTO stats_views (shape, view_json, built_ms) VALUES ('${STATS_VIEW_SHAPE}', '${JSON.stringify(older)}', ${NOW.getTime() - 60_000})`)
     const v = (await (await h.request('/api/stats')).json()) as StatsView & { shape?: string }
     expect(v.snapshots.totalDeposits?.value).toBe(3150)
     // The shape is how the row says which build wrote it; it never reaches the public view.
     expect(v.shape).toBeUndefined()
-    const row = db.raw.query('SELECT view_json FROM stats_view WHERE id = 1').get() as { view_json: string }
+    const row = db.raw.query('SELECT view_json FROM stats_views WHERE shape = ?').get(STATS_VIEW_SHAPE) as { view_json: string }
     expect(JSON.parse(row.view_json).shape).toBe(STATS_VIEW_SHAPE)
   })
   test('a view of this build\'s shape is served as stored', async () => {
@@ -629,25 +630,25 @@ describe('GET /api/stats: the last published value of a withheld figure (#518, v
     const db = platform(5)
     // A row this build's shape stored yesterday, when the 30-day APR was published.
     const earlier = { dataAsOf: OLD, snapshots: { apr30d: { value: 24.6, dataAsOf: OLD } }, distributions: {}, series: {}, shape: STATS_VIEW_SHAPE }
-    db.raw.exec(`INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, '${JSON.stringify(earlier)}', ${NOW.getTime() - 86_400_000})`)
+    db.raw.exec(`INSERT INTO stats_views (shape, view_json, built_ms) VALUES ('${STATS_VIEW_SHAPE}', '${JSON.stringify(earlier)}', ${NOW.getTime() - 86_400_000})`)
     await refreshStatsView(db, NOW)
-    const row = JSON.parse((db.raw.query('SELECT view_json FROM stats_view WHERE id = 1').get() as { view_json: string }).view_json) as StatsView
+    const row = JSON.parse((db.raw.query('SELECT view_json FROM stats_views WHERE shape = ?').get(STATS_VIEW_SHAPE) as { view_json: string }).view_json) as StatsView
     expect(row.snapshots.apr30d).toBeUndefined()
     expect(row.last?.apr30d).toEqual({ value: 24.6, dataAsOf: OLD })
     // What is published now is its own last value too.
     expect(row.last?.totalDeposits).toEqual(row.snapshots.totalDeposits)
     // The next build carries it again.
     await refreshStatsView(db, new Date(NOW.getTime() + 600_000))
-    const next = JSON.parse((db.raw.query('SELECT view_json FROM stats_view WHERE id = 1').get() as { view_json: string }).view_json) as StatsView
+    const next = JSON.parse((db.raw.query('SELECT view_json FROM stats_views WHERE shape = ?').get(STATS_VIEW_SHAPE) as { view_json: string }).view_json) as StatsView
     expect(next.last?.apr30d).toEqual({ value: 24.6, dataAsOf: OLD })
   })
   test('review r6: a row of another shape (an older build) gives nothing to `last`, neither its figures nor its own `last`', async () => {
     const db = platform(5)
     // An older build published an APR this build withholds on purpose; another shape's `last` is not trusted either.
     const older = { dataAsOf: OLD, snapshots: { apr30d: { value: 24.6, dataAsOf: OLD } }, last: { apr7d: { value: 30, dataAsOf: OLD } }, distributions: {}, series: {} }
-    db.raw.exec(`INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, '${JSON.stringify(older)}', ${NOW.getTime() - 86_400_000})`)
+    db.raw.exec(`INSERT INTO stats_views (shape, view_json, built_ms) VALUES ('${STATS_VIEW_SHAPE}', '${JSON.stringify(older)}', ${NOW.getTime() - 86_400_000})`)
     await refreshStatsView(db, NOW)
-    const row = JSON.parse((db.raw.query('SELECT view_json FROM stats_view WHERE id = 1').get() as { view_json: string }).view_json) as StatsView
+    const row = JSON.parse((db.raw.query('SELECT view_json FROM stats_views WHERE shape = ?').get(STATS_VIEW_SHAPE) as { view_json: string }).view_json) as StatsView
     expect(row.last?.apr30d).toBeUndefined()
     expect(row.last?.apr7d).toBeUndefined()
     expect(row.last?.totalDeposits).toEqual(row.snapshots.totalDeposits)
@@ -686,7 +687,7 @@ describe('storing the view: two builds that read the same row (#518, review r1)'
   test('a value one build published is not dropped by an older-read build that writes after it', async () => {
     const db = platform(5)
     const OLDER = NOW.getTime() - 86_400_000
-    db.raw.exec(`INSERT INTO stats_view (id, view_json, built_ms) VALUES (1, '{"dataAsOf":null,"snapshots":{},"distributions":{},"series":{}}', ${OLDER})`)
+    db.raw.exec(`INSERT INTO stats_views (shape, view_json, built_ms) VALUES ('${STATS_VIEW_SHAPE}', '{"dataAsOf":null,"snapshots":{},"distributions":{},"series":{}}', ${OLDER})`)
     const A: StatsView = { dataAsOf: READ, snapshots: { apr30d: { value: 30.1, dataAsOf: READ } }, distributions: {}, series: {} }
     const B: StatsView = { dataAsOf: READ, snapshots: {}, distributions: {}, series: {} }
     // B reads the old row, then A lands before B writes.
@@ -696,17 +697,17 @@ describe('storing the view: two builds that read the same row (#518, review r1)'
       const stmt = prepare(sql)
       if (!hooked && sql.startsWith('SELECT view_json, built_ms')) {
         hooked = true
-        return { ...stmt, bind: stmt.bind.bind(stmt), first: async () => {
-          const row = await stmt.first()
+        return { ...stmt, bind: (...args: unknown[]) => { const bound = stmt.bind(...args); return { ...bound, first: async () => {
+          const row = await bound.first()
           db.prepare = prepare
           await storeStatsView(db, A, NOW.getTime() - 1000)
           return row
-        } }
+        } } } }
       }
       return stmt
     }) as typeof db.prepare
     await storeStatsView(db, B, NOW.getTime())
-    const row = db.raw.query('SELECT view_json, built_ms FROM stats_view WHERE id = 1').get() as { view_json: string; built_ms: number }
+    const row = db.raw.query('SELECT view_json, built_ms FROM stats_views WHERE shape = ?').get(STATS_VIEW_SHAPE) as { view_json: string; built_ms: number }
     expect(row.built_ms).toBe(NOW.getTime())
     expect((JSON.parse(row.view_json) as StatsView).last?.apr30d).toEqual({ value: 30.1, dataAsOf: READ })
   })
@@ -721,7 +722,7 @@ describe('storing the view: two builds that read the same row (#518, review r1)'
     }) as typeof db.prepare
     await storeStatsView(db, { ...A, snapshots: {} }, NOW.getTime())
     db.prepare = prepare
-    const row = db.raw.query('SELECT view_json, built_ms FROM stats_view WHERE id = 1').get() as { view_json: string; built_ms: number }
+    const row = db.raw.query('SELECT view_json, built_ms FROM stats_views WHERE shape = ?').get(STATS_VIEW_SHAPE) as { view_json: string; built_ms: number }
     expect(row.built_ms).toBe(NOW.getTime() - 1000)
     expect((JSON.parse(row.view_json) as StatsView).snapshots.apr30d?.value).toBe(30.1)
   })
