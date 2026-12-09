@@ -49,9 +49,9 @@ export async function buildStatsView(db: Db, now: Date): Promise<StatsView> {
  * snapshot figures it computes), and a Worker serves only a view of its own shape; another one is built again on the
  * request. Never served: the shape is not part of the public view.
  */
-// otto/mamoru#595: `distributions:v2` marks the Other slice's parts with amounts (otto/mamoru#455); the shape is also the
+// otto/mamoru#595: `distributions:v3` marks the Other slice's parts with amounts (otto/mamoru#455); the shape is also the
 // key of this build's row in stats_views, so a build never reads or overwrites another build's view.
-export const STATS_VIEW_SHAPE = `${Object.keys(ROUNDING).sort().join(',')};distributions:v2`
+export const STATS_VIEW_SHAPE = `${Object.keys(ROUNDING).sort().join(',')};distributions:v3`
 /** A short tag of the shape for the edge cache key: beta and production are one zone, so they share caches.default. */
 const shapeTag = (shape: string): string => {
   let h = 5381

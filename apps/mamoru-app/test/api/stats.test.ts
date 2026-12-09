@@ -328,7 +328,8 @@ describe('review fixes', () => {
       latest(db, 143, `mon-${i}`, { idle: i === 1 ? 500 * USDC : i <= 3 ? 10_000 : 0, lp: 0, vault: 0 })
     }
     const v = guardStats(await statsInput(db, NOW))
-    expect(v.distributions.byChain).toBeUndefined() // Monad backed by one real owner: merged with Base, then a one-slice split
+    // otto/mamoru#455: the split is not under the owner guard; Monad's one funded owner shows as Monad.
+    expect(v.distributions.byChain?.map((x) => x.key)).toEqual(['Base', 'Monad'])
     expect(v.snapshots.totalDeposits?.value).toBe(3500)
   })
 

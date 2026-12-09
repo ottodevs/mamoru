@@ -2,9 +2,8 @@
 // queries build a GuardInput (every figure with the set of owners behind it and whether it is complete); the route
 // sends only what `guardStats` returns. A figure is published only if it is complete, finite, fresh (data at most 1 h
 // old) and backed by at least 3 distinct owners (allow-if: anything else withholds). Withheld means absent: A1 has no
-// "not counted" state. Distributions merge slices below k into "Other"; while "Other" is itself below k, the smallest
-// shown slice joins it (so a hidden slice can never be read as the total minus the rest); if no slice is left to join,
-// the whole split is withheld.
+// "not counted" state. Distributions (by asset, chain, place) are not under the owner guard since otto/mamoru#455
+// (Ot, 9 Dec): see guardSplit.
 // The APR, Total value and Earned per day series skip incomplete days as gaps but still end at a day the owner guard
 // withholds (otto/mamoru#474, #518); APR averages count the days of their window that have data points (#518). Accepted on purpose (owners' decisions): the
 // largest account's value (S9) and the accounts count (S7) are exact, and two readings can be subtracted (plan §3.7).
@@ -81,31 +80,42 @@ export function guardFigure(f: GuardFigure | undefined, r: Rounding, now: Date):
   return { value: round(f.value, r), dataAsOf: f.dataAsOf! }
 }
 
-export function guardSplit(s: GuardSplit | undefined, now: Date): StatsSlice[] | undefined {
+/** otto/mamoru#455 (Ot, 9 Dec): up to this many slices every one is named; past it the rest go into Other. */
+export const MAX_NAMED_SLICES = 3
+/** Slices named even past MAX_NAMED_SLICES (Ot, 9 Dec: USDC and WETH are never grouped). */
+export const PINNED_SLICES: Partial<Record<keyof StatsView['distributions'], readonly string[]>> = { byToken: ['USDC', 'WETH'] }
+
+/**
+ * A distribution as published: complete and fresh, or nothing. otto/mamoru#455 (Ot, 9 Dec): the split is aggregate
+ * figures anyone can read on chain, so the owner guard no longer groups a slice (the whole split still needs 3 owners); every slice is named while
+ * there are at most MAX_NAMED_SLICES, a split of one slice (all on one chain) is shown as 100%, and past that the
+ * pinned slices (or the two largest, with none pinned) stay named and the rest go into Other with its parts.
+ */
+export function guardSplit(s: GuardSplit | undefined, now: Date, pinned: readonly string[] = []): StatsSlice[] | undefined {
   if (!s || !s.complete || !fresh(s.dataAsOf, now)) return undefined
-  const slices = s.slices.filter((x) => finite(x.usd) && x.usd > 0)
-  if (!slices.length || s.slices.some((x) => !finite(x.usd) || x.usd < 0)) return undefined
-  const shown = slices.filter((x) => enoughOwners(x.owners.size)).sort((a, b) => b.usd - a.usd)
-  const hidden = slices.filter((x) => !enoughOwners(x.owners.size))
-  const ownersOf = (xs: readonly GuardSlice[]) => new Set(xs.flatMap((x) => [...x.owners])).size
-  while (hidden.length && !enoughOwners(ownersOf(hidden)) && shown.length) hidden.push(shown.pop()!)
-  if (hidden.length && !enoughOwners(ownersOf(hidden))) return undefined
-  const out: { key: string; usd: number; parts?: readonly GuardSlice[] }[] = shown.map((x) => ({ key: x.key, usd: x.usd }))
-  if (hidden.length) out.push({ key: 'Other', usd: hidden.reduce((a, x) => a + x.usd, 0), parts: hidden })
-  // Everything merged: a split of one slice says nothing; it is withheld.
-  if (!shown.length) return undefined
-  const total = out.reduce((a, x) => a + x.usd, 0)
+  if (s.slices.some((x) => !finite(x.usd) || x.usd < 0)) return undefined
+  // S17 stays: the slices add up to the platform's total, so they go out only with 3 owners behind the whole split.
+  if (!enoughOwners(new Set(s.slices.flatMap((x) => [...x.owners])).size)) return undefined
+  const byUsd = (a: GuardSlice, b: GuardSlice) => b.usd - a.usd || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+  // A slice that rounds to $0 says nothing (dust): left out, also from Other's parts.
+  const slices = s.slices.filter((x) => round(x.usd, 'dollars') > 0).sort(byUsd)
+  if (!slices.length) return undefined
+  let named = slices
+  let rest: GuardSlice[] = []
+  if (slices.length > MAX_NAMED_SLICES) {
+    const pin = slices.filter((x) => pinned.includes(x.key))
+    const keep = new Set([...pin, ...slices.filter((x) => !pinned.includes(x.key)).slice(0, Math.max(0, 2 - pin.length))])
+    named = slices.filter((x) => keep.has(x))
+    rest = slices.filter((x) => !keep.has(x))
+  }
+  const total = slices.reduce((a, x) => a + x.usd, 0)
   const share = (usd: number) => round((usd / total) * 100, 'pct')
-  // otto/mamoru#455 (Ot, 9 Dec): Other lists what it holds with each part's amount and share of the whole, largest first
-  // (ties by name, so the order is stable). A part that rounds to $0 is left out (beta, 9 Dec: "USDT $0 0%").
-  const partsOf = (xs: readonly GuardSlice[]) =>
-    [...xs]
-      .sort((a, b) => b.usd - a.usd || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-      .map((x) => ({ key: x.key, usd: round(x.usd, 'dollars'), pct: share(x.usd) }))
-      .filter((p) => p.usd > 0)
+  const out: StatsSlice[] = named.map((x) => ({ key: x.key, usd: round(x.usd, 'dollars'), pct: share(x.usd) }))
+  if (rest.length) {
+    const usd = rest.reduce((a, x) => a + x.usd, 0)
+    out.push({ key: 'Other', usd: round(usd, 'dollars'), pct: share(usd), parts: rest.map((x) => ({ key: x.key, usd: round(x.usd, 'dollars'), pct: share(x.usd) })) })
+  }
   return out
-    .sort((a, b) => (a.key === 'Other' ? 1 : b.key === 'Other' ? -1 : b.usd - a.usd))
-    .map((x) => ({ key: x.key, usd: round(x.usd, 'dollars'), pct: share(x.usd), ...(x.parts && partsOf(x.parts).length ? { parts: partsOf(x.parts) } : {}) }))
 }
 
 /** The longest run of valid points that ends at the last point; nothing if the last point is not valid. */
@@ -228,7 +238,7 @@ export function guardStats(input: GuardInput): StatsView {
   }
   const distributions: StatsView['distributions'] = {}
   for (const key of ['byToken', 'byChain', 'byPlace'] as const) {
-    const d = guardSplit(input.distributions[key], now)
+    const d = guardSplit(input.distributions[key], now, PINNED_SLICES[key])
     if (d) distributions[key] = d
   }
   const all = guardApr(input.apr.all)
