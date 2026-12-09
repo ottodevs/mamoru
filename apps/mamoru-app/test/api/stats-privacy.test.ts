@@ -46,7 +46,7 @@ describe('distributions (complementary rule)', () => {
     // Monad hidden alone would be Base's complement: Base joins it, and a split of one slice is withheld.
     expect(guardSplit({ complete: true, dataAsOf: AS_OF, slices: [slice('Base', 3972.86, 14), slice('Monad', 390.48, 2)] }, NOW)).toBeUndefined()
     expect(guardSplit({ complete: true, dataAsOf: AS_OF, slices: [slice('Idle', 1468, 15), slice('Vaults', 1626, 7, 20), slice('Volatile', 1268, 12, 30), slice('Stable pairs', 0.4, 1, 50)] }, NOW)).toEqual([
-      { key: 'Vaults', usd: 1626, pct: 37.3 }, { key: 'Idle', usd: 1468, pct: 33.7 }, { key: 'Other', usd: 1268, pct: 29.1, parts: [{ key: 'Volatile', usd: 1268, pct: 29.1 }, { key: 'Stable pairs', usd: 0, pct: 0 }] },
+      { key: 'Vaults', usd: 1626, pct: 37.3 }, { key: 'Idle', usd: 1468, pct: 33.7 }, { key: 'Other', usd: 1268, pct: 29.1, parts: [{ key: 'Volatile', usd: 1268, pct: 29.1 }] },
     ])
     expect(guardSplit({ complete: true, dataAsOf: AS_OF, slices: [slice('B', 1, 1, 9), slice('C', 1, 1, 9)] }, NOW)).toBeUndefined()
     expect(guardSplit({ complete: false, dataAsOf: AS_OF, slices: [slice('A', 10, 5)] }, NOW)).toBeUndefined()

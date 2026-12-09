@@ -97,12 +97,15 @@ export function guardSplit(s: GuardSplit | undefined, now: Date): StatsSlice[] |
   const total = out.reduce((a, x) => a + x.usd, 0)
   const share = (usd: number) => round((usd / total) * 100, 'pct')
   // otto/mamoru#455 (Ot, 9 Dec): Other lists what it holds with each part's amount and share of the whole, largest first
-  // (ties by name, so the order is stable).
+  // (ties by name, so the order is stable). A part that rounds to $0 is left out (beta, 9 Dec: "USDT $0 0%").
   const partsOf = (xs: readonly GuardSlice[]) =>
-    [...xs].sort((a, b) => b.usd - a.usd || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)).map((x) => ({ key: x.key, usd: round(x.usd, 'dollars'), pct: share(x.usd) }))
+    [...xs]
+      .sort((a, b) => b.usd - a.usd || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      .map((x) => ({ key: x.key, usd: round(x.usd, 'dollars'), pct: share(x.usd) }))
+      .filter((p) => p.usd > 0)
   return out
     .sort((a, b) => (a.key === 'Other' ? 1 : b.key === 'Other' ? -1 : b.usd - a.usd))
-    .map((x) => ({ key: x.key, usd: round(x.usd, 'dollars'), pct: share(x.usd), ...(x.parts ? { parts: partsOf(x.parts) } : {}) }))
+    .map((x) => ({ key: x.key, usd: round(x.usd, 'dollars'), pct: share(x.usd), ...(x.parts && partsOf(x.parts).length ? { parts: partsOf(x.parts) } : {}) }))
 }
 
 /** The longest run of valid points that ends at the last point; nothing if the last point is not valid. */
