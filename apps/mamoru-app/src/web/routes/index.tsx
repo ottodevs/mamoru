@@ -1,15 +1,26 @@
 import { useNavigate, useSearch } from '@tanstack/react-router'
-import { useEffect, useRef, useState } from 'react'
+import { Suspense, useEffect, useRef, useState } from 'react'
 import { useConfig, useSession, visitorExampleOn } from '../api/queries.ts'
 import { navCopy, TopNav } from '../components/nav.tsx'
-import { TAB_PATH, useTab, type Tab } from '../components/tabs.tsx'
+import { TAB_PATH, tabOf, useTab, type Tab } from '../components/tabs.tsx'
 import { VisitorView, visitorCopy } from '../components/visitor.tsx'
 import { ChainProvider } from '../lib/chain.tsx'
-import { knownCredentials } from '../lib/signin.ts'
-import { HomeView } from './home.tsx'
-import { Onboarding } from './onboarding.tsx'
-import { SignIn } from './signin.tsx'
+import { lazyPreload, whenIdle } from '../lib/lazy.tsx'
+import { knownCredentials } from '../lib/passkey-sign.ts'
 import { StatsPage } from './stats.tsx'
+
+// otto/mamoru#595: Home and the two cards are chunks of their own, so the public /stats paints without the account's code
+// (passkeys, signing, wallets). On any other tab the one this browser most likely needs is asked for as this module loads,
+// beside the session read, so it waits for no extra round trip: a browser that used a passkey here before gets Home and
+// the sign-in card at once. A new visitor's create card loads once the page is idle: evaluated at once, it held the first
+// taps (the Stats tab) for half a second on a slow phone. Anything else loads when it is first shown.
+const HomeView = lazyPreload(() => import('./home.tsx').then((m) => m.HomeView))
+const Onboarding = lazyPreload(() => import('./onboarding.tsx').then((m) => m.Onboarding))
+const SignIn = lazyPreload(() => import('./signin.tsx').then((m) => m.SignIn))
+if (typeof location !== 'undefined' && tabOf(location.pathname) !== 'stats') {
+  if (knownCredentials().length > 0) for (const c of [HomeView, SignIn]) void c.preload().catch(() => undefined)
+  else whenIdle(() => void Onboarding.preload().catch(() => undefined))
+}
 
 /**
  * The tabs' layout (otto/mamoru#510): one instance across Portfolio, Positions, History and Stats. With a session that has
@@ -93,7 +104,10 @@ export function AppShell() {
     had.current = true
     return (
       <ChainProvider chainId={sleeve?.chainId}>
-        <HomeView key={accountKey} accountKey={accountKey} tab={tab} />
+        {/* While Home's chunk loads: on Stats the public page goes on showing (as while the session was read), elsewhere nothing. */}
+        <Suspense fallback={tab === 'stats' ? <StatsPage /> : null}>
+          <HomeView key={accountKey} accountKey={accountKey} tab={tab} />
+        </Suspense>
       </ChainProvider>
     )
   }
@@ -151,11 +165,13 @@ export function AppShell() {
   return (
     <>
       {page}
-      {card === 'signin' ? (
-        <SignIn key="signin" onDone={signedIn} onCreate={() => openCard('create')} onClose={closable.current ? close : undefined} />
-      ) : card === 'create' ? (
-        <Onboarding key="create" onSignIn={() => openCard('signin')} onClose={closable.current ? close : undefined} />
-      ) : null}
+      <Suspense fallback={null}>
+        {card === 'signin' ? (
+          <SignIn key="signin" onDone={signedIn} onCreate={() => openCard('create')} onClose={closable.current ? close : undefined} />
+        ) : card === 'create' ? (
+          <Onboarding key="create" onSignIn={() => openCard('signin')} onClose={closable.current ? close : undefined} />
+        ) : null}
+      </Suspense>
     </>
   )
 }

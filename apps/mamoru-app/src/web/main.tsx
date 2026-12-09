@@ -2,7 +2,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { RouterProvider } from '@tanstack/react-router'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ApiContext, httpClient, type ApiClient } from './api/client.ts'
+import { ApiContext, earlyStatsView, httpClient, type ApiClient } from './api/client.ts'
+import { queryKeys } from './api/queries.ts'
 import { applyPreferences } from './lib/preferences.ts'
 import { buildRouter } from './router.tsx'
 import './styles.css'
@@ -16,6 +17,9 @@ applyPreferences()
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } })
 const router = buildRouter()
+// otto/mamoru#595: on /stats the figures index.html asked for may be here already: the first paint shows them.
+const early = fixtures ? undefined : earlyStatsView()
+if (early) queryClient.setQueryData(queryKeys.stats, early)
 
 const root = document.getElementById('root')
 if (!root) throw new Error('#root is missing from index.html')

@@ -17,6 +17,17 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
     <link rel="preload" href="/fonts/NotoSerif-400.ttf" as="font" type="font/ttf" crossorigin />
     <title>Mamoru</title>
+    <!-- otto/mamoru#595: on /stats the figures are asked for now, beside the app's code, not after it. When they are here
+         before the app starts, its first paint already shows them; otherwise its first Stats read takes this answer
+         (api/client.ts earlyStats). Public and the same for everyone (no session). -->
+    <script>
+      if (/^\/stats\/?$/.test(location.pathname)) {
+        var early = (window.__mamoruStats = { at: Date.now() })
+        early.res = fetch('/api/stats', { credentials: 'same-origin', headers: { accept: 'application/json' }, priority: 'high' })
+          .then(function (r) { return r.ok ? r.json() : null })
+          .then(function (v) { return (early.view = v) }, function () { return null })
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

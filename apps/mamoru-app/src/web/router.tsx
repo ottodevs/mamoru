@@ -1,11 +1,11 @@
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect, type RouterHistory } from '@tanstack/react-router'
 import { releaseScrollLocks } from './lib/scroll-lock.ts'
-import { AddMoneyPage } from './routes/add-money.tsx'
-import { HelpPage, HowItWorksPage, SendFeedbackPage } from './routes/footer-pages.tsx'
 import { AppShell } from './routes/index.tsx'
 import { NotFound, RootLayout } from './routes/root.tsx'
-import { OpsViewPage } from './routes/ops-view.tsx'
-import { SupportSignInPage } from './routes/support-signin.tsx'
+
+// otto/mamoru#595: every page but the tabs' shell is its own chunk, so the public /stats loads none of the account's code
+// (passkeys, signing, wallets). The shell itself loads Home and the sign-in cards lazily (routes/index.tsx).
+const footer = () => import('./routes/footer-pages.tsx')
 
 // Client-only routes. The four tabs (otto/mamoru#510) share one layout, so switching tabs keeps the account's reads, an
 // open dialog and a prepared signature: "/" is onboarding or the Portfolio, "/positions", "/history", and "/stats" (public
@@ -27,15 +27,15 @@ export function buildRouter(history?: RouterHistory) {
       tab('/stats'),
     ]),
     createRoute({ getParentRoute: () => rootRoute, path: '/portfolio', beforeLoad: home }),
-    createRoute({ getParentRoute: () => rootRoute, path: '/add', component: AddMoneyPage }),
+    createRoute({ getParentRoute: () => rootRoute, path: '/add', component: lazyRouteComponent(() => import('./routes/add-money.tsx'), 'AddMoneyPage') }),
     // otto/mamoru#473: the footer's links, a page each.
-    createRoute({ getParentRoute: () => rootRoute, path: '/how-it-works', component: HowItWorksPage }),
-    createRoute({ getParentRoute: () => rootRoute, path: '/help', component: HelpPage }),
-    createRoute({ getParentRoute: () => rootRoute, path: '/feedback', component: SendFeedbackPage }),
+    createRoute({ getParentRoute: () => rootRoute, path: '/how-it-works', component: lazyRouteComponent(footer, 'HowItWorksPage') }),
+    createRoute({ getParentRoute: () => rootRoute, path: '/help', component: lazyRouteComponent(footer, 'HelpPage') }),
+    createRoute({ getParentRoute: () => rootRoute, path: '/feedback', component: lazyRouteComponent(footer, 'SendFeedbackPage') }),
     // otto/mamoru#488: one-time support link, /support-signin#<token>.
-    createRoute({ getParentRoute: () => rootRoute, path: '/support-signin', component: SupportSignInPage }),
+    createRoute({ getParentRoute: () => rootRoute, path: '/support-signin', component: lazyRouteComponent(() => import('./routes/support-signin.tsx'), 'SupportSignInPage') }),
     // otto/mamoru#485: read-only /ops view link, /ops-view#<token>.
-    createRoute({ getParentRoute: () => rootRoute, path: '/ops-view', component: OpsViewPage }),
+    createRoute({ getParentRoute: () => rootRoute, path: '/ops-view', component: lazyRouteComponent(() => import('./routes/ops-view.tsx'), 'OpsViewPage') }),
     // otto/mamoru#544: the component catalogue, beta only by owner decision (7 Dec 2026): the route and its chunk exist only in
     // the beta build (VITE_BETA=1, statically false in the production build, so the chunk is never emitted). Inside beta it
     // is still behind the /ops flag kitchen_sink (the route itself checks the session), and the API refuses the field off beta.

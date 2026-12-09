@@ -1,19 +1,10 @@
-import registry from '@mamoru/registry/base.json'
-import monad from '@mamoru/registry/monad.json'
-
-type RegistryToken = { name: string; kind: string; decimals?: number }
-
-// Decimals come from the registry (dashboard.md §2 rule 11). ETH is native, 18. Monad's tokens (otto/mamoru#67) come
-// first so that a name both registries carry (USDC) keeps Base's entry, which the Map sets last.
-const DECIMALS: ReadonlyMap<string, number> = new Map([
-  ...(monad.entries as RegistryToken[])
-    .filter((e) => e.kind === 'token' && typeof e.decimals === 'number')
-    .map((e) => [e.name, e.decimals as number] as const),
-  ...(registry.entries as RegistryToken[])
-    .filter((e) => e.kind === 'token' && typeof e.decimals === 'number')
-    .map((e) => [e.name, e.decimals as number] as const),
-  ['ETH', 18],
-])
+// Decimals come from the registry (dashboard.md §2 rule 11). ETH is native, 18. Monad's tokens (otto/mamoru#67) are in it
+// too; a name both registries carry (USDC) has the same decimals on both.
+// otto/mamoru#595: written out here instead of loading both registries (30 kB) into every page, the public Stats too.
+// test/web/registry-constants.test.ts holds this table equal to the registries' token entries, so a registry change fails the
+// tests until this follows.
+export const TOKEN_DECIMALS: Readonly<Record<string, number>> = { USDC: 6, WMON: 18, EURW: 6, cbBTC: 8, WETH: 18, EURC: 6, USDT: 6, JPYT: 6, ETH: 18 }
+const DECIMALS: ReadonlyMap<string, number> = new Map(Object.entries(TOKEN_DECIMALS))
 
 export function decimalsOf(unit: string | undefined): number | undefined {
   return unit === undefined ? undefined : DECIMALS.get(unit)

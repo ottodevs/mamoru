@@ -149,3 +149,10 @@ export function Waiting({ children }: { children: ReactNode }) {
     </p>
   )
 }
+
+/** LOG OUT's mark, in the top bar and in Settings. */
+export const LogOutIcon = () => (
+  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+    <path d="M6 2.5H3v11h3M10.5 5 13.5 8l-3 3M13.5 8H6" />
+  </svg>
+)

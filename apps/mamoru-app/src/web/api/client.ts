@@ -209,6 +209,40 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T
 }
 
+/** otto/mamoru#595: an early answer older than this (the page sat in a background tab) is not used; the read goes out again. */
+export const EARLY_STATS_MAX_MS = 30_000
+
+type EarlyStats = { at: number; res: Promise<StatsView | null>; view?: StatsView | null }
+
+function takeEarly(now: number): EarlyStats | undefined {
+  const w = globalThis as { __mamoruStats?: EarlyStats }
+  const early = w.__mamoruStats
+  if (!early) return undefined
+  delete w.__mamoruStats
+  return now - early.at < EARLY_STATS_MAX_MS ? early : undefined
+}
+
+/**
+ * otto/mamoru#595: index.html asks for /api/stats as the page starts on /stats, beside the app's code. When its answer is
+ * already here as the app starts, main.tsx puts it in the query cache, so the first paint shows the figures. Once.
+ */
+export function earlyStatsView(now = Date.now()): StatsView | undefined {
+  const early = (globalThis as { __mamoruStats?: EarlyStats }).__mamoruStats
+  if (!early?.view) return undefined
+  return takeEarly(now)?.view ?? undefined
+}
+
+/**
+ * otto/mamoru#595: otherwise the first Stats read takes that answer when it comes, once; any later read (the poll, a
+ * retry) goes out as usual. Undefined when there is none or it is too old. A failed early answer (an error, a refusal)
+ * is never served: the read goes out again and fails or succeeds on its own.
+ */
+export function earlyStats(now = Date.now()): Promise<StatsView> | undefined {
+  const early = takeEarly(now)
+  if (!early) return undefined
+  return early.res.then((v) => v ?? request<StatsView>('/api/stats')).catch(() => request<StatsView>('/api/stats'))
+}
+
 const acct = (k: string, rest: string) => `/api/accounts/${encodeURIComponent(k)}/${rest}`
 const post = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: 'POST', body: JSON.stringify(body ?? {}) })
@@ -267,7 +301,7 @@ export const httpClient: ApiClient = {
   funding: (k, opts) => request<FundingView>(acct(k, 'funding') + (opts?.fresh ? '?fresh=1' : '')),
   otherChains: (k) => request<OtherChainsView>(acct(k, 'other-chains')),
   yieldLedger: (k) => request<YieldLedgerView>(acct(k, 'yield')),
-  stats: () => request<StatsView>('/api/stats'),
+  stats: () => earlyStats() ?? request<StatsView>('/api/stats'),
   valueSeries: (k) => request<ValueSeriesView>(acct(k, 'value-series')),
   vsIdle: (k, benchmarks) => request<VsIdleView>(acct(k, benchmarks ? 'vs-idle?benchmarks=1' : 'vs-idle')),
   report: async (k, q) => {

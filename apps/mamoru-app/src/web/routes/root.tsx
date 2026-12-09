@@ -1,13 +1,16 @@
 import { Link, Outlet } from '@tanstack/react-router'
-import { useEffect, useRef, useState } from 'react'
+import { Suspense, useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys, useSession } from '../api/queries.ts'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { lazyPreload } from '../lib/lazy.tsx'
 import { lockGate, onForeignLockChange, useLock, type ForeignLockChange } from '../lib/lock.ts'
 import { guardView, opsViewCopy } from '../lib/ops-view.ts'
-import { LockScreen } from '../components/settings-menu.tsx'
 import { Toast } from '../components/toast.tsx'
 import { Brand } from '../components/ui.tsx'
+
+// otto/mamoru#595: the locked screen (passkey sign-in) is its own chunk; most visits never show it.
+const LockScreen = lazyPreload(() => import('../components/settings-menu.tsx').then((m) => m.LockScreen))
 
 export function RootLayout() {
   return (
@@ -51,7 +54,12 @@ function LockGate() {
   // A session read in error keeps the gate closed even with an earlier answer cached.
   const gate = lockGate(lock, session.isPending ? undefined : session.isError ? 'error' : (session.data ?? null))
   if (resync || gate === 'pending') return null
-  if (gate === 'locked' && lock) return <LockScreen lock={lock} />
+  if (gate === 'locked' && lock)
+    return (
+      <Suspense fallback={null}>
+        <LockScreen lock={lock} />
+      </Suspense>
+    )
   return <Outlet />
 }
 

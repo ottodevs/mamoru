@@ -2,6 +2,7 @@ import type { AppConfig, FundingView, OpView, StatsView } from '@mamoru/domain'
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from './client.ts'
+import { whenIdle } from '../lib/lazy.tsx'
 
 export const queryKeys = {
   config: ['config'] as const,
@@ -184,6 +185,8 @@ export function useYieldLedger(accountKey: string | undefined) {
 }
 
 const STATS_STORE = 'mamoru.stats.v1'
+/** otto/mamoru#595: how long a Stats read counts as fresh: Stats mounting again (or Home's prefetch) does not read it again. */
+export const STATS_FRESH_MS = 60_000
 /** The last Stats this browser read is shown at once on the next visit, then replaced by the fresh read. Never past an
  * hour: A1 hides a figure read longer ago than that (privacy.ts STALE_MS), so an older copy is not shown either. */
 const STATS_KEEP_MS = 3_600_000
@@ -201,7 +204,9 @@ function lastStats(): StatsView | undefined {
 export function useStats(enabled = true) {
   const api = useApi()
   // otto/mamoru#521: `enabled` false until the example account is asked for, so Home does not read Stats for nothing.
-  const q = useQuery({ queryKey: queryKeys.stats, queryFn: () => api.stats(), enabled, retry: 1, refetchInterval: 5 * 60_000, placeholderData: lastStats })
+  // otto/mamoru#595: a read under STATS_FRESH_MS old is not asked again when Stats mounts again (another layout, a tab
+  // switch, the read index.html started): the API caches the view for minutes anyway.
+  const q = useQuery({ queryKey: queryKeys.stats, queryFn: () => api.stats(), enabled, retry: 1, staleTime: STATS_FRESH_MS, refetchInterval: 5 * 60_000, placeholderData: lastStats })
   useEffect(() => {
     if (!q.data || q.isPlaceholderData) return
     try {
@@ -211,6 +216,22 @@ export function useStats(enabled = true) {
     }
   }, [q.data, q.isPlaceholderData])
   return q
+}
+
+
+/**
+ * otto/mamoru#595: Home reads Stats once, when the browser is idle after `ready` (its first figures painted), so opening
+ * the Stats tab shows the figures at once instead of the skeleton. Every signed-in account has the tab (tabsFor), so
+ * this is never a read for nothing (otto/mamoru#521 still holds for the example account: useStats(enabled)). One read per
+ * Home; a read already fresh (the tab was open) is not asked again.
+ */
+export function usePrefetchStats(ready: boolean) {
+  const api = useApi()
+  const qc = useQueryClient()
+  useEffect(() => {
+    if (!ready) return
+    return whenIdle(() => void qc.prefetchQuery({ queryKey: queryKeys.stats, queryFn: () => api.stats(), staleTime: STATS_FRESH_MS }))
+  }, [ready, api, qc])
 }
 
 /** Spec 013 STATS-R14: the Portfolio's Total value by day. No retry: a failure hides the chart. */

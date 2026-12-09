@@ -17,8 +17,17 @@ import { statsInput } from './queries.ts'
 export type StatsCache = { match(key: string): Promise<Response | undefined>; put(key: string, res: Response): Promise<void> }
 
 export const STATS_TTL_S = 300
-/** A stored view older than this is built again on the request: the cron writes one every 10 minutes. */
+/**
+ * A stored view older than this is built again: the cron writes one every 10 minutes. otto/mamoru#595: built in the
+ * background (waitUntil) while the request is answered with the stored view, as long as that is under STALE_SERVE_MS old.
+ */
 export const STORED_TTL_S = 15 * 60
+/** Spec 013 A1: a figure read longer ago than an hour is hidden, so an older stored view is never served as is. */
+export const STALE_SERVE_MS = 3_600_000
+
+/** otto/mamoru#595: the build running in the background, one per isolate at a time. Exported for tests to wait on. */
+let rebuilding: Promise<void> | null = null
+export const statsRebuild = (): Promise<void> | null => rebuilding
 const CACHE_CONTROL = 'public, max-age=60, s-maxage=300'
 
 function workersCache(): StatsCache | null {
@@ -157,13 +166,42 @@ export function statsRoutes(cache: () => StatsCache | null = workersCache) {
       c.header('cache-control', CACHE_CONTROL)
       return c.json(servedView(stored.view, c.var.now()))
     }
-    let view: StatsView
+    // Build, store, and keep the newest at the edge: the cron may have stored a newer view while this one was built, and
+    // the row read back carries the last published values (otto/mamoru#518).
+    const buildAndStore = async (): Promise<{ view: StatsView; builtMs: number }> => {
+      const view = await buildStatsView(c.env.DB, c.var.now())
+      await storeStatsView(c.env.DB, view, nowMs).catch(() => {})
+      const after = await storedStatsView(c.env.DB)
+      const newest = after && after.builtMs >= nowMs ? after : { view, builtMs: nowMs }
+      await put(newest.view, newest.builtMs)
+      return newest
+    }
+    // otto/mamoru#595: a stored view past STORED_TTL_S but under an hour is served at once, and built again after the
+    // answer (one build per isolate at a time). The visitor never waits for a build while a view A1 allows exists.
+    if (stored && nowMs - stored.builtMs <= STALE_SERVE_MS) {
+      if (!rebuilding) {
+        rebuilding = buildAndStore()
+          .then(() => undefined)
+          .catch((e) => console.error('stats: not built', e instanceof Error ? e.message : String(e)))
+          .finally(() => {
+            rebuilding = null
+          })
+        try {
+          c.executionCtx.waitUntil(rebuilding)
+        } catch {
+          // No ExecutionContext in this runtime (tests): the build still runs detached.
+        }
+      }
+      c.header('cache-control', CACHE_CONTROL)
+      return c.json(servedView(stored.view, c.var.now()))
+    }
+    let newest: { view: StatsView; builtMs: number }
     try {
-      view = await buildStatsView(c.env.DB, c.var.now())
+      newest = await buildAndStore()
     } catch (e) {
       console.error('stats: not built', e instanceof Error ? e.message : String(e))
       // A copy older than an hour holds figures A1 says to hide (stale): it is not served. The newer copy wins.
-      const fresh = (builtMs: number) => nowMs - builtMs <= 3_600_000
+      const fresh = (builtMs: number) => nowMs - builtMs <= STALE_SERVE_MS
       const cachedMs = cached ? nowMs - age * 1000 : -Infinity
       if (stored && stored.builtMs >= cachedMs && fresh(stored.builtMs)) {
         c.header('cache-control', 'no-store')
@@ -175,12 +213,6 @@ export function statsRoutes(cache: () => StatsCache | null = workersCache) {
       }
       return apiError(c, 503, 'Stats are not available right now. Try again in a minute.', 'STATS_UNAVAILABLE')
     }
-    await storeStatsView(c.env.DB, view, nowMs).catch(() => {})
-    // The cron may have stored a newer view while this one was built: the newer one is served and cached. The row this
-    // request stored (same time) is read back too: it carries the last published values (otto/mamoru#518).
-    const after = await storedStatsView(c.env.DB)
-    const newest = after && after.builtMs >= nowMs ? after : { view, builtMs: nowMs }
-    await put(newest.view, newest.builtMs)
     c.header('cache-control', CACHE_CONTROL)
     return c.json(servedView(newest.view, c.var.now()))
   })

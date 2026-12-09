@@ -2,7 +2,7 @@ import type { ApyView, FundingView, PoolsResponse, WorkedView, Hex0x, MoneyInFli
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
-import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useBridgeOut, usePools, useSession, useStats, useVsIdle, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
+import { depositArrived, engineStepMoved, FUNDING_IDLE_MS, fundingInterval, queryKeys, useApy, useEthereumSibling, useFreshFunding, useFunding, useOps, useOtherChains, useBridgeOut, usePools, useSession, usePrefetchStats, useStats, useVsIdle, useWithdrawAssets, useYieldLedger } from '../api/queries.ts'
 import { AssetPicker } from '../components/asset-picker.tsx'
 import { PriceDivergenceNotice } from '../components/price-divergence-notice.tsx'
 import { WithdrawReview } from '../components/withdraw-review.tsx'
@@ -1851,6 +1851,8 @@ export function HomeView({ accountKey, tab = 'portfolio', initialExample = false
   // otto/mamoru#340: an arriving deposit is no op of the owner's: already in the balance, nothing to poll fast for.
   const inFlight = opList.some((o) => o.kind !== 'deposit' && !TERMINAL.has(o.state) && !(o.state === 'proposed' && o.code !== 'ARMED' && !o.txHash))
   const funding = useFunding(accountKey, true, FUNDING_IDLE_MS, inFlight)
+  // otto/mamoru#595: once Home has its first figures, Stats is read in the background so its tab opens painted.
+  usePrefetchStats(funding.data !== undefined)
   // otto/mamoru#135: the poll can be 15-60 s behind a deposit. Opening a dialog that shows an amount asks for a
   // read at most 2 s old; nothing waits on it, and nothing is decided on it (prepare reads the chain).
   const refreshFunding = useFreshFunding(accountKey)

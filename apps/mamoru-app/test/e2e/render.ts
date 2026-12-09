@@ -1,5 +1,12 @@
 import type { ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { preloadAllLazy } from '../../src/web/lib/lazy.tsx'
+// Registers every chunk the shell loads lazily (Home, the cards, Settings, the locked screen).
+import '../../src/web/router.tsx'
+
+// otto/mamoru#595: Home, the cards, Settings and the locked screen are chunks of their own. Static markup is painted in one
+// pass (no Suspense), so every test file that paints waits here for them first.
+await preloadAllLazy()
 
 /** Markup without the elements marked `hidden` (an InfoTip's note, read on focus, shown only when opened). */
 function withoutHidden(html: string): string {

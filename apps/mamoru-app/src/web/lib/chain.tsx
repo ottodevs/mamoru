@@ -1,6 +1,4 @@
 import { createContext, useContext, type ReactNode } from 'react'
-import base from '@mamoru/registry/base.json'
-import monad from '@mamoru/registry/monad.json'
 
 /**
  * otto/mamoru#67: the chain of the sleeve on screen. Every chain-specific word, link and contract in the SPA reads it
@@ -18,10 +16,11 @@ export type SleeveChain = {
   native: string
 }
 
-const usdcOf = (r: { entries: { name: string; address: string }[] }) => r.entries.find((e) => e.name === 'USDC')!.address
-
-export const BASE_SLEEVE: SleeveChain = { chainId: 8453, name: 'Base', explorer: { host: 'basescan.org', name: 'Basescan' }, usdc: usdcOf(base), native: 'ETH' }
-export const MONAD_SLEEVE: SleeveChain = { chainId: 143, name: 'Monad', explorer: { host: 'monadscan.com', name: 'Monadscan' }, usdc: usdcOf(monad), native: 'MON' }
+// otto/mamoru#595: the two USDC contracts are written here, not read from the pinned registries: those are 30 kB the public
+// Stats would load for two addresses (every tab reads this module). test/web/registry-constants.test.ts holds them equal to the
+// registries' USDC entries, so a registry change fails the tests until this follows.
+export const BASE_SLEEVE: SleeveChain = { chainId: 8453, name: 'Base', explorer: { host: 'basescan.org', name: 'Basescan' }, usdc: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', native: 'ETH' }
+export const MONAD_SLEEVE: SleeveChain = { chainId: 143, name: 'Monad', explorer: { host: 'monadscan.com', name: 'Monadscan' }, usdc: '0x754704Bc059F8C67012fEd69BC8A327a5aafb603', native: 'MON' }
 
 const CHAINS: readonly SleeveChain[] = [BASE_SLEEVE, MONAD_SLEEVE]
 

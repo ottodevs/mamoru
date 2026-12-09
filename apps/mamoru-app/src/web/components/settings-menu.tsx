@@ -16,7 +16,7 @@ import { afterSignOut, logOutCopy, useLogOut } from '../lib/use-log-out.ts'
 import { showToast } from './toast.tsx'
 import { openSecurityPanel, securityCopy, SecuritySetting } from './account-security.tsx'
 import { SignersSetting } from './signers.tsx'
-import { Brand } from './ui.tsx'
+import { Brand, LogOutIcon } from './ui.tsx'
 import '../settings.css'
 
 export const settingsCopy = {
@@ -54,12 +54,6 @@ const LockIcon = () => (
   <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
     <rect x="3" y="7" width="10" height="7" />
     <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />
-  </svg>
-)
-
-export const LogOutIcon = () => (
-  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
-    <path d="M6 2.5H3v11h3M10.5 5 13.5 8l-3 3M13.5 8H6" />
   </svg>
 )
 

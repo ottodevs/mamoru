@@ -3,16 +3,20 @@
 // keeps the mark and LOG OUT; the tabs are a fixed bar at the bottom (components/tabs.tsx).
 // otto/mamoru#545, behind the /ops flag settings_menu: SETTINGS takes LOG OUT's place, on every width (Log out is inside).
 import { Link } from '@tanstack/react-router'
-import type { ReactNode } from 'react'
+import { Suspense, type ReactNode } from 'react'
 import { useConfig, useSession, visitorExampleOn } from '../api/queries.ts'
 import { useExampleFrame } from '../lib/example-frame.ts'
+import { lazyPreload } from '../lib/lazy.tsx'
 import { shortAddress } from '../lib/passkey.ts'
 import { logOutCopy, useLogOut } from '../lib/use-log-out.ts'
-import { LogOutIcon, SettingsMenu } from './settings-menu.tsx'
-import { SecurityPanelHost } from './account-security.tsx'
 import { BottomBar, MainTabs, tabsFor, type TabDots } from './tabs.tsx'
-import { Brand } from './ui.tsx'
+import { Brand, LogOutIcon } from './ui.tsx'
 import '../stats.css'
+
+// otto/mamoru#595: SETTINGS and the security panel carry the account's signing code; only a signed-in bar loads them, so
+// the public Stats (and every signed-out page) never does.
+const SettingsMenu = lazyPreload(() => import('./settings-menu.tsx').then((m) => m.SettingsMenu))
+const SecurityPanelHost = lazyPreload(() => import('./account-security.tsx').then((m) => m.SecurityPanelHost))
 
 /** otto/mamoru#473: the mark goes to the landing. */
 export const LANDING_URL = 'https://mamoru.lol'
@@ -72,7 +76,15 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
               <span className="nav-env">{navCopy.env[envHint]}</span>
             </span>
           ) : null}
-          {accountKey ? session.data?.settingsMenu ? <SettingsMenu accountKey={accountKey} canLock={session.data.readOnly !== true} {...(security ? { security: { address: session.data.address, passkeyBackup: session.data.passkeyBackup } } : {})} /> : <LogOut /> : null}
+          {accountKey ? (
+            session.data?.settingsMenu ? (
+              <Suspense fallback={null}>
+                <SettingsMenu accountKey={accountKey} canLock={session.data.readOnly !== true} {...(security ? { security: { address: session.data.address, passkeyBackup: session.data.passkeyBackup } } : {})} />
+              </Suspense>
+            ) : (
+              <LogOut />
+            )
+          ) : null}
           {visitor ? (
             onSignIn ? (
               <button type="button" className="log-out" onClick={onSignIn} data-testid="nav-signin" data-example-allow="">
@@ -87,7 +99,11 @@ export function TopNav({ live, dots, onSignIn, inert = false }: { live?: ReactNo
         </div>
       </header>
       <BottomBar tabs={tabs} dots={dots} inert={inert} />
-      {security && accountKey ? <SecurityPanelHost accountKey={accountKey} address={session.data?.address} passkeyBackup={session.data?.passkeyBackup} readOnly={session.data?.readOnly === true} /> : null}
+      {security && accountKey ? (
+        <Suspense fallback={null}>
+          <SecurityPanelHost accountKey={accountKey} address={session.data?.address} passkeyBackup={session.data?.passkeyBackup} readOnly={session.data?.readOnly === true} />
+        </Suspense>
+      ) : null}
     </>
   )
 }

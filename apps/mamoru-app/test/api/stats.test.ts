@@ -4,7 +4,7 @@ import { memoryD1 } from './d1.ts'
 import { harness } from './helpers.ts'
 import { inFlightNow, rowExposure, statsInput } from '../../src/api/stats/queries.ts'
 import { guardStats, lastPublished, servedView, withheldReport, withheldWhy } from '../../src/api/stats/privacy.ts'
-import { refreshStatsView, STATS_VIEW_SHAPE, storeStatsView, STORED_TTL_S } from '../../src/api/stats/routes.ts'
+import { refreshStatsView, STALE_SERVE_MS, statsRebuild, STATS_VIEW_SHAPE, storeStatsView, STORED_TTL_S } from '../../src/api/stats/routes.ts'
 
 // Spec 013 amendment A1, task A1-D3: GET /api/stats v2 from D1 fixtures.
 
@@ -487,7 +487,7 @@ describe('GET /api/stats reads the view the cron stored', () => {
     expect(v.snapshots.totalDeposits?.value).toBe(3150)
   })
 
-  test('a stored view older than 15 min is built again on the request and stored', async () => {
+  test('a stored view older than 15 min is served at once and built again after the answer (#595)', async () => {
     const h = harness(() => NOW, { statsCache: () => null })
     const db = platform(5)
     h.env.DB = db
@@ -495,8 +495,41 @@ describe('GET /api/stats reads the view the cron stored', () => {
     user(db, 'u6')
     account(db, 'key-6', 'u6', 8453, addr(6))
     latest(db, 8453, 'key-6', { idle: 100 * USDC, lp: 200 * USDC, vault: 300 * USDC })
+    // The answer is the stored view: the request does not wait for the build.
+    const first = await h.request('/api/stats')
+    expect(((await first.json()) as StatsView).snapshots.totalDeposits?.value).toBe(3150)
+    expect(statsRebuild()).not.toBeNull()
+    await statsRebuild()
+    const row = db.raw.query('SELECT built_ms FROM stats_view WHERE id = 1').get() as { built_ms: number }
+    expect(row.built_ms).toBe(NOW.getTime())
+    // The next request reads the view built in the background.
     const v = (await (await h.request('/api/stats')).json()) as StatsView
     expect(v.snapshots.totalDeposits?.value).toBe(3750)
+  })
+
+  test('requests while the background build runs start no second build (#595)', async () => {
+    const h = harness(() => NOW, { statsCache: () => null })
+    const db = platform(5)
+    h.env.DB = db
+    await refreshStatsView(db, new Date(NOW.getTime() - (STORED_TTL_S + 60) * 1000))
+    await h.request('/api/stats')
+    const building = statsRebuild()
+    await h.request('/api/stats')
+    expect(statsRebuild()).toBe(building)
+    await building
+  })
+
+  test('a stored view older than an hour is not served: the request builds and stores its own (#595, A1)', async () => {
+    const h = harness(() => NOW, { statsCache: () => null })
+    const db = platform(5)
+    h.env.DB = db
+    await refreshStatsView(db, new Date(NOW.getTime() - STALE_SERVE_MS - 60_000))
+    user(db, 'u6')
+    account(db, 'key-6', 'u6', 8453, addr(6))
+    latest(db, 8453, 'key-6', { idle: 100 * USDC, lp: 200 * USDC, vault: 300 * USDC })
+    const v = (await (await h.request('/api/stats')).json()) as StatsView
+    expect(v.snapshots.totalDeposits?.value).toBe(3750)
+    expect(statsRebuild()).toBeNull()
     const row = db.raw.query('SELECT built_ms FROM stats_view WHERE id = 1').get() as { built_ms: number }
     expect(row.built_ms).toBe(NOW.getTime())
   })
@@ -513,7 +546,8 @@ describe('GET /api/stats reads the view the cron stored', () => {
     const db = platform(5)
     const h = harness(() => NOW, { statsCache: () => null })
     h.env.DB = db
-    await refreshStatsView(db, new Date(NOW.getTime() - (STORED_TTL_S + 60) * 1000))
+    // Older than an hour, so the request builds on its own (a younger one is served while it builds in the background).
+    await refreshStatsView(db, new Date(NOW.getTime() - STALE_SERVE_MS - 60_000))
     // The cron's newer build lands after the request read the stale row and before it stores its own.
     const prepare = db.prepare.bind(db)
     let reads = 0
