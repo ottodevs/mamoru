@@ -192,7 +192,8 @@ export function statsRoutes(cache: () => StatsCache | null = workersCache) {
           // No ExecutionContext in this runtime (tests): the build still runs detached.
         }
       }
-      c.header('cache-control', CACHE_CONTROL)
+      // Not kept by any cache (review r1): a copy kept for minutes could outlive the hour A1 allows.
+      c.header('cache-control', 'no-store')
       return c.json(servedView(stored.view, c.var.now()))
     }
     let newest: { view: StatsView; builtMs: number }

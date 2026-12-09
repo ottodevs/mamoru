@@ -498,6 +498,8 @@ describe('GET /api/stats reads the view the cron stored', () => {
     // The answer is the stored view: the request does not wait for the build.
     const first = await h.request('/api/stats')
     expect(((await first.json()) as StatsView).snapshots.totalDeposits?.value).toBe(3150)
+    // No cache may keep it: it could outlive the hour A1 allows.
+    expect(first.headers.get('cache-control')).toBe('no-store')
     expect(statsRebuild()).not.toBeNull()
     await statsRebuild()
     const row = db.raw.query('SELECT built_ms FROM stats_view WHERE id = 1').get() as { built_ms: number }
