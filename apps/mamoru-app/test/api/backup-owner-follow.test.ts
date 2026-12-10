@@ -74,6 +74,7 @@ function world(o: { v4Remote?: boolean } = {}) {
   const FINAL = 90n
   const chainFetch = async (url: string, init: RequestInit) => {
     const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ data?: Hex } | string, string?] }
+    if (url.includes('-down')) return new Response('down', { status: 503 })
     const ok = (result: unknown) => Response.json({ jsonrpc: '2.0', id: req.id, result })
     const isMonad = url.includes('monad')
     const second = url.includes('eth-rpc2') || url.includes('monad-rpc2')
@@ -329,6 +330,22 @@ describe('#508: the same signer on every Safe of the account (Worker)', () => {
     d.h.db.raw.query(`INSERT INTO backup_follow_holds (account_key, chain_id, safe_nonce, backup, prepare_id, state, updated_at) VALUES (?, 1, '0', ?, 'p0', 'released', 'x')`).run(od.accountKey, backupKey.address)
     expect(await code(await od.post('/follow', { chainId: 1 }))).toEqual([503, 'BACKUP_FOLLOWER_UNAVAILABLE'])
     expect(await code(await od.addOnBase())).toEqual([503, 'BACKUP_FOLLOWER_UNAVAILABLE'])
+  })
+
+  test('otto/mamoru#594: a provider that is down is left out while two others answer and agree; one answering is not enough', async () => {
+    const a = world()
+    const oa = await a.owner({ monad: true })
+    a.h.env.MONAD_RPC_URLS = 'https://monad-rpc-down.test,https://monad-rpc.test,https://monad-rpc2.test'
+    a.h.env.ETH_RPC_URL = 'https://eth-rpc-down.test,https://eth-rpc.test,https://eth-rpc2.test'
+    // read: Monad is behind (a read, not "could not read"); once in sync, the add goes ahead
+    expect(await code(await oa.addOnBase())).toEqual([409, 'BACKUP_FOLLOWERS_BEHIND'])
+    a.chain.monad = { owners: [backupKey.address, SIGNER], nonce: 8n }
+    expect((await oa.addOnBase()).status).toBe(200)
+    const b = world()
+    const ob = await b.owner({ monad: true })
+    b.chain.monad = { owners: [backupKey.address, SIGNER], nonce: 8n }
+    b.h.env.MONAD_RPC_URLS = 'https://monad-rpc-down.test,https://monad-rpc.test'
+    expect(await code(await ob.addOnBase())).toEqual([503, 'BACKUP_FOLLOWER_UNAVAILABLE'])
   })
 
   test('nothing to follow before the home holds a recorded backup; the home must hold it now (prepare and submit); only Monad and Ethereum', async () => {

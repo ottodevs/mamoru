@@ -10,7 +10,7 @@ import { liveFunds, operatorUrlFor } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, chainReady, ownedSleeve } from '../sleeves.ts'
-import { FUNDING_RPC_TIMEOUT_MS, fundingRpcUrls, rpc } from './chain-funding.ts'
+import { FUNDING_RPC_TIMEOUT_MS, fundingRpcUrls, ReadError, rpc } from './chain-funding.ts'
 import { MAX_PROVIDERS, providerUrls, type ChainFetch } from './other-chains.ts'
 import { ownerSetRow, readSafeOwners, settleOwnerSet } from './owner-set.ts'
 import { ownersOf, type AccountRow } from './store.ts'
@@ -138,10 +138,13 @@ async function readBlock(fetcher: ChainFetch, url: string, chainId: number, fina
 }
 
 /**
- * otto/mamoru#508: a following Safe's owners and nonce, read by the Worker itself. Every provider asked must say it is
+ * otto/mamoru#508: a following Safe's owners and nonce, read by the Worker itself. A provider that answers must say it is
  * `chainId` (eth_chainId) and answer every read, all of them taken at one block number per provider (owners and nonce of
- * the same block); at least `quorum` of them must answer, and all must agree (no code everywhere, or the same owners in
- * the same order and the same nonce). `final`: that block is the finalized one (a reorg cannot undo what it shows).
+ * the same block); a provider that does not answer (down, refusing, timing out) is left out, logged with why
+ * (otto/mamoru#594: one provider of three down failed every add on beta, 10 Dec). At least `quorum` of them must answer
+ * (by default two, or the one provider configured), and all that answer must agree (no code everywhere, or the same
+ * owners in the same order and the same nonce). A provider on another chain still refuses the read: it is misconfigured,
+ * not down. `final`: that block is the finalized one (a reorg cannot undo what it shows).
  * Anything else, any error included, is `unread`: the caller refuses. `known`: D1 knows a Safe of the account there, so
  * "no code" cannot be right and is `unread` too.
  */
@@ -149,7 +152,8 @@ export async function readFollowerOwners(fetcher: ChainFetch, urls: readonly str
   const ownersCall = encodeFunctionData({ abi: safeAbi, functionName: 'getOwners' })
   const nonceCall = encodeFunctionData({ abi: safeAbi, functionName: 'nonce' })
   const pool = urls.slice(0, MAX_PROVIDERS)
-  if (pool.length < (o.quorum ?? 1)) return { kind: 'unread' }
+  const quorum = o.quorum ?? Math.min(2, pool.length)
+  if (!pool.length || pool.length < quorum) return { kind: 'unread' }
   const reads: FollowerRead[] = []
   for (const [i, url] of pool.entries()) {
     try {
@@ -169,10 +173,14 @@ export async function readFollowerOwners(fetcher: ChainFetch, urls: readonly str
       const nonce = decodeFunctionResult({ abi: safeAbi, functionName: 'nonce', data: (await rpc(fetcher, url, 'eth_call', [{ to: safe, data: nonceCall }, at])) as Hex }) as bigint
       if (!owners.length) return { kind: 'unread' }
       reads.push({ kind: 'safe', owners: owners.map((x) => getAddress(x)), nonce })
-    } catch {
-      console.error('backup-owner follower read failed', `provider ${i + 1} of ${pool.length}`)
-      return { kind: 'unread' }
+    } catch (e) {
+      // The reason only (an RPC status, a timeout): never the provider's URL, which may carry its key.
+      console.error('backup-owner follower read failed', `chain ${o.chainId} provider ${i + 1} of ${pool.length}:`, e instanceof ReadError ? e.message : 'bad answer')
     }
+  }
+  if (reads.length < quorum) {
+    console.error('backup-owner follower read: too few providers answered', `chain ${o.chainId}: ${reads.length} of ${pool.length}, ${quorum} needed`)
+    return { kind: 'unread' }
   }
   const first = reads[0]!
   const agree = reads.every((r) => r.kind === first.kind && (r.kind !== 'safe' || (first.kind === 'safe' && sameOwners(r.owners, first.owners) && r.nonce === first.nonce)))

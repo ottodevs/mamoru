@@ -103,7 +103,7 @@ export function idleTokens(tokens: Record<string, bigint>, prices: Record<string
 // ---- reading
 
 /** A reason this module wrote itself: fixed text, safe to log. Anything else thrown may quote the RPC URL. */
-class ReadError extends Error {}
+export class ReadError extends Error {}
 
 const HEX = /^0x([0-9a-f]{2})*$/i
 const WORD = /^0x[0-9a-f]{64}$/i
@@ -124,7 +124,10 @@ export async function rpc(fetcher: ChainFetch, url: string, method: string, para
   }
   if (!res.ok) throw new ReadError(`rpc http ${res.status}`)
   const answer = body as { result?: unknown; error?: unknown } | null
-  if (typeof answer !== 'object' || answer === null || Array.isArray(answer) || answer.error !== undefined) throw new ReadError('rpc call failed')
+  if (typeof answer !== 'object' || answer === null || Array.isArray(answer) || answer.error !== undefined) {
+    const code = (answer?.error as { code?: unknown } | null | undefined)?.code
+    throw new ReadError(`rpc call failed${Number.isInteger(code) ? ` (${code})` : ''}`)
+  }
   if (typeof answer.result !== 'string' || !HEX.test(answer.result)) throw new ReadError('rpc answer is not hex')
   return answer.result
 }
