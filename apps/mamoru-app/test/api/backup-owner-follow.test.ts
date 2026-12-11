@@ -70,8 +70,10 @@ function world(o: { v4Remote?: boolean } = {}) {
   const monad2: { safe?: Safe } = {}
   /** Every follower read: provider, method, block it asked at. */
   const asked: { url: string; method: string; block: string }[] = []
-  const HEAD = 100n
-  const FINAL = 90n
+  // Quantities as providers send them: no leading zeros, so an odd count of digits (0x10a, 0x100, Ethereum's 0x1).
+  // otto/mamoru#594: a padded answer here hid that the Worker refused every one of those.
+  const HEAD = 266n
+  const FINAL = 256n
   const chainFetch = async (url: string, init: RequestInit) => {
     const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ data?: Hex } | string, string?] }
     if (url.includes('-down')) return new Response('down', { status: 503 })
@@ -79,7 +81,7 @@ function world(o: { v4Remote?: boolean } = {}) {
     const isMonad = url.includes('monad')
     const second = url.includes('eth-rpc2') || url.includes('monad-rpc2')
     const isEth = url.includes('eth-rpc')
-    if (req.method === 'eth_chainId') return ok(`0x${(url.includes('eth-rpc2') && eth2.chainId !== undefined ? eth2.chainId : isMonad ? 143 : isEth ? 1 : 8453).toString(16).padStart(4, '0')}`)
+    if (req.method === 'eth_chainId') return ok(`0x${(url.includes('eth-rpc2') && eth2.chainId !== undefined ? eth2.chainId : isMonad ? 143 : isEth ? 1 : 8453).toString(16)}`)
     if (!isEth && !isMonad) {
       if (req.method !== 'eth_call') return new Response('down', { status: 503 })
       return ok(encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: chain.base }))

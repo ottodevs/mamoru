@@ -107,8 +107,10 @@ export class ReadError extends Error {}
 
 const HEX = /^0x([0-9a-f]{2})*$/i
 const WORD = /^0x[0-9a-f]{64}$/i
+const QUANTITY = /^0x[0-9a-f]{1,64}$/i
 
-export async function rpc(fetcher: ChainFetch, url: string, method: string, params: unknown[]): Promise<string> {
+/** One JSON-RPC call's `result`, any shape: the transport and the error answer checked, never the value. */
+async function rpcResult(fetcher: ChainFetch, url: string, method: string, params: unknown[]): Promise<unknown> {
   let res: Response
   let body: unknown
   try {
@@ -128,8 +130,25 @@ export async function rpc(fetcher: ChainFetch, url: string, method: string, para
     const code = (answer?.error as { code?: unknown } | null | undefined)?.code
     throw new ReadError(`rpc call failed${Number.isInteger(code) ? ` (${code})` : ''}`)
   }
-  if (typeof answer.result !== 'string' || !HEX.test(answer.result)) throw new ReadError('rpc answer is not hex')
   return answer.result
+}
+
+/** A call whose result is data (eth_call, eth_getCode): whole bytes, so an even number of hex digits. */
+export async function rpc(fetcher: ChainFetch, url: string, method: string, params: unknown[]): Promise<string> {
+  const result = await rpcResult(fetcher, url, method, params)
+  if (typeof result !== 'string' || !HEX.test(result)) throw new ReadError('rpc answer is not hex')
+  return result
+}
+
+/**
+ * A call whose result is a quantity (eth_chainId, eth_blockNumber): hex digits with no leading zeros, so any count of them
+ * ("0x1" is Ethereum's chain id). otto/mamoru#594: read as data, every quantity with an odd count of digits was refused and
+ * every follower read failed on all its providers.
+ */
+export async function rpcQuantity(fetcher: ChainFetch, url: string, method: string, params: unknown[]): Promise<bigint> {
+  const result = await rpcResult(fetcher, url, method, params)
+  if (typeof result !== 'string' || !QUANTITY.test(result)) throw new ReadError('rpc answer is not a quantity')
+  return BigInt(result)
 }
 
 /** The provider pool for `chainId` from BASE_RPC_URLS / MONAD_RPC_URLS: https URLs, at most MAX_PROVIDERS, in order. */

@@ -10,7 +10,7 @@ import { liveFunds, operatorUrlFor } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { BASE, chainReady, ownedSleeve } from '../sleeves.ts'
-import { FUNDING_RPC_TIMEOUT_MS, fundingRpcUrls, ReadError, rpc } from './chain-funding.ts'
+import { FUNDING_RPC_TIMEOUT_MS, fundingRpcUrls, ReadError, rpc, rpcQuantity } from './chain-funding.ts'
 import { MAX_PROVIDERS, providerUrls, type ChainFetch } from './other-chains.ts'
 import { ownerSetRow, readSafeOwners, settleOwnerSet } from './owner-set.ts'
 import { ownersOf, type AccountRow } from './store.ts'
@@ -120,7 +120,7 @@ export const MONAD_FINAL_QUORUM = 2
 
 /** The block a read is taken at: 'finalized' (else, on Monad, MONAD_SAFE_DEPTH under the head) for a final read, the head otherwise. */
 async function readBlock(fetcher: ChainFetch, url: string, chainId: number, final: boolean): Promise<bigint> {
-  if (!final) return BigInt(await rpc(fetcher, url, 'eth_blockNumber', []))
+  if (!final) return rpcQuantity(fetcher, url, 'eth_blockNumber', [])
   const res = await fetcher(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json' },
@@ -132,7 +132,7 @@ async function readBlock(fetcher: ChainFetch, url: string, chainId: number, fina
   if (typeof n === 'string' && /^0x[0-9a-f]+$/i.test(n)) return BigInt(n)
   // Ethereum always has a finalized block: no answer is no read. Monad may not name it: a few blocks under its head.
   if (chainId !== MONAD) throw new Error('no finalized block')
-  const head = BigInt(await rpc(fetcher, url, 'eth_blockNumber', []))
+  const head = await rpcQuantity(fetcher, url, 'eth_blockNumber', [])
   if (head <= MONAD_SAFE_DEPTH) throw new Error('chain too short')
   return head - MONAD_SAFE_DEPTH
 }
@@ -157,8 +157,8 @@ export async function readFollowerOwners(fetcher: ChainFetch, urls: readonly str
   const reads: FollowerRead[] = []
   for (const [i, url] of pool.entries()) {
     try {
-      const id = await rpc(fetcher, url, 'eth_chainId', [])
-      if (BigInt(id) !== BigInt(o.chainId)) {
+      const id = await rpcQuantity(fetcher, url, 'eth_chainId', [])
+      if (id !== BigInt(o.chainId)) {
         console.error('backup-owner follower read: provider on another chain', `provider ${i + 1} of ${pool.length}`)
         return { kind: 'unread' }
       }
