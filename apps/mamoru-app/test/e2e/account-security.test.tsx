@@ -121,6 +121,17 @@ describe('the panel', () => {
     expect(text).toContain(securityCopy.useSafe)
     expect(html).not.toContain('security-file-off')
   })
+  test('#512: an account with a Safe on another network is not offered the recovery file (the operator would refuse it)', () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+    const sleeves = [
+      { accountKey: FIXTURE_ACCOUNT_KEY, chainId: 8453, chain: 'Base', address: SAFE },
+      { accountKey: `${FIXTURE_ACCOUNT_KEY}-monad`, chainId: 143, chain: 'Monad', address: SAFE },
+    ]
+    qc.setQueryData(queryKeys.session, { ...fixtureSession, accountKey: FIXTURE_ACCOUNT_KEY, guardianRecovery: true, recoveryAlertBanner: true, sleeves } satisfies SessionView)
+    const { html } = providers(<SecurityPanelBody sec={known(accountSecurity(status(0), false))} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={true} wallets={[]} onChanged={() => {}} />, qc)
+    expect(html).toContain('data-testid="security-file-off"')
+    for (const id of ['security-set-up-file', 'security-use-safe']) expect(html).not.toContain(id)
+  })
   test('L3: everything set, no action at all', () => {
     const { html, text } = body(accountSecurity(status(2), true))
     expect(text).toContain(securityCopy.levels[3])

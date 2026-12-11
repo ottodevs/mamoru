@@ -296,7 +296,11 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
   const [backupError, setBackupError] = useState(false)
   // Offered only where Mamoru runs the recovery and warns of one in the app (the Worker refuses otherwise too).
   const session = qc.getQueryData<SessionView>(queryKeys.session)
-  const fileOffered = session?.guardianRecovery === true && session?.recoveryAlertBanner === true
+  // The operator installs a recovery file (or a Safe as guardian) only on an account whose one Safe is on Base: another
+  // Safe of the account would be left without it (guardianGate, fail closed). Not offered there, so no file is made and
+  // saved that cannot be installed (otto/mamoru#512: on beta the setup failed at its check, 10 Dec).
+  const otherSafe = (session?.sleeves ?? []).some((s) => s.accountKey !== session?.accountKey)
+  const fileOffered = session?.guardianRecovery === true && session?.recoveryAlertBanner === true && !otherSafe
   const gate = useRef(0)
   const [mod, setMod] = useState<Lib | null>(null)
   // The guardian steps' code too, loaded before any tap: no await may sit between a tap and its passkey prompt (WebKit).
