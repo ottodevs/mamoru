@@ -1,4 +1,5 @@
 import { createApp } from './api/app.ts'
+import { edgeFront } from './api/edge-front.ts'
 import { operatorUrlFor, type Env } from './api/env.ts'
 import { DRAIN_PER_CRON, drainFeedback } from './api/feedback.ts'
 import { readOpsFlagState, type OpsFlagState } from './api/ops-flags.ts'
@@ -77,7 +78,11 @@ export async function runPriceStore(env: Env, fetcher: PriceFetch = (input, init
 }
 
 export default {
-  fetch: app.fetch,
+  // otto/mamoru#465: requests through the self-hosted front arrive on an edge host and are rewritten (or refused) first.
+  fetch(request: Request, env: Env, ctx: Parameters<typeof app.fetch>[2]) {
+    const handed = edgeFront(request, env)
+    return handed instanceof Response ? handed : app.fetch(handed, env, ctx)
+  },
   // Cron (wrangler.jsonc `triggers`): posts the help and feedback notes that are stored and not yet in Mattermost,
   // then pulls the operator's yield-ledger snapshot (otto/mamoru#129) and builds the public Stats view from it, its /metrics (otto/mamoru#129 follow-up,
   // ungated) into D1, and probes the link to each operator (otto/mamoru#207).
