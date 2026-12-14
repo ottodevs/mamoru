@@ -4,7 +4,7 @@ import { DEFAULT_RECOVERY_WATCH_MS, parseRecoveryWatchMs, parseTrustedRpc } from
 import { QuotaBook } from '../src/quota.ts'
 import { CU_TABLE } from '../src/metrics.ts'
 import { BudgetBook, budgetsFromEnv, budgetWeights, unitOf, unitsFor } from '../src/rpc-budget.ts'
-import { FLEET_ANCHOR_METHOD, labelProviders, startRpcProxy } from '../src/rpc-proxy.ts'
+import { FLEET_ANCHOR_METHOD, labelProviders, providerList, startRpcProxy } from '../src/rpc-proxy.ts'
 
 const A1 = 'https://base-mainnet.g.alchemy.com/v2/synthetic-key-one'
 const A2 = 'https://base-mainnet.g.alchemy.com/v2/synthetic-key-two'
@@ -45,26 +45,31 @@ describe('MAMORU_RPC_TRUSTED with several keys on one host', () => {
     // A different key in the query or the path is another account.
     expect(parseTrustedRpc(`https://x.example/rpc?key=1,https://x.example/rpc?key=2,${OTHER}`)).toHaveLength(3)
   })
-  test('trusted labels are the labels a real proxy gives, with a fallback sharing a trusted domain, a router and a respelled upstream', () => {
+  test('trusted labels are the running proxy\'s own, in any spelling, with a fallback sharing a trusted domain', () => {
     const FB = 'https://base-mainnet.g.alchemy.com/v2/synthetic-key-fallback'
     const ROUTER = 'https://router.example-lasso.test/rpc'
     const respelled = `${A1.replace('https://base-mainnet.g.alchemy.com', 'HTTPS://BASE-MAINNET.G.ALCHEMY.COM')}/`
-    const registered: Record<string, string> = {}
-    const quota = new QuotaBook()
-    const reg = quota.register.bind(quota)
-    quota.register = (url: string, label: string, proxyName?: string) => (reg(url, label, proxyName), void (registered[url] = label))
-    const proxy = startRpcProxy(A1, { fetch: async () => new Response('{}'), trusted: [respelled, A2, OTHER], fallbacks: [FB], routers: [ROUTER], logRanges: {}, quota })
+    const proxy = startRpcProxy(A1, { fetch: async () => new Response('{}'), trusted: [respelled, A2, OTHER], fallbacks: [FB], routers: [ROUTER], logRanges: {} })
     proxy.stop()
-    const t = parseTrustedRpc(`${respelled},${A2},${OTHER}`, { upstream: A1, fallbacks: [FB], routers: [ROUTER] })
+    const t = parseTrustedRpc(`${respelled},${A2},${OTHER}`, { labelOf: proxy.labelOf, routers: [ROUTER] })
     // The respelled upstream is the upstream's own endpoint, not a second account.
     expect(t.map((x) => x.label)).toEqual(['alchemy.com#1', 'alchemy.com#2', 'example-rpc.test'])
-    expect(registered[A1]).toBe('alchemy.com#1')
-    expect(registered[A2]).toBe('alchemy.com#2')
-    expect(registered[FB]).toBe('alchemy.com#3')
-    expect(registered[OTHER]).toBe('example-rpc.test')
-    expect(registered[respelled]).toBeUndefined()
-    expect(t[1]!.label).toBe(registered[A2]!)
-    expect(t[2]!.label).toBe(registered[OTHER]!)
+    expect(proxy.labelOf(A1)).toBe('alchemy.com#1')
+    expect(proxy.labelOf(FB)).toBe('alchemy.com#3')
+    expect(t.map((x) => x.label)).toEqual([proxy.labelOf(respelled), proxy.labelOf(A2), proxy.labelOf(OTHER)])
+  })
+  test('a trusted URL that is also a router refuses the boot', () => {
+    expect(() => parseTrustedRpc(`${A1},${OTHER}`, { labelOf: () => 'x', routers: [`${OTHER}/`] })).toThrow('a router is never trusted')
+  })
+  test('a loopback upstream keeps the configured trusted list as its trusted fallbacks', () => {
+    const lo = 'http://127.0.0.1:8545/'
+    const r = providerList(lo, { trusted: [lo, A1, A2], fallbacks: [OTHER], local: true })
+    expect(r.trustedFallbacks).toEqual([A1, A2])
+    expect(r.trusted).toEqual([lo])
+    expect(r.providers).toEqual([lo])
+    const remote = providerList(A1, { trusted: [A1, A2], fallbacks: [OTHER] })
+    expect(remote.trustedFallbacks).toEqual([A2])
+    expect(remote.providers).toEqual([A1, A2, OTHER])
   })
   test('two basic-auth keys on one host are two accounts', () => {
     const t = parseTrustedRpc(`https://user1:pw1@base.example-rpc.test/rpc,https://user2:pw2@base.example-rpc.test/rpc,${A1}`)
@@ -140,104 +145,141 @@ describe('labels, quota and budget per key of one host', () => {
     }
   })
 
-  test('a domain budget is the cap of the whole domain, shared by its labels, with the real cap in alerts', () => {
-    const now = Date.UTC(2026, 11, 10)
-    const book = new BudgetBook({ 'alchemy.com': 1000 }, {})
-    const out: string[] = []
+  const NOW = Date.UTC(2026, 11, 10)
+  const START = Date.UTC(2026, 11, 1)
+  const rec = (book: BudgetBook, label: string, id: string, n: number, now = NOW) => {
+    for (let i = 0; i < n; i++) book.record(label, 'eth_blockNumber', now, () => {}, id) // 10 CU each
+  }
+  const quietly = <T>(f: () => T): { out: T; alerts: string[] } => {
+    const lines: string[] = []
     const real = console.error
-    console.error = (...a: unknown[]) => void out.push(a.map(String).join(' '))
+    console.error = (...a: unknown[]) => void lines.push(a.map(String).join(' '))
     try {
-      for (let i = 0; i < 70; i++) book.record(i % 2 ? 'alchemy.com#1' : 'alchemy.com#2', 'eth_blockNumber', now) // 70 x 10 CU = 700
+      return { out: f(), alerts: lines.filter((l) => l.startsWith('[alert]')) }
     } finally {
       console.error = real
     }
-    expect(book.left('alchemy.com#1', now)!.left).toBe(300)
-    expect(book.left('alchemy.com#2', now)!.left).toBe(300)
-    expect(book.left('alchemy.com#2', now)!.budget).toBe(1000)
-    expect(out.filter((l) => l.startsWith('[alert]'))).toHaveLength(1)
-    expect(out.join()).toContain('(700/1000 cu')
-    expect(book.snapshot(now).map((r) => [r.provider, r.used, r.budget])).toEqual([['alchemy.com', 700, 1000]])
+  }
+
+  test('a domain cap sums every endpoint of the domain; the rows show both endpoints and the domain', () => {
+    const book = new BudgetBook({ 'alchemy.com': 1000 }, {})
+    const { alerts } = quietly(() => (rec(book, 'alchemy.com#1', 'e1', 40), rec(book, 'alchemy.com#2', 'e2', 30)))
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0]).toContain('RPC provider alchemy.com at 70%')
+    expect(alerts[0]).toContain('(700/1000 cu')
+    expect(book.left('alchemy.com#1', NOW, 'e1')).toMatchObject({ left: 300, budget: 1000, key: 'alchemy.com' })
+    expect(book.left('alchemy.com#2', NOW, 'e2')).toMatchObject({ left: 300, key: 'alchemy.com' })
+    expect(book.snapshot(NOW).map((r) => [r.provider, r.scope, r.used, r.budget])).toEqual([['alchemy.com', 'domain', 700, 1000], ['alchemy.com#1', 'endpoint', 400, null], ['alchemy.com#2', 'endpoint', 300, null]])
   })
 
-  test('explicit label keys split a domain per account; 0 on a label turns that account off, from the env', () => {
-    const now = Date.UTC(2026, 11, 10)
-    const env = budgetsFromEnv({ MAMORU_RPC_MONTHLY_BUDGET: 'alchemy.com#1=1000,alchemy.com#2=5000,alchemy.com#3=0' })
-    expect(env['alchemy.com#3']).toBe(0)
-    expect(env['alchemy.com#1']).toBe(1000)
+  test('reordering the URLs moves no usage: counts follow the endpoint id, the label cap follows the label', () => {
+    const caps = { 'alchemy.com#1': 1000, 'alchemy.com#2': 5000 }
+    const book = new BudgetBook(caps, {})
+    rec(book, 'alchemy.com#1', 'e1', 40)
+    rec(book, 'alchemy.com#2', 'e2', 10)
+    const saved = JSON.parse(JSON.stringify(book.toJSON(NOW)))
+    // Restart with the URLs swapped: e2 is now #1, e1 is now #2.
+    const after = new BudgetBook(caps, {})
+    after.load(saved)
+    after.register('e2', 'alchemy.com#1')
+    after.register('e1', 'alchemy.com#2')
+    expect(after.left('alchemy.com#2', NOW, 'e1')!.left).toBe(5000 - 400)
+    expect(after.left('alchemy.com#1', NOW, 'e2')!.left).toBe(1000 - 100)
+    expect(JSON.stringify(saved)).not.toContain('http')
+    expect(Object.keys(saved.endpoints).sort()).toEqual(['e1', 'e2'])
+  })
+
+  test('a label cap added then removed mid-cycle: usage is never lost, the domain cap still sums every endpoint', () => {
+    const dom = { 'alchemy.com': 1000 }
+    const one = new BudgetBook(dom, {})
+    rec(one, 'alchemy.com#1', 'e1', 20)
+    rec(one, 'alchemy.com#2', 'e2', 10)
+    expect(one.left('alchemy.com#1', NOW, 'e1')!.left).toBe(700)
+    // A label cap is added for #1 (both caps now apply to it, the tighter one is the standing).
+    const two = new BudgetBook({ ...dom, 'alchemy.com#1': 300 }, {})
+    two.load(JSON.parse(JSON.stringify(one.toJSON(NOW))))
+    two.register('e1', 'alchemy.com#1')
+    two.register('e2', 'alchemy.com#2')
+    expect(two.left('alchemy.com#1', NOW, 'e1')).toMatchObject({ left: 100, budget: 300, key: 'ep:e1' })
+    rec(two, 'alchemy.com#1', 'e1', 5)
+    // ... and removed again: back to the domain cap, which counts what #1 and #2 both used.
+    const three = new BudgetBook(dom, {})
+    three.load(JSON.parse(JSON.stringify(two.toJSON(NOW))))
+    three.register('e1', 'alchemy.com#1')
+    three.register('e2', 'alchemy.com#2')
+    expect(three.left('alchemy.com#1', NOW, 'e1')).toMatchObject({ left: 650, key: 'alchemy.com' })
+    expect(three.left('alchemy.com#2', NOW, 'e2')!.left).toBe(650)
+  })
+
+  test('an unbudgeted label next to a label-capped sibling: the domain row still shows the shared usage', () => {
+    const book = new BudgetBook({ 'alchemy.com': 1000, 'alchemy.com#1': 400 }, {})
+    rec(book, 'alchemy.com#1', 'e1', 10)
+    rec(book, 'alchemy.com#2', 'e2', 20)
+    const rows = book.snapshot(NOW).map((r) => [r.provider, r.scope, r.used, r.budget])
+    expect(rows).toEqual([['alchemy.com', 'domain', 300, 1000], ['alchemy.com#1', 'endpoint', 100, 400], ['alchemy.com#2', 'endpoint', 200, null]])
+    expect(book.left('alchemy.com#1', NOW, 'e1')).toMatchObject({ left: 300, key: 'ep:e1' })
+    expect(book.left('alchemy.com#2', NOW, 'e2')).toMatchObject({ left: 700, key: 'alchemy.com' })
+  })
+
+  test('zero on a label from the env leaves that account without a cap of its own; defaults give way to label caps', () => {
+    const env = budgetsFromEnv({ MAMORU_RPC_MONTHLY_BUDGET: 'alchemy.com#1=1000,alchemy.com#2=0' })
+    expect(env).toEqual({ 'quiknode.pro': 80_000_000, 'alchemy.com#1': 1000, 'alchemy.com#2': 0 })
     const book = new BudgetBook(env, {})
-    for (let i = 0; i < 40; i++) book.record('alchemy.com#1', 'eth_blockNumber', now)
-    book.record('alchemy.com#2', 'eth_blockNumber', now)
-    book.record('alchemy.com#3', 'eth_blockNumber', now)
-    expect(book.left('alchemy.com#1', now)!.left).toBe(600)
-    expect(book.left('alchemy.com#2', now)!.left).toBe(4990)
-    expect(book.left('alchemy.com#3', now)).toBeNull()
-    expect(book.left('alchemy.com#1', now)!.key).toBe('alchemy.com#1')
-    // The default domain row is not listed beside its accounts; a turned-off account with no count is not a row either.
-    expect(book.snapshot(now).filter((r) => r.provider.startsWith('alchemy')).map((r) => [r.provider, r.used, r.budget])).toEqual([['alchemy.com#1', 400, 1000], ['alchemy.com#2', 10, 5000], ['alchemy.com#3', 10, null]])
-    // A domain zero still removes the domain budget.
+    rec(book, 'alchemy.com#1', 'e1', 10)
+    rec(book, 'alchemy.com#2', 'e2', 10)
+    expect(book.left('alchemy.com#2', NOW, 'e2')).toBeNull()
+    expect(book.left('alchemy.com#1', NOW, 'e1')!.left).toBe(900)
     expect(budgetsFromEnv({ MAMORU_RPC_MONTHLY_BUDGET: 'alchemy.com=0' })['alchemy.com']).toBeUndefined()
   })
 
-  test('a custom reset day is the domain\'s for every label: same cycle start in record, left and snapshot', () => {
-    const now = Date.UTC(2026, 11, 10)
-    const reset = { 'quiknode.pro': 14 }
-    const start = Date.UTC(2026, 10, 14)
-    for (const budgets of [{ 'quiknode.pro': 100_000 }, { 'quiknode.pro#2': 100_000 }] as Record<string, number>[]) {
-      const book = new BudgetBook(budgets, reset)
-      book.record('quiknode.pro#2', 'eth_call', now)
-      expect(Date.parse(book.snapshot(now)[0]!.cycleStart)).toBe(start)
-      expect(Date.parse(book.snapshot(now)[0]!.resetAt)).toBe(Date.UTC(2026, 11, 14))
-      expect(book.left('quiknode.pro#2', now)!.resetAt).toBe(Date.UTC(2026, 11, 14))
-      expect(book.left('quiknode.pro#2', now)!.left).toBe(100_000 - 20)
-      // The same cycle in the persisted period: a count started on Nov 14 is kept on Dec 10, one of Nov 1 is not.
-      const again = new BudgetBook(budgets, reset)
-      again.load(JSON.parse(JSON.stringify(book.toJSON())))
-      expect(again.left('quiknode.pro#2', now)!.left).toBe(100_000 - 20)
-    }
+  test('the legacy bare-domain row: usage of the domain cap, the starting usage of every label cap, dropped at reset', () => {
+    const legacy = { 'alchemy.com': { start: START, since: START, units: 750, alerted: 0.7 } }
+    const shared = new BudgetBook({ 'alchemy.com': 1000 }, {})
+    shared.load(legacy)
+    expect(shared.left('alchemy.com#1', NOW, 'e1')!.left).toBe(250)
+    rec(shared, 'alchemy.com#2', 'e2', 1)
+    expect(shared.left('alchemy.com#1', NOW, 'e1')!.left).toBe(240)
+    // The 0.7 mark is carried: no second page for the line already paged.
+    expect(quietly(() => rec(shared, 'alchemy.com#1', 'e1', 1)).alerts).toHaveLength(0)
+    const split = new BudgetBook({ 'alchemy.com#1': 1000, 'alchemy.com#2': 1000 }, {})
+    split.load(legacy)
+    expect(split.left('alchemy.com#1', NOW, 'e1')!.left).toBe(250)
+    expect(split.left('alchemy.com#2', NOW, 'e2')!.left).toBe(250)
+    // Kept with the counts until the cycle ends, then gone.
+    const saved = JSON.parse(JSON.stringify(split.toJSON(NOW)))
+    expect(saved.legacy['alchemy.com'].units).toBe(750)
+    const next = Date.UTC(2027, 0, 5)
+    expect(split.left('alchemy.com#1', next, 'e1')!.left).toBe(1000)
+    expect(JSON.parse(JSON.stringify(split.toJSON(next))).legacy).toEqual({})
+    // A count of the previous cycle is not carried either.
+    const stale = new BudgetBook({ 'alchemy.com': 1000 }, {})
+    stale.load({ 'alchemy.com': { start: Date.UTC(2026, 10, 1), since: Date.UTC(2026, 10, 1), units: 999, alerted: 0.9 } })
+    expect(stale.left('alchemy.com#1', NOW, 'e1')!.left).toBe(1000)
   })
 
-  test('legacy bare-domain counts start every label of the domain for the cycle, with the highest alert mark', () => {
-    const now = Date.UTC(2026, 11, 10)
-    const start = Date.UTC(2026, 11, 1)
-    const legacy = { start, since: start, units: 750, alerted: 0.7 }
-    // A restart with #1 and #2 budgeted by label: neither looks fresher than the whole legacy count.
-    const book = new BudgetBook({ 'alchemy.com#1': 1000, 'alchemy.com#2': 1000 }, {})
-    book.load({ 'alchemy.com': legacy, 'alchemy.com#1': { start, since: start + 5, units: 800, alerted: 0.7 } })
-    expect(book.left('alchemy.com#1', now)!.left).toBe(200) // has its own period already (seeded at an earlier start): not seeded twice
-    expect(book.left('alchemy.com#2', now)!.left).toBe(250) // a label with none starts from the legacy count
-    const out: string[] = []
-    const real = console.error
-    console.error = (...a: unknown[]) => void out.push(a.map(String).join(' '))
-    try {
-      book.record('alchemy.com#2', 'eth_blockNumber', now) // 760: no new alert, the 0.7 mark is carried
-    } finally {
-      console.error = real
+  test('reset: a new cycle starts every endpoint and cap from zero', () => {
+    const book = new BudgetBook({ 'alchemy.com': 1000, 'alchemy.com#1': 500 }, {})
+    rec(book, 'alchemy.com#1', 'e1', 30)
+    expect(book.left('alchemy.com#1', NOW, 'e1')!.left).toBe(200)
+    const next = Date.UTC(2027, 0, 2)
+    expect(book.left('alchemy.com#1', next, 'e1')!.left).toBe(500)
+    expect(book.snapshot(next).map((r) => r.used)).toEqual([0, 0])
+    expect(quietly(() => rec(book, 'alchemy.com#1', 'e1', 36, next)).alerts).toHaveLength(1)
+  })
+
+  test('a custom reset day is the domain\'s for every endpoint: the same cycle in record, left and snapshot', () => {
+    const reset = { 'quiknode.pro': 14 }
+    for (const caps of [{ 'quiknode.pro': 100_000 }, { 'quiknode.pro#2': 100_000 }] as Record<string, number>[]) {
+      const book = new BudgetBook(caps, reset)
+      book.record('quiknode.pro#2', 'eth_call', NOW, () => {}, 'e2')
+      const row = book.snapshot(NOW).find((r) => r.budget !== null)!
+      expect(Date.parse(row.cycleStart)).toBe(Date.UTC(2026, 10, 14))
+      expect(Date.parse(row.resetAt)).toBe(Date.UTC(2026, 11, 14))
+      expect(book.left('quiknode.pro#2', NOW, 'e2')).toMatchObject({ left: 100_000 - 20, resetAt: Date.UTC(2026, 11, 14) })
+      const again = new BudgetBook(caps, reset)
+      again.load(JSON.parse(JSON.stringify(book.toJSON(NOW))))
+      expect(again.left('quiknode.pro#2', NOW, 'e2')!.left).toBe(100_000 - 20)
     }
-    expect(out.filter((l) => l.startsWith('[alert]'))).toHaveLength(0)
-    expect(book.toJSON()['alchemy.com#2']).toEqual({ start, since: start, units: 760, alerted: 0.7 })
-    expect(book.snapshot(now).map((r) => [r.provider, r.used])).toEqual([['alchemy.com#1', 800], ['alchemy.com#2', 760]])
-    // A restart that adds an unbudgeted #3 and keeps #1 and #2: #3 counts in the bare row, which keeps its legacy units.
-    const again = new BudgetBook({ 'alchemy.com#1': 1000, 'alchemy.com#2': 1000 }, {})
-    again.load(JSON.parse(JSON.stringify(book.toJSON())))
-    expect(again.left('alchemy.com#1', now)!.left).toBe(200)
-    expect(again.left('alchemy.com#2', now)!.left).toBe(240)
-    again.record('alchemy.com#3', 'eth_blockNumber', now)
-    expect(again.left('alchemy.com#3', now)).toBeNull()
-    expect(again.left('alchemy.com#2', now)!.left).toBe(240)
-    // A lone bare-label key: that account starts from the legacy count, the rest stay in the bare counter.
-    const lone = new BudgetBook({ 'alchemy.com#1': 1000 }, {})
-    lone.load({ 'alchemy.com': legacy })
-    expect(lone.left('alchemy.com#1', now)!.left).toBe(250)
-    expect(lone.left('alchemy.com#2', now)).toBeNull()
-    // The next cycle drops the legacy count: no account starts from last cycle's use.
-    const next = Date.UTC(2027, 0, 5)
-    expect(lone.left('alchemy.com#1', next)!.left).toBe(1000)
-    lone.record('alchemy.com#1', 'eth_blockNumber', next)
-    expect(lone.left('alchemy.com#1', next)!.left).toBe(990)
-    // Under a domain budget it stays one shared count.
-    const shared = new BudgetBook({ 'alchemy.com': 1000 }, {})
-    shared.load({ 'alchemy.com': legacy })
-    expect(shared.left('alchemy.com#2', now)!.left).toBe(250)
   })
 
   test('labelled Alchemy keys are priced in CU, not one per request', () => {

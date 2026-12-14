@@ -97,7 +97,7 @@ describe('RpcMetrics budget', () => {
     for (let i = 0; i < 7; i++) a.recordRequest('alchemy.com', 'eth_call', false, now)
     expect(alerts()).toHaveLength(1)
     // Saved at once on the alert, not at the next minute's write.
-    expect(JSON.parse(readFileSync(join(dir, 'rpc-usage.json'), 'utf8')).budget['alchemy.com'].alerted).toBe(0.7)
+    expect(JSON.parse(readFileSync(join(dir, 'rpc-usage.json'), 'utf8')).budget.marks['domain:alchemy.com'].alerted).toBe(0.7)
     const b = new RpcMetrics(dir, book())
     b.recordRequest('alchemy.com', 'eth_call', false, now)
     expect(alerts()).toHaveLength(1)
@@ -114,7 +114,7 @@ describe('budget alert order (review)', () => {
     const m = new RpcMetrics(dir, new BudgetBook({ 'drpc.org': 10 }, {}))
     let seen = null as number | null
     console.error = (...a: unknown[]) => {
-      if (String(a[0]).startsWith('[alert]')) seen = JSON.parse(readFileSync(join(dir, 'rpc-usage.json'), 'utf8')).budget['drpc.org'].alerted
+      if (String(a[0]).startsWith('[alert]')) seen = JSON.parse(readFileSync(join(dir, 'rpc-usage.json'), 'utf8')).budget.marks['domain:drpc.org'].alerted
     }
     for (let i = 0; i < 7; i++) m.recordRequest('drpc.org', 'eth_call', false)
     expect(seen).toBe(0.7)

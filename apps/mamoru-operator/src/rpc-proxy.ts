@@ -1,5 +1,6 @@
 import type { Server } from 'bun'
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { createHash } from 'node:crypto'
 import { BASE_CHAIN_ID, chainOf, isChainId } from '@mamoru/domain'
 import { finalMarginBlocks, LATEST_QUIET_MS, ReadCache, blockParam as pinnedBlockParam, isRead, pinnedBlock, type ReadCacheStats } from './read-cache.ts'
 
@@ -164,6 +165,11 @@ export function routersFromEnv(env: Env = process.env): string[] {
  * otto/mamoru#590: one key per HTTP endpoint, whatever its spelling (host case, default port, trailing dot, a fragment,
  * which never reaches the server, a trailing slash on the path only: a query is kept exactly as written).
  */
+/** A stable id of an endpoint for counters kept across restarts: a hash of its normalised URL, never the URL (a key is in it). */
+export function endpointId(url: string): string {
+  return createHash('sha256').update(sameUrlKey(url)).digest('hex').slice(0, 16)
+}
+
 export function sameUrlKey(raw: string): string {
   const u = new URL(raw)
   u.hostname = u.hostname.toLowerCase().replace(/\.+$/, '')
@@ -328,15 +334,18 @@ export function sameOperator(a: string, b: string): boolean {
  * `labelProviders` numbers them in this order, so `domain#n` names one endpoint in the proxy's counters, quota and
  * budgets and in the boot's trusted list (otto/mamoru#601). A loopback upstream is alone.
  */
-export function providerList(upstream: string, o: { trusted?: readonly string[]; fallbacks?: readonly string[]; routers?: readonly string[]; local?: boolean }): { trusted: string[]; logSources: string[]; providers: string[] } {
+export function providerList(upstream: string, o: { trusted?: readonly string[]; fallbacks?: readonly string[]; routers?: readonly string[]; local?: boolean }): { trusted: string[]; trustedFallbacks: string[]; logSources: string[]; providers: string[] } {
   const routerKeys = new Set((o.routers ?? []).map(sameUrlKey))
   const isRouter = (url: string) => routerKeys.has(sameUrlKey(url))
   const seen = new Set<string>([sameUrlKey(upstream)])
   const take = (urls: readonly string[]) => urls.filter((u) => !isRouter(u) && !seen.has(sameUrlKey(u)) && (seen.add(sameUrlKey(u)), true))
-  const trusted = o.local ? [upstream] : [upstream, ...take(o.trusted ?? [])]
-  const logSources = o.local ? [upstream] : [...trusted, ...take(o.fallbacks ?? [])]
+  // As configured, a loopback upstream included: the keyed ones beside the upstream (what a long log range is kept off).
+  const trustedFallbacks = take(o.trusted ?? [])
+  const fallbacks = take(o.fallbacks ?? [])
+  const trusted = o.local ? [upstream] : [upstream, ...trustedFallbacks]
+  const logSources = o.local ? [upstream] : [...trusted, ...fallbacks]
   const routers = o.local ? [] : (o.routers ?? []).filter((r, i, all) => all.findIndex((x) => sameUrlKey(x) === sameUrlKey(r)) === i)
-  return { trusted, logSources, providers: [...logSources, ...routers] }
+  return { trusted, trustedFallbacks, logSources, providers: [...logSources, ...routers] }
 }
 
 /** Provider URL -> display label: registrable domain only, `#1`/`#2` suffix when several providers
@@ -448,7 +457,7 @@ export type RpcProxyOptions = {
    * otto/mamoru#420: what is left of each provider's monthly budget, by domain, to weigh the read spread with. Default:
    * the budgets `metrics` counts (MAMORU_RPC_MONTHLY_BUDGET); null, or no metrics: the configured weights alone.
    */
-  budget?: ((domain: string, now: number) => BudgetLeft | null) | null
+  budget?: ((label: string, now: number, endpoint?: string) => BudgetLeft | null) | null
   /** Tests: the draw for the weighted spread, in [0, 1). */
   random?: () => number
   /** This proxy's name in /metrics (`chain`, `monad`, `l1`). */
@@ -591,7 +600,7 @@ export class OutageWatch {
   }
 }
 
-export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { url: string; stop: () => void; handle: (req: Request) => Promise<Response>; cacheStats: () => (ReadCacheStats & { clock?: ClockStats }) | null; tail: () => TailStats | null; chainTail: ChainTail | null } {
+export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { url: string; stop: () => void; handle: (req: Request) => Promise<Response>; cacheStats: () => (ReadCacheStats & { clock?: ClockStats }) | null; tail: () => TailStats | null; chainTail: ChainTail | null; labelOf: (url: string) => string } {
   const providerTimeoutMs = opts.providerTimeoutMs ?? 30_000
   const rawSend = opts.fetch ?? fetch
   // otto/mamoru#285: with `chainId`, every provider proves its chain before its first use. Another chain shuts it
@@ -696,11 +705,18 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   if (isRouter(upstream)) throw new Error('MAMORU_RPC_ROUTERS names the upstream RPC: a router is never trusted')
   const routers = local ? [] : configuredRouters
   /** The upstream and the trusted keyed providers (the only ones a decision read may come from); every provider, trusted first, with the routers (sends only) last. See providerList. */
-  const { trusted, logSources, providers } = providerList(upstream, { trusted: opts.trusted ?? trustedFromEnv(), fallbacks, routers, local })
-  const trustedFallbacks = trusted.slice(1)
+  const { trusted, trustedFallbacks, logSources, providers } = providerList(upstream, { trusted: opts.trusted ?? trustedFromEnv(), fallbacks, routers, local })
   const labels = labelProviders(providers)
-  const labelOf = (url: string) => labels.get(url) ?? registrableDomain(new URL(url).hostname)
-  for (const url of providers) quota.register(url, labelOf(url), proxyName)
+  /** A provider's label, whatever the spelling of its URL (the same endpoint is one label). */
+  const labelByKey = new Map(providers.map((u) => [sameUrlKey(u), labels.get(u)!]))
+  const labelOf = (url: string) => labels.get(url) ?? labelByKey.get(sameUrlKey(url)) ?? registrableDomain(new URL(url).hostname)
+  const ids = new Map(providers.map((u) => [u, endpointId(u)]))
+  const idOf = (url: string) => ids.get(url) ?? endpointId(url)
+  for (const url of providers) {
+    quota.register(url, labelOf(url), proxyName)
+    // Budgets are counted per endpoint under this id: a label that moves (a reorder) moves no count.
+    if (metrics) safeMetrics(() => metrics.registerEndpoint?.(idOf(url), labelOf(url)))
+  }
   /** otto/mamoru#420: each trusted provider's read weight, by its label first, then its domain; 1 when not named. */
   const weightTable = opts.weights ?? weightsFromEnv()
   const weightOf = (url: string): number => {
@@ -709,12 +725,12 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   }
   const random = opts.random ?? Math.random
   const budgetOf =
-    opts.budget !== undefined ? opts.budget : metrics && typeof metrics.budgetLeft === 'function' ? (domain: string, now: number) => metrics.budgetLeft(domain, now) : null
+    opts.budget !== undefined ? opts.budget : metrics && typeof metrics.budgetLeft === 'function' ? (label: string, now: number, endpoint?: string) => metrics.budgetLeft(label, now, endpoint) : null
   /** otto/mamoru#420: each provider's standing in its budget; none when unknown, and a counter that throws never stops a read. */
   const standingOf = (url: string, now: number): BudgetLeft | null => {
     if (!budgetOf) return null
     try {
-      return budgetOf(labelOf(url).toLowerCase(), now)
+      return budgetOf(labelOf(url).toLowerCase(), now, idOf(url))
     } catch {
       return null
     }
@@ -845,7 +861,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
         try {
           const sentAt = Date.now()
           const r = await post(url, body)
-          if (metrics) safeMetrics(() => metrics.recordRequest(label, body.method, isChunk, Date.now(), caller.getStore()))
+          if (metrics) safeMetrics(() => metrics.recordRequest(label, body.method, isChunk, Date.now(), caller.getStore(), idOf(url)))
           const errObj = r.json?.error ?? (wellFormed(r.json) ? undefined : { code: -32603, message: `upstream HTTP ${r.status}` })
           if (errObj && metrics) safeMetrics(() => metrics.recordError(label, body.method, classifyRpcError(r.status, errObj)))
           noteQuota(url, sentAt, r.status, errObj, r.retryAfter, isRpcEnvelope(r.json))
@@ -859,7 +875,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
           }
           last = errObj
         } catch (e) {
-          if (metrics) safeMetrics(() => metrics.recordRequest(label, body.method, isChunk, Date.now(), caller.getStore()))
+          if (metrics) safeMetrics(() => metrics.recordRequest(label, body.method, isChunk, Date.now(), caller.getStore(), idOf(url)))
           last = { code: -32603, message: (e as Error).message.split('\n')[0] }
           quota.backoff(url, label, 'failing')
           outage.failed() // otto/mamoru#444: unreachable or timed out is no answer
@@ -898,11 +914,11 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       r = await post(url, { jsonrpc: '2.0', id: ++id, method, params }, timeoutMs)
     } catch (e) {
       const rpc = { code: -32603, message: (e as Error).message.split('\n')[0] }
-      if (metrics) safeMetrics(() => (metrics.recordRequest(label, method, isChunk, Date.now(), caller.getStore()), metrics.recordError(label, method, classifyRpcError(undefined, rpc))))
+      if (metrics) safeMetrics(() => (metrics.recordRequest(label, method, isChunk, Date.now(), caller.getStore(), idOf(url)), metrics.recordError(label, method, classifyRpcError(undefined, rpc))))
       outage.failed() // otto/mamoru#444: unreachable or timed out is no answer
       throw Object.assign(new Error(String(rpc.message)), { rpc })
     }
-    if (metrics) safeMetrics(() => metrics.recordRequest(label, method, isChunk, Date.now(), caller.getStore()))
+    if (metrics) safeMetrics(() => metrics.recordRequest(label, method, isChunk, Date.now(), caller.getStore(), idOf(url)))
     const rpc = r.json?.error ?? (wellFormed(r.json) ? undefined : { code: -32603, message: `upstream HTTP ${r.status}` })
     noteQuota(url, sentAt, r.status, rpc, r.retryAfter, isRpcEnvelope(r.json))
     if (!rpc) {
@@ -1495,5 +1511,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     tail: () => tail?.stats() ?? null,
     /** otto/mamoru#501: the tail itself, for funding's watch of the Safes it shows (funding-tail.ts). */
     chainTail: tail,
+    /** The label (`alchemy.com#2`) this proxy gives a provider URL, in any spelling of it: the one its counters, quota and budgets use. */
+    labelOf,
   }
 }

@@ -413,7 +413,7 @@ export class RpcMetrics {
   }
 
   /** One attempt sent to `provider` for `method` (whatever the outcome). `isChunk` marks a sub-request of a split eth_getLogs range. */
-  recordRequest(provider: string, method: string, isChunk: boolean, now: number = Date.now(), component: Component = 'unlabelled'): void {
+  recordRequest(provider: string, method: string, isChunk: boolean, now: number = Date.now(), component: Component = 'unlabelled', endpoint: string = provider): void {
     // CU estimate only makes sense against Alchemy's billed usage; other providers are free-tier/public and are not billed per-request.
     const cu = /alchemy/i.test(provider) ? cuFor(method) : 0
     for (const b of [this.cumulative, this.hourBuckets(now)]) {
@@ -431,7 +431,7 @@ export class RpcMetrics {
       c.cuEstimate += cu
     }
     // An alert line crossed is saved before it is written: a restart must not page again for it.
-    if (!this.budget.record(provider, method, now, () => this.persist(now))) this.maybePersist(now)
+    if (!this.budget.record(provider, method, now, () => this.persist(now), endpoint)) this.maybePersist(now)
   }
 
   /** otto/mamoru#499: one request of `component` answered without any provider request (cuEstimate: the Alchemy CU it would have cost). */
@@ -511,9 +511,14 @@ export class RpcMetrics {
     return this.budget.snapshot(now)
   }
 
+  /** otto/mamoru#601: an endpoint of a running proxy, by its stable id and its label: budgets are counted per endpoint. */
+  registerEndpoint(id: string, label: string): void {
+    this.budget.register(id, label)
+  }
+
   /** otto/mamoru#420: what is left of provider `label`'s budget in its cycle, for the proxy's read spread; null without a budget. */
-  budgetLeft(label: string, now: number = Date.now()): BudgetLeft | null {
-    return this.budget.left(label, now)
+  budgetLeft(label: string, now: number = Date.now(), endpoint: string = label): BudgetLeft | null {
+    return this.budget.left(label, now, endpoint)
   }
 
   cuEstimateTotal(): number {

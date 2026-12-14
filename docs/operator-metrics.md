@@ -133,7 +133,7 @@ account keys are shortened to 8 chars. Example (values illustrative):
   second provider that answers.
 - **Provider states and budgets** (otto/mamoru#418, #420): `rpc.providers` lists each provider of each proxy by
   host-free label as `ok`, `burst_limited` (10 s), `failing` (30 s) or `exhausted` (until its quota resets);
-  `rpc.quota` keeps the exhausted ones with their next recheck. `rpc.budget` is each provider domain's use in its
+  `rpc.quota` keeps the exhausted ones with their next recheck. `rpc.budget` has one row per endpoint label (`scope: endpoint`: its own use, and its cap when its label has one) and one per provider domain with a cap (`scope: domain`: the sum of its endpoints) in its
   quota cycle against `MAMORU_RPC_MONTHLY_BUDGET`, with `forecastExhaustedAt` at the cycle's average rate
   (`countedSince` later than `cycleStart` means the count began mid-cycle). See `docs/process/rpc-providers.md`.
 - **Persistence**: the cumulative counters and the 48h ring are both persisted to

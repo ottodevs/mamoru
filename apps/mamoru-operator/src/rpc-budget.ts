@@ -1,9 +1,16 @@
 // otto/mamoru#418: each keyed provider's use in its quota cycle against a monthly budget, with one alert at 70% and one
 // at 90% carrying a forecast of the day the budget runs out at the current rate. Before this the only warning was the
-// provider's own email after the quota was gone. A budget named by domain (`alchemy.com=N`) is the cap of the whole
-// domain, counted once across every key under it (a plan's quota is shared by its keys). Only an explicit label key
-// (`alchemy.com#2=N`, otto/mamoru#601) gives that account its own cap and its own count; `alchemy.com#2=0` turns that
-// account's budget off. `#n` follows the order of the URLs in the env.
+// provider's own email after the quota was gone.
+//
+// Model (otto/mamoru#601): usage is counted and persisted per ENDPOINT, under a stable id (a hash of the normalised URL,
+// never the URL), in the quota cycle of its provider domain. A cap is then either
+//  - a domain cap (`alchemy.com=N`): used = the sum of every endpoint of that domain in the cycle (a plan's quota is
+//    shared by its keys), or
+//  - a label cap (`alchemy.com#2=N`): used = that endpoint's own count; the label resolves to its endpoint at boot
+//    (`#n` follows the order of the URLs), `alchemy.com#2=0` turns that account's cap off.
+// Both may apply to one endpoint. Reordering URLs, or adding or removing a cap, never moves or loses a count, because
+// no count is stored under a label or a cap. A count a previous version kept under the bare domain is carried for the
+// rest of its cycle as usage of the domain cap and as the starting usage of every label cap of that domain.
 import { cuFor, logErr, QUICKNODE_CREDITS_PER_CALL } from './metrics.ts'
 import { cycleStart, domainOfLabel, nextReset, resetDaysFromEnv } from './quota.ts'
 
@@ -23,27 +30,22 @@ export const BUDGET_ALERTS = [0.7, 0.9] as const
  * cycle (Alchemy CU, QuickNode credits, requests for any other). Merged over the defaults; 0 turns a budget off.
  */
 export function budgetsFromEnv(env: Env = process.env): Record<string, number> {
-  const out: Record<string, number> = { ...DEFAULT_MONTHLY_BUDGETS }
+  const given: Record<string, number> = {}
   for (const pair of (env.MAMORU_RPC_MONTHLY_BUDGET ?? '').split(',')) {
     const [host, units] = pair.split('=').map((x) => x.trim())
     const n = Number(units)
-    if (host && units && Number.isFinite(n) && n >= 0) out[host.toLowerCase()] = n
+    if (host && units && Number.isFinite(n) && n >= 0) given[host.toLowerCase()] = n
   }
-  // 0 turns a domain's budget off; on a label key it is kept, so that one account is off while its domain's cap stays.
+  // The default cap of a domain is not applied beside caps the env sets per account of that domain: they replace it.
+  const out: Record<string, number> = {}
+  for (const [d, n] of Object.entries(DEFAULT_MONTHLY_BUDGETS)) if (!Object.keys(given).some((k) => k.startsWith(`${d}#`))) out[d] = n
+  Object.assign(out, given)
+  // 0 turns a domain's cap off; on a label key it is kept, so that one account has no cap of its own.
   for (const [k, v] of Object.entries(out)) if (v === 0 && !k.includes('#')) delete out[k]
   return out
 }
 
 export type BudgetUnit = 'cu' | 'credits' | 'requests'
-
-/**
- * The counter a request to provider `label` is counted in: its own when the budgets name that label, else its domain's
- * (one count shared by every key of the domain).
- */
-export function counterKeyOf(budgets: Readonly<Record<string, number>>, label: string): string {
-  const l = label.toLowerCase()
-  return l in budgets ? l : domainOfLabel(l)
-}
 
 export function unitOf(domainOrLabel: string): BudgetUnit {
   const domain = domainOfLabel(domainOrLabel)
@@ -57,10 +59,16 @@ export function unitsFor(domain: string, method: string): number {
 }
 
 /** `start`: the cycle's start. `since`: when this cycle's count began (later than `start` when the counter is new). */
-type Period = { start: number; since: number; units: number; alerted: number }
+type Usage = { label: string; start: number; since: number; units: number }
+/** A count a previous version kept under the bare provider domain (every key of it together), carried to its cycle's end. */
+type Legacy = { start: number; since: number; units: number; alerted: number }
+type Mark = { start: number; alerted: number }
 
 export type BudgetSnapshot = {
+  /** An endpoint's label (`alchemy.com#2`), or a provider domain (`alchemy.com`) for its summed use. */
   provider: string
+  /** `endpoint`: one URL's own use, with its cap when the label has one. `domain`: the sum of every endpoint of the domain, against the domain cap. */
+  scope: 'endpoint' | 'domain'
   unit: BudgetUnit
   used: number
   budget: number | null
@@ -103,135 +111,203 @@ export function budgetWeights(cands: readonly { domain: string; weight: number; 
   return cands.map((c, i) => (c.weight > 0 ? c.weight * (rates[i] ?? mean) : 0))
 }
 
-const MAX_DOMAINS = 32
+const MAX_ENDPOINTS = 64
 const MIN_RATE_WINDOW_MS = 60 * 60_000
 
 export class BudgetBook {
-  private periods = new Map<string, Period>()
-  /** The bare-domain counts read at start (see `load`): the starting point of a label's count in that cycle. */
-  private legacy = new Map<string, Period>()
+  /** Endpoint id -> its count in its provider's current cycle: the only count there is. */
+  private usage = new Map<string, Usage>()
+  private marks = new Map<string, Mark>()
+  private legacy = new Map<string, Legacy>()
+  /** Endpoint id -> its label in the running proxy (registered at boot; `#n` follows the URL order). */
+  private labels = new Map<string, string>()
 
   constructor(
     private readonly budgets: Record<string, number> = budgetsFromEnv(),
     private readonly resetDays: Record<string, number> = resetDaysFromEnv(),
   ) {}
 
-  load(raw: unknown): void {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
-    for (const [d, p] of Object.entries(raw as Record<string, Partial<Period>>)) {
-      if (this.periods.size >= MAX_DOMAINS) break
-      if (!p || ![p.start, p.since, p.units, p.alerted].every((x) => typeof x === 'number' && Number.isFinite(x))) continue
-      this.periods.set(d, { start: p.start!, since: p.since!, units: p.units!, alerted: p.alerted! })
-    }
-    // Counts kept under a bare domain were made by every key of that domain together. They are not moved to one
-    // account: they are kept as `legacy`, and each label of the domain that starts counting in the same cycle starts
-    // from them (an overestimate, so no account looks fresher than it is), with the highest alert mark. A legacy count
-    // of an earlier cycle is dropped. The bare row itself stays the counter of labels with no budget of their own.
-    for (const [d, p] of this.periods) if (!d.includes('#')) this.legacy.set(d, { ...p })
+  /** An endpoint of a running proxy, by its id and its label. Re-registering with another label (a reorder) moves no count. */
+  register(id: string, label: string): void {
+    this.labels.set(id, label.toLowerCase())
   }
 
-  toJSON(): Record<string, Period> {
-    return Object.fromEntries(this.periods)
+  private labelOf(id: string): string {
+    return this.labels.get(id) ?? this.usage.get(id)?.label ?? id
+  }
+  private labelCap(label: string): number | undefined {
+    const n = label.includes('#') ? this.budgets[label] : undefined
+    return n && n > 0 ? n : undefined
+  }
+  private domainCap(domain: string): number | undefined {
+    const n = this.budgets[domain]
+    return n && n > 0 ? n : undefined
+  }
+  private legacyOf(domain: string, now: number): Legacy | null {
+    const l = this.legacy.get(domain)
+    if (!l) return null
+    if (l.start === cycleStart(domain, now, this.resetDays)) return l
+    this.legacy.delete(domain)
+    return null
+  }
+  private current(id: string, now: number): Usage | null {
+    const u = this.usage.get(id)
+    return u && u.start === cycleStart(domainOfLabel(this.labelOf(id)), now, this.resetDays) ? u : null
+  }
+  private idsOf(domain: string): string[] {
+    return [...new Set([...this.labels.keys(), ...this.usage.keys()])].filter((id) => domainOfLabel(this.labelOf(id)) === domain)
+  }
+  /** What the domain cap counts: every endpoint of the domain in this cycle, and the legacy count. */
+  private domainUse(domain: string, now: number): { used: number; since: number } {
+    const l = this.legacyOf(domain, now)
+    let used = l?.units ?? 0
+    let since = l?.since ?? Infinity
+    for (const id of this.idsOf(domain)) {
+      const u = this.current(id, now)
+      if (!u) continue
+      used += u.units
+      since = Math.min(since, u.since)
+    }
+    return { used, since: Number.isFinite(since) ? since : now }
+  }
+  /** What the label cap counts: that endpoint's own count, from the legacy count of its domain as a starting use. */
+  private endpointUse(id: string, now: number): { used: number; since: number } {
+    const domain = domainOfLabel(this.labelOf(id))
+    const l = this.legacyOf(domain, now)
+    const u = this.current(id, now)
+    return { used: (u?.units ?? 0) + (l?.units ?? 0), since: Math.min(u?.since ?? now, l?.since ?? Infinity) }
+  }
+
+  load(raw: unknown): void {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
+    const num = (...xs: unknown[]) => xs.every((x) => typeof x === 'number' && Number.isFinite(x))
+    const r = raw as Record<string, any>
+    if (r.v === 2) {
+      for (const [id, u] of Object.entries((r.endpoints ?? {}) as Record<string, Partial<Usage>>)) {
+        if (this.usage.size >= MAX_ENDPOINTS) break
+        if (u && typeof u.label === 'string' && num(u.start, u.since, u.units)) this.usage.set(id, { label: u.label, start: u.start!, since: u.since!, units: u.units! })
+      }
+      for (const [k, m] of Object.entries((r.marks ?? {}) as Record<string, Partial<Mark>>)) if (m && num(m.start, m.alerted)) this.marks.set(k, { start: m.start!, alerted: m.alerted! })
+      for (const [d, l] of Object.entries((r.legacy ?? {}) as Record<string, Partial<Legacy>>)) if (l && num(l.start, l.since, l.units, l.alerted)) this.legacy.set(d, l as Legacy)
+      return
+    }
+    // The version before: one count per bare provider domain, made by every key of it.
+    for (const [d, p] of Object.entries(r as Record<string, Partial<Legacy>>)) {
+      if (!d.includes('#') && p && num(p.start, p.since, p.units, p.alerted)) this.legacy.set(d, { start: p.start!, since: p.since!, units: p.units!, alerted: p.alerted! })
+    }
+  }
+
+  toJSON(now: number = Date.now()): Record<string, unknown> {
+    const endpoints: Record<string, Usage> = {}
+    for (const [id, u] of this.usage) endpoints[id] = u
+    const legacy: Record<string, Legacy> = {}
+    for (const d of [...this.legacy.keys()]) {
+      const l = this.legacyOf(d, now)
+      if (l) legacy[d] = l
+    }
+    return { v: 2, endpoints, marks: Object.fromEntries(this.marks), legacy }
   }
 
   /**
-   * One request to the provider labelled `label`. When it crosses an alert line, the mark is set and `save` runs before
-   * the [alert] line is written: a restart after the page reloads the mark and never pages again for that line.
+   * One request to the endpoint `id` (default: its label), labelled `label`. When it crosses an alert line of its label
+   * cap or of its domain cap, the mark is set and `save` runs before the [alert] line is written: a restart after the
+   * page reloads the mark and never pages again for that line.
    */
-  record(label: string, method: string, now: number = Date.now(), save: () => void = () => {}): boolean {
-    const key = counterKeyOf(this.budgets, label)
-    const domain = domainOfLabel(key)
-    const p = this.period(key, now)
-    if (!p) return false
-    p.units += unitsFor(domain, method)
-    const budget = this.budgets[key]
-    if (!budget) return false
-    const crossed = BUDGET_ALERTS.filter((f) => p.units >= f * budget && p.alerted < f).at(-1)
-    if (crossed === undefined) return false
-    p.alerted = crossed
-    save()
-    const forecast = this.forecast(domain, p, budget, now)
-    const reset = nextReset(domain, now, this.resetDays)
-    // One journal line, under the redactor's length cap: the forecast and the reset must not be cut off.
-    const day = (t: number) => new Date(t).toISOString().slice(0, 10)
-    logErr(
-      '[alert]',
-      `RPC provider ${key} at ${Math.floor((p.units / budget) * 100)}% of its monthly budget (${p.units}/${budget} ${unitOf(domain)} since ${day(p.since)}): ` +
-        (forecast === null ? `lasts to its reset ${day(reset)}` : `spent ~${new Date(forecast).toISOString().slice(0, 16)}Z at this rate, resets ${day(reset)}`),
-    )
-    return true
+  record(label: string, method: string, now: number = Date.now(), save: () => void = () => {}, id: string = label): boolean {
+    const lbl = label.toLowerCase()
+    this.labels.set(id, lbl)
+    const domain = domainOfLabel(lbl)
+    const start = cycleStart(domain, now, this.resetDays)
+    let u = this.usage.get(id)
+    if (!u || u.start !== start) {
+      if (!u && this.usage.size >= MAX_ENDPOINTS) return false
+      this.usage.set(id, (u = { label: lbl, start, since: now, units: 0 }))
+    }
+    u.label = lbl
+    u.units += unitsFor(domain, method)
+    let paged = false
+    const checks: { key: string; name: string; cap: number; use: { used: number; since: number } }[] = []
+    const lc = this.labelCap(lbl)
+    if (lc) checks.push({ key: `ep:${id}`, name: lbl, cap: lc, use: this.endpointUse(id, now) })
+    const dc = this.domainCap(domain)
+    if (dc) checks.push({ key: `domain:${domain}`, name: domain, cap: dc, use: this.domainUse(domain, now) })
+    for (const c of checks) {
+      let m = this.marks.get(c.key)
+      if (!m || m.start !== start) this.marks.set(c.key, (m = { start, alerted: this.legacyOf(domain, now)?.alerted ?? 0 }))
+      const crossed = BUDGET_ALERTS.filter((f) => c.use.used >= f * c.cap && m!.alerted < f).at(-1)
+      if (crossed === undefined) continue
+      m.alerted = crossed
+      paged = true
+      save()
+      const forecast = this.forecast(domain, c.use, c.cap, start, now)
+      const reset = nextReset(domain, now, this.resetDays)
+      // One journal line, under the redactor's length cap: the forecast and the reset must not be cut off.
+      const day = (t: number) => new Date(t).toISOString().slice(0, 10)
+      logErr(
+        '[alert]',
+        `RPC provider ${c.name} at ${Math.floor((c.use.used / c.cap) * 100)}% of its monthly budget (${c.use.used}/${c.cap} ${unitOf(domain)} since ${day(c.use.since)}): ` +
+          (forecast === null ? `lasts to its reset ${day(reset)}` : `spent ~${new Date(forecast).toISOString().slice(0, 16)}Z at this rate, resets ${day(reset)}`),
+      )
+    }
+    return paged
   }
 
+  /** One row per endpoint (its own use, and its cap when its label has one) and one per domain with a cap (the sum of its endpoints). */
   snapshot(now: number = Date.now()): BudgetSnapshot {
     const out: BudgetSnapshot = []
-    const names = new Set([...this.periods.keys(), ...Object.keys(this.budgets)])
-    // The bare domain row is not listed beside accounts budgeted by label: it is then their legacy count, not a provider.
-    const split = (n: string) => !n.includes('#') && Object.keys(this.budgets).some((k) => k.startsWith(`${n}#`))
-    const listed = [...names].filter((n) => !split(n)).filter((n) => this.budgets[n] !== 0 || this.periods.has(n))
-    for (const key of listed.sort()) {
-      const domain = domainOfLabel(key)
+    const row = (provider: string, scope: 'endpoint' | 'domain', domain: string, use: { used: number; since: number }, cap: number | null) => {
       const start = cycleStart(domain, now, this.resetDays)
-      const p = this.peek(key, now) ?? { start, since: now, units: 0, alerted: 0 }
-      const budget = this.budgets[key] || null
-      const forecast = budget ? this.forecast(domain, p, budget, now) : null
+      const forecast = cap ? this.forecast(domain, use, cap, start, now) : null
       out.push({
-        provider: key,
+        provider,
+        scope,
         unit: unitOf(domain),
-        used: p.units,
-        budget,
-        usedPct: budget ? Math.round((p.units / budget) * 1000) / 10 : null,
+        used: use.used,
+        budget: cap,
+        usedPct: cap ? Math.round((use.used / cap) * 1000) / 10 : null,
         cycleStart: new Date(start).toISOString(),
         resetAt: new Date(nextReset(domain, now, this.resetDays)).toISOString(),
-        countedSince: new Date(Math.max(p.since, start)).toISOString(),
+        countedSince: new Date(Math.max(use.since, start)).toISOString(),
         forecastExhaustedAt: forecast === null ? null : new Date(forecast).toISOString(),
       })
     }
-    return out
+    const domainCaps = Object.keys(this.budgets).filter((k) => !k.includes('#') && this.domainCap(k))
+    for (const id of new Set([...this.labels.keys(), ...this.usage.keys()])) {
+      const label = this.labelOf(id)
+      const domain = domainOfLabel(label)
+      // An endpoint no longer configured, with no use in this cycle, is gone; a lone endpoint under its domain's cap is that domain's row.
+      if (!this.labels.has(id) && !this.current(id, now)) continue
+      if (label === domain && this.domainCap(domain)) continue
+      row(label, 'endpoint', domain, this.labelCap(label) ? this.endpointUse(id, now) : { used: this.current(id, now)?.units ?? 0, since: this.current(id, now)?.since ?? now }, this.labelCap(label) ?? null)
+    }
+    for (const d of domainCaps) row(d, 'domain', d, this.domainUse(d, now), this.domainCap(d)!)
+    return out.sort((a, b) => (a.provider < b.provider ? -1 : a.provider > b.provider ? 1 : a.scope === b.scope ? 0 : a.scope === 'domain' ? -1 : 1))
   }
 
   /**
-   * otto/mamoru#420: what is left of the budget of provider `label` in its current cycle and when the cycle resets; null without a
-   * budget. Counted by this process only: a key another process also uses has less left than this says.
+   * otto/mamoru#420: what is left of the budget the endpoint `id` draws from in its cycle and when it resets; the tighter
+   * of its label cap and its domain cap; null without either. `key` names the counter, so candidates of one domain cap
+   * share its rate. Counted by this process only: a key another process also uses has less left than this says.
    */
-  left(label: string, now: number = Date.now()): BudgetLeft | null {
-    const key = counterKeyOf(this.budgets, label)
-    const domain = domainOfLabel(key)
-    const budget = this.budgets[key]
-    if (!budget) return null
-    const used = this.peek(key, now)?.units ?? 0
-    return { left: Math.max(0, budget - used), budget, resetAt: nextReset(domain, now, this.resetDays), key }
-  }
-
-  /** The period of counter `key` in the cycle `now` is in, without creating it; a label with none yet starts from its domain's legacy count. */
-  private peek(key: string, now: number): Period | null {
-    const domain = domainOfLabel(key)
-    const start = cycleStart(domain, now, this.resetDays)
-    const kept = this.periods.get(key)
-    if (kept && kept.start === start) return kept
-    const old = key.includes('#') ? this.legacy.get(domain) : undefined
-    if (old && old.start === start) return { start, since: old.since, units: old.units, alerted: old.alerted }
-    if (old && old.start !== start) this.legacy.delete(domain)
-    return null
-  }
-
-  /** This cycle's period of counter `key` (a domain or a label; its reset day is its domain's), started afresh at a reset. Null past MAX_DOMAINS new counters (the rest are not counted). */
-  private period(key: string, now: number): Period | null {
-    const start = cycleStart(domainOfLabel(key), now, this.resetDays)
-    const have = this.peek(key, now)
-    if (have && this.periods.get(key) === have) return have
-    if (!this.periods.has(key) && this.periods.size >= MAX_DOMAINS) return null
-    const p = have ?? { start, since: now, units: 0, alerted: 0 }
-    this.periods.set(key, p)
-    return p
+  left(label: string, now: number = Date.now(), id: string = label): BudgetLeft | null {
+    const lbl = label.toLowerCase()
+    if (!this.labels.has(id)) this.labels.set(id, lbl)
+    const domain = domainOfLabel(lbl)
+    const resetAt = nextReset(domain, now, this.resetDays)
+    const options: BudgetLeft[] = []
+    const lc = this.labelCap(lbl)
+    if (lc) options.push({ left: Math.max(0, lc - this.endpointUse(id, now).used), budget: lc, resetAt, key: `ep:${id}` })
+    const dc = this.domainCap(domain)
+    if (dc) options.push({ left: Math.max(0, dc - this.domainUse(domain, now).used), budget: dc, resetAt, key: domain })
+    return options.sort((a, b) => a.left - b.left)[0] ?? null
   }
 
   /** When `budget` is reached at the average rate since the count began; null if not before the reset. */
-  private forecast(domain: string, p: Period, budget: number, now: number): number | null {
-    if (p.units >= budget) return now
-    const from = Math.max(p.since, p.start)
-    const rate = p.units / Math.max(now - from, MIN_RATE_WINDOW_MS)
+  private forecast(domain: string, use: { used: number; since: number }, budget: number, start: number, now: number): number | null {
+    if (use.used >= budget) return now
+    const rate = use.used / Math.max(now - Math.max(use.since, start), MIN_RATE_WINDOW_MS)
     if (!(rate > 0)) return null
-    const at = now + (budget - p.units) / rate
+    const at = now + (budget - use.used) / rate
     return at < nextReset(domain, now, this.resetDays) ? Math.round(at) : null
   }
 }

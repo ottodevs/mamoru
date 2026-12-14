@@ -806,7 +806,7 @@ export type OperatorConfig = {
    * before an owner signature the off-chain verifier refused is ever paid for. Absent or fewer than two: such a
    * signature is never sent.
    */
-  trustedClients?: { label: string; client: PublicClient }[]
+  trustedClients?: { label: string; client: PublicClient; /** Its URL: kept only to scrub it (and its host, path, query and user info) out of error text, never reported. */ url?: string }[]
   /** otto/mamoru#140 (part2 #6): what the relayer pays of owner transfers and stops; tests and #147 phase 2 settings only, held to SPONSOR_BOUNDS. Absent: DEFAULT_SPONSOR. */
   sponsor?: SponsorPolicy
   /**
@@ -6977,8 +6977,23 @@ export class Operator {
     if (own.outcome === 'revert') return own
     const trusted = this.cfg.trustedClients ?? []
     if (trusted.length < 2) return own.outcome === 'ok' ? { outcome: 'unproven', why: 'MAMORU_RPC_TRUSTED has fewer than two providers' } : own
-    // A provider's error can carry its URL (the key is in the path or the query): only the label is ever reported.
-    const scrub = (m: string) => m.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S*/gi, '<url>').slice(0, 160)
+    // A provider's error can carry its URL, or its host or key alone (`getaddrinfo ENOTFOUND <key>.host`, `host/v2/<key>`,
+    // a body echoing the key): the host, the path segments, the query values and the user info of every trusted client are
+    // removed wherever they appear, then any URL-shaped token; only the label is ever reported.
+    const tokens = new Set<string>()
+    for (const t of trusted) {
+      if (!t.url) continue
+      try {
+        const u = new URL(t.url)
+        for (const x of [u.hostname, u.username, u.password, ...u.pathname.split('/'), ...[...u.searchParams.values()]]) if (x.length >= 3) tokens.add(decodeURIComponent(x).toLowerCase())
+      } catch {}
+    }
+    const tokenRe = tokens.size ? new RegExp([...tokens].sort((x, y) => y.length - x.length).map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gi') : null
+    const scrub = (m: string) => {
+      let out = m.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S*/gi, '<url>').replace(/\b[\w-]+(?:\.[\w-]+)+(?::\d+)?\/\S*/g, '<url>')
+      if (tokenRe) out = out.replace(tokenRe, '<redacted>')
+      return out.slice(0, 160)
+    }
     const answers = await Promise.all(trusted.map(async (t) => ({ label: t.label, a: await this.groundTruth(t.client, live, deployed, data).catch((e): Outcome => ({ outcome: 'unavailable', why: (e as Error).message.split('\n')[0] ?? 'error' })) })))
     const whyOf = (x: { a: Outcome }) => scrub((x.a as { why?: string }).why ?? '')
     const revert = answers.find((x) => x.a.outcome === 'revert')
