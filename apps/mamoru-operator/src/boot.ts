@@ -25,7 +25,7 @@ import { CCTP_DOMAIN_MONAD, MESSAGE_TRANSMITTER_V2 } from './cctp.ts'
 import { BridgeOut, ETHEREUM_CHAIN_ID, L1_BUNDLER_TIMEOUT_MS, L1_HANDLE_OPS_GAS, L1_USDC } from './bridge-out.ts'
 import { L1Bundler, paymasterFromEnv } from './paymaster.ts'
 import { QuotaBook } from './quota.ts'
-import { HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
+import { HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, labelProviders, registrableDomain, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
 import { hypersyncFromEnv, sharedLimiter } from './hypersync.ts'
 import { chainTailFromEnv } from './chain-tail.ts'
 import { startServer } from './server.ts'
@@ -458,15 +458,17 @@ export function settingsOverride(c: Pick<OperatorConfig, 'capUsdc' | 'depth'>, o
 /**
  * otto/mamoru#140 (part2 #5): MAMORU_RPC_TRUSTED, comma-separated RPC URLs of independent providers. Each must be
  * https (http only for a loopback host). They are asked directly, not through the loopback proxy, and only to prove an
- * owner signature the off-chain check refused; the label in logs is the host, never the URL (it may carry a key).
- * otto/mamoru#601: several keys of one host (two accounts of one provider) are extra capacity and are allowed when
- * their URLs differ; each is then labelled `host#1`, `host#2`. An exact duplicate URL is refused. Independence still
- * needs at least two distinct HOSTS, so that the outage of one host leaves another: a list on one host is refused at
- * boot, and `quorum` counts proofs by distinct host. Unset: none.
+ * owner signature the off-chain check refused; the label in logs is the provider domain (`alchemy.com#2`), never the
+ * URL or a subdomain (either may carry a key). otto/mamoru#601: several keys of one provider (two accounts, or one
+ * account on two subdomains) are extra capacity and are allowed when their URLs differ, but they are ONE source:
+ * independence is counted by registrable provider domain, the same one the proxy's labels and witnesses use, and needs
+ * at least two of them. A URL is compared lower-cased, without a fragment or a trailing slash, with its query sorted, so
+ * one key spelled two ways is refused as a duplicate. `#n` follows the order of the URLs (after `upstream`, when it is
+ * given: the proxy numbers its providers from the upstream), exactly as the proxy labels them. Unset: none.
  */
-export function parseTrustedRpc(v: string | undefined): { label: string; url: string }[] {
+export function parseTrustedRpc(v: string | undefined, upstream?: string): { label: string; url: string }[] {
   if (v === undefined || v.trim() === '') return []
-  const parsed: { host: string; url: string; href: string }[] = []
+  const parsed: { url: string; norm: string }[] = []
   for (const raw of v.split(',').map((x) => x.trim()).filter(Boolean)) {
     let u: URL
     try {
@@ -475,19 +477,17 @@ export function parseTrustedRpc(v: string | undefined): { label: string; url: st
       throw new Error('MAMORU_RPC_TRUSTED: an entry is not a URL')
     }
     const loopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost'
-    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loopback)) throw new Error(`MAMORU_RPC_TRUSTED: ${u.hostname} is not https`)
-    if (parsed.some((o) => o.href === u.href)) throw new Error(`MAMORU_RPC_TRUSTED: the same URL for ${u.hostname} is listed twice`)
-    parsed.push({ host: u.hostname, url: raw, href: u.href })
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loopback)) throw new Error(`MAMORU_RPC_TRUSTED: ${registrableDomain(u.hostname)} is not https`)
+    u.hash = ''
+    u.searchParams.sort()
+    const norm = `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}${u.search}`
+    if (parsed.some((o) => o.norm === norm)) throw new Error(`MAMORU_RPC_TRUSTED: the same URL for ${registrableDomain(u.hostname)} is listed twice`)
+    parsed.push({ url: raw, norm })
   }
-  if (new Set(parsed.map((p) => p.host)).size < 2) throw new Error('MAMORU_RPC_TRUSTED needs at least two providers on distinct hosts')
-  const total = new Map<string, number>()
-  for (const p of parsed) total.set(p.host, (total.get(p.host) ?? 0) + 1)
-  const seen = new Map<string, number>()
-  return parsed.map((p) => {
-    const n = (seen.get(p.host) ?? 0) + 1
-    seen.set(p.host, n)
-    return { label: (total.get(p.host) ?? 0) > 1 ? `${p.host}#${n}` : p.host, url: p.url }
-  })
+  if (new Set(parsed.map((p) => registrableDomain(new URL(p.url).hostname))).size < 2) throw new Error('MAMORU_RPC_TRUSTED needs at least two providers on distinct provider domains')
+  const own = upstream !== undefined && upstream.trim() !== '' ? [upstream.trim()] : []
+  const labels = labelProviders([...own, ...parsed.map((p) => p.url).filter((u) => !own.includes(u))])
+  return parsed.map((p) => ({ label: labels.get(p.url)!, url: p.url }))
 }
 
 /**
@@ -716,6 +716,8 @@ export async function bootOperator(o: BootOptions) {
     console.log(`[shadow] MAMORU_OPERATOR_SHADOW=1: decides only; relayers, bundler client and RPC proxies refuse every send; state ${o.stateDir}`)
   }
   const bootedAt = Date.now()
+  // otto/mamoru#601: env knobs are refused here, before anything starts, not when the watch is scheduled.
+  const recoveryWatchMs = parseRecoveryWatchMs(process.env.MAMORU_RECOVERY_WATCH_MS)
   const gitSha = await gitShaOnce(process.cwd())
   const rpcMetrics = new RpcMetrics(o.stateDir)
   // otto/mamoru#418: one book of providers out of quota for every proxy of this operator, kept across restarts.
@@ -890,8 +892,6 @@ export async function bootOperator(o: BootOptions) {
   }
   const bundler = refusal === null ? startLiveBundler(client, relayer, chainId, writes.on ? { registry, gasModel: chainOf(registry.chainId).gasModel } : {}) : null
   const knobs = capAndDepth(o, policy)
-  // otto/mamoru#601: refused here, before anything runs, not when the watch is scheduled.
-  const recoveryWatchMs = parseRecoveryWatchMs(process.env.MAMORU_RECOVERY_WATCH_MS)
   // otto/mamoru#212: the operators of the other chains, read for the account's total across chains.
   const peerList = parsePeerOperators(o.peerOperators, chainId)
   const peers = peerList.length ? new PeerExposure(peerList, o.secret) : null
@@ -969,7 +969,7 @@ export async function bootOperator(o: BootOptions) {
       // otto/mamoru#501: funding's Safe reads kept while the chain tail watches the Safe (null with MAMORU_CHAIN_TAIL off).
       fundingTail: proxy.chainTail,
       ...knobs,
-      trustedClients: parseTrustedRpc(o.trustedRpc).map((t) => ({ label: t.label, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) })),
+      trustedClients: parseTrustedRpc(o.trustedRpc, o.rpcUrl).map((t) => ({ label: t.label, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) })),
       ...(settings ? { settings, opsFlags: () => settings.flags(), opsScopedFlags: () => settings.scopedFlags(), opsBetaAccounts: () => settings.betaAccounts() } : {}),
       ...(resolveV4Policy(policy.chain, process.env) ? { v4Policy: resolveV4Policy(policy.chain, process.env) } : {}),
       ...(resolveV5Policy(policy.chain, process.env) ? { v5Policy: resolveV5Policy(policy.chain, process.env) } : {}),

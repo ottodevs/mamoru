@@ -1,8 +1,9 @@
 // otto/mamoru#418: each keyed provider's use in its quota cycle against a monthly budget, with one alert at 70% and one
 // at 90% carrying a forecast of the day the budget runs out at the current rate. Before this the only warning was the
-// provider's own email after the quota was gone. Counted per provider label (`alchemy.com`, or `alchemy.com#1`,
-// `alchemy.com#2` when several accounts share a host, otto/mamoru#601): each account has its own quota. A budget named
-// by domain applies to every label of that domain; one named by label (`alchemy.com#2=...`) wins for that account.
+// provider's own email after the quota was gone. A budget named by domain (`alchemy.com=N`) is the cap of the whole
+// domain, counted once across every key under it (a plan's quota is shared by its keys). Only an explicit label key
+// (`alchemy.com#2=N`, otto/mamoru#601) gives that account its own cap and its own count; `alchemy.com#2=0` turns that
+// account's budget off. `#n` follows the order of the URLs in the env.
 import { cuFor, logErr, QUICKNODE_CREDITS_PER_CALL } from './metrics.ts'
 import { cycleStart, domainOfLabel, nextReset, resetDaysFromEnv } from './quota.ts'
 
@@ -28,16 +29,20 @@ export function budgetsFromEnv(env: Env = process.env): Record<string, number> {
     const n = Number(units)
     if (host && units && Number.isFinite(n) && n >= 0) out[host.toLowerCase()] = n
   }
-  for (const [k, v] of Object.entries(out)) if (v === 0) delete out[k]
+  // 0 turns a domain's budget off; on a label key it is kept, so that one account is off while its domain's cap stays.
+  for (const [k, v] of Object.entries(out)) if (v === 0 && !k.includes('#')) delete out[k]
   return out
 }
 
 export type BudgetUnit = 'cu' | 'credits' | 'requests'
 
-/** The budget of the provider `label`: its own entry, else its domain's. */
-export function budgetOfLabel(budgets: Readonly<Record<string, number>>, label: string): number | undefined {
+/**
+ * The counter a request to provider `label` is counted in: its own when the budgets name that label, else its domain's
+ * (one count shared by every key of the domain).
+ */
+export function counterKeyOf(budgets: Readonly<Record<string, number>>, label: string): string {
   const l = label.toLowerCase()
-  return budgets[l] ?? budgets[domainOfLabel(l)]
+  return l in budgets ? l : domainOfLabel(l)
 }
 
 export function unitOf(domain: string): BudgetUnit {
@@ -68,7 +73,7 @@ export type BudgetSnapshot = {
 }[]
 
 /** otto/mamoru#420: a provider's budget standing, in its own unit. */
-export type BudgetLeft = { left: number; budget: number; resetAt: number }
+export type BudgetLeft = { left: number; budget: number; resetAt: number; /** The counter it is drawn from: candidates with the same key share this budget. */ key?: string }
 
 /** otto/mamoru#420: under this much time to its reset, a budget's rate is taken over this much (no division by ~0). */
 const MIN_RESET_WINDOW_MS = 60 * 60_000
@@ -76,17 +81,18 @@ const MIN_RESET_WINDOW_MS = 60 * 60_000
 /**
  * otto/mamoru#420: the share of reads each candidate provider starts, from what is left of its budget. A provider's rate
  * is the requests of `method` its budget still pays for, spread over the time to its reset, divided among the candidates
- * sharing one budget (the same label), times its configured weight. Reads drawn this way spend every budget down
+ * sharing one budget (the same counter), times its configured weight. Reads drawn this way spend every budget down
  * to its reset together, instead of the first provider in the list running dry. A provider without a budget takes the
  * mean rate of those with one (the configured weight alone when none has one); a spent budget weighs 0. Pure.
  */
 export function budgetWeights(cands: readonly { domain: string; weight: number; standing: BudgetLeft | null }[], method: string, now: number): number[] {
+  const shareKey = (c: { domain: string; standing: BudgetLeft | null }) => c.standing?.key ?? c.domain
   const sharing = new Map<string, number>()
-  for (const c of cands) if (c.weight > 0) sharing.set(c.domain, (sharing.get(c.domain) ?? 0) + 1)
+  for (const c of cands) if (c.weight > 0) sharing.set(shareKey(c), (sharing.get(shareKey(c)) ?? 0) + 1)
   const rates = cands.map((c) => {
     if (!(c.weight > 0) || !c.standing) return null
     const requests = c.standing.left / Math.max(unitsFor(c.domain, method), 1)
-    return requests / Math.max(c.standing.resetAt - now, MIN_RESET_WINDOW_MS) / (sharing.get(c.domain) ?? 1)
+    return requests / Math.max(c.standing.resetAt - now, MIN_RESET_WINDOW_MS) / (sharing.get(shareKey(c)) ?? 1)
   })
   const known = rates.filter((r): r is number => r !== null)
   if (!known.length) return cands.map((c) => (c.weight > 0 ? c.weight : 0))
@@ -114,6 +120,20 @@ export class BudgetBook {
       if (!p || ![p.start, p.since, p.units, p.alerted].every((x) => typeof x === 'number' && Number.isFinite(x))) continue
       this.periods.set(d, { start: p.start!, since: p.since!, units: p.units!, alerted: p.alerted! })
     }
+    // Counts kept under a bare domain, once its first account has a budget of its own (`alchemy.com#1=N`): the count
+    // belongs to that first account (the key the domain's count was always made of), summed with any it already has;
+    // the alert mark is the higher one, so a line already paged is not paged again. No domain row is left.
+    for (const [d, old] of [...this.periods]) {
+      const first = `${d}#1`
+      if (d.includes('#') || !(first in this.budgets)) continue
+      const into = this.periods.get(first)
+      this.periods.delete(d)
+      if (!into || into.start !== old.start) {
+        if (!into || old.start > into.start) this.periods.set(first, old)
+        continue
+      }
+      this.periods.set(first, { start: into.start, since: Math.min(into.since, old.since), units: into.units + old.units, alerted: Math.max(into.alerted, old.alerted) })
+    }
   }
 
   toJSON(): Record<string, Period> {
@@ -125,12 +145,12 @@ export class BudgetBook {
    * the [alert] line is written: a restart after the page reloads the mark and never pages again for that line.
    */
   record(label: string, method: string, now: number = Date.now(), save: () => void = () => {}): boolean {
-    const key = label.toLowerCase()
+    const key = counterKeyOf(this.budgets, label)
     const domain = domainOfLabel(key)
     const p = this.period(key, now)
     if (!p) return false
     p.units += unitsFor(domain, method)
-    const budget = budgetOfLabel(this.budgets, key)
+    const budget = this.budgets[key]
     if (!budget) return false
     const crossed = BUDGET_ALERTS.filter((f) => p.units >= f * budget && p.alerted < f).at(-1)
     if (crossed === undefined) return false
@@ -151,14 +171,15 @@ export class BudgetBook {
   snapshot(now: number = Date.now()): BudgetSnapshot {
     const out: BudgetSnapshot = []
     const names = new Set([...this.periods.keys(), ...Object.keys(this.budgets)])
-    // A budget named by domain is listed through its labels once any of them has a count.
-    const listed = [...names].filter((n) => this.periods.has(n) || ![...this.periods.keys()].some((k) => k.startsWith(`${n}#`)))
+    // A domain budget with no count of its own, beside accounts that are counted or budgeted by label, is not a row.
+    const hasLabels = (n: string) => !n.includes('#') && ([...this.periods.keys(), ...Object.keys(this.budgets)].some((k) => k.startsWith(`${n}#`)))
+    const listed = [...names].filter((n) => this.periods.has(n) || !hasLabels(n)).filter((n) => this.budgets[n] !== 0 || this.periods.has(n))
     for (const key of listed.sort()) {
       const domain = domainOfLabel(key)
       const start = cycleStart(domain, now, this.resetDays)
       const kept = this.periods.get(key)
       const p = kept && kept.start === start ? kept : { start, since: now, units: 0, alerted: 0 }
-      const budget = budgetOfLabel(this.budgets, key) ?? null
+      const budget = this.budgets[key] || null
       const forecast = budget ? this.forecast(domain, p, budget, now) : null
       out.push({
         provider: key,
@@ -180,21 +201,21 @@ export class BudgetBook {
    * budget. Counted by this process only: a key another process also uses has less left than this says.
    */
   left(label: string, now: number = Date.now()): BudgetLeft | null {
-    const key = label.toLowerCase()
+    const key = counterKeyOf(this.budgets, label)
     const domain = domainOfLabel(key)
-    const budget = budgetOfLabel(this.budgets, key)
+    const budget = this.budgets[key]
     if (!budget) return null
     const kept = this.periods.get(key)
     const used = kept && kept.start === cycleStart(domain, now, this.resetDays) ? kept.units : 0
-    return { left: Math.max(0, budget - used), budget, resetAt: nextReset(domain, now, this.resetDays) }
+    return { left: Math.max(0, budget - used), budget, resetAt: nextReset(domain, now, this.resetDays), key }
   }
 
-  /** This cycle's period of `domain`, started afresh at a reset. Null past MAX_DOMAINS new domains (the rest are not counted). */
-  private period(domain: string, now: number): Period | null {
-    const start = cycleStart(domain, now, this.resetDays)
-    let p = this.periods.get(domain)
+  /** This cycle's period of counter `key` (a domain or a label; its reset day is its domain's), started afresh at a reset. Null past MAX_DOMAINS new counters (the rest are not counted). */
+  private period(key: string, now: number): Period | null {
+    const start = cycleStart(domainOfLabel(key), now, this.resetDays)
+    let p = this.periods.get(key)
     if (!p && this.periods.size >= MAX_DOMAINS) return null
-    if (!p || p.start !== start) this.periods.set(domain, (p = { start, since: now, units: 0, alerted: 0 }))
+    if (!p || p.start !== start) this.periods.set(key, (p = { start, since: now, units: 0, alerted: 0 }))
     return p
   }
 

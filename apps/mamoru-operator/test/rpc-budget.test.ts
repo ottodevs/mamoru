@@ -34,21 +34,19 @@ describe('budgets from env', () => {
 })
 
 describe('BudgetBook', () => {
-  test('one alert at 70% and one at 90% per cycle, with the forecast day; each account (label) of a provider counts apart (otto/mamoru#601)', () => {
+  test('one alert at 70% and one at 90% per cycle, with the forecast day; every key of a provider counts toward it', () => {
     const b = new BudgetBook({ 'quiknode.pro': 1000 }, {})
     // 35 credits... 20 each: 35 requests = 700 credits, on day 10 of the month.
     const t = NOV1 + 10 * DAY
     b.record('quiknode.pro#1', 'eth_call', NOV1 + 1)
-    for (let i = 1; i < 35; i++) b.record('quiknode.pro#1', 'eth_call', t)
-    // The sibling account's use is its own: it does not move the first one's count (400 of its own 1000: no alert).
-    for (let i = 0; i < 20; i++) b.record('quiknode.pro#2', 'eth_call', t)
+    for (let i = 1; i < 35; i++) b.record(i % 2 ? 'quiknode.pro#2' : 'quiknode.pro#1', 'eth_call', t)
     expect(alerts()).toHaveLength(1)
     // 700 in 10 days: 70 a day, the last 300 in about 4.3 days.
-    expect(alerts()[0]).toMatch(/^\[alert\] RPC provider quiknode\.pro#1 at 70% of its monthly budget \(700\/1000 credits since 2026-11-01\): spent ~2026-11-15T\d\d:\d\dZ at this rate, resets 2026-12-01$/)
-    for (let i = 0; i < 10; i++) b.record('quiknode.pro#1', 'eth_call', t)
+    expect(alerts()[0]).toMatch(/^\[alert\] RPC provider quiknode\.pro at 70% of its monthly budget \(700\/1000 credits since 2026-11-01\): spent ~2026-11-15T\d\d:\d\dZ at this rate, resets 2026-12-01$/)
+    for (let i = 0; i < 10; i++) b.record('quiknode.pro', 'eth_call', t)
     expect(alerts()).toHaveLength(2)
     expect(alerts()[1]).toContain('at 90% of its monthly budget (900/1000 credits')
-    for (let i = 0; i < 20; i++) b.record('quiknode.pro#1', 'eth_call', t)
+    for (let i = 0; i < 20; i++) b.record('quiknode.pro', 'eth_call', t)
     expect(alerts()).toHaveLength(2)
   })
 
