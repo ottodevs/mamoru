@@ -1373,8 +1373,14 @@ export function scrubUrlShapes(text: string): string {
         while (j > 0 && /[a-z0-9+.-]/i.test(tok[j - 1]!)) j--
         return `${tok.slice(0, j)}<url>`
       }
-      const k = tok.indexOf('/')
-      return k > 0 && /^[\w-]+(?:\.[\w-]+)+(?::\d+)?$/.test(tok.slice(0, k)) ? '<url>' : tok
+      // The first `host.tld[:port]/` anywhere in the word: each '/' looks back over the host characters up to the
+      // previous '/', so the whole scan is linear.
+      for (let k = tok.indexOf('/'); k >= 0; k = tok.indexOf('/', k + 1)) {
+        let st = k
+        while (st > 0 && /[\w.:-]/.test(tok[st - 1]!)) st--
+        if (/^[\w-]+(?:\.[\w-]+)+(?::\d+)?$/.test(tok.slice(st, k))) return `${tok.slice(0, st)}<url>`
+      }
+      return tok
     })
     .join('')
 }

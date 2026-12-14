@@ -248,6 +248,13 @@ describe('#5 a signature the off-chain check refuses is paid for only on indepen
     scrubUrlShapes(`${'x.y '.repeat(200_000)}${'a-'.repeat(500_000)}`)
     expect(performance.now() - t0).toBeLessThan(2000)
     expect(scrubUrlShapes('call https://h.test/v2/k failed at h.test/v2/k (rpc base v2)')).toBe('call <url> failed at <url> (rpc base v2)')
+    // The host/path shape anywhere in a word: wrapped in a parenthesis, after `key=`, in quotes, inside a JSON string.
+    expect(scrubUrlShapes('failed (h.test/v2/secretkey1234')).toBe('failed (<url>')
+    expect(scrubUrlShapes('url=h.test:8443/v2/secretkey1234')).toBe('url=<url>')
+    expect(scrubUrlShapes('got "h.test/v2/secretkey1234" back')).toBe('got "<url> back')
+    expect(scrubUrlShapes('{"error":"bad h.test/v2/secretkey1234"}')).toBe('{"error":"bad <url>')
+    expect(scrubUrlShapes('{"url":"h.test/v2/secretkey1234"}')).toBe('{"url":"<url>')
+    expect(scrubUrlShapes('and/or 1/2 a.b')).toBe('and/or 1/2 a.b')
   })
 
   test('one trusted provider sees a revert: refused, whatever the others say', async () => {
