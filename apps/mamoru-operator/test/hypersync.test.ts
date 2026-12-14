@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { BudgetBook } from '../src/rpc-budget.ts'
 import { HyperSyncError, hypersyncFromEnv, hypersyncLogs, MinuteLimiter, rpmFromEnv, sameLogs, selectionOf, toRpcLog, type HyperSyncConfig } from '../src/hypersync.ts'
 import { RpcMetrics } from '../src/metrics.ts'
 import { HYPERSYNC_LABEL, startRpcProxy } from '../src/rpc-proxy.ts'
@@ -244,6 +245,19 @@ describe('eth_getLogs through the proxy with HyperSync', () => {
     expect(snap.cumulative[HYPERSYNC_LABEL]?.eth_getLogs?.requests).toBe(1)
     expect(snap.logRanges[HYPERSYNC_LABEL]?.accepted).toBe(1)
     expect(snap.byComponent.cumulative.deposits?.eth_getLogs?.requests).toBeGreaterThanOrEqual(2)
+  })
+
+  test('the proxy\'s HyperSync pages spend a configured hypersync budget (otto/mamoru#601)', async () => {
+    const w = proxyWorld(LOGS)
+    const d = mkdtempSync(join(tmpdir(), 'mamoru-hs-budget-'))
+    dirs.push(d)
+    const metrics = new RpcMetrics(d, new BudgetBook({ hypersync: 100 }, {}))
+    const before = metrics.budgetLeft(HYPERSYNC_LABEL, Date.now(), HYPERSYNC_LABEL)!.left
+    const r = await scan(w, 1_000, 4_999, { metrics })
+    expect(r.result).toEqual(expected(1_000, 4_999))
+    expect(w.hs.bodies.length).toBe(1)
+    expect(before).toBe(100)
+    expect(metrics.budgetLeft(HYPERSYNC_LABEL, Date.now(), HYPERSYNC_LABEL)!.left).toBe(99)
   })
 
   test('a narrow range never asks HyperSync', async () => {

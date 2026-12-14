@@ -2,9 +2,11 @@
 import { describe, expect, test } from 'bun:test'
 import { DEFAULT_RECOVERY_WATCH_MS, parseRecoveryWatchMs, parseTrustedRpc } from '../src/boot.ts'
 import { QuotaBook } from '../src/quota.ts'
+import { readFileSync } from 'node:fs'
+import { HYPERSYNC_TAIL_LABEL } from '../src/chain-tail.ts'
 import { CU_TABLE } from '../src/metrics.ts'
 import { BudgetBook, budgetsFromEnv, budgetWeights, NO_BUDGET_ENDPOINT, unitOf, unitsFor } from '../src/rpc-budget.ts'
-import { endpointId, FLEET_ANCHOR_METHOD, labelProviders, providerList, sameUrlKey, startRpcProxy } from '../src/rpc-proxy.ts'
+import { endpointId, FLEET_ANCHOR_METHOD, HYPERSYNC_LABEL, labelProviders, providerList, sameUrlKey, startRpcProxy } from '../src/rpc-proxy.ts'
 
 const A1 = 'https://base-mainnet.g.alchemy.com/v2/synthetic-key-one'
 const A2 = 'https://base-mainnet.g.alchemy.com/v2/synthetic-key-two'
@@ -369,13 +371,46 @@ describe('round 6 (otto/mamoru#601)', () => {
     expect(book.left('alchemy.com#70', 'late', NOW)!.left).toBe(0)
   })
 
-  test('proxy HyperSync pages spend the hypersync budget', async () => {
-    const dir = (await import('node:fs')).mkdtempSync((await import('node:path')).join((await import('node:os')).tmpdir(), 'hs-budget-'))
-    const metrics = new (await import('../src/metrics.ts')).RpcMetrics(dir, new BudgetBook({ hypersync: 100 }, {}))
-    metrics.recordRequest('hypersync', 'eth_getLogs', false, NOW, 'snapshot', 'hypersync')
-    expect(metrics.budgetLeft('hypersync', NOW, 'hypersync')!.left).toBe(99)
-    const src = (await import('node:fs')).readFileSync(new URL('../src/rpc-proxy.ts', import.meta.url), 'utf8')
-    expect(src).not.toContain('NO_BUDGET_ENDPOINT')
+  test('a label cap keeps the overflow it was charged when its endpoint later gets a record of its own in the same cycle', () => {
+    // Cycles are per domain: B's reset (day 14) frees slots while A's cycle (day 1) goes on.
+    const reset = { 'drpc.org': 14 }
+    const LATER = Date.UTC(2026, 11, 15)
+    const book = new BudgetBook({ 'alchemy.com#99': 1000 }, reset)
+    quietly(() => {
+      for (let i = 0; i < 32; i++) book.record(`alchemy.com#${i + 1}`, `a${i}`, 'eth_blockNumber', NOW)
+      for (let i = 0; i < 32; i++) book.record(`drpc.org#${i + 1}`, `b${i}`, 'eth_call', NOW)
+      for (let i = 0; i < 90; i++) book.record('alchemy.com#99', 'x', 'eth_blockNumber', NOW) // 900 units into A's overflow
+    })
+    expect(book.left('alchemy.com#99', 'x', NOW)!.left).toBe(100)
+    // B rolled: its 32 records are pruned when X (of A) is next recorded, and X now has a record of its own.
+    quietly(() => book.record('alchemy.com#99', 'x', 'eth_blockNumber', LATER))
+    expect(book.left('alchemy.com#99', 'x', LATER)!.left).toBe(1000 - 10 - 900) // 90, not 990
+  })
+
+  test('a label-only cap alerts at 70% and 90% exactly once past 64 endpoints, on the use left() charges', () => {
+    const book = new BudgetBook({ 'alchemy.com#70': 1000 }, {})
+    full(book)
+    const lines: string[] = []
+    const real = console.error
+    console.error = (...a: unknown[]) => void lines.push(a.map(String).join(' '))
+    try {
+      for (let i = 0; i < 90; i++) book.record('alchemy.com#70', 'late', 'eth_blockNumber', NOW) // 900 into overflow
+    } finally {
+      console.error = real
+    }
+    const alerts = lines.filter((l) => l.startsWith('[alert]') && l.includes('alchemy.com#70'))
+    expect(alerts).toHaveLength(2)
+    expect(alerts[0]).toContain('at 70%')
+    expect(alerts[1]).toContain('at 90%')
+    expect(book.left('alchemy.com#70', 'late', NOW)!.left).toBe(100)
+  })
+
+  test('the proxy, the chain tail and the backfill count HyperSync under one id', () => {
+    expect(HYPERSYNC_TAIL_LABEL).toBe(HYPERSYNC_LABEL)
+    // boot.ts passes the label itself as the id for the tail and HYPERSYNC_LABEL for the backfill and the proxy.
+    const boot = readFileSync(new URL('../src/boot.ts', import.meta.url), 'utf8')
+    expect(boot).toContain("'tail', label)")
+    expect(boot).toContain("'snapshot', HYPERSYNC_LABEL)")
   })
 })
 

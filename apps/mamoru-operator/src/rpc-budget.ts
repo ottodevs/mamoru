@@ -211,10 +211,11 @@ export class BudgetBook {
     const domain = domainOfLabel(this.labelOf(id))
     const l = this.legacyOf(domain, now)
     const u = this.current(id, now)
-    // An endpoint with no count of its own may have spent in the domain's overflow counter (past MAX_ENDPOINTS): its label
-    // cap is charged all of it, so it can never under-count.
-    const over = u ? null : this.current(`${OVERFLOW}${domain}`, now)
-    return { used: (u?.units ?? 0) + (over?.units ?? 0) + (l?.units ?? 0), since: Math.min(u?.since ?? over?.since ?? now, l?.since ?? Infinity) }
+    // Past MAX_ENDPOINTS the spend of an endpoint lands in its domain's overflow counter, and the endpoint may get a count
+    // of its own later in the same cycle (slots freed by another domain's reset): its label cap is charged the domain's
+    // whole current overflow either way. That over-counts (other endpoints' overflow spend is charged too), never under-counts.
+    const over = this.current(`${OVERFLOW}${domain}`, now)
+    return { used: (u?.units ?? 0) + (over?.units ?? 0) + (l?.units ?? 0), since: Math.min(u?.since ?? over?.since ?? now, over?.since ?? Infinity, l?.since ?? Infinity) }
   }
 
   /** Endpoints with a count of their own (the overflow counters are not among them). */
@@ -270,6 +271,7 @@ export class BudgetBook {
     const lbl = label.toLowerCase()
     const domain = domainOfLabel(lbl)
     const start = cycleStart(domain, now, this.resetDays)
+    const ownId = id
     let u = this.usage.get(id)
     if (!u || u.start !== start) {
       if (!u && this.tracked() >= MAX_ENDPOINTS) this.prune(now)
@@ -285,14 +287,16 @@ export class BudgetBook {
       }
       if (!u || u.start !== start) this.usage.set(id, (u = { label: id.startsWith(OVERFLOW) ? domain : lbl, start, since: now, units: 0 }))
     }
-    if (!id.startsWith(OVERFLOW)) this.labels.set(id, lbl)
+    // The endpoint's own label, overflowed or not: its label cap reads its domain's overflow through it.
+    this.labels.set(ownId, lbl)
     u.label = id.startsWith(OVERFLOW) ? domain : lbl
     u.units += unitsFor(domain, method)
     let paged = false
     const checks: { key: string; name: string; cap: number; use: { used: number; since: number } }[] = []
-    // An endpoint past the limit is counted under its domain: its label cap is not read against that shared overflow count.
-    const lc = id.startsWith(OVERFLOW) ? undefined : this.labelCap(lbl)
-    if (lc) checks.push({ key: `ep:${id}`, name: lbl, cap: lc, use: this.endpointUse(id, now) })
+    // The label cap is checked on every request, on the use `left` charges it: the endpoint's own count plus its domain's
+    // overflow (an endpoint past the limit spends into that counter).
+    const lc = this.labelCap(lbl)
+    if (lc) checks.push({ key: `ep:${ownId}`, name: lbl, cap: lc, use: this.endpointUse(ownId, now) })
     const dc = this.domainCap(domain)
     if (dc) checks.push({ key: `domain:${domain}`, name: domain, cap: dc, use: this.domainUse(domain, now) })
     for (const c of checks) {
