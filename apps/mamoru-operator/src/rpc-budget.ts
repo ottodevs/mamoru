@@ -96,7 +96,11 @@ export type BudgetLeft = {
   domain?: { left: number; resetAt: number }
 }
 
-/** The endpoint id of a request no budget counts: a keyless source (HyperSync) or a tail's token, not a keyed URL. */
+/**
+ * The endpoint id of a request no budget counts. Nothing uses it today: HyperSync and the chain tail's sources are
+ * counted, under their own stable label as id (`hypersync`, ...), as they always were, so a MAMORU_RPC_MONTHLY_BUDGET
+ * entry for them works.
+ */
 export const NO_BUDGET_ENDPOINT = 'none'
 
 /** otto/mamoru#420: under this much time to its reset, a budget's rate is taken over this much (no division by ~0). */
@@ -276,7 +280,8 @@ export class BudgetBook {
     u.units += unitsFor(domain, method)
     let paged = false
     const checks: { key: string; name: string; cap: number; use: { used: number; since: number } }[] = []
-    const lc = this.labelCap(lbl)
+    // An endpoint past the limit is counted under its domain: its label cap is not read against that shared overflow count.
+    const lc = id.startsWith(OVERFLOW) ? undefined : this.labelCap(lbl)
     if (lc) checks.push({ key: `ep:${id}`, name: lbl, cap: lc, use: this.endpointUse(id, now) })
     const dc = this.domainCap(domain)
     if (dc) checks.push({ key: `domain:${domain}`, name: domain, cap: dc, use: this.domainUse(domain, now) })
@@ -334,7 +339,7 @@ export class BudgetBook {
       row(label, 'endpoint', domain, this.labelCap(label) ? this.endpointUse(id, now) : { used: this.current(id, now)?.units ?? 0, since: this.current(id, now)?.since ?? now }, this.labelCap(label) ?? null, { endpoint: id.startsWith(OVERFLOW) ? 'overflow' : id.slice(0, 8), ...(removed && !id.startsWith(OVERFLOW) ? { removed: true } : {}) })
     }
     for (const d of domainCaps) row(d, 'domain', d, this.domainUse(d, now), this.domainCap(d)!)
-    return out.sort((a, b) => (a.provider < b.provider ? -1 : a.provider > b.provider ? 1 : a.scope !== b.scope ? (a.scope === 'domain' ? -1 : 1) : (a.endpoint ?? '') < (b.endpoint ?? '') ? -1 : 1))
+    return out.sort((a, b) => (a.provider < b.provider ? -1 : a.provider > b.provider ? 1 : a.scope !== b.scope ? (a.scope === 'domain' ? -1 : 1) : (a.endpoint ?? '') < (b.endpoint ?? '') ? -1 : (a.endpoint ?? '') > (b.endpoint ?? '') ? 1 : 0))
   }
 
   /**

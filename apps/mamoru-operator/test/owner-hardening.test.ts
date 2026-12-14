@@ -6,7 +6,7 @@ import type { Address } from '@mamoru/domain'
 import { FakeChain } from '../../../packages/rpc/test/fake-chain.ts'
 import { MAX_INVENTORY, readSafe } from '../src/chain.ts'
 import { parseTrustedRpc } from '../src/boot.ts'
-import { scrubUrlShapes, secretTokens } from '../src/operator.ts'
+import { makeScrubber, scrubUrlShapes, secretTokens } from '../src/operator.ts'
 import { MAX_STOP_POSITIONS, mintAllowed, type Operator } from '../src/operator.ts'
 import { DEFAULT_SPONSOR, activationRefusal, boundedSponsor, sponsorRefusal, type SponsorEntry } from '../src/sponsorship.ts'
 import type { AccountState } from '../src/state.ts'
@@ -221,8 +221,8 @@ describe('#5 a signature the off-chain check refuses is paid for only on indepen
       ['bad credentials pw-syn', KEYED],
     ] as [string, string][]) {
       const keyed = { request: async () => { throw new Error(msg) }, call: async () => { throw new Error(msg) }, getBlockNumber: async () => 100n } as never
-      const clients = [{ label: 'alchemy.com#1', client: t.trustedClients[0]!.client }, { label: 'alchemy.com#2', client: t.trustedClients[1]!.client }, { label: 'quiknode.pro', client: keyed, url }]
-      const w = world(5_000_000n, { trustedClients: clients })
+      const clients = [{ label: 'alchemy.com#1', client: t.trustedClients[0]!.client }, { label: 'alchemy.com#2', client: t.trustedClients[1]!.client }, { label: 'quiknode.pro', client: keyed }]
+      const w = world(5_000_000n, { trustedClients: clients, trustedScrub: makeScrubber([url]) })
       w.chain.deployed = true
       const plan = await w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '1000000' })
       const r = await quiet(() => w.op.submit(ctx, 'transfer', sign(plan.ownerTx, odd)).catch((e: unknown) => e))
@@ -242,6 +242,9 @@ describe('#5 a signature the off-chain check refuses is paid for only on indepen
     expect(tokens).toContain('zx9qw8er7ty6ui5o')
     for (const common of ['rpc', 'base', 'v2', 'mainnet', 'base-mainnet', 'g', 'alchemy', 'com', 'network']) expect(tokens).not.toContain(common)
     expect(secretTokens('https://rpc.example-rpc.test/v2/base')).toEqual([])
+    // Words of a provider's own name stay readable: `Bad Gateway`, regions, load balancers.
+    const scrub = makeScrubber(['https://gateway.lb.us-east-1.eu-west.synsecret1234567890.example-rpc.test/v2/abcdefghijklmnopqrst'])
+    expect(scrub('Bad Gateway from lb in us-east-1 eu-west: key abcdefghijklmnopqrst at synsecret1234567890')).toBe('Bad Gateway from lb in us-east-1 eu-west: key <redacted> at <redacted>')
     const long = 'a'.repeat(2_000_000)
     const t0 = performance.now()
     scrubUrlShapes(long)

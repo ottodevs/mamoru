@@ -806,7 +806,9 @@ export type OperatorConfig = {
    * before an owner signature the off-chain verifier refused is ever paid for. Absent or fewer than two: such a
    * signature is never sent.
    */
-  trustedClients?: { label: string; client: PublicClient; /** Its URL: kept only to scrub it (and its host, path, query and user info) out of error text, never reported. */ url?: string }[]
+  trustedClients?: { label: string; client: PublicClient }[]
+  /** Built once at boot from the trusted URLs (`makeScrubber`): removes their secret parts from error text. A function, so a dump of this config carries no token. */
+  trustedScrub?: (text: string) => string
   /** otto/mamoru#140 (part2 #6): what the relayer pays of owner transfers and stops; tests and #147 phase 2 settings only, held to SPONSOR_BOUNDS. Absent: DEFAULT_SPONSOR. */
   sponsor?: SponsorPolicy
   /**
@@ -1319,10 +1321,16 @@ function answerHolds(e: ChainExposure, x: { id: string; chainId: number; home?: 
   return e.chainId === x.chainId && !!x.home && e.at?.safe.toLowerCase() === x.home.toLowerCase() && !!e.returns?.includes(x.id)
 }
 
-/** Labels of a provider hostname that name nothing secret: the network and the API's own words. */
-const COMMON_HOST_LABELS = new Set(['www', 'api', 'rpc', 'g', 'base', 'mainnet', 'base-mainnet', 'eth', 'eth-mainnet', 'testnet', 'sepolia', 'monad', 'monad-mainnet', 'node', 'nodes', 'ws', 'wss', 'mainnet-beta'])
+/** A cloud region as a host label (`us-east-1`, `eu-west`, `ap-southeast-2`). */
+const REGION_LABEL = /^(?:us|eu|ap|sa|ca|me|af)(?:-[a-z]+)+(?:-\d)?$/i
 
-/** Whether a path segment or query value looks like a key: 16 characters or more, or 8+ mixing letters and digits. */
+/** Labels of a provider hostname that name nothing secret: the network and the API's own words. */
+const COMMON_HOST_LABELS = new Set(['gateway', 'lb', 'edge', 'cdn', 'proxy', 'public', 'prod', 'production', 'app', 'us', 'eu', 'ap', 'asia', 'east', 'west', 'north', 'south', 'central', 'www', 'api', 'rpc', 'g', 'base', 'mainnet', 'base-mainnet', 'eth', 'eth-mainnet', 'testnet', 'sepolia', 'monad', 'monad-mainnet', 'node', 'nodes', 'ws', 'wss', 'mainnet-beta'])
+
+/**
+ * Whether a path segment or query value looks like a key: 16 characters or more, or 8+ mixing letters and digits.
+ * A shorter key alone is not caught: a residual risk, accepted.
+ */
 const keyLike = (x: string): boolean => x.length >= 16 || (x.length >= 8 && /[a-z]/i.test(x) && /\d/.test(x))
 
 /**
@@ -1351,7 +1359,7 @@ export function secretTokens(raw: string): string[] {
   add(u.username, true)
   add(u.password, true)
   const labels = u.hostname.split('.')
-  for (const l of labels.slice(0, Math.max(0, labels.length - 2))) if (!COMMON_HOST_LABELS.has(l.toLowerCase())) add(l, false)
+  for (const l of labels.slice(0, Math.max(0, labels.length - 2))) if (!COMMON_HOST_LABELS.has(l.toLowerCase()) && !REGION_LABEL.test(l)) add(l, false)
   for (const seg of u.pathname.split('/')) if (keyLike(seg)) add(seg, true)
   for (const v of u.searchParams.values()) if (keyLike(v)) add(v, false)
   for (const pair of u.search.slice(1).split('&')) {
@@ -1359,6 +1367,15 @@ export function secretTokens(raw: string): string[] {
     if (i >= 0 && keyLike(pair.slice(i + 1))) add(pair.slice(i + 1), true)
   }
   return [...out]
+}
+
+/** The scrubber of the trusted URLs' secret parts (`secretTokens`), built once: longest token first, case-insensitive. */
+export function makeScrubber(urls: readonly string[]): (text: string) => string {
+  const tokens = new Set<string>()
+  for (const u of urls) for (const t of secretTokens(u)) tokens.add(t)
+  if (!tokens.size) return (text) => text
+  const re = new RegExp([...tokens].sort((x, y) => y.length - x.length).map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gi')
+  return (text) => text.replace(re, '<redacted>')
 }
 
 /** Replaces URL-shaped words (`scheme://...`, `host.tld/path`) with `<url>`, in time linear in the text. */
@@ -7044,16 +7061,13 @@ export class Operator {
     const trusted = this.cfg.trustedClients ?? []
     if (trusted.length < 2) return own.outcome === 'ok' ? { outcome: 'unproven', why: 'MAMORU_RPC_TRUSTED has fewer than two providers' } : own
     // A provider's error can carry its URL, or its host or key alone (`getaddrinfo ENOTFOUND <key>.host`, `host/v2/<key>`,
-    // a body echoing the key). Removed wherever they appear: the secret-looking parts of every trusted client's URL (see
-    // `secretTokens`), then any URL-shaped token; only the label is ever reported.
-    const tokens = new Set<string>()
-    for (const t of trusted) if (t.url) for (const x of secretTokens(t.url)) tokens.add(x)
-    const tokenRe = tokens.size ? new RegExp([...tokens].sort((x, y) => y.length - x.length).map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gi') : null
+    // a body echoing the key): the boot's scrubber removes the secret parts of the trusted URLs wherever they appear,
+    // after any URL-shaped word; only the label is ever reported.
+    const trustedScrub = this.cfg.trustedScrub
     const scrub = (m: string) => {
       // Bounded before any pattern runs; the URL shapes are found by splitting, not by backtracking patterns.
-      let out = scrubUrlShapes(m.slice(0, 4096))
-      if (tokenRe) out = out.replace(tokenRe, '<redacted>')
-      return out.slice(0, 160)
+      const out = scrubUrlShapes(m.slice(0, 4096))
+      return (trustedScrub ? trustedScrub(out) : out).slice(0, 160)
     }
     const answers = await Promise.all(trusted.map(async (t) => ({ label: t.label, a: await this.groundTruth(t.client, live, deployed, data).catch((e): Outcome => ({ outcome: 'unavailable', why: (e as Error).message.split('\n')[0] ?? 'error' })) })))
     const whyOf = (x: { a: Outcome }) => scrub((x.a as { why?: string }).why ?? '')

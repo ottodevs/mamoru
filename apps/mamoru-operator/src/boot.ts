@@ -16,7 +16,7 @@ import { countingHttp, scoped, scopedHttp } from './rpc-scope.ts'
 import { FleetTick, fleetTickModeFromEnv } from './fleet-tick.ts'
 import { livePool, writeRefusal } from './chain.ts'
 import { writeRegistry } from './chain-writes.ts'
-import { Operator, type OperatorConfig } from './operator.ts'
+import { makeScrubber, Operator, type OperatorConfig } from './operator.ts'
 import { readPoolDepth } from './remote-depth.ts'
 import { Relayer } from './relayer.ts'
 import { BRIDGE_MONAD_CHAIN_ID, MonadBridge } from './bridge-monad.ts'
@@ -25,7 +25,6 @@ import { CCTP_DOMAIN_MONAD, MESSAGE_TRANSMITTER_V2 } from './cctp.ts'
 import { BridgeOut, ETHEREUM_CHAIN_ID, L1_BUNDLER_TIMEOUT_MS, L1_HANDLE_OPS_GAS, L1_USDC } from './bridge-out.ts'
 import { L1Bundler, paymasterFromEnv } from './paymaster.ts'
 import { QuotaBook } from './quota.ts'
-import { NO_BUDGET_ENDPOINT } from './rpc-budget.ts'
 import { HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, labelProviders, registrableDomain, sameUrlKey, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
 import { hypersyncFromEnv, sharedLimiter } from './hypersync.ts'
 import { chainTailFromEnv } from './chain-tail.ts'
@@ -729,7 +728,9 @@ export async function bootOperator(o: BootOptions) {
   // provider proves the chain before its first use. Asked of the RPCs the operator trusts, never of a public one;
   // those that answered here are proven already.
   // otto/mamoru#601: one trusted list for the chain proof, the proxy and the quorum's labels: the boot option, not a second read of the env.
-  const trustedUrls = trustedFromEnv({ MAMORU_RPC_TRUSTED: o.trustedRpc })
+  // Every caller fills `trustedRpc` (main.ts from the env); one that does not still gets the env's list, never none.
+  const trustedRpc = o.trustedRpc ?? process.env.MAMORU_RPC_TRUSTED
+  const trustedUrls = trustedFromEnv({ MAMORU_RPC_TRUSTED: trustedRpc })
   const chain = await proveChain([o.rpcUrl, ...trustedUrls])
   if (!chain) throw new Error('neither BASE_RPC_URL (RPC_URL) nor MAMORU_RPC_TRUSTED answered eth_chainId')
   // otto/mamoru#367, #388: the 10-block keyed fallback serves no log range that takes it more than 4 requests, on any
@@ -741,7 +742,7 @@ export async function bootOperator(o: BootOptions) {
   // HyperSync it has its own share of the token's minute, and a 429 pauses the proxy's and the backfill's share too.
   const chainTail = chainTailFromEnv(chain.chainId, join(o.stateDir, `chain-tail-${chain.chainId}.json`), {
     onRequest: (label, method, calls) => safeMetrics(() => {
-      for (let i = 0; i < calls; i++) rpcMetrics.recordRequest(label, method, false, Date.now(), 'tail', NO_BUDGET_ENDPOINT)
+      for (let i = 0; i < calls; i++) rpcMetrics.recordRequest(label, method, false, Date.now(), 'tail', label)
     }),
     onError: (label, method, kind) => safeMetrics(() => rpcMetrics.recordError(label, method, kind === 'rate' ? 'rateCapacity' : kind === 'timeout' ? 'timeout' : 'other')),
     alsoPause: sharedLimiter(),
@@ -755,7 +756,7 @@ export async function bootOperator(o: BootOptions) {
   const wideReader = (snapshotClient: { getBlock(args: { blockTag: 'finalized' }): Promise<{ number: bigint | null }> }): Pick<CoverSource, 'readWide' | 'finalized'> | undefined =>
     backfillHyper
       ? {
-          readWide: hypersyncTransfers(backfillHyper, (page) => safeMetrics(() => rpcMetrics.recordRequest(HYPERSYNC_LABEL, 'eth_getLogs', page > 0, Date.now(), 'snapshot', NO_BUDGET_ENDPOINT))),
+          readWide: hypersyncTransfers(backfillHyper, (page) => safeMetrics(() => rpcMetrics.recordRequest(HYPERSYNC_LABEL, 'eth_getLogs', page > 0, Date.now(), 'snapshot', HYPERSYNC_LABEL))),
           finalized: async () => {
             const n = (await snapshotClient.getBlock({ blockTag: 'finalized' })).number
             if (n === null) throw new Error('no finalized block')
@@ -896,6 +897,7 @@ export async function bootOperator(o: BootOptions) {
   }
   const bundler = refusal === null ? startLiveBundler(client, relayer, chainId, writes.on ? { registry, gasModel: chainOf(registry.chainId).gasModel } : {}) : null
   const knobs = capAndDepth(o, policy)
+  const trustedParsed = parseTrustedRpc(trustedRpc, { labelOf: proxy.labelOf, routers: routersFromEnv() })
   // otto/mamoru#212: the operators of the other chains, read for the account's total across chains.
   const peerList = parsePeerOperators(o.peerOperators, chainId)
   const peers = peerList.length ? new PeerExposure(peerList, o.secret) : null
@@ -973,8 +975,9 @@ export async function bootOperator(o: BootOptions) {
       // otto/mamoru#501: funding's Safe reads kept while the chain tail watches the Safe (null with MAMORU_CHAIN_TAIL off).
       fundingTail: proxy.chainTail,
       ...knobs,
-      // `url` is kept only to scrub it from error text: not enumerable, so no JSON dump, spread or inspect of the config shows it.
-      trustedClients: parseTrustedRpc(o.trustedRpc, { labelOf: proxy.labelOf, routers: routersFromEnv() }).map((t) => Object.defineProperty({ label: t.label, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) }, 'url', { value: t.url, enumerable: false })),
+      trustedClients: trustedParsed.map((t) => ({ label: t.label, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) })),
+      // Built once from the trusted URLs, here: a function, so no dump of the config carries the tokens.
+      trustedScrub: makeScrubber(trustedParsed.map((t) => t.url)),
       ...(settings ? { settings, opsFlags: () => settings.flags(), opsScopedFlags: () => settings.scopedFlags(), opsBetaAccounts: () => settings.betaAccounts() } : {}),
       ...(resolveV4Policy(policy.chain, process.env) ? { v4Policy: resolveV4Policy(policy.chain, process.env) } : {}),
       ...(resolveV5Policy(policy.chain, process.env) ? { v5Policy: resolveV5Policy(policy.chain, process.env) } : {}),

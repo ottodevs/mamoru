@@ -401,11 +401,33 @@ describe('round 4 (otto/mamoru#601)', () => {
     expect(alerts[0]).toContain('RPC provider alchemy.com#1 at 88%')
   })
 
-  test('a keyless source gets the explicit non-budget id and is never counted', () => {
-    const book = new BudgetBook({ hypersync: 10 }, {})
-    expect(book.record('hypersync', NO_BUDGET_ENDPOINT, 'eth_getLogs', NOW)).toBe(false)
-    expect(book.snapshot(NOW).every((r) => r.used === 0)).toBe(true)
-    expect(book.left('hypersync', NO_BUDGET_ENDPOINT, NOW)).toBeNull()
+  test('HyperSync and the chain tail are counted under their own stable ids, and a budget entry for them works', () => {
+    const book = new BudgetBook({ hypersync: 30, 'hyperrpc-tail': 100 }, {})
+    for (let i = 0; i < 4; i++) book.record('hypersync', 'hypersync', 'eth_getLogs', NOW)
+    book.record('hyperrpc-tail', 'hyperrpc-tail', 'eth_getLogs', NOW)
+    expect(book.left('hypersync', 'hypersync', NOW)!.left).toBe(26)
+    expect(book.snapshot(NOW).map((r) => [r.provider, r.scope, r.used, r.budget])).toEqual([['hyperrpc-tail', 'domain', 1, 100], ['hypersync', 'domain', 4, 30]])
+    expect(book.record('x', NO_BUDGET_ENDPOINT, 'eth_call', NOW)).toBe(false)
+  })
+
+  test('an endpoint past the limit is bound by its domain cap, not by its label cap read against the overflow sum', () => {
+    const book = new BudgetBook({ 'alchemy.com': 100_000, 'alchemy.com#70': 20 }, {})
+    quietly(() => {
+      for (let i = 0; i < 64; i++) book.record(`alchemy.com#${i + 1}`, `ep${i}`, 'eth_blockNumber', NOW)
+      for (let i = 0; i < 6; i++) book.record('alchemy.com#70', 'late', 'eth_blockNumber', NOW) // 60 units against a label cap of 20
+    })
+    const lines = quietly(() => book.record('alchemy.com#70', 'late', 'eth_blockNumber', NOW)).lines
+    expect(lines.filter((l) => l.startsWith('[alert]') && l.includes('alchemy.com#70'))).toHaveLength(0)
+  })
+
+  test('endpoints loaded at restart and registered at boot are not removed; ones not configured any more are', () => {
+    const book = new BudgetBook({}, {})
+    book.record('alchemy.com#1', 'aaaaaaaa11112222', 'eth_blockNumber', NOW)
+    book.record('alchemy.com#2', 'bbbbbbbb11112222', 'eth_blockNumber', NOW)
+    const again = new BudgetBook({}, {})
+    again.load(JSON.parse(JSON.stringify(book.toJSON(NOW))), NOW)
+    again.register('aaaaaaaa11112222', 'alchemy.com#1')
+    expect(again.snapshot(NOW).map((r) => [r.endpoint, r.removed ?? false])).toEqual([['aaaaaaaa', false], ['bbbbbbbb', true]])
   })
 
   test('snapshot rows carry the endpoint id prefix (two proxies\' alchemy.com#1 are two rows) and mark removed endpoints', () => {
