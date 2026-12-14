@@ -332,6 +332,53 @@ describe('MAMORU_RECOVERY_WATCH_MS', () => {
   })
 })
 
+describe('round 6 (otto/mamoru#601)', () => {
+  const NOW = Date.UTC(2026, 11, 10)
+  const quietly = <T>(f: () => T): T => {
+    const real = console.error
+    console.error = () => {}
+    try {
+      return f()
+    } finally {
+      console.error = real
+    }
+  }
+  const full = (book: BudgetBook) => quietly(() => {
+    for (let i = 0; i < 64; i++) book.record(`alchemy.com#${i + 1}`, `ep${i}`, 'eth_blockNumber', NOW)
+  })
+
+  test('the overflow counter is read on reload whatever the number of endpoints, and counts toward the domain', () => {
+    const caps = { 'alchemy.com': 1000 }
+    const book = new BudgetBook(caps, {})
+    full(book) // 640 units
+    quietly(() => {
+      for (let i = 0; i < 36; i++) book.record('alchemy.com#99', 'late', 'eth_blockNumber', NOW) // 360 into overflow
+    })
+    expect(book.left('alchemy.com#1', 'ep0', NOW)!.left).toBe(0)
+    const again = new BudgetBook(caps, {})
+    again.load(JSON.parse(JSON.stringify(book.toJSON(NOW))), NOW)
+    expect(again.left('alchemy.com#1', 'ep0', NOW)!.left).toBe(0)
+  })
+
+  test('a label cap sees the spend that landed in overflow past 64 endpoints', () => {
+    const book = new BudgetBook({ 'alchemy.com#70': 20 }, {})
+    full(book)
+    quietly(() => {
+      for (let i = 0; i < 10; i++) book.record('alchemy.com#70', 'late', 'eth_blockNumber', NOW) // 100 units, all in overflow
+    })
+    expect(book.left('alchemy.com#70', 'late', NOW)!.left).toBe(0)
+  })
+
+  test('proxy HyperSync pages spend the hypersync budget', async () => {
+    const dir = (await import('node:fs')).mkdtempSync((await import('node:path')).join((await import('node:os')).tmpdir(), 'hs-budget-'))
+    const metrics = new (await import('../src/metrics.ts')).RpcMetrics(dir, new BudgetBook({ hypersync: 100 }, {}))
+    metrics.recordRequest('hypersync', 'eth_getLogs', false, NOW, 'snapshot', 'hypersync')
+    expect(metrics.budgetLeft('hypersync', NOW, 'hypersync')!.left).toBe(99)
+    const src = (await import('node:fs')).readFileSync(new URL('../src/rpc-proxy.ts', import.meta.url), 'utf8')
+    expect(src).not.toContain('NO_BUDGET_ENDPOINT')
+  })
+})
+
 describe('round 4 (otto/mamoru#601)', () => {
   const NOW = Date.UTC(2026, 11, 10)
   const quietly = <T>(f: () => T): { out: T; lines: string[] } => {

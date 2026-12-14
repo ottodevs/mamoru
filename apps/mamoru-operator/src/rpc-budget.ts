@@ -211,7 +211,15 @@ export class BudgetBook {
     const domain = domainOfLabel(this.labelOf(id))
     const l = this.legacyOf(domain, now)
     const u = this.current(id, now)
-    return { used: (u?.units ?? 0) + (l?.units ?? 0), since: Math.min(u?.since ?? now, l?.since ?? Infinity) }
+    // An endpoint with no count of its own may have spent in the domain's overflow counter (past MAX_ENDPOINTS): its label
+    // cap is charged all of it, so it can never under-count.
+    const over = u ? null : this.current(`${OVERFLOW}${domain}`, now)
+    return { used: (u?.units ?? 0) + (over?.units ?? 0) + (l?.units ?? 0), since: Math.min(u?.since ?? over?.since ?? now, l?.since ?? Infinity) }
+  }
+
+  /** Endpoints with a count of their own (the overflow counters are not among them). */
+  private tracked(): number {
+    return [...this.usage.keys()].filter((k) => !k.startsWith(OVERFLOW)).length
   }
 
   /** Drops the records of past cycles: an endpoint with no use in its current cycle has nothing to count. */
@@ -224,8 +232,10 @@ export class BudgetBook {
     const num = (...xs: unknown[]) => xs.every((x) => typeof x === 'number' && Number.isFinite(x))
     const r = raw as Record<string, any>
     if (r.v === 2) {
-      for (const [id, u] of Object.entries((r.endpoints ?? {}) as Record<string, Partial<Usage>>)) {
-        if (this.usage.size >= MAX_ENDPOINTS) break
+      // The overflow counters are read whatever the count of endpoints: they hold use the domain cap must see.
+      const entries = Object.entries((r.endpoints ?? {}) as Record<string, Partial<Usage>>)
+      for (const [id, u] of [...entries.filter(([id]) => id.startsWith(OVERFLOW)), ...entries.filter(([id]) => !id.startsWith(OVERFLOW))]) {
+        if (!id.startsWith(OVERFLOW) && this.tracked() >= MAX_ENDPOINTS) break
         if (u && typeof u.label === 'string' && num(u.start, u.since, u.units)) this.usage.set(id, { label: u.label, start: u.start!, since: u.since!, units: u.units! })
       }
       for (const [k, m] of Object.entries((r.marks ?? {}) as Record<string, Partial<Mark>>)) if (m && num(m.start, m.alerted)) this.marks.set(k, { start: m.start!, alerted: m.alerted! })
@@ -262,8 +272,8 @@ export class BudgetBook {
     const start = cycleStart(domain, now, this.resetDays)
     let u = this.usage.get(id)
     if (!u || u.start !== start) {
-      if (!u && this.usage.size >= MAX_ENDPOINTS) this.prune(now)
-      if (!u && this.usage.size >= MAX_ENDPOINTS) {
+      if (!u && this.tracked() >= MAX_ENDPOINTS) this.prune(now)
+      if (!u && this.tracked() >= MAX_ENDPOINTS) {
         // Never stop counting: the use of an endpoint past the limit is counted under its domain, where the domain cap sees it.
         if (!this.overflowLogged) {
           this.overflowLogged = true

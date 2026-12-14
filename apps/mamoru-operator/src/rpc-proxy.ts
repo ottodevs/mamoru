@@ -8,7 +8,7 @@ const TRACE_TAGS = new Set(['latest', 'pending', 'safe', 'finalized', 'earliest'
 import { classifyRpcError, componentOf, redactSecrets, safeMetrics, type Component, type LogRangeOutcome, type RpcMetrics } from './metrics.ts'
 import { HyperSyncError, hypersyncFromEnv, hypersyncLogs, sameLogs, selectionOf, type HyperSyncConfig, type RpcLog, type Selection } from './hypersync.ts'
 import { domainOfLabel, nextReset, QuotaBook, quotaExhausted, resetDaysFromEnv, resetFromAnswer } from './quota.ts'
-import { budgetWeights, NO_BUDGET_ENDPOINT, type BudgetLeft } from './rpc-budget.ts'
+import { budgetWeights, type BudgetLeft } from './rpc-budget.ts'
 import { BlockClock, CLOCK_MS, CLOCK_TOLERANT, SAFE_HEADER_TTL_MS, TAG_CLOCK_MS, clockTag, type ClockStats } from './block-clock.ts'
 import { ChainTail, receiptsAgree, type ChainTailConfig, type TailStats } from './chain-tail.ts'
 import { SHADOW_REFUSAL, shadowRefuses } from './shadow.ts'
@@ -1179,7 +1179,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
         deadline: Math.min(deadline, Date.now() + Math.floor((deadline - Date.now()) / 3)),
         onRequest: (page) => {
           asked()
-          if (metrics) safeMetrics(() => metrics.recordRequest(HYPERSYNC_LABEL, 'eth_getLogs', page > 0, Date.now(), component, NO_BUDGET_ENDPOINT))
+          if (metrics) safeMetrics(() => metrics.recordRequest(HYPERSYNC_LABEL, 'eth_getLogs', page > 0, Date.now(), component, HYPERSYNC_LABEL))
         },
       })
     } catch (e) {
