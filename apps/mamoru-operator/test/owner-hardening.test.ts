@@ -6,6 +6,7 @@ import type { Address } from '@mamoru/domain'
 import { FakeChain } from '../../../packages/rpc/test/fake-chain.ts'
 import { MAX_INVENTORY, readSafe } from '../src/chain.ts'
 import { parseTrustedRpc } from '../src/boot.ts'
+import { scrubUrlShapes, secretTokens } from '../src/operator.ts'
 import { MAX_STOP_POSITIONS, mintAllowed, type Operator } from '../src/operator.ts'
 import { DEFAULT_SPONSOR, activationRefusal, boundedSponsor, sponsorRefusal, type SponsorEntry } from '../src/sponsorship.ts'
 import type { AccountState } from '../src/state.ts'
@@ -232,6 +233,21 @@ describe('#5 a signature the off-chain check refuses is paid for only on indepen
       const all = r.logged.join('\n')
       for (const secret of ['synsub', 'synthetic', 'user-syn', 'pw-syn']) expect(all).not.toContain(secret)
     }
+  })
+
+  test('redaction targets secret-looking parts only: common words stay, a key-bearing subdomain goes, and it runs in linear time', () => {
+    const tokens = secretTokens('https://abcd1234efgh.base-mainnet.g.alchemy.com/v2/rpc/base/0123456789abcdef0123?network=mainnet&apikey=Zx9Qw8Er7Ty6Ui5O')
+    expect(tokens).toContain('abcd1234efgh')
+    expect(tokens).toContain('0123456789abcdef0123')
+    expect(tokens).toContain('zx9qw8er7ty6ui5o')
+    for (const common of ['rpc', 'base', 'v2', 'mainnet', 'base-mainnet', 'g', 'alchemy', 'com', 'network']) expect(tokens).not.toContain(common)
+    expect(secretTokens('https://rpc.example-rpc.test/v2/base')).toEqual([])
+    const long = 'a'.repeat(2_000_000)
+    const t0 = performance.now()
+    scrubUrlShapes(long)
+    scrubUrlShapes(`${'x.y '.repeat(200_000)}${'a-'.repeat(500_000)}`)
+    expect(performance.now() - t0).toBeLessThan(2000)
+    expect(scrubUrlShapes('call https://h.test/v2/k failed at h.test/v2/k (rpc base v2)')).toBe('call <url> failed at <url> (rpc base v2)')
   })
 
   test('one trusted provider sees a revert: refused, whatever the others say', async () => {

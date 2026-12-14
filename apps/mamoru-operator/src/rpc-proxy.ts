@@ -8,7 +8,7 @@ const TRACE_TAGS = new Set(['latest', 'pending', 'safe', 'finalized', 'earliest'
 import { classifyRpcError, componentOf, redactSecrets, safeMetrics, type Component, type LogRangeOutcome, type RpcMetrics } from './metrics.ts'
 import { HyperSyncError, hypersyncFromEnv, hypersyncLogs, sameLogs, selectionOf, type HyperSyncConfig, type RpcLog, type Selection } from './hypersync.ts'
 import { domainOfLabel, nextReset, QuotaBook, quotaExhausted, resetDaysFromEnv, resetFromAnswer } from './quota.ts'
-import { budgetWeights, type BudgetLeft } from './rpc-budget.ts'
+import { budgetWeights, NO_BUDGET_ENDPOINT, type BudgetLeft } from './rpc-budget.ts'
 import { BlockClock, CLOCK_MS, CLOCK_TOLERANT, SAFE_HEADER_TTL_MS, TAG_CLOCK_MS, clockTag, type ClockStats } from './block-clock.ts'
 import { ChainTail, receiptsAgree, type ChainTailConfig, type TailStats } from './chain-tail.ts'
 import { SHADOW_REFUSAL, shadowRefuses } from './shadow.ts'
@@ -163,19 +163,21 @@ export function routersFromEnv(env: Env = process.env): string[] {
 
 /**
  * otto/mamoru#590: one key per HTTP endpoint, whatever its spelling (host case, default port, trailing dot, a fragment,
- * which never reaches the server, a trailing slash on the path only: a query is kept exactly as written).
+ * which never reaches the server, a trailing slash on the path only, the order of the query parameters). The one
+ * normalisation: duplicate detection, router collisions and `endpointId` all use it.
  */
-/** A stable id of an endpoint for counters kept across restarts: a hash of its normalised URL, never the URL (a key is in it). */
-export function endpointId(url: string): string {
-  return createHash('sha256').update(sameUrlKey(url)).digest('hex').slice(0, 16)
-}
-
 export function sameUrlKey(raw: string): string {
   const u = new URL(raw)
   u.hostname = u.hostname.toLowerCase().replace(/\.+$/, '')
   u.hash = ''
   u.pathname = u.pathname.replace(/\/+$/, '') || '/'
+  u.searchParams.sort()
   return u.href
+}
+
+/** A stable id of an endpoint for counters kept across restarts: a hash of its `sameUrlKey`, never the URL (a key is in it). */
+export function endpointId(url: string): string {
+  return createHash('sha256').update(sameUrlKey(url)).digest('hex').slice(0, 16)
 }
 
 /**
@@ -457,7 +459,7 @@ export type RpcProxyOptions = {
    * otto/mamoru#420: what is left of each provider's monthly budget, by domain, to weigh the read spread with. Default:
    * the budgets `metrics` counts (MAMORU_RPC_MONTHLY_BUDGET); null, or no metrics: the configured weights alone.
    */
-  budget?: ((label: string, now: number, endpoint?: string) => BudgetLeft | null) | null
+  budget?: ((label: string, now: number, endpoint: string) => BudgetLeft | null) | null
   /** Tests: the draw for the weighted spread, in [0, 1). */
   random?: () => number
   /** This proxy's name in /metrics (`chain`, `monad`, `l1`). */
@@ -706,9 +708,10 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   const routers = local ? [] : configuredRouters
   /** The upstream and the trusted keyed providers (the only ones a decision read may come from); every provider, trusted first, with the routers (sends only) last. See providerList. */
   const { trusted, trustedFallbacks, logSources, providers } = providerList(upstream, { trusted: opts.trusted ?? trustedFromEnv(), fallbacks, routers, local })
-  const labels = labelProviders(providers)
+  // A loopback upstream asks no trusted provider, but the boot's trusted list (quorum) still takes its labels from here.
+  const labels = labelProviders(local ? [...providers, ...trustedFallbacks] : providers)
   /** A provider's label, whatever the spelling of its URL (the same endpoint is one label). */
-  const labelByKey = new Map(providers.map((u) => [sameUrlKey(u), labels.get(u)!]))
+  const labelByKey = new Map([...labels].map(([u, l]) => [sameUrlKey(u), l]))
   const labelOf = (url: string) => labels.get(url) ?? labelByKey.get(sameUrlKey(url)) ?? registrableDomain(new URL(url).hostname)
   const ids = new Map(providers.map((u) => [u, endpointId(u)]))
   const idOf = (url: string) => ids.get(url) ?? endpointId(url)
@@ -725,7 +728,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   }
   const random = opts.random ?? Math.random
   const budgetOf =
-    opts.budget !== undefined ? opts.budget : metrics && typeof metrics.budgetLeft === 'function' ? (label: string, now: number, endpoint?: string) => metrics.budgetLeft(label, now, endpoint) : null
+    opts.budget !== undefined ? opts.budget : metrics && typeof metrics.budgetLeft === 'function' ? (label: string, now: number, endpoint: string) => metrics.budgetLeft(label, now, endpoint) : null
   /** otto/mamoru#420: each provider's standing in its budget; none when unknown, and a counter that throws never stops a read. */
   const standingOf = (url: string, now: number): BudgetLeft | null => {
     if (!budgetOf) return null
@@ -1176,7 +1179,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
         deadline: Math.min(deadline, Date.now() + Math.floor((deadline - Date.now()) / 3)),
         onRequest: (page) => {
           asked()
-          if (metrics) safeMetrics(() => metrics.recordRequest(HYPERSYNC_LABEL, 'eth_getLogs', page > 0, Date.now(), component))
+          if (metrics) safeMetrics(() => metrics.recordRequest(HYPERSYNC_LABEL, 'eth_getLogs', page > 0, Date.now(), component, NO_BUDGET_ENDPOINT))
         },
       })
     } catch (e) {
@@ -1512,6 +1515,10 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
     /** otto/mamoru#501: the tail itself, for funding's watch of the Safes it shows (funding-tail.ts). */
     chainTail: tail,
     /** The label (`alchemy.com#2`) this proxy gives a provider URL, in any spelling of it: the one its counters, quota and budgets use. */
-    labelOf,
+    labelOf: (url: string) => {
+      const l = labels.get(url) ?? labelByKey.get(sameUrlKey(url))
+      if (l === undefined) throw new Error('that URL is not a provider of this proxy: its trusted list and the boot\'s must be one list')
+      return l
+    },
   }
 }

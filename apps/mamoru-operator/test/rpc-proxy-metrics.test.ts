@@ -56,7 +56,7 @@ describe('labelProviders', () => {
     const label = labelProviders([url]).get(url)!
     const dir = tmpDir()
     const metrics = new RpcMetrics(dir)
-    metrics.recordRequest(label, 'eth_call', false)
+    metrics.recordRequest(label, 'eth_call', false, undefined, undefined, label)
     metrics.recordError(label, 'eth_call', 'rateCapacity')
     metrics.persist()
 
@@ -434,9 +434,9 @@ describe('requests by component', () => {
 
   test('the CU of a billed provider is charged to the component that asked', () => {
     const metrics = new RpcMetrics(tmpDir())
-    metrics.recordRequest('alchemy.com', 'eth_call', false, Date.now(), 'engine')
-    metrics.recordRequest('alchemy.com', 'eth_call', false, Date.now(), 'watcher')
-    metrics.recordRequest('publicnode.com', 'eth_getLogs', false, Date.now(), 'engine')
+    metrics.recordRequest('alchemy.com', 'eth_call', false, Date.now(), 'engine', 'alchemy.com')
+    metrics.recordRequest('alchemy.com', 'eth_call', false, Date.now(), 'watcher', 'alchemy.com')
+    metrics.recordRequest('publicnode.com', 'eth_getLogs', false, Date.now(), 'engine', 'publicnode.com')
     const by = metrics.snapshot().byComponent.cumulative
     expect(by.engine!.eth_call!.cuEstimate).toBe(26)
     expect(by.watcher!.eth_call!.cuEstimate).toBe(26)
@@ -447,9 +447,9 @@ describe('requests by component', () => {
   test('a usage file written before components existed loads as before, its traffic filed as unlabelled', () => {
     const dir = tmpDir()
     const old = new RpcMetrics(dir)
-    old.recordRequest('alchemy.com', 'eth_call', false)
-    old.recordRequest('publicnode.com', 'eth_call', false)
-    old.recordRequest('alchemy.com', 'eth_getLogs', true)
+    old.recordRequest('alchemy.com', 'eth_call', false, undefined, undefined, 'alchemy.com')
+    old.recordRequest('publicnode.com', 'eth_call', false, undefined, undefined, 'publicnode.com')
+    old.recordRequest('alchemy.com', 'eth_getLogs', true, undefined, undefined, 'alchemy.com')
     old.persist()
     const file = join(dir, 'rpc-usage.json')
     const raw = JSON.parse(readFileSync(file, 'utf8'))
@@ -462,7 +462,7 @@ describe('requests by component', () => {
     expect(snap.byComponent.last48h).toHaveLength(1)
     expect(snap.byComponent.last48h[0]!.data).toEqual(snap.byComponent.cumulative)
     // New traffic goes to its component; the components still add up to the providers.
-    metrics.recordRequest('alchemy.com', 'eth_call', false, Date.now(), 'engine')
+    metrics.recordRequest('alchemy.com', 'eth_call', false, Date.now(), 'engine', 'alchemy.com')
     const sum = (o: Record<string, Record<string, { cuEstimate: number }>>) => Object.values(o).flatMap((m) => Object.values(m)).reduce((n, c) => n + c.cuEstimate, 0)
     expect(sum(metrics.snapshot().byComponent.cumulative)).toBe(metrics.cuEstimateTotal())
     // A second load changes nothing: the file adds up already.
@@ -473,8 +473,8 @@ describe('requests by component', () => {
   test('a file whose components fall short of its providers is topped up once, by the difference only', () => {
     const dir = tmpDir()
     const old = new RpcMetrics(dir)
-    old.recordRequest('alchemy.com', 'eth_call', false, Date.now(), 'engine')
-    old.recordRequest('alchemy.com', 'eth_call', false, Date.now(), 'watcher')
+    old.recordRequest('alchemy.com', 'eth_call', false, Date.now(), 'engine', 'alchemy.com')
+    old.recordRequest('alchemy.com', 'eth_call', false, Date.now(), 'watcher', 'alchemy.com')
     old.persist()
     const file = join(dir, 'rpc-usage.json')
     const raw = JSON.parse(readFileSync(file, 'utf8'))
@@ -487,9 +487,9 @@ describe('requests by component', () => {
   test('a file whose figures overflow when added files nothing for that method, and loads the same the next time', () => {
     const dir = tmpDir()
     const old = new RpcMetrics(dir)
-    old.recordRequest('alchemy.com', 'eth_call', false)
-    old.recordRequest('quiknode.pro', 'eth_call', false)
-    old.recordRequest('alchemy.com', 'eth_chainId', false)
+    old.recordRequest('alchemy.com', 'eth_call', false, undefined, undefined, 'alchemy.com')
+    old.recordRequest('quiknode.pro', 'eth_call', false, undefined, undefined, 'quiknode.pro')
+    old.recordRequest('alchemy.com', 'eth_chainId', false, undefined, undefined, 'alchemy.com')
     old.persist()
     const file = join(dir, 'rpc-usage.json')
     const raw = JSON.parse(readFileSync(file, 'utf8'))
@@ -507,7 +507,7 @@ describe('requests by component', () => {
 
   test('a component reports requests and CU only: no counter that is not kept for it', () => {
     const metrics = new RpcMetrics(tmpDir())
-    metrics.recordRequest('alchemy.com', 'eth_getLogs', true, Date.now(), 'engine')
+    metrics.recordRequest('alchemy.com', 'eth_getLogs', true, Date.now(), 'engine', 'alchemy.com')
     metrics.recordError('alchemy.com', 'eth_getLogs', 'rateCapacity')
     metrics.recordFallback('alchemy.com', 'eth_getLogs')
     const snap = metrics.snapshot()

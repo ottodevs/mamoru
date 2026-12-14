@@ -66,7 +66,7 @@ function fakeOperator(): Operator {
 function boot() {
   const op = fakeOperator()
   const rpcMetrics = new RpcMetrics(tmpDir())
-  rpcMetrics.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_call', false)
+  rpcMetrics.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_call', false, undefined, undefined, 'base-mainnet.g.alchemy.com#1')
   const server = startServer(op, { secret: SECRET, hostname: '127.0.0.1', port: 0, rpcMetrics, gitSha: '5efba44', bootedAt: Date.now() - 123_000 })
   return { server, base: `http://127.0.0.1:${server.port}` }
 }
@@ -75,7 +75,7 @@ describe('GET /metrics provider states and budgets (otto/mamoru#418)', () => {
   test('each provider by host-free label with its state, and its use against its monthly budget; no URL or key anywhere', async () => {
     const op = fakeOperator()
     const rpcMetrics = new RpcMetrics(tmpDir())
-    rpcMetrics.recordRequest('alchemy.com', 'eth_call', false)
+    rpcMetrics.recordRequest('alchemy.com', 'eth_call', false, undefined, undefined, 'alchemy.com')
     const quota = new QuotaBook()
     const spent = 'https://base-mainnet.g.alchemy.com/v2/secret-key-1'
     quota.register(spent, 'alchemy.com', 'chain')

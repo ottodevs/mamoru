@@ -67,6 +67,10 @@ type Mark = { start: number; alerted: number }
 export type BudgetSnapshot = {
   /** An endpoint's label (`alchemy.com#2`), or a provider domain (`alchemy.com`) for its summed use. */
   provider: string
+  /** The first 8 hex of the endpoint's id (never its URL), for `scope: endpoint`: two proxies' `alchemy.com#1` are two rows. */
+  endpoint?: string
+  /** `endpoint` rows only: the endpoint is no longer configured but still has use in this cycle. */
+  removed?: boolean
   /** `endpoint`: one URL's own use, with its cap when the label has one. `domain`: the sum of every endpoint of the domain, against the domain cap. */
   scope: 'endpoint' | 'domain'
   unit: BudgetUnit
@@ -82,7 +86,18 @@ export type BudgetSnapshot = {
 }[]
 
 /** otto/mamoru#420: a provider's budget standing, in its own unit. */
-export type BudgetLeft = { left: number; budget: number; resetAt: number; /** The counter it is drawn from: candidates with the same key share this budget. */ key?: string }
+export type BudgetLeft = {
+  left: number
+  budget: number
+  resetAt: number
+  /** The counter it is drawn from: candidates with the same key share this budget. */
+  key?: string
+  /** What is left of the domain cap, when one applies: the endpoints of a domain together never draw more than this. */
+  domain?: { left: number; resetAt: number }
+}
+
+/** The endpoint id of a request no budget counts: a keyless source (HyperSync) or a tail's token, not a keyed URL. */
+export const NO_BUDGET_ENDPOINT = 'none'
 
 /** otto/mamoru#420: under this much time to its reset, a budget's rate is taken over this much (no division by ~0). */
 const MIN_RESET_WINDOW_MS = 60 * 60_000
@@ -103,6 +118,20 @@ export function budgetWeights(cands: readonly { domain: string; weight: number; 
     const requests = c.standing.left / Math.max(unitsFor(c.domain, method), 1)
     return requests / Math.max(c.standing.resetAt - now, MIN_RESET_WINDOW_MS) / (sharing.get(shareKey(c)) ?? 1)
   })
+  // A tighter endpoint cap does not lift the domain's: the endpoints of one domain together draw at most what its cap has left.
+  const byDomain = new Map<string, number[]>()
+  cands.forEach((c, i) => {
+    if (rates[i] !== null && c.standing?.domain) byDomain.set(domainOfLabel(c.domain), [...(byDomain.get(domainOfLabel(c.domain)) ?? []), i])
+  })
+  for (const [d, idx] of byDomain) {
+    const dom = cands[idx[0]!]!.standing!.domain!
+    const limit = dom.left / Math.max(unitsFor(d, method), 1) / Math.max(dom.resetAt - now, MIN_RESET_WINDOW_MS)
+    // Endpoints drawing from the domain counter itself already divide it between them: count that counter once.
+    const own = idx.filter((i) => cands[i]!.standing!.key !== d)
+    const shared = idx.filter((i) => cands[i]!.standing!.key === d)
+    const sum = own.reduce((a, i) => a + rates[i]!, 0) + (shared.length ? rates[shared[0]!]! * shared.length : 0)
+    if (sum > limit && sum > 0) for (const i of idx) rates[i] = rates[i]! * (limit / sum)
+  }
   const known = rates.filter((r): r is number => r !== null)
   if (!known.length) return cands.map((c) => (c.weight > 0 ? c.weight : 0))
   // Every budget spent: a provider without one takes the reads alone, at its configured weight.
@@ -112,6 +141,8 @@ export function budgetWeights(cands: readonly { domain: string; weight: number; 
 }
 
 const MAX_ENDPOINTS = 64
+/** The id prefix of the count that takes the use of endpoints past MAX_ENDPOINTS, one per domain: still summed in its domain's cap. */
+const OVERFLOW = 'overflow:'
 const MIN_RATE_WINDOW_MS = 60 * 60_000
 
 export class BudgetBook {
@@ -121,6 +152,7 @@ export class BudgetBook {
   private legacy = new Map<string, Legacy>()
   /** Endpoint id -> its label in the running proxy (registered at boot; `#n` follows the URL order). */
   private labels = new Map<string, string>()
+  private overflowLogged = false
 
   constructor(
     private readonly budgets: Record<string, number> = budgetsFromEnv(),
@@ -178,7 +210,12 @@ export class BudgetBook {
     return { used: (u?.units ?? 0) + (l?.units ?? 0), since: Math.min(u?.since ?? now, l?.since ?? Infinity) }
   }
 
-  load(raw: unknown): void {
+  /** Drops the records of past cycles: an endpoint with no use in its current cycle has nothing to count. */
+  private prune(now: number): void {
+    for (const [id, u] of this.usage) if (u.start !== cycleStart(domainOfLabel(u.label), now, this.resetDays) && !id.startsWith(OVERFLOW)) this.usage.delete(id)
+  }
+
+  load(raw: unknown, now: number = Date.now()): void {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
     const num = (...xs: unknown[]) => xs.every((x) => typeof x === 'number' && Number.isFinite(x))
     const r = raw as Record<string, any>
@@ -189,6 +226,7 @@ export class BudgetBook {
       }
       for (const [k, m] of Object.entries((r.marks ?? {}) as Record<string, Partial<Mark>>)) if (m && num(m.start, m.alerted)) this.marks.set(k, { start: m.start!, alerted: m.alerted! })
       for (const [d, l] of Object.entries((r.legacy ?? {}) as Record<string, Partial<Legacy>>)) if (l && num(l.start, l.since, l.units, l.alerted)) this.legacy.set(d, l as Legacy)
+      this.prune(now)
       return
     }
     // The version before: one count per bare provider domain, made by every key of it.
@@ -213,17 +251,28 @@ export class BudgetBook {
    * cap or of its domain cap, the mark is set and `save` runs before the [alert] line is written: a restart after the
    * page reloads the mark and never pages again for that line.
    */
-  record(label: string, method: string, now: number = Date.now(), save: () => void = () => {}, id: string = label): boolean {
+  record(label: string, id: string, method: string, now: number = Date.now(), save: () => void = () => {}): boolean {
+    if (id === NO_BUDGET_ENDPOINT) return false
     const lbl = label.toLowerCase()
-    this.labels.set(id, lbl)
     const domain = domainOfLabel(lbl)
     const start = cycleStart(domain, now, this.resetDays)
     let u = this.usage.get(id)
     if (!u || u.start !== start) {
-      if (!u && this.usage.size >= MAX_ENDPOINTS) return false
-      this.usage.set(id, (u = { label: lbl, start, since: now, units: 0 }))
+      if (!u && this.usage.size >= MAX_ENDPOINTS) this.prune(now)
+      if (!u && this.usage.size >= MAX_ENDPOINTS) {
+        // Never stop counting: the use of an endpoint past the limit is counted under its domain, where the domain cap sees it.
+        if (!this.overflowLogged) {
+          this.overflowLogged = true
+          logErr('[budget]', `more than ${MAX_ENDPOINTS} RPC endpoints in use: the rest are counted under their provider domain`)
+        }
+        id = `${OVERFLOW}${domain}`
+        u = this.usage.get(id)
+        this.labels.set(id, domain)
+      }
+      if (!u || u.start !== start) this.usage.set(id, (u = { label: id.startsWith(OVERFLOW) ? domain : lbl, start, since: now, units: 0 }))
     }
-    u.label = lbl
+    if (!id.startsWith(OVERFLOW)) this.labels.set(id, lbl)
+    u.label = id.startsWith(OVERFLOW) ? domain : lbl
     u.units += unitsFor(domain, method)
     let paged = false
     const checks: { key: string; name: string; cap: number; use: { used: number; since: number } }[] = []
@@ -233,7 +282,8 @@ export class BudgetBook {
     if (dc) checks.push({ key: `domain:${domain}`, name: domain, cap: dc, use: this.domainUse(domain, now) })
     for (const c of checks) {
       let m = this.marks.get(c.key)
-      if (!m || m.start !== start) this.marks.set(c.key, (m = { start, alerted: this.legacyOf(domain, now)?.alerted ?? 0 }))
+      // The domain cap carries the mark the old bare-domain count had; a label cap works its own out from its own use and cap.
+      if (!m || m.start !== start) this.marks.set(c.key, (m = { start, alerted: c.key.startsWith('domain:') ? (this.legacyOf(domain, now)?.alerted ?? 0) : 0 }))
       const crossed = BUDGET_ALERTS.filter((f) => c.use.used >= f * c.cap && m!.alerted < f).at(-1)
       if (crossed === undefined) continue
       m.alerted = crossed
@@ -255,11 +305,12 @@ export class BudgetBook {
   /** One row per endpoint (its own use, and its cap when its label has one) and one per domain with a cap (the sum of its endpoints). */
   snapshot(now: number = Date.now()): BudgetSnapshot {
     const out: BudgetSnapshot = []
-    const row = (provider: string, scope: 'endpoint' | 'domain', domain: string, use: { used: number; since: number }, cap: number | null) => {
+    const row = (provider: string, scope: 'endpoint' | 'domain', domain: string, use: { used: number; since: number }, cap: number | null, extra: { endpoint?: string; removed?: boolean } = {}) => {
       const start = cycleStart(domain, now, this.resetDays)
       const forecast = cap ? this.forecast(domain, use, cap, start, now) : null
       out.push({
         provider,
+        ...extra,
         scope,
         unit: unitOf(domain),
         used: use.used,
@@ -276,12 +327,14 @@ export class BudgetBook {
       const label = this.labelOf(id)
       const domain = domainOfLabel(label)
       // An endpoint no longer configured, with no use in this cycle, is gone; a lone endpoint under its domain's cap is that domain's row.
-      if (!this.labels.has(id) && !this.current(id, now)) continue
-      if (label === domain && this.domainCap(domain)) continue
-      row(label, 'endpoint', domain, this.labelCap(label) ? this.endpointUse(id, now) : { used: this.current(id, now)?.units ?? 0, since: this.current(id, now)?.since ?? now }, this.labelCap(label) ?? null)
+      const removed = !this.labels.has(id)
+      if (removed && !this.current(id, now)) continue
+      // A lone endpoint under its domain's cap is that domain's row (the id marks overflow counts, which are always shown).
+      if (label === domain && this.domainCap(domain) && !id.startsWith(OVERFLOW)) continue
+      row(label, 'endpoint', domain, this.labelCap(label) ? this.endpointUse(id, now) : { used: this.current(id, now)?.units ?? 0, since: this.current(id, now)?.since ?? now }, this.labelCap(label) ?? null, { endpoint: id.startsWith(OVERFLOW) ? 'overflow' : id.slice(0, 8), ...(removed && !id.startsWith(OVERFLOW) ? { removed: true } : {}) })
     }
     for (const d of domainCaps) row(d, 'domain', d, this.domainUse(d, now), this.domainCap(d)!)
-    return out.sort((a, b) => (a.provider < b.provider ? -1 : a.provider > b.provider ? 1 : a.scope === b.scope ? 0 : a.scope === 'domain' ? -1 : 1))
+    return out.sort((a, b) => (a.provider < b.provider ? -1 : a.provider > b.provider ? 1 : a.scope !== b.scope ? (a.scope === 'domain' ? -1 : 1) : (a.endpoint ?? '') < (b.endpoint ?? '') ? -1 : 1))
   }
 
   /**
@@ -289,8 +342,9 @@ export class BudgetBook {
    * of its label cap and its domain cap; null without either. `key` names the counter, so candidates of one domain cap
    * share its rate. Counted by this process only: a key another process also uses has less left than this says.
    */
-  left(label: string, now: number = Date.now(), id: string = label): BudgetLeft | null {
+  left(label: string, id: string, now: number = Date.now()): BudgetLeft | null {
     const lbl = label.toLowerCase()
+    if (id === NO_BUDGET_ENDPOINT) return null
     if (!this.labels.has(id)) this.labels.set(id, lbl)
     const domain = domainOfLabel(lbl)
     const resetAt = nextReset(domain, now, this.resetDays)
@@ -299,7 +353,8 @@ export class BudgetBook {
     if (lc) options.push({ left: Math.max(0, lc - this.endpointUse(id, now).used), budget: lc, resetAt, key: `ep:${id}` })
     const dc = this.domainCap(domain)
     if (dc) options.push({ left: Math.max(0, dc - this.domainUse(domain, now).used), budget: dc, resetAt, key: domain })
-    return options.sort((a, b) => a.left - b.left)[0] ?? null
+    const best = options.sort((a, b) => a.left - b.left)[0] ?? null
+    return best && dc ? { ...best, domain: { left: Math.max(0, dc - this.domainUse(domain, now).used), resetAt } } : best
   }
 
   /** When `budget` is reached at the average rate since the count began; null if not before the reset. */

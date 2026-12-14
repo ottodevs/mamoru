@@ -1319,6 +1319,66 @@ function answerHolds(e: ChainExposure, x: { id: string; chainId: number; home?: 
   return e.chainId === x.chainId && !!x.home && e.at?.safe.toLowerCase() === x.home.toLowerCase() && !!e.returns?.includes(x.id)
 }
 
+/** Labels of a provider hostname that name nothing secret: the network and the API's own words. */
+const COMMON_HOST_LABELS = new Set(['www', 'api', 'rpc', 'g', 'base', 'mainnet', 'base-mainnet', 'eth', 'eth-mainnet', 'testnet', 'sepolia', 'monad', 'monad-mainnet', 'node', 'nodes', 'ws', 'wss', 'mainnet-beta'])
+
+/** Whether a path segment or query value looks like a key: 16 characters or more, or 8+ mixing letters and digits. */
+const keyLike = (x: string): boolean => x.length >= 16 || (x.length >= 8 && /[a-z]/i.test(x) && /\d/.test(x))
+
+/**
+ * The parts of a provider URL that are secret (otto/mamoru#601): user info, path segments and query values that look
+ * like keys (raw and decoded, each on its own so a malformed escape drops nothing), and the labels of the hostname
+ * left of its registrable domain unless they are common words of a provider's name (a key-bearing subdomain alone is
+ * redacted; `rpc`, `base`, `v2` are not). Lower case.
+ */
+export function secretTokens(raw: string): string[] {
+  let u: URL
+  try {
+    u = new URL(raw)
+  } catch {
+    return []
+  }
+  const out = new Set<string>()
+  const add = (x: string, decode: boolean) => {
+    if (!x) return
+    out.add(x.toLowerCase())
+    if (!decode) return
+    try {
+      const d = decodeURIComponent(x)
+      if (d) out.add(d.toLowerCase())
+    } catch {}
+  }
+  add(u.username, true)
+  add(u.password, true)
+  const labels = u.hostname.split('.')
+  for (const l of labels.slice(0, Math.max(0, labels.length - 2))) if (!COMMON_HOST_LABELS.has(l.toLowerCase())) add(l, false)
+  for (const seg of u.pathname.split('/')) if (keyLike(seg)) add(seg, true)
+  for (const v of u.searchParams.values()) if (keyLike(v)) add(v, false)
+  for (const pair of u.search.slice(1).split('&')) {
+    const i = pair.indexOf('=')
+    if (i >= 0 && keyLike(pair.slice(i + 1))) add(pair.slice(i + 1), true)
+  }
+  return [...out]
+}
+
+/** Replaces URL-shaped words (`scheme://...`, `host.tld/path`) with `<url>`, in time linear in the text. */
+export function scrubUrlShapes(text: string): string {
+  return text
+    .split(/(\s+)/)
+    .map((tok) => {
+      if (!tok || /^\s/.test(tok)) return tok
+      const i = tok.indexOf('://')
+      if (i >= 0) {
+        let j = i
+        while (j > 0 && /[a-z0-9+.-]/i.test(tok[j - 1]!)) j--
+        return `${tok.slice(0, j)}<url>`
+      }
+      const k = tok.indexOf('/')
+      return k > 0 && /^[\w-]+(?:\.[\w-]+)+(?::\d+)?$/.test(tok.slice(0, k)) ? '<url>' : tok
+    })
+    .join('')
+}
+
 export class Operator {
   private readonly prepared = new Map<string, Prepared>()
   private readonly locks = new Map<string, Lock>()
@@ -6978,37 +7038,14 @@ export class Operator {
     const trusted = this.cfg.trustedClients ?? []
     if (trusted.length < 2) return own.outcome === 'ok' ? { outcome: 'unproven', why: 'MAMORU_RPC_TRUSTED has fewer than two providers' } : own
     // A provider's error can carry its URL, or its host or key alone (`getaddrinfo ENOTFOUND <key>.host`, `host/v2/<key>`,
-    // a body echoing the key): the host, the path segments, the query values and the user info of every trusted client are
-    // removed wherever they appear, then any URL-shaped token; only the label is ever reported.
+    // a body echoing the key). Removed wherever they appear: the secret-looking parts of every trusted client's URL (see
+    // `secretTokens`), then any URL-shaped token; only the label is ever reported.
     const tokens = new Set<string>()
-    for (const t of trusted) {
-      if (!t.url) continue
-      let u: URL
-      try {
-        u = new URL(t.url)
-      } catch {
-        continue
-      }
-      // Per component, the raw form always, then the decoded form on its own: one malformed escape drops nothing else.
-      const add = (x: string, decode: boolean) => {
-        if (x.length >= 3) tokens.add(x.toLowerCase())
-        if (!decode) return
-        try {
-          const d = decodeURIComponent(x)
-          if (d.length >= 3) tokens.add(d.toLowerCase())
-        } catch {}
-      }
-      for (const x of [u.hostname, u.username, u.password, ...u.pathname.split('/')]) add(x, true)
-      // Query values: as decoded (the '+' form included), and as written (an error echoes the raw, percent-encoded text).
-      for (const x of u.searchParams.values()) add(x, false)
-      for (const pair of u.search.slice(1).split('&')) {
-        const i = pair.indexOf('=')
-        if (i >= 0) add(pair.slice(i + 1), true)
-      }
-    }
+    for (const t of trusted) if (t.url) for (const x of secretTokens(t.url)) tokens.add(x)
     const tokenRe = tokens.size ? new RegExp([...tokens].sort((x, y) => y.length - x.length).map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gi') : null
     const scrub = (m: string) => {
-      let out = m.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S*/gi, '<url>').replace(/\b[\w-]+(?:\.[\w-]+)+(?::\d+)?\/\S*/g, '<url>')
+      // Bounded before any pattern runs; the URL shapes are found by splitting, not by backtracking patterns.
+      let out = scrubUrlShapes(m.slice(0, 4096))
       if (tokenRe) out = out.replace(tokenRe, '<redacted>')
       return out.slice(0, 160)
     }

@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { RpcMetrics } from '../src/metrics.ts'
 import { QuotaBook } from '../src/quota.ts'
 import { BudgetBook, budgetWeights, unitsFor, type BudgetLeft } from '../src/rpc-budget.ts'
-import { startRpcProxy } from '../src/rpc-proxy.ts'
+import { startRpcProxy, endpointId } from '../src/rpc-proxy.ts'
 
 const A = 'https://a-node.quiknode.pro/key-a/'
 const B = 'https://eth-mainnet.g.alchemy.com/v2/key-b'
@@ -166,8 +166,8 @@ describe('read spread by budget through the proxy (otto/mamoru#420)', () => {
     const book = new BudgetBook({ 'quiknode.pro': 80_000_000, 'alchemy.com': 100 }, {})
     const metrics = new RpcMetrics(mkdtempSync(join(tmpdir(), 'rpc-budget-spread-')), book)
     // Spend Alchemy's whole budget in this process's count.
-    for (let i = 0; i < 20; i++) metrics.recordRequest('alchemy.com', 'eth_call', false, Date.now())
-    expect(metrics.budgetLeft('alchemy.com')?.left).toBe(0)
+    for (let i = 0; i < 20; i++) metrics.recordRequest('alchemy.com', 'eth_call', false, Date.now(), undefined, endpointId(A))
+    expect(metrics.budgetLeft('alchemy.com', Date.now(), endpointId(A))?.left).toBe(0)
     const w = world()
     const proxy = startRpcProxy(A, { fetch: w.fetch, trusted: [B], fallbacks: [PUBLIC], logRanges: {}, headLag: 0n, quota: new QuotaBook(), metrics, random: grid(5) })
     try {

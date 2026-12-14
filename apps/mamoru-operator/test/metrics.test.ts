@@ -109,8 +109,8 @@ describe('classifyRpcError', () => {
 describe('RpcMetrics', () => {
   test('counts requests, errors and fallbacks per provider and method', () => {
     const m = new RpcMetrics(tmpDir())
-    m.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_call', false)
-    m.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_call', false)
+    m.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_call', false, undefined, undefined, 'base-mainnet.g.alchemy.com#1')
+    m.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_call', false, undefined, undefined, 'base-mainnet.g.alchemy.com#1')
     m.recordError('base-mainnet.g.alchemy.com#1', 'eth_call', 'rateCapacity')
     m.recordFallback('base-mainnet.g.alchemy.com#1', 'eth_call')
     const snap = m.snapshot()
@@ -123,8 +123,8 @@ describe('RpcMetrics', () => {
 
   test('estimates Alchemy compute units from the static table, never for non-Alchemy providers', () => {
     const m = new RpcMetrics(tmpDir())
-    m.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_getLogs', false)
-    m.recordRequest('base-rpc.publicnode.com', 'eth_getLogs', false)
+    m.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_getLogs', false, undefined, undefined, 'base-mainnet.g.alchemy.com#1')
+    m.recordRequest('base-rpc.publicnode.com', 'eth_getLogs', false, undefined, undefined, 'base-rpc.publicnode.com')
     const snap = m.snapshot()
     expect(snap.cumulative['base-mainnet.g.alchemy.com#1']!.eth_getLogs!.cuEstimate).toBe(75)
     expect(snap.cumulative['base-rpc.publicnode.com']!.eth_getLogs!.cuEstimate).toBe(0)
@@ -133,9 +133,9 @@ describe('RpcMetrics', () => {
 
   test('getLogs chunk calls are counted separately from plain requests', () => {
     const m = new RpcMetrics(tmpDir())
-    m.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_getLogs', true)
-    m.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_getLogs', true)
-    m.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_getLogs', false)
+    m.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_getLogs', true, undefined, undefined, 'base-mainnet.g.alchemy.com#1')
+    m.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_getLogs', true, undefined, undefined, 'base-mainnet.g.alchemy.com#1')
+    m.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_getLogs', false, undefined, undefined, 'base-mainnet.g.alchemy.com#1')
     const c = m.snapshot().cumulative['base-mainnet.g.alchemy.com#1']!.eth_getLogs!
     expect(c.requests).toBe(3)
     expect(c.getLogsChunks).toBe(2)
@@ -145,10 +145,10 @@ describe('RpcMetrics', () => {
     const m = new RpcMetrics(tmpDir())
     const hour = 3_600_000
     const base = Date.parse('2026-10-01T00:00:00.000Z')
-    m.recordRequest('host', 'eth_call', false, base) // hour 0
-    m.recordRequest('host', 'eth_call', false, base + hour) // hour 1
+    m.recordRequest('host', 'eth_call', false, base, undefined, 'host') // hour 0
+    m.recordRequest('host', 'eth_call', false, base + hour, undefined, 'host') // hour 1
     // 100h later: hours 0 and 1 are both well outside a 48h window and must be pruned.
-    m.recordRequest('host', 'eth_call', false, base + 100 * hour)
+    m.recordRequest('host', 'eth_call', false, base + 100 * hour, undefined, 'host')
     const snap = m.snapshot(base + 100 * hour)
     const hourStarts = snap.last48h.map((e) => e.hourStart)
     expect(hourStarts).not.toContain(new Date(base).toISOString())
@@ -162,8 +162,8 @@ describe('RpcMetrics', () => {
   test('persists atomically and reloads on construction (a restart does not lose history)', () => {
     const dir = tmpDir()
     const m1 = new RpcMetrics(dir)
-    m1.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_call', false)
-    m1.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_call', false)
+    m1.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_call', false, undefined, undefined, 'base-mainnet.g.alchemy.com#1')
+    m1.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_call', false, undefined, undefined, 'base-mainnet.g.alchemy.com#1')
     m1.recordError('base-mainnet.g.alchemy.com#1', 'eth_call', 'timeout')
     m1.persist()
 
@@ -176,14 +176,14 @@ describe('RpcMetrics', () => {
     expect(snap.cumulative['base-mainnet.g.alchemy.com#1']!.eth_call!.errors.timeout).toBe(1)
 
     // A further record on the reloaded instance accumulates on top of what was loaded.
-    m2.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_call', false)
+    m2.recordRequest('base-mainnet.g.alchemy.com#1', 'eth_call', false, undefined, undefined, 'base-mainnet.g.alchemy.com#1')
     expect(m2.snapshot().cumulative['base-mainnet.g.alchemy.com#1']!.eth_call!.requests).toBe(3)
   })
 
   test('two providers sharing a host still produce distinct, parseable entries when labelled #1/#2 by the caller', () => {
     const m = new RpcMetrics(tmpDir())
-    m.recordRequest('alchemy.example.com#1', 'eth_call', false)
-    m.recordRequest('alchemy.example.com#2', 'eth_call', false)
+    m.recordRequest('alchemy.example.com#1', 'eth_call', false, undefined, undefined, 'alchemy.example.com#1')
+    m.recordRequest('alchemy.example.com#2', 'eth_call', false, undefined, undefined, 'alchemy.example.com#2')
     const snap = m.snapshot()
     expect(snap.cumulative['alchemy.example.com#1']!.eth_call!.requests).toBe(1)
     expect(snap.cumulative['alchemy.example.com#2']!.eth_call!.requests).toBe(1)
@@ -458,7 +458,7 @@ describe('RpcMetrics is immune to prototype-pollution-shaped provider/method lab
   test('a method name equal to an Object.prototype member never throws and counts correctly', () => {
     const m = new RpcMetrics(tmpDir())
     for (const method of DANGEROUS) {
-      expect(() => m.recordRequest('some-host', method, false)).not.toThrow()
+      expect(() => m.recordRequest('some-host', method, false, undefined, undefined, 'some-host')).not.toThrow()
       expect(() => m.recordError('some-host', method, 'other')).not.toThrow()
       expect(() => m.recordFallback('some-host', method)).not.toThrow()
     }
@@ -471,7 +471,7 @@ describe('RpcMetrics is immune to prototype-pollution-shaped provider/method lab
 
   test('a provider label equal to an Object.prototype member never throws and counts correctly', () => {
     const m = new RpcMetrics(tmpDir())
-    for (const provider of DANGEROUS) expect(() => m.recordRequest(provider, 'eth_call', false)).not.toThrow()
+    for (const provider of DANGEROUS) expect(() => m.recordRequest(provider, 'eth_call', false, undefined, undefined, provider)).not.toThrow()
     const snap = m.snapshot()
     for (const provider of DANGEROUS) expect(snap.cumulative[provider]!.eth_call!.requests).toBe(1)
   })
@@ -495,7 +495,7 @@ describe('RpcMetrics is immune to prototype-pollution-shaped provider/method lab
     expect(snap.cumulative['bad-host']).toBeUndefined()
     expect(snap.last48h).toEqual([])
     // The file loaded without throwing and the tracker is still usable afterward.
-    expect(() => m.recordRequest('good-host', 'eth_call', false)).not.toThrow()
+    expect(() => m.recordRequest('good-host', 'eth_call', false, undefined, undefined, 'good-host')).not.toThrow()
   })
 
   test('a syntactically corrupt persisted file does not crash construction and logs a redacted line', () => {
@@ -537,7 +537,7 @@ describe('RpcMetrics is immune to prototype-pollution-shaped provider/method lab
     expect(() => {
       lines = capture(() => {
         m = new RpcMetrics(blocked)
-        m!.recordRequest('host', 'eth_call', false)
+        m!.recordRequest('host', 'eth_call', false, undefined, undefined, 'host')
         m!.persist()
       })
     }).not.toThrow()
@@ -548,7 +548,7 @@ describe('RpcMetrics is immune to prototype-pollution-shaped provider/method lab
 describe('RpcMetrics bounded cardinality', () => {
   test('methods outside the known-method table fold into "other" instead of creating unbounded buckets', () => {
     const m = new RpcMetrics(tmpDir())
-    for (let i = 0; i < 500; i++) m.recordRequest('host', `made_up_method_${i}`, false)
+    for (let i = 0; i < 500; i++) m.recordRequest('host', `made_up_method_${i}`, false, undefined, undefined, 'host')
     const byMethod = m.snapshot().cumulative.host!
     expect(Object.keys(byMethod)).toEqual(['other'])
     expect(byMethod.other!.requests).toBe(500)
@@ -556,7 +556,7 @@ describe('RpcMetrics bounded cardinality', () => {
 
   test('providers beyond the cap fold into a shared "other" provider bucket', () => {
     const m = new RpcMetrics(tmpDir())
-    for (let i = 0; i < 200; i++) m.recordRequest(`provider-${i}`, 'eth_call', false)
+    for (let i = 0; i < 200; i++) m.recordRequest(`provider-${i}`, 'eth_call', false, undefined, undefined, `provider-${i}`)
     const snap = m.snapshot().cumulative
     // 16 real distinct providers are retained (the cap), plus one "other" catch-all.
     expect(Object.keys(snap).length).toBeLessThanOrEqual(17)
