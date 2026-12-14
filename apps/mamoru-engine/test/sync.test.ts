@@ -3,9 +3,9 @@ import type { PoolView, TokenHolding } from '@mamoru/domain'
 import { baseRegistry, address, type Registry } from '@mamoru/registry'
 import { sqliteD1 } from '../scripts/sqlite-d1.ts'
 import { custom, HttpRequestError } from 'viem'
-import { makeClient } from '../src/sync/client.ts'
+import { makeClient, stickyFallback } from '../src/sync/client.ts'
 import { syncOnce } from '../src/sync/run.ts'
-import { RpcMeter, metered } from '../src/sync/meter.ts'
+import { RpcMeter } from '../src/sync/meter.ts'
 import { FakeChain } from './fake-chain.ts'
 
 const POOL = address('pool:USDC/cbBTC/500', baseRegistry)
@@ -367,6 +367,66 @@ describe('account state sync', () => {
     expect(db.sqlite.query('SELECT deployed FROM proj_account_state').all()).toEqual([{ deployed: 0 }])
   })
 
+  test('a numbered block read that fails or answers another hash vouches for nothing: the code is read', async () => {
+    seedAccount('acct-a', A)
+    chain.code.set(A.toLowerCase(), '0x60806040')
+    await run()
+    const seen = chain.safe
+    chain.calls.length = 0
+    await syncOnce({ client: chain.client(), db: sqliteD1(), chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
+    const bare = count('eth_getCode')
+    // Rejecting: numbered reads fail (the head tags still answer).
+    chain.safe += 600
+    chain.latest += 600
+    chain.numberedBlocksDown = true
+    chain.calls.length = 0
+    await run()
+    chain.numberedBlocksDown = false
+    expect(count('eth_getCode') - bare).toBe(1)
+    // Another hash: the projection's block was replaced (the run above wrote nothing, so the projection is still at `seen`).
+    chain.forkAt = seen
+    chain.safe += 600
+    chain.latest += 600
+    chain.calls.length = 0
+    await run()
+    expect(count('eth_getCode') - bare).toBe(1)
+  })
+
+  test('more than three distinct old projection blocks: the accounts beyond the cap get getCode', async () => {
+    const addr = (i: number) => `0x${(0x2000 + i).toString(16).padStart(40, '0')}` as const
+    for (let i = 0; i < 5; i++) {
+      seedAccount(`acct-${i}`, addr(i))
+      chain.code.set(addr(i).toLowerCase(), '0x60806040')
+    }
+    await run()
+    chain.calls.length = 0
+    await syncOnce({ client: chain.client(), db: sqliteD1(), chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
+    const bare = count('eth_getCode')
+    // Five accounts, five different projection blocks, all more than 256 back; the first has two accounts' worth of weight.
+    for (let i = 0; i < 5; i++) db.sqlite.run('UPDATE proj_account_state SET block = ?, block_hash = ? WHERE account_key = ?', [chain.safe - 400 - i, chain.hashOf(chain.safe - 400 - i), `acct-${i}`])
+    chain.calls.length = 0
+    await run()
+    expect(count('eth_getCode') - bare).toBe(2)
+  })
+
+  test('projections of accounts that are gone do not use up the blocks asked about', async () => {
+    seedAccount('acct-a', A)
+    chain.code.set(A.toLowerCase(), '0x60806040')
+    await run()
+    const seen = chain.safe
+    // Stale rows at three newer blocks, more shared than the live account's block, for keys that are not accounts.
+    db.sqlite.run('PRAGMA foreign_keys = OFF')
+    for (let k = 0; k < 3; k++) for (let i = 0; i < 2; i++) db.sqlite.run("INSERT INTO proj_account_state (account_key, chain_id, block, block_hash, observed_at, deployed, tokens_json) VALUES (?, 8453, ?, ?, 'x', 1, '[]')", [`gone-${k}-${i}`, seen + 10 + k, chain.hashOf(seen + 10 + k)])
+    chain.safe += 600
+    chain.latest += 600
+    chain.calls.length = 0
+    await syncOnce({ client: chain.client(), db: sqliteD1(), chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
+    const bare = count('eth_getCode')
+    chain.calls.length = 0
+    await run()
+    expect(count('eth_getCode') - bare).toBe(0)
+  })
+
   test('an account never seen deployed is read on every run; one seen deployed is not read again', async () => {
     seedAccount('acct-a', A)
     seedAccount('acct-b', B)
@@ -630,10 +690,12 @@ describe('RPC metering (#599)', () => {
   test('every request is counted by provider label and method, and the total is in sync.done', async () => {
     const meter = new RpcMeter()
     const fake = custom({ request: (a: never) => chain.request(a) }, { retryCount: 0 })
+    // Counted where the state client counts (after viem's dedupe of identical in-flight reads), so it equals what the chain saw.
+    const counted = stickyFallback([fake], undefined, (i, m) => meter.count(`state:${i}`, m))
     seedAccount('acct-a', '0x4444444444444444444444444444444444444444')
     chain.code.set('0x4444444444444444444444444444444444444444', '0x6080')
     chain.calls.length = 0
-    await syncOnce({ client: makeClient(metered(fake, meter, 'state:0')), db, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: (l) => logs.push(l), meter })
+    await syncOnce({ client: makeClient(counted), db, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: (l) => logs.push(l), meter })
     const done = logs.find((l) => l.msg === 'sync.done') as { rpc: Record<string, Record<string, number>>; rpcTotal: number }
     expect(Object.keys(done.rpc)).toEqual(['state:0'])
     const byMethod = new Map<string, number>()

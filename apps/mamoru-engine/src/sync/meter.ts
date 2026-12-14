@@ -35,11 +35,11 @@ export class RpcMeter {
   }
 }
 
-/** The transport with every request counted under `label`. */
+/** The transport with every request counted under `label`, as the client issues it: identical in-flight reads that viem dedupes below this are counted each. */
 export function metered(transport: Transport, meter: RpcMeter | undefined, label: string): Transport {
   if (!meter) return transport
   return (opts) => {
     const t = transport(opts)
-    return { ...t, request: ((args: { method: string }) => (meter.count(label, args.method), t.request(args as never))) as typeof t.request }
+    return { ...t, request: ((args: { method: string }, opts?: unknown) => (meter.count(label, args.method), (t.request as (a: unknown, o?: unknown) => unknown)(args, opts))) as typeof t.request }
   }
 }

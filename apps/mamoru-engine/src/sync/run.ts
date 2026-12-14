@@ -135,7 +135,7 @@ async function askBlockHashes(client: PublicClient, blocks: readonly number[], a
 
 /**
  * The accounts whose code need not be read again: projected as deployed at a block that still has the hash it was
- * written with, as this run's anchor sees it. A deployed Safe stays deployed, but only on the chain where it was
+ * written with, as the provider answering this run sees it (BLOCKHASH from the anchor's block, or a numbered block read; the end-of-run recheck of the anchor's hash is what makes that provider's view sound). A deployed Safe stays deployed, but only on the chain where it was
  * seen: a safe block follows L1, and L1 can reorg. A projection at the anchor's own block is compared with the
  * anchor's hash; an earlier one with the answer that came in the pools' request (`hashes`). No answer (the block
  * is out of BLOCKHASH's reach, was not asked about, or that request failed) vouches for nothing: the code is read.
@@ -186,10 +186,13 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
 
   // Pool history for the Lab, read first: one request, before the log reads use up a throttled endpoint's allowance.
   const historyPools = snapshotPools(registry)
-  // The same request asks whether the blocks of the last account projections are still on this chain (vouchedDeployed).
-  const projected = await deployedProjections(db, chainId, anchor.blockNumber)
+  // The same request asks whether the blocks of the last account projections are still on this chain (vouchedDeployed), as that provider sees them.
+  // Listed here, before the reads: rows of accounts that are gone must not use up the blocks asked about.
+  const accounts = await listAccounts(db, chainId)
+  const accountKeys = new Set(accounts.map((a) => a.account_key))
+  const projected = (await deployedProjections(db, chainId, anchor.blockNumber)).filter((r) => accountKeys.has(r.accountKey))
   const toVouch = blocksToVouch(projected, anchor)
-  // BLOCKHASH answers for the 256 blocks behind the anchor; the rest are asked by number below.
+  // BLOCKHASH answers for the 256 blocks behind the anchor; the rest are asked by number below, from the sticky provider's current view. Both are sound because the run writes nothing unless the anchor's hash still matches at its end.
   const blockHashes: BlockHashes = { ask: toVouch.filter((n) => n >= anchor.blockNumber - BLOCKHASH_WINDOW), answers: new Map() }
   const history = await readPoolSnapshots(client, historyPools, anchor, blockHashes).catch((err) => {
     log({ msg: 'sync.snapshots_failed', stage: 'read', ...errorInfo(err), ...(deps.debug ? { debug: String(err) } : {}) })
@@ -272,7 +275,6 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   }
 
   // Accounts: read only, never written here except their chain projection.
-  const accounts = await listAccounts(db, chainId)
   const tokens = { USDC: entry('USDC', registry).address, cbBTC: entry('cbBTC', registry).address, WETH: entry('WETH', registry).address }
   const refs: AccountRef[] = []
   for (const a of accounts) {
