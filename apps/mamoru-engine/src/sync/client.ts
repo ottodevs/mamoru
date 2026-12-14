@@ -96,9 +96,9 @@ export function logSources(env: Pick<Env, 'BASE_LOGS_RPC_URL' | 'BASE_RPC_URL'>,
   const sources: LogSource[] = []
   if (env.BASE_LOGS_RPC_URL) sources.push({ name: 'configured', client: makeClient(logsHttp(env.BASE_LOGS_RPC_URL, meter, 'logs:configured')), maxRange: 1000 })
   for (const p of PUBLIC_LOG_PROVIDERS) sources.push({ name: p.name, client: makeClient(logsHttp(p.url, meter, `logs:${p.name}`)), maxRange: p.maxRange })
-  // Last resort: the keyed free tier, 10 blocks per request, batched, over a shorter window.
+  // Last resort: the keyed free tier, 10 blocks per request, over a shorter window. Not batched: viem batches by URL, so a batch here would share the state client's when both use this URL and the requests would be counted under the wrong label.
   if (env.BASE_RPC_URL) {
-    sources.push({ name: 'keyed', client: makeClient(http(env.BASE_RPC_URL, { batch: { batchSize: 10, wait: 0 }, retryCount: 1, timeout: 15_000, ...(meter ? { onFetchRequest: countFetches(meter, 'logs:keyed')! } : {}) })), maxRange: 10, maxWindow: 300 })
+    sources.push({ name: 'keyed', client: makeClient(http(env.BASE_RPC_URL, { retryCount: 1, timeout: 15_000, ...(meter ? { onFetchRequest: countFetches(meter, 'logs:keyed')! } : {}) })), maxRange: 10, maxWindow: 300 })
   }
   return sources
 }

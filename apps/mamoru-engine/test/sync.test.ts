@@ -383,9 +383,14 @@ describe('account state sync', () => {
       return chain.request(a)
     } }, { retryCount: 0 })
     chain.calls.length = 0
-    const out = await syncOnce({ client: makeClient(failing), db, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
+    logs.length = 0
+    const out = await syncOnce({ client: makeClient(failing), db, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: (l) => logs.push(l) })
     expect(out.rpc).toBe('ok')
     expect(count('eth_getCode') - bare).toBe(1)
+    // Logged once, with the error class and no message or URL.
+    const failed = logs.filter((l) => l.msg === 'sync.history_read_failed')
+    expect(failed).toHaveLength(1)
+    expect(Object.keys(failed[0]!).sort()).toEqual(['blocks', 'error', 'level', 'msg'])
   })
 
   test('a history hash that differs from the projection vouches for nothing: the code is read', async () => {

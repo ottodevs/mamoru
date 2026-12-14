@@ -127,7 +127,7 @@ function blocksToVouch(projected: readonly DeployedProjection[], anchor: Anchor)
  * Multicall3, a reverted inner call (the contract reverts outside its window) or a failed request answers nothing:
  * the code of those accounts is read.
  */
-async function historyHashes(client: PublicClient, blocks: readonly number[], anchor: Anchor): Promise<Map<number, string>> {
+async function historyHashes(client: PublicClient, blocks: readonly number[], anchor: Anchor, log: (line: Record<string, unknown>) => void): Promise<Map<number, string>> {
   const out = new Map<number, string>()
   const multicall3 = client.chain?.contracts?.multicall3?.address
   const asked = blocks.filter((n) => n < anchor.blockNumber && anchor.blockNumber - n <= HISTORY_WINDOW)
@@ -143,7 +143,10 @@ async function historyHashes(client: PublicClient, blocks: readonly number[], an
     results.forEach((r, i) => {
       if (r.success && r.returnData.length === 66 && r.returnData.toLowerCase() !== ZERO_HASH) out.set(asked[i]!, r.returnData)
     })
-  } catch {}
+  } catch (err) {
+    // Once per run, error class, HTTP status and RPC code only (never the message: it can carry the URL). A provider that rejects EIP-1898 shows here.
+    log({ msg: 'sync.history_read_failed', level: 'debug', blocks: asked.length, ...errorInfo(err) })
+  }
   return out
 }
 
@@ -296,7 +299,7 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
     }
   }
   // An account missing from the answer keeps its last projection; the API shows it stale by age.
-  const vouched = vouchedDeployed(projected, anchor, await historyHashes(client, toVouch, anchor))
+  const vouched = vouchedDeployed(projected, anchor, await historyHashes(client, toVouch, anchor, log))
   const states = await readAccountStates(client, refs, tokens, anchor, rates, vouched)
 
   // The anchor is the same block for whoever answered last: a provider switch or a reorg in the middle writes nothing.
