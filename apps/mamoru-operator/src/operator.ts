@@ -6983,10 +6983,23 @@ export class Operator {
     const tokens = new Set<string>()
     for (const t of trusted) {
       if (!t.url) continue
+      let u: URL
       try {
-        const u = new URL(t.url)
-        for (const x of [u.hostname, u.username, u.password, ...u.pathname.split('/'), ...[...u.searchParams.values()]]) if (x.length >= 3) tokens.add(decodeURIComponent(x).toLowerCase())
-      } catch {}
+        u = new URL(t.url)
+      } catch {
+        continue
+      }
+      // Per component, the raw form always, then the decoded form on its own: one malformed escape drops nothing else.
+      const add = (x: string, decode: boolean) => {
+        if (x.length >= 3) tokens.add(x.toLowerCase())
+        if (!decode) return
+        try {
+          const d = decodeURIComponent(x)
+          if (d.length >= 3) tokens.add(d.toLowerCase())
+        } catch {}
+      }
+      for (const x of [u.hostname, u.username, u.password, ...u.pathname.split('/')]) add(x, true)
+      for (const x of u.searchParams.values()) add(x, false)
     }
     const tokenRe = tokens.size ? new RegExp([...tokens].sort((x, y) => y.length - x.length).map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gi') : null
     const scrub = (m: string) => {

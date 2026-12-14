@@ -206,15 +206,18 @@ describe('#5 a signature the off-chain check refuses is paid for only on indepen
   test('the quorum keeps every failure reason and never a key: host, path, query, user info, schemeless forms, echoed bodies (otto/mamoru#601)', async () => {
     const t = pool('ok', 'ok')
     const KEYED = 'https://user-syn:pw-syn@synsub.quiknode.pro/v2/synthetic-secret-key/more?apikey=synthetic-query-key'
-    for (const msg of [
-      'getaddrinfo ENOTFOUND synsub.quiknode.pro',
-      'request to synsub.quiknode.pro/v2/synthetic-secret-key failed',
-      'HTTP request failed. URL: https://synsub.quiknode.pro/v2/synthetic-secret-key?apikey=synthetic-query-key',
-      'unauthorized: {"error":"bad key synthetic-secret-key for user-syn"}',
-      'bad credentials pw-syn',
-    ]) {
+    // A malformed percent-escape in one segment must not stop the later segments and the query from being redacted.
+    const MALFORMED = 'https://synsub.quiknode.pro/bad%zz-seg/synthetic-secret-key?apikey=synthetic-query-key'
+    for (const [msg, url] of [
+      ['getaddrinfo ENOTFOUND synsub.quiknode.pro', KEYED],
+      ['bad key synthetic-secret-key and synthetic-query-key at synsub.quiknode.pro', MALFORMED],
+      ['request to synsub.quiknode.pro/v2/synthetic-secret-key failed', KEYED],
+      ['HTTP request failed. URL: https://synsub.quiknode.pro/v2/synthetic-secret-key?apikey=synthetic-query-key', KEYED],
+      ['unauthorized: {"error":"bad key synthetic-secret-key for user-syn"}', KEYED],
+      ['bad credentials pw-syn', KEYED],
+    ] as [string, string][]) {
       const keyed = { request: async () => { throw new Error(msg) }, call: async () => { throw new Error(msg) }, getBlockNumber: async () => 100n } as never
-      const clients = [{ label: 'alchemy.com#1', client: t.trustedClients[0]!.client }, { label: 'alchemy.com#2', client: t.trustedClients[1]!.client }, { label: 'quiknode.pro', client: keyed, url: KEYED }]
+      const clients = [{ label: 'alchemy.com#1', client: t.trustedClients[0]!.client }, { label: 'alchemy.com#2', client: t.trustedClients[1]!.client }, { label: 'quiknode.pro', client: keyed, url }]
       const w = world(5_000_000n, { trustedClients: clients })
       w.chain.deployed = true
       const plan = await w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '1000000' })
