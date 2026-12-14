@@ -38,8 +38,6 @@ export class FakeChain {
   numberedBlocksDown = false
   /** Block parameter of every Multicall3 request, in order. */
   multicalls: number[] = []
-  /** [from, to] of every eth_getLogs request, in order. */
-  logRanges: [number, number][] = []
   /** Block the eth_call in hand runs at: BLOCKHASH answers for the 256 blocks before it. */
   private callBlock = 0
 
@@ -174,7 +172,6 @@ export class FakeChain {
         const f = ps[0] as { address: Address; fromBlock: Hex; toBlock: Hex }
         const from = Number(f.fromBlock)
         const to = Number(f.toBlock)
-        this.logRanges.push([from, to])
         return this.logs
           .filter((l) => l.address.toLowerCase() === f.address.toLowerCase() && l.blockNumber >= from && l.blockNumber <= to)
           .map((l) => ({

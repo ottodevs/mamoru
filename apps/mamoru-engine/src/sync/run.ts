@@ -10,8 +10,7 @@ import { readAccountStates, type AccountRef } from './accounts.ts'
 import { readHead } from './head.ts'
 import { rpcFallback } from './history.ts'
 import type { LogSource } from './client.ts'
-import { errorInfo } from './logs.ts'
-import { readWindowEvents, saveLogCursor, type LogCursor } from './log-cursor.ts'
+import { errorInfo, readPoolEventsFrom } from './logs.ts'
 import type { RpcMeter } from './meter.ts'
 import { rateFromSqrtPrice, UNIT_RATE, type Rate } from './math.ts'
 import { readPoolSnapshots, snapshotPools, type BlockHashes } from './pool-snapshot.ts'
@@ -220,7 +219,6 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   const statements: D1Statement[] = []
   const summaryPools: SyncSummary['pools'] = []
   let logRequests = 0
-  const cursors: { pool: string; cursor: LogCursor }[] = []
   const sources = deps.logSources ?? [{ name: 'state', client, maxRange: 500 }]
   const from = anchor.blockNumber - W + 1
 
@@ -233,11 +231,10 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
     if (ok) {
       let stage = 'logs'
       try {
-        const read = await readWindowEvents({ client, db, chainId, sources, known: blockHashes.answers }, p.entry.address, from, anchor.blockNumber, anchor.blockHash)
+        const read = await readPoolEventsFrom(sources, p.entry.address, from, anchor.blockNumber)
         logRequests += read.requests
-        if (read.cursor) cursors.push({ pool: p.entry.address, cursor: read.cursor })
         window = { fromBlock: read.fromBlock, toBlock: anchor.blockNumber }
-        log({ msg: 'sync.logs', pool: p.name, source: read.source, fromBlock: read.fromBlock, events: read.events.length, cached: read.cached, ...(read.full && read.full !== 'none' ? { full: read.full } : {}), requests: read.requests, failures: read.failures })
+        log({ msg: 'sync.logs', pool: p.name, source: read.source, fromBlock: read.fromBlock, events: read.events.length, requests: read.requests, failures: read.failures })
         stage = 'index'
         const resolved = index
           ? await index.resolve({ pool: p.entry, from: read.fromBlock, to: anchor.blockNumber, rpc: read.events, anchor, previous: await previousPoolView(db, chainId, p.entry.address) })
@@ -303,15 +300,6 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   const health = index ? index.health() : notConfigured
   statements.push(upsertSourceState(db, { ...sourceRow(health), rpcStatus: 'ok', block: head.latest.number, safeBlock: head.safe.number }))
   await db.batch(statements)
-
-  // Its own batch, after the read model: a cursor that cannot be written (no table yet) costs the next run a full read, never the projection.
-  if (cursors.length > 0) {
-    try {
-      await db.batch(cursors.map((c) => saveLogCursor(db, chainId, c.pool, c.cursor, observedAt)))
-    } catch (err) {
-      log({ msg: 'sync.cursor_failed', ...errorInfo(err), ...(deps.debug ? { debug: String(err) } : {}) })
-    }
-  }
 
   // Its own batch, after the read model: a failure here never costs the projection.
   let snapshots = 0
