@@ -1,9 +1,7 @@
-import type { Transport } from 'viem'
-
 /**
  * JSON-RPC requests of one run by provider label and method (otto/mamoru#599). The label is a position or a fixed
- * name ("state:0", "publicnode"), never a URL: a URL can carry a key. A retry the transport makes inside itself is
- * not counted; a request that failed and moved on to the next provider is, under the provider that failed it.
+ * name ("state:0", "publicnode"), never a URL: a URL can carry a key. Counted per HTTP request sent (countFetches), so
+ * retries and the request that failed before the next provider took over are counted under the provider they went to.
  */
 export class RpcMeter {
   private counts = new Map<string, Map<string, number>>()
@@ -35,11 +33,18 @@ export class RpcMeter {
   }
 }
 
-/** The transport with every request counted under `label`, as the client issues it: identical in-flight reads that viem dedupes below this are counted each. */
-export function metered(transport: Transport, meter: RpcMeter | undefined, label: string): Transport {
-  if (!meter) return transport
-  return (opts) => {
-    const t = transport(opts)
-    return { ...t, request: ((args: { method: string }, opts?: unknown) => (meter.count(label, args.method), (t.request as (a: unknown, o?: unknown) => unknown)(args, opts))) as typeof t.request }
+/**
+ * Hook for viem http's `onFetchRequest`: counts each JSON-RPC call of every HTTP request actually sent under `label`
+ * (a batch is several calls in one request), so a retry the transport makes is counted again, as the provider bills it.
+ */
+export function countFetches(meter: RpcMeter | undefined, label: string): ((request: Request, init: RequestInit) => void) | undefined {
+  if (!meter) return undefined
+  return (_request, init) => {
+    try {
+      const body = JSON.parse(String(init.body)) as { method?: unknown } | { method?: unknown }[]
+      for (const call of Array.isArray(body) ? body : [body]) meter.count(label, typeof call.method === 'string' ? call.method : 'unknown')
+    } catch {
+      meter.count(label, 'unknown')
+    }
   }
 }

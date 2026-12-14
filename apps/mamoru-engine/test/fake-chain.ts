@@ -5,12 +5,13 @@ import {
   type Address, type Hex, type PublicClient,
 } from 'viem'
 import { base } from 'viem/chains'
-import { balanceOfAbi, blockHashAbi, poolEventsAbi, poolSnapshotAbi, poolReadAbi } from '../src/sync/abis.ts'
+import { balanceOfAbi, poolEventsAbi, poolSnapshotAbi, poolReadAbi } from '../src/sync/abis.ts'
 import { makeClient } from '../src/sync/client.ts'
 
 const readAbi = [...poolReadAbi, ...balanceOfAbi]
 const MULTICALL3 = base.contracts.multicall3.address.toLowerCase()
 const FAKE_CODE: Hex = '0x6080604052'
+const HISTORY = '0x0000f90827f1c53a10cb7a02335b175320002935'
 
 export type FakeLog = { address: Address; blockNumber: number; logIndex: number; txHash: Hex; topics: Hex[]; data: Hex }
 
@@ -38,7 +39,9 @@ export class FakeChain {
   numberedBlocksDown = false
   /** Block parameter of every Multicall3 request, in order. */
   multicalls: number[] = []
-  /** Block the eth_call in hand runs at: BLOCKHASH answers for the 256 blocks before it. */
+  /** Block parameter of every eth_call, as sent. */
+  callParams: unknown[] = []
+  /** Block the eth_call in hand runs at: the history contract answers for the 8,191 blocks before it. */
   private callBlock = 0
 
   /** Hash of block `n` as a numbered read or BLOCKHASH sees it: another one at `forkAt`. */
@@ -95,21 +98,29 @@ export class FakeChain {
   private blockParam(p: unknown): number {
     if (p === 'latest') return this.latest
     if (p === 'safe') return this.safe
+    // EIP-1898: a backend that does not have the block fails instead of answering from another chain.
+    if (p && typeof p === 'object' && 'blockHash' in p) {
+      const h = String((p as { blockHash: string }).blockHash).toLowerCase()
+      const n = [this.latest, this.safe].find((b) => this.hashOf(b).toLowerCase() === h)
+      if (n === undefined) throw new Error('header not found')
+      return n
+    }
     return Number(p as string)
   }
 
   /** One contract read. Multicall3.aggregate3 runs each inner call through here and reports a revert per call. */
   private call(to: Address, data: Hex): Hex {
+    if (to.toLowerCase() === HISTORY) {
+      // EIP-2935: the hash of block n from the state of the block the call runs in, a revert outside the window.
+      const n = Number(BigInt(data))
+      if (n >= this.callBlock || this.callBlock - n > 8191) throw new Error('execution reverted')
+      return this.canonicalHash(n)
+    }
     if (to.toLowerCase() === MULTICALL3) {
       if (this.multicallDown) throw new Error('execution reverted')
-      const { args, functionName } = decodeFunctionData({ abi: [...multicall3Abi, ...blockHashAbi], data })
+      const { args, functionName } = decodeFunctionData({ abi: multicall3Abi, data })
       if (functionName === 'getEthBalance') {
         return encodeFunctionResult({ abi: multicall3Abi, functionName: 'getEthBalance', result: this.balances.get(`eth:${(args[0] as string).toLowerCase()}`) ?? 0n })
-      }
-      if (functionName === 'getBlockHash') {
-        const n = Number(args[0] as bigint)
-        const inWindow = n < this.callBlock && this.callBlock - n <= 256
-        return encodeFunctionResult({ abi: blockHashAbi, functionName: 'getBlockHash', result: inWindow ? this.canonicalHash(n) : `0x${'00'.repeat(32)}` })
       }
       const inner = args[0] as readonly { target: Address; callData: Hex }[]
       const result = inner.map((c) => {
@@ -166,6 +177,7 @@ export class FakeChain {
         const { to, data } = ps[0] as { to: Address; data: Hex }
         if (to.toLowerCase() === MULTICALL3) this.multicalls.push(this.blockParam(ps[1]))
         this.callBlock = this.blockParam(ps[1])
+        this.callParams.push(ps[1])
         return this.call(to, data)
       }
       case 'eth_getLogs': {

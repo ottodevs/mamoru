@@ -3,7 +3,7 @@ import type { PoolView, TokenHolding } from '@mamoru/domain'
 import { baseRegistry, address, type Registry } from '@mamoru/registry'
 import { sqliteD1 } from '../scripts/sqlite-d1.ts'
 import { custom, HttpRequestError, numberToHex } from 'viem'
-import { makeClient, stickyFallback } from '../src/sync/client.ts'
+import { makeClient, rpcTransport } from '../src/sync/client.ts'
 import { syncOnce } from '../src/sync/run.ts'
 import { RpcMeter } from '../src/sync/meter.ts'
 import { FakeChain } from './fake-chain.ts'
@@ -284,7 +284,7 @@ describe('account state sync', () => {
     expect(db.sqlite.query('SELECT deployed, block, block_hash FROM proj_account_state').all()).toEqual([{ deployed: 0, block: chain.safe, block_hash: chain.hashOf(chain.safe) }])
   })
 
-  test('a projection whose block is still on the chain vouches for the code, and asking costs no request', async () => {
+  test('a projection whose block is still on the chain vouches for the code, and asking is one pinned call', async () => {
     seedAccount('acct-a', A)
     seedAccount('acct-b', B)
     chain.code.set(A.toLowerCase(), '0x60806040')
@@ -294,19 +294,19 @@ describe('account state sync', () => {
     chain.calls.length = 0
     await syncOnce({ client: chain.client(), db: sqliteD1(), chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
     const bare = { code: count('eth_getCode'), blocks: count('eth_getBlockByNumber'), call: count('eth_call') }
-    for (const step of [0, 5]) {
-      // The same safe block again, then a later one: the hash of the earlier block rides in the pools' request.
+    // The same safe block again (the anchor's own hash vouches, no extra call), then a later one (one history call pinned to the anchor).
+    for (const [step, calls] of [[0, 1], [5, 2]] as const) {
       chain.safe += step
       chain.latest += step
       chain.calls.length = 0
       await run()
       expect(count('eth_getCode') - bare.code).toBe(0)
       expect(count('eth_getBlockByNumber') - bare.blocks).toBe(0)
-      expect(count('eth_call') - bare.call).toBe(1)
+      expect(count('eth_call') - bare.call).toBe(calls)
     }
   })
 
-  test('a stored hash of zeroes is never proof, in reach of BLOCKHASH or out of it', async () => {
+  test('a stored hash of zeroes is never proof, in reach of the history window or out of it', async () => {
     seedAccount('acct-a', A)
     chain.code.set(A.toLowerCase(), '0x60806040')
     await run()
@@ -326,27 +326,109 @@ describe('account state sync', () => {
     }
   })
 
-  test('a projection more than 256 blocks back still on the chain vouches for the code: one numbered block read, no getCode (#599)', async () => {
+  test('a projection ~600 blocks back, as at 200 ms blocks and a 2-minute cron, vouches for the code through one history call pinned to the anchor', async () => {
     seedAccount('acct-a', A)
     seedAccount('acct-b', B)
     chain.code.set(A.toLowerCase(), '0x60806040')
     chain.code.set(B.toLowerCase(), '0x60806040')
     await run()
-    // A 2-minute cron on 200 ms blocks: about 600 blocks between runs, out of BLOCKHASH's reach.
     for (let i = 0; i < 2; i++) {
       chain.safe += 600
       chain.latest += 600
-      // The same run with no accounts and no earlier projection: what the run costs anyway.
       chain.calls.length = 0
       await syncOnce({ client: chain.client(), db: sqliteD1(), chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
-      const bare = { code: count('eth_getCode'), blocks: count('eth_getBlockByNumber') }
+      const bare = { code: count('eth_getCode'), blocks: count('eth_getBlockByNumber'), call: count('eth_call') }
       chain.calls.length = 0
+      chain.callParams.length = 0
       await run()
       expect(count('eth_getCode') - bare.code).toBe(0)
-      // The block of the last projection, asked by number once for both accounts.
-      expect(count('eth_getBlockByNumber') - bare.blocks).toBe(1)
+      // No numbered block read vouches: the hash comes from the anchor block's own state.
+      expect(count('eth_getBlockByNumber') - bare.blocks).toBe(0)
+      // The accounts' Multicall3 request and the one history call.
+      expect(count('eth_call') - bare.call).toBe(2)
+      // Every hash read is pinned to the anchor by its hash (EIP-1898), none by number.
+      expect(chain.callParams.filter((p) => p && typeof p === 'object')).toEqual([{ blockHash: chain.hashOf(chain.safe) }])
       expect(db.sqlite.query('SELECT COUNT(*) AS n FROM proj_account_state WHERE deployed = 1 AND block = ?').get(chain.safe)).toEqual({ n: 2 })
     }
+  })
+
+  test('a projection beyond the history window is not vouched: the code is read', async () => {
+    seedAccount('acct-a', A)
+    chain.code.set(A.toLowerCase(), '0x60806040')
+    await run()
+    chain.safe += 8192
+    chain.latest += 8192
+    chain.calls.length = 0
+    await syncOnce({ client: chain.client(), db: sqliteD1(), chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
+    const bare = { code: count('eth_getCode'), call: count('eth_call') }
+    chain.calls.length = 0
+    await run()
+    expect(count('eth_getCode') - bare.code).toBe(1)
+    // Outside the window no history call is made.
+    expect(count('eth_call') - bare.call).toBe(1)
+  })
+
+  test('a pinned call that fails vouches for nothing: the code is read', async () => {
+    seedAccount('acct-a', A)
+    chain.code.set(A.toLowerCase(), '0x60806040')
+    await run()
+    chain.safe += 600
+    chain.latest += 600
+    chain.calls.length = 0
+    await syncOnce({ client: chain.client(), db: sqliteD1(), chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
+    const bare = count('eth_getCode')
+    // A backend that does not have the anchor block fails the pinned call; the other reads are served.
+    const failing = custom({ request: async (a: { method: string; params?: unknown[] }) => {
+      if (a.method === 'eth_call' && a.params?.[1] && typeof a.params[1] === 'object') throw new Error('header not found')
+      return chain.request(a)
+    } }, { retryCount: 0 })
+    chain.calls.length = 0
+    const out = await syncOnce({ client: makeClient(failing), db, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
+    expect(out.rpc).toBe('ok')
+    expect(count('eth_getCode') - bare).toBe(1)
+  })
+
+  test('a history hash that differs from the projection vouches for nothing: the code is read', async () => {
+    seedAccount('acct-a', A)
+    chain.code.set(A.toLowerCase(), '0x60806040')
+    await run()
+    const seen = chain.safe
+    chain.safe += 600
+    chain.latest += 600
+    chain.calls.length = 0
+    await syncOnce({ client: chain.client(), db: sqliteD1(), chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
+    const bare = count('eth_getCode')
+    chain.forkAt = seen
+    chain.code.delete(A.toLowerCase())
+    chain.calls.length = 0
+    await run()
+    expect(count('eth_getCode') - bare).toBe(1)
+    expect(db.sqlite.query('SELECT deployed FROM proj_account_state').all()).toEqual([{ deployed: 0 }])
+  })
+
+  test('behind a load balancer the history read decides, not a numbered block read from an orphaned backend', async () => {
+    seedAccount('acct-a', A)
+    chain.code.set(A.toLowerCase(), '0x60806040')
+    await run()
+    const seen = chain.safe
+    chain.safe += 600
+    chain.latest += 600
+    // The chain reorged `seen` out and the Safe's deploy with it. One backend of the balancer is still on the old fork:
+    // a numbered read of `seen` answers the hash the projection holds. The pinned history call is served from the anchor's state.
+    chain.forkAt = seen
+    chain.code.delete(A.toLowerCase())
+    const balancer = custom({ request: async (a: { method: string; params?: unknown[] }) => {
+      if (a.method === 'eth_getBlockByNumber' && a.params?.[0] === numberToHex(seen)) return { ...(await chain.request({ method: 'eth_getBlockByNumber', params: [numberToHex(seen), false] }) as object), hash: chain.hashOf(seen) }
+      return chain.request(a)
+    } }, { retryCount: 0 })
+    const bareDb = sqliteD1()
+    chain.calls.length = 0
+    await syncOnce({ client: makeClient(balancer), db: bareDb, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
+    const bare = count('eth_getCode')
+    chain.calls.length = 0
+    await syncOnce({ client: makeClient(balancer), db, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
+    expect(count('eth_getCode') - bare).toBe(1)
+    expect(db.sqlite.query('SELECT deployed, block FROM proj_account_state').all()).toEqual([{ deployed: 0, block: chain.safe }])
   })
 
   test('a projection more than 256 blocks back whose block was replaced vouches for nothing: the code is read', async () => {
@@ -365,31 +447,6 @@ describe('account state sync', () => {
     await run()
     expect(count('eth_getCode') - bare).toBe(1)
     expect(db.sqlite.query('SELECT deployed FROM proj_account_state').all()).toEqual([{ deployed: 0 }])
-  })
-
-  test('a numbered block read that fails or answers another hash vouches for nothing: the code is read', async () => {
-    seedAccount('acct-a', A)
-    chain.code.set(A.toLowerCase(), '0x60806040')
-    await run()
-    const seen = chain.safe
-    chain.calls.length = 0
-    await syncOnce({ client: chain.client(), db: sqliteD1(), chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
-    const bare = count('eth_getCode')
-    // Rejecting: numbered reads fail (the head tags still answer).
-    chain.safe += 600
-    chain.latest += 600
-    chain.numberedBlocksDown = true
-    chain.calls.length = 0
-    await run()
-    chain.numberedBlocksDown = false
-    expect(count('eth_getCode') - bare).toBe(1)
-    // Another hash: the projection's block was replaced (the run above wrote nothing, so the projection is still at `seen`).
-    chain.forkAt = seen
-    chain.safe += 600
-    chain.latest += 600
-    chain.calls.length = 0
-    await run()
-    expect(count('eth_getCode') - bare).toBe(1)
   })
 
   test('more than three distinct old projection blocks: the accounts beyond the cap get getCode', async () => {
@@ -427,53 +484,6 @@ describe('account state sync', () => {
     expect(count('eth_getCode') - bare).toBe(0)
   })
 
-  describe('a vouch from a provider that is not the one that passes the final check (#599)', () => {
-    /** Provider 0 still sees the old fork (the Safe's block unchanged, code present) and fails the final anchor check; provider 1 is canonical. */
-    async function switched(canonicalCode: 'down' | 'absent') {
-      seedAccount('acct-a', A)
-      chain.code.set(A.toLowerCase(), '0x60806040')
-      await run()
-      const seen = chain.safe
-      const canonical = new FakeChain()
-      canonical.registry()
-      canonical.pools = chain.pools
-      canonical.balances = chain.balances
-      canonical.logs = chain.logs
-      chain.safe += 600
-      chain.latest += 600
-      canonical.safe = chain.safe
-      canonical.latest = chain.latest
-      canonical.forkAt = seen
-      let at = 0
-      const orphan = custom({ request: async (a: { method: string; params?: unknown[] }) => {
-        if (a.method === 'eth_getBlockByNumber' && a.params?.[0] === numberToHex(chain.safe)) throw new Error('connection refused')
-        return chain.request(a)
-      } }, { retryCount: 0 })
-      const good = custom({ request: async (a: { method: string }) => {
-        if (canonicalCode === 'down' && a.method === 'eth_getCode') throw new Error('connection refused')
-        return canonical.request(a as never)
-      } }, { retryCount: 0 })
-      chain.calls.length = 0
-      const out = await syncOnce({ client: makeClient(stickyFallback([orphan, good], (i) => (at = i))), served: () => at, db, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: (l) => logs.push(l) })
-      return { seen, out, at }
-    }
-
-    test('the vouch is dropped and the code is read on the provider that passed the check', async () => {
-      const { out, at } = await switched('absent')
-      expect(out.rpc).toBe('ok')
-      expect(at).toBe(1)
-      // Vouched by provider 0, which is on the orphaned fork; read again on provider 1, where the Safe is not deployed.
-      expect(db.sqlite.query('SELECT deployed, block FROM proj_account_state').all()).toEqual([{ deployed: 0, block: chain.safe }])
-      expect(logs.some((l) => l.msg === 'sync.vouch_dropped')).toBe(true)
-    })
-
-    test('when that read fails the account is not written this run', async () => {
-      const { seen, out } = await switched('down')
-      expect(out.rpc).toBe('ok')
-      expect(db.sqlite.query('SELECT deployed, block FROM proj_account_state').all()).toEqual([{ deployed: 1, block: seen }])
-    })
-  })
-
   test('an account never seen deployed is read on every run; one seen deployed is not read again', async () => {
     seedAccount('acct-a', A)
     seedAccount('acct-b', B)
@@ -507,7 +517,8 @@ describe('account state sync', () => {
       chain.latest += 5
       chain.calls.length = 0
       await run()
-      expect(count('eth_call') - bare.call).toBe(requests)
+      // The accounts' Multicall3 requests, and one history call for the earlier projection block.
+      expect(count('eth_call') - bare.call).toBe(requests + 1)
       expect(count('eth_getCode') - bare.code).toBe(0)
       expect(count('eth_getBlockByNumber') - bare.blocks).toBeLessThanOrEqual(0)
       expect(db.sqlite.query('SELECT COUNT(*) AS n FROM proj_account_state WHERE deployed = 1 AND block = ?').get(chain.safe)).toEqual({ n })
@@ -734,15 +745,34 @@ describe('anchor consistency', () => {
 })
 
 describe('RPC metering (#599)', () => {
-  test('every request is counted by provider label and method, and the total is in sync.done', async () => {
+  /** An http endpoint over the fake chain: every fetch answers the JSON-RPC calls of its body, and `failFirst` refuses the first fetch with a 503 so viem retries it. */
+  function fetchOver(opts: { failFirst?: boolean } = {}): typeof fetch {
+    let first = true
+    return (async (_url: unknown, init?: RequestInit) => {
+      if (opts.failFirst && first) {
+        first = false
+        return new Response('busy', { status: 503 })
+      }
+      const body = JSON.parse(String(init?.body)) as { id: number; method: string; params?: unknown[] } | { id: number; method: string; params?: unknown[] }[]
+      const answer = async (r: { id: number; method: string; params?: unknown[] }) => {
+        try {
+          return { jsonrpc: '2.0', id: r.id, result: await chain.request(r) }
+        } catch (err) {
+          return { jsonrpc: '2.0', id: r.id, error: { code: 3, message: String((err as Error).message) } }
+        }
+      }
+      const out = Array.isArray(body) ? await Promise.all(body.map(answer)) : await answer(body)
+      return new Response(JSON.stringify(out), { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+  }
+
+  test('every JSON-RPC call sent is counted by provider label and method, and the total is in sync.done', async () => {
     const meter = new RpcMeter()
-    const fake = custom({ request: (a: never) => chain.request(a) }, { retryCount: 0 })
-    // Counted where the state client counts (after viem's dedupe of identical in-flight reads), so it equals what the chain saw.
-    const counted = stickyFallback([fake], undefined, (i, m) => meter.count(`state:${i}`, m))
+    const { transport } = rpcTransport({ BASE_RPC_PUBLIC: 'https://rpc.example/key-in-url' }, fetchOver(), meter)
     seedAccount('acct-a', '0x4444444444444444444444444444444444444444')
     chain.code.set('0x4444444444444444444444444444444444444444', '0x6080')
     chain.calls.length = 0
-    await syncOnce({ client: makeClient(counted), db, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: (l) => logs.push(l), meter })
+    await syncOnce({ client: makeClient(transport), db, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: (l) => logs.push(l), meter })
     const done = logs.find((l) => l.msg === 'sync.done') as { rpc: Record<string, Record<string, number>>; rpcTotal: number }
     expect(Object.keys(done.rpc)).toEqual(['state:0'])
     const byMethod = new Map<string, number>()
@@ -750,6 +780,13 @@ describe('RPC metering (#599)', () => {
     expect(done.rpc['state:0']).toEqual(Object.fromEntries(byMethod))
     expect(done.rpcTotal).toBe(chain.calls.length)
     expect(done.rpc['state:0']!.eth_getLogs).toBeGreaterThan(0)
-    expect(JSON.stringify(done)).not.toContain('http')
+    expect(JSON.stringify(done)).not.toContain('example')
+  })
+
+  test('a request the transport retries is counted each time it is sent', async () => {
+    const meter = new RpcMeter()
+    const { transport } = rpcTransport({ BASE_RPC_PUBLIC: 'https://rpc.example' }, fetchOver({ failFirst: true }), meter)
+    await makeClient(transport).getChainId()
+    expect(meter.snapshot()).toEqual({ 'state:0': { eth_chainId: 2 } })
   })
 })

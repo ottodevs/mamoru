@@ -2,7 +2,7 @@ import { ReasonError, secondsToBlocks, type IndexHealth, type PoolRef, type Pool
 import { conservadorV1, type PolicyVersion } from '@mamoru/policy'
 import type { MultiBaasClient } from '@mamoru/multibaas'
 import { baseRegistry, entry, readCodeHash, type Registry, type RegistryEntry } from '@mamoru/registry'
-import { getAddress, type Address, type PublicClient } from 'viem'
+import { decodeFunctionResult, encodeFunctionData, getAddress, multicall3Abi, numberToHex, pad, type Address, type PublicClient } from 'viem'
 import { deployedProjections, insertPoolSnapshot, listAccounts, prunePoolSnapshots, markRpcUnavailable, previousIndexState, previousPoolView, upsertAccountState, upsertPoolState, upsertSourceState, type DeployedProjection, type SourceStateRow } from '../d1.ts'
 import type { D1Like, D1Statement } from '../env.ts'
 import { poolReadAbi } from './abis.ts'
@@ -13,7 +13,7 @@ import type { LogSource } from './client.ts'
 import { errorInfo, readPoolEventsFrom } from './logs.ts'
 import type { RpcMeter } from './meter.ts'
 import { rateFromSqrtPrice, UNIT_RATE, type Rate } from './math.ts'
-import { readPoolSnapshots, snapshotPools, type BlockHashes } from './pool-snapshot.ts'
+import { readPoolSnapshots, snapshotPools } from './pool-snapshot.ts'
 import { readPoolState, type PoolState } from './pool-state.ts'
 import { MultiBaasPoolIndex } from './multibaas-index.ts'
 import { buildPoolView, displayedBlocks, type PoolHistory } from './pool-view.ts'
@@ -57,8 +57,6 @@ export type SyncDeps = {
   debug?: boolean
   /** Counts the run's RPC requests by provider and method; its totals go in the sync.done line (otto/mamoru#599). */
   meter?: RpcMeter
-  /** Position of the provider answering the state client now (rpcTransport's `served`). Without it every read counts as one provider. */
-  served?: () => number
 }
 
 export type SyncSummary = {
@@ -107,8 +105,11 @@ async function blockTimes(client: PublicClient, blocks: number[]): Promise<Map<n
 /** One sync of the Base read model: head, plan pools, accounts, source health (plan §23, sprint cadence). */
 /** Earlier blocks whose hash is asked for in a run. Every account read in a run shares its block, so this is one in practice. */
 const VOUCHED_BLOCKS_PER_RUN = 3
-/** BLOCKHASH answers for this many blocks before the one it runs in. */
-const BLOCKHASH_WINDOW = 256
+/** EIP-2935 history storage (live on Base since Isthmus): `get(n)` returns the hash of block `n` from the state of the block it runs in. */
+export const HISTORY_STORAGE = '0x0000F90827F1C53a10cb7A02335B175320002935' as const
+/** The contract keeps the hashes of the last 8,191 blocks (about 27 minutes at 200 ms). */
+export const HISTORY_WINDOW = 8191
+const ZERO_HASH = `0x${'00'.repeat(32)}`
 
 /** The blocks of earlier projections worth asking about, the most shared first. */
 function blocksToVouch(projected: readonly DeployedProjection[], anchor: Anchor): number[] {
@@ -118,29 +119,40 @@ function blocksToVouch(projected: readonly DeployedProjection[], anchor: Anchor)
 }
 
 /**
- * Hashes of the blocks BLOCKHASH could not answer (more than 256 back: with 200 ms blocks a 2-minute cron is about 600
- * blocks past the last projection, so this is the usual case), by numbered block read: one request per block, at most
- * VOUCHED_BLOCKS_PER_RUN, in place of one getCode per account (otto/mamoru#599). A block that still has the hash it
- * was projected with is on this chain with everything behind it, so the code seen there is still there: a Safe's code
- * does not go away. A read that fails answers nothing and the code is read.
+ * Hashes of earlier blocks as the anchor block's own state has them (otto/mamoru#599): one `eth_call` through
+ * Multicall3 to the history storage contract, one inner call per block (at most VOUCHED_BLOCKS_PER_RUN), executed
+ * at the anchor and pinned to it with an EIP-1898 `{ blockHash }`. A backend that does not have that exact block
+ * fails the call instead of answering from another chain, and a hash read from the anchor's state is on the
+ * anchor's chain whichever backend a load balancer picks. A block beyond HISTORY_WINDOW, a chain without
+ * Multicall3, a reverted inner call (the contract reverts outside its window) or a failed request answers nothing:
+ * the code of those accounts is read.
  */
-async function askBlockHashes(client: PublicClient, blocks: readonly number[], answers: Map<number, string>): Promise<void> {
-  await Promise.all(
-    blocks.filter((n) => !answers.has(n)).map((n) =>
-      client.getBlock({ blockNumber: BigInt(n) }).then(
-        (b) => void (b.hash && b.number !== null && Number(b.number) === n && answers.set(n, b.hash)),
-        () => {},
-      ),
-    ),
-  )
+async function historyHashes(client: PublicClient, blocks: readonly number[], anchor: Anchor): Promise<Map<number, string>> {
+  const out = new Map<number, string>()
+  const multicall3 = client.chain?.contracts?.multicall3?.address
+  const asked = blocks.filter((n) => n < anchor.blockNumber && anchor.blockNumber - n <= HISTORY_WINDOW)
+  if (!multicall3 || asked.length === 0) return out
+  try {
+    const data = encodeFunctionData({
+      abi: multicall3Abi,
+      functionName: 'aggregate3',
+      args: [asked.map((n) => ({ target: HISTORY_STORAGE, allowFailure: true, callData: pad(numberToHex(n), { size: 32 }) }))],
+    })
+    const raw = await client.request({ method: 'eth_call', params: [{ to: multicall3, data }, { blockHash: anchor.blockHash }] })
+    const results = decodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', data: raw })
+    results.forEach((r, i) => {
+      if (r.success && r.returnData.length === 66 && r.returnData.toLowerCase() !== ZERO_HASH) out.set(asked[i]!, r.returnData)
+    })
+  } catch {}
+  return out
 }
 
 /**
  * The accounts whose code need not be read again: projected as deployed at a block that still has the hash it was
- * written with, as the provider answering this run sees it (BLOCKHASH from the anchor's block, or a numbered block read; the end-of-run recheck of the anchor's hash is what makes that provider's view sound). A deployed Safe stays deployed, but only on the chain where it was
- * seen: a safe block follows L1, and L1 can reorg. A projection at the anchor's own block is compared with the
- * anchor's hash; an earlier one with the answer that came in the pools' request (`hashes`). No answer (the block
- * is out of BLOCKHASH's reach, was not asked about, or that request failed) vouches for nothing: the code is read.
+ * written with. A deployed Safe stays deployed, but only on the chain where it was seen: a safe block follows L1,
+ * and L1 can reorg. A projection at the anchor's own block is compared with the anchor's hash; an earlier one with
+ * the hash the anchor block's own state holds for it (`hashes`, historyHashes). No answer (the block is out of the
+ * history window, was not asked about, or the call failed) vouches for nothing: the code is read.
  */
 function vouchedDeployed(projected: readonly DeployedProjection[], anchor: Anchor, hashes: ReadonlyMap<number, string>): Set<string> {
   const out = new Set<string>()
@@ -188,23 +200,16 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
 
   // Pool history for the Lab, read first: one request, before the log reads use up a throttled endpoint's allowance.
   const historyPools = snapshotPools(registry)
-  // The same request asks whether the blocks of the last account projections are still on this chain (vouchedDeployed), as that provider sees them.
   // Listed here, before the reads: rows of accounts that are gone must not use up the blocks asked about.
   const accounts = await listAccounts(db, chainId)
   const accountKeys = new Set(accounts.map((a) => a.account_key))
   const projected = (await deployedProjections(db, chainId, anchor.blockNumber)).filter((r) => accountKeys.has(r.accountKey))
   const toVouch = blocksToVouch(projected, anchor)
-  // BLOCKHASH answers for the 256 blocks behind the anchor; the rest are asked by number below, from the sticky provider's current view. Both are sound because the run writes nothing unless the anchor's hash still matches at its end.
-  const blockHashes: BlockHashes = { ask: toVouch.filter((n) => n >= anchor.blockNumber - BLOCKHASH_WINDOW), answers: new Map() }
-  const served = deps.served ?? (() => 0)
-  // The provider that answers the historical vouch reads below. A vouch is only as good as that provider's view of the chain.
-  const servedBeforeVouch = served()
-  const history = await readPoolSnapshots(client, historyPools, anchor, blockHashes).catch((err) => {
+  // Which earlier projection blocks are still on the anchor's chain is read below, from the anchor block's own state.
+  const history = await readPoolSnapshots(client, historyPools, anchor).catch((err) => {
     log({ msg: 'sync.snapshots_failed', stage: 'read', ...errorInfo(err), ...(deps.debug ? { debug: String(err) } : {}) })
     return []
   })
-  await askBlockHashes(client, toVouch, blockHashes.answers)
-  const servedAtVouch = served() === servedBeforeVouch ? servedBeforeVouch : null
 
   const planPools = [...new Set(policy.buckets.flatMap((b) => b.pools))].map((n) => planOf(n, registry))
   const valuationPools = VALUATION_POOLS.map((n) => planOf(n, registry))
@@ -291,7 +296,7 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
     }
   }
   // An account missing from the answer keeps its last projection; the API shows it stale by age.
-  const vouched = vouchedDeployed(projected, anchor, blockHashes.answers)
+  const vouched = vouchedDeployed(projected, anchor, await historyHashes(client, toVouch, anchor))
   const states = await readAccountStates(client, refs, tokens, anchor, rates, vouched)
 
   // The anchor is the same block for whoever answered last: a provider switch or a reorg in the middle writes nothing.
@@ -304,24 +309,6 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
     return { rpc: 'unavailable', code, pools: [], accounts: 0, logRequests, snapshots: 0 }
   }
 
-  // A vouch came from the provider that answered the historical reads: a fallback provider can still be on an orphaned
-  // fork, and the recheck above passing on another provider says nothing about it. It stands only if the provider
-  // serving the recheck is the one that served the vouch and never changed (the position only moves forward). Otherwise
-  // the code of those accounts is read at the anchor, on the provider that passed the recheck; a read that fails
-  // leaves the account unwritten this run (it keeps its last projection).
-  if (vouched.size > 0 && (servedAtVouch === null || served() !== servedAtVouch)) {
-    const at = served()
-    const keys = [...vouched].filter((k) => states.has(k))
-    const addrs = new Map(refs.map((r) => [r.key, r.address]))
-    const codes = await Promise.all(keys.map((k) => client.getCode({ address: addrs.get(k)!, blockNumber: H }).then((c) => c !== undefined && c !== '0x', () => null)))
-    const moved = served() !== at
-    keys.forEach((k, i) => {
-      const deployed = codes[i]
-      if (moved || deployed === null || deployed === undefined) states.delete(k)
-      else states.get(k)!.deployed = deployed
-    })
-    log({ msg: 'sync.vouch_dropped', accounts: keys.length, unwritten: keys.filter((k) => !states.has(k)).length })
-  }
   for (const [key, st] of states) statements.push(upsertAccountState(db, anchor, key, st))
   const accountsRead = states.size
 

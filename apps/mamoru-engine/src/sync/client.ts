@@ -1,11 +1,12 @@
 import { createPublicClient, createTransport, http, type PublicClient, type Transport } from 'viem'
 import { base } from 'viem/chains'
 import type { Env } from '../env.ts'
-import { metered, type RpcMeter } from './meter.ts'
+import { countFetches, type RpcMeter } from './meter.ts'
 
 type FetchFn = typeof fetch
 
-const stateHttp = (url: string, retryCount: number, fetchFn?: FetchFn) => http(url, { batch: { batchSize: 10, wait: 0 }, retryCount, timeout: 15_000, ...(fetchFn ? { fetchFn } : {}) })
+const stateHttp = (url: string, retryCount: number, fetchFn?: FetchFn, onRequest?: ReturnType<typeof countFetches>) =>
+  http(url, { batch: { batchSize: 10, wait: 0 }, retryCount, timeout: 15_000, ...(fetchFn ? { fetchFn } : {}), ...(onRequest ? { onFetchRequest: onRequest } : {}) })
 
 /** JSON-RPC codes that describe the request, not the provider: parse, invalid request, unknown method, invalid params, rejected transaction. */
 const CALL_ERROR_CODES: readonly unknown[] = [3, -32700, -32600, -32601, -32602, -32003, 4001, 5000]
@@ -23,9 +24,9 @@ function isCallError(err: unknown): boolean {
  * The transports in order: each one until it fails once, then the next for the rest of this transport's life. The
  * engine builds one transport per sync, so a provider that is out of quota or refuses the Worker costs one failed
  * request per sync, not one per read, and every read after a failure comes from the same provider. `onSwitch` hears
- * the position of the provider that takes over. `onRequest` hears each request with the position of the provider it goes to.
+ * the position of the provider that takes over.
  */
-export function stickyFallback(transports: readonly Transport[], onSwitch?: (index: number) => void, onRequest?: (index: number, method: string) => void): Transport {
+export function stickyFallback(transports: readonly Transport[], onSwitch?: (index: number) => void): Transport {
   if (transports.length === 0) throw new Error('stickyFallback needs at least one transport')
   return (opts) => {
     // Only the last one keeps its own retries: before it, the next provider is the retry.
@@ -34,7 +35,6 @@ export function stickyFallback(transports: readonly Transport[], onSwitch?: (ind
     const request = (async (args: Parameters<(typeof built)[0]['request']>[0]) => {
       for (;;) {
         const used = at
-        onRequest?.(used, args.method)
         try {
           return await built[used]!.request(args)
         } catch (err) {
@@ -67,7 +67,7 @@ export function rpcTransport(env: Pick<Env, 'BASE_RPC_URL' | 'BASE_RPC_PUBLIC'>,
   const keyed = Boolean(env.BASE_RPC_URL)
   const urls = [...(env.BASE_RPC_URL ? [env.BASE_RPC_URL] : []), ...publicUrls(env)]
   let at = 0
-  const transport = stickyFallback(urls.map((url, i) => stateHttp(url, i < urls.length - 1 ? 0 : 1, fetchFn)), (i) => (at = i), meter && ((i, method) => meter.count(`state:${i}`, method)))
+  const transport = stickyFallback(urls.map((url, i) => stateHttp(url, i < urls.length - 1 ? 0 : 1, fetchFn, countFetches(meter, `state:${i}`))), (i) => (at = i))
   return { transport, keyed, served: () => at, providers: urls.length }
 }
 
@@ -85,7 +85,7 @@ export function publicTransport(env: Pick<Env, 'BASE_RPC_PUBLIC'>): Transport {
 export type LogSource = { name: string; client: PublicClient; maxRange: number; maxWindow?: number }
 
 // No JSON-RPC batching for logs: one range per request keeps provider errors per chunk.
-const logsHttp = (url: string) => http(url, { retryCount: 1, timeout: 15_000 })
+const logsHttp = (url: string, meter?: RpcMeter, label = '') => http(url, { retryCount: 1, timeout: 15_000, ...(meter ? { onFetchRequest: countFetches(meter, label)! } : {}) })
 
 export const PUBLIC_LOG_PROVIDERS = [
   { name: 'publicnode', url: 'https://base-rpc.publicnode.com', maxRange: 1000 },
@@ -94,11 +94,11 @@ export const PUBLIC_LOG_PROVIDERS = [
 
 export function logSources(env: Pick<Env, 'BASE_LOGS_RPC_URL' | 'BASE_RPC_URL'>, meter?: RpcMeter): LogSource[] {
   const sources: LogSource[] = []
-  if (env.BASE_LOGS_RPC_URL) sources.push({ name: 'configured', client: makeClient(metered(logsHttp(env.BASE_LOGS_RPC_URL), meter, 'logs:configured')), maxRange: 1000 })
-  for (const p of PUBLIC_LOG_PROVIDERS) sources.push({ name: p.name, client: makeClient(metered(logsHttp(p.url), meter, `logs:${p.name}`)), maxRange: p.maxRange })
+  if (env.BASE_LOGS_RPC_URL) sources.push({ name: 'configured', client: makeClient(logsHttp(env.BASE_LOGS_RPC_URL, meter, 'logs:configured')), maxRange: 1000 })
+  for (const p of PUBLIC_LOG_PROVIDERS) sources.push({ name: p.name, client: makeClient(logsHttp(p.url, meter, `logs:${p.name}`)), maxRange: p.maxRange })
   // Last resort: the keyed free tier, 10 blocks per request, batched, over a shorter window.
   if (env.BASE_RPC_URL) {
-    sources.push({ name: 'keyed', client: makeClient(metered(http(env.BASE_RPC_URL, { batch: { batchSize: 10, wait: 0 }, retryCount: 1, timeout: 15_000 }), meter, 'logs:keyed')), maxRange: 10, maxWindow: 300 })
+    sources.push({ name: 'keyed', client: makeClient(http(env.BASE_RPC_URL, { batch: { batchSize: 10, wait: 0 }, retryCount: 1, timeout: 15_000, ...(meter ? { onFetchRequest: countFetches(meter, 'logs:keyed')! } : {}) })), maxRange: 10, maxWindow: 300 })
   }
   return sources
 }
