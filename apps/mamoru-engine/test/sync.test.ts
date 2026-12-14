@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from 'bun:test'
 import type { PoolView, TokenHolding } from '@mamoru/domain'
 import { baseRegistry, address, type Registry } from '@mamoru/registry'
 import { sqliteD1 } from '../scripts/sqlite-d1.ts'
-import { custom, HttpRequestError } from 'viem'
+import { custom, HttpRequestError, numberToHex } from 'viem'
 import { makeClient, stickyFallback } from '../src/sync/client.ts'
 import { syncOnce } from '../src/sync/run.ts'
 import { RpcMeter } from '../src/sync/meter.ts'
@@ -425,6 +425,53 @@ describe('account state sync', () => {
     chain.calls.length = 0
     await run()
     expect(count('eth_getCode') - bare).toBe(0)
+  })
+
+  describe('a vouch from a provider that is not the one that passes the final check (#599)', () => {
+    /** Provider 0 still sees the old fork (the Safe's block unchanged, code present) and fails the final anchor check; provider 1 is canonical. */
+    async function switched(canonicalCode: 'down' | 'absent') {
+      seedAccount('acct-a', A)
+      chain.code.set(A.toLowerCase(), '0x60806040')
+      await run()
+      const seen = chain.safe
+      const canonical = new FakeChain()
+      canonical.registry()
+      canonical.pools = chain.pools
+      canonical.balances = chain.balances
+      canonical.logs = chain.logs
+      chain.safe += 600
+      chain.latest += 600
+      canonical.safe = chain.safe
+      canonical.latest = chain.latest
+      canonical.forkAt = seen
+      let at = 0
+      const orphan = custom({ request: async (a: { method: string; params?: unknown[] }) => {
+        if (a.method === 'eth_getBlockByNumber' && a.params?.[0] === numberToHex(chain.safe)) throw new Error('connection refused')
+        return chain.request(a)
+      } }, { retryCount: 0 })
+      const good = custom({ request: async (a: { method: string }) => {
+        if (canonicalCode === 'down' && a.method === 'eth_getCode') throw new Error('connection refused')
+        return canonical.request(a as never)
+      } }, { retryCount: 0 })
+      chain.calls.length = 0
+      const out = await syncOnce({ client: makeClient(stickyFallback([orphan, good], (i) => (at = i))), served: () => at, db, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: (l) => logs.push(l) })
+      return { seen, out, at }
+    }
+
+    test('the vouch is dropped and the code is read on the provider that passed the check', async () => {
+      const { out, at } = await switched('absent')
+      expect(out.rpc).toBe('ok')
+      expect(at).toBe(1)
+      // Vouched by provider 0, which is on the orphaned fork; read again on provider 1, where the Safe is not deployed.
+      expect(db.sqlite.query('SELECT deployed, block FROM proj_account_state').all()).toEqual([{ deployed: 0, block: chain.safe }])
+      expect(logs.some((l) => l.msg === 'sync.vouch_dropped')).toBe(true)
+    })
+
+    test('when that read fails the account is not written this run', async () => {
+      const { seen, out } = await switched('down')
+      expect(out.rpc).toBe('ok')
+      expect(db.sqlite.query('SELECT deployed, block FROM proj_account_state').all()).toEqual([{ deployed: 1, block: seen }])
+    })
   })
 
   test('an account never seen deployed is read on every run; one seen deployed is not read again', async () => {

@@ -57,6 +57,8 @@ export type SyncDeps = {
   debug?: boolean
   /** Counts the run's RPC requests by provider and method; its totals go in the sync.done line (otto/mamoru#599). */
   meter?: RpcMeter
+  /** Position of the provider answering the state client now (rpcTransport's `served`). Without it every read counts as one provider. */
+  served?: () => number
 }
 
 export type SyncSummary = {
@@ -194,11 +196,15 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   const toVouch = blocksToVouch(projected, anchor)
   // BLOCKHASH answers for the 256 blocks behind the anchor; the rest are asked by number below, from the sticky provider's current view. Both are sound because the run writes nothing unless the anchor's hash still matches at its end.
   const blockHashes: BlockHashes = { ask: toVouch.filter((n) => n >= anchor.blockNumber - BLOCKHASH_WINDOW), answers: new Map() }
+  const served = deps.served ?? (() => 0)
+  // The provider that answers the historical vouch reads below. A vouch is only as good as that provider's view of the chain.
+  const servedBeforeVouch = served()
   const history = await readPoolSnapshots(client, historyPools, anchor, blockHashes).catch((err) => {
     log({ msg: 'sync.snapshots_failed', stage: 'read', ...errorInfo(err), ...(deps.debug ? { debug: String(err) } : {}) })
     return []
   })
   await askBlockHashes(client, toVouch, blockHashes.answers)
+  const servedAtVouch = served() === servedBeforeVouch ? servedBeforeVouch : null
 
   const planPools = [...new Set(policy.buckets.flatMap((b) => b.pools))].map((n) => planOf(n, registry))
   const valuationPools = VALUATION_POOLS.map((n) => planOf(n, registry))
@@ -285,9 +291,8 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
     }
   }
   // An account missing from the answer keeps its last projection; the API shows it stale by age.
-  const states = await readAccountStates(client, refs, tokens, anchor, rates, vouchedDeployed(projected, anchor, blockHashes.answers))
-  for (const [key, s] of states) statements.push(upsertAccountState(db, anchor, key, s))
-  const accountsRead = states.size
+  const vouched = vouchedDeployed(projected, anchor, blockHashes.answers)
+  const states = await readAccountStates(client, refs, tokens, anchor, rates, vouched)
 
   // The anchor is the same block for whoever answered last: a provider switch or a reorg in the middle writes nothing.
   const again = await client.getBlock({ blockNumber: H }).catch(() => null)
@@ -298,6 +303,27 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
     log({ msg: again ? 'sync.block_inconsistent' : 'sync.rpc_unavailable', block: anchor.blockNumber, code, ...meterFields(deps.meter) })
     return { rpc: 'unavailable', code, pools: [], accounts: 0, logRequests, snapshots: 0 }
   }
+
+  // A vouch came from the provider that answered the historical reads: a fallback provider can still be on an orphaned
+  // fork, and the recheck above passing on another provider says nothing about it. It stands only if the provider
+  // serving the recheck is the one that served the vouch and never changed (the position only moves forward). Otherwise
+  // the code of those accounts is read at the anchor, on the provider that passed the recheck; a read that fails
+  // leaves the account unwritten this run (it keeps its last projection).
+  if (vouched.size > 0 && (servedAtVouch === null || served() !== servedAtVouch)) {
+    const at = served()
+    const keys = [...vouched].filter((k) => states.has(k))
+    const addrs = new Map(refs.map((r) => [r.key, r.address]))
+    const codes = await Promise.all(keys.map((k) => client.getCode({ address: addrs.get(k)!, blockNumber: H }).then((c) => c !== undefined && c !== '0x', () => null)))
+    const moved = served() !== at
+    keys.forEach((k, i) => {
+      const deployed = codes[i]
+      if (moved || deployed === null || deployed === undefined) states.delete(k)
+      else states.get(k)!.deployed = deployed
+    })
+    log({ msg: 'sync.vouch_dropped', accounts: keys.length, unwritten: keys.filter((k) => !states.has(k)).length })
+  }
+  for (const [key, st] of states) statements.push(upsertAccountState(db, anchor, key, st))
+  const accountsRead = states.size
 
   const health = index ? index.health() : notConfigured
   statements.push(upsertSourceState(db, { ...sourceRow(health), rpcStatus: 'ok', block: head.latest.number, safeBlock: head.safe.number }))
