@@ -297,6 +297,14 @@ export class BudgetBook {
     // overflow (an endpoint past the limit spends into that counter).
     const lc = this.labelCap(lbl)
     if (lc) checks.push({ key: `ep:${ownId}`, name: lbl, cap: lc, use: this.endpointUse(ownId, now) })
+    // Spend that lands in the domain's overflow lowers every label cap of the domain: each capped endpoint of it is checked,
+    // on the use `left` charges it, with the same once-per-threshold marks.
+    if (id.startsWith(OVERFLOW)) {
+      for (const [other, otherLabel] of this.labels) {
+        const cap = other === ownId || other.startsWith(OVERFLOW) || domainOfLabel(otherLabel) !== domain ? undefined : this.labelCap(otherLabel)
+        if (cap) checks.push({ key: `ep:${other}`, name: otherLabel, cap, use: this.endpointUse(other, now) })
+      }
+    }
     const dc = this.domainCap(domain)
     if (dc) checks.push({ key: `domain:${domain}`, name: domain, cap: dc, use: this.domainUse(domain, now) })
     for (const c of checks) {

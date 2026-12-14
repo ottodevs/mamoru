@@ -345,6 +345,17 @@ describe('round 6 (otto/mamoru#601)', () => {
       console.error = real
     }
   }
+  const quietlyLines = (f: () => unknown): string[] => {
+    const lines: string[] = []
+    const real = console.error
+    console.error = (...a: unknown[]) => void lines.push(a.map(String).join(' '))
+    try {
+      f()
+    } finally {
+      console.error = real
+    }
+    return lines
+  }
   const full = (book: BudgetBook) => quietly(() => {
     for (let i = 0; i < 64; i++) book.record(`alchemy.com#${i + 1}`, `ep${i}`, 'eth_blockNumber', NOW)
   })
@@ -376,14 +387,17 @@ describe('round 6 (otto/mamoru#601)', () => {
     const reset = { 'drpc.org': 14 }
     const LATER = Date.UTC(2026, 11, 15)
     const book = new BudgetBook({ 'alchemy.com#99': 1000 }, reset)
-    quietly(() => {
+    const spent = quietlyLines(() => {
       for (let i = 0; i < 32; i++) book.record(`alchemy.com#${i + 1}`, `a${i}`, 'eth_blockNumber', NOW)
       for (let i = 0; i < 32; i++) book.record(`drpc.org#${i + 1}`, `b${i}`, 'eth_call', NOW)
       for (let i = 0; i < 90; i++) book.record('alchemy.com#99', 'x', 'eth_blockNumber', NOW) // 900 units into A's overflow
     })
+    expect(spent.filter((l) => l.startsWith('[alert]') && l.includes('alchemy.com#99'))).toHaveLength(2)
     expect(book.left('alchemy.com#99', 'x', NOW)!.left).toBe(100)
     // B rolled: its 32 records are pruned when X (of A) is next recorded, and X now has a record of its own.
-    quietly(() => book.record('alchemy.com#99', 'x', 'eth_blockNumber', LATER))
+    // The record where X gets its own counter (910/1000): the 70% and 90% lines were paged on the way to 900, none again.
+    const moved = quietlyLines(() => book.record('alchemy.com#99', 'x', 'eth_blockNumber', LATER))
+    expect(moved.filter((l) => l.startsWith('[alert]') && l.includes('alchemy.com#99'))).toHaveLength(0)
     expect(book.left('alchemy.com#99', 'x', LATER)!.left).toBe(1000 - 10 - 900) // 90, not 990
   })
 
@@ -403,6 +417,24 @@ describe('round 6 (otto/mamoru#601)', () => {
     expect(alerts[0]).toContain('at 70%')
     expect(alerts[1]).toContain('at 90%')
     expect(book.left('alchemy.com#70', 'late', NOW)!.left).toBe(100)
+  })
+
+  test('overflow spend alerts every capped label of the domain, once per threshold', () => {
+    const book = new BudgetBook({ 'alchemy.com#70': 1000, 'alchemy.com#71': 1000 }, {})
+    full(book)
+    // Both capped accounts have an endpoint (registered, not yet counted on their own).
+    book.register('epA', 'alchemy.com#70')
+    book.register('epB', 'alchemy.com#71')
+    const lines = quietlyLines(() => {
+      for (let i = 0; i < 90; i++) book.record('alchemy.com#70', 'epA', 'eth_blockNumber', NOW) // 900 into overflow through A
+    })
+    const of = (label: string) => lines.filter((l) => l.startsWith('[alert]') && l.includes(`provider ${label} `))
+    for (const label of ['alchemy.com#70', 'alchemy.com#71']) {
+      expect(of(label)).toHaveLength(2)
+      expect(of(label)[0]).toContain('at 70%')
+      expect(of(label)[1]).toContain('at 90%')
+    }
+    expect(book.left('alchemy.com#71', 'epB', NOW)!.left).toBe(100)
   })
 
   test('the proxy, the chain tail and the backfill count HyperSync under one id', () => {
