@@ -704,7 +704,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   const standingOf = (url: string, now: number): BudgetLeft | null => {
     if (!budgetOf) return null
     try {
-      return budgetOf(domainOfLabel(labelOf(url)), now)
+      return budgetOf(labelOf(url).toLowerCase(), now)
     } catch {
       return null
     }
@@ -769,7 +769,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   function spread(base: string[], at: bigint | null, method: string): string[] {
     const now = Date.now()
     const w = budgetWeights(
-      base.map((u) => ({ domain: domainOfLabel(labelOf(u)), weight: quota.cooling(u) || (at !== null && (tips.get(u) ?? -1n) < at) ? 0 : weightOf(u), standing: standingOf(u, now) })),
+      base.map((u) => ({ domain: labelOf(u).toLowerCase(), weight: quota.cooling(u) || (at !== null && (tips.get(u) ?? -1n) < at) ? 0 : weightOf(u), standing: standingOf(u, now) })),
       method,
       now,
     )

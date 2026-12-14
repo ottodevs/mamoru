@@ -457,14 +457,16 @@ export function settingsOverride(c: Pick<OperatorConfig, 'capUsdc' | 'depth'>, o
 
 /**
  * otto/mamoru#140 (part2 #5): MAMORU_RPC_TRUSTED, comma-separated RPC URLs of independent providers. Each must be
- * https (http only for a loopback host) and on its own host: two URLs of one provider are one opinion. They are
- * asked directly, not through the loopback proxy, and only to prove an owner signature the off-chain check refused;
- * the label in logs is the host, never the URL (it may carry a key). Unset: none. Set but fewer than two distinct
- * hosts: refused at boot.
+ * https (http only for a loopback host). They are asked directly, not through the loopback proxy, and only to prove an
+ * owner signature the off-chain check refused; the label in logs is the host, never the URL (it may carry a key).
+ * otto/mamoru#601: several keys of one host (two accounts of one provider) are extra capacity and are allowed when
+ * their URLs differ; each is then labelled `host#1`, `host#2`. An exact duplicate URL is refused. Independence still
+ * needs at least two distinct HOSTS, so that the outage of one host leaves another: a list on one host is refused at
+ * boot, and `quorum` counts proofs by distinct host. Unset: none.
  */
 export function parseTrustedRpc(v: string | undefined): { label: string; url: string }[] {
   if (v === undefined || v.trim() === '') return []
-  const out: { label: string; url: string }[] = []
+  const parsed: { host: string; url: string; href: string }[] = []
   for (const raw of v.split(',').map((x) => x.trim()).filter(Boolean)) {
     let u: URL
     try {
@@ -474,11 +476,31 @@ export function parseTrustedRpc(v: string | undefined): { label: string; url: st
     }
     const loopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost'
     if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loopback)) throw new Error(`MAMORU_RPC_TRUSTED: ${u.hostname} is not https`)
-    if (out.some((o) => o.label === u.hostname)) throw new Error(`MAMORU_RPC_TRUSTED: ${u.hostname} is listed twice`)
-    out.push({ label: u.hostname, url: raw })
+    if (parsed.some((o) => o.href === u.href)) throw new Error(`MAMORU_RPC_TRUSTED: the same URL for ${u.hostname} is listed twice`)
+    parsed.push({ host: u.hostname, url: raw, href: u.href })
   }
-  if (out.length < 2) throw new Error('MAMORU_RPC_TRUSTED needs at least two providers on distinct hosts')
-  return out
+  if (new Set(parsed.map((p) => p.host)).size < 2) throw new Error('MAMORU_RPC_TRUSTED needs at least two providers on distinct hosts')
+  const total = new Map<string, number>()
+  for (const p of parsed) total.set(p.host, (total.get(p.host) ?? 0) + 1)
+  const seen = new Map<string, number>()
+  return parsed.map((p) => {
+    const n = (seen.get(p.host) ?? 0) + 1
+    seen.set(p.host, n)
+    return { label: (total.get(p.host) ?? 0) > 1 ? `${p.host}#${n}` : p.host, url: p.url }
+  })
+}
+
+/**
+ * otto/mamoru#601: MAMORU_RECOVERY_WATCH_MS, how often the read-only recovery watch (otto/mamoru#512) reads every served
+ * Safe: a whole number of milliseconds from 60 s to 1 h. Unset or empty: 5 min. Anything else is refused at boot.
+ */
+export const DEFAULT_RECOVERY_WATCH_MS = 5 * 60_000
+export function parseRecoveryWatchMs(v: string | undefined): number {
+  if (v === undefined || v.trim() === '') return DEFAULT_RECOVERY_WATCH_MS
+  const t = v.trim()
+  const n = Number(t)
+  if (!/^[0-9]+$/.test(t) || !Number.isSafeInteger(n) || n < 60_000 || n > 3_600_000) throw new Error(`MAMORU_RECOVERY_WATCH_MS must be a whole number of milliseconds from 60000 to 3600000: ${v}`)
+  return n
 }
 
 /** Whole USDC from the env, as base units; refuses anything that is not a positive whole number up to 1e9. */
@@ -868,6 +890,8 @@ export async function bootOperator(o: BootOptions) {
   }
   const bundler = refusal === null ? startLiveBundler(client, relayer, chainId, writes.on ? { registry, gasModel: chainOf(registry.chainId).gasModel } : {}) : null
   const knobs = capAndDepth(o, policy)
+  // otto/mamoru#601: refused here, before anything runs, not when the watch is scheduled.
+  const recoveryWatchMs = parseRecoveryWatchMs(process.env.MAMORU_RECOVERY_WATCH_MS)
   // otto/mamoru#212: the operators of the other chains, read for the account's total across chains.
   const peerList = parsePeerOperators(o.peerOperators, chainId)
   const peers = peerList.length ? new PeerExposure(peerList, o.secret) : null
@@ -994,7 +1018,7 @@ export async function bootOperator(o: BootOptions) {
     void scoped('recovery', () => operator.tickGuardianRecoveries()).finally(() => (recoveryTick = false))
   }, 60_000).unref?.()
   // otto/mamoru#512: recovery requests on every Safe this operator holds (relayed by Mamoru or not), for the ops alert and
-  // the owner's banner (GET /recoveries). Read only, every account; five minutes against a seven-day wait.
+  // the owner's banner (GET /recoveries). Read only, every account; MAMORU_RECOVERY_WATCH_MS (default five minutes) against a seven-day wait.
   let watchTick = false
   const runWatch = () => {
     if (watchTick) return
@@ -1002,7 +1026,7 @@ export async function bootOperator(o: BootOptions) {
     void scoped('recovery', () => operator.tickRecoveryWatch()).finally(() => (watchTick = false))
   }
   setTimeout(runWatch, 30_000).unref?.()
-  setInterval(runWatch, 5 * 60_000).unref?.()
+  setInterval(runWatch, recoveryWatchMs).unref?.()
   // otto/mamoru#367: held-position history read between reviews (only engines with a history step: Monad).
   let heldTick = false
   setInterval(() => {

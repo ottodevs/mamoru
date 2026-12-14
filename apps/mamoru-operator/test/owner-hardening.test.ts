@@ -186,6 +186,21 @@ describe('#5 a signature the off-chain check refuses is paid for only on indepen
     expect(logged.some((l) => l.includes('OWNER_SIG_MIRROR_MISMATCH'))).toBe(true)
   })
 
+  test('two keys of one host agreeing are one opinion: not proven, nothing sent (otto/mamoru#601)', async () => {
+    const t = pool('ok', 'ok')
+    const same = [{ label: 'a.example#1', client: t.trustedClients[0]!.client }, { label: 'a.example#2', client: t.trustedClients[1]!.client }]
+    const w = world(5_000_000n, { trustedClients: same })
+    w.chain.deployed = true
+    const plan = await w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '1000000' })
+    expect((await quiet(() => w.op.submit(ctx, 'transfer', sign(plan.ownerTx, odd)).catch((e: unknown) => e))).out).toMatchObject({ code: 'OWNER_CHECK_UNAVAILABLE' })
+    expect(w.sent).toHaveLength(0)
+    // Another host beside one of them proves it.
+    const w2 = world(5_000_000n, { trustedClients: [...same.slice(0, 1), { label: 'b.example', client: t.trustedClients[1]!.client }] })
+    w2.chain.deployed = true
+    const plan2 = await w2.op.prepareTransfer(ctx, { to: TO, amountUsdc: '1000000' })
+    expect((await quiet(() => w2.op.submit(ctx, 'transfer', sign(plan2.ownerTx, odd)))).out).toMatchObject({ state: 'confirmed' })
+  })
+
   test('one trusted provider sees a revert: refused, whatever the others say', async () => {
     const w = world(5_000_000n, { trustedClients: pool('ok', 'revert').trustedClients })
     w.chain.deployed = true
@@ -208,7 +223,8 @@ describe('#5 a signature the off-chain check refuses is paid for only on indepen
   test('MAMORU_RPC_TRUSTED: two https providers on distinct hosts, labelled by host only', () => {
     expect(parseTrustedRpc(undefined)).toEqual([])
     expect(parseTrustedRpc('https://a.example/v2/KEY,https://b.example/rpc').map((t) => t.label)).toEqual(['a.example', 'b.example'])
-    expect(() => parseTrustedRpc('https://a.example/1,https://a.example/2')).toThrow('listed twice')
+    expect(() => parseTrustedRpc('https://a.example/1,https://a.example/2')).toThrow('distinct hosts')
+    expect(() => parseTrustedRpc('https://a.example/1,https://b.example/2,https://a.example/1')).toThrow('listed twice')
     expect(() => parseTrustedRpc('https://a.example/1')).toThrow('at least two')
     expect(() => parseTrustedRpc('http://a.example,https://b.example')).toThrow('not https')
   })

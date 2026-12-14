@@ -6981,7 +6981,9 @@ export class Operator {
     const revert = answers.find((x) => x.a.outcome === 'revert')
     if (revert) return { outcome: 'revert', why: `${revert.label}: ${(revert.a as { why: string }).why}` }
     const ok = answers.filter((x) => x.a.outcome === 'ok').length
-    if (ok >= 2) return { outcome: 'ok' }
+    // otto/mamoru#601: two keys of one host are one opinion (one outage domain): proof needs two distinct hosts.
+    const okHosts = new Set(answers.filter((x) => x.a.outcome === 'ok').map((x) => x.label.replace(/#\d+$/, '')))
+    if (ok >= 2 && okHosts.size >= 2) return { outcome: 'ok' }
     return { outcome: 'unavailable', why: `${ok} of ${trusted.length} trusted providers proved it: ${answers.filter((x) => x.a.outcome !== 'ok').map((x) => `${x.label} ${(x.a as { why: string }).why}`).join('; ')}` }
   }
 

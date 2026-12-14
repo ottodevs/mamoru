@@ -11,12 +11,13 @@ token is ever written in this repository, in a ticket or in a log.
 ## Operator: quotas, budgets and the read spread
 
 Set in the operator env file, read at boot. Labels are host-free: the provider's registrable domain
-(`alchemy.com`, `quiknode.pro`), with `#1`, `#2` when one proxy has several keys of it.
+(`alchemy.com`, `quiknode.pro`), with `#1`, `#2` when one proxy has several keys of it (two accounts of one host are extra capacity, otto/mamoru#601). Quota state, budgets, weights and metrics are per label, so one spent account leaves its sibling serving. `MAMORU_RPC_TRUSTED` accepts several different URLs on one host (an exact duplicate URL is refused) but needs at least two distinct hosts, and an owner-signature proof needs two distinct hosts to agree.
 
 | Variable | Default | What it does |
 |---|---|---|
 | `MAMORU_RPC_WEIGHTS` | 1 each | `quiknode.pro=3,alchemy.com=1`: the share of pinned reads (and heads) each trusted provider starts, by label or domain. 0 keeps a provider out of the spread; it stays a fallback. |
-| `MAMORU_RPC_MONTHLY_BUDGET` | `alchemy.com=30000000,quiknode.pro=80000000` | Units per quota cycle by domain: Alchemy CU, QuickNode credits, requests for any other. Merged over the defaults; 0 turns one off. |
+| `MAMORU_RPC_MONTHLY_BUDGET` | `alchemy.com=30000000,quiknode.pro=80000000` | Units per quota cycle: Alchemy CU, QuickNode credits, requests for any other. A key by domain (`alchemy.com=30000000`) is the cap of EACH account of that domain; a key by label (`alchemy.com#2=10000000`) overrides one account (labels follow the order of the URLs in the env). Merged over the defaults; 0 turns one off. |
+| `MAMORU_RECOVERY_WATCH_MS` | 300000 (5 min) | How often the read-only recovery watch reads every served Safe (otto/mamoru#512): whole milliseconds, 60000 to 3600000. Anything else refuses the boot. About 720 `eth_call` an hour at the default. |
 | `MAMORU_RPC_QUOTA_RESET_DAY` | 1 | `quiknode.pro=14`: the day of the month (UTC, 1 to 28) a provider's quota resets on, its billing cycle. |
 | `MAMORU_RPC_ROUTERS` | none | Multi-provider routers (a Lasso RPC URL), comma separated, for the operator's own chain only. They carry sends only, after every other provider. Never trusted, never a decision read, never a log range or its witness: one URL picks a node per request, so two answers may come from different nodes. A router named as the upstream refuses the boot. Each must answer the chain id first. Set on the Monad unit (otto/mamoru#590); unset on Base. |
 
