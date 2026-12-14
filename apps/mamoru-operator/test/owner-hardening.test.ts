@@ -207,9 +207,12 @@ describe('#5 a signature the off-chain check refuses is paid for only on indepen
     const t = pool('ok', 'ok')
     const KEYED = 'https://user-syn:pw-syn@synsub.quiknode.pro/v2/synthetic-secret-key/more?apikey=synthetic-query-key'
     // A malformed percent-escape in one segment must not stop the later segments and the query from being redacted.
+    // The raw percent-encoded query value, as an error echoes it.
+    const ENCODED = 'https://synsub.quiknode.pro/v2/path?key=synthetic%2Bq%2Fkey'
     const MALFORMED = 'https://synsub.quiknode.pro/bad%zz-seg/synthetic-secret-key?apikey=synthetic-query-key'
     for (const [msg, url] of [
       ['getaddrinfo ENOTFOUND synsub.quiknode.pro', KEYED],
+      ['bad key synthetic%2Bq%2Fkey and synthetic+q/key', ENCODED],
       ['bad key synthetic-secret-key and synthetic-query-key at synsub.quiknode.pro', MALFORMED],
       ['request to synsub.quiknode.pro/v2/synthetic-secret-key failed', KEYED],
       ['HTTP request failed. URL: https://synsub.quiknode.pro/v2/synthetic-secret-key?apikey=synthetic-query-key', KEYED],

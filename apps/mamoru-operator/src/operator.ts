@@ -6999,7 +6999,12 @@ export class Operator {
         } catch {}
       }
       for (const x of [u.hostname, u.username, u.password, ...u.pathname.split('/')]) add(x, true)
+      // Query values: as decoded (the '+' form included), and as written (an error echoes the raw, percent-encoded text).
       for (const x of u.searchParams.values()) add(x, false)
+      for (const pair of u.search.slice(1).split('&')) {
+        const i = pair.indexOf('=')
+        if (i >= 0) add(pair.slice(i + 1), true)
+      }
     }
     const tokenRe = tokens.size ? new RegExp([...tokens].sort((x, y) => y.length - x.length).map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gi') : null
     const scrub = (m: string) => {
