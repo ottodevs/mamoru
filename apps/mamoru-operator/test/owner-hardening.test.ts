@@ -203,6 +203,22 @@ describe('#5 a signature the off-chain check refuses is paid for only on indepen
     expect((await quiet(() => w2.op.submit(ctx, 'transfer', sign(plan2.ownerTx, odd)))).out).toMatchObject({ state: 'confirmed' })
   })
 
+  test('the quorum keeps every failure reason and never a keyed URL (otto/mamoru#601)', async () => {
+    const t = pool('ok', 'ok')
+    const keyed = { request: async () => { throw new Error('HTTP request failed. URL: https://down.example-rpc.test/v2/synthetic-secret-key?apikey=synthetic-query-key') }, call: async () => { throw new Error('HTTP request failed. https://down.example-rpc.test/v2/synthetic-secret-key') }, getBlockNumber: async () => 100n } as never
+    const clients = [{ label: 'quiknode.pro#1', client: t.trustedClients[0]!.client }, { label: 'quiknode.pro#2', client: t.trustedClients[1]!.client }, { label: 'down-rpc.test', client: keyed }]
+    const w = world(5_000_000n, { trustedClients: clients })
+    w.chain.deployed = true
+    const plan = await w.op.prepareTransfer(ctx, { to: TO, amountUsdc: '1000000' })
+    const r = await quiet(() => w.op.submit(ctx, 'transfer', sign(plan.ownerTx, odd)).catch((e: unknown) => e))
+    expect(r.out).toMatchObject({ code: 'OWNER_CHECK_UNAVAILABLE' })
+    const line = r.logged.find((l) => l.includes('only one provider domain'))!
+    expect(line).toBeDefined()
+    expect(line).toContain('down-rpc.test')
+    expect(line).not.toContain('synthetic')
+    expect(r.logged.join('\n')).not.toContain('synthetic')
+  })
+
   test('one trusted provider sees a revert: refused, whatever the others say', async () => {
     const w = world(5_000_000n, { trustedClients: pool('ok', 'revert').trustedClients })
     w.chain.deployed = true

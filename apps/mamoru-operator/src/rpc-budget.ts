@@ -45,7 +45,8 @@ export function counterKeyOf(budgets: Readonly<Record<string, number>>, label: s
   return l in budgets ? l : domainOfLabel(l)
 }
 
-export function unitOf(domain: string): BudgetUnit {
+export function unitOf(domainOrLabel: string): BudgetUnit {
+  const domain = domainOfLabel(domainOrLabel)
   return /alchemy/i.test(domain) ? 'cu' : /quiknode\.pro/i.test(domain) ? 'credits' : 'requests'
 }
 
@@ -107,6 +108,8 @@ const MIN_RATE_WINDOW_MS = 60 * 60_000
 
 export class BudgetBook {
   private periods = new Map<string, Period>()
+  /** The bare-domain counts read at start (see `load`): the starting point of a label's count in that cycle. */
+  private legacy = new Map<string, Period>()
 
   constructor(
     private readonly budgets: Record<string, number> = budgetsFromEnv(),
@@ -120,20 +123,11 @@ export class BudgetBook {
       if (!p || ![p.start, p.since, p.units, p.alerted].every((x) => typeof x === 'number' && Number.isFinite(x))) continue
       this.periods.set(d, { start: p.start!, since: p.since!, units: p.units!, alerted: p.alerted! })
     }
-    // Counts kept under a bare domain, once its first account has a budget of its own (`alchemy.com#1=N`): the count
-    // belongs to that first account (the key the domain's count was always made of), summed with any it already has;
-    // the alert mark is the higher one, so a line already paged is not paged again. No domain row is left.
-    for (const [d, old] of [...this.periods]) {
-      const first = `${d}#1`
-      if (d.includes('#') || !(first in this.budgets)) continue
-      const into = this.periods.get(first)
-      this.periods.delete(d)
-      if (!into || into.start !== old.start) {
-        if (!into || old.start > into.start) this.periods.set(first, old)
-        continue
-      }
-      this.periods.set(first, { start: into.start, since: Math.min(into.since, old.since), units: into.units + old.units, alerted: Math.max(into.alerted, old.alerted) })
-    }
+    // Counts kept under a bare domain were made by every key of that domain together. They are not moved to one
+    // account: they are kept as `legacy`, and each label of the domain that starts counting in the same cycle starts
+    // from them (an overestimate, so no account looks fresher than it is), with the highest alert mark. A legacy count
+    // of an earlier cycle is dropped. The bare row itself stays the counter of labels with no budget of their own.
+    for (const [d, p] of this.periods) if (!d.includes('#')) this.legacy.set(d, { ...p })
   }
 
   toJSON(): Record<string, Period> {
@@ -171,14 +165,13 @@ export class BudgetBook {
   snapshot(now: number = Date.now()): BudgetSnapshot {
     const out: BudgetSnapshot = []
     const names = new Set([...this.periods.keys(), ...Object.keys(this.budgets)])
-    // A domain budget with no count of its own, beside accounts that are counted or budgeted by label, is not a row.
-    const hasLabels = (n: string) => !n.includes('#') && ([...this.periods.keys(), ...Object.keys(this.budgets)].some((k) => k.startsWith(`${n}#`)))
-    const listed = [...names].filter((n) => this.periods.has(n) || !hasLabels(n)).filter((n) => this.budgets[n] !== 0 || this.periods.has(n))
+    // The bare domain row is not listed beside accounts budgeted by label: it is then their legacy count, not a provider.
+    const split = (n: string) => !n.includes('#') && Object.keys(this.budgets).some((k) => k.startsWith(`${n}#`))
+    const listed = [...names].filter((n) => !split(n)).filter((n) => this.budgets[n] !== 0 || this.periods.has(n))
     for (const key of listed.sort()) {
       const domain = domainOfLabel(key)
       const start = cycleStart(domain, now, this.resetDays)
-      const kept = this.periods.get(key)
-      const p = kept && kept.start === start ? kept : { start, since: now, units: 0, alerted: 0 }
+      const p = this.peek(key, now) ?? { start, since: now, units: 0, alerted: 0 }
       const budget = this.budgets[key] || null
       const forecast = budget ? this.forecast(domain, p, budget, now) : null
       out.push({
@@ -205,17 +198,30 @@ export class BudgetBook {
     const domain = domainOfLabel(key)
     const budget = this.budgets[key]
     if (!budget) return null
-    const kept = this.periods.get(key)
-    const used = kept && kept.start === cycleStart(domain, now, this.resetDays) ? kept.units : 0
+    const used = this.peek(key, now)?.units ?? 0
     return { left: Math.max(0, budget - used), budget, resetAt: nextReset(domain, now, this.resetDays), key }
+  }
+
+  /** The period of counter `key` in the cycle `now` is in, without creating it; a label with none yet starts from its domain's legacy count. */
+  private peek(key: string, now: number): Period | null {
+    const domain = domainOfLabel(key)
+    const start = cycleStart(domain, now, this.resetDays)
+    const kept = this.periods.get(key)
+    if (kept && kept.start === start) return kept
+    const old = key.includes('#') ? this.legacy.get(domain) : undefined
+    if (old && old.start === start) return { start, since: old.since, units: old.units, alerted: old.alerted }
+    if (old && old.start !== start) this.legacy.delete(domain)
+    return null
   }
 
   /** This cycle's period of counter `key` (a domain or a label; its reset day is its domain's), started afresh at a reset. Null past MAX_DOMAINS new counters (the rest are not counted). */
   private period(key: string, now: number): Period | null {
     const start = cycleStart(domainOfLabel(key), now, this.resetDays)
-    let p = this.periods.get(key)
-    if (!p && this.periods.size >= MAX_DOMAINS) return null
-    if (!p || p.start !== start) this.periods.set(key, (p = { start, since: now, units: 0, alerted: 0 }))
+    const have = this.peek(key, now)
+    if (have && this.periods.get(key) === have) return have
+    if (!this.periods.has(key) && this.periods.size >= MAX_DOMAINS) return null
+    const p = have ?? { start, since: now, units: 0, alerted: 0 }
+    this.periods.set(key, p)
     return p
   }
 

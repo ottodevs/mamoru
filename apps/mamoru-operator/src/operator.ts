@@ -6977,16 +6977,20 @@ export class Operator {
     if (own.outcome === 'revert') return own
     const trusted = this.cfg.trustedClients ?? []
     if (trusted.length < 2) return own.outcome === 'ok' ? { outcome: 'unproven', why: 'MAMORU_RPC_TRUSTED has fewer than two providers' } : own
+    // A provider's error can carry its URL (the key is in the path or the query): only the label is ever reported.
+    const scrub = (m: string) => m.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S*/gi, '<url>').slice(0, 160)
     const answers = await Promise.all(trusted.map(async (t) => ({ label: t.label, a: await this.groundTruth(t.client, live, deployed, data).catch((e): Outcome => ({ outcome: 'unavailable', why: (e as Error).message.split('\n')[0] ?? 'error' })) })))
+    const whyOf = (x: { a: Outcome }) => scrub((x.a as { why?: string }).why ?? '')
     const revert = answers.find((x) => x.a.outcome === 'revert')
-    if (revert) return { outcome: 'revert', why: `${revert.label}: ${(revert.a as { why: string }).why}` }
+    if (revert) return { outcome: 'revert', why: `${revert.label}: ${whyOf(revert)}` }
     const ok = answers.filter((x) => x.a.outcome === 'ok').length
+    const failed = answers.filter((x) => x.a.outcome !== 'ok').map((x) => `${x.label} ${whyOf(x)}`).join('; ')
     // otto/mamoru#601: keys of one provider domain are one opinion (one outage domain): a proof needs two distinct
     // provider domains (a label is `domain#n`, the same domain the proxy's witnesses are counted by).
     const okHosts = new Set(answers.filter((x) => x.a.outcome === 'ok').map((x) => x.label.replace(/#\d+$/, '').toLowerCase()))
     if (ok >= 2 && okHosts.size >= 2) return { outcome: 'ok' }
-    if (ok >= 2) return { outcome: 'unavailable', why: `${ok} trusted keys proved it but only one provider domain (${[...okHosts][0]}): not independent` }
-    return { outcome: 'unavailable', why: `${ok} of ${trusted.length} trusted providers proved it: ${answers.filter((x) => x.a.outcome !== 'ok').map((x) => `${x.label} ${(x.a as { why: string }).why}`).join('; ')}` }
+    if (ok >= 2) return { outcome: 'unavailable', why: `${ok} trusted keys proved it but only one provider domain (${[...okHosts][0]}): not independent${failed ? `; the others: ${failed}` : ''}` }
+    return { outcome: 'unavailable', why: `${ok} of ${trusted.length} trusted providers proved it: ${failed}` }
   }
 
   /**

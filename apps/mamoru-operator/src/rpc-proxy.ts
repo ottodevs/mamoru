@@ -164,7 +164,7 @@ export function routersFromEnv(env: Env = process.env): string[] {
  * otto/mamoru#590: one key per HTTP endpoint, whatever its spelling (host case, default port, trailing dot, a fragment,
  * which never reaches the server, a trailing slash on the path only: a query is kept exactly as written).
  */
-function sameUrlKey(raw: string): string {
+export function sameUrlKey(raw: string): string {
   const u = new URL(raw)
   u.hostname = u.hostname.toLowerCase().replace(/\.+$/, '')
   u.hash = ''
@@ -320,6 +320,23 @@ export function registrableDomain(raw: string): string {
  */
 export function sameOperator(a: string, b: string): boolean {
   return registrableDomain(new URL(a).hostname).toLowerCase() === registrableDomain(new URL(b).hostname).toLowerCase()
+}
+
+/**
+ * The providers of a proxy in its order: the upstream, the trusted keyed ones, the fallbacks, then the routers; a URL
+ * that is the same endpoint (`sameUrlKey`) as an earlier one is dropped, and a router named elsewhere is only a router.
+ * `labelProviders` numbers them in this order, so `domain#n` names one endpoint in the proxy's counters, quota and
+ * budgets and in the boot's trusted list (otto/mamoru#601). A loopback upstream is alone.
+ */
+export function providerList(upstream: string, o: { trusted?: readonly string[]; fallbacks?: readonly string[]; routers?: readonly string[]; local?: boolean }): { trusted: string[]; logSources: string[]; providers: string[] } {
+  const routerKeys = new Set((o.routers ?? []).map(sameUrlKey))
+  const isRouter = (url: string) => routerKeys.has(sameUrlKey(url))
+  const seen = new Set<string>([sameUrlKey(upstream)])
+  const take = (urls: readonly string[]) => urls.filter((u) => !isRouter(u) && !seen.has(sameUrlKey(u)) && (seen.add(sameUrlKey(u)), true))
+  const trusted = o.local ? [upstream] : [upstream, ...take(o.trusted ?? [])]
+  const logSources = o.local ? [upstream] : [...trusted, ...take(o.fallbacks ?? [])]
+  const routers = o.local ? [] : (o.routers ?? []).filter((r, i, all) => all.findIndex((x) => sameUrlKey(x) === sameUrlKey(r)) === i)
+  return { trusted, logSources, providers: [...logSources, ...routers] }
 }
 
 /** Provider URL -> display label: registrable domain only, `#1`/`#2` suffix when several providers
@@ -678,16 +695,9 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   const isRouter = (url: string) => routerSet.has(sameUrlKey(url))
   if (isRouter(upstream)) throw new Error('MAMORU_RPC_ROUTERS names the upstream RPC: a router is never trusted')
   const routers = local ? [] : configuredRouters
-  const trustedFallbacks = (opts.trusted ?? trustedFromEnv()).filter((t) => t !== upstream && !isRouter(t))
-  /** The upstream and the trusted keyed providers: the only ones a decision read may come from. */
-  const trusted = local ? [upstream] : [upstream, ...trustedFallbacks]
-  /**
-   * Every provider, trusted first: eth_getLogs over a range (witnessed) and sends may use any of them. Trusted first
-   * also means a trusted provider wins a tie between log providers and is asked first as a witness.
-   */
-  const logSources = local ? [upstream] : [...trusted, ...fallbacks.filter((f) => !trusted.includes(f) && !isRouter(f))]
-  /** otto/mamoru#590: the routers come last and carry sends only: they are in no list but this one. */
-  const providers = [...logSources, ...routers.filter((r, i) => routers.findIndex((x) => sameUrlKey(x) === sameUrlKey(r)) === i)]
+  /** The upstream and the trusted keyed providers (the only ones a decision read may come from); every provider, trusted first, with the routers (sends only) last. See providerList. */
+  const { trusted, logSources, providers } = providerList(upstream, { trusted: opts.trusted ?? trustedFromEnv(), fallbacks, routers, local })
+  const trustedFallbacks = trusted.slice(1)
   const labels = labelProviders(providers)
   const labelOf = (url: string) => labels.get(url) ?? registrableDomain(new URL(url).hostname)
   for (const url of providers) quota.register(url, labelOf(url), proxyName)

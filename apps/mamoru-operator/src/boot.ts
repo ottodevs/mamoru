@@ -25,7 +25,7 @@ import { CCTP_DOMAIN_MONAD, MESSAGE_TRANSMITTER_V2 } from './cctp.ts'
 import { BridgeOut, ETHEREUM_CHAIN_ID, L1_BUNDLER_TIMEOUT_MS, L1_HANDLE_OPS_GAS, L1_USDC } from './bridge-out.ts'
 import { L1Bundler, paymasterFromEnv } from './paymaster.ts'
 import { QuotaBook } from './quota.ts'
-import { HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, labelProviders, registrableDomain, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
+import { HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, labelProviders, providerList, registrableDomain, sameUrlKey, MONAD_PUBLIC_FALLBACKS, fallbacksFromEnv, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
 import { hypersyncFromEnv, sharedLimiter } from './hypersync.ts'
 import { chainTailFromEnv } from './chain-tail.ts'
 import { startServer } from './server.ts'
@@ -463,10 +463,11 @@ export function settingsOverride(c: Pick<OperatorConfig, 'capUsdc' | 'depth'>, o
  * account on two subdomains) are extra capacity and are allowed when their URLs differ, but they are ONE source:
  * independence is counted by registrable provider domain, the same one the proxy's labels and witnesses use, and needs
  * at least two of them. A URL is compared lower-cased, without a fragment or a trailing slash, with its query sorted, so
- * one key spelled two ways is refused as a duplicate. `#n` follows the order of the URLs (after `upstream`, when it is
- * given: the proxy numbers its providers from the upstream), exactly as the proxy labels them. Unset: none.
+ * one key spelled two ways is refused as a duplicate (user info included: two basic-auth keys on one host differ).
+ * `#n` is the proxy's: with `proxy` given, the labels come from the same provider list in the same order the proxy
+ * builds (upstream, these, fallbacks, routers: `providerList`), so `domain#n` names one endpoint in both. Unset: none.
  */
-export function parseTrustedRpc(v: string | undefined, upstream?: string): { label: string; url: string }[] {
+export function parseTrustedRpc(v: string | undefined, proxy?: { upstream: string; fallbacks?: readonly string[]; routers?: readonly string[] }): { label: string; url: string }[] {
   if (v === undefined || v.trim() === '') return []
   const parsed: { url: string; norm: string }[] = []
   for (const raw of v.split(',').map((x) => x.trim()).filter(Boolean)) {
@@ -478,16 +479,17 @@ export function parseTrustedRpc(v: string | undefined, upstream?: string): { lab
     }
     const loopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost'
     if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loopback)) throw new Error(`MAMORU_RPC_TRUSTED: ${registrableDomain(u.hostname)} is not https`)
-    u.hash = ''
     u.searchParams.sort()
-    const norm = `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}${u.search}`
+    const norm = sameUrlKey(u.href)
     if (parsed.some((o) => o.norm === norm)) throw new Error(`MAMORU_RPC_TRUSTED: the same URL for ${registrableDomain(u.hostname)} is listed twice`)
     parsed.push({ url: raw, norm })
   }
   if (new Set(parsed.map((p) => registrableDomain(new URL(p.url).hostname))).size < 2) throw new Error('MAMORU_RPC_TRUSTED needs at least two providers on distinct provider domains')
-  const own = upstream !== undefined && upstream.trim() !== '' ? [upstream.trim()] : []
-  const labels = labelProviders([...own, ...parsed.map((p) => p.url).filter((u) => !own.includes(u))])
-  return parsed.map((p) => ({ label: labels.get(p.url)!, url: p.url }))
+  const urls = parsed.map((p) => p.url)
+  const list = proxy ? providerList(proxy.upstream, { trusted: urls, fallbacks: proxy.fallbacks ?? [], routers: proxy.routers ?? [] }).providers : urls
+  const labels = labelProviders(list)
+  const byKey = new Map(list.map((u) => [sameUrlKey(u), labels.get(u)!]))
+  return parsed.map((p) => ({ label: byKey.get(sameUrlKey(p.url)) ?? labels.get(p.url) ?? registrableDomain(new URL(p.url).hostname), url: p.url }))
 }
 
 /**
@@ -969,7 +971,7 @@ export async function bootOperator(o: BootOptions) {
       // otto/mamoru#501: funding's Safe reads kept while the chain tail watches the Safe (null with MAMORU_CHAIN_TAIL off).
       fundingTail: proxy.chainTail,
       ...knobs,
-      trustedClients: parseTrustedRpc(o.trustedRpc, o.rpcUrl).map((t) => ({ label: t.label, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) })),
+      trustedClients: parseTrustedRpc(o.trustedRpc, { upstream: o.rpcUrl, fallbacks: fallbacksFromEnv(process.env, chainId), routers: routersFromEnv() }).map((t) => ({ label: t.label, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) })),
       ...(settings ? { settings, opsFlags: () => settings.flags(), opsScopedFlags: () => settings.scopedFlags(), opsBetaAccounts: () => settings.betaAccounts() } : {}),
       ...(resolveV4Policy(policy.chain, process.env) ? { v4Policy: resolveV4Policy(policy.chain, process.env) } : {}),
       ...(resolveV5Policy(policy.chain, process.env) ? { v5Policy: resolveV5Policy(policy.chain, process.env) } : {}),
