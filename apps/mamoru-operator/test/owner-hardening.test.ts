@@ -242,6 +242,11 @@ describe('#5 a signature the off-chain check refuses is paid for only on indepen
     expect(tokens).toContain('zx9qw8er7ty6ui5o')
     for (const common of ['rpc', 'base', 'v2', 'mainnet', 'base-mainnet', 'g', 'alchemy', 'com', 'network']) expect(tokens).not.toContain(common)
     expect(secretTokens('https://rpc.example-rpc.test/v2/base')).toEqual([])
+    // A free-form `us-<letters>` leftmost label is a key, never a region; a real region between labels stays readable.
+    expect(secretTokens('https://us-abcdefghijkl.example-rpc.test/rpc')).toContain('us-abcdefghijkl')
+    expect(secretTokens('https://rpc.us-east-1.example-rpc.test/rpc')).toEqual([])
+    expect(secretTokens('https://us-east-1.example-rpc.test/rpc')).toContain('us-east-1')
+    expect(secretTokens('https://rpc.us-abcdefghijkl.example-rpc.test/rpc')).toContain('us-abcdefghijkl')
     // Words of a provider's own name stay readable: `Bad Gateway`, regions, load balancers.
     const scrub = makeScrubber(['https://gateway.lb.us-east-1.eu-west.synsecret1234567890.example-rpc.test/v2/abcdefghijklmnopqrst'])
     expect(scrub('Bad Gateway from lb in us-east-1 eu-west: key abcdefghijklmnopqrst at synsecret1234567890')).toBe('Bad Gateway from lb in us-east-1 eu-west: key <redacted> at <redacted>')

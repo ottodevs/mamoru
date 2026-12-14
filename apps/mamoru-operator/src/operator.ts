@@ -1321,8 +1321,8 @@ function answerHolds(e: ChainExposure, x: { id: string; chainId: number; home?: 
   return e.chainId === x.chainId && !!x.home && e.at?.safe.toLowerCase() === x.home.toLowerCase() && !!e.returns?.includes(x.id)
 }
 
-/** A cloud region as a host label (`us-east-1`, `eu-west`, `ap-southeast-2`). */
-const REGION_LABEL = /^(?:us|eu|ap|sa|ca|me|af)(?:-[a-z]+)+(?:-\d)?$/i
+/** A cloud region as a host label, strictly `us-east-1`, `eu-west`, `ap-southeast-2` (never a free-form suffix: a key could look like one). */
+const REGION_LABEL = /^(?:us|eu|ap|sa|ca|me|af)-(?:north|south|east|west|central|northeast|northwest|southeast|southwest)(?:-\d)?$/i
 
 /** Labels of a provider hostname that name nothing secret: the network and the API's own words. */
 const COMMON_HOST_LABELS = new Set(['gateway', 'lb', 'edge', 'cdn', 'proxy', 'public', 'prod', 'production', 'app', 'us', 'eu', 'ap', 'asia', 'east', 'west', 'north', 'south', 'central', 'www', 'api', 'rpc', 'g', 'base', 'mainnet', 'base-mainnet', 'eth', 'eth-mainnet', 'testnet', 'sepolia', 'monad', 'monad-mainnet', 'node', 'nodes', 'ws', 'wss', 'mainnet-beta'])
@@ -1359,7 +1359,11 @@ export function secretTokens(raw: string): string[] {
   add(u.username, true)
   add(u.password, true)
   const labels = u.hostname.split('.')
-  for (const l of labels.slice(0, Math.max(0, labels.length - 2))) if (!COMMON_HOST_LABELS.has(l.toLowerCase()) && !REGION_LABEL.test(l)) add(l, false)
+  // The leftmost label is the endpoint's own: redacted unless it is exactly a common word. A region may sit between.
+  labels.slice(0, Math.max(0, labels.length - 2)).forEach((l, i) => {
+    if (COMMON_HOST_LABELS.has(l.toLowerCase()) || (i > 0 && REGION_LABEL.test(l))) return
+    add(l, false)
+  })
   for (const seg of u.pathname.split('/')) if (keyLike(seg)) add(seg, true)
   for (const v of u.searchParams.values()) if (keyLike(v)) add(v, false)
   for (const pair of u.search.slice(1).split('&')) {
