@@ -48,7 +48,7 @@ describe('MAMORU_RPC_TRUSTED with several keys on one host', () => {
     const t = parseTrustedRpc(`${A2},${OTHER}`, A1)
     expect(t.map((x) => x.label)).toEqual(['alchemy.com#2', 'example-rpc.test'])
     const proxy = labelProviders([A1, A2, OTHER])
-    expect(t.map((x) => x.label)).toEqual([proxy.get(A2), proxy.get(OTHER)])
+    expect(t.map((x) => x.label)).toEqual([proxy.get(A2)!, proxy.get(OTHER)!])
   })
 })
 
@@ -159,7 +159,7 @@ describe('labels, quota and budget per key of one host', () => {
     const now = Date.UTC(2026, 11, 10)
     const reset = { 'quiknode.pro': 14 }
     const start = Date.UTC(2026, 10, 14)
-    for (const budgets of [{ 'quiknode.pro': 100_000 }, { 'quiknode.pro#2': 100_000 }]) {
+    for (const budgets of [{ 'quiknode.pro': 100_000 }, { 'quiknode.pro#2': 100_000 }] as Record<string, number>[]) {
       const book = new BudgetBook(budgets, reset)
       book.record('quiknode.pro#2', 'eth_call', now)
       expect(Date.parse(book.snapshot(now)[0]!.cycleStart)).toBe(start)
