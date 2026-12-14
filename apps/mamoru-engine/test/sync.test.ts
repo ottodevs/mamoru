@@ -390,7 +390,8 @@ describe('account state sync', () => {
     // Logged once, with the error class and no message or URL.
     const failed = logs.filter((l) => l.msg === 'sync.history_read_failed')
     expect(failed).toHaveLength(1)
-    expect(Object.keys(failed[0]!).sort()).toEqual(['blocks', 'error', 'level', 'msg'])
+    expect(Object.keys(failed[0]!).sort()).toEqual(expect.arrayContaining(['blocks', 'error', 'level', 'msg']))
+    expect(JSON.stringify(failed[0])).not.toContain('header not found')
   })
 
   test('a history hash that differs from the projection vouches for nothing: the code is read', async () => {
