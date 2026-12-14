@@ -5,6 +5,7 @@ import { sqliteD1 } from '../scripts/sqlite-d1.ts'
 import { custom, HttpRequestError } from 'viem'
 import { makeClient } from '../src/sync/client.ts'
 import { syncOnce } from '../src/sync/run.ts'
+import { RpcMeter, metered } from '../src/sync/meter.ts'
 import { FakeChain } from './fake-chain.ts'
 
 const POOL = address('pool:USDC/cbBTC/500', baseRegistry)
@@ -325,24 +326,62 @@ describe('account state sync', () => {
     }
   })
 
-  test('a projection more than 256 blocks back vouches for nothing: the code is read once, and the next run is steady again', async () => {
+  test('a projection more than 256 blocks back still on the chain vouches for the code: one numbered block read, no getCode (#599)', async () => {
     seedAccount('acct-a', A)
+    seedAccount('acct-b', B)
+    chain.code.set(A.toLowerCase(), '0x60806040')
+    chain.code.set(B.toLowerCase(), '0x60806040')
+    await run()
+    // A 2-minute cron on 200 ms blocks: about 600 blocks between runs, out of BLOCKHASH's reach.
+    for (let i = 0; i < 2; i++) {
+      chain.safe += 600
+      chain.latest += 600
+      // The same run with no accounts and no earlier projection: what the run costs anyway.
+      chain.calls.length = 0
+      await syncOnce({ client: chain.client(), db: sqliteD1(), chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
+      const bare = { code: count('eth_getCode'), blocks: count('eth_getBlockByNumber') }
+      chain.calls.length = 0
+      await run()
+      expect(count('eth_getCode') - bare.code).toBe(0)
+      // The block of the last projection, asked by number once for both accounts.
+      expect(count('eth_getBlockByNumber') - bare.blocks).toBe(1)
+      expect(db.sqlite.query('SELECT COUNT(*) AS n FROM proj_account_state WHERE deployed = 1 AND block = ?').get(chain.safe)).toEqual({ n: 2 })
+    }
+  })
+
+  test('a projection more than 256 blocks back whose block was replaced vouches for nothing: the code is read', async () => {
+    seedAccount('acct-a', A)
+    chain.code.set(A.toLowerCase(), '0x60806040')
+    await run()
+    const seenAt = chain.safe
+    chain.calls.length = 0
+    await syncOnce({ client: chain.client(), db: sqliteD1(), chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
+    const bare = count('eth_getCode')
+    chain.forkAt = seenAt
+    chain.code.delete(A.toLowerCase())
+    chain.safe += 600
+    chain.latest += 600
+    chain.calls.length = 0
+    await run()
+    expect(count('eth_getCode') - bare).toBe(1)
+    expect(db.sqlite.query('SELECT deployed FROM proj_account_state').all()).toEqual([{ deployed: 0 }])
+  })
+
+  test('an account never seen deployed is read on every run; one seen deployed is not read again', async () => {
+    seedAccount('acct-a', A)
+    seedAccount('acct-b', B)
     chain.code.set(A.toLowerCase(), '0x60806040')
     await run()
     chain.calls.length = 0
     await syncOnce({ client: chain.client(), db: sqliteD1(), chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
     const bare = count('eth_getCode')
-    chain.safe += 300
-    chain.latest += 300
-    chain.calls.length = 0
-    await run()
-    expect(count('eth_getCode') - bare).toBe(1)
-    chain.safe += 5
-    chain.latest += 5
-    chain.calls.length = 0
-    await run()
-    expect(count('eth_getCode') - bare).toBe(0)
-    expect(db.sqlite.query('SELECT deployed FROM proj_account_state').all()).toEqual([{ deployed: 1 }])
+    for (let i = 0; i < 3; i++) {
+      chain.safe += 600
+      chain.latest += 600
+      chain.calls.length = 0
+      await run()
+      expect(count('eth_getCode') - bare).toBe(1)
+    }
   })
 
   test('with earlier projections a run costs the same requests as without: 25, 50 and 60 accounts', async () => {
@@ -584,5 +623,98 @@ describe('anchor consistency', () => {
     expect(s).toMatchObject({ rpc: 'unavailable', code: 'OBS_RPC_UNAVAILABLE' })
     expect(poolView().block).toBe(before)
     expect(logs.some((l) => l.msg === 'sync.block_inconsistent')).toBe(false)
+  })
+})
+
+describe('incremental logs and RPC metering (#599)', () => {
+  const cursorRow = () => db.sqlite.query('SELECT from_block, next_block, last_hash FROM engine_log_cursor').all() as { from_block: number; next_block: number; last_hash: string }[]
+
+  test('the second run asks only for the blocks since the first, and the view equals a full read', async () => {
+    await run()
+    // W = 100 and the fake source takes 500 blocks: one request for the whole window.
+    expect(chain.logRanges.length).toBeGreaterThan(0)
+    expect(cursorRow().every((r) => r.next_block === chain.safe + 1 && r.last_hash === chain.hashOf(chain.safe))).toBe(true)
+    const first = chain.logRanges[0]!
+    expect(first[1]).toBe(chain.safe)
+    const prev = chain.safe
+    chain.addSwap(POOL, prev + 3, 0, { amount0: 10n, amount1: -1n, sqrtPriceX96: CBBTC_SQRT, liquidity: 5_000_000n, tick: -69330 })
+    chain.safe += 5
+    chain.latest += 5
+    chain.logRanges.length = 0
+    logs.length = 0
+    await run()
+    expect(chain.logRanges).toEqual(chain.logRanges.map(() => [prev + 1, chain.safe]))
+    expect(chain.logRanges.length).toBeGreaterThan(0)
+    const inc = poolView()
+    const full = sqliteD1()
+    await syncOnce({ client: chain.client(), db: full, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
+    const ref = JSON.parse((full.sqlite.query('SELECT payload_json FROM proj_pool_state WHERE pool_address = ?').get(POOL) as { payload_json: string }).payload_json) as PoolView
+    expect(inc.stats.swaps.value).toBe(ref.stats.swaps.value)
+    expect(inc.stats.volume0.value).toBe(ref.stats.volume0.value)
+    expect(inc.recentSwaps.map((r) => [r.block, r.logIndex])).toEqual(ref.recentSwaps.map((r) => [r.block, r.logIndex]))
+    expect(inc.recentSwaps[0]).toMatchObject({ block: prev + 3, tick: -69330 })
+    expect(logs.find((l) => l.msg === 'sync.logs' && l.pool === 'pool:USDC/cbBTC/500')).toMatchObject({ cached: 5, fromBlock: chain.safe - W + 1 })
+    // Events that left the window are dropped from the cursor.
+    chain.safe += 80
+    chain.latest += 80
+    await run()
+    expect(poolView().stats.swaps.value).toBe(1)
+  })
+
+  test('the same safe block again asks for no logs', async () => {
+    await run()
+    chain.logRanges.length = 0
+    await run()
+    expect(chain.logRanges).toEqual([])
+    expect(poolView().stats.swaps.value).toBe(2)
+  })
+
+  test('a gap larger than the window reads the whole window again', async () => {
+    await run()
+    chain.safe += 1000
+    chain.latest += 1000
+    chain.logRanges.length = 0
+    logs.length = 0
+    await run()
+    expect(chain.logRanges[0]![0]).toBe(chain.safe - W + 1)
+    expect(logs.find((l) => l.msg === 'sync.logs' && l.pool === 'pool:USDC/cbBTC/500')).toMatchObject({ full: 'gap', cached: 0 })
+    expect(cursorRow().every((r) => r.next_block === chain.safe + 1)).toBe(true)
+  })
+
+  test('a replaced cursor block reads the whole window again', async () => {
+    await run()
+    chain.forkAt = chain.safe
+    chain.safe += 5
+    chain.latest += 5
+    chain.logRanges.length = 0
+    logs.length = 0
+    await run()
+    expect(chain.logRanges[0]![0]).toBe(chain.safe - W + 1)
+    expect(logs.find((l) => l.msg === 'sync.logs' && l.pool === 'pool:USDC/cbBTC/500')).toMatchObject({ full: 'reorg', cached: 0 })
+  })
+
+  test('without the cursor table the sync still writes the projection and reads the window', async () => {
+    db.sqlite.run('DROP TABLE engine_log_cursor')
+    const out = await run()
+    expect(out.rpc).toBe('ok')
+    expect(poolView().stats.swaps.value).toBe(2)
+    expect(logs.some((l) => l.msg === 'sync.cursor_failed')).toBe(true)
+  })
+
+  test('every request is counted by provider label and method, and the total is in sync.done', async () => {
+    const meter = new RpcMeter()
+    const fake = custom({ request: (a: never) => chain.request(a) }, { retryCount: 0 })
+    seedAccount('acct-a', '0x4444444444444444444444444444444444444444')
+    chain.code.set('0x4444444444444444444444444444444444444444', '0x6080')
+    chain.calls.length = 0
+    await syncOnce({ client: makeClient(metered(fake, meter, 'state:0')), db, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: (l) => logs.push(l), meter })
+    const done = logs.find((l) => l.msg === 'sync.done') as { rpc: Record<string, Record<string, number>>; rpcTotal: number }
+    expect(Object.keys(done.rpc)).toEqual(['state:0'])
+    const byMethod = new Map<string, number>()
+    for (const m of chain.calls) byMethod.set(m, (byMethod.get(m) ?? 0) + 1)
+    expect(done.rpc['state:0']).toEqual(Object.fromEntries(byMethod))
+    expect(done.rpcTotal).toBe(chain.calls.length)
+    expect(done.rpc['state:0']!.eth_getLogs).toBeGreaterThan(0)
+    expect(JSON.stringify(done)).not.toContain('http')
   })
 })

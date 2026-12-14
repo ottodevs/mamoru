@@ -10,7 +10,9 @@ import { readAccountStates, type AccountRef } from './accounts.ts'
 import { readHead } from './head.ts'
 import { rpcFallback } from './history.ts'
 import type { LogSource } from './client.ts'
-import { errorInfo, readPoolEventsFrom } from './logs.ts'
+import { errorInfo } from './logs.ts'
+import { readWindowEvents, saveLogCursor, type LogCursor } from './log-cursor.ts'
+import type { RpcMeter } from './meter.ts'
 import { rateFromSqrtPrice, UNIT_RATE, type Rate } from './math.ts'
 import { readPoolSnapshots, snapshotPools, type BlockHashes } from './pool-snapshot.ts'
 import { readPoolState, type PoolState } from './pool-state.ts'
@@ -54,6 +56,8 @@ export type SyncDeps = {
   log?: (line: Record<string, unknown>) => void
   /** Local runs only: adds raw error text to logs. The Worker never sets it. */
   debug?: boolean
+  /** Counts the run's RPC requests by provider and method; its totals go in the sync.done line (otto/mamoru#599). */
+  meter?: RpcMeter
 }
 
 export type SyncSummary = {
@@ -105,11 +109,29 @@ const VOUCHED_BLOCKS_PER_RUN = 3
 /** BLOCKHASH answers for this many blocks before the one it runs in. */
 const BLOCKHASH_WINDOW = 256
 
-/** The blocks of earlier projections worth asking about: within BLOCKHASH's reach of the anchor, the most shared first. */
+/** The blocks of earlier projections worth asking about, the most shared first. */
 function blocksToVouch(projected: readonly DeployedProjection[], anchor: Anchor): number[] {
   const rows = new Map<number, number>()
-  for (const r of projected) if (r.block < anchor.blockNumber && r.block >= anchor.blockNumber - BLOCKHASH_WINDOW) rows.set(r.block, (rows.get(r.block) ?? 0) + 1)
+  for (const r of projected) if (r.block < anchor.blockNumber) rows.set(r.block, (rows.get(r.block) ?? 0) + 1)
   return [...rows.keys()].sort((a, b) => rows.get(b)! - rows.get(a)! || b - a).slice(0, VOUCHED_BLOCKS_PER_RUN)
+}
+
+/**
+ * Hashes of the blocks BLOCKHASH could not answer (more than 256 back: with 200 ms blocks a 2-minute cron is about 600
+ * blocks past the last projection, so this is the usual case), by numbered block read: one request per block, at most
+ * VOUCHED_BLOCKS_PER_RUN, in place of one getCode per account (otto/mamoru#599). A block that still has the hash it
+ * was projected with is on this chain with everything behind it, so the code seen there is still there: a Safe's code
+ * does not go away. A read that fails answers nothing and the code is read.
+ */
+async function askBlockHashes(client: PublicClient, blocks: readonly number[], answers: Map<number, string>): Promise<void> {
+  await Promise.all(
+    blocks.filter((n) => !answers.has(n)).map((n) =>
+      client.getBlock({ blockNumber: BigInt(n) }).then(
+        (b) => void (b.hash && b.number !== null && Number(b.number) === n && answers.set(n, b.hash)),
+        () => {},
+      ),
+    ),
+  )
 }
 
 /**
@@ -126,6 +148,11 @@ function vouchedDeployed(projected: readonly DeployedProjection[], anchor: Ancho
     if (hash && hash.toLowerCase() === r.blockHash.toLowerCase()) out.add(r.accountKey)
   }
   return out
+}
+
+/** `rpc: { label: { method: n } }` and the total of the run, when it is metered. */
+function meterFields(meter: RpcMeter | undefined): Record<string, unknown> {
+  return meter ? { rpc: meter.snapshot(), rpcTotal: meter.total() } : {}
 }
 
 export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
@@ -147,7 +174,7 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   } catch (err) {
     const code: ReasonCode = err instanceof ReasonError ? err.code : 'OBS_RPC_UNAVAILABLE'
     await markRpcUnavailable(db, chainId, observedAt, Boolean(deps.multibaas)).run()
-    log({ msg: 'sync.rpc_unavailable', code })
+    log({ msg: 'sync.rpc_unavailable', code, ...meterFields(deps.meter) })
     return { rpc: 'unavailable', code, pools: [], accounts: 0, logRequests: 0, snapshots: 0 }
   }
 
@@ -162,11 +189,14 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   const historyPools = snapshotPools(registry)
   // The same request asks whether the blocks of the last account projections are still on this chain (vouchedDeployed).
   const projected = await deployedProjections(db, chainId, anchor.blockNumber)
-  const blockHashes: BlockHashes = { ask: blocksToVouch(projected, anchor), answers: new Map() }
+  const toVouch = blocksToVouch(projected, anchor)
+  // BLOCKHASH answers for the 256 blocks behind the anchor; the rest are asked by number below.
+  const blockHashes: BlockHashes = { ask: toVouch.filter((n) => n >= anchor.blockNumber - BLOCKHASH_WINDOW), answers: new Map() }
   const history = await readPoolSnapshots(client, historyPools, anchor, blockHashes).catch((err) => {
     log({ msg: 'sync.snapshots_failed', stage: 'read', ...errorInfo(err), ...(deps.debug ? { debug: String(err) } : {}) })
     return []
   })
+  await askBlockHashes(client, toVouch, blockHashes.answers)
 
   const planPools = [...new Set(policy.buckets.flatMap((b) => b.pools))].map((n) => planOf(n, registry))
   const valuationPools = VALUATION_POOLS.map((n) => planOf(n, registry))
@@ -190,6 +220,7 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   const statements: D1Statement[] = []
   const summaryPools: SyncSummary['pools'] = []
   let logRequests = 0
+  const cursors: { pool: string; cursor: LogCursor }[] = []
   const sources = deps.logSources ?? [{ name: 'state', client, maxRange: 500 }]
   const from = anchor.blockNumber - W + 1
 
@@ -202,10 +233,11 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
     if (ok) {
       let stage = 'logs'
       try {
-        const read = await readPoolEventsFrom(sources, p.entry.address, from, anchor.blockNumber)
+        const read = await readWindowEvents({ client, db, chainId, sources, known: blockHashes.answers }, p.entry.address, from, anchor.blockNumber, anchor.blockHash)
         logRequests += read.requests
+        if (read.cursor) cursors.push({ pool: p.entry.address, cursor: read.cursor })
         window = { fromBlock: read.fromBlock, toBlock: anchor.blockNumber }
-        log({ msg: 'sync.logs', pool: p.name, source: read.source, fromBlock: read.fromBlock, events: read.events.length, requests: read.requests, failures: read.failures })
+        log({ msg: 'sync.logs', pool: p.name, source: read.source, fromBlock: read.fromBlock, events: read.events.length, cached: read.cached, ...(read.full && read.full !== 'none' ? { full: read.full } : {}), requests: read.requests, failures: read.failures })
         stage = 'index'
         const resolved = index
           ? await index.resolve({ pool: p.entry, from: read.fromBlock, to: anchor.blockNumber, rpc: read.events, anchor, previous: await previousPoolView(db, chainId, p.entry.address) })
@@ -264,13 +296,22 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
     // No answer is an outage; only a different hash says the block changed.
     const code: ReasonCode = again ? 'OBS_BLOCK_INCONSISTENT' : 'OBS_RPC_UNAVAILABLE'
     await markRpcUnavailable(db, chainId, observedAt, Boolean(deps.multibaas)).run()
-    log({ msg: again ? 'sync.block_inconsistent' : 'sync.rpc_unavailable', block: anchor.blockNumber, code })
+    log({ msg: again ? 'sync.block_inconsistent' : 'sync.rpc_unavailable', block: anchor.blockNumber, code, ...meterFields(deps.meter) })
     return { rpc: 'unavailable', code, pools: [], accounts: 0, logRequests, snapshots: 0 }
   }
 
   const health = index ? index.health() : notConfigured
   statements.push(upsertSourceState(db, { ...sourceRow(health), rpcStatus: 'ok', block: head.latest.number, safeBlock: head.safe.number }))
   await db.batch(statements)
+
+  // Its own batch, after the read model: a cursor that cannot be written (no table yet) costs the next run a full read, never the projection.
+  if (cursors.length > 0) {
+    try {
+      await db.batch(cursors.map((c) => saveLogCursor(db, chainId, c.pool, c.cursor, observedAt)))
+    } catch (err) {
+      log({ msg: 'sync.cursor_failed', ...errorInfo(err), ...(deps.debug ? { debug: String(err) } : {}) })
+    }
+  }
 
   // Its own batch, after the read model: a failure here never costs the projection.
   let snapshots = 0
@@ -291,6 +332,6 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   const summary: SyncSummary = {
     rpc: 'ok', block: head.latest.number, safeBlock: head.safe.number, index: health.status, pools: summaryPools, accounts: accountsRead, logRequests, snapshots,
   }
-  log({ msg: 'sync.done', block: summary.block, safeBlock: summary.safeBlock, index: summary.index, pools: summaryPools, accounts: accountsRead, accountsTotal: accounts.length, logRequests, snapshots, mbCalls: index?.calls ?? 0, mbOnlyRows: index?.mbOnly ?? 0 })
+  log({ msg: 'sync.done', block: summary.block, safeBlock: summary.safeBlock, index: summary.index, pools: summaryPools, accounts: accountsRead, accountsTotal: accounts.length, logRequests, snapshots, mbCalls: index?.calls ?? 0, mbOnlyRows: index?.mbOnly ?? 0, ...meterFields(deps.meter) })
   return summary
 }

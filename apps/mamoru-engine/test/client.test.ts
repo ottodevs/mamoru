@@ -3,6 +3,7 @@ import { encodeFunctionData } from 'viem'
 import { poolReadAbi } from '../src/sync/abis.ts'
 import { makeClient, rpcTransport } from '../src/sync/client.ts'
 import { readHead } from '../src/sync/head.ts'
+import { RpcMeter } from '../src/sync/meter.ts'
 
 const KEYED = 'https://keyed.example/v2/secret'
 const PUBLIC = 'https://public.example'
@@ -137,5 +138,18 @@ describe('engine state transport', () => {
     expect(keyed).toBe(false)
     expect(await makeClient(transport).getChainId()).toBe(0x2105)
     expect(urls(calls)).toEqual([PUBLIC])
+  })
+})
+
+describe('engine state transport metering (#599)', () => {
+  test('requests are counted by provider position and method, a failed keyed attempt under the keyed position', async () => {
+    const calls: Call[] = []
+    const meter = new RpcMeter()
+    const client = makeClient(rpcTransport({ BASE_RPC_URL: KEYED, BASE_RPC_PUBLIC: PUBLIC }, fakeFetch('quota', calls), meter).transport)
+    await client.getChainId()
+    await client.getChainId()
+    expect(meter.snapshot()).toEqual({ 'state:0': { eth_chainId: 1 }, 'state:1': { eth_chainId: 2 } })
+    expect(meter.total()).toBe(3)
+    expect(JSON.stringify(meter.snapshot())).not.toContain('secret')
   })
 })
