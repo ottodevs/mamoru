@@ -1,3 +1,5 @@
+> Hackathon record, not current behaviour. See the [README](../../README.md) for what runs today.
+
 # ETHGlobal Tokyo 2026: submission requirements and where Mamoru stands
 
 Read on 2026-09-26 between 20:10 and 20:20 CEST from the team's logged-in ETHGlobal session (event page, hacker dashboard, project form tabs, rules page, prize pages) and from https://developers.uniswap.org/hackathon-feedback. Nothing was submitted or saved. The form was only read.

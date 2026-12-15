@@ -1,3 +1,5 @@
+> Hackathon record, not current behaviour. See the [README](README.md) for what runs today.
+
 # Uniswap developer feedback
 
 ETHGlobal Tokyo 2026. Project: Mamoru. Repository: https://github.com/ottodevs/mamoru, branch `main`.

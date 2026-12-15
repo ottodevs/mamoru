@@ -1,6 +1,8 @@
 # MamoruActionPolicyV4: threat model (spec 010 one authorization, amendment A1)
 
-Scope: `src/MamoruActionPolicyV4.sol` (with `MamoruV4Helper`, created by V4), `src/MamoruGasPolicyV2.sol`, `src/MamoruV4Table.sol` (`MamoruV4Chains`, `MamoruV4Classes`), `src/MamoruRemoteSafe.sol` (`MamoruRemoteInit` and the initializer encoders), `src/MamoruMigrationCheck.sol`, `src/MamoruV4Lens.sol` (views only) (otto/mamoru#292, #316, #317). Not deployed and not audited. Results: `specs/010-one-authorization/results/t2-t4-contracts-2026-11-02.md` (r2) and `specs/010-one-authorization/results/t1c-a1-probe-2026-11-02.md` (A1).
+> Live accounts today run on V3 (second half of this file), which has a revoke-only guardian pause held by Mamoru. V4 removes it.
+
+Scope: `src/MamoruActionPolicyV4.sol` (with `MamoruV4Helper`, created by V4), `src/MamoruGasPolicyV2.sol`, `src/MamoruV4Table.sol` (`MamoruV4Chains`, `MamoruV4Classes`), `src/MamoruRemoteSafe.sol` (`MamoruRemoteInit` and the initializer encoders), `src/MamoruMigrationCheck.sol`, `src/MamoruV4Lens.sol` (views only) (otto/mamoru#292, #316, #317). Deployed on Base (addresses in `packages/registry/base.json`); not yet offered to accounts. Not externally audited. Results: `specs/010-one-authorization/results/t2-t4-contracts-2026-11-02.md` (r2) and `specs/010-one-authorization/results/t1c-a1-probe-2026-11-02.md` (A1).
 
 The account carries **one** SmartSession session per chain: a fallback action (`FALLBACK_TARGET_FLAG`) whose only action policy is V4, and `MamoruGasPolicyV2` as its only userOp policy. A home account's session has one more action, `(V4, registerRemote)` (otto/mamoru#356, R7): V4 with the same Init, and UniActionPolicy pinning the domain and the remote session key the owner signs (or refusing every call when the account has no remote). V4 derives the remote from the key `registerRemote` is given, so with the fallback alone a leaked session key could register a remote whose session is its own and bridge the balance there; SmartSession checks a call against its own (target, selector) action and never falls back for it. The owner signs once (`InitV4`: the cap C, the generation, and for a remote Safe its home). **Nobody holds a key over V4 after deployment** (A1, spec 009 C2-C6): no guardian, no registry, no admin, no owner, no upgrade, no pause. Which pools are eligible follows from rules checked at every use; vaults and chains are exact tables in code (`MamoruV4Table`); everything that could send value elsewhere (router, position manager, messenger, transmitter, tokens, Safe stack, the remote's shape) is a constant. A new token, vault, class or chain is a new table, so a new V4 version the owner adopts with one opt-in signature (`ADD-A-CHAIN.md`).
 
@@ -108,7 +110,7 @@ V4's `checkAction` reads only the account's own storage (every mapping has the a
 
 # MamoruActionPolicyV3: threat model of each check
 
-Scope: `src/MamoruActionPolicyV3.sol` (otto/mamoru#116 T1), with `MamoruV3Routes`, the vault and bridge checks V3 calls. Not deployed and not audited.
+Scope: `src/MamoruActionPolicyV3.sol` (otto/mamoru#116 T1), with `MamoruV3Routes`, the vault and bridge checks V3 calls. Deployed on Base on 1 Nov 2026 and in use by every live account. Not externally audited.
 
 The adversary is someone holding a **session key**: a leaked operator key, or the operator itself if it misbehaves. The key signs userOps for the account. SmartSession lets an action through only when its (target, selector) is in the grant and every action policy on it returns success. V3 is meant to be the **only** action policy on every action of a Mamoru grant. Grants then need no UniActionPolicy param rules, and in particular no `ACCOUNT` refs, whose value is circular at setup time. That lets them be enabled inside the Safe setup (SmartSession `UNSAFE_ENABLE`, design D).
 
@@ -150,6 +152,8 @@ Not covered by the policy, and left to configuration and the engine:
 - **No amount cap.** Deposits and redeems keep value in the account's own position, so there is no custody limit to enforce. The total cap model (engine-side cap, user-signed cap) is not affected.
 
 ## CCTP V2 bridge-out (`FAMILY_BRIDGE`)
+
+Not used by the current policy (v8, Base only) since 21 Nov 2026; kept for accounts that still hold an earlier grant until they move.
 
 The same rules as #213's `bridgeOutGrant`, decided in the policy instead of as UniActionPolicy param rules.
 
