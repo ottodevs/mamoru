@@ -746,6 +746,7 @@ export async function bootOperator(o: BootOptions) {
     }),
     onError: (label, method, kind) => safeMetrics(() => rpcMetrics.recordError(label, method, kind === 'rate' ? 'rateCapacity' : kind === 'timeout' ? 'timeout' : 'other')),
     alsoPause: sharedLimiter(),
+    journalPath: join(o.stateDir, `chain-journal-${chain.chainId}.sqlite`),
   })
   // otto/mamoru#590: MAMORU_RPC_ROUTERS (a Lasso RPC on the Monad unit) goes to this proxy only, after every other
   // provider; each router proves this chain before its first use. Unset (Base): none.
