@@ -1,8 +1,9 @@
 # 017: One approval per owner operation, on every chain of the account
 
 Ticket: otto/mamoru#598 (milestone "One authorization"). Related: #604 (approvals cut without new contracts), #116
-(session grants inside the Safe setup, one ceremony at sign-up), #496 (second passkey), #512 (recovery module), spec
-010 (V4, invariant I4), spec 014 (two-step owner flow).
+(session grants inside the Safe setup, one ceremony at sign-up), #494 (owner set consistent across chains), #498
+(audit gate for owner changes), #508 (owner-move of V4 remotes), #496 (second passkey), #512 (recovery module), #333
+and #361 (one approval in the UI), spec 010 (V4, invariant I4), spec 014 (two-step owner flow).
 Status: draft r1, 18 Dec 2026. Fork spike not run yet (tasks T1 to T3).
 
 Files: this spec, [`plan.md`](plan.md) (how, and what changes in today's code), [`dependencies.md`](dependencies.md)
@@ -63,26 +64,28 @@ Candide's contract wants the fallback-handler slot, which Safe7579 holds.
 | Add a wallet | 2W + 1 + F | 2W + 1 | wallet connect and proof, then one approval |
 | Remove a signer, change threshold | 1 + F | 1 | |
 | Start, or adopt a new policy version | 1 + F | 1 | |
-| Stop everywhere | 1, incomplete | 1, complete | every chain (OA-13) |
+| Stop everywhere | 1, incomplete | 1 + R, complete | every chain (OA-13, OA-29) |
+| Add or remove the recovery file | 1, Base only | 1, every chain | |
 | Cancel a recovery that waits | 1, Base only | 1, every chain | |
 | Leave a network | 2–3 | 1, or 0 | 0 when it only brings money home under the existing session |
 | Withdraw | 1 | 1 | the engine first brings money home, no approval |
 
-F no longer appears in the target column. Each extra signer of a higher threshold adds one approval per operation,
-never per chain.
+F no longer appears in the target column. R is the number of V4 remotes with a session: a V4 remote never carries the
+module (plan, "V4 and owner changes"), so stopping it stays one owner transaction until the next policy version. Each
+extra signer of a higher threshold adds one approval per operation, never per chain.
 
 ## Findings outside the module
 
 Read while counting. They stand on their own and get their own tickets; this spec only makes them cheaper to fix.
 
 1. **Stop reaches Base only.** No code removes the session of the Ethereum sibling or of the Monad remote when the
-   home account stops (#604 item 6 confirmed). Spec 010's "Stop means every chain" and its read-back rule have no code
-   yet. Until the module ships, Stop must prepare one leg per chain, one prompt each.
+   home account stops (#604 item 6 confirmed; #320 carries the spec 010 task). Spec 010's "Stop means every chain"
+   and its read-back rule have no code yet. Until the module ships, Stop must prepare one leg per chain, one prompt each.
 2. **Recovery runs on Base only.** The app's recovery routes and the cancel pin Base. Whether the Ethereum sibling or
    a design-C Safe keeps the old owners after a recovery is not confirmed in code. A V4 remote follows through
    owner-move. The guardian of a V4 remote has Worker routes but no client.
-3. **Adopting V4 has no screen** (`migrate-v4` exists in the operator and the Worker), and there is no code to adopt a
-   later V4 version on every chain.
+3. **Adopting V4 has no screen** (`migrate-v4` exists in the operator and the Worker; #333), and there is no code to
+   adopt a later V4 version on every chain.
 4. **The contract tests are not in CI** (`.github/workflows/ci.yml` builds `sim-reader` only).
 
 ## Requirements
@@ -92,50 +95,69 @@ Read while counting. They stand on their own and get their own tickets; this spe
 - **OA-01** One signed authorization covers every leg of one operation. The number of prompts never depends on the
   number of chains.
 - **OA-02** The module checks owners with `Safe.checkSignatures(digest, preimage, signatures)` on the Safe named by
-  the leg. It accepts wallet signatures over the typed data (`v` 27 or 28) and contract signatures (`v` 0: the shared
-  signer and the per-credential passkey signers). It refuses approved hashes (`v` 1) and `eth_sign` (`v` above 30).
-- **OA-03** The EIP-712 domain is `name`, `version` and `verifyingContract` (the module), with no `chainId`, in both
-  the domain object and the `EIP712Domain` type. Legs are sorted by chain id with no duplicates. A leg runs only where
-  `block.chainid` and the Safe match it.
-- **OA-04** The operation names the owner state it starts from: V4's `ownersHash` formula (owners in `getOwners()`
-  order, threshold, and the shared signer's x, y and verifiers). A leg runs only if the Safe's current owner state
-  hashes to it. Every leg of one operation starts from the same state, so every chain ends in the same state. Any owner
-  change by any path (a Safe transaction, a recovery) voids every authorization signed before it.
-- **OA-05** The operation's arguments (the owner, the resulting threshold, the guardian) are the same on every leg.
-  Only what has to differ by chain lives in the leg: the module nonce, `prevOwner` (found on chain), and the hash of
-  the session configuration for engine operations.
-- **OA-06** An authorization expires. The app asks for one hour; the module refuses a lifetime over 24 hours.
-- **OA-07** Each Safe has one module nonce. A leg consumes it before any call, reverts whole on any failure, and
-  checks its result after the calls (the owner is there, the threshold is the one signed, the session is on or off).
+  the leg.
+- **OA-02a** Only the first `threshold` 65-byte signature slots are read for their `v`: 0 (a contract owner: the shared
+  signer or a passkey signer) or 27/28 (a wallet over the typed data). Approved hashes (`v` 1), `eth_sign` (`v` above
+  30) and every other value are refused. The bytes after the slots are contract-signature payloads and are not read
+  as slots.
+- **OA-03** The EIP-712 domain is `name` "Mamoru Owner Ops", `version` "1" and `verifyingContract` (the module), with no
+  `chainId`, in both the domain object and the `EIP712Domain` type. Legs are sorted by chain id with no duplicates. A
+  leg runs only where `block.chainid` and the Safe match it.
+- **OA-04** The operation names the owner state it starts from, with V4's `ownersHash` formula (owners in `getOwners()`
+  order, threshold, and the shared signer's x, y and verifiers while it is an owner). A leg runs only if the Safe's
+  current owner state hashes to it.
+- **OA-04a** Every leg starts from the same owner state, so an owner operation leaves the same owners, in the same
+  order, on every chain. A Safe whose owners differ gets a per-chain fix before it joins an operation.
+- **OA-04b** Any owner change by any path (a Safe transaction, a recovery) voids every authorization signed before it.
+- **OA-05** The operation's typed arguments are the same on every leg. A leg holds only chain id, Safe, module nonce
+  and the engine fields; `prevOwner` and `prevGuardian` are found on chain.
+- **OA-05a** Every field a kind does not use must be zero or empty, or the leg is refused.
+- **OA-06** The Worker sets `issuedAt` 60 seconds in the past and `validUntil` one hour later. The module refuses
+  `validUntil < issuedAt`, a window over 24 hours, `issuedAt` in the future and `validUntil` in the past.
+- **OA-07** A leg consumes the Safe's module nonce before any call; any failure reverts the whole leg, nonce included.
 - **OA-08** The Safe itself can raise its module nonce, which voids every pending authorization on that chain.
+- **OA-23** After its calls, a leg reads back what its kind changed: owners and threshold, guardians and guardian
+  threshold, or the live session ids.
+- **OA-24** `execute` cannot be re-entered, so a policy contract or a Safe guard called during a leg cannot start
+  another leg.
 
 ### What the module may do
 
-- **OA-09** Only these operations, each built by the module from typed arguments, never from calldata the signer or
-  the submitter passes:
+- **OA-09** Only these operations, named by a string from a closed list in the typed data and built by the module from
+  typed arguments, never from calldata the signer or the submitter passes:
   - add an owner with a threshold;
   - remove an owner with a threshold;
   - swap an owner;
   - change the threshold;
-  - add or remove a guardian on the pinned recovery module, and cancel a recovery that waits;
-  - set the engine: remove the listed sessions and enable the listed sessions in one call (Start, a key rotation, a new
-    policy version);
+  - add a guardian with a guardian threshold, enabling the pinned recovery module first when it is not enabled;
+  - remove a guardian with a guardian threshold (0 only for the last guardian);
+  - cancel a recovery, on the chains where one waits (a leg where none waits succeeds with no call);
+  - set the engine (OA-12, OA-25);
   - stop the engine (OA-13).
-- **OA-10** Calls go out as `CALL` with zero value through `execTransactionFromModule`. Never `DELEGATECALL`, never a
-  target outside the Safe itself, the pinned SmartSession, the pinned ERC-7484 registry (the Safe's own
-  self-attestation, as today's enable flow does) and the pinned recovery module.
+- **OA-10** Calls go out as `CALL` with zero value through `execTransactionFromModule`. Never `DELEGATECALL`. Targets
+  are only: the Safe itself (the owner functions above and `enableModule` of the pinned recovery module), the pinned
+  SmartSession, the pinned ERC-7484 registry (OA-27) and the pinned recovery module.
 - **OA-11** The module has no owner, admin, pause or upgrade. It is deployed with CREATE2 through the canonical
-  deterministic deployer with chain-independent init code, so one address means one code on Base, Monad and
-  Ethereum.
+  deterministic deployer (`0x4e59b44847b379578588920cA78FbF26c0B4956C`) with chain-independent init code, so one
+  address means one code on Base, Monad and Ethereum.
 
 ### Engine operations
 
-- **OA-12** Set engine is atomic on each chain: the old session is gone only if the new one is on.
-- **OA-13** Stop removes the Mamoru session and revokes its ENABLE signatures (`revokeEnableSignature`, which bumps
-  the SmartSession nonce that `removeSession` leaves alone) in the same leg, on every chain where the account has a
-  session. A Safe without the module (a V4 remote) gets its own owner transaction in the same screen. The operator
-  pauses the account the moment the authorization arrives. The app reports the account stopped only when every chain
-  reads back no session (spec 010).
+- **OA-12** Set engine leaves exactly the listed sessions live on that chain: every other live session (SmartSession
+  `getPermissionIDs`) has its ENABLE signatures revoked and is removed, in the same leg as the enable.
+- **OA-25** The engine fields are typed in the signed message: the session keys and the policy contracts of every
+  session to enable, and the hash of their canonical `abi.encode`. The module refuses a session whose validator is not
+  the pinned OwnableValidator, whose signer or policies are not in those lists, or whose id is also removed by the same
+  leg.
+- **OA-27** Set engine's registry calls are the Safe's self-attestation only: `trustAttesters(1, [the Safe])`, and
+  `attest` for the listed policies the Safe has not attested yet. They replace any trust in another attester.
+- **OA-13** Stop revokes ENABLE signatures and removes every live session in one leg, on every chain where the
+  account has a session.
+- **OA-29** A Safe without the module (a V4 remote) is stopped by its own owner transaction, listed on the same screen.
+- **OA-30** The operator pauses the account as soon as a Stop authorization arrives.
+- **OA-31** The app reports the account stopped only when every chain reads back no live session (spec 010).
+- **OA-28** A Stop sent as an ordinary Safe transaction (today's path, or by the owner with Mamoru off) also raises
+  the module nonce, so no pending set-engine authorization can start the engine again.
 
 ### Signers
 
@@ -145,14 +167,18 @@ Read while counting. They stand on their own and get their own tickets; this spe
 - **OA-15** The app refuses a key that is already an owner, under either signer kind. The two-method rule counts
   distinct keys, not owner addresses.
 - **OA-16** Replacing the first passkey adds a factory signer and removes the shared signer. The module never
-  reconfigures the shared signer, because that takes a `DELEGATECALL`.
+  reconfigures the shared signer, because that takes a `DELEGATECALL`. The shared signer's stored key stays in the
+  Safe's storage, but `ownersHash` reads it only while the shared signer is an owner (`MamoruActionPolicyV4.sol:642`),
+  so it leaves no trace in the owner state.
 
 ### Operation record and chains
 
-- **OA-17** The app stores the signed bytes, the digest and every leg before any submission (constitution XI). Each leg
+- **OA-17** The app prepares at most one owner operation per account at a time, and stores the signed bytes, the
+  digest and every leg before any submission (constitution XI). Each leg
   goes `authorized` → `submitted` → `confirmed` → `verified`, or `expired`, or `failed` with proof. The user sees one
   result. It reads "done" only when every leg is verified.
-- **OA-18** A removed signer is not reported removed while it still owns a Safe of the account that holds money.
+- **OA-18** A removed signer is not reported removed while it still owns any Safe of the account, empty siblings
+  included; only a drained V4 remote that owner-move has replaced is excluded.
 - **OA-19** After an owner operation is verified on every chain, readiness is restored with no approval: a sibling
   gets a new `announceReady`; a V4 remote is renewed by owner-move, as today (plan, "V4 and owner changes").
 - **OA-20** New accounts get the module in their Safe setup. An existing account enables it once per chain, in the next
@@ -161,8 +187,9 @@ Read while counting. They stand on their own and get their own tickets; this spe
 ### Wallets and walkaway
 
 - **OA-21** A wallet owner signs the same typed data, whatever chain it is connected to.
-- **OA-22** Walkaway (constitution X): the app can export a signed authorization, and anyone can submit its legs from
-  any wallet, with Mamoru, the Worker and the operator off.
+- **OA-22** Walkaway (constitution X): the app exports a signed authorization as a file holding, per leg, the target,
+  the calldata and the chain. Anyone can submit it with any wallet, `cast`, or a self-contained HTML page kept in the
+  repo and opened locally, with Mamoru, the Worker and the operator off.
 
 ## Out of scope
 

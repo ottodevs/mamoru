@@ -29,53 +29,73 @@ chains (dependencies, OAS-62), so the code is too.
 ### Signed message
 
 ```text
-EIP712Domain(string name,string version,address verifyingContract)          // no chainId (OA-03)
-OwnerOp(uint8 kind,address subject,address other,uint256 threshold,bytes32 ownersHash,
+EIP712Domain(string name,string version,address verifyingContract)       // "Mamoru Owner Ops", "1"; no chainId
+OwnerOp(string action,address subject,address other,uint256 threshold,bytes32 ownersHash,
         uint48 issuedAt,uint48 validUntil,Leg[] legs)
-Leg(uint256 chainId,address safe,uint256 nonce,bytes32 engine)
+Leg(uint256 chainId,address safe,uint256 nonce,Engine engine)
+Engine(address[] sessionKeys,address[] policies,bytes32 sessionsHash)
 ```
 
-- `kind`: add owner, remove owner, swap owner, change threshold, add guardian, remove guardian, cancel recovery, set
-  engine, stop engine.
-- `subject` and `other`: the owner (or guardian) the operation is about; `other` is the old owner of a swap. Zero when
-  unused. The same on every leg (OA-05).
-- `threshold`: the resulting threshold, also for add and remove.
-- `ownersHash`: the starting owner state, V4's formula (`MamoruRemoteSafe.ownersHash`), so a converged account also
-  passes V4's readiness.
-- `issuedAt`, `validUntil`: `validUntil − issuedAt ≤ 24 h`, `issuedAt ≤ now ≤ validUntil` (OA-06).
-- `Leg.engine`: for set engine and stop engine, `keccak256` of the leg's engine data (session ids to remove, sessions to
-  enable, the self-attestation records); zero otherwise.
+| `action` | `subject` | `other` | `threshold` | `engine` |
+|---|---|---|---|---|
+| "add owner" | new owner | 0 | resulting threshold | empty |
+| "remove owner" | owner removed | 0 | resulting threshold | empty |
+| "swap owner" | new owner | old owner | 0 | empty |
+| "change threshold" | 0 | 0 | new threshold | empty |
+| "add guardian" | guardian | 0 | resulting guardian threshold | empty |
+| "remove guardian" | guardian | 0 | resulting guardian threshold (0 only for the last) | empty |
+| "cancel recovery" | 0 | 0 | 0 | empty |
+| "set engine" | 0 | 0 | 0 | session keys, policies, hash of `abi.encode(Session[])` |
+| "stop engine" | 0 | 0 | 0 | empty |
+
+- `action` is a string so a wallet shows it; the module refuses any string outside the table (OA-09).
+- Unused fields are zero or empty, or the leg is refused (OA-05a).
+- `ownersHash` is V4's formula (`MamoruRemoteSafe.ownersHash`), so a converged account also passes V4's readiness.
+- `issuedAt` and `validUntil`: OA-06. The window bounds the authorization's width, not how long ago it was signed: a
+  compromised front can still post-date both (threats.md).
+- `Engine` puts what a wallet owner needs to see in typed fields: which keys get a session and which policy
+  contracts bind them. A passkey shows nothing, as today.
 
 ### `execute(op, legIndex, signatures, engineData)`
 
-1. Time: OA-06. Legs strictly increasing by chain id (OA-03).
+0. Non-reentrant (OA-24). V4 already uses a reentrancy guard on Monad and the contracts build for Cancun
+   (`contracts/action-policy/foundry.toml`), so transient storage is available on the three chains.
+1. Time (OA-06). Legs strictly increasing by chain id (OA-03). Unused fields zero (OA-05a).
 2. `leg = op.legs[legIndex]`; `leg.chainId == block.chainid`; the Safe has this module enabled; `leg.nonce` equals
    the Safe's module nonce.
-3. The Safe's current owner state hashes to `op.ownersHash` (OA-04).
-4. Every signature's `v` is 0, 27 or 28 (OA-02). Then `Safe(leg.safe).checkSignatures(digest, preimage, signatures)`,
-   with `preimage = 0x1901 ‖ domainSeparator ‖ structHash`. Contract owners get `preimage`; the passkey signers verify
-   over `keccak256(preimage)`, which is the digest the passkey signed.
-5. Nonce + 1.
-6. The calls of `kind` (below), each `execTransactionFromModule(target, 0, data, CALL)` and required to return true.
-7. Postconditions (OA-07). Any failure reverts the leg, nonce included.
+3. Engine binding: for "set engine", `keccak256(engineData) == leg.engine.sessionsHash`, the decoded sessions use the
+   pinned OwnableValidator with one signer from `sessionKeys`, every policy is in `policies`, and no enabled id is also
+   a live id to remove (OA-25). For every other action, `engineData` is empty and `leg.engine` is empty.
+4. The Safe's current owner state hashes to `op.ownersHash` (OA-04).
+5. Signature slots (OA-02a): `t = getThreshold()`, `t > 0`, `signatures.length >= 65·t`, and for `i < t` the byte at
+   `65·i + 64` is 0, 27 or 28. Then `Safe(leg.safe).checkSignatures(digest, preimage, signatures)`, with
+   `preimage = 0x1901 ‖ domainSeparator ‖ structHash`. Contract owners get `preimage`; the passkey signers verify over
+   `keccak256(preimage)`, which is the digest the passkey signed (T1 proves it on forks).
+6. Nonce + 1 (OA-07).
+7. The calls of `action` (below), each `execTransactionFromModule(target, 0, data, CALL)` and required to return
+   true.
+8. Postconditions (OA-23). Any failure reverts the leg, nonce included.
 
-`bumpNonce()`: callable only by a Safe on itself (OA-08). `digest(op)` and `ownersHashOf(safe)` are views the app uses.
+`bumpNonce()`: callable only by a Safe on itself (OA-08). Views for the app: `digest(op)`, `ownersHashOf(safe)`,
+`nonceOf(safe)`.
 
 ### Calls per kind
 
-| Kind | Calls from the Safe | Postcondition |
+| Action | Calls from the Safe | Postcondition |
 |---|---|---|
-| add owner | `addOwnerWithThreshold(subject, threshold)` | owner, threshold |
+| add owner | `addOwnerWithThreshold(subject, threshold)` | `subject` is owner, threshold |
 | remove owner | `removeOwner(prev, subject, threshold)`, `prev` found by walking `getOwners()` | not owner, threshold |
-| swap owner | `swapOwner(prev, other, subject)` | `subject` in, `other` out |
+| swap owner | `swapOwner(prev, other, subject)` | `subject` in, `other` out, threshold unchanged |
 | change threshold | `changeThreshold(threshold)` | threshold |
-| add / remove guardian | recovery module `addGuardianWithThreshold` / `revokeGuardianWithThreshold` (`prev` found on chain) | guardian set |
-| cancel recovery | recovery module `cancelRecovery()` | no recovery waits |
-| set engine | for each listed id: `revokeEnableSignature`, then `removeSession` if enabled; registry `trustAttesters` and `attest` for the listed policy records (today's enable flow, `packages/account/one-auth/index.ts:379`); `enableSessions(listed)` | removed ids off, enabled ids on |
-| stop engine | for each listed id: `revokeEnableSignature`, then `removeSession` if enabled | every listed id off |
+| add guardian | `enableModule(recovery module)` if not enabled; `addGuardianWithThreshold(subject, threshold)` | module enabled, guardian, guardian threshold |
+| remove guardian | `revokeGuardianWithThreshold(prev, subject, threshold)`, `prev` found on chain | not guardian, guardian threshold |
+| cancel recovery | `cancelRecovery()` only if a recovery waits on this Safe | no recovery waits |
+| set engine | for each live id not listed: `revokeEnableSignature`, `removeSession`; registry `trustAttesters(1, [safe])` and `attest` for each listed policy not yet attested by the Safe (OA-27); `enableSessions(decoded)` | live ids are exactly the enabled ones; each removed id's SmartSession nonce moved |
+| stop engine | for each live id: `revokeEnableSignature`, `removeSession` | no live id; each removed id's nonce moved |
 
-T1 checks whether a Safe that already self-attested needs the registry calls again; if not, set engine skips them when
-the records exist.
+The set-engine postcondition is what `MamoruMigrationCheck.assertMigrated` asserts today (only `keep` live, old ids'
+nonces past their value before), read inline, so the module does not call it. T1 checks how the registry answers
+`attest` for a record the Safe already attested, and the module skips that call when the record exists.
 
 ### Size and cost
 
@@ -95,18 +115,20 @@ submission, a timeout reconciles the same leg, `failed` needs proof.
 ### Flow
 
 1. The app asks the Worker to prepare an operation from typed arguments (for example "add this key").
-2. The Worker reads each chain (owners, nonce, module enabled, sessions), refuses divergent owner states, builds the
-   operation and its digest, and stores it as `prepared`.
+2. The Worker reads each chain (owners, nonce, module enabled, live sessions), refuses divergent owner states, builds
+   the operation with `issuedAt` and `validUntil` (OA-06) and its digest, and stores it as `prepared`.
 3. The app shows the operation in plain words and asks for one approval: a passkey assertion with the digest as
    challenge, or `eth_signTypedData_v4` for a wallet. A threshold of 2 asks the second signer the same way.
-4. The Worker rebuilds the operation from the typed arguments and the chains again, compares, and stores the signature
-   (`authorized`).
+4. The Worker rebuilds the operation from the typed arguments, the same `issuedAt` and `validUntil`, and a fresh read
+   of the chains, compares it with what was signed, and stores the signature (`authorized`). This catches a
+   compromised front, not a compromised Worker (threats.md).
 5. Each chain's operator simulates its leg and submits it from its relayer (`submitted`, `confirmed`), then reads the
    postcondition back (`verified`).
 6. When every leg is verified: readiness (below), and the app reports done.
 
-The export button gives the operation and its signature as a JSON file; a static page in the repo (`apps/mamoru-app`
-public route) submits it from any wallet (OA-22).
+Walkaway (OA-22): the export is a JSON file with, per leg, the chain id, the target (the module), the calldata of
+`execute` and the value 0. `scripts/walkaway/owner-ops-submit.html` is a self-contained page in the repo, with no network call
+but the wallet's, that reads the file and sends each leg; `cast send` works too.
 
 ### Signers
 
@@ -123,6 +145,14 @@ equals the one recorded when the remote was registered and announced (`MamoruAct
 
 - **Siblings** (the account's own address on another chain): after an owner operation is verified on every chain,
   anyone calls `announceReady` on the home chain and the sibling's session relays the CCTP message. No approval.
+- **A new sibling starts with the original owners.** Its address is the account's original initializer, so it is
+  deployed with the owners the account had at creation, whatever they are now. Then:
+  - if an original owner is still an owner, it signs one operation with a single leg for the new sibling, from the
+    sibling's own owner state, to bring it to the current owners (one approval, once);
+  - if every original owner was removed, and in particular if one was removed because it leaked, the sibling must not
+    be deployed: whoever holds that key would own it. That chain gets no sibling (a remote, or nothing).
+  For existing accounts the original initializer does not hold the module, so the sibling enables it in that same
+  first owner transaction.
 - **V4 remotes** (another address, derived by V4): the address is CREATE2 over an initializer that holds the owners,
   with a salt that holds `ownersHash` (`MamoruActionPolicyV4.sol:690-694`). After any owner change the old remote can
   never be announced again; it can still send everything home with no readiness check. Owner-move
@@ -137,10 +167,11 @@ equals the one recorded when the remote was registered and announced (`MamoruAct
   enabled once, they take a leg like a sibling.
 
 Recommendation for the next policy version, for the owner of the product to decide (spec open question 3): no new
-derived remotes. A new chain gets a sibling at the account's own address, made with the account's own initializer,
-which includes the module from OA-20. A sibling keeps its address across owner changes, needs only a new
-announcement, takes every leg including Stop, and never closes positions because a signer was added. Spec 014 already
-brings Monad money home, so few remotes would remain to migrate.
+derived remotes where a sibling is safe. A new chain gets a sibling at the account's own address, made with the
+account's own initializer, which includes the module from OA-20. A sibling keeps its address across owner changes,
+needs only a new announcement, takes every leg including Stop, and never closes positions because a signer was added.
+The exception is the account whose original owners are all gone (above): it keeps a derived remote, or skips that
+chain. Spec 014 already brings Monad money home, so few remotes would remain to migrate.
 
 ## Migration of existing accounts
 
@@ -182,5 +213,5 @@ in owner flows (`chainId !== 1` in the sibling builder, Base-pinned recovery and
 | Signer factory pinned on Base only | registry | pinned on the three chains (T0) |
 | Recovery module outside the registry | `guardian/module.ts` | moved into the registry once the Monad prestate is pinned again |
 | Older policy and contract generations | `packages/policy/src` v1–v8, V1–V3 and PauseGate contracts | T9 lists which live sessions still name each; each generation goes when its last session does |
-| Wallet connect on Base only | `wallet-connect.ts:15` | not needed for signing (OA-21); kept |
+| Wallet connect on Base only | `wallet-connect.ts:15` | the module's typed data needs no chain switch (OA-21), but the per-chain fallback (a chain without the module, a V4 remote's Stop, Coinbase Wallet before T5) signs Safe transactions whose domain holds the chain id: T6 widens `optionalChains` to the account's chains |
 | Scratch files | `apps/mamoru-app/shot-*.tmp.mjs` | removed in a cleanup PR |
