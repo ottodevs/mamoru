@@ -117,7 +117,7 @@ Read while counting. They stand on their own and get their own tickets; this spe
 - **OA-07** A leg consumes the Safe's module nonce before any call; any failure reverts the whole leg, nonce included.
 - **OA-08** The Safe itself can raise its module nonce, which voids every pending authorization on that chain.
 - **OA-23** After its calls, a leg reads back what its kind changed: owners and threshold, guardians and guardian
-  threshold, or the live session ids.
+  threshold, that no recovery waits, or the live session ids.
 - **OA-24** `execute` cannot be re-entered, so a policy contract or a Safe guard called during a leg cannot start
   another leg.
 
@@ -143,12 +143,13 @@ Read while counting. They stand on their own and get their own tickets; this spe
 
 ### Engine operations
 
-- **OA-12** Set engine leaves exactly the listed sessions live on that chain: every other live session (SmartSession
-  `getPermissionIDs`) has its ENABLE signatures revoked and is removed, in the same leg as the enable.
+- **OA-12** Set engine leaves exactly the listed sessions live on that chain: every session live before the leg
+  (SmartSession `getPermissionIDs`) has its ENABLE signatures revoked and is removed, in the same leg as the enable.
 - **OA-25** The engine fields are typed in the signed message: the session keys and the policy contracts of every
-  session to enable, and the hash of their canonical `abi.encode`. The module refuses a session whose validator is not
-  the pinned OwnableValidator, whose signer or policies are not in those lists, or whose id is also removed by the same
-  leg.
+  session to enable, and the hash of their canonical `abi.encode`.
+- **OA-25a** The module refuses a session that is not the pinned OwnableValidator with exactly one signer from the
+  signed keys and threshold 1, that names a policy outside the signed list in any of its policy arrays, or whose id is
+  live before the leg or repeated in the same leg. A new session therefore always has a fresh salt.
 - **OA-27** Set engine's registry calls are the Safe's self-attestation only: `trustAttesters(1, [the Safe])`, and
   `attest` for the listed policies the Safe has not attested yet. They replace any trust in another attester.
 - **OA-13** Stop revokes ENABLE signatures and removes every live session in one leg, on every chain where the
@@ -173,8 +174,8 @@ Read while counting. They stand on their own and get their own tickets; this spe
 
 ### Operation record and chains
 
-- **OA-17** The app prepares at most one owner operation per account at a time, and stores the signed bytes, the
-  digest and every leg before any submission (constitution XI). Each leg
+- **OA-17** The app prepares at most one owner operation per account at a time, except Stop, which supersedes a
+  pending one; it stores the signed bytes, the digest and every leg before any submission (constitution XI). Each leg
   goes `authorized` → `submitted` → `confirmed` → `verified`, or `expired`, or `failed` with proof. The user sees one
   result. It reads "done" only when every leg is verified.
 - **OA-18** A removed signer is not reported removed while it still owns any Safe of the account, empty siblings

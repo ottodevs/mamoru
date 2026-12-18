@@ -30,7 +30,8 @@ reviewer per round, recorded with `bun run verdict`.
 - **T2 Module.** OA-01 to OA-13, OA-23 to OA-28. OAS-04 to OAS-16, OAS-20 to OAS-29. `contracts/owner-ops/src/MamoruOwnerOps.sol`
   and its unit and fork tests. Under 12 KB runtime; CREATE2 deploy script with chain-independent init code and an
   `EXPECTED` address check. Must not: add an owner, admin, pause, upgrade or any call target outside OA-10.
-- **T3 Stop and set engine on forks.** OA-12, OA-13. OAS-25, OAS-26. With a real V4 session and a signed, unsent
+- **T3 Stop and set engine on forks.** OA-12, OA-13, OA-25, OA-25a, OA-27, OA-28. OAS-25 to OAS-25c, OAS-26,
+  OAS-26c, OAS-26d. With a real V4 session and a signed, unsent
   ENABLE payload. Must not: change V4.
 
 ## Product
@@ -39,7 +40,7 @@ reviewer per round, recorded with `bun run verdict`.
   export format, and parity tests against Solidity. Must not: import any new dependency.
 - **T5 Wallet checks.** OA-21. OAS-80, OAS-81, recorded in `results/`. Must not: enable wallet owners on the module
   before MetaMask and Rabby pass; Coinbase Wallet stays on per-chain transactions until it passes.
-- **T6 App, Worker and operator.** OA-15, OA-17 to OA-20, OA-28 to OA-31. OAS-40 to OAS-47. The owner-operation
+- **T6 App, Worker and operator.** OA-15, OA-17 to OA-20, OA-28 to OA-31. OAS-26b, OAS-40 to OAS-47. The owner-operation
   flow, the D1 tables, `checkOwnerOp`, per-chain leg submission and verification, Stop on every chain (module legs and
   per-chain transactions for V4 remotes), the module nonce in every ordinary Stop, export and
   `scripts/walkaway/owner-ops-submit.html`, the sibling rule for changed owners, and `optionalChains` widened to the

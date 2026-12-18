@@ -44,7 +44,7 @@ EOA owner, a factory signer, a threshold of 2 and the recovery module with one g
 | OAS-24b | the recovery module not enabled on Ethereum | "add guardian, guardian threshold 1" | the leg enables the pinned module, then adds the guardian; same guardian set on the three forks | OA-09, OA-10 |
 | OAS-24c | one guardian | "remove guardian, guardian threshold 0" / a threshold of 0 with guardians left | succeeds / refused | OA-09 |
 | OAS-25 | a V4 session on each fork | "set engine": the V4 session replaced by a new one | atomic on each fork; live ids are exactly the new one; with a failing enable, the old session stays | OA-12, OA-23 |
-| OAS-25b | a set engine whose `engineData` does not hash to the signed value; one with a session on another validator; one with a key or policy outside the signed lists; one that enables an id it also removes | sent | all refused | OA-25 |
+| OAS-25b | a set engine whose `engineData` does not hash to the signed value; one with a session on another validator; one with OwnableValidator threshold 0 or two signers; one with a key outside the signed list; one with an unlisted policy in `userOpPolicies`, in an action, or in `erc7739Policies`; one that enables an id already live; one that repeats an id | sent | all refused | OA-25, OA-25a |
 | OAS-25c | a Safe that trusts the Rhinestone attester | set engine | after the leg, the Safe trusts only itself; no attester other than the Safe can be set | OA-27 |
 | OAS-26 | an active session and a signed, unsent ENABLE payload on one fork | Stop | both dead: no live id, and the ENABLE payload fails its nonce | OA-13 |
 | OAS-26b | a variant with a V4 remote on Monad (no module) | Stop on the app | the screen lists the module legs and one owner transaction for the remote; stopped only when the three read back no live id | OA-29, OA-31 |
@@ -64,8 +64,8 @@ EOA owner, a factory signer, a threshold of 2 and the recovery module with one g
 | OAS-43 | Mamoru's Worker and operator off | the owner submits an exported authorization from a plain wallet | every leg succeeds | OA-22 |
 | OAS-44 | a new account | sign-up | the module is in the setup; no migration step later | OA-20 |
 | OAS-45 | an existing account | its next owner transaction on each chain | it also enables the module | OA-20 |
-| OAS-46 | an account that added a second passkey after creation, original passkey still an owner | a new sibling is deployed on a fork | it starts with the original owners; one single-leg operation signed by the original passkey brings it to the current owners and enables the module | plan, siblings |
-| OAS-47 | an account whose original passkey was removed | a new sibling is requested | the Worker refuses to deploy it | plan, siblings |
+| OAS-46 | an account that added a second passkey after creation, no original owner removed | a new sibling is deployed on a fork | it starts with the original owners; one ordinary Safe transaction signed by the original passkey adds the new owner and enables the module; its owner state then equals the account's | plan, siblings |
+| OAS-47 | an account created with two owners, one of them later removed | a new sibling is requested | the Worker refuses to deploy it | plan, siblings |
 | OAS-48 | `ownersHash`, the digest and the leg encoding | computed in TypeScript and in Solidity for the same inputs | equal | OA-03, OA-04 |
 
 ## Infrastructure checks (live RPC, read only)

@@ -63,9 +63,10 @@ Engine(address[] sessionKeys,address[] policies,bytes32 sessionsHash)
 1. Time (OA-06). Legs strictly increasing by chain id (OA-03). Unused fields zero (OA-05a).
 2. `leg = op.legs[legIndex]`; `leg.chainId == block.chainid`; the Safe has this module enabled; `leg.nonce` equals
    the Safe's module nonce.
-3. Engine binding: for "set engine", `keccak256(engineData) == leg.engine.sessionsHash`, the decoded sessions use the
-   pinned OwnableValidator with one signer from `sessionKeys`, every policy is in `policies`, and no enabled id is also
-   a live id to remove (OA-25). For every other action, `engineData` is empty and `leg.engine` is empty.
+3. Engine binding: for "set engine", `keccak256(engineData) == leg.engine.sessionsHash`; each decoded session uses
+   the pinned OwnableValidator with init data of threshold 1 and one owner from `sessionKeys`; every policy in
+   `userOpPolicies`, in each action's `actionPolicies` and in `erc7739Policies` is in `policies`; no decoded id is live
+   on the Safe or repeated (OA-25a). For every other action, `engineData` is empty and `leg.engine` is empty.
 4. The Safe's current owner state hashes to `op.ownersHash` (OA-04).
 5. Signature slots (OA-02a): `t = getThreshold()`, `t > 0`, `signatures.length >= 65·t`, and for `i < t` the byte at
    `65·i + 64` is 0, 27 or 28. Then `Safe(leg.safe).checkSignatures(digest, preimage, signatures)`, with
@@ -90,7 +91,7 @@ Engine(address[] sessionKeys,address[] policies,bytes32 sessionsHash)
 | add guardian | `enableModule(recovery module)` if not enabled; `addGuardianWithThreshold(subject, threshold)` | module enabled, guardian, guardian threshold |
 | remove guardian | `revokeGuardianWithThreshold(prev, subject, threshold)`, `prev` found on chain | not guardian, guardian threshold |
 | cancel recovery | `cancelRecovery()` only if a recovery waits on this Safe | no recovery waits |
-| set engine | for each live id not listed: `revokeEnableSignature`, `removeSession`; registry `trustAttesters(1, [safe])` and `attest` for each listed policy not yet attested by the Safe (OA-27); `enableSessions(decoded)` | live ids are exactly the enabled ones; each removed id's SmartSession nonce moved |
+| set engine | for each id live before the leg: `revokeEnableSignature`, `removeSession`; registry `trustAttesters(1, [safe])` and `attest` for each listed policy not yet attested by the Safe (OA-27); `enableSessions(decoded)` | live ids are exactly the enabled ones; each removed id's SmartSession nonce moved |
 | stop engine | for each live id: `revokeEnableSignature`, `removeSession` | no live id; each removed id's nonce moved |
 
 The set-engine postcondition is what `MamoruMigrationCheck.assertMigrated` asserts today (only `keep` live, old ids'
@@ -146,13 +147,13 @@ equals the one recorded when the remote was registered and announced (`MamoruAct
 - **Siblings** (the account's own address on another chain): after an owner operation is verified on every chain,
   anyone calls `announceReady` on the home chain and the sibling's session relays the CCTP message. No approval.
 - **A new sibling starts with the original owners.** Its address is the account's original initializer, so it is
-  deployed with the owners the account had at creation, whatever they are now. Then:
-  - if an original owner is still an owner, it signs one operation with a single leg for the new sibling, from the
-    sibling's own owner state, to bring it to the current owners (one approval, once);
-  - if every original owner was removed, and in particular if one was removed because it leaked, the sibling must not
-    be deployed: whoever holds that key would own it. That chain gets no sibling (a remote, or nothing).
-  For existing accounts the original initializer does not hold the module, so the sibling enables it in that same
-  first owner transaction.
+  deployed with the owners and threshold the account had at creation, whatever they are now.
+  - A sibling is deployed only if no original owner has been removed from the account. Otherwise a removed key,
+    perhaps a leaked one, would own it; that chain gets no sibling (a remote, or nothing).
+  - It then converges with one ordinary Safe transaction on that chain, signed by the original owners at the original
+    threshold: `MultiSendCallOnly` with the owner and threshold changes since creation and `enableModule` of the
+    module when the initializer lacks it. Not a module leg: the module may not be enabled there yet, and one leg
+    carries one owner change.
 - **V4 remotes** (another address, derived by V4): the address is CREATE2 over an initializer that holds the owners,
   with a salt that holds `ownersHash` (`MamoruActionPolicyV4.sol:690-694`). After any owner change the old remote can
   never be announced again; it can still send everything home with no readiness check. Owner-move
