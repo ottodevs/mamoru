@@ -131,6 +131,10 @@ account keys are shortened to 8 chars. Example (values illustrative):
   not have the block). A rejected range is read whole by the next provider; when none is accepted the
   review fails with `OBS_RPC_UNAVAILABLE`. A rising `no_witness` means reviews are failing for lack of a
   second provider that answers.
+- **History capped** (`rpc.historyCapped`, by component then provider label, since boot, in memory only,
+  otto/mamoru#608): history ranges (more than 4 requests of that provider) a provider with a quota was not asked for,
+  because the component had spent `MAMORU_HISTORY_CAP` requests there this hour. A rising count names the loop whose
+  history waits; see `docs/process/rpc-providers.md`.
 - **Provider states and budgets** (otto/mamoru#418, #420): `rpc.providers` lists each provider of each proxy by
   host-free label as `ok`, `burst_limited` (10 s), `failing` (30 s) or `exhausted` (until its quota resets);
   `rpc.quota` keeps the exhausted ones with their next recheck. `rpc.budget` has one row per endpoint (`scope: endpoint`, with the first 8 hex of its id as `endpoint` and `removed: true` when it is no longer configured but used this cycle: its own use, and its cap when its label has one) and one per provider domain with a cap (`scope: domain`: the sum of its endpoints) in its

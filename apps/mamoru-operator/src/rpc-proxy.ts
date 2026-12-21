@@ -12,6 +12,7 @@ import { budgetWeights, type BudgetLeft } from './rpc-budget.ts'
 import { BlockClock, CLOCK_MS, CLOCK_TOLERANT, SAFE_HEADER_TTL_MS, TAG_CLOCK_MS, clockTag, type ClockStats } from './block-clock.ts'
 import { ChainTail, receiptsAgree, type ChainTailConfig, type TailStats } from './chain-tail.ts'
 import { SHADOW_REFUSAL, shadowRefuses } from './shadow.ts'
+import { HISTORY_CAPPED, HISTORY_CAPPED_CODE, HistoryCap, isHistory, type HistoryCapConfig } from './history-cap.ts'
 
 type Req = { jsonrpc: '2.0'; id: unknown; method: string; params?: any[] }
 
@@ -430,6 +431,13 @@ export type RpcProxyOptions = {
    * of every provider by requests broke all Monad observations (a provider's table range, drpc 10000, is not its plan's).
    */
   keyedLogMaxRequests?: bigint
+  /**
+   * otto/mamoru#608: the history cap (history-cap.ts). A provider with a quota (a budget in the counters, #601, or a keyed
+   * fallback), wherever it sits (upstream, trusted, fallback), spends at most this many requests on history ranges per
+   * component per window; past it the range goes to the other providers, or is refused (never an empty list). Absent or
+   * null: no cap (the side proxies, tests). The boot passes historyCapFromEnv() to the main proxy.
+   */
+  historyCap?: HistoryCapConfig | null
   /** Review of #398: an eth_getLogs request's deadline (default LOGS_REQUEST_MS, 50 s). */
   logsRequestMs?: number
   /**
@@ -729,6 +737,18 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
   const random = opts.random ?? Math.random
   const budgetOf =
     opts.budget !== undefined ? opts.budget : metrics && typeof metrics.budgetLeft === 'function' ? (label: string, now: number, endpoint: string) => metrics.budgetLeft(label, now, endpoint) : null
+  /**
+   * otto/mamoru#608: the history cap, and the providers it binds: those whose plan a history read could drain, i.e. one
+   * the budget counters hold a budget for (the upstream on Base: MAMORU_RPC_MONTHLY_BUDGET infura.io), or a keyed fallback.
+   */
+  const historyCap = opts.historyCap ? new HistoryCap(opts.historyCap) : null
+  const quotaBound = (url: string, now: number): boolean => trustedFallbacks.includes(url) || standingOf(url, now) !== null
+  /** otto/mamoru#608: a history range `component` did not ask of `url`: counted, and said once per window in the journal. */
+  const noteCapped = (component: Component, url: string, now: number) => {
+    const label = labelOf(url)
+    if (metrics && typeof metrics.recordHistoryCapped === 'function') safeMetrics(() => metrics.recordHistoryCapped(component, label))
+    if (historyCap!.firstCapped(component, label, now)) console.log(`[rpc] ${proxyName}: history reads of ${component} capped on ${label} until ${new Date(historyCap!.until(now)).toISOString()} (${historyCap!.requests} requests a window); deferred, never answered empty`)
+  }
   /** otto/mamoru#420: each provider's standing in its budget; none when unknown, and a counter that throws never stops a read. */
   const standingOf = (url: string, now: number): BudgetLeft | null => {
     if (!budgetOf) return null
@@ -1229,19 +1249,42 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
       .map((p, i) => { const n = requests(p); return { p, i, n, t: tier(p, n) } })
     // Where set, never the keyed fallback for a range that takes it many requests (#367).
     const cap = opts.keyedLogMaxRequests
-    const order = live(cap === undefined ? allowed : allowed.filter((x) => !trustedFallbacks.includes(x.p.url) || x.n <= cap), (x) => x.p.url).sort((a, b) => a.t - b.t || (a.n === b.n ? a.i - b.i : a.n < b.n ? -1 : 1))
+    const keyed = cap === undefined ? allowed : allowed.filter((x) => !trustedFallbacks.includes(x.p.url) || x.n <= cap)
+    // otto/mamoru#608: a history range for a provider with a quota spends this component's window there; a provider whose
+    // window cannot take it is not asked. None left: the read is refused, deferred to a later window, never empty.
+    const component = caller.getStore() ?? 'unlabelled'
+    const capAt = Date.now()
+    const bound = (x: { p: LogProvider; n: bigint }) => historyCap !== null && isHistory(x.n) && quotaBound(x.p.url, capAt)
+    const capped = new Set(keyed.filter((x) => bound(x) && !historyCap!.fits(component, labelOf(x.p.url), x.n, capAt)).map((x) => x.p.url))
+    for (const url of capped) noteCapped(component, url, capAt)
+    const refusal = () => {
+      const message = `eth_getLogs: ${HISTORY_CAPPED} for ${component} on ${[...capped].map(labelOf).join(', ')} until ${new Date(historyCap!.until()).toISOString()}: not read, ask again later`
+      // -32002 (resource unavailable), not 429: a client asking again at once (viem retries a 429) finds the window spent.
+      return Object.assign(new Error(message), { rpc: { code: HISTORY_CAPPED_CODE, message } })
+    }
+    if (capped.size && keyed.every((x) => capped.has(x.p.url))) throw refusal()
+    const order = live(keyed.filter((x) => !capped.has(x.p.url)), (x) => x.p.url).sort((a, b) => a.t - b.t || (a.n === b.n ? a.i - b.i : a.n < b.n ? -1 : 1))
     let last: any = order.length ? null : allSpent(allowed.map((x) => x.p.url), null).error
     // What the caller is told when nothing is accepted: a range that was read but not witnessed says more than a provider being down.
     let unwitnessed: any = null
     // The one request of a minute that asks a spent provider again (see `live`) is one pass, as in raw().
     const probing = order.length === 1 && allowed.every((x) => quota.down(x.p.url))
-    for (const [k, { p }] of (probing ? order : [...order, ...order]).entries()) {
+    for (const [k, x] of (probing ? order : [...order, ...order]).entries()) {
+      const { p } = x
       if (k === order.length && Date.now() + 250 < deadline) await Bun.sleep(250)
       const label = labelOf(p.url)
       try {
         if (Date.now() >= deadline) {
           last ??= { code: -32603, message: 'eth_getLogs: no provider answered within the request deadline' }
           break
+        }
+        // otto/mamoru#608: spent before the provider is asked, every pass (each is that many requests); another read of
+        // the same component may have spent the window since the order was drawn.
+        if (capped.has(p.url)) continue
+        if (bound(x) && !historyCap!.take(component, label, x.n)) {
+          capped.add(p.url)
+          noteCapped(component, p.url, Date.now())
+          continue
         }
         const logs = await verifiedLogs(p, filter, from, to, seen, k < order.length ? retryWindow : null, deadline)
         if (metrics) safeMetrics(() => metrics.recordLogRange(label, 'accepted'))
@@ -1254,6 +1297,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
         if (process.env.MAMORU_RPC_LOG) console.log(`[rpc] eth_getLogs ${label} rejected (${reason}): ${providerWords(last?.message).slice(0, 120)}`)
       }
     }
+    // otto/mamoru#608: a range a capped provider would have served is deferred: the caller is told so, not a provider error.
+    if (capped.size) throw refusal()
     last = unwitnessed ?? last
     throw Object.assign(new Error(String(last?.message ?? 'upstream unavailable')), { rpc: { code: typeof last?.code === 'number' ? last.code : -32603, message: String(last?.message ?? 'upstream unavailable') } })
   }

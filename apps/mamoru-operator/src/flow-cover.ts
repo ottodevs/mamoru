@@ -32,6 +32,7 @@ import type { Snapshot } from './snapshot.ts'
 import type { AccountState, StoredOp } from './state.ts'
 import type { AccountReceiptsWire } from './yield-receipts.ts'
 import { hypersyncLogs, type HyperSyncConfig, type RpcLog } from './hypersync.ts'
+import { historyCapped } from './history-cap.ts'
 
 const TRANSFER = parseAbiItem('event Transfer(address indexed from, address indexed to, uint256 value)')
 const ZERO = '0x0000000000000000000000000000000000000000'
@@ -310,7 +311,9 @@ function sameTransfers(a: readonly TransferLog[], b: readonly TransferLog[]): bo
 /**
  * RPC pages from job.next, at most `pages` x DEPOSIT_PAGE_BLOCKS blocks this tick. A page answered lets the next one
  * be twice as long (up to the tick's blocks); a failed one ends the tick and halves the page (down to
- * BACKFILL_MIN_PAGE_BLOCKS), so a range a provider refuses as too wide is read in smaller pieces.
+ * BACKFILL_MIN_PAGE_BLOCKS), so a range a provider refuses as too wide is read in smaller pieces. otto/mamoru#608: a page
+ * the proxy defers under its history cap also ends the tick, nothing of it kept and job.next where it was (the read is
+ * not covered, and asked again next tick), but keeps its size: the page was not refused for its width.
  */
 async function rpcPages(src: CoverSource, job: FlowBackfillJob, byUsdc: Map<string, CoverAccount[]>, foundAt: string, pages: number): Promise<void> {
   const budget = BigInt(Math.max(0, pages)) * DEPOSIT_PAGE_BLOCKS
@@ -325,7 +328,7 @@ async function rpcPages(src: CoverSource, job: FlowBackfillJob, byUsdc: Map<stri
       try {
         for (const [, group] of byUsdc) await record(src, group, await src.readLogs(group[0]!.usdc, group.map((a) => a.acc.ctx.address as Address), from, to), foundAt)
       } catch (e) {
-        page = page / 2n > BACKFILL_MIN_PAGE_BLOCKS ? page / 2n : BACKFILL_MIN_PAGE_BLOCKS
+        if (!historyCapped(e)) page = page / 2n > BACKFILL_MIN_PAGE_BLOCKS ? page / 2n : BACKFILL_MIN_PAGE_BLOCKS
         throw e
       }
       read += to - from + 1n
@@ -333,7 +336,8 @@ async function rpcPages(src: CoverSource, job: FlowBackfillJob, byUsdc: Map<stri
       page = page * 2n < budget ? page * 2n : budget
     }
   } catch (e) {
-    console.error('[flow-cover] backfill page failed', e instanceof Error ? e.message : String(e))
+    if (historyCapped(e)) console.log(`[flow-cover] backfill page from block ${job.next} deferred: the RPC history cap is spent this hour; read again next tick`)
+    else console.error('[flow-cover] backfill page failed', e instanceof Error ? e.message : String(e))
   }
   job.page = page.toString()
 }

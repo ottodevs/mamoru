@@ -123,6 +123,8 @@ async function buildMetricsPayload(op: Operator, rpcMetrics: RpcMetrics, gitSha:
       last48h: rpc.last48h,
       // eth_getLogs ranges per provider since boot: accepted with a witness, or rejected (no_witness, hash_mismatch, provider_error).
       logRanges: rpc.logRanges,
+      // otto/mamoru#608: history ranges not asked of a provider with a quota (its history cap spent), by component then provider.
+      historyCapped: rpc.historyCapped,
       // The same requests by component (engine reviews, armed watcher, operator, relayer) and method.
       byComponent: rpc.byComponent,
       // otto/mamoru#499: requests answered without any provider (block clock, read cache), by component and method.
