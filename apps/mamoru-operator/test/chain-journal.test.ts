@@ -3,7 +3,7 @@
 // the source's archive (never a keyed provider) with its progress kept across restarts, a new part of a selection (a
 // tokenId) is read alone, and a rollback takes from the journal what it takes from the tail.
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ChainJournal, JournalError, journalModeFromEnv, partsOf } from '../src/chain-journal.ts'
@@ -175,7 +175,7 @@ describe('the tail on a journal', () => {
     // The window (50 blocks) moves past it.
     await run(c, tail, clock, 15)
     tail.learn(history(7), 1_001n)
-    expect(tail.stats().windowStart! > '1003').toBe(true)
+    expect(BigInt(tail.stats().windowStart!) > 1_003n).toBe(true)
     const got = tail.answer(history(7), 1_001n, c.head)
     expect(Array.isArray(got) && got.length).toBe(1)
     expect(tail.stats().journal!.served.logs).toBe(1)
@@ -356,7 +356,8 @@ describe('review round 1', () => {
       mode: 'on',
       transport: src.t,
       windowBlocks: 50n,
-      journal: { db, mode: 'on' },
+      // Review #628: shadow, the only mode the archive runs in (in `on` this held trivially).
+      journal: { db, mode: 'shadow' },
       // The keyed providers never confirm the tail's hash: the witness stops the tail.
       keyed: { hash: async () => word('f', 1), safe: async () => c.head, finalized: async () => c.head - 10n },
       now: () => t,
@@ -635,5 +636,122 @@ describe('HyperSync dead (otto/mamoru#606)', () => {
     expect(st.journal!.archive).toMatchObject({ errors: 1, dead: false, filled: 2, queued: 0 })
     expect(db.logsIn([NPM], 100n, 4_999n).map((l) => BigInt(l.blockNumber))).toEqual([200n])
     db.close()
+  })
+})
+
+describe('review round 1 (#628)', () => {
+  test('a restart keeps the rollback anchors below the cursor; a reorg under the resumed window keeps what it re-reads, served in on', async () => {
+    const path = join(tmp(), 'j.sqlite')
+    const c = chain(1_000n)
+    const db = ChainJournal.open(path, 8453)
+    const { tail, clock } = tailOver(c, db)
+    await tail.tick()
+    tail.learn(history(7), 1_001n)
+    c.collect(1_003n, 7)
+    await run(c, tail, clock, 10)
+    tail.stop()
+    db.close()
+    const saved = c.head
+    const anchorsBelow = (d: ChainJournal, n: bigint) => d.blocksFrom(n - 64n).filter((b) => b.anchor && b.n < n).map((b) => b.n)
+
+    const db2 = ChainJournal.open(path, 8453)
+    const before = anchorsBelow(db2, saved)
+    expect(before.length).toBeGreaterThan(4)
+    const k = { t: clock.t + 60_000 }
+    const { tail: t2 } = tailOver(c, db2, { now: k })
+    c.head += 2n
+    k.t += 20_000
+    await t2.tick()
+    expect(t2.stats().resumed).toBe(1)
+    // The resumed selection (covered, asked within its TTL) is served in `on` from the journal below the new window.
+    const resumed = t2.answer(history(7), 1_001n, BigInt(t2.stats().cursor!))
+    expect(Array.isArray(resumed) && resumed.map((l) => BigInt(l.blockNumber))).toEqual([1_003n])
+    // The anchors a second restart would probe are still in the journal after the first commit.
+    expect(anchorsBelow(db2, saved)).toEqual(before)
+
+    // A reorg under the resumed window's start: back to an anchor below the old cursor, which the journal keeps.
+    c.reorg(saved - 3n, 'b')
+    c.collect(saved - 1n, 7)
+    c.head += 5n
+    k.t += 20_000
+    await t2.tick()
+    const m = BigInt(t2.stats().cursor!)
+    expect(m < saved - 3n).toBe(true)
+    expect(db2.hashOf(m)).toBe(c.hash(m))
+    c.head += 5n
+    k.t += 20_000
+    await t2.tick()
+    expect(BigInt(t2.stats().cursor!)).toBe(c.head)
+    // What the advance re-read under the window's start stays, and the new branch's log is served.
+    expect(db2.hashOf(m + 1n)).toBe(c.hash(m + 1n))
+    const got = t2.answer(history(7), 1_001n, c.head)
+    expect(Array.isArray(got) && got.map((l) => BigInt(l.blockNumber))).toEqual([1_003n, saved - 1n])
+    db2.close()
+  })
+
+  test('a journal read that fails falls back as without a journal: no throw, no empty answer, the providers answer', async () => {
+    const alerts: string[] = []
+    const err = console.error
+    console.error = (...a: unknown[]) => void alerts.push(a.map(String).join(' '))
+    try {
+      const c = chain(1_000n)
+      const db = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
+      const { tail, clock } = tailOver(c, db)
+      await tail.tick()
+      tail.learn(history(7), 1_001n)
+      c.collect(1_003n, 7)
+      await run(c, tail, clock, 15)
+      const ok = tail.answer(history(7), 1_001n, c.head)
+      expect(Array.isArray(ok) && ok.length).toBe(1)
+      // Every read of the file throws from here on (as an I/O error or a damaged file would).
+      db.close()
+      // A selection learned on the request path reads its journal row: no throw.
+      expect(() => tail.learn(history(8), 1_001n)).not.toThrow()
+      // Below the window: not answered by the tail ('before': the proxy reads the providers), never thrown, never empty.
+      let got: unknown = null
+      expect(() => {
+        got = tail.answer(history(7), 1_001n, c.head)
+      }).not.toThrow()
+      expect(got).toBe('before')
+      // In the window, from memory, as without a journal.
+      expect(Array.isArray(tail.answer(history(7), c.head - 5n, c.head))).toBe(true)
+      expect(tail.stats().journal!.ok).toBe(false)
+      expect(alerts.some((l) => l.startsWith('[alert] chain journal'))).toBe(true)
+    } finally {
+      console.error = err
+    }
+  })
+
+  test('a reorg below the block a selection was first read at: on keeps serving it once read again (its live block stays)', async () => {
+    const c = chain(1_000n)
+    const db = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
+    const { tail, clock } = tailOver(c, db)
+    await tail.tick()
+    tail.learn(history(7), 1_001n)
+    await run(c, tail, clock, 1)
+    c.reorg(1_001n, 'b')
+    c.collect(1_004n, 7)
+    await run(c, tail, clock, 1)
+    // Rolled back to block 1,000, under the selection's first block (1,001).
+    expect(BigInt(tail.stats().cursor!)).toBe(1_000n)
+    await run(c, tail, clock, 2)
+    const got = tail.answer(history(7), 1_001n, c.head)
+    expect(Array.isArray(got) && got.map((l) => BigInt(l.blockNumber))).toEqual([1_004n])
+    // Memory and journal agree after the step: the live block was written back with the cursor past it.
+    for (const r of db.selections().filter((r) => r.active)) expect(r.live).toBe(1_001n)
+    db.close()
+  })
+})
+
+describe('review round 1 (#628), file mode', () => {
+  test('an existing journal file with a looser mode is tightened on open, its WAL files too', () => {
+    const path = join(tmp(), 'chain-journal-8453.sqlite')
+    const j = ChainJournal.open(path, 8453)
+    j.close()
+    chmodSync(path, 0o644)
+    const k = ChainJournal.open(path, 8453)
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+    for (const f of [`${path}-wal`, `${path}-shm`]) if (existsSync(f)) expect(statSync(f).mode & 0o777).toBe(0o600)
+    k.close()
   })
 })

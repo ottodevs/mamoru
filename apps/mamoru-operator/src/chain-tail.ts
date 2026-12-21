@@ -64,6 +64,11 @@ export const SELECTION_TTL_MS = 2 * 60 * 60_000
 export const MAX_SELECTIONS = 256
 /** otto/mamoru#547: selections read at most with a journal (each part of a request is one: an account's tokenIds, its Safe). */
 export const JOURNAL_MAX_SELECTIONS = 4_096
+/**
+ * otto/mamoru#547: blocks below the cursor whose headers the journal keeps for a resume's rollback probes, whatever the
+ * window's start (after a resume or a rollback under it, the start is above them).
+ */
+export const JOURNAL_ANCHOR_BLOCKS = 64n
 /** Logs kept at most; past it the oldest blocks go and the window starts later. */
 export const MAX_LOGS = 100_000
 /** A saved cursor older than this is not resumed (the tail starts at the head). */
@@ -977,7 +982,20 @@ export class ChainTail {
    */
   private restored(k: string, sel: Selection, from: bigint, now: number): Learned {
     // One retired in this step and not written yet is newer than the journal's row.
-    const row = this.journal && this.journalOk ? (this.pending.retired.get(k) ?? this.journal.selection(k)) : null
+    let row: JournalSelection | null = null
+    if (this.journal && this.journalOk) {
+      row = this.pending.retired.get(k) ?? null
+      // Learned again: its own row below is written, not the retired one.
+      this.pending.retired.delete(k)
+      // Review #628: a read that fails on the request path learns it afresh, and the journal answers nothing more.
+      if (!row) {
+        try {
+          row = this.journal.selection(k)
+        } catch (e) {
+          this.journalReadFailed(e)
+        }
+      }
+    }
     if (!row) return { sel, askFrom: from, lastAsked: now, ...unread }
     const askFrom = row.askFrom < from ? row.askFrom : from
     // Covered [since, through]: the archive goes on after through. A fill under way: from where it got.
@@ -990,7 +1008,15 @@ export class ChainTail {
   private retire(k: string): void {
     const l = this.learned.get(k)
     this.learned.delete(k)
-    if (l && this.journal) this.pending.retired.set(k, { ...this.rowOf(k, l), active: false })
+    // Nothing is staged for a journal that failed a commit (it is written no more until a restart).
+    if (l && this.journal && this.journalOk) this.pending.retired.set(k, { ...this.rowOf(k, l), active: false })
+  }
+
+  /** Review #628: a journal read threw (I/O, a damaged file): nothing is answered from it until a restart, said once. */
+  private journalReadFailed(e: unknown): void {
+    if (!this.journalOk) return
+    this.journalOk = false
+    console.error(`[alert] chain journal ${this.name}: a read failed (${(e as Error)?.message?.slice(0, 120) ?? 'error'}); nothing is answered from it until a restart`)
   }
 
   private rowOf(k: string, l: Learned): JournalSelection {
@@ -1129,8 +1155,6 @@ export class ChainTail {
       const head = await this.o.transport.head()
       // A source behind the cursor (another replica, a deploy) proves nothing: asked again next tick, nothing dropped.
       if (head.number < saved.n) return this.notYet(`the source's head ${head.number} is behind the journal's cursor ${saved.n}`)
-      // Far behind (a long stop): the tail starts at the head as without a journal (the gap is not read block by block,
-      // every request meanwhile ahead of it); each selection is filled again from the archive, nothing dropped.
       const h = head.number === saved.n ? head : await this.o.transport.header(saved.n)
       if (!h) return this.notYet(`the source has no header for the journal's cursor ${saved.n}`)
       // The cursor still stands, the stop longer than the window: the tail starts at the head as without a journal (the gap
@@ -1145,7 +1169,7 @@ export class ChainTail {
         this.cursor = { n: saved.n, hash: h.hash }
         this.start = saved.n + 1n
         // The anchors near the cursor, for a rollback's probes (their logs stay in the journal).
-        for (const b of j.blocksFrom(saved.n > 64n ? saved.n - 64n : 0n)) if (b.anchor && b.n <= saved.n) this.blocks.set(b.n, { hash: b.hash, logs: [], anchor: true })
+        for (const b of j.blocksFrom(saved.n > JOURNAL_ANCHOR_BLOCKS ? saved.n - JOURNAL_ANCHOR_BLOCKS : 0n)) if (b.anchor && b.n <= saved.n) this.blocks.set(b.n, { hash: b.hash, logs: [], anchor: true })
         this.blocks.set(saved.n, { hash: h.hash, logs: [], anchor: true })
         for (const r of rows) {
           const covered = r.since !== null && r.through === saved.n
@@ -1223,6 +1247,10 @@ export class ChainTail {
     const j = this.journal
     if (!j || !this.journalOk || !this.cursor) return
     const p = this.pending
+    // Review #628: never the headers a resume probes (the JOURNAL_ANCHOR_BLOCKS under the cursor): after a resume or a
+    // rollback under it, the window's start is above the cursor's anchors.
+    const floor = this.cursor.n > JOURNAL_ANCHOR_BLOCKS ? this.cursor.n - JOURNAL_ANCHOR_BLOCKS : 0n
+    const pruneBelow = this.start !== null && this.start < floor ? this.start : floor
     const selections = [...p.retired.values()]
     for (const [k, l] of this.learned) selections.push(this.rowOf(k, l))
     const ok = j.commit({
@@ -1233,7 +1261,7 @@ export class ChainTail {
       archived: p.archived,
       selections,
       settled: this.finalized,
-      pruneBelow: this.start,
+      pruneBelow,
     })
     this.pending = { blocks: new Map(), logs: [], archived: [], dropAbove: null, retired: new Map() }
     if (!ok) {
@@ -1312,8 +1340,9 @@ export class ChainTail {
     let to = pending.reduce((m, l) => (l.since! - 1n > m ? l.since! - 1n : m), from - 1n)
     if (to > final) to = final
     if (to < from) return
-    this.jst.archive.reads++
     const r = await t.archive!(filtersOf(pending.map((l) => l.sel)), from, to)
+    // Review #628: a read that answered (one refused or not sent is no read; a failure counts in `errors`).
+    this.jst.archive.reads++
     if (r.to < from) return
     for (const lg of r.logs) {
       const n = BigInt(lg.blockNumber)
@@ -1520,7 +1549,8 @@ export class ChainTail {
       const k = this.blocks.get(n)
       if (!k) this.blocks.set(n, { hash: h.hash, logs: [], anchor: true })
       else if (k.hash === h.hash) k.anchor = true
-      if (j) this.pending.blocks.set(n, { n, hash: h.hash, anchor: true })
+      // Review #628: only a header memory agrees with (another hash there is not written as an anchor).
+      if (j && (!k || k.hash === h.hash)) this.pending.blocks.set(n, { n, hash: h.hash, anchor: true })
     }
     for (const l of logs) {
       if (!sels.some((s) => matches(s, l))) continue
@@ -1729,7 +1759,7 @@ export class ChainTail {
    */
   private coveredFrom(sel: Selection, from: bigint, archived = false): boolean {
     // With a journal, what is served is what the tail read itself (`live`); the archive's reach only in a comparison.
-    const first = (l: Learned) => (this.journal && !archived ? (l.live ?? null) : l.since)
+    const first = (l: Learned) => (l.since === null ? null : this.journal && !archived ? (l.live ?? null) : l.since)
     const ok = (l: Learned | undefined) => {
       const f = l ? first(l) : null
       return f !== null && f <= from
@@ -1765,7 +1795,16 @@ export class ChainTail {
     for (const [n, k] of this.blocks) if (n >= from && n <= to && n >= this.start!) for (const l of k.logs) if (matches(sel, l)) out.push(l)
     // otto/mamoru#547: below the window, from the journal (only in `on` journal mode does `uncovered` let it through).
     if (from < this.start!) {
-      const below = this.journal!.logsIn(sel.address, from, to < this.start! ? to : this.start! - 1n, true).filter((l) => matches(sel, l))
+      let below: RpcLog[]
+      try {
+        below = this.journal!.logsIn(sel.address, from, to < this.start! ? to : this.start! - 1n, true).filter((l) => matches(sel, l))
+      } catch (e) {
+        // Review #628: a read that fails answers nothing (never an error, never an empty answer): the providers do, as
+        // without a journal, and the journal answers nothing more until a restart.
+        this.journalReadFailed(e)
+        if (count) this.st.uncovered.before++
+        return 'before'
+      }
       out.push(...below)
       if (count) {
         this.jst.served.requests++
@@ -1781,7 +1820,13 @@ export class ChainTail {
    */
   compareJournal(sel: Selection, from: bigint, to: bigint, providers: readonly unknown[], component: string): void {
     if (!this.journal || this.journalMode !== 'shadow' || !this.journalOk || this.start === null || from >= this.start) return
-    const mine = this.answerBelow(sel, from, to)
+    let mine: RpcLog[] | null
+    try {
+      mine = this.answerBelow(sel, from, to)
+    } catch (e) {
+      this.journalReadFailed(e)
+      return
+    }
     if (mine === null) return
     if (sameLogs(mine, providers)) {
       this.jst.compare.match++
@@ -2147,7 +2192,7 @@ export function chainTailFromEnv(chainId: number, statePath: string | null, hook
       journal = { db: ChainJournal.open(hooks.journalPath, chainId), mode: jMode }
       console.log(`[journal] chain ${chainId}: ${jMode} at ${hooks.journalPath}`)
     } catch (e) {
-      console.error(`[journal] chain ${chainId}: ${e instanceof JournalError ? e.message : 'could not be opened'}; the tail keeps its cursor file`)
+      console.error(`[alert] chain journal ${chainId}: ${e instanceof JournalError ? e.message : 'could not be opened'}; off for this process (the tail keeps its cursor file)`)
     }
   }
   return {

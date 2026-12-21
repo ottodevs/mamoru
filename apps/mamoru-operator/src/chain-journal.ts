@@ -17,7 +17,7 @@ export type JournalMode = 'off' | 'shadow' | 'on'
 /**
  * MAMORU_CHAIN_JOURNAL: off (default; the tail keeps its cursor in a JSON file as before), shadow (the journal is
  * written and filled, and its answers below the tail's window are compared with the providers', never served), on (they
- * are served, with the tail's checks). Anything else is off, said once.
+ * are served, with the tail's checks). Anything else is off, said (read once, at boot).
  */
 export function journalModeFromEnv(env: Env = process.env): JournalMode {
   const v = env.MAMORU_CHAIN_JOURNAL?.trim().toLowerCase()
@@ -110,10 +110,10 @@ export class ChainJournal {
    */
   static open(path: string, chainId: number): ChainJournal {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    const fresh = path === ':memory:' || !existsSync(path)
     const db = new Database(path, { create: true, strict: true })
     try {
-      if (fresh && path !== ':memory:') chmodSync(path, 0o600)
+      // Review #628: an existing file too (a restored copy, a crash before the first chmod).
+      if (path !== ':memory:') chmodSync(path, 0o600)
       db.run('PRAGMA journal_mode = WAL')
       db.run('PRAGMA synchronous = NORMAL')
       // One writer per chain: a second process opening the same file fails on its first write, never interleaves.

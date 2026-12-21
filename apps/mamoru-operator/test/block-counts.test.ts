@@ -29,6 +29,7 @@ const ALLOWED: Record<string, string> = {
   TAIL_WINDOW_MIN_BLOCKS: 'bounds of the chain-tail window, whichever variable sets it (#461)',
   TAIL_WINDOW_MAX_BLOCKS: 'bounds of the chain-tail window, whichever variable sets it (#461)',
   ALL_BLOCKS_MAX: 'response size of one HyperSync chain-tail read: every header of the span (#500)',
+  JOURNAL_ANCHOR_BLOCKS: 'a count of headers the chain journal keeps under the cursor for a resume\'s rollback probes, not a duration (#547)',
   SCAN_WINDOW_BLOCKS: 'eth_getLogs request size of the principal scan; HyperSync answers it in a few pages, the proxy splits it for RPC (#519)',
   // How far back a search reads: RPC budget per look, sized per chain where it matters (#419 cuts RPC volume).
   OWNER_LOG_SEARCH_BLOCKS: 'search budget in blocks; later ops settle by Safe nonce',
