@@ -55,8 +55,8 @@ function multibaas(): MultiBaasClient {
   return new MultiBaasClient({ url: 'https://mb.example', apiKey: 'test', fetch: fetcher })
 }
 
-function run(startBlocks?: Map<string, number>) {
-  return syncOnce({ client: chain.client(), db, chainId: 8453, now: () => now, registry, windowBlocks: W, historyRefreshSeconds: 0, log: () => {}, multibaas: multibaas(), ...(startBlocks ? { startBlocks } : {}) })
+function run(startBlocks?: Map<string, number>, historyRefreshSeconds = 0) {
+  return syncOnce({ client: chain.client(), db, chainId: 8453, now: () => now, registry, windowBlocks: W, historyRefreshSeconds, log: () => {}, multibaas: multibaas(), ...(startBlocks ? { startBlocks } : {}) })
 }
 
 function view(): PoolView {
@@ -151,6 +151,29 @@ describe('MultiBaas contrast', () => {
     expect(view().recentSwaps[0]!.provenance.cause).toBe('MB_BASE_INDEXING_ABSENT')
     expect(sourceState()).toMatchObject({ index_status: 'not_indexing_base', index_code: 'MB_BASE_INDEXING_ABSENT' })
     expect(mbCalls).toEqual(['/api/v0/chains/ethereum/status'])
+  })
+
+  test('a run that reuses the stored window leaves the pool source and the index state as they were (#599)', async () => {
+    const start = new Map([['pool:USDC/cbBTC/500', 1]])
+    await run(start, 900)
+    const source = () => db.sqlite.query('SELECT source FROM proj_pool_state').get()
+    const rowsBefore = view().recentSwaps
+    expect(source()).toEqual({ source: 'multibaas' })
+    const state = db.sqlite.query('SELECT index_status, index_code, index_block, index_checked_at FROM source_state').get()
+    expect(state).toMatchObject({ index_status: 'indexing', index_block: chain.safe })
+    mbCalls.length = 0
+    chain.safe += 5
+    chain.latest += 5
+    now = new Date(now.getTime() + 120_000)
+    const out = await run(start, 900)
+    expect(out.history![0]!.state).toBe('reused')
+    expect(mbCalls).toEqual([])
+    expect(source()).toEqual({ source: 'multibaas' })
+    expect(db.sqlite.query('SELECT index_status, index_code, index_block, index_checked_at FROM source_state').get()).toEqual(state)
+    // The rows keep their MultiBaas labels and the safe block moved on.
+    expect(view().recentSwaps).toEqual(rowsBefore)
+    expect(view().block).toBe(chain.safe)
+    expect(db.sqlite.query('SELECT rpc_status, safe_block FROM source_state').get()).toEqual({ rpc_status: 'ok', safe_block: chain.safe })
   })
 
   test('between index checks no MultiBaas call is made and labels carry over', async () => {

@@ -27,7 +27,7 @@ let db: ReturnType<typeof sqliteD1>
 const logs: Record<string, unknown>[] = []
 
 function run() {
-  return syncOnce({ client: chain.client(), db, chainId: 8453, now: () => NOW, registry, windowBlocks: W, historyRefreshSeconds: 0, log: (l) => logs.push(l) })
+  return syncOnce({ client: chain.client(), db, chainId: 8453, now: () => NOW, registry, windowBlocks: W, historyRefreshSeconds: 0, accountDeployRecheckSeconds: 0, log: (l) => logs.push(l) })
 }
 
 function poolView(): PoolView {

@@ -75,22 +75,27 @@ const GROUP_BATCH_BYTES = 16_384
 export type AccountRef = { key: string; address: Address }
 
 /** What the last projection of an account said, for the deployment re-check (otto/mamoru#599). */
-export type PreviousAccount = { deployed: boolean; amounts: ReadonlyMap<string, string> }
+export type PreviousAccount = { deployed: boolean; amounts: ReadonlyMap<string, string>; observedAtMs: number }
 
 /**
  * An account projected undeployed keeps that answer between checks: its code is read again only when `due(key)` says
  * so or when one of its balances differs from the last projection (a deposit is the usual reason to deploy). A new
  * account (no previous row) is always read. A deployed projection that is not vouched is read as before.
  */
-export type DeployRecheck = { previous: ReadonlyMap<string, PreviousAccount>; due: (key: string) => boolean }
+export type DeployRecheck = { previous: ReadonlyMap<string, PreviousAccount>; due: (key: string, previousObservedAtMs: number) => boolean }
 
-/** True when `key` is due in this run: once per `intervalS`, spread over the accounts by a hash of the key, in a window of one cron period. */
-export function recheckDue(key: string, nowMs: number, intervalS: number, cronS = 120): boolean {
-  if (intervalS <= cronS) return true
+/**
+ * True when `key` is due: the last projection and this run fall in different buckets of `intervalS` (shifted by a
+ * hash of the key, so accounts spread over the interval), or the last projection is a whole interval old. An account
+ * whose check failed is not written, so its last projection stays old and it is due again on the next run.
+ */
+export function recheckDue(key: string, previousObservedAtMs: number, nowMs: number, intervalS: number, cronS = 120): boolean {
+  if (intervalS <= cronS || !Number.isFinite(previousObservedAtMs)) return true
   let h = 0
   for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0
-  const phase = (Math.floor(nowMs / 1000) + (h % intervalS)) % intervalS
-  return phase < cronS
+  const offset = h % intervalS
+  const bucket = (ms: number) => Math.floor((ms / 1000 + offset) / intervalS)
+  return bucket(previousObservedAtMs) !== bucket(nowMs) || nowMs - previousObservedAtMs >= intervalS * 1000
 }
 
 /**
@@ -136,7 +141,7 @@ export async function readAccountStates(
         group.map((a, j) => {
           if (knownDeployed.has(a.key)) return true
           const prev = recheck?.previous.get(a.key)
-          if (recheck && prev && !prev.deployed && !recheck.due(a.key) && !balancesMoved(prev, results.slice(j * 4, j * 4 + 4))) return false
+          if (recheck && prev && !prev.deployed && !recheck.due(a.key, prev.observedAtMs) && !balancesMoved(prev, results.slice(j * 4, j * 4 + 4))) return false
           return client.getCode({ address: a.address, blockNumber }).then(
             (code) => code !== undefined && code !== '0x',
             () => null,

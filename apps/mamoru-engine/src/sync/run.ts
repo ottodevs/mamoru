@@ -3,7 +3,7 @@ import { conservadorV1, type PolicyVersion } from '@mamoru/policy'
 import type { MultiBaasClient } from '@mamoru/multibaas'
 import { baseRegistry, entry, readCodeHash, type Registry, type RegistryEntry } from '@mamoru/registry'
 import { decodeFunctionResult, encodeFunctionData, getAddress, multicall3Abi, numberToHex, pad, type Address, type PublicClient } from 'viem'
-import { deployedProjections, insertPoolSnapshot, previousAccounts, listAccounts, prunePoolSnapshots, markRpcUnavailable, previousIndexState, previousPoolView, upsertAccountState, upsertPoolState, upsertSourceState, type DeployedProjection, type SourceStateRow } from '../d1.ts'
+import { deployedProjections, insertPoolSnapshot, previousAccounts, listAccounts, prunePoolSnapshots, markRpcUnavailable, previousIndexState, previousPoolState, touchRpcOk, upsertAccountState, upsertPoolState, upsertSourceState, type DeployedProjection, type SourceStateRow } from '../d1.ts'
 import type { D1Like, D1Statement } from '../env.ts'
 import { poolReadAbi } from './abis.ts'
 import { readAccountStates, recheckDue, type AccountRef } from './accounts.ts'
@@ -30,6 +30,8 @@ export const SNAPSHOT_RETENTION_SECONDS = 90 * 86_400
  * the `POOL_HISTORY_REFRESH_S` var.
  */
 export const POOL_HISTORY_REFRESH_S = 900
+/** The engine cron period in seconds (wrangler.jsonc). */
+export const CRON_PERIOD_S = 120
 
 /**
  * The default pool history without a chain: 90 days at 2 s blocks. syncOnce keeps 90 days of its chain's blocks
@@ -223,10 +225,12 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
 
   const anchor: Anchor = { chainId, blockNumber: head.safe.number, blockHash: head.safe.hash, observedAt }
   const H = BigInt(anchor.blockNumber)
+  const previousIndex = deps.multibaas ? await previousIndexState(db, chainId) : null
   const index = deps.multibaas
-    ? new MultiBaasPoolIndex(deps.multibaas, { chainId, now: deps.now(), previous: await previousIndexState(db, chainId), startBlocks: deps.startBlocks })
+    ? new MultiBaasPoolIndex(deps.multibaas, { chainId, now: deps.now(), previous: previousIndex, startBlocks: deps.startBlocks, })
     : null
-  if (index) await index.begin(anchor)
+  // otto/mamoru#599: the index is contacted (and its health written) only in a run that resolves a window; a run that reuses the stored one leaves index health, block and source as they were.
+  let indexBegun = false
 
   // Pool history for the Lab, read first: one request, before the log reads use up a throttled endpoint's allowance.
   const historyPools = snapshotPools(registry)
@@ -265,6 +269,8 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   let logRequests = 0
   const sources = deps.logSources ?? [{ name: 'state', client, maxRange: 500 }]
   const refreshS = deps.historyRefreshSeconds ?? POOL_HISTORY_REFRESH_S
+  // The cron is the finest cadence: a 900 s interval is met by the run at 960 s. A kept window is stale after two such intervals and one retry.
+  const staleAfterS = Math.ceil(refreshS / CRON_PERIOD_S) * CRON_PERIOD_S * 2 + CRON_PERIOD_S
   const historyStates: NonNullable<SyncSummary['history']> = []
   const from = anchor.blockNumber - W + 1
 
@@ -276,18 +282,22 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
     let historyAsOf: string | undefined
     let hState: NonNullable<SyncSummary['history']>[number]['state'] = 'skipped'
     let prev: PoolView | null = null
+    let prevSource: 'chain_rpc' | 'multibaas' = 'chain_rpc'
     let attempted = false
     // The window starts where the log source could read from; a short-range fallback shortens it.
     let window = { fromBlock: from, toBlock: anchor.blockNumber }
     if (ok) {
       // otto/mamoru#599: the event window is read at most once per interval; in between the stored one is reused with its own age.
-      prev = await previousPoolView(db, chainId, p.entry.address)
+      const stored = await previousPoolState(db, chainId, p.entry.address)
+      prev = stored?.view ?? null
+      prevSource = stored?.source ?? 'chain_rpc'
       const sinceTry = prev?.historyTriedAt ? (Date.parse(observedAt) - Date.parse(prev.historyTriedAt)) / 1000 : Infinity
       const due = !(sinceTry >= 0 && sinceTry < refreshS)
       const reusable = prev?.historyAsOf !== undefined ? prev : null
       historyAsOf = prev?.historyAsOf
       if (!due) {
         kept = reusable
+        if (reusable) source = prevSource
         hState = reusable ? 'reused' : 'unavailable'
         if (!reusable) historyCode = 'OBS_RPC_UNAVAILABLE'
       } else {
@@ -299,6 +309,10 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
           window = { fromBlock: read.fromBlock, toBlock: anchor.blockNumber }
           log({ msg: 'sync.logs', pool: p.name, source: read.source, fromBlock: read.fromBlock, events: read.events.length, requests: read.requests, failures: read.failures })
           stage = 'index'
+          if (index && !indexBegun) {
+            indexBegun = true
+            await index.begin(anchor)
+          }
           const resolved = index
             ? await index.resolve({ pool: p.entry, from: read.fromBlock, to: anchor.blockNumber, rpc: read.events, anchor, previous: prev })
             : { ...rpcFallback(read.events, anchor), source: 'chain_rpc' as const }
@@ -313,6 +327,7 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
           log({ msg: 'sync.history_failed', pool: p.name, stage, ...errorInfo(err), ...(failures ? { failures } : {}), ...(deps.debug ? { debug: String(err) } : {}) })
           // A failed read is never "no events": the last window stays, with the age it has, and the next try waits an interval.
           kept = reusable
+          if (reusable) source = prevSource
           hState = reusable ? 'kept_after_failure' : 'unavailable'
           if (!reusable) historyCode = 'OBS_RPC_UNAVAILABLE'
         }
@@ -332,8 +347,9 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
       rates,
       maxTwapDeviationTicks: policy.execution.maxTwapDeviationTicks,
       ...(kept ? { kept } : {}),
-      ...(ok ? { historyMeta: { ...(historyAsOf ? { asOf: historyAsOf } : {}), triedAt: attempted ? observedAt : (prev?.historyTriedAt ?? observedAt) } } : {}),
-      historyStaleAfterS: 2 * refreshS,
+      // Nothing kept: no back-off, the next run tries again (a first run after deploy must not wait an interval for a window).
+      ...(ok && (kept || history) ? { historyMeta: { ...(historyAsOf ? { asOf: historyAsOf } : {}), triedAt: attempted ? observedAt : (prev?.historyTriedAt ?? observedAt) } } : {}),
+      historyStaleAfterS: staleAfterS,
     })
         statements.push(upsertPoolState(db, anchor, source, view))
     summaryPools.push({
@@ -357,8 +373,8 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   // An account missing from the answer keeps its last projection; the API shows it stale by age.
   const vouched = vouchedDeployed(projected, anchor, await historyHashes(client, toVouch, anchor, log))
   const recheckS = deps.accountDeployRecheckSeconds ?? POOL_HISTORY_REFRESH_S
-  const nowMs = deps.now().getTime()
-  const states = await readAccountStates(client, refs, tokens, anchor, rates, vouched, { previous: await previousAccounts(db, chainId), due: (key) => recheckDue(key, nowMs, recheckS) })
+  const nowMs = Date.parse(observedAt)
+  const states = await readAccountStates(client, refs, tokens, anchor, rates, vouched, { previous: await previousAccounts(db, chainId), due: (key, prevMs) => recheckDue(key, prevMs, nowMs, recheckS) })
 
   // The anchor is the same block for whoever answered last: a provider switch or a reorg in the middle writes nothing.
   const again = await client.getBlock({ blockNumber: H }).catch(() => null)
@@ -373,8 +389,12 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   for (const [key, st] of states) statements.push(upsertAccountState(db, anchor, key, st))
   const accountsRead = states.size
 
-  const health = index ? index.health() : notConfigured
-  statements.push(upsertSourceState(db, { ...sourceRow(health), rpcStatus: 'ok', block: head.latest.number, safeBlock: head.safe.number }))
+  const health = index ? (indexBegun ? index.health() : { status: previousIndex?.status ?? 'indexing', checkedAt: previousIndex?.checkedAt ?? observedAt }) : notConfigured
+  statements.push(
+    index && !indexBegun
+      ? touchRpcOk(db, { chainId, block: head.latest.number, safeBlock: head.safe.number, observedAt }, true)
+      : upsertSourceState(db, { ...sourceRow(health), rpcStatus: 'ok', block: head.latest.number, safeBlock: head.safe.number }),
+  )
   await db.batch(statements)
 
   // Its own batch, after the read model: a failure here never costs the projection.

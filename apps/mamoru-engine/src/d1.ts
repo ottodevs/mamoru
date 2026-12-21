@@ -106,10 +106,31 @@ export async function deployedProjections(db: D1Like, chainId: number, block: nu
   return results.map((r) => ({ accountKey: r.account_key, block: r.block, blockHash: r.block_hash }))
 }
 
+/** The stored view and source of a pool. A D1 error or an unreadable payload is no previous row: it costs the history reuse, never the sync. */
+export async function previousPoolState(db: D1Like, chainId: number, pool: string): Promise<{ view: PoolView; source: 'chain_rpc' | 'multibaas' } | null> {
+  try {
+    const { results } = await db.prepare('SELECT payload_json, source FROM proj_pool_state WHERE chain_id = ? AND pool_address = ?').bind(chainId, pool).all<{ payload_json: string; source: string }>()
+    const row = results[0]
+    return row ? { view: JSON.parse(row.payload_json) as PoolView, source: row.source === 'multibaas' ? 'multibaas' : 'chain_rpc' } : null
+  } catch {
+    return null
+  }
+}
+
 export async function previousPoolView(db: D1Like, chainId: number, pool: string): Promise<PoolView | null> {
-  const { results } = await db.prepare('SELECT payload_json FROM proj_pool_state WHERE chain_id = ? AND pool_address = ?').bind(chainId, pool).all<{ payload_json: string }>()
-  const row = results[0]
-  return row ? (JSON.parse(row.payload_json) as PoolView) : null
+  return (await previousPoolState(db, chainId, pool))?.view ?? null
+}
+
+/** RPC read fine, no index work this run: only the reader fields change, the index health and block stay as they were. */
+export function touchRpcOk(db: D1Like, s: Pick<SourceStateRow, 'chainId' | 'block' | 'safeBlock' | 'observedAt'>, indexConfigured: boolean): D1Statement {
+  return db
+    .prepare(
+      `INSERT INTO source_state (chain_id, rpc_status, block, safe_block, observed_at, index_provider, index_status, index_checked_at)
+       VALUES (?, 'ok', ?, ?, ?, 'multibaas', ?, ?)
+       ON CONFLICT(chain_id) DO UPDATE SET rpc_status = 'ok', block = COALESCE(excluded.block, source_state.block),
+         safe_block = COALESCE(excluded.safe_block, source_state.safe_block), observed_at = excluded.observed_at`,
+    )
+    .bind(s.chainId, s.block, s.safeBlock, s.observedAt, indexConfigured ? 'failing' : 'not_configured', s.observedAt)
 }
 
 export async function previousIndexState(db: D1Like, chainId: number): Promise<PreviousIndexState | null> {
@@ -122,13 +143,13 @@ export async function previousIndexState(db: D1Like, chainId: number): Promise<P
 
 /** Deployed flag and token amounts of the last projection of every account, for the deployment re-check. */
 export async function previousAccounts(db: D1Like, chainId: number): Promise<Map<string, PreviousAccount>> {
-  const { results } = await db.prepare('SELECT account_key, deployed, tokens_json FROM proj_account_state WHERE chain_id = ?').bind(chainId).all<{ account_key: string; deployed: number; tokens_json: string }>()
+  const { results } = await db.prepare('SELECT account_key, deployed, tokens_json, observed_at FROM proj_account_state WHERE chain_id = ?').bind(chainId).all<{ account_key: string; deployed: number; tokens_json: string; observed_at: string }>()
   const out = new Map<string, PreviousAccount>()
   for (const r of results) {
     try {
       const amounts = new Map<string, string>()
       for (const t of JSON.parse(r.tokens_json) as { token: string; amount: { value: string | null } }[]) if (t.amount.value !== null) amounts.set(t.token, t.amount.value)
-      out.set(r.account_key, { deployed: r.deployed === 1, amounts })
+      out.set(r.account_key, { deployed: r.deployed === 1, amounts, observedAtMs: Date.parse(r.observed_at) })
     } catch {
       // An unreadable row is treated as no previous projection: the code is read.
     }

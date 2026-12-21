@@ -4,6 +4,7 @@ import type { PoolView } from '@mamoru/domain'
 import { baseRegistry, address, type Registry } from '@mamoru/registry'
 import { custom, HttpRequestError } from 'viem'
 import { sqliteD1 } from '../scripts/sqlite-d1.ts'
+import { recheckDue } from '../src/sync/accounts.ts'
 import { historyRefreshFrom, recheckFrom } from '../src/index.ts'
 import { logSources, makeClient } from '../src/sync/client.ts'
 import { clearIdentityCache, POOL_HISTORY_REFRESH_S, syncOnce } from '../src/sync/run.ts'
@@ -71,7 +72,7 @@ describe('history cadence', () => {
     expect(v.stats).toEqual(first.stats)
     expect(v.recentSwaps).toEqual(first.recentSwaps)
     expect(v.window).toEqual(first.window)
-    expect(v.stats.swaps).toMatchObject({ value: 2, provenance: { observedAt: T0.toISOString(), status: 'fresh', staleAfterS: 2 * POOL_HISTORY_REFRESH_S } })
+    expect(v.stats.swaps).toMatchObject({ value: 2, provenance: { observedAt: T0.toISOString(), status: 'fresh', staleAfterS: 2 * 960 + 120 } })
   })
 
   test('after the interval the window is read again', async () => {
@@ -119,6 +120,30 @@ describe('history cadence', () => {
     await run({ logSources: sources })
     expect(getLogs()).toBe(0)
     expect(view().historyAsOf).toBe(T0.toISOString())
+  })
+
+  test('a D1 error or an unreadable stored view costs the history reuse, never the sync', async () => {
+    await run()
+    db.sqlite.run("UPDATE proj_pool_state SET payload_json = 'not json'")
+    now = at(120)
+    const s = await run()
+    expect(s.rpc).toBe('ok')
+    expect(s.history![0]!.state).toBe('refreshed')
+    const broken = { prepare: (sql: string) => (sql.includes('payload_json, source') ? { bind: () => ({ all: async () => { throw new Error('d1') } }) } : db.prepare(sql)), batch: db.batch.bind(db) } as never
+    now = at(240)
+    const t = await syncOnce({ client: chain.client(), db: broken, chainId: 8453, now: () => now, registry, windowBlocks: W, log: () => {} })
+    expect(t.rpc).toBe('ok')
+  })
+
+  test('with nothing to keep, a failed read is retried on the next run, not after an interval', async () => {
+    await run({ logSources: [{ name: 'a', client: failing(), maxRange: 1000 }] })
+    expect(view().stats.swaps.value).toBeNull()
+    chain.calls.length = 0
+    now = at(120)
+    const s = await run()
+    expect(getLogs()).toBeGreaterThan(0)
+    expect(s.history![0]!.state).toBe('refreshed')
+    expect(view().stats.swaps.value).toBe(2)
   })
 
   test('with no earlier window and a failed read the history is not observed (not an empty window)', async () => {
@@ -250,5 +275,77 @@ describe('getCode cadence (#599)', () => {
   test('the re-check interval is a variable', () => {
     expect(recheckFrom({})).toBe(POOL_HISTORY_REFRESH_S)
     expect(recheckFrom({ ACCOUNT_DEPLOY_RECHECK_S: '300' })).toBe(300)
+  })
+})
+
+describe('account deployment re-check (#599, round 1)', () => {
+  const T = (s: number) => T0.getTime() + s * 1000
+  test('recheckDue: once per bucket, again when a run was missed, and never twice in one bucket', () => {
+    const key = '5a7e0001'
+    // Walk the cron for two hours: exactly one due run per 900 s bucket, whatever the key's offset.
+    let last = T(0)
+    const dueAt: number[] = []
+    for (let t = 120; t <= 7200; t += 120) {
+      if (recheckDue(key, last, T(t), 900)) dueAt.push(t)
+      last = T(t) // every run writes its projection
+    }
+    expect(dueAt.length).toBeGreaterThanOrEqual(7)
+    expect(dueAt.length).toBeLessThanOrEqual(8)
+    // A run lost across the boundary: the next one still crosses it.
+    expect(recheckDue(key, T(0), T(3 * 900), 900)).toBe(true)
+    // The last check older than an interval is due even inside one bucket.
+    expect(recheckDue(key, T(0), T(0) + 900_000, 900)).toBe(true)
+    expect(recheckDue(key, T(0), T(60), 900)).toBe(false)
+    expect(recheckDue(key, Number.NaN, T(60), 900)).toBe(true)
+  })
+
+  test('a failed check writes nothing and the account is due again on the next run', async () => {
+    seedAccount('5a7e0010', U1)
+    await run({ accountDeployRecheckSeconds: 900 })
+    const row = () => db.sqlite.query('SELECT block, observed_at, deployed FROM proj_account_state WHERE account_key = ?').get('5a7e0010')
+    const first = row()
+    chain.code.set(U1.toLowerCase(), '0x6080')
+    const orig = chain.request.bind(chain)
+    let failing = true
+    chain.request = (async (r: { method: string; params?: unknown[] }) => {
+      if (failing && r.method === 'eth_getCode' && String((r.params as string[])[0]).toLowerCase() === U1.toLowerCase()) throw new Error('boom')
+      return orig(r as never)
+    }) as typeof chain.request
+    // Cross at least one bucket boundary: the check is due, fails, and the old row stays untouched.
+    now = at(900)
+    chain.safe += 2
+    await run({ accountDeployRecheckSeconds: 900 })
+    expect(row()).toEqual(first)
+    failing = false
+    chain.calls.length = 0
+    now = at(1020)
+    await run({ accountDeployRecheckSeconds: 900 })
+    expect(codeReads()).toBe(1)
+    expect(deployed('5a7e0010')).toBe(1)
+  })
+
+  test('an undeployed account with a steady non-zero balance is not re-read inside a bucket (balances compared like with like)', async () => {
+    const USDC = address('USDC', baseRegistry)
+    seedAccount('5a7e0011', U1)
+    chain.setBalance(USDC, U1, 7_654_321n)
+    chain.setBalance(address('cbBTC', baseRegistry), U1, 12n)
+    chain.setBalance(address('WETH', baseRegistry), U1, 3n)
+    chain.setBalance('ETH', U1, 524_288n)
+    const slow = { accountDeployRecheckSeconds: 1_000_000 }
+    await run(slow)
+    chain.calls.length = 0
+    for (const t of [120, 240, 360]) {
+      now = at(t)
+      await run(slow)
+    }
+    expect(codeReads()).toBe(0)
+    // Any one balance moving is a reason to look again.
+    for (const [token, amount] of [[USDC, 7_654_322n], ['ETH', 1n]] as const) {
+      chain.setBalance(token as never, U1, amount)
+      chain.calls.length = 0
+      now = at(500)
+      await run(slow)
+      expect(codeReads()).toBe(1)
+    }
   })
 })
