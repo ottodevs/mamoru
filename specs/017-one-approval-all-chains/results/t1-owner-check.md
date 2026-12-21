@@ -30,7 +30,7 @@ refuses a Monad fork next to an Ethereum one). Anvil semantics, never a live cha
 | `test_vOne_approvedHash_refused` | after `approveHash`, a `v` 1 slot passes `Safe.checkSignatures` called directly and is refused by the probe | OAS-10 |
 | `test_vOther_refused` | `v` 2, 26, 29, 31, 32: refused | OAS-10 |
 | `test_unreadSlot_ignored` | threshold 1, a fake second slot with `v` 1 before the contract signature's data: passes | OAS-10b |
-| `test_registry_attestAgain` | the registry refuses a second live attestation by the same attester (`AlreadyAttested`, any data); after a revoke, the same data in the same block fails, other data is written | OA-27 |
+| `test_registry_attestAgain` | the registry refuses a second live attestation by the same attester (`AlreadyAttested`, any data); after a revoke, the same data in the same block fails, the same data one second later or other data is written | OA-27 |
 | `test_registry_selfTrustNeedsValidatorType7` | with trust in the Safe only, `checkForAccount(safe, OwnableValidator, 7)` fails until the Safe attests the validator with module type 7; an attestation without types passes only the policy-style check | OA-27 |
 
 ## Answers

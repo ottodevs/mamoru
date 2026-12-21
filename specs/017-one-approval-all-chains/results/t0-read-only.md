@@ -18,8 +18,9 @@ Runtime code hash (`keccak256(eth_getCode)`) at the pinned address, compared acr
 | SafeWebAuthnSignerFactory | `0xF7488fFbe67327ac9f37D5F722d83Fc900852Fbf` | Base and Ethereum equal (code, `SINGLETON()`, `getSigner` for a synthetic key); **no code on Monad** |
 | ModuleRegistry | `0x000000000069E2a187AEFFb852bF3cCdC95151B2` | hashes differ; byte diff: only two immutables, the cached EIP-712 domain separator (bytes 8509–8540) and the chain id (8607–8608) |
 
-The recovery module's delay was not read (the getter guessed reverted); the identical runtime code carries the same
-delay.
+The recovery module's delay is `uint256 internal immutable recoveryPeriod` in the verified source (no getter), so it is
+part of the runtime code: the code on Base holds the word 604800 (7 days) once, and the three chains have the same
+code.
 
 ## P-256 precompile
 
@@ -50,6 +51,8 @@ its next set engine.
 
 ## Open
 
+- Pinning the signer factory in `packages/registry` for Ethereum is a code change; it moves to T10 (one source for
+  constants).
 - The factory replay on Monad mainnet (coordinator, `packages/scenarios/monad/webauthn-factory.ts`); until then a
   second passkey cannot sign on Monad.
 - Monad's P-256 activation block.

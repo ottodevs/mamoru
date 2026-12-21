@@ -9,7 +9,7 @@ reviewer per round, recorded with `bun run verdict`.
 - **T0 Read-only checks** (live RPC, no writes). OAS-60, OAS-61, OAS-62, OAS-64.
   - P-256 vectors on `0x100` on the three chains; the Monad activation block.
   - `SafeWebAuthnSignerFactory` on Ethereum: deployed or not; `SINGLETON()`, runtime code hash and `getSigner` equal
-    on the three chains. Pin it in `packages/registry` where it is deployed. Result: Ethereum has Base's code; Monad
+    on the three chains. Pin it in `packages/registry` where it is deployed (moved to T10: a code change). Result: Ethereum has Base's code; Monad
     mainnet has no code at its address. The contingency is the replay through the canonical deployer planned in
     `packages/scenarios/monad/webauthn-factory.ts`, done later by the coordinator, never by this task.
   - `P256Verifier`, the recovery module (and its 7-day delay) and the canonical deployer: same address and code on the

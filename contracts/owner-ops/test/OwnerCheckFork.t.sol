@@ -113,6 +113,7 @@ struct RevocationRequest {
 
 interface IModuleRegistry {
     error AlreadyAttested();
+    error InsufficientAttestations();
 
     function attest(bytes32 schemaUID, AttestationRequest[] calldata requests) external;
     function revoke(RevocationRequest calldata request) external;
@@ -316,15 +317,15 @@ contract OwnerCheckForkTest is Test {
 
     /// One passkey assertion whose challenge is the digest passes on the three forks; the digest is the same on all.
     function test_sharedSignerPasskey_oneDigestEveryChain() public {
-        bytes32 first;
+        // One assertion, made once against fork 0's digest, then sent to every fork.
+        vm.selectFork(forks[0]);
+        bytes32 first = keccak256(_pre());
+        bytes memory sigs = _one(SHARED_SIGNER, _assertion(sharedKey, first), true);
         for (uint256 i; i < 3; i++) {
             vm.selectFork(forks[i]);
             bytes memory pre = _pre();
-            bytes32 digest = keccak256(pre);
-            if (i == 0) first = digest;
-            assertEq(digest, first, "digest: chain independent");
-            bytes memory sigs = _one(SHARED_SIGNER, _assertion(sharedKey, digest), true);
-            assertEq(probe.check(address(safe), pre, sigs), digest, names[i]);
+            assertEq(keccak256(pre), first, "digest: chain independent");
+            assertEq(probe.check(address(safe), pre, sigs), first, names[i]);
         }
     }
 
@@ -349,7 +350,7 @@ contract OwnerCheckForkTest is Test {
                     _slice32(pre, 34)
                 )
             );
-            // Signatures are built before expectRevert: cheatcodes in the arguments would take the expectation.
+            // Signatures are built before expectRevert: the sha256 precompile call inside _assertion would take it.
             bytes memory chained = _one(SHARED_SIGNER, _assertion(sharedKey, withChain), true);
             bytes memory structOnly = _one(SHARED_SIGNER, _assertion(sharedKey, _slice32(pre, 34)), true);
             vm.expectRevert(bytes("GS024"));
@@ -370,6 +371,7 @@ contract OwnerCheckForkTest is Test {
         }
         assertFalse(factoryReplayed[0], "base has the factory");
         assertTrue(factoryReplayed[1], "monad mainnet has no factory at the pinned block");
+        assertFalse(factoryReplayed[2], "ethereum has the factory");
     }
 
     function test_eoa_everyChain() public {
@@ -388,8 +390,9 @@ contract OwnerCheckForkTest is Test {
             _exec(address(safe), address(safe), abi.encodeCall(ISafe.changeThreshold, (2)), 0);
             bytes memory pre = _pre();
             bytes32 d = keccak256(pre);
+            bytes memory single = _ecdsa(d);
             vm.expectRevert(OwnerCheckProbe.ShortSignatures.selector);
-            probe.check(address(safe), pre, _ecdsa(d));
+            probe.check(address(safe), pre, single);
 
             address[] memory o = new address[](2);
             bytes[] memory s = new bytes[](2);
@@ -492,8 +495,14 @@ contract OwnerCheckForkTest is Test {
             r[0].data = "";
             vm.prank(address(safe));
             // A CREATE2 collision burns all the gas it is given: cap it.
-            (bool ok,) = REGISTRY.call{gas: 3_000_000}(abi.encodeWithSignature("attest(bytes32,(address,uint48,bytes,uint256[])[])", SCHEMA, r));
+            (bool ok,) = REGISTRY.call{gas: 3_000_000}(abi.encodeCall(IModuleRegistry.attest, (SCHEMA, r)));
             assertFalse(ok, "same data, same block, after revoke");
+            // The same data one second later is written: the collision is the block, not the data.
+            uint256 snap = vm.snapshotState();
+            vm.warp(block.timestamp + 1);
+            vm.prank(address(safe));
+            IModuleRegistry(REGISTRY).attest(SCHEMA, r);
+            vm.revertToState(snap);
             r[0].data = abi.encode(uint256(2));
             vm.prank(address(safe));
             IModuleRegistry(REGISTRY).attest(SCHEMA, r);
@@ -514,7 +523,7 @@ contract OwnerCheckForkTest is Test {
             vm.prank(address(safe));
             IModuleRegistry(REGISTRY).trustAttesters(1, self);
 
-            vm.expectRevert();
+            vm.expectRevert(IModuleRegistry.InsufficientAttestations.selector);
             IModuleRegistry(REGISTRY).checkForAccount(address(safe), OWNABLE_VALIDATOR, 7);
 
             AttestationRequest[] memory r = new AttestationRequest[](1);
@@ -522,7 +531,7 @@ contract OwnerCheckForkTest is Test {
             vm.prank(address(safe));
             IModuleRegistry(REGISTRY).attest(SCHEMA, r);
             IModuleRegistry(REGISTRY).checkForAccount(address(safe), OWNABLE_VALIDATOR); // the policy-style check passes
-            vm.expectRevert();
+            vm.expectRevert(IModuleRegistry.InsufficientAttestations.selector);
             IModuleRegistry(REGISTRY).checkForAccount(address(safe), OWNABLE_VALIDATOR, 7); // the validator check does not
 
             vm.warp(block.timestamp + 1);
