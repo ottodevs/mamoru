@@ -90,14 +90,15 @@ export function sharedLimiter(env: Env = process.env): MinuteLimiter {
 
 /**
  * otto/mamoru#606: Envio's free tokens expire (22 Dec 2026) and a refused token stays refused. The first refusal for
- * the token (HTTP 401/403, or Envio's expired-token message in the body of an error answer) marks HyperSync dead for
+ * the token (HTTP 401/403, or Envio's expired-token message in the body of an error answer) marks that token dead for
  * every reader of this process (the proxies, the flow-cover backfill, the chain tail) until the process restarts or
  * the token changes. Dead, nothing is sent: reads go straight to the RPC providers. One alert line, `[alert]`, the
  * way the operator's other one-shot alerts are written. The token itself is kept only to tell a change from a restart
  * of the same one; it is never printed or exported.
  */
 type Dead = { token: string; status: number | null; at: number }
-let dead: Dead | null = null
+/** Every token a HyperSync answer refused in this process (a reader may still hold an earlier one). */
+const dead = new Map<string, Dead>()
 let deadAlerts = 0
 /** Tests: where the one alert line goes. */
 let alertSink: (line: string) => void = (line) => console.error(line)
@@ -106,35 +107,35 @@ export function setHyperSyncAlertSink(f: ((line: string) => void) | null): void 
 }
 /** Tests: HyperSync alive again, as after a restart. */
 export function resetHyperSyncAccess(): void {
-  dead = null
+  dead.clear()
   deadAlerts = 0
 }
 
 /** Whether HyperSync is dead for `token` (a refused or expired token; another token is not). */
 export function hypersyncDead(token: string): boolean {
-  return dead !== null && dead.token === token
+  return dead.has(token)
 }
 
 /** Marks HyperSync dead for `token` and raises the one alert. A second refusal, from any reader, says nothing more. */
 export function markHyperSyncDead(token: string, status: number | null, now: number = Date.now()): void {
-  if (dead !== null && dead.token === token) return
-  dead = { token, status, at: now }
+  if (dead.has(token)) return
+  dead.set(token, { token, status, at: now })
   deadAlerts++
   alertSink(`[alert] HyperSync token refused${status === null ? '' : ` (HTTP ${status})`}: expired or invalid ENVIO_API_TOKEN. HyperSync is off until the operator restarts with a valid token; log reads go to the RPC providers`)
 }
 
 /** For /metrics: whether HyperSync is dead, why and since when (no token). */
 export function hypersyncAccessSnapshot(token?: string): { dead: boolean; status: number | null; since: string | null; alerts: number } {
-  const d = dead !== null && (token === undefined || dead.token === token) ? dead : null
+  const d = token === undefined ? ([...dead.values()][0] ?? null) : (dead.get(token) ?? null)
   return { dead: d !== null, status: d?.status ?? null, since: d ? new Date(d.at).toISOString() : null, alerts: deadAlerts }
 }
 
 /**
- * Envio's wording for a token that is no longer good, in the body of a refusal ("Your token is malformed. API Tokens
- * can be created at ...", "the token has expired"). The adjective must sit next to "token" (or "API token"): a parse
- * error such as `invalid JSON: unexpected token '}'` is not a refusal.
+ * Envio's wording for a token that is no longer good: "Your token is malformed. API Tokens can be created at ...",
+ * "the token has expired". Only phrases that are clearly an auth refusal: a bare `invalid token` or `unexpected token`
+ * is also what a JSON parse error says and never matches.
  */
-const EXPIRED = /\b(?:api[ -]?)?tokens?\s+(?:is\s+|has\s+|was\s+|are\s+)?(?:been\s+)?(?:expired|malformed|revoked|invalid)\b|\b(?:expired|malformed|revoked|invalid)\s+(?:api[ -]?)?tokens?\b/i
+const EXPIRED = /\byour\s+(?:api[ _-]?)?token\s+(?:is|has|was)\s+(?:been\s+)?(?:malformed|expired|revoked|invalid)\b|\btoken\s+(?:has|is|was)\s+(?:expired|revoked|malformed)\b|\bapi[ _-]?tokens?\b[^.\n]{0,40}\b(?:expired|revoked|malformed|invalid)\b|\bapi[ _-]?tokens\s+can\s+be\s+created\b/i
 
 /**
  * Whether a refusal says the token is gone: 401/403, or the expired-token message in the body of a 4xx answer. A 5xx,
@@ -150,9 +151,9 @@ export async function tokenRefused(res: Response): Promise<boolean> {
   }
 }
 
-/** A request the token was good for: a different token than the dead one clears the state (a new token, same process). */
+/** A request this token was good for: it is no longer dead (the others stay so). */
 export function noteTokenWorks(token: string): void {
-  if (dead !== null && dead.token !== token) dead = null
+  dead.delete(token)
 }
 
 export type HyperSyncConfig = {
