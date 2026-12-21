@@ -1,30 +1,55 @@
-// otto/mamoru#608: history reads never drain a provider with a quota, the upstream included.
+// otto/mamoru#608: history reads of the loops that can wait never drain a provider with a quota, the upstream included.
 //
 // A history read is an eth_getLogs range that takes a provider more than HISTORY_RANGE_REQUESTS requests: the line
-// #367/#388 drew for the keyed fallback (the 10-block Alchemy plan), now drawn for every provider. A live tail or an
-// action-path read (a few recent blocks) takes one request and is never one. Each provider with a quota may spend at
-// most `requests` of its requests on history per component (the loop that asked, /c/<component>) per window (a clock
-// hour). Past that the provider is not asked for history by that component until the window turns; a read no provider
-// is left for is refused with HISTORY_CAPPED in its error, never answered with an empty list: missing history is not
-// "no events". The caller holds and asks again later (flow-cover keeps its job, the engine fails its observation).
+// #367/#388 drew for the keyed fallback (the 10-block Alchemy plan), now drawn for every provider with a quota.
+//
+// Scope (review round 1 of #629, a narrower first version):
+// - Base's main proxy only (historyCapFor). The Monad unit runs the same boot with other providers and other block
+//   times; it gets no cap until it is analysed on its own.
+// - Only the purposes whose history can wait (HISTORY_PURPOSES: the loops that only display or account, and the
+//   principal scan). Engine reviews, owner operations, reconciliation, bridges and every other decision or action path
+//   are never capped: an engine's closing read after a catch-up is history by this line (40,000 blocks plus the safe
+//   lag on Infura's 10,000), and a review must not wait an hour for it.
+//
+// Each provider with a quota may spend at most `requests` of its requests on history per purpose per window (a clock
+// hour). The range is charged before the provider is asked. A provider whose window cannot take it ends the proxy's
+// walk over the providers: the ones after it are not asked, since the uncapped order would only have asked them had it
+// failed, so no answer comes from a provider that order would not have accepted there. When nothing was asked the read
+// is refused with HISTORY_CAPPED (JSON-RPC -32002); when providers before it were asked and failed, their own error is
+// returned. Either way it is an error, never an empty list: missing history is not "no events". The caller holds and
+// asks again later (flow-cover keeps its job and is not covered).
+import { BASE_CHAIN_ID } from '@mamoru/domain'
 import type { Component } from './metrics.ts'
 
 /** A range is history for a provider when it takes that provider more requests than this (TRUSTED_LOG_MAX_REQUESTS, #367). */
 export const HISTORY_RANGE_REQUESTS = 4n
-/** Requests a provider with a quota may spend on history per component per window, by default (MAMORU_HISTORY_CAP). */
+/** Requests a provider with a quota may spend on history per purpose per window, by default (MAMORU_HISTORY_CAP). */
 export const HISTORY_CAP_REQUESTS = 40
 /** The window the cap counts in: a clock hour. */
 export const HISTORY_CAP_WINDOW_MS = 3_600_000
-/** The words every capped refusal carries, so a caller can tell a deferred read from a provider failure. */
+/** The words every capped refusal carries. */
 export const HISTORY_CAPPED = 'history read capped'
+/** And the words of one whose range takes more requests than the whole window: no later window takes it either. */
+export const HISTORY_TOO_WIDE = 'more than the whole window'
 /**
- * The JSON-RPC code of that refusal: -32002, resource unavailable (EIP-1474). Not 429 or -32603, which viem asks again
- * at once: the window is still spent a second later. The operator's engine still gives such a review its one quick
- * follow-up (operator.ts transientRpcError), as for any provider that is unavailable for now.
+ * The JSON-RPC code of a capped refusal: -32002, resource unavailable (EIP-1474). Not 429 or -32603, which viem asks
+ * again at once: the window is still spent a second later.
  */
 export const HISTORY_CAPPED_CODE = -32002
 
+/**
+ * The purposes (/c/<component>) whose history reads are capped: the loops that only display or account (block-clock.ts
+ * CLOCK_TOLERANT: snapshot, which runs the flow-cover backfill, usage, deposits) and the principal scan (its 500k-block
+ * windows). Anything else, `unlabelled` included, is never capped.
+ */
+export const HISTORY_PURPOSES: ReadonlySet<string> = new Set(['snapshot', 'usage', 'deposits', 'principal'])
+
+export function historyPurpose(component: string): boolean {
+  return HISTORY_PURPOSES.has(component)
+}
+
 export type HistoryCapConfig = { requests: number; windowMs?: number }
+export type HistoryTake = 'ok' | 'spent' | 'too_wide'
 
 /** Whether a range that takes a provider `requests` requests is history for it. */
 export function isHistory(requests: bigint): boolean {
@@ -32,33 +57,50 @@ export function isHistory(requests: bigint): boolean {
 }
 
 /**
- * MAMORU_HISTORY_CAP: requests per component, per provider with a quota, per hour (0: such a provider is never asked
- * for history). Unset or not a whole number: HISTORY_CAP_REQUESTS. Read when the boot starts the proxy.
+ * MAMORU_HISTORY_CAP: requests per purpose, per provider with a quota, per hour (0: such a provider is never asked for
+ * history by those purposes). Unset or empty: HISTORY_CAP_REQUESTS. Anything but a whole number refuses the boot.
  */
 export function historyCapFromEnv(env: Record<string, string | undefined> = process.env): HistoryCapConfig {
   const v = env.MAMORU_HISTORY_CAP?.trim()
+  if (v === undefined || v === '') return { requests: HISTORY_CAP_REQUESTS }
   const n = Number(v)
-  return { requests: v && Number.isInteger(n) && n >= 0 ? n : HISTORY_CAP_REQUESTS }
+  if (!/^\d+$/.test(v) || !Number.isSafeInteger(n)) throw new Error(`MAMORU_HISTORY_CAP must be a whole number of requests (got ${JSON.stringify(v.slice(0, 20))})`)
+  return { requests: n }
 }
 
-/** Whether an error (a JSON-RPC error object, or a client error wrapping one at any depth) is a capped history refusal. */
-export function historyCapped(e: unknown): boolean {
+/** The cap of the main proxy on `chainId`: Base only (MAMORU_HISTORY_CAP read and checked there); null on any other chain. */
+export function historyCapFor(chainId: number, env: Record<string, string | undefined> = process.env): HistoryCapConfig | null {
+  return chainId === BASE_CHAIN_ID ? historyCapFromEnv(env) : null
+}
+
+/** The chain of an error: a JSON-RPC error object, or a client error wrapping one at any depth. */
+function chainOf(e: unknown): any[] {
+  const out: any[] = []
   let x: any = e
-  for (let i = 0; i < 8 && x != null; i++, x = x.cause) {
-    if (typeof x === 'string') return x.includes(HISTORY_CAPPED)
-    if (typeof x !== 'object') return false
-    if ([x.message, x.details, x.shortMessage].some((m) => typeof m === 'string' && m.includes(HISTORY_CAPPED))) return true
-  }
-  return false
+  for (let i = 0; i < 8 && x != null && typeof x === 'object'; i++, x = x.cause) out.push(x)
+  return out
+}
+const says = (links: any[], words: string) => links.some((x) => [x.message, x.details, x.shortMessage].some((m) => typeof m === 'string' && m.includes(words)))
+
+/** Whether an error is a capped history refusal: code -32002 and HISTORY_CAPPED, at any depth. */
+export function historyCapped(e: unknown): boolean {
+  const links = chainOf(e)
+  return links.some((x) => x.code === HISTORY_CAPPED_CODE) && says(links, HISTORY_CAPPED)
 }
 
-/** The history requests each (component, provider) spent in the current window. In memory: a restart starts a window over. */
+/** Whether it is one a later window takes (spent for now), not one wider than any window. */
+export function historyDeferred(e: unknown): boolean {
+  return historyCapped(e) && !says(chainOf(e), HISTORY_TOO_WIDE)
+}
+
+/** The history requests each (purpose, provider) spent in the current window. In memory: a restart starts a window over. */
 export class HistoryCap {
   readonly requests: number
   readonly windowMs: number
   private readonly used = new Map<string, { window: number; n: bigint; told: boolean }>()
 
   constructor(cfg: HistoryCapConfig) {
+    if (!Number.isSafeInteger(cfg.requests) || cfg.requests < 0) throw new Error('the history cap must be a whole number of requests')
     this.requests = cfg.requests
     this.windowMs = cfg.windowMs !== undefined && cfg.windowMs > 0 ? cfg.windowMs : HISTORY_CAP_WINDOW_MS
   }
@@ -67,21 +109,18 @@ export class HistoryCap {
     const window = Math.floor(now / this.windowMs)
     const key = `${component}|${provider}`
     let e = this.used.get(key)
-    if (!e || e.window !== window) this.used.set(key, (e = { window, n: 0n, told: false }))
+    // Only a later window starts over: a clock stepped back keeps what was spent.
+    if (!e || window > e.window) this.used.set(key, (e = { window, n: 0n, told: false }))
     return e
   }
 
-  /** Whether `n` more history requests of `component` fit on `provider` in this window. */
-  fits(component: Component, provider: string, n: bigint, now: number = Date.now()): boolean {
-    return this.entry(component, provider, now).n + n <= BigInt(this.requests)
-  }
-
-  /** Spends `n` history requests of `component` on `provider` when they fit; false (nothing spent) when they do not. */
-  take(component: Component, provider: string, n: bigint, now: number = Date.now()): boolean {
+  /** Spends `n` history requests of `component` on `provider` when they fit; otherwise spends nothing and says why. */
+  take(component: Component, provider: string, n: bigint, now: number = Date.now()): HistoryTake {
+    if (n > BigInt(this.requests)) return 'too_wide'
     const e = this.entry(component, provider, now)
-    if (e.n + n > BigInt(this.requests)) return false
+    if (e.n + n > BigInt(this.requests)) return 'spent'
     e.n += n
-    return true
+    return 'ok'
   }
 
   /** True the first time in a window a read of `component` is capped on `provider`: what is said once in the journal. */
