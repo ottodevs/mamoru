@@ -124,22 +124,35 @@ export function markHyperSyncDead(token: string, status: number | null, now: num
 }
 
 /** For /metrics: whether HyperSync is dead, why and since when (no token). */
-export function hypersyncAccessSnapshot(): { dead: boolean; status: number | null; since: string | null; alerts: number } {
-  return { dead: dead !== null, status: dead?.status ?? null, since: dead ? new Date(dead.at).toISOString() : null, alerts: deadAlerts }
+export function hypersyncAccessSnapshot(token?: string): { dead: boolean; status: number | null; since: string | null; alerts: number } {
+  const d = dead !== null && (token === undefined || dead.token === token) ? dead : null
+  return { dead: d !== null, status: d?.status ?? null, since: d ? new Date(d.at).toISOString() : null, alerts: deadAlerts }
 }
 
-/** Envio's message for a token that is no longer valid, in the body of a refusal. */
-const EXPIRED = /token[^"]{0,60}(expired|invalid|revoked)|(expired|invalid|revoked)[^"]{0,60}token|api key[^"]{0,40}(expired|invalid)/i
+/**
+ * Envio's wording for a token that is no longer good, in the body of a refusal ("Your token is malformed. API Tokens
+ * can be created at ...", "the token has expired"). The adjective must sit next to "token" (or "API token"): a parse
+ * error such as `invalid JSON: unexpected token '}'` is not a refusal.
+ */
+const EXPIRED = /\b(?:api[ -]?)?tokens?\s+(?:is\s+|has\s+|was\s+|are\s+)?(?:been\s+)?(?:expired|malformed|revoked|invalid)\b|\b(?:expired|malformed|revoked|invalid)\s+(?:api[ -]?)?tokens?\b/i
 
-/** Whether a refusal says the token is gone: 401/403, or the expired-token message in the body of another error answer. */
+/**
+ * Whether a refusal says the token is gone: 401/403, or the expired-token message in the body of a 4xx answer. A 5xx,
+ * a 429 and a success are never one. The body is read from a clone: the caller can still read it when this is false.
+ */
 export async function tokenRefused(res: Response): Promise<boolean> {
   if (res.status === 401 || res.status === 403) return true
-  if (res.ok || res.status === 429) return false
+  if (res.ok || res.status === 429 || res.status >= 500) return false
   try {
-    return EXPIRED.test((await res.text()).slice(0, 2_000))
+    return EXPIRED.test((await res.clone().text()).slice(0, 2_000))
   } catch {
     return false
   }
+}
+
+/** A request the token was good for: a different token than the dead one clears the state (a new token, same process). */
+export function noteTokenWorks(token: string): void {
+  if (dead !== null && dead.token !== token) dead = null
 }
 
 export type HyperSyncConfig = {
@@ -302,6 +315,8 @@ export async function hypersyncLogs(
   let page = 0
   let lastArchive: bigint | null = null
   while (next < end) {
+    // Another reader may have had the token refused meanwhile.
+    if (hypersyncDead(cfg.token)) throw new HyperSyncError('access', 'HyperSync is off: its token was refused')
     if (page >= maxPages) {
       if (o.partial) break
       throw new HyperSyncError('answer', `HyperSync needs more than ${maxPages} pages for this range`)
@@ -344,6 +359,7 @@ export async function hypersyncLogs(
       throw new HyperSyncError('access', `HyperSync refused the token (HTTP ${res.status})`, res.status)
     }
     if (!res.ok) throw new HyperSyncError('http', `HyperSync answered HTTP ${res.status}`, res.status)
+    noteTokenWorks(cfg.token)
     let j: any
     try {
       j = await res.json()

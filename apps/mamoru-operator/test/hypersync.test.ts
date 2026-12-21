@@ -1,9 +1,9 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BudgetBook } from '../src/rpc-budget.ts'
-import { HyperSyncError, hypersyncAccessSnapshot, hypersyncDead, hypersyncFromEnv, hypersyncLogs, MinuteLimiter, resetHyperSyncAccess, rpmFromEnv, sameLogs, selectionOf, setHyperSyncAlertSink, toRpcLog, type HyperSyncConfig } from '../src/hypersync.ts'
+import { HyperSyncError, hypersyncAccessSnapshot, hypersyncDead, hypersyncFromEnv, hypersyncLogs, markHyperSyncDead, MinuteLimiter, resetHyperSyncAccess, rpmFromEnv, sameLogs, selectionOf, setHyperSyncAlertSink, toRpcLog, type HyperSyncConfig } from '../src/hypersync.ts'
 import { RpcMetrics } from '../src/metrics.ts'
 import { HYPERSYNC_LABEL, startRpcProxy } from '../src/rpc-proxy.ts'
 
@@ -210,6 +210,10 @@ function proxyWorld(logs: Chain[], o: { hsLogs?: Chain[]; archive?: number; over
 }
 
 const dirs: string[] = []
+beforeEach(() => {
+  resetHyperSyncAccess()
+  setHyperSyncAlertSink(() => {})
+})
 afterEach(() => {
   resetHyperSyncAccess()
   setHyperSyncAlertSink(null)
@@ -389,6 +393,53 @@ describe('HyperSync token refused (expired)', () => {
     }
     expect(hypersyncDead(TOKEN)).toBe(false)
     expect(alerts).toEqual([])
+  })
+
+  test('a 5xx whose body says "invalid token" does not kill HyperSync', async () => {
+    const alerts: string[] = []
+    setHyperSyncAlertSink((l) => alerts.push(l))
+    const w = hyperWorld([], { override: () => new Response('invalid token', { status: 503 }) })
+    const err = await hypersyncLogs(cfg(w.fetch), { address: ADDR }, 0n, 99n).catch((e) => e)
+    expect(err.kind).toBe('http')
+    expect(hypersyncDead(TOKEN)).toBe(false)
+    expect(alerts).toEqual([])
+  })
+
+  test("Envio's malformed-token message is dead; a JSON parse error is not", async () => {
+    const alerts: string[] = []
+    setHyperSyncAlertSink((l) => alerts.push(l))
+    const parse = hyperWorld([], { override: () => new Response("invalid JSON: unexpected token '}'", { status: 400 }) })
+    const e1 = await hypersyncLogs(cfg(parse.fetch), { address: ADDR }, 0n, 99n).catch((e) => e)
+    expect(e1.kind).toBe('http')
+    expect(hypersyncDead(TOKEN)).toBe(false)
+    const bad = hyperWorld([], { override: () => new Response('Your token is malformed. API Tokens can be created at https://app.envio.dev/api-tokens', { status: 400 }) })
+    const e2 = await hypersyncLogs(cfg(bad.fetch), { address: ADDR }, 0n, 99n).catch((e) => e)
+    expect(e2.kind).toBe('access')
+    expect(hypersyncDead(TOKEN)).toBe(true)
+    expect(alerts.length).toBe(1)
+  })
+
+  test('a timeout does not kill HyperSync', async () => {
+    const w = hyperWorld([], { override: () => Promise.reject(Object.assign(new Error('t'), { name: 'TimeoutError' })) })
+    await hypersyncLogs(cfg(w.fetch), { address: ADDR }, 0n, 99n).catch(() => null)
+    expect(hypersyncDead(TOKEN)).toBe(false)
+  })
+
+  test('the refusal body stays readable for the caller when the token is not refused (clone)', async () => {
+    const { tokenRefused } = await import('../src/hypersync.ts')
+    const res = new Response('some other 400', { status: 400 })
+    expect(await tokenRefused(res)).toBe(false)
+    expect(await res.text()).toBe('some other 400')
+  })
+
+  test('a different token that works clears the dead state; the snapshot is token-aware', async () => {
+    markHyperSyncDead(TOKEN, 401)
+    expect(hypersyncAccessSnapshot(TOKEN).dead).toBe(true)
+    expect(hypersyncAccessSnapshot('new-token-not-real').dead).toBe(false)
+    const w = hyperWorld([])
+    await hypersyncLogs({ ...cfg(w.fetch), token: 'new-token-not-real' }, { address: ADDR }, 0n, 99n)
+    expect(hypersyncAccessSnapshot().dead).toBe(false)
+    expect(hypersyncDead(TOKEN)).toBe(false)
   })
 
   test('another token is not dead', async () => {

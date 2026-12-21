@@ -2,7 +2,7 @@
 // Base (fixtures/chain-tail: one HyperSync answer and the JSON-RPC answers of a public node for the same blocks), the
 // tail's safety rules on this source (reorgs, a short read, one view per answer), its own share of the token's minute,
 // and the fallback to the RPC providers on 429, 403 and timeouts.
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -476,6 +476,7 @@ describe('rate limits and fallback', () => {
 
   test('403 and timeouts are classified; nothing about the token is in an error', async () => {
     const c = chain(1_000n)
+    setHyperSyncAlertSink(() => {})
     const { t } = transportOver(c, { fail: () => ({ status: 403 }) })
     const e = await t.read([toSafe], 1n, 2n, []).catch((x) => x)
     expect(e).toBeInstanceOf(TailError)
@@ -485,6 +486,7 @@ describe('rate limits and fallback', () => {
     resetHyperSyncAccess()
     const slow = hyperSyncTailTransport({ url: HS, token: TOKEN, limiter: new MinuteLimiter(60), timeoutMs: 20, fetch: (_u, init) => new Promise((_, rej) => init.signal!.addEventListener('abort', () => rej(Object.assign(new Error('t'), { name: 'TimeoutError' })))) })
     await expect(slow.head()).rejects.toMatchObject({ kind: 'timeout' })
+    expect(hypersyncDead(TOKEN)).toBe(false)
   })
 
   test('a refused token (otto/mamoru#606) marks HyperSync dead for the process, raises one alert, and sends nothing after', async () => {
@@ -502,6 +504,17 @@ describe('rate limits and fallback', () => {
     expect(sent).toBe(0)
     expect(alerts.length).toBe(1)
     expect(hypersyncAccessSnapshot().dead).toBe(true)
+  })
+
+  test('HyperRPC sends nothing for a dead token, and a bare HyperRPC 403 does not mark it dead (otto/mamoru#606)', async () => {
+    let sent = 0
+    const rpc = hyperRpcTransport({ url: 'https://8453.rpc.hypersync.xyz', token: TOKEN, fetch: async () => (sent++, new Response('no', { status: 403 })) })
+    expect(((await rpc.head().catch((x: TailError) => x)) as TailError).kind).toBe('access')
+    expect(sent).toBe(1)
+    expect(hypersyncDead(TOKEN)).toBe(false)
+    markHyperSyncDead(TOKEN, 401)
+    expect(((await rpc.head().catch((x: TailError) => x)) as TailError).kind).toBe('access')
+    expect(sent).toBe(1)
   })
 
   test('auto: HyperRPC refused (403) reads from HyperSync from then on', async () => {
@@ -523,6 +536,10 @@ const UPSTREAM = 'https://base.quiknode.pro/test-key/'
 const WITNESS = 'https://base-rpc.publicnode.com'
 const stops: (() => void)[] = []
 const dirs: string[] = []
+beforeEach(() => {
+  resetHyperSyncAccess()
+  setHyperSyncAlertSink(() => {})
+})
 afterEach(() => {
   resetHyperSyncAccess()
   setHyperSyncAlertSink(null)

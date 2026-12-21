@@ -25,7 +25,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { chainOf, isChainId, secondsToBlocks } from '@mamoru/domain'
-import { DEFAULT_HYPERSYNC_RPM, HYPERSYNC_URLS, LOG_FIELDS, MinuteLimiter, hypersyncDead, markHyperSyncDead, rpmFromEnv, sameLogs, toRpcLog, tokenRefused, waitOf, type RpcLog, type Selection } from './hypersync.ts'
+import { DEFAULT_HYPERSYNC_RPM, HYPERSYNC_URLS, LOG_FIELDS, MinuteLimiter, hypersyncDead, markHyperSyncDead, noteTokenWorks, rpmFromEnv, sameLogs, toRpcLog, tokenRefused, waitOf, type RpcLog, type Selection } from './hypersync.ts'
 
 type Env = Record<string, string | undefined>
 
@@ -235,6 +235,12 @@ export function hyperRpcTransport(o: HyperRpcOptions): TailTransport {
   const send = o.fetch ?? fetch
   let id = 0
   async function call(batch: { method: string; params: unknown[] }[]): Promise<any[]> {
+    // otto/mamoru#606: the token HyperSync refused is the HyperRPC token too: nothing is sent. A bare HyperRPC 403 below
+    // does not mark it dead (HyperRPC may simply not be enabled for it); the fallback to HyperSync stays.
+    if (hypersyncDead(o.token)) {
+      o.onError?.(batch[0]!.method, 'access')
+      throw new TailError('access', 'HyperRPC: the token was refused earlier')
+    }
     const body = batch.map((c) => ({ jsonrpc: '2.0', id: ++id, method: c.method, params: c.params }))
     const counts = new Map<string, number>()
     for (const c of batch) counts.set(c.method, (counts.get(c.method) ?? 0) + 1)
@@ -463,6 +469,7 @@ export function hyperSyncTailTransport(o: HyperSyncTailOptions): TailTransport {
       return fail(new TailError('rate', 'HyperSync refused for rate', 429, wait ?? undefined))
     }
     if (!res.ok) return fail(new TailError('http', `HyperSync answered HTTP ${res.status}`, res.status))
+    noteTokenWorks(o.token)
     try {
       return await res.json()
     } catch {
