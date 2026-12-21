@@ -134,7 +134,9 @@ export async function requestsWaiting(client: PublicClient, safes: readonly Addr
   let settled
   try {
     settled = await aggregateReads(client, mc3, undefined, reads)
-  } catch {
+  } catch (e) {
+    // Visible, so a batch that always fails (and costs N+1 reads) does not go unnoticed.
+    console.error('[recovery-watch] batch failed, reading each Safe on its own:', e instanceof Error ? e.message : e)
     return out
   }
   settled.forEach((r, i) => {

@@ -2973,7 +2973,10 @@ export class Operator {
     const quiet = Object.values(this.store.state.accounts)
       .filter((a) => a.ctx.chainId === this.cfg.chainId && !(a.recoveryWatch ?? []).some((e) => e.status === 'pending'))
       .map((a) => getAddress(a.ctx.address) as Address)
-    const batched = await requestsWaiting(this.client, quiet, this.cfg.registry)
+    const batched = await requestsWaiting(this.client, quiet, this.cfg.registry).catch((e) => {
+      logErr('[recovery-watch] batch:', e)
+      return new Map<Address, boolean>()
+    })
     for (const acc of Object.values(this.store.state.accounts)) {
       if (acc.ctx.chainId !== this.cfg.chainId) continue
       const safe = getAddress(acc.ctx.address) as Address
