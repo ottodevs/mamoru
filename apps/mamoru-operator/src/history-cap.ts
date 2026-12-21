@@ -3,21 +3,26 @@
 // A history read is an eth_getLogs range that takes a provider more than HISTORY_RANGE_REQUESTS requests: the line
 // #367/#388 drew for the keyed fallback (the 10-block Alchemy plan), now drawn for every provider with a quota.
 //
-// Scope (review round 1 of #629, a narrower first version):
+// Scope (review rounds 1 and 2 of #629, the smallest correct version):
 // - Base's main proxy only (historyCapFor). The Monad unit runs the same boot with other providers and other block
 //   times; it gets no cap until it is analysed on its own.
-// - Only the purposes whose history can wait (HISTORY_PURPOSES: the loops that only display or account, and the
-//   principal scan). Engine reviews, owner operations, reconciliation, bridges and every other decision or action path
-//   are never capped: an engine's closing read after a catch-up is history by this line (40,000 blocks plus the safe
-//   lag on Infura's 10,000), and a review must not wait an hour for it.
+// - Only the principal scan (HISTORY_PURPOSES): fixed 500k-block windows (principal-scan.ts SCAN_WINDOW_BLOCKS), 50
+//   requests each on Infura's 10,000, never narrowed on a refusal. Engine reviews, owner operations, reconciliation,
+//   bridges and every other decision or action path are never capped (an engine's closing read after a catch-up is
+//   history by this line). Neither are the display loops: the flow-cover backfill narrows its page on a refusal, and a
+//   page narrowed under this line is no history and would be read uncapped, so a cap on it could be stepped around; it
+//   stays bounded by its own per-tick page limit (BACKFILL_PAGES_PER_TICK). The deposit look reads fixed 2,000-block
+//   pages, one request on Infura: never history there.
 //
 // Each provider with a quota may spend at most `requests` of its requests on history per purpose per window (a clock
 // hour). The range is charged before the provider is asked. A provider whose window cannot take it ends the proxy's
 // walk over the providers: the ones after it are not asked, since the uncapped order would only have asked them had it
 // failed, so no answer comes from a provider that order would not have accepted there. When nothing was asked the read
 // is refused with HISTORY_CAPPED (JSON-RPC -32002); when providers before it were asked and failed, their own error is
-// returned. Either way it is an error, never an empty list: missing history is not "no events". The caller holds and
-// asks again later (flow-cover keeps its job and is not covered).
+// returned. Either way it is an error, never an empty list: missing history is not "no events". The principal scan
+// keeps its window and asks again at its next run. At the default cap a 500k-block window is wider than the whole window
+// (`too_wide`): the scan never reads one from Infura, and without HyperSync it waits (it is off by default,
+// MAMORU_PRINCIPAL_SCAN).
 import { BASE_CHAIN_ID } from '@mamoru/domain'
 import type { Component } from './metrics.ts'
 
@@ -37,12 +42,8 @@ export const HISTORY_TOO_WIDE = 'more than the whole window'
  */
 export const HISTORY_CAPPED_CODE = -32002
 
-/**
- * The purposes (/c/<component>) whose history reads are capped: the loops that only display or account (block-clock.ts
- * CLOCK_TOLERANT: snapshot, which runs the flow-cover backfill, usage, deposits) and the principal scan (its 500k-block
- * windows). Anything else, `unlabelled` included, is never capped.
- */
-export const HISTORY_PURPOSES: ReadonlySet<string> = new Set(['snapshot', 'usage', 'deposits', 'principal'])
+/** The purposes (/c/<component>) whose history reads are capped: the principal scan. Anything else is never capped. */
+export const HISTORY_PURPOSES: ReadonlySet<string> = new Set(['principal'])
 
 export function historyPurpose(component: string): boolean {
   return HISTORY_PURPOSES.has(component)
@@ -89,8 +90,8 @@ export function historyCapped(e: unknown): boolean {
 }
 
 /** Whether it is one a later window takes (spent for now), not one wider than any window. */
-export function historyDeferred(e: unknown): boolean {
-  return historyCapped(e) && !says(chainOf(e), HISTORY_TOO_WIDE)
+export function historyTooWide(e: unknown): boolean {
+  return historyCapped(e) && says(chainOf(e), HISTORY_TOO_WIDE)
 }
 
 /** The history requests each (purpose, provider) spent in the current window. In memory: a restart starts a window over. */

@@ -766,8 +766,8 @@ export async function bootOperator(o: BootOptions) {
   // otto/mamoru#590: MAMORU_RPC_ROUTERS (a Lasso RPC on the Monad unit) goes to this proxy only, after every other
   // provider; each router proves this chain before its first use. Unset (Base): none.
   // otto/mamoru#608: on Base, no provider with a quota (the upstream included) spends more than MAMORU_HISTORY_CAP requests
-  // an hour on the history ranges of a purpose that can wait (history-cap.ts); past it the read is refused, never answered
-  // empty. Off on any other chain (the Monad unit boots here too).
+  // an hour on the history ranges of a capped purpose (history-cap.ts: the principal scan); past it the read is refused,
+  // never answered empty. Off on any other chain (the Monad unit boots here too).
   const proxy = startRpcProxy(o.rpcUrl, { trusted: trustedUrls, metrics: rpcMetrics, quota, readCache: true, chainId: chain.chainId, proven: chain.proven, keyedLogMaxRequests: 4n, historyCap: historyCapFor(chain.chainId), chainTail, routers: routersFromEnv(), ...(o.shadow ? { shadow: true } : {}) })
   // The flow-cover backfill reads its finalized history from HyperSync as the proxy reads wide log ranges: same token,
   // same per-process minute budget, never against a loopback upstream (a fork).
