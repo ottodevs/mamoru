@@ -7,8 +7,8 @@ import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ChainJournal, JournalError, journalModeFromEnv, partsOf } from '../src/chain-journal.ts'
-import { ChainTail, chainTailFromEnv, matches, type Header, type TailTransport } from '../src/chain-tail.ts'
-import type { RpcLog, Selection } from '../src/hypersync.ts'
+import { ChainTail, TailError, chainTailFromEnv, hyperSyncTailTransport, matches, type Header, type TailTransport } from '../src/chain-tail.ts'
+import { MinuteLimiter, hypersyncDead, markHyperSyncDead, resetHyperSyncAccess, setHyperSyncAlertSink, type RpcLog, type Selection } from '../src/hypersync.ts'
 
 const hex = (n: bigint | number) => `0x${n.toString(16)}`
 const word = (c: string, n: bigint | number) => `0x${c.repeat(8)}${n.toString(16).padStart(56, '0')}`
@@ -489,5 +489,151 @@ describe('final gate round', () => {
     expect(BigInt(t2.stats().cursor!)).toBe(c.head)
     expect(db2.logsIn([NPM], 0n, 5_000n)).toHaveLength(0)
     db2.close()
+  })
+})
+
+describe('HyperSync dead (otto/mamoru#606)', () => {
+  afterEach(() => {
+    resetHyperSyncAccess()
+    setHyperSyncAlertSink(null)
+  })
+
+  /**
+   * A shadow tail whose live reads come from a source that keeps answering, and whose archive fill goes to HyperSync
+   * with `token` (the real transport over a fetch that counts what is sent). Every keyed read is counted.
+   */
+  function deadSetup(c: Chain, db: ChainJournal, token: string, answer: () => Response, clock = { t: 1_000_000 }) {
+    const live = source(c)
+    const sent: string[] = []
+    const hs = hyperSyncTailTransport({
+      url: 'https://hypersync.example',
+      token,
+      limiter: new MinuteLimiter(60),
+      now: () => clock.t,
+      fetch: async (url) => {
+        sent.push(String(url))
+        return answer()
+      },
+    })
+    const reads: { from: bigint; to: bigint }[] = []
+    const t: TailTransport = {
+      ...live.t,
+      read: async (filters, from, to, headers) => {
+        reads.push({ from, to })
+        return live.t.read(filters, from, to, headers)
+      },
+      archive: hs.archive!,
+      archiveDead: hs.archiveDead!,
+    }
+    const keyed = { hash: 0, safe: 0, finalized: 0 }
+    const tail = new ChainTail({
+      chainId: 8453,
+      mode: 'on',
+      transport: t,
+      windowBlocks: 50n,
+      journal: { db, mode: 'shadow' },
+      keyed: {
+        hash: async (n) => (keyed.hash++, c.hash(n)),
+        safe: async () => (keyed.safe++, c.head),
+        finalized: async () => (keyed.finalized++, c.head - 10n),
+      },
+      now: () => clock.t,
+    })
+    return { tail, clock, sent, reads, keyed }
+  }
+
+  test('a refused token stops the archive fill; the live tail goes on; nothing is read in its place', async () => {
+    const alerts: string[] = []
+    setHyperSyncAlertSink((l) => alerts.push(l))
+    const token = 'tok-606-refused'
+    const c = chain(5_000n)
+    c.collect(200n, 7)
+    c.collect(4_000n, 7)
+    const db = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
+    const { tail, clock, sent, reads, keyed } = deadSetup(c, db, token, () => new Response('unauthorized', { status: 401 }))
+    await tail.tick()
+    const begin = BigInt(tail.stats().cursor!)
+    tail.learn(history(7), 100n)
+    c.collect(5_012n, 7)
+    await run(c, tail, clock, 4)
+    // One request reached HyperSync (the refused one), one keyed finalized read before it; nothing after, in any tick.
+    expect(sent).toHaveLength(1)
+    expect(hypersyncDead(token)).toBe(true)
+    expect(alerts).toHaveLength(1)
+    expect(keyed.finalized).toBe(1)
+    await run(c, tail, clock, 3)
+    expect(sent).toHaveLength(1)
+    expect(keyed.finalized).toBe(1)
+    // The live tail is untouched: running, at the head, serving what it read itself.
+    const st = tail.stats()
+    expect(st.state).toBe('running')
+    expect(BigInt(st.cursor!)).toBe(c.head)
+    expect(st.errors.access).toBe(0)
+    const got = tail.answer(history(7), begin + 1n, c.head)
+    expect(Array.isArray(got) && got.map((l) => BigInt(l.blockNumber))).toEqual([5_012n])
+    // No read of the gap in place of the archive: the live source was never asked below where the tail began.
+    for (const r of reads) expect(r.from > begin).toBe(true)
+    // In /metrics: dead, the selection (two parts: Decrease, Collect) still queued, nothing filled or archived, no error counted against the tail.
+    expect(st.journal!.archive).toMatchObject({ dead: true, queued: 2, filled: 0, logs: 0, errors: 0 })
+    expect(db.logsIn([NPM], 0n, begin)).toHaveLength(0)
+    // The fill's start is kept in the journal (asked from 100, covered later): a restart with a valid token resumes it.
+    const row = db.selections().find((r) => r.active)!
+    expect(row.askFrom).toBe(100n)
+    expect(row.since! > 100n).toBe(true)
+    db.close()
+  })
+
+  test('dead before the first fill (refused in another reader): nothing sent, no keyed read; the queue resumes after a restart', async () => {
+    setHyperSyncAlertSink(() => {})
+    const token = 'tok-606-earlier'
+    markHyperSyncDead(token, 403)
+    const path = join(tmp(), 'j.sqlite')
+    const c = chain(5_000n)
+    c.collect(200n, 7)
+    c.collect(4_000n, 7)
+    const db = ChainJournal.open(path, 8453)
+    const { tail, clock, sent, keyed } = deadSetup(c, db, token, () => new Response('{}', { status: 200 }))
+    await tail.tick()
+    tail.learn(history(7), 100n)
+    await run(c, tail, clock, 4)
+    expect(sent).toHaveLength(0)
+    expect(keyed.finalized).toBe(0)
+    expect(tail.stats().state).toBe('running')
+    expect(tail.stats().journal!.archive).toMatchObject({ dead: true, queued: 2, reads: 0 })
+    tail.stop()
+    db.close()
+
+    // Restarted with HyperSync alive (a valid token): the fill picks up the queue from the journal.
+    resetHyperSyncAccess()
+    const db2 = ChainJournal.open(path, 8453)
+    const { tail: t2, clock: k2, src } = tailOver(c, db2, { mode: 'shadow', now: { t: clock.t + 60_000 } })
+    await run(c, t2, k2, 4)
+    expect(src.archives.length).toBeGreaterThan(0)
+    expect(t2.stats().journal!.archive).toMatchObject({ dead: false, queued: 0, filled: 2 })
+    expect(db2.logsIn([NPM], 100n, 4_999n).map((l) => BigInt(l.blockNumber))).toEqual([200n, 4_000n])
+    db2.close()
+  })
+
+  test('an archive read failing for another reason leaves the live tail running and is tried again', async () => {
+    const c = chain(5_000n)
+    c.collect(200n, 7)
+    const db = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
+    const src = source(c)
+    const real = src.t.archive!
+    let fails = 1
+    src.t.archive = async (f, from, to) => {
+      if (fails-- > 0) throw new TailError('http', 'HyperSync answered HTTP 500', 500)
+      return real(f, from, to)
+    }
+    const { tail, clock } = tailOver(c, db, { mode: 'shadow', src })
+    await tail.tick()
+    tail.learn(history(7), 100n)
+    await run(c, tail, clock, 4)
+    const st = tail.stats()
+    expect(st.state).toBe('running')
+    expect(st.errors.http).toBe(0)
+    expect(st.journal!.archive).toMatchObject({ errors: 1, dead: false, filled: 2, queued: 0 })
+    expect(db.logsIn([NPM], 100n, 4_999n).map((l) => BigInt(l.blockNumber))).toEqual([200n])
+    db.close()
   })
 })

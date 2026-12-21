@@ -126,6 +126,11 @@ export interface TailTransport {
    * as one answer goes: `to` is the last block it read in full. Where the source can (HyperSync).
    */
   archive?(filters: readonly Selection[], from: bigint, to: bigint): Promise<{ logs: RpcLog[]; to: bigint }>
+  /**
+   * otto/mamoru#606: whether the archive's source refused its token (HyperSync dead for it in this process): the fill
+   * sends nothing more, not even the keyed finalized read, until a restart.
+   */
+  archiveDead?(): boolean
 }
 
 const HASH = /^0x[0-9a-f]{64}$/
@@ -567,6 +572,7 @@ export function hyperSyncTailTransport(o: HyperSyncTailOptions): TailTransport {
     header: headerAt,
     headers: headersOf,
     span: ALL_BLOCKS_MAX - 1_000n,
+    archiveDead: () => hypersyncDead(o.token),
     async archive(filters, from, to) {
       if (!filters.length || to < from) return { logs: [], to: from - 1n }
       // No include_all_blocks: the blocks of the logs only, any span; the answer pages at its own limits (next_block).
@@ -775,7 +781,12 @@ export type JournalTailStats = {
   selections: number
   commits: number
   failures: number
-  archive: { reads: number; logs: number; filled: number; inconsistent: number }
+  /**
+   * `dead` (otto/mamoru#606): the archive's source refused its token, the fill stopped until a restart; `queued`: the
+   * selections still waiting for a fill (kept in the journal, never read from a keyed provider instead); `errors`: reads
+   * that failed (the live tail is not touched by them).
+   */
+  archive: { reads: number; logs: number; filled: number; inconsistent: number; errors: number; dead: boolean; queued: number }
   served: { requests: number; logs: number }
   compare: { match: number; mismatch: number }
 }
@@ -870,7 +881,7 @@ export class ChainTail {
   private journalOk = true
   /** The newest block the keyed providers called finalized, as last read (the archive fill reads nothing above it). */
   private finalized: bigint | null = null
-  private readonly jst = { archive: { reads: 0, logs: 0, filled: 0, inconsistent: 0 }, served: { requests: 0, logs: 0 }, compare: { match: 0, mismatch: 0 } }
+  private readonly jst = { archive: { reads: 0, logs: 0, filled: 0, inconsistent: 0, errors: 0, dead: false }, served: { requests: 0, logs: 0 }, compare: { match: 0, mismatch: 0 } }
   private readonly st = {
     ticks: 0,
     reads: 0,
@@ -1243,6 +1254,37 @@ export class ChainTail {
     // Shadow only: in `on` nothing the archive fills is served (it waits for the conservation checks), so its reads and
     // the keyed finalized height would buy nothing there.
     if (!j || !this.journalOk || this.journalMode !== 'shadow' || !t.archive || this.rolling || !this.cursor) return
+    // otto/mamoru#606: HyperSync refused its token (in this read, the tail's, the proxy's or the flow-cover backfill's):
+    // the fill stops until a restart, every fill under way kept in the journal where it got. Nothing is read in its place
+    // (no keyed log read, not even the keyed finalized height).
+    if (this.archiveStopped()) return
+    try {
+      await this.archiveStep(j, t)
+    } catch (e) {
+      // A failed fill read is the fill's alone: the live tail goes on (its state, its pause and its answers untouched).
+      if (e instanceof TailError && e.kind === 'access') {
+        this.archiveStopped(true)
+        return
+      }
+      // Nothing was sent (the tail's share of the minute is spent): tried again next tick.
+      if (e instanceof TailError && e.kind === 'budget') return
+      this.jst.archive.errors++
+      if (this.archiveErrors++ < 5 || this.archiveErrors % 100 === 0) console.warn(`[tail] ${this.name}: an archive fill read failed (${e instanceof TailError ? e.kind : 'error'}); tried again next tick`)
+    }
+  }
+
+  private archiveErrors = 0
+  /** otto/mamoru#606: whether the archive fill stopped for this process (its source refused the token); said once. */
+  private archiveStopped(refused = false): boolean {
+    if (this.jst.archive.dead) return true
+    if (!refused && !this.o.transport.archiveDead?.()) return false
+    this.jst.archive.dead = true
+    console.error(`[tail] ${this.name}: the journal's archive fill stops: HyperSync refused its token; fills under way stay in the journal until a restart with a valid token, nothing is read in their place`)
+    return true
+  }
+
+  /** One read of the archive fill (`archive`); throws what the read throws. */
+  private async archiveStep(j: ChainJournal, t: TailTransport): Promise<void> {
     for (const l of this.learned.values()) {
       if (l.since === null || l.archFrom !== null && l.archFrom !== undefined) continue
       if (l.askFrom < l.since) {
@@ -1271,7 +1313,7 @@ export class ChainTail {
     if (to > final) to = final
     if (to < from) return
     this.jst.archive.reads++
-    const r = await t.archive(filtersOf(pending.map((l) => l.sel)), from, to)
+    const r = await t.archive!(filtersOf(pending.map((l) => l.sel)), from, to)
     if (r.to < from) return
     for (const lg of r.logs) {
       const n = BigInt(lg.blockNumber)
@@ -1863,7 +1905,13 @@ export class ChainTail {
     try {
       db = j.db.stats()
     } catch {}
-    return { mode: j.mode, ok: this.journalOk, ...db, ...structuredClone(this.jst) }
+    const jst = structuredClone(this.jst)
+    // What still waits for a fill: a fill under way, or a selection asked from before what it covers (otto/mamoru#606:
+    // with HyperSync dead these stay queued, in the journal, and nothing is read for them from a keyed provider).
+    let queued = 0
+    if (j.mode === 'shadow') for (const l of this.learned.values()) if (l.since !== null && ((l.archFrom !== null && l.archFrom !== undefined) || l.askFrom < l.since)) queued++
+    const dead = jst.archive.dead || (j.mode === 'shadow' && !!this.o.transport.archive && !!this.o.transport.archiveDead?.())
+    return { mode: j.mode, ok: this.journalOk, ...db, ...jst, archive: { ...jst.archive, dead, queued } }
   }
 }
 
