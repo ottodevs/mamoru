@@ -132,10 +132,11 @@ export function hypersyncAccessSnapshot(token?: string): { dead: boolean; status
 
 /**
  * Envio's wording for a token that is no longer good (the refusal word right after the subject, no gap): "Your token is malformed. API Tokens can be created at ...",
- * "the token has expired". Only phrases that are clearly an auth refusal: a bare `invalid token` or `unexpected token`
- * is also what a JSON parse error says and never matches.
+ * "the token has expired". Only phrases that are clearly an auth refusal: "your/the/api token" followed by the refusal word,
+ * or a bare "token has expired/was revoked". `invalid token`, `unexpected token` and `invalid token.` are what a JSON parse
+ * error says and never match.
  */
-const EXPIRED = /\b(?:(?:your|the)\s+)?(?:api[ _-]?)?token\s+(?:is\s+|was\s+|has\s+been\s+|has\s+)?(?:invalid|expired|revoked|malformed)\b|\b(?:invalid|expired|revoked|malformed)\s+(?:api[ _-]?)?token\s*(?:[.!,;:]|$)|\bapi[ _-]?tokens\s+can\s+be\s+created\b/i
+const EXPIRED = /\b(?:your|the)\s+(?:api[ _-]?)?token\s+(?:is\s+|was\s+|has\s+been\s+|has\s+)?(?:invalid|expired|revoked|malformed)\b|\bapi[ _-]?token\s+(?:is\s+|was\s+|has\s+been\s+|has\s+)?(?:invalid|expired|revoked|malformed)\b|\btoken\s+(?:has\s+expired|is\s+expired|has\s+been\s+revoked|was\s+revoked)\b|\bapi[ _-]?tokens\s+can\s+be\s+created\b/i
 
 /**
  * Whether a refusal says the token is gone: 401/403, or the expired-token message in the body of a 4xx answer. A 5xx,

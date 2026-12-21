@@ -408,7 +408,7 @@ describe('HyperSync token refused (expired)', () => {
   test("Envio's malformed-token message is dead; a JSON parse error is not", async () => {
     const alerts: string[] = []
     setHyperSyncAlertSink((l) => alerts.push(l))
-    for (const body of ["invalid JSON: unexpected token '}'", "JSON parse error: invalid token '}'", 'invalid token at position 3', 'API token request failed: invalid JSON']) {
+    for (const body of ["invalid JSON: unexpected token '}'", "JSON parse error: invalid token '}'", 'invalid token at position 3', 'API token request failed: invalid JSON', 'JSON parse error: invalid token.', 'invalid token', 'JSON token is invalid']) {
       const parse = hyperWorld([], { override: () => new Response(body, { status: 400 }) })
       const e1 = await hypersyncLogs(cfg(parse.fetch), { address: ADDR }, 0n, 99n).catch((e) => e)
       expect(e1.kind).toBe('http')
