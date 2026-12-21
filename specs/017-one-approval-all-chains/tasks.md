@@ -9,14 +9,14 @@ reviewer per round, recorded with `bun run verdict`.
 - **T0 Read-only checks** (live RPC, no writes). OAS-60, OAS-61, OAS-62, OAS-64.
   - P-256 vectors on `0x100` on the three chains; the Monad activation block.
   - `SafeWebAuthnSignerFactory` on Ethereum: deployed or not; `SINGLETON()`, runtime code hash and `getSigner` equal
-    on the three chains. Pin it in `packages/registry` for Monad and Ethereum. If it is missing on Ethereum, the
-    contingency is the same replay through the canonical deployer that Monad got
-    (`packages/scenarios/monad/webauthn-factory.ts`), done later by the coordinator, never by this task.
+    on the three chains. Pin it in `packages/registry` where it is deployed. Result: Ethereum has Base's code; Monad
+    mainnet has no code at its address. The contingency is the replay through the canonical deployer planned in
+    `packages/scenarios/monad/webauthn-factory.ts`, done later by the coordinator, never by this task.
   - `P256Verifier`, the recovery module (and its 7-day delay) and the canonical deployer: same address and code on the
     three chains.
   - Runtime code hashes of Safe7579, SmartSession, the shared signer and the recovery module against the pinned ones,
     and against the audited releases (record which audit covers which hash, or "none found").
-  - Which live Safes still trust the Rhinestone attester.
+  - Which live Safes still trust the Rhinestone attester. Result: all of them by construction (`registryTrustCalls`).
   - Must not: write to any chain, or pin anything not read on chain.
 
 ## Spike (forks only)

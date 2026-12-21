@@ -151,7 +151,11 @@ Read while counting. They stand on their own and get their own tickets; this spe
   signed keys and threshold 1, that names a policy outside the signed list in any of its policy arrays, or whose id is
   live before the leg or repeated in the same leg. A new session therefore always has a fresh salt.
 - **OA-27** Set engine's registry calls are the Safe's self-attestation only: `trustAttesters(1, [the Safe])`, and
-  `attest` for the listed policies the Safe has not attested yet. They replace any trust in another attester.
+  `attest` for each listed policy and for the pinned OwnableValidator (module type 7) that has no live attestation by
+  the Safe, with `data` set to the operation's digest. They replace any trust in another attester. Live means attested
+  and not revoked; the registry refuses a second live attestation of a module by the same attester whatever its data
+  (`AlreadyAttested`). After the trust change, every listed policy and the validator with type 7 must pass the
+  registry's check for the Safe, or the leg reverts.
 - **OA-13** Stop revokes ENABLE signatures and removes every live session in one leg, on every chain where the
   account has a session.
 - **OA-29** A Safe without the module (a V4 remote) is stopped by its own owner transaction, listed on the same screen.
@@ -220,9 +224,11 @@ They do not solve this problem, and they do not enter the account.
 
 ## Open questions
 
-1. The passkey signers verify over `keccak256(preimage)` when the Safe calls them with the legacy
-   `isValidSignature(bytes, bytes)`. The source says the challenge is then the digest; T1 proves it on forks with the
-   deployed shared signer and factory signer.
+1. Answered by T1 on forks of the three chains (`results/t1-owner-check.md`): the Safe hands contract owners the
+   preimage and EOAs the digest, the passkey signers verify over `keccak256(preimage)`, so the WebAuthn challenge is the
+   digest. A challenge over the same struct with a chain id in the domain, or over the struct hash alone, is refused
+   (GS024). The module must pass a preimage whose hash is the digest it gives the Safe; Safe 1.4.1 does not compare
+   them.
 2. Coinbase Wallet with a domain without `chainId`: untested. Until T5 passes, a wallet owner on Coinbase Wallet falls
    back to today's per-chain Safe transactions.
 3. The next policy version and V4 remotes: does it fix the remote's identity at registration, or do new chains get

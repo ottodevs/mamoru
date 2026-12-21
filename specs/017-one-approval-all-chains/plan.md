@@ -91,12 +91,18 @@ Engine(address[] sessionKeys,address[] policies,bytes32 sessionsHash)
 | add guardian | `enableModule(recovery module)` if not enabled; `addGuardianWithThreshold(subject, threshold)` | module enabled, guardian, guardian threshold |
 | remove guardian | `revokeGuardianWithThreshold(prev, subject, threshold)`, `prev` found on chain | not guardian, guardian threshold |
 | cancel recovery | `cancelRecovery()` only if a recovery waits on this Safe | no recovery waits |
-| set engine | for each id live before the leg: `revokeEnableSignature`, `removeSession`; registry `trustAttesters(1, [safe])` and `attest` for each listed policy not yet attested by the Safe (OA-27); `enableSessions(decoded)` | live ids are exactly the enabled ones; each removed id's SmartSession nonce moved |
+| set engine | for each id live before the leg: `revokeEnableSignature`, `removeSession`; registry `trustAttesters(1, [safe])` and `attest` (data: the digest) for each listed policy and the pinned OwnableValidator (type 7) without a live attestation by the Safe (OA-27); `enableSessions(decoded)` | live ids are exactly the enabled ones; each removed id's SmartSession nonce moved |
 | stop engine | for each live id: `revokeEnableSignature`, `removeSession` | no live id; each removed id's nonce moved |
 
 The set-engine postcondition is what `MamoruMigrationCheck.assertMigrated` asserts today (only `keep` live, old ids'
-nonces past their value before), read inline, so the module does not call it. T1 checks how the registry answers
-`attest` for a record the Safe already attested, and the module skips that call when the record exists.
+nonces past their value before), read inline, so the module does not call it. Its ids come from SmartSession's own
+list before the leg, not from an inventory. T1 (forks): the registry refuses `attest` while the Safe's attestation of
+that module is live (`AlreadyAttested`, any data), so the module skips live records. After a revoke it stores the data
+with SSTORE2 under a salt of attester, module, timestamp and chain id: the same data in the same block collides, and
+the failed CREATE2 burns all the gas it was given. The digest as `data` never repeats. SmartSession's owner
+`enableSessions` checks the session validator with module type 7, so the validator's self-attestation carries type 7;
+a live one without it, or an expired one, fails the check and the leg reverts (the owner revokes it with an ordinary
+Safe transaction).
 
 ### Size and cost
 
