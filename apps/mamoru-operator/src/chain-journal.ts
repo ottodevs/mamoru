@@ -65,6 +65,8 @@ export type JournalCommit = {
 export type JournalStats = { blocks: number; logs: number; selections: number; commits: number; failures: number }
 
 const SCHEMA_VERSION = 1
+/** Addresses bound in one log query (SQLite's cap on a statement's variables is 32,766 now, 999 in old builds). */
+const ADDRESS_CHUNK = 500
 
 const big = (v: unknown): bigint | null => (v === null || v === undefined ? null : BigInt(v as string | number))
 const num = (n: bigint): number => {
@@ -203,9 +205,16 @@ export class ChainJournal {
   logsIn(addresses: readonly string[], from: bigint, to: bigint, liveOnly = false): RpcLog[] {
     if (to < from) return []
     const live = liveOnly ? ' AND live = 1' : ''
-    const rows = addresses.length
-      ? this.db.query<{ log: string }, any[]>(`SELECT log FROM logs WHERE address IN (${addresses.map(() => '?').join(',')}) AND n BETWEEN ? AND ?${live} ORDER BY n, idx`).all(...addresses.map((a) => a.toLowerCase()), num(from), num(to))
-      : this.db.query<{ log: string }, [number, number]>(`SELECT log FROM logs WHERE n BETWEEN ? AND ?${live} ORDER BY n, idx`).all(num(from), num(to))
+    if (!addresses.length) return this.db.query<{ log: string }, [number, number]>(`SELECT log FROM logs WHERE n BETWEEN ? AND ?${live} ORDER BY n, idx`).all(num(from), num(to)).map((r) => JSON.parse(r.log) as RpcLog)
+    // Review #628: a request with many addresses is read in chunks (SQLite caps the variables of one statement), never
+    // an error that turns the journal off. A log has one address: the chunks hold no row twice.
+    const all = [...new Set(addresses.map((a) => a.toLowerCase()))]
+    const rows: { n: number; idx: number; log: string }[] = []
+    for (let i = 0; i < all.length; i += ADDRESS_CHUNK) {
+      const part = all.slice(i, i + ADDRESS_CHUNK)
+      rows.push(...this.db.query<{ n: number; idx: number; log: string }, any[]>(`SELECT n, idx, log FROM logs WHERE address IN (${part.map(() => '?').join(',')}) AND n BETWEEN ? AND ?${live} ORDER BY n, idx`).all(...part, num(from), num(to)))
+    }
+    if (all.length > ADDRESS_CHUNK) rows.sort((a, b) => a.n - b.n || a.idx - b.idx)
     return rows.map((r) => JSON.parse(r.log) as RpcLog)
   }
 

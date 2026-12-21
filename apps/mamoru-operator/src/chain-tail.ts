@@ -910,7 +910,8 @@ export class ChainTail {
     this.now = o.now ?? Date.now
     this.name = /^[a-z0-9_-]{1,24}$/i.test(o.name ?? '') ? o.name! : 'chain'
     this.progressAt = this.now()
-    if (o.journal) this.finalized = o.journal.db.settled()
+    // Review #628: a journal that cannot be read at boot is off for the process (said); the boot goes on without it.
+    if (o.journal) this.finalized = this.jread(() => o.journal!.db.settled(), null)
   }
 
   /** otto/mamoru#547: the journal, when there is one. */
@@ -1016,6 +1017,7 @@ export class ChainTail {
   private journalReadFailed(e: unknown): void {
     if (!this.journalOk) return
     this.journalOk = false
+    this.pending = { blocks: new Map(), logs: [], archived: [], dropAbove: null, retired: new Map() }
     console.error(`[alert] chain journal ${this.name}: a read failed (${(e as Error)?.message?.slice(0, 120) ?? 'error'}); nothing is answered from it until a restart`)
   }
 
@@ -1149,7 +1151,9 @@ export class ChainTail {
    */
   private async beginFromJournal(): Promise<void> {
     const j = this.journal!
-    const saved = this.journalOk ? j.cursor() : null
+    // Review #628: a read that throws here turns the journal off (said) and the tail starts at the head without it,
+    // never a boot that fails on every tick.
+    const saved = this.journalOk ? this.jread(() => j.cursor(), null) : null
     const now = this.now()
     if (saved) {
       const head = await this.o.transport.head()
@@ -1162,14 +1166,16 @@ export class ChainTail {
       // ancestor of the cursor is), each selection filled again from the archive past what it covered.
       if (h.hash === saved.hash && head.number - saved.n > this.windowBlocks) {
         console.log(`[tail] ${this.name}: the journal's cursor ${saved.n} is ${head.number - saved.n} blocks behind the head; starting at the head`)
-        return this.startAtHead(head, j.selections().filter((r) => r.active))
+        return this.startAtHead(head, this.activeRows())
       }
       if (h.hash === saved.hash) {
-        const rows = j.selections().filter((r) => r.active)
+        const rows = this.jread(() => j.selections().filter((r) => r.active), null)
+        const anchors = rows && this.jread(() => j.blocksFrom(saved.n > JOURNAL_ANCHOR_BLOCKS ? saved.n - JOURNAL_ANCHOR_BLOCKS : 0n), null)
+        if (!rows || !anchors) return this.startAtHead(head, [])
         this.cursor = { n: saved.n, hash: h.hash }
         this.start = saved.n + 1n
         // The anchors near the cursor, for a rollback's probes (their logs stay in the journal).
-        for (const b of j.blocksFrom(saved.n > JOURNAL_ANCHOR_BLOCKS ? saved.n - JOURNAL_ANCHOR_BLOCKS : 0n)) if (b.anchor && b.n <= saved.n) this.blocks.set(b.n, { hash: b.hash, logs: [], anchor: true })
+        for (const b of anchors) if (b.anchor && b.n <= saved.n) this.blocks.set(b.n, { hash: b.hash, logs: [], anchor: true })
         this.blocks.set(saved.n, { hash: h.hash, logs: [], anchor: true })
         for (const r of rows) {
           const covered = r.since !== null && r.through === saved.n
@@ -1194,7 +1200,23 @@ export class ChainTail {
       // The source gives another hash at the cursor: the block is gone, nothing in the journal is tied to the chain.
       this.wipeJournal(`its cursor ${saved.n} has another hash on the source`)
     }
-    return this.startAtHead(await this.o.transport.head(), this.journalOk ? j.selections().filter((r) => r.active) : [])
+    return this.startAtHead(await this.o.transport.head(), this.activeRows())
+  }
+
+  /** The journal's active selections, or none when it is off or cannot be read (then off, said). */
+  private activeRows(): JournalSelection[] {
+    const j = this.journal
+    return j && this.journalOk ? this.jread(() => j.selections().filter((r) => r.active), []) : []
+  }
+
+  /** Review #628: a journal read, or `fallback` when it throws (the journal then answers nothing until a restart, said). */
+  private jread<T>(f: () => T, fallback: T): T {
+    try {
+      return f()
+    } catch (e) {
+      this.journalReadFailed(e)
+      return fallback
+    }
   }
 
   private behindTries = 0
@@ -1245,7 +1267,13 @@ export class ChainTail {
    */
   private flush(): void {
     const j = this.journal
-    if (!j || !this.journalOk || !this.cursor) return
+    if (!j) return
+    // Review #628: off (a failed commit or read), nothing staged is kept: it would only grow until a restart.
+    if (!this.journalOk) {
+      this.pending = { blocks: new Map(), logs: [], archived: [], dropAbove: null, retired: new Map() }
+      return
+    }
+    if (!this.cursor) return
     const p = this.pending
     // Review #628: never the headers a resume probes (the JOURNAL_ANCHOR_BLOCKS under the cursor): after a resume or a
     // rollback under it, the window's start is above the cursor's anchors.
@@ -1343,6 +1371,8 @@ export class ChainTail {
     const r = await t.archive!(filtersOf(pending.map((l) => l.sel)), from, to)
     // Review #628: a read that answered (one refused or not sent is no read; a failure counts in `errors`).
     this.jst.archive.reads++
+    // The journal went off during the read (a failed read on the request path): nothing of it is staged.
+    if (!this.journalOk) return
     if (r.to < from) return
     for (const lg of r.logs) {
       const n = BigInt(lg.blockNumber)

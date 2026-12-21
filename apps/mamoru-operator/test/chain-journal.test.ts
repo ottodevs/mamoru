@@ -705,18 +705,40 @@ describe('review round 1 (#628)', () => {
       expect(Array.isArray(ok) && ok.length).toBe(1)
       // Every read of the file throws from here on (as an I/O error or a damaged file would).
       db.close()
-      // A selection learned on the request path reads its journal row: no throw.
-      expect(() => tail.learn(history(8), 1_001n)).not.toThrow()
-      // Below the window: not answered by the tail ('before': the proxy reads the providers), never thrown, never empty.
+      expect(tail.stats().journal!.ok).toBe(true)
+      // Below the window: answer() reaches the journal read itself, which throws: not answered by the tail ('before':
+      // the proxy reads the providers), never thrown, never empty.
       let got: unknown = null
       expect(() => {
         got = tail.answer(history(7), 1_001n, c.head)
       }).not.toThrow()
       expect(got).toBe('before')
+      expect(tail.stats().journal!.ok).toBe(false)
+      expect(alerts.filter((l) => l.startsWith('[alert] chain journal chain: a read failed'))).toHaveLength(1)
       // In the window, from memory, as without a journal.
       expect(Array.isArray(tail.answer(history(7), c.head - 5n, c.head))).toBe(true)
+    } finally {
+      console.error = err
+    }
+  })
+
+  test('a journal read that fails when a selection is learned (request path) does not throw; the journal goes off', async () => {
+    const alerts: string[] = []
+    const err = console.error
+    console.error = (...a: unknown[]) => void alerts.push(a.map(String).join(' '))
+    try {
+      const c = chain(1_000n)
+      const db = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
+      const { tail, clock } = tailOver(c, db)
+      await tail.tick()
+      await run(c, tail, clock, 2)
+      db.close()
+      expect(() => tail.learn(history(8), 1_001n)).not.toThrow()
       expect(tail.stats().journal!.ok).toBe(false)
-      expect(alerts.some((l) => l.startsWith('[alert] chain journal'))).toBe(true)
+      expect(alerts.filter((l) => l.startsWith('[alert] chain journal chain: a read failed'))).toHaveLength(1)
+      // The tail goes on without it.
+      await run(c, tail, clock, 2)
+      expect(tail.stats().state).toBe('running')
     } finally {
       console.error = err
     }
@@ -754,4 +776,117 @@ describe('review round 1 (#628), file mode', () => {
     for (const f of [`${path}-wal`, `${path}-shm`]) if (existsSync(f)) expect(statSync(f).mode & 0o777).toBe(0o600)
     k.close()
   })
+})
+
+describe('review round 2 (#628)', () => {
+  const quiet = async <T>(f: (alerts: string[]) => Promise<T>): Promise<T> => {
+    const alerts: string[] = []
+    const err = console.error
+    console.error = (...a: unknown[]) => void alerts.push(a.map(String).join(' '))
+    try {
+      return await f(alerts)
+    } finally {
+      console.error = err
+    }
+  }
+  const staged = (t: ChainTail) => {
+    const p = (t as unknown as { pending: { blocks: Map<bigint, unknown>; logs: unknown[]; archived: unknown[]; retired: Map<string, unknown> } }).pending
+    return p.blocks.size + p.logs.length + p.archived.length + p.retired.size
+  }
+
+  test('once the journal is off, nothing stays staged (a fill read that answers after the journal went off included)', () =>
+    quiet(async () => {
+      const c = chain(5_000n)
+      c.collect(200n, 7)
+      const db = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
+      const src = source(c)
+      const real = src.t.archive!
+      let tailRef: ChainTail | null = null
+      // During the fill's read, a request's journal read fails: the journal is off when the read answers.
+      src.t.archive = async (f, from, to) => {
+        db.selection = () => {
+          throw new Error('disk I/O error')
+        }
+        tailRef!.learn(history(9), 100n)
+        return real(f, from, to)
+      }
+      const { tail, clock } = tailOver(c, db, { mode: 'shadow', src })
+      tailRef = tail
+      await tail.tick()
+      tail.learn(history(7), 100n)
+      await run(c, tail, clock, 2)
+      expect(tail.stats().journal!.ok).toBe(false)
+      expect(src.archives.length).toBe(1)
+      expect(staged(tail)).toBe(0)
+      // Later ticks read and keep as without a journal; nothing is staged for it.
+      c.collect(c.head + 2n, 7)
+      await run(c, tail, clock, 3)
+      expect(tail.stats().state).toBe('running')
+      expect(staged(tail)).toBe(0)
+    }))
+
+  test('a request with more addresses than SQLite binds at once is read in chunks, in chain order', () => {
+    const j = ChainJournal.open(join(tmp(), 'j.sqlite'), 8453)
+    const c = chain(300n)
+    c.collect(150n, 7)
+    c.collect(120n, 7, 3)
+    const other = '0x5a7e00000000000000000000000000000000beef'
+    const logs = c.entries.map((e) => c.log(e))
+    const theirs = { ...logs[0]!, address: other, logIndex: '0x5' }
+    j.commit({ cursor: { n: 300n, hash: c.hash(300n) }, logs: [...logs, theirs] })
+    // Past 65,535 variables one statement fails in this SQLite build ("too many SQL variables" at its 250,000 cap).
+    const many = Array.from({ length: 70_000 }, (_, i) => `0x5a7e${i.toString(16).padStart(36, '0')}`)
+    const got = j.logsIn([...many, NPM, other.toUpperCase().replace('0X', '0x')], 0n, 300n, true)
+    expect(got.map((l) => `${BigInt(l.blockNumber)}:${BigInt(l.logIndex)}`)).toEqual(['120:3', '150:0', '150:5'])
+    j.close()
+  })
+
+  test('a journal that cannot be read at boot: the tail starts at the head without it, said once, no retry every tick', () =>
+    quiet(async (alerts) => {
+      const path = join(tmp(), 'j.sqlite')
+      const c = chain(1_000n)
+      const db = ChainJournal.open(path, 8453)
+      const { tail, clock } = tailOver(c, db)
+      await tail.tick()
+      tail.learn(history(7), 1_001n)
+      await run(c, tail, clock, 3)
+      tail.stop()
+      db.close()
+
+      // Every read throws (a closed handle stands for an I/O error): the boot (the constructor included) does not throw.
+      const dead = ChainJournal.open(path, 8453)
+      dead.close()
+      let t2: ChainTail | null = null
+      const k2 = { t: clock.t + 60_000 }
+      expect(() => {
+        t2 = tailOver(c, dead, { now: k2 }).tail
+      }).not.toThrow()
+      c.head += 2n
+      k2.t += 20_000
+      await t2!.tick()
+      expect(BigInt(t2!.stats().cursor!)).toBe(c.head)
+      expect(t2!.stats().journal!.ok).toBe(false)
+      await run(c, t2!, k2, 3)
+      expect(t2!.stats().state).toBe('running')
+      expect(BigInt(t2!.stats().cursor!)).toBe(c.head)
+      expect(alerts.filter((l) => l.includes('a read failed'))).toHaveLength(1)
+
+      // Only the resume's selection read throws: at the head without the journal, not a resume retried every tick.
+      const db3 = ChainJournal.open(path, 8453)
+      db3.selections = () => {
+        throw new Error('disk I/O error')
+      }
+      const k3 = { t: k2.t + 60_000 }
+      const { tail: t3 } = tailOver(c, db3, { now: k3 })
+      c.head += 2n
+      k3.t += 20_000
+      await t3.tick()
+      expect(BigInt(t3.stats().cursor!)).toBe(c.head)
+      expect(t3.stats().resumed).toBe(0)
+      expect(t3.stats().journal!.ok).toBe(false)
+      await run(c, t3, k3, 2)
+      expect(t3.stats().state).toBe('running')
+      expect(alerts.filter((l) => l.includes('a read failed'))).toHaveLength(2)
+      db3.close()
+    }))
 })
