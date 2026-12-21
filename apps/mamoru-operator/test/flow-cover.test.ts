@@ -194,6 +194,19 @@ describe('log backfill from HyperSync (#438 follow-up)', () => {
     expect(a.deposits).toHaveLength(1)
   })
 
+  test('HyperSync dead (token refused, otto/mamoru#606): the backfill reads from the RPC and never calls readWide or finalized', async () => {
+    const a = acct('a', SAFE, { depositsSeen: { safe: SAFE, block: '64662264' } })
+    const { src, wide, calls } = wideSource([a], [log(WALLET, SAFE, 3_000_000n, 64_662_000n)])
+    let finalizedCalls = 0
+    const finalized = src.finalized!
+    src.finalized = async () => (finalizedCalls++, finalized())
+    src.wideDead = () => true
+    await backfillTick(src)
+    expect(wide).toEqual([])
+    expect(finalizedCalls).toBe(0)
+    expect(calls.length).toBeGreaterThan(0)
+  })
+
   test('the live job state resumes from its next (no page field): nothing before it is read again', async () => {
     const a = acct('a', SAFE, { depositsSeen: { safe: SAFE, block: '64662264' } })
     const { src, state, wide, calls } = wideSource([a], [log(WALLET, SAFE, 3_000_000n, 56_700_000n), log(WALLET, SAFE, 5_000_000n, 58_000_000n)])

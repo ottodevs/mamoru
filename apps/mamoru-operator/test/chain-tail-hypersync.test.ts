@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ChainTail, TailError, chainTailFromEnv, fallbackTransport, hyperRpcTransport, hyperSyncTailTransport, matches, tailSourceFromEnv, type TailTransport } from '../src/chain-tail.ts'
-import { MinuteLimiter, rpmFromEnv, sameLogs, type RpcLog, type Selection } from '../src/hypersync.ts'
+import { MinuteLimiter, hypersyncAccessSnapshot, hypersyncDead, markHyperSyncDead, resetHyperSyncAccess, rpmFromEnv, setHyperSyncAlertSink, sameLogs, type RpcLog, type Selection } from '../src/hypersync.ts'
 import { RpcMetrics } from '../src/metrics.ts'
 import { startRpcProxy } from '../src/rpc-proxy.ts'
 
@@ -481,8 +481,27 @@ describe('rate limits and fallback', () => {
     expect(e).toBeInstanceOf(TailError)
     expect(e.kind).toBe('access')
     expect(String(e.message).includes(TOKEN)).toBe(false)
+    // The refusal marks the token dead (otto/mamoru#606); a timeout is read against a live one.
+    resetHyperSyncAccess()
     const slow = hyperSyncTailTransport({ url: HS, token: TOKEN, limiter: new MinuteLimiter(60), timeoutMs: 20, fetch: (_u, init) => new Promise((_, rej) => init.signal!.addEventListener('abort', () => rej(Object.assign(new Error('t'), { name: 'TimeoutError' })))) })
     await expect(slow.head()).rejects.toMatchObject({ kind: 'timeout' })
+  })
+
+  test('a refused token (otto/mamoru#606) marks HyperSync dead for the process, raises one alert, and sends nothing after', async () => {
+    const alerts: string[] = []
+    setHyperSyncAlertSink((l) => alerts.push(l))
+    const c = chain(1_000n)
+    const { t } = transportOver(c, { fail: () => ({ status: 401 }) })
+    const first = await t.read([toSafe], 1n, 2n, []).catch((x) => x)
+    expect(first.kind).toBe('access')
+    expect(hypersyncDead(TOKEN)).toBe(true)
+    let sent = 0
+    const after = hyperSyncTailTransport({ url: HS, token: TOKEN, limiter: new MinuteLimiter(60), fetch: async () => (sent++, new Response('{}')) })
+    for (const f of [() => after.head(), () => after.read([toSafe], 1n, 2n, [])]) expect(((await f().catch((x: TailError) => x)) as TailError).kind).toBe('access')
+    markHyperSyncDead(TOKEN, 403)
+    expect(sent).toBe(0)
+    expect(alerts.length).toBe(1)
+    expect(hypersyncAccessSnapshot().dead).toBe(true)
   })
 
   test('auto: HyperRPC refused (403) reads from HyperSync from then on', async () => {
@@ -505,6 +524,8 @@ const WITNESS = 'https://base-rpc.publicnode.com'
 const stops: (() => void)[] = []
 const dirs: string[] = []
 afterEach(() => {
+  resetHyperSyncAccess()
+  setHyperSyncAlertSink(null)
   for (const s of stops.splice(0)) s()
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
 })

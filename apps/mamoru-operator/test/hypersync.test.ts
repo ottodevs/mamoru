@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BudgetBook } from '../src/rpc-budget.ts'
-import { HyperSyncError, hypersyncFromEnv, hypersyncLogs, MinuteLimiter, rpmFromEnv, sameLogs, selectionOf, toRpcLog, type HyperSyncConfig } from '../src/hypersync.ts'
+import { HyperSyncError, hypersyncAccessSnapshot, hypersyncDead, hypersyncFromEnv, hypersyncLogs, MinuteLimiter, resetHyperSyncAccess, rpmFromEnv, sameLogs, selectionOf, setHyperSyncAlertSink, toRpcLog, type HyperSyncConfig } from '../src/hypersync.ts'
 import { RpcMetrics } from '../src/metrics.ts'
 import { HYPERSYNC_LABEL, startRpcProxy } from '../src/rpc-proxy.ts'
 
@@ -211,6 +211,8 @@ function proxyWorld(logs: Chain[], o: { hsLogs?: Chain[]; archive?: number; over
 
 const dirs: string[] = []
 afterEach(() => {
+  resetHyperSyncAccess()
+  setHyperSyncAlertSink(null)
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
 })
 const newMetrics = () => {
@@ -347,5 +349,71 @@ describe('eth_getLogs through the proxy with HyperSync', () => {
     const r = await scan(w, 1_000, 4_999)
     expect(r.result).toEqual(expected(1_000, 4_999))
     expect(w.rpcCalls).toEqual([{ url: UPSTREAM, from: 4_987, to: 4_999 }])
+  })
+})
+
+// ---- otto/mamoru#606: an expired or invalid token ------------------------------------------------
+
+describe('HyperSync token refused (expired)', () => {
+  const expiredAnswers: [string, () => Response][] = [
+    ['HTTP 401', () => new Response('unauthorized', { status: 401 })],
+    ['HTTP 403', () => new Response('forbidden', { status: 403 })],
+    ['the expired-token message on another status', () => new Response(JSON.stringify({ error: 'Your API token has expired' }), { status: 400 })],
+  ]
+
+  for (const [name, answer] of expiredAnswers) {
+    test(`${name}: dead after the first request, no further HyperSync call, one alert`, async () => {
+      const alerts: string[] = []
+      setHyperSyncAlertSink((l) => alerts.push(l))
+      const w = hyperWorld([], { override: answer })
+      for (let i = 0; i < 3; i++) {
+        const err = await hypersyncLogs(cfg(w.fetch), { address: ADDR }, 0n, 99n).catch((e) => e)
+        expect(err).toBeInstanceOf(HyperSyncError)
+        expect(err.kind).toBe('access')
+      }
+      expect(w.bodies.length).toBe(1)
+      expect(hypersyncDead(TOKEN)).toBe(true)
+      expect(alerts.length).toBe(1)
+      expect(alerts[0]).toStartWith('[alert] HyperSync token refused')
+      expect(alerts[0]).not.toContain(TOKEN)
+      expect(hypersyncAccessSnapshot()).toMatchObject({ dead: true, alerts: 1 })
+    })
+  }
+
+  test('a 5xx or a 429 does not kill HyperSync', async () => {
+    const alerts: string[] = []
+    setHyperSyncAlertSink((l) => alerts.push(l))
+    for (const status of [429, 500, 502]) {
+      const w = hyperWorld([], { override: () => new Response('oops', { status }) })
+      await hypersyncLogs(cfg(w.fetch), { address: ADDR }, 0n, 99n).catch(() => null)
+    }
+    expect(hypersyncDead(TOKEN)).toBe(false)
+    expect(alerts).toEqual([])
+  })
+
+  test('another token is not dead', async () => {
+    const w = hyperWorld([], { override: () => new Response('', { status: 401 }) })
+    setHyperSyncAlertSink(() => {})
+    await hypersyncLogs(cfg(w.fetch), { address: ADDR }, 0n, 99n).catch(() => null)
+    expect(hypersyncDead(TOKEN)).toBe(true)
+    expect(hypersyncDead('another-token-not-real')).toBe(false)
+  })
+
+  test('through the proxy: reads after the first go straight to the providers, one alert, no HyperSync request', async () => {
+    const alerts: string[] = []
+    setHyperSyncAlertSink((l) => alerts.push(l))
+    const w = proxyWorld(LOGS, { override: () => new Response('token expired', { status: 401 }) })
+    const metrics = newMetrics()
+    const hypersync = cfg(w.fetch)
+    for (let i = 0; i < 3; i++) {
+      const r = await scan(w, 1_000, 4_999, { metrics, hypersync })
+      expect(r.result).toEqual(expected(1_000, 4_999))
+    }
+    expect(w.hs.bodies.length).toBe(1)
+    expect(alerts.length).toBe(1)
+    // The two later reads did not even ask for the finalized block.
+    expect(w.finalizedReads()).toBe(1)
+    expect(w.rpcCalls.length).toBe(3)
+    expect(metrics.snapshot().cumulative[HYPERSYNC_LABEL]?.eth_getLogs?.requests).toBe(1)
   })
 })

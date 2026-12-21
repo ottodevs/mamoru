@@ -88,6 +88,60 @@ export function sharedLimiter(env: Env = process.env): MinuteLimiter {
   return (processLimiter ??= new MinuteLimiter(rpmFromEnv(env)))
 }
 
+/**
+ * otto/mamoru#606: Envio's free tokens expire (22 Dec 2026) and a refused token stays refused. The first refusal for
+ * the token (HTTP 401/403, or Envio's expired-token message in the body of an error answer) marks HyperSync dead for
+ * every reader of this process (the proxies, the flow-cover backfill, the chain tail) until the process restarts or
+ * the token changes. Dead, nothing is sent: reads go straight to the RPC providers. One alert line, `[alert]`, the
+ * way the operator's other one-shot alerts are written. The token itself is kept only to tell a change from a restart
+ * of the same one; it is never printed or exported.
+ */
+type Dead = { token: string; status: number | null; at: number }
+let dead: Dead | null = null
+let deadAlerts = 0
+/** Tests: where the one alert line goes. */
+let alertSink: (line: string) => void = (line) => console.error(line)
+export function setHyperSyncAlertSink(f: ((line: string) => void) | null): void {
+  alertSink = f ?? ((line) => console.error(line))
+}
+/** Tests: HyperSync alive again, as after a restart. */
+export function resetHyperSyncAccess(): void {
+  dead = null
+  deadAlerts = 0
+}
+
+/** Whether HyperSync is dead for `token` (a refused or expired token; another token is not). */
+export function hypersyncDead(token: string): boolean {
+  return dead !== null && dead.token === token
+}
+
+/** Marks HyperSync dead for `token` and raises the one alert. A second refusal, from any reader, says nothing more. */
+export function markHyperSyncDead(token: string, status: number | null, now: number = Date.now()): void {
+  if (dead !== null && dead.token === token) return
+  dead = { token, status, at: now }
+  deadAlerts++
+  alertSink(`[alert] HyperSync token refused${status === null ? '' : ` (HTTP ${status})`}: expired or invalid ENVIO_API_TOKEN. HyperSync is off until the operator restarts with a valid token; log reads go to the RPC providers`)
+}
+
+/** For /metrics: whether HyperSync is dead, why and since when (no token). */
+export function hypersyncAccessSnapshot(): { dead: boolean; status: number | null; since: string | null; alerts: number } {
+  return { dead: dead !== null, status: dead?.status ?? null, since: dead ? new Date(dead.at).toISOString() : null, alerts: deadAlerts }
+}
+
+/** Envio's message for a token that is no longer valid, in the body of a refusal. */
+const EXPIRED = /token[^"]{0,60}(expired|invalid|revoked)|(expired|invalid|revoked)[^"]{0,60}token|api key[^"]{0,40}(expired|invalid)/i
+
+/** Whether a refusal says the token is gone: 401/403, or the expired-token message in the body of another error answer. */
+export async function tokenRefused(res: Response): Promise<boolean> {
+  if (res.status === 401 || res.status === 403) return true
+  if (res.ok || res.status === 429) return false
+  try {
+    return EXPIRED.test((await res.text()).slice(0, 2_000))
+  } catch {
+    return false
+  }
+}
+
 export type HyperSyncConfig = {
   url: string
   token: string
@@ -111,7 +165,7 @@ export function hypersyncFromEnv(chainId: number | undefined, env: Env = process
 }
 
 /** Why a HyperSync read gave nothing usable. `rate`: refused for rate, or this process's budget is spent. */
-export type HyperSyncFailure = 'rate' | 'timeout' | 'http' | 'answer' | 'unsupported'
+export type HyperSyncFailure = 'rate' | 'timeout' | 'http' | 'answer' | 'unsupported' | 'access'
 export class HyperSyncError extends Error {
   constructor(
     readonly kind: HyperSyncFailure,
@@ -234,6 +288,8 @@ export async function hypersyncLogs(
   to: bigint,
   o: { deadline?: number; onRequest?: (page: number) => void; now?: () => number; partial?: boolean; blockTimes?: boolean } = {},
 ): Promise<HyperSyncRead> {
+  // otto/mamoru#606: a refused token sends nothing (no status: no request was made).
+  if (hypersyncDead(cfg.token)) throw new HyperSyncError('access', 'HyperSync is off: its token was refused')
   const selection = selectionOf(filter)
   if (!selection) throw new HyperSyncError('unsupported', 'this filter has no exact HyperSync selection')
   const send = cfg.fetch ?? fetch
@@ -282,6 +338,10 @@ export async function hypersyncLogs(
     if (res.status === 429) {
       cfg.limiter.pause(now() + (waitOf(res) ?? RATE_PAUSE_MS))
       throw new HyperSyncError('rate', 'HyperSync refused for rate', 429)
+    }
+    if (await tokenRefused(res)) {
+      markHyperSyncDead(cfg.token, res.status, now())
+      throw new HyperSyncError('access', `HyperSync refused the token (HTTP ${res.status})`, res.status)
     }
     if (!res.ok) throw new HyperSyncError('http', `HyperSync answered HTTP ${res.status}`, res.status)
     let j: any

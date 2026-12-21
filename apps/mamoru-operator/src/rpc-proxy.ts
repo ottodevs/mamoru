@@ -6,7 +6,7 @@ import { finalMarginBlocks, LATEST_QUIET_MS, ReadCache, blockParam as pinnedBloc
 
 const TRACE_TAGS = new Set(['latest', 'pending', 'safe', 'finalized', 'earliest'])
 import { classifyRpcError, componentOf, redactSecrets, safeMetrics, type Component, type LogRangeOutcome, type RpcMetrics } from './metrics.ts'
-import { HyperSyncError, hypersyncFromEnv, hypersyncLogs, sameLogs, selectionOf, type HyperSyncConfig, type RpcLog, type Selection } from './hypersync.ts'
+import { HyperSyncError, hypersyncDead, hypersyncFromEnv, hypersyncLogs, sameLogs, selectionOf, type HyperSyncConfig, type RpcLog, type Selection } from './hypersync.ts'
 import { domainOfLabel, nextReset, QuotaBook, quotaExhausted, resetDaysFromEnv, resetFromAnswer } from './quota.ts'
 import { budgetWeights, type BudgetLeft } from './rpc-budget.ts'
 import { BlockClock, CLOCK_MS, CLOCK_TOLERANT, SAFE_HEADER_TTL_MS, TAG_CLOCK_MS, clockTag, type ClockStats } from './block-clock.ts'
@@ -1164,6 +1164,8 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
    */
   async function hyperRange(filter: any, from: bigint, to: bigint, seen: Witnessed, deadline: number): Promise<unknown[] | null> {
     const component = caller.getStore()
+    // otto/mamoru#606: a token HyperSync refused (expired, invalid) is not asked again: straight to the providers.
+    if (hypersyncDead(hyper!.token)) return null
     const finalized = await finalizedBlock(deadline)
     if (finalized === null) {
       if (process.env.MAMORU_RPC_LOG) console.log('[rpc] eth_getLogs hypersync: finalized block unknown; read from the RPC providers')

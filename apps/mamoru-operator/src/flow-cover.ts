@@ -157,6 +157,8 @@ export type CoverSource = {
   readWide?(usdc: Address, safes: Address[], from: bigint, to: bigint, pages: number): Promise<{ logs: TransferLog[]; covered: bigint }>
   /** The chain's finalized block: HyperSync reads nothing above it. Needed with readWide. */
   finalized?(): Promise<bigint>
+  /** otto/mamoru#606: HyperSync's token was refused: the backfill reads from the RPC without trying it. */
+  wideDead?(): boolean
   /** A block's time (unix seconds), for a row whose log the node served without one. */
   blockTime(block: bigint): Promise<bigint>
   /** The Safe's USDC balance at the end of `block` (an archive read). */
@@ -262,7 +264,7 @@ export async function backfillTick(src: CoverSource, pages = BACKFILL_PAGES_PER_
  * it; 'none': no HyperSync, or it gave nothing usable (the RPC pages read this tick, as before HyperSync).
  */
 async function wideTick(src: CoverSource, job: FlowBackfillJob, byUsdc: Map<string, CoverAccount[]>, foundAt: string): Promise<'more' | 'done' | 'none'> {
-  if (!src.readWide || !src.finalized || !byUsdc.size) return 'none'
+  if (!src.readWide || !src.finalized || !byUsdc.size || src.wideDead?.()) return 'none'
   const from = BigInt(job.next)
   try {
     const finalized = await src.finalized()
@@ -595,13 +597,13 @@ export function coverSource(
   deployedAt: CoverSource['deployedAt'],
   registry: Registry,
   overBudget: () => boolean,
-  wide?: Pick<CoverSource, 'readWide' | 'finalized'>,
+  wide?: Pick<CoverSource, 'readWide' | 'finalized' | 'wideDead'>,
 ): CoverSource {
   return {
     accounts: () => operator.coverAccounts(),
     registry,
     readLogs,
-    ...(wide?.readWide && wide.finalized ? { readWide: wide.readWide, finalized: wide.finalized } : {}),
+    ...(wide?.readWide && wide.finalized ? { readWide: wide.readWide, finalized: wide.finalized, ...(wide.wideDead ? { wideDead: wide.wideDead } : {}) } : {}),
     blockTime,
     balanceAt,
     deployedAt,

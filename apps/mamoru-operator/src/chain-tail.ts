@@ -25,7 +25,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { chainOf, isChainId, secondsToBlocks } from '@mamoru/domain'
-import { DEFAULT_HYPERSYNC_RPM, HYPERSYNC_URLS, LOG_FIELDS, MinuteLimiter, rpmFromEnv, sameLogs, toRpcLog, waitOf, type RpcLog, type Selection } from './hypersync.ts'
+import { DEFAULT_HYPERSYNC_RPM, HYPERSYNC_URLS, LOG_FIELDS, MinuteLimiter, hypersyncDead, markHyperSyncDead, rpmFromEnv, sameLogs, toRpcLog, tokenRefused, waitOf, type RpcLog, type Selection } from './hypersync.ts'
 
 type Env = Record<string, string | undefined>
 
@@ -426,6 +426,11 @@ export function hyperSyncTailTransport(o: HyperSyncTailOptions): TailTransport {
   const send = o.fetch ?? fetch
   const now = o.now ?? Date.now
   async function http(path: string, method: string, body: unknown | null): Promise<any> {
+    // otto/mamoru#606: a token HyperSync refused (here or in the proxy's or the backfill's reads) is not asked again.
+    if (hypersyncDead(o.token)) {
+      o.onError?.(method, 'access')
+      throw new TailError('access', 'HyperSync refused the token earlier')
+    }
     if (body !== null) {
       if (!o.limiter.take(now())) throw new TailError('budget', "the tail's HyperSync budget of this minute is spent", undefined, o.limiter.waitMs(now()))
       o.onRequest?.(method, 1)
@@ -446,7 +451,10 @@ export function hyperSyncTailTransport(o: HyperSyncTailOptions): TailTransport {
       const name = (e as Error)?.name
       return fail(name === 'TimeoutError' || name === 'AbortError' ? new TailError('timeout', 'HyperSync did not answer in time') : new TailError('http', 'HyperSync could not be reached'))
     }
-    if (res.status === 401 || res.status === 403) return fail(new TailError('access', `HyperSync refused the token (HTTP ${res.status})`, res.status))
+    if (await tokenRefused(res)) {
+      markHyperSyncDead(o.token, res.status, now())
+      return fail(new TailError('access', `HyperSync refused the token (HTTP ${res.status})`, res.status))
+    }
     if (res.status === 429) {
       const wait = waitOf(res)
       const until = now() + (wait ?? RATE_PAUSE_MS)

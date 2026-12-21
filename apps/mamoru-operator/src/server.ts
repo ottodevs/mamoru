@@ -1,3 +1,4 @@
+import { hypersyncAccessSnapshot } from './hypersync.ts'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { QuotaBook } from './quota.ts'
 import type { ReadCacheStats } from './read-cache.ts'
@@ -138,6 +139,8 @@ async function buildMetricsPayload(op: Operator, rpcMetrics: RpcMetrics, gitSha:
       // otto/mamoru#500: the chain tail (null when off): state, cursor and lag, reorgs, witness checks, requests it answered
       // or compared (shadow), and why it did not cover the rest.
       tail: chainTail?.() ?? null,
+      // otto/mamoru#606: whether HyperSync is off for a refused (expired) token, since when, and the alerts raised (at most one).
+      hypersync: hypersyncAccessSnapshot(),
       note: 'cuEstimate is a static per-method estimate (see metrics.ts CU_TABLE), not Alchemy\'s billed figure',
     },
     engines: op.engineHealthSnapshot(),
