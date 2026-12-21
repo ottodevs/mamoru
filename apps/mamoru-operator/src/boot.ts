@@ -504,6 +504,19 @@ export function parseRecoveryWatchMs(v: string | undefined): number {
   return n
 }
 
+/**
+ * otto/mamoru#607: MAMORU_PRINCIPAL_SCAN, whether the principal scan (otto/mamoru#519) reads the chain: `off` (the default)
+ * or `on`. Its only reader, the vs-mix benchmark, is hidden (MIX_LISTED = false in the app), and the scan cost up to 480
+ * log reads an hour per chain. Off keeps every stored scan and still serves it read-only on the snapshot; it only stops
+ * new reads. Anything else is refused at boot.
+ */
+export function parsePrincipalScan(v: string | undefined): 'off' | 'on' {
+  if (v === undefined || v.trim() === '') return 'off'
+  const t = v.trim()
+  if (t !== 'off' && t !== 'on') throw new Error(`MAMORU_PRINCIPAL_SCAN must be off or on: ${v}`)
+  return t
+}
+
 /** Whole USDC from the env, as base units; refuses anything that is not a positive whole number up to 1e9. */
 export function parseCapUsdc(v: string | undefined): bigint | undefined {
   if (v === undefined || v === '') return undefined
@@ -719,6 +732,7 @@ export async function bootOperator(o: BootOptions) {
   const bootedAt = Date.now()
   // otto/mamoru#601: env knobs are refused here, before anything starts, not when the watch is scheduled.
   const recoveryWatchMs = parseRecoveryWatchMs(process.env.MAMORU_RECOVERY_WATCH_MS)
+  const principalScan = parsePrincipalScan(process.env.MAMORU_PRINCIPAL_SCAN)
   const gitSha = await gitShaOnce(process.cwd())
   const rpcMetrics = new RpcMetrics(o.stateDir)
   // otto/mamoru#418: one book of providers out of quota for every proxy of this operator, kept across restarts.
@@ -1079,7 +1093,7 @@ export async function bootOperator(o: BootOptions) {
       safeBlock: async () => (await snapshotClient.getBlock({ blockTag: 'safe' })).number,
     }
     const ledger = withYieldLedger(o.stateDir, read, receipts)
-    startPrincipalScan(store, createPublicClient({ transport: http(via('principal'), { batch: true, timeout: 60_000 }) }), registry, () => budget.over(), [relayer.address])
+    if (principalScan === 'on') startPrincipalScan(store, createPublicClient({ transport: http(via('principal'), { batch: true, timeout: 60_000 }) }), registry, () => budget.over(), [relayer.address])
     // spec 013 plan §3.5: the CCTP journals ride on the Base snapshot, so the Worker counts USDC in flight once.
     // otto/mamoru#413: each account's savings figure rides on the same snapshot, from the operator's books at its block.
     // otto/mamoru#438: and what the operator vouches of each account's flows (flow-cover.ts), on the same transport and budget.
@@ -1127,7 +1141,7 @@ export async function bootOperator(o: BootOptions) {
       () => budget.over(),
     )
     monadSnapshot.start()
-    startPrincipalScan(store, createPublicClient({ transport: http(via('principal'), { batch: true, timeout: 60_000 }) }), registry, () => budget.over(), [relayer.address])
+    if (principalScan === 'on') startPrincipalScan(store, createPublicClient({ transport: http(via('principal'), { batch: true, timeout: 60_000 }) }), registry, () => budget.over(), [relayer.address])
     console.log('[snapshot] Monad worked-capital loop on (MAMORU_SNAPSHOT_MONAD=1)')
   }
   let yieldLedgerOn = false

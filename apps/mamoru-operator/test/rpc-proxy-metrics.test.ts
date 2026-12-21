@@ -370,6 +370,10 @@ describe('requests by component', () => {
     expect(['/', '', '/c/', '/c/attacker', '/c/engine/extra', '/c/ENGINE', '/x/engine'].map(componentOf)).toEqual(Array(7).fill('unlabelled'))
   })
 
+  test('otto/mamoru#607: the principal scan has its own label, never unlabelled', () => {
+    expect(componentOf('/c/principal')).toBe('principal')
+  })
+
   test('otto/mamoru#456: the scoped client counts each request as the loop it was made in, batched or not', async () => {
     const upstream = fakeUpstream((body) => ({ json: { jsonrpc: '2.0', id: body.id, result: '0x1' } }))
     const metrics = new RpcMetrics(tmpDir())
