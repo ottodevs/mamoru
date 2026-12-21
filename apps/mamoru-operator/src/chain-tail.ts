@@ -25,7 +25,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { chainOf, isChainId, secondsToBlocks } from '@mamoru/domain'
-import { DEFAULT_HYPERSYNC_RPM, HYPERSYNC_URLS, LOG_FIELDS, MinuteLimiter, hypersyncDead, markHyperSyncDead, noteTokenWorks, rpmFromEnv, sameLogs, toRpcLog, tokenRefused, waitOf, type RpcLog, type Selection } from './hypersync.ts'
+import { DEFAULT_HYPERSYNC_RPM, HYPERSYNC_URLS, LOG_FIELDS, MinuteLimiter, hypersyncDead, markHyperSyncDead, rpmFromEnv, sameLogs, toRpcLog, tokenRefused, waitOf, type RpcLog, type Selection } from './hypersync.ts'
 
 type Env = Record<string, string | undefined>
 
@@ -469,7 +469,6 @@ export function hyperSyncTailTransport(o: HyperSyncTailOptions): TailTransport {
       return fail(new TailError('rate', 'HyperSync refused for rate', 429, wait ?? undefined))
     }
     if (!res.ok) return fail(new TailError('http', `HyperSync answered HTTP ${res.status}`, res.status))
-    noteTokenWorks(o.token)
     try {
       return await res.json()
     } catch {

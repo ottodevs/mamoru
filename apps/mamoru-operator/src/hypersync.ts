@@ -131,11 +131,11 @@ export function hypersyncAccessSnapshot(token?: string): { dead: boolean; status
 }
 
 /**
- * Envio's wording for a token that is no longer good: "Your token is malformed. API Tokens can be created at ...",
+ * Envio's wording for a token that is no longer good (the refusal word right after the subject, no gap): "Your token is malformed. API Tokens can be created at ...",
  * "the token has expired". Only phrases that are clearly an auth refusal: a bare `invalid token` or `unexpected token`
  * is also what a JSON parse error says and never matches.
  */
-const EXPIRED = /\byour\s+(?:api[ _-]?)?token\s+(?:is|has|was)\s+(?:been\s+)?(?:malformed|expired|revoked|invalid)\b|\btoken\s+(?:has|is|was)\s+(?:expired|revoked|malformed)\b|\bapi[ _-]?tokens?\b[^.\n]{0,40}\b(?:expired|revoked|malformed|invalid)\b|\bapi[ _-]?tokens\s+can\s+be\s+created\b/i
+const EXPIRED = /\b(?:(?:your|the)\s+)?(?:api[ _-]?)?token\s+(?:is\s+|was\s+|has\s+been\s+|has\s+)?(?:invalid|expired|revoked|malformed)\b|\b(?:invalid|expired|revoked|malformed)\s+(?:api[ _-]?)?token\s*(?:[.!,;:]|$)|\bapi[ _-]?tokens\s+can\s+be\s+created\b/i
 
 /**
  * Whether a refusal says the token is gone: 401/403, or the expired-token message in the body of a 4xx answer. A 5xx,
@@ -149,11 +149,6 @@ export async function tokenRefused(res: Response): Promise<boolean> {
   } catch {
     return false
   }
-}
-
-/** A request this token was good for: it is no longer dead (the others stay so). */
-export function noteTokenWorks(token: string): void {
-  dead.delete(token)
 }
 
 export type HyperSyncConfig = {
@@ -360,7 +355,6 @@ export async function hypersyncLogs(
       throw new HyperSyncError('access', `HyperSync refused the token (HTTP ${res.status})`, res.status)
     }
     if (!res.ok) throw new HyperSyncError('http', `HyperSync answered HTTP ${res.status}`, res.status)
-    noteTokenWorks(cfg.token)
     let j: any
     try {
       j = await res.json()

@@ -408,7 +408,7 @@ describe('HyperSync token refused (expired)', () => {
   test("Envio's malformed-token message is dead; a JSON parse error is not", async () => {
     const alerts: string[] = []
     setHyperSyncAlertSink((l) => alerts.push(l))
-    for (const body of ["invalid JSON: unexpected token '}'", "JSON parse error: invalid token '}'", 'invalid token at position 3']) {
+    for (const body of ["invalid JSON: unexpected token '}'", "JSON parse error: invalid token '}'", 'invalid token at position 3', 'API token request failed: invalid JSON']) {
       const parse = hyperWorld([], { override: () => new Response(body, { status: 400 }) })
       const e1 = await hypersyncLogs(cfg(parse.fetch), { address: ADDR }, 0n, 99n).catch((e) => e)
       expect(e1.kind).toBe('http')
@@ -457,14 +457,18 @@ describe('HyperSync token refused (expired)', () => {
     expect(await res.text()).toBe('some other 400')
   })
 
-  test('a different token that works leaves the dead one dead; the snapshot is token-aware', async () => {
-    markHyperSyncDead(TOKEN, 401)
-    expect(hypersyncAccessSnapshot(TOKEN).dead).toBe(true)
-    expect(hypersyncAccessSnapshot('new-token-not-real').dead).toBe(false)
-    const w = hyperWorld([])
-    await hypersyncLogs({ ...cfg(w.fetch), token: 'new-token-not-real' }, { address: ADDR }, 0n, 99n)
-    expect(hypersyncAccessSnapshot('new-token-not-real').dead).toBe(false)
+  test('a late success for a refused token does not bring it back: still dead, no second alert', async () => {
+    const alerts: string[] = []
+    setHyperSyncAlertSink((l) => alerts.push(l))
+    const refused = hyperWorld([], { override: () => new Response('', { status: 401 }) })
+    await hypersyncLogs(cfg(refused.fetch), { address: ADDR }, 0n, 99n).catch(() => null)
+    // A request already in flight when the refusal came is answered fine.
+    await hypersyncLogs({ ...cfg(hyperWorld([]).fetch) }, { address: ADDR }, 0n, 99n).catch(() => null)
     expect(hypersyncDead(TOKEN)).toBe(true)
+    expect(hypersyncAccessSnapshot(TOKEN).dead).toBe(true)
+    expect(hypersyncAccessSnapshot('other-token-not-real').dead).toBe(false)
+    await hypersyncLogs(cfg(refused.fetch), { address: ADDR }, 0n, 99n).catch(() => null)
+    expect(alerts.length).toBe(1)
   })
 
   test('another token is not dead', async () => {
