@@ -12,6 +12,7 @@
 // the one seen with the request is a lagging node, not a cancel. Gone with the owners set to the request's new owners is
 // `finalized`; gone with any other owners is `cancelled`.
 import { getAddress, isAddressEqual, type PublicClient } from 'viem'
+import { aggregateReads, contractRead, multicall3Of } from '@mamoru/rpc'
 import type { Address } from '@mamoru/domain'
 import type { Registry } from '@mamoru/registry'
 import { RECOVERY_PERIOD_SECONDS, recoveryModule, socialRecoveryModuleAbi, type GuardianRead, type RecoveryRequest } from '@mamoru/account/guardian'
@@ -116,6 +117,32 @@ export function stepWatch(
 export async function requestWaits(client: Pick<PublicClient, 'readContract'>, safe: Address, registry: Registry): Promise<boolean> {
   const r = (await client.readContract({ address: recoveryModule(registry), abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', args: [safe] })) as { executeAfter: bigint | number }
   return BigInt(r.executeAfter) > 0n
+}
+
+/**
+ * otto/mamoru#607: `requestWaits` for many Safes in Multicall3 batches (one eth_call per ~100 Safes instead of one per
+ * Safe). A Safe whose read failed or did not decode is left out of the map, and so is every Safe when the batch itself
+ * fails or the registry has no Multicall3: the caller then reads that Safe on its own with `requestWaits`, exactly as
+ * before, so a batch can only save requests, never answer differently.
+ */
+export async function requestsWaiting(client: PublicClient, safes: readonly Address[], registry: Registry): Promise<Map<Address, boolean>> {
+  const out = new Map<Address, boolean>()
+  const mc3 = multicall3Of(registry)
+  if (!mc3 || safes.length < 2) return out
+  const module = recoveryModule(registry)
+  const reads = safes.map((safe) => contractRead(client, { address: module, abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', args: [safe] }))
+  let settled
+  try {
+    settled = await aggregateReads(client, mc3, undefined, reads)
+  } catch {
+    return out
+  }
+  settled.forEach((r, i) => {
+    if (!r.ok) return
+    const v = r.value as { executeAfter: bigint | number }
+    out.set(safes[i]!, BigInt(v.executeAfter) > 0n)
+  })
+  return out
 }
 
 /** The list GET /recoveries serves to the Worker. */

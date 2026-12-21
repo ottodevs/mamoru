@@ -88,7 +88,7 @@ import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
 import { readGuardian, RECOVERY_MODULE_CHAINS, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
-import { requestWaits, stepWatch, type RecoveriesView } from './recovery-watch.ts'
+import { requestWaits, requestsWaiting, stepWatch, type RecoveriesView } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
 import { GuardianRecoveryRelay, RECOVERY_UNSETTLED_MS, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryToSign, type TxStatus } from './guardian-recovery.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
@@ -2968,6 +2968,12 @@ export class Operator {
   async tickRecoveryWatch(now: () => number = Date.now): Promise<void> {
     if (!RECOVERY_MODULE_CHAINS.includes(this.cfg.chainId)) return
     let complete = true
+    // otto/mamoru#607: the one-call check of every Safe with nothing pending, batched in Multicall3; a Safe missing from
+    // the batch's answer is read on its own below, as before.
+    const quiet = Object.values(this.store.state.accounts)
+      .filter((a) => a.ctx.chainId === this.cfg.chainId && !(a.recoveryWatch ?? []).some((e) => e.status === 'pending'))
+      .map((a) => getAddress(a.ctx.address) as Address)
+    const batched = await requestsWaiting(this.client, quiet, this.cfg.registry)
     for (const acc of Object.values(this.store.state.accounts)) {
       if (acc.ctx.chainId !== this.cfg.chainId) continue
       const safe = getAddress(acc.ctx.address) as Address
@@ -2976,7 +2982,7 @@ export class Operator {
       try {
         const pendingHere = prev.some((e) => e.status === 'pending')
         let read: GuardianRead
-        if (pendingHere || (await requestWaits(this.client, safe, this.cfg.registry))) {
+        if (pendingHere || (batched.get(safe) ?? (await requestWaits(this.client, safe, this.cfg.registry)))) {
           read = await readGuardian(this.client as unknown as GuardianClient, safe, this.cfg.registry)
           if (read.kind === 'unread') complete = false
           else this.recoveryWatchChecked.set(acc.accountKey, new Date(now()).toISOString())

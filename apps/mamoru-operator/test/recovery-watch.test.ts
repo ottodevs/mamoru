@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { getAddress, pad, type PublicClient } from 'viem'
+import { decodeFunctionData, encodeFunctionResult, getAddress, pad, type Hex, type PublicClient } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { baseRegistry } from '@mamoru/registry'
 import { POLICIES } from '@mamoru/policy'
-import type { GuardianRead } from '@mamoru/account/guardian'
+import { socialRecoveryModuleAbi, type GuardianRead } from '@mamoru/account/guardian'
+import { multicall3Abi } from '@mamoru/rpc'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
@@ -220,5 +221,68 @@ describe('Operator.tickRecoveryWatch (#512)', () => {
     w.acc.ctx = { ...w.acc.ctx, chainId: 143 }
     await w.op.tickRecoveryWatch(() => T0)
     expect(w.calls).toEqual([])
+  })
+})
+
+// ---- otto/mamoru#607: the quiet Safes in one Multicall3 batch --------------------------------------------------------
+
+const SAFE2 = getAddress(`0x${'5b'.repeat(20)}`) as Address
+const SAFE3 = getAddress(`0x${'5c'.repeat(20)}`) as Address
+
+/** world() with two more Safes and an eth_call that answers aggregate3 of getRecoveryRequest from `waiting`. */
+function batchedWorld(o: { waiting?: Address[]; failing?: Address[]; batchDown?: boolean } = {}) {
+  // The per-Safe reads (readContract) show a request only when the batch does too.
+  const w = world(o.waiting?.length ? { request: { executeAfter: DUE, newOwners: [NEW] } } : {})
+  for (const [i, safe] of [SAFE2, SAFE3].entries()) {
+    const key = `acct-000${i + 2}-recovery`
+    const ctx = { ...w.acc.ctx, accountKey: key, address: safe } as AccountContext
+    ;(w.op as unknown as { store: StateStore }).store.state.accounts[key] = { ...w.acc, accountKey: key, ctx }
+  }
+  let batches = 0
+  const client = (w.op as unknown as { client: Record<string, unknown> }).client
+  client.call = async ({ data }: { data: Hex }) => {
+    batches++
+    if (o.batchDown) throw new Error('HTTP 503')
+    const { args } = decodeFunctionData({ abi: multicall3Abi, data })
+    const calls = args[0] as readonly { callData: Hex }[]
+    const result = calls.map((c) => {
+      const safe = getAddress((decodeFunctionData({ abi: socialRecoveryModuleAbi, data: c.callData }).args as readonly Address[])[0]!) as Address
+      if (o.failing?.includes(safe)) return { success: false, returnData: '0x' as Hex }
+      const waits = o.waiting?.includes(safe)
+      const r = { guardiansApprovalCount: waits ? 1n : 0n, newThreshold: waits ? 1n : 0n, executeAfter: waits ? DUE : 0n, newOwners: waits ? [NEW] : [] }
+      return { success: true, returnData: encodeFunctionResult({ abi: socialRecoveryModuleAbi, functionName: 'getRecoveryRequest', result: r as never }) }
+    })
+    return { data: encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result }) }
+  }
+  return { ...w, batches: () => batches }
+}
+
+describe('Operator.tickRecoveryWatch batched (#607)', () => {
+  test('three quiet Safes: one eth_call, no per-Safe read, pass complete', async () => {
+    const w = batchedWorld()
+    await w.op.tickRecoveryWatch(() => T0)
+    expect(w.batches()).toBe(1)
+    expect(w.calls).toEqual([])
+    expect(w.op.recoveriesView(() => T0).passAt).toBe(new Date(T0).toISOString())
+  })
+
+  test('a Safe the batch shows waiting gets the full read and is recorded', async () => {
+    const w = batchedWorld({ waiting: [SAFE] })
+    await w.op.tickRecoveryWatch(() => T0)
+    expect(w.batches()).toBe(1)
+    expect(w.calls).toContain('getOwners')
+    expect(w.acc.recoveryWatch?.[0]).toMatchObject({ safe: SAFE, status: 'pending' })
+  })
+
+  test('a Safe whose batched read failed is read on its own, exactly as before', async () => {
+    const w = batchedWorld({ failing: [SAFE2] })
+    await w.op.tickRecoveryWatch(() => T0)
+    expect(w.calls.filter((c) => c === 'getRecoveryRequest')).toHaveLength(1)
+  })
+
+  test('the batch down: every Safe is read on its own', async () => {
+    const w = batchedWorld({ batchDown: true })
+    await w.op.tickRecoveryWatch(() => T0)
+    expect(w.calls.filter((c) => c === 'getRecoveryRequest')).toHaveLength(3)
   })
 })
