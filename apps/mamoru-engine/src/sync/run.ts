@@ -3,10 +3,10 @@ import { conservadorV1, type PolicyVersion } from '@mamoru/policy'
 import type { MultiBaasClient } from '@mamoru/multibaas'
 import { baseRegistry, entry, readCodeHash, type Registry, type RegistryEntry } from '@mamoru/registry'
 import { decodeFunctionResult, encodeFunctionData, getAddress, multicall3Abi, numberToHex, pad, type Address, type PublicClient } from 'viem'
-import { deployedProjections, insertPoolSnapshot, listAccounts, prunePoolSnapshots, markRpcUnavailable, previousIndexState, previousPoolView, upsertAccountState, upsertPoolState, upsertSourceState, type DeployedProjection, type SourceStateRow } from '../d1.ts'
+import { deployedProjections, insertPoolSnapshot, previousAccounts, listAccounts, prunePoolSnapshots, markRpcUnavailable, previousIndexState, previousPoolView, upsertAccountState, upsertPoolState, upsertSourceState, type DeployedProjection, type SourceStateRow } from '../d1.ts'
 import type { D1Like, D1Statement } from '../env.ts'
 import { poolReadAbi } from './abis.ts'
-import { readAccountStates, type AccountRef } from './accounts.ts'
+import { readAccountStates, recheckDue, type AccountRef } from './accounts.ts'
 import { readHead } from './head.ts'
 import { rpcFallback } from './history.ts'
 import type { LogSource } from './client.ts'
@@ -58,6 +58,8 @@ export type SyncDeps = {
   windowBlocks?: number
   /** Minimum seconds between two reads of the pool event window. Defaults to POOL_HISTORY_REFRESH_S. */
   historyRefreshSeconds?: number
+  /** Seconds between deployment re-checks of an account projected undeployed. Defaults to POOL_HISTORY_REFRESH_S. */
+  accountDeployRecheckSeconds?: number
   /** Blocks of pool history kept. Defaults to SNAPSHOT_RETENTION_BLOCKS. */
   snapshotRetentionBlocks?: number
   log?: (line: Record<string, unknown>) => void
@@ -90,10 +92,25 @@ function planOf(name: string, registry: Registry): PoolPlan {
   return { name, entry: e, t0: entry(e.token0, registry), t1: entry(e.token1, registry) }
 }
 
+/**
+ * otto/mamoru#599: code at a registry address is immutable (a pool or token is not upgradable; a proxy token's own
+ * code is what the registry pins), so a match is remembered per chain, address and pinned hash for the life of the
+ * isolate and never read again. Only a match is cached: a mismatch or a failed read is asked again next run.
+ */
+const verifiedCode = new Set<string>()
+export function clearIdentityCache(): void {
+  verifiedCode.clear()
+}
+
 /** Pool code and both token codes match the registry at `H`. */
-async function identityOk(client: PublicClient, p: PoolPlan, block: bigint): Promise<boolean> {
-  const hashes = await Promise.all([p.entry, p.t0, p.t1].map((e) => readCodeHash(client, e.address, block)))
-  return [p.entry, p.t0, p.t1].every((e, i) => e.codeHash !== null && hashes[i] === e.codeHash)
+async function identityOk(client: PublicClient, p: PoolPlan, block: bigint, chainId: number): Promise<boolean> {
+  const all = [p.entry, p.t0, p.t1]
+  const keyOf = (e: RegistryEntry) => `${chainId}:${e.address.toLowerCase()}:${e.codeHash}`
+  if (all.every((e) => e.codeHash !== null && verifiedCode.has(keyOf(e)))) return true
+  const hashes = await Promise.all(all.map((e) => (e.codeHash !== null && verifiedCode.has(keyOf(e)) ? Promise.resolve(e.codeHash) : readCodeHash(client, e.address, block))))
+  const ok = all.every((e, i) => e.codeHash !== null && hashes[i] === e.codeHash)
+  if (ok) for (const e of all) verifiedCode.add(keyOf(e))
+  return ok
 }
 
 function refOf(p: PoolPlan): PoolRef {
@@ -229,7 +246,7 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
 
   // Identity and state of every pool at H.
   const read = async (p: PoolPlan, full: boolean) => {
-    const ok = await identityOk(client, p, H)
+    const ok = await identityOk(client, p, H, chainId)
     if (!ok) return { p, ok, state: null as PoolState | null }
     const state = full
       ? await readPoolState(client, p.entry.address, p.t0.address, p.t1.address, H, policy.execution.twapWindowSeconds)
@@ -339,7 +356,9 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   }
   // An account missing from the answer keeps its last projection; the API shows it stale by age.
   const vouched = vouchedDeployed(projected, anchor, await historyHashes(client, toVouch, anchor, log))
-  const states = await readAccountStates(client, refs, tokens, anchor, rates, vouched)
+  const recheckS = deps.accountDeployRecheckSeconds ?? POOL_HISTORY_REFRESH_S
+  const nowMs = deps.now().getTime()
+  const states = await readAccountStates(client, refs, tokens, anchor, rates, vouched, { previous: await previousAccounts(db, chainId), due: (key) => recheckDue(key, nowMs, recheckS) })
 
   // The anchor is the same block for whoever answered last: a provider switch or a reorg in the middle writes nothing.
   const again = await client.getBlock({ blockNumber: H }).catch(() => null)

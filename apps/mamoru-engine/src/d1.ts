@@ -1,7 +1,7 @@
 import type { PoolView } from '@mamoru/domain'
 import type { D1Like, D1Statement } from './env.ts'
 import type { PreviousIndexState } from './sync/multibaas-index.ts'
-import type { AccountRow, AccountState } from './sync/accounts.ts'
+import type { AccountRow, AccountState, PreviousAccount } from './sync/accounts.ts'
 import type { PoolSnapshot } from './sync/pool-snapshot.ts'
 import type { Anchor } from './sync/provenance.ts'
 
@@ -118,4 +118,20 @@ export async function previousIndexState(db: D1Like, chainId: number): Promise<P
     .bind(chainId)
     .all<PreviousIndexState>()
   return results[0] ?? null
+}
+
+/** Deployed flag and token amounts of the last projection of every account, for the deployment re-check. */
+export async function previousAccounts(db: D1Like, chainId: number): Promise<Map<string, PreviousAccount>> {
+  const { results } = await db.prepare('SELECT account_key, deployed, tokens_json FROM proj_account_state WHERE chain_id = ?').bind(chainId).all<{ account_key: string; deployed: number; tokens_json: string }>()
+  const out = new Map<string, PreviousAccount>()
+  for (const r of results) {
+    try {
+      const amounts = new Map<string, string>()
+      for (const t of JSON.parse(r.tokens_json) as { token: string; amount: { value: string | null } }[]) if (t.amount.value !== null) amounts.set(t.token, t.amount.value)
+      out.set(r.account_key, { deployed: r.deployed === 1, amounts })
+    } catch {
+      // An unreadable row is treated as no previous projection: the code is read.
+    }
+  }
+  return out
 }

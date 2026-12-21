@@ -9,6 +9,12 @@ export function historyRefreshFrom(env: Pick<Env, 'POOL_HISTORY_REFRESH_S'>): nu
   return Number.isFinite(n) && n > 0 ? n : POOL_HISTORY_REFRESH_S
 }
 
+/** `ACCOUNT_DEPLOY_RECHECK_S` as a positive number of seconds, else the history default. */
+export function recheckFrom(env: Pick<Env, 'ACCOUNT_DEPLOY_RECHECK_S'>): number {
+  const n = Number(env.ACCOUNT_DEPLOY_RECHECK_S)
+  return Number.isFinite(n) && n > 0 ? n : POOL_HISTORY_REFRESH_S
+}
+
 type ScheduledEvent = { cron: string; scheduledTime: number }
 
 export default {
@@ -26,7 +32,7 @@ export default {
     const { transport, keyed, served, providers } = rpcTransport(env, undefined, meter)
     const mb = multibaasFrom(env)
     console.log(JSON.stringify({ msg: 'sync.start', rpc: keyed ? 'keyed' : 'public', multibaas: mb ? 'configured' : 'not_configured' }))
-    await syncOnce({ client: makeClient(transport), logSources: logSources(env, meter), meter, db: env.DB, historyRefreshSeconds: historyRefreshFrom(env), chainId: Number(env.CHAIN_ID), now: () => new Date(), ...(mb ?? {}) })
+    await syncOnce({ client: makeClient(transport), logSources: logSources(env, meter), meter, db: env.DB, historyRefreshSeconds: historyRefreshFrom(env), accountDeployRecheckSeconds: recheckFrom(env), chainId: Number(env.CHAIN_ID), now: () => new Date(), ...(mb ?? {}) })
     // Position only, never a URL: 0 is the first provider of the list, the keyed one when the secret exists.
     console.log(JSON.stringify({ msg: 'sync.provider', served: served(), providers }))
   },

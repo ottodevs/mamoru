@@ -4,9 +4,9 @@ import type { PoolView } from '@mamoru/domain'
 import { baseRegistry, address, type Registry } from '@mamoru/registry'
 import { custom, HttpRequestError } from 'viem'
 import { sqliteD1 } from '../scripts/sqlite-d1.ts'
-import { historyRefreshFrom } from '../src/index.ts'
+import { historyRefreshFrom, recheckFrom } from '../src/index.ts'
 import { logSources, makeClient } from '../src/sync/client.ts'
-import { POOL_HISTORY_REFRESH_S, syncOnce } from '../src/sync/run.ts'
+import { clearIdentityCache, POOL_HISTORY_REFRESH_S, syncOnce } from '../src/sync/run.ts'
 import { FakeChain } from './fake-chain.ts'
 
 const POOL = address('pool:USDC/cbBTC/500', baseRegistry)
@@ -36,6 +36,7 @@ function view(): PoolView {
 }
 
 beforeEach(() => {
+  clearIdentityCache()
   chain = new FakeChain()
   registry = chain.registry()
   db = sqliteD1()
@@ -150,5 +151,104 @@ describe('the keyed endpoint is not a log source', () => {
     expect(urls.length).toBeGreaterThan(0)
     expect(urls.filter((u) => u.includes('keyed.example'))).toEqual([])
     expect(view().stats.swaps.value).toBeNull()
+  })
+})
+
+function seedAccount(key: string, addr: string) {
+  db.sqlite.run("INSERT OR IGNORE INTO users (user_id, created_at) VALUES ('u1', '2026-09-26T00:00:00Z')")
+  db.sqlite.run(
+    "INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at) VALUES (?, 'u1', 8453, ?, '[]', ?, 'x', 'y', '0', 'conservador-v1', '2026-09-26T00:00:00Z')",
+    [key, addr, `c-${key}`],
+  )
+}
+const codeReads = () => chain.calls.filter((m) => m === 'eth_getCode').length
+const deployed = (key: string) => (db.sqlite.query('SELECT deployed FROM proj_account_state WHERE account_key = ?').get(key) as { deployed: number } | null)?.deployed
+const U1 = '0x5a7e000000000000000000000000000000000001'
+
+describe('getCode cadence (#599)', () => {
+  test('pool and token identity is read once, then never again', async () => {
+    chain.calls.length = 0
+    await run()
+    expect(codeReads()).toBeGreaterThanOrEqual(5)
+    for (const step of [1, 2, 3]) {
+      chain.calls.length = 0
+      now = at(120 * step)
+      await run()
+      expect(codeReads()).toBe(0)
+    }
+    // A fresh isolate asks again.
+    clearIdentityCache()
+    chain.calls.length = 0
+    await run()
+    expect(codeReads()).toBeGreaterThanOrEqual(5)
+  })
+
+  test('a new account is checked on its first run; an undeployed one once per interval, not every run', async () => {
+    await run() // identity cached
+    seedAccount('5a7e0001', U1)
+    chain.calls.length = 0
+    await run()
+    expect(codeReads()).toBe(1)
+    expect(deployed('5a7e0001')).toBe(0)
+    // Two minute runs inside the interval: no code read unless the account is due in that window.
+    let reads = 0
+    for (let t = 120; t < POOL_HISTORY_REFRESH_S; t += 120) {
+      chain.calls.length = 0
+      now = at(t)
+      await run()
+      reads += codeReads()
+    }
+    expect(reads).toBeLessThanOrEqual(1)
+    // It deploys, nothing else changes: found at the latest one interval later.
+    chain.code.set(U1.toLowerCase(), '0x6080')
+    for (let t = POOL_HISTORY_REFRESH_S; t <= 2 * POOL_HISTORY_REFRESH_S && deployed('5a7e0001') === 0; t += 120) {
+      now = at(t)
+      await run()
+    }
+    expect(deployed('5a7e0001')).toBe(1)
+    // Deployed stays deployed: vouched, never read again.
+    chain.calls.length = 0
+    now = at(3 * POOL_HISTORY_REFRESH_S)
+    await run()
+    expect(codeReads()).toBe(0)
+  })
+
+  test('a balance change re-checks an undeployed account at once', async () => {
+    seedAccount('5a7e0002', U1)
+    await run()
+    expect(deployed('5a7e0002')).toBe(0)
+    chain.code.set(U1.toLowerCase(), '0x6080')
+    chain.setBalance(address('USDC', baseRegistry), U1, 5_000_000n)
+    chain.calls.length = 0
+    now = at(120)
+    const reads = async () => { await run(); return codeReads() }
+    // Not due by the clock in this window for every key, but the balance moved, so it is read now.
+    expect(await reads()).toBeGreaterThanOrEqual(1)
+    expect(deployed('5a7e0002')).toBe(1)
+  })
+
+  test('a failed code read keeps the account out of the projection and never marks it deployed', async () => {
+    seedAccount('5a7e0003', U1)
+    await run()
+    expect(deployed('5a7e0003')).toBe(0)
+    const before = db.sqlite.query('SELECT block FROM proj_account_state WHERE account_key = ?').get('5a7e0003') as { block: number }
+    chain.code.set(U1.toLowerCase(), '0x6080')
+    chain.setBalance(address('USDC', baseRegistry), U1, 1n) // forces a re-check
+    chain.safe += 5
+    chain.latest += 5
+    const orig = chain.request.bind(chain)
+    chain.request = (async (r: { method: string; params?: unknown[] }) => {
+      if (r.method === 'eth_getCode' && String((r.params as string[])[0]).toLowerCase() === U1.toLowerCase()) throw new Error('boom')
+      return orig(r as never)
+    }) as typeof chain.request
+    now = at(120)
+    await run()
+    expect(deployed('5a7e0003')).toBe(0)
+    expect((db.sqlite.query('SELECT block FROM proj_account_state WHERE account_key = ?').get('5a7e0003') as { block: number }).block).toBe(before.block)
+  })
+
+  test('the re-check interval is a variable', () => {
+    expect(recheckFrom({})).toBe(POOL_HISTORY_REFRESH_S)
+    expect(recheckFrom({ ACCOUNT_DEPLOY_RECHECK_S: '300' })).toBe(300)
   })
 })

@@ -58,12 +58,40 @@ export async function readAccountState(
   return stateOf(code !== undefined && code !== '0x', { usdc, cbbtc, weth, eth }, anchor, rates)
 }
 
+/** Balances of one account (eth, USDC, cbBTC, WETH, in that order) differ from the last projection's. A failed read counts as moved. */
+function balancesMoved(prev: PreviousAccount, reads: readonly ({ status: string; result?: unknown } | undefined)[]): boolean {
+  const names = ['ETH', 'USDC', 'cbBTC', 'WETH']
+  return names.some((n, i) => {
+    const r = reads[i]
+    return r?.status !== 'success' || prev.amounts.get(n) !== String(r.result)
+  })
+}
+
 /** Accounts per Multicall3 request: four reads each, within the 100 calls a provider takes in one aggregate3. */
 export const ACCOUNTS_PER_CALL = 25
 /** viem splits a multicall by the bytes of the inner calls' calldata: a group has about 3,600 (100 reads of 36 bytes), so it is one eth_call. The aggregate3 request itself is larger, about 20 kB. */
 const GROUP_BATCH_BYTES = 16_384
 
 export type AccountRef = { key: string; address: Address }
+
+/** What the last projection of an account said, for the deployment re-check (otto/mamoru#599). */
+export type PreviousAccount = { deployed: boolean; amounts: ReadonlyMap<string, string> }
+
+/**
+ * An account projected undeployed keeps that answer between checks: its code is read again only when `due(key)` says
+ * so or when one of its balances differs from the last projection (a deposit is the usual reason to deploy). A new
+ * account (no previous row) is always read. A deployed projection that is not vouched is read as before.
+ */
+export type DeployRecheck = { previous: ReadonlyMap<string, PreviousAccount>; due: (key: string) => boolean }
+
+/** True when `key` is due in this run: once per `intervalS`, spread over the accounts by a hash of the key, in a window of one cron period. */
+export function recheckDue(key: string, nowMs: number, intervalS: number, cronS = 120): boolean {
+  if (intervalS <= cronS) return true
+  let h = 0
+  for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0
+  const phase = (Math.floor(nowMs / 1000) + (h % intervalS)) % intervalS
+  return phase < cronS
+}
 
 /**
  * The state of every account at `H` in one Multicall3 request per ACCOUNTS_PER_CALL accounts, instead of five
@@ -78,6 +106,7 @@ export async function readAccountStates(
   anchor: Anchor,
   rates: ReadonlyMap<string, Rate>,
   knownDeployed: ReadonlySet<string>,
+  recheck?: DeployRecheck,
 ): Promise<Map<string, AccountState>> {
   const out = new Map<string, AccountState>()
   const multicall3 = client.chain?.contracts?.multicall3?.address
@@ -101,19 +130,19 @@ export async function readAccountStates(
     let results: Read[]
     let codes: (boolean | null)[]
     try {
-      ;[results, codes] = await Promise.all([
-        client.multicall({ contracts, blockNumber, batchSize: GROUP_BATCH_BYTES, allowFailure: true }) as Promise<Read[]>,
-        Promise.all(
-          group.map((a) =>
-            knownDeployed.has(a.key)
-              ? true
-              : client.getCode({ address: a.address, blockNumber }).then(
-                  (code) => code !== undefined && code !== '0x',
-                  () => null,
-                ),
-          ),
-        ),
-      ])
+      results = (await client.multicall({ contracts, blockNumber, batchSize: GROUP_BATCH_BYTES, allowFailure: true })) as Read[]
+      // Code reads come after the balances: an undeployed account is asked again only when it is due or its balances moved.
+      codes = await Promise.all(
+        group.map((a, j) => {
+          if (knownDeployed.has(a.key)) return true
+          const prev = recheck?.previous.get(a.key)
+          if (recheck && prev && !prev.deployed && !recheck.due(a.key) && !balancesMoved(prev, results.slice(j * 4, j * 4 + 4))) return false
+          return client.getCode({ address: a.address, blockNumber }).then(
+            (code) => code !== undefined && code !== '0x',
+            () => null,
+          )
+        }),
+      )
     } catch {
       continue
     }

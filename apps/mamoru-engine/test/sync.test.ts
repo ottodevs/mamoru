@@ -4,7 +4,7 @@ import { baseRegistry, address, type Registry } from '@mamoru/registry'
 import { sqliteD1 } from '../scripts/sqlite-d1.ts'
 import { custom, HttpRequestError, numberToHex } from 'viem'
 import { makeClient, rpcTransport } from '../src/sync/client.ts'
-import { syncOnce } from '../src/sync/run.ts'
+import { clearIdentityCache, syncOnce } from '../src/sync/run.ts'
 import { RpcMeter } from '../src/sync/meter.ts'
 import { FakeChain } from './fake-chain.ts'
 
@@ -48,6 +48,7 @@ function figures(node: unknown, out: { value: unknown; provenance: { chainId: nu
 }
 
 beforeEach(() => {
+  clearIdentityCache()
   chain = new FakeChain()
   registry = chain.registry()
   db = sqliteD1()
@@ -231,6 +232,7 @@ describe('account state sync', () => {
     const empty = sqliteD1()
     await syncOnce({ client: chain.client(), db: empty, chainId: 8453, now: () => NOW, registry, windowBlocks: W, log: () => {} })
     const before = { call: count('eth_call'), code: count('eth_getCode') }
+    clearIdentityCache()
     chain.calls.length = 0
     await run()
     expect(count('eth_call') - before.call).toBe(3)
