@@ -56,7 +56,7 @@ function multibaas(): MultiBaasClient {
 }
 
 function run(startBlocks?: Map<string, number>) {
-  return syncOnce({ client: chain.client(), db, chainId: 8453, now: () => now, registry, windowBlocks: W, log: () => {}, multibaas: multibaas(), ...(startBlocks ? { startBlocks } : {}) })
+  return syncOnce({ client: chain.client(), db, chainId: 8453, now: () => now, registry, windowBlocks: W, historyRefreshSeconds: 0, log: () => {}, multibaas: multibaas(), ...(startBlocks ? { startBlocks } : {}) })
 }
 
 function view(): PoolView {

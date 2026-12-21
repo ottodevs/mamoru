@@ -24,6 +24,12 @@ export const WINDOW_BLOCKS = 1800
 /** otto/mamoru#445: the stats window and the pool history kept, in seconds. */
 export const WINDOW_SECONDS = 3_600
 export const SNAPSHOT_RETENTION_SECONDS = 90 * 86_400
+/**
+ * otto/mamoru#599: the hour of pool events is immutable history, so it is read at most this often (seconds) and the
+ * stored result is reused in between; the cron (2 min) keeps head, pool state and balances current. Overridable by
+ * the `POOL_HISTORY_REFRESH_S` var.
+ */
+export const POOL_HISTORY_REFRESH_S = 900
 
 /**
  * The default pool history without a chain: 90 days at 2 s blocks. syncOnce keeps 90 days of its chain's blocks
@@ -50,6 +56,8 @@ export type SyncDeps = {
   /** Start block of the index per registry pool name, when known. */
   startBlocks?: ReadonlyMap<string, number>
   windowBlocks?: number
+  /** Minimum seconds between two reads of the pool event window. Defaults to POOL_HISTORY_REFRESH_S. */
+  historyRefreshSeconds?: number
   /** Blocks of pool history kept. Defaults to SNAPSHOT_RETENTION_BLOCKS. */
   snapshotRetentionBlocks?: number
   log?: (line: Record<string, unknown>) => void
@@ -68,6 +76,8 @@ export type SyncSummary = {
   pools: { name: string; swaps: number | null; liquidity: number | null; identity: 'ok' | 'mismatch' }[]
   accounts: number
   logRequests: number
+  /** What the event window did per plan pool: read again, reused from the last read, kept after a failed read, or not observed. */
+  history?: { pool: string; state: 'refreshed' | 'reused' | 'kept_after_failure' | 'unavailable' | 'skipped'; asOf: string | null }[]
   /** Rows offered to the pool history this sync; 0 when the read or the write failed. */
   snapshots: number
 }
@@ -237,35 +247,61 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   const summaryPools: SyncSummary['pools'] = []
   let logRequests = 0
   const sources = deps.logSources ?? [{ name: 'state', client, maxRange: 500 }]
+  const refreshS = deps.historyRefreshSeconds ?? POOL_HISTORY_REFRESH_S
+  const historyStates: NonNullable<SyncSummary['history']> = []
   const from = anchor.blockNumber - W + 1
 
   for (const { p, ok, state } of planReads) {
     let history: PoolHistory | null = null
     let historyCode: ReasonCode | undefined
     let source: 'chain_rpc' | 'multibaas' = 'chain_rpc'
+    let kept: PoolView | null = null
+    let historyAsOf: string | undefined
+    let hState: NonNullable<SyncSummary['history']>[number]['state'] = 'skipped'
+    let prev: PoolView | null = null
+    let attempted = false
     // The window starts where the log source could read from; a short-range fallback shortens it.
     let window = { fromBlock: from, toBlock: anchor.blockNumber }
     if (ok) {
-      let stage = 'logs'
-      try {
-        const read = await readPoolEventsFrom(sources, p.entry.address, from, anchor.blockNumber)
-        logRequests += read.requests
-        window = { fromBlock: read.fromBlock, toBlock: anchor.blockNumber }
-        log({ msg: 'sync.logs', pool: p.name, source: read.source, fromBlock: read.fromBlock, events: read.events.length, requests: read.requests, failures: read.failures })
-        stage = 'index'
-        const resolved = index
-          ? await index.resolve({ pool: p.entry, from: read.fromBlock, to: anchor.blockNumber, rpc: read.events, anchor, previous: await previousPoolView(db, chainId, p.entry.address) })
-          : { ...rpcFallback(read.events, anchor), source: 'chain_rpc' as const }
-        source = resolved.source
-        stage = 'block_times'
-        history = { events: resolved.events, window: resolved.window, blockTimes: await blockTimes(client, displayedBlocks(resolved.events)) }
-      } catch (err) {
-        // Error class, HTTP status and RPC code only: messages can carry the RPC URL.
-        const failures = (err as { failures?: unknown }).failures
-        log({ msg: 'sync.history_failed', pool: p.name, stage, ...errorInfo(err), ...(failures ? { failures } : {}), ...(deps.debug ? { debug: String(err) } : {}) })
-        historyCode = 'OBS_RPC_UNAVAILABLE'
+      // otto/mamoru#599: the event window is read at most once per interval; in between the stored one is reused with its own age.
+      prev = await previousPoolView(db, chainId, p.entry.address)
+      const sinceTry = prev?.historyTriedAt ? (Date.parse(observedAt) - Date.parse(prev.historyTriedAt)) / 1000 : Infinity
+      const due = !(sinceTry >= 0 && sinceTry < refreshS)
+      const reusable = prev?.historyAsOf !== undefined ? prev : null
+      historyAsOf = prev?.historyAsOf
+      if (!due) {
+        kept = reusable
+        hState = reusable ? 'reused' : 'unavailable'
+        if (!reusable) historyCode = 'OBS_RPC_UNAVAILABLE'
+      } else {
+        attempted = true
+        let stage = 'logs'
+        try {
+          const read = await readPoolEventsFrom(sources, p.entry.address, from, anchor.blockNumber)
+          logRequests += read.requests
+          window = { fromBlock: read.fromBlock, toBlock: anchor.blockNumber }
+          log({ msg: 'sync.logs', pool: p.name, source: read.source, fromBlock: read.fromBlock, events: read.events.length, requests: read.requests, failures: read.failures })
+          stage = 'index'
+          const resolved = index
+            ? await index.resolve({ pool: p.entry, from: read.fromBlock, to: anchor.blockNumber, rpc: read.events, anchor, previous: prev })
+            : { ...rpcFallback(read.events, anchor), source: 'chain_rpc' as const }
+          source = resolved.source
+          stage = 'block_times'
+          history = { events: resolved.events, window: resolved.window, blockTimes: await blockTimes(client, displayedBlocks(resolved.events)) }
+          historyAsOf = observedAt
+          hState = 'refreshed'
+        } catch (err) {
+          // Error class, HTTP status and RPC code only: messages can carry the RPC URL.
+          const failures = (err as { failures?: unknown }).failures
+          log({ msg: 'sync.history_failed', pool: p.name, stage, ...errorInfo(err), ...(failures ? { failures } : {}), ...(deps.debug ? { debug: String(err) } : {}) })
+          // A failed read is never "no events": the last window stays, with the age it has, and the next try waits an interval.
+          kept = reusable
+          hState = reusable ? 'kept_after_failure' : 'unavailable'
+          if (!reusable) historyCode = 'OBS_RPC_UNAVAILABLE'
+        }
       }
     }
+    historyStates.push({ pool: p.name, state: hState, asOf: historyAsOf ?? null })
     const view: PoolView = buildPoolView({
       ref: refOf(p),
       token0: { symbol: p.t0.name, decimals: p.t0.decimals ?? 0 },
@@ -278,8 +314,11 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
       window,
       rates,
       maxTwapDeviationTicks: policy.execution.maxTwapDeviationTicks,
+      ...(kept ? { kept } : {}),
+      ...(ok ? { historyMeta: { ...(historyAsOf ? { asOf: historyAsOf } : {}), triedAt: attempted ? observedAt : (prev?.historyTriedAt ?? observedAt) } } : {}),
+      historyStaleAfterS: 2 * refreshS,
     })
-    statements.push(upsertPoolState(db, anchor, source, view))
+        statements.push(upsertPoolState(db, anchor, source, view))
     summaryPools.push({
       name: p.name,
       identity: ok ? 'ok' : 'mismatch',
@@ -336,8 +375,8 @@ export async function syncOnce(deps: SyncDeps): Promise<SyncSummary> {
   }
 
   const summary: SyncSummary = {
-    rpc: 'ok', block: head.latest.number, safeBlock: head.safe.number, index: health.status, pools: summaryPools, accounts: accountsRead, logRequests, snapshots,
+    rpc: 'ok', block: head.latest.number, safeBlock: head.safe.number, index: health.status, pools: summaryPools, accounts: accountsRead, logRequests, history: historyStates, snapshots,
   }
-  log({ msg: 'sync.done', block: summary.block, safeBlock: summary.safeBlock, index: summary.index, pools: summaryPools, accounts: accountsRead, accountsTotal: accounts.length, logRequests, snapshots, mbCalls: index?.calls ?? 0, mbOnlyRows: index?.mbOnly ?? 0, ...meterFields(deps.meter) })
+  log({ msg: 'sync.done', block: summary.block, safeBlock: summary.safeBlock, index: summary.index, pools: summaryPools, accounts: accountsRead, accountsTotal: accounts.length, logRequests, history: historyStates, snapshots, mbCalls: index?.calls ?? 0, mbOnlyRows: index?.mbOnly ?? 0, ...meterFields(deps.meter) })
   return summary
 }

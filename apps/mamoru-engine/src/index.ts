@@ -1,7 +1,13 @@
 import { multibaasFrom, type Env } from './env.ts'
 import { logSources, makeClient, rpcTransport } from './sync/client.ts'
 import { RpcMeter } from './sync/meter.ts'
-import { syncOnce } from './sync/run.ts'
+import { POOL_HISTORY_REFRESH_S, syncOnce } from './sync/run.ts'
+
+/** `POOL_HISTORY_REFRESH_S` as a positive number of seconds, else the default. */
+export function historyRefreshFrom(env: Pick<Env, 'POOL_HISTORY_REFRESH_S'>): number {
+  const n = Number(env.POOL_HISTORY_REFRESH_S)
+  return Number.isFinite(n) && n > 0 ? n : POOL_HISTORY_REFRESH_S
+}
 
 type ScheduledEvent = { cron: string; scheduledTime: number }
 
@@ -20,7 +26,7 @@ export default {
     const { transport, keyed, served, providers } = rpcTransport(env, undefined, meter)
     const mb = multibaasFrom(env)
     console.log(JSON.stringify({ msg: 'sync.start', rpc: keyed ? 'keyed' : 'public', multibaas: mb ? 'configured' : 'not_configured' }))
-    await syncOnce({ client: makeClient(transport), logSources: logSources(env, meter), meter, db: env.DB, chainId: Number(env.CHAIN_ID), now: () => new Date(), ...(mb ?? {}) })
+    await syncOnce({ client: makeClient(transport), logSources: logSources(env, meter), meter, db: env.DB, historyRefreshSeconds: historyRefreshFrom(env), chainId: Number(env.CHAIN_ID), now: () => new Date(), ...(mb ?? {}) })
     // Position only, never a URL: 0 is the first provider of the list, the keyed one when the secret exists.
     console.log(JSON.stringify({ msg: 'sync.provider', served: served(), providers }))
   },

@@ -33,6 +33,27 @@ export type PoolViewInput = {
   /** USDC base units per base unit of each token, when known. */
   rates: ReadonlyMap<string, Rate>
   maxTwapDeviationTicks?: number
+  /**
+   * The history parts of an earlier view, reused as they were (otto/mamoru#599): the window read is slower than the
+   * cron. Their provenance keeps the time of the read, so the figures show their true age. `history` is ignored then.
+   */
+  kept?: Pick<PoolView, 'window' | 'stats' | 'recentSwaps' | 'recentLiquidity'>
+  /** `asOf`: when the history parts were read; `triedAt`: the last attempt. */
+  historyMeta?: { asOf?: string; triedAt: string }
+  /** Seconds after which a freshly read history reads as stale; stamped on its provenance. */
+  historyStaleAfterS?: number
+}
+
+/** Copy of `node` where every fresh Provenance carries `staleAfterS`. */
+export function stampStaleAfter<T>(node: T, staleAfterS: number): T {
+  const walk = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(walk)
+    if (typeof v !== 'object' || v === null) return v
+    const o = v as Record<string, unknown>
+    if (typeof o.source === 'string' && typeof o.observedAt === 'string' && o.status === 'fresh') return { ...o, staleAfterS }
+    return Object.fromEntries(Object.entries(o).map(([k, x]) => [k, walk(x)]))
+  }
+  return walk(node) as T
 }
 
 const QUOTE = 'USDC'
@@ -164,6 +185,15 @@ export function buildPoolView(input: PoolViewInput): PoolView {
     return t
   }
   const newestFirst = [...(history?.events ?? [])].reverse()
+  const kept = input.kept
+  const fresh = {
+    window: input.window,
+    stats: stats(input),
+    recentSwaps: newestFirst.filter(isSwap).slice(0, RECENT_ROWS).map((e) => swapRow(e, input, timeOf(e.block))),
+    recentLiquidity: newestFirst.filter(isLiquidity).slice(0, RECENT_ROWS).map((e) => liquidityRow(e, input, timeOf(e.block))),
+  }
+  const parts = kept ?? (history && input.historyStaleAfterS ? stampStaleAfter(fresh, input.historyStaleAfterS) : fresh)
+  const meta = input.historyMeta
 
   return {
     pool: input.ref,
@@ -178,10 +208,11 @@ export function buildPoolView(input: PoolViewInput): PoolView {
       amount1: bal1 === null ? notObserved(anchor, code, u1) : amountFig(bal1, u1, at),
       value: valueFig(input, [[u0, bal0], [u1, bal1]], code),
     },
-    window: input.window,
-    stats: stats(input),
-    recentSwaps: newestFirst.filter(isSwap).slice(0, RECENT_ROWS).map((e) => swapRow(e, input, timeOf(e.block))),
-    recentLiquidity: newestFirst.filter(isLiquidity).slice(0, RECENT_ROWS).map((e) => liquidityRow(e, input, timeOf(e.block))),
+    window: parts.window,
+    stats: parts.stats,
+    recentSwaps: parts.recentSwaps,
+    recentLiquidity: parts.recentLiquidity,
+    ...(meta ? { ...(meta.asOf ? { historyAsOf: meta.asOf } : {}), historyTriedAt: meta.triedAt } : {}),
     accountPositions: [],
   }
 }

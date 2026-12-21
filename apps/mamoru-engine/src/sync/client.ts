@@ -92,14 +92,11 @@ export const PUBLIC_LOG_PROVIDERS = [
   { name: 'base-public', url: 'https://mainnet.base.org', maxRange: 500 },
 ] as const
 
-export function logSources(env: Pick<Env, 'BASE_LOGS_RPC_URL' | 'BASE_RPC_URL'>, meter?: RpcMeter): LogSource[] {
+export function logSources(env: Pick<Env, 'BASE_LOGS_RPC_URL'> & { BASE_RPC_URL?: string }, meter?: RpcMeter): LogSource[] {
   const sources: LogSource[] = []
   if (env.BASE_LOGS_RPC_URL) sources.push({ name: 'configured', client: makeClient(logsHttp(env.BASE_LOGS_RPC_URL, meter, 'logs:configured')), maxRange: 1000 })
   for (const p of PUBLIC_LOG_PROVIDERS) sources.push({ name: p.name, client: makeClient(logsHttp(p.url, meter, `logs:${p.name}`)), maxRange: p.maxRange })
-  // Last resort: the keyed free tier, 10 blocks per request, over a shorter window. Not batched: viem batches by URL, so a batch here would share the state client's when both use this URL and the requests would be counted under the wrong label.
-  if (env.BASE_RPC_URL) {
-    sources.push({ name: 'keyed', client: makeClient(http(env.BASE_RPC_URL, { retryCount: 1, timeout: 15_000, ...(meter ? { onFetchRequest: countFetches(meter, 'logs:keyed')! } : {}) })), maxRange: 10, maxWindow: 300 })
-  }
+  // otto/mamoru#599: BASE_RPC_URL (keyed, metered) is never a log source: history is read from public endpoints, and a run that cannot read it keeps the last window.
   return sources
 }
 

@@ -16,6 +16,8 @@ export type Provenance = {
   cause?: ReasonCode
   check?: 'reconciled' | 'mismatch'
   checkedAt?: number
+  /** Seconds after `observedAt` at which a fresh reading reads as stale, when its source refreshes slower than the cron (pool history, otto/mamoru#599). Absent: the API's default. */
+  staleAfterS?: number
 }
 
 export type Figure<T> = { value: T | null; unit?: string; provenance: Provenance }
@@ -124,6 +126,10 @@ export type PoolView = {
   }
   recentSwaps: PoolSwapView[]
   recentLiquidity: PoolLiquidityView[]
+  /** When `stats`, `window` and the recent rows were last read from the chain (ISO). They are refreshed slower than the rest of the view and carry their own age (otto/mamoru#599). Absent in rows written before. */
+  historyAsOf?: string
+  /** When the last attempt to read them was made, successful or not: the next attempt waits one interval from it. */
+  historyTriedAt?: string
   accountPositions: { tokenId: string; rangeState: Figure<'in_range' | 'out_of_range'> }[]
 }
 

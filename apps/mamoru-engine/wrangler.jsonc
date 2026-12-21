@@ -13,6 +13,8 @@
   "vars": {
     "CHAIN_ID": "8453",
     "CORE_DRY_RUN": "true",
+    // otto/mamoru#599: the 1 h pool event window is re-read at most this often (seconds); the 2 min cron reuses it in between.
+    "POOL_HISTORY_REFRESH_S": "900",
     // Public endpoints behind the keyed one, in order. Each accepts JSON-RPC batches (checked 2026-10-02); reads are
     // at the safe block, so none needs archive state.
     "BASE_RPC_PUBLIC": "https://base-rpc.publicnode.com,https://base-mainnet.public.blastapi.io,https://mainnet.base.org"
