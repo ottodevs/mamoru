@@ -9,7 +9,7 @@ T5, after the owner approved the design. Waits for the three owner decisions at 
 
 - Two strategies in this release: **`100% vault`** (all the USDC lent in the Stable vaults) and **`70 / 30`** (70 % in
   the vaults, 30 % cbBTC held on the Safe). No slider, no other percentages. More strategies come later.
-- **Nothing moves until the owner chooses.** Closing the notice, not opening the app or tapping `Keep my pools` leaves
+- **Nothing moves until the owner chooses.** Leaving the screens, not opening the app or tapping `Keep my pools` leaves
   the account as it is.
 - **No automatic rebalancing.** If bitcoin rises and the mix becomes 60 / 40, the engine does nothing.
 - The choice stays open: the owner can change it from Positions.
@@ -72,8 +72,8 @@ owner picks another.
 - **ST-07** The strategy is applied last, on every result `forAccount` can return: D1, last-known-good, the local file
   and the code defaults. No setting can raise an account above its strategy; any of them can lower it.
 - **ST-08** The operator reports per account the row it runs, whether it comes from a kept list, and whether the move is
-  finished. `vault` is finished when no pool position is left outside `stables-lp` and no volatile token is above the
-  dust floor the engine already uses. `70 / 30` is finished at the first review on that policy with nothing left to do and
+  finished. `vault` is finished when no pool position is left outside `stables-lp`, no volatile token is above the
+  dust floor the engine already uses and no USDC above the deposit floor waits outside the vault. `70 / 30` is finished at the first review on that policy with nothing left to do and
   nothing holding it back (ST-06, or a setting of ST-07). Finished stays finished until the next choice. A USDC/USDT position is left as it is and shown in Positions.
 - **ST-09** On `100% vault` and on `70 / 30`, a price move alone never makes the engine trade. What a deposit or a
   withdrawal does is defined in #618, which trades only the amount that arrives or leaves, never the holdings to restore
@@ -83,13 +83,14 @@ owner picks another.
 
 - **ST-10** The notice shows once per account on Portfolio, in the place and colour of `SignBanner`, and goes away for
   good when the owner chooses or taps `Keep my pools`. That tap is stored per account on the server, apart from the
-  choices, and is not one. Closing a dialog keeps the notice.
+  choices, and is not one. Leaving the stage before the approval (ST-11) keeps the notice.
 - **ST-11** The flow is one full-screen stage with four scenes: the introduction (strategies exist, more to come), the
   choice (two cards, one sentence each, the shapes of the ones to come, and `Keep my pools`), the review (what Mamoru
-  does, the mix now and after folded under `What changes`, the cost, the approval) and the close. Nothing is picked
-  beforehand. The two stones of the mark carry the meaning and stay on stage from the first scene to the last: one for
-  `100% vault`, two for `70 / 30`, where the small one covers 30 % of the ink. With reduced motion the scenes change
-  with no movement. The stage works by keyboard and at 320 px wide.
+  does, the mix now and after folded under `What changes`, the cost, the approval) and the farewell. Every scene can
+  be left without choosing. From `Change` (ST-14) it opens on the choice, and `Keep my pools` is there only while the
+  account has made no choice. Nothing is picked beforehand. The two stones of the mark carry the meaning and stay on
+  stage from the first scene to the last: one for `100% vault`, two for `70 / 30`, where the small one covers 30 % of
+  the ink. With reduced motion the scenes change with no movement. The stage works by keyboard and at 320 px wide.
 - **ST-12** No screen calls a strategy temporary or provisional, promises a date for the next ones, or promises a
   result. The vault is "safer", never "safe" or "without risk". The `70 / 30` review says that the mix moves with the price
   of bitcoin.
@@ -111,7 +112,7 @@ owner picks another.
 | Choose `100% vault` | 1 passkey assertion | no, the signed sessions already allow it |
 | Choose `70 / 30`, first time | 1 passkey signature | yes, the policy of #618 |
 | Change between the two on that policy | 1 passkey assertion | no |
-| `Keep my pools`, close the notice | 0 | no |
+| `Keep my pools`, leave the stage | 0 | no |
 
 ## Scenarios
 
@@ -129,7 +130,7 @@ owner picks another.
   transaction sent twice or encoded in another way, and any choice on a v6 account are all refused, and no row is written.
 - **S-06** (ST-04) A choice made in beta changes nothing in production, and a choice for one Safe changes nothing in the
   owner's other Safe.
-- **S-07** (ST-10) Closing the dialog, reloading and `Keep my pools`: no choice is written and nothing moves. After
+- **S-07** (ST-10) Leaving the stage, reloading and `Keep my pools`: no choice is written and nothing moves. After
   `Keep my pools` the notice is gone on a second device too.
 - **S-08** (ST-09) An account on `70 / 30` lives through bitcoin +50 % and -50 %: zero trades.
 - **S-09** (ST-15) After S-01, History has one new entry with its steps, none of them appears alone, and a deposit made
@@ -155,19 +156,21 @@ S-01 to S-04 and S-10 run on a fork with the same `decide` as production. S-08, 
 
 ## Tasks
 
-One PR each, in this order, T5a aside. None deploys, activates a setting or turns the flag on.
+One PR each, in this order; T5a can land at any time before T5b. None deploys, activates a setting or turns the flag on.
 
 1. **T1, store and serve** (ST-01, ST-04, ST-05): migration, reader, the payload field. Accepts S-06.
 2. **T2, weights** (ST-01): `vault` in `packages/decide`, remote and token buckets included. Accepts S-10 as a decide test.
 3. **T3, operator** (ST-05 to ST-08): keep, apply in `forAccount`, buy nothing when unknown, report. Accepts S-01 to S-04.
    T1 is served in an environment before T3 runs there; otherwise every account there stops buying.
-4. **T4, choose** (ST-02, ST-03, ST-16): challenge and route. Accepts S-05.
+4. **T4, choose** (ST-02, ST-03, ST-16): challenge and route, and where `Keep my pools` is kept (ST-10). Accepts S-05.
 5. **T5a, scenes** (ST-11 to ST-13): the stage and the notice as components, with fixtures, in the component catalogue only.
-   No route, no request and no flag: it can go before T1.
-   **T5b, wired** (ST-10, ST-14, ST-16): the notice on Portfolio, the real mix and cost, the approval, Positions. Accepts S-07,
-   S-11.
+   No route, no request and no flag.
+   **T5b, wired** (ST-10, ST-11, ST-13, ST-14, ST-16): the notice on Portfolio, the real mix, the cost and its retry, the
+   approval, Positions. Until T7 only accounts of the team have the flag: they can look at `70 / 30`, and its approval waits
+   as it does without a cost. Accepts S-07, S-11.
 6. **T6, History** (ST-15). Accepts S-09.
-7. **T7, `70 / 30`** (ST-02, ST-03, ST-09), after #618. Accepts S-08, S-12 and the `70 / 30` cases of S-05.
+7. **T7, `70 / 30`** (ST-02, ST-03, ST-09), after #618, with the signed policy transaction in the review.
+   Accepts S-08, S-12 and the `70 / 30` cases of S-05.
 
 ## Owner decisions still open
 
