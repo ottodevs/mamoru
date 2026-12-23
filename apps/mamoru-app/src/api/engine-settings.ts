@@ -188,8 +188,8 @@ type StrategyRow = { id: number; account_key: string; env: 'prod' | 'beta'; stra
 
 /**
  * otto/mamoru#617 (spec 019 ST-04, ST-05): the newest choice of every account, for the environment the account is in: one
- * made in beta never reaches a prod account. A row for an account the D1 does not know is served as it is. It stands for
- * one Safe: the owner's other accounts, sleeves included, are not in it.
+ * made in beta never reaches a prod account. An account that is not beta is prod, the D1 knowing it or not, as the
+ * operator reads `betaAccounts`. A row stands for one Safe: the owner's other accounts, sleeves included, are not in it.
  *
  * Unlike the maps above it does not read a missing table as an empty one, and it leaves no row out: an account whose
  * choice went missing here would go back into the pools its owner left.
@@ -199,7 +199,7 @@ export async function accountStrategies(db: Db): Promise<Record<string, AccountS
     .prepare(
       `SELECT s.id, s.account_key, s.env, s.strategy, s.policy_id, s.approved_at FROM account_strategies s
        LEFT JOIN accounts a ON lower(a.account_key) = s.account_key
-       WHERE s.id IN (SELECT max(id) FROM account_strategies GROUP BY account_key, env) AND (a.env IS NULL OR a.env = s.env)
+       WHERE s.id IN (SELECT max(id) FROM account_strategies GROUP BY account_key, env) AND s.env = CASE WHEN a.env = 'beta' THEN 'beta' ELSE 'prod' END
        ORDER BY s.id`,
     )
     .all<StrategyRow>()
