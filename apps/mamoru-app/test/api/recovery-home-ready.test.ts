@@ -6,7 +6,7 @@ import { settleOwnerSet } from '../../src/api/accounts/owner-set.ts'
 import { keptForRemoval } from '../../src/api/accounts/session-owners.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { LINK_MAX_ATTEMPTS } from '../../src/api/auth/rate-limit.ts'
-import type { Db } from '../../src/api/env.ts'
+import type { Db, DbStatement } from '../../src/api/env.ts'
 import { RECOVERED_OWNER_CHECK_MS, recoveredSeen } from '../../src/api/recovery/binding.ts'
 import { homeReady } from '../../src/api/recovery/state.ts'
 import { approval, K1, K2, K3, SHARED, world, type Key } from './second-passkey-world.ts'
@@ -204,6 +204,56 @@ describe('home ready, told by the operator', () => {
     w.pass(RECOVERED_OWNER_CHECK_MS + 1)
     expect((await w.signIn(K3)).status).toBe(200)
     expect(kept()).toEqual({ bound_at: at, checked_at: w.now().toISOString() })
+  })
+
+  /** `then` runs once, right after the first statement that contains `text` was answered. */
+  const afterStatement = (w: World, text: string, then: () => Promise<unknown>) => {
+    const db = w.h.env.DB as Db
+    const seen = { ran: 0 }
+    const watch = (s: DbStatement): DbStatement => {
+      const answered = async <T>(p: Promise<T>): Promise<T> => {
+        const out = await p
+        if (!seen.ran++) await then()
+        return out
+      }
+      return { bind: (...v) => watch(s.bind(...v)), first: () => answered(s.first()), all: () => answered(s.all()), run: () => answered(s.run()) } as DbStatement
+    }
+    w.h.env.DB = { prepare: (q) => (q.includes(text) ? watch(db.prepare(q)) : db.prepare(q)), batch: (s) => db.batch(s) }
+    return seen
+  }
+
+  test('with second passkeys off, a home ready that lands once the first passkey was found to count ends the session it opens', async () => {
+    // A support link is spent in between, and a home ready closes the ones still open: only one that is spent goes on.
+    for (const [door, decided] of [['sign-in', 'AS replaced'], ['support link', 'RETURNING token_hash']] as const) {
+      const { w, after } = await recovered()
+      w.flag('second_passkey_live', false)
+      after()
+      const seen = afterStatement(w, decided, async () => expect((await w.told(K3)).status).toBe(200))
+      const { cookie } = door === 'sign-in' ? await w.signIn(K1) : await w.support(K1)
+      expect([door, seen.ran > 0, w.epoch()]).toEqual([door, true, 1])
+      expect([door, (await w.session(cookie!)).status]).toEqual([door, 401])
+      // The one it was told for is not held back by it.
+      expect((await w.session((await w.signIn(K3)).cookie!)).status).toBe(200)
+    }
+  })
+
+  test('with second passkeys off, a session opened once the epoch had gone up before is good, through either door', async () => {
+    const { w, raw } = await recovered()
+    w.flag('second_passkey_live', false)
+    raw.query('UPDATE accounts SET session_epoch = 3').run()
+    for (const { cookie } of [await w.signIn(K1), await w.support(K1)]) expect((await w.session(cookie!)).status).toBe(200)
+  })
+
+  test('with second passkeys off, a recovered passkey that the next recovery replaces while it signs in gets no session that lasts', async () => {
+    const { w, after } = await recovered()
+    w.flag('second_passkey_live', false)
+    after()
+    await w.told(K3)
+    w.pass(8 * 86_400_000)
+    w.recovery(K2)
+    const seen = afterStatement(w, 'ORDER BY bound_at DESC LIMIT 1', async () => expect((await w.told(K2)).status).toBe(200))
+    const { cookie } = await w.signIn(K3)
+    expect([seen.ran > 0, w.epoch(), (await w.session(cookie!)).status]).toEqual([true, 2, 401])
   })
 
   test('all of it or nothing: a statement that fails leaves the account as it was, and the next word applies it', async () => {

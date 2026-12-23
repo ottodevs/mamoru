@@ -132,7 +132,8 @@ supportSignIn.post('/signin', async (c) => {
   const read = ownersDecide ? await signerOf(c, a.credentialId) : null
   const signer = read?.signer && linked?.account_key === read.signer.row.account_key ? read.signer : null
   // otto/mamoru#497: the same eligibility as sign-in: a passkey a recovery replaced, or an id a recovery also names, never
-  // signs in. One statement whatever the outcome.
+  // signs in. One statement whatever the outcome, after the epoch its session gets: a home ready that lands in between ends it.
+  const epochBefore = ownersDecide ? 0 : await sessionEpochOf(db, linked?.user_id ?? '')
   const state = ownersDecide ? null : await ownCredentialState(db, linked?.account_key ?? '', a.credentialId)
   const row = state ? (linked && !state.replaced && !state.ambiguous ? linked : null) : (signer?.row ?? null)
   const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row, signer ? signingKey(db, signer, !read?.unread) : undefined)
@@ -154,7 +155,7 @@ supportSignIn.post('/signin', async (c) => {
   }
 
   // After the link is spent: a signer found gone here ends every other open link, not the one that just signed in.
-  const epoch = signer ? await epochFor(db, signer) : await sessionEpochOf(db, account.user_id)
+  const epoch = signer ? await epochFor(db, signer) : epochBefore
   if (epoch === null) {
     // No session was opened, so the link is not spent; unless the user's sessions ended meanwhile, and the links with them.
     // The epoch a sign-in reads is the user's highest, over all their accounts (signer.ts), so that is what it is held to.

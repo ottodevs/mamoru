@@ -78,7 +78,7 @@ Balances are test USDC.
 | RCS-59 | a Worker that names another owner while Ethereum is recovered alone | the browser is asked to sign | refused | RC-37 |
 | RCS-56 | the owners after the wait are not the ones asked for, and none is a signer of the account | the tick runs | shown as held by others; an alert goes out | RC-38 |
 | RCS-44 | a reorg drops the home's finalize | the tick runs | neither home ready nor bound until a finalized block shows K3; K1 still signs in | RC-31, RC-33 |
-| RCS-45 | home ready, K3 has not signed in yet; K1 has an open session, a support link and an armed approval | K1 uses each | the session is refused, the link is spent, the approval is gone | RC-33 |
+| RCS-45 | home ready, K3 has not signed in yet; K1 has an open session, a support link and an armed approval; or K1 is signing in as it lands | K1 uses each | the session is refused, also the one just opened, the link is spent, the approval is gone | RC-33 |
 | RCS-46 | home ready, the engine was running | K3 opens Home | the permission and its limits show; Stop by K3 works | RC-34, RC-06 |
 | RCS-47 | bound | the Security panel | F is guardian on every Safe; a second signing method is asked for | RC-36 |
 | RCS-48 | bound, no Safe on Ethereum, first set-up without F | the person looks for a deposit address there | none is offered, with the reason | RC-40, RC-41 |

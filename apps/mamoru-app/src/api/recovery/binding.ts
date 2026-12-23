@@ -8,6 +8,7 @@ import { missingSchema } from '../ops-flags.ts'
 import type { AccountRow } from '../accounts/store.ts'
 import { fundingRpcUrls, rpc } from '../accounts/chain-funding.ts'
 import { readSafeOwners } from '../accounts/owner-set.ts'
+import { sessionEpochOf } from '../accounts/session-owners.ts'
 import type { AssertionBody, SigningKey } from '../auth/owner-assertion.ts'
 import { checkClaims, decodeB64url, verifyP256, type Expected } from '../auth/webauthn.ts'
 
@@ -20,8 +21,11 @@ import { checkClaims, decodeB64url, verifyP256, type Expected } from '../auth/we
 
 type RecoveryRow = { nonce: string; account_key: string; new_owner: string; credential_id: string; passkey_x: string; passkey_y: string; bound_at: string | null; checked_at: string | null; sign_count: number | null }
 
-/** The account a recovered credential signs in to, as stored (its passkey fields derive its address), and the key that signs for it now. */
-export type Recovered = { account: AccountRow; key: SigningKey }
+/**
+ * The account a recovered credential signs in to, as stored (its passkey fields derive its address), the key that signs for it
+ * now, and the epoch of its session, read before the recovery was found to be the latest one.
+ */
+export type Recovered = { account: AccountRow; key: SigningKey; epoch: number }
 
 /** How long a bound recovered passkey signs in on its last owners read before the chain is read again. */
 export const RECOVERED_OWNER_CHECK_MS = 10 * 60_000
@@ -53,6 +57,7 @@ export async function recoveredAccount(c: Context<AppEnv>, chainId: number, cred
     console.log(`signin: the recovery of ${r.account_key} is not home ready yet; its passkey does not sign in`)
     return null
   }
+  const epoch = await sessionEpochOf(db, row.user_id)
   const latest = await db.prepare('SELECT nonce FROM guardian_recovery_challenges WHERE account_key = ? AND bound_at IS NOT NULL ORDER BY bound_at DESC LIMIT 1').bind(r.account_key).first<{ nonce: string }>()
   if (latest?.nonce !== r.nonce) return null
   if (!r.checked_at || now.getTime() - Date.parse(r.checked_at) > RECOVERED_OWNER_CHECK_MS) {
@@ -60,7 +65,7 @@ export async function recoveredAccount(c: Context<AppEnv>, chainId: number, cred
     if (!owners || !owners.some((o) => isAddressEqual(o, proxy))) return null
     await recoveredSeen(db, r.nonce, now.toISOString())
   }
-  return { account: row, key: { x: r.passkey_x, y: r.passkey_y, count: r.sign_count ?? 0, advance: (n) => advanceRecoveredSignCount(db, r.nonce, n) } }
+  return { account: row, epoch, key: { x: r.passkey_x, y: r.passkey_y, count: r.sign_count ?? 0, advance: (n) => advanceRecoveredSignCount(db, r.nonce, n) } }
 }
 
 /** Keeps when the home's owners last showed the passkey of a bound recovery. */

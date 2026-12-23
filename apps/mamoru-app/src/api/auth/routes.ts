@@ -75,6 +75,9 @@ signIn.post('/signin', async (c) => {
   // otto/mamoru#497: a passkey a recovery made the owner signs in to that account (the chain shows the recovery done); the
   // passkey the account was created with no longer does once that happened.
   const own = await accountByCredential(db, c.var.settings.chainId, credentialId)
+  // The epoch this session gets, read before the passkey is found to count and whoever it is of: a home ready that lands
+  // after that ends this session too (otto/mamoru#613, spec 018 RC-33).
+  const epoch = await sessionEpochOf(db, own?.user_id ?? '')
   // An id that is both an account's and a recovery's new passkey is ambiguous: it signs in to neither. One statement here,
   // as the unknown-credential path makes one (recoveredAccount's lookup), so both cost the same.
   const { replaced, ambiguous } = own ? await ownCredentialState(db, own.account_key, credentialId) : { replaced: false, ambiguous: false }
@@ -90,7 +93,7 @@ signIn.post('/signin', async (c) => {
   // otto/mamoru#489: BE and BS come with every assertion; accounts that predate the columns fill in here.
   const flags = backupFlagsOf(authenticatorData)
   await recordPasskeyFlags(db, credentialId, flags)
-  const session = await c.var.auth.bind(c, account.user_id, await sessionEpochOf(db, account.user_id))
+  const session = await c.var.auth.bind(c, account.user_id, recovered?.epoch ?? epoch)
   c.set('accountKey', account.account_key)
   const passkey = passkeyFlagsView(seenWith(account, !recovered, flags))
   const view: SessionView = { ...session, accountKey: account.account_key, address: account.address as Hex0x, ...(passkey ? { passkey } : {}) }
