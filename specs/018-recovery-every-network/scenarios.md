@@ -57,7 +57,7 @@ Balances are test USDC.
 | RCS-36 | an address with no file, one with, and one that does not exist | the public routes are called with no proof, and with a valid proof by a random key | the same answer in the six cases | RC-25 |
 | RCS-37 | a third party deploys a Safe at the account's address on Ethereum, before the start and during the wait | the recovery runs | it starts, finishes and binds; that Safe is reported | RC-10, RC-22, RC-31 |
 | RCS-38 | a Worker that leaves the Monad Safe out of the text, or names it as left out while it holds F, and never calls the Monad operator | submit | the Base operator refuses and nothing is sent | RC-22 |
-| RCS-39 | the Monad operator cannot store its request | submit | nothing is sent. The same when the message to drop is lost: the stored request expires | RC-23 |
+| RCS-39 | the Monad operator cannot store its request | submit | nothing is sent, also when the message to drop is lost. When the message to send is lost, or the Monad operator is down for an hour, the home waits and both go out when it answers | RC-23 |
 
 ## Cancel and finish
 
@@ -65,14 +65,14 @@ Balances are test USDC.
 |---|---|---|---|---|
 | RCS-40 | three requests wait | the owner cancels on the home and stops there | nothing is finalized by Mamoru; two cancels are offered | RC-26, RC-27 |
 | RCS-41 | the same | someone finalizes the sibling themselves | the state says so; an alert goes out; the account is not "recovered" | RC-27, RC-31 |
-| RCS-42 | a request started straight on chain on Monad only; K1 is lost, K2 is an owner | the watch runs | the banner shows it and K2 cancels it, with every flag off | RC-26 |
+| RCS-42 | a request started straight on chain on Monad only; K1 is lost, K2 is an owner | the watch runs | the banner shows it and K2 signs in and cancels it, with `approve_any_passkey` and `guardian_recovery` off | RC-26, RC-50 |
 | RCS-43 | the home finalized, Ethereum fails to send | passes of the tick | it is retried; meanwhile K3 withdraws and stops on the home and owner changes stay locked | RC-30, RC-32, RC-34 |
 | RCS-52 | a cancel lands on Monad and its message to Base is lost | the wait ends | the home is not finalized: the read of Monad shows it | RC-27, RC-30 |
 | RCS-53 | the home finalized; K2 cancels on Ethereum | passes of the tick | Monad still finalizes; the account is split and the lock released; Ethereum is recovered alone to the home's owners, two of them if K2 was added since | RC-27, RC-31, RC-32, RC-37 |
 | RCS-54 | the Monad request never landed; the owner cancels on Base | the owner closes it | one transaction moves the nonce on Monad; the kept request is deleted; the lock is free | RC-28 |
 | RCS-55 | the owner cancels and adds a signer within one pass of the tick | the tick runs | cancelled, not `taken`; the lock is free | RC-38 |
 | RCS-57 | the Monad request never landed and F is removed there | the tick runs, then a new file is set up | the kept request is deleted, the lock is free, the new file goes in and the old one is refused | RC-14, RC-28 |
-| RCS-58 | the Monad request can never be sent, before the home finalizes | passes of the tick | the attempt ends, the cancels are offered, no Safe stays locked | RC-27 |
+| RCS-58 | F is removed on Monad before its request is sent; the home's waits | passes of the tick, then the person opens F again and goes on without Monad | the attempt ends, the home's cancel is offered and only the home stays locked; then the home finalizes and Monad is left behind | RC-27, RC-37 |
 | RCS-59 | a Worker that names another owner while Ethereum is recovered alone | the browser is asked to sign | refused | RC-37 |
 | RCS-56 | the owners after the wait are not the ones asked for, and none is a signer of the account | the tick runs | shown as held by others; an alert goes out | RC-38 |
 | RCS-44 | a reorg drops the home's finalize | the tick runs | neither home ready nor bound until a finalized block shows K3; K1 still signs in | RC-31, RC-33 |
@@ -86,6 +86,6 @@ Balances are test USDC.
 
 ## People
 
-- **RCS-60** iPhone Safari, Android Chrome and a desktop browser: file, password, new passkey and waiting screen, on a
+- **RCS-60** iPhone Safari, Android Chrome and a desktop browser: file, new passkey, password and waiting screen, on a
   clean browser. Recorded in `results/`.
 - **RCS-61** A real account of the team on beta, with money on two networks: the whole path, 7 days included.

@@ -44,6 +44,8 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
   the home's owners whatever was found (a fixed address when nothing was), then `verifyOwner`. The answer is decided at
   the end. The 10-minute cache of the owner check is removed. Two providers; when neither answers, one retry answer for
   every credential.
+- Second-passkey sign-in, the owner check and the cancel by any signer are behind `second_passkey_live` until the first
+  gate, in the Worker and in the operators.
 - A credential named twice in any of the three tables is refused; `credentialFree` and `ownCredentialState` look at
   `second_passkeys` too. Each credential has its own sign counter, verified mark and backup flags.
 - `accounts` gains `session_epoch`, a number the cookie carries. A cookie with a lower one is refused before it is
@@ -70,7 +72,7 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
   read the chain (`homeOwnersOnChain`); the phase lists every use of `ctx.owners` and `ctx.passkey` and marks each one
   as derivation or as current owner. Two that matter: `boundOwners` for V4 and the owner-move target.
 - Owner-move for V4 starts from the same signal as an added signer: the home's owners differ from the bound ones. It
-  runs under the recovery's lock, and `bound` does not wait for it.
+  has its own lock, which can be taken while the recovery's is held, and `bound` does not wait for it.
 - Dropped at home ready: `armed`, prepared transactions, the kept nonce-0 signature of a V4 remote (its money is moved
   first when the remote is not deployed). `session_epoch` goes up, open support links are spent, `second_passkeys` and
   `account_owner_sets` are rewritten from the chain's set.
@@ -103,14 +105,16 @@ written, so an older version keeps the lock after a rollback.
    out.
 3. **Targets.** Each operator lists its Safes from its own state: home, Ethereum sibling, design-C Safe. The home's
    operator asks the others through `RemotePeer` and joins them, at prepare and again at submit. It compares the signed
-   text with that list (RC-22); each operator does the same with its own part.
-4. **Sign.** `recoveryRequestMessage` has one line per target. The browser builds it and the EIP-712 data of each
-   request from the owner it derived itself, and signs with `signTypedData`. A file held in a wallet asks once per
-   signature.
+   text with that list (RC-22); each operator does the same with its own part. The answers carry the guardian each Safe
+   shows on chain, so a Safe that holds the file cannot pass as left out.
+4. **Sign.** `recoveryRequestMessage` has one line per target and one per Safe left out. The browser builds it and the
+   EIP-712 data of each request from the owner it derived itself, and signs with `signTypedData`. A file held in a
+   wallet asks once per signature.
 5. **Preflight, stage, send.** Every target runs `checked` and an `eth_call`. Then every operator stores its signed
-   requests as `staged`, with its lock. The home's operator moves them to `sending` with one message each; a `staged`
-   record is never retried and is dropped, with its lock, when no message came in 10 minutes. If one operator cannot
-   store, no message goes out. Each send runs after its own check.
+   requests as `staged`, with its lock. The home's operator writes its decision to its own state (send when all are
+   stored, drop otherwise) and then tells the others, again until each confirms. It sends its own request after the
+   last confirmation. A `staged` record is never retried; with no message for a minute it asks the home's operator,
+   drops on "drop" or on "no such attempt", and stays staged while nobody answers. Each send runs after its own check.
 6. **Retry.** A record in `sending` whose transaction is pending nowhere is checked, simulated and sent again, with
    growing pauses. A refusal that cannot change (another guardian, nonce spent) stops it: RC-27.
 7. **Cancel.** `prepareCancelRecovery` takes a target. The banner lists the Safes with a request waiting
@@ -118,16 +122,18 @@ written, so an older version keeps the lock after a rollback.
    landed, Multicall3 sends the kept request and the owner's `cancelRecovery` together (RC-28).
 8. **Finalize.** Before each one, the reads of RC-30, made by the operator that finalizes: a message from another
    operator makes it faster, never decides. Home, then the rest; the rest only after the home shows the new proxy.
-9. **One Safe alone.** Steps 2 to 8 with one target. Step 1 is skipped: the new owners are the home's, read by the
-   browser from a public RPC and by the operator at a finalized block (RC-37). There is no home attempt to wait for.
+9. **One Safe alone.** Steps 2 to 8 with one target. Step 1 is skipped, and the check of RC-37 takes the place of the
+   list in step 3: the new owners are the home's, read by the browser from a public RPC and by the operator at a
+   finalized block (RC-37). There is no home attempt to wait for.
 
 With the flag off, steps 1 to 6 and 8 refuse; the tick, the cancels and the deletion of kept requests go on. During the
 deploy window the Base operator accepts the old text for one target.
 
 ## F. Screens and the static page
 
-- Entry on the sign-in card, account, file, new passkey, waiting screen (the flow proposed in #497). The new passkey is
-  made from a direct tap; everything it needs is fetched before (Safari's user-gesture rule).
+- Entry on the sign-in card, account, choice of the file, new passkey, password, waiting screen (the flow proposed in
+  #497 with the passkey before the password). The new passkey is made from a direct tap; everything it needs is fetched
+  before (Safari's user-gesture rule).
 - The progress of one attempt is one screen: the date, then one line per network.
 - `scripts/walkaway/recover.html`: static, no Mamoru endpoint. It reads the Safes over a public RPC, opens the file in
   the page, signs, sends from the person's wallet and finalizes later. It shares its code with

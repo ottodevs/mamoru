@@ -4,7 +4,7 @@ Ticket: otto/mamoru#613 (milestone "Account recovery · two methods per account"
 with the recovery file), #512 (recovery file as a guardian with a 7-day delay), #496 (second passkey), #494 and #508
 (owner set on every chain, owner-move of V4 remotes), #498 (audit gate), #592 (open findings of the Security panel),
 spec 017 (one approval per owner operation; this is its finding 2).
-Status: draft r3, 23 Dec 2026 (r1 and r2 reviewed by two models of different families, both asked for changes).
+Status: draft r4, 23 Dec 2026 (r1 to r3 reviewed by two models of different families, both asked for changes each time).
 
 Files: this spec, [`plan.md`](plan.md), [`threats.md`](threats.md), [`scenarios.md`](scenarios.md),
 [`tasks.md`](tasks.md).
@@ -73,8 +73,8 @@ which can then do everything the first passkey did.
   refused before the operator is called. Whether that key can approve on a given Safe is RC-03, per Safe.
 - **RC-03** The operator derives the owner address from the key itself and reads the Safe's owners from the chain. For
   the creation passkey it is the shared signer when the Safe has it as owner, otherwise its proxy (it can be added
-  again after a recovery); for any other key, the proxy. It refuses a key whose owner is not in the set. It never takes
-  the owner address or its kind from the Worker.
+  again after a recovery); for any other key, the proxy. It refuses a key whose owner is not in the set. It knows the
+  creation key from its own record of the account, and never takes the owner address or its kind from the Worker.
 - **RC-04** Before the relayer spends gas, the signature is checked off chain against that key and that hash, and the
   whole call is simulated.
 - **RC-05** On a chain where the proxy has no code, the relayer creates it before or with the approval. Where the
@@ -89,7 +89,7 @@ which can then do everything the first passkey did.
 - **RC-09** Sign-in reads the home's owners for every credential, the creation passkey too. Removing a signer ends its
   sessions and the open support links. An unknown credential, a removed one and a wrong assertion get the same answer
   after the same work, and a credential named by two accounts signs in to neither. The read uses two providers; when
-  neither answers, everyone gets the same "try again". A home not deployed yet has its creation owners.
+  they do not answer, or differ, everyone gets the same "try again". A home not deployed yet has its creation owners.
 
 ### The file on every Safe
 
@@ -104,7 +104,8 @@ which can then do everything the first passkey did.
   This is the V4 remote rule of #508, extended to siblings. Today's refusals go away only when the recovery on every
   Safe ships too: an account that can recover today never loses it by adding a network.
 - **RC-14** Removing the file runs on every Safe and is reported as removed only when none holds it. A file that signed
-  a request still unspent (RC-28) is never set up again on that Safe: a replacement has a new key.
+  a request still unspent (RC-28) is never set up again on that Safe: a replacement has a new key and goes on every
+  Safe.
 - **RC-15** The set-up says which networks the file does not cover: those where the account has no Safe yet and whose
   first set-up would not hold the guardian.
 
@@ -112,21 +113,23 @@ which can then do everything the first passkey did.
 
 - **RC-20** The file is opened once. In that opening it signs, first, a short proof of the account; then, once the list
   of Safes is back, the request text and one module request per Safe, all for the same new owner. The key leaves memory
-  after that. The new passkey is made before the file is opened.
+  after that. The new passkey is made before the password opens the file (none is made in RC-37).
 - **RC-21** The request text names every pair of network and Safe it covers. It also names each Safe left out. The
   browser builds the text and each request itself, from the passkey it just made, and never signs a hash it was given.
 - **RC-22** The targets are the Safes of RC-10 except V4 remotes (RC-35), fixed when the attempt starts. The operator
   of the home builds the list from its own records and those it asks the other operators for, never from the Worker,
   and starts nothing while one does not answer. It refuses a signed text that lacks a Safe of that list, unless the
   text names it as left out and the chain shows it does not hold the file. A Safe that holds money and not the file
-  stops the start until the person leaves it out by name. No Safe is added to the account while an attempt is open.
+  stops the start until the person leaves it out by name. No Safe is added to the account while an attempt is open. The
+  recovery of one Safe alone (RC-37) has its own check instead of this list.
 - **RC-23** Nothing is sent until every target passes its check (the file is its guardian, the module is on, no request
   waits, the nonce is the signed one, the factory has code, the call simulates) and every operator has stored its
-  signed requests. A stored request is sent only when the home's operator says so, and is dropped when it does not
-  within a set time. One failure sends nothing anywhere and names the network. Each check runs again right before its
-  own send. A request that did not reach its chain is sent again without the file, with the same checks and growing
-  pauses. The operators keep it until the module's nonce moves, then delete it. It is never logged and no route returns
-  it.
+  signed requests. The home's operator then records one decision, send or drop, that is never changed. The others
+  follow it, and ask for it when no message comes; the home's own request goes out only after every other operator
+  confirmed it has the decision. One failure sends nothing anywhere and names the network. Each check runs again right
+  before its own send. A request that did not reach its chain is sent again without the file, with the same checks and
+  growing pauses. The operators keep it until the module's nonce moves (or RC-28), then delete it. It is never logged
+  and no route returns it.
 - **RC-24** The person sees one date: the latest of all the waits. Each network shows its own state beside it.
 - **RC-25** "Proved the file" means signed by the key that is the home's guardian on chain now. Before that, every
   request to the public routes gets one answer, whether the address exists, has a file, has a recovery or has other
@@ -135,11 +138,14 @@ which can then do everything the first passkey did.
 ### Cancelling
 
 - **RC-26** The cancel covers every Safe with a request waiting, whoever started it. Any approving signer of the Safe
-  can make it, with every flag off, `approve_any_passkey` included.
-- **RC-27** Until the home finalizes, a cancel on any target, or a target whose request can no longer be sent, ends the
-  attempt: Mamoru sends and finalizes nothing more for it on any network, except to close a request (RC-28), and offers
-  the cancels that are left. A waiting request that is not cancelled can still be finalized by anyone, and the screen
-  says so. Once the home finalized, such a target is left behind (RC-37) and the others go on.
+  can make it. From the first audit on (RC-50) it depends on no flag.
+- **RC-27** Until the home finalizes, an owner's act on any target ends the attempt: a cancel, or a change of the file
+  that leaves its request impossible to send. Mamoru sends and finalizes nothing more for it on any network, except to
+  close a request (RC-28), and offers the cancels that are left. Each Safe with a request waiting on chain keeps its
+  lock until that request is cancelled or finalized; the others are free. A waiting request can still be finalized by
+  anyone, and the screen says so. While the home's still waits, the person can open the file again and go on without
+  the Safe that stopped: it is left behind (RC-37). Once the home finalized, such a target is left behind and the
+  others go on.
 - **RC-28** A signed request that never landed stays valid until its nonce moves, even if the file is removed and set
   up again. While one exists the attempt stays visible, the lock covers that Safe only, and the app offers to close it:
   the relayer sends the kept request and the owner's cancel in one transaction. If the file is no longer a guardian of
@@ -152,10 +158,10 @@ which can then do everything the first passkey did.
   finalize, the home's included, it reads the request and the nonce of every target not left behind, at a finalized
   block, with two providers that agree on Monad. A read that fails finalizes nothing in that pass; a cancel is RC-27. A
   failed send is retried without the person.
-- **RC-31** *Home ready*: a finalized block shows exactly one owner on the home, the new passkey's proxy, with a
-  threshold of 1. *Bound*: every target shows the same, and no Safe was left out. *Split*: nothing is pending, and some
-  Safe was left out or behind. Until one of the last two the state is "2 of 3 networks done"; only bound is
-  "recovered".
+- **RC-31** *Home ready*: a finalized block shows, whoever sent the finalize, exactly one owner on the home, the new
+  passkey's proxy, with a threshold of 1. *Bound*: every target shows the same, and no Safe was left out. *Split*: no
+  request waits for Mamoru to send or finalize it, and some Safe was left out or behind; it turns to bound when the
+  last of them is recovered. Until one of the last two the state is "2 of 3 networks done"; only bound is "recovered".
 - **RC-32** From home ready, the new passkey signs in and approves on every Safe that shows it; owner changes stay
   locked. At bound or split, every operator releases the lock, except on a Safe with a request that never landed
   (RC-28).
@@ -165,12 +171,15 @@ which can then do everything the first passkey did.
 - **RC-34** The engine's permission is not tied to the owners and stays. The new owner sees it with its limits. Stop
   works from home ready on the home, and on each other Safe once it shows the new passkey.
 - **RC-35** A V4 remote is not a target. Once the home changed, owner-move brings its money home with no approval,
-  under the recovery's own lock. The file on it is the way out when Mamoru is down.
+  under its own lock, which can be taken while the recovery's is held. Bound does not wait for it. The file on it is
+  the way out when Mamoru is down.
 - **RC-36** The file stays as guardian. The app reads it back on every Safe and asks for a second signing method.
-- **RC-37** A Safe left behind (cancelled, never landed, left out, or set up later with the old owners) is shown as
-  such and can be recovered alone, with the file and its own 7 days. No passkey is made: the new owners and threshold
-  are those the home shows at a finalized block. The browser reads them from the chain itself, not from the Worker, and
-  shows them; the operator refuses any others. It is done when that Safe shows the home's set.
+- **RC-37** A Safe left behind (cancelled, never landed, or set up later with the old owners) is shown as such and can
+  be recovered alone, with the file and its own 7 days; one that does not hold the file can only be changed by its
+  owners. No passkey is made: the new owners and threshold are those the home shows at a finalized block. The browser
+  reads them from the chain itself, not from the Worker, and shows them. The operator accepts only that one Safe of the
+  account, only if it does not show the home's set yet, and only for the home's set. It is done when that Safe shows
+  it.
 - **RC-38** Owners that are not the ones asked for (`taken`): the nonce is read before the owners, so a cancel followed
   by an owner change is not mistaken for it. If an approving signer of the account is among them the lock is released;
   otherwise the account shows as held by others and an alert goes out.
@@ -184,10 +193,12 @@ which can then do everything the first passkey did.
 
 ### Switching on
 
-- **RC-50** The recovery runs behind `guardian_recovery` and the approving signer behind `approve_any_passkey`, both
-  off in production. Each is turned on by the owner of the product after its own audit under #498, and the sign-in
-  check of RC-09 goes live with the first of the two; `guardian_recovery` is refused while the other is off. Off means
-  no new request and no new finalize: the chain is still read, cancels work and spread, and kept requests are still
+- **RC-50** Two gates, each an audit under #498 and the word of the owner of the product. *First gate*, for T1 and T2:
+  before it, nothing of them reaches an account (`second_passkey_live`, off in the Worker and in the operators). After
+  it that switch stays on: second passkeys sign in, sign-in follows RC-09 and any approving signer cancels. The other
+  approvals by a passkey that is not the creation one have their own flag, `approve_any_passkey`. *Second gate*, for T3
+  to T7: `guardian_recovery`, refused while `approve_any_passkey` is off. A flag that is off means no new request,
+  approval or finalize of its kind: the chain is still read, cancels work and spread, and kept requests are still
   deleted.
 - **RC-51** With Mamoru down, a person with the file can start and finish the recovery on every network with a static
   page and any funded wallet. Afterwards the new passkey is linked back: it signs a challenge and the home shows it as
