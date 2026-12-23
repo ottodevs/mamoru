@@ -238,6 +238,13 @@ export type PolicyVersion = {
    */
   volatileExposureBps?: number
   /**
+   * otto/mamoru#617 (spec 019 ST-01): the owner chose `100% vault`. Every bucket but Stable is at 0, the ones on other
+   * chains included, and Stable takes their weight (`weightTargets`), whatever `volatileExposureBps` says: no setting puts
+   * the account back in a pool. Absent: the policy as signed. Never part of a grant: like `volatileExposureBps` it only
+   * asks for less of what the signed policy allows, and it rides on the policy the engine decides with.
+   */
+  strategy?: 'vault'
+  /**
    * Lab only (#101, range geometry): where a new range sits around the price and how wide it is. Absent: the
    * centred range of `range.widthTicks` / `widthTicksByPool`, byte for byte. A pool with a `widthTicksByPool` entry
    * (the stables pool) keeps that width and is never skewed.
