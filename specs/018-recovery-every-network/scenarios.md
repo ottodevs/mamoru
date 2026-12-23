@@ -24,7 +24,7 @@ Balances are test USDC.
 | RCS-09 | an activation armed with K2's approval | the operator restarts, then funds arrive | the stored approval is checked against K2 and used | RC-04, RC-06 |
 | RCS-10 | K2 is an owner on Base and not yet on Ethereum | sign-in and the Security panel | K2 signs in; it does not count as a method | RC-07, RC-08 |
 | RCS-11 | a Safe whose one owner is K3's proxy | the account's context is rebuilt | the address is still the one K1 derives; K3 approves, K1 does not | RC-01, RC-03 |
-| RCS-12 | K1 was removed on chain by K2; K1 has an open session | K1 uses the session, then signs in | both refused, with the answer and the work of an unknown credential | RC-09 |
+| RCS-12 | K2 removed K1 through Mamoru, and Mamoru saw it land; K1 has an open session | K1 uses the session, then signs in | both refused, with the answer and the work of an unknown credential | RC-09 |
 | RCS-13 | one credential is a second passkey of an account and named by another | it signs in | refused for both | RC-09 |
 | RCS-15 | no provider answers | K1, a removed K1 and an unknown credential sign in | the same "try again" for the three | RC-09 |
 | RCS-62 | the providers differ about a home and no two agree | its owner signs in; so does a removed K1 that none of them lists; someone sends the owner's credential id with a wrong assertion; an unknown one signs in | "try again" for the owner; the same refusal for the other three | RC-09 |

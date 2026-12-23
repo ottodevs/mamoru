@@ -4,7 +4,7 @@ Ticket: otto/mamoru#613 (milestone "Account recovery · two methods per account"
 with the recovery file), #512 (recovery file as a guardian with a 7-day delay), #496 (second passkey), #494 and #508
 (owner set on every chain, owner-move of V4 remotes), #498 (audit gate), #592 (open findings of the Security panel),
 spec 017 (one approval per owner operation; this is its finding 2).
-Status: draft r7, 23 Dec 2026 (r1 to r4 reviewed by two models of different families, both asked for changes each time).
+Status: draft r8, 23 Dec 2026 (r1 to r4 reviewed by two models of different families, both asked for changes each time).
 
 Files: this spec, [`plan.md`](plan.md), [`threats.md`](threats.md), [`scenarios.md`](scenarios.md),
 [`tasks.md`](tasks.md).
@@ -87,13 +87,16 @@ which can then do everything the first passkey did.
 - **RC-08** A passkey signs in when it is an owner of the home. It counts as a signing method once RC-02 to RC-06 hold
   on every Safe of the account, and not before.
 - **RC-09** Sign-in reads the home's owners for every credential, the creation passkey too. An unknown credential, a
-  removed one and a wrong assertion get the same answer after the same work, and a credential named by two accounts
-  signs in to neither. Two providers must give the same owners. When fewer than two answer, everyone gets the same "try
-  again". When no two agree, that is about one home, which an unknown credential does not have: "try again" goes only to
-  whoever proved to hold a passkey that at least one of them lists as an owner, and anyone else gets the refusal of an
-  unknown credential. A home not deployed yet has its creation owners. A signer that is gone ends the account's sessions,
-  except on the device that approved it, and its open support links: at once when Mamoru made the removal, and otherwise
-  when the Worker next reads the owners (a sign-in, the Security panel, or the daily renewal of a session).
+  removed one and a wrong assertion get the same answer, after the same work while the first two providers agree, and a
+  credential named by two accounts signs in to neither. Two providers must give the same owners; a further one is asked
+  only when the first two do not. When fewer than two answer, everyone gets the same "try again". When no two agree,
+  that is about one home, which an unknown credential does not have: "try again" goes only to whoever proved to hold a
+  passkey that at least one of them lists as an owner, and anyone else gets the refusal of an unknown credential. A home
+  not deployed yet has its creation owners.
+  A signer that is gone ends the account's sessions and its open support links. When Mamoru made the removal and saw it
+  land, at once, except on the device that approved it. Otherwise when the Worker next reads the owners (a sign-in, the
+  Security panel, or the daily renewal of a session), on every device. A session whose owners cannot be read at its
+  renewal is not renewed: it goes on until its own end, 30 days after it was last issued.
 
 ### The file on every Safe
 
@@ -201,7 +204,8 @@ which can then do everything the first passkey did.
   before it, nothing of them reaches an account (`second_passkey_live`, off in the Worker and in the operators). After
   it that switch stays on (off again, a creation passkey that was removed would sign in, and the owner's other one would
   not): second passkeys sign in, sign-in follows RC-09 and any approving signer cancels. It goes on only with migration
-  0055 applied, two or more providers for every network, and no credential id named twice in D1. The other
+  0055 applied, two or more different providers for every network, and no credential id named twice in D1. From then on
+  the Worker is not rolled back to a version without T2, for the same reason. The other
   approvals by a passkey that is not the creation one have their own flag, `approve_any_passkey`. *Second gate*, for T3
   to T7: `guardian_recovery`, refused while `approve_any_passkey` is off. A flag that is off means no new request,
   approval or finalize of its kind: the chain is still read, cancels work and spread, and kept requests are still
