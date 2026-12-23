@@ -1,6 +1,6 @@
 // Lab (#101, experiment 6): bucket preferences after a volatility target or CPPI. Pure; read only by a policy with
 // `volTarget`, `cppi` or `stagedExit`. Live (otto/mamoru#552): the same scaling by the engine settings' exposure
-// (`volatileExposureBps`), the one of these a live policy can carry.
+// (`volatileExposureBps`) and by the owner's strategy (otto/mamoru#617), the ones of these a live policy can carry.
 import { preferenceTotal, type PolicyVersion } from '@mamoru/policy'
 import { bucketValues } from '../rerange/index.ts'
 import type { Observation } from '../types.ts'
@@ -37,9 +37,10 @@ export function levelOf(lo: number, hi: number, cur: number, step: number): numb
 /**
  * otto/mamoru#552: the share of the volatile weight in force, or null for none set. `withEngineSettings` only ever puts
  * a whole number from 0 to 9999 on the policy; anything else (a policy built some other way) is no setting at all, so a
- * value that makes no sense never sells.
+ * value that makes no sense never sells. Under the `vault` strategy (otto/mamoru#617) it is 0, whatever the settings say.
  */
-function exposureOf(policy: PolicyVersion): number | null {
+export function exposureOf(policy: PolicyVersion): number | null {
+  if (policy.strategy === 'vault') return 0
   const x = policy.volatileExposureBps
   return typeof x === 'number' && Number.isInteger(x) && x >= 0 && x < 10_000 ? x : null
 }
@@ -48,6 +49,8 @@ export function weightTargets(obs: Observation, policy: PolicyVersion): PolicyVe
   const exposure = exposureOf(policy)
   if (!policy.volTarget && !policy.cppi && !policy.stagedExit && exposure === null) return null
   if (!policy.buckets.some((b) => b.id === 'stables')) return null
+  // The owner's own choice: no rule below lowers it further. Every other bucket, with a pool or without one.
+  if (policy.strategy === 'vault') return policy.buckets.map((b) => ({ ...b, preference: b.id === 'stables' ? preferenceTotal(policy) : 0 }))
   let cppiScale = SCALE
   const values = bucketValues(obs, policy, new Set(policy.buckets.flatMap((b) => b.pools)))
   const prefTotal = preferenceTotal(policy)
@@ -93,4 +96,16 @@ export function weightTargets(obs: Observation, policy: PolicyVersion): PolicyVe
   })
   for (const b of out) if (b.id === 'stables') b.preference += freed
   return out
+}
+
+/**
+ * `policy` with the weights every step of the decision reads, or null when no rule changes them. Under the `vault`
+ * strategy the buckets on other chains are at 0 too (their weight is in Stable): nothing is bridged out, and what a
+ * sleeve still holds is over its target, so the return that exists (otto/mamoru#278) asks for it.
+ */
+export function weightedPolicy(obs: Observation, policy: PolicyVersion): PolicyVersion | null {
+  const buckets = weightTargets(obs, policy)
+  if (!buckets) return null
+  if (policy.strategy !== 'vault' || !policy.remoteBuckets) return { ...policy, buckets }
+  return { ...policy, buckets, remoteBuckets: policy.remoteBuckets.map((b) => ({ ...b, preference: 0 })) }
 }

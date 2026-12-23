@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test'
-import { conservadorLiveV5, conservadorLiveV7, conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, EXPOSURE_NOT_COVERED, exposureCovers, grantKey, riskyChanges, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
+import { type PolicyVersion, conservadorLiveV5, conservadorLiveV7, conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, EXPOSURE_NOT_COVERED, exposureCovers, grantKey, riskyChanges, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
 import { address, baseRegistry, entry, monadRegistry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
-import { decide, positionValue, weightTargets, type Observation, type PoolObs, type PositionObs, type VaultObs } from './index.ts'
+import { decide, positionValue, weightTargets, type Observation, type PoolObs, type PositionObs, type Proposal, type VaultObs } from './index.ts'
+import { amountsForLiquidity, inSavings } from './value.ts'
 
 // otto/mamoru#552: the engine settings' `exposure` scales the volatile buckets of a live policy. conservador-live-v8 as
 // the engine runs it (Stable 50 in vaults / WETH-USDC 25 / USDC-cbBTC 25), on a 1,000 USDC account.
@@ -275,5 +276,113 @@ describe('exposure (otto/mamoru#552)', () => {
       expect(grants.has((d.proposal as { grant: string }).grant)).toBe(true)
       expect(d.reason).not.toBe('DECIDE_WAIT_RENEWAL')
     }
+  })
+})
+
+// otto/mamoru#617 (spec 019 T2): the owner's `100% vault`, on the fixtures above.
+describe('strategy vault (otto/mamoru#617)', () => {
+  const V7 = v7EnginePolicy(conservadorLiveV7)
+  const vaulted = (p: PolicyVersion, bps?: number, over: object = {}) => withEngineSettings({ ...p, strategy: 'vault' }, { ...DEFAULT_ENGINE_SETTINGS, ...(bps === undefined ? {} : { exposure: { volatileBps: bps } }), ...over })
+  const sessionsOf = (p: PolicyVersion) => p.session.grants.map((g, i) => ({ grant: grantKey(g), permissionId: `0x${(i + 1).toString(16).padStart(2, '0').repeat(32)}` as const, validUntil: 10_000, active: true, ...(grantKey(g) === 'bridge-out' ? { bridgeLimit: { kind: 'v3' as const, perCall: 10n ** 12n, amountLeft: 10n ** 12n } } : {}) }))
+  const SLEEVE = { ready: true, inFlight: 0n }
+  const weights = (p: PolicyVersion) => Object.fromEntries(weightTargets(balanced(), p)!.map((b) => [b.id, b.preference]))
+
+  /** The account after `p` at the pool prices. Anything but a way out of the pools, or into the vault, fails the test. */
+  function after(o: Observation, p: Proposal): Observation {
+    const balances: Record<string, bigint> = { ...o.balances }
+    const add = (token: string, amount: bigint) => { balances[token] = (balances[token] ?? 0n) + amount }
+    const at = o.pools.find((x) => x.name === p.pool)!
+    if (p.kind === 'reduce') {
+      const held = o.positions.find((x) => x.tokenId === p.tokenId)!
+      const out = amountsForLiquidity(at.sqrtPriceX96, held.tickLower, held.tickUpper, p.liquidity)
+      add(at.token0, out.amount0)
+      add(at.token1, out.amount1)
+      return { ...o, balances, positions: o.positions.map((x) => (x === held ? { ...x, liquidity: x.liquidity - p.liquidity } : x)).filter((x) => x.liquidity > 0n) }
+    }
+    if (p.kind === 'enter_swap' && p.tokenOut === 'USDC') {
+      add(p.tokenIn, -p.amountIn)
+      add('USDC', inSavings(at, p.tokenIn, p.amountIn, 'USDC'))
+      return { ...o, balances }
+    }
+    if (p.kind === 'vault_deposit') {
+      add('USDC', -p.assets)
+      return { ...o, balances, vaults: o.vaults!.map((v) => (v.name === p.vault ? vault(v.name, v.assets + p.assets) : v)) }
+    }
+    throw new Error(`a vault account must not ${p.kind}`)
+  }
+  /** Review after review until the engine has nothing left to do. */
+  function settle(o: Observation, p: PolicyVersion): Observation {
+    for (let i = 0; i < 20; i++) {
+      const d = decide(o, p)
+      if (!d.proposal) return o
+      expect(p.session.grants.map(grantKey)).toContain((d.proposal as { grant: string }).grant)
+      o = after(o, d.proposal)
+    }
+    throw new Error('never settles')
+  }
+
+  test('every bucket but Stable is at 0 and Stable takes the whole weight, whatever the settings say', () => {
+    const all = { stables: 10_000, risk: 0, 'btc-usdc': 0, 'stables-lp': 0 }
+    for (const bps of [undefined, 10_000, 6000, 0]) expect(weights(vaulted(V8, bps))).toEqual(all)
+    expect(weights(vaulted(V7))).toEqual(all)
+    // Without the choice nothing changes.
+    expect(weightTargets(balanced(), at())).toBeNull()
+  })
+
+  test('a bucket with no pool is at 0 too', () => {
+    const p: PolicyVersion = { ...V8, strategy: 'vault', buckets: V8.buckets.map((b) => (b.id === 'btc-usdc' ? { ...b, pools: [] } : b)) }
+    expect(weights(p)).toEqual({ stables: 10_000, risk: 0, 'btc-usdc': 0, 'stables-lp': 0 })
+  })
+
+  test('v8 at 50/25/25 ends with no position, no token and all its USDC in the vault, by grants it already signed', () => {
+    const end = settle(balanced(), vaulted(V8))
+    expect(end.positions).toEqual([])
+    expect(end.balances).toMatchObject({ WETH: 0n, cbBTC: 0n, USDC: 0n })
+    expect(end.vaults![0]!.assets > 999n * USDC).toBe(true)
+    // It stays there: a deposit goes to the vault, and only there.
+    const more = settle({ ...end, balances: { ...end.balances, USDC: 400n * USDC } }, vaulted(V8))
+    expect(more.vaults![0]!.assets > 1_399n * USDC).toBe(true)
+  })
+
+  test('v7 with a remote 15 %: Base ends in the vault, nothing is bridged, and what the sleeve holds is due home', () => {
+    const base = obs({ sessions: sessionsOf(V7), positions: [position(WETH, 1n, 350n * USDC)], balances: { USDC: 150n * USDC, USDT: 0n, cbBTC: 0n, WETH: 0n }, vaults: vaults(500n), remote: { ...SLEEVE, value: 0n } })
+    // The fixture bridges without the choice, so the silence below is the strategy's.
+    expect(decide(obs({ ...base, positions: [position(WETH, 1n, 350n * USDC)] }), withEngineSettings(V7, DEFAULT_ENGINE_SETTINGS)).proposal).toMatchObject({ kind: 'bridge_out' })
+    for (const over of [{}, { entryPause: [{ chainId: 143, until: 9_000 }] }]) {
+      const end = settle(base, vaulted(V7, undefined, over))
+      expect(end.positions).toEqual([])
+      expect(end.vaults![0]!.assets > 999n * USDC).toBe(true)
+      const d = decide(end, vaulted(V7, undefined, over))
+      expect(d.returnDue).toBeUndefined()
+      expect(d.waiting ?? []).toEqual([])
+      const held = decide({ ...end, remote: { ...SLEEVE, value: 150n * USDC } }, vaulted(V7, undefined, over))
+      expect(held.proposal).toBeNull()
+      expect(held.returnDue).toMatchObject({ chainId: 143, amount: 150n * USDC })
+    }
+  })
+
+  test('v7: the USDC/cbBTC the signed policy already had at 0 is emptied under the 5-point band; USDC/USDT stays as it is', () => {
+    const stable = position(POOLS[0]!, 9n, 100n * USDC)
+    const o = obs({ sessions: sessionsOf(V7), positions: [position(BTC, 2n, 30n * USDC), stable], vaults: vaults(720n), remote: { ...SLEEVE, value: 150n * USDC } })
+    // At exposure 0 the band leaves its 3 % where it is.
+    expect(decide(o, withEngineSettings(V7, { ...DEFAULT_ENGINE_SETTINGS, exposure: { volatileBps: 0 } })).proposal).toBeNull()
+    const end = settle(o, vaulted(V7))
+    expect(end.positions).toEqual([stable])
+    expect(end.balances.cbBTC).toBe(0n)
+  })
+
+  test('a price move alone never makes it trade, and a position out of range is taken out, never re-ranged', () => {
+    const end = settle(balanced(), vaulted(V8))
+    for (const by of [-3_000, 3_000]) {
+      const moved = { ...end, pools: end.pools.map((p) => (p.name === POOLS[0]!.name ? p : { ...p, tick: p.tick + by, twapTick: p.tick + by, sqrtPriceX96: sqrtRatioAtTick(p.tick + by) })) }
+      expect(decide(moved, vaulted(V8)).proposal).toBeNull()
+    }
+    expect(decide(balanced({ positions: [position(WETH, 1n, 250n * USDC, 1_300)] }), vaulted(V8)).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n })
+  })
+
+  test('the choice is in the hash of the policy the decision names, and a policy with no Stable bucket is left as it is', () => {
+    expect(decide(balanced(), vaulted(V8)).policyRef.hash).not.toBe(decide(balanced(), at()).policyRef.hash)
+    const sleeve: PolicyVersion = { ...sleeveEnginePolicy(liveWmonUsdcMonadV6), strategy: 'vault' }
+    expect(weightTargets(balanced(), sleeve)).toBeNull()
   })
 })
