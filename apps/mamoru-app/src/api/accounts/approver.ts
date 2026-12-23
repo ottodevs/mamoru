@@ -34,18 +34,39 @@ export const PASSKEY_HINT_HEADER = 'x-mamoru-passkey'
 export type AccountPasskey = { kind: 'creation' | 'second' | 'recovery'; credentialId: string; x: Hex; y: Hex }
 export type ApproverKey = NonNullable<AccountContext['approver']>
 
+/** The triggers of migration 0056: one credential id, one account, refused by D1 itself. */
+const CREDENTIAL_GUARDS = [
+  'accounts_credential_once',
+  'accounts_credential_once_update',
+  'onboarding_pending_credential_once',
+  'onboarding_pending_credential_once_update',
+  'second_passkeys_credential_once',
+  'second_passkeys_credential_once_update',
+  'second_passkeys_verified_kept',
+  'guardian_recovery_credential_once',
+  'guardian_recovery_credential_once_update',
+]
+
 /**
  * The flags while second passkeys are live, else null. For gates that must not fail open: a flags table that is missing is
  * off; any other failure throws. Until migrations 0055 and 0056 are applied, all of them, the flag has nothing to work with:
- * off too, for sign-in, sessions, approvals and the count of signers alike. The way back of 0056 leaves its column and takes
- * the view its triggers read, so the view is asked for as well.
+ * off too, for sign-in, sessions, approvals and the count of signers alike. The way back of 0056 leaves its column, so the
+ * view and each trigger are asked for as well: without one of them D1 would take a credential id named twice, whether the
+ * way back stopped halfway or the trigger was dropped by hand. Asked of the schema, so an empty table answers the same.
  */
 async function liveState(db: Db): Promise<OpsFlagState | null> {
   const state = await readOpsFlagState(db)
   if (!state.flags.second_passkey_live) return null
   try {
-    await db.prepare('SELECT a.session_epoch, a.session_owners, a.session_owners_block, p.sign_count, p.verified_at, p.backup_eligible, p.backed_up, (SELECT credential_id FROM credential_names LIMIT 0) AS named FROM accounts a LEFT JOIN second_passkeys p ON 0 LIMIT 1').first()
-    return state
+    const there = await db
+      .prepare(`SELECT a.session_epoch, a.session_owners, a.session_owners_block, p.sign_count, p.verified_at, p.backup_eligible, p.backed_up, (SELECT credential_id FROM credential_names LIMIT 0) AS named,
+        (SELECT COUNT(*) FROM sqlite_schema WHERE type = 'trigger' AND name IN (${CREDENTIAL_GUARDS.map(() => '?').join(', ')})) AS guards
+        FROM (SELECT 1) LEFT JOIN accounts a ON 0 LEFT JOIN second_passkeys p ON 0`)
+      .bind(...CREDENTIAL_GUARDS)
+      .first<{ guards: number }>()
+    if (there?.guards === CREDENTIAL_GUARDS.length) return state
+    console.error('second_passkey_live is on without every trigger of migration 0056: read as off')
+    return null
   } catch (e) {
     if (!missingSchema(e)) throw e
     console.error('second_passkey_live is on without migrations 0055 and 0056: read as off')

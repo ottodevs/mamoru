@@ -256,9 +256,16 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
       h.db.raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, ?, ?, 'x')").run(accountKey, k.proxy.toLowerCase(), k.credentialId, k.x, k.y)
       if (accountKey === id.accountKey) h.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at, owners_json) VALUES (?, ?, 'passkey', 'x', 'x', ?)").run(accountKey, k.proxy, JSON.stringify(chain[8453]?.owners ?? [k.proxy, SHARED]))
     },
-    /** D1 as it was before migration 0056 refused a credential id named twice: for rows written then. */
-    unguarded() {
-      for (const { name } of h.db.raw.query("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND (name LIKE '%credential_once%' OR name = 'second_passkeys_verified_kept')").all() as { name: string }[]) h.db.raw.exec(`DROP TRIGGER ${name}`)
+    /**
+     * D1 as it was before migration 0056 refused a credential id named twice. With `write`: only while it runs, for rows
+     * written then; the triggers are back after it, or the flag would read as off.
+     */
+    unguarded(write?: () => void) {
+      const all = h.db.raw.query("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND (name LIKE '%credential_once%' OR name = 'second_passkeys_verified_kept')").all() as { name: string; sql: string }[]
+      for (const { name } of all) h.db.raw.exec(`DROP TRIGGER ${name}`)
+      if (!write) return
+      write()
+      for (const { sql } of all) h.db.raw.exec(sql)
     },
     /** A recovery that named `k` as the new passkey. */
     recovery(k: Key, accountKey = id.accountKey, bound = false) {

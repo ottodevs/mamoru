@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { zeroAddress } from 'viem'
 import type { Address } from '@mamoru/domain'
+import { secondPasskeyLive } from '../../src/api/accounts/approver.ts'
 import { recordRemoval, settleRemoval } from '../../src/api/accounts/owner-removal.ts'
 import { ownerRpcUrls } from '../../src/api/accounts/safe-owners.ts'
 import { heldOf, renewalEpoch, sessionsUnder } from '../../src/api/accounts/session-owners.ts'
@@ -74,11 +75,27 @@ describe('flag off: sign-in is what it was', () => {
   test('on without migrations 0055 and 0056, or with a part of them missing, is off: sign-in, sessions, approvals and the panel work as before', async () => {
     for (const [table, column] of [['accounts', 'session_epoch'], ['accounts', 'session_owners'], ['accounts', 'session_owners_block'], ['second_passkeys', 'sign_count'], ['second_passkeys', 'verified_at'], ['second_passkeys', 'backup_eligible'], ['second_passkeys', 'backed_up']]) {
       const w = await both({ any: true })
-      // The one trigger that reads a column of these; the view stays, so what is off is off for the column.
-      w.h.db.raw.exec('DROP TRIGGER second_passkeys_verified_kept')
-      w.h.db.raw.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`)
+      // One of the triggers reads a column of these, and D1 would keep the column for it. They and the view are there after,
+      // so what is off is off for the column.
+      w.unguarded(() => w.h.db.raw.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`))
       await isOff(w, column!)
     }
+  })
+
+  test('on without one of the triggers of 0056 is off too, whichever is missing, with accounts in D1 or none', async () => {
+    const triggers = m0056().flatMap((l) => /^CREATE TRIGGER IF NOT EXISTS (\w+)/.exec(l)?.[1] ?? [])
+    expect(triggers).toHaveLength(9)
+    expect((await (await both({ any: true })).signIn(K2)).status).toBe(200)
+    for (const name of triggers) {
+      const w = await both({ any: true })
+      w.h.db.raw.exec(`DROP TRIGGER ${name}`)
+      await isOff(w, name)
+    }
+    const none = world()
+    none.flag('second_passkey_live')
+    expect(await secondPasskeyLive(none.h.env.DB)).toBe(true)
+    none.h.db.raw.exec(`DROP TRIGGER ${triggers[0]}`)
+    expect(await secondPasskeyLive(none.h.env.DB)).toBe(false)
   })
 
   test('after the way back in the header of 0056, which leaves its column, it is off too; the file again without its ALTER, as the header says, brings it back', async () => {
@@ -91,11 +108,13 @@ describe('flag off: sign-in is what it was', () => {
     expect(ours()).toEqual([])
     expect(raw.query("SELECT name FROM pragma_table_info('accounts') WHERE name = 'session_owners_block'").all()).toHaveLength(1)
     await isOff(w, 'the way back')
-    // Whole, it fails on its last statement and on no other.
-    expect(() => raw.exec(m0056().join('\n'))).toThrow('duplicate column name: session_owners_block')
+    // Nothing of the file is left, so what is there after the filtered run is what that run brought.
+    expect(ours()).toEqual([])
     raw.exec(m0056().filter((l) => !/^ALTER TABLE/.test(l)).join('\n'))
     expect(ours()).toEqual(all)
     expect((await w.signIn(K2)).status).toBe(200)
+    // Whole, it fails on its last statement and on no other. Last here: bun keeps what ran before the failure, D1 nothing.
+    expect(() => raw.exec(m0056().join('\n'))).toThrow('duplicate column name: session_owners_block')
   })
 
   test("a session opened with the flag off carries the user's highest epoch, so the check lets it in", async () => {
@@ -149,13 +168,12 @@ describe('who signs in', () => {
       .run(K3.credentialId, K3.x, K3.y, w.id.accountKey)
     expect((await w.signIn(K1)).status).toBe(200)
     // Rows from before D1 refused it (migration 0056).
-    w.unguarded()
-    w.second(K1, 'other')
+    w.unguarded(() => w.second(K1, 'other'))
     const r = await w.signIn(K1)
     expect([r.status, r.body]).toEqual([401, FAILED])
     // K2, named once, is not touched by it.
     expect((await w.signIn(K2)).status).toBe(200)
-    w.second(K2, 'other')
+    w.unguarded(() => w.second(K2, 'other'))
     expect((await w.signIn(K2)).status).toBe(401)
   })
 
