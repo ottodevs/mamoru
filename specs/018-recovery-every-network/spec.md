@@ -81,7 +81,8 @@ which can then do everything the first passkey did.
   factory has no code, the operation is refused with its reason before any prompt.
 - **RC-06** Every owner operation accepts every approving signer: withdraw, start, stop, add and remove a signer, set
   up and remove the file, cancel a recovery, bring money home, convert. There is no path left that accepts only the
-  creation passkey.
+  creation passkey. One signer is not removed yet, whoever approves: the creation passkey. A Safe of the account that is
+  not created yet has it as an owner by its address, so it would be back there; T4 and T5 lift this.
 - **RC-07** The passkey prompt asks only for credentials that can approve on that Safe now. The app gets them per
   network and Safe, not as one list for the account.
 - **RC-08** A passkey signs in when it is an owner of the home. It counts as a signing method once RC-02 to RC-06 hold
@@ -92,7 +93,10 @@ which can then do everything the first passkey did.
   only when the first two do not. When fewer than two answer, everyone gets the same "try again". When no two agree,
   that is about one home, which an unknown credential does not have: "try again" goes only to whoever proved to hold a
   passkey that at least one of them lists as an owner, and anyone else gets the refusal of an unknown credential. A home
-  not deployed yet has its creation owners.
+  not deployed yet has its creation owners. The owners kept with the account carry the block they were read at, and an
+  answer from an earlier block counts as no answer: a provider that is behind neither lets a removed passkey back in nor
+  ends the sessions of an account that just added one. D1 itself refuses a credential id that another account, sign-up,
+  second passkey or recovery already names.
   A signer that is gone ends the account's sessions and its open support links. When Mamoru made the removal and saw it
   land, at once, except on the device that approved it. Otherwise when the Worker next reads the owners (a sign-in, the
   Security panel, or the daily renewal of a session), on every device. A session whose owners cannot be read at its
@@ -203,13 +207,13 @@ which can then do everything the first passkey did.
 - **RC-50** Two gates, each an audit under #498 and the word of the owner of the product. *First gate*, for T1 and T2:
   before it, nothing of them reaches an account (`second_passkey_live`, off in the Worker and in the operators). After
   it that switch stays on (off again, a creation passkey that was removed would sign in, and the owner's other one would
-  not): second passkeys sign in, sign-in follows RC-09 and any approving signer cancels. It goes on only with migration
-  0055 applied, two or more different providers for every network, and no credential id named twice in D1. From then on
-  the Worker is not rolled back to a version without T2, for the same reason. The other
-  approvals by a passkey that is not the creation one have their own flag, `approve_any_passkey`. *Second gate*, for T3
-  to T7: `guardian_recovery`, refused while `approve_any_passkey` is off. A flag that is off means no new request,
-  approval or finalize of its kind: the chain is still read, cancels work and spread, and kept requests are still
-  deleted.
+  not): second passkeys sign in, sign-in follows RC-09 and any approving signer cancels. It goes on only with migrations
+  0055 and 0056 applied, two or more different providers for every network, and no credential id named twice in D1.
+  From then on the Worker is not rolled back to a version without T2, for the same reason. The other approvals by a
+  passkey that is not the creation one have their own flag, `approve_any_passkey`; an account whose home no longer has
+  the creation passkey is in its scope whatever it says, or nobody could approve there. *Second gate*, for T3 to T7:
+  `guardian_recovery`, refused while `approve_any_passkey` is off. A flag that is off means no new request, approval or
+  finalize of its kind: the chain is still read, cancels work and spread, and kept requests are still deleted.
 - **RC-51** With Mamoru down, a person with the file can start and finish the recovery on every network with a static
   page and any funded wallet. Afterwards the new passkey is linked back: it signs a challenge and the home shows it as
   its only owner, as in RC-31. A passkey that is one owner among several is no recovery.

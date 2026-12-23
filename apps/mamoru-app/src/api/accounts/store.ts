@@ -41,6 +41,8 @@ export type AccountRow = {
   session_epoch?: number
   /** otto/mamoru#613: the home's owners that epoch was issued under (JSON, lowercase); null, the ones it was created with. */
   session_owners?: string | null
+  /** otto/mamoru#613: the block those owners were read at; null, not known (migration 0056). */
+  session_owners_block?: number | null
 }
 
 /** The owner's default sleeve: the Base account (otto/mamoru#67: a Monad sleeve is never the one a session opens on). */

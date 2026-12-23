@@ -335,6 +335,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM accounts WHERE passkey_credential_id = ?').get(NEW.credentialId)).toEqual({ n: 0 })
     // An account's own credential that a recovery row also names (only possible around the checks): neither signs in.
     w.h.db.raw.query('DROP INDEX guardian_recovery_challenges_credential').run()
+    w.h.db.raw.query('DROP TRIGGER guardian_recovery_credential_once').run()
     w.h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id, passkey_x, passkey_y) VALUES (?, 'another-account', 'x', 0, 1, ?, ?, ?, ?)`).run('w'.repeat(43), owner, PASSKEY_A.credentialId, NEW.x, NEW.y)
     const ch = (await (await w.h.post('/api/auth/challenge', {})).json()) as SignInChallenge
     const p = await possessionProof(PASSKEY_A, ch)

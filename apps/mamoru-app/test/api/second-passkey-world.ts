@@ -25,6 +25,7 @@ const multicallAbi = parseAbi([
   'struct Result { bool success; bytes returnData; }',
   'function aggregate3(Call3[] calls) payable returns (Result[] returnData)',
   'function getChainId() view returns (uint256)',
+  'function getBlockNumber() view returns (uint256)',
 ])
 
 /** A passkey of a fixed test scalar (test material only), with the proxy it is as an owner. */
@@ -58,8 +59,15 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
   let now = NOW
   /** By chain id: the Safe there (null: no code), at whatever address the account has. */
   const chain: Record<number, Safe> = { 8453: null, 143: null, 1: null }
-  /** What a provider does instead of answering, by a piece of its URL. */
-  const broken = new Map<string, 'down' | Address[]>()
+  /** What a provider does instead of answering, by a piece of its URL: nothing, other owners, or what was there `behind` blocks ago. */
+  const broken = new Map<string, 'down' | Address[] | { owners: Address[]; behind: number }>()
+  /** The block each chain is at: ten more each time its Safe changed. */
+  const heights: Record<number, { safe: Safe; block: number }> = {}
+  const heightOf = (id: number): number => {
+    const h = (heights[id] ??= { safe: chain[id]!, block: 100 })
+    if (h.safe !== chain[id]) heights[id] = { safe: chain[id]!, block: h.block + 10 }
+    return heights[id]!.block
+  }
   const reads: string[] = []
   const calls: Call[] = []
   const prepared = new Map<string, { hash: Hex; land?: () => void; body?: unknown }>()
@@ -80,13 +88,15 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     if (how === 'down') return new Response('down', { status: 503 })
     const id = chainOf(url)
     const safe = chain[id] ?? null
-    const owners = how ?? safe?.owners
+    const owners = (how && 'behind' in how ? how.owners : how) ?? safe?.owners
+    const block = heightOf(id) - (how && 'behind' in how ? how.behind : 0)
     const ok = (result: unknown) => Response.json({ jsonrpc: '2.0', id: req.id, result })
     if (req.method === 'eth_chainId') return ok(numberToHex(id))
     if (req.method === 'eth_blockNumber') return ok('0x64')
     if (req.method === 'eth_getBlockByNumber') return ok({ number: '0x5a' })
     if (req.method === 'eth_getCode') return ok(owners ? '0x6080' : '0x')
     const one = (to: Address, data: Hex): Hex => {
+      if (isAddressEqual(to, MULTICALL3) && data === encodeFunctionData({ abi: multicallAbi, functionName: 'getBlockNumber' })) return encodeFunctionResult({ abi: multicallAbi, functionName: 'getBlockNumber', result: BigInt(block) })
       if (isAddressEqual(to, MULTICALL3)) return encodeFunctionResult({ abi: multicallAbi, functionName: 'getChainId', result: BigInt(id) })
       if (isAddressEqual(to, SIGNER_FACTORY)) return safe?.factory === false || noFactory.has(id) ? '0x' : encodeFunctionResult({ abi: signerFactoryAbi, functionName: 'SINGLETON', result: SIGNER_SINGLETON })
       // Only the account's own Safe has code; any other address answers like an empty one.
@@ -246,6 +256,10 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
       h.db.raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, ?, ?, 'x')").run(accountKey, k.proxy.toLowerCase(), k.credentialId, k.x, k.y)
       if (accountKey === id.accountKey) h.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at, owners_json) VALUES (?, ?, 'passkey', 'x', 'x', ?)").run(accountKey, k.proxy, JSON.stringify(chain[8453]?.owners ?? [k.proxy, SHARED]))
     },
+    /** D1 as it was before migration 0056 refused a credential id named twice: for rows written then. */
+    unguarded() {
+      for (const { type, name } of h.db.raw.query("SELECT type, name FROM sqlite_master WHERE name LIKE '%credential_once%' OR name = 'credential_names' ORDER BY type").all() as { type: string; name: string }[]) h.db.raw.exec(`DROP ${type} ${name}`)
+    },
     /** A recovery that named `k` as the new passkey. */
     recovery(k: Key, accountKey = id.accountKey, bound = false) {
       h.db.raw
@@ -293,6 +307,7 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     },
     /** The owners the open sessions were issued under (null: the ones the home was created with). */
     kept: () => JSON.parse((h.db.raw.query('SELECT session_owners AS o FROM accounts WHERE account_key = ?').get(id.accountKey) as { o: string | null }).o ?? 'null') as string[] | null,
+    keptAt: () => (h.db.raw.query('SELECT session_owners_block AS b FROM accounts WHERE account_key = ?').get(id.accountKey) as { b: number | null }).b,
     epoch: () => (h.db.raw.query('SELECT session_epoch AS e FROM accounts WHERE account_key = ?').get(id.accountKey) as { e: number }).e,
   }
 }

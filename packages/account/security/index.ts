@@ -181,14 +181,19 @@ export function signersOf(status: SecurityStatus, passkeySigner: string, kinds: 
   return out
 }
 
+/** SafeWebAuthnSharedSigner, the same address on every chain: the owner that is the passkey an account was created with. */
+export const FIRST_PASSKEY_SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
+
 export type RemovalVerdict =
   | { ok: true; after: Extract<AccountSecurity, { known: true }> }
-  | { ok: false; code: 'SIGNER_REMOVE_SELF' | 'SIGNER_ABSENT' | 'SIGNER_LAST_METHOD' | 'SIGNER_OTHER_NETWORKS' | 'RECOVERY_PENDING' | 'SIGNER_NOT_READ'; message: string }
+  | { ok: false; code: 'SIGNER_REMOVE_SELF' | 'SIGNER_FIRST_PASSKEY' | 'SIGNER_ABSENT' | 'SIGNER_LAST_METHOD' | 'SIGNER_OTHER_NETWORKS' | 'RECOVERY_PENDING' | 'SIGNER_NOT_READ'; message: string }
 
 /**
  * Whether `target` can go, and the account's security after it. The account rule must still hold after the removal
  * (two signing methods, or one and the recovery file), the primary passkey never removes itself, and nothing goes while
- * a recovery waits. `otherSafes`: the account has (or may have) a Safe on another network; those follow the owners but
+ * a recovery waits. The passkey the account was created with stays, whichever passkey asks: a Safe of the account that is
+ * not on chain yet is created with it as an owner (its address says so), so it would be back there (otto/mamoru#613, until
+ * the other networks follow the home from their first block: spec 018 T4, T5). `otherSafes`: the account has (or may have) a Safe on another network; those follow the owners but
  * not the recovery file, so an owner removal there must leave two signers Mamoru can sign with.
  */
 export function removalVerdict(status: SecurityStatus, passkeySigner: string, target: { kind: 'owner' | 'recovery-file'; address: string }, otherSafes: boolean): RemovalVerdict {
@@ -199,6 +204,7 @@ export function removalVerdict(status: SecurityStatus, passkeySigner: string, ta
   if (target.kind === 'owner') {
     if (t === passkeySigner.toLowerCase()) return { ok: false, code: 'SIGNER_REMOVE_SELF', message: 'The passkey you sign in with cannot remove itself.' }
     if (!status.owners.some((o) => o.toLowerCase() === t)) return { ok: false, code: 'SIGNER_ABSENT', message: 'That signer is not on your account.' }
+    if (t === FIRST_PASSKEY_SIGNER) return { ok: false, code: 'SIGNER_FIRST_PASSKEY', message: 'Your first passkey cannot be removed yet. On a network your account has not used so far, your account would still open with it. Your other signers keep working.' }
     const owners = status.owners.filter((o) => o.toLowerCase() !== t)
     after = { ...status, owners, methods: { ...status.methods, signing: owners.length, ok: true } }
   } else {

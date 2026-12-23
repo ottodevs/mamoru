@@ -229,13 +229,23 @@ describe('what Settings > Security says of a second passkey', () => {
 })
 
 describe('the signer this device is', () => {
-  test('from the passkeys the status names on Base; the first passkey when it names none', () => {
+  test('from the passkeys the status names on Base, and nobody when it is not one of them; the first passkey when it names none', () => {
     const s = status({ passkeysOn: [both(8453), first(1)] })
-    expect([deviceSigner(s, C2), deviceSigner(s, C1), deviceSigner(s, 'x'), deviceSigner(s, undefined)]).toEqual([SECOND, PASSKEY_SIGNER, PASSKEY_SIGNER, PASSKEY_SIGNER])
+    expect([deviceSigner(s, C2), deviceSigner(s, C1), deviceSigner(s, 'x'), deviceSigner(s, undefined)]).toEqual([SECOND, PASSKEY_SIGNER, null, null])
     expect(deviceSigner(status({}), C2)).toBe(PASSKEY_SIGNER)
+    // Base could not be read and another network could: who this device is on Base is not known.
+    expect(deviceSigner(status({ passkeysOn: [first(1)] }), C2)).toBeNull()
   })
 
-  test('signed in with the second passkey: that one signs in, and the first one can be removed', () =>
+  test('approve_any_passkey off, signed in with the second passkey: the first one is not called this device\'s', () =>
+    browser(() => {
+      rememberCredential(FIXTURE_ACCOUNT_KEY, C2)
+      const text = signers(status({ passkeysOn: [first(8453)] }))
+      expect(text).toContain(signersCopy.first)
+      expect(text).not.toContain(signersCopy.primarySub)
+    }))
+
+  test('signed in with the second passkey: that one signs in, and the first one is another signer', () =>
     browser(() => {
       rememberCredential(FIXTURE_ACCOUNT_KEY, C2)
       const text = signers(status({ passkeysOn: [both(8453)] }))

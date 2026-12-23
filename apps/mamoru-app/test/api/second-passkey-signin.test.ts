@@ -30,14 +30,15 @@ async function both(o: { live?: boolean; any?: boolean; owners?: Address[]; prov
   return w
 }
 const removeK1 = (w: W) => (w.chain[8453] = { owners: [K2.proxy], nonce: 4n })
+const removeK2 = (w: W) => (w.chain[8453] = { owners: [SHARED], nonce: 4n })
 const DAY = 24 * 3600_000
 const WALLET = '0x5a7e00000000000000000000000000000000aaaa' as Address
 const lower = (...owners: string[]) => owners.map((o) => o.toLowerCase()).sort()
-/** The query of the header of migration 0055, run before the flag: every credential id that is named twice. */
+/** The query of the header of migration 0056, run before the flag: every credential id that is named twice. */
 function auditQuery(): string {
-  const file = readFileSync(join(import.meta.dir, '../../../../migrations/d1/0055_session_epoch_and_second_passkey_signin.sql'), 'utf8').split('\n')
+  const file = readFileSync(join(import.meta.dir, '../../../../migrations/d1/0056_credential_once_and_session_owners_block.sql'), 'utf8').split('\n')
   const from = file.findIndex((l) => l.startsWith('-- SELECT credential_id'))
-  const to = file.findIndex((l, i) => i > from && l.endsWith('HAVING COUNT(*) > 1;'))
+  const to = file.findIndex((l, i) => i > from && l.endsWith('HAVING COUNT(DISTINCT who) > 1;'))
   return file.slice(from, to + 1).map((l) => l.slice(3)).join('\n')
 }
 
@@ -58,8 +59,8 @@ describe('flag off: sign-in is what it was', () => {
     expect((await w.signIn(K1)).status).toBe(200)
   })
 
-  test('on without migration 0055, or with a part of it missing, is off: sign-in, sessions, approvals and the panel work as before', async () => {
-    for (const [table, column] of [['accounts', 'session_epoch'], ['accounts', 'session_owners'], ['second_passkeys', 'sign_count'], ['second_passkeys', 'verified_at'], ['second_passkeys', 'backup_eligible'], ['second_passkeys', 'backed_up']]) {
+  test('on without migrations 0055 and 0056, or with a part of them missing, is off: sign-in, sessions, approvals and the panel work as before', async () => {
+    for (const [table, column] of [['accounts', 'session_epoch'], ['accounts', 'session_owners'], ['accounts', 'session_owners_block'], ['second_passkeys', 'sign_count'], ['second_passkeys', 'verified_at'], ['second_passkeys', 'backup_eligible'], ['second_passkeys', 'backed_up']]) {
       const w = await both({ any: true })
       w.h.db.raw.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`)
       const k1 = await w.signIn(K1)
@@ -122,6 +123,8 @@ describe('who signs in', () => {
         SELECT 'other', '11111111-1111-4111-8111-111111111111', chain_id, '0x5a7e000000000000000000000000000000000099', owners_json, ?, ?, ?, salt_nonce, preset, policy_version, created_at, env, is_test FROM accounts WHERE account_key = ?`)
       .run(K3.credentialId, K3.x, K3.y, w.id.accountKey)
     expect((await w.signIn(K1)).status).toBe(200)
+    // Rows from before D1 refused it (migration 0056).
+    w.unguarded()
     w.second(K1, 'other')
     const r = await w.signIn(K1)
     expect([r.status, r.body]).toEqual([401, FAILED])
@@ -173,6 +176,25 @@ describe('who signs in', () => {
     expect((await w.signIn(K3)).status).toBe(200)
     expect(w.h.db.raw.query('SELECT nonce FROM guardian_recovery_challenges WHERE bound_at IS NOT NULL').values().flat()).toEqual([n2])
     expect(w.h.db.raw.query(auditQuery()).all()).toEqual([])
+  })
+})
+
+describe('a recovery asked for twice with the same new passkey', () => {
+  test('the first was sent and cancelled: the second takes the name over, one row names it, and it signs in', async () => {
+    const w = world()
+    await w.open([SHARED])
+    w.flag('second_passkey_live')
+    // Sent and cancelled: it named K3, never finished, and nothing told the Worker.
+    w.recovery(K3)
+    const n2 = '2'.repeat(43)
+    w.h.db.raw.query("INSERT INTO guardian_recovery_challenges (nonce, account_key, guardian, issued_at, expires_at, used_at) VALUES (?, ?, ?, 'x', 0, ?)").run(n2, w.id.accountKey, zeroAddress, w.now().getTime())
+    expect(await credentialFree(w.h.db, w.id.accountKey, K3.credentialId, n2)).toBe(true)
+    expect(await nameNewPasskey(w.h.db, w.id.accountKey, n2, { guardian: zeroAddress, newOwner: K3.proxy, credentialId: K3.credentialId, x: K3.x, y: K3.y, prepareId: 'p' })).toBe(true)
+    expect(w.h.db.raw.query('SELECT nonce FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL').values(K3.credentialId).flat()).toEqual([n2])
+    // The table refuses a second name whoever writes it.
+    expect(() => w.h.db.raw.query('UPDATE guardian_recovery_challenges SET new_owner = ? WHERE nonce != ?').run(K3.proxy, n2)).toThrow('UNIQUE constraint failed')
+    w.chain[8453] = { owners: [K3.proxy], nonce: 5n }
+    expect([(await w.signIn(K3)).status, (await w.signIn(K1)).status]).toEqual([200, 401])
   })
 })
 
@@ -258,39 +280,43 @@ describe('RC-09: unknown, removed and wrong are one answer after one amount of w
   })
 })
 
-/** K2 removes K1 through the app, on Base. */
+/** K1 removes K2 through the app, on Base. */
 async function removal(w: W, cookie: string) {
-  const p = await w.post('/signers/remove/prepare', { owner: SHARED }, { cookie, hint: K2.credentialId })
-  expect([p.status, p.body.credentialIds]).toEqual([200, [K2.credentialId]])
-  return w.post('/signers/remove', { owner: SHARED, ...approval(K2, p.body) }, { cookie })
+  const p = await w.post('/signers/remove/prepare', { owner: K2.proxy }, { cookie, hint: K1.credentialId })
+  expect([p.status, p.body.credentialIds]).toEqual([200, [K1.credentialId]])
+  return w.post('/signers/remove', { owner: K2.proxy, ...approval(K1, p.body) }, { cookie })
 }
+/** Both of the home's providers are ten blocks behind, where it had `owners`. */
+const late = (w: W, owners: Address[]) => ['base-rpc1', 'base-rpc2'].forEach((p) => w.broken.set(p, { owners, behind: 10 }))
+/** The home's owners as a reader had them at `block`. */
+const seen = (block: number, ...owners: Address[]) => ({ owners, block })
 
 describe('RCS-12: removing a signer ends its sessions', () => {
-  test("K1's open session and its next sign-in are refused; the device that approved keeps its session", async () => {
+  test("K2's open session and its next sign-in are refused; the device that approved keeps its session", async () => {
     const w = await both({ any: true })
     const k1 = (await w.signIn(K1)).cookie!
     const k2 = (await w.signIn(K2)).cookie!
-    const done = await removal(w, k2)
+    const done = await removal(w, k1)
     expect([done.status, done.body.state]).toEqual([200, 'done'])
     expect(w.epoch()).toBe(1)
     expect((await w.session(k1)).status).toBe(401)
     expect((await w.session(k2)).status).toBe(401)
     expect(decodeURIComponent(done.cookie!)).toMatch(/:\d+:1\./)
     expect((await w.session(done.cookie!)).body.accountKey).toBe(w.id.accountKey)
-    const again = await w.signIn(K1)
+    const again = await w.signIn(K2)
     const unknown = await w.signIn(K3)
     expect([again.status, again.body, again.cost]).toEqual([unknown.status, unknown.body, unknown.cost])
     // A new sign-in by the signer that stays opens a session at the new epoch.
-    expect((await w.session((await w.signIn(K2)).cookie!)).status).toBe(200)
+    expect((await w.session((await w.signIn(K1)).cookie!)).status).toBe(200)
   })
 
   test('a session older than a day is not renewed once its epoch is behind', async () => {
     const w = await both({ any: true })
-    const k1 = (await w.signIn(K1)).cookie!
+    const k2 = (await w.signIn(K2)).cookie!
     w.pass(2 * 24 * 3600_000)
-    expect((await w.session(k1)).setCookie).toContain('__Host-mamoru_session=')
-    await removal(w, (await w.signIn(K2)).cookie!)
-    const s = await w.session(k1)
+    expect((await w.session(k2)).setCookie).toContain('__Host-mamoru_session=')
+    await removal(w, (await w.signIn(K1)).cookie!)
+    const s = await w.session(k2)
     expect([s.status, s.setCookie]).toEqual([401, null])
   })
 
@@ -299,7 +325,7 @@ describe('RCS-12: removing a signer ends its sessions', () => {
     const created = Math.floor(w.now().getTime() / 1000)
     const link = 'L'.repeat(43)
     w.h.db.raw.query('INSERT INTO support_signin_links (token_hash, account_key, created_at, expires_at) VALUES (?, ?, ?, ?)').run(await linkHash(link), w.id.accountKey, created, created + 1800)
-    const done = await removal(w, (await w.signIn(K2)).cookie!)
+    const done = await removal(w, (await w.signIn(K1)).cookie!)
     expect(w.h.db.raw.query('SELECT used_at, attempts FROM support_signin_links').get()).toEqual({ used_at: null, attempts: 5 })
     await w.guardian(done.cookie!)
     await w.guardian(done.cookie!)
@@ -310,23 +336,53 @@ describe('RCS-12: removing a signer ends its sessions', () => {
     const w = await both({ any: true })
     const k1 = (await w.signIn(K1)).cookie!
     const k2 = (await w.signIn(K2)).cookie!
-    const p = await w.post('/signers/remove/prepare', { owner: SHARED }, { cookie: k2, hint: K2.credentialId })
+    const p = await w.post('/signers/remove/prepare', { owner: K2.proxy }, { cookie: k1, hint: K1.credentialId })
     // Once the removal ran, and before this request reads it: the panel of another device, whose read ends the sessions.
     let first: number | null = null
     w.onRead(async () => {
-      if (first === null && w.chain[8453]!.owners.length === 1) first = await sessionsUnder(w.h.db, (await heldOf(w.h.db, w.id.accountKey))!, [K2.proxy], false)
+      if (first === null && w.chain[8453]!.owners.length === 1) first = await sessionsUnder(w.h.db, (await heldOf(w.h.db, w.id.accountKey))!, seen(110, SHARED), false)
     })
-    const done = await w.post('/signers/remove', { owner: SHARED, ...approval(K2, p.body) }, { cookie: k2 })
+    const done = await w.post('/signers/remove', { owner: K2.proxy, ...approval(K1, p.body) }, { cookie: k1 })
     expect([first, done.status, w.epoch()]).toEqual([1, 200, 1])
     expect([(await w.session(k1)).status, (await w.session(k2)).status, (await w.session(done.cookie!)).status]).toEqual([401, 401, 200])
   })
 
+  for (const when of ['before', 'after'] as const)
+    test(`the passkey that approved went too, and another request saw that right ${when} this one recorded its removal: its device keeps no session`, async () => {
+      const w = await both({ any: true, owners: [WALLET, K2.proxy, SHARED] })
+      const k2 = (await w.signIn(K2)).cookie!
+      const p = await w.post('/signers/remove/prepare', { owner: WALLET }, { cookie: k2, hint: K2.credentialId })
+      expect(p.status).toBe(200)
+      const batch = w.h.db.batch.bind(w.h.db)
+      let other: (() => Promise<unknown>) | null = null
+      const race = async () => {
+        const go = other
+        other = null
+        await go?.()
+      }
+      w.h.db.batch = async (statements) => {
+        if (when === 'before') await race()
+        const r = await batch(statements)
+        await race()
+        return r
+      }
+      // Once the operator has the approval: another device's read, of a block where the home has K1 alone.
+      w.answer((c) => {
+        if (c.path === '/backup-owner') other = async () => sessionsUnder(w.h.db, (await heldOf(w.h.db, w.id.accountKey))!, seen(130, SHARED), false)
+        return null
+      })
+      const done = await w.post('/signers/remove', { owner: WALLET, ...approval(K2, p.body) }, { cookie: k2 })
+      expect([done.status, done.body.state, w.kept(), w.epoch()]).toEqual([200, 'done', lower(SHARED), when === 'before' ? 1 : 2])
+      expect((await w.session(k2)).status).toBe(401)
+      if (done.cookie) expect((await w.session(done.cookie)).status).toBe(401)
+    })
+
   test('two requests that settle the same removal end the sessions once', async () => {
     const w = await both({ any: true })
-    await removal(w, (await w.signIn(K2)).cookie!)
+    await removal(w, (await w.signIn(K1)).cookie!)
     const row = w.h.db.raw.query('SELECT * FROM accounts WHERE account_key = ?').get(w.id.accountKey) as AccountRow
     // The other request read the removal before the first one settled it.
-    expect(await recordRemoval(w.h.db, row, SHARED, [K2.proxy], w.now().toISOString())).toEqual({ sessionsEnded: false })
+    expect(await recordRemoval(w.h.db, row, K2.proxy, seen(w.keptAt()!, SHARED), w.now().toISOString())).toEqual({ epoch: null })
     expect(w.epoch()).toBe(1)
   })
 
@@ -337,16 +393,16 @@ describe('RCS-12: removing a signer ends its sessions', () => {
     const state = () => w.h.db.raw.query('SELECT (SELECT state FROM account_owner_removals) AS removal, (SELECT owners_json FROM account_owner_sets) AS owners, (SELECT session_epoch FROM accounts) AS epoch').get()
     const before = { removal: 'named', owners: JSON.stringify([K2.proxy, SHARED]), epoch: 0 }
     w.answer((c) => (c.path === '/backup-owner' && w.fail(/ops_flag/), null))
-    const done = await removal(w, k2)
-    expect([done.status, done.body.state, state()]).toEqual([200, 'done', before])
+    const done = await removal(w, k1)
+    expect([done.status, done.body.state, done.cookie, state()]).toEqual([200, 'done', null, before])
     // The same for whoever settles it while the flag still cannot be read: not settled, and no error.
     const row = w.h.db.raw.query('SELECT * FROM accounts WHERE account_key = ?').get(w.id.accountKey) as AccountRow
-    expect(await settleRemoval(w.h.env, w.chainFetch, row, 'x')).toEqual({ state: 'unsettled', why: 'the removal could not be recorded' })
+    expect(await settleRemoval(w.h.env, w.chainFetch, row, 'x')).toEqual({ state: 'unsettled', why: 'the home Safe could not be read' })
     expect(state()).toEqual(before)
     w.answer(null)
     w.fail(null)
-    await w.guardian(k2)
-    expect([w.epoch(), (await w.session(k1)).status]).toEqual([1, 401])
+    await w.guardian(k1)
+    expect([w.epoch(), (await w.session(k2)).status]).toEqual([1, 401])
   })
 
   test('the owner that goes was never seen by a reader: its removal still ends the sessions, once', async () => {
@@ -415,6 +471,30 @@ describe('support links follow the same rule', () => {
     expect((await w.support(K1, { link: down.link })).status).toBe(200)
     expect(w.links()).toEqual([{ used: 1, attempts: 1 }])
   })
+
+  for (const ended of [false, true])
+    test(`the owners changed once it was spent, ${ended ? 'and the sessions and links ended with them: it stays spent' : 'and nobody went: no session was opened, so it works again'}`, async () => {
+      const w = await both()
+      const prepare = w.h.db.prepare.bind(w.h.db)
+      let other: (() => Promise<unknown>) | null = async () => sessionsUnder(w.h.db, (await heldOf(w.h.db, w.id.accountKey))!, ended ? seen(105, K2.proxy) : seen(105, WALLET, K2.proxy, SHARED), false)
+      // Another device's read of a later block than the one this request got, right after the link was marked used.
+      w.h.db.prepare = (sql) => {
+        const st = prepare(sql)
+        if (!sql.startsWith('UPDATE support_signin_links SET used_at = ?')) return st
+        return { bind: (...v: Parameters<typeof st.bind>) => ({ first: async <T>() => {
+          const r = await st.bind(...v).first<T>()
+          const go = other
+          other = null
+          await go?.()
+          return r
+        } }) } as unknown as typeof st
+      }
+      const r = await w.support(K1)
+      expect([other, r.status, r.body, r.cookie]).toEqual([null, 503, AGAIN, null])
+      expect(w.links()).toEqual([{ used: ended ? 1 : 0, attempts: 0 }])
+      w.chain[8453] = { owners: [WALLET, K2.proxy, SHARED], nonce: 9n }
+      expect((await w.support(K1, { link: r.link })).status === 200).toBe(!ended)
+    })
 })
 
 describe('RCS-63: a signer that is gone, however it went, ends the sessions when the Worker next reads the owners', () => {
@@ -506,46 +586,103 @@ describe('RCS-63: a signer that is gone, however it went, ends the sessions when
 
   test('Mamoru never got the answer of its removal: the panel settles it, and the sessions end once', async () => {
     const { w, k1, k2 } = await open()
-    expect((await w.post('/signers/remove/prepare', { owner: SHARED }, { cookie: k2, hint: K2.credentialId })).status).toBe(200)
-    removeK1(w)
-    expect((await w.session(k1)).status).toBe(200)
-    expect((await w.guardian(k2)).status).toBe(200)
-    expect(ended(w)).toEqual(ENDED)
+    expect((await w.post('/signers/remove/prepare', { owner: K2.proxy }, { cookie: k1, hint: K1.credentialId })).status).toBe(200)
+    removeK2(w)
+    expect((await w.session(k2)).status).toBe(200)
+    expect((await w.guardian(k1)).status).toBe(200)
+    expect([w.epoch(), w.kept(), w.links()]).toEqual([1, lower(SHARED), [{ used: 0, attempts: 5 }]])
     expect([(await w.session(k1)).status, (await w.session(k2)).status]).toEqual([401, 401])
   })
 
   test('the same, seen first by a sign-in: settling it later does not sign that device out', async () => {
     const { w, k1, k2 } = await open()
-    await w.post('/signers/remove/prepare', { owner: SHARED }, { cookie: k2, hint: K2.credentialId })
-    removeK1(w)
-    const now = (await w.signIn(K2)).cookie!
-    expect([w.epoch(), (await w.session(k1)).status]).toEqual([1, 401])
+    await w.post('/signers/remove/prepare', { owner: K2.proxy }, { cookie: k1, hint: K1.credentialId })
+    removeK2(w)
+    const now = (await w.signIn(K1)).cookie!
+    expect([w.epoch(), (await w.session(k2)).status]).toEqual([1, 401])
     await w.guardian(now)
     expect(w.h.db.raw.query('SELECT state FROM account_owner_removals').get()).toEqual({ state: 'done' })
     expect([w.epoch(), (await w.session(now)).status]).toEqual([1, 200])
   })
 
-  test('providers that are both behind right after a removal let K1 in once: the next fresh read ends that session', async () => {
-    const { w, k2 } = await open()
-    const done = await removal(w, k2)
-    expect(w.epoch()).toBe(1)
-    for (const p of ['base-rpc1', 'base-rpc2']) w.broken.set(p, [K2.proxy, SHARED])
-    const late = await w.signIn(K1)
-    expect([late.status, w.kept()]).toEqual([200, lower(K2.proxy, SHARED)])
+  test('providers that are both behind right after a removal: K1 is not let back in, by a sign-in or by a support link', async () => {
+    const { w } = await open()
+    removeK1(w)
+    await w.signIn(K2)
+    expect([w.epoch(), w.keptAt()]).toEqual([1, 110])
+    late(w, [K2.proxy, SHARED])
+    for (const r of [await w.signIn(K1), await w.support(K1)]) expect([r.status, r.body, r.cookie]).toEqual([503, AGAIN, null])
+    // One that is up to date and one that is behind is not two that say so.
+    w.broken.delete('base-rpc1')
+    expect((await w.signIn(K1)).body).toEqual(AGAIN)
+    expect([w.epoch(), w.kept(), w.keptAt()]).toEqual([1, lower(K2.proxy), 110])
     w.broken.clear()
-    await w.guardian(done.cookie!)
-    expect([w.epoch(), (await w.session(late.cookie!)).status]).toEqual([2, 401])
+    expect((await w.signIn(K1)).body).toEqual(FAILED)
+  })
+
+  test('providers that are both behind right after an add: nobody is signed out, by a sign-in, the panel or a renewal', async () => {
+    const w = await both({ owners: [SHARED] })
+    const k1 = (await w.signIn(K1)).cookie!
+    w.chain[8453] = { owners: [K2.proxy, SHARED], nonce: 4n }
+    const k2 = (await w.signIn(K2)).cookie!
+    expect([w.kept(), w.keptAt()]).toEqual([lower(K2.proxy, SHARED), 110])
+    late(w, [SHARED])
+    expect((await w.signIn(K1)).body).toEqual(AGAIN)
+    await w.guardian(k1)
+    w.pass(DAY + 1000)
+    for (const cookie of [k1, k2]) expect([(await w.session(cookie)).status, (await w.session(cookie)).setCookie]).toEqual([200, null])
+    expect([w.epoch(), w.kept()]).toEqual([0, lower(K2.proxy, SHARED)])
+    w.broken.clear()
+    expect((await w.session(k1)).setCookie).toContain('__Host-mamoru_session=')
+  })
+
+  test('two up to date win over one that is behind, whichever it is', async () => {
+    for (const lagging of [1, 2, 3]) {
+      const w = await both({ providers: 3 })
+      await w.signIn(K2)
+      removeK1(w)
+      await w.signIn(K2)
+      w.broken.set(`base-rpc${lagging}`, { owners: [K2.proxy, SHARED], behind: 10 })
+      expect([(await w.signIn(K1)).body, (await w.signIn(K2)).status, w.epoch()]).toEqual([FAILED, 200, 1])
+    }
+  })
+
+  test('a removal through Mamoru is settled only by two providers that are up to date', async () => {
+    const { w, k1, k2 } = await open()
+    const p = await w.post('/signers/remove/prepare', { owner: K2.proxy }, { cookie: k1, hint: K1.credentialId })
+    // One of the two still shows K2 after the operator's receipt.
+    w.answer((c) => (c.path === '/backup-owner' && w.broken.set('base-rpc2', { owners: [K2.proxy, SHARED], behind: 5 }), null))
+    const done = await w.post('/signers/remove', { owner: K2.proxy, ...approval(K1, p.body) }, { cookie: k1 })
+    expect([done.status, done.cookie, w.epoch()]).toEqual([200, null, 0])
+    w.answer(null)
+    w.broken.clear()
+    await w.guardian(k1)
+    expect([w.epoch(), w.kept(), w.keptAt(), (await w.session(k2)).status]).toEqual([1, lower(SHARED), 110, 401])
   })
 
   test('a panel read that is behind right after a removal does not sign out the device that approved it', async () => {
-    const { w, k2 } = await open()
-    const done = await removal(w, k2)
-    for (const p of ['base-rpc1', 'base-rpc2']) w.broken.set(p, [K2.proxy, SHARED])
+    const { w, k1 } = await open()
+    const done = await removal(w, k1)
+    late(w, [K2.proxy, SHARED])
     await w.guardian(done.cookie!)
-    expect(w.kept()).toEqual(lower(K2.proxy))
+    expect(w.kept()).toEqual(lower(SHARED))
     w.broken.clear()
     await w.guardian(done.cookie!)
     expect([w.epoch(), (await w.session(done.cookie!)).status]).toEqual([1, 200])
+  })
+
+  test('a signer removed through Mamoru and added again is kept by the next reader: removing it outside Mamoru ends the sessions', async () => {
+    const w = await both({ any: true, owners: [WALLET, K2.proxy, SHARED] })
+    const k1 = (await w.signIn(K1)).cookie!
+    const p = await w.post('/signers/remove/prepare', { owner: WALLET }, { cookie: k1, hint: K1.credentialId })
+    const cookie = (await w.post('/signers/remove', { owner: WALLET, ...approval(K1, p.body) }, { cookie: k1 })).cookie!
+    expect([w.epoch(), w.kept()]).toEqual([1, lower(K2.proxy, SHARED)])
+    w.chain[8453] = { owners: [WALLET, K2.proxy, SHARED], nonce: 5n }
+    await w.guardian(cookie)
+    expect(w.kept()).toEqual(lower(WALLET, K2.proxy, SHARED))
+    w.chain[8453] = { owners: [K2.proxy, SHARED], nonce: 6n }
+    await w.guardian(cookie)
+    expect([w.epoch(), (await w.session(cookie)).status]).toEqual([2, 401])
   })
 
   test('an added owner ends nothing, and is kept: once it goes too, the sessions end', async () => {
@@ -588,22 +725,24 @@ describe('RCS-63: a signer that is gone, however it went, ends the sessions when
   test('a sign-in whose reading is from before a removal another request saw does not take that owner back: "try again"', async () => {
     const { w } = await open()
     const held = (await heldOf(w.h.db, w.id.accountKey))!
-    expect(await sessionsUnder(w.h.db, held, [K2.proxy], false)).toBe(1)
-    // K1 is in this reading and was in the set it was compared with; a wallet added since is in it too.
-    expect(await sessionsUnder(w.h.db, held, [WALLET, K2.proxy, SHARED], true)).toBeNull()
-    expect([w.epoch(), w.kept()]).toEqual([1, lower(K2.proxy)])
+    expect(await sessionsUnder(w.h.db, held, seen(120, K2.proxy), false)).toBe(1)
+    // K1 is in this reading and was in the set it was compared with; a wallet added before it went is in it too.
+    expect(await sessionsUnder(w.h.db, held, seen(119, WALLET, K2.proxy, SHARED), true)).toBeNull()
+    // A reader decides nothing by it either: what the later one left.
+    expect(await sessionsUnder(w.h.db, held, seen(119, WALLET, K2.proxy, SHARED), false)).toBe(1)
+    expect([w.epoch(), w.kept(), w.keptAt()]).toEqual([1, lower(K2.proxy), 120])
   })
 
   test('the compare and set, on one reading of the row', async () => {
     const { w } = await open()
     const held = (await heldOf(w.h.db, w.id.accountKey))!
-    expect(await sessionsUnder(w.h.db, held, [K2.proxy], true)).toBe(1)
+    expect(await sessionsUnder(w.h.db, held, seen(110, K2.proxy), true)).toBe(1)
     // Both late: a sign-in compares again with what is there, a reader answers it. Neither raises again.
-    expect([await sessionsUnder(w.h.db, held, [K2.proxy], true), await sessionsUnder(w.h.db, held, [K2.proxy], false)]).toEqual([1, 1])
+    expect([await sessionsUnder(w.h.db, held, seen(109, K2.proxy), true), await sessionsUnder(w.h.db, held, seen(111, K2.proxy), false)]).toEqual([1, 1])
     // Two that add on one reading: the second compares with what the first one left, and finds the wallet gone.
     const at = (await heldOf(w.h.db, w.id.accountKey))!
-    expect(await sessionsUnder(w.h.db, at, [K2.proxy, WALLET], true)).toBe(1)
-    expect(await sessionsUnder(w.h.db, at, [K2.proxy, K3.proxy], true)).toBe(2)
+    expect(await sessionsUnder(w.h.db, at, seen(120, K2.proxy, WALLET), true)).toBe(1)
+    expect(await sessionsUnder(w.h.db, at, seen(130, K2.proxy, K3.proxy), true)).toBe(2)
     expect([w.epoch(), w.kept()]).toEqual([2, lower(K2.proxy, K3.proxy)])
   })
 })
@@ -627,14 +766,84 @@ describe("a credential named anywhere is no other account's, whatever the flag s
     }
   })
 
+  test('D1 refuses a second name in each of the four places, whatever the Worker in front checked; the same one again is no second name', async () => {
+    const w = await both({ live: false })
+    w.recovery(K3)
+    const raw = w.h.db.raw
+    const user = (raw.query('SELECT user_id FROM accounts').get() as { user_id: string }).user_id
+    const other = '11111111-1111-4111-8111-111111111111'
+    raw.query("INSERT INTO users (user_id, email, created_at) VALUES (?, NULL, 'x')").run(other)
+    const NEW = 'bmV3LWNyZWRlbnRpYWwtaWQtMQ'
+    const account = (key: string, userId: string, credentialId: string, chainId = 8453) =>
+      raw
+        .query(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test)
+          SELECT ?, ?, ?, ?, owners_json, ?, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test FROM accounts WHERE account_key = ?`)
+        .run(key, userId, chainId, `0x5a7e${key.length.toString(16).padStart(36, '0')}`, credentialId, w.id.accountKey)
+    const pending = (userId: string, credentialId: string) =>
+      raw
+        .query("INSERT INTO onboarding_pending (user_id, account_key, passkey_credential_id, passkey_x, passkey_y, env, verified_at, expires_at) VALUES (?, 'k', ?, 'x', 'y', 'beta', 'x', 'x') ON CONFLICT DO NOTHING RETURNING user_id")
+        .all(userId, credentialId)
+    const second = (key: string, proxy: string, credentialId: string) =>
+      raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, 'x', 'y', 'x') ON CONFLICT(account_key, proxy) DO UPDATE SET credential_id = excluded.credential_id").run(key, proxy, credentialId)
+    const recovery = (credentialId: string) => {
+      const nonce = crypto.randomUUID().replaceAll('-', '').padEnd(43, 'n')
+      raw.query("INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at) VALUES (?, 'other', 'x', 0)").run(nonce)
+      return () => raw.query("UPDATE guardian_recovery_challenges SET new_owner = '0x5a7e', credential_id = ? WHERE nonce = ?").run(credentialId, nonce)
+    }
+    const TAKEN = 'UNIQUE constraint failed'
+    for (const id of [K1.credentialId, K2.credentialId, K3.credentialId]) {
+      expect(() => account('other', other, id)).toThrow(TAKEN)
+      expect(pending(other, id)).toEqual([])
+      expect(() => second('other', '0x5a7e01', id)).toThrow(TAKEN)
+      expect(recovery(id)).toThrow(TAKEN)
+      // Nor by a change of a row that is there.
+      if (id !== K1.credentialId) expect(() => raw.query('UPDATE accounts SET passkey_credential_id = ? WHERE account_key = ?').run(id, w.id.accountKey)).toThrow(TAKEN)
+      if (id !== K2.credentialId) expect(() => second(w.id.accountKey, K2.proxy.toLowerCase(), id)).toThrow(TAKEN)
+    }
+    expect(raw.query('SELECT (SELECT COUNT(*) FROM accounts) AS accounts, (SELECT COUNT(*) FROM onboarding_pending) AS pending, (SELECT COUNT(*) FROM second_passkeys) AS second').get()).toEqual({ accounts: 1, pending: 0, second: 1 })
+    // What the Workers write every day: the account's row on another network, its second passkey recorded again or with the
+    // id corrected, a sign-up that proves its second method, a recovery that names someone new.
+    account(`${w.id.accountKey}@143`, user, K1.credentialId, 143)
+    second(w.id.accountKey, K2.proxy.toLowerCase(), K2.credentialId)
+    second(w.id.accountKey, K2.proxy.toLowerCase(), 'Y29ycmVjdGVkLWNyZWRlbnRpYWw')
+    expect(pending(other, NEW)).toEqual([{ user_id: other }])
+    account('other', other, NEW)
+    expect(recovery('YW5vdGhlci1uZXctb25lLWlk')).not.toThrow()
+    expect(raw.query(auditQuery()).all()).toEqual([])
+  })
+
+  test('recorded by someone else between the look and the write: the same refusal, and nothing kept; the first passkey added as its own owner is no second name', async () => {
+    const w = await both({ live: false })
+    w.h.db.raw.exec('DELETE FROM second_passkeys')
+    const cookie = (await w.signIn(K1)).cookie!
+    const record = (k: typeof K2) => w.post('/second-passkey', { credentialId: k.credentialId, x: k.x, y: k.y }, { cookie })
+    // The write D1 will refuse: the look before it found nobody.
+    const prepare = w.h.db.prepare.bind(w.h.db)
+    w.h.db.prepare = (sql) => {
+      if (sql.startsWith('INSERT INTO second_passkeys')) {
+        w.h.db.prepare = prepare
+        w.second(K2, 'other')
+      }
+      return prepare(sql)
+    }
+    const r = await record(K2)
+    expect([r.status, r.body.code]).toEqual([409, 'SECOND_PASSKEY_NOT_CONFIRMED'])
+    expect(w.h.db.raw.query('SELECT account_key FROM second_passkeys').all()).toEqual([{ account_key: 'other' }])
+    // Added as an owner of its own (RCS-16): the account names it already, so it is recorded and there is no second row.
+    w.chain[8453] = { owners: [K1.proxy, SHARED], nonce: 5n }
+    expect((await record(K1)).body).toEqual({ ok: true, proxy: K1.proxy })
+    expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM second_passkeys').get()).toEqual({ n: 1 })
+  })
+
   test('without the table of second passkeys, a sign-up works as before', async () => {
     const w = world()
+    w.unguarded()
     w.h.db.raw.exec('DROP TABLE second_passkeys')
     await w.open()
     expect(w.id.accountKey).not.toBe('')
   })
 
-  test('the query in the header of migration 0055 finds an id that is named twice, and only that one', async () => {
+  test('the query in the header of migration 0056 finds an id that is named twice, and only that one', async () => {
     const w = await both({ live: false })
     const query = auditQuery()
     // The account's Monad row carries the same passkey: one account, named once.
@@ -642,6 +851,9 @@ describe("a credential named anywhere is no other account's, whatever the flag s
     w.recovery(K3)
     const twice = () => (w.h.db.raw.query(query).all() as { credential_id: string }[]).map((r) => r.credential_id)
     expect(twice()).toEqual([])
+    const view = (w.h.db.raw.query("SELECT sql FROM sqlite_master WHERE name = 'credential_names'").get() as { sql: string }).sql
+    w.unguarded()
+    w.h.db.raw.exec(view)
     w.second(K1, 'other')
     expect(twice()).toEqual([K1.credentialId])
     w.second(K3, 'third')

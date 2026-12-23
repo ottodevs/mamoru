@@ -7,7 +7,9 @@ import { v4RemoteFromSpec } from '@mamoru/account/remote'
 import { accountSecurity, type SecurityStatus } from '@mamoru/account/security'
 import { ONE_AUTH_V4_REMOTE } from '@mamoru/policy'
 import { monadRegistry } from '@mamoru/registry'
-import { approvingPasskeys, withCredentials } from '../../src/api/accounts/approver.ts'
+import { approvingPasskeys, scopesForOperators, withCredentials } from '../../src/api/accounts/approver.ts'
+import { settleRemoval } from '../../src/api/accounts/owner-removal.ts'
+import { readOpsFlagState } from '../../src/api/ops-flags.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { register } from './helpers.ts'
 import { approval, K1, K2, K3, SHARED, world } from './second-passkey-world.ts'
@@ -309,27 +311,48 @@ describe('recording a second passkey once it signs in', () => {
 
   test('flag off, before the table of recoveries exists: recorded as before', async () => {
     const w = await both()
+    w.unguarded()
     w.h.db.raw.exec('DROP TABLE guardian_recovery_challenges')
     expect((await w.post('/second-passkey', { credentialId: 'A'.repeat(22), ...key(K2) })).status).toBe(200)
   })
 })
 
-describe('removing the passkey the account was created with', () => {
-  test('K2 removes K1 on Base; K1 cannot remove itself; flag off nobody can', async () => {
-    const w = await both({ live: true, any: true })
-    expect((await w.post('/signers/remove/prepare', { owner: SHARED }, { hint: K1.credentialId })).body.code).toBe('SIGNER_REMOVE_SELF')
-    expect((await w.post('/signers/remove/prepare', { owner: K2.proxy }, { hint: K2.credentialId })).body.code).toBe('SIGNER_REMOVE_SELF')
-    const p = await w.post('/signers/remove/prepare', { owner: SHARED }, { hint: K2.credentialId })
-    expect([p.status, p.body.credentialIds]).toEqual([200, [K2.credentialId]])
+/** K1 is gone from the home and Mamoru knows: what a removal of it leaves, as T4 and T5 will allow one, and as a recovery does. */
+async function k1Gone(w: W): Promise<string> {
+  w.h.db.raw.query("INSERT INTO account_owner_removals (account_key, owner, owners_before, state, named_at, updated_at) VALUES (?, ?, ?, 'named', 'x', 'x')").run(w.id.accountKey, SHARED, JSON.stringify([K2.proxy, SHARED]))
+  w.chain[8453] = { owners: [K2.proxy], nonce: 4n }
+  const row = w.h.db.raw.query('SELECT * FROM accounts WHERE account_key = ?').get(w.id.accountKey) as AccountRow
+  expect(await settleRemoval(w.h.env, w.chainFetch, row, 'x')).toEqual({ state: 'done' })
+  return (await w.signIn(K2)).cookie!
+}
+
+describe('removing a passkey', () => {
+  test('the one the account was created with stays for now, whoever asks and with a reason: a Safe not created yet would have it', async () => {
+    for (const monad of [false, true]) {
+      const w = await both({ live: true, any: true })
+      if (monad) w.monad([K2.proxy, SHARED])
+      const r = await w.post('/signers/remove/prepare', { owner: SHARED }, { hint: K2.credentialId })
+      expect([r.status, r.body]).toEqual([409, { error: 'Your first passkey cannot be removed yet. On a network your account has not used so far, your account would still open with it. Your other signers keep working.', code: 'SIGNER_FIRST_PASSKEY' }])
+      expect((await w.post('/signers/remove/prepare', { owner: SHARED }, { hint: K1.credentialId })).body).toEqual(SELF)
+      expect(posts(w)).toEqual([])
+      expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM account_owner_removals').get()).toEqual({ n: 0 })
+    }
     const off = await both()
-    expect((await off.post('/signers/remove/prepare', { owner: SHARED }, { hint: K2.credentialId })).body.code).toBe('SIGNER_REMOVE_SELF')
+    expect((await off.post('/signers/remove/prepare', { owner: SHARED }, { hint: K2.credentialId })).body).toEqual(SELF)
+  })
+
+  test('K1 removes K2 on Base; K2 cannot remove itself', async () => {
+    const w = await both({ live: true, any: true })
+    expect((await w.post('/signers/remove/prepare', { owner: K2.proxy }, { hint: K2.credentialId })).body).toEqual(SELF)
+    const p = await w.post('/signers/remove/prepare', { owner: K2.proxy }, { hint: K1.credentialId })
+    expect([p.status, p.body.credentialIds]).toEqual([200, [K1.credentialId]])
   })
 
   test('its approval names a credential of the account, or nothing is sent', async () => {
     const w = await both({ live: true, any: true })
-    const p = await w.post('/signers/remove/prepare', { owner: SHARED }, { hint: K2.credentialId })
+    const p = await w.post('/signers/remove/prepare', { owner: K2.proxy }, { hint: K1.credentialId })
     const n = w.calls.length
-    expect((await w.post('/signers/remove', { owner: SHARED, ...approval(K3, p.body) })).body).toEqual(REFUSED)
+    expect((await w.post('/signers/remove', { owner: K2.proxy, ...approval(K3, p.body) })).body).toEqual(REFUSED)
     expect(w.calls.length).toBe(n)
     expect(w.epoch()).toBe(0)
   })
@@ -340,27 +363,25 @@ describe('removing the passkey the account was created with', () => {
     expect(posts(w)).toEqual([])
   })
 
-  test('nor at the submit: a prepare for K2, approved with the passkey that goes, is not sent', async () => {
+  test('nor at the submit: a prepare for K1, approved with the passkey that goes, is not sent', async () => {
     const w = await both({ live: true, any: true })
-    const p = await w.post('/signers/remove/prepare', { owner: SHARED }, { hint: K2.credentialId })
+    const p = await w.post('/signers/remove/prepare', { owner: K2.proxy }, { hint: K1.credentialId })
     const n = w.calls.length
-    // By its name, and by naming none (the creation passkey).
-    for (const as of [K1.credentialId, null]) expect((await w.post('/signers/remove', { owner: SHARED, ...approval(K1, p.body, as) })).body).toEqual(SELF)
+    expect((await w.post('/signers/remove', { owner: K2.proxy, ...approval(K2, p.body) })).body).toEqual(SELF)
     expect([w.calls.length, w.epoch()]).toEqual([n, 0])
-    expect((await w.post('/signers/remove', { owner: SHARED, ...approval(K2, p.body) })).status).toBe(200)
+    expect((await w.post('/signers/remove', { owner: K2.proxy, ...approval(K1, p.body) })).status).toBe(200)
   })
 
   test('nor on the next network: not sent, and its hold is still there to approve', async () => {
     const w = await both({ live: true, any: true })
-    const p = await w.post('/signers/remove/prepare', { owner: SHARED }, { hint: K2.credentialId })
-    const cookie = (await w.post('/signers/remove', { owner: SHARED, ...approval(K2, p.body) })).cookie!
-    // K1 was a created owner: the app refuses to remove it with other Safes there, so this one appears after.
+    const cookie = await k1Gone(w)
     w.chain[1] = { owners: [K2.proxy, SHARED], nonce: 0n }
     const f = await w.post('/backup-owner/follow', { chainId: 1 }, { cookie, hint: K1.credentialId })
     const tx = f.body.prepared as { credentialIds: string[]; prepareId: string; safeTxHash: string }
     expect([f.body.state, tx.credentialIds]).toEqual(['sign', [K2.credentialId]])
     const n = w.calls.length
     const hold = () => (w.h.db.raw.query('SELECT state FROM backup_follow_holds').get() as { state: string }).state
+    // By its name, and by naming none (the creation passkey).
     for (const as of [K1.credentialId, null]) expect((await w.post('/backup-owner/follow/submit', { chainId: 1, ...approval(K1, tx, as) }, { cookie })).body).toEqual(SELF)
     expect([w.calls.length, hold()]).toEqual([n, 'prepared'])
     expect((await w.post('/backup-owner/follow/submit', { chainId: 1, ...approval(K3, tx) }, { cookie })).body).toEqual(REFUSED)
@@ -370,16 +391,61 @@ describe('removing the passkey the account was created with', () => {
   })
 })
 
-describe('the next network, where only the passkey that goes may approve', () => {
-  test('approve_any_passkey for the Base Safe alone: K1 is not asked to remove itself on Monad', async () => {
+describe('an account whose first passkey is gone approves with the others, whatever approve_any_passkey says', () => {
+  for (const [name, scope] of [['off', null], ['on for others', 'someone-else']] as const)
+    test(`${name}: K2 approves on Base and on Monad, and the operators are told the account is in scope`, async () => {
+      const w = await both({ live: true })
+      if (scope) w.flag('approve_any_passkey', true, scope)
+      const served = async () => scopesForOperators(w.h.db, await readOpsFlagState(w.h.db))
+      expect((await transfer(w, K2.credentialId)).body.ownerTx).toMatchObject({ credentialIds: [K1.credentialId] })
+      expect((await served()).approve_any_passkey).toEqual(scope ? [scope] : undefined)
+      const cookie = await k1Gone(w)
+      expect((await served()).approve_any_passkey).toEqual([...(scope ? [scope] : []), w.id.accountKey])
+      const p = await w.post('/transfer/prepare', { to: TO, amountUsdc: '1' }, { cookie, hint: K2.credentialId })
+      expect([p.status, txOf(p).credentialIds]).toEqual([200, [K2.credentialId]])
+      const sent = await w.post('/transfer', approval(K2, txOf(p)), { cookie })
+      expect([sent.status, sent.body.by]).toEqual([200, K2.proxy])
+      w.monad([K2.proxy, SHARED])
+      const f = await w.post('/backup-owner/follow', { chainId: 143 }, { cookie, hint: K2.credentialId })
+      expect([f.body.state, (f.body.prepared as { credentialIds: string[] }).credentialIds]).toEqual(['sign', [K2.credentialId]])
+    })
+
+  test('the scope the operators read is left as it is for everyone, and while second passkeys do not sign in', async () => {
     const w = await both({ live: true })
-    w.flag('approve_any_passkey', true, w.address.toLowerCase())
-    const p = await w.post('/signers/remove/prepare', { owner: SHARED }, { hint: K2.credentialId })
-    const cookie = (await w.post('/signers/remove', { owner: SHARED, ...approval(K2, p.body) })).cookie!
-    w.monad([K2.proxy, SHARED])
+    await k1Gone(w)
+    const served = async () => scopesForOperators(w.h.db, await readOpsFlagState(w.h.db))
+    w.flag('approve_any_passkey', true, '*')
+    expect((await served()).approve_any_passkey).toBeNull()
+    w.flag('approve_any_passkey', false)
+    w.flag('second_passkey_live', false)
+    expect(await served()).toEqual({})
+  })
+})
+
+describe('who approves cannot be read: 503 and nothing sent, never "the creation passkey"', () => {
+  test('every prepare and every submit', async () => {
+    const w = await both({ live: true, any: true })
+    const p = await transfer(w, K2.credentialId)
+    const rm = await w.post('/signers/remove/prepare', { owner: K2.proxy }, { hint: K1.credentialId })
     const n = posts(w).length
-    expect((await w.post('/backup-owner/follow', { chainId: 143 }, { cookie, hint: K2.credentialId })).body).toEqual({ error: 'None of your other passkeys can approve on Monad yet, so this signer stays there. Nothing was sent.', code: 'SIGNER_NOT_OWNER' })
+    for (const broken of [/ops_flag/, /SELECT credential_id, x, y FROM second_passkeys/]) {
+      w.fail(broken)
+      for (const [path, body] of [
+        ['/transfer/prepare', { to: TO, amountUsdc: '1' }],
+        ['/transfer', approval(K2, txOf(p))],
+        ['/guardian/cancel/prepare', {}],
+        ['/guardian/cancel', approval(K2, txOf(p))],
+        ['/guardian/remove/prepare', { guardian: FILE }],
+        ['/signers/remove/prepare', { owner: K2.proxy }],
+        ['/signers/remove', { owner: K2.proxy, ...approval(K1, rm.body) }],
+      ] as const) {
+        const r = await w.post(path, body)
+        expect([path, r.status, r.body]).toEqual([path, 503, { error: 'Mamoru could not read who approves for your account just now. Nothing was sent. Try again.', code: 'SIGNER_NOT_READ' }])
+      }
+    }
     expect(posts(w).length).toBe(n)
+    w.fail(null)
+    expect((await w.post('/transfer', approval(K2, txOf(p)))).status).toBe(200)
   })
 })
 

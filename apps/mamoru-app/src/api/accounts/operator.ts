@@ -487,6 +487,9 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const env = c.env
     const operatorUrl = operatorUrlFor(env, row.chain_id)
     if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return unavailable(c)
+    // otto/mamoru#613 (spec 018 RC-02, RC-07): a prepare is for the passkey that will approve it, a submit for the one it
+    // names. With the flag off neither says anything and this is one call, as before.
+    const approvals = method === 'POST' ? await approvalsOf(c, row, 'owner') : null
     // Spec 014 RH-11: the Base fence first; the Monad operator is asked to prepare only behind it.
     if (method === 'POST' && row.chain_id !== BASE && c.req.path.endsWith('/return-home/prepare')) {
       const refused = await fenceFirst(c, row)
@@ -514,9 +517,6 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
         return (await opts.fallback?.(c, row)) ?? unavailable(c)
       }
     }
-    // otto/mamoru#613 (spec 018 RC-02, RC-07): a prepare is for the passkey that will approve it, a submit for the one it
-    // names. With the flag off neither says anything and this is one call, as before.
-    const approvals = method === 'POST' ? await approvalsOf(c, row, 'owner') : null
     const preparing = c.req.path.endsWith('/prepare')
     const approver = preparing ? undefined : approverNamed(c, approvals, approvals ? credentialNamed(body) : undefined)
     if (approver instanceof Response) return approver

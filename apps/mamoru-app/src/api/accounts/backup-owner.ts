@@ -13,11 +13,11 @@ import { BASE, chainReady, ownedSleeve } from '../sleeves.ts'
 import { FUNDING_RPC_TIMEOUT_MS, fundingRpcUrls, ReadError, rpc, rpcQuantity } from './chain-funding.ts'
 import { MAX_PROVIDERS, type ChainFetch } from './other-chains.ts'
 import { ownerRpcUrls } from './safe-owners.ts'
-import { answerWithCredentials, approvalsOf, approverNamed, approverOfRemoval, approvingPasskeys, hintedOwner, prepareFor, removesItself, withCredentials, withoutOwner, type Approvals, type ApproverKey } from './approver.ts'
+import { answerWithCredentials, approvalsOf, approverNamed, approverOfRemoval, approvingPasskeys, hintedOwner, ownerThatSigned, prepareFor, removesItself, withCredentials, withoutOwner, type Approvals, type ApproverKey } from './approver.ts'
 import { ownerSetRow, readSafeOwners, settleOwnerSet } from './owner-set.ts'
 import { ownersOf, type AccountRow } from './store.ts'
-import { preparedRemoveMismatch, recordRemoval, removalOf, settleRemoval } from './owner-removal.ts'
-import { keptForRemoval, sessionEpochOf } from './session-owners.ts'
+import { homeNow, preparedRemoveMismatch, recordRemoval, removalOf, settleRemoval } from './owner-removal.ts'
+import { heldOf, keeps, keptForRemoval } from './session-owners.ts'
 import { withUnusableOwners } from './guardian.ts'
 import { removalVerdict, type SecurityStatus } from '@mamoru/account/security'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
@@ -891,8 +891,11 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const r = await operatorPost(c, row, 'backup-owner', JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature, namedRemove: named.owner }), lost, approver)
     if (r instanceof Response) return r
     if (r.status === 200) {
-      const chain = await readSafeOwners(chainFetch, fundingRpcUrls(c.env, row.chain_id), row.address as Address)
-      if (chain && sameOwners(chain, named.after)) {
+      const home = await homeNow(c.env, chainFetch, row).catch((e) => {
+        console.error('home owners not read', e instanceof Error ? e.message : String(e))
+        return null
+      })
+      if (home && sameOwners(home.owners, named.after)) {
         let txHash: string | null = null
         try {
           const d = JSON.parse(r.text) as { txHash?: unknown }
@@ -901,15 +904,21 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
           txHash = null
         }
         try {
-          const { sessionsEnded } = await recordRemoval(c.env.DB, row, named.owner, named.after, c.var.now().toISOString(), txHash)
+          const { epoch } = await recordRemoval(c.env.DB, row, named.owner, { owners: named.after, block: home.block }, c.var.now().toISOString(), txHash)
           // otto/mamoru#613 (spec 018 RC-09): every other device signs in again; the one whose approval the operator just
-          // checked goes on, also when another request saw the owner gone and ended the sessions first.
-          if (sessionsEnded || approvals) c.var.auth.keep(row.user_id, await sessionEpochOf(c.env.DB, row.user_id))
+          // checked goes on, at the epoch this removal raised and no later one. When another request saw the owner gone and
+          // ended the sessions first, only while the passkey that approved is still an owner by what that request left.
+          if (epoch !== null) c.var.auth.keep(row.user_id, epoch)
+          else if (approvals) {
+            const left = await heldOf(c.env.DB, row.account_key)
+            const by = ownerThatSigned(approvals, named.before, body.credentialId)
+            if (left && by && keeps(left, by)) c.var.auth.keep(row.user_id, left.epoch)
+          }
         } catch (e) {
           // It ran on chain: a record that failed is no answer to the owner. Still named, so the next reader settles it.
           console.error(`signer removal of ${row.account_key} not recorded yet: ${e instanceof Error ? e.message : String(e)}`)
         }
-      } else console.error(`signer removal of ${row.account_key} not recorded yet: the home holds ${chain?.join(',') ?? 'no answer'}`)
+      } else console.error(`signer removal of ${row.account_key} not recorded yet: the home holds ${home?.owners.join(',') ?? 'no answer'}`)
     }
     return pass(r)
   })

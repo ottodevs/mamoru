@@ -5,6 +5,7 @@ import type { AppEnv } from './context.ts'
 import type { Db } from './env.ts'
 import { ConfigError, liveFunds, readSettings, walletConnectProjectId } from './env.ts'
 import { apiError } from './errors.ts'
+import { ApproversUnread } from './accounts/approver.ts'
 import { DeviceSessionAuth } from './auth/device-session.ts'
 import { renewalEpoch } from './accounts/session-owners.ts'
 import { signIn } from './auth/routes.ts'
@@ -166,6 +167,8 @@ export function createApp(options: AppOptions = {}) {
   app.all('/kitchen', kitchenOnBeta)
   app.onError((err, c) => {
     console.error('api error', err instanceof Error ? err.message : String(err))
+    // otto/mamoru#613: asked before anything goes to an operator, so nothing was sent.
+    if (err instanceof ApproversUnread) return apiError(c, 503, 'Mamoru could not read who approves for your account just now. Nothing was sent. Try again.', 'SIGNER_NOT_READ')
     return apiError(c, 500, 'Something failed on our side. Try again.')
   })
   return app

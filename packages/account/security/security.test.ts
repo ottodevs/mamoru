@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { getAddress } from 'viem'
 import type { GuardianStatusJson } from '../guardian/index.ts'
 import { accountSecurity, removalVerdict, securityNotice, signersOf } from './index.ts'
 
@@ -147,6 +148,15 @@ describe('signer removal verdict', () => {
 
   test('the primary passkey never removes itself', () => {
     expect(code(removalVerdict(status({ owners: [WALLET, SIGNER], guardians: [FILE] }), SIGNER, { kind: 'owner', address: SIGNER }, false))).toBe('SIGNER_REMOVE_SELF')
+  })
+
+  test('the passkey the account was created with stays for now, whichever passkey asks (otto/mamoru#613)', () => {
+    const s = status({ owners: [PASSKEY2, WALLET, SIGNER], guardians: [FILE] })
+    for (const others of [false, true]) expect(code(removalVerdict(s, PASSKEY2, { kind: 'owner', address: SIGNER }, others))).toBe('SIGNER_FIRST_PASSKEY')
+    expect(code(removalVerdict(s, PASSKEY2, { kind: 'owner', address: getAddress(SIGNER) }, false))).toBe('SIGNER_FIRST_PASSKEY')
+    // Gone already (a recovery replaced it): it is not on the account, which is the plainer reason.
+    expect(code(removalVerdict(status({ owners: [PASSKEY2, WALLET] }), PASSKEY2, { kind: 'owner', address: SIGNER }, false))).toBe('SIGNER_ABSENT')
+    expect(code(removalVerdict(s, PASSKEY2, { kind: 'owner', address: WALLET }, false))).toBe('ok')
   })
 
   test('refused when it would leave one way in: the only second signer without a file, the only file without a second signer', () => {

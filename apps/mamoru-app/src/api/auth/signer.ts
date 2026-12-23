@@ -7,7 +7,7 @@ import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import { apiError } from '../errors.ts'
 import { ownerRpcUrls, readOwnersTwice, type OwnersAnswer } from '../accounts/safe-owners.ts'
-import { sessionsUnder } from '../accounts/session-owners.ts'
+import { sessionsUnder, type Seen } from '../accounts/session-owners.ts'
 import { advanceSignCount, markPasskeyVerified, ownersOf, recordPasskeyFlags, type AccountRow } from '../accounts/store.ts'
 import { advanceRecoveredSignCount, bindRecovered } from '../recovery/binding.ts'
 import { DECOY_KEY } from './webauthn.ts'
@@ -32,9 +32,9 @@ type Named = { kind: 'creation' | 'second' | 'recovery'; account_key: string; x:
 
 /**
  * `row`: the account with this passkey's key, credential id and counter in its passkey fields. `epoch`: the user's, read
- * before the owners. `owners`: the home's, as two providers said; null when it is not deployed, or when they did not agree.
+ * before the owners. `seen`: the home's owners, as two providers said; null when it is not deployed, or when they did not agree.
  */
-export type Signer = { kind: Named['kind']; row: AccountRow; epoch: number; owners: Address[] | null; nonce: string | null; bound: boolean }
+export type Signer = { kind: Named['kind']; row: AccountRow; epoch: number; seen: Seen | null; nonce: string | null; bound: boolean }
 
 /**
  * The account `credentialId` signs in to, or null. `unread`: the owners could not be read, by anyone (`all`), or no two
@@ -59,7 +59,7 @@ export async function signerOf(c: Context<AppEnv>, credentialId: string): Promis
     .prepare('SELECT a.*, (SELECT MAX(session_epoch) FROM accounts WHERE user_id = a.user_id) AS user_epoch FROM accounts a WHERE a.account_key = ? AND a.chain_id = ? AND a.remote_json IS NULL')
     .bind(named?.account_key ?? '', chainId)
     .first<AccountRow & { user_epoch: number }>()
-  const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, account?.address ?? NO_HOME)
+  const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, account?.address ?? NO_HOME, account?.session_owners_block ?? 0)
   if (read.kind === 'unread' && !read.differ) return { signer: null, unread: 'all' }
 
   // The signer is derived with or without an account, from the decoy key when there is none.
@@ -83,7 +83,7 @@ export async function signerOf(c: Context<AppEnv>, credentialId: string): Promis
   // What the row keeps about its own passkey (copies, transports) says nothing about another one.
   const own = named.kind === 'creation' ? {} : { passkey_backup_eligible: null, passkey_backed_up: null, passkey_transports: null }
   const row: AccountRow = { ...stored, ...own, passkey_credential_id: credentialId, passkey_x: named.x, passkey_y: named.y, passkey_sign_count: named.count }
-  return { signer: { kind: named.kind, row, epoch: user_epoch, owners: read.kind === 'safe' ? read.owners : null, nonce: named.nonce, bound: named.bound === 1 }, unread: read.kind === 'unread' && 'home' }
+  return { signer: { kind: named.kind, row, epoch: user_epoch, seen: read.kind === 'safe' ? read : null, nonce: named.nonce, bound: named.bound === 1 }, unread: read.kind === 'unread' && 'home' }
 }
 
 /** RC-09: the one answer when the owners could not be read, whoever asks. */
@@ -94,7 +94,7 @@ export const tryAgain = (c: Context) => apiError(c, 503, 'Mamoru could not read 
  * allowed under are compared with the ones the open sessions were issued under (accounts/session-owners.ts), so a signer
  * that is gone loses its sessions now. Null: that could not be done, and no session is opened.
  */
-export const epochFor = async (db: Db, s: Signer): Promise<number | null> => (s.owners ? sessionsUnder(db, { ...s.row, epoch: s.epoch }, s.owners, true) : s.epoch)
+export const epochFor = async (db: Db, s: Signer): Promise<number | null> => (s.seen ? sessionsUnder(db, { ...s.row, epoch: s.epoch }, s.seen, true) : s.epoch)
 
 /** Each passkey has its own signature counter: one that signs in never holds another back. */
 export function advanceSigner(db: Db, s: Signer, decided: boolean): (count: number) => Promise<boolean> {
