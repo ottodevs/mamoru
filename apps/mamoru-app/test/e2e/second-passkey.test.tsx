@@ -258,7 +258,7 @@ describe('the signer this device is', () => {
     expect([deviceSigner(s, C2), deviceSigner(s, C1), deviceSigner(s, 'x'), deviceSigner(s, undefined)]).toEqual([SECOND, PASSKEY_SIGNER, null, null])
     expect(deviceSigner(status({}), C2)).toBe(PASSKEY_SIGNER)
     // Base could not be read and another network could: who this device is on Base is not known.
-    expect(deviceSigner(status({ passkeysOn: [first(1)] }), C2)).toBeNull()
+    expect([deviceSigner(status({ passkeysOn: [first(1)] }), C2), deviceSigner(status({ passkeysOn: [] }), C2)]).toEqual([null, null])
   })
 
   test('approve_any_passkey off, signed in with the second passkey: the first one is not called this device\'s', () =>

@@ -181,8 +181,8 @@ export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_
 }
 
 /** RC-07: the status with the passkeys that approve on each Safe now; a status that is not a deployed Safe's passes as it came. */
-function withPasskeysOn(r: { status: number; text: string; type: string }, passkeysOn: PasskeysOnSafe[]): { status: number; text: string; type: string } {
-  if (!passkeysOn.length) return r
+function withPasskeysOn(r: { status: number; text: string; type: string }, passkeysOn: PasskeysOnSafe[] | null): { status: number; text: string; type: string } {
+  if (!passkeysOn) return r
   try {
     const body = JSON.parse(r.text) as { state?: unknown }
     return body?.state === 'deployed' ? { ...r, text: JSON.stringify({ ...body, passkeysOn }) } : r

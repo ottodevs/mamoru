@@ -636,6 +636,35 @@ describe('RCS-63: a signer that is gone, however it went, ends the sessions when
     expect((await w.session(k1)).setCookie).toContain('__Host-mamoru_session=')
   })
 
+  test('two that agree at different blocks: the owners are kept at the lower one', async () => {
+    const w = await both()
+    w.broken.set('base-rpc2', { owners: [K2.proxy, SHARED], behind: 5 })
+    await w.signIn(K1)
+    expect([w.kept(), w.keptAt()]).toEqual([lower(K2.proxy, SHARED), 95])
+  })
+
+  test('providers behind from before a signer was added show the set its removal would leave: nothing is settled, nobody is signed out', async () => {
+    const w = await both({ any: true })
+    await w.signIn(K1)
+    w.chain[8453] = { owners: [WALLET, K2.proxy, SHARED], nonce: 4n }
+    const k1 = (await w.signIn(K1)).cookie!
+    expect(w.keptAt()).toBe(110)
+    w.h.db.raw.query('UPDATE account_owner_sets SET owners_json = ?').run(JSON.stringify([WALLET, K2.proxy, SHARED]))
+    expect((await w.post('/signers/remove/prepare', { owner: WALLET }, { cookie: k1, hint: K1.credentialId })).status).toBe(200)
+    late(w, [K2.proxy, SHARED])
+    await w.guardian(k1)
+    expect([w.epoch(), w.kept(), w.h.db.raw.query('SELECT state FROM account_owner_removals').get()]).toEqual([0, lower(WALLET, K2.proxy, SHARED), { state: 'named' }])
+  })
+
+  test('the kept set came back to what it was while a reader held an older answer: that answer ends nothing', async () => {
+    const { w } = await open()
+    const held = (await heldOf(w.h.db, w.id.accountKey))!
+    // K1 went at 105 and was added again at 120, both seen by others; this one read at 110.
+    await sessionsUnder(w.h.db, held, seen(105, K2.proxy), false)
+    await sessionsUnder(w.h.db, (await heldOf(w.h.db, w.id.accountKey))!, seen(120, K2.proxy, SHARED), false)
+    expect([await sessionsUnder(w.h.db, held, seen(110, K2.proxy), false), w.epoch(), w.kept(), w.keptAt()]).toEqual([1, 1, lower(K2.proxy, SHARED), 120])
+  })
+
   test('two up to date win over one that is behind, whichever it is', async () => {
     for (const lagging of [1, 2, 3]) {
       const w = await both({ providers: 3 })
@@ -798,7 +827,10 @@ describe("a credential named anywhere is no other account's, whatever the flag s
       expect(recovery(id)).toThrow(TAKEN)
       // Nor by a change of a row that is there.
       if (id !== K1.credentialId) expect(() => raw.query('UPDATE accounts SET passkey_credential_id = ? WHERE account_key = ?').run(id, w.id.accountKey)).toThrow(TAKEN)
-      if (id !== K2.credentialId) expect(() => second(w.id.accountKey, K2.proxy.toLowerCase(), id)).toThrow(TAKEN)
+      if (id !== K2.credentialId) {
+        expect(() => second(w.id.accountKey, K2.proxy.toLowerCase(), id)).toThrow(TAKEN)
+        expect(() => raw.query('UPDATE second_passkeys SET credential_id = ?').run(id)).toThrow(TAKEN)
+      }
     }
     expect(raw.query('SELECT (SELECT COUNT(*) FROM accounts) AS accounts, (SELECT COUNT(*) FROM onboarding_pending) AS pending, (SELECT COUNT(*) FROM second_passkeys) AS second').get()).toEqual({ accounts: 1, pending: 0, second: 1 })
     // What the Workers write every day: the account's row on another network, its second passkey recorded again or with the

@@ -370,9 +370,10 @@ export function hintedOwner(a: Approvals | null, owners: readonly Address[]): Ad
  * `counted`: the owners (lowercase) that are a passkey able to approve on every one of them, so each counts as a way to
  * sign; one that is missing on a Safe, or on one that could not be read, does not. Null while the flag is off, or when it
  * cannot be read. `onHome`: the home's owners, when the caller has just read them; when only the creation passkey approves
- * for the account, that is said for the home alone, so the app does not take it for the one that signed in.
+ * for the account, that is said for the home alone, so the app does not take it for the one that signed in. `perSafe` null:
+ * the account has no other passkey, and there is nothing to tell apart.
  */
-export async function approvingPasskeys(c: Context<AppEnv>, home: AccountRow, onHome?: OwnersRead): Promise<{ perSafe: PasskeysOnSafe[]; counted: Set<string> } | null> {
+export async function approvingPasskeys(c: Context<AppEnv>, home: AccountRow, onHome?: OwnersRead): Promise<{ perSafe: PasskeysOnSafe[] | null; counted: Set<string> } | null> {
   const db = c.env.DB
   let state: OpsFlagState | null
   try {
@@ -389,7 +390,8 @@ export async function approvingPasskeys(c: Context<AppEnv>, home: AccountRow, on
     const passkeys = await passkeysOf(db, home)
     const named = (can: ReturnType<typeof approving>) => can.map((p) => ({ owner: p.owner.toLowerCase(), credentialId: p.passkey.credentialId }))
     if (passkeys.length < 2 || ![home, ...elsewhere].every((r) => approvesAny(flags, home, r))) {
-      return { perSafe: passkeys.length > 1 && onHome?.kind === 'safe' ? [{ chainId: BASE, passkeys: named(approving(home, [creationOf(home)], onHome)) }] : [], counted: new Set() }
+      const one = onHome?.kind === 'safe' ? [{ chainId: BASE, passkeys: named(approving(home, [creationOf(home)], onHome)) }] : []
+      return { perSafe: passkeys.length > 1 ? one : null, counted: new Set() }
     }
     // The Safe on Ethereum is at the home's address and has no row; once an owner change was prepared there, it exists.
     const onEthereum = !!(await db.prepare('SELECT 1 AS k FROM backup_follow_holds WHERE account_key = ? AND chain_id = 1').bind(home.account_key).first<{ k: number }>())

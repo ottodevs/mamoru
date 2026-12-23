@@ -86,7 +86,7 @@ const subOf = (s: Signer, missing: number[]) =>
  * cannot remove itself. Null: this device's passkey is not one of them, so none of the list is called yours.
  */
 export function deviceSigner(status: SecurityStatus, credential: string | undefined): string | null {
-  if (!status.passkeysOn?.length) return PASSKEY_SIGNER
+  if (!status.passkeysOn) return PASSKEY_SIGNER
   const home = status.passkeysOn.find((s) => s.chainId === 8453)
   return home?.passkeys.find((p) => p.credentialId === credential)?.owner.toLowerCase() ?? null
 }

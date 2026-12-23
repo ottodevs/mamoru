@@ -274,6 +274,28 @@ describe('RC-08: when a second passkey counts', () => {
     expect([security(now).secondSigner, security(now).partial]).toEqual([true, undefined])
   })
 
+  test('providers behind the block the owners are known at: a passkey that went is not listed, nor asked for', async () => {
+    const w = await both({ live: true, any: true })
+    const row = () => w.h.db.raw.query('SELECT * FROM accounts WHERE account_key = ?').get(w.id.accountKey) as AccountRow
+    const c = { env: w.h.env, var: { chainFetch: w.chainFetch } } as never
+    const cookie = await k1Gone(w)
+    const now = [{ chainId: 8453, passkeys: [{ owner: K2.proxy.toLowerCase(), credentialId: K2.credentialId }] }]
+    expect((await approvingPasskeys(c, row()))?.perSafe).toEqual(now)
+    for (const p of ['base-rpc1', 'base-rpc2']) w.broken.set(p, { owners: [K2.proxy, SHARED], behind: 10 })
+    // Not read, so nobody is said to approve there; the prompt is for the one the operator took.
+    expect((await approvingPasskeys(c, row()))?.perSafe).toEqual([])
+    expect((await w.guardian(cookie)).body.passkeysOn).toEqual([])
+    const p = await w.post('/transfer/prepare', { to: TO, amountUsdc: '1' }, { cookie, hint: K2.credentialId })
+    expect(txOf(p).credentialIds).toEqual([K2.credentialId])
+  })
+
+  test('approve_any_passkey off for the account: the status names the first passkey on Base, so the app knows which one it is', async () => {
+    const w = await both({ live: true })
+    const st = (await w.guardian()).body
+    expect(st.passkeysOn).toEqual([{ chainId: 8453, passkeys: [{ owner: SHARED.toLowerCase(), credentialId: K1.credentialId }] }])
+    expect(st.unusableOwners).toEqual([K2.proxy.toLowerCase()])
+  })
+
   test('with no Safe on Ethereum, Base is enough; a Monad Safe without it is not', async () => {
     const w = await both({ live: true, any: true })
     expect((await w.guardian()).body.unusableOwners).toEqual([])
@@ -426,6 +448,9 @@ describe('an account whose first passkey is gone approves with the others, whate
       const w = await both({ live: true })
       if (scope) w.flag('approve_any_passkey', true, scope)
       const served = async () => scopesForOperators(w.h.db, await readOpsFlagState(w.h.db))
+      // Its owners are kept from its first sign-in, the first passkey among them: not in scope for that.
+      await w.signIn(K1)
+      expect(w.kept()).toContain(SHARED.toLowerCase())
       expect((await transfer(w, K2.credentialId)).body.ownerTx).toMatchObject({ credentialIds: [K1.credentialId] })
       expect((await served()).approve_any_passkey).toEqual(scope ? [scope] : undefined)
       const cookie = await k1Gone(w)
