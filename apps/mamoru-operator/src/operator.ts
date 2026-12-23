@@ -7895,9 +7895,9 @@ export class Operator {
     const approver = await this.approverForSend(live, p)
     if (approver.refusal) return this.settleRetried(acc, op, approver.refusal.code) ? undefined : this.failOwner(acc, op, approver.refusal.code)
     if (approver.create) {
-      // Never paid unreserved: its proxy had code when the gas was reserved, so this answer is from a node behind.
-      if (!signerGas) throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
-      if (!(await this.createSigner(approver.create, spent))) return this.failOwner(acc, op, 'SIGNER_CREATE_FAILED')
+      // Never paid unreserved: with no gas reserved its proxy had code then, so this answer is from a node behind, waited for
+      // like one right after the creation (the Safe may just have been deployed for this approval: it is not dropped for it).
+      if (signerGas && !(await this.createSigner(approver.create, spent))) return this.failOwner(acc, op, 'SIGNER_CREATE_FAILED')
       if (!(await signerSeen(this.client, approver.create, this.cfg.registry, this.pause))) throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
     }
     // otto/mamoru#140 (part 1 #5): the nonce is read before the top-up, not after it, so a Safe whose nonce moved since

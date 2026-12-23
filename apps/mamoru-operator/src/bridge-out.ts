@@ -260,6 +260,16 @@ export const L1_HANDLE_OPS_GAS = 1_400_000n
 /** The operator's Ethereum bundler answers eth_sendUserOperation after the bundle's receipt (~1-3 blocks). */
 export const L1_BUNDLER_TIMEOUT_MS = 180_000
 /**
+ * otto/mamoru#613: how often a userOp is handed over again when the bundler refuses it in validation right after the
+ * approving passkey's proxy was created. It validates on its own node, which can be a block or two behind the one that
+ * showed the proxy; the whole of it was simulated with the proxy before anything was paid.
+ */
+const BUNDLER_BEHIND_TRIES = 4
+const BUNDLER_BEHIND_MS = 6_000
+/** The bundler refused the userOp in validation (ERC-7769 codes -32500..-32507), and not as a duplicate or for its nonce. */
+const refusedInValidation = (e: unknown): e is RpcRefused =>
+  e instanceof RpcRefused && e.method === 'eth_sendUserOperation' && e.code <= -32500 && e.code >= -32507 && !/already|known|duplicate|exists|AA25|nonce/i.test(e.detail)
+/**
  * otto/mamoru#513: what the Ethereum relayer must hold for two moves, the level its low-balance page is sized on. Every
  * send is refused above MAX_GAS_PRICE_WEI and needs the relayer to hold its gas at twice the price read (affordable),
  * so the need is two moves at the lower of the price and that ceiling: above it nothing is sent, and more ETH would
@@ -1108,7 +1118,7 @@ export class BridgeOut {
     this.write(ctx.accountKey, route)
     this.sending = { accountKey: ctx.accountKey, route }
     try {
-      const sent = await aa.bundler.send(op)
+      const sent = await this.handOver(aa, op, !!now.create)
       if (sent.toLowerCase() !== hash.toLowerCase()) logErr(`[bridge-out] ${ctx.accountKey.slice(0, 8)}: bundler answered another userOp hash`, sent)
       route.state = 'unconfirmed'
       const until = this.now() + USEROP_WAIT_MS
@@ -1120,9 +1130,8 @@ export class BridgeOut {
     } catch (e) {
       // 'failed' only when the bundler refused it in validation (ERC-7769 codes -32500..-32507, not a duplicate or a
       // nonce conflict), it has no receipt and the account's EntryPoint nonce is still the one signed. Any other error may come after admission: 'unconfirmed', status() asks by hash.
-      const refused = e instanceof RpcRefused && e.method === 'eth_sendUserOperation' && e.code <= -32500 && e.code >= -32507 && !/already|known|duplicate|exists|AA25|nonce/i.test(e.detail)
-      if (refused) {
-        logErr(`[bridge-out] ${ctx.accountKey.slice(0, 8)}: bundler refused the userOp`, (e as RpcRefused).detail)
+      if (refusedInValidation(e)) {
+        logErr(`[bridge-out] ${ctx.accountKey.slice(0, 8)}: bundler refused the userOp`, e.detail)
         route.state = 'unconfirmed'
         try {
           await this.resolveUserOp(route, u.leg)
@@ -1146,6 +1155,19 @@ export class BridgeOut {
     this.write(ctx.accountKey, route)
     if (route.state === 'failed') throw new HttpError(502, 'BRIDGE_FAILED', 'the move from Ethereum did not go through; the USDC is still at your address on Ethereum')
     return view(route, true)
+  }
+
+  /** The userOp to the bundler. `created`: its passkey's proxy was created just now, and the bundler may not see it yet. */
+  private async handOver(aa: AccountAbstraction, op: UserOperation<'0.7'>, created: boolean): Promise<Hex> {
+    for (let left = created ? BUNDLER_BEHIND_TRIES : 0; ; left--) {
+      try {
+        return await aa.bundler.send(op)
+      } catch (e) {
+        if (!left || !refusedInValidation(e)) throw e
+        console.log(`[bridge-out] the bundler refused a userOp whose passkey was just set up, asked again: ${e.detail}`)
+        await this.sleep(BUNDLER_BEHIND_MS)
+      }
+    }
   }
 
   /** The move whose userOp the operator's Ethereum bundler is handling (one at a time, under the lock). */

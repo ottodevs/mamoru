@@ -116,6 +116,23 @@ describe('a passkey the Safe has as an owner approves', () => {
     expect(w.sent.map((x) => x.to)).toEqual([SIGNER_FACTORY])
   })
 
+  test('its proxy was there when the gas was reserved, and the next read is from a node behind: waited for, never created unreserved, never dropped at once', async () => {
+    for (const [behind, state, sent] of [[4, 'confirmed', [SAFE]], [1_000, 'failed', []]] as const) {
+      const w = safeOf([P2, SHARED])
+      w.knobs.code.set(SIGNER_FACTORY.toLowerCase(), factoryCode())
+      const t = await transfer(w.op, byK2)
+      const op = w.op as unknown as { preflight(...a: unknown[]): Promise<unknown> }
+      const preflight = op.preflight.bind(op)
+      op.preflight = async (...a) => {
+        const r = await preflight(...a)
+        w.knobs.lag.set(P2.toLowerCase(), behind)
+        return r
+      }
+      const r = (await quiet(() => w.op.submit(byK2, 'transfer', sign(t, K2)))).out as { state: string }
+      expect([behind, r.state, w.sent.map((x) => x.to)]).toEqual([behind, state, [...sent]])
+    }
+  })
+
   test('RC-05: a transaction its Safe pays gives the proxy\'s gas back too, or is not sent: prepared for another passkey, it never had it in its fee', async () => {
     const cfg = { ...ON, sponsor: { ...DEFAULT_SPONSOR, perAccount: 0 } }
     const make = async (c: AccountContext) => {

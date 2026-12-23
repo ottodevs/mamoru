@@ -353,15 +353,16 @@ export async function credentialsOnRemote(c: Context<AppEnv>, a: Approvals, home
 }
 
 /**
- * The owner this request's passkey is, as far as it says (the hint, else the creation passkey): what cannot be removed with
- * it. Null with the flag off, or when nothing says so: the caller keeps the shared signer. The operator checks the passkey
- * that signs again, at the submit.
+ * The owner this request's passkey is, as far as it says (the hint, else the creation passkey, else another that is one):
+ * what cannot be removed with it. Null with the flag off, or when none is an owner: the caller keeps the shared signer. The
+ * operator checks the passkey that signs again, at the submit.
  */
 export function hintedOwner(a: Approvals | null, owners: readonly Address[]): Address | null {
-  if (!a) return null
-  const creation = proofKey(a.creation)
-  const key = proofKey(a.passkeys.find((p) => p.credentialId === a.hint) ?? a.creation)
-  return creation && key && approvingSigner(creation, key, owners, baseRegistry).address
+  for (const p of a ? hintedFirst(a) : []) {
+    const owner = ownerOn(a!.creation, p, owners)
+    if (owner) return owner
+  }
+  return null
 }
 
 /**

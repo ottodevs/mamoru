@@ -825,8 +825,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (!every && isAddressEqual(owner, shared)) return removesItself(c)
     const base = await homeSet(c, row)
     if (base instanceof Response) return base
-    // otto/mamoru#613: what cannot go is the passkey that approves it, whichever that is: with a second passkey, the one the
-    // account was created with is removed like any other signer.
+    // otto/mamoru#613: what cannot go is the passkey that approves it, whichever that is; and, for now, the one the account
+    // was created with (removalVerdict says why).
     const signer = hintedOwner(every, base) ?? shared
     const a = withoutOwner(every, base, owner)
     if (isAddressEqual(owner, signer) || a?.passkeys.length === 0) return removesItself(c)

@@ -22,6 +22,7 @@ import { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BACKUP_CONFIRM_POLL_MS } from '../src/backup-owner.ts'
 import { ACROSS_SPOKE_POOL, BridgeOut, L1_USDC, MAX_GAS_PRICE_WEI, USEROP_VERIFY_GAS, type AccountAbstraction } from '../src/bridge-out.ts'
 import type { Operator, OperatorConfig } from '../src/operator.ts'
+import { RpcRefused } from '../src/paymaster.ts'
 import { answerAggregate3 } from './fake-multicall.ts'
 import { ctx, odd as K2, passkey as K1, quiet, RELAYER, SAFE, sign, TO, world } from './owner-world.ts'
 
@@ -69,6 +70,9 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
     opReverts: false as boolean | 'inside',
     /** The Safe refuses its execTransaction. */
     refuses: false,
+    /** How many times more the bundler refuses a userOp in validation, and with what. */
+    notValid: 0,
+    refusal: { code: -32507, detail: '' },
     gasPrice: 1_000_000n,
     /** What the bundler answers an estimate (null: it gives none, like the operator's own); it refuses by throwing. */
     measure: null as ((signature: Hex) => Record<string, bigint>) | null,
@@ -181,6 +185,10 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
       send: async (op: { signature: Hex }) => {
         s.ops.push(op)
         s.order.push('userOp')
+        if (s.notValid > 0) {
+          s.notValid--
+          throw new RpcRefused('eth_sendUserOperation', s.refusal.code, s.refusal.detail)
+        }
         throw new Error('the bundler stopped answering')
       },
       receipt: async () => null,
@@ -560,6 +568,22 @@ describe('RC-04: what is checked right before the send, by itself', () => {
     const refused = await uncreated(r)
     refused.e.s.opReverts = true
     expect(await nothing(r, refused)).toEqual({ status: 409, code: 'BRIDGE_SIMULATION' })
+  })
+
+  test("a bundler whose node does not show a proxy created just now: asked again for a while, with the same userOp; not for a proxy that was there, nor for another refusal", async () => {
+    const r = row('move from Ethereum, paid in USDC')
+    const sent = async (b: Both & { t: ToSign }, refuses: number, detail = 'AA24 signature error') => {
+      b.e.s.notValid = refuses
+      b.e.s.refusal = { code: -32507, detail }
+      await go(r, b)
+      expect(new Set(b.e.s.ops.map((o) => (o as { signature: Hex }).signature)).size).toBe(1)
+      return b.e.s.ops.length
+    }
+    expect(await sent(await uncreated(r), 2)).toBe(3)
+    // Never more than the bound, and one that says it has it already is not asked again.
+    expect(await sent(await uncreated(r), 100)).toBe(5)
+    expect(await sent(await uncreated(r), 100, 'AA25 invalid account nonce')).toBe(1)
+    expect(await sent(await prepared(r, named(K2)), 100)).toBe(1)
   })
 
   test('a move paid in USDC whose handleOps fails inside a simulation that answers: refused, nothing paid', async () => {

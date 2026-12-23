@@ -5,9 +5,11 @@ import type { Address, PasskeyOwner } from '@mamoru/domain'
 import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
 import { v4RemoteFromSpec } from '@mamoru/account/remote'
 import { accountSecurity, type SecurityStatus } from '@mamoru/account/security'
+import { metricsSignature } from '@mamoru/operator-auth'
 import { ONE_AUTH_V4_REMOTE } from '@mamoru/policy'
 import { monadRegistry } from '@mamoru/registry'
-import { approvingPasskeys, scopesForOperators, withCredentials } from '../../src/api/accounts/approver.ts'
+import { approvingPasskeys, hintedOwner, scopesForOperators, withCredentials } from '../../src/api/accounts/approver.ts'
+import { ENGINE_SETTINGS_PATH, type EngineSettingsPayload } from '../../src/api/engine-settings.ts'
 import { settleRemoval } from '../../src/api/accounts/owner-removal.ts'
 import { readOpsFlagState } from '../../src/api/ops-flags.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
@@ -225,6 +227,33 @@ describe('RC-07: the prompt asks only for passkeys that can approve on that Safe
   })
 })
 
+describe('RC-07: a passkey that cannot approve on another network is passed over for one that can', () => {
+  for (const path of ['/bridge-out', '/eth-convert', '/ethereum-sibling'])
+    test(`${path} on Ethereum, where the second passkey is not an owner yet: K1 is asked for`, async () => {
+      const w = await both({ live: true, any: true })
+      w.chain[1] = { owners: [SHARED], nonce: 0n }
+      w.answer((c) => (c.path === `${path}/prepare` && c.ctx.approver ? { status: 409, body: REFUSED } : null))
+      const p = await w.post(`${path}/prepare`, { to: TO, amountUsdc: '1' }, { hint: K2.credentialId })
+      expect([posts(w).map((x) => x.ctx.approver), p.status === 409]).toEqual([[key(K2), undefined], false])
+    })
+
+  test('the follow that adds the second passkey on Ethereum', async () => {
+    const w = await both({ live: true, any: true })
+    w.chain[1] = { owners: [SHARED], nonce: 0n }
+    const f = await w.post('/backup-owner/follow', { chainId: 1 }, { hint: K2.credentialId })
+    expect([f.body.state, (f.body.prepared as { credentialIds: string[] }).credentialIds]).toEqual(['sign', [K1.credentialId]])
+  })
+
+  test('no hint, or one that is no owner: the signer that asks a removal is one the Safe has', () => {
+    const row = { chain_id: 8453 } as AccountRow
+    const pass = (k: typeof K2, kind: 'creation' | 'second') => ({ kind, credentialId: k.credentialId, x: k.x, y: k.y })
+    const a = (hint: string | null) => ({ row, creation: pass(K1, 'creation'), passkeys: [pass(K1, 'creation'), pass(K2, 'second')], hint })
+    expect([null, K1.credentialId, 'x'].map((h) => hintedOwner(a(h), [WALLET, K2.proxy]))).toEqual([K2.proxy, K2.proxy, K2.proxy])
+    expect([null, K1.credentialId, K2.credentialId].map((h) => hintedOwner(a(h), [K2.proxy, SHARED]))).toEqual([SHARED, SHARED, K2.proxy])
+    expect([hintedOwner(a(null), [WALLET]), hintedOwner(null, [SHARED])]).toEqual([null, null])
+  })
+})
+
 describe('RC-08: when a second passkey counts', () => {
   const security = (st: Record<string, unknown>) => {
     const s = accountSecurity(st as unknown as SecurityStatus, false)
@@ -414,6 +443,10 @@ describe('an account whose first passkey is gone approves with the others, whate
     const w = await both({ live: true })
     await k1Gone(w)
     const served = async () => scopesForOperators(w.h.db, await readOpsFlagState(w.h.db))
+    // What they pull, over HTTP.
+    const secret = w.h.env.OPERATOR_SECRET!
+    const res = await w.h.request(ENGINE_SETTINGS_PATH, { headers: { 'x-mamoru-sig': await metricsSignature(secret, 'GET', ENGINE_SETTINGS_PATH, Math.floor(w.now().getTime() / 60_000)) } })
+    expect([res.status, ((await res.json()) as EngineSettingsPayload).scopedFlags?.approve_any_passkey]).toEqual([200, [w.id.accountKey]])
     w.flag('approve_any_passkey', true, '*')
     expect((await served()).approve_any_passkey).toBeNull()
     w.flag('approve_any_passkey', false)

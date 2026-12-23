@@ -12,7 +12,7 @@ import { passkeyAddedFlow, passkeyPendingText, SecurityPanelBody, securityCopy, 
 import { deviceSigner, PASSKEY_SIGNER, SignersList, signersCopy } from '../../src/web/components/signers.tsx'
 import { fixtureClient } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
-import { askedFor, passkeyHint, rememberCredential, signOwnerTx } from '../../src/web/lib/passkey-sign.ts'
+import { askedFor, noteApproval, passkeyHint, rememberCredential, signOwnerTx } from '../../src/web/lib/passkey-sign.ts'
 import { base64url } from '../../src/web/lib/passkey.ts'
 import { render } from './render.ts'
 
@@ -97,6 +97,30 @@ describe('the hint a prepare carries', () => {
         globalThis.fetch = real
       }
       expect(seen[0]!['x-mamoru-passkey']).toBe(C1)
+    }))
+
+  test('answered with another passkey than the one signed in with: the next operation is prepared for that one, a signer change is not', () =>
+    browser(async () => {
+      rememberCredential('fee-acct', C1)
+      const of = (path: string) => passkeyHint(`/api/accounts/${path}`)['x-mamoru-passkey']
+      const sent: string[] = []
+      const real = globalThis.fetch
+      globalThis.fetch = (async (path: string) => (sent.push(path), Response.json({}))) as unknown as typeof fetch
+      try {
+        const sig = await signOwnerTx({ ...TX, credentialIds: [C2, C1] }, [C2, C1])
+        expect(of('fee-acct/transfer/prepare')).toBe(C1)
+        await httpClient.transfer('fee-acct', sig)
+      } finally {
+        globalThis.fetch = real
+      }
+      expect(sent).toEqual(['/api/accounts/fee-acct/transfer'])
+      expect([of('fee-acct/transfer/prepare'), of('fee-acct%40143/stop/prepare')]).toEqual([C2, C2])
+      // The Worker takes the hint there for the signer that asks, which may not remove itself: still the one signed in with.
+      expect([of('fee-acct/signers/remove/prepare'), of('fee-acct/guardian/remove/prepare'), of('fee-acct/backup-owner/follow')]).toEqual([C1, C1, C2])
+      expect(of('another/transfer/prepare')).toBeUndefined()
+      // Not an approval of a prepared transaction: nothing is kept.
+      noteApproval('/api/accounts/fee-acct/second-passkey', JSON.stringify({ credentialId: 'x', x: '1', y: '2' }))
+      expect(of('fee-acct/transfer/prepare')).toBe(C2)
     }))
 })
 
