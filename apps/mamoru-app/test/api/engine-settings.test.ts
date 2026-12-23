@@ -185,10 +185,10 @@ describe('strategies in the engine settings (otto/mamoru#617, spec 019 ST-04, ST
         .query(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at, env) VALUES (?, ?, ?, ?, '[]', ?, '0x1', '0x2', '1', 'v', '2026-12-23', ?)`)
         .run(key, userId, chainId, `0x5a7e${n.toString(16).padStart(36, '0')}`, `cred-${key}`, env)
     }
-    const choose = (key: string, env: string, strategy: string, policyId: string | null = null, proofId = `proof-${++proof}`) =>
+    const choose = (key: string, env: string, strategy: string, policyId: string | null = null, proofId = `proof-${++proof}`, kind = 'assertion') =>
       h.db.raw
-        .query(`INSERT INTO account_strategies (account_key, env, strategy, policy_id, approved_at, proof_kind, proof_id, proof_json) VALUES (?, ?, ?, ?, ?, 'assertion', ?, '{}')`)
-        .run(key, env, strategy, policyId, NOW.toISOString(), proofId)
+        .query(`INSERT INTO account_strategies (account_key, env, strategy, policy_id, approved_at, proof_kind, proof_id, proof_json) VALUES (?, ?, ?, ?, ?, ?, ?, '{}')`)
+        .run(key, env, strategy, policyId, NOW.toISOString(), kind, proofId)
     const served = async () => (JSON.parse(await (await pull(h)).text()) as EngineSettingsPayload).strategies
     return { h, account, choose, served }
   }
@@ -227,15 +227,20 @@ describe('strategies in the engine settings (otto/mamoru#617, spec 019 ST-04, ST
     expect(s['5a7e-2']).toMatchObject({ env: 'beta', strategy: 'vault' })
   })
 
-  test('a choice of an account the D1 does not know is served, not dropped; the key of a known one is compared in lowercase', async () => {
-    const { account, choose, served } = world()
-    account('5A7E-Up', 'u1', 'prod', 1)
-    choose('5a7e-up', 'beta', 'policy', 'conservador-live-v9')
-    choose('5a7e-up', 'prod', 'vault')
+  test('an account the D1 does not know is prod, as the operator takes it: its prod choice is served and a beta one never is', async () => {
+    const { choose, served } = world()
     choose('5a7e-gone', 'prod', 'vault')
-    const s = await served()
-    expect(s['5a7e-up']).toMatchObject({ env: 'prod', strategy: 'vault' })
-    expect(s['5a7e-gone']).toMatchObject({ strategy: 'vault' })
+    choose('5a7e-gone', 'beta', 'policy', 'conservador-live-v9')
+    choose('5a7e-beta', 'beta', 'vault')
+    expect(await served()).toEqual({ '5a7e-gone': { id: 1, env: 'prod', strategy: 'vault', policyId: null, approvedAt: NOW.toISOString() } })
+  })
+
+  test('the key of an account is compared in lowercase', async () => {
+    const { account, choose, served } = world()
+    account('5A7E-Up', 'u1', 'beta', 1)
+    choose('5a7e-up', 'beta', 'vault')
+    choose('5a7e-up', 'prod', 'policy', 'conservador-live-v9')
+    expect((await served())['5a7e-up']).toMatchObject({ env: 'beta', strategy: 'vault' })
   })
 
   test('S-03: a table that cannot be read fails the whole request, unsigned; it is never an empty list', async () => {
@@ -256,8 +261,14 @@ describe('strategies in the engine settings (otto/mamoru#617, spec 019 ST-04, ST
       ['5a7e-1', 'test', 'vault', null],
       ['5a7e-1', 'prod', 'pools', null],
       ['5a7e-1', 'prod', 'vault', 'conservador-live-v9'],
+      ['5a7e-1', 'prod', 'vault', ''],
       ['5a7e-1', 'prod', 'policy', null],
       ['5a7e-1', 'prod', 'policy', ''],
     ] as const) expect(() => choose(key, env, strategy, policyId)).toThrow(/CHECK/)
+    // The hash of a transaction is one proof however it is written; a challenge may carry capitals.
+    choose('5a7e-1', 'prod', 'policy', 'conservador-live-v9', '0xab', 'transaction')
+    expect(() => choose('5a7e-1', 'prod', 'policy', 'conservador-live-v9', '0xAB', 'transaction')).toThrow(/CHECK/)
+    expect(() => choose('5a7e-1', 'prod', 'vault', null, '')).toThrow(/CHECK/)
+    choose('5a7e-1', 'prod', 'vault', null, 'Ab_c')
   })
 })
