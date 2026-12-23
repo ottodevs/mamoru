@@ -1,84 +1,66 @@
-# Leave Mamoru with only your recovery kit
+# Walk away from Mamoru
 
-Your Mamoru account is a Safe smart account on Base (chain id 8453). You own it. Mamoru's servers never hold an owner key. This guide shows how to take everything out without Mamoru: no app, no engine, no indexer, no support from us.
+Your Mamoru account is a Safe smart account on Base (chain id 8453). You own it; Mamoru's servers hold no owner key. This guide takes everything out without Mamoru: no app, no engine, no support from us.
 
-Mamoru runs live on Base with real deposits. This guide is what our tests do on a Base fork (see "What we tested" at the end). Funds on another chain (the Growth share on Monad) sit in a second Safe with the same passkey. A walkaway kit that covers every chain is in progress.
+While Mamoru is up, the simplest exit is **Stop** in the app: one signature closes every position, takes your money out of the lending vaults, swaps what is not USDC back to USDC and ends Mamoru's access. This guide is for when Mamoru is not there.
+
+## Current limits
+
+- The `walkawayCalls` helper in `packages/account/owner` covers USDC and cbBTC only. It does not redeem lending-vault shares and does not move WETH or USDT. Steps 3 and 4 below do, by hand. Extending the helper is tracked in otto/mamoru#330.
+- The recovery kit does not list your positions or Mamoru's sessions (its `permissionIds` and `tokenIds` are empty). You read them from the chain (Step 2).
+- Recovery by a guardian file is not enabled in the app. If you did not add another owner, your passkey is the only way to sign.
+- Mamoru runs only on Base. Money that was on Monad comes back through the bridge section at the end.
 
 ## What you need
 
-1. **Your recovery kit.** The JSON file you downloaded during onboarding. It holds only public data: the chain, the account address, how the Safe is set up, its modules, its owners, the session ids and the Uniswap position ids. It holds no secret.
-2. **An owner.** Either your passkey (on the device where you created it) or your backup owner.
-3. **A little ETH on Base in any wallet**, to pay gas. The owner only signs. Any address can send the transaction and pay for it.
-4. **A tool that can send a contract call on Base** with calldata you prepare (a wallet that accepts raw calldata, or a script with a library such as viem).
+1. **An owner.** Your passkey, on the device or password manager that holds it, or another owner you added to the account. Without an owner nobody can move the money: not you with the kit, and not Mamoru.
+2. **Your account address.** It is in the app and in your recovery kit.
+3. **A little ETH on Base in any wallet** to pay gas. The owner only signs; any address can send the transaction.
+4. **A tool that can read Base and send a contract call with your own calldata** (a script with a library such as viem, or a wallet that accepts raw calldata).
 
-## Step 1. Check the kit
+The recovery kit (the JSON file from the app) holds only public data: the address, how the Safe was created, its owners and your passkey's public key, and the recovery file's guardian address if you set one. It holds no secret.
 
-Open the kit and check:
+## Step 1. Is the Safe deployed?
 
-- `chainId` is `8453` (Base).
-- `address` is the account address you saw in the app.
-- `owners` lists your owners. With a passkey, the Safe owner is the Safe WebAuthn shared signer `0x94a4F6affBd8975951142c3999aEAB7ecee555c2`, and the kit's `webauthn` block holds your passkey's public key (`x`, `y`), the verifier setting (`verifiers`) and the signer address (`signer`). No private key is in the kit.
-- `setup.factory` is SafeProxyFactory 1.4.1 `0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67` and `setup.singleton` is SafeL2 1.4.1 `0x29fcB43b46531BcA003ddC8FCB67FFE91900C762`.
+Your address can exist before the Safe does. If it has no code, deploy it from the kit: call `createProxyWithNonce(setup.singleton, setup.initializer, setup.saltNonce)` on `setup.factory` and check that the new address equals `address` in the kit. If it does not, stop. Developers: `deployCallFromKit` in [`packages/account/recovery`](../packages/account/recovery).
 
-## Step 2. Deploy the Safe, if it is not deployed yet
+## Step 2. Read what the account holds
 
-Your account address exists before the Safe does (it is counterfactual). Anything sent to that address waits there. To use it, deploy the Safe exactly as the kit says:
+On Base, for your account address:
 
-- Call `createProxyWithNonce(singleton, initializer, saltNonce)` on `setup.factory`, with `setup.singleton`, `setup.initializer` and `setup.saltNonce` from the kit.
-- Check that the new Safe's address equals `address` in the kit. If it does not, stop: the parameters are wrong.
-
-The initializer sets the owners, threshold 1, the Safe7579 adapter and the Smart Sessions module with no sessions. With a passkey owner, the same setup also configures your passkey on the shared signer through a MultiSend 1.4.1 delegatecall (kit fields `setup.to` and `setup.data`), so the account address commits to your passkey: a different passkey gives a different address. If the kit has a `guardian` block, the same setup also enables the social recovery module `guardian.module` (through Safe's SafeModuleSetup `0x2dd68b007B46fBe91B9A7c3EDa5A7a1063cB5b47`) and makes your recovery file's address (`guardian.address`) its one guardian. A guardian is not an owner: it cannot sign this transaction. With the recovery file alone, you ask that module for a new owner, wait 7 days (your passkey can cancel during the wait), and then sign as that owner.
-
-If the Safe is already deployed (it is once Mamoru has operated for you), skip this step.
+- **Mamoru's sessions**: `getPermissionIDs(account)` on Smart Sessions `0x00000000002B0eCfbD0496EE71e01257dA0E37DE`.
+- **Uniswap positions**: `balanceOf(account)` and `tokenOfOwnerByIndex` on the NonfungiblePositionManager `0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1`, then `positions(tokenId)` for the liquidity.
+- **Lending-vault shares**: `balanceOf(account)` on Morpho Gauntlet USDC Prime `0xeE8F4eC5672F09119b96Ab6fB59C27E1b7e44b61` and Aave USDC `0xC768c589647798a6EE01A91FdE98EF2ed046DBD6`.
+- **Tokens**: USDC `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`, cbBTC `0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf`, WETH `0x4200000000000000000000000000000000000006`, USDT `0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2`.
 
 ## Step 3. Build one batch
 
-Everything happens in one Safe transaction that runs a batch through MultiSendCallOnly 1.4.1 (`0x9641d764fc13c8B624c04430C7356C1C7C8102e2`, called with operation delegatecall). The batch contains, in this order:
+One Safe transaction that runs a batch through MultiSendCallOnly 1.4.1 `0x9641d764fc13c8B624c04430C7356C1C7C8102e2` (operation delegatecall), in this order:
 
-1. **Revoke every session.** For each id in `permissionIds`: `removeSession(permissionId)` on Smart Sessions `0x00000000002B0eCfbD0496EE71e01257dA0E37DE`. After this, no session key can act for the account.
-2. **Close every Uniswap position.** For each id in `tokenIds`, on the NonfungiblePositionManager `0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1`:
-   - `decreaseLiquidity` with all the liquidity still in the position (skip it if the liquidity is already 0),
-   - `collect` with the account as recipient,
-   - `burn`.
-3. **Move the tokens to you.** `transfer` on USDC `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` and on cbBTC `0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf`, to an address you choose, for the amounts the account holds after the collects. The recipient cannot be the account itself.
-
-Developers can build this batch with `walkawayCalls` in [`packages/account/owner/index.ts`](../packages/account/owner/index.ts) and the factory call with `deployCallFromKit` in [`packages/account/recovery/index.ts`](../packages/account/recovery/index.ts). Neither needs Mamoru's servers.
+1. **End Mamoru's access**: `removeSession(id)` on Smart Sessions for every id from Step 2.
+2. **Close every position**: on the position manager, `decreaseLiquidity` with all its liquidity (skip if 0), `collect` to the account, `burn`.
+3. **Leave the vaults**: `redeem(shares, account, account)` on each vault where you hold shares. A vault can be short of cash for a while; if a redeem reverts, redeem less or try later.
+4. **Send the tokens to you**: `transfer` of USDC, cbBTC, WETH and USDT (whatever is non-zero after the steps above) to an address you choose, not the account itself.
 
 ## Step 4. Sign and send
 
-- Sign the Safe transaction (the standard Safe EIP-712 `SafeTx` for the account, chain id 8453, the account's current nonce) with your passkey or with your backup owner. With the passkey, the Safe checks the signature through the WebAuthn shared signer.
-- Send `execTransaction` on the account from any address with ETH for gas.
+Sign the Safe transaction (EIP-712 `SafeTx`, chain id 8453, the account's current nonce) with an owner. With a passkey, the Safe checks it through the WebAuthn shared signer `0x94a4F6affBd8975951142c3999aEAB7ecee555c2`. Send `execTransaction` from any address with ETH.
 
 ## Step 5. Check
 
-- The transaction succeeded.
-- The USDC and cbBTC are at the address you chose.
-- The positions are burned.
-- Any session operation on the account now fails.
+The transaction succeeded; the tokens are at your address; the positions are burned; the vault balances are 0; `getPermissionIDs` returns nothing.
 
-## A transfer to Monad that never arrives
+## Money coming back from Monad that never arrives
 
-Mamoru moves the Growth share from Base to your Safe on Monad over Circle CCTP V2: it burns the USDC on Base, Circle signs a message (the attestation), and a relayer calls Monad to mint it. If the app says a transfer to Monad is stuck, the USDC is not lost and Mamoru keeps retrying. You do not have to wait for us: the burn names no caller on Monad, so any wallet can finish it, and the USDC can only go to your Monad Safe.
+Mamoru no longer uses Monad. If your account had a share there, the app asked you to bring it home: the USDC is burned on Monad and minted to your Base account through Circle CCTP. Anyone can finish a stuck transfer, and the USDC can only go to your account.
 
-You need the burn's Base transaction hash (the app links it under "Finish it yourself", or find it in your account's history on Basescan) and a wallet on Monad (chain id 143) with a little MON for gas.
-
-1. **Get the message and the attestation from Circle.** Base is CCTP domain 6:
-
-   ```
-   GET https://iris-api.circle.com/v2/messages/6?transactionHash=<burn tx>
-   ```
-
-   Wait until the entry for your burn has `status` `complete`. Take its `message` and `attestation` (both hex). If the list is empty, Circle has not seen the burn yet: try again later.
-2. **Call `receiveMessage(message, attestation)`** on MessageTransmitterV2 on Monad, `0x81D40F21F12A8F0E3252Bccb954D722d4c464B64`, from any wallet with MON. The function is `receiveMessage(bytes message, bytes attestation) returns (bool)`.
-3. **Check.** The USDC (`0x754704Bc059F8C67012fEd69BC8A327a5aafb603` on Monad) is on your account's Monad Safe, the recipient written in the message. The app sees the mint on its own and marks the transfer as arrived.
-
-If the call reverts because the message was already received, the transfer has been finished already (by Mamoru or by someone else): check the Safe's balance. A message can be received only once, so calling it twice never pays twice.
-
-The same address and ABI are what Mamoru's operator uses (`MESSAGE_TRANSMITTER_V2` in [`apps/mamoru-operator/src/cctp.ts`](../apps/mamoru-operator/src/cctp.ts), `messageTransmitterV2Abi` in [`packages/registry/src/abis.ts`](../packages/registry/src/abis.ts)); the USDC address is the `USDC` entry of [`packages/registry/monad.json`](../packages/registry/monad.json).
+1. `GET https://iris-api.circle.com/v2/messages/15?transactionHash=<burn tx on Monad>`; wait for `status: complete`, take `message` and `attestation`.
+2. On Base, call `receiveMessage(message, attestation)` on MessageTransmitterV2 `0x81D40F21F12A8F0E3252Bccb954D722d4c464B64` from any wallet with ETH.
+3. Check that the USDC arrived on your Base account. "Already received" means someone finished it already.
 
 ## What we tested
 
-On a local fork of Base pinned at block 51811000 (chain id 31337), with Mamoru's engine, app and the MultiBaas indexer all switched off. The fork is our test bench, not real funds. Last recorded run: [`evidence/scenarios/fork-run-20260926T185126Z-84632e.md`](../evidence/scenarios/fork-run-20260926T185126Z-84632e.md).
+On a local fork of Base pinned at block 51811000 (chain id 31337), with Mamoru's engine, app and indexer all switched off. The fork is our test bench, not real funds. Last recorded run: [`evidence/scenarios/fork-run-20260926T185126Z-84632e.md`](../evidence/scenarios/fork-run-20260926T185126Z-84632e.md).
 
 | Scenario | What it shows |
 |---|---|
@@ -87,4 +69,4 @@ On a local fork of Base pinned at block 51811000 (chain id 31337), with Mamoru's
 | WALK-04 | A counterfactual account holding USDC: the owner deploys the Safe from the kit parameters and withdraws. The deployed address equals the kit address. |
 | LAB-08 | Passkey (P-256) signatures verify on the fork, both through the RIP-7212 precompile and through the pinned P256Verifier contract `0xc2b78104907F722DABAc4C69f826a522B2754De4` when the precompile is absent. |
 
-What we did not test: the steps on Base mainnet with real funds, or with any specific wallet app.
+These runs predate the lending vaults and the WETH pool: the vault and WETH steps above are not yet covered by a recorded walkaway run. Nothing here was tested on Base mainnet with real funds, or with any specific wallet app.

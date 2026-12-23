@@ -14,6 +14,9 @@ related:
   - "[[packaging-delta-2026-09-11]]"
 ---
 
+> Hackathon record, not current behaviour. See the [README](../README.md) for what runs today.
+
+
 # Mamoru — spec v1
 
 Plan definitivo del 2026-09-26. Consejo: Grok 4.7 xhigh, Cursor `claude-opus-5-5-high`, Codex `gpt-6-astra` high. La landing Astro queda fuera. Decisión: [[2026-09-26-arquitectura-v1]].
