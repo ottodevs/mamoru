@@ -5,6 +5,7 @@ import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { PasskeyError } from './passkey.ts'
 import { askedFor, isPasskeyCancel, signOwnerTx, storedCredential } from './passkey-sign.ts'
+import { passkeyProblemOf, reportPasskeyProblem } from './passkey-problem.ts'
 
 const USDC_DECIMALS = 6
 
@@ -108,6 +109,8 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
   const [prepared, setPrepared] = useState<Prepared | null>(null)
   const [busy, setBusy] = useState<null | 'preparing' | 'signing'>(null)
   const [error, setError] = useState<string | null>(null)
+  // otto/mamoru#587: the step stopped on a passkey prompt that is told in the dialog, not in `error`.
+  const [stopped, setStopped] = useState(false)
   const [result, setResult] = useState<OpView | null>(null)
   // otto/mamoru#155: kept so a PRICE_DIVERGENCE_STALE on submit can re-prepare with the same inputs and show
   // the fresh warning, instead of just failing. Irrelevant, and never read, for any kind but 'transfer'.
@@ -119,6 +122,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
       if (!accountKey) return null
       const id = gate.current.begin()
       setError(null)
+      setStopped(false)
       setBusy('preparing')
       // otto/mamoru#155: clear whatever was prepared (and so whatever was ticked) before requesting a fresh
       // plan. Normally already null here (the form isn't shown while a Review is up), but this makes it true
@@ -156,6 +160,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
         return null
       }
       setError(null)
+      setStopped(false)
       setBusy('signing')
       try {
         const sig = await signOwnerTx(prepared.tx, askedFor(prepared.tx, storedCredential(accountKey)))
@@ -175,6 +180,14 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
           await recoverFromStaleDivergence(accountKey, lastTransferBody.current, api.transferPrepare, setPrepared, setError)
           return null
         }
+        // otto/mamoru#587: a closed or failed passkey prompt opens the passkey dialog (Try again signs the same plan again)
+        // instead of a red line. `stopped` keeps what `error` says to the callers that wait on it (Onboarding).
+        const problem = passkeyProblemOf(e)
+        if (problem) {
+          setStopped(true)
+          reportPasskeyProblem({ problem, step: 'sign', retry: () => void approveRef.current?.(accept) })
+          return null
+        }
         setError(errorText(e))
         return null
       } finally {
@@ -184,13 +197,17 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
     [accountKey, api, kind, prepared, qc],
   )
 
+  const approveRef = useRef<typeof approve | null>(null)
+  approveRef.current = approve
+
   const reset = useCallback(() => {
     gate.current.cancel()
     setPrepared(null)
     setError(null)
+    setStopped(false)
     setResult(null)
     setBusy(null)
   }, [])
 
-  return { prepared, busy, error, result, prepare, approve, reset }
+  return { prepared, busy, error, stopped: stopped || error !== null, result, prepare, approve, reset }
 }

@@ -1,10 +1,11 @@
 import type { EthereumSiblingToSign, OpView, OwnerTxToSign } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { errorText } from './owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from './passkey-sign.ts'
+import { passkeyProblemOf, reportPasskeyProblem } from './passkey-problem.ts'
 
 /**
  * otto/mamoru#311 (#333): one approval screen for everything an account needs, one passkey prompt per chain. A passkey
@@ -127,11 +128,17 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
       if (!nextPart(next)) setFinished(true)
       refresh()
     } catch (e) {
-      setError(errorText(e))
+      // otto/mamoru#587: a closed or failed passkey prompt opens the passkey dialog; Try again signs this same part.
+      const problem = passkeyProblemOf(e)
+      if (problem) reportPasskeyProblem({ problem, step: 'sign', retry: () => void approveRef.current?.() })
+      else setError(errorText(e))
     } finally {
       setBusy(null)
     }
   }, [accountKey, api, parts, prepareEthereum, qc, refresh])
+
+  const approveRef = useRef<typeof approve | null>(null)
+  approveRef.current = approve
 
   /** Leaves the Ethereum part for later (the notice offers it again): Base is signed, so Mamoru runs. */
   const skipRest = useCallback(() => {

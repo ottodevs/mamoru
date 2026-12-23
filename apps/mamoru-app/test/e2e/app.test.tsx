@@ -310,7 +310,9 @@ describe('sign in', () => {
   test('the card says what went wrong in plain words', () => {
     expect(card({ busy: true }).text).toContain('Waiting for passkey')
     const cancelled = card({ problem: signInProblem(new DOMException('x', 'NotAllowedError')) })
-    expect(cancelled.text).toContain('No passkey was used, so you are not signed in.')
+    // otto/mamoru#587: a closed prompt is told in the passkey dialog (passkey-problem.pw.ts), not as a red line on the card.
+    expect(cancelled.text).not.toContain('No passkey was used')
+    expect(cancelled.html).not.toContain('class="err')
     expect(cancelled.text).not.toContain(signInCopy.remembered)
     expect(card({ problem: signInProblem(new DOMException('x', 'NotAllowedError')), remembered: true }).text).toContain('Try the passkey this browser used before')
     const refused = card({ problem: signInProblem(new ApiRequestError(401, { error: 'Sign-in failed.', code: 'AUTH_SIGNIN_FAILED' })), remembered: true })

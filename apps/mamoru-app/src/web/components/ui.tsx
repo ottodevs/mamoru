@@ -156,3 +156,18 @@ export const LogOutIcon = () => (
     <path d="M6 2.5H3v11h3M10.5 5 13.5 8l-3 3M13.5 8H6" />
   </svg>
 )
+
+/**
+ * otto/mamoru#587: the passkey mark of the first screen, in the app's icon drawing (16 box, 1.4 stroke, round ends, like the
+ * approval points and the Settings marks), in its emerald circle. It replaces the older key drawn with a longer stroke.
+ */
+export function PasskeyMark() {
+  return (
+    <span className="mb-5 grid size-[3.4rem] place-items-center rounded-full bg-[color-mix(in_srgb,var(--color-emerald)_16%,transparent)] text-emerald" aria-hidden="true">
+      <svg width="26" height="26" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+        <circle cx="8" cy="5.5" r="2.5" />
+        <path d="M2.5 13.5c0-2.5 2.4-4 5.5-4s5.5 1.5 5.5 4" />
+      </svg>
+    </span>
+  )
+}

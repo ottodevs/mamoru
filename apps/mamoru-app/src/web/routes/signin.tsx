@@ -6,6 +6,7 @@ import { queryKeys, useConfig, useSignInChallenge } from '../api/queries.ts'
 import { BETA_URL, challengeUsable, knownCredentials, signInCopy, signInProblem, signInWithPasskey, WALKAWAY_URL, type SignInProblem } from '../lib/signin.ts'
 import { CARD_LINK, CardFrame } from './onboarding.tsx'
 import { useKitCopy, type KitCopyView } from '../lib/kit-copy.ts'
+import { passkeyProblemOf, reportPasskeyProblem } from '../lib/passkey-problem.ts'
 
 /** The returning-owner card, as it paints for a given state. */
 export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, onCreate, betaHint = false, onClose, kitCopy = {} }: {
@@ -29,7 +30,7 @@ export function SignInCard({ busy, problem, remembered, onSignIn, onRemembered, 
         <p className="ob-step">{signInCopy.step}</p>
         <h1 className="ob-title">{signInCopy.title}</h1>
         <p className="ob-body">{signInCopy.body}</p>
-        {problem ? (
+        {problem && problem.kind !== 'cancelled' && problem.kind !== 'unsupported' ? (
           <p className="err mt-3" role="alert" data-testid={`signin-${problem.kind}`}>
             {problem.message}
           </p>
@@ -99,6 +100,9 @@ export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCr
       void qc.invalidateQueries({ queryKey: queryKeys.session })
       onDone()
     } catch (e) {
+      // otto/mamoru#587: a closed or failed passkey prompt opens the dialog; Try again asks the same passkey(s) again.
+      const stopped = passkeyProblemOf(e)
+      if (stopped) reportPasskeyProblem({ problem: stopped, step: 'signin', retry: () => void run(only) })
       setProblem(signInProblem(e))
       // A challenge is one attempt: get the next one ready.
       void ready.refetch()

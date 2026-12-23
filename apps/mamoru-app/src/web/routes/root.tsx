@@ -6,6 +6,7 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { lazyPreload } from '../lib/lazy.tsx'
 import { lockGate, onForeignLockChange, useLock, type ForeignLockChange } from '../lib/lock.ts'
 import { guardView, opsViewCopy } from '../lib/ops-view.ts'
+import { PasskeyProblemHost } from '../components/passkey-problem.tsx'
 import { Toast } from '../components/toast.tsx'
 import { Brand } from '../components/ui.tsx'
 
@@ -26,6 +27,8 @@ export function RootLayout() {
       <OpsViewBanner />
       <Toast />
       <LockGate />
+      {/* Last: a sibling before the page would shift its ids (useId follows the tree path). */}
+      <PasskeyProblemHost />
     </div>
   )
 }

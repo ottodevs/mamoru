@@ -5,6 +5,7 @@ import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { nextPart, oneApprovalCopy, type ApprovalPart, type OneApproval, type PreparedPart } from '../lib/one-approval.ts'
 import { errorText } from '../lib/owner-flow.ts'
+import { passkeyProblemOf, reportPasskeyProblem } from '../lib/passkey-problem.ts'
 import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
 import { SignBanner, signBannerCopy, type BannerPos } from './sign-banner.tsx'
@@ -144,7 +145,10 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
       qc.setQueryData(queryKeys.ethereumSibling(accountKey), await api.ethereumSibling(accountKey, sig))
       setPrepared(null)
     } catch (e) {
-      setError(errorText(e))
+      // otto/mamoru#587: a closed or failed passkey prompt opens the passkey dialog; Try again signs the same part.
+      const problem = passkeyProblemOf(e)
+      if (problem) reportPasskeyProblem({ problem, step: 'sign', retry: () => void approve() })
+      else setError(errorText(e))
     } finally {
       setBusy(null)
       await Promise.all([qc.invalidateQueries({ queryKey: queryKeys.ethereumSibling(accountKey) }), qc.invalidateQueries({ queryKey: queryKeys.otherChains(accountKey) })])
