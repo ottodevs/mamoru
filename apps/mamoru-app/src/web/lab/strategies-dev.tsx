@@ -26,6 +26,8 @@ const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
 export function StrategiesBench({ start = null }: { start?: Bench | null }) {
   const [bench, setBench] = useState<Bench | null>(start)
   const [cost, setCost] = useState<StrategyCost['state']>(start?.cost ?? 'ready')
+  /** What the stage asked for: approvals started, and the ones it called off. */
+  const [asked, setAsked] = useState({ approvals: 0, aborted: 0 })
   const show = (b: Omit<Bench, 'cost'>, c: StrategyCost['state'] = 'ready') => {
     setCost(c)
     setBench({ ...b, cost: c })
@@ -38,7 +40,7 @@ export function StrategiesBench({ start = null }: { start?: Bench | null }) {
     ...STRATEGIES.map((s): [string, () => void] => [`Close ${strategiesCopy.of[s].name}`, () => show({ scene: 'done', pick: s })]),
   ]
   return (
-    <div>
+    <div data-testid="strategies-bench" data-approvals={asked.approvals} data-aborted={asked.aborted}>
       <StrategiesNotice onOpen={() => show({ scene: 'intro' })} />
       <div className="flex flex-wrap gap-2">
         {scenes.map(([label, run]) => (
@@ -57,7 +59,9 @@ export function StrategiesBench({ start = null }: { start?: Bench | null }) {
           setCost('loading')
           setTimeout(() => setCost('ready'), 900)
         }}
-        onApprove={async () => {
+        onApprove={async (_s, signal) => {
+          setAsked((a) => ({ ...a, approvals: a.approvals + 1 }))
+          signal.addEventListener('abort', () => setAsked((a) => ({ ...a, aborted: a.aborted + 1 })))
           await pause(1200)
           return bench?.refuse ? { ok: false, message: strategiesCopy.review.failed } : { ok: true }
         }}

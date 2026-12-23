@@ -107,8 +107,9 @@ export function Strategies({ open, ...props }: StrategiesProps & { open: boolean
     if (open && d && !d.open) d.showModal?.()
     if (!open && d?.open) d.close()
   }, [open])
+  // `close` also comes, later, for our own d.close(): only a close the browser made is news to the caller.
   return (
-    <dialog ref={ref} className="sg" aria-label={copy.label} onClose={onClose} data-testid="strategies">
+    <dialog ref={ref} className="sg" aria-label={copy.label} onClose={() => (open && !ref.current?.open ? onClose() : undefined)} data-testid="strategies">
       {open ? <Stage {...props} dialog={ref} /> : null}
     </dialog>
   )
@@ -123,7 +124,11 @@ function Stage({ dialog, onClose, onKeep, changes, cost, onRetryCost, onApprove,
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const title = useRef<HTMLHeadingElement>(null)
+  /** The approval in flight. A ref, not state: a second tap reads it before the first has rendered. */
   const request = useRef<AbortController | null>(null)
+  // The caller's newest onClose, so its renders never start the fade out again.
+  const close = useRef(onClose)
+  close.current = onClose
   const titleId = useId()
   useLight(dialog)
 
@@ -144,12 +149,16 @@ function Stage({ dialog, onClose, onKeep, changes, cost, onRetryCost, onApprove,
     title.current?.focus({ preventScroll: true })
   }, [scene, dialog])
 
-  const leave = useCallback(() => (reducedMotion() ? onClose() : setClosing(true)), [onClose])
+  const leave = useCallback(() => {
+    request.current?.abort()
+    if (reducedMotion()) close.current()
+    else setClosing(true)
+  }, [])
   useEffect(() => {
     if (!closing) return
-    const t = setTimeout(onClose, OUT_MS)
+    const t = setTimeout(() => close.current(), OUT_MS)
     return () => clearTimeout(t)
-  }, [closing, onClose])
+  }, [closing])
   // Escape fades out like Close does. A browser that insists closes the dialog itself (its `close` event).
   useEffect(() => {
     const d = dialog.current
@@ -169,13 +178,14 @@ function Stage({ dialog, onClose, onKeep, changes, cost, onRetryCost, onApprove,
   }, [scene])
 
   const approve = async () => {
-    if (!pick || busy || cost.state !== 'ready') return
+    if (!pick || request.current || cost.state !== 'ready') return
     const mine = new AbortController()
     request.current = mine
     setBusy(true)
     setError(null)
     const r = await onApprove(pick, mine.signal).catch(() => ({ ok: false as const, message: copy.review.failed }))
     if (mine.signal.aborted) return
+    request.current = null
     setBusy(false)
     if (r.ok) go('done')
     else setError(r.message)
@@ -286,7 +296,7 @@ function Stage({ dialog, onClose, onKeep, changes, cost, onRetryCost, onApprove,
   }
 
   return (
-    <div className="sg-stage" data-scene={scene} data-pick={pick ?? 'none'} data-closing={closing || undefined}>
+    <div className="sg-stage" data-scene={scene} data-pick={pick ?? 'none'} data-closing={closing || undefined} inert={closing}>
       <button type="button" className="sg-close" onClick={leave} aria-label={copy.close}>
         <svg width="16" height="16" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden="true">
           <path d="M2 2l10 10M12 2L2 12" />
