@@ -37,6 +37,7 @@ import { activePlan } from '../lib/plan.ts'
 import { History, IdleNote, Working } from '../routes/home.tsx'
 import { StatsBody } from '../routes/stats.tsx'
 import { Section, Spec, States } from './kitchen-kit.tsx'
+import { StrategiesBench } from './strategies-dev.tsx'
 
 // otto/mamoru#544: the component sections of the kitchen sink. Real components, fixture props (the same fixtures the e2e
 // tests and `VITE_FIXTURES=1` use). No copy of any markup or style lives here.
@@ -455,6 +456,16 @@ function Nav() {
   )
 }
 
+function Strategies() {
+  return (
+    <Section id="strategies" title="Mamoru Strategies" note="The notice and the full-screen stage: introduction, choice, review and close (spec 019). Nothing is signed or sent from here.">
+      <Spec name="Strategies" file="components/strategies.tsx" wide>
+        <StrategiesBench />
+      </Spec>
+    </Section>
+  )
+}
+
 export function KitchenComponents() {
   return (
     <>
@@ -463,6 +474,7 @@ export function KitchenComponents() {
       <Pills />
       <Dialogs />
       <Bands />
+      <Strategies />
       <Rows />
       <Nav />
     </>

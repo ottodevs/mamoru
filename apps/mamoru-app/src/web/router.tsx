@@ -57,6 +57,8 @@ export function buildRouter(history?: RouterHistory) {
           createRoute({ getParentRoute: () => rootRoute, path: '/dev/kitchen', component: lazyRouteComponent(() => import('./lab/kitchen.tsx'), 'KitchenPage') }),
           // otto/mamoru#512: the recovery file as guardian bench, same rule.
           createRoute({ getParentRoute: () => rootRoute, path: '/dev/guardian', component: lazyRouteComponent(() => import('./lab/guardian-dev.tsx'), 'GuardianDevPage') }),
+          // otto/mamoru#617: the strategies stage, each scene by its address, same rule.
+          createRoute({ getParentRoute: () => rootRoute, path: '/dev/strategies', component: lazyRouteComponent(() => import('./lab/strategies-dev.tsx'), 'StrategiesDevPage') }),
         ]
       : []),
     createRoute({ getParentRoute: () => rootRoute, path: '/onboarding', beforeLoad: home }),
