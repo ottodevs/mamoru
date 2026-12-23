@@ -8,7 +8,7 @@
 // module's own finalize) the new passkey K3 cannot withdraw with the flag off, which is today, and can with it on. K1 is
 // refused then, until K3 adds it again: it signs as its own proxy. A recovery is cancelled by K2 behind its own switch.
 // Monad: with no passkey factory K2 is refused at the prepare; with the factory replayed there, it signs.
-// Ethereum: K2 converts ETH and moves USDC home through BridgeOut.
+// Ethereum: K2 converts ETH and moves USDC home through BridgeOut. The USDC-paid path is in e2e-l1-userop.ts.
 //
 // Not part of `bun test` by default (needs anvil and RPCs). Run:
 //   PATH=$HOME/.foundry/bin:$PATH MAMORU_APPROVING_SIGNER_FORK=1 bun test apps/mamoru-operator/test/approving-signer-fork.test.ts
@@ -18,7 +18,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createPublicClient, getAddress, http, toHex, type Hex, type PublicClient } from 'viem'
+import { createPublicClient, encodeFunctionData, getAddress, http, keccak256, parseAbi, toHex, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address, OwnerSignature } from '@mamoru/domain'
 import { address, baseRegistry, erc20Abi, ethereumRegistry, monadRegistry, safeAbi } from '@mamoru/registry'
@@ -29,7 +29,7 @@ import { encodeWebAuthnSignature } from '@mamoru/account/live'
 import { backupOwnerChallenge } from '@mamoru/account/backup-owner'
 import { readGuardian, recoveryRequestCall, recoveryTypedData, signRecoveryRequest } from '@mamoru/account/guardian'
 import { recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
-import { passkeyOwner, passkeyProofChallenge, SIGNER_FACTORY } from '@mamoru/account/passkey-owner'
+import { browserWebAuthnParts, passkeyOwner, passkeyProofChallenge, passkeySafeSignature, SIGNER_FACTORY } from '@mamoru/account/passkey-owner'
 import { startForkProxy, type ForkProxy } from '../../../packages/scenarios/proxy/index.ts'
 import { assertNoKeyInArgv, sanitizedEnv } from '../../../packages/scenarios/fork/anvil.ts'
 import { Lab } from '../../../packages/scenarios/fixtures/lab.ts'
@@ -37,7 +37,7 @@ import { WHALE } from '../../../packages/scenarios/fixtures/world.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { factorySpec, planFactory } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { SIGNER_CREATE_GAS } from '../src/approver.ts'
-import { ACROSS_SPOKE_POOL, BridgeOut, type Fetch } from '../src/bridge-out.ts'
+import { ACROSS_SPOKE_POOL, BridgeOut, USEROP_VERIFY_GAS, type Fetch } from '../src/bridge-out.ts'
 import { GuardianRelay } from '../src/guardian.ts'
 import { GuardianRecoveryRelay } from '../src/guardian-recovery.ts'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
@@ -225,11 +225,15 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
     'RCS-06, RC-04: a key the Safe does not have, and one passkey under the other\'s name: refused, the relayer sends nothing',
     async () => {
       const before = await sends()
-      const { ownerTx } = await op.prepareTransfer(two, { to: SINK, amountUsdc: '1000000' })
-      expect(await refusal(op.submit(by(two, K4), 'transfer', assertion(ownerTx, K4)))).toBe('SIGNER_NOT_OWNER')
-      expect(await refusal(op.submit(by(two, K2), 'transfer', assertion(ownerTx, K1)))).toBe('BAD_SIGNATURE')
-      expect(await refusal(op.submit(by(two, K2), 'transfer', assertion(ownerTx, K4)))).toBe('BAD_SIGNATURE')
-      expect(await refusal(op.submit(two, 'transfer', assertion(ownerTx, K2)))).toBe('BAD_SIGNATURE')
+      // Each on its own prepare: a signature that is not the named passkey's spends it.
+      const as = async (named: SoftwarePasskey, signs: SoftwarePasskey) => {
+        const { ownerTx } = await op.prepareTransfer(two, { to: SINK, amountUsdc: '1000000' })
+        return refusal(op.submit(by(two, named), 'transfer', assertion(ownerTx, signs)))
+      }
+      expect(await as(K4, K4)).toBe('SIGNER_NOT_OWNER')
+      expect(await as(K2, K1)).toBe('BAD_SIGNATURE')
+      expect(await as(K2, K4)).toBe('BAD_SIGNATURE')
+      expect(await as(K1, K2)).toBe('BAD_SIGNATURE')
       expect(await sends()).toBe(before)
     },
     LONG,
@@ -346,9 +350,34 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
       expect(await refusal(op.prepareTransfer(by(two, K2), { to: SINK, amountUsdc: '1000000' }))).toBe('SIGNER_NOT_OWNER')
       expect(await refusal(op.prepareCancelRecovery(by(two, K2)))).toBe('NO_RECOVERY_PENDING')
       expect(await refusal(op.prepareGuardianRemove(by(two, K2), { guardian: file.address }))).toBe('SIGNER_NOT_OWNER')
-      expect(await refusal(op.prepareBackupOwner(by(two, K2), { remove: SHARED }))).toBe('SIGNER_REMOVE_SELF')
+      expect(await refusal(op.prepareBackupOwner(by(two, K2), { remove: SHARED }))).toBe('SIGNER_NOT_OWNER')
       expect(await sends()).toBe(before)
       await withdraw(two, K1)
+    },
+    LONG,
+  )
+
+  test(
+    'RC-06: K2 removes the passkey the account was created with; K1 approves nothing from then on, and K2 everything',
+    async () => {
+      const lost = context([SHARED, P2], salt + 3n)
+      await f.lab.whaleTransfer('USDC', WHALE, lost.address as Address, 5_000_000n)
+      await withdraw(lost, K2)
+      await addWallet(lost, K2)
+      const { ownerTx } = await op.prepareTransfer(lost, { to: SINK, amountUsdc: '1000000' })
+      // K1 cannot remove itself, nor sign the removal K2 prepared.
+      expect(await refusal(op.prepareBackupOwner(lost, { remove: SHARED }))).toBe('SIGNER_REMOVE_SELF')
+      const p = await op.prepareBackupOwner(by(lost, K2), { remove: SHARED })
+      expect(await refusal(op.submitBackupOwner(lost, { ...assertion(p, K1), namedRemove: SHARED } as never))).toBe('SIGNER_REMOVE_SELF')
+      await removeOwner(lost, K2, SHARED)
+      expect(await owners(lost.address)).toEqual([wallet.address, P2])
+      const before = await sends()
+      expect(await refusal(op.submit(lost, 'transfer', assertion(ownerTx, K1)))).toBe('SIGNER_NOT_OWNER')
+      expect(await refusal(op.prepareTransfer(lost, { to: SINK, amountUsdc: '1000000' }))).toBe('SIGNER_NOT_OWNER')
+      expect(await sends()).toBe(before)
+      // The address is still the one K1 derives, and the operator still runs the account for K2.
+      expect(op.account(by(lost, K2), { readOnly: true }).live.safe).toBe(lost.address as Address)
+      await withdraw(lost, K2)
     },
     LONG,
   )
@@ -504,6 +533,24 @@ describe.skipIf(!RUN)('the approving signer on an Ethereum fork: money home and 
       expect((await bo.submit(by(ctx, K2), assertion(again as never, K2))).route).toMatchObject({ state: 'deposited' })
       expect((await sends()) - before).toBe(5)
       expect(await held()).toBe(0n)
+    },
+    LONG,
+  )
+
+  test(
+    'the signature check of a proxy against the one of the shared signer, which stands in for it in a gas estimate',
+    async () => {
+      // The Safe is there after the test above, with both as owners. Same hash, same blob size: only the signer differs.
+      const data = '0x5a7e0613' as Hex
+      const hash = keccak256(data)
+      const check = parseAbi(['function checkSignatures(bytes32 dataHash, bytes data, bytes signatures) view'])
+      const gas = (k: SoftwarePasskey, signer: Address) =>
+        f.pc.estimateGas({ account: f.relayer.address, to: ctx.address as Address, data: encodeFunctionData({ abi: check, functionName: 'checkSignatures', args: [hash, data, passkeySafeSignature(signer, browserWebAuthnParts(assertion({ prepareId: 'x', safeTxHash: hash }, k), hash))] }) })
+      const [shared, proxy] = [await gas(K1, SHARED), await gas(K2, P2)]
+      console.log(`[fork] checkSignatures: ${shared} gas by the shared signer, ${proxy} by a proxy`)
+      const over = proxy > shared ? proxy - shared : 0n
+      // Under the fifth that is added to every estimate, on the smallest limit that is ever signed.
+      expect(over).toBeLessThan(USEROP_VERIFY_GAS / 10n)
     },
     LONG,
   )

@@ -25,6 +25,7 @@ import { address, baseRegistry, entryPointV07Abi, erc20Abi } from '@mamoru/regis
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { P256_N } from '@mamoru/account/live'
+import { passkeyOwner } from '@mamoru/account/passkey-owner'
 import { userOpLogs, type PaymasterFields } from '@mamoru/account/userop'
 import { anvilBinary, assertNoKeyInArgv, sanitizedEnv } from '../../../packages/scenarios/fork/anvil.ts'
 import { startForkProxy } from '../../../packages/scenarios/proxy/index.ts'
@@ -452,6 +453,61 @@ try {
   check((await code(make().prepare(uctx))) === 'BRIDGE_IN_PROGRESS', 'unconfirmed, nonce unspent, 1 minute old: blocking')
   writeFileSync(file, JSON.stringify({ ...uj, routes: { ...uj.routes, [uctx.accountKey]: stuck(20) } }))
   check((await code(make().prepare(uctx))) === 'ok', 'unconfirmed, nonce unspent, 20 minutes old: the chain proves it did not run, a new move may start')
+
+  // otto/mamoru#613: another passkey of the account approves. Its proxy has no code on Ethereum and neither has the Safe:
+  // the signed userOp is simulated with the proxy created, then createSigner is paid, then the bundler gets it.
+  {
+    const k2 = new SoftwarePasskey(PASSKEY_SCALARS.a2)
+    const proxy = passkeyOwner(k2.x, k2.y).address
+    const saltNonce = BigInt(Date.now()) * 1000n + 613n
+    const both = [owners[0]!, proxy]
+    const kctx: AccountContext = { ...newAccount('second'), owners: both, saltNonce: saltNonce.toString(), address: counterfactualAddress(accountSetup(both, saltNonce, webAuthnSigner(passkey.x, passkey.y))) }
+    const byK2: AccountContext = { ...kctx, approver: { x: toHex(k2.x, { size: 32 }), y: toHex(k2.y, { size: 32 }) } }
+    await fund(kctx.address, AMOUNT)
+    const kdir = mkdtempSync(join(tmpdir(), 'mamoru-e2e-second-'))
+    const second = () => {
+      const b = make({ stateDir: kdir })
+      b.approverOf = (c) => ({ creation: passkey, key: c.approver ? { x: BigInt(c.approver.x), y: BigInt(c.approver.y) } : passkey })
+      return b
+    }
+    let kbo = second()
+    const sentTxs = () => l1.getTransactionCount({ address: l1Relayer.address })
+    const hasCode = async (a: Address) => ((await l1.getCode({ address: a })) ?? '0x') !== '0x'
+    check(!(await hasCode(proxy)) && !(await hasCode(kctx.address)), 'second passkey: neither its proxy nor the account has code on Ethereum')
+    const txs0 = await sentTxs()
+    check((await code(kbo.submit(byK2, browserSign(await kbo.prepare(byK2))))) === 'BAD_SIGNATURE', 'second passkey named, first one signs: BAD_SIGNATURE')
+    // The paymaster stops accepting its signer between the prepare and the submit: handleOps would revert.
+    const signerSlot = keccak256(encodeAbiParameters([{ type: 'address' }, { type: 'uint256' }], [PM_SIGNER.address, BigInt(slot)]))
+    const doomed = await kbo.prepare(byK2)
+    await lab.rpc('anvil_setStorageAt', [pm, signerSlot, numberToHex(0, { size: 32 })])
+    check((await code(kbo.submit(byK2, browserSign(doomed, k2)))) === 'BRIDGE_SIMULATION', 'a userOp the EntryPoint would refuse: BRIDGE_SIMULATION')
+    await lab.rpc('anvil_setStorageAt', [pm, signerSlot, numberToHex(1, { size: 32 })])
+    check((await sentTxs()) === txs0 && !(await hasCode(proxy)), 'nothing was paid for either: no proxy created, the relayer sent nothing')
+    const verify = async (tx: Hex) => {
+      // The limit covers the account's creation too.
+      const top = await lab.rpc<Frame>('debug_traceTransaction', [tx, { tracer: 'callTracer' }])
+      const find = (x: Frame, sel: string): string | undefined => (x.input?.startsWith(sel) ? x.gasUsed : x.calls?.map((c) => find(c, sel)).find(Boolean))
+      const [made, checked] = ['0x570e1a36', '0x19822f7c'].map((sel) => BigInt(find(top, sel) ?? '0x0')) as [bigint, bigint]
+      return checked && made + checked
+    }
+    const limit = (id: string) => (kbo as unknown as { prepared: Map<string, { userOp: { op: UserOperation<'0.7'> } }> }).prepared.get(id)!.userOp.op.verificationGasLimit
+    const kp = await kbo.prepare(byK2)
+    const limit1 = limit(kp.prepareId)
+    const k = await kbo.submit(byK2, browserSign(kp, k2))
+    check(k.route?.state === 'deposited' && (await sentTxs()) - txs0 === 2 && (await hasCode(proxy)) && (await hasCode(kctx.address)), `second passkey, everything still to create: ${k.route?.state}, two transactions (createSigner, handleOps)`)
+    const used1 = await verify((await opEvent(k.route!.userOpHash!))!.tx.transactionHash)
+    // The first one is filled on Base; the account is free for the next.
+    kbo = second()
+    check((await kbo.status(kctx)).route?.state === 'filled', 'second passkey: the first move is filled')
+    await fund(kctx.address, AMOUNT)
+    const kp2 = await kbo.prepare(byK2)
+    const limit2 = limit(kp2.prepareId)
+    const kk = await kbo.submit(byK2, browserSign(kp2, k2))
+    check(kk.route?.state === 'deposited' && (await sentTxs()) - txs0 === 3, `second passkey again: ${kk.route?.state}, one transaction`)
+    const used2 = await verify((await opEvent(kk.route!.userOpHash!))!.tx.transactionHash)
+    check(used1 > 0n && used1 < limit1 && used2 > 0n && used2 < limit2, `verification by the proxy: ${used1} of ${limit1} gas with the account created in it, ${used2} of ${limit2} after`)
+    guard = bo.bundlerGuard()
+  }
 
   // One account's move in flight does not queue another account behind it: BRIDGE_BUSY, its approval kept.
   const b1 = newAccount('busy1')

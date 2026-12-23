@@ -901,8 +901,9 @@ export class BridgeOut {
     let gas = base
     let stub: PaymasterFields
     // otto/mamoru#613: the estimate must run a signature check. A proxy that is not created yet has no code, so nothing would
-    // be measured: the shared signer stands in for it, the same check read from storage, dearer than the proxy's own
-    // (measured in approving-signer-fork.test.ts). The signed userOp is simulated with the proxy created before it is paid for.
+    // be measured: the shared signer stands in for it, the same check with the key read from storage. The two are about 5k gas
+    // apart (measured in approving-signer-fork.test.ts), under the fifth added below. The signed userOp, limits included, is
+    // simulated with the proxy created before it is paid for.
     const measured = create ? undefined : signer.address
     try {
       stub = await aa.paymaster.stub(build(placeholder, balance, base))
