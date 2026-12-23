@@ -114,6 +114,10 @@ export async function sessionsUnder(db: Db, held: Held, now: readonly Address[],
     // Another request changed the kept set first. A sign-in compares again; a reader answers what that request left.
     const again = await heldOf(db, h.account_key)
     if (!opening || !again) return again?.epoch ?? null
+    // And it ended the sessions: an owner of this reading that is not in the set it left may be the one that went. It is not
+    // taken back; the next attempt reads the owners again.
+    const left = keptSet(again)
+    if (again.epoch !== held.epoch && next.some((o) => !left.includes(o))) return null
     h = again
   }
   return null

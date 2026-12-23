@@ -66,12 +66,16 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
   /** Where the account's Safe is; `elsewhere`: its Safes at another address (Monad). */
   let homeAddress: Address | null = null
   const elsewhere = new Set<string>()
+  /** Chains with no passkey factory, whether the account has a Safe there or not. */
+  const noFactory = new Set<number>()
+  let onRead: (() => Promise<void>) | null = null
   let answer: ((c: Call) => { status: number; body: unknown } | null) | null = null
   const chainOf = (url: string) => (url.includes('eth') ? 1 : url.includes('monad') ? 143 : 8453)
 
   const chainFetch = async (url: string, init: RequestInit) => {
     const req = JSON.parse(String(init.body)) as { id: number; method: string; params: [{ to?: Address; data: Hex } | string, string?] }
     reads.push(`${new URL(url).hostname} ${req.method}`)
+    await onRead?.()
     const how = [...broken].find(([k]) => url.includes(k))?.[1]
     if (how === 'down') return new Response('down', { status: 503 })
     const id = chainOf(url)
@@ -84,7 +88,7 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     if (req.method === 'eth_getCode') return ok(owners ? '0x6080' : '0x')
     const one = (to: Address, data: Hex): Hex => {
       if (isAddressEqual(to, MULTICALL3)) return encodeFunctionResult({ abi: multicallAbi, functionName: 'getChainId', result: BigInt(id) })
-      if (isAddressEqual(to, SIGNER_FACTORY)) return safe?.factory === false ? '0x' : encodeFunctionResult({ abi: signerFactoryAbi, functionName: 'SINGLETON', result: SIGNER_SINGLETON })
+      if (isAddressEqual(to, SIGNER_FACTORY)) return safe?.factory === false || noFactory.has(id) ? '0x' : encodeFunctionResult({ abi: signerFactoryAbi, functionName: 'SINGLETON', result: SIGNER_SINGLETON })
       // Only the account's own Safe has code; any other address answers like an empty one.
       if (!owners || (homeAddress && !isAddressEqual(to, homeAddress) && !elsewhere.has(to.toLowerCase()))) return '0x'
       return data === encodeFunctionData({ abi: safeAbi, functionName: 'nonce' }) ? encodeFunctionResult({ abi: safeAbi, functionName: 'nonce', result: safe?.nonce ?? 0n }) : encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: owners })
@@ -185,6 +189,8 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     h,
     chainFetch,
     chain,
+    elsewhere,
+    noFactory,
     broken,
     reads,
     calls,
@@ -195,6 +201,10 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     id,
     answer(f: typeof answer) {
       answer = f
+    },
+    /** What another request does while this one reads the chain. */
+    onRead(f: typeof onRead) {
+      onRead = f
     },
     /** Every statement that matches fails, as D1 does when it is not well (null: none). */
     fail(q: RegExp | null) {

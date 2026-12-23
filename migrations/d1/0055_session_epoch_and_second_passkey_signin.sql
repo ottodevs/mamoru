@@ -7,7 +7,7 @@
 -- lists every one that is (read only, works before this file is applied; expected: no rows):
 --
 -- SELECT credential_id, COUNT(*) AS named, group_concat(what || ' ' || account_key, ', ') AS by_whom FROM (
---   SELECT passkey_credential_id AS credential_id, 'account' AS what, account_key FROM accounts WHERE chain_id = 8453
+--   SELECT passkey_credential_id AS credential_id, 'account' AS what, account_key FROM accounts WHERE remote_json IS NULL
 --   UNION ALL SELECT passkey_credential_id, 'sign-up', account_key FROM onboarding_pending
 --   UNION ALL SELECT credential_id, 'second passkey', account_key FROM second_passkeys
 --   UNION ALL SELECT credential_id, 'recovery', account_key FROM guardian_recovery_challenges WHERE new_owner IS NOT NULL

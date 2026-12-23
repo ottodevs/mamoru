@@ -16,7 +16,7 @@ import { ownersOf, type AccountRow } from './store.ts'
 import { ownerSetRow } from './owner-set.ts'
 import { CREDENTIAL_ID, knownSecondPasskeys } from './passkeys.ts'
 import { passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
-import { answerWithCredentials, approvalsOf, approverNamed, approvingPasskeys, cannotApprove, credentialElsewhere, hintedOwner, prepareFor, secondPasskeyLive, type AccountPasskey, type Approvals, type ApproverKey } from './approver.ts'
+import { answerWithCredentials, approvalsOf, approverNamed, approvingPasskeys, credentialElsewhere, credentialsOnRemote, hintedOwner, prepareFor, secondPasskeyLive, type AccountPasskey, type Approvals, type ApproverKey } from './approver.ts'
 import { settleRemoval } from './owner-removal.ts'
 import { ownerRpcUrls, readOwnersTwice, type OwnersRead } from './safe-owners.ts'
 import { heldOf, sessionsUnder, type Held } from './session-owners.ts'
@@ -377,12 +377,17 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const out = await withUnusableOwners(c.env.DB, row, r, passkeys?.counted)
     if (!passkeys || c.var.opsView) return pass(out)
     // otto/mamoru#613 (spec 018 RC-09): a removal whose answer was lost is settled here, and one made outside Mamoru is seen
-    // here, so the removed signer's sessions end. Neither is what was asked: a failure leaves it to the next reader.
+    // here, so the removed signer's sessions end. Neither is what was asked: a failure leaves it to the next reader, and one
+    // that fails does not keep the other from running.
     try {
       await settleRemoval(c.env, c.var.chainFetch, row, c.var.now().toISOString())
+    } catch (e) {
+      console.error('removal of a signer not settled', e instanceof Error ? e.message : String(e))
+    }
+    try {
       if (seen?.read.kind === 'safe') await sessionsUnder(c.env.DB, seen.held, seen.read.owners, false)
     } catch (e) {
-      console.error('signers of the home not settled', e instanceof Error ? e.message : String(e))
+      console.error('signers of the home not compared', e instanceof Error ? e.message : String(e))
     }
     return pass(withPasskeysOn(out, passkeys.perSafe))
   })
@@ -497,9 +502,9 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (row instanceof Response) return row
     if (!row.guardian) return apiError(c, 409, 'Your account has no recovery file to take to your Safe on another network.', 'GUARDIAN_NOT_OFFERED')
     // The current confirmed owner set (a backup owner added and confirmed on the home), else the one it was created with: the
-    // remote's, deployed or not, so only a passkey in it can approve there (otto/mamoru#613).
+    // ones the remote is derived from, and has when it is deployed.
     const owners = (await ownerSetRow(c.env.DB, row))?.recorded ?? ownersOf(row)
-    const { a, r, by } = await operatorPrepare(c, row, 'guardian/remote/prepare', '{}', 'owner', owners)
+    const { a, r } = await operatorPrepare(c, row, 'guardian/remote/prepare', '{}', 'owner', owners)
     if (r instanceof Response) return r
     if (r.status !== 200) return pass(r)
     let parsed: unknown
@@ -513,9 +518,11 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       console.error(`guardian remote prepare refused for ${row.account_key}: ${why}`)
       return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
     }
-    // The operator does not look at the key here (the remote Safe itself checks the signature), so the Worker does.
-    if (a && !by && (parsed as PreparedRemote).tx) return cannotApprove(c)
-    return pass(await answerWithCredentials(c, a, by, r, owners))
+    // otto/mamoru#613: the operator does not look at the key here, so the Worker reads who approves on the remote itself.
+    const { tx, chainId, remote } = parsed as PreparedRemote & { chainId: number; remote: Address }
+    if (!a || !tx) return pass(r)
+    const credentialIds = await credentialsOnRemote(c, a, row, chainId, remote, owners)
+    return credentialIds instanceof Response ? credentialIds : pass({ ...r, text: JSON.stringify({ ...(parsed as object), credentialIds }) })
   })
 
   routes.post('/:accountKey/guardian/remote', async (c) => {

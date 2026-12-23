@@ -941,7 +941,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (active && (BigInt(active.safe_nonce) !== f.read.nonce || !isAddressEqual(active.backup as Address, removal.owner))) return answer('pending')
     const forwarded = JSON.stringify({ remove: removal.owner, intendedOwners: home, ...(chainId === ETHEREUM ? { chainId } : {}) })
     const a = withoutOwner(await approvalsOf(c, f.row, 'owner'), f.read.owners, removal.owner)
-    if (a?.passkeys.length === 0) return removesItself(c)
+    // Its removal on Base was another passkey's: here only the one that goes may approve, or owns this Safe.
+    if (a?.passkeys.length === 0) return apiError(c, 409, `None of your other passkeys can approve on ${NETWORK[chainId]} yet, so this signer stays there. Nothing was sent.`, 'SIGNER_NOT_OWNER')
     const { r, by } = await operatorPrepare(c, a, f.row, forwarded, f.read.owners)
     if (r instanceof Response) return r
     if (r.status !== 200) return r.status >= 400 ? pass(r) : apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')

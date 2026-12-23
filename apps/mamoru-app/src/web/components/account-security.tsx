@@ -69,8 +69,9 @@ export const securityCopy = {
   confirmPasskey: 'Confirm new passkey',
   confirmPasskeyBody: 'New passkey created. Confirm it once, then your current passkey approves adding it.',
   approvePasskey: 'Approve adding the new passkey as a signer.',
-  passkeyAdded: 'Passkey added. Mamoru cannot approve with it yet.',
-  // otto/mamoru#613 (spec 018 RC-08): once the account counts it, it signs in and approves.
+  passkeyAdded: 'Passkey added.',
+  // otto/mamoru#613 (spec 018 RC-08): what the account says of it, once read again: not counted yet, or it signs in and approves.
+  passkeyAddedPending: 'Passkey added. Mamoru cannot approve with it yet.',
   passkeyAddedLive: 'Passkey added. It signs in and approves, like your first one.',
   passkeyPending: 'Second passkey',
   passkeyPendingState: "Added · can't approve in Mamoru yet",
@@ -217,13 +218,16 @@ export function passkeyPendingText(partial: Extract<AccountSecurity, { known: tr
 }
 
 /**
- * The end of adding the passkey that is the owner `added`, in the words of what the account's next read says of that one:
- * it signs in and approves, or not yet. A second signer of the account may be another one, a wallet for example.
+ * The end of adding the passkey that is the owner `added`, in the words of what the account says of that owner: it signs in
+ * and approves, or not yet. Only a read made after the add lists it; until one does (the read from before, or one that
+ * failed) neither is said. A second signer of the account may be another one, a wallet for example.
  */
-export function passkeyAddedFlow<F extends { kind: string }>(flow: F, sec: { secondSigner: boolean; unusableOwners: string[] }): F {
+export function passkeyAddedFlow<F extends { kind: string }>(flow: F, sec: { signingOwners: string[]; unusableOwners: string[] }): F {
   const { text, added } = flow as { text?: string; added?: string }
-  const counted = !!added && sec.secondSigner && !sec.unusableOwners.includes(added.toLowerCase())
-  return counted && flow.kind === 'done' && text === securityCopy.passkeyAdded ? { ...flow, text: securityCopy.passkeyAddedLive } : flow
+  if (!added || flow.kind !== 'done' || text !== securityCopy.passkeyAdded) return flow
+  const owner = added.toLowerCase()
+  if (sec.signingOwners.includes(owner)) return { ...flow, text: securityCopy.passkeyAddedLive }
+  return sec.unusableOwners.includes(owner) ? { ...flow, text: securityCopy.passkeyAddedPending } : flow
 }
 
 // ---- the panel -------------------------------------------------------------------------------------------------------

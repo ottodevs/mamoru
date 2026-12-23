@@ -184,7 +184,7 @@ describe('signer removal verdict', () => {
   test('the list: the primary passkey first, the others with their kind, then the recovery file', () => {
     const s = { ...status({ owners: [PASSKEY2, WALLET, SIGNER], guardians: [FILE] }), unusableOwners: [PASSKEY2] }
     expect(signersOf(s, SIGNER, { [WALLET]: 'wallet' })).toEqual([
-      { kind: 'passkey', address: SIGNER, primary: true },
+      { kind: 'passkey', address: SIGNER, primary: true, usable: true },
       { kind: 'signer', address: PASSKEY2, primary: false, usable: false },
       { kind: 'wallet', address: WALLET, primary: false, usable: true },
       { kind: 'recovery-file', address: FILE },

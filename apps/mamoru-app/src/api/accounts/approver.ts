@@ -149,6 +149,8 @@ export async function approvalsOf(c: Context<AppEnv>, row: AccountRow, what: 'ca
 const approverOf = (p: AccountPasskey): ApproverKey | undefined => (p.kind === 'creation' ? undefined : { x: p.x, y: p.y })
 
 export const cannotApprove = (c: Context<AppEnv>) => apiError(c, 409, 'This passkey cannot approve for your account. Nothing was sent. Approve with another one.', 'SIGNER_NOT_OWNER')
+/** RC-05, as the operator says it: the passkey owns the Safe on a network where nothing can check its signature yet. */
+const noFactory = (c: Context<AppEnv>) => apiError(c, 409, 'This passkey cannot approve on this network yet. Nothing was sent. Approve with another one.', 'SIGNER_FACTORY_MISSING')
 
 /**
  * RC-02: the key of the credential an approval names. None named (an older app): the creation passkey. One that is not of
@@ -192,6 +194,9 @@ function ownerOn(creation: Pick<AccountPasskey, 'x' | 'y'>, p: AccountPasskey, o
   return signer && approves(signer, owners) ? signer.address : null
 }
 
+/** The passkey this device signed in with first, then the creation one, then the others. */
+const hintedFirst = (a: Approvals): AccountPasskey[] => [...a.passkeys].sort((p, q) => Number(q.credentialId === a.hint) - Number(p.credentialId === a.hint))
+
 /**
  * A prepare, asked for the passkey most likely to approve it: the one this device signed in with, then the creation one,
  * then the others, until the operator finds one that approves on that Safe. `by`: that passkey. `owners`: that Safe's, when
@@ -202,7 +207,7 @@ function ownerOn(creation: Pick<AccountPasskey, 'x' | 'y'>, p: AccountPasskey, o
  */
 export async function prepareFor<R extends Answer>(a: Approvals | null, call: (approver: ApproverKey | undefined) => Promise<R | Response>, owners?: readonly Address[]): Promise<{ r: R | Response; by: AccountPasskey | null }> {
   if (!a) return { r: await call(undefined), by: null }
-  const order = [...a.passkeys].sort((p, q) => Number(q.credentialId === a.hint) - Number(p.credentialId === a.hint))
+  const order = hintedFirst(a)
   const own = owners ? order.filter((p) => ownerOn(a.creation, p, owners)) : order
   let refusal: R | null = null
   // None of them owns it as the caller read it: the operator, which reads it again, says so for one.
@@ -261,22 +266,20 @@ function approving(home: AccountRow, passkeys: readonly AccountPasskey[], read: 
 /**
  * RC-07: a prepared approval with `credentialIds`, the credentials that can approve on its Safe now, for the passkey prompt:
  * the one the operator just accepted, then every other one the Worker reads as an owner there. The Safe and its chain are
- * the answer's own; `created`: the owners of one that is not deployed yet, when they are not the ones of the home. A read
- * that fails leaves the accepted one alone, and never an answer unsent: what was prepared may already be held.
+ * the answer's own. A read that fails leaves the accepted one alone, and never an answer unsent: what was prepared may
+ * already be held.
  */
-export async function withCredentials(c: Context<AppEnv>, a: Approvals | null, by: AccountPasskey | null, prepared: unknown, created?: readonly Address[]): Promise<unknown> {
+export async function withCredentials(c: Context<AppEnv>, a: Approvals | null, by: AccountPasskey | null, prepared: unknown): Promise<unknown> {
   if (!a || !by || typeof prepared !== 'object' || prepared === null) return prepared
   const { ownerTx } = prepared as { ownerTx?: unknown }
-  if (typeof ownerTx === 'object' && ownerTx !== null) return { ...prepared, ownerTx: await withCredentials(c, a, by, ownerTx, created) }
-  // A V4 remote's own prepare names its Safe `remote`.
-  const { safe, remote, chainId } = prepared as { safe?: unknown; remote?: unknown; chainId?: unknown }
-  const at = safe ?? remote
+  if (typeof ownerTx === 'object' && ownerTx !== null) return { ...prepared, ownerTx: await withCredentials(c, a, by, ownerTx) }
+  const { safe, chainId } = prepared as { safe?: unknown; chainId?: unknown }
   const ids = [by.credentialId]
   try {
-    if (a.passkeys.length > 1 && typeof at === 'string' && typeof chainId === 'number') {
+    if (a.passkeys.length > 1 && typeof safe === 'string' && typeof chainId === 'number') {
       const home = await homeOf(c.env.DB, a.row)
-      const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, at as Address)
-      for (const s of approving(home, a.passkeys, read, created)) if (!ids.includes(s.passkey.credentialId)) ids.push(s.passkey.credentialId)
+      const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, safe as Address)
+      for (const s of approving(home, a.passkeys, read)) if (!ids.includes(s.passkey.credentialId)) ids.push(s.passkey.credentialId)
     }
   } catch (e) {
     console.error('approving credentials not read', e instanceof Error ? e.message : String(e))
@@ -285,7 +288,7 @@ export async function withCredentials(c: Context<AppEnv>, a: Approvals | null, b
 }
 
 /** withCredentials over an operator's 200, as text; anything that is not an object passes as it came. */
-export async function answerWithCredentials<R extends Answer>(c: Context<AppEnv>, a: Approvals | null, by: AccountPasskey | null, r: R, created?: readonly Address[]): Promise<R> {
+export async function answerWithCredentials<R extends Answer>(c: Context<AppEnv>, a: Approvals | null, by: AccountPasskey | null, r: R): Promise<R> {
   if (!a || !by || r.status !== 200) return r
   let prepared: unknown
   try {
@@ -293,7 +296,21 @@ export async function answerWithCredentials<R extends Answer>(c: Context<AppEnv>
   } catch {
     return r
   }
-  return { ...r, text: JSON.stringify(await withCredentials(c, a, by, prepared, created)) }
+  return { ...r, text: JSON.stringify(await withCredentials(c, a, by, prepared)) }
+}
+
+/**
+ * RC-05, RC-07: the credentials that can approve on the account's V4 remote `remote`, for the one prepare whose operator does
+ * not look at the key (the remote itself checks the signature, later). So nothing is offered on a guess: only a passkey that
+ * is an owner there now, or is one of `created`, the owners it will have, while it is not deployed. A refusal otherwise.
+ */
+export async function credentialsOnRemote(c: Context<AppEnv>, a: Approvals, home: AccountRow, chainId: number, remote: Address, created: readonly Address[]): Promise<string[] | Response> {
+  const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, remote)
+  if (read.kind === 'unread') return apiError(c, 503, 'Your account on the other network could not be read just now. Nothing was signed. Try again in a minute.', 'CHAIN_UNREADABLE')
+  const can = approving(home, hintedFirst(a), read, created)
+  if (can.length) return can.map((s) => s.passkey.credentialId)
+  // The same with the factory there: one that owns it and only waits for that.
+  return approving(home, a.passkeys, { ...read, factory: true }, created).length ? noFactory(c) : cannotApprove(c)
 }
 
 /**

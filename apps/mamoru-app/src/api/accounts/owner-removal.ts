@@ -85,8 +85,9 @@ export async function settleRemoval(env: Env, fetcher: ChainFetch | undefined, r
       await recordRemoval(env.DB, row, r.owner, r.after, at)
       return { state: 'done' }
     } catch (e) {
-      // It ran and is not recorded: still named, so the next reader tries again.
-      return { state: 'unsettled', why: `the removal could not be recorded: ${e instanceof Error ? e.message : String(e)}` }
+      // It ran and is not recorded: still named, so the next reader tries again. The error stays in the log.
+      console.error(`owner removal of ${row.account_key} not recorded: ${e instanceof Error ? e.message : String(e)}`)
+      return { state: 'unsettled', why: 'the removal could not be recorded' }
     }
   }
   if (sameOwners(chain, r.after)) {

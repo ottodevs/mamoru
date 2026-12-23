@@ -74,9 +74,10 @@ export const signersCopy = {
 }
 
 const labelOf = (s: Signer) => (s.kind === 'recovery-file' ? signersCopy.file : s.primary ? signersCopy.primary : s.kind === 'passkey' ? (s.address.toLowerCase() === PASSKEY_SIGNER.toLowerCase() ? signersCopy.first : signersCopy.passkey) : s.kind === 'wallet' ? signersCopy.wallet : signersCopy.signer)
-// The passkey this device signed in with can be missing on a network too: that comes before "signs in and approves".
+// The passkey this device signed in with can be missing on a network too, or not count because one could not be read: both
+// come before "signs in and approves".
 const subOf = (s: Signer, missing: number[]) =>
-  s.kind === 'recovery-file' ? signersCopy.fileSub : missing.length ? signersCopy.unusableOn(missing.map(networkName).join(' and ')) : s.primary ? signersCopy.primarySub : s.usable ? signersCopy.signerSub : signersCopy.unusable
+  s.kind === 'recovery-file' ? signersCopy.fileSub : missing.length ? signersCopy.unusableOn(missing.map(networkName).join(' and ')) : !s.usable ? signersCopy.unusable : s.primary ? signersCopy.primarySub : signersCopy.signerSub
 
 /**
  * otto/mamoru#613 (spec 018 RC-07): the owner this device's passkey is on Base, from the passkeys the status says approve

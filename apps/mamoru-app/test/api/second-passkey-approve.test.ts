@@ -7,7 +7,8 @@ import { v4RemoteFromSpec } from '@mamoru/account/remote'
 import { accountSecurity, type SecurityStatus } from '@mamoru/account/security'
 import { ONE_AUTH_V4_REMOTE } from '@mamoru/policy'
 import { monadRegistry } from '@mamoru/registry'
-import { approvingPasskeys } from '../../src/api/accounts/approver.ts'
+import { approvingPasskeys, withCredentials } from '../../src/api/accounts/approver.ts'
+import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { register } from './helpers.ts'
 import { approval, K1, K2, K3, SHARED, world } from './second-passkey-world.ts'
 
@@ -17,6 +18,7 @@ import { approval, K1, K2, K3, SHARED, world } from './second-passkey-world.ts'
 type W = ReturnType<typeof world>
 const TO = '0x5a7e00000000000000000000000000000000bbbb'
 const REFUSED = { error: 'This passkey cannot approve for your account. Nothing was sent. Approve with another one.', code: 'SIGNER_NOT_OWNER' }
+const NO_FACTORY = { error: 'This passkey cannot approve on this network yet. Nothing was sent. Approve with another one.', code: 'SIGNER_FACTORY_MISSING' }
 const SELF = { error: 'The passkey you sign in with cannot remove itself.', code: 'SIGNER_REMOVE_SELF' }
 const signer = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
 const WALLET = signer.address as Address
@@ -376,7 +378,7 @@ describe('the next network, where only the passkey that goes may approve', () =>
     const cookie = (await w.post('/signers/remove', { owner: SHARED, ...approval(K2, p.body) })).cookie!
     w.monad([K2.proxy, SHARED])
     const n = posts(w).length
-    expect((await w.post('/backup-owner/follow', { chainId: 143 }, { cookie, hint: K2.credentialId })).body).toEqual(SELF)
+    expect((await w.post('/backup-owner/follow', { chainId: 143 }, { cookie, hint: K2.credentialId })).body).toEqual({ error: 'None of your other passkeys can approve on Monad yet, so this signer stays there. Nothing was sent.', code: 'SIGNER_NOT_OWNER' })
     expect(posts(w).length).toBe(n)
   })
 })
@@ -388,6 +390,8 @@ describe('the recovery file on the Monad remote', () => {
     const passkey: PasskeyOwner = { credentialId: K1.credentialId, x: K1.x, y: K1.y }
     const at = v4RemoteFromSpec({ address: w.address, owners: set, passkey }, spec, monadRegistry, 8453).address
     const tx = v4RemoteGuardianTx({ address: at }, set, FILE, monadRegistry)
+    // What it has when it is deployed; no code there otherwise.
+    w.elsewhere.add(at.toLowerCase())
     return { chainId: 143, remote: at, guardian: FILE, step: 'presign', tx: { to: tx.to, value: '0', data: tx.data, operation: tx.operation, nonce: tx.nonce.toString() }, safeTxHash: v4RemoteGuardianHash({ address: at, chainId: 143 }, set, FILE, monadRegistry), offer: { chainId: 143, address: at, spec } }
   }
   async function open(set: Address[], o: Parameters<typeof both>[0] = { live: true, any: true }) {
@@ -417,10 +421,60 @@ describe('the recovery file on the Monad remote', () => {
     expect((await none.post('/guardian/remote/prepare', {}, { hint: K1.credentialId })).body).toEqual(REFUSED)
   })
 
+  test('a deployed remote names the passkeys that own it now, not the ones of the recorded set', async () => {
+    const w = await open([K2.proxy, SHARED])
+    const ask = async (owners: Address[], hint = K1) => {
+      w.chain[143] = { owners, nonce: 0n }
+      return (await w.post('/guardian/remote/prepare', {}, { hint: hint.credentialId })).body
+    }
+    expect((await ask([K2.proxy])).credentialIds).toEqual([K2.credentialId])
+    expect((await ask([SHARED], K2)).credentialIds).toEqual([K1.credentialId])
+    expect((await ask([WALLET, K2.proxy, SHARED], K2)).credentialIds).toEqual([K2.credentialId, K1.credentialId])
+    expect(await ask([WALLET, K3.proxy])).toEqual(REFUSED)
+  })
+
+  test('no passkey factory there: the first passkey alone; a second one that owns it cannot approve yet, deployed or not', async () => {
+    const w = await open([K2.proxy, SHARED])
+    w.noFactory.add(143)
+    expect((await w.post('/guardian/remote/prepare', {}, { hint: K2.credentialId })).body.credentialIds).toEqual([K1.credentialId])
+    w.chain[143] = { owners: [K2.proxy], nonce: 0n }
+    const p = await w.post('/guardian/remote/prepare', {}, { hint: K2.credentialId })
+    expect([p.status, p.body]).toEqual([409, NO_FACTORY])
+    const alone = await open([K2.proxy])
+    alone.noFactory.add(143)
+    expect((await alone.post('/guardian/remote/prepare', {}, { hint: K2.credentialId })).body).toEqual(NO_FACTORY)
+  })
+
+  test('a remote that cannot be read: nobody is named on a guess', async () => {
+    const w = await open([K2.proxy, SHARED])
+    w.broken.set('monad-rpc1', 'down')
+    const p = await w.post('/guardian/remote/prepare', {}, { hint: K1.credentialId })
+    expect([p.status, p.body.code, 'tx' in p.body]).toEqual([503, 'CHAIN_UNREADABLE', false])
+  })
+
+  test('with nothing to sign there, the answer passes as it came and nothing is read', async () => {
+    const w = await open([K2.proxy, SHARED])
+    const { tx: _, safeTxHash: __, ...rest } = remote(w, [K2.proxy, SHARED])
+    w.answer(() => ({ status: 200, body: { ...rest, step: 'present' } }))
+    expect((await w.post('/guardian/remote/prepare', {})).body).toEqual({ ...rest, step: 'present' })
+    expect(w.reads).toEqual([])
+  })
+
+  test('no other answer of the operator is read as a Safe by a field named `remote`', async () => {
+    const w = await both({ live: true, any: true })
+    const row = w.h.db.raw.query('SELECT * FROM accounts').get() as AccountRow
+    const [k1, k2] = [K1, K2].map((k, i) => ({ kind: i ? ('second' as const) : ('creation' as const), credentialId: k.credentialId, ...key(k) }))
+    const c = { env: w.h.env, var: { chainFetch: w.chainFetch } } as never
+    const a = { row, creation: k1!, passkeys: [k1!, k2!], hint: null }
+    expect(await withCredentials(c, a, k1!, { chainId: 8453, remote: w.address })).toEqual({ chainId: 8453, remote: w.address, credentialIds: [K1.credentialId] })
+    expect(w.reads).toEqual([])
+    expect(await withCredentials(c, a, k1!, { chainId: 8453, safe: w.address })).toMatchObject({ credentialIds: [K1.credentialId, K2.credentialId] })
+  })
+
   test('flag off: as before', async () => {
     const w = await open([K2.proxy, SHARED], {})
     const p = await w.post('/guardian/remote/prepare', {}, { hint: K2.credentialId })
-    expect([p.status, 'credentialIds' in p.body]).toEqual([200, false])
+    expect([p.status, 'credentialIds' in p.body, w.reads]).toEqual([200, false, []])
     expect((await w.post('/guardian/remote', { signature: `0x${'ab'.repeat(65)}`, credentialId: K2.credentialId })).status).toBe(200)
     expect(posts(w).map((x) => 'approver' in x.ctx)).toEqual([false, false])
   })

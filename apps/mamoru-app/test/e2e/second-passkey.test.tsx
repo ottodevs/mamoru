@@ -7,7 +7,8 @@ import { address, baseRegistry } from '@mamoru/registry'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Address, OwnerTxToSign } from '@mamoru/domain'
 import { ApiContext, httpClient } from '../../src/web/api/client.ts'
-import { passkeyAddedFlow, passkeyPendingText, SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
+import { queryKeys } from '../../src/web/api/queries.ts'
+import { passkeyAddedFlow, passkeyPendingText, SecurityPanelBody, securityCopy, useAccountSecurity } from '../../src/web/components/account-security.tsx'
 import { deviceSigner, PASSKEY_SIGNER, SignersList, signersCopy } from '../../src/web/components/signers.tsx'
 import { fixtureClient } from '../../src/web/fixtures/client.ts'
 import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
@@ -162,15 +163,54 @@ describe('what Settings > Security says of a second passkey', () => {
   test('adding one ends with what the account then says of that one, not of another signer', () => {
     const done = { kind: 'done', text: securityCopy.passkeyAdded, added: SECOND.toUpperCase().replace('0X', '0x') }
     const says = (s: SecurityStatus, flow: { kind: string; text: string; added?: string } = done) => passkeyAddedFlow(flow, known(s)).text
-    expect(says(status({ unusable: true }))).toBe(securityCopy.passkeyAdded)
+    expect(says(status({ unusable: true }))).toBe(securityCopy.passkeyAddedPending)
     expect(says(status({}))).toBe(securityCopy.passkeyAddedLive)
     // A wallet beside it is a second signer already: the passkey is still one Mamoru does not approve with.
     const wallet = { ...status({ unusable: true }), owners: [SECOND, WALLET, SHARED], methods: { signing: 3, recovery: 0, ok: true } } as SecurityStatus
-    expect([known(wallet).secondSigner, says(wallet)]).toEqual([true, securityCopy.passkeyAdded])
+    expect([known(wallet).secondSigner, says(wallet)]).toEqual([true, securityCopy.passkeyAddedPending])
     expect(says({ ...wallet, unusableOwners: [WALLET] })).toBe(securityCopy.passkeyAddedLive)
     expect(says(status({}), { kind: 'done', text: 'Signer added.' })).toBe('Signer added.')
     expect(says(status({}), { kind: 'done', text: securityCopy.passkeyAdded })).toBe(securityCopy.passkeyAdded)
   })
+
+  test('until a read made after the add lists that owner, only that it was added: the account had a second signer already', () => {
+    const done = { kind: 'done', text: securityCopy.passkeyAdded, added: SECOND }
+    const before = { ...status({}), owners: [WALLET, SHARED], ownerKinds: { [WALLET]: 'wallet' }, unusableOwners: [] } as unknown as Extract<SecurityStatus, { state: 'deployed' }>
+    expect(known(before).secondSigner).toBe(true)
+    const client = new QueryClient()
+    const key = queryKeys.guardianStatus(FIXTURE_ACCOUNT_KEY)
+    const read = () => {
+      let sec: ReturnType<typeof useAccountSecurity>['sec']
+      const Panel = () => ((sec = useAccountSecurity(FIXTURE_ACCOUNT_KEY, false, FIXTURE_ADDRESS).sec), null)
+      render(<QueryClientProvider client={client}><ApiContext.Provider value={fixtureClient}><Panel /></ApiContext.Provider></QueryClientProvider>)
+      return sec
+    }
+    // The read from before the add, still there while the next one runs.
+    client.setQueryData(key, before)
+    const stale = read()
+    if (!stale?.known) throw new Error('unknown')
+    expect(passkeyAddedFlow(done, stale).text).toBe('Passkey added.')
+    // The next one failed: the account's security is not known, and what was read before still says nothing of that owner.
+    client.getQueryCache().find({ queryKey: key })!.setState({ status: 'error', error: new Error('down') })
+    expect([read(), passkeyAddedFlow(done, stale).text]).toEqual([undefined, 'Passkey added.'])
+    // Read after the add: counted, or not.
+    const after = { ...before, owners: [SECOND as Address, ...before.owners] }
+    for (const [status, says] of [[after, securityCopy.passkeyAddedLive], [{ ...after, unusableOwners: [SECOND] }, securityCopy.passkeyAddedPending]] as const) {
+      client.setQueryData(key, status)
+      const sec = read()
+      if (!sec?.known) throw new Error('unknown')
+      expect(passkeyAddedFlow(done, sec).text).toBe(says)
+    }
+  })
+
+  test("this device's own passkey, when a network could not be read: not counted, and it does not say that it approves", () =>
+    browser(() => {
+      rememberCredential(FIXTURE_ACCOUNT_KEY, C2)
+      // The network that was not read is in no list, so none is missing by name.
+      const text = signers(status({ unusable: true, passkeysOn: [both(8453)] }))
+      expect(text).toContain(signersCopy.unusable)
+      expect(text).not.toContain(signersCopy.primarySub)
+    }))
 
   test("this device's own passkey, missing on a network: that is said before that it signs in and approves", () =>
     browser(() => {

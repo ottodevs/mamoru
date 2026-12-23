@@ -48,6 +48,8 @@ export type AccountSecurity =
       reason: SecurityReason
       /** The Safe's owners Mamoru can sign with (unusable ones left out). */
       signing: number
+      /** Those owners' addresses, lowercase. */
+      signingOwners: string[]
       /** Owners on the Safe that Mamoru cannot approve with yet (a second passkey): shown, never counted. */
       unusable: number
       /** Those owners' addresses, lowercase. */
@@ -91,7 +93,8 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
   const threshold = int(status.threshold)
   const unusable = new Set((status.unusableOwners ?? []).map((o) => o.toLowerCase()))
   // Signing methods: owners Mamoru can sign with. An unusable owner still holds a seat but signs nothing.
-  const signing = owners.filter((o) => !unusable.has(o)).length
+  const signingOwners = owners.filter((o) => !unusable.has(o))
+  const signing = signingOwners.length
   const unusableOnSafe = owners.length - signing
   const partial = owners.filter((o) => unusable.has(o)).flatMap((owner) => {
     const missing = passkeyMissingOn(status, owner)
@@ -121,6 +124,7 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
     level,
     reason,
     signing,
+    signingOwners,
     unusable: unusableOnSafe,
     unusableOwners: owners.filter((o) => unusable.has(o)),
     ...(partial.length ? { partial } : {}),
@@ -151,7 +155,7 @@ export function securityNotice(s: AccountSecurity | null | undefined): 'urgent' 
 
 /** One signer as the security panel lists it. `primary`: the passkey that signs in (SafeWebAuthnSharedSigner). */
 export type Signer =
-  | { kind: 'passkey'; address: string; primary: true }
+  | { kind: 'passkey'; address: string; primary: true; usable: boolean }
   | { kind: 'passkey' | 'wallet' | 'signer'; address: string; primary: false; usable: boolean }
   /** A guardian of the 7-day recovery module: the recovery file, or a Safe the owner trusts. */
   | { kind: 'recovery-file'; address: string }
@@ -168,7 +172,7 @@ export function signersOf(status: SecurityStatus, passkeySigner: string, kinds: 
   const lowerKinds = Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k.toLowerCase(), v]))
   const owners = status.owners.map((o) => o.toLowerCase())
   const out: Signer[] = []
-  if (owners.includes(me)) out.push({ kind: 'passkey', address: me, primary: true })
+  if (owners.includes(me)) out.push({ kind: 'passkey', address: me, primary: true, usable: !unusable.has(me) })
   for (const o of owners) {
     if (o === me) continue
     out.push({ kind: lowerKinds[o] ?? 'signer', address: o, primary: false, usable: !unusable.has(o) })
