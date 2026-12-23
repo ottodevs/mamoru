@@ -173,3 +173,91 @@ describe('GET /api/internal/engine-settings (spec 006)', () => {
     expect((JSON.parse(await res.text()) as EngineSettingsPayload).accountCaps).toEqual({})
   })
 })
+
+describe('strategies in the engine settings (otto/mamoru#617, spec 019 ST-04, ST-05)', () => {
+  let proof = 0
+  function world() {
+    const h = harness(() => NOW, { env: { OPERATOR_SECRET: OP } })
+    insert(h, 'prod', depth)
+    const account = (key: string, userId: string, env: 'prod' | 'beta', n: number, chainId = 8453) => {
+      h.db.raw.query(`INSERT OR IGNORE INTO users (user_id, created_at) VALUES (?, '2026-12-23')`).run(userId)
+      h.db.raw
+        .query(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, policy_version, created_at, env) VALUES (?, ?, ?, ?, '[]', ?, '0x1', '0x2', '1', 'v', '2026-12-23', ?)`)
+        .run(key, userId, chainId, `0x5a7e${n.toString(16).padStart(36, '0')}`, `cred-${key}`, env)
+    }
+    const choose = (key: string, env: string, strategy: string, policyId: string | null = null, proofId = `proof-${++proof}`) =>
+      h.db.raw
+        .query(`INSERT INTO account_strategies (account_key, env, strategy, policy_id, approved_at, proof_kind, proof_id, proof_json) VALUES (?, ?, ?, ?, ?, 'assertion', ?, '{}')`)
+        .run(key, env, strategy, policyId, NOW.toISOString(), proofId)
+    const served = async () => (JSON.parse(await (await pull(h)).text()) as EngineSettingsPayload).strategies
+    return { h, account, choose, served }
+  }
+
+  test('nobody chose: the field is there and empty', async () => {
+    expect(await world().served()).toEqual({})
+  })
+
+  test('the newest choice of each account is the one served, whole', async () => {
+    const { account, choose, served } = world()
+    account('5a7e-1', 'u1', 'prod', 1)
+    account('5a7e-2', 'u2', 'prod', 2)
+    choose('5a7e-1', 'prod', 'vault')
+    choose('5a7e-2', 'prod', 'vault')
+    choose('5a7e-1', 'prod', 'policy', 'conservador-live-v9')
+    expect(await served()).toEqual({
+      '5a7e-1': { id: 3, env: 'prod', strategy: 'policy', policyId: 'conservador-live-v9', approvedAt: NOW.toISOString() },
+      '5a7e-2': { id: 2, env: 'prod', strategy: 'vault', policyId: null, approvedAt: NOW.toISOString() },
+    })
+    choose('5a7e-1', 'prod', 'vault')
+    expect((await served())['5a7e-1']).toMatchObject({ id: 4, strategy: 'vault', policyId: null })
+  })
+
+  test('S-06: a choice made in beta changes nothing in prod, and one Safe is one choice', async () => {
+    const { account, choose, served } = world()
+    account('5a7e-1', 'u1', 'prod', 1)
+    account('5a7e-1b', 'u1', 'prod', 11) // the same owner's other Safe
+    account('5a7e-1m', 'u1', 'prod', 1, 143) // and the Monad sleeve of the first
+    account('5a7e-2', 'u2', 'beta', 2)
+    choose('5a7e-1', 'prod', 'vault')
+    choose('5a7e-1', 'beta', 'policy', 'conservador-live-v9') // newer, but the account is prod
+    choose('5a7e-2', 'beta', 'vault')
+    const s = await served()
+    expect(Object.keys(s).sort()).toEqual(['5a7e-1', '5a7e-2'])
+    expect(s['5a7e-1']).toMatchObject({ env: 'prod', strategy: 'vault' })
+    expect(s['5a7e-2']).toMatchObject({ env: 'beta', strategy: 'vault' })
+  })
+
+  test('a choice of an account the D1 does not know is served, not dropped; the key of a known one is compared in lowercase', async () => {
+    const { account, choose, served } = world()
+    account('5A7E-Up', 'u1', 'prod', 1)
+    choose('5a7e-up', 'beta', 'policy', 'conservador-live-v9')
+    choose('5a7e-up', 'prod', 'vault')
+    choose('5a7e-gone', 'prod', 'vault')
+    const s = await served()
+    expect(s['5a7e-up']).toMatchObject({ env: 'prod', strategy: 'vault' })
+    expect(s['5a7e-gone']).toMatchObject({ strategy: 'vault' })
+  })
+
+  test('S-03: a table that cannot be read fails the whole request, unsigned; it is never an empty list', async () => {
+    const { h } = world()
+    h.db.raw.query('DROP TABLE account_strategies').run()
+    const res = await pull(h)
+    expect(res.status).toBe(500)
+    expect(res.headers.get('x-mamoru-sig')).toBeNull()
+    expect(await res.text()).not.toContain('strategies')
+  })
+
+  test('the table takes each proof once, and only a choice that says what it is', () => {
+    const { choose } = world()
+    choose('5a7e-1', 'prod', 'vault', null, 'once')
+    expect(() => choose('5a7e-2', 'prod', 'vault', null, 'once')).toThrow(/UNIQUE/)
+    for (const [key, env, strategy, policyId] of [
+      ['5A7E-1', 'prod', 'vault', null],
+      ['5a7e-1', 'test', 'vault', null],
+      ['5a7e-1', 'prod', 'pools', null],
+      ['5a7e-1', 'prod', 'vault', 'conservador-live-v9'],
+      ['5a7e-1', 'prod', 'policy', null],
+      ['5a7e-1', 'prod', 'policy', ''],
+    ] as const) expect(() => choose(key, env, strategy, policyId)).toThrow(/CHECK/)
+  })
+})
