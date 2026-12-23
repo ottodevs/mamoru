@@ -1441,6 +1441,8 @@ export class Operator {
   private readonly seenAt = new Map<string, string>()
   /** Pause between retries of a pre-send simulation that reverts (a load-balanced provider can answer from a lagging node). */
   private retryMs = 3_000
+  /** The waits of a look at the chain (all shorter than retryMs), for the relays too. */
+  private readonly pause = (ms: number): Promise<void> => Bun.sleep(Math.min(ms, this.retryMs))
   /** Times the off-chain signature check said no and the chain said yes, since this process started. Logged with each one. */
   mirrorMismatches = 0
   private readonly engineHealth = new EngineHealthTracker()
@@ -2290,6 +2292,7 @@ export class Operator {
       client: this.client,
       relayer: () => this.relayer.address,
       send: (tx, onSigned) => this.relayer.send(tx, undefined, undefined, onSigned),
+      sleep: this.pause,
       inFlight: {
         get: (k) => this.store.state.accounts[k]?.backupInFlight,
         set: (k, rec) => {
@@ -2330,6 +2333,7 @@ export class Operator {
       client: port.client,
       relayer: port.relayer,
       send: port.send,
+      sleep: this.pause,
       inFlight: {
         get: (k) => this.store.state.accounts[k]?.siblingBackupInFlight,
         set: (k, rec) => {
@@ -2606,6 +2610,7 @@ export class Operator {
       client: this.client,
       relayer: () => this.relayer.address,
       send: (tx) => this.relayer.send(tx),
+      sleep: this.pause,
     })
     return this.guardianRelayHeld
   }
@@ -7877,7 +7882,7 @@ export class Operator {
       // Never paid unreserved: its proxy had code when the gas was reserved, so this answer is from a node behind.
       if (!signerGas) throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
       if (!(await this.createSigner(approver.create, spent))) return this.failOwner(acc, op, 'SIGNER_CREATE_FAILED')
-      if (!(await signerSeen(this.client, approver.create, this.cfg.registry, (ms) => Bun.sleep(Math.min(ms, this.retryMs))))) throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
+      if (!(await signerSeen(this.client, approver.create, this.cfg.registry, this.pause))) throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
     }
     // otto/mamoru#140 (part 1 #5): the nonce is read before the top-up, not after it, so a Safe whose nonce moved since
     // the preflight never receives the relayer's ETH for a transaction that can no longer run.
