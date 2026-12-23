@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { type PolicyVersion, conservadorLiveV5, conservadorLiveV7, conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, EXPOSURE_NOT_COVERED, exposureCovers, grantKey, riskyChanges, liveWmonUsdcMonadV6, sleeveEnginePolicy, strategyCovers, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
+import { type PolicyVersion, conservadorLiveV5, conservadorLiveV7, conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, EXPOSURE_NOT_COVERED, exposureCovers, grantKey, riskyChanges, liveWmonUsdcMonadV6, oneAuthV4Live, sleeveEnginePolicy, strategyCovers, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
 import { address, baseRegistry, entry, monadRegistry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { decide, positionValue, weightTargets, type Observation, type PoolObs, type PositionObs, type Proposal, type VaultObs } from './index.ts'
@@ -391,6 +391,11 @@ describe('strategy vault (otto/mamoru#617)', () => {
     expect(decide(out, vaulted(V8)).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n })
   })
 
+  test('an account worth more than its cap: what the engine took out of a pool still goes to the vault', () => {
+    const o = obs({ balances: { USDC: 250n * USDC, USDT: 0n, cbBTC: 0n, WETH: 0n }, vaults: vaults(750n), cap: { capUsdc: 500n * USDC, elsewhereUsdc: 0n, reinvestUsdc: 250n * USDC } })
+    expect(decide(o, vaulted(V8)).proposal).toMatchObject({ kind: 'vault_deposit', assets: 250n * USDC })
+  })
+
   test('its sales go in slices the pool takes, with no exposure setting; an unread pool waits and says so', () => {
     const weth = 2_500_000_000_000_000_000n
     const withPool = (twapLiquidity: bigint | undefined) => {
@@ -409,7 +414,7 @@ describe('strategy vault (otto/mamoru#617)', () => {
 
   test('a policy whose Stable bucket is a pool is not covered: the weights never put the account in that pool', () => {
     expect([V7, V8].every(strategyCovers)).toBe(true)
-    expect(strategyCovers(conservadorLiveV5)).toBe(false)
+    expect([conservadorLiveV5, oneAuthV4Live].some(strategyCovers)).toBe(false)
     expect(weightTargets(balanced(), { ...conservadorLiveV5, strategy: 'vault' })).toBeNull()
   })
 
