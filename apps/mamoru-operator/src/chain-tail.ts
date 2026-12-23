@@ -120,8 +120,11 @@ export interface TailTransport {
   read(filters: readonly Selection[], from: bigint, to: bigint, headers: readonly bigint[]): Promise<TailRead>
   /** The newest block's number only, where the source gives it for free (HyperSync /height): an advance then asks no head header. */
   height?(): Promise<bigint>
-  /** Requests left in the tail's share of this minute, when it has one: a catch-up or a backfill is only started with one to spare. */
-  room?(): number
+  /**
+   * Requests left in the tail's share of the minute, when it has one: now, or `inMs` from now if nothing more is sent. A
+   * catch-up or a backfill is only started with one to spare.
+   */
+  room?(inMs?: number): number
   /** Every header of [from, to] in one view (one request), where the source can: a rollback then asks once. */
   headers?(from: bigint, to: bigint): Promise<Map<bigint, Header>>
   /** Most blocks one read can answer a header outside its range for: a backfill reaches no further back than this from the cursor. */
@@ -562,7 +565,7 @@ export function hyperSyncTailTransport(o: HyperSyncTailOptions): TailTransport {
 
   return {
     label: HYPERSYNC_TAIL_LABEL,
-    room: () => o.limiter.room(now()),
+    room: (inMs = 0) => o.limiter.room(now() + inMs),
     height,
     async head() {
       const h = await height()
@@ -689,7 +692,7 @@ export function fallbackTransport(first: TailTransport, then: TailTransport, nam
     },
     get room() {
       const t = cur
-      return t.room ? () => t.room!() : undefined
+      return t.room ? (inMs?: number) => t.room!(inMs) : undefined
     },
   }
 }
@@ -793,7 +796,7 @@ export type JournalTailStats = {
    */
   archive: { reads: number; logs: number; filled: number; inconsistent: number; errors: number; dead: boolean; queued: number }
   served: { requests: number; logs: number }
-  compare: { match: number; mismatch: number }
+  compare: { match: number; mismatch: number; uncovered: number }
 }
 
 export type TailOptions = {
@@ -886,7 +889,7 @@ export class ChainTail {
   private journalOk = true
   /** The newest block the keyed providers called finalized, as last read (the archive fill reads nothing above it). */
   private finalized: bigint | null = null
-  private readonly jst = { archive: { reads: 0, logs: 0, filled: 0, inconsistent: 0, errors: 0, dead: false }, served: { requests: 0, logs: 0 }, compare: { match: 0, mismatch: 0 } }
+  private readonly jst = { archive: { reads: 0, logs: 0, filled: 0, inconsistent: 0, errors: 0, dead: false }, served: { requests: 0, logs: 0 }, compare: { match: 0, mismatch: 0, uncovered: 0 } }
   private readonly st = {
     ticks: 0,
     reads: 0,
@@ -928,13 +931,22 @@ export class ChainTail {
     return this.o.windowBlocks ?? tailWindowBlocks(this.o.chainId)
   }
 
+  private get periodMs(): number {
+    return this.o.periodMs ?? TAIL_PERIOD_MS[this.o.chainId] ?? 8_000
+  }
+
   /** Starts the loop (one tick every periodMs). */
   run(): void {
     if (this.timer) return
-    const period = this.o.periodMs ?? TAIL_PERIOD_MS[this.o.chainId] ?? 8_000
-    this.timer = setInterval(() => void this.tick(), period)
-    ;(this.timer as { unref?: () => void }).unref?.()
+    this.loop()
     void this.tick()
+  }
+
+  /** The loop's next tick is a whole period from now. */
+  private loop(): void {
+    if (this.timer) clearInterval(this.timer)
+    this.timer = setInterval(() => void this.tick(), this.periodMs)
+    ;(this.timer as { unref?: () => void }).unref?.()
   }
 
   stop(): void {
@@ -1846,24 +1858,31 @@ export class ChainTail {
 
   /**
    * otto/mamoru#547, shadow: the journal's answer to a request below the window that the providers answered, compared
-   * with theirs (the tail itself answered nothing: before its window).
+   * with theirs (the tail itself answered nothing: before its window). Only the blocks below the window are compared:
+   * such a request nearly always ends at the head, past the cursor, and a whole-range answer was then never there to
+   * compare (otto/mamoru#614). `uncovered`: the journal does not hold that range for the selection yet.
    */
   compareJournal(sel: Selection, from: bigint, to: bigint, providers: readonly unknown[], component: string): void {
     if (!this.journal || this.journalMode !== 'shadow' || !this.journalOk || this.start === null || from >= this.start) return
+    const end = to < this.start ? to : this.start - 1n
     let mine: RpcLog[] | null
     try {
-      mine = this.answerBelow(sel, from, to)
+      mine = this.answerBelow(sel, from, end)
     } catch (e) {
       this.journalReadFailed(e)
       return
     }
-    if (mine === null) return
-    if (sameLogs(mine, providers)) {
+    if (mine === null) {
+      this.jst.compare.uncovered++
+      return
+    }
+    const theirs = providers.filter((l) => BigInt((l as RpcLog).blockNumber) <= end)
+    if (sameLogs(mine, theirs)) {
       this.jst.compare.match++
       return
     }
     this.jst.compare.mismatch++
-    if (this.mismatchLogged++ < 20 || this.mismatchLogged % 100 === 0) console.warn(`[tail] ${this.name} journal shadow: ${component} blocks ${from} to ${to}: the journal has ${mine.length} logs, the providers ${providers.length}`)
+    if (this.mismatchLogged++ < 20 || this.mismatchLogged % 100 === 0) console.warn(`[tail] ${this.name} journal shadow: ${component} blocks ${from} to ${end}: the journal has ${mine.length} logs, the providers ${theirs.length}`)
   }
 
   /** The journal's answer for a request reaching below the window, as `on` mode would serve it, or null when not covered. */
@@ -1892,16 +1911,35 @@ export class ChainTail {
     return null
   }
 
-  /** Whether a request ending at `to` is a little ahead of the cursor (worth a tick to catch up). */
-  near(to: bigint): boolean {
-    // With a share of the minute (HyperSync), only with a request to spare: the next tick keeps its own.
-    const room = this.o.transport.room?.()
-    return !!this.cursor && to > this.cursor.n && to - this.cursor.n <= 64n && this.state !== 'stopped' && this.now() >= this.pausedUntil && (room === undefined || room >= 2)
+  /**
+   * otto/mamoru#614: how far past the cursor a request may end and still wait for a tick: the blocks the chain makes in
+   * two periods, as the cursor is up to one period old and the tick itself takes time. Never under 64. A fixed 64 blocks
+   * was 128 s on Base at 2 s a block and 12.8 s at 0.2 s, less than one period: every later request went to the providers.
+   */
+  private get aheadBlocks(): bigint {
+    const n = isChainId(this.o.chainId) ? secondsToBlocks(this.o.chainId, Math.ceil((2 * this.periodMs) / 1000)) : 64n
+    return n > 64n ? n : 64n
   }
 
-  /** A tick now (or the one running) when the last started more than a second ago; waits at most `waitMs`. */
+  /** Whether a request ending at `to` is a little ahead of the cursor (worth a tick to catch up). */
+  near(to: bigint): boolean {
+    if (!this.cursor || to <= this.cursor.n || to - this.cursor.n > this.aheadBlocks || this.state === 'stopped' || this.now() < this.pausedUntil) return false
+    // With a share of the minute (HyperSync): a catch-up takes the place of the loop's next tick, which then comes a whole
+    // period later (`catchUp`). So one request free now, and one left then for that tick. Asking for two free now never
+    // held while the loop ran at three ticks a minute of four (otto/mamoru#614: no catch-up in 24 h).
+    const room = this.o.transport.room
+    return !room || (room() >= 1 && room(this.periodMs) >= 2)
+  }
+
+  /**
+   * A tick now (or the one running) when the last started more than a second ago; waits at most `waitMs`. One started
+   * here stands for the loop's next, which comes a whole period after it.
+   */
   async catchUp(waitMs: number): Promise<void> {
-    if (!this.inflight && this.now() - this.lastTickAt < CATCH_UP_GAP_MS) return
+    if (!this.inflight) {
+      if (this.now() - this.lastTickAt < CATCH_UP_GAP_MS) return
+      if (this.timer) this.loop()
+    }
     let timer: ReturnType<typeof setTimeout> | undefined
     await Promise.race([this.tick(), new Promise<void>((r) => (timer = setTimeout(r, waitMs)))])
     if (timer) clearTimeout(timer)

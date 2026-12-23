@@ -216,7 +216,7 @@ describe('the tail on a journal', () => {
     t3.learn(history(7), 1_001n)
     expect(t3.answer(history(7), 1_001n, BigInt(t3.stats().cursor!))).toBe('before')
     t3.compareJournal(history(7), 1_001n, BigInt(t3.stats().cursor!), [c.log(c.entries[0]!)], 'engine')
-    expect(t3.stats().journal!.compare).toEqual({ match: 1, mismatch: 0 })
+    expect(t3.stats().journal!.compare).toEqual({ match: 1, mismatch: 0, uncovered: 0 })
     db3.close()
   })
 
@@ -233,7 +233,17 @@ describe('the tail on a journal', () => {
     expect(tail.answer(history(7), 100n, BigInt(tail.stats().cursor!))).toBe('before')
     const cursor = BigInt(tail.stats().cursor!)
     tail.compareJournal(history(7), 100n, cursor, c.entries.map((e) => c.log(e)), 'engine')
-    expect(tail.stats().journal!.compare).toEqual({ match: 1, mismatch: 0 })
+    expect(tail.stats().journal!.compare).toEqual({ match: 1, mismatch: 0, uncovered: 0 })
+    // otto/mamoru#614: a request that ends past the cursor (every one that ends at the head does) is compared too, below
+    // the window only; what the providers have above it is not the journal's to answer.
+    const above = c.log({ ...c.entries[1]!, n: cursor + 40n })
+    tail.compareJournal(history(7), 100n, cursor + 50n, [...c.entries.map((e) => c.log(e)), above], 'engine')
+    expect(tail.stats().journal!.compare).toEqual({ match: 2, mismatch: 0, uncovered: 0 })
+    // A log the providers have below the window and the journal does not: a mismatch.
+    tail.compareJournal(history(7), 100n, cursor + 50n, [...c.entries.map((e) => c.log(e)), c.log({ ...c.entries[1]!, n: 3_000n })], 'engine')
+    // A selection the journal never read there: said, not silent.
+    tail.compareJournal(history(8), 100n, cursor + 50n, [], 'engine')
+    expect(tail.stats().journal!.compare).toEqual({ match: 2, mismatch: 1, uncovered: 1 })
     expect(db.logsIn([NPM], 100n, 5_000n).map((l) => BigInt(l.blockNumber))).toEqual([200n, 4_000n])
     expect(src.archives.length).toBeGreaterThan(0)
     for (const a of src.archives) expect(a.to <= c.head - 10n).toBe(true)

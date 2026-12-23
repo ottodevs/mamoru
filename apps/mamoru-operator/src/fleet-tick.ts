@@ -8,8 +8,9 @@
 // - shadow: the engines observe and decide exactly as before. Each period the tick arms; the next engine observation made
 //   by an engine not compared in this rotation becomes the anchor (both providers must agree on its hash), every engine's
 //   last inputs are observed at it, and the sampled engine's own observation is diffed field by field against the fleet's.
-//   It reads on copies of the engines' cursors and never applies anything to an engine. Nothing seen in two minutes: the
-//   tick anchors at the head, to measure its cost only.
+//   It reads on copies of the engines' cursors and never applies anything to an engine. It stays armed until such an
+//   observation comes and reads nothing before (otto/mamoru#614: it used to give up after two minutes and read the whole
+//   fleet with nothing to compare).
 // - on: each period the tick anchors, triggers every due engine's review, and the engines that reach their observation
 //   within FLEET_GATHER_MS get it from one fleet observation at the anchor instead of reading their own (decide and
 //   execute run as before; execution keeps its own fresh reads). Anything else (no agreed anchor, a failed tick, a review
@@ -30,8 +31,6 @@ export function fleetTickModeFromEnv(env: Record<string, string | undefined> = p
   return v === 'shadow' || v === 'on' ? v : 'off'
 }
 
-/** Shadow: how long an armed tick waits for an engine observation to anchor at before it anchors at the head. */
-export const FLEET_ARM_WAIT_MS = 120_000
 /** On: how long the tick waits for the engines it triggered to reach their observation. */
 export const FLEET_GATHER_MS = 15_000
 /** How far under the head the anchor is taken (in the chain's blocks, secondsToBlocks), so the second provider has it too. */
@@ -132,7 +131,6 @@ export class FleetTick {
   private running = false
   private gathering: Gathering | null = null
   private timer: unknown = null
-  private armTimer: unknown = null
   private stopped = false
   private hooks: { due: () => string[]; kick: (key: string) => void } | null = null
   readonly stats: FleetTickStats
@@ -170,8 +168,7 @@ export class FleetTick {
     this.stopped = true
     const clear = this.cfg.clearTimer!
     if (this.timer) clear(this.timer)
-    if (this.armTimer) clear(this.armTimer)
-    this.timer = this.armTimer = null
+    this.timer = null
     this.gathering?.done()
   }
 
@@ -189,13 +186,10 @@ export class FleetTick {
   async tick(): Promise<void> {
     this.stats.ticks++
     if (this.mode === 'on') return this.onTick()
+    // Still armed since the last period: every engine that observed was compared already, and the ones the rotation waits
+    // for did not (stopped, paused, off this period). A new rotation, or nothing would be compared again.
+    if (this.armedAt !== null) this.rotation.clear()
     this.armedAt = this.now()
-    const set = this.cfg.setTimer!
-    if (this.armTimer) this.cfg.clearTimer!(this.armTimer)
-    this.armTimer = set(() => {
-      this.armTimer = null
-      if (this.armedAt !== null && !this.running) void this.shadowRun(null)
-    }, FLEET_ARM_WAIT_MS)
   }
 
   /**
@@ -215,28 +209,24 @@ export class FleetTick {
     void this.shadowRun({ key, obs })
   }
 
-  /** Shadow: one fleet observation at `sample`'s block (diffed against it), or at the head (measured only). */
-  async shadowRun(sample: { key: string; obs: Observation } | null): Promise<void> {
+  /** Shadow: one fleet observation at `sample`'s block, diffed against it. */
+  private async shadowRun(sample: { key: string; obs: Observation }): Promise<void> {
     if (this.running) return
     this.running = true
     this.armedAt = null
-    if (this.armTimer) {
-      ;this.cfg.clearTimer!(this.armTimer)
-      this.armTimer = null
-    }
     const before = this.cfg.requestCount?.() ?? 0
     try {
-      const a = await this.agreedAnchor(sample?.obs.block.number)
+      const a = await this.agreedAnchor(sample.obs.block.number)
       if (!a) return
-      if (sample && a.hash !== sample.obs.block.hash) {
+      if (a.hash !== sample.obs.block.hash) {
         this.stats.anchorDisagree++
         this.log(`[fleet] block ${a.number}: the providers agree on another hash than engine ${sample.key} observed`)
         return
       }
-      const safe = sample ? sample.obs.safeBlock : await this.safe()
+      const safe = sample.obs.safeBlock
       const accounts = [...this.noted].map(([key, n]) => ({ key, input: n.input }))
       const fleet = await this.observe({ chainId: this.cfg.chainId, block: a, safe }, accounts)
-      if (!fleet || !sample) return
+      if (!fleet) return
       this.rotation.add(sample.key)
       if ([...this.noted.keys()].every((k) => this.rotation.has(k))) this.rotation.clear()
       const r = fleet.get(sample.key)
