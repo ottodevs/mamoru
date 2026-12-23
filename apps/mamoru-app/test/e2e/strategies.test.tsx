@@ -59,7 +59,7 @@ describe('the words', () => {
     expect(reviewLine('vault', [...pools(1), { pool: 'gone', chain: 'Base', fromBps: 0, toBps: 0 }])).toContain('your pool and')
   })
   test('ST-12: no strategy is temporary, dated, safe or without risk', () => {
-    const all = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'function' ? '' : v && typeof v === 'object' ? Object.values(v).map(all).join(' ') : '')
+    const all = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'function' ? all(v('vault')) + all(v('mix')) : v && typeof v === 'object' ? Object.values(v).map(all).join(' ') : '')
     const words = `${all(strategiesCopy)} ${(['vault', 'mix'] as StrategyId[]).map((s) => reviewLine(s, pools(2))).join(' ')}`
     expect(words).not.toMatch(/\b(safe|risk[- ]free|guarantee\w*|temporar\w*|provisional|for now|soon|20\d\d|january|q[1-4])\b/i)
     expect(words).not.toMatch(/—|agent|rebalanc|harvest|APY/i)

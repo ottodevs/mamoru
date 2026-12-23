@@ -73,11 +73,33 @@ test('fast hands: back and forth leaves one scene on stage; closing while it ask
   await expect(page.locator('.sg-words')).toHaveCount(1)
   await expect(stage(page)).toHaveAttribute('data-scene', 'choose')
   await page.getByTestId('strategies-continue').click()
-  await page.getByTestId('strategies-approve').click()
+  // Two taps before the first has rendered are one approval, and closing calls it off at once.
+  await page.getByTestId('strategies-approve').evaluate((b: HTMLElement) => (b.click(), b.click()))
+  const bench = page.getByTestId('strategies-bench')
+  await expect(bench).toHaveAttribute('data-approvals', '1')
   await page.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(bench).toHaveAttribute('data-aborted', '1')
   await expect(stage(page)).toHaveCount(0)
+  // Its late answer opens nothing, and the stage opens again as new.
   await page.waitForTimeout(1500)
   await expect(stage(page)).toHaveCount(0)
+  await page.getByTestId('strategies-open').click()
+  await expect(stage(page)).toHaveAttribute('data-scene', 'intro')
+  await page.waitForTimeout(400)
+  await expect(stage(page)).toBeVisible()
+})
+
+test('the words on their way out stay where they were', async ({ page }) => {
+  await open(page)
+  const top = () => page.locator('[data-words="intro"] h2').evaluate((h) => Math.round(h.getBoundingClientRect().top))
+  await page.waitForTimeout(1200)
+  const before = await top()
+  const after = await page.getByTestId('strategies-start').evaluate(async (b: HTMLElement) => {
+    b.click()
+    await new Promise((r) => requestAnimationFrame(r))
+    return Math.round(document.querySelector('[data-words="intro"][data-out] h2')!.getBoundingClientRect().top)
+  })
+  expect(after).toBe(before)
 })
 
 test('reduced motion: every scene, and nothing moves', async ({ page }) => {
@@ -92,7 +114,7 @@ test('reduced motion: every scene, and nothing moves', async ({ page }) => {
   await expect(stage(page)).toHaveCount(0)
 })
 
-for (const [width, height] of [[320, 568], [360, 640], [390, 664], [390, 844], [768, 1024], [1024, 768], [1280, 648], [1440, 900]] as const) {
+for (const [width, height] of [[320, 568], [360, 640], [380, 620], [390, 553], [390, 664], [390, 844], [701, 900], [768, 1024], [1024, 768], [1280, 648], [1440, 900]] as const) {
   test(`${width}x${height}: nothing is cut and the way on is in reach`, async ({ page }) => {
     await page.setViewportSize({ width, height })
     for (const [name, query, action] of [
@@ -111,6 +133,14 @@ for (const [width, height] of [[320, 568], [360, 640], [390, 664], [390, 844], [
       expect(over, name).toEqual({ wide: 0, cut: [] })
       // At 320 px (a page zoomed to 400 %) the choice scrolls; everywhere else its action is on screen.
       if (width > 320) await expect(page.getByTestId(action)).toBeInViewport({ ratio: 1 })
+      if (name === 'review') {
+        // `What changes` open: the actions are still reachable, over the paper and not over the page behind.
+        await page.locator('.sg-more summary').click()
+        await page.waitForTimeout(500) // it unfolds
+        await page.getByTestId(action).scrollIntoViewIfNeeded()
+        await expect(page.getByTestId(action)).toBeInViewport({ ratio: 1 })
+        expect(await page.evaluate(() => getComputedStyle(document.querySelector('dialog.sg')!).backgroundImage)).toContain('kami-a-tile')
+      }
       if (SHOTS) {
         await page.waitForTimeout(2600)
         await mkdir(SHOTS, { recursive: true })

@@ -27,13 +27,26 @@
   border: 0;
   overflow: hidden auto;
   overscroll-behavior: contain;
-  background: none;
+  /* The paper is the dialog's, not the stage's: with `What changes` open the review runs past the stage. */
+  background-color: var(--color-rice);
+  background-image: url("/kami-a-tile.png");
+  background-image: image-set(url("/kami-a-tile.webp") type("image/webp"), url("/kami-a-tile.png") type("image/png"));
+  background-size: 1024px 1024px;
+  background-attachment: local;
   color: var(--color-ink);
   font-family: var(--font-serif);
   -webkit-tap-highlight-color: transparent;
 }
 .sg::backdrop {
   background: none;
+}
+.sg[open] {
+  animation: sg-fade 0.35s var(--settle) both;
+}
+.sg[open]:has([data-closing]) {
+  opacity: 0;
+  transition: opacity 0.18s ease-out;
+  animation: none;
 }
 .sg-stage {
   --w: min(1120px, 100cqw - 48px);
@@ -45,17 +58,6 @@
   min-height: 100%;
   padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
   overflow-x: clip;
-  background-color: var(--color-rice);
-  background-image: url("/kami-a-tile.png");
-  background-image: image-set(url("/kami-a-tile.webp") type("image/webp"), url("/kami-a-tile.png") type("image/png"));
-  background-size: 1024px 1024px;
-  animation: sg-fade 0.35s var(--settle) both;
-}
-.sg-stage[data-closing] {
-  opacity: 0;
-  transition: opacity 0.18s ease-out;
-  animation: none;
-  pointer-events: none;
 }
 .sg-box {
   position: relative;
@@ -215,7 +217,7 @@
   pointer-events: none;
   opacity: 0;
   transform: translate(calc(var(--gx) - 50%), var(--gy));
-  transition: opacity 0.3s;
+  transition: transform 0.85s var(--move), opacity 0.3s;
 }
 .sg-grains i {
   width: 6px;
@@ -286,6 +288,8 @@
   margin-top: 30px;
 }
 .sg .sign-btn {
+  /* Full width only in one column (the band's own rule starts at 759 px of screen). */
+  width: auto;
   margin: 0;
   transition: background-color 0.2s, color 0.2s, border-color 0.2s, transform 0.16s var(--settle);
 }
@@ -302,8 +306,10 @@
 .sg-link {
   all: unset;
   box-sizing: border-box;
+  flex: none;
   cursor: pointer;
   padding: 12px 0;
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-size: 13px;
   letter-spacing: 0.08em;
@@ -434,7 +440,6 @@
 }
 .sg-review h2 {
   font-size: 44px;
-  white-space: nowrap;
 }
 .sg-review > p {
   margin: 16px 0 0;
@@ -563,8 +568,11 @@
 }
 
 /* ---------- Places, from 1000 px ---------- */
-.sg-stage[data-scene="intro"] {
+/* On the words, not on the scene: the ones on their way out stay where they were. */
+:is([data-words="intro"], [data-words="done"]) .sg-title {
   --tt: 410px;
+}
+.sg-stage[data-scene="intro"] {
   --ax: -52px;
   --ay: 214px;
   --as: 1.12;
@@ -635,7 +643,6 @@
   --gy: 512px;
 }
 .sg-stage[data-scene="done"] {
-  --tt: 410px;
   --ax: 0px;
   --ay: 206px;
   --as: 1.06;
@@ -719,7 +726,7 @@
     margin-left: 20px;
   }
   .sg-review h2 {
-    font-size: 34px;
+    font-size: min(34px, 4.5cqw);
   }
   .sg-acts {
     flex-direction: column;
@@ -750,7 +757,7 @@
     --c2: 0px;
     --ct2: calc(var(--ct) + var(--ch) + 14px);
     /* The column of the stones in a card, and their size. */
-    --col: 176px;
+    --col: min(176px, 100cqw - 214px);
     --fit: 1;
     --rs: 0.38;
     --mid: calc(var(--w) / -2 + var(--col) / 2 - 2px);
@@ -958,6 +965,7 @@
 /* A small phone. */
 @container stage (width <= 700px) and (height < 640px) {
   .sg-stage {
+    --h: clamp(540px, var(--vh), 844px);
     --tt: 17px;
     --ct: 58px;
     --soon: 54px;
@@ -1006,7 +1014,6 @@
 @container stage (width < 380px) {
   .sg-stage {
     --fit: 0.84;
-    --col: 148px;
   }
 }
 /* 320 px, or a page zoomed to 400 %: the cards grow with their words and the stage scrolls. */
