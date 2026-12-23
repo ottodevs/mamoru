@@ -11,7 +11,7 @@ import { monadRegistry } from '@mamoru/registry'
 import { approvingPasskeys, hintedOwner, scopesForOperators, withCredentials } from '../../src/api/accounts/approver.ts'
 import { ENGINE_SETTINGS_PATH, type EngineSettingsPayload } from '../../src/api/engine-settings.ts'
 import { settleRemoval } from '../../src/api/accounts/owner-removal.ts'
-import { readOpsFlagState } from '../../src/api/ops-flags.ts'
+import { readOpsFlagState, scopedOn } from '../../src/api/ops-flags.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { register } from './helpers.ts'
 import { approval, K1, K2, K3, SHARED, world } from './second-passkey-world.ts'
@@ -474,9 +474,90 @@ describe('an account whose first passkey is gone approves with the others, whate
     expect([res.status, ((await res.json()) as EngineSettingsPayload).scopedFlags?.approve_any_passkey]).toEqual([200, [w.id.accountKey]])
     w.flag('approve_any_passkey', true, '*')
     expect((await served()).approve_any_passkey).toBeNull()
+    // D1 refuses this one (migration 0056); a database from before it has such a row.
+    expect(() => w.flag('approve_any_passkey', false)).toThrow('approve_any_passkey would no longer cover 1 account(s)')
+    w.unguarded()
     w.flag('approve_any_passkey', false)
     w.flag('second_passkey_live', false)
     expect(await served()).toEqual({})
+  })
+})
+
+describe('approve_any_passkey never leaves out an account whose second passkey has signed in (migration 0056)', () => {
+  /** What /ops writes (mamoru-landing, src/ops-flags-store.ts): one INSERT … SELECT, with no scope. */
+  const ops = (w: W, enabled: boolean) => () =>
+    w.h.db.raw
+      .query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at) SELECT ?, ?, ?, ?, ? WHERE (SELECT COALESCE(MAX(id), 0) FROM ops_flag_changes WHERE flag = ?) >= 0")
+      .run('approve_any_passkey', enabled ? 1 : 0, 'ot', 'test', 'x', 'approve_any_passkey')
+  const scope = (w: W, accounts: string | null) => () => w.flag('approve_any_passkey', true, accounts)
+  const refusedFor = (n: number) => `approve_any_passkey would no longer cover ${n} account(s) with a second passkey that signs in`
+  const now = async (w: W) => {
+    const s = await readOpsFlagState(w.h.db)
+    return [s.flags.approve_any_passkey, s.scopedFlags.approve_any_passkey]
+  }
+
+  test('off from /ops, or a scope without it: refused with how many it would lock, and the flag stays as it was', async () => {
+    const w = await both({ live: true })
+    const key = w.id.accountKey
+    scope(w, `${key},someone-else`)()
+    // Before it signs in, nobody can be living on it: as free as ever.
+    ops(w, false)()
+    ops(w, true)()
+    expect((await w.signIn(K2)).status).toBe(200)
+    const before = await now(w)
+    expect(before).toEqual([false, [key.toLowerCase(), 'someone-else']])
+    for (const out of [ops(w, false), scope(w, 'someone-else'), scope(w, ''), scope(w, '{}')]) expect(out).toThrow(refusedFor(1))
+    expect(await now(w)).toEqual(before)
+    // With a second one in the same place, both are counted.
+    w.h.db.raw.query(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test)
+      SELECT 'someone-else', user_id, 1, '0x5a7e0000000000000000000000000000000000aa', owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test FROM accounts WHERE account_key = ?`).run(key)
+    w.second(K3, 'someone-else')
+    w.h.db.raw.query("UPDATE second_passkeys SET verified_at = 'x' WHERE account_key = 'someone-else'").run()
+    expect(ops(w, false)).toThrow(refusedFor(2))
+    expect(scope(w, key)).toThrow(refusedFor(1))
+    // What keeps them, and what is about another flag, is written.
+    for (const kept of [ops(w, true), scope(w, `["${key.toUpperCase()}", " someone-else "]`), scope(w, `${w.address}, SOMEONE-ELSE ,third`), scope(w, '*'), ops(w, true)]) expect(kept).not.toThrow()
+    w.flag('second_method_required', true, 'beta')
+    w.flag('second_method_required', false)
+    expect(await now(w)).toEqual([true, null])
+    // Everyone, narrowed to one of the two.
+    expect(scope(w, 'someone-else')).toThrow(refusedFor(1))
+    // Its second passkey removed: nothing keeps it in.
+    w.h.db.raw.query('DELETE FROM second_passkeys').run()
+    ops(w, false)()
+    expect(await now(w)).toEqual([false, undefined])
+  })
+
+  test('an account the scope never covered is not counted, on or off', async () => {
+    const w = await both({ live: true })
+    await w.signIn(K2)
+    scope(w, 'someone-else')()
+    scope(w, 'third')()
+    ops(w, false)()
+    // On again from /ops keeps the scope it had, which is not everyone.
+    ops(w, true)()
+    ops(w, false)()
+    scope(w, w.id.accountKey)()
+    expect(ops(w, false)).toThrow(refusedFor(1))
+  })
+
+  test('D1 reads a scope as the app does', async () => {
+    const w = await both({ live: true })
+    await w.signIn(K2)
+    const key = w.id.accountKey
+    const raw = w.h.db.raw
+    raw.exec('DROP TRIGGER approve_any_passkey_kept')
+    const home = (raw.query('SELECT * FROM accounts WHERE account_key = ?').get(key) ?? {}) as Parameters<typeof scopedOn>[2] & { account_key: string; address: string }
+    const odd = ['*', ' * ', '', ' ', ',', key, key.toUpperCase(), ` ${key} `, `x,${key}`, `x\n,\t${key}\r\n`, `"${key}"`, `${key}"`, `\\${key}`, `x${key}`, w.address, w.address.toLowerCase(), `["${key}"]`, ` ["x", " ${w.address} "] `, `["${key}"`, `["${key}", 1]`, `[["${key}"]]`, '["*"]', '*,x', `*,${key}`, '[]', '{}', `{"a":"${key}"}`, `{${key}}`, `{,${key},}`, 'null', '1']
+    const seenBy = { app: [] as [string, boolean][], d1: [] as [string, boolean][] }
+    for (const s of odd) {
+      w.flag('approve_any_passkey', true, s)
+      const { id } = raw.query('SELECT MAX(id) AS id FROM ops_flag_changes').get() as { id: number }
+      seenBy.d1.push([s, raw.query('SELECT account_key FROM approve_any_passkey_covers WHERE change_id = ?').all(id).length === 1])
+      seenBy.app.push([s, scopedOn(await readOpsFlagState(w.h.db), 'approve_any_passkey', { accountKey: key, address: home.address })])
+    }
+    expect(seenBy.d1).toEqual(seenBy.app)
+    expect(new Set(seenBy.app.map(([, on]) => on)).size).toBe(2)
   })
 })
 

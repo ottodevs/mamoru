@@ -62,6 +62,7 @@ describe('flag off: sign-in is what it was', () => {
   test('on without migrations 0055 and 0056, or with a part of them missing, is off: sign-in, sessions, approvals and the panel work as before', async () => {
     for (const [table, column] of [['accounts', 'session_epoch'], ['accounts', 'session_owners'], ['accounts', 'session_owners_block'], ['second_passkeys', 'sign_count'], ['second_passkeys', 'verified_at'], ['second_passkeys', 'backup_eligible'], ['second_passkeys', 'backed_up']]) {
       const w = await both({ any: true })
+      w.unguarded()
       w.h.db.raw.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`)
       const k1 = await w.signIn(K1)
       expect([column, k1.status, k1.cost.reads]).toEqual([column, 200, []])
@@ -495,6 +496,29 @@ describe('support links follow the same rule', () => {
       w.chain[8453] = { owners: [WALLET, K2.proxy, SHARED], nonce: 9n }
       expect((await w.support(K1, { link: r.link })).status === 200).toBe(!ended)
     })
+
+  for (const ended of [false, true])
+    test(`the same for a user with another account whose epoch is higher: ${ended ? 'ended meanwhile, it stays spent' : 'it works again'}`, async () => {
+      const w = await both()
+      const raw = w.h.db.raw
+      raw.query(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test, session_epoch)
+        SELECT 'second-home', user_id, 1, '0x5a7e0000000000000000000000000000000000aa', owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test, 7 FROM accounts WHERE account_key = ?`).run(w.id.accountKey)
+      const prepare = w.h.db.prepare.bind(w.h.db)
+      let other = true
+      w.h.db.prepare = (sql) => {
+        const st = prepare(sql)
+        if (!other || !sql.startsWith('UPDATE support_signin_links SET used_at = ?')) return st
+        other = false
+        return { bind: (...v: Parameters<typeof st.bind>) => ({ first: async <T>() => {
+          const r = await st.bind(...v).first<T>()
+          await sessionsUnder(w.h.db, (await heldOf(w.h.db, w.id.accountKey))!, ended ? seen(105, K2.proxy) : seen(105, WALLET, K2.proxy, SHARED), false)
+          return r
+        } }) } as unknown as typeof st
+      }
+      const r = await w.support(K1)
+      expect([other, r.status, r.body]).toEqual([false, 503, AGAIN])
+      expect(w.links()).toEqual([{ used: ended ? 1 : 0, attempts: 0 }])
+    })
 })
 
 describe('RCS-63: a signer that is gone, however it went, ends the sessions when the Worker next reads the owners', () => {
@@ -844,6 +868,26 @@ describe("a credential named anywhere is no other account's, whatever the flag s
     expect(raw.query(auditQuery()).all()).toEqual([])
   })
 
+  test('the id of a second passkey that has signed in never changes, even to one nobody names; until then it can be corrected', async () => {
+    const w = await both()
+    const raw = w.h.db.raw
+    const FREE = 'bm9ib2R5LW5hbWVzLXRoaXMtb25l'
+    const upsert = (credentialId: string) =>
+      raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, 'x', 'y', 'x') ON CONFLICT(account_key, proxy) DO UPDATE SET credential_id = excluded.credential_id").run(w.id.accountKey, K2.proxy.toLowerCase(), credentialId)
+    upsert(FREE)
+    upsert(K2.credentialId)
+    expect((await w.signIn(K2)).status).toBe(200)
+    expect(raw.query('SELECT verified_at IS NOT NULL AS v FROM second_passkeys').get()).toEqual({ v: 1 })
+    expect(() => upsert(FREE)).toThrow('UNIQUE constraint failed')
+    expect(() => raw.query('UPDATE second_passkeys SET credential_id = ?').run(FREE)).toThrow('UNIQUE constraint failed')
+    // The same id again, its counter and its next sign-in are no change of the id.
+    upsert(K2.credentialId)
+    const again = await w.signIn(K2, { signCount: 9 })
+    expect([again.status, raw.query('SELECT credential_id, sign_count FROM second_passkeys').get()]).toEqual([200, { credential_id: K2.credentialId, sign_count: 9 }])
+    // Over HTTP, as before: recorded already.
+    expect((await w.post('/second-passkey', { credentialId: FREE, x: K2.x, y: K2.y }, { cookie: again.cookie! })).body.code).toBe('SECOND_PASSKEY_NOT_CONFIRMED')
+  })
+
   test('recorded by someone else between the look and the write: the same refusal, and nothing kept; the first passkey added as its own owner is no second name', async () => {
     const w = await both({ live: false })
     w.h.db.raw.exec('DELETE FROM second_passkeys')
@@ -878,14 +922,14 @@ describe("a credential named anywhere is no other account's, whatever the flag s
   test('the query in the header of migration 0056 finds an id that is named twice, and only that one', async () => {
     const w = await both({ live: false })
     const query = auditQuery()
+    // It runs before the migration: nothing in it comes from there.
+    expect(query).not.toContain('credential_names')
     // The account's Monad row carries the same passkey: one account, named once.
     w.monad([SHARED])
     w.recovery(K3)
     const twice = () => (w.h.db.raw.query(query).all() as { credential_id: string }[]).map((r) => r.credential_id)
     expect(twice()).toEqual([])
-    const view = (w.h.db.raw.query("SELECT sql FROM sqlite_master WHERE name = 'credential_names'").get() as { sql: string }).sql
     w.unguarded()
-    w.h.db.raw.exec(view)
     w.second(K1, 'other')
     expect(twice()).toEqual([K1.credentialId])
     w.second(K3, 'third')

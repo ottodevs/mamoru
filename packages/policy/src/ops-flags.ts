@@ -268,7 +268,7 @@ export const OPS_FLAGS = {
   second_passkey_live: {
     scopable: false,
     label: 'Second passkey live',
-    description: 'Any passkey that is an owner of the Safe signs in and can cancel a waiting recovery, not only the one the account was created with; a removed one no longer signs in, and removing a signer signs every other device out (otto/mamoru#613). DO NOT TURN OFF once on: a removed first passkey would sign in again and the one that replaced it would not. Before turning it on, after the first audit of spec 018: migrations 0055 and 0056 applied (until then the app reads it as off); two or more RPC providers from different companies for Base, Monad and Ethereum (with fewer on Base nobody signs in, with fewer on another network no second passkey counts there); and no passkey named twice in D1 (the query is in migration 0056). On means every account.',
+    description: 'Any passkey that is an owner of the Safe signs in and can cancel a waiting recovery, not only the one the account was created with; a removed one no longer signs in, and removing a signer signs every other device out (otto/mamoru#613). DO NOT TURN OFF once on: a removed first passkey would sign in again and the one that replaced it would not. NOT SCOPABLE: on, it reaches every account at once, beta and production; there is no trial with a few. Before turning it on, after the first audit of spec 018: migrations 0055 and 0056 applied (until then the app reads it as off); three independent RPC providers for Base, each from a different company (two must agree for anybody to sign in, so with two, one that fails stops every sign-in), and two or more for Monad and Ethereum (with fewer, no second passkey counts there); and no passkey named twice in D1 (the query is in migration 0056).',
   },
   /**
    * otto/mamoru#613 (spec 018 T1, T2), default off, operator and app: an account in scope approves with any passkey its Safe
@@ -277,12 +277,13 @@ export const OPS_FLAGS = {
    * approving key it is sent and only the creation passkey approves, as before. The cancel of a recovery is not behind this
    * one but behind `second_passkey_live`. Scopable to accounts (key or Safe address). An account whose Safe no longer has
    * the passkey it was created with is in scope whatever this says (the app adds it to the scope the operators read): nobody
-   * else can approve for it.
+   * else can approve for it. One that still has it may have lost it: once a second passkey of an account in scope has signed
+   * in, D1 refuses to take that account out, by turning this off or by its scope (migration 0056).
    */
   approve_any_passkey: {
     scopable: true,
     label: 'Approve with any passkey of the account',
-    description: 'Accounts in scope can approve with a second passkey or with the one a recovery installed (otto/mamoru#613). The operator derives the owner from the key and accepts it only if the Safe has that owner on chain. The app names the passkey that signs only with second_passkey_live on: turn that one on first (spec 018 T2). An account whose Safe no longer has its first passkey (a recovery replaced it) keeps approving with its other ones when this is off or its scope leaves it out: nobody could approve for it otherwise. Scopable to accounts.',
+    description: 'Accounts in scope can approve with a second passkey or with the one a recovery installed (otto/mamoru#613). The operator derives the owner from the key and accepts it only if the Safe has that owner on chain. The app names the passkey that signs only with second_passkey_live on: turn that one on first (spec 018 T2). An account whose Safe no longer has its first passkey (a recovery replaced it) keeps approving with its other ones when this is off or its scope leaves it out: nobody could approve for it otherwise. NO WAY BACK for an account in scope once its second passkey has signed in: it may be the only one its owner has left, so the database refuses to turn this off or to narrow its scope past that account, and says how many it would lock (migration 0056). Scopable to accounts.',
   },
   /**
    * otto/mamoru#520, default off, app only (the operator ignores it): a visitor without an account sees the four tabs, SIGN

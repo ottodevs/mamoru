@@ -156,10 +156,11 @@ supportSignIn.post('/signin', async (c) => {
   // After the link is spent: a signer found gone here ends every other open link, not the one that just signed in.
   const epoch = signer ? await epochFor(db, signer) : await sessionEpochOf(db, account.user_id)
   if (epoch === null) {
-    // No session was opened, so the link is not spent; unless the account's sessions ended meanwhile, and its links with them.
+    // No session was opened, so the link is not spent; unless the user's sessions ended meanwhile, and the links with them.
+    // The epoch a sign-in reads is the user's highest, over all their accounts (signer.ts), so that is what it is held to.
     await db
-      .prepare('UPDATE support_signin_links SET used_at = NULL WHERE token_hash = ? AND (SELECT session_epoch FROM accounts WHERE account_key = ?) = ?')
-      .bind(hash, account.account_key, signer?.epoch ?? 0)
+      .prepare('UPDATE support_signin_links SET used_at = NULL WHERE token_hash = ? AND (SELECT MAX(session_epoch) FROM accounts WHERE user_id = ?) = ?')
+      .bind(hash, account.user_id, signer?.epoch ?? 0)
       .run()
     return tryAgain(c)
   }

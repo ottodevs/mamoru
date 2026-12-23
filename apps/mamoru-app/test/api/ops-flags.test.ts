@@ -92,7 +92,8 @@ describe('scoped flags (otto/mamoru#217, migrations/d1/0021_ops_flag_accounts.sq
 
   test('table without the accounts column (migration not applied): flags as before, no scope, no error', async () => {
     const db = memoryD1()
-    db.raw.exec('ALTER TABLE ops_flag_changes DROP COLUMN accounts')
+    // Migration 0056 reads the column, so it is not there either.
+    db.raw.exec('DROP TRIGGER approve_any_passkey_kept; DROP VIEW approve_any_passkey_covers; ALTER TABLE ops_flag_changes DROP COLUMN accounts')
     insert(db, 'multichain_v6', 1)
     insert(db, 'yield_ledger', 1)
     const s = await readOpsFlagState(db)

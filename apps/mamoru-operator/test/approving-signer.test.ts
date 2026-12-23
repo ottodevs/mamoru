@@ -11,6 +11,7 @@ import { factorySpec } from '../../../packages/scenarios/monad/webauthn-factory.
 import { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import type { ApproverCheck } from '../src/approver.ts'
 import { EXECUTION_SUCCESS_TOPIC } from '../src/backup-owner.ts'
+import { checkPayload } from '../src/engine-settings.ts'
 import type { Operator, OperatorConfig } from '../src/operator.ts'
 import { operatorSignature, startServer } from '../src/server.ts'
 import { DEFAULT_SPONSOR } from '../src/sponsorship.ts'
@@ -517,5 +518,35 @@ describe('RCS-09: an activation that waits armed is checked against the passkey 
     await fire(a.op, a.acc, 5_000_000n)
     expect(a.acc.active).toBe(true)
     expect(signerOfExec(a.w.sent.at(-1)!.data!)).toBe(P1)
+  })
+})
+
+// otto/mamoru#613 (first gate, spec 018 RC-50): an account that lives on its second passkey stays in scope with the flag's own
+// boolean false. What decides is the list the Worker serves, through the operator's own pull and its own `inScope`.
+describe('approve_any_passkey served with its boolean false and a list, as the Worker serves a scope', () => {
+  const pulled = (scopedFlags: Record<string, unknown>): Partial<OperatorConfig> => {
+    const p = checkPayload({ versions: [], betaAccounts: [], servedAt: '2026-12-23T12:00:00.000Z', flags: { ...allFlagsOff(), second_passkey_live: true, approve_any_passkey: false }, scopedFlags }, null)
+    expect(p.flags.approve_any_passkey).toBe(false)
+    return { opsFlags: () => p.flags, opsScopedFlags: () => p.scopedFlags }
+  }
+
+  test('named by its key or by its Safe: K2 approves, with the first passkey still an owner or gone', async () => {
+    for (const scope of [['someone-else', 'K'], [SAFE]])
+      for (const owners of [[P2, SHARED], [P2]]) {
+        const w = safeOf(owners, pulled({ approve_any_passkey: scope }))
+        const t = await transfer(w.op, byK2)
+        expect((await quiet(() => w.op.submit(byK2, 'transfer', sign(t, K2)))).out).toMatchObject({ state: 'confirmed' })
+        expect(signerOfExec(w.sent[0]!.data!)).toBe(P2)
+      }
+  })
+
+  test('off (no entry), or a list without it: K2 does not approve', async () => {
+    for (const scoped of [{}, { approve_any_passkey: ['someone-else'] }, { approve_any_passkey: [] }]) {
+      const w = safeOf([P2, SHARED], pulled(scoped))
+      const t = await transfer(w.op, byK2)
+      w.knobs.sim = 'revert'
+      expect((await quiet(() => refusal(w.op.submit(byK2, 'transfer', sign(t, K2))))).out).toEqual({ status: 400, code: 'BAD_SIGNATURE' })
+      expect(w.sent).toHaveLength(0)
+    }
   })
 })
