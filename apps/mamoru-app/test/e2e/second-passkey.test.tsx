@@ -1,0 +1,185 @@
+import { describe, expect, test } from 'bun:test'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type { GuardianStatusJson } from '@mamoru/account/guardian'
+import { accountSecurity, passkeyMissingOn, type SecurityStatus } from '@mamoru/account/security'
+import { address, baseRegistry } from '@mamoru/registry'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { Address, OwnerTxToSign } from '@mamoru/domain'
+import { ApiContext, httpClient } from '../../src/web/api/client.ts'
+import { passkeyAddedFlow, passkeyPendingText, SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
+import { deviceSigner, PASSKEY_SIGNER, SignersList, signersCopy } from '../../src/web/components/signers.tsx'
+import { fixtureClient } from '../../src/web/fixtures/client.ts'
+import { FIXTURE_ACCOUNT_KEY, FIXTURE_ADDRESS } from '../../src/web/fixtures/empty-account.ts'
+import { askedFor, passkeyHint, rememberCredential, signOwnerTx } from '../../src/web/lib/passkey-sign.ts'
+import { base64url } from '../../src/web/lib/passkey.ts'
+import { render } from './render.ts'
+
+// otto/mamoru#613 (spec 018 RC-02, RC-07, RC-08): the browser's side of approving with a second passkey: which passkeys the
+// prompt asks for, what is sent with the approval, and what Settings > Security says of a second passkey.
+
+const SHARED = address('SafeWebAuthnSharedSigner', baseRegistry).toLowerCase()
+const SECOND = '0x5a7e000000000000000000000000000000000002'
+const [C1, C2] = ['Y3JlZGVudGlhbC1vbmUtMQ', 'Y3JlZGVudGlhbC10d28tMg'] as const
+const TX: OwnerTxToSign = { safe: FIXTURE_ADDRESS as Address, chainId: 8453, safeTxHash: `0x${'ab'.repeat(32)}`, summary: [], expiresAt: 'x', prepareId: 'p1' }
+
+/** A browser with storage and an authenticator that answers with the first credential asked for; `asked`: every prompt's ids. */
+async function browser(run: (asked: string[][]) => Promise<void> | void) {
+  const store = new Map<string, string>()
+  const asked: string[][] = []
+  const bytes = (s: string) => new TextEncoder().encode(s).buffer
+  const get = async (o: { publicKey: { allowCredentials: { id: Uint8Array }[] } }) => {
+    const ids = o.publicKey.allowCredentials.map((c) => base64url(c.id.buffer as ArrayBuffer))
+    asked.push(ids)
+    return { id: ids[0] ?? 'picked', response: { authenticatorData: bytes('a'), clientDataJSON: bytes('c'), signature: bytes('s') } }
+  }
+  const fakes: Record<string, unknown> = {
+    localStorage: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) },
+    navigator: { credentials: { get } },
+    PublicKeyCredential: class {},
+    location: { hostname: 'app.mamoru.lol' },
+  }
+  const before = Object.keys(fakes).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const)
+  for (const [k, value] of Object.entries(fakes)) Object.defineProperty(globalThis, k, { value, configurable: true, writable: true })
+  try {
+    await run(asked)
+  } finally {
+    for (const [k, d] of before) {
+      if (d) Object.defineProperty(globalThis, k, d)
+      else delete (globalThis as Record<string, unknown>)[k]
+    }
+  }
+}
+
+describe('the passkey prompt', () => {
+  test('a prepare that names nobody: the prompt and the approval sent are what they were', () =>
+    browser(async (asked) => {
+      expect(await signOwnerTx(TX, askedFor(TX, C1))).toEqual({ prepareId: 'p1', authenticatorData: 'YQ', clientDataJSON: 'Yw', signature: 'cw' })
+      await signOwnerTx(TX, askedFor(TX, undefined))
+      expect(asked).toEqual([[C1], []])
+    }))
+
+  test('a prepare that names who can approve: asks for those and no other, and says which one answered', () =>
+    browser(async (asked) => {
+      const tx = { ...TX, credentialIds: [C2] }
+      // This device signed in with a passkey that cannot approve there: it is not asked for.
+      expect(await signOwnerTx(tx, askedFor(tx, C1))).toMatchObject({ prepareId: 'p1', credentialId: C2 })
+      expect(asked).toEqual([[C2]])
+    }))
+
+  test('every prompt over a prepared transaction asks through askedFor', () => {
+    const web = join(import.meta.dir, '../../src/web')
+    const files = readdirSync(web, { recursive: true, encoding: 'utf8' }).filter((f) => /\.tsx?$/.test(f) && !f.startsWith('lab/'))
+    const calls = files.flatMap((f) => [...readFileSync(join(web, f), 'utf8').matchAll(/(?<!function )signOwnerTx\((?!tx: ).*/g)].map((m) => `${f}: ${m[0]}`))
+    const bare = calls.filter((c) => !/askedFor\(|, ask\)|\[credentialId\]/.test(c))
+    // The proof of a backup's own challenge is no Safe transaction: it asks for the passkey that signs in.
+    expect(bare).toEqual(['lib/backup-owner.ts: signOwnerTx('])
+    expect(calls.length).toBeGreaterThanOrEqual(10)
+  })
+})
+
+describe('the hint a prepare carries', () => {
+  test('the passkey this device signed in with, on prepares and follows only, for the home of any of its Safes', () =>
+    browser(async () => {
+      rememberCredential('acct', C1)
+      const of = (path: string) => passkeyHint(`/api/accounts/${path}`)['x-mamoru-passkey']
+      expect([of('acct/transfer/prepare'), of('acct%40143/stop/prepare'), of('acct/guardian/cancel/prepare'), of('acct/backup-owner/follow')]).toEqual([C1, C1, C1, C1])
+      expect([of('acct/transfer'), of('acct/dashboard'), of('acct/guardian'), of('other/transfer/prepare'), of('prepare')]).toEqual([undefined, undefined, undefined, undefined, undefined])
+      expect(passkeyHint('/api/session')).toEqual({})
+      const seen: Record<string, string>[] = []
+      const real = globalThis.fetch
+      globalThis.fetch = (async (_: string, init: RequestInit) => (seen.push(init.headers as Record<string, string>), Response.json(TX))) as unknown as typeof fetch
+      try {
+        await httpClient.activatePrepare('acct')
+      } finally {
+        globalThis.fetch = real
+      }
+      expect(seen[0]!['x-mamoru-passkey']).toBe(C1)
+    }))
+})
+
+type OnSafe = NonNullable<SecurityStatus['passkeysOn']>
+const both = (chainId: number) => ({ chainId, passkeys: [{ owner: SHARED, credentialId: C1 }, { owner: SECOND, credentialId: C2 }] })
+const first = (chainId: number) => ({ chainId, passkeys: [{ owner: SHARED, credentialId: C1 }] })
+function status(o: { unusable?: boolean; passkeysOn?: OnSafe }): SecurityStatus & GuardianStatusJson {
+  return {
+    state: 'deployed',
+    chainId: 8453,
+    safe: FIXTURE_ADDRESS.toLowerCase(),
+    owners: [SECOND, SHARED],
+    threshold: '1',
+    nonce: '7',
+    moduleEnabled: false,
+    guardians: [],
+    guardianThreshold: '0',
+    recoveryNonce: '0',
+    request: null,
+    methods: { signing: 2, recovery: 0, ok: true },
+    guardiansIndependent: true,
+    ownerKinds: { [SECOND]: 'passkey' },
+    ...(o.unusable ? { unusableOwners: [SECOND] } : {}),
+    ...(o.passkeysOn ? { passkeysOn: o.passkeysOn } : {}),
+  } as SecurityStatus & GuardianStatusJson
+}
+const known = (s: SecurityStatus) => {
+  const sec = accountSecurity(s, false)
+  if (!sec.known) throw new Error('unknown')
+  return sec
+}
+const inApp = (el: React.ReactNode) =>
+  render(
+    <ApiContext.Provider value={fixtureClient}>
+      <QueryClientProvider client={new QueryClient()}>{el}</QueryClientProvider>
+    </ApiContext.Provider>,
+  ).text
+const panel = (s: SecurityStatus) => inApp(<SecurityPanelBody sec={known(s)} accountKey={FIXTURE_ACCOUNT_KEY} address={FIXTURE_ADDRESS as Address} act wallets={[]} onChanged={() => undefined} />)
+const signers = (s: ReturnType<typeof status>) => inApp(<SignersList accountKey={FIXTURE_ACCOUNT_KEY} address={FIXTURE_ADDRESS as Address} status={s} act onChanged={() => undefined} />)
+
+describe('what Settings > Security says of a second passkey', () => {
+  test('a status that says nothing per network: the same words as before', () => {
+    const s = status({ unusable: true })
+    expect(known(s)).not.toHaveProperty('partial')
+    expect(panel(s)).toContain(securityCopy.passkeyPendingState)
+    expect(signers(s)).toContain(signersCopy.unusable)
+  })
+
+  test('missing on one network: not counted, and the network is named', () => {
+    const s = status({ unusable: true, passkeysOn: [both(8453), first(1)] })
+    expect(passkeyMissingOn(s, SECOND.toUpperCase().replace('0X', '0x'))).toEqual([1])
+    expect([known(s).secondSigner, known(s).partial]).toEqual([false, [{ owner: SECOND, missing: [1] }]])
+    expect(panel(s)).toContain(securityCopy.passkeyPendingOn('Ethereum'))
+    expect(signers(s)).toContain(signersCopy.unusableOn('Ethereum'))
+    expect(passkeyPendingText([{ owner: SECOND, missing: [143, 1] }, { owner: 'x', missing: [1] }])).toBe(securityCopy.passkeyPendingOn('Monad and Ethereum'))
+  })
+
+  test('on every network it counts, and nothing says that Mamoru cannot approve with it', () => {
+    const s = status({ passkeysOn: [both(8453), both(1)] })
+    expect(known(s).secondSigner).toBe(true)
+    for (const text of [panel(s), signers(s)]) expect(text).not.toMatch(/approve (in Mamoru|on \w+) yet/)
+  })
+
+  test('adding one ends with what the account then says of it', () => {
+    const done = { kind: 'done', text: securityCopy.passkeyAdded }
+    expect(passkeyAddedFlow(done, false)).toBe(done)
+    expect(passkeyAddedFlow(done, true).text).toBe(securityCopy.passkeyAddedLive)
+    const other = { kind: 'done', text: 'Signer added.' }
+    expect(passkeyAddedFlow(other, true)).toBe(other)
+  })
+})
+
+describe('the signer this device is', () => {
+  test('from the passkeys the status names on Base; the first passkey when it names none', () => {
+    const s = status({ passkeysOn: [both(8453), first(1)] })
+    expect([deviceSigner(s, C2), deviceSigner(s, C1), deviceSigner(s, 'x'), deviceSigner(s, undefined)]).toEqual([SECOND, PASSKEY_SIGNER, PASSKEY_SIGNER, PASSKEY_SIGNER])
+    expect(deviceSigner(status({}), C2)).toBe(PASSKEY_SIGNER)
+  })
+
+  test('signed in with the second passkey: that one signs in, and the first one can be removed', () =>
+    browser(() => {
+      rememberCredential(FIXTURE_ACCOUNT_KEY, C2)
+      const text = signers(status({ passkeysOn: [both(8453)] }))
+      expect(text).toContain(signersCopy.first)
+      expect(text).toContain(signersCopy.primarySub)
+      expect(text).not.toContain(signersCopy.passkey)
+    }))
+})

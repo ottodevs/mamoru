@@ -4,7 +4,7 @@ import { useCallback, useRef, useState } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { PasskeyError } from './passkey.ts'
-import { isPasskeyCancel, signOwnerTx, storedCredential } from './passkey-sign.ts'
+import { askedFor, isPasskeyCancel, signOwnerTx, storedCredential } from './passkey-sign.ts'
 
 const USDC_DECIMALS = 6
 
@@ -158,7 +158,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
       setError(null)
       setBusy('signing')
       try {
-        const sig = await signOwnerTx(prepared.tx, storedCredential(accountKey))
+        const sig = await signOwnerTx(prepared.tx, askedFor(prepared.tx, storedCredential(accountKey)))
         const op = await SUBMIT[kind](api)(accountKey, withAcceptance(sig, accept))
         setPrepared(null)
         setResult(op)

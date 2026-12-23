@@ -14,9 +14,9 @@ import type { AccountRow } from './store.ts'
 //   (passkey_backup_acks), and only ever adds the top level of the security gauge. The owner can untick it.
 // - a second passkey's key: after the Safe confirmed a second passkey as owner (its SafeWebAuthnSignerProxy, recorded as
 //   the account's passkey backup in account_owner_sets by the backup-owner route), the browser hands over the key and
-//   credential id it created. Kept only when the key's proxy address is exactly that confirmed backup, for the sign-in and
-//   approval support that comes next; until the app can approve with it, it is not counted as a signing method
-//   (accounts/guardian.ts withUnusableOwners).
+//   credential id it created. Kept only when the key's proxy address is exactly that confirmed backup. With
+//   second_passkey_live on it signs in (auth/signer.ts) and approves (accounts/approver.ts); it is not counted as a signing
+//   method until it approves on every Safe of the account (accounts/guardian.ts withUnusableOwners, otto/mamoru#613).
 
 /**
  * Whether the account's owner ticked the passkey backup for the passkey the account has now (a tick made for an earlier

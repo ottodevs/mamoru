@@ -70,8 +70,11 @@ export const securityCopy = {
   confirmPasskeyBody: 'New passkey created. Confirm it once, then your current passkey approves adding it.',
   approvePasskey: 'Approve adding the new passkey as a signer.',
   passkeyAdded: 'Passkey added. Mamoru cannot approve with it yet.',
+  // otto/mamoru#613 (spec 018 RC-08): once the account counts it, it signs in and approves.
+  passkeyAddedLive: 'Passkey added. It signs in and approves, like your first one.',
   passkeyPending: 'Second passkey',
   passkeyPendingState: "Added · can't approve in Mamoru yet",
+  passkeyPendingOn: (networks: string) => `Added · can't approve on ${networks} yet`,
   passkeyNotKept: 'The new passkey is on your account. One more step so Mamoru keeps its details: tap below.',
   finishPasskey: 'Finish adding passkey',
   recovery: 'Recovery',
@@ -202,6 +205,20 @@ export function SecurityNotice({ sec, onOpen }: { sec: AccountSecurity | undefin
       </span>
     </>
   )
+}
+
+/** The networks an account can have a Safe on, as the Security screens name them. */
+export const networkName = (chainId: number): string => (chainId === 1 ? 'Ethereum' : chainId === 143 ? 'Monad' : 'Base')
+
+/** otto/mamoru#613 (RC-08): what the panel says of a second passkey not counted yet: on which networks it is missing, when that is known. */
+export function passkeyPendingText(partial: Extract<AccountSecurity, { known: true }>['partial']): string {
+  const missing = [...new Set((partial ?? []).flatMap((p) => p.missing))]
+  return missing.length ? securityCopy.passkeyPendingOn(missing.map(networkName).join(' and ')) : securityCopy.passkeyPendingState
+}
+
+/** The end of adding a passkey, in the words of what the account's next read says of it: counted, or not yet. */
+export function passkeyAddedFlow<F extends { kind: string }>(flow: F, counted: boolean): F {
+  return counted && flow.kind === 'done' && (flow as { text?: string }).text === securityCopy.passkeyAdded ? { ...flow, text: securityCopy.passkeyAddedLive } : flow
 }
 
 // ---- the panel -------------------------------------------------------------------------------------------------------
@@ -441,7 +458,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
   // failed) sees that approval when the panel opens. Asked once per open; a failed look shows nothing.
   const looked = useRef(false)
   useEffect(() => {
-    if (looked.current || !sec.secondSigner || !mod || !address || !act || !credential || run) return
+    if (looked.current || !(sec.secondSigner || sec.partial) || !mod || !address || !act || !credential || run) return
     looked.current = true
     const id = gate.current
     mod.nextFollow(api, accountKey, address).then(
@@ -450,7 +467,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
       },
       () => undefined,
     )
-  }, [sec.secondSigner, mod, address, act, credential, run, api, accountKey])
+  }, [sec.secondSigner, sec.partial, mod, address, act, credential, run, api, accountKey])
   const record = (second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>): unknown =>
     mod &&
     step('signer', securityCopy.preparing, async () => {
@@ -526,7 +543,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
   const flowOf = (item: Run['item']): Flow => (run?.item === item ? run.flow : item === 'signer' && stranded ? stranded : { kind: 'idle' })
   const fileFlow = flowOf('file')
   const safeFlow = flowOf('safe')
-  const signerFlow = flowOf('signer')
+  const signerFlow = passkeyAddedFlow(flowOf('signer'), sec.secondSigner)
   const cancelFlow = flowOf('cancel')
   const item = (id: string) => sec.items.find((i) => i.id === id)?.done === true
   const dialog = <PasskeyProblemDialog problem={problem?.problem ?? null} onClose={() => setProblem(null)} {...(problem?.retry ? { onRetry: problem.retry } : {})} />
@@ -595,7 +612,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
         <Item id="second-signer" title={securityCopy.signer} done={sec.secondSigner} sub={sec.secondSigner ? securityCopy.signerDone : securityCopy.signerMissing}>
           {!sec.secondSigner && sec.unusable > 0 ? (
             <p className="sec-off sec-pending" data-testid="security-passkey-pending">
-              {securityCopy.passkeyPending}: {securityCopy.passkeyPendingState}
+              {securityCopy.passkeyPending}: {passkeyPendingText(sec.partial)}
             </p>
           ) : null}
           {sec.secondSigner ? (

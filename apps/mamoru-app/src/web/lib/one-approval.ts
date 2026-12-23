@@ -4,7 +4,7 @@ import { useCallback, useState } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { errorText } from './owner-flow.ts'
-import { signOwnerTx, storedCredential } from './passkey-sign.ts'
+import { askedFor, signOwnerTx, storedCredential } from './passkey-sign.ts'
 
 /**
  * otto/mamoru#311 (#333): one approval screen for everything an account needs, one passkey prompt per chain. A passkey
@@ -119,7 +119,7 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
     }
     setBusy('signing')
     try {
-      const sig = await signOwnerTx(cur.tx, storedCredential(accountKey))
+      const sig = await signOwnerTx(cur.tx, askedFor(cur.tx, storedCredential(accountKey)))
       if (cur.part === 'base') setResult(await api.activate(accountKey, sig))
       else qc.setQueryData(queryKeys.ethereumSibling(accountKey), await api.ethereumSibling(accountKey, sig))
       const next = parts.map((p) => (p === cur ? { ...p, signed: true } : p))

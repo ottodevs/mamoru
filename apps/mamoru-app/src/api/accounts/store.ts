@@ -37,6 +37,8 @@ export type AccountRow = {
    * (so the address commits to it). Null on every account created without one.
    */
   guardian?: Address | null
+  /** otto/mamoru#613: the lowest epoch a session of this user must carry; raised when a signer is removed (migration 0055; 0 until then). */
+  session_epoch?: number
 }
 
 /** The owner's default sleeve: the Base account (otto/mamoru#67: a Monad sleeve is never the one a session opens on). */

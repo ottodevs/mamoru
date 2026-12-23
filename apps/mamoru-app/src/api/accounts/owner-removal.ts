@@ -1,11 +1,14 @@
 import { getAddress, isAddress, isAddressEqual, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { isRemoveOwnerOnly, ownersAfterRemove, prevOwnerOf, safeTxHashOf, sameOwners } from '@mamoru/account/backup-owner'
-import type { Db, Env } from '../env.ts'
+import type { Db, DbStatement, Env } from '../env.ts'
+import { LINK_MAX_ATTEMPTS } from '../auth/rate-limit.ts'
 import { fundingRpcUrls } from './chain-funding.ts'
 import type { ChainFetch } from './other-chains.ts'
 import { readSafeOwners } from './owner-set.ts'
 import { ownersOf, type AccountRow } from './store.ts'
+import { secondPasskeyLive } from './approver.ts'
+import { missingSchema } from '../ops-flags.ts'
 
 // otto/mamoru#594: the owner removal an account is making (account_owner_removals), and the records that follow it once
 // the home Safe shows it: account_owner_sets (the set every other Safe follows) and second_passkeys (a passkey's key).
@@ -36,8 +39,9 @@ export async function removalOf(db: Db, accountKey: string): Promise<Removal | n
  * The records once the home Safe holds `after` (the removal ran): the owner set every other Safe follows, and the second
  * passkey's key when the owner was one. account_owner_sets keeps its named backup (an add in flight is settled against
  * it); its row goes only when the set is back to the one the Safe was created with and the backup is the owner removed.
+ * With second_passkey_live on it also ends the account's sessions and its open support links (endSessions), and says so.
  */
-export async function recordRemoval(db: Db, row: AccountRow, owner: Address, after: Address[], at: string, txHash?: string | null): Promise<void> {
+export async function recordRemoval(db: Db, row: AccountRow, owner: Address, after: Address[], at: string, txHash?: string | null): Promise<{ sessionsEnded: boolean }> {
   const created = ownersOf(row)
   const set = await db.prepare('SELECT backup FROM account_owner_sets WHERE account_key = ?').bind(row.account_key).first<{ backup: string }>()
   if (set && isAddressEqual(set.backup as Address, owner) && sameOwners(after, created)) {
@@ -55,7 +59,42 @@ export async function recordRemoval(db: Db, row: AccountRow, owner: Address, aft
   } catch (e) {
     console.error('second passkey not cleared', e instanceof Error ? e.message : String(e))
   }
-  await db.prepare("UPDATE account_owner_removals SET state = 'done', home_tx = COALESCE(?, home_tx), updated_at = ? WHERE account_key = ? AND lower(owner) = ?").bind(txHash ?? null, at, row.account_key, owner.toLowerCase()).run()
+  const done = db.prepare("UPDATE account_owner_removals SET state = 'done', home_tx = COALESCE(?, home_tx), updated_at = ? WHERE account_key = ? AND lower(owner) = ?").bind(txHash ?? null, at, row.account_key, owner.toLowerCase())
+  const ends = await endSessions(db, row, owner)
+  if (ends.length) await db.batch([...ends, done])
+  else await done.run()
+  return { sessionsEnded: ends.length > 0 }
+}
+
+/**
+ * otto/mamoru#613 (spec 018 RC-09): what ends every session of the account and its open support links, for the batch that
+ * settles the removal of `owner`: one transaction, and only while that removal is not settled yet, so it happens once.
+ * The epoch goes up for every account row of the user. None while second_passkey_live is off. A flag that cannot be read
+ * counts as on here: a session ended for nothing is a sign-in, one kept is a removed signer still looking.
+ */
+async function endSessions(db: Db, row: AccountRow, owner: Address): Promise<DbStatement[]> {
+  if (!(await secondPasskeyLive(db).catch(() => true))) return []
+  const pending = "EXISTS (SELECT 1 FROM account_owner_removals WHERE account_key = ? AND lower(owner) = ? AND state = 'named')"
+  const removal = [row.account_key, owner.toLowerCase()]
+  const out = [db.prepare(`UPDATE accounts SET session_epoch = (SELECT MAX(session_epoch) FROM accounts WHERE user_id = ?) + 1 WHERE user_id = ? AND ${pending}`).bind(row.user_id, row.user_id, ...removal)]
+  try {
+    await db.prepare('SELECT 1 AS x FROM support_signin_links LIMIT 1').first()
+    // Out of attempts, not used: nobody signed in with it.
+    out.push(db.prepare(`UPDATE support_signin_links SET attempts = MAX(attempts, ?) WHERE account_key = ? AND used_at IS NULL AND ${pending}`).bind(LINK_MAX_ATTEMPTS, row.account_key, ...removal))
+  } catch (e) {
+    if (!missingSchema(e)) throw e
+  }
+  return out
+}
+
+/** The epoch a session of this user must carry now; 0 until migration 0055 is applied. */
+export async function sessionEpochOf(db: Db, userId: string): Promise<number> {
+  try {
+    return (await db.prepare('SELECT COALESCE(MAX(session_epoch), 0) AS epoch FROM accounts WHERE user_id = ?').bind(userId).first<{ epoch: number }>())?.epoch ?? 0
+  } catch (e) {
+    if (!missingSchema(e)) throw e
+    return 0
+  }
 }
 
 /**

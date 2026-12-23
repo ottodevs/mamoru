@@ -9,6 +9,8 @@ import { sha256 } from './webauthn.ts'
 // The table is bounded: IPs hash into IP_BUCKETS buckets, credential rows exist only for real accounts, and rows of
 // past windows are deleted on every write.
 export const SIGNIN_LIMITS = { windowSeconds: 10 * 60, perIp: 20, ipBuckets: 4096, credentialFailuresLogged: 10 } as const
+/** Refused assertions a support link takes before it stops working (support-link.ts). */
+export const LINK_MAX_ATTEMPTS = 5
 /** Anonymous onboarding: accounts one IP bucket may try to create per window. Same bounded buckets, its own counters. */
 export const ONBOARDING_PER_IP = 10
 /** otto/mamoru#497: recovery requests (challenge, prepare, request) one IP bucket may make per window. */

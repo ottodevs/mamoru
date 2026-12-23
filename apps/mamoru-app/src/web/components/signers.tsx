@@ -4,7 +4,7 @@
 // an allowed one opens a dialog that says what changes and what the account keeps, and goes on only once the owner types
 // REMOVE. Then the account's passkey approves it on Base and, one approval each, on the account's other networks.
 import type { Address } from '@mamoru/domain'
-import { removalVerdict, signersOf, type SecurityStatus, type Signer } from '@mamoru/account/security'
+import { passkeyMissingOn, removalVerdict, signersOf, type SecurityStatus, type Signer } from '@mamoru/account/security'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
@@ -15,7 +15,7 @@ import { shortAddress } from '../lib/passkey.ts'
 import { storedCredential } from '../lib/passkey-sign.ts'
 import type { ReadyRemoval } from '../lib/signers.ts'
 import { passkeyProblemCopy, passkeyProblemOf } from './passkey-problem.tsx'
-import { openSecurityPanel } from './account-security.tsx'
+import { networkName, openSecurityPanel } from './account-security.tsx'
 import { Modal, Waiting } from './ui.tsx'
 import '../signers.css'
 
@@ -35,12 +35,14 @@ export const signersCopy = {
   primary: 'Your passkey',
   primarySub: 'Signs in and approves. It cannot remove itself.',
   passkey: 'Second passkey',
+  first: 'First passkey',
   wallet: 'Wallet',
   signer: 'Other signer',
   file: 'Recovery file',
   fileSub: 'Can recover your account after a 7-day wait.',
   signerSub: 'Can approve on its own.',
   unusable: 'Cannot approve in Mamoru yet.',
+  unusableOn: (networks: string) => `Cannot approve on ${networks} yet.`,
   remove: 'Remove',
   loading: 'Reading your signers',
   notRead: 'Could not read your signers just now.',
@@ -71,8 +73,17 @@ export const signersCopy = {
   noCredential: 'This device does not know your account passkey. Sign in with it on this device first.',
 }
 
-const labelOf = (s: Signer) => (s.kind === 'recovery-file' ? signersCopy.file : s.primary ? signersCopy.primary : s.kind === 'passkey' ? signersCopy.passkey : s.kind === 'wallet' ? signersCopy.wallet : signersCopy.signer)
-const subOf = (s: Signer) => (s.kind === 'recovery-file' ? signersCopy.fileSub : s.primary ? signersCopy.primarySub : s.usable ? signersCopy.signerSub : signersCopy.unusable)
+const labelOf = (s: Signer) => (s.kind === 'recovery-file' ? signersCopy.file : s.primary ? signersCopy.primary : s.kind === 'passkey' ? (s.address === PASSKEY_SIGNER ? signersCopy.first : signersCopy.passkey) : s.kind === 'wallet' ? signersCopy.wallet : signersCopy.signer)
+const subOf = (s: Signer, missing: number[]) =>
+  s.kind === 'recovery-file' ? signersCopy.fileSub : s.primary ? signersCopy.primarySub : s.usable ? signersCopy.signerSub : missing.length ? signersCopy.unusableOn(missing.map(networkName).join(' and ')) : signersCopy.unusable
+
+/**
+ * otto/mamoru#613 (spec 018 RC-07): the owner this device's passkey is on Base, from the passkeys the status says approve
+ * there; the first passkey when the status names none. It is the one that signs, so the one that cannot remove itself.
+ */
+export function deviceSigner(status: SecurityStatus, credential: string | undefined): string {
+  return status.passkeysOn?.find((s) => s.chainId === 8453)?.passkeys.find((p) => p.credentialId === credential)?.owner.toLowerCase() ?? PASSKEY_SIGNER
+}
 const whoOf = (s: Signer) => (s.kind === 'recovery-file' ? 'the recovery file' : `${labelOf(s).toLowerCase()} ${shortAddress(s.address)}`)
 
 type Flow =
@@ -102,8 +113,9 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
       gate.current++
     }
   }, [])
-  const signers = signersOf(status, PASSKEY_SIGNER, status.ownerKinds ?? {})
   const credential = storedCredential(accountKey)
+  const me = deviceSigner(status, credential)
+  const signers = signersOf(status, me, { ...status.ownerKinds, [PASSKEY_SIGNER]: 'passkey' })
   const close = () => {
     gate.current++
     setTarget(null)
@@ -137,7 +149,7 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
   }
   const start = (s: Signer) => {
     setTarget(s)
-    const v = removalVerdict(status, PASSKEY_SIGNER, { kind: s.kind === 'recovery-file' ? 'recovery-file' : 'owner', address: s.address }, false)
+    const v = removalVerdict(status, me, { kind: s.kind === 'recovery-file' ? 'recovery-file' : 'owner', address: s.address }, false)
     setFlow(v.ok ? { kind: 'confirm', typed: '' } : { kind: 'refused', text: v.message })
   }
   const prepare = (s: Signer) =>
@@ -170,7 +182,7 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
     )
   const retryFollow = () => mod && address && step(signersCopy.preparing, () => followOrDone(mod, address, signersCopy.removed), true)
 
-  const after = target && flow?.kind === 'confirm' ? removalVerdict(status, PASSKEY_SIGNER, { kind: target.kind === 'recovery-file' ? 'recovery-file' : 'owner', address: target.address }, false) : null
+  const after = target && flow?.kind === 'confirm' ? removalVerdict(status, me, { kind: target.kind === 'recovery-file' ? 'recovery-file' : 'owner', address: target.address }, false) : null
   const canSign = act && !!address && !!mod && !!credential
 
   return (
@@ -184,7 +196,7 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
                 <span>{labelOf(s)}</span>
                 <span className="sgn-addr">{shortAddress(s.address)}</span>
               </p>
-              <p className="sgn-sub">{subOf(s)}</p>
+              <p className="sgn-sub">{subOf(s, passkeyMissingOn(status, s.address))}</p>
             </div>
             {s.kind !== 'recovery-file' && s.primary ? null : (
               <button type="button" className="chipbtn sgn-rm" disabled={!act || !address} onClick={() => start(s)} data-testid="signer-remove">

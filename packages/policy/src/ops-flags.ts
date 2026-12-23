@@ -261,12 +261,13 @@ export const OPS_FLAGS = {
    * otto/mamoru#613 (spec 018 RC-50, RC-26), default off, for everyone or no one: what an account's second passkey may do
    * before any other approval. In the operator, any passkey the Safe has as an owner on chain cancels a recovery that
    * waits, whatever `approve_any_passkey` says; off, only the passkey the account was created with cancels, as before. It
-   * goes on once, after the first audit of spec 018, and stays on.
+   * goes on once, after the first audit of spec 018, and stays on. In the app (T2), any passkey that is an owner of the home
+   * signs in, sign-in reads the home's owners for every passkey, and removing a signer ends the account's sessions.
    */
   second_passkey_live: {
     scopable: false,
     label: 'Second passkey live',
-    description: 'Any passkey that is an owner of the Safe can cancel a waiting recovery, not only the one the account was created with (otto/mamoru#613). Turned on once, after the first audit of spec 018, and left on. On means every account.',
+    description: 'Any passkey that is an owner of the Safe signs in and can cancel a waiting recovery, not only the one the account was created with; a removed one no longer signs in, and removing a signer signs every other device out (otto/mamoru#613). Reads as off until migration 0055 is applied. Sign-in needs two Base RPC providers: with fewer, nobody signs in. Turned on once, after the first audit of spec 018, and left on. On means every account.',
   },
   /**
    * otto/mamoru#613 (spec 018 T1), default off, operator only: an account in scope approves with any passkey its Safe has as
@@ -277,7 +278,7 @@ export const OPS_FLAGS = {
   approve_any_passkey: {
     scopable: true,
     label: 'Approve with any passkey of the account',
-    description: 'Accounts in scope can approve with a second passkey or with the one a recovery installed (otto/mamoru#613). The operator derives the owner from the key and accepts it only if the Safe has that owner on chain. Not to be turned on before the app names the passkey that signs (spec 018 T2). Scopable to accounts.',
+    description: 'Accounts in scope can approve with a second passkey or with the one a recovery installed (otto/mamoru#613). The operator derives the owner from the key and accepts it only if the Safe has that owner on chain. The app names the passkey that signs only with second_passkey_live on: turn that one on first (spec 018 T2). Scopable to accounts.',
   },
   /**
    * otto/mamoru#520, default off, app only (the operator ignores it): a visitor without an account sees the four tabs, SIGN

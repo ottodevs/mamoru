@@ -9,7 +9,8 @@ import type { Db } from './env.ts'
 
 type FlagRow = { flag: string; enabled: number; accounts?: string | null }
 
-const missingTable = (e: unknown) => /no such (table|column)/i.test(e instanceof Error ? e.message : String(e))
+/** A table or column a migration not applied yet would have added. */
+export const missingSchema = (e: unknown) => /no such (table|column)/i.test(e instanceof Error ? e.message : String(e))
 
 /** otto/mamoru#217: the flags that honor an account scope (`scopable` in packages/policy/src/ops-flags.ts). Every other flag ignores the `accounts` column. */
 export { SCOPABLE_FLAGS }
@@ -46,11 +47,11 @@ export async function readOpsFlagState(db: Db): Promise<OpsFlagState> {
   try {
     rows = (await db.prepare(`SELECT flag, enabled, accounts FROM ops_flag_changes ORDER BY id`).all<FlagRow>()).results
   } catch (e) {
-    if (!missingTable(e)) throw e
+    if (!missingSchema(e)) throw e
     try {
       rows = (await db.prepare(`SELECT flag, enabled FROM ops_flag_changes ORDER BY id`).all<FlagRow>()).results
     } catch (e2) {
-      if (missingTable(e2)) return out
+      if (missingSchema(e2)) return out
       throw e2
     }
   }

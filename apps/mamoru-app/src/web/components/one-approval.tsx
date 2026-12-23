@@ -5,7 +5,7 @@ import { useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { nextPart, oneApprovalCopy, type ApprovalPart, type OneApproval, type PreparedPart } from '../lib/one-approval.ts'
 import { errorText } from '../lib/owner-flow.ts'
-import { signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
+import { askedFor, signOwnerTx, storedCredential } from '../lib/passkey-sign.ts'
 import { activateLine, signatureCopy } from '../lib/signature.ts'
 import { SignBanner, signBannerCopy, type BannerPos } from './sign-banner.tsx'
 
@@ -140,7 +140,7 @@ export function EthereumApprovalAction({ accountKey }: { accountKey: string }) {
     setError(null)
     setBusy('signing')
     try {
-      const sig = await signOwnerTx(prepared, storedCredential(accountKey))
+      const sig = await signOwnerTx(prepared, askedFor(prepared, storedCredential(accountKey)))
       qc.setQueryData(queryKeys.ethereumSibling(accountKey), await api.ethereumSibling(accountKey, sig))
       setPrepared(null)
     } catch (e) {

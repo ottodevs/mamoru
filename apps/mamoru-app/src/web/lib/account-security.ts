@@ -17,7 +17,7 @@ import { address, baseRegistry } from '@mamoru/registry'
 import type { ApiClient } from '../api/client.ts'
 import { walletProof, type Challenge } from './backup-owner.ts'
 import type { GuardianToSign } from './guardian.ts'
-import { signOwnerTx } from './passkey-sign.ts'
+import { askedFor, signOwnerTx } from './passkey-sign.ts'
 import { base64url, createOwnerPasskey, labelPasskey } from './passkey.ts'
 import { secondPasskey, secondPasskeyProof, type SecondPasskey } from './second-passkey.ts'
 
@@ -40,6 +40,8 @@ export type BackupToSign = {
   /** otto/mamoru#594: a removal of `backup` (`removeOwner(prev, backup, 1)`); absent for an add. */
   op?: 'remove'
   prev?: Address
+  /** otto/mamoru#613: the credentials that can approve this (OwnerTxToSign.credentialIds). */
+  credentialIds?: string[]
 }
 
 export type BackupDone = { state: 'done'; chainId: number; safe: Address; backup: Address; owners: Address[]; txHash?: Hex }
@@ -268,13 +270,14 @@ export async function recordSecondPasskey(api: Pick<ApiClient, 'recordSecondPass
 }
 
 /**
- * The account's passkey approves a checked prepare. Restricted to `credentialId` (the credential this device signed in
- * with); without it nothing is asked. Synchronous up to navigator.credentials.get, so the prompt runs straight from the tap.
+ * A passkey of the account approves a checked prepare: one the prepare says can approve there, else `credentialId` (the
+ * credential this device signed in with); with neither nothing is asked. Synchronous up to navigator.credentials.get, so the prompt runs straight from the tap.
  */
-export function signWithAccountPasskey(p: { safe: Address; chainId: number; safeTxHash: Hex; expiresAt: string; prepareId: string }, credentialId: string | undefined, now: number): Promise<OwnerSignature> {
-  if (!credentialId) return Promise.reject(new Error(NO_CREDENTIAL))
+export function signWithAccountPasskey(p: { safe: Address; chainId: number; safeTxHash: Hex; expiresAt: string; prepareId: string; credentialIds?: string[] }, credentialId: string | undefined, now: number): Promise<OwnerSignature> {
+  const ask = askedFor(p, credentialId)
+  if (!ask.length) return Promise.reject(new Error(NO_CREDENTIAL))
   if (expired(p.expiresAt, now)) return Promise.reject(new Error(EXPIRED))
-  return signOwnerTx({ safe: p.safe, chainId: p.chainId, safeTxHash: p.safeTxHash, summary: [], expiresAt: p.expiresAt, prepareId: p.prepareId }, credentialId)
+  return signOwnerTx({ safe: p.safe, chainId: p.chainId, safeTxHash: p.safeTxHash, credentialIds: p.credentialIds, summary: [], expiresAt: p.expiresAt, prepareId: p.prepareId }, ask)
 }
 
 /** The last tap: the account's passkey approves the add (checked again), and it is sent. */

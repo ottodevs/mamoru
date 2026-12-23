@@ -54,20 +54,28 @@ export async function recoveredAccount(c: Context<AppEnv>, chainId: number, cred
   if (!r.bound_at) {
     const owners = await readSafeOwners(c.var.chainFetch, fundingRpcUrls(c.env, chainId), row.address)
     if (!owners || owners.length !== 1 || !isAddressEqual(owners[0]!, proxy)) return null
-    const at = now.toISOString()
-    await db.prepare('UPDATE guardian_recovery_challenges SET bound_at = ?, checked_at = ? WHERE nonce = ?').bind(at, at, r.nonce).run()
-    // Only the latest recovery counts: an older binding of this account no longer signs in.
-    await db.prepare('UPDATE guardian_recovery_challenges SET bound_at = NULL, checked_at = NULL WHERE account_key = ? AND nonce != ? AND bound_at IS NOT NULL').bind(r.account_key, r.nonce).run()
+    await bindRecovered(db, r.account_key, r.nonce, false, now.toISOString())
   } else {
     const latest = await db.prepare('SELECT nonce FROM guardian_recovery_challenges WHERE account_key = ? AND bound_at IS NOT NULL ORDER BY bound_at DESC LIMIT 1').bind(r.account_key).first<{ nonce: string }>()
     if (latest?.nonce !== r.nonce) return null
     if (!r.checked_at || now.getTime() - Date.parse(r.checked_at) > RECOVERED_OWNER_CHECK_MS) {
       const owners = await readSafeOwners(c.var.chainFetch, fundingRpcUrls(c.env, chainId), row.address)
       if (!owners || !owners.some((o) => isAddressEqual(o, proxy))) return null
-      await db.prepare('UPDATE guardian_recovery_challenges SET checked_at = ? WHERE nonce = ?').bind(now.toISOString(), r.nonce).run()
+      await bindRecovered(db, r.account_key, r.nonce, true, now.toISOString())
     }
   }
   return { ...row, passkey_credential_id: r.credential_id, passkey_x: r.passkey_x as AccountRow['passkey_x'], passkey_y: r.passkey_y as AccountRow['passkey_y'], passkey_sign_count: r.sign_count ?? 0, recoveryNonce: r.nonce }
+}
+
+/** Keeps that the home's owners showed this recovery's passkey at `at`; `bound` false: for the first time, which binds the account to it. */
+export async function bindRecovered(db: Db, accountKey: string, nonce: string, bound: boolean, at: string): Promise<void> {
+  if (bound) {
+    await db.prepare('UPDATE guardian_recovery_challenges SET checked_at = ? WHERE nonce = ?').bind(at, nonce).run()
+    return
+  }
+  await db.prepare('UPDATE guardian_recovery_challenges SET bound_at = ?, checked_at = ? WHERE nonce = ?').bind(at, at, nonce).run()
+  // Only the latest recovery counts: an older binding of this account no longer signs in.
+  await db.prepare('UPDATE guardian_recovery_challenges SET bound_at = NULL, checked_at = NULL WHERE account_key = ? AND nonce != ? AND bound_at IS NOT NULL').bind(accountKey, nonce).run()
 }
 
 /** The recovered credential's signature counter, kept on its recovery row (never the lost passkey's): only ever up. */
@@ -114,6 +122,14 @@ export async function ownCredentialState(db: Db, accountKey: string, credentialI
     .bind(accountKey, credentialId)
     .first<{ replaced: number; named: number }>()
   return { replaced: (r?.replaced ?? 0) > 0, ambiguous: (r?.named ?? 0) > 0 }
+}
+
+/**
+ * otto/mamoru#613 (spec 018 RC-09): an account keeps this credential as its second passkey. A credential named twice signs
+ * in to neither account, so nothing else may take it. Asked only with second_passkey_live on, when second passkeys sign in.
+ */
+export async function credentialOnSecondPasskey(db: Db, credentialId: string): Promise<boolean> {
+  return !!(await db.prepare('SELECT 1 AS x FROM second_passkeys WHERE credential_id = ? LIMIT 1').bind(credentialId).first<{ x: number }>())
 }
 
 /** A recovery names this credential as its new passkey: no account (or pending sign-up) may take it. */

@@ -8,7 +8,7 @@ import { safeTxHashOf, type BackupProof } from '@mamoru/account/backup-owner'
 import { isCancelRecoveryOnly, isGuardianSetupOnly, type GuardianStatusJson } from '@mamoru/account/guardian'
 import { registryFor } from '@mamoru/registry'
 import { recoveryFileProof, type Challenge } from './backup-owner.ts'
-import { signOwnerTx } from './passkey-sign.ts'
+import { askedFor, passkeyHint, signOwnerTx } from './passkey-sign.ts'
 import { parseKeystore, type Progress } from './recovery-file.ts'
 
 /** What the Worker answers a guardian or cancel prepare with (the operator's GuardianToSign). */
@@ -25,6 +25,8 @@ export type GuardianToSign = {
   prev?: Address
   remaining?: string
   expiresAt: string
+  /** otto/mamoru#613: the credentials that can approve this (OwnerTxToSign.credentialIds). */
+  credentialIds?: string[]
 }
 
 /**
@@ -44,14 +46,15 @@ export function checkPrepared(p: GuardianToSign, safe: Address, guardian?: Addre
 
 /** The passkey's assertion over a checked prepare. */
 export function passkeyApprove(p: GuardianToSign, credentialId: string | undefined): Promise<OwnerSignature> {
-  return signOwnerTx({ safe: p.safe, chainId: p.chainId, safeTxHash: p.safeTxHash, summary: [], expiresAt: p.expiresAt, prepareId: p.prepareId }, credentialId)
+  return signOwnerTx({ safe: p.safe, chainId: p.chainId, safeTxHash: p.safeTxHash, credentialIds: p.credentialIds, summary: [], expiresAt: p.expiresAt, prepareId: p.prepareId }, askedFor(p, credentialId))
 }
 
 async function call<T>(method: 'GET' | 'POST', accountKey: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`/api/accounts/${encodeURIComponent(accountKey)}/guardian${path}`, {
+  const url = `/api/accounts/${encodeURIComponent(accountKey)}/guardian${path}`
+  const res = await fetch(url, {
     method,
     credentials: 'same-origin',
-    headers: { accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    headers: { accept: 'application/json', ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...passkeyHint(url) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   })
   const json = (await res.json().catch(() => null)) as (T & { message?: string; error?: string }) | null

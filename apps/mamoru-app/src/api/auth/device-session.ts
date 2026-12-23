@@ -4,8 +4,11 @@ import type { Db } from '../env.ts'
 import type { ProductAuthPort, ProductSession } from './port.ts'
 import { viewAllowsRequest } from './ops-view.ts'
 import type { AppEnv } from '../context.ts'
+import { missingSchema } from '../ops-flags.ts'
 
 // Sprint candidate for ProductAuthPort: an anonymous device session, HMAC-SHA256 signed cookie.
+// The cookie is `<user id>:<issued, unix seconds>`, and `:<epoch>` after it once a signer was removed from the user's
+// account (otto/mamoru#613, spec 018 RC-09): a cookie under the user's session epoch is no session any more.
 // Open line 1 (Better Auth) stays open. A lost cookie is recovered by signing in with the owner passkey (auth/routes.ts).
 
 export const SESSION_COOKIE = 'mamoru_session'
@@ -16,8 +19,8 @@ const COOKIE_PREFIX = 'host' as const
 const USER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
 export class DeviceSessionAuth implements ProductAuthPort {
-  /** The user whose cookie is reissued when the response is committed; set by current(). */
-  private refreshFor: string | null = null
+  /** Whose cookie is reissued when the response is committed, and at which epoch; set by current() and keep(). */
+  private refreshFor: { userId: string; epoch: number } | null = null
 
   constructor(
     private readonly db: Db,
@@ -37,16 +40,32 @@ export class DeviceSessionAuth implements ProductAuthPort {
     }
     const raw = await getSignedCookie(c, this.secret, SESSION_COOKIE, COOKIE_PREFIX)
     if (!raw) return null
-    const [userId, issued] = raw.split(':')
-    if (!userId || !USER_ID.test(userId) || !issued || !/^\d+$/.test(issued)) return null
+    const [userId, issued, epoch = '0'] = raw.split(':')
+    if (!userId || !USER_ID.test(userId) || !issued || !/^\d+$/.test(issued) || !/^\d{1,15}$/.test(epoch)) return null
     const age = Math.floor(this.now().getTime() / 1000) - Number(issued)
     if (age < 0 || age > SESSION_TTL_SECONDS) return null
-    const row = await this.db.prepare('SELECT user_id, email FROM users WHERE user_id = ?').bind(userId).first<{ user_id: string; email: string | null }>()
+    const row = await this.userOf(userId)
     if (!row) return null
+    // otto/mamoru#613: a signer was removed since this session was opened. Refused before anything renews it.
+    if (Number(epoch) < row.epoch) return null
     // otto/mamoru#504: a user who lost their passkey keeps viewing their account as long as they come back within the
     // TTL. Same user, same attributes; only `issued` moves. The cookie still gives no power over funds.
-    if (age > SESSION_REFRESH_AFTER_SECONDS) this.refreshFor = row.user_id
+    if (age > SESSION_REFRESH_AFTER_SECONDS) this.refreshFor = { userId: row.user_id, epoch: row.epoch }
     return row.email ? { userId: row.user_id, email: row.email } : { userId: row.user_id }
+  }
+
+  /** The user and their session epoch: the highest of their accounts, 0 without one and until migration 0055 is applied. */
+  private async userOf(userId: string): Promise<{ user_id: string; email: string | null; epoch: number } | null> {
+    try {
+      return await this.db
+        .prepare('SELECT user_id, email, COALESCE((SELECT MAX(session_epoch) FROM accounts WHERE accounts.user_id = users.user_id), 0) AS epoch FROM users WHERE user_id = ?')
+        .bind(userId)
+        .first<{ user_id: string; email: string | null; epoch: number }>()
+    } catch (e) {
+      if (!missingSchema(e)) throw e
+      const row = await this.db.prepare('SELECT user_id, email FROM users WHERE user_id = ?').bind(userId).first<{ user_id: string; email: string | null }>()
+      return row && { ...row, epoch: 0 }
+    }
   }
 
   async ensure(c: Context): Promise<ProductSession> {
@@ -55,29 +74,33 @@ export class DeviceSessionAuth implements ProductAuthPort {
     const now = this.now()
     const userId = crypto.randomUUID()
     await this.db.prepare('INSERT INTO users (user_id, email, created_at) VALUES (?, NULL, ?)').bind(userId, now.toISOString()).run()
-    await this.setCookie(c, userId)
+    await this.setCookie(c, userId, 0)
     return { userId }
   }
 
-  async bind(c: Context, userId: string): Promise<ProductSession> {
-    await this.setCookie(c, userId)
+  async bind(c: Context, userId: string, epoch: number): Promise<ProductSession> {
+    await this.setCookie(c, userId, epoch)
     return { userId }
+  }
+
+  keep(userId: string, epoch: number): void {
+    this.refreshFor = { userId, epoch }
   }
 
   /**
-   * Runs once the route has answered: reissues the session current() found older than a day. Done on the final
+   * Runs once the route has answered: reissues the session current() found older than a day, or keep() named. Done on the final
    * response (also a Response a route built by hand) and skipped when the route already set or cleared the cookie.
    */
   async commit(c: Context): Promise<void> {
-    const userId = this.refreshFor
+    const session = this.refreshFor
     this.refreshFor = null
-    if (!userId) return
+    if (!session) return
     if (c.res.headers.getSetCookie().some((v) => v.startsWith(`__Host-${SESSION_COOKIE}=`))) return
-    await this.setCookie(c, userId)
+    await this.setCookie(c, session.userId, session.epoch)
   }
 
-  private async setCookie(c: Context, userId: string): Promise<void> {
-    await setSignedCookie(c, SESSION_COOKIE, `${userId}:${Math.floor(this.now().getTime() / 1000)}`, this.secret, {
+  private async setCookie(c: Context, userId: string, epoch: number): Promise<void> {
+    await setSignedCookie(c, SESSION_COOKIE, `${userId}:${Math.floor(this.now().getTime() / 1000)}${epoch > 0 ? `:${epoch}` : ''}`, this.secret, {
       prefix: COOKIE_PREFIX,
       path: '/',
       httpOnly: true,

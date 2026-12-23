@@ -20,7 +20,7 @@ export function passkeySign(credentialId: string | undefined): Pick<BackupDeps, 
     sign: async (step) => {
       const sig = await signOwnerTx(
         { safe: step.target.safe, chainId: step.target.chainId, safeTxHash: step.safeTxHash, summary: [], expiresAt: new Date(Date.now() + 60_000).toISOString(), prepareId: `backup-${step.target.chainId}` },
-        credentialId,
+        credentialId ? [credentialId] : [],
       )
       return browserOwnerSignature(sig, step.safeTxHash, registryFor(step.target.chainId)) as Hex
     },

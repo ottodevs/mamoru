@@ -14,7 +14,8 @@ import { site } from '../auth/routes.ts'
 import { guardianRecoveryFor } from '../ops-flags.ts'
 import { verifyOpsRequest } from '@mamoru/operator-auth'
 import { BASE } from '../sleeves.ts'
-import { credentialFree, nameNewPasskey, newPasskeyProof, readGuardians, unboundFinishedRecovery } from './binding.ts'
+import { secondPasskeyLive } from '../accounts/approver.ts'
+import { credentialFree, credentialOnSecondPasskey, nameNewPasskey, newPasskeyProof, readGuardians, unboundFinishedRecovery } from './binding.ts'
 
 // otto/mamoru#497: a recovery with the recovery file, which is the guardian of the account's 7-day recovery module
 // (otto/mamoru#512): after 7 days a NEW passkey (its SafeWebAuthnSignerProxy, #496) becomes the owner, unless the live
@@ -211,7 +212,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     const otherId = await db.prepare('SELECT 1 AS x FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner = ? AND nonce != ? AND credential_id != ? LIMIT 1').bind(row.account_key, newOwner, ch.nonce, np.credentialId).first<{ x: number }>()
     if (otherId) return apiError(c, 409, 'This passkey was named with another id. Start again with the passkey you created.', 'RECOVERY_PASSKEY_REFUSED')
     // One credential, one account: never an account's own credential, never another account's recovery.
-    if (!(await credentialFree(db, row.account_key, np.credentialId, ch.nonce))) return apiError(c, 409, 'This passkey cannot be used for this recovery. Create a new one and start again.', 'RECOVERY_PASSKEY_REFUSED')
+    if (!(await credentialFree(db, row.account_key, np.credentialId, ch.nonce)) || ((await secondPasskeyLive(db)) && (await credentialOnSecondPasskey(db, np.credentialId)))) return apiError(c, 409, 'This passkey cannot be used for this recovery. Create a new one and start again.', 'RECOVERY_PASSKEY_REFUSED')
     const forwarded = JSON.stringify({ guardian, newPasskey: xy, proof: { message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at, domain: a.domain })
     const r = await operatorPost(c, row, 'guardian-recovery/prepare', forwarded)
     if (r instanceof Response) return r

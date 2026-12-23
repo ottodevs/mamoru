@@ -7,11 +7,13 @@ import { apiError } from '../errors.ts'
 import { markPasskeyVerified, recordPasskeyFlags, type AccountRow } from '../accounts/store.ts'
 import { envOfHostname } from '../accounts/env-of-host.ts'
 import { issueChallenge, openChallenge, spendChallenge } from './challenge.ts'
-import { SIGNIN_LIMITS, allow, ipKey } from './rate-limit.ts'
+import { LINK_MAX_ATTEMPTS, SIGNIN_LIMITS, allow, ipKey } from './rate-limit.ts'
 import { assertionOf, readBody, verifyOwner } from './owner-assertion.ts'
 import { refused, site, slowDown } from './routes.ts'
 import { backupFlagsOf, constantTimeEqual, sha256 } from './webauthn.ts'
 import { ownCredentialState } from '../recovery/binding.ts'
+import { secondPasskeyLive } from '../accounts/approver.ts'
+import { advanceSigner, recordSignIn, signerOf, tryAgain } from './signer.ts'
 
 // otto/mamoru#488: support sign-in link. A security key that keeps no resident passkey is invisible to the normal
 // sign-in, which asks the browser for any passkey of this site (allowCredentials: []). /ops issues a one-time link for
@@ -30,7 +32,7 @@ import { ownCredentialState } from '../recovery/binding.ts'
 // - RP ID: the link works only on the host the account was created on (accounts.env), the only RP ID its passkey has.
 // - Volume: both routes count against the same per-IP bucket as the normal sign-in.
 
-export const LINK_MAX_ATTEMPTS = 5
+export { LINK_MAX_ATTEMPTS }
 /** The table's CHECK says the same; the app checks again so a row written around it is still refused. */
 export const LINK_MAX_TTL_SECONDS = 60 * 60
 const LINK_TOKEN = /^[A-Za-z0-9_-]{43}$/
@@ -124,11 +126,17 @@ supportSignIn.post('/signin', async (c) => {
   const link = 'why' in live ? null : live.link
   // Only the link's own credential is a candidate; anything else verifies against the decoy key and is refused.
   const linked = 'why' in live ? null : constantTimeEqual(live.account.passkey_credential_id, a.credentialId) ? live.account : null
+  // otto/mamoru#613 (spec 018 RC-09), behind second_passkey_live: the same rule as sign-in, read whatever the link says.
+  const ownersDecide = await secondPasskeyLive(db)
+  const read = ownersDecide ? await signerOf(c, a.credentialId) : null
+  const signer = read?.signer && linked?.account_key === read.signer.row.account_key ? read.signer : null
   // otto/mamoru#497: the same eligibility as sign-in: a passkey a recovery replaced, or an id a recovery also names, never
   // signs in. One statement whatever the outcome.
-  const state = await ownCredentialState(db, linked?.account_key ?? '', a.credentialId)
-  const row = linked && !state.replaced && !state.ambiguous ? linked : null
-  const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row)
+  const state = ownersDecide ? null : await ownCredentialState(db, linked?.account_key ?? '', a.credentialId)
+  const row = state ? (linked && !state.replaced && !state.ambiguous ? linked : null) : (signer?.row ?? null)
+  const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row, signer ? advanceSigner(db, signer, !read?.unread) : undefined)
+  // The owners could not be read (signer.ts): the link keeps its attempts.
+  if (read?.unread === 'all' || (read?.unread === 'home' && !why)) return tryAgain(c)
 
   // Spent in the same request that signs in: a second valid assertion for this link finds it used.
   const spent =
@@ -144,9 +152,12 @@ supportSignIn.post('/signin', async (c) => {
     return refused(c, `support ${reason} ${JSON.stringify(assertionShape(a))}`)
   }
 
-  await markPasskeyVerified(db, account.passkey_credential_id, now.toISOString())
-  await recordPasskeyFlags(db, account.passkey_credential_id, backupFlagsOf(a.authenticatorData))
-  const session = await c.var.auth.bind(c, account.user_id)
+  if (signer) await recordSignIn(db, signer, backupFlagsOf(a.authenticatorData), now.toISOString())
+  else {
+    await markPasskeyVerified(db, account.passkey_credential_id, now.toISOString())
+    await recordPasskeyFlags(db, account.passkey_credential_id, backupFlagsOf(a.authenticatorData))
+  }
+  const session = await c.var.auth.bind(c, account.user_id, signer?.epoch ?? account.session_epoch ?? 0)
   c.set('accountKey', account.account_key)
   console.log(`support signin: link spent for account ${account.account_key}`)
   const view: SessionView = { ...session, accountKey: account.account_key }

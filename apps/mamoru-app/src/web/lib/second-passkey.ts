@@ -17,7 +17,7 @@ export function secondPasskey(credentialId: string, x: Hex0x, y: Hex0x): SecondP
 
 /** One assertion by this credential over `hash` (the WebAuthn challenge is the hash's bytes). */
 async function assertOver(credentialId: string, hash: Hex0x, label: string) {
-  return signOwnerTx({ safe: '0x0000000000000000000000000000000000000000', chainId: 0, safeTxHash: hash, summary: [], expiresAt: new Date(Date.now() + 60_000).toISOString(), prepareId: label }, credentialId)
+  return signOwnerTx({ safe: '0x0000000000000000000000000000000000000000', chainId: 0, safeTxHash: hash, summary: [], expiresAt: new Date(Date.now() + 60_000).toISOString(), prepareId: label }, [credentialId])
 }
 
 /**

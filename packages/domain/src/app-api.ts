@@ -481,6 +481,10 @@ export type OwnerTxToSign = {
   safe: Hex0x
   chainId: number
   safeTxHash: Hex0x        // the passkey signs this (WebAuthn challenge)
+  // otto/mamoru#613 (spec 018 RC-07): the credentials that can approve on `safe` now, the one this was prepared for first:
+  // the passkey prompt asks for these and no other. Added by the Worker; absent while second_passkey_live is off (the
+  // browser then asks for the one this device signed in with, as before).
+  credentialIds?: string[]
   summary: string[]        // human lines shown before signing
   expiresAt: string
   prepareId: string

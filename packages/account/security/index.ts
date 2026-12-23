@@ -24,7 +24,13 @@ import type { GuardianStatusJson } from '../guardian/index.ts'
  * The status as the Worker answers it: the operator's chain read, plus `unusableOwners`, owners Mamoru has no way to sign
  * with (a second passkey whose public key it never kept). They are on the Safe but never count as a signing method.
  */
-export type SecurityStatus = GuardianStatusJson & { unusableOwners?: string[] }
+export type SecurityStatus = GuardianStatusJson & { unusableOwners?: string[]; passkeysOn?: PasskeysOnSafe[] }
+
+/**
+ * otto/mamoru#613 (spec 018 RC-07): one Safe of the account and the passkeys that can approve there now: the owner each one
+ * is (lowercase) and its credential id. A Safe that could not be read is left out, never listed as empty.
+ */
+export type PasskeysOnSafe = { chainId: number; passkeys: { owner: string; credentialId: string }[] }
 
 export type SecurityLevel = 0 | 1 | 2 | 3
 
@@ -46,6 +52,8 @@ export type AccountSecurity =
       unusable: number
       /** Those owners' addresses, lowercase. */
       unusableOwners: string[]
+      /** Of those, the passkeys that approve on some of the account's Safes and not on these others (chain ids). Absent: none. */
+      partial?: { owner: string; missing: number[] }[]
       threshold: number
       /** One owner can be lost and the rest still reach the threshold. */
       secondSigner: boolean
@@ -59,6 +67,16 @@ export type AccountSecurity =
       recoveryWaiting: { executeAfter: string } | null
       items: SecurityItem[]
     }
+
+/**
+ * otto/mamoru#613 (spec 018 RC-08): the chains of the account's Safes where the passkey `owner` cannot approve yet, when it
+ * can on another one. Empty: it can on every Safe that was read, or on none (Mamoru does not approve with it at all).
+ */
+export function passkeyMissingOn(status: SecurityStatus, owner: string): number[] {
+  const on = (s: PasskeysOnSafe) => s.passkeys.some((p) => p.owner.toLowerCase() === owner.toLowerCase())
+  const safes = status.passkeysOn ?? []
+  return safes.some(on) ? safes.filter((s) => !on(s)).map((s) => s.chainId) : []
+}
 
 const int = (s: string): bigint | null => (/^[0-9]{1,78}$/.test(s) ? BigInt(s) : null)
 
@@ -75,6 +93,10 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
   // Signing methods: owners Mamoru can sign with. An unusable owner still holds a seat but signs nothing.
   const signing = owners.filter((o) => !unusable.has(o)).length
   const unusableOnSafe = owners.length - signing
+  const partial = owners.filter((o) => unusable.has(o)).flatMap((owner) => {
+    const missing = passkeyMissingOn(status, owner)
+    return missing.length ? [{ owner, missing }] : []
+  })
   const secondSigner = threshold !== null && threshold >= 1n && BigInt(signing) - threshold >= 1n
   const guardianThreshold = int(status.guardianThreshold)
   const independent = status.guardians.filter((g) => !owners.includes(g.toLowerCase())).length
@@ -101,6 +123,7 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
     signing,
     unusable: unusableOnSafe,
     unusableOwners: owners.filter((o) => unusable.has(o)),
+    ...(partial.length ? { partial } : {}),
     threshold: threshold === null ? 0 : Number(threshold),
     secondSigner,
     recoveryFile,

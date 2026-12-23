@@ -16,12 +16,11 @@ import { ownersOf, type AccountRow } from './store.ts'
 import { ownerSetRow } from './owner-set.ts'
 import { CREDENTIAL_ID, knownSecondPasskeys } from './passkeys.ts'
 import { passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
-
-/** Whether Mamoru can approve with a second passkey yet. False until sign-in and signing support it (#496). */
-export const SECOND_PASSKEY_APPROVES = false
+import { answerWithCredentials, approvalsOf, approverNamed, approvingPasskeys, credentialElsewhere, prepareFor, secondPasskeyLive, type AccountPasskey, type Approvals, type ApproverKey } from './approver.ts'
+import { settleRemoval } from './owner-removal.ts'
 import { BACKUP_CHALLENGE_TTL_MS, BACKUP_OPEN_CHALLENGES } from './backup-owner.ts'
 import { accountFlagsFor } from '../ops-flags.ts'
-import { removalVerdict, type SecurityStatus } from '@mamoru/account/security'
+import { removalVerdict, type PasskeysOnSafe, type SecurityStatus } from '@mamoru/account/security'
 import { claimCancelFromStatus, pendingRecoveriesOfUser } from '../recovery-watch.ts'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
 
@@ -150,11 +149,11 @@ function knownOwners(row: Pick<AccountRow, 'owners_json'>): string[] {
 
 /**
  * otto/mamoru#493: a deployed status gets `unusableOwners`: owners of the Safe Mamoru cannot sign with, so the app never
- * counts them as a signing method: any owner Mamoru does not know how to sign with (a second passkey, #496, until the app
- * can approve with it).
+ * counts them as a signing method: any owner Mamoru does not know how to sign with. A second passkey (#496) is one until it
+ * can approve on every Safe of the account (`counted`, otto/mamoru#613, approver.ts approvingPasskeys).
  * Anything that does not parse passes through untouched.
  */
-export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_key' | 'owners_json'>, r: { status: number; text: string; type: string }): Promise<{ status: number; text: string; type: string }> {
+export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_key' | 'owners_json'>, r: { status: number; text: string; type: string }, counted: ReadonlySet<string> = new Set()): Promise<{ status: number; text: string; type: string }> {
   if (r.status !== 200) return r
   let body: unknown
   try {
@@ -165,10 +164,11 @@ export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_
   if (typeof body !== 'object' || body === null || (body as { state?: unknown }).state !== 'deployed') return r
   // Fail closed (Security panel round 2, review): an owner on the Safe counts as a signing method only when Mamoru knows
   // how it signs: the account's passkey (the shared WebAuthn signer), an owner the account was created with, or the
-  // wallet recorded as its backup. Anything else on chain (a second passkey, which the app cannot approve with yet, or a
-  // WebAuthn owner added outside Mamoru) is listed as unusable: shown, never counted.
+  // wallet recorded as its backup, or a passkey it knows that can approve on every Safe of the account. Anything else on
+  // chain (a second passkey the app cannot approve with yet, or a WebAuthn owner added outside Mamoru) is listed as
+  // unusable: shown, never counted.
   const set = await db.prepare('SELECT backup, backup_kind FROM account_owner_sets WHERE account_key = ?').bind(row.account_key).first<{ backup: string; backup_kind: string }>()
-  const known = new Set<string>([address('SafeWebAuthnSharedSigner', baseRegistry), ...knownOwners(row), ...(set && set.backup_kind === 'wallet' ? [set.backup] : [])].map((a) => a.toLowerCase()))
+  const known = new Set<string>([address('SafeWebAuthnSharedSigner', baseRegistry), ...knownOwners(row), ...(set && set.backup_kind === 'wallet' ? [set.backup] : []), ...counted].map((a) => a.toLowerCase()))
   const owners = Array.isArray((body as { owners?: unknown }).owners) ? ((body as { owners: unknown[] }).owners.filter((o) => typeof o === 'string') as string[]).map((o) => o.toLowerCase()) : []
   const unusableOwners = owners.filter((o) => !known.has(o))
   // otto/mamoru#594: what Mamoru knows of each owner it added, for the signers list (labels only, never a count).
@@ -176,6 +176,17 @@ export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_
   if (set && (set.backup_kind === 'wallet' || set.backup_kind === 'passkey') && owners.includes(set.backup.toLowerCase())) ownerKinds[set.backup.toLowerCase()] = set.backup_kind
   for (const p of await knownSecondPasskeys(db, row.account_key)) if (owners.includes(p)) ownerKinds[p] = 'passkey'
   return { ...r, text: JSON.stringify({ ...(body as Record<string, unknown>), unusableOwners, ownerKinds }) }
+}
+
+/** RC-07: the status with the passkeys that approve on each Safe now; a status that is not a deployed Safe's passes as it came. */
+function withPasskeysOn(r: { status: number; text: string; type: string }, passkeysOn: PasskeysOnSafe[]): { status: number; text: string; type: string } {
+  if (!passkeysOn.length) return r
+  try {
+    const body = JSON.parse(r.text) as { state?: unknown }
+    return body?.state === 'deployed' ? { ...r, text: JSON.stringify({ ...body, passkeysOn }) } : r
+  } catch {
+    return r
+  }
 }
 
 export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: RemoteRegistry = defaultRemoteRegistry) {
@@ -224,13 +235,13 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   }
 
   /** A signed request of `/api/accounts/<key>/<what>` at the operator of the row's chain. */
-  const operatorCall = async (c: Context<AppEnv>, row: AccountRow, method: 'GET' | 'POST', what: string, body = '', always = false): Promise<{ status: number; text: string; type: string } | Response> => {
+  const operatorCall = async (c: Context<AppEnv>, row: AccountRow, method: 'GET' | 'POST', what: string, body = '', always = false, approver?: ApproverKey): Promise<{ status: number; text: string; type: string } | Response> => {
     const env = c.env
     const operatorUrl = operatorUrlFor(env, row.chain_id)
     // The cancel and the status do not wait for live funds: an owner can always see and stop a recovery.
     if ((!always && !liveFunds(env)) || !env.OPERATOR_SECRET || !operatorUrl) return apiError(c, 503, 'The operator is not reachable. Nothing was sent. Try again.', 'OPERATOR_UNAVAILABLE')
     const path = `/api/accounts/${row.account_key}/${what}`
-    const header = base64url(JSON.stringify(accountContext(row)))
+    const header = base64url(JSON.stringify(accountContext(row, approver)))
     const ts = Math.floor(Date.now() / 1000).toString()
     const sig = await operatorSignature(env.OPERATOR_SECRET, method, path, header, body, ts)
     try {
@@ -249,8 +260,24 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
 
   const pass = (r: { status: number; text: string; type: string }) => new Response(r.text, { status: r.status, headers: { 'content-type': r.type, 'cache-control': 'no-store' } })
 
+  type PreparedAs = { a: Approvals | null; r: { status: number; text: string; type: string } | Response; by: AccountPasskey | null }
+  /**
+   * otto/mamoru#613 (spec 018 RC-02, RC-07): a prepare for the passkey that will approve it (approver.ts prepareFor), and the
+   * send of the approval the body names. A cancel is any approving passkey's; the rest also needs approve_any_passkey.
+   */
+  const operatorPrepare = async (c: Context<AppEnv>, row: AccountRow, what: string, body: string, op: 'cancel' | 'owner' = 'owner'): Promise<PreparedAs> => {
+    const a = await approvalsOf(c, row, op)
+    return { a, ...(await prepareFor(a, (approver) => operatorCall(c, row, 'POST', what, body, op === 'cancel', approver))) }
+  }
+  const operatorSend = async (c: Context<AppEnv>, row: AccountRow, what: string, body: string, credentialId: unknown, op: 'cancel' | 'owner' = 'owner') => {
+    const approver = approverNamed(c, await approvalsOf(c, row, op), credentialId)
+    return approver instanceof Response ? approver : operatorCall(c, row, 'POST', what, body, op === 'cancel', approver)
+  }
+
   /** A 200 prepare passes only when it is exactly what was asked for. */
-  const checked = (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, r: { status: number; text: string; type: string }, guardians: readonly Address[] = []) => {
+  const checked = async (c: Context<AppEnv>, row: AccountRow, action: 'setup' | 'cancel' | 'remove', guardian: Address | null, p: PreparedAs, guardians: readonly Address[] = []) => {
+    const { r } = p
+    if (r instanceof Response) return r
     if (r.status !== 200) return pass(r)
     let parsed: unknown
     try {
@@ -263,14 +290,16 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       console.error(`guardian ${action} prepare refused for ${row.account_key}: ${why}`)
       return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
     }
-    return pass(r)
+    return pass(await answerWithCredentials(c, p.a, p.by, r))
   }
 
-  // Security panel round 2 (#496): the key and credential id of a second passkey on the account's Safe, kept for the sign-in
-  // and approval support that comes next (until then it is never counted: withUnusableOwners). Bound by the key alone:
+  // Security panel round 2 (#496): the key and credential id of a second passkey on the account's Safe, kept to sign in and
+  // approve with it (otto/mamoru#613; until it can, it is never counted: withUnusableOwners). Bound by the key alone:
   // its proxy address must be the account's confirmed passkey backup, or, when that record is missing (its write failed
   // after the add landed), an owner of the Safe as read from chain now. The credential id is only the browser's handle;
-  // while the passkey cannot approve in Mamoru, a later call replaces it, and the change is logged.
+  // while second passkeys do not sign in (second_passkey_live off), a later call replaces it, and the change is logged. Once
+  // they do, the id is what a sign-in finds the account by: it is never replaced, and never one another account, a
+  // pending sign-up or a recovery names (such an id would sign in to neither, RC-09).
   routes.post('/:accountKey/second-passkey', async (c) => {
     const row = await ownBaseRow(c)
     if (row instanceof Response) return row
@@ -286,6 +315,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
     }
     const db = c.env.DB
+    const live = await secondPasskeyLive(db)
     const set = await db.prepare("SELECT backup FROM account_owner_sets WHERE account_key = ? AND backup_kind = 'passkey'").bind(row.account_key).first<{ backup: string }>()
     let bound = !!set && isAddress(set.backup, { strict: false }) && isAddressEqual(set.backup as Address, proxy)
     if (!bound) {
@@ -301,9 +331,13 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (!bound) return apiError(c, 409, 'That passkey is not a signer of this account.', 'SECOND_PASSKEY_NOT_CONFIRMED')
     const before = await db.prepare('SELECT credential_id FROM second_passkeys WHERE account_key = ? AND proxy = ?').bind(row.account_key, proxy.toLowerCase()).first<{ credential_id: string }>()
     if (before && before.credential_id !== credentialId) {
-      // Allowed only while it cannot approve in Mamoru (always, for now: SECOND_PASSKEY_APPROVES is false).
-      if (SECOND_PASSKEY_APPROVES) return apiError(c, 409, 'That passkey is already recorded.', 'SECOND_PASSKEY_NOT_CONFIRMED')
+      if (live) return apiError(c, 409, 'That passkey is already recorded.', 'SECOND_PASSKEY_NOT_CONFIRMED')
       console.log(`second passkey ${row.account_key.slice(0, 8)} ${proxy}: credential id replaced`)
+    }
+    // The same answer as a passkey that is no signer here: whose it is is not told.
+    if (live && (await credentialElsewhere(db, row.account_key, proxy, credentialId))) {
+      console.warn(`second passkey ${row.account_key.slice(0, 8)} ${proxy}: its credential id is named elsewhere, refused`)
+      return apiError(c, 409, 'That passkey is not a signer of this account.', 'SECOND_PASSKEY_NOT_CONFIRMED')
     }
     const hex = (v: bigint) => `0x${v.toString(16).padStart(64, '0')}`
     await db
@@ -318,7 +352,14 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (row instanceof Response) return row
     const r = await operatorCall(c, row, 'GET', 'guardian', '', true)
     if (r instanceof Response) return r
-    return pass(await withUnusableOwners(c.env.DB, row, r))
+    const passkeys = r.status === 200 ? await approvingPasskeys(c, row) : null
+    const out = await withUnusableOwners(c.env.DB, row, r, passkeys?.counted)
+    if (!passkeys) return pass(out)
+    // otto/mamoru#613: a removal whose answer was lost is settled here too, so the removed signer's sessions end. Never
+    // from an /ops view, which only reads and is not told credential ids.
+    if (c.var.opsView) return pass(out)
+    await settleRemoval(c.env, c.var.chainFetch, row, c.var.now().toISOString()).catch((e) => console.error('owner removal not settled', e instanceof Error ? e.message : String(e)))
+    return pass(withPasskeysOn(out, passkeys.perSafe))
   })
 
   // otto/mamoru#512, behind the /ops flag recovery_alert_banner (not guardian_recovery: the warning never waits for the flag
@@ -393,8 +434,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       return apiError(c, 400, e instanceof BackupOwnerError ? e.message : 'The signature does not check out.', 'GUARDIAN_PROOF_REFUSED')
     }
     const forwarded = JSON.stringify({ guardian, proof: { kind: 'recovery-file', address: guardian, message: proof.message, signature: proof.signature }, nonce: ch.nonce, issuedAt: ch.issued_at })
-    const r = await operatorCall(c, row, 'POST', 'guardian/prepare', forwarded)
-    return r instanceof Response ? r : checked(c, row, 'setup', guardian, r)
+    return checked(c, row, 'setup', guardian, await operatorPrepare(c, row, 'guardian/prepare', forwarded))
   })
 
   // Security panel round 2: a Safe the owner trusts (for instance a 2-of-2 of two people they choose) as the guardian, in
@@ -411,8 +451,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (body instanceof Response) return body
     const guardian = guardianAddress(body.address, row.address)
     if (!guardian || ownersOf(row).some((o) => isAddressEqual(o as Address, guardian))) return apiError(c, 400, 'That address cannot guard this account.', 'BAD_REQUEST')
-    const r = await operatorCall(c, row, 'POST', 'guardian/prepare', JSON.stringify({ guardian, proof: { kind: 'safe' } }))
-    return r instanceof Response ? r : checked(c, row, 'setup', guardian, r)
+    return checked(c, row, 'setup', guardian, await operatorPrepare(c, row, 'guardian/prepare', JSON.stringify({ guardian, proof: { kind: 'safe' } })))
   })
 
   routes.post('/:accountKey/guardian', async (c) => {
@@ -423,7 +462,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     // Checked again at the send, after the body has arrived: the flags may have been withdrawn since the challenge, or
     // while the request was uploading (#512 review rounds 2 and 3).
     if (!(await fileOffered(c.env.DB, row))) return apiError(c, 409, 'A recovery file cannot be set up for this account yet.', 'GUARDIAN_NOT_OFFERED')
-    const r = await operatorCall(c, row, 'POST', 'guardian', JSON.stringify(body))
+    const r = await operatorSend(c, row, 'guardian', JSON.stringify(body), body.credentialId)
     return r instanceof Response ? r : pass(r)
   })
 
@@ -465,8 +504,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
   routes.post('/:accountKey/guardian/cancel/prepare', async (c) => {
     const row = await ownBaseRow(c)
     if (row instanceof Response) return row
-    const r = await operatorCall(c, row, 'POST', 'guardian/cancel/prepare', '{}', true)
-    return r instanceof Response ? r : checked(c, row, 'cancel', null, r)
+    return checked(c, row, 'cancel', null, await operatorPrepare(c, row, 'guardian/cancel/prepare', '{}', 'cancel'))
   })
 
   routes.post('/:accountKey/guardian/cancel', async (c) => {
@@ -474,7 +512,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (row instanceof Response) return row
     const body = await readJson(c)
     if (body instanceof Response) return body
-    const r = await operatorCall(c, row, 'POST', 'guardian/cancel', JSON.stringify(body), true)
+    const r = await operatorSend(c, row, 'guardian/cancel', JSON.stringify(body), body.credentialId, 'cancel')
     if (r instanceof Response) return r
     // otto/mamoru#512: the Safe as the operator read it after the cancel hides the pending requests it no longer shows from
     // Home at once. Advisory: only the watch's next read of the chain ends them, or shows them again if still pending.
@@ -504,16 +542,14 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     if (st instanceof Response) return st
     let status: SecurityStatus | null = null
     try {
-      status = st.status === 200 ? (JSON.parse((await withUnusableOwners(c.env.DB, row, st)).text) as SecurityStatus) : null
+      status = st.status === 200 ? (JSON.parse((await withUnusableOwners(c.env.DB, row, st, (await approvingPasskeys(c, row))?.counted)).text) as SecurityStatus) : null
     } catch {
       status = null
     }
     if (!status || status.state !== 'deployed') return apiError(c, 503, 'Mamoru could not read your account just now. Nothing was prepared. Try again in a minute.', 'SIGNER_NOT_READ')
     const verdict = removalVerdict(status, address('SafeWebAuthnSharedSigner', baseRegistry), { kind: 'recovery-file', address: guardian }, false)
     if (!verdict.ok) return apiError(c, 409, verdict.message, verdict.code)
-    const r = await operatorCall(c, row, 'POST', 'guardian/remove/prepare', JSON.stringify({ guardian }))
-    if (r instanceof Response) return r
-    return checked(c, row, 'remove', guardian, r, status.guardians.map((g) => getAddress(g) as Address))
+    return checked(c, row, 'remove', guardian, await operatorPrepare(c, row, 'guardian/remove/prepare', JSON.stringify({ guardian })), status.guardians.map((g) => getAddress(g) as Address))
   })
 
   routes.post('/:accountKey/guardian/remove', async (c) => {
@@ -522,7 +558,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
     const body = await readJson(c)
     if (body instanceof Response) return body
     const { prepareId, authenticatorData, clientDataJSON, signature } = body
-    const r = await operatorCall(c, row, 'POST', 'guardian/remove', JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature }))
+    const r = await operatorSend(c, row, 'guardian/remove', JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature }), body.credentialId)
     return r instanceof Response ? r : pass(r)
   })
 

@@ -20,6 +20,25 @@ export function storedCredential(accountKey: string): string | undefined {
   }
 }
 
+/**
+ * otto/mamoru#613 (spec 018 RC-07): the credentials a passkey prompt asks for: the ones the prepare says can approve on its
+ * Safe, or, from a Worker that names none, the one this device signed in with.
+ */
+export function askedFor(prepared: Pick<OwnerTxToSign, 'credentialIds'>, stored: string | undefined): string[] {
+  return prepared.credentialIds?.length ? prepared.credentialIds : stored ? [stored] : []
+}
+
+/**
+ * What a prepare tells the Worker about this device: the passkey it signed in with, most likely the one that will approve.
+ * A hint only: the Worker and the operator decide from the account and the chain. Empty for any other request.
+ */
+export function passkeyHint(path: string): Record<string, string> {
+  const key = /^\/api\/accounts\/([^/]+)\/(?:.+\/)?(?:prepare|follow)$/.exec(path)?.[1]
+  // A Safe on another network has its home's key and `@<chain>`; the device keeps the passkey under the home's.
+  const stored = key ? storedCredential(decodeURIComponent(key).split('@')[0]!) : undefined
+  return stored ? { 'x-mamoru-passkey': stored } : {}
+}
+
 /** Credential ids this browser used for an account here: a returning owner whose session is gone. */
 export function knownCredentials(): string[] {
   try {
@@ -57,17 +76,18 @@ export function isPasskeyCancel(e: unknown): boolean {
 }
 
 /**
- * Signs a prepared Safe transaction with the owner passkey (SafeWebAuthnSharedSigner).
- * The WebAuthn challenge is the raw bytes of safeTxHash. Every field returns as base64url.
+ * Signs a prepared Safe transaction with a passkey of the account, one of `credentialIds` (askedFor); with none, any the
+ * browser has for this site. The WebAuthn challenge is the raw bytes of safeTxHash. Every field returns as base64url.
+ * When the prepare named who can approve, the answer names the credential that did (RC-02).
  */
-export async function signOwnerTx(tx: OwnerTxToSign, credentialId: string | undefined): Promise<OwnerSignature> {
+export async function signOwnerTx(tx: OwnerTxToSign, credentialIds: readonly string[]): Promise<OwnerSignature> {
   if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials) {
     throw new PasskeyError('This browser does not support passkeys. Open Mamoru in the browser that holds your owner passkey.')
   }
   const assertion = (await navigator.credentials.get({
     publicKey: {
       challenge: hexToBytes(tx.safeTxHash) as BufferSource,
-      allowCredentials: credentialId ? [{ type: 'public-key', id: base64urlDecode(credentialId) as BufferSource }] : [],
+      allowCredentials: credentialIds.map((id) => ({ type: 'public-key' as const, id: base64urlDecode(id) as BufferSource })),
       userVerification: 'required',
       rpId: location.hostname,
       timeout: 60_000,
@@ -77,6 +97,7 @@ export async function signOwnerTx(tx: OwnerTxToSign, credentialId: string | unde
   const r = assertion.response as AuthenticatorAssertionResponse
   return {
     prepareId: tx.prepareId,
+    ...(tx.credentialIds?.length ? { credentialId: assertion.id } : {}),
     authenticatorData: base64url(r.authenticatorData),
     clientDataJSON: base64url(r.clientDataJSON),
     signature: base64url(r.signature),

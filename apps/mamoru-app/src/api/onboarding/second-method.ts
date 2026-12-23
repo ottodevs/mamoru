@@ -7,7 +7,8 @@ import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import { apiError } from '../errors.ts'
 import { insertAccount, ownersOf, recordPasskeyFlags, type AccountRow } from '../accounts/store.ts'
-import { credentialOnRecovery } from '../recovery/binding.ts'
+import { credentialOnRecovery, credentialOnSecondPasskey } from '../recovery/binding.ts'
+import { secondPasskeyLive } from '../accounts/approver.ts'
 import { CHALLENGE_TTL_SECONDS, issueChallenge, openChallenge, spendChallenge } from '../auth/challenge.ts'
 import { checkPossession } from '../auth/registration.ts'
 import { decodeB64url } from '../auth/webauthn.ts'
@@ -221,6 +222,7 @@ secondMethod.post('/', async (c) => {
   }
   // otto/mamoru#497: named by a recovery since the sign-up started: one credential, one account.
   if (await credentialOnRecovery(db, row.passkey_credential_id)) return refused(c, 'credential id named by a recovery', 'This passkey cannot open an account. Create a new one and start again.')
+  if ((await secondPasskeyLive(db)) && (await credentialOnSecondPasskey(db, row.passkey_credential_id))) return refused(c, "credential id is an account's second passkey", 'This passkey cannot open an account. Create a new one and start again.')
   // otto/mamoru#495: the acceptance is written before the account, so no account exists without it. A failed write
   // refuses (nothing created, the owner tries again); a row left by an account insert that then loses is harmless.
   try {
