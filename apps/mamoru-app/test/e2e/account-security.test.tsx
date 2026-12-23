@@ -9,9 +9,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router'
 import type { ReactElement } from 'react'
 import { getAddress } from 'viem'
-import { ApiContext } from '../../src/web/api/client.ts'
+import { ApiContext, ApiRequestError } from '../../src/web/api/client.ts'
 import { queryKeys } from '../../src/web/api/queries.ts'
-import { SecurityNotice, SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
+import { saveBackupTick, SecurityNotice, SecurityPanelBody, securityCopy } from '../../src/web/components/account-security.tsx'
 import { TopNav } from '../../src/web/components/nav.tsx'
 import { SettingsCard } from '../../src/web/components/settings-menu.tsx'
 import { fixtureClient, fixtureConfig, fixtureSession } from '../../src/web/fixtures/client.ts'
@@ -374,7 +374,7 @@ describe('round 2: a new passkey stays on this device until the Worker records i
   const refuses = { backupOwnerChallenge: () => Promise.reject(new Error('refused')) } as never
   const records = { recordSecondPasskey: () => Promise.resolve({ ok: true as const, proxy: SAFE }) }
 
-  test('kept from creation, dropped only after the record succeeds', () =>
+  test('kept from its challenge, dropped only after the record succeeds', () =>
     browser(async (m) => {
       const { second } = await m.createSecondPasskey(issues, ACCOUNT, SAFE)
       const kept: Second = { credentialId: second.credentialId, x: second.x, y: second.y, proxy: second.owner.address }
@@ -390,12 +390,13 @@ describe('round 2: a new passkey stays on this device until the Worker records i
     browser(async (m) => {
       const a = (await m.createSecondPasskey(issues, ACCOUNT, SAFE)).second
       await expect(m.createSecondPasskey(refuses, ACCOUNT, SAFE)).rejects.toThrow('refused')
+      const first: Second = { credentialId: a.credentialId, x: a.x, y: a.y, proxy: a.owner.address }
+      // The refused one can never be added, so it is not kept.
+      expect(m.pendingPasskeys(ACCOUNT)).toEqual([first])
       const c = (await m.createSecondPasskey(issues, ACCOUNT, SAFE)).second
-      expect(m.pendingPasskeys(ACCOUNT)).toHaveLength(3)
+      expect(m.pendingPasskeys(ACCOUNT)).toHaveLength(2)
       await m.recordSecondPasskey(records, ACCOUNT, c)
-      const left = m.pendingPasskeys(ACCOUNT)
-      expect(left).toHaveLength(2)
-      expect(left).toContainEqual({ credentialId: a.credentialId, x: a.x, y: a.y, proxy: a.owner.address })
+      expect(m.pendingPasskeys(ACCOUNT)).toEqual([first])
       // Another account, and the same owner's account on another network, see none of them.
       for (const other of ['22222222-2222-4222-8222-222222222222', `${ACCOUNT}@143`]) expect(m.pendingPasskeys(other)).toEqual([])
     }))
@@ -413,10 +414,58 @@ describe('round 2: a new passkey stays on this device until the Worker records i
       expect(m.pendingPasskeys(ACCOUNT)).toEqual([])
     }))
 
-  test('#592: the panel offers to finish the one that is on the Safe, whichever was created last', async () => {
-    // The panel reads its code in an effect, which a static render never runs: the choice is pinned at its source.
+  test('#592: the panel offers the one on the Safe and pins the passkey it opened on', async () => {
+    // Both happen after the first paint, which a static render never reaches: the wiring is pinned at its source.
     const src = await Bun.file(new URL('../../src/web/components/account-security.tsx', import.meta.url)).text()
     expect(src).toContain('mod?.pendingPasskeys(accountKey).find((p) => sec.unusableOwners.includes(p.proxy.toLowerCase()))')
-    expect(src).toContain('api.setPasskeyBackup(accountKey, done, session?.passkeyRef)')
+    expect(src).toContain('shownPasskey.current ??= session?.passkeyRef')
+    expect(src).toContain('saveBackupTick(api, accountKey, done, shownPasskey.current,')
+  })
+})
+
+describe('#592: the backup tick is about the passkey the panel showed', () => {
+  /** The Worker's rule, with the account's passkey as it is now. */
+  const worker = (now: { ref: string }) => {
+    const ticked: string[] = []
+    return {
+      ticked,
+      setPasskeyBackup: (_k: string, done: boolean, passkey: string | undefined) => {
+        if (done && passkey !== now.ref) return Promise.reject(new ApiRequestError(409, { error: 'x', code: 'PASSKEY_CHANGED' }))
+        if (done) ticked.push(now.ref)
+        return Promise.resolve({ done })
+      },
+    }
+  }
+  test('a recovery in another tab, with the session already read again here: refused and said; only the next tick is about the new one', async () => {
+    const now = { ref: 'a' }
+    const api = worker(now)
+    const refresh = () => Promise.resolve(now.ref)
+    now.ref = 'b'
+    const first = await saveBackupTick(api, FIXTURE_ACCOUNT_KEY, true, 'a', refresh)
+    expect(first).toEqual({ shown: 'b', error: securityCopy.backupPasskeyChanged })
+    expect(api.ticked).toEqual([])
+    expect(await saveBackupTick(api, FIXTURE_ACCOUNT_KEY, true, first.shown, refresh)).toEqual({ shown: 'b', error: null })
+    expect(api.ticked).toEqual(['b'])
+  })
+  test('the same passkey: saved, and the session read again; a session that cannot be read keeps the name it had', async () => {
+    let read = 0
+    const api = worker({ ref: 'a' })
+    expect(await saveBackupTick(api, FIXTURE_ACCOUNT_KEY, true, 'a', () => Promise.resolve(String(++read)))).toEqual({ shown: 'a', error: null })
+    expect(read).toBe(1)
+    expect(await saveBackupTick(worker({ ref: 'b' }), FIXTURE_ACCOUNT_KEY, true, 'a', () => Promise.resolve(undefined))).toEqual({ shown: 'a', error: securityCopy.backupPasskeyChanged })
+  })
+  test('any other failure is not a passkey change', async () => {
+    const down = { setPasskeyBackup: () => Promise.reject(new Error('down')) }
+    expect(await saveBackupTick(down, FIXTURE_ACCOUNT_KEY, true, 'a', () => Promise.resolve('b'))).toEqual({ shown: 'a', error: securityCopy.backupFailed })
+  })
+  test('no tick before the session names the passkey', () => {
+    const panel = (session: SessionView) => {
+      const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+      qc.setQueryData(queryKeys.session, session)
+      return providers(<SecurityPanelBody sec={known(accountSecurity(status(0), false))} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={true} wallets={[]} onChanged={() => {}} />, qc).html
+    }
+    const off = /<input[^>]*disabled=""[^>]*data-testid="security-backup-tick"/
+    expect(panel({ ...fixtureSession })).toMatch(off)
+    expect(panel({ ...fixtureSession, passkeyRef: 'a' })).not.toMatch(off)
   })
 })

@@ -200,10 +200,11 @@ export type CreatedPasskey = { second: SecondPasskey; issued: BackupChallenge }
 export async function createSecondPasskey(api: Pick<ApiClient, 'backupOwnerChallenge'>, accountKey: string, safe: Address, beta = false): Promise<CreatedPasskey> {
   const c = await createOwnerPasskey({ challenge: base64url(crypto.getRandomValues(new Uint8Array(32))), token: 'second-passkey', rpId: location.hostname, expiresAt: new Date(Date.now() + 300_000).toISOString() })
   const second = secondPasskey(c.passkey.credentialId, c.passkey.x, c.passkey.y)
-  keepPending(accountKey, { credentialId: second.credentialId, x: second.x, y: second.y, proxy: second.owner.address })
   labelPasskey(c.userId, safe, beta)
   if (isAddressEqual(second.owner.address, safe)) throw new Error(NOT_CONFIRMED)
   const issued = checkChallenge(await api.backupOwnerChallenge(accountKey, { address: second.owner.address, kind: 'passkey' }), second.owner.address)
+  // Kept once it has its challenge: without one it can never be added, so there would be nothing to finish.
+  keepPending(accountKey, { credentialId: second.credentialId, x: second.x, y: second.y, proxy: second.owner.address })
   return { second, issued }
 }
 
@@ -215,7 +216,7 @@ export async function prepareSecondPasskeyAdd(api: Pick<ApiClient, 'backupOwnerP
 }
 
 /**
- * Security panel round 2 (review): the new passkey's public data stays on this device from its creation until the Worker
+ * Security panel round 2 (review): the new passkey's public data stays on this device from its challenge until the Worker
  * has recorded it, so a reload or a failed write never strands it: the panel offers to finish while the Safe holds it.
  * Public data only (credential id, key, proxy address); no secret.
  */

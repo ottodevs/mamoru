@@ -8,7 +8,7 @@ import type { Address } from '@mamoru/domain'
 import { accountSecurity, securityNotice, type AccountSecurity, type SecurityReason } from '@mamoru/account/security'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { ApiRequestError, useApi } from '../api/client.ts'
+import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import type { CreatedPasskey, ReadyAdd, ReadyFollow } from '../lib/account-security.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
@@ -276,6 +276,21 @@ function FlowLine({ flow }: { flow: Flow }) {
 
 const onBeta = () => typeof location !== 'undefined' && location.hostname === 'beta.mamoru.lol'
 
+/**
+ * otto/mamoru#592: saves the backup tick for the passkey the panel showed. When the account has another one by now the Worker
+ * refuses it: the session is read again (`refresh` answers its passkey), the owner is told, and only a new tick is about that one.
+ */
+export async function saveBackupTick(api: Pick<ApiClient, 'setPasskeyBackup'>, accountKey: string, done: boolean, shown: string | undefined, refresh: () => Promise<string | undefined>): Promise<{ shown: string | undefined; error: string | null }> {
+  try {
+    await api.setPasskeyBackup(accountKey, done, shown)
+  } catch (e) {
+    if (!(e instanceof ApiRequestError && e.code === 'PASSKEY_CHANGED')) return { shown, error: securityCopy.backupFailed }
+    return { shown: (await refresh()) ?? shown, error: securityCopy.backupPasskeyChanged }
+  }
+  await refresh()
+  return { shown, error: null }
+}
+
 /** The panel's body for a known account. `act` false (an /ops view, no Safe address): every action is off. */
 /**
  * `walletConnect`: the WalletConnect project id (otto/mamoru#593). With no injected wallet, "Add a wallet" opens the WalletConnect
@@ -297,6 +312,10 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
   const [backupError, setBackupError] = useState<string | null>(null)
   // Offered only where Mamoru runs the recovery and warns of one in the app (the Worker refuses otherwise too).
   const session = qc.getQueryData<SessionView>(queryKeys.session)
+  // otto/mamoru#592: the passkey this panel opened on. The session is read again when the tab gets the focus, and a recovery
+  // in another tab changes it there with nothing to see here: a tick stays about this one until the owner was told.
+  const shownPasskey = useRef<string | undefined>(undefined)
+  shownPasskey.current ??= session?.passkeyRef
   // The operator installs a recovery file (or a Safe as guardian) only on an account whose one Safe is on Base: another
   // Safe of the account would be left without it (guardianGate, fail closed). Not offered there, so no file is made and
   // saved that cannot be installed (otto/mamoru#512: on beta the setup failed at its check, 10 Dec).
@@ -447,13 +466,12 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
     setBackupBusy(true)
     setBackupError(null)
     try {
-      // The passkey this panel showed (otto/mamoru#592): after a recovery in another tab the Worker refuses it.
-      await api.setPasskeyBackup(accountKey, done, session?.passkeyRef)
-      await qc.invalidateQueries({ queryKey: queryKeys.session })
-    } catch (e) {
-      const changed = e instanceof ApiRequestError && e.code === 'PASSKEY_CHANGED'
-      setBackupError(changed ? securityCopy.backupPasskeyChanged : securityCopy.backupFailed)
-      if (changed) void qc.invalidateQueries({ queryKey: queryKeys.session })
+      const r = await saveBackupTick(api, accountKey, done, shownPasskey.current, async () => {
+        await qc.invalidateQueries({ queryKey: queryKeys.session })
+        return qc.getQueryData<SessionView>(queryKeys.session)?.passkeyRef
+      })
+      shownPasskey.current = r.shown
+      setBackupError(r.error)
     } finally {
       setBackupBusy(false)
     }
@@ -744,7 +762,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
           <div className="sec-flow">
             <div className="sec-backup">
               <label className="sec-tick">
-                <input type="checkbox" checked={sec.passkeyBackup} disabled={!act || backupBusy} onChange={(e) => void setBackup(e.target.checked)} data-testid="security-backup-tick" />
+                <input type="checkbox" checked={sec.passkeyBackup} disabled={!act || backupBusy || (!sec.passkeyBackup && !session?.passkeyRef)} onChange={(e) => void setBackup(e.target.checked)} data-testid="security-backup-tick" />
                 <span>{securityCopy.backupTick}</span>
               </label>
               <PasskeyBackupHelp label={securityCopy.help} />
