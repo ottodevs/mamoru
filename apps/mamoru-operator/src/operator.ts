@@ -618,8 +618,14 @@ export function rerangeHistoryOf(ops: readonly StoredOp[], nowSeconds: number): 
 }
 
 const ENGINE_UNSETTLED = new Set<OpRecord['state']>(['signed', 'submitted', 'included', 'pending_reconciliation'])
-/** What a retried activation meets when the Safe nonce it was signed for is already spent. */
-const SPENT_NONCE_CODES = new Set(['SAFE_NONCE_MOVED', 'OWNER_TX_REVERTS', 'OWNER_TX_FAILED', 'BAD_SIGNATURE'])
+/**
+ * What a retried activation meets when the Safe nonce it was signed for is already spent. otto/mamoru#613: or once its
+ * passkey no longer approves (a recovery, a removal), which says nothing about the copy sent before that.
+ */
+const SPENT_NONCE_CODES = new Set(['SAFE_NONCE_MOVED', 'OWNER_TX_REVERTS', 'OWNER_TX_FAILED', 'BAD_SIGNATURE', 'SIGNER_NOT_OWNER', 'SIGNER_FACTORY_MISSING'])
+/** Spec 018 RC-03: how often, and how far apart, the owners are read for an approval that is spent by not being sent. */
+const APPROVER_TRIES = 3
+const APPROVER_RETRY_MS = 1_000
 /** How often an unavailable simulation or eth_call is tried again before the fallback. */
 const SIM_TRIES = 3
 /** otto/mamoru#140 (part2 #4): positions one Stop closes; the rest stay in the Safe and the next Stop closes them. */
@@ -2595,7 +2601,7 @@ export class Operator {
 
   /** The account has, or is on its way to, a Safe on another network (design C, V4 remote or buckets, Ethereum sibling). */
   private otherChainSafe(acc: AccountState): boolean {
-    return this.remoteSafe(acc) || !!this.siblingStarted?.(acc.accountKey)
+    return !!(acc.remote || acc.oneAuth?.remote || this.siblingStarted?.(acc.accountKey)) || this.remoteSafe(acc)
   }
 
   /** The same without the Ethereum sibling: the Safe on Monad the engine invests through (design C, or V4's remote), or its buckets. */
@@ -7742,8 +7748,14 @@ export class Operator {
     // otto/mamoru#613: who signed it still approves, before anything is reserved. The proxy of the approving passkey is
     // created by the relayer too when it has no code: reserved with the rest.
     const approver = await this.approverForSend(live, p)
-    if (approver.refusal) return this.failOwner(acc, op, approver.refusal.code)
+    if (approver.refusal) return this.settleRetried(acc, op, approver.refusal.code) ? undefined : this.failOwner(acc, op, approver.refusal.code)
     const signerGas = approver.create ? SIGNER_CREATE_GAS : 0n
+    // A transaction its Safe pays gives the proxy's gas back only when it was in the fee the owner signed: one prepared for
+    // another passkey does not have it, and past the sponsorship limits the relayer pays for nothing. Prepared again, it has.
+    if (approver.create && p.tx.refund) {
+      const { deployed } = await readSafeNonce(this.client, live.safe)
+      if (p.tx.refund.baseGas < SAFE_PAID_BASE_GAS + (deployed ? 0n : DEPLOY_GAS) + SIGNER_CREATE_GAS) return this.failOwner(acc, op, 'SIGNER_NOT_IN_FEE')
+    }
     // Under the account lock, right before anything is sent: what was true at submit may not be any more.
     if (p.kind === 'renew') {
       await this.settleRenewals(acc)
@@ -7813,12 +7825,16 @@ export class Operator {
 
   /**
    * Spec 018 RC-03: approverCheck of an approval about to be sent, as what it was signed. Owners or code that could not be
-   * read are no answer: thrown as the retryable 503, so an approval that waits armed is kept, never failed for it.
+   * read are no answer: asked again, briefly, since one failed read is not worth an approval the owner has to give again;
+   * then thrown as the retryable 503, so an approval that waits armed is kept, never failed for it.
    */
   private async approverForSend(live: LiveAccount, p: Pick<Prepared, 'signer'>): Promise<ApproverCheck> {
-    const c = await this.approverCheck(live, p.signer?.kind ?? 'shared')
-    if (c.refusal?.code === 'OWNER_CHECK_UNAVAILABLE') throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
-    return c
+    for (let i = 1; ; i++) {
+      const c = await this.approverCheck(live, p.signer?.kind ?? 'shared')
+      if (c.refusal?.code !== 'OWNER_CHECK_UNAVAILABLE') return c
+      if (i === APPROVER_TRIES) throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
+      await this.pause(APPROVER_RETRY_MS)
+    }
   }
 
   /** Creates a passkey's proxy (createSigner). What it costs is counted like the Safe's deploy, a lost receipt at its most. */
@@ -7877,7 +7893,7 @@ export class Operator {
     // Spec 018 RC-05: the Safe asks the passkey's proxy whether it signed, so the proxy exists before the owner's transaction.
     // The factory's code is read here too: createSigner sent to an address with no code would succeed and create nothing.
     const approver = await this.approverForSend(live, p)
-    if (approver.refusal) return this.failOwner(acc, op, approver.refusal.code)
+    if (approver.refusal) return this.settleRetried(acc, op, approver.refusal.code) ? undefined : this.failOwner(acc, op, approver.refusal.code)
     if (approver.create) {
       // Never paid unreserved: its proxy had code when the gas was reserved, so this answer is from a node behind.
       if (!signerGas) throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')

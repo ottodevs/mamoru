@@ -327,7 +327,8 @@ export class BackupOwnerRelay {
     if (account.beforeSend) await account.beforeSend(held.expectedOwners)
     if (create) {
       await this.createSigner(create)
-      // Time went by: asked again, so nothing but the send itself comes after it.
+      // Time went by: the Safe as it is now, then the gate again, so nothing but the send itself comes after it.
+      await this.simulate(account.safe, exec)
       if (account.beforeSend) await account.beforeSend(held.expectedOwners)
     }
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
@@ -496,6 +497,8 @@ export class BackupOwnerRelay {
   /** otto/mamoru#613: the approving passkey's proxy, before the change it signs. It changes nothing on the Safe. */
   private async createSigner(signer: ApprovingSigner): Promise<void> {
     const sent = await this.deps.send(createSignerTx(signer, this.deps.registry), () => {}).catch((e) => {
+      // BridgeOut's refusals before the send (gas price, budget, the relayer's balance: an HttpError) say why by themselves.
+      if (typeof e?.status === 'number' && typeof e?.code === 'string') throw e
       console.error('[backup-owner] createSigner:', e instanceof Error ? e.message.split('\n')[0] : String(e))
       return null
     })

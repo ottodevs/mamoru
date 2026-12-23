@@ -5,13 +5,16 @@ import { decodeFunctionData, keccak256, numberToHex, toHex, type Hex } from 'vie
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { browserOwnerSignature } from '@mamoru/account/live'
-import { decodeContractSignature, passkeyOwner, SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH, SIGNER_PROXY_CREATION_CODE, SIGNER_SINGLETON } from '@mamoru/account/passkey-owner'
+import { approvingSigner, decodeContractSignature, passkeyOwner, SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH, SIGNER_PROXY_CREATION_CODE, SIGNER_SINGLETON } from '@mamoru/account/passkey-owner'
 import { allFlagsOff } from '@mamoru/policy'
 import { factorySpec } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
+import type { ApproverCheck } from '../src/approver.ts'
+import { EXECUTION_SUCCESS_TOPIC } from '../src/backup-owner.ts'
 import type { Operator, OperatorConfig } from '../src/operator.ts'
 import { operatorSignature, startServer } from '../src/server.ts'
-import type { AccountState } from '../src/state.ts'
+import { DEFAULT_SPONSOR } from '../src/sponsorship.ts'
+import type { AccountState, StoredOp } from '../src/state.ts'
 import { ctx, odd as K2, passkey as K1, quiet, SAFE, sign, TO, world } from './owner-world.ts'
 
 const SHARED = address('SafeWebAuthnSharedSigner', baseRegistry) as Address
@@ -111,6 +114,43 @@ describe('a passkey the Safe has as an owner approves', () => {
     const t = await transfer(w.op, byK2)
     expect((await quiet(() => w.op.submit(byK2, 'transfer', sign(t, K2)))).out).toMatchObject({ state: 'failed', code: 'SIGNER_CREATE_FAILED' })
     expect(w.sent.map((x) => x.to)).toEqual([SIGNER_FACTORY])
+  })
+
+  test('RC-05: a transaction its Safe pays gives the proxy\'s gas back too, or is not sent: prepared for another passkey, it never had it in its fee', async () => {
+    const cfg = { ...ON, sponsor: { ...DEFAULT_SPONSOR, perAccount: 0 } }
+    const make = async (c: AccountContext) => {
+      const w = safeOf([P2, SHARED], cfg)
+      w.chain.safeEth = 10n ** 16n
+      w.knobs.code.set(P2.toLowerCase(), '0x')
+      w.knobs.code.set(SIGNER_FACTORY.toLowerCase(), factoryCode())
+      const t = await transfer(w.op, c)
+      expect(t.summary.at(-1)).toContain("Your Safe pays this transaction's network fee")
+      return { w, t }
+    }
+    const baseGas = (data: Hex) => decodeFunctionData({ abi: safeAbi, data }).args![5]
+    const own = await make(byK2)
+    expect((await quiet(() => own.w.op.submit(byK2, 'transfer', sign(own.t, K2)))).out).toMatchObject({ state: 'confirmed' })
+    expect(own.w.sent.map((x) => x.to)).toEqual([SIGNER_FACTORY, SAFE])
+    expect(baseGas(own.w.sent[1]!.data!)).toBe(120_000n + 250_000n)
+    const other = await make(ctx)
+    expect((await quiet(() => other.w.op.submit(byK2, 'transfer', sign(other.t, K2)))).out).toMatchObject({ state: 'failed', code: 'SIGNER_NOT_IN_FEE' })
+    expect(other.w.sent).toHaveLength(0)
+    // A Safe not deployed yet, one of its first owners this passkey's proxy: the deploy in that fee does not stand for the proxy.
+    const w = world(5_000_000n, cfg)
+    w.chain.safeEth = 10n ** 16n
+    const t = await transfer(w.op, ctx)
+    const signer = approvingSigner(K1, K2, [P2], baseRegistry)
+    ;(w.op as unknown as { approverCheck(): Promise<ApproverCheck> }).approverCheck = async () => ({ refusal: null, signer, create: signer })
+    expect((await quiet(() => w.op.submit(byK2, 'transfer', sign(t, K2)))).out).toMatchObject({ state: 'failed', code: 'SIGNER_NOT_IN_FEE' })
+    expect(w.sent).toHaveLength(0)
+    // Its proxy there already, nothing is missing from that fee; nor for the passkey it was prepared for.
+    for (const [c, k] of [[byK2, K2], [ctx, K1]] as const) {
+      const w = (await make(ctx)).w
+      if (c === byK2) w.knobs.code.delete(P2.toLowerCase())
+      const t = await transfer(w.op, ctx)
+      expect((await quiet(() => w.op.submit(c, 'transfer', sign(t, k)))).out).toMatchObject({ state: 'confirmed' })
+      expect(baseGas(w.sent.at(-1)!.data!)).toBe(120_000n)
+    }
   })
 
   test('RC-04: a simulation that reverts with the proxy still to be created sends nothing at all', async () => {
@@ -245,6 +285,22 @@ describe('anything else is refused and the relayer spends nothing', () => {
     expect((await quiet(() => w.op.submit(ctx, 'transfer', sign(own, K1)))).out).toMatchObject({ state: 'confirmed' })
   })
 
+  test('RC-03: a read of the owners that fails once or twice, once the approval is on its way, does not spend it', async () => {
+    for (const [fails, sent] of [[1, 1], [2, 1], [3, 0]] as const) {
+      const w = safeOf([P2, SHARED])
+      const t = await transfer(w.op, byK2)
+      let left = 0
+      // Read by the submit; every read after its answer is the one of an approval about to be sent.
+      const real = w.op as unknown as { approverForSend(...a: unknown[]): Promise<unknown> }
+      const forSend = real.approverForSend.bind(w.op)
+      real.approverForSend = (...a) => ((left = fails), forSend(...a))
+      Object.defineProperty(w.knobs, 'owners', { get: () => (left > 0 ? (left--, 'down') : [P2, SHARED]) })
+      const { out } = await quiet(() => w.op.submit(byK2, 'transfer', sign(t, K2)))
+      expect(out).toMatchObject(sent ? { state: 'confirmed' } : { state: 'failed', code: 'OWNER_CHECK_UNAVAILABLE' })
+      expect(w.sent).toHaveLength(sent)
+    }
+  })
+
   test('the flag off: nobody asks for the owners, so not reading them stops nothing', async () => {
     const w = safeOf([P2, SHARED], flag([]))
     w.knobs.owners = 'down'
@@ -276,7 +332,7 @@ describe('anything else is refused and the relayer spends nothing', () => {
     const k2 = byK2.approver!
     try {
       const out = await quiet(async () => {
-        for (const approver of [null, '', 'x', 0, false, [], {}, { x: k2.x }, { x: '0x', y: k2.y }, { x: k2.x, y: 'zz' }, { x: k2.x, y: `${k2.y}00` }]) {
+        for (const approver of [null, '', 'x', 0, false, [], {}, { x: k2.x }, { x: '0x', y: k2.y }, { x: k2.x, y: 'zz' }, { x: k2.x, y: `${k2.y}00` }, { x: '0x0', y: k2.y }, { x: toHex(0n, { size: 32 }), y: k2.y }, { x: k2.x, y: toHex(0n, { size: 32 }) }]) {
           for (const [route, body] of [['transfer/prepare', { to: TO, amountUsdc: '1000000' }], ['guardian/cancel/prepare', {}]] as const) expect([approver, route, await post({ ...ctx, approver }, route, body)]).toEqual([approver, route, { status: 400, code: 'BAD_REQUEST' }])
         }
         expect(await post(byK2, 'transfer/prepare', { to: TO, amountUsdc: '1000000' })).toMatchObject({ status: 200 })
@@ -285,8 +341,10 @@ describe('anything else is refused and the relayer spends nothing', () => {
     } finally {
       server.stop(true)
     }
-    for (const approver of [null, k2]) {
-      const f = safeOf([P2, SHARED], flag([]))
+    // An account this operator sees for the first time, whatever its first request names, the flag on or off.
+    for (const [approver, cfg] of [[null, flag([])], [k2, flag([])], [k2, ON]] as const) {
+      const f = world(0n, cfg)
+      expect(f.state.accounts.k).toBeUndefined()
       f.op.account({ ...ctx, approver } as AccountContext)
       expect(f.state.accounts.k!.ctx).toEqual(ctx)
       expect('approver' in f.state.accounts.k!.ctx).toBe(false)
@@ -322,6 +380,51 @@ describe('RCS-09: an activation that waits armed is checked against the passkey 
     expect(a.acc.armed).toBeUndefined()
     expect(a.acc.ops.at(-1)).toMatchObject({ state: 'failed', code: 'SIGNER_NOT_OWNER' })
     expect(a.w.sent).toHaveLength(0)
+  })
+
+  test('sent once already, and its passkey cannot approve any more: left to the chain, never failed as not sent; the copy that landed starts the account', async () => {
+    const removed = (w: ReturnType<typeof safeOf>) => void (w.knobs.owners = [SHARED])
+    const unseen = (w: ReturnType<typeof safeOf>) => void w.knobs.code.set(P2.toLowerCase(), '0x').set(SIGNER_FACTORY.toLowerCase(), '0x')
+    for (const [when, change] of [['first check', removed], ['first check', unseen], ['preflight', removed], ['after the simulation', removed]] as const) {
+      const a = await armed()
+      // Handed to a provider that answers with an error: it may have gone out.
+      const relayer = a.w.relayer as unknown as { send: (tx: { to: string; data?: Hex }, onSent?: unknown, onSending?: (wei: bigint, signed: { hash: Hex; nonce: number }) => void, ...x: unknown[]) => Promise<unknown> }
+      const send = relayer.send
+      relayer.send = async (tx, onSent, onSending, ...x) => {
+        if (!tx.data) return send(tx, onSent, onSending, ...x)
+        a.w.sent.push(tx as never)
+        onSending?.(0n, { hash: toHex(7n, { size: 32 }), nonce: 4 })
+        throw Object.assign(new Error('Missing or invalid parameters.'), { code: -32000 })
+      }
+      await fire(a.op, a.acc, 5_000_000n)
+      expect(a.acc.armed!.execSent).toBe(true)
+      expect(a.w.sent.at(-1)!.to).toBe(SAFE)
+      relayer.send = send
+      a.w.sent.length = 0
+      delete a.acc.armed!.retryAt
+      if (when === 'first check') change(a.w)
+      else if (when === 'after the simulation') a.w.knobs.afterSim = () => change(a.w)
+      else {
+        const real = a.op as unknown as { approverForSend(...x: unknown[]): Promise<unknown> }
+        const forSend = real.approverForSend.bind(a.op)
+        let n = 0
+        real.approverForSend = (...x) => (n++ === 1 && change(a.w), forSend(...x))
+      }
+      await fire(a.op, a.acc, 5_000_000n)
+      expect(a.w.sent).toHaveLength(0)
+      expect(a.acc.ops.at(-1)).toMatchObject({ state: 'failed', code: 'OWNER_TX_ERROR' })
+      expect(a.acc.armed).toBeUndefined()
+      // The copy sent before the passkey was removed is on the chain, and its permissions are enabled.
+      const { opId, safeTxHash, ownerGrants } = a.acc.ops.at(-1) as StoredOp
+      for (const g of ownerGrants!) a.w.knobs.reenabled.add(g.permissionId.toLowerCase())
+      ;(a.op as unknown as { startLoop(x: AccountState): void }).startLoop = () => {}
+      a.w.chain.nonce = 1n
+      a.w.knobs.blockHead = 200n
+      a.w.knobs.safeLogs = [{ topics: [EXECUTION_SUCCESS_TOPIC, safeTxHash!], data: `0x${'0'.repeat(64)}`, transactionHash: toHex(7n, { size: 32 }), blockNumber: 150n }]
+      await quiet(() => a.op.reconcileOwner(a.acc))
+      expect(a.acc.ops.find((o) => o.opId === opId)).toMatchObject({ state: 'confirmed' })
+      expect(a.acc.active).toBe(true)
+    }
   })
 
   test('the flag turned off meanwhile: kept, not sent', async () => {

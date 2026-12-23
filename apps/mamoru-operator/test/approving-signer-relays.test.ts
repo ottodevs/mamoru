@@ -2,7 +2,7 @@
 // GuardianRelay, BackupOwnerRelay and BridgeOut, over fake chains (owner-world.ts for Base, `ethereum` below). The chains
 // accept any owner transaction they are asked about, so what refuses here is the check under test and nothing else.
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { decodeFunctionData, keccak256, slice, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
@@ -19,7 +19,8 @@ import { allFlagsOff, liveWmonUsdcMonadV6, ONE_AUTH_V4_REMOTE, oneAuthV4Deployme
 import { pinTestA1 } from '../../../packages/account/one-auth/pin-fixture.ts'
 import { factorySpec } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
-import { ACROSS_SPOKE_POOL, BridgeOut, L1_USDC, type AccountAbstraction } from '../src/bridge-out.ts'
+import { BACKUP_CONFIRM_POLL_MS } from '../src/backup-owner.ts'
+import { ACROSS_SPOKE_POOL, BridgeOut, L1_USDC, MAX_GAS_PRICE_WEI, USEROP_VERIFY_GAS, type AccountAbstraction } from '../src/bridge-out.ts'
 import type { Operator, OperatorConfig } from '../src/operator.ts'
 import { answerAggregate3 } from './fake-multicall.ts'
 import { ctx, odd as K2, passkey as K1, quiet, RELAYER, SAFE, sign, TO, world } from './owner-world.ts'
@@ -29,6 +30,8 @@ const P2 = passkeyOwner(K2.x, K2.y).address
 const K4 = new SoftwarePasskey(toHex(0x5a7e0004n, { size: 32 }))
 const FILE = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
 const WALLET = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d')
+/** Another way to sign, so what takes one away still leaves two. */
+const SPARE = `0x${'5a'.repeat(20)}` as Address
 const TRUE = `0x${'1'.padStart(64, '0')}` as Hex
 const EXECUTION_SUCCESS = '0x442e715f626346e8c54381002da614f62bee8d27386535b2521ec8540898556e'
 const key = (k: { x: bigint; y: bigint }) => ({ x: toHex(k.x, { size: 32 }), y: toHex(k.y, { size: 32 }) })
@@ -62,8 +65,13 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
     lag: new Map<string, number>(),
     createOk: true,
     createThrows: false,
-    /** The simulation of a handleOps reverts. */
-    opReverts: false,
+    /** The simulation of a handleOps: it reverts, or Multicall3 answers that it failed inside. */
+    opReverts: false as boolean | 'inside',
+    /** The Safe refuses its execTransaction. */
+    refuses: false,
+    gasPrice: 1_000_000n,
+    /** What the bundler answers an estimate (null: it gives none, like the operator's own); it refuses by throwing. */
+    measure: null as ((signature: Hex) => Record<string, bigint>) | null,
     /** Runs once, as BridgeOut reads the head under its lock: a change behind the check of the submit. */
     behind: null as (() => void) | null,
     asked: [] as string[],
@@ -77,7 +85,7 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
   }
   const l1 = {
     getBalance: async () => 10n ** 18n,
-    getGasPrice: async () => 1_000_000n,
+    getGasPrice: async () => s.gasPrice,
     estimateFeesPerGas: async () => ({ maxFeePerGas: 1_000_000n, maxPriorityFeePerGas: 1_000_000n }),
     getBlockNumber: async () => {
       s.behind?.()
@@ -120,17 +128,19 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
     call: async ({ to, data }: { to: string; data: Hex }) => {
       if (to.toLowerCase() !== address('Multicall3', ethereumRegistry).toLowerCase()) {
         s.order.push('simulate')
+        if (s.refuses) throw new Error('execution reverted: GS026')
         simulated()
         return { data: TRUE }
       }
       const targets: string[] = []
       const answer = answerAggregate3(data, (target) => {
         targets.push(target)
+        if (s.opReverts === 'inside' && target.toLowerCase() === address('EntryPointV07', ethereumRegistry).toLowerCase()) throw new Error('execution reverted')
         return target.toLowerCase() === SAFE.toLowerCase() ? TRUE : '0x'
       })
       s.sims.push(targets.join('+'))
       s.order.push('simulate with the proxy')
-      if (s.opReverts && targets.at(-1)!.toLowerCase() === address('EntryPointV07', ethereumRegistry).toLowerCase()) throw new Error('execution reverted: FailedOp(0, "AA24 signature error")')
+      if (s.opReverts === true && targets.at(-1)!.toLowerCase() === address('EntryPointV07', ethereumRegistry).toLowerCase()) throw new Error('execution reverted: FailedOp(0, "AA24 signature error")')
       simulated()
       return { data: answer }
     },
@@ -167,7 +177,7 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
   const aa = {
     bundler: {
       gasPrice: async () => null,
-      estimate: async (op: { signature: Hex }) => (s.estimated.push(op), null),
+      estimate: async (op: { signature: Hex }) => (s.estimated.push(op), s.measure?.(slice(op.signature, 12)) ?? null),
       send: async (op: { signature: Hex }) => {
         s.ops.push(op)
         s.order.push('userOp')
@@ -196,7 +206,8 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
 
 type W = ReturnType<typeof world>
 type E = ReturnType<typeof ethereum>
-type Both = { w: W; e: E }
+/** Both chains, and the owners the Safe has on them before the row does anything. */
+type Both = { w: W; e: E; owners: Address[] }
 type ToSign = { prepareId: string; safeTxHash: Hex }
 type Row = {
   name: string
@@ -211,6 +222,8 @@ type Row = {
   plansOwners?: true
   userOps?: true
   second?: true
+  /** The same approval can be sent again after a 503 of unread owners: the operator keeps its prepare, the others drop theirs. */
+  resubmits?: true
 }
 
 const onBase = (b: Both) => signatureOf(b.w.sent.at(-1)!.data!)
@@ -222,13 +235,17 @@ async function proof(k: typeof FILE, kind: 'recovery-file' | 'wallet') {
   return { nonce, issuedAt, proof: { kind, address: k.address, message, signature: await k.signMessage({ message }) } }
 }
 const deep = (b: Both) => void (b.w.knobs.blockHead = 100_000n)
-const started = async (b: Both) => b.w.op.submit(ctx, 'activate', sign((await b.w.op.prepareActivate(ctx)) as ToSign & never, K1))
+/** By a passkey the Safe has: the first one while it is there. */
+const started = async (b: Both) => {
+  const [c, k] = b.owners.includes(SHARED) ? [ctx, K1] : [named(K2), K2]
+  return b.w.op.submit(c, 'activate', sign((await b.w.op.prepareActivate(c)) as ToSign & never, k))
+}
 
 const ROWS: Row[] = [
-  { name: 'start', on: 'base', prepare: ({ w }, c) => w.op.prepareActivate(c), submit: ({ w }, c, g) => w.op.submit(c, 'activate', g), signature: onBase },
-  { name: 'stop', on: 'base', before: started, prepare: ({ w }, c) => w.op.prepareStop(c), submit: ({ w }, c, g) => w.op.submit(c, 'stop', g), signature: onBase },
-  { name: 'renew', on: 'base', before: started, prepare: ({ w }, c) => w.op.prepareRenew(c), submit: ({ w }, c, g) => w.op.submit(c, 'renew', g), signature: onBase },
-  { name: 'withdraw', on: 'base', prepare: async ({ w }, c) => (await w.op.prepareTransfer(c, { to: TO, amountUsdc: '1000000' })).ownerTx, submit: ({ w }, c, g) => w.op.submit(c, 'transfer', g), signature: onBase },
+  { name: 'start', on: 'base', resubmits: true, prepare: ({ w }, c) => w.op.prepareActivate(c), submit: ({ w }, c, g) => w.op.submit(c, 'activate', g), signature: onBase },
+  { name: 'stop', on: 'base', resubmits: true, before: started, prepare: ({ w }, c) => w.op.prepareStop(c), submit: ({ w }, c, g) => w.op.submit(c, 'stop', g), signature: onBase },
+  { name: 'renew', on: 'base', resubmits: true, before: started, prepare: ({ w }, c) => w.op.prepareRenew(c), submit: ({ w }, c, g) => w.op.submit(c, 'renew', g), signature: onBase },
+  { name: 'withdraw', on: 'base', resubmits: true, prepare: async ({ w }, c) => (await w.op.prepareTransfer(c, { to: TO, amountUsdc: '1000000' })).ownerTx, submit: ({ w }, c, g) => w.op.submit(c, 'transfer', g), signature: onBase },
   {
     name: 'set up the recovery file',
     on: 'base',
@@ -268,7 +285,7 @@ const ROWS: Row[] = [
     name: 'add a signer',
     on: 'base',
     plansOwners: true,
-    before: (b) => (deep(b), void (b.w.knobs.onExec = () => (b.w.knobs.owners = [WALLET.address, P2, SHARED]))),
+    before: (b) => (deep(b), void (b.w.knobs.onExec = () => (b.w.knobs.owners = [WALLET.address, ...b.owners]))),
     prepare: async ({ w }, c) => w.op.prepareBackupOwner(c, { backup: WALLET.address, ...(await proof(WALLET, 'wallet')) } as never),
     submit: ({ w }, c, g) => w.op.submitBackupOwner(c, { ...g, namedBackup: WALLET.address } as never),
     signature: onBase,
@@ -279,8 +296,8 @@ const ROWS: Row[] = [
     plansOwners: true,
     before: (b) => {
       deep(b)
-      b.w.knobs.owners = [WALLET.address, P2, SHARED]
-      b.w.knobs.onExec = () => (b.w.knobs.owners = [P2, SHARED])
+      b.w.knobs.owners = [WALLET.address, ...b.owners]
+      b.w.knobs.onExec = () => (b.w.knobs.owners = [...b.owners])
     },
     prepare: ({ w }, c) => w.op.prepareBackupOwner(c, { remove: WALLET.address } as never),
     submit: ({ w }, c, g) => w.op.submitBackupOwner(c, { ...g, namedRemove: WALLET.address } as never),
@@ -290,8 +307,8 @@ const ROWS: Row[] = [
     name: 'add a signer on the Safe on Ethereum',
     on: 'ethereum',
     plansOwners: true,
-    before: ({ w }) => void (w.knobs.owners = [WALLET.address, P2, SHARED]),
-    prepare: async ({ w }, c) => w.op.prepareBackupOwner(c, { chainId: 1, backup: WALLET.address, intendedOwners: [WALLET.address, P2, SHARED], ...(await proof(WALLET, 'wallet')) } as never),
+    before: ({ w, owners }) => void (w.knobs.owners = [WALLET.address, ...owners]),
+    prepare: async ({ w, owners }, c) => w.op.prepareBackupOwner(c, { chainId: 1, backup: WALLET.address, intendedOwners: [WALLET.address, ...owners], ...(await proof(WALLET, 'wallet')) } as never),
     submit: ({ w }, c, g) => w.op.submitBackupOwner(c, { ...g, chainId: 1, namedBackup: WALLET.address } as never),
     signature: onEthereum,
   },
@@ -302,16 +319,16 @@ const ROWS: Row[] = [
   { name: 'enable Mamoru on Ethereum', on: 'ethereum', prepare: ({ e }, c) => e.bo.prepareSibling(c), submit: ({ e }, c, g) => e.bo.submitSibling(c, g), signature: onEthereum },
 ]
 
-/** One row over fresh chains, up to its prepare by `c`. */
-async function prepared(r: Row, c: AccountContext, cfg = flags(true, r.second)) {
+/** One row over fresh chains whose Safe has `owners`, up to its prepare by `c`. */
+async function prepared(r: Row, c: AccountContext, cfg = flags(true, r.second), owners: Address[] = [P2, SHARED]) {
   const w = world(5_000_000n, cfg)
   w.chain.deployed = true
-  w.knobs.owners = [P2, SHARED]
+  w.knobs.owners = [...owners]
   w.knobs.module = { enabled: false, guardians: [], request: null }
-  const e = ethereum({ userOps: r.userOps })
+  const e = ethereum({ userOps: r.userOps, owners: [...owners] })
   e.bo.approverOf = (x) => w.op.approverOf(x)
   if (r.name.includes('on the Safe on Ethereum')) w.op.siblingBackup = e.bo.backupPort()
-  const b = { w, e }
+  const b = { w, e, owners }
   w.op.account(ctx)
   await quiet(async () => r.before?.(b, c))
   w.sent.length = 0
@@ -321,7 +338,7 @@ async function prepared(r: Row, c: AccountContext, cfg = flags(true, r.second)) 
   return { ...b, t: t.out }
 }
 const sends = ({ w, e }: Both) => w.sent.length + e.s.sent.length + e.s.ops.length
-const setOwners = (r: Row, { w, e }: Both, owners: Address[]) => (r.on === 'base' ? (w.knobs.owners = owners) : (e.s.owners = owners))
+const setOwners = (r: Row, { w, e }: Both, owners: Address[] | 'down') => (r.on === 'base' ? (w.knobs.owners = owners) : (e.s.owners = owners))
 const ownersOf = (r: Row, { w, e }: Both) => (r.on === 'base' ? (w.knobs.owners as Address[]) : (e.s.owners as Address[]))
 
 /** The V4 stack pinned on Ethereum for the sibling's row. */
@@ -380,15 +397,42 @@ describe('RC-06: every owner operation is sent with the signature of the passkey
         expect(read.filter((x) => x === 'getOwners')).toHaveLength(r.plansOwners ? read.filter((x) => x === 'getThreshold').length : 0)
       }))
 
-    test(`${r.name}: the owners cannot be read: nobody approves, the first passkey neither, and it can be tried again`, () =>
+    test(`${r.name}: the owners cannot be read: nobody approves, the first passkey neither; once they can, ${r.resubmits ? 'the same approval goes' : 'that approval is gone and a new one goes'}`, () =>
       pinned(async () => {
-        for (const [c, k] of [[ctx, K1], [named(K2), K2]] as const) {
+        for (const [c, k, owner] of [[ctx, K1, SHARED], [named(K2), K2, P2]] as const) {
           const b = await prepared(r, c)
-          if (r.on === 'base') b.w.knobs.owners = 'down'
-          else b.e.s.owners = 'down'
-          expect((await quiet(() => refusal(r.submit(b, c, sign(b.t as never, k))))).out).toMatchObject({ status: 503 })
+          const owners = ownersOf(r, b)
+          const submit = async (t: ToSign) => (await quiet(() => refusal(r.submit(b, c, sign(t as never, k))))).out
+          setOwners(r, b, 'down')
+          expect(await submit(b.t)).toMatchObject({ status: 503 })
           expect(sends(b)).toBe(0)
+          setOwners(r, b, owners)
+          if (!r.resubmits) {
+            expect(await submit(b.t)).toEqual({ status: 404, code: 'PREPARE_NOT_FOUND' })
+            expect(sends(b)).toBe(0)
+          }
+          await submit(r.resubmits ? b.t : await r.prepare(b, c))
+          expect(sends(b)).toBeGreaterThan(0)
+          expect(signerOf(r.signature(b))).toBe(owner)
         }
+      }))
+
+    test(`${r.name}: the first passkey gone from the Safe: the second one approves, its proxy there or still to be created; the first one does not`, () =>
+      pinned(async () => {
+        const owners = [P2, SPARE]
+        const there = await prepared(r, named(K2), undefined, owners)
+        await go(r, there)
+        expect(signerOf(r.signature(there))).toBe(P2)
+        expect(targets(there)).not.toContain(SIGNER_FACTORY)
+        const none = await uncreated(r, undefined, owners)
+        await go(r, none)
+        expect(targets(none)[0]).toBe(SIGNER_FACTORY)
+        expect(targets(none).at(-1)).toBe(r.userOps ? ('userOp' as never) : SAFE)
+        expect(signerOf(r.signature(none))).toBe(P2)
+        expect(await refusal(prepared(r, ctx, undefined, owners))).toEqual(NOT_OWNER)
+        const theirs = await prepared(r, named(K2), undefined, owners)
+        expect((await quiet(() => refusal(r.submit(theirs, ctx, sign(theirs.t as never, K1))))).out).toEqual(NOT_OWNER)
+        expect(sends(theirs)).toBe(0)
       }))
   }
 })
@@ -397,8 +441,8 @@ const code = (r: Row, { w, e }: Both) => (r.on === 'base' ? w.knobs.code : e.s.c
 const lag = (r: Row, { w, e }: Both) => (r.on === 'base' ? w.knobs.lag : e.s.lag)
 const targets = ({ w, e }: Both) => [...w.sent, ...e.s.sent].map((x) => x.to).concat(e.s.ops.map(() => 'userOp' as never))
 /** The second passkey's proxy has no code yet, and the factory is there to create it. */
-async function uncreated(r: Row, cfg?: Partial<OperatorConfig>) {
-  const w = await prepared({ ...r, before: async (b, c) => (await r.before?.(b, c), code(r, b).set(P2.toLowerCase(), '0x'), void code(r, b).set(SIGNER_FACTORY.toLowerCase(), factoryCode)) }, named(K2), cfg)
+async function uncreated(r: Row, cfg?: Partial<OperatorConfig>, owners?: Address[]) {
+  const w = await prepared({ ...r, before: async (b, c) => (await r.before?.(b, c), code(r, b).set(P2.toLowerCase(), '0x'), void code(r, b).set(SIGNER_FACTORY.toLowerCase(), factoryCode)) }, named(K2), cfg, owners)
   return w
 }
 const go = (r: Row, b: Both & { t: ToSign }) => quiet(() => refusal(r.submit(b, named(K2), sign(b.t as never, K2)))).then((x) => x.out)
@@ -442,6 +486,14 @@ describe('RC-05: a passkey whose proxy is not on the chain yet', () => {
 })
 
 const row = (name: string) => ROWS.find((r) => r.name === name)!
+
+test('RC-06: no operator source builds or checks an owner signature for the first passkey alone', () => {
+  const src = join(import.meta.dir, '../src')
+  const direct = readdirSync(src, { recursive: true, encoding: 'utf8' })
+    .filter((f) => f.endsWith('.ts'))
+    .filter((f) => /\b(browserOwnerSignature|verifyOwnerSignature|browserPasskeyOwnerSignature|verifyPasskeyOwnerSignature)\b/.test(readFileSync(join(src, f), 'utf8')))
+  expect(direct).toEqual([])
+})
 
 describe('RC-04: what is checked right before the send, by itself', () => {
   const nothing = async (r: Row, b: Both & { t: ToSign }) => {
@@ -508,6 +560,74 @@ describe('RC-04: what is checked right before the send, by itself', () => {
     const refused = await uncreated(r)
     refused.e.s.opReverts = true
     expect(await nothing(r, refused)).toEqual({ status: 409, code: 'BRIDGE_SIMULATION' })
+  })
+
+  test('a move paid in USDC whose handleOps fails inside a simulation that answers: refused, nothing paid', async () => {
+    const r = row('move from Ethereum, paid in USDC')
+    const b = await uncreated(r)
+    b.e.s.opReverts = 'inside'
+    expect(await nothing(r, b)).toEqual({ status: 409, code: 'BRIDGE_SIMULATION' })
+  })
+
+  test('a bundler that estimates: asked with an owner the Safe has, or not asked and the fixed limits kept', async () => {
+    const r = row('move from Ethereum, paid in USDC')
+    const measured = { verificationGasLimit: 400_000n, callGasLimit: 900_000n, preVerificationGas: 90_000n }
+    /** Like an outside bundler: it runs the account's validation, which refuses anyone who is not an owner of the Safe or has no code. */
+    const limits = async (owners: Address[], made: boolean) => {
+      const before = (b: Both) => {
+        b.e.s.measure = (signature) => {
+          const who = signerOf(signature)
+          if (!(b.e.s.owners as Address[]).includes(who) || (who === P2 && !made)) throw new Error('AA23 reverted')
+          return measured
+        }
+      }
+      const b = made ? await prepared({ ...r, before }, named(K2), undefined, owners) : await uncreated({ ...r, before }, undefined, owners)
+      const op = (b.e.bo as unknown as { prepared: Map<string, { userOp: { op: { verificationGasLimit: bigint; callGasLimit: bigint } } }> }).prepared.get(b.t.prepareId)!.userOp.op
+      await go(r, b)
+      expect(signerOf(r.signature(b))).toBe(P2)
+      return { verify: op.verificationGasLimit, asked: b.e.s.estimated.map((x) => signerOf(slice(x.signature, 12))) }
+    }
+    expect(await limits([P2, SHARED], true)).toEqual({ verify: 480_000n, asked: [P2] })
+    expect(await limits([P2], true)).toEqual({ verify: 480_000n, asked: [P2] })
+    expect(await limits([P2, SHARED], false)).toEqual({ verify: 480_000n, asked: [SHARED] })
+    // The shared signer is nobody on this Safe: an estimate with it would refuse the move.
+    expect(await limits([P2], false)).toEqual({ verify: USEROP_VERIFY_GAS, asked: [] })
+  })
+
+  test('the Safe changed while the proxy was created: asked once more, and nothing of the owner is recorded or sent', async () => {
+    const REFUSED: Record<string, { status: number; code: string }> = {
+      guardian: { status: 400, code: 'GUARDIAN_SIMULATION_FAILED' },
+      backup: { status: 400, code: 'BACKUP_SIMULATION_FAILED' },
+      bridge: { status: 409, code: 'BRIDGE_SIMULATION' },
+    }
+    const rows = [['set up the recovery file', 'guardian'], ['remove the recovery file', 'guardian'], ['cancel a recovery', 'guardian'], ['add a signer', 'backup'], ['remove a signer', 'backup'], ['add a signer on the Safe on Ethereum', 'backup'], ['move from Ethereum, Mamoru paying', 'bridge'], ['convert ETH on Ethereum', 'bridge']] as const
+    for (const [name, kind] of rows) {
+      const r = row(name)
+      const b = await uncreated(r)
+      const wait = lag(r, b)
+      // Two looks for the proxy's code later, the Safe takes nothing from anyone.
+      wait.set(P2.toLowerCase(), 2)
+      const get = wait.get.bind(wait)
+      wait.get = (k) => {
+        const left = get(k)
+        if (sends(b) && left === 1) b.w.knobs.call = ((b.e.s.refuses = true), 'revert')
+        return left
+      }
+      expect({ name, ...(await go(r, b)) }).toEqual({ name, ...REFUSED[kind]! })
+      expect(targets(b)).toEqual([SIGNER_FACTORY])
+      const acc = b.w.state.accounts.k!
+      expect([acc.guardian, acc.backupInFlight, acc.siblingBackupInFlight]).toEqual([undefined, undefined, undefined])
+    }
+  })
+
+  test('a signer added on Ethereum: what stops the proxy before it is sent is said as it is', async () => {
+    const r = row('add a signer on the Safe on Ethereum')
+    const dear = await uncreated(r)
+    dear.e.s.gasPrice = MAX_GAS_PRICE_WEI + 1n
+    expect(await nothing(r, dear)).toEqual({ status: 503, code: 'BRIDGE_GAS_HIGH' })
+    const broken = await uncreated(r)
+    broken.e.s.createThrows = true
+    expect(await nothing(r, broken)).toEqual({ status: 502, code: 'SIGNER_CREATE_FAILED' })
   })
 
   test('a move whose proxy fails to be sent is a refusal with a code, and leaves no move behind', async () => {
@@ -594,20 +714,26 @@ describe('RC-26, RC-50: the cancel of a recovery is behind second_passkey_live a
   /** Who the second passkey is for this operation under these flags: an owner that approves, or nobody. */
   async function second(r: Row, any: boolean, live: boolean): Promise<'approves' | 'does not'> {
     const b = await prepared(r, named(K2), flags(any, live))
+    // Base as it is: with the row's flag off this approval is the first passkey's, and its Safe refuses what another signed.
+    if (!(r.second ? live : any)) b.w.knobs.sim = 'revert'
     const out = await go(r, b)
     if (sends(b)) return (expect(signerOf(r.signature(b))).toBe(P2), 'approves')
     expect(out).toEqual({ status: 400, code: 'BAD_SIGNATURE' })
     return 'does not'
   }
 
-  test('each switch, alone and together', async () => {
-    for (const any of [false, true]) {
-      for (const live of [false, true]) {
-        expect([any, live, await second(row('cancel a recovery'), any, live)]).toEqual([any, live, live ? 'approves' : 'does not'])
-        for (const r of [row('remove the recovery file'), row('set up the recovery file'), row('add a signer')]) expect([r.name, any, live, await second(r, any, live)]).toEqual([r.name, any, live, any ? 'approves' : 'does not'])
-      }
-    }
+  test('the cancel is the only row of its flag', () => {
+    expect(ROWS.filter((r) => r.second).map((r) => r.name)).toEqual(['cancel a recovery'])
   })
+
+  for (const r of ROWS) {
+    test(`${r.name}: each switch, alone and together`, () =>
+      pinned(async () => {
+        for (const any of [false, true]) {
+          for (const live of [false, true]) expect([any, live, await second(r, any, live)]).toEqual([any, live, (r.second ? live : any) ? 'approves' : 'does not'])
+        }
+      }))
+  }
 })
 
 describe('the flag off, to the letter', () => {
@@ -630,6 +756,28 @@ describe('the flag off, to the letter', () => {
   })
 })
 
+describe('the flags off: what the relays share with the operator is what it was', () => {
+  test('no wait of a signer change that existed before is cut: its poll fits the operator\'s pause', () => {
+    const { op, client, relayer, state } = world(0n)
+    const real = new (op.constructor as typeof Operator)((op as unknown as { cfg: OperatorConfig }).cfg, client, relayer, { state, save: () => {} } as never)
+    expect(BACKUP_CONFIRM_POLL_MS).toBeLessThanOrEqual((real as unknown as { retryMs: number }).retryMs)
+  })
+
+  test('an account with a sibling on Ethereum is on another network before its policy is looked up', () => {
+    const w = world(0n)
+    w.op.account(ctx)
+    const op = w.op as unknown as { otherChainSafe(a: unknown): boolean; enginePolicyOf: () => never }
+    const acc = w.state.accounts.k!
+    expect(op.otherChainSafe(acc)).toBe(false)
+    op.enginePolicyOf = () => {
+      throw new Error('no policy')
+    }
+    expect(() => op.otherChainSafe(acc)).toThrow('no policy')
+    w.op.siblingStarted = () => true
+    expect(op.otherChainSafe(acc)).toBe(true)
+  })
+})
+
 describe('an owner change sent once and sent again with the signature it had', () => {
   const EXEC = '0x6a761202deadbeef' as Hex
   /** Signed by the second passkey and broadcast; the relayer's nonce went to another transaction, so it is due again. */
@@ -645,9 +793,9 @@ describe('an owner change sent once and sent again with the signature it had', (
   }
 
   test('a Safe that no longer takes it (a recovery changed its owners): nothing is sent, and it stays held', async () => {
-    for (const call of ['revert', 'down'] as const) {
+    for (const [call, owners] of [['revert', [TO]], ['down', [TO]], ['revert', [P2, SHARED]]] as const) {
       const w = due(flags(true))
-      w.knobs.owners = [TO]
+      w.knobs.owners = [...owners]
       w.knobs.call = call
       await quiet(() => w.op.tickBackupInFlight())
       expect(w.sent).toHaveLength(0)
@@ -655,10 +803,13 @@ describe('an owner change sent once and sent again with the signature it had', (
     }
   })
 
-  test('the flag turned off meanwhile: the Safe still takes it, so it is sent, byte for byte', async () => {
-    const w = due(flags(false))
-    await quiet(() => w.op.tickBackupInFlight())
-    expect(w.sent.map((x) => x.data)).toEqual([EXEC])
+  test('the flag turned off meanwhile: the Safe still takes it, so it is sent, byte for byte, whoever its owners are', async () => {
+    for (const owners of [[P2, SHARED], [P2]]) {
+      const w = due(flags(false))
+      w.knobs.owners = owners
+      await quiet(() => w.op.tickBackupInFlight())
+      expect(w.sent.map((x) => x.data)).toEqual([EXEC])
+    }
   })
 })
 
@@ -684,6 +835,9 @@ describe('RC-03: the key the operator takes for the creation one', () => {
       const out = name.call(w.op, { ctx: c }, live, undefined)
       expect([kind, out.webauthn]).toEqual([kind, live.webauthn])
       expect([kind, out.approver]).toEqual([kind, { x: K1.x, y: K1.y }])
+      // From the account's record, whatever key the live account it is handed carries.
+      const other = name.call(w.op, { ctx: c }, { ...live, webauthn: webAuthnSigner(K2.x, K2.y, registry) }, undefined)
+      expect([kind, other.webauthn, other.approver]).toEqual([kind, live.webauthn, { x: K1.x, y: K1.y }])
     }
   })
 })

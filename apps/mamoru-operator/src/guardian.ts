@@ -288,6 +288,8 @@ export class GuardianRelay {
     if (create) {
       gate?.()
       await this.createSigner(create)
+      // Time went by: the Safe as it is now, before anything is recorded or sent.
+      await this.simulate(account.safe, exec, null)
     }
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
     onSend?.({ guardian: held.guardian, nonce: held.tx.nonce })

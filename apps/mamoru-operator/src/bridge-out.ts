@@ -698,12 +698,13 @@ export class BridgeOut {
    * Spec 018 RC-03, RC-05: who approves, from the owners the Safe has on Ethereum now (they may differ from Base's), or
    * refused. With nobody named (the flag off) it is the shared signer as before: nothing is read and nothing can refuse.
    */
-  private async approver(ctx: AccountContext, live: LiveAccount): Promise<Approver & { registry: Registry }> {
+  private async approver(ctx: AccountContext, live: LiveAccount): Promise<Approver & { registry: Registry; sharedOwns: boolean }> {
     const named = this.approverOf(ctx)
     const registry = named ? ethereumRegistry : baseRegistry
-    const c = await resolveApprover(this.l1, named?.creation ?? live.webauthn, named?.key, named ? await ownersNow(this.l1, live.safe, live.owners) : null, registry)
+    const owners = named ? await ownersNow(this.l1, live.safe, live.owners) : null
+    const c = await resolveApprover(this.l1, named?.creation ?? live.webauthn, named?.key, owners, registry)
     if (c.refusal) throw new HttpError(c.refusal.status, c.refusal.code, c.refusal.message)
-    return { ...c, registry }
+    return { ...c, registry, sharedOwns: !!owners?.some((o) => isAddressEqual(o, address('SafeWebAuthnSharedSigner', ethereumRegistry))) }
   }
 
   /** The owner's approval of `hash`, checked before anything is paid: who signed, that it signed this, and that the Safe has it as an owner. */
@@ -871,7 +872,7 @@ export class BridgeOut {
    * #180: the move as one userOp. The gas cap comes first (it is paid out of the same USDC), then the Across quote
    * for what is left, then the paymaster's final data over the finished userOp, checked before the owner sees it.
    */
-  private async prepareUserOp(ctx: AccountContext, live: LiveAccount, balance: bigint, aa: AccountAbstraction, { signer, create }: Approver): Promise<BridgeOutToSign> {
+  private async prepareUserOp(ctx: AccountContext, live: LiveAccount, balance: bigint, aa: AccountAbstraction, { signer, create, sharedOwns }: Approver & { sharedOwns: boolean }): Promise<BridgeOutToSign> {
     const gasDown = () => new HttpError(503, 'BRIDGE_GAS_UNAVAILABLE', 'paying the Ethereum gas in USDC is not available right now, try later')
     let q: GasPrice
     try {
@@ -902,12 +903,15 @@ export class BridgeOut {
     let stub: PaymasterFields
     // otto/mamoru#613: the estimate must run a signature check. A proxy that is not created yet has no code, so nothing would
     // be measured: the shared signer stands in for it, the same check with the key read from storage. The two are about 5k gas
-    // apart (measured in approving-signer-fork.test.ts), under the fifth added below. The signed userOp, limits included, is
-    // simulated with the proxy created before it is paid for.
+    // apart (measured in approving-signer-fork.test.ts), under the fifth added below. A Safe that does not have the shared
+    // signer (a recovery, the first passkey removed) refuses any signature of it, so nothing is estimated there: the fixed
+    // limits hold (a proxy's whole validation is under a third of USEROP_VERIFY_GAS, and fits the deploy one, e2e-l1-userop.ts).
+    // Either way the signed userOp, limits included, is simulated with the proxy created before it is paid for.
     const measured = create ? undefined : signer.address
+    const measurable = !create || sharedOwns
     try {
       stub = await aa.paymaster.stub(build(placeholder, balance, base))
-      const est = await aa.bundler.estimate({ ...build(placeholder, balance, base, stub), signature: stubOwnerSignature(validUntil, measured) })
+      const est = measurable ? await aa.bundler.estimate({ ...build(placeholder, balance, base, stub), signature: stubOwnerSignature(validUntil, measured) }) : null
       if (est) {
         const up = (v: bigint) => (v * 12n) / 10n
         gas = {
@@ -1431,6 +1435,7 @@ export class BridgeOut {
     const ask = afterCreateSigner(create, { to: address('EntryPointV07', ethereumRegistry), data: handleOpsData([op], this.relayer.address) }, ethereumRegistry)
     try {
       const { data } = await this.l1.call({ account: this.relayer.address, to: ask.to, data: ask.data, gas: L1_HANDLE_OPS_GAS + 2n * SIGNER_CREATE_GAS })
+      // handleOps answers nothing, so what says it ran is Multicall3's own word on each call: `result` throws unless both did.
       ask.result(data)
     } catch (e) {
       logErr('[bridge-out] userOp with its signer created:', e instanceof Error ? e.message.split('\n')[0] : 'failed')
