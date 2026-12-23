@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { type PolicyVersion, conservadorLiveV5, conservadorLiveV7, conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, EXPOSURE_NOT_COVERED, exposureCovers, grantKey, riskyChanges, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
+import { type PolicyVersion, conservadorLiveV5, conservadorLiveV7, conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, EXPOSURE_NOT_COVERED, exposureCovers, grantKey, riskyChanges, liveWmonUsdcMonadV6, sleeveEnginePolicy, strategyCovers, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
 import { address, baseRegistry, entry, monadRegistry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { decide, positionValue, weightTargets, type Observation, type PoolObs, type PositionObs, type Proposal, type VaultObs } from './index.ts'
@@ -368,16 +368,49 @@ describe('strategy vault (otto/mamoru#617)', () => {
     expect(decide(o, withEngineSettings(V7, { ...DEFAULT_ENGINE_SETTINGS, exposure: { volatileBps: 0 } })).proposal).toBeNull()
     const end = settle(o, vaulted(V7))
     expect(end.positions).toEqual([stable])
-    expect(end.balances.cbBTC).toBe(0n)
+    expect(end.balances).toMatchObject({ cbBTC: 0n, USDC: 0n })
+    expect(end.vaults![0]!.assets > 749n * USDC).toBe(true)
+    // With no sleeve the 3 % is inside the deposit band: it goes to the vault all the same.
+    const whole = settle({ ...o, vaults: vaults(870n), remote: { ...SLEEVE, value: 0n } }, vaulted(V7))
+    expect(whole.balances).toMatchObject({ cbBTC: 0n, USDC: 0n })
+    expect(whole.vaults![0]!.assets > 899n * USDC).toBe(true)
   })
 
   test('a price move alone never makes it trade, and a position out of range is taken out, never re-ranged', () => {
-    const end = settle(balanced(), vaulted(V8))
-    for (const by of [-3_000, 3_000]) {
+    // With what a finished account can still hold: a USDC/USDT position and dust of both tokens.
+    const dust = { USDC: 0n, USDT: 0n, cbBTC: 1n, WETH: 1_000_000_000n }
+    const end = obs({ balances: dust, positions: [position(POOLS[0]!, 9n, 100n * USDC)], vaults: vaults(900n) })
+    for (const by of [-3_000, 0, 3_000]) {
       const moved = { ...end, pools: end.pools.map((p) => (p.name === POOLS[0]!.name ? p : { ...p, tick: p.tick + by, twapTick: p.tick + by, sqrtPriceX96: sqrtRatioAtTick(p.tick + by) })) }
       expect(decide(moved, vaulted(V8)).proposal).toBeNull()
+      // The same account without the choice moves money.
+      expect(decide(moved, at()).proposal).not.toBeNull()
     }
-    expect(decide(balanced({ positions: [position(WETH, 1n, 250n * USDC, 1_300)] }), vaulted(V8)).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n })
+    const out = balanced({ positions: [position(WETH, 1n, 250n * USDC, 1_300), position(BTC, 2n, 250n * USDC)] })
+    expect(decide(out, at()).proposal).toMatchObject({ kind: 'rerange', tokenId: 1n })
+    expect(decide(out, vaulted(V8)).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n })
+  })
+
+  test('its sales go in slices the pool takes, with no exposure setting; an unread pool waits and says so', () => {
+    const weth = 2_500_000_000_000_000_000n
+    const withPool = (twapLiquidity: bigint | undefined) => {
+      const { twapLiquidity: _drop, ...bare } = WETH
+      return obs({ balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: weth }, pools: [POOLS[0]!, BTC, { ...bare, liquidity: twapLiquidity ?? WETH.liquidity, ...(twapLiquidity === undefined ? {} : { twapLiquidity }) }], vaults: vaults(1_000n) })
+    }
+    const p = vaulted(V8, undefined, { capUsdc: 10_000 })
+    expect(p.volatileExposureBps).toBeUndefined()
+    const thin = decide(withPool(10n ** 17n), p).proposal as { kind: string; amountIn: bigint } | null
+    expect(thin).toMatchObject({ kind: 'enter_swap', tokenIn: 'WETH', tokenOut: 'USDC' })
+    expect(thin!.amountIn > 0n && thin!.amountIn < weth).toBe(true)
+    const unread = decide(withPool(undefined), p)
+    expect(unread.proposal).toBeNull()
+    expect(unread.buckets).toContainEqual({ bucket: 'risk', code: 'DECIDE_WAIT_DEPTH' })
+  })
+
+  test('a policy whose Stable bucket is a pool is not covered: the weights never put the account in that pool', () => {
+    expect([V7, V8].every(strategyCovers)).toBe(true)
+    expect(strategyCovers(conservadorLiveV5)).toBe(false)
+    expect(weightTargets(balanced(), { ...conservadorLiveV5, strategy: 'vault' })).toBeNull()
   })
 
   test('the choice is in the hash of the policy the decision names, and a policy with no Stable bucket is left as it is', () => {

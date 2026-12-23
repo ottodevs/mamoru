@@ -1,7 +1,7 @@
 // Lab (#101, experiment 6): bucket preferences after a volatility target or CPPI. Pure; read only by a policy with
 // `volTarget`, `cppi` or `stagedExit`. Live (otto/mamoru#552): the same scaling by the engine settings' exposure
 // (`volatileExposureBps`) and by the owner's strategy (otto/mamoru#617), the ones of these a live policy can carry.
-import { preferenceTotal, type PolicyVersion } from '@mamoru/policy'
+import { preferenceTotal, strategyCovers, type PolicyVersion } from '@mamoru/policy'
 import { bucketValues } from '../rerange/index.ts'
 import type { Observation } from '../types.ts'
 import { inSavings, volatileOf } from '../value.ts'
@@ -49,7 +49,10 @@ export function weightTargets(obs: Observation, policy: PolicyVersion): PolicyVe
   const exposure = exposureOf(policy)
   if (!policy.volTarget && !policy.cppi && !policy.stagedExit && exposure === null) return null
   if (!policy.buckets.some((b) => b.id === 'stables')) return null
-  // The owner's own choice: no rule below lowers it further. Every other bucket, with a pool or without one.
+  // The owner's own choice: no rule below lowers it further. Every other bucket, with a pool or without one. Not where
+  // Stable is a pool: all of its weight there would buy into it (`strategyCovers`). The remote weight is in Stable here
+  // and off the remote buckets in `weightedPolicy`, the one a decision reads.
+  if (policy.strategy === 'vault' && !strategyCovers(policy)) return null
   if (policy.strategy === 'vault') return policy.buckets.map((b) => ({ ...b, preference: b.id === 'stables' ? preferenceTotal(policy) : 0 }))
   let cppiScale = SCALE
   const values = bucketValues(obs, policy, new Set(policy.buckets.flatMap((b) => b.pools)))
