@@ -141,11 +141,11 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   // is left alone here.
   const emptied = new Set<string>()
   // otto/mamoru#617: under the `vault` strategy also one the signed policy already had at 0 (v7's USDC/cbBTC), which the
-  // band would leave for ever; not the one held until the account opts in to its exit (USDC/USDT).
+  // band would leave for ever. The one held until the account opts in to its exit (USDC/USDT) stays held (`reduceOf`).
   if (exposure !== null) for (const b of given.buckets) {
     // By the exposure alone: a bucket another rule of the Lab brings to 0 (a CPPI floor, a staged exit) keeps that rule's band.
     if (b.id === 'stables' || !b.pools[0]) continue
-    if (given.strategy === 'vault' ? !b.exitOptIn : b.preference > 0 && Math.floor((b.preference * exposure) / 10_000) === 0) emptied.add(b.id)
+    if (given.strategy === 'vault' || (b.preference > 0 && Math.floor((b.preference * exposure) / 10_000) === 0)) emptied.add(b.id)
   }
 
   // Plan §9, step 10 and FR-DEC-009: annotations for every position, harvest only for managed ones.
@@ -328,11 +328,11 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     // otto/mamoru#210: a vault that cannot pay out its excess yet says so on its bucket.
     if (reduce?.code === 'DECIDE_WAIT_VAULT_LIQUIDITY') buckets.push({ bucket: 'stables', code: reduce.code })
     const idleAt = (kept?: ReadonlySet<string>) => (exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, kept))
-    // otto/mamoru#552: under an exposure setting the token of a cut bucket is sold in slices the pool takes at the depth
+    // otto/mamoru#552: under an exposure setting (or the `vault` strategy, #617) the token of a cut bucket is sold in slices the pool takes at the depth
     // sizing's impact, as the chain exit sells: a whole bucket never goes in one swap. A pool that cannot take its slice
     // now says so on its bucket and is stepped over, so the other bucket's token is not left waiting behind it.
     let idle = idleAt(keep)
-    if (exposure !== null) {
+    if (weighted && (given.strategy === 'vault' || given.volatileExposureBps !== undefined)) {
       const waits = new Set<string>(keep)
       let sale: EnterSwapProposal | null = null
       for (let tries = 0; idle && tries <= obs.pools.length; tries++) {

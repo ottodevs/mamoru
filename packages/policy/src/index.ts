@@ -1,4 +1,5 @@
 export * from './types.ts'
+export * from './strategy.ts'
 export { bridgeOutGrant, CCTP_DOMAIN_MONAD, CCTP_FINALITY_STANDARD, grantKey, grantKeyFor, manageAnyGrants, pairGrants, vaultSupplyGrant, type BridgeOutSpec, type PairSpec, type VaultSupplySpec } from './grants.ts'
 export { conservadorLabV6, conservadorLiveV6, preferenceTotal, V6_POOLS } from './policies-v6.ts'
 export { conservadorLabV7, conservadorLiveV7, V7_VAULTS, v7EnginePolicy } from './policies-v7.ts'
