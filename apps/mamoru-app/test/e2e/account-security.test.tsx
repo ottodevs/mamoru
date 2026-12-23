@@ -78,6 +78,15 @@ describe('the frame note', () => {
     const { text } = providers(<SecurityNotice sec={accountSecurity(status('waiting'), true)} onOpen={() => {}} />)
     expect(text).toContain(securityCopy.noteWaiting)
   })
+  test('held by others after a recovery (spec 018 RC-38): urgent, and says to contact support, in the panel too', () => {
+    const held = accountSecurity({ ...status('waiting'), heldByOthers: true } as GuardianStatusJson, true)
+    const { html, text } = providers(<SecurityNotice sec={held} onOpen={() => {}} />)
+    expect(html).toContain('data-notice="urgent"')
+    expect(text).toContain(securityCopy.noteHeld)
+    expect(text).not.toContain(securityCopy.noteWaiting)
+    const panel = providers(<SecurityPanelBody sec={known(held)} accountKey={FIXTURE_ACCOUNT_KEY} address={SAFE} act={true} wallets={[]} onChanged={() => {}} />)
+    expect(panel.text).toContain(securityCopy.why['held-by-others'])
+  })
   test('L2, L3, unknown or not read yet: nothing', () => {
     for (const sec of [accountSecurity(status(2), false), accountSecurity(status(2), true), accountSecurity({ state: 'not-read', chainId: 8453, safe: SAFE }, true), undefined]) {
       expect(providers(<SecurityNotice sec={sec} onOpen={() => {}} />).html).toBe('')

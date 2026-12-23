@@ -176,7 +176,8 @@ export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_
   // otto/mamoru#594: what Mamoru knows of each owner it added, for the signers list (labels only, never a count).
   const ownerKinds: Record<string, 'wallet' | 'passkey'> = {}
   if (set && (set.backup_kind === 'wallet' || set.backup_kind === 'passkey') && owners.includes(set.backup.toLowerCase())) ownerKinds[set.backup.toLowerCase()] = set.backup_kind
-  for (const p of await knownSecondPasskeys(db, row.account_key)) if (owners.includes(p)) ownerKinds[p] = 'passkey'
+  // `counted` are passkeys too: the one a recovery installed has no other record here (otto/mamoru#613).
+  for (const p of [...(await knownSecondPasskeys(db, row.account_key)), ...counted]) if (owners.includes(p)) ownerKinds[p] = 'passkey'
   return { ...r, text: JSON.stringify({ ...(body as Record<string, unknown>), unusableOwners, ownerKinds }) }
 }
 

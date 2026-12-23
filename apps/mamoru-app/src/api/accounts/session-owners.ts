@@ -14,7 +14,8 @@ import { ownersOf, type AccountRow } from './store.ts'
 // issued under. Whenever the Worker holds owners two providers agreed on (a sign-in, the Security panel, the daily renewal
 // of a session) they are compared: one of the kept set gone raises the epoch and keeps the new set, in one statement that
 // holds only while the kept set is the one compared, so it happens once however many requests see it. A new owner is only
-// kept. A removal Mamoru settles itself (owner-removal.ts) does the same at once, and nothing is raised twice for it.
+// kept. A removal Mamoru settles itself (owner-removal.ts) and a recovery the operator says is home ready
+// (recovery/state.ts) do the same at once, and nothing is raised twice for them.
 //
 // accounts.session_owners_block is the block that set was read at. Owners from a block before it are not compared: two
 // providers that are both behind neither let a removed signer back in nor end the sessions of an account that just added
@@ -39,13 +40,12 @@ const NOT_NEWER = 'COALESCE(session_owners_block, 0) <= ?'
 /**
  * What ends every session of the account and its open support links, for one batch, and only while `holds` is true of the
  * home's row. The raise is last: the links are judged by the same row before it changes. A session's epoch is checked
- * against the highest of the user's accounts, so raising the home's is enough.
+ * against the highest of the user's accounts, so raising the home's is enough. The kept block never goes back.
  */
-async function ending(db: Db, home: Pick<AccountRow, 'account_key' | 'user_id'>, next: Seen, holds: string, args: DbValue[]): Promise<DbStatement[]> {
-  const only = `${holds} AND ${NOT_NEWER}`
+export async function ending(db: Db, home: Pick<AccountRow, 'account_key' | 'user_id'>, next: Seen, holds: string, args: DbValue[]): Promise<DbStatement[]> {
   const raise = db
-    .prepare(`UPDATE accounts SET session_epoch = (SELECT MAX(session_epoch) FROM accounts WHERE user_id = ?) + 1, session_owners = ?, session_owners_block = ? WHERE account_key = ? AND ${only} RETURNING session_epoch`)
-    .bind(home.user_id, JSON.stringify(setOf(next.owners)), next.block, home.account_key, ...args, next.block)
+    .prepare(`UPDATE accounts SET session_epoch = (SELECT MAX(session_epoch) FROM accounts WHERE user_id = ?) + 1, session_owners = ?, session_owners_block = MAX(COALESCE(session_owners_block, 0), ?) WHERE account_key = ? AND ${holds} RETURNING session_epoch`)
+    .bind(home.user_id, JSON.stringify(setOf(next.owners)), next.block, home.account_key, ...args)
   try {
     await db.prepare('SELECT 1 AS x FROM support_signin_links LIMIT 1').first()
   } catch (e) {
@@ -54,17 +54,23 @@ async function ending(db: Db, home: Pick<AccountRow, 'account_key' | 'user_id'>,
   }
   // Out of attempts, not used: nobody signed in with it.
   const links = db
-    .prepare(`UPDATE support_signin_links SET attempts = MAX(attempts, ?) WHERE account_key = ? AND used_at IS NULL AND EXISTS (SELECT 1 FROM accounts WHERE account_key = ? AND ${only})`)
-    .bind(LINK_MAX_ATTEMPTS, home.account_key, home.account_key, ...args, next.block)
+    .prepare(`UPDATE support_signin_links SET attempts = MAX(attempts, ?) WHERE account_key = ? AND used_at IS NULL AND EXISTS (SELECT 1 FROM accounts WHERE account_key = ? AND ${holds})`)
+    .bind(LINK_MAX_ATTEMPTS, home.account_key, home.account_key, ...args)
   return [links, raise]
 }
 
 /**
  * For the batch that names the removal of `owner`: it is kept as an owner now, seen by a reader or not, so that settling its
- * removal ends the sessions once, and a sign-in of its own that is under way ends with them. Empty while the flag is off.
+ * removal ends the sessions once, and a sign-in of its own that is under way ends with them. Empty while the flag is off, and
+ * when it cannot be read: the removal is prepared all the same, and an owner that signed in is in the kept set already.
  */
 export async function keptForRemoval(db: Db, row: AccountRow, owner: Address): Promise<DbStatement[]> {
-  if (!(await secondPasskeyLive(db))) return []
+  try {
+    if (!(await secondPasskeyLive(db))) return []
+  } catch (e) {
+    console.error('owner of a removal not kept for its sessions', e instanceof Error ? e.message : String(e))
+    return []
+  }
   const kept = 'COALESCE(session_owners, lower(owners_json))'
   const goes = owner.toLowerCase()
   return [db.prepare(`UPDATE accounts SET session_owners = json_insert(${kept}, '$[#]', ?) WHERE account_key = ? AND instr(${kept}, ?) = 0`).bind(goes, row.account_key, goes)]
@@ -79,7 +85,7 @@ export async function endedByRemoval(db: Db, row: AccountRow, owner: Address, af
   if (!(await secondPasskeyLive(db))) return []
   const gone = owner.toLowerCase()
   // No set kept: it was named while the flag was off, and nobody has compared since.
-  return ending(db, row, after, 'instr(COALESCE(session_owners, ?), ?) > 0', [gone, gone])
+  return ending(db, row, after, `instr(COALESCE(session_owners, ?), ?) > 0 AND ${NOT_NEWER}`, [gone, gone, after.block])
 }
 
 /** Whether a batch that ends with `ending`'s raise at `i` raised. */
@@ -105,7 +111,7 @@ export async function sessionsUnder(db: Db, held: Held, now: Seen, opening: bool
     const gone = kept.filter((o) => !next.includes(o))
     const was = h.session_owners ?? null
     if (gone.length) {
-      const batch = await ending(db, h, now, 'session_owners IS ?', [was])
+      const batch = await ending(db, h, now, `session_owners IS ? AND ${NOT_NEWER}`, [was, now.block])
       const epoch = raised(await db.batch(batch), batch.length - 1)
       if (epoch !== null) {
         console.log(`sessions of ${h.account_key} ended: ${gone.join(', ')} no longer on its Safe`)

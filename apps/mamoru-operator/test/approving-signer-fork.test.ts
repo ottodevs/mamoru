@@ -7,6 +7,8 @@
 // restart; a passkey removed on chain stops approving. And the reason for all of it: after a real recovery (7 days, the
 // module's own finalize) the new passkey K3 cannot withdraw with the flag off, which is today, and can with it on. K1 is
 // refused then, until K3 adds it again: it signs as its own proxy. A recovery is cancelled by K2 behind its own switch.
+// And a recovery from the request to bound by the Operator's own tick (spec 018 T3), on an account whose engine runs: what K1
+// had prepared is gone, the app is told once a finalized block shows K3, and K3 withdraws and stops what K1 started.
 // Monad: with no passkey factory K2 is refused at the prepare; with the factory replayed there, it signs.
 // Ethereum: K2 converts ETH and moves USDC home through BridgeOut. The USDC-paid path is in e2e-l1-userop.ts.
 //
@@ -135,6 +137,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
   let op: Operator
   let on = true
   let cancels = true
+  const told: unknown[] = []
   const dir = mkdtempSync(join(tmpdir(), 'mamoru-approving-signer-'))
   const salt = BigInt(Date.now())
   const two = context([SHARED, P2], salt)
@@ -153,8 +156,9 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
       maxWaitBlocks: 30,
       // anvil quotes a gas price far above Base's: the activations here are over the default daily budget (e2e-rerange.ts).
       sponsor: { ...DEFAULT_SPONSOR, weiPerDay: SPONSOR_BOUNDS.weiPerDay[1], activationWeiPerDay: SPONSOR_BOUNDS.activationWeiPerDay[1] },
-      opsFlags: () => ({ ...allFlagsOff(), approve_any_passkey: on, second_passkey_live: cancels }),
-      opsScopedFlags: () => ({ approve_any_passkey: on ? null : [] }),
+      opsFlags: () => ({ ...allFlagsOff(), approve_any_passkey: on, second_passkey_live: cancels, guardian_recovery: true }),
+      opsScopedFlags: () => ({ approve_any_passkey: on ? null : [], guardian_recovery: null }),
+      tellRecovery: async (m) => void told.push(m),
     }
     const o = new Operator(cfg, f.pc, f.relayer, new StateStore(dir))
     // The engine is not what is tested here: an active account's reviews would only load the fork.
@@ -382,7 +386,53 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
     LONG,
   )
 
-  // Last: it moves the fork's clock a week ahead.
+  // From here on the fork's clock is moved, a week at a time.
+  test(
+    'RCS-30, RCS-45, RCS-46: a recovery through the operator, from the request to bound, on an account that runs',
+    async () => {
+      const lost = context([SHARED], salt + 4n, file.address)
+      await f.lab.whaleTransfer('USDC', WHALE, lost.address as Address, 20_000_000n)
+      await landed(lost, op.submit(lost, 'activate', assertion(await op.prepareActivate(lost), K1)))
+      const { acc } = op.account(lost)
+      expect(acc.active).toBe(true)
+      const grants = structuredClone(acc.grants)
+
+      const nonce = 'fork-nonce-613-home-ready'
+      const issuedAt = new Date().toISOString()
+      const message = recoveryRequestMessage({ domain: 'app.mamoru.lol', account: lost.address as Address, guardian: file.address, newOwner: P3, chainIds: [8453], nonce, issuedAt })
+      const asked = await op.prepareGuardianRecovery(lost, { guardian: file.address, newPasskey: words(K3), proof: { message, signature: await file.signMessage({ message }) }, nonce, issuedAt, domain: 'app.mamoru.lol' })
+      const signature = await file.signTypedData(recoveryTypedData({ chainId: 8453, safe: lost.address as Address, newOwners: [P3], nonce: BigInt(asked.recoveryNonce), registry: baseRegistry }))
+      expect(await op.requestGuardianRecovery(lost, { prepareId: asked.prepareId, signature })).toMatchObject({ state: 'requested', newOwner: P3 })
+      // K1 still approves while it waits: what it prepares now is not executed.
+      const old = await op.prepareTransfer(lost, { to: SINK, amountUsdc: '1000000' })
+      await op.tickGuardianRecoveries()
+      expect(acc.guardianRecovery?.state).toBe('waiting')
+      await f.pc.request({ method: 'evm_increaseTime', params: [toHex(8n * 86_400n)] } as never)
+      await f.pc.request({ method: 'evm_mine', params: [] } as never)
+      // Finalized in the latest block only: neither state, the account locked, the app not told.
+      await op.tickGuardianRecoveries()
+      expect(await owners(lost.address)).toEqual([P3])
+      expect(acc.guardianRecovery?.state).toBe('done')
+      expect([told.length, op.ownerSetLock(lost.accountKey)]).toEqual([0, null])
+      await f.pc.request({ method: 'anvil_mine', params: ['0x50'] } as never)
+      await op.tickGuardianRecoveries()
+      expect(acc.guardianRecovery).toMatchObject({ state: 'bound', told: 'bound' })
+      expect(told).toEqual([{ accountKey: lost.accountKey, chainId: 8453, safe: lost.address, newOwner: P3, state: 'bound', block: expect.any(Number) }])
+      // RCS-45: what K1 prepared is gone.
+      expect(await refusal(op.submit(lost, 'transfer', assertion(old.ownerTx, K1)))).toBe('PREPARE_UNKNOWN')
+      // RCS-46: the permission K1 gave is still there; K3 stops it. RCS-30: K3 withdraws, changes the owners and K1 does nothing.
+      expect([acc.active, acc.grants]).toEqual([true, grants])
+      await withdraw(lost, K3)
+      await landed(lost, op.submit(by(lost, K3), 'stop', assertion(await op.prepareStop(by(lost, K3)), K3)))
+      expect(op.account(lost).acc.active).toBe(false)
+      expect(await refusal(op.prepareTransfer(lost, { to: SINK, amountUsdc: '1000000' }))).toBe('SIGNER_NOT_OWNER')
+      await addWallet(lost, K3)
+      expect(await owners(lost.address)).toEqual([wallet.address, P3])
+      expect(acc.ctx).toEqual(lost)
+    },
+    LONG,
+  )
+
   test(
     'RCS-11, RCS-16: a recovery installs K3. Flag off, which is today: it cannot withdraw. Flag on: K3 withdraws, K1 only once added again',
     async () => {

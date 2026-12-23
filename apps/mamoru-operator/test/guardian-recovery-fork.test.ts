@@ -11,7 +11,8 @@
 //    sees nothing waiting and drops the record.
 // 3. request -> 7 days -> finalize: the relay waits, then finalizes (createSigner + finalizeRecovery in one transaction);
 //    the owners are exactly [new passkey's proxy], the file is still the guardian (one signer + one recovery), and the
-//    new passkey signs an owner userOp through the bundler; the old passkey no longer does.
+//    new passkey signs an owner userOp through the bundler; the old passkey no longer does. A finalize the chain drops is
+//    sent again, and the relay calls it final only once a finalized block shows it (otto/mamoru#613, spec 018 RCS-44).
 //
 // Not part of `bun test` by default (needs anvil and RPCs). Run:
 //   PATH=$HOME/.foundry/bin:$PATH MAMORU_GUARDIAN_RECOVERY_FORK=1 bun test apps/mamoru-operator/test/guardian-recovery-fork.test.ts
@@ -282,7 +283,16 @@ for (const chain of CHAINS) {
         await warp(3600n)
         expect((await relay.advance(rec)).kind).toBe('wait')
         for (let r = await read(); (await pc.getBlock()).timestamp < r.request!.executeAfter; ) await warp(86_400n)
-        const step = await relay.advance(rec)
+        // Not ours to send with the flag off (RC-50); then finalized, dropped by the chain, and finalized again (RCS-44).
+        expect(await relay.advance(rec, false)).toEqual({ kind: 'due' })
+        const point = await pc.request({ method: 'evm_snapshot', params: [] } as never)
+        expect((await relay.advance(rec)).kind).toBe('done')
+        const finished: RecoveryRecord = { ...rec, state: 'done' }
+        expect(await relay.advance(finished)).toEqual({ kind: 'done' })
+        expect(await pc.request({ method: 'evm_revert', params: [point] } as never) as unknown).toBe(true)
+        expect((await read()).owners).toEqual([SIGNER])
+        expect(await relay.advance(finished, false)).toEqual({ kind: 'due' })
+        const step = await relay.advance(finished)
         expect(step.kind).toBe('done')
         expect(step.kind === 'done' && step.txHash).toBeTruthy()
         const after = await read()
@@ -291,8 +301,10 @@ for (const chain of CHAINS) {
         expect(after.request).toBeNull()
         expect(recoveredHoldsRule(after, owner.address, file.address)).toBe(true)
         expect(guardianMethods(after)).toEqual({ signing: 1, recovery: 1, ok: true })
-        // Another pass finds it done and sends nothing.
+        // Another pass finds it done and sends nothing; final once the finalized block (64 behind on anvil) shows it.
         expect(await relay.advance(rec)).toEqual({ kind: 'done' })
+        await pc.request({ method: 'anvil_mine', params: ['0x50'] } as never)
+        for (const r of [rec, finished]) expect(await relay.advance(r)).toEqual({ kind: 'final', block: expect.any(Number) as unknown as number })
 
         const { op, hash } = await op1wei([owner.address])
         // The old passkey (the shared signer) is no longer an owner.

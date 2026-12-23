@@ -18,6 +18,7 @@ import { livePool, writeRefusal } from './chain.ts'
 import { writeRegistry } from './chain-writes.ts'
 import { makeScrubber, Operator, type OperatorConfig } from './operator.ts'
 import { readPoolDepth } from './remote-depth.ts'
+import { recoveryTeller } from './recovery-state.ts'
 import { Relayer } from './relayer.ts'
 import { BRIDGE_MONAD_CHAIN_ID, MonadBridge } from './bridge-monad.ts'
 import { ReturnHome } from './return-home.ts'
@@ -998,6 +999,7 @@ export async function bootOperator(o: BootOptions) {
       trustedClients: trustedParsed.map((t) => ({ label: t.label, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) })),
       // Built once from the trusted URLs, here: a function, so no dump of the config carries the tokens.
       trustedScrub: makeScrubber(trustedParsed.map((t) => t.url)),
+      ...(o.settingsUrl ? { tellRecovery: recoveryTeller({ url: o.settingsUrl, secret: o.secret }) } : {}),
       ...(settings ? { settings, opsFlags: () => settings.flags(), opsScopedFlags: () => settings.scopedFlags(), opsBetaAccounts: () => settings.betaAccounts() } : {}),
       ...(resolveV4Policy(policy.chain, process.env) ? { v4Policy: resolveV4Policy(policy.chain, process.env) } : {}),
       ...(resolveV5Policy(policy.chain, process.env) ? { v5Policy: resolveV5Policy(policy.chain, process.env) } : {}),

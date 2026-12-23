@@ -26,6 +26,7 @@ import {
   recoveryRequestSigner,
   requestToPasskeyCall,
   verifyRecoveryRequestProof,
+  type RecoveredState,
 } from '@mamoru/account/guardian/recovery'
 import { SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH, type PasskeyOwner } from '@mamoru/account/passkey-owner'
 import { BackupOwnerRefusal } from './backup-owner.ts'
@@ -60,11 +61,13 @@ export type RecoveryToSign = {
 /** How long a request whose send outcome is unknown may stay unseen on chain before it is reported for a person to look at. */
 export const RECOVERY_UNSETTLED_MS = 30 * 60_000
 
+/** How long a finished recovery may wait for a finalized block that shows it (minutes on Base) before it is reported. */
+export const RECOVERY_FINAL_LATE_MS = 60 * 60_000
+
 /**
  * What a relayed recovery leaves on the account (operator state). Written BEFORE the request is broadcast (`sending`),
- * so a send whose outcome is unknown still holds the owner-set lock and is settled from the chain by the tick. Kept for
- * good once `done` (or once the owners were changed by anyone else): the owner set is no longer the one the account's
- * other paths derive from, so they stay locked until the account is bound to its new owner.
+ * so a send whose outcome is unknown still holds the owner-set lock and is settled from the chain by the tick. Every
+ * state but `bound` holds that lock (spec 018 RC-32). A version from before `home_ready` and `bound` holds it for them too.
  */
 export type RecoveryRecord = {
   chainId: number
@@ -78,14 +81,25 @@ export type RecoveryRecord = {
   /** The owners when the request was made: a change to anything but [owner] is someone else's doing. */
   ownersBefore: string[]
   requestedAt: string
-  state: 'sending' | 'waiting' | 'done' | 'taken'
+  /**
+   * `done`: the latest block shows the new passkey as the one owner, no finalized one does yet (a reorg can take it back).
+   * `home_ready`, `bound`: a finalized block does (RC-31), on the home, on every Safe of the account. `taken`: the owners are
+   * none this account had (RC-38).
+   */
+  state: 'sending' | 'waiting' | 'done' | RecoveredState | 'taken'
   /** Unix seconds, from the module; '0' while sending. */
   executeAfter: string
   txHash?: string
   /** The finalize this operator sent, once it did. */
   finalizeTx?: string
+  /** When it became `done`: one that no finalized block shows for RECOVERY_FINAL_LATE_MS is reported. */
+  doneAt?: string
+  /** The finalized block that showed it, once `home_ready` or `bound`: the Worker keeps the new owner at that height. */
+  finalBlock?: number
+  /** RC-33: the last state the Worker answered it applied; told again on every pass until it is this record's. */
+  told?: RecoveredState
   /** A request in doubt already reported to ops (kept across restarts, so the alert is sent once). */
-  reported?: 'stale' | 'reverted' | 'void'
+  reported?: 'stale' | 'reverted' | 'void' | 'not-final'
 }
 
 /** What one pass of the tick found (and did) for a relayed recovery. */
@@ -100,11 +114,17 @@ export type RecoveryStep =
   /** Sending, not seen on chain for RECOVERY_UNSETTLED_MS, and no proof it cannot land: kept, reported. */
   | { kind: 'stale' }
   | { kind: 'wait'; executeAfter: bigint }
-  /** The owners are exactly [new passkey]; `txHash` when this pass finalized. */
+  /** The wait is over and this pass may not send. */
+  | { kind: 'due' }
+  /** The owners are exactly [new passkey] in the latest block; `txHash` when this pass finalized. */
   | { kind: 'done'; txHash?: Hex }
-  /** Nothing waits and the owners are as before: cancelled. */
+  /** A finalized block, this one, shows the owners as exactly [new passkey], whoever finalized. */
+  | { kind: 'final'; block: number }
+  /** The request landed, nothing waits, and an owner the account had is still one: cancelled, whatever changed after it. */
   | { kind: 'cancelled' }
-  /** Nothing waits and the owners changed to something else than [new passkey]: someone else's doing. */
+  /** The request landed, nothing waits, and the new passkey is an owner among others. */
+  | { kind: 'changed'; owners: Address[] }
+  /** Nothing waits and no owner is one the account had, nor the new passkey: held by others. */
   | { kind: 'taken'; owners: Address[] }
   | { kind: 'foreign'; newOwners: Address[]; executeAfter: bigint }
 
@@ -139,8 +159,22 @@ export class GuardianRecoveryRelay {
     this.now = deps.now ?? Date.now
   }
 
-  read(safe: Address): Promise<GuardianRead> {
-    return readGuardian(this.deps.client as unknown as GuardianClient, safe, this.deps.registry)
+  /** `block`: everything from that one block, so the module's nonce and the owners are never of two different moments. */
+  read(safe: Address, block?: bigint): Promise<GuardianRead> {
+    const c = this.deps.client as unknown as GuardianClient
+    const at = { blockNumber: block }
+    return readGuardian(block === undefined ? c : { getCode: (a) => c.getCode({ ...a, ...at }), readContract: (a) => c.readContract({ ...a, ...at }) }, safe, this.deps.registry)
+  }
+
+  /** RC-31: a finalized block shows the new passkey's proxy as the one owner, threshold 1. That block; null when it does not, or could not be read: the next pass asks again. */
+  private async finalShows(rec: RecoveryRecord): Promise<number | null> {
+    try {
+      const { number, timestamp } = await this.deps.client.getBlock({ blockTag: 'finalized' })
+      const r = number === null ? null : safeOf(await this.read(getAddress(rec.safe) as Address, number))
+      return r && planRecovery(r, getAddress(rec.owner) as Address, timestamp).kind === 'done' ? Number(number) : null
+    } catch {
+      return null
+    }
   }
 
   /** The passkey factory holds its pinned code on this chain: the new owner can be created here. */
@@ -275,28 +309,44 @@ export class GuardianRecoveryRelay {
   }
 
   /**
-   * One pass for a relayed recovery: read the Safe, plan from the chain's time, and finalize when the wait is over. Never
-   * finalizes a request for other owners. A record still `sending` is settled from the chain first.
+   * One pass for a relayed recovery: read the Safe, plan from the chain's time, and finalize when the wait is over and `send`
+   * says so (RC-50: with the flag off the chain is read and nothing is sent). Never finalizes a request for other owners. A
+   * record still `sending` is settled from the chain first. One that finished is read like the rest until a finalized block
+   * shows it: a reorg can take the finalize back, and it is then sent again.
    */
-  async advance(rec: RecoveryRecord): Promise<RecoveryStep> {
+  async advance(rec: RecoveryRecord, send = true): Promise<RecoveryStep> {
     const safe = getAddress(rec.safe) as Address
-    const r = safeOf(await this.read(safe))
-    if (!r) return { kind: 'unread' }
+    // Before the latest block: the new passkey may have changed the owners since.
+    const finished = rec.state === 'done'
+    const before = finished ? await this.finalShows(rec) : null
+    if (before !== null) return { kind: 'final', block: before }
     let now: bigint
+    let block: bigint | null
     try {
-      now = (await this.deps.client.getBlock()).timestamp
+      const b = await this.deps.client.getBlock()
+      now = b.timestamp
+      block = b.number
     } catch {
       return { kind: 'unread' }
     }
+    if (block === null) return { kind: 'unread' }
+    const r = safeOf(await this.read(safe, block))
+    if (!r) return { kind: 'unread' }
     const plan = planRecovery(r, getAddress(rec.owner) as Address, now)
-    if (plan.kind === 'done') return { kind: 'done' }
+    if (plan.kind === 'done') {
+      const block = finished ? null : await this.finalShows(rec)
+      return block === null ? { kind: 'done' } : { kind: 'final', block }
+    }
     if (plan.kind === 'none') {
-      const same = r.owners.length === rec.ownersBefore.length && r.owners.every((o, i) => isAddressEqual(o, rec.ownersBefore[i] as Address))
-      if (!same) return { kind: 'taken', owners: r.owners }
-      // A request that lands moves the module's nonce past the one the file signed, and a cancel never moves it back: only
-      // then is "nothing waits" a cancel. With the nonce unmoved this read is behind the request (a lagging node, a
-      // reorg) or the request never landed: a `waiting` record is never released on it.
-      if (r.recoveryNonce > BigInt(rec.recoveryNonce)) return { kind: 'cancelled' }
+      // RC-38: the nonce is judged before the owners. A request that lands moves the module's nonce past the one the file
+      // signed, and a cancel never moves it back: only then did it end, and only then do the owners say how.
+      const landed = r.recoveryNonce > BigInt(rec.recoveryNonce)
+      const has = (o: string) => r.owners.some((x) => isAddressEqual(x, getAddress(o)))
+      if (landed && has(rec.owner)) return { kind: 'changed', owners: r.owners }
+      if (!rec.ownersBefore.some(has) && !has(rec.owner)) return { kind: 'taken', owners: r.owners }
+      if (landed) return { kind: 'cancelled' }
+      // With the nonce unmoved this read is behind the request (a lagging node, a reorg) or the request never landed: a
+      // `waiting` record is never released on it, and neither is one whose owners changed meanwhile (RC-28).
       if (rec.state !== 'sending') return { kind: 'unsettled' }
       // The file is no longer a guardian here (an owner revoked it) or the module is off: its signature cannot start a
       // request now. It still can once that file is a guardian again (its nonce is unspent), so the record and the lock
@@ -320,6 +370,7 @@ export class GuardianRecoveryRelay {
     }
     if (plan.kind === 'foreign') return plan
     if (plan.kind === 'wait') return { kind: 'wait', executeAfter: plan.executeAfter }
+    if (!send) return { kind: 'due' }
     const owner = recoveryPasskeyOwner(BigInt(rec.x), BigInt(rec.y), this.deps.registry)
     if (!isAddressEqual(owner.address, getAddress(rec.owner))) throw new Error('guardian-recovery: the record names another owner than its passkey')
     const call = finalizeToPasskeyCall(safe, owner, this.deps.registry)
@@ -366,6 +417,11 @@ export class GuardianRecoveryRelay {
   private sweep(): void {
     const t = this.now()
     for (const [id, p] of this.prepared) if (p.expires < t) this.prepared.delete(id)
+  }
+
+  /** RC-33: the account's prepares go with the signers that asked for them. */
+  forget(accountKey: string): void {
+    for (const [id, p] of this.prepared) if (p.accountKey === accountKey) this.prepared.delete(id)
   }
 
   /** Test hook: how many prepares are held. */

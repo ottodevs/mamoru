@@ -145,6 +145,9 @@ export async function accountFlagsFor<F extends OpsFlagName>(db: Db, flags: read
 }
 
 export function scopedOn(state: OpsFlagState, flag: OpsFlagName, account: AccountScopeRef): boolean {
+  // otto/mamoru#613 (spec 018 RC-50): without these two the passkey a recovery installs could neither sign in nor approve.
+  // The operator's inScope reads it the same way.
+  if (flag === 'guardian_recovery' && !(state.flags.second_passkey_live && scopedOn(state, 'approve_any_passkey', account))) return false
   if (state.flags[flag]) return true
   const scope = state.scopedFlags[flag]
   if (!scope) return false

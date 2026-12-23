@@ -35,7 +35,7 @@ export type PasskeysOnSafe = { chainId: number; passkeys: { owner: string; crede
 export type SecurityLevel = 0 | 1 | 2 | 3
 
 /** Why the account is at its level: the first thing missing, or 'complete'. */
-export type SecurityReason = 'recovery-waiting' | 'single-method' | 'no-second-signer' | 'no-recovery-file' | 'no-passkey-backup' | 'complete'
+export type SecurityReason = 'held-by-others' | 'recovery-waiting' | 'single-method' | 'no-second-signer' | 'no-recovery-file' | 'no-passkey-backup' | 'complete'
 
 /** One line of the checklist. */
 export type SecurityItem = { id: 'passkey' | 'second-signer' | 'recovery-file' | 'passkey-backup'; done: boolean }
@@ -110,15 +110,18 @@ export function accountSecurity(status: SecurityStatus, passkeyBackup: boolean |
   const invariant = canSign && (secondSigner || recoveryFile) && status.methods.ok
   const backup = passkeyBackup === true
   const recoveryWaiting = status.request ? { executeAfter: status.request.executeAfter } : null
-  const [level, reason]: [SecurityLevel, SecurityReason] = recoveryWaiting
-    ? [0, 'recovery-waiting']
-    : !invariant
-      ? [0, 'single-method']
-      : !(secondSigner && recoveryFile)
-        ? [1, secondSigner ? 'no-recovery-file' : 'no-second-signer']
-        : !backup
-          ? [2, 'no-passkey-backup']
-          : [3, 'complete']
+  // Spec 018 RC-38: what the owners count as says nothing when they are not this account's.
+  const [level, reason]: [SecurityLevel, SecurityReason] = status.heldByOthers
+    ? [0, 'held-by-others']
+    : recoveryWaiting
+      ? [0, 'recovery-waiting']
+      : !invariant
+        ? [0, 'single-method']
+        : !(secondSigner && recoveryFile)
+          ? [1, secondSigner ? 'no-recovery-file' : 'no-second-signer']
+          : !backup
+            ? [2, 'no-passkey-backup']
+            : [3, 'complete']
   return {
     known: true,
     level,

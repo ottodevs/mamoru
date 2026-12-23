@@ -23,6 +23,7 @@ import { backupOwnerRoutes } from './accounts/backup-owner.ts'
 import { guardianRoutes } from './accounts/guardian.ts'
 import { passkeyRef, passkeyRoutes, passkeyBackupTicked } from './accounts/passkeys.ts'
 import { recoveryRoutes } from './recovery/routes.ts'
+import { recoveryStateRoutes } from './recovery/state.ts'
 import { otherChainRoutes, type ChainFetch, type ReadGate } from './accounts/other-chains.ts'
 import { FundingGate } from './accounts/chain-funding.ts'
 import { apyRoutes } from './apy/routes.ts'
@@ -159,6 +160,8 @@ export function createApp(options: AppOptions = {}) {
   app.route('/api', feedbackRoutes(options.mattermostFetch ?? ((input, init) => fetch(input, init))))
   // Spec 006 (otto/mamoru#147): the operator's signed pull of the active engine settings.
   app.route('/', engineSettingsRoutes(now))
+  // otto/mamoru#613 (spec 018 RC-33): the operator's signed word that a recovery is home ready or bound.
+  app.route('/', recoveryStateRoutes())
 
   app.all('/api/*', (c) => apiError(c, 404, 'No such API route.'))
   // otto/mamoru#544: /kitchen is beta only (owner decision, 7 Dec 2026). wrangler.jsonc runs the Worker first for this path;

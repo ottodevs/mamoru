@@ -34,6 +34,15 @@ const asPrepared = (safe: Address, action: 'setup' | 'cancel', tx: ReturnType<ty
 const honestSetup: Built = (safe, guardian) => asPrepared(safe, 'setup', guardianSetupTx(safe, guardian!, 0n, { registry: baseRegistry }), guardian!)
 const honestCancel: Built = (safe) => asPrepared(safe, 'cancel', cancelRecoveryTx(5n, baseRegistry))
 
+/**
+ * #512 review: the setup is offered only with guardian_recovery and recovery_alert_banner covering the account; and
+ * guardian_recovery reads as off without the other two (otto/mamoru#613, spec 018 RC-50).
+ */
+const OFFERED = ['guardian_recovery', 'recovery_alert_banner', 'approve_any_passkey', 'second_passkey_live'] as const
+const offered = (h: ReturnType<typeof harness>, missing?: (typeof OFFERED)[number]) => {
+  for (const f of OFFERED) if (f !== missing) h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, 1, 't', 't', '2026-09-01T00:00:00Z', ?)").run(f, f === 'second_passkey_live' ? null : '*')
+}
+
 function world(built: { setup?: Built; cancel?: Built } = {}, at = { t: Date.parse('2026-12-04T10:00:00Z') }, liveFunds = true) {
   const seen: { path: string; method: string; body: Record<string, unknown> }[] = []
   const state: { statusOwners: string[] } = { statusOwners: [] }
@@ -48,8 +57,7 @@ function world(built: { setup?: Built; cancel?: Built } = {}, at = { t: Date.par
     return Response.json({ state: 'done', safe: ctx.address })
   }
   const h = harness(() => new Date(at.t), { env: { ...(liveFunds ? { LIVE_FUNDS: '1' } : {}), OPERATOR_URL: 'https://operator.test', OPERATOR_SECRET }, operatorFetch })
-  // #512 review: the setup is offered only with guardian_recovery and recovery_alert_banner covering the account.
-  for (const f of ['guardian_recovery', 'recovery_alert_banner']) h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, 1, 't', 't', '2026-09-01T00:00:00Z', '*')").run(f)
+  offered(h)
   return {
     h,
     seen,
@@ -196,7 +204,7 @@ describe('recovery file as guardian, Worker side (#512)', () => {
 describe('a recovery file is offered only where Mamoru runs its recovery and warns of one (#512 review)', () => {
   test('withdrawn after the challenge: the prepare and the send are refused too', async () => {
     const h = harness()
-    for (const f of ['guardian_recovery', 'recovery_alert_banner']) h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, 1, 't', 't', '2026-09-01T00:00:00Z', '*')").run(f)
+    offered(h)
     const res = await register(h, PASSKEY_A)
     const cookie = sessionCookie(res)
     const acc = (await res.json()) as { accountKey: string }
@@ -210,10 +218,10 @@ describe('a recovery file is offered only where Mamoru runs its recovery and war
     }
   })
 
-  test('without guardian_recovery or recovery_alert_banner covering the account, the challenge is refused', async () => {
-    for (const keep of ['guardian_recovery', 'recovery_alert_banner']) {
+  test('without any one of the switches it needs covering the account, the challenge is refused', async () => {
+    for (const missing of OFFERED) {
       const h = harness()
-      h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, 1, 't', 't', '2026-09-01T00:00:00Z', '*')").run(keep)
+      offered(h, missing)
       const res = await register(h, PASSKEY_A)
       const cookie = sessionCookie(res)
       const acc = (await res.json()) as { accountKey: string }
@@ -295,6 +303,8 @@ describe('security panel round 2, Worker side', () => {
 
   test("an owner Mamoru does not know is never counted; a second passkey's key is kept once it is on the Safe, recorded or read from chain", async () => {
     const w = world()
+    // With second passkeys off: it approves nothing yet.
+    w.h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('second_passkey_live', 0, 't', 't', '2026-09-02T00:00:00Z', NULL)").run()
     const o = await w.owner()
     const proxy = passkeyOwner(BigInt(PASSKEY_B.x), BigInt(PASSKEY_B.y)).address
     const body = { credentialId: PASSKEY_B.credentialId, x: PASSKEY_B.x, y: PASSKEY_B.y }

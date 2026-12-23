@@ -40,12 +40,14 @@ export const securityCopy = {
     'no-recovery-file': 'Two ways to sign. Add a recovery method in case both are lost.',
     'no-passkey-backup': 'Two ways to sign and a recovery method. Back up your passkey to finish.',
     complete: 'Two ways to sign, a recovery method, and your passkey backed up.',
+    'held-by-others': 'After a recovery, your account ended with owners Mamoru does not know. Contact support.',
   } satisfies Record<SecurityReason, string>,
   // The frame note.
   noteUrgentKicker: 'At risk',
   noteSoftKicker: 'Security',
   noteUrgent: 'Your account has one way to sign. Add another signer or a recovery method.',
   noteWaiting: 'A recovery of your account is waiting. If you did not start it, cancel it.',
+  noteHeld: 'Your account has owners Mamoru does not know. Contact support.',
   noteSoft: 'Add one more method to protect your account.',
   review: 'Review',
   notNow: 'Not now',
@@ -199,7 +201,7 @@ export function SecurityNotice({ sec, onOpen }: { sec: AccountSecurity | undefin
     <>
       <span className={`wc-note-k${urgent ? ' sec-k-urgent' : ''}`}>{urgent ? securityCopy.noteUrgentKicker : securityCopy.noteSoftKicker}</span>
       <span className="sec-note" data-notice={kind}>
-        <span className="sec-note-text">{sec.recoveryWaiting ? securityCopy.noteWaiting : urgent ? securityCopy.noteUrgent : securityCopy.noteSoft}</span>
+        <span className="sec-note-text">{sec.reason === 'held-by-others' ? securityCopy.noteHeld : sec.recoveryWaiting ? securityCopy.noteWaiting : urgent ? securityCopy.noteUrgent : securityCopy.noteSoft}</span>
         <button type="button" className="chipbtn sec-review" onClick={onOpen} data-testid="security-review">
           {securityCopy.review}
         </button>

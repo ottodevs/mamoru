@@ -3,6 +3,8 @@ import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, getAddres
 import type { AccountContext, Address, OwnerResponse, PasskeyOwner, SignInChallenge } from '@mamoru/domain'
 import { addOwnerTx, ownersAfterAdd, ownersAfterRemove, prevOwnerOf, removeOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
 import { cancelRecoveryTx } from '@mamoru/account/guardian'
+import { RECOVERY_STATE_PATH, type RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
+import { opsRequestSignature } from '@mamoru/operator-auth'
 import { approvalSignature, approves, approvingSigner, passkeyOwner, proofKey, SIGNER_FACTORY, SIGNER_SINGLETON, signerFactoryAbi, verifyApproval } from '@mamoru/account/passkey-owner'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { passkeyPublicKey } from '../../../../packages/scenarios/webauthn/index.ts'
@@ -272,6 +274,17 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
       h.db.raw
         .query('INSERT INTO guardian_recovery_challenges (nonce, account_key, guardian, new_owner, credential_id, passkey_x, passkey_y, issued_at, expires_at, used_at, bound_at, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(`n-${k.credentialId}`.padEnd(43, '0').slice(0, 43), accountKey, zeroAddress, k.proxy, k.credentialId, k.x, k.y, 'x', now.getTime(), now.getTime(), bound ? now.toISOString() : null, bound ? now.toISOString() : null)
+    },
+    /**
+     * The operator says the recovery to `k` is `state` (spec 018 RC-33), signed as it signs it. `over`: fields of the message
+     * said otherwise; `sent`: the body that arrives instead of the signed one; `late`: how many seconds ago it was signed.
+     */
+    async told(k: Key, state: RecoveryStateMessage['state'] = 'bound', o: { over?: Record<string, unknown>; sent?: string; late?: number; secret?: string; origin?: string } = {}) {
+      const body = JSON.stringify({ accountKey: id.accountKey, chainId: 8453, safe: homeAddress, newOwner: k.proxy, state, block: 100, ...o.over })
+      const ts = Math.floor(now.getTime() / 1000) - (o.late ?? 0)
+      const sig = await opsRequestSignature(o.secret ?? String(h.env.OPERATOR_SECRET), RECOVERY_STATE_PATH, body, ts)
+      const res = await h.app.request(`${ORIGIN}${RECOVERY_STATE_PATH}`, { method: 'POST', body: o.sent ?? body, headers: { origin: o.origin ?? ORIGIN, 'content-type': 'application/json', 'x-mamoru-sig': sig, 'x-mamoru-ts': String(ts) } }, h.env)
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> }
     },
     /** One sign-in with `k`; what it cost in statements and chain reads. */
     async signIn(k: Key, shape: { signCount?: number; as?: string; challenge?: string } = {}, ip = '203.0.113.7') {

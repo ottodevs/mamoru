@@ -180,6 +180,27 @@ export function recoveredHoldsRule(r: Extract<GuardianRead, { kind: 'safe' }>, o
   )
 }
 
+/**
+ * Spec 018 RC-31: the two states of a recovery that the operator decides from finalized blocks and tells the Worker.
+ * `home_ready`: the home's one owner is the new passkey's proxy, threshold 1. `bound`: so is every other Safe's of the account.
+ */
+export type RecoveredState = 'home_ready' | 'bound'
+
+/** RC-33: where the operator tells them, again until the Worker answers that it applied them (signed: @mamoru/operator-auth opsRequestSignature). */
+export const RECOVERY_STATE_PATH = '/api/internal/recovery-state'
+/** `block`: the finalized one that showed the home's one owner is `newOwner`. */
+export type RecoveryStateMessage = { accountKey: string; chainId: number; safe: Address; newOwner: Address; state: RecoveredState; block: number }
+
+/** That message as it arrives; null when any field is not what it must be. */
+export function parseRecoveryState(raw: unknown): RecoveryStateMessage | null {
+  const m = raw as Record<string, unknown> | null
+  if (typeof m !== 'object' || m === null) return null
+  const safe = addressOrNull(m.safe)
+  const newOwner = addressOrNull(m.newOwner)
+  if (typeof m.accountKey !== 'string' || !m.accountKey || !Number.isSafeInteger(m.chainId) || !Number.isSafeInteger(m.block) || (m.block as number) <= 0 || !safe || !newOwner || (m.state !== 'home_ready' && m.state !== 'bound')) return null
+  return { accountKey: m.accountKey, chainId: m.chainId as number, safe, newOwner, state: m.state, block: m.block as number }
+}
+
 /** An address as it travels, checksummed; null when it is not one. */
 export function addressOrNull(raw: unknown): Address | null {
   return typeof raw === 'string' && isAddress(raw, { strict: false }) ? (getAddress(raw) as Address) : null

@@ -10,7 +10,7 @@ import { ownerRpcUrls } from '../../src/api/accounts/safe-owners.ts'
 import { heldOf, renewalEpoch, sessionsUnder } from '../../src/api/accounts/session-owners.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { linkHash } from '../../src/api/auth/support-link.ts'
-import { bindRecovered, credentialFree, nameNewPasskey } from '../../src/api/recovery/binding.ts'
+import { credentialFree, nameNewPasskey } from '../../src/api/recovery/binding.ts'
 import { register } from './helpers.ts'
 import { approval, K1, K2, K3, SHARED, world, type Key } from './second-passkey-world.ts'
 
@@ -183,13 +183,16 @@ describe('who signs in', () => {
     for (const [k, n] of [[K2, 4], [K1, 41], [K2, 0]] as [Key, number][]) expect((await w.signIn(k, { signCount: n })).body).toEqual(FAILED)
   })
 
-  test('a recovery that finished: its passkey signs in and is bound, the one it replaced does not; not while another owner is there', async () => {
+  test('a recovery that finished: its passkey signs in once the operator says so, the one it replaced does not', async () => {
     const w = world()
     await w.open([SHARED, K3.proxy])
     w.recovery(K3)
     w.flag('second_passkey_live')
     expect((await w.signIn(K3)).status).toBe(401)
     w.chain[8453] = { owners: [K3.proxy], nonce: 4n }
+    expect((await w.signIn(K3)).status).toBe(401)
+    expect(w.h.db.raw.query('SELECT bound_at FROM guardian_recovery_challenges').get()).toEqual({ bound_at: null })
+    expect((await w.told(K3)).status).toBe(200)
     expect((await w.signIn(K3)).status).toBe(200)
     expect(w.h.db.raw.query('SELECT bound_at FROM guardian_recovery_challenges').get()).toEqual({ bound_at: w.now().toISOString() })
     expect((await w.signIn(K1)).body).toEqual(FAILED)
@@ -205,7 +208,7 @@ describe('who signs in', () => {
     const second = (n: string) => w.h.db.raw.query("INSERT INTO guardian_recovery_challenges (nonce, account_key, guardian, issued_at, expires_at, used_at) VALUES (?, ?, ?, 'x', 0, ?)").run(n, w.id.accountKey, zeroAddress, w.now().getTime())
     const name = (k: Key, n: string) => nameNewPasskey(w.h.db, w.id.accountKey, n, { guardian: zeroAddress, newOwner: k.proxy, credentialId: k.credentialId, x: k.x, y: k.y, prepareId: 'p' })
     const named = () => w.h.db.raw.query('SELECT nonce FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL').values(K3.credentialId).flat()
-    expect((await w.signIn(K3)).status).toBe(200)
+    expect([(await w.told(K3)).status, (await w.signIn(K3)).status]).toEqual([200, 200])
     // Removed while that recovery is still the latest: a second one may not name it, and the table itself refuses two.
     w.chain[8453] = { owners: [SHARED], nonce: 5n }
     second(n2)
@@ -213,10 +216,10 @@ describe('who signs in', () => {
     // Another recovery finished in between, which unbinds it: the second one takes the name over from the first.
     second(n3)
     expect(await name(K2, n3)).toBe(true)
-    await bindRecovered(w.h.db, w.id.accountKey, n3, false, w.now().toISOString())
+    expect((await w.told(K2)).status).toBe(200)
     expect([await credentialFree(w.h.db, w.id.accountKey, K3.credentialId, n2), await name(K3, n2), named()]).toEqual([true, true, [n2]])
     w.chain[8453] = { owners: [K3.proxy], nonce: 6n }
-    expect((await w.signIn(K3)).status).toBe(200)
+    expect([(await w.told(K3)).status, (await w.signIn(K3)).status]).toEqual([200, 200])
     expect(w.h.db.raw.query('SELECT nonce FROM guardian_recovery_challenges WHERE bound_at IS NOT NULL').values().flat()).toEqual([n2])
     expect(w.h.db.raw.query(auditQuery()).all()).toEqual([])
   })
@@ -237,7 +240,7 @@ describe('a recovery asked for twice with the same new passkey', () => {
     // The table refuses a second name whoever writes it.
     expect(() => w.h.db.raw.query('UPDATE guardian_recovery_challenges SET new_owner = ? WHERE nonce != ?').run(K3.proxy, n2)).toThrow('UNIQUE constraint failed')
     w.chain[8453] = { owners: [K3.proxy], nonce: 5n }
-    expect([(await w.signIn(K3)).status, (await w.signIn(K1)).status]).toEqual([200, 401])
+    expect([(await w.told(K3)).status, (await w.signIn(K3)).status, (await w.signIn(K1)).status]).toEqual([200, 200, 401])
   })
 })
 

@@ -71,6 +71,15 @@ describe('account security level', () => {
     expect(r.recoveryWaiting).toEqual({ executeAfter: '1765000000' })
   })
 
+  test('spec 018 RC-38: owners that are not this account\'s are L0 and say so, whatever they would count as, also while a recovery waits', () => {
+    const full = { owners: [WALLET, SIGNER], guardians: [FILE] }
+    const request = { newOwners: [WALLET], newThreshold: '1', approvals: '1', executeAfter: '1765000000' }
+    for (const s of [status(full), status({ ...full, request })]) {
+      const r = level({ ...s, heldByOthers: true }, true)
+      expect([r.level, r.reason]).toEqual([0, 'held-by-others'])
+    }
+  })
+
   test('a guardian that is also an owner, or a module turned off, is no recovery file', () => {
     expect(level(status({ owners: [WALLET, SIGNER], guardians: [WALLET] })).recoveryFile).toBe(false)
     expect(level(status({ guardians: [FILE], moduleEnabled: false, methods: { signing: 1, recovery: 0, ok: false } })).level).toBe(0)

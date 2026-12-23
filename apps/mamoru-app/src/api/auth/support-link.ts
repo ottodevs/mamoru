@@ -14,7 +14,7 @@ import { backupFlagsOf, constantTimeEqual, sha256 } from './webauthn.ts'
 import { ownCredentialState } from '../recovery/binding.ts'
 import { secondPasskeyLive } from '../accounts/approver.ts'
 import { sessionEpochOf } from '../accounts/session-owners.ts'
-import { advanceSigner, epochFor, recordSignIn, signerOf, tryAgain } from './signer.ts'
+import { epochFor, recordSignIn, signerOf, signingKey, tryAgain } from './signer.ts'
 
 // otto/mamoru#488: support sign-in link. A security key that keeps no resident passkey is invisible to the normal
 // sign-in, which asks the browser for any passkey of this site (allowCredentials: []). /ops issues a one-time link for
@@ -135,7 +135,7 @@ supportSignIn.post('/signin', async (c) => {
   // signs in. One statement whatever the outcome.
   const state = ownersDecide ? null : await ownCredentialState(db, linked?.account_key ?? '', a.credentialId)
   const row = state ? (linked && !state.replaced && !state.ambiguous ? linked : null) : (signer?.row ?? null)
-  const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row, signer ? advanceSigner(db, signer, !read?.unread) : undefined)
+  const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row, signer ? signingKey(db, signer, !read?.unread) : undefined)
   // The owners could not be read (signer.ts): the link keeps its attempts.
   if (read?.unread === 'all' || (read?.unread === 'home' && !why)) return tryAgain(c)
 

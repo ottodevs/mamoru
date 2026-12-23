@@ -155,8 +155,15 @@ describe('environment scope of the recovery flags (otto/mamoru#493)', () => {
     for (const f of ['account_security', 'recovery_alert_banner', 'recovery_kit_copy', 'guardian_recovery']) scoped(db, f, 'beta')
     expect(await accountFlagsFor(db, ['account_security', 'recovery_alert_banner', 'recovery_kit_copy'], beta)).toEqual({ account_security: true, recovery_alert_banner: true, recovery_kit_copy: true })
     expect(await accountFlagsFor(db, ['account_security', 'recovery_alert_banner', 'recovery_kit_copy'], prod)).toEqual({ account_security: false, recovery_alert_banner: false, recovery_kit_copy: false })
+    // Spec 018 RC-50: refused until the passkey it installs can sign in and approve for that account.
+    expect(await guardianRecoveryFor(db, beta)).toBe(false)
+    scoped(db, 'approve_any_passkey', `${beta.accountKey},${prod.accountKey}`)
+    expect(await guardianRecoveryFor(db, beta)).toBe(false)
+    db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('second_passkey_live', 1, 'ot', 'test', 'x', NULL)").run()
     expect(await guardianRecoveryFor(db, beta)).toBe(true)
     expect(await guardianRecoveryFor(db, prod)).toBe(false)
+    scoped(db, 'approve_any_passkey', prod.accountKey)
+    expect((await accountFlagsFor(db, ['guardian_recovery'], beta)).guardian_recovery).toBe(false)
   })
 
   test('an account without its environment, `prod`, or a flag that moves funds, never widens by environment', async () => {

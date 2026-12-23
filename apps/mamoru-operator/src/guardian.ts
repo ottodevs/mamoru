@@ -131,6 +131,11 @@ export class GuardianRelay {
     this.now = deps.now ?? Date.now
   }
 
+  /** Spec 018 RC-33: the account's prepares go with the signers that asked for them. */
+  forget(accountKey: string): void {
+    for (const [id, p] of this.prepared) if (p.accountKey === accountKey) this.prepared.delete(id)
+  }
+
   private read(safe: Address): Promise<GuardianRead> {
     return readGuardian(this.deps.client as unknown as GuardianClient, safe, this.deps.registry)
   }
