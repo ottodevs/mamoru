@@ -1,6 +1,7 @@
 // otto/mamoru#587: what a closed or failed passkey prompt is, and the one place that tells the app about it.
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react'
 import { PasskeyError } from './passkey.ts'
+import { readLock } from './lock.ts'
 import { cameFromPrompt, isPasskeyCancel } from './passkey-sign.ts'
 
 /** What the dialog shows: a closed prompt, or a passkey that failed. `plain`: the message is the app's own wording. */
@@ -61,10 +62,11 @@ export function usePasskeyReporter() {
     }
   }, [forget])
   const report = useCallback((n: PasskeyNotice, guard: () => boolean = () => true) => {
-    if (!live.current) return
+    // Locked is a state: a prompt that ends after the lock reports nothing.
+    if (!live.current || readLock() !== null) return
     const posted: PasskeyNotice = reportPasskeyProblem({
       ...n,
-      ...(n.retry ? { retry: () => (live.current && guard() ? n.retry!() : clearPasskeyProblem(posted)) } : {}),
+      ...(n.retry ? { retry: () => (live.current && readLock() === null && guard() ? n.retry!() : clearPasskeyProblem(posted)) } : {}),
     })
     mine.current.push(posted)
   }, [])
@@ -91,3 +93,11 @@ export function usePasskeyNotice(): PasskeyNotice | null {
     () => null,
   )
 }
+
+export type ScreenState = { where: string; account: string | null; lock: boolean }
+
+/**
+ * Whether a change of page, account or lock ends the screen a dialog was opened from. The account going from one key to
+ * another, or to none, does; none to a key (the session that arrives after the second way in) does not.
+ */
+export const endsScreen = (before: ScreenState, now: ScreenState): boolean => before.where !== now.where || (before.account !== null && before.account !== now.account) || before.lock !== now.lock

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { PasskeyError } from './passkey.ts'
-import { askedFor, isPasskeyCancel, signOwnerTx, storedCredential } from './passkey-sign.ts'
+import { askedFor, isPromptCancel, signOwnerTx, storedCredential } from './passkey-sign.ts'
 import { promptProblemOf, usePasskeyReporter } from './passkey-problem.ts'
 
 const USDC_DECIMALS = 6
@@ -28,7 +28,7 @@ export function isAddress(s: string): s is Hex0x {
 }
 
 export function errorText(e: unknown): string {
-  if (isPasskeyCancel(e)) return flowCopy.cancelled
+  if (isPromptCancel(e)) return flowCopy.cancelled
   if (e instanceof ApiRequestError || e instanceof PasskeyError) return e.message
   return e instanceof Error && e.message ? e.message : flowCopy.apiFailed
 }

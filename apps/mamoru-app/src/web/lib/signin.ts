@@ -1,7 +1,7 @@
 import type { SessionView, SignInChallenge } from '@mamoru/domain'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
 import { base64url, labelPasskey, PasskeyError } from './passkey.ts'
-import { base64urlDecode, inPrompt, isPasskeyCancel, knownCredentials, rememberCredential } from './passkey-sign.ts'
+import { base64urlDecode, inPrompt, isPromptCancel, knownCredentials, rememberCredential } from './passkey-sign.ts'
 
 export const signInCopy = {
   link: 'I already have an account',
@@ -34,7 +34,7 @@ export type SignInProblem = { kind: 'cancelled' | 'refused' | 'limited' | 'unsup
 
 /** What went wrong, in the app's words. A closed prompt and "no passkey here" are the same error to the browser. */
 export function signInProblem(e: unknown): SignInProblem {
-  if (isPasskeyCancel(e)) return { kind: 'cancelled', message: signInCopy.cancelled }
+  if (isPromptCancel(e)) return { kind: 'cancelled', message: signInCopy.cancelled }
   if (e instanceof PasskeyError) return { kind: 'unsupported', message: e.message }
   if (e instanceof ApiRequestError && e.status === 429) return { kind: 'limited', message: signInCopy.limited }
   if (e instanceof ApiRequestError && e.status === 401) return { kind: 'refused', message: signInCopy.refused }

@@ -4,6 +4,9 @@ import type { ApiClient } from '../../src/web/api/client.ts'
 import { PasskeyProblemDialog, passkeyProblemCopy } from '../../src/web/components/passkey-problem.tsx'
 import { PasskeyError } from '../../src/web/lib/passkey.ts'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { endsScreen } from '../../src/web/lib/passkey-problem.ts'
+import { errorText } from '../../src/web/lib/owner-flow.ts'
+import { signInProblem } from '../../src/web/lib/signin.ts'
 import { clearPasskeyProblem, currentPasskeyProblem, passkeyProblemOf, promptProblemOf, usePasskeyReporter, reportPasskeyProblem, type PasskeyNotice, type PasskeyStep } from '../../src/web/lib/passkey-problem.ts'
 import { signInWithPasskey } from '../../src/web/lib/signin.ts'
 import { inPrompt, signOwnerTx } from '../../src/web/lib/passkey-sign.ts'
@@ -193,5 +196,27 @@ describe('only the passkey prompt opens the dialog', () => {
     const have = render(<PasskeyProblemDialog problem={{ kind: 'failed', message: 'x' }} step="create" alt={{ label: 'Sign in', run: () => {} }} onClose={() => {}} />)
     expect(have.html).toContain('passkey-problem-alt')
     expect(have.html).not.toContain('passkey-problem-retry')
+  })
+})
+
+describe('round 2 of #636', () => {
+  const aborted = () => new DOMException('The user aborted a request.', 'AbortError')
+  test('"Passkey closed" only for what came out of the prompt: a request aborted after the signature says what it is', async () => {
+    expect(errorText(aborted())).not.toContain('Passkey closed')
+    expect(signInProblem(aborted()).kind).toBe('failed')
+    expect(errorText(closed())).toContain('Passkey closed')
+    const fromPrompt = await inPrompt(async () => {
+      throw aborted()
+    }).catch((e: unknown) => e)
+    expect(errorText(fromPrompt)).toContain('Passkey closed')
+    expect(signInProblem(fromPrompt).kind).toBe('cancelled')
+  })
+  test('a session arriving after the second way in keeps the dialog; one key to another, or to none, ends the screen', () => {
+    const at = { where: '/', account: null as string | null, lock: false }
+    expect(endsScreen(at, { ...at, account: 'acct_a' })).toBe(false)
+    expect(endsScreen({ ...at, account: 'acct_a' }, { ...at, account: 'acct_b' })).toBe(true)
+    expect(endsScreen({ ...at, account: 'acct_a' }, { ...at, account: null })).toBe(true)
+    expect(endsScreen(at, { ...at, where: '/history' })).toBe(true)
+    expect(endsScreen(at, { ...at, lock: true })).toBe(true)
   })
 })

@@ -4,7 +4,7 @@ import { useEffect, useRef } from 'react'
 import { useRouterState } from '@tanstack/react-router'
 import { useSession } from '../api/queries.ts'
 import { useLock } from '../lib/lock.ts'
-import { clearPasskeyProblem, usePasskeyNotice, type PasskeyProblem, type PasskeyStep } from '../lib/passkey-problem.ts'
+import { clearPasskeyProblem, endsScreen, usePasskeyNotice, type PasskeyProblem, type PasskeyStep } from '../lib/passkey-problem.ts'
 import { Modal } from './ui.tsx'
 
 export { passkeyProblemOf, type PasskeyProblem } from '../lib/passkey-problem.ts'
@@ -42,6 +42,18 @@ export function PasskeyProblemDialog({ problem, onClose, onRetry, step = 'securi
   // The control that had the focus when this opened: the retry starts a prompt from it, and it may be busy (off) by then.
   // One tap runs the retry once, however fast the second one comes (the dialog goes on the next render).
   const tapped = useRef(false)
+  // A new problem in a dialog that stays mounted gets a new <dialog>: the close event of the one a Try again just closed
+  // arrives late and would otherwise close the new one (the host does the same with its key).
+  const last = useRef(problem)
+  const gen = useRef(0)
+  if (problem !== last.current) {
+    last.current = problem
+    if (problem) gen.current++
+  }
+  // A caller that stays mounted (the Security panel) shows the next problem in this same dialog: one more tap is allowed.
+  useEffect(() => {
+    tapped.current = false
+  }, [problem])
   const canRetry = !!onRetry && !(problem?.kind === 'failed' && problem.final)
   const opener = useRef<Element | null>(typeof document === 'undefined' ? null : document.activeElement)
   const keepFocus = () =>
@@ -57,7 +69,7 @@ export function PasskeyProblemDialog({ problem, onClose, onRetry, step = 'securi
       }
     }, 60)
   return (
-    <Modal open={!!problem} onClose={onClose} title={cancelled ? passkeyProblemCopy.cancelledTitle : passkeyProblemCopy.failedTitle}>
+    <Modal key={gen.current} open={!!problem} onClose={onClose} title={cancelled ? passkeyProblemCopy.cancelledTitle : passkeyProblemCopy.failedTitle}>
       <div className="grid gap-3" data-testid="passkey-problem" data-kind={problem?.kind} data-step={step}>
         <p className="m-0">{lead}</p>
         <p className="m-0 text-[0.85rem] text-muted">{hint}</p>
@@ -119,10 +131,15 @@ export function PasskeyProblemHost() {
   useEffect(() => {
     const before = seen.current
     seen.current = { where, account, lock }
-    if (before.where !== where || before.account !== account || before.lock !== lock) clearPasskeyProblem()
+    // The account going from one key to another, or to none, ends the screen; none to a key (a session that arrives after
+    // the second way in) does not. A lock is a state, not only a change: see the render below.
+    if (endsScreen(before, { where, account, lock })) clearPasskeyProblem()
   }, [where, account, lock])
+  useEffect(() => {
+    if (lock && n) clearPasskeyProblem(n)
+  }, [lock, n])
   // Nothing painted while no report is open (the signed-out pages stay as they were).
-  if (!n) return null
+  if (!n || lock) return null
   // One dialog per report: a Try again that fails again opens a new one, so the old one's late close event cannot close it.
   return <PasskeyProblemDialog key={n.id} problem={n.problem} step={n.step} {...(n.lead ? { lead: n.lead } : {})} {...(n.hint ? { hint: n.hint } : {})} {...(n.alt ? { alt: n.alt } : {})} onClose={() => clearPasskeyProblem(n)} {...(n.retry ? { onRetry: n.retry } : {})} />
 }

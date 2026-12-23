@@ -326,7 +326,9 @@ describe('sign in', () => {
     expect(refused.text).not.toContain('Sign-in failed.')
   })
   test('errors map to a kind: cancelled, refused, rate limited, unsupported, anything else', () => {
-    expect(signInProblem(new DOMException('x', 'AbortError')).kind).toBe('cancelled')
+    expect(signInProblem(new DOMException('x', 'NotAllowedError')).kind).toBe('cancelled')
+    // otto/mamoru#587: an AbortError that did not come out of the prompt (a request) is not a closed prompt.
+    expect(signInProblem(new DOMException('x', 'AbortError')).kind).toBe('failed')
     expect(signInProblem(new ApiRequestError(401, null)).kind).toBe('refused')
     expect(signInProblem(new ApiRequestError(429, { error: 'slow' }))).toEqual({ kind: 'limited', message: 'Too many attempts. Wait a few minutes and try again.' })
     expect(signInProblem(new PasskeyError('no passkeys here'))).toEqual({ kind: 'unsupported', message: 'no passkeys here' })

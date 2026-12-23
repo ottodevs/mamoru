@@ -18,7 +18,7 @@ test.skip(process.env.MAMORU_FIXTURE_SERVER !== '1', 'needs the fixture dev serv
  */
 async function scriptPrompts(page: Page) {
   await page.addInitScript(() => {
-    const w = window as unknown as { __passkey?: string; __queue: string[]; __prompts: string[] }
+    const w = window as unknown as { __passkey?: string; __queue: string[]; __prompts: string[]; __release?: () => void }
     w.__prompts = []
     w.__queue = []
     const buf = (...b: number[]) => new Uint8Array(b).buffer
@@ -28,6 +28,7 @@ async function scriptPrompts(page: Page) {
       const m = w.__queue.length ? w.__queue.shift() : w.__passkey
       if (m === 'closed') return Promise.reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError'))
       if (m === 'failed') return Promise.reject(new DOMException('The user attempted to register an authenticator that contains one of the credentials already registered.', 'InvalidStateError'))
+      if (m === 'hold') return new Promise((_, reject) => { w.__release = () => reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError')) })
       if (m === 'unknown') return Promise.reject(new DOMException('An unknown error occurred while talking to the credential manager.', 'UnknownError'))
       if (m === 'fake') return Promise.resolve({ id: 'fixture', rawId: buf(1, 2, 3), response: { authenticatorData: buf(1), clientDataJSON: buf(2), signature: buf(3) } })
       return null
@@ -246,4 +247,45 @@ test('sign: the dialog goes when the session ends under it, it does not outlive 
   await expect(page.getByTestId('signin').or(page.getByTestId('onboarding'))).toBeVisible()
   await expect(page.getByTestId('passkey-problem')).toHaveCount(0)
   expect(await prompts(page)).toBe(before)
+})
+
+// Round 2 of #636.
+
+test('sign: a prompt that ends after the app locked opens no dialog over the lock screen', async ({ page, context }) => {
+  await scriptPrompts(page)
+  await page.addInitScript(() => localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', 'Zml4dHVyZQ'))
+  await page.goto('/')
+  const sign = page.getByTestId('start')
+  await sign.getByRole('button', { name: 'Sign' }).click()
+  await expect(page.getByTestId('sign-scope')).toBeVisible()
+  // The passkey prompt stays open ...
+  await queue(page, 'hold')
+  await sign.getByRole('button', { name: 'Sign' }).click()
+  await expect.poll(() => prompts(page)).toBe(1)
+  // ... the app locks (another tab, or the idle lock) ...
+  const other = await context.newPage()
+  await other.goto('/')
+  await other.evaluate(() => localStorage.setItem('mamoru:lock', JSON.stringify({ accountKey: 'acct_fixture_01', at: Date.now(), id: 'lock-587' })))
+  await expect(page.getByTestId('lock-screen').or(page.getByRole('heading', { name: /locked/i }))).toBeVisible()
+  // ... and then the prompt is closed: no dialog above the lock screen.
+  await page.evaluate(() => (window as unknown as { __release: () => void }).__release())
+  await page.waitForTimeout(800)
+  await expect(page.getByTestId('passkey-problem')).toHaveCount(0)
+})
+
+test('the Security panel: a second Try again in the same dialog still runs', async ({ page }) => {
+  await scriptPrompts(page)
+  await page.addInitScript(() => localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', 'Zml4dHVyZQ'))
+  await page.goto('/?security=l0')
+  await page.getByTestId('security-review').first().click()
+  await mode(page, 'closed')
+  await page.locator('dialog[open]').getByTestId('security-add-passkey').click()
+  const dialog = page.getByTestId('passkey-problem')
+  await expect(dialog).toBeVisible()
+  const before = await prompts(page)
+  await page.getByTestId('passkey-problem-retry').click()
+  await expect.poll(() => prompts(page)).toBe(before + 1)
+  await expect(dialog).toBeVisible()
+  await page.getByTestId('passkey-problem-retry').click()
+  await expect.poll(() => prompts(page)).toBe(before + 2)
 })

@@ -85,6 +85,12 @@ export async function inPrompt<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * A closed prompt, for the words "Passkey closed": a NotAllowedError, or an AbortError that came out of the prompt. An
+ * AbortError from a request (after the signature went out) is not one.
+ */
+export const isPromptCancel = (e: unknown): boolean => isPasskeyCancel(e) && ((e as DOMException).name === 'NotAllowedError' || cameFromPrompt(e))
+
 export const cameFromPrompt = (e: unknown): boolean => !!e && typeof e === 'object' && fromPrompt.has(e)
 
 /** The owner closed the passkey prompt or it timed out. Not an error worth alarming about. */
