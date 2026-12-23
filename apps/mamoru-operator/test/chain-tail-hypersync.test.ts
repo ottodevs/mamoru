@@ -426,7 +426,7 @@ describe('rate limits and fallback', () => {
     c.head = 1_002n
     await tail.tick()
     expect(limiter.room(now)).toBe(0)
-    expect(tail.near(1_003n)).toBe(false)
+    expect(tail.near(1_003n, toSafe, 1_001n)).toBe(false)
     const q = hs.queries.length
     c.head = 1_004n
     await tail.tick()
@@ -450,7 +450,7 @@ describe('rate limits and fallback', () => {
     c.head = 1_001n
     await tail.tick()
     expect(t.room!()).toBe(1)
-    expect(tail.near(1_002n)).toBe(false)
+    expect(tail.near(1_002n, toSafe, 1_001n)).toBe(false)
   })
 
   test('otto/mamoru#614: beside the loop at three ticks a minute of four, a request a period of blocks ahead still catches up', async () => {
@@ -458,6 +458,7 @@ describe('rate limits and fallback', () => {
     let now = 5_000_000
     const { t, hs } = transportOver(c, { rpm: TAIL_HYPERSYNC_RPM, now: () => now })
     const { tail } = tailOver(c, t, { now: () => now, periodMs: 20_000 })
+    tail.learn(toSafe, 1_001n)
     const at = async (ms: number, head: bigint) => {
       now = 5_000_000 + ms
       c.head = head
@@ -471,10 +472,10 @@ describe('rate limits and fallback', () => {
     expect(t.room!()).toBe(1)
     expect(t.room!(20_000)).toBe(2)
     // Base makes a block every 0.2 s: 75 in the 15 s since the last tick, more than the 64 blocks it used to wait for.
-    expect(tail.near(1_275n)).toBe(true)
+    expect(tail.near(1_275n, toSafe, 1_001n)).toBe(true)
     // Two periods ahead at most.
-    expect(tail.near(1_400n)).toBe(true)
-    expect(tail.near(1_401n)).toBe(false)
+    expect(tail.near(1_400n, toSafe, 1_001n)).toBe(true)
+    expect(tail.near(1_401n, toSafe, 1_001n)).toBe(false)
     c.head = 1_275n
     const q = hs.queries.length
     await tail.catchUp(2_500)
@@ -482,10 +483,91 @@ describe('rate limits and fallback', () => {
     expect(tail.stats().cursor).toBe('1275')
     // The share is spent: the next request ahead goes to the providers, and the loop's tick still has its request.
     now += 3_000
-    expect(tail.near(1_290n)).toBe(false)
+    expect(tail.near(1_290n, toSafe, 1_001n)).toBe(false)
     await at(75_000, 1_375n)
     expect(tail.stats().errors.budget).toBe(0)
     expect(tail.stats().cursor).toBe('1375')
+  })
+
+  test('otto/mamoru#614: no catch-up for a request the tail would not answer with its cursor there', async () => {
+    const c = chain(1_000n)
+    let now = 5_000_000
+    const { t } = transportOver(c, { rpm: TAIL_HYPERSYNC_RPM, now: () => now })
+    const { tail } = tailOver(c, t, { now: () => now, periodMs: 20_000 })
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    now += 20_000
+    c.head = 1_100n
+    await tail.tick()
+    now += 5_000
+    expect(tail.near(1_120n, toSafe, 1_001n)).toBe(true)
+    // Below the window: the providers answer it whatever the cursor says.
+    expect(tail.near(1_120n, toSafe, 10n)).toBe(false)
+    // A selection the tail never read.
+    expect(tail.near(1_120n, { ...toSafe, address: [`0x${'9'.repeat(40)}`] } as Selection, 1_001n)).toBe(false)
+  })
+
+  test('otto/mamoru#614: catch-ups right after the first tick leave every later tick of the loop its request', async () => {
+    const c = chain(1_000n)
+    let now = 5_000_000
+    const { t } = transportOver(c, { rpm: TAIL_HYPERSYNC_RPM, now: () => now })
+    const { tail } = tailOver(c, t, { now: () => now, periodMs: 20_000 })
+    tail.learn(toSafe, 1_001n)
+    await tail.tick()
+    let next = now + 20_000
+    let caught = 0
+    // A request every 2 s for four minutes, the loop beside it as `catchUp` moves it.
+    for (let i = 0; i < 120; i++) {
+      now += 2_000
+      c.head = 1_000n + BigInt(i + 1) * 10n
+      if (now >= next) {
+        await tail.tick()
+        next = now + 20_000
+      }
+      if (tail.near(c.head, toSafe, 1_001n)) {
+        await tail.catchUp(2_500)
+        next = now + 20_000
+        caught++
+      }
+    }
+    expect(caught).toBeGreaterThan(2)
+    expect(tail.stats().errors.budget).toBe(0)
+  })
+
+  test('otto/mamoru#614: a rollback cut short by the budget is tried again when a request frees up, and stop() drops it', async () => {
+    const c = chain(1_000n)
+    let now = 5_000_000
+    const { t } = transportOver(c, { rpm: TAIL_HYPERSYNC_RPM, now: () => now })
+    const { tail } = tailOver(c, t, { now: () => now, periodMs: 20_000 })
+    const set = globalThis.setTimeout
+    const clear = globalThis.clearTimeout
+    const once = new Map<number, number>()
+    let id = 0
+    tail.run()
+    await tail.tick()
+    for (const h of [1_010n, 1_020n]) {
+      now += 15_000
+      c.head = h
+      await tail.tick()
+    }
+    globalThis.setTimeout = ((_fn: () => void, ms: number) => (once.set(++id, ms), id)) as never
+    globalThis.clearTimeout = ((k: number) => void once.delete(k)) as never
+    try {
+      now += 15_000
+      c.reorg(1_015n, 'b')
+      c.head = 1_030n
+      // The last request of the minute finds the reorg; its headers have none left.
+      await tail.tick()
+      expect(tail.stats().state).toBe('error')
+      // The first request was 45 s ago: a slot in 15 s.
+      expect([...once.values()]).toEqual([15_000])
+      tail.stop()
+      expect(once.size).toBe(0)
+    } finally {
+      globalThis.setTimeout = set
+      globalThis.clearTimeout = clear
+      tail.stop()
+    }
   })
 
   test('otto/mamoru#614: a catch-up stands for the loop\'s next tick, which starts a whole period later', async () => {

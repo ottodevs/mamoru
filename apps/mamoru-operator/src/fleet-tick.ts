@@ -198,7 +198,7 @@ export class FleetTick {
    * anchors the fleet observation that is diffed against it.
    */
   noteEngineObservation(key: string, obs: Observation, input: ObserveInput): void {
-    if (this.mode !== 'shadow' || obs.chainId !== this.cfg.chainId) return
+    if (this.stopped || this.mode !== 'shadow' || obs.chainId !== this.cfg.chainId) return
     try {
       this.noted.set(key, { input: shadowInput(input, obs), obs, at: this.now() })
     } catch (e) {

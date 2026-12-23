@@ -1147,7 +1147,7 @@ export function startRpcProxy(upstream: string, opts: RpcProxyOptions = {}): { u
    */
   async function fromTail(sel: Selection, filter: any, from: bigint, to: bigint, seen: Witnessed, deadline: number): Promise<unknown[] | null> {
     const t = tail!
-    if (t.answer(sel, from, to, false) === 'ahead' && t.near(to)) await t.catchUp(opts.tailCatchUpMs ?? TAIL_CATCH_UP_MS)
+    if (t.answer(sel, from, to, false) === 'ahead' && t.near(to, sel, from)) await t.catchUp(opts.tailCatchUpMs ?? TAIL_CATCH_UP_MS)
     let got = t.answer(sel, from, to)
     if (typeof got === 'string') return null
     if (got.length) {

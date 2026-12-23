@@ -870,6 +870,8 @@ export class ChainTail {
   private head: bigint | null = null
   private inflight: Promise<void> | null = null
   private lastTickAt = 0
+  /** The one tick set for a rollback cut short by the budget. */
+  private retry: ReturnType<typeof setTimeout> | null = null
   private progressAt: number
   private pausedUntil = 0
   private lastWitnessAt = 0
@@ -951,7 +953,8 @@ export class ChainTail {
 
   stop(): void {
     if (this.timer) clearInterval(this.timer)
-    this.timer = null
+    if (this.retry) clearTimeout(this.retry)
+    this.timer = this.retry = null
     this.persist(true)
   }
 
@@ -1038,16 +1041,16 @@ export class ChainTail {
     return { key: k, sel: l.sel, since: through === null ? null : l.since, live: through === null ? null : (l.live ?? null), through, askFrom: l.askFrom, archFrom: l.archFrom ?? null, archTo: l.archTo ?? null, lastAsked: l.lastAsked, active: true }
   }
 
-  /** One tick; a tick already running is joined, not doubled. */
-  tick(): Promise<void> {
+  /** One tick; a tick already running is joined, not doubled. One a request waits for (`catchUp`) fills nothing from the archive. */
+  tick(catchUp = false): Promise<void> {
     if (this.inflight) return this.inflight
-    this.inflight = this.step().finally(() => {
+    this.inflight = this.step(catchUp).finally(() => {
       this.inflight = null
     })
     return this.inflight
   }
 
-  private async step(): Promise<void> {
+  private async step(catchUp: boolean): Promise<void> {
     if (this.state === 'stopped') return
     const now = this.now()
     if (now < this.pausedUntil) return this.checkStale(now)
@@ -1061,8 +1064,10 @@ export class ChainTail {
         this.flush()
         await this.advance()
         this.flush()
-        await this.archive()
-        this.flush()
+        if (!catchUp) {
+          await this.archive()
+          this.flush()
+        }
       }
       await this.maybeWitness()
       // A witness that found another hash stopped the tail during this tick.
@@ -1092,8 +1097,17 @@ export class ChainTail {
     } else if (kind === 'budget') {
       // Nothing was sent: what the tail holds still stands, and it waits for a request of its share to free up. Only a
       // rollback cut short leaves it out of service (blocks above the fork may still be kept).
-      this.pausedUntil = now + ((e as TailError).waitMs ?? 5_000)
-      if (this.rolling) this.state = 'error'
+      const wait = (e as TailError).waitMs ?? 5_000
+      this.pausedUntil = now + wait
+      if (this.rolling) {
+        this.state = 'error'
+        // Out of service until it ends: tried again as soon as a request frees up, not at the loop's next tick.
+        if (this.timer) {
+          if (this.retry) clearTimeout(this.retry)
+          this.retry = setTimeout(() => void this.tick(), wait)
+          ;(this.retry as { unref?: () => void }).unref?.()
+        }
+      }
     } else if (kind === 'rate') {
       this.state = 'rate'
       this.pausedUntil = now + ((e as TailError).waitMs ?? RATE_PAUSE_MS)
@@ -1433,6 +1447,11 @@ export class ChainTail {
     return [...this.learned.values()]
   }
 
+  /** The selections waiting for a backfill. */
+  private filling(): Learned[] {
+    return this.active().filter((l) => l.since === null && l.fillFrom !== null && l.readFrom !== null)
+  }
+
   /**
    * Selections asked for blocks the window holds before the tick that first read them: those blocks, read in steps
    * (blocks the tail keeps must agree). A selection is covered from `fillFrom` only once every block up to the one
@@ -1440,7 +1459,7 @@ export class ChainTail {
    */
   private async backfill(): Promise<void> {
     const c = this.cursor!
-    const pending = this.active().filter((l) => l.since === null && l.fillFrom !== null && l.readFrom !== null)
+    const pending = this.filling()
     if (!pending.length) return
     // With a share of the minute, the advance goes first: a backfill only with a request to spare for it.
     const room = this.o.transport.room?.()
@@ -1858,13 +1877,13 @@ export class ChainTail {
 
   /**
    * otto/mamoru#547, shadow: the journal's answer to a request below the window that the providers answered, compared
-   * with theirs (the tail itself answered nothing: before its window). Only the blocks below the window are compared:
-   * such a request nearly always ends at the head, past the cursor, and a whole-range answer was then never there to
-   * compare (otto/mamoru#614). `uncovered`: the journal does not hold that range for the selection yet.
+   * with theirs (the tail itself answered nothing: before its window), up to the cursor: such a request nearly always
+   * ends at the head, past it, and a whole-range answer was then never there to compare (otto/mamoru#614). `uncovered`:
+   * the journal does not hold the selection from that block yet.
    */
   compareJournal(sel: Selection, from: bigint, to: bigint, providers: readonly unknown[], component: string): void {
-    if (!this.journal || this.journalMode !== 'shadow' || !this.journalOk || this.start === null || from >= this.start) return
-    const end = to < this.start ? to : this.start - 1n
+    if (!this.journal || this.journalMode !== 'shadow' || !this.journalOk || this.start === null || from >= this.start || !this.cursor) return
+    const end = to < this.cursor.n ? to : this.cursor.n
     let mine: RpcLog[] | null
     try {
       mine = this.answerBelow(sel, from, end)
@@ -1873,10 +1892,12 @@ export class ChainTail {
       return
     }
     if (mine === null) {
-      this.jst.compare.uncovered++
+      // A tail that is not running or moving says nothing of what the journal holds.
+      if (this.state === 'running' && !this.rolling && !this.coveredFrom(sel, from, true)) this.jst.compare.uncovered++
       return
     }
-    const theirs = providers.filter((l) => BigInt((l as RpcLog).blockNumber) <= end)
+    // A log with no block number (none is expected in a range) stays in, as a difference.
+    const theirs = providers.filter((l) => !((l as RpcLog).blockNumber && BigInt((l as RpcLog).blockNumber) > end))
     if (sameLogs(mine, theirs)) {
       this.jst.compare.match++
       return
@@ -1904,7 +1925,13 @@ export class ChainTail {
     const period = this.o.periodMs ?? TAIL_PERIOD_MS[this.o.chainId] ?? 8_000
     if (this.state !== 'running' || !this.cursor || this.start === null || now - this.progressAt > Math.max(3 * period, 60_000)) return 'not_running'
     if (to > this.cursor.n) return 'ahead'
-    if (from < this.start && !(this.journalMode === 'on' && this.journalOk && !this.rolling)) return 'before'
+    return this.unheld(sel, from)
+  }
+
+  /** Why the tail would not answer `sel` from `from` even with its cursor past the request's end, or null. */
+  private unheld(sel: Selection, from: bigint): Uncovered | null {
+    const now = this.now()
+    if (from < this.start! && !(this.journalMode === 'on' && this.journalOk && !this.rolling)) return 'before'
     if (!this.coveredFrom(sel, from)) return 'filter'
     // In `on` mode, a keyed provider witnessed a kept block recently (the last WITNESS_STALE_MS).
     if (this.mode === 'on' && (!this.witnessedOnce || now - this.witnessOkAt > WITNESS_STALE_MS)) return 'unwitnessed'
@@ -1921,14 +1948,26 @@ export class ChainTail {
     return n > 64n ? n : 64n
   }
 
-  /** Whether a request ending at `to` is a little ahead of the cursor (worth a tick to catch up). */
-  near(to: bigint): boolean {
+  /**
+   * Whether a request the tail is `ahead` for is worth a tick to catch up: it ends a little past the cursor. With a share
+   * of the minute (HyperSync), only when the cursor is all it lacks (a selection or a block below the window that the
+   * tail does not hold goes to the providers anyway) and the loop's ticks keep their requests. A catch-up takes the place
+   * of the loop's next tick (`catchUp`). Asking for two free requests now never held while the loop ran at three ticks a
+   * minute of four (otto/mamoru#614: no catch-up in 24 h).
+   */
+  near(to: bigint, sel: Selection, from: bigint): boolean {
     if (!this.cursor || to <= this.cursor.n || to - this.cursor.n > this.aheadBlocks || this.state === 'stopped' || this.now() < this.pausedUntil) return false
-    // With a share of the minute (HyperSync): a catch-up takes the place of the loop's next tick, which then comes a whole
-    // period later (`catchUp`). So one request free now, and one left then for that tick. Asking for two free now never
-    // held while the loop ran at three ticks a minute of four (otto/mamoru#614: no catch-up in 24 h).
-    const room = this.o.transport.room
-    return !room || (room() >= 1 && room(this.periodMs) >= 2)
+    if (!this.o.transport.room) return true
+    // A backfill waiting is read in the same tick, before the advance: a request more.
+    return this.unheld(sel, from) === null && this.spare(this.filling().length ? 2 : 1)
+  }
+
+  /** Whether `n` requests sent now leave every tick the loop makes in the next minute, a period apart, its own. */
+  private spare(n: number): boolean {
+    const t = this.o.transport
+    if (!t.room) return true
+    for (let k = 0; k * this.periodMs < 60_000; k++) if (t.room(k * this.periodMs) < n + k) return false
+    return true
   }
 
   /**
@@ -1937,11 +1976,12 @@ export class ChainTail {
    */
   async catchUp(waitMs: number): Promise<void> {
     if (!this.inflight) {
-      if (this.now() - this.lastTickAt < CATCH_UP_GAP_MS) return
+      const now = this.now()
+      if (now - this.lastTickAt < CATCH_UP_GAP_MS || now < this.pausedUntil || this.state === 'stopped') return
       if (this.timer) this.loop()
     }
     let timer: ReturnType<typeof setTimeout> | undefined
-    await Promise.race([this.tick(), new Promise<void>((r) => (timer = setTimeout(r, waitMs)))])
+    await Promise.race([this.tick(true), new Promise<void>((r) => (timer = setTimeout(r, waitMs)))])
     if (timer) clearTimeout(timer)
   }
 
