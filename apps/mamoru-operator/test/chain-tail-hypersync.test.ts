@@ -507,19 +507,26 @@ describe('rate limits and fallback', () => {
     expect(tail.near(1_120n, { ...toSafe, address: [`0x${'9'.repeat(40)}`] } as Selection, 1_001n)).toBe(false)
   })
 
-  test('otto/mamoru#614: catch-ups right after the first tick leave every later tick of the loop its request', async () => {
+  test('otto/mamoru#614: catch-ups right after a pause leave every later tick of the loop its request', async () => {
     const c = chain(1_000n)
     let now = 5_000_000
     const { t } = transportOver(c, { rpm: TAIL_HYPERSYNC_RPM, now: () => now })
     const { tail } = tailOver(c, t, { now: () => now, periodMs: 20_000 })
     tail.learn(toSafe, 1_001n)
     await tail.tick()
+    now += 20_000
+    c.head = 1_001n
+    await tail.tick()
+    // A minute and more with nothing sent (a 429), then the loop goes on with its whole share free.
+    now += 70_000
+    c.head = 1_002n
+    await tail.tick()
     let next = now + 20_000
     let caught = 0
     // A request every 2 s for four minutes, the loop beside it as `catchUp` moves it.
     for (let i = 0; i < 120; i++) {
       now += 2_000
-      c.head = 1_000n + BigInt(i + 1) * 10n
+      c.head = 1_002n + BigInt(i + 1) * 10n
       if (now >= next) {
         await tail.tick()
         next = now + 20_000
