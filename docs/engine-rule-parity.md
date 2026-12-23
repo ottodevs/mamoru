@@ -1,0 +1,42 @@
+# Which engine rules are implemented, per bucket
+
+Derived from code at `origin/main` ad0cf56c (6 Dec 2026), not from specs. Every path is relative to the repo root and written in full. Answers otto/mamoru#76.
+
+Live policy today is `conservador-live-v8` (`packages/policy/src/policies-v8.ts:37`). It inherits harvest, range, shadow list and rebalance band from v4 through v5, v6 and v7; none of them overrides those (`packages/policy/src/policies-v4.ts:46-58`). Buckets in v8: `stables` 50 % (lending vaults, no pool), `risk` 25 % (WETH/USDC, shown as Balance, called Mercenary in the Packaging rules), `btc-usdc` 25 % (USDC/cbBTC, Bluechip), and `stables-lp` at 0 % (the old USDC/USDT pool, held until the owner opts in to its exit). The mapping stables = Stables, btc-usdc = Bluechip, risk = Mercenary is in `specs/004-loss-control/spec.md:433`. v8 has no Monad bucket; accounts still on v6 also have a remote Growth bucket on Monad, not covered here.
+
+Cells:
+- **yes**: runs in `decide` and acts.
+- **partial**: runs but does less than the rule name suggests, or only when a setting is on (said in the cell).
+- **no**: not built, or built only in the Lab (set on no live policy).
+- **n/a**: the bucket has no such thing (a vault has no pool, price range or fall).
+
+| Rule | stables (vaults) | btc-usdc | risk | Code | Flag / setting |
+|---|---|---|---|---|---|
+| Collect fees from a position | n/a (vault interest is the share price); held `stables-lp` positions: yes | yes | yes | `packages/decide/src/harvest/index.ts:31` (`harvestOf`), called at `packages/decide/src/index.ts:147` | Collects when fees are worth over 3x the op cost: `harvest.costFactorBps` 30000 in the signed policy (`packages/policy/src/policies-v4.ts:46`) |
+| Sell collected volatile to USDC | n/a | yes | yes | `packages/decide/src/harvest/index.ts:110` (`harvestSaleOf`); idle leftovers `packages/decide/src/rerange/index.ts:369` (`idleConvertOf`) | Sale waits until worth 50x its op cost (`packages/policy/src/policies-v7.ts:71`), or 7 days old and worth 1x (`packages/decide/src/harvest/index.ts:48`) |
+| Move the USDC to savings (stables vault) | yes: pending savings are deposited once above the sweep floor | n/a | n/a | `packages/decide/src/savings/index.ts:68` (`savingsSweepOf`) | Floor 5 bps of the account (`packages/decide/src/savings/index.ts:49`); no setting turns it off |
+| Exit when pool TVL or liquidity drops | no | partial (signal only) | partial (signal only) | Shadow only: `packages/decide/src/shadow-pool-stats.ts:34` (TVL down 12 % in 1 d, 20 % in 7 d, 30 % in 30 d, `:17`; low volume) and `packages/decide/src/shadow-pool-depth.ts:93` (exit slippage). Wired at `packages/decide/src/index.ts:249-250`. They write `Decision.shadowRisk`, outside the decision hash; nothing is sold or reduced because of them. The held `stables-lp` pool is covered by the same signals (partial); a vault has no pool, so stables: no | `policy.shadow` lists `packaging:tvl` and `packaging:eel` (`packages/policy/src/policies-v4.ts:58`). `packaging:price-impact` and `packaging:depeg` are listed there too but no code reads them |
+| Hold new money after a fast price fall (fall freeze) | n/a | partial (off by default) | partial (off by default) | `packages/decide/src/guard/index.ts:61` (`fallFreezeOf`); settings overlay `packages/policy/src/engine-settings.ts:444`; price history read `apps/mamoru-operator/src/operator.ts:3073`. Stops new entries and top-ups only; positions stay | /ops engine setting `guard.enabled`, default `false` (`packages/policy/src/engine-settings.ts:121`). Thresholds: btc 7 % fall and 80 % vol, risk 9 % and 100 % (`packages/policy/src/policies.ts:206`). The live /ops value was not checked |
+| Exit on stables depeg; staged exit on a fall from the 7-day high | no (Lab) | no (Lab) | no (Lab) | `packages/decide/src/guard/depeg.ts:48`, `packages/decide/src/rebalance/staged.ts:45`: built and tested (`packages/decide/src/rebalance/round3.test.ts`), but `depegGuard` and `stagedExit` are set on no live policy | None live |
+| Out of range: re-range, or hold | n/a. Held `stables-lp`: never re-ranged, holds (`DECIDE_RANGE_EXIT_ONLY`) | yes | yes | `packages/decide/src/rerange/index.ts:110` (`rerangeOf`; exit-only hold `:115`). Re-ranges when the price is outside the range, or inside it but within 10 % of the width from an edge (`EDGE_BPS`, `:54`; `inEdgeBand`, `:96`). Holds with a code on cooldown, weekly cap, below cost, or no fee history | `range.adjust` = `on_out_of_range` is the switch for both triggers (the value name only says out of range; `inEdgeBand` also reads it), cooldown 900 s (`packages/policy/src/policies-v4.ts:47`). /ops `rerange` setting (lazy mode, `maxPerWeek`): `packages/policy/src/engine-settings.ts:415`, default none |
+| Pool entry gate | partial: a vault deposit needs a live session, vault room and the gas reserve; no pool identity or price check | yes | yes | Pool identity `packages/decide/src/gates/index.ts:21`; TWAP present, spot within `maxTwapDeviationTicks` of TWAP `:41`; gas reserve and live session `:56`; sizing `packages/decide/src/allocate/index.ts:189`. No TVL or liquidity floor on entry: every policy pool is one Mamoru chose (`packages/decide/src/index.ts:247`) | /ops `depth` (`packages/decide/src/depth/index.ts:38`, default off, so entries are not cut to pool depth); account cap /ops `capUsdc` (`packages/decide/src/cap.ts:26`); scheduled pause /ops `entryPause` (`packages/decide/src/guard/pause.ts:11`) |
+| Rebalance to target weights | yes: over-weight redeemed (`packages/decide/src/rerange/index.ts:314`, `vaultRedeemOf`) | yes | yes | Top up the most under-weight bucket: `packages/decide/src/allocate/index.ts:189`, band 3 % (`packages/policy/src/policies-v4.ts:50`). Reduce an over-weight bucket past a 5-point drift: `packages/decide/src/rerange/index.ts:251` (`reduceOf`, `DRIFT_BPS` `:56`) | Band and preferences are in the signed policy. Volatility-target and CPPI weights (`packages/decide/src/rebalance/weights.ts:34`) are Lab only |
+| Stop (owner exits everything) | yes | yes | yes | The engine halts while a stop or migration is in flight: `packages/decide/src/index.ts:261` (`DECIDE_PAUSED`), fed by `apps/mamoru-operator/src/operator.ts:5164` (`stopInFlight`) and `:10349` (the `intents` line). The Stop transaction (revoke sessions, close positions, redeem vaults, swap back to USDC) is `packages/account/stop/index.ts:105` (`buildStop`) | Owner action. `intents.exitRequested` is hard-coded `false` on the same line (`apps/mamoru-operator/src/operator.ts:10349`), so only the stop and migration hold reaches the engine |
+| Leave a whole chain | no | no (Base) | no (Base) | `packages/decide/src/guard/chain-exit.ts:22` (`chainExitStep`): takes positions out in full and sells volatile to USDC in slices. It does not redeem vault shares. The setting accepts Monad (143) only (`packages/policy/src/engine-settings.ts:227`), so no Base bucket can use it | /ops `chainExit` setting (`packages/policy/src/engine-settings.ts:480`, `chainExitOf`) |
+
+## What this says for the strategy questions
+
+- Harvest to USDC: yes in btc-usdc and risk; the USDC then goes to the stables vault by the sweep.
+- TVL and liquidity drop alerts: they run for the pool buckets (btc-usdc, risk, and the held `stables-lp`) as a signal only. Nothing exits on them. The stables vault bucket has none.
+- Price-fall protection (fall freeze) exists for btc-usdc and risk, only freezes new money, and is off by default. The stables depeg exit exists only in the Lab.
+
+## Gaps worth a ticket (not opened here)
+
+1. The shadow signals never act: decide whether a TVL or liquidity drop should reduce or exit a pool.
+2. `packaging:price-impact` and `packaging:depeg` are in `policy.shadow` but nothing evaluates them.
+3. `intents.exitRequested` is never true in the operator.
+4. Leaving a chain cannot cover Base, and would leave vault shares in place if it did.
+
+## Tests per rule (all under `packages/decide/src/`)
+
+`harvest.test.ts`, `harvest-sale.test.ts`, `savings.test.ts`, `shadow-pool-stats.test.ts`, `shadow-pool-depth.test.ts`, `guard/guard.test.ts`, `rebalance/round3.test.ts`, `rerange/rerange.test.ts`, `rerange/churn.test.ts`, `allocate.test.ts`, `depth.test.ts`, `cap.test.ts`, `entry-pause.test.ts`, `vault.test.ts`, `chain-exit.test.ts`. "Running in production" was read from policy and settings defaults only, not from the live operator.
