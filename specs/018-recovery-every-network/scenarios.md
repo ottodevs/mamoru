@@ -72,7 +72,7 @@ Balances are test USDC.
 | RCS-54 | the Monad request never landed; the owner cancels on Base | the owner closes it | one transaction moves the nonce on Monad; the kept request is deleted; the lock is free | RC-28 |
 | RCS-55 | the owner cancels and adds a signer within one pass of the tick | the tick runs | cancelled, not `taken`; the lock is free | RC-38 |
 | RCS-57 | the Monad request never landed and F is removed there | the tick runs, then a new file is set up | the kept request is deleted, the lock is free, the new file goes in and the old one is refused | RC-14, RC-28 |
-| RCS-58 | F is removed on Monad before its request is sent; the home's waits | passes of the tick, then the person opens F again and goes on without Monad | the attempt ends, the home's cancel is offered and only the home stays locked; then the home finalizes and Monad is left behind | RC-27, RC-37 |
+| RCS-58 | F is removed on Monad before its request is sent; the home's waits | passes of the tick, then someone finalizes the home from the static page | the attempt ends, the home's cancel is offered and only the home stays locked; Mamoru finalizes nothing; after the finalize the home is ready, Monad is left behind and the account is split | RC-27, RC-31 |
 | RCS-59 | a Worker that names another owner while Ethereum is recovered alone | the browser is asked to sign | refused | RC-37 |
 | RCS-56 | the owners after the wait are not the ones asked for, and none is a signer of the account | the tick runs | shown as held by others; an alert goes out | RC-38 |
 | RCS-44 | a reorg drops the home's finalize | the tick runs | neither home ready nor bound until a finalized block shows K3; K1 still signs in | RC-31, RC-33 |

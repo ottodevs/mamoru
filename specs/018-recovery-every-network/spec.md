@@ -4,7 +4,7 @@ Ticket: otto/mamoru#613 (milestone "Account recovery · two methods per account"
 with the recovery file), #512 (recovery file as a guardian with a 7-day delay), #496 (second passkey), #494 and #508
 (owner set on every chain, owner-move of V4 remotes), #498 (audit gate), #592 (open findings of the Security panel),
 spec 017 (one approval per owner operation; this is its finding 2).
-Status: draft r4, 23 Dec 2026 (r1 to r3 reviewed by two models of different families, both asked for changes each time).
+Status: draft r5, 23 Dec 2026 (r1 to r4 reviewed by two models of different families, both asked for changes each time).
 
 Files: this spec, [`plan.md`](plan.md), [`threats.md`](threats.md), [`scenarios.md`](scenarios.md),
 [`tasks.md`](tasks.md).
@@ -143,14 +143,14 @@ which can then do everything the first passkey did.
   that leaves its request impossible to send. Mamoru sends and finalizes nothing more for it on any network, except to
   close a request (RC-28), and offers the cancels that are left. Each Safe with a request waiting on chain keeps its
   lock until that request is cancelled or finalized; the others are free. A waiting request can still be finalized by
-  anyone, and the screen says so. While the home's still waits, the person can open the file again and go on without
-  the Safe that stopped: it is left behind (RC-37). Once the home finalized, such a target is left behind and the
-  others go on.
+  anyone, and the screen says so. Mamoru does not take an ended attempt up again: a person with no signer who still
+  wants the home's request to finish uses the static page (RC-51), and the states follow from the chain (RC-31). Once
+  the home finalized, such a target is left behind (RC-37) and the others go on.
 - **RC-28** A signed request that never landed stays valid until its nonce moves, even if the file is removed and set
   up again. While one exists the attempt stays visible, the lock covers that Safe only, and the app offers to close it:
-  the relayer sends the kept request and the owner's cancel in one transaction. If the file is no longer a guardian of
-  that Safe, the kept request is deleted and the lock released; the file's address and the nonce stay on record until
-  the nonce moves (RC-14).
+  the relayer sends the kept request and the owner's cancel in one transaction, under the same rule as a cancel
+  (RC-26). If the file is no longer a guardian of that Safe, the kept request is deleted and the lock released; the
+  file's address and the nonce stay on record until the nonce moves (RC-14).
 
 ### Finishing
 

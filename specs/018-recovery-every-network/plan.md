@@ -60,9 +60,9 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
 
 ## C. Home ready and bound (RC-31 to RC-38)
 
-- `RecoveryRecord.state` gains `home_ready`, `bound` and `split`. `tickGuardianRecoveries` keeps reading a `done` or
-  `taken` record instead of skipping it, moves it when finalized blocks say so, and releases the owner-set lock at
-  `bound` or `split` (`operator.ts:2165`).
+- `RecoveryRecord.state` gains `ended` (RC-27, with the lock kept per Safe while its request waits), `home_ready`,
+  `bound` and `split`. `tickGuardianRecoveries` keeps reading a `done` or `taken` record instead of skipping it, moves
+  it when finalized blocks say so, and releases the owner-set lock at `bound` or `split` (`operator.ts:2165`).
 - The operator is the only one that decides. It tells the Worker of both states, again until it is acknowledged. The
   Worker stops writing `bound_at` from a read of its own at `latest`; the column keeps the operator's `home_ready`.
 - `recoveredAccount` stops putting the new key in the `passkey_*` fields of the account row: the creation key and the
@@ -110,11 +110,12 @@ written, so an older version keeps the lock after a rollback.
 4. **Sign.** `recoveryRequestMessage` has one line per target and one per Safe left out. The browser builds it and the
    EIP-712 data of each request from the owner it derived itself, and signs with `signTypedData`. A file held in a
    wallet asks once per signature.
-5. **Preflight, stage, send.** Every target runs `checked` and an `eth_call`. Then every operator stores its signed
-   requests as `staged`, with its lock. The home's operator writes its decision to its own state (send when all are
-   stored, drop otherwise) and then tells the others, again until each confirms. It sends its own request after the
-   last confirmation. A `staged` record is never retried; with no message for a minute it asks the home's operator,
-   drops on "drop" or on "no such attempt", and stays staged while nobody answers. Each send runs after its own check.
+5. **Preflight, stage, send.** Every target runs `checked` and an `eth_call`. The home's operator records the attempt
+   as `staging`; then every operator stores its signed requests as `staged`, with its lock. The home's operator writes
+   its decision to its own state (send when all are stored, drop otherwise) and then tells the others, again until each
+   confirms. It sends its own request after the last confirmation. A `staged` record is never retried; with no message
+   for a minute it asks the home's operator, drops on "drop" or on "no such attempt", and stays staged on "staging" or
+   while nobody answers. Each send runs after its own check.
 6. **Retry.** A record in `sending` whose transaction is pending nowhere is checked, simulated and sent again, with
    growing pauses. A refusal that cannot change (another guardian, nonce spent) stops it: RC-27.
 7. **Cancel.** `prepareCancelRecovery` takes a target. The banner lists the Safes with a request waiting
