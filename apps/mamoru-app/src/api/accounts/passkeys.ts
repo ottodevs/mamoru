@@ -1,5 +1,6 @@
 import { Hono, type Context } from 'hono'
 import type { AppEnv } from '../context.ts'
+import { sha256 } from '../auth/webauthn.ts'
 import type { Db } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
@@ -28,6 +29,15 @@ export async function passkeyBackupTicked(db: Db, accountKey: string, credential
     console.error('passkey backup read failed', e instanceof Error ? e.message : String(e))
     return false
   }
+}
+
+/**
+ * otto/mamoru#592: the name of a passkey in the session and in the backup tick: a digest, so the credential id itself is not
+ * handed out. The tick must carry the one its panel showed.
+ */
+export async function passkeyRef(credentialId: string): Promise<string> {
+  const h = await sha256(`mamoru:passkey-ref:v1\n${credentialId}`)
+  return Array.from(h.subarray(0, 16), (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
 /** Lowercase proxy addresses of the account's second passkeys whose key Mamoru keeps. Empty while the table is missing. */
@@ -69,8 +79,12 @@ export function passkeyRoutes() {
   routes.put('/:accountKey/passkey-backup', async (c) => {
     const row = await ownRow(c)
     if (row instanceof Response) return row
-    const done = (await body(c))?.done
+    const b = await body(c)
+    const done = b?.done
     if (typeof done !== 'boolean') return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    // otto/mamoru#592: a panel left open from before a recovery (or an app from before this check, which names no passkey)
+    // speaks of another passkey: its tick is refused, never recorded for the current one. Taking a tick back needs no name.
+    if (done && b?.passkey !== (await passkeyRef(row.passkey_credential_id))) return apiError(c, 409, 'Your account has a different passkey now. Check that it is backed up, then tick again.', 'PASSKEY_CHANGED')
     const db = c.env.DB
     if (done) await db.prepare('INSERT INTO passkey_backup_acks (account_key, credential_id, acked_at) VALUES (?, ?, ?) ON CONFLICT(account_key) DO UPDATE SET credential_id = excluded.credential_id, acked_at = excluded.acked_at').bind(row.account_key, row.passkey_credential_id, c.var.now().toISOString()).run()
     else await db.prepare('DELETE FROM passkey_backup_acks WHERE account_key = ?').bind(row.account_key).run()

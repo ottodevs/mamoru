@@ -252,23 +252,45 @@ describe('security panel round 2, Worker side', () => {
 
   const call = (w: ReturnType<typeof world>, o: { accountKey: string; cookie: string }, method: string, path: string, body?: unknown, cookie = o.cookie) =>
     w.h.app.request(`${ORIGIN}/api/accounts/${encodeURIComponent(o.accountKey)}/${path}`, { method, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), headers: { cookie, origin: ORIGIN, 'content-type': 'application/json' } }, w.h.env)
-  const session = async (w: ReturnType<typeof world>, cookie: string) => (await (await w.h.app.request(`${ORIGIN}/api/session`, { headers: { cookie, origin: ORIGIN } }, w.h.env)).json()) as { passkeyBackup?: boolean }
+  const session = async (w: ReturnType<typeof world>, cookie: string) => (await (await w.h.app.request(`${ORIGIN}/api/session`, { headers: { cookie, origin: ORIGIN } }, w.h.env)).json()) as { passkeyBackup?: boolean; passkeyRef?: string }
 
   test('the passkey backup tick: set, read in the session, taken back; signed-in owner only', async () => {
     const w = world()
     const o = await w.owner()
-    expect((await session(w, o.cookie)).passkeyBackup).toBeUndefined()
-    expect((await call(w, o, 'PUT', 'passkey-backup', { done: true })).status).toBe(200)
+    const first = await session(w, o.cookie)
+    expect(first.passkeyBackup).toBeUndefined()
+    // The session names the passkey by a digest, never by its credential id.
+    expect(first.passkeyRef).toMatch(/^[0-9a-f]{32}$/)
+    const tick = { done: true, passkey: first.passkeyRef }
+    expect((await call(w, o, 'PUT', 'passkey-backup', tick)).status).toBe(200)
     expect((await session(w, o.cookie)).passkeyBackup).toBe(true)
-    expect((await call(w, o, 'PUT', 'passkey-backup', { done: true })).status).toBe(200)
+    expect((await call(w, o, 'PUT', 'passkey-backup', tick)).status).toBe(200)
     expect((await call(w, o, 'PUT', 'passkey-backup', { done: false })).status).toBe(200)
     expect((await session(w, o.cookie)).passkeyBackup).toBeUndefined()
-    expect((await call(w, o, 'PUT', 'passkey-backup', { done: true })).status).toBe(200)
+    expect((await call(w, o, 'PUT', 'passkey-backup', { done: 'yes', passkey: first.passkeyRef })).status).toBe(400)
+    expect((await call(w, o, 'PUT', 'passkey-backup', tick, '')).status).toBe(401)
+  })
+
+  test('#592: a panel left open from before a recovery cannot tick the new passkey', async () => {
+    const w = world()
+    const o = await w.owner()
+    const before = await session(w, o.cookie)
+    expect((await call(w, o, 'PUT', 'passkey-backup', { done: true, passkey: before.passkeyRef })).status).toBe(200)
     // A new passkey on the account (after a recovery) is not the one that was ticked.
     w.h.db.raw.query('UPDATE accounts SET passkey_credential_id = ? WHERE account_key = ?').run('bmV3LWNyZWRlbnRpYWwtMDE', o.accountKey)
+    const after = await session(w, o.cookie)
+    expect(after.passkeyBackup).toBeUndefined()
+    expect(after.passkeyRef).toMatch(/^[0-9a-f]{32}$/)
+    expect(after.passkeyRef).not.toBe(before.passkeyRef)
+    // The old panel's tick, one that names no passkey (an app from before this check) and a malformed name: refused, nothing kept.
+    for (const passkey of [before.passkeyRef, undefined, 1, '']) {
+      const res = await call(w, o, 'PUT', 'passkey-backup', { done: true, passkey })
+      expect(res.status).toBe(409)
+      expect(await code(res)).toBe('PASSKEY_CHANGED')
+    }
     expect((await session(w, o.cookie)).passkeyBackup).toBeUndefined()
-    expect((await call(w, o, 'PUT', 'passkey-backup', { done: 'yes' })).status).toBe(400)
-    expect((await call(w, o, 'PUT', 'passkey-backup', { done: true }, '')).status).toBe(401)
+    expect((await call(w, o, 'PUT', 'passkey-backup', { done: true, passkey: after.passkeyRef })).status).toBe(200)
+    expect((await session(w, o.cookie)).passkeyBackup).toBe(true)
   })
 
   test("an owner Mamoru does not know is never counted; a second passkey's key is kept once it is on the Safe, recorded or read from chain", async () => {

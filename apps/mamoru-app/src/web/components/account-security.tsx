@@ -8,7 +8,7 @@ import type { Address } from '@mamoru/domain'
 import { accountSecurity, securityNotice, type AccountSecurity, type SecurityReason } from '@mamoru/account/security'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { useApi } from '../api/client.ts'
+import { ApiRequestError, useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import type { CreatedPasskey, ReadyAdd, ReadyFollow } from '../lib/account-security.ts'
 import type { GuardianToSign } from '../lib/guardian.ts'
@@ -93,6 +93,7 @@ export const securityCopy = {
   backupDone: 'You said your passkey is backed up.',
   backupTick: 'My passkey is backed up',
   backupFailed: 'Could not save that. Try again.',
+  backupPasskeyChanged: 'Your account has a different passkey now. Check that it is backed up, then tick again.',
   help: 'How?',
   waiting: 'Recovery waiting',
   waitingSub: (when: string) => `It can finish after ${when}. Your passkey can cancel it until then.`,
@@ -293,7 +294,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
   // otto/mamoru#587: a closed or failed passkey prompt, shown in a dialog with a retry of the step it stopped.
   const [problem, setProblem] = useState<{ problem: PasskeyProblem; retry?: () => void } | null>(null)
   const [backupBusy, setBackupBusy] = useState(false)
-  const [backupError, setBackupError] = useState(false)
+  const [backupError, setBackupError] = useState<string | null>(null)
   // Offered only where Mamoru runs the recovery and warns of one in the app (the Worker refuses otherwise too).
   const session = qc.getQueryData<SessionView>(queryKeys.session)
   // The operator installs a recovery file (or a Safe as guardian) only on an account whose one Safe is on Base: another
@@ -444,12 +445,15 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
     })
   const setBackup = async (done: boolean) => {
     setBackupBusy(true)
-    setBackupError(false)
+    setBackupError(null)
     try {
-      await api.setPasskeyBackup(accountKey, done)
+      // The passkey this panel showed (otto/mamoru#592): after a recovery in another tab the Worker refuses it.
+      await api.setPasskeyBackup(accountKey, done, session?.passkeyRef)
       await qc.invalidateQueries({ queryKey: queryKeys.session })
-    } catch {
-      setBackupError(true)
+    } catch (e) {
+      const changed = e instanceof ApiRequestError && e.code === 'PASSKEY_CHANGED'
+      setBackupError(changed ? securityCopy.backupPasskeyChanged : securityCopy.backupFailed)
+      if (changed) void qc.invalidateQueries({ queryKey: queryKeys.session })
     } finally {
       setBackupBusy(false)
     }
@@ -499,8 +503,8 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
 
   // A new passkey created on this device, on the Safe now, that the Worker has not recorded (a write that failed, then a
   // reload): the panel offers to finish it.
-  const pending = mod?.pendingPasskey(accountKey) ?? null
-  const stranded: Flow | null = pending && sec.unusableOwners.includes(pending.proxy.toLowerCase()) ? { kind: 'unrecorded', second: pending } : null
+  const pending = mod?.pendingPasskeys(accountKey).find((p) => sec.unusableOwners.includes(p.proxy.toLowerCase()))
+  const stranded: Flow | null = pending ? { kind: 'unrecorded', second: pending } : null
   const flowOf = (item: Run['item']): Flow => (run?.item === item ? run.flow : item === 'signer' && stranded ? stranded : { kind: 'idle' })
   const fileFlow = flowOf('file')
   const safeFlow = flowOf('safe')
@@ -747,7 +751,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
             </div>
             {backupError ? (
               <p className="err" role="alert">
-                {securityCopy.backupFailed}
+                {backupError}
               </p>
             ) : null}
           </div>

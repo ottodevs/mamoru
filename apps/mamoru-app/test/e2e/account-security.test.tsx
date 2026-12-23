@@ -337,24 +337,86 @@ describe('round 2: passkey backup help and the passkey dialog', () => {
 })
 
 describe('round 2: a new passkey stays on this device until the Worker records it', () => {
-  test('kept from creation, dropped only after the record succeeds', async () => {
+  type Second = { credentialId: string; x: `0x${string}`; y: `0x${string}`; proxy: `0x${string}` }
+  const PENDING = 'mamoru.secondPasskey.pending.'
+  const ACCOUNT = '11111111-1111-4111-8111-111111111111'
+  /** A browser with storage and an authenticator that makes a new P-256 passkey per call: what two tabs of one browser share. */
+  const browser = async (run: (m: typeof import('../../src/web/lib/account-security.ts'), store: Map<string, string>) => Promise<void>) => {
     const store = new Map<string, string>()
-    const ls = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) }
-    const g = globalThis as unknown as { localStorage?: unknown }
-    const prev = g.localStorage
-    g.localStorage = ls
-    try {
-      const m = await import('../../src/web/lib/account-security.ts')
-      const p = { credentialId: 'Y3JlZGVudGlhbC0wMDAx', x: `0x${'11'.repeat(32)}`, y: `0x${'22'.repeat(32)}`, proxy: '0x5a7e00000000000000000000000000000000aaaa' } as const
-      ls.setItem('mamoru.secondPasskey.pending.acct-1', JSON.stringify(p))
-      expect(m.pendingPasskey('acct-1')).toEqual(p)
-      // A failed record keeps it.
-      await expect(m.recordSecondPasskey({ recordSecondPasskey: () => Promise.reject(new Error('D1 down')) }, 'acct-1', p)).rejects.toThrow('D1 down')
-      expect(m.pendingPasskey('acct-1')).toEqual(p)
-      await m.recordSecondPasskey({ recordSecondPasskey: () => Promise.resolve({ ok: true as const, proxy: p.proxy }) }, 'acct-1', p)
-      expect(m.pendingPasskey('acct-1')).toBeNull()
-    } finally {
-      g.localStorage = prev
+    const ls = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+      removeItem: (k: string) => void store.delete(k),
+      key: (i: number) => [...store.keys()][i] ?? null,
+      get length() {
+        return store.size
+      },
     }
+    let made = 0
+    const create = async () => {
+      const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
+      const spki = await crypto.subtle.exportKey('spki', pair.publicKey)
+      return { rawId: new Uint8Array(16).fill(++made).buffer, response: { getPublicKeyAlgorithm: () => -7, getPublicKey: () => spki, clientDataJSON: new ArrayBuffer(4), getAuthenticatorData: () => new ArrayBuffer(4), getTransports: () => [] } }
+    }
+    const fakes: Record<string, unknown> = { localStorage: ls, navigator: { credentials: { create } }, PublicKeyCredential: class {}, location: { hostname: 'app.mamoru.lol' } }
+    const before = Object.keys(fakes).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const)
+    for (const [k, value] of Object.entries(fakes)) Object.defineProperty(globalThis, k, { value, configurable: true, writable: true })
+    try {
+      await run(await import('../../src/web/lib/account-security.ts'), store)
+    } finally {
+      for (const [k, d] of before) {
+        if (d) Object.defineProperty(globalThis, k, d)
+        else delete (globalThis as Record<string, unknown>)[k]
+      }
+    }
+  }
+  const issues = { backupOwnerChallenge: (_k: string, b: { address: `0x${string}` }) => Promise.resolve({ backup: b.address, message: 'm', nonce: 'n', issuedAt: '2026-12-23T00:00:00Z', expiresAt: '2026-12-23T00:05:00Z' }) } as never
+  const refuses = { backupOwnerChallenge: () => Promise.reject(new Error('refused')) } as never
+  const records = { recordSecondPasskey: () => Promise.resolve({ ok: true as const, proxy: SAFE }) }
+
+  test('kept from creation, dropped only after the record succeeds', () =>
+    browser(async (m) => {
+      const { second } = await m.createSecondPasskey(issues, ACCOUNT, SAFE)
+      const kept: Second = { credentialId: second.credentialId, x: second.x, y: second.y, proxy: second.owner.address }
+      expect(m.pendingPasskeys(ACCOUNT)).toEqual([kept])
+      // A failed record keeps it.
+      await expect(m.recordSecondPasskey({ recordSecondPasskey: () => Promise.reject(new Error('D1 down')) }, ACCOUNT, kept)).rejects.toThrow('D1 down')
+      expect(m.pendingPasskeys(ACCOUNT)).toEqual([kept])
+      await m.recordSecondPasskey(records, ACCOUNT, kept)
+      expect(m.pendingPasskeys(ACCOUNT)).toEqual([])
+    }))
+
+  test('#592: another tab that creates a passkey, refused or recorded, leaves the first one to finish', () =>
+    browser(async (m) => {
+      const a = (await m.createSecondPasskey(issues, ACCOUNT, SAFE)).second
+      await expect(m.createSecondPasskey(refuses, ACCOUNT, SAFE)).rejects.toThrow('refused')
+      const c = (await m.createSecondPasskey(issues, ACCOUNT, SAFE)).second
+      expect(m.pendingPasskeys(ACCOUNT)).toHaveLength(3)
+      await m.recordSecondPasskey(records, ACCOUNT, c)
+      const left = m.pendingPasskeys(ACCOUNT)
+      expect(left).toHaveLength(2)
+      expect(left).toContainEqual({ credentialId: a.credentialId, x: a.x, y: a.y, proxy: a.owner.address })
+      // Another account, and the same owner's account on another network, see none of them.
+      for (const other of ['22222222-2222-4222-8222-222222222222', `${ACCOUNT}@143`]) expect(m.pendingPasskeys(other)).toEqual([])
+    }))
+
+  test('#592: the single entry kept before this change is still offered, and dropped once recorded', () =>
+    browser(async (m, store) => {
+      const old: Second = { credentialId: 'Y3JlZGVudGlhbC0wMDAx', x: `0x${'11'.repeat(32)}`, y: `0x${'22'.repeat(32)}`, proxy: '0x5a7e00000000000000000000000000000000aaaa' }
+      store.set(PENDING + ACCOUNT, JSON.stringify(old))
+      store.set(`${PENDING}${ACCOUNT}.0xbad`, '{not json')
+      const b = (await m.createSecondPasskey(issues, ACCOUNT, SAFE)).second
+      expect(m.pendingPasskeys(ACCOUNT)).toContainEqual(old)
+      await m.recordSecondPasskey(records, ACCOUNT, b)
+      expect(m.pendingPasskeys(ACCOUNT)).toEqual([old])
+      await m.recordSecondPasskey(records, ACCOUNT, old)
+      expect(m.pendingPasskeys(ACCOUNT)).toEqual([])
+    }))
+
+  test('#592: the panel offers to finish the one that is on the Safe, whichever was created last', async () => {
+    // The panel reads its code in an effect, which a static render never runs: the choice is pinned at its source.
+    const src = await Bun.file(new URL('../../src/web/components/account-security.tsx', import.meta.url)).text()
+    expect(src).toContain('mod?.pendingPasskeys(accountKey).find((p) => sec.unusableOwners.includes(p.proxy.toLowerCase()))')
+    expect(src).toContain('api.setPasskeyBackup(accountKey, done, session?.passkeyRef)')
   })
 })

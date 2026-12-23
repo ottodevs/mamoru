@@ -180,7 +180,7 @@ export type ApiClient = {
   /** otto/mamoru#512 (guardian_recovery): recovery requests pending on the owner's Safes, every chain. */
   recoveryRequests(accountKey: string): Promise<RecoveryRequestsView>
   /** Security panel: the owner's own tick that their passkey is backed up (or the untick). */
-  setPasskeyBackup(accountKey: string, done: boolean): Promise<{ done: boolean }>
+  setPasskeyBackup(accountKey: string, done: boolean, passkey: string | undefined): Promise<{ done: boolean }>
   /** Security panel (#496): the key of a second passkey the Safe confirmed as owner, so Mamoru knows that signer. */
   recordSecondPasskey(accountKey: string, body: { credentialId: string; x: string; y: string }): Promise<{ ok: true; proxy: string }>
 }
@@ -346,7 +346,7 @@ export const httpClient: ApiClient = {
   guardianCancelPrepare: (k) => post<GuardianToSign>(acct(k, 'guardian/cancel/prepare')),
   guardianCancel: (k, sig) => post<{ state: 'done'; status: GuardianStatusJson }>(acct(k, 'guardian/cancel'), sig),
   recoveryRequests: (k) => request<RecoveryRequestsView>(acct(k, 'recovery-requests')),
-  setPasskeyBackup: (k, done) => request<{ done: boolean }>(acct(k, 'passkey-backup'), { method: 'PUT', body: JSON.stringify({ done }) }),
+  setPasskeyBackup: (k, done, passkey) => request<{ done: boolean }>(acct(k, 'passkey-backup'), { method: 'PUT', body: JSON.stringify({ done, ...(passkey ? { passkey } : {}) }) }),
   recordSecondPasskey: (k, body) => post<{ ok: true; proxy: string }>(acct(k, 'second-passkey'), body),
   feedback: (body) => post<FeedbackResponse>('/api/feedback', body),
 }

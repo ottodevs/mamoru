@@ -37,6 +37,8 @@ export type SessionView = {
   recoverySaved?: boolean
   /** The owner ticked that their passkey is backed up (Security panel). Their word only: never a signing or recovery method. */
   passkeyBackup?: boolean
+  /** otto/mamoru#592: which passkey the account has now (a digest of its credential id). The backup tick names it, so a panel opened before a recovery cannot tick the new passkey. */
+  passkeyRef?: string
   /** otto/mamoru#489: the Base account's address, so the SPA can name its passkey in the password manager. */
   address?: Hex0x
   /** otto/mamoru#489: what the owner's passkey reported about its copies; absent until it has been seen. */
