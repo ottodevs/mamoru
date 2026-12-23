@@ -1,8 +1,6 @@
 // otto/mamoru#613 (spec 018 T1, RC-01, RC-03 to RC-06, RC-26): any passkey the Safe has as an owner approves, and no other. The operator
 // over a fake chain (owner-world.ts); the same paths on real contracts are in approving-signer-fork.test.ts.
 import { describe, expect, test } from 'bun:test'
-import { readdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { decodeFunctionData, keccak256, numberToHex, toHex, type Hex } from 'viem'
 import type { AccountContext, Address } from '@mamoru/domain'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
@@ -12,6 +10,7 @@ import { allFlagsOff } from '@mamoru/policy'
 import { factorySpec } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import type { Operator, OperatorConfig } from '../src/operator.ts'
+import { operatorSignature, startServer } from '../src/server.ts'
 import type { AccountState } from '../src/state.ts'
 import { ctx, odd as K2, passkey as K1, quiet, SAFE, sign, TO, world } from './owner-world.ts'
 
@@ -176,48 +175,6 @@ describe('RCS-16: the creation passkey, replaced by a recovery and added again, 
   })
 })
 
-describe('RC-26, RC-50: the cancel of a recovery is behind second_passkey_live alone, everything else behind approve_any_passkey alone', () => {
-  const bad = { ...ctx, approver: { x: '0x' as Hex, y: numberToHex(1n) } }
-  /** The key each of these hands to the guardian relay: undefined is the creation passkey, exactly as before. */
-  async function handed(cfg: Partial<OperatorConfig>, c: AccountContext) {
-    const w = safeOf([P2, SHARED], cfg)
-    const seen: Record<string, unknown> = {}
-    const note = (what: string) => async (a: { approver?: unknown }) => ((seen[what] = a.approver), { status: {} })
-    ;(w.op as unknown as { guardianRelayHeld: unknown }).guardianRelayHeld = { prepareCancel: note('cancel/prepare'), submit: note('cancel'), prepareRemove: note('remove/prepare') }
-    await quiet(async () => {
-      await w.op.prepareCancelRecovery(c)
-      await w.op.submitCancelRecovery(c, {} as never)
-      await w.op.prepareGuardianRemove(c, {})
-    })
-    return { cancel: [seen['cancel/prepare'], seen.cancel], remove: seen['remove/prepare'] }
-  }
-  const k1 = { x: K1.x, y: K1.y }
-  const k2 = { x: K2.x, y: K2.y }
-
-  test('both off: the named key goes nowhere', async () => {
-    for (const cfg of [{}, flag(undefined), flag([])]) expect(await handed(cfg, byK2)).toEqual({ cancel: [undefined, undefined], remove: undefined })
-  })
-
-  test('approve_any_passkey alone: not the cancel', async () => {
-    expect(await handed(ON, byK2)).toEqual({ cancel: [undefined, undefined], remove: k2 })
-  })
-
-  test('second_passkey_live alone: the cancel and nothing else', async () => {
-    expect(await handed(flag(undefined, true), byK2)).toEqual({ cancel: [k2, k2], remove: undefined })
-    expect(await handed(flag(undefined, true), ctx)).toEqual({ cancel: [k1, k1], remove: undefined })
-    const w = safeOf([P2, SHARED], flag(undefined, true))
-    expect(await refusal(w.op.prepareCancelRecovery(bad))).toEqual({ status: 400, code: 'BAD_REQUEST' })
-    w.knobs.sim = 'ok'
-    const t = await transfer(w.op, byK2)
-    w.knobs.sim = 'revert'
-    expect((await quiet(() => refusal(w.op.submit(byK2, 'transfer', sign(t, K2))))).out).toEqual({ status: 400, code: 'BAD_SIGNATURE' })
-  })
-
-  test('both on', async () => {
-    expect(await handed(flag(null, true), byK2)).toEqual({ cancel: [k2, k2], remove: k2 })
-  })
-})
-
 describe('RC-03: the creation key is the operator\'s own', () => {
   test('a context that presents another key as the creation one is not that account', async () => {
     const w = safeOf([P2, SHARED])
@@ -273,19 +230,67 @@ describe('anything else is refused and the relayer spends nothing', () => {
     expect(w.sent).toHaveLength(0)
   })
 
-  test('RC-03: owners that cannot be read refuse another passkey, retryable, and never stop the creation one', async () => {
+  test('RC-03: owners that cannot be read refuse every passkey, the creation one too, and it can be tried again', async () => {
     const w = safeOf([P2, SHARED])
+    const UNREAD = { status: 503, code: 'OWNER_CHECK_UNAVAILABLE' }
     const t = await transfer(w.op, byK2)
     const own = await transfer(w.op, ctx)
     w.knobs.owners = 'down'
-    expect(await refusal(w.op.submit(byK2, 'transfer', sign(t, K2)))).toEqual({ status: 503, code: 'OWNER_CHECK_UNAVAILABLE' })
+    expect(await refusal(w.op.submit(byK2, 'transfer', sign(t, K2)))).toEqual(UNREAD)
+    expect(await refusal(w.op.submit(ctx, 'transfer', sign(own, K1)))).toEqual(UNREAD)
+    expect(await refusal(transfer(w.op, ctx))).toEqual(UNREAD)
     expect(w.sent).toHaveLength(0)
+    // The same approval goes through once they can be read.
+    w.knobs.owners = [P2, SHARED]
     expect((await quiet(() => w.op.submit(ctx, 'transfer', sign(own, K1)))).out).toMatchObject({ state: 'confirmed' })
   })
 
-  test('a named key that is not one', async () => {
+  test('the flag off: nobody asks for the owners, so not reading them stops nothing', async () => {
+    const w = safeOf([P2, SHARED], flag([]))
+    w.knobs.owners = 'down'
+    const t = await transfer(w.op, ctx)
+    expect((await quiet(() => w.op.submit(ctx, 'transfer', sign(t, K1)))).out).toMatchObject({ state: 'confirmed' })
+    expect(w.knobs.asked).not.toContain('getOwners')
+  })
+
+  test('a signature that is not the second passkey\'s spends the approval, like one the chain refuses', async () => {
     const w = safeOf([P2, SHARED])
-    expect(await refusal(Promise.resolve().then(() => w.op.account({ ...ctx, approver: { x: '0x' as Hex, y: numberToHex(1n) } })))).toEqual({ status: 400, code: 'BAD_REQUEST' })
+    const t = await transfer(w.op, byK2)
+    expect(await refusal(w.op.submit(byK2, 'transfer', sign(t, K1)))).toEqual({ status: 400, code: 'BAD_SIGNATURE' })
+    expect(await refusal(w.op.submit(byK2, 'transfer', sign(t, K2)))).toMatchObject({ status: 404 })
+    expect(w.sent).toHaveLength(0)
+  })
+
+  test('a named key that is not one, through the signed header of the Worker: 400 on every route, and nothing of it is kept', async () => {
+    const w = safeOf([P2, SHARED], flag(['k'], true))
+    const secret = 'test-operator-secret'
+    const server = startServer(w.op, { secret, hostname: '127.0.0.1', port: 0, rpcMetrics: { snapshot: () => ({}) } as never, gitSha: 'abc', bootedAt: Date.now(), admission: { preparesPerMinute: 1_000, preparesPerMinuteAll: 1_000 } })
+    const post = async (c: unknown, route: string, body: unknown) => {
+      const header = Buffer.from(JSON.stringify(c)).toString('base64url')
+      const path = `/api/accounts/k/${route}`
+      const text = JSON.stringify(body)
+      const ts = Math.floor(Date.now() / 1000).toString()
+      const r = await fetch(`http://127.0.0.1:${server.port}${path}`, { method: 'POST', body: text, headers: { 'x-mamoru-account': header, 'x-mamoru-ts': ts, 'x-mamoru-sig': operatorSignature(secret, 'POST', path, header, text, ts) } })
+      return { status: r.status, code: ((await r.json()) as { code?: string }).code }
+    }
+    const k2 = byK2.approver!
+    try {
+      const out = await quiet(async () => {
+        for (const approver of [null, '', 'x', 0, false, [], {}, { x: k2.x }, { x: '0x', y: k2.y }, { x: k2.x, y: 'zz' }, { x: k2.x, y: `${k2.y}00` }]) {
+          for (const [route, body] of [['transfer/prepare', { to: TO, amountUsdc: '1000000' }], ['guardian/cancel/prepare', {}]] as const) expect([approver, route, await post({ ...ctx, approver }, route, body)]).toEqual([approver, route, { status: 400, code: 'BAD_REQUEST' }])
+        }
+        expect(await post(byK2, 'transfer/prepare', { to: TO, amountUsdc: '1000000' })).toMatchObject({ status: 200 })
+      })
+      expect(out.logged).toEqual([])
+    } finally {
+      server.stop(true)
+    }
+    for (const approver of [null, k2]) {
+      const f = safeOf([P2, SHARED], flag([]))
+      f.op.account({ ...ctx, approver } as AccountContext)
+      expect(f.state.accounts.k!.ctx).toEqual(ctx)
+      expect('approver' in f.state.accounts.k!.ctx).toBe(false)
+    }
   })
 })
 
@@ -323,6 +328,35 @@ describe('RCS-09: an activation that waits armed is checked against the passkey 
     const a = await armed(flag([]))
     await fire(a.op, a.acc, 5_000_000n)
     expect(a.acc.armed).toBeDefined()
+    expect(a.w.sent).toHaveLength(0)
+  })
+
+  test('owners that cannot be read, before it is prepared or right before the send: it stays armed, whoever approved it, and runs later', async () => {
+    const rcs16 = () => armedByK1([P1, P2], ON)
+    for (const [make, owners] of [[() => armed(), [P2, SHARED]], [rcs16, [P1, P2]]] as const) {
+      for (const late of [false, true]) {
+        const a = await make()
+        const down = () => void (a.w.knobs.owners = 'down')
+        if (late) a.w.knobs.afterSim = down
+        else down()
+        await fire(a.op, a.acc, 5_000_000n)
+        expect(a.w.sent).toHaveLength(0)
+        expect(a.acc.armed).toBeDefined()
+        expect(a.acc.ops.at(-1)).toMatchObject({ state: 'proposed', code: 'ARMED' })
+        a.w.knobs.owners = [...owners]
+        delete a.acc.armed!.retryAt
+        await fire(a.op, a.acc, 5_000_000n)
+        expect(a.acc.active).toBe(true)
+      }
+    }
+  })
+
+  test('the flag turned off and its reserve swap past its deadline: dropped, not kept for a day that cannot come', async () => {
+    const a = await armed(flag([]))
+    a.acc.armed!.reserveDeadline = '1'
+    await fire(a.op, a.acc, 5_000_000n)
+    expect(a.acc.armed).toBeUndefined()
+    expect(a.acc.ops.at(-1)).toMatchObject({ state: 'failed', code: 'RESERVE_SWAP_EXPIRED' })
     expect(a.w.sent).toHaveLength(0)
   })
 
@@ -364,12 +398,4 @@ describe('RCS-09: an activation that waits armed is checked against the passkey 
     expect(a.acc.active).toBe(true)
     expect(signerOfExec(a.w.sent.at(-1)!.data!)).toBe(P1)
   })
-})
-
-test('RC-06: no operator source builds or checks an owner signature for the creation passkey alone', () => {
-  const src = join(import.meta.dir, '../src')
-  const direct = readdirSync(src, { recursive: true, encoding: 'utf8' })
-    .filter((f) => f.endsWith('.ts'))
-    .filter((f) => /\b(browserOwnerSignature|verifyOwnerSignature|browserPasskeyOwnerSignature|verifyPasskeyOwnerSignature)\b/.test(readFileSync(join(src, f), 'utf8')))
-  expect(direct).toEqual([])
 })

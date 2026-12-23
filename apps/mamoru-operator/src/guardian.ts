@@ -13,8 +13,8 @@ import { randomBytes } from 'node:crypto'
 import { getAddress, isAddress, isAddressEqual, keccak256, pad, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import type { Address, OwnerSignature } from '@mamoru/domain'
 import { address, safeAbi, type Registry } from '@mamoru/registry'
-import { approvalSignature, createSignerCall, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
-import { execCall, resolveApprover, type Approver } from './approver.ts'
+import { approvalSignature, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
+import { createSignerTx, execCall, resolveApprover, signerSeen, UNREAD, type Approver } from './approver.ts'
 import { execTransactionData, type SafeTx } from '@mamoru/account/safe'
 import { BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type BackupProof, type SafeTarget } from '@mamoru/account/backup-owner'
 import {
@@ -97,6 +97,7 @@ export type GuardianRelayDeps = {
   relayer: () => Address
   send: (tx: { to: Address; data: Hex }) => Promise<{ hash: Hex; receipt: TransactionReceipt }>
   now?: () => number
+  sleep?: (ms: number) => Promise<void>
 }
 
 export type GuardianAccount = {
@@ -243,8 +244,10 @@ export class GuardianRelay {
   /**
    * `onSend` runs right before the transaction is broadcast, with the guardian and the Safe nonce it spends: from that
    * moment the setup may land whatever the send answers, so the caller records it (fail closed) before it can.
+   * otto/mamoru#613: `gate` is what `onSend` asks before it records, alone: it runs before the approving passkey's proxy is
+   * paid for, so a refused account costs nothing, and a proxy that could not be created leaves no setup recorded.
    */
-  async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint }) => void): Promise<GuardianDone> {
+  async submit(account: GuardianAccount, action: GuardianAction, body: OwnerSignature, onSend?: (p: { guardian: Address | null; nonce: bigint }) => void, gate?: () => void): Promise<GuardianDone> {
     const p = body && typeof body.prepareId === 'string' ? this.prepared.get(body.prepareId) : undefined
     if (!p || p.accountKey !== account.accountKey || p.action !== action || !isAddressEqual(p.safe, account.safe)) refuse(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
     const held = p!
@@ -282,7 +285,10 @@ export class GuardianRelay {
     if (action === 'setup' && held.safeGuardian) await this.checkSafeGuardian(account.safe, held.guardian!, before!.owners)
     const exec = execTransactionData(held.tx, signature!)
     await this.simulate(account.safe, exec, create)
-    if (create) await this.createSigner(create)
+    if (create) {
+      gate?.()
+      await this.createSigner(create)
+    }
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
     onSend?.({ guardian: held.guardian, nonce: held.tx.nonce })
     try {
@@ -394,11 +400,12 @@ export class GuardianRelay {
 
   /** otto/mamoru#613: the approving passkey's proxy, before the transaction it signs. It changes nothing on the Safe. */
   private async createSigner(signer: ApprovingSigner): Promise<void> {
-    const sent = await this.deps.send(createSignerCall(signer.webauthn, this.deps.registry)).catch((e) => {
+    const sent = await this.deps.send(createSignerTx(signer, this.deps.registry)).catch((e) => {
       console.error('[guardian] createSigner:', e instanceof Error ? e.message.split('\n')[0] : String(e))
       return null
     })
     if (sent?.receipt.status !== 'success') refuse(502, 'SIGNER_CREATE_FAILED', 'this did not go through; nothing changed, try again')
+    if (!(await signerSeen(this.deps.client, signer, this.deps.registry, this.deps.sleep))) refuse(UNREAD.status, UNREAD.code, UNREAD.message)
   }
 
   private sweep(): void {

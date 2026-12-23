@@ -12,8 +12,8 @@ import { randomBytes } from 'node:crypto'
 import { getAddress, isAddress, isAddressEqual, toHex, zeroAddress, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import { secondsToBlocks, type Address, type OwnerSignature } from '@mamoru/domain'
 import { address, safeAbi, type Registry } from '@mamoru/registry'
-import { approvalSignature, createSignerCall, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
-import { execCall, resolveApprover, type Approver } from './approver.ts'
+import { approvalSignature, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
+import { createSignerTx, execCall, resolveApprover, signerSeen, UNREAD, type Approver } from './approver.ts'
 import { execTransactionData, type SafeTx } from '@mamoru/account/safe'
 import { BackupOwnerError, changeLanded, followerBackup, isAddOwnerOnly, isOwnerChangeOnly, planBackupOwner, planRemoveOwner, readSafe, safeTxHashOf, sameOwners, SENTINEL, verifyBackupProof, type BackupProof, type OwnerChange, type OwnerClient, type FollowerBackup, type SafeTarget, type VerifiedBackup } from '@mamoru/account/backup-owner'
 import { guardianMethods, readGuardian, type GuardianClient } from '@mamoru/account/guardian'
@@ -230,14 +230,16 @@ export class BackupOwnerRelay {
 
   /**
    * otto/mamoru#594: the removal of one owner, the other owner change this relay sends: `removeOwner(prev, owner, 1)` from
-   * the Safe to itself, built here from a fresh read. Never the passkey signer, and never one that leaves this Safe
+   * the Safe to itself, built here from a fresh read. Never the owner that signs it, and never one that leaves this Safe
    * without two methods (two owners, or one and the recovery file's guardian on this chain): read here, fail closed. A
    * Safe that follows the home must end with the home's set (`intendedOwners`), as for an add.
    */
   private async prepareRemove(account: BackupAccount, body: BackupPrepareBody): Promise<BackupOwnerToSign> {
     if (typeof body.remove !== 'string' || !isAddress(body.remove, { strict: false })) refuse(400, 'BAD_REQUEST', 'the signer to remove is not an address')
     const owner = getAddress(body.remove as string)
-    if (isAddressEqual(owner, address('SafeWebAuthnSharedSigner', this.deps.registry))) refuse(409, 'SIGNER_REMOVE_SELF', 'the passkey that signs cannot remove itself')
+    // otto/mamoru#613: with another passkey approving, the one the account was created with is removed like any other owner
+    // (a stolen first passkey). With none named it is the one that signs.
+    if (!account.approver && isAddressEqual(owner, address('SafeWebAuthnSharedSigner', this.deps.registry))) refuse(409, 'SIGNER_REMOVE_SELF', 'the passkey that signs cannot remove itself')
     const intended = Array.isArray(body.intendedOwners) && body.intendedOwners.length >= 1 && body.intendedOwners.length <= 10 && body.intendedOwners.every((o) => typeof o === 'string' && isAddress(o, { strict: false })) ? (body.intendedOwners as string[]).map((o) => getAddress(o)) : null
     if (body.intendedOwners !== undefined && !intended) refuse(400, 'BAD_REQUEST', 'the owner set is not a list of addresses')
     if (account.role !== 'home' && !intended) refuse(409, 'BACKUP_HOME_FIRST', 'remove the signer on Base first')
@@ -252,7 +254,7 @@ export class BackupOwnerRelay {
     const target: SafeTarget = { chainId: this.deps.chainId, safe: account.safe, role: account.role }
     const step = planRemoveOwner(target, read, owner, this.deps.registry, signer.address)
     if (step.kind === 'absent') refuse(409, 'SIGNER_ABSENT', 'this signer is not on this Safe')
-    if (step.kind === 'blocked') refuse(409, step.reason === 'PASSKEY_SIGNER' ? 'SIGNER_REMOVE_SELF' : 'BACKUP_BLOCKED', `nothing can be removed here (${step.reason})`)
+    if (step.kind === 'blocked') refuse(409, step.reason === 'PASSKEY_SIGNER' ? 'SIGNER_REMOVE_SELF' : 'BACKUP_BLOCKED', step.reason === 'PASSKEY_SIGNER' ? 'the passkey that signs cannot remove itself' : `nothing can be removed here (${step.reason})`)
     const rm = step as Extract<typeof step, { kind: 'remove' }>
     if (intended && !sameOwners(rm.expectedOwners, intended)) refuse(409, 'BACKUP_ORDER_MISMATCH', 'this Safe would not end with the same owners, in the same order, as your Safe on Base: nothing was prepared')
     // The account rule on this Safe after the removal: one method can be lost and the rest still sign or recover.
@@ -322,8 +324,12 @@ export class BackupOwnerRelay {
     if (cur.nonce !== held.tx.nonce || !sameOwners(cur.owners, held.owners)) refuse(409, 'BACKUP_STALE', 'your Safe changed since this was prepared, tap again')
     const exec = execTransactionData(held.tx, signature!)
     await this.simulate(account.safe, exec, create)
-    if (create) await this.createSigner(create)
     if (account.beforeSend) await account.beforeSend(held.expectedOwners)
+    if (create) {
+      await this.createSigner(create)
+      // Time went by: asked again, so nothing but the send itself comes after it.
+      if (account.beforeSend) await account.beforeSend(held.expectedOwners)
+    }
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
     let signed = false
     this.sending.add(account.accountKey)
@@ -489,11 +495,12 @@ export class BackupOwnerRelay {
 
   /** otto/mamoru#613: the approving passkey's proxy, before the change it signs. It changes nothing on the Safe. */
   private async createSigner(signer: ApprovingSigner): Promise<void> {
-    const sent = await this.deps.send(createSignerCall(signer.webauthn, this.deps.registry), () => {}).catch((e) => {
+    const sent = await this.deps.send(createSignerTx(signer, this.deps.registry), () => {}).catch((e) => {
       console.error('[backup-owner] createSigner:', e instanceof Error ? e.message.split('\n')[0] : String(e))
       return null
     })
     if (sent?.receipt.status !== 'success') refuse(502, 'SIGNER_CREATE_FAILED', 'this signer change did not go through; nothing changed, try again')
+    if (!(await signerSeen(this.deps.client, signer, this.deps.registry, this.sleep))) refuse(UNREAD.status, UNREAD.code, UNREAD.message)
   }
 
   private sweep(): void {

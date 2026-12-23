@@ -10,10 +10,10 @@
 // passkey and chain) before the owner's transaction; where the factory itself has no code nothing can be approved. The
 // factory's code is read on its own each time: a call to an address with no code succeeds, sent or through Multicall3, so
 // neither a simulation nor a receipt of createSigner says that it is there.
-import { decodeFunctionResult, keccak256, type Hex, type PublicClient } from 'viem'
+import { decodeFunctionResult, isAddressEqual, keccak256, type Hex, type PublicClient } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { safeAbi, type Registry } from '@mamoru/registry'
-import { afterCreateSigner, approves, approvingSigner, SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH, type ApprovingSigner } from '@mamoru/account/passkey-owner'
+import { afterCreateSigner, approves, approvingSigner, createSignerCall, SIGNER_FACTORY, SIGNER_FACTORY_CODEHASH, type ApprovingSigner } from '@mamoru/account/passkey-owner'
 
 /** Gas of one createSigner, for what is reserved before it is sent (113,608 measured on a Base fork, approving-signer-fork.test.ts). */
 export const SIGNER_CREATE_GAS = 250_000n
@@ -28,7 +28,7 @@ type ChainReads = Pick<PublicClient, 'getCode' | 'readContract'>
 
 export const NOT_OWNER: ApproverRefusal = { status: 409, code: 'SIGNER_NOT_OWNER', message: 'this passkey is not an owner of your account on this network: nothing was sent, approve with one that is' }
 const NO_FACTORY: ApproverRefusal = { status: 409, code: 'SIGNER_FACTORY_MISSING', message: 'this passkey cannot approve on this network yet: nothing was sent, approve with another signer of your account' }
-const UNREAD: ApproverRefusal = { status: 503, code: 'OWNER_CHECK_UNAVAILABLE', message: 'who can approve for your account could not be read just now: nothing was sent, try again in a minute' }
+export const UNREAD: ApproverRefusal = { status: 503, code: 'OWNER_CHECK_UNAVAILABLE', message: 'who can approve for your account could not be read just now: nothing was sent, try again in a minute' }
 
 const hasCode = (code: Hex | undefined): code is Hex => !!code && code !== '0x'
 
@@ -45,15 +45,16 @@ export async function ownersNow(client: ChainReads, safe: Address, creation: rea
 /**
  * Who approves on a Safe whose owners are `owners` (null: not read), for the account created with `creation`. `key`: the
  * passkey that approves; undefined where the account may approve with the creation passkey only (the flag
- * approve_any_passkey off): the shared signer then, with nothing read, as it always was. An unread set refuses any other
- * passkey (fail closed) and lets the creation one go on, whose signature the Safe judges in simulation as it always did.
+ * approve_any_passkey off): the shared signer then, with nothing read, as it always was. With a key, an unread set refuses
+ * every one, the creation key too (fail closed, retryable): which owner it is depends on that set, so a failed read must
+ * never pass for "not an owner", nor for "the shared signer".
  */
 export async function resolveApprover(client: ChainReads, creation: Key, key: Key | undefined, owners: readonly Address[] | null, registry: Registry): Promise<ApproverCheck> {
   if (!key) return { refusal: null, signer: approvingSigner(creation, null, null, registry), create: null }
-  const signer = approvingSigner(creation, key, owners, registry)
-  if (owners && !approves(signer, owners)) return { refusal: NOT_OWNER }
-  if (signer.kind === 'shared') return { refusal: null, signer, create: null }
   if (!owners) return { refusal: UNREAD }
+  const signer = approvingSigner(creation, key, owners, registry)
+  if (!approves(signer, owners)) return { refusal: NOT_OWNER }
+  if (signer.kind === 'shared') return { refusal: null, signer, create: null }
   try {
     if (hasCode(await client.getCode({ address: signer.address }))) return { refusal: null, signer, create: null }
     const factory = await client.getCode({ address: SIGNER_FACTORY })
@@ -63,6 +64,30 @@ export async function resolveApprover(client: ChainReads, creation: Key, key: Ke
   } catch {
     return { refusal: UNREAD }
   }
+}
+
+/** The createSigner transaction of a signer to be created. Its target is the address whose code `resolveApprover` checked, or nothing is sent. */
+export function createSignerTx(signer: ApprovingSigner, registry: Registry): { to: Address; data: Hex } {
+  const call = createSignerCall(signer.webauthn, registry)
+  if (!isAddressEqual(call.to, SIGNER_FACTORY)) throw new Error(`createSigner would go to ${call.to}, not to the passkey factory`)
+  return call
+}
+
+/** How often, and how many times, a proxy just created is looked for: about one block on Ethereum, five seconds elsewhere. */
+const SEEN_TRIES = 10
+const SEEN_MS = (registry: Registry) => (registry.chainId === 1 ? 1_500 : 500)
+
+/**
+ * After a createSigner receipt, before the owner's transaction is simulated or sent: true once `client` shows the proxy's
+ * code. A load-balanced provider can answer from a node a block behind, where a good approval would be refused. False when
+ * it never does within the bound: the caller sends nothing more, and the next try finds the proxy there.
+ */
+export async function signerSeen(client: Pick<PublicClient, 'getCode'>, signer: ApprovingSigner, registry: Registry, sleep: (ms: number) => Promise<unknown> = Bun.sleep): Promise<boolean> {
+  for (let i = 0; i < SEEN_TRIES; i++) {
+    if (i) await sleep(SEEN_MS(registry))
+    if (hasCode(await client.getCode({ address: signer.address }).catch(() => undefined))) return true
+  }
+  return false
 }
 
 /**

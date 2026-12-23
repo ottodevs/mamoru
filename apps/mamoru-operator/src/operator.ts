@@ -81,9 +81,9 @@ import { poolDepthFor, type PoolDepthCache } from './pool-depth.ts'
 import { livePoolStats, monadPoolStats, type PoolStatsCache } from './pool-stats.ts'
 import { depthShortOf, fitRemoteCap, v4OpRoom } from './remote-depth.ts'
 import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type BackupOwnerToSign, type BackupPrepareBody, type BackupRelayDeps, type BackupSubmitBody } from './backup-owner.ts'
-import { execCall, NOT_OWNER, ownersNow, resolveApprover, SIGNER_CREATE_GAS, type Approver, type ApproverCheck } from './approver.ts'
+import { createSignerTx, execCall, NOT_OWNER, ownersNow, resolveApprover, SIGNER_CREATE_GAS, signerSeen, type Approver, type ApproverCheck } from './approver.ts'
 import { followerState, ownerAddsFor, readSafe as readOwners, type OwnerClient } from '@mamoru/account/backup-owner'
-import { approvalSignature, createSignerCall, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
+import { approvalSignature, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
 import { parsePasskeyKey } from '@mamoru/account/guardian/recovery'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
@@ -1995,7 +1995,7 @@ export class Operator {
       if (other) throw new HttpError(409, 'ACCOUNT_MISMATCH', 'this Safe is already known under another accountKey')
       // otto/mamoru#613: who approves belongs to this request, never to the stored account.
       const { approver: _, ...stored } = ctx
-      acc = { accountKey: ctx.accountKey, ctx: ctx.approver ? stored : ctx, trusted: false, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
+      acc = { accountKey: ctx.accountKey, ctx: 'approver' in ctx ? stored : ctx, trusted: false, active: false, grants: [], revoked: [], managedTokenIds: [], depositsAfter: '0', historyFromBlock: '0', epoch: 0, ops: [], seq: 0 }
       if (!opts.readOnly) {
         this.store.state.accounts[ctx.accountKey] = acc
         this.store.save()
@@ -2021,7 +2021,7 @@ export class Operator {
    */
   private naming(acc: AccountState, live: LiveAccount, named: { x: Hex; y: Hex } | undefined): LiveAccount {
     const webauthn = webAuthnSigner(BigInt(acc.ctx.passkey.x), BigInt(acc.ctx.passkey.y), this.cfg.registry)
-    const key = named ? parsePasskeyKey(named) : { x: webauthn.x, y: webauthn.y }
+    const key = named === undefined ? { x: webauthn.x, y: webauthn.y } : parsePasskeyKey(named)
     if (!key) throw new HttpError(400, 'BAD_REQUEST', 'the approving passkey is not a key')
     return { ...live, webauthn, approver: key }
   }
@@ -2043,8 +2043,13 @@ export class Operator {
     return c
   }
 
-  /** otto/mamoru#613: the creation key and the key that approves a request, for BridgeOut (which owner it is there comes from the Safe on Ethereum). */
+  /**
+   * otto/mamoru#613: the creation key and the key that approves a request, for BridgeOut (which owner it is there comes from
+   * the Safe on Ethereum). The scope is decided first, from what cannot fail: outside it BridgeOut is told nothing and goes
+   * on exactly as before, without this operator's own checks of the context.
+   */
   approverOf(ctx: AccountContext): { creation: { x: bigint; y: bigint }; key: { x: bigint; y: bigint } } | undefined {
+    if (!this.inScope(this.store.state.accounts[ctx.accountKey] ?? { accountKey: ctx.accountKey, ctx }, 'approve_any_passkey')) return undefined
     const { live } = this.account(ctx, { readOnly: true })
     return live.approver && { creation: live.webauthn, key: live.approver }
   }
@@ -2483,6 +2488,18 @@ export class Operator {
     if (home.length < 3) throw new HttpError(409, 'SIGNER_LAST_METHOD', 'your Safes on other networks would keep one way to sign: add another signer first')
   }
 
+  /**
+   * otto/mamoru#613 (spec 018 RC-06): the passkey the account was created with, removed by another one. Refused while the
+   * account has a Safe on Monad (or its policy gives it one): that Safe follows the home's owners, and there no passkey but
+   * the first can sign yet (its owner is the shared signer; any other needs a proxy, and Monad has no factory to create it).
+   * The home would lose the first passkey and that Safe would be left with nobody able to approve. The Safe on Ethereum
+   * follows like for any other signer. Without another passkey approving, the relay's own refusal answers, as before.
+   */
+  private firstPasskeyGate(acc: AccountState, live: LiveAccount, owner: unknown): void {
+    if (!live.approver || typeof owner !== 'string' || owner.toLowerCase() !== address('SafeWebAuthnSharedSigner', this.cfg.registry).toLowerCase()) return
+    if (this.remoteSafe(acc)) throw new HttpError(409, 'SIGNER_NEEDED_REMOTE', 'the first passkey of your account is the only passkey that can sign on your Safe on Monad: it cannot be removed while your account uses that network')
+  }
+
   private relayFor(target: 'home' | 'remote' | 'sibling'): BackupOwnerRelay {
     return target === 'sibling' ? this.siblingOwnerRelay() : this.backupOwnerRelay()
   }
@@ -2506,7 +2523,10 @@ export class Operator {
       if (target !== 'home' && !intended) throw new HttpError(409, 'BACKUP_HOME_FIRST', 'add the backup on Base first')
       const gate = target === 'home' ? await this.backupGate(acc) : await this.followGate(acc, ctx, target, intended)
       if (gate) throw new HttpError(gate.code === 'BACKUP_READ_UNAVAILABLE' ? 503 : 409, gate.code, gate.message)
-      if (target === 'home' && body?.remove !== undefined) await this.removalGate(acc)
+      if (target === 'home' && body?.remove !== undefined) {
+        this.firstPasskeyGate(acc, live, body.remove)
+        await this.removalGate(acc)
+      }
       return await this.relayFor(target).prepare({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn, approver: live.approver }, body).catch((e) => this.backupRefusal(e))
     } finally {
       release()
@@ -2529,7 +2549,10 @@ export class Operator {
       if (target !== 'home' && !expected) throw new HttpError(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
       const gate = target === 'home' ? await this.backupGate(acc) : await this.followGate(acc, ctx, target, expected)
       if (gate) throw new HttpError(gate.code === 'BACKUP_READ_UNAVAILABLE' ? 503 : 409, gate.code, gate.message)
-      if (target === 'home' && body?.namedRemove !== undefined) await this.removalGate(acc)
+      if (target === 'home' && body?.namedRemove !== undefined) {
+        this.firstPasskeyGate(acc, live, body.namedRemove)
+        await this.removalGate(acc)
+      }
       // otto/mamoru#508: the home's owners on Base once more, right before the send: a signer removed there since is not sent.
       // Accepted (narrowed, not closed): a removal on Base between this read and the broadcast, by the owner while their
       // own approval is being sent elsewhere (docs/backup-owner-in-flight.md).
@@ -2568,7 +2591,12 @@ export class Operator {
 
   /** The account has, or is on its way to, a Safe on another network (design C, V4 remote or buckets, Ethereum sibling). */
   private otherChainSafe(acc: AccountState): boolean {
-    return !!(acc.remote || acc.oneAuth?.remote || this.siblingStarted?.(acc.accountKey) || (this.onV4(acc) ? this.v4PolicyOf(acc) : this.enginePolicyOf(acc)).remoteBuckets?.length)
+    return this.remoteSafe(acc) || !!this.siblingStarted?.(acc.accountKey)
+  }
+
+  /** The same without the Ethereum sibling: the Safe on Monad the engine invests through (design C, or V4's remote), or its buckets. */
+  private remoteSafe(acc: AccountState): boolean {
+    return !!(acc.remote || acc.oneAuth?.remote || (this.onV4(acc) ? this.v4PolicyOf(acc) : this.enginePolicyOf(acc)).remoteBuckets?.length)
   }
 
   private guardianRelay(): GuardianRelay {
@@ -2624,15 +2652,18 @@ export class Operator {
       if (gate) throw new HttpError(409, gate.code, gate.message)
       // Recorded as pending before the broadcast (fail closed): a send that errors may still land, and from then on no Safe
       // of the account on another chain may be set up. A status read clears it only when it can no longer land.
+      const gateNow = () => {
+        const again = this.guardianGate(acc)
+        if (again) throw new HttpError(409, again.code, again.message)
+      }
       const onSend = ({ guardian, nonce }: { guardian: Address | null; nonce: bigint }) => {
         // Asked again with no await before the record: a remote or sibling that started while the passkey's signature and
         // the simulation were checked stops the setup here, before anything is broadcast.
-        const again = this.guardianGate(acc)
-        if (again) throw new HttpError(409, again.code, again.message)
+        gateNow()
         acc.guardian = { address: getAddress(guardian!), at: new Date().toISOString(), pending: { nonce: nonce.toString() } }
         this.store.save()
       }
-      const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, 'setup', body, onSend).catch((e) => this.backupRefusal(e))
+      const done = await this.guardianRelay().submit({ accountKey: ctx.accountKey, safe: live.safe, webauthn: live.webauthn, approver: live.approver }, 'setup', body, onSend, gateNow).catch((e) => this.backupRefusal(e))
       const g = done.status.state === 'deployed' ? done.status.guardians[0] : undefined
       if (g) {
         acc.guardian = { address: getAddress(g), at: new Date().toISOString() }
@@ -3679,7 +3710,7 @@ export class Operator {
    * field counts: null = everyone (and the boolean agrees); a list = only those accounts (key or Safe address, a remote account counting as its home key);
    * malformed reached us as [] = nobody; missing (an older Worker) = nobody.
    */
-  private inScope(acc: AccountState, flag: 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey'): boolean {
+  private inScope(acc: Pick<AccountState, 'accountKey' | 'ctx'>, flag: 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey'): boolean {
     const scope = this.cfg.opsScopedFlags?.()[flag]
     if (scope === null) return this.cfg.opsFlags?.()[flag] === true
     if (!Array.isArray(scope)) return false
@@ -6733,7 +6764,10 @@ export class Operator {
     // signature is refused; a pool that cannot answer is a retryable 503.
     // otto/mamoru#613: that second opinion is the creation passkey's alone. Any other passkey's check must say yes.
     if (!(await verifyApproval(signature, p.safeTxHash, signer, this.cfg.registry))) {
-      if (signer.kind === 'proxy') throw new HttpError(400, 'BAD_SIGNATURE', 'the passkey signature does not match this account and transaction')
+      if (signer.kind === 'proxy') {
+        this.prepared.delete(p.prepareId)
+        throw new HttpError(400, 'BAD_SIGNATURE', 'the passkey signature does not match this account and transaction')
+      }
       const truth = await this.quorum(live, execData(p.tx, signature))
       if (truth.outcome === 'unavailable') {
         logErr(`[owner] ${acc.accountKey} ${kind} signature not verified off chain and not proven by the trusted providers, retryable:`, truth.why)
@@ -7070,8 +7104,7 @@ export class Operator {
     // providers decide (quorum): their agreement is the proof, any revert is the refusal, one provider alone is neither.
     const data = execData(p.tx, signature)
     // Spec 018 RC-03: an armed approval may be days old: what signed it is an owner of the Safe now, or nothing is sent.
-    const approver = await this.approverCheck(live, p.signer?.kind ?? 'shared')
-    if (approver.refusal?.code === 'OWNER_CHECK_UNAVAILABLE') throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
+    const approver = await this.approverForSend(live, p)
     if (approver.refusal) return { code: approver.refusal.code }
     const { signer, create } = approver
     let proven = await verifyApproval(signature, p.safeTxHash, signer, this.cfg.registry)
@@ -7187,7 +7220,7 @@ export class Operator {
   /** The relayer's own sequence in one eth_simulateV1 block: the factory call when the Safe has no code, `create`'s proxy when the approving passkey has none, then execTransaction. */
   private async simulateOwner(client: PublicClient, live: LiveAccount, deployed: boolean, data: Hex, create: ApprovingSigner | null = null): Promise<Outcome> {
     const from = this.relayer.address
-    const calls = [...(deployed ? [] : [{ from, ...deployCall(live) }]), ...(create ? [{ from, ...createSignerCall(create.webauthn, this.cfg.registry) }] : []), { from, to: live.safe, data }]
+    const calls = [...(deployed ? [] : [{ from, ...deployCall(live) }]), ...(create ? [{ from, ...createSignerTx(create, this.cfg.registry) }] : []), { from, to: live.safe, data }]
     let res: SimCallResult[] | undefined
     let why = 'simulation unavailable'
     for (let i = 0; i < SIM_TRIES && !res; i++) {
@@ -7473,14 +7506,14 @@ export class Operator {
       const { deployed, nonce } = await readSafeNonce(this.client, live.safe)
       if (deployed && nonce !== a.tx.nonce) return this.nonceMoved(acc, a, nonce)
     }
-    // otto/mamoru#613: signed by a passkey's proxy, and the flag was turned off since: kept, not sent, until it is back on.
-    if (a.signer?.kind === 'proxy' && !live.approver) return this.park(acc, ARM_CAP_HOLD_MS)
     // otto/mamoru#15: its reserve swap at or near its deadline can never run. An approval never sent is dropped and the
     // owner asked for a new one (a failed start); one sent before goes on to executeOwner, which leaves it to the chain.
     if (!tried && a.reserveDeadline && reserveExpired(BigInt(a.reserveDeadline), BigInt(Math.floor(Date.now() / 1000)))) {
       console.log(`[armed] ${acc.accountKey} ${a.opId} gas reserve swap near its deadline, never sent: dropped, the owner approves again`)
       return this.disarm(acc, RESERVE_SWAP_EXPIRED)
     }
+    // otto/mamoru#613: signed by a passkey's proxy, and the flag was turned off since: kept, not sent, until it is back on.
+    if (a.signer?.kind === 'proxy' && !live.approver) return this.park(acc, ARM_CAP_HOLD_MS)
     // Nothing in the Safe: the look was only for the nonce of an approval already sent once.
     if (usdc === 0n) return
     // otto/mamoru#140: earlier grants still enabled on the Safe (STOP_FIRST): not run beside them, held until a stop.
@@ -7699,11 +7732,13 @@ export class Operator {
 
   private async executeOwner(acc: AccountState, live: LiveAccount, p: Prepared, signature: Hex, op: OpView): Promise<void> {
     let activation: SponsorEntry | null = null
-    // otto/mamoru#613: the approving passkey's proxy is created by the relayer too when it has no code: reserved with the rest.
-    const approver = await this.approverCheck(live)
-    const signerGas = !approver.refusal && approver.create ? SIGNER_CREATE_GAS : 0n
     // otto/mamoru#15: a reserve swap at or near its deadline reverts: nothing is reserved, simulated or sent for it.
     if (await this.reserveExpiredOwner(acc, op, p)) return
+    // otto/mamoru#613: who signed it still approves, before anything is reserved. The proxy of the approving passkey is
+    // created by the relayer too when it has no code: reserved with the rest.
+    const approver = await this.approverForSend(live, p)
+    if (approver.refusal) return this.failOwner(acc, op, approver.refusal.code)
+    const signerGas = approver.create ? SIGNER_CREATE_GAS : 0n
     // Under the account lock, right before anything is sent: what was true at submit may not be any more.
     if (p.kind === 'renew') {
       await this.settleRenewals(acc)
@@ -7759,7 +7794,7 @@ export class Operator {
     }
     const spent: { any: boolean; deployWei?: bigint; deploySent?: boolean; deployMaxWei?: bigint; exec?: boolean } = { any: false }
     try {
-      return await this.executeCharged(acc, live, p, signature, op, sponsored as SponsorEntry | null, spent)
+      return await this.executeCharged(acc, live, p, signature, op, sponsored as SponsorEntry | null, spent, signerGas)
     } finally {
       if (sponsored && !spent.any && !this.execTried.has(opKey(acc, op))) this.unchargeSponsor(acc, sponsored)
       // The activation's reservation stays at its estimate once anything was sent (an upper bound: the top-up is in it).
@@ -7771,10 +7806,20 @@ export class Operator {
     }
   }
 
+  /**
+   * Spec 018 RC-03: approverCheck of an approval about to be sent, as what it was signed. Owners or code that could not be
+   * read are no answer: thrown as the retryable 503, so an approval that waits armed is kept, never failed for it.
+   */
+  private async approverForSend(live: LiveAccount, p: Pick<Prepared, 'signer'>): Promise<ApproverCheck> {
+    const c = await this.approverCheck(live, p.signer?.kind ?? 'shared')
+    if (c.refusal?.code === 'OWNER_CHECK_UNAVAILABLE') throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
+    return c
+  }
+
   /** Creates a passkey's proxy (createSigner). What it costs is counted like the Safe's deploy, a lost receipt at its most. */
   private async createSigner(signer: ApprovingSigner, spent: { any: boolean; deployWei?: bigint; deploySent?: boolean; deployMaxWei?: bigint }): Promise<boolean> {
     const before = spent.deployWei ?? 0n
-    const { hash, receipt } = await this.relayer.send(createSignerCall(signer.webauthn, this.cfg.registry), undefined, (maxFeeWei) => {
+    const { hash, receipt } = await this.relayer.send(createSignerTx(signer, this.cfg.registry), undefined, (maxFeeWei) => {
       spent.any = true
       spent.deploySent = true
       spent.deployMaxWei = (spent.deployMaxWei ?? 0n) + maxFeeWei
@@ -7800,7 +7845,7 @@ export class Operator {
     return listed.some((id) => !signed.has(id.toLowerCase())) ? 'STOP_STALE' : null
   }
 
-  private async executeCharged(acc: AccountState, live: LiveAccount, p: Prepared, signature: Hex, op: OpView, sponsored: SponsorEntry | null, spent: { any: boolean; deployWei?: bigint; deploySent?: boolean; deployMaxWei?: bigint; exec?: boolean }): Promise<void> {
+  private async executeCharged(acc: AccountState, live: LiveAccount, p: Prepared, signature: Hex, op: OpView, sponsored: SponsorEntry | null, spent: { any: boolean; deployWei?: bigint; deploySent?: boolean; deployMaxWei?: bigint; exec?: boolean }, signerGas: bigint): Promise<void> {
     const safe = live.safe
     // Before any relayer transaction: signature, guards and a simulation of everything about to be sent.
     const refusal = await this.preflight(acc, live, p, signature)
@@ -7826,9 +7871,14 @@ export class Operator {
     }
     // Spec 018 RC-05: the Safe asks the passkey's proxy whether it signed, so the proxy exists before the owner's transaction.
     // The factory's code is read here too: createSigner sent to an address with no code would succeed and create nothing.
-    const approver = await this.approverCheck(live, p.signer?.kind ?? 'shared')
+    const approver = await this.approverForSend(live, p)
     if (approver.refusal) return this.failOwner(acc, op, approver.refusal.code)
-    if (approver.create && !(await this.createSigner(approver.create, spent))) return this.failOwner(acc, op, 'SIGNER_CREATE_FAILED')
+    if (approver.create) {
+      // Never paid unreserved: its proxy had code when the gas was reserved, so this answer is from a node behind.
+      if (!signerGas) throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
+      if (!(await this.createSigner(approver.create, spent))) return this.failOwner(acc, op, 'SIGNER_CREATE_FAILED')
+      if (!(await signerSeen(this.client, approver.create, this.cfg.registry, (ms) => Bun.sleep(Math.min(ms, this.retryMs))))) throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
+    }
     // otto/mamoru#140 (part 1 #5): the nonce is read before the top-up, not after it, so a Safe whose nonce moved since
     // the preflight never receives the relayer's ETH for a transaction that can no longer run.
     const { nonce } = await readSafeNonce(this.client, safe)
