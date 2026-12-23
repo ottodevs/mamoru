@@ -18,10 +18,10 @@
 // s)`, wrapped as a Safe contract signature from the proxy address instead of the shared signer. Several owners in one
 // signature blob (threshold above 1, or an owner userOp signed by both passkeys) go through `safeSignatures`, which
 // sorts by owner and lays the dynamic parts out the way Safe's checkNSignatures reads them.
-import { concat, decodeAbiParameters, encodeFunctionData, getAddress, getContractAddress, hashMessage, hexToBigInt, hexToBytes, isAddressEqual, keccak256, numberToHex, pad, parseAbi, size, toHex, type Hex } from 'viem'
+import { concat, decodeAbiParameters, decodeFunctionResult, encodeFunctionData, getAddress, getContractAddress, hashMessage, hexToBigInt, hexToBytes, isAddressEqual, keccak256, numberToHex, pad, parseAbi, size, toHex, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, isDeployed, type Registry } from '@mamoru/registry'
-import { clientDataFieldsOf, encodeWebAuthnSignature, fromB64url, parseDerSignature, safeContractSignature, verifyWebAuthnSignature } from '../live/index.ts'
+import { browserOwnerSignature, clientDataFieldsOf, encodeWebAuthnSignature, fromB64url, parseDerSignature, safeContractSignature, verifyOwnerSignature, verifyWebAuthnSignature } from '../live/index.ts'
 import { webAuthnSigner, type WebAuthnSigner } from '../safe/index.ts'
 
 /** SafeWebAuthnSignerFactory v0.2.0 (safe-global/safe-modules, passkey). The Base registry pins it at this address. */
@@ -182,6 +182,63 @@ export async function verifyPasskeyOwnerSignature(signature: Hex, hash: Hex, own
     return await verifyWebAuthnSignature(decodeWebAuthnData(data), hash, owner.webauthn)
   } catch {
     return false
+  }
+}
+
+// ---- the approving signer (otto/mamoru#613, spec 018 RC-01 to RC-05) -------------------------------------------------
+
+/**
+ * Who approves on one Safe: the passkey the account was created with, through SafeWebAuthnSharedSigner while the Safe has
+ * it, or a passkey (a second one, one a recovery installed, the first one added again) through its own proxy. `address` is
+ * the Safe owner that passkey is. It is always made by `approvingSigner` from the key and the Safe's owners on chain,
+ * never read from a request.
+ */
+export type ApprovingSigner = { kind: 'shared' | 'proxy'; address: Address; webauthn: WebAuthnSigner }
+
+/**
+ * RC-03: the approving signer of `key` on a Safe with `owners` (read from the chain), for the account created with the
+ * passkey `creation`. The creation key (or no key): the shared signer when the Safe has it, otherwise that key's proxy,
+ * which is what it is once a recovery replaced it and it was added again. Any other key: always its proxy. Whether the
+ * result is an owner is `approves`. `owners` null (not read): the creation key is the shared signer, as it always was.
+ */
+export function approvingSigner(creation: { x: bigint; y: bigint }, key: { x: bigint; y: bigint } | null | undefined, owners: readonly Address[] | null, registry: Registry = baseRegistry): ApprovingSigner {
+  if (key && (key.x !== creation.x || key.y !== creation.y)) return { kind: 'proxy', ...passkeyOwner(key.x, key.y, registry) }
+  const shared: ApprovingSigner = { kind: 'shared', address: address('SafeWebAuthnSharedSigner', registry), webauthn: webAuthnSigner(creation.x, creation.y, registry) }
+  return !owners || approves(shared, owners) ? shared : { kind: 'proxy', ...passkeyOwner(creation.x, creation.y, registry) }
+}
+
+/** The signer's owner is one of `owners` (the Safe's set, read from the chain). */
+export function approves(signer: Pick<ApprovingSigner, 'address'>, owners: readonly Address[]): boolean {
+  return owners.some((o) => isAddressEqual(o, signer.address))
+}
+
+/**
+ * A browser assertion over `hash` as the Safe signature of `signer`. For the creation passkey, exactly the bytes
+ * `browserOwnerSignature` gives. Throws when the assertion cannot be read or was made over other bytes.
+ */
+export function approvalSignature(sig: BrowserAssertion, hash: Hex, signer: ApprovingSigner, registry: Registry = baseRegistry): Hex {
+  return signer.kind === 'shared' ? browserOwnerSignature(sig, hash, registry) : browserPasskeyOwnerSignature(sig, hash, signer)
+}
+
+/** Off-chain copy of the signer's on-chain check: `signature` is this signer's and its key signed `hash`. */
+export async function verifyApproval(signature: Hex, hash: Hex, signer: ApprovingSigner, registry: Registry = baseRegistry): Promise<boolean> {
+  return signer.kind === 'shared' ? verifyOwnerSignature(signature, hash, signer.webauthn, registry) : verifyPasskeyOwnerSignature(signature, hash, signer)
+}
+
+const aggregateAbi = parseAbi(['struct Call3 { address target; bool allowFailure; bytes callData; }', 'struct Result { bool success; bytes returnData; }', 'function aggregate3(Call3[] calls) payable returns (Result[] returnData)'])
+
+/**
+ * `call` right after `createSigner` for the signer's proxy, as one Multicall3 call where either failing reverts both: what
+ * an approval by a passkey whose proxy has no code yet does, simulated before anything is sent. `result` gives what `call`
+ * returned. Multicall3 reports success for a call to an address with no code, so a missing factory does not show here:
+ * its code is checked on its own first (the operator's approver.ts).
+ */
+export function afterCreateSigner(signer: ApprovingSigner, call: { to: Address; data: Hex }, registry: Registry = baseRegistry): { to: Address; data: Hex; result: (data: Hex | undefined) => Hex } {
+  const create = createSignerCall(signer.webauthn, registry)
+  return {
+    to: address('Multicall3', registry),
+    data: encodeFunctionData({ abi: aggregateAbi, functionName: 'aggregate3', args: [[create, call].map((c) => ({ target: c.to, allowFailure: false, callData: c.data }))] }),
+    result: (data) => decodeFunctionResult({ abi: aggregateAbi, functionName: 'aggregate3', data: data ?? '0x' })[1]!.returnData,
   }
 }
 

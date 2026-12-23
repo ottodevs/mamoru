@@ -43,6 +43,12 @@ export type LiveAccount = {
   /** otto/mamoru#293: a V4 remote Safe (MamoruRemoteInit setup): the factory call `deployCall` sends. */
   create?: { to: Address; data: Hex }
   /**
+   * otto/mamoru#613 (spec 018 RC-01): the key of the passkey that approves this request, when the account may approve with
+   * any of its passkeys. A key alone: which owner it is depends on the Safe's owners on each chain (`approvingSigner` in
+   * passkey-owner). `webauthn` above only derives the address and never changes. Absent: that creation passkey approves.
+   */
+  approver?: { x: bigint; y: bigint }
+  /**
    * otto/mamoru#508: a V4 remote of an account with a recovery guardian: never deployed bare (`deployCall` refuses), only
    * together with its presigned guardian transaction (guardian/remote.ts `v4RemoteGuardianDeploy`).
    */
@@ -401,7 +407,7 @@ export function safeContractSignature(signer: Address, data: Hex): Hex {
  * The Safe signature bytes for a browser assertion. With `safeTxHash`, also
  * checks that the assertion's challenge is that hash.
  */
-export function browserOwnerSignature(sig: OwnerSignature, safeTxHash?: Hex, registry: Registry = baseRegistry): Hex {
+export function browserOwnerSignature(sig: Omit<OwnerSignature, 'prepareId'> & { prepareId?: string }, safeTxHash?: Hex, registry: Registry = baseRegistry): Hex {
   const authenticatorData = toHex(fromB64url(sig.authenticatorData))
   const clientDataJSON = new TextDecoder('utf-8', { fatal: true }).decode(fromB64url(sig.clientDataJSON))
   const { challenge, fields } = clientDataFieldsOf(clientDataJSON)

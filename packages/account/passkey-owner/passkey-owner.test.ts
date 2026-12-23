@@ -1,13 +1,18 @@
 import { describe, expect, test } from 'bun:test'
-import { concat, decodeFunctionData, getAddress, hexToBytes, numberToHex, pad, size, toHex, type Hex } from 'viem'
+import { concat, decodeFunctionData, encodeFunctionResult, getAddress, hexToBytes, numberToHex, pad, size, toHex, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { address, baseRegistry, ethereumRegistry, monadRegistry, safeAbi } from '@mamoru/registry'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../scenarios/webauthn/index.ts'
-import { encodeWebAuthnSignature, safeContractSignature, verifyOwnerSignature } from '../live/index.ts'
+import { browserOwnerSignature, encodeWebAuthnSignature, safeContractSignature, verifyOwnerSignature } from '../live/index.ts'
+import { planGuardian, type GuardianRead } from '../guardian/index.ts'
 import { webAuthnSigner } from '../safe/index.ts'
-import { backupOwnerChallenge, planBackupOwner, verifyBackupProof, type BackupProof, type SafeRead } from '../backup-owner/index.ts'
+import { backupOwnerChallenge, planBackupOwner, planRemoveOwner, verifyBackupProof, type BackupProof, type SafeRead } from '../backup-owner/index.ts'
 import {
+  afterCreateSigner,
+  approvalSignature,
+  approves,
+  approvingSigner,
   browserPasskeyOwnerSignature,
   browserWebAuthnParts,
   createSignerCall,
@@ -22,6 +27,7 @@ import {
   signerFactory,
   signerFactoryAbi,
   signerFactoryDeployed,
+  verifyApproval,
   verifyPasskeyOwnerSignature,
   verifyPasskeyProof,
 } from './index.ts'
@@ -182,5 +188,107 @@ describe('a second passkey as backup owner, through the #493 plan', () => {
       expect(s.expectedOwners).toEqual([owner.address, SIGNER])
       expect(decodeFunctionData({ abi: safeAbi, data: s.tx.data }).args).toEqual([owner.address, 1n])
     }
+  })
+})
+
+describe('the approving signer (otto/mamoru#613, spec 018)', () => {
+  const shared = approvingSigner(A, null, [SIGNER])
+  const proxy = approvingSigner(A, B, [SIGNER])
+
+  test('RC-01, RC-03: the creation key is the shared signer where the Safe has it, any other key always its own proxy', () => {
+    expect(shared).toEqual({ kind: 'shared', address: SIGNER, webauthn: webAuthnSigner(A.x, A.y) })
+    expect(approvingSigner(A, undefined, [proxy.address, SIGNER])).toEqual(shared)
+    expect(approvingSigner(A, { x: A.x, y: A.y }, [SIGNER.toLowerCase() as Address])).toEqual(shared)
+    // Owners that were not read change nothing for the creation passkey.
+    expect(approvingSigner(A, null, null)).toEqual(shared)
+    expect(proxy).toEqual({ kind: 'proxy', ...passkeyOwner(B.x, B.y) })
+    // Half a match is another key.
+    expect(approvingSigner(A, { x: A.x, y: B.y }, [SIGNER]).kind).toBe('proxy')
+    for (const r of [monadRegistry, ethereumRegistry]) expect(approvingSigner(A, B, [SIGNER], r).address).toBe(proxy.address)
+  })
+
+  test('RCS-16: a creation key the Safe has only as its proxy approves as that proxy; one it does not have at all approves nothing', async () => {
+    const own = passkeyOwner(A.x, A.y)
+    const again = approvingSigner(A, null, [own.address, proxy.address])
+    expect(again).toEqual({ kind: 'proxy', ...own })
+    const sig = approvalSignature(browserAssertion(A, HASH), HASH, again)
+    expect(await verifyApproval(sig, HASH, again)).toBe(true)
+    // The same assertion as the shared signer's is another Safe signature, and neither passes as the other.
+    expect(await verifyApproval(sig, HASH, shared)).toBe(false)
+    expect(await verifyApproval(approvalSignature(browserAssertion(A, HASH), HASH, shared), HASH, again)).toBe(false)
+    // Both on the Safe: the shared signer, whose bytes never change.
+    expect(approvingSigner(A, null, [own.address, SIGNER])).toEqual(shared)
+    const none = approvingSigner(A, null, [proxy.address])
+    expect(approves(none, [proxy.address])).toBe(false)
+  })
+
+  test('the creation passkey signs the very bytes it did before', async () => {
+    const sig = browserAssertion(A, HASH)
+    expect(approvalSignature(sig, HASH, shared)).toBe(browserOwnerSignature(sig, HASH))
+    expect(await verifyApproval(approvalSignature(sig, HASH, shared), HASH, shared)).toBe(true)
+  })
+
+  test('RC-04: one passkey\'s assertion never passes as the other\'s, in either direction', async () => {
+    const byA = browserAssertion(A, HASH)
+    const byB = browserAssertion(B, HASH)
+    expect(await verifyApproval(approvalSignature(byB, HASH, proxy), HASH, proxy)).toBe(true)
+    expect(await verifyApproval(approvalSignature(byA, HASH, proxy), HASH, proxy)).toBe(false)
+    expect(await verifyApproval(approvalSignature(byB, HASH, shared), HASH, shared)).toBe(false)
+    // A signature made for one signer is not the other's, whoever made the assertion.
+    expect(await verifyApproval(approvalSignature(byB, HASH, proxy), HASH, shared)).toBe(false)
+    expect(await verifyApproval(approvalSignature(byA, HASH, shared), HASH, proxy)).toBe(false)
+  })
+
+  test('RC-04: an assertion over another hash is refused before a signature is built', () => {
+    const other = `0x${'cd'.repeat(32)}` as Hex
+    for (const s of [shared, proxy]) expect(() => approvalSignature(browserAssertion(B, other), HASH, s)).toThrow()
+  })
+
+  test('RCS-05: only an owner the Safe has approves', () => {
+    expect(approves(proxy, [proxy.address, SIGNER])).toBe(true)
+    expect(approves(proxy, [proxy.address.toLowerCase() as Address])).toBe(true)
+    expect(approves(proxy, [SIGNER])).toBe(false)
+    expect(approves(shared, [proxy.address])).toBe(false)
+    expect(approves(shared, [])).toBe(false)
+  })
+
+  test('RC-05: createSigner and the call in one Multicall3 call where neither may fail, and the call\'s own answer', () => {
+    const call = { to: SAFE, data: '0x1234' as Hex }
+    const w = afterCreateSigner(proxy, call, ethereumRegistry)
+    expect(w.to).toBe(address('Multicall3', ethereumRegistry))
+    const abi = [
+      {
+        type: 'function',
+        name: 'aggregate3',
+        stateMutability: 'payable',
+        inputs: [{ name: 'calls', type: 'tuple[]', components: [{ name: 'target', type: 'address' }, { name: 'allowFailure', type: 'bool' }, { name: 'callData', type: 'bytes' }] }],
+        outputs: [{ name: 'returnData', type: 'tuple[]', components: [{ name: 'success', type: 'bool' }, { name: 'returnData', type: 'bytes' }] }],
+      },
+    ] as const
+    const create = createSignerCall(proxy.webauthn, ethereumRegistry)
+    expect(decodeFunctionData({ abi, data: w.data }).args[0]).toEqual([
+      { target: create.to, allowFailure: false, callData: create.data },
+      { target: SAFE, allowFailure: false, callData: '0x1234' },
+    ])
+    expect(w.result(encodeFunctionResult({ abi, functionName: 'aggregate3', result: [{ success: true, returnData: '0xaa' }, { success: true, returnData: '0xbb' }] }))).toBe('0xbb')
+    expect(() => w.result('0x')).toThrow()
+  })
+
+  test('RC-06: a Safe the creation passkey is no longer an owner of still plans its owner changes, for the passkey that is', () => {
+    const file = getAddress(`0x${'f1'.repeat(20)}`) as Address
+    const next = getAddress(`0x${'b2'.repeat(20)}`) as Address
+    const target = { chainId: 8453, safe: SAFE, role: 'home' as const }
+    const read = { kind: 'safe' as const, owners: [proxy.address, next], threshold: 1n, nonce: 7n, modules: [], moreModules: false, guard: '0x0000000000000000000000000000000000000000' as Address }
+    const add = (approver?: Address) => planBackupOwner([target], [read], { kind: 'wallet', address: file, verified: true } as never, baseRegistry, approver).steps[0]!
+    expect(add()).toMatchObject({ kind: 'blocked', reason: 'NO_PASSKEY_OWNER' })
+    expect(add(proxy.address)).toMatchObject({ kind: 'add', expectedOwners: [file, proxy.address, next] })
+    expect(planRemoveOwner(target, read, next)).toMatchObject({ kind: 'blocked', reason: 'NO_PASSKEY_OWNER' })
+    expect(planRemoveOwner(target, read, next, baseRegistry, proxy.address)).toMatchObject({ kind: 'remove', expectedOwners: [proxy.address] })
+    // The passkey that signs never removes itself; the creation passkey's signer is still not removable here.
+    expect(planRemoveOwner(target, read, proxy.address, baseRegistry, proxy.address)).toMatchObject({ kind: 'blocked', reason: 'PASSKEY_SIGNER' })
+    expect(planRemoveOwner(target, { ...read, owners: [proxy.address, SIGNER] }, SIGNER, baseRegistry, proxy.address)).toMatchObject({ kind: 'blocked', reason: 'PASSKEY_SIGNER' })
+    const g: GuardianRead = { ...read, guardians: [], guardianThreshold: 0n, moduleEnabled: false, request: null, moduleNonce: 0n } as never
+    expect(planGuardian([target], [g], file)[0]).toMatchObject({ kind: 'blocked', reason: 'NO_PASSKEY_OWNER' })
+    expect(planGuardian([target], [g], file, baseRegistry, proxy.address)[0]).toMatchObject({ kind: 'setup', enables: true })
   })
 })

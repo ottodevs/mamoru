@@ -208,9 +208,10 @@ export type GuardianStep =
  * way, or a guardian that is already an owner there (the #495 file-as-owner path: removing it is its own owner change)
  * is `blocked` with the reason. Planning again from fresh reads redoes only what is missing.
  */
-export function planGuardian(targets: readonly SafeTarget[], reads: readonly GuardianRead[], guardian: Address, registry: Registry = baseRegistry): GuardianStep[] {
+export function planGuardian(targets: readonly SafeTarget[], reads: readonly GuardianRead[], guardian: Address, registry: Registry = baseRegistry, approver?: Address): GuardianStep[] {
   if (targets.length !== reads.length) throw new Error('planGuardian: one read per target')
-  const signer = address('SafeWebAuthnSharedSigner', registry)
+  // otto/mamoru#613: the owner that signs the setup (the passkey the account was created with, unless another one approves).
+  const signer = approver ?? address('SafeWebAuthnSharedSigner', registry)
   return targets.map((target, i): GuardianStep => {
     const r = reads[i]!
     const g = checkGuardian(target.safe, guardian, [], registry)

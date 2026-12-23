@@ -558,9 +558,12 @@ export type MigrateV4Input = {
   // session (the CCTP domain and the remote session key the remote chain's operator gave); null: none.
   remote?: { domain: number; sessionKey: Hex0x } | null
 }
-// WebAuthn assertion for SafeWebAuthnSharedSigner (base64url fields as returned by the browser).
+// WebAuthn assertion by a passkey of the account (base64url fields as returned by the browser).
 export type OwnerSignature = {
   prepareId: string
+  // otto/mamoru#613 (spec 018 RC-02): the credential that answered, for the Worker to resolve to a key of this account
+  // (AccountContext.approver). Absent (an older client): the passkey the account was created with.
+  credentialId?: string
   authenticatorData: string
   clientDataJSON: string
   signature: string        // DER, base64url
@@ -759,6 +762,13 @@ export type AccountContext = {
   oneAuth?: { sessionKey: Hex0x; capUsdc: string; remote?: { domain: number; sessionKey: Hex0x } | null }
   /** otto/mamoru#512: the recovery file's address, set as guardian of the 7-day recovery module inside the Safe's setup. */
   guardian?: Hex0x
+  /**
+   * otto/mamoru#613 (spec 018 RC-01 to RC-03): the key of the passkey that approves this request, when it is not `passkey`,
+   * which only derives the address and never changes. Set by the Worker, in this signed header, from the credential; a key
+   * and nothing else: the operator derives its owner address and accepts it only if the Safe has that owner on chain.
+   * Never stored. Ignored unless the account is in the /ops flag approve_any_passkey; to cancel a recovery, unless second_passkey_live is on.
+   */
+  approver?: { x: Hex0x; y: Hex0x }
 }
 
 /**

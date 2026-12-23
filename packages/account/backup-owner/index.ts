@@ -432,9 +432,11 @@ export type RemoveStep =
  * cannot remove itself), never the last owner, only at threshold 1 and with the passkey still an owner after it. Whether
  * the account keeps two methods is the caller's question (it knows the guardian and the other Safes); this is the Safe.
  */
-export function planRemoveOwner(target: SafeTarget, read: SafeRead, owner: Address, registry: Registry = baseRegistry): RemoveStep {
-  const signer = address('SafeWebAuthnSharedSigner', registry)
-  if (isAddressEqual(owner, signer)) return { kind: 'blocked', target, reason: 'PASSKEY_SIGNER' }
+export function planRemoveOwner(target: SafeTarget, read: SafeRead, owner: Address, registry: Registry = baseRegistry, approver?: Address): RemoveStep {
+  const shared = address('SafeWebAuthnSharedSigner', registry)
+  // otto/mamoru#613: the owner that signs this change (the passkey the account was created with, unless another one approves).
+  const signer = approver ?? shared
+  if (isAddressEqual(owner, shared) || isAddressEqual(owner, signer)) return { kind: 'blocked', target, reason: 'PASSKEY_SIGNER' }
   if (read.kind === 'unread') return { kind: 'blocked', target, reason: 'NOT_READ' }
   if (read.kind === 'none') return { kind: 'blocked', target, reason: 'NOT_DEPLOYED' }
   const prev = prevOwnerOf(read.owners, owner)
@@ -472,11 +474,13 @@ export function safeTxHashOf(safe: Address, chainId: number, tx: SafeTx): Hex {
  * One step per target. A chain the reads could not answer is `blocked` (planned again later), never guessed. Refuses the
  * whole plan only for a backup that is one of the account's own Safes or the passkey signer itself.
  */
-export function planBackupOwner(targets: readonly SafeTarget[], reads: readonly SafeRead[], backup: VerifiedBackup | FollowerBackup, registry: Registry = baseRegistry): BackupPlan {
+export function planBackupOwner(targets: readonly SafeTarget[], reads: readonly SafeRead[], backup: VerifiedBackup | FollowerBackup, registry: Registry = baseRegistry, approver?: Address): BackupPlan {
   if (!backup.verified) throw new BackupOwnerError('PLAN_REFUSED', 'the backup has no checked proof')
   if (targets.length !== reads.length) throw new Error('planBackupOwner: one read per target')
-  const signer = address('SafeWebAuthnSharedSigner', registry)
-  if (isAddressEqual(backup.address, signer) || isReserved(backup.address)) throw new BackupOwnerError('PLAN_REFUSED', 'the backup cannot be the passkey signer')
+  const shared = address('SafeWebAuthnSharedSigner', registry)
+  // otto/mamoru#613: the owner that signs the add (the passkey the account was created with, unless another one approves).
+  const signer = approver ?? shared
+  if (isAddressEqual(backup.address, shared) || isReserved(backup.address)) throw new BackupOwnerError('PLAN_REFUSED', 'the backup cannot be the passkey signer')
   const steps = targets.map((target, i): BackupStep => {
     const read = reads[i]!
     if (isAddressEqual(target.safe, backup.address)) return { kind: 'blocked', target, reason: 'BACKUP_IS_THIS_SAFE' }
