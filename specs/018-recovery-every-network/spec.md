@@ -4,7 +4,7 @@ Ticket: otto/mamoru#613 (milestone "Account recovery · two methods per account"
 with the recovery file), #512 (recovery file as a guardian with a 7-day delay), #496 (second passkey), #494 and #508
 (owner set on every chain, owner-move of V4 remotes), #498 (audit gate), #592 (open findings of the Security panel),
 spec 017 (one approval per owner operation; this is its finding 2).
-Status: draft r5, 23 Dec 2026 (r1 to r4 reviewed by two models of different families, both asked for changes each time).
+Status: draft r6, 23 Dec 2026 (r1 to r4 reviewed by two models of different families, both asked for changes each time).
 
 Files: this spec, [`plan.md`](plan.md), [`threats.md`](threats.md), [`scenarios.md`](scenarios.md),
 [`tasks.md`](tasks.md).
@@ -88,8 +88,10 @@ which can then do everything the first passkey did.
   on every Safe of the account, and not before.
 - **RC-09** Sign-in reads the home's owners for every credential, the creation passkey too. Removing a signer ends its
   sessions and the open support links. An unknown credential, a removed one and a wrong assertion get the same answer
-  after the same work, and a credential named by two accounts signs in to neither. The read uses two providers; when
-  they do not answer, or differ, everyone gets the same "try again". A home not deployed yet has its creation owners.
+  after the same work, and a credential named by two accounts signs in to neither. The read uses two providers. When
+  they do not answer, everyone gets the same "try again". When they answer and differ, that is about one home, which an
+  unknown credential does not have: "try again" goes only to whoever proved to hold the passkey, and anyone else gets
+  the refusal of an unknown credential. A home not deployed yet has its creation owners.
 
 ### The file on every Safe
 

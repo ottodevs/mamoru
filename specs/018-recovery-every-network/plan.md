@@ -52,7 +52,7 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
   renewed. A signer removal and home ready raise it. It replaces any comparison of times, which cannot order two events
   of the same second.
 - `signOwnerTx(tx, credentialIds)`: a list. Each prepare answers with the credentials that can approve on its Safe;
-  `/api/me` gives the same per network for the panel.
+  `GET .../guardian` gives the same per network for the panel (it reads the chain, so not on the session, asked on every load).
 - The panel copy "Mamoru cannot approve with it yet" and the exclusion from the count go away per account when RC-08
   holds.
 - Two findings of #592 are fixed first because this builds on them: the pending second passkey is kept only after its
