@@ -428,15 +428,15 @@ export type RemoveStep =
   | { kind: 'blocked'; target: SafeTarget; reason: 'NOT_READ' | 'NOT_DEPLOYED' | 'GUARD_SET' | 'THRESHOLD_NOT_ONE' | 'NO_PASSKEY_OWNER' | 'PASSKEY_SIGNER' | 'LAST_OWNER' }
 
 /**
- * otto/mamoru#594: the removal of `owner` on one Safe, from a fresh read. Never the passkey signer (the passkey that signs
- * cannot remove itself), never the last owner, only at threshold 1 and with the passkey still an owner after it. Whether
- * the account keeps two methods is the caller's question (it knows the guardian and the other Safes); this is the Safe.
+ * otto/mamoru#594: the removal of `owner` on one Safe, from a fresh read. Never the owner that signs it (a passkey cannot
+ * remove itself), never the last owner, only at threshold 1 and with the signer still an owner after it. Whether the
+ * account keeps two methods is the caller's question (it knows the guardian and the other Safes); this is the Safe.
+ * otto/mamoru#613: `approver` is the owner that signs when it is not the passkey the account was created with; that
+ * passkey's shared signer can then be removed like any other owner (a stolen first passkey, removed by the second).
  */
 export function planRemoveOwner(target: SafeTarget, read: SafeRead, owner: Address, registry: Registry = baseRegistry, approver?: Address): RemoveStep {
-  const shared = address('SafeWebAuthnSharedSigner', registry)
-  // otto/mamoru#613: the owner that signs this change (the passkey the account was created with, unless another one approves).
-  const signer = approver ?? shared
-  if (isAddressEqual(owner, shared) || isAddressEqual(owner, signer)) return { kind: 'blocked', target, reason: 'PASSKEY_SIGNER' }
+  const signer = approver ?? address('SafeWebAuthnSharedSigner', registry)
+  if (isAddressEqual(owner, signer)) return { kind: 'blocked', target, reason: 'PASSKEY_SIGNER' }
   if (read.kind === 'unread') return { kind: 'blocked', target, reason: 'NOT_READ' }
   if (read.kind === 'none') return { kind: 'blocked', target, reason: 'NOT_DEPLOYED' }
   const prev = prevOwnerOf(read.owners, owner)

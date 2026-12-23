@@ -87,6 +87,7 @@ describe('the second passkey owner address (#496)', () => {
     const c = createSignerCall(o.webauthn)
     expect(c.to).toBe(SIGNER_FACTORY)
     expect(decodeFunctionData({ abi: signerFactoryAbi, data: c.data }).args).toEqual([B.x, B.y, o.webauthn.verifiers])
+    for (const r of [ethereumRegistry, monadRegistry]) expect(createSignerCall(o.webauthn, r).to).toBe(SIGNER_FACTORY)
   })
 })
 
@@ -286,7 +287,11 @@ describe('the approving signer (otto/mamoru#613, spec 018)', () => {
     expect(planRemoveOwner(target, read, next, baseRegistry, proxy.address)).toMatchObject({ kind: 'remove', expectedOwners: [proxy.address] })
     // The passkey that signs never removes itself; the creation passkey's signer is still not removable here.
     expect(planRemoveOwner(target, read, proxy.address, baseRegistry, proxy.address)).toMatchObject({ kind: 'blocked', reason: 'PASSKEY_SIGNER' })
-    expect(planRemoveOwner(target, { ...read, owners: [proxy.address, SIGNER] }, SIGNER, baseRegistry, proxy.address)).toMatchObject({ kind: 'blocked', reason: 'PASSKEY_SIGNER' })
+    // A first passkey that was stolen: the second one removes it. Nobody but the signer of the removal is protected.
+    const both = { ...read, owners: [proxy.address, SIGNER] }
+    expect(planRemoveOwner(target, both, SIGNER, baseRegistry, proxy.address)).toMatchObject({ kind: 'remove', prev: proxy.address, expectedOwners: [proxy.address] })
+    expect(planRemoveOwner(target, both, SIGNER)).toMatchObject({ kind: 'blocked', reason: 'PASSKEY_SIGNER' })
+    expect(planRemoveOwner(target, both, SIGNER, baseRegistry, SIGNER)).toMatchObject({ kind: 'blocked', reason: 'PASSKEY_SIGNER' })
     const g: GuardianRead = { ...read, guardians: [], guardianThreshold: 0n, moduleEnabled: false, request: null, moduleNonce: 0n } as never
     expect(planGuardian([target], [g], file)[0]).toMatchObject({ kind: 'blocked', reason: 'NO_PASSKEY_OWNER' })
     expect(planGuardian([target], [g], file, baseRegistry, proxy.address)[0]).toMatchObject({ kind: 'setup', enables: true })
