@@ -36,14 +36,15 @@ export type ApproverKey = NonNullable<AccountContext['approver']>
 
 /**
  * The flags while second passkeys are live, else null. For gates that must not fail open: a flags table that is missing is
- * off; any other failure throws. Until migrations 0055 and 0056 are applied, all of them, the flag has nothing to work with: off too, for
- * sign-in, sessions, approvals and the count of signers alike.
+ * off; any other failure throws. Until migrations 0055 and 0056 are applied, all of them, the flag has nothing to work with:
+ * off too, for sign-in, sessions, approvals and the count of signers alike. The way back of 0056 leaves its column and takes
+ * the view its triggers read, so the view is asked for as well.
  */
 async function liveState(db: Db): Promise<OpsFlagState | null> {
   const state = await readOpsFlagState(db)
   if (!state.flags.second_passkey_live) return null
   try {
-    await db.prepare('SELECT a.session_epoch, a.session_owners, a.session_owners_block, p.sign_count, p.verified_at, p.backup_eligible, p.backed_up FROM accounts a LEFT JOIN second_passkeys p ON 0 LIMIT 1').first()
+    await db.prepare('SELECT a.session_epoch, a.session_owners, a.session_owners_block, p.sign_count, p.verified_at, p.backup_eligible, p.backed_up, (SELECT credential_id FROM credential_names LIMIT 0) AS named FROM accounts a LEFT JOIN second_passkeys p ON 0 LIMIT 1').first()
     return state
   } catch (e) {
     if (!missingSchema(e)) throw e

@@ -258,7 +258,7 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     },
     /** D1 as it was before migration 0056 refused a credential id named twice: for rows written then. */
     unguarded() {
-      for (const { type, name } of h.db.raw.query("SELECT type, name FROM sqlite_master WHERE name LIKE '%credential_once%' OR name IN ('credential_names', 'second_passkeys_verified_kept', 'approve_any_passkey_kept', 'approve_any_passkey_covers') ORDER BY type").all() as { type: string; name: string }[]) h.db.raw.exec(`DROP ${type} ${name}`)
+      for (const { name } of h.db.raw.query("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND (name LIKE '%credential_once%' OR name = 'second_passkeys_verified_kept')").all() as { name: string }[]) h.db.raw.exec(`DROP TRIGGER ${name}`)
     },
     /** A recovery that named `k` as the new passkey. */
     recovery(k: Key, accountKey = id.accountKey, bound = false) {

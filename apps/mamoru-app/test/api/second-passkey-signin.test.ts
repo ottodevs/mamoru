@@ -34,12 +34,24 @@ const removeK2 = (w: W) => (w.chain[8453] = { owners: [SHARED], nonce: 4n })
 const DAY = 24 * 3600_000
 const WALLET = '0x5a7e00000000000000000000000000000000aaaa' as Address
 const lower = (...owners: string[]) => owners.map((o) => o.toLowerCase()).sort()
-/** The query of the header of migration 0056, run before the flag: every credential id that is named twice. */
+const m0056 = () => readFileSync(join(import.meta.dir, '../../../../migrations/d1/0056_credential_once_and_session_owners_block.sql'), 'utf8').split('\n')
+/** The query of the header of migration 0056, run before the file: every credential id that is named twice. */
 function auditQuery(): string {
-  const file = readFileSync(join(import.meta.dir, '../../../../migrations/d1/0056_credential_once_and_session_owners_block.sql'), 'utf8').split('\n')
+  const file = m0056()
   const from = file.findIndex((l) => l.startsWith('-- SELECT credential_id'))
   const to = file.findIndex((l, i) => i > from && l.endsWith('HAVING COUNT(DISTINCT who) > 1;'))
   return file.slice(from, to + 1).map((l) => l.slice(3)).join('\n')
+}
+
+/** second_passkey_live is on in D1 and read as off: sign-in, sessions, approvals and the panel work as before it. */
+async function isOff(w: W, why: string) {
+  const k1 = await w.signIn(K1)
+  expect([why, k1.status, k1.cost.reads]).toEqual([why, 200, []])
+  expect((await w.signIn(K2)).status).toBe(401)
+  expect((await w.session(k1.cookie!)).status).toBe(200)
+  const p = await w.post('/transfer/prepare', { to: WALLET, amountUsdc: '1' }, { hint: K2.credentialId })
+  expect([p.status, 'credentialIds' in (p.body.ownerTx as object), 'approver' in w.calls.at(-1)!.ctx]).toEqual([200, false, false])
+  expect([(await w.guardian()).body.passkeysOn, w.reads]).toEqual([undefined, []])
 }
 
 describe('flag off: sign-in is what it was', () => {
@@ -62,16 +74,28 @@ describe('flag off: sign-in is what it was', () => {
   test('on without migrations 0055 and 0056, or with a part of them missing, is off: sign-in, sessions, approvals and the panel work as before', async () => {
     for (const [table, column] of [['accounts', 'session_epoch'], ['accounts', 'session_owners'], ['accounts', 'session_owners_block'], ['second_passkeys', 'sign_count'], ['second_passkeys', 'verified_at'], ['second_passkeys', 'backup_eligible'], ['second_passkeys', 'backed_up']]) {
       const w = await both({ any: true })
-      w.unguarded()
+      // The one trigger that reads a column of these; the view stays, so what is off is off for the column.
+      w.h.db.raw.exec('DROP TRIGGER second_passkeys_verified_kept')
       w.h.db.raw.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`)
-      const k1 = await w.signIn(K1)
-      expect([column, k1.status, k1.cost.reads]).toEqual([column, 200, []])
-      expect((await w.signIn(K2)).status).toBe(401)
-      expect((await w.session(k1.cookie!)).status).toBe(200)
-      const p = await w.post('/transfer/prepare', { to: WALLET, amountUsdc: '1' }, { hint: K2.credentialId })
-      expect([p.status, 'credentialIds' in (p.body.ownerTx as object), 'approver' in w.calls.at(-1)!.ctx]).toEqual([200, false, false])
-      expect([(await w.guardian()).body.passkeysOn, w.reads]).toEqual([undefined, []])
+      await isOff(w, column!)
     }
+  })
+
+  test('after the way back in the header of 0056, which leaves its column, it is off too; the file again without its ALTER, as the header says, brings it back', async () => {
+    const w = await both({ any: true })
+    const raw = w.h.db.raw
+    const ours = () => raw.query("SELECT type, COUNT(*) AS n FROM sqlite_schema WHERE type IN ('trigger', 'view') GROUP BY type ORDER BY type").all()
+    const all = ours()
+    expect(all).toEqual([{ type: 'trigger', n: 9 }, { type: 'view', n: 1 }])
+    raw.exec(m0056().filter((l) => l.startsWith('-- DROP ')).map((l) => l.slice(3)).join('\n'))
+    expect(ours()).toEqual([])
+    expect(raw.query("SELECT name FROM pragma_table_info('accounts') WHERE name = 'session_owners_block'").all()).toHaveLength(1)
+    await isOff(w, 'the way back')
+    // Whole, it fails on its last statement and on no other.
+    expect(() => raw.exec(m0056().join('\n'))).toThrow('duplicate column name: session_owners_block')
+    raw.exec(m0056().filter((l) => !/^ALTER TABLE/.test(l)).join('\n'))
+    expect(ours()).toEqual(all)
+    expect((await w.signIn(K2)).status).toBe(200)
   })
 
   test("a session opened with the flag off carries the user's highest epoch, so the check lets it in", async () => {

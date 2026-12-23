@@ -1,7 +1,6 @@
--- otto/mamoru#613 (spec 018 RC-09): one credential id, one account, refused by D1 itself; approve_any_passkey never leaves an
--- account without the passkey it lives on; and the block the owners a session was issued under were read at. Additive only:
--- views, triggers and a column. Apply after 0055 and before second_passkey_live is turned on (until then the flag reads as
--- off):
+-- otto/mamoru#613 (spec 018 RC-09): one credential id, one account, refused by D1 itself; and the block the owners a session
+-- was issued under were read at. Additive only: a view, triggers and a column. Apply after 0055 and before
+-- second_passkey_live is turned on (until then the flag reads as off):
 -- bunx wrangler d1 execute mamoru --remote --file migrations/d1/0056_credential_once_and_session_owners_block.sql
 --
 -- BEFORE this file (read only; it uses nothing this file adds) this must answer no rows. Triggers judge only what is written
@@ -16,13 +15,11 @@
 --   UNION ALL SELECT credential_id, 'recovery of ' || account_key || ' ' || nonce FROM guardian_recovery_challenges WHERE new_owner IS NOT NULL
 -- ) GROUP BY credential_id HAVING COUNT(DISTINCT who) > 1;
 --
--- Twice: a run that stopped midway is finished by running the file again. The ALTER, last, is the only statement that fails on
--- a second run ("duplicate column name: session_owners_block"): then everything above it is there.
+-- Twice: the ALTER, last, is the only statement that fails on a second run ("duplicate column name: session_owners_block").
+-- wrangler applies a file whole or not at all, so a run that failed is run again as it is.
 --
--- The way back, only while second_passkey_live is off (the column stays, and nothing reads it with the flag off):
+-- The way back, only while second_passkey_live is off (the column stays; without the view the flag reads as off):
 --
--- DROP TRIGGER IF EXISTS approve_any_passkey_kept;
--- DROP VIEW IF EXISTS approve_any_passkey_covers;
 -- DROP TRIGGER IF EXISTS accounts_credential_once;
 -- DROP TRIGGER IF EXISTS accounts_credential_once_update;
 -- DROP TRIGGER IF EXISTS onboarding_pending_credential_once;
@@ -33,6 +30,11 @@
 -- DROP TRIGGER IF EXISTS guardian_recovery_credential_once;
 -- DROP TRIGGER IF EXISTS guardian_recovery_credential_once_update;
 -- DROP VIEW IF EXISTS credential_names;
+--
+-- After the way back, run this file again before any switch goes on, without its last statement: the column is there, and the
+-- ALTER would take the rest back with it:
+-- grep -v '^ALTER TABLE' migrations/d1/0056_credential_once_and_session_owners_block.sql > /tmp/0056-again.sql
+-- bunx wrangler d1 execute mamoru --remote --file /tmp/0056-again.sql
 --
 -- Every place a credential id is kept. `user_id`: whose an account or a sign-up is; an account's rows on other networks
 -- repeat its passkey under the same user. `part`: which passkey of the account it is, where there can be more than one.
@@ -114,48 +116,7 @@ BEGIN
   SELECT RAISE(ABORT, 'UNIQUE constraint failed: credential_names.credential_id (guardian_recovery_challenges)');
 END;
 
--- For each change that leaves approve_any_passkey on, the accounts it covers that have a second passkey which has signed in.
--- The scope is read as the app reads it (readOpsFlagState and parseScope in apps/mamoru-app/src/api/ops-flags.ts): the newest
--- one that is set, `*` or none ever set for everyone, a list by commas or in JSON; what is not a list of strings is nobody.
-CREATE VIEW IF NOT EXISTS approve_any_passkey_covers AS
-  SELECT c.id AS change_id, a.account_key
-  FROM (
-    SELECT f.id, COALESCE((
-      SELECT trim(s.accounts, char(32, 9, 10, 13)) FROM ops_flag_changes s
-      WHERE s.flag = f.flag AND s.id <= f.id AND s.accounts IS NOT NULL ORDER BY s.id DESC LIMIT 1
-    ), '*') AS scope
-    FROM ops_flag_changes f WHERE f.flag = 'approve_any_passkey' AND f.enabled = 1
-  ) c
-  JOIN accounts a ON EXISTS (SELECT 1 FROM second_passkeys p WHERE p.account_key = a.account_key AND p.verified_at IS NOT NULL)
-  WHERE c.scope = '*' OR EXISTS (
-    SELECT 1 FROM json_each(CASE
-      WHEN c.scope LIKE '{%' THEN '[]'
-      WHEN c.scope NOT LIKE '[%' THEN '[' || replace(json_quote(c.scope), ',', '","') || ']'
-      WHEN NOT json_valid(c.scope) THEN '[]'
-      WHEN EXISTS (SELECT 1 FROM json_each(c.scope) i WHERE i.type != 'text') THEN '[]'
-      ELSE c.scope
-    END) j WHERE lower(trim(j.value, char(32, 9, 10, 13))) IN (lower(a.account_key), lower(a.address))
-  );
-
--- An account can live on its second passkey: the first one is lost and still an owner, and removing it is refused. Out of the
--- scope only the first one approves, so the owner could no longer withdraw or stop. Turning the flag off, or a scope without
--- that account, is refused with how many it would lock; /ops shows these words, and SQL by hand gets them too. An account it
--- did not cover before is not counted. To do it all the same, drop this trigger first.
-CREATE TRIGGER IF NOT EXISTS approve_any_passkey_kept AFTER INSERT ON ops_flag_changes
-WHEN NEW.flag = 'approve_any_passkey' AND EXISTS (
-  SELECT account_key FROM approve_any_passkey_covers
-  WHERE change_id = (SELECT MAX(id) FROM ops_flag_changes WHERE flag = NEW.flag AND id < NEW.id)
-  EXCEPT SELECT account_key FROM approve_any_passkey_covers WHERE change_id = NEW.id
-)
-BEGIN
-  SELECT RAISE(ABORT, 'approve_any_passkey would no longer cover ' || (SELECT COUNT(*) FROM (
-    SELECT account_key FROM approve_any_passkey_covers
-    WHERE change_id = (SELECT MAX(id) FROM ops_flag_changes WHERE flag = NEW.flag AND id < NEW.id)
-    EXCEPT SELECT account_key FROM approve_any_passkey_covers WHERE change_id = NEW.id
-  )) || ' account(s) with a second passkey that signs in, and could lock them out of their money: keep them in its scope');
-END;
-
 -- The block accounts.session_owners was read at, by two providers; NULL, not known. An answer from a block before it is a
--- provider that is behind: it neither lets a removed signer back in nor ends the sessions of one just added. Last, so that a
--- database with this column has everything above.
+-- provider that is behind: it neither lets a removed signer back in nor ends the sessions of one just added. Last, and
+-- on one line: the way back above leaves it out.
 ALTER TABLE accounts ADD COLUMN session_owners_block INTEGER;

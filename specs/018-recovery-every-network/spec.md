@@ -212,9 +212,9 @@ which can then do everything the first passkey did.
   id named twice in D1. It is not scopable: on, it reaches every account at once.
   From then on the Worker is not rolled back to a version without T2, for the same reason. The other approvals by a
   passkey that is not the creation one have their own flag, `approve_any_passkey`; an account whose home no longer has
-  the creation passkey is in its scope whatever it says, or nobody could approve there, and one in its scope whose second
-  passkey has signed in is never taken out, by its scope or by turning it off: that passkey may be the only one its owner
-  has left. *Second gate*, for T3 to T7:
+  the creation passkey is in its scope whatever it says, or nobody could approve there. Off again, either of the two locks
+  out an account that lives on its second passkey until it is back on; in an emergency that is still the right move,
+  because a lock-out ends and a theft does not, so nothing refuses it. *Second gate*, for T3 to T7:
   `guardian_recovery`, refused while `approve_any_passkey` is off. A flag that is off means no new request, approval or
   finalize of its kind: the chain is still read, cancels work and spread, and kept requests are still deleted.
 - **RC-51** With Mamoru down, a person with the file can start and finish the recovery on every network with a static
