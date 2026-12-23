@@ -23,7 +23,7 @@ describe('what stops a ceremony', () => {
     expect(passkeyProblemOf(closed())).toEqual({ kind: 'cancelled' })
     expect(passkeyProblemOf(new DOMException('x', 'AbortError'))).toEqual({ kind: 'cancelled' })
     expect(passkeyProblemOf(failed())).toMatchObject({ kind: 'failed' })
-    expect(passkeyProblemOf(new PasskeyError('This browser does not support passkeys.'))).toEqual({ kind: 'failed', message: 'This browser does not support passkeys.', plain: true })
+    expect(passkeyProblemOf(new PasskeyError('This browser does not support passkeys.'))).toEqual({ kind: 'failed', message: 'This browser does not support passkeys.', plain: true, final: true })
     expect(passkeyProblemOf(new Error('Mamoru did not answer.'))).toBeNull()
   })
 })
@@ -51,6 +51,10 @@ describe('the dialog, per ceremony', () => {
   }
   test("this app's own words for an unsupported browser reach the screen", () => {
     expect(dialog('signin', new PasskeyError('This browser does not support passkeys. Open Mamoru in the browser that holds your passkey.')).text).toContain('Open Mamoru in the browser that holds your passkey.')
+  })
+  test('a browser with no passkeys is not offered Try again', () => {
+    expect(dialog('signin', new PasskeyError('This browser does not support passkeys. Open Mamoru in the browser that holds your passkey.')).html).not.toContain('passkey-problem-retry')
+    expect(dialog('sign', new DOMException('x', 'NotSupportedError')).html).not.toContain('passkey-problem-retry')
   })
   test('no retry given: only Close', () => {
     expect(dialog('sign', closed(), false).html).not.toContain('passkey-problem-retry')

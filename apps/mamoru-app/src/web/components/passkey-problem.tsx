@@ -40,6 +40,9 @@ export function PasskeyProblemDialog({ problem, onClose, onRetry, step = 'securi
   const lead = leadOver ?? (cancelled ? (own?.cancelled ?? passkeyProblemCopy.cancelled) : (own?.failed ?? (problem?.kind === 'failed' && problem.message ? problem.message : passkeyProblemCopy.failedHint)))
   const hint = hintOver ?? (cancelled ? (step === 'create' || !own ? passkeyProblemCopy.cancelledHint : passkeyProblemCopy.stepHint) : problem?.kind === 'failed' && problem.plain && own ? problem.message : step === 'create' ? passkeyProblemCopy.createHint : own ? passkeyProblemCopy.stepFailedHint : passkeyProblemCopy.failedHint)
   // The control that had the focus when this opened: the retry starts a prompt from it, and it may be busy (off) by then.
+  // One tap runs the retry once, however fast the second one comes (the dialog goes on the next render).
+  const tapped = useRef(false)
+  const canRetry = !!onRetry && !(problem?.kind === 'failed' && problem.final)
   const opener = useRef<Element | null>(typeof document === 'undefined' ? null : document.activeElement)
   const keepFocus = () =>
     setTimeout(() => {
@@ -59,13 +62,15 @@ export function PasskeyProblemDialog({ problem, onClose, onRetry, step = 'securi
         <p className="m-0">{lead}</p>
         <p className="m-0 text-[0.85rem] text-muted">{hint}</p>
         <div className="flex flex-wrap gap-2 pt-1">
-          {onRetry ? (
+          {canRetry ? (
             <button
               type="button"
               className="act"
               onClick={() => {
+                if (tapped.current) return
+                tapped.current = true
                 onClose()
-                onRetry()
+                onRetry!()
                 keepFocus()
               }}
               data-testid="passkey-problem-retry"
@@ -76,7 +81,7 @@ export function PasskeyProblemDialog({ problem, onClose, onRetry, step = 'securi
           {alt ? (
             <button
               type="button"
-              className={onRetry ? 'chipbtn' : 'act'}
+              className={canRetry ? 'chipbtn' : 'act'}
               onClick={() => {
                 onClose()
                 alt.run()
@@ -86,7 +91,15 @@ export function PasskeyProblemDialog({ problem, onClose, onRetry, step = 'securi
               {alt.label}
             </button>
           ) : null}
-          <button type="button" className="chipbtn" onClick={onClose} data-testid="passkey-problem-close">
+          <button
+            type="button"
+            className="chipbtn"
+            onClick={() => {
+              onClose()
+              keepFocus()
+            }}
+            data-testid="passkey-problem-close"
+          >
             {passkeyProblemCopy.close}
           </button>
         </div>

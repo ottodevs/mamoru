@@ -51,7 +51,7 @@ async function shot(page: Page, name: string) {
   await page.screenshot({ path: join(SHOTS, `${name}.png`), fullPage: false })
 }
 
-const mode = (page: Page, m: 'closed' | 'failed' | undefined) => page.evaluate((v) => ((window as unknown as { __passkey?: string }).__passkey = v), m)
+const mode = (page: Page, m: 'closed' | 'failed' | 'unknown' | undefined) => page.evaluate((v) => ((window as unknown as { __passkey?: string }).__passkey = v), m)
 const prompts = (page: Page) => page.evaluate(() => (window as unknown as { __prompts: string[] }).__prompts.length)
 
 for (const width of [390, 1280]) {
@@ -228,11 +228,10 @@ test('sign, two parts: the Ethereum prompt closed after Base went through does n
   await expect(dialog).not.toContainText('nothing changed')
 })
 
-test('sign: the dialog goes when the page moves on (back), it does not outlive its screen', async ({ page }) => {
+test('sign: the dialog goes when the session ends under it, it does not outlive its screen', async ({ page }) => {
   await scriptPrompts(page)
   await page.addInitScript(() => localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', 'Zml4dHVyZQ'))
-  await page.goto('/history')
-  await page.getByRole('link', { name: 'Portfolio' }).first().click()
+  await page.goto('/')
   const sign = page.getByTestId('start')
   await expect(sign).toBeVisible()
   await sign.getByRole('button', { name: 'Sign' }).click()
@@ -241,7 +240,10 @@ test('sign: the dialog goes when the page moves on (back), it does not outlive i
   await sign.getByRole('button', { name: 'Sign' }).click()
   await expect(page.getByTestId('passkey-problem')).toBeVisible()
   const before = await prompts(page)
-  await page.evaluate(() => history.back())
+  // The session ends under the open dialog (a sign-out in another tab, an idle lock, a session that expired do the same):
+  // done in code, since the open modal keeps the page inert. Back and route changes the modal already closes on.
+  await page.evaluate(() => document.querySelector<HTMLElement>('[data-testid="log-out"]')!.click())
+  await expect(page.getByTestId('signin').or(page.getByTestId('onboarding'))).toBeVisible()
   await expect(page.getByTestId('passkey-problem')).toHaveCount(0)
   expect(await prompts(page)).toBe(before)
 })

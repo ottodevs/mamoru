@@ -1,6 +1,6 @@
 import type { AppConfig } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
 import { queryKeys, useConfig, useSignInChallenge } from '../api/queries.ts'
 import { BETA_URL, challengeUsable, knownCredentials, signInCopy, signInProblem, signInWithPasskey, WALKAWAY_URL, type SignInProblem } from '../lib/signin.ts'
@@ -90,6 +90,7 @@ export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCr
   // otto/mamoru#587: the passkey dialog goes with this card (back, a sign-in from another tab, the card closed).
   const { report } = usePasskeyReporter()
 
+  const runRef = useRef<(only: string[]) => Promise<void>>(async () => undefined)
   const run = async (only: string[]) => {
     setProblem(null)
     setBusy(true)
@@ -106,7 +107,7 @@ export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCr
       // Only an error out of the prompt does; a failed API call keeps its line on the card (never both at once).
       const stopped = promptProblemOf(e)
       if (stopped) {
-        report({ problem: stopped, step: 'signin', retry: () => void run(only) })
+        report({ problem: stopped, step: 'signin', retry: () => void runRef.current(only) })
         // The remembered-passkey link under a closed prompt stays; no line, the dialog says it.
         setProblem(stopped.kind === 'cancelled' ? { kind: 'cancelled', message: '' } : null)
       } else setProblem(signInProblem(e))
@@ -116,6 +117,9 @@ export function SignIn({ onDone, onCreate, onClose }: { onDone: () => void; onCr
       setBusy(false)
     }
   }
+
+  // The retry runs the latest `run`: the challenge fetched after the stop, not the one this tap was made with.
+  runRef.current = run
 
   return <SignInCard busy={busy} problem={problem} remembered={known.length > 0} onSignIn={() => void run([])} onRemembered={() => void run(known)} onCreate={onCreate} betaHint={envHint === 'prod'} kitCopy={kitCopy} onClose={onClose} />
 }
