@@ -144,8 +144,8 @@ which can then do everything the first passkey did.
   the home's included, it reads the request and the nonce of every target at a finalized block, with two providers that
   agree on Monad. A cancel, or a read that fails, finalizes nothing in that pass. A failed send is retried without the
   person.
-- **RC-31** *Home ready*: a finalized block shows exactly one owner on the home, the new passkey's proxy, with threshold
-  1. *Bound*: every target shows the same. Until then the state is "2 of 3 networks done", never "recovered".
+- **RC-31** *Home ready*: a finalized block shows exactly one owner on the home, the new passkey's proxy, with a
+  threshold of 1. *Bound*: every target shows the same. Until then the state is "2 of 3 networks done", never "recovered".
 - **RC-32** From home ready, the new passkey signs in and approves on every Safe that shows it; owner changes stay locked.
   At bound, the lock is released on every operator.
 - **RC-33** Home ready ends what the lost signers left: sessions, support links, rows of signers that are no longer
