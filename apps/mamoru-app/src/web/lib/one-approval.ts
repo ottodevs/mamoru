@@ -1,11 +1,11 @@
-import type { EthereumSiblingToSign, OpView, OwnerTxToSign } from '@mamoru/domain'
+import type { EthereumSiblingToSign, OpView, OwnerSignature, OwnerTxToSign } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { errorText } from './owner-flow.ts'
 import { askedFor, signOwnerTx, storedCredential } from './passkey-sign.ts'
-import { passkeyProblemOf, reportPasskeyProblem } from './passkey-problem.ts'
+import { promptProblemOf, usePasskeyReporter } from './passkey-problem.ts'
 
 /**
  * otto/mamoru#311 (#333): one approval screen for everything an account needs, one passkey prompt per chain. A passkey
@@ -30,6 +30,7 @@ export const oneApprovalCopy = {
   approved: 'Approved',
   next: 'Next',
   ethereumLater: 'The Ethereum part could not be prepared just now. Mamoru starts on Base; the notice about Ethereum offers it again.',
+  ethereumStopped: 'The Ethereum part was not signed. Base is approved and Mamoru runs there.',
   expired: 'That approval expired. Tap again to refresh it.',
   done: 'Done. Mamoru starts on Base and brings what is on Ethereum to Base by itself.',
   doneBase: 'Done. Mamoru starts on Base.',
@@ -52,6 +53,11 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
   const [note, setNote] = useState<string | null>(null)
   const [result, setResult] = useState<OpView | null>(null)
   const [finished, setFinished] = useState(false)
+  // otto/mamoru#587: the passkey dialog goes with this approval: unmounted, or its parts moved on.
+  const { report, forget } = usePasskeyReporter()
+  const latest = useRef({ accountKey, parts })
+  latest.current = { accountKey, parts }
+  useEffect(() => forget, [accountKey, parts, forget])
 
   const prepareEthereum = useCallback(async (): Promise<EthereumSiblingToSign | null> => {
     if (!accountKey) return null
@@ -120,7 +126,21 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
     }
     setBusy('signing')
     try {
-      const sig = await signOwnerTx(cur.tx, askedFor(cur.tx, storedCredential(accountKey)))
+      // Only the prompt may open the passkey dialog; the submits below have their own error (never "nothing was signed").
+      let sig: OwnerSignature
+      try {
+        sig = await signOwnerTx(cur.tx, askedFor(cur.tx, storedCredential(accountKey)))
+      } catch (e) {
+        const problem = promptProblemOf(e)
+        if (!problem) throw e
+        // Base already went through when the Ethereum prompt is the one that stopped: say what is true.
+        const baseDone = cur.part === 'ethereum' && parts.some((p) => p.part === 'base' && p.signed)
+        report(
+          { problem, step: 'sign', retry: () => void approveRef.current?.(), ...(baseDone ? { lead: oneApprovalCopy.ethereumStopped } : {}) },
+          () => latest.current.accountKey === accountKey && latest.current.parts === parts,
+        )
+        return
+      }
       if (cur.part === 'base') setResult(await api.activate(accountKey, sig))
       else qc.setQueryData(queryKeys.ethereumSibling(accountKey), await api.ethereumSibling(accountKey, sig))
       const next = parts.map((p) => (p === cur ? { ...p, signed: true } : p))
@@ -128,10 +148,7 @@ export function useOneApproval(accountKey: string | undefined, withEthereum: boo
       if (!nextPart(next)) setFinished(true)
       refresh()
     } catch (e) {
-      // otto/mamoru#587: a closed or failed passkey prompt opens the passkey dialog; Try again signs this same part.
-      const problem = passkeyProblemOf(e)
-      if (problem) reportPasskeyProblem({ problem, step: 'sign', retry: () => void approveRef.current?.() })
-      else setError(errorText(e))
+      setError(errorText(e))
     } finally {
       setBusy(null)
     }

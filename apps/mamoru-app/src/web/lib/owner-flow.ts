@@ -1,11 +1,11 @@
 import type { Hex0x, OpView, OwnerSignature, OwnerTxToSign, TransferPlan, TransferRequest } from '@mamoru/domain'
 import { useQueryClient } from '@tanstack/react-query'
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiRequestError, useApi, type ApiClient } from '../api/client.ts'
 import { queryKeys } from '../api/queries.ts'
 import { PasskeyError } from './passkey.ts'
 import { askedFor, isPasskeyCancel, signOwnerTx, storedCredential } from './passkey-sign.ts'
-import { passkeyProblemOf, reportPasskeyProblem } from './passkey-problem.ts'
+import { promptProblemOf, usePasskeyReporter } from './passkey-problem.ts'
 
 const USDC_DECIMALS = 6
 
@@ -103,7 +103,7 @@ export class RequestGate {
  * One owner action: the API prepares a Safe transaction, the passkey signs its safeTxHash, the API submits it.
  * Preparing and signing are two taps, so the passkey prompt always runs inside a user gesture.
  */
-export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) {
+export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, opts: { /** What did not happen, where the default ("nothing was signed and nothing changed") would be false. */ lead?: string } = {}) {
   const api = useApi()
   const qc = useQueryClient()
   const [prepared, setPrepared] = useState<Prepared | null>(null)
@@ -116,6 +116,11 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
   // the fresh warning, instead of just failing. Irrelevant, and never read, for any kind but 'transfer'.
   const lastTransferBody = useRef<TransferRequest | undefined>(undefined)
   const gate = useRef(new RequestGate())
+  // otto/mamoru#587: the passkey dialog this flow opened goes with the flow: unmounted, or its plan moved on.
+  const { report, forget } = usePasskeyReporter()
+  const latest = useRef({ accountKey, prepared })
+  latest.current = { accountKey, prepared }
+  useEffect(() => forget, [accountKey, prepared, forget])
 
   const prepare = useCallback(
     async (body?: TransferRequest) => {
@@ -163,7 +168,21 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
       setStopped(false)
       setBusy('signing')
       try {
-        const sig = await signOwnerTx(prepared.tx, askedFor(prepared.tx, storedCredential(accountKey)))
+        // otto/mamoru#587: only the prompt may open the passkey dialog. The submit below has its own error: a request that
+        // fails after the signature is not "you closed the prompt", and Try again must never sign and send twice.
+        let sig: OwnerSignature
+        try {
+          sig = await signOwnerTx(prepared.tx, askedFor(prepared.tx, storedCredential(accountKey)))
+        } catch (e) {
+          const problem = promptProblemOf(e)
+          if (!problem) throw e
+          setStopped(true)
+          report(
+            { problem, step: 'sign', retry: () => void approveRef.current?.(accept), ...(opts.lead ? { lead: opts.lead } : {}) },
+            () => latest.current.accountKey === accountKey && latest.current.prepared === prepared,
+          )
+          return null
+        }
         const op = await SUBMIT[kind](api)(accountKey, withAcceptance(sig, accept))
         setPrepared(null)
         setResult(op)
@@ -180,21 +199,13 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind) 
           await recoverFromStaleDivergence(accountKey, lastTransferBody.current, api.transferPrepare, setPrepared, setError)
           return null
         }
-        // otto/mamoru#587: a closed or failed passkey prompt opens the passkey dialog (Try again signs the same plan again)
-        // instead of a red line. `stopped` keeps what `error` says to the callers that wait on it (Onboarding).
-        const problem = passkeyProblemOf(e)
-        if (problem) {
-          setStopped(true)
-          reportPasskeyProblem({ problem, step: 'sign', retry: () => void approveRef.current?.(accept) })
-          return null
-        }
         setError(errorText(e))
         return null
       } finally {
         setBusy(null)
       }
     },
-    [accountKey, api, kind, prepared, qc],
+    [accountKey, api, kind, prepared, qc, report, opts.lead],
   )
 
   const approveRef = useRef<typeof approve | null>(null)

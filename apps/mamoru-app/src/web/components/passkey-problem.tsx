@@ -1,5 +1,9 @@
 // otto/mamoru#587: a passkey prompt that was closed or failed says so in a dialog people notice (the app's Modal, the
 // Kitchen dialog pattern), with what happened and the next step, instead of a small red line under the button.
+import { useEffect, useRef } from 'react'
+import { useRouterState } from '@tanstack/react-router'
+import { useSession } from '../api/queries.ts'
+import { useLock } from '../lib/lock.ts'
 import { clearPasskeyProblem, usePasskeyNotice, type PasskeyProblem, type PasskeyStep } from '../lib/passkey-problem.ts'
 import { Modal } from './ui.tsx'
 
@@ -21,16 +25,34 @@ export const passkeyProblemCopy = {
   stepHint: 'Try again when you are ready.',
   createHint: 'Try again, or use a browser and device that support passkeys.',
   stepFailedHint: 'Try again, or use the device and browser that hold your passkey.',
+  /** The account exists and its first approval stopped. */
+  authorizeStopped: 'Your account is created, but Mamoru is not approved to work yet.',
+  createHaveHint: 'This device may already hold a Mamoru passkey. Try signing in with it.',
+  createHaveAlt: 'Sign in',
   retry: 'Try again',
   close: 'Close',
 }
 
-export function PasskeyProblemDialog({ problem, onClose, onRetry, step = 'security' }: { problem: PasskeyProblem | null; onClose: () => void; onRetry?: () => void; step?: PasskeyStep }) {
+export function PasskeyProblemDialog({ problem, onClose, onRetry, step = 'security', lead: leadOver, hint: hintOver, alt }: { problem: PasskeyProblem | null; onClose: () => void; onRetry?: () => void; step?: PasskeyStep; lead?: string; hint?: string; alt?: { label: string; run: () => void } }) {
   const cancelled = problem?.kind === 'cancelled'
   const own = step === 'security' ? null : passkeyProblemCopy.steps[step]
   // The browser's own words never reach the screen: only this app's (a PasskeyError says what to do).
-  const lead = cancelled ? (own?.cancelled ?? passkeyProblemCopy.cancelled) : (own?.failed ?? (problem?.kind === 'failed' && problem.message ? problem.message : passkeyProblemCopy.failedHint))
-  const hint = cancelled ? (step === 'create' || !own ? passkeyProblemCopy.cancelledHint : passkeyProblemCopy.stepHint) : problem?.kind === 'failed' && problem.plain && own ? problem.message : step === 'create' ? passkeyProblemCopy.createHint : own ? passkeyProblemCopy.stepFailedHint : passkeyProblemCopy.failedHint
+  const lead = leadOver ?? (cancelled ? (own?.cancelled ?? passkeyProblemCopy.cancelled) : (own?.failed ?? (problem?.kind === 'failed' && problem.message ? problem.message : passkeyProblemCopy.failedHint)))
+  const hint = hintOver ?? (cancelled ? (step === 'create' || !own ? passkeyProblemCopy.cancelledHint : passkeyProblemCopy.stepHint) : problem?.kind === 'failed' && problem.plain && own ? problem.message : step === 'create' ? passkeyProblemCopy.createHint : own ? passkeyProblemCopy.stepFailedHint : passkeyProblemCopy.failedHint)
+  // The control that had the focus when this opened: the retry starts a prompt from it, and it may be busy (off) by then.
+  const opener = useRef<Element | null>(typeof document === 'undefined' ? null : document.activeElement)
+  const keepFocus = () =>
+    setTimeout(() => {
+      const o = opener.current as HTMLElement | null
+      if (!o?.isConnected) return
+      if (!(o as HTMLButtonElement).disabled && o.getAttribute('aria-disabled') !== 'true') return o.focus({ preventScroll: true })
+      // Busy: the nearest region takes it, so the next Tab starts from where the person was.
+      const region = o.closest<HTMLElement>('section,dialog,main')
+      if (region) {
+        if (!region.hasAttribute('tabindex')) region.tabIndex = -1
+        region.focus({ preventScroll: true })
+      }
+    }, 60)
   return (
     <Modal open={!!problem} onClose={onClose} title={cancelled ? passkeyProblemCopy.cancelledTitle : passkeyProblemCopy.failedTitle}>
       <div className="grid gap-3" data-testid="passkey-problem" data-kind={problem?.kind} data-step={step}>
@@ -44,10 +66,24 @@ export function PasskeyProblemDialog({ problem, onClose, onRetry, step = 'securi
               onClick={() => {
                 onClose()
                 onRetry()
+                keepFocus()
               }}
               data-testid="passkey-problem-retry"
             >
               {passkeyProblemCopy.retry}
+            </button>
+          ) : null}
+          {alt ? (
+            <button
+              type="button"
+              className={onRetry ? 'chipbtn' : 'act'}
+              onClick={() => {
+                onClose()
+                alt.run()
+              }}
+              data-testid="passkey-problem-alt"
+            >
+              {alt.label}
             </button>
           ) : null}
           <button type="button" className="chipbtn" onClick={onClose} data-testid="passkey-problem-close">
@@ -62,8 +98,18 @@ export function PasskeyProblemDialog({ problem, onClose, onRetry, step = 'securi
 /** Mounted once at the root: the dialog for the create, sign-in and sign ceremonies, which report through lib/passkey-problem.ts. */
 export function PasskeyProblemHost() {
   const n = usePasskeyNotice()
+  // The dialog belongs to the screen that reported it: another page, a lock, a sign-out or another account closes it.
+  const where = useRouterState({ select: (r) => r.location.href })
+  const account = useSession().data?.accountKey ?? null
+  const lock = useLock() !== null
+  const seen = useRef({ where, account, lock })
+  useEffect(() => {
+    const before = seen.current
+    seen.current = { where, account, lock }
+    if (before.where !== where || before.account !== account || before.lock !== lock) clearPasskeyProblem()
+  }, [where, account, lock])
   // Nothing painted while no report is open (the signed-out pages stay as they were).
   if (!n) return null
   // One dialog per report: a Try again that fails again opens a new one, so the old one's late close event cannot close it.
-  return <PasskeyProblemDialog key={n.id} problem={n.problem} step={n.step} onClose={() => clearPasskeyProblem(n)} {...(n.retry ? { onRetry: n.retry } : {})} />
+  return <PasskeyProblemDialog key={n.id} problem={n.problem} step={n.step} {...(n.lead ? { lead: n.lead } : {})} {...(n.hint ? { hint: n.hint } : {})} {...(n.alt ? { alt: n.alt } : {})} onClose={() => clearPasskeyProblem(n)} {...(n.retry ? { onRetry: n.retry } : {})} />
 }

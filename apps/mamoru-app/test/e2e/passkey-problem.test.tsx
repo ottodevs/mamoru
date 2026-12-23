@@ -3,9 +3,10 @@ import type { SignInChallenge } from '@mamoru/domain'
 import type { ApiClient } from '../../src/web/api/client.ts'
 import { PasskeyProblemDialog, passkeyProblemCopy } from '../../src/web/components/passkey-problem.tsx'
 import { PasskeyError } from '../../src/web/lib/passkey.ts'
-import { clearPasskeyProblem, currentPasskeyProblem, passkeyProblemOf, reportPasskeyProblem, type PasskeyNotice, type PasskeyStep } from '../../src/web/lib/passkey-problem.ts'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { clearPasskeyProblem, currentPasskeyProblem, passkeyProblemOf, promptProblemOf, usePasskeyReporter, reportPasskeyProblem, type PasskeyNotice, type PasskeyStep } from '../../src/web/lib/passkey-problem.ts'
 import { signInWithPasskey } from '../../src/web/lib/signin.ts'
-import { signOwnerTx } from '../../src/web/lib/passkey-sign.ts'
+import { inPrompt, signOwnerTx } from '../../src/web/lib/passkey-sign.ts'
 import { render } from './render.ts'
 
 // otto/mamoru#587: a closed or failed passkey prompt (create account, sign in, sign) opens one dialog with the next step.
@@ -126,5 +127,67 @@ describe('the ceremonies report through one place', () => {
     expect(seen[0]?.problem.kind).toBe('failed')
     clearPasskeyProblem(seen[0])
     expect(currentPasskeyProblem()).toBeNull()
+  })
+})
+
+// Review round 1 of #636.
+describe('only the passkey prompt opens the dialog', () => {
+  afterEach(() => clearPasskeyProblem())
+  test('an AbortError from anywhere else (an aborted fetch after the signature) is not "you closed the prompt"', () => {
+    const aborted = new DOMException('The user aborted a request.', 'AbortError')
+    expect(promptProblemOf(aborted)).toBeNull()
+    expect(promptProblemOf(closed())).toBeNull()
+    return inPrompt(async () => {
+      throw closed()
+    }).catch((e: unknown) => expect(promptProblemOf(e)).toEqual({ kind: 'cancelled' }))
+  })
+
+  test('sign in: the prompt answered, then the API call aborted: not a passkey problem, so no dialog and no retry', async () => {
+    const g = globalThis as Record<string, unknown>
+    const before = { pkc: g.PublicKeyCredential, location: g.location, credentials: Object.getOwnPropertyDescriptor(navigator, 'credentials') }
+    const bytes = (...b: number[]) => new Uint8Array(b).buffer
+    g.PublicKeyCredential = class {}
+    g.location = { hostname: 'app.mamoru.lol' }
+    Object.defineProperty(navigator, 'credentials', { configurable: true, value: { get: async () => ({ rawId: bytes(1), response: { authenticatorData: bytes(1), clientDataJSON: bytes(2), signature: bytes(3) } }) } })
+    try {
+      const api = { signIn: async () => { throw new DOMException('The user aborted a request.', 'AbortError') } } as unknown as ApiClient
+      const e = await signInWithPasskey(api, { challenge: 'AAAA', token: 't', rpId: 'app.mamoru.lol', expiresAt: '2026-10-01T10:05:00Z' }).catch((x: unknown) => x)
+      expect(e).toBeInstanceOf(DOMException)
+      expect(promptProblemOf(e)).toBeNull()
+    } finally {
+      g.PublicKeyCredential = before.pkc
+      g.location = before.location
+      if (before.credentials) Object.defineProperty(navigator, 'credentials', before.credentials)
+      else delete (navigator as unknown as Record<string, unknown>).credentials
+    }
+  })
+
+  test("a Try again runs only while its screen's guard holds; otherwise the dialog just goes", () => {
+    let report!: ReturnType<typeof usePasskeyReporter>['report']
+    const Probe = () => {
+      report = usePasskeyReporter().report
+      return null
+    }
+    renderToStaticMarkup(<Probe />)
+    let ran = 0
+    let same = true
+    report({ problem: { kind: 'cancelled' }, step: 'sign', retry: () => ran++ }, () => same)
+    currentPasskeyProblem()?.retry?.()
+    expect(ran).toBe(1)
+    same = false // another account, or a plan that moved on
+    report({ problem: { kind: 'cancelled' }, step: 'sign', retry: () => ran++ }, () => same)
+    currentPasskeyProblem()?.retry?.()
+    expect(ran).toBe(1)
+    expect(currentPasskeyProblem()).toBeNull()
+  })
+
+  test('the dialog says what is true: the account part, the Ethereum part, a device that has the passkey', () => {
+    const lead = 'The Ethereum part was not signed. Base is approved and Mamoru runs there.'
+    const { text } = render(<PasskeyProblemDialog problem={{ kind: 'cancelled' }} step="sign" lead={lead} onClose={() => {}} onRetry={() => {}} />)
+    expect(text).toContain(lead)
+    expect(text).not.toContain('nothing changed')
+    const have = render(<PasskeyProblemDialog problem={{ kind: 'failed', message: 'x' }} step="create" alt={{ label: 'Sign in', run: () => {} }} onClose={() => {}} />)
+    expect(have.html).toContain('passkey-problem-alt')
+    expect(have.html).not.toContain('passkey-problem-retry')
   })
 })

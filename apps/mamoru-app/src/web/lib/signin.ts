@@ -1,7 +1,7 @@
 import type { SessionView, SignInChallenge } from '@mamoru/domain'
 import { ApiRequestError, type ApiClient } from '../api/client.ts'
 import { base64url, labelPasskey, PasskeyError } from './passkey.ts'
-import { base64urlDecode, isPasskeyCancel, knownCredentials, rememberCredential } from './passkey-sign.ts'
+import { base64urlDecode, inPrompt, isPasskeyCancel, knownCredentials, rememberCredential } from './passkey-sign.ts'
 
 export const signInCopy = {
   link: 'I already have an account',
@@ -54,17 +54,21 @@ export function challengeUsable(c: SignInChallenge | undefined, now = Date.now()
 export class CredentialRefused extends Error {}
 
 export async function signInWithPasskey(api: ApiClient, challenge: SignInChallenge, only: string[] = [], beta: () => boolean = () => false, accept: (credentialId: string) => boolean = () => true): Promise<SessionView> {
-  if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials) throw new PasskeyError(signInCopy.unsupported)
-  const assertion = (await navigator.credentials.get({
-    publicKey: {
-      challenge: base64urlDecode(challenge.challenge) as BufferSource,
-      allowCredentials: only.map((id) => ({ type: 'public-key' as const, id: base64urlDecode(id) as BufferSource })),
-      userVerification: 'required',
-      rpId: location.hostname,
-      timeout: 120_000,
-    },
-  })) as PublicKeyCredential | null
-  if (!assertion) throw new PasskeyError('No passkey answered. Try again.')
+  // otto/mamoru#587: only this part can open the passkey dialog; the API call below has its own errors.
+  const assertion = await inPrompt(async () => {
+    if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials) throw new PasskeyError(signInCopy.unsupported)
+    const a = (await navigator.credentials.get({
+      publicKey: {
+        challenge: base64urlDecode(challenge.challenge) as BufferSource,
+        allowCredentials: only.map((id) => ({ type: 'public-key' as const, id: base64urlDecode(id) as BufferSource })),
+        userVerification: 'required',
+        rpId: location.hostname,
+        timeout: 120_000,
+      },
+    })) as PublicKeyCredential | null
+    if (!a) throw new PasskeyError('No passkey answered. Try again.')
+    return a
+  })
   const r = assertion.response as AuthenticatorAssertionResponse
   const credentialId = base64url(assertion.rawId)
   // otto/mamoru#545 (unlock): checked before the API sees it, so a refused credential never installs a session.

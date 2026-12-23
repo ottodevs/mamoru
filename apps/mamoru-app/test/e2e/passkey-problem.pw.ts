@@ -12,29 +12,37 @@ const SHOTS = process.env.MAMORU_SHOTS_DIR
 test.skip(process.env.MAMORU_FIXTURE_SERVER !== '1', 'needs the fixture dev server (see the comment at the top)')
 
 /**
- * The browser's passkey prompt, scripted: `window.__passkey` is 'closed' (NotAllowedError), 'failed' (InvalidStateError) or
- * unset (the prompt works: a fixed synthetic credential). Counts every prompt in `window.__prompts`.
+ * The browser's passkey prompt, scripted. Each prompt takes the next entry of `window.__queue`, then `window.__passkey`:
+ * 'closed' (NotAllowedError), 'failed' (InvalidStateError), 'fake' (a synthetic assertion, for signing against the
+ * fixtures) or unset/'real' (the virtual authenticator). Counts every prompt in `window.__prompts`.
  */
 async function scriptPrompts(page: Page) {
   await page.addInitScript(() => {
-    const w = window as unknown as { __passkey?: 'closed' | 'failed'; __prompts: string[] }
+    const w = window as unknown as { __passkey?: string; __queue: string[]; __prompts: string[] }
     w.__prompts = []
-    const refuse = (what: string) => {
+    w.__queue = []
+    const buf = (...b: number[]) => new Uint8Array(b).buffer
+    const real = navigator.credentials
+    const next = (what: string): Promise<unknown> | null => {
       w.__prompts.push(what)
-      if (w.__passkey === 'closed') return Promise.reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError'))
-      if (w.__passkey === 'failed') return Promise.reject(new DOMException('The user attempted to register an authenticator that contains one of the credentials already registered.', 'InvalidStateError'))
+      const m = w.__queue.length ? w.__queue.shift() : w.__passkey
+      if (m === 'closed') return Promise.reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError'))
+      if (m === 'failed') return Promise.reject(new DOMException('The user attempted to register an authenticator that contains one of the credentials already registered.', 'InvalidStateError'))
+      if (m === 'unknown') return Promise.reject(new DOMException('An unknown error occurred while talking to the credential manager.', 'UnknownError'))
+      if (m === 'fake') return Promise.resolve({ id: 'fixture', rawId: buf(1, 2, 3), response: { authenticatorData: buf(1), clientDataJSON: buf(2), signature: buf(3) } })
       return null
     }
-    const real = navigator.credentials
     Object.defineProperty(navigator, 'credentials', {
       configurable: true,
       value: {
-        get: (o: CredentialRequestOptions) => refuse('get') ?? real.get(o),
-        create: (o: CredentialCreationOptions) => refuse('create') ?? real.create(o),
+        get: (o: CredentialRequestOptions) => next('get') ?? real.get(o),
+        create: (o: CredentialCreationOptions) => next('create') ?? real.create(o),
       },
     })
   })
 }
+
+const queue = (page: Page, ...q: string[]) => page.evaluate((v) => ((window as unknown as { __queue: string[] }).__queue = v), q)
 
 async function shot(page: Page, name: string) {
   if (!SHOTS) return
@@ -78,7 +86,7 @@ for (const width of [390, 1280]) {
     await expect(card.getByRole('button', { name: 'Create with passkey' })).toBeEnabled()
 
     // Failed: its own title and words; Try again restarts the same step (a new prompt).
-    await mode(page, 'failed')
+    await mode(page, 'unknown')
     await card.getByRole('button', { name: 'Create with passkey' }).click()
     await expect(dialog).toHaveAttribute('data-kind', 'failed')
     await expect(dialog).toContainText('Your account was not created')
@@ -162,3 +170,78 @@ for (const width of [390, 1280]) {
     expect(await prompts(page)).toBe(before + 1)
   })
 }
+
+// Review round 1 of #636.
+
+test('create: the approval that follows the account, closed and tried again, goes on to the deposit (and signs once)', async ({ page, context }) => {
+  const cdp = await context.newCDPSession(page)
+  await cdp.send('WebAuthn.enable', { enableUI: false })
+  await cdp.send('WebAuthn.addVirtualAuthenticator', {
+    options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true },
+  })
+  await scriptPrompts(page)
+  await page.goto('/?fresh')
+  const card = page.getByTestId('onboarding')
+  // The passkey is made and proved (real), then the approval's prompt is closed.
+  await queue(page, 'real', 'real', 'closed')
+  await card.getByRole('button', { name: 'Create with passkey' }).click()
+  const dialog = page.getByTestId('passkey-problem')
+  await expect(dialog).toHaveAttribute('data-kind', 'cancelled')
+  // The account exists: the dialog does not say "nothing changed".
+  await expect(dialog).toContainText('Your account is created')
+  await expect(dialog).not.toContainText('nothing changed')
+  expect(await prompts(page)).toBe(3)
+  await queue(page, 'fake')
+  await page.getByTestId('passkey-problem-retry').click()
+  await expect(page).toHaveURL(/\/add/)
+  expect(await prompts(page)).toBe(4)
+})
+
+test('create: a device that already holds the passkey is offered Sign in, not Try again', async ({ page }) => {
+  await scriptPrompts(page)
+  await page.goto('/?fresh')
+  await queue(page, 'failed')
+  await page.getByTestId('onboarding').getByRole('button', { name: 'Create with passkey' }).click()
+  const dialog = page.getByTestId('passkey-problem')
+  await expect(dialog).toHaveAttribute('data-kind', 'failed')
+  await expect(page.getByTestId('passkey-problem-retry')).toHaveCount(0)
+  await page.getByTestId('passkey-problem-alt').click()
+  await expect(page.getByTestId('signin')).toBeVisible()
+})
+
+test('sign, two parts: the Ethereum prompt closed after Base went through does not say nothing changed', async ({ page }) => {
+  await scriptPrompts(page)
+  await page.addInitScript(() => localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', 'Zml4dHVyZQ'))
+  await page.goto('/?sibling')
+  const sign = page.getByTestId('start')
+  await expect(sign).toBeVisible()
+  await sign.getByRole('button', { name: 'Sign' }).click()
+  const part = page.getByTestId('approve-part')
+  await expect(part).toBeVisible()
+  await queue(page, 'fake')
+  await part.click()
+  await expect(page.getByText('Approved').first()).toBeVisible()
+  await queue(page, 'closed')
+  await page.getByTestId('approve-part').click()
+  const dialog = page.getByTestId('passkey-problem')
+  await expect(dialog).toContainText('Base is approved')
+  await expect(dialog).not.toContainText('nothing changed')
+})
+
+test('sign: the dialog goes when the page moves on (back), it does not outlive its screen', async ({ page }) => {
+  await scriptPrompts(page)
+  await page.addInitScript(() => localStorage.setItem('mamoru.owner.credentialId.acct_fixture_01', 'Zml4dHVyZQ'))
+  await page.goto('/history')
+  await page.getByRole('link', { name: 'Portfolio' }).first().click()
+  const sign = page.getByTestId('start')
+  await expect(sign).toBeVisible()
+  await sign.getByRole('button', { name: 'Sign' }).click()
+  await expect(page.getByTestId('sign-scope')).toBeVisible()
+  await queue(page, 'closed')
+  await sign.getByRole('button', { name: 'Sign' }).click()
+  await expect(page.getByTestId('passkey-problem')).toBeVisible()
+  const before = await prompts(page)
+  await page.evaluate(() => history.back())
+  await expect(page.getByTestId('passkey-problem')).toHaveCount(0)
+  expect(await prompts(page)).toBe(before)
+})

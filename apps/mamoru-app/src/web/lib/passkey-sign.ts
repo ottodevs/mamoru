@@ -70,6 +70,23 @@ export function base64urlDecode(s: string): Uint8Array {
   return out
 }
 
+const fromPrompt = new WeakSet<object>()
+
+/**
+ * otto/mamoru#587: runs the WebAuthn side of a ceremony and marks what it throws as coming from the prompt. Only such an
+ * error may open the passkey dialog: a request that fails after the signature (an aborted fetch) is not a closed prompt.
+ */
+export async function inPrompt<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn()
+  } catch (e) {
+    if (e && typeof e === 'object') fromPrompt.add(e)
+    throw e
+  }
+}
+
+export const cameFromPrompt = (e: unknown): boolean => !!e && typeof e === 'object' && fromPrompt.has(e)
+
 /** The owner closed the passkey prompt or it timed out. Not an error worth alarming about. */
 export function isPasskeyCancel(e: unknown): boolean {
   return e instanceof DOMException && (e.name === 'NotAllowedError' || e.name === 'AbortError')
@@ -80,7 +97,11 @@ export function isPasskeyCancel(e: unknown): boolean {
  * browser has for this site. The WebAuthn challenge is the raw bytes of safeTxHash. Every field returns as base64url.
  * When the prepare named who can approve, the answer names the credential that did (RC-02).
  */
-export async function signOwnerTx(tx: OwnerTxToSign, credentialIds: readonly string[]): Promise<OwnerSignature> {
+export function signOwnerTx(tx: OwnerTxToSign, credentialIds: readonly string[]): Promise<OwnerSignature> {
+  return inPrompt(() => assertOwnerTx(tx, credentialIds))
+}
+
+async function assertOwnerTx(tx: OwnerTxToSign, credentialIds: readonly string[]): Promise<OwnerSignature> {
   if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials) {
     throw new PasskeyError('This browser does not support passkeys. Open Mamoru in the browser that holds your owner passkey.')
   }
