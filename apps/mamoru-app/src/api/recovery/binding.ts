@@ -4,6 +4,7 @@ import { RECOVERY_MODULE, RECOVERY_PERIOD_SECONDS, socialRecoveryModuleAbi } fro
 import type { Address } from '@mamoru/domain'
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
+import { missingSchema } from '../ops-flags.ts'
 import type { AccountRow } from '../accounts/store.ts'
 import { fundingRpcUrls, rpc } from '../accounts/chain-funding.ts'
 import { readSafeOwners } from '../accounts/owner-set.ts'
@@ -126,10 +127,16 @@ export async function ownCredentialState(db: Db, accountKey: string, credentialI
 
 /**
  * otto/mamoru#613 (spec 018 RC-09): an account keeps this credential as its second passkey. A credential named twice signs
- * in to neither account, so nothing else may take it. Asked only with second_passkey_live on, when second passkeys sign in.
+ * in to neither account, so nothing else may take it, whatever second_passkey_live says: one taken while it is off would
+ * lock its owner out once it is on.
  */
 export async function credentialOnSecondPasskey(db: Db, credentialId: string): Promise<boolean> {
-  return !!(await db.prepare('SELECT 1 AS x FROM second_passkeys WHERE credential_id = ? LIMIT 1').bind(credentialId).first<{ x: number }>())
+  try {
+    return !!(await db.prepare('SELECT 1 AS x FROM second_passkeys WHERE credential_id = ? LIMIT 1').bind(credentialId).first<{ x: number }>())
+  } catch (e) {
+    if (!missingSchema(e)) throw e
+    return false
+  }
 }
 
 /** A recovery names this credential as its new passkey: no account (or pending sign-up) may take it. */

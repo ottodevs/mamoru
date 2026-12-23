@@ -258,6 +258,12 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     w.h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id) VALUES (?, 'another-account', 'x', 0, 1, ?, ?)`).run('z'.repeat(43), owner, NEW.credentialId)
     const taken = await w.post('/prepare', await prepareBody(await challenge(w)))
     expect(taken.status).toBe(409)
+    // Or by an account as its second passkey, with second_passkey_live off too (otto/mamoru#613, spec 018 RC-09).
+    w.h.db.raw.query(`DELETE FROM guardian_recovery_challenges WHERE account_key = 'another-account'`).run()
+    w.h.db.raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES ('another-account', ?, ?, ?, ?, 'x')").run(owner.toLowerCase(), NEW.credentialId, NEW.x, NEW.y)
+    expect((await w.post('/prepare', await prepareBody(await challenge(w)))).status).toBe(409)
+    w.h.db.raw.query('DELETE FROM second_passkeys').run()
+    w.h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id) VALUES (?, 'another-account', 'x', 0, 1, ?, ?)`).run('x'.repeat(43), owner, NEW.credentialId)
     expect(w.seen).toHaveLength(0)
     // The unique index refuses a second row naming the same credential, whatever the route does.
     expect(() => w.h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id) VALUES (?, 'third', 'x', 0, 1, ?, ?)`).run('y'.repeat(43), owner, NEW.credentialId)).toThrow()

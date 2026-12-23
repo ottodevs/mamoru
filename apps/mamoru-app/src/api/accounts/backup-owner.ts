@@ -13,10 +13,11 @@ import { BASE, chainReady, ownedSleeve } from '../sleeves.ts'
 import { FUNDING_RPC_TIMEOUT_MS, fundingRpcUrls, ReadError, rpc, rpcQuantity } from './chain-funding.ts'
 import { MAX_PROVIDERS, type ChainFetch } from './other-chains.ts'
 import { ownerRpcUrls } from './safe-owners.ts'
-import { answerWithCredentials, approvalsOf, approverNamed, approvingPasskeys, hintedOwner, prepareFor, withCredentials, withoutOwner, type Approvals, type ApproverKey } from './approver.ts'
+import { answerWithCredentials, approvalsOf, approverNamed, approverOfRemoval, approvingPasskeys, hintedOwner, prepareFor, removesItself, withCredentials, withoutOwner, type Approvals, type ApproverKey } from './approver.ts'
 import { ownerSetRow, readSafeOwners, settleOwnerSet } from './owner-set.ts'
 import { ownersOf, type AccountRow } from './store.ts'
-import { preparedRemoveMismatch, recordRemoval, removalOf, sessionEpochOf, settleRemoval } from './owner-removal.ts'
+import { preparedRemoveMismatch, recordRemoval, removalOf, settleRemoval } from './owner-removal.ts'
+import { keptForRemoval, sessionEpochOf } from './session-owners.ts'
 import { withUnusableOwners } from './guardian.ts'
 import { removalVerdict, type SecurityStatus } from '@mamoru/account/security'
 import { accountContext, base64url, MAX_BODY_BYTES, OPERATOR_TIMEOUT_MS, operatorSignature, type OperatorFetch } from './operator.ts'
@@ -310,8 +311,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     }
   }
 
-  /** otto/mamoru#613 (spec 018 RC-02, RC-07): an owner-change prepare for the passkey that will approve it (approver.ts prepareFor). */
-  const operatorPrepare = async (c: Context<AppEnv>, a: Approvals | null, row: AccountRow, body: string) => prepareFor(a, (approver) => operatorPost(c, row, 'backup-owner/prepare', body, undefined, approver))
+  /** otto/mamoru#613 (spec 018 RC-02, RC-07): an owner-change prepare for the passkey that will approve it (approver.ts prepareFor). `owners`: the Safe's, as just read from its chain. */
+  const operatorPrepare = async (c: Context<AppEnv>, a: Approvals | null, row: AccountRow, body: string, owners?: readonly Address[]) => prepareFor(a, (approver) => operatorPost(c, row, 'backup-owner/prepare', body, undefined, approver), owners)
 
   const pass = (r: { status: number; text: string; type: string }) => new Response(r.text, { status: r.status, headers: { 'content-type': r.type, 'cache-control': 'no-store' } })
 
@@ -648,7 +649,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const target = f.row
     const forwarded = JSON.stringify({ backup: set.backup, intendedOwners: set.owners, ...(chainId === ETHEREUM ? { chainId } : {}) })
     const a = await approvalsOf(c, target, 'owner')
-    const { r, by } = await operatorPrepare(c, a, target, forwarded)
+    const { r, by } = await operatorPrepare(c, a, target, forwarded, f.read.owners)
     if (r instanceof Response) return r
     // Only an operator refusal passes through; any other answer than 200 is not something to sign.
     if (r.status !== 200) return r.status >= 400 ? pass(r) : apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
@@ -717,17 +718,17 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (f.state.state === 'diverged' || f.state.state === 'unread' || f.read.kind !== 'safe') return followRefusal(c, chainId, f.state)
     if (f.read.nonce !== BigInt(hold.safe_nonce)) return apiError(c, 409, 'Your Safe on that network changed. Nothing was sent. Start again.', 'BACKUP_NOT_NAMED')
     const forwarded = JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature, namedBackup: named.backup, ...(chainId === ETHEREUM ? { chainId } : {}) })
-    return sendFollow(c, row, chainId, hold, f.row, forwarded, named.recorded, named.backup, body.credentialId)
+    const approver = approverNamed(c, await approvalsOf(c, f.row, 'owner'), body.credentialId)
+    if (approver instanceof Response) return approver
+    return sendFollow(c, row, chainId, hold, f.row, forwarded, named.recorded, named.backup, approver)
   })
 
   /**
    * otto/mamoru#508, #594: sends a follower's approved owner change (the hold taken at its prepare) through that chain's
    * operator. Done only by the Worker's own final read: that Safe's nonce past the hold, and the home's set there, in order.
    */
-  const sendFollow = async (c: Context<AppEnv>, row: AccountRow, chainId: number, hold: FollowHold, target: AccountRow, forwarded: string, want: readonly Address[], owner: Address, credentialId: unknown): Promise<Response> => {
+  const sendFollow = async (c: Context<AppEnv>, row: AccountRow, chainId: number, hold: FollowHold, target: AccountRow, forwarded: string, want: readonly Address[], owner: Address, approver: ApproverKey | undefined): Promise<Response> => {
     const { prepareId } = JSON.parse(forwarded) as { prepareId: string }
-    const approver = approverNamed(c, await approvalsOf(c, target, 'owner'), credentialId)
-    if (approver instanceof Response) return approver
     // From here on it may land: the hold stays until the nonce moves, whatever the operator answers. Taken atomically: of
     // two submits of one approval, only one goes on.
     const took = await c.env.DB.prepare("UPDATE backup_follow_holds SET state = 'sent', updated_at = ? WHERE account_key = ? AND chain_id = ? AND safe_nonce = ? AND prepare_id = ? AND state = 'prepared' RETURNING state")
@@ -821,13 +822,14 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const owner = getAddress(body.owner) as Address
     const shared = address('SafeWebAuthnSharedSigner', baseRegistry)
     const every = await approvalsOf(c, row, 'owner')
-    if (!every && isAddressEqual(owner, shared)) return apiError(c, 409, 'The passkey you sign in with cannot remove itself.', 'SIGNER_REMOVE_SELF')
+    if (!every && isAddressEqual(owner, shared)) return removesItself(c)
     const base = await homeSet(c, row)
     if (base instanceof Response) return base
     // otto/mamoru#613: what cannot go is the passkey that approves it, whichever that is: with a second passkey, the one the
     // account was created with is removed like any other signer.
     const signer = hintedOwner(every, base) ?? shared
-    if (isAddressEqual(owner, signer)) return apiError(c, 409, 'The passkey you sign in with cannot remove itself.', 'SIGNER_REMOVE_SELF')
+    const a = withoutOwner(every, base, owner)
+    if (isAddressEqual(owner, signer) || a?.passkeys.length === 0) return removesItself(c)
     const behind = await followersBlock(c, row, base)
     if (behind) return behind
     const st = await operatorGet(c, row, 'guardian')
@@ -843,8 +845,7 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     const verdict = removalVerdict(status, signer, { kind: 'owner', address: owner }, others)
     if (!verdict.ok) return apiError(c, 409, verdict.message, verdict.code)
     if (others && ownersOf(row).some((o) => isAddressEqual(o, owner))) return apiError(c, 409, 'This signer was set up with your account, which has Safes on other networks. It cannot be removed here yet.', 'SIGNER_OTHER_NETWORKS')
-    const a = withoutOwner(every, base, owner)
-    const { r, by } = await operatorPrepare(c, a, row, JSON.stringify({ remove: owner }))
+    const { r, by } = await operatorPrepare(c, a, row, JSON.stringify({ remove: owner }), base)
     if (r instanceof Response) return r
     if (r.status !== 200) return pass(r)
     let parsed: unknown
@@ -859,12 +860,12 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
     }
     const at = c.var.now().toISOString()
-    await c.env.DB.prepare(
+    const kept = await keptForRemoval(c.env.DB, row, owner)
+    const name = c.env.DB.prepare(
       `INSERT INTO account_owner_removals (account_key, owner, owners_before, state, named_at, updated_at) VALUES (?, ?, ?, 'named', ?, ?)
        ON CONFLICT(account_key) DO UPDATE SET owner = excluded.owner, owners_before = excluded.owners_before, state = 'named', home_tx = NULL, named_at = excluded.named_at, updated_at = excluded.updated_at`,
-    )
-      .bind(row.account_key, owner, JSON.stringify(base), at, at)
-      .run()
+    ).bind(row.account_key, owner, JSON.stringify(base), at, at)
+    await (kept.length ? c.env.DB.batch([name, ...kept]) : name.run())
     return pass(await answerWithCredentials(c, a, by, r))
   })
 
@@ -884,7 +885,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
       return apiError(c, 503, 'Mamoru did not hear back in time. Removing your signer may have been sent and is not confirmed yet. Nothing else changes on your account until it is; check again in a few minutes.', 'BACKUP_PENDING')
     }
     const { prepareId, authenticatorData, clientDataJSON, signature } = body
-    const approver = approverNamed(c, await approvalsOf(c, row, 'owner'), body.credentialId)
+    const approvals = await approvalsOf(c, row, 'owner')
+    const approver = approverOfRemoval(c, approvals, named.before, named.owner, body.credentialId)
     if (approver instanceof Response) return approver
     const r = await operatorPost(c, row, 'backup-owner', JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature, namedRemove: named.owner }), lost, approver)
     if (r instanceof Response) return r
@@ -898,10 +900,15 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
         } catch {
           txHash = null
         }
-        const { sessionsEnded } = await recordRemoval(c.env.DB, row, named.owner, named.after, c.var.now().toISOString(), txHash)
-        // otto/mamoru#613 (spec 018 RC-09): every other device signs in again; the one whose approval the operator just
-        // checked goes on.
-        if (sessionsEnded) c.var.auth.keep(row.user_id, await sessionEpochOf(c.env.DB, row.user_id))
+        try {
+          const { sessionsEnded } = await recordRemoval(c.env.DB, row, named.owner, named.after, c.var.now().toISOString(), txHash)
+          // otto/mamoru#613 (spec 018 RC-09): every other device signs in again; the one whose approval the operator just
+          // checked goes on, also when another request saw the owner gone and ended the sessions first.
+          if (sessionsEnded || approvals) c.var.auth.keep(row.user_id, await sessionEpochOf(c.env.DB, row.user_id))
+        } catch (e) {
+          // It ran on chain: a record that failed is no answer to the owner. Still named, so the next reader settles it.
+          console.error(`signer removal of ${row.account_key} not recorded yet: ${e instanceof Error ? e.message : String(e)}`)
+        }
       } else console.error(`signer removal of ${row.account_key} not recorded yet: the home holds ${chain?.join(',') ?? 'no answer'}`)
     }
     return pass(r)
@@ -934,7 +941,8 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (active && (BigInt(active.safe_nonce) !== f.read.nonce || !isAddressEqual(active.backup as Address, removal.owner))) return answer('pending')
     const forwarded = JSON.stringify({ remove: removal.owner, intendedOwners: home, ...(chainId === ETHEREUM ? { chainId } : {}) })
     const a = withoutOwner(await approvalsOf(c, f.row, 'owner'), f.read.owners, removal.owner)
-    const { r, by } = await operatorPrepare(c, a, f.row, forwarded)
+    if (a?.passkeys.length === 0) return removesItself(c)
+    const { r, by } = await operatorPrepare(c, a, f.row, forwarded, f.read.owners)
     if (r instanceof Response) return r
     if (r.status !== 200) return r.status >= 400 ? pass(r) : apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
     let parsed: unknown
@@ -982,7 +990,9 @@ export function backupOwnerRoutes(operatorFetch: OperatorFetch, chainFetch: Chai
     if (f.state.state !== 'behind-remove' || !isAddressEqual(f.state.remove, owner) || f.read.kind !== 'safe') return followRefusal(c, chainId, f.state.state === 'unread' ? f.state : { state: 'diverged' })
     if (f.read.nonce !== BigInt(hold.safe_nonce)) return apiError(c, 409, 'Your Safe on that network changed. Nothing was sent. Start again.', 'BACKUP_NOT_NAMED')
     const forwarded = JSON.stringify({ prepareId, authenticatorData, clientDataJSON, signature, namedRemove: owner, ...(chainId === ETHEREUM ? { chainId } : {}) })
-    return sendFollow(c, row, chainId, hold, f.row, forwarded, home, owner, body.credentialId)
+    const approver = approverOfRemoval(c, await approvalsOf(c, f.row, 'owner'), f.read.owners, owner, body.credentialId)
+    if (approver instanceof Response) return approver
+    return sendFollow(c, row, chainId, hold, f.row, forwarded, home, owner, approver)
   }
 
   return routes

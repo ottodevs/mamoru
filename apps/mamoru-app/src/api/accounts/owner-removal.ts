@@ -1,14 +1,12 @@
 import { getAddress, isAddress, isAddressEqual, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { isRemoveOwnerOnly, ownersAfterRemove, prevOwnerOf, safeTxHashOf, sameOwners } from '@mamoru/account/backup-owner'
-import type { Db, DbStatement, Env } from '../env.ts'
-import { LINK_MAX_ATTEMPTS } from '../auth/rate-limit.ts'
+import type { Db, Env } from '../env.ts'
 import { fundingRpcUrls } from './chain-funding.ts'
 import type { ChainFetch } from './other-chains.ts'
 import { readSafeOwners } from './owner-set.ts'
 import { ownersOf, type AccountRow } from './store.ts'
-import { secondPasskeyLive } from './approver.ts'
-import { missingSchema } from '../ops-flags.ts'
+import { endedByRemoval, raised } from './session-owners.ts'
 
 // otto/mamoru#594: the owner removal an account is making (account_owner_removals), and the records that follow it once
 // the home Safe shows it: account_owner_sets (the set every other Safe follows) and second_passkeys (a passkey's key).
@@ -39,9 +37,12 @@ export async function removalOf(db: Db, accountKey: string): Promise<Removal | n
  * The records once the home Safe holds `after` (the removal ran): the owner set every other Safe follows, and the second
  * passkey's key when the owner was one. account_owner_sets keeps its named backup (an add in flight is settled against
  * it); its row goes only when the set is back to the one the Safe was created with and the backup is the owner removed.
- * With second_passkey_live on it also ends the account's sessions and its open support links (endSessions), and says so.
+ * With second_passkey_live on it also ends the account's sessions and its open support links (session-owners.ts):
+ * `sessionsEnded`, whether this call did. The flag is read before anything is written: a read that fails throws there, the
+ * removal stays 'named' and the next reader settles it.
  */
 export async function recordRemoval(db: Db, row: AccountRow, owner: Address, after: Address[], at: string, txHash?: string | null): Promise<{ sessionsEnded: boolean }> {
+  const ends = await endedByRemoval(db, row, owner, after)
   const created = ownersOf(row)
   const set = await db.prepare('SELECT backup FROM account_owner_sets WHERE account_key = ?').bind(row.account_key).first<{ backup: string }>()
   if (set && isAddressEqual(set.backup as Address, owner) && sameOwners(after, created)) {
@@ -60,41 +61,11 @@ export async function recordRemoval(db: Db, row: AccountRow, owner: Address, aft
     console.error('second passkey not cleared', e instanceof Error ? e.message : String(e))
   }
   const done = db.prepare("UPDATE account_owner_removals SET state = 'done', home_tx = COALESCE(?, home_tx), updated_at = ? WHERE account_key = ? AND lower(owner) = ?").bind(txHash ?? null, at, row.account_key, owner.toLowerCase())
-  const ends = await endSessions(db, row, owner)
-  if (ends.length) await db.batch([...ends, done])
-  else await done.run()
-  return { sessionsEnded: ends.length > 0 }
-}
-
-/**
- * otto/mamoru#613 (spec 018 RC-09): what ends every session of the account and its open support links, for the batch that
- * settles the removal of `owner`: one transaction, and only while that removal is not settled yet, so it happens once.
- * The epoch goes up for every account row of the user. None while second_passkey_live is off. A flag that cannot be read
- * counts as on here: a session ended for nothing is a sign-in, one kept is a removed signer still looking.
- */
-async function endSessions(db: Db, row: AccountRow, owner: Address): Promise<DbStatement[]> {
-  if (!(await secondPasskeyLive(db).catch(() => true))) return []
-  const pending = "EXISTS (SELECT 1 FROM account_owner_removals WHERE account_key = ? AND lower(owner) = ? AND state = 'named')"
-  const removal = [row.account_key, owner.toLowerCase()]
-  const out = [db.prepare(`UPDATE accounts SET session_epoch = (SELECT MAX(session_epoch) FROM accounts WHERE user_id = ?) + 1 WHERE user_id = ? AND ${pending}`).bind(row.user_id, row.user_id, ...removal)]
-  try {
-    await db.prepare('SELECT 1 AS x FROM support_signin_links LIMIT 1').first()
-    // Out of attempts, not used: nobody signed in with it.
-    out.push(db.prepare(`UPDATE support_signin_links SET attempts = MAX(attempts, ?) WHERE account_key = ? AND used_at IS NULL AND ${pending}`).bind(LINK_MAX_ATTEMPTS, row.account_key, ...removal))
-  } catch (e) {
-    if (!missingSchema(e)) throw e
+  if (!ends.length) {
+    await done.run()
+    return { sessionsEnded: false }
   }
-  return out
-}
-
-/** The epoch a session of this user must carry now; 0 until migration 0055 is applied. */
-export async function sessionEpochOf(db: Db, userId: string): Promise<number> {
-  try {
-    return (await db.prepare('SELECT COALESCE(MAX(session_epoch), 0) AS epoch FROM accounts WHERE user_id = ?').bind(userId).first<{ epoch: number }>())?.epoch ?? 0
-  } catch (e) {
-    if (!missingSchema(e)) throw e
-    return 0
-  }
+  return { sessionsEnded: raised(await db.batch([...ends, done]), ends.length - 1) !== null }
 }
 
 /**
@@ -109,19 +80,28 @@ export async function settleRemoval(env: Env, fetcher: ChainFetch | undefined, r
   if (!fetcher) return { state: 'unsettled', why: 'no chain read' }
   const chain = await readSafeOwners(fetcher, fundingRpcUrls(env, row.chain_id), row.address as Address)
   if (!chain) return { state: 'unsettled', why: 'the home Safe could not be read' }
+  const record = async (): Promise<{ state: 'done' } | { state: 'unsettled'; why: string }> => {
+    try {
+      await recordRemoval(env.DB, row, r.owner, r.after, at)
+      return { state: 'done' }
+    } catch (e) {
+      // It ran and is not recorded: still named, so the next reader tries again.
+      return { state: 'unsettled', why: `the removal could not be recorded: ${e instanceof Error ? e.message : String(e)}` }
+    }
+  }
   if (sameOwners(chain, r.after)) {
-    await recordRemoval(env.DB, row, r.owner, r.after, at)
-    console.log(`owner removal of ${row.account_key} recorded from the home Safe`)
-    return { state: 'done' }
+    const s = await record()
+    if (s.state === 'done') console.log(`owner removal of ${row.account_key} recorded from the home Safe`)
+    return s
   }
   if (sameOwners(chain, r.before)) return { state: 'named' }
   // The home moved some other way. The owner gone: the removal ran (with something else since, which the owner-set
   // settle judges on its own). The owner still there: the Safe's nonce moved past the one the removal was prepared at
   // (any owner change spends it), so that approval can never run: the row is dropped and nothing waits on it.
   if (!chain.some((o) => isAddressEqual(o, r.owner))) {
-    await recordRemoval(env.DB, row, r.owner, r.after, at)
-    console.error(`owner removal of ${row.account_key} recorded, the home Safe holds ${chain.join(',')}`)
-    return { state: 'done' }
+    const s = await record()
+    if (s.state === 'done') console.error(`owner removal of ${row.account_key} recorded, the home Safe holds ${chain.join(',')}`)
+    return s
   }
   await env.DB.prepare("DELETE FROM account_owner_removals WHERE account_key = ? AND state = 'named' AND lower(owner) = ?").bind(row.account_key, r.owner.toLowerCase()).run()
   console.error(`owner removal of ${row.account_key} dropped: it can no longer run, the home Safe holds ${chain.join(',')}`)

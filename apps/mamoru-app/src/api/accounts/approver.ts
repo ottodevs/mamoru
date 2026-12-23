@@ -1,7 +1,9 @@
 import type { Context } from 'hono'
+import { isAddressEqual } from 'viem'
 import { approves, approvingSigner, proofKey } from '@mamoru/account/passkey-owner'
-import { baseRegistry } from '@mamoru/registry'
+import { address, baseRegistry } from '@mamoru/registry'
 import type { PasskeysOnSafe } from '@mamoru/account/security'
+import { isV4RemoteSpec } from '@mamoru/account/remote'
 import type { AccountContext, Address, Hex } from '@mamoru/domain'
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
@@ -18,11 +20,12 @@ import { ownersOf, type AccountRow } from './store.ts'
 // decides from the chain whether that key approves on that Safe (RC-03). A credential that is none of the account's is
 // refused here, before the operator is called.
 //
-// Behind the /ops flags: with second_passkey_live off nothing here says anything and every request is what it was. With
+// Behind the /ops flags: with second_passkey_live off (or without migration 0055) nothing here says anything and every request is what it was. With
 // it on, any passkey of the account may cancel a recovery; every other approval by a passkey that is not the creation one
 // also needs approve_any_passkey for that account, the same two rules the operators apply.
 
 const BASE = 8453
+const SHARED = address('SafeWebAuthnSharedSigner', baseRegistry) as Address
 const CREDENTIAL_ID = /^[A-Za-z0-9_-]{16,1366}$/
 
 /** The header a prepare carries with the credential this device signed in with: a hint of who will approve, never proof. */
@@ -32,20 +35,24 @@ export type AccountPasskey = { kind: 'creation' | 'second' | 'recovery'; credent
 export type ApproverKey = NonNullable<AccountContext['approver']>
 
 /**
- * Whether second passkeys are live, for a gate that must not fail open: a flags table that is missing is off; any other
- * failure throws. Until migration 0055 is applied the flag has nothing to work with and is off too.
+ * The flags while second passkeys are live, else null. For gates that must not fail open: a flags table that is missing is
+ * off; any other failure throws. Until migration 0055 is applied, all of it, the flag has nothing to work with: off too, for
+ * sign-in, sessions, approvals and the count of signers alike.
  */
-export async function secondPasskeyLive(db: Db): Promise<boolean> {
-  if (!(await readOpsFlagState(db)).flags.second_passkey_live) return false
+async function liveState(db: Db): Promise<OpsFlagState | null> {
+  const state = await readOpsFlagState(db)
+  if (!state.flags.second_passkey_live) return null
   try {
-    await db.prepare('SELECT (SELECT session_epoch FROM accounts LIMIT 1) AS a, (SELECT sign_count FROM second_passkeys LIMIT 1) AS b').first()
-    return true
+    await db.prepare('SELECT a.session_epoch, a.session_owners, p.sign_count, p.verified_at, p.backup_eligible, p.backed_up FROM accounts a LEFT JOIN second_passkeys p ON 0 LIMIT 1').first()
+    return state
   } catch (e) {
     if (!missingSchema(e)) throw e
     console.error('second_passkey_live is on without migration 0055: read as off')
-    return false
+    return null
   }
 }
+
+export const secondPasskeyLive = async (db: Db): Promise<boolean> => (await liveState(db)) !== null
 
 /** approve_any_passkey for the account of `row`, read as the operators read it: a list naming the home covers its Safes elsewhere. */
 export function approvesAny(state: OpsFlagState, row: Pick<AccountRow, 'account_key' | 'address'>): boolean {
@@ -79,17 +86,25 @@ export async function passkeysOf(db: Db, home: AccountRow): Promise<AccountPassk
   return all.filter((p, i) => all.findIndex((q) => q.credentialId === p.credentialId) === i)
 }
 
-/** RC-09: whether anything but this account's own passkey `proxy` names the credential: another account, a sign-up, a recovery. */
+/**
+ * RC-09: whether anything but this account's own passkey `proxy` names the credential: another account, a sign-up, a
+ * recovery. Asked whatever second_passkey_live says: an id named twice while it is off signs in to neither once it is on.
+ */
 export async function credentialElsewhere(db: Db, accountKey: string, proxy: Address, credentialId: string): Promise<boolean> {
-  const r = await db
-    .prepare(
-      `SELECT EXISTS (SELECT 1 FROM accounts WHERE passkey_credential_id = ?) OR EXISTS (SELECT 1 FROM onboarding_pending WHERE passkey_credential_id = ?)
-        OR EXISTS (SELECT 1 FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL)
-        OR EXISTS (SELECT 1 FROM second_passkeys WHERE credential_id = ? AND NOT (account_key = ? AND lower(proxy) = ?)) AS taken`,
-    )
-    .bind(credentialId, credentialId, credentialId, credentialId, accountKey, proxy.toLowerCase())
-    .first<{ taken: number }>()
-  return r?.taken !== 0
+  const named = async (sql: string, ...more: string[]): Promise<boolean> => {
+    try {
+      return (await db.prepare(sql).bind(credentialId, ...more).first()) !== null
+    } catch (e) {
+      if (!missingSchema(e)) throw e
+      return false
+    }
+  }
+  return (
+    (await named('SELECT 1 AS x FROM accounts WHERE passkey_credential_id = ? LIMIT 1')) ||
+    (await named('SELECT 1 AS x FROM onboarding_pending WHERE passkey_credential_id = ? LIMIT 1')) ||
+    (await named('SELECT 1 AS x FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL LIMIT 1')) ||
+    (await named('SELECT 1 AS x FROM second_passkeys WHERE credential_id = ? AND NOT (account_key = ? AND lower(proxy) = ?) LIMIT 1', accountKey, proxy.toLowerCase()))
+  )
 }
 
 /** The Base account of a row: itself, or the account whose Safe on another network the row is. */
@@ -98,8 +113,18 @@ async function homeOf(db: Db, row: AccountRow): Promise<AccountRow> {
   return (await db.prepare('SELECT * FROM accounts WHERE account_key = ? AND user_id = ? AND chain_id = ?').bind(row.account_key.split('@')[0]!, row.user_id, BASE).first<AccountRow>()) ?? row
 }
 
+/** A row of the account that is its V4 remote. A design-C Safe has a `remote_json` too, and exists since its row does (designCRow). */
+function onV4Remote(row: AccountRow): boolean {
+  if (!row.remote_json) return false
+  try {
+    return isV4RemoteSpec(JSON.parse(row.remote_json) as { policyId: string })
+  } catch {
+    return false
+  }
+}
+
 /** Who may approve one request of one Safe's row; null: the flag is off, and the request is what it always was. */
-export type Approvals = { row: AccountRow; passkeys: AccountPasskey[]; hint: string | null }
+export type Approvals = { row: AccountRow; creation: AccountPasskey; passkeys: AccountPasskey[]; hint: string | null }
 
 /**
  * `cancel`: the cancel of a recovery, which any passkey of the account may approve. `owner`: everything else. A flags read
@@ -107,12 +132,13 @@ export type Approvals = { row: AccountRow; passkeys: AccountPasskey[]; hint: str
  */
 export async function approvalsOf(c: Context<AppEnv>, row: AccountRow, what: 'cancel' | 'owner'): Promise<Approvals | null> {
   try {
-    const state = await readOpsFlagState(c.env.DB)
-    if (!state.flags.second_passkey_live) return null
+    const state = await liveState(c.env.DB)
+    if (!state) return null
     const home = await homeOf(c.env.DB, row)
+    const creation = creationOf(home)
     const any = what === 'cancel' || approvesAny(state, row)
     const hint = c.req.header(PASSKEY_HINT_HEADER)
-    return { row, passkeys: any ? await passkeysOf(c.env.DB, home) : [creationOf(home)], hint: hint && CREDENTIAL_ID.test(hint) ? hint : null }
+    return { row, creation, passkeys: any ? await passkeysOf(c.env.DB, home) : [creation], hint: hint && CREDENTIAL_ID.test(hint) ? hint : null }
   } catch (e) {
     console.error('approving passkeys read failed', e instanceof Error ? e.message : String(e))
     return null
@@ -121,6 +147,8 @@ export async function approvalsOf(c: Context<AppEnv>, row: AccountRow, what: 'ca
 
 /** What goes in the signed context: a key and nothing else; the creation passkey is not named, as in every request before. */
 const approverOf = (p: AccountPasskey): ApproverKey | undefined => (p.kind === 'creation' ? undefined : { x: p.x, y: p.y })
+
+export const cannotApprove = (c: Context<AppEnv>) => apiError(c, 409, 'This passkey cannot approve for your account. Nothing was sent. Approve with another one.', 'SIGNER_NOT_OWNER')
 
 /**
  * RC-02: the key of the credential an approval names. None named (an older app): the creation passkey. One that is not of
@@ -131,7 +159,7 @@ export function approverNamed(c: Context<AppEnv>, a: Approvals | null, credentia
   const p = a.passkeys.find((k) => k.credentialId === credentialId)
   if (p) return approverOf(p)
   console.log(`approval refused for ${a.row.account_key}: the credential named is not one that approves for it`)
-  return apiError(c, 409, 'This passkey cannot approve for your account. Nothing was sent. Approve with another one.', 'SIGNER_NOT_OWNER')
+  return cannotApprove(c)
 }
 
 /** The credential named by a submit's body, as forwarded; undefined when it names none or is not JSON (the operator refuses that). */
@@ -145,86 +173,127 @@ export function credentialNamed(body: string): unknown {
 
 type Answer = { status: number; text: string }
 
-/** The operator said this passkey does not approve on that Safe: another one of the account may. */
-function refusedPasskey(r: Answer): boolean {
-  if (r.status !== 409) return false
+/** The operator said this passkey does not approve on that Safe: another one of the account may. Null: any other answer. */
+function refusedPasskey(r: Answer): 'SIGNER_NOT_OWNER' | 'SIGNER_FACTORY_MISSING' | null {
+  if (r.status !== 409) return null
   try {
-    const code = (JSON.parse(r.text) as { code?: unknown }).code
-    return code === 'SIGNER_NOT_OWNER' || code === 'SIGNER_FACTORY_MISSING'
+    const { code } = JSON.parse(r.text) as { code?: unknown }
+    return code === 'SIGNER_NOT_OWNER' || code === 'SIGNER_FACTORY_MISSING' ? code : null
   } catch {
-    return false
+    return null
   }
+}
+
+/** The owner passkey `p` is on a Safe with `owners`, or null when it is none there. */
+function ownerOn(creation: Pick<AccountPasskey, 'x' | 'y'>, p: AccountPasskey, owners: readonly Address[]): Address | null {
+  const first = proofKey(creation)
+  const key = proofKey(p)
+  const signer = first && key && approvingSigner(first, key, owners, baseRegistry)
+  return signer && approves(signer, owners) ? signer.address : null
 }
 
 /**
  * A prepare, asked for the passkey most likely to approve it: the one this device signed in with, then the creation one,
- * then the others, until the operator finds one that approves on that Safe. `by`: that passkey. When none does, the first
- * refusal is the answer. With the flag off, one call as before.
+ * then the others, until the operator finds one that approves on that Safe. `by`: that passkey. `owners`: that Safe's, when
+ * the caller has read them: only the passkeys that own it are asked for. A refused prepare leaves nothing behind at the
+ * operator (it looks at the key before it holds anything). When none approves, the refusal that says why wins: a passkey
+ * that owns the Safe on a network with no factory yet (RC-05), else the first one, and `by` is null. With the flag off, one
+ * call as before.
  */
-export async function prepareFor<R extends Answer>(a: Approvals | null, call: (approver: ApproverKey | undefined) => Promise<R | Response>): Promise<{ r: R | Response; by: AccountPasskey | null }> {
+export async function prepareFor<R extends Answer>(a: Approvals | null, call: (approver: ApproverKey | undefined) => Promise<R | Response>, owners?: readonly Address[]): Promise<{ r: R | Response; by: AccountPasskey | null }> {
   if (!a) return { r: await call(undefined), by: null }
   const order = [...a.passkeys].sort((p, q) => Number(q.credentialId === a.hint) - Number(p.credentialId === a.hint))
-  let first: R | null = null
-  for (const p of order) {
+  const own = owners ? order.filter((p) => ownerOn(a.creation, p, owners)) : order
+  let refusal: R | null = null
+  // None of them owns it as the caller read it: the operator, which reads it again, says so for one.
+  for (const p of own.length ? own : order.slice(0, 1)) {
     const r = await call(approverOf(p))
-    if (r instanceof Response || !refusedPasskey(r)) return { r, by: p }
-    first ??= r
+    const why = r instanceof Response ? null : refusedPasskey(r)
+    if (r instanceof Response || !why) return { r, by: own.length ? p : null }
+    if (!refusal || why === 'SIGNER_FACTORY_MISSING') refusal = r
   }
-  return { r: first!, by: null }
+  return { r: refusal!, by: null }
 }
 
-/** The approvals of a removal of `owner` from a Safe with `owners`: the passkey that goes does not approve it. */
+/**
+ * The approvals of a removal of `owner` from a Safe with `owners`: when that owner is a passkey of the account, only the
+ * others that own the Safe. With none left the caller refuses (removesItself): asking for the one that goes would be asking
+ * it to remove itself.
+ */
 export function withoutOwner(a: Approvals | null, owners: readonly Address[], owner: Address): Approvals | null {
-  const creation = a && proofKey(a.passkeys[0])
-  if (!a || !creation) return a
-  const passkeys = a.passkeys.filter((p) => {
-    const key = proofKey(p)
-    return !key || !approves(approvingSigner(creation, key, owners, baseRegistry), [owner])
-  })
-  return passkeys.length ? { ...a, passkeys } : a
+  if (!a) return null
+  const goes = (p: AccountPasskey) => isOwner(a, p, owners, owner)
+  if (!a.passkeys.some(goes)) return a
+  return { ...a, passkeys: a.passkeys.filter((p) => !goes(p) && ownerOn(a.creation, p, owners)) }
 }
 
-/** The passkeys of `passkeys` that approve on a Safe read as `read`, for the account created as `home`. */
-function approving(home: AccountRow, passkeys: readonly AccountPasskey[], read: OwnersRead): { passkey: AccountPasskey; owner: Address }[] {
-  const creation = proofKey({ x: home.passkey_x, y: home.passkey_y })
-  if (read.kind === 'unread' || !creation) return []
-  const owners = read.kind === 'safe' ? read.owners : ownersOf(home)
+/** `p` is `owner` on a Safe with `owners`. */
+function isOwner(a: Approvals, p: AccountPasskey, owners: readonly Address[], owner: Address): boolean {
+  const at = ownerOn(a.creation, p, owners)
+  return at !== null && isAddressEqual(at, owner)
+}
+
+export const removesItself = (c: Context<AppEnv>) => apiError(c, 409, 'The passkey you sign in with cannot remove itself.', 'SIGNER_REMOVE_SELF')
+
+/**
+ * approverNamed for the submit of a removal of `owner`: the same rule as its prepare, on the passkey that did sign (none
+ * named: the creation one). A prepare names a passkey by a hint, which the client chooses.
+ */
+export function approverOfRemoval(c: Context<AppEnv>, a: Approvals | null, owners: readonly Address[], owner: Address, credentialId: unknown): ApproverKey | undefined | Response {
+  const signed = a?.passkeys.find((p) => p.credentialId === (credentialId ?? a.creation.credentialId))
+  return a && signed && isOwner(a, signed, owners, owner) ? removesItself(c) : approverNamed(c, a, credentialId)
+}
+
+/**
+ * The passkeys of `passkeys` that approve on a Safe read as `read`, for the account created as `home`. `created`: the owners
+ * it will have when it is not deployed yet.
+ */
+function approving(home: AccountRow, passkeys: readonly AccountPasskey[], read: OwnersRead, created: readonly Address[] = ownersOf(home)): { passkey: AccountPasskey; owner: Address }[] {
+  if (read.kind === 'unread') return []
+  const owners = read.kind === 'safe' ? read.owners : created
   return passkeys.flatMap((passkey) => {
-    const key = proofKey(passkey)
-    const signer = key && approvingSigner(creation, key, owners, baseRegistry)
+    const owner = ownerOn(creationOf(home), passkey, owners)
     // RC-05: a proxy signs only where the factory that creates it is.
-    return signer && approves(signer, owners) && (signer.kind === 'shared' || read.factory) ? [{ passkey, owner: signer.address }] : []
+    return owner && (isAddressEqual(owner, SHARED) || read.factory) ? [{ passkey, owner }] : []
   })
 }
 
 /**
  * RC-07: a prepared approval with `credentialIds`, the credentials that can approve on its Safe now, for the passkey prompt:
  * the one the operator just accepted, then every other one the Worker reads as an owner there. The Safe and its chain are
- * the answer's own. A read that fails leaves the accepted one alone.
+ * the answer's own; `created`: the owners of one that is not deployed yet, when they are not the ones of the home. A read
+ * that fails leaves the accepted one alone, and never an answer unsent: what was prepared may already be held.
  */
-export async function withCredentials(c: Context<AppEnv>, a: Approvals | null, by: AccountPasskey | null, prepared: unknown): Promise<unknown> {
+export async function withCredentials(c: Context<AppEnv>, a: Approvals | null, by: AccountPasskey | null, prepared: unknown, created?: readonly Address[]): Promise<unknown> {
   if (!a || !by || typeof prepared !== 'object' || prepared === null) return prepared
   const { ownerTx } = prepared as { ownerTx?: unknown }
-  if (typeof ownerTx === 'object' && ownerTx !== null) return { ...prepared, ownerTx: await withCredentials(c, a, by, ownerTx) }
-  const { safe, chainId } = prepared as { safe?: unknown; chainId?: unknown }
+  if (typeof ownerTx === 'object' && ownerTx !== null) return { ...prepared, ownerTx: await withCredentials(c, a, by, ownerTx, created) }
+  // A V4 remote's own prepare names its Safe `remote`.
+  const { safe, remote, chainId } = prepared as { safe?: unknown; remote?: unknown; chainId?: unknown }
+  const at = safe ?? remote
   const ids = [by.credentialId]
-  if (a.passkeys.length > 1 && typeof safe === 'string' && typeof chainId === 'number') {
-    const home = await homeOf(c.env.DB, a.row)
-    const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, safe as Address)
-    for (const s of approving(home, a.passkeys, read)) if (!ids.includes(s.passkey.credentialId)) ids.push(s.passkey.credentialId)
+  try {
+    if (a.passkeys.length > 1 && typeof at === 'string' && typeof chainId === 'number') {
+      const home = await homeOf(c.env.DB, a.row)
+      const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, at as Address)
+      for (const s of approving(home, a.passkeys, read, created)) if (!ids.includes(s.passkey.credentialId)) ids.push(s.passkey.credentialId)
+    }
+  } catch (e) {
+    console.error('approving credentials not read', e instanceof Error ? e.message : String(e))
   }
   return { ...prepared, credentialIds: ids }
 }
 
 /** withCredentials over an operator's 200, as text; anything that is not an object passes as it came. */
-export async function answerWithCredentials<R extends Answer>(c: Context<AppEnv>, a: Approvals | null, by: AccountPasskey | null, r: R): Promise<R> {
+export async function answerWithCredentials<R extends Answer>(c: Context<AppEnv>, a: Approvals | null, by: AccountPasskey | null, r: R, created?: readonly Address[]): Promise<R> {
   if (!a || !by || r.status !== 200) return r
+  let prepared: unknown
   try {
-    return { ...r, text: JSON.stringify(await withCredentials(c, a, by, JSON.parse(r.text))) }
-  } catch (e) {
-    console.error('approving credentials not added', e instanceof Error ? e.message : String(e))
+    prepared = JSON.parse(r.text)
+  } catch {
     return r
   }
+  return { ...r, text: JSON.stringify(await withCredentials(c, a, by, prepared, created)) }
 }
 
 /**
@@ -234,41 +303,49 @@ export async function answerWithCredentials<R extends Answer>(c: Context<AppEnv>
  */
 export function hintedOwner(a: Approvals | null, owners: readonly Address[]): Address | null {
   if (!a) return null
-  const creation = proofKey(a.passkeys[0])
-  const key = proofKey(a.passkeys.find((p) => p.credentialId === a.hint) ?? a.passkeys[0])
+  const creation = proofKey(a.creation)
+  const key = proofKey(a.passkeys.find((p) => p.credentialId === a.hint) ?? a.creation)
   return creation && key && approvingSigner(creation, key, owners, baseRegistry).address
 }
 
 /**
  * RC-07, RC-08: for the Security panel. `perSafe`: on each Safe of the account, the passkeys that can approve there now.
  * `counted`: the owners (lowercase) that are a passkey able to approve on every one of them, so each counts as a way to
- * sign; one that is missing on a Safe, or on one that could not be read, does not. Null while the flag is off.
+ * sign; one that is missing on a Safe, or on one that could not be read, does not. Null while the flag is off, or when it
+ * cannot be read. `onHome`: the home's owners, when the caller has just read them.
  */
-export async function approvingPasskeys(c: Context<AppEnv>, home: AccountRow): Promise<{ perSafe: PasskeysOnSafe[]; counted: Set<string> } | null> {
+export async function approvingPasskeys(c: Context<AppEnv>, home: AccountRow, onHome?: OwnersRead): Promise<{ perSafe: PasskeysOnSafe[]; counted: Set<string> } | null> {
   const db = c.env.DB
+  let state: OpsFlagState | null
   try {
-    const state = await readOpsFlagState(db)
-    if (!state.flags.second_passkey_live) return null
+    state = await liveState(db)
+  } catch (e) {
+    console.error('approving passkeys: flags not read', e instanceof Error ? e.message : String(e))
+    return null
+  }
+  if (!state) return null
+  const flags = state
+  try {
     const { results: rows } = await db.prepare('SELECT * FROM accounts WHERE user_id = ? AND account_key != ? AND chain_id != ? ORDER BY chain_id, created_at').bind(home.user_id, home.account_key, BASE).all<AccountRow>()
     const elsewhere = rows.filter((r) => r.account_key.split('@')[0] === home.account_key)
     const passkeys = await passkeysOf(db, home)
-    if (passkeys.length < 2 || ![home, ...elsewhere].every((r) => approvesAny(state, r))) return { perSafe: [], counted: new Set() }
+    if (passkeys.length < 2 || ![home, ...elsewhere].every((r) => approvesAny(flags, r))) return { perSafe: [], counted: new Set() }
     // The Safe on Ethereum is at the home's address and has no row; once an owner change was prepared there, it exists.
     const onEthereum = !!(await db.prepare('SELECT 1 AS k FROM backup_follow_holds WHERE account_key = ? AND chain_id = 1').bind(home.account_key).first<{ k: number }>())
-    const safes = [...[home, ...elsewhere].map((r) => ({ chainId: r.chain_id, safe: r.address, known: r !== home && !r.remote_json })), { chainId: 1, safe: home.address, known: onEthereum }]
+    const safes = [...[home, ...elsewhere].map((r) => ({ chainId: r.chain_id, safe: r.address, known: r !== home && !onV4Remote(r) })), { chainId: 1, safe: home.address, known: onEthereum }]
     const reads = await Promise.all(
       // A row of the account says its Safe is there, unless it is the V4 remote's, created by its first use.
-      safes.map(async (s) => {
-        const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, s.chainId), s.chainId, s.safe)
+      safes.map(async (s, i) => {
+        const read = (i === 0 && onHome) || (await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, s.chainId), s.chainId, s.safe))
         return { ...s, read: read.kind === 'none' && s.known ? ({ kind: 'unread' } as const) : read }
       }),
     )
     // No Safe there: nothing to approve.
     const there = reads.filter((s, i) => i === 0 || s.read.kind !== 'none').map((s) => ({ ...s, can: approving(home, passkeys, s.read) }))
-    const onHome = there[0]!.can
+    const atHome = there[0]!.can
     return {
       perSafe: there.filter((s) => s.read.kind !== 'unread').map((s) => ({ chainId: s.chainId, passkeys: s.can.map((p) => ({ owner: p.owner.toLowerCase(), credentialId: p.passkey.credentialId })) })),
-      counted: new Set(onHome.filter((p) => there.every((s) => s.can.some((q) => q.passkey === p.passkey))).map((p) => p.owner.toLowerCase())),
+      counted: new Set(atHome.filter((p) => there.every((s) => s.can.some((q) => q.passkey === p.passkey))).map((p) => p.owner.toLowerCase())),
     }
   } catch (e) {
     // Nothing is counted on a guess.

@@ -1,7 +1,14 @@
 import { describe, expect, test } from 'bun:test'
-import { zeroAddress } from 'viem'
-import type { Address } from '@mamoru/domain'
+import { getAddress, zeroAddress } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
+import type { Address, PasskeyOwner } from '@mamoru/domain'
+import { v4RemoteGuardianHash, v4RemoteGuardianTx } from '@mamoru/account/guardian/remote'
+import { v4RemoteFromSpec } from '@mamoru/account/remote'
 import { accountSecurity, type SecurityStatus } from '@mamoru/account/security'
+import { ONE_AUTH_V4_REMOTE } from '@mamoru/policy'
+import { monadRegistry } from '@mamoru/registry'
+import { approvingPasskeys } from '../../src/api/accounts/approver.ts'
+import { register } from './helpers.ts'
 import { approval, K1, K2, K3, SHARED, world } from './second-passkey-world.ts'
 
 // otto/mamoru#613 (spec 018 RC-02, RC-05, RC-07, RC-08), behind second_passkey_live and approve_any_passkey: an approval
@@ -10,6 +17,10 @@ import { approval, K1, K2, K3, SHARED, world } from './second-passkey-world.ts'
 type W = ReturnType<typeof world>
 const TO = '0x5a7e00000000000000000000000000000000bbbb'
 const REFUSED = { error: 'This passkey cannot approve for your account. Nothing was sent. Approve with another one.', code: 'SIGNER_NOT_OWNER' }
+const SELF = { error: 'The passkey you sign in with cannot remove itself.', code: 'SIGNER_REMOVE_SELF' }
+const signer = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
+const WALLET = signer.address as Address
+const FILE = getAddress(`0x5a7e${'f1'.repeat(18)}`) as Address
 const key = (k: typeof K2) => ({ x: k.x, y: k.y })
 
 async function both(o: { live?: boolean; any?: boolean; owners?: Address[] } = {}): Promise<W> {
@@ -20,9 +31,11 @@ async function both(o: { live?: boolean; any?: boolean; owners?: Address[] } = {
   if (o.any) w.flag('approve_any_passkey')
   return w
 }
+/** The account's wallet is one Mamoru added, so it counts as a signer. */
+const walletBackup = (w: W) => w.h.db.raw.query("UPDATE account_owner_sets SET backup = ?, backup_kind = 'wallet'").run(WALLET)
 const transfer = (w: W, hint?: string) => w.post('/transfer/prepare', { to: TO, amountUsdc: '1' }, { hint })
 const txOf = (r: { body: Record<string, unknown> }) => r.body.ownerTx as { prepareId: string; safeTxHash: string; credentialIds?: string[] }
-const posts = (w: W) => w.calls.filter((c) => c.path !== '/guardian')
+const posts = (w: W) => w.calls.filter((c) => c.method === 'POST')
 
 describe('flags off: owner requests are what they were', () => {
   for (const [name, o] of [['both off', {}], ['approve_any_passkey alone', { any: true }]] as const)
@@ -100,6 +113,15 @@ describe('RC-02: an approval names its credential', () => {
     expect(w.calls.length - before).toBe(5)
   })
 
+  test('prepared for one passkey and approved with the other: the one that signed is the one the operator checks', async () => {
+    for (const [asked, signs, by] of [[K2, K1, SHARED], [K1, K2, K2.proxy]] as const) {
+      const w = await both({ live: true, any: true })
+      const p = await transfer(w, asked.credentialId)
+      const sent = await w.post('/transfer', approval(signs, txOf(p)))
+      expect([sent.status, sent.body.by]).toEqual([200, by])
+    }
+  })
+
   test("another account's passkey is refused the same", async () => {
     const w = await both({ live: true, any: true })
     const raw = w.h.db.raw
@@ -148,6 +170,21 @@ describe('RC-07: the prompt asks only for passkeys that can approve on that Safe
     expect([p.status, p.body.code, posts(w).length]).toEqual([409, 'SIGNER_NOT_OWNER', 2])
   })
 
+  test('one that owns the Safe where its factory is missing: that refusal is the answer, whichever came first', async () => {
+    for (const hint of [K1, K2]) {
+      const w = await both({ live: true, any: true })
+      w.answer((c) => ({ status: 409, body: { error: 'x', code: c.ctx.approver ? 'SIGNER_FACTORY_MISSING' : 'SIGNER_NOT_OWNER' } }))
+      expect([(await transfer(w, hint.credentialId)).body.code, posts(w).length]).toEqual(['SIGNER_FACTORY_MISSING', 2])
+    }
+  })
+
+  test("the Safe's owners already read: only a passkey that owns it is asked for", async () => {
+    const w = await both({ live: true, any: true, owners: [WALLET, K2.proxy] })
+    walletBackup(w)
+    await w.post('/guardian/remove/prepare', { guardian: FILE }, { hint: K1.credentialId })
+    expect(posts(w).map((x) => [x.path, x.ctx.approver])).toEqual([['/guardian/remove/prepare', key(K2)]])
+  })
+
   test('any other refusal is the answer at once', async () => {
     const w = await both({ live: true, any: true })
     w.answer(() => ({ status: 409, body: { error: 'x', code: 'STOPPED' } }))
@@ -161,6 +198,17 @@ describe('RC-07: the prompt asks only for passkeys that can approve on that Safe
     w.broken.clear()
     w.chain[8453] = { owners: [K2.proxy, SHARED], nonce: 3n, factory: false }
     expect(txOf(await transfer(w, K1.credentialId)).credentialIds).toEqual([K1.credentialId])
+  })
+
+  test('a read of the account that fails after the prepare: the prepare is still answered, for the passkey the operator accepted', async () => {
+    const w = await both({ live: true, any: true })
+    w.monad([K2.proxy, SHARED])
+    const sleeve = { hint: K2.credentialId, key: `${w.id.accountKey}@143` }
+    const ask = () => w.post('/transfer/prepare', { to: TO, amountUsdc: '1' }, sleeve)
+    expect(txOf(await ask()).credentialIds).toEqual([K2.credentialId, K1.credentialId])
+    w.answer(() => (w.fail(/FROM accounts/), null))
+    const p = await ask()
+    expect([p.status, txOf(p).credentialIds]).toEqual([200, [K2.credentialId]])
   })
 
   test('per network: the Safe on Monad names who can approve on Monad', async () => {
@@ -200,6 +248,24 @@ describe('RC-08: when a second passkey counts', () => {
     expect((await w.guardian()).body.unusableOwners).toEqual([K2.proxy.toLowerCase()])
   })
 
+  test("a Monad Safe of the account's own row that shows no code is missing, not absent; the V4 remote's is created by its first use", async () => {
+    for (const [policyId, counts] of [['p', false], [ONE_AUTH_V4_REMOTE, true]] as const) {
+      const w = await both({ live: true, any: true })
+      w.monad([], policyId)
+      w.chain[143] = null
+      expect([policyId, (await w.guardian()).body.unusableOwners]).toEqual([policyId, counts ? [] : [K2.proxy.toLowerCase()]])
+    }
+  })
+
+  test('flags that cannot be read: the panel says nothing of passkeys, as with the flag off', async () => {
+    const w = await both({ live: true, any: true })
+    w.fail(/ops_flag/)
+    const st = await w.guardian()
+    expect([st.status, st.body.unusableOwners, 'passkeysOn' in st.body]).toEqual([200, [K2.proxy.toLowerCase()], false])
+    // Null, as while it is off: not "none of them can".
+    expect(await approvingPasskeys({ env: w.h.env } as never, {} as never)).toBeNull()
+  })
+
   test('not counted on a guess: a network that cannot be read, or either flag off', async () => {
     const w = await both({ live: true, any: true })
     w.broken.set('eth-rpc', 'down')
@@ -220,6 +286,29 @@ describe('recording a second passkey once it signs in', () => {
     const stranger = await w.post('/second-passkey', { credentialId: K3.credentialId, ...key(K3) })
     expect([taken.status, taken.body]).toEqual([409, stranger.body])
     expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM second_passkeys').get()).toEqual({ n: 0 })
+  })
+
+  test('flag off: an id named anywhere else is refused too, whoever names it', async () => {
+    const names: [string, (w: W) => unknown][] = [
+      ['an account', () => undefined],
+      ['a recovery', (w) => w.recovery(K3)],
+      ['a second passkey', (w) => w.second(K3, 'other')],
+      ['a sign-up', (w) => register(w.h, { credentialId: K3.credentialId, x: K3.x, y: K3.y }, { body: (b) => ({ ...b, secondMethod: true }) })],
+    ]
+    for (const [who, name] of names) {
+      const w = await both()
+      await name(w)
+      const id = who === 'an account' ? K1.credentialId : K3.credentialId
+      const r = await w.post('/second-passkey', { credentialId: id, ...key(K2) })
+      expect([who, r.status, r.body.code]).toEqual([who, 409, 'SECOND_PASSKEY_NOT_CONFIRMED'])
+      expect((await w.post('/second-passkey', { credentialId: 'A'.repeat(22), ...key(K2) })).status).toBe(200)
+    }
+  })
+
+  test('flag off, before the table of recoveries exists: recorded as before', async () => {
+    const w = await both()
+    w.h.db.raw.exec('DROP TABLE guardian_recovery_challenges')
+    expect((await w.post('/second-passkey', { credentialId: 'A'.repeat(22), ...key(K2) })).status).toBe(200)
   })
 })
 
@@ -242,4 +331,166 @@ describe('removing the passkey the account was created with', () => {
     expect(w.calls.length).toBe(n)
     expect(w.epoch()).toBe(0)
   })
+
+  test('the last passkey that owns the Safe does not go by asking for one that does not: refused before the operator', async () => {
+    const w = await both({ live: true, any: true, owners: [WALLET, K2.proxy] })
+    for (const hint of [undefined, K1.credentialId, K2.credentialId]) expect((await w.post('/signers/remove/prepare', { owner: K2.proxy }, { hint })).body).toEqual(SELF)
+    expect(posts(w)).toEqual([])
+  })
+
+  test('nor at the submit: a prepare for K2, approved with the passkey that goes, is not sent', async () => {
+    const w = await both({ live: true, any: true })
+    const p = await w.post('/signers/remove/prepare', { owner: SHARED }, { hint: K2.credentialId })
+    const n = w.calls.length
+    // By its name, and by naming none (the creation passkey).
+    for (const as of [K1.credentialId, null]) expect((await w.post('/signers/remove', { owner: SHARED, ...approval(K1, p.body, as) })).body).toEqual(SELF)
+    expect([w.calls.length, w.epoch()]).toEqual([n, 0])
+    expect((await w.post('/signers/remove', { owner: SHARED, ...approval(K2, p.body) })).status).toBe(200)
+  })
+
+  test('nor on the next network: not sent, and its hold is still there to approve', async () => {
+    const w = await both({ live: true, any: true })
+    const p = await w.post('/signers/remove/prepare', { owner: SHARED }, { hint: K2.credentialId })
+    const cookie = (await w.post('/signers/remove', { owner: SHARED, ...approval(K2, p.body) })).cookie!
+    // K1 was a created owner: the app refuses to remove it with other Safes there, so this one appears after.
+    w.chain[1] = { owners: [K2.proxy, SHARED], nonce: 0n }
+    const f = await w.post('/backup-owner/follow', { chainId: 1 }, { cookie, hint: K1.credentialId })
+    const tx = f.body.prepared as { credentialIds: string[]; prepareId: string; safeTxHash: string }
+    expect([f.body.state, tx.credentialIds]).toEqual(['sign', [K2.credentialId]])
+    const n = w.calls.length
+    const hold = () => (w.h.db.raw.query('SELECT state FROM backup_follow_holds').get() as { state: string }).state
+    for (const as of [K1.credentialId, null]) expect((await w.post('/backup-owner/follow/submit', { chainId: 1, ...approval(K1, tx, as) }, { cookie })).body).toEqual(SELF)
+    expect([w.calls.length, hold()]).toEqual([n, 'prepared'])
+    expect((await w.post('/backup-owner/follow/submit', { chainId: 1, ...approval(K3, tx) }, { cookie })).body).toEqual(REFUSED)
+    expect(hold()).toBe('prepared')
+    await w.post('/backup-owner/follow/submit', { chainId: 1, ...approval(K2, tx) }, { cookie })
+    expect(w.chain[1]!.owners).toEqual([K2.proxy])
+  })
+})
+
+describe('the next network, where only the passkey that goes may approve', () => {
+  test('approve_any_passkey for the Base Safe alone: K1 is not asked to remove itself on Monad', async () => {
+    const w = await both({ live: true })
+    w.flag('approve_any_passkey', true, w.address.toLowerCase())
+    const p = await w.post('/signers/remove/prepare', { owner: SHARED }, { hint: K2.credentialId })
+    const cookie = (await w.post('/signers/remove', { owner: SHARED, ...approval(K2, p.body) })).cookie!
+    w.monad([K2.proxy, SHARED])
+    const n = posts(w).length
+    expect((await w.post('/backup-owner/follow', { chainId: 143 }, { cookie, hint: K2.credentialId })).body).toEqual(SELF)
+    expect(posts(w).length).toBe(n)
+  })
+})
+
+describe('the recovery file on the Monad remote', () => {
+  /** The operator's prepare for the remote over `set`, as the home operator derives it. */
+  const remote = (w: W, set: Address[]) => {
+    const spec = { chainId: 143, policyId: ONE_AUTH_V4_REMOTE, sessionKey: getAddress('0x00000000000000000000000000000000005e55e5'), validAfter: 0, validUntil: 0, capUsdc: '1000000000', home: w.address, homeDomain: 6 }
+    const passkey: PasskeyOwner = { credentialId: K1.credentialId, x: K1.x, y: K1.y }
+    const at = v4RemoteFromSpec({ address: w.address, owners: set, passkey }, spec, monadRegistry, 8453).address
+    const tx = v4RemoteGuardianTx({ address: at }, set, FILE, monadRegistry)
+    return { chainId: 143, remote: at, guardian: FILE, step: 'presign', tx: { to: tx.to, value: '0', data: tx.data, operation: tx.operation, nonce: tx.nonce.toString() }, safeTxHash: v4RemoteGuardianHash({ address: at, chainId: 143 }, set, FILE, monadRegistry), offer: { chainId: 143, address: at, spec } }
+  }
+  async function open(set: Address[], o: Parameters<typeof both>[0] = { live: true, any: true }) {
+    const w = await both({ ...o, owners: set })
+    w.h.db.raw.query('UPDATE accounts SET guardian = ?').run(FILE)
+    w.answer((c) => (c.path === '/guardian/remote/prepare' ? { status: 200, body: remote(w, set) } : c.path === '/guardian/remote' ? { status: 200, body: { state: 'done' } } : null))
+    return w
+  }
+
+  test('a remote that is not deployed names the passkeys of the owners it will have; the approval goes with its key, and only its signature', async () => {
+    const w = await open([K2.proxy, SHARED])
+    const p = await w.post('/guardian/remote/prepare', {}, { hint: K2.credentialId })
+    expect([p.status, p.body.credentialIds]).toEqual([200, [K2.credentialId, K1.credentialId]])
+    const sent = await w.post('/guardian/remote', { signature: `0x${'ab'.repeat(65)}`, credentialId: K2.credentialId })
+    expect(sent.status).toBe(200)
+    expect(posts(w).map((x) => [x.path, x.ctx.approver])).toEqual([['/guardian/remote/prepare', key(K2)], ['/guardian/remote', key(K2)]])
+    expect(posts(w).at(-1)!.body).toEqual({ signature: `0x${'ab'.repeat(65)}` })
+    const n = w.calls.length
+    expect((await w.post('/guardian/remote', { signature: `0x${'ab'.repeat(65)}`, credentialId: K3.credentialId })).body).toEqual(REFUSED)
+    expect(w.calls.length).toBe(n)
+  })
+
+  test('without K1 among those owners K2 alone is asked for; with no passkey of the account there, nothing is prepared to sign', async () => {
+    const w = await open([K2.proxy])
+    expect((await w.post('/guardian/remote/prepare', {}, { hint: K1.credentialId })).body.credentialIds).toEqual([K2.credentialId])
+    const none = await open([WALLET])
+    expect((await none.post('/guardian/remote/prepare', {}, { hint: K1.credentialId })).body).toEqual(REFUSED)
+  })
+
+  test('flag off: as before', async () => {
+    const w = await open([K2.proxy, SHARED], {})
+    const p = await w.post('/guardian/remote/prepare', {}, { hint: K2.credentialId })
+    expect([p.status, 'credentialIds' in p.body]).toEqual([200, false])
+    expect((await w.post('/guardian/remote', { signature: `0x${'ab'.repeat(65)}`, credentialId: K2.credentialId })).status).toBe(200)
+    expect(posts(w).map((x) => 'approver' in x.ctx)).toEqual([false, false])
+  })
+})
+
+// Every route of an account that prepares or sends an owner approval, driven with an account whose creation passkey is
+// gone: K2 is the only passkey that can approve. One that still speaks for the creation passkey alone fails here, and so
+// does a new route that is not in this list.
+describe('every route that asks for or sends an owner approval takes any passkey of the account', () => {
+  type Drive = (w: W, hint: string) => Promise<unknown>
+  const offered = (w: W) => (w.flag('guardian_recovery'), w.flag('recovery_alert_banner'))
+  const withFile = (w: W) => w.h.db.raw.query('UPDATE accounts SET guardian = ?').run(FILE)
+  const named = { credentialId: K2.credentialId, prepareId: 'p', authenticatorData: 'a', clientDataJSON: 'c', signature: 's' }
+  /** The address `challenge` names proves itself, as the app does before a prepare. */
+  const proven = async (w: W, at: string, kind: string) => {
+    const c = (await w.post(`${at}/challenge`, { address: WALLET, kind })).body as { nonce: string; message: string }
+    return { nonce: c.nonce, proof: { kind, address: WALLET, message: c.message, signature: await signer.signMessage({ message: c.message }) } }
+  }
+  /** Base took a wallet that Ethereum does not have yet. */
+  const behind = (w: W) => {
+    walletBackup(w)
+    w.chain[1] = { owners: [K2.proxy], nonce: 0n }
+  }
+  const both2 = (path: string): Record<string, Drive> => ({ [`${path}/prepare`]: (w, hint) => w.post(`${path}/prepare`, { to: TO, amountUsdc: '1' }, { hint }), [path]: (w) => w.post(path, named) })
+  const APPROVALS: Record<string, Drive> = {
+    ...Object.assign({}, ...['/activate', '/transfer', '/stop', '/renew', '/bridge-out', '/eth-convert', '/migrate-v4', '/ethereum-sibling', '/return-home', '/monad-sell', '/guardian/cancel'].map(both2)),
+    '/backup-owner/prepare': async (w, hint) => {
+      w.h.db.raw.query('UPDATE account_owner_sets SET owners_json = ?').run(JSON.stringify([K2.proxy]))
+      w.chain[8453] = { owners: [K2.proxy], nonce: 3n }
+      return w.post('/backup-owner/prepare', await proven(w, '/backup-owner', 'wallet'), { hint })
+    },
+    '/backup-owner': (w) => w.post('/backup-owner', named),
+    '/backup-owner/follow': (w, hint) => (behind(w), w.post('/backup-owner/follow', { chainId: 1 }, { hint })),
+    '/backup-owner/follow/submit': async (w, hint) => {
+      behind(w)
+      const f = await w.post('/backup-owner/follow', { chainId: 1 }, { hint })
+      return w.post('/backup-owner/follow/submit', { chainId: 1, ...approval(K2, f.body.prepared as object) })
+    },
+    '/signers/remove/prepare': (w, hint) => w.post('/signers/remove/prepare', { owner: WALLET }, { hint }),
+    '/signers/remove': async (w, hint) => {
+      const p = await w.post('/signers/remove/prepare', { owner: WALLET }, { hint })
+      return w.post('/signers/remove', approval(K2, p.body))
+    },
+    '/guardian/prepare': async (w, hint) => (offered(w), w.post('/guardian/prepare', await proven(w, '/guardian', 'recovery-file'), { hint })),
+    '/guardian/safe/prepare': (w, hint) => (offered(w), w.post('/guardian/safe/prepare', { address: FILE }, { hint })),
+    '/guardian': (w) => (offered(w), w.post('/guardian', named)),
+    '/guardian/remote/prepare': (w, hint) => (withFile(w), w.post('/guardian/remote/prepare', {}, { hint })),
+    '/guardian/remote': (w) => (withFile(w), w.post('/guardian/remote', { signature: `0x${'ab'.repeat(65)}`, credentialId: K2.credentialId })),
+    '/guardian/remove/prepare': (w, hint) => (walletBackup(w), w.post('/guardian/remove/prepare', { guardian: FILE }, { hint })),
+    '/guardian/remove': (w) => w.post('/guardian/remove', named),
+  }
+  /** No owner approval: what is asked or sent there, instead. */
+  const NONE: Record<string, string> = {
+    '/backup-owner/challenge': 'a nonce for the new owner to sign',
+    '/guardian/challenge': 'a nonce for the recovery file to sign',
+    '/second-passkey': 'the credential id of a passkey that is an owner already',
+    '/passkey-backup': 'a tick in the panel',
+  }
+  const owned = '/api/accounts/:accountKey'
+
+  test('the list is the routes the app has', () => {
+    const routes = world().h.app.routes.filter((r) => !['GET', 'ALL'].includes(r.method) && r.path.startsWith(`${owned}/`)).map((r) => r.path.slice(owned.length))
+    expect([...new Set(routes)].sort()).toEqual([...Object.keys(APPROVALS), ...Object.keys(NONE)].sort())
+  })
+
+  for (const [path, drive] of Object.entries(APPROVALS))
+    test(path, async () => {
+      const w = await both({ live: true, any: true, owners: [WALLET, K2.proxy] })
+      await drive(w, K2.credentialId)
+      const sent = posts(w).at(-1)
+      expect([sent?.path.endsWith('/prepare'), sent?.ctx.approver]).toEqual([path.endsWith('/prepare') || path === '/backup-owner/follow', key(K2)])
+    })
 })

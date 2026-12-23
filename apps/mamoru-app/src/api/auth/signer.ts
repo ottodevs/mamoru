@@ -6,7 +6,8 @@ import type { Context } from 'hono'
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import { apiError } from '../errors.ts'
-import { ownerRpcUrls, readOwnersTwice } from '../accounts/safe-owners.ts'
+import { ownerRpcUrls, readOwnersTwice, type OwnersAnswer } from '../accounts/safe-owners.ts'
+import { sessionsUnder } from '../accounts/session-owners.ts'
 import { advanceSignCount, markPasskeyVerified, ownersOf, recordPasskeyFlags, type AccountRow } from '../accounts/store.ts'
 import { advanceRecoveredSignCount, bindRecovered } from '../recovery/binding.ts'
 import { DECOY_KEY } from './webauthn.ts'
@@ -18,23 +19,27 @@ import { DECOY_KEY } from './webauthn.ts'
 // Nothing about a credential shows in the answer or in its cost. For every request, whatever is wrong with it: one lookup
 // over the three tables, one account row, one read of an owner set (the home's, or a fixed address when there is no
 // account), and one P-256 verification (owner-assertion.ts). An unknown credential, one of a removed signer, and one two
-// accounts name all end as "no row", the same path and the same refusal. When no two providers answer the refusal is "try
-// again", for an unknown credential as for the owner. When they answer and differ, that is about one home, which an
-// unknown credential does not have: "try again" goes only to whoever proved to hold the passkey, and anyone else gets the
-// refusal an unknown credential gets.
+// accounts name all end as "no row", the same path and the same refusal, and none of them writes anything about an account.
+// When fewer than two providers answer the refusal is "try again", for an unknown credential as for the owner. When no two
+// agree, that is about one home, which an unknown credential does not have: "try again" goes only to whoever proved to hold
+// a passkey that at least one of them lists as an owner, and anyone else, a removed signer too, gets the refusal an unknown
+// credential gets.
 
 /** Read when no account matches: an address nobody deploys to, so the read costs the same and says "no Safe". */
 const NO_HOME = getAddress(`0x${keccak256(toHex('mamoru:signin:no-home:v1')).slice(26)}`) as Address
 
 type Named = { kind: 'creation' | 'second' | 'recovery'; account_key: string; x: Hex; y: Hex; count: number; nonce: string | null; spent: number; bound: number }
 
-/** `row`: the account with this passkey's key, credential id and counter in its passkey fields. `epoch`: the one a new session carries. */
-export type Signer = { kind: Named['kind']; row: AccountRow; epoch: number; nonce: string | null; bound: boolean }
+/**
+ * `row`: the account with this passkey's key, credential id and counter in its passkey fields. `epoch`: the user's, read
+ * before the owners. `owners`: the home's, as two providers said; null when it is not deployed, or when they did not agree.
+ */
+export type Signer = { kind: Named['kind']; row: AccountRow; epoch: number; owners: Address[] | null; nonce: string | null; bound: boolean }
 
 /**
- * The account `credentialId` signs in to, or null. `unread`: the owners could not be read, by anyone (`all`), or the
- * providers differ about this home (`home`): `signer` is then who the credential would be, with nothing decided. The session epoch is read before the owners: a signer removed in between
- * ends the session this sign-in opens.
+ * The account `credentialId` signs in to, or null. `unread`: the owners could not be read, by anyone (`all`), or no two
+ * providers agree about this home (`home`): `signer` is then who the credential is for at least one of them, with nothing
+ * decided. The session epoch is read before the owners: a signer removed in between ends the session this sign-in opens.
  */
 export async function signerOf(c: Context<AppEnv>, credentialId: string): Promise<{ signer: Signer | null; unread: false | 'all' | 'home' }> {
   const db = c.env.DB
@@ -60,14 +65,17 @@ export async function signerOf(c: Context<AppEnv>, credentialId: string): Promis
   // The signer is derived with or without an account, from the decoy key when there is none.
   const creation = proofKey(account ? { x: account.passkey_x, y: account.passkey_y } : DECOY_KEY)
   const key = proofKey(named ?? DECOY_KEY)
-  // A home not deployed yet has its creation owners.
-  const owners = read.kind === 'safe' ? read.owners : account ? ownersOf(account) : []
-  const signer = creation && key ? approvingSigner(creation, key, owners, baseRegistry) : null
-  let eligible = !!signer && approves(signer, owners)
-  // A recovery not bound yet: done only once its passkey is the one owner (recovery/binding.ts).
-  if (named?.kind === 'recovery' && !named.bound && owners.length !== 1) eligible = false
-  const differ = read.kind === 'unread'
-  if (!named || !account || !(eligible || differ)) {
+  const owns = (said: OwnersAnswer): boolean => {
+    // A home not deployed yet has its creation owners.
+    const owners = said.kind === 'safe' ? said.owners : account ? ownersOf(account) : []
+    // A recovery not bound yet: done only once its passkey is the one owner (recovery/binding.ts).
+    if (named?.kind === 'recovery' && !named.bound && owners.length !== 1) return false
+    const signer = creation && key ? approvingSigner(creation, key, owners, baseRegistry) : null
+    return !!signer && approves(signer, owners)
+  }
+  // When no two agree, one that lists it is enough to say "try again", and no more than that.
+  const eligible = (read.kind === 'unread' ? (read.differ ?? []) : [read]).map(owns).includes(true)
+  if (!named || !account || !eligible) {
     if (named && account) console.log(`signin: the ${named.kind} passkey of account ${account.account_key} is not an owner of its Safe`)
     return { signer: null, unread: false }
   }
@@ -75,11 +83,18 @@ export async function signerOf(c: Context<AppEnv>, credentialId: string): Promis
   // What the row keeps about its own passkey (copies, transports) says nothing about another one.
   const own = named.kind === 'creation' ? {} : { passkey_backup_eligible: null, passkey_backed_up: null, passkey_transports: null }
   const row: AccountRow = { ...stored, ...own, passkey_credential_id: credentialId, passkey_x: named.x, passkey_y: named.y, passkey_sign_count: named.count }
-  return { signer: { kind: named.kind, row, epoch: user_epoch, nonce: named.nonce, bound: named.bound === 1 }, unread: differ && 'home' }
+  return { signer: { kind: named.kind, row, epoch: user_epoch, owners: read.kind === 'safe' ? read.owners : null, nonce: named.nonce, bound: named.bound === 1 }, unread: read.kind === 'unread' && 'home' }
 }
 
 /** RC-09: the one answer when the owners could not be read, whoever asks. */
 export const tryAgain = (c: Context) => apiError(c, 503, 'Mamoru could not read the account just now. Try again.', 'AUTH_SIGNIN_UNAVAILABLE')
+
+/**
+ * RC-09: the epoch of the session this sign-in opens, once its assertion checked out and before the cookie: the owners it was
+ * allowed under are compared with the ones the open sessions were issued under (accounts/session-owners.ts), so a signer
+ * that is gone loses its sessions now. Null: that could not be done, and no session is opened.
+ */
+export const epochFor = async (db: Db, s: Signer): Promise<number | null> => (s.owners ? sessionsUnder(db, { ...s.row, epoch: s.epoch }, s.owners, true) : s.epoch)
 
 /** Each passkey has its own signature counter: one that signs in never holds another back. */
 export function advanceSigner(db: Db, s: Signer, decided: boolean): (count: number) => Promise<boolean> {

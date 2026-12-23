@@ -21,11 +21,18 @@ const USER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f
 export class DeviceSessionAuth implements ProductAuthPort {
   /** Whose cookie is reissued when the response is committed, and at which epoch; set by current() and keep(). */
   private refreshFor: { userId: string; epoch: number } | null = null
+  /** One request asks for its session more than once; the owners are read once. */
+  private needed: Promise<number | null> | null = null
 
   constructor(
     private readonly db: Db,
     private readonly secret: string,
     private readonly now: () => Date = () => new Date(),
+    /**
+     * otto/mamoru#613: the epoch a session needs to be renewed, given the one it needs now, once the owners of the user's
+     * home were read again (accounts/session-owners.ts). Null: they were not read, and nothing is renewed on a guess.
+     */
+    private readonly renewal: (userId: string, epoch: number) => Promise<number | null> = async (_, epoch) => epoch,
   ) {}
 
   async current(c: Context): Promise<ProductSession | null> {
@@ -40,8 +47,9 @@ export class DeviceSessionAuth implements ProductAuthPort {
     }
     const raw = await getSignedCookie(c, this.secret, SESSION_COOKIE, COOKIE_PREFIX)
     if (!raw) return null
-    const [userId, issued, epoch = '0'] = raw.split(':')
-    if (!userId || !USER_ID.test(userId) || !issued || !/^\d+$/.test(issued) || !/^\d{1,15}$/.test(epoch)) return null
+    const parts = raw.split(':')
+    const [userId, issued, epoch = '0'] = parts
+    if (parts.length > 3 || !userId || !USER_ID.test(userId) || !issued || !/^\d+$/.test(issued) || !/^\d{1,15}$/.test(epoch)) return null
     const age = Math.floor(this.now().getTime() / 1000) - Number(issued)
     if (age < 0 || age > SESSION_TTL_SECONDS) return null
     const row = await this.userOf(userId)
@@ -50,7 +58,12 @@ export class DeviceSessionAuth implements ProductAuthPort {
     if (Number(epoch) < row.epoch) return null
     // otto/mamoru#504: a user who lost their passkey keeps viewing their account as long as they come back within the
     // TTL. Same user, same attributes; only `issued` moves. The cookie still gives no power over funds.
-    if (age > SESSION_REFRESH_AFTER_SECONDS) this.refreshFor = { userId: row.user_id, epoch: row.epoch }
+    // otto/mamoru#613: once a day the owners are read again first, so a signer removed outside Mamoru does not stay signed in.
+    if (age > SESSION_REFRESH_AFTER_SECONDS) {
+      const needed = await (this.needed ??= this.renewal(row.user_id, row.epoch))
+      if (needed !== null && Number(epoch) < needed) return null
+      if (needed !== null) this.refreshFor = { userId: row.user_id, epoch: needed }
+    }
     return row.email ? { userId: row.user_id, email: row.email } : { userId: row.user_id }
   }
 

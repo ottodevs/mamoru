@@ -39,6 +39,8 @@ export type AccountRow = {
   guardian?: Address | null
   /** otto/mamoru#613: the lowest epoch a session of this user must carry; raised when a signer is removed (migration 0055; 0 until then). */
   session_epoch?: number
+  /** otto/mamoru#613: the home's owners that epoch was issued under (JSON, lowercase); null, the ones it was created with. */
+  session_owners?: string | null
 }
 
 /** The owner's default sleeve: the Base account (otto/mamoru#67: a Monad sleeve is never the one a session opens on). */
@@ -230,6 +232,6 @@ export async function acknowledgeRecovery(db: Db, accountKey: string, at: string
   await db.prepare('UPDATE accounts SET recovery_ack_at = COALESCE(recovery_ack_at, ?) WHERE account_key = ?').bind(at, accountKey).run()
 }
 
-export function ownersOf(row: AccountRow): Address[] {
+export function ownersOf(row: Pick<AccountRow, 'owners_json'>): Address[] {
   return JSON.parse(row.owners_json) as Address[]
 }

@@ -263,10 +263,11 @@ function dropPending(accountKey: string, credentialId: string): void {
   }
 }
 
-/** After the Safe confirmed the second passkey: its key and credential id go to the Worker, so Mamoru knows that signer. */
-export async function recordSecondPasskey(api: Pick<ApiClient, 'recordSecondPasskey'>, accountKey: string, second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>): Promise<void> {
-  await api.recordSecondPasskey(accountKey, { credentialId: second.credentialId, x: second.x, y: second.y })
+/** After the Safe confirmed the second passkey: its key and credential id go to the Worker, so Mamoru knows that signer. Answers the owner it is on the Safe. */
+export async function recordSecondPasskey(api: Pick<ApiClient, 'recordSecondPasskey'>, accountKey: string, second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>): Promise<string> {
+  const { proxy } = await api.recordSecondPasskey(accountKey, { credentialId: second.credentialId, x: second.x, y: second.y })
   dropPending(accountKey, second.credentialId)
+  return proxy
 }
 
 /**

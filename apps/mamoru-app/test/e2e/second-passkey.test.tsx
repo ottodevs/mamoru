@@ -20,6 +20,7 @@ import { render } from './render.ts'
 
 const SHARED = address('SafeWebAuthnSharedSigner', baseRegistry).toLowerCase()
 const SECOND = '0x5a7e000000000000000000000000000000000002'
+const WALLET = '0x5a7e00000000000000000000000000000000aaaa'
 const [C1, C2] = ['Y3JlZGVudGlhbC1vbmUtMQ', 'Y3JlZGVudGlhbC10d28tMg'] as const
 const TX: OwnerTxToSign = { safe: FIXTURE_ADDRESS as Address, chainId: 8453, safeTxHash: `0x${'ab'.repeat(32)}`, summary: [], expiresAt: 'x', prepareId: 'p1' }
 
@@ -158,13 +159,33 @@ describe('what Settings > Security says of a second passkey', () => {
     for (const text of [panel(s), signers(s)]) expect(text).not.toMatch(/approve (in Mamoru|on \w+) yet/)
   })
 
-  test('adding one ends with what the account then says of it', () => {
-    const done = { kind: 'done', text: securityCopy.passkeyAdded }
-    expect(passkeyAddedFlow(done, false)).toBe(done)
-    expect(passkeyAddedFlow(done, true).text).toBe(securityCopy.passkeyAddedLive)
-    const other = { kind: 'done', text: 'Signer added.' }
-    expect(passkeyAddedFlow(other, true)).toBe(other)
+  test('adding one ends with what the account then says of that one, not of another signer', () => {
+    const done = { kind: 'done', text: securityCopy.passkeyAdded, added: SECOND.toUpperCase().replace('0X', '0x') }
+    const says = (s: SecurityStatus, flow: { kind: string; text: string; added?: string } = done) => passkeyAddedFlow(flow, known(s)).text
+    expect(says(status({ unusable: true }))).toBe(securityCopy.passkeyAdded)
+    expect(says(status({}))).toBe(securityCopy.passkeyAddedLive)
+    // A wallet beside it is a second signer already: the passkey is still one Mamoru does not approve with.
+    const wallet = { ...status({ unusable: true }), owners: [SECOND, WALLET, SHARED], methods: { signing: 3, recovery: 0, ok: true } } as SecurityStatus
+    expect([known(wallet).secondSigner, says(wallet)]).toEqual([true, securityCopy.passkeyAdded])
+    expect(says({ ...wallet, unusableOwners: [WALLET] })).toBe(securityCopy.passkeyAddedLive)
+    expect(says(status({}), { kind: 'done', text: 'Signer added.' })).toBe('Signer added.')
+    expect(says(status({}), { kind: 'done', text: securityCopy.passkeyAdded })).toBe(securityCopy.passkeyAdded)
   })
+
+  test("this device's own passkey, missing on a network: that is said before that it signs in and approves", () =>
+    browser(() => {
+      rememberCredential(FIXTURE_ACCOUNT_KEY, C2)
+      const text = signers(status({ unusable: true, passkeysOn: [both(8453), first(1)] }))
+      expect(text).toContain(signersCopy.unusableOn('Ethereum'))
+      expect(text).not.toContain(signersCopy.primarySub)
+    }))
+
+  test('the first passkey is named as such however its address is written', () =>
+    browser(() => {
+      rememberCredential(FIXTURE_ACCOUNT_KEY, C2)
+      const s = status({ passkeysOn: [both(8453)] })
+      expect(signers({ ...s, owners: [SECOND, address('SafeWebAuthnSharedSigner', baseRegistry)] } as typeof s)).toContain(signersCopy.first)
+    }))
 })
 
 describe('the signer this device is', () => {

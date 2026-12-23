@@ -92,6 +92,17 @@ describe('second method before the account exists (#495)', () => {
     expect(h.db.raw.query('SELECT account_key, terms_version FROM terms_acceptances').all()).toEqual([{ account_key: made.accountKey, terms_version: TERMS_VERSION }])
   })
 
+  // otto/mamoru#613 (spec 018 RC-09): asked with second_passkey_live off too.
+  test("a passkey that became an account's second passkey since the first step opens no account", async () => {
+    const h = on()
+    const cookie = sessionCookie(await pending(h))
+    h.db.raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES ('another', '0x5a7e', ?, '0x1', '0x2', 'x')").run(PASSKEY_A.credentialId)
+    const { res } = await prove(h, cookie)
+    expect([res.status >= 400, count(h, 'accounts')]).toEqual([true, 0])
+    h.db.raw.query('DELETE FROM second_passkeys').run()
+    expect((await prove(h, cookie)).res.status).toBe(201)
+  })
+
   test('the pending answer names the registered passkey, so a reloaded tab can bind the second method with it', async () => {
     const h = on()
     const res = await pending(h)

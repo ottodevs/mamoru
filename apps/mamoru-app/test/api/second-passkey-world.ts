@@ -51,10 +51,10 @@ export function assertion(k: Key, challenge: string, o: { signCount?: number; as
   return { credentialId: o.as ?? k.credentialId, authenticatorData: authenticatorData.toString('base64url'), clientDataJSON: clientDataJSON.toString('base64url'), signature: signature.toString('base64url') }
 }
 
-type Call = { path: string; body: Record<string, unknown>; ctx: AccountContext; headers: Record<string, string> }
+type Call = { method: string; path: string; body: Record<string, unknown>; ctx: AccountContext; headers: Record<string, string> }
 export type Safe = { owners: Address[]; nonce: bigint; factory?: boolean } | null
 
-export function world(o: { providers?: number } = {}) {
+export function world(o: { providers?: number; env?: Record<string, string> } = {}) {
   let now = NOW
   /** By chain id: the Safe there (null: no code), at whatever address the account has. */
   const chain: Record<number, Safe> = { 8453: null, 143: null, 1: null }
@@ -114,12 +114,12 @@ export function world(o: { providers?: number } = {}) {
     const ctx = JSON.parse(Buffer.from(headers['x-mamoru-account']!, 'base64url').toString()) as AccountContext
     const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
     const path = new URL(url).pathname.replace(/^\/api\/accounts\/[^/]+/, '')
-    const call = { path, body, ctx, headers }
+    const call = { method: init?.method ?? 'GET', path, body, ctx, headers }
     calls.push(call)
     const over = answer?.(call)
     if (over) return Response.json(over.body, { status: over.status })
     if (path === '/guardian' && init?.method === 'GET') return Response.json(status(ctx))
-    const at = url.includes('monad') ? 143 : body.chainId === 1 ? 1 : 8453
+    const at = url.includes('operator-monad') ? 143 : body.chainId === 1 ? 1 : 8453
     const safe = chain[at]
     if (path.endsWith('/prepare')) {
       if (!signerFor(ctx, at)) return notOwner()
@@ -164,7 +164,7 @@ export function world(o: { providers?: number } = {}) {
 
   const list = (host: string) => Array.from({ length: o.providers ?? 2 }, (_, i) => `https://${host}${i + 1}.test`).join(',')
   const h = harness(() => now, {
-    env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_URL_143: 'https://operator-monad.test', OPERATOR_SECRET: 'operator-secret-for-tests-only-0123456789', BASE_RPC_URLS: list('base-rpc'), MONAD_RPC_URLS: list('monad-rpc'), ETH_RPC_URL: list('eth-rpc') },
+    env: { LIVE_FUNDS: '1', OPERATOR_URL: 'https://operator.test', OPERATOR_URL_143: 'https://operator-monad.test', OPERATOR_SECRET: 'operator-secret-for-tests-only-0123456789', BASE_RPC_URLS: list('base-rpc'), MONAD_RPC_URLS: list('monad-rpc'), ETH_RPC_URL: list('eth-rpc'), ...o.env },
     operatorFetch,
     chainFetch,
   })
@@ -172,8 +172,10 @@ export function world(o: { providers?: number } = {}) {
   const sql: string[] = []
   const db = h.db as Db
   const prepare = db.prepare.bind(db)
+  let failing: RegExp | null = null
   db.prepare = (q) => {
     sql.push(q)
+    if (failing?.test(q)) throw new Error('D1_ERROR: internal error')
     return prepare(q)
   }
 
@@ -181,6 +183,7 @@ export function world(o: { providers?: number } = {}) {
   const id = { accountKey: '', userId: '', cookie: '' }
   return {
     h,
+    chainFetch,
     chain,
     broken,
     reads,
@@ -193,11 +196,15 @@ export function world(o: { providers?: number } = {}) {
     answer(f: typeof answer) {
       answer = f
     },
+    /** Every statement that matches fails, as D1 does when it is not well (null: none). */
+    fail(q: RegExp | null) {
+      failing = q
+    },
     /** The account's Safe on Monad, a row of its own at its own address (design C). */
-    monad(owners: Address[]) {
+    monad(owners: Address[], policyId = 'p') {
       const safe = getAddress(`0x5a7e${'77'.repeat(18)}`) as Address
       elsewhere.add(safe.toLowerCase())
-      const spec = JSON.stringify({ chainId: 143, policyId: 'p', sessionKey: `0x${'11'.repeat(20)}`, validAfter: 0, validUntil: 1, capUsdc: '1' })
+      const spec = JSON.stringify({ chainId: 143, policyId, sessionKey: `0x${'11'.repeat(20)}`, validAfter: 0, validUntil: 1, capUsdc: '1' })
       h.db.raw
         .query(`INSERT INTO accounts (account_key, user_id, chain_id, address, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test, remote_json)
           SELECT ?, user_id, 143, ?, owners_json, passkey_credential_id, passkey_x, passkey_y, salt_nonce, preset, policy_version, created_at, env, is_test, ? FROM accounts WHERE account_key = ?`)
@@ -274,6 +281,8 @@ export function world(o: { providers?: number } = {}) {
       const res = await h.request(`/api/accounts/${id.accountKey}/guardian`, { cookie })
       return { status: res.status, body: (await res.json()) as Record<string, unknown> }
     },
+    /** The owners the open sessions were issued under (null: the ones the home was created with). */
+    kept: () => JSON.parse((h.db.raw.query('SELECT session_owners AS o FROM accounts WHERE account_key = ?').get(id.accountKey) as { o: string | null }).o ?? 'null') as string[] | null,
     epoch: () => (h.db.raw.query('SELECT session_epoch AS e FROM accounts WHERE account_key = ?').get(id.accountKey) as { e: number }).e,
   }
 }

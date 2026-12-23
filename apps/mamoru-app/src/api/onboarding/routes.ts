@@ -17,7 +17,6 @@ import { checkPossession, checkRegistration } from '../auth/registration.ts'
 import { backupFlagsOf, decodeB64url } from '../auth/webauthn.ts'
 import { secondMethodRequired } from '../ops-flags.ts'
 import { credentialOnRecovery, credentialOnSecondPasskey } from '../recovery/binding.ts'
-import { secondPasskeyLive } from '../accounts/approver.ts'
 import { PENDING_TTL_MS, insertPending, pendingByCredential, pendingOfUser, pendingView, secondMethod } from './second-method.ts'
 
 async function jsonBody(c: Context): Promise<Record<string, unknown> | null> {
@@ -132,7 +131,7 @@ onboarding.post('/owner', async (c) => {
   if (await pendingByCredential(db, passkey.credentialId)) return notRegistered(c, 'credential id already waiting for a second method')
   // otto/mamoru#497: a passkey a recovery names belongs to that recovery's account: one credential, one account.
   if (await credentialOnRecovery(db, passkey.credentialId)) return notRegistered(c, 'credential id named by a recovery')
-  if ((await secondPasskeyLive(db)) && (await credentialOnSecondPasskey(db, passkey.credentialId))) return notRegistered(c, 'credential id is an account\'s second passkey')
+  if (await credentialOnSecondPasskey(db, passkey.credentialId)) return notRegistered(c, 'credential id is an account\'s second passkey')
 
   const session = await c.var.auth.ensure(c)
   const accountKey = crypto.randomUUID()

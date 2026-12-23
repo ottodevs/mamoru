@@ -12,7 +12,8 @@ import { assertionOf, readBody, verifyOwner, type AssertionBody } from './owner-
 import { backupFlagsOf } from './webauthn.ts'
 import { advanceRecoveredSignCount, ownCredentialState, recoveredAccount, type RecoveredRow } from '../recovery/binding.ts'
 import { secondPasskeyLive } from '../accounts/approver.ts'
-import { advanceSigner, recordSignIn, signerOf, tryAgain, type Signer } from './signer.ts'
+import { sessionEpochOf } from '../accounts/session-owners.ts'
+import { advanceSigner, epochFor, recordSignIn, signerOf, tryAgain, type Signer } from './signer.ts'
 
 // Returning owner (otto/mamoru#6): a device without a session proves it holds the passkey that owns an account, and
 // gets the same device session onboarding gives. No new authority: owner transactions still need a passkey signature each.
@@ -89,7 +90,7 @@ signIn.post('/signin', async (c) => {
   // otto/mamoru#489: BE and BS come with every assertion; accounts that predate the columns fill in here.
   const flags = backupFlagsOf(authenticatorData)
   await recordPasskeyFlags(db, account.passkey_credential_id, flags)
-  const session = await c.var.auth.bind(c, account.user_id, account.session_epoch ?? 0)
+  const session = await c.var.auth.bind(c, account.user_id, await sessionEpochOf(db, account.user_id))
   c.set('accountKey', account.account_key)
   const seen = flags ? { ...account, passkey_backup_eligible: flags.backupEligible ? 1 : 0, passkey_backed_up: flags.backedUp ? 1 : 0 } : account
   const passkey = passkeyFlagsView(seen)
@@ -115,8 +116,10 @@ async function signInRefused(c: Context<AppEnv>, a: AssertionBody, known: boolea
 
 /** otto/mamoru#613: this device's session, once the signer's passkey proved itself. */
 async function signedIn(c: Context<AppEnv>, s: Signer, flags: ReturnType<typeof backupFlagsOf>): Promise<Response> {
+  const epoch = await epochFor(c.env.DB, s)
+  if (epoch === null) return tryAgain(c)
   await recordSignIn(c.env.DB, s, flags, c.var.now().toISOString())
-  const session = await c.var.auth.bind(c, s.row.user_id, s.epoch)
+  const session = await c.var.auth.bind(c, s.row.user_id, epoch)
   c.set('accountKey', s.row.account_key)
   const passkey = passkeyFlagsView(flags ? { ...s.row, passkey_backup_eligible: Number(flags.backupEligible), passkey_backed_up: Number(flags.backedUp) } : s.row)
   const view: SessionView = { ...session, accountKey: s.row.account_key, address: s.row.address as Hex0x, ...(passkey ? { passkey } : {}) }

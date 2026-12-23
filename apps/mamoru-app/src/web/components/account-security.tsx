@@ -216,9 +216,14 @@ export function passkeyPendingText(partial: Extract<AccountSecurity, { known: tr
   return missing.length ? securityCopy.passkeyPendingOn(missing.map(networkName).join(' and ')) : securityCopy.passkeyPendingState
 }
 
-/** The end of adding a passkey, in the words of what the account's next read says of it: counted, or not yet. */
-export function passkeyAddedFlow<F extends { kind: string }>(flow: F, counted: boolean): F {
-  return counted && flow.kind === 'done' && (flow as { text?: string }).text === securityCopy.passkeyAdded ? { ...flow, text: securityCopy.passkeyAddedLive } : flow
+/**
+ * The end of adding the passkey that is the owner `added`, in the words of what the account's next read says of that one:
+ * it signs in and approves, or not yet. A second signer of the account may be another one, a wallet for example.
+ */
+export function passkeyAddedFlow<F extends { kind: string }>(flow: F, sec: { secondSigner: boolean; unusableOwners: string[] }): F {
+  const { text, added } = flow as { text?: string; added?: string }
+  const counted = !!added && sec.secondSigner && !sec.unusableOwners.includes(added.toLowerCase())
+  return counted && flow.kind === 'done' && text === securityCopy.passkeyAdded ? { ...flow, text: securityCopy.passkeyAddedLive } : flow
 }
 
 // ---- the panel -------------------------------------------------------------------------------------------------------
@@ -232,7 +237,7 @@ type Flow =
   | { kind: 'cancel-ready'; prepared: GuardianToSign }
   | { kind: 'guardian-ready'; ready: { guardian: Address; prepared: GuardianToSign } }
   | { kind: 'unrecorded'; second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>; error?: string }
-  | { kind: 'done'; text: string }
+  | { kind: 'done'; text: string; added?: string }
   | { kind: 'error'; text: string }
 type Run = { item: 'signer' | 'backup' | 'cancel' | 'file' | 'safe'; flow: Flow }
 
@@ -384,9 +389,9 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
       } else setRun({ item, flow: { kind: 'error', text: err(e) } })
     }
   }
-  const finished = (text: string): Flow => {
+  const finished = (text: string, added?: string): Flow => {
     onChanged()
-    return { kind: 'done', text }
+    return { kind: 'done', text, ...(added ? { added } : {}) }
   }
 
   const addWallet = (w: InjectedWallet) => mod && address && step('signer', securityCopy.waitingWallet, async () => ({ kind: 'ready', ready: await mod.prepareWalletAdd(api, accountKey, address, w.provider) }), walletError)
@@ -418,13 +423,14 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
       async () => {
         await mod.approveAdd(api, accountKey, address, ready, credential)
         if (ready.kind === 'passkey' && ready.second) {
+          let added: string
           try {
-            await mod.recordSecondPasskey(api, accountKey, ready.second)
+            added = await mod.recordSecondPasskey(api, accountKey, ready.second)
           } catch {
             // On the Safe already: kept in this panel so the owner can finish with one tap (it counts once recorded).
             return { kind: 'unrecorded', second: ready.second }
           }
-          return followOrDone(mod, address, securityCopy.passkeyAdded)
+          return followOrDone(mod, address, securityCopy.passkeyAdded, added)
         }
         return followOrDone(mod, address, securityCopy.added)
       },
@@ -436,7 +442,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
    * otto/mamoru#508: after Base, the same signer on each other Safe of the account (one passkey approval each, its own
    * tap). Done only when none is left; a network that fails says so and keeps a way to try again.
    */
-  const followOrDone = async (m: Lib, home: Address, doneText: string = securityCopy.added): Promise<Flow> => {
+  const followOrDone = async (m: Lib, home: Address, doneText: string = securityCopy.added, added?: string): Promise<Flow> => {
     let next: ReadyFollow | null
     try {
       next = await m.nextFollow(api, accountKey, home)
@@ -444,7 +450,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
       onChanged()
       return { kind: 'error', text: e instanceof Error && e.message === securityCopy.followPending ? securityCopy.followPending : securityCopy.followFailed }
     }
-    return next ? { kind: 'follow-ready', follow: next } : finished(doneText)
+    return next ? { kind: 'follow-ready', follow: next } : finished(doneText, added)
   }
   const approveTheFollow = (f: ReadyFollow) =>
     mod &&
@@ -471,13 +477,14 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
   const record = (second: Pick<SecondPasskey, 'credentialId' | 'x' | 'y'>): unknown =>
     mod &&
     step('signer', securityCopy.preparing, async () => {
+      let added: string
       try {
-        await mod.recordSecondPasskey(api, accountKey, second)
+        added = await mod.recordSecondPasskey(api, accountKey, second)
       } catch (e) {
         // Still on the Safe and still kept on this device: the button stays, with what went wrong.
         return { kind: 'unrecorded', second, error: errorText(e) }
       }
-      return finished(securityCopy.passkeyAdded)
+      return finished(securityCopy.passkeyAdded, added)
     })
   const setBackup = async (done: boolean) => {
     setBackupBusy(true)
@@ -543,7 +550,7 @@ export function SecurityPanelBody({ sec, accountKey, address, act, wallets: inje
   const flowOf = (item: Run['item']): Flow => (run?.item === item ? run.flow : item === 'signer' && stranded ? stranded : { kind: 'idle' })
   const fileFlow = flowOf('file')
   const safeFlow = flowOf('safe')
-  const signerFlow = passkeyAddedFlow(flowOf('signer'), sec.secondSigner)
+  const signerFlow = passkeyAddedFlow(flowOf('signer'), sec)
   const cancelFlow = flowOf('cancel')
   const item = (id: string) => sec.items.find((i) => i.id === id)?.done === true
   const dialog = <PasskeyProblemDialog problem={problem?.problem ?? null} onClose={() => setProblem(null)} {...(problem?.retry ? { onRetry: problem.retry } : {})} />

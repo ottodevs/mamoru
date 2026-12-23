@@ -260,20 +260,22 @@ export const OPS_FLAGS = {
   /**
    * otto/mamoru#613 (spec 018 RC-50, RC-26), default off, for everyone or no one: what an account's second passkey may do
    * before any other approval. In the operator, any passkey the Safe has as an owner on chain cancels a recovery that
-   * waits, whatever `approve_any_passkey` says; off, only the passkey the account was created with cancels, as before. It
-   * goes on once, after the first audit of spec 018, and stays on. In the app (T2), any passkey that is an owner of the home
-   * signs in, sign-in reads the home's owners for every passkey, and removing a signer ends the account's sessions.
+   * waits, whatever `approve_any_passkey` says; off, only the passkey the account was created with cancels, as before. In the
+   * app (T2), any passkey that is an owner of the home signs in, sign-in reads the home's owners for every passkey, and a
+   * signer that is gone ends the account's sessions. It goes on once, after the first audit of spec 018, and stays on: off
+   * again, a creation passkey that was removed would sign in, and the owner's other one would not.
    */
   second_passkey_live: {
     scopable: false,
     label: 'Second passkey live',
-    description: 'Any passkey that is an owner of the Safe signs in and can cancel a waiting recovery, not only the one the account was created with; a removed one no longer signs in, and removing a signer signs every other device out (otto/mamoru#613). Reads as off until migration 0055 is applied. Sign-in needs two Base RPC providers: with fewer, nobody signs in. Turned on once, after the first audit of spec 018, and left on. On means every account.',
+    description: 'Any passkey that is an owner of the Safe signs in and can cancel a waiting recovery, not only the one the account was created with; a removed one no longer signs in, and removing a signer signs every other device out (otto/mamoru#613). DO NOT TURN OFF once on: a removed first passkey would sign in again and the one that replaced it would not. Before turning it on, after the first audit of spec 018: migration 0055 applied (until then the app reads it as off); two or more RPC providers from different companies for Base, Monad and Ethereum (with fewer on Base nobody signs in, with fewer on another network no second passkey counts there); and no passkey named twice in D1 (the query is in migration 0055). On means every account.',
   },
   /**
-   * otto/mamoru#613 (spec 018 T1), default off, operator only: an account in scope approves with any passkey its Safe has as
-   * an owner on chain (a second passkey, one a recovery installed), not only with the one it was created with. Off, the
-   * operator ignores the approving key it is sent and only the creation passkey approves, as before. The cancel of a
-   * recovery is not behind this one but behind `second_passkey_live`. Scopable to accounts (key or Safe address).
+   * otto/mamoru#613 (spec 018 T1, T2), default off, operator and app: an account in scope approves with any passkey its Safe
+   * has as an owner on chain (a second passkey, one a recovery installed), not only with the one it was created with. The app
+   * asks for those passkeys and counts them as signers, only with `second_passkey_live` on too. Off, the operator ignores the
+   * approving key it is sent and only the creation passkey approves, as before. The cancel of a recovery is not behind this
+   * one but behind `second_passkey_live`. Scopable to accounts (key or Safe address).
    */
   approve_any_passkey: {
     scopable: true,

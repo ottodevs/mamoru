@@ -10,8 +10,8 @@ export interface DbStatement {
 }
 export interface Db {
   prepare(sql: string): DbStatement
-  /** D1's batch: the statements run in one transaction, all or none. */
-  batch(statements: DbStatement[]): Promise<unknown>
+  /** D1's batch: the statements run in one transaction, all or none. One answer per statement, with the rows it returned. */
+  batch(statements: DbStatement[]): Promise<{ results: unknown[] }[]>
 }
 
 export type Env = {

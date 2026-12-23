@@ -73,9 +73,10 @@ export const signersCopy = {
   noCredential: 'This device does not know your account passkey. Sign in with it on this device first.',
 }
 
-const labelOf = (s: Signer) => (s.kind === 'recovery-file' ? signersCopy.file : s.primary ? signersCopy.primary : s.kind === 'passkey' ? (s.address === PASSKEY_SIGNER ? signersCopy.first : signersCopy.passkey) : s.kind === 'wallet' ? signersCopy.wallet : signersCopy.signer)
+const labelOf = (s: Signer) => (s.kind === 'recovery-file' ? signersCopy.file : s.primary ? signersCopy.primary : s.kind === 'passkey' ? (s.address.toLowerCase() === PASSKEY_SIGNER.toLowerCase() ? signersCopy.first : signersCopy.passkey) : s.kind === 'wallet' ? signersCopy.wallet : signersCopy.signer)
+// The passkey this device signed in with can be missing on a network too: that comes before "signs in and approves".
 const subOf = (s: Signer, missing: number[]) =>
-  s.kind === 'recovery-file' ? signersCopy.fileSub : s.primary ? signersCopy.primarySub : s.usable ? signersCopy.signerSub : missing.length ? signersCopy.unusableOn(missing.map(networkName).join(' and ')) : signersCopy.unusable
+  s.kind === 'recovery-file' ? signersCopy.fileSub : missing.length ? signersCopy.unusableOn(missing.map(networkName).join(' and ')) : s.primary ? signersCopy.primarySub : s.usable ? signersCopy.signerSub : signersCopy.unusable
 
 /**
  * otto/mamoru#613 (spec 018 RC-07): the owner this device's passkey is on Base, from the passkeys the status says approve

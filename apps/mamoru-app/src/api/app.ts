@@ -6,6 +6,7 @@ import type { Db } from './env.ts'
 import { ConfigError, liveFunds, readSettings, walletConnectProjectId } from './env.ts'
 import { apiError } from './errors.ts'
 import { DeviceSessionAuth } from './auth/device-session.ts'
+import { renewalEpoch } from './accounts/session-owners.ts'
 import { signIn } from './auth/routes.ts'
 import { supportSignIn } from './auth/support-link.ts'
 import { opsViewRoutes, readOnlyGuard } from './auth/ops-view.ts'
@@ -82,7 +83,7 @@ export function createApp(options: AppOptions = {}) {
     c.set('now', now)
     c.set('operatorFetch', operatorFetch)
     c.set('chainFetch', chainFetch)
-    c.set('auth', new DeviceSessionAuth(c.env.DB, settings.sessionSecret, now))
+    c.set('auth', new DeviceSessionAuth(c.env.DB, settings.sessionSecret, now, (userId, epoch) => renewalEpoch(c.env, chainFetch, settings.chainId, userId, epoch)))
     c.header('cache-control', 'no-store')
     // Single choke point: any route that resolves an account sets c.var.accountKey; this records it.
     try {

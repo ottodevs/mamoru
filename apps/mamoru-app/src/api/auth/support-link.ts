@@ -13,7 +13,8 @@ import { refused, site, slowDown } from './routes.ts'
 import { backupFlagsOf, constantTimeEqual, sha256 } from './webauthn.ts'
 import { ownCredentialState } from '../recovery/binding.ts'
 import { secondPasskeyLive } from '../accounts/approver.ts'
-import { advanceSigner, recordSignIn, signerOf, tryAgain } from './signer.ts'
+import { sessionEpochOf } from '../accounts/session-owners.ts'
+import { advanceSigner, epochFor, recordSignIn, signerOf, tryAgain } from './signer.ts'
 
 // otto/mamoru#488: support sign-in link. A security key that keeps no resident passkey is invisible to the normal
 // sign-in, which asks the browser for any passkey of this site (allowCredentials: []). /ops issues a one-time link for
@@ -152,12 +153,15 @@ supportSignIn.post('/signin', async (c) => {
     return refused(c, `support ${reason} ${JSON.stringify(assertionShape(a))}`)
   }
 
+  // After the link is spent: a signer found gone here ends every other open link, not the one that just signed in.
+  const epoch = signer ? await epochFor(db, signer) : await sessionEpochOf(db, account.user_id)
+  if (epoch === null) return tryAgain(c)
   if (signer) await recordSignIn(db, signer, backupFlagsOf(a.authenticatorData), now.toISOString())
   else {
     await markPasskeyVerified(db, account.passkey_credential_id, now.toISOString())
     await recordPasskeyFlags(db, account.passkey_credential_id, backupFlagsOf(a.authenticatorData))
   }
-  const session = await c.var.auth.bind(c, account.user_id, signer?.epoch ?? account.session_epoch ?? 0)
+  const session = await c.var.auth.bind(c, account.user_id, epoch)
   c.set('accountKey', account.account_key)
   console.log(`support signin: link spent for account ${account.account_key}`)
   const view: SessionView = { ...session, accountKey: account.account_key }
