@@ -27,7 +27,8 @@ Balances are test USDC.
 | RCS-12 | K1 was removed on chain by K2; K1 has an open session | K1 uses the session, then signs in | both refused, with the answer and the work of an unknown credential | RC-09 |
 | RCS-13 | one credential is a second passkey of an account and named by another | it signs in | refused for both | RC-09 |
 | RCS-15 | no provider answers | K1, a removed K1 and an unknown credential sign in | the same "try again" for the three | RC-09 |
-| RCS-62 | the two providers differ about a home | its owner signs in; then someone sends its credential id with a wrong assertion, and an unknown one | "try again" for the owner; the same refusal for the other two | RC-09 |
+| RCS-62 | the providers differ about a home and no two agree | its owner signs in; so does a removed K1 that none of them lists; someone sends the owner's credential id with a wrong assertion; an unknown one signs in | "try again" for the owner; the same refusal for the other three | RC-09 |
+| RCS-63 | K1 has an open session and is removed outside Mamoru, or Mamoru never got the answer of its removal | K2 signs in or opens the Security panel; or nobody does, and K1's session is a day old | K1's session ends then | RC-09 |
 | RCS-16 | K1 was replaced by a recovery and is added again | K1 approves | its proxy signs; it executes | RC-03 |
 | RCS-14 | K1 and K2 sign in one after the other, each with its own counter | several times | neither is refused for the other's counter | RC-09 |
 

@@ -11,7 +11,8 @@ touch who can sign, sign in or recover), recorded with `bun run verdict`.
   `packages/account/live`, `packages/account/passkey-owner`, `packages/domain`, and the operator's call sites (plan,
   A). Behind `approve_any_passkey`, off; the cancel of a recovery behind `second_passkey_live` alone (RC-26, RC-50).
   Must not: change what the creation passkey signs, or trust an owner address from a request.
-- **T2 Sign in and approve with a second passkey.** RC-02, RC-07 to RC-09. RCS-07, RCS-10, RCS-12 to RCS-15, RCS-62. First the
+- **T2 Sign in and approve with a second passkey.** RC-02, RC-07 to RC-09. RCS-07, RCS-10, RCS-12 to RCS-15,
+  RCS-62, RCS-63. First the
   two passkey findings of #592, as a pull request of their own; then sign-in, `session_epoch`, `signOwnerTx` and
   the list per network in `GET .../guardian`. All of it behind `second_passkey_live`, off until the first gate. Must not: tell an unknown credential
   from a wrong one.
