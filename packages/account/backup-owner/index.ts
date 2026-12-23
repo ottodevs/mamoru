@@ -473,10 +473,13 @@ export function safeTxHashOf(safe: Address, chainId: number, tx: SafeTx): Hex {
 /**
  * One step per target. A chain the reads could not answer is `blocked` (planned again later), never guessed. Refuses the
  * whole plan only for a backup that is one of the account's own Safes or the passkey signer itself.
+ * otto/mamoru#613: `approver` is an owner of one Safe (the same passkey may be another owner on the next one, its shared
+ * signer here and its proxy there), so with it the plan takes one target.
  */
 export function planBackupOwner(targets: readonly SafeTarget[], reads: readonly SafeRead[], backup: VerifiedBackup | FollowerBackup, registry: Registry = baseRegistry, approver?: Address): BackupPlan {
   if (!backup.verified) throw new BackupOwnerError('PLAN_REFUSED', 'the backup has no checked proof')
   if (targets.length !== reads.length) throw new Error('planBackupOwner: one read per target')
+  if (approver && targets.length > 1) throw new Error('planBackupOwner: one target when the owner that signs is given')
   const shared = address('SafeWebAuthnSharedSigner', registry)
   // otto/mamoru#613: the owner that signs the add (the passkey the account was created with, unless another one approves).
   const signer = approver ?? shared

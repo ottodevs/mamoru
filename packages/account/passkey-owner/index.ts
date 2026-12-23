@@ -230,7 +230,7 @@ const aggregateAbi = parseAbi(['struct Call3 { address target; bool allowFailure
 /**
  * `call` right after `createSigner` for the signer's proxy, as one Multicall3 call where either failing reverts both: what
  * an approval by a passkey whose proxy has no code yet does, simulated before anything is sent. `result` gives what `call`
- * returned. Multicall3 reports success for a call to an address with no code, so a missing factory does not show here:
+ * returned, and throws unless both say they succeeded. Multicall3 reports success for a call to an address with no code, so a missing factory does not show here:
  * its code is checked on its own first (the operator's approver.ts).
  */
 export function afterCreateSigner(signer: ApprovingSigner, call: { to: Address; data: Hex }, registry: Registry = baseRegistry): { to: Address; data: Hex; result: (data: Hex | undefined) => Hex } {
@@ -238,7 +238,11 @@ export function afterCreateSigner(signer: ApprovingSigner, call: { to: Address; 
   return {
     to: address('Multicall3', registry),
     data: encodeFunctionData({ abi: aggregateAbi, functionName: 'aggregate3', args: [[create, call].map((c) => ({ target: c.to, allowFailure: false, callData: c.data }))] }),
-    result: (data) => decodeFunctionResult({ abi: aggregateAbi, functionName: 'aggregate3', data: data ?? '0x' })[1]!.returnData,
+    result: (data) => {
+      const [created, called, ...more] = decodeFunctionResult({ abi: aggregateAbi, functionName: 'aggregate3', data: data ?? '0x' })
+      if (!created?.success || !called?.success || more.length) throw new Error('afterCreateSigner: a call inside it failed')
+      return called.returnData
+    },
   }
 }
 

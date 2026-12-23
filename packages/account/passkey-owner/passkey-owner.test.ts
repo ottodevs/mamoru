@@ -273,6 +273,10 @@ describe('the approving signer (otto/mamoru#613, spec 018)', () => {
     ])
     expect(w.result(encodeFunctionResult({ abi, functionName: 'aggregate3', result: [{ success: true, returnData: '0xaa' }, { success: true, returnData: '0xbb' }] }))).toBe('0xbb')
     expect(() => w.result('0x')).toThrow()
+    // An answer that says one of them failed is no answer, whatever it carries.
+    for (const result of [[{ success: true, returnData: '0x' }, { success: false, returnData: '0x' }], [{ success: false, returnData: '0x' }, { success: true, returnData: '0xbb' }], [{ success: true, returnData: '0xbb' }]] as const) {
+      expect(() => w.result(encodeFunctionResult({ abi, functionName: 'aggregate3', result }))).toThrow(/failed/)
+    }
   })
 
   test('RC-06: a Safe the creation passkey is no longer an owner of still plans its owner changes, for the passkey that is', () => {
@@ -295,5 +299,19 @@ describe('the approving signer (otto/mamoru#613, spec 018)', () => {
     const g: GuardianRead = { ...read, guardians: [], guardianThreshold: 0n, moduleEnabled: false, request: null, moduleNonce: 0n } as never
     expect(planGuardian([target], [g], file)[0]).toMatchObject({ kind: 'blocked', reason: 'NO_PASSKEY_OWNER' })
     expect(planGuardian([target], [g], file, baseRegistry, proxy.address)[0]).toMatchObject({ kind: 'setup', enables: true })
+  })
+
+  test('RC-03: the owner that signs is one Safe\'s, so a plan that names it takes one Safe', () => {
+    const wallet = { kind: 'wallet', address: getAddress(`0x${'f1'.repeat(20)}`), verified: true } as never
+    const two = [{ chainId: 8453, safe: SAFE, role: 'home' as const }, { chainId: 1, safe: SAFE, role: 'sibling' as const }]
+    // The creation passkey, added again on the first Safe as its proxy and still the shared signer on the second.
+    const read = (owners: Address[]) => ({ kind: 'safe' as const, owners, threshold: 1n, nonce: 0n, modules: [], moreModules: false, guard: '0x0000000000000000000000000000000000000000' as Address, guardians: [], guardianThreshold: 0n, moduleEnabled: false, request: null, moduleNonce: 0n }) as never
+    const reads = [read([proxy.address]), read([SIGNER])]
+    for (const approver of [proxy.address, SIGNER]) {
+      expect(() => planBackupOwner(two, reads, wallet, baseRegistry, approver)).toThrow(/one target/)
+      expect(() => planGuardian(two, reads, getAddress(`0x${'f1'.repeat(20)}`), baseRegistry, approver)).toThrow(/one target/)
+    }
+    expect(planBackupOwner(two, reads, wallet).steps.map((s) => s.kind)).toEqual(['blocked', 'add'])
+    expect(planGuardian(two, reads, getAddress(`0x${'f1'.repeat(20)}`)).map((s) => s.kind)).toEqual(['blocked', 'setup'])
   })
 })
