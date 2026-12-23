@@ -258,6 +258,28 @@ export const OPS_FLAGS = {
     description: 'Accounts in scope can start a recovery with their recovery file: a new passkey becomes the owner after 7 days unless the current passkey cancels (otto/mamoru#497). Not to be turned on until the checklist on otto/mamoru#497 is closed: owner actions signed by the recovered passkey, the lost passkey and its sessions revoked on finalize, and the pending-recovery alert with its cancel in the app. Scopable to accounts.',
   },
   /**
+   * otto/mamoru#613 (spec 018 RC-50, RC-26), default off, for everyone or no one: what an account's second passkey may do
+   * before any other approval. In the operator, any passkey the Safe has as an owner on chain cancels a recovery that
+   * waits, whatever `approve_any_passkey` says; off, only the passkey the account was created with cancels, as before. It
+   * goes on once, after the first audit of spec 018, and stays on.
+   */
+  second_passkey_live: {
+    scopable: false,
+    label: 'Second passkey live',
+    description: 'Any passkey that is an owner of the Safe can cancel a waiting recovery, not only the one the account was created with (otto/mamoru#613). Turned on once, after the first audit of spec 018, and left on. On means every account.',
+  },
+  /**
+   * otto/mamoru#613 (spec 018 T1), default off, operator only: an account in scope approves with any passkey its Safe has as
+   * an owner on chain (a second passkey, one a recovery installed), not only with the one it was created with. Off, the
+   * operator ignores the approving key it is sent and only the creation passkey approves, as before. The cancel of a
+   * recovery is not behind this one but behind `second_passkey_live`. Scopable to accounts (key or Safe address).
+   */
+  approve_any_passkey: {
+    scopable: true,
+    label: 'Approve with any passkey of the account',
+    description: 'Accounts in scope can approve with a second passkey or with the one a recovery installed (otto/mamoru#613). The operator derives the owner from the key and accepts it only if the Safe has that owner on chain. Not to be turned on before the app names the passkey that signs (spec 018 T2). Scopable to accounts.',
+  },
+  /**
    * otto/mamoru#520, default off, app only (the operator ignores it): a visitor without an account sees the four tabs, SIGN
    * IN and OPEN ACCOUNT, and can ask for the example account (10,000 USDC at Mamoru's real rates, from Stats) on every tab,
    * always under its fixed notice; never by default. Scoped by environment like signin_env_hint (there is no account):

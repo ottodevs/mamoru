@@ -9,7 +9,9 @@ import { a1ExpiresAt, buildA1CallData, buildMigrateV4, mamoruActionPolicyV4Abi, 
 import { GAS_CAPS_V2_BY_CHAIN, oneAuthV4Deployment } from '@mamoru/policy'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { chmodSync, closeSync, fsyncSync, openSync, writeSync } from 'node:fs'
-import { browserOwnerSignature, deployCall, encodeWebAuthnSignature, liveAccountFromContext, ownerSafeTx, readSafeNonce, safeContractSignature, safeTxHashOf, verifyOwnerSignature, type LiveAccount } from '@mamoru/account/live'
+import { deployCall, encodeWebAuthnSignature, liveAccountFromContext, ownerSafeTx, readSafeNonce, safeContractSignature, safeTxHashOf, type LiveAccount } from '@mamoru/account/live'
+import { approvalSignature, createSignerCall, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
+import { execCall, ownersNow, resolveApprover, SIGNER_CREATE_GAS, type Approver } from './approver.ts'
 import { execTransactionData, type SafeTx } from '@mamoru/account/safe'
 import { ownerAddsFor } from '@mamoru/account/backup-owner'
 import { draftUserOp, handleOpsData, sessionNonceKey, signSessionUserOp, userOpHash } from '@mamoru/account/sessions'
@@ -514,10 +516,10 @@ export function gasCapUsdc(op: UserOperation<'0.7'>, q: GasPrice, maxConstantFee
  * user verification, typical clientData fields. It does not verify; Safe7579 turns that into a failed validation,
  * which estimation accepts.
  */
-export function stubOwnerSignature(validUntil: number): Hex {
+export function stubOwnerSignature(validUntil: number, signer: Address = address('SafeWebAuthnSharedSigner', baseRegistry)): Hex {
   const auth = `0x${'49'.repeat(32)}05${'00'.repeat(4)}` as Hex
   const sig = encodeWebAuthnSignature({ authenticatorData: auth, clientDataFields: '"origin":"https://app.mamoru.lol","crossOrigin":false', r: 1n, s: 1n })
-  return ownerUserOpSignature(0, validUntil, safeContractSignature(address('SafeWebAuthnSharedSigner', baseRegistry), sig))
+  return ownerUserOpSignature(0, validUntil, safeContractSignature(signer, sig))
 }
 
 const USER_OPERATION_EVENT = parseAbiItem('event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)')
@@ -682,6 +684,40 @@ export class BridgeOut {
     }
   }
 
+  /**
+   * otto/mamoru#613 (spec 018 RC-06), set by boot from the operator: the account's creation key, from the operator's record,
+   * and the key of the passkey that approves this request. Undefined (the flag approve_any_passkey off for the account):
+   * the creation passkey approves, as before.
+   */
+  approverOf: (ctx: AccountContext) => { creation: { x: bigint; y: bigint }; key: { x: bigint; y: bigint } } | undefined = () => undefined
+
+  /** Spec 018 RC-03, RC-05: who approves, from the owners the Safe has on Ethereum now (they may differ from Base's), or refused. */
+  private async approver(ctx: AccountContext, live: LiveAccount): Promise<Approver> {
+    const named = this.approverOf(ctx)
+    const c = await resolveApprover(this.l1, named?.creation ?? live.webauthn, named?.key, named ? await ownersNow(this.l1, live.safe, live.owners) : null, ethereumRegistry)
+    if (c.refusal) throw new HttpError(c.refusal.status, c.refusal.code, c.refusal.message)
+    return c
+  }
+
+  /** The owner's approval of `hash`, checked before anything is paid: who signed, that it signed this, and that the Safe has it as an owner. */
+  private async approval(ctx: AccountContext, live: LiveAccount, hash: Hex, body: OwnerSignature): Promise<{ signature: Hex; create: ApprovingSigner | null }> {
+    const { signer, create } = await this.approver(ctx, live)
+    let signature: Hex
+    try {
+      signature = approvalSignature(body, hash, signer)
+    } catch {
+      throw new HttpError(400, 'BAD_SIGNATURE', 'the passkey signature could not be read')
+    }
+    if (!(await verifyApproval(signature, hash, signer))) throw new HttpError(400, 'BAD_SIGNATURE', 'the passkey signature does not match this account')
+    return { signature, create }
+  }
+
+  /** The approving passkey's proxy on Ethereum, charged to the day like every send. It moves nothing of the account. */
+  private async createSigner(signer: ApprovingSigner): Promise<void> {
+    const r = await this.charged({ ...createSignerCall(signer.webauthn, ethereumRegistry), gas: SIGNER_CREATE_GAS }, () => {})
+    if (r.receipt.status !== 'success') throw new Error('createSigner reverted')
+  }
+
   private async usdcAt(safe: Address): Promise<bigint> {
     return this.l1.readContract({ address: L1_USDC, abi: erc20Abi, functionName: 'balanceOf', args: [safe] })
   }
@@ -783,7 +819,8 @@ export class BridgeOut {
     if (moves && moves.day === this.day() && moves.n >= MOVES_PER_ACCOUNT_DAY) throw new HttpError(429, 'BRIDGE_ACCOUNT_LIMIT', 'too many moves from Ethereum today, try tomorrow')
     const amount = await this.usdcAt(live.safe)
     if (amount < MIN_USDC) throw new HttpError(409, 'BRIDGE_NOTHING', 'there is no USDC on Ethereum to move')
-    if (this.aa) return this.prepareUserOp(ctx, live, amount, this.aa)
+    const { signer } = await this.approver(ctx, live)
+    if (this.aa) return this.prepareUserOp(ctx, live, amount, this.aa, signer)
     const deposit = checkQuote(await this.quote(amount), amount, Math.floor(this.now() / 1000))
     const { deployed, nonce } = await readSafeNonce(this.l1, live.safe)
     const tx = ownerSafeTx(bridgeCalls(live.safe, deposit), nonce)
@@ -816,7 +853,7 @@ export class BridgeOut {
    * #180: the move as one userOp. The gas cap comes first (it is paid out of the same USDC), then the Across quote
    * for what is left, then the paymaster's final data over the finished userOp, checked before the owner sees it.
    */
-  private async prepareUserOp(ctx: AccountContext, live: LiveAccount, balance: bigint, aa: AccountAbstraction): Promise<BridgeOutToSign> {
+  private async prepareUserOp(ctx: AccountContext, live: LiveAccount, balance: bigint, aa: AccountAbstraction, signer: ApprovingSigner): Promise<BridgeOutToSign> {
     const gasDown = () => new HttpError(503, 'BRIDGE_GAS_UNAVAILABLE', 'paying the Ethereum gas in USDC is not available right now, try later')
     let q: GasPrice
     try {
@@ -847,7 +884,7 @@ export class BridgeOut {
     let stub: PaymasterFields
     try {
       stub = await aa.paymaster.stub(build(placeholder, balance, base))
-      const est = await aa.bundler.estimate({ ...build(placeholder, balance, base, stub), signature: stubOwnerSignature(validUntil) })
+      const est = await aa.bundler.estimate({ ...build(placeholder, balance, base, stub), signature: stubOwnerSignature(validUntil, signer.address) })
       if (est) {
         const up = (v: bigint) => (v * 12n) / 10n
         gas = {
@@ -965,13 +1002,7 @@ export class BridgeOut {
     // Single use, whatever happens next.
     this.prepared.delete(p.prepareId)
     if (p.expires < this.now()) throw new HttpError(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
-    let signature: Hex
-    try {
-      signature = browserOwnerSignature(body, p.safeTxHash)
-    } catch {
-      throw new HttpError(400, 'BAD_SIGNATURE', 'the passkey signature could not be read')
-    }
-    if (!(await verifyOwnerSignature(signature, p.safeTxHash, p.live.webauthn))) throw new HttpError(400, 'BAD_SIGNATURE', 'the passkey signature does not match this account')
+    const { signature, create } = await this.approval(ctx, p.live, p.safeTxHash, body)
     // Turned off on /ops between the prepare and the signature: nothing is sent.
     this.on(ctx.accountKey)
     // The path, bundler and paymaster that run are the ones the owner's approval was prepared for: a relayer-path
@@ -981,9 +1012,9 @@ export class BridgeOut {
       const u = p.userOp
       if (u.aa !== this.aa || getAddress(u.op.paymaster ?? zeroAddress) !== getAddress(u.quote.paymaster) || safeOpHash(u.op, ETHEREUM_CHAIN_ID, 0, u.validUntil) !== p.safeTxHash)
         throw new HttpError(409, 'PREPARE_MISMATCH', 'that approval does not match what would be sent, tap again')
-      return this.exclusive(() => this.sendUserOp(ctx, p, u, signature, u.aa))
+      return this.exclusive(() => this.sendUserOp(ctx, p, u, signature, u.aa, create))
     }
-    return this.exclusive(() => this.send(ctx, p, signature))
+    return this.exclusive(() => this.send(ctx, p, signature, create))
   }
 
   private inFlight = false
@@ -999,7 +1030,7 @@ export class BridgeOut {
   }
 
   /** #180: hands the signed userOp to the bundler, then follows it by its hash. Nothing is spent by Mamoru. */
-  private async sendUserOp(ctx: AccountContext, p: Prepared, u: PreparedOp, signature: Hex, aa: AccountAbstraction): Promise<BridgeOutView> {
+  private async sendUserOp(ctx: AccountContext, p: Prepared, u: PreparedOp, signature: Hex, aa: AccountAbstraction, create: ApprovingSigner | null): Promise<BridgeOutView> {
     if (await this.blocking(this.journal.routes[ctx.accountKey])) throw new HttpError(409, 'BRIDGE_IN_PROGRESS', 'a move from Ethereum is already under way')
     if (this.convertBlocking(ctx.accountKey) || this.siblingInFlight(ctx.accountKey)) throw new HttpError(409, 'BRIDGE_IN_PROGRESS', 'a move from Ethereum is already under way')
     // Nothing changed on Ethereum since the prepare: same balance, same deploy state, same EntryPoint nonce.
@@ -1012,6 +1043,8 @@ export class BridgeOut {
     if (balance !== u.balance || (!!code && code !== '0x') !== p.deployed || nonce !== u.op.nonce) throw new HttpError(409, 'BRIDGE_STALE', 'the balance on Ethereum changed, tap again')
     const moves = this.journal.moves[ctx.accountKey]
     if (moves && moves.day === this.day() && moves.n >= MOVES_PER_ACCOUNT_DAY) throw new HttpError(429, 'BRIDGE_ACCOUNT_LIMIT', 'too many moves from Ethereum today, try tomorrow')
+    // otto/mamoru#613: the bundler validates the userOp against the approving passkey's proxy: created before anything is written.
+    if (create) await this.createSigner(create)
     const op: UserOperation<'0.7'> = { ...u.op, signature: ownerUserOpSignature(0, u.validUntil, signature) }
     const hash = userOpHash(op, ETHEREUM_CHAIN_ID)
     const day = this.day()
@@ -1285,7 +1318,7 @@ export class BridgeOut {
     return evs.length === 1 ? evs[0]!.args.depositId.toString() : null
   }
 
-  private async send(ctx: AccountContext, p: Prepared, signature: Hex): Promise<BridgeOutView> {
+  private async send(ctx: AccountContext, p: Prepared, signature: Hex, create: ApprovingSigner | null): Promise<BridgeOutView> {
     if (await this.blocking(this.journal.routes[ctx.accountKey])) throw new HttpError(409, 'BRIDGE_IN_PROGRESS', 'a move from Ethereum is already under way')
     if (this.convertBlocking(ctx.accountKey) || this.siblingInFlight(ctx.accountKey)) throw new HttpError(409, 'BRIDGE_IN_PROGRESS', 'a move from Ethereum is already under way')
     // Nothing changed on Ethereum since the prepare: same balance, same deploy state and nonce.
@@ -1295,7 +1328,7 @@ export class BridgeOut {
     if (moves && moves.day === this.day() && moves.n >= MOVES_PER_ACCOUNT_DAY) throw new HttpError(429, 'BRIDGE_ACCOUNT_LIMIT', 'too many moves from Ethereum today, try tomorrow')
     const exec = execTransactionData(p.tx, signature)
     // A deployed account must accept the owner transaction in simulation before the relayer spends anything on it.
-    if (p.deployed) await this.simulate(p.live.safe, exec)
+    if (p.deployed) await this.simulate(p.live.safe, exec, create)
     const day = this.day()
     const m = this.journal.moves[ctx.accountKey]
     this.journal.moves[ctx.accountKey] = { day, n: m && m.day === day ? m.n + 1 : 1 }
@@ -1319,8 +1352,9 @@ export class BridgeOut {
           this.write(ctx.accountKey, route)
         })
         if (r.receipt.status !== 'success') throw new Error('deploy reverted')
-        await this.simulate(p.live.safe, exec)
       }
+      if (create) await this.createSigner(create)
+      if (!p.deployed || create) await this.simulate(p.live.safe, exec)
       // Started once SIGNED: the owner transaction may reach the provider even if the send then throws before returning a
       // hash. A refusal before signing (gas price, budget, relayer balance) sent nothing, so the route stays 'failed'.
       const started = () => {
@@ -1352,11 +1386,11 @@ export class BridgeOut {
     return view(route, true)
   }
 
-  private async simulate(safe: Address, exec: Hex): Promise<void> {
+  private async simulate(safe: Address, exec: Hex, create: ApprovingSigner | null = null): Promise<void> {
     let ok = false
     try {
-      const sim = await this.l1.call({ account: this.relayer.address, to: safe, data: exec })
-      ok = sim.data === `0x${'1'.padStart(64, '0')}`
+      const ask = execCall(safe, exec, create, ethereumRegistry)
+      ok = ask.ok((await this.l1.call({ account: this.relayer.address, to: ask.to, data: ask.data })).data)
     } catch {
       ok = false
     }
@@ -1397,6 +1431,7 @@ export class BridgeOut {
     if (this.convertsToday(ctx.accountKey) >= CONVERTS_PER_ACCOUNT_DAY) throw new HttpError(429, 'BRIDGE_ACCOUNT_LIMIT', 'too many moves from Ethereum today, try tomorrow')
     const amountIn = await this.l1.getBalance({ address: live.safe })
     if (amountIn < MIN_CONVERT_WEI) throw new HttpError(409, 'CONVERT_NOTHING', 'there is no ETH on Ethereum to convert')
+    await this.approver(ctx, live)
     let quoted: bigint
     let oracle: { answer: bigint; updatedAt: bigint }
     try {
@@ -1440,25 +1475,19 @@ export class BridgeOut {
     if (!p || p.accountKey !== ctx.accountKey) throw new HttpError(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
     this.preparedConvert.delete(p.prepareId)
     if (p.expires < this.now()) throw new HttpError(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
-    let signature: Hex
-    try {
-      signature = browserOwnerSignature(body, p.safeTxHash)
-    } catch {
-      throw new HttpError(400, 'BAD_SIGNATURE', 'the passkey signature could not be read')
-    }
-    if (!(await verifyOwnerSignature(signature, p.safeTxHash, p.live.webauthn))) throw new HttpError(400, 'BAD_SIGNATURE', 'the passkey signature does not match this account')
+    const { signature, create } = await this.approval(ctx, p.live, p.safeTxHash, body)
     this.on(ctx.accountKey)
-    return this.exclusive(() => this.sendConvert(ctx, p, signature))
+    return this.exclusive(() => this.sendConvert(ctx, p, signature, create))
   }
 
-  private async sendConvert(ctx: AccountContext, p: PreparedConvert, signature: Hex): Promise<BridgeOutView> {
+  private async sendConvert(ctx: AccountContext, p: PreparedConvert, signature: Hex, create: ApprovingSigner | null): Promise<BridgeOutView> {
     if (this.convertBlocking(ctx.accountKey) || this.siblingInFlight(ctx.accountKey) || (await this.blocking(this.journal.routes[ctx.accountKey]))) throw new HttpError(409, 'BRIDGE_IN_PROGRESS', 'a move from Ethereum is already under way')
     // Nothing changed on Ethereum since the prepare: same ETH, same deploy state and Safe nonce.
     const [amount, state, head] = await Promise.all([this.l1.getBalance({ address: p.live.safe }), readSafeNonce(this.l1, p.live.safe), this.l1.getBlockNumber({ cacheTime: 0 })])
     if (amount !== p.amountIn || state.deployed !== p.deployed || state.nonce !== p.tx.nonce) throw new HttpError(409, 'BRIDGE_STALE', 'the balance on Ethereum changed, tap again')
     if (this.convertsToday(ctx.accountKey) >= CONVERTS_PER_ACCOUNT_DAY) throw new HttpError(429, 'BRIDGE_ACCOUNT_LIMIT', 'too many moves from Ethereum today, try tomorrow')
     const exec = execTransactionData(p.tx, signature)
-    if (p.deployed) await this.simulate(p.live.safe, exec)
+    if (p.deployed) await this.simulate(p.live.safe, exec, create)
     const day = this.day()
     this.journal.convertDays = { ...(this.journal.convertDays ?? {}), [ctx.accountKey]: { day, n: this.convertsToday(ctx.accountKey) + 1 } }
     const c: StoredConvert = { id: p.prepareId, safe: p.live.safe, safeNonce: p.tx.nonce.toString(), safeTxHash: p.safeTxHash, fromBlock: head.toString(), state: 'sending', ethWei: p.amountIn.toString(), minUsdc: p.minOut.toString(), at: '' }
@@ -1471,8 +1500,9 @@ export class BridgeOut {
           this.writeConvert(ctx.accountKey, c)
         })
         if (r.receipt.status !== 'success') throw new Error('deploy reverted')
-        await this.simulate(p.live.safe, exec)
       }
+      if (create) await this.createSigner(create)
+      if (!p.deployed || create) await this.simulate(p.live.safe, exec)
       // Started once SIGNED, as for the move: a refusal before signing (gas price, budget, relayer balance) sent nothing.
       const started = () => {
         c.execStarted = true
@@ -1699,6 +1729,7 @@ export class BridgeOut {
       }
     }
     if (eth < SIBLING_MIN_WEI && usdc < MIN_USDC) throw new HttpError(409, 'SIBLING_NOTHING', 'there is nothing on Ethereum for Mamoru to move')
+    await this.approver(ctx, live)
     // otto/mamoru#508: after a backup owner on Base, the sibling adds it in this same Safe tx (same owners, same order).
     const addOwners = await this.siblingAdds(ctx, live.safe, state.deployed)
     const priv = this.siblingKey(ctx.accountKey)
@@ -1730,13 +1761,7 @@ export class BridgeOut {
     if (!p || p.accountKey !== ctx.accountKey) throw new HttpError(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
     this.preparedSibling.delete(p.prepareId)
     if (p.expires < this.now()) throw new HttpError(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
-    let signature: Hex
-    try {
-      signature = browserOwnerSignature(body, p.safeTxHash)
-    } catch {
-      throw new HttpError(400, 'BAD_SIGNATURE', 'the passkey signature could not be read')
-    }
-    if (!(await verifyOwnerSignature(signature, p.safeTxHash, p.live.webauthn))) throw new HttpError(400, 'BAD_SIGNATURE', 'the passkey signature does not match this account')
+    const { signature, create } = await this.approval(ctx, p.live, p.safeTxHash, body)
     // otto/mamoru#507: the home's owners are read again under the owner-set lock, which a backup add holds for its whole
     // check-then-send: a backup cannot land between this check and the sibling's journal row.
     const release = this.ownerSetLock ? this.ownerSetLock(ctx.accountKey) : () => {}
@@ -1746,20 +1771,20 @@ export class BridgeOut {
       const adds = await this.siblingAdds(ctx, p.live.safe, p.deployed)
       if (adds.length !== p.addOwners.length || adds.some((o, i) => !isAddressEqual(o, p.addOwners[i]!))) throw new HttpError(409, 'BRIDGE_STALE', 'your Safe on Base changed, tap again')
       this.on(ctx.accountKey)
-      return await this.exclusive(() => this.sendSibling(ctx, p, signature))
+      return await this.exclusive(() => this.sendSibling(ctx, p, signature, create))
     } finally {
       release()
     }
   }
 
-  private async sendSibling(ctx: AccountContext, p: PreparedSibling, signature: Hex): Promise<SiblingView> {
+  private async sendSibling(ctx: AccountContext, p: PreparedSibling, signature: Hex, create: ApprovingSigner | null): Promise<SiblingView> {
     if (this.siblingBlocking(ctx.accountKey)) throw new HttpError(409, 'SIBLING_IN_PROGRESS', 'your Safe on Ethereum is already set up or being set up')
     // The same gates as the prepare, again under the lock, before any row is written (security review of #227).
     if (this.convertBlocking(ctx.accountKey) || (await this.blocking(this.journal.routes[ctx.accountKey]))) throw new HttpError(409, 'BRIDGE_IN_PROGRESS', 'a move from Ethereum is already under way')
     const [state, head] = await Promise.all([readSafeNonce(this.l1, p.live.safe), this.l1.getBlockNumber({ cacheTime: 0 })])
     if (state.deployed !== p.deployed || state.nonce !== p.tx.nonce) throw new HttpError(409, 'BRIDGE_STALE', 'your Safe on Ethereum changed, tap again')
     const exec = execTransactionData(p.tx, signature)
-    if (p.deployed) await this.simulate(p.live.safe, exec)
+    if (p.deployed) await this.simulate(p.live.safe, exec, create)
     const c: StoredSibling = { id: p.prepareId, safe: p.live.safe, safeNonce: p.tx.nonce.toString(), safeTxHash: p.safeTxHash, permissionId: p.permissionId, sessionKey: p.sessionKey, capUsdc: p.capUsdc.toString(), fromBlock: head.toString(), state: 'sending', sentAt: new Date(this.now()).toISOString(), execData: exec, resends: 0, signedIds: [...new Set([...(this.journal.siblings?.[ctx.accountKey]?.signedIds ?? []), p.permissionId])], at: '' }
     this.installSibling(ctx.accountKey, c)
     try {
@@ -1770,8 +1795,9 @@ export class BridgeOut {
           this.writeSibling(ctx.accountKey, c)
         })
         if (r.receipt.status !== 'success') throw new Error('deploy reverted')
-        await this.simulate(p.live.safe, exec)
       }
+      if (create) await this.createSigner(create)
+      if (!p.deployed || create) await this.simulate(p.live.safe, exec)
       const est = await this.l1.estimateGas({ account: this.relayer.address, to: p.live.safe, data: exec })
       const gas = (est * 13n) / 10n
       if (gas > SIBLING_ENABLE_GAS) throw new Error(`sibling enable would take ${est} gas`)

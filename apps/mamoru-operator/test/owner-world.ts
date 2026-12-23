@@ -1,18 +1,22 @@
 // otto/mamoru#140 (part2 #3-#7): a small fake Base for the owner-flow hardening tests (owner-hardening.test.ts): one
 // counterfactual Safe, its USDC and ETH, position NFTs in the USDC/cbBTC 0.05% pool, the relayer, and optional
 // trusted providers. Kept apart from over-cap.test.ts's world so the two evolve without stepping on each other.
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { decodeFunctionData, encodeAbiParameters, encodeFunctionResult, getAddress, keccak256, stringToHex, toFunctionSelector, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
-import type { AccountContext, OwnerSignature, OwnerTxToSign } from '@mamoru/domain'
+import type { AccountContext, Address, OwnerSignature, OwnerTxToSign } from '@mamoru/domain'
 import { baseRegistry, address, entry, nonfungiblePositionManagerAbi, uniswapV3PoolAbi } from '@mamoru/registry'
 import { POLICIES } from '@mamoru/policy'
 import { quoterV2Abi, sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { deployCall, liveAccountFromContext } from '@mamoru/account/live'
+import { passkeyOwner, SIGNER_FACTORY, signerFactoryAbi } from '@mamoru/account/passkey-owner'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
-import type { AccountState, StateStore } from '../src/state.ts'
+import { StateStore, type AccountState } from '../src/state.ts'
 import { answerAggregate3 } from './fake-multicall.ts'
 
 export const RELAYER = `0x${'7'.repeat(40)}` as const
@@ -125,6 +129,13 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
     /** otto/mamoru#446: what eth_estimateGas of the owner's pre-validated execTransaction answers (null: refused), and each request. */
     ownerEstimate: null as bigint | ((data: Hex) => bigint) | null,
     estimates: [] as { account: unknown; to: string; data: Hex; blockNumber?: bigint }[],
+    /**
+     * otto/mamoru#613: the Safe's owners now (null: the ones it was created with; 'down': unreadable), code at an address other
+     * than the Safe's own answer ('0x': none), and a createSigner whose transaction reverts.
+     */
+    owners: null as Address[] | 'down' | null,
+    code: new Map<string, Hex>(),
+    createOk: true,
   }
   const npmCalls: string[] = []
   /** Canonical block hashes, and the height each one is at. */
@@ -178,7 +189,7 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
       const inRange = (l: { blockNumber: bigint }) => !knobs.rangeFiltered || (l.blockNumber >= (r.fromBlock ?? 0n) && l.blockNumber <= (r.toBlock ?? 0n))
       return knobs.rangeLogsLag ? [] : knobs.safeLogs.filter(inRange).map((l) => ({ blockHash: hashOf(l.blockNumber), ...l }))
     },
-    getCode: async () => (chain.deployed ? '0x01' : undefined),
+    getCode: async (a: { address?: string } = {}) => knobs.code.get(a.address?.toLowerCase() ?? '') ?? (chain.deployed ? '0x01' : undefined),
     getBalance: async ({ address: at }: { address: string }) => (at.toLowerCase() === RELAYER.toLowerCase() ? knobs.relayerWei : at.toLowerCase() === SAFE.toLowerCase() ? chain.safeEth : 0n),
     getTransactionCount: async () => 5,
     readContract: async ({ address: at, functionName, args, blockNumber }: { address: string; functionName: string; args?: readonly unknown[]; blockNumber?: bigint }) => {
@@ -188,6 +199,10 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
         const tick = knobs.twapByPool.has(at.toLowerCase()) ? knobs.twapByPool.get(at.toLowerCase())! : knobs.twapTick
         if (tick === null) throw new Error('execution reverted: OLD')
         return [[0n, BigInt(tick) * 1800n], [0n, 0n]]
+      }
+      if (functionName === 'getOwners') {
+        if (knobs.owners === 'down') throw new Error('HTTP request failed. Status: 503')
+        return knobs.owners ?? owners
       }
       if (functionName === 'nonce') return blockNumber !== undefined && knobs.nonceAt ? knobs.nonceAt(blockNumber) : chain.nonce
       if (functionName === 'balanceOf' && at.toLowerCase() === npm) {
@@ -310,6 +325,13 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
       const hash = toHex(sent.length, { size: 32 })
       onSending?.(0n, { hash, nonce: 4 + sent.length })
       onSent?.(hash)
+      if (tx.to.toLowerCase() === SIGNER_FACTORY.toLowerCase()) {
+        // createSigner: the proxy of the key in the calldata gets code; the Safe's nonce does not move.
+        const call = decodeFunctionData({ abi: signerFactoryAbi, data: tx.data! })
+        if (call.functionName !== 'createSigner') throw new Error(`unexpected factory call ${call.functionName}`)
+        if (knobs.createOk) knobs.code.set(passkeyOwner(call.args[0], call.args[1]).address.toLowerCase(), '0x01')
+        return { hash, receipt: { transactionHash: hash, status: knobs.createOk ? 'success' : 'reverted', blockNumber: 101n, logs: [], gasUsed: 150_000n, effectiveGasPrice: knobs.gasPrice } as unknown as TransactionReceipt }
+      }
       const isDeploy = tx.to.toLowerCase() === factory.to.toLowerCase()
       if (isDeploy) chain.deployed = true
       else if (tx.data && knobs.execOk) chain.nonce++
@@ -323,7 +345,18 @@ export function world(usdc: bigint, cfgExtra: Partial<OperatorConfig> = {}) {
   const cfg = { chainId: 8453, registry: baseRegistry, blockTimeMs: 2_000, live: true, rpcUrl: '', bundlerUrl: '', policy: POLICIES['conservador-live-v2']!, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, ...cfgExtra } satisfies OperatorConfig
   const op = new Operator(cfg, client, relayer, store)
   ;(op as unknown as { retryMs: number }).retryMs = 0
-  return { op, chain, sent, knobs, factory, state, npmCalls, saves: () => saves }
+  /** otto/mamoru#613: the operator started again from the state file the first one wrote, over the same chain. */
+  const restart = (extra: Partial<OperatorConfig> = {}) => {
+    const dir = mkdtempSync(join(tmpdir(), 'mamoru-owner-world-'))
+    const written = new StateStore(dir)
+    Object.assign(written.state, state)
+    written.save()
+    const read = new StateStore(dir)
+    const next = new Operator({ ...cfg, ...extra }, client, relayer, read)
+    ;(next as unknown as { retryMs: number }).retryMs = 0
+    return { op: next, state: read.state }
+  }
+  return { op, chain, sent, knobs, factory, state, npmCalls, saves: () => saves, restart }
 }
 
 function der(r: bigint, s: bigint): Uint8Array {

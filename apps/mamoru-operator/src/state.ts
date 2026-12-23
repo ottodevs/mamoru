@@ -141,8 +141,10 @@ export type ArmedActivation = {
   opId: string
   tx: SafeTx
   safeTxHash: Hex
-  /** Owner signature (SafeWebAuthnSharedSigner contract signature) over safeTxHash. */
+  /** Owner signature (contract signature of the passkey's Safe owner: the shared signer, or `signer`'s proxy) over safeTxHash. */
   signature: Hex
+  /** otto/mamoru#613: the key that approved it and what it signed as; absent: the creation passkey, as the shared signer. Checked against the Safe's owners again when it runs. */
+  signer?: { x: Hex; y: Hex; kind: 'shared' | 'proxy' }
   /** The grants this tx enables, with their permissionIds. */
   grants: StoredGrant[]
   /** otto/mamoru#231: the account's own Safe on another chain this activation provisions (a v6 Start armed for its deposit). */

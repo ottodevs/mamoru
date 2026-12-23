@@ -10,10 +10,11 @@
 // builds the one transaction, holds it for a few minutes under a prepare id, and on submit sends exactly that with the
 // passkey's signature over its hash. Every answer about the guardian is read from chain.
 import { randomBytes } from 'node:crypto'
-import { decodeFunctionResult, getAddress, isAddress, isAddressEqual, keccak256, pad, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
+import { getAddress, isAddress, isAddressEqual, keccak256, pad, toHex, type Hex, type PublicClient, type TransactionReceipt } from 'viem'
 import type { Address, OwnerSignature } from '@mamoru/domain'
 import { address, safeAbi, type Registry } from '@mamoru/registry'
-import { browserOwnerSignature, verifyOwnerSignature } from '@mamoru/account/live'
+import { approvalSignature, createSignerCall, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
+import { execCall, resolveApprover, type Approver } from './approver.ts'
 import { execTransactionData, type SafeTx } from '@mamoru/account/safe'
 import { BackupOwnerError, safeTxHashOf, SENTINEL, verifyBackupProof, type BackupProof, type SafeTarget } from '@mamoru/account/backup-owner'
 import {
@@ -98,7 +99,13 @@ export type GuardianRelayDeps = {
   now?: () => number
 }
 
-export type GuardianAccount = { accountKey: string; safe: Address; webauthn: { x: bigint; y: bigint } }
+export type GuardianAccount = {
+  accountKey: string
+  safe: Address
+  webauthn: { x: bigint; y: bigint }
+  /** otto/mamoru#613: the key that approves, when the account may approve with any of its passkeys. Absent: `webauthn`, the creation passkey. */
+  approver?: { x: bigint; y: bigint }
+}
 
 /** The guardian of a setup: a plain address that is not reserved, the Safe, the module or the passkey signer. */
 export function parseGuardian(raw: unknown, safe: Address, registry: Registry): Address {
@@ -125,6 +132,13 @@ export class GuardianRelay {
 
   private read(safe: Address): Promise<GuardianRead> {
     return readGuardian(this.deps.client as unknown as GuardianClient, safe, this.deps.registry)
+  }
+
+  /** Spec 018 RC-03, RC-05: the signer of this transaction, an owner of the Safe as just read; `create`: its proxy has no code here yet. */
+  private async signerOf(account: GuardianAccount, owners: readonly Address[]): Promise<Approver> {
+    const c = await resolveApprover(this.deps.client, account.webauthn, account.approver, owners, this.deps.registry)
+    if (c.refusal) refuse(c.refusal.status, c.refusal.code, c.refusal.message)
+    return c as Approver
   }
 
   /** The guardian state of the account's Safe on this chain, read now. */
@@ -158,9 +172,10 @@ export class GuardianRelay {
     const read = await this.read(account.safe)
     if (read.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
     if (read.kind === 'none') refuse(409, 'GUARDIAN_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
+    const signer = read.kind === 'safe' ? (await this.signerOf(account, read.owners)).signer : null
     await this.checkProof(account.safe, guardian, body, read.kind === 'safe' ? read.owners : [])
     const target: SafeTarget = { chainId: this.deps.chainId, safe: account.safe, role: 'home' }
-    const [step] = planGuardian([target], [read], guardian, this.deps.registry)
+    const [step] = planGuardian([target], [read], guardian, this.deps.registry, signer?.address)
     if (!step || step.kind === 'present') refuse(409, 'GUARDIAN_PRESENT', 'this recovery file is already the guardian here')
     if (step!.kind === 'blocked') refuse(409, 'GUARDIAN_BLOCKED', `nothing can be set up here (${step!.reason})`)
     if (step!.kind !== 'setup') refuse(409, 'GUARDIAN_BLOCKED', 'nothing can be set up here')
@@ -175,6 +190,7 @@ export class GuardianRelay {
     if (read.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
     const r = safeOf(read)
     if (!r || !r.request) refuse(409, 'NO_RECOVERY_PENDING', 'no recovery is waiting on this account')
+    await this.signerOf(account, r!.owners)
     const tx = cancelRecoveryTx(r!.nonce, this.deps.registry)
     return this.hold(account, 'cancel', null, tx, safeTxHashOf(account.safe, this.deps.chainId, tx), {})
   }
@@ -191,6 +207,7 @@ export class GuardianRelay {
     if (read.kind === 'unread') refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was prepared, try again in a minute')
     const r = safeOf(read)
     if (!r) refuse(409, 'GUARDIAN_SAFE_NOT_DEPLOYED', 'this Safe is not created yet: nothing to sign here')
+    await this.signerOf(account, r!.owners)
     const prev = prevGuardianOf(r!.guardians, guardian)
     if (!prev) refuse(409, 'GUARDIAN_ABSENT', 'this recovery file is not on your account')
     if (r!.request) refuse(409, 'RECOVERY_PENDING', 'a recovery is waiting on this account: cancel it first')
@@ -241,16 +258,20 @@ export class GuardianRelay {
           ? !!held.prev && held.remaining !== undefined && isRevokeGuardianOnly(held.tx, held.prev, held.guardian!, held.remaining, this.deps.registry)
           : isCancelRecoveryOnly(held.tx, this.deps.registry)
     if (!same || safeTxHashOf(account.safe, this.deps.chainId, held.tx) !== held.safeTxHash) throw new Error('guardian: the held transaction changed')
+    // Which owner the approving passkey is depends on the Safe's owners now (spec 018 RC-03): read before its signature is checked.
+    const unread = () => refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was sent, try again in a minute')
+    const early = account.approver ? (safeOf(await this.read(account.safe)) ?? unread()) : null
+    const { signer, create } = await this.signerOf(account, early?.owners ?? [])
     let signature: Hex
     try {
-      signature = browserOwnerSignature(body, held.safeTxHash, this.deps.registry)
+      signature = approvalSignature(body, held.safeTxHash, signer, this.deps.registry)
     } catch {
       refuse(400, 'BAD_SIGNATURE', 'the passkey signature could not be read')
     }
     // The passkey's own check must say yes, or nothing is sent.
-    if (!(await verifyOwnerSignature(signature!, held.safeTxHash, account.webauthn, this.deps.registry))) refuse(400, 'BAD_SIGNATURE', 'the passkey signature does not match this account and transaction')
-    const before = safeOf(await this.read(account.safe))
-    if (!before) refuse(503, 'GUARDIAN_READ_UNAVAILABLE', 'your Safe could not be read just now: nothing was sent, try again in a minute')
+    if (!(await verifyApproval(signature!, held.safeTxHash, signer, this.deps.registry))) refuse(400, 'BAD_SIGNATURE', 'the passkey signature does not match this account and transaction')
+    const before = early ?? safeOf(await this.read(account.safe))
+    if (!before) unread()
     if (action === 'setup' && setupHolds(before!, held.guardian!)) return this.done(action, account, before!)
     if (action === 'cancel' && !before!.request) return this.done(action, account, before!)
     const gone = (x: Extract<GuardianRead, { kind: 'safe' }>) => !x.guardians.some((g) => isAddressEqual(g, held.guardian!))
@@ -260,7 +281,8 @@ export class GuardianRelay {
     // A trusted Safe is read again right before the send: its owners or modules may have changed since the prepare.
     if (action === 'setup' && held.safeGuardian) await this.checkSafeGuardian(account.safe, held.guardian!, before!.owners)
     const exec = execTransactionData(held.tx, signature!)
-    await this.simulate(account.safe, exec)
+    await this.simulate(account.safe, exec, create)
+    if (create) await this.createSigner(create)
     let sent: { hash: Hex; receipt: TransactionReceipt } | null = null
     onSend?.({ guardian: held.guardian, nonce: held.tx.nonce })
     try {
@@ -359,15 +381,24 @@ export class GuardianRelay {
   }
 
   /** execTransaction must return true when the relayer calls it now; a revert or false refuses before anything is paid. */
-  private async simulate(safe: Address, data: Hex): Promise<void> {
+  private async simulate(safe: Address, data: Hex, create: ApprovingSigner | null): Promise<void> {
     let ok = false
     try {
-      const r = await this.deps.client.call({ account: this.deps.relayer(), to: safe, data })
-      ok = !!r.data && (decodeFunctionResult({ abi: safeAbi, functionName: 'execTransaction', data: r.data }) as boolean) === true
+      const ask = execCall(safe, data, create, this.deps.registry)
+      ok = ask.ok((await this.deps.client.call({ account: this.deps.relayer(), to: ask.to, data: ask.data })).data)
     } catch {
       ok = false
     }
     if (!ok) refuse(400, 'GUARDIAN_SIMULATION_FAILED', 'your Safe would not accept this signature now: nothing was sent')
+  }
+
+  /** otto/mamoru#613: the approving passkey's proxy, before the transaction it signs. It changes nothing on the Safe. */
+  private async createSigner(signer: ApprovingSigner): Promise<void> {
+    const sent = await this.deps.send(createSignerCall(signer.webauthn, this.deps.registry)).catch((e) => {
+      console.error('[guardian] createSigner:', e instanceof Error ? e.message.split('\n')[0] : String(e))
+      return null
+    })
+    if (sent?.receipt.status !== 'success') refuse(502, 'SIGNER_CREATE_FAILED', 'this did not go through; nothing changed, try again')
   }
 
   private sweep(): void {

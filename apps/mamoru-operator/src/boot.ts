@@ -1247,6 +1247,8 @@ export async function bootOperator(o: BootOptions) {
     // otto/mamoru#508: the add of a backup owner follows the home to the account's Safe on Ethereum, through BridgeOut.
     if (chainId === BASE_CHAIN_ID) operator.siblingBackup = bo.backupPort()
     bo.siblingInScope = (ctx) => operator.siblingInScope(ctx)
+    // otto/mamoru#613: the passkey that approves on Ethereum is the one the request names, under the same flag as on Base.
+    bo.approverOf = (ctx) => operator.approverOf(ctx)
     operator.siblingHoldingsUsdc = (ctx) => bo.siblingHoldingsUsdc(ctx)
     // otto/mamoru#348 (A1): the home's announceReady to its sibling goes from its own session on Base (lane 1), and is read back there.
     if (chainId === BASE_CHAIN_ID && oneAuth) bo.home = { announce: (accountKey, onSigned) => operator.announceSiblingHome(accountKey, onSigned), outcome: (op) => operator.lane1Outcome(op) }
