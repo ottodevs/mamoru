@@ -26,6 +26,8 @@ Balances are test USDC.
 | RCS-11 | a Safe whose one owner is K3's proxy | the account's context is rebuilt | the address is still the one K1 derives; K3 approves, K1 does not | RC-01, RC-03 |
 | RCS-12 | K1 was removed on chain by K2; K1 has an open session | K1 uses the session, then signs in | both refused, with the answer and the work of an unknown credential | RC-09 |
 | RCS-13 | one credential is a second passkey of an account and named by another | it signs in | refused for both | RC-09 |
+| RCS-15 | no provider answers | K1, a removed K1 and an unknown credential sign in | the same "try again" for the three | RC-09 |
+| RCS-16 | K1 was replaced by a recovery and is added again | K1 approves | its proxy signs; it executes | RC-03 |
 | RCS-14 | K1 and K2 sign in one after the other, each with its own counter | several times | neither is refused for the other's counter | RC-09 |
 
 ## The file
@@ -46,16 +48,16 @@ Balances are test USDC.
 
 | Id | Given | When | Then | Accepts |
 |---|---|---|---|---|
-| RCS-30 | home only, K1 lost | F opens once, K3 is made, 7 days pass | K3 is the one owner, signs in and **withdraws** | RC-20, RC-31, RC-32 |
+| RCS-30 | home only, K1 lost | F opens once, K3 is made, 7 days pass | K3 is the one owner, signs in and **withdraws** | RC-31, RC-32 |
 | RCS-31 | home, sibling, design-C Safe | the same | three requests from one opening; three Safes owned by K3; K3 approves on each | RC-20 to RC-24, RC-30 to RC-32 |
 | RCS-32 | home and V4 remote | the same | one request, on the home; owner-move brings the Monad money home with no approval; the account is bound without waiting for it | RC-22, RC-35 |
-| RCS-33 | F is guardian on the home and not on the sibling | start | nothing is sent on any network; the sibling is named; it starts only if the person leaves it out by name | RC-22, RC-23 |
+| RCS-33 | F is guardian on the home and not on the sibling | start | nothing is sent on any network; the sibling is named. The person leaves it out by name: the home starts, and it ends split | RC-21, RC-22, RC-31 |
 | RCS-34 | the Monad provider fails after the Base send | the provider comes back | the kept request is sent without the file; the date is the later one | RC-23, RC-24 |
 | RCS-35 | the text or one hash names another owner or another Safe | the browser is asked to sign | the browser refuses; it signs only what it built | RC-21 |
 | RCS-36 | an address with no file, one with, and one that does not exist | the public routes are called with no proof, and with a valid proof by a random key | the same answer in the six cases | RC-25 |
 | RCS-37 | a third party deploys a Safe at the account's address on Ethereum, before the start and during the wait | the recovery runs | it starts, finishes and binds; that Safe is reported | RC-10, RC-22, RC-31 |
-| RCS-38 | a Worker that leaves the Monad Safe out of the list | submit | the Monad operator refuses and nothing is sent | RC-22 |
-| RCS-39 | the Monad operator cannot store its request | submit | the Base operator drops its own; nothing is sent | RC-23 |
+| RCS-38 | a Worker that leaves the Monad Safe out of the text, or names it as left out while it holds F, and never calls the Monad operator | submit | the Base operator refuses and nothing is sent | RC-22 |
+| RCS-39 | the Monad operator cannot store its request | submit | nothing is sent. The same when the message to drop is lost: the stored request expires | RC-23 |
 
 ## Cancel and finish
 
@@ -63,12 +65,15 @@ Balances are test USDC.
 |---|---|---|---|---|
 | RCS-40 | three requests wait | the owner cancels on the home and stops there | nothing is finalized by Mamoru; two cancels are offered | RC-26, RC-27 |
 | RCS-41 | the same | someone finalizes the sibling themselves | the state says so; an alert goes out; the account is not "recovered" | RC-27, RC-31 |
-| RCS-42 | a request started straight on chain on Monad only | the watch runs | the banner shows it and its cancel works, with every flag off | RC-26 |
+| RCS-42 | a request started straight on chain on Monad only; K1 is lost, K2 is an owner | the watch runs | the banner shows it and K2 cancels it, with every flag off | RC-26 |
 | RCS-43 | the home finalized, Ethereum fails to send | passes of the tick | it is retried; meanwhile K3 withdraws and stops on the home and owner changes stay locked | RC-30, RC-32, RC-34 |
 | RCS-52 | a cancel lands on Monad and its message to Base is lost | the wait ends | the home is not finalized: the read of Monad shows it | RC-27, RC-30 |
-| RCS-53 | the home finalized; K2 cancels on Ethereum | passes of the tick | the lock of the rest is released; Ethereum shows as left behind and is recovered alone to K3 | RC-27, RC-37 |
+| RCS-53 | the home finalized; K2 cancels on Ethereum | passes of the tick | Monad still finalizes; the account is split and the lock released; Ethereum is recovered alone to the home's owners, two of them if K2 was added since | RC-27, RC-31, RC-32, RC-37 |
 | RCS-54 | the Monad request never landed; the owner cancels on Base | the owner closes it | one transaction moves the nonce on Monad; the kept request is deleted; the lock is free | RC-28 |
 | RCS-55 | the owner cancels and adds a signer within one pass of the tick | the tick runs | cancelled, not `taken`; the lock is free | RC-38 |
+| RCS-57 | the Monad request never landed and F is removed there | the tick runs, then a new file is set up | the kept request is deleted, the lock is free, the new file goes in and the old one is refused | RC-14, RC-28 |
+| RCS-58 | the Monad request can never be sent, before the home finalizes | passes of the tick | the attempt ends, the cancels are offered, no Safe stays locked | RC-27 |
+| RCS-59 | a Worker that names another owner while Ethereum is recovered alone | the browser is asked to sign | refused | RC-37 |
 | RCS-56 | the owners after the wait are not the ones asked for, and none is a signer of the account | the tick runs | shown as held by others; an alert goes out | RC-38 |
 | RCS-44 | a reorg drops the home's finalize | the tick runs | neither home ready nor bound until a finalized block shows K3; K1 still signs in | RC-31, RC-33 |
 | RCS-45 | home ready, K3 has not signed in yet; K1 has an open session, a support link and an armed approval | K1 uses each | the session is refused, the link is spent, the approval is gone | RC-33 |
@@ -76,7 +81,7 @@ Balances are test USDC.
 | RCS-47 | bound | the Security panel | F is guardian on every Safe; a second signing method is asked for | RC-36 |
 | RCS-48 | bound, no Safe on Ethereum, first set-up without F | the person looks for a deposit address there | none is offered, with the reason | RC-40, RC-41 |
 | RCS-49 | the account was created with F in its set-up; no sibling yet; bound | a sibling is wanted | it is deployed, recovered alone with F to K3 and funded only after its own 7 days | RC-37, RC-40 |
-| RCS-50 | Mamoru is down | the static page runs with F and a funded wallet | the recovery starts and finishes on the three networks, V4 remote included; Mamoru comes back, K3 is linked and approves | RC-51 |
+| RCS-50 | Mamoru is down | the static page runs with F and a funded wallet | the recovery starts and finishes on the three networks, V4 remote included; Mamoru comes back, K3 is linked and approves. On another account K2, one owner of two, asks to be linked: refused | RC-51 |
 | RCS-51 | `guardian_recovery` goes off with an attempt open | a new recovery is asked for, and the owner cancels | nothing new is relayed; the cancel works, stops the other networks and the kept requests are deleted | RC-50, RC-26, RC-23 |
 
 ## People

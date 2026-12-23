@@ -14,12 +14,12 @@ E. the recovery on every Safe → F. screens and the static page. D is not offer
 
 Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the key every check verifies.
 
-- `packages/account/live`: `LiveAccount` keeps `webauthn` for the derivation. A new `ApprovingSigner` is one of
-  `{ kind: 'shared', key }` or `{ kind: 'proxy', key, address }`. It is always built from the key: `shared` only when the
-  key is the creation key, otherwise `passkeyOwner(x, y)`.
+- `packages/account/live`: `LiveAccount` keeps `webauthn` for the derivation. A new `ApprovingSigner` is one of `{
+  kind: 'shared', key }` or `{ kind: 'proxy', key, address }`. It is always built from the key and the Safe's owners on
+  chain: `shared` for the creation key when the shared signer is an owner, otherwise `passkeyOwner(x, y)`.
 - One function makes the Safe signature for a browser assertion and one checks it, both taking an `ApprovingSigner`.
-  They replace the direct uses of `browserOwnerSignature` and `verifyOwnerSignature`. The bytes for a proxy are those of
-  `browserPasskeyOwnerSignature`, already tested on forks.
+  They replace the direct uses of `browserOwnerSignature` and `verifyOwnerSignature`. The bytes for a proxy are those
+  of `browserPasskeyOwnerSignature`, already tested on forks.
 - `decodeOwnerSignature` accepts the signer it is told to expect, not only the shared one. The stored approval of an
   armed activation goes through it (`operator.ts:7004`).
 - `packages/domain`: `OwnerSignature` gains `credentialId` (optional while old clients exist: absent means the creation
@@ -31,18 +31,19 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
   before it is executed.
 - After a recovery the shared signer is no longer an owner. A signature by the creation passkey then fails RC-03 with
   its own code, instead of a revert on chain.
-- The proxy's code: `createSignerCall` joins the approval through Multicall3 when the proxy has none. Where the approval
-  cannot be wrapped it runs first, after a simulation of the approval with the proxy's code as a state override.
-  Multicall3 reports success for a call to an address with no code, so the factory is checked on its own at prepare,
-  send and finalize. `signerFactoryDeployed(registry)` decides RC-05 at prepare.
+- The proxy's code: `createSignerCall` joins the approval through Multicall3 when the proxy has none. Where the
+  approval cannot be wrapped it runs first, after a simulation of the approval with the proxy's code as a state
+  override. Multicall3 reports success for a call to an address with no code, so the factory is checked on its own at
+  prepare, send and finalize. `signerFactoryDeployed(registry)` decides RC-05 at prepare.
 - Gas: a proxy check costs more than the shared signer by one delegatecall. `estimateGas` with `approved` hashes
   (`operator.ts:4631`) must use the approving signer's address as `owner`.
 
 ## B. Worker and browser (RC-02, RC-07 to RC-09)
 
-- `api/auth/routes.ts`: one lookup over the creation passkeys, `second_passkeys` and the recoveries, then one read of the
-  home's owners whatever was found (a fixed address when nothing was), then `verifyOwner`. The answer is decided at the
-  end. The 10-minute cache of the owner check goes: a removal clears it.
+- `api/auth/routes.ts`: one lookup over the creation passkeys, `second_passkeys` and the recoveries, then one read of
+  the home's owners whatever was found (a fixed address when nothing was), then `verifyOwner`. The answer is decided at
+  the end. The 10-minute cache of the owner check is removed. Two providers; when neither answers, one retry answer for
+  every credential.
 - A credential named twice in any of the three tables is refused; `credentialFree` and `ownCredentialState` look at
   `second_passkeys` too. Each credential has its own sign counter, verified mark and backup flags.
 - `accounts` gains `session_epoch`, a number the cookie carries. A cookie with a lower one is refused before it is
@@ -57,24 +58,22 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
 
 ## C. Home ready and bound (RC-31 to RC-38)
 
-- `RecoveryRecord.state` gains `home_ready` and `bound`. `tickGuardianRecoveries` keeps reading a `done` or `taken` record
-  instead of skipping it, moves it when finalized blocks say so, and releases the owner-set lock at `bound`
-  (`operator.ts:2165`).
+- `RecoveryRecord.state` gains `home_ready`, `bound` and `split`. `tickGuardianRecoveries` keeps reading a `done` or
+  `taken` record instead of skipping it, moves it when finalized blocks say so, and releases the owner-set lock at
+  `bound` or `split` (`operator.ts:2165`).
 - The operator is the only one that decides. It tells the Worker of both states, again until it is acknowledged. The
   Worker stops writing `bound_at` from a read of its own at `latest`; the column keeps the operator's `home_ready`.
 - `recoveredAccount` stops putting the new key in the `passkey_*` fields of the account row: the creation key and the
   approving key are two fields.
 - In `advance()` the nonce is read before the owners (RC-38).
-- `AccountContext.owners` stays the creation set (it derives the address). Paths that mean "the owners now" already read
-  the chain (`homeOwnersOnChain`); the phase lists every use of `ctx.owners` and `ctx.passkey` and marks each one as
-  derivation or as current owner. Two that matter: `boundOwners` for V4 and the owner-move target.
-- Owner-move for V4 starts from the same signal as an added signer: the home's owners differ from the bound ones. It runs
-  under the recovery's lock, and `bound` does not wait for it.
+- `AccountContext.owners` stays the creation set (it derives the address). Paths that mean "the owners now" already
+  read the chain (`homeOwnersOnChain`); the phase lists every use of `ctx.owners` and `ctx.passkey` and marks each one
+  as derivation or as current owner. Two that matter: `boundOwners` for V4 and the owner-move target.
+- Owner-move for V4 starts from the same signal as an added signer: the home's owners differ from the bound ones. It
+  runs under the recovery's lock, and `bound` does not wait for it.
 - Dropped at home ready: `armed`, prepared transactions, the kept nonce-0 signature of a V4 remote (its money is moved
   first when the remote is not deployed). `session_epoch` goes up, open support links are spent, `second_passkeys` and
   `account_owner_sets` are rewritten from the chain's set.
-- A creation passkey added again after a recovery signs through its proxy, as any other: `shared` is for an owner set
-  that holds the shared signer.
 
 ## D. The file on every Safe (RC-10 to RC-15)
 
@@ -82,12 +81,13 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
   only.
 - Ethereum: the Base operator relays it, with the port the second signer uses (`siblingBackup`). Monad: the Monad
   operator, through `RemotePeer`. For a V4 remote `remoteGuardian` prepare and submit exist and have no client.
-- `guardianGate` stops refusing when each other Safe has a relay that can take the guardian, and only for accounts with
-  `guardian_recovery` (RC-13). It reads the guardian of each Safe on chain instead of `ctx.guardian`, which today refuses
-  a second set-up after a removal. State `guardian` becomes a list per Safe.
+- `guardianGate` stops refusing when each other Safe has a relay that can take the guardian and every operator reports
+  the capability of E, never on the flag alone (RC-13). It also looks at a remote named at creation, as `recoveryGate`
+  does. It reads the guardian of each Safe on chain instead of `ctx.guardian`, which today refuses a second set-up
+  after a removal. State `guardian` becomes a list per Safe.
 - Accounts with a remote named at creation and the file on the home only are found with a query and shown as "1 of 2".
-- A sibling set up after the file: the guardian calls go in the same Safe transaction as the sibling's own set-up, so no
-  money reaches it before (RC-13). Its deployment without that transaction leaves it unfunded.
+- A sibling set up after the file: the guardian calls go in the same Safe transaction as the sibling's own set-up, so
+  no money reaches it before (RC-13). Its deployment without that transaction leaves it unfunded.
 
 ## E. The recovery on every Safe (RC-20 to RC-28, RC-30, RC-37)
 
@@ -101,21 +101,25 @@ written, so an older version keeps the lock after a rollback.
 2. **Proof.** The file signs `(domain, account, guardian, server nonce, time)`. The Worker reads the home's guardian on
    chain and compares it with the signer. Only then does it answer with the targets, their nonces and the Safes left
    out.
-3. **Targets.** Each operator lists its Safes from its own state: home, Ethereum sibling, design-C Safe. The Worker joins
-   them. At submit each operator reads the full list in the signed text and refuses one that lacks a Safe it knows.
-4. **Sign.** `recoveryRequestMessage` has one line per target. The browser builds it and the EIP-712 data of each request
-   from the owner it derived itself, and signs with `signTypedData`. A file held in a wallet asks once per signature.
+3. **Targets.** Each operator lists its Safes from its own state: home, Ethereum sibling, design-C Safe. The home's
+   operator asks the others through `RemotePeer` and joins them, at prepare and again at submit. It compares the signed
+   text with that list (RC-22); each operator does the same with its own part.
+4. **Sign.** `recoveryRequestMessage` has one line per target. The browser builds it and the EIP-712 data of each
+   request from the owner it derived itself, and signs with `signTypedData`. A file held in a wallet asks once per
+   signature.
 5. **Preflight, stage, send.** Every target runs `checked` and an `eth_call`. Then every operator stores its signed
-   requests and its lock. If one cannot, the others drop theirs. Only then is anything sent, each after its own check.
+   requests as `staged`, with its lock. The home's operator moves them to `sending` with one message each; a `staged`
+   record is never retried and is dropped, with its lock, when no message came in 10 minutes. If one operator cannot
+   store, no message goes out. Each send runs after its own check.
 6. **Retry.** A record in `sending` whose transaction is pending nowhere is checked, simulated and sent again, with
-   growing pauses. A refusal that cannot change (another guardian, nonce spent) stops it and is shown.
+   growing pauses. A refusal that cannot change (another guardian, nonce spent) stops it: RC-27.
 7. **Cancel.** `prepareCancelRecovery` takes a target. The banner lists the Safes with a request waiting
-   (`recovery-watch.ts` already reads each chain) and runs the cancels one after another. For a request that never landed,
-   Multicall3 sends the kept request and the owner's `cancelRecovery` together (RC-28).
-8. **Finalize.** Before each one, the reads of RC-30, made by the operator that finalizes: a message from another operator
-   makes it faster, never decides. Home, then the rest; the rest only after the home shows the new proxy.
-9. **One Safe alone.** The same steps with one target and the home's current owner as new owner (RC-37). The passkey may
-   already belong to the account, and there is no home attempt to wait for.
+   (`recovery-watch.ts` already reads each chain) and runs the cancels one after another. For a request that never
+   landed, Multicall3 sends the kept request and the owner's `cancelRecovery` together (RC-28).
+8. **Finalize.** Before each one, the reads of RC-30, made by the operator that finalizes: a message from another
+   operator makes it faster, never decides. Home, then the rest; the rest only after the home shows the new proxy.
+9. **One Safe alone.** Steps 2 to 8 with one target. Step 1 is skipped: the new owners are the home's, read by the
+   browser from a public RPC and by the operator at a finalized block (RC-37). There is no home attempt to wait for.
 
 With the flag off, steps 1 to 6 and 8 refuse; the tick, the cancels and the deletion of kept requests go on. During the
 deploy window the Base operator accepts the old text for one target.
@@ -129,14 +133,14 @@ deploy window the Base operator accepts the old text for one target.
   the page, signs, sends from the person's wallet and finalizes later. It shares its code with
   `packages/account/guardian`. It includes V4 remotes. It checks the factory before each send, and has no third-party
   script, a strict content policy and a published hash.
-- Linking a passkey back after it (RC-51): a signed challenge, `passkeyOwner(x, y)` among the home's owners at a finalized
-  block, then the operator's record and the Worker's row as in C.
+- Linking a passkey back after it (RC-51): a signed challenge, `passkeyOwner(x, y)` as the home's only owner with
+  threshold 1 at a finalized block, then the operator's record and the Worker's row as in C.
 
 ## Data
 
-- A needs none. B adds `session_epoch` and the per-credential columns of `second_passkeys`. D adds the per-Safe state of
-  the file. E adds the attempt id and targets to `guardian_recovery_challenges`. One D1 migration per phase that needs
-  it, additive.
+- A needs none. B adds `session_epoch` and the per-credential columns of `second_passkeys`. D adds the per-Safe state
+  of the file. E adds the attempt id and targets to `guardian_recovery_challenges`. One D1 migration per phase that
+  needs it, additive.
 - Operator state: records per target beside the old field, which the previous version reads (it keeps the lock).
 
 ## Deploy order
