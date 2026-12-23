@@ -16,13 +16,15 @@ touch who can sign, sign in or recover), recorded with `bun run verdict`.
   two passkey findings of #592, as a pull request of their own; then sign-in, `session_epoch`, `signOwnerTx` and
   the list per network in `GET .../guardian`. All of it behind `second_passkey_live`, off until the first gate. Must not: tell an unknown credential
   from a wrong one.
-- **T3 Home ready and bound.** RC-31 to RC-34, RC-38. RCS-30, RCS-44 to RCS-46, RCS-55, RCS-56. The states, the lock,
-  the message to the Worker, the sessions and what is dropped. Accounts with one Safe. Must not: change `ctx.owners` or
-  `ctx.passkey`, or let the Worker bind by itself.
+- **T3 Home ready and bound.** RC-31 to RC-34, RC-38, and of RC-40 the refusal: on a network with no Safe yet the lost
+  passkey approves nothing and no Safe is set up from the old owners. RCS-30, RCS-44 to RCS-46, RCS-55, RCS-56, RCS-65,
+  RCS-66. The states, the lock, the message to the Worker, the sessions and what is dropped. Accounts with one Safe. Must
+  not: change `ctx.owners` or `ctx.passkey`, or let the Worker bind by itself.
 - **T4 The file on every Safe.** RC-10 to RC-15. RCS-20 to RCS-28. Relay on Ethereum and Monad, the client of the V4
   remote's routes, the end of the refusals in `guardianGate`. Offered to no account before T5, and on Monad not before
   T0. Must not: count a partial set-up, or take the recovery away from an account that has it.
-- **T5 The recovery on every Safe.** RC-20 to RC-23, RC-25 to RC-28, RC-30 to RC-32, RC-35 to RC-37, RC-40, RC-41.
+- **T5 The recovery on every Safe.** RC-20 to RC-23, RC-25 to RC-28, RC-30 to RC-32, RC-35 to RC-37, RC-40 (the set-up
+  that holds the guardian, deployed and recovered before any money), RC-41.
   RCS-31 to RCS-43, RCS-47 to RCS-49, RCS-51 to RCS-54, RCS-57 to RCS-59. Three pull requests: records and relays per
   target; the start (proof, targets, sign, stage, send); cancel, finalize and one Safe alone. Must not: send on one
   network before all are checked and stored, or finalize on a message instead of a read.

@@ -2194,6 +2194,21 @@ export class Operator {
     }
   }
 
+  /** otto/mamoru#613: the home's owners now; the ones it was created with while it is not deployed. Null: not read. */
+  homeOwnersNow(ctx: Pick<AccountContext, 'address' | 'owners'>): Promise<readonly Address[] | null> {
+    return ownersNow(this.client, ctx.address as Address, ctx.owners as Address[])
+  }
+
+  /**
+   * otto/mamoru#613 (spec 018 RC-40): the home no longer has an owner it was created with (a recovery, or a removal). A Safe
+   * derived from the creation owners on another network would start with it: whoever holds that signer would own the Safe,
+   * and after a recovery the person would not. Null: not read.
+   */
+  private async homeLostOwner(ctx: Pick<AccountContext, 'address' | 'owners'>): Promise<boolean | null> {
+    const now = await this.homeOwnersNow(ctx)
+    return now && (ctx.owners as Address[]).some((o) => !now.some((n) => isAddressEqual(n, o)))
+  }
+
   /**
    * otto/mamoru#507: true when the home's owners on chain are not, in order, the ones it was created with; null when that
    * cannot be read. Everything derived from the owners (a V4 remote, a V4 sibling's owners hash) is only built while this
@@ -2505,15 +2520,15 @@ export class Operator {
   }
 
   /**
-   * otto/mamoru#613 (spec 018 RC-06): the passkey the account was created with, removed by another one. Refused while the
-   * account has a Safe on Monad (or its policy gives it one): that Safe follows the home's owners, and there no passkey but
-   * the first can sign yet (its owner is the shared signer; any other needs a proxy, and Monad has no factory to create it).
-   * The home would lose the first passkey and that Safe would be left with nobody able to approve. The Safe on Ethereum
-   * follows like for any other signer. Without another passkey approving, the relay's own refusal answers, as before.
+   * otto/mamoru#613 (spec 018 RC-06): the passkey the account was created with is not removed yet, whoever approves. A Safe
+   * of the account not created yet has it as an owner by its address, so it would be back there; and on Monad no other
+   * passkey can sign (any other needs a proxy, and there is no factory to create it), so that Safe would be left with nobody
+   * able to approve. The Worker says the same (removalVerdict); it may be an older one, so it is asked here too. T4 and T5
+   * lift it. Without a passkey named (the flag off) the relay's own refusal answers, as before.
    */
-  private firstPasskeyGate(acc: AccountState, live: LiveAccount, owner: unknown): void {
+  private firstPasskeyGate(live: LiveAccount, owner: unknown): void {
     if (!live.approver || typeof owner !== 'string' || owner.toLowerCase() !== address('SafeWebAuthnSharedSigner', this.cfg.registry).toLowerCase()) return
-    if (this.remoteSafe(acc)) throw new HttpError(409, 'SIGNER_NEEDED_REMOTE', 'the first passkey of your account is the only passkey that can sign on your Safe on Monad: it cannot be removed while your account uses that network')
+    throw new HttpError(409, 'SIGNER_FIRST_PASSKEY', 'your first passkey cannot be removed yet: on a network your account has not used so far, your account would still open with it')
   }
 
   private relayFor(target: 'home' | 'remote' | 'sibling'): BackupOwnerRelay {
@@ -2540,7 +2555,7 @@ export class Operator {
       const gate = target === 'home' ? await this.backupGate(acc) : await this.followGate(acc, ctx, target, intended)
       if (gate) throw new HttpError(gate.code === 'BACKUP_READ_UNAVAILABLE' ? 503 : 409, gate.code, gate.message)
       if (target === 'home' && body?.remove !== undefined) {
-        this.firstPasskeyGate(acc, live, body.remove)
+        this.firstPasskeyGate(live, body.remove)
         await this.removalGate(acc)
       }
       return await this.relayFor(target).prepare({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn, approver: live.approver }, body).catch((e) => this.backupRefusal(e))
@@ -2566,7 +2581,7 @@ export class Operator {
       const gate = target === 'home' ? await this.backupGate(acc) : await this.followGate(acc, ctx, target, expected)
       if (gate) throw new HttpError(gate.code === 'BACKUP_READ_UNAVAILABLE' ? 503 : 409, gate.code, gate.message)
       if (target === 'home' && body?.namedRemove !== undefined) {
-        this.firstPasskeyGate(acc, live, body.namedRemove)
+        this.firstPasskeyGate(live, body.namedRemove)
         await this.removalGate(acc)
       }
       // otto/mamoru#508: the home's owners on Base once more, right before the send: a signer removed there since is not sent.
@@ -10521,6 +10536,12 @@ export class Operator {
     if (!buckets.length) return undefined
     if (buckets.length !== 1) throw new Error(`${policy.policyId}: one remote bucket per policy`)
     const b = buckets[0]!
+    // otto/mamoru#613 (spec 018 RC-40): no approval commits to a Safe that would start with an owner the home has lost.
+    if (!acc.remote?.ready) {
+      const lost = await this.homeLostOwner(acc.ctx)
+      if (lost === null) throw new HttpError(503, 'OWNER_CHECK_UNAVAILABLE', 'your Safe could not be read just now: nothing was changed, try again in a minute')
+      if (lost) throw new HttpError(409, 'REMOTE_OLD_OWNERS', `your account on ${chainOf(b.chainId).name} would start with a signer your account no longer has: nothing was changed`)
+    }
     const registry = this.remoteRegistryOf(b.chainId)
     if (acc.remote) {
       if (acc.remote.chainId !== b.chainId || acc.remote.spec.policyId !== b.policyId) throw new HttpError(409, 'REMOTE_SAFE_MISMATCH', "this account's Safe on the other chain runs another policy: nothing was changed")
@@ -10640,7 +10661,9 @@ export class Operator {
   private async provisionRemoteLocked(acc: AccountState, rs: NonNullable<AccountState['remote']>): Promise<void> {
     const peer = this.cfg.remotePeers?.[rs.chainId]
     if (!peer) return
-    const res = await peer.provision(this.remoteContext(acc, rs))
+    // otto/mamoru#613 (spec 018 RC-40): approved before the home lost an owner, and not created yet: it never is, from the old ones.
+    const lost = await this.homeLostOwner(acc.ctx)
+    const res = lost === false ? await peer.provision(this.remoteContext(acc, rs)) : { state: 'pending' as const, code: lost ? 'REMOTE_OLD_OWNERS' : 'OWNER_CHECK_UNAVAILABLE' }
     rs.checkedAt = now()
     if (res.state === 'active') {
       if (res.address.toLowerCase() !== rs.address.toLowerCase()) {

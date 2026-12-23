@@ -1,4 +1,7 @@
 import { describe, expect, spyOn, test } from 'bun:test'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { getAddress, pad, toHex, TransactionNotFoundError, TransactionReceiptNotFoundError, zeroAddress, type Hex, type PublicClient } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { AccountContext, Address } from '@mamoru/domain'
@@ -9,6 +12,7 @@ import { verifyOpsRequest } from '@mamoru/operator-auth'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
+import { BridgeOut } from '../src/bridge-out.ts'
 import { HttpError, Operator, type OperatorConfig } from '../src/operator.ts'
 import type { Relayer } from '../src/relayer.ts'
 import type { AccountState, StateStore } from '../src/state.ts'
@@ -715,6 +719,65 @@ describe('home ready and bound (spec 018 RC-31 to RC-34, RC-38)', () => {
     expect(w.acc.guardianRecovery).toBeUndefined()
     expect([said.length, w.told]).toEqual([1, []])
     expect(w.op.ownerSetLock(ctx.accountKey)).not.toBeNull()
+  })
+
+  test('RCS-65: the record gone, by whichever way it goes, the lost passkey opens no Safe on Ethereum, with approve_any_passkey off too', async () => {
+    const later = getAddress(`0x${'5a80'.repeat(10)}`) as Address
+    const gone: Record<string, () => Promise<ReturnType<typeof world>>> = {
+      'the new passkey is an owner among others': async () => {
+        const w = world({ approveScope: [], chainOwners: [added, K3], finalOwners: [added, K3], moduleNonce: 1n })
+        w.acc.guardianRecovery = { ...record, state: 'done' }
+        await alerts(() => w.op.tickGuardianRecoveries())
+        return w
+      },
+      'a cancel, and the owner changed after it': async () => {
+        const w = world({ approveScope: [], moduleNonce: 1n })
+        w.acc.guardianRecovery = { ...record, state: 'done' }
+        await w.op.tickGuardianRecoveries()
+        w.o.chainOwners = [later]
+        return w
+      },
+      'released by ops': async () => {
+        const w = world({ approveScope: [], chainOwners: [K3], moduleNonce: 1n })
+        w.acc.guardianRecovery = { ...record, state: 'bound' }
+        await alerts(async () => void (await w.op.releaseGuardianRecovery(ctx.accountKey, 'bound to the new owner, checked', true)))
+        return w
+      },
+      'superseded by an owner change, then released': async () => {
+        const w = world({ approveScope: [], chainOwners: [stranger], moduleNonce: 1n })
+        w.acc.guardianRecoveryDone = { ...record, state: 'bound', owner: later }
+        w.acc.guardianRecovery = { ...record }
+        await alerts(async () => {
+          await w.op.tickGuardianRecoveries()
+          expect([w.acc.guardianRecovery?.state, w.acc.guardianRecoveryDone]).toEqual(['taken', undefined])
+          await w.op.releaseGuardianRecovery(ctx.accountKey, 'taken by an owner change, checked', false)
+        })
+        return w
+      },
+    }
+    // Ethereum: no Safe yet, 1 ETH where it will be, and a price.
+    const l1 = {
+      getCode: async () => undefined,
+      getBalance: async () => 10n ** 18n,
+      simulateContract: async () => ({ result: [3_000_000_000n, 0n, 0, 0n] }),
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (functionName === 'latestRoundData') return [1n, 3_000n * 10n ** 8n, 0n, BigInt(Math.floor(Date.now() / 1000)), 1n]
+        throw new Error(functionName)
+      },
+    } as unknown as PublicClient
+    const convert = (w: ReturnType<typeof world>) => {
+      const bo = new BridgeOut(l1, { address: `0x${'7'.repeat(40)}`, send: async () => Promise.reject(new Error('unused')) } as never, mkdtempSync(join(tmpdir(), 'mamoru-rcs65-')), fetch, Date.now, undefined, () => true)
+      bo.approverOf = (c) => w.op.approverOf(c)
+      bo.homeOwnersNow = (c) => w.op.homeOwnersNow(c)
+      return code(bo.prepareConvert(ctx))
+    }
+    for (const [how, run] of Object.entries(gone)) {
+      const w = await run()
+      expect([how, w.acc.guardianRecovery, w.acc.guardianRecoveryDone]).toEqual([how, undefined, undefined])
+      expect([how, await convert(w)]).toEqual([how, 'SIGNER_NOT_OWNER'])
+    }
+    // The same request goes through while the home has the first passkey.
+    expect(await convert(world({ approveScope: [] }))).toBe('OK')
   })
 
   test('a finished recovery no finalized block shows for an hour is reported once', async () => {

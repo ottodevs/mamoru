@@ -288,11 +288,16 @@ try {
     if (url.includes('/v2/messages/')) return Promise.resolve(attestation ? Response.json({ messages: [{ status: 'complete', ...attestation }] }) : Response.json({ error: 'Message not found' }, { status: 404 }))
     return fetch(url, init)
   }
+  /** otto/mamoru#613: the home's owners, which BridgeOut asks for while the Safe on Ethereum is not deployed: the creation ones here. */
+  const withHome = (b: BridgeOut) => {
+    b.homeOwnersNow = async (c) => c.owners as Address[]
+    return b
+  }
   /** A BridgeOut on the operator's own bundler; with `minter`, CCTP is offered and minted on the Base fork. */
   let flag = true
   const make = (o: { now?: () => number; minter?: boolean; bundlerUrl?: string; stateDir?: string; noPaymaster?: boolean } = {}) => {
     const aa = o.noPaymaster ? null : { bundler: o.bundlerUrl ? new L1Bundler(o.bundlerUrl, fetch, L1_BUNDLER_TIMEOUT_MS) : l1Bundler, paymaster: forkPm }
-    const b = new BridgeOut(l1, l1Relayer, o.stateDir ?? dir, fetcher, o.now ?? Date.now, undefined, () => flag, aa, o.minter ? { client: baseClient, relayer: baseRelayer } : null)
+    const b = withHome(new BridgeOut(l1, l1Relayer, o.stateDir ?? dir, fetcher, o.now ?? Date.now, undefined, () => flag, aa, o.minter ? { client: baseClient, relayer: baseRelayer } : null))
     guard = b.bundlerGuard()
     return b
   }
@@ -325,7 +330,7 @@ try {
   check((await code(bo.submit(ctx, browserSignChallenge(pa.safeTxHash, pb.prepareId)))) === 'BAD_SIGNATURE', 'a signature over another prepare\'s userOp: BAD_SIGNATURE')
   check((await l1.getTransactionCount({ address: l1Relayer.address })) === sentBefore, 'the relayer sent nothing for either')
   // The relayer path (#72, no paymaster): the same flag check at submit.
-  const rp0 = new BridgeOut(l1, l1Relayer, mkdtempSync(join(tmpdir(), 'mamoru-e2e-relayer-')), fetcher, Date.now, undefined, () => flag)
+  const rp0 = withHome(new BridgeOut(l1, l1Relayer, mkdtempSync(join(tmpdir(), 'mamoru-e2e-relayer-')), fetcher, Date.now, undefined, () => flag))
   const rpp = await rp0.prepare(ctx)
   flag = false
   check((await code(rp0.submit(ctx, browserSign(rpp)))) === 'BRIDGE_OFF', 'relayer path: flag turned off after prepare: BRIDGE_OFF')
@@ -437,7 +442,7 @@ try {
   for (const [rc, detail, want] of [[-32500, 'AA23 reverted', 'BRIDGE_FAILED'], [-32602, 'already known', 'unconfirmed'], [-32500, 'AA25 invalid account nonce', 'unconfirmed']] as const) {
     const rctx = newAccount(`refused${-rc}`)
     await fund(rctx.address, 100_000_000n)
-    const rbo = new BridgeOut(l1, l1Relayer, mkdtempSync(join(tmpdir(), 'mamoru-e2e-refused-')), fetcher, Date.now, undefined, () => true, { bundler: new Refusing(rc, detail), paymaster: forkPm })
+    const rbo = withHome(new BridgeOut(l1, l1Relayer, mkdtempSync(join(tmpdir(), 'mamoru-e2e-refused-')), fetcher, Date.now, undefined, () => true, { bundler: new Refusing(rc, detail), paymaster: forkPm }))
     const rp = await rbo.prepare(rctx)
     const got = await rbo.submit(rctx, browserSign(rp)).then((v) => v.route?.state ?? 'none', (e) => (e instanceof HttpError ? e.code : 'unexpected'))
     check(got === want && (await usdcAt(rctx.address)) === 100_000_000n, `bundler error ${rc} "${detail}": ${got}, USDC untouched`)
@@ -521,7 +526,7 @@ try {
       return super.send(op)
     }
   }
-  const bbo = new BridgeOut(l1, l1Relayer, mkdtempSync(join(tmpdir(), 'mamoru-e2e-busy-')), fetcher, Date.now, undefined, () => true, { bundler: new Slow(bundler.url, fetch, L1_BUNDLER_TIMEOUT_MS), paymaster: forkPm })
+  const bbo = withHome(new BridgeOut(l1, l1Relayer, mkdtempSync(join(tmpdir(), 'mamoru-e2e-busy-')), fetcher, Date.now, undefined, () => true, { bundler: new Slow(bundler.url, fetch, L1_BUNDLER_TIMEOUT_MS), paymaster: forkPm }))
   guard = bbo.bundlerGuard()
   const [q1, q2] = [await bbo.prepare(b1), await bbo.prepare(b2)]
   const first = bbo.submit(b1, browserSign(q1))
@@ -544,7 +549,7 @@ try {
     })
     bundlers.push(slow)
     const tdir = mkdtempSync(join(tmpdir(), 'mamoru-e2e-timeout-'))
-    const tbo = new BridgeOut(l1, l1Relayer, tdir, fetcher, Date.now, undefined, () => true, { bundler: new L1Bundler(slow.url, fetch, 1_000), paymaster: forkPm })
+    const tbo = withHome(new BridgeOut(l1, l1Relayer, tdir, fetcher, Date.now, undefined, () => true, { bundler: new L1Bundler(slow.url, fetch, 1_000), paymaster: forkPm }))
     tguard = tbo.bundlerGuard()
     const t1 = newAccount('timeout1')
     const t2 = newAccount('timeout2')

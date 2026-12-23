@@ -73,6 +73,20 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
   as derivation or as current owner. Two that matter: `boundOwners` for V4 and the owner-move target.
 - Owner-move for V4 starts from the same signal as an added signer: the home's owners differ from the bound ones. It
   has its own lock, which can be taken while the recovery's is held, and `bound` does not wait for it.
+- A network with no Safe yet (RC-40). The address commits to the creation owners, so a Safe there would start with the lost
+  passkey whatever the home did, and its owners alone do not say who approves:
+  - Ethereum, `BridgeOut.assertHome`: while the Safe has no code, whoever approves must approve on the home too, with the
+    home's owners now. The lost passkey is refused for that and the new one because its proxy is no owner there, so what is
+    at that address waits (RC-41). Asked of the chain, whatever the switches and the operator's record say: a record is
+    dropped at some point, and an owner changed outside Mamoru never had one. A Safe that is there is asked for its own
+    owners and the home is not read. The set-up of a sibling was refused already once the home lost an owner (`siblingAdds`).
+  - Monad, a design-C Safe: `remoteFor` commits to none, and `provisionRemote` asks for none that was approved before, once
+    the home no longer has an owner it was created with. A V4 remote is derived from the home's owners now and needs nothing.
+    Left: a design-C Safe approved before and not created yet has its own row, and the Monad operator does not know its home,
+    so there the creation passkey still approves. Mamoru sends nothing to such a Safe and recovers no account that has one;
+    what is left is money sent to it directly, after an owner change made outside Mamoru.
+  - `firstPasskeyGate`: the operator refuses to remove the creation passkey whoever approves and whatever Safes there are,
+    as the Worker does (RC-06), so no removal through Mamoru leaves an account in this state. T4 and T5 lift it.
 - Dropped at home ready: `armed`, prepared transactions, the kept nonce-0 signature of a V4 remote (its money is moved
   first when the remote is not deployed). `session_epoch` goes up, open support links are spent, `second_passkeys` and
   `account_owner_sets` are rewritten from the chain's set.

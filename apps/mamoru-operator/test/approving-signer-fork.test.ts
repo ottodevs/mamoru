@@ -39,6 +39,7 @@ import { WHALE } from '../../../packages/scenarios/fixtures/world.ts'
 import { PASSKEY_SCALARS, SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { factorySpec, planFactory } from '../../../packages/scenarios/monad/webauthn-factory.ts'
 import { SIGNER_CREATE_GAS } from '../src/approver.ts'
+import type { BackupOwnerRelay } from '../src/backup-owner.ts'
 import { ACROSS_SPOKE_POOL, BridgeOut, USEROP_VERIFY_GAS, type Fetch } from '../src/bridge-out.ts'
 import { GuardianRelay } from '../src/guardian.ts'
 import { GuardianRecoveryRelay } from '../src/guardian-recovery.ts'
@@ -354,7 +355,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
       expect(await refusal(op.prepareTransfer(by(two, K2), { to: SINK, amountUsdc: '1000000' }))).toBe('SIGNER_NOT_OWNER')
       expect(await refusal(op.prepareCancelRecovery(by(two, K2)))).toBe('NO_RECOVERY_PENDING')
       expect(await refusal(op.prepareGuardianRemove(by(two, K2), { guardian: file.address }))).toBe('SIGNER_NOT_OWNER')
-      expect(await refusal(op.prepareBackupOwner(by(two, K2), { remove: SHARED }))).toBe('SIGNER_NOT_OWNER')
+      expect(await refusal(op.prepareBackupOwner(by(two, K2), { remove: SHARED }))).toBe('SIGNER_FIRST_PASSKEY')
       expect(await sends()).toBe(before)
       await withdraw(two, K1)
     },
@@ -362,18 +363,21 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
   )
 
   test(
-    'RC-06: K2 removes the passkey the account was created with; K1 approves nothing from then on, and K2 everything',
+    'RC-06: the passkey the account was created with is not removed through Mamoru; gone from the Safe, it approves nothing and K2 everything',
     async () => {
       const lost = context([SHARED, P2], salt + 3n)
       await f.lab.whaleTransfer('USDC', WHALE, lost.address as Address, 5_000_000n)
       await withdraw(lost, K2)
       await addWallet(lost, K2)
       const { ownerTx } = await op.prepareTransfer(lost, { to: SINK, amountUsdc: '1000000' })
-      // K1 cannot remove itself, nor sign the removal K2 prepared.
-      expect(await refusal(op.prepareBackupOwner(lost, { remove: SHARED }))).toBe('SIGNER_REMOVE_SELF')
-      const p = await op.prepareBackupOwner(by(lost, K2), { remove: SHARED })
-      expect(await refusal(op.submitBackupOwner(lost, { ...assertion(p, K1), namedRemove: SHARED } as never))).toBe('SIGNER_REMOVE_SELF')
-      await removeOwner(lost, K2, SHARED)
+      for (const k of [K1, K2]) expect(await refusal(op.prepareBackupOwner(by(lost, k), { remove: SHARED }))).toBe('SIGNER_FIRST_PASSKEY')
+      // Outside Mamoru: the owners' own transaction, which the relay builds and sends here without the operator's gate.
+      const relay = (op as unknown as { backupOwnerRelay(): BackupOwnerRelay }).backupOwnerRelay()
+      const { live } = op.account(by(lost, K2), { readOnly: true })
+      const account = { accountKey: lost.accountKey, safe: live.safe, role: 'home' as const, webauthn: live.webauthn, approver: live.approver }
+      const p = await relay.prepare(account, { remove: SHARED })
+      expect(await refusal(op.submitBackupOwner(by(lost, K2), { ...assertion(p, K2), namedRemove: SHARED } as never))).toBe('SIGNER_FIRST_PASSKEY')
+      expect(await mining(f, relay.submit(account, { ...assertion(p, K2), namedRemove: SHARED } as never))).toMatchObject({ state: 'done' })
       expect(await owners(lost.address)).toEqual([wallet.address, P2])
       const before = await sends()
       expect(await refusal(op.submit(lost, 'transfer', assertion(ownerTx, K1)))).toBe('SIGNER_NOT_OWNER')
@@ -540,6 +544,8 @@ describe.skipIf(!RUN)('the approving signer on an Ethereum fork: money home and 
   let f: Fork
   let bo: BridgeOut
   const ctx = context([SHARED, P2], BigInt(Date.now()) + 7n)
+  /** The home's owners on Base, as the operator there would read them. */
+  let onBase: Address[] = [SHARED, P2]
   const fetcher: Fetch = async (url) => {
     // Across's quote, made here: 0.1 USDC under the amount, for the block the fork is at.
     const amount = BigInt(new URL(url).searchParams.get('amount') ?? '0')
@@ -553,6 +559,7 @@ describe.skipIf(!RUN)('the approving signer on an Ethereum fork: money home and 
     await catchUpClock(f.lab)
     bo = new BridgeOut(f.pc, f.relayer, mkdtempSync(join(tmpdir(), 'mamoru-approving-l1-')), fetcher, Date.now, undefined, () => true)
     bo.approverOf = (c) => ({ creation: K1, key: c.approver ? { x: BigInt(c.approver.x), y: BigInt(c.approver.y) } : K1 })
+    bo.homeOwnersNow = async () => onBase
   }, LONG)
   afterAll(async () => f?.stop())
 
@@ -563,6 +570,14 @@ describe.skipIf(!RUN)('the approving signer on an Ethereum fork: money home and 
       const sends = () => f.pc.getTransactionCount({ address: f.relayer.address })
       await f.lab.setBalance(ctx.address as Address, ETH)
       const before = await sends()
+      // RCS-65: the Safe has no code here, so it would start with K1; the home was recovered to another passkey. What K1
+      // signed before that is not sent, and nobody approves here from then on.
+      const early = await bo.prepareConvert(ctx)
+      onBase = [passkeyOwner(K4.x, K4.y).address]
+      expect(await refusal(bo.submitConvert(ctx, assertion(early as never, K1)))).toBe('SIGNER_NOT_OWNER')
+      for (const k of [K1, K2, K4]) expect(await refusal(bo.prepareConvert(by(ctx, k)))).toBe('SIGNER_NOT_OWNER')
+      expect(await sends()).toBe(before)
+      onBase = [SHARED, P2]
       const wrong = await bo.prepareConvert(ctx)
       expect(await refusal(bo.submitConvert(by(ctx, K4), assertion(wrong as never, K4)))).toBe('SIGNER_NOT_OWNER')
       expect(await refusal(bo.prepareConvert(by(ctx, K4)))).toBe('SIGNER_NOT_OWNER')
