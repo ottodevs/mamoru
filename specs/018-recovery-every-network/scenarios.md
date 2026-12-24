@@ -76,8 +76,11 @@ Balances are test USDC.
 | RCS-57 | the Monad request never landed and F is removed there | the tick runs, then a new file is set up | the kept request is deleted, the lock is free, the new file goes in and the old one is refused | RC-14, RC-28 |
 | RCS-58 | F is removed on Monad before its request is sent; the home's waits | passes of the tick, then someone finalizes the home from the static page | the attempt ends, the home's cancel is offered and only the home stays locked; Mamoru finalizes nothing; after the finalize the home is ready, Monad is left behind and the account is split | RC-27, RC-31 |
 | RCS-59 | a Worker that names another owner while Ethereum is recovered alone | the browser is asked to sign | refused | RC-37 |
-| RCS-56 | the owners after the wait are not the ones asked for, and none is a signer of the account | the tick runs | shown as held by others; an alert goes out | RC-38 |
-| RCS-44 | a reorg drops the home's finalize | the tick runs | neither home ready nor bound until a finalized block shows K3; K1 still signs in | RC-31, RC-33 |
+| RCS-56 | the owners after the wait are not the ones asked for, and none is a signer of the account | the tick runs | shown as held by others; an alert goes out; with the signed nonce unspent the record still follows its request | RC-38 |
+| RCS-44 | a reorg drops the home's finalize | the tick runs | neither home ready nor bound until the block that showed K3 is final; K1 still signs in | RC-31, RC-33 |
+| RCS-67 | the home shows K3 in a block that is not final; the node keeps no state that old; K3 adds a signer before it is final | the tick runs until finality | recovered all the same, told with that block; no state of an old block was asked for | RC-31, RC-33 |
+| RCS-68 | T3, one Safe in the records; a Safe with K1 at the account's address on Ethereum, or that address not readable | a recovery is asked for; one that ran is final | not offered; home ready and locked, not bound, until that Safe is not there or shows K3 alone | RC-31, RC-32 |
+| RCS-69 | bound, and the Worker does not answer | a second recovery is asked for; ops releases the record | refused, as any owner change; refused unless forced | RC-32, RC-33 |
 | RCS-45 | home ready, K3 has not signed in yet; K1 has an open session, a support link and an armed approval; or K1 is signing in as it lands | K1 uses each | the session is refused, also the one just opened, the link is spent, the approval is gone | RC-33 |
 | RCS-46 | home ready, the engine was running | K3 opens Home | the permission and its limits show; Stop by K3 works | RC-34, RC-06 |
 | RCS-47 | bound | the Security panel | F is guardian on every Safe; a second signing method is asked for | RC-36 |

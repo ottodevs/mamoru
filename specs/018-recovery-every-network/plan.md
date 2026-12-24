@@ -62,12 +62,27 @@ Today `LiveAccount.webauthn` does two jobs: it derives the address and it is the
 
 - `RecoveryRecord.state` gains `ended` (RC-27, with the lock kept per Safe while its request waits), `home_ready`,
   `bound` and `split`. `tickGuardianRecoveries` keeps reading a `done` or `taken` record instead of skipping it, moves
-  it when finalized blocks say so, and releases the owner-set lock at `bound` or `split` (`operator.ts:2165`).
+  it when final blocks say so, and releases the owner-set lock at `bound` or `split` once the Worker answered that it knows:
+  before that the new passkey does not sign in and could not cancel the next recovery (`openRecoveries`).
+- "A finalized block shows" (RC-31) without reading old state. Finality on Base comes about 20 minutes and thousands of blocks
+  after a block, and a node need not keep the state that far back. So a pass reads the head's state, by the block's hash
+  (`requireCanonical`), and when that shows the recovery done, cancelled or its owners changed, the record keeps the block's
+  number and hash (`RecoveryRecord.seen`). Later passes read two headers and no state: the finalized number first, then the
+  block of the kept number. Another hash is a reorg: forgotten, and read again from the start. The same hash at or under the
+  finalized number is final. Until then the record leaves its state for nothing else, whatever the new passkey does.
+- While T3 recovers accounts with one Safe only, the Base operator also reads the account's address on Ethereum. An account
+  that once moved money from there has a Safe with the first passkey as its owner, and no record says so. With code there a
+  recovery is not offered, and one that ran is `home_ready`, not `bound`, unless that Safe has the new passkey as its one owner;
+  not readable is the same. It is stricter than RCS-37, which T5 brings: anyone who deploys that Safe can hold back a
+  recovery until then. It needs `MAMORU_L1_RPC_URL`.
 - The operator is the only one that decides. It tells the Worker of both states, again until it is acknowledged. The
-  Worker stops writing `bound_at` from a read of its own at `latest`; the column keeps the operator's `home_ready`.
+  Worker stops writing `bound_at` from a read of its own at `latest`; the column keeps the operator's `home_ready`. The
+  message names the Worker's challenge the recovery came with, since two can name the same key. Only a live operator tells
+  it: a shadow, a lab or a fork may run on a copy of the state.
 - `recoveredAccount` stops putting the new key in the `passkey_*` fields of the account row: the creation key and the
   approving key are two fields.
-- In `advance()` the nonce is read before the owners (RC-38).
+- In `advance()` the nonce and the owners are read at one block (RC-38). `taken` needs the nonce moved: with it unspent the
+  request may still land, so the record goes on by its own rules and the person is told that others hold the account.
 - `AccountContext.owners` stays the creation set (it derives the address). Paths that mean "the owners now" already
   read the chain (`homeOwnersOnChain`); the phase lists every use of `ctx.owners` and `ctx.passkey` and marks each one
   as derivation or as current owner. Two that matter: `boundOwners` for V4 and the owner-move target.

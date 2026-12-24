@@ -17,8 +17,8 @@ touch who can sign, sign in or recover), recorded with `bun run verdict`.
   the list per network in `GET .../guardian`. All of it behind `second_passkey_live`, off until the first gate. Must not: tell an unknown credential
   from a wrong one.
 - **T3 Home ready and bound.** RC-31 to RC-34, RC-38, and of RC-40 the refusal: on a network with no Safe yet the lost
-  passkey approves nothing and no Safe is set up from the old owners. RCS-30, RCS-44 to RCS-46, RCS-55, RCS-56, RCS-65,
-  RCS-66. The states, the lock, the message to the Worker, the sessions and what is dropped. Accounts with one Safe. Must
+  passkey approves nothing and no Safe is set up from the old owners. RCS-30, RCS-44 to RCS-46, RCS-55, RCS-56,
+  RCS-65 to RCS-69. The states, the lock, the message to the Worker, the sessions and what is dropped. Accounts with one Safe. Must
   not: change `ctx.owners` or `ctx.passkey`, or let the Worker bind by itself.
 - **T4 The file on every Safe.** RC-10 to RC-15. RCS-20 to RCS-28. Relay on Ethereum and Monad, the client of the V4
   remote's routes, the end of the refusals in `guardianGate`. Offered to no account before T5, and on Monad not before
