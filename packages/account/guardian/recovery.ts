@@ -188,8 +188,11 @@ export type RecoveredState = 'home_ready' | 'bound'
 
 /** RC-33: where the operator tells them, again until the Worker answers that it applied them (signed: @mamoru/operator-auth opsRequestSignature). */
 export const RECOVERY_STATE_PATH = '/api/internal/recovery-state'
-/** `block`: the finalized one that showed the home's one owner is `newOwner`. */
-export type RecoveryStateMessage = { accountKey: string; chainId: number; safe: Address; newOwner: Address; state: RecoveredState; block: number }
+/**
+ * `block`: the finalized one that showed the home's one owner is `newOwner`. `nonce`: of the Worker's challenge the recovery
+ * that ran came with, when the operator kept it.
+ */
+export type RecoveryStateMessage = { accountKey: string; chainId: number; safe: Address; newOwner: Address; state: RecoveredState; block: number; nonce?: string }
 
 /** That message as it arrives; null when any field is not what it must be. */
 export function parseRecoveryState(raw: unknown): RecoveryStateMessage | null {
@@ -198,7 +201,8 @@ export function parseRecoveryState(raw: unknown): RecoveryStateMessage | null {
   const safe = addressOrNull(m.safe)
   const newOwner = addressOrNull(m.newOwner)
   if (typeof m.accountKey !== 'string' || !m.accountKey || !Number.isSafeInteger(m.chainId) || !Number.isSafeInteger(m.block) || (m.block as number) <= 0 || !safe || !newOwner || (m.state !== 'home_ready' && m.state !== 'bound')) return null
-  return { accountKey: m.accountKey, chainId: m.chainId as number, safe, newOwner, state: m.state, block: m.block as number }
+  if (m.nonce !== undefined && (typeof m.nonce !== 'string' || !m.nonce || m.nonce.length > 200)) return null
+  return { accountKey: m.accountKey, chainId: m.chainId as number, safe, newOwner, state: m.state, block: m.block as number, ...(m.nonce ? { nonce: m.nonce as string } : {}) }
 }
 
 /** An address as it travels, checksummed; null when it is not one. */

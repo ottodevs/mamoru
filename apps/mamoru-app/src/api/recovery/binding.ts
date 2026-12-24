@@ -92,13 +92,13 @@ export async function unboundFinishedRecovery(c: Context<AppEnv>, row: AccountRo
   // Candidates: every recovery that named a passkey after the operator prepared it (the challenge row; also one whose
   // request's answer never reached the Worker), never bound, not lifted by ops, and prepared less than
   // UNBOUND_BLOCK_S after its own 7-day wait: one that is never bound must not lock the account for good (the next recovery
-  // still waits 7 days, which its passkey can cancel if it still exists). The chain decides which of them finished: its proxy
-  // is an owner now.
+  // still waits 7 days, which its passkey can cancel if it still exists). One that names the passkey the account is bound to is
+  // that same recovery, prepared twice: it signs in. The chain decides which of the others finished: its proxy is an owner now.
   const cutoff = c.var.now().getTime() - (Number(RECOVERY_PERIOD_SECONDS) + UNBOUND_BLOCK_S) * 1000
   const rows = (
     await db
-      .prepare('SELECT new_owner FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner IS NOT NULL AND used_at IS NOT NULL AND bound_at IS NULL AND unblocked_at IS NULL AND used_at > ?')
-      .bind(row.account_key, cutoff)
+      .prepare('SELECT new_owner FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner IS NOT NULL AND used_at IS NOT NULL AND bound_at IS NULL AND unblocked_at IS NULL AND used_at > ? AND lower(new_owner) NOT IN (SELECT lower(new_owner) FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner IS NOT NULL AND bound_at IS NOT NULL)')
+      .bind(row.account_key, cutoff, row.account_key)
       .all<{ new_owner: string }>()
   ).results
   if (!rows.length) return false

@@ -13,29 +13,32 @@ import type { AccountRow } from '../accounts/store.ts'
 // (verifyOpsRequest). Told again until this answers the state, so applying it twice changes nothing.
 
 /**
- * Binds the account to the recovery `m` names and ends what the lost signers left, in one transaction: their sessions and
+ * Binds the account to the recovery `m` names (the challenge the operator relayed, when it says which) and ends what the lost signers left, in one transaction: their sessions and
  * open support links, the keys of second passkeys that are no longer owners, a removal under way, the backup tick of the lost
  * passkey, and the kept owner set, which is the new passkey's proxy alone, at the finalized block that showed it: a provider
- * that is behind it does not bring a lost signer back. Every statement holds only while the recovery is
- * not bound: told again, or told `bound` after `home_ready`, it touches nothing the new passkey did since. False: no recovery
- * of this account named that passkey, or a later one is bound already.
+ * that is behind it does not bring a lost signer back. Every statement holds only while the recovery is not bound and no
+ * later one of the account is: told again, or told `bound` after `home_ready`, it touches nothing the new passkey did since,
+ * and a recovery that another one overtook since it was looked up changes nothing. The owners are not taken as seen: the
+ * first sign-in reads them. False: no recovery of this account named that passkey, or a later one is bound already.
  */
 export async function homeReady(db: Db, m: RecoveryStateMessage, at: string): Promise<boolean> {
   const row = await db.prepare('SELECT * FROM accounts WHERE account_key = ? AND chain_id = ? AND lower(address) = ? AND remote_json IS NULL').bind(m.accountKey, m.chainId, m.safe.toLowerCase()).first<AccountRow>()
   if (!row) return false
   const proxy = m.newOwner.toLowerCase()
+  const overtaken = 'EXISTS (SELECT 1 FROM guardian_recovery_challenges l WHERE l.account_key = r.account_key AND l.bound_at IS NOT NULL AND l.used_at > r.used_at)'
+  // More than one can name the same key, each with its own credential id: the one that ran is the one the operator relayed. A
+  // later prepare with the same passkey took its name (nameNewPasskey) and has its credential id.
   const named = await db
     .prepare(
-      `SELECT nonce, bound_at FROM guardian_recovery_challenges r WHERE account_key = ? AND lower(new_owner) = ? AND used_at IS NOT NULL
-         AND NOT EXISTS (SELECT 1 FROM guardian_recovery_challenges l WHERE l.account_key = r.account_key AND l.bound_at IS NOT NULL AND l.used_at > r.used_at)
-       ORDER BY used_at DESC LIMIT 1`,
+      `SELECT nonce, bound_at FROM guardian_recovery_challenges r WHERE account_key = ?1 AND lower(new_owner) = ?2 AND used_at IS NOT NULL AND NOT ${overtaken}
+       ORDER BY nonce = ?3 DESC, credential_id = (SELECT credential_id FROM guardian_recovery_challenges WHERE nonce = ?3 AND account_key = ?1) DESC, used_at DESC LIMIT 1`,
     )
-    .bind(row.account_key, proxy)
+    .bind(row.account_key, proxy, m.nonce ?? null)
     .first<{ nonce: string; bound_at: string | null }>()
   if (!named) return false
   if (named.bound_at) return true
   const key = row.account_key
-  const open = 'EXISTS (SELECT 1 FROM guardian_recovery_challenges WHERE nonce = ? AND bound_at IS NULL)'
+  const open = `EXISTS (SELECT 1 FROM guardian_recovery_challenges r WHERE r.nonce = ? AND r.bound_at IS NULL AND NOT ${overtaken})`
   await db.batch([
     ...(await ending(db, row, { owners: [m.newOwner], block: m.block }, open, [named.nonce])),
     db.prepare(`DELETE FROM second_passkeys WHERE account_key = ? AND lower(proxy) != ? AND ${open}`).bind(key, proxy, named.nonce),
@@ -52,8 +55,9 @@ export async function homeReady(db: Db, m: RecoveryStateMessage, at: string): Pr
     // Only the latest recovery counts: the passkey of an older one no longer signs in.
     db.prepare(`UPDATE guardian_recovery_challenges SET bound_at = NULL, checked_at = NULL WHERE account_key = ? AND nonce != ? AND bound_at IS NOT NULL AND ${open}`).bind(key, named.nonce, named.nonce),
     // Last: it is what the others hold on.
-    db.prepare('UPDATE guardian_recovery_challenges SET bound_at = ?, checked_at = ? WHERE nonce = ? AND bound_at IS NULL').bind(at, at, named.nonce),
+    db.prepare(`UPDATE guardian_recovery_challenges SET bound_at = ?, checked_at = NULL WHERE nonce = ? AND ${open}`).bind(at, named.nonce, named.nonce),
   ])
+  if (!(await db.prepare('SELECT 1 AS x FROM guardian_recovery_challenges WHERE nonce = ? AND bound_at IS NOT NULL').bind(named.nonce).first<{ x: number }>())) return false
   console.log(`guardian-recovery: ${key} is ${m.state}: bound to the passkey of ${m.newOwner}, the sessions and links of before ended`)
   return true
 }
@@ -73,8 +77,9 @@ export function recoveryStateRoutes() {
     }
     const m = parseRecoveryState(raw)
     if (!m) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
-    if (!(await homeReady(c.env.DB, m, c.var.now().toISOString()))) {
-      console.error(`guardian-recovery: the operator says ${m.accountKey} was recovered to ${m.newOwner}, and no recovery of it names that passkey`)
+    // The home of this Worker's accounts, whatever another operator with the same secret says of its own chain.
+    if (m.chainId !== c.var.settings.chainId || !(await homeReady(c.env.DB, m, c.var.now().toISOString()))) {
+      console.error(`guardian-recovery: the operator says ${m.accountKey} was recovered to ${m.newOwner} on chain ${m.chainId}, and no recovery of it there names that passkey`)
       return apiError(c, 404, 'No such recovery.', 'RECOVERY_UNKNOWN')
     }
     return c.json({ state: m.state }, 200, { 'cache-control': 'no-store' })

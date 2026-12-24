@@ -7,7 +7,7 @@ import { keptForRemoval } from '../../src/api/accounts/session-owners.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { LINK_MAX_ATTEMPTS } from '../../src/api/auth/rate-limit.ts'
 import type { Db, DbStatement } from '../../src/api/env.ts'
-import { RECOVERED_OWNER_CHECK_MS, recoveredSeen } from '../../src/api/recovery/binding.ts'
+import { RECOVERED_OWNER_CHECK_MS, recoveredSeen, unboundFinishedRecovery } from '../../src/api/recovery/binding.ts'
 import { homeReady } from '../../src/api/recovery/state.ts'
 import { approval, K1, K2, K3, SHARED, world, type Key } from './second-passkey-world.ts'
 
@@ -285,6 +285,82 @@ describe('home ready, told by the operator', () => {
   })
 })
 
+describe('which recovery it binds', () => {
+  /** A challenge of the account that names K3's key, prepared `later` ms after now, with a credential id and a nonce of its own. */
+  const alsoNames = (w: World, nonce: string, credentialId: string, later: number, newOwner: string | null = K3.proxy) =>
+    w.h.db.raw
+      .query("INSERT INTO guardian_recovery_challenges (nonce, account_key, guardian, new_owner, credential_id, passkey_x, passkey_y, issued_at, expires_at, used_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'x', ?, ?)")
+      .run(nonce, w.id.accountKey, WALLET, newOwner, credentialId, K3.x, K3.y, w.now().getTime() + later, w.now().getTime() + later)
+  const NOT_K3 = 'YW5vdGhlci1jcmVkZW50aWFs'
+  const nonceOf = (w: World) => (w.h.db.raw.query('SELECT nonce FROM guardian_recovery_challenges WHERE credential_id = ?').get(K3.credentialId) as { nonce: string }).nonce
+
+  test('one that a later recovery overtook between the look and the batch: not bound, nothing written, and the operator is told so', async () => {
+    const w = world()
+    await w.open([SHARED])
+    w.flag('second_passkey_live')
+    w.recovery(K3)
+    w.pass(8 * 86_400_000)
+    w.recovery(K2)
+    let k2 = ''
+    const db = w.h.env.DB as Db
+    const overtaken: Db = {
+      prepare: (q) => db.prepare(q),
+      batch: async (s) => {
+        w.chain[8453] = { owners: [K2.proxy], nonce: 12n }
+        expect((await w.told(K2)).status).toBe(200)
+        k2 = (await w.signIn(K2)).cookie!
+        return db.batch(s)
+      },
+    }
+    expect(await homeReady(overtaken, { accountKey: w.id.accountKey, chainId: 8453, safe: w.address, newOwner: K3.proxy, state: 'bound', block: 100 }, 'late')).toBe(false)
+    expect([bound(w), w.epoch(), w.kept(), (await w.session(k2)).status]).toEqual([[K2.credentialId], 1, [K2.proxy.toLowerCase()], 200])
+  })
+
+  test('two challenges for the same key: the one the operator relayed, not the latest', async () => {
+    const { w, after } = await recovered()
+    alsoNames(w, 'later'.padEnd(43, '0'), NOT_K3, 60_000)
+    after()
+    expect((await w.told(K3, 'home_ready', { over: { nonce: nonceOf(w) } })).status).toBe(200)
+    expect([bound(w), (await w.signIn(K3)).status]).toEqual([[K3.credentialId], 200])
+    // The other one names a passkey that signs in already: it holds back no next recovery.
+    const c = { env: w.h.env, var: { now: w.now, chainFetch: w.chainFetch } } as unknown as Parameters<typeof unboundFinishedRecovery>[0]
+    expect(await unboundFinishedRecovery(c, accountOf(w))).toBe(false)
+    expect((await w.told(K3, 'bound', { over: { nonce: nonceOf(w) } })).status).toBe(200)
+    expect(bound(w)).toEqual([K3.credentialId])
+  })
+
+  test('a retry took the name of the one that ran: the row with its credential, whatever else names the key since', async () => {
+    const { w, after, raw } = await recovered()
+    const ran = nonceOf(w)
+    raw.query('UPDATE guardian_recovery_challenges SET new_owner = NULL').run()
+    alsoNames(w, 'retry'.padEnd(43, '0'), K3.credentialId, 60_000)
+    alsoNames(w, 'later'.padEnd(43, '0'), NOT_K3, 120_000)
+    after()
+    expect((await w.told(K3, 'bound', { over: { nonce: ran } })).status).toBe(200)
+    expect([bound(w), (await w.signIn(K3)).status]).toEqual([[K3.credentialId], 200])
+  })
+
+  test('a nonce of no challenge, or none at all: the latest that names the key', async () => {
+    for (const over of [{}, { nonce: 'of-nothing' }]) {
+      const { w, after } = await recovered()
+      after()
+      expect((await w.told(K3, 'bound', { over })).status).toBe(200)
+      expect(bound(w)).toEqual([K3.credentialId])
+    }
+  })
+
+  test('the owners are not taken as seen: the first sign-in reads them, and a home that does not show K3 opens nothing', async () => {
+    const { w, raw } = await recovered()
+    expect((await w.told(K3)).status).toBe(200)
+    expect(raw.query('SELECT checked_at FROM guardian_recovery_challenges').get()).toEqual({ checked_at: null })
+    // The home still has the owners of before.
+    expect((await w.signIn(K3)).status).toBe(401)
+    w.chain[8453] = { owners: [K3.proxy], nonce: 9n }
+    const s = await w.signIn(K3)
+    expect([s.status, s.cost.reads.length > 0]).toEqual([200, true])
+  })
+})
+
 describe('who may say it', () => {
   test('only the operator, about this body, now; nothing is written otherwise', async () => {
     const { w, after } = await recovered()
@@ -298,11 +374,19 @@ describe('who may say it', () => {
     expect([bound(w), w.epoch()]).toEqual([[], 0])
   })
 
+  test('only of the chain where the homes of this Worker are, even for an account it keeps on another', async () => {
+    const { w, after, raw } = await recovered()
+    after()
+    raw.query('UPDATE accounts SET chain_id = 143').run()
+    expect(await w.told(K3, 'bound', { over: { chainId: 143 } })).toMatchObject({ status: 404, body: { code: 'RECOVERY_UNKNOWN' } })
+    expect([bound(w), w.epoch()]).toEqual([[], 0])
+  })
+
   test('a word about no recovery of this account is refused, and so is one that is not a word', async () => {
     const { w, after } = await recovered()
     after()
     for (const over of [{ newOwner: K2.proxy }, { accountKey: 'other' }, { safe: WALLET }, { chainId: 143 }]) expect(await w.told(K3, 'bound', { over })).toMatchObject({ status: 404, body: { code: 'RECOVERY_UNKNOWN' } })
-    for (const over of [{ state: 'done' }, { newOwner: 'x' }, { block: undefined }, { block: 0 }, { block: '100' }]) expect((await w.told(K3, 'bound', { over })).status).toBe(400)
+    for (const over of [{ state: 'done' }, { newOwner: 'x' }, { block: undefined }, { block: 0 }, { block: '100' }, { nonce: '' }, { nonce: 7 }, { nonce: 'n'.repeat(201) }]) expect((await w.told(K3, 'bound', { over })).status).toBe(400)
     // Named by a prepare that was never spent: no recovery ran with it.
     w.h.db.raw.query('UPDATE guardian_recovery_challenges SET used_at = NULL').run()
     expect((await w.told(K3)).status).toBe(404)

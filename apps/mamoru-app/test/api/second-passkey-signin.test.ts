@@ -4,12 +4,15 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { zeroAddress } from 'viem'
 import type { Address } from '@mamoru/domain'
+import { metricsSignature } from '@mamoru/operator-auth'
 import { secondPasskeyLive } from '../../src/api/accounts/approver.ts'
 import { recordRemoval, settleRemoval } from '../../src/api/accounts/owner-removal.ts'
 import { ownerRpcUrls } from '../../src/api/accounts/safe-owners.ts'
 import { heldOf, renewalEpoch, sessionsUnder } from '../../src/api/accounts/session-owners.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { linkHash } from '../../src/api/auth/support-link.ts'
+import { ENGINE_SETTINGS_PATH, type EngineSettingsPayload } from '../../src/api/engine-settings.ts'
+import { accountFlagsFor, guardianRecoveryFor, readOpsFlagState } from '../../src/api/ops-flags.ts'
 import { credentialFree, nameNewPasskey } from '../../src/api/recovery/binding.ts'
 import { register } from './helpers.ts'
 import { approval, K1, K2, K3, SHARED, world, type Key } from './second-passkey-world.ts'
@@ -96,6 +99,23 @@ describe('flag off: sign-in is what it was', () => {
     expect(await secondPasskeyLive(none.h.env.DB)).toBe(true)
     none.h.db.raw.exec(`DROP TRIGGER ${triggers[0]}`)
     expect(await secondPasskeyLive(none.h.env.DB)).toBe(false)
+  })
+
+  test('on without a part of them is one reading for everyone: no recovery with a file is offered, and the operators are sent it off', async () => {
+    const w = await both({ any: true })
+    w.flag('guardian_recovery')
+    const ref = { accountKey: w.id.accountKey, address: w.address }
+    const served = async () => {
+      const sig = await metricsSignature(w.h.env.OPERATOR_SECRET!, 'GET', ENGINE_SETTINGS_PATH, Math.floor(w.now().getTime() / 60_000))
+      return ((await (await w.h.request(ENGINE_SETTINGS_PATH, { headers: { 'x-mamoru-sig': sig } })).json()) as EngineSettingsPayload).flags
+    }
+    const all = async () => [await secondPasskeyLive(w.h.env.DB), await guardianRecoveryFor(w.h.env.DB, ref), (await accountFlagsFor(w.h.env.DB, ['guardian_recovery'], ref)).guardian_recovery, (await served())!.second_passkey_live]
+    expect(await all()).toEqual([true, true, true, true])
+    w.h.db.raw.exec('DROP TRIGGER guardian_recovery_credential_once')
+    expect(await all()).toEqual([false, false, false, false])
+    // Not every failure is a missing migration: one that cannot be read is not said to be off.
+    w.fail(/FROM \(SELECT 1\) LEFT JOIN accounts/)
+    await expect(readOpsFlagState(w.h.env.DB)).rejects.toThrow()
   })
 
   test('after the way back in the header of 0056, which leaves its column, it is off too; the file again without its ALTER, as the header says, brings it back', async () => {
