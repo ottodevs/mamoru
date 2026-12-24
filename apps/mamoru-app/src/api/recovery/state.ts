@@ -26,12 +26,12 @@ export async function homeReady(db: Db, m: RecoveryStateMessage, at: string): Pr
   if (!row) return false
   const proxy = m.newOwner.toLowerCase()
   const overtaken = 'EXISTS (SELECT 1 FROM guardian_recovery_challenges l WHERE l.account_key = r.account_key AND l.bound_at IS NOT NULL AND l.used_at > r.used_at)'
-  // More than one can name the same key, each with its own credential id: the one that ran is the one the operator relayed. A
-  // later prepare with the same passkey took its name (nameNewPasskey) and has its credential id.
+  // More than one can name the same key, each with its own credential id (one row per credential has a name): the one that ran
+  // has the credential of the challenge the operator relayed, that row or a later prepare that took its name (nameNewPasskey).
   const named = await db
     .prepare(
       `SELECT nonce, bound_at FROM guardian_recovery_challenges r WHERE account_key = ?1 AND lower(new_owner) = ?2 AND used_at IS NOT NULL AND NOT ${overtaken}
-       ORDER BY nonce = ?3 DESC, credential_id = (SELECT credential_id FROM guardian_recovery_challenges WHERE nonce = ?3 AND account_key = ?1) DESC, used_at DESC LIMIT 1`,
+       ORDER BY credential_id = (SELECT credential_id FROM guardian_recovery_challenges WHERE nonce = ?3 AND account_key = ?1) DESC, used_at DESC LIMIT 1`,
     )
     .bind(row.account_key, proxy, m.nonce ?? null)
     .first<{ nonce: string; bound_at: string | null }>()

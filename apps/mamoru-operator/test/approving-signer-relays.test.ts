@@ -834,6 +834,19 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
     })
   })
 
+  test('another account that names the prepare is told it is not known, and does not spend it', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        const b = on(r, [SHARED])
+        const t = (await quiet(() => r.prepare(b, ctx))).out
+        const by = async (c: typeof ctx) => (await quiet(() => refusal(r.submit(b, c, sign(t as never, K1))))).out
+        expect([r.name, await by({ ...ctx, accountKey: 'another' }), sends(b), kept(b, t).length]).toEqual([r.name, NOT_FOUND, 0, 1])
+        await by(ctx)
+        expect([r.name, sends(b) > 0]).toEqual([r.name, true])
+      }
+    })
+  })
+
   test('RC-33: what is prepared there is dropped with the rest when a recovery ends, of that account alone', async () => {
     await pinned(async () => {
       for (const r of THERE) {
