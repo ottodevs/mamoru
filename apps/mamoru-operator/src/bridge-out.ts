@@ -751,10 +751,12 @@ export class BridgeOut {
       of.delete(p.prepareId)
       throw new HttpError(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
     }
-    const unread = await this.assertHome(ctx, p.live, p.deployed).then(() => null, (e: unknown) => e)
-    if (unread instanceof HttpError && unread.code === UNREAD.code) throw unread
+    const refused = await this.assertHome(ctx, p.live, p.deployed).then(() => null, (e: unknown) => e)
+    if (refused instanceof HttpError && refused.code === UNREAD.code) throw refused
     // Two submits of one approval, both past the read: the first one has it.
     if (!of.delete(p.prepareId)) throw unknown()
+    // This answer counts: asked again, a node behind it could still name an owner that is gone.
+    if (refused) throw refused
     return p
   }
 

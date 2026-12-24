@@ -307,6 +307,12 @@ for (const chain of CHAINS) {
         expect(step.txHash).toBeTruthy()
         const mined = await pc.getTransactionReceipt({ hash: step.txHash! })
         expect(step.seen).toMatchObject({ kind: 'done', block: Number(mined.blockNumber), hash: mined.blockHash, owners: [owner.address] })
+        // By a block's hash the node answers with that block's state, not the latest one's: the owners before the finalize, and
+        // after it. A hash the chain does not have (the finalize that was dropped) is not read.
+        const parent = await pc.getBlock({ blockNumber: mined.blockNumber - 1n })
+        expect(await relay.read(safe, parent.hash)).toMatchObject({ kind: 'safe', owners: [SIGNER] })
+        expect(await relay.read(safe, mined.blockHash)).toMatchObject({ kind: 'safe', owners: [owner.address] })
+        expect((await relay.read(safe, once.seen.hash as Hex)).kind).toBe('unread')
         const after = await read()
         expect(after.owners).toEqual([owner.address])
         expect(after.threshold).toBe(1n)

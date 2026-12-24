@@ -834,6 +834,22 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
     })
   })
 
+  test('the first answer of the home counts: one that is behind it, asked right after, does not bring the owner back', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        for (const any of [true, false]) {
+          const b = on(r, [SHARED], flags(any))
+          const t = (await quiet(() => r.prepare(b, ctx))).out
+          const homes: Address[][] = [[P3]]
+          b.e.bo.homeOwnersNow = async () => homes.shift() ?? [SHARED]
+          const submit = async () => (await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))).out
+          expect([r.name, any, await submit(), sends(b)]).toEqual([r.name, any, NOT_OWNER, 0])
+          expect([r.name, any, await submit(), sends(b)]).toEqual([r.name, any, NOT_FOUND, 0])
+        }
+      }
+    })
+  })
+
   test('another account that names the prepare is told it is not known, and does not spend it', async () => {
     await pinned(async () => {
       for (const r of THERE) {
