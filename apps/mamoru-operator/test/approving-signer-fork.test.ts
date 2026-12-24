@@ -164,6 +164,8 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
     const o = new Operator(cfg, f.pc, f.relayer, new StateStore(dir))
     // The engine is not what is tested here: an active account's reviews would only load the fork.
     ;(o as unknown as { startLoop(): void }).startLoop = () => {}
+    // Ethereum, where these accounts have nothing: a recovery is offered only where that can be read.
+    o.siblingBackup = { client: { getCode: async () => undefined } as unknown as PublicClient, relayer: () => f.relayer.address, send: async () => Promise.reject(new Error('unused')), busy: async () => false, forget: () => {} }
     return o
   }
   const sends = () => f.pc.getTransactionCount({ address: f.relayer.address })
@@ -413,7 +415,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
       expect(acc.guardianRecovery?.state).toBe('waiting')
       await f.pc.request({ method: 'evm_increaseTime', params: [toHex(8n * 86_400n)] } as never)
       await f.pc.request({ method: 'evm_mine', params: [] } as never)
-      // Finalized in the latest block only: neither state, the account locked, the app not told.
+      // Finalized in a block that is not final yet: neither state, the account locked, the app not told.
       await op.tickGuardianRecoveries()
       expect(await owners(lost.address)).toEqual([P3])
       expect(acc.guardianRecovery?.state).toBe('done')
@@ -421,7 +423,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
       await f.pc.request({ method: 'anvil_mine', params: ['0x50'] } as never)
       await op.tickGuardianRecoveries()
       expect(acc.guardianRecovery).toMatchObject({ state: 'bound', told: 'bound' })
-      expect(told).toEqual([{ accountKey: lost.accountKey, chainId: 8453, safe: lost.address, newOwner: P3, state: 'bound', block: expect.any(Number) }])
+      expect(told).toEqual([{ accountKey: lost.accountKey, chainId: 8453, safe: lost.address, newOwner: P3, state: 'bound', block: expect.any(Number), nonce }])
       // RCS-45: what K1 prepared is gone.
       expect(await refusal(op.submit(lost, 'transfer', assertion(old.ownerTx, K1)))).toBe('PREPARE_UNKNOWN')
       // RCS-46: the permission K1 gave is still there; K3 stops it. RCS-30: K3 withdraws, changes the owners and K1 does nothing.
@@ -455,7 +457,7 @@ describe.skipIf(!RUN)('the approving signer on a Base fork (#613)', () => {
       const { record } = await recovery.request(who, { prepareId: asked.prepareId, signature }, () => {})
       await f.pc.request({ method: 'evm_increaseTime', params: [toHex(8n * 86_400n)] } as never)
       await f.pc.request({ method: 'evm_mine', params: [] } as never)
-      expect((await recovery.advance(record)).kind).toBe('done')
+      expect(await recovery.advance(record)).toMatchObject({ kind: 'seen', seen: { kind: 'done' } })
       expect(await owners(lost.address)).toEqual([P3])
 
       // Today: K3 owns the Safe and Mamoru refuses it; K1 is refused by the chain. The money is stuck behind both.

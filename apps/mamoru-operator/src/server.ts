@@ -240,21 +240,21 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
     }
     if (url.pathname.startsWith('/recovery-release/')) {
       // otto/mamoru#497: ops releases a recovery record stuck with its owner-set lock. Signed over the path, the exact body
-      // and a unix time (verifyOpsRequest: x-mamoru-sig, x-mamoru-ts, a 60 s window); body { reason, all? }. Never while a
-      // recovery waits on chain or its transaction is in flight.
+      // and a unix time (verifyOpsRequest: x-mamoru-sig, x-mamoru-ts, a 60 s window); body { reason, all?, force? }. Never while a
+      // recovery waits on chain or its transaction is in flight; one that ran and the app was not told of, only with force.
       if (req.method !== 'POST') return json(405, { error: 'method not allowed' })
       const text = await req.text()
       if (text.length > 4096) return json(413, { error: 'body too large' })
       if (!(await verifyOpsRequest(opts.secret, url.pathname, text, req.headers.get('x-mamoru-sig'), req.headers.get('x-mamoru-ts')))) return json(401, { error: 'unauthorized', code: 'OPERATOR_AUTH' })
       const key = decodeURIComponent(url.pathname.slice('/recovery-release/'.length))
-      let body: { reason?: unknown; all?: unknown } = {}
+      let body: { reason?: unknown; all?: unknown; force?: unknown } = {}
       try {
         body = JSON.parse(text) as typeof body
       } catch {
         return json(400, { error: 'bad body', code: 'BAD_REQUEST' })
       }
       try {
-        return json(200, await op.releaseGuardianRecovery(key, typeof body.reason === 'string' ? body.reason : '', body.all === true))
+        return json(200, await op.releaseGuardianRecovery(key, typeof body.reason === 'string' ? body.reason : '', body.all === true, body.force === true))
       } catch (e) {
         if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code })
         throw e
