@@ -45,6 +45,7 @@ const flags = (any: boolean, second = false): Partial<OperatorConfig> => ({
 const refusal = (p: Promise<unknown>) => p.then(() => null, (e: { status?: number; code?: string }) => ({ status: e.status, code: e.code }))
 const NOT_OWNER = { status: 409, code: 'SIGNER_NOT_OWNER' }
 const UNREAD = { status: 503, code: 'OWNER_CHECK_UNAVAILABLE' }
+const NOT_FOUND = { status: 404, code: 'PREPARE_NOT_FOUND' }
 /** The signature of an execTransaction, and the owner it is from. */
 const signatureOf = (data: Hex) => decodeFunctionData({ abi: safeAbi, data }).args![9] as Hex
 const signerOf = (signature: Hex) => decodeContractSignature(signature).signer
@@ -758,6 +759,9 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
     return { w, e, owners: [SHARED] } as Both
   }
 
+  /** Where BridgeOut keeps that prepare. */
+  const kept = (b: Both, t: ToSign) => Object.values(b.e.bo as unknown as Record<string, unknown>).filter((x): x is Map<string, { expires: number }> => x instanceof Map && x.has(t.prepareId))
+
   test('RCS-65: nobody approves there: not the lost passkey, not the new one, whose proxy is no owner of that Safe', async () => {
     await pinned(async () => {
       for (const r of THERE) {
@@ -785,6 +789,61 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
   test('the home not read: refused to try again, never taken for unchanged', async () => {
     await pinned(async () => {
       for (const r of THERE) expect([r.name, (await quiet(() => refusal(r.prepare(on(r, 'down'), ctx)))).out]).toEqual([r.name, UNREAD])
+    })
+  })
+
+  test('the home not read as the approval is sent: it is kept, and the same signature goes once the home answers', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        for (const any of [true, false]) {
+          const b = on(r, [SHARED], flags(any))
+          const t = (await quiet(() => r.prepare(b, ctx))).out
+          const submit = async () => (await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))).out
+          b.w.knobs.owners = 'down'
+          for (let i = 0; i < 2; i++) expect([r.name, any, await submit(), sends(b)]).toEqual([r.name, any, UNREAD, 0])
+          b.w.knobs.owners = [SHARED]
+          await submit()
+          expect([r.name, any, sends(b) > 0]).toEqual([r.name, any, true])
+          // Once: it is spent now.
+          expect([r.name, any, await submit()]).toEqual([r.name, any, NOT_FOUND])
+        }
+      }
+    })
+  })
+
+  test('any other answer spends it: refused by the home, expired, or sent twice at once', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        const b = on(r, [SHARED])
+        const submit = async (t: ToSign) => (await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))).out
+        const refused = (await quiet(() => r.prepare(b, ctx))).out
+        b.w.knobs.owners = [P3]
+        expect([r.name, await submit(refused)]).toEqual([r.name, NOT_OWNER])
+        b.w.knobs.owners = [SHARED]
+        expect([r.name, await submit(refused)]).toEqual([r.name, NOT_FOUND])
+        // Two at once, both waiting for the home: one of them has it.
+        const twice = (await quiet(() => r.prepare(b, ctx))).out
+        const answers = await quiet(() => Promise.all([0, 1].map(() => refusal(r.submit(b, ctx, sign(twice as never, K1))))))
+        expect([r.name, answers.out.filter((x) => x?.code === 'PREPARE_NOT_FOUND').length]).toEqual([r.name, 1])
+        const late = on(r, [SHARED])
+        const old = (await quiet(() => r.prepare(late, ctx))).out
+        kept(late, old)[0]!.get(old.prepareId)!.expires = 1
+        const expired = async () => (await quiet(() => refusal(r.submit(late, ctx, sign(old as never, K1))))).out
+        expect([r.name, await expired(), await expired(), sends(late)]).toEqual([r.name, { status: 410, code: 'PREPARE_EXPIRED' }, NOT_FOUND, 0])
+      }
+    })
+  })
+
+  test('RC-33: what is prepared there is dropped with the rest when a recovery ends, of that account alone', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        const b = on(r, [SHARED])
+        const t = (await quiet(() => r.prepare(b, ctx))).out
+        b.e.bo.backupPort().forget('another')
+        expect([r.name, kept(b, t).length]).toEqual([r.name, 1])
+        b.e.bo.backupPort().forget(ctx.accountKey)
+        expect([r.name, (await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))).out, sends(b)]).toEqual([r.name, NOT_FOUND, 0])
+      }
     })
   })
 
@@ -825,7 +884,8 @@ describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum 
     for (const any of [true, false]) {
       const b = on(r, [SHARED], flags(any))
       const t = (await quiet(() => r.prepare(b, ctx))).out
-      const homes: Address[][] = [[SHARED], [P3]]
+      // Before the approval is spent, with the signature, and right before the send.
+      const homes: Address[][] = [[SHARED], [SHARED], [P3]]
       b.e.bo.homeOwnersNow = async () => homes.shift() ?? [P3]
       expect([any, (await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))).out]).toEqual([any, NOT_OWNER])
       expect([homes.length, sends(b)]).toEqual([0, 0])

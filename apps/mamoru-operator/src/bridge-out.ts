@@ -738,6 +738,31 @@ export class BridgeOut {
     if (!approves(approvingSigner(creation, key, home, baseRegistry), home)) throw new HttpError(NOT_OWNER.status, NOT_OWNER.code, NOT_OWNER.message)
   }
 
+  /**
+   * The prepare a submit names, single use whatever happens next. Where the home decides who approves (assertHome) it is read
+   * first: a home that could not be read keeps the prepare, and the same approval can be sent again. Every other answer
+   * spends it. `approval` checks all of it again.
+   */
+  private async take<P extends { prepareId: string; accountKey: string; expires: number } & Pick<Prepared, 'live' | 'deployed'>>(of: Map<string, P>, ctx: AccountContext, body: OwnerSignature): Promise<P> {
+    const p = body && typeof body.prepareId === 'string' ? of.get(body.prepareId) : undefined
+    const unknown = () => new HttpError(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
+    if (!p || p.accountKey !== ctx.accountKey) throw unknown()
+    if (p.expires < this.now()) {
+      of.delete(p.prepareId)
+      throw new HttpError(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
+    }
+    const unread = await this.assertHome(ctx, p.live, p.deployed).then(() => null, (e: unknown) => e)
+    if (unread instanceof HttpError && unread.code === UNREAD.code) throw unread
+    // Two submits of one approval, both past the read: the first one has it.
+    if (!of.delete(p.prepareId)) throw unknown()
+    return p
+  }
+
+  /** otto/mamoru#613 (spec 018 RC-33): drops what is prepared here for the account and not submitted yet. */
+  forget(accountKey: string): void {
+    for (const of of [this.prepared, this.preparedConvert, this.preparedSibling]) for (const [id, p] of of) if (p.accountKey === accountKey) of.delete(id)
+  }
+
   /** The owner's approval of a prepare, checked before anything is paid: who signed, that it signed this, and that the Safe has it as an owner. */
   private async approval(ctx: AccountContext, { live, safeTxHash: hash, deployed }: Pick<Prepared, 'live' | 'safeTxHash' | 'deployed'>, body: OwnerSignature): Promise<{ signature: Hex } & Approver> {
     const { signer, create, registry } = await this.approver(ctx, live)
@@ -1058,11 +1083,7 @@ export class BridgeOut {
     // One move is sent at a time (the guard of the operator's bundler is per move). Another account's submit does
     // not queue behind it: it is told to retry, its approval still valid.
     if (this.inFlight || this.bundling.size > 0) throw new HttpError(503, 'BRIDGE_BUSY', 'another move from Ethereum is being sent, try again in a minute')
-    const p = body && typeof body.prepareId === 'string' ? this.prepared.get(body.prepareId) : undefined
-    if (!p || p.accountKey !== ctx.accountKey) throw new HttpError(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
-    // Single use, whatever happens next.
-    this.prepared.delete(p.prepareId)
-    if (p.expires < this.now()) throw new HttpError(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
+    const p = await this.take(this.prepared, ctx, body)
     const { signature, signer, create } = await this.approval(ctx, p, body)
     // Turned off on /ops between the prepare and the signature: nothing is sent.
     this.on(ctx.accountKey)
@@ -1576,10 +1597,7 @@ export class BridgeOut {
 
   async submitConvert(ctx: AccountContext, body: OwnerSignature): Promise<BridgeOutView> {
     if (this.inFlight || this.bundling.size > 0) throw new HttpError(503, 'BRIDGE_BUSY', 'another move from Ethereum is being sent, try again in a minute')
-    const p = body && typeof body.prepareId === 'string' ? this.preparedConvert.get(body.prepareId) : undefined
-    if (!p || p.accountKey !== ctx.accountKey) throw new HttpError(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
-    this.preparedConvert.delete(p.prepareId)
-    if (p.expires < this.now()) throw new HttpError(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
+    const p = await this.take(this.preparedConvert, ctx, body)
     const { signature, create } = await this.approval(ctx, p, body)
     this.on(ctx.accountKey)
     return this.exclusive(() => this.sendConvert(ctx, p, signature, create))
@@ -1683,9 +1701,10 @@ export class BridgeOut {
    * that Safe may be signed or on its way (a sibling setup or its prepare, a conversion, a move on the relayer path): its
    * Safe nonce is the one such an add would sign.
    */
-  backupPort(): { client: PublicClient; relayer: () => Address; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean> } {
+  backupPort(): { client: PublicClient; relayer: () => Address; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void } {
     return {
       client: this.l1,
+      forget: (accountKey) => this.forget(accountKey),
       relayer: () => this.relayer.address,
       send: (tx, onSigned) => this.exclusive(() => this.sendOwnerAdd(tx, onSigned)),
       busy: async (accountKey) => {
@@ -1863,10 +1882,7 @@ export class BridgeOut {
   async submitSibling(ctx: AccountContext, body: OwnerSignature): Promise<SiblingView> {
     if (!oneAuthV4Deployment(ethereumRegistry)) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
     if (this.inFlight || this.bundling.size > 0) throw new HttpError(503, 'BRIDGE_BUSY', 'another move from Ethereum is being sent, try again in a minute')
-    const p = body && typeof body.prepareId === 'string' ? this.preparedSibling.get(body.prepareId) : undefined
-    if (!p || p.accountKey !== ctx.accountKey) throw new HttpError(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
-    this.preparedSibling.delete(p.prepareId)
-    if (p.expires < this.now()) throw new HttpError(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
+    const p = await this.take(this.preparedSibling, ctx, body)
     const { signature, create } = await this.approval(ctx, p, body)
     // otto/mamoru#507: the home's owners are read again under the owner-set lock, which a backup add holds for its whole
     // check-then-send: a backup cannot land between this check and the sibling's journal row.
