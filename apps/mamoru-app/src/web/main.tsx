@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client'
 import { ApiContext, earlyStatsView, httpClient, type ApiClient } from './api/client.ts'
 import { queryKeys } from './api/queries.ts'
 import { applyPreferences } from './lib/preferences.ts'
+import { captureWithdrawIntent } from './lib/withdraw-intent.ts'
 import { buildRouter } from './router.tsx'
 import './styles.css'
 
@@ -14,6 +15,8 @@ const api: ApiClient = fixtures ? (await import('./fixtures/client.ts')).fixture
 
 // otto/mamoru#545: this device's language and theme on <html> before the first paint.
 applyPreferences()
+// Spec 015 (otto/mamoru#560): a withdraw link's amount, read before the router drops the param it does not know.
+captureWithdrawIntent()
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } })
 const router = buildRouter()
