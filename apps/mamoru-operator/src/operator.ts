@@ -6,7 +6,7 @@ import { address, baseRegistry, ethereumRegistry, uniswapV3PoolAbi, tokenMesseng
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
 import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, readUserOpEvent, restoreHistoryCursor, senderNotEoa, type HistoryCursor, type ObserveInput, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
-import { ENV_SCOPED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
+import { ENV_SCOPED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, withStrategy, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import {
   LIVE_CAP_USDC,
   activationBatch,
@@ -810,6 +810,8 @@ export type OperatorConfig = {
   depth?: NonNullable<PolicyVersion['depth']>
   /** Spec 006 (otto/mamoru#147): engine settings per account, pulled from D1. Absent: capUsdc and depth above, as before. */
   settings?: Pick<EngineSettingsSource, 'forAccount' | 'status'> & Partial<Pick<EngineSettingsSource, 'otherSafes'>>
+  /** otto/mamoru#617 (spec 019): what each owner chose, applied over the settings above. Absent: this operator takes no choices. */
+  strategies?: Pick<EngineSettingsSource, 'strategyOf'>
   /**
    * otto/mamoru#140 (part2 #5): independent providers (MAMORU_RPC_TRUSTED) that must agree, at least two of them,
    * before an owner signature the off-chain verifier refused is ever paid for. Absent or fewer than two: such a
@@ -3830,6 +3832,20 @@ export class Operator {
   }
 
   enginePolicyOf(acc: AccountState): PolicyVersion {
+    const p = this.settingsPolicyOf(acc)
+    if (!this.cfg.strategies) return p
+    // otto/mamoru#617 (spec 019 ST-07): last, over every setting. One object per outcome, as the memos below.
+    const chosen = withStrategy(p, this.cfg.strategies.strategyOf(acc.accountKey))
+    if (!chosen.strategy) return p
+    const made = this.strategyPolicies.get(p) ?? {}
+    this.strategyPolicies.set(p, made)
+    return (made[chosen.strategy] ??= chosen)
+  }
+
+  private readonly strategyPolicies = new WeakMap<PolicyVersion, Partial<Record<NonNullable<PolicyVersion['strategy']>, PolicyVersion>>>()
+
+  /** The account's policy under its engine settings, before what its owner chose (`enginePolicyOf`). */
+  private settingsPolicyOf(acc: AccountState): PolicyVersion {
     // otto/mamoru#293: a V4 account's pools are MamoruRegistry's, read on chain (v4Engine), never the static template's.
     if (this.onV4(acc) && this.cfg.oneAuth && acc.grants[0]?.grant.oneAuthV4) {
       const v = this.v4Engine(acc).policy

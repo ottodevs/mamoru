@@ -8,3 +8,20 @@ import type { PolicyVersion } from './types.ts'
 export function strategyCovers(p: Pick<PolicyVersion, 'buckets'>): boolean {
   return p.buckets.some((b) => b.id === 'stables' && b.pools.length === 0 && (b.vaults?.length ?? 0) > 0)
 }
+
+/** What an owner chose, as the operator holds it. Any other name than `vault` or `policy` is one this code cannot run. */
+export type StrategyChoice = { strategy: string; policyId: string | null }
+
+/**
+ * otto/mamoru#617 (spec 019 ST-06, ST-07): the policy the engine decides with under what the owner chose, applied after
+ * every setting, so none of them raises the account above it. No choice (null): `p` itself. A choice that is not known,
+ * or that `p` cannot run, leaves the account buying nothing.
+ */
+export function withStrategy(p: PolicyVersion, choice: StrategyChoice | 'unknown' | null): PolicyVersion {
+  if (choice === null) return p
+  if (choice !== 'unknown') {
+    if (choice.strategy === 'vault' && strategyCovers(p)) return { ...p, strategy: 'vault' }
+    if (choice.strategy === 'policy' && choice.policyId === p.policyId) return p
+  }
+  return { ...p, strategy: 'unknown' }
+}

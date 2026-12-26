@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { metricsSignature, verifySettingsResponse } from '@mamoru/operator-auth'
-import { canonicalSettingsJson, DEFAULT_CAP_USDC, DEFAULT_ENGINE_SETTINGS, OPS_FLAGS, parseEngineSettings, validateAccountCaps, validateEngineSettings, type EngineSettings, type OpsFlagName } from '@mamoru/policy'
+import { canonicalSettingsJson, DEFAULT_CAP_USDC, DEFAULT_ENGINE_SETTINGS, OPS_FLAGS, parseEngineSettings, validateAccountCaps, validateEngineSettings, type EngineSettings, type OpsFlagName, type StrategyChoice } from '@mamoru/policy'
 
 /**
  * Spec 006 (otto/mamoru#147): the operator's side of engine settings. Pulls the active versions from the app Worker
@@ -20,8 +20,15 @@ export const SETTINGS_STALE_MS = 15 * 60_000
  * the file hands control back to D1. Logged at every change and reported as source 'local'. See spec 006.
  */
 export const LOCAL_OVERRIDE_FILE = 'engine-settings.local.json'
+const LAST_KNOWN_GOOD_FILE = 'engine-settings.json'
 
 export type SettingsVersion = { id: number; env: 'prod' | 'beta'; accountKeys: string[] | null; template: string; settings: EngineSettings; hash: string; createdAt: string }
+/**
+ * otto/mamoru#617 (spec 019): what an owner chose for one account. `id` is the order of the choices (`approvedAt` is only
+ * shown). `strategy` is `vault` or `policy`; a name this operator does not know is kept as it came, and leaves the
+ * account buying nothing (`withStrategy`).
+ */
+export type StrategyRow = StrategyChoice & { id: number; env: 'prod' | 'beta'; approvedAt: string }
 /** `accountCaps` (otto/mamoru#26): lowercase account key to whole USDC, over the environment's cap. */
 /**
  * `ownerSafes` (otto/mamoru#212): lowercase account key to the other Safe addresses its owner holds in its environment,
@@ -59,6 +66,8 @@ export type SettingsStatus = {
   override: string[]
   /** otto/mamoru#129: runtime flags from the latest applied pull. No successful pull yet: every flag off. */
   flags: Record<OpsFlagName, boolean>
+  /** otto/mamoru#617: `known` false: no list of choices was ever accepted, and no account buys. `choices`: how many are held. */
+  strategies: { known: boolean; choices: number; problem: string | null }
 }
 
 type Fetch = (input: string, init?: RequestInit) => Promise<Response>
@@ -119,6 +128,104 @@ function parseOwnerSafes(raw: unknown): Record<string, string[]> {
     out[k.toLowerCase()] = (v as string[]).map((a) => a.toLowerCase())
   }
   return out
+}
+
+/**
+ * otto/mamoru#617 (spec 019 ST-05): every choice this operator runs, by lowercase account key, the ones a later payload no
+ * longer brought included; null: no list was ever accepted. Apart from the settings (`Payload`), so a file whose settings
+ * no longer pass keeps them. `beta`: the accounts of the beta environment in the same body, null when never read.
+ * `problem`: why the last body's list was not taken, and the accounts whose choice cannot be read. `seen` on a row: the id
+ * of an entry served for that account that could not be read; no older one replaces the row.
+ */
+type Choices = { rows: Record<string, StrategyRow & { seen?: number }> | null; beta: string[] | null; problem: string | null }
+const NO_CHOICES: Choices = { rows: null, beta: null, problem: null }
+
+/** The strategy of a choice that was served and could not be read: a name no code runs, so the account buys nothing. */
+const UNREAD = 'unread'
+
+function isStrategyRow(v: unknown): v is StrategyRow {
+  const r = v as StrategyRow | null
+  return !!r && typeof r === 'object' && Number.isSafeInteger(r.id) && r.id > 0 && (r.env === 'prod' || r.env === 'beta') && typeof r.strategy === 'string' && (r.strategy === 'policy' ? typeof r.policyId === 'string' && r.policyId.trim() !== '' : r.policyId === null || typeof r.policyId === 'string') && typeof r.approvedAt === 'string'
+}
+
+/**
+ * otto/mamoru#617 (spec 019 ST-05): the `strategies` field of a body over the choices already held. A choice is replaced
+ * only by a later one (a higher id), so a missing field, a missing account or an older row changes nothing: losing one
+ * would buy volatile tokens for someone who chose none. An entry out of shape never keeps another owner's choice, or the
+ * rest of the payload (a brake), from arriving: a held `vault` stays, and any other account buys nothing until its entry
+ * can be read, never from a row older than the one it had.
+ */
+function choicesOver(held: Choices, body: unknown, from: 'worker' | 'file' = 'worker'): Choices {
+  // `seen` is this operator's own note: read back from its file, never taken from the Worker.
+  const seenOf = (v: unknown) => (from === 'file' ? idIn(v, 'seen') : 0)
+  const { strategies: raw, betaAccounts } = (body ?? {}) as { strategies?: unknown; betaAccounts?: unknown }
+  const beta = Array.isArray(betaAccounts) && betaAccounts.every((k) => typeof k === 'string') ? betaAccounts.map((k) => k.toLowerCase()) : held.beta
+  const list = raw && typeof raw === 'object' && !Array.isArray(raw) ? Object.entries(raw) : null
+  const problems = list ? [] : [raw === undefined || raw === null ? 'list not served' : 'list not an object']
+  const rows = new Map(Object.entries(held.rows ?? {}))
+  const unread = new Set<string>()
+  for (const [k, v] of list ?? []) {
+    const key = k.toLowerCase()
+    const was = rows.get(key)
+    if (isStrategyRow(v)) {
+      const seen = seenOf(v)
+      const later = !was || (v.id >= (was.seen ?? 0) && (v.id > was.id || (v.id === was.id && was.strategy === UNREAD)))
+      if (later) rows.set(key, { id: v.id, env: v.env, strategy: v.strategy, policyId: v.policyId, approvedAt: v.approvedAt, ...(seen ? { seen } : {}) })
+      continue
+    }
+    unread.add(key)
+    const seen = Math.max(was?.seen ?? 0, seenOf(v), idIn(v, 'id'))
+    rows.set(key, { ...(was?.strategy === 'vault' ? was : { id: was?.id ?? 0, env: 'prod', strategy: UNREAD, policyId: null, approvedAt: '' }), ...(seen ? { seen } : {}) })
+  }
+  for (const [key, v] of rows) if (v.strategy === UNREAD) unread.add(key)
+  if (unread.size) problems.push(`cannot read the choice of ${[...unread].map((k) => k.slice(0, 8)).sort().join(', ')}`)
+  if (!beta && rows.size) problems.push('no list of beta accounts')
+  return { rows: list ? Object.fromEntries(rows) : held.rows, beta, problem: problems.join('; ') || null }
+}
+
+/** A field of an entry that may be of any shape, when it is an id. */
+function idIn(v: unknown, field: 'id' | 'seen'): number {
+  const n = (v as Record<string, unknown> | null)?.[field]
+  return Number.isSafeInteger(n) ? (n as number) : 0
+}
+
+/**
+ * otto/mamoru#617 (spec 019 ST-04 to ST-06): what the owner of `accountKey` chose, null for no choice, or `unknown`: no
+ * list was ever accepted; the choice was made in the other environment, or the environment is not known; or the account is
+ * a Safe on another chain of one that chose (`<key>@<chain>`, `remoteAccountKey`). That Safe is outside every strategy,
+ * `policy` included (the policies an owner can choose have no bucket on another chain, ST-02): it buys nothing and what it
+ * holds comes home.
+ */
+function choiceOf(c: Choices, accountKey: string): StrategyRow | 'unknown' | null {
+  if (!c.rows) return 'unknown'
+  const key = accountKey.toLowerCase()
+  const home = key.split('@')[0]!
+  const row = c.rows[home]
+  if (!row) return null
+  return home === key && c.beta && row.env === (c.beta.includes(key) ? 'beta' : 'prod') ? row : 'unknown'
+}
+
+/**
+ * otto/mamoru#617: the choices on disk, for an operator started without the settings URL (it pulls nothing and runs the
+ * code defaults, but still holds its owners to what they chose). Null: this state dir never had any settings.
+ */
+export function heldStrategies(stateDir: string): Pick<EngineSettingsSource, 'strategyOf'> | null {
+  const file = join(stateDir, LAST_KNOWN_GOOD_FILE)
+  if (!existsSync(file)) return null
+  let c = NO_CHOICES
+  try {
+    c = choicesOver(NO_CHOICES, JSON.parse(readFileSync(file, 'utf8')), 'file')
+  } catch (e) {
+    c = { ...NO_CHOICES, problem: (e as Error).message }
+  }
+  if (c.problem) console.log(`[alert] strategies: ${LAST_KNOWN_GOOD_FILE} and no settings URL to ask: ${c.problem}: ${!c.rows ? 'no account buys' : c.beta ? 'it buys nothing' : 'no account that chose buys'}`)
+  return { strategyOf: (accountKey) => choiceOf(c, accountKey) }
+}
+
+/** One line for the log: 8-character keys, sorted, with the strategy and the id of the choice, or `none`. */
+export function describeStrategies(m: Record<string, StrategyRow>): string {
+  const keys = Object.keys(m).sort()
+  return keys.length ? keys.map((k) => `${k.slice(0, 8)}=${m[k]!.strategy}#${m[k]!.id}`).join(', ') : 'none'
 }
 
 /** One line for the log: 8-character keys and caps, sorted, or `none`. */
@@ -182,6 +289,9 @@ export function resolveFor(p: Payload | null, accountKey: string): { settings: E
 
 export class EngineSettingsSource {
   private payload: Payload | null = null
+  private choices: Choices = NO_CHOICES
+  /** The choices as the file on disk has them. */
+  private choicesSaved = JSON.stringify([null, null])
   private source: 'd1' | 'last-known-good' | 'default' | 'local' = 'default'
   private lastPullAt: string | null = null
   private lastError: string | null = null
@@ -196,12 +306,14 @@ export class EngineSettingsSource {
   private localError: string | null = null
   private readonly startedAt: number
   private staleAlerted = false
+  /** otto/mamoru#617: the last thing said about the choices not being known or not being taken, so it is said once. */
+  private strategiesSaid: string | null = null
   private readonly file: string
 
   constructor(
     private readonly o: { url: string | null; secret: string; stateDir: string; /** The operator policy allocation, for the cap rule. */ allocation?: string; fetch?: Fetch; now?: () => number; override?: SettingsOverride; onChange?: () => void },
   ) {
-    this.file = join(o.stateDir, 'engine-settings.json')
+    this.file = join(o.stateDir, LAST_KNOWN_GOOD_FILE)
     this.startedAt = this.now()
     this.loadLastKnownGood()
     this.readLocal()
@@ -214,7 +326,10 @@ export class EngineSettingsSource {
   private loadLastKnownGood(): void {
     if (!existsSync(this.file)) return
     try {
-      this.payload = checkPayload(JSON.parse(readFileSync(this.file, 'utf8')), null, { ...(this.o.allocation ? { allocation: this.o.allocation } : {}) })
+      const raw: unknown = JSON.parse(readFileSync(this.file, 'utf8'))
+      this.choices = choicesOver(NO_CHOICES, raw, 'file')
+      this.choicesSaved = this.choicesKey()
+      this.payload = checkPayload(raw, null, { ...(this.o.allocation ? { allocation: this.o.allocation } : {}) })
       this.source = 'last-known-good'
       if (Object.keys(this.payload.accountCaps).length) console.log(`[settings] account caps: ${describeAccountCaps(this.payload.accountCaps)} (last-known-good)`)
     } catch (e) {
@@ -222,10 +337,43 @@ export class EngineSettingsSource {
     }
   }
 
+  /** What of the choices a restart needs from the file: the rows and who is in beta. */
+  private choicesKey(): string {
+    return JSON.stringify([this.choices.rows, this.choices.beta])
+  }
+
   private saveLastKnownGood(p: Payload): void {
-    const tmp = `${this.file}.tmp`
-    writeFileSync(tmp, JSON.stringify(p), { mode: 0o600 })
-    renameSync(tmp, this.file)
+    const text = JSON.stringify({ ...p, strategies: this.choices.rows })
+    try {
+      const tmp = `${this.file}.tmp`
+      writeFileSync(tmp, text, { mode: 0o600 })
+      renameSync(tmp, this.file)
+    } catch (e) {
+      // otto/mamoru#617: a file with the choices from before these ones would let a restart with the Worker down buy for an
+      // owner who has just chosen not to. Written in place then: cut short, it cannot be read and nobody buys.
+      if (this.choicesKey() !== this.choicesSaved) this.saveInPlace(text)
+      throw e
+    }
+    this.choicesSaved = this.choicesKey()
+  }
+
+  private persist(p: Payload): void {
+    try {
+      this.saveLastKnownGood(p)
+      this.dirty = false
+    } catch (e) {
+      this.dirty = true
+      this.lastError = `applied, but the last-known-good file was not written: ${(e as Error).message}`
+    }
+  }
+
+  private saveInPlace(text: string): void {
+    try {
+      writeFileSync(this.file, text, { mode: 0o600 })
+      this.choicesSaved = this.choicesKey()
+    } catch (e) {
+      console.log(`[alert] strategies: ${LAST_KNOWN_GOOD_FILE} cannot be written and may hold older choices, do not restart this operator: ${(e as Error).message}`)
+    }
   }
 
   /** Reads the local emergency file. A file that is not valid settings is ignored and reported, never half-applied. */
@@ -254,6 +402,14 @@ export class EngineSettingsSource {
     this.staleAlerted = stale
   }
 
+  /** otto/mamoru#617: pages once when no account buys because the choices are not known, or a list was not taken. */
+  private sayStrategies(): void {
+    const { known, problem } = this.status().strategies
+    const say = !known ? `not known (${problem ?? 'no pull yet'}): no account buys until they are` : problem ? `${problem}: the choices held stay, and an account whose choice cannot be read buys nothing unless it is on a held vault` : null
+    if (say && say !== this.strategiesSaid) console.log(`[alert] strategies: ${say}`)
+    this.strategiesSaid = say
+  }
+
   /** One pull. Never throws: a failure keeps what runs and is reported in `status()`. Returns whether anything changed. */
   async pull(): Promise<boolean> {
     const localChanged = this.readLocal()
@@ -268,14 +424,19 @@ export class EngineSettingsSource {
       const body = await res.text()
       // Checked against the clock after the reply arrived: a pull that crossed a minute boundary still verifies.
       if (!(await verifySettingsResponse(this.o.secret, body, res.headers.get('x-mamoru-sig'), this.now()))) throw new Error('response signature does not verify')
-      const next = checkPayload(JSON.parse(body), this.payload, { ...(this.o.allocation ? { allocation: this.o.allocation } : {}) })
+      const raw: unknown = JSON.parse(body)
+      const next = checkPayload(raw, this.payload, { ...(this.o.allocation ? { allocation: this.o.allocation } : {}) })
       // otto/mamoru#129: flags are part of this diff too, so a /ops flip with no engine-settings change still fires
       // onChange (boot.ts's syncYieldLedger) and is written to the last-known-good file.
       // otto/mamoru#26: account caps too, compared on full keys (the log line's 8-character keys could collide).
       const capsChanged = canonicalCaps(next.accountCaps) !== canonicalCaps(this.payload?.accountCaps ?? {})
-      const changed = capsChanged || JSON.stringify(next.versions.map((v) => [v.id, canonicalSettingsJson(v.settings), v.accountKeys])) + next.betaAccounts.join() + JSON.stringify(next.flags) + JSON.stringify(next.scopedFlags) !==
+      // otto/mamoru#617: choices too, the first list accepted (even an empty one) included: from then on they are known.
+      const choices = choicesOver(this.choices, raw)
+      const strategiesChanged = JSON.stringify(choices.rows) !== JSON.stringify(this.choices.rows)
+      const changed = strategiesChanged || capsChanged || JSON.stringify(next.versions.map((v) => [v.id, canonicalSettingsJson(v.settings), v.accountKeys])) + next.betaAccounts.join() + JSON.stringify(next.flags) + JSON.stringify(next.scopedFlags) !==
         JSON.stringify((this.payload?.versions ?? []).map((v) => [v.id, canonicalSettingsJson(v.settings), v.accountKeys])) + (this.payload?.betaAccounts ?? []).join() + JSON.stringify(this.payload?.flags ?? {}) + JSON.stringify(this.payload?.scopedFlags ?? {})
       this.payload = next
+      this.choices = choices
       this.source = 'd1'
       this.lastPullAt = new Date(at).toISOString()
       this.lastError = null
@@ -283,23 +444,22 @@ export class EngineSettingsSource {
       if (changed || this.dirty) {
         // Applied in memory first, then written: a failed write is reported and retried on the next pull, and the
         // engines still get the new set now.
-        try {
-          this.saveLastKnownGood(next)
-          this.dirty = false
-        } catch (e) {
-          this.dirty = true
-          this.lastError = `applied, but the last-known-good file was not written: ${(e as Error).message}`
-        }
+        this.persist(next)
       }
       if (changed) {
         if (capsChanged) console.log(`[settings] account caps: ${describeAccountCaps(next.accountCaps)}`)
+        if (strategiesChanged && choices.rows) console.log(`[settings] strategies: ${describeStrategies(choices.rows)}`)
         console.log(`[settings] applied ${next.versions.map((v) => `v${v.id} ${v.env}${v.accountKeys ? ' canary' : ''} "${v.template}"`).join(', ') || 'none (defaults)'}`)
         this.o.onChange?.()
       }
+      this.sayStrategies()
       return changed || localChanged
     } catch (e) {
+      // otto/mamoru#617: what could not be written before is tried again with the Worker down too, when a restart needs it.
+      if (this.dirty && this.payload) this.persist(this.payload)
       this.lastError = (e as Error).message
       console.log(`[settings] pull refused or failed, keeping ${this.source}: ${this.lastError}`)
+      this.sayStrategies()
       this.checkStale()
       return localChanged
     }
@@ -362,6 +522,14 @@ export class EngineSettingsSource {
     return { settings, versionId: r.versionId, source: r.versionId === null ? 'default' : this.source, override: this.overrideKeys(), accountCapUsdc: own, canary: r.canary }
   }
 
+  /**
+   * otto/mamoru#617 (spec 019 ST-07): what the owner of this account chose. Apart from `forAccount` on purpose: whichever
+   * settings run (D1, last-known-good, the local file, the code defaults), the choice is the same and goes on top.
+   */
+  strategyOf(accountKey: string): StrategyRow | 'unknown' | null {
+    return choiceOf(this.choices, accountKey)
+  }
+
   /** otto/mamoru#212: the other Safe addresses of this account's owner (its cap counts them too); normally none. */
   otherSafes(accountKey: string): string[] {
     return this.payload?.ownerSafes?.[accountKey.toLowerCase()] ?? []
@@ -377,6 +545,7 @@ export class EngineSettingsSource {
       versions: (this.payload?.versions ?? []).map((v) => ({ id: v.id, env: v.env, canary: v.accountKeys !== null, template: v.template, hash: v.hash })),
       override: this.overrideKeys(),
       flags: this.flags(),
+      strategies: { known: !!this.choices.rows, choices: Object.keys(this.choices.rows ?? {}).length, problem: this.choices.problem },
     }
   }
 }
