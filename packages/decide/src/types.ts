@@ -1,3 +1,4 @@
+import type { Origin } from './backoff.ts'
 import type { Address, ChainId, Hex, ReasonCode } from '@mamoru/domain'
 import type { Registry, RegistryName } from '@mamoru/registry'
 
@@ -514,4 +515,10 @@ export type Decision = {
    * send it back. Outside the premise hash and the id, as `waiting`. Absent: nothing due (or the review was paused).
    */
   returnDue?: { bucket: string; chainId: ChainId; amount: bigint }
+  /**
+   * otto/mamoru#569 (spec 016 OBK-K1): the proposal's candidate key and the rule that proposed it, for the engine's per-key
+   * backoff. Outside the premise hash and the id, as `waiting`. Absent on a hold.
+   */
+  candidateKey?: string
+  origin?: Origin
 }
