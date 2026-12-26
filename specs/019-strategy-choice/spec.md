@@ -1,0 +1,182 @@
+# 019: An owner chooses the strategy of the account
+
+Ticket: otto/mamoru#617. Related: #552 (volatile exposure, live and never activated), #618 (policy v9 for `70 / 30`),
+#598 and spec 017 (one approval on every chain), spec 018 (which passkeys can approve), spec 014 (Monad money home).
+Status: r5, 23 Dec 2026. r4 reviewed by two models of different families; r5 changes only the screens (ST-10 to ST-13) and splits
+T5, after the owner approved the design. Waits for the three owner decisions at the end.
+
+## Decision (both partners, 23 Dec 2026)
+
+- Two strategies in this release: **`100% vault`** (all the USDC lent in the Stable vaults) and **`70 / 30`** (70 % in
+  the vaults, 30 % cbBTC held on the Safe). No slider, no other percentages. More strategies come later.
+- **Nothing moves until the owner chooses.** Leaving the screens, not opening the app or tapping `Keep my pools` leaves
+  the account as it is.
+- **No automatic rebalancing.** If bitcoin rises and the mix becomes 60 / 40, the engine does nothing.
+- The choice stays open: the owner can change it from Positions.
+
+**One sentence:** the owner picks a strategy with one passkey approval, and the engine holds the account to it until the
+owner picks another.
+
+## State in code (origin/main `418d40a2`)
+
+- `exposure: { volatileBps: 0 }` empties the pool buckets of a policy that has a Stable bucket with vaults (v7, v8),
+  sells the volatile tokens and puts the USDC in the vault, inside the sessions already signed
+  (`packages/decide/src/exposure.test.ts`). No signature is needed.
+- That setting exists per environment, or for the accounts of one canary. Only the newest version for everybody and one
+  canary newer than it are in force (`activeVersions`, `apps/mamoru-app/src/api/engine-settings.ts`). A choice stored as
+  a canary would be undone by the next settings version, and the engine would buy back into the pools.
+- `account_cap_overrides` is the pattern for a value per account: append-only, the newest row wins, one environment,
+  carried in the signed settings payload (`accountCaps`). Three things in it are safe for a cap and wrong for a strategy:
+  a missing table reads as an empty list, an account that disappears loses its value, and the value spreads to the other
+  Safes of the owner (ST-04, ST-05).
+- `forAccount` (`apps/mamoru-operator/src/engine-settings.ts`) has two early returns, the local file and the code
+  defaults, that carry no share (ST-07).
+- `70 / 30` cannot run today: weights are part of the signed policy and no bucket holds a token. It needs #618.
+- `weightTargets` scales the pool buckets of a policy and nothing else. The remote Monad bucket of v7 keeps its 15 % at
+  share 0 (new entries on Monad are paused, by a setting), and a bucket without a pool, like the one #618 adds, would
+  keep its weight too. v8 has no remote bucket.
+
+## Requirements
+
+### The choice
+
+- **ST-01** The strategy of an account is `vault`, or `policy` with the id of a policy. `vault` puts every bucket other
+  than Stable at 0, remote and token buckets included, and gives their weight to Stable. `policy` runs that signed
+  policy, lowered only by a setting (ST-07). No row means the policy the account runs today.
+- **ST-02** A choice is offered and accepted only for an account whose policy has a Stable bucket with vaults (v7, v8 and
+  the version of #618). `policy` is accepted only for the version of #618, which is what `70 / 30` means: with an
+  assertion when the account already runs it, with the signed policy transaction when it does not. Any other account
+  does not see the notice.
+- **ST-03** A choice needs proof from a signer that can approve for the account (the set spec 018 defines): a passkey
+  assertion over a challenge bound to the account, the environment, the strategy and the policy id, or the signed
+  policy transaction of the first `70 / 30`, checked by the Worker like any owner operation. Each proof is accepted
+  once: a challenge is consumed on use, and a signed transaction is unique in the table by the hash it signs. A signed-in session alone never changes a strategy (constitution VIII).
+- **ST-04** Choices are kept in an append-only table: account, environment, strategy, policy id, time and proof. The
+  row is written when the owner approves, so the newest approval wins. It covers the Safe it was approved for, in that
+  environment, and no other Safe of the owner. A Monad sleeve of an account on `vault` or `70 / 30` buys nothing
+  (ST-06) and does not count in ST-08; what it already holds comes home as spec 014 defines, and until then Positions
+  shows it as outside the strategy.
+
+### The engine
+
+- **ST-05** The settings payload carries the newest row of each account in a field of its own. If the Worker cannot read
+  the table it fails the request; it never serves an empty list in its place. The operator keeps the row it has for an
+  account until a payload brings one approved later, so a missing field, a missing account or an older row changes
+  nothing. The rest of that payload still applies, because a brake has to arrive. A new row is a change: it is written
+  to the last-known-good file and announced. That file always holds every row the operator runs, the kept ones
+  included.
+- **ST-06** When the operator does not know what an account chose, that account **buys nothing**: no vault redeem to fund
+  an entry, no swap out of USDC, no mint, no increase, no bridge out, and no re-range started. It sells nothing because
+  of this either. Exits, withdrawals and stops run as always. It is unknown when no list was ever accepted, and when the
+  row names a policy the account does not run yet. This holds on every result ST-07 names.
+- **ST-07** The strategy is applied last, on every result `forAccount` can return: D1, last-known-good, the local file
+  and the code defaults. No setting can raise an account above its strategy; any of them can lower it.
+- **ST-08** The operator reports per account the row it runs, whether it comes from a kept list, and whether the move is
+  finished. `vault` is finished when no pool position is left outside `stables-lp`, no volatile token is above the
+  dust floor the engine already uses and no USDC above the deposit floor waits outside the vault. `70 / 30` is finished at the first review on that policy with nothing left to do and
+  nothing holding it back (ST-06, or a setting of ST-07). Finished stays finished until the next choice. A USDC/USDT position is left as it is and shown in Positions.
+- **ST-09** On `100% vault` and on `70 / 30`, a price move alone never makes the engine trade. What a deposit or a
+  withdrawal does is defined in #618, which trades only the amount that arrives or leaves, never the holdings to restore
+  the mix.
+
+### The app
+
+- **ST-10** The notice shows once per account on Portfolio, in the place and colour of `SignBanner`, and goes away for
+  good when the owner chooses or taps `Keep my pools`. That tap is stored per account on the server, apart from the
+  choices, and is not one. Leaving the stage before the approval (ST-11) keeps the notice.
+- **ST-11** The flow is one full-screen stage with four scenes: the introduction (strategies exist, more to come), the
+  choice (two cards, one sentence each, the shapes of the ones to come, and `Keep my pools`), the review (what Mamoru
+  does, the mix now and after folded under `What changes`, the cost, the approval) and the farewell. Every scene can
+  be left without choosing. From `Change` (ST-14) it opens on the choice, and `Keep my pools` is there only while the
+  account has made no choice. Nothing is picked beforehand. The two stones of the mark carry the meaning and stay on
+  stage from the first scene to the last: one for `100% vault`, two for `70 / 30`, where the small one covers 30 % of
+  the ink. With reduced motion the scenes change with no movement. The stage works by keyboard and at 320 px wide.
+- **ST-12** No screen calls a strategy temporary or provisional, promises a date for the next ones, or promises a
+  result. The vault is "safer", never "safe" or "without risk". The `70 / 30` review says that the mix moves with the price
+  of bitcoin.
+- **ST-13** The review shows the estimated cost in USDC (swaps and network fees). If it cannot be estimated, the screen
+  says so, offers to try again and the approval waits.
+- **ST-14** Positions shows the strategy, the move while it runs, and a `Change` control that is always available: the
+  newest choice wins, also in the middle of a move or while a signature waits to confirm.
+- **ST-15** History shows the change as **one** entry in the Account bucket, `Changed strategy to 100% vault`. Its detail
+  lists the steps with their transactions, the cost paid, the limits that applied and that the choice stays open. A step is
+  an engine operation run for that row until the move is finished (ST-08); it carries the row id. Deposits, withdrawals
+  and everything after that are entries of their own.
+- **ST-16** The whole of it is behind one scopable flag, `strategies`, default off. The flag gates the screens and new
+  choices only: turning it off never changes what an account runs.
+
+### Prompts
+
+| Operation | Prompts | On chain |
+|---|---|---|
+| Choose `100% vault` | 1 passkey assertion | no, the signed sessions already allow it |
+| Choose `70 / 30`, first time | 1 passkey signature | yes, the policy of #618 |
+| Change between the two on that policy | 1 passkey assertion | no |
+| `Keep my pools`, leave the stage | 0 | no |
+
+## Scenarios
+
+- **S-01** (ST-01) A v8 account at 50/25/25 picks `100% vault`: it ends with no pool position, no WETH or cbBTC above
+  dust and all its USDC above the deposit floor in the vault.
+- **S-02** (ST-07) With S-01 done, each of these leaves the account out of the pools: a new settings version for everybody
+  at 10000, a canary, the local file, and an override that fails validation and falls back to the code defaults.
+- **S-03** (ST-05) With S-01 done, each of these leaves the account out of the pools: a Worker that does not serve the
+  field, one that serves it without the account (before and after a restart), one whose table is missing, and a restart
+  with the Worker down right after the choice.
+- **S-04** (ST-06) An operator starts with no file and no reachable Worker: no vault redeem for an entry, no swap out of
+  USDC, no mint, and an out-of-range position stays as it is. A withdrawal still completes. Same with the local file.
+- **S-05** (ST-02, ST-03) A valid session with no assertion, a challenge for another account, one for the other strategy,
+  one already used, `policy` naming v8, `70 / 30` by assertion on an account that does not run #618, the same signed
+  transaction sent twice or encoded in another way, and any choice on a v6 account are all refused, and no row is written.
+- **S-06** (ST-04) A choice made in beta changes nothing in production, and a choice for one Safe changes nothing in the
+  owner's other Safe.
+- **S-07** (ST-10) Leaving the stage, reloading and `Keep my pools`: no choice is written and nothing moves. After
+  `Keep my pools` the notice is gone on a second device too.
+- **S-08** (ST-09) An account on `70 / 30` lives through bitcoin +50 % and -50 %: zero trades.
+- **S-09** (ST-15) After S-01, History has one new entry with its steps, none of them appears alone, and a deposit made
+  during the move does.
+- **S-10** (ST-01) A v7 account picks `100% vault`, with the Monad pause on and with it off: Base ends in the vault, the
+  15 % of the remote bucket included, and nothing is bridged out.
+- **S-11** (ST-16) The flag goes off with accounts on `vault`: they stay in the vault, and a new choice is refused.
+- **S-12** (ST-04, ST-06) A v8 account on `vault` signs `70 / 30` and picks `100% vault` before the signature confirms: it
+  ends on `vault`. If the signature never confirms, it buys nothing.
+
+S-01 to S-04 and S-10 run on a fork with the same `decide` as production. S-08, S-12 and the
+`70 / 30` cases of S-05 wait for #618.
+
+## Threats
+
+- **A stolen session** cannot change a strategy (ST-03).
+- **A compromised app Worker** can already set the share for a whole environment (#552). This adds no power: the worst it
+  can do is trade between the pools and the vault inside the signed limits, at the cost of the swaps. Funds never leave
+  the Safe.
+- **A lost choice** is the dangerous failure, because it would buy volatile tokens for people who chose none. ST-05 keeps
+  the choice and ST-06 makes what is left end in "buy nothing".
+- **The vault is not free of bitcoin risk.** It lends against cbBTC, so a crash can reach it (ST-12).
+
+## Tasks
+
+One PR each, in this order; T5a can land at any time before T5b. None deploys, activates a setting or turns the flag on.
+
+1. **T1, store and serve** (ST-01, ST-04, ST-05): migration, reader, the payload field. Accepts S-06.
+2. **T2, weights** (ST-01): `vault` in `packages/decide`, remote and token buckets included. Accepts S-10 as a decide test.
+3. **T3, operator** (ST-05 to ST-08): keep, apply in `forAccount`, buy nothing when unknown, report. Accepts S-01 to S-04.
+   T1 is served in an environment before T3 runs there; otherwise every account there stops buying.
+4. **T4, choose** (ST-02, ST-03, ST-16): challenge and route, and where `Keep my pools` is kept (ST-10). Accepts S-05.
+5. **T5a, scenes** (ST-11 to ST-13): the stage and the notice as components, with fixtures, in the component catalogue only.
+   No route, no request and no flag.
+   **T5b, wired** (ST-10, ST-11, ST-13, ST-14, ST-16): the notice on Portfolio, the real mix, the cost and its retry, the
+   approval, Positions. Until T7 only accounts of the team have the flag: they can look at `70 / 30`, and its approval waits
+   as it does without a cost. Accepts S-07, S-11.
+6. **T6, History** (ST-15). Accepts S-09.
+7. **T7, `70 / 30`** (ST-02, ST-03, ST-09), after #618, with the signed policy transaction in the review.
+   Accepts S-08, S-12 and the `70 / 30` cases of S-05.
+
+## Owner decisions still open
+
+1. **Going back to the pools.** Recommended: not offered. The pools are not one of the two strategies, so the review says
+   that leaving them is one-way. Allowing it later means accepting `policy` with the id the account already runs.
+2. **When the notice opens to everybody.** Recommended: when both strategies work, so nobody is asked twice. T1 to T6 can
+   run on the team's accounts before that.
+3. **New accounts.** Recommended: they choose between the two during onboarding and never see the pools. Not covered by
+   this spec until decided.
