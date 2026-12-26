@@ -37,7 +37,7 @@ import { StateStore, loadOrCreateKey, stampVaultFeeFrom } from './state.ts'
 import { EntryStore, withHoldValue } from './yield-entries.ts'
 import { codeAt, coverSource, hypersyncTransfers, transfersTo, usdcBalanceAt, withCover, type CoverSource } from './flow-cover.ts'
 import { withReceipts, type BlockTimeReader, type ReceiptReader, type ReceiptSource, type SafeBlockReader } from './yield-receipts.ts'
-import { EngineSettingsSource, type SettingsOverride } from './engine-settings.ts'
+import { EngineSettingsSource, heldStrategies, type SettingsOverride } from './engine-settings.ts'
 import { DecisionLog } from './decision-log.ts'
 import { ReplayLog } from './replay-log.ts'
 import { PrincipalScanLoop, scanStart, type PrincipalScan, type RawLog, type ScanDeps } from './principal-scan.ts'
@@ -989,6 +989,8 @@ export async function bootOperator(o: BootOptions) {
   const settings = o.settingsUrl
     ? new EngineSettingsSource({ url: o.settingsUrl, secret: o.secret, stateDir: o.stateDir, allocation: policy.allocation, override: settingsOverride(knobs, o), onChange: () => { retune(); syncYieldLedger() } })
     : null
+  // otto/mamoru#617: without the settings URL, what the owners chose still holds, from the file of the last accepted pull.
+  const strategies = settings ?? heldStrategies(o.stateDir)
   if (settings && settings.status().override.length) console.log(`[settings] EMERGENCY OVERRIDE from env: ${settings.status().override.join(', ')} win over D1 until removed from the env`)
   // otto/mamoru#245: the stuck deadlines of each account's burns come from its engine settings (bridge.stuckAfterMin).
   if (bridgeMonad && settings) bridgeMonad.stuckAfterOf = (accountKey) => bridgeStuckAfterOf(settings.forAccount(accountKey).settings)
@@ -1024,6 +1026,7 @@ export async function bootOperator(o: BootOptions) {
       trustedClients: trustedParsed.map((t) => ({ label: t.label, client: createPublicClient({ transport: http(t.url, { timeout: 15_000 }) }) })),
       // Built once from the trusted URLs, here: a function, so no dump of the config carries the tokens.
       trustedScrub: makeScrubber(trustedParsed.map((t) => t.url)),
+      ...(strategies ? { strategies } : {}),
       ...recoveryTellerFor({ settingsUrl: o.settingsUrl, secret: o.secret, live, shadow: !!o.shadow, forked }),
       ...(settings ? { settings, opsFlags: () => settings.flags(), opsScopedFlags: () => settings.scopedFlags(), opsBetaAccounts: () => settings.betaAccounts() } : {}),
       ...(resolveV4Policy(policy.chain, process.env) ? { v4Policy: resolveV4Policy(policy.chain, process.env) } : {}),
