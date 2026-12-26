@@ -1,6 +1,6 @@
 import { createContext, useContext } from 'react'
 import { isValidPriceDivergence } from '../lib/price-divergence.ts'
-import { passkeyHint } from '../lib/passkey-sign.ts'
+import { noteApproval, passkeyHint } from '../lib/passkey-sign.ts'
 import type { GuardianStatusJson } from '@mamoru/account/guardian'
 import type { BackupProof } from '@mamoru/account/backup-owner'
 import type { BackupChallenge, BackupDone, BackupToSign, FollowAnswer, FollowDone } from '../lib/account-security.ts'
@@ -198,6 +198,7 @@ export class ApiRequestError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  noteApproval(path, typeof init?.body === 'string' ? init.body : undefined)
   const res = await fetch(path, {
     ...init,
     credentials: 'same-origin',

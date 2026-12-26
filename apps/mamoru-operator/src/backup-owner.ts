@@ -186,6 +186,11 @@ export class BackupOwnerRelay {
     this.sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)))
   }
 
+  /** Spec 018 RC-33: the account's prepares go with the signers that asked for them. */
+  forget(accountKey: string): void {
+    for (const [id, p] of this.prepared) if (p.accountKey === accountKey) this.prepared.delete(id)
+  }
+
   private get ownerClient(): OwnerClient {
     return this.deps.client as unknown as OwnerClient
   }

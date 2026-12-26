@@ -3,6 +3,7 @@
 // the no-ts (old) form still verifies, so the app Worker and this operator can deploy in either order.
 import { describe, expect, test } from 'bun:test'
 import type { AccountContext } from '@mamoru/domain'
+import { opsRequestSignature } from '@mamoru/operator-auth'
 // Cross-runtime check only: the app Worker's own signer (Web Crypto) must key the ts-signed scheme identically
 // to this operator's (node:crypto), or a correctly-signed real request would 401 for real. Not a package import
 // mamoru-operator otherwise depends on — test-only, verifying the wire protocol the two apps agree on.
@@ -144,6 +145,28 @@ describe('operator HMAC: a signed timestamp bounds how long a captured request c
       const forgedBody = `${ts}\n${body}`
       const res = await fetch(`${base}${path}`, { method: 'POST', body: forgedBody, headers: { 'x-mamoru-account': h, 'x-mamoru-sig': captured } })
       expect(res.status).toBe(401)
+    } finally {
+      server.stop(true)
+    }
+  })
+})
+
+describe('POST /recovery-release/<key> (otto/mamoru#613): what the signed body asks for, and nothing it does not say', () => {
+  test('`all` and `force` only when they are true; a body changed after it was signed releases nothing', async () => {
+    const asked: unknown[][] = []
+    const { server, base } = boot({ releaseGuardianRecovery: async (...a: unknown[]) => (asked.push(a), { released: [], kept: null }) } as unknown as Operator)
+    try {
+      const path = '/recovery-release/acc-1'
+      const send = async (body: string, signed = body) => {
+        const ts = Math.floor(Date.now() / 1000)
+        const sig = await opsRequestSignature(SECRET, path, signed, ts)
+        return (await fetch(`${base}${path}`, { method: 'POST', body, headers: { 'x-mamoru-sig': sig, 'x-mamoru-ts': String(ts) } })).status
+      }
+      const why = 'linked by hand, checked'
+      for (const more of [{}, { all: true }, { all: true, force: true }, { all: 'true', force: 1 }]) expect(await send(JSON.stringify({ reason: why, ...more }))).toBe(200)
+      expect(asked).toEqual([['acc-1', why, false, false], ['acc-1', why, true, false], ['acc-1', why, true, true], ['acc-1', why, false, false]])
+      expect(await send(JSON.stringify({ reason: why, all: true, force: true }), JSON.stringify({ reason: why }))).toBe(401)
+      expect(asked).toHaveLength(4)
     } finally {
       server.stop(true)
     }

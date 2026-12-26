@@ -311,11 +311,12 @@ const movedRange = (): OpView[] => {
 const userReport = param('report')
 // ?settings (dev only, otto/mamoru#545): the settings_menu flag on: SETTINGS in place of LOG OUT, with Lock.
 const settingsMenu = param('settings')
-// ?security=l0|l1|l2|l3|waiting|unread|undeployed (dev only, otto/mamoru#493): the account_security flag on, and the Base
+// ?security=l0|l1|l2|l3|waiting|held|unread|undeployed (dev only, otto/mamoru#493): the account_security flag on, and the Base
 // Safe's guardian status as the operator reads it: l0 the passkey alone; l1 a wallet added; l2 a wallet and the recovery
-// file (pair with &kitsaved for l3, or use l3); waiting: a recovery started on it; unread / undeployed: no level.
+// file (pair with &kitsaved for l3, or use l3); waiting: a recovery started on it; held: one ended with owners Mamoru does
+// not know (otto/mamoru#613); unread / undeployed: no level.
 const securityParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('security') : null
-const securityFixture = securityParam && ['l0', 'l1', 'l2', 'l3', 'waiting', 'unread', 'undeployed'].includes(securityParam) ? securityParam : null
+const securityFixture = securityParam && ['l0', 'l1', 'l2', 'l3', 'waiting', 'held', 'unread', 'undeployed'].includes(securityParam) ? securityParam : null
 // ?recovery=base|monad|both (dev only, otto/mamoru#512): the recovery_alert_banner flag on, and a recovery request pending on
 // the Base Safe (cancellable from Home), on the Monad one, or on both, started a day ago.
 const recoveryParam = liveGate && typeof location !== 'undefined' ? new URLSearchParams(location.search).get('recovery') : null
@@ -350,6 +351,7 @@ function securityStatus(): GuardianStatusJson {
     request: securityFixture === 'waiting' ? { newOwners: ['0x90f79bf6eb2c4f870365e785982e1f101e93b906'], newThreshold: '1', approvals: '1', executeAfter: String(Math.floor(Date.now() / 1000) + 6 * 86_400) } : null,
     methods: { signing: owners.length, recovery: file ? 1 : 0, ok: wallet || file },
     guardiansIndependent: true,
+    ...(securityFixture === 'held' ? { heldByOthers: true } : {}),
     // &pkpending: the second owner is a passkey Mamoru cannot approve with yet (shown, not counted).
     ...(param('pkpending') && wallet ? { unusableOwners: [FIXTURE_WALLET.toLowerCase()] } : {}),
     // otto/mamoru#594: what the Worker knows of the owners it added (the signers list labels).

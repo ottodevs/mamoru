@@ -4,7 +4,7 @@
 // an allowed one opens a dialog that says what changes and what the account keeps, and goes on only once the owner types
 // REMOVE. Then the account's passkey approves it on Base and, one approval each, on the account's other networks.
 import type { Address } from '@mamoru/domain'
-import { passkeyMissingOn, removalVerdict, signersOf, type SecurityStatus, type Signer } from '@mamoru/account/security'
+import { FIRST_PASSKEY_SIGNER, passkeyMissingOn, removalVerdict, signersOf, type SecurityStatus, type Signer } from '@mamoru/account/security'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useApi } from '../api/client.ts'
@@ -26,7 +26,7 @@ const lib = async (): Promise<Lib> => {
 }
 
 /** SafeWebAuthnSharedSigner (the same address on every chain): the owner that is the account's passkey. */
-export const PASSKEY_SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2'
+export const PASSKEY_SIGNER = FIRST_PASSKEY_SIGNER
 /** The word the owner types to confirm a removal. */
 export const REMOVE_WORD = 'REMOVE'
 
@@ -49,6 +49,7 @@ export const signersCopy = {
   retry: 'Try again',
   // Refused.
   refusedTitle: 'Add another signer first',
+  staysTitle: 'This passkey stays for now',
   addSigner: 'Add a signer',
   close: 'Close',
   // Confirm.
@@ -81,15 +82,19 @@ const subOf = (s: Signer, missing: number[]) =>
 
 /**
  * otto/mamoru#613 (spec 018 RC-07): the owner this device's passkey is on Base, from the passkeys the status says approve
- * there; the first passkey when the status names none. It is the one that signs, so the one that cannot remove itself.
+ * there; the first passkey when the status names none (only that one signs in). It is the one that signs, so the one that
+ * cannot remove itself. Null: this device's passkey is not one of them, so none of the list is called yours.
  */
-export function deviceSigner(status: SecurityStatus, credential: string | undefined): string {
-  return status.passkeysOn?.find((s) => s.chainId === 8453)?.passkeys.find((p) => p.credentialId === credential)?.owner.toLowerCase() ?? PASSKEY_SIGNER
+export function deviceSigner(status: SecurityStatus, credential: string | undefined): string | null {
+  if (!status.passkeysOn) return PASSKEY_SIGNER
+  const home = status.passkeysOn.find((s) => s.chainId === 8453)
+  return home?.passkeys.find((p) => p.credentialId === credential)?.owner.toLowerCase() ?? null
 }
 const whoOf = (s: Signer) => (s.kind === 'recovery-file' ? 'the recovery file' : `${labelOf(s).toLowerCase()} ${shortAddress(s.address)}`)
 
 type Flow =
-  | { kind: 'refused'; text: string }
+  /** `stays`: another signer would not change it. */
+  | { kind: 'refused'; text: string; stays: boolean }
   | { kind: 'confirm'; typed: string }
   | { kind: 'busy'; what: string }
   | { kind: 'ready'; ready: ReadyRemoval }
@@ -116,7 +121,7 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
     }
   }, [])
   const credential = storedCredential(accountKey)
-  const me = deviceSigner(status, credential)
+  const me = deviceSigner(status, credential) ?? ''
   const signers = signersOf(status, me, { ...status.ownerKinds, [PASSKEY_SIGNER]: 'passkey' })
   const close = () => {
     gate.current++
@@ -152,7 +157,7 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
   const start = (s: Signer) => {
     setTarget(s)
     const v = removalVerdict(status, me, { kind: s.kind === 'recovery-file' ? 'recovery-file' : 'owner', address: s.address }, false)
-    setFlow(v.ok ? { kind: 'confirm', typed: '' } : { kind: 'refused', text: v.message })
+    setFlow(v.ok ? { kind: 'confirm', typed: '' } : { kind: 'refused', text: v.message, stays: v.code === 'SIGNER_FIRST_PASSKEY' })
   }
   const prepare = (s: Signer) =>
     mod &&
@@ -208,7 +213,7 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
           </li>
         ))}
       </ul>
-      <Modal open={!!target && !!flow} onClose={close} title={flow?.kind === 'refused' ? signersCopy.refusedTitle : target ? signersCopy.confirmTitle(whoOf(target)) : signersCopy.title}>
+      <Modal open={!!target && !!flow} onClose={close} title={flow?.kind === 'refused' ? (flow.stays ? signersCopy.staysTitle : signersCopy.refusedTitle) : target ? signersCopy.confirmTitle(whoOf(target)) : signersCopy.title}>
         {target && flow ? (
           <div className="grid gap-3" data-testid="signer-dialog" data-step={flow.kind}>
             {flow.kind === 'refused' ? (
@@ -217,17 +222,19 @@ export function SignersList({ accountKey, address, status, act, onChanged }: { a
                   {flow.text}
                 </p>
                 <div className="flex flex-wrap gap-2 pt-1">
-                  <button
-                    type="button"
-                    className="act"
-                    onClick={() => {
-                      close()
-                      openSecurityPanel()
-                    }}
-                    data-testid="signer-add-first"
-                  >
-                    {signersCopy.addSigner}
-                  </button>
+                  {flow.stays ? null : (
+                    <button
+                      type="button"
+                      className="act"
+                      onClick={() => {
+                        close()
+                        openSecurityPanel()
+                      }}
+                      data-testid="signer-add-first"
+                    >
+                      {signersCopy.addSigner}
+                    </button>
+                  )}
                   <button type="button" className="chipbtn" onClick={close}>
                     {signersCopy.close}
                   </button>

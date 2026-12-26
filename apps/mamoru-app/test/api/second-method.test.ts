@@ -96,7 +96,11 @@ describe('second method before the account exists (#495)', () => {
   test("a passkey that became an account's second passkey since the first step opens no account", async () => {
     const h = on()
     const cookie = sessionCookie(await pending(h))
-    h.db.raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES ('another', '0x5a7e', ?, '0x1', '0x2', 'x')").run(PASSKEY_A.credentialId)
+    const take = () => h.db.raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES ('another', '0x5a7e', ?, '0x1', '0x2', 'x')").run(PASSKEY_A.credentialId)
+    // D1 refuses it now; a row written before migration 0056 may still say so.
+    expect(take).toThrow('UNIQUE constraint failed: credential_names.credential_id')
+    for (const { type, name } of h.db.raw.query("SELECT type, name FROM sqlite_master WHERE name LIKE '%credential_once%' ORDER BY type").all() as { type: string; name: string }[]) h.db.raw.exec(`DROP ${type} ${name}`)
+    take()
     const { res } = await prove(h, cookie)
     expect([res.status >= 400, count(h, 'accounts')]).toEqual([true, 0])
     h.db.raw.query('DELETE FROM second_passkeys').run()

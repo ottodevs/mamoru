@@ -8,33 +8,34 @@ import { missingSchema } from '../ops-flags.ts'
 import type { AccountRow } from '../accounts/store.ts'
 import { fundingRpcUrls, rpc } from '../accounts/chain-funding.ts'
 import { readSafeOwners } from '../accounts/owner-set.ts'
-import type { AssertionBody } from '../auth/owner-assertion.ts'
+import { sessionEpochOf } from '../accounts/session-owners.ts'
+import type { AssertionBody, SigningKey } from '../auth/owner-assertion.ts'
 import { checkClaims, decodeB64url, verifyP256, type Expected } from '../auth/webauthn.ts'
 
 // otto/mamoru#497: the account a recovered passkey signs in to. A recovery with the recovery file makes the new passkey's
 // SafeWebAuthnSignerProxy the home Safe's one owner; the account row keeps the passkey it was created with (that key
 // derives the address). The new passkey was named, with its credential id and key, by a prepare whose recovery-file
 // text checked out (guardian_recovery_challenges), and proved there that it signs (`newPasskeyProof`). It signs in once
-// the chain shows the recovery done: the home Safe's owners are exactly [that proxy], read by the Worker itself, and the
-// binding is kept (bound_at). From then on the old passkey no longer signs in.
+// the operator says the recovery is home ready (bound_at, written by recovery/state.ts alone, otto/mamoru#613). From then on
+// the old passkey no longer signs in.
 
 type RecoveryRow = { nonce: string; account_key: string; new_owner: string; credential_id: string; passkey_x: string; passkey_y: string; bound_at: string | null; checked_at: string | null; sign_count: number | null }
 
-/** A recovered credential's account row: its passkey fields are the new passkey's, its counter kept on the recovery row. */
-export type RecoveredRow = AccountRow & { recoveryNonce: string }
+/**
+ * The account a recovered credential signs in to, as stored (its passkey fields derive its address), the key that signs for it
+ * now, and the epoch of its session, read before the recovery was found to be the latest one.
+ */
+export type Recovered = { account: AccountRow; key: SigningKey; epoch: number }
 
 /** How long a bound recovered passkey signs in on its last owners read before the chain is read again. */
 export const RECOVERED_OWNER_CHECK_MS = 10 * 60_000
 
 /**
- * The account a recovered credential signs in to, with its passkey fields replaced by the new passkey's; null when no
- * recovery named it, when more than one account's recovery did (ambiguous: refused), when it is not the account's latest
- * bound recovery, or when the home Safe's owners do not show its proxy. First sign-in: the owners must be exactly
- * [proxy] (the recovery is done), and the binding is kept; every older binding of the account is cleared, so only the
- * latest recovery counts. After that: the owners must still include the proxy, read again at most every
- * RECOVERED_OWNER_CHECK_MS; a read that nobody answers past that refuses.
+ * The account a recovered credential signs in to; null when no recovery named it, when more than one account's recovery did
+ * (ambiguous: refused), when it is not the account's latest bound recovery, or when the home Safe's owners do not show its
+ * proxy: read again at most every RECOVERED_OWNER_CHECK_MS, and a read that nobody answers past that refuses.
  */
-export async function recoveredAccount(c: Context<AppEnv>, chainId: number, credentialId: string): Promise<RecoveredRow | null> {
+export async function recoveredAccount(c: Context<AppEnv>, chainId: number, credentialId: string): Promise<Recovered | null> {
   const db = c.env.DB
   const rows = (
     await db
@@ -53,30 +54,23 @@ export async function recoveredAccount(c: Context<AppEnv>, chainId: number, cred
   const now = c.var.now()
   const proxy = getAddress(r.new_owner) as Address
   if (!r.bound_at) {
-    const owners = await readSafeOwners(c.var.chainFetch, fundingRpcUrls(c.env, chainId), row.address)
-    if (!owners || owners.length !== 1 || !isAddressEqual(owners[0]!, proxy)) return null
-    await bindRecovered(db, r.account_key, r.nonce, false, now.toISOString())
-  } else {
-    const latest = await db.prepare('SELECT nonce FROM guardian_recovery_challenges WHERE account_key = ? AND bound_at IS NOT NULL ORDER BY bound_at DESC LIMIT 1').bind(r.account_key).first<{ nonce: string }>()
-    if (latest?.nonce !== r.nonce) return null
-    if (!r.checked_at || now.getTime() - Date.parse(r.checked_at) > RECOVERED_OWNER_CHECK_MS) {
-      const owners = await readSafeOwners(c.var.chainFetch, fundingRpcUrls(c.env, chainId), row.address)
-      if (!owners || !owners.some((o) => isAddressEqual(o, proxy))) return null
-      await bindRecovered(db, r.account_key, r.nonce, true, now.toISOString())
-    }
+    console.log(`signin: the recovery of ${r.account_key} is not home ready yet; its passkey does not sign in`)
+    return null
   }
-  return { ...row, passkey_credential_id: r.credential_id, passkey_x: r.passkey_x as AccountRow['passkey_x'], passkey_y: r.passkey_y as AccountRow['passkey_y'], passkey_sign_count: r.sign_count ?? 0, recoveryNonce: r.nonce }
+  const epoch = await sessionEpochOf(db, row.user_id)
+  const latest = await db.prepare('SELECT nonce FROM guardian_recovery_challenges WHERE account_key = ? AND bound_at IS NOT NULL ORDER BY bound_at DESC LIMIT 1').bind(r.account_key).first<{ nonce: string }>()
+  if (latest?.nonce !== r.nonce) return null
+  if (!r.checked_at || now.getTime() - Date.parse(r.checked_at) > RECOVERED_OWNER_CHECK_MS) {
+    const owners = await readSafeOwners(c.var.chainFetch, fundingRpcUrls(c.env, chainId), row.address)
+    if (!owners || !owners.some((o) => isAddressEqual(o, proxy))) return null
+    await recoveredSeen(db, r.nonce, now.toISOString())
+  }
+  return { account: row, epoch, key: { x: r.passkey_x, y: r.passkey_y, count: r.sign_count ?? 0, advance: (n) => advanceRecoveredSignCount(db, r.nonce, n) } }
 }
 
-/** Keeps that the home's owners showed this recovery's passkey at `at`; `bound` false: for the first time, which binds the account to it. */
-export async function bindRecovered(db: Db, accountKey: string, nonce: string, bound: boolean, at: string): Promise<void> {
-  if (bound) {
-    await db.prepare('UPDATE guardian_recovery_challenges SET checked_at = ? WHERE nonce = ?').bind(at, nonce).run()
-    return
-  }
-  await db.prepare('UPDATE guardian_recovery_challenges SET bound_at = ?, checked_at = ? WHERE nonce = ?').bind(at, at, nonce).run()
-  // Only the latest recovery counts: an older binding of this account no longer signs in.
-  await db.prepare('UPDATE guardian_recovery_challenges SET bound_at = NULL, checked_at = NULL WHERE account_key = ? AND nonce != ? AND bound_at IS NOT NULL').bind(accountKey, nonce).run()
+/** Keeps when the home's owners last showed the passkey of a bound recovery. */
+export async function recoveredSeen(db: Db, nonce: string, at: string): Promise<void> {
+  await db.prepare('UPDATE guardian_recovery_challenges SET checked_at = ? WHERE nonce = ? AND bound_at IS NOT NULL').bind(at, nonce).run()
 }
 
 /** The recovered credential's signature counter, kept on its recovery row (never the lost passkey's): only ever up. */
@@ -85,26 +79,26 @@ export async function advanceRecoveredSignCount(db: Db, nonce: string, count: nu
   return r !== null
 }
 
-/** How long a finished recovery whose passkey never signed in blocks the next one, after its own 7-day wait. */
+/** How long a finished recovery the operator never called home ready blocks the next one, after its own 7-day wait. */
 export const UNBOUND_BLOCK_S = 7 * 86_400
 
 /**
- * A finished recovery whose passkey has not signed in yet: a recovery of this account that named a passkey, never bound,
- * whose proxy the home Safe holds as an owner now. While there is one, no new recovery starts (its holder, the real owner, signs in and
- * binds first; then it can cancel anything that follows). 'unknown' when there are candidates and the chain cannot say.
+ * A finished recovery whose passkey cannot sign in yet: a recovery of this account that named a passkey, never bound,
+ * whose proxy the home Safe holds as an owner now. While there is one, no new recovery starts (its holder, the real owner,
+ * could not cancel it). 'unknown' when there are candidates and the chain cannot say.
  */
 export async function unboundFinishedRecovery(c: Context<AppEnv>, row: AccountRow): Promise<boolean | 'unknown'> {
   const db = c.env.DB
   // Candidates: every recovery that named a passkey after the operator prepared it (the challenge row; also one whose
   // request's answer never reached the Worker), never bound, not lifted by ops, and prepared less than
-  // UNBOUND_BLOCK_S after its own 7-day wait: a passkey lost before it ever signed in must not lock the account for
-  // good (the next recovery still waits 7 days, which that passkey can cancel if it still exists). The chain decides
-  // which of them finished: its proxy is an owner now.
+  // UNBOUND_BLOCK_S after its own 7-day wait: one that is never bound must not lock the account for good (the next recovery
+  // still waits 7 days, which its passkey can cancel if it still exists). One that names the passkey the account is bound to is
+  // that same recovery, prepared twice: it signs in. The chain decides which of the others finished: its proxy is an owner now.
   const cutoff = c.var.now().getTime() - (Number(RECOVERY_PERIOD_SECONDS) + UNBOUND_BLOCK_S) * 1000
   const rows = (
     await db
-      .prepare('SELECT new_owner FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner IS NOT NULL AND used_at IS NOT NULL AND bound_at IS NULL AND unblocked_at IS NULL AND used_at > ?')
-      .bind(row.account_key, cutoff)
+      .prepare('SELECT new_owner FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner IS NOT NULL AND used_at IS NOT NULL AND bound_at IS NULL AND unblocked_at IS NULL AND used_at > ? AND lower(new_owner) NOT IN (SELECT lower(new_owner) FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner IS NOT NULL AND bound_at IS NOT NULL)')
+      .bind(row.account_key, cutoff, row.account_key)
       .all<{ new_owner: string }>()
   ).results
   if (!rows.length) return false

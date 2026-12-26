@@ -14,7 +14,7 @@ import { backupFlagsOf, constantTimeEqual, sha256 } from './webauthn.ts'
 import { ownCredentialState } from '../recovery/binding.ts'
 import { secondPasskeyLive } from '../accounts/approver.ts'
 import { sessionEpochOf } from '../accounts/session-owners.ts'
-import { advanceSigner, epochFor, recordSignIn, signerOf, tryAgain } from './signer.ts'
+import { epochFor, recordSignIn, signerOf, signingKey, tryAgain } from './signer.ts'
 
 // otto/mamoru#488: support sign-in link. A security key that keeps no resident passkey is invisible to the normal
 // sign-in, which asks the browser for any passkey of this site (allowCredentials: []). /ops issues a one-time link for
@@ -132,10 +132,11 @@ supportSignIn.post('/signin', async (c) => {
   const read = ownersDecide ? await signerOf(c, a.credentialId) : null
   const signer = read?.signer && linked?.account_key === read.signer.row.account_key ? read.signer : null
   // otto/mamoru#497: the same eligibility as sign-in: a passkey a recovery replaced, or an id a recovery also names, never
-  // signs in. One statement whatever the outcome.
+  // signs in. One statement whatever the outcome, after the epoch its session gets: a home ready that lands in between ends it.
+  const epochBefore = ownersDecide ? 0 : await sessionEpochOf(db, linked?.user_id ?? '')
   const state = ownersDecide ? null : await ownCredentialState(db, linked?.account_key ?? '', a.credentialId)
   const row = state ? (linked && !state.replaced && !state.ambiguous ? linked : null) : (signer?.row ?? null)
-  const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row, signer ? advanceSigner(db, signer, !read?.unread) : undefined)
+  const { account, why } = await verifyOwner(db, a, { challenge: opened.challenge, origin, rpId }, row, signer ? signingKey(db, signer, !read?.unread) : undefined)
   // The owners could not be read (signer.ts): the link keeps its attempts.
   if (read?.unread === 'all' || (read?.unread === 'home' && !why)) return tryAgain(c)
 
@@ -154,8 +155,16 @@ supportSignIn.post('/signin', async (c) => {
   }
 
   // After the link is spent: a signer found gone here ends every other open link, not the one that just signed in.
-  const epoch = signer ? await epochFor(db, signer) : await sessionEpochOf(db, account.user_id)
-  if (epoch === null) return tryAgain(c)
+  const epoch = signer ? await epochFor(db, signer) : epochBefore
+  if (epoch === null) {
+    // No session was opened, so the link is not spent; unless the user's sessions ended meanwhile, and the links with them.
+    // The epoch a sign-in reads is the user's highest, over all their accounts (signer.ts), so that is what it is held to.
+    await db
+      .prepare('UPDATE support_signin_links SET used_at = NULL WHERE token_hash = ? AND (SELECT MAX(session_epoch) FROM accounts WHERE user_id = ?) = ?')
+      .bind(hash, account.user_id, signer?.epoch ?? 0)
+      .run()
+    return tryAgain(c)
+  }
   if (signer) await recordSignIn(db, signer, backupFlagsOf(a.authenticatorData), now.toISOString())
   else {
     await markPasskeyVerified(db, account.passkey_credential_id, now.toISOString())

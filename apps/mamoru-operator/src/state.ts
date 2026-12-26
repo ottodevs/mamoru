@@ -181,13 +181,13 @@ export type AccountState = {
   signedCapUsdc?: string
   /**
    * otto/mamoru#497: a recovery this operator relayed (the recovery file, guardian of the 7-day module, for a new passkey
-   * owner): kept until the chain shows it done or cancelled. While it is here the owner set is locked (ownerSetLock):
-   * no Safe on another chain is set up and no owner is added, so every chain keeps one owner set.
+   * owner): kept until the chain shows it cancelled. Until it is `bound` the owner set is locked (ownerSetLock): no Safe on
+   * another chain is set up and no owner is added, so every chain keeps one owner set.
    */
   guardianRecovery?: RecoveryRecord
   /**
    * otto/mamoru#497: the account's last finished recovery while a newer attempt runs in `guardianRecovery`. Kept apart so
-   * the attempt being cancelled never takes the finished one (and its owner-set lock) with it.
+   * the attempt being cancelled never takes the finished one (and what the Worker is still to be told of it) with it.
    */
   guardianRecoveryDone?: RecoveryRecord
   /**

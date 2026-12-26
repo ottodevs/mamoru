@@ -18,6 +18,7 @@ import { livePool, writeRefusal } from './chain.ts'
 import { writeRegistry } from './chain-writes.ts'
 import { makeScrubber, Operator, type OperatorConfig } from './operator.ts'
 import { readPoolDepth } from './remote-depth.ts'
+import { recoveryTeller } from './recovery-state.ts'
 import { Relayer } from './relayer.ts'
 import { BRIDGE_MONAD_CHAIN_ID, MonadBridge } from './bridge-monad.ts'
 import { ReturnHome } from './return-home.ts'
@@ -26,7 +27,7 @@ import { BridgeOut, ETHEREUM_CHAIN_ID, L1_BUNDLER_TIMEOUT_MS, L1_HANDLE_OPS_GAS,
 import { L1Bundler, paymasterFromEnv } from './paymaster.ts'
 import { QuotaBook } from './quota.ts'
 import { historyCapFor } from './history-cap.ts'
-import { HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, labelProviders, registrableDomain, sameUrlKey, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
+import { HYPERSYNC_LABEL, L1_PUBLIC_FALLBACKS, isLoopback, labelProviders, registrableDomain, sameUrlKey, MONAD_PUBLIC_FALLBACKS, proveChain, routersFromEnv, startRpcProxy, trustedFromEnv, urlsFromEnv, wrongChainCount } from './rpc-proxy.ts'
 import { hypersyncDead, hypersyncFromEnv, sharedLimiter } from './hypersync.ts'
 import { chainTailFromEnv } from './chain-tail.ts'
 import { startServer } from './server.ts'
@@ -710,6 +711,30 @@ export function assertWritePolicy(policy: PolicyVersion, registry: Registry, cha
  */
 const SIDE_PROVIDER_TIMEOUT_MS = 8_000
 const SIDE_CLIENT_TIMEOUT_MS = 60_000
+/**
+ * What BridgeOut and the operator ask each other about an account's owners, on Base only: elsewhere the operator's own chain
+ * is not the home, and the home's address read there would answer the owners the account was created with. Unset, BridgeOut
+ * takes the home as not read and refuses where it decides (spec 018 RC-40, RC-41).
+ */
+export function wireHomeAndEthereum(bo: Pick<BridgeOut, 'backupPort' | 'approverOf' | 'homeOwnersNow'>, operator: Pick<Operator, 'siblingBackup' | 'approverOf' | 'homeOwnersNow'>, chainId: number): void {
+  if (chainId !== BASE_CHAIN_ID) return
+  // otto/mamoru#508: the add of a backup owner follows the home to the account's Safe on Ethereum, through BridgeOut.
+  operator.siblingBackup = bo.backupPort()
+  // otto/mamoru#613: the passkey that approves on Ethereum is the one the request names, under the same flag as on Base.
+  bo.approverOf = (ctx) => operator.approverOf(ctx)
+  bo.homeOwnersNow = (ctx) => operator.homeOwnersNow(ctx)
+}
+
+/**
+ * otto/mamoru#613 (spec 018 RC-33): who tells the app Worker that a recovery finished: the live operator alone. A shadow, a
+ * lab operator that is not live, or a live one on a fork (a loopback upstream) can hold a copy of the live state, and what
+ * its chain says is not true of the real accounts: on a fork only a Worker that is itself local is told.
+ */
+export function recoveryTellerFor(o: { settingsUrl?: string; secret: string; live: boolean; shadow: boolean; forked: boolean }): Pick<OperatorConfig, 'tellRecovery'> {
+  if (!o.settingsUrl || !o.live || o.shadow || (o.forked && !isLoopback(o.settingsUrl))) return {}
+  return { tellRecovery: recoveryTeller({ url: o.settingsUrl, secret: o.secret }) }
+}
+
 /** Their loopback servers keep a connection open while its failover runs (a little over the client's budget). */
 const SIDE_IDLE_TIMEOUT_SEC = 70
 
@@ -771,7 +796,8 @@ export async function bootOperator(o: BootOptions) {
   const proxy = startRpcProxy(o.rpcUrl, { trusted: trustedUrls, metrics: rpcMetrics, quota, readCache: true, chainId: chain.chainId, proven: chain.proven, keyedLogMaxRequests: 4n, historyCap: historyCapFor(chain.chainId), chainTail, routers: routersFromEnv(), ...(o.shadow ? { shadow: true } : {}) })
   // The flow-cover backfill reads its finalized history from HyperSync as the proxy reads wide log ranges: same token,
   // same per-process minute budget, never against a loopback upstream (a fork).
-  const backfillHyper = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(new URL(o.rpcUrl).hostname) ? null : hypersyncFromEnv(chain.chainId)
+  const forked = isLoopback(o.rpcUrl)
+  const backfillHyper = forked ? null : hypersyncFromEnv(chain.chainId)
   const wideReader = (snapshotClient: { getBlock(args: { blockTag: 'finalized' }): Promise<{ number: bigint | null }> }): Pick<CoverSource, 'readWide' | 'finalized' | 'wideDead'> | undefined =>
     backfillHyper
       ? {
@@ -1001,6 +1027,7 @@ export async function bootOperator(o: BootOptions) {
       // Built once from the trusted URLs, here: a function, so no dump of the config carries the tokens.
       trustedScrub: makeScrubber(trustedParsed.map((t) => t.url)),
       ...(strategies ? { strategies } : {}),
+      ...recoveryTellerFor({ settingsUrl: o.settingsUrl, secret: o.secret, live, shadow: !!o.shadow, forked }),
       ...(settings ? { settings, opsFlags: () => settings.flags(), opsScopedFlags: () => settings.scopedFlags(), opsBetaAccounts: () => settings.betaAccounts() } : {}),
       ...(resolveV4Policy(policy.chain, process.env) ? { v4Policy: resolveV4Policy(policy.chain, process.env) } : {}),
       ...(resolveV5Policy(policy.chain, process.env) ? { v5Policy: resolveV5Policy(policy.chain, process.env) } : {}),
@@ -1247,11 +1274,8 @@ export async function bootOperator(o: BootOptions) {
     bo.siblingHomeOwners = (ctx) => operator.homeOwnersOnChain(ctx)
     operator.siblingStarted = (accountKey) => bo.siblingStarted(accountKey)
     bo.ownerSetLock = (accountKey) => operator.ownerSetLock(accountKey)
-    // otto/mamoru#508: the add of a backup owner follows the home to the account's Safe on Ethereum, through BridgeOut.
-    if (chainId === BASE_CHAIN_ID) operator.siblingBackup = bo.backupPort()
     bo.siblingInScope = (ctx) => operator.siblingInScope(ctx)
-    // otto/mamoru#613: the passkey that approves on Ethereum is the one the request names, under the same flag as on Base.
-    if (chainId === BASE_CHAIN_ID) bo.approverOf = (ctx) => operator.approverOf(ctx)
+    wireHomeAndEthereum(bo, operator, chainId)
     operator.siblingHoldingsUsdc = (ctx) => bo.siblingHoldingsUsdc(ctx)
     // otto/mamoru#348 (A1): the home's announceReady to its sibling goes from its own session on Base (lane 1), and is read back there.
     if (chainId === BASE_CHAIN_ID && oneAuth) bo.home = { announce: (accountKey, onSigned) => operator.announceSiblingHome(accountKey, onSigned), outcome: (op) => operator.lane1Outcome(op) }

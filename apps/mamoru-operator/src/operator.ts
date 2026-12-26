@@ -84,14 +84,14 @@ import { BackupOwnerRefusal, BackupOwnerRelay, type BackupOwnerDone, type Backup
 import { createSignerTx, execCall, NOT_OWNER, ownersNow, resolveApprover, SIGNER_CREATE_GAS, signerSeen, type Approver, type ApproverCheck } from './approver.ts'
 import { followerState, ownerAddsFor, readSafe as readOwners, type OwnerClient } from '@mamoru/account/backup-owner'
 import { approvalSignature, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
-import { parsePasskeyKey } from '@mamoru/account/guardian/recovery'
+import { parsePasskeyKey, type RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
 import { GuardianRelay, type GuardianDone, type GuardianPrepareBody, type GuardianToSign } from './guardian.ts'
 import { readGuardian, RECOVERY_MODULE_CHAINS, type GuardianClient, type GuardianRead, type GuardianStatusJson, type RecoveryRequest } from '@mamoru/account/guardian'
 import { requestWaits, requestsWaiting, stepWatch, type RecoveriesView } from './recovery-watch.ts'
 import { prepareRemoteGuardian, remoteGuardianAtProvision, remoteGuardianHeld, RemoteGuardianError, submitRemoteGuardian, type RemoteGuardianPorts, type RemoteGuardianView } from './remote-guardian.ts'
-import { GuardianRecoveryRelay, RECOVERY_UNSETTLED_MS, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryToSign, type TxStatus } from './guardian-recovery.ts'
+import { GuardianRecoveryRelay, RECOVERY_FINAL_LATE_MS, RECOVERY_UNSETTLED_MS, type RecoveryPrepareBody, type RecoveryRecord, type RecoveryRequested, type RecoveryStep, type RecoveryToSign, type SeenAt, type TxStatus } from './guardian-recovery.ts'
 import { startOwnerMove, stepOwnerMove, type OwnerMove, type OwnerMovePorts, type Registration } from './owner-move.ts'
 import { inputHashOf, type DecisionLog } from './decision-log.ts'
 import type { ReplayLog } from './replay-log.ts'
@@ -517,6 +517,8 @@ export type SiblingBackupPort = {
   send: BackupRelayDeps['send']
   /** An owner transaction of the account's Safe on Ethereum may be signed or on its way. */
   busy(accountKey: string): Promise<boolean>
+  /** otto/mamoru#613 (spec 018 RC-33): drops what is prepared there for the account and not submitted yet. */
+  forget(accountKey: string): void
 }
 /** otto/mamoru#348: what the readiness step asks of the Monad operator. */
 type RemoteReadyPeer = NonNullable<NonNullable<OperatorConfig['remotePeers']>[number]>
@@ -852,6 +854,8 @@ export type OperatorConfig = {
    * (lowercase keys / Safe addresses). `multichain_v6` is offered ONLY through this: no entry (flag off, an older Worker
    * that sends none, or no source wired) offers nobody v6. */
   opsScopedFlags?: () => Partial<Record<OpsFlagName, string[] | null>>
+  /** Spec 018 RC-33: tells the app Worker the state of a finished recovery; resolves once it answered that it applied it (boot.ts, with the settings pull). */
+  tellRecovery?: (m: RecoveryStateMessage) => Promise<void>
   /** otto/mamoru#493: the beta accounts of the settings pull (lowercase keys). A recovery flag scoped to `beta` covers them. Absent: none. */
   opsBetaAccounts?: () => readonly string[]
   /** otto/mamoru#172: where the shared guard reads' fee history and fallback series survive a restart (`GuardReadsState`). Absent: memory only. */
@@ -2194,6 +2198,21 @@ export class Operator {
     }
   }
 
+  /** otto/mamoru#613: the home's owners now; the ones it was created with while it is not deployed. Null: not read. */
+  homeOwnersNow(ctx: Pick<AccountContext, 'address' | 'owners'>): Promise<readonly Address[] | null> {
+    return ownersNow(this.client, ctx.address as Address, ctx.owners as Address[])
+  }
+
+  /**
+   * otto/mamoru#613 (spec 018 RC-40): the home no longer has an owner it was created with (a recovery, or a removal). A Safe
+   * derived from the creation owners on another network would start with it: whoever holds that signer would own the Safe,
+   * and after a recovery the person would not. Null: not read.
+   */
+  private async homeLostOwner(ctx: Pick<AccountContext, 'address' | 'owners'>): Promise<boolean | null> {
+    const now = await this.homeOwnersNow(ctx)
+    return now && (ctx.owners as Address[]).some((o) => !now.some((n) => isAddressEqual(n, o)))
+  }
+
   /**
    * otto/mamoru#507: true when the home's owners on chain are not, in order, the ones it was created with; null when that
    * cannot be read. Everything derived from the owners (a V4 remote, a V4 sibling's owners hash) is only built while this
@@ -2223,11 +2242,20 @@ export class Operator {
     const acc = this.store.state.accounts[accountKey]
     if (this.ownerSetHeld.has(accountKey) || acc?.backupInFlight || acc?.siblingBackupInFlight) return null
     // otto/mamoru#497: a relayed recovery changes the owners after its wait: nothing else changes them, or sets up a Safe
-    // on another chain from the old set, until the chain shows it done or cancelled (tickGuardianRecoveries).
-    const held = this.store.state.accounts[accountKey]
-    if (held?.guardianRecovery || held?.guardianRecoveryDone) return null
+    // on another chain from the old set, until it is bound and the app knows it (spec 018 RC-32) or cancelled for good
+    // (tickGuardianRecoveries).
+    if (this.openRecoveries(acc).length) return null
     this.ownerSetHeld.add(accountKey)
     return () => void this.ownerSetHeld.delete(accountKey)
+  }
+
+  /**
+   * The recovery records that hold the owner-set lock: all but one that is `bound` and that the app was told of. Until it was,
+   * the passkey that recovery installed does not sign in, so it could not cancel the next one, and the Worker would learn of
+   * the two in the wrong order.
+   */
+  private openRecoveries(acc: Pick<AccountState, 'guardianRecovery' | 'guardianRecoveryDone'> | undefined): RecoveryRecord[] {
+    return [acc?.guardianRecovery, acc?.guardianRecoveryDone].filter((r) => r !== undefined).filter((r) => r.state !== 'bound' || r.told !== 'bound')
   }
 
   /**
@@ -2501,15 +2529,15 @@ export class Operator {
   }
 
   /**
-   * otto/mamoru#613 (spec 018 RC-06): the passkey the account was created with, removed by another one. Refused while the
-   * account has a Safe on Monad (or its policy gives it one): that Safe follows the home's owners, and there no passkey but
-   * the first can sign yet (its owner is the shared signer; any other needs a proxy, and Monad has no factory to create it).
-   * The home would lose the first passkey and that Safe would be left with nobody able to approve. The Safe on Ethereum
-   * follows like for any other signer. Without another passkey approving, the relay's own refusal answers, as before.
+   * otto/mamoru#613 (spec 018 RC-06): the passkey the account was created with is not removed yet, whoever approves. A Safe
+   * of the account not created yet has it as an owner by its address, so it would be back there; and on Monad no other
+   * passkey can sign (any other needs a proxy, and there is no factory to create it), so that Safe would be left with nobody
+   * able to approve. The Worker says the same (removalVerdict); it may be an older one, so it is asked here too. T4 and T5
+   * lift it. Without a passkey named (the flag off) the relay's own refusal answers, as before.
    */
-  private firstPasskeyGate(acc: AccountState, live: LiveAccount, owner: unknown): void {
+  private firstPasskeyGate(live: LiveAccount, owner: unknown): void {
     if (!live.approver || typeof owner !== 'string' || owner.toLowerCase() !== address('SafeWebAuthnSharedSigner', this.cfg.registry).toLowerCase()) return
-    if (this.remoteSafe(acc)) throw new HttpError(409, 'SIGNER_NEEDED_REMOTE', 'the first passkey of your account is the only passkey that can sign on your Safe on Monad: it cannot be removed while your account uses that network')
+    throw new HttpError(409, 'SIGNER_FIRST_PASSKEY', 'your first passkey cannot be removed yet: on a network your account has not used so far, your account would still open with it')
   }
 
   private relayFor(target: 'home' | 'remote' | 'sibling'): BackupOwnerRelay {
@@ -2536,7 +2564,7 @@ export class Operator {
       const gate = target === 'home' ? await this.backupGate(acc) : await this.followGate(acc, ctx, target, intended)
       if (gate) throw new HttpError(gate.code === 'BACKUP_READ_UNAVAILABLE' ? 503 : 409, gate.code, gate.message)
       if (target === 'home' && body?.remove !== undefined) {
-        this.firstPasskeyGate(acc, live, body.remove)
+        this.firstPasskeyGate(live, body.remove)
         await this.removalGate(acc)
       }
       return await this.relayFor(target).prepare({ accountKey: ctx.accountKey, safe: live.safe, role: target, webauthn: live.webauthn, approver: live.approver }, body).catch((e) => this.backupRefusal(e))
@@ -2562,7 +2590,7 @@ export class Operator {
       const gate = target === 'home' ? await this.backupGate(acc) : await this.followGate(acc, ctx, target, expected)
       if (gate) throw new HttpError(gate.code === 'BACKUP_READ_UNAVAILABLE' ? 503 : 409, gate.code, gate.message)
       if (target === 'home' && body?.namedRemove !== undefined) {
-        this.firstPasskeyGate(acc, live, body.namedRemove)
+        this.firstPasskeyGate(live, body.namedRemove)
         await this.removalGate(acc)
       }
       // otto/mamoru#508: the home's owners on Base once more, right before the send: a signer removed there since is not sent.
@@ -2639,7 +2667,8 @@ export class Operator {
       delete acc.guardian
       this.store.save()
     }
-    return status
+    const rec = acc.guardianRecovery
+    return status.state === 'deployed' && (rec?.state === 'taken' || rec?.others) ? { ...status, heldByOthers: true } : status
   }
 
   /** otto/mamoru#512: POST guardian/prepare. The Worker checked the file's proof against a nonce it issued and spent. */
@@ -2767,16 +2796,41 @@ export class Operator {
   /**
    * otto/mamoru#497: why this account cannot be recovered through Mamoru now, or null. The owners change on every chain
    * the account has a Safe on, or on none: until a recovery is relayed on each of them in step, only an account whose one
-   * Safe is the Base home is offered (no remote, no sibling on Ethereum, none on its way, no owner move running).
+   * Safe is the Base home is offered (no remote, no sibling on Ethereum, none on its way, no owner move running, and no
+   * Safe at its address there that no record of ours names).
    */
-  private recoveryGate(acc: AccountState): { code: string; message: string } | null {
+  private async recoveryGate(acc: AccountState): Promise<{ status: number; code: string; message: string } | null> {
     // The /ops flag is checked here too, not only in the Worker: turning it off stops new requests at the operator.
-    if (!this.inScope(acc, 'guardian_recovery')) return { code: 'RECOVERY_NOT_OFFERED', message: 'no recovery with a recovery file is offered for this account' }
-    const other = { code: 'RECOVERY_NOT_OFFERED_MULTICHAIN', message: 'this account has a Safe on another network: its recovery is not relayed yet' }
-    if (acc.ctx.remote || acc.remote || acc.oneAuth?.remote || acc.oneAuth?.ownerMove) return other
-    if (this.siblingStarted?.(acc.accountKey)) return other
-    if (this.onV4(acc) ? (this.v4PolicyOf(acc).remoteBuckets ?? []).length : (this.enginePolicyOf(acc).remoteBuckets ?? []).length) return other
-    return null
+    if (!this.inScope(acc, 'guardian_recovery')) return { status: 409, code: 'RECOVERY_NOT_OFFERED', message: 'no recovery with a recovery file is offered for this account' }
+    const elsewhere = { status: 409, code: 'RECOVERY_NOT_OFFERED_MULTICHAIN', message: 'this account has a Safe on another network: its recovery is not relayed yet' }
+    if (!this.oneSafe(acc)) return elsewhere
+    if (!this.siblingBackup) return { status: 409, code: 'RECOVERY_NOT_OFFERED', message: 'no recovery is offered here: this operator does not read Ethereum (MAMORU_L1_RPC_URL)' }
+    const there = await this.onEthereum(acc, null)
+    if (there === 'unread') return { status: 503, code: 'RECOVERY_READ_UNAVAILABLE', message: 'whether this account has a Safe on Ethereum could not be read just now: nothing was prepared, try again in a minute' }
+    return there === 'clear' ? null : elsewhere
+  }
+
+  /**
+   * otto/mamoru#613 (spec 018 RC-31): what is at the account's address on Ethereum, asked of the chain. An account that once
+   * moved money from there has a Safe with the first passkey as its owner, and no record here says so: with only the home
+   * recovered, the lost passkey would still own it. `clear`: no code, or a Safe whose one owner is `owner` already.
+   * `unread`: also where this operator has no Ethereum RPC; never taken for `clear`.
+   */
+  private async onEthereum(acc: AccountState, owner: string | null): Promise<'clear' | 'others' | 'unread'> {
+    if (!this.siblingBackup) return 'unread'
+    const r = await readOwners(this.siblingBackup.client as unknown as OwnerClient, getAddress(acc.ctx.address) as Address)
+    if (r.kind === 'none') return 'clear'
+    if (r.kind !== 'safe') {
+      logErr(`[guardian-recovery] ${acc.accountKey.slice(0, 8)} ${acc.ctx.address}: the Safe on Ethereum could not be read:`, r.error)
+      return 'unread'
+    }
+    return owner && r.owners.length === 1 && r.threshold === 1n && isAddressEqual(r.owners[0]!, getAddress(owner)) ? 'clear' : 'others'
+  }
+
+  /** By our records, the home is the account's only Safe: none on another network, none on its way, no policy that sets one up. */
+  private oneSafe(acc: AccountState): boolean {
+    if (acc.ctx.remote || acc.remote || acc.oneAuth?.remote || acc.oneAuth?.ownerMove || this.siblingStarted?.(acc.accountKey)) return false
+    return !(this.onV4(acc) ? this.v4PolicyOf(acc) : this.enginePolicyOf(acc)).remoteBuckets?.length
   }
 
   /**
@@ -2795,8 +2849,8 @@ export class Operator {
 
   /**
    * otto/mamoru#497: the account's current recovery attempt is over (cancelled on chain, or released by ops): the finished
-   * recovery kept apart before it, if any, takes its place again with its lock; otherwise nothing is left and the lock is
-   * free. The one way an attempt leaves `guardianRecovery`, so a finished record is never orphaned.
+   * recovery kept apart before it, if any, takes its place again; otherwise nothing is left and the lock is free. The one
+   * way an attempt leaves `guardianRecovery`, so a finished record is never orphaned.
    */
   private endRecoveryAttempt(acc: AccountState): void {
     if (acc.guardianRecoveryDone) {
@@ -2829,10 +2883,11 @@ export class Operator {
   /**
    * otto/mamoru#497: takes the account's recovery hold first, then decides under it (nothing changes the record between the
    * check and what follows): free when the account has no recovery record (the owner-set lock itself), or when its record
-   * lets a new request start (a request in doubt pending nowhere, or a finished recovery). Null when it may not.
+   * lets a new request start (a request in doubt pending nowhere, or a recovery that is bound and that the app was told of:
+   * openRecoveries). Null when it may not.
    */
   private async recoveryStartHold(acc: AccountState): Promise<{ release: () => void; retry: { recoveryNonce: string; guardian: string; owner: string } | null } | null> {
-    if (!acc.guardianRecovery && !acc.guardianRecoveryDone) {
+    if (!this.openRecoveries(acc).length) {
       const release = this.ownerSetLock(acc.accountKey)
       return release ? { release, retry: null } : null
     }
@@ -2840,8 +2895,7 @@ export class Operator {
     if (!release) return null
     try {
       const retry = await this.retryableRecovery(acc)
-      const finished = acc.guardianRecovery?.state === 'done' || (!acc.guardianRecovery && !!acc.guardianRecoveryDone)
-      if (retry || finished) return { release, retry }
+      if (retry) return { release, retry }
     } catch {
       // unreadable: not now
     }
@@ -2856,8 +2910,8 @@ export class Operator {
     const hold = await this.recoveryStartHold(acc)
     if (!hold) throw new HttpError(409, 'RECOVERY_PENDING', 'a recovery is already waiting on this account, or it is being updated')
     try {
-      const gate = this.recoveryGate(acc)
-      if (gate) throw new HttpError(409, gate.code, gate.message)
+      const gate = await this.recoveryGate(acc)
+      if (gate) throw new HttpError(gate.status, gate.code, gate.message)
       return await this.guardianRecoveryRelay().prepare({ accountKey: ctx.accountKey, safe: live.safe }, body, hold.retry ?? undefined).catch((e) => this.backupRefusal(e))
     } finally {
       hold.release()
@@ -2872,15 +2926,15 @@ export class Operator {
     if (!hold) throw new HttpError(409, 'RECOVERY_BUSY', 'this account is being updated or a recovery already waits, try again later')
     const release = hold.release
     try {
-      const gate = this.recoveryGate(acc)
-      if (gate) throw new HttpError(409, gate.code, gate.message)
+      const gate = await this.recoveryGate(acc)
+      if (gate) throw new HttpError(gate.status, gate.code, gate.message)
       // The record is stored before the request is broadcast (and again once it is read back): a send whose outcome is
       // unknown still holds the owner-set lock, and the tick settles it from the chain. Read-only above: no write before
       // the file's signature checked out.
       const persist = (rec: RecoveryRecord) => {
         const had = { rec: acc.guardianRecovery, done: acc.guardianRecoveryDone, known: !!this.store.state.accounts[ctx.accountKey] }
-        // A finished recovery moves aside (never overwritten): it keeps the owner-set lock whatever the new attempt does.
-        if (acc.guardianRecovery?.state === 'done') acc.guardianRecoveryDone = acc.guardianRecovery
+        // A finished recovery moves aside (never overwritten): it comes back if this one is cancelled.
+        if (acc.guardianRecovery?.state === 'bound') acc.guardianRecoveryDone = acc.guardianRecovery
         acc.guardianRecovery = { ...rec }
         this.store.state.accounts[ctx.accountKey] ??= acc
         try {
@@ -2907,9 +2961,10 @@ export class Operator {
    * otto/mamoru#497: the ops release of a recovery record stuck with its lock (a request that will never land, `taken`,
    * `void`, a finished one an operator decides to settle). Refused while a request waits on chain (only an owner's cancel
    * ends that) and while the account's record is being relayed. Ends the attempt as a cancel would (a finished record kept
-   * apart comes back); `all` also drops a finished one. Logged as an alert with the reason.
+   * apart comes back); `all` also drops a finished one. One the app was not told of is dropped only with `force`: nothing
+   * tells it afterwards, so the passkey it installed never signs in. Logged as an alert with the reason.
    */
-  async releaseGuardianRecovery(accountKey: string, reason: string, all: boolean): Promise<{ released: string[]; kept: string | null }> {
+  async releaseGuardianRecovery(accountKey: string, reason: string, all: boolean, force = false): Promise<{ released: string[]; kept: string | null }> {
     const acc = this.store.state.accounts[accountKey]
     if (!acc?.guardianRecovery && !acc?.guardianRecoveryDone) throw new HttpError(404, 'NO_RECOVERY_RECORD', 'this account has no recovery record')
     if (reason.trim().length < 8) throw new HttpError(400, 'BAD_REQUEST', 'say why (at least 8 characters)')
@@ -2947,8 +3002,13 @@ export class Operator {
       // The record must be the one read: same object, state and transaction.
       const now = acc.guardianRecovery ?? acc.guardianRecoveryDone
       if (now !== seen.rec || now.state !== seen.state || now.txHash !== seen.txHash) throw new HttpError(409, 'RECOVERY_CHANGED', 'the record changed meanwhile: nothing released, look again')
+      const finished = (x: RecoveryRecord) => ['done', 'home_ready', 'bound'].includes(x.state)
+      // A recovery that ran since the last pass looked finished already, whatever its record says.
+      const ran = r.kind === 'safe' && r.owners.length === 1 && isAddressEqual(r.owners[0]!, getAddress(rec.owner))
+      const untold = [acc.guardianRecovery, acc.guardianRecoveryDone].filter((x) => x !== undefined).filter((x) => (finished(x) ? all && x.told !== x.state : x === rec && ran))
+      if (untold.length && !force) throw new HttpError(409, 'RECOVERY_NOT_TOLD', `the app does not know yet that this account was recovered (${untold.map((x) => x.state).join(', ')}): nothing released; with "force": true it is released, and the new passkey then never signs in by itself`)
       const released: string[] = []
-      if (acc.guardianRecovery && acc.guardianRecovery.state !== 'done') {
+      if (acc.guardianRecovery && !finished(acc.guardianRecovery)) {
         released.push(acc.guardianRecovery.state)
         this.endRecoveryAttempt(acc)
       }
@@ -2958,88 +3018,235 @@ export class Operator {
         delete acc.guardianRecoveryDone
       }
       this.store.save()
-      logErr('[alert]', `recovery record of ${accountKey.slice(0, 8)} released by ops (${released.join(',') || 'nothing'}): ${reason.slice(0, 200)}`)
+      for (const k of this.recoveryUntold) if (k.startsWith(`${accountKey}|`)) this.recoveryUntold.delete(k)
+      logErr('[alert]', `recovery record of ${accountKey.slice(0, 8)} released by ops (${released.join(',') || 'nothing'}${untold.length ? `; the app was not told of ${untold.map((x) => x.owner).join(', ')}` : ''}): ${reason.slice(0, 200)}`)
       return { released, kept: acc.guardianRecovery?.state ?? null }
     } finally {
       release()
     }
   }
 
+  /**
+   * Spec 018 RC-33: what the signers that are gone signed or prepared for this account and has not run, dropped under the
+   * account's lock, so nothing under way puts it back. The generation moves, as with every owner transaction: a Start of
+   * theirs whose submit is already past its checks is stale by the time it is armed. The engine's permission stays (RC-34).
+   */
+  private async dropSigned(acc: AccountState): Promise<void> {
+    await this.lock(acc.accountKey).run(async () => {
+      acc.gen = (acc.gen ?? 0) + 1
+      for (const [id, p] of this.prepared) if (p.accountKey === acc.accountKey) this.prepared.delete(id)
+      for (const relay of [this.backupRelay, this.siblingRelay, this.guardianRelayHeld, this.recoveryRelay, this.siblingBackup]) relay?.forget(acc.accountKey)
+      const a = acc.armed
+      if (!a) return
+      // Handed to a provider before: that copy may have run while they were owners, and reconciliation says so.
+      const sent = !!a.execSent || !!acc.ops.find((o) => o.opId === a.opId)?.txHash
+      this.disarm(acc, sent ? RECEIPT_UNKNOWN : 'SIGNER_REPLACED')
+      if (sent) this.reconcileSoon(acc)
+    })
+  }
+
+  /**
+   * Spec 018 RC-33: tells the Worker of a finished recovery's state until it answers that it applied it. The owner-set lock is
+   * held until then (openRecoveries), so no new attempt puts one aside before it was told.
+   */
+  private async tellRecovery(acc: AccountState): Promise<void> {
+    const rec = acc.guardianRecovery
+    if (!rec || rec.chainId !== this.cfg.chainId || (rec.state !== 'home_ready' && rec.state !== 'bound') || rec.told === rec.state) return
+    const state = rec.state
+    const tag = `${acc.accountKey.slice(0, 8)} ${rec.safe}`
+    const key = `${acc.accountKey}|${rec.owner}|${state}`
+    try {
+      if (!this.cfg.tellRecovery) throw new Error('no Worker to tell (MAMORU_SETTINGS_URL)')
+      await this.cfg.tellRecovery({ accountKey: acc.accountKey, chainId: rec.chainId, safe: getAddress(rec.safe), newOwner: getAddress(rec.owner), state, block: rec.finalBlock!, ...(rec.challenge ? { nonce: rec.challenge } : {}) })
+      rec.told = state
+      this.store.save()
+      this.recoveryUntold.delete(key)
+      console.log(`[guardian-recovery] ${tag} the app was told: ${state}`)
+    } catch (e) {
+      // Said once while it lasts: until it is told, the new passkey does not sign in.
+      const why = `${tag} chain ${rec.chainId}: the app could not be told that the recovery is ${state} (${e instanceof Error ? e.message.split('\n')[0] : String(e)}); told again every minute, and the new passkey ${rec.owner} signs in only then`
+      if (this.recoveryUntold.has(key)) console.log(`[guardian-recovery] ${why}`)
+      else logErr('[alert]', why)
+      this.recoveryUntold.add(key)
+    }
+  }
+  /** What was already reported as not told: `account|new owner|state`. */
+  private readonly recoveryUntold = new Set<string>()
 
   /**
    * otto/mamoru#497: every minute, each recovery this operator relayed, from the chain: a request still `sending` is
    * settled (seen on chain, or kept and reported while the signed nonce is unspent); one that waits is finalized once its delay is over (the new passkey's
    * proxy becomes the one owner); a cancelled one is dropped and frees the lock. A request for other owners is never
-   * finalized here. Once the owners changed (our finalize, anyone's, or someone else's owners) the record stays and keeps
-   * the owner-set lock: the account's other paths derive from its old owners until it is bound to the new one. Only for
-   * accounts in the /ops flag guardian_recovery: turning it off stops every send here (the lock stays).
+   * finalized here. One that finished, whoever finalized it, or was cancelled is followed until the block that shows it is
+   * final (spec 018 RC-31). A finished one then drops what the lost signers left, is told to the app, and releases the lock
+   * once every Safe shows it and the app answered. The /ops flag guardian_recovery off stops every send here and nothing else
+   * (RC-50). A shadow follows the live operator's records, and an operator that is not live (a fork, a lab) may hold a copy
+   * of them: neither says anything about them to the app.
    */
   async tickGuardianRecoveries(): Promise<void> {
+    if (this.cfg.shadow || !this.cfg.live) return
     for (const acc of Object.values(this.store.state.accounts)) {
-      const rec = acc.guardianRecovery
-      if (!rec || rec.chainId !== this.cfg.chainId || rec.state === 'done' || rec.state === 'taken') continue
-      if (!this.inScope(acc, 'guardian_recovery')) continue
-      // A request being relayed right now holds the owner-set lock: its own path writes the record.
-      if (this.ownerSetHeld.has(acc.accountKey)) continue
-      const tag = `${acc.accountKey.slice(0, 8)} ${rec.safe}`
-      try {
-        const step = await this.guardianRecoveryRelay().advance(rec)
-        switch (step.kind) {
-          case 'wait':
-            if (rec.state !== 'waiting' || rec.executeAfter !== step.executeAfter.toString()) {
-              rec.state = 'waiting'
-              rec.executeAfter = step.executeAfter.toString()
-              this.store.save()
-              logErr('[alert]', `recovery by the recovery file seen on chain for ${tag} chain ${rec.chainId}: new owner ${rec.owner} after ${new Date(Number(step.executeAfter) * 1000).toISOString()}`)
-            }
-            break
-          case 'done':
-            rec.state = 'done'
-            delete acc.guardianRecoveryDone
-            if (step.txHash) rec.finalizeTx = step.txHash
-            this.store.save()
-            logErr('[alert]', `recovery finalized on ${tag} chain ${rec.chainId}: the new passkey ${rec.owner} is the owner${step.txHash ? ` (tx ${step.txHash})` : ' (finalized by someone else)'}; the account stays locked until it is bound to it`)
-            break
-          case 'stale':
-          case 'reverted':
-          case 'void':
-            // Reported once (the mark is on the record, so a restart does not report it again); a revert can follow a stale.
-            if (rec.reported !== step.kind) {
-              rec.reported = step.kind
-              this.store.save()
-              const why = step.kind === 'void' ? `the file ${rec.guardian} is no longer a guardian there (or the module is off); it would sign again once it is` : step.kind === 'reverted' ? `its transaction ${rec.txHash} reverted` : `not seen on chain after ${RECOVERY_UNSETTLED_MS / 60_000} min${rec.txHash ? ` (tx ${rec.txHash} not mined)` : ' (no transaction hash recorded)'}`
-              logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId}: ${why}; the file's signature stays valid until the module nonce moves, so the record and the owner-set lock are kept until the module nonce moves`)
-            }
-            break
-          case 'cancelled':
-            console.log(`[guardian-recovery] ${tag} recovery cancelled on chain: ${acc.guardianRecoveryDone ? 'the finished one before it stays, with its lock' : 'lock released'}`)
-            this.endRecoveryAttempt(acc)
-            this.store.save()
-            break
-          case 'taken':
-            rec.state = 'taken'
-            // The owners are someone else's now: a finished recovery kept apart no longer describes them. Settled here, and
-            // said, rather than left behind; the `taken` record keeps the lock.
-            if (acc.guardianRecoveryDone) {
-              console.log(`[guardian-recovery] ${tag} the earlier finished recovery to ${acc.guardianRecoveryDone.owner} is superseded by the owner change`)
-              delete acc.guardianRecoveryDone
-            }
-            this.store.save()
-            logErr('[alert]', `${tag} chain ${rec.chainId}: the owners changed to ${step.owners.join(',')} while a recovery for ${rec.owner} waited; the account stays locked`)
-            break
-          case 'foreign':
-            if (!this.recoveryForeignSeen.has(`${acc.accountKey}:${step.executeAfter}`)) {
-              this.recoveryForeignSeen.add(`${acc.accountKey}:${step.executeAfter}`)
-              logErr('[alert]', `${tag}: a recovery for other owners (${step.newOwners.join(',')}) waits until ${new Date(Number(step.executeAfter) * 1000).toISOString()}; not finalized by Mamoru`)
-            }
-            break
-          default:
-            break
-        }
-      } catch (e) {
-        logErr(`[guardian-recovery] ${tag}:`, e)
-      }
+      await this.followRecovery(acc)
+      await this.tellRecovery(acc)
     }
+  }
+
+  private async followRecovery(acc: AccountState): Promise<void> {
+    const rec = acc.guardianRecovery
+    if (!rec || rec.chainId !== this.cfg.chainId || rec.state === 'bound') return
+    // A request being relayed right now holds the owner-set lock: its own path writes the record.
+    if (this.ownerSetHeld.has(acc.accountKey)) return
+    const tag = `${acc.accountKey.slice(0, 8)} ${rec.safe}`
+    try {
+      // Home ready was final already: what is left is the account's other Safes.
+      if (rec.state === 'home_ready') return await this.recovered(acc, rec, rec.finalBlock!, tag)
+      const step = await this.guardianRecoveryRelay().advance(rec, this.inScope(acc, 'guardian_recovery'))
+      // Released by ops, or asked for again, while the chain was read.
+      if (acc.guardianRecovery !== rec) return
+      this.noteOthers(rec, step, tag)
+      switch (step.kind) {
+        case 'unread':
+          logErr(`[guardian-recovery] ${tag} chain ${rec.chainId}: not read, asked again in a minute:`, step.why)
+          break
+        case 'wait':
+          if (rec.state !== 'waiting' || rec.executeAfter !== step.executeAfter.toString()) {
+            rec.state = 'waiting'
+            rec.executeAfter = step.executeAfter.toString()
+            this.store.save()
+            logErr('[alert]', `recovery by the recovery file seen on chain for ${tag} chain ${rec.chainId}: new owner ${rec.owner} after ${new Date(Number(step.executeAfter) * 1000).toISOString()}`)
+          }
+          break
+        case 'seen': {
+          rec.seen = step.seen
+          const { kind, block, owners } = step.seen
+          if (kind === 'done') {
+            rec.state = 'done'
+            rec.doneAt ??= step.seen.at
+            if (step.txHash) rec.finalizeTx = step.txHash
+          }
+          this.store.save()
+          const until = `the account stays locked until block ${block} is final`
+          if (kind === 'done') logErr('[alert]', `recovery finalized on ${tag} chain ${rec.chainId}: the new passkey ${rec.owner} is the owner${step.txHash ? ` (tx ${step.txHash})` : ' (finalized by someone else)'}; ${until}, and the new passkey does not sign in before`)
+          else console.log(`[guardian-recovery] ${tag} ${kind === 'cancelled' ? 'recovery cancelled on chain' : `no recovery waits and the owners are ${owners.join(',')}, the new passkey ${rec.owner} among others`}: ${until}`)
+          break
+        }
+        case 'dropped':
+          logErr('[alert]', `recovery on ${tag} chain ${rec.chainId}: a reorg dropped block ${rec.seen?.block}, which showed it ${rec.seen?.kind}: read again from the start`)
+          delete rec.seen
+          if (rec.state === 'done') {
+            rec.state = 'waiting'
+            delete rec.doneAt
+          }
+          this.store.save()
+          break
+        case 'final':
+          if (step.seen.kind === 'done') await this.recovered(acc, rec, step.seen.block, tag)
+          else this.recoveryEnded(acc, rec, step.seen, tag)
+          break
+        case 'stale':
+        case 'reverted':
+        case 'void':
+          // Reported once (the mark is on the record, so a restart does not report it again); a revert can follow a stale.
+          if (rec.reported !== step.kind) {
+            rec.reported = step.kind
+            this.store.save()
+            const why = step.kind === 'void' ? `the file ${rec.guardian} is no longer a guardian there (or the module is off); it would sign again once it is` : step.kind === 'reverted' ? `its transaction ${rec.txHash} reverted` : `not seen on chain after ${RECOVERY_UNSETTLED_MS / 60_000} min${rec.txHash ? ` (tx ${rec.txHash} not mined)` : ' (no transaction hash recorded)'}`
+            logErr('[alert]', `recovery request for ${tag} chain ${rec.chainId}: ${why}; the file's signature stays valid until the module nonce moves, so the record and the owner-set lock are kept until the module nonce moves`)
+          }
+          break
+        case 'taken':
+          if (rec.state === 'taken') break
+          rec.state = 'taken'
+          // The owners are someone else's now: a finished recovery kept apart no longer describes them. Settled here, and
+          // said, rather than left behind; the `taken` record keeps the lock.
+          this.supersedeDone(acc, tag)
+          this.store.save()
+          logErr('[alert]', `${tag} chain ${rec.chainId}: held by others: the owners are ${step.owners.join(',')}, none of them known for this account, after a recovery for ${rec.owner}; the account stays locked`)
+          break
+        case 'foreign':
+          if (!this.recoveryForeignSeen.has(`${acc.accountKey}:${step.executeAfter}`)) {
+            this.recoveryForeignSeen.add(`${acc.accountKey}:${step.executeAfter}`)
+            logErr('[alert]', `${tag}: a recovery for other owners (${step.newOwners.join(',')}) waits until ${new Date(Number(step.executeAfter) * 1000).toISOString()}; not finalized by Mamoru`)
+          }
+          break
+        default:
+          break
+      }
+    } catch (e) {
+      logErr(`[guardian-recovery] ${tag}:`, e)
+    }
+    if (acc.guardianRecovery === rec) this.noteLate(rec, tag)
+  }
+
+  /**
+   * Spec 018 RC-31: the home is recovered, and that is final. Bound once every Safe of the account shows it. Only accounts whose
+   * one Safe is the home are recovered here: one that has another by now, or whose address on Ethereum cannot be read, stays
+   * home ready, with its lock.
+   */
+  private async recovered(acc: AccountState, rec: RecoveryRecord, block: number, tag: string): Promise<void> {
+    // Once, before the other Safes are looked at: a set-up on Ethereum that a lost signer prepared goes with the rest.
+    if (rec.state !== 'home_ready') await this.dropSigned(acc)
+    const there = this.oneSafe(acc) ? await this.onEthereum(acc, rec.owner) : 'others'
+    if (acc.guardianRecovery !== rec) return
+    const state = there === 'clear' ? 'bound' : 'home_ready'
+    if (rec.state === state) return
+    rec.state = state
+    rec.finalBlock = block
+    delete rec.seen
+    // An earlier recovery's passkey is no owner any more: nothing is left to tell of it.
+    delete acc.guardianRecoveryDone
+    this.store.save()
+    const lock = state === 'bound' ? 'the lock is released once the app knows it' : 'the lock stays'
+    const what = state === 'bound' ? 'complete' : `home ready, not complete: ${there === 'unread' ? 'whether the account has a Safe on Ethereum could not be read' : 'the account has another Safe'}`
+    logErr('[alert]', `recovery of ${tag} chain ${rec.chainId} ${what}; final block ${block} shows the new passkey ${rec.owner} as the one owner; what the earlier signers had approved is dropped, ${lock}`)
+  }
+
+  /** The recovery ended with no new owner alone on the home, and that is final: the lock is free. */
+  private recoveryEnded(acc: AccountState, rec: RecoveryRecord, seen: SeenAt, tag: string): void {
+    if (seen.kind === 'cancelled') {
+      console.log(`[guardian-recovery] ${tag} recovery cancelled on chain: ${acc.guardianRecoveryDone ? 'the finished one before it stays' : 'lock released'}`)
+      this.endRecoveryAttempt(acc)
+      this.store.save()
+      return
+    }
+    // Its new passkey is an owner among others: it acted outside Mamoru before any block that shows it alone was seen, or was
+    // added after a cancel. Not a recovery to bind (RC-51), and an approving signer of the account is there (RC-38). The
+    // finished one before it is not brought back: this one changed the owners after it.
+    this.supersedeDone(acc, tag)
+    this.endRecoveryAttempt(acc)
+    this.store.save()
+    logErr('[alert]', `${tag} chain ${rec.chainId}: no recovery waits and the owners are ${seen.owners.join(',')}, the new passkey ${rec.owner} among others: lock released, not bound; if that passkey does not sign in it has to be linked to the account by hand`)
+  }
+
+  private supersedeDone(acc: AccountState, tag: string): void {
+    if (!acc.guardianRecoveryDone) return
+    console.log(`[guardian-recovery] ${tag} the earlier finished recovery to ${acc.guardianRecoveryDone.owner} is superseded by the owner change`)
+    delete acc.guardianRecoveryDone
+  }
+
+  /** Spec 018 RC-38: no owner is one the account had, and the request may still land: the person is told, and ops once. The record goes on by its own rules. */
+  private noteOthers(rec: RecoveryRecord, step: RecoveryStep, tag: string): void {
+    if (step.kind === 'unread' || step.kind === 'held') return
+    const others = 'others' in step ? step.others : undefined
+    if (!!others === !!rec.others) return
+    if (others) rec.others = true
+    else delete rec.others
+    this.store.save()
+    if (others) logErr('[alert]', `${tag} chain ${rec.chainId}: held by others: the owners are ${others.join(',')}, none of them known for this account, and the recovery to ${rec.owner} never landed; its signed request can still land, so the account stays locked`)
+  }
+
+  /** Reports once a recovery whose block is not final after RECOVERY_FINAL_LATE_MS, whatever keeps it from being: nothing else says that it waits. */
+  private noteLate(rec: RecoveryRecord, tag: string): void {
+    if (rec.state === 'done' && !rec.doneAt) {
+      // Left by a version that did not write it: counted from now, or it would never be late.
+      rec.doneAt = new Date().toISOString()
+      this.store.save()
+    }
+    const since = rec.state === 'done' ? rec.doneAt : rec.seen?.at
+    if (!since || rec.reported === 'not-final' || Date.now() - Date.parse(since) <= RECOVERY_FINAL_LATE_MS) return
+    rec.reported = 'not-final'
+    this.store.save()
+    logErr('[alert]', `recovery on ${tag} chain ${rec.chainId}: ${rec.seen?.kind ?? rec.state} since ${since}, and the block that shows it is not known to be final yet: the account stays locked${rec.state === 'done' ? `, and the new passkey ${rec.owner} cannot sign in` : ''}`)
   }
 
   /** otto/mamoru#512: when the recovery watch last read every Safe it holds without a failure (GET /recoveries). */
@@ -3738,6 +3945,8 @@ export class Operator {
    * malformed reached us as [] = nobody; missing (an older Worker) = nobody.
    */
   private inScope(acc: Pick<AccountState, 'accountKey' | 'ctx'>, flag: 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey'): boolean {
+    // Spec 018 RC-50: without these two the passkey a recovery installs could neither sign in nor approve.
+    if (flag === 'guardian_recovery' && !(this.cfg.opsFlags?.().second_passkey_live === true && this.inScope(acc, 'approve_any_passkey'))) return false
     const scope = this.cfg.opsScopedFlags?.()[flag]
     if (scope === null) return this.cfg.opsFlags?.()[flag] === true
     if (!Array.isArray(scope)) return false
@@ -7911,9 +8120,9 @@ export class Operator {
     const approver = await this.approverForSend(live, p)
     if (approver.refusal) return this.settleRetried(acc, op, approver.refusal.code) ? undefined : this.failOwner(acc, op, approver.refusal.code)
     if (approver.create) {
-      // Never paid unreserved: its proxy had code when the gas was reserved, so this answer is from a node behind.
-      if (!signerGas) throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
-      if (!(await this.createSigner(approver.create, spent))) return this.failOwner(acc, op, 'SIGNER_CREATE_FAILED')
+      // Never paid unreserved: with no gas reserved its proxy had code then, so this answer is from a node behind, waited for
+      // like one right after the creation (the Safe may just have been deployed for this approval: it is not dropped for it).
+      if (signerGas && !(await this.createSigner(approver.create, spent))) return this.failOwner(acc, op, 'SIGNER_CREATE_FAILED')
       if (!(await signerSeen(this.client, approver.create, this.cfg.registry, this.pause))) throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
     }
     // otto/mamoru#140 (part 1 #5): the nonce is read before the top-up, not after it, so a Safe whose nonce moved since
@@ -10445,6 +10654,12 @@ export class Operator {
     if (!buckets.length) return undefined
     if (buckets.length !== 1) throw new Error(`${policy.policyId}: one remote bucket per policy`)
     const b = buckets[0]!
+    // otto/mamoru#613 (spec 018 RC-40): no approval commits to a Safe that would start with an owner the home has lost.
+    if (!acc.remote?.ready) {
+      const lost = await this.homeLostOwner(acc.ctx)
+      if (lost === null) throw new HttpError(503, 'OWNER_CHECK_UNAVAILABLE', 'your Safe could not be read just now: nothing was changed, try again in a minute')
+      if (lost) throw new HttpError(409, 'REMOTE_OLD_OWNERS', `your account on ${chainOf(b.chainId).name} would start with a signer your account no longer has: nothing was changed`)
+    }
     const registry = this.remoteRegistryOf(b.chainId)
     if (acc.remote) {
       if (acc.remote.chainId !== b.chainId || acc.remote.spec.policyId !== b.policyId) throw new HttpError(409, 'REMOTE_SAFE_MISMATCH', "this account's Safe on the other chain runs another policy: nothing was changed")
@@ -10564,7 +10779,9 @@ export class Operator {
   private async provisionRemoteLocked(acc: AccountState, rs: NonNullable<AccountState['remote']>): Promise<void> {
     const peer = this.cfg.remotePeers?.[rs.chainId]
     if (!peer) return
-    const res = await peer.provision(this.remoteContext(acc, rs))
+    // otto/mamoru#613 (spec 018 RC-40): approved before the home lost an owner, and not created yet: it never is, from the old ones.
+    const lost = await this.homeLostOwner(acc.ctx)
+    const res = lost === false ? await peer.provision(this.remoteContext(acc, rs)) : { state: 'pending' as const, code: lost ? 'REMOTE_OLD_OWNERS' : 'OWNER_CHECK_UNAVAILABLE' }
     rs.checkedAt = now()
     if (res.state === 'active') {
       if (res.address.toLowerCase() !== rs.address.toLowerCase()) {

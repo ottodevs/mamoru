@@ -28,15 +28,38 @@ export function askedFor(prepared: Pick<OwnerTxToSign, 'credentialIds'>, stored:
   return prepared.credentialIds?.length ? prepared.credentialIds : stored ? [stored] : []
 }
 
+/** A Safe on another network has its home's key and `@<chain>`; the device keeps what it knows under the home's. */
+const homeKeyOf = (segment: string): string => decodeURIComponent(segment).split('@')[0]!
+
+/** The passkey that answered this account's last approval, since the page was opened. */
+const approvedWith = new Map<string, string>()
+
 /**
- * What a prepare tells the Worker about this device: the passkey it signed in with, most likely the one that will approve.
- * A hint only: the Worker and the operator decide from the account and the chain. Empty for any other request.
+ * otto/mamoru#613: an approval on its way to the Worker, and the passkey that gave it. A prompt can ask for several, and the
+ * owner may answer with another one than the device signed in with. A transaction the Safe pays for holds the gas of the
+ * passkey it was prepared for, so the next prepare has to be for the one that answers (the operator refuses
+ * SIGNER_NOT_IN_FEE otherwise, however often it is tried).
+ */
+export function noteApproval(path: string, body: string | undefined): void {
+  const key = /^\/api\/accounts\/([^/]+)\/[^/]+$/.exec(path)?.[1]
+  if (!key || !body?.includes('"credentialId"')) return
+  const { prepareId, credentialId } = JSON.parse(body) as { prepareId?: unknown; credentialId?: unknown }
+  if (typeof prepareId === 'string' && typeof credentialId === 'string') approvedWith.set(homeKeyOf(key), credentialId)
+}
+
+/**
+ * What a prepare tells the Worker about this device: the passkey most likely to approve. The one that gave the last approval
+ * for an operation on the account's money; the one it signed in with for the rest, where the Worker takes it for the signer
+ * that may not remove itself. A hint only: the Worker and the operator decide from the account and the chain, and one that
+ * cannot approve on that Safe is passed over for one that can. Empty for any other request.
  */
 export function passkeyHint(path: string): Record<string, string> {
-  const key = /^\/api\/accounts\/([^/]+)\/(?:.+\/)?(?:prepare|follow)$/.exec(path)?.[1]
-  // A Safe on another network has its home's key and `@<chain>`; the device keeps the passkey under the home's.
-  const stored = key ? storedCredential(decodeURIComponent(key).split('@')[0]!) : undefined
-  return stored ? { 'x-mamoru-passkey': stored } : {}
+  const [, key, inner] = /^\/api\/accounts\/([^/]+)\/(.+\/)?(?:prepare|follow)$/.exec(path) ?? []
+  if (!key) return {}
+  const home = homeKeyOf(key)
+  const operation = !!inner && !inner.slice(0, -1).includes('/')
+  const hint = (operation ? approvedWith.get(home) : undefined) ?? storedCredential(home)
+  return hint ? { 'x-mamoru-passkey': hint } : {}
 }
 
 /** Credential ids this browser used for an account here: a returning owner whose session is gone. */

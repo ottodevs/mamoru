@@ -7,14 +7,16 @@ import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import { apiError } from '../errors.ts'
 import { ownerRpcUrls, readOwnersTwice, type OwnersAnswer } from '../accounts/safe-owners.ts'
-import { sessionsUnder } from '../accounts/session-owners.ts'
+import { sessionsUnder, type Seen } from '../accounts/session-owners.ts'
 import { advanceSignCount, markPasskeyVerified, ownersOf, recordPasskeyFlags, type AccountRow } from '../accounts/store.ts'
-import { advanceRecoveredSignCount, bindRecovered } from '../recovery/binding.ts'
+import { advanceRecoveredSignCount, recoveredSeen } from '../recovery/binding.ts'
+import type { SigningKey } from './owner-assertion.ts'
 import { DECOY_KEY } from './webauthn.ts'
 
 // otto/mamoru#613 (spec 018 RC-08, RC-09), behind the /ops flag second_passkey_live: a passkey signs in when it is an
 // owner of the home Safe now, whichever it is: the one the account was created with, a second one, or the one a recovery
-// installed. What the account's rows say only names the candidate; the chain decides.
+// installed, once the operator said that recovery is home ready (RC-33, recovery/state.ts). What the account's rows say only
+// names the candidate; the chain decides.
 //
 // Nothing about a credential shows in the answer or in its cost. For every request, whatever is wrong with it: one lookup
 // over the three tables, one account row, one read of an owner set (the home's, or a fixed address when there is no
@@ -28,13 +30,14 @@ import { DECOY_KEY } from './webauthn.ts'
 /** Read when no account matches: an address nobody deploys to, so the read costs the same and says "no Safe". */
 const NO_HOME = getAddress(`0x${keccak256(toHex('mamoru:signin:no-home:v1')).slice(26)}`) as Address
 
-type Named = { kind: 'creation' | 'second' | 'recovery'; account_key: string; x: Hex; y: Hex; count: number; nonce: string | null; spent: number; bound: number }
+type Named = { kind: 'creation' | 'second' | 'recovery'; account_key: string; x: Hex; y: Hex; count: number; nonce: string | null; live: number }
 
 /**
- * `row`: the account with this passkey's key, credential id and counter in its passkey fields. `epoch`: the user's, read
- * before the owners. `owners`: the home's, as two providers said; null when it is not deployed, or when they did not agree.
+ * `row`: the account, whose passkey fields are the passkey it was created with, whoever signs. `credentialId`, `x`, `y`,
+ * `count`: the passkey that signs in. `epoch`: the user's, read before the owners. `seen`: the home's owners, as two
+ * providers said; null when it is not deployed, or when they did not agree.
  */
-export type Signer = { kind: Named['kind']; row: AccountRow; epoch: number; owners: Address[] | null; nonce: string | null; bound: boolean }
+export type Signer = Pick<Named, 'kind' | 'x' | 'y' | 'count' | 'nonce'> & { row: AccountRow; credentialId: string; epoch: number; seen: Seen | null }
 
 /**
  * The account `credentialId` signs in to, or null. `unread`: the owners could not be read, by anyone (`all`), or no two
@@ -46,20 +49,21 @@ export async function signerOf(c: Context<AppEnv>, credentialId: string): Promis
   const chainId = c.var.settings.chainId
   const { results } = await db
     .prepare(
-      `SELECT 'creation' AS kind, account_key, passkey_x AS x, passkey_y AS y, passkey_sign_count AS count, NULL AS nonce, 1 AS spent, 1 AS bound FROM accounts WHERE passkey_credential_id = ? AND chain_id = ?
-       UNION ALL SELECT 'second', account_key, x, y, sign_count, NULL, 1, 1 FROM second_passkeys WHERE credential_id = ?
-       UNION ALL SELECT 'recovery', account_key, passkey_x, passkey_y, COALESCE(sign_count, 0), nonce, used_at IS NOT NULL, bound_at IS NOT NULL FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL`,
+      `SELECT 'creation' AS kind, account_key, passkey_x AS x, passkey_y AS y, passkey_sign_count AS count, NULL AS nonce, 1 AS live FROM accounts WHERE passkey_credential_id = ? AND chain_id = ?
+       UNION ALL SELECT 'second', account_key, x, y, sign_count, NULL, 1 FROM second_passkeys WHERE credential_id = ?
+       UNION ALL SELECT 'recovery', account_key, passkey_x, passkey_y, COALESCE(sign_count, 0), nonce, bound_at IS NOT NULL FROM guardian_recovery_challenges WHERE credential_id = ? AND new_owner IS NOT NULL`,
     )
     .bind(credentialId, chainId, credentialId, credentialId)
     .all<Named>()
   // Named twice, by two accounts or twice by one: it signs in to neither, and the log says so.
   if (results.length > 1) console.warn(`signin: a credential is named ${results.length} times (${results.map((r) => `${r.kind} of ${r.account_key}`).join(', ')}): refused as ambiguous`)
-  const named = results.length === 1 && results[0]!.spent ? results[0]! : null
+  // A recovery that is not home ready names nobody yet, whatever a read of the latest block would show (RC-31).
+  const named = results.length === 1 && results[0]!.live ? results[0]! : null
   const account = await db
     .prepare('SELECT a.*, (SELECT MAX(session_epoch) FROM accounts WHERE user_id = a.user_id) AS user_epoch FROM accounts a WHERE a.account_key = ? AND a.chain_id = ? AND a.remote_json IS NULL')
     .bind(named?.account_key ?? '', chainId)
     .first<AccountRow & { user_epoch: number }>()
-  const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, account?.address ?? NO_HOME)
+  const read = await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, chainId), chainId, account?.address ?? NO_HOME, account?.session_owners_block ?? 0)
   if (read.kind === 'unread' && !read.differ) return { signer: null, unread: 'all' }
 
   // The signer is derived with or without an account, from the decoy key when there is none.
@@ -68,8 +72,6 @@ export async function signerOf(c: Context<AppEnv>, credentialId: string): Promis
   const owns = (said: OwnersAnswer): boolean => {
     // A home not deployed yet has its creation owners.
     const owners = said.kind === 'safe' ? said.owners : account ? ownersOf(account) : []
-    // A recovery not bound yet: done only once its passkey is the one owner (recovery/binding.ts).
-    if (named?.kind === 'recovery' && !named.bound && owners.length !== 1) return false
     const signer = creation && key ? approvingSigner(creation, key, owners, baseRegistry) : null
     return !!signer && approves(signer, owners)
   }
@@ -79,11 +81,9 @@ export async function signerOf(c: Context<AppEnv>, credentialId: string): Promis
     if (named && account) console.log(`signin: the ${named.kind} passkey of account ${account.account_key} is not an owner of its Safe`)
     return { signer: null, unread: false }
   }
-  const { user_epoch, ...stored } = account
-  // What the row keeps about its own passkey (copies, transports) says nothing about another one.
-  const own = named.kind === 'creation' ? {} : { passkey_backup_eligible: null, passkey_backed_up: null, passkey_transports: null }
-  const row: AccountRow = { ...stored, ...own, passkey_credential_id: credentialId, passkey_x: named.x, passkey_y: named.y, passkey_sign_count: named.count }
-  return { signer: { kind: named.kind, row, epoch: user_epoch, owners: read.kind === 'safe' ? read.owners : null, nonce: named.nonce, bound: named.bound === 1 }, unread: read.kind === 'unread' && 'home' }
+  const { user_epoch, ...row } = account
+  const { kind, x, y, count, nonce } = named
+  return { signer: { kind, x, y, count, nonce, credentialId, row, epoch: user_epoch, seen: read.kind === 'safe' ? read : null }, unread: read.kind === 'unread' && 'home' }
 }
 
 /** RC-09: the one answer when the owners could not be read, whoever asks. */
@@ -94,10 +94,12 @@ export const tryAgain = (c: Context) => apiError(c, 503, 'Mamoru could not read 
  * allowed under are compared with the ones the open sessions were issued under (accounts/session-owners.ts), so a signer
  * that is gone loses its sessions now. Null: that could not be done, and no session is opened.
  */
-export const epochFor = async (db: Db, s: Signer): Promise<number | null> => (s.owners ? sessionsUnder(db, { ...s.row, epoch: s.epoch }, s.owners, true) : s.epoch)
+export const epochFor = async (db: Db, s: Signer): Promise<number | null> => (s.seen ? sessionsUnder(db, { ...s.row, epoch: s.epoch }, s.seen, true) : s.epoch)
 
-/** Each passkey has its own signature counter: one that signs in never holds another back. */
-export function advanceSigner(db: Db, s: Signer, decided: boolean): (count: number) => Promise<boolean> {
+/** The key verifyOwner checks. Each passkey has its own signature counter: one that signs in never holds another back. */
+export const signingKey = (db: Db, s: Signer | null, decided: boolean): SigningKey | null => s && { x: s.x, y: s.y, count: s.count, advance: advanceSigner(db, s, decided) }
+
+function advanceSigner(db: Db, s: Signer, decided: boolean): (count: number) => Promise<boolean> {
   // Nobody signs in on this one: nothing is written.
   if (!decided) return async () => true
   if (s.kind === 'creation') return (n) => advanceSignCount(db, s.row.account_key, n)
@@ -105,20 +107,20 @@ export function advanceSigner(db: Db, s: Signer, decided: boolean): (count: numb
   return async (n) =>
     (await db
       .prepare('UPDATE second_passkeys SET sign_count = ? WHERE account_key = ? AND credential_id = ? AND sign_count < ? RETURNING proxy')
-      .bind(n, s.row.account_key, s.row.passkey_credential_id, n)
+      .bind(n, s.row.account_key, s.credentialId, n)
       .first<{ proxy: string }>()) !== null
 }
 
-/** What is kept once this passkey signed in: when, and its copy flags. A recovery's passkey is bound here, after it proved it signs. */
+/** What is kept once this passkey signed in: when, and its copy flags. */
 export async function recordSignIn(db: Db, s: Signer, flags: { backupEligible: boolean; backedUp: boolean } | null, at: string): Promise<void> {
   if (s.kind === 'creation') {
-    await markPasskeyVerified(db, s.row.passkey_credential_id, at)
-    await recordPasskeyFlags(db, s.row.passkey_credential_id, flags)
-  } else if (s.kind === 'recovery') await bindRecovered(db, s.row.account_key, s.nonce!, s.bound, at)
+    await markPasskeyVerified(db, s.credentialId, at)
+    await recordPasskeyFlags(db, s.credentialId, flags)
+  } else if (s.kind === 'recovery') await recoveredSeen(db, s.nonce!, at)
   else {
     await db
       .prepare('UPDATE second_passkeys SET verified_at = ?, backup_eligible = COALESCE(?, backup_eligible), backed_up = COALESCE(?, backed_up) WHERE account_key = ? AND credential_id = ?')
-      .bind(at, flags ? Number(flags.backupEligible) : null, flags ? Number(flags.backedUp) : null, s.row.account_key, s.row.passkey_credential_id)
+      .bind(at, flags ? Number(flags.backupEligible) : null, flags ? Number(flags.backedUp) : null, s.row.account_key, s.credentialId)
       .run()
   }
 }

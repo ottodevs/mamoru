@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createPublicClient, http, toHex, type Hex } from 'viem'
-import type { AccountContext, OwnerSignature, OwnerTxToSign } from '@mamoru/domain'
+import type { AccountContext, Address, OwnerSignature, OwnerTxToSign } from '@mamoru/domain'
 import { address, baseRegistry, erc20Abi } from '@mamoru/registry'
 import { accountSetup, counterfactualAddress } from '@mamoru/account/recovery'
 import { webAuthnSigner } from '@mamoru/account/safe'
@@ -87,7 +87,12 @@ try {
   const fetcher: Fetch = (url, init) => (url.includes('/deposit/status') ? Promise.resolve(Response.json(statusAnswer)) : fetch(url, init))
   const relayer = new Relayer(DEV_KEY, l1, anvilUrl, 1)
   const on = () => true
-  const make = (now: () => number = Date.now) => new BridgeOut(l1, relayer, dir, fetcher, now, undefined, on)
+  /** otto/mamoru#613: the home's owners, which BridgeOut asks for while the Safe on Ethereum is not deployed: the creation ones here. */
+  const withHome = (b: BridgeOut) => {
+    b.homeOwnersNow = async (c) => c.owners as Address[]
+    return b
+  }
+  const make = (now: () => number = Date.now) => withHome(new BridgeOut(l1, relayer, dir, fetcher, now, undefined, on))
   const bo = make()
 
   function der(r: bigint, s: bigint): Uint8Array {

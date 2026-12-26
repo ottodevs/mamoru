@@ -3,7 +3,7 @@ import { getAddress, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Address } from '@mamoru/domain'
 import { RECOVERY_MODULE, recoveryHash, socialRecoveryModuleAbi } from '@mamoru/account/guardian'
-import { recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
+import { RECOVERY_STATE_PATH, recoveryPasskeyOwner, recoveryRequestMessage } from '@mamoru/account/guardian/recovery'
 import { encodeFunctionResult } from 'viem'
 import type { SignInChallenge } from '@mamoru/domain'
 import { safeAbi } from '@mamoru/registry'
@@ -16,6 +16,8 @@ import { harness, holdKey, ORIGIN, PASSKEY_A, PASSKEY_B, possessionProof, regist
 // guardian_recovery is named by its address; a nonce is single use and bound to it; the file's signed request text is
 // checked before the operator is asked; the operator's prepare is rebuilt and passed on only when it is the request for
 // this Safe, this file and this passkey; a started recovery is recorded with the new passkey's credential.
+// The sign-ins here are the ones with second_passkey_live off (recovery/binding.ts recoveredAccount); with it on, and what
+// the operator's word ends, are in recovery-home-ready.test.ts (otto/mamoru#613).
 
 const OPERATOR_SECRET = 'operator-secret-for-tests-only-0123456789'
 const file = privateKeyToAccount('0x3b1f7c9e2d5a4f60c8e9b2a17d4c6e5f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d')
@@ -63,9 +65,21 @@ async function world(opts: { flag?: 'scoped' | 'everyone' | 'off'; guardian?: Ad
   if (guardian) h.db.raw.query('UPDATE accounts SET guardian = ? WHERE account_key = ?').run(guardian, acc.accountKey)
   const flag = opts.flag ?? 'scoped'
   if (flag !== 'off') h.db.raw.query(`INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('guardian_recovery', 1, 'ot', 'test', '2026-12-04T00:00:00Z', ?)`).run(flag === 'everyone' ? '*' : acc.address.toLowerCase())
+  // Spec 018 RC-50: guardian_recovery is read as off without these two.
+  const set = (name: string, on: boolean) => void h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES (?, ?, 'ot', 'test', '2026-12-04T00:00:00Z', NULL)").run(name, on ? 1 : 0)
+  set('approve_any_passkey', true)
+  const secondPasskeys = (on: boolean) => set('second_passkey_live', on)
+  secondPasskeys(true)
+  /** The operator's word that the account's recovery to `newOwner` is done, signed as it signs it. */
+  const told = async (newOwner: Address = owner) => {
+    const body = JSON.stringify({ accountKey: acc.accountKey, chainId: 8453, safe: acc.address, newOwner, state: 'bound', block: 100 })
+    const ts = Math.floor(at.t / 1000)
+    const sig = await opsRequestSignature(OPERATOR_SECRET, RECOVERY_STATE_PATH, body, ts)
+    return h.app.request(`${ORIGIN}${RECOVERY_STATE_PATH}`, { method: 'POST', body, headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-mamoru-sig': sig, 'x-mamoru-ts': String(ts) } }, h.env)
+  }
   // No cookie anywhere below: whoever recovers has no session.
   const post = (path: string, body: unknown, ip = '203.0.113.7') => h.app.request(`${ORIGIN}/api/recovery${path}`, { method: 'POST', body: JSON.stringify(body), headers: { origin: ORIGIN, 'content-type': 'application/json', 'cf-connecting-ip': ip } }, h.env)
-  return { h, seen, at, answers, acc, post, chain }
+  return { h, seen, at, answers, acc, post, chain, told, secondPasskeys }
 }
 
 type Challenge = { account: Address; chainIds: number[]; domain: string; rpId: string; nonce: string; issuedAt: string }
@@ -216,7 +230,17 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect(w.seen).toHaveLength(0)
   })
 
-  test('after the recovery, the new passkey signs in to the account once the home Safe is owned by its proxy; the first passkey no longer does', async () => {
+  test('RC-50: with approve_any_passkey or second_passkey_live off, no recovery is offered', async () => {
+    const w = await world({ flag: 'everyone' })
+    expect((await w.post('/challenge', { account: w.acc.address })).status).toBe(200)
+    w.secondPasskeys(false)
+    expect((await w.post('/challenge', { account: w.acc.address })).status).toBe(404)
+    w.secondPasskeys(true)
+    w.h.db.raw.query("INSERT INTO ops_flag_changes (flag, enabled, author, reason, created_at, accounts) VALUES ('approve_any_passkey', 0, 'ot', 'test', '2026-12-04T00:00:00Z', NULL)").run()
+    expect((await w.post('/challenge', { account: w.acc.address })).status).toBe(404)
+  })
+
+  test('after the recovery, the new passkey signs in to the account once the operator says it is done; the first passkey no longer does', async () => {
     const w = await world()
     const c = await challenge(w)
     expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
@@ -226,18 +250,26 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
       const p = await possessionProof(as, ch)
       return w.h.request('/api/auth/signin', { method: 'POST', body: JSON.stringify({ ...p, credentialId }), headers: { 'content-type': 'application/json', origin: ORIGIN } })
     }
+    w.secondPasskeys(false)
     // Waiting (the chain still shows the old owner), or nobody answers: refused.
     expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(401)
     w.chain.owners = [getAddress('0x00000000000000000000000000000000000000aa')]
     expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(401)
     // The first passkey still signs in while the recovery is not done.
     expect((await signIn(PASSKEY_A.credentialId, PASSKEY_A)).status).toBe(200)
-    // Done on chain: the new passkey's proxy is the one owner. The lost passkey's counter (7) is not the new one's.
-    w.h.db.raw.query('UPDATE accounts SET passkey_sign_count = 7 WHERE account_key = ?').run(w.acc.accountKey)
+    // Done on chain: the new passkey's proxy is the one owner. The Worker does not bind from that read (spec 018 RC-33):
+    // the operator says so from a finalized block. The lost passkey's counter (7) is not the new one's.
+    w.h.db.raw.query("UPDATE accounts SET passkey_sign_count = 7, passkey_verified_at = 'first' WHERE account_key = ?").run(w.acc.accountKey)
     w.chain.owners = [owner]
+    expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(401)
+    expect(w.h.db.raw.query('SELECT bound_at FROM guardian_recovery_challenges WHERE new_owner IS NOT NULL').get()).toEqual({ bound_at: null })
+    expect((await w.told()).status).toBe(200)
+    const before = w.h.db.raw.query('SELECT passkey_credential_id, passkey_x, passkey_y, passkey_sign_count, passkey_verified_at, passkey_backed_up FROM accounts').get()
     const ok = await signIn(NEW.credentialId, PASSKEY_B)
     expect(ok.status).toBe(200)
     expect(((await ok.json()) as { accountKey: string }).accountKey).toBe(w.acc.accountKey)
+    // What the account keeps about the passkey it was created with is not touched by the new one.
+    expect(w.h.db.raw.query('SELECT passkey_credential_id, passkey_x, passkey_y, passkey_sign_count, passkey_verified_at, passkey_backed_up FROM accounts').get()).toEqual(before)
     // Bound: it keeps signing in without the chain, and the first passkey is refused.
     w.chain.owners = null
     expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(200)
@@ -290,6 +322,8 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const c = await challenge(w)
     expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
     w.chain.owners = [owner]
+    expect((await w.told()).status).toBe(200)
+    w.secondPasskeys(false)
     expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(200)
     // Within the cache it signs in on the last read; past it, the chain decides.
     w.chain.owners = null
@@ -308,12 +342,15 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const C = { credentialId: 'dGhpcmQtcGFzc2tleS1mb3ItcmVjb3Zlcnk', x: hex(jwk.x!), y: hex(jwk.y!) }
     holdKey(C, pair.privateKey)
     const ownerC = recoveryPasskeyOwner(BigInt(C.x), BigInt(C.y)).address
+    w.secondPasskeys(true)
     const c2 = await challenge(w)
     const message = recoveryRequestMessage({ domain: c2.domain, account: c2.account, guardian: file.address, newOwner: ownerC, chainIds: c2.chainIds, nonce: c2.nonce, issuedAt: c2.issuedAt })
     const a = await possessionProof(C, { challenge: c2.nonce, token: '' } as unknown as SignInChallenge)
     const prep = await w.post('/prepare', { account: c2.account, nonce: c2.nonce, guardian: file.address, newPasskey: { ...C, assertion: { credentialId: C.credentialId, authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature } }, proof: { message, signature: await file.signMessage({ message }) } })
     expect(prep.status).toBe(200)
     w.chain.owners = [ownerC]
+    expect((await w.told(ownerC)).status).toBe(200)
+    w.secondPasskeys(false)
     expect((await signIn(C.credentialId, C)).status).toBe(200)
     w.chain.owners = [owner, ownerC]
     expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(401)
@@ -335,24 +372,21 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     expect(w.h.db.raw.query('SELECT COUNT(*) AS n FROM accounts WHERE passkey_credential_id = ?').get(NEW.credentialId)).toEqual({ n: 0 })
     // An account's own credential that a recovery row also names (only possible around the checks): neither signs in.
     w.h.db.raw.query('DROP INDEX guardian_recovery_challenges_credential').run()
+    w.h.db.raw.query('DROP TRIGGER guardian_recovery_credential_once').run()
     w.h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id, passkey_x, passkey_y) VALUES (?, 'another-account', 'x', 0, 1, ?, ?, ?, ?)`).run('w'.repeat(43), owner, PASSKEY_A.credentialId, NEW.x, NEW.y)
+    w.secondPasskeys(false)
     const ch = (await (await w.h.post('/api/auth/challenge', {})).json()) as SignInChallenge
     const p = await possessionProof(PASSKEY_A, ch)
     const res = await w.h.request('/api/auth/signin', { method: 'POST', body: JSON.stringify({ ...p, credentialId: PASSKEY_A.credentialId }), headers: { 'content-type': 'application/json', origin: ORIGIN } })
     expect(res.status).toBe(401)
   })
 
-  test('a finished recovery whose passkey has not signed in blocks a new one; once it signs in, a new one may start', async () => {
+  test('a finished recovery the operator has not called home ready blocks a new one; once it does, a new one may start', async () => {
     const w = await world()
-    const signIn = async (credentialId: string, as: Parameters<typeof possessionProof>[0]) => {
-      const ch = (await (await w.h.post('/api/auth/challenge', {})).json()) as SignInChallenge
-      const p = await possessionProof(as, ch)
-      return w.h.request('/api/auth/signin', { method: 'POST', body: JSON.stringify({ ...p, credentialId }), headers: { 'content-type': 'application/json', origin: ORIGIN } })
-    }
     const c = await challenge(w)
     expect((await w.post('/prepare', await prepareBody(c))).status).toBe(200)
     expect((await w.post('/request', { account: c.account, nonce: c.nonce, prepareId: 'ab'.repeat(16), signature: '0x00' })).status).toBe(200)
-    // Finished on chain, B not signed in yet.
+    // Finished on chain, the operator has not said so yet.
     w.chain.owners = [owner]
     const blocked = await w.post('/prepare', await prepareBody(await challenge(w)))
     expect(blocked.status).toBe(409)
@@ -362,9 +396,9 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     const unread = await w.post('/prepare', await prepareBody(await challenge(w)))
     expect(unread.status).toBe(503)
     expect(((await unread.json()) as { code: string }).code).toBe('CHAIN_UNREADABLE')
-    // B signs in (binds); a new recovery may start.
+    // It does: a new recovery may start, B signed in or not.
     w.chain.owners = [owner]
-    expect((await signIn(NEW.credentialId, PASSKEY_B)).status).toBe(200)
+    expect((await w.told()).status).toBe(200)
     // (Named again with B, which is bound now, it is refused as a passkey already recovered to; not as unbound.)
     const after = await w.post('/prepare', await prepareBody(await challenge(w)))
     expect(((await after.json()) as { code: string }).code).not.toBe('RECOVERY_UNBOUND')
@@ -439,6 +473,7 @@ describe('recovery with the recovery file, Worker side (#497)', () => {
     w.chain.owners = [owner]
     w.h.db.raw.query('DROP INDEX guardian_recovery_challenges_credential').run()
     w.h.db.raw.query(`INSERT INTO guardian_recovery_challenges (nonce, account_key, issued_at, expires_at, used_at, new_owner, credential_id, passkey_x, passkey_y) VALUES (?, 'another-account', 'x', 0, 1, ?, ?, ?, ?)`).run('z'.repeat(43), owner, NEW.credentialId, NEW.x, NEW.y)
+    w.secondPasskeys(false)
     const ch = (await (await w.h.post('/api/auth/challenge', {})).json()) as SignInChallenge
     const p = await possessionProof(PASSKEY_B, ch)
     const res = await w.h.request('/api/auth/signin', { method: 'POST', body: JSON.stringify({ ...p, credentialId: NEW.credentialId }), headers: { 'content-type': 'application/json', origin: ORIGIN } })

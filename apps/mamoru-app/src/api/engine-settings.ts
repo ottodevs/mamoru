@@ -4,6 +4,7 @@ import { validateAccountCapOverride, validateEngineSettings, type EngineSettings
 import type { AppEnv } from './context.ts'
 import type { Db } from './env.ts'
 import { readOpsFlagState } from './ops-flags.ts'
+import { scopesForOperators } from './accounts/approver.ts'
 
 /**
  * Spec 006 (otto/mamoru#147): the operator pulls the active engine settings from here. Read-only: versions are
@@ -180,7 +181,7 @@ export function engineSettingsRoutes(now: () => Date) {
     const versions = await activeVersions(c.env.DB)
     if (versions === null) return c.json({ error: 'engine settings are not set up' }, 404)
     const opsState = await readOpsFlagState(c.env.DB)
-    const payload: EngineSettingsPayload = { versions, betaAccounts: await betaAccounts(c.env.DB), flags: opsState.flags, scopedFlags: opsState.scopedFlags, accountCaps: await accountCaps(c.env.DB), ownerSafes: await ownerSafes(c.env.DB), servedAt: new Date(at).toISOString() }
+    const payload: EngineSettingsPayload = { versions, betaAccounts: await betaAccounts(c.env.DB), flags: opsState.flags, scopedFlags: await scopesForOperators(c.env.DB, opsState), accountCaps: await accountCaps(c.env.DB), ownerSafes: await ownerSafes(c.env.DB), servedAt: new Date(at).toISOString() }
     const body = JSON.stringify(payload)
     const sig = await settingsResponseSignature(secret, body, Math.floor(at / 60_000))
     return new Response(body, { status: 200, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-mamoru-sig': sig } })

@@ -81,6 +81,7 @@ function world(prior?: Partial<StoredSibling>) {
   }
   let sentHash: Hex = '0x'
   const bo = new BridgeOut({ ...l1, getBalanceOf: undefined } as never, relayer, dir, fetch, Date.now, undefined, () => true)
+  bo.homeOwnersNow = async (c) => c.owners as Address[]
   ;(bo as unknown as { l1: { getBalance: () => Promise<bigint> } }).l1.getBalance = async () => 55_000_000_000_000_000n
   bo.siblingCapUsd = () => 1_000_000_000n
   bo.siblingInScope = () => true

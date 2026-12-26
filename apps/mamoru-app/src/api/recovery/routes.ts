@@ -206,7 +206,7 @@ export function recoveryRoutes(operatorFetch: OperatorFetch) {
     // A finished recovery whose passkey never signed in comes first: its holder signs in (and can cancel what follows).
     const unbound = await unboundFinishedRecovery(c, row)
     if (unbound === 'unknown') return apiError(c, 503, 'The account could not be read just now. Try again in a minute.', 'CHAIN_UNREADABLE')
-    if (unbound) return apiError(c, 409, 'This account was already recovered to a passkey that has not signed in yet. Sign in with it first.', 'RECOVERY_UNBOUND')
+    if (unbound) return apiError(c, 409, 'This account was just recovered to a new passkey. Sign in with that passkey in a few minutes.', 'RECOVERY_UNBOUND')
     // A retry for the same new passkey keeps its credential id: one key, one id.
     const otherId = await db.prepare('SELECT 1 AS x FROM guardian_recovery_challenges WHERE account_key = ? AND new_owner = ? AND nonce != ? AND credential_id != ? LIMIT 1').bind(row.account_key, newOwner, ch.nonce, np.credentialId).first<{ x: number }>()
     if (otherId) return apiError(c, 409, 'This passkey was named with another id. Start again with the passkey you created.', 'RECOVERY_PASSKEY_REFUSED')

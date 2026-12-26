@@ -10,7 +10,7 @@ import { GAS_CAPS_V2_BY_CHAIN, oneAuthV4Deployment } from '@mamoru/policy'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { chmodSync, closeSync, fsyncSync, openSync, writeSync } from 'node:fs'
 import { deployCall, encodeWebAuthnSignature, liveAccountFromContext, ownerSafeTx, readSafeNonce, safeContractSignature, safeTxHashOf, type LiveAccount } from '@mamoru/account/live'
-import { afterCreateSigner, approvalSignature, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
+import { afterCreateSigner, approvalSignature, approves, approvingSigner, verifyApproval, type ApprovingSigner } from '@mamoru/account/passkey-owner'
 import { createSignerTx, execCall, NOT_OWNER, ownersNow, resolveApprover, SIGNER_CREATE_GAS, signerSeen, UNREAD, type Approver } from './approver.ts'
 import { execTransactionData, type SafeTx } from '@mamoru/account/safe'
 import { ownerAddsFor } from '@mamoru/account/backup-owner'
@@ -259,6 +259,16 @@ export const USEROP_CALL_GAS = 200_000n
 export const L1_HANDLE_OPS_GAS = 1_400_000n
 /** The operator's Ethereum bundler answers eth_sendUserOperation after the bundle's receipt (~1-3 blocks). */
 export const L1_BUNDLER_TIMEOUT_MS = 180_000
+/**
+ * otto/mamoru#613: how often a userOp is handed over again when the bundler refuses it in validation right after the
+ * approving passkey's proxy was created. It validates on its own node, which can be a block or two behind the one that
+ * showed the proxy; the whole of it was simulated with the proxy before anything was paid.
+ */
+const BUNDLER_BEHIND_TRIES = 4
+const BUNDLER_BEHIND_MS = 6_000
+/** The bundler refused the userOp in validation (ERC-7769 codes -32500..-32507), and not as a duplicate or for its nonce. */
+const refusedInValidation = (e: unknown): e is RpcRefused =>
+  e instanceof RpcRefused && e.method === 'eth_sendUserOperation' && e.code <= -32500 && e.code >= -32507 && !/already|known|duplicate|exists|AA25|nonce/i.test(e.detail)
 /**
  * otto/mamoru#513: what the Ethereum relayer must hold for two moves, the level its low-balance page is sized on. Every
  * send is refused above MAX_GAS_PRICE_WEI and needs the relayer to hold its gas at twice the price read (affordable),
@@ -691,12 +701,16 @@ export class BridgeOut {
    */
   approverOf: (ctx: AccountContext) => { creation: { x: bigint; y: bigint }; key: { x: bigint; y: bigint } } | undefined = () => undefined
 
+  /** otto/mamoru#613, set by boot from the operator: the home's owners on Base now, the creation ones while it is not deployed. Null: not read. */
+  homeOwnersNow: (ctx: AccountContext) => Promise<readonly Address[] | null> = async () => null
+
   /** Waits between looks for a proxy just created (tests replace it). */
   sleep: (ms: number) => Promise<unknown> = Bun.sleep
 
   /**
    * Spec 018 RC-03, RC-05: who approves, from the owners the Safe has on Ethereum now (they may differ from Base's), or
    * refused. With nobody named (the flag off) it is the shared signer as before: nothing is read and nothing can refuse.
+   * For a Safe not deployed yet that is not the whole answer: assertHome.
    */
   private async approver(ctx: AccountContext, live: LiveAccount): Promise<Approver & { registry: Registry; sharedOwns: boolean }> {
     const named = this.approverOf(ctx)
@@ -707,9 +721,54 @@ export class BridgeOut {
     return { ...c, registry, sharedOwns: !!owners?.some((o) => isAddressEqual(o, address('SafeWebAuthnSharedSigner', ethereumRegistry))) }
   }
 
-  /** The owner's approval of `hash`, checked before anything is paid: who signed, that it signed this, and that the Safe has it as an owner. */
-  private async approval(ctx: AccountContext, live: LiveAccount, hash: Hex, body: OwnerSignature): Promise<{ signature: Hex } & Approver> {
+  /**
+   * Spec 018 RC-40, RC-41. A Safe not deployed yet starts with the owners its address commits to, the first passkey among
+   * them, whatever happened on the home. After a recovery that is the lost passkey, and its first approval here would create
+   * the Safe and move what is in it. So there the passkey that approves must approve on the home too, with the home's owners
+   * now. The passkey of the recovery is no owner of that Safe and `approver` refuses it: what is there waits.
+   *
+   * Asked of the chain, whatever the flags or the operator's records say: a record of a recovery is dropped at some point,
+   * and an owner changed outside Mamoru never had one. A Safe that is there says by itself who its owners are.
+   */
+  private async assertHome(ctx: AccountContext, live: LiveAccount, deployed: boolean): Promise<void> {
+    if (deployed) return
+    const home = await this.homeOwnersNow(ctx)
+    if (!home) throw new HttpError(UNREAD.status, UNREAD.code, UNREAD.message)
+    const { creation, key } = this.approverOf(ctx) ?? { creation: live.webauthn, key: live.webauthn }
+    if (!approves(approvingSigner(creation, key, home, baseRegistry), home)) throw new HttpError(NOT_OWNER.status, NOT_OWNER.code, NOT_OWNER.message)
+  }
+
+  /**
+   * The prepare a submit names, single use whatever happens next. Where the home decides who approves (assertHome) it is read
+   * first: a home that could not be read keeps the prepare, and the same approval can be sent again. Every other answer
+   * spends it. `approval` checks all of it again.
+   */
+  private async take<P extends { prepareId: string; accountKey: string; expires: number } & Pick<Prepared, 'live' | 'deployed'>>(of: Map<string, P>, ctx: AccountContext, body: OwnerSignature): Promise<P> {
+    const p = body && typeof body.prepareId === 'string' ? of.get(body.prepareId) : undefined
+    const unknown = () => new HttpError(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
+    if (!p || p.accountKey !== ctx.accountKey) throw unknown()
+    if (p.expires < this.now()) {
+      of.delete(p.prepareId)
+      throw new HttpError(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
+    }
+    const refused = await this.assertHome(ctx, p.live, p.deployed).then(() => null, (e: unknown) => e)
+    if (refused instanceof HttpError && refused.code === UNREAD.code) throw refused
+    // Two submits of one approval, both past the read: the first one has it.
+    if (!of.delete(p.prepareId)) throw unknown()
+    // This answer counts: asked again, a node behind it could still name an owner that is gone.
+    if (refused) throw refused
+    return p
+  }
+
+  /** otto/mamoru#613 (spec 018 RC-33): drops what is prepared here for the account and not submitted yet. */
+  forget(accountKey: string): void {
+    for (const of of [this.prepared, this.preparedConvert, this.preparedSibling]) for (const [id, p] of of) if (p.accountKey === accountKey) of.delete(id)
+  }
+
+  /** The owner's approval of a prepare, checked before anything is paid: who signed, that it signed this, and that the Safe has it as an owner. */
+  private async approval(ctx: AccountContext, { live, safeTxHash: hash, deployed }: Pick<Prepared, 'live' | 'safeTxHash' | 'deployed'>, body: OwnerSignature): Promise<{ signature: Hex } & Approver> {
     const { signer, create, registry } = await this.approver(ctx, live)
+    await this.assertHome(ctx, live, deployed)
     let signature: Hex
     try {
       signature = approvalSignature(body, hash, signer, registry)
@@ -842,6 +901,7 @@ export class BridgeOut {
     if (this.aa) return this.prepareUserOp(ctx, live, amount, this.aa, approver)
     const deposit = checkQuote(await this.quote(amount), amount, Math.floor(this.now() / 1000))
     const { deployed, nonce } = await readSafeNonce(this.l1, live.safe)
+    await this.assertHome(ctx, live, deployed)
     const tx = ownerSafeTx(bridgeCalls(live.safe, deposit), nonce)
     const safeTxHash = safeTxHashOf(live, tx)
     const prepareId = toHex(randomBytes(16)).slice(2)
@@ -888,6 +948,7 @@ export class BridgeOut {
     ])
     if (fees.maxFeePerGas > MAX_GAS_PRICE_WEI) throw new HttpError(503, 'BRIDGE_GAS_HIGH', 'Ethereum gas is too high right now, try later')
     const deployed = !!code && code !== '0x'
+    await this.assertHome(ctx, live, deployed)
     const validUntil = Math.floor(this.now() / 1000) + USEROP_VALID_SEC
     const base: UserOpGas = {
       verificationGasLimit: deployed ? USEROP_VERIFY_GAS : USEROP_VERIFY_GAS_DEPLOY,
@@ -1024,12 +1085,8 @@ export class BridgeOut {
     // One move is sent at a time (the guard of the operator's bundler is per move). Another account's submit does
     // not queue behind it: it is told to retry, its approval still valid.
     if (this.inFlight || this.bundling.size > 0) throw new HttpError(503, 'BRIDGE_BUSY', 'another move from Ethereum is being sent, try again in a minute')
-    const p = body && typeof body.prepareId === 'string' ? this.prepared.get(body.prepareId) : undefined
-    if (!p || p.accountKey !== ctx.accountKey) throw new HttpError(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
-    // Single use, whatever happens next.
-    this.prepared.delete(p.prepareId)
-    if (p.expires < this.now()) throw new HttpError(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
-    const { signature, signer, create } = await this.approval(ctx, p.live, p.safeTxHash, body)
+    const p = await this.take(this.prepared, ctx, body)
+    const { signature, signer, create } = await this.approval(ctx, p, body)
     // Turned off on /ops between the prepare and the signature: nothing is sent.
     this.on(ctx.accountKey)
     // The path, bundler and paymaster that run are the ones the owner's approval was prepared for: a relayer-path
@@ -1075,6 +1132,7 @@ export class BridgeOut {
     // bundler validates it against the approving passkey's proxy, so a missing one is created first, once the whole of it,
     // proxy included, is known to validate: nothing is paid for a userOp that would be refused, and nothing is written yet.
     const now = await this.approver(ctx, p.live)
+    await this.assertHome(ctx, p.live, p.deployed)
     if (!isAddressEqual(now.signer.address, signer.address)) throw new HttpError(NOT_OWNER.status, NOT_OWNER.code, NOT_OWNER.message)
     if (now.create) {
       await this.simulateUserOp(op, now.create)
@@ -1108,7 +1166,7 @@ export class BridgeOut {
     this.write(ctx.accountKey, route)
     this.sending = { accountKey: ctx.accountKey, route }
     try {
-      const sent = await aa.bundler.send(op)
+      const sent = await this.handOver(aa, op, !!now.create)
       if (sent.toLowerCase() !== hash.toLowerCase()) logErr(`[bridge-out] ${ctx.accountKey.slice(0, 8)}: bundler answered another userOp hash`, sent)
       route.state = 'unconfirmed'
       const until = this.now() + USEROP_WAIT_MS
@@ -1120,9 +1178,8 @@ export class BridgeOut {
     } catch (e) {
       // 'failed' only when the bundler refused it in validation (ERC-7769 codes -32500..-32507, not a duplicate or a
       // nonce conflict), it has no receipt and the account's EntryPoint nonce is still the one signed. Any other error may come after admission: 'unconfirmed', status() asks by hash.
-      const refused = e instanceof RpcRefused && e.method === 'eth_sendUserOperation' && e.code <= -32500 && e.code >= -32507 && !/already|known|duplicate|exists|AA25|nonce/i.test(e.detail)
-      if (refused) {
-        logErr(`[bridge-out] ${ctx.accountKey.slice(0, 8)}: bundler refused the userOp`, (e as RpcRefused).detail)
+      if (refusedInValidation(e)) {
+        logErr(`[bridge-out] ${ctx.accountKey.slice(0, 8)}: bundler refused the userOp`, e.detail)
         route.state = 'unconfirmed'
         try {
           await this.resolveUserOp(route, u.leg)
@@ -1146,6 +1203,19 @@ export class BridgeOut {
     this.write(ctx.accountKey, route)
     if (route.state === 'failed') throw new HttpError(502, 'BRIDGE_FAILED', 'the move from Ethereum did not go through; the USDC is still at your address on Ethereum')
     return view(route, true)
+  }
+
+  /** The userOp to the bundler. `created`: its passkey's proxy was created just now, and the bundler may not see it yet. */
+  private async handOver(aa: AccountAbstraction, op: UserOperation<'0.7'>, created: boolean): Promise<Hex> {
+    for (let left = created ? BUNDLER_BEHIND_TRIES : 0; ; left--) {
+      try {
+        return await aa.bundler.send(op)
+      } catch (e) {
+        if (!left || !refusedInValidation(e)) throw e
+        console.log(`[bridge-out] the bundler refused a userOp whose passkey was just set up, asked again: ${e.detail}`)
+        await this.sleep(BUNDLER_BEHIND_MS)
+      }
+    }
   }
 
   /** The move whose userOp the operator's Ethereum bundler is handling (one at a time, under the lock). */
@@ -1505,6 +1575,7 @@ export class BridgeOut {
     const nowSec = Math.floor(this.now() / 1000)
     const minOut = convertMinOut(amountIn, quoted, oracle, nowSec)
     const { deployed, nonce } = await readSafeNonce(this.l1, live.safe)
+    await this.assertHome(ctx, live, deployed)
     const tx = ownerSafeTx([convertCall(live.safe, amountIn, minOut, nowSec + CONVERT_DEADLINE_SEC)], nonce)
     const safeTxHash = safeTxHashOf(live, tx)
     const prepareId = toHex(randomBytes(16)).slice(2)
@@ -1528,11 +1599,8 @@ export class BridgeOut {
 
   async submitConvert(ctx: AccountContext, body: OwnerSignature): Promise<BridgeOutView> {
     if (this.inFlight || this.bundling.size > 0) throw new HttpError(503, 'BRIDGE_BUSY', 'another move from Ethereum is being sent, try again in a minute')
-    const p = body && typeof body.prepareId === 'string' ? this.preparedConvert.get(body.prepareId) : undefined
-    if (!p || p.accountKey !== ctx.accountKey) throw new HttpError(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
-    this.preparedConvert.delete(p.prepareId)
-    if (p.expires < this.now()) throw new HttpError(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
-    const { signature, create } = await this.approval(ctx, p.live, p.safeTxHash, body)
+    const p = await this.take(this.preparedConvert, ctx, body)
+    const { signature, create } = await this.approval(ctx, p, body)
     this.on(ctx.accountKey)
     return this.exclusive(() => this.sendConvert(ctx, p, signature, create))
   }
@@ -1635,9 +1703,10 @@ export class BridgeOut {
    * that Safe may be signed or on its way (a sibling setup or its prepare, a conversion, a move on the relayer path): its
    * Safe nonce is the one such an add would sign.
    */
-  backupPort(): { client: PublicClient; relayer: () => Address; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean> } {
+  backupPort(): { client: PublicClient; relayer: () => Address; send: (tx: { to: Address; data: Hex }, onSigned: (hash: Hex, nonce: number) => void) => Promise<{ hash: Hex; receipt: TransactionReceipt }>; busy: (accountKey: string) => Promise<boolean>; forget: (accountKey: string) => void } {
     return {
       client: this.l1,
+      forget: (accountKey) => this.forget(accountKey),
       relayer: () => this.relayer.address,
       send: (tx, onSigned) => this.exclusive(() => this.sendOwnerAdd(tx, onSigned)),
       busy: async (accountKey) => {
@@ -1787,6 +1856,7 @@ export class BridgeOut {
     }
     if (eth < SIBLING_MIN_WEI && usdc < MIN_USDC) throw new HttpError(409, 'SIBLING_NOTHING', 'there is nothing on Ethereum for Mamoru to move')
     await this.approver(ctx, live)
+    await this.assertHome(ctx, live, state.deployed)
     // otto/mamoru#508: after a backup owner on Base, the sibling adds it in this same Safe tx (same owners, same order).
     const addOwners = await this.siblingAdds(ctx, live.safe, state.deployed)
     const priv = this.siblingKey(ctx.accountKey)
@@ -1814,11 +1884,8 @@ export class BridgeOut {
   async submitSibling(ctx: AccountContext, body: OwnerSignature): Promise<SiblingView> {
     if (!oneAuthV4Deployment(ethereumRegistry)) throw new HttpError(404, 'SIBLING_NOT_OFFERED', 'Mamoru on Ethereum is not available for this account yet')
     if (this.inFlight || this.bundling.size > 0) throw new HttpError(503, 'BRIDGE_BUSY', 'another move from Ethereum is being sent, try again in a minute')
-    const p = body && typeof body.prepareId === 'string' ? this.preparedSibling.get(body.prepareId) : undefined
-    if (!p || p.accountKey !== ctx.accountKey) throw new HttpError(404, 'PREPARE_NOT_FOUND', 'that approval is not known, tap again')
-    this.preparedSibling.delete(p.prepareId)
-    if (p.expires < this.now()) throw new HttpError(410, 'PREPARE_EXPIRED', 'that approval expired, tap again')
-    const { signature, create } = await this.approval(ctx, p.live, p.safeTxHash, body)
+    const p = await this.take(this.preparedSibling, ctx, body)
+    const { signature, create } = await this.approval(ctx, p, body)
     // otto/mamoru#507: the home's owners are read again under the owner-set lock, which a backup add holds for its whole
     // check-then-send: a backup cannot land between this check and the sibling's journal row.
     const release = this.ownerSetLock ? this.ownerSetLock(ctx.accountKey) : () => {}

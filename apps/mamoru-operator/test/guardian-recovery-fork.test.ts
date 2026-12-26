@@ -11,7 +11,8 @@
 //    sees nothing waiting and drops the record.
 // 3. request -> 7 days -> finalize: the relay waits, then finalizes (createSigner + finalizeRecovery in one transaction);
 //    the owners are exactly [new passkey's proxy], the file is still the guardian (one signer + one recovery), and the
-//    new passkey signs an owner userOp through the bundler; the old passkey no longer does.
+//    new passkey signs an owner userOp through the bundler; the old passkey no longer does. A finalize the chain drops is
+//    sent again, and the relay calls it final only once a finalized block shows it (otto/mamoru#613, spec 018 RCS-44).
 //
 // Not part of `bun test` by default (needs anvil and RPCs). Run:
 //   PATH=$HOME/.foundry/bin:$PATH MAMORU_GUARDIAN_RECOVERY_FORK=1 bun test apps/mamoru-operator/test/guardian-recovery-fork.test.ts
@@ -240,7 +241,7 @@ for (const chain of CHAINS) {
         // Leave the account as it was for the next test: the live passkey cancels.
         const undo = cancelRecoveryTx(await nonceOf(), reg)
         await exec(undo, signSafeTxWithPasskey(live, safe, chainId, undo))
-        expect((await relay.advance(again.record)).kind).toBe('cancelled')
+        expect(await relay.advance(again.record)).toMatchObject({ kind: 'seen', seen: { kind: 'cancelled' } })
       },
       LONG,
     )
@@ -269,7 +270,10 @@ for (const chain of CHAINS) {
         expect((await read()).request).toBeNull()
         // A cancel never moves it back: the nonce stays past the signed one, so the tick releases the record.
         expect((await read()).recoveryNonce).toBe(before + 1n)
-        expect((await relay.advance(rec)).kind).toBe('cancelled')
+        const ended = await relay.advance(rec)
+        expect(ended).toMatchObject({ kind: 'seen', seen: { kind: 'cancelled' } })
+        const seen = (ended as Extract<typeof ended, { kind: 'seen' }>).seen
+        expect(await relay.advance({ ...rec, seen })).toEqual({ kind: 'held' })
         expect((await read()).owners).toEqual([SIGNER])
       },
       LONG,
@@ -282,17 +286,44 @@ for (const chain of CHAINS) {
         await warp(3600n)
         expect((await relay.advance(rec)).kind).toBe('wait')
         for (let r = await read(); (await pc.getBlock()).timestamp < r.request!.executeAfter; ) await warp(86_400n)
+        // Not ours to send with the flag off (RC-50); then finalized, dropped by the chain, and finalized again (RCS-44).
+        expect(await relay.advance(rec, false)).toEqual({ kind: 'due' })
+        const point = await pc.request({ method: 'evm_snapshot', params: [] } as never)
+        const once = await relay.advance(rec)
+        if (once.kind !== 'seen') throw new Error(once.kind)
+        const finished: RecoveryRecord = { ...rec, state: 'done', seen: once.seen }
+        expect(await relay.advance(finished)).toEqual({ kind: 'held' })
+        // Anyone else's look at that block: the same one, by its hash.
+        expect(await relay.advance(rec)).toEqual({ kind: 'seen', seen: { ...once.seen, at: expect.any(String) as unknown as string } })
+        expect(await pc.request({ method: 'evm_revert', params: [point] } as never) as unknown).toBe(true)
+        expect((await read()).owners).toEqual([SIGNER])
+        // No block of that number yet: not known. Then another one is there.
+        expect((await relay.advance(finished)).kind).toBe('unread')
+        while (Number(await pc.getBlockNumber({ cacheTime: 0 })) < once.seen.block) await pc.request({ method: 'evm_mine', params: [] } as never)
+        expect(await relay.advance(finished)).toEqual({ kind: 'dropped' })
+        expect(await relay.advance(rec, false)).toEqual({ kind: 'due' })
         const step = await relay.advance(rec)
-        expect(step.kind).toBe('done')
-        expect(step.kind === 'done' && step.txHash).toBeTruthy()
+        if (step.kind !== 'seen') throw new Error(step.kind)
+        expect(step.txHash).toBeTruthy()
+        const mined = await pc.getTransactionReceipt({ hash: step.txHash! })
+        expect(step.seen).toMatchObject({ kind: 'done', block: Number(mined.blockNumber), hash: mined.blockHash, owners: [owner.address] })
+        // By a block's hash the node answers with that block's state, not the latest one's: the owners before the finalize, and
+        // after it. A hash the chain does not have (the finalize that was dropped) is not read.
+        const parent = await pc.getBlock({ blockNumber: mined.blockNumber - 1n })
+        expect(await relay.read(safe, parent.hash)).toMatchObject({ kind: 'safe', owners: [SIGNER] })
+        expect(await relay.read(safe, mined.blockHash)).toMatchObject({ kind: 'safe', owners: [owner.address] })
+        expect((await relay.read(safe, once.seen.hash as Hex)).kind).toBe('unread')
         const after = await read()
         expect(after.owners).toEqual([owner.address])
         expect(after.threshold).toBe(1n)
         expect(after.request).toBeNull()
         expect(recoveredHoldsRule(after, owner.address, file.address)).toBe(true)
         expect(guardianMethods(after)).toEqual({ signing: 1, recovery: 1, ok: true })
-        // Another pass finds it done and sends nothing.
-        expect(await relay.advance(rec)).toEqual({ kind: 'done' })
+        // Final once the finalized block (64 behind on anvil) is past the one that was kept.
+        const last: RecoveryRecord = { ...rec, state: 'done', seen: step.seen }
+        expect(await relay.advance(last)).toEqual({ kind: 'held' })
+        await pc.request({ method: 'anvil_mine', params: ['0x50'] } as never)
+        expect(await relay.advance(last)).toEqual({ kind: 'final', seen: step.seen })
 
         const { op, hash } = await op1wei([owner.address])
         // The old passkey (the shared signer) is no longer an owner.

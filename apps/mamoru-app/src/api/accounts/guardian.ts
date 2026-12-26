@@ -16,7 +16,7 @@ import { ownersOf, type AccountRow } from './store.ts'
 import { ownerSetRow } from './owner-set.ts'
 import { CREDENTIAL_ID, knownSecondPasskeys } from './passkeys.ts'
 import { passkeyOwner, proofKey } from '@mamoru/account/passkey-owner'
-import { answerWithCredentials, approvalsOf, approverNamed, approvingPasskeys, credentialElsewhere, credentialsOnRemote, hintedOwner, prepareFor, secondPasskeyLive, type AccountPasskey, type Approvals, type ApproverKey } from './approver.ts'
+import { answerWithCredentials, approvalsOf, approverNamed, approvingPasskeys, credentialElsewhere, credentialsOnRemote, hintedOwner, prepareFor, secondPasskeyLive, takenElsewhere, type AccountPasskey, type Approvals, type ApproverKey } from './approver.ts'
 import { settleRemoval } from './owner-removal.ts'
 import { ownerRpcUrls, readOwnersTwice, type OwnersRead } from './safe-owners.ts'
 import { heldOf, sessionsUnder, type Held } from './session-owners.ts'
@@ -176,13 +176,14 @@ export async function withUnusableOwners(db: Db, row: Pick<AccountRow, 'account_
   // otto/mamoru#594: what Mamoru knows of each owner it added, for the signers list (labels only, never a count).
   const ownerKinds: Record<string, 'wallet' | 'passkey'> = {}
   if (set && (set.backup_kind === 'wallet' || set.backup_kind === 'passkey') && owners.includes(set.backup.toLowerCase())) ownerKinds[set.backup.toLowerCase()] = set.backup_kind
-  for (const p of await knownSecondPasskeys(db, row.account_key)) if (owners.includes(p)) ownerKinds[p] = 'passkey'
+  // `counted` are passkeys too: the one a recovery installed has no other record here (otto/mamoru#613).
+  for (const p of [...(await knownSecondPasskeys(db, row.account_key)), ...counted]) if (owners.includes(p)) ownerKinds[p] = 'passkey'
   return { ...r, text: JSON.stringify({ ...(body as Record<string, unknown>), unusableOwners, ownerKinds }) }
 }
 
 /** RC-07: the status with the passkeys that approve on each Safe now; a status that is not a deployed Safe's passes as it came. */
-function withPasskeysOn(r: { status: number; text: string; type: string }, passkeysOn: PasskeysOnSafe[]): { status: number; text: string; type: string } {
-  if (!passkeysOn.length) return r
+function withPasskeysOn(r: { status: number; text: string; type: string }, passkeysOn: PasskeysOnSafe[] | null): { status: number; text: string; type: string } {
+  if (!passkeysOn) return r
   try {
     const body = JSON.parse(r.text) as { state?: unknown }
     return body?.state === 'deployed' ? { ...r, text: JSON.stringify({ ...body, passkeysOn }) } : r
@@ -199,7 +200,7 @@ async function homeSeen(c: Context<AppEnv>, row: AccountRow): Promise<{ held: He
   try {
     if (!(await secondPasskeyLive(c.env.DB))) return null
     const held = await heldOf(c.env.DB, row.account_key)
-    return held && { held, read: await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, row.address) }
+    return held && { held, read: await readOwnersTwice(c.var.chainFetch, ownerRpcUrls(c.env, row.chain_id), row.chain_id, row.address, held.session_owners_block ?? 0) }
   } catch (e) {
     console.error('home owners not read', e instanceof Error ? e.message : String(e))
     return null
@@ -353,16 +354,26 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       if (live) return apiError(c, 409, 'That passkey is already recorded.', 'SECOND_PASSKEY_NOT_CONFIRMED')
       console.log(`second passkey ${row.account_key.slice(0, 8)} ${proxy}: credential id replaced`)
     }
+    // The passkey the account was created with, added as its own owner: the account names it already, and once is enough.
+    const first = proofKey({ x: row.passkey_x, y: row.passkey_y })
+    if (credentialId === row.passkey_credential_id && first?.x === key.x && first.y === key.y) return c.json({ ok: true as const, proxy }, 200, { 'cache-control': 'no-store' })
     // The same answer as a passkey that is no signer here: whose it is is not told.
-    if (await credentialElsewhere(db, row.account_key, proxy, credentialId)) {
+    const elsewhere = () => {
       console.warn(`second passkey ${row.account_key.slice(0, 8)} ${proxy}: its credential id is named elsewhere, refused`)
       return apiError(c, 409, 'That passkey is not a signer of this account.', 'SECOND_PASSKEY_NOT_CONFIRMED')
     }
+    if (await credentialElsewhere(db, row.account_key, proxy, credentialId)) return elsewhere()
     const hex = (v: bigint) => `0x${v.toString(16).padStart(64, '0')}`
-    await db
-      .prepare('INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(account_key, proxy) DO UPDATE SET credential_id = excluded.credential_id')
-      .bind(row.account_key, proxy.toLowerCase(), credentialId, hex(key.x), hex(key.y), c.var.now().toISOString())
-      .run()
+    try {
+      await db
+        .prepare('INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(account_key, proxy) DO UPDATE SET credential_id = excluded.credential_id')
+        .bind(row.account_key, proxy.toLowerCase(), credentialId, hex(key.x), hex(key.y), c.var.now().toISOString())
+        .run()
+    } catch (e) {
+      // Taken since it was looked up: D1 refuses it (migration 0056).
+      if (!takenElsewhere(e)) throw e
+      return elsewhere()
+    }
     return c.json({ ok: true as const, proxy }, 200, { 'cache-control': 'no-store' })
   })
 
@@ -385,7 +396,7 @@ export function guardianRoutes(operatorFetch: OperatorFetch, remoteRegistry: Rem
       console.error('removal of a signer not settled', e instanceof Error ? e.message : String(e))
     }
     try {
-      if (seen?.read.kind === 'safe') await sessionsUnder(c.env.DB, seen.held, seen.read.owners, false)
+      if (seen?.read.kind === 'safe') await sessionsUnder(c.env.DB, seen.held, seen.read, false)
     } catch (e) {
       console.error('signers of the home not compared', e instanceof Error ? e.message : String(e))
     }

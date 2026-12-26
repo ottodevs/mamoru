@@ -5,6 +5,7 @@ import type { AppEnv } from './context.ts'
 import type { Db } from './env.ts'
 import { ConfigError, liveFunds, readSettings, walletConnectProjectId } from './env.ts'
 import { apiError } from './errors.ts'
+import { ApproversUnread } from './accounts/approver.ts'
 import { DeviceSessionAuth } from './auth/device-session.ts'
 import { renewalEpoch } from './accounts/session-owners.ts'
 import { signIn } from './auth/routes.ts'
@@ -22,6 +23,7 @@ import { backupOwnerRoutes } from './accounts/backup-owner.ts'
 import { guardianRoutes } from './accounts/guardian.ts'
 import { passkeyRef, passkeyRoutes, passkeyBackupTicked } from './accounts/passkeys.ts'
 import { recoveryRoutes } from './recovery/routes.ts'
+import { recoveryStateRoutes } from './recovery/state.ts'
 import { otherChainRoutes, type ChainFetch, type ReadGate } from './accounts/other-chains.ts'
 import { FundingGate } from './accounts/chain-funding.ts'
 import { apyRoutes } from './apy/routes.ts'
@@ -158,6 +160,8 @@ export function createApp(options: AppOptions = {}) {
   app.route('/api', feedbackRoutes(options.mattermostFetch ?? ((input, init) => fetch(input, init))))
   // Spec 006 (otto/mamoru#147): the operator's signed pull of the active engine settings.
   app.route('/', engineSettingsRoutes(now))
+  // otto/mamoru#613 (spec 018 RC-33): the operator's signed word that a recovery is home ready or bound.
+  app.route('/', recoveryStateRoutes())
 
   app.all('/api/*', (c) => apiError(c, 404, 'No such API route.'))
   // otto/mamoru#544: /kitchen is beta only (owner decision, 7 Dec 2026). wrangler.jsonc runs the Worker first for this path;
@@ -166,6 +170,8 @@ export function createApp(options: AppOptions = {}) {
   app.all('/kitchen', kitchenOnBeta)
   app.onError((err, c) => {
     console.error('api error', err instanceof Error ? err.message : String(err))
+    // otto/mamoru#613: asked before anything goes to an operator, so nothing was sent.
+    if (err instanceof ApproversUnread) return apiError(c, 503, 'Mamoru could not read who approves for your account just now. Nothing was sent. Try again.', 'SIGNER_NOT_READ')
     return apiError(c, 500, 'Something failed on our side. Try again.')
   })
   return app

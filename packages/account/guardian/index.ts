@@ -506,6 +506,8 @@ export type GuardianStatusJson =
        * Safe that still passes its checks (owners outside the account, no contract owner, no module). Absent: not checked.
        */
       guardiansIndependent?: boolean
+      /** Spec 018 RC-38, from the operator's record: a recovery ended with owners Mamoru does not know as this account's. */
+      heldByOthers?: true
     }
   | { state: 'not-deployed'; chainId: number; safe: string }
   | { state: 'not-read'; chainId: number; safe: string }

@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import { POLICIES } from '@mamoru/policy'
-import { assertV4Resolvable, gitShaOnce, resolveNamedPolicy, resolveV4Policy, resolveV5Policy, syncYieldLedgerFlag } from '../src/boot.ts'
+import type { AccountContext } from '@mamoru/domain'
+import { monadRegistry } from '@mamoru/registry'
+import { assertBaseOnlyFeatures, assertV4Resolvable, gitShaOnce, recoveryTellerFor, resolveNamedPolicy, resolveV4Policy, resolveV5Policy, syncYieldLedgerFlag, wireHomeAndEthereum } from '../src/boot.ts'
+import type { BridgeOut } from '../src/bridge-out.ts'
+import type { Operator, SiblingBackupPort } from '../src/operator.ts'
 
 function fakeLoop() {
   const calls: string[] = []
@@ -161,6 +165,43 @@ describe('v5 (MamoruActionPolicyV2): resolved only with the v4 opt-in and MAMORU
   })
 })
 
+
+describe('what BridgeOut and the operator ask each other about owners (otto/mamoru#613)', () => {
+  const parts = () => {
+    const port = {} as SiblingBackupPort
+    const operator: Pick<Operator, 'siblingBackup' | 'approverOf' | 'homeOwnersNow'> = { siblingBackup: null, approverOf: () => ({ creation: { x: 1n, y: 2n }, key: { x: 3n, y: 4n } }), homeOwnersNow: async () => ['0x5a7e000000000000000000000000000000000001'] }
+    const bo: Pick<BridgeOut, 'backupPort' | 'approverOf' | 'homeOwnersNow'> = { backupPort: () => port as ReturnType<BridgeOut['backupPort']>, approverOf: () => undefined, homeOwnersNow: async () => null }
+    return { port, operator, bo }
+  }
+  const ctx = {} as AccountContext
+
+  test('on Base: the port, the passkey a request names and the home as it is now', async () => {
+    const { port, operator, bo } = parts()
+    wireHomeAndEthereum(bo, operator, 8453)
+    expect([operator.siblingBackup, bo.approverOf(ctx), await bo.homeOwnersNow(ctx)]).toEqual([port, operator.approverOf(ctx), await operator.homeOwnersNow(ctx)])
+  })
+
+  test('elsewhere, nothing: the chain read there is not the home, which stays not read', async () => {
+    const { operator, bo } = parts()
+    wireHomeAndEthereum(bo, operator, 143)
+    expect([operator.siblingBackup, bo.approverOf(ctx), await bo.homeOwnersNow(ctx)]).toEqual([null, undefined, null])
+    // And BridgeOut itself is refused at boot off Base.
+    expect(() => assertBaseOnlyFeatures(monadRegistry, {}, { l1RpcUrl: 'https://eth.example.com' })).toThrow('Base only')
+  })
+})
+
+describe('who tells the app that a recovery finished (otto/mamoru#613, spec 018 RC-33)', () => {
+  const live = { settingsUrl: 'https://app.example.com/api/internal/engine-settings', secret: 's', live: true, shadow: false, forked: false }
+  const tells = (o: Partial<typeof live>) => recoveryTellerFor({ ...live, ...o }).tellRecovery !== undefined
+
+  test('the live operator; not a shadow, not one that is not live, not one on a fork', () => {
+    expect([tells({}), tells({ shadow: true }), tells({ live: false }), tells({ forked: true }), tells({ settingsUrl: undefined })]).toEqual([true, false, false, false, false])
+  })
+
+  test('on a fork, a Worker that is local too is told: that is the lab', () => {
+    for (const settingsUrl of ['http://127.0.0.1:8787/', 'http://localhost:8787/']) expect([tells({ forked: true, settingsUrl }), tells({ forked: true, settingsUrl, live: false })]).toEqual([true, false])
+  })
+})
 
 describe('gitShaOnce (otto/mamoru#249): the standby VPS runs a code archive, not a git checkout', () => {
   const sha = 'dafdc83c27e7ff9aeb0fc4b668e547b1d8ecf07c'

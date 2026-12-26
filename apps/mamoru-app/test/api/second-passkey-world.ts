@@ -3,6 +3,8 @@ import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, getAddres
 import type { AccountContext, Address, OwnerResponse, PasskeyOwner, SignInChallenge } from '@mamoru/domain'
 import { addOwnerTx, ownersAfterAdd, ownersAfterRemove, prevOwnerOf, removeOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
 import { cancelRecoveryTx } from '@mamoru/account/guardian'
+import { RECOVERY_STATE_PATH, type RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
+import { opsRequestSignature } from '@mamoru/operator-auth'
 import { approvalSignature, approves, approvingSigner, passkeyOwner, proofKey, SIGNER_FACTORY, SIGNER_SINGLETON, signerFactoryAbi, verifyApproval } from '@mamoru/account/passkey-owner'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { passkeyPublicKey } from '../../../../packages/scenarios/webauthn/index.ts'
@@ -25,6 +27,7 @@ const multicallAbi = parseAbi([
   'struct Result { bool success; bytes returnData; }',
   'function aggregate3(Call3[] calls) payable returns (Result[] returnData)',
   'function getChainId() view returns (uint256)',
+  'function getBlockNumber() view returns (uint256)',
 ])
 
 /** A passkey of a fixed test scalar (test material only), with the proxy it is as an owner. */
@@ -58,8 +61,15 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
   let now = NOW
   /** By chain id: the Safe there (null: no code), at whatever address the account has. */
   const chain: Record<number, Safe> = { 8453: null, 143: null, 1: null }
-  /** What a provider does instead of answering, by a piece of its URL. */
-  const broken = new Map<string, 'down' | Address[]>()
+  /** What a provider does instead of answering, by a piece of its URL: nothing, other owners, or what was there `behind` blocks ago. */
+  const broken = new Map<string, 'down' | Address[] | { owners: Address[]; behind: number }>()
+  /** The block each chain is at: ten more each time its Safe changed. */
+  const heights: Record<number, { safe: Safe; block: number }> = {}
+  const heightOf = (id: number): number => {
+    const h = (heights[id] ??= { safe: chain[id]!, block: 100 })
+    if (h.safe !== chain[id]) heights[id] = { safe: chain[id]!, block: h.block + 10 }
+    return heights[id]!.block
+  }
   const reads: string[] = []
   const calls: Call[] = []
   const prepared = new Map<string, { hash: Hex; land?: () => void; body?: unknown }>()
@@ -80,13 +90,15 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     if (how === 'down') return new Response('down', { status: 503 })
     const id = chainOf(url)
     const safe = chain[id] ?? null
-    const owners = how ?? safe?.owners
+    const owners = (how && 'behind' in how ? how.owners : how) ?? safe?.owners
+    const block = heightOf(id) - (how && 'behind' in how ? how.behind : 0)
     const ok = (result: unknown) => Response.json({ jsonrpc: '2.0', id: req.id, result })
     if (req.method === 'eth_chainId') return ok(numberToHex(id))
     if (req.method === 'eth_blockNumber') return ok('0x64')
     if (req.method === 'eth_getBlockByNumber') return ok({ number: '0x5a' })
     if (req.method === 'eth_getCode') return ok(owners ? '0x6080' : '0x')
     const one = (to: Address, data: Hex): Hex => {
+      if (isAddressEqual(to, MULTICALL3) && data === encodeFunctionData({ abi: multicallAbi, functionName: 'getBlockNumber' })) return encodeFunctionResult({ abi: multicallAbi, functionName: 'getBlockNumber', result: BigInt(block) })
       if (isAddressEqual(to, MULTICALL3)) return encodeFunctionResult({ abi: multicallAbi, functionName: 'getChainId', result: BigInt(id) })
       if (isAddressEqual(to, SIGNER_FACTORY)) return safe?.factory === false || noFactory.has(id) ? '0x' : encodeFunctionResult({ abi: signerFactoryAbi, functionName: 'SINGLETON', result: SIGNER_SINGLETON })
       // Only the account's own Safe has code; any other address answers like an empty one.
@@ -246,11 +258,33 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
       h.db.raw.query("INSERT INTO second_passkeys (account_key, proxy, credential_id, x, y, created_at) VALUES (?, ?, ?, ?, ?, 'x')").run(accountKey, k.proxy.toLowerCase(), k.credentialId, k.x, k.y)
       if (accountKey === id.accountKey) h.db.raw.query("INSERT INTO account_owner_sets (account_key, backup, backup_kind, verified_at, updated_at, owners_json) VALUES (?, ?, 'passkey', 'x', 'x', ?)").run(accountKey, k.proxy, JSON.stringify(chain[8453]?.owners ?? [k.proxy, SHARED]))
     },
+    /**
+     * D1 as it was before migration 0056 refused a credential id named twice. With `write`: only while it runs, for rows
+     * written then; the triggers are back after it, or the flag would read as off.
+     */
+    unguarded(write?: () => void) {
+      const all = h.db.raw.query("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND (name LIKE '%credential_once%' OR name = 'second_passkeys_verified_kept')").all() as { name: string; sql: string }[]
+      for (const { name } of all) h.db.raw.exec(`DROP TRIGGER ${name}`)
+      if (!write) return
+      write()
+      for (const { sql } of all) h.db.raw.exec(sql)
+    },
     /** A recovery that named `k` as the new passkey. */
     recovery(k: Key, accountKey = id.accountKey, bound = false) {
       h.db.raw
         .query('INSERT INTO guardian_recovery_challenges (nonce, account_key, guardian, new_owner, credential_id, passkey_x, passkey_y, issued_at, expires_at, used_at, bound_at, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(`n-${k.credentialId}`.padEnd(43, '0').slice(0, 43), accountKey, zeroAddress, k.proxy, k.credentialId, k.x, k.y, 'x', now.getTime(), now.getTime(), bound ? now.toISOString() : null, bound ? now.toISOString() : null)
+    },
+    /**
+     * The operator says the recovery to `k` is `state` (spec 018 RC-33), signed as it signs it. `over`: fields of the message
+     * said otherwise; `sent`: the body that arrives instead of the signed one; `late`: how many seconds ago it was signed.
+     */
+    async told(k: Key, state: RecoveryStateMessage['state'] = 'bound', o: { over?: Record<string, unknown>; sent?: string; late?: number; secret?: string; origin?: string } = {}) {
+      const body = JSON.stringify({ accountKey: id.accountKey, chainId: 8453, safe: homeAddress, newOwner: k.proxy, state, block: 100, ...o.over })
+      const ts = Math.floor(now.getTime() / 1000) - (o.late ?? 0)
+      const sig = await opsRequestSignature(o.secret ?? String(h.env.OPERATOR_SECRET), RECOVERY_STATE_PATH, body, ts)
+      const res = await h.app.request(`${ORIGIN}${RECOVERY_STATE_PATH}`, { method: 'POST', body: o.sent ?? body, headers: { origin: o.origin ?? ORIGIN, 'content-type': 'application/json', 'x-mamoru-sig': sig, 'x-mamoru-ts': String(ts) } }, h.env)
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> }
     },
     /** One sign-in with `k`; what it cost in statements and chain reads. */
     async signIn(k: Key, shape: { signCount?: number; as?: string; challenge?: string } = {}, ip = '203.0.113.7') {
@@ -293,6 +327,7 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     },
     /** The owners the open sessions were issued under (null: the ones the home was created with). */
     kept: () => JSON.parse((h.db.raw.query('SELECT session_owners AS o FROM accounts WHERE account_key = ?').get(id.accountKey) as { o: string | null }).o ?? 'null') as string[] | null,
+    keptAt: () => (h.db.raw.query('SELECT session_owners_block AS b FROM accounts WHERE account_key = ?').get(id.accountKey) as { b: number | null }).b,
     epoch: () => (h.db.raw.query('SELECT session_epoch AS e FROM accounts WHERE account_key = ?').get(id.accountKey) as { e: number }).e,
   }
 }

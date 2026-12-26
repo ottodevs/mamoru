@@ -22,11 +22,13 @@ import { SoftwarePasskey } from '../../../packages/scenarios/webauthn/index.ts'
 import { BACKUP_CONFIRM_POLL_MS } from '../src/backup-owner.ts'
 import { ACROSS_SPOKE_POOL, BridgeOut, L1_USDC, MAX_GAS_PRICE_WEI, USEROP_VERIFY_GAS, type AccountAbstraction } from '../src/bridge-out.ts'
 import type { Operator, OperatorConfig } from '../src/operator.ts'
+import { RpcRefused } from '../src/paymaster.ts'
 import { answerAggregate3 } from './fake-multicall.ts'
 import { ctx, odd as K2, passkey as K1, quiet, RELAYER, SAFE, sign, TO, world } from './owner-world.ts'
 
 const SHARED = address('SafeWebAuthnSharedSigner', baseRegistry) as Address
 const P2 = passkeyOwner(K2.x, K2.y).address
+const K3 = new SoftwarePasskey(toHex(0x5a7e0003n, { size: 32 }))
 const K4 = new SoftwarePasskey(toHex(0x5a7e0004n, { size: 32 }))
 const FILE = privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba')
 const WALLET = privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d')
@@ -42,6 +44,8 @@ const flags = (any: boolean, second = false): Partial<OperatorConfig> => ({
 })
 const refusal = (p: Promise<unknown>) => p.then(() => null, (e: { status?: number; code?: string }) => ({ status: e.status, code: e.code }))
 const NOT_OWNER = { status: 409, code: 'SIGNER_NOT_OWNER' }
+const UNREAD = { status: 503, code: 'OWNER_CHECK_UNAVAILABLE' }
+const NOT_FOUND = { status: 404, code: 'PREPARE_NOT_FOUND' }
 /** The signature of an execTransaction, and the owner it is from. */
 const signatureOf = (data: Hex) => decodeFunctionData({ abi: safeAbi, data }).args![9] as Hex
 const signerOf = (signature: Hex) => decodeContractSignature(signature).signer
@@ -69,6 +73,9 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
     opReverts: false as boolean | 'inside',
     /** The Safe refuses its execTransaction. */
     refuses: false,
+    /** How many times more the bundler refuses a userOp in validation, and with what. */
+    notValid: 0,
+    refusal: { code: -32507, detail: '' },
     gasPrice: 1_000_000n,
     /** What the bundler answers an estimate (null: it gives none, like the operator's own); it refuses by throwing. */
     measure: null as ((signature: Hex) => Record<string, bigint>) | null,
@@ -181,6 +188,10 @@ function ethereum(o: { owners?: Address[]; userOps?: boolean } = {}) {
       send: async (op: { signature: Hex }) => {
         s.ops.push(op)
         s.order.push('userOp')
+        if (s.notValid > 0) {
+          s.notValid--
+          throw new RpcRefused('eth_sendUserOperation', s.refusal.code, s.refusal.detail)
+        }
         throw new Error('the bundler stopped answering')
       },
       receipt: async () => null,
@@ -327,6 +338,7 @@ async function prepared(r: Row, c: AccountContext, cfg = flags(true, r.second), 
   w.knobs.module = { enabled: false, guardians: [], request: null }
   const e = ethereum({ userOps: r.userOps, owners: [...owners] })
   e.bo.approverOf = (x) => w.op.approverOf(x)
+  e.bo.homeOwnersNow = (x) => w.op.homeOwnersNow(x)
   if (r.name.includes('on the Safe on Ethereum')) w.op.siblingBackup = e.bo.backupPort()
   const b = { w, e, owners }
   w.op.account(ctx)
@@ -562,6 +574,22 @@ describe('RC-04: what is checked right before the send, by itself', () => {
     expect(await nothing(r, refused)).toEqual({ status: 409, code: 'BRIDGE_SIMULATION' })
   })
 
+  test("a bundler whose node does not show a proxy created just now: asked again for a while, with the same userOp; not for a proxy that was there, nor for another refusal", async () => {
+    const r = row('move from Ethereum, paid in USDC')
+    const sent = async (b: Both & { t: ToSign }, refuses: number, detail = 'AA24 signature error') => {
+      b.e.s.notValid = refuses
+      b.e.s.refusal = { code: -32507, detail }
+      await go(r, b)
+      expect(new Set(b.e.s.ops.map((o) => (o as { signature: Hex }).signature)).size).toBe(1)
+      return b.e.s.ops.length
+    }
+    expect(await sent(await uncreated(r), 2)).toBe(3)
+    // Never more than the bound, and one that says it has it already is not asked again.
+    expect(await sent(await uncreated(r), 100)).toBe(5)
+    expect(await sent(await uncreated(r), 100, 'AA25 invalid account nonce')).toBe(1)
+    expect(await sent(await prepared(r, named(K2)), 100)).toBe(1)
+  })
+
   test('a move paid in USDC whose handleOps fails inside a simulation that answers: refused, nothing paid', async () => {
     const r = row('move from Ethereum, paid in USDC')
     const b = await uncreated(r)
@@ -657,7 +685,7 @@ describe('RC-04: what is checked right before the send, by itself', () => {
   })
 })
 
-describe('RC-06: the first passkey, removed by the second', () => {
+describe('RC-06: the first passkey is not removed yet, whoever approves', () => {
   const r: Row = {
     ...row('remove a signer'),
     before: (b) => {
@@ -670,43 +698,243 @@ describe('RC-06: the first passkey, removed by the second', () => {
   }
   const SELF = { status: 409, code: 'SIGNER_REMOVE_SELF' }
 
-  test('the second one removes it; then only the ones left approve', async () => {
-    const b = await prepared(r, named(K2))
-    const done = (await quiet(() => r.submit(b, named(K2), sign(b.t as never, K2)))).out
-    expect(done).toMatchObject({ state: 'done', backup: SHARED, owners: [WALLET.address, P2] })
-    expect(signerOf(onBase(b))).toBe(P2)
-    expect(await refusal(row('withdraw').prepare(b, ctx))).toEqual(NOT_OWNER)
-    expect(await refusal(row('withdraw').prepare(b, named(K2)))).toBeNull()
-  })
+  const FIRST = { status: 409, code: 'SIGNER_FIRST_PASSKEY' }
+  /** A removal of it already held, as an operator from before this rule would have left one: the relay itself allows it. */
+  const held = async (b: Both, by: AccountContext) => {
+    const { live } = b.w.op.account(by, { readOnly: true })
+    const relay = (b.w.op as unknown as { backupOwnerRelay(): { prepare(a: unknown, body: unknown): Promise<ToSign> } }).backupOwnerRelay()
+    return { ...b, t: await relay.prepare({ accountKey: by.accountKey, safe: live.safe, role: 'home', webauthn: live.webauthn, approver: live.approver }, { remove: SHARED }) }
+  }
 
-  test('it never removes itself, at the prepare or at the submit, and neither does the second', async () => {
-    expect(await refusal(prepared(r, ctx))).toEqual(SELF)
-    expect(await refusal(prepared(r, named(K1)))).toEqual(SELF)
-    const b = await prepared(r, named(K2))
-    expect(await refusal(b.w.op.prepareBackupOwner(named(K2), { remove: P2 } as never))).toEqual(SELF)
-    const other = await prepared(r, named(K2))
-    expect(await refusal(r.submit(other, ctx, sign(other.t as never, K1)))).toEqual(SELF)
-    expect(sends(b) + sends(other)).toBe(0)
-  })
-
-  test('the flag off: refused, as before', async () => {
-    expect(await refusal(prepared(r, named(K2), flags(false)))).toEqual(SELF)
-  })
-
-  test('an account with a Safe on Monad: refused with its reason, at the prepare and at the submit; without one, or with one on Ethereum, it goes on', async () => {
-    const REMOTE = { status: 409, code: 'SIGNER_NEEDED_REMOTE' }
+  test('refused at the prepare and at the submit, for the second one and for itself, with a Safe on another network or without', async () => {
     const monad = { chainId: 143, address: TO, spec: { chainId: 143, policyId: liveWmonUsdcMonadV6.policyId }, ready: true } as never
-    const before = { ...r, before: async (b: Both, c: AccountContext) => (await r.before!(b, c), void (b.w.state.accounts.k!.remote = monad)) }
-    expect(await refusal(prepared(before, named(K2)))).toEqual(REMOTE)
-    const b = await prepared(r, named(K2))
-    b.w.state.accounts.k!.remote = monad
-    expect((await quiet(() => refusal(r.submit(b, named(K2), sign(b.t as never, K2))))).out).toEqual(REMOTE)
-    expect(sends(b)).toBe(0)
-    // Any other signer is removed there as before: the first passkey still signs on Monad.
-    expect((await b.w.op.prepareBackupOwner(named(K2), { remove: WALLET.address } as never)).backup).toBe(WALLET.address)
-    const eth = await prepared({ ...r, before: async (x, c) => (await r.before!(x, c), (x.w.op.siblingBackup = x.e.bo.backupPort()), void (x.e.s.owners = [WALLET.address, P2, SHARED])) }, named(K2))
-    await quiet(() => r.submit(eth, named(K2), sign(eth.t as never, K2)))
-    expect(signerOf(onBase(eth))).toBe(P2)
+    for (const other of ['none', 'Monad', 'Ethereum']) {
+      const b = await prepared(row('remove a signer'), named(K2))
+      b.w.knobs.owners = [WALLET.address, P2, SHARED]
+      if (other === 'Monad') b.w.state.accounts.k!.remote = monad
+      if (other === 'Ethereum') {
+        b.w.op.siblingBackup = b.e.bo.backupPort()
+        b.e.s.owners = [WALLET.address, P2, SHARED]
+      }
+      for (const by of [ctx, named(K1), named(K2)]) expect([other, await refusal(r.prepare(b, by))]).toEqual([other, FIRST])
+      const h = await held(b, named(K2))
+      expect([other, (await quiet(() => refusal(r.submit(h, named(K2), sign(h.t as never, K2))))).out]).toEqual([other, FIRST])
+      expect(sends(b)).toBe(0)
+      // Any other signer is removed as before.
+      expect((await b.w.op.prepareBackupOwner(named(K2), { remove: WALLET.address } as never)).backup).toBe(WALLET.address)
+    }
+  })
+
+  test('the flag off: refused by the relay, as before; and the second one never removes itself', async () => {
+    expect(await refusal(prepared(r, named(K2), flags(false)))).toEqual(SELF)
+    const b = await prepared(row('remove a signer'), named(K2))
+    expect(await refusal(b.w.op.prepareBackupOwner(named(K2), { remove: P2 } as never))).toEqual(SELF)
+  })
+
+  test('gone from the home outside Mamoru: it approves nothing there, and the second one does', async () => {
+    const b = await prepared(row('withdraw'), named(K2), undefined, [WALLET.address, P2])
+    expect(await refusal(row('withdraw').prepare(b, ctx))).toEqual(NOT_OWNER)
+    await quiet(() => row('withdraw').submit(b, named(K2), sign(b.t as never, K2)))
+    expect(signerOf(onBase(b))).toBe(P2)
+  })
+})
+
+// A Safe not deployed yet starts with the owners the account was created with. After a recovery that is the lost passkey.
+describe('RC-40, RC-41: a home that changed its owners, and no Safe on Ethereum yet', () => {
+  const P1 = passkeyOwner(K1.x, K1.y).address
+  const P3 = passkeyOwner(K3.x, K3.y).address
+  const THERE = ['move from Ethereum, Mamoru paying', 'move from Ethereum, paid in USDC', 'convert ETH on Ethereum', 'enable Mamoru on Ethereum'].map(row)
+  const UNDEPLOYED = '0x' as Hex
+  /** `r` before its prepare: the home has `home`, the Safe on Ethereum has no code. */
+  const on = (r: Row, home: Address[] | 'down', cfg = flags(true)) => {
+    const w = world(5_000_000n, cfg)
+    w.chain.deployed = true
+    w.knobs.owners = home
+    const e = ethereum({ userOps: r.userOps, owners: [SHARED] })
+    e.s.code.set(SAFE.toLowerCase(), UNDEPLOYED)
+    e.bo.approverOf = (x) => w.op.approverOf(x)
+    e.bo.homeOwnersNow = (x) => w.op.homeOwnersNow(x)
+    e.bo.siblingHomeOwners = (x) => w.op.homeOwnersOnChain(x)
+    w.op.account(ctx)
+    return { w, e, owners: [SHARED] } as Both
+  }
+
+  /** Where BridgeOut keeps that prepare. */
+  const kept = (b: Both, t: ToSign) => Object.values(b.e.bo as unknown as Record<string, unknown>).filter((x): x is Map<string, { expires: number }> => x instanceof Map && x.has(t.prepareId))
+
+  test('RCS-65: nobody approves there: not the lost passkey, not the new one, whose proxy is no owner of that Safe', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        for (const by of [ctx, named(K1), named(K3)]) {
+          const b = on(r, [P3])
+          expect([r.name, (await quiet(() => refusal(r.prepare(b, by)))).out]).toEqual([r.name, NOT_OWNER])
+          expect(sends(b)).toBe(0)
+        }
+      }
+    })
+  })
+
+  test('a recovery that ends between the prepare and the submit: what the lost passkey signed is not sent', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        const b = on(r, [SHARED])
+        const t = (await quiet(() => r.prepare(b, ctx))).out
+        b.w.knobs.owners = [P3]
+        expect([r.name, (await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))).out]).toEqual([r.name, NOT_OWNER])
+        expect(sends(b)).toBe(0)
+      }
+    })
+  })
+
+  test('the home not read: refused to try again, never taken for unchanged', async () => {
+    await pinned(async () => {
+      for (const r of THERE) expect([r.name, (await quiet(() => refusal(r.prepare(on(r, 'down'), ctx)))).out]).toEqual([r.name, UNREAD])
+    })
+  })
+
+  test('the home not read as the approval is sent: it is kept, and the same signature goes once the home answers', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        for (const any of [true, false]) {
+          const b = on(r, [SHARED], flags(any))
+          const t = (await quiet(() => r.prepare(b, ctx))).out
+          const submit = async () => (await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))).out
+          b.w.knobs.owners = 'down'
+          for (let i = 0; i < 2; i++) expect([r.name, any, await submit(), sends(b)]).toEqual([r.name, any, UNREAD, 0])
+          b.w.knobs.owners = [SHARED]
+          await submit()
+          expect([r.name, any, sends(b) > 0]).toEqual([r.name, any, true])
+          // Once: it is spent now.
+          expect([r.name, any, await submit()]).toEqual([r.name, any, NOT_FOUND])
+        }
+      }
+    })
+  })
+
+  test('any other answer spends it: refused by the home, expired, or sent twice at once', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        const b = on(r, [SHARED])
+        const submit = async (t: ToSign) => (await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))).out
+        const refused = (await quiet(() => r.prepare(b, ctx))).out
+        b.w.knobs.owners = [P3]
+        expect([r.name, await submit(refused)]).toEqual([r.name, NOT_OWNER])
+        b.w.knobs.owners = [SHARED]
+        expect([r.name, await submit(refused)]).toEqual([r.name, NOT_FOUND])
+        // Two at once, both waiting for the home: one of them has it.
+        const twice = (await quiet(() => r.prepare(b, ctx))).out
+        const answers = await quiet(() => Promise.all([0, 1].map(() => refusal(r.submit(b, ctx, sign(twice as never, K1))))))
+        expect([r.name, answers.out.filter((x) => x?.code === 'PREPARE_NOT_FOUND').length]).toEqual([r.name, 1])
+        const late = on(r, [SHARED])
+        const old = (await quiet(() => r.prepare(late, ctx))).out
+        kept(late, old)[0]!.get(old.prepareId)!.expires = 1
+        const expired = async () => (await quiet(() => refusal(r.submit(late, ctx, sign(old as never, K1))))).out
+        expect([r.name, await expired(), await expired(), sends(late)]).toEqual([r.name, { status: 410, code: 'PREPARE_EXPIRED' }, NOT_FOUND, 0])
+      }
+    })
+  })
+
+  test('the first answer of the home counts: one that is behind it, asked right after, does not bring the owner back', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        for (const any of [true, false]) {
+          const b = on(r, [SHARED], flags(any))
+          const t = (await quiet(() => r.prepare(b, ctx))).out
+          const homes: Address[][] = [[P3]]
+          b.e.bo.homeOwnersNow = async () => homes.shift() ?? [SHARED]
+          const submit = async () => (await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))).out
+          expect([r.name, any, await submit(), sends(b)]).toEqual([r.name, any, NOT_OWNER, 0])
+          expect([r.name, any, await submit(), sends(b)]).toEqual([r.name, any, NOT_FOUND, 0])
+        }
+      }
+    })
+  })
+
+  test('another account that names the prepare is told it is not known, and does not spend it', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        const b = on(r, [SHARED])
+        const t = (await quiet(() => r.prepare(b, ctx))).out
+        const by = async (c: typeof ctx) => (await quiet(() => refusal(r.submit(b, c, sign(t as never, K1))))).out
+        expect([r.name, await by({ ...ctx, accountKey: 'another' }), sends(b), kept(b, t).length]).toEqual([r.name, NOT_FOUND, 0, 1])
+        await by(ctx)
+        expect([r.name, sends(b) > 0]).toEqual([r.name, true])
+      }
+    })
+  })
+
+  test('RC-33: what is prepared there is dropped with the rest when a recovery ends, of that account alone', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        const b = on(r, [SHARED])
+        const t = (await quiet(() => r.prepare(b, ctx))).out
+        b.e.bo.backupPort().forget('another')
+        expect([r.name, kept(b, t).length]).toEqual([r.name, 1])
+        b.e.bo.backupPort().forget(ctx.accountKey)
+        expect([r.name, (await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))).out, sends(b)]).toEqual([r.name, NOT_FOUND, 0])
+      }
+    })
+  })
+
+  test('the first passkey approves there while the home has it, as the shared signer or by its own proxy, and before the home is deployed', async () => {
+    const r = row('convert ETH on Ethereum')
+    for (const home of [[SHARED], [P2, SHARED], [P1]]) expect(await refusal(r.prepare(on(r, home), ctx))).toBeNull()
+    const fresh = on(r, 'down')
+    fresh.w.chain.deployed = false
+    expect(await refusal(r.prepare(fresh, ctx))).toBeNull()
+  })
+
+  test('a Safe that is there says by itself who approves: the home is not asked', async () => {
+    const r = row('convert ETH on Ethereum')
+    const b = on(r, 'down')
+    b.e.s.code.delete(SAFE.toLowerCase())
+    expect(await refusal(r.prepare(b, ctx))).toBeNull()
+  })
+
+  test('approve_any_passkey off and nothing recorded, an owner changed outside Mamoru: the same answers, from the chain', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        for (const by of [ctx, named(K3)]) expect([r.name, (await quiet(() => refusal(r.prepare(on(r, [P3], flags(false)), by)))).out]).toEqual([r.name, NOT_OWNER])
+        expect([r.name, (await quiet(() => refusal(r.prepare(on(r, 'down', flags(false)), ctx)))).out]).toEqual([r.name, UNREAD])
+        // And between the prepare and the submit.
+        for (const [home, want] of [[[P3] as Address[], NOT_OWNER], ['down' as const, UNREAD]] as const) {
+          const b = on(r, [SHARED], flags(false))
+          const t = (await quiet(() => r.prepare(b, ctx))).out
+          b.w.knobs.owners = home
+          expect([r.name, (await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))).out]).toEqual([r.name, want])
+          expect(sends(b)).toBe(0)
+        }
+      }
+    })
+  })
+
+  test('a recovery that ends while the submit is checked: a userOp, which nothing simulates before the bundler has it, is not sent', async () => {
+    const r = row('move from Ethereum, paid in USDC')
+    for (const any of [true, false]) {
+      const b = on(r, [SHARED], flags(any))
+      const t = (await quiet(() => r.prepare(b, ctx))).out
+      // Before the approval is spent, with the signature, and right before the send.
+      const homes: Address[][] = [[SHARED], [SHARED], [P3]]
+      b.e.bo.homeOwnersNow = async () => homes.shift() ?? [P3]
+      expect([any, (await quiet(() => refusal(r.submit(b, ctx, sign(t as never, K1))))).out]).toEqual([any, NOT_OWNER])
+      expect([homes.length, sends(b)]).toEqual([0, 0])
+    }
+  })
+
+  test('approve_any_passkey off and a Safe that is there: neither the home nor its owners are read', async () => {
+    await pinned(async () => {
+      for (const r of THERE) {
+        const b = on(r, 'down', flags(false))
+        b.e.s.code.delete(SAFE.toLowerCase())
+        // The set-up of Mamoru on Ethereum reads both for itself: which owners the home has that this Safe lacks (#508).
+        let asked = 0
+        b.e.bo.homeOwnersNow = async () => (asked++, null)
+        if (r.name.startsWith('enable')) b.e.bo.siblingHomeOwners = async () => [SHARED]
+        expect([r.name, (await quiet(() => refusal(r.prepare(b, ctx)))).out]).toEqual([r.name, null])
+        expect([r.name, asked]).toEqual([r.name, 0])
+        if (!r.name.startsWith('enable')) expect(b.e.s.asked).not.toContain('getOwners')
+      }
+    })
   })
 })
 
