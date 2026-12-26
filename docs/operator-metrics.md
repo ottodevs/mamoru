@@ -49,7 +49,10 @@ account keys are shortened to 8 chars. Example (values illustrative):
     "accounts": { "known": 14, "active": 9, "armed": 1 },
     // Spec 006: null without MAMORU_SETTINGS_URL. Else the engine settings versions applied, their source
     // (d1, last-known-good, default), the last pull and error, and any env knob forced as an emergency override.
-    "settings": { "url": "https://app.mamoru.lol", "source": "d1", "lastPullAt": "…", "lastError": null, "versions": [{ "id": 3, "env": "prod", "canary": false, "template": "…", "hash": "…" }], "override": [] },
+    "settings": { "url": "https://app.mamoru.lol", "source": "d1", "lastPullAt": "…", "lastError": null, "versions": [{ "id": 3, "env": "prod", "canary": false, "template": "…", "hash": "…" }], "override": [],
+      // otto/mamoru#617: what owners chose (spec 019). known false: no list was ever accepted, so no account buys. problem:
+      // why the last list, or an entry of it, was not taken (the choices held stay). Both page ops once.
+      "strategies": { "known": true, "choices": 2, "problem": null } },
     "gasReserveLow": 1,
     // otto/mamoru#245 (#277): null without the Monad bridge leg. From its journal, no RPC: raw USDC in flight and how many
     // burns, the oldest in-flight burn's age, reverts of in-flight mints, burns past their deadline (engine setting

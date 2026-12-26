@@ -242,8 +242,10 @@ export type PolicyVersion = {
    * chains included, and Stable takes their weight (`weightTargets`), whatever `volatileExposureBps` says: no setting puts
    * the account back in a pool. Absent: the policy as signed. Never part of a grant: like `volatileExposureBps` it only
    * asks for less of what the signed policy allows, and it rides on the policy the engine decides with.
+   * `unknown` (ST-06): the operator cannot tell what the owner chose, or this policy cannot run it. The account buys
+   * nothing (no entry, no bridge out, no re-range) and sells nothing because of it; every way out runs as always.
    */
-  strategy?: 'vault'
+  strategy?: 'vault' | 'unknown'
   /**
    * Lab only (#101, range geometry): where a new range sits around the price and how wide it is. Absent: the
    * centred range of `range.widthTicks` / `widthTicksByPool`, byte for byte. A pool with a `widthTicksByPool` entry

@@ -178,7 +178,8 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
         const r = rerangeOf(obs, policy, p, pool)
         if (r.code) codes.push(r.code)
         if (!within && !r.proposal && !rangeHold && r.code && RANGE_HOLD_CODES.has(r.code)) rangeHold = r.code
-        if (r.proposal) reranges.push(r.proposal)
+        // otto/mamoru#617: a re-range sells to buy again: none starts while the owner's strategy is not known.
+        if (r.proposal && policy.strategy !== 'unknown') reranges.push(r.proposal)
         const h = harvestOf(p, pool, policy, est)
         codes.push(h.code)
         if (h.proposal) harvests.push(manageAny ? { ...h.proposal, grant: convertKey(policy, pool.name) } : h.proposal)
@@ -301,7 +302,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     // otto/mamoru#220: a second position in a pool is folded into the other before fees or weights are looked at.
     // Never in a pool the guards hold still: depegged, frozen by a fall, or under a staged exit.
     const still = new Set([...(depegged ? [depegged.name] : []), ...policy.buckets.filter((b) => frozen.has(b.id) || stagedDrift[b.id] !== undefined).flatMap((b) => b.pools)])
-    const merge = exit || reranges.length ? null : mergeOf(obs, policy, policyPools, still)
+    const merge = exit || reranges.length || policy.strategy === 'unknown' ? null : mergeOf(obs, policy, policyPools, still)
     if (merge) reranges.push(merge)
     // A frozen bucket's idle token waits where it is: the guard never turns a pause into a sell-back.
     const frozenPools = guards.filter((g) => frozen.has(g.bucket)).map((g) => g.pool)

@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test'
-import { type PolicyVersion, conservadorLiveV5, conservadorLiveV7, conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, EXPOSURE_NOT_COVERED, exposureCovers, grantKey, riskyChanges, liveWmonUsdcMonadV6, oneAuthV4Live, sleeveEnginePolicy, strategyCovers, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
+import { type PolicyVersion, POLICIES, conservadorLiveV5, conservadorLiveV7, conservadorLiveV8, DEFAULT_ENGINE_SETTINGS, EXPOSURE_NOT_COVERED, exposureCovers, grantKey, riskyChanges, liveWmonUsdcMonadV6, oneAuthV4Live, sleeveEnginePolicy, strategyCovers, v7EnginePolicy, withEngineSettings } from '@mamoru/policy'
 import { address, baseRegistry, entry, monadRegistry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { decide, positionValue, weightTargets, type Observation, type PoolObs, type PositionObs, type Proposal, type VaultObs } from './index.ts'
+import { pausedBuckets } from './guard/pause.ts'
 import { amountsForLiquidity, inSavings } from './value.ts'
 
 // otto/mamoru#552: the engine settings' `exposure` scales the volatile buckets of a live policy. conservador-live-v8 as
@@ -422,5 +423,77 @@ describe('strategy vault (otto/mamoru#617)', () => {
     expect(decide(balanced(), vaulted(V8)).policyRef.hash).not.toBe(decide(balanced(), at()).policyRef.hash)
     const sleeve: PolicyVersion = { ...sleeveEnginePolicy(liveWmonUsdcMonadV6), strategy: 'vault' }
     expect(weightTargets(balanced(), sleeve)).toBeNull()
+  })
+})
+
+describe('strategy unknown (otto/mamoru#617)', () => {
+  const unknown = (p: PolicyVersion, over: object = {}): PolicyVersion => ({ ...withEngineSettings(p, { ...DEFAULT_ENGINE_SETTINGS, ...over }), strategy: 'unknown' })
+  const V7 = v7EnginePolicy(conservadorLiveV7)
+  const sessionsOf = (p: PolicyVersion) => p.session.grants.map((g, i) => ({ grant: grantKey(g), permissionId: `0x${(i + 1).toString(16).padStart(2, '0').repeat(32)}` as const, validUntil: 10_000, active: true, ...(grantKey(g) === 'bridge-out' ? { bridgeLimit: { kind: 'none' as const } } : {}) }))
+  const idle = (usdc: bigint) => ({ USDC: usdc * USDC, USDT: 0n, cbBTC: 0n, WETH: 0n })
+  /** What an account may still do: collect, take out of a pool, sell to USDC, lend. Anything else buys. */
+  const buys = (p: Proposal | null) => !!p && !['harvest', 'reduce', 'vault_deposit'].includes(p.kind) && !(p.kind === 'enter_swap' && p.tokenOut === 'USDC')
+
+  test('no policy buys with money waiting, where each of them does when the strategy is known', () => {
+    let bought = 0
+    for (const p of Object.values(POLICIES)) {
+      const o = obs({ sessions: sessionsOf(p), balances: idle(1_000n), remote: { ready: true, inFlight: 0n, value: 0n } })
+      for (const policy of [p, v7EnginePolicy(p)]) {
+        if (buys(decide(o, withEngineSettings(policy, DEFAULT_ENGINE_SETTINGS)).proposal)) bought++
+        const d = decide(o, unknown(policy))
+        expect([p.policyId, d.proposal?.kind ?? 'hold', buys(d.proposal)]).toEqual([p.policyId, d.proposal?.kind ?? 'hold', false])
+      }
+    }
+    expect(bought).toBeGreaterThan(8)
+  })
+
+  test('an account already in the vault stays there: nothing is redeemed for an entry', () => {
+    const o = obs({ vaults: vaults(1_000n) })
+    expect(decide(o, at()).proposal).toMatchObject({ kind: 'vault_redeem' })
+    expect(decide(o, unknown(V8)).proposal).toBeNull()
+  })
+
+  test('new money may be lent, up to the share of the policy, and the rest says it waits', () => {
+    const o = obs({ balances: idle(1_000n) })
+    expect(decide(o, unknown(V8)).proposal).toMatchObject({ kind: 'vault_deposit', assets: 500n * USDC })
+    const lent = decide(obs({ balances: idle(500n), vaults: vaults(500n) }), unknown(V8))
+    expect(lent.proposal).toBeNull()
+    expect(lent.waiting!.map((w) => [w.bucket, w.code])).toEqual([['risk', 'DECIDE_ENTRY_PAUSED_SCHEDULED'], ['btc-usdc', 'DECIDE_ENTRY_PAUSED_SCHEDULED']])
+  })
+
+  test('nothing is bridged out, and what the account holds of a token is not sold because of it', () => {
+    expect([...pausedBuckets(obs(), unknown(V7))].sort()).toEqual([...V7.buckets, ...V7.remoteBuckets!].map((b) => b.id).filter((id) => id !== 'stables').sort())
+    const o = obs({ sessions: sessionsOf(V7), positions: [position(WETH, 1n, 350n * USDC)], balances: idle(150n), vaults: vaults(500n), remote: { ready: true, inFlight: 0n, value: 0n } })
+    expect(decide(o, withEngineSettings(V7, DEFAULT_ENGINE_SETTINGS)).proposal).toMatchObject({ kind: 'bridge_out' })
+    expect(decide(o, unknown(V7)).proposal).toBeNull()
+    const token = obs({ balances: { ...idle(0n), WETH: 10n ** 17n }, vaults: vaults(1_000n) })
+    expect(decide(token, unknown(V8)).proposal).toBeNull()
+  })
+
+  test('an entry already begun is not finished, a re-mint after a re-range included, and a small position is not added to', () => {
+    for (const after of [null, 900n]) {
+      const swapped = obs({ balances: { ...idle(125n), WETH: 31n * 10n ** 15n }, vaults: vaults(500n), positions: [position(BTC, 2n, 250n * USDC)], lastRerangeAt: after })
+      expect(decide(swapped, at()).proposal).toMatchObject({ kind: 'enter_mint', pool: WETH.name })
+      expect(decide(swapped, unknown(V8)).proposal).toBeNull()
+    }
+    const small = obs({ balances: { ...idle(75n), WETH: 185n * 10n ** 14n }, vaults: vaults(500n), positions: [{ ...position(WETH, 1n, 100n * USDC), admitted: true }, position(BTC, 2n, 250n * USDC)] })
+    expect(decide(small, at()).proposal).toMatchObject({ kind: 'increase_liquidity', tokenId: 1n })
+    expect(decide(small, unknown(V8)).proposal).toBeNull()
+  })
+
+  test('a position out of range stays as it is, and two in one pool are not merged', () => {
+    const out = balanced({ positions: [position(WETH, 1n, 250n * USDC, 1_300), position(BTC, 2n, 250n * USDC)] })
+    expect(decide(out, at()).proposal).toMatchObject({ kind: 'rerange', tokenId: 1n })
+    expect(decide(out, unknown(V8)).proposal).toBeNull()
+    const two = balanced({ positions: [{ ...position(WETH, 1n, 125n * USDC), admitted: true }, { ...position(WETH, 3n, 125n * USDC, 120), admitted: true }, position(BTC, 2n, 250n * USDC)] })
+    expect(decide(two, at()).proposal).toMatchObject({ kind: 'rerange', why: 'merge' })
+    expect(decide(two, unknown(V8)).proposal).toBeNull()
+  })
+
+  test('the ways out run as always: a bucket over its weight is trimmed, and a brake of the settings empties it', () => {
+    const heavy = obs({ positions: [position(WETH, 1n, 500n * USDC), position(BTC, 2n, 250n * USDC)], vaults: vaults(250n) })
+    expect(decide(heavy, unknown(V8)).proposal).toEqual(decide(heavy, at()).proposal)
+    expect(decide(heavy, unknown(V8)).proposal).toMatchObject({ kind: 'reduce', tokenId: 1n })
+    expect(decide(balanced(), unknown(V8, { exposure: { volatileBps: 0 } })).proposal).toMatchObject({ kind: 'reduce' })
   })
 })
