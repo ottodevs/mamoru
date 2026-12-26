@@ -25,6 +25,16 @@ export type SettingsVersionView = {
   createdAt: string
 }
 
+/** otto/mamoru#617 (spec 019 ST-05): the choice in force for an account. `id` grows with every choice of anyone. */
+export type AccountStrategyView = {
+  id: number
+  env: 'prod' | 'beta'
+  strategy: 'vault' | 'policy'
+  /** The signed policy a `policy` choice runs; null for `vault`. */
+  policyId: string | null
+  approvedAt: string
+}
+
 export type EngineSettingsPayload = {
   /** Per environment: the newest environment-wide version, and the newest canary newer than it (one at most). */
   versions: SettingsVersionView[]
@@ -42,6 +52,9 @@ export type EngineSettingsPayload = {
   accountCaps: Record<string, number>
   /** otto/mamoru#212: an owner's other Safe addresses in its environment, per account key (see ownerSafes). Older operators ignore it. */
   ownerSafes: Record<string, string[]>
+  /** otto/mamoru#617: the strategy each owner chose, by lowercase account key; no row: absent, the account runs its
+   * policy. Never empty because it could not be read: then the whole request fails. Older operators ignore it. */
+  strategies: Record<string, AccountStrategyView>
   servedAt: string
 }
 
@@ -171,6 +184,28 @@ export async function ownerSafes(db: Db): Promise<Record<string, string[]>> {
   return out
 }
 
+type StrategyRow = { id: number; account_key: string; env: 'prod' | 'beta'; strategy: 'vault' | 'policy'; policy_id: string | null; approved_at: string }
+
+/**
+ * otto/mamoru#617 (spec 019 ST-04, ST-05): the newest choice of every account, for the environment the account is in: one
+ * made in beta never reaches a prod account. An account that is not beta is prod, the D1 knowing it or not, as the
+ * operator reads `betaAccounts`. A row stands for one Safe: the owner's other accounts, sleeves included, are not in it.
+ *
+ * Unlike the maps above it does not read a missing table as an empty one, and it leaves no row out: an account whose
+ * choice went missing here would go back into the pools its owner left.
+ */
+export async function accountStrategies(db: Db): Promise<Record<string, AccountStrategyView>> {
+  const { results } = await db
+    .prepare(
+      `SELECT s.id, s.account_key, s.env, s.strategy, s.policy_id, s.approved_at FROM account_strategies s
+       LEFT JOIN accounts a ON lower(a.account_key) = s.account_key
+       WHERE s.id IN (SELECT max(id) FROM account_strategies GROUP BY account_key, env) AND s.env = CASE WHEN a.env = 'beta' THEN 'beta' ELSE 'prod' END
+       ORDER BY s.id`,
+    )
+    .all<StrategyRow>()
+  return Object.fromEntries(results.map((r) => [r.account_key, { id: r.id, env: r.env, strategy: r.strategy, policyId: r.policy_id, approvedAt: r.approved_at }]))
+}
+
 export function engineSettingsRoutes(now: () => Date) {
   const app = new Hono<AppEnv>()
   app.get(ENGINE_SETTINGS_PATH, async (c) => {
@@ -181,7 +216,7 @@ export function engineSettingsRoutes(now: () => Date) {
     const versions = await activeVersions(c.env.DB)
     if (versions === null) return c.json({ error: 'engine settings are not set up' }, 404)
     const opsState = await readOpsFlagState(c.env.DB)
-    const payload: EngineSettingsPayload = { versions, betaAccounts: await betaAccounts(c.env.DB), flags: opsState.flags, scopedFlags: await scopesForOperators(c.env.DB, opsState), accountCaps: await accountCaps(c.env.DB), ownerSafes: await ownerSafes(c.env.DB), servedAt: new Date(at).toISOString() }
+    const payload: EngineSettingsPayload = { versions, betaAccounts: await betaAccounts(c.env.DB), flags: opsState.flags, scopedFlags: await scopesForOperators(c.env.DB, opsState), accountCaps: await accountCaps(c.env.DB), ownerSafes: await ownerSafes(c.env.DB), strategies: await accountStrategies(c.env.DB), servedAt: new Date(at).toISOString() }
     const body = JSON.stringify(payload)
     const sig = await settingsResponseSignature(secret, body, Math.floor(at / 60_000))
     return new Response(body, { status: 200, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-mamoru-sig': sig } })
