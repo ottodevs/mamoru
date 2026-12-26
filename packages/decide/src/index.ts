@@ -9,7 +9,7 @@ import { pausedBuckets } from './guard/pause.ts'
 import { depeggedPool, depegExitOf } from './guard/depeg.ts'
 import { estimateFees, harvestOf, harvestSaleOf, principalObs } from './harvest/index.ts'
 import { bucketObs, savingsSweepOf } from './savings/index.ts'
-import { weightTargets } from './rebalance/weights.ts'
+import { exposureOf, weightedPolicy } from './rebalance/weights.ts'
 import { releaseOf } from './release/index.ts'
 import { CHAIN_EXIT_IMPACT_BPS, chainExitStep } from './guard/chain-exit.ts'
 import { depthOf } from './depth/index.ts'
@@ -109,8 +109,10 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   const room = capRoomOf(principal, given)
   // Lab (#101 experiment 6): every step reads the scaled preferences; the decision still names the policy as given.
   // otto/mamoru#413 (review of #392, P1): Lab weight scaling reads the bucket books too, so savings never move a weight.
-  const targets = weightTargets(bucketObs(obs, given), given)
-  const policy: PolicyVersion = targets ? { ...given, buckets: targets } : given
+  const weighted = weightedPolicy(bucketObs(obs, given), given)
+  const policy: PolicyVersion = weighted ?? given
+  // otto/mamoru#552, #617: the share of the volatile weight in force where the weights were scaled, or null for none.
+  const exposure = weighted ? exposureOf(given) : null
   const observationCodes: ReasonCode[] = ['OBS_OK']
   const unsafeDeposit = obs.deposits.some((d) => !d.safe)
   if (obs.deposits.some((d) => d.safe)) observationCodes.push('OBS_DEPOSIT_DETECTED')
@@ -138,9 +140,12 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   // band, as a change of weights always has. Only where the weights were scaled: a policy `weightTargets` leaves alone
   // is left alone here.
   const emptied = new Set<string>()
-  if (targets && given.volatileExposureBps !== undefined) for (const b of given.buckets) {
+  // otto/mamoru#617: under the `vault` strategy also one the signed policy already had at 0 (v7's USDC/cbBTC), which the
+  // band would leave for ever. The one held until the account opts in to its exit (USDC/USDT) stays held (`reduceOf`).
+  if (exposure !== null) for (const b of given.buckets) {
     // By the exposure alone: a bucket another rule of the Lab brings to 0 (a CPPI floor, a staged exit) keeps that rule's band.
-    if (b.id !== 'stables' && b.pools[0] && b.preference > 0 && Number.isInteger(given.volatileExposureBps) && given.volatileExposureBps >= 0 && Math.floor((b.preference * given.volatileExposureBps) / 10_000) === 0) emptied.add(b.id)
+    if (b.id === 'stables' || !b.pools[0]) continue
+    if (given.strategy === 'vault' || (b.preference > 0 && Math.floor((b.preference * exposure) / 10_000) === 0)) emptied.add(b.id)
   }
 
   // Plan §9, step 10 and FR-DEC-009: annotations for every position, harvest only for managed ones.
@@ -323,11 +328,11 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
     // otto/mamoru#210: a vault that cannot pay out its excess yet says so on its bucket.
     if (reduce?.code === 'DECIDE_WAIT_VAULT_LIQUIDITY') buckets.push({ bucket: 'stables', code: reduce.code })
     const idleAt = (kept?: ReadonlySet<string>) => (exit || reranges.length || harvests.length || sold || swept || reduce?.proposal ? null : idleConvertOf(held, policy, policyPools, kept))
-    // otto/mamoru#552: under an exposure setting the token of a cut bucket is sold in slices the pool takes at the depth
+    // otto/mamoru#552: under an exposure setting (or the `vault` strategy, #617) the token of a cut bucket is sold in slices the pool takes at the depth
     // sizing's impact, as the chain exit sells: a whole bucket never goes in one swap. A pool that cannot take its slice
     // now says so on its bucket and is stepped over, so the other bucket's token is not left waiting behind it.
     let idle = idleAt(keep)
-    if (targets && given.volatileExposureBps !== undefined) {
+    if (weighted && (given.strategy === 'vault' || given.volatileExposureBps !== undefined)) {
       const waits = new Set<string>(keep)
       let sale: EnterSwapProposal | null = null
       for (let tries = 0; idle && tries <= obs.pools.length; tries++) {
@@ -438,7 +443,7 @@ export function decide(obs: Observation, given: PolicyVersion): Decision {
   const code = kind === 'hold' ? 'DECIDE_HOLD' : PROPOSAL_CODE[kind]
   const policyRef = { policyId: given.policyId, version: given.version, hash: policyHash(given) }
   // FR-LC-001: without `policy.guards` the body, and so every hash, is the one of today.
-  const body = { policyRef, observationCodes, kind, code, reason, trail, proposal, shadow, buckets, positions, ...(policy.guards ? { guards } : {}), ...(targets ? { targets: targets.map((b) => ({ bucket: b.id, preference: b.preference })) } : {}), ...(labGuards.length ? { labGuards } : {}) } as const
+  const body = { policyRef, observationCodes, kind, code, reason, trail, proposal, shadow, buckets, positions, ...(policy.guards ? { guards } : {}), ...(weighted ? { targets: weighted.buckets.map((b) => ({ bucket: b.id, preference: b.preference })) } : {}), ...(labGuards.length ? { labGuards } : {}) } as const
   const observationRef = { block: obs.block.number, hash: obs.block.hash }
   // otto/mamoru#219: a rerange's `why` and old range are for the owner's history only; the premise stays today's.
   const premiseHash = hashOf(proposal?.kind === 'rerange' ? { ...body, proposal: premiseOf(proposal) } : body)
