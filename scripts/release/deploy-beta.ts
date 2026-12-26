@@ -14,6 +14,7 @@ import { fetchRefs, isAncestor, revParse } from './lib/git.ts'
 import { appendReleaseLog } from './lib/release-log.ts'
 import { currentVersionId, deploy, describeFailure, rollbackCommand } from './lib/wrangler.ts'
 import { smokeTest, printSmoke } from './lib/smoke.ts'
+import { syncTicketsSoon } from './lib/tickets.ts'
 
 const root = new URL('../../', import.meta.url).pathname
 const stableAppDir = `${root}apps/mamoru-app`
@@ -103,5 +104,7 @@ if (!smokeOk) {
   process.exit(1)
 }
 console.log(`beta deploy OK. version ${after}, sha ${sha.slice(0, 7)}. The soak starts now.`)
+// Tickets of the pull requests beta now runs move to `beta` (merged → beta).
+syncTicketsSoon(`beta runs ${sha.slice(0, 7)}`)
 if (rollback) console.log(`rollback if needed later: ${rollback}`)
 console.log(`when it has soaked and Otto gives the GO: bun run deploy:prod ${sha}`)
