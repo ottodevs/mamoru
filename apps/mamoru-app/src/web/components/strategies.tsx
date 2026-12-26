@@ -1,0 +1,337 @@
+// otto/mamoru#617 (spec 019, design approved 23 Dec 2026): an owner chooses the strategy of the account. One full-screen
+// stage and four scenes: introduction, choice, review, close. The two stones of the mark never leave the stage: they part
+// to become the two strategies, and the one chosen goes on to the review and the close. Only `data-scene` and `data-pick`
+// change; every place and every movement is in strategies.css.
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useScrollLock } from '../lib/scroll-lock.ts'
+import { reviewLine, STRATEGIES, strategiesCopy as copy, type StrategyCost, type StrategyId } from '../lib/strategies.ts'
+import { SplitTable, type SplitRow } from './monad-consent.tsx'
+import { reducedMotion } from './motion.tsx'
+import { SignBanner, type BannerPos } from './sign-banner.tsx'
+import '../strategies.css'
+
+export type StrategyScene = 'intro' | 'choose' | 'review' | 'done'
+const SCENES: readonly StrategyScene[] = ['intro', 'choose', 'review', 'done']
+
+/** How long the words of a scene take to go, and the stage to close (strategies.css, `data-out` and `data-closing`). */
+const OUT_MS = 180
+const SEAL = '/seal-mamoru.png'
+
+/** The mark's two stones (its vector, y up). Their sizes in strategies.css make the small one 30 % of the ink of the pair. */
+export const STONES = {
+  large: {
+    box: '7 7 851 1021',
+    path: 'M3780 10279 c-979 -30 -2030 -310 -2512 -672 -627 -469 -991 -1218 -1123 -2307 -219 -1819 80 -3923 749 -5258 318 -635 762 -1149 1279 -1478 620 -396 1424 -562 2186 -453 924 133 1683 746 2438 1969 1054 1707 1446 2548 1663 3570 136 643 155 1265 54 1816 -151 828 -556 1493 -1174 1931 -120 85 -388 237 -565 320 -849 399 -1889 594 -2995 562z',
+  },
+  small: {
+    box: '706 446 346 574',
+    path: 'M8780 5862 c0 -215 -126 -954 -244 -1427 -139 -561 -214 -784 -842 -2507 -640 -1756 -633 -1738 -610 -1743 264 -58 765 -23 1140 80 1229 337 2180 1514 2287 2830 87 1079 -692 2406 -1633 2779 -90 35 -98 34 -98 -12z',
+  },
+}
+
+/** Shapes pressed into the paper, with no ink yet: the strategies to come. */
+const RELIEF = [
+  'M52 8C92 2 132 26 140 66C148 108 116 142 74 143C34 144 8 112 10 72C12 38 24 13 52 8Z',
+  'M70 14C112 10 144 40 142 76C140 116 100 134 62 130C28 126 6 102 12 66C17 36 38 17 70 14Z',
+  'M60 6C104 0 126 34 134 78C142 120 112 146 72 145C30 144 10 118 14 78C18 40 28 10 60 6Z',
+]
+
+function Stone({ role, shape }: { role: 'vault' | 'mix-large' | 'mix-small'; shape: keyof typeof STONES }) {
+  return (
+    <span className={`sg-stone is-${shape}`} data-stone={role}>
+      <i className="sg-shade" />
+      <span className="sg-lift">
+        <svg viewBox={STONES[shape].box}>
+          <path transform="translate(0,1036) scale(.1,-.1)" d={STONES[shape].path} />
+        </svg>
+      </span>
+    </span>
+  )
+}
+
+/** Interest, landing grain by grain: seven on the vault, five on `70 / 30` (70 % of them). */
+const Grains = ({ of, n }: { of: StrategyId; n: number }) => (
+  <span className="sg-grains" data-grains={of}>
+    {Array.from({ length: n }, (_, i) => (
+      <i key={i} />
+    ))}
+  </span>
+)
+
+/** The light follows the mouse: the stones lean a little and their shadows fall away from it. Not on touch. */
+function useLight(ref: { readonly current: HTMLElement | null }): void {
+  useEffect(() => {
+    const el = ref.current
+    if (!el || reducedMotion()) return
+    let frame = 0
+    const move = (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse') return
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        el.style.setProperty('--lx', String(1 - (2 * e.clientX) / window.innerWidth))
+        el.style.setProperty('--ly', String(1 - (2 * e.clientY) / window.innerHeight))
+      })
+    }
+    el.addEventListener('pointermove', move, { passive: true })
+    return () => {
+      cancelAnimationFrame(frame)
+      el.removeEventListener('pointermove', move)
+    }
+  }, [ref])
+}
+
+export type StrategiesProps = {
+  onClose: () => void
+  /** The owner says no to both: the account stays as it is. Absent when there are no pools to keep. */
+  onKeep?: () => void
+  /** The mix before and after each strategy. */
+  changes: Record<StrategyId, SplitRow[]>
+  cost: StrategyCost
+  onRetryCost: () => void
+  /**
+   * Asks for the passkey and sends the choice. Resolves once the choice is taken. `message` is what the review says when
+   * it was not; null when the owner has already been told (the passkey dialog). `signal` aborts when the stage closes.
+   */
+  onApprove: (s: StrategyId, signal: AbortSignal) => Promise<{ ok: true } | { ok: false; message: string | null }>
+  /** Where it opens (the catalogue and the tests; an owner always starts at the introduction). */
+  initial?: { scene: StrategyScene; pick?: StrategyId }
+}
+
+export function Strategies({ open, ...props }: StrategiesProps & { open: boolean }) {
+  const ref = useRef<HTMLDialogElement>(null)
+  const { onClose } = props
+  useScrollLock(open, onClose)
+  // Before the stage's own effects: its first title takes the focus once the dialog is open.
+  useLayoutEffect(() => {
+    const d = ref.current
+    if (open && d && !d.open) d.showModal?.()
+    if (!open && d?.open) d.close()
+  }, [open])
+  // `close` also comes, later, for our own d.close(): only a close the browser made is news to the caller.
+  return (
+    <dialog ref={ref} className="sg" aria-label={copy.label} onClose={() => (open && !ref.current?.open ? onClose() : undefined)} data-testid="strategies">
+      {open ? <Stage {...props} dialog={ref} /> : null}
+    </dialog>
+  )
+}
+
+function Stage({ dialog, onClose, onKeep, changes, cost, onRetryCost, onApprove, initial = { scene: 'intro' } }: StrategiesProps & { dialog: { readonly current: HTMLDialogElement | null } }) {
+  const [scene, setScene] = useState<StrategyScene>(initial.scene)
+  const [pick, setPick] = useState<StrategyId | null>(initial.pick ?? null)
+  /** The scene whose words are on their way out, under the ones coming in. */
+  const [leaving, setLeaving] = useState<StrategyScene | null>(null)
+  const [closing, setClosing] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const title = useRef<HTMLHeadingElement>(null)
+  /** The approval in flight. A ref, not state: a second tap reads it before the first has rendered. */
+  const request = useRef<AbortController | null>(null)
+  // The caller's newest onClose, so its renders never start the fade out again.
+  const close = useRef(onClose)
+  close.current = onClose
+  const titleId = useId()
+  useLight(dialog)
+
+  const go = (to: StrategyScene) => {
+    setLeaving(reducedMotion() ? null : scene)
+    setScene(to)
+    setError(null)
+  }
+  useEffect(() => {
+    if (!leaving) return
+    const t = setTimeout(() => setLeaving(null), OUT_MS)
+    return () => clearTimeout(t)
+  }, [leaving, scene])
+
+  // Each scene starts at its title: a screen reader reads it, and Enter approves nothing by accident.
+  useEffect(() => {
+    dialog.current?.scrollTo(0, 0)
+    title.current?.focus({ preventScroll: true })
+  }, [scene, dialog])
+
+  const leave = useCallback(() => {
+    request.current?.abort()
+    if (reducedMotion()) close.current()
+    else setClosing(true)
+  }, [])
+  useEffect(() => {
+    if (!closing) return
+    const t = setTimeout(() => close.current(), OUT_MS)
+    return () => clearTimeout(t)
+  }, [closing])
+  // Escape fades out like Close does. A browser that insists closes the dialog itself (its `close` event).
+  useEffect(() => {
+    const d = dialog.current
+    const cancel = (e: Event) => {
+      if (e.target !== d) return
+      e.preventDefault()
+      leave()
+    }
+    d?.addEventListener('cancel', cancel)
+    return () => d?.removeEventListener('cancel', cancel)
+  }, [dialog, leave])
+  useEffect(() => () => request.current?.abort(), [])
+
+  // The seal is stamped the moment the close shows: its image is fetched during the review.
+  useEffect(() => {
+    if (scene === 'review') new Image().src = SEAL
+  }, [scene])
+
+  const approve = async () => {
+    if (!pick || request.current || cost.state !== 'ready') return
+    const mine = new AbortController()
+    request.current = mine
+    setBusy(true)
+    setError(null)
+    const r = await onApprove(pick, mine.signal).catch(() => ({ ok: false as const, message: copy.review.failed }))
+    if (mine.signal.aborted) return
+    request.current = null
+    setBusy(false)
+    if (r.ok) go('done')
+    else setError(r.message)
+  }
+
+  const heading = (text: string, current: boolean) => (
+    <h2 className="sg-in d1" ref={current ? title : undefined} tabIndex={-1} id={current ? titleId : undefined}>
+      {text}
+    </h2>
+  )
+  const words: Record<StrategyScene, (current: boolean) => ReactNode> = {
+    intro: (current) => (
+      <div className="sg-title">
+        {heading(copy.intro.title, current)}
+        <p className="sg-in d2">{copy.intro.line}</p>
+        <div className="sg-go sg-in d3">
+          <button type="button" className="sign-btn" onClick={() => go('choose')} data-testid="strategies-start">
+            {copy.intro.go}
+          </button>
+          <button type="button" className="sg-link" onClick={leave}>
+            {copy.intro.later}
+          </button>
+        </div>
+      </div>
+    ),
+    choose: (current) => (
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (pick) go('review')
+        }}
+      >
+        <div className="sg-title">{heading(copy.choose.title, current)}</div>
+        <div role="radiogroup" aria-labelledby={current ? titleId : undefined}>
+          {STRATEGIES.map((s) => (
+            <label key={s} className="sg-card" data-card={s} data-on={pick === s || undefined}>
+              <input type="radio" name="strategy" value={s} className="sr-only" checked={pick === s} onChange={() => setPick(s)} />
+              <span className="sg-name">{copy.of[s].name}</span>
+              <span className="sg-line">{copy.of[s].line}</span>
+              <span className="sg-mix">{copy.of[s].mix}</span>
+            </label>
+          ))}
+        </div>
+        <p className="sg-soon">{copy.choose.soon}</p>
+        <div className="sg-foot sg-in d2">
+          {onKeep ? (
+            <button
+              type="button"
+              className="sg-link"
+              onClick={() => {
+                onKeep()
+                leave()
+              }}
+              data-testid="strategies-keep"
+            >
+              {copy.choose.keep}
+            </button>
+          ) : null}
+          <button type="submit" className="sign-btn" disabled={!pick} data-testid="strategies-continue">
+            {pick ? copy.choose.go(pick) : copy.choose.none}
+          </button>
+        </div>
+      </form>
+    ),
+    review: (current) =>
+      pick ? (
+        <div className="sg-review">
+          {heading(copy.review.title, current)}
+          <p className="sg-in d2">{reviewLine(pick, changes[pick])}</p>
+          <details className="sg-more sg-in d2">
+            <summary>{copy.review.changes}</summary>
+            <SplitTable rows={changes[pick]} locale="en" />
+          </details>
+          <p className="sg-cost sg-in d3" role="status">
+            {cost.state === 'ready' ? copy.review.cost(cost.usdc) : cost.state === 'loading' ? copy.review.costLoading : copy.review.costUnavailable}
+            {cost.state === 'unavailable' ? (
+              <button type="button" className="sg-link" onClick={onRetryCost}>
+                {copy.review.costRetry}
+              </button>
+            ) : null}
+          </p>
+          {error ? (
+            <p className="sg-error" role="alert">
+              {error}
+            </p>
+          ) : null}
+          <div className="sg-acts sg-in d3">
+            <button type="button" className="sign-btn" disabled={busy || cost.state !== 'ready'} onClick={() => void approve()} data-testid="strategies-approve">
+              {busy ? copy.review.approving : copy.review.approve}
+            </button>
+            <button type="button" className="sg-link" disabled={busy} onClick={() => go('choose')}>
+              {copy.review.back}
+            </button>
+          </div>
+        </div>
+      ) : null,
+    done: (current) => (
+      <div className="sg-title">
+        {heading(copy.done.title, current)}
+        <p className="sg-in d2">{copy.done.line}</p>
+        <div className="sg-go sg-in d3">
+          <button type="button" className="sign-btn" onClick={leave} data-testid="strategies-finish">
+            {copy.done.go}
+          </button>
+        </div>
+      </div>
+    ),
+  }
+
+  return (
+    <div className="sg-stage" data-scene={scene} data-pick={pick ?? 'none'} data-closing={closing || undefined} inert={closing}>
+      <button type="button" className="sg-close" onClick={leave} aria-label={copy.close}>
+        <svg width="16" height="16" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden="true">
+          <path d="M2 2l10 10M12 2L2 12" />
+        </svg>
+      </button>
+      <div className="sg-box">
+        <div aria-hidden="true">
+          <div className="sg-relief">
+            {RELIEF.map((d, i) => (
+              <svg key={i} viewBox="0 0 150 150">
+                <path d={d} />
+              </svg>
+            ))}
+          </div>
+          <Stone role="vault" shape="large" />
+          <Stone role="mix-large" shape="large" />
+          <Stone role="mix-small" shape="small" />
+          <Grains of="vault" n={7} />
+          <Grains of="mix" n={5} />
+          {scene === 'done' ? <img className="sg-seal" src={SEAL} width={64} height={64} alt="" /> : null}
+        </div>
+        {SCENES.map((s) =>
+          s === scene || s === leaving ? (
+            <div key={s} className="sg-words" data-words={s} data-out={s !== scene || undefined} inert={s !== scene}>
+              {words[s](s === scene)}
+            </div>
+          ) : null,
+        )}
+      </div>
+    </div>
+  )
+}
+
+/** The notice on Portfolio, in the place and the colour of the signature band. It asks for no signature: no lock. */
+export function StrategiesNotice({ onOpen, pos = null }: { onOpen: () => void; pos?: BannerPos | null }) {
+  const { kicker, sentence, sub, open } = copy.notice
+  return <SignBanner testid="strategies-notice" kicker={kicker} sentence={sentence} sub={sub} label={open} onSign={onOpen} btnTestid="strategies-open" pos={pos} icon={<path d="M11 19v-6M11 13 5 7M11 13l6-6M5 11V7h4M13 7h4v4" />} />
+}
