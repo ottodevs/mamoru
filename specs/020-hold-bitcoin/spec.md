@@ -88,17 +88,18 @@ withdraws, stops or chooses `100% vault`.
 - **HB-13** **A deposit is split 70 / 30 as it arrives; what was there is not touched.** 30 % of each deposit goes to `due` and the rest
   to the vault. Deposits are counted by whole block ranges, 10 minutes deep and with no unsettled operation in them, from the
   mark on; the mark and the sum are written together. A transfer at or below the mark never counts, whenever it is seen.
-  What was withdrawn after a deposit and before it is counted is taken off it first, never below zero. Harvested fees are not deposits.
+  What a withdrawal took from a deposit not counted yet (HB-14) comes off it once, when both are in. Harvested fees are not deposits.
   With idle USDC above the vault's floor, the review reads the deposits before it places it. What the scan skipped goes to the vault whole.
 - **HB-14** **A withdrawal takes from both sides in the proportion they have.** The held side is the cbBTC at the TWAP plus `due`; the
   other is the rest of the account, savings included, which leave first as today (SAV-R5). The held side's part
   of everything that leaves, fee included, comes from `due` first and then from selling cbBTC, as little as the signed
   minimum allows. The vault gives the rest. If one side cannot, the other covers it. A part below the sale floor comes from
   the vault. The owner sees the bitcoin to be sold before signing. What it takes from `due` counts when it confirms.
-  What fits in a deposit that is not counted yet comes whole from the USDC and the vault; only what is above it is split.
+  What fits in a deposit that is not counted yet comes whole from the USDC and the vault, and the operation says how much; only what is above it
+  is split.
   The account has one of these at a time: a buy, a sale, a withdrawal or a Stop. While one is unsettled no other is stored, and what
-  is not stored is not sent. If `due` changed for any reason, or a buy or a sale was stored, since a withdrawal or a Stop was prepared, or the check of HB-17
-  answers differently, it is not sent: the app prepares it again and the owner signs the new one.
+  is not stored is not sent. If `due` or the deposits not counted yet changed, or a buy or a sale was stored, since a withdrawal or a Stop was prepared, or the
+  check of HB-17 answers differently, it is not sent: the app prepares it again and the owner signs the new one.
 - **HB-15** No withdrawal sells more cbBTC than it needs. Before `due` is fixed, under `vault` or with the state in doubt (HB-17), it takes
   USDC and the vaults first and sells cbBTC only for what is missing. `savings` in the existing choice of source means what it means today and never sells cbBTC. The largest
   withdrawal offered counts the cbBTC at its signed minimum.
