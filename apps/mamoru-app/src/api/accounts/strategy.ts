@@ -92,7 +92,7 @@ export function strategyGate(operatorFetch: OperatorFetch) {
    * The policy and the guardian status are the operator's, read for this request. The security is counted as the Security
    * panel counts it (accounts/guardian.ts): a second passkey only when it approves on every Safe of the account.
    */
-  const mayChoose = async (c: Context<AppEnv>, row: AccountRow, choice: Choice, by: 'assertion' | 'transaction' = 'assertion'): Promise<{ credentialIds: string[]; owners: string[]; nonce: string } | Response> => {
+  const mayChoose = async (c: Context<AppEnv>, row: AccountRow, choice: Choice, by: 'assertion' | 'transaction' = 'assertion'): Promise<{ credentialIds: string[]; owners: string[] } | Response> => {
     // ST-02: `policy` is the version of otto/mamoru#618 and nothing else.
     if (choice.strategy === 'policy' && choice.policyId !== HOLD_POLICY) return notOffered(c)
     const [funding, guardian, passkeys, approvals, inForce] = await Promise.all([
@@ -125,7 +125,7 @@ export function strategyGate(operatorFetch: OperatorFetch) {
     if (inForce && inForce.strategy === choice.strategy && inForce.policy_id === choice.policyId && by === 'assertion') return apiError(c, 409, 'Your account already runs this strategy.', 'STRATEGY_IN_FORCE')
     // One passkey approves a choice, so it has to be enough to approve anything else.
     const credentialIds = security.threshold === 1 ? credentialsThatApprove(approvals, row, status.owners as Address[]) : []
-    return credentialIds.length ? { credentialIds, owners: status.owners, nonce: status.nonce } : cannotApprove(c)
+    return credentialIds.length ? { credentialIds, owners: status.owners } : cannotApprove(c)
   }
 
   /** Whether `a` is an approval of `challenge` by a passkey that may approve this choice: what is kept of it, or the refusal. */
@@ -168,9 +168,9 @@ export function strategyGate(operatorFetch: OperatorFetch) {
     return viewFrom(inForce!.results, kept!.results)
   }
 
-  /** Whether the owner approved any choice for the account after `since`. */
-  const approvedAfter = async (db: Db, row: AccountRow, since: Date): Promise<boolean> =>
-    !!(await db.prepare('SELECT 1 AS later FROM account_strategies WHERE account_key = ? AND env = ? AND approved_at > ? LIMIT 1').bind(keyOf(row), row.env, since.toISOString()).first())
+  /** Whether the owner approved any choice for the account after `since`: a time, or another choice. */
+  const approvedAfter = async (db: Db, row: AccountRow, since: Date | number): Promise<boolean> =>
+    !!(await db.prepare(`SELECT 1 AS later FROM account_strategies WHERE account_key = ? AND env = ? AND ${typeof since === 'number' ? 'id' : 'approved_at'} > ? LIMIT 1`).bind(keyOf(row), row.env, typeof since === 'number' ? since : since.toISOString()).first())
 
   return { offered, mayChoose, approved, approvedAfter, store }
 }

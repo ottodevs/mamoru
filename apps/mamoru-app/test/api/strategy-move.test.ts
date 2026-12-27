@@ -18,7 +18,6 @@ const G = (n: number) => `0x${n.toString(16).padStart(64, '0')}` as Hex
 let w: W
 let runs: string | null
 let recovery: number
-let nonce: string
 let money: unknown
 /** What happens while the operator has the transaction. */
 let meanwhile: (() => Promise<void>) | null
@@ -52,7 +51,6 @@ beforeEach(async () => {
   w = world()
   runs = V8
   recovery = 1
-  nonce = '3'
   money = undefined
   meanwhile = null
   bent = {}
@@ -68,7 +66,7 @@ beforeEach(async () => {
       return {
         status: 200,
         body: {
-          state: 'deployed', chainId: 8453, safe: c.ctx.address.toLowerCase(), owners: s.owners.map((x: Address) => x.toLowerCase()), threshold: '1', nonce, moduleEnabled: recovery > 0, guardians: recovery ? [`0x5a7e${'f1'.repeat(18)}`] : [],
+          state: 'deployed', chainId: 8453, safe: c.ctx.address.toLowerCase(), owners: s.owners.map((x: Address) => x.toLowerCase()), threshold: '1', nonce: '3', moduleEnabled: recovery > 0, guardians: recovery ? [`0x5a7e${'f1'.repeat(18)}`] : [],
           guardianThreshold: '1', recoveryNonce: '0', request: null, methods: { signing: s.owners.length, recovery, ok: true }, guardiansIndependent: true,
         },
       }
@@ -210,9 +208,19 @@ describe('the signature (S-05, S-08)', () => {
     const tx = await asked()
     w.pass(11 * 60_000)
     await refused(send(signed(K1, tx)), 409, 'STRATEGY_CHALLENGE_EXPIRED')
+    // The chain says it, whatever the operator does.
     const old = await asked()
-    nonce = '4'
+    w.chain[8453]!.nonce = 4n
     await refused(send(signed(K1, old)), 409, 'STRATEGY_CHALLENGE_EXPIRED')
+    await refused(ask(), 502, 'BUILD_MISMATCH')
+    expect(forwarded).toEqual([])
+  })
+  test('a guardian paused the account after it was prepared: the owner has not read that it ends it', async () => {
+    const tx = await asked()
+    w.pause(true)
+    await refused(send(signed(K1, tx)), 409, 'STRATEGY_CHALLENGE_EXPIRED')
+    w.enabled(null)
+    await refused(send(signed(K1, tx)), 503, 'STRATEGY_CHECK_UNAVAILABLE')
     expect(forwarded).toEqual([])
   })
 })
@@ -231,6 +239,27 @@ describe('the newest approval wins (ST-04, S-12)', () => {
     }
     expect((await send(signed(K1, tx))).status).toBe(200)
     expect(rows()).toHaveLength(1)
+    expect((await view()).choice).toMatchObject({ strategy: 'vault' })
+  })
+  test('nor when the block it was prepared at is ahead of this clock', async () => {
+    bent = { input: { validUntil: input().validUntil + 30 } }
+    const tx = await asked()
+    w.pass(5_000)
+    meanwhile = async () => {
+      w.pass(5_000)
+      expect((await vault()).status).toBe(200)
+    }
+    expect((await send(signed(K1, tx))).status).toBe(200)
+    expect((await view()).choice).toMatchObject({ strategy: 'vault' })
+  })
+  test('one that may never have left is not sent again after another choice', async () => {
+    const tx = await asked()
+    submitted = new Error('timeout')
+    expect((await send(signed(K1, tx))).status).toBe(503)
+    w.pass(1_000)
+    expect((await vault()).status).toBe(200)
+    const r = await send(signed(K1, tx))
+    expect([r.status, r.body.code, forwarded.length]).toEqual([409, 'STRATEGY_CHALLENGE_EXPIRED', 1])
     expect((await view()).choice).toMatchObject({ strategy: 'vault' })
   })
   test('a transaction prepared before another choice is not sent after it', async () => {
@@ -296,9 +325,9 @@ describe('what the operator says decides whether it is a choice', () => {
     w.fail(null)
     expect(rows()).toEqual([])
   })
-  test('one failure of the database is tried again', async () => {
+  test('two failures of the database are tried again', async () => {
     const tx = await asked()
-    w.fail(/INSERT INTO account_strategies/, 1)
+    w.fail(/INSERT INTO account_strategies/, 2)
     expect((await send(signed(K1, tx))).status).toBe(200)
     expect(rows()).toHaveLength(1)
   })
