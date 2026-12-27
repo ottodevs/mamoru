@@ -154,8 +154,9 @@ try {
     const s = randomBytes(1)[0]! & 1 ? P256_N - a.s : a.s
     return { prepareId: t.prepareId, authenticatorData: Buffer.from(a.authenticatorData.slice(2), 'hex').toString('base64url'), clientDataJSON: Buffer.from(a.clientDataJSON).toString('base64url'), signature: Buffer.from(der(a.r, s)).toString('base64url') }
   }
-  async function ownerAction(kind: 'activate' | 'transfer' | 'stop' | 'strategy-move', body?: unknown): Promise<void> {
-    const prep = await call<OwnerTxToSign | TransferPlan>('POST', `${kind}/prepare`, body)
+  /** `ready`: one prepared before. A second one left unsigned would hold the reviews until it expires. */
+  async function ownerAction(kind: 'activate' | 'transfer' | 'stop' | 'strategy-move', body?: unknown, ready?: { status: number; json: OwnerTxToSign }): Promise<void> {
+    const prep = ready ?? (await call<OwnerTxToSign | TransferPlan>('POST', `${kind}/prepare`, body))
     if (prep.status !== 200) throw new Error(`E2E FAILED: ${kind}/prepare ${prep.status} ${JSON.stringify(prep.json)}`)
     const res = await call<OpView>('POST', kind, browserSign('ownerTx' in prep.json ? prep.json.ownerTx : prep.json))
     if (res.status !== 200) throw new Error(`E2E FAILED: ${kind} ${res.status} ${JSON.stringify(res.json)}`)
@@ -243,7 +244,7 @@ try {
   if (prep.status !== 200) throw new Error(`E2E FAILED: strategy-move/prepare ${prep.status} ${JSON.stringify(prep.json)}`)
   check(buildStrategyMove(prep.json.strategyMove!, baseRegistry).safeTxHash === prep.json.safeTxHash, 'the shared builder gives the hash the owner signs')
   for (const line of prep.json.summary) log(`     ${line}`)
-  await ownerAction('strategy-move', { policyId: V9 })
+  await ownerAction('strategy-move', { policyId: V9 }, prep)
   check(policy() === V9, `it runs ${policy()}`)
   const early = await until_('v9 leaves the pools', (h) => h.pools.length === 0)
   await reviews(5)
