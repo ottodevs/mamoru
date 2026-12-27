@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { hexToBytes, type Hex } from 'viem'
 import type { Address, OwnerTxToSign, StrategyMoveInput, StrategyView } from '@mamoru/domain'
 import { buildStrategyMove, PAUSE_ENDS_LINE, strategyMoveLines } from '@mamoru/account/strategy-move'
@@ -44,6 +44,10 @@ const refused = async (r: Promise<{ status: number; body: Record<string, unknown
   const { status: s, body } = await r
   expect([s, body.code]).toEqual([status, code])
   expect(rows()).toEqual([])
+}
+const vault = async () => {
+  const v = (await w.post('/strategy/challenge', { strategy: 'vault' })).body as unknown as { challenge: string; token: string }
+  return w.post('/strategy', { strategy: 'vault', token: v.token, ...assertion(K1, v.challenge) })
 }
 const HOLD = { id: 1, strategy: 'policy', policyId: V9 }
 
@@ -219,6 +223,10 @@ describe('the signature (S-05, S-08)', () => {
     const tx = await asked()
     w.pause(true)
     await refused(send(signed(K1, tx)), 409, 'STRATEGY_CHALLENGE_EXPIRED')
+    w.pause(false)
+    // Nor of a session that came after it, and that it would leave there.
+    w.enabled([G(100), G(101), G(102)])
+    await refused(send(signed(K1, tx)), 409, 'STRATEGY_CHALLENGE_EXPIRED')
     w.enabled(null)
     await refused(send(signed(K1, tx)), 503, 'STRATEGY_CHECK_UNAVAILABLE')
     expect(forwarded).toEqual([])
@@ -226,10 +234,6 @@ describe('the signature (S-05, S-08)', () => {
 })
 
 describe('the newest approval wins (ST-04, S-12)', () => {
-  const vault = async () => {
-    const v = (await w.post('/strategy/challenge', { strategy: 'vault' })).body as unknown as { challenge: string; token: string }
-    return w.post('/strategy', { strategy: 'vault', token: v.token, ...assertion(K1, v.challenge) })
-  }
   test('`100% vault` approved while the operator had not answered stays the choice', async () => {
     const tx = await asked()
     w.pass(5_000)
@@ -241,9 +245,14 @@ describe('the newest approval wins (ST-04, S-12)', () => {
     expect(rows()).toHaveLength(1)
     expect((await view()).choice).toMatchObject({ strategy: 'vault' })
   })
-  test('nor when the block it was prepared at is ahead of this clock', async () => {
-    bent = { input: { validUntil: input().validUntil + 30 } }
+  test('nor when the block it was prepared at is ahead of this clock: the answer waits for it', async () => {
+    const { validUntil } = input()
+    bent = { input: { validUntil: validUntil + 6 } }
+    await refused(ask(), 502, 'BUILD_MISMATCH')
+    bent = { input: { validUntil: validUntil + 1 } }
+    const asking = performance.now()
     const tx = await asked()
+    expect(performance.now() - asking).toBeGreaterThan(990)
     w.pass(5_000)
     meanwhile = async () => {
       w.pass(5_000)
@@ -317,18 +326,39 @@ describe('what the operator says decides whether it is a choice', () => {
       expect(rows()).toHaveLength(i + 1)
     }
   })
-  test('a choice that could not be stored does not hide that the transaction was sent', async () => {
-    const tx = await asked()
-    w.fail(/INSERT INTO account_strategies/)
-    const r = await send(signed(K1, tx))
-    expect([r.status, r.body.opId]).toEqual([200, 'own-1'])
-    w.fail(null)
-    expect(rows()).toEqual([])
-  })
-  test('two failures of the database are tried again', async () => {
-    const tx = await asked()
-    w.fail(/INSERT INTO account_strategies/, 2)
-    expect((await send(signed(K1, tx))).status).toBe(200)
-    expect(rows()).toHaveLength(1)
+  describe('a database that does not write', () => {
+    // The waits of the Worker, a hundred times shorter.
+    const real = globalThis.setTimeout
+    beforeEach(() => void (globalThis.setTimeout = ((f: () => void, ms?: number) => real(f, (ms ?? 0) / 100)) as typeof setTimeout))
+    afterEach(() => void (globalThis.setTimeout = real))
+    test('does not hide that the transaction was sent, and is asked again after the answer', async () => {
+      const tx = await asked()
+      w.fail(/INSERT INTO account_strategies/, 4)
+      const r = await send(signed(K1, tx))
+      expect([r.status, r.body.opId, rows().length]).toEqual([200, 'own-1', 0])
+      await Bun.sleep(400)
+      expect(rows()).toHaveLength(1)
+    })
+    test('a choice made meanwhile stays the choice', async () => {
+      const tx = await asked()
+      w.fail(/INSERT INTO account_strategies/, 3)
+      expect((await send(signed(K1, tx))).status).toBe(200)
+      w.pass(1_000)
+      expect((await vault()).status).toBe(200)
+      await Bun.sleep(400)
+      expect(rows()).toHaveLength(1)
+      expect((await view()).choice).toMatchObject({ strategy: 'vault' })
+    })
+    test('for good leaves the strategy there was, with an alert', async () => {
+      const alerts = spyOn(console, 'error')
+      const tx = await asked()
+      w.fail(/INSERT INTO account_strategies/)
+      expect((await send(signed(K1, tx))).status).toBe(200)
+      await Bun.sleep(400)
+      w.fail(null)
+      expect([rows(), (await view()).choice]).toEqual([[], null])
+      expect(alerts.mock.calls.flat().filter((x) => String(x).startsWith('[alert] strategy-move'))).toHaveLength(1)
+      alerts.mockRestore()
+    })
   })
 })

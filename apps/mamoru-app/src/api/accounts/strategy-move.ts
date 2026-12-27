@@ -28,6 +28,8 @@ import { HOLD_POLICY, notOffered, strategyGate, used, type Choice } from './stra
 const BASE = 8453
 /** How far from now a prepared validity may start: the operator counts from the block it read. */
 const CLOCK_SLACK_S = 600
+/** How far ahead of this clock its block may be: about two blocks. */
+const BLOCK_AHEAD_MS = 5_000
 const CHOICE = { strategy: 'policy', policyId: HOLD_POLICY } satisfies Choice
 
 const objectOf = (text: string): Record<string, unknown> | null => {
@@ -72,9 +74,20 @@ function nothingSent(answer: { status: number; text: string }): boolean {
   return typeof code === 'string' && code !== 'OPERATOR_ERROR'
 }
 
-const expired = (c: Context<AppEnv>) => apiError(c, 409, 'This approval expired. Nothing changed. Approve it again.', 'STRATEGY_CHALLENGE_EXPIRED')
-/** A choice whose transaction may be on its way is written again after each of these before it is given up. */
-const STORE_AGAIN_MS = [300, 1_500]
+/** It may be one that already ran, sent twice: it does not say that nothing changed. */
+const expired = (c: Context<AppEnv>) => apiError(c, 409, 'This approval expired. Check your strategy before you approve again.', 'STRATEGY_CHALLENGE_EXPIRED')
+
+/** A choice whose transaction may be on its way is written after each of these waits, until one works: these while the owner waits, */
+const STORE_MS = [0, 300, 1_500]
+/** and these once they have their answer, within the 30 seconds a Worker has left then. */
+const STORE_LATER_MS = [5_000, 15_000]
+const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+
+/** The sessions on the Safe that this approval does not take away: they would go on under the limits of another strategy. */
+const leftBy = (input: StrategyMoveInput, enabled: readonly Hex[]): number => {
+  const revoked = new Set(input.revokes.map((id) => id.toLowerCase()))
+  return enabled.filter((id) => !revoked.has(id.toLowerCase())).length
+}
 
 export function strategyMoveGuards(operatorFetch: OperatorFetch): { prepare: ForwardGuard; submit: ForwardGuard } {
   const { offered, mayChoose, approved, approvedAfter, store } = strategyGate(operatorFetch)
@@ -105,15 +118,17 @@ export function strategyMoveGuards(operatorFetch: OperatorFetch): { prepare: For
       if (typeof tx.safeTxHash !== 'string' || tx.safeTxHash.toLowerCase() !== m.hash) return refused(c, row, 'hash')
       const limits = limitsOf(m.input, Math.floor(c.var.now().getTime() / 1000))
       if (limits) return refused(c, row, limits)
+      // The submit tells what the owner chose after this from its block's time, so that time has to be behind the answer.
+      const ahead = preparedAt(m.input) * 1000 - c.var.now().getTime()
+      if (ahead > BLOCK_AHEAD_MS) return refused(c, row, 'clock')
+      if (ahead > 0) await wait(ahead)
       const said = summaryMismatch(tx.summary, strategyMoveLines(m.input, registryFor(BASE)))
       if (said) return refused(c, row, said)
-      // A session it left on the Safe would go on under limits of another strategy, whoever holds it; and a guardian's
-      // pause ends with this approval, so the owner reads it before signing.
+      // No session is left, whoever holds it. A guardian's pause ends with this approval, so the owner reads it before signing.
       const read = await chainOf(c, row)
       if (read instanceof Response) return read
       if (m.input.safeNonce !== read.nonce) return refused(c, row, 'nonce')
-      const revoked = new Set(m.input.revokes.map((id) => id.toLowerCase()))
-      const left = read.enabled.filter((id) => !revoked.has(id.toLowerCase())).length
+      const left = leftBy(m.input, read.enabled)
       if (left) return refused(c, row, `${left} enabled session(s) not revoked`)
       return read.paused === !!m.input.pauseEnds ? null : refused(c, row, `paused ${read.paused}, and it says otherwise`)
     }
@@ -142,21 +157,33 @@ export function strategyMoveGuards(operatorFetch: OperatorFetch): { prepare: For
     if (await approvedAfter(db, row, since)) return expired(c)
     const read = await chainOf(c, row)
     if (read instanceof Response) return read
-    if (m.input.safeNonce !== read.nonce || read.paused !== !!m.input.pauseEnds) return expired(c)
+    if (m.input.safeNonce !== read.nonce || read.paused !== !!m.input.pauseEnds || leftBy(m.input, read.enabled)) return expired(c)
     const proof = await approved(c, row, a, b64url(hexToBytes(m.hash)), may)
     if (proof instanceof Response) return proof
     return async (answer) => {
       if (answer && nothingSent(answer)) return null
       // Taken, or nobody can say: the owner chose it, and until the account runs it nothing is bought (HB-16). The answer
-      // stays the operator's. With the row lost, the owner chooses again with one more approval once the account is there.
-      for (const again of [...STORE_AGAIN_MS, null]) {
-        try {
-          if (!(await store(db, row, CHOICE, { kind: 'transaction', id: m.hash, json: { transaction: m.input, ...proof } }, now, since))) console.warn(`strategy-move: ${row.account_key} approved another choice meanwhile: that one stays`)
-          break
-        } catch (e) {
-          console.error(`strategy-move: the choice of ${row.account_key} was not stored, ${again === null ? 'given up' : `again in ${again} ms`}: ${e instanceof Error ? e.message : String(e)}`)
-          if (again !== null) await new Promise((r) => setTimeout(r, again))
+      // stays the operator's.
+      const written = async (waits: readonly number[]): Promise<boolean> => {
+        for (const ms of waits) {
+          if (ms) await wait(ms)
+          try {
+            const view = await store(db, row, CHOICE, { kind: 'transaction', id: m.hash, json: { transaction: m.input, ...proof } }, now, since)
+            if (!view) console.warn(`strategy-move: ${row.account_key} approved another choice meanwhile: that one stays`)
+            return true
+          } catch (e) {
+            console.error(`strategy-move: the choice of ${row.account_key} was not stored: ${e instanceof Error ? e.message : String(e)}`)
+          }
         }
+        return false
+      }
+      if (await written(STORE_MS)) return null
+      // Lost for good, the account keeps the strategy it had, buys no bitcoin, and its owner chooses again (ST-03).
+      const later = written(STORE_LATER_MS).then((ok) => ok || console.error(`[alert] strategy-move: ${row.account_key} signed ${CHOICE.policyId} and the choice was never stored: its owner has to choose again`))
+      try {
+        c.executionCtx.waitUntil(later)
+      } catch {
+        // No ExecutionContext in this runtime (e.g. tests): it runs detached.
       }
       return null
     }
