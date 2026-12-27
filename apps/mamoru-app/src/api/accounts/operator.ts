@@ -109,7 +109,14 @@ const tooLarge = (c: Context) => apiError(c, 413, 'Request body too large.', 'BO
  */
 const operatorFailed = (status: number) => status >= 500
 
-export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFunding, remoteRegistry: RemoteRegistry = defaultRemoteRegistry) {
+/**
+ * otto/mamoru#618 (strategy-move.ts): a check of its own around a request forwarded like any other. It gives a refusal, before
+ * the operator is called, or what to do with the operator's answer (null: none came): another answer in its place, or null
+ * to pass it on.
+ */
+export type ForwardGuard = (c: Context<AppEnv>, row: AccountRow, body: string) => Promise<Response | ((answer: { status: number; text: string } | null) => Promise<Response | null>)>
+
+export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFunding, remoteRegistry: RemoteRegistry = defaultRemoteRegistry, guards?: { strategyMove: { prepare: ForwardGuard; submit: ForwardGuard } }) {
   const routes = new Hono<AppEnv>()
 
   /**
@@ -459,7 +466,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     return gateTier(body, tierAllowed(row.chain_id, flag))
   }
 
-  const forwardWith = (opts: { /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
+  const forwardWith = (opts: { guard?: ForwardGuard; /** otto/mamoru#202: this route forwards to the operator's transfer prepare. */ tierGate?: boolean; timeoutMs?: (c: Context<AppEnv>, row: AccountRow) => number; fallback?: (c: Context<AppEnv>, row: AccountRow) => Promise<Response | null> } = {}) => async (c: Context<AppEnv>) => {
     const session = await c.var.auth.current(c)
     if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
     const accountKey = c.req.param('accountKey') ?? ''
@@ -487,6 +494,8 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const env = c.env
     const operatorUrl = operatorUrlFor(env, row.chain_id)
     if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return unavailable(c)
+    const then = await opts.guard?.(c, row, body)
+    if (then instanceof Response) return then
     // otto/mamoru#613 (spec 018 RC-02, RC-07): a prepare is for the passkey that will approve it, a submit for the one it
     // names. With the flag off neither says anything and this is one call, as before.
     const approvals = method === 'POST' ? await approvalsOf(c, row, 'owner') : null
@@ -521,7 +530,7 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const approver = preparing ? undefined : approverNamed(c, approvals, approvals ? credentialNamed(body) : undefined)
     if (approver instanceof Response) return approver
     const { r, by } = preparing ? await prepareFor(approvals, send) : { r: await send(approver), by: null }
-    if (r instanceof Response) return r
+    if (r instanceof Response) return (await then?.(null)) ?? r
     if (opts.fallback && operatorFailed(r.status)) {
       const answer = await opts.fallback(c, row)
       if (answer) return answer
@@ -535,6 +544,8 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
       const refused = await checkBuilt(c, row, c.req.path, r.text)
       if (refused) return refused
     }
+    const instead = await then?.(r)
+    if (instead) return instead
     const out = await answerWithCredentials(c, approvals, by, r)
     return new Response(out.text, { status: out.status, headers: { 'content-type': out.type, 'cache-control': 'no-store' } })
   }
@@ -549,6 +560,10 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
   for (const action of ['activate', 'transfer', 'stop', 'renew', 'bridge-out', 'eth-convert', 'migrate-v4', 'ethereum-sibling', 'return-home', 'monad-sell']) {
     routes.post(`/:accountKey/${action}/prepare`, action === 'transfer' ? transferPrepare : forward)
     routes.post(`/:accountKey/${action}`, forward)
+  }
+  if (guards) {
+    routes.post('/:accountKey/strategy-move/prepare', forwardWith({ guard: guards.strategyMove.prepare }))
+    routes.post('/:accountKey/strategy-move', forwardWith({ guard: guards.strategyMove.submit }))
   }
   return routes
 }

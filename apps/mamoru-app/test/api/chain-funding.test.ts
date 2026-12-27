@@ -164,6 +164,9 @@ describe('the Worker maths is the operator maths', () => {
     const tokens = { USDC: 12_000_000n, cbBTC: 20_000n, WETH: 10n ** 15n, EURC: 0n, USDT: 1_500_000n, JPYT: 0n }
     const prices = Object.fromEntries(Object.entries(PRICES).map(([k, v]) => [k, { sqrtPriceX96: v, tick: tickOf(v) }]))
     expect(idleTokens(tokens, prices, reg)).toEqual(operatorIdleTokens({ tokens, prices } as never, reg))
+    // otto/mamoru#618: the token held on purpose, and only it, is marked the same way by both.
+    expect(idleTokens(tokens, prices, reg, 'cbBTC')).toEqual(operatorIdleTokens({ tokens, prices } as never, reg, 'cbBTC'))
+    expect(idleTokens(tokens, prices, reg, 'cbBTC').filter((t) => t.held).map((t) => t.token)).toEqual(['cbBTC'])
   })
 
   test('a position below its range is all token0, above it all token1; tokensOwed is added on top', () => {
@@ -442,6 +445,19 @@ describe('funding from the chain: what counts', () => {
     snapshot(h, owner, [])
     const f = (await (await funding(h, cookie, owner.accountKey)).json()) as FundingView
     expect(f.chainRead).toEqual({ positions: 'listed', listedAt: '2026-10-07T09:20:00.000Z', capKnown: false })
+  })
+
+  test('the bitcoin its last snapshot said it holds on purpose is not idle here either (otto/mamoru#618)', async () => {
+    const node = chain({ balances: { USDC: 1_000_000n, cbBTC: 3_000_000n } })
+    const { h } = setup({ node })
+    const { cookie, owner } = await onboard(h)
+    snapshot(h, owner, [])
+    h.db.raw
+      .query("INSERT INTO account_worked_samples (chain_id, account_key, read_at, t_s, pool, value_usd, in_range) VALUES (8453, ?, '2026-10-07T09:20:00.000Z', 1, 'hold:cbBTC', 1, 1)")
+      .run(owner.accountKey)
+    const f = (await (await funding(h, cookie, owner.accountKey)).json()) as FundingView
+    expect(f.idle!.map((t) => [t.token, t.held])).toEqual([['USDC', undefined], ['cbBTC', true]])
+    expect(f.chainRead!.positions).toBe('listed')
   })
 
   test('the snapshot of another address is not used', async () => {

@@ -14,7 +14,7 @@ import { settleRemoval } from '../../src/api/accounts/owner-removal.ts'
 import { readOpsFlagState } from '../../src/api/ops-flags.ts'
 import type { AccountRow } from '../../src/api/accounts/store.ts'
 import { register } from './helpers.ts'
-import { approval, K1, K2, K3, SHARED, world } from './second-passkey-world.ts'
+import { approval, K1, K2, K3, preparedMove, SHARED, world } from './second-passkey-world.ts'
 
 // otto/mamoru#613 (spec 018 RC-02, RC-05, RC-07, RC-08), behind second_passkey_live and approve_any_passkey: an approval
 // names its credential, the Worker turns it into that passkey's key, and a prompt asks only for the ones that can approve.
@@ -622,6 +622,13 @@ describe('every route that asks for or sends an owner approval takes any passkey
     walletBackup(w)
     w.chain[1] = { owners: [K2.proxy], nonce: 0n }
   }
+  /** An account that may choose `70 / 30`, and an operator that prepares it (strategy-move.test.ts has the rest). */
+  const choosing = (w: W) => {
+    w.flag('strategies')
+    w.enabled([])
+    w.answer((c) => (c.path === '/funding' ? { status: 200, body: { approval: { policyId: 'conservador-live-v8' } } } : c.path === '/strategy-move/prepare' ? { status: 200, body: preparedMove(w.address, w.now()) } : null))
+    return { policyId: 'conservador-live-v9' }
+  }
   const both2 = (path: string): Record<string, Drive> => ({ [`${path}/prepare`]: (w, hint) => w.post(`${path}/prepare`, { to: TO, amountUsdc: '1' }, { hint }), [path]: (w) => w.post(path, named) })
   const APPROVALS: Record<string, Drive> = {
     ...Object.assign({}, ...['/activate', '/transfer', '/stop', '/renew', '/bridge-out', '/eth-convert', '/migrate-v4', '/ethereum-sibling', '/return-home', '/monad-sell', '/guardian/cancel'].map(both2)),
@@ -649,6 +656,11 @@ describe('every route that asks for or sends an owner approval takes any passkey
     '/guardian/remote': (w) => (withFile(w), w.post('/guardian/remote', { signature: `0x${'ab'.repeat(65)}`, credentialId: K2.credentialId })),
     '/guardian/remove/prepare': (w, hint) => (walletBackup(w), w.post('/guardian/remove/prepare', { guardian: FILE }, { hint })),
     '/guardian/remove': (w) => w.post('/guardian/remove', named),
+    '/strategy-move/prepare': (w, hint) => w.post('/strategy-move/prepare', choosing(w), { hint }),
+    '/strategy-move': async (w, hint) => {
+      const p = await w.post('/strategy-move/prepare', choosing(w), { hint })
+      return w.post('/strategy-move', { ...approval(K2, p.body), strategyMove: p.body.strategyMove })
+    },
   }
   /** No owner approval: what is asked or sent there, instead. */
   const NONE: Record<string, string> = {

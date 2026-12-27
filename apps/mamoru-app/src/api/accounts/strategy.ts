@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono'
 import type { Address, FundingView, StrategyChallenge, StrategyChoiceView, StrategyView } from '@mamoru/domain'
 import { accountSecurity, type SecurityStatus } from '@mamoru/account/security'
-import { conservadorLiveV7, conservadorLiveV8, strategyCovers } from '@mamoru/policy'
+import { conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, strategyCovers, V9_CHOSEN_FROM } from '@mamoru/policy'
 import type { AppEnv } from '../context.ts'
 import type { Db } from '../env.ts'
 import { accountNotFound, apiError } from '../errors.ts'
@@ -9,7 +9,7 @@ import { accountFlagsFor } from '../ops-flags.ts'
 import { SLEEVE_KEY } from '../onboarding/account.ts'
 import { ownedSleeve } from '../sleeves.ts'
 import { b64url, issueChallenge, openChallenge } from '../auth/challenge.ts'
-import { assertionOf, readBody, verifyOwner } from '../auth/owner-assertion.ts'
+import { assertionOf, readBody, verifyOwner, type AssertionBody } from '../auth/owner-assertion.ts'
 import { site } from '../auth/routes.ts'
 import { signerOf, signingKey } from '../auth/signer.ts'
 import { sha256 } from '../auth/webauthn.ts'
@@ -31,9 +31,12 @@ import type { AccountRow } from './store.ts'
 
 const BASE = 8453
 /** ST-02: the policies `100% vault` is offered on, those that hold Stable in vaults. */
-const OFFERED_ON: ReadonlySet<string> = new Set([conservadorLiveV7, conservadorLiveV8].filter(strategyCovers).map((p) => p.policyId))
+const OFFERED_ON: ReadonlySet<string> = new Set([conservadorLiveV7, conservadorLiveV8, conservadorLiveV9].filter(strategyCovers).map((p) => p.policyId))
 
-type Choice = { strategy: 'vault'; policyId: null } | { strategy: 'policy'; policyId: string }
+/** The policy `70 / 30` is (otto/mamoru#618), the only one a choice may name. */
+export const HOLD_POLICY = conservadorLiveV9.policyId
+
+export type Choice = { strategy: 'vault'; policyId: null } | { strategy: 'policy'; policyId: string }
 
 /** The choice a body names, or null when it names none. A policy is only an id here: whether it is offered is decided later. */
 function choiceOf(body: Record<string, unknown>): Choice | null {
@@ -61,32 +64,21 @@ const keptIn = (db: Db, row: AccountRow) => db.prepare('SELECT kept_at FROM acco
 const viewFrom = ([choice]: unknown[], [kept]: unknown[]): StrategyView => ({ choice: choice ? viewOf(choice as ChoiceRow) : null, keptPools: !!kept })
 
 const badRequest = (c: Context) => apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
-const notOffered = (c: Context) => apiError(c, 409, 'This strategy is not available for your account.', 'STRATEGY_NOT_OFFERED')
-const used = (c: Context) => apiError(c, 409, 'This approval was already used.', 'STRATEGY_CHALLENGE_USED')
+export const notOffered = (c: Context) => apiError(c, 409, 'This strategy is not available for your account.', 'STRATEGY_NOT_OFFERED')
+export const used = (c: Context) => apiError(c, 409, 'This approval was already used.', 'STRATEGY_CHALLENGE_USED')
 const sameOwners = (a: readonly string[], b: readonly string[]): boolean => [...a].map((o) => o.toLowerCase()).sort().join() === [...b].map((o) => o.toLowerCase()).sort().join()
 const noStore = { 'cache-control': 'no-store' }
 
-export function strategyRoutes(operatorFetch: OperatorFetch) {
-  const routes = new Hono<AppEnv>()
-
-  /** The signed-in owner's account for the path's key, or a response that says why not. */
-  const ownRow = async (c: Context<AppEnv>): Promise<AccountRow | Response> => {
-    const session = await c.var.auth.current(c)
-    if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
-    const accountKey = c.req.param('accountKey') ?? ''
-    if (!SLEEVE_KEY.test(accountKey)) return accountNotFound(c)
-    const row = await ownedSleeve(c, session.userId, accountKey)
-    if (!row) return accountNotFound(c)
-    c.set('accountKey', row.account_key)
-    return row
-  }
-
-  /** ST-16: that account, while the flag covers it. It is the Base account: a strategy is of one Safe, and never of a Monad sleeve. */
-  const offeredRow = async (c: Context<AppEnv>): Promise<AccountRow | Response> => {
-    const row = await ownRow(c)
-    if (row instanceof Response) return row
+/**
+ * What every choice goes through, with an assertion (below) or with the signed transaction of the first `70 / 30`
+ * (strategy-move.ts): whether the account is offered one, whether it may make this one now, whether its owner approved it,
+ * and the row it becomes.
+ */
+export function strategyGate(operatorFetch: OperatorFetch) {
+  /** ST-16: the flag covers the account. It is the Base account: a strategy is of one Safe, and never of a Monad sleeve. */
+  const offered = async (c: Context<AppEnv>, row: AccountRow): Promise<boolean> => {
     const flags = await accountFlagsFor(c.env.DB, ['strategies'], { accountKey: row.account_key, address: row.address, env: row.env })
-    return flags.strategies && row.chain_id === BASE && !row.remote_json ? row : notOffered(c)
+    return !!flags.strategies && row.chain_id === BASE && !row.remote_json
   }
 
   /**
@@ -94,9 +86,9 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
    * The policy and the guardian status are the operator's, read for this request. The security is counted as the Security
    * panel counts it (accounts/guardian.ts): a second passkey only when it approves on every Safe of the account.
    */
-  const mayChoose = async (c: Context<AppEnv>, row: AccountRow, choice: Choice): Promise<{ credentialIds: string[]; owners: string[] } | Response> => {
-    // ST-02: `policy` is the version of otto/mamoru#618 and nothing else; there is none yet.
-    if (choice.strategy !== 'vault') return notOffered(c)
+  const mayChoose = async (c: Context<AppEnv>, row: AccountRow, choice: Choice, by: 'assertion' | 'transaction' = 'assertion'): Promise<{ credentialIds: string[]; owners: string[] } | Response> => {
+    // ST-02: `policy` is the version of otto/mamoru#618 and nothing else.
+    if (choice.strategy === 'policy' && choice.policyId !== HOLD_POLICY) return notOffered(c)
     const [funding, guardian, passkeys, approvals] = await Promise.all([
       operatorGet(c, operatorFetch, row, 'funding') as Promise<Partial<FundingView> | null>,
       operatorGet(c, operatorFetch, row, 'guardian'),
@@ -105,7 +97,10 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
     ])
     if (!funding) return apiError(c, 503, 'Mamoru could not read your account just now. Nothing changed. Try again.', 'OPERATOR_UNAVAILABLE')
     // Not running, or on a policy with no vault: nothing would carry the choice out.
-    if (!OFFERED_ON.has(funding.approval?.policyId ?? '')) return notOffered(c)
+    const runs = funding.approval?.policyId ?? ''
+    if (!OFFERED_ON.has(runs)) return notOffered(c)
+    // `70 / 30` takes the signed transaction that puts the account on its policy, and an assertion once it runs it.
+    if (choice.strategy === 'policy' && !(by === 'transaction' ? V9_CHOSEN_FROM.has(runs) : runs === HOLD_POLICY)) return notOffered(c)
 
     const unread = () => apiError(c, 503, 'Mamoru could not check the ways back into your account just now. Nothing changed. Try again.', 'STRATEGY_SECURITY_NOT_READ')
     if (!guardian) return unread()
@@ -121,6 +116,66 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
     // One passkey approves a choice, so it has to be enough to approve anything else.
     const credentialIds = security.threshold === 1 ? credentialsThatApprove(approvals, row, status.owners as Address[]) : []
     return credentialIds.length ? { credentialIds, owners: status.owners } : cannotApprove(c)
+  }
+
+  /** Whether `a` is an approval of `challenge` by a passkey that may approve this choice: what is kept of it, or the refusal. */
+  const approved = async (c: Context<AppEnv>, row: AccountRow, a: AssertionBody, challenge: string, may: { credentialIds: string[]; owners: string[] }): Promise<Record<string, unknown> | Response> => {
+    if (!may.credentialIds.includes(a.credentialId)) return cannotApprove(c)
+    const db = c.env.DB
+    const { origin, rpId } = site(c)
+    // The same credential, as a sign-in reads it: its key, its counter, and the Safe's owners as two providers say now.
+    const { signer, unread } = await signerOf(c, a.credentialId)
+    const notRead = () => apiError(c, 503, 'Mamoru could not read who approves for your account just now. Nothing changed. Try again.', 'SIGNER_NOT_READ')
+    if (unread) return notRead()
+    if (!signer || signer.row.account_key !== row.account_key) return cannotApprove(c)
+    // The ways back in were counted on the operator's owners: they must be these too.
+    if (!signer.seen || !sameOwners(signer.seen.owners, may.owners)) return notRead()
+    const { why } = await verifyOwner(db, a, { challenge, origin, rpId }, signer.row, signingKey(db, signer, true))
+    if (why) {
+      console.warn(`strategy: approval refused for ${row.account_key}: ${why}`)
+      return apiError(c, 400, 'Mamoru could not check this approval. Nothing changed. Try again.', 'STRATEGY_PROOF_REFUSED')
+    }
+    // What was checked, as it came.
+    return { rpId, passkey: { kind: signer.kind, credentialId: a.credentialId, x: signer.x, y: signer.y }, authenticatorData: b64url(a.authenticatorData), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(a.signature) }
+  }
+
+  /** The choice, written and read back in one transaction. Null: its proof is already a choice, and nothing was written (`proof_id` is unique). */
+  const store = async (db: Db, row: AccountRow, choice: Choice, proof: { kind: 'assertion' | 'transaction'; id: string; json: Record<string, unknown> }, at: Date): Promise<StrategyView | null> => {
+    const write = db
+      .prepare(
+        `INSERT INTO account_strategies (account_key, env, strategy, policy_id, approved_at, proof_kind, proof_id, proof_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(proof_id) DO NOTHING RETURNING id`,
+      )
+      .bind(keyOf(row), row.env, choice.strategy, choice.policyId, at.toISOString(), proof.kind, proof.id, JSON.stringify(proof.json))
+    const [made, inForce, kept] = await db.batch([write, choiceIn(db, row), keptIn(db, row)])
+    if (!made!.results.length) return null
+    console.log(`strategy: ${row.account_key} (${row.env}) chose ${choice.policyId ?? choice.strategy} by ${proof.kind}, choice ${(made!.results[0] as { id: number }).id}`)
+    return viewFrom(inForce!.results, kept!.results)
+  }
+
+  return { offered, mayChoose, approved, store }
+}
+
+export function strategyRoutes(operatorFetch: OperatorFetch) {
+  const routes = new Hono<AppEnv>()
+  const { offered, mayChoose, approved, store } = strategyGate(operatorFetch)
+
+  /** The signed-in owner's account for the path's key, or a response that says why not. */
+  const ownRow = async (c: Context<AppEnv>): Promise<AccountRow | Response> => {
+    const session = await c.var.auth.current(c)
+    if (!session) return apiError(c, 401, 'Sign in first.', 'AUTH_REQUIRED')
+    const accountKey = c.req.param('accountKey') ?? ''
+    if (!SLEEVE_KEY.test(accountKey)) return accountNotFound(c)
+    const row = await ownedSleeve(c, session.userId, accountKey)
+    if (!row) return accountNotFound(c)
+    c.set('accountKey', row.account_key)
+    return row
+  }
+
+  /** That account, when it is offered a choice. */
+  const offeredRow = async (c: Context<AppEnv>): Promise<AccountRow | Response> => {
+    const row = await ownRow(c)
+    return row instanceof Response || (await offered(c, row)) ? row : notOffered(c)
   }
 
   // What the account chose, whatever the flag says: turning it off changes nothing an account runs.
@@ -176,33 +231,11 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
     if (await db.prepare('SELECT 1 AS used FROM account_strategies WHERE proof_id = ?').bind(challenge).first()) return used(c)
     const may = await mayChoose(c, row, choice)
     if (may instanceof Response) return may
-    if (!may.credentialIds.includes(a.credentialId)) return cannotApprove(c)
-
-    // The same credential, as a sign-in reads it: its key, its counter, and the Safe's owners as two providers say now.
-    const { signer, unread } = await signerOf(c, a.credentialId)
-    const notRead = () => apiError(c, 503, 'Mamoru could not read who approves for your account just now. Nothing changed. Try again.', 'SIGNER_NOT_READ')
-    if (unread) return notRead()
-    if (!signer || signer.row.account_key !== row.account_key) return cannotApprove(c)
-    // The ways back in were counted on the operator's owners: they must be these too.
-    if (!signer.seen || !sameOwners(signer.seen.owners, may.owners)) return notRead()
-    const { why } = await verifyOwner(db, a, { challenge, origin, rpId }, signer.row, signingKey(db, signer, true))
-    if (why) {
-      console.warn(`strategy: approval refused for ${row.account_key}: ${why}`)
-      return apiError(c, 400, 'Mamoru could not check this approval. Nothing changed. Try again.', 'STRATEGY_PROOF_REFUSED')
-    }
-
-    // What was checked, as it came. `proof_id` is unique: the same approval is one choice, however many times it is sent.
-    const proof = JSON.stringify({ message, rpId, passkey: { kind: signer.kind, credentialId: a.credentialId, x: signer.x, y: signer.y }, authenticatorData: body.authenticatorData, clientDataJSON: body.clientDataJSON, signature: body.signature })
-    const write = db
-      .prepare(
-        `INSERT INTO account_strategies (account_key, env, strategy, policy_id, approved_at, proof_kind, proof_id, proof_json) VALUES (?, ?, ?, ?, ?, 'assertion', ?, ?)
-         ON CONFLICT(proof_id) DO NOTHING RETURNING id`,
-      )
-      .bind(keyOf(row), row.env, choice.strategy, choice.policyId, now.toISOString(), challenge, proof)
-    const [made, inForce, kept] = await db.batch([write, choiceIn(db, row), keptIn(db, row)])
-    if (!made!.results.length) return used(c)
-    console.log(`strategy: ${row.account_key} (${row.env}) chose ${choice.strategy}, choice ${(made!.results[0] as { id: number }).id}`)
-    return c.json(viewFrom(inForce!.results, kept!.results), 200, noStore)
+    const proof = await approved(c, row, a, challenge, may)
+    if (proof instanceof Response) return proof
+    const view = await store(db, row, choice, { kind: 'assertion', id: challenge, json: { message, ...proof } }, now)
+    if (!view) return used(c)
+    return c.json(view, 200, noStore)
   })
 
   return routes

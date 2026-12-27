@@ -1,11 +1,14 @@
 import { createHash, sign } from 'node:crypto'
 import { decodeFunctionData, encodeFunctionData, encodeFunctionResult, getAddress, isAddressEqual, numberToHex, parseAbi, toHex, zeroAddress, type Hex } from 'viem'
-import type { AccountContext, Address, OwnerResponse, PasskeyOwner, SignInChallenge } from '@mamoru/domain'
+import type { AccountContext, Address, OwnerResponse, PasskeyOwner, SignInChallenge, StrategyMoveInput } from '@mamoru/domain'
 import { addOwnerTx, ownersAfterAdd, ownersAfterRemove, prevOwnerOf, removeOwnerTx, safeTxHashOf } from '@mamoru/account/backup-owner'
 import { cancelRecoveryTx } from '@mamoru/account/guardian'
+import { buildStrategyMove, strategyMoveKeys, strategyMoveLines } from '@mamoru/account/strategy-move'
+import { conservadorLiveV9 } from '@mamoru/policy'
 import { RECOVERY_STATE_PATH, type RecoveryStateMessage } from '@mamoru/account/guardian/recovery'
 import { opsRequestSignature } from '@mamoru/operator-auth'
 import { approvalSignature, approves, approvingSigner, passkeyOwner, proofKey, SIGNER_FACTORY, SIGNER_SINGLETON, signerFactoryAbi, verifyApproval } from '@mamoru/account/passkey-owner'
+import { smartSessionV4Abi } from '@mamoru/account/one-auth'
 import { address, baseRegistry, safeAbi } from '@mamoru/registry'
 import { passkeyPublicKey } from '../../../../packages/scenarios/webauthn/index.ts'
 import type { Db } from '../../src/api/env.ts'
@@ -54,6 +57,21 @@ export function assertion(k: Key, challenge: string, o: { signCount?: number; as
   return { credentialId: o.as ?? k.credentialId, authenticatorData: authenticatorData.toString('base64url'), clientDataJSON: clientDataJSON.toString('base64url'), signature: signature.toString('base64url') }
 }
 
+/** otto/mamoru#618: what the operator prepares to put the account at `safe` on `70 / 30`; `bent`: its input said otherwise. */
+export function preparedMove(safe: Address, now: Date, bent: Partial<StrategyMoveInput> = {}) {
+  const word = (n: number) => toHex(n, { size: 32 })
+  const t = Math.floor(now.getTime() / 1000)
+  const strategyMove: StrategyMoveInput = {
+    chainId: 8453, safe, safeNonce: '3', policyId: conservadorLiveV9.policyId, capUsdc: '15000000000', sessionKey: `0x${'00'.repeat(19)}bb`, validAfter: t - 60, validUntil: t + conservadorLiveV9.session.validitySeconds,
+    salts: strategyMoveKeys(conservadorLiveV9).map((_, i) => word(i + 1)), prices: [{ asset: 'cbBTC', num: '1', den: '1000' }, { asset: 'WETH', num: '300000000', den: '1' }, { asset: 'USDT', num: '1', den: '1' }],
+    generation: '4', admit: [{ pool: 'pool:WETH/USDC/3000', tokenIds: ['11'] }], trust: false, attest: [], reattest: [], attestData: '0x', revokes: [word(100), word(101)], ...bent,
+  }
+  return {
+    prepareId: 'p1', safe: strategyMove.safe, chainId: 8453, safeTxHash: buildStrategyMove(strategyMove, baseRegistry).safeTxHash, summary: strategyMoveLines(strategyMove, baseRegistry),
+    expiresAt: 'x', policyId: strategyMove.policyId, move: true, strategyMove,
+  }
+}
+
 type Call = { method: string; path: string; body: Record<string, unknown>; ctx: AccountContext; headers: Record<string, string> }
 export type Safe = { owners: Address[]; nonce: bigint; factory?: boolean } | null
 
@@ -78,6 +96,8 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
   const elsewhere = new Set<string>()
   /** Chains with no passkey factory, whether the account has a Safe there or not. */
   const noFactory = new Set<number>()
+  /** The sessions SmartSession lists on the account's Safe; null: it does not say. */
+  let sessions: Hex[] | null = null
   let onRead: (() => Promise<void>) | null = null
   let answer: ((c: Call) => { status: number; body: unknown } | null) | null = null
   const chainOf = (url: string) => (url.includes('eth') ? 1 : url.includes('monad') ? 143 : 8453)
@@ -101,6 +121,7 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
       if (isAddressEqual(to, MULTICALL3) && data === encodeFunctionData({ abi: multicallAbi, functionName: 'getBlockNumber' })) return encodeFunctionResult({ abi: multicallAbi, functionName: 'getBlockNumber', result: BigInt(block) })
       if (isAddressEqual(to, MULTICALL3)) return encodeFunctionResult({ abi: multicallAbi, functionName: 'getChainId', result: BigInt(id) })
       if (isAddressEqual(to, SIGNER_FACTORY)) return safe?.factory === false || noFactory.has(id) ? '0x' : encodeFunctionResult({ abi: signerFactoryAbi, functionName: 'SINGLETON', result: SIGNER_SINGLETON })
+      if (sessions && isAddressEqual(to, address('SmartSession', baseRegistry) as Address)) return encodeFunctionResult({ abi: smartSessionV4Abi, functionName: 'getPermissionIDs', result: sessions })
       // Only the account's own Safe has code; any other address answers like an empty one.
       if (!owners || (homeAddress && !isAddressEqual(to, homeAddress) && !elsewhere.has(to.toLowerCase()))) return '0x'
       return data === encodeFunctionData({ abi: safeAbi, functionName: 'nonce' }) ? encodeFunctionResult({ abi: safeAbi, functionName: 'nonce', result: safe?.nonce ?? 0n }) : encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: owners })
@@ -213,6 +234,9 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     id,
     answer(f: typeof answer) {
       answer = f
+    },
+    enabled(ids: Hex[] | null) {
+      sessions = ids
     },
     /** What another request does while this one reads the chain. */
     onRead(f: typeof onRead) {

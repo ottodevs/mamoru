@@ -104,6 +104,21 @@ describe('writeWorkedSamples', () => {
     await writeWorkedSamples(db, s(0), NOW)
     expect(rowsOf(db).map((r) => [r.pool, r.value_usd, r.in_range])).toEqual([['pool:A', USDC, 1], ['vault:gtUSDCp', 2 * USDC, 1]])
   })
+  test('a token held on purpose is capital in place that earns nothing: 7,000 at 5 % and 3,000 in cbBTC are 3.5 % (otto/mamoru#618, spec 020 H-15)', async () => {
+    const db = seed()
+    const s = (t: number) => snap(at(t), [{ ...safe([], [{ name: 'vault:gtUSDCp', shares: '1', valueUsdc: String(7_000 * USDC) }]), idleUsdc: String(3_012 * USDC), held: 'cbBTC', tokensUsdc: { USDC: String(12 * USDC), cbBTC: String(3_000 * USDC) } }])
+    await writeWorkedSamples(db, s(0), NOW)
+    await writeWorkedSamples(db, s(600), NOW)
+    expect(rowsOf(db).filter((r) => r.read_at === at(0)).map((r) => [r.pool, r.value_usd, r.in_range])).toEqual([['hold:cbBTC', 3_000 * USDC, 1], ['vault:gtUSDCp', 7_000 * USDC, 1]])
+    const apy: ApyView = { pool: 'x', asOf: at(0), currentPct: 0, currentWindow: '24h', currentSource: 's', monthlyPct: 0, monthlySource: 's', byPool: [{ pool: 'vault:gtUSDCp', weight: 0, currentPct: 5, monthlyPct: 5 }] }
+    const w = await loadWorked(db, CHAIN, KEY)
+    const r = workedRate({ positions: [] } as unknown as FundingView, w!.day, apy, 'currentPct', DAY_S)
+    expect(r).toEqual({ pct: 3.5, gap: null, covered: 2, of: 2 })
+    // An operator that does not say what is held stores no such row, as before.
+    const old = seed()
+    await writeWorkedSamples(old, snap(at(0), [{ ...safe([], [{ name: 'vault:gtUSDCp', shares: '1', valueUsdc: '7' }]), idleUsdc: '3', tokensUsdc: { cbBTC: '3' } }]), NOW)
+    expect(rowsOf(old).map((r) => r.pool)).toEqual(['vault:gtUSDCp'])
+  })
   test('a snapshot with nothing working still leaves its time: idle time between two invested snapshots is not counted', async () => {
     const db = seed()
     const on = (t: number) => snap(at(t), [safe([pos('1', 'pool:A', USDC)])])

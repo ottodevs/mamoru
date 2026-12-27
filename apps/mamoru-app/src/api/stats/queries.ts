@@ -26,7 +26,7 @@ export const STABLES = new Set(['USDC', 'USDT', 'USDbC', 'DAI', 'USDT0', 'AUSD']
 const FUNDED = 1 * USD
 
 type Account = { account_key: string; user_id: string; chain_id: number; created_day: string }
-type Latest = { account_key: string; chain_id: number; total_usdc: number; idle_usdc: number; lp_usdc: number; fees_usdc: number; owed_usdc: number; read_at: string; block: number; positions_json: string; tokens_json: string | null }
+type Latest = { account_key: string; chain_id: number; total_usdc: number; idle_usdc: number; lp_usdc: number; fees_usdc: number; owed_usdc: number; read_at: string; block: number; positions_json: string; tokens_json: string | null; held_usdc?: number | null }
 type Position = { pool?: string; token0?: string; token1?: string; valueUsdc?: string; value0Usdc?: string; value1Usdc?: string; feesUsdc?: string; owedUsdc?: string }
 type Bridge = { id: string; direction: string; account_key: string; amount_usdc: number; state: string; burn_block: number | null; minted_block: number | null }
 type Daily = { day: string; account_key: string; chain_id: number; total_close_usdc: number; idle_close_usdc: number; lp_close_usdc: number; fees_open_usdc: number; fees_close_usdc: number; collected_usdc: number | null }
@@ -89,6 +89,9 @@ export function inFlightNow(bridges: readonly Bridge[], latestOf: (chainId: numb
   return { moves, unplaced }
 }
 
+/** HB-23: what of a row's idle balance is bitcoin the account holds on purpose, never more than there is. */
+const heldOf = (r: Latest) => Math.min(r.held_usdc ?? 0, r.idle_usdc)
+
 /** One account row's value split by token, place and chain (raw USDC). Null when the row lacks the A1-D2 detail. */
 export function rowExposure(r: Latest): { byToken: Map<string, number>; byPlace: Map<string, number> } | null {
   let positions: Position[]
@@ -121,7 +124,9 @@ export function rowExposure(r: Latest): { byToken: Map<string, number>; byPlace:
     // The split must add up to the row's idle balance (to a dollar), or it is not the same read.
     if (!(Math.abs(sum - r.idle_usdc) <= USD)) return null
   }
-  add(byPlace, 'Idle', r.idle_usdc)
+  const held = heldOf(r)
+  add(byPlace, 'Held bitcoin', held)
+  add(byPlace, 'Idle', r.idle_usdc - held)
   for (const p of positions) {
     const value = Number(p.valueUsdc ?? 0)
     const extra = Number(p.feesUsdc ?? 0) + Number(p.owedUsdc ?? 0)
@@ -172,7 +177,11 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
 
   // ---- Snapshots from the latest reads ----
   const readRows = (await db
-    .prepare("SELECT account_key, chain_id, total_usdc, idle_usdc, lp_usdc, fees_usdc, owed_usdc, read_at, block, positions_json, tokens_json FROM account_snapshot_latest WHERE env IN ('prod', 'beta')")
+    .prepare(
+      // The bitcoin an account holds on purpose (otto/mamoru#618) is in `idle_usdc`; the sample of the very same read says how much.
+      `SELECT account_key, chain_id, total_usdc, idle_usdc, lp_usdc, fees_usdc, owed_usdc, read_at, block, positions_json, tokens_json,
+        (SELECT SUM(value_usd) FROM account_worked_samples w WHERE w.chain_id = l.chain_id AND w.account_key = l.account_key AND w.read_at = l.read_at AND w.pool LIKE 'hold:%') AS held_usdc
+       FROM account_snapshot_latest l WHERE env IN ('prod', 'beta')`)
     .all<Latest>()).results.filter((r) => userOfKey(r.chain_id, r.account_key) !== undefined)
   let bridges: Bridge[] = []
   let bridgesKnown = true
@@ -222,7 +231,7 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
     const working = r.total_usdc - r.idle_usdc - r.fees_usdc - r.owed_usdc
     s1.add(user, r.total_usdc)
     s2.add(user, Math.max(0, working))
-    s3.add(user, r.idle_usdc)
+    s3.add(user, r.idle_usdc - heldOf(r))
     into(byChain, CHAIN_NAMES[r.chain_id] ?? String(r.chain_id)).add(user, r.total_usdc)
     const e = rowExposure(r)
     if (!e) {

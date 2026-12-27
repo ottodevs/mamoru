@@ -311,6 +311,9 @@ describe('toStoredMetrics: authorizations (otto/mamoru#26)', () => {
     expect(of({ choice: { ...choice, strategy: 'policy', policyId: 'conservador-live-v9', kept: true }, runs: 'unknown', finished: false })).toEqual({ choice: { id: 7, strategy: 'policy', policyId: 'conservador-live-v9', kept: true }, runs: 'unknown', finished: false })
     expect(of({ choice: null, runs: 'none', finished: false })).toEqual({ choice: null, runs: 'none', finished: false })
     expect(of({ choice, runs: 'half', finished: 'yes' })).toEqual({ choice, runs: 'unknown', finished: false })
+    const waits = { code: 'DECIDE_WAIT_DEPTH', since: '2026-12-27T01:00:00.000Z' }
+    expect(of({ ...AUTH.strategy, waits: { ...waits, amount: '5' } })).toEqual({ ...AUTH.strategy!, waits })
+    for (const bad of [null, { code: 7, since: waits.since }, { code: 'x', since: 'soon' }]) expect(of({ ...AUTH.strategy, waits: bad })).toEqual(AUTH.strategy)
     for (const none of [undefined, null, 7, {}]) expect(of(none)).toBeNull()
   })
 })

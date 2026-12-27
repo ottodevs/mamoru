@@ -6,6 +6,7 @@ import type { Db } from './env.ts'
 import { ConfigError, liveFunds, readSettings, walletConnectProjectId } from './env.ts'
 import { apiError } from './errors.ts'
 import { ApproversUnread } from './accounts/approver.ts'
+import { strategyMoveGuards } from './accounts/strategy-move.ts'
 import { strategyRoutes } from './accounts/strategy.ts'
 import { DeviceSessionAuth } from './auth/device-session.ts'
 import { renewalEpoch } from './accounts/session-owners.ts'
@@ -146,7 +147,7 @@ export function createApp(options: AppOptions = {}) {
   app.route('/api/onboarding', onboarding)
   // otto/mamoru#238: the chain read the funding route answers with when the operator cannot (same fetch as other-chains).
   const chainFetch: ChainFetch = options.chainFetch ?? ((input, init) => fetch(input, init))
-  app.route('/api/accounts', operatorRoutes(operatorFetch, { fetch: chainFetch, gate: options.fundingGate ?? new FundingGate(), capUsdc: LIVE_CAP_USDC }, options.remoteRegistry))
+  app.route('/api/accounts', operatorRoutes(operatorFetch, { fetch: chainFetch, gate: options.fundingGate ?? new FundingGate(), capUsdc: LIVE_CAP_USDC }, options.remoteRegistry, { strategyMove: strategyMoveGuards(operatorFetch) }))
   app.route('/api/accounts', backupOwnerRoutes(operatorFetch, chainFetch))
   app.route('/api/accounts', guardianRoutes(operatorFetch))
   app.route('/api/accounts', passkeyRoutes())

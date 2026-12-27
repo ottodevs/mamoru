@@ -304,6 +304,13 @@ describe('pure pieces', () => {
     expect(Object.fromEntries(e.byToken)).toEqual({ WETH: 44, USDC: 566 })
     expect(Object.fromEntries(e.byPlace)).toEqual({ 'Volatile pairs': 110, 'Stable vaults': 500 })
   })
+  test('bitcoin held on purpose is its own place, not idle; never more than the idle it is part of (otto/mamoru#618, spec 020 HB-23)', () => {
+    const row = { account_key: 'k', chain_id: 8453, total_usdc: 1_000, idle_usdc: 310, lp_usdc: 0, fees_usdc: 0, owed_usdc: 0, read_at: READ, block: 1, tokens_json: JSON.stringify({ USDC: '10', cbBTC: '300' }), positions_json: '[]' }
+    expect(Object.fromEntries(rowExposure({ ...row, held_usdc: 300 })!.byPlace)).toEqual({ 'Held bitcoin': 300, Idle: 10, 'Stable vaults': 690 })
+    expect(Object.fromEntries(rowExposure({ ...row, held_usdc: 300 })!.byToken)).toEqual({ USDC: 700, cbBTC: 300 })
+    expect(Object.fromEntries(rowExposure({ ...row, held_usdc: 999 })!.byPlace)).toEqual({ 'Held bitcoin': 310, 'Stable vaults': 690 })
+    expect(Object.fromEntries(rowExposure(row)!.byPlace)).toEqual({ Idle: 310, 'Stable vaults': 690 })
+  })
   test('in flight: counted once on the destination chain; a transfer both reads hold is taken out once', () => {
     const rows = new Map([['8453:b', { block: 150 }], ['143:s', { block: 900 }]])
     const at = (c: number, k: string) => rows.get(`${c}:${k}`) as never

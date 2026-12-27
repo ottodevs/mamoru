@@ -1,0 +1,220 @@
+import { beforeEach, describe, expect, test } from 'bun:test'
+import { hexToBytes, type Hex } from 'viem'
+import type { Address, OwnerTxToSign, StrategyMoveInput, StrategyView } from '@mamoru/domain'
+import { buildStrategyMove, PAUSE_ENDS_LINE, strategyMoveLines } from '@mamoru/account/strategy-move'
+import { address, baseRegistry } from '@mamoru/registry'
+import { accountStrategies } from '../../src/api/engine-settings.ts'
+import { assertion, K1, K2, K3, preparedMove, SHARED, world, type Key } from './second-passkey-world.ts'
+
+// otto/mamoru#618 (spec 020 HB-03, H-12; spec 019 ST-03, S-05, S-08, S-12): the first `70 / 30` of an account is the owner
+// transaction that puts it on that policy. This Worker builds it again before it is signed and before it is sent, and what
+// the owner signed is the choice.
+
+type W = ReturnType<typeof world>
+const V8 = 'conservador-live-v8'
+const V9 = 'conservador-live-v9'
+const G = (n: number) => `0x${n.toString(16).padStart(64, '0')}` as Hex
+
+let w: W
+let runs: string | null
+let recovery: number
+/** What the operator prepares, bent; and what it answers to a submit (an Error: nothing comes back). */
+let bent: { input?: Partial<StrategyMoveInput>; tx?: Record<string, unknown> }
+let submitted: { status: number; body: unknown } | Error
+let forwarded: Record<string, unknown>[]
+
+const input = (): StrategyMoveInput => preparedMove(w.address, w.now(), bent.input).strategyMove
+const prepared = () => ({ ...preparedMove(w.address, w.now(), bent.input), ...bent.tx })
+
+const rows = () => w.h.db.raw.query('SELECT account_key, strategy, policy_id, proof_kind, proof_id, proof_json FROM account_strategies ORDER BY id').all() as { account_key: string; strategy: string; policy_id: string; proof_kind: string; proof_id: string; proof_json: string }[]
+const ask = (body: unknown = { policyId: V9 }, o: { cookie?: string } = {}) => w.post('/strategy-move/prepare', body, o)
+const asked = async () => {
+  const r = await ask()
+  expect([r.status, r.body.code]).toEqual([200, undefined])
+  return r.body as unknown as OwnerTxToSign
+}
+const challengeOf = (hash: Hex) => Buffer.from(hexToBytes(hash)).toString('base64url')
+const signed = (k: Key, tx: OwnerTxToSign, o: { signCount?: number; as?: string; challenge?: string } = {}) => ({ prepareId: tx.prepareId, strategyMove: tx.strategyMove, ...assertion(k, o.challenge ?? challengeOf(tx.safeTxHash), o) })
+const send = (body: unknown, o: { cookie?: string } = {}) => w.post('/strategy-move', body, o)
+const view = async () => (await (await w.h.request(`/api/accounts/${w.id.accountKey}/strategy`, { cookie: w.id.cookie })).json()) as StrategyView
+const refused = async (r: Promise<{ status: number; body: Record<string, unknown> }>, status: number, code: string) => {
+  const { status: s, body } = await r
+  expect([s, body.code]).toEqual([status, code])
+  expect(rows()).toEqual([])
+}
+const HOLD = { id: 1, strategy: 'policy', policyId: V9 }
+
+beforeEach(async () => {
+  w = world()
+  runs = V8
+  recovery = 1
+  bent = {}
+  submitted = { status: 200, body: { opId: 'own-1', state: 'submitted', kind: 'renew' } }
+  forwarded = []
+  await w.open([SHARED])
+  w.flag('strategies', true, w.id.accountKey)
+  w.enabled([G(100), G(101)])
+  w.answer((c) => {
+    if (c.path === '/funding') return { status: 200, body: { approval: runs && { policyId: runs } } }
+    if (c.path === '/guardian' && c.method === 'GET') {
+      const s = w.chain[8453]!
+      return {
+        status: 200,
+        body: {
+          state: 'deployed', chainId: 8453, safe: c.ctx.address.toLowerCase(), owners: s.owners.map((x: Address) => x.toLowerCase()), threshold: '1', nonce: '3', moduleEnabled: recovery > 0, guardians: recovery ? [`0x5a7e${'f1'.repeat(18)}`] : [],
+          guardianThreshold: '1', recoveryNonce: '0', request: null, methods: { signing: s.owners.length, recovery, ok: true }, guardiansIndependent: true,
+        },
+      }
+    }
+    if (c.path === '/strategy-move/prepare') return { status: 200, body: prepared() }
+    if (c.path !== '/strategy-move') return null
+    forwarded.push(c.body)
+    if (submitted instanceof Error) throw submitted
+    return submitted
+  })
+})
+
+describe('one signature (ST-03, HB-03)', () => {
+  test('the owner signs the transaction, the operator gets it, and that is the choice', async () => {
+    const tx = await asked()
+    expect(tx).toMatchObject({ policyId: V9, move: true, safeTxHash: buildStrategyMove(input(), baseRegistry).safeTxHash })
+    expect(rows()).toEqual([])
+    const body = signed(K1, tx)
+    // It fits what a request to this Worker may be.
+    expect(JSON.stringify(body).length).toBeLessThan(6 * 1024)
+    const r = await send(body)
+    expect([r.status, r.body]).toEqual([200, { opId: 'own-1', state: 'submitted', kind: 'renew' }])
+    expect(forwarded).toEqual([body])
+    expect((await view()).choice).toMatchObject(HOLD)
+    expect(await accountStrategies(w.h.db)).toMatchObject({ [w.id.accountKey]: { id: 1, strategy: 'policy', policyId: V9 } })
+    // S-12: what is kept gives the hash again, and the assertion over it.
+    const [row] = rows()
+    const p = JSON.parse(row!.proof_json) as { transaction: StrategyMoveInput; clientDataJSON: string; passkey: { x: string } }
+    expect([row!.proof_kind, row!.proof_id]).toEqual(['transaction', buildStrategyMove(p.transaction, baseRegistry).safeTxHash.toLowerCase()])
+    expect((JSON.parse(Buffer.from(p.clientDataJSON, 'base64url').toString()) as { challenge: string }).challenge).toBe(challengeOf(row!.proof_id as Hex))
+    expect(p.passkey.x).toBe(K1.x)
+  })
+  test('once the account runs it, the same choice is one assertion, and not before', async () => {
+    const choice = { strategy: 'policy', policyId: V9 }
+    await refused(w.post('/strategy/challenge', choice), 409, 'STRATEGY_NOT_OFFERED')
+    runs = V9
+    await refused(ask(), 409, 'STRATEGY_NOT_OFFERED')
+    const c = (await w.post('/strategy/challenge', choice)).body as unknown as { challenge: string; token: string }
+    expect((await w.post('/strategy', { ...choice, token: c.token, ...assertion(K1, c.challenge) })).status).toBe(200)
+    expect((await view()).choice).toMatchObject(HOLD)
+    // And back to the vaults, on the same policy.
+    const v = (await w.post('/strategy/challenge', { strategy: 'vault' })).body as unknown as { challenge: string; token: string }
+    expect((await w.post('/strategy', { strategy: 'vault', token: v.token, ...assertion(K1, v.challenge) })).status).toBe(200)
+    expect((await view()).choice).toMatchObject({ id: 2, strategy: 'vault', policyId: null })
+    await refusedNamed(V8)
+  })
+  const refusedNamed = async (policyId: string) => {
+    const r = await w.post('/strategy/challenge', { strategy: 'policy', policyId })
+    expect([r.status, r.body.code]).toEqual([409, 'STRATEGY_NOT_OFFERED'])
+  }
+})
+
+describe('who may (H-12, ST-16, ST-17)', () => {
+  test('the flag, the policy the account runs, the policy asked for and a session', async () => {
+    const tx = await asked()
+    for (const policyId of [undefined, V8, 'conservador-lab-v9', { V9 }]) await refused(ask({ policyId }), 409, 'STRATEGY_NOT_OFFERED')
+    for (const p of [null, 'conservador-live-v6', V9]) {
+      runs = p
+      await refused(ask(), 409, 'STRATEGY_NOT_OFFERED')
+      await refused(send(signed(K1, tx)), 409, 'STRATEGY_NOT_OFFERED')
+    }
+    runs = V8
+    await refused(ask({ policyId: V9 }, { cookie: 'x=y' }), 401, 'AUTH_REQUIRED')
+    w.flag('strategies', false)
+    await refused(ask(), 409, 'STRATEGY_NOT_OFFERED')
+    await refused(send(signed(K1, tx)), 409, 'STRATEGY_NOT_OFFERED')
+    expect(forwarded).toEqual([])
+  })
+  test('an account with no second way back is asked for it first, at the prepare and at the send', async () => {
+    const tx = await asked()
+    recovery = 0
+    await refused(ask(), 409, 'STRATEGY_NEEDS_WAY_BACK')
+    await refused(send(signed(K1, tx)), 409, 'STRATEGY_NEEDS_WAY_BACK')
+    expect(forwarded).toEqual([])
+  })
+})
+
+describe('what the operator prepared is built again', () => {
+  test('another transaction, account, policy, text, term or cap is not shown', async () => {
+    const other = `0x${'00'.repeat(19)}cc` as Address
+    const bad: (typeof bent)[] = [
+      { tx: { safeTxHash: G(1) } }, { tx: { strategyMove: undefined } }, { tx: { safe: other } }, { tx: { chainId: 1 } }, { input: { safe: other } },
+      { tx: { summary: ['Approve'] } }, { tx: { summary: [...strategyMoveLines(input(), baseRegistry), 'and more'] } }, { tx: { strategyMove: { ...input(), pauseEnds: true } } },
+      { tx: { strategyMove: { ...input(), policyId: V8 } } }, { tx: { strategyMove: { ...input(), attest: [address('SmartSession', baseRegistry)] } } },
+      { input: { validUntil: input().validUntil + 86_400 } }, { input: { validAfter: input().validAfter - 3_600 } }, { input: { capUsdc: '1000000000001' } },
+      { input: { revokes: [G(100)] } },
+    ]
+    for (const b of bad) {
+      bent = b
+      await refused(ask(), 502, 'BUILD_MISMATCH')
+    }
+    bent = {}
+    await asked()
+  })
+  test('a pause it ends is said', async () => {
+    bent = { input: { pauseEnds: true } }
+    expect((await asked()).summary[0]).toBe(PAUSE_ENDS_LINE)
+  })
+  test('sessions that cannot be read refuse, retryable; a refusal of the operator is passed on', async () => {
+    w.enabled(null)
+    await refused(ask(), 503, 'STRATEGY_CHECK_UNAVAILABLE')
+  })
+})
+
+describe('the signature (S-05, S-08)', () => {
+  test('nothing is sent or stored without a good one over that transaction', async () => {
+    const tx = await asked()
+    const good = signed(K1, tx)
+    const { strategyMove: _, ...bare } = good
+    const { signature: _s, ...half } = good
+    await refused(send(bare), 400, 'BAD_REQUEST')
+    await refused(send(half), 400, 'BAD_REQUEST')
+    await refused(send({ ...good, strategyMove: { ...tx.strategyMove!, safe: `0x${'00'.repeat(19)}cc` } }), 400, 'BAD_REQUEST')
+    await refused(send({ ...good, strategyMove: { ...tx.strategyMove!, capUsdc: '1' } }), 400, 'STRATEGY_PROOF_REFUSED')
+    await refused(send(signed(K1, tx, { challenge: challengeOf(G(5)) })), 400, 'STRATEGY_PROOF_REFUSED')
+    await refused(send(signed(K2, tx, { as: K1.credentialId })), 400, 'STRATEGY_PROOF_REFUSED')
+    await refused(send(signed(K3, tx)), 409, 'SIGNER_NOT_OWNER')
+    await refused(send(good, { cookie: 'x=y' }), 401, 'AUTH_REQUIRED')
+    expect(forwarded).toEqual([])
+  })
+  test('used once', async () => {
+    const tx = await asked()
+    expect((await send(signed(K1, tx))).status).toBe(200)
+    const again = await send(signed(K1, tx))
+    expect([again.status, again.body.code]).toEqual([409, 'STRATEGY_CHALLENGE_USED'])
+    expect([rows().length, forwarded.length]).toEqual([1, 1])
+  })
+})
+
+describe('what the operator says decides whether it is a choice', () => {
+  test('a refusal of its own leaves the strategy as it was, and passes', async () => {
+    const tx = await asked()
+    for (const [status, code] of [[409, 'BRIDGE_IN_FLIGHT'], [404, 'PREPARE_UNKNOWN'], [503, 'OWNER_CHECK_UNAVAILABLE']] as const) {
+      submitted = { status, body: { error: 'x', code } }
+      await refused(send(signed(K1, tx)), status, code)
+    }
+  })
+  test('no answer, or one that does not say, is a choice: it may have been sent', async () => {
+    const answers: [typeof submitted, number][] = [[new Error('timeout'), 503], [{ status: 500, body: { error: 'x', code: 'OPERATOR_ERROR' } }, 500], [{ status: 502, body: 'bad gateway' }, 502]]
+    for (const [i, [s, status]] of answers.entries()) {
+      submitted = s
+      bent = { input: { safeNonce: String(i + 3) } }
+      const r = await send(signed(K1, await asked()))
+      expect(r.status).toBe(status)
+      expect(rows()).toHaveLength(i + 1)
+    }
+  })
+  test('a choice that could not be stored does not hide that the transaction was sent', async () => {
+    const tx = await asked()
+    w.fail(/INSERT INTO account_strategies/)
+    const r = await send(signed(K1, tx))
+    expect([r.status, r.body.opId]).toEqual([200, 'own-1'])
+    w.fail(null)
+    expect(rows()).toEqual([])
+  })
+})

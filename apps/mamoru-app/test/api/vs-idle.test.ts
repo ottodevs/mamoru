@@ -283,6 +283,28 @@ describe('APR · 30-day avg', () => {
   })
 })
 
+describe('bitcoin held on purpose (otto/mamoru#618, spec 020 HB-21, H-15)', () => {
+  test('a rise of its price is in the price row: nothing in Earned, nothing in the fee', async () => {
+    const before = await loadVsIdle(funded(), 'u1', NOW, true)
+    const db = funded()
+    // The same account, its idle side worth 1,500 more.
+    db.raw.exec(`UPDATE account_daily SET total_close_usdc = total_close_usdc + ${1500 * U}, idle_close_usdc = idle_close_usdc + ${1500 * U} WHERE day = '2026-11-06'`)
+    db.raw.exec(`UPDATE account_snapshot_latest SET total_usdc = total_usdc + ${1500 * U}, idle_usdc = idle_usdc + ${1500 * U}`)
+    const after = await loadVsIdle(db, 'u1', NOW, true)
+    expect(after.breakdown).toEqual({ ...before.breakdown!, priceMoveUsd: before.breakdown!.priceMoveUsd! + 1500, netUsd: before.breakdown!.netUsd! + 1500 })
+    expect(after.pools).toEqual(before.pools)
+  })
+  test('its 24 h and 30-day rates count it at 0 %: 0.09 net on 700 in the vault and 300 held is the rate over 1,000', async () => {
+    const db = funded()
+    const rows: string[] = []
+    for (let x = t('2026-11-05T17:50:00.000Z'); x <= t('2026-11-06T17:50:00.000Z'); x += 1200)
+      for (const [pool, usd] of [['vault:gtUSDCp', 700], ['hold:cbBTC', 300]] as const) rows.push(`(8453, 'base-u1', '${new Date(x * 1000).toISOString()}', ${x}, '${pool}', ${usd * U}, 1)`)
+    db.raw.exec(`INSERT INTO account_worked_samples (chain_id, account_key, read_at, t_s, pool, value_usd, in_range) VALUES ${rows.join(',')}`)
+    income(db, '0xh9:0', '2026-11-06T10:00:00.000Z', 0.1)
+    expect((await loadVsIdle(db, 'u1', NOW)).apr24h).toEqual({ pct: 3.3, reason: null })
+  })
+})
+
 describe('APR · last 24 h (otto/mamoru#468)', () => {
   const END = '2026-11-06T17:50:00.000Z'
   const sample = (db: Db, fromIso: string) => {

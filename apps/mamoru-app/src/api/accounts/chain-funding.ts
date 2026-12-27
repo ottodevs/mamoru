@@ -1,6 +1,6 @@
 import { decodeFunctionResult, encodeFunctionData, getAddress, parseAbi } from 'viem'
 import type { Context } from 'hono'
-import { BASE_CHAIN_ID, type Address, type FundingView } from '@mamoru/domain'
+import { BASE_CHAIN_ID, HOLD_SAMPLE, type Address, type FundingView } from '@mamoru/domain'
 import { address as addressOf, entry, erc20Abi, nonfungiblePositionManagerAbi, registryFor, uniswapV3PoolAbi, type Registry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import type { AppEnv } from '../context.ts'
@@ -87,15 +87,15 @@ export function usdcPools(registry: Registry): string[] {
 
 export type PoolPrice = { sqrtPriceX96: bigint; tick: number }
 
-/** Every token of the USDC pools the Safe holds outside a position, valued in USDC; USDC first, then by value. */
-export function idleTokens(tokens: Record<string, bigint>, prices: Record<string, PoolPrice>, registry: Registry): NonNullable<FundingView['idle']> {
+/** Every token of the USDC pools the Safe holds outside a position, valued in USDC; USDC first, then by value. `held`: the one it holds on purpose. */
+export function idleTokens(tokens: Record<string, bigint>, prices: Record<string, PoolPrice>, registry: Registry, held?: string): NonNullable<FundingView['idle']> {
   const out: NonNullable<FundingView['idle']> = []
   for (const [token, amount] of Object.entries(tokens)) {
     if (amount === 0n) continue
     const pool = token === 'USDC' ? undefined : usdcPools(registry).find((p) => prices[p] && (entry(p, registry).token0 === token || entry(p, registry).token1 === token))
     if (token !== 'USDC' && !pool) continue
     const valueUsdc = pool ? inUsdc(pool, token, amount, prices[pool]!.sqrtPriceX96, registry) : amount
-    out.push({ token, amount: amount.toString(), decimals: entry(token, registry).decimals ?? 18, valueUsdc: valueUsdc.toString() })
+    out.push({ token, amount: amount.toString(), decimals: entry(token, registry).decimals ?? 18, valueUsdc: valueUsdc.toString(), ...(token === held ? { held: true as const } : {}) })
   }
   return out.sort((a, b) => (a.token === 'USDC' ? -1 : b.token === 'USDC' ? 1 : Number(BigInt(b.valueUsdc) - BigInt(a.valueUsdc))))
 }
@@ -156,13 +156,20 @@ export function fundingRpcUrls(env: Env, chainId: number): string[] {
   return providerUrls(chainId === BASE_CHAIN_ID ? env.BASE_RPC_URLS : chainId === 143 ? env.MONAD_RPC_URLS : undefined)
 }
 
-/** The position ids the operator's last snapshot recorded for this Safe, and when. Null: no snapshot, or one that cannot be read. */
-export async function listedPositions(db: Db, chainId: number, safe: Address): Promise<{ ids: bigint[]; at: string } | null> {
+/**
+ * The position ids the operator's last snapshot recorded for this Safe, when, and the token it said the account holds on
+ * purpose (otto/mamoru#618). Null: no snapshot, or one that cannot be read.
+ */
+export async function listedPositions(db: Db, chainId: number, safe: Address): Promise<{ ids: bigint[]; at: string; held?: string } | null> {
   try {
     const row = await db
-      .prepare('SELECT positions_json, read_at FROM account_snapshot_latest WHERE chain_id = ? AND address = ?')
+      .prepare(
+        `SELECT positions_json, read_at,
+          (SELECT pool FROM account_worked_samples w WHERE w.chain_id = l.chain_id AND w.account_key = l.account_key AND w.read_at = l.read_at AND w.pool LIKE 'hold:%') AS held
+         FROM account_snapshot_latest l WHERE chain_id = ? AND address = ?`,
+      )
       .bind(chainId, safe.toLowerCase())
-      .first<{ positions_json: string; read_at: string }>()
+      .first<{ positions_json: string; read_at: string; held: string | null }>()
     if (!row) return null
     const parsed = JSON.parse(row.positions_json) as unknown
     if (!Array.isArray(parsed)) return null
@@ -172,7 +179,7 @@ export async function listedPositions(db: Db, chainId: number, safe: Address): P
       if (typeof id !== 'string' || !/^[0-9]{1,30}$/.test(id)) return null
       ids.add(BigInt(id))
     }
-    return { ids: [...ids], at: row.read_at }
+    return { ids: [...ids], at: row.read_at, ...(row.held ? { held: row.held.slice(HOLD_SAMPLE.length) } : {}) }
   } catch {
     return null
   }
@@ -337,7 +344,7 @@ export async function readChain(fetcher: ChainFetch, urls: readonly string[], re
  * The FundingView of a chain read. `listed`: what the snapshot said (null: nothing usable). Positions are 'listed'
  * only when the snapshot was there and every position of it that is still the Safe's could be valued.
  */
-export function fundingFromRead(read: ChainRead, registry: Registry, safe: Address, cap: { usdc: string; known: boolean }, listed: { at: string } | null): FundingView {
+export function fundingFromRead(read: ChainRead, registry: Registry, safe: Address, cap: { usdc: string; known: boolean }, listed: { at: string; held?: string } | null): FundingView {
   const usdc = read.tokens.USDC ?? 0n
   const known = listed !== null && read.valued
   // Positions are shown only when the list is whole: the app adds them into the total, and a partial set under an
@@ -373,7 +380,7 @@ export function fundingFromRead(read: ChainRead, registry: Registry, safe: Addre
     cbbtc: (read.tokens.cbBTC ?? 0n).toString(),
     gasReserveWei: '0',
     active: false,
-    idle: idleTokens(read.tokens, read.prices, registry),
+    idle: idleTokens(read.tokens, read.prices, registry, listed?.held),
     positions,
     source: 'chain',
     chainRead: { positions: known ? 'listed' : 'unknown', listedAt: known ? listed!.at : null, capKnown: cap.known },

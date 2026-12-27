@@ -57,6 +57,8 @@ export type StrategyReportWire = {
   choice: { id: number; strategy: string; policyId: string | null; kept: boolean } | null
   runs: 'vault' | 'policy' | 'unknown' | 'none'
   finished: boolean
+  /** otto/mamoru#618: bitcoin left to buy or to sell that waits, since when and why. */
+  waits?: { code: string; since: string }
 }
 
 /**
@@ -304,6 +306,12 @@ function authorization(v: unknown): AuthorizationWire | null {
   }
 }
 
+const waitsOf = (v: unknown): Pick<StrategyReportWire, 'waits'> => {
+  const o = asObj(v)
+  const since = asIso(o.since)
+  return typeof o.code === 'string' && since ? { waits: { code: o.code, since } } : {}
+}
+
 /** otto/mamoru#617: a `runs` this Worker does not know reads as `unknown`: the console never shows a choice as running on a guess. */
 function strategyReport(v: unknown): StrategyReportWire | null {
   const o = asObj(v)
@@ -313,6 +321,7 @@ function strategyReport(v: unknown): StrategyReportWire | null {
     choice: typeof c.strategy === 'string' ? { id: asNum(c.id), strategy: c.strategy, policyId: asNullableStr(c.policyId), kept: asBool(c.kept) } : null,
     runs: o.runs === 'vault' || o.runs === 'policy' || o.runs === 'none' ? o.runs : 'unknown',
     finished: asBool(o.finished),
+    ...waitsOf(o.waits),
   }
 }
 

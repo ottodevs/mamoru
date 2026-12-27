@@ -115,6 +115,23 @@ describe('report figures (data.ts)', () => {
     expect(eth.points[0]!.usd).toBeCloseTo(3120 - 6 * 1.2 + Math.sin(2) * 40, 1)
   })
 
+  test('the token held on purpose, by the sample of the same read, is named held and not idle (otto/mamoru#618, spec 020 HB-23)', async () => {
+    const range = { from: '2026-10-31', to: '2026-11-29' }
+    const { db, d } = await report(range, { volatile: true })
+    expect(d.placement.filter((p) => p.label.endsWith('cbBTC')).map((p) => [p.label, p.kind])).toEqual([['Idle cbBTC', 'idle']])
+    const { read_at } = db.raw.query('SELECT read_at FROM account_snapshot_latest WHERE chain_id = 8453').get() as { read_at: string }
+    const hold = (at: string) => db.raw.query("INSERT INTO account_worked_samples (chain_id, account_key, read_at, t_s, pool, value_usd, in_range) VALUES (8453, 'base-u1', ?, ?, 'hold:cbBTC', 1400000, 1)").run(at, Date.parse(at) / 1000)
+    const again = async () => (await loadReport(db, 'u1', (await sleevesOfUser(db, 'u1'))[0]!, range, REPORT_NOW)).placement
+    // A sample of another read says nothing of this one: the account may have sold it since.
+    hold('2026-11-29T01:00:07.000Z')
+    expect(await again()).toEqual(d.placement)
+    hold(read_at)
+    const now = await again()
+    expect(now.filter((p) => p.label.endsWith('cbBTC')).map((p) => [p.label, p.kind])).toEqual([['Held cbBTC', 'held']])
+    expect(now.reduce((n, p) => n + p.cents, 0)).toBe(d.placementCents)
+    expect(now.find((p) => p.label === 'Idle USDC' && p.chain === 'Base')).toEqual(d.placement.find((p) => p.label === 'Idle USDC' && p.chain === 'Base'))
+  })
+
   test('net deposited not vouched, the period vouched by the cover: computed from its own closes and recorded moves, and it says so', async () => {
     // The cover starts on day 2 (the first deposit, day 0, is before it): net deposited is partial, the last 30 days are vouched.
     const { d } = await report({ from: '2026-10-31', to: '2026-11-29' }, { coverFrom: { 8453: 2, 143: 3 } })

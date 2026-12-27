@@ -6,7 +6,7 @@ import { metricsSignature } from '@mamoru/operator-auth'
 import type { Db, DbValue } from './env.ts'
 import { writeIncome, type AccountVaultWire, type IncomeEventWire } from './income-ledger.ts'
 import { writeSavings } from './savings-ledger.ts'
-import type { AccountSavings } from '@mamoru/domain'
+import { HOLD_SAMPLE, type AccountSavings } from '@mamoru/domain'
 import { writeFlows, type FlowWire } from './flows-ledger.ts'
 import { writePrincipal, type AccountPrincipalWire } from './principal-ledger.ts'
 import { writeCover, type FlowCoverWire } from './flow-cover.ts'
@@ -69,6 +69,8 @@ export type SafeWire = {
   vaultUsdc?: string
   /** Spec 013 A1-D2: `idleUsdc` per token at the read's prices. Absent from an operator older than the field. */
   tokensUsdc?: Record<string, string>
+  /** otto/mamoru#618: the token of `tokensUsdc` the account holds on purpose (`70 / 30`). Absent: none, or an older operator. */
+  held?: string
   /** otto/mamoru#413: the account's savings layer (operator savings books). Absent: no books, or an older operator. */
   savings?: AccountSavings
 }
@@ -351,7 +353,7 @@ const WORKED_KEEP_MS = 31 * 86_400_000
 /**
  * otto/mamoru#343: what capital worked, sampled at each snapshot. For every account of the snapshot, one row per LP
  * pool and per vault holding value now (a pool's row sums its in-range positions; a pool with only out-of-range
- * ones gets in_range 0), or one 'idle' row when nothing works, so every snapshot seen leaves its time. All rows of
+ * ones gets in_range 0) and for a token held on purpose (`hold:<token>`), or one 'idle' row when nothing works, so every snapshot seen leaves its time. All rows of
  * one account's snapshot go in one batch (atomic), ON CONFLICT DO NOTHING: the same snapshot pulled twice, by the
  * beta and the prod Worker alike, is written once, and a failed batch leaves nothing for the retry to trip on. No
  * interval is computed here: the reader derives it from the stored times (accounts/worked.ts). Rows older than
@@ -387,6 +389,8 @@ export async function writeWorkedSamples(db: Db, snapshot: SnapshotWire, now: Da
       const feesOf = (v: string | undefined) => (v !== undefined && Number.isFinite(Number(v)) ? Number(v) : null)
       for (const p of safe.positions) if (BigInt(p.liquidity) > 0n) add(p.pool, BigInt(p.valueUsdc), p.inRange, feesOf(p.feesUsdc))
       for (const v of safe.vaults ?? []) add(v.name, BigInt(v.valueUsdc), true, null)
+      // otto/mamoru#618 (HB-20): bitcoin the account holds on purpose is capital in place that earns nothing: every rate counts it at 0 %.
+      if (safe.held) add(`${HOLD_SAMPLE}${safe.held}`, BigInt(safe.tokensUsdc?.[safe.held] ?? 0), true, null)
       const idle = Number(safe.idleUsdc)
       if (!by.size) by.set('idle', { inV: 0, outV: Number.isFinite(idle) ? idle : 0, fees: null })
       const statements = (fees: boolean) => [...by].map(([pool, { inV, outV, fees: f }]) => {
