@@ -12010,7 +12010,7 @@ export class Operator {
         } else {
           // otto/mamoru#617 (ST-15): only when the engine decided on that choice's weights, not on what it ran before them.
           const choice = runner.choice && runner.engine.cfg.policy.strategy === runner.choice.strategy ? runner.choice : null
-          acc.ops.push({ ...view, ...(this.inScope(acc, 'yield_fee') ? { feeScoped: true as const } : {}), ...(choice ? { choice: { ...choice } } : {}) })
+          acc.ops.push({ ...view, ...(this.inScope(acc, 'yield_fee') ? { feeScoped: true as const } : {}), ...(choice ? { choice } : {}) })
         }
       }
       changed = true

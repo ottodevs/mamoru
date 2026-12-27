@@ -208,6 +208,7 @@ describe('a change of strategy (#617, spec 019 ST-15)', () => {
     expect(costOf([gas])).toBe(30_000n)
     // 0.01 % of what went in: 5.75 USDC is what was left of it.
     expect(costOf([gas, { ...sold, facts: facts('8000', '0') }])).toBe(38_575n)
+    expect(costOf([{ ...sold, tokenIn: 'WETH', amountOut: '41200000', pool: 'pool:WETH/USDC/3000', facts: facts('1', '0') }])).toBe(123_972n)
     expect(costOf([gas, { ...sold, facts: facts('8000', '2000') }])).toBe(40_575n)
     expect(costOf([gas, { ...sold, facts: facts('8000', '-2000') }])).toBe(36_575n)
     expect(costOf([{ ...sold, facts: facts('8000', '-900000') }])).toBe(0n)
