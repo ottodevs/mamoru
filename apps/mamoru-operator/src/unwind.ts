@@ -79,21 +79,24 @@ const WITHDRAW_ROOM_BPS = 10_100n
 const CAPPED_REDEEM_BPS = 9_900n
 
 /**
- * The vault can pay the whole holding now. MetaMorpho floors `maxRedeem` twice (shares to USDC and back), so with nothing
- * short it still reads under the balance, by less than the shares of one USDC unit; its `redeem` takes the balance all the
- * same. A vault whose share is worth a unit or more (`waBasUSDC`, which refuses a redeem above `maxRedeem`) gets no allowance.
+ * Vaults whose `redeem` does not check `maxRedeem`, each verified on chain (otto/mamoru#620). MetaMorpho floors `maxRedeem`
+ * twice (shares to USDC and back), so with nothing short it still reads a rounding under the balance, for every holder.
  */
-const paysWhole = (v: VaultHolding): boolean => v.maxWithdraw >= v.assets && v.maxRedeem + (v.assets > 0n ? v.shares / v.assets : 0n) >= v.shares
+const REDEEMS_ABOVE_MAX: ReadonlySet<string> = new Set(['vault:gtUSDCp'])
+
+/** The vault can pay the whole holding at the read block. Any other vault refuses a redeem above its `maxRedeem`. */
+const paysWhole = (v: VaultHolding): boolean => v.maxWithdraw >= v.assets && (v.maxRedeem >= v.shares || (v.maxRedeem > 0n && REDEEMS_ABOVE_MAX.has(v.name)))
 
 /**
  * otto/mamoru#210: the vault part of a withdrawal or a Stop. Vaults first (they are the stables bucket and pay out
  * without a swap), in `order` (the policy's), each only as far as still needed. `need` null: everything (Stop).
- * Review of #153: the batch is one MultiSend, so no vault call may sit at the edge of what the vault can pay at the
+ * Review of #153: the batch is one MultiSend, so a part never sits at the edge of what the vault can pay at the
  * read block: a whole vault is `redeem(all)` only when it can pay all of it (`paysWhole`); a part is `withdraw(assets)` only with 1 %
  * of liquidity to spare; otherwise `redeem` of 99 % of `maxRedeem`, counted at what those shares pay less a unit.
  * Returns the exits and what of `need` (or of the holdings, for a Stop) the vaults cannot pay now.
- * Known limit: `maxRedeem`/`maxWithdraw` are capped at the holding, so a whole-vault redeem cannot see liquidity just
- * above it; a borrow landing first reverts the batch, and the next prepare reads the shortfall and takes the capped path.
+ * Known limit: `maxRedeem`/`maxWithdraw` are capped at the holding, so a whole-vault redeem cannot see that the liquidity
+ * is no more than it; a borrow (or the interest of the wait) then reverts the batch, nothing moves, and the next prepare
+ * reads the shortfall and takes the capped path.
  */
 export function planVaultExit(vaults: readonly VaultHolding[], need: bigint | null, order: readonly string[]): { exits: VaultExit[]; short: bigint } {
   const rank = (v: VaultHolding) => {
