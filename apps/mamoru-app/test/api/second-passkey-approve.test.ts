@@ -656,6 +656,9 @@ describe('every route that asks for or sends an owner approval takes any passkey
     '/guardian/challenge': 'a nonce for the recovery file to sign',
     '/second-passkey': 'the credential id of a passkey that is an owner already',
     '/passkey-backup': 'a tick in the panel',
+    '/strategy/challenge': 'what an owner passkey signs to choose a strategy: no operator is asked (strategy-choice.test.ts)',
+    '/strategy': 'that choice, checked by the Worker for any passkey of the account (strategy-choice.test.ts)',
+    '/strategy/keep': 'the answer to a notice',
   }
   const owned = '/api/accounts/:accountKey'
 

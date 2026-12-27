@@ -392,6 +392,23 @@ export type OverCap = { code: 'DEPOSIT_OVER_CAP'; usdc: string; capUsdc: string;
 // POST /api/accounts/:accountKey/renew  OwnerSignature -> OpView
 // POST /api/accounts/:accountKey/stop                body: OwnerSignature -> OpView
 // Stop allocation: revoke every grant, close every position, swap the volatile side to USDC. USDC stays in the Safe.
+// otto/mamoru#617 (spec 019): the strategy an owner chooses. Behind the /ops flag `strategies`, all but the GET: off, or on an
+// account it is not for, 409 STRATEGY_NOT_OFFERED. Every answer that is not a 200 left the account as it was.
+// GET  /api/accounts/:accountKey/strategy            -> StrategyView
+// POST /api/accounts/:accountKey/strategy/keep       -> StrategyView   ("Keep my pools": takes the notice away, chooses nothing)
+// POST /api/accounts/:accountKey/strategy/challenge  body: StrategyChoice -> StrategyChallenge
+// POST /api/accounts/:accountKey/strategy            body: StrategyRequest -> StrategyView
+// Both: 409 STRATEGY_NEEDS_WAY_BACK (no second way back into the account), 409 RECOVERY_PENDING, 409 SIGNER_NOT_OWNER, 503
+// STRATEGY_SECURITY_NOT_READ | SIGNER_NOT_READ | OPERATOR_UNAVAILABLE. The second: 409 STRATEGY_CHALLENGE_EXPIRED |
+// STRATEGY_CHALLENGE_USED, 400 STRATEGY_PROOF_REFUSED.
+export type StrategyChoice = { strategy: 'vault' } | { strategy: 'policy'; policyId: string }
+/** `id` grows with every choice; `policyId`: the signed policy a `policy` choice runs, null for `vault`. */
+export type StrategyChoiceView = { id: number; strategy: 'vault' | 'policy'; policyId: string | null; approvedAt: string }
+/** `choice` null: none made, the account runs its policy. */
+export type StrategyView = { choice: StrategyChoiceView | null; keptPools: boolean }
+/** `challenge` is good for this account and this choice only; `credentialIds`: the passkeys that can approve it, this device's first. */
+export type StrategyChallenge = SignInChallenge & { credentialIds: string[] }
+export type StrategyRequest = StrategyChoice & SignInRequest
 // GET  /api/accounts/:accountKey/ops?after=          -> { ops: OpView[] }
 // asset: what the recipient receives. amountUsdc is always the USDC the Safe spends; for EURC/ETH/JPYC
 // the operator swaps it on Uniswap with the recipient as the swap output (ETH is unwrapped from WETH).

@@ -6,6 +6,7 @@ import type { Db } from './env.ts'
 import { ConfigError, liveFunds, readSettings, walletConnectProjectId } from './env.ts'
 import { apiError } from './errors.ts'
 import { ApproversUnread } from './accounts/approver.ts'
+import { strategyRoutes } from './accounts/strategy.ts'
 import { DeviceSessionAuth } from './auth/device-session.ts'
 import { renewalEpoch } from './accounts/session-owners.ts'
 import { signIn } from './auth/routes.ts'
@@ -149,6 +150,8 @@ export function createApp(options: AppOptions = {}) {
   app.route('/api/accounts', backupOwnerRoutes(operatorFetch, chainFetch))
   app.route('/api/accounts', guardianRoutes(operatorFetch))
   app.route('/api/accounts', passkeyRoutes())
+  // otto/mamoru#617: the strategy an owner chooses, behind /ops strategies.
+  app.route('/api/accounts', strategyRoutes(operatorFetch))
   // otto/mamoru#497: a recovery with the recovery file; no session (the passkey is lost), behind /ops guardian_recovery.
   app.route('/api/recovery', recoveryRoutes(operatorFetch))
   app.route('/api/accounts', accounts)

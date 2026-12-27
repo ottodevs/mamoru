@@ -83,7 +83,7 @@ export async function operatorSignature(secret: string, method: string, path: st
 }
 
 /** A signed GET of `/api/accounts/<key>/<what>` at the operator of `row`'s chain; null when it cannot be had (unset, unreachable, not OK). */
-async function operatorGet(c: Context<AppEnv>, operatorFetch: OperatorFetch, row: AccountRow, what: string): Promise<unknown | null> {
+export async function operatorGet(c: Context<AppEnv>, operatorFetch: OperatorFetch, row: AccountRow, what: string): Promise<unknown | null> {
   const env = c.env
   const operatorUrl = operatorUrlFor(env, row.chain_id)
   if (!liveFunds(env) || !env.OPERATOR_SECRET || !operatorUrl) return null

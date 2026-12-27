@@ -280,6 +280,18 @@ export function ownerThatSigned(a: Approvals, owners: readonly Address[], creden
 }
 
 /**
+ * otto/mamoru#617: the credentials whose passkey approves for the account of `row` (`a`, asked for `owner`; null, the flag
+ * is off: the creation one) and is an owner of its Safe with `owners`, this device's first. For an approval that is an
+ * assertion and no transaction, so no operator says it.
+ */
+export function credentialsThatApprove(a: Approvals | null, row: AccountRow, owners: readonly Address[]): string[] {
+  const creation = creationOf(row)
+  return hintedFirst(a ?? { row, creation, passkeys: [creation], hint: null })
+    .filter((p) => ownerOn(a?.creation ?? creation, p, owners))
+    .map((p) => p.credentialId)
+}
+
+/**
  * The passkeys of `passkeys` that approve on a Safe read as `read`, for the account created as `home`. `created`: the owners
  * it will have when it is not deployed yet.
  */
