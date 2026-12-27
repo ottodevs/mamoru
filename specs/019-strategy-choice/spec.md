@@ -42,12 +42,13 @@ owner picks another.
 ### The choice
 
 - **ST-01** The strategy of an account is `vault`, or `policy` with the id of a policy. `vault` puts every bucket other
-  than Stable at 0, remote and token buckets included, and gives their weight to Stable. `policy` runs that signed
+  than Stable at 0, remote ones included, gives their weight to Stable and sells the held token of spec 020. `policy` runs that signed
   policy, lowered only by a setting (ST-07). No row means the policy the account runs today.
 - **ST-02** A choice is offered and accepted only for an account whose policy has a Stable bucket with vaults (v7, v8 and
   the version of #618). `policy` is accepted only for the version of #618, which is what `70 / 30` means: with an
-  assertion when the account already runs it, with the signed policy transaction when it does not. Any other account
-  does not see the notice.
+  assertion when the account already runs it, with the signed policy transaction when it does not. An account with money on
+  another chain brings it home first (spec 020 HB-03). The strategy already in force is refused; after a Stop none is in force.
+  Any other account does not see the notice.
 - **ST-03** A choice needs proof from a signer that can approve for the account (the set spec 018 defines): a passkey
   assertion over a challenge bound to the account, the environment, the strategy and the policy id, or the signed
   policy transaction of the first `70 / 30`, checked by the Worker like any owner operation. Each proof is accepted
@@ -74,17 +75,18 @@ owner picks another.
   of this either. Exits, withdrawals and stops run as always. It is unknown when no list was ever accepted, and when the
   row names a policy the account does not run yet. This holds on every result ST-07 names.
 - **ST-07** The strategy is applied last, on every result `forAccount` can return: D1, last-known-good, the local file
-  and the code defaults. No setting can raise an account above its strategy; any of them can lower it.
+  and the code defaults. No setting can raise an account above its strategy; any of them can lower it. For the
+  bitcoin of `70 / 30`, a setting stops buys and never sells (spec 020 HB-06).
 - **ST-08** The operator reports per account the row it runs, whether it comes from a kept list, and whether the move is
   finished. `vault` is finished when no pool position worth its exit is left outside `stables-lp`, no volatile token is
   above the dust floor the engine already uses and no USDC the engine would lend waits outside the vault. USDC over the
   account's cap and harvested USDC under its own floor stay outside on purpose and do not count; USDC a full vault cannot
-  take does. With anything unread, another chain of the account included, it is not finished. `70 / 30` is finished at the
-  first review on that policy with nothing left to do and nothing holding it back (ST-06, or a setting of ST-07). Finished
-  stays finished until the next choice. A USDC/USDT position is left as it is and shown in Positions.
+  take does. With anything unread, another chain of the account included, it is not finished. `70 / 30` is finished as
+  spec 020 HB-19 says. Finished stays finished until the next choice. A USDC/USDT position is left as it is and shown in
+  Positions.
 - **ST-09** On `100% vault` and on `70 / 30`, a price move alone never makes the engine trade. What a deposit or a
-  withdrawal does is defined in #618, which trades only the amount that arrives or leaves, never the holdings to restore
-  the mix.
+  withdrawal does is defined in spec 020, which trades only the amount that arrives or leaves, never the holdings to restore
+  the mix. A buy that waited for room in the cap, for gas or for a price gate is still that deposit or choice, not a price move.
 
 ### The app
 
@@ -107,8 +109,8 @@ owner picks another.
   newest choice wins, also in the middle of a move or while a signature waits to confirm.
 - **ST-15** History shows the change as **one** entry in the Account bucket, `Changed strategy to 100% vault`. Its detail
   lists the steps with their transactions, the cost paid, that they ran inside the limits the owner signed and that the
-  choice stays open. A step is an engine operation run for that row until the move is finished (ST-08); it carries the row
-  id. Deposits, withdrawals and everything after that are entries of their own. A move left before its end, by a stop or a
+  choice stays open. A step is an engine operation run for that row until the move is finished (ST-08), and first of all the policy
+  transaction the owner signed for it, when there was one; it carries the row id. Deposits, withdrawals and everything after that are entries of their own. A move left before its end, by a stop or a
   later choice, never reads as finished.
 - **ST-16** The whole of it is behind one scopable flag, `strategies`, default off. The flag gates the screens and new
   choices only: turning it off never changes what an account runs.

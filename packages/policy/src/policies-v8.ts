@@ -15,10 +15,10 @@ import type { PolicyVersion } from './types.ts'
 import { exitOnlyV3Grant, manageAnyV3Only, v4CapFormulas, V4_POOLS, type V4PoolSpec, type V4Usage } from './v4-grants.ts'
 
 /** v7's (policies-v7.ts V7_USAGE). */
-const V8_USAGE: V4Usage = { enterSwap: 3_000, enterMint: 1_000, manageAny: 32_000 }
+export const V8_USAGE: V4Usage = { enterSwap: 3_000, enterMint: 1_000, manageAny: 32_000 }
 
 /** userOps per vault and approval, as v7's VAULT_USAGE. */
-const VAULT_USAGE = 256
+export const V8_VAULT_USAGE = 256
 
 /**
  * The Base pools of v8. Stables as v6/v7. Balance (WETH/USDC) at its 25 % share (v6/v7 sized it for 35 %) and USDC/cbBTC at
@@ -50,7 +50,7 @@ export const conservadorLiveV8: PolicyVersion = {
     ...conservadorLiveV7.session,
     caps: [...v4CapFormulas('stables', V8_POOLS.stables), ...v4CapFormulas('risk', V8_POOLS.balance), ...v4CapFormulas('btc', V8_POOLS.btc)],
     grants: [
-      ...V7_VAULTS.map((vault) => vaultSupplyGrant({ vault }, VAULT_USAGE)),
+      ...V7_VAULTS.map((vault) => vaultSupplyGrant({ vault }, V8_VAULT_USAGE)),
       manageAnyV3Only(V8_POOLS.balance, V8_USAGE),
       exitOnlyV3Grant(V8_POOLS.stables, V8_USAGE),
       manageAnyV3Only(V8_POOLS.btc, V8_USAGE),

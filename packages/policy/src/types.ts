@@ -143,6 +143,13 @@ export type PolicyVersion = {
    * account, and a remote bucket's share waits here as savings until it is bridged. Absent: one chain, as before.
    */
   remoteBuckets?: RemoteBucket[]
+  /**
+   * otto/mamoru#618 (spec 020): a token the account buys once and holds. `shareBps` is its share of the money the policy
+   * places, applied when the owner chooses the strategy and to each deposit, never again as a target: a price move
+   * trades nothing. It is not a bucket: the weights add up without it and never see the token. `pool` is only where it is
+   * bought and sold. Absent: nothing is held, and an idle volatile token is a leftover, as before.
+   */
+  hold?: HoldRule
   savingsAsset: RegistryName
   gasReserveWei: bigint
   harvest: { costFactorBps: number }
@@ -326,6 +333,9 @@ export type PolicyVersion = {
     pauseGate?: Address
   }
 }
+
+/** otto/mamoru#618 (spec 020 HB-01): the token a policy holds, the pool it is traded in, and its share in bps. */
+export type HoldRule = { token: RegistryName; pool: RegistryName; shareBps: number }
 
 /** MamoruGasPolicy.Caps (contracts/action-policy/src/MamoruGasPolicy.sol), field for field. Wei and gas units. */
 export type GasCaps = {

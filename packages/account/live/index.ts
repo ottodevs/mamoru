@@ -160,7 +160,7 @@ export function gasReserveCalls(safe: Address, r: LiveGasReserve, registry: Regi
  * `reserve`: the Safe buys its own gas reserve after the grants are enabled (gasReserveCalls).
  */
 export function activationBatch(
-  a: LiveAccount,
+  a: Pick<LiveAccount, 'safe' | 'registry'>,
   grants: SessionGrant[],
   revoked: Hex[],
   opts: { trust?: boolean; policiesFor?: (grant: SessionGrant, index: number) => SessionPolicies | undefined; attest?: readonly Address[]; reattest?: readonly Address[]; attestData?: Hex; reserve?: LiveGasReserve } = {},

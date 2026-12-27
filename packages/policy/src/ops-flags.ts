@@ -351,15 +351,15 @@ export const OPS_FLAGS = {
     description: 'Home shows a note for each recovery request pending on the owner\'s Safes ("A recovery was started for this account on …; it completes on …. If it was not you, cancel it."), with the passkey cancel on Base (otto/mamoru#512). The detection and the ops alert run without it. Scopable to accounts.',
   },
   /**
-   * otto/mamoru#617 (spec 019 ST-16), default off, app only (the operator ignores it): an owner can choose the strategy of
-   * the account with their passkey. It gates the screens and new choices, never what an account runs: a choice already made
+   * otto/mamoru#617 (spec 019 ST-16), default off: an owner can choose the strategy of the account with their passkey. The app
+   * asks it; the operator only before it prepares the signature of `70 / 30` (otto/mamoru#618). It gates the screens and new choices, never what an account runs: a choice already made
    * stays in force with the flag off. Scopable to accounts (key or Safe address); an environment in the scope turns it on
    * for nobody.
    */
   strategies: {
     scopable: true,
     label: 'Strategies: the owner chooses',
-    description: 'The owner can choose the strategy of the account (100% vault) with their passkey, or keep the pools (otto/mamoru#617). Off, nobody can make a new choice; accounts that already chose keep their strategy. Scopable to accounts.',
+    description: 'The owner can choose the strategy of the account (100% vault, or 70 / 30) with their passkey, or keep the pools (otto/mamoru#617). Off, nobody can make a new choice; accounts that already chose keep their strategy. Scopable to accounts.',
   },
 } as const satisfies Record<string, OpsFlagDef>
 

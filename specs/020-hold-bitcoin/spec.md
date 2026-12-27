@@ -1,7 +1,7 @@
 # 020: The engine holds bitcoin (policy v9, `70 / 30`)
 
 Ticket: otto/mamoru#618. Needs spec 019 (otto/mamoru#617), which decides who chooses, how and when.
-Status: r5, 27 Dec 2026, after four rounds of review by two models of different families. Three owner decisions at the end.
+Status: r6, 27 Dec 2026, implemented as written here (r5 had four rounds of review by two models of different families). Three owner decisions at the end.
 
 ## Decision (both partners, 23 Dec 2026)
 
@@ -67,7 +67,7 @@ withdraws, stops or chooses `100% vault`.
   it is read at one block, and that block is the deposit mark. It waits while an operation is unsettled, a deposit above the entry floor is less than ten minutes
   deep, or a balance, a vault, a position or the price could not be read: missing is unknown, never zero. The
   account is what this Safe holds outside the savings books (spec 012). Until it is fixed, the freed USDC waits.
-- **HB-10** After that, only three things change it: the USDC a confirmed buy spent, a withdrawal (HB-14) and a deposit (HB-13).
+- **HB-10** After that, only four things change it: the USDC a confirmed buy spent, a withdrawal (HB-14), a deposit (HB-13) and the lowering below.
   **The price of bitcoin never does.** Wherever it is used, it is the lower of that number and the USDC on the Safe and in the vaults, savings
   books apart. A vault that cannot pay today makes the buy wait and changes nothing. If that USDC, at what the vaults hold and not at what they
   can pay today, is below `due`, `due` is lowered to it for good. A balance that cannot be read lowers nothing.
@@ -78,7 +78,8 @@ withdraws, stops or chooses `100% vault`.
   limits as the contract counts them, behind the price gates of every swap. It waits while an operation of the engine or of the owner is unsettled:
   one that is not on chain stays so until another with its nonce is, or it can no longer execute.
   USDC that comes out of a vault or an emptied pool needs no room in the cap: it was placed already. If the Safe is short of USDC the vaults pay first, only for a swap that would pass its gates in that same review. The USDC of
-  `due` is reserved for a day from when it is on the Safe; after that it goes to the vault and `due` waits. Below the entry floor nothing is
+  `due` is reserved for a day from when it is on the Safe; after that it goes to the vault and `due` waits. What a deposit brings is reserved only
+  within the room in the cap; once reserved, its swap needs none. Below the entry floor nothing is
   reserved or bought, and `due` adds up until it is worth its gas.
 - **HB-12** `vault` ends `due` and, once no buy is unsettled, sells all the cbBTC in slices. The USDC goes to the vault. `70 / 30` again opens a new `due` once
   the last sale is settled, and the cbBTC not sold yet counts in it.
@@ -91,16 +92,18 @@ withdraws, stops or chooses `100% vault`.
   What a withdrawal took from a deposit not counted yet (HB-14) comes off it once, when both are in.
   No deposit is counted while an operation of the account is unsettled, a withdrawal and a Stop too. Harvested fees are not deposits.
   With idle USDC above the vault's floor, the review reads the deposits before it places it. What the scan skipped goes to the vault whole.
+  A scan that does not answer in ten seconds holds no review back: the money goes to the vault, and the buy is paid from there once the deposit is counted.
 - **HB-14** **A withdrawal takes from both sides in the proportion they have.** The held side is the cbBTC at the TWAP plus `due`; the
   other is the rest of the account, savings included, which leave first as today (SAV-R5). The held side's part
   of everything that leaves, fee included, comes from `due` first and then from selling cbBTC, as little as the signed
-  minimum allows. The vault gives the rest. If one side cannot, the other covers it. A part below the sale floor comes from
+  minimum allows. The vault gives the rest. If one side cannot, the other covers it. A part below the sale floor (1 USDC) comes from
   the vault. The owner sees the bitcoin to be sold before signing. What it takes from `due` counts when it confirms.
-  What fits in a deposit that is not counted yet comes whole from the USDC and the vault, and the operation says how much; only what is above it
-  is split.
+  What fits in what is left of a deposit not counted yet, after what earlier withdrawals took from it, comes whole from the USDC and the vault, and
+  the operation says how much; only what is above it is split. An account that holds bitcoin sees one largest amount, not the two of `savings`.
   The account has one of these at a time: a buy, a sale, a withdrawal or a Stop. While one is unsettled no other is stored, and what
-  is not stored is not sent. If `due` or the deposits not counted yet changed, or a buy or a sale was stored, since a withdrawal or a Stop was prepared, or the
-  check of HB-17 answers differently, it is not sent: the app prepares it again and the owner signs the new one.
+  is not stored is not sent. If less is left of `due` or of those deposits than a withdrawal takes, or a buy or a sale was stored since it was prepared, or the
+  check of HB-17 answers differently, it is not sent: the app prepares it again and the owner signs the new one. A Stop does not depend on the
+  deposits. One that only revokes, with nothing to sell, is never held back.
 - **HB-15** No withdrawal sells more cbBTC than it needs. Before `due` is fixed, under `vault` or with the state in doubt (HB-17), it takes
   USDC and the vaults first and sells cbBTC only for what is missing. `savings` in the existing choice of source means what it means today and never sells cbBTC. The largest
   withdrawal offered counts the cbBTC at its signed minimum.
@@ -180,7 +183,8 @@ Cap of 15,000. Swap costs and interest left out.
 - **H-14** (HB-18) The approval's total runs out in the middle of a sale: the app asks for the renewal, and after it the sale ends.
 - **H-15** (HB-20 to HB-23) 7,000 in a vault at 5 % and 3,000 in cbBTC show 3.5 %. A rise of 1,500 adds nothing to Earned or to the fee.
 
-H-01 to H-11, H-13 and H-14 run on a fork with the same `decide` as production.
+H-01, H-04 to H-07 and H-09 are one run on a fork with the live operator (`e2e-hold`), and H-10 another with the live contract (`t13-fork`). The rest are
+tests over the same `decide` and operator code as production.
 
 ## Threats
 
@@ -199,7 +203,7 @@ H-01 to H-11, H-13 and H-14 run on a fork with the same `decide` as production.
 
 ## Changes to spec 019
 
-Applied to its text in the pull request of T1, in agreement with whoever holds it then.
+Applied to its text with the implementation of this spec.
 
 - ST-01: a "token bucket" is the `hold` of this spec.
 - ST-02: `70 / 30` needs an account with no money on another chain (HB-03), and choosing the strategy already in force is refused. After a Stop none is in force.
@@ -219,7 +223,7 @@ One PR each, in this order. None deploys, turns the flag on or changes a live ac
 4. **T4, money out** (HB-14 to HB-16): withdrawal and Stop. Accepts H-06, H-09 and the withdrawal of H-13.
 5. **T5, the way in** (HB-03), in one step with T7 of spec 019: the signed change to v9 and its check in the Worker. Accepts H-12, and S-05, S-08
    and S-12 of spec 019.
-6. **T6, fork run** of the whole life of an account. Accepts H-01, H-07, H-14.
+6. **T6, fork run** of the whole life of an account. Accepts H-01 and H-07. H-14 is an operator test.
 7. **T7, app** (HB-18, HB-20 to HB-23): Positions, rate, result, History, report, Stats and the withdrawal review. Accepts H-15.
 
 T1 to T7 are on beta, for the accounts of the team, before anyone else sees `70 / 30`.
