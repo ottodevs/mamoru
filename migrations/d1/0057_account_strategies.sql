@@ -6,7 +6,7 @@
 -- order of the choices, for the Worker and for the operator. `approved_at` is only shown.
 -- Apply before the Worker that reads it. The operator's pull of the engine settings fails without the table (the operator
 -- keeps the last settings it accepted): an empty list in its place would read as "nobody chose anything".
--- bunx wrangler d1 execute mamoru --remote --file migrations/d1/XXXX_account_strategies.sql
+-- bunx wrangler d1 execute mamoru --remote --file migrations/d1/0057_account_strategies.sql
 CREATE TABLE IF NOT EXISTS account_strategies (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   account_key TEXT NOT NULL CHECK (account_key = lower(account_key) AND account_key <> ''),
