@@ -1,94 +1,105 @@
 # 020: The engine holds bitcoin (policy v9, `70 / 30`)
 
 Ticket: otto/mamoru#618. Needs spec 019 (otto/mamoru#617), which decides who chooses, how and when.
-Status: r1, 27 Dec 2026. Three owner decisions at the end.
+Status: r2, 27 Dec 2026, after a review by two models of different families. Three owner decisions at the end.
 
 ## Decision (both partners, 23 Dec 2026)
 
 `70 / 30` is 70 % USDC in the Stable vaults and 30 % cbBTC held on the Safe. The bitcoin is bought once and held. A price
 move alone never makes the engine buy or sell.
 
-**One sentence:** the owner signs a policy whose cbBTC the engine buys once, counts, and never sells unless the owner
+**One sentence:** the owner signs a policy whose cbBTC the engine buys once and holds, and that is sold only when the owner
 withdraws, stops or chooses `100% vault`.
 
 ## State in code (`feat/617-strategy-operator`, on main `050c9174`)
 
 - Buckets are pools or vaults. An idle volatile token is a leftover: `idleConvertOf` sells it, and `bucketValues` counts it in
   the total and in no bucket. Today the engine would sell the 30 % at the next review.
-- Weights are read again at every review, so a token bucket with a weight of 30 % would be traded back to 30 % on every
-  price move. That is the rebalancing the decision rules out.
+- Weights are targets, read again at every review: past its band, a token bucket at 30 % would be traded back to 30 %. That is
+  the rebalancing the decision rules out.
 - The engine already has a layer that the weights do not see: the savings books (`principalObs`, spec 012 SAV-R4).
 - `MamoruActionPolicyV3` allows the swap of a pool both ways, to the Safe only, inside a price band and under a daily and a
   total limit in USDC. A session with that swap and no mint or increase is a list of actions: no new contract.
 - A withdrawal that idle USDC and the vaults cannot cover sells **every** idle token whole (`reducePlan`), whatever is missing.
   A Stop sells all of them, which is right.
-- Deposits are kept as rows, 10 minutes deep, each once by transaction and log index (`deposits.ts`). Nothing consumes them.
+- Deposits are read by block range, 10 minutes deep, and kept as rows for History (`deposits.ts`): at most 200, and a gap
+  longer than a day is skipped. No money decision uses them.
+- The engine works on one operation at a time, and derives its books (`harvested.ts`, `savings.ts`) from the stored operations
+  up to the block the balances were read at. No counter can be out of step with them.
+- The contract keeps, per account, pool and approval, the total it has let through (`spendOf`). The engine already reads it.
 - The app shows idle cbBTC as money that waits, hides a swap with no mint after it, and has no row for a held token.
 
 ## Requirements
 
 ### The policy
 
-- **HB-01** `conservador-live-v9` has Stable at 10000 in the vaults of v8, the other buckets of v8 at 0, no remote bucket, and a
-  new field `hold: { token: cbBTC, pool: USDC/cbBTC/500, shareBps: 3000 }`. The field is absent from every other policy, so
-  no other hash changes. `conservador-lab-v9` is its twin for forks.
-- **HB-02** Its sessions: the vault grants of v8; for the hold pool, both approvals, the swap, decrease, collect and burn, and
-  **no mint and no increase**; for the other pools, exit only. The limits of the hold pool come from its share: 60 % of
-  the signed cap a day and 300 % per approval, buys and sells together.
-- **HB-03** v9 is reached only by choosing `70 / 30` (ST-02), from v7 or v8, with one signature. It is never offered as an update
-  and a Start never picks it.
+- **HB-01** `conservador-live-v9` has Stable at 10000 in the vaults of v8, the other buckets and limits of v8 at weight 0, no
+  remote bucket, and a new field `hold: { token: cbBTC, pool: USDC/cbBTC/500, shareBps: 3000 }`. The field is absent from
+  every other policy, so no other hash changes. `conservador-lab-v9` is its twin for forks.
+- **HB-02** No session can mint or add liquidity. The one of the hold pool swaps both ways and closes old positions; its limit is 60 %
+  of the signed cap a day and 300 % per approval, buys and sells together. The WETH exit is held to WETH -> USDC by its own
+  rules, because the hold session leaves a USDC allowance on the router that all of them share. The USDC/USDT exit is as in v8, at its fixed price.
+- **HB-03** v9 is reached only by choosing `70 / 30` (ST-02), from v7 or v8, with one signature that admits every open position.
+  It is never offered as an update and a Start never picks it. An account with money on another chain brings it home first.
 
 ### The held layer
 
-- **HB-04** Under a policy with `hold`, everything but the hold step decides on the account **without** the held token and
-  without the USDC reserved for it. No weight, band, idle sale, re-range or harvest sale can touch either. The cap
-  counts both at their value today.
-- **HB-05** Pool positions that v9 does not enter are emptied whatever their size, as under `vault`. A USDC/USDT position stays
-  held until its own opt-in, as in v8, and counts on the Stable side.
-- **HB-06** No setting sells the held token. The exposure setting below 10000, a scheduled entry pause of the bucket,
-  a fall freeze and `strategy: 'unknown'` stop its **buys**; `unknown` stops the sale of an excess too. Leaving the chain still sells everything.
+- **HB-04** The held token is all the cbBTC on the Safe, whoever sent it. Under a policy with `hold`, everything but the hold
+  step decides on the account without it and without the USDC reserved for a buy (HB-11): weights, idle sales, harvest sales
+  and vault deposits. The cap counts both, at their value today.
+- **HB-05** The pools of v9 are being left: no entry, re-range or merge, and they are emptied whatever their size. A position not worth
+  its operation is left there and holds nothing back. A USDC/USDT position stays until its own opt-in, as in v8, and
+  counts on the Stable side.
+- **HB-06** By itself the engine sells the held token only under `vault` or when the chain is being left. No setting sells it: the exposure
+  setting below 10000, an entry pause, a fall freeze and `strategy: 'unknown'` only stop its **buys**.
 
-### The book
+### The buy
 
-- **HB-07** The operator keeps one book per account in `accounts.json`: the choice it belongs to, its state (`opening`, `open`,
-  `closing`), `due` (USDC still to spend on the token), `excess` (token still to sell), `arrived` (USDC not split yet) and
-  the block up to which deposits were counted.
-- **HB-08** A book opens for a **new row** of the choices table that names this policy, and for nothing else. A renewal, a
-  restart, a new settings version or the same row again never opens one. With no row there is no book, and nothing is bought or sold.
-- **HB-09** While `opening`, the pools are emptied, the cbBTC they return is kept, other tokens are sold and USDC waits. At the
-  first review with nothing left to empty, the amounts are fixed **once**, at the TWAP: `due` = 30 % of the money the cap
-  covers, less the cbBTC there is. If there is more cbBTC than that, the difference is the `excess`. The book is then `open`.
-- **HB-10** `due` only goes down by what a confirmed buy spent, by a withdrawal (HB-15) or by cbBTC on the Safe that the book did
-  not expect, at the TWAP. It only goes up by HB-13. It is never above the USDC the account has. The price of bitcoin never changes it.
-- **HB-11** A buy is one swap no larger than what the pool takes inside the impact limit, `due`, and what is left of the daily
-  limit, behind the price gates of every swap. If the Safe is short of USDC, the vaults pay it first, only for a
-  swap that would pass its gates in that same review. Below the entry floor nothing is bought or reserved: the USDC goes to
-  the vault and `due` waits for the next deposit.
-- **HB-12** The strategy `vault` turns the book to `closing`: all the cbBTC is sold in slices, `due` is 0 and the USDC goes to the
-  vault. Choosing `70 / 30` again opens a new book, and the cbBTC not sold yet counts in it.
+- **HB-07** One number says what is left to buy: `due`, in USDC. The operator stores what opened it and which deposits it counted; what
+  was spent or withdrawn is derived from the stored operations, each once, up to the block the balances were read at.
+- **HB-08** `due` opens at the first review where the account runs the policy its newest row names, if none is open and no earlier one
+  carried that row or a later one. The same strategy chosen again, a renewal, a restart or a new settings version keep the
+  one there is. With no row, nothing is bought.
+- **HB-09** It is fixed **once**, when the pools are empty (HB-05): 30 % of the account at the TWAP, less the cbBTC there is. If there
+  is more cbBTC than that, `due` is 0 and nothing is sold. All of it is read at one block, and that block is the deposit mark. It waits
+  while an operation is unsettled, or a balance, a vault, a position or the price could not be read: missing is unknown, never zero. The
+  account is what this Safe holds outside the savings books (spec 012). Until it is fixed, the freed USDC waits.
+- **HB-10** After that, `due` goes down by the USDC a confirmed buy spent and by a withdrawal (HB-14), and up by a deposit (HB-13). It is
+  never above the USDC that can pay it, on the Safe or in the vaults, savings books apart. **The price of bitcoin never changes it.**
+- **HB-11** A buy is one swap, no larger than `due`, the pool inside the impact limit, the room in the cap and what is left of both signed
+  limits as the contract counts them, behind the price gates of every swap. It waits while an operation of the engine or of the owner is unsettled.
+  If the Safe is short of USDC the vaults pay first, only for a swap that would pass its gates in that same review. The USDC of
+  `due` is reserved for a day; after that it goes to the vault and `due` waits. Below the entry floor nothing is
+  reserved or bought, and `due` adds up until it is worth its gas.
+- **HB-12** `vault` ends `due` and sells all the cbBTC in slices. The USDC goes to the vault. `70 / 30` again opens a new `due` once
+  the last sale is settled, and the cbBTC not sold yet counts in it.
 
 ### Money in and out
 
-- **HB-13** **A deposit is split 70 / 30 as it arrives; what was there is not touched.** Each deposit counts once: the book moves
-  its block mark and `arrived` in the same write. When the cap has room, 30 % of what fits goes to `due` and the rest to
-  the vault. Money the cap leaves out waits in `arrived` until it fits. USDC of the account that comes home from another chain counts the same.
-- **HB-14** With idle USDC above the vault's deposit floor, the review reads the deposits before it places anything, and a transfer
-  that is not final yet waits. A deposit that the scan missed goes to the vault whole. It is never counted twice.
-- **HB-15** **A withdrawal takes from both sides in the proportion they have today.** First the USDC in `arrived`. Then, for the
-  rest, the held side gives its share: from `due` first, then selling cbBTC for what is missing and no more; the vault
-  gives the other part. The owner sees the bitcoin that will be sold before signing. What the withdrawal takes from the book is stored in the operation
-  and applied when it confirms. `savings` in the existing choice of where to take it from still means the vault only.
-- **HB-16** A withdrawal that one side cannot cover takes the rest from the other. A cbBTC part below the sale floor comes from the
-  vault. The largest withdrawal the app offers counts the cbBTC.
-- **HB-17** A Stop sells all the cbBTC, as it does today, and ends the book.
+- **HB-13** **A deposit is split 70 / 30 as it arrives; what was there is not touched.** 30 % of each deposit goes to `due` and the rest
+  to the vault. Deposits are counted by whole block ranges, 10 minutes deep and with no unsettled operation in them, from the
+  mark on; the mark and the sum are written together. A transfer at or below the mark never counts, whenever it is seen.
+  With idle USDC above the vault's floor, the review reads the deposits before it places it. What the scan skipped goes to the vault whole.
+- **HB-14** **A withdrawal takes from both sides in the proportion they have.** The held side is the cbBTC at the TWAP plus `due`; its part
+  of everything that leaves, fee included, comes from `due` first and then from selling cbBTC, as little as the signed
+  minimum allows. The vault gives the rest. If one side cannot, the other covers it. A part below the sale floor comes from
+  the vault. The owner sees the bitcoin to be sold before signing. What it takes from `due` counts when it confirms.
+- **HB-15** No withdrawal sells more cbBTC than it needs. Before `due` is fixed, under `vault` or with the state in doubt (HB-17), it takes
+  USDC and the vaults first and sells cbBTC only for what is missing. `savings` in the existing choice of source means what it means today and never sells cbBTC. The largest
+  withdrawal offered counts the cbBTC at its signed minimum.
+- **HB-16** A Stop sells all the cbBTC, as it does today, and ends `due`. If the account starts again, its row names a policy it
+  does not run, so it buys nothing (ST-06) until the owner chooses again.
 
 ### When something is wrong
 
-- **HB-18** If the book cannot be read, or the cbBTC on the Safe is below what the book expects with no operation that explains it,
-  the account buys nothing and sells nothing by itself, its USDC goes to the vault, and the operator raises an alert.
-  Withdrawals and Stop still work.
-- **HB-19** An `opening`, `closing` or `due` above the floor that lasts more than 24 hours is reported with its reason. The move is
-  finished (ST-08) when the book is `open` with `due` and `excess` below their floors.
+- **HB-17** The operator keeps the contract's total for the hold pool as the last known operation left it, from zero at each approval of v9.
+  If the contract says more before a buy, the stored state is older than the chain. Then, or if the state cannot be read, the
+  account buys nothing, its USDC goes to the vault and an alert is raised. Withdrawals, `vault` and Stop still work. A new choice
+  opens a new `due` once a person has cleared the alert.
+- **HB-18** When what is left of the approval's total cannot pay `due` or sell the cbBTC, waiting does not help: the app offers the renewal,
+  which keeps `due`. The review of a change says so beforehand.
+- **HB-19** The move is finished (ST-08) when no pool is left to empty, `due` is below its floor and the USDC is in the vault. A deposit
+  later does not reopen it. A `due` or a sale that waits more than a day is reported with its reason.
 
 ### What the owner sees
 
@@ -101,6 +112,8 @@ withdraws, stops or chooses `100% vault`.
 
 ## Worked example
 
+Cap of 15,000. Swap costs and interest left out.
+
 | Moment | Vault | cbBTC | Trades |
 |---|---|---|---|
 | Opens with 10,000 USDC | 7,000 | 3,000 | buys 3,000 once |
@@ -109,69 +122,78 @@ withdraws, stops or chooses `100% vault`.
 | Withdrawal of 2,500 (a fifth) | 6,160 | 3,840 | sells 960 |
 | Changes to `100% vault` | 10,000 | 0 | sells 3,840 in slices |
 
-Swap costs and interest left out.
-
 ## Scenarios
 
-- **H-01** (HB-05, HB-09) A v8 account at 50/25/25 signs v9: it ends with no pool position, no WETH above dust, cbBTC within 1 % of 30 % of
-  the total at the TWAP of the review that fixed the amounts, and the rest in the vault.
-- **H-02** (HB-04, HB-10) With H-01 done, bitcoin goes +50 %, then -50 %: zero operations. The same move half way through the
-  buy: the USDC spent in total does not change.
-- **H-03** (HB-08) A restart, a renewal, a cap change, a new settings version and the same payload served again: no book opens.
-- **H-04** (HB-13, HB-14) A deposit of 1,000 buys 300 and puts 700 in the vault, once, also with a restart between the two and
-  with the deposit log served twice. One of 2 USDC goes to the vault. One above the cap waits, and is split when the cap rises.
-- **H-05** (HB-15, HB-16) A withdrawal of a fifth sells a fifth of the cbBTC, not all of it. One in the middle of the buy lowers `due`.
-  One that fails changes nothing in the book. The largest one offered goes through.
-- **H-06** (HB-12) `100% vault` sells all the cbBTC, in more than one swap when the pool takes less, and over more than one day
-  when the daily limit is short. `70 / 30` again in the middle keeps what is left and buys the difference.
-- **H-07** (HB-06) Exposure at 0, an entry pause, a fall freeze and an unknown strategy: no buy and no sale.
-- **H-08** (HB-17) Stop on an account with cbBTC leaves USDC only, in one signature.
-- **H-09** (HB-18) An empty, a corrupted and an older `accounts.json`: no buy, one alert. A withdrawal goes through.
-- **H-10** (HB-02) On a fork with the deployed contract: the hold session swaps both ways and closes an old position. It cannot mint,
-  add liquidity or send the tokens anywhere else.
-- **H-11** (HB-11) The pool price is away from the TWAP: no buy and no vault redeem to fund one.
-- **H-12** (HB-03) An account outside the `strategies` scope, one on v6 and a Start: v9 is refused or not offered.
+- **H-01** (HB-05, HB-09) A v8 account at 50/25/25 signs v9: no pool position above dust, no WETH above dust, the USDC spent
+  equals the `due` that was fixed, the rest is in the vault, and at a still price the cbBTC is 30 % of the account within 1 %.
+- **H-02** (HB-10) With H-01 done, bitcoin goes +50 %, then -50 %: zero operations. The same move half way through the buy: the
+  USDC spent in total does not change.
+- **H-03** (HB-08, HB-09) A deposit made 3 minutes before the amounts are fixed, and seen as final after: counted once.
+- **H-04** (HB-08) A restart, a renewal, a cap change, a new settings version, the payload served again and `70 / 30` chosen twice:
+  no new `due`.
+- **H-05** (HB-13) A deposit of 1,000 buys 300 and puts 700 in the vault, once, also with a restart between the two, with two in the same
+  block and with the vault redeem that funds a buy in the same range. One of 2 USDC goes to the vault, and its 0.60 adds up.
+- **H-06** (HB-14, HB-15) A withdrawal of a fifth sells a fifth of the cbBTC. One in the middle of the buy takes `due` first. One that
+  fails changes nothing. One prepared before a buy and confirmed after it leaves `due` at 0 or more. The largest one offered goes through.
+- **H-07** (HB-12) `100% vault` sells all the cbBTC, in several swaps and days when the pool or the limit asks for it. `70 / 30` again
+  in the middle, with a sale on its way, waits for it and buys only the difference.
+- **H-08** (HB-06, HB-09) Exposure at 0, an entry pause, a fall freeze, an unknown strategy, and an account that opens with more than
+  30 % in cbBTC: no sale, and no buy.
+- **H-09** (HB-16) Stop on an account with cbBTC leaves USDC only, in one signature. Started again, it buys nothing.
+- **H-10** (HB-02, HB-03) On a fork with the contract that is live: the hold session swaps both ways and closes two old positions. It
+  cannot mint, add liquidity or send anything elsewhere, and no session buys WETH with the allowance it left. The approval fits one transaction.
+- **H-11** (HB-11) The pool price is away from the TWAP: no buy, and no vault redeem to fund one. It moves away between the redeem and
+  the swap: no second redeem.
+- **H-12** (HB-03) An account outside the `strategies` scope, one on v6, one with money on another chain and a Start: v9 is refused or not offered.
+- **H-13** (HB-17) A state file from before the buy, with bitcoin at half the price: no buy and one alert. A withdrawal goes through and
+  sells only what it needs.
+- **H-14** (HB-18) The approval's total runs out in the middle of a sale: the app asks for the renewal, and after it the sale ends.
+- **H-15** (HB-20 to HB-23) 7,000 in a vault at 5 % and 3,000 in cbBTC show 3.5 %. A rise of 1,500 adds nothing to Earned or to the fee.
 
-H-01 to H-08, H-10 and H-11 run on a fork with the same `decide` as production.
+H-01 to H-11, H-13 and H-14 run on a fork with the same `decide` as production.
 
 ## Threats
 
-- **A second buy** is the dangerous failure: it would put the owner's savings in bitcoin. A book opens only for a new row
-  (HB-08), its amount is fixed once (HB-09), cbBTC it did not expect lowers it (HB-10), and the signed total limit stops the rest.
-- **A compromised Worker** could serve new rows to make the engine sell and buy again. The daily limit on chain bounds it to 60 % of
-  the cap a day, at the cost of the swaps. Funds never leave the Safe.
+- **A second buy** is the dangerous failure: it would put savings in bitcoin. `due` opens once per change of strategy (HB-08), is fixed
+  once (HB-09), counts each deposit once (HB-13), and a state older than the chain buys nothing (HB-17). The limit on chain does not
+  replace any of them: a day of it is two whole buys.
+- **A leaked session key** can turn USDC into cbBTC and back inside the price band, up to the limit. It cannot take either out of the Safe.
+- **A compromised Worker** could serve new rows to make the engine sell and buy again. The same limit bounds it, at the cost of the swaps.
 - **A sandwich** on a buy: the minimum out, the price band on chain and the impact limit, as for every swap today.
 - **cbBTC is a token issued by Coinbase**, not bitcoin on its own chain. If it stops being worth one bitcoin the engine does nothing
   (HB-06): the owner decides. The review says who issues it.
-- **A large rise** makes the sale to `100% vault` slower, because the daily limit is set in USDC when the owner signs.
+- **In a crash** `100% vault` waits behind the price gates and the daily limit. A Stop, which the owner signs, sells at once.
 
 ## Changes to spec 019
 
 Applied to its text in the pull request of T1, in agreement with whoever holds it then.
 
-- ST-01: a "token bucket" is the `hold` of this spec; `vault` closes its book (HB-12).
+- ST-01: a "token bucket" is the `hold` of this spec.
+- ST-02: `70 / 30` needs an account with no money on another chain (HB-03), and choosing the strategy already in force is refused.
 - ST-07: "any of them can lower it" means pools; for the held token a setting stops buys and never sells (HB-06).
 - ST-08: `70 / 30` is finished as HB-19 says.
+- ST-09: a buy that waited for room in the cap, for gas or for a price gate is a deposit or a choice of the owner, not a price move.
 
 ## Tasks
 
 One PR each, in this order. None deploys, turns the flag on or changes a live account. All after otto/mamoru#617 T3.
 
-1. **T1, policy** (HB-01 to HB-03): the field, v9 and its twin, grants and limits. Accepts H-10.
-2. **T2, decide** (HB-04 to HB-06, HB-09 to HB-12): the layer, the emptying and the hold step, with the book as input. Accepts H-02,
-   H-07 and H-11 as decide tests.
-3. **T3, book** (HB-07 to HB-10, HB-13, HB-14, HB-18, HB-19): keep, open, count deposits, reconcile, report. Accepts H-03, H-04, H-09.
-4. **T4, money out** (HB-15 to HB-17): withdrawal and Stop. Accepts H-05, H-08.
-5. **T5, the way in** (HB-03): the renewal to v9 by choice and its check in the Worker, with T7 of spec 019. Accepts H-12.
-6. **T6, fork run** of the whole life of an account. Accepts H-01, H-06.
-7. **T7, app** (HB-20 to HB-23): Positions, rate, result, History, report, Stats and the withdrawal review.
+1. **T1, policy** (HB-01 to HB-03): the field, v9 and its twin, sessions and limits. Accepts H-10.
+2. **T2, decide** (HB-04 to HB-06, HB-09 to HB-12): the layer, the emptying and the hold step, with `due` as input. Accepts H-02, H-08
+   and H-11 as decide tests.
+3. **T3, operator** (HB-07 to HB-10, HB-13, HB-17 to HB-19): open, derive, count deposits, compare with the chain, report. Accepts H-03 to H-05, H-13.
+4. **T4, money out** (HB-14 to HB-16): withdrawal and Stop. Accepts H-06, H-09.
+5. **T5, the way in** (HB-03), in one step with T7 of spec 019: the signed change to v9 and its check in the Worker. Accepts H-12, and S-05, S-08
+   and S-12 of spec 019.
+6. **T6, fork run** of the whole life of an account. Accepts H-01, H-07, H-14.
+7. **T7, app** (HB-18, HB-20 to HB-23): Positions, rate, result, History, report, Stats and the withdrawal review. Accepts H-15.
 
 T1 to T7 are on beta, for the accounts of the team, before anyone else sees `70 / 30`.
 
 ## Owner decisions still open
 
-1. **Withdrawals.** Recommended: from both sides, as HB-15. Taking the vault first is simpler to explain, but someone who takes out
-   half of the account would be left with 60 % in bitcoin without having chosen it.
+1. **Withdrawals.** Recommended: from both sides, as HB-14. Taking the vault first is simpler to explain and sells nothing, but
+   someone who takes out half of the account would be left with 60 % in bitcoin without having chosen it.
 2. **Deposits.** Recommended: split 70 / 30 as they arrive, as HB-13, not to restore the mix. After a rise the share of bitcoin stays above 30 %.
-3. **Emergencies.** Recommended: Mamoru never sells the bitcoin by itself, not even in a crash (HB-06). The owner always can, with one
-   tap on `100% vault`.
+3. **Emergencies.** Recommended: Mamoru never sells the bitcoin by itself, not even in a crash (HB-06). The owner always can: `100% vault`
+   sells it in order, and a Stop at once.
