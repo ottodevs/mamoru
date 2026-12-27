@@ -70,7 +70,7 @@ withdraws, stops or chooses `100% vault`.
 - **HB-10** After that, only three things change it: the USDC a confirmed buy spent, a withdrawal (HB-14) and a deposit (HB-13).
   **The price of bitcoin never does.** Wherever it is used, it is the lower of that number and the USDC on the Safe and in the vaults, savings
   books apart. A vault that cannot pay today makes the buy wait and changes nothing. If that USDC, at what the vaults hold and not at what they
-  can pay today, is below `due`, `due` is lowered to it for good.
+  can pay today, is below `due`, `due` is lowered to it for good. A balance that cannot be read lowers nothing.
   **It can never be more than 30 % of what the account holds that is not bitcoin**, savings books apart: every rule here keeps it at or
   under that. It is checked before each buy against the balances on chain and the savings books. Above it (1 % of margin, for rounding) nothing is bought and HB-17
   applies: the book is wrong, or a vault lost money. Passing it does not show that the book is right.
@@ -88,7 +88,8 @@ withdraws, stops or chooses `100% vault`.
 - **HB-13** **A deposit is split 70 / 30 as it arrives; what was there is not touched.** 30 % of each deposit goes to `due` and the rest
   to the vault. Deposits are counted by whole block ranges, 10 minutes deep and with no unsettled operation in them, from the
   mark on; the mark and the sum are written together. A transfer at or below the mark never counts, whenever it is seen.
-  What a withdrawal took from a deposit not counted yet (HB-14) comes off it once, when both are in. Harvested fees are not deposits.
+  What a withdrawal took from a deposit not counted yet (HB-14) comes off it once, when both are in.
+  No deposit is counted while an operation of the account is unsettled, a withdrawal and a Stop too. Harvested fees are not deposits.
   With idle USDC above the vault's floor, the review reads the deposits before it places it. What the scan skipped goes to the vault whole.
 - **HB-14** **A withdrawal takes from both sides in the proportion they have.** The held side is the cbBTC at the TWAP plus `due`; the
   other is the rest of the account, savings included, which leave first as today (SAV-R5). The held side's part
@@ -115,7 +116,8 @@ withdraws, stops or chooses `100% vault`.
   the book is missing or cannot be read, the account buys nothing, its USDC goes to the vault and an alert is raised. Withdrawals (as HB-15), `vault` and
   Stop still work. A person clears it with the `due` that was left, 0 when that cannot be shown; the counters and the deposits start again at that
   block. The owner does not have to choose again.
-  **Whoever restores a state file marks its books in doubt**, and clears them once no operation sent before can still execute.
+  **Whoever restores a state file marks its books in doubt**, and clears them once no operation sent before can still execute: the engine's
+  expire; a withdrawal or a Stop is over when its Safe nonce is used, or when the relayer's own record shows that none was sent.
 - **HB-18** When what is left of the approval's total cannot pay `due` or sell the cbBTC, waiting does not help: the app offers the renewal,
   which keeps `due`. The review of a change says so beforehand.
 - **HB-19** The move is finished (ST-08) when no pool is left to empty, no WETH is worth its sale, `due` is fixed and below its floor, the
@@ -158,7 +160,8 @@ Cap of 15,000. Swap costs and interest left out.
   One of 10,000 withdrawn whole three minutes later adds nothing to `due` and sells no cbBTC.
 - **H-06** (HB-14, HB-15) A withdrawal of a fifth sells a fifth of the cbBTC, plus what its slippage allowance asks for. One in the middle of
   the buy takes `due` first. One that fails changes nothing. One prepared before a buy, before the amounts are fixed or before a deposit is counted, and signed after, is
-  not sent and is prepared again, also while that buy is on its way; a Stop too. The largest one offered goes through.
+  not sent and is prepared again, also while that buy is on its way; a Stop too. One sent before a deposit is
+  counted and confirmed after: the deposit is counted after it, less what it took. The largest one offered goes through.
 - **H-07** (HB-12) `100% vault` sells all the cbBTC, in several swaps and days when the pool or the limit asks for it. `70 / 30` again
   in the middle, with a sale on its way, waits for it and buys only the difference.
 - **H-08** (HB-06, HB-09) Exposure at 0, an entry pause, a fall freeze, an unknown strategy, and an account that opens with more than
