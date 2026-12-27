@@ -1755,8 +1755,15 @@ export class Operator {
     const choice = this.cfg.strategies?.heldChoiceOf(acc.accountKey)
     if (!choice || acc.strategyDone === choice.id || d.kind !== 'hold' || d.reason === 'DECIDE_SLOT_BUSY') return
     if (!vaultMoveDone(obs, this.enginePolicyOf(acc))) return
+    const was = acc.strategyDone
     acc.strategyDone = choice.id
-    this.store.save()
+    try {
+      this.store.save()
+    } catch (e) {
+      // Not said until it is on disk: a restart would take it back. The next review tries again.
+      acc.strategyDone = was
+      throw e
+    }
     console.log(`[strategy] ${acc.accountKey.slice(0, 8)} is on ${choice.strategy} (choice ${choice.id}) since block ${d.observationRef.block}`)
   }
 

@@ -43,12 +43,14 @@ function world(first: Body | 'down', over: { stateDir?: string; override?: objec
   }) as never
   let changes = 0
   let saves = 0
+  let broken = false
   const source = new EngineSettingsSource({ url: 'https://app.example', secret: SECRET, stateDir, fetch, now: () => NOW, onChange: () => { changes++ }, ...(over.override ? { override: over.override as never } : {}) })
-  const op = new Operator({ chainId: 8453, registry: baseRegistry, live: true, rpcUrl: '', bundlerUrl: '', policy: conservadorLiveV8, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, settings: source, strategies: source } as never, {} as never, {} as never, { state: { accounts: over.accounts ?? {} }, save: () => { saves++ } } as never)
+  const op = new Operator({ chainId: 8453, registry: baseRegistry, live: true, rpcUrl: '', bundlerUrl: '', policy: conservadorLiveV8, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, settings: source, strategies: source } as never, {} as never, {} as never, { state: { accounts: over.accounts ?? {} }, save: () => { if (broken) throw new Error('disk full'); saves++ } } as never)
   return {
     source,
     op,
     saves: () => saves,
+    disk: (works: boolean) => { broken = !works },
     stateDir,
     changes: () => changes,
     serve: async (next: Body | 'down') => ((body = next), source.pull()),
@@ -484,6 +486,11 @@ describe('the report per account (ST-08)', () => {
     review('hold', 'DECIDE_SLOT_BUSY')
     review('hold', 'STRATEGY_PREFERENCE', 500_000_000n)
     expect([acc.strategyDone, w.saves()]).toEqual([undefined, 0])
+    // Not on disk, not said: the next review writes it.
+    w.disk(false)
+    expect(() => review('hold', 'STRATEGY_PREFERENCE')).toThrow('disk full')
+    expect(report(w)[0]!.finished).toBe(false)
+    w.disk(true)
     review('hold', 'STRATEGY_PREFERENCE')
     review('hold', 'STRATEGY_PREFERENCE')
     expect([acc.strategyDone, w.saves(), report(w)[0]!.finished]).toEqual([7, 1, true])

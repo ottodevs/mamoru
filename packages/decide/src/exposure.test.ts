@@ -477,6 +477,11 @@ describe('strategy vault (otto/mamoru#617)', () => {
     expect(vaultMoveDone(end, vaulted(V8))).toBe(true)
     const unsafe = { ...end, balances: { ...end.balances, USDC: 50n * USDC }, deposits: [{ token: 'USDC', amount: 50n * USDC, safe: false }] } as unknown as Observation
     const cap = { capUsdc: 5_000n * USDC, elsewhereUsdc: null }
+    // USDC the engine holds only because it does not know what the account has on another chain, and lends once it does.
+    const sleeve = (elsewhereIncludesRemote?: boolean) => ({ ...end, balances: { ...end.balances, USDC: 300n * USDC }, remote: { ...SLEEVE, value: 100n * USDC }, cap: { capUsdc: 5_000n * USDC, elsewhereUsdc: 0n, ...(elsewhereIncludesRemote === undefined ? {} : { elsewhereIncludesRemote }) } })
+    expect([sleeve(), sleeve(false), sleeve(true)].map((o) => decide(o, vaulted(V8)).proposal?.kind ?? null)).toEqual([null, 'vault_deposit', 'vault_deposit'])
+    for (const o of [sleeve(), sleeve(false), sleeve(true)]) expect(vaultMoveDone(o, vaulted(V8))).toBe(false)
+    expect(vaultMoveDone({ ...sleeve(false), balances: end.balances }, vaulted(V8))).toBe(true)
     for (const o of [{ ...end, vaultsUnread: ['vault:gtUSDCp'] }, { ...end, cap }, unsafe, { ...end, pools: [POOLS[0]!, BTC] }, { ...end, pools: [POOLS[0]!, BTC], positions: [position(WETH, 1n, 250n * USDC)] }]) expect(vaultMoveDone(o as Observation, vaulted(V8))).toBe(false)
     for (const p of [at(), at(0), { ...V8, strategy: 'unknown' as const }]) expect(vaultMoveDone(end, p)).toBe(false)
   })

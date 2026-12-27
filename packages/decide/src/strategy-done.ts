@@ -1,6 +1,6 @@
 import type { PolicyVersion } from '@mamoru/policy'
 import { vaultFloorOf } from './allocate/index.ts'
-import { capRoomOf } from './cap.ts'
+import { capRoomOf, elsewhereOf } from './cap.ts'
 import { safeSavings } from './enter/index.ts'
 import { positionValue } from './rerange/index.ts'
 import { savingsPending, sweepFloorOf } from './savings/index.ts'
@@ -12,11 +12,12 @@ import { inSavings, opCostInSavings, volatileOf } from './value.ts'
  * the reason of a hold, which names one bucket and can hide another. True when nothing the engine would still move is
  * left, with the engine's own floors: no positions outside `stables-lp` worth their exit, no volatile token worth its
  * sale, and no USDC a vault deposit would take. USDC above the account's cap is not waiting: the engine leaves it on
- * purpose. USDC a full vault cannot take is. What could not be read is never finished.
+ * purpose. USDC a full vault cannot take is. What could not be read is never finished: with another chain unread the cap
+ * leaves no room, and the engine holds USDC it will lend at the next review.
  */
 export function vaultMoveDone(obs: Observation, policy: PolicyVersion): boolean {
   if (policy.strategy !== 'vault') return false
-  if (obs.vaultsUnread?.length || obs.cap?.elsewhereUsdc === null || obs.deposits.some((d) => !d.safe)) return false
+  if (obs.vaultsUnread?.length || (obs.cap && elsewhereOf(obs) === null) || obs.deposits.some((d) => !d.safe)) return false
   const savings = policy.savingsAsset
   const worthAnOp = (value: bigint) => value * 10_000n > opCostInSavings(obs, savings) * BigInt(policy.harvest.costFactorBps)
 
