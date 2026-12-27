@@ -79,10 +79,17 @@ const WITHDRAW_ROOM_BPS = 10_100n
 const CAPPED_REDEEM_BPS = 9_900n
 
 /**
+ * The vault can pay the whole holding now. MetaMorpho floors `maxRedeem` twice (shares to USDC and back), so with nothing
+ * short it still reads under the balance, by less than the shares of one USDC unit; its `redeem` takes the balance all the
+ * same. A vault whose share is worth a unit or more (`waBasUSDC`, which refuses a redeem above `maxRedeem`) gets no allowance.
+ */
+const paysWhole = (v: VaultHolding): boolean => v.maxWithdraw >= v.assets && v.maxRedeem + (v.assets > 0n ? v.shares / v.assets : 0n) >= v.shares
+
+/**
  * otto/mamoru#210: the vault part of a withdrawal or a Stop. Vaults first (they are the stables bucket and pay out
  * without a swap), in `order` (the policy's), each only as far as still needed. `need` null: everything (Stop).
  * Review of #153: the batch is one MultiSend, so no vault call may sit at the edge of what the vault can pay at the
- * read block: a whole vault is `redeem(all)` only when it can pay all of it; a part is `withdraw(assets)` only with 1 %
+ * read block: a whole vault is `redeem(all)` only when it can pay all of it (`paysWhole`); a part is `withdraw(assets)` only with 1 %
  * of liquidity to spare; otherwise `redeem` of 99 % of `maxRedeem`, counted at what those shares pay less a unit.
  * Returns the exits and what of `need` (or of the holdings, for a Stop) the vaults cannot pay now.
  * Known limit: `maxRedeem`/`maxWithdraw` are capped at the holding, so a whole-vault redeem cannot see liquidity just
@@ -100,7 +107,7 @@ export function planVaultExit(vaults: readonly VaultHolding[], need: bigint | nu
     if (remaining !== null && remaining <= 0n) break
     const want = remaining === null || remaining >= v.assets ? v.assets : remaining
     let exit: VaultExit | null
-    if (want === v.assets && v.maxRedeem >= v.shares && v.maxWithdraw >= v.assets) exit = { vault: v.name, mode: 'redeem', assets: v.assets, shares: v.shares, all: true }
+    if (want === v.assets && paysWhole(v)) exit = { vault: v.name, mode: 'redeem', assets: v.assets, shares: v.shares, all: true }
     else if (v.maxWithdraw * 10_000n >= want * WITHDRAW_ROOM_BPS) exit = { vault: v.name, mode: 'withdraw', assets: want, shares: 0n, all: false }
     else {
       const shares = (v.maxRedeem * CAPPED_REDEEM_BPS) / 10_000n

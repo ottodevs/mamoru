@@ -28,6 +28,20 @@ describe('planVaultExit', () => {
     expect(p).toEqual({ exits: [{ vault: 'vault:gtUSDCp', mode: 'redeem', assets: 500n * USDC, shares: 4_500n * USDC, all: true }], short: 0n })
   })
 
+  test('Stop takes every share of a MetaMorpho vault, whose maxRedeem reads a rounding under the balance', () => {
+    // As gtUSDCp answers on Base: nothing short, and maxRedeem 887,033,479,621 shares (0.8 of a USDC unit) under the balance.
+    const v = { name: 'vault:gtUSDCp', shares: 123_789_865_887_033_479_621n, assets: 139_374_757n, maxWithdraw: 139_374_757n, maxRedeem: 123_789_865_000_000_000_000n }
+    const all = { vault: v.name, mode: 'redeem' as const, assets: v.assets, shares: v.shares, all: true }
+    expect(planVaultExit([v], null, ORDER)).toEqual({ exits: [all], short: 0n })
+    expect(planVaultExit([v], v.assets, ORDER)).toEqual({ exits: [all], short: 0n })
+    // One unit short is short.
+    expect(planVaultExit([{ ...v, maxWithdraw: v.assets - 1n }], null, ORDER).exits[0]).toMatchObject({ all: false })
+    expect(planVaultExit([{ ...v, maxRedeem: v.shares - 2n * (v.shares / v.assets) }], null, ORDER).exits[0]).toMatchObject({ all: false })
+    // waBasUSDC refuses a redeem above maxRedeem: one share under the balance is not the whole.
+    const w = { name: 'vault:waBasUSDC', shares: 454_545_454n, assets: 499_999_999n, maxWithdraw: 499_999_999n, maxRedeem: 454_545_453n }
+    expect(planVaultExit([w], null, ORDER).exits[0]).toMatchObject({ all: false })
+  })
+
   test('review of #153: a vault short of liquidity is redeemed under its cap, never at the edge, and counted at the margin', () => {
     // maxWithdraw 120 of 500: redeem 99 % of maxRedeem, counted as 99 % of 120; the rest is short.
     const p = planVaultExit([holding('vault:gtUSDCp', 500n * USDC, { maxWithdraw: 120n * USDC, maxRedeem: 1_080n * USDC })], null, ORDER)
