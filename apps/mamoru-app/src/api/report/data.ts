@@ -26,6 +26,7 @@ import { priceOn } from '../../web/lib/benchmark.ts'
 import { rowsOf } from '../accounts/pool-earnings.ts'
 import { COVERAGE_MIN, overlapS, sampledIntervals, sampledShare } from '../accounts/sampled.ts'
 import { bridgeMoves } from '../accounts/value-series.ts'
+import { HELD_AT } from '../accounts/worked.ts'
 import { sleevesOfUser, type AccountRow } from '../accounts/store.ts'
 import { bridgesOf, EMPTY_USDC } from '../flow-cover.ts'
 
@@ -418,8 +419,8 @@ export async function loadReport(db: Db, userId: string, account: AccountRow, ra
       byToken = null
     }
     const split = byToken?.reduce((n, [, v]) => n + v, 0) ?? 0
-    // otto/mamoru#618 (HB-23): the token the account holds on purpose, by the sample of this very read, is no idle money.
-    const holds = r.read_at ? new Set((await orEmpty(db.prepare("SELECT pool FROM account_worked_samples WHERE chain_id = ? AND account_key = ? AND read_at = ? AND pool LIKE 'hold:%'").bind(s.chain_id, s.account_key, r.read_at).all<{ pool: string }>())).map((x) => x.pool.slice(HOLD_SAMPLE.length))) : new Set<string>()
+    // otto/mamoru#618 (HB-23): the token the account holds on purpose, by its last sample up to this read, is no idle money.
+    const holds = r.read_at ? new Set((await orEmpty(db.prepare(`SELECT ${HELD_AT} AS held FROM (SELECT ? AS chain_id, ? AS account_key, ? AS read_at) l`).bind(s.chain_id, s.account_key, r.read_at).all<{ held: string | null }>())).flatMap((x) => (x.held ? [x.held.slice(HOLD_SAMPLE.length)] : []))) : new Set<string>()
     if (r.idle_usdc > 0) {
       if (byToken && split > 0) for (const [tok, v] of byToken) parts.push({ ...(holds.has(tok) ? { label: `Held ${tok}`, kind: 'held' as const } : { label: `Idle ${tok}`, kind: 'idle' as const }), raw: (v / split) * r.idle_usdc })
       else parts.push({ label: byToken ? 'Idle USDC' : 'Idle', kind: 'idle', raw: r.idle_usdc })

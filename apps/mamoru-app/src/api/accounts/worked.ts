@@ -87,3 +87,11 @@ async function windowsOf(db: Db, chainId: number, accountKey: string, anchor: nu
   }
   return { day, month }
 }
+
+/**
+ * SQL, for a snapshot `l` (chain_id, account_key, read_at): what the account held on purpose then, as its sample's name
+ * (`hold:cbBTC`), or null (otto/mamoru#618). By its last sample up to that read: one that failed to write does not turn
+ * held bitcoin into idle money.
+ */
+export const HELD_AT = `(SELECT w.pool FROM account_worked_samples w WHERE w.chain_id = l.chain_id AND w.account_key = l.account_key AND w.pool LIKE 'hold:%' AND w.read_at =
+  (SELECT MAX(x.read_at) FROM account_worked_samples x WHERE x.chain_id = l.chain_id AND x.account_key = l.account_key AND x.read_at <= l.read_at))`

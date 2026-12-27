@@ -1,5 +1,5 @@
 import { Hono, type Context } from 'hono'
-import type { Address, FundingView, StrategyChallenge, StrategyChoiceView, StrategyView } from '@mamoru/domain'
+import type { Address, FundingView, MoneyMap, StrategyChallenge, StrategyChoiceView, StrategyView } from '@mamoru/domain'
 import { accountSecurity, type SecurityStatus } from '@mamoru/account/security'
 import { conservadorLiveV7, conservadorLiveV8, conservadorLiveV9, strategyCovers, V9_CHOSEN_FROM } from '@mamoru/policy'
 import type { AppEnv } from '../context.ts'
@@ -55,6 +55,12 @@ const challengeOf = async (message: string): Promise<string> => b64url(await sha
 /** As the table keeps it. */
 const keyOf = (row: Pick<AccountRow, 'account_key'>): string => row.account_key.toLowerCase()
 
+/** Money under this on another chain is what a return home leaves behind, not money that is invested there. */
+const LEFT_BEHIND_USDC = 1_000_000n
+/** The account has money on another chain, or on its way to one. */
+const elsewhere = (money: MoneyMap | undefined): boolean =>
+  !!money && (money.chains.some((m) => m.chainId !== BASE && BigInt(m.totalUsdc) >= LEFT_BEHIND_USDC) || money.inFlight.some((m) => m.to !== BASE && m.stage !== 'failed'))
+
 type ChoiceRow = { id: number; strategy: 'vault' | 'policy'; policy_id: string | null; approved_at: string }
 const viewOf = (r: ChoiceRow): StrategyChoiceView => ({ id: r.id, strategy: r.strategy, policyId: r.policy_id, approvedAt: r.approved_at })
 
@@ -86,14 +92,15 @@ export function strategyGate(operatorFetch: OperatorFetch) {
    * The policy and the guardian status are the operator's, read for this request. The security is counted as the Security
    * panel counts it (accounts/guardian.ts): a second passkey only when it approves on every Safe of the account.
    */
-  const mayChoose = async (c: Context<AppEnv>, row: AccountRow, choice: Choice, by: 'assertion' | 'transaction' = 'assertion'): Promise<{ credentialIds: string[]; owners: string[] } | Response> => {
+  const mayChoose = async (c: Context<AppEnv>, row: AccountRow, choice: Choice, by: 'assertion' | 'transaction' = 'assertion'): Promise<{ credentialIds: string[]; owners: string[]; nonce: string } | Response> => {
     // ST-02: `policy` is the version of otto/mamoru#618 and nothing else.
     if (choice.strategy === 'policy' && choice.policyId !== HOLD_POLICY) return notOffered(c)
-    const [funding, guardian, passkeys, approvals] = await Promise.all([
+    const [funding, guardian, passkeys, approvals, inForce] = await Promise.all([
       operatorGet(c, operatorFetch, row, 'funding') as Promise<Partial<FundingView> | null>,
       operatorGet(c, operatorFetch, row, 'guardian'),
       approvingPasskeys(c, row),
       approvalsOf(c, row, 'owner'),
+      choiceIn(c.env.DB, row).first<ChoiceRow>(),
     ])
     if (!funding) return apiError(c, 503, 'Mamoru could not read your account just now. Nothing changed. Try again.', 'OPERATOR_UNAVAILABLE')
     // Not running, or on a policy with no vault: nothing would carry the choice out.
@@ -101,6 +108,7 @@ export function strategyGate(operatorFetch: OperatorFetch) {
     if (!OFFERED_ON.has(runs)) return notOffered(c)
     // `70 / 30` takes the signed transaction that puts the account on its policy, and an assertion once it runs it.
     if (choice.strategy === 'policy' && !(by === 'transaction' ? V9_CHOSEN_FROM.has(runs) : runs === HOLD_POLICY)) return notOffered(c)
+    if (choice.strategy === 'policy' && elsewhere(funding.money)) return apiError(c, 409, 'Part of your money is on another network. Bring it home first, then choose this strategy.', 'FUNDS_ON_MONAD')
 
     const unread = () => apiError(c, 503, 'Mamoru could not check the ways back into your account just now. Nothing changed. Try again.', 'STRATEGY_SECURITY_NOT_READ')
     if (!guardian) return unread()
@@ -113,9 +121,11 @@ export function strategyGate(operatorFetch: OperatorFetch) {
     // when `passkeys` could not say (null) and the flag it depends on is on (`approvals`).
     if (security.level < 1 && (passkeys ? passkeys.unread : approvals)) return unread()
     if (security.level < 1) return apiError(c, 409, 'Add a second way back into your account first, then choose.', 'STRATEGY_NEEDS_WAY_BACK')
+    // ST-02: the one in force. A row of `70 / 30` is not in force on an account that does not run its policy yet.
+    if (inForce && inForce.strategy === choice.strategy && inForce.policy_id === choice.policyId && by === 'assertion') return apiError(c, 409, 'Your account already runs this strategy.', 'STRATEGY_IN_FORCE')
     // One passkey approves a choice, so it has to be enough to approve anything else.
     const credentialIds = security.threshold === 1 ? credentialsThatApprove(approvals, row, status.owners as Address[]) : []
-    return credentialIds.length ? { credentialIds, owners: status.owners } : cannotApprove(c)
+    return credentialIds.length ? { credentialIds, owners: status.owners, nonce: status.nonce } : cannotApprove(c)
   }
 
   /** Whether `a` is an approval of `challenge` by a passkey that may approve this choice: what is kept of it, or the refusal. */
@@ -139,21 +149,30 @@ export function strategyGate(operatorFetch: OperatorFetch) {
     return { rpId, passkey: { kind: signer.kind, credentialId: a.credentialId, x: signer.x, y: signer.y }, authenticatorData: b64url(a.authenticatorData), clientDataJSON: b64url(a.clientDataJSON), signature: b64url(a.signature) }
   }
 
-  /** The choice, written and read back in one transaction. Null: its proof is already a choice, and nothing was written (`proof_id` is unique). */
-  const store = async (db: Db, row: AccountRow, choice: Choice, proof: { kind: 'assertion' | 'transaction'; id: string; json: Record<string, unknown> }, at: Date): Promise<StrategyView | null> => {
+  /**
+   * The choice, written and read back in one transaction. Null: nothing was written, because its proof is already a choice
+   * (`proof_id` is unique) or the owner approved another one after `since` (ST-04: a row is written when the operator
+   * answered, and that can be after a later approval; the newest approval wins, not the newest answer).
+   */
+  const store = async (db: Db, row: AccountRow, choice: Choice, proof: { kind: 'assertion' | 'transaction'; id: string; json: Record<string, unknown> }, at: Date, since: Date = at): Promise<StrategyView | null> => {
     const write = db
       .prepare(
-        `INSERT INTO account_strategies (account_key, env, strategy, policy_id, approved_at, proof_kind, proof_id, proof_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO account_strategies (account_key, env, strategy, policy_id, approved_at, proof_kind, proof_id, proof_json) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+         WHERE NOT EXISTS (SELECT 1 FROM account_strategies WHERE account_key = ?1 AND env = ?2 AND approved_at > ?9)
          ON CONFLICT(proof_id) DO NOTHING RETURNING id`,
       )
-      .bind(keyOf(row), row.env, choice.strategy, choice.policyId, at.toISOString(), proof.kind, proof.id, JSON.stringify(proof.json))
+      .bind(keyOf(row), row.env, choice.strategy, choice.policyId, at.toISOString(), proof.kind, proof.id, JSON.stringify(proof.json), since.toISOString())
     const [made, inForce, kept] = await db.batch([write, choiceIn(db, row), keptIn(db, row)])
     if (!made!.results.length) return null
     console.log(`strategy: ${row.account_key} (${row.env}) chose ${choice.policyId ?? choice.strategy} by ${proof.kind}, choice ${(made!.results[0] as { id: number }).id}`)
     return viewFrom(inForce!.results, kept!.results)
   }
 
-  return { offered, mayChoose, approved, store }
+  /** Whether the owner approved any choice for the account after `since`. */
+  const approvedAfter = async (db: Db, row: AccountRow, since: Date): Promise<boolean> =>
+    !!(await db.prepare('SELECT 1 AS later FROM account_strategies WHERE account_key = ? AND env = ? AND approved_at > ? LIMIT 1').bind(keyOf(row), row.env, since.toISOString()).first())
+
+  return { offered, mayChoose, approved, approvedAfter, store }
 }
 
 export function strategyRoutes(operatorFetch: OperatorFetch) {

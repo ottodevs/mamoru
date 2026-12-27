@@ -5,9 +5,11 @@
 // Scope: accounts with env 'prod' or 'beta' that are not test accounts. An owner is a user: their Base account and
 // their sleeves on other chains are one owner ("account" in A1's S7–S9 means the owner's accounts added up).
 // Owners behind a figure are those contributing a non-zero amount to it.
+import { HOLD_SAMPLE } from '@mamoru/domain'
 import type { Db } from '../env.ts'
 import { loadEarned } from '../earned.ts'
 import { loadValueSeries } from '../accounts/value-series.ts'
+import { HELD_AT } from '../accounts/worked.ts'
 import { aprWindowFigure } from './privacy.ts'
 import { dailyOpen } from '../yield-ledger.ts'
 import type { GuardAprDay, GuardDepositsDay, GuardEarnedDay, GuardFigure, GuardInput, GuardSlice, GuardSplit } from './privacy.ts'
@@ -26,7 +28,7 @@ export const STABLES = new Set(['USDC', 'USDT', 'USDbC', 'DAI', 'USDT0', 'AUSD']
 const FUNDED = 1 * USD
 
 type Account = { account_key: string; user_id: string; chain_id: number; created_day: string }
-type Latest = { account_key: string; chain_id: number; total_usdc: number; idle_usdc: number; lp_usdc: number; fees_usdc: number; owed_usdc: number; read_at: string; block: number; positions_json: string; tokens_json: string | null; held_usdc?: number | null }
+type Latest = { account_key: string; chain_id: number; total_usdc: number; idle_usdc: number; lp_usdc: number; fees_usdc: number; owed_usdc: number; read_at: string; block: number; positions_json: string; tokens_json: string | null; /** `hold:<token>`: what the account holds on purpose. */ held?: string | null }
 type Position = { pool?: string; token0?: string; token1?: string; valueUsdc?: string; value0Usdc?: string; value1Usdc?: string; feesUsdc?: string; owedUsdc?: string }
 type Bridge = { id: string; direction: string; account_key: string; amount_usdc: number; state: string; burn_block: number | null; minted_block: number | null }
 type Daily = { day: string; account_key: string; chain_id: number; total_close_usdc: number; idle_close_usdc: number; lp_close_usdc: number; fees_open_usdc: number; fees_close_usdc: number; collected_usdc: number | null }
@@ -90,7 +92,15 @@ export function inFlightNow(bridges: readonly Bridge[], latestOf: (chainId: numb
 }
 
 /** HB-23: what of a row's idle balance is bitcoin the account holds on purpose, never more than there is. */
-const heldOf = (r: Latest) => Math.min(r.held_usdc ?? 0, r.idle_usdc)
+const heldOf = (r: Latest): number => {
+  if (!r.held || !r.tokens_json) return 0
+  try {
+    const value = Number((JSON.parse(r.tokens_json) as Record<string, string>)[r.held.slice(HOLD_SAMPLE.length)] ?? 0)
+    return Number.isFinite(value) ? Math.min(value, r.idle_usdc) : 0
+  } catch {
+    return 0
+  }
+}
 
 /** One account row's value split by token, place and chain (raw USDC). Null when the row lacks the A1-D2 detail. */
 export function rowExposure(r: Latest): { byToken: Map<string, number>; byPlace: Map<string, number> } | null {
@@ -178,9 +188,8 @@ export async function statsInput(db: Db, now: Date): Promise<GuardInput> {
   // ---- Snapshots from the latest reads ----
   const readRows = (await db
     .prepare(
-      // The bitcoin an account holds on purpose (otto/mamoru#618) is in `idle_usdc`; the sample of the very same read says how much.
-      `SELECT account_key, chain_id, total_usdc, idle_usdc, lp_usdc, fees_usdc, owed_usdc, read_at, block, positions_json, tokens_json,
-        (SELECT SUM(value_usd) FROM account_worked_samples w WHERE w.chain_id = l.chain_id AND w.account_key = l.account_key AND w.read_at = l.read_at AND w.pool LIKE 'hold:%') AS held_usdc
+      // The bitcoin an account holds on purpose (otto/mamoru#618) is in `idle_usdc`, and `tokens_json` says how much.
+      `SELECT account_key, chain_id, total_usdc, idle_usdc, lp_usdc, fees_usdc, owed_usdc, read_at, block, positions_json, tokens_json, ${HELD_AT} AS held
        FROM account_snapshot_latest l WHERE env IN ('prod', 'beta')`)
     .all<Latest>()).results.filter((r) => userOfKey(r.chain_id, r.account_key) !== undefined)
   let bridges: Bridge[] = []

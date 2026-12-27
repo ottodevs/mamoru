@@ -90,6 +90,12 @@ describe('the rate of the account', () => {
     expect(text).toContain('3.5% Monthly rate')
     expect(text).not.toMatch(/excludes|cbBTC/i)
   })
+  test('an account with nothing but its bitcoin is at 0 % before the rates arrive', () => {
+    const f = { ...dashboardHeld(NOW), positions: [] }
+    expect(workedRate(f, null, undefined, 'monthlyPct', DAY_S)).toMatchObject({ pct: 0, gap: null })
+    expect(workedRate(f, [{ pool: 'hold:cbBTC', usdSeconds: 3 }], undefined, 'currentPct', DAY_S)).toMatchObject({ pct: 0, gap: null })
+    expect(workedRate(dashboardHeld(NOW), null, undefined, 'monthlyPct', DAY_S)).toMatchObject({ pct: null, gap: 'loading' })
+  })
 })
 
 describe('the status line', () => {
@@ -105,6 +111,12 @@ describe('the status line', () => {
     expect(engineLine(withWait({ ...base, code: 'DECIDE_WAIT_GAS', hold: 'sell', amountUsdc: '4000000' }, { ...dashboardHeld(NOW), usdc: '0', idle: dashboardHeld(NOW).idle!.slice(1) }))).toStartWith('4.00 USDC of cbBTC left to sell: waiting until the swap is worth its gas.')
     // A reason the owner has no use for is left out.
     expect(engineLine(withWait({ ...base, code: 'DECIDE_HOLD_BOOK_WRONG', hold: 'buy' }))).toStartWith('900.00 USDC of cbBTC left to buy.')
+  })
+  test('a sale that needs the owner is said before idle money that waits on its own', () => {
+    const sale = { bucket: 'btc-usdc', pool: 'pool:USDC/cbBTC/500', amountUsdc: '900000000', hold: 'sell' as const }
+    const f = { ...dashboardHeld(NOW), exposure: { ...dashboardHeld(NOW).exposure!, capUsdc: '15000000000', overUsdc: '12400000' } }
+    expect(engineLine(withWait({ ...sale, code: 'DECIDE_WAIT_RENEWAL' }, f))).toStartWith('900.00 USDC of cbBTC left to sell: it needs your approval.')
+    expect(engineLine(withWait({ ...sale, code: 'DECIDE_WAIT_DEPTH' }, f))).not.toContain('left to sell')
   })
 })
 

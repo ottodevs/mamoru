@@ -6,6 +6,7 @@ import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import type { AppEnv } from '../context.ts'
 import type { Db, Env, RateLimiter } from '../env.ts'
 import type { AccountRow } from './store.ts'
+import { HELD_AT } from './worked.ts'
 import { MAX_PROVIDERS, providerUrls, type ChainFetch } from './other-chains.ts'
 
 // otto/mamoru#238: when the Worker cannot get funding from the operator, GET /funding answers with the balance read
@@ -164,8 +165,7 @@ export async function listedPositions(db: Db, chainId: number, safe: Address): P
   try {
     const row = await db
       .prepare(
-        `SELECT positions_json, read_at,
-          (SELECT pool FROM account_worked_samples w WHERE w.chain_id = l.chain_id AND w.account_key = l.account_key AND w.read_at = l.read_at AND w.pool LIKE 'hold:%') AS held
+        `SELECT positions_json, read_at, ${HELD_AT} AS held
          FROM account_snapshot_latest l WHERE chain_id = ? AND address = ?`,
       )
       .bind(chainId, safe.toLowerCase())

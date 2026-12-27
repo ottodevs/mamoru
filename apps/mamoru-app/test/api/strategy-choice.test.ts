@@ -22,6 +22,8 @@ let bend: Partial<Deployed> | { state: 'not-read' | 'not-deployed' }
 let down: RegExp | null
 
 const rows = () => w.h.db.raw.query('SELECT account_key, env, strategy, policy_id, proof_kind, proof_id, proof_json FROM account_strategies ORDER BY id').all() as { account_key: string; env: string; strategy: string; policy_id: string | null; proof_kind: string; proof_id: string; proof_json: string }[]
+/** No strategy is in force again. */
+const forget = () => void w.h.db.raw.query('DELETE FROM account_strategies').run()
 const ask = (body: unknown = VAULT, o: { cookie?: string; hint?: string; key?: string } = {}) => w.post('/strategy/challenge', body, o)
 const asked = async (body: unknown = VAULT, o: { hint?: string } = {}) => {
   const r = await ask(body, o)
@@ -88,12 +90,21 @@ describe('a choice (ST-03, ST-04)', () => {
   })
 
   test('the newest approval wins, each with a challenge of its own', async () => {
-    const [a, b] = [await asked(), await asked()]
+    runs = 'conservador-live-v9'
+    const hold = { strategy: 'policy', policyId: runs }
+    const [a, b] = [await asked(hold), await asked()]
     expect(a.challenge).not.toBe(b.challenge)
     expect((await send({ ...VAULT, ...signed(K1, b) })).status).toBe(200)
-    const last = await send({ ...VAULT, ...signed(K1, a) })
+    const last = await send({ ...hold, ...signed(K1, a) })
     expect((last.body.choice as { id: number }).id).toBe(2)
-    expect((await view()).choice!.id).toBe(2)
+    expect((await view()).choice).toMatchObject({ id: 2, ...hold })
+  })
+
+  test('the strategy in force is not chosen again (ST-02)', async () => {
+    const [a, b] = [await asked(), await asked()]
+    expect((await send({ ...VAULT, ...signed(K1, a) })).status).toBe(200)
+    expect([(await ask()).body.code, (await send({ ...VAULT, ...signed(K1, b) })).body.code]).toEqual(['STRATEGY_IN_FORCE', 'STRATEGY_IN_FORCE'])
+    expect(rows()).toHaveLength(1)
   })
 
   test('a choice of the account while it was in the other environment is not the one in force', async () => {
@@ -172,6 +183,7 @@ describe('S-05: refused, and no row is written', () => {
     expect((await send({ ...VAULT, ...signed(K1, c) })).body.code).toBe('STRATEGY_CHALLENGE_USED')
     expect(rows()).toHaveLength(1)
     // Nor by a passkey that counts its signatures: used, not a copy of the passkey, and its counter stays.
+    forget()
     const n = await asked()
     const counted = { ...VAULT, ...signed(K1, n, { signCount: 7 }) }
     expect((await send(counted)).status).toBe(200)
@@ -246,8 +258,8 @@ describe('which passkey (ST-03)', () => {
     expect(JSON.parse(rows()[0]!.proof_json).passkey).toEqual({ kind: 'second', credentialId: K2.credentialId, x: K2.x, y: K2.y })
     expect(w.h.db.raw.query('SELECT sign_count AS n FROM second_passkeys').get()).toEqual({ n: 4 })
     // Its counter went back: a copy of the passkey.
-    const copy = await send({ ...VAULT, ...signed(K2, await asked(), { signCount: 4 }) })
-    expect([copy.status, copy.body.code, rows().length]).toEqual([400, 'STRATEGY_PROOF_REFUSED', 1])
+    forget()
+    await refused(send({ ...VAULT, ...signed(K2, await asked(), { signCount: 4 }) }), 400, 'STRATEGY_PROOF_REFUSED')
   })
 
   test('an account whose first passkey is gone chooses with the one it has', async () => {

@@ -2,7 +2,7 @@ import { decodeFunctionResult, encodeFunctionData, type Hex } from 'viem'
 import type { Address } from '@mamoru/domain'
 import { smartSessionV4Abi } from '@mamoru/account/one-auth'
 import { quoteExactInputSingleAbi, type StopQuote } from '@mamoru/account/stop'
-import { address, type Registry } from '@mamoru/registry'
+import { address, mamoruActionPolicyV2Abi, type Registry } from '@mamoru/registry'
 import { rpc } from './chain-funding.ts'
 import { MAX_PROVIDERS, type ChainFetch } from './other-chains.ts'
 
@@ -27,14 +27,28 @@ async function enabledOf(fetcher: ChainFetch, url: string, registry: Registry, s
   return [...decodeFunctionResult({ abi: smartSessionV4Abi, functionName: 'getPermissionIDs', data: raw as Hex })] as Hex[]
 }
 
+/** MamoruActionPolicyV3.isPaused(safe): a guardian stopped Mamoru on the Safe, and a new approval ends that. */
+async function pausedOf(fetcher: ChainFetch, url: string, registry: Registry, safe: Address): Promise<boolean> {
+  const data = encodeFunctionData({ abi: mamoruActionPolicyV2Abi, functionName: 'isPaused', args: [safe] })
+  const raw = await rpc(fetcher, url, 'eth_call', [{ to: address('MamoruActionPolicyV3', registry), data }, 'latest'])
+  return decodeFunctionResult({ abi: mamoruActionPolicyV2Abi, functionName: 'isPaused', data: raw as Hex })
+}
+
 /**
  * The sessions enabled on `safe` and QuoterV2's answer for each of `swaps`, all from the first provider of `urls` that
  * answers every read (two providers' values are never combined); null when no provider answers.
  */
-export async function readStopChain(fetcher: ChainFetch, urls: readonly string[], registry: Registry, safe: Address, swaps: readonly StopQuote[]): Promise<{ enabled: Hex[]; quotes: bigint[] } | null> {
+export const readStopChain = (fetcher: ChainFetch, urls: readonly string[], registry: Registry, safe: Address, swaps: readonly StopQuote[]): Promise<{ enabled: Hex[]; quotes: bigint[] } | null> =>
+  fromOne(urls, registry, async (url) => ({ enabled: await enabledOf(fetcher, url, registry, safe), quotes: swaps.length ? await quotesOf(fetcher, url, registry, swaps) : [] }))
+
+/** The same before an account on MamoruActionPolicyV3 changes its approval (otto/mamoru#618): its sessions, and whether it is paused. */
+export const readMoveChain = (fetcher: ChainFetch, urls: readonly string[], registry: Registry, safe: Address): Promise<{ enabled: Hex[]; paused: boolean } | null> =>
+  fromOne(urls, registry, async (url) => ({ enabled: await enabledOf(fetcher, url, registry, safe), paused: await pausedOf(fetcher, url, registry, safe) }))
+
+async function fromOne<T>(urls: readonly string[], registry: Registry, read: (url: string) => Promise<T>): Promise<T | null> {
   for (const [i, url] of urls.slice(0, MAX_PROVIDERS).entries()) {
     try {
-      return { enabled: await enabledOf(fetcher, url, registry, safe), quotes: swaps.length ? await quotesOf(fetcher, url, registry, swaps) : [] }
+      return await read(url)
     } catch {
       // The URL carries a key and a foreign error may quote it: the provider is named by its place in the list.
       console.error('stop check read failed', registry.chainId, `provider ${i + 1} of ${urls.length}`)

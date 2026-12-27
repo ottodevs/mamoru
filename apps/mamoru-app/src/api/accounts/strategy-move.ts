@@ -11,7 +11,7 @@ import { b64url } from '../auth/challenge.ts'
 import { assertionOf } from '../auth/owner-assertion.ts'
 import { fundingRpcUrls } from './chain-funding.ts'
 import type { ForwardGuard, OperatorFetch } from './operator.ts'
-import { readStopChain } from './stop-reads.ts'
+import { readMoveChain } from './stop-reads.ts'
 import type { AccountRow } from './store.ts'
 import { HOLD_POLICY, notOffered, strategyGate, used, type Choice } from './strategy.ts'
 
@@ -22,7 +22,8 @@ import { HOLD_POLICY, notOffered, strategyGate, used, type Choice } from './stra
 // Prepare: the account may choose (the same gate as a choice with an assertion), and what the operator answers is passed on
 // only when this Worker builds the same transaction from the same input. Submit: the app sends that input back with the
 // signature, the transaction is built again, the assertion is checked over its hash as a choice's is, and the choice is
-// stored once the operator took it. The proof kept is the input and the assertion: all it takes to check it again.
+// stored once the operator took it. The proof kept is the input and the assertion: all it takes to check it again. Sent
+// again after an answer that did not say, it is the same choice: it goes to the operator, which sends it once.
 
 const BASE = 8453
 /** How far from now a prepared validity may start: the operator counts from the block it read. */
@@ -52,24 +53,31 @@ function hashOf(row: AccountRow, v: unknown): { input: StrategyMoveInput; hash: 
   }
 }
 
+/** The block time the operator prepared it at, unix seconds: the approval ends what the policy says after it. */
+const preparedAt = (input: StrategyMoveInput): number => input.validUntil - strategyMovePolicy(input.policyId, registryFor(BASE)).session.validitySeconds
+
 /** What the builder cannot know of an input it accepts: that the approval starts now, lasts what the policy says and is for no more than a cap can be. */
-function limitsOf(input: StrategyMoveInput, now: number): string | null {
-  if (Math.abs(input.validAfter - now) > CLOCK_SLACK_S || input.validUntil - now > strategyMovePolicy(input.policyId, registryFor(BASE)).session.validitySeconds + CLOCK_SLACK_S) return 'validity'
+function limitsOf(input: StrategyMoveInput, now: number): 'validity' | 'cap' | null {
+  if ([input.validAfter, preparedAt(input)].some((t) => Math.abs(t - now) > CLOCK_SLACK_S)) return 'validity'
   return BigInt(input.capUsdc) > BigInt(ENGINE_SETTINGS_BOUNDS.capUsdc.max) * 1_000_000n ? 'cap' : null
 }
 
 /**
- * Whether a refusal of the operator says that nothing was sent. Each of its own has a code; its unexpected error, and what
- * stands in front of it (a tunnel, a proxy), may come after the transaction left.
+ * Whether a refusal of the operator says that nothing was sent. Each of its own is a 4xx or a 503 with a code; its
+ * unexpected error, and what stands in front of it (a tunnel, a proxy), may come after the transaction left.
  */
 function nothingSent(answer: { status: number; text: string }): boolean {
-  if (answer.status < 400) return false
+  if (!(answer.status >= 400 && answer.status < 500) && answer.status !== 503) return false
   const code = objectOf(answer.text)?.code
   return typeof code === 'string' && code !== 'OPERATOR_ERROR'
 }
 
+const expired = (c: Context<AppEnv>) => apiError(c, 409, 'This approval expired. Nothing changed. Approve it again.', 'STRATEGY_CHALLENGE_EXPIRED')
+/** How often a choice whose transaction may be on its way is written before it is given up. */
+const STORE_TRIES = 3
+
 export function strategyMoveGuards(operatorFetch: OperatorFetch): { prepare: ForwardGuard; submit: ForwardGuard } {
-  const { offered, mayChoose, approved, store } = strategyGate(operatorFetch)
+  const { offered, mayChoose, approved, approvedAfter, store } = strategyGate(operatorFetch)
   const refused = (c: Context<AppEnv>, row: AccountRow, why: string) => {
     console.error(`strategy-move prepare refused for ${row.account_key}: ${why}`)
     return apiError(c, 502, 'Mamoru could not confirm what you are about to approve. Nothing was signed.', 'BUILD_MISMATCH')
@@ -89,17 +97,20 @@ export function strategyMoveGuards(operatorFetch: OperatorFetch): { prepare: For
       if (typeof tx.safeTxHash !== 'string' || tx.safeTxHash.toLowerCase() !== m.hash) return refused(c, row, 'hash')
       const limits = limitsOf(m.input, Math.floor(c.var.now().getTime() / 1000))
       if (limits) return refused(c, row, limits)
+      if (m.input.safeNonce !== may.nonce) return refused(c, row, 'nonce')
       const said = summaryMismatch(tx.summary, strategyMoveLines(m.input, registryFor(BASE)))
       if (said) return refused(c, row, said)
-      // A session it left on the Safe would go on under limits of another strategy, whoever holds it.
-      const read = await readStopChain(c.var.chainFetch, fundingRpcUrls(c.env, BASE), registryFor(BASE), row.address as Address, [])
+      // A session it left on the Safe would go on under limits of another strategy, whoever holds it; and a guardian's
+      // pause ends with this approval, so the owner reads it before signing.
+      const read = await readMoveChain(c.var.chainFetch, fundingRpcUrls(c.env, BASE), registryFor(BASE), row.address as Address)
       if (!read) {
         console.error(`strategy-move prepare for ${row.account_key} not checked: no chain read`)
         return apiError(c, 503, 'Mamoru could not check this approval against the chain just now. Nothing was signed. Try again in a minute.', 'STRATEGY_CHECK_UNAVAILABLE')
       }
       const revoked = new Set(m.input.revokes.map((id) => id.toLowerCase()))
       const left = read.enabled.filter((id) => !revoked.has(id.toLowerCase())).length
-      return left ? refused(c, row, `${left} enabled session(s) not revoked`) : null
+      if (left) return refused(c, row, `${left} enabled session(s) not revoked`)
+      return read.paused === !!m.input.pauseEnds ? null : refused(c, row, `paused ${read.paused}, and it says otherwise`)
     }
   }
 
@@ -111,19 +122,30 @@ export function strategyMoveGuards(operatorFetch: OperatorFetch): { prepare: For
     const a = sent && assertionOf(sent)
     const m = sent && hashOf(row, sent.strategyMove)
     if (!a || !m || 'why' in m) return apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
-    if (await db.prepare('SELECT 1 AS used FROM account_strategies WHERE proof_id = ?').bind(m.hash).first()) return used(c)
+    const limits = limitsOf(m.input, Math.floor(now.getTime() / 1000))
+    if (limits) return limits === 'validity' ? expired(c) : apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
+    // Already this account's choice: whether the transaction left is the operator's to say, and it checks the signature
+    // as in any other. Nothing is written again.
+    const kept = await db.prepare('SELECT account_key, env FROM account_strategies WHERE proof_id = ?').bind(m.hash).first<{ account_key: string; env: string }>()
+    if (kept) return kept.account_key === row.account_key.toLowerCase() && kept.env === row.env ? async () => null : used(c)
     const may = await mayChoose(c, row, CHOICE, 'transaction')
     if (may instanceof Response) return may
+    // Prepared before the last thing the owner did: another transaction, or another choice (S-12).
+    const since = new Date(preparedAt(m.input) * 1000)
+    if (m.input.safeNonce !== may.nonce || (await approvedAfter(db, row, since))) return expired(c)
     const proof = await approved(c, row, a, b64url(hexToBytes(m.hash)), may)
     if (proof instanceof Response) return proof
     return async (answer) => {
       if (answer && nothingSent(answer)) return null
       // Taken, or nobody can say: the owner chose it, and until the account runs it nothing is bought (HB-16). The answer
       // stays the operator's. With the row lost, the owner chooses again with one more approval once the account is there.
-      try {
-        await store(db, row, CHOICE, { kind: 'transaction', id: m.hash, json: { transaction: m.input, ...proof } }, now)
-      } catch (e) {
-        console.error(`strategy-move: the choice of ${row.account_key} was not stored: ${e instanceof Error ? e.message : String(e)}`)
+      for (let i = 1; i <= STORE_TRIES; i++) {
+        try {
+          if (!(await store(db, row, CHOICE, { kind: 'transaction', id: m.hash, json: { transaction: m.input, ...proof } }, now, since))) console.warn(`strategy-move: ${row.account_key} approved another choice meanwhile: that one stays`)
+          break
+        } catch (e) {
+          console.error(`strategy-move: the choice of ${row.account_key} was not stored (${i} of ${STORE_TRIES}): ${e instanceof Error ? e.message : String(e)}`)
+        }
       }
       return null
     }

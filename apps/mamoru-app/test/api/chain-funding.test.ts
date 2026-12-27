@@ -449,7 +449,8 @@ describe('funding from the chain: what counts', () => {
 
   test('the bitcoin its last snapshot said it holds on purpose is not idle here either (otto/mamoru#618)', async () => {
     const node = chain({ balances: { USDC: 1_000_000n, cbBTC: 3_000_000n } })
-    const { h } = setup({ node })
+    let t = T0.getTime()
+    const { h } = setup({ node, now: () => new Date(t) })
     const { cookie, owner } = await onboard(h)
     snapshot(h, owner, [])
     h.db.raw
@@ -458,6 +459,18 @@ describe('funding from the chain: what counts', () => {
     const f = (await (await funding(h, cookie, owner.accountKey)).json()) as FundingView
     expect(f.idle!.map((t) => [t.token, t.held])).toEqual([['USDC', undefined], ['cbBTC', true]])
     expect(f.chainRead!.positions).toBe('listed')
+    // The sample of the last read did not write: the one before it says. A later one that holds nothing ends it.
+    const at = (from: string, to: string, pool: string) => {
+      h.db.raw.query('UPDATE account_worked_samples SET read_at = ?, pool = ? WHERE read_at = ?').run(to, pool, from)
+      t += FUNDING_CACHE_MS + 1
+    }
+    const held = async () => ((await (await funding(h, cookie, owner.accountKey)).json()) as FundingView).idle!.some((t) => t.held)
+    at('2026-10-07T09:20:00.000Z', '2026-10-07T09:10:00.000Z', 'hold:cbBTC')
+    expect(await held()).toBe(true)
+    at('2026-10-07T09:10:00.000Z', '2026-10-07T09:30:00.000Z', 'hold:cbBTC')
+    expect(await held()).toBe(false)
+    at('2026-10-07T09:30:00.000Z', '2026-10-07T09:20:00.000Z', 'idle')
+    expect(await held()).toBe(false)
   })
 
   test('the snapshot of another address is not used', async () => {

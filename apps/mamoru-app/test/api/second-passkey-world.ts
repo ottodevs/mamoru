@@ -9,7 +9,7 @@ import { RECOVERY_STATE_PATH, type RecoveryStateMessage } from '@mamoru/account/
 import { opsRequestSignature } from '@mamoru/operator-auth'
 import { approvalSignature, approves, approvingSigner, passkeyOwner, proofKey, SIGNER_FACTORY, SIGNER_SINGLETON, signerFactoryAbi, verifyApproval } from '@mamoru/account/passkey-owner'
 import { smartSessionV4Abi } from '@mamoru/account/one-auth'
-import { address, baseRegistry, safeAbi } from '@mamoru/registry'
+import { address, baseRegistry, mamoruActionPolicyV2Abi, safeAbi } from '@mamoru/registry'
 import { passkeyPublicKey } from '../../../../packages/scenarios/webauthn/index.ts'
 import type { Db } from '../../src/api/env.ts'
 import { linkHash } from '../../src/api/auth/support-link.ts'
@@ -98,8 +98,10 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
   const noFactory = new Set<number>()
   /** The sessions SmartSession lists on the account's Safe; null: it does not say. */
   let sessions: Hex[] | null = null
+  let paused = false
   let onRead: (() => Promise<void>) | null = null
-  let answer: ((c: Call) => { status: number; body: unknown } | null) | null = null
+  type Answer = { status: number; body: unknown } | null
+  let answer: ((c: Call) => Answer | Promise<Answer>) | null = null
   const chainOf = (url: string) => (url.includes('eth') ? 1 : url.includes('monad') ? 143 : 8453)
 
   const chainFetch = async (url: string, init: RequestInit) => {
@@ -122,6 +124,7 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
       if (isAddressEqual(to, MULTICALL3)) return encodeFunctionResult({ abi: multicallAbi, functionName: 'getChainId', result: BigInt(id) })
       if (isAddressEqual(to, SIGNER_FACTORY)) return safe?.factory === false || noFactory.has(id) ? '0x' : encodeFunctionResult({ abi: signerFactoryAbi, functionName: 'SINGLETON', result: SIGNER_SINGLETON })
       if (sessions && isAddressEqual(to, address('SmartSession', baseRegistry) as Address)) return encodeFunctionResult({ abi: smartSessionV4Abi, functionName: 'getPermissionIDs', result: sessions })
+      if (isAddressEqual(to, address('MamoruActionPolicyV3', baseRegistry) as Address)) return encodeFunctionResult({ abi: mamoruActionPolicyV2Abi, functionName: 'isPaused', result: paused })
       // Only the account's own Safe has code; any other address answers like an empty one.
       if (!owners || (homeAddress && !isAddressEqual(to, homeAddress) && !elsewhere.has(to.toLowerCase()))) return '0x'
       return data === encodeFunctionData({ abi: safeAbi, functionName: 'nonce' }) ? encodeFunctionResult({ abi: safeAbi, functionName: 'nonce', result: safe?.nonce ?? 0n }) : encodeFunctionResult({ abi: safeAbi, functionName: 'getOwners', result: owners })
@@ -153,7 +156,7 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     const path = new URL(url).pathname.replace(/^\/api\/accounts\/[^/]+/, '')
     const call = { method: init?.method ?? 'GET', path, body, ctx, headers }
     calls.push(call)
-    const over = answer?.(call)
+    const over = await answer?.(call)
     if (over) return Response.json(over.body, { status: over.status })
     if (path === '/guardian' && init?.method === 'GET') return Response.json(status(ctx))
     const at = url.includes('operator-monad') ? 143 : body.chainId === 1 ? 1 : 8453
@@ -210,9 +213,10 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
   const db = h.db as Db
   const prepare = db.prepare.bind(db)
   let failing: RegExp | null = null
+  let failures = Infinity
   db.prepare = (q) => {
     sql.push(q)
-    if (failing?.test(q)) throw new Error('D1_ERROR: internal error')
+    if (failing?.test(q) && failures-- > 0) throw new Error('D1_ERROR: internal error')
     return prepare(q)
   }
 
@@ -238,13 +242,18 @@ export function world(o: { providers?: number; env?: Record<string, string> } = 
     enabled(ids: Hex[] | null) {
       sessions = ids
     },
+    /** A guardian paused Mamoru on the Safe. */
+    pause(on: boolean) {
+      paused = on
+    },
     /** What another request does while this one reads the chain. */
     onRead(f: typeof onRead) {
       onRead = f
     },
-    /** Every statement that matches fails, as D1 does when it is not well (null: none). */
-    fail(q: RegExp | null) {
+    /** Every statement that matches fails, or the first `times`, as D1 does when it is not well (null: none). */
+    fail(q: RegExp | null, times = Infinity) {
       failing = q
+      failures = times
     },
     /** The account's Safe on Monad, a row of its own at its own address (design C). */
     monad(owners: Address[], policyId = 'p') {

@@ -902,9 +902,14 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
   const idle = idleAll > sav ? idleAll - sav : 0n
   const over = BigInt(f.exposure?.overUsdc ?? '0')
   const held = over < idle ? over : idle
-  if (held >= MIN_ENTRY_USDC) return { line: homeCopy.overLimit(usd(held), usdPlain(f.exposure!.capUsdc)) + savLine, tier: 'waiting' }
   const next = f.engine.nextReviewAt ? hhmm(f.engine.nextReviewAt) : null
   const checkAt = next ? homeCopy.nextCheck(next) : f.engine.reviewedAt ? ` Checked at ${hhmm(f.engine.reviewedAt)}.` : ''
+  // otto/mamoru#618 (spec 020 HB-19): what is left to buy or to sell of the held token.
+  const hold = (f.engine.waiting ?? []).find((w) => w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
+  const holdLine = hold ? homeCopy.waitHold(hold.hold!, usd(BigInt(hold.amountUsdc)), marketOf(hold.pool), holdWhy(hold.code)) + savLine + checkAt : ''
+  // Only the owner ends this one, so it is said before anything that ends on its own.
+  if (hold?.code === 'DECIDE_WAIT_RENEWAL') return { line: holdLine, tier: 'waiting' }
+  if (held >= MIN_ENTRY_USDC) return { line: homeCopy.overLimit(usd(held), usdPlain(f.exposure!.capUsdc)) + savLine, tier: 'waiting' }
   // otto/mamoru#128, #549: money held back on purpose says why, so a still account never looks stopped.
   const waits = (f.engine.waiting ?? []).filter((w) => !w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
   const waitSum = waits.reduce((a, w) => a + BigInt(w.amountUsdc), 0n)
@@ -921,10 +926,9 @@ export function engineStatus(f: FundingView, rejoin: string | null = null): Engi
     const w = [...waits].sort((x, y) => (BigInt(y.amountUsdc) > BigInt(x.amountUsdc) ? 1 : -1))[0]!
     return { line: waitSentence(w.code, sum, w.pool) + savLine + checkAt, tier: 'waiting' }
   }
-  // otto/mamoru#618 (spec 020 HB-19): what is left to buy or to sell of the held token. The USDC of a buy may still be in
-  // the vault, earning, so it is told as a purchase left to make and not as money that waits.
-  const hold = (f.engine.waiting ?? []).find((w) => w.hold && BigInt(w.amountUsdc) >= MIN_ENTRY_USDC)
-  if (hold && idle - (hold.hold === 'buy' ? BigInt(hold.amountUsdc) : 0n) < SWEEP_DUST_USDC) return { line: homeCopy.waitHold(hold.hold!, usd(BigInt(hold.amountUsdc)), marketOf(hold.pool), holdWhy(hold.code)) + savLine + checkAt, tier: 'waiting' }
+  // otto/mamoru#618: the USDC of a buy may still be in the vault, earning, so it is told as a purchase left to make and
+  // not as money that waits.
+  if (hold && idle - (hold.hold === 'buy' ? BigInt(hold.amountUsdc) : 0n) < SWEEP_DUST_USDC) return { line: holdLine, tier: 'waiting' }
   // otto/mamoru#549: idle money with no reason from the engine (what a range move left out of its new range, a block the
   // engine does not report) still waits, and says so. Under the vault floor it is dust the savings sweep takes with the
   // next harvests (Ot, 4 Dec: everything placed but the gas reserve), so it is not named as waiting.

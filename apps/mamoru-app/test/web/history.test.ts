@@ -176,6 +176,11 @@ describe('70 / 30 (otto/mamoru#618, spec 020 HB-22, spec 019 ST-15)', () => {
     expect(all[2]!.steps).toEqual(['1 of 3 · Approved 70 / 30', '2 of 3 · Took 2,970.00 USDC out of Morpho vault', '3 of 3 · Bought 0.0297 cbBTC with 2,970.00 USDC'])
   })
 
+  test('a buy that failed bought nothing: no entry', () => {
+    const ops = heldOps(NOW).map((o, i) => (i === 0 ? { ...o, state: 'failed' as const } : o))
+    expect(historyRows(ops, { chainName: 'Base', now: NOW }).map((r) => r.text)).toEqual(all.slice(1).map((r) => r.text))
+  })
+
   test('until the receipt is read the amount is the quote, and says about; a sale names both sides', () => {
     const buy = heldOps(NOW)[0]!
     expect(rows([{ ...buy, facts: undefined }])[0]!.text).toBe('Bought about 0.0003001 cbBTC with 30.00 USDC')

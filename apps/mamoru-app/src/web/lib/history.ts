@@ -104,7 +104,8 @@ function moveDetail(why: OpView['why']): string | null {
  * the receipt's once it was read, the quote until then; the quote is not said to be what was received.
  */
 export function holdSwapLine(op: OpView): string | null {
-  if (!op.hold || stepOf(op) !== 'enter_swap' || !op.tokenIn || !op.tokenOut || !op.amountIn) return null
+  // One that failed bought and sold nothing: the next review tries again, as with any other swap of the engine.
+  if (!op.hold || op.state === 'failed' || stepOf(op) !== 'enter_swap' || !op.tokenIn || !op.tokenOut || !op.amountIn) return null
   const done = op.state === 'confirmed'
   const got = op.facts?.swap?.executed ?? op.amountOut
   const about = op.facts?.swap?.executed ? '' : 'about '

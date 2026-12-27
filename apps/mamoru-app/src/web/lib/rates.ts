@@ -222,7 +222,9 @@ export const MONTH_S = 30 * DAY_S
  * otto/mamoru#618 (spec 020 HB-20): a token held on purpose is capital in place that earns nothing, so it counts at 0 %.
  */
 export function workedRate(f: FundingView, worked: WorkedView['day'] | null | undefined, apy: ApyView | undefined, pick: 'currentPct' | 'monthlyPct', windowS: number, price: bigint | null = null, otherChain = false, otherMeasured = false): AccountRate {
-  if (!apy) return { pct: null, gap: 'loading', covered: 0, of: 0 }
+  // Nothing but a token held on purpose: its rate is 0 % whatever the pools and the vaults pay.
+  const onlyHeld = worked?.length ? worked.every((w) => w.pool.startsWith(HOLD_SAMPLE)) : f.positions.length === 0 && !!f.idle?.some((t) => t.held && BigInt(t.valueUsdc) > 0n)
+  if (!apy && !onlyHeld) return { pct: null, gap: 'loading', covered: 0, of: 0 }
   const weights = new Map<string, number>()
   const add = (pool: string, w: number) => weights.set(pool, (weights.get(pool) ?? 0) + w)
   const fromLedger = !!worked?.length
@@ -252,7 +254,7 @@ export function workedRate(f: FundingView, worked: WorkedView['day'] | null | un
   const unrated: string[] = []
   let wOut = 0
   for (const [pool, wi] of weights) {
-    const rate = pool.startsWith(HOLD_SAMPLE) ? 0 : (apy.byPool?.find((b) => b.pool === pool)?.[pick] ?? null)
+    const rate = pool.startsWith(HOLD_SAMPLE) ? 0 : (apy?.byPool?.find((b) => b.pool === pool)?.[pick] ?? null)
     if (rate === null) {
       unrated.push(pool)
       wOut += wi

@@ -206,13 +206,18 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
           await recoverFromStaleDivergence(accountKey, lastTransferBody.current, api.transferPrepare, setPrepared, setError)
           return null
         }
+        // otto/mamoru#618 (H-06): a Stop prepared before the engine bought or sold held bitcoin. It is prepared again, for the owner to read and sign.
+        if (kind === 'stop' && planIsStale(e)) {
+          await prepare()
+          return null
+        }
         setError(errorText(e))
         return null
       } finally {
         setBusy(null)
       }
     },
-    [accountKey, api, kind, prepared, qc, report, opts.lead],
+    [accountKey, api, kind, prepare, prepared, qc, report, opts.lead],
   )
 
   const approveRef = useRef<typeof approve | null>(null)

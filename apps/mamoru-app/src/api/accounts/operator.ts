@@ -529,25 +529,37 @@ export function operatorRoutes(operatorFetch: OperatorFetch, chain?: ChainFundin
     const preparing = c.req.path.endsWith('/prepare')
     const approver = preparing ? undefined : approverNamed(c, approvals, approvals ? credentialNamed(body) : undefined)
     if (approver instanceof Response) return approver
-    const { r, by } = preparing ? await prepareFor(approvals, send) : { r: await send(approver), by: null }
-    if (r instanceof Response) return (await then?.(null)) ?? r
-    if (opts.fallback && operatorFailed(r.status)) {
-      const answer = await opts.fallback(c, row)
-      if (answer) return answer
+    const answered = async (): Promise<Response> => {
+      const { r, by } = preparing ? await prepareFor(approvals, send) : { r: await send(approver), by: null }
+      if (r instanceof Response) return (await then?.(null)) ?? r
+      if (opts.fallback && operatorFailed(r.status)) {
+        const answer = await opts.fallback(c, row)
+        if (answer) return answer
+      }
+      const ok = r.status >= 200 && r.status < 300
+      if (ok && row.chain_id === BASE) {
+        const refused = await checkRemote(c, row, method, c.req.path, r.text)
+        if (refused) return refused
+      }
+      if (ok && method === 'POST') {
+        const refused = await checkBuilt(c, row, c.req.path, r.text)
+        if (refused) return refused
+      }
+      const instead = await then?.(r)
+      if (instead) return instead
+      const out = await answerWithCredentials(c, approvals, by, r)
+      return new Response(out.text, { status: out.status, headers: { 'content-type': out.type, 'cache-control': 'no-store' } })
     }
-    const ok = r.status >= 200 && r.status < 300
-    if (ok && row.chain_id === BASE) {
-      const refused = await checkRemote(c, row, method, c.req.path, r.text)
-      if (refused) return refused
+    const answer = answered()
+    // What a guard does with the answer is done whether or not the owner still waits for it.
+    if (then) {
+      try {
+        c.executionCtx.waitUntil(answer.then(() => {}, () => {}))
+      } catch {
+        // No ExecutionContext in this runtime (e.g. tests): the request itself holds it.
+      }
     }
-    if (ok && method === 'POST') {
-      const refused = await checkBuilt(c, row, c.req.path, r.text)
-      if (refused) return refused
-    }
-    const instead = await then?.(r)
-    if (instead) return instead
-    const out = await answerWithCredentials(c, approvals, by, r)
-    return new Response(out.text, { status: out.status, headers: { 'content-type': out.type, 'cache-control': 'no-store' } })
+    return answer
   }
 
   const forward = forwardWith()
