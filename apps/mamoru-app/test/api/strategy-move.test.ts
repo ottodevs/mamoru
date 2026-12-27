@@ -331,34 +331,45 @@ describe('what the operator says decides whether it is a choice', () => {
     const real = globalThis.setTimeout
     beforeEach(() => void (globalThis.setTimeout = ((f: () => void, ms?: number) => real(f, (ms ?? 0) / 100)) as typeof setTimeout))
     afterEach(() => void (globalThis.setTimeout = real))
-    test('does not hide that the transaction was sent, and is asked again after the answer', async () => {
+    const until = async (is: () => boolean) => {
+      for (let i = 0; i < 300 && !is(); i++) await Bun.sleep(10)
+      expect(is()).toBe(true)
+    }
+    test('does not hide that the transaction was sent, says so, and is asked again after the answer', async () => {
+      const alerts = spyOn(console, 'error')
       const tx = await asked()
       w.fail(/INSERT INTO account_strategies/, 4)
       const r = await send(signed(K1, tx))
       expect([r.status, r.body.opId, rows().length]).toEqual([200, 'own-1', 0])
-      await Bun.sleep(400)
-      expect(rows()).toHaveLength(1)
+      expect(alerts.mock.calls.flat().filter((x) => String(x).startsWith('[alert] strategy-move'))).toHaveLength(1)
+      alerts.mockRestore()
+      await until(() => rows().length === 1)
     })
     test('a choice made meanwhile stays the choice', async () => {
+      const logs = spyOn(console, 'log')
       const tx = await asked()
       w.fail(/INSERT INTO account_strategies/, 3)
+      // The other choice gets there before the first try after the answer.
+      const waits: (() => void)[] = []
+      const shorter = globalThis.setTimeout
+      globalThis.setTimeout = ((f: () => void, ms?: number) => (ms === 5_000 ? waits.push(f) : shorter(f, ms))) as typeof setTimeout
       expect((await send(signed(K1, tx))).status).toBe(200)
       w.pass(1_000)
       expect((await vault()).status).toBe(200)
-      await Bun.sleep(400)
+      expect(waits).toHaveLength(1)
+      waits[0]!()
+      await until(() => logs.mock.calls.flat().some((x) => String(x).includes('settled after all')))
+      logs.mockRestore()
       expect(rows()).toHaveLength(1)
       expect((await view()).choice).toMatchObject({ strategy: 'vault' })
     })
-    test('for good leaves the strategy there was, with an alert', async () => {
-      const alerts = spyOn(console, 'error')
+    test('for good leaves the strategy there was', async () => {
       const tx = await asked()
       w.fail(/INSERT INTO account_strategies/)
       expect((await send(signed(K1, tx))).status).toBe(200)
       await Bun.sleep(400)
       w.fail(null)
       expect([rows(), (await view()).choice]).toEqual([[], null])
-      expect(alerts.mock.calls.flat().filter((x) => String(x).startsWith('[alert] strategy-move'))).toHaveLength(1)
-      alerts.mockRestore()
     })
   })
 })

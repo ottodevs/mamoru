@@ -121,7 +121,7 @@ export function strategyMoveGuards(operatorFetch: OperatorFetch): { prepare: For
       // The submit tells what the owner chose after this from its block's time, so that time has to be behind the answer.
       const ahead = preparedAt(m.input) * 1000 - c.var.now().getTime()
       if (ahead > BLOCK_AHEAD_MS) return refused(c, row, 'clock')
-      if (ahead > 0) await wait(ahead)
+      if (ahead > 0) await wait(ahead + 1)
       const said = summaryMismatch(tx.summary, strategyMoveLines(m.input, registryFor(BASE)))
       if (said) return refused(c, row, said)
       // No session is left, whoever holds it. A guardian's pause ends with this approval, so the owner reads it before signing.
@@ -178,8 +178,10 @@ export function strategyMoveGuards(operatorFetch: OperatorFetch): { prepare: For
         return false
       }
       if (await written(STORE_MS)) return null
-      // Lost for good, the account keeps the strategy it had, buys no bitcoin, and its owner chooses again (ST-03).
-      const later = written(STORE_LATER_MS).then((ok) => ok || console.error(`[alert] strategy-move: ${row.account_key} signed ${CHOICE.policyId} and the choice was never stored: its owner has to choose again`))
+      // Lost for good, the account keeps the strategy it had, buys no bitcoin, and its owner chooses again (ST-03). Said now:
+      // a database that hangs could take all the time the Worker has left.
+      console.error(`[alert] strategy-move: ${row.account_key} signed ${CHOICE.policyId} and the choice is not stored: unless the log says it was later, its owner has to choose again`)
+      const later = written(STORE_LATER_MS).then((ok) => ok && console.log(`strategy-move: the choice of ${row.account_key} is settled after all`))
       try {
         c.executionCtx.waitUntil(later)
       } catch {
