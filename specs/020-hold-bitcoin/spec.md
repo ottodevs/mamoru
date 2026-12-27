@@ -99,7 +99,7 @@ withdraws, stops or chooses `100% vault`.
   other is the rest of the account, savings included, which leave first as today (SAV-R5). The held side's part
   of everything that leaves, fee included, comes from `due` first and then from selling cbBTC, as little as the signed
   minimum allows. The vault gives the rest. If one side cannot, the other covers it. A part below the sale floor (1 USDC) comes from
-  the vault. The owner sees the bitcoin to be sold before signing. What it takes from `due` counts when it confirms.
+  the vault. With a vault that does not answer the proportion is not known: the withdrawal takes from `due` alone, and cbBTC only covers what USDC and the vaults cannot pay. The owner sees the bitcoin to be sold before signing. What it takes from `due` counts when it confirms.
   What fits in what is left of a deposit not counted yet, after what earlier withdrawals took from it, comes whole from the USDC and the vault, and
   the operation says how much; only what is above it is split. An account that holds bitcoin sees one largest amount, not the two of `savings`.
   The account has one of these at a time: a buy, a sale, a withdrawal or a Stop. While one is unsettled no other is stored, and what

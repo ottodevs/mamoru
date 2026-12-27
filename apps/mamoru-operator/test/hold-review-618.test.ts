@@ -407,7 +407,7 @@ describe('a book that cannot be believed (HB-10, HB-17, H-13)', () => {
       const o = w.op as unknown as { receiptOf: (h: string) => Promise<unknown> }
       o.receiptOf = async () => null
       expect((await w.review()).hold?.wait).toBe('DECIDE_SLOT_BUSY')
-      expect(w.acc.holdBook?.doubt).toBeUndefined()
+      expect([w.acc.holdBook?.doubt, w.acc.holdBook?.signers?.[0]?.pastAt]).toEqual([undefined, expect.any(Number)])
       if (outcome === 'lost') w.acc.holdBook = { ...w.acc.holdBook!, signers: [{ ...sent, pastAt: Date.now() - 31 * 60_000 }] }
       else o.receiptOf = async () => ({ status: outcome })
       const said = alerts()
@@ -427,8 +427,8 @@ describe('a book that cannot be believed (HB-10, HB-17, H-13)', () => {
     w.acc.holdBook = { ...w.acc.holdBook!, signers: [{ nonce: '10', hash: '0xaa', at: Date.now() }] }
     ;(w.op as unknown as { receiptOf: (h: string) => Promise<unknown> }).receiptOf = async () => null
     await w.review()
-    expect((await w.review()).p).toMatchObject({ kind: 'vault_redeem' })
     expect([w.acc.holdBook?.signers, w.acc.holdBook?.doubt]).toEqual([[], undefined])
+    expect((await w.review()).p).toMatchObject({ kind: 'vault_redeem' })
   })
   test('a withdrawal nobody read, and its copy that reverted because it was in: nothing is bought, and then the book is in doubt', async () => {
     const w = world()

@@ -4098,7 +4098,7 @@ export class Operator {
       const receipt = await this.receiptOf(s.hash as Hex)
       if (receipt) this.settleSigner(acc, s.hash, receipt.status === 'success')
       else if (takenNonces(acc.ops, safeAtOf(nonce, acc.holdBook)).has(s.nonce) || (s.pastAt !== undefined && Date.now() - s.pastAt > UNREAD_MS)) this.settleSigner(acc, s.hash, false)
-      else if (s.pastAt === undefined) this.setHoldBook(acc, { ...acc.holdBook!, signers: acc.holdBook!.signers!.map((x) => (x.hash === s.hash ? { ...x, pastAt: Date.now() } : x)) })
+      else if (s.pastAt === undefined && acc.holdBook?.signers) this.setHoldBook(acc, { ...acc.holdBook, signers: acc.holdBook.signers.map((x) => (x.hash === s.hash ? { ...x, pastAt: Date.now() } : x)) })
     }
     return open().length > 0
   }
@@ -6949,7 +6949,7 @@ export class Operator {
    * book in doubt) the token pays only what USDC and vaults cannot. Null: a policy that holds none. Refused while another
    * operation of the account is not settled. Runs under the account lock.
    */
-  private async heldOf(acc: AccountState, safe: Address, r: SafeRead): Promise<{ token: string; raw: bigint; split?: { held: bigint; rest: bigint; due: bigint; fresh: bigint }; seen: HoldSeen } | null> {
+  private async heldOf(acc: AccountState, safe: Address, r: SafeRead): Promise<{ token: string; raw: bigint; split?: { held: bigint; rest: bigint; due: bigint; fresh: bigint; partial?: boolean }; seen: HoldSeen } | null> {
     const policy = this.enginePolicyOf(acc)
     const rule = policy.hold
     if (!rule) return null
@@ -6978,10 +6978,11 @@ export class Operator {
     const placed = this.sizingPositions(acc, r).reduce((s, p) => s + positionUsdc(p, r.prices[p.pool]!.sqrtPriceX96, this.cfg.registry), 0n)
     const rest = paying + idle + placed
     // HB-10: as before a buy, never over its share of the rest (1 % for rounding), and no more than there is to pay it. A
-    // vault that did not answer is missing from the rest: that says nothing of the book.
+    // vault that did not answer is missing from the rest: that says nothing of the book, nor what part each side is.
     const left = dueOf(open, acc.ops, Number(r.block))
     const most = (rest * BigInt(rule.shareBps) * 101n) / 1_000_000n
-    if (left > most && !r.vaultsUnread?.length) {
+    const partial = !!r.vaultsUnread?.length
+    if (left > most && !partial) {
       this.doubtHold(acc, `${fmtUsdc(left)} USDC left to buy, over the ${fmtUsdc(most)} the rest of the account allows`)
       return last
     }
@@ -6991,7 +6992,7 @@ export class Operator {
     return {
       token: rule.token,
       raw,
-      split: { held: value(rule.pool, rule.token, raw), rest, due, fresh: loose > seen ? loose : seen },
+      split: { held: value(rule.pool, rule.token, raw), rest, due, fresh: loose > seen ? loose : seen, ...(partial ? { partial } : {}) },
       seen: { mode: 'split', after, block: Number(r.block), mark: open.mark, ...(loose > seen ? { unread: true as const } : {}) },
     }
   }

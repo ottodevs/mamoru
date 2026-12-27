@@ -37,7 +37,7 @@ console.log(r.status, await r.text())'
 
 1. No operation sent before the restore can still execute: each one of the engine used its nonce or is past its expiry, and every withdrawal or Stop either used its Safe nonce or, by the relayer's own record, was never sent. The operator refuses with `HOLD_BOOK_BUSY` while it knows of one on its way.
 2. Work out what was left to buy. Start from the last amount somebody fixed: `open.due` at `open.block` of the book, or the last clear in the log (`hold book of <key> cleared by ops`) if that is later. A clear replaces everything before it, and nothing up to its block counts again. From the next block on, in block order, and within a block in the order of this list:
-   - each deposit already counted adds its `amount` in `open.added`, at the `block` it says there (the block it was counted at, not the one it came in). One not counted yet adds, last of all, 30 % of what no withdrawal took from it (`holdOut.fresh`);
+   - each entry of `open.added` adds its `amount` once, at its `block`, however many deposits it counted. A deposit after `open.mark` is in none: it adds, last of all, 30 % of what no withdrawal took from it (`holdOut.fresh`, the oldest first, and only from what came in by its `holdOut.through`);
    - each buy takes the USDC it spent on chain, and each withdrawal its `holdOut.due`; never below 0;
    - each cut (`open.cuts`) lowers it to the cut's `due` when it is above.
 

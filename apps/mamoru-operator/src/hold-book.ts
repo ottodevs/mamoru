@@ -21,8 +21,8 @@ export type HoldOpen = {
   mark: string
   /** What the deposits added, by the block they are counted at. `day`: one of them brought as much as was left (HB-11). */
   added: { block: number; amount: string; day?: true }[]
-  /** What came off deposits already for withdrawals after the mark (`HoldOut.fresh`). */
-  netted?: string
+  /** By withdrawal after the mark (`opId`): what came off deposits already for it (`HoldOut.fresh`). */
+  carry?: Record<string, string>
   /** Reads with less USDC behind `due` than it says: it stays at that from there on (HB-10). */
   cuts?: { block: number; due: string }[]
   /** When (chain time, s) its USDC started to wait on the Safe, and after which step (HB-11). */
@@ -161,22 +161,20 @@ type Found = Pick<DepositRow, 'block' | 'amountUsdc' | 'txHash'>
 /**
  * The deposits after the mark and up to `through`, less what withdrawals took from them (HB-13, HB-14); never a transfer of
  * an op of the account's own. A withdrawal takes only from what there was when it was prepared, the oldest first: what it
- * says it took and none of those covers comes off no later one. `carry`: what came off for the withdrawals after `through`.
+ * says it took and none of those covers comes off no later one. `carry`: what came off for each withdrawal after `through`.
  */
-function notCounted(open: HoldOpen, found: readonly Found[], ops: readonly StoredOp[], through: bigint): { left: bigint[]; carry: bigint } {
+function notCounted(open: HoldOpen, found: readonly Found[], ops: readonly StoredOp[], through: bigint): { left: bigint[]; carry: Record<string, string> } {
   const own = new Set(ops.flatMap((o) => (o.txHash ? [o.txHash.toLowerCase()] : [])))
   const mark = BigInt(open.mark)
   const deposits = found
     .filter((d) => BigInt(d.block) > mark && BigInt(d.block) <= through && !own.has(d.txHash.toLowerCase()))
     .map((d) => ({ block: Number(d.block), left: BigInt(d.amountUsdc) }))
     .sort((a, b) => a.block - b.block)
-  let netted = BigInt(open.netted ?? '0')
-  let carry = 0n
+  const carry: Record<string, string> = {}
   const took = ops.filter((o): o is StoredOp & { block: number } => isOwner(o) && done(o) && BigInt(o.block) > mark && !!o.holdOut?.fresh)
   for (const o of took.sort((a, b) => a.block - b.block)) {
     let fresh = BigInt(o.holdOut!.fresh!)
-    const before = min(fresh, netted)
-    netted -= before
+    const before = min(fresh, BigInt(open.carry?.[o.opId] ?? '0'))
     fresh -= before
     let off = before
     const until = Math.min(o.block, o.holdOut!.through ?? o.block)
@@ -187,7 +185,7 @@ function notCounted(open: HoldOpen, found: readonly Found[], ops: readonly Store
       fresh -= part
       off += part
     }
-    if (BigInt(o.block) > through) carry += off
+    if (off > 0n && BigInt(o.block) > through) carry[o.opId] = off.toString()
   }
   return { left: deposits.map((d) => d.left), carry }
 }
@@ -205,11 +203,11 @@ export function countDeposits(open: HoldOpen, found: readonly Found[], ops: read
   const add = partOf(sumOf(left))
   // As it was then: a cut after `through` lowers what is left now, not what was waiting.
   const waiting = dueOf({ ...open, cuts: open.cuts?.filter((c) => c.block <= Number(through)) }, ops, Number(through))
-  const { netted: _before, ...rest } = open
+  const { carry: _before, ...rest } = open
   return {
     ...rest,
     mark: through.toString(),
-    ...(carry > 0n ? { netted: carry.toString() } : {}),
+    ...(Object.keys(carry).length ? { carry } : {}),
     ...(add > 0n ? { added: [...open.added, { block: Number(through), amount: add.toString(), ...(left.some((x) => partOf(x) > 0n && partOf(x) >= waiting) ? { day: true as const } : {}) }] } : {}),
   }
 }
@@ -254,7 +252,7 @@ export function readableBook(book: unknown): book is HoldBook {
   if (!c || !whole(c.owner) || !whole(c.engine) || !whole(c.safe)) return false
   if (b.signers !== undefined && !(Array.isArray(b.signers) && b.signers.every((s) => !!s && typeof s === 'object' && whole(s.nonce) && typeof s.hash === 'string' && Number.isFinite(s.at) && (s.ran === undefined || s.ran === true) && (s.pastAt === undefined || Number.isFinite(s.pastAt))))) return false
   const o = b.open as Partial<HoldOpen> | null | undefined
-  return o === undefined || (!!o && Number.isSafeInteger(o.block) && whole(o.due) && whole(o.mark) && listOf(o.added, 'amount') && (o.netted === undefined || whole(o.netted)) && (o.cuts === undefined || listOf(o.cuts, 'due')))
+  return o === undefined || (!!o && Number.isSafeInteger(o.block) && whole(o.due) && whole(o.mark) && listOf(o.added, 'amount') && (o.carry === undefined || (!!o.carry && typeof o.carry === 'object' && Object.values(o.carry).every(whole))) && (o.cuts === undefined || listOf(o.cuts, 'due')))
 }
 
 /** HB-17: the book is not believed from here on. The first reason stays. */
@@ -276,12 +274,15 @@ export function clearDoubt(book: HoldBook, p: { due: bigint; counters: Counters;
  * HB-14: how a withdrawal of `total` splits, raw USDC. `held`: the held token at the TWAP; `rest`: everything else, the USDC
  * of `due` and the savings included. What fits in deposits not counted yet comes whole from the USDC and the vault. Of what
  * is above it, the held side gives the part it is of the account: `due` first, then a sale that brings at least `sell`.
+ * `partial`: a vault did not answer, so nobody knows what part that is. Only `due` is taken, which leaves less to buy, and
+ * nothing is sold for the proportion.
  */
-export function splitWithdrawal(p: { total: bigint; held: bigint; rest: bigint; due: bigint; fresh: bigint }): { due: bigint; fresh: bigint; sell: bigint } {
+export function splitWithdrawal(p: { total: bigint; held: bigint; rest: bigint; due: bigint; fresh: bigint; partial?: boolean }): { due: bigint; fresh: bigint; sell: bigint } {
   const fresh = min(p.total, p.fresh)
   const above = p.total - fresh
   const account = p.held + p.rest - min(p.rest, p.fresh)
   if (above === 0n || account === 0n) return { due: 0n, fresh, sell: 0n }
+  if (p.partial) return { due: min(above, p.due), fresh, sell: 0n }
   const part = min(above, (above * (p.held + p.due)) / account)
   const due = min(part, p.due)
   const sell = part - due

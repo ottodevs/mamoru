@@ -55,7 +55,7 @@ owner picks another.
   policy transaction of the first `70 / 30`, checked by the Worker like any owner operation. Each proof makes
   one choice: a challenge is consumed on use, and a signed transaction is unique in the table by the hash it signs. The same transaction sent again by its
   account goes to the operator, which sends it once, and adds no row. One prepared before a later choice, or before another transaction of the Safe, is refused as expired.
-  If its row cannot be written although the transaction may have left, the Worker tries for some twenty seconds more and then raises an alert: the account
+  If its row cannot be written although the transaction may have left, the Worker raises an alert and tries for some twenty seconds more. If that fails too, the account
   keeps the strategy it had and buys no bitcoin, the app shows that one, and its owner chooses again. The app shows the strategy the Worker answers, never the one just signed.
   A signed-in session alone never changes a strategy (constitution VIII).
 - **ST-04** Choices are kept in an append-only table: account, environment, strategy, policy id, time and proof. The

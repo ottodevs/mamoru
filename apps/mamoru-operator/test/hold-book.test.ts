@@ -149,9 +149,15 @@ describe('deposits (HB-13, H-05)', () => {
     // Nor one that came in while it was signed and sent.
     const late = out(108, 0, { holdOut: { due: '0', fresh: usd(1_000), through: 104 } })
     expect(countDeposits(open(), [dep(106, 1_000)], [late], 140n, 3_000, NOW).added).toEqual([{ block: 140, amount: usd(300) }])
+    // What another took off a deposit is that one's: the first has no claim on it, and the last deposit is left whole.
+    const two = out(111, 0, { holdOut: { due: '0', fresh: usd(1_000), through: 110 } })
+    const all = [dep(106, 1_000), dep(109, 1_000)]
+    const b = countDeposits(open(), all, [late, two], 106n, 3_000, NOW)
+    expect([b.added, b.carry]).toEqual([[], { [two.opId]: usd(1_000) }])
+    expect(freshDeposits(b, all, [late, two], 120n)).toBe(1_000n * U)
     // Nor what is left of it after a count that covered part.
     const a = countDeposits(open(), [dep(105, 400)], [w], 120n, 3_000, NOW)
-    expect([a.added, a.netted]).toEqual([[], undefined])
+    expect([a.added, a.carry]).toEqual([[], undefined])
     expect(countDeposits(a, [dep(105, 400), dep(130, 1_000)], [w], 140n, 3_000, NOW).added).toEqual([{ block: 140, amount: usd(300) }])
   })
   test('small ones add up', () => {
@@ -205,6 +211,8 @@ describe('the book', () => {
     expect(readableBook(book)).toBe(true)
     for (const x of [null, { ...book, open: null }, { ...book, signers: ['10'] }, { ...book, signers: {} }, { ...book, signers: [null] }]) expect(readableBook(x)).toBe(false)
     const signer = { nonce: '10', hash: '0xaa', at: NOW }
+    for (const carry of [null, 'x', { a: 1 }, { a: '-1' }]) expect(readableBook({ ...book, open: { ...open(), carry } })).toBe(false)
+    expect(readableBook({ ...book, open: { ...open(), carry: { a: '1' } } })).toBe(true)
     for (const ran of [undefined, true]) expect(readableBook({ ...book, signers: [{ ...signer, ran }] })).toBe(true)
     for (const ran of ['false', 0, false, null]) expect(readableBook({ ...book, signers: [{ ...signer, ran }] })).toBe(false)
   })

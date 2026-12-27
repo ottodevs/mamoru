@@ -233,13 +233,23 @@ describe('a withdrawal (H-06)', () => {
     expect(w.acc.holdBook?.doubt?.why).toContain('over the 1515.00')
     expect(await w.moved()).toBeNull()
   })
-  test('a vault that does not answer says nothing of the book', async () => {
+  test('a vault that does not answer says nothing of the book, nor what part is bitcoin: only what is left to buy pays', async () => {
     const w = await after(0)
     w.has.usdc = 5_000n * U
     w.has.unread = true
     const p = await w.withdraw(2_000n)
-    expect([p.sats, p.signed.held?.mode, w.acc.holdBook?.doubt]).toEqual([0n, 'split', undefined])
+    expect([p.sats, p.out, p.signed.held?.mode, w.acc.holdBook?.doubt]).toEqual([0n, { due: (2_000n * U).toString() }, 'split', undefined])
     expect(await w.moved()).toBeNull()
+    // 2,000 in bitcoin, 1,000 left to buy, 3,000 there and the rest in the vault: no bitcoin goes for a proportion nobody knows.
+    const v = await after(2_000)
+    Object.assign(v.has, { usdc: 3_000n * U, unread: true })
+    const q = await v.withdraw(2_500n)
+    expect([q.sats, q.out]).toEqual([0n, { due: (1_000n * U).toString() }])
+    // It covers what USDC cannot pay, and no more.
+    const r = await v.withdraw(3_500n)
+    expect(r.out).toEqual({ due: (1_000n * U).toString() })
+    expect(r.min).toBeGreaterThanOrEqual(500n * U)
+    expect(r.min).toBeLessThan(510n * U)
   })
   test('what waits on the Safe for a buy is no deposit, read or not', async () => {
     const w = await after(1_000)
