@@ -174,11 +174,11 @@ H-01 to H-11, H-13 and H-14 run on a fork with the same `decide` as production.
 
 ## Threats
 
-- **A second buy** is the dangerous failure: it would put savings in bitcoin. The last check needs no book: a buy that would spend more than
-  30 % of what is not bitcoin is not made (HB-10). Repeating the buy of a change of strategy is always above it. Before that, `due` opens once per change of strategy (HB-08), is fixed
-  once (HB-09), counts each deposit once (HB-13), and a state older than the chain buys nothing (HB-17). One lost before any
-  operation opens again by the same rule, which counts the cbBTC there is and never goes above 30 %. The limit on chain does not replace any
-  of them: a day of it is two whole buys.
+- **A second buy** is the dangerous failure: it would put savings in bitcoin. `due` opens once per change of strategy (HB-08), is fixed
+  once (HB-09), counts each deposit once (HB-13), and a state older than the chain buys nothing (HB-17). One lost before any operation
+  opens again by the same rule, which counts the cbBTC there is and never goes above 30 %. The last check needs no book: nothing is bought
+  while `due` is more than 30 % of what is not bitcoin (HB-10), and repeating the buy of a whole 30 % always is. The limit on chain does not
+  replace any of them: a day of it is two whole buys.
 - **A leaked session key** can turn USDC into cbBTC and back inside the price band, up to the limit. It cannot take either out of the Safe.
 - **A compromised Worker** could serve new rows to make the engine sell and buy again. It can also put
   an account back at 30 % in bitcoin against its choice. The same limit bounds the swaps.
