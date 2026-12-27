@@ -48,6 +48,15 @@ export type AuthorizationWire = {
   signedCapUsdc: number
   holds: string[]
   deactivated: string | null
+  /** otto/mamoru#617 (spec 019 ST-08): null from an operator that reads no choices, or an older one. */
+  strategy: StrategyReportWire | null
+}
+
+/** apps/mamoru-operator/src/operator.ts StrategyReport: what the owner chose, what the engine runs, and if it got there. */
+export type StrategyReportWire = {
+  choice: { id: number; strategy: string; policyId: string | null; kept: boolean } | null
+  runs: 'vault' | 'policy' | 'unknown' | 'none'
+  finished: boolean
 }
 
 /**
@@ -291,6 +300,19 @@ function authorization(v: unknown): AuthorizationWire | null {
     signedCapUsdc: asNum(o.signedCapUsdc),
     holds: strs(o.holds),
     deactivated: asNullableStr(o.deactivated),
+    strategy: strategyReport(o.strategy),
+  }
+}
+
+/** otto/mamoru#617: a `runs` this Worker does not know reads as `unknown`: the console never shows a choice as running on a guess. */
+function strategyReport(v: unknown): StrategyReportWire | null {
+  const o = asObj(v)
+  if (typeof o.runs !== 'string') return null
+  const c = asObj(o.choice)
+  return {
+    choice: typeof c.strategy === 'string' ? { id: asNum(c.id), strategy: c.strategy, policyId: asNullableStr(c.policyId), kept: asBool(c.kept) } : null,
+    runs: o.runs === 'vault' || o.runs === 'policy' || o.runs === 'none' ? o.runs : 'unknown',
+    finished: asBool(o.finished),
   }
 }
 

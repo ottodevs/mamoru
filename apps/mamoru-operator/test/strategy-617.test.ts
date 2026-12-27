@@ -33,7 +33,7 @@ type Body = { versions?: SettingsVersion[]; betaAccounts?: string[]; strategies?
 let served = 0
 
 /** An operator's settings source over a fake app Worker: `serve` sets what it answers next, `down` makes it fail. */
-function world(first: Body | 'down', over: { stateDir?: string; override?: object } = {}) {
+function world(first: Body | 'down', over: { stateDir?: string; override?: object; accounts?: Record<string, object> } = {}) {
   let body = first
   const stateDir = over.stateDir ?? mkdtempSync(join(tmpdir(), 'strategy-'))
   const fetch = (async () => {
@@ -42,10 +42,13 @@ function world(first: Body | 'down', over: { stateDir?: string; override?: objec
     return new Response(text, { status: 200, headers: { 'x-mamoru-sig': await settingsResponseSignature(SECRET, text, Math.floor(NOW / 60_000)) } })
   }) as never
   let changes = 0
+  let saves = 0
   const source = new EngineSettingsSource({ url: 'https://app.example', secret: SECRET, stateDir, fetch, now: () => NOW, onChange: () => { changes++ }, ...(over.override ? { override: over.override as never } : {}) })
-  const op = new Operator({ chainId: 8453, registry: baseRegistry, live: true, rpcUrl: '', bundlerUrl: '', policy: conservadorLiveV8, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, settings: source, strategies: source } as never, {} as never, {} as never, { state: { accounts: {} }, save: () => {} } as never)
+  const op = new Operator({ chainId: 8453, registry: baseRegistry, live: true, rpcUrl: '', bundlerUrl: '', policy: conservadorLiveV8, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1, settings: source, strategies: source } as never, {} as never, {} as never, { state: { accounts: over.accounts ?? {} }, save: () => { saves++ } } as never)
   return {
     source,
+    op,
+    saves: () => saves,
     stateDir,
     changes: () => changes,
     serve: async (next: Body | 'down') => ((body = next), source.pull()),
@@ -409,5 +412,90 @@ describe('what a booted operator runs', () => {
     expect(cfg.strategies!.strategyOf(OWNER)).toMatchObject({ id: 7, strategy: 'vault' })
     expect(cfg.strategies!.strategyOf(OTHER)).toBeNull()
     expect((await cfgOf(mkdtempSync(join(tmpdir(), 'strategy-')))).strategies).toBeUndefined()
+  })
+})
+
+describe('the report per account (ST-08)', () => {
+  const account = (key = OWNER, policyId = 'conservador-live-v8') => ({ accountKey: key, policyId, active: true, grants: [], ops: [] })
+  const report = (w: ReturnType<typeof world>) => w.op.authorizationsSnapshot().map((a) => a.strategy)
+  const vaultRow = { id: 7, strategy: 'vault', policyId: null }
+
+  test('what was chosen, what runs and whether the last body brought it; nobody else has a choice', async () => {
+    const w = world(chosen, { accounts: { [OWNER]: account(), [OTHER]: account(OTHER) } })
+    // Before the first pull nothing is known: nobody buys.
+    expect(report(w)).toEqual([{ choice: null, runs: 'unknown', finished: false }, { choice: null, runs: 'unknown', finished: false }])
+    await w.source.pull()
+    const none = { choice: null, runs: 'none' as const, finished: false }
+    expect(report(w)).toEqual([{ choice: { ...vaultRow, kept: false }, runs: 'vault', finished: false }, none])
+    // The row is kept, and said to be, when a body leaves it out, brings an older one, or cannot be read; then it is served again.
+    for (const next of [{}, { strategies: {} }, { strategies: { [OWNER]: row(6) } }, { strategies: { [OWNER]: { ...row(8), env: 'dev' } } }]) {
+      await w.serve(next)
+      expect(report(w)[0]).toEqual({ choice: { ...vaultRow, kept: true }, runs: 'vault', finished: false })
+    }
+    await w.serve({ strategies: { [OWNER.toUpperCase()]: row(9) } })
+    expect(w.source.heldChoiceOf(OWNER.toUpperCase())).toMatchObject({ id: 9 })
+    expect(report(w)[0]).toEqual({ choice: { ...vaultRow, id: 9, kept: false }, runs: 'vault', finished: false })
+    // A pull that fails says nothing about the row: `settings.stale` does.
+    await w.serve('down')
+    expect(report(w)[0]!.choice!.kept).toBe(false)
+  })
+
+  test('a choice this operator cannot run shows beside `unknown`; a Safe on another chain has none of its own', async () => {
+    const sleeve = remoteAccountKey(OWNER, 143)
+    const w = world(chosen, { accounts: { [OWNER]: account(OWNER, 'conservador-live-v2'), [sleeve]: account(sleeve) } })
+    await w.source.pull()
+    expect(report(w)).toEqual([{ choice: { ...vaultRow, kept: false }, runs: 'unknown', finished: false }, { choice: null, runs: 'unknown', finished: false }])
+    await w.serve({ strategies: { [OWNER]: row(8, 'policy', { policyId: 'conservador-live-v9' }) } })
+    expect(report(w)[0]).toEqual({ choice: { id: 8, strategy: 'policy', policyId: 'conservador-live-v9', kept: false }, runs: 'unknown', finished: false })
+    // It says what the engine runs, for every policy an account can be on.
+    for (const id of ['conservador-live-v1', 'conservador-live-v2', 'conservador-live-v8'])
+      for (const next of [row(9), row(9, 'policy', { policyId: id }), row(9, 'half'), null]) {
+        const x = world({ strategies: next ? { [OWNER]: next } : {} }, { accounts: { [OWNER]: account(OWNER, id) } })
+        await x.source.pull()
+        expect(report(x)[0]!.runs).toBe(x.policy(OWNER, id).strategy ?? (next ? 'policy' : 'none'))
+      }
+    const p = world(pools(8), { accounts: { [OWNER]: account() } })
+    await p.source.pull()
+    expect(report(p)[0]).toMatchObject({ runs: 'policy', finished: false })
+  })
+
+  test('from disk every row is kept, with the settings URL or without it; an operator with no choices reports null', async () => {
+    const w = world(chosen)
+    await w.source.pull()
+    const again = world('down', { stateDir: w.stateDir, accounts: { [OWNER]: account() } })
+    expect(report(again)[0]).toEqual({ choice: { ...vaultRow, kept: true }, runs: 'vault', finished: false })
+    expect(heldStrategies(w.stateDir)!.heldChoiceOf(OWNER)).toEqual({ ...vaultRow, kept: true })
+    const bare = new Operator({ chainId: 8453, registry: baseRegistry, live: true, rpcUrl: '', bundlerUrl: '', policy: conservadorLiveV8, reviewMs: 1, waitBlockMs: 1, maxWaitBlocks: 1 } as never, {} as never, {} as never, { state: { accounts: { [OWNER]: account() } }, save: () => {} } as never)
+    expect(bare.authorizationsSnapshot()[0]!.strategy).toBeNull()
+  })
+
+  test('finished is written once, off a review that sent nothing, and stays until the next choice', async () => {
+    const acc = account() as ReturnType<typeof account> & { strategyDone?: number }
+    const w = world(chosen, { accounts: { [OWNER]: acc } })
+    await w.source.pull()
+    const price = (name: string, token0: string, token1: string) => ({ name, token0, token1, sqrtPriceX96: 1n << 96n })
+    const holding = (usdc: bigint) => ({
+      balances: { USDC: usdc, USDT: 0n, cbBTC: 0n, WETH: 0n }, positions: [], deposits: [],
+      pools: [price('pool:USDC/USDT/100', 'USDC', 'USDT'), price('pool:USDC/cbBTC/500', 'USDC', 'cbBTC'), price('pool:WETH/USDC/3000', 'WETH', 'USDC')],
+      vaults: [], ethPrice: { token0: 'WETH', sqrtPriceX96: 1n << 96n }, gas: { maxFeePerGas: 1n, opGasUnits: 1n },
+    })
+    const review = (kind: string, reason: string, usdc = 0n) => (w.op as unknown as { noteStrategyDone(a: object, d: object, o: object): void }).noteStrategyDone(acc, { kind, reason, observationRef: { block: 5n } }, holding(usdc))
+    review('vault_deposit', 'DECIDE_ENTER')
+    review('hold', 'DECIDE_SLOT_BUSY')
+    review('hold', 'STRATEGY_PREFERENCE', 500_000_000n)
+    expect([acc.strategyDone, w.saves()]).toEqual([undefined, 0])
+    review('hold', 'STRATEGY_PREFERENCE')
+    review('hold', 'STRATEGY_PREFERENCE')
+    expect([acc.strategyDone, w.saves(), report(w)[0]!.finished]).toEqual([7, 1, true])
+    // A later deposit does not undo it, and neither does a body without the row.
+    review('hold', 'STRATEGY_PREFERENCE', 500_000_000n)
+    await w.serve({ strategies: {} })
+    expect(report(w)[0]).toEqual({ choice: { ...vaultRow, kept: true }, runs: 'vault', finished: true })
+    // The next choice starts again. Another strategy never finishes by what a vault account holds.
+    await w.serve({ strategies: { [OWNER]: row(8) } })
+    expect(report(w)[0]!.finished).toBe(false)
+    await w.serve(pools(9))
+    review('hold', 'STRATEGY_PREFERENCE')
+    expect([acc.strategyDone, report(w)[0]!.finished]).toEqual([7, false])
   })
 })

@@ -102,7 +102,7 @@ account keys are shortened to 8 chars. Example (values illustrative):
   ],
   // otto/mamoru#26: every known account's approval as the operator holds it (Operator.authorizationsSnapshot).
   "authorizations": [
-    { "account": "3f9a7c21", "active": true, "policyId": "conservador-live-v2", "policyVersion": "2", "pools": ["pool:USDC/cbBTC/500", "pool:WETH/USDC/3000"], "validUntil": "2026-11-01T00:00:00.000Z", "grants": [{ "grant": "enter-swap:pool:USDC/cbBTC/500", "usedBps": 1200 }], "capUsdc": 2000, "capSource": "override", "signedCapUsdc": 1000, "holds": [], "deactivated": null }
+    { "account": "3f9a7c21", "active": true, "policyId": "conservador-live-v2", "policyVersion": "2", "pools": ["pool:USDC/cbBTC/500", "pool:WETH/USDC/3000"], "validUntil": "2026-11-01T00:00:00.000Z", "grants": [{ "grant": "enter-swap:pool:USDC/cbBTC/500", "usedBps": 1200 }], "capUsdc": 2000, "capSource": "override", "signedCapUsdc": 1000, "holds": [], "deactivated": null, "strategy": { "choice": { "id": 7, "strategy": "vault", "policyId": null, "kept": false }, "runs": "vault", "finished": true } }
   ]
 }
 ```
@@ -221,6 +221,15 @@ account keys are shortened to 8 chars. Example (values illustrative):
   also when a raised cap is refused; `emergency`: `MAMORU_CAP_USDC` or the local settings file), the cap the held
   grants were signed for, SESSION_* holds, and the otto/mamoru#140 deactivation code. Never a session key,
   permission id, signature or grant body. Mirrored into D1 like `opsRecent`, field by field.
+- **`authorizations[].strategy`** (otto/mamoru#617, spec 019 ST-08): what the owner chose and how far it is. `choice`: the
+  row held for the account, null without one; `kept`: the last settings body did not bring it, so it runs from an earlier
+  one or from disk; a strategy of `unread` is an entry the operator could not read. `runs`: what the engine decides with:
+  `vault`, `policy`, `none` (no choice: the account's policy, as before) or `unknown`. An `unknown` account buys nothing,
+  and its engine then holds with `DECIDE_ENTRY_PAUSED_SCHEDULED`, the code of a paused bucket. `finished`: the account got
+  to what was chosen. For `vault`: no position outside USDC/USDT and no volatile token worth its own exit, and no USDC a
+  vault deposit would take; USDC over the account's cap does not count, USDC a full vault cannot take does. It is written
+  down once and stays until the next choice, so a later deposit does not undo it. `policy` never says finished yet
+  (otto/mamoru#618). null: an operator that reads no choices, or an older one.
 - **Relayer balance** is cached 60s so a metrics poll never adds RPC load.
 - **Bounded cardinality**: a method outside the fixed CU table (`eth_call`, `eth_getLogs`, ...) folds
   into an `"other"` method bucket instead of creating a new permanent one, and provider labels beyond

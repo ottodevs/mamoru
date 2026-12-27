@@ -135,10 +135,11 @@ function parseOwnerSafes(raw: unknown): Record<string, string[]> {
  * longer brought included; null: no list was ever accepted. Apart from the settings (`Payload`), so a file whose settings
  * no longer pass keeps them. `beta`: the accounts of the beta environment in the same body, null when never read.
  * `problem`: why the last body's list was not taken, and the accounts whose choice cannot be read. `seen` on a row: the id
- * of an entry served for that account that could not be read; no older one replaces the row.
+ * of an entry served for that account that could not be read; no older one replaces the row. `served`: the accounts whose
+ * row is the one the last body brought; any other row is kept from an earlier one, or from disk (ST-08).
  */
-type Choices = { rows: Record<string, StrategyRow & { seen?: number }> | null; beta: string[] | null; problem: string | null }
-const NO_CHOICES: Choices = { rows: null, beta: null, problem: null }
+type Choices = { rows: Record<string, StrategyRow & { seen?: number }> | null; beta: string[] | null; problem: string | null; served: string[] }
+const NO_CHOICES: Choices = { rows: null, beta: null, problem: null, served: [] }
 
 /** The strategy of a choice that was served and could not be read: a name no code runs, so the account buys nothing. */
 const UNREAD = 'unread'
@@ -164,6 +165,7 @@ function choicesOver(held: Choices, body: unknown, from: 'worker' | 'file' = 'wo
   const problems = list ? [] : [raw === undefined || raw === null ? 'list not served' : 'list not an object']
   const rows = new Map(Object.entries(held.rows ?? {}))
   const unread = new Set<string>()
+  const served: string[] = []
   for (const [k, v] of list ?? []) {
     const key = k.toLowerCase()
     const was = rows.get(key)
@@ -171,6 +173,7 @@ function choicesOver(held: Choices, body: unknown, from: 'worker' | 'file' = 'wo
       const seen = seenOf(v)
       const later = !was || (v.id >= (was.seen ?? 0) && (v.id > was.id || (v.id === was.id && was.strategy === UNREAD)))
       if (later) rows.set(key, { id: v.id, env: v.env, strategy: v.strategy, policyId: v.policyId, approvedAt: v.approvedAt, ...(seen ? { seen } : {}) })
+      if (from === 'worker' && rows.get(key)!.id === v.id) served.push(key)
       continue
     }
     unread.add(key)
@@ -180,7 +183,7 @@ function choicesOver(held: Choices, body: unknown, from: 'worker' | 'file' = 'wo
   for (const [key, v] of rows) if (v.strategy === UNREAD) unread.add(key)
   if (unread.size) problems.push(`cannot read the choice of ${[...unread].map((k) => k.slice(0, 8)).sort().join(', ')}`)
   if (!beta && rows.size) problems.push('no list of beta accounts')
-  return { rows: list ? Object.fromEntries(rows) : held.rows, beta, problem: problems.join('; ') || null }
+  return { rows: list ? Object.fromEntries(rows) : held.rows, beta, problem: problems.join('; ') || null, served }
 }
 
 /** A field of an entry that may be of any shape, when it is an id. */
@@ -206,10 +209,24 @@ function choiceOf(c: Choices, accountKey: string): StrategyRow | 'unknown' | nul
 }
 
 /**
+ * otto/mamoru#617 (spec 019 ST-08): the row held for exactly this account, for the report, whether or not it can run
+ * (`choiceOf` says what it runs). `kept`: the last body did not bring it. Null: none, a Safe on another chain included.
+ */
+function heldChoiceOf(c: Choices, accountKey: string): HeldChoice | null {
+  const key = accountKey.toLowerCase()
+  const row = c.rows?.[key]
+  return row ? { id: row.id, strategy: row.strategy, policyId: row.policyId, kept: !c.served.includes(key) } : null
+}
+export type HeldChoice = Pick<StrategyRow, 'id' | 'strategy' | 'policyId'> & { kept: boolean }
+
+/** What the operator reads the owners' choices from. */
+export type StrategySource = Pick<EngineSettingsSource, 'strategyOf' | 'heldChoiceOf'>
+
+/**
  * otto/mamoru#617: the choices on disk, for an operator started without the settings URL (it pulls nothing and runs the
  * code defaults, but still holds its owners to what they chose). Null: this state dir never had any settings.
  */
-export function heldStrategies(stateDir: string): Pick<EngineSettingsSource, 'strategyOf'> | null {
+export function heldStrategies(stateDir: string): StrategySource | null {
   const file = join(stateDir, LAST_KNOWN_GOOD_FILE)
   if (!existsSync(file)) return null
   let c = NO_CHOICES
@@ -219,7 +236,7 @@ export function heldStrategies(stateDir: string): Pick<EngineSettingsSource, 'st
     c = { ...NO_CHOICES, problem: (e as Error).message }
   }
   if (c.problem) console.log(`[alert] strategies: ${LAST_KNOWN_GOOD_FILE} and no settings URL to ask: ${c.problem}: ${!c.rows ? 'no account buys' : c.beta ? 'it buys nothing' : 'no account that chose buys'}`)
-  return { strategyOf: (accountKey) => choiceOf(c, accountKey) }
+  return { strategyOf: (accountKey) => choiceOf(c, accountKey), heldChoiceOf: (accountKey) => heldChoiceOf(c, accountKey) }
 }
 
 /** One line for the log: 8-character keys, sorted, with the strategy and the id of the choice, or `none`. */
@@ -528,6 +545,11 @@ export class EngineSettingsSource {
    */
   strategyOf(accountKey: string): StrategyRow | 'unknown' | null {
     return choiceOf(this.choices, accountKey)
+  }
+
+  /** otto/mamoru#617 (ST-08): the choice held for this account, for the report. */
+  heldChoiceOf(accountKey: string): HeldChoice | null {
+    return heldChoiceOf(this.choices, accountKey)
   }
 
   /** otto/mamoru#212: the other Safe addresses of this account's owner (its cap counts them too); normally none. */

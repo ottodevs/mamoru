@@ -169,6 +169,8 @@ export type ArmedActivation = {
 }
 
 export type AccountState = {
+  /** otto/mamoru#617 (spec 019 ST-08): the id of the last choice of strategy the account got to (`vaultMoveDone`). */
+  strategyDone?: number
   /**
    * otto/mamoru#107 (spec 012 HRV-R1): per token, how much of the harvested-unsold derived from the ops a balance below
    * it has already taken off (`cut`), for the accumulation that started at `since`. Stored, so a dip (the owner moving

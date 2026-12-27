@@ -217,9 +217,12 @@ try {
   const before = new Set((await engineOps()).map((o) => o.opId))
   const chosen = { [ctx.accountKey]: { id: 1, env: 'prod', strategy: 'vault', policyId: null, approvedAt: new Date().toISOString() } }
   await serve({ versions: [], strategies: chosen })
+  const report = () => op.operator.authorizationsSnapshot()[0]!.strategy!
+  check(report().runs === 'vault' && !report().choice!.kept && !report().finished, 'S-01: the report says vault, served, not finished')
   const inVault = (h: Awaited<ReturnType<typeof held>>) => h.pools.length === 0 && noToken(h) && h.usdc < FLOOR
   const moved = await until_('S-01: no position, no token above dust, the USDC in the vault', inVault)
   check(moved.lent > (invested.lent * 3n) / 2n, `S-01: ${moved.lent} lent, ${invested.lent} before`)
+  await until_('S-01: the report says finished', () => report().finished)
   const steps = (await engineOps()).filter((o) => !before.has(o.opId) && o.state === 'confirmed').map(step)
   log(`S-01 steps: ${steps.join(', ')}`)
   check(!steps.some((s) => ['enter_mint', 'increase_liquidity', 'rerange', 'bridge_out', 'vault_redeem'].includes(s)), 'S-01: only ways out of the pools and into the vault')
@@ -242,17 +245,20 @@ try {
   await stays('S-02 the local file')
   rmSync(join(stateDir, LOCAL_OVERRIDE_FILE))
   check((await serve({ versions: both })).strategies.problem === 'list not served', 'the Worker does not serve the field')
+  check(report().choice!.kept && report().finished, 'S-03: the report says the choice is kept, and still finished')
   await stays('S-03 a Worker without the field')
   stopOperator()
   served = null
   op = await boot()
   await stays('S-03 a restart with the Worker down')
+  check(report().choice!.kept && report().runs === 'vault' && report().finished, 'S-03: finished outlives the restart')
 
   // --- S-04: a new start that knows nothing ------------------------------------------------
   stopOperator()
   rmSync(join(stateDir, 'engine-settings.json'))
   op = await boot()
   check((op.operator.cfg.settings as EngineSettingsSource).status().strategies.known === false, 'S-04: the operator knows no choice')
+  check(report().runs === 'unknown' && report().choice === null, 'S-04: the report says unknown')
   const quiet = await held()
   const opsThen = (await engineOps()).length
   await fund(20_000_000n)

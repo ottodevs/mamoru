@@ -44,7 +44,7 @@ import { minOut, sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { twapTickAt } from '@mamoru/uniswap-v3/twap'
 import { SELF_RESERVE_DEADLINE_SECONDS, SELF_RESERVE_PROBE_USDC, SELF_RESERVE_TWAP_SECONDS, headTooOld, reserveExpired, selfReserveConfirmed, selfReservePlan, usdcForWeiAtTick } from './self-reserve.ts'
 import { Engine, engineGas, isTransportError, LAB_GAS_LIMITS, proposalKey, TIGHT_CALL_GAS, thrownSummary, v4EngineGas, type BridgeSigning, type EngineConfig, type EngineSession, type HeldHistory } from '@mamoru/scenarios/driver/engine.ts'
-import type { EngineSettingsSource } from './engine-settings.ts'
+import type { EngineSettingsSource, HeldChoice, StrategySource } from './engine-settings.ts'
 import type { FleetTick } from './fleet-tick.ts'
 import { BRIDGE_MONAD_CHAIN_ID, type MonadBridge } from './bridge-monad.ts'
 import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from './money-map.ts'
@@ -52,6 +52,7 @@ import type { GuardReadsState } from './guard-reads-state.ts'
 import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
 import type { BridgeLimit, Decision, Observation, PeerPositionObs, Proposal } from '@mamoru/decide'
 import { bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, RETURN_IDLE_BPS, savingsPending, sweepFloorOf } from '@mamoru/decide'
+import { vaultMoveDone } from '@mamoru/decide/strategy-done'
 import { isTerminal } from '@mamoru/journal'
 import type { RpcBudget } from './budget.ts'
 import { MAX_INVENTORY, POSITION_DUST_USDC, amountsForLiquidity, idleTokens, inUsdc, livePool, nativePricePool, positionUsdc, positionView, priceOf, readSafe, safeBalanceContracts, usdcPools, writeRefusal, type PoolPosition, type SafeRead } from './chain.ts'
@@ -131,7 +132,17 @@ export type AuthorizationSnapshot = {
   holds: string[]
   /** otto/mamoru#140: why the account stopped without its own owner op, or null. */
   deactivated: string | null
+  /** otto/mamoru#617: what the owner chose and how far it is, or null for an operator that reads no choices. */
+  strategy: StrategyReport | null
 }
+
+/**
+ * otto/mamoru#617 (spec 019 ST-08). `choice`: the row held for the account (`kept`: the last settings body did not bring
+ * it), null when there is none. `runs`: what the engine decides with; `unknown` buys nothing, whatever the choice says,
+ * and `none` is the account's policy as before. `finished`: the account got to what was chosen; it stays so until the
+ * next choice.
+ */
+export type StrategyReport = { choice: HeldChoice | null; runs: 'vault' | 'policy' | 'unknown' | 'none'; finished: boolean }
 const RELAYER_BALANCE_CACHE_MS = 60_000
 /**
  * otto/mamoru#412: the gas one engine bundle may take, for the relayer check before an op opens. Above the largest bundle
@@ -811,7 +822,7 @@ export type OperatorConfig = {
   /** Spec 006 (otto/mamoru#147): engine settings per account, pulled from D1. Absent: capUsdc and depth above, as before. */
   settings?: Pick<EngineSettingsSource, 'forAccount' | 'status'> & Partial<Pick<EngineSettingsSource, 'otherSafes'>>
   /** otto/mamoru#617 (spec 019): what each owner chose, applied over the settings above. Absent: this operator takes no choices. */
-  strategies?: Pick<EngineSettingsSource, 'strategyOf'>
+  strategies?: StrategySource
   /**
    * otto/mamoru#140 (part2 #5): independent providers (MAMORU_RPC_TRUSTED) that must agree, at least two of them,
    * before an owner signature the off-chain verifier refused is ever paid for. Absent or fewer than two: such a
@@ -1722,8 +1733,31 @@ export class Operator {
         signedCapUsdc: Number(this.signedCapOf(acc) / 1_000_000n),
         holds,
         deactivated: acc.deactivated?.code ?? null,
+        strategy: this.strategyReport(acc),
       }
     })
+  }
+
+  private strategyReport(acc: AccountState): StrategyReport | null {
+    if (!this.cfg.strategies) return null
+    const choice = this.cfg.strategies.heldChoiceOf(acc.accountKey)
+    // On the policy as signed, which decides whether a choice can run: no setting does, and one that fails to build for one
+    // account must not take /metrics down for the rest.
+    const { strategy } = withStrategy(this.policyOf(acc), this.cfg.strategies.strategyOf(acc.accountKey))
+    return { choice, runs: strategy ?? (choice ? 'policy' : 'none'), finished: !!choice && acc.strategyDone === choice.id }
+  }
+
+  /**
+   * otto/mamoru#617 (spec 019 ST-08): writes down the choice an account got to, once. Only off a review that sent nothing
+   * and waits for no operation: what it read is then what the account holds.
+   */
+  private noteStrategyDone(acc: AccountState, d: Decision, obs: Observation): void {
+    const choice = this.cfg.strategies?.heldChoiceOf(acc.accountKey)
+    if (!choice || acc.strategyDone === choice.id || d.kind !== 'hold' || d.reason === 'DECIDE_SLOT_BUSY') return
+    if (!vaultMoveDone(obs, this.enginePolicyOf(acc))) return
+    acc.strategyDone = choice.id
+    this.store.save()
+    console.log(`[strategy] ${acc.accountKey.slice(0, 8)} is on ${choice.strategy} (choice ${choice.id}) since block ${d.observationRef.block}`)
   }
 
   /** GET /metrics: relayer ETH balance, cached 60s so a metrics poll never adds RPC load. */
@@ -11523,6 +11557,7 @@ export class Operator {
             if (pendingSav.toString() !== (runner.savingsPending ?? '0')) this.fundingMoved(acc)
             runner.savingsPending = pendingSav.toString()
             runner.savingsWait = savingsWait
+            safeMetrics(() => this.noteStrategyDone(acc, d, r.observation))
             const o = r.op ? engine.journal.op(r.op.opId) : null
             const last = o ? engine.journal.transitions.filter((t) => t.opId === o.opId).at(-1) : null
             safeMetrics(() => this.watchSpendHold(acc, engine))

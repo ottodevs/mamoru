@@ -4,7 +4,9 @@ import { address, baseRegistry, entry, monadRegistry } from '@mamoru/registry'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { decide, positionValue, weightTargets, type Observation, type PoolObs, type PositionObs, type Proposal, type VaultObs } from './index.ts'
 import { pausedBuckets } from './guard/pause.ts'
-import { amountsForLiquidity, inSavings } from './value.ts'
+import { vaultMoveDone } from './strategy-done.ts'
+import { vaultFloorOf } from './allocate/index.ts'
+import { amountsForLiquidity, inSavings, opCostInSavings } from './value.ts'
 
 // otto/mamoru#552: the engine settings' `exposure` scales the volatile buckets of a live policy. conservador-live-v8 as
 // the engine runs it (Stable 50 in vaults / WETH-USDC 25 / USDC-cbBTC 25), on a 1,000 USDC account.
@@ -411,6 +413,72 @@ describe('strategy vault (otto/mamoru#617)', () => {
     const unread = decide(withPool(undefined), p)
     expect(unread.proposal).toBeNull()
     expect(unread.buckets).toContainEqual({ bucket: 'risk', code: 'DECIDE_WAIT_DEPTH' })
+  })
+
+  test('finished (ST-08) says what the engine does: false while a step is left, true when none is, near every floor', () => {
+    const p = vaulted(V8)
+    let steps = 0
+    let done = 0
+    // Raw USDC around the op cost (a few cents) and the deposit floor, and well over both.
+    for (const risk of [0n, 3_000n, 60_000n, 250n * USDC])
+      for (const btc of [0n, 20_000n, 40n * USDC])
+        for (const weth of [0n, 10_000_000_000n, 40_000_000_000_000n, 10n ** 16n])
+          for (const usdc of [0n, 900_000n, 4n * USDC, 9n * USDC, 30n * USDC]) {
+            const positions = [...(risk ? [position(WETH, 1n, risk)] : []), ...(btc ? [position(BTC, 2n, btc)] : [])]
+            let o = obs({ positions, balances: { USDC: usdc, USDT: 0n, cbBTC: 0n, WETH: weth }, vaults: vaults(500n) })
+            for (let i = 0; ; i++) {
+              if (i > 20) throw new Error('never settles')
+              const { proposal } = decide(o, p)
+              expect([proposal?.kind ?? null, vaultMoveDone(o, p)]).toEqual([proposal?.kind ?? null, !proposal])
+              if (!proposal) break
+              steps++
+              o = after(o, proposal)
+            }
+            done++
+          }
+    expect([done, steps > 200]).toEqual([240, true])
+  })
+
+  test('finished at the edges of the floors: two positions worth an exit only together, and the smallest deposit', () => {
+    const p = vaulted(V8)
+    const cost = (opCostInSavings(obs(), 'USDC') * BigInt(p.harvest.costFactorBps)) / 10_000n
+    const small = (id: bigint) => position(WETH, id, (cost * 7n) / 10n)
+    for (const [positions, left] of [[[small(1n)], false], [[small(1n), small(3n)], true]] as const) {
+      const o = obs({ positions: [...positions], vaults: vaults(500n) })
+      expect([!!decide(o, p).proposal, vaultMoveDone(o, p)]).toEqual([left, !left])
+    }
+    const floor = vaultFloorOf(obs(), p)
+    for (const [usdc, left] of [[floor - 1n, false], [floor, true]] as const) {
+      const o = obs({ balances: { USDC: usdc, USDT: 0n, cbBTC: 0n, WETH: 0n }, vaults: vaults(500n) })
+      expect([!!decide(o, p).proposal, vaultMoveDone(o, p)]).toEqual([left, !left])
+    }
+  })
+
+  test('finished: USDC/USDT does not count, USDC over the cap does not count, USDC a full vault cannot take does', () => {
+    const p = vaulted(V8)
+    const idle = { USDC: 100n * USDC, USDT: 0n, cbBTC: 0n, WETH: 0n }
+    expect(vaultMoveDone(obs({ positions: [position(POOLS[0]!, 9n, 100n * USDC)], vaults: vaults(900n) }), p)).toBe(true)
+    const capped = obs({ balances: idle, vaults: vaults(500n), cap: { capUsdc: 500n * USDC, elsewhereUsdc: 0n } })
+    expect(decide(capped, p).proposal).toBeNull()
+    expect(vaultMoveDone(capped, p)).toBe(true)
+    const full = obs({ balances: idle, vaults: vaults(500n).map((v) => ({ ...v, maxDeposit: 0n })) })
+    expect(decide(full, p).proposal).toBeNull()
+    expect(vaultMoveDone(full, p)).toBe(false)
+  })
+
+  test('finished: harvested USDC under its own floor does not count, over it does', () => {
+    // 5 bps of 40,000 USDC: harvested savings wait up to 20, a plain deposit does not.
+    const big = (pending: bigint, usdc = 15n) => obs({ balances: { USDC: usdc * USDC, USDT: 0n, cbBTC: 0n, WETH: 0n }, vaults: vaults(40_000n), savings: { pending, shares: {} } })
+    expect([vaultMoveDone(big(15n * USDC), vaulted(V8)), vaultMoveDone(big(0n), vaulted(V8)), vaultMoveDone(big(25n * USDC, 25n), vaulted(V8))]).toEqual([true, false, false])
+  })
+
+  test('finished is never said of what could not be read, of a deposit not safe yet, or of another strategy', () => {
+    const end = obs({ vaults: vaults(1_000n) })
+    expect(vaultMoveDone(end, vaulted(V8))).toBe(true)
+    const unsafe = { ...end, balances: { ...end.balances, USDC: 50n * USDC }, deposits: [{ token: 'USDC', amount: 50n * USDC, safe: false }] } as unknown as Observation
+    const cap = { capUsdc: 5_000n * USDC, elsewhereUsdc: null }
+    for (const o of [{ ...end, vaultsUnread: ['vault:gtUSDCp'] }, { ...end, cap }, unsafe, { ...end, pools: [POOLS[0]!, BTC] }, { ...end, pools: [POOLS[0]!, BTC], positions: [position(WETH, 1n, 250n * USDC)] }]) expect(vaultMoveDone(o as Observation, vaulted(V8))).toBe(false)
+    for (const p of [at(), at(0), { ...V8, strategy: 'unknown' as const }]) expect(vaultMoveDone(end, p)).toBe(false)
   })
 
   test('a policy whose Stable bucket is a pool is not covered: the weights never put the account in that pool', () => {
