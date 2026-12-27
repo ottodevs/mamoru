@@ -55,13 +55,10 @@ const keyOf = (row: Pick<AccountRow, 'account_key'>): string => row.account_key.
 type ChoiceRow = { id: number; strategy: 'vault' | 'policy'; policy_id: string | null; approved_at: string }
 const viewOf = (r: ChoiceRow): StrategyChoiceView => ({ id: r.id, strategy: r.strategy, policyId: r.policy_id, approvedAt: r.approved_at })
 
-/** The choice in force for the account where it is now (ST-04), and whether its owner kept the pools. */
-async function strategyOf(db: Db, row: AccountRow): Promise<StrategyView> {
-  const at = [keyOf(row), row.env] as const
-  const choice = await db.prepare('SELECT id, strategy, policy_id, approved_at FROM account_strategies WHERE account_key = ? AND env = ? ORDER BY id DESC LIMIT 1').bind(...at).first<ChoiceRow>()
-  const kept = await db.prepare('SELECT 1 AS k FROM account_strategy_kept WHERE account_key = ? AND env = ?').bind(...at).first<{ k: number }>()
-  return { choice: choice && viewOf(choice), keptPools: kept !== null }
-}
+/** The choice in force for the account where it is now (ST-04), and whether its owner kept the pools: one statement each. */
+const choiceIn = (db: Db, row: AccountRow) => db.prepare('SELECT id, strategy, policy_id, approved_at FROM account_strategies WHERE account_key = ? AND env = ? ORDER BY id DESC LIMIT 1').bind(keyOf(row), row.env)
+const keptIn = (db: Db, row: AccountRow) => db.prepare('SELECT kept_at FROM account_strategy_kept WHERE account_key = ? AND env = ?').bind(keyOf(row), row.env)
+const viewFrom = ([choice]: unknown[], [kept]: unknown[]): StrategyView => ({ choice: choice ? viewOf(choice as ChoiceRow) : null, keptPools: !!kept })
 
 const badRequest = (c: Context) => apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
 const notOffered = (c: Context) => apiError(c, 409, 'This strategy is not available for your account.', 'STRATEGY_NOT_OFFERED')
@@ -117,8 +114,9 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
     if (!security.known || status.state !== 'deployed' || status.chainId !== BASE || status.safe.toLowerCase() !== row.address.toLowerCase()) return unread()
     if (security.reason === 'recovery-waiting') return apiError(c, 409, 'A recovery of your account is waiting. Cancel it or let it finish, then choose.', 'RECOVERY_PENDING')
     if (security.reason === 'held-by-others') return apiError(c, 409, 'Your account is held by signers Mamoru does not know. Nothing changed.', 'SIGNER_NOT_OWNER')
-    // A passkey that was not counted because a Safe of the account did not answer is not one that is missing.
-    if (security.level < 1 && passkeys?.unread) return unread()
+    // A passkey that was not counted because a Safe of the account did not answer is not one that is missing. Nor is one
+    // when `passkeys` could not say (null) and the flag it depends on is on (`approvals`).
+    if (security.level < 1 && (passkeys ? passkeys.unread : approvals)) return unread()
     if (security.level < 1) return apiError(c, 409, 'Add a second way back into your account first, then choose.', 'STRATEGY_NEEDS_WAY_BACK')
     // One passkey approves a choice, so it has to be enough to approve anything else.
     const credentialIds = security.threshold === 1 ? credentialsThatApprove(approvals, row, status.owners as Address[]) : []
@@ -128,17 +126,20 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
   // What the account chose, whatever the flag says: turning it off changes nothing an account runs.
   routes.get('/:accountKey/strategy', async (c) => {
     const row = await ownRow(c)
-    return row instanceof Response ? row : c.json(await strategyOf(c.env.DB, row), 200, noStore)
+    if (row instanceof Response) return row
+    const [choice, kept] = await c.env.DB.batch([choiceIn(c.env.DB, row), keptIn(c.env.DB, row)])
+    return c.json(viewFrom(choice!.results, kept!.results), 200, noStore)
   })
 
   // ST-10: "Keep my pools" is the answer to the notice, not a choice: a session is enough, and nothing about the account changes.
   routes.post('/:accountKey/strategy/keep', async (c) => {
     const row = await offeredRow(c)
     if (row instanceof Response) return row
-    // Read before it is written, as below: once it is kept, nothing can fail.
-    const { choice } = await strategyOf(c.env.DB, row)
-    await c.env.DB.prepare('INSERT INTO account_strategy_kept (account_key, env, kept_at) VALUES (?, ?, ?) ON CONFLICT(account_key, env) DO NOTHING').bind(keyOf(row), row.env, c.var.now().toISOString()).run()
-    return c.json({ choice, keptPools: true } satisfies StrategyView, 200, noStore)
+    const db = c.env.DB
+    const keep = db.prepare('INSERT INTO account_strategy_kept (account_key, env, kept_at) VALUES (?, ?, ?) ON CONFLICT(account_key, env) DO NOTHING').bind(keyOf(row), row.env, c.var.now().toISOString())
+    // One transaction, as below: it is written and answered, or neither.
+    const [, choice, kept] = await db.batch([keep, choiceIn(db, row), keptIn(db, row)])
+    return c.json(viewFrom(choice!.results, kept!.results), 200, noStore)
   })
 
   routes.post('/:accountKey/strategy/challenge', async (c) => {
@@ -192,17 +193,16 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
 
     // What was checked, as it came. `proof_id` is unique: the same approval is one choice, however many times it is sent.
     const proof = JSON.stringify({ message, rpId, passkey: { kind: signer.kind, credentialId: a.credentialId, x: signer.x, y: signer.y }, authenticatorData: body.authenticatorData, clientDataJSON: body.clientDataJSON, signature: body.signature })
-    const { keptPools } = await strategyOf(db, row)
-    const made = await db
+    const write = db
       .prepare(
         `INSERT INTO account_strategies (account_key, env, strategy, policy_id, approved_at, proof_kind, proof_id, proof_json) VALUES (?, ?, ?, ?, ?, 'assertion', ?, ?)
-         ON CONFLICT(proof_id) DO NOTHING RETURNING id, strategy, policy_id, approved_at`,
+         ON CONFLICT(proof_id) DO NOTHING RETURNING id`,
       )
       .bind(keyOf(row), row.env, choice.strategy, choice.policyId, now.toISOString(), challenge, proof)
-      .first<ChoiceRow>()
-    if (!made) return used(c)
-    console.log(`strategy: ${row.account_key} (${row.env}) chose ${choice.strategy}, choice ${made.id}`)
-    return c.json({ choice: viewOf(made), keptPools } satisfies StrategyView, 200, noStore)
+    const [made, inForce, kept] = await db.batch([write, choiceIn(db, row), keptIn(db, row)])
+    if (!made!.results.length) return used(c)
+    console.log(`strategy: ${row.account_key} (${row.env}) chose ${choice.strategy}, choice ${(made!.results[0] as { id: number }).id}`)
+    return c.json(viewFrom(inForce!.results, kept!.results), 200, noStore)
   })
 
   return routes

@@ -103,15 +103,17 @@ describe('a choice (ST-03, ST-04)', () => {
   })
 })
 
-describe('a write is the last thing that can fail', () => {
-  test('once it is stored it is answered: what else the answer needs is read first', async () => {
+describe('stored and answered in one transaction', () => {
+  test('nothing is stored when what the answer needs cannot be read', async () => {
     const c = await asked()
-    w.fail(/FROM account_strategy_kept/)
+    const rename = (a: string, b: string) => w.h.db.raw.exec(`ALTER TABLE ${a} RENAME TO ${b}`)
+    rename('account_strategy_kept', 'away')
     expect((await send({ ...VAULT, ...signed(K1, c) })).status).toBe(500)
     expect(rows()).toEqual([])
-    w.fail(/FROM account_strategies WHERE account_key/)
+    rename('away', 'account_strategy_kept')
+    rename('account_strategies', 'away')
     expect((await w.post('/strategy/keep', {})).status).toBe(500)
-    w.fail(null)
+    rename('away', 'account_strategies')
     expect(await view()).toEqual({ choice: null, keptPools: false })
     expect((await send({ ...VAULT, ...signed(K1, c) })).status).toBe(200)
   })
@@ -364,6 +366,15 @@ describe('S-13: two ways back in (ST-17)', () => {
     w.fail(/FROM second_passkeys WHERE account_key = \? ORDER/)
     await refused(ask(), 503, 'SIGNER_NOT_READ')
     w.fail(null)
+    // The flags, for the first of the two that ask.
+    let reads = 0
+    const prepare = w.h.db.prepare
+    w.h.db.prepare = (q) => {
+      if (/FROM ops_flag_changes/.test(q) && ++reads === 2) throw new Error('D1_ERROR: internal error')
+      return prepare(q)
+    }
+    await refused(ask(), 503, 'STRATEGY_SECURITY_NOT_READ')
+    w.h.db.prepare = prepare
     w.chain[143] = { owners: [SHARED], nonce: 1n }
     await refused(ask(), 409, 'STRATEGY_NEEDS_WAY_BACK')
   })
