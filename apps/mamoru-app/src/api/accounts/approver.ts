@@ -374,9 +374,10 @@ export function hintedOwner(a: Approvals | null, owners: readonly Address[]): Ad
  * sign; one that is missing on a Safe, or on one that could not be read, does not. Null while the flag is off, or when it
  * cannot be read. `onHome`: the home's owners, when the caller has just read them; when only the creation passkey approves
  * for the account, that is said for the home alone, so the app does not take it for the one that signed in. `perSafe` null:
- * the account has no other passkey, and there is nothing to tell apart.
+ * the account has no other passkey, and there is nothing to tell apart. `unread`: a Safe of the account, or its passkeys,
+ * could not be read, so one that is not counted may be able to approve on all of them.
  */
-export async function approvingPasskeys(c: Context<AppEnv>, home: AccountRow, onHome?: OwnersRead): Promise<{ perSafe: PasskeysOnSafe[] | null; counted: Set<string> } | null> {
+export async function approvingPasskeys(c: Context<AppEnv>, home: AccountRow, onHome?: OwnersRead): Promise<{ perSafe: PasskeysOnSafe[] | null; counted: Set<string>; unread: boolean } | null> {
   const db = c.env.DB
   let state: OpsFlagState | null
   try {
@@ -394,7 +395,7 @@ export async function approvingPasskeys(c: Context<AppEnv>, home: AccountRow, on
     const named = (can: ReturnType<typeof approving>) => can.map((p) => ({ owner: p.owner.toLowerCase(), credentialId: p.passkey.credentialId }))
     if (passkeys.length < 2 || ![home, ...elsewhere].every((r) => approvesAny(flags, home, r))) {
       const one = onHome?.kind === 'safe' ? [{ chainId: BASE, passkeys: named(approving(home, [creationOf(home)], onHome)) }] : []
-      return { perSafe: passkeys.length > 1 ? one : null, counted: new Set() }
+      return { perSafe: passkeys.length > 1 ? one : null, counted: new Set(), unread: false }
     }
     // The Safe on Ethereum is at the home's address and has no row; once an owner change was prepared there, it exists.
     const onEthereum = !!(await db.prepare('SELECT 1 AS k FROM backup_follow_holds WHERE account_key = ? AND chain_id = 1').bind(home.account_key).first<{ k: number }>())
@@ -412,10 +413,11 @@ export async function approvingPasskeys(c: Context<AppEnv>, home: AccountRow, on
     return {
       perSafe: there.filter((s) => s.read.kind !== 'unread').map((s) => ({ chainId: s.chainId, passkeys: named(s.can) })),
       counted: new Set(atHome.filter((p) => there.every((s) => s.can.some((q) => q.passkey === p.passkey))).map((p) => p.owner.toLowerCase())),
+      unread: there.some((s) => s.read.kind === 'unread'),
     }
   } catch (e) {
     // Nothing is counted on a guess.
     console.error('approving passkeys not read', e instanceof Error ? e.message : String(e))
-    return { perSafe: [], counted: new Set() }
+    return { perSafe: [], counted: new Set(), unread: true }
   }
 }

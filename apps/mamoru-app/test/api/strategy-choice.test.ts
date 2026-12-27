@@ -103,6 +103,20 @@ describe('a choice (ST-03, ST-04)', () => {
   })
 })
 
+describe('a write is the last thing that can fail', () => {
+  test('once it is stored it is answered: what else the answer needs is read first', async () => {
+    const c = await asked()
+    w.fail(/FROM account_strategy_kept/)
+    expect((await send({ ...VAULT, ...signed(K1, c) })).status).toBe(500)
+    expect(rows()).toEqual([])
+    w.fail(/FROM account_strategies WHERE account_key/)
+    expect((await w.post('/strategy/keep', {})).status).toBe(500)
+    w.fail(null)
+    expect(await view()).toEqual({ choice: null, keptPools: false })
+    expect((await send({ ...VAULT, ...signed(K1, c) })).status).toBe(200)
+  })
+})
+
 describe('S-05: refused, and no row is written', () => {
   test('a session with no assertion, or with half of one', async () => {
     const c = await asked()
@@ -155,6 +169,12 @@ describe('S-05: refused, and no row is written', () => {
     // Signed again over the same challenge: other bytes, the same approval.
     expect((await send({ ...VAULT, ...signed(K1, c) })).body.code).toBe('STRATEGY_CHALLENGE_USED')
     expect(rows()).toHaveLength(1)
+    // Nor by a passkey that counts its signatures: used, not a copy of the passkey, and its counter stays.
+    const n = await asked()
+    const counted = { ...VAULT, ...signed(K1, n, { signCount: 7 }) }
+    expect((await send(counted)).status).toBe(200)
+    for (const again of [counted, { ...VAULT, ...signed(K1, n, { signCount: 9 }) }]) expect((await send(again)).body.code).toBe('STRATEGY_CHALLENGE_USED')
+    expect(w.h.db.raw.query('SELECT passkey_sign_count AS n FROM accounts').get()).toEqual({ n: 7 })
   })
 
   test('the same approval sent twice at once is one choice', async () => {
@@ -258,6 +278,9 @@ describe('which passkey (ST-03)', () => {
     const c = await asked()
     // The operator still lists it: the two providers do not.
     bend = { owners: [K2.proxy.toLowerCase(), SHARED.toLowerCase()] }
+    // Nor another one, while they do not agree on who holds the Safe: the ways back in were counted on the operator's.
+    w.chain[8453] = { owners: [SHARED], nonce: 4n }
+    await refused(send({ ...VAULT, ...signed(K1, c) }), 503, 'SIGNER_NOT_READ')
     w.chain[8453] = { owners: [SHARED, WALLET], nonce: 4n }
     await refused(send({ ...VAULT, ...signed(K2, c) }), 409, 'SIGNER_NOT_OWNER')
     bend = {}
@@ -305,7 +328,7 @@ describe('S-13: two ways back in (ST-17)', () => {
   test('a recovery that waits, a Safe held by others and a guardian that is not independent refuse it', async () => {
     const c = await asked()
     const request = { newOwners: [WALLET], newThreshold: '1', approvals: '1', executeAfter: '1' }
-    for (const [b, code] of [[{ request }, 'RECOVERY_PENDING'], [{ heldByOthers: true }, 'RECOVERY_PENDING'], [{ guardiansIndependent: false }, 'STRATEGY_NEEDS_WAY_BACK'], [{ methods: { signing: 1, recovery: 1, ok: false } }, 'STRATEGY_NEEDS_WAY_BACK']] as [Partial<Deployed>, string][]) {
+    for (const [b, code] of [[{ request }, 'RECOVERY_PENDING'], [{ heldByOthers: true }, 'SIGNER_NOT_OWNER'], [{ guardiansIndependent: false }, 'STRATEGY_NEEDS_WAY_BACK'], [{ methods: { signing: 1, recovery: 1, ok: false } }, 'STRATEGY_NEEDS_WAY_BACK']] as [Partial<Deployed>, string][]) {
       bend = b
       await refused(ask(), 409, code)
       await refused(send({ ...VAULT, ...signed(K1, c) }), 409, code)
@@ -314,12 +337,32 @@ describe('S-13: two ways back in (ST-17)', () => {
 
   test('not read refuses it, and says that and nothing else', async () => {
     const c = await asked()
-    for (const [b, d] of [[{ state: 'not-read' }, null], [{ state: 'not-deployed' }, null], [{}, /guardian/]] as [typeof bend, RegExp | null][]) {
+    for (const [b, d] of [[{ state: 'not-read' }, null], [{ state: 'not-deployed' }, null], [{ safe: WALLET }, null], [{ chainId: 143 }, null], [{}, /guardian/]] as [typeof bend, RegExp | null][]) {
       bend = b
       down = d
       await refused(ask(), 503, 'STRATEGY_SECURITY_NOT_READ')
       await refused(send({ ...VAULT, ...signed(K1, c) }), 503, 'STRATEGY_SECURITY_NOT_READ')
     }
+  })
+
+  test('a second passkey that could not be checked on another Safe is not read, never missing', async () => {
+    await open({ owners: [K2.proxy, SHARED] })
+    w.second()
+    w.flag('second_passkey_live')
+    w.flag('approve_any_passkey')
+    w.monad([K2.proxy, SHARED])
+    w.broken.set('monad-rpc', 'down')
+    // The recovery is enough on its own.
+    expect((await ask()).status).toBe(200)
+    bend = NO_RECOVERY
+    await refused(ask(), 503, 'STRATEGY_SECURITY_NOT_READ')
+    w.broken.clear()
+    expect((await ask()).status).toBe(200)
+    w.fail(/FROM second_passkeys WHERE account_key = \? ORDER/)
+    expect((await ask()).status).toBe(503)
+    w.fail(null)
+    w.chain[143] = { owners: [SHARED], nonce: 1n }
+    await refused(ask(), 409, 'STRATEGY_NEEDS_WAY_BACK')
   })
 
   test('a choice made before stays when the account falls below the rule', async () => {

@@ -393,7 +393,7 @@ export type OverCap = { code: 'DEPOSIT_OVER_CAP'; usdc: string; capUsdc: string;
 // POST /api/accounts/:accountKey/stop                body: OwnerSignature -> OpView
 // Stop allocation: revoke every grant, close every position, swap the volatile side to USDC. USDC stays in the Safe.
 // otto/mamoru#617 (spec 019): the strategy an owner chooses. Behind the /ops flag `strategies`, all but the GET: off, or on an
-// account it is not for, 409 STRATEGY_NOT_OFFERED. Every answer that is not a 200 left the account as it was.
+// account it is not for, 409 STRATEGY_NOT_OFFERED. An answer with a code left the strategy as it was; when none came, the GET says.
 // GET  /api/accounts/:accountKey/strategy            -> StrategyView
 // POST /api/accounts/:accountKey/strategy/keep       -> StrategyView   ("Keep my pools": takes the notice away, chooses nothing)
 // POST /api/accounts/:accountKey/strategy/challenge  body: StrategyChoice -> StrategyChallenge
@@ -404,7 +404,7 @@ export type OverCap = { code: 'DEPOSIT_OVER_CAP'; usdc: string; capUsdc: string;
 export type StrategyChoice = { strategy: 'vault' } | { strategy: 'policy'; policyId: string }
 /** `id` grows with every choice; `policyId`: the signed policy a `policy` choice runs, null for `vault`. */
 export type StrategyChoiceView = { id: number; strategy: 'vault' | 'policy'; policyId: string | null; approvedAt: string }
-/** `choice` null: none made, the account runs its policy. */
+/** `choice` null: none made in the environment the account is in. */
 export type StrategyView = { choice: StrategyChoiceView | null; keptPools: boolean }
 /** `challenge` is good for this account and this choice only; `credentialIds`: the passkeys that can approve it, this device's first. */
 export type StrategyChallenge = SignInChallenge & { credentialIds: string[] }

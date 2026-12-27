@@ -22,8 +22,8 @@ import type { AccountRow } from './store.ts'
 //
 // A session never changes a strategy. A choice is one passkey assertion, by a passkey that approves for the account and
 // owns its Safe now, over a challenge that is the hash of the whole choice: the site, the account, its environment, the
-// strategy, the policy and a nonce this server issued. What is kept with the choice (proof_json) is all it takes to check it
-// again without this server. Nothing goes on chain and nothing is sent to an operator: it pulls the choices with the engine
+// strategy, the policy it names and a nonce this server issued. What is kept with the choice (proof_json) is all it takes to check it
+// again without this server. Nothing goes on chain and no operator is sent the choice: it pulls the choices with the engine
 // settings (engine-settings.ts).
 //
 // Both the challenge and the choice ask first whether the account may choose at all, each with reads of its own: the policy
@@ -65,6 +65,8 @@ async function strategyOf(db: Db, row: AccountRow): Promise<StrategyView> {
 
 const badRequest = (c: Context) => apiError(c, 400, 'Bad request.', 'BAD_REQUEST')
 const notOffered = (c: Context) => apiError(c, 409, 'This strategy is not available for your account.', 'STRATEGY_NOT_OFFERED')
+const used = (c: Context) => apiError(c, 409, 'This approval was already used.', 'STRATEGY_CHALLENGE_USED')
+const sameOwners = (a: readonly string[], b: readonly string[]): boolean => [...a].map((o) => o.toLowerCase()).sort().join() === [...b].map((o) => o.toLowerCase()).sort().join()
 const noStore = { 'cache-control': 'no-store' }
 
 export function strategyRoutes(operatorFetch: OperatorFetch) {
@@ -95,7 +97,7 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
    * The policy and the guardian status are the operator's, read for this request. The security is counted as the Security
    * panel counts it (accounts/guardian.ts): a second passkey only when it approves on every Safe of the account.
    */
-  const mayChoose = async (c: Context<AppEnv>, row: AccountRow, choice: Choice): Promise<{ credentialIds: string[] } | Response> => {
+  const mayChoose = async (c: Context<AppEnv>, row: AccountRow, choice: Choice): Promise<{ credentialIds: string[]; owners: string[] } | Response> => {
     // ST-02: `policy` is the version of otto/mamoru#618 and nothing else; there is none yet.
     if (choice.strategy !== 'vault') return notOffered(c)
     const [funding, guardian, passkeys, approvals] = await Promise.all([
@@ -112,12 +114,15 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
     if (!guardian) return unread()
     const status = JSON.parse((await withUnusableOwners(c.env.DB, row, { status: 200, text: JSON.stringify(guardian), type: '' }, passkeys?.counted)).text) as SecurityStatus
     const security = accountSecurity(status, undefined)
-    if (!security.known || status.state !== 'deployed') return unread()
-    if (security.reason === 'recovery-waiting' || security.reason === 'held-by-others') return apiError(c, 409, 'A recovery of your account is not settled. Settle it first, then choose.', 'RECOVERY_PENDING')
+    if (!security.known || status.state !== 'deployed' || status.chainId !== BASE || status.safe.toLowerCase() !== row.address.toLowerCase()) return unread()
+    if (security.reason === 'recovery-waiting') return apiError(c, 409, 'A recovery of your account is waiting. Cancel it or let it finish, then choose.', 'RECOVERY_PENDING')
+    if (security.reason === 'held-by-others') return apiError(c, 409, 'Your account is held by signers Mamoru does not know. Nothing changed.', 'SIGNER_NOT_OWNER')
+    // A passkey that was not counted because a Safe of the account did not answer is not one that is missing.
+    if (security.level < 1 && passkeys?.unread) return unread()
     if (security.level < 1) return apiError(c, 409, 'Add a second way back into your account first, then choose.', 'STRATEGY_NEEDS_WAY_BACK')
     // One passkey approves a choice, so it has to be enough to approve anything else.
     const credentialIds = security.threshold === 1 ? credentialsThatApprove(approvals, row, status.owners as Address[]) : []
-    return credentialIds.length ? { credentialIds } : cannotApprove(c)
+    return credentialIds.length ? { credentialIds, owners: status.owners } : cannotApprove(c)
   }
 
   // What the account chose, whatever the flag says: turning it off changes nothing an account runs.
@@ -130,8 +135,10 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
   routes.post('/:accountKey/strategy/keep', async (c) => {
     const row = await offeredRow(c)
     if (row instanceof Response) return row
+    // Read before it is written, as below: once it is kept, nothing can fail.
+    const { choice } = await strategyOf(c.env.DB, row)
     await c.env.DB.prepare('INSERT INTO account_strategy_kept (account_key, env, kept_at) VALUES (?, ?, ?) ON CONFLICT(account_key, env) DO NOTHING').bind(keyOf(row), row.env, c.var.now().toISOString()).run()
-    return c.json(await strategyOf(c.env.DB, row), 200, noStore)
+    return c.json({ choice, keptPools: true } satisfies StrategyView, 200, noStore)
   })
 
   routes.post('/:accountKey/strategy/challenge', async (c) => {
@@ -153,25 +160,30 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
     const row = await offeredRow(c)
     if (row instanceof Response) return row
     const db = c.env.DB
-    const now = c.var.now()
     const body = await readBody(c)
+    const now = c.var.now()
     const choice = body && choiceOf(body)
     const a = body && assertionOf(body)
     if (!choice || !a) return badRequest(c)
     const { origin, rpId } = site(c)
     const opened = await openChallenge(c.var.settings.sessionSecret, rpId, body.token, now, 'strategy')
     if (!opened) return apiError(c, 409, 'This approval expired. Nothing changed. Approve it again.', 'STRATEGY_CHALLENGE_EXPIRED')
+    // The challenge is made again from this account and this choice: an assertion over any other one does not pass.
+    const message = messageOf({ origin, row, choice, nonce: opened.challenge, exp: opened.exp })
+    const challenge = await challengeOf(message)
+    // Asked before the assertion is checked too: sent again, a passkey that counts its signatures would look like a copy.
+    if (await db.prepare('SELECT 1 AS used FROM account_strategies WHERE proof_id = ?').bind(challenge).first()) return used(c)
     const may = await mayChoose(c, row, choice)
     if (may instanceof Response) return may
     if (!may.credentialIds.includes(a.credentialId)) return cannotApprove(c)
 
     // The same credential, as a sign-in reads it: its key, its counter, and the Safe's owners as two providers say now.
     const { signer, unread } = await signerOf(c, a.credentialId)
-    if (unread) return apiError(c, 503, 'Mamoru could not read who approves for your account just now. Nothing changed. Try again.', 'SIGNER_NOT_READ')
+    const notRead = () => apiError(c, 503, 'Mamoru could not read who approves for your account just now. Nothing changed. Try again.', 'SIGNER_NOT_READ')
+    if (unread) return notRead()
     if (!signer || signer.row.account_key !== row.account_key) return cannotApprove(c)
-    // The challenge is made again from this account and this choice: an assertion over any other one does not pass.
-    const message = messageOf({ origin, row, choice, nonce: opened.challenge, exp: opened.exp })
-    const challenge = await challengeOf(message)
+    // The ways back in were counted on the operator's owners: they must be these too.
+    if (!signer.seen || !sameOwners(signer.seen.owners, may.owners)) return notRead()
     const { why } = await verifyOwner(db, a, { challenge, origin, rpId }, signer.row, signingKey(db, signer, true))
     if (why) {
       console.warn(`strategy: approval refused for ${row.account_key}: ${why}`)
@@ -180,16 +192,17 @@ export function strategyRoutes(operatorFetch: OperatorFetch) {
 
     // What was checked, as it came. `proof_id` is unique: the same approval is one choice, however many times it is sent.
     const proof = JSON.stringify({ message, rpId, passkey: { kind: signer.kind, credentialId: a.credentialId, x: signer.x, y: signer.y }, authenticatorData: body.authenticatorData, clientDataJSON: body.clientDataJSON, signature: body.signature })
-    const kept = await db
+    const { keptPools } = await strategyOf(db, row)
+    const made = await db
       .prepare(
         `INSERT INTO account_strategies (account_key, env, strategy, policy_id, approved_at, proof_kind, proof_id, proof_json) VALUES (?, ?, ?, ?, ?, 'assertion', ?, ?)
          ON CONFLICT(proof_id) DO NOTHING RETURNING id, strategy, policy_id, approved_at`,
       )
       .bind(keyOf(row), row.env, choice.strategy, choice.policyId, now.toISOString(), challenge, proof)
       .first<ChoiceRow>()
-    if (!kept) return apiError(c, 409, 'This approval was already used.', 'STRATEGY_CHALLENGE_USED')
-    console.log(`strategy: ${row.account_key} (${row.env}) chose ${choice.strategy}, choice ${kept.id}`)
-    return c.json(await strategyOf(db, row), 200, noStore)
+    if (!made) return used(c)
+    console.log(`strategy: ${row.account_key} (${row.env}) chose ${choice.strategy}, choice ${made.id}`)
+    return c.json({ choice: viewOf(made), keptPools } satisfies StrategyView, 200, noStore)
   })
 
   return routes
