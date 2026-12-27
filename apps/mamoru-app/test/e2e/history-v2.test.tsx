@@ -117,7 +117,7 @@ describe('Action plan (8.2)', () => {
 })
 
 describe('a change of strategy (otto/mamoru#617, spec 019 ST-15)', () => {
-  const sheet = (stage: 'running' | 'done') => {
+  const sheet = (stage: 'running' | 'done' | 'left') => {
     const { entry } = historyRows(strategyOps(stage, NOW), { now: NOW }).find((r) => r.id === 'strategy-7')!
     return { head: detailHead(entry), ...render(<EntryDetail entry={entry} />) }
   }
@@ -145,5 +145,12 @@ describe('a change of strategy (otto/mamoru#617, spec 019 ST-15)', () => {
     expect(text).toContain('0.014 USDC Paid from this account so far')
     expect(text).toContain('Not on chain yet')
     expect(text).not.toMatch(/ of \d|Done in/)
+  })
+  test('left before its end: it says so, and what it cost until then', () => {
+    const { head, text } = sheet('left')
+    expect(head.title).toBe('Started changing strategy to 100% vault')
+    expect(text).toContain('Status Not finished Mamoru stopped, or you chose another strategy, before the end.')
+    expect(text).toContain('Swaps and network fees 0.16 USDC Paid from this account')
+    expect(text).not.toMatch(/ of \d|Done in|so far/)
   })
 })

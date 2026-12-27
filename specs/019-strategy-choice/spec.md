@@ -106,9 +106,10 @@ owner picks another.
 - **ST-14** Positions shows the strategy, the move while it runs, and a `Change` control that is always available: the
   newest choice wins, also in the middle of a move or while a signature waits to confirm.
 - **ST-15** History shows the change as **one** entry in the Account bucket, `Changed strategy to 100% vault`. Its detail
-  lists the steps with their transactions, the cost paid, the limits that applied and that the choice stays open. A step is
-  an engine operation run for that row until the move is finished (ST-08); it carries the row id. Deposits, withdrawals
-  and everything after that are entries of their own.
+  lists the steps with their transactions, the cost paid, that they ran inside the limits the owner signed and that the
+  choice stays open. A step is an engine operation run for that row until the move is finished (ST-08); it carries the row
+  id. Deposits, withdrawals and everything after that are entries of their own. A move left before its end, by a stop or a
+  later choice, never reads as finished.
 - **ST-16** The whole of it is behind one scopable flag, `strategies`, default off. The flag gates the screens and new
   choices only: turning it off never changes what an account runs.
 - **ST-17** A strategy can be chosen only while the account has two ways back in: a second signing method, or its one

@@ -668,9 +668,10 @@ export type OpView = {
   swapBack?: { token: string; pool: string }[]
   /**
    * otto/mamoru#617 (spec 019 ST-15), an engine op run for the strategy its owner chose, until that move is finished: the
-   * choice (its row id), so History shows the change as one entry. `running`: the engine is still on it.
+   * choice (its row id), so History shows the change as one entry. `done`: the account got there. `running`: the engine is
+   * still on it. Neither: it was left before the end, by a stop or a later choice.
    */
-  choice?: { id: number; strategy: 'vault' | 'policy'; running?: true }
+  choice?: { id: number; strategy: 'vault' | 'policy'; done?: true; running?: true }
   /**
    * What the receipt says this op paid in gas and collected in fees; `usdc` values once a snapshot priced them. `swap`: what
    * the quote of an engine swap expected and what the Safe received (raw units of `token`), and the difference in raw USDC

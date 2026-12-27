@@ -39,8 +39,8 @@ export type StrategyChange = {
   strategy: NonNullable<OpView['choice']>['strategy']
   /** Oldest first. */
   ops: OpView[]
-  /** The engine is still on it. */
-  running: boolean
+  /** `left`: before the end, by a stop or a later choice. A stopped one goes on when Mamoru starts again. */
+  state: 'running' | 'done' | 'left'
   /** The newest step's time: where the entry sorts. */
   updatedAt: string
 }
@@ -100,8 +100,8 @@ export function historyEntries(ops: readonly OpView[], now: number = Date.now())
   for (const op of asc) {
     const step = stepOf(op)
     if (op.choice) {
-      const { id, strategy, running } = op.choice
-      const c = changes.get(id) ?? { id: `strategy-${id}`, strategy, ops: [], running: running === true, updatedAt: op.updatedAt }
+      const { id, strategy, done, running } = op.choice
+      const c = changes.get(id) ?? { id: `strategy-${id}`, strategy, ops: [], state: done ? 'done' : running ? 'running' : 'left', updatedAt: op.updatedAt }
       c.ops.push(op)
       c.updatedAt = later(c.updatedAt, op.updatedAt)
       changes.set(id, c)
@@ -227,8 +227,8 @@ export function costOf(ops: readonly OpView[]): bigint | null {
     const fee = BigInt(/\/(\d+)$/.exec(o.pool ?? '')?.[1] ?? 0)
     // A sale pays it before the quote: what the quote gave is worth the rest.
     const paid = o.tokenOut === 'USDC' && o.amountOut ? (BigInt(o.amountOut) * fee) / (1_000_000n - fee) : o.tokenIn === 'USDC' && o.amountIn ? (BigInt(o.amountIn) * fee) / 1_000_000n : null
-    if (!fee || paid === null) return null
-    sum += paid + BigInt(o.facts.swap?.usdc ?? 0)
+    if (!fee || paid === null || !o.facts.swap) return null
+    sum += paid + BigInt(o.facts.swap.usdc)
   }
   // A swap that got more than its quote can outweigh the rest; the change then cost nothing.
   return sum > 0n ? sum : 0n

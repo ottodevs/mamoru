@@ -142,7 +142,7 @@ const STRATEGY: Record<StrategyChange['strategy'], string> = { vault: '100% vaul
 
 /** otto/mamoru#617 (spec 019 ST-15): "Changed strategy to 100% vault". */
 export function changeLine(c: StrategyChange): string {
-  return `${c.running ? 'Changing' : 'Changed'} strategy to ${STRATEGY[c.strategy]}`
+  return `${{ running: 'Changing', done: 'Changed', left: 'Started changing' }[c.state]} strategy to ${STRATEGY[c.strategy]}`
 }
 
 /** One step of a change of strategy. The swap names what the Safe received once its receipt was read. */
@@ -187,10 +187,10 @@ export function historyRows(ops: readonly OpView[], opts: { chainName?: string; 
       const c = e.change
       const n = c.ops.length
       const last = [...c.ops].reverse().find((o) => o.txHash)
-      // How many there will be is not known until the engine is done.
-      const detail = `${n} step${n === 1 ? '' : 's'}${c.running ? ' so far' : ''}`
-      const steps = c.ops.map((o, i) => `${i + 1}${c.running ? '' : ` of ${n}`} · ${changeStepLine(o)}`)
-      rows.push({ id: c.id, at: c.updatedAt, bucket: 'account', text: changeLine(c), detail, usdc: null, txHash: last?.txHash ?? null, tone: c.running ? 'pending' : 'done', entry: e, steps })
+      // How many there will be is not known until it is done.
+      const detail = `${n} step${n === 1 ? '' : 's'}${c.state === 'running' ? ' so far' : ''}`
+      const steps = c.ops.map((o, i) => `${i + 1}${c.state === 'done' ? ` of ${n}` : ''} · ${changeStepLine(o)}`)
+      rows.push({ id: c.id, at: c.updatedAt, bucket: 'account', text: changeLine(c), detail, usdc: null, txHash: last?.txHash ?? null, tone: c.state === 'running' ? 'pending' : 'done', entry: e, steps })
       continue
     }
     const op = e.op

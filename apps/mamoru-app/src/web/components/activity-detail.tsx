@@ -164,15 +164,16 @@ export function MoveDetail({ move }: { move: Move }) {
 export function StrategyDetail({ change }: { change: StrategyChange }) {
   const cost = costOf(change.ops)
   const n = change.ops.length
+  const done = change.state === 'done'
   return (
     <div className="grid gap-5">
       <section className="grid gap-2" aria-label="Steps">
-        <Steps ops={change.ops} total={change.running ? null : n} line={changeStepLine} testid="strategy-steps" />
-        {change.running ? null : <p className="m-0 text-[0.8rem] text-muted">{stepsFoot(n)}</p>}
+        <Steps ops={change.ops} total={done ? n : null} line={changeStepLine} testid="strategy-steps" />
+        {done ? <p className="m-0 text-[0.8rem] text-muted">{stepsFoot(n)}</p> : null}
       </section>
       <dl className="drawer-facts">
-        <Fact label="Status" value={change.running ? 'In progress' : 'Done'} />
-        {cost === null ? <Fact label="Swaps and network fees" value="Not read yet" /> : <Fact money label="Swaps and network fees" value={`${small(cost)} USDC`} note={`Paid from this account${change.running ? ' so far' : ''}`} />}
+        {change.state === 'left' ? <Fact label="Status" value="Not finished" note="Mamoru stopped, or you chose another strategy, before the end." /> : <Fact label="Status" value={done ? 'Done' : 'In progress'} />}
+        {cost === null ? <Fact label="Swaps and network fees" value="Not read yet" /> : <Fact money label="Swaps and network fees" value={`${small(cost)} USDC`} note={`Paid from this account${change.state === 'running' ? ' so far' : ''}`} />}
         <Fact label="Limits" value="The ones you signed" note="Mamoru cannot go past them. Swaps pay only to your Safe." />
         <Fact label="Your choice" value="Stays open" note="Change strategy, stop or withdraw any time." />
       </dl>

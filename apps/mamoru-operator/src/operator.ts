@@ -1757,11 +1757,15 @@ export class Operator {
     if (!vaultMoveDone(obs, this.enginePolicyOf(acc))) return
     const was = acc.strategyDone
     acc.strategyDone = choice.id
+    // On its steps too (ST-15): `strategyDone` forgets it at the next choice, History does not.
+    const steps = acc.ops.flatMap((o) => (o.choice?.id === choice.id ? [o.choice] : []))
+    for (const s of steps) s.done = true
     try {
       this.store.save()
     } catch (e) {
       // Not said until it is on disk: a restart would take it back. The next review tries again.
       acc.strategyDone = was
+      for (const s of steps) delete s.done
       throw e
     }
     console.log(`[strategy] ${acc.accountKey.slice(0, 8)} is on ${choice.strategy} (choice ${choice.id}) since block ${d.observationRef.block}`)
@@ -12006,7 +12010,7 @@ export class Operator {
         } else {
           // otto/mamoru#617 (ST-15): only when the engine decided on that choice's weights, not on what it ran before them.
           const choice = runner.choice && runner.engine.cfg.policy.strategy === runner.choice.strategy ? runner.choice : null
-          acc.ops.push({ ...view, ...(this.inScope(acc, 'yield_fee') ? { feeScoped: true as const } : {}), ...(choice ? { choice } : {}) })
+          acc.ops.push({ ...view, ...(this.inScope(acc, 'yield_fee') ? { feeScoped: true as const } : {}), ...(choice ? { choice: { ...choice } } : {}) })
         }
       }
       changed = true

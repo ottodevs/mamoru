@@ -180,11 +180,13 @@ describe('a change of strategy (#617, spec 019 ST-15)', () => {
 
   test('every step of one choice is one entry, oldest first; a second choice is another', () => {
     const next = eng('h', 'vault_deposit', min(90), { choice: { ...choice, id: 9, running: true } })
-    const entries = historyEntries([next, sold, took, harvest])
-    expect(entries.map((e) => (e.type === 'strategy' ? [e.change.id, e.change.running, e.change.updatedAt, e.change.ops.map(stepOf)] : e.type))).toEqual([
-      ['strategy-9', true, min(90), ['vault_deposit']],
+    const ended = eng('i', 'vault_deposit', min(100), { choice: { ...choice, id: 10, done: true } })
+    const entries = historyEntries([ended, next, sold, took, harvest])
+    expect(entries.map((e) => (e.type === 'strategy' ? [e.change.id, e.change.state, e.change.updatedAt, e.change.ops.map(stepOf)] : e.type))).toEqual([
+      ['strategy-10', 'done', min(100), ['vault_deposit']],
+      ['strategy-9', 'running', min(90), ['vault_deposit']],
       'op',
-      ['strategy-7', false, min(6), ['reduce', 'enter_swap']],
+      ['strategy-7', 'left', min(6), ['reduce', 'enter_swap']],
     ])
   })
 
@@ -205,14 +207,15 @@ describe('a change of strategy (#617, spec 019 ST-15)', () => {
     const gas = { ...took, facts: facts('30000') }
     expect(costOf([gas])).toBe(30_000n)
     // 0.01 % of what went in: 5.75 USDC is what was left of it.
-    expect(costOf([gas, { ...sold, facts: facts('8000') }])).toBe(38_575n)
+    expect(costOf([gas, { ...sold, facts: facts('8000', '0') }])).toBe(38_575n)
     expect(costOf([gas, { ...sold, facts: facts('8000', '2000') }])).toBe(40_575n)
     expect(costOf([gas, { ...sold, facts: facts('8000', '-2000') }])).toBe(36_575n)
     expect(costOf([{ ...sold, facts: facts('8000', '-900000') }])).toBe(0n)
-    expect(costOf([{ ...sold, tokenIn: 'USDC', tokenOut: 'cbBTC', amountIn: '10000000', pool: 'pool:USDC/cbBTC/500', facts: facts('1') }])).toBe(5_001n)
+    expect(costOf([{ ...sold, tokenIn: 'USDC', tokenOut: 'cbBTC', amountIn: '10000000', pool: 'pool:USDC/cbBTC/500', facts: facts('1', '0') }])).toBe(5_001n)
     // A step not on chain yet cost nothing; one not read, not priced or not in USDC leaves the whole unknown.
     expect(costOf([gas, { ...sold, state: 'submitted' }])).toBe(30_000n)
-    for (const p of [{}, { facts: facts() }, { facts: facts('1'), tokenOut: 'cbBTC' }, { facts: facts('1'), amountOut: undefined }, { facts: facts('1'), pool: undefined }]) expect(costOf([gas, { ...sold, ...p }])).toBeNull()
+    const read = facts('1', '0')
+    for (const p of [{}, { facts: facts() }, { facts: facts('8000') }, { facts: { ...facts(undefined, '0') } }, { facts: read, tokenOut: 'cbBTC' }, { facts: read, amountOut: undefined }, { facts: read, pool: undefined }]) expect(costOf([gas, { ...sold, ...p }])).toBeNull()
     expect([costOf([]), costOf([{ ...sold, state: 'submitted' }])]).toEqual([null, null])
   })
 })

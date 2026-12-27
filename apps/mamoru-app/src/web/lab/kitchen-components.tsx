@@ -238,7 +238,7 @@ function Dialogs() {
   const p = f.positions.find((x) => x.vault) ?? f.positions[0]!
   const info = { p, bucket: 'Stable', desc: 'USDC vault', chain: { chainId: 8453 } as never, chainName: 'Base', known: true, address: null, sharePct: 48, earn: { pool: 'x', earnedUsd: 4.12, aprPct: 5.6 }, savingsUsd: 6.38 }
   const move = (historyEntries(v23PlanOps('done', NOW))[0] as { type: 'move'; move: Move } | undefined)?.move
-  const [change, setChange] = useState<'running' | 'done' | null>(null)
+  const [change, setChange] = useState<'running' | 'done' | 'left' | null>(null)
   const changed = change ? historyEntries(strategyOps(change, NOW)).find((e) => e.type === 'strategy') : undefined
   const ops = v23Ops(NOW)
   return (
@@ -251,10 +251,10 @@ function Dialogs() {
           {move ? <MoveDetail move={move} /> : <p>No move in the fixture.</p>}
         </Sheet>
       </Spec>
-      <Spec name="StrategyDetail (inside Sheet)" file="components/activity-detail.tsx" note="A change of strategy, while it runs and done.">
+      <Spec name="StrategyDetail (inside Sheet)" file="components/activity-detail.tsx" note="A change of strategy: while it runs, done, and left before the end.">
         <div className="flex gap-2">
-          {(['running', 'done'] as const).map((s) => (
-            <button key={s} type="button" className="act" data-testid={`change-${s}`} onClick={() => setChange(s)}>{s === 'running' ? 'Open while it runs' : 'Open done'}</button>
+          {(['running', 'done', 'left'] as const).map((s) => (
+            <button key={s} type="button" className="act" data-testid={`change-${s}`} onClick={() => setChange(s)}>{s}</button>
           ))}
         </div>
         <Sheet open={!!changed} onClose={() => setChange(null)} {...(changed ? detailHead(changed) : { kicker: '', title: '' })}>

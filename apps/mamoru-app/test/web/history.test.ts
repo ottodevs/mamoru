@@ -123,7 +123,7 @@ describe('the account and what stays hidden', () => {
 
 describe('a change of strategy (otto/mamoru#617, spec 019 S-09)', () => {
   const NOW = Date.parse(at(60))
-  const of = (stage: 'running' | 'done') => historyRows(strategyOps(stage, NOW), { chainName: 'Base', now: NOW })
+  const of = (stage: 'running' | 'done' | 'left') => historyRows(strategyOps(stage, NOW), { chainName: 'Base', now: NOW })
 
   test('one new entry with its steps, none of them alone; a deposit made during the move, and what came after it, are', () => {
     const r = of('done')
@@ -143,8 +143,15 @@ describe('a change of strategy (otto/mamoru#617, spec 019 S-09)', () => {
     expect(r!.steps).toEqual(['1 · Took capital out of USDC/WETH', '2 · Swapping 0.0115 WETH to about 41.20 USDC'])
   })
 
+  test('one left before its end never reads as finished, and waits for nothing', () => {
+    const [r, ...rest] = of('left')
+    expect(rest).toEqual([])
+    expect(r).toMatchObject({ id: 'strategy-7', text: 'Started changing strategy to 100% vault', detail: '2 steps', tone: 'done' })
+    expect(r!.steps![0]).toBe('1 · Took capital out of USDC/WETH')
+  })
+
   test('one step reads as one, and the other strategy by its name', () => {
-    const one = op({ opId: 'eng-1-1-op-9-vault_deposit', kind: 'enter', step: 'vault_deposit', pool: VAULT, amountIn: '1000000', choice: { id: 8, strategy: 'policy' } })
+    const one = op({ opId: 'eng-1-1-op-9-vault_deposit', kind: 'enter', step: 'vault_deposit', pool: VAULT, amountIn: '1000000', choice: { id: 8, strategy: 'policy', done: true } })
     expect(rows([one])[0]).toMatchObject({ text: 'Changed strategy to 70 / 30', detail: '1 step' })
   })
 

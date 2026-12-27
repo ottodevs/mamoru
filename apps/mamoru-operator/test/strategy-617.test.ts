@@ -508,7 +508,7 @@ describe('the report per account (ST-08)', () => {
 })
 
 describe('the operations of a move carry the choice (ST-15, S-09)', () => {
-  type Row = { opId: string; state: string; choice?: { id: number; strategy: string; running?: true } }
+  type Row = { opId: string; state: string; choice?: { id: number; strategy: string; done?: true; running?: true } }
   type Choice = { id: number; strategy: 'vault' } | null
   type Inside = { strategyMoveOf(a: object): Choice; syncEngineOps(a: object, r: object): void; noteStrategyDone(a: object, d: object, o: object): void }
   const account = (over: object = {}) => ({ accountKey: OWNER, policyId: 'conservador-live-v8', active: true, grants: [], ops: [] as Row[], strategyDone: undefined as number | undefined, ...over })
@@ -588,7 +588,7 @@ describe('the operations of a move carry the choice (ST-15, S-09)', () => {
     expect(acc.ops).toMatchObject([{ state: 'confirmed', choice: { id: 7, strategy: 'vault' } }])
   })
 
-  test('`running` is said while the engine is on it: not once finished, replaced or stopped, and never stored', async () => {
+  test('`running` is said while the engine is on it, `done` once it got there, and neither when stopped or replaced before', async () => {
     const acc = account()
     const w = world(chosen, { accounts: { [OWNER]: acc } })
     await w.source.pull()
@@ -600,12 +600,23 @@ describe('the operations of a move carry the choice (ST-15, S-09)', () => {
     acc.active = false
     expect(served(w, acc)).toEqual([own])
     acc.active = true
-    acc.strategyDone = 7
-    expect(served(w, acc)).toEqual([own])
-    acc.strategyDone = undefined
     await w.serve({ strategies: { [OWNER]: row(9) } })
     e.step('reduce')
     expect(served(w, acc)).toEqual([own, { ...own, id: 9, running: true }])
+    // Finished: written on its own steps, with `strategyDone` or not at all.
+    const empty = { balances: { USDC: 0n, USDT: 0n, cbBTC: 0n, WETH: 0n }, positions: [], deposits: [], vaults: [], ethPrice: { token0: 'WETH', sqrtPriceX96: 1n << 96n }, gas: { maxFeePerGas: 1n, opGasUnits: 1n }, pools: ['pool:USDC/USDT/100', 'pool:USDC/cbBTC/500', 'pool:WETH/USDC/3000'].map((name) => ({ name, token0: name.slice(5).split('/')[0], token1: name.split('/')[1], sqrtPriceX96: 1n << 96n })) }
+    const hold = () => (w.op as unknown as Inside).noteStrategyDone(acc, { kind: 'hold', reason: 'STRATEGY_PREFERENCE', observationRef: { block: 5n } }, empty)
+    w.disk(false)
+    expect(hold).toThrow('disk full')
+    expect(served(w, acc)).toEqual([own, { ...own, id: 9, running: true }])
+    w.disk(true)
+    hold()
+    const got = { ...own, id: 9, done: true as const }
+    expect(served(w, acc)).toEqual([own, got])
+    // The next choice, and a stop, leave it done.
+    await w.serve({ strategies: { [OWNER]: row(11) } })
+    acc.active = false
+    expect(served(w, acc)).toEqual([own, got])
   })
 
   test('a choice with no rule that ends its move, one this operator cannot run, and no choices at all: no step', async () => {
