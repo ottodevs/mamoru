@@ -30,6 +30,9 @@ export type Split = {
   maxWithdraw: bigint
   /** Every token held outside a position, as the operator reports it; empty for an older operator. */
   idleTokens: Holding[]
+  /** otto/mamoru#618 (spec 020 HB-20): what the account holds on purpose outside its positions (`70 / 30`), in USDC and by token. Never idle. */
+  held: bigint
+  heldTokens: Holding[]
 }
 
 /** Under one cent a balance is what a swap or a mint rounds off: counted in the totals, not worth a line. */
@@ -44,13 +47,15 @@ export function split(f: FundingView, price: bigint | null): Split {
   const workingUsdc = f.positions.reduce((a, p) => a + BigInt(p.amountUsdc), 0n)
   const workingCbbtc = f.positions.reduce((a, p) => a + BigInt(p.amountCbbtc), 0n)
   const idleUsdc = BigInt(f.usdc)
-  const idleCbbtc = BigInt(f.cbbtc)
+  const kept = (f.idle ?? []).filter((t) => t.held).map((t): Holding => ({ token: t.token, amount: BigInt(t.amount), decimals: t.decimals, valueUsdc: BigInt(t.valueUsdc) }))
+  const held = kept.reduce((a, t) => a + t.valueUsdc, 0n)
+  const idleCbbtc = BigInt(f.cbbtc) - kept.reduce((a, t) => a + (t.token === 'cbBTC' ? t.amount : 0n), 0n)
   // valueUsdc covers every pool (USDT, WETH too); older views fall back to the USDC + cbBTC legs.
   const working = f.positions.reduce((a, p) => a + (p.valueUsdc !== undefined ? BigInt(p.valueUsdc) : BigInt(p.amountUsdc) + cbbtcToUsdc(BigInt(p.amountCbbtc), price)), 0n)
   // Without the operator's list (an older view), the breakdown is rebuilt from the USDC and cbBTC it does report,
   // so the part of idle that is not USDC stays visible (otto/mamoru#193 review).
   const everyIdle: Holding[] = f.idle
-    ? f.idle.map((t) => ({ token: t.token, amount: BigInt(t.amount), decimals: t.decimals, valueUsdc: BigInt(t.valueUsdc) }))
+    ? f.idle.filter((t) => !t.held).map((t) => ({ token: t.token, amount: BigInt(t.amount), decimals: t.decimals, valueUsdc: BigInt(t.valueUsdc) }))
     : [
         ...(idleUsdc > 0n ? [{ token: 'USDC', amount: idleUsdc, decimals: 6, valueUsdc: idleUsdc }] : []),
         ...(idleCbbtc > 0n ? [{ token: 'cbBTC', amount: idleCbbtc, decimals: 8, valueUsdc: cbbtcToUsdc(idleCbbtc, price), ...(price === null ? { unpriced: true } : {}) }] : []),
@@ -59,7 +64,7 @@ export function split(f: FundingView, price: bigint | null): Split {
   const idle = f.idle ? everyIdle.reduce((a, t) => a + t.valueUsdc, 0n) : idleUsdc + cbbtcToUsdc(idleCbbtc, price)
   // Listed token by token only from a cent up; the sum above keeps the rest.
   const idleTokens = everyIdle.filter((t) => t.valueUsdc >= DUST_USDC || t.unpriced)
-  const total = working + idle
+  const total = working + idle + held
   const margin = (total * 99n) / 100n
   return {
     total,
@@ -72,6 +77,8 @@ export function split(f: FundingView, price: bigint | null): Split {
     priced: price !== null || (f.positions.every((p) => p.valueUsdc !== undefined || p.amountCbbtc === '0') && idleCbbtc === 0n),
     maxWithdraw: idleUsdc >= margin ? idleUsdc : (margin / 10_000n) * 10_000n,
     idleTokens,
+    held,
+    heldTokens: kept.filter((t) => t.valueUsdc >= DUST_USDC),
   }
 }
 
@@ -85,25 +92,27 @@ export function moneyTotal(f: FundingView, price: bigint | null = null): bigint 
 
 /**
  * otto/mamoru#269: the funding view Working and Idle show. With the money map, every chain's positions (each tagged with
- * its `chainId`) and every chain's idle tokens, summed by token; so Working + Idle + what is in flight is the total.
+ * its `chainId`) and every chain's idle tokens, summed by token (one held on purpose apart from the same token idle); so
+ * Working + Held + Idle + what is in flight is the total.
  * Without it (an older operator) the view and its split are today's. Withdraw and Start keep using the Base `split(f)`.
  */
 export function wholeMoney(f: FundingView, price: bigint | null = null): { f: FundingView; s: Split } {
   if (!f.money) return { f, s: split(f, price) }
-  const byToken = new Map<string, { token: string; amount: bigint; decimals: number; valueUsdc: bigint }>()
+  const byToken = new Map<string, { token: string; amount: bigint; decimals: number; valueUsdc: bigint; held?: true }>()
   for (const c of f.money.chains)
     for (const t of c.idle) {
-      const h = byToken.get(t.token) ?? { token: t.token, amount: 0n, decimals: t.decimals, valueUsdc: 0n }
+      const key = t.held ? `held:${t.token}` : t.token
+      const h = byToken.get(key) ?? { token: t.token, amount: 0n, decimals: t.decimals, valueUsdc: 0n, ...(t.held ? { held: true as const } : {}) }
       h.amount += BigInt(t.amount)
       h.valueUsdc += BigInt(t.valueUsdc)
-      byToken.set(t.token, h)
+      byToken.set(key, h)
     }
-  const idle = [...byToken.values()].map((h) => ({ token: h.token, amount: h.amount.toString(), decimals: h.decimals, valueUsdc: h.valueUsdc.toString() }))
+  const idle = [...byToken.values()].map((h) => ({ token: h.token, amount: h.amount.toString(), decimals: h.decimals, valueUsdc: h.valueUsdc.toString(), ...(h.held ? { held: true as const } : {}) }))
   const whole: FundingView = {
     ...f,
     idle,
     usdc: (byToken.get('USDC')?.amount ?? 0n).toString(),
-    cbbtc: (byToken.get('cbBTC')?.amount ?? 0n).toString(),
+    cbbtc: ((byToken.get('cbBTC')?.amount ?? 0n) + (byToken.get('held:cbBTC')?.amount ?? 0n)).toString(),
     positions: f.money.chains.flatMap((c) => c.positions),
   }
   return { f: whole, s: split(whole, price) }

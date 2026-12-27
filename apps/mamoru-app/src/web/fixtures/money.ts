@@ -238,6 +238,50 @@ export function dashboardV23TwoVaults(now: number = Date.now()): FundingView {
   return { ...f, positions: [...f.positions, aave], money: { ...f.money!, chains, totalUsdc: (BigInt(f.money!.totalUsdc) + 2_150_000n).toString() } }
 }
 
+/**
+ * otto/mamoru#618 (spec 020 H-15): an account on `70 / 30`: 7,000 USDC in the vault and 0.03 cbBTC worth 3,000, held on
+ * purpose, with 12.40 USDC on its way to the vault.
+ */
+export function dashboardHeld(now: number = Date.now()): FundingView {
+  const vault = {
+    tokenId: 'vault:gtUSDCp', pool: 'vault:gtUSDCp', liquidity: '6600000000000000000000', inRange: true, amountUsdc: '7000000000', amountCbbtc: '0', valueUsdc: '7000000000',
+    amounts: [{ token: 'USDC', amount: '7000000000', decimals: 6, valueUsdc: '7000000000' }],
+    vault: { name: 'vault:gtUSDCp', label: 'Morpho · Gauntlet USDC Prime', shares: '6600000000000000000000', withdrawableUsdc: '7000000000' },
+  } satisfies FundingView['positions'][number]
+  const idle = [
+    { token: 'USDC', amount: '12400000', decimals: 6, valueUsdc: '12400000' },
+    { token: 'cbBTC', amount: '3000000', decimals: 8, valueUsdc: '3000000000', held: true as const },
+  ]
+  const base: MoneyChain = { ...baseChain(now, 12_400_000n), idle, positions: [{ ...vault, chainId: 8453 }], totalUsdc: '10012400000' }
+  return {
+    address: FIXTURE_ADDRESS, deployed: true, block: 36_000_000, eth: '0', cbbtc: '3000000', gasReserveWei: '300000000000000', active: true, capUsdc: '15000000000',
+    engine: { placing: false, nextReviewAt: at(now, 40) },
+    approval: { validUntil: 2_000_000_000, renewDue: false, expired: false, policyId: 'conservador-live-v9' },
+    usdc: '12400000', idle, positions: [vault],
+    money: { totalUsdc: '10012400000', complete: true, chains: [base], inFlight: [] },
+  }
+}
+
+/**
+ * otto/mamoru#618 (spec 020 HB-22, spec 019 ST-15): the history of that account. The change to `70 / 30` (the owner's
+ * transaction, the vault's part, the buy), then a deposit and the buy that followed it, an entry of its own.
+ */
+export function heldOps(now: number = Date.now()): OpView[] {
+  const TX = (n: number) => `0x${n.toString(16).padStart(64, '0')}` as Hex0x
+  const t = (min: number) => new Date(now - min * 60_000).toISOString()
+  const BTC = 'pool:USDC/cbBTC/500'
+  const VAULT = 'vault:gtUSDCp'
+  const choice = { id: 11, strategy: 'policy' as const, done: true as const }
+  const facts = (min: number, gasUsdc: string) => ({ at: t(min), gasWei: '1', gasUsdc, fees: [] })
+  return [
+    { opId: 'eng-9-1-op-45-enter_swap', kind: 'enter', state: 'confirmed', step: 'enter_swap', hold: true, pool: BTC, tokenIn: 'USDC', tokenOut: 'cbBTC', amountIn: '30000000', amountOut: '30010', txHash: TX(45), block: 145, updatedAt: t(5), facts: { ...facts(5, '9000'), swap: { token: 'cbBTC', quoted: '30010', executed: '30000', usdc: '10000' } } },
+    { opId: `dep-${TX(44)}-1`, kind: 'deposit', state: 'confirmed', amountUsdc: '100000000', from: `0x5a7e${'0'.repeat(34)}3f` as Hex0x, txHash: TX(44), block: 144, updatedAt: t(9) },
+    { opId: 'eng-9-1-op-43-enter_swap', kind: 'enter', state: 'confirmed', step: 'enter_swap', hold: true, choice, pool: BTC, tokenIn: 'USDC', tokenOut: 'cbBTC', amountIn: '2970000000', amountOut: '2971000', txHash: TX(43), block: 143, updatedAt: t(50), facts: { ...facts(50, '9000'), swap: { token: 'cbBTC', quoted: '2971000', executed: '2970000', usdc: '1000000' } } },
+    { opId: 'eng-9-1-op-42-vault_redeem', kind: 'reduce', state: 'confirmed', step: 'vault_redeem', hold: true, choice, pool: VAULT, tokenIn: VAULT, tokenOut: 'USDC', amountIn: '2800000000000000000000', amountOut: '2970000000', txHash: TX(42), block: 142, updatedAt: t(51), facts: facts(51, '7000') },
+    { opId: 'own-12-renew', kind: 'renew', state: 'confirmed', strategyMove: true, choice, txHash: TX(41), block: 141, updatedAt: t(55), facts: facts(55, '0') },
+  ]
+}
+
 export const V23_TWO_VAULT_POOLS = [{ pool: 'vault:waBasUSDC', earnedUsd: 0, aprPct: 2.5 }]
 
 /** otto/mamoru#469: the per-pool earnings and savings of the v23 account, as GET .../vs-idle returns them. */

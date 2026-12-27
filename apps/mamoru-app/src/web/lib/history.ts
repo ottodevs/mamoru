@@ -99,6 +99,20 @@ function moveDetail(why: OpView['why']): string | null {
   return null
 }
 
+/**
+ * otto/mamoru#618 (spec 020 HB-22): "Bought 0.0003 cbBTC with 30.00 USDC", "Sold 0.0003 cbBTC for 30.00 USDC". What came in is
+ * the receipt's once it was read, the quote until then; the quote is not said to be what was received.
+ */
+export function holdSwapLine(op: OpView): string | null {
+  if (!op.hold || stepOf(op) !== 'enter_swap' || !op.tokenIn || !op.tokenOut || !op.amountIn) return null
+  const done = op.state === 'confirmed'
+  const got = op.facts?.swap?.executed ?? op.amountOut
+  const about = op.facts?.swap?.executed ? '' : 'about '
+  const amount = (raw: string, token: string) => (token === 'USDC' ? `${usd(raw)} USDC` : formatAmount(raw, token))
+  if (op.tokenIn === 'USDC') return `${done ? 'Bought' : 'Buying'} ${got ? `${about}${amount(got, op.tokenOut)}` : op.tokenOut} with ${amount(op.amountIn, 'USDC')}`
+  return `${done ? 'Sold' : 'Selling'} ${amount(op.amountIn, op.tokenIn)}${got ? ` for ${about}${amount(got, op.tokenOut)}` : ''}`
+}
+
 function opRow(op: OpView, all: readonly OpView[], chainName: string): HistoryRow {
   const step = stepOf(op)
   const bucket = bucketOfOp(op)
@@ -130,7 +144,10 @@ function opRow(op: OpView, all: readonly OpView[], chainName: string): HistoryRo
     const detail = op.savings ? `${savedFrom(op, all)} · into ${vaultName(op.pool)}` : `USDC vault · ${proto ? `${proto} · ` : ''}Base`
     return { ...row, text: opLine(op), detail, usdc: amount(op.amountIn, op.savings ? '+' : '') }
   }
-  if (step === 'vault_redeem') return { ...row, text: opLine(op), detail: 'back to your mix', usdc: amount(op.amountOut, '') }
+  // otto/mamoru#618: a buy of the held token after a deposit is an entry of its own, and so is the vault redeem that pays it.
+  const held = holdSwapLine(op)
+  if (held) return { ...row, bucket: 'account', text: held, detail: chainName, usdc: amount(op.tokenIn === 'USDC' ? op.amountIn : (op.facts?.swap?.executed ?? op.amountOut), '') }
+  if (step === 'vault_redeem') return { ...row, text: opLine(op), detail: op.hold ? 'to buy bitcoin' : 'back to your mix', usdc: amount(op.amountOut, '') }
   if (step === 'harvest') {
     const fees = feesOf(op)
     return { ...row, text: opLine(op), detail: collected(op), usdc: fees !== null && fees > 0n ? { amount: fees.toString(), sign: '+' } : null }
@@ -149,6 +166,10 @@ export function changeLine(c: StrategyChange): string {
 export function changeStepLine(op: OpView): string {
   const done = op.state === 'confirmed'
   const step = stepOf(op)
+  // otto/mamoru#618: the owner's transaction, the first step of a change to `70 / 30`.
+  if (op.strategyMove) return `${done ? 'Approved' : 'Approving'} ${STRATEGY.policy}`
+  const held = holdSwapLine(op)
+  if (held) return held
   if (step === 'reduce' && op.pool) return `${done ? 'Took' : 'Taking'} capital out of ${pairOf(op.pool)}`
   if (step === 'enter_swap' && op.tokenIn && op.tokenOut && op.amountIn && op.amountOut) {
     const got = op.facts?.swap?.executed
@@ -195,7 +216,7 @@ export function historyRows(ops: readonly OpView[], opts: { chainName?: string; 
     }
     const op = e.op
     const step = stepOf(op)
-    if (!owner(op) && step && INTERNAL.has(step)) continue
+    if (!owner(op) && step && INTERNAL.has(step) && !holdSwapLine(op)) continue
     rows.push(opRow(op, ops, chainName))
   }
   return rows

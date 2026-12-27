@@ -34,7 +34,7 @@ export function errorText(e: unknown): string {
 }
 
 export type OwnerKind = 'activate' | 'transfer' | 'stop' | 'renew'
-type Prepared = { tx: OwnerTxToSign; reduce?: TransferPlan['reduce']; receive?: TransferPlan['receive']; divergence?: TransferPlan['divergence'] }
+type Prepared = { tx: OwnerTxToSign; reduce?: TransferPlan['reduce']; receive?: TransferPlan['receive']; divergence?: TransferPlan['divergence']; held?: TransferPlan['held'] }
 
 const SUBMIT: Record<OwnerKind, (api: ApiClient) => ApiClient['activate']> = {
   activate: (api) => api.activate,
@@ -43,7 +43,7 @@ const SUBMIT: Record<OwnerKind, (api: ApiClient) => ApiClient['activate']> = {
   renew: (api) => api.renew,
 }
 
-const toPrepared = (plan: TransferPlan): Prepared => ({ tx: plan.ownerTx, reduce: plan.reduce, receive: plan.receive, divergence: plan.divergence })
+const toPrepared = (plan: TransferPlan): Prepared => ({ tx: plan.ownerTx, reduce: plan.reduce, receive: plan.receive, divergence: plan.divergence, held: plan.held })
 
 /**
  * otto/mamoru#155 (security review on 1c54819): the only thing ever allowed out of `accept` and into the submit
@@ -58,6 +58,13 @@ export function withAcceptance(sig: OwnerSignature, accept?: Pick<OwnerSignature
   const acceptDivergence = (accept as { acceptDivergence?: OwnerSignature['acceptDivergence'] } | null | undefined)?.acceptDivergence
   return acceptDivergence ? { ...sig, acceptDivergence } : sig
 }
+
+/**
+ * A withdrawal refused because what the owner reviewed is no longer what it would do: the price moved past the accepted
+ * quote, or (otto/mamoru#618, spec 020 HB-14) the engine bought or sold held bitcoin meanwhile. Nothing was sent: the review
+ * shows the new numbers.
+ */
+export const planIsStale = (e: unknown): boolean => e instanceof ApiRequestError && (e.code === 'PRICE_DIVERGENCE_STALE' || e.code === 'HOLD_STALE')
 
 /**
  * otto/mamoru#155: what `approve()`'s catch does on a 409 PRICE_DIVERGENCE_STALE (the owner's accepted quote
@@ -195,7 +202,7 @@ export function useOwnerAction(accountKey: string | undefined, kind: OwnerKind, 
         // otto/mamoru#155: the accepted quote went stale between prepare and this submit. Never refused and
         // never executed at a worse price than what was shown; never left submittable on the old numbers
         // either. See recoverFromStaleDivergence for exactly what "cleared first" means here.
-        if (kind === 'transfer' && e instanceof ApiRequestError && e.code === 'PRICE_DIVERGENCE_STALE' && lastTransferBody.current) {
+        if (kind === 'transfer' && planIsStale(e) && lastTransferBody.current) {
           await recoverFromStaleDivergence(accountKey, lastTransferBody.current, api.transferPrepare, setPrepared, setError)
           return null
         }

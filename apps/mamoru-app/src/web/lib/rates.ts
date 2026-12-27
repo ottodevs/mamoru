@@ -1,4 +1,4 @@
-import type { ApyView, FundingView, WorkedView } from '@mamoru/domain'
+import { HOLD_SAMPLE, type ApyView, type FundingView, type WorkedView } from '@mamoru/domain'
 import { POLICIES, type BucketId } from '@mamoru/policy'
 import { registries } from '@mamoru/registry'
 import { cbbtcToUsdc, DUST_USDC, MIN_ENTRY_USDC, type Split } from './money.ts'
@@ -46,7 +46,7 @@ export type PositionRate = {
   valueUsdc: bigint | null
   /** Tokens of this position with no USDC price in the view; empty when the value is known. */
   unpriced: string[]
-  /** Share of working capital, 0..100; null when any position cannot be valued (a share of a partial total would be wrong). */
+  /** Share of working capital, a token held on purpose included, 0..100; null when any position cannot be valued (a share of a partial total would be wrong). */
   sharePct: number | null
   /** otto/mamoru#216: share of the whole account (`totalUsdc`), 0..100; null without a total or a value. */
   accountPct: number | null
@@ -86,7 +86,9 @@ export function positionRates(f: FundingView, apy: ApyView | undefined, price: b
   const valued = f.positions.map((p) => valueOf(p, price))
   const values = valued.map((v) => v.value)
   const known = values.every((v) => v !== null)
-  const total = known ? values.reduce<bigint>((a, v) => a + v!, 0n) : 0n
+  // otto/mamoru#618: a token held on purpose is a row of the same list, so the shares count it.
+  const held = (f.idle ?? []).reduce((a, t) => a + (t.held ? BigInt(t.valueUsdc) : 0n), 0n)
+  const total = known ? values.reduce<bigint>((a, v) => a + v!, held) : 0n
   return f.positions.map((p, i) => {
     const chainId = (p as { chainId?: number }).chainId
     // otto/mamoru#210: a vault row is rated under its own registry name.
@@ -217,6 +219,7 @@ export const MONTH_S = 30 * DAY_S
  * rate, the figure leaves it out and names it (`unrated`, otto/mamoru#363): n/a only when none of them has a rate.
  * The fallback for an empty measured window is deliberate (otto/mamoru#343, review r3): a new position is sampled
  * within one cron tick, and n/a in that gap is what product asked to avoid.
+ * otto/mamoru#618 (spec 020 HB-20): a token held on purpose is capital in place that earns nothing, so it counts at 0 %.
  */
 export function workedRate(f: FundingView, worked: WorkedView['day'] | null | undefined, apy: ApyView | undefined, pick: 'currentPct' | 'monthlyPct', windowS: number, price: bigint | null = null, otherChain = false, otherMeasured = false): AccountRate {
   if (!apy) return { pct: null, gap: 'loading', covered: 0, of: 0 }
@@ -239,6 +242,7 @@ export function workedRate(f: FundingView, worked: WorkedView['day'] | null | un
     if (value === null || !name) return { pct: null, gap: 'no-value', covered: 0, of: 0 }
     if (value > 0n) add(name, Number(value) * windowS)
   }
+  if (!fromLedger) for (const t of f.idle ?? []) if (t.held && BigInt(t.valueUsdc) > 0n) add(`${HOLD_SAMPLE}${t.token}`, Number(t.valueUsdc) * windowS)
   if (otherMeasured) baseOnly = false
   const of = weights.size
   if (of === 0) return { pct: null, gap: 'no-positions', covered: 0, of: 0 }
@@ -248,7 +252,7 @@ export function workedRate(f: FundingView, worked: WorkedView['day'] | null | un
   const unrated: string[] = []
   let wOut = 0
   for (const [pool, wi] of weights) {
-    const rate = apy.byPool?.find((b) => b.pool === pool)?.[pick] ?? null
+    const rate = pool.startsWith(HOLD_SAMPLE) ? 0 : (apy.byPool?.find((b) => b.pool === pool)?.[pick] ?? null)
     if (rate === null) {
       unrated.push(pool)
       wOut += wi

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { OpView } from '@mamoru/domain'
-import { strategyOps } from '../../src/web/fixtures/money.ts'
+import { heldOps, strategyOps } from '../../src/web/fixtures/money.ts'
 import { changeStepLine, historyRows } from '../../src/web/lib/history.ts'
 import { opLine } from '../../src/web/lib/ops.ts'
 import { progressLine } from '../../src/web/lib/positions.ts'
@@ -159,5 +159,34 @@ describe('a change of strategy (otto/mamoru#617, spec 019 S-09)', () => {
     const swap = op({ opId: 'eng-1-1-op-9-enter_swap', kind: 'enter', step: 'enter_swap', pool: 'pool:USDC/cbBTC/500', tokenIn: 'cbBTC', tokenOut: 'USDC', amountIn: '1000000' })
     expect(changeStepLine(swap)).toBe('Swapped 0.01 cbBTC to USDC')
     expect(changeStepLine(op({ opId: 'eng-1-1-op-9-reduce', kind: 'reduce', step: 'reduce', state: 'submitted', pool: 'pool:USDC/cbBTC/500' }))).toBe('Taking capital out of USDC/cbBTC')
+  })
+})
+
+describe('70 / 30 (otto/mamoru#618, spec 020 HB-22, spec 019 ST-15)', () => {
+  const NOW = Date.parse(at(60))
+  const all = historyRows(heldOps(NOW), { chainName: 'Base', now: NOW })
+
+  test('a buy after a deposit is an entry of its own; the change is one entry whose first step is what the owner signed', () => {
+    expect(all.map((r) => [r.bucket, r.text, r.tone])).toEqual([
+      ['account', 'Bought 0.0003 cbBTC with 30.00 USDC', 'done'],
+      ['account', 'Added 100.00 USDC from 0x5a7e…003f', 'done'],
+      ['account', 'Changed strategy to 70 / 30', 'done'],
+    ])
+    expect(all[0]).toMatchObject({ usdc: { amount: '30000000', sign: '' }, txHash: TX(45) })
+    expect(all[2]!.steps).toEqual(['1 of 3 · Approved 70 / 30', '2 of 3 · Took 2,970.00 USDC out of Morpho vault', '3 of 3 · Bought 0.0297 cbBTC with 2,970.00 USDC'])
+  })
+
+  test('until the receipt is read the amount is the quote, and says about; a sale names both sides', () => {
+    const buy = heldOps(NOW)[0]!
+    expect(rows([{ ...buy, facts: undefined }])[0]!.text).toBe('Bought about 0.0003001 cbBTC with 30.00 USDC')
+    expect(rows([{ ...buy, facts: undefined, state: 'submitted' }])[0]!).toMatchObject({ text: 'Buying about 0.0003001 cbBTC with 30.00 USDC', tone: 'pending' })
+    const sale = { ...buy, tokenIn: 'cbBTC', tokenOut: 'USDC', amountIn: '30000', amountOut: '30100000', facts: undefined }
+    expect(rows([sale])[0]!).toMatchObject({ text: 'Sold 0.0003 cbBTC for about 30.10 USDC', usdc: { amount: '30100000', sign: '' } })
+  })
+
+  test('the vault redeem that pays a later buy says what it is for; any other swap of the engine stays out of History', () => {
+    const [buy, , , redeem] = heldOps(NOW)
+    expect(rows([{ ...redeem!, choice: undefined }])[0]!).toMatchObject({ bucket: 'stable', detail: 'to buy bitcoin' })
+    expect(rows([{ ...buy!, hold: undefined }])).toEqual([])
   })
 })
