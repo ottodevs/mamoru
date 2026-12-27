@@ -17,8 +17,8 @@ const quoteOf = (sats: bigint) => {
 /** `world` with what a prepare reads: the Safe's balances, a pool that quotes, and `hold` keeping what it is asked to sign. */
 function purse(over: Parameters<typeof world>[0] = {}) {
   const w = world(over)
-  const has = { usdc: 0n, btc: 0n, weth: 0n, vault: 10_000n * U, pays: undefined as bigint | undefined, twap: BTC.tick, quotes: 0 }
-  type Signed = { kind: string; calls: { to: string; data: `0x${string}` }[]; summary: string[]; held?: { mode: string; after: string | null }; meta?: { amountUsdc: string; holdOut?: { due: string; fresh?: string } }; tx: { nonce: bigint }; revokeOnly?: boolean }
+  const has = { usdc: 0n, btc: 0n, weth: 0n, vault: 10_000n * U, unread: false, pays: undefined as bigint | undefined, twap: BTC.tick, quotes: 0 }
+  type Signed = { kind: string; calls: { to: string; data: `0x${string}` }[]; summary: string[]; held?: { mode: string; after: string | null }; meta?: { amountUsdc: string; holdOut?: { due: string; fresh?: string; through?: number } }; tx: { nonce: bigint }; revokeOnly?: boolean }
   let signed: Signed | undefined
   const o = w.op as unknown as Record<string, unknown> & { client: { readContract: (c: { functionName: string; args?: readonly unknown[] }) => Promise<unknown>; getBlock?: unknown; getCode?: unknown } }
   const base = o.client.readContract
@@ -36,7 +36,8 @@ function purse(over: Parameters<typeof world>[0] = {}) {
     return {
       block: BigInt(w.now()), deployed: true, eth: 0n, usdc: has.usdc, sqrtPriceX96: BTC.sqrtPriceX96, tick: BTC.tick, tokens: { USDC: has.usdc, cbBTC: has.btc, WETH: has.weth, USDT: 0n },
       prices: Object.fromEntries([BTC, WETH].map((p) => [p.name, { sqrtPriceX96: p.sqrtPriceX96, tick: p.tick }])), positions: [],
-      vaults: assets ? [{ name: 'vault:gtUSDCp', shares: assets * 10n ** 12n, assets, maxWithdraw: max, maxRedeem: max * 10n ** 12n }] : [],
+      ...(has.unread ? { vaultsUnread: ['vault:gtUSDCp'] } : {}),
+      vaults: assets && !has.unread ? [{ name: 'vault:gtUSDCp', shares: assets * 10n ** 12n, assets, maxWithdraw: max, maxRedeem: max * 10n ** 12n }] : [],
     }
   }
   Object.assign(o, {
@@ -158,7 +159,7 @@ describe('a withdrawal (H-06)', () => {
     w.has.usdc = 10_000n * U
     const p = await w.withdraw(10_000n)
     expect(p.sats).toBe(0n)
-    expect(p.out).toEqual({ due: '0', fresh: (10_000n * U).toString() })
+    expect(p.out).toEqual({ due: '0', fresh: (10_000n * U).toString(), through: 120 })
     w.land()
     w.has.usdc = 0n
     // A second one before that deposit is counted takes nothing from it: it is split.
@@ -178,7 +179,7 @@ describe('a withdrawal (H-06)', () => {
     w.has.usdc = 10_000n * U
     const p = await w.withdraw(10_000n)
     expect(p.sats).toBe(0n)
-    expect(p.out).toEqual({ due: '0', fresh: (10_000n * U).toString() })
+    expect(p.out).toEqual({ due: '0', fresh: (10_000n * U).toString(), through: 120 })
     // Still not read when it is sent: nothing to compare it with.
     expect(await w.moved()).toBeNull()
     w.land()
@@ -230,6 +231,14 @@ describe('a withdrawal (H-06)', () => {
     said.stop()
     expect([p.sats, p.out, p.signed.held?.mode]).toEqual([0n, undefined, 'last'])
     expect(w.acc.holdBook?.doubt?.why).toContain('over the 1515.00')
+    expect(await w.moved()).toBeNull()
+  })
+  test('a vault that does not answer says nothing of the book', async () => {
+    const w = await after(0)
+    w.has.usdc = 5_000n * U
+    w.has.unread = true
+    const p = await w.withdraw(2_000n)
+    expect([p.sats, p.signed.held?.mode, w.acc.holdBook?.doubt]).toEqual([0n, 'split', undefined])
     expect(await w.moved()).toBeNull()
   })
   test('what waits on the Safe for a buy is no deposit, read or not', async () => {

@@ -146,6 +146,9 @@ describe('deposits (HB-13, H-05)', () => {
     const w = out(108, 0, { holdOut: { due: '0', fresh: usd(1_000) } })
     expect(freshDeposits(open(), [dep(130, 1_000)], [w], 140n)).toBe(1_000n * U)
     expect(countDeposits(open(), [dep(130, 1_000)], [w], 140n, 3_000, NOW).added).toEqual([{ block: 140, amount: usd(300) }])
+    // Nor one that came in while it was signed and sent.
+    const late = out(108, 0, { holdOut: { due: '0', fresh: usd(1_000), through: 104 } })
+    expect(countDeposits(open(), [dep(106, 1_000)], [late], 140n, 3_000, NOW).added).toEqual([{ block: 140, amount: usd(300) }])
     // Nor what is left of it after a count that covered part.
     const a = countDeposits(open(), [dep(105, 400)], [w], 120n, 3_000, NOW)
     expect([a.added, a.netted]).toEqual([[], undefined])
@@ -170,6 +173,8 @@ describe('the wait on the Safe (HB-11)', () => {
     expect(holdWaits(few, [], 130, 1_000).open.waits?.after).toBe('open@100')
     const one = countDeposits(open({ due: usd(300) }), [dep(110, 1_000), dep(111, 1)], [], 120n, 3_000, NOW)
     expect(holdWaits(one, [], 130, 1_000).open.waits?.after).toBe('added@120')
+    // What was waiting is what there was at that block: a cut after it changes nothing of that.
+    expect(countDeposits(open({ due: usd(300), cuts: [{ block: 125, due: usd(100) }] }), [dep(110, 600)], [], 120n, 3_000, NOW).added).toEqual([{ block: 120, amount: usd(180) }])
     // A redeem that funds the next buy starts it again.
     const redeem = at({ opId: 'eng-1-1-r2-vault_redeem', block: 140, hold: true })
     const b = holdWaits(a.open, [redeem], 141, 1_000 + 2 * HOLD_WAIT_SECONDS)
@@ -199,6 +204,9 @@ describe('the book', () => {
   test('a stored book with a part that is null or of another shape cannot be read', () => {
     expect(readableBook(book)).toBe(true)
     for (const x of [null, { ...book, open: null }, { ...book, signers: ['10'] }, { ...book, signers: {} }, { ...book, signers: [null] }]) expect(readableBook(x)).toBe(false)
+    const signer = { nonce: '10', hash: '0xaa', at: NOW }
+    for (const ran of [undefined, true]) expect(readableBook({ ...book, signers: [{ ...signer, ran }] })).toBe(true)
+    for (const ran of ['false', 0, false, null]) expect(readableBook({ ...book, signers: [{ ...signer, ran }] })).toBe(false)
   })
   test('what is on its way: an unread owner op until its nonce is taken, an unsent one for a day', () => {
     const lost = out(0, 0, { state: 'failed', code: 'OWNER_TX_ERROR', block: undefined, safeNonce: '4' })

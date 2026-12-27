@@ -90,7 +90,7 @@ withdraws, stops or chooses `100% vault`.
 - **HB-13** **A deposit is split 70 / 30 as it arrives; what was there is not touched.** 30 % of each deposit goes to `due` and the rest
   to the vault. Deposits are counted by whole block ranges, 10 minutes deep and with no unsettled operation in them, from the
   mark on; the mark and the sum are written together. A transfer at or below the mark never counts, whenever it is seen.
-  What a withdrawal took from a deposit not counted yet (HB-14) comes off it once, when both are in, and never off one that came after it.
+  What a withdrawal took from a deposit not counted yet (HB-14) comes off it once, when both are in, and never off one that came in after it was prepared.
   No deposit is counted while an operation of the account is unsettled, a withdrawal and a Stop too. Harvested fees are not deposits.
   With idle USDC above the vault's floor, the review reads the deposits before it places it. What the scan skipped goes to the vault whole.
   A scan that does not answer in ten seconds holds no review back: the money goes to the vault, and the buy is paid from there once the deposit is counted.

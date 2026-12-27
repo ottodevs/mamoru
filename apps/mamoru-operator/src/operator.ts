@@ -77,7 +77,7 @@ import { scoped } from './rpc-scope.ts'
 import { bridgeLeftOf } from './bridge-left.ts'
 import { SpendHold, SPEND_HOLD_PROBE_MS, isSpend, spendDenialOf } from './window-hold.ts'
 import { clampHarvested, harvestedOf } from './harvested.ts'
-import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, holdWaits, inTheWay, lastHoldOp, movedSince, readableBook, safeAtOf, splitWithdrawal, unknownOp, unreadOwner, UNREAD_MS, unsettledOps, type Counters, type HoldBook, type HoldOut, type HoldSeen, type SafeAt } from './hold-book.ts'
+import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, holdWaits, inTheWay, lastHoldOp, movedSince, readableBook, safeAtOf, splitWithdrawal, takenNonces, unknownOp, unreadOwner, UNREAD_MS, unsettledOps, type Counters, type HoldBook, type HoldOut, type HoldSeen, type SafeAt } from './hold-book.ts'
 import { clampSavings, clipBooks, SAVINGS_ASSET, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsOut, type VaultRead } from './savings.ts'
 import { DEFAULT_SPONSOR, RESERVE_REFILLS_PER_DAY, SPONSOR_WINDOW_MS, activationRefusal, refillRefusal, monadSponsor, boundedSponsor, recentSponsored, sponsorRefusal, type SponsoredKind, type SponsorEntry, type SponsorPolicy } from './sponsorship.ts'
 import type { AccountState, ArmedActivation, RemoteSafeRecord, StateStore, StoredGrant, StoredOp } from './state.ts'
@@ -4089,14 +4089,16 @@ export class Operator {
 
   /**
    * HB-17: whether a change of signers whose outcome nobody read may be what took a Safe nonce under `nonce`. Its receipt is
-   * asked by its hash; one not found in UNREAD_MS from when it was sent is let go, and unknownOp asks what took the nonce.
+   * asked by its hash. One not found is let go when something else is known to have taken its nonce, or UNREAD_MS after the
+   * first look past it, and then unknownOp asks what took the nonce.
    */
   private async signersUnread(acc: AccountState, nonce: string): Promise<boolean> {
     const open = () => (acc.holdBook?.signers ?? []).filter((s) => !s.ran && BigInt(s.nonce) < BigInt(nonce))
     for (const s of open()) {
       const receipt = await this.receiptOf(s.hash as Hex)
       if (receipt) this.settleSigner(acc, s.hash, receipt.status === 'success')
-      else if (Date.now() - s.at > UNREAD_MS) this.settleSigner(acc, s.hash, false)
+      else if (takenNonces(acc.ops, safeAtOf(nonce, acc.holdBook)).has(s.nonce) || (s.pastAt !== undefined && Date.now() - s.pastAt > UNREAD_MS)) this.settleSigner(acc, s.hash, false)
+      else if (s.pastAt === undefined) this.setHoldBook(acc, { ...acc.holdBook!, signers: acc.holdBook!.signers!.map((x) => (x.hash === s.hash ? { ...x, pastAt: Date.now() } : x)) })
     }
     return open().length > 0
   }
@@ -6725,7 +6727,7 @@ export class Operator {
         if (sale ?? all) swaps = [(sale ?? all)!]
       }
       const sold = swaps.reduce((s, x) => s + x.amountOutMinimum, 0n)
-      const holdOut = split && { due: split.due.toString(), ...(split.fresh > 0n ? { fresh: split.fresh.toString() } : {}) }
+      const holdOut = split && { due: split.due.toString(), ...(split.fresh > 0n ? { fresh: split.fresh.toString(), through: Number(r.block) } : {}) }
       // otto/mamoru#210: the stables bucket's vaults pay first (no swap, no price risk); positions only for what they cannot.
       let vaultExits: VaultExit[] = []
       let fromVaults = 0n
@@ -6975,10 +6977,11 @@ export class Operator {
     }, 0n)
     const placed = this.sizingPositions(acc, r).reduce((s, p) => s + positionUsdc(p, r.prices[p.pool]!.sqrtPriceX96, this.cfg.registry), 0n)
     const rest = paying + idle + placed
-    // HB-10: as before a buy, never over its share of the rest (1 % for rounding), and no more than there is to pay it.
+    // HB-10: as before a buy, never over its share of the rest (1 % for rounding), and no more than there is to pay it. A
+    // vault that did not answer is missing from the rest: that says nothing of the book.
     const left = dueOf(open, acc.ops, Number(r.block))
     const most = (rest * BigInt(rule.shareBps) * 101n) / 1_000_000n
-    if (left > most) {
+    if (left > most && !r.vaultsUnread?.length) {
       this.doubtHold(acc, `${fmtUsdc(left)} USDC left to buy, over the ${fmtUsdc(most)} the rest of the account allows`)
       return last
     }
