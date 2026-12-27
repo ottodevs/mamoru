@@ -3,7 +3,7 @@ import { convertKey, isManaged, positionValue, vaultRedeemOf } from '../rerange/
 import { grantKeyFor, type HoldRule, type PolicyVersion } from '@mamoru/policy'
 import { sqrtRatioAtTick } from '@mamoru/uniswap-v3/quote'
 import { DEFAULT_MIN_ENTRY, entryFloorOf } from '../allocate/index.ts'
-import { capRoomOf } from '../cap.ts'
+import { capRoomOf, elsewhereOf } from '../cap.ts'
 import { depthOf } from '../depth/index.ts'
 import { safeSavings } from '../enter/index.ts'
 import { ehgPreliminary, purgaIdentity, registryOf } from '../gates/index.ts'
@@ -172,6 +172,8 @@ export function holdStepOf(obs: Observation, policy: PolicyVersion, still: Reado
     const worth = (x: bigint) => inSavings(pool, hold.token, x, savings) * 10_000n > opCostInSavings(obs, savings) * BigInt(policy.harvest.costFactorBps)
     if (!worth(amount)) return NOTHING
     const value = inSavings(pool, hold.token, amount, savings)
+    // An operation of the account is on its way. A book in doubt (the other wait) sells all the same (HB-17).
+    if (obs.hold?.wait === 'DECIDE_SLOT_BUSY') return wait('DECIDE_SLOT_BUSY', value)
     if (still.has(pool.name)) return wait('DECIDE_ENTRY_PAUSED_FALL', value)
     // No more than the signed limits still let through, when the operator could read them.
     const upTo = (usdc: bigint) => (usdc >= value ? amount : (amount * usdc) / value)
@@ -216,10 +218,12 @@ export function holdStepOf(obs: Observation, policy: PolicyVersion, still: Reado
   }
   const now = placeable(obs)
   if (now >= slice) return { proposal: buy(slice), wait: null }
-  // The vaults pay only for USDC the Safe does not have. Where it has it and the cap holds it back, a redeem would bring
-  // nothing: it waits. What a redeem brings was placed already and needs no room (`cap.reinvestUsdc`).
+  // The vaults pay what the Safe cannot place, USDC over the cap too: what a redeem brings was placed already and needs no
+  // room (`cap.reinvestUsdc`), so nothing more is placed than before. With another chain unread the room is not known, and
+  // no vault is emptied for USDC the Safe may be free to place.
   const all = min(due, obs.hold.left.total, obs.hold.left.window)
-  const redeem = free < slice ? vaultRedeemOf(own, policy, stableOf(policy), all - free).proposal : null
+  const has = obs.cap && elsewhereOf(obs) === null ? free : now
+  const redeem = has < slice ? vaultRedeemOf(own, policy, stableOf(policy), all - has).proposal : null
   if (redeem && placeable(afterRedeem(obs, policy, redeem)) >= floor) return { proposal: { ...redeem, hold: true }, wait: null }
   // Nothing worth a redeem, or no liquidity in the vaults now: what the Safe has goes on its own when it is worth it.
   if (now >= floor) return { proposal: buy(now), wait: null }

@@ -1,7 +1,7 @@
 // otto/mamoru#618 (spec 020 T3): what the operator tells the engine is left to buy under `70 / 30`, review by review, and
 // what `decide` does with it. A book that is wrong buys twice, so most of this is about the ways it can be.
 import { describe, expect, test } from 'bun:test'
-import { alerts, btc, DAY, KEY, position, U, V8, V9, world } from './hold-world-618.ts'
+import { alerts, btc, DAY, KEY, position, SAFE, U, V8, V9, world } from './hold-world-618.ts'
 
 const WRONG = 'DECIDE_HOLD_BOOK_WRONG'
 
@@ -31,7 +31,7 @@ describe('opening (HB-08, HB-09)', () => {
     expect(a.p).toMatchObject({ kind: 'reduce' })
     expect(w.acc.holdBook?.open).toBeUndefined()
   })
-  test('an operation on its way, a young deposit or a look at deposits that is old: it waits (H-03)', async () => {
+  test('an operation on its way, a young deposit or a look at deposits that ended before this block: it waits (H-03)', async () => {
     const w = world()
     const sent = w.owner({ state: 'submitted', block: undefined })
     expect((await w.review()).hold).toMatchObject({ due: null })
@@ -40,7 +40,8 @@ describe('opening (HB-08, HB-09)', () => {
     w.looks.arriving = [{ block: '99', amountUsdc: (500n * U).toString(), txHash: '0x1' }]
     expect((await w.review()).hold).toMatchObject({ due: null })
     w.looks.arriving = []
-    w.op.watchDeposits = (async () => { w.looks.okAt = 0 }) as never
+    w.at(101)
+    w.op.watchDeposits = (async () => { w.looks.okBlock = 100n }) as never
     expect((await w.review()).hold).toMatchObject({ due: null })
   })
   test('a look at deposits with no answer holds no review back: nothing is fixed, and what is idle goes to the vault', async () => {
@@ -48,7 +49,6 @@ describe('opening (HB-08, HB-09)', () => {
     const slow = w.op as unknown as { holdDepositWaitMs: number }
     slow.holdDepositWaitMs = 20
     const look = w.op.watchDeposits
-    w.looks.okAt = 0
     w.op.watchDeposits = (() => new Promise<void>(() => {})) as never
     expect((await w.review()).hold).toMatchObject({ due: null })
     expect(w.acc.holdBook?.open).toBeUndefined()
@@ -115,6 +115,41 @@ describe('deposits (HB-13, H-05)', () => {
     w.engine({ usdc: 300 })
     w.at(150, 60)
     expect((await w.review({ btc: btc(3_300n), vault: 7_700n })).p).toBeNull()
+  })
+  test('a look made just before it came is made again: its part never goes to the vault first', async () => {
+    const w = await full()
+    // The last look is seconds old and ended under the block that has the deposit.
+    Object.assign(w.looks, { okAt: Date.now(), at: Date.now(), okBlock: 119n })
+    const asked: unknown[] = []
+    w.op.watchDeposits = (async (_a: unknown, _s: unknown, every: number, through: bigint) => {
+      asked.push([every, through])
+      Object.assign(w.looks, { okBlock: through, arriving: [{ block: '120', amountUsdc: (1_000n * U).toString(), txHash: '0xd120' }] })
+    }) as never
+    const a = await w.review({ usdc: 1_000n, btc: btc(3_000n), vault: 7_000n })
+    expect(asked).toEqual([[0, 120n]])
+    expect(a.p).toMatchObject({ kind: 'vault_deposit', assets: 700n * U })
+    // Read to that block already: not asked again.
+    await w.review({ usdc: 300n, btc: btc(3_000n), vault: 7_700n })
+    expect(asked).toHaveLength(1)
+  })
+  test('dust that arrives every day holds nothing out of the vault (HB-11)', async () => {
+    const w = await full()
+    w.deposit(119, 1_000)
+    w.seen(130)
+    w.at(140, 600)
+    const paused = { deposits: [{ token: 'USDC', amount: 1n, safe: false }] } as never as object
+    expect((await w.review({ ...paused, usdc: 300n, btc: btc(3_000n), vault: 7_700n })).hold).toMatchObject({ due: 300n * U, reserve: true })
+    w.deposit(150, 1)
+    w.seen(160)
+    w.at(170, DAY - 60)
+    expect((await w.review({ usdc: 301n, btc: btc(3_000n), vault: 7_700n })).hold).toMatchObject({ reserve: true })
+    w.at(180, 120)
+    expect((await w.review({ usdc: 301n, btc: btc(3_000n), vault: 7_700n })).hold).toMatchObject({ reserve: false })
+    // One as large as what waits does start its day.
+    w.deposit(185, 1_010)
+    w.seen(190)
+    w.at(200, 60)
+    expect((await w.review({ usdc: 1_311n, btc: btc(3_000n), vault: 7_700n })).hold).toMatchObject({ reserve: true })
   })
   test('one of 2 USDC goes to the vault, and its 0.60 adds up', async () => {
     const w = await full()
@@ -249,6 +284,129 @@ describe('a book that cannot be believed (HB-10, HB-17, H-13)', () => {
     said.stop()
     expect(said.of()).toEqual([])
     expect(a.p).toMatchObject({ kind: 'vault_redeem', hold: true })
+  })
+  test('a read of a block before the last operation buys nothing, and is no alert', async () => {
+    const w = world()
+    await w.review()
+    w.at(110, 30)
+    w.engine({ usdc: 1_000 })
+    // A provider that is behind: the balances of block 105 still have the 1,000.
+    w.at(105)
+    const behind = await w.review()
+    expect([behind.p, behind.hold?.wait]).toEqual([null, 'DECIDE_SLOT_BUSY'])
+    w.at(111)
+    expect((await w.review({ btc: btc(1_000n), vault: 9_000n })).hold?.due).toBe(2_000n * U)
+    expect(w.acc.holdBook?.doubt).toBeUndefined()
+  })
+  test('ops doubts it while a review reads the chain: that review buys nothing', async () => {
+    const w = world()
+    await w.review()
+    w.at(110, 30)
+    const said = alerts()
+    const client = w.op.client as { readContract: (c: { functionName: string }) => Promise<unknown> }
+    const read = client.readContract
+    client.readContract = async (c) => {
+      if (c.functionName === 'budgetLeft' && !w.acc.holdBook!.doubt) await w.op.opsHoldBook(KEY, { action: 'doubt', reason: 'restored' })
+      return read(c)
+    }
+    const r = await w.review()
+    said.stop()
+    expect([r.p, r.hold?.wait]).toEqual([null, 'DECIDE_SLOT_BUSY'])
+    expect((await w.review()).hold?.wait).toBe(WRONG)
+  })
+  test('one with a number that cannot be read: nothing is bought, one alert, and ops can clear it', async () => {
+    for (const broken of [{ due: '3,000' }, { added: undefined }, { mark: '0x64' }, { cuts: [{ block: 100, due: null }] }]) {
+      const w = world()
+      await w.review()
+      Object.assign(w.acc.holdBook!.open!, broken)
+      w.at(110, 30)
+      const said = alerts()
+      expect((await w.review()).hold?.wait).toBe(WRONG)
+      expect((await w.review()).hold?.wait).toBe(WRONG)
+      said.stop()
+      expect(said.of()).toHaveLength(1)
+      expect(said.of()[0]).toContain('it cannot be read')
+      const cleared = alerts()
+      await w.op.opsHoldBook(KEY, { action: 'clear', dueUsdc: '0', reason: 'checked' })
+      cleared.stop()
+      expect((await w.review()).hold).toBeUndefined()
+    }
+  })
+  test('an owner op nobody could read, whose nonce a second signer took: it holds nothing back', async () => {
+    const w = world()
+    await w.review()
+    w.at(110, 30)
+    w.owner({ state: 'failed', code: 'OWNER_TX_ERROR', block: undefined })
+    expect((await w.review()).hold?.wait).toBe('DECIDE_SLOT_BUSY')
+    w.acc.holdBook = { ...w.acc.holdBook!, signerNonces: ['10'] }
+    expect((await w.review()).p).toMatchObject({ kind: 'vault_redeem' })
+    expect(w.acc.holdBook?.doubt).toBeUndefined()
+  })
+  test('one that was sent and nobody found in a day holds nothing back, and still counts if it lands', async () => {
+    const w = world()
+    await w.review()
+    w.at(110, 30)
+    const lost = w.owner({ state: 'failed', code: 'OWNER_TX_ERROR', block: undefined, holdOut: { due: (500n * U).toString() } })
+    w.chain.safe--
+    lost.updatedAt = new Date(Date.now() - 23 * 3_600_000).toISOString()
+    expect((await w.review()).hold?.wait).toBe('DECIDE_SLOT_BUSY')
+    lost.updatedAt = new Date(Date.now() - 25 * 3_600_000).toISOString()
+    expect((await w.review()).p).toMatchObject({ kind: 'vault_redeem' })
+    w.chain.safe++
+    Object.assign(lost, { state: 'confirmed', block: 110 })
+    expect((await w.review()).hold?.due).toBe(2_500n * U)
+  })
+  test('`100% vault` sells nothing beside a withdrawal on its way, nor off a balance from before the last operation', async () => {
+    const w = world()
+    await w.review()
+    w.choose({ id: 6, strategy: 'vault', policyId: null })
+    w.at(110, 30)
+    const out = w.owner({ state: 'submitted', block: undefined })
+    const held = { btc: btc(3_000n), vault: 7_000n }
+    const busy = await w.review(held)
+    expect([busy.p, busy.d.holdWait?.code]).toEqual([null, 'DECIDE_SLOT_BUSY'])
+    Object.assign(out, { state: 'confirmed', block: 111 })
+    expect((await w.review(held)).p).toBeNull()
+    w.at(111)
+    expect((await w.review(held)).p).toMatchObject({ kind: 'enter_swap', tokenIn: 'cbBTC', hold: true })
+  })
+  test('a change of signers is noted when it goes out, and taken back when it reverts', async () => {
+    const w = world()
+    const o = w.op as unknown as { relayer: unknown; sendSigners(tx: object, onSigned?: () => void): Promise<unknown> }
+    const relayer = { status: 'success', sends: 0, estimate: true, send: async (_t: unknown, _a: unknown, _b: unknown, onSigned?: (h: string, n: number) => void) => {
+      if (!relayer.estimate) throw new Error('execution reverted')
+      onSigned?.('0xaa', 7)
+      relayer.sends++
+      return { hash: '0xaa', receipt: { status: relayer.status } }
+    } }
+    Object.defineProperty(w.op, 'relayer', { value: relayer })
+    // Its gas estimate failed: nothing went out, so a transaction with that nonce later is not the app's.
+    relayer.estimate = false
+    await expect(o.sendSigners({ to: SAFE })).rejects.toThrow()
+    expect(w.acc.holdBook?.signerNonces).toBeUndefined()
+    Object.assign(relayer, { estimate: true, status: 'reverted' })
+    await o.sendSigners({ to: SAFE })
+    expect(w.acc.holdBook?.signerNonces).toEqual([])
+    relayer.status = 'success'
+    let signed = 0
+    await o.sendSigners({ to: SAFE }, () => void signed++)
+    expect([w.acc.holdBook?.signerNonces, signed]).toEqual([['10'], 1])
+    // Another account, or a Safe with no book: sent as always.
+    await o.sendSigners({ to: `0x${'1'.repeat(40)}` })
+    expect(relayer.sends).toBe(3)
+  })
+  test('one whose nonce nobody can name is looked for half an hour, and then the book is in doubt', async () => {
+    const w = world()
+    await w.review()
+    w.at(110, 30)
+    const lost = w.owner({ state: 'failed', code: 'OWNER_TX_ERROR', block: undefined })
+    lost.updatedAt = new Date(Date.now() - 29 * 60_000).toISOString()
+    expect((await w.review()).hold?.wait).toBe('DECIDE_SLOT_BUSY')
+    lost.updatedAt = new Date(Date.now() - 31 * 60_000).toISOString()
+    const said = alerts()
+    expect((await w.review()).hold?.wait).toBe(WRONG)
+    said.stop()
+    expect(said.of()[0]).toContain('Safe transaction 10')
   })
   test('counters or limits that cannot be read throw: the engine buys nothing in that review', async () => {
     const { w } = await bought()

@@ -171,6 +171,54 @@ describe('a withdrawal (H-06)', () => {
     expect((await w.review({ btc: btc(3_000n), vault: 7_000n })).hold).toBeUndefined()
     expect(w.acc.holdBook?.open?.added).toEqual([])
   })
+  test('one the logs did not say in time: it leaves whole all the same, and is netted once it is read', async () => {
+    const w = await after(3_000)
+    w.op.watchDeposits = (async () => { w.looks.okBlock = 1n }) as never
+    ;(w.op as unknown as { holdDepositWaitMs: number }).holdDepositWaitMs = 20
+    w.has.usdc = 10_000n * U
+    const p = await w.withdraw(10_000n)
+    expect(p.sats).toBe(0n)
+    expect(p.out).toEqual({ due: '0', fresh: (10_000n * U).toString() })
+    // Still not read when it is sent: nothing to compare it with.
+    expect(await w.moved()).toBeNull()
+    w.land()
+    w.has.usdc = 0n
+    w.op.watchDeposits = (async (_a: unknown, _s: unknown, _e: number, through: bigint) => { w.looks.okBlock = through }) as never
+    w.deposit(115, 10_000)
+    w.seen(400)
+    w.at(500, 700)
+    expect((await w.review({ btc: btc(3_000n), vault: 7_000n })).hold).toBeUndefined()
+    expect(w.acc.holdBook?.open?.added).toEqual([])
+  })
+  test('what waits on the Safe for a buy is no deposit, read or not', async () => {
+    const w = await after(1_000)
+    w.op.watchDeposits = (async () => { w.looks.okBlock = 1n }) as never
+    ;(w.op as unknown as { holdDepositWaitMs: number }).holdDepositWaitMs = 20
+    w.has.usdc = 2_000n * U
+    w.has.vault = 7_000n * U
+    const { out } = await w.withdraw(2_000n)
+    expect(out?.fresh).toBeUndefined()
+    expect(Number(out!.due) / 1e6).toBeCloseTo(600, 2)
+  })
+  test('the TWAP cannot be read: nothing is prepared, and it can be tried again', async () => {
+    const w = await after(3_000)
+    const client = w.op.client as { readContract: (c: { functionName: string }) => Promise<unknown> }
+    const read = client.readContract
+    client.readContract = async (c) => {
+      if (c.functionName === 'observe') throw new Error('rpc down')
+      return read(c)
+    }
+    const said = alerts()
+    await expect(w.withdraw(2_000n)).rejects.toMatchObject({ status: 503, code: 'PRICE_UNAVAILABLE' })
+    said.stop()
+  })
+  test('a small sale the pool did not quote is no reason to sell all of it (HB-15)', async () => {
+    const w = await after(3_000)
+    const v3 = (w.op as unknown as { v3: { quoteExactInputSingle: (c: unknown, q: { amountIn: bigint }) => Promise<bigint> } }).v3
+    const quote = v3.quoteExactInputSingle
+    v3.quoteExactInputSingle = async (c, q) => (q.amountIn < w.has.btc / 2n ? 0n : quote(c, q))
+    await expect(w.withdraw(1_000n)).rejects.toMatchObject({ status: 503, code: 'PRICE_UNAVAILABLE' })
+  })
   test('nearly all of it goes through', async () => {
     const w = await after(3_000)
     const p = await w.withdraw(9_900n)

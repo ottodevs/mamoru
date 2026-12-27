@@ -77,8 +77,9 @@ withdraws, stops or chooses `100% vault`.
 - **HB-11** A buy is one swap, no larger than `due`, the pool inside the impact limit, the room in the cap and what is left of both signed
   limits as the contract counts them, behind the price gates of every swap. It waits while an operation of the engine or of the owner is unsettled:
   one that is not on chain stays so until another with its nonce is, or it can no longer execute.
-  USDC that comes out of a vault or an emptied pool needs no room in the cap: it was placed already. If the Safe is short of USDC the vaults pay first, only for a swap that would pass its gates in that same review. The USDC of
-  `due` is reserved for a day from when it is on the Safe; after that it goes to the vault and `due` waits. What a deposit brings is reserved only
+  USDC that comes out of a vault or an emptied pool needs no room in the cap: it was placed already. If the Safe is short of USDC the vaults pay first, all that `due` needs and the limits let through, only for a swap that would pass its gates in that same review.
+  USDC on the Safe above the cap pays no buy: the vaults do. The USDC of
+  `due` is reserved for a day from when it is on the Safe; after that it goes to the vault and `due` waits. Only a deposit that brings at least as much as was left starts the day again. What a deposit brings is reserved only
   within the room in the cap; once reserved, its swap needs none. Below the entry floor nothing is
   reserved or bought, and `due` adds up until it is worth its gas.
 - **HB-12** `vault` ends `due` and, once no buy is unsettled, sells all the cbBTC in slices. The USDC goes to the vault. `70 / 30` again opens a new `due` once
@@ -93,6 +94,7 @@ withdraws, stops or chooses `100% vault`.
   No deposit is counted while an operation of the account is unsettled, a withdrawal and a Stop too. Harvested fees are not deposits.
   With idle USDC above the vault's floor, the review reads the deposits before it places it. What the scan skipped goes to the vault whole.
   A scan that does not answer in ten seconds holds no review back: the money goes to the vault, and the buy is paid from there once the deposit is counted.
+  A withdrawal counts the deposits up to the block its balances were read at. If the logs do not answer, the USDC on the Safe that is not `due` counts as a deposit not counted yet.
 - **HB-14** **A withdrawal takes from both sides in the proportion they have.** The held side is the cbBTC at the TWAP plus `due`; the
   other is the rest of the account, savings included, which leave first as today (SAV-R5). The held side's part
   of everything that leaves, fee included, comes from `due` first and then from selling cbBTC, as little as the signed
@@ -106,7 +108,7 @@ withdraws, stops or chooses `100% vault`.
   deposits. One that only revokes, with nothing to sell, is never held back.
 - **HB-15** No withdrawal sells more cbBTC than it needs. Before `due` is fixed, under `vault` or with the state in doubt (HB-17), it takes
   USDC and the vaults first and sells cbBTC only for what is missing. `savings` in the existing choice of source means what it means today and never sells cbBTC. The largest
-  withdrawal offered counts the cbBTC at its signed minimum.
+  withdrawal offered counts the cbBTC at its signed minimum and is 99 % of the total, as on every account.
 - **HB-16** A Stop sells all the cbBTC, as it does today, and ends `due`. If the account starts again, its row names a policy it
   does not run, so it buys nothing (ST-06) until the owner chooses again.
 
@@ -118,14 +120,16 @@ withdraws, stops or chooses `100% vault`.
   operation the book does not know: a state file older than the chain, or a transaction signed for the Safe in another wallet app. Then, or if
   the book is missing or cannot be read, the account buys nothing, its USDC goes to the vault and an alert is raised. Withdrawals (as HB-15), `vault` and
   Stop still work. A person clears it with the `due` that was left, 0 when that cannot be shown; the counters and the deposits start again at that
-  block. The owner does not have to choose again.
+  block. The owner does not have to choose again. An owner operation whose outcome was never read stops counting as unsettled after a day, or
+  once the Safe is past its nonce and thirty minutes went by, a signer changed or another operation of the app took that nonce.
   **Whoever restores a state file marks its books in doubt**, and clears them once no operation sent before can still execute: the engine's
   expire; a withdrawal or a Stop is over when its Safe nonce is used, or when the relayer's own record shows that none was sent.
 - **HB-18** When what is left of the approval's total cannot pay `due` or sell the cbBTC, waiting does not help: the app offers the renewal,
   which keeps `due`. The review of a change says so beforehand.
 - **HB-19** The move is finished (ST-08) when no pool is left to empty, no WETH is worth its sale, `due` is fixed and below its floor, the
   USDC is in the vault and no operation is unsettled. A deposit
-  later does not reopen it. A `due` or a sale that waits more than a day is reported with its reason.
+  later does not reopen it. A `due` or a sale that waits more than a day is reported with its reason. An amount not fixed after a day is
+  reported to ops only: the owner has nothing to do about it.
 
 ### What the owner sees
 
@@ -192,6 +196,9 @@ tests over the same `decide` and operator code as production.
   once (HB-09), counts each deposit once (HB-13), and a state older than the chain buys nothing (HB-17). HB-10 bounds what is left: a whole
   30 % bought again never passes it, a smaller stale `due` can. The limit on chain does not replace any of them: a day of it is two whole buys.
 - **A block replaced more than ten minutes after it was made** could leave a deposit counted that is not there: 30 % of it is bought.
+- **A compromised operator** can prepare a change with limits of its own. The Worker builds the transaction again and refuses another policy, term, cap
+  above the maximum, Safe nonce, session left enabled or guardian pause not told. The cap and the prices that size the swap limits are the operator's word, as
+  in every renewal today, and it holds the engine keys already.
 - **A leaked session key** can turn USDC into cbBTC and back inside the price band, up to the limit. It cannot take either out of the Safe.
 - **A compromised Worker** could serve new rows to make the engine sell and buy again. It can also put
   an account back at 30 % in bitcoin against its choice. The same limit bounds the swaps.

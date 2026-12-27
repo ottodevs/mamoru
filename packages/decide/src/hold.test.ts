@@ -199,12 +199,17 @@ describe('the buy (HB-10, HB-11)', () => {
     expect(decide(over, V9).proposal).toMatchObject({ kind: 'vault_redeem', assets: 3_090n * USDC, hold: true })
     const paid = obs({ balances: bal(3_090n), vaults: vaults(7_210n), cap: { capUsdc: 10_000n * USDC, elsewhereUsdc: 0n, reinvestUsdc: 3_090n * USDC }, ...book(3_090n * USDC) })
     expect(decide(paid, V9).proposal).toMatchObject({ kind: 'enter_swap', amountIn: 3_090n * USDC })
-    // A deposit with no room for it, or another chain not read: it waits, and no vault is emptied to get round the cap.
-    for (const elsewhere of [0n, null]) {
-      const d = decide(obs({ balances: bal(1_000n), vaults: vaults(10_000n), ...cap(10_000n, elsewhere), ...book(300n * USDC) }), V9)
-      expect(d.proposal).toBeNull()
-      expect(d.holdWait?.code).toBe('DECIDE_NO_CAPITAL')
-    }
+    // USDC over the cap pays nothing, and holds no buy back: the vault pays, and no more is placed than before.
+    const full = obs({ balances: bal(1_000n), vaults: vaults(10_000n), ...cap(10_000n), ...book(300n * USDC) })
+    expect(decide(full, V9).proposal).toMatchObject({ kind: 'vault_redeem', assets: 300n * USDC, hold: true })
+    const freed = obs({ balances: bal(1_300n), vaults: vaults(9_700n), cap: { capUsdc: 10_000n * USDC, elsewhereUsdc: 0n, reinvestUsdc: 300n * USDC }, ...book(300n * USDC) })
+    expect(decide(freed, V9).proposal).toMatchObject({ kind: 'enter_swap', amountIn: 300n * USDC })
+    const settled = decide(obs({ balances: bal(1_000n, btc(300n)), vaults: vaults(9_700n), ...cap(10_000n), ...book(0n) }), V9)
+    expect(settled.proposal).toBeNull()
+    // Another chain not read: it waits, and no vault is emptied for USDC the Safe may be free to place.
+    const blind = decide(obs({ balances: bal(1_000n), vaults: vaults(10_000n), ...cap(10_000n, null), ...book(300n * USDC) }), V9)
+    expect(blind.proposal).toBeNull()
+    expect(blind.holdWait?.code).toBe('DECIDE_NO_CAPITAL')
   })
   test('below the floor nothing is reserved, and it says why', () => {
     const o = obs({ balances: bal(2n), gas: { maxFeePerGas: 2_000_000_000n, opGasUnits: 5_100_000n }, vaults: vaults(7_000n), ...book(600_000n) })

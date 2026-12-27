@@ -63,9 +63,9 @@ export function world(over: { row?: Partial<StrategyRow> | null; acc?: Partial<A
     deposits: [], depositsSeen: { safe: SAFE, block: '0' }, holdBook: { row: 0, counters: { owner: '0', engine: '4', safe: '10' } }, ...over.acc,
   } as unknown as AccountState
   o.store.state.accounts[KEY] = acc
-  const looks = { safe: SAFE, okAt: Date.now(), arriving: [] as unknown[], at: 0, moved: new Set() }
+  const looks = { safe: SAFE, okAt: Date.now(), okBlock: undefined as bigint | undefined, arriving: [] as unknown[], at: 0, moved: new Set() }
   o.depositLooks.set(KEY, looks)
-  o.watchDeposits = async () => { looks.okAt = Date.now() }
+  o.watchDeposits = async (_a: unknown, _s: unknown, _e?: number, through?: bigint) => { Object.assign(looks, { okAt: Date.now(), okBlock: through ?? looks.okBlock }) }
   let block = 100n
   let time = 1_000n
   const obs = (x: Partial<Observation> & { usdc?: bigint; btc?: bigint; vault?: bigint } = {}): Observation => {

@@ -33,6 +33,17 @@ describe('dueOf (HB-10)', () => {
     expect(dueOf(o, [out(115, 5_000)], 130)).toBe(300n * U)
     expect(dueOf(o, [out(115, 600, { state: 'failed' })], 130)).toBe(3_300n * U)
   })
+  test('one that reverted when it came in late takes nothing, and is over all the same', () => {
+    const late = buy(111, 1_000, { state: 'failed', code: 'RECON_UNINCLUDABLE', lateIncluded: true })
+    expect(dueOf(open(), [late], 130)).toBe(2_000n * U)
+    expect(dueOf(open(), [{ ...late, lateReverted: true }], 130)).toBe(3_000n * U)
+    expect(unsettledOps([{ ...late, lateReverted: true }], NOW)).toEqual([])
+  })
+  test('a deposit counted after the block it is asked for is not in yet', () => {
+    const o = open({ added: [{ block: 150, amount: usd(300) }] })
+    expect(dueOf(o, [], 149)).toBe(3_000n * U)
+    expect(dueOf(o, [], 150)).toBe(3_300n * U)
+  })
   test('a cut holds from its block on, for good', () => {
     const o = cutDue(open(), 3_000n * U, 1_000n * U, 105)
     expect(dueOf(o, [], 130)).toBe(1_000n * U)

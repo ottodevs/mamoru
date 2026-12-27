@@ -86,7 +86,8 @@ each sha (`bun install --frozen-lockfile`, cached per sha), starts nothing and s
    ```
    Each `secret put` makes a new Worker version with the same code. During the drill of 2026-10-31 (#247) prod was
    left on lady's hostname: it showed the balance read on chain (#238) and could not move funds.
-5. Log it on otto/mamoru#83: it is an operator move.
+5. Accounts on `70 / 30`: put their hold books in doubt, then clear them (`docs/hold-book.md`).
+6. Log it on otto/mamoru#83: it is an operator move.
 
 ## Hand back
 
@@ -100,6 +101,7 @@ each sha (`bun install --frozen-lockfile`, cached per sha), starts nothing and s
      mv "$d" "$d.pre-handback-$(date +%s)" && cp -a /tmp/handback/$u/state "$d"
    done
    ```
+   Accounts on `70 / 30`: put their hold books in doubt now, before step 3 starts the operators (the `jq` of `docs/hold-book.md`).
    The state dir is replaced, not merged: files the VPS operator removed must not come back. The bundles leave out
    `*.bak*` and `*.log`, so the restored dir has only the live files (8 for Base instead of about 40 on 2026-10-31).
    The history stays in the `.pre-handback-*` dirs; copying it back without overwriting is safe:
@@ -114,5 +116,5 @@ each sha (`bun install --frozen-lockfile`, cached per sha), starts nothing and s
    Put the Worker back on lady's named tunnel with the `w` of Failover step 4 (`OPERATOR_URL=https://op.mamoru.lol`
    on prod and beta, `OPERATOR_URL_143=https://op-monad.mamoru.lol` on beta). Shred `/tmp/handback*` (`find /tmp/handback -type f -exec
    shred -u {} +`, then `shred -u /tmp/handback.age` and `rm -r /tmp/handback`).
-4. Accounts on `70 / 30`: put their hold books in doubt, then clear them (`docs/hold-book.md`).
+4. Accounts on `70 / 30`: clear their hold books (`docs/hold-book.md`).
 5. Log it on #83.

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bu
 import type { FundingView } from '@mamoru/domain'
 import type { StrategyReport } from '../src/operator.ts'
 import type { AccountState } from '../src/state.ts'
-import { alerts, btc, BTC, DAY, KEY, U, V8, world } from './hold-world-618.ts'
+import { alerts, btc, BTC, DAY, KEY, position, U, V8, world } from './hold-world-618.ts'
 
 const T0 = Date.parse('2026-12-27T03:00:00Z')
 let said: ReturnType<typeof alerts>
@@ -19,12 +19,12 @@ afterEach(() => {
 
 type W = ReturnType<typeof world>
 type Seen = Awaited<ReturnType<W['review']>>
-const inside = (w: W) => w.op as unknown as { noteStrategyDone(a: AccountState, d: object, o: object): void; noteHoldWait(a: AccountState, d: object): void; strategyReport(a: AccountState): StrategyReport; approvalView(a: AccountState): FundingView['approval']; chainUsage: Map<string, unknown> }
+const inside = (w: W) => w.op as unknown as { noteStrategyDone(a: AccountState, d: object, o: object): void; noteHoldWait(a: AccountState, d: object, hold?: object): void; strategyReport(a: AccountState): StrategyReport; approvalView(a: AccountState): FundingView['approval']; chainUsage: Map<string, unknown> }
 /** One review, and what the operator writes down of it. */
 const noted = async (w: W, x: Parameters<W['review']>[0]): Promise<Seen> => {
   const r = await w.review(x)
   inside(w).noteStrategyDone(w.acc, r.d, r.obs)
-  inside(w).noteHoldWait(w.acc, r.d)
+  inside(w).noteHoldWait(w.acc, r.d, r.obs.hold)
   return r
 }
 const report = (w: W) => inside(w).strategyReport(w.acc)
@@ -106,6 +106,20 @@ describe('what the app is told (HB-20, HB-22)', () => {
     w.choose({ policyId: V8 })
     expect(o.strategyMoveOf(w.acc)).toBeNull()
   })
+
+  test('a signature not marked in time, with the steps of another choice after it, is not the first step of a later one', () => {
+    const w = world()
+    const o = w.op as unknown as { strategyMoveOf(a: AccountState): object | null; markSignedChoice(a: AccountState, c: object | null): void }
+    const signed = w.owner({ kind: 'renew', strategyMove: true })
+    const sale = w.engine({ choice: { id: 6, strategy: 'vault' } })
+    w.choose({ id: 7 })
+    o.markSignedChoice(w.acc, o.strategyMoveOf(w.acc))
+    expect(signed.choice).toBeUndefined()
+    // Steps of the same change that ran before the mark hold nothing back.
+    sale.choice = { id: 7, strategy: 'policy' }
+    o.markSignedChoice(w.acc, o.strategyMoveOf(w.acc))
+    expect(signed.choice).toEqual({ id: 7, strategy: 'policy' })
+  })
 })
 
 describe('what waits (HB-19)', () => {
@@ -132,6 +146,20 @@ describe('what waits (HB-19)', () => {
     w.chain.left = [9_000n * U, 45_000n * U]
     await noted(w, { usdc: 3_000n, vault: 7_000n })
     expect([report(w).waits, w.acc.holdWait]).toEqual([undefined, undefined])
+  })
+  test('an amount that is not fixed in a day is told to ops, and the app is told nothing of it', async () => {
+    const w = world()
+    // A position of the policy before that does not close.
+    const open = { positions: [position(2_000n)], vault: 8_000n }
+    await noted(w, open)
+    expect([w.acc.holdWait?.code, report(w).waits]).toEqual(['HOLD_NOT_FIXED', undefined])
+    setSystemTime(new Date(T0 + DAY * 1000 + 60_000))
+    await noted(w, open)
+    await noted(w, open)
+    expect(said.of()).toHaveLength(1)
+    expect(said.of()[0]).toContain('the amount of bitcoin to buy not fixed')
+    await noted(w, { usdc: 3_000n, vault: 7_000n })
+    expect(w.acc.holdWait).toBeUndefined()
   })
   test('a new choice starts its own day', async () => {
     const w = world()

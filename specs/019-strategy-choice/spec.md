@@ -51,10 +51,11 @@ owner picks another.
   Any other account does not see the notice.
 - **ST-03** A choice needs proof from a signer that can approve for the account (the set spec 018 defines): a passkey
   assertion over a challenge bound to the account, the environment, the strategy and the policy id, or the signed
-  policy transaction of the first `70 / 30`, checked by the Worker like any owner operation. Each proof is accepted
-  once: a challenge is consumed on use, and a signed transaction is unique in the table by the hash it signs. A signed-in session alone never changes a strategy (constitution VIII).
+  policy transaction of the first `70 / 30`, checked by the Worker like any owner operation. Each proof makes
+  one choice: a challenge is consumed on use, and a signed transaction is unique in the table by the hash it signs. The same transaction sent again by its
+  account goes to the operator, which sends it once, and adds no row. One prepared before a later choice, or before another transaction of the Safe, is refused as expired. A signed-in session alone never changes a strategy (constitution VIII).
 - **ST-04** Choices are kept in an append-only table: account, environment, strategy, policy id, time and proof. The
-  row is written when the owner approves, so the newest approval wins. It covers the Safe it was approved for, in that
+  row is written when the owner approves, so the newest approval wins: a signed transaction whose answer came after a later choice adds none. It covers the Safe it was approved for, in that
   environment, and no other Safe of the owner. A Monad sleeve of an account on `vault` or `70 / 30` buys nothing
   (ST-06) and does not count in ST-08; what it already holds comes home by the return the engine already has
   (otto/mamoru#278), and until then Positions shows it as outside the strategy. An account moved to the other environment

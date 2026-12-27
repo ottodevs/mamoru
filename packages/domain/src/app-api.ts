@@ -401,12 +401,14 @@ export type OverCap = { code: 'DEPOSIT_OVER_CAP'; usdc: string; capUsdc: string;
 // POST /api/accounts/:accountKey/strategy/challenge  body: StrategyChoice -> StrategyChallenge
 // POST /api/accounts/:accountKey/strategy            body: StrategyRequest -> StrategyView
 // Both: 409 STRATEGY_NEEDS_WAY_BACK (no second way back into the account), 409 RECOVERY_PENDING, 409 SIGNER_NOT_OWNER, 503
-// STRATEGY_SECURITY_NOT_READ | SIGNER_NOT_READ | OPERATOR_UNAVAILABLE. The second: 409 STRATEGY_CHALLENGE_EXPIRED |
+// STRATEGY_SECURITY_NOT_READ | SIGNER_NOT_READ | OPERATOR_UNAVAILABLE, 409 STRATEGY_IN_FORCE (it is the one the account runs),
+// 409 FUNDS_ON_MONAD (`70 / 30` with money on another chain). The second: 409 STRATEGY_CHALLENGE_EXPIRED |
 // STRATEGY_CHALLENGE_USED, 400 STRATEGY_PROOF_REFUSED.
 // otto/mamoru#618 (spec 020 HB-03): `70 / 30` for an account that does not run its policy yet is one owner transaction instead,
 // and the assertion of POST …/strategy once it does.
 // POST /api/accounts/:accountKey/strategy-move/prepare  body: { policyId } -> OwnerTxToSign, with `strategyMove`
-// POST /api/accounts/:accountKey/strategy-move          body: StrategyMoveRequest -> OpView   (stores the choice)
+// POST /api/accounts/:accountKey/strategy-move          body: StrategyMoveRequest -> OpView   (stores the choice; sent again
+// after an answer that did not say, it goes to the operator once more and stores nothing)
 // Both: what the two above refuse with, and the operator's 409 BRIDGE_IN_FLIGHT | FUNDS_ON_MONAD | RENEWAL_TOO_LARGE, 503
 // REMOTE_UNAVAILABLE. The first: 502 BUILD_MISMATCH, 503 STRATEGY_CHECK_UNAVAILABLE.
 export type StrategyChoice = { strategy: 'vault' } | { strategy: 'policy'; policyId: string }

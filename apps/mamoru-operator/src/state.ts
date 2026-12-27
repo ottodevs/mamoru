@@ -34,6 +34,8 @@ export type StoredOp = OpView & {
   count?: number
   /** An engine op settled failed whose signed bytes were included later: its session uses replay like a confirmed one. */
   lateIncluded?: boolean
+  /** With `lateIncluded`: it reverted there (a priced op past its expiry always does). It spent its nonce and moved nothing. */
+  lateReverted?: true
   permissionId?: Hex
   calls?: Execution[]
   /** Owner activate: the grants its tx enables, so a late receipt can still start the engine. */
