@@ -758,3 +758,19 @@ describe('RelayerWatch (otto/mamoru#277)', () => {
     expect(lines).toHaveLength(3)
   })
 })
+
+describe('otto/mamoru#569 (spec 016 OBK-V2): backoff and discards in the engine snapshot', () => {
+  test('the last registry list is served as given; discards count per hour', () => {
+    const t = new EngineHealthTracker()
+    const now = Date.UTC(2026, 11, 7, 10, 0)
+    expect(t.snapshot('acct0001', now)).toMatchObject({ discardsLastHour: 0, backoff: [] })
+    const view = { key: 'harvest|harvest|pool:A/B/500#7', cls: 'routine' as const, count: 3, code: 'EHG_SIM_REVERT', since: '2026-12-07T09:00:00.000Z', nextAt: '2026-12-07T10:40:00.000Z', paged: true, detail: 'reverted' }
+    t.backoff('acct0001', [view])
+    t.discarded('acct0001', now)
+    t.discarded('acct0001', now + 1)
+    expect(t.snapshot('acct0001', now + 2)).toMatchObject({ discardsLastHour: 2, backoff: [view] })
+    expect(t.snapshot('acct0001', now + 3_600_001).discardsLastHour).toBe(0)
+    t.backoff('acct0001', [])
+    expect(t.snapshot('acct0001', now).backoff).toEqual([])
+  })
+})

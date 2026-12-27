@@ -107,7 +107,7 @@ describe('decide with the fall freeze (spec 004, #101)', () => {
     // Pinned from origin/main 0bf828a: a fresh 20 USDC account on the three live pools. #149 moved the policy to 2.1.0
     // (usage limits and swap totals): with the 2.0.0 reference put back, the body hashes exactly as it did.
     const d = decide(obs({ pools: [pool('pool:USDC/USDT/100', 1), pool(BTC_POOL, BTC_TICK), pool(ETH_POOL, ETH_TICK)] }), V2)
-    const { decisionId: _id, premiseHash: _p, observationRef, waiting: _w, ...body } = d
+    const { decisionId: _id, premiseHash: _p, observationRef, waiting: _w, candidateKey: _k, origin: _o, ...body } = d
     const v200 = { policyId: 'conservador-live-v2', version: '2.0.0', hash: '0x8ebbf57ba5bf3abc863df041f5d19c62bc8123a799558b5ad499d441cd11158f' }
     const premiseHash = keccak256(stringToHex(canonicalJson({ ...body, policyRef: v200 })))
     expect(premiseHash).toBe('0xba0154c8654402a8894a96446348fde417120234a0cbd39c7d3350aad927705b')

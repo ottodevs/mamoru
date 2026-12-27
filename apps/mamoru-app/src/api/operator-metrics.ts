@@ -29,7 +29,14 @@ export type EngineHealthWire = {
   /** otto/mamoru#525: the last decided review's hold reason (null when it acted, or from an older operator) and since when. */
   waitCode: string | null
   waitSince: string | null
+  /** otto/mamoru#569 (spec 016 OBK-V2): engine ops discarded in the current hour (0 from an older operator). */
+  discardsLastHour: number
+  /** otto/mamoru#569 (spec 016 OBK-V2): candidate keys with an open failure episode ([] from an older operator). */
+  backoff: BackoffWire[]
 }
+
+/** apps/mamoru-operator/src/metrics.ts BackoffView, rebuilt field by field. */
+export type BackoffWire = { key: string; cls: 'safety' | 'routine'; count: number; code: string; since: string | null; nextAt: string | null; paged: boolean; detail: string }
 
 /**
  * apps/mamoru-operator/src/operator.ts AuthorizationSnapshot, as GET /metrics `authorizations` serves it
@@ -263,6 +270,16 @@ function engineHealth(v: unknown): EngineHealthWire | null {
     // Review of otto/mamoru#525: an empty code is no code; a since without a code, or one that is not a date, is not stored.
     waitCode: typeof o.waitCode === 'string' && o.waitCode ? o.waitCode : null,
     waitSince: typeof o.waitCode === 'string' && o.waitCode ? asIso(o.waitSince) : null,
+    discardsLastHour: asNum(o.discardsLastHour),
+    // otto/mamoru#569: each entry type-checked; one without a key string is dropped. Strings are cut to bound the row.
+    backoff: asArr(o.backoff)
+      .map((b): BackoffWire | null => {
+        const bo = asObj(b)
+        if (typeof bo.key !== 'string' || !bo.key) return null
+        return { key: bo.key.slice(0, 160), cls: bo.cls === 'safety' ? 'safety' : 'routine', count: asNum(bo.count), code: asStr(bo.code).slice(0, 64), since: asIso(bo.since), nextAt: asIso(bo.nextAt), paged: asBool(bo.paged), detail: asStr(bo.detail).slice(0, 300) }
+      })
+      .filter((x): x is BackoffWire => x !== null)
+      .slice(0, 50),
   }
 }
 
