@@ -2,8 +2,9 @@
 
 Ticket: otto/mamoru#617. Related: #552 (volatile exposure, live and never activated), #618 (policy v9 for `70 / 30`),
 #598 and spec 017 (one approval on every chain), spec 018 (which passkeys can approve), spec 014 (Monad money home).
-Status: r5, 23 Dec 2026. r4 reviewed by two models of different families; r5 changes only the screens (ST-10 to ST-13) and splits
-T5, after the owner approved the design. Waits for the three owner decisions at the end.
+Status: r6, 27 Dec 2026. r5 changed only the screens (ST-10 to ST-13) and split T5, after the owner approved the design. r6
+adds the owner's rule of 27 Dec, two ways back in before any choice (ST-17), and what building T1 to T3 settled (ST-04,
+ST-05, ST-08). Waits for the three owner decisions at the end.
 
 ## Decision (both partners, 23 Dec 2026)
 
@@ -54,8 +55,9 @@ owner picks another.
 - **ST-04** Choices are kept in an append-only table: account, environment, strategy, policy id, time and proof. The
   row is written when the owner approves, so the newest approval wins. It covers the Safe it was approved for, in that
   environment, and no other Safe of the owner. A Monad sleeve of an account on `vault` or `70 / 30` buys nothing
-  (ST-06) and does not count in ST-08; what it already holds comes home as spec 014 defines, and until then Positions
-  shows it as outside the strategy.
+  (ST-06) and does not count in ST-08; what it already holds comes home by the return the engine already has
+  (otto/mamoru#278), and until then Positions shows it as outside the strategy. An account moved to the other environment
+  keeps its row and does not run it: it buys nothing until its owner chooses again there.
 
 ### The engine
 
@@ -64,7 +66,9 @@ owner picks another.
   account until a payload brings one approved later, so a missing field, a missing account or an older row changes
   nothing. The rest of that payload still applies, because a brake has to arrive. A new row is a change: it is written
   to the last-known-good file and announced. That file always holds every row the operator runs, the kept ones
-  included.
+  included, and an operator with no settings URL runs the rows on its disk. An entry the operator cannot read leaves a
+  held `vault` as it is and any other account buying nothing, and no older entry replaces it; the other entries still
+  apply. A body refused for its settings brings no choice either, until the settings are fixed: that refusal pages ops.
 - **ST-06** When the operator does not know what an account chose, that account **buys nothing**: no vault redeem to fund
   an entry, no swap out of USDC, no mint, no increase, no bridge out, and no re-range started. It sells nothing because
   of this either. Exits, withdrawals and stops run as always. It is unknown when no list was ever accepted, and when the
@@ -72,9 +76,12 @@ owner picks another.
 - **ST-07** The strategy is applied last, on every result `forAccount` can return: D1, last-known-good, the local file
   and the code defaults. No setting can raise an account above its strategy; any of them can lower it.
 - **ST-08** The operator reports per account the row it runs, whether it comes from a kept list, and whether the move is
-  finished. `vault` is finished when no pool position is left outside `stables-lp`, no volatile token is above the
-  dust floor the engine already uses and no USDC above the deposit floor waits outside the vault. `70 / 30` is finished at the first review on that policy with nothing left to do and
-  nothing holding it back (ST-06, or a setting of ST-07). Finished stays finished until the next choice. A USDC/USDT position is left as it is and shown in Positions.
+  finished. `vault` is finished when no pool position worth its exit is left outside `stables-lp`, no volatile token is
+  above the dust floor the engine already uses and no USDC the engine would lend waits outside the vault. USDC over the
+  account's cap and harvested USDC under its own floor stay outside on purpose and do not count; USDC a full vault cannot
+  take does. With anything unread, another chain of the account included, it is not finished. `70 / 30` is finished at the
+  first review on that policy with nothing left to do and nothing holding it back (ST-06, or a setting of ST-07). Finished
+  stays finished until the next choice. A USDC/USDT position is left as it is and shown in Positions.
 - **ST-09** On `100% vault` and on `70 / 30`, a price move alone never makes the engine trade. What a deposit or a
   withdrawal does is defined in #618, which trades only the amount that arrives or leaves, never the holdings to restore
   the mix.
@@ -104,6 +111,13 @@ owner picks another.
   and everything after that are entries of their own.
 - **ST-16** The whole of it is behind one scopable flag, `strategies`, default off. The flag gates the screens and new
   choices only: turning it off never changes what an account runs.
+- **ST-17** A strategy can be chosen only while the account has two ways back in: a second signing method, or its one
+  signing method and a recovery that is active. It is the account rule of `accountSecurity` (`packages/account/security`),
+  known and at level 1 or more: a recovery that waits or a Safe held by others is level 0 and blocks. Not read also blocks,
+  and the screen says that it could not be read, never that something is missing. The route checks it with a read of its
+  own at the moment of the choice, not only the screen. While it fails, Portfolio shows the security notice and not the
+  one of ST-10; once it holds, the soft security notice of level 1 never hides the one of ST-10. An account that already
+  chose keeps its strategy if it falls below the rule later; its next choice waits for the rule.
 
 ### Prompts
 
@@ -140,6 +154,9 @@ owner picks another.
 - **S-11** (ST-16) The flag goes off with accounts on `vault`: they stay in the vault, and a new choice is refused.
 - **S-12** (ST-04, ST-06) A v8 account on `vault` signs `70 / 30` and picks `100% vault` before the signature confirms: it
   ends on `vault`. If the signature never confirms, it buys nothing.
+- **S-13** (ST-17) An account with one passkey and no recovery sees the security notice and no strategy notice, and the
+  route refuses its choice. It adds a second passkey, or turns recovery on: the strategy notice appears and the choice is
+  accepted. A recovery that waits, and a guardian read that fails, refuse it again; the strategy it runs does not change.
 
 S-01 to S-04 and S-10 run on a fork with the same `decide` as production. S-08, S-12 and the
 `70 / 30` cases of S-05 wait for #618.
@@ -162,12 +179,13 @@ One PR each, in this order; T5a can land at any time before T5b. None deploys, a
 2. **T2, weights** (ST-01): `vault` in `packages/decide`, remote and token buckets included. Accepts S-10 as a decide test.
 3. **T3, operator** (ST-05 to ST-08): keep, apply in `forAccount`, buy nothing when unknown, report. Accepts S-01 to S-04.
    T1 is served in an environment before T3 runs there; otherwise every account there stops buying.
-4. **T4, choose** (ST-02, ST-03, ST-16): challenge and route, and where `Keep my pools` is kept (ST-10). Accepts S-05.
+4. **T4, choose** (ST-02, ST-03, ST-16, ST-17): challenge and route, and where `Keep my pools` is kept (ST-10). Accepts
+   S-05 and the route of S-13.
 5. **T5a, scenes** (ST-11 to ST-13): the stage and the notice as components, with fixtures, in the component catalogue only.
    No route, no request and no flag.
-   **T5b, wired** (ST-10, ST-11, ST-13, ST-14, ST-16): the notice on Portfolio, the real mix, the cost and its retry, the
+   **T5b, wired** (ST-10, ST-11, ST-13, ST-14, ST-16, ST-17): the notice on Portfolio, the real mix, the cost and its retry, the
    approval, Positions. Until T7 only accounts of the team have the flag: they can look at `70 / 30`, and its approval waits
-   as it does without a cost. Accepts S-07, S-11.
+   as it does without a cost. Accepts S-07, S-11 and the notices of S-13.
 6. **T6, History** (ST-15). Accepts S-09.
 7. **T7, `70 / 30`** (ST-02, ST-03, ST-09), after #618, with the signed policy transaction in the review.
    Accepts S-08, S-12 and the `70 / 30` cases of S-05.
@@ -175,7 +193,9 @@ One PR each, in this order; T5a can land at any time before T5b. None deploys, a
 ## Owner decisions still open
 
 1. **Going back to the pools.** Recommended: not offered. The pools are not one of the two strategies, so the review says
-   that leaving them is one-way. Allowing it later means accepting `policy` with the id the account already runs.
+   that leaving them is one-way. Allowing it later means accepting `policy` with the id the account already runs. On a
+   fork, an account that went back minutes after its first entry bought cbBTC and could not mint with it: the session's own
+   budget was spent, and the cbBTC waited idle until it refilled (otto/mamoru#432).
 2. **When the notice opens to everybody.** Recommended: when both strategies work, so nobody is asked twice. T1 to T6 can
    run on the team's accounts before that.
 3. **New accounts.** Recommended: they choose between the two during onboarding and never see the pools. Not covered by
