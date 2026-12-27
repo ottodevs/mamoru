@@ -358,8 +358,11 @@ describe('S-13: two ways back in (ST-17)', () => {
     await refused(ask(), 503, 'STRATEGY_SECURITY_NOT_READ')
     w.broken.clear()
     expect((await ask()).status).toBe(200)
+    // Its other Safes, then who approves at all.
+    w.fail(/FROM accounts WHERE user_id = \? AND account_key != \?/)
+    await refused(ask(), 503, 'STRATEGY_SECURITY_NOT_READ')
     w.fail(/FROM second_passkeys WHERE account_key = \? ORDER/)
-    expect((await ask()).status).toBe(503)
+    await refused(ask(), 503, 'SIGNER_NOT_READ')
     w.fail(null)
     w.chain[143] = { owners: [SHARED], nonce: 1n }
     await refused(ask(), 409, 'STRATEGY_NEEDS_WAY_BACK')
