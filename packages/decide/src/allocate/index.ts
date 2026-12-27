@@ -168,6 +168,11 @@ function floorsOf(obs: Observation, policy: PolicyVersion): { entryMin: bigint; 
   return { entryMin, vaultMin }
 }
 
+/** otto/mamoru#618 (HB-11): the smallest entry, the one a buy of the held token waits for. */
+export function entryFloorOf(obs: Observation, policy: PolicyVersion): bigint {
+  return floorsOf(obs, policy).entryMin
+}
+
 /** otto/mamoru#413 (SAV-R2): the smallest vault deposit, the one allocation uses; the savings deposit waits under it. */
 export function vaultFloorOf(obs: Observation, policy: PolicyVersion): bigint {
   return floorsOf(obs, policy).vaultMin

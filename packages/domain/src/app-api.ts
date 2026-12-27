@@ -204,16 +204,18 @@ export type FundingView = {
   // Every token the account holds outside a position (USDC, and what a swap leaves until its mint: USDT, cbBTC, WETH),
   // base units, each with its value in USDC base units. `usdc` and `cbbtc` above are the same balances, kept for
   // older app versions.
-  idle?: { token: string; amount: string; decimals: number; valueUsdc: string }[]
+  // `held` (otto/mamoru#618, spec 020 HB-20): the token a running account holds on purpose (`70 / 30`): a row of its own, never idle money.
+  idle?: { token: string; amount: string; decimals: number; valueUsdc: string; held?: true }[]
   // What the engine of a running account is up to between operations: `placing` while it is working through an
   // entry (the next step comes in seconds), and when its next review of the account is due. Null when not running.
   // `waiting` (otto/mamoru#127, #128): money the engine is holding back as USDC on purpose, per bucket, with the reason
   // code of the last review (DECIDE_WAIT_DEPTH: the pool cannot take more now; DECIDE_ENTRY_PAUSED_FALL: its market is
   // falling fast) and when that review ran. Absent when nothing waits.
+  // `hold` on one (otto/mamoru#618): what is left to buy or to sell of the token the account holds, `amountUsdc` its worth.
   // `rangeHolds` (otto/mamoru#223): out-of-range positions the engine leaves where they are, with the re-range code (DECIDE_RANGE_COOLDOWN / _WAIT / _WEEKLY_CAP / _EXIT_ONLY / _BELOW_COST / _NO_FEE_HISTORY).
   // `savingsWait` (otto/mamoru#549): harvested USDC (base units) waiting in the Safe until it reaches `floorUsdc`, the
   // smallest savings deposit into the Stable vault; it adds up with the next harvests. Absent when none waits.
-  engine?: { placing: boolean; nextReviewAt: string | null; waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string }[]; reviewedAt?: string | null; rangeHolds?: { tokenId: string; code: string }[]; savingsWait?: { pendingUsdc: string; floorUsdc: string } } | null
+  engine?: { placing: boolean; nextReviewAt: string | null; waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string; hold?: 'buy' | 'sell' }[]; reviewedAt?: string | null; rangeHolds?: { tokenId: string; code: string }[]; savingsWait?: { pendingUsdc: string; floorUsdc: string } } | null
   // The owner's approval of a running account: until when (unix seconds) the engine's grants are valid, whether the
   // renewal is due (inside the renewal window) and whether they already lapsed. Null or absent when not running.
   // `missing`: how many grants of its policy the account lacks (left out to fit Base's per-tx gas cap); the renew
@@ -401,6 +403,12 @@ export type OverCap = { code: 'DEPOSIT_OVER_CAP'; usdc: string; capUsdc: string;
 // Both: 409 STRATEGY_NEEDS_WAY_BACK (no second way back into the account), 409 RECOVERY_PENDING, 409 SIGNER_NOT_OWNER, 503
 // STRATEGY_SECURITY_NOT_READ | SIGNER_NOT_READ | OPERATOR_UNAVAILABLE. The second: 409 STRATEGY_CHALLENGE_EXPIRED |
 // STRATEGY_CHALLENGE_USED, 400 STRATEGY_PROOF_REFUSED.
+// otto/mamoru#618 (spec 020 HB-03): `70 / 30` for an account that does not run its policy yet is one owner transaction instead,
+// and the assertion of POST …/strategy once it does.
+// POST /api/accounts/:accountKey/strategy-move/prepare  body: { policyId } -> OwnerTxToSign, with `strategyMove`
+// POST /api/accounts/:accountKey/strategy-move          body: StrategyMoveRequest -> OpView   (stores the choice)
+// Both: what the two above refuse with, and the operator's 409 BRIDGE_IN_FLIGHT | FUNDS_ON_MONAD | RENEWAL_TOO_LARGE, 503
+// REMOTE_UNAVAILABLE. The first: 502 BUILD_MISMATCH, 503 STRATEGY_CHECK_UNAVAILABLE.
 export type StrategyChoice = { strategy: 'vault' } | { strategy: 'policy'; policyId: string }
 /** `id` grows with every choice; `policyId`: the signed policy a `policy` choice runs, null for `vault`. */
 export type StrategyChoiceView = { id: number; strategy: 'vault' | 'policy'; policyId: string | null; approvedAt: string }
@@ -492,6 +500,9 @@ export type TransferPlan = {
   // otto/mamoru#371: Mamoru's yield fee this withdrawal pays to the relayer (USDC base units), the amount the owner asked
   // for and the amount sent: equal, unless the Safe could not free both and the fee comes out of it. Absent: no fee.
   fee?: { feeUsdc: string; requestedUsdc: string; sentUsdc: string }
+  // otto/mamoru#618 (spec 020 HB-14): what this withdrawal sells of the token the account holds (`70 / 30`), base units.
+  // Empty: it sells none. Absent: the account holds none.
+  held?: { token: string; amount: string; minimumUsdc: string }[]
 }
 // GET /api/accounts/:accountKey/withdraw-assets -> { assets: { asset: WithdrawAsset; available: boolean; reason?: string }[] }
 export type OwnerTxToSign = {
@@ -528,6 +539,35 @@ export type OwnerTxToSign = {
   // otto/mamoru#430: a Stop's exact input to `buildStop` (packages/account/stop). The Worker rebuilds the Stop from it on the
   // row's own Safe and chain, and passes the prepare on only when the hash is the one the owner is asked to sign.
   stop?: StopInput
+  // otto/mamoru#618 (spec 020 HB-03): the change of strategy to `70 / 30`, its exact input to `buildStrategyMove`
+  // (packages/account/strategy-move). The Worker rebuilds it before the owner signs, and again from what the app sends back
+  // with the signature: that rebuilt hash is the proof the choice is stored with.
+  strategyMove?: StrategyMoveInput
+}
+// otto/mamoru#618: every input of the Safe tx that puts an account on the policy of `70 / 30`, JSON-safe (integers as decimal
+// strings, times in unix seconds). The sessions, contracts and limits are the builder's own.
+export type StrategyMoveInput = {
+  chainId: number
+  safe: Hex0x
+  safeNonce: string
+  policyId: string
+  capUsdc: string
+  sessionKey: Hex0x
+  validAfter: number
+  validUntil: number
+  /** One for each session, in the policy's order. */
+  salts: Hex0x[]
+  /** Raw units of `asset` for a raw unit of USDC, which size the limits counted in tokens. */
+  prices: { asset: string; num: string; den: string }[]
+  generation: string
+  admit: { pool: string; tokenIds: string[] }[]
+  trust: boolean
+  attest: Hex0x[]
+  reattest: Hex0x[]
+  attestData: Hex0x
+  revokes: Hex0x[]
+  /** A guardian has the account paused and this approval ends it. */
+  pauseEnds?: boolean
 }
 // otto/mamoru#430: every input of a Stop Safe tx, JSON-safe (integers as decimal strings). Pools, tokens and vaults by their
 // registry names. `refund`: a Safe-paid Stop (the Safe refunds the relayer); absent, Mamoru pays.
@@ -598,6 +638,9 @@ export type OwnerSignature = {
   // an operator that never emits PriceDivergenceWarning never looks at this field.
   acceptDivergence?: { quoteId: string }
 }
+
+/** otto/mamoru#618: the signature of a change of strategy, with the input its prepare answered. */
+export type StrategyMoveRequest = OwnerSignature & { credentialId: string; strategyMove: StrategyMoveInput }
 export type OpView = {
   opId: string
   /** otto/mamoru#340: 'deposit' is USDC sent to the Safe from outside Mamoru (opId `dep-<tx>-<logIndex>`, always confirmed). */
@@ -672,6 +715,10 @@ export type OpView = {
    * still on it. Neither: it was left before the end, by a stop or a later choice.
    */
   choice?: { id: number; strategy: 'vault' | 'policy'; done?: true; running?: true }
+  /** otto/mamoru#618 (spec 020), a renewal: the owner's transaction that put the account on `70 / 30`, the first step of that change. */
+  strategyMove?: true
+  /** otto/mamoru#618 (spec 020), engine ops of the token the account holds under `70 / 30`: its buy, the vault redeem that pays it, its sale. */
+  hold?: true
   /**
    * What the receipt says this op paid in gas and collected in fees; `usdc` values once a snapshot priced them. `swap`: what
    * the quote of an engine swap expected and what the Safe received (raw units of `token`), and the difference in raw USDC
@@ -732,8 +779,8 @@ export type MoneyChain = {
    * it was read. `at: null`: it was never read, `totalUsdc` is then 0 only because nothing is known, and the map is not `complete`.
    */
   read: { block: number; at: string | null; stale: boolean }
-  /** Every token outside a position, valued in USDC at the pool price shown for the chain (slot0, as funding does). `why`: the engine's last reason for leaving USDC idle, when known. */
-  idle: { token: string; amount: string; decimals: number; valueUsdc: string; why?: MoneyWhy }[]
+  /** Every token outside a position, valued in USDC at the pool price shown for the chain (slot0, as funding does). `why`: the engine's last reason for leaving USDC idle, when known. `held`: as in FundingView.idle. */
+  idle: { token: string; amount: string; decimals: number; valueUsdc: string; why?: MoneyWhy; held?: true }[]
   positions: (FundingView['positions'][number] & { chainId: number })[]
   gas: { symbol: 'ETH' | 'MON'; amount: string; reserveTarget?: string }
   /** The Safe holds more position NFTs than were read and no ids to read them by: positions may be missing, the map is not `complete`. */

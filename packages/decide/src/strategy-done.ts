@@ -16,7 +16,20 @@ import { inSavings, opCostInSavings, volatileOf } from './value.ts'
  * leaves no room, and the engine holds USDC it will lend at the next review.
  */
 export function vaultMoveDone(obs: Observation, policy: PolicyVersion): boolean {
-  if (policy.strategy !== 'vault') return false
+  return policy.strategy === 'vault' && nothingLeft(obs, policy)
+}
+
+/**
+ * otto/mamoru#618 (spec 020 HB-19): the change to `70 / 30` is finished: the same, but for the token it holds. What is left
+ * to buy is the operator's book, which gives no `hold` once that is under the smallest buy. Whether the book was opened for
+ * this choice is the operator's to say.
+ */
+export function holdMoveDone(obs: Observation, policy: PolicyVersion): boolean {
+  return policy.hold !== undefined && policy.strategy === undefined && obs.hold === undefined && nothingLeft(obs, policy, policy.hold.token)
+}
+
+/** Nothing the engine would still move but `held`, which stays. */
+function nothingLeft(obs: Observation, policy: PolicyVersion, held?: string): boolean {
   if (obs.vaultsUnread?.length || (obs.cap && elsewhereOf(obs) === null) || obs.deposits.some((d) => !d.safe)) return false
   const savings = policy.savingsAsset
   const worthAnOp = (value: bigint) => value * 10_000n > opCostInSavings(obs, savings) * BigInt(policy.harvest.costFactorBps)
@@ -28,7 +41,7 @@ export function vaultMoveDone(obs: Observation, policy: PolicyVersion): boolean 
     // Together, as `reduceOf` weighs a bucket: several small positions can be worth taking out.
     if (worthAnOp(obs.positions.filter((p) => p.pool === name).reduce((s, p) => s + positionValue(p, pool, savings), 0n))) return false
     const volatile = volatileOf(pool, savings)
-    if (worthAnOp(inSavings(pool, volatile, obs.balances[volatile] ?? 0n, savings))) return false
+    if (volatile !== held && worthAnOp(inSavings(pool, volatile, obs.balances[volatile] ?? 0n, savings))) return false
   }
 
   // Harvested USDC under its own floor waits for more on purpose (SAV-R2).

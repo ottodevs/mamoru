@@ -118,6 +118,8 @@ export const REASON_CODES = [
   'DECIDE_WAIT_HARVEST_SALE',
   // otto/mamoru#107: the signed approval does not allow this step (e.g. a V3 sleeve bringing USDC home); it goes after the owner renews.
   'DECIDE_WAIT_RENEWAL',
+  // otto/mamoru#618 (spec 020 HB-10): what is left to buy of the held token is more than its share of the rest of the account: its book is wrong, and nothing is bought until a person clears it.
+  'DECIDE_HOLD_BOOK_WRONG',
   // otto/mamoru#401: a remote Safe's action policy still owes its depth check and the pool is too thin for the session's daily budget: every entry would be refused at validation (AA23), so its savings wait; renewing with a smaller cap ends it.
   'REMOTE_DEPTH_BELOW_BUDGET',
   // otto/mamoru#215: savings go to the account's own sleeve on another chain (CCTP), for the bucket served there.

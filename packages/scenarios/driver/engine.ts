@@ -570,6 +570,12 @@ export type EngineConfig = {
    * to what is held again (`Observation.savings`). Undefined: no savings, set as absent. Absent: none (Monad).
    */
   savings?: (balances: Observation['balances'], vaults: Observation['vaults'], block: bigint) => Observation['savings'] | undefined
+  /**
+   * otto/mamoru#618 (spec 020): what the operator's book says is left to buy of the token the policy holds, for this very
+   * observation (its savings books included). Asked last, only for a policy with `hold`; a throw means nothing is bought in
+   * this review and its USDC waits. Absent: nothing is bought.
+   */
+  hold?: (obs: Observation) => Promise<Observation['hold'] | undefined>
 
   /**
    * otto/mamoru#215: the account's value on other chains for the policy's `remoteBuckets` (its sleeve there valued at the
@@ -1230,6 +1236,15 @@ export class Engine {
     // otto/mamoru#413: the savings books, read after the balances and vaults they are kept within.
     const books = this.cfg.savings?.(obs.balances, obs.vaults, obs.block.number)
     if (books) obs = { ...obs, savings: books }
+    if (this.cfg.policy.hold && this.cfg.hold) {
+      try {
+        const hold = await this.cfg.hold(obs)
+        if (hold) obs = { ...obs, hold }
+      } catch (e) {
+        console.error(`[engine] ${this.cfg.account}: what is left to buy not read, nothing is bought this review: ${thrownSummary(e)}`)
+        obs = { ...obs, hold: { left: { window: 0n, total: 0n }, due: null } }
+      }
+    }
     if (this.outOfRangeSeed) {
       const seed = this.outOfRangeSeed
       this.outOfRangeSeed = undefined
@@ -1275,7 +1290,7 @@ export class Engine {
     if (!decision.proposal || held || this.cfg.decideOnly) return { kind: 'decided', observation: obs, record, op: null }
     const op = this.journal.propose(record, decision.proposal.grant)
     const p = decision.proposal
-    this.capFreeing = p.kind === 'rerange' || p.kind === 'reduce' || p.kind === 'harvest' || (p.kind === 'enter_swap' && p.tokenIn !== this.cfg.policy.savingsAsset)
+    this.capFreeing = p.kind === 'rerange' || p.kind === 'reduce' || p.kind === 'harvest' || (p.kind === 'enter_swap' && p.tokenIn !== this.cfg.policy.savingsAsset) || (p.kind === 'vault_redeem' && p.hold === true)
     this.capSpending = !this.capFreeing
     if (p.kind === 'enter_mint' || p.kind === 'increase_liquidity' || p.kind === 'rerange') this.cfg.onEntering?.(p.pool)
     // An op settled RECON_UNINCLUDABLE is backed off where it is settled (`settlePending`).
@@ -1321,7 +1336,7 @@ export class Engine {
 
   /**
    * otto/mamoru#212: savings the engine's own operation freed (a re-range, a reduce, a sale of idle volatile, a
-   * converting harvest), which it may put back whatever the cap says: completing a re-range is not new money. Credited
+   * converting harvest, a redeem for a buy of the held token, otto/mamoru#618), which it may put back whatever the cap says: completing a re-range is not new money. Credited
    * only with the idle savings that operation actually added, never more than what left the positions: a price drop,
    * a deposit or an owner operation credits nothing. Placing uses it up; idle savings that fall without an entry (the
    * owner took money out) clear it, and so does any owner operation (resetCapReinvest). In memory: a restart forgets it.
