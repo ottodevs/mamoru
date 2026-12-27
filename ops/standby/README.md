@@ -114,4 +114,5 @@ each sha (`bun install --frozen-lockfile`, cached per sha), starts nothing and s
    Put the Worker back on lady's named tunnel with the `w` of Failover step 4 (`OPERATOR_URL=https://op.mamoru.lol`
    on prod and beta, `OPERATOR_URL_143=https://op-monad.mamoru.lol` on beta). Shred `/tmp/handback*` (`find /tmp/handback -type f -exec
    shred -u {} +`, then `shred -u /tmp/handback.age` and `rm -r /tmp/handback`).
-4. Log it on #83.
+4. Accounts on `70 / 30`: put their hold books in doubt, then clear them (`docs/hold-book.md`).
+5. Log it on #83.

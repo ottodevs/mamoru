@@ -17,6 +17,7 @@ import type { PrincipalScan } from './principal-scan.ts'
 import type { OneAuthState } from './one-auth.ts'
 import type { RemoteGuardianSignature } from './remote-guardian.ts'
 import type { ReleaseState } from './release.ts'
+import type { Counters, HoldBook, HoldOut } from './hold-book.ts'
 import type { SavingsCuts, SavingsOut } from './savings.ts'
 import type { AnnounceRecord } from './readiness.ts'
 
@@ -93,6 +94,15 @@ export type StoredOp = OpView & {
   savingsIn?: true
   savings?: true
   savingsOut?: SavingsOut
+  /**
+   * otto/mamoru#618 (spec 020, hold-book.ts): `hold` on an engine op of the held layer (OpView). `holdOut` on a withdrawal: what it takes from what was left to buy. `holdFrom` on the approval of a policy with
+   * `hold`: the account's operation counters before it was sent. `nonce`: an engine op's place on its nonce lane (the low
+   * 64 bits), and `nonces` those of the identical failures this row stands for.
+   */
+  holdOut?: HoldOut
+  holdFrom?: Counters
+  nonce?: string
+  nonces?: string[]
   /** spec 012 (#305 review): how many times its receipt was not found, and since when (ms); cleared once read (yield-receipts.ts gaveUp). */
   factsMisses?: { txHash: string; count: number; first: number }
   /**
@@ -169,8 +179,10 @@ export type ArmedActivation = {
 }
 
 export type AccountState = {
-  /** otto/mamoru#617 (spec 019 ST-08): the id of the last choice of strategy the account got to (`vaultMoveDone`). */
+  /** otto/mamoru#617 (spec 019 ST-08): the id of the last choice of strategy the account got to (`vaultMoveDone`, `holdMoveDone`). */
   strategyDone?: number
+  /** otto/mamoru#618 (spec 020 HB-19): since when what is left to buy or to sell of the held token waits, under which choice, and why now. */
+  holdWait?: { row: number; since: string; code: string; told?: true }
   /**
    * otto/mamoru#107 (spec 012 HRV-R1): per token, how much of the harvested-unsold derived from the ops a balance below
    * it has already taken off (`cut`), for the accumulation that started at `since`. Stored, so a dip (the owner moving
@@ -179,6 +191,8 @@ export type AccountState = {
   harvestedCut?: Record<string, { since: number; cut: string }>
   /** otto/mamoru#413: what reads with a balance below the savings books took off, per epoch (savings.ts clampSavings). */
   savingsCuts?: SavingsCuts
+  /** otto/mamoru#618 (spec 020): what is left to buy of the token its policy holds (hold-book.ts). Absent: never on such a policy. */
+  holdBook?: HoldBook
   /** Spec 006: the cap (base units) the account's current grants were sized for, from its last confirmed activation or renewal. Absent: LIVE_CAP_USDC. */
   signedCapUsdc?: string
   /**

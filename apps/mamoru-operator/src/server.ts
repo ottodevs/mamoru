@@ -68,7 +68,7 @@ function decodeContext(header: string): AccountContext {
 // release, release/status, release/cancel (#278, #354): a V4 remote Safe's return home, asked by its home's operator
 // (RemotePeer), signed like every other account route. Before #354 they were dispatched but not listed here, so a
 // return-home release got the generic 404.
-const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner|guardian\/cancel\/prepare|guardian\/cancel|guardian\/remove\/prepare|guardian\/remove|guardian\/remote\/prepare|guardian\/remote|guardian\/prepare|guardian|remote-guardian\/prepare|remote-guardian|guardian-recovery\/prepare|guardian-recovery)$/
+const ROUTE = /^\/api\/accounts\/([^/]+)\/(funding|ops|withdraw-assets|activate\/prepare|activate|transfer\/prepare|transfer|stop\/prepare|stop|renew\/prepare|renew|strategy-move\/prepare|strategy-move|bridge-out\/prepare|bridge-out|eth-convert\/prepare|eth-convert|ethereum-sibling\/prepare|ethereum-sibling|remote-key|provision|remote-announce|release\/status|release\/cancel|release|migrate-v4\/prepare|migrate-v4\/status|migrate-v4|return-home\/prepare|return-home\/fence|return-home\/status|return-home|monad-sell\/prepare|monad-sell|one-auth-key|one-auth-start|backup-owner\/prepare|backup-owner|guardian\/cancel\/prepare|guardian\/cancel|guardian\/remove\/prepare|guardian\/remove|guardian\/remote\/prepare|guardian\/remote|guardian\/prepare|guardian|remote-guardian\/prepare|remote-guardian|guardian-recovery\/prepare|guardian-recovery)$/
 
 // Amounts are base-unit strings on the wire; a bigint that slips into a view is sent as its decimal string.
 const wire = (_k: string, v: unknown) => (typeof v === 'bigint' ? v.toString() : v)
@@ -238,6 +238,28 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
         admission.leave('other')
       }
     }
+    if (url.pathname.startsWith('/hold-book/')) {
+      // otto/mamoru#618 (spec 020 HB-17): ops puts an account's hold book in doubt, or clears it with what was left to buy.
+      // Signed as /recovery-release/ is; body { action: 'doubt' | 'clear', dueUsdc?, reason }.
+      if (req.method !== 'POST') return json(405, { error: 'method not allowed' })
+      const text = await req.text()
+      if (text.length > 4096) return json(413, { error: 'body too large' })
+      if (!(await verifyOpsRequest(opts.secret, url.pathname, text, req.headers.get('x-mamoru-sig'), req.headers.get('x-mamoru-ts')))) return json(401, { error: 'unauthorized', code: 'OPERATOR_AUTH' })
+      const key = decodeURIComponent(url.pathname.slice('/hold-book/'.length))
+      let body: { action?: unknown; dueUsdc?: unknown; reason?: unknown } = {}
+      try {
+        body = JSON.parse(text) as typeof body
+      } catch {
+        return json(400, { error: 'bad body', code: 'BAD_REQUEST' })
+      }
+      if (body.action !== 'doubt' && body.action !== 'clear') return json(400, { error: 'action: doubt or clear', code: 'BAD_REQUEST' })
+      try {
+        return json(200, await op.opsHoldBook(key, { action: body.action, reason: typeof body.reason === 'string' ? body.reason : '', ...(typeof body.dueUsdc === 'string' ? { dueUsdc: body.dueUsdc } : {}) }))
+      } catch (e) {
+        if (e instanceof HttpError) return json(e.status, { error: e.message, code: e.code })
+        throw e
+      }
+    }
     if (url.pathname.startsWith('/recovery-release/')) {
       // otto/mamoru#497: ops releases a recovery record stuck with its owner-set lock. Signed over the path, the exact body
       // and a unix time (verifyOpsRequest: x-mamoru-sig, x-mamoru-ts, a 60 s window); body { reason, all?, force? }. Never while a
@@ -364,6 +386,11 @@ export function startServer(op: Operator, opts: { secret: string; hostname: stri
           return json(200, await op.prepareRenew(ctx))
         case 'POST renew':
           return json(200, await op.submit(ctx, 'renew', parse()))
+        // otto/mamoru#618 (spec 020 HB-03): the owner chose `70 / 30`; the Worker asks who may and stores the choice.
+        case 'POST strategy-move/prepare':
+          return json(200, await op.prepareStrategyMove(ctx, parse()))
+        case 'POST strategy-move':
+          return json(200, await op.submitStrategyMove(ctx, parse()))
         // otto/mamoru#293: the move to MamoruActionPolicyV4, one step at a time (0 Base, 1 the design-C Safe on Monad).
         case 'POST migrate-v4/prepare':
           return json(200, await op.prepareMigrateV4(ctx, parse()))

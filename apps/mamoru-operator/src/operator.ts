@@ -6,7 +6,7 @@ import { address, baseRegistry, ethereumRegistry, uniswapV3PoolAbi, tokenMesseng
 import { uniswapV3, type UniswapV3 } from '@mamoru/uniswap-v3'
 import type { SnapshotTarget } from './snapshot.ts'
 import { BATCH_MAX_CALLS, Batch, contractRead, multicall3Of, poolStateCache, readUserOpEvent, restoreHistoryCursor, senderNotEoa, type HistoryCursor, type ObserveInput, SIM_CALL_GAS, simulateCalls, SharedGuardReads, type SimCall, type SimCallResult } from '@mamoru/rpc'
-import { ENV_SCOPED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, withStrategy, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
+import { V9_CHOSEN_FROM, ENV_SCOPED_ACCOUNT_FLAGS, MONAD_LAB_POLICIES, POLICIES, V8_MIGRATES_FROM, liveWmonUsdcMonadV6, sleeveEnginePolicy, v7EnginePolicy, USAGE_RENEW_BPS, V4_TX_GAS_TARGET, calibratedGasModel, fitPrefixBySimulation, budgetUsedBps, canonicalSettingsJson, capBaseUnits, computeCaps, estimateSessionGas, grantKey, instantiateGrant, maxGasCostPerOp, orderV4Keys, retargetToPolicy, splitV4Keys, v4BudgetCaps, v4PoolOf, v4PoolsOn, budgetIn1, withActionPolicy, withEngineSettings, withStrategy, GAS_CAPS_V2_BY_CHAIN, v4CapUsdOf, isOneAuthV4, ONE_AUTH_V4, ONE_AUTH_V4_REMOTE, oneAuthV4Lab, oneAuthV4Live, oneAuthV4RemoteMonad, V4_DOMAIN_BY_CHAIN, V4_MAX_ADMIT, withRegistryPools, registryPoolsKey, type OneAuthV4Deployment, type OpsFlagName, type RegistryPool, type PolicyVersion, type SessionGrant } from '@mamoru/policy'
 import {
   LIVE_CAP_USDC,
   activationBatch,
@@ -30,6 +30,7 @@ import {
 import { multiSendCallOnly } from '@mamoru/account/safe'
 import { baseKeyOf, isV4RemoteSpec, ownerSetRemoteAccountKey, remoteAccountKey, remoteInput, remoteSafe, v4RemoteAccountKey, v4RemoteFromSpec } from '@mamoru/account/remote'
 import { buildStop, stopCalls } from '@mamoru/account/stop'
+import { buildStrategyMove, strategyMoveKeys, strategyMoveLines, type StrategyMoveInput } from '@mamoru/account/strategy-move'
 import { buildMonadSell, MONAD_SELL_LIFETIME_SECONDS, MONAD_SELL_POOL, MONAD_SELL_TWAP_WINDOW_SECONDS, monadSellLines, monadSellMinOut, monadSellPrice, monadSellTwapValue, returnHomeLines, RETURN_HOME_WMON_DUST, buildReturnHome, RETURN_HOME_DOMAIN, RETURN_HOME_FINALITY, returnReleaseId, TOKEN_MESSENGER_V2 as RETURN_TOKEN_MESSENGER } from '@mamoru/account/return-home'
 import { a1ExpiresAt, buildA1CallData, buildMigrateV4, inventoryOf, mamoruActionPolicyV4Abi, mamoruV4HelperAbi, smartSessionV4Abi, v4Children, readSessionState, sessionCreatedIds, oneAuthRemoteOf, v4HomeSession, v4HomeSessionSalt, V4_REMOTE_SESSION_SALT, type A1Intent, type MigrateV4Input } from '@mamoru/account/one-auth'
 import { BundlerClient } from '@mamoru/erc4337'
@@ -51,8 +52,8 @@ import { buildMoneyMap, chainLegOf, returnRows, unreadLeg, type ReturnLeg } from
 import type { GuardReadsState } from './guard-reads-state.ts'
 import type { OpRecord } from '@mamoru/scenarios/driver/journal.ts'
 import type { BridgeLimit, Decision, Observation, PeerPositionObs, Proposal } from '@mamoru/decide'
-import { bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, RETURN_IDLE_BPS, savingsPending, sweepFloorOf } from '@mamoru/decide'
-import { vaultMoveDone } from '@mamoru/decide/strategy-done'
+import { bucketValues, capRoomOf, DEFAULT_MIN_ENTRY, holdBacking, holdFloorOf, holdOpeningOf, RETURN_IDLE_BPS, savingsPending, sweepFloorOf } from '@mamoru/decide'
+import { holdMoveDone, vaultMoveDone } from '@mamoru/decide/strategy-done'
 import { isTerminal } from '@mamoru/journal'
 import type { RpcBudget } from './budget.ts'
 import { MAX_INVENTORY, POSITION_DUST_USDC, amountsForLiquidity, idleTokens, inUsdc, livePool, nativePricePool, positionUsdc, positionView, priceOf, readSafe, safeBalanceContracts, usdcPools, writeRefusal, type PoolPosition, type SafeRead } from './chain.ts'
@@ -70,11 +71,13 @@ import { classifyEngineError, EngineHealthTracker, GasReserveTracker, logErr, RE
 import type { Relayer } from './relayer.ts'
 import { yieldFee, YIELD_FEE_BPS, YIELD_FEE_FROM } from './yield-fee.ts'
 import { revertData } from './bundler.ts'
-import { readChainUsage, readPolicyBudgets, type ChainUsage } from './session-usage.ts'
+import { OWNER_NONCE_KEY } from '@mamoru/account/userop'
+import { POLICY_BUDGET_ABI, readChainUsage, readPolicyBudgets, type ChainUsage } from './session-usage.ts'
 import { scoped } from './rpc-scope.ts'
 import { bridgeLeftOf } from './bridge-left.ts'
 import { SpendHold, SPEND_HOLD_PROBE_MS, isSpend, spendDenialOf } from './window-hold.ts'
 import { clampHarvested, harvestedOf } from './harvested.ts'
+import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, holdWaits, inTheWay, lastHoldOp, splitWithdrawal, unknownOp, unsettledOps, type Counters, type HoldBook, type HoldOut, type HoldSeen } from './hold-book.ts'
 import { clampSavings, clipBooks, SAVINGS_ASSET, savingsObs, savingsOf, savingsOutOf, savingsView, type SavingsOut, type VaultRead } from './savings.ts'
 import { DEFAULT_SPONSOR, RESERVE_REFILLS_PER_DAY, SPONSOR_WINDOW_MS, activationRefusal, refillRefusal, monadSponsor, boundedSponsor, recentSponsored, sponsorRefusal, type SponsoredKind, type SponsorEntry, type SponsorPolicy } from './sponsorship.ts'
 import type { AccountState, ArmedActivation, RemoteSafeRecord, StateStore, StoredGrant, StoredOp } from './state.ts'
@@ -140,9 +143,11 @@ export type AuthorizationSnapshot = {
  * otto/mamoru#617 (spec 019 ST-08). `choice`: the row held for the account (`kept`: the last settings body did not bring
  * it), null when there is none. `runs`: what the engine decides with; `unknown` buys nothing, whatever the choice says,
  * and `none` is the account's policy as before. `finished`: the account got to what was chosen; it stays so until the
- * next choice.
+ * next choice. `waits` (otto/mamoru#618, spec 020 HB-19): bitcoin left to buy or to sell that waits, since when and why.
  */
-export type StrategyReport = { choice: HeldChoice | null; runs: 'vault' | 'policy' | 'unknown' | 'none'; finished: boolean }
+export type StrategyReport = { choice: HeldChoice | null; runs: 'vault' | 'policy' | 'unknown' | 'none'; finished: boolean; waits?: { code: string; since: string } }
+/** HB-19: a buy or a sale of the held token that waits longer than this is told to ops, once. */
+const HOLD_WAIT_ALERT_MS = 86_400_000
 const RELAYER_BALANCE_CACHE_MS = 60_000
 /**
  * otto/mamoru#412: the gas one engine bundle may take, for the relayer check before an op opens. Above the largest bundle
@@ -203,6 +208,10 @@ const DEPOSIT_SCAN_MS = 30_000
 const DEPOSIT_SCAN_BRAKED_MS = 120_000
 const DEPOSIT_IDLE_SCAN_MS = 30 * 60_000
 const DEPOSIT_SCAN_WAIT_MS = 1_000
+/** otto/mamoru#618: how long a review waits for the look for a deposit it needs (HB-09, HB-13). Past it the review goes on without. */
+const HOLD_DEPOSIT_WAIT_MS = 10_000
+/** Quotes a withdrawal asks for to size a sale of the held token, after the one for all of it (saleOf). */
+const SALE_STEPS = 3
 const DEPOSIT_CURRENT_MS = DEPOSIT_SCAN_MS + 5_000
 const DEPOSIT_HEAD_CACHE_MS = 10_000
 /** Pages of DEPOSIT_PAGE_BLOCKS one look reads at most: DEPOSIT_LOOK_BLOCKS, one eth_getLogs (otto/mamoru#456). */
@@ -476,7 +485,7 @@ export function nextReview(more: boolean, followUps: number, overBudget: boolean
 export function sameWaiting(a: Runner['waiting'], b: Runner['waiting']): boolean {
   const xs = a ?? []
   const ys = b ?? []
-  return xs.length === ys.length && xs.every((w, i) => w.bucket === ys[i]!.bucket && w.pool === ys[i]!.pool && w.code === ys[i]!.code && w.amountUsdc === ys[i]!.amountUsdc)
+  return xs.length === ys.length && xs.every((w, i) => w.bucket === ys[i]!.bucket && w.pool === ys[i]!.pool && w.code === ys[i]!.code && w.amountUsdc === ys[i]!.amountUsdc && w.hold === ys[i]!.hold)
 }
 /** otto/mamoru#140 (part2 #9): the most a pending owner tx (prepared, not yet signed) holds engine review for. */
 export const REVIEW_HOLD_MAX_MS = 5 * 60_000
@@ -859,6 +868,8 @@ export type OperatorConfig = {
    * where v6 is. Offered only through the scoped flag `base_v8`: Starts and the move of v6/v7 accounts. Absent: not offered.
    */
   v8Policy?: PolicyVersion
+  /** otto/mamoru#618: the deployed v9 policy (`70 / 30`, boot.ts `resolveV9Policy`), set only where v8 is. Reached only by an owner's choice. */
+  v9Policy?: PolicyVersion
   /** otto/mamoru#129 runtime flags from the settings pull; `onchain_action_policy_v4` offers the v4 renewal per account. Absent: every flag off. */
   opsFlags?: () => Partial<Record<OpsFlagName, boolean>>
   /** otto/mamoru#217: enabled scopable flags from the settings pull: null = everyone (explicit), list = those accounts
@@ -1148,13 +1159,15 @@ type Prepared = {
   extend?: boolean
   base?: Hex[]
   /** transfer: what the history line shows. */
-  meta?: { amountUsdc: string; asset?: string; to: Hex; feeUsdc?: string; feeVaultUsdc?: string; savingsOut?: SavingsOut; vaultOut?: { vault: string; amountUsdc: string }[] } & Partial<ReturnType<typeof tierMeta>>
+  meta?: { amountUsdc: string; asset?: string; to: Hex; feeUsdc?: string; feeVaultUsdc?: string; savingsOut?: SavingsOut; holdOut?: HoldOut; vaultOut?: { vault: string; amountUsdc: string }[] } & Partial<ReturnType<typeof tierMeta>>
   /**
    * transfer (otto/mamoru#155): the price divergence warning this prepare returned, and each diverging swap with the
    * minimum its calldata carries. Submit runs only with this quoteId accepted and no live quote under a minimum.
    */
   divergence?: PriceDivergenceWarning
   accepted?: AcceptedSwap[]
+  /** transfer/stop under a policy that holds a token (otto/mamoru#618, spec 020 HB-14): what it was prepared on (holdMoved). */
+  held?: HoldSeen
   /** activate (spec 006): the cap, in base units, that the owner's summary named. A later raise of the cap never lets more in under this signature. */
   capUsdc?: string
   /** activate (otto/mamoru#140 part2 #3): the account's owner generation it was prepared at; any owner change since makes it stale. */
@@ -1206,12 +1219,17 @@ type Prepared = {
   monadSell?: { input: MonadSellInput; safeTxHash: Hex }
   /** otto/mamoru#430: what a Stop's calls were built from (buildStop's input without the nonce and the fee); hold completes it and returns it as `stop`. */
   stopPlan?: StopPlan
+  /** renew (otto/mamoru#618, spec 020 HB-03): the owner chose `70 / 30`; what buildStrategyMove built the calls from. Sent only by submitStrategyMove. */
+  strategyMove?: StrategyMoveInput
 }
 
 /** otto/mamoru#430: the part of a Stop's builder input its plan chooses. */
 type StopPlan = Pick<StopInput, 'revokes' | 'positions' | 'deadline' | 'vaultExits' | 'swaps'>
 
-type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** otto/mamoru#534: a review is running (from its timer or a fleet tick's kick). */ reviewing?: boolean; /** otto/mamoru#502: the last review asked for another at once: the next one is full, whatever the gate knows. */ wantFull?: boolean; /** otto/mamoru#534: starts the review now, in place of the timer. */ kick?: () => void; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** otto/mamoru#530: when (ms) the restart floor this loop set is past, until a review decides; the quick reviews it took, and the delay of the next one. */ floorAt?: number; floorRetries?: number; floorRetryMs?: number; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** otto/mamoru#549: harvested USDC waiting to reach the savings deposit's floor, from the last review. */ savingsWait?: { pendingUsdc: string; floorUsdc: string } | null; /** The pending amount the last review saw, whatever the floor: only its change is news for /funding. */ savingsPending?: string; /** otto/mamoru#617: the choice the review under way runs for (Operator.strategyMoveOf). */ choice?: { id: number; strategy: 'vault' } | null; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
+type Runner = { engine: Engine; timer: ReturnType<typeof setTimeout> | null; stopped: boolean; /** otto/mamoru#534: a review is running (from its timer or a fleet tick's kick). */ reviewing?: boolean; /** otto/mamoru#502: the last review asked for another at once: the next one is full, whatever the gate knows. */ wantFull?: boolean; /** otto/mamoru#534: starts the review now, in place of the timer. */ kick?: () => void; /** Quick follow-up reviews in a row (see FOLLOW_UP_MS), and how many of the last did nothing. */ followUps?: number; grace?: number; /** An engine op was unsettled when this loop started: the first tick sets the observation floor past the head. */ floorPending?: boolean; /** otto/mamoru#530: when (ms) the restart floor this loop set is past, until a review decides; the quick reviews it took, and the delay of the next one. */ floorAt?: number; floorRetries?: number; floorRetryMs?: number; /** When (ms) the next review is due. */ nextAt?: number; /** otto/mamoru#454: a quick follow-up was given for a transient RPC error since the last review that decided. */ transientRetried?: boolean; /** The provider's head was seen past the account's activation block. */ pastActivation?: boolean; /** When the last review that reached a decision started (ms); absent before the first. */ reviewedAt?: number; /** otto/mamoru#127, #128: buckets of the last decision whose savings wait, with why. */ waiting?: { bucket: string; pool: string | null; code: string; amountUsdc: string; hold?: 'buy' | 'sell' }[]; /** otto/mamoru#223: out-of-range positions the last decision does not re-range, with the re-range code. */ rangeHolds?: { tokenId: string; code: string }[]; /** otto/mamoru#549: harvested USDC waiting to reach the savings deposit's floor, from the last review. */ savingsWait?: { pendingUsdc: string; floorUsdc: string } | null; /** The pending amount the last review saw, whatever the floor: only its change is news for /funding. */ savingsPending?: string; /** otto/mamoru#617: the choice the review under way runs for (Operator.strategyMoveOf). */ choice?: { id: number; strategy: 'vault' | 'policy' } | null; /** Since when the journal has had an operation left `included` (ms); absent when it has none. */ includedAt?: number; epoch: number; run: number; seen: Map<string, string>; alias: Map<string, string> }
+
+/** otto/mamoru#617 (ST-15): whether an engine under `policy` decides for a choice of `strategy`. */
+const decidesOn = (policy: PolicyVersion, strategy: 'vault' | 'policy') => (strategy === 'vault' ? policy.strategy === 'vault' : policy.strategy === undefined && policy.hold !== undefined)
 
 const ENGINE_STATE: Record<OpRecord['state'], OpView['state'] | null> = {
   proposed: 'proposed',
@@ -1262,6 +1280,11 @@ export function opStepView(o: Pick<OpRecord, 'kind' | 'causeCode' | 'quote' | 'm
 }
 
 const now = () => new Date().toISOString()
+
+const SAFE_NONCE_ABI = parseAbi(['function nonce() view returns (uint256)'])
+
+/** An EntryPoint nonce's place on its lane (the low 64 bits; the rest names the lane), decimal. */
+const laneSeq = (nonce: bigint): string => (nonce & ((1n << 64n) - 1n)).toString()
 
 /** otto/mamoru#508: the same owners in the same order (Safe `getOwners` order). */
 function sameOwnerList(a: readonly string[], b: readonly string[]): boolean {
@@ -1667,7 +1690,7 @@ export class Operator {
   snapshotTargets(): SnapshotTarget[] {
     return Object.values(this.store.state.accounts)
       .filter((a) => a.active || !!a.armed)
-      .map((a) => ({ accountKey: a.accountKey, safe: a.ctx.address, active: !!a.active, armed: !!a.armed, ...(this.hasVaults(a) ? { vaults: true } : {}) }))
+      .map((a) => ({ accountKey: a.accountKey, safe: a.ctx.address, active: !!a.active, armed: !!a.armed, ...(this.hasVaults(a) ? { vaults: true } : {}), ...(this.heldTokenOf(a) ? { held: this.heldTokenOf(a)! } : {}) }))
   }
 
   /**
@@ -1744,7 +1767,30 @@ export class Operator {
     // On the policy as signed, which decides whether a choice can run: no setting does, and one that fails to build for one
     // account must not take /metrics down for the rest.
     const { strategy } = withStrategy(this.policyOf(acc), this.cfg.strategies.strategyOf(acc.accountKey))
-    return { choice, runs: strategy ?? (choice ? 'policy' : 'none'), finished: !!choice && acc.strategyDone === choice.id }
+    return { choice, runs: strategy ?? (choice ? 'policy' : 'none'), finished: !!choice && acc.strategyDone === choice.id, ...(acc.holdWait ? { waits: { code: acc.holdWait.code, since: acc.holdWait.since } } : {}) }
+  }
+
+  /**
+   * HB-19: what is left to buy or to sell of the held token waits, from the first review that said so until one that does
+   * not. A review that only waits for an operation says neither.
+   */
+  private noteHoldWait(acc: AccountState, d: Decision): void {
+    if (d.reason === 'DECIDE_SLOT_BUSY' || d.holdWait?.code === 'DECIDE_SLOT_BUSY') return
+    const row = this.choiceRow(acc)
+    // Another choice waits for something else: its own day starts.
+    const was = acc.holdWait?.row === row ? acc.holdWait : undefined
+    const code = d.holdWait?.code
+    if (!code) {
+      if (!acc.holdWait) return
+      delete acc.holdWait
+      return this.store.save()
+    }
+    const since = was?.since ?? now()
+    const late = !was?.told && Date.now() - Date.parse(since) > HOLD_WAIT_ALERT_MS
+    if (was?.code === code && !late) return
+    acc.holdWait = { row, since, code, ...(was?.told || late ? { told: true as const } : {}) }
+    this.store.save()
+    if (late) logErr('[alert]', `${acc.accountKey.slice(0, 8)} has ${fmtUsdc(d.holdWait!.amount)} USDC of bitcoin to ${this.enginePolicyOf(acc).strategy === 'vault' ? 'sell' : 'buy'} waiting since ${since}: ${code}`)
   }
 
   /**
@@ -1754,7 +1800,10 @@ export class Operator {
   private noteStrategyDone(acc: AccountState, d: Decision, obs: Observation): void {
     const choice = this.cfg.strategies?.heldChoiceOf(acc.accountKey)
     if (!choice || acc.strategyDone === choice.id || d.kind !== 'hold' || d.reason === 'DECIDE_SLOT_BUSY') return
-    if (!vaultMoveDone(obs, this.enginePolicyOf(acc))) return
+    const policy = this.enginePolicyOf(acc)
+    // `70 / 30` is there once its amount was fixed for this choice and what is left of it is not worth a buy.
+    const held = choice.strategy === 'policy' && choice.policyId === acc.policyId && !!acc.holdBook?.open && !acc.holdBook.doubt && acc.holdBook.row === choice.id
+    if (!(held ? holdMoveDone(obs, policy) : vaultMoveDone(obs, policy))) return
     const was = acc.strategyDone
     acc.strategyDone = choice.id
     // On its steps too (ST-15): `strategyDone` forgets it at the next choice, History does not.
@@ -1773,12 +1822,26 @@ export class Operator {
 
   /**
    * otto/mamoru#617 (spec 019 ST-15): the choice this account has not got to yet, whose operations are the steps of one
-   * History entry; null for none. Only `vault`, which has a rule that ends its move (`vaultMoveDone`): under one that never
-   * ends, every later operation of the account would hide in that entry.
+   * History entry; null for none. Only one with a rule that ends its move (`vaultMoveDone`, `holdMoveDone`): under one that
+   * never ends, every later operation of the account would hide in that entry. `70 / 30` from its signed transaction on.
    */
-  private strategyMoveOf(acc: AccountState): { id: number; strategy: 'vault' } | null {
+  private strategyMoveOf(acc: AccountState): { id: number; strategy: 'vault' | 'policy' } | null {
     const held = this.cfg.strategies?.heldChoiceOf(acc.accountKey)
-    return held?.strategy === 'vault' && acc.strategyDone !== held.id ? { id: held.id, strategy: held.strategy } : null
+    if (!held || acc.strategyDone === held.id) return null
+    if (held.strategy === 'vault') return { id: held.id, strategy: held.strategy }
+    return held.strategy === 'policy' && held.policyId === acc.policyId && this.policyOf(acc).hold ? { id: held.id, strategy: held.strategy } : null
+  }
+
+  /**
+   * otto/mamoru#618: the owner's transaction that put the account on `70 / 30` is the first step of that change. It was sent
+   * before the choice had a row, so it is marked when the row arrives. A later choice of the same strategy has none.
+   */
+  private markSignedChoice(acc: AccountState, choice: { id: number; strategy: 'vault' | 'policy' } | null): void {
+    if (choice?.strategy !== 'policy') return
+    const signed = acc.ops.findLast((o) => o.strategyMove && o.state === 'confirmed')
+    if (!signed || signed.choice) return
+    signed.choice = { ...choice }
+    this.store.save()
   }
 
   /** GET /metrics: relayer ETH balance, cached 60s so a metrics poll never adds RPC load. */
@@ -2382,7 +2445,10 @@ export class Operator {
       registry: this.cfg.registry,
       client: this.client,
       relayer: () => this.relayer.address,
-      send: (tx, onSigned) => this.relayer.send(tx, undefined, undefined, onSigned),
+      send: async (tx, onSigned) => {
+        await this.noteSignerNonce(tx.to)
+        return this.relayer.send(tx, undefined, undefined, onSigned)
+      },
       sleep: this.pause,
       inFlight: {
         get: (k) => this.store.state.accounts[k]?.backupInFlight,
@@ -2700,7 +2766,10 @@ export class Operator {
       registry: this.cfg.registry,
       client: this.client,
       relayer: () => this.relayer.address,
-      send: (tx) => this.relayer.send(tx),
+      send: async (tx) => {
+        await this.noteSignerNonce(tx.to)
+        return this.relayer.send(tx)
+      },
       sleep: this.pause,
     })
     return this.guardianRelayHeld
@@ -3950,6 +4019,207 @@ export class Operator {
     return savingsObs(r.books)
   }
 
+  /** otto/mamoru#618: the id of the newest choice of this account's owner, 0 without one. */
+  private choiceRow(acc: AccountState): number {
+    const row = this.cfg.strategies?.strategyOf(acc.accountKey)
+    return row && row !== 'unknown' ? row.id : 0
+  }
+
+  /** Whether this policy holds a token beside its weights (`70 / 30`). */
+  private holds(policyId: string | undefined): boolean {
+    return [this.cfg.v9Policy, this.cfg.policy].some((p) => p?.hold !== undefined && p.policyId === policyId)
+  }
+
+  /** HB-20: the token a running account holds on purpose (`70 / 30`), or undefined. A display: a policy that cannot be read has none. */
+  private heldTokenOf(acc: AccountState): string | undefined {
+    try {
+      return acc.active ? this.policyOf(acc).hold?.token : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private setHoldBook(acc: AccountState, book: HoldBook): void {
+    if (acc.holdBook === book) return
+    acc.holdBook = book
+    this.store.save()
+  }
+
+  /**
+   * HB-17: the approval that first put this account on a policy with `hold` ran: its book starts at the counters kept with it.
+   * An account that ran one before keeps its book, and one that lost it gets none here (holdForReview says so).
+   */
+  private openHoldBook(acc: AccountState, before: string | undefined): void {
+    if (acc.holdBook || !this.holds(acc.policyId) || this.holds(before)) return
+    const from = acc.ops.findLast((o) => o.holdFrom && o.opId.startsWith('own-'))?.holdFrom
+    if (from) acc.holdBook = { row: 0, counters: from }
+  }
+
+  /** HB-16: a Stop ends what was left to buy; started again, the account buys nothing until its owner chooses again. */
+  private closeHoldBook(acc: AccountState): void {
+    if (acc.holdBook) acc.holdBook = closeBook(acc.holdBook, this.choiceRow(acc))
+    delete acc.holdWait
+  }
+
+  /**
+   * HB-17: a transaction of the owner that changes signers takes a Safe nonce and moves no money, and is not stored as an
+   * op: its nonce is written down before it is sent, for an account with a hold book. Throws when it cannot be read.
+   */
+  private async noteSignerNonce(to: Address | null | undefined): Promise<void> {
+    const acc = to && Object.values(this.store.state.accounts).find((a) => a.holdBook && a.ctx.address.toLowerCase() === to.toLowerCase())
+    if (!acc) return
+    const nonce = ((await this.client.readContract({ address: to, abi: SAFE_NONCE_ABI, functionName: 'nonce' })) as bigint).toString()
+    if (!acc.holdBook || acc.holdBook.signerNonces?.includes(nonce)) return
+    this.setHoldBook(acc, { ...acc.holdBook, signerNonces: [...(acc.holdBook.signerNonces ?? []), nonce] })
+  }
+
+  /**
+   * HB-17, asked by ops (POST /hold-book/<account key>, signed). `doubt`: nothing more is bought for the account (what whoever
+   * restores a state file asks for every one of them). `clear`: the book starts again with what was left to buy, 0 when that
+   * cannot be shown; refused while an operation of the account is on its way.
+   */
+  async opsHoldBook(accountKey: string, p: { action: 'doubt' | 'clear'; dueUsdc?: string; reason: string }): Promise<{ due: string; doubt: string | null }> {
+    const acc = this.store.state.accounts[accountKey]
+    if (!acc) throw new HttpError(404, 'ACCOUNT_UNKNOWN', 'no such account')
+    if (!acc.holdBook) throw new HttpError(409, 'HOLD_BOOK_NONE', 'this account never ran a policy that holds a token')
+    if (!p.reason.trim()) throw new HttpError(400, 'BAD_REQUEST', 'say why')
+    if (p.action === 'doubt') {
+      this.doubtHold(acc, `by ops: ${p.reason.trim().slice(0, 200)}`)
+      return { due: '0', doubt: acc.holdBook.doubt?.why ?? null }
+    }
+    if (!acc.holdBook.doubt) throw new HttpError(409, 'HOLD_BOOK_FINE', 'this book is not in doubt: nothing to clear')
+    if (p.dueUsdc === undefined || !/^\d{1,15}$/.test(p.dueUsdc)) throw new HttpError(400, 'BAD_REQUEST', 'dueUsdc: what is left to buy, in USDC base units, 0 when it cannot be shown')
+    const due = BigInt(p.dueUsdc)
+    return this.lock(accountKey).run(async () => {
+      const busy = () => unsettledOps(acc.ops, Date.now()).length > 0
+      if (busy()) throw new HttpError(409, 'HOLD_BOOK_BUSY', 'an operation of this account is on its way: look again when it settles')
+      const block = await this.client.getBlockNumber({ cacheTime: 0 })
+      const counters = await this.countersOf(acc, block)
+      if (busy() || !acc.holdBook?.doubt) throw new HttpError(409, 'HOLD_BOOK_BUSY', 'the account moved meanwhile: look again')
+      const why = acc.holdBook.doubt.why
+      this.setHoldBook(acc, clearDoubt(acc.holdBook, { due, counters, block: Number(block), row: this.choiceRow(acc) }))
+      logErr('[alert]', `hold book of ${accountKey.slice(0, 8)} cleared by ops at block ${block} with ${fmtUsdc(due)} USDC left to buy (it was: ${why}; ${p.reason.trim().slice(0, 200)})`)
+      return { due: due.toString(), doubt: null }
+    })
+  }
+
+  /** HB-17: the book of this account is not believed from here on; the first time, somebody is told. */
+  private doubtHold(acc: AccountState, why: string): NonNullable<Observation['hold']> {
+    const book = acc.holdBook ?? { row: 0, counters: { owner: '0', engine: '0', safe: '0' } }
+    if (!book.doubt) {
+      this.setHoldBook(acc, doubtBook(book, why, now()))
+      logErr('[alert]', `hold book of ${acc.accountKey.slice(0, 8)} not believed: ${why}; nothing is bought until somebody clears it with what was left to buy`)
+    }
+    return { left: { window: 0n, total: 0n }, due: 0n, reserve: false, wait: 'DECIDE_HOLD_BOOK_WRONG' }
+  }
+
+  /** The account's operation counters (hold-book.ts), at `block` or at the head. `safeNonce`: read already. */
+  private async countersOf(acc: AccountState, block?: bigint, safeNonce?: bigint): Promise<Counters> {
+    const safe = acc.ctx.address as Address
+    const at = block === undefined ? {} : { blockNumber: block }
+    const entryPoint = { address: address('EntryPointV07', this.cfg.registry), abi: entryPointV07Abi, functionName: 'getNonce' as const, ...at }
+    const [owner, engine, nonce] = await Promise.all([
+      this.client.readContract({ ...entryPoint, args: [safe, OWNER_NONCE_KEY] }) as Promise<bigint>,
+      this.client.readContract({ ...entryPoint, args: [safe, sessionNonceKey(0, address('SmartSession', this.cfg.registry))] }) as Promise<bigint>,
+      safeNonce ?? (this.client.readContract({ address: safe, abi: SAFE_NONCE_ABI, functionName: 'nonce', ...at }) as Promise<bigint>),
+    ])
+    return { owner: laneSeq(owner), engine: laneSeq(engine), safe: nonce.toString() }
+  }
+
+  /** What the signed limits of the held pool still let through, as the contract counts them, less 1 % (a price that moved). */
+  private async holdLeft(acc: AccountState, policy: PolicyVersion, block: bigint): Promise<{ window: bigint; total: bigint }> {
+    const [window, total] = await this.client.readContract({
+      address: policy.actionPolicy!.address,
+      abi: POLICY_BUDGET_ABI,
+      functionName: 'budgetLeft',
+      args: [acc.ctx.address as Address, entry(policy.hold!.pool, this.cfg.registry).address as Address],
+      blockNumber: block,
+    })
+    return { window: (window * 99n) / 100n, total: (total * 99n) / 100n }
+  }
+
+  /** HOLD_DEPOSIT_WAIT_MS; a test sets its own. */
+  private holdDepositWaitMs = HOLD_DEPOSIT_WAIT_MS
+
+  /**
+   * otto/mamoru#618 (spec 020 HB-07 to HB-17): what the account's book says for this review, opened, counted and compared
+   * with the chain first. Undefined: nothing to buy nor to keep aside. The chain is read only when there is something to
+   * buy or to sell, so an account that is done costs no reads.
+   */
+  private async holdForReview(acc: AccountState, obs: Observation): Promise<Observation['hold'] | undefined> {
+    const policy = this.enginePolicyOf(acc)
+    const rule = policy.hold
+    if (!rule || policy.strategy === 'unknown') return undefined
+    const block = Number(obs.block.number)
+    const row = this.cfg.strategies?.strategyOf(acc.accountKey)
+    if (!acc.holdBook) return this.doubtHold(acc, 'there is none')
+    if (policy.strategy === 'vault') {
+      // HB-12: nothing is left to buy, and what is held goes, within what the approval still lets through.
+      if (acc.holdBook.open || acc.holdBook.row < this.choiceRow(acc)) this.setHoldBook(acc, closeBook(acc.holdBook, this.choiceRow(acc)))
+      return (obs.balances[rule.token] ?? 0n) > 0n && !obs.slot ? { left: await this.holdLeft(acc, policy, obs.block.number) } : undefined
+    }
+    if (acc.holdBook.doubt) return this.doubtHold(acc, acc.holdBook.doubt.why)
+    // Nothing chosen, or the choice names a policy the account does not run yet: nothing is bought for it (HB-08).
+    if (!row || row === 'unknown' || row.strategy !== 'policy' || row.policyId !== acc.policyId) return undefined
+    const none = { window: 0n, total: 0n }
+    const safe = acc.ctx.address as Address
+    const nowMs = Date.now()
+    const moving = !!obs.slot || unsettledOps(acc.ops, nowMs).length > 0
+    const minEntry = policy.minEntry ?? DEFAULT_MIN_ENTRY
+
+    if (!acc.holdBook.open) {
+      if (row.id <= acc.holdBook.row) return undefined
+      // HB-09: fixed once, with the pools empty, nothing on its way and no young deposit. Its USDC waits meanwhile.
+      const opening = holdOpeningOf(obs, policy)
+      if (moving || 'wait' in opening) return { left: none, due: null }
+      await this.waitForDeposits(acc, safe, this.holdDepositWaitMs)
+      const young = (this.depositLooks.get(acc.accountKey)?.arriving ?? []).some((d) => BigInt(d.amountUsdc) >= minEntry)
+      if (young || !this.depositsCurrent(acc, safe)) return { left: none, due: null }
+      const unknown = unknownOp(acc.holdBook, acc.ops, await this.countersOf(acc, obs.block.number), nowMs)
+      if (unknown) return this.doubtHold(acc, `${unknown} is on chain and not in the state file`)
+      // Asked again after the reads: an owner op or a newer choice may have come in meanwhile.
+      if (unsettledOps(acc.ops, Date.now()).length || this.choiceRow(acc) !== row.id || !acc.holdBook || acc.holdBook.doubt) return { left: none, due: null }
+      this.setHoldBook(acc, { ...acc.holdBook, row: row.id, open: { block, due: opening.due.toString(), mark: block.toString(), added: [] } })
+      console.log(`[hold] ${acc.accountKey.slice(0, 8)} choice ${row.id} at block ${block}: ${fmtUsdc(opening.due)} USDC to buy`)
+    }
+
+    // The same strategy chosen again keeps what there is (HB-08).
+    if (acc.holdBook.row < row.id) this.setHoldBook(acc, { ...acc.holdBook, row: row.id })
+    // HB-13: with idle USDC to place, the deposits are read first, so their part is kept aside. Without an answer it goes to
+    // the vault with the rest, and the buy takes it from there once the deposit is counted.
+    if ((obs.balances[policy.savingsAsset] ?? 0n) >= minEntry) await this.waitForDeposits(acc, safe, this.holdDepositWaitMs)
+    let open = acc.holdBook.open
+    if (!open || acc.holdBook.doubt) return undefined
+    const through = acc.depositsSeen?.safe === safe.toLowerCase() ? BigInt(acc.depositsSeen.block) : 0n
+    // Up to the block of this observation: its balances hold every deposit the book counts.
+    if (!obs.slot) open = countDeposits(open, acc.deposits ?? [], acc.ops, through < obs.block.number ? through : obs.block.number, rule.shareBps, nowMs)
+    const due = dueOf(open, acc.ops, block)
+    const coming = (freshDeposits(open, this.depositsFound(acc), acc.ops) * BigInt(rule.shareBps)) / 10_000n
+    const keep = (o: NonNullable<HoldBook['open']>) => o !== acc.holdBook!.open && this.setHoldBook(acc, { ...acc.holdBook!, open: o })
+    // Under the smallest buy there is nothing to keep aside, to check nor to read: it adds up.
+    const floor = holdFloorOf(obs, policy)
+    if (due + coming < floor) {
+      keep(open)
+      return undefined
+    }
+    // HB-10: what is due is never more than its share of the rest of the account, nor than the USDC behind it.
+    const backing = moving ? null : holdBacking(obs, policy)
+    if (backing && due > backing.most) {
+      keep(open)
+      return this.doubtHold(acc, `${fmtUsdc(due)} USDC left to buy, over the ${fmtUsdc(backing.most)} the rest of the account allows`)
+    }
+    if (backing) open = cutDue(open, due, backing.pays, block)
+    const waits = holdWaits(open, acc.ops, block, Number(obs.block.timestamp))
+    keep(waits.open)
+    const book = { due: dueOf(waits.open, acc.ops, block), ...(coming > 0n ? { coming } : {}), reserve: waits.reserve }
+    if (book.due < floor) return { left: none, ...book }
+    if (moving) return { left: none, ...book, wait: 'DECIDE_SLOT_BUSY' }
+    const [counters, left] = await Promise.all([this.countersOf(acc, obs.block.number), this.holdLeft(acc, policy, obs.block.number)])
+    const unknown = unknownOp(acc.holdBook, acc.ops, counters, nowMs)
+    if (unknown) return this.doubtHold(acc, `${unknown} is on chain and not in the state file`)
+    return { left, ...book }
+  }
+
   /**
    * otto/mamoru#413: an account's savings figure (AccountSavings) at `block`, within what that read holds (`usdc`, the
    * vaults, valued at their rates). Every account that keeps books gets one, zero included, so a figure that drops to
@@ -3983,6 +4253,7 @@ export class Operator {
     if (this.cfg.v6Policy?.policyId === acc.policyId) return this.cfg.v6Policy
     if (this.cfg.v7Policy?.policyId === acc.policyId) return this.cfg.v7Policy
     if (this.cfg.v8Policy?.policyId === acc.policyId) return this.cfg.v8Policy
+    if (this.cfg.v9Policy?.policyId === acc.policyId) return this.cfg.v9Policy
     if (this.cfg.policy.policyId === acc.policyId) return this.cfg.policy
     // The lab twin on a fork serves lab v1 sleeves the same way (no chain-writes opt-in on a fork).
     if (MONAD_LAB_POLICIES[acc.policyId] && this.cfg.policy.chain === 'fork') return MONAD_LAB_POLICIES[acc.policyId]!
@@ -3999,7 +4270,7 @@ export class Operator {
    * field counts: null = everyone (and the boolean agrees); a list = only those accounts (key or Safe address, a remote account counting as its home key);
    * malformed reached us as [] = nobody; missing (an older Worker) = nobody.
    */
-  private inScope(acc: Pick<AccountState, 'accountKey' | 'ctx'>, flag: 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey'): boolean {
+  private inScope(acc: Pick<AccountState, 'accountKey' | 'ctx'>, flag: 'multichain_v6' | 'multichain_v6_new' | 'one_auth_v4' | 'vaults_v7' | 'base_v8' | 'strategies' | 'stables_lp_exit' | 'yield_fee' | 'engine_history_lean' | 'review_event_driven' | 'guardian_recovery' | 'approve_any_passkey'): boolean {
     // Spec 018 RC-50: without these two the passkey a recovery installs could neither sign in nor approve.
     if (flag === 'guardian_recovery' && !(this.cfg.opsFlags?.().second_passkey_live === true && this.inScope(acc, 'approve_any_passkey'))) return false
     const scope = this.cfg.opsScopedFlags?.()[flag]
@@ -4343,7 +4614,7 @@ export class Operator {
   private async moneyMapOf(acc: AccountState, safe: Address, r: SafeRead, legsP: Promise<{ safe: Address; key: string; leg: MoneyChain }[]>, engine: FundingView['engine'], deadline: number, peers?: PeerRead): Promise<MoneyMap> {
     const bridge = this.cfg.bridgeMonad
     const legs = await legsP
-    const waiting = acc.active ? engine?.waiting?.[0] : undefined
+    const waiting = acc.active ? engine?.waiting?.find((w) => w.hold !== 'sell') : undefined
     const readAt = this.homeReadAt.get(r) ?? Date.now()
     const home = chainLegOf({
       chainId: this.cfg.chainId,
@@ -4352,6 +4623,7 @@ export class Operator {
       r,
       held: this.heldPositions(acc, r).filter((p) => p.liquidity > 0n || p.tokensOwed0 > 0n || p.tokensOwed1 > 0n),
       extraPositions: this.vaultRows(r),
+      ...(this.heldTokenOf(acc) ? { heldToken: this.heldTokenOf(acc)! } : {}),
       at: new Date(readAt).toISOString(),
       // otto/mamoru#501: a read the chain tail watches the Safe from is current for FUNDING_TAIL_MS.
       // otto/mamoru#521: the age of this very read (taken when it was made, kept with it), never the state of a deposit
@@ -4466,7 +4738,7 @@ export class Operator {
       gasReserveWei: this.policyOf(acc).gasReserveWei.toString(),
       active: acc.active,
       approval: this.approvalView(acc),
-      idle: idleTokens(r, this.cfg.registry),
+      idle: idleTokens(r, this.cfg.registry, this.heldTokenOf(acc)),
       engine,
       positions: [
         // A position the engine emptied (liquidity and owed fees 0, NFT not burned) is no longer working capital: no row.
@@ -4509,12 +4781,17 @@ export class Operator {
     return this.tailWatch?.covers(safe, { block: r.block, deployed: r.deployed, at: this.homeReadAt.get(r) }) ?? false
   }
 
-  /** otto/mamoru#340: funding's read of the Safe, after a look for a deposit, waited on for DEPOSIT_SCAN_WAIT_MS at most. */
+  /** otto/mamoru#340: funding's read of the Safe, after a look for a deposit. */
   private async fundingRead(acc: AccountState, safe: Address, fresh: boolean): Promise<SafeRead> {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    await Promise.race([this.watchDeposits(acc, safe), new Promise<void>((done) => (timer = setTimeout(done, DEPOSIT_SCAN_WAIT_MS)))])
-    clearTimeout(timer)
+    await this.waitForDeposits(acc, safe)
     return this.readSafeCached(acc, safe, fresh)
+  }
+
+  /** A look for a deposit (watchDeposits), waited on for `ms` at most. */
+  private async waitForDeposits(acc: AccountState, safe: Address, ms = DEPOSIT_SCAN_WAIT_MS): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([this.watchDeposits(acc, safe), new Promise<void>((done) => (timer = setTimeout(done, ms)))])
+    clearTimeout(timer)
   }
 
   /** otto/mamoru#340: the last look for a deposit on this Safe read up to the head within DEPOSIT_CURRENT_MS. */
@@ -4862,6 +5139,12 @@ export class Operator {
       }
       if (rebuilt?.toLowerCase() !== safeTxHash.toLowerCase()) throw safeHttpError(500, 'OPERATOR_ERROR')
     }
+    // otto/mamoru#618: a change of strategy is the builder's tx too (the Worker rebuilds it), so never one the Safe pays itself.
+    if (extra.strategyMove) {
+      if (fee.refund) throw new HttpError(503, 'SPONSOR_UNAVAILABLE', 'Mamoru cannot pay for this right now: nothing was changed, try again later')
+      extra.strategyMove = { ...extra.strategyMove, safeNonce: nonce.toString() }
+      if (buildStrategyMove(extra.strategyMove, this.cfg.registry).safeTxHash.toLowerCase() !== safeTxHash.toLowerCase()) throw safeHttpError(500, 'OPERATOR_ERROR')
+    }
     if (kind === 'activate' && extra.built && fee.refund) throw new HttpError(503, 'SPONSOR_UNAVAILABLE', 'Mamoru cannot pay for this Start right now: nothing was changed, try again later')
     if (kind === 'activate' && extra.built && (extra.built.safeTxHash.toLowerCase() !== safeTxHash.toLowerCase() || extra.built.input.safeNonce !== nonce.toString())) {
       throw new HttpError(409, 'ONE_AUTH_STALE', 'your Safe changed while the Start was prepared: prepare it again')
@@ -4879,7 +5162,7 @@ export class Operator {
     // otto/mamoru#151: a renewal's grants are all of one policy, the one its summary was built from (renewPolicyOf).
     const policyId = kind === 'renew' ? renewPolicyOf(extra.grants ?? []) : undefined
     this.prepared.set(prepareId, { prepareId, accountKey: acc.accountKey, kind, tx, safeTxHash, expires, ...extra, ...(policyId ? { policyId } : {}), safe, ...(fee.sponsorKind ? { sponsorKind: fee.sponsorKind } : {}), ...(fee.feeWei ? { feeWei: fee.feeWei.toString() } : {}) })
-    return { safe: live.safe, chainId: this.cfg.chainId, safeTxHash, summary: fee.line ? [...summary, fee.line] : summary, expiresAt: new Date(expires).toISOString(), prepareId, ...(policyId ? { policyId } : {}), ...(kind === 'renew' ? { move: extra.move === true } : {}), ...(extra.remote ? { remote: { chainId: extra.remote.chainId, address: extra.remote.address, spec: extra.remote.spec } } : {}), ...(kind === 'migrate-v4' ? { ...migrateFields(tx, extra.step ?? 0, movedTo(calls)), ...(extra.built ? { input: extra.built.input } : {}) } : {}), ...(kind === 'activate' && extra.built ? { input: extra.built.input } : {}), ...(extra.returnHome ? { returnHome: extra.returnHome.input } : {}), ...(extra.monadSell ? { monadSell: extra.monadSell.input } : {}), ...(stopInput ? { stop: stopInput } : {}) }
+    return { safe: live.safe, chainId: this.cfg.chainId, safeTxHash, summary: fee.line ? [...summary, fee.line] : summary, expiresAt: new Date(expires).toISOString(), prepareId, ...(policyId ? { policyId } : {}), ...(kind === 'renew' ? { move: extra.move === true } : {}), ...(extra.remote ? { remote: { chainId: extra.remote.chainId, address: extra.remote.address, spec: extra.remote.spec } } : {}), ...(kind === 'migrate-v4' ? { ...migrateFields(tx, extra.step ?? 0, movedTo(calls)), ...(extra.built ? { input: extra.built.input } : {}) } : {}), ...(kind === 'activate' && extra.built ? { input: extra.built.input } : {}), ...(extra.returnHome ? { returnHome: extra.returnHome.input } : {}), ...(extra.monadSell ? { monadSell: extra.monadSell.input } : {}), ...(stopInput ? { stop: stopInput } : {}), ...(extra.strategyMove ? { strategyMove: extra.strategyMove } : {}) }
   }
 
   /** The policy a renewal of `acc` targets now: the move's target when one is offered, else the account's own. */
@@ -5094,16 +5377,7 @@ export class Operator {
     // Sized at the account cap, not the observed deposit: the same signature bounds any deposit up to the cap,
     // so the owner can sign before any USDC arrives (armed activation). Priced at each pool's TWAP, not slot0, which a
     // swap in the read block could move to shrink or inflate the volatile caps the owner signs (otto/mamoru#140).
-    const prices = Object.fromEntries(
-      await Promise.all(
-        [...new Set([livePool(this.cfg.registry), ...policy.buckets.flatMap((b) => b.pools)])].map(async (pool) => {
-          const tick = await twapTickAt(this.client, address(pool, this.cfg.registry), policy.execution.twapWindowSeconds, r.block).catch(() => null)
-          if (tick === null) throw new HttpError(503, 'PRICE_UNAVAILABLE', 'a pool price could not be checked right now; try again in a moment')
-          const pr = priceOf(pool, sqrtRatioAtTick(tick), this.cfg.registry)
-          return [pr.asset, { num: pr.num, den: pr.den }]
-        }),
-      ),
-    )
+    const prices = await this.approvalPrices(policy, r.block)
     const caps = computeCaps(policy, cap, prices)
     // Spec 007 T7 (P1 1): a v4 policy's grants go out with MamoruActionPolicy (and its per-pool Init) and
     // MamoruGasPolicy, bound to the deployed addresses the policy config names; never without them.
@@ -5156,6 +5430,20 @@ export class Operator {
     })
     // What this transaction admits (a pool whose sessions all come in a later step is admitted there).
     return { sessionKey, caps, stored, batch, ...(newKey ? { newKey } : {}), ...(v4 ? { v4: { generation: v4.generation, admitted: stored.reduce((n, g) => n + (g.admit?.length ?? 0), 0) } } : {}) }
+  }
+
+  /** The TWAP of each pool of `policy`, that sizes the limits an approval counts in tokens (`approval`). */
+  private async approvalPrices(policy: PolicyVersion, block: bigint): Promise<Record<string, { num: bigint; den: bigint }>> {
+    return Object.fromEntries(
+      await Promise.all(
+        [...new Set([livePool(this.cfg.registry), ...policy.buckets.flatMap((b) => b.pools)])].map(async (pool) => {
+          const tick = await twapTickAt(this.client, address(pool, this.cfg.registry), policy.execution.twapWindowSeconds, block).catch(() => null)
+          if (tick === null) throw new HttpError(503, 'PRICE_UNAVAILABLE', 'a pool price could not be checked right now; try again in a moment')
+          const pr = priceOf(pool, sqrtRatioAtTick(tick), this.cfg.registry)
+          return [pr.asset, { num: pr.num, den: pr.den }]
+        }),
+      ),
+    )
   }
 
   /**
@@ -5314,6 +5602,89 @@ export class Operator {
     // otto/mamoru#293: an account on V4 never renews, extends or upgrades (its one session has no end).
     if (this.onV4(this.account(ctx, { readOnly: true }).acc)) return Promise.reject(new HttpError(409, 'ONE_AUTH_NO_RENEWAL', 'this account runs on one approval that does not expire: there is nothing to renew'))
     return this.lock(ctx.accountKey).run(() => this.planRenew(ctx))
+  }
+
+  /**
+   * otto/mamoru#618 (spec 020 HB-03): the signature that puts an account on `70 / 30`, prepared because its owner chose it
+   * and for no other reason: v4Target never offers this policy and a Start never picks it. One signature or none.
+   */
+  prepareStrategyMove(ctx: AccountContext, req: { policyId?: unknown }): Promise<OwnerTxToSign> {
+    return this.lock(ctx.accountKey).run(() => this.planStrategyMove(ctx, req?.policyId))
+  }
+
+  submitStrategyMove(ctx: AccountContext, body: OwnerSignature): Promise<OpView> {
+    return this.submit(ctx, 'renew', body, { strategyMove: true })
+  }
+
+  private async planStrategyMove(ctx: AccountContext, policyId: unknown): Promise<OwnerTxToSign> {
+    this.assertLive()
+    const { acc, live } = this.account(ctx, { readOnly: true })
+    await this.settleRenewals(acc)
+    const policy = await this.strategyMoveTarget(acc, policyId)
+    this.assertRenewable(acc)
+    if (!acc.sessionKey) throw safeHttpError(500, 'OPERATOR_ERROR')
+    const r = await this.readOf(acc, live.safe)
+    const paused = await this.readPaused(acc, r.block)
+    if (paused === null) throw new HttpError(503, 'PAUSE_STATE_UNAVAILABLE', 'whether a guardian has paused Mamoru on your Safe could not be read just now: nothing was changed, try again in a minute')
+    // As a renewal: sized for the cap now, never under the one signed, and every session there may be goes in the same transaction.
+    const signed = this.signedCapOf(acc)
+    const now = this.capFor(acc)
+    const cap = now > signed ? now : signed
+    const revokes = [...new Set([...acc.grants.map((g) => g.permissionId), ...(acc.superseded ?? []), ...this.unsettledRenewalGrants(acc)].map((id) => id.toLowerCase() as Hex))]
+    const [v4, prices, block] = await Promise.all([this.v4Context(acc, live, policy, r.block, 'full'), this.approvalPrices(policy, r.block), this.client.getBlock({ blockNumber: r.block })])
+    const t = Number(block.timestamp)
+    const input: StrategyMoveInput = {
+      chainId: this.cfg.chainId,
+      safe: live.safe,
+      safeNonce: '0', // hold reads it
+      policyId: policy.policyId,
+      capUsdc: cap.toString(),
+      sessionKey: privateKeyToAccount(acc.sessionKey).address,
+      validAfter: t - 60,
+      validUntil: t + policy.session.validitySeconds,
+      salts: strategyMoveKeys(policy).map(() => toHex(randomBytes(32))),
+      prices: Object.entries(prices).map(([asset, p]) => ({ asset, num: p.num.toString(), den: p.den.toString() })),
+      generation: v4.generation.toString(),
+      admit: Object.entries(v4.admitByPool).map(([pool, ids]) => ({ pool, tokenIds: (ids ?? []).map(String) })),
+      trust: !acc.trusted,
+      attest: v4.attest,
+      reattest: v4.reattest,
+      attestData: v4.attestData,
+      revokes,
+      ...(paused ? { pauseEnds: true } : {}),
+    }
+    const { calls, grants } = buildStrategyMove(input, this.cfg.registry)
+    const gas = (await this.ownerTxGasEstimate(live, calls, r.block)) ?? (await this.ownerTxGasLimit(live, calls, r.block))
+    if (gas === null) throw new HttpError(503, 'SIMULATION_UNAVAILABLE', 'this approval could not be simulated just now: nothing was changed, try again in a minute')
+    if (gas > RENEW_GAS_BUDGET) {
+      logErr(`[strategy] ${acc.accountKey} the change to ${policy.policyId} takes ~${gas} gas, over ${RENEW_GAS_BUDGET}`, { revokes: revokes.length, admit: input.admit })
+      throw new HttpError(409, 'RENEWAL_TOO_LARGE', 'this approval does not fit one transaction on Base: nothing was changed, Mamoru keeps running')
+    }
+    console.log(`[strategy] ${acc.accountKey} prepared the change to ${policy.policyId}: ~${gas} gas, ${grants.length} sessions, ${revokes.length} revoked`)
+    return this.hold(acc, live, 'renew', calls, strategyMoveLines(input, this.cfg.registry), { grants, revokes, capUsdc: cap.toString(), move: true, pauseChecked: true, pausedWarned: paused, strategyMove: input })
+  }
+
+  /**
+   * HB-03: the policy a choice of `70 / 30` moves this account to, or the refusal. Only from the policies whose accounts can
+   * choose it, on this chain, and with no money on another one: what is on Monad would be outside the strategy.
+   */
+  private async strategyMoveTarget(acc: AccountState, policyId: unknown): Promise<PolicyVersion> {
+    const v9 = this.cfg.v9Policy
+    const cur = acc.active ? this.policyOf(acc) : null
+    // The Worker asks the flag too (ST-16). An operator that is not served the choices could not run what it offers.
+    const open = !!this.cfg.strategies && this.inScope(acc, 'strategies')
+    if (!v9 || !cur || !open || policyId !== v9.policyId || !V9_CHOSEN_FROM.has(cur.policyId) || cur.chain !== v9.chain || this.offBase()) {
+      throw new HttpError(409, 'STRATEGY_NOT_OFFERED', 'this strategy is not available for this account')
+    }
+    if (this.cfg.bridgeMonad?.pending(acc.accountKey)) throw new HttpError(409, 'BRIDGE_IN_FLIGHT', 'a transfer to your Safe on Monad is still on its way: try again once it lands, in about 20 minutes')
+    const rs = this.designC(acc)
+    if (rs) {
+      const peer = this.cfg.remotePeers?.[rs.chainId]
+      const status = await peer?.returnHomeStatus?.(this.remoteContext(acc, rs), acc.ctx.address as Address).catch(() => null)
+      if (!status) throw new HttpError(503, 'REMOTE_UNAVAILABLE', 'your Safe on Monad could not be read just now: nothing was changed, try again in a minute')
+      if (status.next !== 'done') throw new HttpError(409, 'FUNDS_ON_MONAD', 'part of your money is still on Monad: bring it home first, then choose this strategy')
+    }
+    return v9
   }
 
   private async planRenew(ctx: AccountContext): Promise<OwnerTxToSign> {
@@ -6253,25 +6624,40 @@ export class Operator {
     const owed = this.inScope(acc, 'yield_fee') && this.cfg.chainId !== BRIDGE_MONAD_CHAIN_ID ? yieldFee(acc.ops, YIELD_FEE_BPS, YIELD_FEE_FROM, await this.remoteFeeBase(acc), this.store.state.vaultFeeFrom ? { from: this.store.state.vaultFeeFrom, now: (r.vaults ?? []).map((v) => ({ name: v.name, shares: v.shares, assets: v.assets })), onSkip: (vault, why) => this.noteVaultFeeSkip(acc.accountKey, vault, why) } : undefined) : null
     let fee = owed?.owedUsdc ?? 0n
     let pay = amount
+    // otto/mamoru#618: null for every policy that holds no token, and then nothing below changes.
+    const held = await this.heldOf(acc, live.safe, r)
     const planFor = async (total: bigint) => {
       let reduce: { pos: PoolPosition; bps: number; lp: LivePosition }[] = []
       let swaps: QuotedSwap[] = []
+      // Spec 020 HB-14: the held side gives its part first, `due` and then a sale; HB-15: the savings path sells none.
+      const split = held?.split ? splitWithdrawal({ total, ...held.split }) : undefined
+      if (held && split && split.sell > 0n && !savingsOnly) {
+        const { sale } = await this.saleOf(acc, held, split.sell, r.block, slip)
+        if (sale) swaps = [sale]
+      }
+      const sold = swaps.reduce((s, x) => s + x.amountOutMinimum, 0n)
+      const holdOut = split && { due: split.due.toString(), ...(split.fresh > 0n ? { fresh: split.fresh.toString() } : {}) }
       // otto/mamoru#210: the stables bucket's vaults pay first (no swap, no price risk); positions only for what they cannot.
       let vaultExits: VaultExit[] = []
       let fromVaults = 0n
-      if (r.usdc < total && r.vaults?.length) {
-        vaultExits = planVaultExit(r.vaults, total - r.usdc, this.bucketVaults(acc)).exits
+      if (r.usdc + sold < total && r.vaults?.length) {
+        vaultExits = planVaultExit(r.vaults, total - r.usdc - sold, this.bucketVaults(acc)).exits
         fromVaults = vaultExits.reduce((s, x) => s + x.assets, 0n)
       }
-      if (r.usdc + fromVaults < total) {
+      if (r.usdc + sold + fromVaults < total) {
         // otto/mamoru#202: the savings path never unwinds a position. Refused with what savings can pay now; with a fee
         // that does not fit, the retry below takes the fee out of the amount, as for any withdrawal.
         if (savingsOnly) throw new HttpError(409, 'SAVINGS_SHORT', `savings can pay about ${fmtUsdc(r.usdc + fromVaults)} USDC right now, less than ${fmtUsdc(total)}; nothing is unwound on this path`)
-        const plan = await this.reducePlan(acc, live.safe, { ...r, usdc: r.usdc + fromVaults }, total, slip)
-        reduce = plan.reduce
-        swaps = plan.swaps
+        // HB-15: the held token covers what is missing, and no more of it than that; positions only for what it cannot.
+        const { sale, all } = held ? await this.saleOf(acc, held, total - r.usdc - fromVaults, r.block, slip) : { sale: null, all: null }
+        if (sale) swaps = [sale]
+        else {
+          const plan = await this.reducePlan(acc, live.safe, { ...r, usdc: r.usdc + fromVaults }, total, slip, all?.amountOutMinimum)
+          reduce = plan.reduce
+          swaps = plan.swaps
+        }
       }
-      return { reduce, swaps, vaultExits }
+      return { reduce, swaps, vaultExits, holdOut }
     }
     let planned: Awaited<ReturnType<typeof planFor>>
     try {
@@ -6283,7 +6669,7 @@ export class Operator {
       if (amount > fee) pay = amount - fee
       else fee = 0n
     }
-    const { reduce, swaps, vaultExits } = planned
+    const { reduce, swaps, vaultExits, holdOut } = planned
     // otto/mamoru#413 (spec 012 SAV-R5): what this withdrawal takes from the savings books, savings first (pending, then
     // savings shares at this read's vault rate). Where the Safe pays from is unchanged; only the shares' tag moves. Stored
     // on the op and applied when it confirms (savings.ts), never above what the books hold then.
@@ -6308,7 +6694,7 @@ export class Operator {
       ...(r.deployed ? [] : [`Create your Safe ${live.safe} on ${this.chainName()}`]),
       ...vaultExits.map((x) => `Take ${fmtUsdc(x.assets)} USDC out of ${vaultLabel(x.vault, this.cfg.registry)}${x.all ? ' (all of it)' : ''}`),
       ...reduce.map((x) => `Withdraw ${(x.bps / 100).toFixed(2)}% of position #${x.pos.tokenId} (${poolLabel(x.pos.pool, this.cfg.registry)})`),
-      ...swaps.map((sw) => `Swap ${sw.amountIn} ${sw.token} units to at least ${fmtUsdc(sw.amountOutMinimum)} USDC`),
+      ...swaps.map((sw) => (sw.token === held?.token ? `Sell ${fmtUnits(sw.amountIn, entry(sw.token, this.cfg.registry).decimals!)} ${sw.token} for at least ${fmtUsdc(sw.amountOutMinimum)} USDC` : `Swap ${sw.amountIn} ${sw.token} units to at least ${fmtUsdc(sw.amountOutMinimum)} USDC`)),
       ...(out
         ? [
             `Swap ${fmtUsdc(pay)} USDC from your Safe on ${out.route}`,
@@ -6325,11 +6711,12 @@ export class Operator {
     // otto/mamoru#155: a swap under its pool's TWAP is never refused. The plan (and the minimums the owner signs) stay
     // what they are without it; prepare adds the warning, and submit runs only with it accepted.
     const div = await this.divergenceOf(acc, r, slip, swaps, out ? { ...out, amountIn: pay } : undefined)
-    const ownerTx = await this.hold(acc, live, 'transfer', calls, summary, { meta: { amountUsdc: pay.toString(), ...(asset === 'USDC' ? {} : { asset }), to, ...(fee > 0n ? { feeUsdc: fee.toString(), ...(owed && owed.owedVaultUsdc > 0n ? { feeVaultUsdc: (owed.owedVaultUsdc < fee ? owed.owedVaultUsdc : fee).toString() } : {}) } : {}), ...(savingsOut ? { savingsOut } : {}), ...(vaultExits.length ? { vaultOut: vaultExits.map((x) => ({ vault: x.vault, amountUsdc: x.assets.toString() })) } : {}), ...(req.tier ? tierMeta(req.tier, reduce, swaps) : {}) }, ...(div ? { divergence: div.warning, accepted: div.accepted } : {}) })
+    const ownerTx = await this.hold(acc, live, 'transfer', calls, summary, { ...(held ? { held: held.seen } : {}), meta: { amountUsdc: pay.toString(), ...(asset === 'USDC' ? {} : { asset }), to, ...(fee > 0n ? { feeUsdc: fee.toString(), ...(owed && owed.owedVaultUsdc > 0n ? { feeVaultUsdc: (owed.owedVaultUsdc < fee ? owed.owedVaultUsdc : fee).toString() } : {}) } : {}), ...(savingsOut ? { savingsOut } : {}), ...(holdOut ? { holdOut } : {}), ...(vaultExits.length ? { vaultOut: vaultExits.map((x) => ({ vault: x.vault, amountUsdc: x.assets.toString() })) } : {}), ...(req.tier ? tierMeta(req.tier, reduce, swaps) : {}) }, ...(div ? { divergence: div.warning, accepted: div.accepted } : {}) })
     return {
       ...(div ? { divergence: div.warning } : {}),
       ...(fee > 0n ? { fee: { feeUsdc: fee.toString(), requestedUsdc: amount.toString(), sentUsdc: pay.toString() } } : {}),
       reduce: reduce.map((x) => ({ tokenId: x.pos.tokenId.toString(), liquidityBps: x.bps })),
+      ...(held ? { held: swaps.filter((sw) => sw.token === held.token).map((sw) => ({ token: sw.token, amount: sw.amountIn.toString(), minimumUsdc: sw.amountOutMinimum.toString() })) } : {}),
       ...(out
         ? { receive: { asset, quoted: out.quoted.toString(), minimum: out.receive.amountOutMinimum.toString(), decimals: out.decimals, route: out.route } }
         : { receive: { asset, quoted: pay.toString(), minimum: pay.toString(), decimals: 6, route: 'Direct USDC transfer' } }),
@@ -6428,12 +6815,13 @@ export class Operator {
    * Withdraw: reduce the stables bucket first, then BTC, then risk (policy bucket order), only as far as needed,
    * plus swaps of what the reduce frees back to USDC; sized from a simulated decrease+collect at the prepare block.
    */
-  private async reducePlan(acc: AccountState, safe: Address, r: SafeRead, amount: bigint, slip: number): Promise<{ reduce: { pos: PoolPosition; bps: number; lp: LivePosition }[]; swaps: QuotedSwap[] }> {
+  private async reducePlan(acc: AccountState, safe: Address, r: SafeRead, amount: bigint, slip: number, idle = 0n): Promise<{ reduce: { pos: PoolPosition; bps: number; lp: LivePosition }[]; swaps: QuotedSwap[] }> {
     // A position can be worth collecting at 0 current liquidity if a past decrease left tokensOwed uncollected.
     // otto/mamoru#140 (part2 #4): only the positions Mamoru admitted, never dust or ones sent to the Safe unasked.
     const open = this.sizingPositions(acc, r).filter((p) => p.liquidity > 0n || p.tokensOwed0 > 0n || p.tokensOwed1 > 0n)
     const value = open.reduce((s, p) => s + positionUsdc(p, r.prices[p.pool]!.sqrtPriceX96, this.cfg.registry), 0n)
-    const need = amount - r.usdc
+    // `idle`: what a token held on purpose brings when all of it is sold (otto/mamoru#618), so positions pay only the rest.
+    const need = amount - r.usdc - idle
     // otto/mamoru#140 (part1 #4): no open position is not "nothing to withdraw" — idle non-USDC tokens (left by an
     // enter_swap, a close_position, or a failed enter_mint) still swap back below. The loop's own check a few lines
     // down (`target >= value`) is the real "nothing left to free" answer, reached only after that swap is tried.
@@ -6462,6 +6850,106 @@ export class Operator {
       }
       margin = (margin * 120n) / 100n
     }
+  }
+
+  /**
+   * otto/mamoru#618 (spec 020 HB-14, HB-15): the token the account's policy holds, as a withdrawal at read `r` takes from it.
+   * `split`: the book is open and believed, so the held side gives its part. Without it (nothing fixed yet, `100% vault`, a
+   * book in doubt) the token pays only what USDC and vaults cannot. Null: a policy that holds none. Refused while another
+   * operation of the account is not settled. Runs under the account lock.
+   */
+  private async heldOf(acc: AccountState, safe: Address, r: SafeRead): Promise<{ token: string; raw: bigint; split?: { held: bigint; rest: bigint; due: bigint; fresh: bigint }; seen: HoldSeen } | null> {
+    const policy = this.enginePolicyOf(acc)
+    const rule = policy.hold
+    if (!rule) return null
+    const counters = await this.countersOf(acc, r.block)
+    if (inTheWay(acc.ops, counters.safe, Date.now()).length) throw operationSettling()
+    const raw = r.tokens[rule.token] ?? 0n
+    const after = lastHoldOp(acc.ops)
+    if (this.holdMode(acc, counters) === 'last') return { token: rule.token, raw, seen: { mode: 'last', after } }
+    await this.waitForDeposits(acc, safe)
+    const open = acc.holdBook!.open!
+    const pool = entry(rule.pool, this.cfg.registry)
+    const twapTick = await twapTickAt(this.client, pool.address as Address, policy.execution.twapWindowSeconds, r.block).catch((e: unknown) => {
+      logErr(`[owner] ${acc.accountKey} withdrawal: ${poolLabel(rule.pool, this.cfg.registry)} TWAP unreadable, the held side is taken at the spot price:`, e)
+      return null
+    })
+    const value = (name: string, token: string, amount: bigint) => inUsdc(name, token, amount, name === rule.pool && twapTick !== null ? sqrtRatioAtTick(twapTick) : r.prices[name]!.sqrtPriceX96, this.cfg.registry)
+    const paying = r.usdc + (r.vaults ?? []).reduce((s, v) => s + v.assets, 0n)
+    const idle = Object.entries(r.tokens).reduce((s, [token, amount]) => {
+      const route = token === 'USDC' || token === rule.token || amount === 0n ? undefined : routeOf(token, this.bucketPools(acc), usdcPools(this.cfg.registry), this.cfg.registry)
+      return route && r.prices[route] ? s + value(route, token, amount) : s
+    }, 0n)
+    const placed = this.sizingPositions(acc, r).reduce((s, p) => s + positionUsdc(p, r.prices[p.pool]!.sqrtPriceX96, this.cfg.registry), 0n)
+    const due = dueOf(open, acc.ops, Number(r.block))
+    return {
+      token: rule.token,
+      raw,
+      split: { held: value(rule.pool, rule.token, raw), rest: paying + idle + placed, due: due < paying ? due : paying, fresh: freshDeposits(open, this.depositsFound(acc), acc.ops) },
+      seen: { mode: 'split', after },
+    }
+  }
+
+  /**
+   * HB-15, HB-17: whether a withdrawal takes the held side's part (`split`) or leaves it for last. The book is compared with
+   * the chain here as before a buy, and one that is wrong is in doubt from here on. `100% vault` ends what was due (HB-12).
+   */
+  private holdMode(acc: AccountState, counters: Counters): HoldSeen['mode'] {
+    if (acc.holdBook?.open && this.enginePolicyOf(acc).strategy === 'vault') this.setHoldBook(acc, closeBook(acc.holdBook, this.choiceRow(acc)))
+    const book = acc.holdBook
+    if (!book?.open || book.doubt) return 'last'
+    const unknown = unknownOp(book, acc.ops, counters, Date.now())
+    if (unknown) this.doubtHold(acc, `${unknown} is on chain and not in the state file`)
+    return unknown ? 'last' : 'split'
+  }
+
+  /** The deposits this account's look has, counted by the book or not, final or still arriving. */
+  private depositsFound(acc: AccountState): DepositRow[] {
+    return [...(acc.deposits ?? []), ...(this.depositLooks.get(acc.accountKey)?.arriving ?? [])]
+  }
+
+  /**
+   * HB-14: why an owner transaction prepared under a policy that holds a token is not sent, or null: another operation of
+   * the account is on its way, the hold step stored one since, or a withdrawal was split on a book that is another now
+   * (opened, closed, in doubt, or with less left of `due` or of a new deposit than it takes). A deposit it did not take
+   * from changes nothing in it, so nobody's dust can hold a withdrawal back. Runs under the account lock.
+   */
+  private async holdMoved(acc: AccountState, p: Pick<Prepared, 'kind' | 'held' | 'meta' | 'tx'>): Promise<'HOLD_STALE' | 'OWNER_OP_SETTLING' | null> {
+    if (!p.held) return null
+    if (inTheWay(acc.ops, p.tx.nonce.toString(), Date.now()).length) return 'OWNER_OP_SETTLING'
+    if (lastHoldOp(acc.ops) !== p.held.after) return 'HOLD_STALE'
+    if (p.kind !== 'transfer') return null
+    const counters = await this.countersOf(acc).catch((e: unknown) => {
+      logErr(`[owner] ${acc.accountKey} the account's operation counters could not be read, nothing sent:`, e)
+      throw safeHttpError(503, 'OWNER_CHECK_UNAVAILABLE')
+    })
+    if (this.holdMode(acc, counters) !== p.held.mode) return 'HOLD_STALE'
+    const out = p.meta?.holdOut
+    const open = acc.holdBook?.open
+    if (!out || !open) return null
+    const short = dueOf(open, acc.ops, Number.MAX_SAFE_INTEGER) < BigInt(out.due) || freshDeposits(open, this.depositsFound(acc), acc.ops) < BigInt(out.fresh ?? '0')
+    return short ? 'HOLD_STALE' : null
+  }
+
+  /**
+   * The least of the held token whose sale brings `need` at the minimum the owner signs, or null when all of it does not;
+   * `all`: the sale of all of it. A pool pays less per unit the more it is sold, so the part of a quote that pays enough
+   * pays enough too: each step only brings the size nearer.
+   */
+  private async saleOf(acc: AccountState, held: { token: string; raw: bigint }, need: bigint, block: bigint, slip: number): Promise<{ sale: QuotedSwap | null; all: QuotedSwap | null }> {
+    // swapQuotes leaves one unit behind.
+    const quote = async (amountIn: bigint) => (await this.swapQuotes(acc, { [held.token]: amountIn < held.raw ? amountIn + 1n : held.raw }, block, slip))[0] ?? null
+    const all = held.raw > 0n ? await quote(held.raw) : null
+    if (!all || all.amountOutMinimum < need) return { sale: null, all }
+    let sale = all
+    for (let i = 0; i < SALE_STEPS; i++) {
+      const amountIn = (sale.amountIn * need) / sale.amountOutMinimum + 2n
+      if (amountIn >= sale.amountIn) break
+      const next = await quote(amountIn)
+      if (!next || next.amountOutMinimum < need) break
+      sale = next
+    }
+    return { sale, all }
   }
 
   /**
@@ -6952,6 +7440,9 @@ export class Operator {
   private async planFullStop(acc: AccountState, live: LiveAccount, revokes: Hex[]): Promise<OwnerTxToSign> {
     const r = await this.readOf(acc, live.safe)
     if (!r.deployed) throw new HttpError(409, 'NOT_DEPLOYED', 'the Safe is not deployed yet')
+    // Spec 020 HB-14: not with a buy or a sale on its way; the Stop is then the one that only revokes (planStop).
+    const seen: HoldSeen | undefined = this.enginePolicyOf(acc).hold ? { mode: 'last', after: lastHoldOp(acc.ops) } : undefined
+    if (seen && inTheWay(acc.ops, (await readSafeNonce(this.client, live.safe)).nonce.toString(), Date.now()).length) throw operationSettling()
     const slip = this.policyOf(acc).execution.slippageBps
     const keep = BigInt(10_000 - slip)
     const admitted = new Set(acc.admittedTokenIds ?? [])
@@ -6992,19 +7483,20 @@ export class Operator {
       'Everything stays in your Safe as USDC',
       ...(left > 0 ? [`${left} more position(s) stay in your Safe: Stop again to close them`] : []),
     ]
-    return this.hold(acc, live, 'stop', calls, summary, { revokes, stopPlan: plan })
+    return this.hold(acc, live, 'stop', calls, summary, { revokes, stopPlan: plan, ...(seen ? { held: seen } : {}) })
   }
 
   // ---- owner side: submit --------------------------------------------------
 
-  async submit(ctx: AccountContext, kind: OwnerKind, body: OwnerSignature): Promise<OpView> {
+  async submit(ctx: AccountContext, kind: OwnerKind, body: OwnerSignature, via: { strategyMove?: true } = {}): Promise<OpView> {
     this.assertLive()
     // otto/mamoru#140 (part2 #7): an account never seen before is stored only once its owner's signature is proven.
     const view = this.account(ctx, { readOnly: true })
     const live = view.live
     let acc = view.acc
     const p = body && typeof body.prepareId === 'string' ? this.prepared.get(body.prepareId) : undefined
-    if (!p || p.accountKey !== acc.accountKey || p.kind !== kind) throw new HttpError(404, 'PREPARE_UNKNOWN', 'no such prepared transaction for this account')
+    // otto/mamoru#618: a change of strategy is sent only by its own route, the one where the Worker stores the choice.
+    if (!p || p.accountKey !== acc.accountKey || p.kind !== kind || !!p.strategyMove !== !!via.strategyMove) throw new HttpError(404, 'PREPARE_UNKNOWN', 'no such prepared transaction for this account')
     if (p.expires < Date.now()) {
       this.prepared.delete(p.prepareId)
       throw new HttpError(410, 'PREPARE_EXPIRED', 'the prepared transaction expired, prepare again')
@@ -7025,7 +7517,9 @@ export class Operator {
       this.prepared.delete(p.prepareId)
       throw new HttpError(409, 'ONE_AUTH_NO_RENEWAL', 'this account runs on one approval that does not expire: there is nothing to renew')
     }
-    if (kind === 'renew' && p.policyId !== undefined && p.policyId !== this.renewTarget(acc)) {
+    // What was true of the account when it was prepared is asked again: a renewal or a bridge may have come in between.
+    if (p.strategyMove) await this.strategyMoveTarget(acc, p.policyId)
+    else if (kind === 'renew' && p.policyId !== undefined && p.policyId !== this.renewTarget(acc)) {
       this.prepared.delete(p.prepareId)
       throw new HttpError(409, 'APPROVAL_TARGET_CHANGED', 'what this approval would move your Safe to changed since it was prepared: prepare it again')
     }
@@ -7149,8 +7643,19 @@ export class Operator {
       this.disarm(acc, 'ARMED_SUPERSEDED')
     }
     // Spec 014 RH-07: the owner sale is no withdrawal: its history row is a sale in the pool ('reduce'), never a transfer out.
-    const op = this.newOp(acc, kind === 'stop' ? 'exit' : p.monadSell ? 'reduce' : kind)
-    this.stash(acc, op, p)
+    const record = () => {
+      const o = this.newOp(acc, kind === 'stop' ? 'exit' : p.monadSell ? 'reduce' : kind)
+      this.stash(acc, o, p)
+      return o
+    }
+    // Spec 020 HB-14: checked and stored in one turn of the lock, so the engine stores no buy between the two.
+    const op = p.held
+      ? await this.lock(acc.accountKey).run(async () => {
+          const no = await this.holdMoved(acc, p)
+          if (no) throw no === 'HOLD_STALE' ? holdStale() : operationSettling()
+          return record()
+        })
+      : record()
     const run = this.lock(acc.accountKey).run(() => this.execute(acc, live, approved, signature, op))
     run.catch((e) => {
       logErr(`[owner] ${op.opId}:`, e)
@@ -7941,6 +8446,7 @@ export class Operator {
       o.pool = MONAD_SELL_POOL
     }
     if (p.kind === 'renew' && p.extend) o.extend = true
+    if (p.strategyMove) o.strategyMove = true
     // otto/mamoru#293: what a late receipt of a migration needs to apply it.
     if (p.kind === 'migrate-v4') {
       if (p.grants) o.ownerGrants = p.grants
@@ -8076,6 +8582,8 @@ export class Operator {
       const stale = await this.stopStale(acc, live, p)
       if (stale) return this.failOwner(acc, op, stale)
     }
+    const moved = await this.holdMoved(acc, p)
+    if (moved) return this.failOwner(acc, op, moved)
     // part2 #6: a sponsored transaction is counted against the limits in one synchronous step (no await between the
     // check and the record) before anything is sent, deploy included; the reservation goes if nothing is spent after all.
     let sponsored: SponsorEntry | { code: string } | null = null
@@ -8186,6 +8694,12 @@ export class Operator {
     // the preflight never receives the relayer's ETH for a transaction that can no longer run.
     const { nonce } = await readSafeNonce(this.client, safe)
     if (nonce !== p.tx.nonce) return this.settleRetried(acc, op, 'SAFE_NONCE_MOVED') ? undefined : this.patchOp(acc, op.opId, { state: 'failed', code: 'SAFE_NONCE_MOVED' })
+    // otto/mamoru#618 (spec 020 HB-17): where the account's counters are before it first runs a policy that holds a token:
+    // its hold book starts from them (openHoldBook). Without them nothing is sent: every op after this one must be known.
+    if (!acc.holdBook && (p.kind === 'activate' || p.kind === 'renew') && this.holds(p.grants?.[0]?.grant.policyId)) {
+      ;(op as StoredOp).holdFrom = await this.countersOf(acc, undefined, nonce)
+      this.store.save()
+    }
     if (p.kind === 'activate') {
       const target = this.cfg.policy.gasReserveWei + (await this.topUpMarginWei())
       // otto/mamoru#15: the batch's own swap fills the reserve (or the whole activation reverts): no top-up for it.
@@ -8327,7 +8841,9 @@ export class Operator {
       acc.grants = p.grants ?? []
       // The engine's own grants are never also in `superseded` (a renewal or stop revokes those).
       acc.superseded = unrevokedIds(acc.superseded ?? [], acc.grants.map((g) => g.permissionId))
+      const ran = acc.policyId
       acc.policyId = p.grants?.[0]?.grant.policyId ?? this.cfg.policy.policyId
+      this.openHoldBook(acc, ran)
       // #309 (a): an activation on V4 carries the Init's C and generation, as a migration does (afterMigration).
       if (p.grants?.[0]?.grant.oneAuthV4) acc.oneAuth = { ...acc.oneAuth, ...(p.v4CapUsd ? { capUsd: p.v4CapUsd } : {}), generation: '1' }
       // Unknown (a late receipt of an op from before spec 006): the default, the conservative side.
@@ -8348,6 +8864,7 @@ export class Operator {
       // otto/mamoru#428: a return home's burn is recorded from its own receipt (recordReturnBurns), whichever path settled it.
       queueMicrotask(() => void this.afterReturnHome(acc).catch((e: unknown) => logErr(`[return] ${acc.accountKey} burn not recorded yet:`, e)))
       acc.active = false
+      this.closeHoldBook(acc)
       acc.revoked.push(...(p.revokes ?? []))
       acc.superseded = unrevoked(acc, p.revokes ?? [])
       acc.grants = []
@@ -8374,7 +8891,9 @@ export class Operator {
         const first = p.grants[0]?.grant
         if (!p.extend && first?.requiresActionPolicy && first.policyId !== acc.policyId) {
           console.log(`[v4] ${acc.accountKey} moved from ${acc.policyId ?? LEGACY_POLICY} to ${first.policyId}`)
+          const ran = acc.policyId
           acc.policyId = first.policyId
+          this.openHoldBook(acc, ran)
         }
         acc.superseded = unrevokedIds(acc.superseded ?? [], acc.grants.map((g) => g.permissionId))
         // The engine restarts on these grants and must not look at the chain from before they were enabled.
@@ -8547,6 +9066,7 @@ export class Operator {
         this.stopLoop(acc.accountKey)
         this.disarm(acc, 'STOPPED')
         acc.active = false
+        this.closeHoldBook(acc)
         const revokes = op.revokes ?? acc.grants.map((g) => g.permissionId)
         acc.revoked.push(...revokes.filter((r) => !acc.revoked.includes(r)))
         // Grants enabled after this stop (a renewal once it no longer counted as in flight) are still on the Safe.
@@ -11377,6 +11897,8 @@ export class Operator {
         // otto/mamoru#413 (spec 012 savings-layer.md): the savings books from the stored ops at every review, within what
         // the Safe holds; a balance below them is stored as a cut (acc.savingsCuts), so it is never re-tagged later.
         savings: (balances, vaults, block) => this.savingsForReview(acc, balances, vaults, block),
+        // otto/mamoru#618 (spec 020): what is left to buy of the token the policy holds, from the account's book.
+        hold: (obs) => this.holdForReview(acc, obs),
         ...this.remoteOf(acc),
         ...this.depthShortFor(acc),
         ...this.opRoomFor(acc),
@@ -11549,6 +12071,7 @@ export class Operator {
           // otto/mamoru#617 (ST-15): the choice this review runs for, read with the policy it takes at its start. One that
           // arrives while it runs is the next review's.
           runner.choice = this.strategyMoveOf(acc)
+          this.markSignedChoice(acc, runner.choice)
           const r = await engine.review()
           this.revokeManage(engine)
           if (r.kind === 'observation-failed') {
@@ -11562,7 +12085,9 @@ export class Operator {
             this.recordPeerView(acc, r.observation, r.op)
             const d = r.record.decision
             const pools = new Map<string, string | null>(this.enginePolicyOf(acc).buckets.map((b) => [b.id, b.pools[0] ?? null]))
-            const waiting = (d.waiting ?? []).map((w) => ({ bucket: w.bucket, pool: pools.get(w.bucket) ?? null, code: w.code, amountUsdc: w.amount.toString() }))
+            const waiting: NonNullable<Runner['waiting']> = (d.waiting ?? []).map((w) => ({ bucket: w.bucket, pool: pools.get(w.bucket) ?? null, code: w.code, amountUsdc: w.amount.toString() }))
+            // otto/mamoru#618 (HB-19): and what is left to buy or to sell of the held token, under its own words.
+            if (d.holdWait) waiting.push({ bucket: d.holdWait.bucket, pool: this.policyOf(acc).hold?.pool ?? null, code: d.holdWait.code, amountUsdc: d.holdWait.amount.toString(), hold: this.enginePolicyOf(acc).strategy === 'vault' ? 'sell' : 'buy' })
             // otto/mamoru#135 follow-up: a new (or cleared) waiting reason is itself something /funding reports
             // (engineView), decided off this review's own observation of the chain (a deposit, a position). Without
             // this, that fresh decision could be paired with a balance /funding still answers from before it.
@@ -11584,6 +12109,7 @@ export class Operator {
             runner.savingsPending = pendingSav.toString()
             runner.savingsWait = savingsWait
             safeMetrics(() => this.noteStrategyDone(acc, d, r.observation))
+            safeMetrics(() => this.noteHoldWait(acc, d))
             const o = r.op ? engine.journal.op(r.op.opId) : null
             const last = o ? engine.journal.transitions.filter((t) => t.opId === o.opId).at(-1) : null
             safeMetrics(() => this.watchSpendHold(acc, engine))
@@ -11948,7 +12474,7 @@ export class Operator {
       if (row && !row.lateIncluded) {
         // An op carried while still in flight (not settled failed first) is simply settled: confirmed or reverted.
         const inFlight = row.state === 'submitted'
-        Object.assign(row, { lateIncluded: true, txHash: moved.included.txHash, block: Number(moved.included.blockNumber), ...(moved.userOpHash ? { userOpHash: moved.userOpHash } : {}), updatedAt: now(), ...(inFlight ? { state: moved.included.success ? 'confirmed' : 'failed', code: moved.included.success ? 'EXEC_OK' : 'EXEC_INNER_REVERT' } : {}), ...(moved.permissionId && moved.calls ? { permissionId: moved.permissionId, calls: moved.calls } : {}) })
+        Object.assign(row, { lateIncluded: true, txHash: moved.included.txHash, block: Number(moved.included.blockNumber), ...(moved.nonce !== undefined ? { nonce: laneSeq(moved.nonce) } : {}), ...(moved.userOpHash ? { userOpHash: moved.userOpHash } : {}), updatedAt: now(), ...(inFlight ? { state: moved.included.success ? 'confirmed' : 'failed', code: moved.included.success ? 'EXEC_OK' : 'EXEC_INNER_REVERT' } : {}), ...(moved.permissionId && moved.calls ? { permissionId: moved.permissionId, calls: moved.calls } : {}) })
         changed = true
       }
     }
@@ -11987,6 +12513,9 @@ export class Operator {
         // otto/mamoru#413: what the savings books count (savings.ts), only for an account whose policy keeps savings.
         ...(savingsBooked && (o.intent.kind === 'harvest' || (o.intent.kind === 'enter_swap' && o.intent.harvestSale)) ? { savingsIn: true as const } : {}),
         ...(o.intent.kind === 'vault_deposit' && o.intent.savings ? { savings: true as const } : {}),
+        // otto/mamoru#618: what the hold book counts, and what it knows the account's nonces by (hold-book.ts).
+        ...((o.intent.kind === 'enter_swap' || o.intent.kind === 'vault_redeem') && o.intent.hold ? { hold: true as const } : {}),
+        ...(o.nonce !== undefined ? { nonce: laneSeq(o.nonce) } : {}),
       }
       // #218 (Sol r1): the confirmation may reach `onReranged` before this row exists; the engine's own list has the time.
       if (view.rerange && state === 'confirmed' && o.included) {
@@ -12006,10 +12535,10 @@ export class Operator {
         const last = acc.ops.at(-1)
         if (view.state === 'failed' && last && last.opId.startsWith('eng-') && last.state === 'failed' && last.kind === view.kind && last.code === view.code) {
           runner.alias.set(own, last.opId)
-          Object.assign(last, { updatedAt: view.updatedAt, count: (last.count ?? 1) + 1 })
+          Object.assign(last, { updatedAt: view.updatedAt, count: (last.count ?? 1) + 1, ...(o.included && view.nonce !== undefined ? { nonces: [...(last.nonces ?? []), view.nonce] } : {}) })
         } else {
           // otto/mamoru#617 (ST-15): only when the engine decided on that choice's weights, not on what it ran before them.
-          const choice = runner.choice && runner.engine.cfg.policy.strategy === runner.choice.strategy ? runner.choice : null
+          const choice = runner.choice && decidesOn(runner.engine.cfg.policy, runner.choice.strategy) ? runner.choice : null
           acc.ops.push({ ...view, ...(this.inScope(acc, 'yield_fee') ? { feeScoped: true as const } : {}), ...(choice ? { choice } : {}) })
         }
       }
@@ -12053,7 +12582,7 @@ export function collapseFailed(ops: StoredOp[]): OpView[] {
   const out: OpView[] = []
   ops.forEach((o, i) => {
     const k = keyOf(o)
-    const { permissionId: _p, calls: _c, ownerGrants: _g, revokes: _r, safeTxHash: _h, safeNonce: _n, sentAt: _s, broadcastAt: _b, lastBroadcastAt: _lb, ...view } = o
+    const { permissionId: _p, calls: _c, ownerGrants: _g, revokes: _r, safeTxHash: _h, safeNonce: _n, sentAt: _s, broadcastAt: _b, lastBroadcastAt: _lb, holdOut: _ho, holdFrom: _hf, nonce: _en, nonces: _ens, ...view } = o
     if (!k) return void out.push(view)
     if (newest.get(k) !== i) return
     const n = counts.get(k)!
@@ -12187,6 +12716,16 @@ function providerRefused(e: unknown): boolean {
 }
 
 type Probe = { to: Address; data: Hex; decode: (ret: Hex) => bigint }
+
+/** Spec 020 HB-14: the account has one operation at a time under a policy that holds a token. */
+function operationSettling(): HttpError {
+  return new HttpError(409, 'OWNER_OP_SETTLING', 'another operation of this account is still being settled from the chain: try again in a minute')
+}
+
+/** Spec 020 HB-14: Mamoru bought or sold, or counted a deposit, since this was prepared. */
+function holdStale(): HttpError {
+  return new HttpError(409, 'HOLD_STALE', 'the account changed since this was prepared: prepare it again')
+}
 
 /** otto/mamoru#155: the owner's accepted quote is no longer on file or the price moved past it; nothing was sent. */
 function divergenceStale(): HttpError {

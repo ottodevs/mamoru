@@ -228,8 +228,10 @@ account keys are shortened to 8 chars. Example (values illustrative):
   and its engine then holds with `DECIDE_ENTRY_PAUSED_SCHEDULED`, the code of a paused bucket. `finished`: the account got
   to what was chosen. For `vault`: no position outside USDC/USDT and no volatile token worth its own exit, and no USDC a
   vault deposit would take; USDC over the account's cap does not count, USDC a full vault cannot take does. It is written
-  down once and stays until the next choice, so a later deposit does not undo it. `policy` never says finished yet
-  (otto/mamoru#618). null: an operator that reads no choices, or an older one.
+  down once and stays until the next choice, so a later deposit does not undo it. For `policy` on `70 / 30`
+  (otto/mamoru#618) the same, but for the bitcoin it holds: its amount was fixed for this choice and what is left of it is
+  not worth a buy. `waits`, only while there is one: bitcoin left to buy or to sell that waits, the reason code of the last
+  review and since when; after a day ops is told once. null: an operator that reads no choices, or an older one.
 - **Relayer balance** is cached 60s so a metrics poll never adds RPC load.
 - **Bounded cardinality**: a method outside the fixed CU table (`eth_call`, `eth_getLogs`, ...) folds
   into an `"other"` method bucket instead of creating a new permanent one, and provider labels beyond

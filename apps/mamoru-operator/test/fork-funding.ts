@@ -17,6 +17,34 @@ export async function fundUsdc(lab: Lab, token: Address, to: Address, amount: bi
   if (after !== before + amount) throw new Error(`USDC storage write did not take: ${before} -> ${after}, wanted +${amount} (slot ${BALANCE_SLOT} wrong?)`)
 }
 
+/** A deposit as an owner makes one: a USDC transfer to `to`, with its event, from an address funded for it. */
+export async function depositUsdc(lab: Lab, token: Address, to: Address, amount: bigint): Promise<void> {
+  const from = pad(toHex(BigInt(to) ^ 1n), { size: 20 })
+  await fundUsdc(lab, token, from, amount)
+  await lab.whaleTransfer('USDC', from, to, amount)
+}
+
+/**
+ * In front of the fork's upstream (`url`): eth_getLogs answered with nothing. For a run whose Safe is born on the fork, which
+ * has no event before it, over a public node: mainnet.base.org refuses a range over 200 blocks, and the operator's look for
+ * deposits, 10,000 at a time, then never ends. The logs of the fork's own blocks are anvil's.
+ */
+export function withoutOldLogs(url: string): { url: string; stop: () => void } {
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    idleTimeout: 0,
+    async fetch(req) {
+      const body = await req.text()
+      const msg = JSON.parse(body) as { id?: unknown; method?: string }
+      if (msg.method === 'eth_getLogs') return Response.json({ jsonrpc: '2.0', id: msg.id, result: [] })
+      const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body })
+      return new Response(await res.text(), { status: res.status, headers: { 'content-type': 'application/json' } })
+    },
+  })
+  return { url: `http://127.0.0.1:${server.port}/`, stop: () => void server.stop(true) }
+}
+
 /** Anvil's `finalized` tag trails the head by 2 epochs (64 blocks at the default 32 slots) and moves only as blocks are mined.
  *  The operator decides terminal convert/bridge answers at `finalized` (otto/mamoru#285), so an e2e that needs one mines past it. */
 export async function advanceFinality(lab: Lab, blocks = 70): Promise<void> {

@@ -1,0 +1,158 @@
+import { expect, test, describe } from 'bun:test'
+import { clearDoubt, closeBook, countDeposits, cutDue, doubtBook, dueOf, freshDeposits, HOLD_WAIT_SECONDS, holdWaits, unknownOp, unsettledOps, type Counters, type HoldBook, type HoldOpen } from '../src/hold-book.ts'
+import type { StoredOp } from '../src/state.ts'
+
+const U = 1_000_000n
+const usd = (n: number) => (BigInt(Math.round(n * 100)) * U / 100n).toString()
+const NOW = Date.parse('2026-12-27T10:00:00Z')
+const at = (o: Partial<StoredOp>): StoredOp => ({ opId: 'eng-1-1-1-enter_swap', kind: 'enter', state: 'confirmed', updatedAt: new Date(NOW).toISOString(), ...o }) as StoredOp
+let n = 0
+const buy = (block: number, usdc: number, o: Partial<StoredOp> = {}) => at({ opId: `eng-1-1-${++n}-enter_swap`, block, hold: true, tokenIn: 'USDC', tokenOut: 'cbBTC', amountIn: usd(usdc), txHash: `0xb${n}`, ...o })
+const out = (block: number, due: number, o: Partial<StoredOp> = {}) => at({ opId: `own-${++n}-transfer`, kind: 'transfer', block, holdOut: { due: usd(due) }, txHash: `0xc${n}`, ...o })
+const open = (o: Partial<HoldOpen> = {}): HoldOpen => ({ block: 100, due: usd(3_000), mark: '100', added: [], ...o })
+const dep = (block: number, usdc: number, tx = `0xd${block}`) => ({ block: String(block), amountUsdc: usd(usdc), txHash: tx as `0x${string}` })
+
+describe('dueOf (HB-10)', () => {
+  test('a buy takes what it was sent with, once, and only when it is in', () => {
+    expect(dueOf(open(), [buy(110, 1_000), buy(120, 1_000, { quotedIn: usd(400) })], 130)).toBe(1_600n * U)
+    expect(dueOf(open(), [buy(110, 1_000, { state: 'submitted' }), buy(111, 1_000, { state: 'failed' })], 130)).toBe(3_000n * U)
+    // One settled failed that landed later is a buy.
+    expect(dueOf(open(), [buy(111, 1_000, { state: 'failed', lateIncluded: true })], 130)).toBe(2_000n * U)
+    // At or before the opening it was in the amount; after the block read it is not known yet.
+    expect(dueOf(open(), [buy(100, 1_000), buy(131, 1_000)], 130)).toBe(3_000n * U)
+  })
+  test('a sale, a vault redeem and any other swap take nothing', () => {
+    const sale = buy(110, 0, { tokenIn: 'cbBTC', tokenOut: 'USDC', amountIn: '1000000' })
+    const redeem = at({ opId: 'eng-1-1-r-vault_redeem', block: 111, hold: true, amountIn: usd(500) })
+    const other = buy(112, 700, { hold: undefined })
+    expect(dueOf(open(), [sale, redeem, other], 130)).toBe(3_000n * U)
+  })
+  test('a withdrawal takes its part, a deposit adds its own, never below zero, whatever order they are stored in', () => {
+    const o = open({ added: [{ block: 120, amount: usd(300) }] })
+    expect(dueOf(o, [out(115, 600), buy(110, 2_000)], 130)).toBe(700n * U)
+    expect(dueOf(o, [out(115, 5_000)], 130)).toBe(300n * U)
+    expect(dueOf(o, [out(115, 600, { state: 'failed' })], 130)).toBe(3_300n * U)
+  })
+  test('a cut holds from its block on, for good', () => {
+    const o = cutDue(open(), 3_000n * U, 1_000n * U, 105)
+    expect(dueOf(o, [], 130)).toBe(1_000n * U)
+    expect(dueOf({ ...o, added: [{ block: 120, amount: usd(300) }] }, [buy(110, 400)], 130)).toBe(900n * U)
+    expect(cutDue(open(), 3_000n * U, 3_000n * U, 105)).toEqual(open())
+  })
+})
+
+describe('unknownOp (HB-17, H-13)', () => {
+  const c = (owner: bigint, engine: bigint, safe: bigint): Counters => ({ owner: owner.toString(), engine: engine.toString(), safe: safe.toString() })
+  const book = { counters: c(0n, 4n, 10n) }
+  const eng = (seq: bigint, o: Partial<StoredOp> = {}) => buy(110, 100, { nonce: seq.toString(), ...o })
+  const own = (nonce: number, o: Partial<StoredOp> = {}) => out(110, 0, { safeNonce: String(nonce), ...o })
+  const ask = (ops: StoredOp[], now: Counters, b: Pick<HoldBook, 'counters' | 'signerNonces'> = book) => unknownOp(b, ops, now, NOW)
+
+  test('one of the owner that ran and failed is known; one another transaction replaced is not', () => {
+    expect(ask([own(10, { state: 'failed', code: 'OWNER_TX_FAILED' })], c(0n, 4n, 11n))).toBeNull()
+    expect(ask([own(10, { state: 'failed', code: 'RENEWAL_PARTLY_REVOKED' })], c(0n, 4n, 11n))).toBeNull()
+    expect(ask([own(10, { state: 'failed', code: 'SAFE_NONCE_MOVED' })], c(0n, 4n, 11n))).toBe('Safe transaction 10')
+    expect(ask([own(10, { state: 'failed', code: 'BAD_SIGNATURE', block: undefined })], c(0n, 4n, 11n))).toBe('Safe transaction 10')
+  })
+  test('nothing since, and every op since known', () => {
+    expect(ask([], c(0n, 4n, 10n))).toBeNull()
+    expect(ask([eng(4n), eng(5n), own(10), own(11, { kind: 'renew' })], c(0n, 6n, 12n))).toBeNull()
+  })
+  test('a file from before a buy, a withdrawal or a renewal is behind the chain', () => {
+    expect(ask([], c(0n, 5n, 10n))).toBe('engine operation 4')
+    expect(ask([eng(4n)], c(0n, 6n, 10n))).toBe('engine operation 5')
+    expect(ask([], c(0n, 4n, 11n))).toBe('Safe transaction 10')
+    expect(ask([own(10)], c(0n, 4n, 12n))).toBe('Safe transaction 11')
+    expect(ask([], c(1n, 4n, 10n))).toBe('owner operation 0')
+  })
+  test('a buy that reverts, identical failures in one row, one still on its way: known', () => {
+    expect(ask([eng(4n, { state: 'failed' })], c(0n, 5n, 10n))).toBeNull()
+    expect(ask([eng(6n, { state: 'failed', nonces: [4n.toString(), 5n.toString()] })], c(0n, 7n, 10n))).toBeNull()
+    expect(ask([eng(4n, { state: 'submitted', block: undefined })], c(0n, 5n, 10n))).toBeNull()
+    expect(ask([own(10, { state: 'submitted', block: undefined })], c(0n, 4n, 11n))).toBeNull()
+  })
+  test('one that never landed does not account for the nonce another took', () => {
+    expect(ask([own(10, { state: 'failed', code: 'OWNER_TX_REVERTS', block: undefined })], c(0n, 4n, 11n))).toBe('Safe transaction 10')
+    expect(ask([eng(4n, { state: 'failed', block: undefined })], c(0n, 5n, 10n))).toBe('engine operation 4')
+  })
+  test('a second signer or a recovery file moves the Safe nonce and no money', () => {
+    expect(ask([], c(0n, 4n, 11n), { ...book, signerNonces: ['10'] })).toBeNull()
+  })
+  test('a read of an older block is no alert', () => {
+    expect(ask([eng(4n), own(10)], c(0n, 4n, 10n))).toBeNull()
+  })
+})
+
+describe('deposits (HB-13, H-05)', () => {
+  test('30 % of each range, once; the mark moves with it', () => {
+    const a = countDeposits(open(), [dep(100, 500), dep(105, 1_000), dep(105, 200, '0xe'), dep(130, 900)], [], 120n, 3_000, NOW)
+    expect(a.added).toEqual([{ block: 120, amount: usd(360) }])
+    expect(a.mark).toBe('120')
+    expect(countDeposits(a, [dep(105, 1_000), dep(105, 200, '0xe')], [], 125n, 3_000, NOW)).toBe(a)
+    expect(countDeposits(a, [dep(105, 1_000), dep(130, 900)], [], 140n, 3_000, NOW).added.at(-1)).toEqual({ block: 140, amount: usd(270) })
+  })
+  test('a transfer of an op of the account is no deposit, and nothing is counted while one is on its way', () => {
+    const redeem = at({ opId: 'eng-1-1-r-vault_redeem', block: 105, txHash: '0xAB' as never })
+    expect(countDeposits(open(), [dep(105, 1_000, '0xab')], [redeem], 120n, 3_000, NOW)).toEqual(open())
+    const sent = out(0, 0, { state: 'submitted', block: undefined })
+    expect(countDeposits(open(), [dep(105, 1_000)], [sent], 120n, 3_000, NOW)).toEqual(open())
+  })
+  test('what a withdrawal took from a deposit not counted yet comes off it once', () => {
+    const w = out(108, 0, { holdOut: { due: '0', fresh: usd(1_000) } })
+    expect(freshDeposits(open(), [dep(105, 1_000)], [])).toBe(1_000n * U)
+    expect(freshDeposits(open(), [dep(105, 1_000)], [w])).toBe(0n)
+    const a = countDeposits(open(), [dep(105, 1_000)], [w], 120n, 3_000, NOW)
+    expect(a.added).toEqual([])
+    // The next one is whole.
+    expect(countDeposits(a, [dep(105, 1_000), dep(130, 1_000)], [w], 140n, 3_000, NOW).added).toEqual([{ block: 140, amount: usd(300) }])
+  })
+  test('one that took more than the range has takes the rest from the next one', () => {
+    const w = out(115, 0, { holdOut: { due: '0', fresh: usd(1_500) } })
+    const a = countDeposits(open(), [dep(105, 1_000), dep(114, 1_000)], [w], 110n, 3_000, NOW)
+    expect(a.added).toEqual([])
+    expect(countDeposits(a, [dep(105, 1_000), dep(114, 1_000)], [w], 140n, 3_000, NOW).added).toEqual([{ block: 140, amount: usd(150) }])
+  })
+  test('small ones add up', () => {
+    let o = open({ due: '0' })
+    for (const b of [110, 120, 130]) o = countDeposits(o, [dep(b - 1, 2)], [], BigInt(b), 3_000, NOW)
+    expect(dueOf(o, [], 200)).toBe(1_800_000n)
+  })
+})
+
+describe('the wait on the Safe (HB-11)', () => {
+  test('a day from the last step that put USDC there', () => {
+    const a = holdWaits(open(), [], 130, 1_000)
+    expect(a.reserve).toBe(true)
+    expect(holdWaits(a.open, [], 131, 1_000 + HOLD_WAIT_SECONDS - 1)).toEqual({ open: a.open, reserve: true })
+    expect(holdWaits(a.open, [], 131, 1_000 + HOLD_WAIT_SECONDS).reserve).toBe(false)
+    // A redeem that funds the next buy starts it again.
+    const redeem = at({ opId: 'eng-1-1-r2-vault_redeem', block: 140, hold: true })
+    const b = holdWaits(a.open, [redeem], 141, 1_000 + 2 * HOLD_WAIT_SECONDS)
+    expect(b.reserve).toBe(true)
+    expect(b.open.waits).toEqual({ from: 1_000 + 2 * HOLD_WAIT_SECONDS, after: redeem.opId })
+  })
+})
+
+describe('the book', () => {
+  const book: HoldBook = { row: 3, counters: { owner: '0', engine: '0', safe: '1' }, open: open() }
+  test('closing keeps the newest choice, so the one that was in force opens no other', () => {
+    expect(closeBook(book, 5)).toEqual({ row: 5, counters: book.counters })
+    expect(closeBook(book, 2).row).toBe(3)
+  })
+  test('a doubt stays with its first reason until a person clears it with what was left', () => {
+    const d = doubtBook(doubtBook(book, 'engine operation 4', 'a'), 'other', 'b')
+    expect(d.doubt).toEqual({ at: 'a', why: 'engine operation 4' })
+    const c = clearDoubt(d, { due: 700n * U, counters: { owner: '0', engine: '5', safe: '2' }, block: 200, row: 4 })
+    expect(c.doubt).toBeUndefined()
+    expect(c.row).toBe(4)
+    expect(dueOf(c.open!, [buy(150, 1_000), buy(210, 200)], 220)).toBe(500n * U)
+  })
+  test('what is on its way: an unread owner op until its nonce is taken, an unsent one for a day', () => {
+    const lost = out(0, 0, { state: 'failed', code: 'OWNER_TX_ERROR', block: undefined, safeNonce: '4' })
+    expect(unsettledOps([lost], NOW)).toEqual([lost])
+    expect(unsettledOps([lost, out(120, 0, { safeNonce: '4' })], NOW)).toEqual([])
+    const old = out(0, 0, { state: 'proposed', block: undefined, updatedAt: new Date(NOW - 2 * 86_400_000).toISOString() })
+    expect(unsettledOps([old], NOW)).toEqual([])
+    expect(unsettledOps([{ ...old, updatedAt: new Date(NOW - 1_000).toISOString() }], NOW)).toHaveLength(1)
+  })
+})

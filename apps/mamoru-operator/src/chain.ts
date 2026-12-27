@@ -329,16 +329,17 @@ export async function readSafe(client: PublicClient, safe: Address, registry: Re
 
 /**
  * Every token of the USDC pools the Safe holds outside a position, with its value in USDC at the pool's price. A
- * swap leaves its output there until the mint that follows; leaving it out would show the account short of it.
+ * swap leaves its output there until the mint that follows; leaving it out would show the account short of it. `held`: the
+ * token the account's policy holds (otto/mamoru#618), marked so nobody takes it for idle money.
  */
-export function idleTokens(r: SafeRead, registry: Registry): NonNullable<FundingView['idle']> {
+export function idleTokens(r: SafeRead, registry: Registry, held?: string): NonNullable<FundingView['idle']> {
   const out: NonNullable<FundingView['idle']> = []
   for (const [token, amount] of Object.entries(r.tokens)) {
     if (amount === 0n) continue
     const pool = token === 'USDC' ? undefined : usdcPools(registry).find((p) => r.prices[p] && (entry(p, registry).token0 === token || entry(p, registry).token1 === token))
     if (token !== 'USDC' && !pool) continue
     const valueUsdc = pool ? inUsdc(pool, token, amount, r.prices[pool]!.sqrtPriceX96, registry) : amount
-    out.push({ token, amount: amount.toString(), decimals: entry(token, registry).decimals ?? 18, valueUsdc: valueUsdc.toString() })
+    out.push({ token, amount: amount.toString(), decimals: entry(token, registry).decimals ?? 18, valueUsdc: valueUsdc.toString(), ...(token === held ? { held: true as const } : {}) })
   }
   // USDC first, then by value.
   return out.sort((a, b) => (a.token === 'USDC' ? -1 : b.token === 'USDC' ? 1 : Number(BigInt(b.valueUsdc) - BigInt(a.valueUsdc))))

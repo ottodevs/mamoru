@@ -34,7 +34,7 @@ function deployedRead(client: PublicClient, safe: Address, blockNumber: bigint):
 }
 
 /** `vaults` (otto/mamoru#210): the account's policy has a vault bucket, so its vault shares are read too. */
-export type SnapshotTarget = { accountKey: string; safe: Address; active: boolean; armed: boolean; vaults?: boolean }
+export type SnapshotTarget = { accountKey: string; safe: Address; active: boolean; armed: boolean; vaults?: boolean; /** otto/mamoru#618: the token its policy holds. */ held?: string }
 
 export type PoolState = { sqrtPriceX96: bigint; tick: number; feeGrowthGlobal0X128: bigint; feeGrowthGlobal1X128: bigint }
 
@@ -90,6 +90,8 @@ export type SafeSnapshot = {
   idleUsdc: bigint
   /** Spec 013 A1-D2: `idleUsdc` per token (the same prices); the values add up to it. Zero balances left out. */
   tokensUsdc?: Record<string, bigint>
+  /** otto/mamoru#618 (spec 020 HB-23): the token of `tokensUsdc` the account holds on purpose (`70 / 30`): held, not idle. */
+  held?: string
   lpUsdc: bigint
   /** Accrued fees of all positions: yield not yet collected. */
   feesUsdc: bigint
@@ -365,6 +367,7 @@ export async function readSnapshot(client: PublicClient, multicall3: Address, ch
       positions,
       idleUsdc,
       tokensUsdc,
+      ...(s.t.held ? { held: s.t.held } : {}),
       lpUsdc,
       feesUsdc,
       owedUsdc,
