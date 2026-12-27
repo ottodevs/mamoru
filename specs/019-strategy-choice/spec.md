@@ -187,7 +187,8 @@ One PR each, in this order; T5a can land at any time before T5b. None deploys, a
    **T5b, wired** (ST-10, ST-11, ST-13, ST-14, ST-16, ST-17): the notice on Portfolio, the real mix, the cost and its retry, the
    approval, Positions. Until T7 only accounts of the team have the flag: they can look at `70 / 30`, and its approval waits
    as it does without a cost. Accepts S-07, S-11 and the notices of S-13.
-6. **T6, History** (ST-15). Accepts S-09.
+6. **T6, History** (ST-15): the entry of a move, from its operations. Accepts S-09. A choice that moves nothing has no
+   operation: T5b, the first screen that reads the choice itself, adds its entry.
 7. **T7, `70 / 30`** (ST-02, ST-03, ST-09), after #618, with the signed policy transaction in the review.
    Accepts S-08, S-12 and the `70 / 30` cases of S-05.
 
